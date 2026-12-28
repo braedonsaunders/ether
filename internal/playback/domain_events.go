@@ -138,6 +138,7 @@ func BaseSessionContext(ps *core.PlaySession, title *core.Title, user *core.User
 		ctx.Client.Product = ps.Client.Product
 		ctx.Client.Version = ps.Client.Version
 		ctx.Client.Protocol = string(ps.Client.Protocol)
+		ctx.Client.AttemptID = ps.Client.ClientAttemptID
 
 		ctx.Network.RemoteIP = ps.Client.ClientIP
 		if ps.Client.Remote {
@@ -353,6 +354,10 @@ func (m *Manager) emitSessionStopped(s *session, snap *core.PlaySession) {
 }
 
 func (m *Manager) emitSessionFailed(s *session, snap *core.PlaySession, stage string, err error) {
+	m.emitSessionFailedContext(context.Background(), s, snap, stage, err)
+}
+
+func (m *Manager) emitSessionFailedContext(request context.Context, s *session, snap *core.PlaySession, stage string, err error) {
 	if m == nil || m.deps.Events == nil || s == nil || !events.ReportablePlaybackFailure(context.Background(), s.caps, err) {
 		return
 	}
@@ -376,7 +381,7 @@ func (m *Manager) emitSessionFailed(s *session, snap *core.PlaySession, stage st
 		PlaybackSessionContext: ctx,
 	}
 	failure.SetPlaybackFailureReason(err, s.title)
-	m.publishDomainEvent(events.EventPlaybackSessionFailed, failure, playbackCorrelation(s, snap))
+	m.publishDomainEvent(events.EventPlaybackSessionFailed, failure, playbackCorrelation(s, snap), events.WithPlaybackQueryStats(request))
 }
 
 func (m *Manager) emitSourceFailover(s *session, from, to *generation, down bool, reason string) {
@@ -423,6 +428,27 @@ func (m *Manager) emitSourceFailover(s *session, from, to *generation, down bool
 	}, playbackCorrelation(s, nil))
 }
 
+// stallReport is what lay ready beyond pos and how fast the device took the original
+// file, the only delivery whose writes are measured.
+func (m *Manager) stallReport(s *session, snap *core.PlaySession, pos time.Duration) (r events.PlaybackStallReport) {
+	ready, at := *snap, pos.Milliseconds()
+	ready.ViewOffset = &at
+	measured := m.addBuffered(&ready)
+	if n := max(0, (ready.BufferedUntil - pos).Milliseconds()); n > 0 || measured {
+		r.ReadyMS = &n
+	}
+	s.speedMu.Lock()
+	r.SentKbps = int64(s.clientWrites.evidence(m.now(), 0).bps * 8 / 1000)
+	s.speedMu.Unlock()
+	if snap.Resolution != nil {
+		r.SourceProtocol = string(snap.Resolution.Release.Protocol)
+		if strings.HasPrefix(snap.Resolution.Release.ID, "local:") {
+			r.SourceProtocol = "local"
+		}
+	}
+	return r
+}
+
 func (m *Manager) emitStreamStalled(s *session, stalls int, pos time.Duration) {
 	if m == nil || m.deps.Events == nil || s == nil {
 		return
@@ -434,6 +460,7 @@ func (m *Manager) emitStreamStalled(s *session, stalls int, pos time.Duration) {
 	}
 	ctx := m.buildSessionContext(s, snap)
 	m.publishDomainEvent(events.EventPlaybackStreamStalled, events.PlaybackStreamStalledPayload{
+		Report:                 m.stallReport(s, snap, pos),
 		SessionID:              snap.ID,
 		PlayID:                 snap.ID,
 		StallCount:             stalls,
@@ -674,7 +701,7 @@ func (s *session) isBackgroundOnly() bool {
 		return false
 	}
 	s.mu.Lock()
-	bg := s.analysisSource || s.backgroundHold != nil
+	bg := s.analysisSource || s.backgroundHold != nil || core.IsChannelInput(s.caps.ClientID)
 	s.mu.Unlock()
 	return bg
 }

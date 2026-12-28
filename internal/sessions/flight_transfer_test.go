@@ -244,7 +244,7 @@ func TestBrokerTransferSurvivesUnverifiedInputAndFailedSource(t *testing.T) {
 				}
 				close(enc.sess.done)
 			}
-			deadline := time.Now().Add(2 * time.Second)
+			deadline := time.Now().Add(mustCome)
 			for {
 				if err = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM capability_claims WHERE purpose=?`, capability.RetirementOwnerClaim).Scan(&claims); err != nil {
 					t.Fatal(err)

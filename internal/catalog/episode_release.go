@@ -1,9 +1,11 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -28,10 +30,19 @@ func (c *Catalog) RecordPlayableEpisode(ctx context.Context, key core.RatingKey,
 }
 
 // RecordPlayableEpisodes records playable evidence for a batch of episodes (and
-// their parent season containers) in a single transaction using bounded
-// set-based SQL statements instead of one transaction per episode.
+// their parent season containers) using bounded set-based SQL statements instead
+// of one transaction per episode. A transaction takes at most
+// titleLockRows of them.
 func (c *Catalog) RecordPlayableEpisodes(ctx context.Context, keys []core.RatingKey, at time.Time) error {
 	if len(keys) == 0 || at.IsZero() {
+		return nil
+	}
+	if len(keys) > titleLockRows {
+		for part := range slices.Chunk(keys, titleLockRows) {
+			if err := c.RecordPlayableEpisodes(ctx, part, at); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	seen := make(map[core.RatingKey]bool, len(keys)*2)
@@ -60,6 +71,13 @@ func (c *Catalog) RecordPlayableEpisodes(ctx context.Context, keys []core.Rating
 	for _, episode := range stored {
 		parents[episode.Key] = episode.ParentKey
 	}
+	early, err := c.showsNotOutYet(ctx, stored, at)
+	if err != nil {
+		return err
+	}
+	for _, show := range early {
+		addTarget(show)
+	}
 	for _, key := range episodes {
 		parent := parents[key]
 		if parent == 0 {
@@ -71,14 +89,77 @@ func (c *Catalog) RecordPlayableEpisodes(ctx context.Context, keys []core.Rating
 		return nil
 	}
 
-	atTS := at.Unix()
+	write := func(ctx context.Context) error {
+		return c.writePlayableEpisodes(ctx, stored, episodes, targets, at.Unix())
+	}
+	if store.DialectOf(c.db) == store.Postgres {
+		// A release date changes the word counts of the search, which every writer of
+		// titles shares. PostgreSQL can end one of two that meet there as a deadlock.
+		return c.retryCatalogWrite(ctx, write)
+	}
+	return write(ctx)
+}
+
+// showsNotOutYet are the series of regular episodes whose own date is still to come:
+// the first episode is out before it, so the series is, too.
+func (c *Catalog) showsNotOutYet(ctx context.Context, episodes []core.Title, at time.Time) ([]core.RatingKey, error) {
+	var shows []any
+	for _, episode := range episodes {
+		if episode.Season > 0 && episode.ShowKey != 0 && !slices.Contains(shows, any(int64(episode.ShowKey))) {
+			shows = append(shows, int64(episode.ShowKey))
+		}
+	}
+	var out []core.RatingKey
+	for chunk := range store.Chunks(shows, 500) {
+		rows, err := c.db.QueryContext(ctx, `SELECT key FROM catalog_titles WHERE key IN (`+placeholders(len(chunk))+`) AND type='show' AND (release_known=0 OR released_ts>?)`, append(slices.Clone(chunk), at.Unix())...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var key core.RatingKey
+			if err := rows.Scan(&key); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out = append(out, key)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// writePlayableEpisodes is the transaction of RecordPlayableEpisodes, and can run again.
+func (c *Catalog) writePlayableEpisodes(ctx context.Context, stored []core.Title, episodes, targets []core.RatingKey, atTS int64) error {
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if store.DialectOf(c.db) == store.Postgres {
+		shows := make([]int64, 0, len(stored)+len(episodes))
+		for _, episode := range stored {
+			shows = append(shows, int64(episode.ShowKey))
+		}
+		for _, key := range episodes {
+			if !key.Allocated() {
+				shows = append(shows, int64(core.ShowKey(key.TMDB())))
+			}
+		}
+		titleKeys := make([]int64, 0, len(targets))
+		for _, key := range targets {
+			titleKeys = append(titleKeys, int64(key))
+		}
+		if _, err := store.LockCatalogueShows(ctx, tx, shows, titleKeys); err != nil {
+			return err
+		}
+	}
 
 	const batch = 500
+	var changed int64
 	for chunk := range store.Chunks(targets, batch) {
 		var sb strings.Builder
 		sb.Grow(64 + len(chunk)*6)
@@ -98,20 +179,42 @@ func (c *Catalog) RecordPlayableEpisodes(ctx context.Context, keys []core.Rating
 			return err
 		}
 		// The evidence row supplies a known release date, including Unix zero.
-		if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET released_ts=(SELECT earliest_ts FROM catalog_episode_release e WHERE e.key=catalog_titles.key),release_epoch=CASE WHEN (SELECT earliest_ts FROM catalog_episode_release WHERE key=catalog_titles.key)=0 THEN 1 ELSE 0 END,browsable=1 WHERE key IN (`+placeholders(len(chunk))+`) AND EXISTS(SELECT 1 FROM catalog_episode_release e WHERE e.key=catalog_titles.key AND (catalog_titles.release_known=0 OR e.earliest_ts<catalog_titles.released_ts))`, updateArgs...); err != nil {
+		result, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET released_ts=(SELECT earliest_ts FROM catalog_episode_release e WHERE e.key=catalog_titles.key),release_epoch=CASE WHEN (SELECT earliest_ts FROM catalog_episode_release WHERE key=catalog_titles.key)=0 THEN 1 ELSE 0 END,browsable=1 WHERE key IN (`+placeholders(len(chunk))+`) AND EXISTS(SELECT 1 FROM catalog_episode_release e WHERE e.key=catalog_titles.key AND (catalog_titles.release_known=0 OR e.earliest_ts<catalog_titles.released_ts))`, updateArgs...)
+		if err != nil {
 			return err
 		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		changed += n
 	}
 
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	c.writeGen.Add(1)
+	if changed > 0 {
+		c.writeGen.Add(1)
+	}
 	return nil
 }
 
+// episodeReleaseApplies is applyEpisodeRelease's predicate. Most season and
+// episode writes have no verified release; probing first keeps the UPDATE,
+// which carries every catalog_titles trigger on released_ts and browsable,
+// out of each title write's prepared statements.
+const episodeReleaseApplies = `EXISTS(SELECT 1 FROM catalog_episode_release e WHERE e.key=catalog_titles.key AND (catalog_titles.release_known=0 OR e.earliest_ts<catalog_titles.released_ts))`
+
 func applyEpisodeRelease(ctx context.Context, tx *sql.Tx, key core.RatingKey) error {
-	_, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET released_ts=(SELECT earliest_ts FROM catalog_episode_release WHERE key=?),release_epoch=CASE WHEN (SELECT earliest_ts FROM catalog_episode_release WHERE key=catalog_titles.key)=0 THEN 1 ELSE 0 END,browsable=1 WHERE key=? AND EXISTS(SELECT 1 FROM catalog_episode_release e WHERE e.key=catalog_titles.key AND (catalog_titles.release_known=0 OR e.earliest_ts<catalog_titles.released_ts))`, int64(key), int64(key))
+	var applies int
+	err := tx.QueryRowContext(ctx, `SELECT 1 FROM catalog_titles WHERE key=? AND `+episodeReleaseApplies, int64(key)).Scan(&applies)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE catalog_titles SET released_ts=(SELECT earliest_ts FROM catalog_episode_release WHERE key=?),release_epoch=CASE WHEN (SELECT earliest_ts FROM catalog_episode_release WHERE key=catalog_titles.key)=0 THEN 1 ELSE 0 END,browsable=1 WHERE key=? AND `+episodeReleaseApplies, int64(key), int64(key))
 	return err
 }
 
@@ -303,4 +406,63 @@ func (c *Catalog) PlayableEpisodeReleases(ctx context.Context, keys []core.Ratin
 		rows.Close()
 	}
 	return out, nil
+}
+
+// ForgetPlayableEpisode takes back what a copy said about an episode's day, when the
+// copy was a fake or has gone. The episode has its listed day again, and so have its
+// season and series if the same copy had moved theirs.
+func (c *Catalog) ForgetPlayableEpisode(ctx context.Context, key core.RatingKey) error {
+	stored, err := c.releaseEpisodeRows(ctx, []core.RatingKey{key})
+	if err != nil || len(stored) == 0 {
+		return err
+	}
+	if err := c.ProjectEpisodeTitles(ctx, stored); err != nil {
+		return err
+	}
+	episode := stored[0]
+	parent := cmp.Or(episode.ParentKey, key.Parent())
+	write := func(ctx context.Context) error {
+		tx, err := c.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if store.DialectOf(c.db) == store.Postgres {
+			if _, err := store.LockCatalogueShows(ctx, tx, []int64{int64(episode.ShowKey)}, []int64{int64(key), int64(parent)}); err != nil {
+				return err
+			}
+		}
+		var at int64
+		if err := tx.QueryRowContext(ctx, `SELECT earliest_ts FROM catalog_episode_release WHERE key=?`, int64(key)).Scan(&at); errors.Is(err, sql.ErrNoRows) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		for _, moved := range []core.RatingKey{key, parent, episode.ShowKey} {
+			if moved == 0 {
+				continue
+			}
+			res, err := tx.ExecContext(ctx, `DELETE FROM catalog_episode_release WHERE key=? AND earliest_ts=?`, int64(moved), at)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				continue
+			}
+			// A series has no listed day beside its own. Its next refresh sets it.
+			if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET released_ts=(SELECT p.air_ts FROM catalog_episode_provider_air p WHERE p.key=catalog_titles.key)
+ WHERE key=? AND released_ts=? AND EXISTS (SELECT 1 FROM catalog_episode_provider_air p WHERE p.key=catalog_titles.key AND p.air_ts>catalog_titles.released_ts)`, int64(moved), at); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		c.writeGen.Add(1)
+		return nil
+	}
+	if store.DialectOf(c.db) == store.Postgres {
+		return c.retryCatalogWrite(ctx, write)
+	}
+	return write(ctx)
 }

@@ -2,9 +2,6 @@ package newznab
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -16,20 +13,59 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// maxDailyFeedHits bounds the single-page recent-release poll per source.
-const maxDailyFeedHits = 48
+// A feed may be read this often a day, polls and the pages of a gap together. 48 pages
+// bring 4,800 releases at most, and an indexer that posts nearly as many is never read
+// to its end. So where the daily limit is known, a feed may use a twentieth of it. With
+// Unlimited it has room for 50,000 a day, more than indexers post.
+const (
+	minDailyFeedHits   = 48
+	maxDailyFeedHits   = 150
+	dailyFeedHitsShare = 20
+
+	unlimitedDailyFeedHits = 500
+)
+
+// dailyFeedLimit is how many pages of its feed a day an indexer is asked for.
+func (c *Client) dailyFeedLimit() int {
+	if c.Config().UnlimitedDailyLimit {
+		return unlimitedDailyFeedHits
+	}
+	return min(maxDailyFeedHits, max(minDailyFeedHits, c.DailyAPILimit()/dailyFeedHitsShare))
+}
 
 // FeedSources reports capabilities without making a request. Built-in sites
 // remain searchable but are not treated as paginated feeds without that contract.
 func (m *Manager) FeedSources() []core.ReleaseFeed {
+	return m.feedSources(false)
+}
+
+// FeedSourcesForUpgrade includes fingerprints used by older binaries.
+func (m *Manager) FeedSourcesForUpgrade() []core.ReleaseFeed {
+	return m.feedSources(true)
+}
+
+// FeedPolicySources uses the saved runtime rows so the policy relabel
+// can include stream add-ons even when the plugin host could not start.
+func FeedPolicySources(rows []config.Indexer) []core.ReleaseFeed {
+	var feeds []core.ReleaseFeed
+	for _, cfg := range rows {
+		if cfg.Enabled {
+			feeds = append(feeds, core.ReleaseFeed{
+				ID: indexerIDFor(cfg), Protocol: cfg.Protocol,
+				Generation: feedGeneration(cfg), LegacyGeneration: legacyFeedGeneration(cfg),
+			})
+		}
+	}
+	return feeds
+}
+
+func (m *Manager) feedSources(upgrade bool) []core.ReleaseFeed {
 	out := []core.ReleaseFeed{}
 	for _, c := range m.Clients() {
 		cfg := c.Config()
 		if !cfg.Enabled {
 			continue
 		}
-		raw, _ := json.Marshal(cfg)
-		sum := sha256.Sum256(raw)
 		c.capsMu.Lock()
 		page := 0
 		caps := c.caps
@@ -47,16 +83,17 @@ func (m *Manager) FeedSources() []core.ReleaseFeed {
 			mediaTypes = append(mediaTypes, core.TypeEpisode)
 		}
 		categories := supportedCategories(recentCategories(cfg), caps)
-		feedLimit := maxDailyFeedHits
-		if cfg.UnlimitedDailyLimit {
-			feedLimit = 0
-		}
 		f := core.ReleaseFeed{
-			ID: c.indexerID(), Name: c.Name(), Generation: hex.EncodeToString(sum[:]), Protocol: cfg.Protocol,
+			ID: indexerIDFor(cfg), Name: indexerName(cfg), Protocol: cfg.Protocol,
+			Generation: feedGeneration(cfg),
 			Categories: categories, MediaTypes: mediaTypes, Supported: hasRecentFeed(cfg) && caps.allowsMode("search") && !anime && len(categories) > 0,
 			DailyLimit: c.DailyAPILimit(), UnlimitedDailyLimit: cfg.UnlimitedDailyLimit,
-			PageMax: page, DailyFeedLimit: feedLimit,
+			PageMax: page, DailyFeedLimit: c.dailyFeedLimit(),
 			SinglePage: cfg.UsesBackend(), AnimeOnly: anime,
+		}
+		if upgrade {
+			f.LegacyGeneration = legacyFeedGeneration(cfg)
+			f.FirstResultGeneration = resultFingerprint(cfg, true)
 		}
 		if !f.Supported {
 			f.Reason = "This source has no recent-release listing; Ether searches it for a title when needed."
@@ -69,6 +106,10 @@ func (m *Manager) FeedSources() []core.ReleaseFeed {
 // Recent fetches one page, charging the same account-wide limits as Search.
 // Caps disambiguate category support before a Newznab feed is read.
 func (m *Manager) Recent(ctx context.Context, id string, offset, limit int) ([]core.Release, error) {
+	if core.WarmingUsesKnownSources(ctx) {
+		m.logSearchAdmission(ctx)
+		return nil, core.ErrForegroundOnly
+	}
 	for _, c := range m.Clients() {
 		if c.indexerID() != id {
 			continue

@@ -56,6 +56,33 @@ type PersonalPicker interface {
 	Picks(context.Context, *User, map[string]float64, int) ([]PersonalPick, error)
 }
 
+type firstPicksKey struct{}
+
+// WithFirstPicks asks a PersonalPicker for what it can choose at once, for a viewer whose
+// recommendations are still being worked out. It gives them to first, and goes on to all
+// of them.
+func WithFirstPicks(ctx context.Context, first func([]PersonalPick)) context.Context {
+	return context.WithValue(ctx, firstPicksKey{}, first)
+}
+
+// FirstPicks is what WithFirstPicks set on ctx, or nil.
+func FirstPicks(ctx context.Context) func([]PersonalPick) {
+	first, _ := ctx.Value(firstPicksKey{}).(func([]PersonalPick))
+	return first
+}
+
+type partialPicksKey struct{}
+
+// WithPartialPicks asks a PersonalPicker for what there is, however many series it can't
+// read. Without it many of those are an error, for they mostly mean that a provider
+// doesn't answer.
+func WithPartialPicks(ctx context.Context) context.Context {
+	return context.WithValue(ctx, partialPicksKey{}, true)
+}
+
+// PartialPicks reports whether WithPartialPicks was set on ctx.
+func PartialPicks(ctx context.Context) bool { return ctx.Value(partialPicksKey{}) != nil }
+
 // ChannelSegmentMetadata adds plugin policy metadata without expanding base fakes.
 type ChannelSegmentMetadata interface {
 	SegmentInfo(moment string) (name, rating string, ok bool)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,6 +52,11 @@ func TestCachedChannelPolicyIsScopedAndLocal(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Lineups never wait for schedules; a rated viewer sees a virtual channel
+	// once its schedule shows what is airing.
+	if err := service.refreshVirtualGuide(ctx); err != nil {
+		t.Fatal(err)
+	}
 	viewer := &core.User{ID: 7, MaxContentRating: "PG", AllowedLibraries: []core.LibraryID{2}}
 	channels, err := service.AllowedChannels(ctx, viewer)
 	if err != nil || len(channels) != 100 {
@@ -83,6 +89,116 @@ func TestCachedChannelPolicyIsScopedAndLocal(t *testing.T) {
 	}
 	if network.calls != 0 {
 		t.Fatalf("remote metadata calls: %d", network.calls)
+	}
+}
+
+// A channel is closed to a viewer while a title is on that the library rules hide from
+// them, or an episode of such a show.
+func TestChannelAsksForTheRulesOfItsTitle(t *testing.T) {
+	ctx := t.Context()
+	episode, show := core.EpisodeKey(7, 1, 1), core.ShowKey(7)
+	titles := map[core.RatingKey]*core.Title{episode: {Key: episode, Type: core.TypeEpisode, ShowKey: show}, show: {Key: show, Type: core.TypeShow}}
+	cached := func(_ context.Context, k core.RatingKey) (*core.Title, error) {
+		if titles[k] == nil {
+			return nil, core.ErrNotFound
+		}
+		return titles[k], nil
+	}
+	var hidden core.RatingKey
+	service := testService(t, Options{Catalog: &policyCatalog{titles: titles}, Now: func() time.Time { return time.Unix(100, 0) },
+		Allowed: func(_ context.Context, _ *core.User, title *core.Title) bool { return title.Key != hidden }})
+	channel := testChannel()
+	channel.Items = []Item{{Key: episode, Title: "Episode", DurationMS: 60000}}
+	if _, err := service.SaveChannel(ctx, channel); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.refreshVirtualGuide(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, hidden = range []core.RatingKey{0, episode, show} {
+		if err := service.AllowedChannelCached(ctx, &core.User{ID: 7}, channel.ID, cached); (err == nil) != (hidden == 0) {
+			t.Errorf("%d is hidden: %v", hidden, err)
+		}
+	}
+}
+
+// The guide worker may take its turn at any moment while somebody reads the lineup and
+// has said so. It takes away the guides that nobody asked for, and those are never the ones being read:
+// a viewer with an age limit had one channel of a hundred then.
+func TestTheGuideWorkerLeavesTheLineupBeingRead(t *testing.T) {
+	ctx, now := t.Context(), time.Unix(100, 0)
+	movie := core.MovieKey(1)
+	titles := map[core.RatingKey]*core.Title{movie: {Key: movie, Type: core.TypeMovie, ContentRating: "PG"}}
+	var service *Service
+	var reading, working atomic.Bool
+	service = testService(t, Options{Catalog: &policyCatalog{titles: titles}, Now: func() time.Time {
+		if reading.Load() && working.CompareAndSwap(false, true) {
+			defer working.Store(false)
+			// Not where the clock is read under a lock, or inside a build.
+			if !service.mu.TryLock() {
+				return now
+			}
+			service.mu.Unlock()
+			if !service.virtualGuide.mu.TryLock() {
+				return now
+			}
+			asked := len(service.virtualGuide.channelDemand) > 0
+			service.virtualGuide.mu.Unlock()
+			if asked && service.virtualGuide.build.gate.TryAcquire(1) {
+				service.virtualGuide.build.release()
+				if err := service.refreshDemandedVirtualGuide(ctx); err != nil && ctx.Err() == nil {
+					t.Error(err)
+				}
+			}
+		}
+		return now
+	}})
+	for i := range 5 {
+		c := testChannel()
+		c.Items = c.Items[:1]
+		c.ID, c.Number = fmt.Sprint("own-", i), fmt.Sprint(i+1)
+		if _, err := service.SaveChannel(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	viewer := &core.User{ID: 7, MaxContentRating: "PG", AllowedLibraries: []core.LibraryID{1}}
+	for _, read := range []func() (int, error){
+		func() (int, error) { cs, err := service.AllowedChannels(ctx, viewer); return len(cs), err },
+		func() (int, error) {
+			window, err := service.GuideWindowForChannels(ctx, viewer, now, now.Add(time.Hour), []string{"own-0", "own-1", "own-2", "own-3", "own-4"})
+			n := 0
+			for _, c := range window.Channels {
+				if len(c.Programmes) > 0 {
+					n++
+				}
+			}
+			return n, err
+		},
+	} {
+		idle := func() { // guides are there, and nobody has asked for them lately
+			t.Helper()
+			service.virtualGuide.mu.Lock()
+			service.virtualGuide.channelDemand, service.virtualGuide.lastDemand = nil, time.Time{}
+			service.virtualGuide.mu.Unlock()
+			// The real worker has ended its own turn when it has heard this.
+			for service.wakeVirtualGuide(); len(service.virtualGuide.wake) > 0; {
+				time.Sleep(time.Millisecond)
+			}
+			if err := service.refreshVirtualGuide(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		idle()
+		if n, err := read(); err != nil || n != 5 {
+			t.Fatalf("%d of 5 channels: %v", n, err)
+		}
+		idle()
+		reading.Store(true)
+		n, err := read()
+		reading.Store(false)
+		if err != nil || n != 5 {
+			t.Errorf("%d of 5 channels while the worker takes its turns: %v", n, err)
+		}
 	}
 }
 

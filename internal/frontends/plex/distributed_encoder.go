@@ -50,13 +50,15 @@ func (s *Server) startPlexHLS(ctx context.Context, viewer *frontend.User, playID
 	if encoder := s.currentPlexEncoder(); encoder != nil {
 		return encoder.StartSegmentedHLS(ctx, viewer, playID, id, req)
 	}
-	if s.transcoder() == nil {
+	transcoder := s.transcoder()
+	if transcoder == nil {
 		return nil, frontend.ErrNotAvailable
 	}
+	playback := s.playback()
 	// A standalone host has no segmented broker to attach the source
 	// revision. Bind it to the exact admitted source URL, which changes
 	// with the playback generation, before enabling opening reuse.
-	if playback := s.playback(); playback != nil && !req.LiveInput && req.ReleaseID != "" {
+	if playback != nil && !req.LiveInput && req.ReleaseID != "" {
 		if ps, ok := playback.Session(playID); ok && ps != nil && ps.SourceReleaseID() == req.ReleaseID &&
 			req.InputURL != "" && playback.InputURL(playID) == req.InputURL {
 			req.ReplaySource = frontend.PlaybackSourceRevision(ps)
@@ -66,7 +68,21 @@ func (s *Server) startPlexHLS(ctx context.Context, viewer *frontend.User, playID
 	if viewer != nil {
 		req.EncoderViewer = viewer.Username
 	}
-	return s.transcoder().StartHLS(ctx, req)
+	if req.InputLease != nil || req.LiveInput {
+		return transcoder.StartHLS(ctx, req)
+	}
+	// Single-node Plex starts here without a segmented broker. Reserve the
+	// same producer scope so retirement can wait for the local reads to drain.
+	lease, err := frontend.ReservePlaybackEncoderInput(ctx, playback, playID)
+	if err != nil {
+		return nil, err
+	}
+	req.InputLease = lease
+	session, err := transcoder.StartHLS(ctx, req)
+	if lease != nil && (err != nil || session == nil) {
+		lease.SealInput()
+	}
+	return session, err
 }
 
 // A local encoder can outlive the request and its underlying play. It keeps
@@ -149,6 +165,23 @@ func (s *Server) forwardPlexMedia(w http.ResponseWriter, r *http.Request, id str
 		return forward.ForwardEncodedMedia(w, r, id)
 	}
 	return false
+}
+
+// answeredByOwner answers a request about a playback that another server of the
+// cluster holds. That server gets the app's request as it came in, and decides
+// itself whether this viewer may have it.
+func (s *Server) answeredByOwner(w http.ResponseWriter, r *http.Request, id string) bool {
+	forward := s.getHost().ForwardSession
+	if forward == nil || id == "" || sanitizeSessionID(id) != id {
+		return false
+	}
+	handled, err := forward(w, r, id)
+	if err == nil {
+		return handled
+	}
+	frontend.SetSessionServerGone(w)
+	writeHTTPError(w, http.StatusServiceUnavailable)
+	return true
 }
 
 // missingPlexMediaID is deliberately narrower than general Plex routing. It is

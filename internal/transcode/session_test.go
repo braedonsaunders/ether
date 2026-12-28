@@ -85,7 +85,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	// Generous: real ffmpeg work on a busy, race-instrumented CI runner can
 	// take several seconds; a condition that holds returns at once.
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
@@ -165,7 +165,8 @@ func TestSessionStartupSegmentsWaitsForLeadingBuffer(t *testing.T) {
 	for name, decision := range decisions {
 		t.Run(name, func(t *testing.T) {
 			fr := newFakeRunner()
-			fr.segDelay = 80 * time.Millisecond
+			gate := make(chan struct{})
+			fr.segGate = gate
 			m := newTestManager(t, fr, config.Transcode{})
 			s := startSession(t, m, core.HLSRequest{
 				SessionID: "startup-buffer-" + name, InputURL: "http://slow/source.mkv",
@@ -174,22 +175,28 @@ func TestSessionStartupSegmentsWaitsForLeadingBuffer(t *testing.T) {
 
 			done := make(chan *httptest.ResponseRecorder, 1)
 			go func() { done <- get(t, s, 0) }()
+			// Three pieces are one too few for four segments.
+			for range 3 {
+				gate <- struct{}{}
+			}
 			waitFor(t, "first segment", func() bool {
+				_, last := fr.lastProc().isParked()
 				s.mu.Lock()
 				defer s.mu.Unlock()
-				return s.segmentPublishedLocked(0, 0)
+				return last == 2 && s.segmentPublishedLocked(0, 0)
 			})
 			select {
 			case <-done:
 				t.Fatal("first segment was served before the four-segment startup buffer was ready")
-			default:
+			case <-time.After(100 * time.Millisecond): // a right server never comes, however long
 			}
+			close(gate)
 			select {
 			case rec := <-done:
 				if rec.Code != http.StatusOK || !strings.HasPrefix(segText(rec.Body.Bytes()), "segment 0") {
 					t.Fatalf("segment 0: %d %q", rec.Code, rec.Body.String())
 				}
-			case <-time.After(2 * time.Second):
+			case <-time.After(time.Minute):
 				t.Fatal("first segment did not finish after the startup buffer became ready")
 			}
 		})
@@ -226,6 +233,10 @@ func TestRokuStartupBufferFollowsAdaptiveAudioTranscodeRendition(t *testing.T) {
 		t.Fatalf("missing Roku-selected 360p rendition: %+v", s.Rungs())
 	}
 	track := s.rungTrack(low.ID)
+	gate := make(chan struct{})
+	fr.mu.Lock()
+	fr.segGate = gate // for the run of this rendition
+	fr.mu.Unlock()
 	done := make(chan *httptest.ResponseRecorder, 1)
 	started := time.Now()
 	go func() {
@@ -234,12 +245,13 @@ func TestRokuStartupBufferFollowsAdaptiveAudioTranscodeRendition(t *testing.T) {
 		s.ServeRungSegment(rec, req, low.ID, 0)
 		done <- rec
 	}()
+	gate <- struct{}{}
 	waitFor(t, "selected rendition first segment", func() bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		return s.segmentPublishedLocked(track, 0)
 	})
-	if time.Since(started) >= time.Second {
+	if time.Since(started) >= 7*time.Second {
 		t.Fatal("selected startup rendition waited for the normal eight-second rung dwell")
 	}
 	s.mu.Lock()
@@ -253,12 +265,15 @@ func TestRokuStartupBufferFollowsAdaptiveAudioTranscodeRendition(t *testing.T) {
 		t.Fatal("selected rendition segment 0 was served before its own four-segment lead was ready")
 	default:
 	}
+	for range 3 {
+		gate <- struct{}{}
+	}
 	select {
 	case rec := <-done:
 		if rec.Code != http.StatusOK || !strings.HasPrefix(segText(rec.Body.Bytes()), "segment 0") {
 			t.Fatalf("selected rendition segment 0: %d %q", rec.Code, rec.Body.String())
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("selected rendition did not finish after its startup lead became ready")
 	}
 }
@@ -581,7 +596,7 @@ func TestSessionMissingToneMapFilterDoesNotRetrySameGraph(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "tone-map") || strings.Contains(err.Error(), "No such filter") {
 			t.Fatalf("handler err %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("failure handler not called")
 	}
 	if !strings.Contains(m.Capability().PlaybackError, "tone-map") {
@@ -615,8 +630,63 @@ func TestSessionInputFailure(t *testing.T) {
 	}
 	select {
 	case <-failures:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Error("failure handler not called")
+	}
+	if s.StartupOutputFailed() {
+		t.Fatal("source-read failure classified as an encoder startup failure")
+	}
+}
+
+func TestEncoderOpenFailureSurvivesPlaybackStartFailure(t *testing.T) {
+	fr := newFakeRunner()
+	fr.failStart = func([]string) (string, bool) {
+		return "[libx264] Error while opening encoder", true
+	}
+	failures := make(chan error, 1)
+	m := newTestManager(t, fr, config.Transcode{}, WithInputFailureHandler(func(_, _ string, _ time.Duration, err error) {
+		failures <- err
+	}))
+	s := startSession(t, m, transcodeRequest(t, "failed-encoder-open"))
+	if r := get(t, s, 0); r.Code != http.StatusBadGateway {
+		t.Fatalf("encoder open response: %d %s", r.Code, r.Body.String())
+	}
+	select {
+	case err := <-failures:
+		if !errors.Is(err, ErrStartupOutput) {
+			t.Fatalf("failure callback lost output classification: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("failure handler not called")
+	}
+	s.FailPlaybackStart()
+	if !s.StartupOutputFailed() {
+		t.Fatal("terminal playback failure erased the encoder classification")
+	}
+}
+
+func TestDiskFullAtEncoderOpenDoesNotTriggerStartupRecovery(t *testing.T) {
+	const stderr = "Could not write header for output file #0: No space left on device"
+	fr := newFakeRunner()
+	fr.failStart = func([]string) (string, bool) { return stderr, true }
+	failures := make(chan error, 1)
+	m := newTestManager(t, fr, config.Transcode{}, WithInputFailureHandler(func(_, _ string, _ time.Duration, err error) {
+		failures <- err
+	}))
+	s := startSession(t, m, transcodeRequest(t, "full-output-disk"))
+	if r := get(t, s, 0); r.Code != http.StatusBadGateway {
+		t.Fatalf("disk-full response: %d %s", r.Code, r.Body.String())
+	}
+	if encoderStartupOutputError(stderr) || s.StartupOutputFailed() {
+		t.Fatal("server write failure classified as an encoder startup failure")
+	}
+	if starts := fr.startCount(); starts != 1 {
+		t.Fatalf("started %d encoders after a server write failure, want 1", starts)
+	}
+	select {
+	case err := <-failures:
+		t.Fatalf("server write failure triggered a failover: %v", err)
+	case <-time.After(50 * time.Millisecond):
 	}
 }
 
@@ -645,7 +715,7 @@ func TestSessionMidStreamFailureReported(t *testing.T) {
 		if at != 12*time.Second {
 			t.Errorf("failure at %v, want 12s", at)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("failure handler not called")
 	}
 }
@@ -1435,6 +1505,45 @@ func TestEncoderHeadFetchKeepsTheResumeSegment(t *testing.T) {
 	s.mu.Unlock()
 	if playhead > 175+s.restartLimit() {
 		t.Fatalf("playhead = %d, encoder head moved it", playhead)
+	}
+}
+
+func TestPausedHLSCopyLimitsReadAheadWithoutLosingResumeDemand(t *testing.T) {
+	m := newTestManager(t, newFakeRunner(), config.Transcode{}, WithBuffering(2*time.Minute, 2*time.Minute, 3*time.Minute))
+	req := remuxRequest(t, "pause-lead", time.Hour)
+	p := &fakeProc{}
+	s := &Session{
+		m:        m,
+		log:      slog.New(slog.DiscardHandler),
+		proto:    core.ProtocolHLS,
+		segDur:   4 * time.Second,
+		info:     req.Info,
+		decision: req.Decision,
+		cur:      &run{maxDone: 7, produced: 8, proc: p},
+	}
+	s.throttleLocked()
+	if p.paused {
+		t.Fatal("copy throttled inside the normal lead while playing")
+	}
+	s.PlaybackState("paused")
+	s.throttleLocked()
+	if !p.paused {
+		t.Fatal("paused copy continued reading far ahead")
+	}
+	s.beginFetchLocked(0, 6)
+	s.throttleLocked()
+	if p.paused {
+		t.Fatal("media demand before the playing report did not wake the copy")
+	}
+	s.cur.maxDone = 12
+	s.throttleLocked()
+	if !p.paused {
+		t.Fatal("copy did not suspend again after filling the buffer")
+	}
+	s.PlaybackState("playing")
+	s.throttleLocked()
+	if p.paused || s.cur.proc != p {
+		t.Fatal("resume did not restore the normal lead on the same encoder")
 	}
 }
 

@@ -28,12 +28,11 @@ func (i *instance) defaultMediaSource(r *http.Request, viewer *frontend.Viewer, 
 	if i.host.Sessions == nil || i.host.Capabilities == nil || listMediaEstimate(r) {
 		return source
 	}
-	dev := device(r)
-	capability, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: viewer, Device: caps.DeviceInfo{Protocol: i.protocol, ClientID: dev.ID, Product: dev.Client, Platform: dev.Platform, DeviceName: dev.DeviceName, Version: dev.Version}, UserAgent: r.UserAgent()})
-	if err != nil {
+	scope, ok := i.listScope(r, viewer)
+	if !ok {
 		return source
 	}
-	planReq := frontend.PlanRequest{Viewer: viewer, Device: dev, Protocol: i.protocol, Item: key, Caps: capability.Client, Intent: frontend.PlayIntent{Estimate: true, Options: frontend.DecideOptions{DirectPlay: true, DirectStream: true}}}
+	planReq := frontend.PlanRequest{Viewer: viewer, Device: scope.Device, Protocol: i.protocol, Item: key, Caps: scope.Caps, Intent: frontend.PlayIntent{Estimate: true, Options: frontend.DecideOptions{DirectPlay: true, DirectStream: true}}}
 	plan, err := i.host.Sessions.Plan(i.identityContext(r), planReq)
 	if err != nil {
 		return source
@@ -43,7 +42,7 @@ func (i *instance) defaultMediaSource(r *http.Request, viewer *frontend.Viewer, 
 	source = i.mediaSourceDTO(id, media)
 	source["SupportsDirectPlay"], source["SupportsDirectStream"], source["SupportsTranscoding"] = plan.DirectPlay, plan.DirectStream, plan.Transcoding
 	if i.protocol == "jellyfin" {
-		if !caps.AndroidMobile(capability.Client) {
+		if !caps.AndroidMobile(scope.Caps) {
 			offerJellyfinStatic(source, planReq.Intent.Options)
 		} else {
 			// Findroid builds its /Videos/.../stream URL for File sources.
@@ -58,8 +57,8 @@ func (i *instance) defaultMediaSource(r *http.Request, viewer *frontend.Viewer, 
 	return source
 }
 
-// warmCachedDetail repeats warmDetail (or warmVersion) for a detail page
-// served from the browse cache. The handler marked the page only when its
+// warmCachedDetail repeats the page open and warmDetail (or warmVersion) for a
+// detail page served from the browse cache. The handler marked the page only when its
 // own conditions held (a movie or episode, not a book), and the cache key
 // covers the URL, credentials and device, so the same warm-up runs again.
 func (i *instance) warmCachedDetail(r *http.Request, w detailWarm) {
@@ -67,7 +66,10 @@ func (i *instance) warmCachedDetail(r *http.Request, w detailWarm) {
 	if err != nil || v == nil {
 		return
 	}
-	i.startDetailWarm(r, v, w)
+	i.host.OpenPage(v.ID, device(r).ID, w.item)
+	if !w.pageOnly {
+		i.startDetailWarm(r, v, w)
+	}
 }
 
 func (i *instance) startDetailWarm(r *http.Request, viewer *frontend.Viewer, w detailWarm) {
@@ -102,7 +104,10 @@ func (i *instance) warmDetail(r *http.Request, viewer *frontend.Viewer, key fron
 	}
 	warmer.WarmDetail(i.identityContext(r), frontend.PlanRequest{
 		Viewer: viewer, Device: dev, Protocol: i.protocol, Item: key, Caps: capability.Client,
-		Intent: frontend.PlayIntent{ReadTracks: r.Method == http.MethodGet && fieldSet(r)["mediasources"]},
+		// A Jellyfin item read answers with every field, so players do not name
+		// MediaSources. Request and statistics tools read items too, but play none.
+		Intent: frontend.PlayIntent{ReadTracks: r.Method == http.MethodGet &&
+			(fieldSet(r)["mediasources"] || i.protocol == "jellyfin" && caps.JellyfinPlayer(dev.Client))},
 	})
 }
 
@@ -122,6 +127,7 @@ func (i *instance) warmVersion(r *http.Request, viewer *frontend.Viewer, key fro
 	warmer.WarmDetail(i.identityContext(r), frontend.PlanRequest{
 		Version: handle, ResolvedRelease: release,
 		Viewer: viewer, Device: dev, Protocol: i.protocol, Item: key, Caps: capability.Client,
-		Intent: frontend.PlayIntent{ExactVersion: true, ReadTracks: r.Method == http.MethodGet && fieldSet(r)["mediasources"]},
+		Intent: frontend.PlayIntent{ExactVersion: true, ReadTracks: r.Method == http.MethodGet &&
+			(fieldSet(r)["mediasources"] || (i.protocol == "jellyfin" && isJellyfinWebClient(dev.Product)))},
 	})
 }

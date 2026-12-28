@@ -9,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // DefaultSubscriberBuffer is the bounded channel capacity given to subscribers
@@ -30,6 +32,9 @@ type BusOptions struct {
 	// OnDrop is invoked (synchronously, must not block) whenever a subscriber
 	// buffer overflows and an event is dropped.
 	OnDrop func(subscriber string, ev Envelope)
+	// VideoConversionOff says why this server doesn't convert video for a viewer.
+	// Empty: it does, and the app asked for a play without conversion.
+	VideoConversionOff func(viewer *core.User) string
 }
 
 // SubscriptionOptions configures one Bus subscriber.
@@ -215,7 +220,10 @@ func (b *Bus) Publish(ev Envelope) {
 		b.mu.RUnlock()
 		return
 	}
-	b.markPlaybackAttempt(&ev)
+	if b.markPlaybackAttempt(&ev) {
+		b.mu.RUnlock()
+		return
+	}
 	b.published.Add(1)
 	targets := make([]*Subscription, 0, len(b.subs))
 	for _, sub := range b.subs {
@@ -329,6 +337,14 @@ func (s *Subscription) Stats() SubscriberStats {
 		Queued:    len(s.ch),
 		Capacity:  cap(s.ch),
 	}
+}
+
+// Accepted returns a delivery checkpoint. The exclusive lock ensures that all
+// sends already visible to the worker have published their counters.
+func (s *Subscription) Accepted() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.delivered.Load()
 }
 
 func (s *Subscription) closeChannel() {

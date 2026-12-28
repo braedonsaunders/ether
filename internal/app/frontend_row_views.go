@@ -2,11 +2,13 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"time"
 
 	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
 	"github.com/braedonsaunders/ether/internal/availability"
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -18,7 +20,11 @@ func (a *App) newRowViews(protocol core.Protocol, rows *experience.RowsService, 
 	if len(live) > 0 {
 		liveFn = live[0]
 	}
-	d := experience.RuntimeRowViews{DB: a.db, PendingWatch: a.state.PendingWatchRevision, Protocol: protocol, Receipts: receipts, Visibility: visibility, Libraries: libraries, LiveLibraries: liveFn, Active: a.users.PolicyUser, CachedGet: a.cachedOrLocalPersonalGet, CachedGetMany: a.cachedOrLocalPersonalGetMany, Playlists: a.playlists, Situation: situationFor, ScopeLibrary: a.withArrLibraryScope,
+	d := experience.RuntimeRowViews{DB: a.db, PendingWatch: a.state.PendingWatchMembershipRevision, Protocol: protocol, Receipts: receipts, Visibility: visibility, Libraries: libraries, LiveLibraries: liveFn, Active: a.users.PolicyUser, CachedGet: func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+		return a.cachedOrLocalPersonalGet(core.WithLiveApp(ctx, string(protocol)), key)
+	}, CachedGetMany: func(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+		return a.cachedOrLocalPersonalGetMany(core.WithLiveApp(ctx, string(protocol)), keys)
+	}, Playlists: a.playlists, Situation: situationFor, ScopeLibrary: a.withArrLibraryScope,
 		Snapshot: func(ctx context.Context, request frontend.RowRequest, situation core.HomeSituation) ([]frontend.Row, error) {
 			result, err := snapshotRowCandidates(ctx, rows, request, situation, protocol)
 			if err == nil && request.Placement == frontend.PlacementHome {
@@ -30,7 +36,9 @@ func (a *App) newRowViews(protocol core.Protocol, rows *experience.RowsService, 
 		d.Collections = a.collections
 	}
 	if a.availability != nil {
-		d.CurrentAvailable = a.availability.FilterDiscoveryCurrent
+		d.CurrentAvailable = func(ctx context.Context, items []core.Title) []core.Title {
+			return a.availability.FilterDiscoveryCurrent(frontend.WithPublishedAvailability(ctx), items)
+		}
 	}
 	if a.episodeorder != nil {
 		d.CachedVirtualSeason = a.episodeorder.CachedVirtualSeason
@@ -55,6 +63,19 @@ func (a *App) newRowViews(protocol core.Protocol, rows *experience.RowsService, 
 			offers := a.cfg.Read().Frontends["vela"].CapabilitiesRevision
 			return revision + "." + strconv.FormatUint(offers, 10), nil
 		}
+		d.Saved = &experience.SavedListings{Store: a.personalHomeDisk(), Background: a.background.Start,
+			Rights: func(ctx context.Context, viewer *core.User) (string, error) {
+				rights, _, err := a.savedPageInputs(ctx, viewer)
+				if err != nil {
+					return "", err
+				}
+				_, limits := a.homeSettings(a.cfg.Generation())
+				return rights + "." + strconv.FormatUint(limits, 36), nil
+			},
+			Counts: a.velaRowCounts, Busy: a.somebodyWaits,
+			Read: func(ctx context.Context) context.Context {
+				return core.WithLocalResponse(catalog.WithReadWaitBudget(ctx, 0))
+			}}
 		if now := a.fixtureClock(); now != nil {
 			d.Situation = func(req frontend.RowRequest) core.HomeSituation {
 				return situationAt(req, now())
@@ -69,18 +90,45 @@ func snapshotRowCandidates(ctx context.Context, rows *experience.RowsService, re
 }
 
 func rowSnapshotContext(ctx context.Context, situation core.HomeSituation) context.Context {
+	ctx = frontend.WithPublishedAvailability(ctx)
+	ctx = catalog.WithPageTitleSnapshots(ctx)
 	return availability.WithDiscoveryMemo(livetv.WithChannelMemo(context.WithValue(ctx, experienceSituationKey{}, situation)))
 }
 
-func (a *App) velaHomeRowsRevision(ctx context.Context, viewer *core.User) string {
-	rev := ""
+// velaRowCounts counts the changes to what can be on Vela's rows. The titles themselves are
+// counted in the database (experience.ReadVelaHomeRevision). The catalogue's own generation also
+// moves with each picture and summary, such as those a Home asks for itself.
+func (a *App) velaRowCounts() string {
+	f := a.browseFreshness()
 	if a.availability != nil {
-		rev = a.availability.HomeRowsRevision(ctx, a.homeAvailabilityWindows(ctx, viewer))
+		f.Availability = a.availability.PublishedVisibilityGeneration()
 	}
-	if a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() {
-		rev += "." + a.livetv.HomeOnNowRevision(core.WithLiveApp(ctx, "vela"), viewer)
+	return fmt.Sprint(f.Availability, f.Libraries, f.KindSync, f.HomeLook)
+}
+
+func (a *App) velaHomeRowsRevision(ctx context.Context, viewer *core.User) string {
+	return a.homeRowsRevision(ctx, viewer, "vela")
+}
+
+func (a *App) homeRowsRevision(ctx context.Context, viewer *core.User, protocol core.Protocol) string {
+	if frontend.OmitHomeRowsRevision(ctx) {
+		return ""
+	}
+	rev := a.availabilityHomeRowsRevision(ctx, viewer)
+	if protocol == "vela" && a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() {
+		liveCtx := core.WithLiveApp(ctx, "vela")
+		rev += "." + a.livetv.HomeOnNowRevision(liveCtx, viewer) + "." + a.livetv.LiveHomeRevision(liveCtx, viewer)
 	}
 	return rev
+}
+
+func (a *App) availabilityHomeRowsRevision(ctx context.Context, viewer *core.User) string {
+	if a.availability == nil {
+		return ""
+	}
+	return a.availability.HomeRowsRevision(ctx, func() []availability.HomeWindow {
+		return a.homeAvailabilityWindows(ctx, viewer)
+	})
 }
 
 type rowViewCollectionSource = experience.RowViewCollectionSource
@@ -134,11 +182,11 @@ func (a *App) withArrLibraryScope(ctx context.Context, viewer *core.User, viewID
 		return ctx
 	}
 	lib, err := a.libraries.Get(ctx, core.LibraryID(id))
-	if err != nil || lib.Hidden || (!lib.ArrBacked() && lib.Source != core.LibraryLocalFolders) {
+	if err != nil || lib.Hidden || (!lib.ArrBacked() && !lib.FolderOnly()) {
 		return ctx
 	}
 	sources := lib.Sources
-	if lib.Source == core.LibraryLocalFolders {
+	if lib.FolderOnly() {
 		sources = []string{core.LocalCatalogueSource(lib.ID)}
 	}
 	return core.WithLibraryVisibilityScope(ctx, core.Filter{Type: lib.MediaType, CatalogueSources: sources})

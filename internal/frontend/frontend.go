@@ -51,9 +51,20 @@ type ListenerSpec struct {
 	Address    string `json:"address"`
 	PathPrefix string `json:"pathPrefix,omitempty"`
 	TLS        bool   `json:"tls"`
-	// Shared means the app supplies this listener; the manager must not bind it.
+	// Shared mounts PathPrefix on the main listener without binding a new port.
 	Shared bool `json:"shared,omitempty"`
+	// SharedOnDedicated mounts PathPrefix on other frontends' dedicated
+	// listeners without binding a new port.
+	SharedOnDedicated bool `json:"sharedOnDedicated,omitempty"`
 }
+
+// DedicatedSharedRouteMatcher limits a shared mount on another frontend's
+// dedicated listener to paths the sharing frontend owns. It does not authorize
+// requests; the selected handler still performs all access checks.
+type DedicatedSharedRouteMatcher interface {
+	MatchesDedicatedSharedRoute(path string) bool
+}
+
 type Status struct {
 	WebPlayerReady     bool      `json:"webPlayerReady,omitempty"`
 	Mounted            bool      `json:"mounted"`
@@ -493,15 +504,31 @@ type ViewerReports interface {
 	ReportPlay(context.Context, *Viewer, string, string, string) error
 }
 
+// VelaPlayback joins a public Vela session and device to its current play.
+type VelaPlayback struct {
+	SessionID string
+	DeviceID  string
+	Playback  *PlaySession
+}
+
 type Host struct {
-	ViewerReports ViewerReports
+	// VelaPlayback reads visible Vela activity for the authenticated requester.
+	VelaPlayback            func(context.Context, *Viewer) []VelaPlayback
+	HomePlaylists           HomePlaylistReader
+	ReportHomeSourceFailure func(HomeSourceIssue)
+	ViewerReports           ViewerReports
 	// AwaitingDigitalRelease reads local evidence for release-date messaging.
 	AwaitingDigitalRelease  func(context.Context, Title) bool
 	AwaitingDigitalReleases func(context.Context, []Title) (map[RatingKey]bool, error)
 	ClientLaunch            ClientLaunch
 	// Support is an owner-initiated, bounded capture; nil disables recording.
-	Support    *diagnostics.Recorder
-	Experience Experience
+	Support           *diagnostics.Recorder
+	ClientDiagnostics ClientDiagnostics
+	// KeepClientLog stores an uploaded client log and returns its file name.
+	// Nil keeps none; an error must not fail the upload.
+	KeepClientLog func(context.Context, ClientLog) (string, error)
+	Experience    Experience
+	TitleNames    *TitleNameSearch
 	// TitleDetails supplies optional plugin-owned detail sections on item pages.
 	TitleDetails       TitleDetailSource
 	ReleaseCalendar    ReleaseCalendar
@@ -518,10 +545,15 @@ type Host struct {
 	LiveEvents         LiveEvents
 	Screens            Screens
 	VirtualPaths       VirtualPaths
+	LibraryScanner     LibraryScanner
 	Sessions           Sessions
-	LastPlayedSource   LastPlayedSourceReader
-	SourceOffers       SourceOffers
-	VersionHandles     VersionHandles
+	// ForwardSession answers a request by the server of the cluster that holds
+	// the playback session with this ID. False without an error: nobody does, or
+	// it belongs to another frontend.
+	ForwardSession   func(http.ResponseWriter, *http.Request, string) (bool, error)
+	LastPlayedSource LastPlayedSourceReader
+	SourceOffers     SourceOffers
+	VersionHandles   VersionHandles
 	// Editions lists locally probed copies of one title. It is empty when the
 	// process has no local media manifest, and it must not search the network.
 	Editions Editions
@@ -648,8 +680,33 @@ type Host struct {
 	// catalogue changes can alter the policy's admission decisions.
 	LineupPolicy       func(viewerID int64) (revision int64, judged bool)
 	LineupBoundary     func(context.Context, time.Time) (time.Time, error)
+	BrowseBoundary     func(context.Context, time.Time) (time.Time, error)
 	ObserveLineupBuild func(context.Context, func(context.Context) error) error
 	PageFreshness      func() PageFreshness
+	// SavedPageInputs names the libraries and the viewer's limits by what
+	// they are, and the saved layout of Home. The counters of PageFreshness begin anew
+	// with each start, so a page that was saved before is compared with these. Nil keeps
+	// no page beyond the end of the server.
+	SavedPageInputs func(context.Context, *Viewer) (rights, layout string, err error)
+	// SavedPageTitles names, as the database counts them, all changes that can take a title
+	// from a viewer with limits. A saved page with the same name shows nothing they may not
+	// see now, except for ratings that Plex gave since (RatingsSince).
+	SavedPageTitles func(context.Context) (string, error)
+	RatingsSince    func(ctx context.Context, since time.Time, keys []RatingKey) (bool, error)
+	// RatedAbove returns those of keys that have a rating from Plex above maxRating, also one
+	// that doesn't count because the title isn't proven to be the one Plex means.
+	RatedAbove func(ctx context.Context, keys []RatingKey, maxRating string) ([]RatingKey, error)
+	// ShownRows names for each row of a Home that was made before what the owner's layout
+	// has for it now, without its place. One that is not on it any more has no name, and one
+	// that was changed has another. layout is that of SavedPageInputs.
+	ShownRows func(ctx context.Context, viewer *Viewer, ids []string) (names map[string]string, layout string)
+	// StrictViewer reports a viewer with limits or rules of their own, for whom a
+	// change to a title can mean that they may no longer see it. Nil: unknown.
+	StrictViewer func(*Viewer) bool
+	// BeginPageBuild counts a page that is being built as a waiting client until
+	// done is called, also when its request has ended. Nil counts nothing.
+	BeginPageBuild         func() (done func())
+	RecommendationRevision func(viewerID int64) uint64
 	// CollectionRevision changes independently of the catalogue generation.
 	CollectionRevision func(context.Context) (string, error)
 	ProfileRowPages    ProfileRowPages
@@ -681,8 +738,8 @@ func (h Host) Origin(r *http.Request) (clientnet.RequestOrigin, bool) {
 	return clientnet.Origin(r)
 }
 
-// PersonalHomeStore persists one viewer's personalized library list.
-// The body is an opaque JSON document owned by the Media Browser frontend.
+// PersonalHomeStore persists what a frontend shows a viewer first after a start.
+// The body is an opaque JSON document owned by that frontend.
 type PersonalHomeStore interface {
 	LoadPersonalHome(ctx context.Context, protocol string, viewerID int64, config string) ([]byte, error)
 	SavePersonalHome(ctx context.Context, protocol string, viewerID int64, config string, body []byte) error
@@ -693,7 +750,24 @@ type PersonalHomeStore interface {
 // the cached body.
 type PageFreshness struct {
 	Catalog, Config, Layout, Watch, Favorite, Hidden, Listed, Images, Grants, Accounts, Safety, Libraries, KindSync, Screens uint64
-	Availability, EpisodeOrder                                                                                               uint64
+	LayoutSettings                                                                                                           uint64 // Saved layout changes, separate from generated row content.
+	Availability, EpisodeOrder, PlaybackPins                                                                                 uint64
+	// LibraryRights and AccountAccess are Libraries and Accounts without what
+	// says nothing about who may see what: other titles in a library, a new
+	// picture, another language.
+	LibraryRights, AccountAccess uint64
+	// HomeLook and HomeLimits name, by content, the settings a Home depends on
+	// (config.Config.HomeSettings). Config counts every change to any setting.
+	HomeLook, HomeLimits uint64
+}
+
+// HomeSettings returns HomeLook and HomeLimits. For a host that does not tell them every
+// setting is one of the limits.
+func (f PageFreshness) HomeSettings() (look, limits uint64) {
+	if f.HomeLook|f.HomeLimits == 0 {
+		return 0, f.Config
+	}
+	return f.HomeLook, f.HomeLimits
 }
 
 // VirtualPathGeneration selects the inputs shared by both virtual path indexes.

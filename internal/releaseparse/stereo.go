@@ -62,12 +62,26 @@ func stereoName(stem, spaced string, year, episode, airDate, metadata int) (layo
 	words := stereoWords(suffix)
 	for i := 0; i < len(words); {
 		next, n := stereoToken(words[i:])
+		if layout == "" && n == 1 && titleGoesOnTo(suffix, words, i) {
+			next = ""
+		}
 		if next != "" && (layout == "" || layout == "3D") {
 			layout = next
 		}
 		i += max(n, 1)
 	}
 	return layout, title
+}
+
+// titleGoesOnTo reports an ordinary word among the 3D tags that ends a title written
+// around its year or episode number ("Name 2 2026 Part 1 On Tab 1080p"): two words or
+// more stand between the number and it, and none of them is a tag.
+func titleGoesOnTo(suffix string, words []string, at int) bool {
+	if at < 3 || words[at] != "TAB" && words[at] != "OU" {
+		return false
+	}
+	between := suffix[:stereoWord.FindAllStringIndex(suffix, at+1)[at][0]]
+	return !releaseMarkerIn(between) && !hasAudioOrLanguageTag(between)
 }
 
 var stereoWord = regexp.MustCompile(`[\pL\pN]+`)
@@ -180,6 +194,19 @@ func AutoStereo(layout string, mode string, caps core.ClientCaps) bool {
 }
 
 func IsStereo(layout string) bool { return layout != "" && layout != "2D" }
+
+// KindAutoSource permits an opted-in plugin item to use stereo on an unset
+// profile. Explicit modes and device restrictions retain their usual meaning.
+func KindAutoSource(layout string, allowStereo bool, policy core.KindStereoPolicy) bool {
+	if !IsStereo(layout) {
+		return !allowStereo || policy.Mode != core.ThreeDRequire
+	}
+	mode := policy.Mode
+	if allowStereo && mode == "" {
+		mode = core.ThreeDPrefer
+	}
+	return AutoStereo(layout, mode, policy.Client)
+}
 
 // StereoName recognizes layout metadata in a release or a file's basename.
 func StereoName(name string) string {

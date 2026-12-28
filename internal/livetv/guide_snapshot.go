@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -12,6 +14,8 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
+	"github.com/braedonsaunders/ether/internal/store"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -19,7 +23,9 @@ const (
 	virtualGuideRefreshEvery = 30 * time.Second
 	virtualGuideRefreshLimit = time.Minute
 	virtualGuideIdleWindow   = 15 * time.Minute
-	virtualGuideColdWait     = 5 * time.Second
+	// guideAnswerWait is how long a guide that somebody looks at waits for own
+	// channels that have no schedule yet.
+	guideAnswerWait = 3 * time.Second
 )
 
 // errVirtualGuidePreparing marks cold virtual or personal guide snapshots as a
@@ -40,6 +46,55 @@ type virtualGuideSnapshot struct {
 type virtualGuideFlight struct {
 	done chan struct{}
 	err  error
+	// The guide state the flight builds for. A caller joins it only if that
+	// state is at least as new as its own (see startChannelPrep).
+	epoch    int64
+	revision uint64
+	// wanted closes when somebody waits for the flight (see want). prior is
+	// the flight that has to end before this one starts.
+	wanted     chan struct{}
+	wantedOnce sync.Once
+	prior      *virtualGuideFlight
+	// ahead says that the flight began for somebody who may come. It stands back for the
+	// people who wait for a page, until it is missing on one of them (miss).
+	ahead  bool
+	missed atomic.Bool
+}
+
+// guideStandsBack is how long a guide made ahead stands back at most.
+const guideStandsBack = 30 * time.Second
+
+// miss lets the flight, and the ones before it, begin: a page lacks this channel.
+func (f *virtualGuideFlight) miss() {
+	for ; f != nil; f = f.prior {
+		f.missed.Store(true)
+	}
+}
+
+// missGuides does so for all guides: a Home waits for the channels that a check made ahead
+// is working out.
+func (s *Service) missGuides() {
+	s.virtualGuide.mu.RLock()
+	defer s.virtualGuide.mu.RUnlock()
+	for _, f := range s.virtualGuide.inflight {
+		f.miss()
+	}
+}
+
+// standBack waits before a guide made ahead takes a place, while people wait for a page.
+func (s *Service) standBack(ctx context.Context, f *virtualGuideFlight) error {
+	if !f.ahead {
+		return ctx.Err()
+	}
+	return store.GiveWay(store.WithClientWaiting(ctx, f.missed.Load), s.o.DB, guideStandsBack)
+}
+
+// want lets the flight, and the ones before it, use the places kept for people.
+func (f *virtualGuideFlight) want() {
+	f.miss()
+	for ; f != nil && f.wanted != nil; f = f.prior {
+		f.wantedOnce.Do(func() { close(f.wanted) })
+	}
 }
 
 type virtualGuideCache struct {
@@ -48,6 +103,7 @@ type virtualGuideCache struct {
 	epoch          int64
 	revision       uint64
 	lastDemand     time.Time
+	ratingBounds   *scheduleRatingBounds
 	channelDemand  map[string]time.Time
 	timelineDemand map[string]time.Time
 	timeline       map[string]*virtualGuideSnapshot
@@ -55,8 +111,8 @@ type virtualGuideCache struct {
 	inflight       map[string]*virtualGuideFlight
 	prepOnce       sync.Once
 	prepSem        chan struct{}
+	peopleSem      chan struct{}
 	wake           chan struct{}
-	refreshPending atomic.Bool
 	builds         atomic.Int64 // snapshot builds, for idle-cost checks
 }
 
@@ -74,19 +130,63 @@ func (g *snapshotLoadGate) acquire(ctx context.Context) error {
 
 func (g *snapshotLoadGate) release() { g.gate.Release(1) }
 
-func (s *Service) acquirePrepSlot(ctx context.Context) (func(), error) {
+// Guides are made two at a time. A channel that somebody waits for doesn't stand
+// behind those two, which can be held up: it may also take one of four places that
+// background work never gets. A channel takes one place, however many people wait.
+const (
+	guidePrepPlaces   = 2
+	guidePeoplePlaces = 4
+)
+
+func (s *Service) initPrepPlaces() {
 	s.virtualGuide.prepOnce.Do(func() {
-		s.virtualGuide.prepSem = make(chan struct{}, 2)
+		s.virtualGuide.prepSem = make(chan struct{}, guidePrepPlaces)
+		s.virtualGuide.peopleSem = make(chan struct{}, guidePeoplePlaces)
 	})
+}
+
+// acquirePrepSlot waits for a place. Once wanted is closed, one of the places for
+// people will do as well.
+func (s *Service) acquirePrepSlot(ctx context.Context, wanted <-chan struct{}) (func(), error) {
+	s.initPrepPlaces()
+	shared, people := s.virtualGuide.prepSem, s.virtualGuide.peopleSem
 	select {
-	case s.virtualGuide.prepSem <- struct{}{}:
-		return func() { <-s.virtualGuide.prepSem }, nil
+	case shared <- struct{}{}:
+		return func() { <-shared }, nil
+	case <-wanted:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	select {
+	case shared <- struct{}{}:
+		return func() { <-shared }, nil
+	case people <- struct{}{}:
+		return func() { <-people }, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 }
 
+type backgroundGuideKey struct{}
+
+// ForBackgroundGuide marks work that nobody waits for. A guide it asks for keeps
+// to the places for background work.
+func ForBackgroundGuide(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundGuideKey{}, true)
+}
+
+// IsBackgroundGuide tells whether ctx is marked so.
+func IsBackgroundGuide(ctx context.Context) bool {
+	return ctx.Value(backgroundGuideKey{}) != nil
+}
+
 func (s *Service) waitVirtualGuideInflight() {
+	s.personalMu.Lock()
+	plans := slices.Collect(maps.Values(s.personalPlans))
+	s.personalMu.Unlock()
+	for _, p := range plans {
+		<-p.done
+	}
 	for {
 		s.virtualGuide.mu.RLock()
 		var flight *virtualGuideFlight
@@ -125,6 +225,19 @@ func (s *Service) virtualGuideActive(now time.Time) bool {
 // demandedVirtualChannels filters the live worker's lineup to channels a
 // viewer requested recently. Offline builds can still compile a whole lineup.
 func (s *Service) demandedVirtualChannels(channels []Channel, now time.Time, timeline bool) []Channel {
+	demanded := s.demandedChannelIDs(now, timeline)
+	var requested []Channel
+	for _, c := range channels {
+		if demanded[c.ID] && c.Enabled {
+			requested = append(requested, c)
+		}
+	}
+	return requested
+}
+
+// demandedChannelIDs is the set of channels viewers asked the guide worker
+// for within the idle window, or are watching (timeline excepted).
+func (s *Service) demandedChannelIDs(now time.Time, timeline bool) map[string]bool {
 	var watching map[string]bool
 	if !timeline {
 		watching = s.activeWatchedChannels()
@@ -135,18 +248,44 @@ func (s *Service) demandedVirtualChannels(channels []Channel, now time.Time, tim
 	if timeline {
 		demand = s.virtualGuide.timelineDemand
 	}
+	ids := make(map[string]bool, len(demand)+len(watching))
 	for id, last := range demand {
 		if now.Sub(last) >= virtualGuideIdleWindow {
 			delete(demand, id)
+			continue
+		}
+		ids[id] = true
+	}
+	for id, ok := range watching {
+		if ok {
+			ids[id] = true
 		}
 	}
-	var requested []Channel
-	for _, c := range channels {
-		if _, ok := demand[c.ID]; (ok || watching[c.ID]) && c.Enabled {
-			requested = append(requested, c)
+	return ids
+}
+
+// demandedChannels reads, by ID, the enabled channels viewers asked the
+// guide worker for, in lineup order. A demand-driven refresh never decodes
+// the whole lineup: that snapshot is loaded by the requests that list it,
+// so a viewer's request never depends on whether this worker got there
+// first.
+func (s *Service) demandedChannels(ctx context.Context, now time.Time, timeline bool) ([]Channel, error) {
+	ids := slices.Sorted(maps.Keys(s.demandedChannelIDs(now, timeline)))
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	byID, err := s.ownChannels(ctx, ids, make(map[string]Channel, len(ids)))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Channel, 0, len(byID))
+	for _, id := range ids {
+		if c, ok := byID[id]; ok && c.Enabled {
+			out = append(out, c)
 		}
 	}
-	return requested
+	sortChannels(out)
+	return out, nil
 }
 
 func (s *Service) noteVirtualGuideDemand(id string, timeline bool) {
@@ -170,9 +309,44 @@ func (s *Service) noteVirtualGuideDemand(id string, timeline bool) {
 	s.virtualGuide.mu.Unlock()
 	if wakeGuide {
 		s.wakeVirtualGuide()
-		s.wakeBreakLoop()
 		s.wakePersonalLoop()
 	}
+}
+
+// noteLineupDemand is noteVirtualGuideDemand for all own channels of cs at once. The
+// guide worker takes away the guides that nobody asked for: if it woke after the first
+// of them, the others' could be gone before this reader came to them. So a reader says
+// what it reads before it looks which guides are there.
+func (s *Service) noteLineupDemand(cs []Channel) {
+	now, wake := s.o.Now(), false
+	s.virtualGuide.mu.Lock()
+	if s.virtualGuide.channelDemand == nil {
+		s.virtualGuide.channelDemand = make(map[string]time.Time)
+	}
+	for _, c := range cs {
+		if c.Kind == "virtual" && c.Enabled {
+			last := s.virtualGuide.channelDemand[c.ID]
+			wake = wake || last.IsZero() || now.Sub(last) >= virtualGuideIdleWindow
+			s.virtualGuide.channelDemand[c.ID], s.virtualGuide.lastDemand = now, now
+		}
+	}
+	s.virtualGuide.mu.Unlock()
+	if wake {
+		s.wakeVirtualGuide()
+		s.wakePersonalLoop()
+	}
+}
+
+// withGuides are those of cs whose guide is there and up to date.
+func (s *Service) withGuides(cs []Channel, epoch int64) (out []Channel) {
+	s.virtualGuide.mu.RLock()
+	defer s.virtualGuide.mu.RUnlock()
+	for _, c := range cs {
+		if e := s.virtualGuide.entries[c.ID]; e != nil && e.epoch == epoch && e.revision == s.virtualGuide.revision {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func (s *Service) evictIdleVirtualGuide(now time.Time) bool {
@@ -221,9 +395,6 @@ func (s *Service) virtualGuideLoop() {
 	}
 	defer timer.Stop()
 	for {
-		if s.virtualGuide.refreshPending.Swap(false) {
-			s.invalidateGuide()
-		}
 		now := s.o.Now()
 		if !s.virtualGuideActive(now) {
 			s.evictIdleVirtualGuide(now)
@@ -284,20 +455,35 @@ func (s *Service) publishVirtualGuideEntry(ctx context.Context, id string, epoch
 	if epoch > s.virtualGuide.epoch {
 		s.virtualGuide.epoch = epoch
 	}
+	if prior := s.virtualGuide.entries[id]; prior != nil && (prior.epoch > epoch || prior.epoch == epoch && prior.revision > published.revision) {
+		// A build for an older guide state finished after a newer one: the
+		// newer snapshot stays.
+		s.virtualGuide.mu.Unlock()
+		return
+	}
 	s.virtualGuide.entries[id] = &published
 	s.virtualGuide.mu.Unlock()
+	s.noteGuideWarmed(id) // its search index is no part of a Home
 	if err := s.indexVirtualSearchSnapshot(ctx, id, &published); err != nil && ctx.Err() == nil {
 		s.o.Logger.Warn("virtual guide search index failed", "channel", id, "error", err)
 	}
 }
 
-func (s *Service) startChannelPrep(c Channel, epoch int64, revision uint64, now time.Time, compiled *guideCompileCache, users []core.User) *virtualGuideFlight {
+// startChannelPrep starts the flight for a channel's guide, or returns the one there is. One
+// that stands back begins once somebody asks who doesn't ask ahead.
+func (s *Service) startChannelPrep(c Channel, epoch int64, revision uint64, now time.Time, compiled *guideCompileCache, ahead bool) *virtualGuideFlight {
 	lifetime := s.serviceContext()
 	s.virtualGuide.mu.Lock()
-	if f := s.virtualGuide.inflight[c.ID]; f != nil {
-		s.virtualGuide.mu.Unlock()
-		return f
+	prior := s.virtualGuide.inflight[c.ID]
+	if !ahead {
+		prior.miss()
 	}
+	if prior != nil && (prior.epoch > epoch || prior.epoch == epoch && prior.revision >= revision) {
+		s.virtualGuide.mu.Unlock()
+		return prior
+	}
+	// A prep already running for an older guide state cannot satisfy this
+	// one (an invalidation came after it started): build again after it.
 	if lifetime == nil || lifetime.Err() != nil || !s.hasChannels.Load() {
 		s.virtualGuide.mu.Unlock()
 		f := &virtualGuideFlight{done: make(chan struct{}), err: context.Canceled}
@@ -307,29 +493,79 @@ func (s *Service) startChannelPrep(c Channel, epoch int64, revision uint64, now 
 	if s.virtualGuide.inflight == nil {
 		s.virtualGuide.inflight = map[string]*virtualGuideFlight{}
 	}
-	f := &virtualGuideFlight{done: make(chan struct{})}
+	f := &virtualGuideFlight{done: make(chan struct{}), epoch: epoch, revision: revision, wanted: make(chan struct{}), prior: prior, ahead: ahead}
 	s.virtualGuide.inflight[c.ID] = f
 	s.virtualGuide.mu.Unlock()
 
 	go func() {
-		defer func() {
-			s.virtualGuide.mu.Lock()
-			if s.virtualGuide.inflight[c.ID] == f {
-				delete(s.virtualGuide.inflight, c.ID)
+		defer s.guideFlightDone(c.ID, f)
+		if prior != nil {
+			select {
+			case <-prior.done:
+			case <-lifetime.Done():
+				f.err = lifetime.Err()
+				return
 			}
-			close(f.done)
-			s.virtualGuide.mu.Unlock()
-		}()
+		}
+		if f.err = s.standBack(lifetime, f); f.err != nil {
+			return
+		}
+		if ahead {
+			s.noteVirtualGuideDemand(c.ID, false) // not before: it wakes the worker, who doesn't stand back
+		}
 		ctx, cancel := context.WithTimeout(lifetime, virtualGuideRefreshLimit)
 		defer cancel()
-		f.err = s.warmSingleVirtualChannel(ctx, c, epoch, revision, now, compiled, users)
+		f.err = s.warmSingleVirtualChannel(ctx, c, epoch, revision, now, compiled, f.wanted)
 	}()
 	return f
 }
 
-func (s *Service) warmSingleVirtualChannel(ctx context.Context, c Channel, epoch int64, revision uint64, now time.Time, compiled *guideCompileCache, preloadedUsers []core.User) error {
+// othersWarm reports whether the guide of another channel is being made. Whoever reads
+// several channels has all their guides made together.
+func (s *Service) othersWarm(channel string) bool {
+	s.virtualGuide.mu.RLock()
+	defer s.virtualGuide.mu.RUnlock()
+	for id, flight := range s.virtualGuide.inflight {
+		if id != channel && flight.wanted != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// guideFlightDone ends a flight. After the last one Home is told at once what is there.
+func (s *Service) guideFlightDone(channel string, f *virtualGuideFlight) {
+	s.virtualGuide.mu.Lock()
+	if s.virtualGuide.inflight[channel] == f {
+		delete(s.virtualGuide.inflight, channel)
+	}
+	close(f.done)
+	s.virtualGuide.mu.Unlock()
+	if !s.othersWarm(channel) {
+		s.ringForGuides()
+	}
+}
+
+func (s *Service) warmSingleVirtualChannel(ctx context.Context, c Channel, epoch int64, revision uint64, now time.Time, compiled *guideCompileCache, wanted <-chan struct{}) error {
+	if !s.WorkAllowed() && s.o.PlacedGuide != nil {
+		release, err := s.acquirePrepSlot(ctx, wanted)
+		if err != nil {
+			return err
+		}
+		defer release()
+		wire, err := s.placedGuide(ctx, c.ID, wanted)
+		if err != nil {
+			return err
+		}
+		s.publishVirtualGuideEntry(ctx, c.ID, epoch, wire.cache(c, revision))
+		return nil
+	}
 	s.ensureChannelReels(ctx, c)
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var err error
+	if c.lengths, err = s.channelLengths(ctx, c.ID, epoch); err != nil {
 		return err
 	}
 	if c.Personal == nil {
@@ -354,30 +590,17 @@ func (s *Service) warmSingleVirtualChannel(ctx context.Context, c Channel, epoch
 			}
 		}
 	}
-	release, err := s.acquirePrepSlot(ctx)
+	release, err := s.acquirePrepSlot(ctx, wanted)
 	if err != nil {
 		return err
 	}
 	defer release()
 
 	if c.Personal != nil {
+		// Only its place in the lineup: each viewer's plan is made when they look
+		// (planPersonal).
 		if err := s.backfillPersonalIndex(ctx); err != nil {
 			return err
-		}
-		users := preloadedUsers
-		if users == nil && s.o.Users != nil && s.o.Picker != nil {
-			users, err = s.o.Users.Users(ctx)
-			if err != nil {
-				return err
-			}
-		}
-		for i := range users {
-			user := &users[i]
-			if s.allowed(ctx, user, c, nil) {
-				if err := s.buildPersonal(ctx, s.personalChannel(ctx, c, user), user); err != nil {
-					return err
-				}
-			}
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -414,44 +637,74 @@ func (s *Service) warmSingleVirtualChannel(ctx context.Context, c Channel, epoch
 	return nil
 }
 
+// placedGuide reads a guide from the server that makes them. If somebody starts to
+// wait while that server still counts it as background work, it is told so.
+func (s *Service) placedGuide(ctx context.Context, id string, wanted <-chan struct{}) (PlacedGuideSnapshot, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type answer struct {
+		wire PlacedGuideSnapshot
+		err  error
+	}
+	answers := make(chan answer, 2)
+	ask := func(ctx context.Context) {
+		wire, err := s.o.PlacedGuide(ctx, id)
+		answers <- answer{wire, err}
+	}
+	open := 1
+	select {
+	case <-wanted:
+		wanted = nil
+		go ask(ctx)
+	default:
+		go ask(ForBackgroundGuide(ctx))
+	}
+	for {
+		select {
+		case got := <-answers:
+			if open--; got.err == nil || open == 0 {
+				return got.wire, got.err
+			}
+		case <-wanted:
+			wanted = nil
+			open++
+			go ask(ctx)
+		}
+	}
+}
+
 func (s *Service) refreshDemandedVirtualGuide(ctx context.Context) error {
 	return s.buildVirtualGuide(ctx, true)
 }
 
 func (s *Service) buildVirtualGuide(ctx context.Context, demandedOnly bool) error {
+	if !s.WorkAllowed() {
+		return nil
+	}
 	if err := s.virtualGuide.build.acquire(ctx); err != nil {
 		return err
 	}
 	defer s.virtualGuide.build.release()
+	// Every refresh requested before this build has already advanced the
+	// revision it stamps (guideRevision).
+	revision := s.guideRevision()
 	started := time.Now()
 	var epoch int64
 	if err := s.o.DB.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&epoch); err != nil {
 		return err
 	}
-	cs, _, err := s.channelSnapshot(ctx)
+	now := s.o.Now()
+	var cs []Channel
+	var err error
+	if demandedOnly {
+		cs, err = s.demandedChannels(ctx, now, false)
+	} else {
+		cs, _, err = s.channelSnapshot(ctx)
+	}
 	if err != nil {
 		return err
 	}
-	now := s.o.Now()
-	if demandedOnly {
-		cs = s.demandedVirtualChannels(cs, now, false)
-	}
-	var users []core.User
-	hasPersonal := false
-	for _, c := range cs {
-		if c.Kind == "virtual" && c.Personal != nil {
-			hasPersonal = true
-			break
-		}
-	}
-	if hasPersonal && s.o.Users != nil && s.o.Picker != nil {
-		users, err = s.o.Users.Users(ctx)
-		if err != nil {
-			return err
-		}
-	}
 	s.virtualGuide.mu.Lock()
-	revision := s.virtualGuide.revision
 	s.virtualGuide.epoch = epoch
 	if s.virtualGuide.entries == nil {
 		s.virtualGuide.entries = map[string]*virtualGuideSnapshot{}
@@ -466,11 +719,11 @@ func (s *Service) buildVirtualGuide(ctx context.Context, demandedOnly bool) erro
 		// refresh, rather than building its snapshot twice.
 		if s.serviceContext() == nil {
 			// Offline callers have no service lifetime for asynchronous prep.
-			if err := s.warmSingleVirtualChannel(ctx, c, epoch, revision, now, compiled, users); err != nil {
+			if err := s.warmSingleVirtualChannel(ctx, c, epoch, revision, now, compiled, nil); err != nil {
 				return err
 			}
 		} else {
-			flight := s.startChannelPrep(c, epoch, revision, now, compiled, users)
+			flight := s.startChannelPrep(c, epoch, revision, now, compiled, false)
 			select {
 			case <-flight.done:
 				if flight.err != nil {
@@ -589,10 +842,6 @@ func (s *Service) allowedOnNow(ctx context.Context, u *core.User, c Channel, p *
 
 type virtualGuideContextKey struct{}
 
-// virtualTuneGuideKey lets tune use its startup deadline for a cold snapshot.
-// Guide browsing retains its short cold-cache response budget.
-type virtualTuneGuideKey struct{}
-
 func entryCoversNow(entry *virtualGuideSnapshot, c Channel, epoch int64, revision uint64, now time.Time) bool {
 	if entry == nil || entry.epoch != epoch || entry.revision != revision {
 		return false
@@ -610,26 +859,38 @@ func (s *Service) prepareVirtualChannels(ctx context.Context, missing []Channel,
 	compiled := &guideCompileCache{}
 	flights := make([]*virtualGuideFlight, 0, len(missing))
 	for _, c := range missing {
-		flights = append(flights, s.startChannelPrep(c, epoch, revision, now, compiled, nil))
+		f := s.startChannelPrep(c, epoch, revision, now, compiled, false)
+		if !IsBackgroundGuide(ctx) {
+			f.want()
+		}
+		flights = append(flights, f)
 	}
 
-	wait := virtualGuideColdWait
-	if tuning, _ := ctx.Value(virtualTuneGuideKey{}).(bool); tuning {
-		if deadline, ok := ctx.Deadline(); ok {
-			wait = time.Until(deadline)
-		}
+	// Callers here need the schedule itself (guide reads, export, tune), so
+	// they wait for the build they depend on, bounded only by their own
+	// context, or by guideAnswerWait when the answer may leave channels out
+	// (core.WithGuideInTime). Listings and lineup checks never come here: they read the warm
+	// snapshots through withWarmVirtual and never wait.
+	inTime := core.GuideInTime(ctx)
+	var enough <-chan time.Time
+	if inTime {
+		timer := time.NewTimer(guideAnswerWait)
+		defer timer.Stop()
+		enough = timer.C
 	}
-	waitTimer := s.newTimer(wait)
-	defer waitTimer.Stop()
 	for _, f := range flights {
+		finishWait := perftrace.StartIntentionalWait(ctx)
 		select {
 		case <-f.done:
-			if f.err != nil {
+			finishWait()
+			if f.err != nil && !inTime {
 				return errVirtualGuidePreparing
 			}
-		case <-waitTimer.C:
+		case <-enough:
+			finishWait()
 			return errVirtualGuidePreparing
 		case <-ctx.Done():
+			finishWait()
 			return ctx.Err()
 		}
 	}
@@ -648,10 +909,11 @@ func (s *Service) prepareVirtualChannels(ctx context.Context, missing []Channel,
 	return nil
 }
 
-// withOnNowVirtual returns immediately with whichever virtual channel snapshots
-// are already warm and starts background warming for any cold ones. Home's
-// "On Now" shelf must never stall or fail while virtual schedules compile.
-func (s *Service) withOnNowVirtual(ctx context.Context, cs []Channel) (context.Context, map[string]bool, error) {
+// withWarmVirtual returns immediately with whichever virtual channel snapshots
+// are already warm and starts background warming for any cold ones. Lineups,
+// channel listings and Home's "On Now" shelf need at most the current
+// programme, so they must never stall or fail while virtual schedules compile.
+func (s *Service) withWarmVirtual(ctx context.Context, cs []Channel) (context.Context, map[string]bool, error) {
 	hasVirtual := false
 	for _, c := range cs {
 		if c.Kind == "virtual" && c.Enabled {
@@ -668,9 +930,15 @@ func (s *Service) withOnNowVirtual(ctx context.Context, cs []Channel) (context.C
 			return ctx, nil, err
 		}
 	}
-	now := s.o.Now()
+	now, ahead := s.o.Now(), nobodyThere(ctx)
 	if s.serviceContext() != nil {
 		s.evictIdleVirtualGuide(now)
+		if ahead {
+			// Nobody has asked yet: only guides that are there stay.
+			s.noteLineupDemand(s.withGuides(cs, epoch))
+		} else {
+			s.noteLineupDemand(cs)
+		}
 	}
 	s.virtualGuide.mu.RLock()
 	revision := s.virtualGuide.revision
@@ -692,15 +960,13 @@ func (s *Service) withOnNowVirtual(ctx context.Context, cs []Channel) (context.C
 		}
 	}
 	s.virtualGuide.mu.RUnlock()
+	if len(missing) > 0 {
+		core.ReportHomeWorkPending(ctx)
+	}
 	if s.serviceContext() != nil {
 		compiled := &guideCompileCache{}
 		for _, c := range missing {
-			s.startChannelPrep(c, epoch, revision, now, compiled, nil)
-		}
-		for _, c := range cs {
-			if c.Kind == "virtual" && c.Enabled {
-				s.noteVirtualGuideDemand(c.ID, false)
-			}
+			s.startChannelPrep(c, epoch, revision, now, compiled, ahead)
 		}
 	} else if len(missing) > 0 {
 		s.wakeVirtualGuide()
@@ -724,13 +990,14 @@ func (s *Service) withVirtualGuide(ctx context.Context, cs []Channel) (context.C
 	}
 	epoch, checked := ctx.Value(virtualGuideContextKey{}).(int64)
 	if !checked {
-		if err := s.o.DB.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&epoch); err != nil {
+		if err := store.ScanRead(ctx, store.CatalogueReader(ctx, s.o.DB), `SELECT generation FROM livetv_channel_epoch WHERE id=1`, nil, &epoch); err != nil {
 			return ctx, err
 		}
 	}
 	now := s.o.Now()
 	if s.serviceContext() != nil {
 		s.evictIdleVirtualGuide(now)
+		s.noteLineupDemand(cs)
 	}
 	s.virtualGuide.mu.RLock()
 	var missing []Channel
@@ -750,13 +1017,8 @@ func (s *Service) withVirtualGuide(ctx context.Context, cs []Channel) (context.C
 	}
 	s.virtualGuide.mu.RUnlock()
 	if s.serviceContext() != nil {
-		for _, c := range cs {
-			if c.Kind == "virtual" && c.Enabled {
-				s.noteVirtualGuideDemand(c.ID, false)
-			}
-		}
 		if !ready && len(missing) > 0 {
-			if err := s.prepareVirtualChannels(ctx, missing, epoch, now); err != nil {
+			if err := s.prepareVirtualChannels(ctx, missing, epoch, now); err != nil && (!core.GuideInTime(ctx) || ctx.Err() != nil) {
 				return ctx, err
 			}
 			ready = true
@@ -769,6 +1031,29 @@ func (s *Service) withVirtualGuide(ctx context.Context, cs []Channel) (context.C
 	// Reuse the epoch query within this request, but always check each requested
 	// channel: one warm channel cannot grant readiness to a cold neighbour.
 	return context.WithValue(ctx, virtualGuideContextKey{}, epoch), nil
+}
+
+// showableGuides are the own channels whose schedule a guide in time can show:
+// the current one, or the one before it while a new one is being made. A viewer
+// with an age limit gets only the current one, because a rating may be what
+// changed.
+func (s *Service) showableGuides(ctx context.Context, u *core.User, cs []Channel) (map[string]bool, error) {
+	_, pol, err := s.withPolicy(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+	epoch, _ := ctx.Value(virtualGuideContextKey{}).(int64)
+	limited, now := pol.ratingLimit(u) != nil, s.o.Now()
+	out := make(map[string]bool)
+	s.virtualGuide.mu.RLock()
+	defer s.virtualGuide.mu.RUnlock()
+	for _, c := range cs {
+		entry := s.virtualGuide.entries[c.ID]
+		if c.Kind == "virtual" && entry != nil && (!limited || entryCoversNow(entry, c, epoch, s.virtualGuide.revision, now)) {
+			out[c.ID] = true
+		}
+	}
+	return out, nil
 }
 
 // refreshVirtualGuideIfWarm updates snapshots when warm or actively demanded,
@@ -784,12 +1069,35 @@ func (s *Service) refreshVirtualGuideIfWarm(ctx context.Context) error {
 	return s.buildVirtualGuide(ctx, s.serviceContext() != nil)
 }
 
-// RequestGuideRefresh queues snapshot invalidation on the demand-driven
-// guide worker. Config saves can use it without waiting for catalogue I/O or
-// an in-progress guide build. A cold, idle guide stays cold.
+// refreshGuideAfterSave brings the guide up to date with a change that is saved already.
+// What fails here is no fault of that change, often another channel's title, and the
+// guide worker is told to try it again at once, also when whoever saved has gone: the
+// owner must not hear that nothing was saved.
+func (s *Service) refreshGuideAfterSave(ctx context.Context) {
+	if err := s.refreshVirtualGuideIfWarm(ctx); err != nil {
+		s.logger().Warn("live tv guide not refreshed after a change", "error", err)
+		s.wakeVirtualGuide()
+	}
+}
+
+// RequestGuideRefresh marks the snapshots stale at once and leaves the
+// rebuild to the demand-driven guide worker. Config saves can use it without
+// waiting for catalogue I/O or an in-progress guide build. A cold, idle guide
+// stays cold. The invalidation is not left to the worker: a build that ran
+// before the worker woke would read the change and then be marked stale by it.
 func (s *Service) RequestGuideRefresh() {
-	s.virtualGuide.refreshPending.Store(true)
+	s.invalidateGuide()
 	s.wakeVirtualGuide()
+}
+
+// guideRevision is the snapshot revision a build stamps. RequestGuideRefresh
+// advances it before it returns, so a build that reads it here has applied
+// every refresh requested before it, and no refresh requested before it can
+// advance it later and mark the build's snapshots stale.
+func (s *Service) guideRevision() uint64 {
+	s.virtualGuide.mu.Lock()
+	defer s.virtualGuide.mu.Unlock()
+	return s.virtualGuide.revision
 }
 
 func (s *Service) invalidateGuide() (warm bool) {
@@ -802,7 +1110,12 @@ func (s *Service) invalidateGuide() (warm bool) {
 // RefreshGuide invalidates snapshots and waits for a warm or actively
 // demanded guide to rebuild. Viewer reads never call this method.
 func (s *Service) RefreshGuide(ctx context.Context) error {
-	if !s.enabled(ctx) {
+	ctx, done, err := s.admitWork(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
+	if !s.Enabled() {
 		return ctx.Err()
 	}
 	warm := s.invalidateGuide()
@@ -1066,10 +1379,16 @@ func (s *Service) buildVirtualSnapshot(ctx context.Context, c Channel, now time.
 		if timeline {
 			rawChannel = gated
 		}
+		// Both schedules put the same titles in order. The kept channels must not
+		// hold on to what is only needed while they are made.
+		memo := &scheduleMemo{}
+		rawChannel.memo = memo
 		raw := Schedule(rawChannel, from, until)
 		playback, guide := raw, raw
 		if !timeline && hasGraphics {
-			rundown := Schedule(gated, start, end)
+			onAir := gated
+			onAir.memo = memo
+			rundown := Schedule(onAir, start, end)
 			playback = rundown
 			if !start.Equal(from) || !end.Equal(until) {
 				playback = programmeSlice(rundown, from, until)

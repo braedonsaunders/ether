@@ -64,6 +64,10 @@ func TestPlezyMixedSearch(t *testing.T) {
 			}
 			a.catalog.SetTMDB(searchDown{})
 			seedMixedSearch(t, a, ctx, shows)
+			// A server has read the names before it says that its search is ready.
+			if ready, err := a.catalog.StoredSearchReady(ctx); err != nil || !ready {
+				t.Fatal(ready, err)
+			}
 
 			for _, surface := range []string{"jellyfin", "emby", "plex", "vela"} {
 				instance, mounted := a.frontends.registry.Instance(core.Protocol(surface))
@@ -78,7 +82,7 @@ func TestPlezyMixedSearch(t *testing.T) {
 				if surface == "jellyfin" || surface == "emby" {
 					mountPrefix = "/" + surface
 				}
-				handler := a.frontends.control.listeners.observe(core.Protocol(surface), mountPrefix, instance.Handler())
+				handler := a.frontends.control.listeners.observe(core.Protocol(surface), mountPrefix, instance.Handler(), nil)
 				device := core.Device{ID: "search-replay"}
 				token, err := grants.Issue(ctx, owner.ID, nil, surface, device)
 				if err != nil {

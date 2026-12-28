@@ -412,6 +412,10 @@ func speedOpts(o *Options) {
 	o.SpeedThreshold = 0.8
 }
 
+// ownSource is for a test that puts a source of its own into a running session: the speed
+// checks read it beside the test.
+func ownSource(_ *harness, o *Options) { o.SpeedCheckInterval = time.Hour }
+
 func feedFetches(s *session, chunks, chunkBytes int, each time.Duration, now time.Time) {
 	for i := 0; i < chunks; i++ {
 		s.noteFetch(chunkBytes, each, now)

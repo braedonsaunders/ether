@@ -23,13 +23,17 @@ type discoverySnapshot struct {
 	sources            sourceSnapshot
 	usenet, torrent    bool
 	movieFeed, tvFeed  bool
+	// searchesForEpisodes marks a server without a feed that looks for new episodes
+	// itself. Its episodeGateCutoff moves on with the time.
+	searchesForEpisodes bool
 }
 
 func (s *Service) discoverySnapshot() discoverySnapshot {
 	c := s.cfg()
+	mode := s.feedUpgradeState()
 	var feeds []core.ReleaseFeed
 	if s.d.Feeds != nil {
-		feeds = slices.Clone(s.d.Feeds.FeedSources())
+		feeds = slices.Clone(s.feedsForUpgradeState(mode))
 		for i := range feeds {
 			feeds[i].Categories = slices.Clone(feeds[i].Categories)
 			feeds[i].MediaTypes = slices.Clone(feeds[i].MediaTypes)
@@ -37,23 +41,36 @@ func (s *Service) discoverySnapshot() discoverySnapshot {
 	}
 	a := c.Availability
 	a.IndexerIDs = slices.Clone(a.IndexerIDs)
-	policy := s.policyForConfig(c)
+	settings := s.policyForConfig(c, mode)
 	usenet := settingsUsable(c, "")
 	torrent := settingsUsable(c, core.ProtocolTorrent)
 	movieFeed, tvFeed := feedCoverage(feeds)
+	gatePolicy := gatePolicyForUpgrade(settings, usenet, torrent, feeds, a.IndexerIDs, mode)
+	policy := gatePolicy
+	if mode != FeedUpgradeComplete {
+		policy = settings
+	}
+	now := s.now()
+	s.refreshShownDates(now, tvFeed)
+	cutoff := s.gateCutoff()
+	searches := s.searchesForEpisodes(a, tvFeed)
+	if searches {
+		cutoff = s.dueEpisodesCutoff(now)
+	}
 	return discoverySnapshot{
-		showUpcomingMovies: c.Catalog.ShowUpcomingMovies,
-		now:                s.now(),
-		episodeGateCutoff:  s.episodeGateCutoff,
-		availability:       a,
-		policy:             policy,
-		checkScopes:        releaseCheckScopes(c),
-		gatePolicy:         computeGatePolicy(policy, usenet, torrent, feeds, a.IndexerIDs),
-		sources:            snapshotSources(feeds),
-		usenet:             usenet,
-		torrent:            torrent,
-		movieFeed:          movieFeed,
-		tvFeed:             tvFeed,
+		searchesForEpisodes: searches,
+		showUpcomingMovies:  c.Catalog.ShowUpcomingMovies,
+		now:                 now,
+		episodeGateCutoff:   cutoff,
+		availability:        a,
+		policy:              policy,
+		checkScopes:         releaseCheckScopes(c),
+		gatePolicy:          gatePolicy,
+		sources:             snapshotSources(feeds),
+		usenet:              usenet,
+		torrent:             torrent,
+		movieFeed:           movieFeed,
+		tvFeed:              tvFeed,
 	}
 }
 
@@ -86,9 +103,15 @@ func (input discoverySnapshot) usesReleaseDate(kind core.MediaType) bool {
 		return input.availability.ModeFor(hiddenMovies) == config.ModePlayable &&
 			!input.availability.DisableMovieEvidenceGate && !input.movieFeed
 	case core.TypeEpisode:
-		return input.availability.ModeFor(hiddenShows) == config.ModePlayable && !input.tvFeed
+		return input.withoutTVFeed() && !input.searchesForEpisodes
 	}
 	return false
+}
+
+// withoutTVFeed reports a server that nobody tells about new episodes. A series needs
+// an aired episode there.
+func (input discoverySnapshot) withoutTVFeed() bool {
+	return input.availability.ModeFor(hiddenShows) == config.ModePlayable && !input.tvFeed
 }
 
 func (input discoverySnapshot) usable(protocol string) bool {
@@ -152,4 +175,13 @@ func (s sourceSnapshot) origin(r core.Release) core.ReleaseFeed {
 func (s sourceSnapshot) canUseProbeOrigin(r core.Release) bool {
 	f, found := s.aliases[r.Indexer]
 	return r.IndexerID == "" && (!found || f.ID != "")
+}
+
+// of is the source that a found release is stored under.
+func (sources sourceSnapshot) of(r core.Release) (core.ReleaseFeed, bool) {
+	f := sources.origin(r)
+	if f.ID == "" && sources.canUseProbeOrigin(r) {
+		f = core.ReleaseFeed{ID: "probe", Name: r.Indexer, Generation: "probe", Protocol: r.Protocol, Supported: true}
+	}
+	return f, f.ID != ""
 }

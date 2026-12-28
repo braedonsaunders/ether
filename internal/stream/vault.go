@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math"
 	"path"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -33,6 +34,9 @@ func (e *Engine) openRecord(ctx context.Context, releaseID, feedbackID string, r
 	}
 	if rec == nil || rec.NZB == nil {
 		return nil, ErrNoPlayableFile
+	}
+	if rec.NZB.HasExecutablePayload() {
+		return nil, core.ErrNotMediaFile
 	}
 	doc := *rec.NZB
 	if rec.Password != "" {
@@ -78,12 +82,14 @@ func (e *Engine) openRecord(ctx context.Context, releaseID, feedbackID string, r
 		if err != nil {
 			return nil, err
 		}
-		if excluded := view.doc.MetaValue(nzb.MetaRuntimeExcluded); excluded != "" {
-			rel.doc.Meta = maps.Clone(rel.doc.Meta)
-			if rel.doc.Meta == nil {
-				rel.doc.Meta = make(map[string][]string)
+		rel.doc.Meta = maps.Clone(rel.doc.Meta)
+		for _, typ := range []string{nzb.MetaRuntimeExcluded, nzb.MetaNonVideo} {
+			if value := view.doc.MetaValue(typ); value != "" {
+				if rel.doc.Meta == nil {
+					rel.doc.Meta = make(map[string][]string)
+				}
+				rel.doc.Meta[typ] = []string{value}
 			}
-			rel.doc.Meta[nzb.MetaRuntimeExcluded] = []string{excluded}
 		}
 		err = rel.useTargetSlots(view)
 		e.release(view)
@@ -129,6 +135,7 @@ func (r *release) useTargetSlots(view *release) error {
 			}
 		}
 		selected[pf] = true
+		pf.file.RepairOnly = f.RepairOnly
 		if pf.file.Obfuscated && !f.Obfuscated && f.Info.Kind != nzb.KindUnknown {
 			pf.file.Name, pf.file.Info, pf.file.Obfuscated = f.Name, f.Info, false
 			r.archives.Store(nil)
@@ -137,7 +144,9 @@ func (r *release) useTargetSlots(view *release) error {
 		pf.segBase = v.segBase
 		base = v.segBase + f.SegmentCount() + 1
 	}
-	if _, ok := r.doc.EpisodeHint(); ok {
+	_, episode := r.doc.EpisodeHint()
+	hint, _ := r.doc.NonVideoHint()
+	if episode || hint.ExplicitFile {
 		r.targetFiles = selected
 	}
 	base = max(base, initialSegmentBase(r.doc))
@@ -154,7 +163,10 @@ func (p *plan) vaultLayout(ctx context.Context, cacheID string) *vault.Layout {
 	if p.disc != nil || p.shiftedOffsets || p.encrypted != nil || p.rawNonVideo || p.kind == kindArchiveRaw || len(p.clips)+len(p.spans)+len(p.sub) > 0 {
 		return nil
 	}
-	l := &vault.Layout{Container: string(p.kind), FirstArticles: map[int][]byte{}}
+	if p.kind == kindRAR && p.rel.unreadOrder.Load() {
+		return nil // a later opening may find what is lost now
+	}
+	l := &vault.Layout{Container: string(p.kind), OrderRead: p.kind == kindRAR, FirstArticles: map[int][]byte{}}
 	if p.kind == kindPlain {
 		l.Container = "raw"
 	}
@@ -179,6 +191,9 @@ func (p *plan) vaultLayout(ctx context.Context, cacheID string) *vault.Layout {
 		infos := append([]volInfo(nil), q.info...)
 		flags := append([]bool(nil), q.verified...)
 		q.mu.Unlock()
+		if snapshot == nil {
+			return nil
+		}
 		for i, pf := range q.vols {
 			if seen[pf.idx] {
 				continue
@@ -202,7 +217,11 @@ func (p *plan) vaultLayout(ctx context.Context, cacheID string) *vault.Layout {
 		m := vault.Member{Name: name, Size: q.size, Stored: true}
 		var prefix [256]byte
 		want := int(min(q.size, int64(len(prefix))))
-		if n, err := readPlan(ctx, b.e, b.rel, q, prefix[:want], 0, b.prio, b.fo); err == nil && n == want {
+		n, err := readPlan(ctx, b.e, b.rel, q, prefix[:want], 0, b.prio, b.fo)
+		if err != nil {
+			return nil
+		}
+		if n == want {
 			m.PrefixHash = fmt.Sprintf("%x", sha256.Sum256(prefix[:n]))
 		}
 		_, episodes := releaseparse.ParseEpisodeMember(name)
@@ -215,6 +234,42 @@ func (p *plan) vaultLayout(ctx context.Context, cacheID string) *vault.Layout {
 		l.Members = append(l.Members, m)
 	}
 	return l
+}
+
+// orderIsNamed reports whether the names in the posting, its file counters or
+// the volumes' own first headers give the volumes of m the order it has.
+func (b *builder) orderIsNamed(l *vault.Layout, m *vault.Member) bool {
+	if len(m.Extents) < 2 || archive.Detect(l.FirstArticles[m.Extents[0].File]) == archive.FormatRAR5 {
+		return true
+	}
+	b.rel.infoMu.RLock()
+	defer b.rel.infoMu.RUnlock()
+	counted, last := true, 0
+	files := make([]*postedFile, len(m.Extents))
+	for i, x := range m.Extents {
+		if x.File < 0 || x.File >= len(b.rel.files) {
+			return false
+		}
+		files[i] = b.rel.files[x.File]
+		counted = counted && files[i].file.SubjectIndex > last
+		last = files[i].file.SubjectIndex
+	}
+	if counted {
+		return true
+	}
+	set := b.rel.playbackArchivePlanLocked().byFile[files[0]]
+	if set == nil {
+		return false
+	}
+	at := -1
+	for _, pf := range files {
+		next := slices.Index(set.files, pf)
+		if next <= at {
+			return false
+		}
+		at = next
+	}
+	return true
 }
 
 // restore checks the selected member against real bytes before installing cached
@@ -265,6 +320,9 @@ func (b *builder) restore(ctx context.Context, l *vault.Layout) (*plan, error) {
 		kind = kindPlain
 	case kindRAR, kind7z, kindZIP, kindSplit:
 	default:
+		return nil, nil
+	}
+	if kind == kindRAR && !l.OrderRead && !b.orderIsNamed(l, m) {
 		return nil, nil
 	}
 	var vols []*postedFile
@@ -339,6 +397,11 @@ func (b *builder) restore(ctx context.Context, l *vault.Layout) (*plan, error) {
 	p.member = m.Name
 	p.lay = lay
 	p.restored = true
+	if kind == kindRAR && slices.Contains(verified, false) {
+		p.uniformRAR = true
+		p.rarTail = len(verified)
+		p.extendRARAnchors()
+	}
 	first := m.Extents[0]
 	pf := b.rel.files[first.File]
 	seg, err := b.e.segment(ctx, b.rel, pf, 0, b.prio, b.fo)

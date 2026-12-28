@@ -49,7 +49,7 @@ func TestEventsAcrossNodesAndViewerScope(t *testing.T) {
 			if !reflect.DeepEqual(got, event) {
 				t.Fatalf("event = %+v", got)
 			}
-		case <-time.After(time.Second):
+		case <-time.After(mustCome):
 			t.Fatal("missing event")
 		}
 	}
@@ -65,9 +65,52 @@ func TestEventsAcrossNodesAndViewerScope(t *testing.T) {
 			if ok {
 				t.Fatal("channel still open")
 			}
-		case <-time.After(time.Second):
+		case <-time.After(mustCome):
 			t.Fatal("channel not closed")
 		}
+	}
+}
+
+func TestMediaBrowserWatchEventsReachOtherDevices(t *testing.T) {
+	for _, protocol := range []frontend.Protocol{"jellyfin", "emby"} {
+		t.Run(string(protocol), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), mustCome)
+			defer cancel()
+			viewer := &core.Viewer{ID: 2}
+			bus := NewEventBus(nil, func(context.Context, int64) (*core.Viewer, error) { return viewer, nil })
+			defer bus.Close()
+			subscribe := func(device string) <-chan frontend.Event {
+				t.Helper()
+				events, err := bus.Subscribe(ctx, frontend.EventScope{Viewer: viewer, Protocol: protocol, EchoDeviceID: device})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return events
+			}
+			origin, other := subscribe("tv"), subscribe("phone")
+			read := func(events <-chan frontend.Event, wantItem core.RatingKey) {
+				t.Helper()
+				select {
+				case event := <-events:
+					if event.Item != wantItem {
+						t.Fatalf("got item %d, want %d", event.Item, wantItem)
+					}
+				case <-ctx.Done():
+					t.Fatalf("missing event for item %d", wantItem)
+				}
+			}
+			for _, event := range []frontend.Event{
+				{Type: "UserDataChanged", ViewerID: viewer.ID, Item: 1, OriginProtocol: protocol, OriginClientID: "tv"},
+				{Type: "WatchStateChanged", ViewerID: viewer.ID, Item: 2, OriginProtocol: protocol},
+			} {
+				if err := bus.Publish(ctx, event); err != nil {
+					t.Fatal(err)
+				}
+			}
+			read(other, 1)
+			read(other, 2)
+			read(origin, 2)
+		})
 	}
 }
 
@@ -94,7 +137,7 @@ func TestEventsStopAfterViewerRevocation(t *testing.T) {
 		if ok {
 			t.Fatal("revoked viewer received event")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("revoked subscriber did not close")
 	}
 }
@@ -111,7 +154,7 @@ func TestEventsCloseUnblocksSlowSubscriber(t *testing.T) {
 	b.Close()
 	select {
 	case <-ch:
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("close did not release subscriber")
 	}
 }

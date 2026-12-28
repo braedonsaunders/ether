@@ -25,9 +25,25 @@ type etherCollections interface {
 	FilterEtherRow(context.Context, core.CollectionSpec, *core.User, time.Time, []core.Title) ([]core.Title, error)
 }
 
+// etherRowSnapshots batches EnsureEtherRow's reads (collections
+// WithEtherRowSnapshot).
+type etherRowSnapshots interface {
+	WithEtherRowSnapshot(context.Context) context.Context
+}
+
+func withEtherRowSnapshot(ctx context.Context, cs etherCollections) context.Context {
+	if snap, ok := cs.(etherRowSnapshots); ok {
+		return snap.WithEtherRowSnapshot(ctx)
+	}
+	return ctx
+}
+
 type rawEtherRowsKey struct{}
 
 func editableEtherSource(kind string) bool {
+	if core.IsLiveHomeSource(kind) {
+		return false
+	}
 	switch kind {
 	case core.RowSourceSeasonal, SourceSurface, SourceCollection, SourceCollectionCards, KindPickedByEther, KindLive, KindPlaylists, KindLibraryPlaylists:
 		return false
@@ -46,9 +62,12 @@ func etherRowCollectionID(kind string) string {
 // InitializeEtherCollections installs the shipped title sources before the
 // console registers their descriptors.
 func (e *Engine) InitializeEtherCollections(ctx context.Context) error {
-	if _, ok := e.opts.Collections.(etherCollections); !ok {
+	cs, ok := e.opts.Collections.(etherCollections)
+	if !ok {
 		return nil
 	}
+	// One read of the saved rows; an unchanged row writes nothing.
+	ctx = withEtherRowSnapshot(ctx, cs)
 	for _, info := range e.SourceInfos() {
 		if err := e.registerEtherCollection(ctx, info); err != nil {
 			return err
@@ -148,11 +167,16 @@ func (e *Engine) EnsurePluginShelfCollections(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
+	snapshot := false
 	for _, lib := range e.pageLibraries(ctx) {
 		if lib.PluginID == "" {
 			continue
 		}
 		for _, shelf := range lib.Shelves {
+			if !snapshot {
+				// One read of the saved rows; an unchanged shelf writes nothing.
+				ctx, snapshot = withEtherRowSnapshot(ctx, cs), true
+			}
 			id := shelfCollectionID(lib.PluginID, shelf.Value)
 			src := core.CollectionSource{Kind: etherSourcePrefix + SourceShelf, List: lib.PluginID, Params: map[string]string{"shelf": shelf.Value}}
 			if err := cs.EnsureEtherRow(ctx, id, shelf.Label, src, "", shelfCollectionID("", shelf.Value)); err != nil {
@@ -456,10 +480,10 @@ func (e *Engine) rawEtherTitles(ctx context.Context, viewer *core.User, src core
 		var out [][]core.Title
 		for _, hub := range hubs {
 			items := hub.Items
-			if e.opts.Allowed != nil {
+			if allowed := e.policyFor(ctx, viewer, items); allowed != nil {
 				filtered := make([]core.Title, 0, len(items))
 				for _, title := range items {
-					if e.opts.Allowed(viewer, &title) {
+					if allowed(&title) {
 						filtered = append(filtered, title)
 					}
 				}
@@ -510,6 +534,18 @@ func (e *Engine) rawEtherTitles(ctx context.Context, viewer *core.User, src core
 	return out, nil
 }
 
+// pluginLibraryRow is the plugin library whose own row hubID names, "plugin:<library>:…",
+// and 0 for any other: a list of a plugin is "plugin:<plugin>/<list>", on any page.
+func pluginLibraryRow(hubID string) core.LibraryID {
+	rest, ok := strings.CutPrefix(hubID, "plugin:")
+	if !ok {
+		return 0
+	}
+	view, _, _ := strings.Cut(rest, ":")
+	id, _ := strconv.ParseInt(view, 10, 64)
+	return core.LibraryID(id)
+}
+
 // editedEtherSpec finds the configured collection for a specific generated
 // shelf. A plain built-in has the same pipeline as Ether's original row.
 func (e *Engine) editedEtherSpec(ctx context.Context, cs etherCollections, pl *pagePlan, row core.HomeRow) *core.CollectionSpec {
@@ -526,9 +562,7 @@ func (e *Engine) editedEtherSpec(ctx context.Context, cs etherCollections, pl *p
 		shelf = src.Param("shelf", shelf)
 		library := row.Library
 		if library == 0 {
-			view, _, _ := strings.Cut(strings.TrimPrefix(row.HubID, "plugin:"), ":")
-			id, _ := strconv.ParseInt(view, 10, 64)
-			library = core.LibraryID(id)
+			library = pluginLibraryRow(row.HubID)
 		}
 		var libraries []core.LibraryID
 		if library != 0 {
@@ -537,6 +571,13 @@ func (e *Engine) editedEtherSpec(ctx context.Context, cs etherCollections, pl *p
 		id = shelfCollectionID(e.shelfPlugin(ctx, pl.page.Key, libraries, shelf), shelf)
 	}
 	sp := cs.EtherRowSpec(ctx, id)
+	if sp != nil && src.Kind != SourceShelf && pluginLibraryRow(row.HubID) != 0 && slices.Equal(sp.ContentScope, []string{"movie", "show"}) {
+		// Films and shows are what a built-in row has unless the owner says otherwise.
+		// In a plugin's library that would leave nothing. Its shelves have a scope of their own.
+		all := *sp
+		all.ContentScope = []string{"all"}
+		sp = &all
+	}
 	if sp == nil || sp.HasUnrestrictedRowContent() && len(sp.Rules)+len(sp.Exclude)+len(sp.ExcludeKeys) == 0 && sp.Sort == "source" && sp.Limit == 0 &&
 		sp.Rotate == nil {
 		return nil
@@ -645,6 +686,22 @@ func (e *Engine) ApplyEtherHubCollection(ctx context.Context, user *core.User, h
 	if len(hub.Items) == 0 || hub.CollectionEdited {
 		return hub
 	}
+	pl, row := e.etherHubCollectionRow(ctx, user, hc, hub)
+	return e.applyEtherCollections(ctx, pl, user, hc, []core.HomeRow{row})[0].Hub
+}
+
+// HasEtherHubCollectionEdit lets a bounded producer select a page when the
+// configured collection leaves the source row intact.
+func (e *Engine) HasEtherHubCollectionEdit(ctx context.Context, user *core.User, hc core.HubContext, hub core.Hub) bool {
+	cs, ok := e.opts.Collections.(etherCollections)
+	if !ok || ctx.Value(rawEtherRowsKey{}) != nil || hub.CollectionEdited {
+		return false
+	}
+	pl, row := e.etherHubCollectionRow(ctx, user, hc, hub)
+	return e.editedEtherSpec(ctx, cs, pl, row) != nil
+}
+
+func (e *Engine) etherHubCollectionRow(ctx context.Context, user *core.User, hc core.HubContext, hub core.Hub) (*pagePlan, core.HomeRow) {
 	section := e.pageSection("", hc.SectionID)
 	if hc.SectionID != 0 && !hc.HomeScoped {
 		section = fmt.Sprintf("library:%d", hc.SectionID)
@@ -657,7 +714,7 @@ func (e *Engine) ApplyEtherHubCollection(ctx context.Context, user *core.User, h
 	if kind != "" {
 		row.Kind = kind
 	}
-	return e.applyEtherCollections(ctx, pl, user, hc, []core.HomeRow{row})[0].Hub
+	return pl, row
 }
 
 var _ core.HomeCollectionSource = (*Engine)(nil)

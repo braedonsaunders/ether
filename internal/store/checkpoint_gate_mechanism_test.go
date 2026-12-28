@@ -31,6 +31,8 @@ func TestCheckpointWriterGateMechanism(t *testing.T) {
 	// parser. All other PRAGMAs retain their existing admission behavior.
 	for q, want := range map[string]bool{
 		"PRAGMA wal_checkpoint(TRUNCATE)":       true,
+		"PRAGMA incremental_vacuum(64)":         true,
+		"PRAGMA freelist_count":                 false,
 		" \tpragma\nwal_checkpoint(truncate); ": true,
 		"PRAGMA wal_checkpoint(PASSIVE)":        false,
 		"PRAGMA busy_timeout=250":               false,

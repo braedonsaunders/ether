@@ -3,6 +3,7 @@ package stream
 import (
 	"context"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -49,6 +50,12 @@ func (e *Engine) ListFilesWith(ctx context.Context, releaseID string, nzbData []
 		return nil, st, err
 	}
 	defer e.release(rel)
+	// Keep original indexes during probes and in the returned selectors.
+	defer func() {
+		out = slices.DeleteFunc(out, func(file core.ReleaseFile) bool {
+			return rel.files[file.Index].file.RepairOnly
+		})
+	}()
 	var probeStart time.Time
 	defer func() {
 		if !probeStart.IsZero() {
@@ -93,6 +100,7 @@ func (e *Engine) ListFilesWith(ctx context.Context, releaseID string, nzbData []
 	probeStart = time.Now()
 	probeCtx, cancel := listFilesProbeContext(ctx)
 	defer cancel()
+	probeCtx = core.WithStartupArticle(probeCtx)
 
 	prio := core.PriorityLive
 	if core.IsBackgroundCheck(probeCtx) {
@@ -194,7 +202,7 @@ func (e *Engine) ListFilesWith(ctx context.Context, releaseID string, nzbData []
 						obf = false
 					} else if base := f.BaseName(); base != "" && base != "." && !nzb.IsObfuscated(base) {
 						info := nzb.Classify(base)
-						rel.identifyFile(pf, base, info, false)
+						b.identifyFile(pf, base, info, false)
 						out[idx].Path = rel.stableFileName(pf)
 						obf = false
 					}
@@ -204,7 +212,7 @@ func (e *Engine) ListFilesWith(ctx context.Context, releaseID string, nzbData []
 		if obf && seg != nil && seg.begin == 0 {
 			if yn := path.Base(strings.ReplaceAll(seg.name, `\`, "/")); yn != "" && yn != "." {
 				if info := nzb.Classify(yn); info.Kind != nzb.KindUnknown && !nzb.IsObfuscated(yn) {
-					rel.identifyFile(pf, yn, info, false)
+					b.identifyFile(pf, yn, info, false)
 					out[idx].Path = rel.stableFileName(pf)
 				}
 			}

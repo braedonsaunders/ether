@@ -25,6 +25,7 @@ func (e *Engine) DurablePrefetch(ctx context.Context, id string, payload []byte,
 		return err
 	}
 	defer e.releaseFile(f)
+	ctx = withKeepOnly(ctx)
 	if err = f.prefetch(ctx, [][2]int64{{off, min(off+n, f.size)}}); err != nil {
 		return err
 	}
@@ -37,7 +38,7 @@ func (e *Engine) DurablePrefetch(ctx context.Context, id string, payload []byte,
 			if err != nil {
 				return err
 			}
-			f.diskPut(idx, data)
+			f.diskPut(ctx, idx, data)
 			if !f.diskHas(ctx, idx) {
 				return errors.New("debrid: preload block was not retained on disk")
 			}

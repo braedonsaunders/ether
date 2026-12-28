@@ -6,7 +6,48 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
+
+func (b *Broker) selectPlanTracks(ctx context.Context, req *frontend.PlanRequest, title *core.Title, ps *core.PlaySession) error {
+	audioSet, subtitleSet := req.Intent.AudioSet, req.Intent.SubtitleSet
+	opts := &req.Intent.Options
+	if defaults := ps.AudioFallback; defaults != nil {
+		if !audioSet && defaults.Audio >= 0 && pickedLanguageTrack(req.Intent, ps.Info) < 0 {
+			opts.AudioStream, audioSet = defaults.Audio, true
+		}
+		if !subtitleSet && defaults.Subtitle >= 0 {
+			opts.SubtitleStream, subtitleSet = defaults.Subtitle, true
+		}
+	}
+	return selectInPickedLanguage(&req.Intent, ps.Info, audioSet, func(opts core.DecideOptions, audioSet bool) (core.DecideOptions, error) {
+		return b.selectTracks(ctx, req.Viewer, req.Device, req.Caps, title, ps.Info, opts, audioSet, subtitleSet)
+	})
+}
+
+// selectTracks applies the viewer's preferences to what the client left open.
+func (b *Broker) selectTracks(ctx context.Context, viewer *core.Viewer, device core.Device, caps core.ClientCaps, title *core.Title, info core.MediaInfo, opts core.DecideOptions, audioSet, subtitleSet bool) (core.DecideOptions, error) {
+	asked := opts.SubtitleStream
+	var err error
+	switch {
+	case b.deps.SelectScopedTracks != nil:
+		opts, err = b.deps.SelectScopedTracks(ctx, viewer, device, title, info, opts, audioSet, subtitleSet)
+	case b.deps.SelectTracks != nil:
+		opts, err = b.deps.SelectTracks(ctx, viewer, title, info, opts, audioSet, subtitleSet)
+	default:
+		return opts, nil
+	}
+	if err != nil || subtitleSet && opts.SubtitleStream == asked || opts.SubtitleStream < 0 {
+		return opts, err
+	}
+	for pos, stream := range info.Streams {
+		if stream.Type == "subtitle" && stream.Index == opts.SubtitleStream {
+			opts.SubtitleStream = info.Streams[transcode.TextSubtitleForClient(info, pos, caps)].Index
+			break
+		}
+	}
+	return opts, nil
+}
 
 // pinRequestedTracks binds a plan to the exact source revision when the
 // client asked for a specific audio or subtitle stream, and pins that
@@ -81,6 +122,51 @@ func (b *Broker) pinOriginalRuntime(ctx context.Context, req *frontend.PlanReque
 		}
 	}
 	return b.pinRequestedTracks(ctx, req, ps)
+}
+
+// releaseRuntimePin lets another copy take over once a play of the original file has
+// become a conversion. Only the player that reads the file itself needs this very
+// one; held on, a conversion of a copy that is too slow could never step down.
+func (b *Broker) releaseRuntimePin(s *brokerSession) {
+	b.mu.Lock()
+	live := b.sessions[s.public.ID]
+	held := live != nil && live.runtimePin && live.sourcePinned
+	if held {
+		live.sourcePinned, s.sourcePinned = false, false
+	}
+	b.mu.Unlock()
+	if pins, ok := b.deps.Playback.(core.PlaybackRevisionPin); ok && held {
+		pins.UnpinSourceRevision(s.playID)
+	}
+}
+
+// restoreRuntimePin holds the file again for a player that goes back to it. When
+// another copy has taken over, it hears that the file is gone and plans anew.
+func (b *Broker) restoreRuntimePin(ctx context.Context, s *brokerSession) error {
+	if !s.runtimePin || s.sourcePinned {
+		return nil
+	}
+	pins, ok := b.deps.Playback.(core.PlaybackRevisionPin)
+	if !ok {
+		return frontend.ErrSourceGone
+	}
+	if err := pins.PinSourceRevision(ctx, s.playID, s.sourceETag); err != nil {
+		if errors.Is(err, core.ErrSourceChanged) {
+			return frontend.ErrSourceGone
+		}
+		return err
+	}
+	b.mu.Lock()
+	live := b.sessions[s.public.ID]
+	held := live != nil && !live.sourcePinned && live.playID == s.playID
+	if held {
+		live.sourcePinned, s.sourcePinned = true, true
+	}
+	b.mu.Unlock()
+	if !held {
+		pins.UnpinSourceRevision(s.playID)
+	}
+	return nil
 }
 
 // decideTracks decides delivery. When a subtitle the viewer's rules chose

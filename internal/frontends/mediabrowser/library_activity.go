@@ -6,14 +6,15 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 func latestPlayedQuery(r *http.Request) (bool, bool, error) {
@@ -75,6 +76,9 @@ func activityParentKey(r *http.Request) frontend.RatingKey {
 }
 
 func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, latest bool) {
+	if latest {
+		frontend.SetHomeBuildStage(r.Context(), "Latest added")
+	}
 	r = withJellyfinListFiles(withBrowseMemo(withListMediaEstimate(withSeriesStudioCache(r))))
 	viewer, _, err := i.viewer(r)
 	if err != nil || viewer == nil {
@@ -157,8 +161,8 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 			i.writePersonalActivity(w, r, viewer, n, latest, offset, limit)
 			return
 		}
-		if n, e := strconv.ParseInt(view, 10, 64); e == nil && (n == collectionsViewNumber || n == liveTVViewNumber) {
-			// The Collections and Live TV folders are this frontend's own
+		if n, e := strconv.ParseInt(view, 10, 64); e == nil && (n == collectionsViewNumber || n == liveTVViewNumber || n == catchUpViewNumber) {
+			// The Collections, Live TV and Catch-up folders are this frontend's own
 			// views, not libraries: nothing in them is recently added or
 			// resumable (Jellyfin answers an empty list). Findroid asks
 			// Latest for every movies/tvshows/boxsets view on Home and shows
@@ -184,6 +188,9 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if jellyfinLatest {
+		r = r.WithContext(frontend.WithPublishedAvailability(i.host.Experience.NoProviderWait(r.Context())))
+	}
 	count := offset + limit
 	var titles []frontend.Title
 	total := 0
@@ -203,11 +210,16 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 				return
 			}
 		}
+		perftrace.CataloguePhase(r.Context(), "latest_candidates")
+		ctx := r.Context()
+		if i.protocol == "emby" && r.PathValue("userId") != "" {
+			ctx = frontend.WithEmbyUserLatest(ctx)
+		}
 		var rows []frontend.LatestItem
 		if grouped, ok := i.host.Experience.(frontend.LibraryActivityGrouping); ok {
-			rows, err = grouped.LatestAddedGrouped(r.Context(), viewer, device(r), view, count, group)
+			rows, err = grouped.LatestAddedGrouped(ctx, viewer, device(r), view, count, group)
 		} else if group {
-			rows, err = service.LatestAdded(r.Context(), viewer, device(r), view, count)
+			rows, err = service.LatestAdded(ctx, viewer, device(r), view, count)
 		} else {
 			http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 			return
@@ -337,6 +349,7 @@ func (i *instance) resumeUnderParent(w http.ResponseWriter, r *http.Request, vie
 	for _, title := range page.Items {
 		keys = append(keys, title.Key)
 	}
+	perftrace.CataloguePhase(r.Context(), "activity_user_data")
 	states, err := i.host.Experience.UserData(r.Context(), viewer, keys)
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
@@ -366,11 +379,9 @@ func resumeUnderParentTypes(r *http.Request) []frontend.MediaType {
 
 func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, titles []frontend.Title, added map[frontend.RatingKey]any, total int, totalExact bool, offset int, latest bool) {
 	if latest {
-		if i.protocol == "jellyfin" {
-			r = i.noteUnplayedCounts(r, viewer, titles)
-		}
-		r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), titles, time.Now()))
+		r = i.noteUnplayedCounts(r, viewer, titles)
 	}
+	r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), titles, i.host.BrowseClock()))
 	keys := make([]frontend.RatingKey, 0, len(titles))
 	for _, title := range titles {
 		keys = append(keys, title.Key)
@@ -380,11 +391,9 @@ func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, vie
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	perftrace.CataloguePhase(r.Context(), "activity_page_facts")
 	r = i.withLibraryCardArtwork(r, viewer, "")
-	images, paths := i.gridListImages(r, titles), i.virtualPaths(r, viewer, keys)
-	if !latest {
-		i.prefetchParentArtwork(r, titles)
-	}
+	paths := i.virtualPaths(r, viewer, keys)
 	ratingFacts := i.pageRatingFacts(r, viewer, titles)
 	i.fillSeriesTitles(r, viewer, titles)
 	if latest && i.protocol == "jellyfin" {
@@ -392,44 +401,56 @@ func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, vie
 		i.prefetchGenreItems(r, viewer, titles)
 	}
 	r = i.pageEditions(r, viewer, keys)
-	if latest && i.protocol == "jellyfin" && fieldSet(r)["mediasources"] {
-		if batch, ok := i.host.Editions.(interface {
-			WithListedVersionPage(context.Context, []frontend.Title) context.Context
-		}); ok {
-			r = r.WithContext(batch.WithListedVersionPage(r.Context(), titles))
-		}
+	r = i.withListedVersionPage(r, viewer, titles)
+	r = i.primeTitleLibraries(r, viewer, titles)
+	frontend.FinishCatalogueReads(r.Context())
+	perftrace.CataloguePhase(r.Context(), "activity_artwork")
+	images := i.gridListImages(r, titles)
+	if listImageKinds(r) != nil {
+		// Restricted image kinds skip gridImagesWithParents. Batch the
+		// separate series tags before shaping episodes and seasons.
+		i.prefetchParentArtwork(r, titles)
 	}
-	i.primeTitleLibraries(r, viewer, titles)
+	perftrace.CataloguePhase(r.Context(), "activity_render_items")
 	items := make([]any, 0, len(titles))
 	for _, title := range titles {
-		item := i.itemDTO(r, title, states[title.Key])
-		if at, ok := added[title.Key]; ok {
-			item["DateCreated"] = at
-		}
-		path := paths[title.Key]
-		if path != "" {
-			item["Path"] = path
-		}
-		if fieldSet(r)["mediasources"] {
-			editions := i.jellyfinEditions(r, viewer, title, path)
-			if len(editions) == 1 {
-				item["MediaSources"] = []any{editions[0].source}
-				applyJellyfinEditionFacts(item, editions[0].media)
+		item, completed := readMediaHomeRow(r, title.Title, func(r *http.Request) map[string]any {
+			item := i.itemDTO(r, title, states[title.Key])
+			if at, ok := added[title.Key]; ok {
+				item["DateCreated"] = at
 			}
+			path := paths[title.Key]
+			if path != "" {
+				item["Path"] = path
+			}
+			if fieldSet(r)["mediasources"] {
+				editions := i.jellyfinEditions(r, viewer, title, path)
+				if len(editions) == 1 {
+					item["MediaSources"] = []any{editions[0].source}
+					applyJellyfinEditionFacts(item, editions[0].media)
+				}
+			}
+			for key, value := range images[title.Key] {
+				item[key] = value
+			}
+			applyCardArtwork(r, item)
+			i.shapeJellyfinItem(r, viewer, item, title)
+			i.jellyfinListFacts(r, item, title)
+			i.jellyfinSeasonListFields(r, item, title)
+			if !latest {
+				i.jellyfinResumeFields(r, item, title)
+			}
+			i.applyListedRatings(item, ratingFacts, title.Key)
+			applyRowCounts(r, item, title)
+			return item
+		})
+		if !completed {
+			continue
 		}
-		for key, value := range images[title.Key] {
-			item[key] = value
-		}
-		applyCardArtwork(r, item)
-		i.shapeJellyfinItem(r, viewer, item, title)
-		i.jellyfinListFacts(r, item, title)
-		i.jellyfinSeasonListFields(r, item, title)
-		if !latest {
-			i.jellyfinResumeFields(r, item, title)
-		}
-		i.applyListedRatings(item, ratingFacts, title.Key)
-		applyRowCounts(r, item, title)
 		items = append(items, item)
+		if latest {
+			publishMediaHomeRow(r, items)
+		}
 	}
 	if latest {
 		i.replyItems(w, r, items)
@@ -450,6 +471,33 @@ type unplayedCountKey struct{}
 type unplayedCounts struct {
 	n      map[frontend.RatingKey]int
 	absent map[frontend.RatingKey]bool
+	late   map[frontend.RatingKey]bool                 // of those, the ones that are still being counted
+	states map[frontend.RatingKey]frontend.WatchStatus // of the episodes that wait for a copy
+}
+
+// countBegunWaiting puts the waiting episodes that the viewer has begun into a series'
+// or season's total, as they are in the badge.
+func (i *instance) countBegunWaiting(r *http.Request, viewer *frontend.Viewer, item map[string]any, title frontend.Title) {
+	if _, counted := item["RecursiveItemCount"]; !counted || len(title.Waiting) == 0 {
+		return
+	}
+	counts, _ := unplayedCountsFrom(r)
+	if counts.states == nil {
+		var err error
+		if counts.states, err = i.host.Experience.UserData(r.Context(), viewer, title.Waiting); err != nil {
+			return
+		}
+	}
+	begun := 0
+	for _, key := range title.Waiting {
+		if counts.states[key].WasPlayed() {
+			begun++
+		}
+	}
+	item["RecursiveItemCount"] = title.LeafCount + begun
+	if _, counted := item["ChildCount"]; counted && title.Type == "season" {
+		item["ChildCount"] = title.ChildCount + begun
+	}
 }
 
 func withUnplayedCounts(r *http.Request, counts map[frontend.RatingKey]int) *http.Request {
@@ -469,7 +517,7 @@ func unplayedCountsFrom(r *http.Request) (unplayedCounts, bool) {
 // in a few statements instead of listing each series' episodes. The badge
 // counts are those attachUnplayedCount works out for one series.
 func (i *instance) noteLocalUnplayedCounts(r *http.Request, viewer *frontend.Viewer, titles []frontend.Title) *http.Request {
-	if i == nil || i.protocol != "jellyfin" || r == nil || viewer == nil || i.host.Experience == nil {
+	if i == nil || i.protocol != "jellyfin" && i.protocol != "emby" || r == nil || viewer == nil || i.host.Experience == nil {
 		return r
 	}
 	local, ok := i.host.Experience.(interface {
@@ -478,23 +526,52 @@ func (i *instance) noteLocalUnplayedCounts(r *http.Request, viewer *frontend.Vie
 	if !ok {
 		return r
 	}
-	var keys []frontend.RatingKey
+	var keys, waiting []frontend.RatingKey
+	counts := unplayedCounts{absent: map[frontend.RatingKey]bool{}, late: map[frontend.RatingKey]bool{}}
 	for _, title := range titles {
-		if title.Type == "show" || title.Type == "season" {
-			keys = append(keys, title.Key)
+		if title.CountsLate {
+			// Its episodes are still being counted, and the badge needs them, too.
+			counts.absent[title.Key], counts.late[title.Key] = true, true
+		} else if title.Type == "show" || title.Type == "season" {
+			keys, waiting = append(keys, title.Key), append(waiting, title.Waiting...)
 		}
 	}
-	if len(keys) == 0 {
+	if len(keys) == 0 && len(counts.absent) == 0 {
 		return r
 	}
-	n, err := local.LocalUnplayedCounts(r.Context(), viewer, keys)
-	if err != nil {
-		return r
+	n := map[frontend.RatingKey]int{}
+	if len(keys) > 0 {
+		ctx, cancel := r.Context(), context.CancelFunc(func() {})
+		if until, ok := frontend.UnwatchedCountsUntil(ctx); ok {
+			ctx, cancel = context.WithDeadline(ctx, until)
+		}
+		found, err := local.LocalUnplayedCounts(ctx, viewer, keys)
+		late := ctx.Err() != nil && r.Context().Err() == nil
+		cancel()
+		switch {
+		case err == nil:
+			n = found
+		case late:
+			// The list goes out without the badges and is not kept so.
+			for _, key := range keys {
+				counts.late[key] = true
+			}
+			if e := responseexpiry.From(r.Context()); e != nil {
+				e.Limit(responseexpiry.Never)
+			}
+		case len(counts.absent) == 0:
+			return r
+		}
 	}
-	counts := unplayedCounts{n: n, absent: map[frontend.RatingKey]bool{}}
+	counts.n = n
 	for _, key := range keys {
 		if _, ok := n[key]; !ok {
 			counts.absent[key] = true
+		}
+	}
+	if len(waiting) > 0 {
+		if states, err := i.host.Experience.UserData(r.Context(), viewer, waiting); err == nil {
+			counts.states = states
 		}
 	}
 	return r.WithContext(context.WithValue(r.Context(), unplayedCountKey{}, counts))
@@ -519,6 +596,13 @@ func (i *instance) noteUnplayedCounts(r *http.Request, viewer *frontend.Viewer, 
 	counts, err := counter.UnplayedEpisodeCounts(r.Context(), viewer, keys)
 	if err != nil {
 		return r
+	}
+	// This count is also zero for a series with no stored episodes. Leave
+	// zeros to attachUnplayedCount, which tells that apart from all watched.
+	for key, n := range counts {
+		if n == 0 {
+			delete(counts, key)
+		}
 	}
 	return withUnplayedCounts(r, counts)
 }

@@ -2,6 +2,7 @@ package plex
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"strconv"
 	"sync"
@@ -136,7 +137,13 @@ func (t *transcodeTable) put(e *transcodeEntry) {
 	}
 }
 func (t *transcodeTable) claim(id string, userID int64, clientID string, now time.Time) bool {
-	return t.table.Claim(id, userID, clientID, now)
+	return t.claimPlayback(id, userID, clientID, now) == nil
+}
+func (t *transcodeTable) claimPlayback(id string, userID int64, clientID string, now time.Time) error {
+	return t.table.ClaimPlayback(id, userID, clientID, now)
+}
+func (t *transcodeTable) checkPlaybackOwner(id string, userID int64, clientID string) error {
+	return t.table.CheckPlaybackOwner(id, userID, clientID)
 }
 func (t *transcodeTable) get(id string) (*transcodeEntry, bool) {
 	b, ok := t.table.Get(id)
@@ -168,6 +175,30 @@ func (t *transcodeTable) takeFailure(id string, userID int64, key frontend.Ratin
 		return nil, false
 	}
 	return e.FailErr, true
+}
+
+// refusedAttempt is the remembered refusal for a file that is asked for without the
+// attempt's name. A later press that was accepted is what the app asks for then.
+func (t *transcodeTable) refusedAttempt(ids []string, userID int64, key frontend.RatingKey, now time.Time) error {
+	var refused error
+	var refusedAt, acceptedAt time.Time
+	for _, id := range ids {
+		e, ok := t.table.Get(id)
+		if !ok || e.UserID != userID {
+			continue
+		}
+		if err, failed := t.takeFailure(id, userID, key, now); failed {
+			if !e.FailedAt.Before(refusedAt) {
+				refused, refusedAt = err, e.FailedAt
+			}
+		} else if e.Key == key && e.FailErr == nil && e.UpdatedAt.After(acceptedAt) {
+			acceptedAt = e.UpdatedAt
+		}
+	}
+	if acceptedAt.After(refusedAt) || errors.Is(refused, frontend.ErrPrepareSlow) || errors.Is(refused, frontend.ErrPreparing) || errors.Is(refused, frontend.ErrJobsBusy) {
+		return nil
+	}
+	return refused
 }
 func (t *transcodeTable) touch(id string, now time.Time) { t.table.Touch(id, now) }
 func (t *transcodeTable) remove(id string)               { t.table.Remove(id) }

@@ -55,9 +55,11 @@ func TestRestrictedEpisodeCountMatchesChildProbe(t *testing.T) {
 	for _, f := range []core.Filter{
 		{Type: core.TypeShow, MaxContentRating: "TV-14", ChildVisibility: &policy},
 		{Type: core.TypeShow, ChildVisibility: &policy, ExcludeKeys: []core.RatingKey{core.EpisodeKey(1, 1, 1)}},
+		// The stored counts of the series can't leave out specials.
+		{Type: core.TypeShow, ChildVisibility: &policy, HideSpecialsInIndex: true},
 		{Type: core.TypeShow, ChildVisibility: &policy, IncludeKeys: []core.RatingKey{core.EpisodeKey(1, 1, 1), core.EpisodeKey(1, 1, 3)}},
 	} {
-		where, args, err := c.storedEpisodesProbeWhere(c.viewerPaging(ctx, f))
+		where, args, err := c.storedEpisodesProbeWhere(ctx, c.viewerPaging(ctx, f))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -66,7 +68,7 @@ func TestRestrictedEpisodeCountMatchesChildProbe(t *testing.T) {
 			t.Fatalf("reference: %d %v", want, err)
 		}
 		for _, off := range []bool{false, true} {
-			c.tier.hintsOff.Store(off)
+			c.titleIndexesMissing.Store(&map[string]bool{titleChildrenIndex: off})
 			c.writeGen.Add(1)
 			measured, stats := store.WithQueryStats(ctx)
 			got, err := c.CountStoredEpisodes(measured, f)
@@ -75,9 +77,9 @@ func TestRestrictedEpisodeCountMatchesChildProbe(t *testing.T) {
 			}
 			var pinned bool
 			for _, stmt := range stats.Statements() {
-				pinned = pinned || strings.Contains(stmt.SQL, "INDEXED BY catalog_titles_episode_counts")
+				pinned = pinned || strings.Contains(stmt.SQL, "INDEXED BY "+titleChildrenIndex)
 			}
-			if pinned != (!off && f.IncludeKeys == nil) {
+			if pinned != (!off && f.HideSpecialsInIndex) {
 				t.Fatalf("hints off %t, include %v, pinned %t", off, f.IncludeKeys, pinned)
 			}
 		}

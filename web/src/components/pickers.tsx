@@ -7,7 +7,16 @@ import {
   SearchSelect,
   cn,
 } from "@braedonsaunders/appkit-ui";
-import { ArrowUpRight, ChevronDown, ChevronRight, Plus, Search, X } from "lucide-react";
+import {
+  ArrowUpRight,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  LoaderCircle,
+  Plus,
+  Search,
+  X,
+} from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { localized, t, tn } from "../i18n";
 import { api, apiFetch, errorMessage, isAbort } from "../lib/api";
@@ -654,6 +663,9 @@ export type TitleSearchAction = "add" | "open" | "select";
 /** Search the catalogue to open a title, select one, or add titles to a list. */
 export function TitleSearch({
   onPick,
+  onRemove,
+  onResults,
+  filterResults,
   type,
   excludeKeys,
   action,
@@ -663,9 +675,14 @@ export function TitleSearch({
   placeholder = t("Search the catalogue…"),
   label,
   disabled,
+  busyKey,
+  autoFocus,
   searchAction,
 }: {
   onPick: (title: TitleCard) => void;
+  onRemove?: (title: TitleCard) => void;
+  onResults?: (items: TitleCard[]) => void;
+  filterResults?: (item: TitleCard) => boolean;
   type?: string;
   excludeKeys?: Set<string>;
   /** Explicit row affordance: "add" for list builders, "open" for inspector, "select" for single-title pickers. */
@@ -678,6 +695,8 @@ export function TitleSearch({
   label?: string;
   placeholder?: string;
   disabled?: boolean;
+  busyKey?: string;
+  autoFocus?: boolean;
   searchAction?: React.ReactNode;
 }) {
   const resolvedAction: TitleSearchAction = action ?? (excludeKeys ? "add" : "select");
@@ -729,7 +748,13 @@ export function TitleSearch({
     };
   }, [needle, queryKey, type, includeUnbrowsable]);
   const current = response?.key === queryKey ? response : undefined;
-  const items = current?.items ?? [];
+  const results = current?.items ?? [];
+  const items = filterResults ? results.filter(filterResults) : results;
+  const onResultsRef = useRef(onResults);
+  onResultsRef.current = onResults;
+  useEffect(() => {
+    if (current?.items) onResultsRef.current?.(current.items);
+  }, [current]);
   const error = current?.error;
   const loading = needle.length >= 2 && !current;
   const actionHint =
@@ -750,6 +775,7 @@ export function TitleSearch({
           <Input
             className="pl-8"
             value={q}
+            autoFocus={autoFocus}
             disabled={disabled}
             onChange={(e) => setQ(e.currentTarget.value)}
             placeholder={placeholder}
@@ -771,13 +797,16 @@ export function TitleSearch({
             const added =
               excludeKeys?.has(item.key) ||
               (useItemRef && !!item.itemRef && excludeKeys?.has(item.itemRef));
+            const rowBusy = busyKey === item.key;
+            const removable = Boolean(added && onRemove);
             return (
               <li key={item.key}>
                 <button
                   type="button"
-                  disabled={added || disabled}
-                  title={added ? undefined : actionHint}
-                  onClick={() => onPick(item)}
+                  disabled={(added && !onRemove) || disabled || rowBusy}
+                  aria-pressed={onRemove ? added : undefined}
+                  title={removable ? t("Remove from library") : added ? undefined : actionHint}
+                  onClick={() => (removable ? onRemove!(item) : onPick(item))}
                   className="flex w-full items-center gap-2.5 rounded-md p-1.5 text-left text-sm hover:bg-surface-hover disabled:opacity-60"
                 >
                   <Artwork
@@ -805,8 +834,17 @@ export function TitleSearch({
                         : titleSubtitle(item)}
                     </span>
                   </span>
-                  {added ? (
-                    <Badge variant="secondary">{t("Added")}</Badge>
+                  {rowBusy ? (
+                    <LoaderCircle
+                      size={14}
+                      className="shrink-0 animate-spin text-fg-subtle"
+                      aria-hidden
+                    />
+                  ) : added ? (
+                    <Badge variant="success" className="shrink-0 gap-1">
+                      <Check size={12} aria-hidden />
+                      {t("Added")}
+                    </Badge>
                   ) : resolvedAction === "open" ? (
                     <span className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-fg-muted">
                       {t("Open")}

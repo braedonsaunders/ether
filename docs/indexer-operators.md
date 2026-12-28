@@ -21,8 +21,8 @@ Ether only talks to indexers that the server owner explicitly configures with th
 1. **Capabilities (`t=caps`)** — fetched lazily before searching when no fresh cached copy exists, or when the owner runs a connection test in the console.
 2. **Searches (`t=movie`, `t=tvsearch`, `t=search`)** — primarily driven by viewer play intent:
    - **Pressing Play:** searches configured indexers using the title's external IDs first (`imdbid`, `tmdbid`, `tvdbid`, etc.) and only tries fallback queries when needed.
-   - **Opening a title's detail page:** when enabled (`cache.detailWarmup`, on by default and configurable to `off`), opening a detail page on a previously seen playback device runs a single primary targeted query (no fallback fan-out) to warm playback, capped at 15% of the indexer's daily API limit.
-   - **Next-episode warm-up & watchlist checks:** when used, send only the primary targeted query (no fallback fan-out) and share a separate 10% cap of the indexer's daily limit.
+   - **Opening a title's detail page:** when enabled (`cache.detailWarmup`, on by default and configurable to `off`), Ether prepares the title's file, so that the page shows its real picture, audio and subtitles. It uses what it already knows first. Only when that is not enough, and the viewer stays on the page for about two and a half seconds, may it run a single primary targeted query (no fallback fan-out) and download one NZB or `.torrent` file. A torrent that is not in the owner's debrid account yet is only looked up there, not added, so its page shows no tracks before the first Play. The query and the download happen at most once per title in 6 hours, shared by all viewers and devices and with the next-episode warm-up below. They count toward a share of 15% of the indexer's daily limits, and at most 20 of a viewer's pages in an hour may ask an indexer at all. A stored answer is used instead of a new query. Opening another page or playing something ends the wait, and library tools and apps that read many titles in a row start neither. Two limits of this: an app that goes back without asking Ether does not end the wait, and the 6-hour and hourly counts start again when Ether restarts, on each server of a cluster separately.
+   - **Next-episode warm-up:** near the end of an episode, the next one may likewise cost one primary targeted query and one download. It shares the title's 6-hour count with its page and stays within a separate share of 10% of the indexer's daily limits. Watchlist checks only use what Ether already knows.
    - **Optional recent-release monitoring:** when enabled by the owner (`availability.monitor`, configurable and switchable to digital-date mode), polls recent category feeds (`t=search`) on a bounded schedule (default every 15 minutes, up to 5 pages) while reserving 80% of each indexer's daily cap for playback by default.
    - **Search result caching:** successful searches are cached for 6 hours by default, scaling up to 7 days for titles older than a year. Empty searches are cached for 3 minutes for titles released within the past week and 30 minutes for older titles.
 3. **NZB and torrent downloads** — `t=get` or feed-supplied NZB / `.torrent` URLs when a chosen release is grabbed. Concurrent fetches for the same release are coalesced in flight, and downloaded NZB/torrent payloads are cached locally so Ether does not re-download the same file.
@@ -51,3 +51,23 @@ No AI model or LLM is ever used in an indexer request path — not for capabilit
 If you operate an indexer and have questions, see unexpected traffic from Ether, or would like to report a compatibility issue, please open an issue on GitHub:
 
 <https://github.com/braedonsaunders/ether/issues>
+
+### Per-release indexer names in aggregated feeds
+
+Ether reads Prowlarr's item-level `<prowlarrindexer id="7">NZBgeek</prowlarrindexer>`
+and NZBHydra2's `hydraIndexerName` Newznab attribute. NZBHydra2 identifies the
+origin by name. Ether ignores `hydraIndexerHost` and `hydraIndexerScore`.
+
+Other aggregated feeds can send both of these item-level Newznab attributes
+(or the same name/value entries in the JSON attribute list):
+
+```xml
+<newznab:attr name="indexer" value="NZBgeek" />
+<newznab:attr name="indexerid" value="7" />
+```
+
+Use a stable ID of up to 128 ASCII letters, digits, periods, underscores,
+hyphens or colons. Ether scopes the ID to the configured source and limits
+the display name to 80 characters. Releases without usable provenance show
+the configured source name. Only the owner's console displays the origin
+name. Requests, credentials, limits and scoring use the configured source.

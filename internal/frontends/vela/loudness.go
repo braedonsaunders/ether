@@ -6,8 +6,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
-// pageLoudness looks up measured loudness for the page's audio titles in one
-// batch; other titles never ask.
+// pageLoudness loads the page's audio measurements in one batch.
 func (i *instance) pageLoudness(r *http.Request, ts []frontend.Title) map[frontend.RatingKey]frontend.Loudness {
 	if i.host.Loudness == nil {
 		return nil

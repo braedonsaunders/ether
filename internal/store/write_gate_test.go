@@ -2,9 +2,43 @@ package store
 
 import (
 	"context"
+	"errors"
+	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestIdleDatabaseRewriteYieldsToForegroundWriter(t *testing.T) {
+	g := &writeGate{slot: make(chan struct{}, 1)}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	rewrite, interrupt := context.WithCancelCause(ctx)
+	defer interrupt(nil)
+	release, err := g.pause(ctx, time.Now().Add(time.Minute), func() { interrupt(ErrCompactForeground) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	release = sync.OnceFunc(release)
+	defer release()
+	acquired := make(chan error, 1)
+	go func() {
+		err := g.acquire(ctx)
+		if err == nil {
+			g.release()
+		}
+		acquired <- err
+	}()
+	<-rewrite.Done()
+	if cause := context.Cause(rewrite); !errors.Is(cause, ErrCompactForeground) {
+		t.Fatalf("rewrite interrupted because %v", cause)
+	}
+	release()
+	if err := <-acquired; err != nil {
+		t.Fatalf("foreground writer did not get its turn: %v", err)
+	}
+}
 
 func TestWritesClassifiesStatements(t *testing.T) {
 	for q, want := range map[string]bool{
@@ -110,6 +144,64 @@ func TestWriteGateMaintenanceQueuesBackgroundWriter(t *testing.T) {
 	}
 }
 
+// What a person saves waits longer than any other write before it is refused, and
+// the answer tells them so without words of the database.
+func TestPersonSaveWaitsLonger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &writeGate{slot: make(chan struct{}, 1), bg: make(chan struct{}, 1)}
+		ctx := t.Context()
+		if err := g.acquire(ctx); err != nil {
+			t.Fatal(err)
+		}
+		type answer struct {
+			who  string
+			err  error
+			wait time.Duration
+		}
+		answers := make(chan answer, 3)
+		wait := func(who string, ctx context.Context) {
+			go func() {
+				began := time.Now()
+				err := g.acquire(ctx)
+				answers <- answer{who, err, time.Since(began)}
+				if err == nil {
+					g.release()
+				}
+			}()
+			synctest.Wait()
+		}
+		wait("person", WithPersonSave(ctx))
+		wait("other", ctx)
+		if got := <-answers; got.who != "other" || !IsWriteContention(got.err) || got.wait != writeGateWait {
+			t.Fatalf("first answer: %+v", got)
+		}
+		time.Sleep(15 * time.Second)
+		g.release()
+		if got := <-answers; got.who != "person" || got.err != nil {
+			t.Fatalf("a save after 25 s: %+v", got)
+		}
+		if err := g.acquire(ctx); err != nil {
+			t.Fatal(err)
+		}
+		wait("person", WithPersonSave(ctx))
+		got := <-answers
+		if got.wait != personSaveWait || !IsWriteContention(got.err) || !IsWriteContention(errors.New("save: "+got.err.Error())) {
+			t.Fatalf("a save that is never written: %+v", got)
+		}
+		if text := got.err.Error(); strings.Contains(text, "database") || strings.Contains(text, "locked") {
+			t.Errorf("a person reads %q", text)
+		}
+		// What is left of several tries, and no more also while maintenance runs.
+		g.beginMaintenance(time.Now().Add(time.Minute))
+		wait("person", WithPersonSaveWait(ctx, 250*time.Millisecond))
+		if got := <-answers; got.wait != 250*time.Millisecond || got.err != errWriteGateTimeout {
+			t.Fatalf("a short try: %+v", got)
+		}
+		g.endMaintenance()
+		g.release()
+	})
+}
+
 func TestBackgroundWriteHonorsContext(t *testing.T) {
 	g := &writeGate{slot: make(chan struct{}, 1), bg: make(chan struct{}, 1)}
 	if err := g.admitBackground(context.Background()); err != nil {
@@ -123,5 +215,121 @@ func TestBackgroundWriteHonorsContext(t *testing.T) {
 	g.endBackground()
 	if err := g.admitBackground(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A writer under WithoutSQLiteWriterWait takes a free gate and never queues for a
+// held one: it fails at once with ErrWriteGateBusy, and a queued waiter
+// still gets the gate first. Nothing releases the gate while the try runs,
+// so a try that queued could only end on the gate's own timeout, with
+// another error.
+func TestWriteGateWithoutWaitNeverQueues(t *testing.T) {
+	g := &writeGate{slot: make(chan struct{}, 1)}
+	try := WithoutSQLiteWriterWait(context.Background())
+	if err := g.acquire(try); err != nil {
+		t.Fatalf("free gate: %v", err)
+	}
+	if err := g.acquire(try); !errors.Is(err, ErrWriteGateBusy) {
+		t.Fatalf("held gate: %v, want ErrWriteGateBusy", err)
+	}
+	ctx, stats := WithQueryStats(context.Background())
+	queued := make(chan error, 1)
+	go func() { queued <- g.acquire(ctx) }()
+	waitFor(t, "a writer queued at the gate", func() bool { return stats.WaitTimes().WriterGate > 0 })
+	g.release()
+	if err := <-queued; err != nil {
+		t.Fatalf("queued writer: %v", err)
+	}
+	if err := g.acquire(try); !errors.Is(err, ErrWriteGateBusy) {
+		t.Fatalf("after hand-over to the queued writer: %v, want ErrWriteGateBusy", err)
+	}
+	g.release()
+}
+
+// Foreground arrival overtakes a fill that
+// queued first. The active writer still owns the gate until it releases.
+func TestWriteGateForegroundOvertakesBackground(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	g := &writeGate{slot: make(chan struct{}, 1)}
+	if err := g.acquire(WithSQLiteBackgroundWriter(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	held := true
+	defer func() {
+		if held {
+			g.release()
+		}
+	}()
+
+	acquired := make(chan string, 2)
+	write := func(ctx context.Context, name string) {
+		if err := g.acquire(ctx); err != nil {
+			acquired <- err.Error()
+			return
+		}
+		acquired <- name
+		g.release()
+	}
+	go write(WithSQLiteBackgroundWriter(ctx), "background")
+	waitFor(t, "background writer queued", func() bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return g.background.Len() == 1
+	})
+	go write(ctx, "foreground")
+	waitFor(t, "foreground writer queued", func() bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return g.foreground.Len() == 1
+	})
+	select {
+	case name := <-acquired:
+		t.Fatalf("%q acquired before the active writer released", name)
+	default:
+	}
+
+	g.release()
+	held = false
+	for _, want := range []string{"foreground", "background"} {
+		select {
+		case got := <-acquired:
+			if got != want {
+				t.Fatalf("acquired %q, want %q", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("%q did not get a turn", want)
+		}
+	}
+}
+
+// A foreground waiter that arrives mid-round cannot extend the round.
+func TestWriteGateCapsForegroundRound(t *testing.T) {
+	g := &writeGate{slot: make(chan struct{}, 1)}
+	g.slot <- struct{}{}
+	first := writerWaiter{ready: make(chan struct{}), sequence: 1}
+	second := writerWaiter{ready: make(chan struct{}), sequence: 2}
+	background := writerWaiter{ready: make(chan struct{})}
+	late := writerWaiter{ready: make(chan struct{}), sequence: 3}
+	g.foreground.PushBack(first)
+	g.foreground.PushBack(second)
+	g.background.PushBack(background)
+	handoff := func(want writerWaiter) {
+		t.Helper()
+		g.handoffLocked()
+		select {
+		case <-want.ready:
+		default:
+			t.Fatal("expected waiter to receive the writer slot")
+		}
+	}
+	handoff(first)
+	g.foreground.PushBack(late)
+	handoff(second)
+	handoff(background)
+	handoff(late)
+	g.handoffLocked()
+	if len(g.slot) != 0 {
+		t.Fatal("writer slot retained after the queues drained")
 	}
 }

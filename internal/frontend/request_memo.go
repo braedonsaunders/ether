@@ -65,6 +65,10 @@ func WithLiveApp(ctx context.Context, app string) context.Context {
 	return core.WithLiveApp(ctx, app)
 }
 
+// WithGuideInTime marks a read of the guide that somebody looks at
+// (core.WithGuideInTime).
+func WithGuideInTime(ctx context.Context) context.Context { return core.WithGuideInTime(ctx) }
+
 // RequestMemoFrom returns the memo installed by WithRequestMemo.
 func RequestMemoFrom(ctx context.Context) *RequestMemo {
 	if ctx == nil {

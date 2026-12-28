@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/clusterbus"
@@ -15,6 +16,13 @@ import (
 )
 
 func TestConcurrentOpenElectsOneDeviceSessionAcrossNodes(t *testing.T) {
+	// Held time: a server that misses the word of the other one tears its session
+	// down all the same, at its next round after fifteen seconds. Five seconds of
+	// held time tell the two apart however slow the machine is.
+	synctest.Test(t, testConcurrentOpenElectsOneDeviceSessionAcrossNodes)
+}
+
+func testConcurrentOpenElectsOneDeviceSessionAcrossNodes(t *testing.T) {
 	ctx := context.Background()
 	db := store.OpenTest(t)
 	hub := clusterbus.NewHub()
@@ -30,7 +38,7 @@ func TestConcurrentOpenElectsOneDeviceSessionAcrossNodes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { b.Close(ctx) })
+		t.Cleanup(func() { closeInHeldTime(ctx, b) })
 		return b, playback
 	}
 	a, pa := mk("a")

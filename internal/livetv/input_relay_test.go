@@ -301,7 +301,7 @@ func TestFFmpegArgvCarriesNoProviderURLOrHeaders(t *testing.T) {
 	}
 	// A continuous channel output keeps its input warm through the idle
 	// grace after its last viewer; ending the output must revoke the grant.
-	s.broadcasts.invalidate("", true)
+	s.broadcasts.invalidate("", "provider")
 	for _, input := range inputs {
 		if code, _, _ := relayGet(t, input, nil); code != http.StatusNotFound {
 			t.Fatalf("grant outlived its session: %d", code)

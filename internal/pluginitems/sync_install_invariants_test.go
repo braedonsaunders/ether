@@ -1,16 +1,19 @@
 package pluginitems
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func musicAlbumDecl() plugins.MediaKindMeta {
@@ -257,6 +260,65 @@ func TestUpsertKindIndexShapeChangeReindexesInBackground(t *testing.T) {
 	}
 }
 
+// v0.4.1 reads the filter of a tab strictly: one field it doesn't know and it opens none of
+// the plugin's libraries. So a kind is stored in the form that version knows, and one that
+// a beta stored is put right by the next registration, without a new index.
+func TestStoredKindCanBeReadByAnEarlierVersion(t *testing.T) {
+	ctx := t.Context()
+	s, _ := openTestService(t, Options{})
+	defer s.Close()
+	decl := musicAlbumDecl()
+	filter := &core.TabFilter{Match: "any"}
+	decl.Library.Tabs = []plugins.KindLibraryTab{{Key: "new", Label: "New", Kind: core.TabView, Filters: filter}}
+	register := func() string {
+		t.Helper()
+		if _, err := s.UpsertKind(ctx, "music.plugin", 22, decl, false); err != nil {
+			t.Fatal(err)
+		}
+		var stored string
+		if err := s.db.QueryRowContext(ctx, `SELECT decl FROM plugin_kinds WHERE kind_key='albums' AND fts_version=?`, currentFTSVersion).Scan(&stored); err != nil {
+			t.Fatal(err)
+		}
+		return stored
+	}
+	readable := func(stored string) error {
+		var kind struct {
+			Library struct {
+				Tabs []struct{ Filters json.RawMessage }
+			}
+		}
+		if err := json.Unmarshal([]byte(stored), &kind); err != nil {
+			t.Fatal(err)
+		}
+		dec := json.NewDecoder(bytes.NewReader(kind.Library.Tabs[0].Filters))
+		dec.DisallowUnknownFields()
+		return dec.Decode(&struct { // v0.4.1's
+			Match                  string
+			Rules, Exclude, Groups []json.RawMessage
+			VisibilityDefault      string
+		}{})
+	}
+	stored := register()
+	if err := readable(stored); err != nil {
+		t.Errorf("%v: %s", err, stored)
+	}
+	beta := strings.Replace(stored, `"match":"any"`, `"match":"any","showSpecials":false`, 1)
+	if _, err := s.db.ExecContext(ctx, `UPDATE plugin_kinds SET decl=?,decl_hash='beta'`, beta); err != nil {
+		t.Fatal(err)
+	}
+	if again := register(); again != stored {
+		t.Errorf("a beta's kind stays as %s", again)
+	}
+	var on core.TabFilter
+	if err := json.Unmarshal([]byte(`{"match":"any","showSpecials":true}`), &on); err != nil {
+		t.Fatal(err)
+	}
+	*filter = on
+	if again := register(); again != stored {
+		t.Errorf("a filter that names it is stored as %s", again)
+	}
+}
+
 func TestUpsertKindRulesVisibilityPreservesIndex(t *testing.T) {
 	ctx := context.Background()
 	s, _ := openTestService(t, Options{})
@@ -317,7 +379,7 @@ func TestExtractGenresExcludesPeopleAndNonGenreFacets(t *testing.T) {
 // TestArtistStringsFieldIndexedAsPeople verifies that music plugins declaring
 // artists as type:"strings" (e.g. Deezer Music) still index synthetic person IDs
 // for FacetPeople, PersonByID, Browse(PersonID), and Project(Title.Cast), and
-// self-heal pre-existing rows whose v_int was 0.
+// migrates pre-existing rows whose v_int was 0.
 func TestArtistStringsFieldIndexedAsPeople(t *testing.T) {
 	ctx := context.Background()
 	s, _ := openTestService(t, Options{})
@@ -380,20 +442,16 @@ func TestArtistStringsFieldIndexedAsPeople(t *testing.T) {
 		t.Fatalf("Browse(PersonID) = %+v, err=%v", bPage, err)
 	}
 
-	// Simulate a pre-upgrade DB row with v_int = 0 and verify UpsertKind self-heals via background reindex.
+	// The registered migration repairs a legacy artist row without waiting
+	// for plugin registration or service startup.
 	if _, err := s.db.ExecContext(ctx, `UPDATE plugin_item_fields SET v_int = 0 WHERE field = 'artists'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.UpsertKind(ctx, "deezer.music", 33, decl, false); err != nil {
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE component=?`, pluginProjectionRepair); err != nil {
 		t.Fatal(err)
 	}
-	// Wait for the background chunked reindex triggered by UpsertKind to finish.
-	for i := 0; i < 200; i++ {
-		var gotInt int64
-		if err := s.db.QueryRowContext(ctx, `SELECT v_int FROM plugin_item_fields WHERE field = 'artists' LIMIT 1`).Scan(&gotInt); err == nil && gotInt == wantPID {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	if err := store.Migrate(ctx, s.db); err != nil {
+		t.Fatal(err)
 	}
 	var gotInt int64
 	if err := s.db.QueryRowContext(ctx, `SELECT v_int FROM plugin_item_fields WHERE field = 'artists' LIMIT 1`).Scan(&gotInt); err != nil {

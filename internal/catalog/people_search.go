@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -59,6 +60,8 @@ const (
 	// maxPeopleForTitles bounds how many matched people expand to credits on a
 	// single search.
 	maxPeopleForTitles = 4
+	// peopleForTitles is how many a search for titles ranks to find them.
+	peopleForTitles = 12
 	// primaryPersonCreditCap and secondaryPersonCreditCap bound the credit rows
 	// read per matched person so even a prolific career stays well inside the
 	// search row budget with zero SQL sorting.
@@ -92,7 +95,7 @@ func (c *Catalog) matchPeople(ctx context.Context, terms namematch.Terms, limit 
 	if len(terms.Split) == 0 {
 		return nil, nil
 	}
-	fetchLimit := min(max(max(limit, core.SearchPeopleLimit(ctx))*4, 64), peopleSearchCandidateCap)
+	fetchLimit := min(max(2*max(limit, core.SearchPeopleLimit(ctx)), 24), peopleSearchCandidateCap)
 	memo := core.SearchMemoFrom(ctx)
 	key := "people:ranked:" + strconv.Itoa(fetchLimit) + "\x00" + terms.IndexText()
 	load := sync.OnceValues(func() ([]scoredPersonMatch, error) {
@@ -106,32 +109,17 @@ func (c *Catalog) matchPeople(ctx context.Context, terms namematch.Terms, limit 
 }
 
 func (c *Catalog) readPeopleMatches(ctx context.Context, terms namematch.Terms, fetchLimit int) ([]scoredPersonMatch, error) {
-	joined := sqlitePersonJoined
-	if store.DialectOf(c.db) == store.Postgres {
-		joined = postgresPersonJoined
+	people, ok, err := c.peopleInFile(ctx, terms, fetchLimit)
+	if err == nil && !ok {
+		people, err = c.peopleInDatabase(ctx, terms, fetchLimit)
 	}
-	exact := `SELECT person_tmdb,name,credits FROM catalog_person_names WHERE ` + joined + `=? AND credits>0
-		ORDER BY credits DESC, person_tmdb LIMIT ?`
-	prefix, args := c.personPrefixSQL(terms, fetchLimit)
-	reader, cleanup, err := store.CustomPlanReader(ctx, c.db)
 	if err != nil {
 		return nil, err
 	}
-	defer cleanup()
-	rows, err := reader.QueryContext(ctx, `SELECT * FROM (`+exact+`) AS exact_names
-		UNION ALL SELECT * FROM (`+prefix+`) AS prefix_names`, append([]any{terms.Joined, fetchLimit}, args...)...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make([]scoredPersonMatch, 0, fetchLimit)
-	seen := make(map[int64]bool, fetchLimit)
+	out := make([]scoredPersonMatch, 0, len(people))
+	seen := make(map[int64]bool, len(people))
 	var scratch []int
-	for rows.Next() {
-		var person PersonMatch
-		if err := rows.Scan(&person.TMDB, &person.Name, &person.Credits); err != nil {
-			return nil, err
-		}
+	for _, person := range people {
 		if seen[person.TMDB] {
 			continue
 		}
@@ -141,7 +129,38 @@ func (c *Catalog) readPeopleMatches(ctx context.Context, terms namematch.Terms, 
 		}
 	}
 	sortPersonMatches(out)
-	return out, rows.Err()
+	return out, nil
+}
+
+// peopleInDatabase finds people while the search file is being made: those of exactly
+// that name, and any with the words.
+func (c *Catalog) peopleInDatabase(ctx context.Context, terms namematch.Terms, limit int) ([]PersonMatch, error) {
+	joined := sqlitePersonJoined
+	if store.DialectOf(c.db) == store.Postgres {
+		joined = postgresPersonJoined
+	}
+	prefix, args := c.personPrefixSQL(terms, limit)
+	query := `SELECT * FROM (SELECT person_tmdb,name,credits FROM catalog_person_names WHERE ` + joined + `=? AND credits>0
+		ORDER BY credits DESC, person_tmdb LIMIT ?) AS exact_names UNION ALL SELECT * FROM (` + prefix + `) AS prefix_names`
+	reader, cleanup, err := store.CustomPlanReader(ctx, c.db)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	rows, err := reader.QueryContext(ctx, query, append([]any{terms.Joined, limit}, args...)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var people []PersonMatch
+	for rows.Next() {
+		var person PersonMatch
+		if err := rows.Scan(&person.TMDB, &person.Name, &person.Credits); err != nil {
+			return nil, err
+		}
+		people = append(people, person)
+	}
+	return people, rows.Err()
 }
 
 // hasExactPersonMatch reports whether sq names a credited person by exact or
@@ -167,7 +186,7 @@ func (c *Catalog) peopleSearchMatches(ctx context.Context, sq searchQuery, exact
 	if utf8.RuneCountInString(terms.Joined) < 3 {
 		return nil, nil
 	}
-	scored, err := c.matchPeople(ctx, terms, 64)
+	scored, err := c.matchPeople(ctx, terms, peopleForTitles)
 	if err != nil {
 		return nil, err
 	}
@@ -176,7 +195,7 @@ func (c *Catalog) peopleSearchMatches(ctx context.Context, sq searchQuery, exact
 		first, last := []rune(terms.Split[0]), []rune(terms.Split[len(terms.Split)-1])
 		if len(first) >= 3 && len(last) >= 3 {
 			short := namematch.Parse(string(first[:3]) + " " + string(last[:3]))
-			more, err := c.matchPeople(ctx, short, 64)
+			more, err := c.matchPeople(ctx, short, peopleForTitles)
 			if err == nil {
 				seen := make(map[int64]bool, len(scored))
 				for _, m := range scored {
@@ -303,6 +322,21 @@ func scorePersonWords(qWords, pWords []string) personMatchTier {
 	return personTierNone
 }
 
+// personSearchBand keeps credits below exact title matches and places
+// partial names below ordinary title words.
+func personSearchBand(tier personMatchTier) (base, weight, rankPenalty, ceiling float64) {
+	switch tier {
+	case personTierExact:
+		return 0.946, 0.009, 0.0015, 0.9558
+	case personTierNearExact:
+		return 0.935, 0.006, 0.0010, 0.9558
+	case personTierWord:
+		return 0.420, 0.065, 0.0050, 0.490
+	default:
+		return 0.320, 0.065, 0.0050, 0.490
+	}
+}
+
 // creditRoleWeight weights a credit by billing importance so starring roles
 // and directed features rank ahead of cameos, talk-show "Self" appearances,
 // and minor crew credits.
@@ -424,16 +458,17 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 	if memoRatings {
 		cols += ", " + storedEnforcementSQL("t")
 	}
+	scope, localLibrary := localSearchScope(ctx)
 	gateWhere := ""
 	var gateArgs []any
-	if gc, ga := c.searchGateConds(ctx, "t"); gc != "" {
+	if gc, ga := c.searchGateConds(ctx, "t"); !localLibrary && gc != "" {
 		gateWhere = " AND " + gc
 		gateArgs = ga
 	}
 
-	// Read each matched person's credited titles in a single UNION ALL
-	// statement without SQL ORDER BY (zero temp B-tree / Sort): each arm seeks
-	// catalog_credits_person -> catalog_titles PK.
+	// Keep each person's credit cap inside its index seek. Combine those
+	// narrow rows by title before reading the catalogue projection, so a
+	// tile with several credits or matched people travels to Go once.
 	var parts []string
 	var args []any
 	for i, m := range matches {
@@ -443,10 +478,9 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 		if i == 0 && m.exactOrNear() {
 			capRows = primaryPersonCreditCap
 		}
-		parts = append(parts, `SELECT * FROM (SELECT `+cols+`, cr.person_tmdb, cr.kind, cr.ord, cr.role
-			FROM catalog_credits cr
-			JOIN catalog_titles t ON t.key=cr.key
-			WHERE cr.person_tmdb=? AND t.adult=0 AND t.type IN (`+inTypes+`)`+gateWhere+`
+		parts = append(parts, `SELECT * FROM (SELECT t.key, cr.person_tmdb, cr.kind, cr.ord, cr.role
+			FROM catalog_credits cr`+c.orderedJoin()+`catalog_titles t ON t.key=cr.key
+			WHERE cr.person_tmdb=? AND t.adult=0 AND `+searchWithoutAlias("t.key")+` AND t.type IN (`+inTypes+`)`+gateWhere+`
 			LIMIT ?) AS person_`+strconv.Itoa(i))
 		args = append(args, m.TMDB)
 		args = append(args, typeArgs...)
@@ -454,8 +488,15 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 		args = append(args, capRows)
 	}
 
+	creditJSON := `json_group_array(json_object('person',person_tmdb,'kind',kind,'order',ord,'role',role))`
+	if store.DialectOf(c.db) == store.Postgres {
+		creditJSON = `CAST(json_agg(json_build_object('person',person_tmdb,'kind',kind,'order',ord,'role',role)) AS TEXT)`
+	}
+	querySQL := `WITH credits AS MATERIALIZED (` + strings.Join(parts, "\nUNION ALL\n") + `),
+		by_title AS (SELECT key, ` + creditJSON + ` AS credits FROM credits GROUP BY key)
+		SELECT ` + cols + `, b.credits FROM by_title b` + c.orderedJoin() + `catalog_titles t ON t.key=b.key`
 	gen := c.writeGen.Load()
-	rows, err := c.db.QueryContext(ctx, strings.Join(parts, "\nUNION ALL\n"), args...)
+	rows, err := c.db.QueryContext(ctx, querySQL, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -470,11 +511,16 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 	if memoRatings {
 		ratings = make(map[core.RatingKey]storedRatingFacts)
 	}
+	type matchedCredit struct {
+		Person int64  `json:"person"`
+		Kind   string `json:"kind"`
+		Order  int64  `json:"order"`
+		Role   string `json:"role"`
+	}
 	now := c.now()
 	for rows.Next() {
-		var personID, ord int64
-		var kind, role string
-		dest := []any{&personID, &kind, &ord, &role}
+		var encoded []byte
+		dest := []any{&encoded}
 		var enforcement string
 		if memoRatings {
 			dest = append([]any{&enforcement}, dest...)
@@ -485,7 +531,7 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 			return nil, err
 		}
 		t := st.t
-		if t.Adult || (!t.IsReleased(now) && !c.upcomingMovie(&t)) || t.Key == 0 {
+		if t.Adult || (!localLibrary && !t.IsReleased(now) && !c.upcomingMovie(&t)) || t.Key == 0 {
 			continue
 		}
 		if memoRatings {
@@ -493,31 +539,27 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 				found: true, content: t.ContentRating, enforcement: enforcement, certifications: t.ContentRatings,
 			}
 		}
-		pm, ok := personMatchByID[personID]
-		if !ok {
-			continue
+		var credits []matchedCredit
+		if err := json.Unmarshal(encoded, &credits); err != nil {
+			_ = rows.Close()
+			return nil, err
 		}
-		pr := personRankByID[personID]
-		w := creditRoleWeight(kind, ord, role)
 		// Combine billing prominence with popularity so iconic lead and
 		// directed works surface ahead of cameos or minor credits.
 		popNorm := popularityPrior(t.Popularity, t.VoteCount) / 0.10
-		leadRank := w * (0.30 + 0.70*popNorm)
-
-		prev, exists := byKey[t.Key]
-		if !exists {
-			byKey[t.Key] = &candidateEntry{
-				title:      t,
-				tier:       pm.tier,
-				personRank: pr,
-				leadRank:   leadRank,
+		var best *candidateEntry
+		for _, credit := range credits {
+			pm := personMatchByID[credit.Person]
+			pr := personRankByID[credit.Person]
+			weight := creditRoleWeight(credit.Kind, credit.Order, credit.Role)
+			leadRank := weight * (0.30 + 0.70*popNorm)
+			if best == nil || pm.tier > best.tier ||
+				pm.tier == best.tier && (pr < best.personRank || pr == best.personRank && leadRank > best.leadRank) {
+				best = &candidateEntry{title: t, tier: pm.tier, personRank: pr, leadRank: leadRank}
 			}
-			continue
 		}
-		if pm.tier > prev.tier || (pm.tier == prev.tier && (pr < prev.personRank || (pr == prev.personRank && leadRank > prev.leadRank))) {
-			prev.tier = pm.tier
-			prev.personRank = pr
-			prev.leadRank = leadRank
+		if best != nil {
+			byKey[t.Key] = best
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -528,6 +570,22 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 	c.rememberStoredRatings(ctx, gen, ratings)
 	if len(byKey) == 0 {
 		return nil, nil
+	}
+
+	if localLibrary {
+		items := make([]core.Title, 0, len(byKey))
+		for _, e := range byKey {
+			items = append(items, e.title)
+		}
+		items, err = c.filterLocalSearchTitles(ctx, scope, items)
+		if err != nil {
+			return nil, err
+		}
+		admitted := make(map[core.RatingKey]*candidateEntry, len(items))
+		for _, t := range items {
+			admitted[t.Key] = byKey[t.Key]
+		}
+		byKey = admitted
 	}
 
 	// Hydrate visibility-relevant facts on movie/show candidates before
@@ -557,10 +615,18 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 		}
 	}
 
+	if !localLibrary && viewer != nil {
+		policyRows := make([]core.Title, 0, len(entries))
+		for _, entry := range entries {
+			policyRows = append(policyRows, entry.title)
+		}
+		ctx = c.PrepareVisibilityEvidence(ctx, viewer, policyRows)
+	}
+
 	visFilter := c.visibilityFor(ctx)
 	visible := entries[:0]
 	for _, e := range entries {
-		if c.visibleFor(ctx, visFilter, &e.title) {
+		if localLibrary || c.visibleFor(ctx, visFilter, &e.title) {
 			visible = append(visible, e)
 		}
 	}
@@ -596,30 +662,15 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 
 	for _, e := range entries {
 		normLead := min(max(e.leadRank, 0), 1.0)
-		var score float64
-		switch e.tier {
-		case personTierExact:
-			// Right after exact/article title matches (TitleMatchScore = 0.96).
-			score = 0.946 + 0.009*normLead - float64(e.personRank)*0.0015
-		case personTierNearExact:
-			score = 0.935 + 0.006*normLead - float64(e.personRank)*0.0010
-		case personTierWord:
-			// Below any title match (>= 0.50) so title search is never pushed down.
-			score = 0.420 + 0.065*normLead - float64(e.personRank)*0.0050
-		default:
-			score = 0.320 + 0.065*normLead - float64(e.personRank)*0.0050
-		}
+		base, weight, rankPenalty, ceiling := personSearchBand(e.tier)
+		score := base + weight*normLead - float64(e.personRank)*rankPenalty
 		switch affinity[e.title.Key] {
 		case core.AffinityViewer:
 			score += 0.0006
 		case core.AffinityServer:
 			score += 0.0003
 		}
-		if e.tier >= personTierNearExact {
-			score = min(score, 0.9558)
-		} else {
-			score = min(score, 0.490)
-		}
+		score = min(score, ceiling)
 		if !c.inLibrary(e.title.Key) {
 			score = outsideScore(score)
 		}
@@ -703,5 +754,14 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 			}
 		}
 	}
+	if gateWhere != "" {
+		c.rememberSearchShowEvidence(ctx, gen, items)
+	}
 	return items, nil
+}
+
+// peopleOfThatName returns the people whose whole name sq is.
+func (c *Catalog) peopleOfThatName(ctx context.Context, sq searchQuery) ([]scoredPersonMatch, error) {
+	scored, err := c.peopleSearchMatches(ctx, sq, true)
+	return scored[:min(len(scored), maxPeopleForTitles)], err
 }

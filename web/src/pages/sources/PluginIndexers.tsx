@@ -150,10 +150,7 @@ export function PluginIndexerCard({
       description={
         <div className="space-y-1">
           <p>
-            {[
-              position === 1 ? t("Searched first") : t("Priority {number}", { number: position }),
-              ...abilities,
-            ]
+            {[t("Priority {number}", { number: position }), ...abilities]
               .filter(Boolean)
               .join(" · ")}
           </p>
@@ -254,7 +251,7 @@ export function PluginIndexerDrawer({
                 setting="plugin-indexer-abilities"
                 title={t("Abilities")}
                 control={
-                  <div className="flex flex-wrap justify-end gap-1.5">
+                  <div className="flex flex-wrap gap-1.5 sm:justify-end">
                     {abilities.map((ab) => (
                       <Badge key={ab} variant="outline">
                         {abilityLabel(ab)}

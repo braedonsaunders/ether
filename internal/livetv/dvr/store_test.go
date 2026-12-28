@@ -3,6 +3,8 @@ package dvr
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -84,6 +86,15 @@ func TestStoreRulesAndPlanner(t *testing.T) {
 	left, err := st.Jobs(ctx, JobQuery{UserID: 7})
 	if err != nil || len(left) != 1 || left[0].ID != running.ID {
 		t.Fatalf("after delete = %+v, %v", left, err)
+	}
+	if owner, err := st.RemovedOwner(ctx, "rule", rule.ID); err != nil || owner != rule.UserID {
+		t.Fatalf("removed rule owner = %d, %v", owner, err)
+	}
+	if owner, err := st.RemovedOwner(ctx, "job", jobs[0].ID); err != nil || owner != jobs[0].UserID {
+		t.Fatalf("removed job owner = %d, %v", owner, err)
+	}
+	if _, err := st.RemovedOwner(ctx, "job", running.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("active job was marked removed: %v", err)
 	}
 }
 
@@ -284,5 +295,144 @@ func TestRecordingsPageAndTotals(t *testing.T) {
 	one, err := st.Totals(ctx, 1)
 	if err != nil || one != (RecordingTotals{Count: 4, Bytes: 140}) {
 		t.Fatalf("user totals = %+v, %v", one, err)
+	}
+}
+
+type movingGuide struct{ programmes []Programme }
+
+func (g movingGuide) DVRGuide(context.Context, int64, time.Time, time.Time) ([]Programme, error) {
+	return g.programmes, nil
+}
+func (movingGuide) PlanMoves(string) bool             { return true }
+func (movingGuide) MovedProgrammeID(id string) string { return id }
+
+// A one-off whose title left an own channel comes back with it, but not when the
+// viewer asked for the same title since, whatever became of that.
+func TestOneOffReturnsUnlessWishedForAgain(t *testing.T) {
+	for _, second := range []JobStatus{"", JobScheduled, JobCompleted, JobCancelled} {
+		t.Run("then "+string(second), func(t *testing.T) {
+			now := t0
+			s := NewStore(store.OpenTest(t), func() time.Time { return now })
+			film, other := airing("a", "Film", 5*time.Hour, 2*time.Hour), airing("a", "Other", 5*time.Hour, 2*time.Hour)
+			first, err := s.ScheduleOnce(t.Context(), 1, film, 0, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := func(guide ...Programme) {
+				t.Helper()
+				if err := (&Planner{Store: s, Guide: movingGuide{guide}, Location: time.UTC, Now: func() time.Time { return now }}).RunViewer(t.Context(), 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			status := func(id string) JobStatus {
+				t.Helper()
+				job, err := s.Job(t.Context(), id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return job.Status
+			}
+			run(other)
+			if got := status(first.ID); got != JobSkipped {
+				t.Fatalf("its place has another film, and it is %s", got)
+			}
+			now = now.Add(20 * time.Hour)
+			if second != "" {
+				again, err := s.ScheduleOnce(t.Context(), 1, airing("a", "Film", 40*time.Hour, 2*time.Hour), 0, 0, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				again.Status = second
+				if err := s.UpdateJob(t.Context(), &again); err != nil {
+					t.Fatal(err)
+				}
+			}
+			now = now.Add(5 * 24 * time.Hour)
+			back := airing("a", "Film", 7*24*time.Hour, 2*time.Hour)
+			run(back)
+			want := JobSkipped
+			if second == "" {
+				want = JobScheduled
+			}
+			if got := status(first.ID); got != want {
+				t.Errorf("it is %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+// changingGuide is read while something else changes the viewer's recordings.
+type changingGuide struct {
+	programmes []Programme
+	read       func(channels []string)
+}
+
+func (changingGuide) DVRGuide(context.Context, int64, time.Time, time.Time) ([]Programme, error) {
+	return nil, errors.New("not by channels")
+}
+
+func (g changingGuide) DVRGuideForChannels(_ context.Context, _ int64, _, _ time.Time, channels []string) ([]Programme, error) {
+	g.read(channels)
+	var out []Programme
+	for _, p := range g.programmes {
+		if channels == nil || slices.Contains(channels, p.ChannelID) {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// The recorder plans while a viewer asks for a series, and changes the channels of their
+// recordings each time the guide is read. The viewer gets their series all the same.
+func TestAViewersPlanBesideTheRecorders(t *testing.T) {
+	ctx, soon := t.Context(), 5*time.Hour
+	for _, tt := range []struct {
+		name string
+		// others are recordings on other channels that come (or, with "-", go) each time.
+		others []string
+	}{
+		{"nothing changes", nil},
+		{"one comes", []string{"b"}},
+		{"three come", []string{"b", "c", "d"}},
+		{"more than there are looks", []string{"b", "c", "d", "e", "f"}},
+		{"one comes and goes", []string{"b", "-b", "b", "-b"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			st := NewStore(store.OpenTest(t), func() time.Time { return t0 })
+			rule := Rule{UserID: 1, Title: "The Show", ChannelID: "a", SlotMinute: -1, Enabled: true}
+			if err := st.SaveRule(ctx, &rule); err != nil {
+				t.Fatal(err)
+			}
+			guide := []Programme{episode(airing("a", "The Show", soon, time.Hour), 1, 1)}
+			for _, channel := range []string{"b", "c", "d", "e", "f"} {
+				guide = append(guide, airing(channel, "Film on "+channel, soon, time.Hour))
+			}
+			reads, came := 0, map[string]string{}
+			planner := &Planner{Store: st, Location: time.UTC, Now: func() time.Time { return t0 }}
+			planner.Guide = changingGuide{guide, func([]string) {
+				if reads < len(tt.others) {
+					if channel, goes := strings.CutPrefix(tt.others[reads], "-"); goes {
+						if _, err := st.CancelJob(ctx, came[channel]); err != nil {
+							t.Fatal(err)
+						}
+					} else if job, err := st.ScheduleOnce(ctx, 1, airing(channel, "Film on "+channel, soon+time.Duration(reads)*time.Minute, time.Hour), 0, 0, 0); err != nil {
+						t.Fatal(err)
+					} else {
+						came[channel] = job.ID
+					}
+				}
+				reads++
+			}}
+			if err := planner.RunViewer(ctx, 1); err != nil {
+				t.Fatalf("after %d looks: %v", reads, err)
+			}
+			jobs, err := st.Jobs(ctx, JobQuery{UserID: 1, RuleID: rule.ID})
+			if err != nil || len(jobs) != 1 || jobs[0].Status != JobScheduled {
+				t.Errorf("the series' recording: %+v, %v", jobs, err)
+			}
+			if reads > mostScopedLooks+1 {
+				t.Errorf("the guide was read %d times", reads)
+			}
+		})
 	}
 }

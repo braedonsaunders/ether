@@ -40,15 +40,23 @@ func (m *Manager) SourcePlaybackProgress(ctx context.Context, id, revision strin
 	prevPausedAt := s.pausedAt
 	prevPos := s.viewerPosition
 	prevProgressAt := s.lastProgressAt
-	firstPos := s.viewerAt.IsZero() || s.viewerState != state
+	hasPrevPos := !s.viewerAt.IsZero()
+	firstPos := !hasPrevPos || s.viewerState != state
+	acted := core.ViewerReportIsAction(prevState, hasPrevPos, prevPos, state, position, false)
+	redirectGen := m.confirmRedirect(s, position, state, now)
 	if !s.caps.NoPlaybackTelemetry {
+		s.observeRedirectPictureLocked(now)
+		s.exp.earlyPlaying = s.caps.Protocol == "plex"
 		s.exp.observe(now, !s.caps.InferBuffering && s.caps.Protocol != "jellyfin", position, state)
 	}
 	s.observeViewing(now, position, state, true)
-	m.confirmRedirect(s, position, state, now)
 	s.viewerPosition = position
 	s.viewerAt = now
 	s.lastProgressAt = now
+	if acted {
+		s.lastActionAt = now
+		s.awayReleased = false
+	}
 	s.setViewerStateLocked(state, now)
 	if state == "paused" || state == "stopped" {
 		s.invalidateDirectRetryLocked()
@@ -59,9 +67,10 @@ func (m *Manager) SourcePlaybackProgress(ctx context.Context, id, revision strin
 	if state == "paused" && s.cur != nil {
 		pausedRelease = s.cur.releaseID()
 	}
+	reserve := s.reserveRequestLocked(position, state)
 	s.mu.Unlock()
-	if prevState == "playing" && state == "playing" && position > prevPos {
-		m.queueVideoLoudness(s, prevPos, position)
+	if redirectGen != nil {
+		m.recordDeliveredRelease(ctx, s, redirectGen)
 	}
 	m.observeProgressDomainEvents(s, prevState, prevPausedAt, prevPos, prevProgressAt, state, position, now)
 	m.noteTimelineStall(s, now)
@@ -70,6 +79,6 @@ func (m *Manager) SourcePlaybackProgress(ctx context.Context, id, revision strin
 	}
 	m.startSubtitleCheck(s)
 	m.noteCause(pausedRelease, core.CacheCausePaused)
-	m.maintainReserve(s, position, state)
+	m.maintainReserve(s, reserve)
 	return nil
 }

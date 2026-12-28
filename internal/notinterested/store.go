@@ -3,11 +3,16 @@
 package notinterested
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -19,7 +24,7 @@ func init() {
 	store.Register("notinterested", 1, `CREATE TABLE notinterested_titles (viewer_id INTEGER NOT NULL, title_key TEXT NOT NULL, added_at INTEGER NOT NULL, handle TEXT NOT NULL UNIQUE, PRIMARY KEY(viewer_id,title_key)); CREATE INDEX notinterested_titles_order ON notinterested_titles(viewer_id,added_at,title_key);`)
 }
 
-var ErrForbidden = errors.New("notinterested: viewer or title unavailable")
+var ErrForbidden = fmt.Errorf("notinterested: viewer or title unavailable: %w", core.ErrForbidden)
 
 // Options supplies the shared database and current authorization checks.
 // Changed is called once after each successful change and never for a no-op.
@@ -30,6 +35,9 @@ type Options struct {
 	AllowedTitles func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error)
 	Changed       func(context.Context, int64, core.RatingKey)
 	Now           func() time.Time
+	// Waiting keeps changes while something else holds the database's only writer. Nil has
+	// each wait for it.
+	Waiting core.WaitingLists
 }
 
 type Service struct {
@@ -57,7 +65,41 @@ func New(o Options) (*Service, error) {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	return &Service{o: o}, nil
+	s := &Service{o: o}
+	if o.Waiting != nil {
+		o.Waiting.KeepList(core.NotInterestedList, func(ctx context.Context, tx *sql.Tx, user int64, change core.ListChange) error {
+			_, err := storeChange(ctx, tx, user, change)
+			return err
+		})
+	}
+	return s, nil
+}
+
+// waiting returns the viewer's changes that are not stored yet. It is asked before the stored
+// ones are read.
+func (s *Service) waiting(viewerID int64) map[string]core.ListChange {
+	if s.o.Waiting == nil {
+		return nil
+	}
+	return s.o.Waiting.WaitingList(viewerID, core.NotInterestedList)
+}
+
+// storeChange writes a change and reports whether it changed anything. Its note is the handle.
+func storeChange(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, user int64, change core.ListChange) (bool, error) {
+	var result sql.Result
+	var err error
+	if change.On {
+		result, err = db.ExecContext(ctx, `INSERT INTO notinterested_titles(viewer_id,title_key,added_at,handle) VALUES(?,?,?,?) ON CONFLICT(viewer_id,title_key) DO NOTHING`, user, change.Subject, change.At.UnixNano(), change.Note)
+	} else {
+		result, err = db.ExecContext(ctx, `DELETE FROM notinterested_titles WHERE viewer_id=? AND title_key=?`, user, change.Subject)
+	}
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n > 0, err
 }
 
 func valid(key core.RatingKey) bool {
@@ -97,26 +139,25 @@ func (s *Service) Set(ctx context.Context, v *core.User, key core.RatingKey, exc
 	if err := s.authorize(ctx, v, key); err != nil {
 		return false, err
 	}
-	var result sql.Result
-	var err error
+	change := core.ListChange{Subject: key.String(), On: excluded, At: s.o.Now().UTC()}
 	if excluded {
 		var token [32]byte
-		if _, err = rand.Read(token[:]); err != nil {
+		if _, err := rand.Read(token[:]); err != nil {
 			return false, err
 		}
-		result, err = s.o.DB.ExecContext(ctx, `INSERT INTO notinterested_titles(viewer_id,title_key,added_at,handle) VALUES(?,?,?,?) ON CONFLICT(viewer_id,title_key) DO NOTHING`, v.ID, key.String(), s.o.Now().UnixNano(), hex.EncodeToString(token[:]))
+		change.Note = hex.EncodeToString(token[:])
+	}
+	if s.o.Waiting == nil {
+		if changed, err := storeChange(ctx, s.o.DB, v.ID, change); err != nil || !changed {
+			return false, err
+		}
 	} else {
-		result, err = s.o.DB.ExecContext(ctx, `DELETE FROM notinterested_titles WHERE viewer_id=? AND title_key=?`, v.ID, key.String())
-	}
-	if err != nil {
-		return false, err
-	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	if count == 0 {
-		return false, nil
+		if was, err := s.HasAdmittedTitle(ctx, v.ID, key); err != nil || was == excluded {
+			return false, err
+		}
+		if err := s.o.Waiting.ChangeList(ctx, v.ID, core.NotInterestedList, change); err != nil {
+			return false, err
+		}
 	}
 	s.gen.Add(1)
 	s.o.Changed(ctx, v.ID, key)
@@ -127,8 +168,17 @@ func (s *Service) Has(ctx context.Context, v *core.User, key core.RatingKey) (bo
 	if err := s.authorize(ctx, v, key); err != nil {
 		return false, err
 	}
+	return s.HasAdmittedTitle(ctx, v.ID, key)
+}
+
+// HasAdmittedTitle reads membership after the caller has authorized this viewer
+// and title. It is read-only and must not be used for untrusted keys.
+func (s *Service) HasAdmittedTitle(ctx context.Context, viewerID int64, key core.RatingKey) (bool, error) {
+	if change, ok := s.waiting(viewerID)[key.String()]; ok {
+		return change.On, nil
+	}
 	var n int
-	err := s.o.DB.QueryRowContext(ctx, `SELECT 1 FROM notinterested_titles WHERE viewer_id=? AND title_key=?`, v.ID, key.String()).Scan(&n)
+	err := s.o.DB.QueryRowContext(ctx, `SELECT 1 FROM notinterested_titles WHERE viewer_id=? AND title_key=?`, viewerID, key.String()).Scan(&n)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -151,6 +201,16 @@ func (s *Service) HasMany(ctx context.Context, v *core.User, keys []core.RatingK
 			return nil, ErrForbidden
 		}
 	}
+	waiting := s.waiting(active.ID)
+	defer func() {
+		for _, key := range keys {
+			if change, ok := waiting[key.String()]; ok {
+				if delete(out, key); change.On {
+					out[key] = true
+				}
+			}
+		}
+	}()
 	for start := 0; start < len(keys); start += 400 {
 		chunk := keys[start:min(start+400, len(keys))]
 		args := make([]any, 0, len(chunk)+1)
@@ -196,7 +256,12 @@ func (s *Service) EntriesPage(ctx context.Context, viewer *core.User, offset, li
 	if err != nil {
 		return nil, false, err
 	}
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT title_key,added_at FROM notinterested_titles WHERE viewer_id=? ORDER BY added_at DESC,title_key ASC LIMIT ? OFFSET ?`, active.ID, limit+1, offset)
+	waiting := s.waiting(active.ID)
+	read, from := limit+1, offset
+	if len(waiting) > 0 {
+		read, from = math.MaxInt32, 0 // the window is cut from the whole list
+	}
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT title_key,added_at FROM notinterested_titles WHERE viewer_id=? ORDER BY added_at DESC,title_key ASC LIMIT ? OFFSET ?`, active.ID, read, from)
 	if err != nil {
 		return nil, false, err
 	}
@@ -212,6 +277,10 @@ func (s *Service) EntriesPage(ctx context.Context, viewer *core.User, offset, li
 	if err := rows.Err(); err != nil {
 		return nil, false, err
 	}
+	if len(waiting) > 0 {
+		entries = withWaiting(waiting, entries)
+		entries = entries[min(offset, len(entries)):]
+	}
 	if len(entries) > limit {
 		return entries[:limit], true, nil
 	}
@@ -224,11 +293,36 @@ func (s *Service) Entry(ctx context.Context, viewer *core.User, key core.RatingK
 	if err != nil {
 		return Entry{}, err
 	}
+	if change, ok := s.waiting(active.ID)[key.String()]; ok {
+		if !change.On {
+			return Entry{}, core.ErrNotFound
+		}
+		return Entry{Key: key, AddedAt: change.At}, nil
+	}
 	entry, err := scanEntry(s.o.DB.QueryRowContext(ctx, `SELECT title_key,added_at FROM notinterested_titles WHERE viewer_id=? AND title_key=?`, active.ID, key.String()))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Entry{}, core.ErrNotFound
 	}
 	return entry, err
+}
+
+// withWaiting is the stored list, newest first, with what waits.
+func withWaiting(waiting map[string]core.ListChange, stored []Entry) []Entry {
+	is := make(map[core.RatingKey]bool, len(stored))
+	stored = slices.DeleteFunc(stored, func(entry Entry) bool {
+		is[entry.Key] = true
+		change, waits := waiting[entry.Key.String()]
+		return waits && !change.On
+	})
+	for subject, change := range waiting {
+		if key, err := core.ParseRatingKey(subject); err == nil && change.On && !is[key] {
+			stored = append(stored, Entry{Key: key, AddedAt: change.At})
+		}
+	}
+	slices.SortStableFunc(stored, func(a, b Entry) int {
+		return cmp.Or(b.AddedAt.Compare(a.AddedAt), strings.Compare(a.Key.String(), b.Key.String()))
+	})
+	return stored
 }
 
 func scanEntry(row interface{ Scan(...any) error }) (Entry, error) {
@@ -282,6 +376,7 @@ func (s *Service) ListUndo(ctx context.Context, v *core.User) ([]UndoEntry, erro
 	if err != nil {
 		return nil, err
 	}
+	waiting := s.waiting(active.ID)
 	rows, err := s.o.DB.QueryContext(ctx, `SELECT title_key,handle FROM notinterested_titles WHERE viewer_id=? ORDER BY handle`, active.ID)
 	if err != nil {
 		return nil, err
@@ -294,8 +389,19 @@ func (s *Service) ListUndo(ctx context.Context, v *core.User) ([]UndoEntry, erro
 			rows.Close()
 			return nil, err
 		}
+		if change, waits := waiting[r.key]; waits {
+			if delete(waiting, r.key); !change.On {
+				continue
+			}
+		}
 		candidates = append(candidates, r)
 	}
+	for subject, change := range waiting {
+		if change.On {
+			candidates = append(candidates, row{subject, change.Note})
+		}
+	}
+	slices.SortFunc(candidates, func(a, b row) int { return strings.Compare(a.handle, b.handle) })
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
@@ -337,6 +443,9 @@ func (s *Service) Undo(ctx context.Context, v *core.User, handle string) (bool, 
 	if _, err := hex.DecodeString(handle); err != nil {
 		return false, ErrForbidden
 	}
+	if s.o.Waiting != nil {
+		return s.undoWaiting(ctx, active, handle)
+	}
 	tx, err := s.o.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -364,11 +473,43 @@ func (s *Service) Undo(ctx context.Context, v *core.User, handle string) (bool, 
 	if n == 0 {
 		return false, nil
 	}
-	key, e := core.ParseRatingKey(raw)
-	if e != nil || !valid(key) || !s.o.Allowed(ctx, active, key) {
+	s.undone(ctx, active, raw)
+	return true, nil
+}
+
+// undoWaiting is Undo where changes can wait: also what is undone may still do.
+func (s *Service) undoWaiting(ctx context.Context, active *core.User, handle string) (bool, error) {
+	raw := ""
+	waiting := s.waiting(active.ID)
+	for subject, change := range waiting {
+		if change.On && change.Note == handle {
+			raw = subject
+		}
+	}
+	if raw == "" {
+		err := s.o.DB.QueryRowContext(ctx, `SELECT title_key FROM notinterested_titles WHERE viewer_id=? AND handle=?`, active.ID, handle).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if change, ok := waiting[raw]; ok && !change.On {
+			return false, nil
+		}
+	}
+	if err := s.o.Waiting.ChangeList(ctx, active.ID, core.NotInterestedList, core.ListChange{Subject: raw, At: s.o.Now().UTC()}); err != nil {
+		return false, err
+	}
+	s.undone(ctx, active, raw)
+	return true, nil
+}
+
+func (s *Service) undone(ctx context.Context, active *core.User, raw string) {
+	key, err := core.ParseRatingKey(raw)
+	if err != nil || !valid(key) || !s.o.Allowed(ctx, active, key) {
 		key = 0
 	}
 	s.gen.Add(1)
 	s.o.Changed(ctx, active.ID, key)
-	return true, nil
 }

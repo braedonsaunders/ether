@@ -2,10 +2,17 @@ package collections
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"runtime/debug"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 // rowItems is how many titles a collection row carries per media type.
@@ -50,13 +57,9 @@ func rowPageKeys(keys []core.RatingKey, mediaType string) ([]core.RatingKey, boo
 	return out, dropped
 }
 
-// homeIndexWait bounds how long a page waits for the catalogue index's
-// first build before it serves a live row from its last build.
-const homeIndexWait = 300 * time.Millisecond
-
 // homeRowWait bounds how long a single collection row may block a page's
 // row assembly before its build finishes in the background.
-const homeRowWait = 500 * time.Millisecond
+var homeRowWait = 500 * time.Millisecond
 
 // LayoutRow serves a collection or plugin list a Recommendations page
 // places as a row: a collection by public id, or a plugin list by
@@ -67,32 +70,96 @@ func (s *Service) LayoutRow(ctx context.Context, user *core.User, hc core.HubCon
 	if strings.HasPrefix(strings.TrimSpace(id), "plugin:") {
 		return s.pluginListRow(ctx, user, id)
 	}
-	row, err := s.rowByID(ctx, id)
+	row, err := s.notedRow(ctx, id)
 	if err != nil {
 		return nil, err
 	}
+	return s.layoutStoredRow(ctx, user, row)
+}
+
+// LayoutRowsMaterialized reports whether LayoutMaterializedRow serves all of these. One it
+// can't serve sends the whole page another way, and then none of the others is read here.
+func (s *Service) LayoutRowsMaterialized(ctx context.Context, ids []string) bool {
+	for _, id := range ids {
+		if strings.HasPrefix(id, "plugin:") {
+			return false
+		}
+		row, err := s.notedRow(ctx, id)
+		if err != nil && !errors.Is(err, core.ErrNotFound) || err == nil && !materialized(row) {
+			return false
+		}
+	}
+	return true
+}
+
+func materialized(row *specRow) bool {
+	if row.spec.Refresh == RefreshLive || row.partialBuild || row.lastBuilt.IsZero() || row.buildHash == "" {
+		return false
+	}
+	_, dynamic := etherSource(row.spec)
+	return !dynamic && !rowNeedsPluginServing(row.spec)
+}
+
+// LayoutMaterializedRow serves complete, scheduled membership directly. Live
+// and partial collections still use the placed-row refresh path, which can
+// do source work that a client read cannot do.
+func (s *Service) LayoutMaterializedRow(ctx context.Context, user *core.User, id string) (*core.CollectionRow, bool) {
+	if strings.HasPrefix(id, "plugin:") {
+		return nil, false
+	}
+	row, err := s.notedRow(ctx, id)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, true
+	}
+	if err != nil || !materialized(row) {
+		return nil, false
+	}
+	if !visible(row, user) {
+		return nil, true
+	}
+	out, err := s.layoutStoredRow(core.WithPublishedCollectionReads(core.WithLocalResponse(ctx)), user, row)
+	return out, err == nil
+}
+
+func (s *Service) layoutStoredRow(ctx context.Context, user *core.User, row *specRow) (*core.CollectionRow, error) {
 	if !visible(row, user) {
 		return nil, core.ErrNotFound
 	}
-	rctx, rcancel := context.WithTimeout(ctx, homeRowWait)
-	// A live row is evaluated on request, but a page does not wait out the
-	// catalogue index's first build (it reads the whole catalogue): past
-	// homeIndexWait it serves the row's last build until the index is ready.
-	live := true
-	if row.spec.Refresh == RefreshLive {
-		live = s.idx.readyWithin(ctx, homeIndexWait) != nil
-	}
-	keys, err := s.serve(rctx, row, user, live)
-	rcancel()
+	keys, err := s.layoutRowKeys(ctx, user, row, false)
 	if err != nil {
 		return nil, err
 	}
+	return buildLayoutRow(ctx, row, keys, func(ctx context.Context, keys []core.RatingKey) ([]core.Title, error) {
+		if titles, ok := sharedRowTitles(ctx, keys); ok {
+			return titles, nil
+		}
+		return s.memberTitles(ctx, keys, false)
+	})
+}
+
+func (s *Service) layoutRowKeys(ctx context.Context, user *core.User, row *specRow, wholePool bool) ([]core.RatingKey, error) {
+	rctx, rcancel := context.WithTimeout(ctx, homeRowWait)
+	defer rcancel()
+	_, hasScopes := core.CollectionRowScopesFrom(ctx)
+	if !wholePool && core.PublishedCollectionReads(ctx) && !hasScopes && s.plainMemberViewer(user) && s.plainPersistedMembers(row) {
+		return s.mirror.CollectionMemberPrefix(rctx, row.id, rowItems+1)
+	}
+	if _, facet := localFacetSpec(row.spec); facet && !wholePool && !hasScopes && windowed(row.spec) {
+		w, err := s.openBeginning(rctx, row, 2*(rowItems+1))
+		if err != nil {
+			return nil, err
+		}
+		keys, _, err := s.firstMembers(rctx, &w, user, rowItems+1, nil)
+		return keys, err
+	}
+	return s.serve(rctx, row, user, !core.PublishedCollectionReads(ctx))
+}
+
+func buildLayoutRow(ctx context.Context, row *specRow, keys []core.RatingKey, load func(context.Context, []core.RatingKey) ([]core.Title, error)) (*core.CollectionRow, error) {
 	if len(keys) == 0 {
 		return nil, nil
 	}
-	items, scoped, more, err := layoutRowTitles(ctx, keys, row.spec.MediaType, func(ctx context.Context, keys []core.RatingKey) ([]core.Title, error) {
-		return s.memberTitles(ctx, keys, false)
-	})
+	items, scoped, more, err := layoutRowTitles(ctx, keys, row.spec.MediaType, load)
 	if err != nil {
 		return nil, err
 	}
@@ -108,6 +175,64 @@ func (s *Service) LayoutRow(ctx context.Context, user *core.User, hc core.HubCon
 		}
 	}
 	return &core.CollectionRow{Hub: hub, CollectionID: row.publicID(), Scoped: scoped}, nil
+}
+
+// LayoutUnwatchedHomeRow selects a curated Home row from its published pool
+// before applying the shelf window. The second return value distinguishes a
+// fully watched row from one that should keep its ordinary layout.
+func (s *Service) LayoutUnwatchedHomeRow(ctx context.Context, user *core.User, id string, watched core.TitleWatchLookup) (*core.CollectionRow, bool, error) {
+	if user == nil || user.ID <= 0 || watched == nil || strings.HasPrefix(id, "plugin:") {
+		return nil, false, nil
+	}
+	row, err := s.rowByID(ctx, id)
+	if err != nil {
+		return nil, false, err
+	}
+	template := homeQualityDraft(row.spec.TemplateID)
+	if !visible(row, user) || template == nil || row.spec.MediaType != template.MediaType || row.lastBuilt.IsZero() {
+		return nil, false, nil
+	}
+	ctx, cancel := context.WithTimeout(core.WithPublishedCollectionReads(core.WithLocalResponse(ctx)), homeRowWait)
+	defer cancel()
+	keys, err := s.layoutRowKeys(ctx, user, row, true)
+	if err != nil || len(keys) == 0 {
+		return nil, false, err
+	}
+	_, scoped := core.CollectionRowScopesFrom(ctx)
+	const watchBatch = 2 * rowItems
+	unwatched := make([]core.RatingKey, 0, min(len(keys), watchBatch))
+	selected := make(map[core.RatingKey]core.Title, cap(unwatched))
+	for from := 0; from < len(keys); from += watchBatch {
+		// The common case needs one batch. Keep walking when the viewer
+		// has watched its leading titles or a library may match later keys.
+		titles, err := s.memberTitles(ctx, keys[from:min(from+watchBatch, len(keys))], false)
+		if err != nil {
+			return nil, false, err
+		}
+		seen, err := watched(ctx, user, titles)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, title := range titles {
+			if !seen[title.Key] {
+				unwatched = append(unwatched, title.Key)
+				selected[title.Key] = title
+			}
+		}
+		if !scoped && len(unwatched) > rowItems {
+			break
+		}
+	}
+	out, err := buildLayoutRow(ctx, row, unwatched, func(_ context.Context, keys []core.RatingKey) ([]core.Title, error) {
+		return titlesForRowKeys(keys, selected), nil
+	})
+	return out, err == nil, err
+}
+
+// LayoutPublishedRow reads an already materialized collection without
+// waiting for the collection index or starting its refresh.
+func (s *Service) LayoutPublishedRow(ctx context.Context, user *core.User, hc core.HubContext, id string) (*core.CollectionRow, error) {
+	return s.LayoutRow(core.WithPublishedCollectionReads(core.WithLocalResponse(ctx)), user, hc, id)
 }
 
 // layoutRowTitles hydrates the union of the windows requested by the page.
@@ -164,4 +289,119 @@ func titlesForRowKeys(keys []core.RatingKey, byKey map[core.RatingKey]core.Title
 		}
 	}
 	return out
+}
+
+// NoteLayoutRows reads the definitions of the rows of a page at once, for
+// LayoutRowInputRevision and LayoutMaterializedRow in the same request.
+func (s *Service) NoteLayoutRows(ctx context.Context, ids []string) context.Context {
+	var numbers []int64
+	for _, id := range ids {
+		if n, err := strconv.ParseInt(id, 10, 64); err == nil {
+			numbers = append(numbers, n)
+		}
+	}
+	rows, err := s.readRowsByIDs(ctx, numbers, true)
+	if err != nil || len(rows) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, notedRowsKey{}, rows)
+}
+
+type notedRowsKey struct{}
+
+type sharedTitlesKey struct{}
+type sharedTitles struct {
+	asked map[core.RatingKey]bool
+	byKey map[core.RatingKey]core.Title
+}
+
+// ShareLayoutRows reads together what LayoutRow reads for each of these rows: their
+// definitions, the first titles of their genres and networks, and those titles. A page has
+// dozens of rows, and each asked five questions of its own. What can't be read here, or not
+// within limit, LayoutRow reads for itself.
+func (s *Service) ShareLayoutRows(ctx context.Context, limit time.Duration, user *core.User, ids []string) (shared context.Context) {
+	if !reqmemo.Active(ctx) {
+		ctx = reqmemo.With(ctx)
+	}
+	defer func() {
+		if v := recover(); v != nil {
+			s.log.Error("collections: reading the rows of a page together panicked", "panic", v, "stack", string(debug.Stack()))
+			shared = ctx
+		}
+	}()
+	read, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	rows, _ := s.NoteLayoutRows(read, ids).Value(notedRowsKey{}).(map[int64]*specRow)
+	if len(rows) == 0 {
+		return ctx
+	}
+	ctx = context.WithValue(ctx, notedRowsKey{}, rows)
+	var facets []*specRow
+	for _, row := range rows {
+		if _, facet := localFacetSpec(row.spec); facet && windowed(row.spec) && visible(row, user) {
+			facets = append(facets, row)
+		}
+	}
+	if len(facets) < 2 {
+		return ctx
+	}
+	windows, err := s.openFirst(read, facets, 2*(rowItems+1))
+	if err != nil {
+		return ctx
+	}
+	var shown []core.RatingKey
+	for i, row := range facets {
+		keys, _, err := s.firstMembers(read, &windows[i], user, rowItems+1, nil)
+		if err != nil {
+			return ctx
+		}
+		page, _ := rowPageKeys(keys, row.spec.MediaType)
+		shown = append(shown, page...)
+	}
+	shown = uniqueKeys(shown)
+	titles, err := s.memberTitles(read, shown, false)
+	if err != nil {
+		return ctx
+	}
+	cards := sharedTitles{asked: make(map[core.RatingKey]bool, len(shown)), byKey: make(map[core.RatingKey]core.Title, len(titles))}
+	for _, key := range shown {
+		cards.asked[key] = true
+	}
+	for _, title := range titles {
+		cards.byKey[title.Key] = title
+	}
+	return context.WithValue(ctx, sharedTitlesKey{}, cards)
+}
+
+func sharedRowTitles(ctx context.Context, keys []core.RatingKey) ([]core.Title, bool) {
+	shared, ok := ctx.Value(sharedTitlesKey{}).(sharedTitles)
+	if !ok || slices.ContainsFunc(keys, func(key core.RatingKey) bool { return !shared.asked[key] }) {
+		return nil, false
+	}
+	return titlesForRowKeys(keys, shared.byKey), true
+}
+
+func (s *Service) notedRow(ctx context.Context, id string) (*specRow, error) {
+	if rows, ok := ctx.Value(notedRowsKey{}).(map[int64]*specRow); ok {
+		if n, err := strconv.ParseInt(id, 10, 64); err == nil && rows[n] != nil {
+			return rows[n], nil
+		}
+	}
+	return s.rowByID(ctx, id)
+}
+
+// LayoutRowInputRevision identifies the saved definition and its access
+// policy. It does not evaluate rules or open a source.
+func (s *Service) LayoutRowInputRevision(ctx context.Context, user *core.User, id string) (string, error) {
+	if strings.HasPrefix(id, "plugin:") {
+		return id, nil
+	}
+	row, err := s.notedRow(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if !visible(row, user) {
+		return "", core.ErrNotFound
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(row.rawSpec))), nil
 }

@@ -21,11 +21,6 @@ type LoudnessReader interface {
 	ForSource(ctx context.Context, key core.RatingKey, source string) (core.Loudness, bool)
 }
 
-// VideoLoudnessReader answers an already measured video audio stream.
-type VideoLoudnessReader interface {
-	VideoTrackLoudness(key core.RatingKey, source string, stream int) (core.Loudness, bool)
-}
-
 // Loudness re-exports core.Loudness for frontends.
 type Loudness = core.Loudness
 
@@ -35,11 +30,22 @@ const (
 	LoudnessProvider = core.LoudnessProvider
 )
 
+// AudioShapingState describes the effects applied to playback.
+type AudioShapingState = core.AudioShapingState
+
+// LiveAudioShapingReport carries a sequenced audio shaping observation.
+type LiveAudioShapingReport = core.LiveAudioShapingReport
+
+// WithLiveAudioShaping attaches an observation to the live playback heartbeat.
+func WithLiveAudioShaping(ctx context.Context, report *LiveAudioShapingReport) context.Context {
+	return core.WithLiveAudioShaping(ctx, report)
+}
+
 // QueuedHandover is how long an item a queued successor took over may keep
 // playing out (a crossfade) before the server retires its session.
 const QueuedHandover = 15 * time.Second
 
-// LoudnessSource is the byte-size key already used by video measurements.
+// LoudnessSource is the byte-size key of a measured file.
 func LoudnessSource(size int64) string {
 	if size <= 0 {
 		return ""

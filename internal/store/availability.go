@@ -13,7 +13,8 @@ import (
 //
 // A nil *Availability is always available and ignores reports.
 type Availability struct {
-	now func() time.Time
+	now       func() time.Time
+	probeOnly bool
 
 	mu      sync.Mutex
 	down    bool
@@ -41,6 +42,13 @@ func NewAvailability(now func() time.Time) *Availability {
 	up := make(chan struct{})
 	close(up)
 	return &Availability{now: now, up: up, subs: map[int]func(bool){}}
+}
+
+// NewProbedAvailability leaves state transitions to the dedicated probe.
+func NewProbedAvailability() *Availability {
+	a := NewAvailability(nil)
+	a.probeOnly = true
+	return a
 }
 
 // AvailabilityState is a snapshot for health reports.
@@ -185,6 +193,11 @@ func (a *Availability) Subscribe(fn func(reachable bool)) (unsubscribe func()) {
 // parameter is the current gate policy.
 func AvailabilityGateNotClosedSQL(key string) string {
 	return "NOT EXISTS (SELECT 1 FROM availability_gate agc WHERE agc.policy=? AND agc.rating_key=" + key + " AND agc.closed=1 LIMIT 1 OFFSET 0)"
+}
+
+// WasPlayedSQL is core.WatchStatus.WasPlayed for a row of state_watch.
+func WasPlayedSQL(row string) string {
+	return "(" + row + ".view_offset_ns>0 OR " + row + ".view_count>0 AND " + row + ".duration_ns>0)"
 }
 
 // AvailabilityGateVisibleSQL admits any historical opening unless current

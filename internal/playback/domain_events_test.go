@@ -213,7 +213,17 @@ func TestPlaybackEmitsAllDomainEvents(t *testing.T) {
 	}
 
 	// 8. Stall/rebuffer -> playback.stream.stalled.
+	// It says how much film lay ready and how fast the device took it.
 	h.clock.Advance(time.Second)
+	playing := m.lookup(ps.ID)
+	info, copy := playing.current().infoSnapshot(), playing.current()
+	original := copy.src
+	copy.src = bufferedSource{MediaSource: original, bytes: int64(float64(info.Size) * 60 / info.Duration.Seconds())}
+	playing.speedMu.Lock()
+	for range 4 {
+		playing.clientWrites.add(5_625_000, time.Second, h.clock.Now())
+	}
+	playing.speedMu.Unlock()
 	m.PlaybackProgress(owner.ID, "shield-tv", movieKey, 96*time.Second, "buffering")
 	h.clock.Advance(4 * time.Second)
 	m.PlaybackProgress(owner.ID, "shield-tv", movieKey, 96*time.Second, "playing")
@@ -221,6 +231,23 @@ func TestPlaybackEmitsAllDomainEvents(t *testing.T) {
 	if err := reg.ValidatePayload(evStall.Type, evStall.Payload); err != nil {
 		t.Fatalf("stalled invalid: %v", err)
 	}
+	stallP, err := events.DecodePayload[events.PlaybackStreamStalledPayload](evStall)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := stallP.Report; r.ReadyMS == nil || *r.ReadyMS < 59_000 || *r.ReadyMS > 60_000 || r.SentKbps != 45_000 {
+		t.Fatalf("pause with %v ms ready and %d kbps to the device, want 60000 and 45000", r.ReadyMS, r.SentKbps)
+	}
+	// Nothing ready is said only by a source that has looked.
+	for _, looked := range []bool{true, false} {
+		copy.src = playheadSource{bufferedSource{MediaSource: original}, func(string, int64) (int64, bool) { return 0, looked }}
+		snap := playing.snapshot(h.clock.Now())
+		snap.Info.Keyframes = []core.KeyframePoint{{Offset: snap.Info.Size / 2, Time: snap.Info.Duration / 2}}
+		if r := m.stallReport(playing, snap, 96*time.Second); (r.ReadyMS != nil) != looked || looked && *r.ReadyMS != 0 {
+			t.Fatalf("looked %v: ready %v", looked, r.ReadyMS)
+		}
+	}
+	copy.src = original
 
 	// 9. Source failover -> playback.source.failover.
 	h.clock.Advance(time.Second)
@@ -323,5 +350,26 @@ func TestPlaybackMarkerTransitionPicksUpWarmedCacheInSameSession(t *testing.T) {
 	}
 	if enterP.MarkerKind != "intro" || enterP.StartMS != 30_000 || enterP.EndMS != 90_000 {
 		t.Fatalf("unexpected marker entered payload: %+v", enterP)
+	}
+}
+
+// A film Ether reads for a channel is nobody's playback, so no webhook reports it.
+func TestChannelInputPublishesNoPlaybackEvents(t *testing.T) {
+	a := mkv("Movie.1999.1080p.WEB-DL", 128<<10, 10*time.Minute)
+	bus, rec := events.NewTestBus(t)
+	h := newHarness(t, []*fakeRelease{a}, []string{a.ID})
+	h.m.deps.Events = bus
+	for _, client := range []string{core.ChannelInputClientID("airing", movieKey), "tv"} {
+		ps, err := h.m.Prepare(t.Context(), owner, movieKey, core.ClientCaps{ClientID: client})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.m.Stop(ps.ID)
+	}
+	rec.WaitFor(t, events.EventPlaybackSessionStopped, 10*time.Second)
+	for _, e := range rec.Events() {
+		if e.Correlation.DeviceID != "tv" {
+			t.Fatalf("%s for the channel's own reading", e.Type)
+		}
 	}
 }

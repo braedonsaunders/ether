@@ -15,6 +15,8 @@ type movingFeed struct {
 	items   []core.Release
 	offsets []int
 	failID  string
+	// newestOnly answers every offset with the newest page, as some indexers do.
+	newestOnly bool
 }
 
 func (f *movingFeed) FeedSources() []core.ReleaseFeed { return f.sources }
@@ -26,6 +28,9 @@ func (f *movingFeed) Recent(ctx context.Context, id string, offset, limit int) (
 		return nil, err
 	}
 	f.offsets = append(f.offsets, offset)
+	if f.newestOnly {
+		offset = 0
+	}
 	if offset >= len(f.items) {
 		return nil, nil
 	}
@@ -92,6 +97,55 @@ func TestFeedCatchupSurvivesRestartAndNewArrivals(t *testing.T) {
 		t.Fatalf("did not adjust continuation for new head: %v", f.offsets)
 	}
 }
+
+// An indexer that has only its newest page can't fill a gap. Asking it for older ones
+// brought the same page again, every minute, and the feed was never done.
+func TestAFeedWithoutOlderPagesIsntAskedForThemForEver(t *testing.T) {
+	for _, history := range []bool{false, true} {
+		t.Run(fmt.Sprintf("history=%v", history), func(t *testing.T) { testFeedWithoutOlderPages(t, history) })
+	}
+}
+
+func testFeedWithoutOlderPages(t *testing.T, history bool) {
+	x := setup(t)
+	x.c.Availability.CatchUp = history
+	x.c.Availability.Verify = false
+	x.c.Availability.MaxPages = 5
+	f := &movingFeed{sources: x.f.sources, items: feedItems(0, 300), newestOnly: true}
+	f.sources[0].UnlimitedDailyLimit = true
+	x.s.d.Feeds = f
+	hours := func(n int) int {
+		t.Helper()
+		before := len(f.offsets)
+		for range n * 60 {
+			if err := x.s.Cycle(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			x.now = x.now.Add(time.Minute)
+		}
+		return len(f.offsets) - before
+	}
+	hours(1)
+	f.items = append(feedItems(1000, 150), f.items...) // more than a page at once
+	if asked := hours(6); asked > 40 {
+		t.Errorf("asked %d times in six hours after one gap", asked)
+	}
+	c, err := x.s.checkpoint(t.Context(), f.sources[0])
+	if err != nil || c.target != "" || c.head != "r1000" {
+		t.Errorf("the feed isn't done: %+v, %v", c, err)
+	}
+	// An indexer with older pages fills the same gap. A day later it is asked for them again.
+	f.newestOnly = false
+	x.now = x.now.Add(24 * time.Hour)
+	hours(1)
+	f.items = append(feedItems(2000, 150), f.items...)
+	hours(1)
+	var n int
+	if err := x.s.db.QueryRow(`SELECT COUNT(*) FROM availability_feed_items WHERE id LIKE 'r2%' AND LENGTH(id)=5`).Scan(&n); err != nil || n != 150 {
+		t.Errorf("%d of 150 new items are here: %v", n, err)
+	}
+}
+
 func TestFeedCatchupDoesNotSkipDeletedBoundary(t *testing.T) {
 	x := setup(t)
 	x.c.Availability.Verify = false
@@ -307,5 +361,53 @@ func TestFeedCatchupToleratesNewPostsBetweenHeadAndContinuation(t *testing.T) {
 	}
 	if n != 607 {
 		t.Fatalf("missed releases: %d", n)
+	}
+}
+
+// A burst larger than a page arrives while the day's allowance has room only
+// for head polls. The open gap keeps its cursor, and the first run after the
+// allowance resets continues from it and closes the gap with every release.
+func TestFeedGapClosesFromItsCursorAfterAllowanceResets(t *testing.T) {
+	x := setup(t)
+	x.c.Availability.Verify = false
+	x.c.Availability.CatchUp = false
+	x.c.Availability.MaxPages = 5
+	x.now = time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC)
+	x.c.Availability.FeedRequests = 48 // one source: exactly its head polls
+	x.f.sources[0].DailyLimit = 960
+	f := &movingFeed{sources: x.f.sources, items: feedItems(0, 100)}
+	x.s.d.Feeds = f
+	if err := x.s.Cycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.items = append(feedItems(1000, 450), f.items...)
+	x.now = x.now.Add(30 * time.Minute)
+	if err := x.s.Cycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	gap, _ := x.s.checkpoint(t.Context(), f.sources[0])
+	if gap.target != "r0" || gap.tail != "r1099" {
+		t.Fatalf("allowance refusal lost the gap: %+v offsets %v", gap, f.offsets)
+	}
+	x.now = x.now.Add(24 * time.Hour)
+	x.c.Availability.FeedRequests = 400
+	day := len(f.offsets)
+	if err := x.s.Cycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := x.s.checkpoint(t.Context(), f.sources[0])
+	if after.target != "" {
+		t.Fatalf("gap still open after the allowance reset: %+v offsets %v", after, f.offsets)
+	}
+	var n int
+	if err := x.s.db.QueryRow(`SELECT COUNT(*) FROM availability_feed_items`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 550 {
+		t.Fatalf("retained %d of 550 releases", n)
+	}
+	// One head page, then the walk resumes at the saved cursor.
+	if next := f.offsets[day:]; len(next) < 2 || next[0] != 0 || next[1] < 50 {
+		t.Fatalf("did not resume from the cursor: %v", next)
 	}
 }

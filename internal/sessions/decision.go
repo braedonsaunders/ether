@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"context"
 	"slices"
 	"strings"
 
@@ -36,7 +37,7 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 	if ps == nil {
 		return core.Decision{}, core.ErrNotFound
 	}
-	r.Options.ScreenMaxHeight = ps.Screen.ReleaseCeiling()
+	r.Options.ScreenMaxHeight = ps.Resolution.ScreenEncodeHeight(r.Caps.Screen)
 	if r.NoVideoTranscode {
 		r.Caps.NoVideoTranscode = true
 	}
@@ -52,8 +53,22 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 	if requiresRemux {
 		r.Options.DirectPlay = false
 	}
+	if requiresRemux && ps.ReplacementRestartHeight > 0 {
+		r.Options.EncodeMaxHeight = stricterLimit(r.Options.EncodeMaxHeight, ps.ReplacementRestartHeight)
+	}
+	if requiresRemux && ps.RestartAudioStream != nil {
+		r.Options.AudioStream = *ps.RestartAudioStream
+	}
 	var dec core.Decision
 	if transcoder != nil {
+		if requiresRemux && ps.RestartBitrateKbps > 0 && !r.Caps.NoVideoTranscode && !r.Options.DisableVideoTranscode {
+			limited := r.Options
+			limited.DirectStream = false
+			limited.MaxBitrateKbps = stricterLimit(limited.MaxBitrateKbps, ps.RestartBitrateKbps)
+			if d := transcoder.Decide(ps.Info, r.Caps, limited); d.Kind == core.DecisionTranscode && d.EncodesVideo(ps.Info) {
+				return d, nil
+			}
+		}
 		dec = transcoder.Decide(ps.Info, r.Caps, r.Options)
 	} else {
 		dec = transcode.Decide(ps.Info, r.Caps, r.Options, transcode.Policy{RemoteMaxBitrateKbps: r.RemoteMaxBitrateKbps})
@@ -101,7 +116,9 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 	// These apps handle original-file playback themselves. Once the
 	// source passed negotiation, an optional remux only changes its delivery.
 	if healthSafety && !r.PreferRemux && dec.Kind == core.DecisionDirectPlay &&
-		(clientreg.InfuseJellyfin(r.Caps.Product) || (strings.EqualFold(r.Caps.Product, "VidHub") || strings.HasPrefix(strings.ToLower(r.Caps.Product), "vidhub/")) ||
+		(plexAppleTVClient(string(r.Caps.Protocol), r.Caps) ||
+			(r.Caps.Protocol == "plex" && strings.EqualFold(r.Caps.Product, "Plex for iOS")) ||
+			clientreg.InfuseJellyfin(r.Caps.Product) || (strings.EqualFold(r.Caps.Product, "VidHub") || strings.HasPrefix(strings.ToLower(r.Caps.Product), "vidhub/")) ||
 			strings.Contains(strings.ToLower(r.Caps.Product), "swiftfin")) {
 		preferRemux = false
 	}
@@ -115,6 +132,8 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 		(r.Caps.OwnerPlayback.SupportsAudio(dec.AudioCodec) || dec.AudioCodec == "truehd" || dec.AudioCodec == "mlp") {
 		preferRemux = false
 	}
+	// The container an app takes for a repackaged film (PreferHLSCopyContainer) is no wish
+	// to have it repackaged: it allows the original, and plays it.
 	if !preferRemux || !r.Options.DirectStream || dec.Kind != core.DecisionDirectPlay || transcoder == nil {
 		return dec, nil
 	}
@@ -143,12 +162,33 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 	return output, nil
 }
 
+func prefersMP4InterleaveRemux(ps *core.PlaySession, opts core.DecideOptions) bool {
+	return ps != nil && ps.Info.PoorlyInterleaved && opts.DirectPlay && opts.DirectStream && ps.Resolution != nil && !ownFile(ps)
+}
+
+// ownFile reports a source whose bytes come from the owner's own disk.
+func ownFile(ps *core.PlaySession) bool {
+	if _, local := ps.Source.(core.LocalFileSource); local {
+		return true
+	}
+	if ps.Resolution == nil {
+		return false
+	}
+	release := ps.Resolution.Release
+	// A local .strm entry points to a streamed file. A native file or a
+	// plugin folder grant can serve its bytes from disk.
+	if strings.HasSuffix(strings.ToLower(release.Name), ".strm") {
+		return false
+	}
+	return release.GrantedLocalFile() || strings.HasPrefix(release.ID, "local:")
+}
+
 func sourceRequiresRemux(playback core.Playback, ps *core.PlaySession) bool {
 	if ps.RequiresRemux {
 		return true
 	}
 	rr, ok := playback.(core.RemuxRequirer)
-	return ok && rr.RequiresRemux(ps.ID)
+	return ok && ps.ID != "" && rr.RequiresRemux(ps.ID)
 }
 
 // recordPlaybackDecision tells the playback manager which delivery was
@@ -157,9 +197,27 @@ func sourceRequiresRemux(playback core.Playback, ps *core.PlaySession) bool {
 // stale direct read or none at all. A remux or transcode also satisfies
 // a pending RequiresRemux on the playback session. Callers must not hold
 // the broker lock: the playback manager notifies its own subscribers.
-func (b *Broker) recordPlaybackDecision(playID string, dec core.Decision) {
+func (b *Broker) recordPlaybackDecision(ctx context.Context, playID string, dec core.Decision, opening ...core.VelaOpeningDecision) {
 	if b == nil || playID == "" || dec.Kind == "" {
 		return
+	}
+	var admitted core.VelaOpeningDecision
+	if len(opening) > 0 && opening[0].Reason != "" {
+		admitted = opening[0]
+	}
+	if rec, ok := b.deps.Playback.(interface {
+		SetVelaOpeningDecisionContext(context.Context, string, core.Decision, core.VelaOpeningDecision)
+	}); ok {
+		rec.SetVelaOpeningDecisionContext(ctx, playID, dec, admitted)
+		return
+	}
+	if admitted.Reason != "" {
+		if rec, ok := b.deps.Playback.(interface {
+			SetVelaOpeningDecision(string, core.Decision, core.VelaOpeningDecision)
+		}); ok {
+			rec.SetVelaOpeningDecision(playID, dec, admitted)
+			return
+		}
 	}
 	if rec, ok := b.deps.Playback.(core.PlaybackDecisionRecorder); ok {
 		rec.SetDecision(playID, dec)

@@ -41,6 +41,16 @@ func (s *Service) changed(id int64) {
 	s.notify("collection:" + strconv.FormatInt(id, 10))
 }
 
+// presentationChanged is changed for a save that leaves the members as they are: a list
+// that is being filled, or waits for its next try, goes on.
+func (s *Service) presentationChanged(id int64) {
+	s.mu.Lock()
+	s.scan.resetLocked()
+	s.forgetMembersLocked(map[int64]struct{}{id: {}})
+	s.mu.Unlock()
+	s.notify("collection:" + strconv.FormatInt(id, 10))
+}
+
 // changedCollections drops the affected caches and sends one cluster notification.
 func (s *Service) changedCollections(ids map[int64]struct{}) {
 	s.invalidateMany(ids)
@@ -64,25 +74,23 @@ func (s *Service) TitleMatchesChanged(ids []int64) {
 
 func (s *Service) applyRemote(_ context.Context, hints []string, all bool) {
 	if all {
-		s.idx.invalidate()
 		s.mu.Lock()
 		s.members = map[int64]*memberSet{}
 		s.personal = map[string]personalEntry{}
 		s.failed = map[buildKey]time.Time{}
+		s.scan.resetLocked()
 		s.mu.Unlock()
 		return
 	}
 	ids := make(map[int64]struct{})
 	for _, h := range hints {
 		kind, arg, _ := strings.Cut(h, ":")
-		switch kind {
-		case "index":
-			s.idx.invalidate()
-		case "collection":
-			for value := range strings.SplitSeq(arg, ",") {
-				if id, err := strconv.ParseInt(value, 10, 64); err == nil {
-					ids[id] = struct{}{}
-				}
+		if kind != "collection" {
+			continue
+		}
+		for value := range strings.SplitSeq(arg, ",") {
+			if id, err := strconv.ParseInt(value, 10, 64); err == nil {
+				ids[id] = struct{}{}
 			}
 		}
 	}

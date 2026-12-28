@@ -6,7 +6,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"time"
 
@@ -99,18 +101,104 @@ func encoderRecoverySupported(q core.HLSRequest, encoder string) bool {
 	return false
 }
 
+// errTryRunning: another request or round is taking the film over right now.
+var errTryRunning = fmt.Errorf("another try is running: %w", ErrPending)
+
+// endUnrecoverable ends a conversion that has lost its server and found no other
+// one in the time it has, because all of them are busy or gone. The app then gets
+// an end instead of waiting for ever.
+//
+// Not for ErrDenied: another server leads the film now, or this one can't tell the
+// time. ErrPending says that another server is at it, which is believed twice as
+// long. A try that is running may still save the film: no new one begins then,
+// and the next round ends the film if that one failed.
+func (r *Runtime) endUnrecoverable(id string, reason error) {
+	if errors.Is(reason, ErrDenied) {
+		return
+	}
+	limit := r.o.EncoderRecoveryLimit
+	if errors.Is(reason, ErrPending) && !errors.Is(reason, errTryRunning) {
+		limit *= 2
+	}
+	r.mu.Lock()
+	x := r.executions[id]
+	if x == nil || x.stopping || x.localFallback != nil || x.failedSince.IsZero() || !x.givenUp && time.Since(x.failedSince) < limit {
+		r.mu.Unlock()
+		return
+	}
+	x.givenUp = true
+	if x.localRecoverDone != nil || x.encoderRecoverDone != nil {
+		r.mu.Unlock()
+		return
+	}
+	lost, since := x.route.Fence.Target.NodeID, time.Since(x.failedSince)
+	if r.ended == nil {
+		r.ended = map[string]time.Time{}
+	}
+	maps.DeleteFunc(r.ended, func(_ string, at time.Time) bool { return time.Since(at) > endedMemory })
+	r.ended[id] = time.Now()
+	r.mu.Unlock()
+	slog.Warn("the server that converted this film is lost and no other one can go on with it; the stream ends", "session", id, "lost_server", lost, "waited", since.Round(time.Second), "reason", reason)
+	r.Stop(id)
+}
+
+// endedMemory is how long an app may still ask for a stream that has ended here.
+const endedMemory = 15 * time.Minute
+
+// DistributedEnded reports that nobody could go on with this conversion. An app
+// that still asks for it is told so, instead of to come back. A session that was
+// stopped, or only changes its version, is not meant.
+func (r *Runtime) DistributedEnded(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ended := r.ended[id]
+	return ended
+}
+
+// recoveryAnswer is what an app gets while a conversion looks for another
+// server, and once it has ended.
+func (r *Runtime) recoveryAnswer(w http.ResponseWriter, id string) {
+	if r.DistributedEnded(id) {
+		http.Error(w, "stream ended", http.StatusGone)
+		return
+	}
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, "encoder recovery pending", http.StatusServiceUnavailable)
+}
+
 func (r *Runtime) recoverEncoder(ctx context.Context, old *execution) error {
 	if !r.clockReady() {
 		return ErrDenied
 	}
+	release, already, err := r.acquireEncoderRecoveryLock(ctx, old.route.Fence.Session)
+	if err != nil {
+		return err
+	}
+	if already {
+		return nil
+	}
+	defer release()
+
 	coordinator, err := r.CurrentCoordinator(ctx, old.route.Fence.Session)
 	if err != nil || coordinator.Identity != r.o.Self || coordinator.Epoch > 0 && !coordinator.Deadline.After(time.Now().Add(r.o.ClockSkew)) {
 		return ErrDenied
 	}
 	r.mu.Lock()
 	x := r.executions[old.route.Fence.Session]
-	if x == nil || x.route != old.route || x.stopping || x.retired || x.initial == nil || x.output == nil {
+	if x == nil || x.stopping || x.retired || x.initial == nil || x.output == nil {
 		r.mu.Unlock()
+		return ErrPending
+	}
+	if x.localFallback != nil {
+		r.mu.Unlock()
+		return nil
+	}
+	if x.route != old.route {
+		recovered := x.route.Fence.Generation > old.route.Fence.Generation
+		r.mu.Unlock()
+		if recovered {
+			return nil
+		}
 		return ErrPending
 	}
 	if x.replacement != nil {
@@ -125,6 +213,9 @@ func (r *Runtime) recoverEncoder(ctx context.Context, old *execution) error {
 	}
 	q := cloneAdmissionRequest(x.initial.request)
 	if !encoderRecoverySupported(q, old.route.Encoder) {
+		if r.o.LocalRecovery != nil {
+			return r.recoverUnbufferedLocally(ctx, x)
+		}
 		return remotetranscode.ErrUnsupported
 	}
 	next := int(snapshot.State.PublishedFloor + 1)
@@ -132,6 +223,9 @@ func (r *Runtime) recoverEncoder(ctx context.Context, old *execution) error {
 	slog.Info("encoder recovery watermark", "session", old.route.Fence.Session, "generation", old.route.Fence.Generation, "published_floor", snapshot.State.PublishedFloor, "resume_first_segment", next)
 	target, claims, caps, encoder, err := r.selectTargetExcept(ctx, q, old.route.Fence.Target.NodeID, old.route.Source)
 	if err != nil {
+		if r.o.LocalRecovery != nil {
+			return r.recoverEncoderLocally(ctx, x, next)
+		}
 		return err
 	}
 	op, err := randomToken()
@@ -151,11 +245,15 @@ func (r *Runtime) recoverEncoder(ctx context.Context, old *execution) error {
 	// Serialize publication and its watermark with the durable decision. Any
 	// request already fetching the former generation must recheck before writing.
 	x.output.mu.Lock()
-	defer x.output.mu.Unlock()
 	if x.output.unbuffered {
+		x.output.mu.Unlock()
+		if r.o.LocalRecovery != nil {
+			return r.recoverUnbufferedLocally(ctx, x)
+		}
 		// A segment past the watermark was delivered unretained.
 		return remotetranscode.ErrUnsupported
 	}
+	defer x.output.mu.Unlock()
 	snapshot, err = r.o.OutputBuffer.Snapshot(old.route.Fence.Session)
 	if err != nil {
 		return err
@@ -402,13 +500,16 @@ func (r *Runtime) startReplacement(ctx context.Context, x *execution) error {
 	x.initial = next.initial
 	x.output = output
 	x.replacement = nil
-	x.failedSince = time.Time{}
+	x.failedSince, x.givenUp = time.Time{}, false
 	x.failedProbes = 0
 	stopped := x.stopping || r.closed
 	r.mu.Unlock()
 	if stopped {
 		r.Stop(route.Fence.Session)
 		return ErrPending
+	}
+	if r.o.OnTranscodeNodeChanged != nil {
+		r.o.OnTranscodeNodeChanged(route.PlayID, route.Fence.Session, route.Fence.Target.NodeID)
 	}
 	return nil
 }

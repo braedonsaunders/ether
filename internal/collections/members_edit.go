@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // maxExcludedKeys bounds a collection's hand-removed titles.
@@ -95,7 +96,14 @@ func (s *Service) saveMemberEdit(ctx context.Context, row *specRow, sp core.Coll
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := store.MaintainPluginShelves(ctx, tx, store.DialectOf(s.db), removed...); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.endBuilds(row.id, membershipKey(asStored(sp)))
+	return nil
 }
 
 // MemberEdit reports a membership edit: the saved collection, how many

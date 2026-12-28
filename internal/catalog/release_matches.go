@@ -11,6 +11,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 const releaseMatchCols = `SELECT t.key,t.type,t.tmdb_id,t.imdb,t.tvdb,t.title,t.original_title,t.english_title,t.year,t.adult FROM catalog_titles t `
@@ -19,8 +20,12 @@ const releaseMatchCols = `SELECT t.key,t.type,t.tmdb_id,t.imdb,t.tvdb,t.title,t.
 // never spends a metadata API call per feed item. Ambiguous names are ignored;
 // explicit identifier conflicts always defeat a textual match. Season packs are
 // expanded only to locally known episodes, never to invented episode identities.
+// An episode counts also before its listed date: whether a copy of it is real is
+// judged by whoever wants to show it.
 // Each result uses the position of its release in the input.
 func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) ([][]core.Title, error) {
+	// Series whose own year isn't the one in the name: that can be the season's.
+	otherYear := map[int][]core.RatingKey{}
 	byName := map[string][]int{}
 	byID := map[string][]int{}
 	for i, r := range releases {
@@ -79,11 +84,13 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 				}
 				seen[i][t.Key] = true
 				r := releases[i]
-				tv := len(r.Info.Seasons) > 0 || len(r.Info.Episodes) > 0 || r.Info.AirDate != "" || r.Info.FullSeason || r.Category/1000 == 5
-				if (t.Type == core.TypeShow) != tv {
+				if (t.Type == core.TypeShow) != releaseOfSeries(r) {
 					continue
 				}
 				same, conflict := releaseparse.CompareTitleIDs(r.TitleIDs, t.IDs)
+				if !conflict && !same && t.Type == core.TypeShow && t.Year > 0 && r.Info.Year > t.Year+1 && releaseparse.TitleMatches(r.Info, t.Title) {
+					otherYear[i] = append(otherYear[i], t.Key)
+				}
 				if conflict || (!same && (!releaseparse.YearMatches(r.Info.Year, t.Year) || !(releaseparse.TitleMatches(r.Info, t.Title) || releaseparse.TitleMatches(r.Info, t.OriginalTitle) || (t.EnglishTitle != "" && releaseparse.TitleMatches(r.Info, t.EnglishTitle))))) {
 					continue
 				}
@@ -118,9 +125,36 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 			return nil, err
 		}
 	}
+	// Most copies on a page share a few names.
+	bySeasonYear := map[int]bool{}
+	others, _ := ctx.Value(otherNamesKey{}).(map[otherName]core.RatingKey)
+	if others == nil {
+		others = map[otherName]core.RatingKey{}
+	}
+	for i, r := range releases {
+		if len(matches[i]) > 0 || overflow[i] || r.Info.Title == "" || !releaseOfSeries(r) {
+			continue
+		}
+		name := otherName{r.Info.Title, r.Info.AirDate, r.Info.Year, r.TitleIDs}
+		key, asked := others[name]
+		if !asked {
+			var err error
+			if key, err = c.releaseShowByOtherName(ctx, r); err != nil {
+				return nil, err
+			}
+			others[name] = key
+		}
+		if key != 0 {
+			matches[i] = []core.RatingKey{key}
+		} else if len(otherYear[i]) == 1 {
+			matches[i], bySeasonYear[i] = otherYear[i], true
+		}
+	}
 	type showLayout struct {
-		title  *core.Title
-		layout EpisodeLayout
+		title   *core.Title
+		layout  EpisodeLayout
+		dates   map[string][]EpisodeCoordinate
+		numbers *releasepolicy.EpisodeNumbers
 	}
 	shows := map[core.RatingKey]showLayout{}
 	out := make([][]core.Title, len(releases))
@@ -149,12 +183,36 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 			if err != nil {
 				return nil, err
 			}
-			entry = showLayout{title: show, layout: layout}
+			entry = showLayout{title: show, layout: layout, numbers: &releasepolicy.EpisodeNumbers{}}
 			shows[key] = entry
 		}
-		coords := releaseCoordinates(entry.layout, r.Info)
+		var coords []EpisodeCoordinate
+		if date, dated := releaseparse.SingleBroadcastDate(r.Info); dated && !entry.title.IsAnime() {
+			if entry.dates == nil {
+				entry.dates = make(map[string][]EpisodeCoordinate)
+				for _, ep := range entry.layout.Episodes {
+					if !ep.AirDate.IsZero() {
+						day := ep.AirDate.UTC().Format(time.DateOnly)
+						entry.dates[day] = append(entry.dates[day], ep)
+					}
+				}
+				shows[key] = entry
+			}
+			var err error
+			if coords, err = c.guestCoordinates(ctx, entry.layout, broadcastCoordinates(entry.dates, date, r.Info), date, r); err != nil {
+				return nil, err
+			}
+		} else {
+			coords = releaseCoordinates(entry.layout, r.Info)
+			if len(coords) == 0 {
+				var err error
+				if coords, err = c.otherCoordinates(ctx, entry.title, entry.layout, entry.numbers, r); err != nil {
+					return nil, err
+				}
+			}
+		}
 		if len(coords) == 0 && !hasRegularEpisode(entry.layout) && entry.layout.Order == tmdbAired &&
-			entry.title.IDs.TMDB > 0 && !entry.title.Adult && entry.title.IsReleased(c.now()) &&
+			entry.title.IDs.TMDB > 0 && !entry.title.Adult &&
 			(releaseparse.EpisodeMatches(r.Info, 1, 1) || releaseSeasonPack(r.Info, 1)) {
 			// Feed-first evidence for an unmirrored TMDB premiere. It does
 			// not insert an episode or infer a provider-only identity.
@@ -169,14 +227,14 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 			}
 			continue
 		}
+		if bySeasonYear[i] {
+			coords = slices.DeleteFunc(slices.Clone(coords), func(ep EpisodeCoordinate) bool { return ep.AirDate.Year() != r.Info.Year })
+		}
 		episodes, err := c.releaseTitlesForCoordinates(ctx, entry.layout, coords)
 		if err != nil {
 			return nil, err
 		}
 		for _, t := range episodes {
-			if !t.IsReleased(c.now()) {
-				continue
-			}
 			show := entry.title
 			t.ShowKey, t.ShowIDs = show.Key, show.IDs
 			if t.ShowTitle == "" {
@@ -195,6 +253,10 @@ func (c *Catalog) ReleaseMatches(ctx context.Context, releases []core.Release) (
 	return out, nil
 }
 
+func releaseOfSeries(r core.Release) bool {
+	return len(r.Info.Seasons) > 0 || len(r.Info.Episodes) > 0 || r.Info.AirDate != "" || r.Info.FullSeason || r.Category/1000 == 5
+}
+
 func releaseSeasonPack(info core.ReleaseInfo, season int) bool {
 	if info.FullSeason {
 		for _, number := range info.Seasons {
@@ -208,6 +270,36 @@ func releaseSeasonPack(info core.ReleaseInfo, season int) bool {
 
 func hasRegularEpisode(layout EpisodeLayout) bool {
 	return len(layout.Episodes) > 0 && layout.Episodes[len(layout.Episodes)-1].Season > 0
+}
+
+// Use an exact date, then a unique adjacent-date episode. Numbering can
+// disambiguate multiple episodes on the exact date, as it did before.
+func broadcastCoordinates(dates map[string][]EpisodeCoordinate, date time.Time, info core.ReleaseInfo) []EpisodeCoordinate {
+	exact := dates[date.Format(time.DateOnly)]
+	switch len(exact) {
+	case 0:
+		before := dates[date.AddDate(0, 0, -1).Format(time.DateOnly)]
+		after := dates[date.AddDate(0, 0, 1).Format(time.DateOnly)]
+		if len(before)+len(after) == 1 {
+			if len(before) == 1 && before[0].Season > 0 {
+				return before
+			}
+			if len(after) == 1 && after[0].Season > 0 {
+				return after
+			}
+		}
+	case 1:
+		if exact[0].Season > 0 || len(info.Episodes) == 0 || releaseparse.EpisodeMatches(info, exact[0].Season, exact[0].Episode) {
+			return exact
+		}
+	default:
+		for _, ep := range exact {
+			if releaseparse.EpisodeMatches(info, ep.Season, ep.Episode) {
+				return []EpisodeCoordinate{ep}
+			}
+		}
+	}
+	return nil
 }
 
 func releaseCoordinates(layout EpisodeLayout, info core.ReleaseInfo) []EpisodeCoordinate {

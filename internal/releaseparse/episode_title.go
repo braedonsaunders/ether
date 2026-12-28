@@ -201,46 +201,67 @@ var reAudioChannelTag = regexp.MustCompile(`^(?:AAC|AC3|EAC3|DD\+|DDP?|DTS(?:-?H
 // that such a word was found.
 func splitEpisodeTail(tailWords []string) (words, rest []string, boundary bool) {
 	for i, w := range tailWords {
-		u := strings.ToUpper(strings.Trim(w, "-"))
-		base := strings.SplitN(u, "-", 2)[0]
-		technical := false
-		for _, kw := range boundaryKeywords {
-			if u == kw || base == kw {
-				technical = true
-				break
-			}
-		}
-		for _, l := range languages {
-			if u == l.token {
-				technical = true
-				break
-			}
-		}
-		if shortLanguageName(u) != "" && reAudioAfterLanguage.MatchString(" "+strings.Join(tailWords[i+1:], " ")) {
-			technical = true
-		}
-		switch u {
-		case "AAC", "AC3", "EAC3", "DDP", "DDP5", "DTS", "TRUEHD", "MP3", "FLAC", "OPUS",
-			"READNFO", "UNCENSORED", "EXTENDED", "WS", "FS", "NTSC", "PAL",
-			// Release tags that can precede the resolution; they are not
-			// episode title words ("Show.S01E01.DV.2160p.WEB").
-			"DV", "DOVI", "HDR10PLUS", "SDR", "HYBRID", "RERIP", "REAL", "10BIT", "DUAL", "DL",
-			"SUBT", "SUBTITULADO", "VOSE", "VOS",
-			"UNCUT", "REMASTERED", "IMAX",
-			"BW", "FINAL", "REPACK2", "REPACK3", "PROPER2",
-			"ALL4", "IP", "ITVX", "MY5", "NORDIC", "DSNP", "AMZN", "ATVP", "NF", "HMAX", "MAX",
-			"PCOK", "HULU", "STAN", "CRAV", "APTV", "APTV+", "CR", "PMTP", "PPLUS", "SHO", "RKTN", "VIKI":
-			technical = true
-		}
-		if reAudioChannelTag.MatchString(u) {
-			technical = true
-		}
-		if technical {
+		if technicalEpisodeWord(tailWords, i) || marksBeforeMetadata(tailWords, i) {
 			return words, tailWords[i:], true
 		}
 		words = append(words, w)
 	}
 	return words, nil, false
+}
+
+// Languages and picture marks that can also be a word of a title. They are a mark
+// where nothing but other marks and the release metadata follow.
+var episodeTailMarks = map[string]bool{
+	"FLEMISH": true, "BASQUE": true, "WELSH": true, "CATALAN": true, "GALICIAN": true, "IRISH": true, "GAELIC": true, "SAMI": true, "FAROESE": true,
+	"LUXEMBOURGISH": true, "VOSTFR": true, "VOSTA": true, "VOSTEN": true, "VOST": true, "VOF": true, "VFF": true, "VFQ": true, "VFI": true, "VF2": true,
+	"SUBFRENCH": true, "TRUEFRENCH": true, "SUBITA": true, "SUBBED": true, "DUBBED": true, "HLG": true, "HDR": true, "HDR10": true, "HFR": true, "50FPS": true, "60FPS": true,
+}
+
+func marksBeforeMetadata(tailWords []string, i int) bool {
+	start := i
+	for i < len(tailWords) && episodeTailMarks[strings.ToUpper(strings.Trim(tailWords[i], "-"))] {
+		i++
+	}
+	return i > start && i < len(tailWords) && technicalEpisodeWord(tailWords, i)
+}
+
+// technicalEpisodeWord reports a word that begins the release metadata.
+func technicalEpisodeWord(tailWords []string, i int) bool {
+	u := strings.ToUpper(strings.Trim(tailWords[i], "-"))
+	base := strings.SplitN(u, "-", 2)[0]
+	technical := false
+	for _, kw := range boundaryKeywords {
+		if u == kw || base == kw {
+			technical = true
+			break
+		}
+	}
+	for _, l := range languages {
+		if u == l.token {
+			technical = true
+			break
+		}
+	}
+	if shortLanguageName(u) != "" && reAudioAfterLanguage.MatchString(" "+strings.Join(tailWords[i+1:], " ")) {
+		technical = true
+	}
+	switch u {
+	case "AAC", "AC3", "EAC3", "DDP", "DDP5", "DTS", "TRUEHD", "MP3", "FLAC", "OPUS",
+		"READNFO", "UNCENSORED", "EXTENDED", "WS", "FS", "NTSC", "PAL",
+		// Release tags that can precede the resolution; they are not
+		// episode title words ("Show.S01E01.DV.2160p.WEB").
+		"DV", "DOVI", "HDR10PLUS", "SDR", "HYBRID", "RERIP", "REAL", "10BIT", "DUAL", "DL",
+		"SUBT", "SUBTITULADO", "VOSE", "VOS",
+		"UNCUT", "REMASTERED", "IMAX",
+		"BW", "FINAL", "REPACK2", "REPACK3", "PROPER2",
+		"ALL4", "IP", "ITVX", "MY5", "NORDIC", "DSNP", "AMZN", "ATVP", "NF", "HMAX", "MAX",
+		"PCOK", "HULU", "STAN", "CRAV", "APTV", "APTV+", "CR", "PMTP", "PPLUS", "SHO", "RKTN", "VIKI":
+		technical = true
+	}
+	if reAudioChannelTag.MatchString(u) {
+		technical = true
+	}
+	return technical
 }
 
 func episodeTail(spaced string, marker []int) (words, rest []string, boundary bool) {
@@ -488,11 +509,19 @@ func EpisodeSeriesYear(name string, parsedYear int) int {
 	return parsedYear
 }
 
+// EpisodeSeriesYearIsTitle reports whether the series year is the only token
+// before the episode boundary. A caller with a matching catalogue title can
+// use that token as the title and leave the premiere year unspecified.
+func EpisodeSeriesYearIsTitle(name string) bool {
+	return memoized(seriesYears, name, episodeSeriesYear).yearIsTitle
+}
+
 // seriesYear is the year before a TV name's episode boundary, when the
 // name has a boundary (cut).
 type seriesYear struct {
-	year int
-	cut  bool
+	year        int
+	cut         bool
+	yearIsTitle bool
 }
 
 var seriesYears = newMemo[seriesYear]()
@@ -531,8 +560,9 @@ func episodeSeriesYear(name string) seriesYear {
 	if cut < 0 {
 		return seriesYear{}
 	}
-	info := core.ReleaseInfo{}
-	return seriesYear{year: parseYear(spaced[:cut], &info), cut: true}
+	prefix := spaced[:cut]
+	year, _ := parseYearAt(prefix)
+	return seriesYear{year: year, cut: true, yearIsTitle: year != 0 && len(strings.TrimSpace(prefix)) == 4}
 }
 
 // Scene separators can split apostrophes ("I.ll"), while catalogue titles

@@ -58,6 +58,7 @@ func (s *Service) favoriteEpisodePage(ctx context.Context, v *core.User, library
 		}
 	}
 	show := scopedShowFilter(q.Filter, v)
+	show.HideSpecialsInIndex, _ = s.d.Visibility.IndexedSeasonPolicy(ctx)
 	if s.d.PageExclusions != nil {
 		ex := s.d.PageExclusions(ctx, v, core.TypeEpisode)
 		if ex.Err != nil {
@@ -76,7 +77,7 @@ func (s *Service) favoriteEpisodePage(ctx context.Context, v *core.User, library
 		if s.d.PageExclusions == nil {
 			return core.Page{}, false, nil
 		}
-		if !library.Virtual {
+		if !library.Virtual && showKey == 0 {
 			if id, ok := s.d.Visibility.SectionFor(core.TypeEpisode); !ok || !SectionAllowed(v, id) {
 				return core.Page{Items: []core.Title{}}, true, nil
 			}
@@ -113,7 +114,7 @@ func (s *Service) favoriteEpisodePage(ctx context.Context, v *core.User, library
 			break
 		}
 		at += len(batch)
-		visible, err := s.visibleEpisodes(ctx, v, batch, visq, show.HiddenShowSeq != 0, library.Virtual)
+		visible, err := s.visibleEpisodes(ctx, v, batch, visq, show.HiddenShowSeq != 0, library.Virtual || showKey != 0)
 		if err != nil {
 			return core.Page{}, false, err
 		}

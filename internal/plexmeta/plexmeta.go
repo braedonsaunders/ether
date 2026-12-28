@@ -4,16 +4,19 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/store"
-	"strconv"
 )
 
 func init() {
@@ -223,8 +226,15 @@ func decodeCached(raw, guid string, at int64) (Cached, bool) {
 
 // CachedMany batch-loads overlays by rating key only.
 func (s *Service) CachedMany(ctx context.Context, keys []core.RatingKey) map[core.RatingKey]Cached {
+	out, _ := s.ReadMany(ctx, keys)
+	return out
+}
+
+// ReadMany is CachedMany for who has to tell a title without an overlay from one that
+// couldn't be read.
+func (s *Service) ReadMany(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]Cached, error) {
 	if s == nil || s.db == nil || len(keys) == 0 {
-		return nil
+		return nil, nil
 	}
 	uniq := make([]core.RatingKey, 0, len(keys))
 	seen := make(map[core.RatingKey]struct{}, len(keys))
@@ -239,45 +249,38 @@ func (s *Service) CachedMany(ctx context.Context, keys []core.RatingKey) map[cor
 		uniq = append(uniq, k)
 	}
 	if len(uniq) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make(map[core.RatingKey]Cached, len(uniq))
-	const chunkSize = 200
-	for start := 0; start < len(uniq); start += chunkSize {
-		end := start + chunkSize
-		if end > len(uniq) {
-			end = len(uniq)
-		}
-		chunk := uniq[start:end]
-		var b strings.Builder
-		b.WriteString(`SELECT rating_key,guid,payload,fetched_at FROM plexmeta_titles WHERE rating_key IN (`)
-		args := make([]any, 0, len(chunk))
-		for i, k := range chunk {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteByte('?')
-			args = append(args, int64(k))
-		}
-		b.WriteByte(')')
-		rows, err := s.db.QueryContext(ctx, b.String(), args...)
-		if err != nil {
+	dialect := store.DialectOf(s.db)
+	source, arg := store.IntegerKeyRows(dialect, uniq)
+	query := `SELECT rating_key,guid,payload,fetched_at FROM plexmeta_titles WHERE rating_key IN (` + source + `)`
+	if dialect == store.SQLite {
+		// The keys are already distinct. Drive rowid lookups directly from
+		// the input instead of building a temporary index for IN.
+		query = `SELECT p.rating_key,p.guid,p.payload,p.fetched_at FROM (` + source + `) keys
+			CROSS JOIN plexmeta_titles p ON p.rating_key=keys.value`
+	}
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), query, arg)
+	if err != nil {
+		return out, err
+	}
+	var unread error
+	for rows.Next() {
+		var rk int64
+		var guid, raw string
+		var at int64
+		if err := rows.Scan(&rk, &guid, &raw, &at); err != nil {
+			unread = err
 			continue
 		}
-		for rows.Next() {
-			var rk int64
-			var guid, raw string
-			var at int64
-			if err := rows.Scan(&rk, &guid, &raw, &at); err != nil {
-				continue
-			}
-			if cached, ok := decodeCached(raw, guid, at); ok {
-				out[core.RatingKey(rk)] = cached
-			}
+		if cached, ok := decodeCached(raw, guid, at); ok {
+			out[core.RatingKey(rk)] = cached
 		}
-		_ = rows.Close()
 	}
-	return out
+	err = errors.Join(unread, rows.Err())
+	_ = rows.Close()
+	return out, err
 }
 
 func (s *Service) store(ctx context.Context, k core.RatingKey, guid string, o Overlay, now time.Time) error {
@@ -287,6 +290,56 @@ func (s *Service) store(ctx context.Context, k core.RatingKey, guid string, o Ov
 	}
 	_, err = s.db.ExecContext(ctx, `INSERT INTO plexmeta_titles(rating_key,guid,payload,fetched_at,rating_level) VALUES(?,?,?,?,?) ON CONFLICT(rating_key) DO UPDATE SET guid=excluded.guid,payload=excluded.payload,fetched_at=excluded.fetched_at,rating_level=excluded.rating_level`, int64(k), guid, string(raw), now.Unix(), overlayRatingRank(o.ContentRating))
 	return err
+}
+
+// fetchedAtMost is how many titles FetchedSince looks through.
+const fetchedAtMost = 5000
+
+// FetchedSince reports whether anything about one of keys has come from Plex since then.
+// It reads the times alone, not the titles. So many of them are not looked through.
+func (s *Service) FetchedSince(ctx context.Context, since time.Time, keys []core.RatingKey) (bool, error) {
+	indexed := ""
+	if store.DialectOf(s.db) == store.SQLite {
+		indexed = " INDEXED BY plexmeta_titles_fetched"
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT rating_key FROM plexmeta_titles`+indexed+` WHERE fetched_at>0 AND fetched_at>=? LIMIT ?`, since.Unix(), fetchedAtMost)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	n, fetched := 0, false
+	for rows.Next() {
+		var key int64
+		if err := rows.Scan(&key); err != nil {
+			return false, err
+		}
+		n++
+		fetched = fetched || slices.Contains(keys, core.RatingKey(key))
+	}
+	return fetched || n == fetchedAtMost, rows.Err()
+}
+
+// RatedAbove returns those of keys that Plex rates above maxRating, proven or not.
+func (s *Service) RatedAbove(ctx context.Context, keys []core.RatingKey, maxRating string) (above []core.RatingKey, err error) {
+	level := int(contentrating.EnforceLevelOf(maxRating))
+	for part := range slices.Chunk(keys, 400) {
+		source, arg := store.IntegerKeyRows(store.DialectOf(s.db), part)
+		rows, err := s.db.QueryContext(ctx, `SELECT rating_key FROM plexmeta_titles WHERE rating_key IN (`+source+`) AND rating_level>?`, arg, level)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var key int64
+			if err = rows.Scan(&key); err != nil {
+				break
+			}
+			above = append(above, core.RatingKey(key))
+		}
+		if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
+			return nil, err
+		}
+	}
+	return above, nil
 }
 
 // Prune deletes cached Plex metadata overlays older than pruneRetention (2x

@@ -30,6 +30,9 @@ type RowPresentation struct {
 	Personal bool   `json:"personal,omitempty"`
 	// Library is the library of a one-row-per-library row.
 	Library LibraryID `json:"library,omitempty"`
+	// ExplicitLibrary marks a per-library row whose page rule explicitly
+	// named its libraries rather than fanning out across all libraries.
+	ExplicitLibrary bool `json:"-"`
 	// Experience is the row library's experience (watch, listen, read,
 	// gallery, live); "" is watch.
 	Experience string `json:"experience,omitempty"`
@@ -39,6 +42,7 @@ type RowPresentation struct {
 	// themselves apply it too.
 	HideWatched      bool `json:"hideWatched,omitempty"`
 	HideEpisodeCount bool `json:"hideEpisodeCount,omitempty"`
+	CleanBackdrop    bool `json:"cleanBackdrop,omitempty"`
 	// Surface marks a plugin surface row: a stub the app draws from the
 	// plugin's document (Vela only). Ether never sees its titles.
 	Surface *RowSurface `json:"surface,omitempty"`
@@ -70,6 +74,9 @@ type PageLibrary struct {
 	// Plugin is the providing plugin's display name ("" for catalogue).
 	Plugin   string `json:"plugin,omitempty"`
 	PluginID string `json:"-"`
+	// Local is set for a local folders library: its titles are the owner's
+	// own files, so its Recently Added is not trimmed to the viewer's taste.
+	Local bool `json:"-"`
 	// Caps are the Cap* values the library has.
 	Caps []string `json:"caps"`
 	// Card is the library's card shape.

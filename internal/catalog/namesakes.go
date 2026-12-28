@@ -138,6 +138,135 @@ LIMIT %d`, pred, namesakeMaxRows), args...)
 	return false, nil
 }
 
+// FilmNamesakes returns the other films known by one of a film's names from the years
+// around it, with their dates. Release names can mean any of them.
+func (c *Catalog) FilmNamesakes(ctx context.Context, t *core.Title) ([]core.Title, error) {
+	if t == nil || t.Type != core.TypeMovie || t.Year <= 0 {
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	args := []any{}
+	for _, name := range append([]string{t.Title, t.OriginalTitle, t.EnglishTitle}, t.AlternativeTitles...) {
+		if norm := releaseparse.NormalizeTitle(name); norm != "" && !seen[norm] {
+			seen[norm] = true
+			args = append(args, norm)
+		}
+	}
+	if len(args) == 0 {
+		return nil, nil
+	}
+	names := placeholders(len(args))
+	args = append(args, t.Year-3, t.Year+3, int64(t.Key), namesakeMaxRows)
+	rows, err := c.db.QueryContext(ctx, `SELECT DISTINCT other.key,other.popularity FROM catalog_release_names n JOIN catalog_titles other ON other.key=n.key
+ WHERE n.name IN (`+names+`) AND other.type='movie' AND other.adult=0 AND other.year>=? AND other.year<=? AND other.key<>? ORDER BY other.popularity DESC,other.key LIMIT ?`, args...)
+	if err != nil {
+		return nil, err
+	}
+	var keys []core.RatingKey
+	for rows.Next() {
+		var key core.RatingKey
+		var popularity float64
+		if err := rows.Scan(&key, &popularity); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.Title, 0, len(keys))
+	for _, key := range keys {
+		other, err := c.CachedTitle(ctx, key)
+		if err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				continue
+			}
+			return nil, err
+		}
+		out = append(out, *other)
+	}
+	return out, nil
+}
+
+// EpisodeNamesakeRuntimes lists the runtimes of the same-numbered episode in
+// other shows that share this episode's show name, such as a 1993 OVA and the
+// 2012 series of the same name. Shows match by case-insensitive title or
+// original title, with the normalized name as the final word, like the
+// episode identity check. Episodes without a runtime are left out.
+func (c *Catalog) EpisodeNamesakeRuntimes(ctx context.Context, key core.RatingKey) ([]time.Duration, error) {
+	self, err := c.loadByKey(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	ep := self.t
+	if ep.Type != core.TypeEpisode || ep.ShowKey == 0 || ep.Episode <= 0 {
+		return nil, nil
+	}
+	show, err := c.loadByKey(ctx, ep.ShowKey)
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	dialect := store.DialectOf(c.db)
+	seen := make(map[int64]bool)
+	var out []time.Duration
+	names := []string{show.t.Title}
+	if !strings.EqualFold(show.t.OriginalTitle, show.t.Title) {
+		names = append(names, show.t.OriginalTitle)
+	}
+	for _, name := range names {
+		want := releaseparse.NormalizeTitle(name)
+		variants := namesakeTitleVariants(name)
+		if want == "" || len(variants) == 0 {
+			continue
+		}
+		folded := make([]string, len(variants))
+		for i, v := range variants {
+			folded[i] = strings.ToLower(v)
+		}
+		for _, column := range []string{"title", "original_title"} {
+			pred, fArgs := store.FoldShadowInSQL(dialect, "s."+column, "s."+column+"_fold", folded)
+			args := make([]any, 0, len(fArgs)+4)
+			args = append(args, ep.Season, ep.Episode, string(core.TypeShow))
+			args = append(args, fArgs...)
+			args = append(args, ep.ShowKey)
+			rows, err := c.db.QueryContext(ctx, `
+SELECT s.key, s.`+column+`, COALESCE((SELECT e.runtime_sec FROM catalog_titles e`+c.indexedBy("catalog_titles_show")+`
+                   WHERE e.show_key=s.key AND e.season=? AND e.episode=? AND e.type='episode' LIMIT 1), 0)
+FROM catalog_titles s
+WHERE s.type=? AND `+pred+` AND s.key<>?
+LIMIT `+fmt.Sprint(namesakeMaxRows), args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var other int64
+				var title string
+				var runtime int64
+				if err := rows.Scan(&other, &title, &runtime); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				if runtime > 0 && !seen[other] && releaseparse.NormalizeTitle(title) == want {
+					seen[other] = true
+					out = append(out, time.Duration(runtime)*time.Second)
+				}
+			}
+			err = rows.Err()
+			rows.Close()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+
 // The additive index the Namesakes lookup relies on; SQLite and PostgreSQL
 // both support a functional index over LOWER(title).
 func init() {
@@ -203,7 +332,7 @@ func (c *Catalog) UpdateRuntime(ctx context.Context, key core.RatingKey, runtime
 	if key == 0 || sec <= 0 {
 		return nil
 	}
-	res, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET runtime_sec=? WHERE key=? AND runtime_sec<>? AND manual_type='' AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='runtimeMinutes')`, sec, key, sec)
+	res, err := c.execTitleUpdate(ctx, []core.RatingKey{key}, nil, `UPDATE catalog_titles SET runtime_sec=? WHERE key=? AND runtime_sec<>? AND runtime_before_consensus_sec=0 AND manual_type='' AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='runtimeMinutes')`, sec, key, sec)
 	if err != nil {
 		return err
 	}
@@ -214,4 +343,47 @@ func (c *Catalog) UpdateRuntime(ctx context.Context, key core.RatingKey, runtime
 		c.writeGen.Add(1)
 	}
 	return nil
+}
+
+// UpdateReleaseConsensusRuntime saves both the effective length and the
+// original provider length. Provider refreshes keep the effective length.
+func (c *Catalog) UpdateReleaseConsensusRuntime(ctx context.Context, key core.RatingKey, runtime time.Duration) error {
+	sec := int64(runtime.Round(time.Second) / time.Second)
+	if key == 0 || sec <= 0 {
+		return nil
+	}
+	res, err := c.execTitleUpdate(ctx, []core.RatingKey{key}, nil, `UPDATE catalog_titles
+SET runtime_before_consensus_sec=CASE WHEN runtime_before_consensus_sec>0 THEN runtime_before_consensus_sec ELSE runtime_sec END,
+    runtime_sec=?
+WHERE key=? AND runtime_sec>0 AND runtime_sec<>? AND manual_type=''
+AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='runtimeMinutes')`, sec, key, sec)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		c.cacheMu.Lock()
+		delete(c.titleCache, key)
+		c.cacheMu.Unlock()
+		c.writeGen.Add(1)
+	}
+	return nil
+}
+
+// ReleaseConsensusRuntime reads provenance for one Availability detail panel.
+func (c *Catalog) ReleaseConsensusRuntime(ctx context.Context, key core.RatingKey) (effective, original time.Duration, err error) {
+	var actual, before int64
+	err = c.db.QueryRowContext(ctx, `SELECT runtime_sec,runtime_before_consensus_sec FROM catalog_titles
+WHERE key=? AND runtime_before_consensus_sec>0 AND manual_type=''
+AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='runtimeMinutes')`, key).Scan(&actual, &before)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, nil
+	}
+	return time.Duration(actual) * time.Second, time.Duration(before) * time.Second, err
+}
+
+// SeriesReleaseYearConflict reports another show indexed under this release name and year.
+func (c *Catalog) SeriesReleaseYearConflict(ctx context.Context, show core.RatingKey, title string, year int) (bool, error) {
+	var found bool
+	err := c.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM catalog_release_names rn JOIN catalog_titles t ON t.key=rn.key WHERE rn.name=? AND t.type=? AND t.year=? AND t.key<>?)`, releaseparse.NormalizeTitle(title), string(core.TypeShow), year, show).Scan(&found)
+	return found, err
 }

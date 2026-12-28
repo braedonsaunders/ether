@@ -2,6 +2,7 @@ package experience
 
 import (
 	"context"
+
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -25,25 +26,48 @@ func (s DetailRelated) SourceVisible(ctx context.Context, viewer *core.User, key
 	return err == nil && s.Visibility.Visible(ctx, viewer, title)
 }
 func (s DetailRelated) Rows(ctx context.Context, viewer *core.User, key core.RatingKey, count int) ([]core.Hub, error) {
+	ctx, cancel := core.WithDetailRowRead(ctx)
+	defer cancel()
+	return s.rows(ctx, viewer, key, count)
+}
+
+func (s DetailRelated) rows(ctx context.Context, viewer *core.User, key core.RatingKey, count int) ([]core.Hub, error) {
 	if s.Source == nil {
 		return nil, nil
 	}
-	ctx, cancel := core.WithDetailEnrichment(core.WithCatalogViewer(ctx, viewer))
-	defer cancel()
-	hubs, err := s.Source.Related(ctx, viewer, key, count)
+	ctx = core.WithCatalogViewer(ctx, viewer)
+	fetch := count
+	if core.LiveApp(ctx) == "plex" {
+		// Related rows use the same member window for their preview and See All.
+		fetch = max(count, 200)
+	}
+	hubs, err := s.Source.Related(ctx, viewer, key, fetch)
 	if ctx.Err() != nil {
 		return nil, nil
 	}
-	out := make([]core.Hub, len(hubs))
-	copy(out, hubs)
-	for i := range out {
-		items := make([]core.Title, 0, len(out[i].Items))
-		for _, item := range out[i].Items {
-			if s.Visibility.TitleAllowed(viewer, &item) {
-				items = append(items, item)
+	items := make([][]core.Title, len(hubs))
+	for i := range hubs {
+		items[i] = hubs[i].Items
+	}
+	s.Visibility.TitlesAllowedByRow(ctx, viewer, items)
+	out := make([]core.Hub, 0, len(hubs))
+	for i, hub := range hubs {
+		hub.Items = items[i]
+		if core.IsDetailCollectionRow(hub.ID) {
+			// Its number and whether there are more are told from here.
+			hub.Items = s.Visibility.Available(ctx, viewer, hub.Items)
+			if core.DetailCollectionAlone(hub.Items, key) {
+				continue
 			}
 		}
-		out[i].Items = items
+		if len(hub.Items) > 0 {
+			if fetch > count && count > 0 {
+				hub.PublishedItems = hub.Items
+				hub.Items = hub.Items[:min(count, len(hub.Items))]
+				hub.More = len(hub.PublishedItems) > len(hub.Items)
+			}
+			out = append(out, hub)
+		}
 	}
 	return out, err
 }

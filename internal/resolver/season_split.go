@@ -49,6 +49,7 @@ type splitMetadata struct {
 // lifetime. A Play never waits for these reads, even on the first miss.
 func (s *Service) cachedSplitMetadata(ctx context.Context, req core.SearchRequest, missing bool) core.SeasonSplit {
 	show := req.IDs.TMDB
+	s.useStoredSplit(ctx, show)
 	s.bgMu.Lock()
 	defer s.bgMu.Unlock()
 	now := s.now()
@@ -82,6 +83,32 @@ func (s *Service) cachedSplitMetadata(ctx context.Context, req core.SearchReques
 	s.bgWG.Add(1)
 	go s.loadSplitMetadata(show)
 	return core.SeasonSplit{}
+}
+
+// useStoredSplit takes the parts that are stored, so that the first press on an episode
+// that a copy has opened by them already finds it.
+func (s *Service) useStoredSplit(ctx context.Context, show int64) {
+	if s.storedSeasonSplits == nil {
+		return
+	}
+	s.bgMu.Lock()
+	entry := s.splitMetadata[show]
+	s.bgMu.Unlock()
+	if entry.pending || s.now().Before(entry.expires) {
+		return
+	}
+	parts, ok := s.storedSeasonSplits(ctx, show)
+	if !ok {
+		return
+	}
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	if s.splitMetadata == nil {
+		s.splitMetadata = make(map[int64]splitMetadata)
+	}
+	if !s.splitMetadata[show].pending && len(s.splitMetadata) < 256 {
+		s.splitMetadata[show] = splitMetadata{parts: parts, expires: s.now().Add(10 * time.Minute)}
+	}
 }
 
 func (s *Service) loadSplitMetadata(show int64) {
@@ -127,7 +154,7 @@ func splitNumber(rel core.Release, req core.SearchRequest, split core.SeasonSpli
 	if info.FullSeason || info.Cour > 0 || len(info.AbsoluteEpisodes) > 0 ||
 		len(info.Seasons) != 1 || info.Seasons[0] != split.Season || len(info.Episodes) != 1 ||
 		!numberingTitleMatches(rel, req) ||
-		!releaseparse.SeriesYearMatches(releaseparse.EpisodeSeriesYear(rel.Name, info.Year), req.Year) {
+		!releaseparse.SeriesYearMatches(episodeSeriesYearFor(rel, nil, req), req.Year) {
 		return 0, false
 	}
 	return info.Episodes[0], true
@@ -242,14 +269,14 @@ func provesSplitEpisode(rel core.Release, req core.SearchRequest, split core.Sea
 }
 
 // seasonSplitTarget reports a release already proven to be the requested
-// episode under a later season's number in the same episode order.
+// episode under another season's number.
 func seasonSplitTarget(rel core.Release, req core.SearchRequest) bool {
 	t := rel.Target
-	if t == nil || !t.SeasonSplit || req.Type != core.TypeEpisode || req.Season != 1 || req.Episode <= 1 ||
+	if t == nil || !t.SeasonSplit || req.Type != core.TypeEpisode || req.Season < 1 || req.Episode < 1 ||
 		req.DisableSeasonSplits ||
 		t.EpisodeOrder.Normalized() != req.EffectiveEpisodeOrder() ||
 		t.CanonicalSeason != req.Season || t.CanonicalEpisode != req.Episode ||
-		t.Season <= req.Season || t.Episode <= 0 {
+		t.Season <= 0 || t.Episode <= 0 {
 		return false
 	}
 	info := rel.Info
@@ -317,7 +344,7 @@ func (s *Service) servesViewer(results []core.Release, req core.SearchRequest, a
 		if !numberingTitleMatches(rel, req) || canRetargetSplit(rel, req) {
 			continue
 		}
-		if !releaseparse.SeriesYearMatches(releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year), req.Year) {
+		if !releaseparse.SeriesYearMatches(episodeSeriesYearFor(rel, nil, req), req.Year) {
 			continue
 		}
 		if audio.matches(rel) {
@@ -344,7 +371,7 @@ func (s *Service) addSeasonSplit(ctx context.Context, req core.SearchRequest, re
 	audio, wanted := ctx.Value(seasonSplitKey{}).(splitPreference)
 	if !wanted || req.Type != core.TypeEpisode || req.Season != 1 || req.Episode <= 1 ||
 		req.DisableSeasonSplits || !numberedShow(req) || req.AttachedKey != 0 || req.ManualQuery != "" ||
-		core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) || core.IsBackgroundAnalysis(ctx) ||
+		core.SpeculativeIndexerWork(ctx) && !core.CompleteDetailSearch(ctx) || core.IsBackgroundCheck(ctx) || core.IsBackgroundAnalysis(ctx) ||
 		core.LocalResponse(ctx) || core.CachedIndexerSearch(ctx) || ctx.Err() != nil {
 		return results
 	}
@@ -455,6 +482,7 @@ func (s *Service) searchSplitLabels(ctx context.Context, req core.SearchRequest,
 func (s *Service) keepSeasonSplit(req core.SearchRequest, results []core.Release, write *searchWrite) {
 	key := searchCacheKey(req)
 	changed := false
+	var joined []core.Release
 	s.mu.Lock()
 	if e, ok := s.searchCache[key]; ok && !e.forgotten && !write.forgotten {
 		merged := slices.Clone(e.results)
@@ -476,10 +504,14 @@ func (s *Service) keepSeasonSplit(req core.SearchRequest, results []core.Release
 		if changed {
 			e.results = merged
 			s.searchCache[key] = e
+			if e.completeForVersionSlots() {
+				joined = merged
+			}
 		}
 	}
 	s.mu.Unlock()
 	if changed {
+		s.unionReleaseSet(req.ItemKey, joined)
 		s.InvalidateDetailVariants()
 	}
 }

@@ -124,8 +124,8 @@ func (s *source) recoverDisc(ctx context.Context) (*disc, error) {
 	if d := r.discRecovery.Load(); d != nil {
 		return d, nil
 	}
-	b := builder{e: s.e, rel: r, prio: core.PriorityLive, fo: fetchOpts{cacheID: s.releaseID}}
-	p, err := b.build(ctx)
+	b := &builder{e: s.e, rel: r, prio: core.PriorityLive, fo: fetchOpts{cacheID: s.releaseID}}
+	p, err := r.runBuild(ctx, b)
 	if err != nil {
 		return nil, err
 	}
@@ -336,12 +336,15 @@ func (d *discImage) Select(ctx context.Context, target discapi.PlaybackTarget) (
 	}
 	p.authoredDuration = iso.BluRayDuration(ticks)
 	d.e.mu.Lock()
-	defer d.e.mu.Unlock()
 	if d.e.closed || d.ctx.Err() != nil || ctx.Err() != nil {
+		d.e.mu.Unlock()
 		return nil, core.ErrNotAvailable
 	}
 	d.rel.refs++
-	return newSource(d.e, d.rel, p, d.releaseID+"#"+name), nil
+	src := newSource(d.e, d.rel, p, d.releaseID+"#"+name)
+	d.e.mu.Unlock()
+	d.e.registerHomes(ctx, d.rel, src.releaseID)
+	return src, nil
 }
 
 // mapDiscSelection is shared by authored menu handoff and ordinary main-

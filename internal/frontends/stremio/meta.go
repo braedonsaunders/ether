@@ -54,7 +54,9 @@ func (i *instance) meta(w http.ResponseWriter, r *http.Request) {
 	}
 
 	meta := i.buildMeta(r, credential, viewer, device, typ, rawID, detail)
-	if typ == "series" {
+	if typ == "series" && key.IsLocalFileKey() {
+		meta["videos"] = []map[string]any{{"id": rawID, "title": detail.Title.Title, "season": 1, "episode": 1}}
+	} else if typ == "series" {
 		videos, err := i.metaVideos(r.Context(), viewer, device, key, detail.Title, refs)
 		if err != nil {
 			http.Error(w, "Unavailable", http.StatusServiceUnavailable)
@@ -147,7 +149,7 @@ func stremioDescription(r *http.Request, exp frontend.Experience, viewer *fronte
 	if !ok || r == nil || viewer == nil {
 		return description
 	}
-	facts := source.DetailFacts(r.Context(), viewer, title)
+	facts := source.DetailFacts(frontend.WithReaderLanguage(r.Context(), r.Header.Get("Accept-Language")), viewer, title)
 	if facts.Header != "" {
 		if strings.TrimSpace(description) == "" {
 			description = facts.Header

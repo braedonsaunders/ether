@@ -300,26 +300,20 @@ func TestIOSHomeKeepsReadyHeroAndTrending(t *testing.T) {
 	}
 }
 
+// brokenCollectionRows holds each read until release and fails it then.
 type brokenCollectionRows struct {
-	calls atomic.Int32
-	stall time.Duration
-	err   error
+	started, ended atomic.Int32
+	release        chan struct{}
 }
 
-func (b *brokenCollectionRows) HomeRowsFor(ctx context.Context, _ *core.User, _ core.HubContext) ([]core.CollectionRow, error) {
-	b.calls.Add(1)
-	if b.stall > 0 {
-		select {
-		case <-time.After(b.stall):
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+func (b *brokenCollectionRows) LayoutRow(ctx context.Context, _ *core.User, _ core.HubContext, _ string) (*core.CollectionRow, error) {
+	b.started.Add(1)
+	defer b.ended.Add(1)
+	select {
+	case <-b.release:
+	case <-ctx.Done():
 	}
-	return nil, b.err
-}
-
-func (b *brokenCollectionRows) LayoutRow(context.Context, *core.User, core.HubContext, string) (*core.CollectionRow, error) {
-	return nil, b.err
+	return nil, errors.New("broken collection")
 }
 
 func TestBrokenCollectionCannotStallOrEmptyHubs(t *testing.T) {
@@ -335,13 +329,14 @@ func TestBrokenCollectionCannotStallOrEmptyHubs(t *testing.T) {
 		title.Popularity = 100
 		f.catalog.titles[title.Key] = title
 	}
-	broken := &brokenCollectionRows{stall: 2 * time.Second, err: errors.New("broken collection")}
+	broken := &brokenCollectionRows{release: make(chan struct{})}
 	e, err := personalize.New(personalize.Options{
 		DB:            discoveryDB(t),
 		Catalog:       f.catalog,
 		State:         f.srv.state(),
 		Collections:   broken,
-		SourceTimeout: 80 * time.Millisecond,
+		Now:           func() time.Time { return fixedNow },
+		SourceTimeout: time.Minute, // a page that waited for the row would come after it
 		RefreshEvery:  -1,
 		FlushEvery:    time.Hour,
 	})
@@ -349,6 +344,19 @@ func TestBrokenCollectionCannotStallOrEmptyHubs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.Close()
+	home, err := e.PageDocument(t.Context(), core.PageHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := home.Page
+	page.Rows = append(page.Rows, core.Row{
+		Name:      "Broken",
+		Source:    core.RowSource{Kind: core.RowSourceCollection, Params: map[string]string{"collection": "broken"}},
+		Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1},
+	})
+	if _, err := e.SavePage(t.Context(), page); err != nil {
+		t.Fatal(err)
+	}
 	f.srv.setRecommender(e)
 	if err := e.Rebuild(context.Background(), &ownerUser); err != nil {
 		t.Fatal(err)
@@ -357,16 +365,30 @@ func TestBrokenCollectionCannotStallOrEmptyHubs(t *testing.T) {
 	headers := []string{"Accept", "application/json", "X-Plex-Product", "Plex for Android (TV)", "X-Plex-Platform", "Android", "X-Plex-Device", "SHIELD Android TV"}
 	for _, path := range []string{"/hubs", "/hubs/promoted"} {
 		res := f.get(t, path, headers...)
-		rows := hubRows(t, res.Body.Bytes())
-		if len(rows) == 0 {
+		if rows := hubRows(t, res.Body.Bytes()); len(rows) == 0 {
 			t.Fatalf("%s returned empty hubs when collection was broken", path)
 		}
 	}
-	// Wait for the background owner-row attempt to finish (bounded by SourceTimeout=80ms),
-	// then verify repeated /hubs and /hubs/promoted calls are served from cache without
-	// re-invoking HomeRowsFor.
-	time.Sleep(150 * time.Millisecond)
-	callsAfterFirst := broken.calls.Load()
+	if n := broken.ended.Load(); n != 0 {
+		t.Fatalf("the pages came only after %d reads of the broken collection", n)
+	}
+	// The pages asked for the row in the background. Once that has failed, further
+	// pages come from what is there and don't ask again. The channel is taken while
+	// the reads are still held: there is none any more when they are done.
+	idle := e.BackgroundIdle()
+	if idle == nil {
+		t.Fatal("no page asked for the broken collection")
+	}
+	close(broken.release)
+	select {
+	case <-idle:
+	case <-time.After(time.Minute):
+		t.Fatal("the background reads never ended")
+	}
+	if broken.started.Load() == 0 {
+		t.Fatal("no page asked for the broken collection")
+	}
+	callsAfterFirst := broken.started.Load()
 	for i := 0; i < 3; i++ {
 		for _, path := range []string{"/hubs", "/hubs/promoted"} {
 			rows := hubRows(t, f.get(t, path, headers...).Body.Bytes())
@@ -375,8 +397,8 @@ func TestBrokenCollectionCannotStallOrEmptyHubs(t *testing.T) {
 			}
 		}
 	}
-	if got := broken.calls.Load(); got != callsAfterFirst {
-		t.Fatalf("HomeRowsFor called %d times on cached hubs, want %d", got, callsAfterFirst)
+	if got := broken.started.Load(); got != callsAfterFirst {
+		t.Fatalf("the broken collection was read %d times for cached hubs, want %d", got, callsAfterFirst)
 	}
 }
 
@@ -433,21 +455,23 @@ func TestHomeExcludeContinueKeepsDesignerSlots(t *testing.T) {
 		{"/hubs?excludeContinueWatching=1", []string{"home.trending"}},
 		{"/hubs/promoted?excludeContinueWatching=1", []string{"home.trending"}},
 	} {
-		res := f.get(t, test.path, iosHomeHeaders()...)
+		res := f.get(t, test.path, jsonAccept...)
 		if got := hubIDs(t, res.Body.Bytes()); !slices.Equal(got, test.want) {
 			t.Errorf("%s = %v, want %v", test.path, got, test.want)
 		}
 	}
 
-	// These TV apps assemble Home from the dedicated deck and promoted
-	// directory, even when the desired row is in a later slot.
+	// Plex Web, Desktop and mobile receive the moved shelf in Designer order through
+	// promoted Home.
 	const projection = "contentDirectoryID=1&excludeElements=Actor,Collection&excludeFields=file,tagline"
-	products := []string{"Plex for Android (TV)", "Plex for Amazon FireTV"}
+	products := []string{
+		"Plex Web",
+		"Plex Desktop",
+		"Plex for iOS",
+		"Plex for Android (Mobile)",
+	}
 	for _, product := range products {
 		headers := []string{"Accept", "application/json", "X-Plex-Product", product}
-		if got := hubIDs(t, f.get(t, "/hubs/continueWatching?"+projection, headers...).Body.Bytes()); len(got) != 0 {
-			t.Errorf("%s returned a second Continue Watching deck: %v", product, got)
-		}
 		home := projection + "&pinnedContentDirectoryID=1,2&count=20"
 		if got := hubIDs(t, f.get(t, "/hubs/continueWatching?"+home, headers...).Body.Bytes()); len(got) != 0 {
 			t.Errorf("%s returned a standalone Continue Watching deck with explicit pins: %v", product, got)
@@ -467,9 +491,13 @@ func TestHomeExcludeContinueKeepsDesignerSlots(t *testing.T) {
 			row.Metadata[0].RatingKey != fightClub.Key.String() || row.Metadata[0].ViewOffset != resume.ViewOffset.Milliseconds() {
 			t.Fatalf("%s did not return the ordinary shelf with the expected resume card", product)
 		}
-		// lab.15 logged this pins-only Home form. A request without
-		// projection flags still needs the ordinary shelf and an empty deck.
-		for _, query := range []string{"?pinnedContentDirectoryID=1", "", "?contentDirectoryID=1&excludeContinueWatching=1"} {
+		queries := []string{
+			"?pinnedContentDirectoryID=1",
+			"",
+			"?contentDirectoryID=1,2&pinnedContentDirectoryID=1,2&excludeContinueWatching=1",
+			"?contentDirectoryID=1,2&excludeContinueWatching=1",
+		}
+		for _, query := range queries {
 			if got := hubIDs(t, f.get(t, "/hubs/promoted"+query, headers...).Body.Bytes()); len(got) < 2 || got[1] != movedContinueHubID {
 				t.Errorf("%s promoted hubs %q = %v", product, query, got)
 			}
@@ -483,13 +511,80 @@ func TestHomeExcludeContinueKeepsDesignerSlots(t *testing.T) {
 			}
 		}
 
-		if got := hubIDs(t, f.get(t, "/hubs/continueWatching?contentDirectoryID=1", headers...).Body.Bytes()); !slices.Equal(got, []string{"continueWatching"}) {
-			t.Errorf("%s dedicated refresh hubs = %v", product, got)
+		// Plex Web and Desktop send their only pin this way for Home, which
+		// already shows the moved row. In the other apps the same request may
+		// be a library's own page.
+		var want []string
+		if product != "Plex Web" && product != "Plex Desktop" {
+			want = []string{"continueWatching"}
+		}
+		if got := hubIDs(t, f.get(t, "/hubs/continueWatching?contentDirectoryID=1", headers...).Body.Bytes()); !slices.Equal(got, want) {
+			t.Errorf("%s one directory: Continue Watching = %v, want %v", product, got, want)
 		}
 		items := row.Key + "?X-Plex-Container-Start=0&X-Plex-Container-Size=12"
 		before := decodeJSON(t, f.get(t, items, headers...))
 		if before["totalSize"] != float64(1) {
 			t.Errorf("%s item refresh has totalSize %v, want 1", product, before["totalSize"])
+		}
+	}
+
+	// Apple TV keeps it where it always was: the deck at the top of Home, and by itself the
+	// row that it draws with wide pictures.
+	apple := []string{"Accept", "application/json", "X-Plex-Product", "Plex for Apple TV", "X-Plex-Platform", "tvOS"}
+	appleHome := projection + "&pinnedContentDirectoryID=1,2&count=20&excludeContinueWatching=1"
+	row := func(path string) (is model.Hub) {
+		t.Helper()
+		var envelope struct{ MediaContainer model.MediaContainer }
+		if err := json.Unmarshal(f.get(t, path, apple...).Body.Bytes(), &envelope); err != nil {
+			t.Fatal(err)
+		}
+		for _, hub := range envelope.MediaContainer.Hub {
+			if hub.HubIdentifier == movedContinueHubID {
+				t.Errorf("%s has the moved shelf", path)
+			}
+			if hub.HubIdentifier == "home.continue" || hub.HubIdentifier == "continueWatching" {
+				is = hub
+			}
+		}
+		return is
+	}
+	for path, want := range map[string]model.Hub{
+		"/hubs/continueWatching?" + appleHome: {HubIdentifier: "continueWatching", Context: "hub.continueWatching", Style: "hero"},
+		"/hubs/promoted?" + appleHome:         {},
+		"/hubs/promoted":                      {HubIdentifier: "home.continue", Context: "hub.home.continue", Style: "hero"},
+	} {
+		got := row(path)
+		if got.HubIdentifier != want.HubIdentifier || got.Context != want.Context || got.Style != want.Style || want.Style != "" && len(got.Metadata) != 1 {
+			t.Errorf("%s: %q, %q, %q with %d titles", path, got.HubIdentifier, got.Context, got.Style, len(got.Metadata))
+		}
+	}
+
+	tvProducts := []string{"Plex for Android (TV)", "Plex for Amazon FireTV", "Plex for Fire TV"}
+	for _, product := range tvProducts {
+		headers := []string{"Accept", "application/json", "X-Plex-Product", product}
+		for _, query := range []string{
+			"",
+			"?pinnedContentDirectoryID=1",
+			"?" + projection,
+			"?" + projection + "&pinnedContentDirectoryID=1,2&count=20&excludeContinueWatching=1",
+			"?contentDirectoryID=1&excludeContinueWatching=1",
+			"?contentDirectoryID=1,2&excludeContinueWatching=1",
+		} {
+			response := f.get(t, "/hubs/continueWatching"+query, headers...)
+			var envelope struct{ MediaContainer model.MediaContainer }
+			if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
+				t.Fatal(err)
+			}
+			deck := envelope.MediaContainer.Hub
+			if len(deck) != 1 || deck[0].HubIdentifier != "continueWatching" || len(deck[0].Metadata) != 1 ||
+				deck[0].Metadata[0].RatingKey != fightClub.Key.String() ||
+				deck[0].Metadata[0].ViewOffset != resume.ViewOffset.Milliseconds() {
+				t.Errorf("%s native deck %q did not return the expected resume card", product, query)
+			}
+			promoted := hubIDs(t, f.get(t, "/hubs/promoted"+query, headers...).Body.Bytes())
+			if len(promoted) == 0 || slices.Contains(promoted, "home.continue") || slices.Contains(promoted, movedContinueHubID) {
+				t.Errorf("%s promoted hubs %q = %v, want other Home rows without Continue Watching", product, query, promoted)
+			}
 		}
 	}
 	if rec := f.get(t, "/:/scrobble?key="+fightClub.Key.String()+"&identifier=com.plexapp.plugins.library"); rec.Code != http.StatusOK {
@@ -506,7 +601,7 @@ func TestHomeExcludeContinueKeepsDesignerSlots(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.state.set(ownerUser.ID, resume)
-	for _, product := range products {
+	for _, product := range append(products, tvProducts...) {
 		headers := []string{"Accept", "application/json", "X-Plex-Product", product}
 		home := projection + "&pinnedContentDirectoryID=1,2&count=20"
 		if got := hubIDs(t, f.get(t, "/hubs/continueWatching?"+home, headers...).Body.Bytes()); !slices.Equal(got, []string{"continueWatching"}) {

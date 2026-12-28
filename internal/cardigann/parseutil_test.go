@@ -64,6 +64,21 @@ func TestParseLayout(t *testing.T) {
 	if got, err := parseLayout("2024-03-07 14:05 +02:00", "yyyy-MM-dd HH:mm zzz"); err != nil || !got.Equal(time.Date(2024, 3, 7, 12, 5, 0, 0, time.UTC)) {
 		t.Errorf("zoned layout = %v, %v", got, err)
 	}
+	// nekoBT's feed writes the offset without a colon, others with one.
+	for _, value := range []string{
+		"Fri, 25 Dec 2026 20:34:42 +0000",
+		"Fri, 25 Dec 2026 20:34:42 +00:00",
+		"Fri, 25 Dec 2026 22:34:42 +0200",
+		"FRI, 25 DEC 2026 15:34:42 -0500",
+	} {
+		got, err := parseLayout(value, "ddd, dd MMM yyyy HH:mm:ss zzz")
+		if err != nil || !got.Equal(time.Date(2026, 12, 25, 20, 34, 42, 0, time.UTC)) {
+			t.Errorf("parseLayout(%q) = %v, %v", value, got, err)
+		}
+	}
+	if _, err := parseLayout("Fri, 25 Dec 2026 20:34:42", "ddd, dd MMM yyyy HH:mm:ss zzz"); err == nil {
+		t.Error("a zoned layout accepted a date without a zone")
+	}
 }
 
 func TestFuzzyTime(t *testing.T) {

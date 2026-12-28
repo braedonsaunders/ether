@@ -47,7 +47,7 @@ func TestGuideSnapshotEquivalenceAndCost(t *testing.T) {
 					t.Fatal(err)
 				}
 				if mode == "personal" {
-					if err := s.buildPersonal(ctx, c, u); err != nil {
+					if err := s.buildPersonal(ctx, c, u, func() {}); err != nil {
 						t.Fatal(err)
 					}
 				}

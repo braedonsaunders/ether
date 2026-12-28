@@ -59,6 +59,14 @@ func (i *instance) selectViewerStreams(r *http.Request, v *frontend.Viewer, key 
 	if err != nil {
 		return frontend.PlaybackPreferenceSelection{}, false
 	}
+	// The client may send this index back as its own choice, so it has to be the
+	// one that playback would take. Before the first play nobody knows what the
+	// client can show.
+	if sub := selection.Subtitle; sub >= 0 && sub < len(media.Streams) && frontend.IsImageSubtitle(media.Streams[sub].Codec) {
+		if scope, ok := i.listScope(r, v); ok && scope.Caps.Profiles != nil {
+			selection.Subtitle = frontend.TextSubtitleForClient(media, sub, scope.Caps)
+		}
+	}
 	return selection, true
 }
 
@@ -66,9 +74,6 @@ func (i *instance) selectViewerStreams(r *http.Request, v *frontend.Viewer, key 
 func (i *instance) applyViewerStreams(source map[string]any, media frontend.MediaInfo, selection frontend.PlaybackPreferenceSelection) {
 	if selection.Audio >= 0 && selection.Audio < len(media.Streams) && media.Streams[selection.Audio].Type == "audio" {
 		source["DefaultAudioStreamIndex"] = media.Streams[selection.Audio].Index
-	}
-	if i.protocol != "jellyfin" {
-		return
 	}
 	if selection.Subtitle >= 0 && selection.Subtitle < len(media.Streams) && media.Streams[selection.Subtitle].Type == "subtitle" {
 		source["DefaultSubtitleStreamIndex"] = media.Streams[selection.Subtitle].Index

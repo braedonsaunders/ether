@@ -25,6 +25,7 @@ func (a *App) buildPrefetch(ctx context.Context, cfg config.Config) error {
 		Logger:   log.With("component", "prefetch"),
 		Events:   a.eventBus,
 		PostPlay: a.personalize, Prewarmer: prewarmer, Markers: a.markers,
+		Allowed: surfaceViewerPolicy{app: a}.ScheduledAllowedInContext,
 		PostPlayEnabled: func() bool {
 			c := a.cfg.Get().Personalize
 			return c.PostPlay && c.PostPlayPrebuffer

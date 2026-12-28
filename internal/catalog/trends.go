@@ -89,23 +89,24 @@ func (c *Catalog) refreshTrend(ctx context.Context, name string, typ core.MediaT
 		if !c.TMDBConfigured() {
 			return trendSnapshot{}, nil
 		}
-		parent := ctx
-		ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		fetch, cancel := withProviderBudget(ctx, 90*time.Second)
 		defer cancel()
-		items, err := c.fetchList(ctx, name, typ, trendPoolSize)
+		items, err := c.fetchList(fetch, name, typ, trendPoolSize)
 		if errors.Is(err, tmdb.ErrNoKey) {
 			return trendSnapshot{}, nil
 		}
 		if err == nil && len(items) == 0 {
 			err = errors.New("empty trending response")
 		}
+		ctx, release := withoutProviderBudget(ctx)
+		defer release()
 		if err == nil {
-			err = c.upsertSummaries(ctx, items, false)
+			err = c.upsertSummaries(context.WithValue(ctx, chartWriteKey{}, true), items, false)
 		}
 		if err != nil {
 			// Keep the entire last successful chart, not a partial page or an empty outage.
-			if parent.Err() == nil {
-				_, _ = c.db.ExecContext(parent, `INSERT INTO catalog_trends(name,media_type,attempted_at,failed) VALUES(?,?,?,1) ON CONFLICT(name,media_type) DO UPDATE SET attempted_at=excluded.attempted_at,failed=1`, name, string(typ), c.now().Unix())
+			if ctx.Err() == nil {
+				_, _ = c.db.ExecContext(ctx, `INSERT INTO catalog_trends(name,media_type,attempted_at,failed) VALUES(?,?,?,1) ON CONFLICT(name,media_type) DO UPDATE SET attempted_at=excluded.attempted_at,failed=1`, name, string(typ), c.now().Unix())
 				c.writeGen.Add(1)
 			}
 			return old, err
@@ -115,7 +116,13 @@ func (c *Catalog) refreshTrend(ctx context.Context, name string, typ core.MediaT
 			return old, err
 		}
 		at := c.now()
-		_, err = c.db.ExecContext(ctx, `INSERT INTO catalog_trends(name,media_type,items,fetched_at,attempted_at,failed) VALUES(?,?,?,?,?,0) ON CONFLICT(name,media_type) DO UPDATE SET items=excluded.items,fetched_at=excluded.fetched_at,attempted_at=excluded.attempted_at,failed=0`, name, string(typ), string(raw), at.Unix(), at.Unix())
+		// A chart is one row of some hundred kilobytes. SQLite reads the pages of the old one
+		// to give them back: before the writer's turn, not in it.
+		c.loadTrend(ctx, name, typ)
+		err = c.retryCatalogWrite(ctx, func(ctx context.Context) error {
+			_, err := c.db.ExecContext(ctx, `INSERT INTO catalog_trends(name,media_type,items,fetched_at,attempted_at,failed) VALUES(?,?,?,?,?,0) ON CONFLICT(name,media_type) DO UPDATE SET items=excluded.items,fetched_at=excluded.fetched_at,attempted_at=excluded.attempted_at,failed=0`, name, string(typ), string(raw), at.Unix(), at.Unix())
+			return err
+		})
 		if err != nil {
 			return old, err
 		}

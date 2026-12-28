@@ -119,8 +119,29 @@ func TestDirectFailoverFallbackRegressions(t *testing.T) {
 		if _, ok := h.m.Session(ps.ID); !ok {
 			t.Fatal("session stopped after the down-failover cap")
 		}
-		if !slices.Contains(kinds, "error") || slices.Contains(kinds, "stop") {
-			t.Fatalf("events = %v, want error without stop", kinds)
+		if slices.Contains(kinds, "error") || slices.Contains(kinds, "stop") {
+			t.Fatalf("events = %v; the film goes on with its slow copy", kinds)
+		}
+	})
+
+	t.Run("down: slow without another copy, then dead", func(t *testing.T) {
+		h := newHarness(t, rels()[:1], []string{"A"})
+		ps := h.prepare(owner, movieKey, "c1")
+		h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionDirectPlay})
+		s := h.m.lookup(ps.ID)
+		failures := 0
+		h.m.Subscribe(func(ev Event) {
+			if ev.Kind == "error" {
+				failures++
+			}
+		})
+		for want, fo := range []failoverOpts{{reason: "source slower than playback", down: true}, {reason: "source read failed"}} {
+			if _, err := h.m.failoverWith(context.Background(), s, s.current(), 10*time.Second, fo); !errors.Is(err, core.ErrNotAvailable) {
+				t.Fatalf("%s: err = %v, want no other copy", fo.reason, err)
+			}
+			if failures != want {
+				t.Fatalf("%s: %d failures told, want %d", fo.reason, failures, want)
+			}
 		}
 	})
 
@@ -157,7 +178,7 @@ func TestSlotRecoveryCooldownAcrossPlays(t *testing.T) {
 		{"unclassified encoder exit", failoverOpts{reason: "encoder input failed", stopOnFailure: true}, nil, false},
 	} {
 		t.Run(recovery.name, func(t *testing.T) {
-			h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Minute)}, []string{"A"})
+			h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Minute)}, []string{"A"}, withPlaybackDB)
 			slot := core.VersionSelectorPrefix + "eyJrIjoidGllciIsImgiOjEwODB9"
 			h.m.deps.Resolver = slotTestResolver{Resolver: h.resolver, selector: slot, release: "A"}
 			caps := defaultCaps("slot-client")

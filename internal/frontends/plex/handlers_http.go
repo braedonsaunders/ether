@@ -49,9 +49,9 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 		writePlaybackStatus(w, http.StatusBadRequest)
 		return
 	}
-	if !s.decisionArmed(pr, p.key) {
+	if !s.startDecisionArmed(r, pr, p) {
 		// admitStart decided; a stop since then ended this delivery.
-		writePlaybackStatus(w, http.StatusBadRequest)
+		s.refuseLateStart(w, r, pr, &p, "decision_no_longer_armed")
 		return
 	}
 	p.protocol = frontend.ProtocolHTTP
@@ -91,12 +91,13 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.transcodes.claim(p.sessionID, pr.User.ID, pr.ClientID, s.now()) {
+	if err := s.transcodes.claimPlayback(p.sessionID, pr.User.ID, pr.ClientID, s.now()); err != nil {
+		s.reportPlaybackFailure(ctx, pr, &p, nil, err)
 		writePlaybackStatus(w, http.StatusForbidden)
 		return
 	}
 	if err, failed := s.transcodes.takeFailure(p.sessionID, pr.User.ID, p.key, s.now()); failed && !errors.Is(err, frontend.ErrPrepareSlow) && !errors.Is(err, frontend.ErrPreparing) && !errors.Is(err, frontend.ErrJobsBusy) {
-		s.log.Info("start playback failed", "key", p.key, "reason", playbackMessage(err), "err", err, "decision", "remembered")
+		s.log.Info("start playback failed", "key", p.key, "reason", s.logReason(pr, err), "err", err, "decision", "remembered")
 		s.writeStartErr(w, r, pr, err)
 		return
 	}
@@ -107,20 +108,35 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 	if ok && entry.key == p.key && entry.userID == pr.User.ID {
 		ps, ok = s.playback().Session(entry.playID)
 		if ok && ps != nil {
-			if !entry.matchesSource(ps) || olderStreamList(entry.info, ps.Info) {
+			if !entry.matchesSource(ps) {
 				ok = false
+			} else if olderStreamList(entry.info, ps.Info) {
+				ok = false
+				if entry.started && !entry.requested.restartEncoder && entry.offset == p.offset {
+					existing, live := s.plexHLSSession(p.sessionID)
+					if _, progressive := existing.(frontend.HTTPSession); live && progressive {
+						// Keep the stream list and sidecars used by this encoder.
+						// A seek or settings change prepares against the full probe.
+						ps = sessionWithPreparedInfo(ps, entry.info)
+						ok = true
+					}
+				}
 			} else {
 				ps = sessionWithInfo(ps, entry.info)
 			}
 		}
 	}
-	if !ok || ps == nil || !p.sameSettings(entryExpectedStart(entry)) {
+	expected := entryExpectedStart(entry)
+	if entry != nil && entry.key == p.key && entry.userID == pr.User.ID {
+		p.inheritAudioProcessing(expected.audioProcessing)
+	}
+	if !ok || ps == nil || !p.sameSettings(expected) {
 		_, ps, _, err = s.prepare(ctx, startPR, &p)
 		if playbackAdmissionInterrupted(w, r, ctx) {
 			return
 		}
 		if err != nil {
-			s.log.Info("start playback failed", "key", p.key, "reason", playbackMessage(err), "err", err)
+			s.log.Info("start playback failed", "key", p.key, "reason", s.logReason(pr, err), "err", err)
 			s.writeStartErr(w, r, pr, err)
 			return
 		}
@@ -172,7 +188,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 				s.notePlexEncoder(p.sessionID, frontend.StreamHTTP, dec, p.offset)
 				unlockEncoder()
 				unlockOwner()
-				w, finish := frontend.TrackEncodedResponse(w, r, s.playback(), ps.ID)
+				w, finish := frontend.TrackEncodedStream(w, r, s.playback(), ps.ID)
 				defer finish()
 				hs.ServeHTTP(w, r)
 				return
@@ -207,12 +223,13 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dec = liveSessionDecision(hs, dec)
+	s.notePlexStartOffset(ps.ID, startAt-ps.SegmentStart)
 	s.bindTranscodeStarted(entry, dec, p.offset)
 	s.progressiveStops.clear(pr.User.ID, pr.ClientID, pr.SessionID, p.key)
 	s.notePlexEncoder(p.sessionID, frontend.StreamHTTP, dec, p.offset)
 	unlockEncoder()
 	unlockOwner()
-	w, finish := frontend.TrackEncodedResponse(w, r, s.playback(), ps.ID)
+	w, finish := frontend.TrackEncodedStream(w, r, s.playback(), ps.ID)
 	defer finish()
 	stream.ServeHTTP(w, r)
 }

@@ -2,8 +2,9 @@ package safety
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"strings"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -33,6 +34,7 @@ type compiledFilter struct {
 	allowRatings, denyRatings []string
 	maxRating, minRating      string
 	allowLabels, denyLabels   []string
+	leavesOut                 sharefilter.RatingList // denyRatings
 }
 
 type compiledShare struct {
@@ -147,6 +149,7 @@ func compileFilter(spec string) compiledFilter {
 			}
 		}
 	}
+	out.leavesOut = sharefilter.NewRatingList(out.denyRatings)
 	return out
 }
 
@@ -176,7 +179,7 @@ func shareFilterFor(t *core.Title, share compiledShare) compiledFilter {
 	}
 }
 
-func (s *Service) sharePassesCompiled(t *core.Title, f compiledFilter) bool {
+func (s *Service) sharePassesCompiled(ctx context.Context, t *core.Title, f compiledFilter) bool {
 	if t == nil {
 		return true
 	}
@@ -184,7 +187,7 @@ func (s *Service) sharePassesCompiled(t *core.Title, f compiledFilter) bool {
 	if !ratingCompiledPasses(t.ContentRating, enf, f) {
 		return false
 	}
-	return s.labelCompiledPasses(t, f)
+	return s.labelCompiledPasses(ctx, t, f)
 }
 
 func (f compiledFilter) hasRatingRestriction() bool {
@@ -205,21 +208,18 @@ func ratingCompiledPasses(rating, enf string, f compiledFilter) bool {
 			return false
 		}
 	}
-	if len(f.allowRatings) > 0 && !ratingClausePasses(rating, enf, shareClause{values: f.allowRatings}) {
+	if len(f.allowRatings) > 0 && !sharefilter.RatingsIn(rating, enf, f.allowRatings) {
 		return false
 	}
-	if len(f.denyRatings) > 0 && !ratingClausePasses(rating, enf, shareClause{negate: true, values: f.denyRatings}) {
-		return false
-	}
-	return true
+	return len(f.denyRatings) == 0 || !f.leavesOut.LeavesOut(rating, enf)
 }
 
-func (s *Service) labelCompiledPasses(t *core.Title, f compiledFilter) bool {
+func (s *Service) labelCompiledPasses(ctx context.Context, t *core.Title, f compiledFilter) bool {
 	if len(f.allowLabels)+len(f.denyLabels) == 0 {
 		return true
 	}
 	if s.ownerTags != nil {
-		return s.taggedLabelPasses(t, f)
+		return s.taggedLabelPasses(ctx, t, f)
 	}
 	if len(f.denyLabels) > 0 && !labelClausePasses(t, shareClause{negate: true, values: f.denyLabels}) {
 		return false
@@ -241,7 +241,7 @@ func (s *Service) labelCompiledPasses(t *core.Title, f compiledFilter) bool {
 		if (allow && !part.deny) || len(part.labels) == 0 {
 			continue
 		}
-		pred, bind := sharefilter.OwnerCollectionMatchSQL(store.DialectOf(s.db), "CAST(? AS BIGINT)", part.labels)
+		pred, bind := sharefilter.OwnerCollectionProbeSQL(store.DialectOf(s.db), "CAST(? AS BIGINT)", part.labels)
 		if part.deny {
 			pred = "NOT " + pred
 		}
@@ -249,17 +249,24 @@ func (s *Service) labelCompiledPasses(t *core.Title, f compiledFilter) bool {
 		args = append(args, key)
 		args = append(args, bind...)
 	}
-	var matches bool
-	err := s.db.QueryRowContext(context.Background(), "SELECT "+strings.Join(predicates, " AND "), args...).Scan(&matches)
+	matches, err := sharefilter.RetryLabelProbe("SELECT "+strings.Join(predicates, " AND "), func(query string) (bool, error) {
+		var matches bool
+		err := s.db.QueryRowContext(ctx, query, args...).Scan(&matches)
+		return matches, err
+	})
 	return err == nil && matches
 }
 
-func (s *Service) taggedLabelPasses(t *core.Title, f compiledFilter) bool {
+func (s *Service) taggedLabelPredicate(f compiledFilter) (string, []any) {
+	return s.shareLabelPredicate(f, "facts.name", "facts.title_key", "facts.show_key")
+}
+
+func (s *Service) shareLabelPredicate(f compiledFilter, name, titleKey, showKey string) (string, []any) {
 	var predicates []string
 	var args []any
 	keySQL := ""
 	if s.ownerCollectionLabels {
-		keySQL = "COALESCE(NULLIF(facts.show_key,0),facts.title_key)"
+		keySQL = "COALESCE(NULLIF(" + showKey + ",0)," + titleKey + ")"
 	}
 	for _, part := range []struct {
 		labels []string
@@ -268,87 +275,104 @@ func (s *Service) taggedLabelPasses(t *core.Title, f compiledFilter) bool {
 		if len(part.labels) == 0 {
 			continue
 		}
-		pred, bind := sharefilter.CollectionLabelPredicateSQL(store.DialectOf(s.db), "facts.name", keySQL, part.labels, part.deny, "facts.title_key", "facts.show_key")
+		pred, bind := sharefilter.CollectionLabelProbeSQL(store.DialectOf(s.db), name, keySQL, part.labels, part.deny, titleKey, showKey)
 		predicates = append(predicates, pred)
 		args = append(args, bind...)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
+	return strings.Join(predicates, " AND "), args
+}
+
+// CollectionsExcludedByShareLabels proves that a published collection
+// cannot serve a title of typ under this viewer's share labels. This
+// considers all stored members regardless of whether they appear in Browse.
+func (s *Service) CollectionsExcludedByShareLabels(ctx context.Context, viewer *core.User, typ core.MediaType, ids []int64) (map[int64]bool, error) {
+	if len(ids) == 0 || s.ownerTags == nil || (typ != core.TypeMovie && typ != core.TypeShow) {
+		return nil, nil
+	}
+	filter := shareFilterFor(&core.Title{Type: typ}, s.compiledFor(viewer))
+	predicate, args := s.shareLabelPredicate(filter, "t.collection_name", "t.key", "t.show_key")
+	if predicate == "" {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	source := "SELECT value FROM json_each(?)"
+	if store.DialectOf(s.db) == store.Postgres {
+		source = "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))"
+	}
+	args = append([]any{string(typ)}, args...)
+	query := `WITH requested(id) AS (` + source + `)
+		SELECT cs.id FROM requested r CROSS JOIN collections_specs cs
+		WHERE cs.id=r.id AND cs.members_plain=1 AND NOT EXISTS (
+			SELECT 1 FROM collections_members m CROSS JOIN catalog_titles t
+			WHERE m.spec_id=cs.id AND m.shared=1 AND t.key=m.key AND t.type=? AND ` + predicate + `
+			LIMIT 1 OFFSET 0
+		)`
+	if store.DialectOf(s.db) == store.SQLite && len(ids) > 1 && len(filter.allowLabels) > 0 &&
+		len(args) <= sharefilter.SQLiteCollectionMemberVisibilityMaxArgs {
+		// A sparse allow list can reject every member of many collections.
+		// Reuse the full label verdict for titles those collections share.
+		requested := `SELECT cs.id FROM json_each(?) r CROSS JOIN collections_specs cs
+			WHERE cs.id=r.value AND cs.members_plain=1`
+		query, args = sharefilter.SQLiteCollectionMemberVisibilityCTEs(requested, "t.type=? AND "+predicate, []any{string(encoded)}, args)
+		query += ` SELECT spec_id FROM collection_visibility WHERE NOT present`
+	} else {
+		args = append([]any{string(encoded)}, args...)
+	}
+	rows, err := sharefilter.RetryLabelProbe(query, func(query string) (*sql.Rows, error) {
+		return s.db.QueryContext(ctx, query, args...)
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	excluded := make(map[int64]bool)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		excluded[id] = true
+	}
+	return excluded, rows.Err()
+}
+
+// taggedLabelPasses reads one title's label decision on the caller's
+// context when no matching verdict from PrepareTitlePolicy is available.
+func (s *Service) taggedLabelPasses(ctx context.Context, t *core.Title, f compiledFilter) bool {
+	predicate, args := s.taggedLabelPredicate(f)
 	args = append(args, t.CollectionName, int64(t.Key), int64(t.ShowKey))
-	var matches bool
-	err := s.db.QueryRowContext(ctx, "SELECT "+strings.Join(predicates, " AND ")+
-		" FROM (SELECT CAST(? AS TEXT) AS name, CAST(? AS BIGINT) AS title_key, CAST(? AS BIGINT) AS show_key) facts", args...).Scan(&matches)
+	query := "SELECT " + predicate +
+		" FROM (SELECT CAST(? AS TEXT) AS name, CAST(? AS BIGINT) AS title_key, CAST(? AS BIGINT) AS show_key) facts"
+	matches, err := sharefilter.RetryLabelProbe(query, func(query string) (bool, error) {
+		var matches bool
+		err := s.db.QueryRowContext(ctx, query, args...).Scan(&matches)
+		return matches, err
+	})
 	return err == nil && matches
 }
 
 func ratingClausePasses(rating, enf string, c shareClause) bool {
-	if c.lte || c.gte {
-		if len(c.values) == 0 {
-			return true
-		}
-		limit := contentrating.EnforceLevelOf(c.values[0])
-		have := contentrating.EnforceLevelOf(enf)
-		if have == contentrating.Unrated {
-			have = contentrating.EnforceLevelOf(rating)
-		}
-		if limit == contentrating.Unrated || have == contentrating.Unrated {
-			return false
-		}
-		if c.lte {
-			return have <= limit
-		}
-		return have >= limit
+	limit := contentrating.EnforceLevelOf(c.values[0])
+	have := contentrating.EnforceLevelOf(enf)
+	if have == contentrating.Unrated {
+		have = contentrating.EnforceLevelOf(rating)
 	}
-	match := ratingValueMatch(rating, enf, c.values)
-	if c.negate {
-		return !match
+	if limit == contentrating.Unrated || have == contentrating.Unrated {
+		return false
 	}
-	return match
-}
-
-func ratingValueMatch(rating, enf string, values []string) bool {
-	have := strings.TrimSpace(rating)
-	haveLevel := contentrating.EnforceLevelOf(enf)
-	if haveLevel == contentrating.Unrated {
-		haveLevel = contentrating.EnforceLevelOf(have)
+	if c.lte {
+		return have <= limit
 	}
-	nonUSOrUnratedDisplay := have == "" || contentrating.IsNotRated(have) || contentrating.Parse(have).Country != "US"
-	for _, want := range values {
-		w := strings.TrimSpace(want)
-		if isNoneRating(w) {
-			if enf == "" && haveLevel == contentrating.Unrated && (have == "" || contentrating.IsNotRated(have)) {
-				return true
-			}
-			continue
-		}
-		if strings.EqualFold(have, w) {
-			return true
-		}
-		if nonUSOrUnratedDisplay && contentrating.Parse(w).Country == "US" {
-			wantLevel := contentrating.EnforceLevelOf(w)
-			if wantLevel == contentrating.Unrated {
-				continue
-			}
-			if haveLevel == wantLevel {
-				return true
-			}
-			if strings.EqualFold(w, "TV-MA") && haveLevel == contentrating.Adult {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isNoneRating(v string) bool {
-	return strings.EqualFold(v, "None") || strings.EqualFold(v, "NR")
+	return have >= limit
 }
 
 func labelClausePasses(t *core.Title, c shareClause) bool {
 	have := strings.TrimSpace(t.CollectionName)
 	if have == "" {
-		// Unmappable: no TMDB collection name. Do not hide the title.
-		return true
+		return c.negate // it can't be shown to carry the label
 	}
 	match := false
 	for _, want := range c.values {

@@ -35,6 +35,12 @@ type DetailFactsSource interface {
 	PageRatings(context.Context, *core.Viewer, []core.Title) map[core.RatingKey]DetailFacts
 }
 
+// WithReaderLanguage records the language a client asked for, so DetailFacts can write
+// its Header in it.
+func WithReaderLanguage(ctx context.Context, preference string) context.Context {
+	return core.WithReaderLanguage(ctx, preference)
+}
+
 // TitleDetail is read-only, title-scoped enrichment supplied by an installed
 // plugin. It is requested only while rendering an item detail page; callers
 // supply categories and descriptions as structured client data without
@@ -62,7 +68,8 @@ type TitleDetailItem struct {
 
 // TitleDetailSource is optional and is consulted only for single-title detail
 // responses. Implementations must answer immediately from stored cache state
-// without waiting on plugin execution.
+// without waiting on plugin execution. The boolean reports whether any
+// eligible provider has yet to settle its first lookup.
 type TitleDetailSource interface {
-	TitleDetails(context.Context, *core.Viewer, core.Title) []TitleDetail
+	TitleDetails(context.Context, *core.Viewer, core.Title) ([]TitleDetail, bool)
 }

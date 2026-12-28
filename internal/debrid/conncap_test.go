@@ -2,15 +2,20 @@ package debrid
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 func TestConnCapNeverExceedsHostLimit(t *testing.T) {
@@ -70,6 +75,53 @@ func TestConnCapNeverExceedsHostLimit(t *testing.T) {
 	}
 }
 
+// Through a proxy every connection goes to the same address. It is still the host
+// behind it that counts them, so each one has its own limit.
+func TestConnCapCountsTheHostBehindAProxy(t *testing.T) {
+	previous := egress.Current()
+	t.Cleanup(func() { egress.Set(previous) })
+	egress.Set(egress.Policy{Enabled: true, Debrid: true, Proxy: &url.URL{Scheme: "socks5h", Host: "proxy.example:1080"}})
+	limit := newConnCap(1)
+	dialed, stop := make(chan string, 2), make(chan struct{})
+	tr := egress.Transport(egress.CapDebrid)
+	tr.DialContext = limit.wrap(func(_ context.Context, _, addr string) (net.Conn, error) {
+		dialed <- addr
+		<-stop
+		return nil, errors.New("no network in this test")
+	})
+	client := (&safefetch.Guard{RequireProxyDNSOrigin: true}).Client(&http.Client{Transport: tr})
+	var requests sync.WaitGroup
+	for _, target := range []string{"https://one.example/film", "https://two.example/film"} {
+		req, err := http.NewRequestWithContext(safefetch.WithProxyDNSOrigin(t.Context(), target), http.MethodGet, target, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requests.Go(func() {
+			if resp, err := client.Do(req); err == nil {
+				resp.Body.Close()
+				t.Error("a request without a network was answered")
+			}
+		})
+	}
+	for range 2 {
+		select {
+		case addr := <-dialed:
+			if addr != "proxy.example:1080" {
+				t.Errorf("dialed %s, not the proxy", addr)
+			}
+		case <-time.After(time.Minute):
+			t.Error("one host waits for the connections of another one")
+		}
+	}
+	for _, host := range []string{"one.example:443", "two.example:443"} {
+		if n := limit.inUse(host); n != 1 {
+			t.Errorf("%d connections counted for %s", n, host)
+		}
+	}
+	close(stop)
+	requests.Wait()
+}
+
 func TestConnCapDialHonorsContext(t *testing.T) {
 	limit := newConnCap(1)
 	if err := limit.acquire(context.Background(), "h:443"); err != nil {
@@ -84,6 +136,33 @@ func TestConnCapDialHonorsContext(t *testing.T) {
 	if err := limit.acquire(context.Background(), "h:443"); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Idle connections are given back for a slot, not for a dial that has one and
+// only waits for its spacing.
+func TestConnCapKeepsIdleConnectionsWhileSpacing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const addr = "h:443"
+		limit := newConnCap(2)
+		limit.dialGap = 250 * time.Millisecond
+		var swept atomic.Int32
+		limit.closeIdle = func() { swept.Add(1); limit.release(addr) }
+		background := context.WithValue(t.Context(), fetchModeKey{}, fetchReadAhead)
+		for range 2 { // the second waits out the gap
+			if err := limit.acquire(background, addr); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if n := swept.Load(); n != 0 {
+			t.Fatalf("a spaced dial closed idle connections %d times", n)
+		}
+		if err := limit.acquire(background, addr); err != nil {
+			t.Fatal(err)
+		}
+		if n := swept.Load(); n != 1 {
+			t.Fatalf("a dial at the cap asked for idle connections %d times, want 1", n)
+		}
+	})
 }
 
 // A playback read queued behind read-ahead gets the next free host slot,
@@ -208,5 +287,22 @@ func TestConnCapPriorityOrdering(t *testing.T) {
 	defer c.mu.Unlock()
 	if len(c.waiters) != 0 || len(c.open) != 0 {
 		t.Fatalf("admission leaked: waiters=%v open=%v", c.waiters, c.open)
+	}
+}
+
+func TestTorBoxCDNRegion(t *testing.T) {
+	for host, want := range map[string]string{
+		"nexus-001.soce.tb-cdn.io":  "SOCE",
+		"NEXUS-001.wnam.TB-CDN.st.": "WNAM",
+		"nexus.erth.tb-cdn.earth":   "ERTH",
+		"nexus-001.tb-cdn.io":       "unknown",
+		"nexus.tb-cdn.io":           "unknown",
+		"nexus.soce.example.com":    "unknown",
+		"203.0.113.1":               "unknown",
+		"":                          "unknown",
+	} {
+		if got := torBoxCDNRegion(host); got != want {
+			t.Errorf("%s: %s, want %s", host, got, want)
+		}
 	}
 }

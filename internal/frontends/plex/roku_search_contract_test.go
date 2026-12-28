@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/testutil/perfbudget"
 )
 
 func gzipSize(b []byte) int {
@@ -199,19 +200,7 @@ func TestRokuShortPrefixSearchFanoutAndContract(t *testing.T) {
 
 	// Demand and wait for Live TV search index readiness before inserting virtual rows.
 	liveSearch := liveSvc.Frontend().(frontend.LiveTVSearch)
-	for deadline := time.Now().Add(5 * time.Second); ; {
-		hits, e := liveSearch.SearchLiveTV(ctx, &ownerUser, "Film", 5)
-		if e != nil {
-			t.Fatal(e)
-		}
-		if !hits.Partial {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("livetv search index did not become ready")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForLiveSearch(t, liveSearch, &ownerUser, "Film")
 
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -280,19 +269,7 @@ func TestRokuShortPrefixSearchFanoutAndContract(t *testing.T) {
 		defer lsvc.Close()
 		// Wait for index ready on this instance (already built in DB).
 		ls := lsvc.Frontend().(frontend.LiveTVSearch)
-		for deadline := time.Now().Add(2 * time.Second); ; {
-			h, e := ls.SearchLiveTV(ctx, &ownerUser, "zzzznomatch", 1)
-			if e != nil {
-				t.Fatal(e)
-			}
-			if !h.Partial {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("livetv index not ready")
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
+		waitForLiveSearch(t, ls, &ownerUser, "zzzznomatch")
 		f := newFixture(func(d *testServerDeps) {
 			d.Catalog = cat
 			d.State = state.New(db, state.Options{})
@@ -355,7 +332,7 @@ func TestRokuShortPrefixSearchFanoutAndContract(t *testing.T) {
 				for _, s := range stats.Statements() {
 					t.Logf("  x%d %s", s.Count, s.SQL)
 				}
-				t.Errorf("queries=%d exceeded budget 40", stats.Queries())
+				perfbudget.Exceeded(t, "queries=%d exceeded budget 40", stats.Queries())
 			}
 		})
 
@@ -394,10 +371,10 @@ func TestRokuShortPrefixSearchFanoutAndContract(t *testing.T) {
 				for _, s := range stats.Statements() {
 					t.Logf("  x%d %s", s.Count, s.SQL)
 				}
-				t.Errorf("queries=%d exceeded budget 30", stats.Queries())
+				perfbudget.Exceeded(t, "queries=%d exceeded budget 30", stats.Queries())
 			}
 			if stats.Rows() > 2500 {
-				t.Errorf("rows=%d exceeded budget 2500", stats.Rows())
+				perfbudget.Exceeded(t, "rows=%d exceeded budget 2500", stats.Rows())
 			}
 		})
 

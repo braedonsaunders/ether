@@ -5,7 +5,10 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // A TorBox CDN edge can collapse for tens of seconds on a fully cached
@@ -112,46 +115,82 @@ func TestStallReadBudgetContinuationArmsWatchdog(t *testing.T) {
 	t.Fatal("stalled session with a silent client never terminated")
 }
 
+// A server that answers with errors for longer than one window: a film that has begun
+// is still there when it serves again, and ends when it doesn't. A broken file ends it
+// at once.
+func TestDirectOutageOfAFilmThatHasBegun(t *testing.T) {
+	const window = 25 * time.Second
+	for _, tc := range []struct {
+		name    string
+		failure error
+		lives   time.Duration
+	}{{"errors", core.ErrSourceUnavailable, 3 * window}, {"a broken file", core.ErrArticleCorrupt, window}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newBubbleHarness(t, []*fakeRelease{mkv("A", 200000, 100*time.Second)}, []string{"A"}, ownSource)
+				ps := h.prepare(owner, movieKey, "outage")
+				s := h.m.lookup(ps.ID)
+				g := s.current()
+				<-g.indexReady
+				g.src = pausedRetrySource{g.src} // no grace for a stalled read
+				s.mediaBytes.Store(1)
+				g.noteReadFailure(tc.failure)
+				h.m.limitDirectRetryAfter(s, g, 30*time.Second, window)
+				time.Sleep(tc.lives - time.Second)
+				if _, ok := h.m.Session(ps.ID); !ok {
+					t.Fatal("the film ended while its server may still come back")
+				}
+				time.Sleep(2 * time.Second)
+				if _, ok := h.m.Session(ps.ID); ok {
+					t.Fatal("a film without a source goes on")
+				}
+			})
+		})
+	}
+}
+
 // A successful read between the grace windows must retire the watchdog
 // rather than merely postpone the escalation: the second window keeps the
 // epoch captured at arm time, so progress that races the re-arm is never
 // swallowed by a re-armed timer.
 func TestStallSecondWindowCancelledByProgress(t *testing.T) {
-	a := mkv("A", 200000, 100*time.Second)
-	h := newHarness(t, []*fakeRelease{a}, []string{"A"})
-	ps := h.prepare(owner, movieKey, "stall-progress")
-	s := h.m.lookup(ps.ID)
-	g := s.current()
-	<-g.indexReady
-	g.src = retryDirectSource{g.src}
-	h.m.limitDirectRetryAfter(s, g, 30*time.Second, 400*time.Millisecond)
-	// First window: the timer's failover spends the grace and re-waits in
-	// place. Poll for the spend, then simulate the client's next successful
-	// read (the count path: epoch advances, pending clears).
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		s.mu.Lock()
-		used := s.stallContinues
-		s.mu.Unlock()
-		if used > 0 {
-			break
+	synctest.Test(t, func(t *testing.T) {
+		a := mkv("A", 200000, 100*time.Second)
+		h := newBubbleHarness(t, []*fakeRelease{a}, []string{"A"})
+		ps := h.prepare(owner, movieKey, "stall-progress")
+		s := h.m.lookup(ps.ID)
+		g := s.current()
+		<-g.indexReady
+		g.src = retryDirectSource{g.src}
+		h.m.limitDirectRetryAfter(s, g, 30*time.Second, 400*time.Millisecond)
+		// First window: the timer's failover spends the grace and re-waits in
+		// place. Poll for the spend, then simulate the client's next successful
+		// read (the count path: epoch advances, pending clears).
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			s.mu.Lock()
+			used := s.stallContinues
+			s.mu.Unlock()
+			if used > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("first recovery window did not spend the stall grace")
+			}
+			time.Sleep(2 * time.Millisecond)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("first recovery window did not spend the stall grace")
+		g.mu.Lock()
+		g.retryEpoch++
+		g.retryPending = false
+		g.mu.Unlock()
+		time.Sleep(1600 * time.Millisecond) // second window would have fired at ~800ms
+		if _, ok := h.m.Session(ps.ID); !ok {
+			t.Fatal("recovered session was escalated after progress")
 		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	g.mu.Lock()
-	g.retryEpoch++
-	g.retryPending = false
-	g.mu.Unlock()
-	time.Sleep(1600 * time.Millisecond) // second window would have fired at ~800ms
-	if _, ok := h.m.Session(ps.ID); !ok {
-		t.Fatal("recovered session was escalated after progress")
-	}
-	if h.m.RequiresRemux(ps.ID) {
-		t.Fatal("progress-retired watchdog escalated to remux")
-	}
+		if h.m.RequiresRemux(ps.ID) {
+			t.Fatal("progress-retired watchdog escalated to remux")
+		}
+	})
 }
 
 // The grace must not permanently lose a prefetched, openable but

@@ -93,18 +93,20 @@ func (s *Service) rememberCDNEdge(ctx context.Context, p Payload) {
 	}
 	dctx, cancel := context.WithTimeout(ctx, knownEdgeStoreBudget)
 	defer cancel()
-	_, err = s.db.ExecContext(dctx, `INSERT INTO debrid_cdn_edges(provider_id,host,seen_at) VALUES(?,?,?)
+	err = s.writeSoon(dctx, "edge/"+p.Provider+"/"+u.Host, func(ctx context.Context) error {
+		_, err := s.db.ExecContext(ctx, `INSERT INTO debrid_cdn_edges(provider_id,host,seen_at) VALUES(?,?,?)
 ON CONFLICT(provider_id,host) DO UPDATE SET seen_at=excluded.seen_at`, p.Provider, u.Host, now.Unix())
+		if err != nil {
+			return err
+		}
+		// Bound storage as well as in-memory and per-wave work.
+		_, err = s.db.ExecContext(ctx, `DELETE FROM debrid_cdn_edges WHERE provider_id=? AND
+(seen_at < ? OR host NOT IN (SELECT host FROM debrid_cdn_edges WHERE provider_id=? ORDER BY seen_at DESC,host LIMIT ?))`,
+			p.Provider, now.Add(-knownEdgeTTL).Unix(), p.Provider, knownEdgeLimit)
+		return err
+	})
 	if err != nil {
 		s.log.Debug("debrid: remember CDN candidate", "err", err)
-		return
-	}
-	// Bound storage as well as in-memory and per-wave work.
-	_, err = s.db.ExecContext(dctx, `DELETE FROM debrid_cdn_edges WHERE provider_id=? AND
-(seen_at < ? OR host NOT IN (SELECT host FROM debrid_cdn_edges WHERE provider_id=? ORDER BY seen_at DESC,host LIMIT ?))`,
-		p.Provider, now.Add(-knownEdgeTTL).Unix(), p.Provider, knownEdgeLimit)
-	if err != nil {
-		s.log.Debug("debrid: prune CDN candidates", "err", err)
 	}
 }
 

@@ -3,6 +3,7 @@ package frontend
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
@@ -19,6 +20,30 @@ func ReadRowSnapshot(ctx context.Context, experience Experience, req RowRequest)
 		return reader.SnapshotRows(ctx, req)
 	}
 	return experience.Rows(ctx, req)
+}
+
+type rowSnapshotProjectionKey struct{}
+
+type rowSnapshotProjection struct {
+	key     string
+	project func([]Row) []Row
+}
+
+// WithRowSnapshotProjection describes which entries a snapshot consumer will
+// deliver. The cache key identifies that projection within the same surface.
+func WithRowSnapshotProjection(ctx context.Context, key string, project func([]Row) []Row) context.Context {
+	return context.WithValue(ctx, rowSnapshotProjectionKey{}, rowSnapshotProjection{key, project})
+}
+
+// RowSnapshotProjection returns the delivery projection, if one was requested.
+func RowSnapshotProjection(ctx context.Context) (string, func([]Row) []Row) {
+	projection, _ := ctx.Value(rowSnapshotProjectionKey{}).(rowSnapshotProjection)
+	return projection.key, projection.project
+}
+
+// WithoutRowSnapshotProjection keeps a delivery window out of nested reads.
+func WithoutRowSnapshotProjection(ctx context.Context) context.Context {
+	return context.WithValue(ctx, rowSnapshotProjectionKey{}, rowSnapshotProjection{})
 }
 
 // ReadDistinctItemPage reads bounded windows and deduplicates projected items
@@ -82,6 +107,24 @@ type RowView struct {
 	Purpose     RowPurpose
 	Layout      RowLayout
 	Rank        int
+}
+
+// TellsTitle reports whether the row's name can tell of a title that is not on
+// it, such as "Because You Watched ...", or was written by an AI model.
+func (v RowView) TellsTitle() bool {
+	switch v.Kind {
+	case "because-you-watched", "taste-bridge", "finish-the-franchise", "llm":
+		return true
+	}
+	if strings.Contains(v.Key, "llm.") {
+		return true
+	}
+	for part := range strings.SplitSeq(v.Key, ".") {
+		if key, err := ParseRatingKey(part); err == nil && key != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 type RowViewRequest struct {

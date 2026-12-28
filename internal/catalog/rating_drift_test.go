@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -69,5 +70,42 @@ func TestRatingDriftKeepsThresholdsExact(t *testing.T) {
 	sync(23.4, 101, 7.52)
 	if p, v, r := stored(); p != 23.4 || v != 101 || r != 7.52 {
 		t.Fatalf("reconcile did not write exactly: %v %v %v", p, v, r)
+	}
+}
+
+// A step over the bar for new releases is written for those only. Every day thousands
+// of other titles cross it, and nothing asks it about them. The library's own bar and
+// the bounds of its rules count for all.
+func TestOnlyNewReleasesCrossTheirBar(t *testing.T) {
+	db := store.OpenTest(t)
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	c, err := New(db, nil, config.Catalog{MinPopularity: 4}, nil, WithNow(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	titles := []core.Title{
+		{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "New", Released: now.AddDate(0, 0, -44)},
+		{Key: core.MovieKey(2), Type: core.TypeMovie, Title: "Old", Released: now.AddDate(0, 0, -50)},
+		{Key: core.MovieKey(3), Type: core.TypeMovie, Title: "Undated"},
+		{Key: core.MovieKey(4), Type: core.TypeMovie, Title: "Coming", Released: now.AddDate(0, 0, 9)},
+	}
+	if err := c.upsertMany(t.Context(), titles, upsertOpts{browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := c.loadStoredSet(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []bool{true, false, false, true}; !slices.Equal(stored.recent, want) {
+		t.Fatalf("new releases %v, want %v", stored.recent, want)
+	}
+	cuts := c.ratingCuts()
+	for _, recent := range []bool{false, true} {
+		if got := popularityMatters(cuts, 2.4, 2.6, recent, false); got != recent {
+			t.Errorf("over the bar for new releases, recent %t: written = %t", recent, got)
+		}
+		if !popularityMatters(cuts, 3.9, 4.1, recent, false) {
+			t.Errorf("over the library's bar, recent %t: not written", recent)
+		}
 	}
 }

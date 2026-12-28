@@ -187,11 +187,28 @@ type PlaybackDurationSetter interface{ SetPlaybackDuration(time.Duration) }
 // media facts. Sources can use it to size playback read-ahead.
 type PlaybackRateSetter interface{ SetPlaybackRate(bytesPerSecond int64) }
 
+// ReadAheadLeadSetter accepts the reported playhead byte offset and the
+// number of bytes to fill ahead of the reader. A nonpositive lead withdraws
+// it. Playback keeps its reserve until the source both accepts the lead
+// and selects a reader that can cover this playback session's demand.
+type ReadAheadLeadSetter interface {
+	SetReadAheadLead(position, n int64) bool
+	DrivingReadAhead(playID string, position, n int64) bool
+}
+
 // PlaybackPosition exposes the optional RequestedPosition capability.
 type PlaybackPosition interface{ RequestedPosition() time.Duration }
 
 // BufferedSource reports contiguous bytes downloaded ahead of the reader.
 type BufferedSource interface{ BufferedAhead() int64 }
+
+// PlayheadBufferSource reports, for one playback session whose playhead is at
+// byte from, the contiguous bytes from there that are on disk and servable. It
+// answers from its last check and does not wait for the cache. ok is false
+// when the source cannot tell, or not yet.
+type PlayheadBufferSource interface {
+	BufferedFrom(playID string, from int64) (n int64, ok bool)
+}
 
 // SourceDelivery accounts decoded article-fetch completions owned by this source,
 // including demand, near read-ahead and disk play-ahead. Engine cache hits and
@@ -212,6 +229,14 @@ type SourceDelivery struct {
 
 // SourceDeliveryReporter exposes the optional SourceDelivery capability.
 type SourceDeliveryReporter interface{ SourceDelivery() SourceDelivery }
+
+// SilentSource tells how long the source's server has been asked without sending a byte.
+// Zero while nothing is awaited, and while the source itself waits before it asks again.
+type SilentSource interface{ SilentFor() time.Duration }
+
+// RefusingSource tells whether the source's server gave an error as its last answer, a
+// short while ago. The source asks again by itself before a read says so.
+type RefusingSource interface{ Refuses() bool }
 
 // PlaybackPreparer warms a title without reserving playback or changing history.
 type PlaybackPreparer interface {
@@ -251,6 +276,11 @@ type SectionCandidateSource interface {
 // segment cache may hold right now, the budget or the free-space floor's cap
 // when lower. -1 means unbounded and 0 means media bytes are not retained.
 type SegmentCacheLimit interface{ UsageLimit() int64 }
+
+// SegmentCacheRoom estimates room below the cache's eviction point and
+// within the measured free space. The read takes no lock. Zero means full
+// or unknown. Writes still go through the cache's own admission.
+type SegmentCacheRoom interface{ AdmissibleRoom() int64 }
 
 // SegmentPresence exposes the optional Has capability.
 type SegmentPresence interface{ Has(string, int) bool }
@@ -380,6 +410,13 @@ type ViewerInvalidator interface{ Invalidate(userID int64) }
 type SourceDeliveryObserver interface {
 	ObserveSourceDelivery(Release, float64)
 	ObserveSourceStall(Release, float64)
+}
+
+// PlaybackSourceSpeedObserver tracks delivery evidence for a release during
+// a real play, scoped to the selected title so episode rates stay separate.
+type PlaybackSourceSpeedObserver interface {
+	ObserveSlowPlaybackSource(RatingKey, Release)
+	ObserveRecoveredPlaybackSource(RatingKey, Release)
 }
 
 // ConcurrentRangeReaderAt keeps active demuxer range requests independent.

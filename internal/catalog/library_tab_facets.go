@@ -48,7 +48,7 @@ func (c *Catalog) LibraryFacetCollections(ctx context.Context, q core.CatalogFac
 	rawQuery := strings.TrimSpace(q.Query)
 	foldedQuery := foldPersonQueryTerm(rawQuery)
 
-	where, args, err := c.browseWhere(q.Filter)
+	where, args, err := c.browseWhere(ctx, q.Filter)
 	if err != nil {
 		return core.CatalogFacetCollectionsPage{}, err
 	}
@@ -186,6 +186,7 @@ func (c *Catalog) libraryFacetCollectionsSQL(
 	where string,
 	args []any,
 ) ([]core.CatalogFacetCollection, bool, error) {
+	where = forManyTitles(where)
 	d := store.DialectOf(c.db)
 	isPG := d == store.Postgres
 	lowerQuery := strings.ToLower(rawQuery)
@@ -599,7 +600,7 @@ func (c *Catalog) LibraryFacetPeople(ctx context.Context, q core.CatalogFacetPeo
 		return core.CatalogFacetPeoplePage{Items: []core.CatalogFacetPerson{}}, nil
 	}
 
-	where, args, err := c.browseWhere(q.Filter)
+	where, args, err := c.browseWhere(ctx, q.Filter)
 	if err != nil {
 		return core.CatalogFacetPeoplePage{}, err
 	}
@@ -977,6 +978,7 @@ func (c *Catalog) hydrateLibraryFacetPeopleSamples(
 	where string,
 	whereArgs []any,
 ) error {
+	where = forManyTitles(where)
 	if len(items) == 0 {
 		return nil
 	}

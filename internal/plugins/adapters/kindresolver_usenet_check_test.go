@@ -969,6 +969,7 @@ type richUsenetMediaSource struct {
 	repairAttached bool
 	analysisCalls  int
 	duration       time.Duration
+	position, lead int64
 }
 
 func (s *richUsenetMediaSource) ReadAt(p []byte, _ int64) (int, error) { return len(p), nil }
@@ -991,8 +992,20 @@ func (s *richUsenetMediaSource) SetRepairHandler(func(core.RepairEvent) core.Rep
 }
 func (s *richUsenetMediaSource) SetPlaybackDuration(d time.Duration) { s.duration = d }
 func (s *richUsenetMediaSource) BufferedAhead() int64                { return 8 << 20 }
-func (s *richUsenetMediaSource) Origin() string                      { return "usenet" }
-func (s *richUsenetMediaSource) MIME() string                        { return "video/x-matroska" }
+func (s *richUsenetMediaSource) BufferedFrom(playID string, from int64) (int64, bool) {
+	return from + int64(len(playID)), true
+}
+func (s *richUsenetMediaSource) Origin() string { return "usenet" }
+func (s *richUsenetMediaSource) MIME() string   { return "video/x-matroska" }
+
+func (s *richUsenetMediaSource) DrivingReadAhead(playID string, position, n int64) bool {
+	return playID == "viewer-play" && s.lead > 0 && s.position == position && s.lead == n
+}
+
+func (s *richUsenetMediaSource) SetReadAheadLead(position, n int64) bool {
+	s.position, s.lead = position, n
+	return true
+}
 
 type archiveUsenetMediaSource struct {
 	*richUsenetMediaSource
@@ -1037,7 +1050,20 @@ func TestWrapUsenetPlaybackSourcePreservesOptionalInterfaces(t *testing.T) {
 	if got := wrapped.(core.MIMESource).MIME(); got != "video/x-matroska" {
 		t.Fatalf("MIME = %q, want video/x-matroska", got)
 	}
+	if n, ok := wrapped.(core.PlayheadBufferSource).BufferedFrom("play", 10); n != 14 || !ok {
+		t.Fatalf("buffer of a playhead forwarded as %d, %v", n, ok)
+	}
+	if !wrapped.(core.ReadAheadLeadSetter).SetReadAheadLead(20, 2) || inner.position != 20 || inner.lead != 2 {
+		t.Fatalf("read-ahead lead not forwarded: position %d, lead %d", inner.position, inner.lead)
+	}
 
+	if !wrapped.(core.ReadAheadLeadSetter).DrivingReadAhead("viewer-play", 20, 2) {
+		t.Fatal("read-ahead reader not forwarded")
+	}
+	inner.lead = 0
+	if wrapped.(core.ReadAheadLeadSetter).DrivingReadAhead("viewer-play", 20, 2) {
+		t.Fatal("reported an absent reader")
+	}
 	// Archive volumes must also preserve SourceDeliveryReporter on child volumes.
 	child := &richUsenetMediaSource{id: "vol-1", delivery: core.SourceDelivery{Bytes: 1 << 20, Parallel: 2}}
 	archWrapped := kr.wrapUsenetPlaybackSource(&archiveUsenetMediaSource{
@@ -1051,12 +1077,21 @@ func TestWrapUsenetPlaybackSourcePreservesOptionalInterfaces(t *testing.T) {
 	if vrep, ok := vols[0].(core.SourceDeliveryReporter); !ok || vrep.SourceDelivery().Parallel != 2 {
 		t.Fatalf("archive volume lost SourceDeliveryReporter: ok=%v", ok)
 	}
+	if !archWrapped.(core.ReadAheadLeadSetter).SetReadAheadLead(40, 4) || inner.position != 40 || inner.lead != 4 {
+		t.Fatalf("archive source did not forward the read-ahead lead: position %d, lead %d", inner.position, inner.lead)
+	}
 
 	// Plain MediaSource without SourceDeliveryReporter must not falsely claim it.
 	plain := &failingReadMediaSource{id: "plain"}
 	plainWrapped := kr.wrapUsenetPlaybackSource(plain, "rel-plain", "hash-plain", "cid-plain")
 	if _, ok := plainWrapped.(core.SourceDeliveryReporter); ok {
 		t.Fatal("wrapUsenetPlaybackSource falsely advertised core.SourceDeliveryReporter")
+	}
+	if _, ok := plainWrapped.(core.PlayheadBufferSource).BufferedFrom("play", 10); ok {
+		t.Fatal("a source that cannot tell its buffer answered")
+	}
+	if plainWrapped.(core.ReadAheadLeadSetter).SetReadAheadLead(10, 1) {
+		t.Fatal("a source without a read-ahead lead reported taking one")
 	}
 }
 

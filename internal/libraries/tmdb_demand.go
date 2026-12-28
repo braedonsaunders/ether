@@ -77,12 +77,15 @@ func (s *Service) RestoreBuiltin(ctx context.Context, mt core.MediaType) (core.L
 		return core.Library{}, err
 	}
 	defer tx.Rollback()
-	lib, err := scanLibrary(tx.QueryRowContext(ctx, `UPDATE libraries SET deleted=0, updated_at=? WHERE id=? AND deleted=1 RETURNING `+libraryCols,
+	lib, err := s.scanLibrary(tx.QueryRowContext(ctx, `UPDATE libraries SET deleted=0, updated_at=? WHERE id=? AND deleted=1 RETURNING `+libraryCols,
 		s.now().Unix(), int64(id)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return core.Library{}, core.ErrNotFound
 	}
 	if err != nil {
+		return core.Library{}, err
+	}
+	if err := s.rulesChanged(ctx, tx, lib.ID); err != nil {
 		return core.Library{}, err
 	}
 	if err := tx.Commit(); err != nil {

@@ -1,12 +1,14 @@
 package personalize
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -561,20 +563,31 @@ func auc(scores []float64, positive []bool) float64 {
 
 // ---- data and persistence ---------------------------------------------------------
 
+// labelledItem is a labelled title of the serve log or of a Home, before its play is known.
+type labelledItem struct {
+	rankExample
+	at, serve   int64
+	observation int
+	label       int
+	play        int64
+	readable    bool // its features are of a kind this version knows
+}
+
+// newestFirst puts the most recent ones first.
+func newestFirst(a, b labelledItem) int {
+	return cmp.Or(cmp.Compare(b.at, a.at), cmp.Compare(b.serve, a.serve), cmp.Compare(a.user, b.user), cmp.Compare(a.observation, b.observation),
+		cmp.Compare(a.rowPos, b.rowPos), cmp.Compare(a.itemPos, b.itemPos))
+}
+
 // loadExamples reads the most recent labelled serve items, oldest first.
 func loadExamples(ctx context.Context, db *sql.DB, limit int) ([]rankExample, int, error) {
-	rows, err := db.QueryContext(ctx, `SELECT s.first_at, i.user_id, s.surface, i.kind, i.row_pos, i.item_pos, i.baseline, i.fv, i.features,
-		i.label, COALESCE(p.completed, 0), COALESCE(p.abandoned, 0), COALESCE(p.max_fraction, 0), p.id IS NOT NULL
-		FROM personalize_serve_items i JOIN personalize_serves s ON s.id = i.serve_id
-		LEFT JOIN personalize_plays p ON p.id = i.play_id AND i.label = 1
-		WHERE i.label IN (0, 1)
-		ORDER BY s.first_at DESC, i.serve_id DESC, i.row_pos, i.item_pos LIMIT ?`, limit)
-	if err != nil {
-		return nil, 0, err
+	var items []labelledItem
+	// newest keeps the limit most recent ones.
+	newest := func() {
+		slices.SortFunc(items, newestFirst)
+		clear(items[min(len(items), limit):])
+		items = items[:min(len(items), limit)]
 	}
-	defer rows.Close()
-	var out []rankExample
-	total := 0
 	strs := map[string]string{}
 	intern := func(v string) string {
 		if s, ok := strs[v]; ok {
@@ -583,38 +596,73 @@ func loadExamples(ctx context.Context, db *sql.DB, limit int) ([]rankExample, in
 		strs[v] = v
 		return v
 	}
+	add := func(x labelledItem, fv int, features []byte) {
+		x.kind, x.surface = intern(x.kind), intern(x.surface)
+		x.readable = decodeSnapshot(fv, features, &x.raw)
+		if items = append(items, x); len(items) >= limit+limit/4+128 {
+			newest()
+		}
+	}
+	rows, err := db.QueryContext(ctx, `SELECT s.first_at, i.serve_id, i.user_id, s.surface, i.kind, i.row_pos, i.item_pos, i.baseline, i.fv, i.features, i.label, i.play_id
+		FROM personalize_serve_items i JOIN personalize_serves s ON s.id=i.serve_id
+		WHERE i.label IN (0, 1)
+		ORDER BY s.first_at DESC, i.serve_id DESC, i.row_pos, i.item_pos LIMIT ?`, limit)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
 	for rows.Next() {
-		var x rankExample
-		var at int64
-		var fv, label, completed, abandoned int
-		var maxFrac float64
-		var hasPlay bool
+		var x labelledItem
+		var fv int
 		var blob []byte
-		if err := rows.Scan(&at, &x.user, &x.surface, &x.kind, &x.rowPos, &x.itemPos, &x.baseline, &fv, &blob,
-			&label, &completed, &abandoned, &maxFrac, &hasPlay); err != nil {
+		if err := rows.Scan(&x.at, &x.serve, &x.user, &x.surface, &x.kind, &x.rowPos, &x.itemPos, &x.baseline, &fv, &blob, &x.label, &x.play); err != nil {
 			return nil, 0, err
 		}
-		total++
-		if !decodeSnapshot(fv, blob, &x.raw) {
-			continue
-		}
-		x.kind, x.surface = intern(x.kind), intern(x.surface)
-		x.at = fromMS(at)
-		if label == labelPlayed {
-			x.y = 0.6
-			if hasPlay {
-				x.y = playRecord{completed: completed != 0, abandoned: abandoned != 0, maxFraction: maxFrac}.reward()
-			}
-		}
-		out = append(out, x)
+		add(x, fv, blob)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
 	}
-	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
-		out[i], out[j] = out[j], out[i]
+	rows.Close()
+	err = eachRankSample(ctx, db, time.Time{}, func(r *rankSample) error {
+		if r.label != labelNegative && r.label != labelPlayed {
+			return nil
+		}
+		add(labelledItem{rankExample: rankExample{user: r.viewer, surface: r.surface, kind: r.kind, rowPos: r.row, itemPos: r.item.Position, baseline: float64(r.item.Baseline)},
+			at: r.at, serve: r.serve(), observation: r.observation, label: r.label, play: r.play}, r.item.Version, r.item.Features)
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
 	}
-	return out, total, nil
+	newest()
+	var ids []int64
+	for i := range items {
+		if items[i].label == labelPlayed {
+			ids = append(ids, items[i].play)
+		}
+	}
+	plays, err := rankPlays(ctx, db, ids)
+	if err != nil {
+		return nil, 0, err
+	}
+	var out []rankExample
+	for i := range slices.Backward(items) {
+		item := &items[i]
+		if !item.readable {
+			continue
+		}
+		x := item.rankExample
+		x.at = fromMS(item.at)
+		if item.label == labelPlayed {
+			x.y = 0.6
+			if play, ok := plays[item.play]; ok {
+				x.y = play.reward()
+			}
+		}
+		out = append(out, x)
+	}
+	return out, len(items), nil
 }
 
 type rankOutcomes struct {
@@ -624,8 +672,42 @@ type rankOutcomes struct {
 
 func readRankOutcomes(ctx context.Context, db *sql.DB) (rankOutcomes, error) {
 	var o rankOutcomes
-	err := db.QueryRowContext(ctx, `SELECT revision, labels FROM personalize_ranker_outcomes WHERE id = 1`).Scan(&o.revision, &o.labels)
-	return o, err
+	if err := db.QueryRowContext(ctx, `SELECT revision,labels FROM personalize_ranker_outcomes WHERE id=1`).Scan(&o.revision, &o.labels); err != nil {
+		return o, err
+	}
+	var ids []int64
+	if err := eachRankSample(ctx, db, time.Time{}, func(r *rankSample) error {
+		if r.label == labelNegative || r.label == labelPlayed {
+			o.labels++
+			o.revision++
+		}
+		if r.label == labelPlayed {
+			ids = append(ids, r.play)
+		}
+		return nil
+	}); err != nil {
+		return rankOutcomes{}, err
+	}
+	plays, err := rankPlays(ctx, db, slices.Clone(ids))
+	if err != nil {
+		return rankOutcomes{}, err
+	}
+	// How a play went changes what can be learned from it.
+	for _, id := range ids {
+		if p, ok := plays[id]; ok {
+			o.revision++
+			if p.completed {
+				o.revision += 2
+			}
+			if p.abandoned {
+				o.revision += 4
+			}
+			if p.maxFraction >= 0.5 {
+				o.revision += 8
+			}
+		}
+	}
+	return o, nil
 }
 
 func saveRankModel(ctx context.Context, db *sql.DB, m *rankModel) error {
@@ -672,6 +754,9 @@ func (e *Engine) trainRanker(ctx context.Context, manual bool) error {
 	rs := e.rk
 	if rs == nil {
 		return nil
+	}
+	if manual {
+		ctx = askedFor(ctx)
 	}
 	rs.trainMu.Lock()
 	defer rs.trainMu.Unlock()

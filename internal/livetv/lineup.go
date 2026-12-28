@@ -8,6 +8,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // The console lineup is 157k channels on a large IPTV source, so the page no
@@ -49,9 +52,10 @@ type ChannelSummary struct {
 
 	rawHiddenApps []string
 	numberKey     numberKey
-	sweepKey      string
+	inputsKey     string
 	styleID       string
 	reelID        string
+	personal      bool
 }
 
 type ChannelCounts struct {
@@ -106,7 +110,7 @@ func (s *Service) ChannelSummaries(ctx context.Context) ([]ChannelSummary, error
 	out := make([]ChannelSummary, 0, len(all))
 	for _, c := range all {
 		if c.MergedInto == "" {
-			c.Health = s.sweepState(Channel{ID: c.ID, Kind: c.Kind, sweepKey: c.sweepKey})
+			c.Health = s.channelHealth(Channel{ID: c.ID, Kind: c.Kind, inputsKey: c.inputsKey})
 			out = append(out, c)
 		}
 	}
@@ -159,6 +163,7 @@ func (s *Service) channelSummaries(ctx context.Context) ([]ChannelSummary, error
 			StreamURL     string          `json:"streamUrl"`
 			StreamSources []StreamSource  `json:"streamSources"`
 			Archive       *ChannelArchive `json:"archive"`
+			Personal      *struct{}       `json:"personal"`
 		}
 		if err = json.Unmarshal(b, &stream); err != nil {
 			rows.Close()
@@ -168,8 +173,9 @@ func (s *Service) channelSummaries(ctx context.Context) ([]ChannelSummary, error
 			c.styleID = stream.Look.LookID
 			c.reelID = stream.Look.ReelID
 		}
-		c.ArchiveDays = (Channel{Archive: stream.Archive}).ArchiveDays()
-		c.sweepKey = sweepSignature(Channel{StreamURL: stream.StreamURL, StreamSources: stream.StreamSources})
+		c.personal = stream.Personal != nil
+		c.ArchiveDays = (Channel{ID: c.ID, StreamSources: stream.StreamSources, Archive: stream.Archive}).ArchiveDays()
+		c.inputsKey = inputsSignature(Channel{StreamURL: stream.StreamURL, StreamSources: stream.StreamSources})
 		c.numberKey = parseNumberKey(c.Number)
 		out = append(out, c)
 	}
@@ -256,25 +262,6 @@ func (s *Service) channelSummaries(ctx context.Context) ([]ChannelSummary, error
 	return out, nil
 }
 
-func (s *Service) guideCoverageStats(ctx context.Context) (map[guideKey]guideStat, error) {
-	now := s.o.Now()
-	var rev int64
-	if err := s.o.DB.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&rev); err != nil {
-		return nil, err
-	}
-	s.coverageMu.Lock()
-	defer s.coverageMu.Unlock()
-	if s.coverageStats != nil && s.coverageRev == rev && now.Sub(s.coverageAt) < 30*time.Second {
-		return s.coverageStats, nil
-	}
-	stats, err := s.guideStats(ctx, now, now.Add(coverageWindow))
-	if err != nil {
-		return nil, err
-	}
-	s.coverageStats, s.coverageAt, s.coverageRev = stats, now, rev
-	return stats, nil
-}
-
 func summaryGuideSource(c ChannelSummary) string {
 	if c.GuideSourceID != "" {
 		return c.GuideSourceID
@@ -282,18 +269,20 @@ func summaryGuideSource(c ChannelSummary) string {
 	return c.SourceID
 }
 
-func summaryCovered(c ChannelSummary, stats map[guideKey]guideStat) bool {
+// summaryCovered reports a channel whose guide has something to come. One that
+// isn't in ends has not been looked at, and only a mapping is known.
+func summaryCovered(c ChannelSummary, ends map[guideKey]int64, now time.Time) bool {
 	if c.Kind == "virtual" {
 		return true
 	}
 	if c.GuideID == "" {
 		return false
 	}
-	st, ok := stats[guideKey{summaryGuideSource(c), c.GuideID}]
-	return ok && st.window > 0
+	end, looked := ends[guideKey{summaryGuideSource(c), c.GuideID}]
+	return !looked || end > now.UnixMilli()
 }
 
-func channelCounts(all []ChannelSummary, stats map[guideKey]guideStat) ChannelCounts {
+func channelCounts(all []ChannelSummary, ends map[guideKey]int64, now time.Time) ChannelCounts {
 	var n ChannelCounts
 	for _, c := range all {
 		if c.MergedInto != "" {
@@ -313,7 +302,7 @@ func channelCounts(all []ChannelSummary, stats map[guideKey]guideStat) ChannelCo
 			n.Virtual++
 		case "iptv":
 			n.IPTV++
-			if c.Enabled && !summaryCovered(c, stats) {
+			if c.Enabled && !summaryCovered(c, ends, now) {
 				n.Missing++
 			}
 		}
@@ -321,7 +310,7 @@ func channelCounts(all []ChannelSummary, stats map[guideKey]guideStat) ChannelCo
 	return n
 }
 
-func channelMatches(c ChannelSummary, q ChannelPageQuery, stats map[guideKey]guideStat, groupIdx *ownerGroupIndex) bool {
+func channelMatches(c ChannelSummary, q ChannelPageQuery, ends map[guideKey]int64, now time.Time, groupIdx *ownerGroupIndex) bool {
 	if c.MergedInto != "" {
 		return false
 	}
@@ -367,7 +356,7 @@ func channelMatches(c ChannelSummary, q ChannelPageQuery, stats map[guideKey]gui
 			return false
 		}
 	case "missing":
-		if !c.Enabled || c.Kind != "iptv" || summaryCovered(c, stats) {
+		if !c.Enabled || c.Kind != "iptv" || summaryCovered(c, ends, now) {
 			return false
 		}
 	case "off":
@@ -422,10 +411,11 @@ func (s *Service) ChannelPage(ctx context.Context, q ChannelPageQuery) (ChannelP
 		return ChannelPage{}, err
 	}
 	_, groupIdx := s.getOwnerGroupCacheState()
-	stats, err := s.guideCoverageStats(ctx)
+	ends, err := s.knownGuideEnds(ctx)
 	if err != nil {
 		return ChannelPage{}, err
 	}
+	now := s.o.Now()
 	if q.Limit <= 0 {
 		q.Limit = channelPageDefault
 	}
@@ -450,7 +440,7 @@ func (s *Service) ChannelPage(ctx context.Context, q ChannelPageQuery) (ChannelP
 	s.lineupMu.Unlock()
 	order := make([]int, 0, len(candidates))
 	for _, i := range candidates {
-		if channelMatches(all[i], q, stats, groupIdx) {
+		if channelMatches(all[i], q, ends, now, groupIdx) {
 			order = append(order, i)
 		}
 	}
@@ -459,7 +449,7 @@ func (s *Service) ChannelPage(ctx context.Context, q ChannelPageQuery) (ChannelP
 	page := ChannelPage{
 		Channels:   []Channel{},
 		Total:      len(order),
-		Counts:     channelCounts(all, stats),
+		Counts:     channelCounts(all, ends, now),
 		Groups:     channelGroups(all, order),
 		Coverage:   map[string]bool{},
 		NextNumber: nextChannelNumber(all),
@@ -468,7 +458,7 @@ func (s *Service) ChannelPage(ctx context.Context, q ChannelPageQuery) (ChannelP
 	for _, at := range order[start:end] {
 		c := all[at]
 		ids = append(ids, c.ID)
-		page.Coverage[c.ID] = c.Kind == "virtual" || summaryCovered(c, stats)
+		page.Coverage[c.ID] = c.Kind == "virtual" || summaryCovered(c, ends, now)
 	}
 	full, err := s.channelsByIDs(ctx, ids)
 	if err != nil {
@@ -483,7 +473,7 @@ func (s *Service) ChannelPage(ctx context.Context, q ChannelPageQuery) (ChannelP
 			v = channelFromSummary(c)
 		}
 		v.HiddenApps = groupIdx.effectiveHiddenApps(v)
-		v.Health = s.sweepState(v)
+		v.Health = s.channelHealth(v)
 		page.Channels = append(page.Channels, v)
 	}
 	return page, nil
@@ -492,6 +482,10 @@ func (s *Service) ChannelPage(ctx context.Context, q ChannelPageQuery) (ChannelP
 // channelsByIDs reads the full records for a page, in chunks that SQLite's
 // bind-variable limit allows.
 func (s *Service) channelsByIDs(ctx context.Context, ids []string) (map[string]Channel, error) {
+	return s.channelsWithGuides(ctx, ids, s.readChannelsByIDs)
+}
+
+func (s *Service) channelsWithGuides(ctx context.Context, ids []string, read func(context.Context, []string, map[string]Channel) (map[string]Channel, error)) (map[string]Channel, error) {
 	out := make(map[string]Channel, len(ids))
 	pending := make([]string, 0, len(ids))
 	s.virtualGuide.mu.RLock()
@@ -503,19 +497,53 @@ func (s *Service) channelsByIDs(ctx context.Context, ids []string) (map[string]C
 		}
 	}
 	s.virtualGuide.mu.RUnlock()
-	return s.readChannelsByIDs(ctx, pending, out)
+	if len(pending) == 0 {
+		return out, nil
+	}
+	return read(ctx, pending, out)
 }
 
 func (s *Service) readChannelsByIDs(ctx context.Context, ids []string, out map[string]Channel) (map[string]Channel, error) {
-	for start := 0; start < len(ids); start += channelPageChunk {
-		end := min(start+channelPageChunk, len(ids))
-		marks := make([]string, 0, end-start)
-		args := make([]any, 0, end-start)
-		for _, id := range ids[start:end] {
-			marks = append(marks, "?")
-			args = append(args, id)
+	dialect := store.DialectOf(s.o.DB)
+	for batch := range slices.Chunk(ids, channelPageChunk) {
+		var query string
+		var args []any
+		if dialect == store.Postgres {
+			payload, err := json.Marshal(batch)
+			if err != nil {
+				return nil, err
+			}
+			// Keep the requested IDs on the outside of primary-key lookups.
+			// PostgreSQL can scan the lineup for an equivalent IN predicate.
+			query = `SELECT c.id, c.data
+				FROM (SELECT DISTINCT value AS id FROM json_array_elements_text(CAST(? AS json))) wanted
+				CROSS JOIN LATERAL (
+					SELECT id, data FROM livetv_channels WHERE id=wanted.id LIMIT 1
+				) c`
+			args = []any{string(payload)}
+		} else {
+			vela := core.LiveApp(ctx) == "vela"
+			mark := "?"
+			if vela {
+				mark = "(?)"
+			}
+			marks := make([]string, 0, len(batch))
+			args = make([]any, 0, len(batch))
+			for _, id := range batch {
+				marks = append(marks, mark)
+				args = append(args, id)
+			}
+			if vela {
+				// Vela bootstrap can scan the lineup with a large IN list on SQLite.
+				// Drive the join from the page keys and look up each primary key.
+				query = `WITH wanted(id) AS (VALUES ` + strings.Join(marks, ",") + `)
+					SELECT c.id, c.data FROM (SELECT DISTINCT id FROM wanted) AS w
+					CROSS JOIN livetv_channels AS c ON c.id = w.id`
+			} else {
+				query = `SELECT id, data FROM livetv_channels WHERE id IN (` + strings.Join(marks, ",") + `)`
+			}
 		}
-		rows, err := s.o.DB.QueryContext(ctx, `SELECT id, data FROM livetv_channels WHERE id IN (`+strings.Join(marks, ",")+`)`, args...)
+		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.o.DB), query, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -527,7 +555,7 @@ func (s *Service) readChannelsByIDs(ctx context.Context, ids []string, out map[s
 				return nil, err
 			}
 			var c Channel
-			if err = json.Unmarshal(b, &c); err != nil {
+			if c, err = s.records.unpack(id, b); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -558,7 +586,7 @@ func (s *Service) virtualChannels(ctx context.Context) ([]Channel, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	full, err := s.channelsByIDs(ctx, ids)
+	full, err := s.channelsWithGuides(ctx, ids, s.ownChannels)
 	if err != nil {
 		return nil, err
 	}

@@ -96,12 +96,15 @@ type CollectionSpec struct {
 	LookaheadDays  int    `json:"lookaheadDays,omitempty"` // 1..366 when upcoming is enabled
 	TemplateID     string `json:"templateId,omitempty"`
 	// Server-maintained.
-	UpdatedAt     *time.Time `json:"updatedAt,omitempty"`
-	LastBuiltAt   *time.Time `json:"lastBuiltAt,omitempty"`
-	ItemCount     int        `json:"itemCount"`
-	Updates       string     `json:"updates,omitempty"` // "viewer" or "live" for generated collections
-	RowPluginID   string     `json:"rowPluginId,omitempty"`
-	RowPluginName string     `json:"rowPluginName,omitempty"`
+	UpdatedAt   *time.Time `json:"updatedAt,omitempty"`
+	LastBuiltAt *time.Time `json:"lastBuiltAt,omitempty"`
+	ItemCount   int        `json:"itemCount"`
+	// Fill is how far a list is that has never been built, while it is being filled or
+	// after it could not be.
+	Fill          *CollectionFill `json:"fill,omitempty"`
+	Updates       string          `json:"updates,omitempty"` // "viewer" or "live" for generated collections
+	RowPluginID   string          `json:"rowPluginId,omitempty"`
+	RowPluginName string          `json:"rowPluginName,omitempty"`
 
 	// Additive fields beyond the contract (read-only for clients).
 	BuiltIn   bool     `json:"builtIn,omitempty"`   // supplied by Ether and protected from deletion
@@ -121,6 +124,15 @@ type CollectionSpec struct {
 	// was imported from so manifest sync can keep names, order and removal
 	// status up to date without overwriting owner customizations.
 	AddonSync *CollectionAddonSync `json:"addonSync,omitempty"`
+}
+
+// CollectionFill is the state of a list that has never been built.
+type CollectionFill struct {
+	Running bool       `json:"running,omitempty"`
+	Stored  int        `json:"stored"`
+	Total   int        `json:"total"`
+	Reason  string     `json:"reason,omitempty"` // of the last failure
+	NextAt  *time.Time `json:"nextAt,omitempty"`
 }
 
 // CollectionAddonSync records the add-on catalogue a collection tracks.

@@ -2,12 +2,15 @@
 package frontend
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -179,6 +182,14 @@ type LibraryScopeReader interface {
 	LibraryMembers(ctx context.Context, libraryID core.LibraryID, keys []core.RatingKey) (map[core.RatingKey]bool, bool, error)
 }
 
+// OwnedChildrenReader returns the children (seasons for a show, episodes for a
+// season or recursive show) owned by a local-folder or Arr library when the
+// request carries an owned scope or the viewer only reaches the show through
+// owned libraries. When handled is false, callers use the normal catalogue path.
+type OwnedChildrenReader interface {
+	OwnedChildren(ctx context.Context, viewer *core.Viewer, parent *core.Title, recursive bool) ([]core.Title, bool, error)
+}
+
 // DirectLiveTarget identifies an ephemeral direct-URL live stream tuned through
 // the session broker without registering a Live TV channel.
 type DirectLiveTarget struct {
@@ -209,11 +220,12 @@ type FacetBucket struct {
 
 // FacetCollection is one facet-backed collection entry with its newest item.
 type FacetCollection struct {
-	ID              string      `json:"id"`
-	Name            string      `json:"name"`
-	ItemCount       int         `json:"itemCount"`
-	NewestItem      *core.Title `json:"-"`
-	CountLowerBound bool        `json:"countLowerBound,omitempty"`
+	NetworkArtwork  core.NetworkCardArtwork `json:"-"`
+	ID              string                  `json:"id"`
+	Name            string                  `json:"name"`
+	ItemCount       int                     `json:"itemCount"`
+	NewestItem      *core.Title             `json:"-"`
+	CountLowerBound bool                    `json:"countLowerBound,omitempty"`
 }
 
 // FacetCollectionPage is one page of facet-backed collections.
@@ -275,6 +287,29 @@ type CollectionPager interface {
 	ListPage(ctx context.Context, user *User, typ MediaType, offset, limit int) ([]Collection, int, error)
 }
 
+// AdjustedCollectionPager applies visibility and count adjustments while paging
+// collections so the offset and total reflect the adjusted results.
+type AdjustedCollectionPager interface {
+	ListPageAdjusted(ctx context.Context, user *User, typ MediaType, offset, limit int, adjust func([]Collection) []Collection) ([]Collection, int, error)
+}
+
+// ShelfAuthorizationRevisionSource supplies the shared policy revision needed
+// to authorize shelf continuations independently of the shelf's content.
+type ShelfAuthorizationRevisionSource interface {
+	ShelfAuthorizationRevision(context.Context) (int64, error)
+}
+
+type pluginLibraryOpenKey struct{}
+
+// WithPluginLibraryOpen marks a client visit to a specific library page.
+func WithPluginLibraryOpen(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pluginLibraryOpenKey{}, true)
+}
+
+func IsPluginLibraryOpen(ctx context.Context) bool {
+	return ctx.Value(pluginLibraryOpenKey{}) == true
+}
+
 // PluginLibraryRowsReader is an optional Experience capability returning a
 // plugin library's rows tab (Recommendations page "library:<id>/<tab>";
 // tab "" is the library's first rows tab), arranged by that page.
@@ -282,11 +317,21 @@ type PluginLibraryRowsReader interface {
 	PluginLibraryRows(ctx context.Context, viewer *core.Viewer, device core.Device, viewID, tab string) (PluginShelfRows, error)
 }
 
+// PluginLibraryRetainedRowsReader serves a bounded catalogue prefix while a
+// protocol starts the ordinary library rows build separately.
+type PluginLibraryRetainedRowsReader interface {
+	PluginLibraryRetainedRows(ctx context.Context, viewer *core.Viewer, device core.Device, viewID, tab string) (PluginShelfRows, error)
+}
+
 // PluginShelfRows carries scan completeness even if layout omitted an
 // incomplete or empty row.
 type PluginShelfRows struct {
 	Rows          []Row
 	ScanTruncated bool
+	// Pending means deferred catalogue work can change these rows.
+	Pending bool
+	// Retained means the current policy admitted saved candidates while pending.
+	Retained bool
 }
 
 // RowEntryKind identifies a neutral entry independently of wire formats.
@@ -327,6 +372,7 @@ type RowLiveChannel struct {
 type RowProgramme struct {
 	ID, Title, EpisodeTitle string
 	Rating                  string
+	Summary                 string // guide synopsis
 	Start, End              time.Time
 	Season, Episode         int
 	Item                    core.RatingKey
@@ -459,6 +505,15 @@ type ItemRequest struct {
 	Key    core.RatingKey
 	// IncludeClientYouTube opts into YouTube trailers that can play on the device.
 	IncludeClientYouTube bool
+	// IntroOnly requests the authorized feature without detail enrichment.
+	IntroOnly bool
+	// ExtrasOnly requests the authorized title and its extras without playback or artwork enrichment.
+	ExtrasOnly bool
+	// MarkersOnly requests the authorized title and its playback markers.
+	MarkersOnly bool
+	// VersionsOnly refreshes the authorized title's version menu after a
+	// release search completes during an open detail request.
+	VersionsOnly bool
 }
 
 // DateFilter is the date predicate accepted by the shared catalogue boundary.
@@ -552,6 +607,8 @@ func MatchesPluginMBType(requested, projected string) bool {
 }
 
 type ItemQuery struct {
+	// SeekOnly requires an indexed boundary for a deep ordinal page.
+	SeekOnly bool `json:"-"`
 	// SplitAudioChapters exposes declared time ranges as playable child items.
 	SplitAudioChapters bool
 	// IndexedOnly refuses catalogue-wide fallback walks.
@@ -568,9 +625,15 @@ type ItemQuery struct {
 	// secondary sorts. The experience chooses it for supported filters.
 	PersonalRankSort bool
 	Offset, Limit    int
-	Sort             core.SortOrder
-	Desc             bool
-	Types            []core.MediaType
+	// CountOnly asks a root catalogue reader to skip ranking and hydration.
+	CountOnly bool
+	Sort      core.SortOrder
+	// SeriesTitleSort uses the parent series title when sorting episodes by title.
+	SeriesTitleSort bool
+	// EpisodeTitleTieBreak applies SortName after SeriesSortName.
+	EpisodeTitleTieBreak bool
+	Desc                 bool
+	Types                []core.MediaType
 	// MediaBrowserTypes restricts video item types to plugin levels that declare video.
 	MediaBrowserTypes bool
 	// UnservedTypes names the client's requested item kinds (Jellyfin/Emby
@@ -598,11 +661,16 @@ type ItemQuery struct {
 	Recursive           bool
 	Season              *int // Optional presented season number.
 	RegularEpisodesOnly bool // Exclude episodes in the presented Specials season.
+	// NoPlaceholders leaves out the episodes that are only announced or wait for a copy.
+	NoPlaceholders      bool
 	CollectionKey       core.RatingKey
+	CollectionSortTerms []core.BrowseSortTerm
 	Filter              core.Filter
-	Watched             *bool
-	Resumable           bool
-	Favorite            *bool
+	// PluginTitleFilter applies MediaBrowser title fields independently of plugin facet declarations.
+	PluginTitleFilter *core.Filter
+	Watched           *bool
+	Resumable         bool
+	Favorite          *bool
 	// ProviderIDs holds external provider identifiers to match (OR semantics:
 	// an item matches if it carries any listed provider id). When
 	// FilterByProviderIDs is true, only matching items are returned; an empty
@@ -626,6 +694,12 @@ type ItemQuery struct {
 	// ChildScanLimit bounds work for a stored plugin subtree probe. If the
 	// subtree cannot be read within this window, the probe returns no items.
 	ChildScanLimit int
+	// CandidateScanLimit bounds the rows read by the fallback for a flat
+	// catalogue page when policy cannot be applied by the indexed path.
+	CandidateScanLimit int
+	// PluginViewerHistoryOnly drives a recent shelf from this viewer's
+	// recorded activity, including undated progress and ancestor rollups.
+	PluginViewerHistoryOnly bool
 	// PluginScanLimit bounds the candidate window when viewer policy requires
 	// filtering a plugin library outside SQL.
 	PluginScanLimit int
@@ -651,11 +725,14 @@ type SearchPage struct {
 	// Rank lists the bounded matches in order, before the page is hydrated.
 	// Page.Total counts this window. TotalExact is true when the source also
 	// establishes the count for the entire query.
-	Rank         []SearchRank
-	Descriptive  *DescriptiveSearchStatus
-	Page         core.Page
-	TotalExact   bool
-	Continuation Continuation
+	Rank []SearchRank
+	// ExactTitlePrefix supplies the length of the leading exact-title group
+	// when the source returns only the selected page and its total.
+	ExactTitlePrefix *int `json:"-"`
+	Descriptive      *DescriptiveSearchStatus
+	Page             core.Page
+	TotalExact       bool
+	Continuation     Continuation
 	// Pending reports that a slower source (a plugin's remote catalogue) was
 	// still answering: the page holds what Ether already had, and the same
 	// search shortly returns more. Only searches run with
@@ -708,6 +785,8 @@ type Version struct {
 	Display VersionDisplay `json:"-"`
 	// Edition is the release's named cut when the catalogue recorded one.
 	Edition string
+	// MenuEdition identifies a cut shown in a multi-edition picker.
+	MenuEdition string `json:"-"`
 	// AddedAt follows date added. Movies and episodes use their own release
 	// or air date. Series and seasons use the latest aired episode, then
 	// the premiere. It is not a catalogue insertion, observation, or refresh.
@@ -729,13 +808,15 @@ type Version struct {
 
 // VersionDisplay describes a named source before or after it is probed.
 type VersionDisplay struct {
-	FileLabel   string
-	Label       string
-	ReleaseName string
-	Height      int
-	AudioCodec  string
-	HDR         bool
-	Size        int64
+	ReleaseInfo  core.ReleaseInfo
+	Availability core.VersionAvailability
+	FileLabel    string
+	Label        string
+	ReleaseName  string
+	Height       int
+	AudioCodec   string
+	HDR          bool
+	Size         int64
 }
 
 type Marker struct {
@@ -823,9 +904,10 @@ type KindRefKeys interface {
 }
 
 // CinemaIntros returns playable trailers of other visible, unwatched movies
-// to play before feature. An empty slice means cinema intros are off or none match.
+// to play before a feature the frontend has already authorized. An empty
+// slice means cinema intros are off or none match.
 type CinemaIntros interface {
-	Trailers(context.Context, *core.Viewer, core.Device, core.RatingKey, int) ([]Extra, error)
+	Trailers(context.Context, *core.Viewer, core.Device, core.Title, int) ([]Extra, error)
 }
 
 // Pre-roll placements relative to Cinema Trailers.
@@ -840,14 +922,38 @@ type PrerollRequest = core.PrerollRequest
 type PrerollClip = core.PrerollClip
 type PrerollPlay = core.PrerollPlay
 
-// PrerollMediaInfo is the converted clip's media info (H.264 High, AAC stereo,
-// faststart MP4).
+// PrerollMediaInfo is the converted clip's media info: the stream
+// description stored with the converted file, else what conversion
+// guarantees with the measured size, duration, bitrate and picture size
+// stored at publication. prerolls.convertArgs encodes every clip with
+// libx264 -profile:v high -level:v 4.1 from yuv420p (8-bit 4:2:0), native
+// AAC (LC) -ac 2 -ar 48000, and -movflags +faststart into MP4. The frame
+// rate and the stream bitrates follow the source, so they are left out.
 func PrerollMediaInfo(clip PrerollClip) MediaInfo {
+	if clip.Info != nil && clip.Info.Video() != nil {
+		info := *clip.Info
+		info.Streams = slices.Clone(clip.Info.Streams)
+		info.Estimated = false
+		info.Container = cmp.Or(info.Container, "mp4")
+		if info.Duration <= 0 {
+			info.Duration = clip.Duration
+		}
+		if info.Size <= 0 {
+			info.Size = clip.Size
+		}
+		if info.BitrateKbps <= 0 {
+			info.BitrateKbps = clip.BitrateKbps
+		}
+		return info
+	}
+	faststart := true
 	return MediaInfo{
 		Container: "mp4", Duration: clip.Duration, Size: clip.Size, BitrateKbps: clip.BitrateKbps,
+		OptimizedForStreaming: &faststart,
 		Streams: []StreamInfo{
-			{Index: 0, Type: "video", Codec: "h264", Profile: "high", Width: clip.Width, Height: clip.Height, PixelFormat: "yuv420p", Default: true},
-			{Index: 1, Type: "audio", Codec: "aac", Profile: "lc", Channels: 2, SampleRate: 48000, Default: true},
+			{Index: 0, Type: "video", Codec: "h264", Profile: "high", Level: 41, BitDepth: 8, PixelFormat: "yuv420p",
+				Width: clip.Width, Height: clip.Height, Default: true},
+			{Index: 1, Type: "audio", Codec: "aac", Profile: "lc", Channels: 2, ChannelLayout: "stereo", SampleRate: 48000, Default: true},
 		},
 	}
 }
@@ -877,6 +983,9 @@ type SubtitleOffer struct {
 	Downloads                                        int
 	Rating                                           float64
 	HearingImpaired, Forced, HashMatch, AITranslated bool
+	// MachineTranslated is OpenSubtitles' machine_translated flag, kept
+	// apart from AITranslated as Jellyfin reports both.
+	MachineTranslated bool
 }
 
 // SubtitleCatalog searches and downloads sidecars. Download fetches only an
@@ -938,6 +1047,8 @@ type SubtitleSearchOffer struct {
 	HearingImpaired bool
 	Forced          bool
 	PerfectMatch    bool // matched the playing file's hash or release
+	// MachineTranslated marks an AI or machine translation.
+	MachineTranslated bool
 }
 
 // SubtitleSidecarSearch is optionally implemented by Host.Subtitles: on-demand
@@ -996,7 +1107,10 @@ type ItemDetail struct {
 	// example embedded audiobook chapters or part-derived chapters).
 	Chapters []core.Chapter
 	Markers  []Marker
-	Extras   []Extra
+	// MarkerMedia is the source whose timeline Markers was read for. An
+	// estimate means that no source is known yet.
+	MarkerMedia core.MediaInfo
+	Extras      []Extra
 }
 
 // ResolvedEventSubject is viewer-authorized current data for an event entity.
@@ -1033,6 +1147,14 @@ type CollectionQuery struct {
 	IndexedOnly bool
 	// ExistsOnly stops after the first visible collection; Total is then 0 or 1.
 	ExistsOnly bool
+	// All lists every visible collection in one pass, ignoring Limit:
+	// collection specs are read together and visibility is evaluated once
+	// for the whole set, so the statements do not grow with the number of
+	// collections. For listings a client reads in full (a Stremio manifest).
+	All bool
+	// NamesOnly requests collection identities and names without artwork or
+	// display counts. A positive ChildCount may represent member presence.
+	NamesOnly bool
 	// NoTotal skips computing an exact total when the caller pages by cursor
 	// or limit+1 (e.g. Vela's continuation token).
 	NoTotal bool
@@ -1330,6 +1452,17 @@ type Experience interface {
 	RemoveFromContinue(context.Context, *core.Viewer, core.RatingKey) error
 }
 
+// ContinueCard is what a client saw on the card it asks to remove.
+type ContinueCard = core.ContinueCard
+
+// ContinueDismisser is an optional interface implemented by Experience hosts
+// that check a Continue Watching or Next Up card before removing it. It
+// reports false, and removes nothing, when the viewer has watched the title or
+// another episode of its show since the card was drawn.
+type ContinueDismisser interface {
+	DismissContinue(context.Context, *core.Viewer, core.RatingKey, ContinueCard) (bool, error)
+}
+
 // ReadingProgressWriter is an optional interface implemented by Experience
 // hosts that persist book reading progress alongside video/audio watch state.
 type ReadingProgressWriter interface {
@@ -1344,6 +1477,8 @@ type TitleBatchReader interface {
 }
 
 type PlayIntent struct {
+	// StartOver is an explicit request to replace the prior resume position.
+	StartOver bool `json:",omitempty"`
 	// OriginalPlayback declares an installed demux/decoder runtime independently
 	// of native media element capabilities. Originals are pinned for byte reads.
 	OriginalPlayback *OriginalPlaybackCapabilities
@@ -1353,7 +1488,7 @@ type PlayIntent struct {
 	// ReadChapters resolves deferred container chapters for an explicit detail request.
 	ReadChapters bool
 	// ReadTracks allows DetailWarmer to use inferred caps when a client
-	// explicitly requests media sources on a detail page.
+	// reads a detail page with its media sources.
 	ReadTracks bool `json:",omitempty"`
 	// ExactVersion treats PlanRequest.Version as a scoped opaque handle and
 	// refuses any substitute release, including during later source failover.
@@ -1379,6 +1514,11 @@ type PlayIntent struct {
 	// position the source cannot honour is no choice: viewer rules pick.
 	AudioOrdinal    *int
 	SubtitleOrdinal *int
+	// AudioLanguage is the language a client picked from an unprobed
+	// version's list, where no track position exists yet. The opened source
+	// plays its best track in that language; without one, the normal
+	// preferences apply. An explicit track (AudioSet, AudioOrdinal) wins.
+	AudioLanguage   string `json:",omitempty"`
 	Position        time.Duration
 	ClientSessionID string
 	PlaybackID      string
@@ -1458,7 +1598,39 @@ const (
 
 // StreamRequest describes output, not an upstream URL or credential. The
 // broker owns the input, decision and stream grant.
+// VelaABRHint describes the delivery budget of a native playback request.
+type VelaABRHint struct {
+	SustainableBitrateKbps int    `json:"sustainableBitrateKbps"`
+	EstimateSource         string `json:"estimateSource"`
+	NetworkClass           string `json:"networkClass"`
+	Viewport               struct {
+		Width  int `json:"width"`
+		Height int `json:"height"`
+	} `json:"viewport"`
+}
+
+// VelaOpeningVariant is the admitted start and its reason code.
+type VelaOpeningVariant struct {
+	Rung   HLSRung
+	Reason string
+}
+
+type VelaOpeningDecision = core.VelaOpeningDecision
+
+type VelaDirectOpeningAdmitter interface {
+	VelaDirectOpeningFits(context.Context, SessionAccess, string, *VelaABRHint) (bool, VelaOpeningDecision)
+}
+
 type StreamRequest struct {
+	// FinishHLSHandover receives a callback that releases the outgoing seek
+	// generation after the replacement plan has been published.
+	FinishHLSHandover *func() `json:"-"`
+
+	VelaABR           *VelaABRHint        `json:",omitempty"`
+	VelaOpening       *VelaOpeningVariant `json:"-"`
+	VelaOpeningReason func(string) string `json:"-"`
+	VelaFileOpening   VelaOpeningDecision `json:"-"`
+
 	// StartedDecision receives the actual output on successful conversion.
 	// Playback DTOs use it when the stream differs from the advisory plan.
 	StartedDecision *Decision
@@ -1468,6 +1640,9 @@ type StreamRequest struct {
 	// AdaptiveMaxBitrate is the client-requested peak in bits per second.
 	// Vela clamps estimates below the lowest policy-eligible rendition.
 	AdaptiveMaxBitrate int
+	// KeepAdaptiveRendition carries the active rendition across a seek or
+	// track change while leaving later switches to the player.
+	KeepAdaptiveRendition bool
 
 	// ExpectedOriginalRevision is set by a stable media URL resolving to a
 	// direct-file grant. Empty requires the first representation.
@@ -1483,15 +1658,23 @@ type StreamRequest struct {
 	// ReencodeVideo replaces a copied video stream with an encoded one: the
 	// client could not play the copy (a transcode rung of a replan ladder).
 	ReencodeVideo bool
+	// CopyRecovery carries the delivery evidence for a same-source HLS restart.
+	CopyRecovery *HLSCopyDelivery
 	// StartupRetry replaces a path after the player failed to start it.
 	StartupRetry bool
 	// RestoreVideoCopy selects the copied HLS output kept beside a temporary
 	// Vela opening. The broker rechecks normal codec and policy constraints.
 	RestoreVideoCopy bool
+	// FixedQualityRung selects a published Vela rendition for this HLS presentation.
+	FixedQualityRung string `json:",omitempty"`
 	// MaxHeight is a viewer's quality pick for a segmented stream: the video
 	// is encoded no taller than it. A pick of 0 lifts an earlier cap. Nil
 	// leaves the session's quality as it is.
 	MaxHeight *int
+	// StreamMaxWidth and StreamMaxHeight tighten a MediaBrowser stream's ceilings.
+	// StreamSizeHint limits encoding only unless the session selected an Infuse preset.
+	StreamMaxWidth, StreamMaxHeight int
+	StreamSizeHint                  bool
 	// LazyStart leaves the encoder idle until a rendition is requested.
 	LazyStart bool
 	// NoEncoderWait returns a retryable capacity error instead of queuing
@@ -1543,6 +1726,9 @@ type PlanRequest struct {
 	Multiview  *MultiviewTarget
 	Caps       core.ClientCaps
 	Intent     PlayIntent
+	// VelaClientOpening leaves the initial title rendition to the client
+	// route budget. Every rendition reads the same source bytes.
+	VelaClientOpening bool
 }
 type AutoSelectionReason = core.AutoSelectionReason
 
@@ -1558,6 +1744,8 @@ const (
 )
 
 type PlayPlan struct {
+	// PrerollSource is the source staged by an intro-only preparation.
+	PrerollSource string `json:"-"`
 	// DeliveryUnchanged is set by a version command that only changed the
 	// selection. Keep the active media URL, transport and timeline.
 	DeliveryUnchanged          bool
@@ -1585,6 +1773,8 @@ type PlayPlan struct {
 	// output decision (mpegts, fmp4, or mkv). Empty means unknown or ineligible;
 	// it is not the source container or an encoder-capacity reservation.
 	HLSContainer string
+	// HLSEncodesVideo describes the HLS path when it differs from Decision.
+	HLSEncodesVideo bool
 	// HTTP reports whether this resolved source can be delivered as a
 	// progressive HTTP transcode stream under the declared client profile.
 	HTTP bool
@@ -1704,13 +1894,20 @@ type SessionCapabilities struct {
 func ValidClientThroughput(bps float64) bool { return core.ValidClientThroughput(bps) }
 
 type Timeline struct {
-	DecoderError bool `json:"decoderError,omitempty"`
+	// SuppressWatch keeps session activity and stop handling for a report the
+	// frontend has rejected as watch progress.
+	SuppressWatch bool               `json:"suppressWatch,omitempty"`
+	AudioShaping  *AudioShapingState `json:"audioShaping,omitempty"`
+	DecoderError  bool               `json:"decoderError,omitempty"`
 	// StartupStalled is set by the Plex start guard after delivery with no
 	// playhead movement. A provisional "playing" report can precede it.
 	StartupStalled bool `json:"startupStalled,omitempty"`
 	SourceError    bool `json:"sourceError,omitempty"`
 	// Started marks an explicit player start, including item-only reports.
 	Started bool `json:"started,omitempty"`
+	// UserAction marks an explicit viewer control command (play, pause, seek, or stop)
+	// as opposed to a periodic progress/timeline heartbeat.
+	UserAction bool `json:"userAction,omitempty"`
 	// ThroughputBps is optional client download telemetry in bits/s.
 	ThroughputBps float64 `json:"throughputBps,omitempty"`
 	// Observed track indices are presence-aware client telemetry, not proof of
@@ -1768,7 +1965,13 @@ const (
 	EventCauseFavorite
 	EventCauseWatchlist
 	EventCauseNotInterested
+	EventCauseItemUpdated
 )
+
+// DetailMediaObserver notifies a viewer that the media facts of an open item changed.
+type DetailMediaObserver interface {
+	NotifyDetailMedia(RatingKey, MediaType, string, int64)
+}
 
 type Event struct {
 	Type     string
@@ -1779,6 +1982,9 @@ type Event struct {
 	ActorViewerID int64
 	Item          core.RatingKey
 	SessionID     string
+	// PlaybackID identifies the underlying Vela playback or tune. It is
+	// independent of the public SessionID and carries no media authorization.
+	PlaybackID string `json:",omitempty"`
 	// SubjectKind and SubjectID identify non-title user data such as a
 	// favorite person, collection or channel. Item remains the title key.
 	SubjectKind     string
@@ -1857,10 +2063,21 @@ type SessionAccess struct {
 	Device   core.Device
 	Protocol Protocol
 	Owner    bool
+	// Item scopes playback control when a client can reuse its session ID.
+	Item RatingKey
+	// DecisionStop identifies the binding matched by an explicit client
+	// stop. Generic session retirement leaves it unset.
+	DecisionStop *StoppedDecisionSource
 	// VisibleOnly restricts Sessions() to actively playing or explicitly
 	// paused sessions (for activity/device lists), hiding freshly opened
 	// Starting sessions before their first media byte.
 	VisibleOnly bool
+}
+
+// StoppedDecisionSource identifies a prepared source when the client stops it.
+type StoppedDecisionSource struct {
+	PlaybackID string
+	SourceID   string
 }
 
 // ScopedMedia serves a stream only to the authenticated device that owns it.
@@ -1873,18 +2090,25 @@ type ScopedMedia interface {
 type EventScope struct {
 	Viewer *core.Viewer
 	Owner  bool
+	// VelaPlaybackOnly selects Vela lifecycle events for Now Playing.
+	VelaPlaybackOnly bool
 	// CommandsOnly keeps unrelated events out of a playback control socket.
 	CommandsOnly bool
-	// EchoDeviceID opts a Silo event listener into device-level echo
-	// suppression. It does not subscribe the device to playback commands.
+	// EchoDeviceID suppresses user-data echoes from this device for this viewer.
+	// It does not subscribe the device to playback commands.
 	EchoDeviceID string
-	// Protocol suppresses this surface's own user-data invalidations.
+	// Protocol identifies the surface for echo suppression and command delivery.
 	Protocol Protocol
 	// SessionID selects the authenticated client session for targeted commands.
 	SessionID string
 	// Device binds a socket before a playback session exists and remains valid
 	// when this authenticated device's current session changes.
 	Device core.Device
+}
+
+// VelaMasterLadder describes the variants published by the adaptive Vela master.
+type VelaMasterLadder interface {
+	VelaMasterRungs(id string, hs HLSSession, query url.Values) []HLSRung
 }
 
 // Sessions owns playback across protocols. Open revalidates the broker-owned
@@ -1947,6 +2171,14 @@ type SoftSubtitleServer interface {
 // It rechecks current policy without composing Home again.
 type RowReceiptIssuer interface {
 	IssueRowReceipts(context.Context, RowRequest, []Row) ([]Row, error)
+}
+
+// DeliveredRowReceiptIssuer records a server-observed exposure and issues the
+// private receipts the surface uses for later play attribution. Rows returned
+// with a recording error still have valid play receipts. ErrNotAvailable with
+// no rows lets the caller use the regular receipt and impression flow.
+type DeliveredRowReceiptIssuer interface {
+	IssueDeliveredRowReceipts(context.Context, RowRequest, []Row) ([]Row, error)
 }
 
 // NamedFacetLookup probes one exact facet name without listing facet values.
@@ -2082,6 +2314,13 @@ type SourceTrickplay interface {
 	SourceTrickplay(context.Context, *PlaySession, bool, *time.Duration) bool
 }
 
+// SourceStoredTrickplay opens the complete preview index already stored for a
+// part's authorized local source. Without a file or an error, the part has none
+// and keeps Ether's own index until playback ends.
+type SourceStoredTrickplay interface {
+	SourceStoredTrickplay(*PlaySession) (*os.File, error)
+}
+
 // ItemTrickplayBIF serves the provider’s coarse index for the authorized playing
 // item, at the single width used to generate that index.
 type ItemTrickplayBIF interface {
@@ -2102,4 +2341,15 @@ type MusicParentGroup struct {
 // children or policies the indexed reader cannot apply.
 type MusicParentReader interface {
 	MusicParentItems(context.Context, *Viewer, Device, string, []MusicParentGroup, ItemQuery) (Page, bool, error)
+}
+
+// StoredSpokenChildrenReader loads viewer-visible tracks for a batch of audiobooks.
+type StoredSpokenChildrenReader interface {
+	StoredSpokenChildren(context.Context, *Viewer, []RatingKey) (map[RatingKey]StoredSpokenBook, error)
+}
+
+// StoredSpokenBook contains the stored album identity and its viewer-visible tracks.
+type StoredSpokenBook struct {
+	Title  Title
+	Tracks []Title
 }

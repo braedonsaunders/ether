@@ -1,10 +1,12 @@
 package favorites
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +20,7 @@ import (
 // role from one index range: Liked Songs never reads a movie, and nothing
 // reads the library.
 func init() {
+	store.Register("favorites", 5, `CREATE INDEX favorites_untyped_title ON favorites_items(subject_id) WHERE kind='title' AND role='';`)
 	store.Register("favorites", 2, `
 ALTER TABLE favorites_items ADD COLUMN role TEXT NOT NULL DEFAULT '';
 CREATE INDEX favorites_role ON favorites_items(viewer_id,kind,role,sort_order,added_at DESC,subject_id);
@@ -117,8 +120,7 @@ func (s *Service) repairRoles(ctx context.Context, ids []string) error {
 	return nil
 }
 
-// BackfillRoles assigns roles to title favorites written before roles were
-// recorded. It runs during startup, after stored media kinds are available.
+// BackfillRoles assigns roles to title favorites written before roles were recorded.
 func (s *Service) BackfillRoles(ctx context.Context) error {
 	if s.o.TitleRole == nil {
 		return nil
@@ -126,8 +128,9 @@ func (s *Service) BackfillRoles(ctx context.Context) error {
 	const batch = 200
 	after := ""
 	for {
-		rows, err := s.o.DB.QueryContext(ctx, `SELECT DISTINCT subject_id FROM favorites_items
-			WHERE kind='title' AND role='' AND subject_id>? ORDER BY subject_id LIMIT ?`, after, batch)
+		query := `SELECT DISTINCT subject_id FROM favorites_items
+			WHERE kind='title' AND role='' AND subject_id>?`
+		rows, err := s.o.DB.QueryContext(ctx, query+" ORDER BY subject_id LIMIT ?", after, batch)
 		if err != nil {
 			return err
 		}
@@ -208,6 +211,10 @@ func (s *Service) Page(ctx context.Context, viewer *core.User, q PageQuery) (Pag
 		return Page{}, err
 	}
 	var out Page
+	waiting := s.waiting(viewer.ID)
+	if len(waiting) > 0 {
+		return s.pageWithWaiting(ctx, active, q, at, has, waiting)
+	}
 	if err := s.o.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM favorites_items WHERE viewer_id=? AND kind=? AND role=?`, viewer.ID, string(q.Kind), q.Role).Scan(&out.Total); err != nil {
 		return Page{}, err
 	}
@@ -270,6 +277,73 @@ func (s *Service) Page(ctx context.Context, viewer *core.User, q PageQuery) (Pag
 	}
 	if has {
 		out.Next = at.String()
+	}
+	return out, nil
+}
+
+// pageWithWaiting is Page while some of the viewer's changes are not stored yet: it reads the
+// whole role and puts those where they will be.
+func (s *Service) pageWithWaiting(ctx context.Context, viewer *core.User, q PageQuery, at cursor, has bool, waiting map[string]core.ListChange) (Page, error) {
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT subject_id,added_at,sort_order,role FROM favorites_items WHERE viewer_id=? AND kind=?`, viewer.ID, string(q.Kind))
+	if err != nil {
+		return Page{}, err
+	}
+	defer rows.Close()
+	var all []cursor
+	stored, first := map[string]bool{}, int64(1) // the first favorite has the place 0
+	for rows.Next() {
+		var c cursor
+		var role string
+		if err := rows.Scan(&c.id, &c.added, &c.order, &role); err != nil {
+			return Page{}, err
+		}
+		if len(stored) == 0 {
+			first = c.order
+		}
+		stored[c.id], first = true, min(first, c.order)
+		if change, waits := waiting[waitingName(Subject{q.Kind, c.id})]; role == q.Role && (!waits || change.On) {
+			all = append(all, c)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return Page{}, err
+	}
+	var added []core.ListChange
+	for name, change := range waiting {
+		if subject, ok := subjectOf(name); ok && subject.Kind == q.Kind && change.On && !stored[subject.ID] {
+			change.Subject = subject.ID
+			added = append(added, change)
+		}
+	}
+	slices.SortFunc(added, func(a, b core.ListChange) int { return a.At.Compare(b.At) })
+	for _, change := range added {
+		// Each takes the place before the first, as when it is stored.
+		if first--; change.Note == q.Role {
+			all = append(all, cursor{first, change.At.UnixNano(), change.Subject})
+		}
+	}
+	after := func(a, b cursor) int {
+		return cmp.Or(cmp.Compare(a.order, b.order), cmp.Compare(b.added, a.added), cmp.Compare(a.id, b.id))
+	}
+	slices.SortFunc(all, after)
+	out := Page{Total: len(all)}
+	ids := make([]string, len(all))
+	for i, c := range all {
+		ids[i] = c.id
+	}
+	s.preloadTitles(ctx, ids)
+	for i, c := range all {
+		if has && after(c, at) <= 0 {
+			continue
+		}
+		subject := Subject{q.Kind, c.id}
+		if s.o.Allowed(ctx, viewer, subject) {
+			out.Entries = append(out.Entries, Entry{subject, time.Unix(0, c.added).UTC()})
+		}
+		if len(out.Entries) == q.Limit && i+1 < len(all) {
+			out.Next = c.String()
+			break
+		}
 	}
 	return out, nil
 }

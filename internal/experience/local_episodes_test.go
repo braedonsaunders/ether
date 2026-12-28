@@ -31,3 +31,76 @@ func TestLocalEpisodesReadsAShowOncePerRequest(t *testing.T) {
 		t.Fatalf("seasons %#v %#v", seasonOne, seasonTwo)
 	}
 }
+
+// evidencePolicy notes each title it has to judge without the stored facts
+// that were read for a batch.
+type evidencePolicy struct {
+	batches int
+	alone   []core.RatingKey
+}
+
+type evidencePolicyKey struct{}
+
+func (p *evidencePolicy) PrepareVisibilityEvidence(ctx context.Context, _ *core.User, titles []core.Title) context.Context {
+	p.batches++
+	known := map[core.RatingKey]bool{}
+	for _, title := range titles {
+		known[title.Key] = true
+	}
+	return context.WithValue(ctx, evidencePolicyKey{}, known)
+}
+
+func (p *evidencePolicy) Allowed(_ *core.User, title *core.Title) bool {
+	p.alone = append(p.alone, title.Key)
+	return title.Season != 2
+}
+
+func (p *evidencePolicy) AllowedInContext(ctx context.Context, u *core.User, title *core.Title) bool {
+	if known, _ := ctx.Value(evidencePolicyKey{}).(map[core.RatingKey]bool); !known[title.Key] {
+		return p.Allowed(u, title)
+	}
+	return title.Season != 2
+}
+
+// The badges of twenty long series count thousands of episodes. A viewer whose
+// share names a label had the database asked for every one of them and its
+// series.
+func TestLocalEpisodesReadAPagesPolicyOnce(t *testing.T) {
+	viewer := &core.User{ID: 1}
+	policy := &evidencePolicy{}
+	var shows []core.RatingKey
+	parents := map[core.RatingKey]core.Title{}
+	pages := map[core.RatingKey]core.Page{}
+	for n := range int64(3) {
+		show := core.ShowKey(9 + n)
+		shows = append(shows, show)
+		parents[show] = core.Title{Key: show, Type: core.TypeShow}
+		var items []core.Title
+		for season := range 2 {
+			for episode := range 5 {
+				items = append(items, core.Title{Key: core.EpisodeKey(9+n, season+1, episode+1), ShowKey: show, Type: core.TypeEpisode, Season: season + 1})
+			}
+		}
+		pages[show] = core.Page{Items: items, Total: len(items)}
+	}
+	s := &Service{d: ServiceDeps{
+		Active:     func(context.Context, int64) (*core.User, error) { return viewer, nil },
+		Visibility: Visibility{Policy: policy, SectionFor: func(core.MediaType) (int, bool) { return 1, true }},
+		CachedGetMany: func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+			return parents, nil
+		},
+		AiredEpisodes: func(_ context.Context, show core.RatingKey, _, _ int) (core.Page, error) { return pages[show], nil },
+	}}
+	lists, err := s.localEpisodesMany(t.Context(), viewer, shows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, show := range shows {
+		if n := len(lists[show].Items); n != 5 {
+			t.Errorf("%d episodes of %d, want the five of the first season", n, show)
+		}
+	}
+	if len(policy.alone) != 0 || policy.batches > 2 {
+		t.Errorf("judged %d titles one by one, in %d batches", len(policy.alone), policy.batches)
+	}
+}

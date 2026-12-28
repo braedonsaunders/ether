@@ -123,6 +123,43 @@ func TestFailedDecisionAnswersFollowingStart(t *testing.T) {
 	}
 }
 
+// An app asks for a film's file without naming its attempt. After a refused press the
+// second one is accepted, and the refusal of the first must not answer for its file.
+func TestRememberedFailureEndsWithTheNextPress(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	var clock atomic.Int64
+	clock.Store(fixedNow.UnixNano())
+	f.srv.setTestNow(func() time.Time { return time.Unix(0, clock.Load()) })
+	const decision = "/video/:/transcode/universal/decision?path=%2Flibrary%2Fmetadata%2F1000000000000550&directPlay=1&directStream=1&session="
+	press := func(session string, refused error) {
+		t.Helper()
+		if f.playback.failures[fightClub.Key] = refused; refused == nil {
+			delete(f.playback.failures, fightClub.Key)
+		}
+		clock.Add(int64(2 * time.Second))
+		f.get(t, decision+session)
+	}
+	file := func() int {
+		t.Helper()
+		return f.get(t, "/library/parts/1000000000000550/1759276800/file.mkv", "Range", "bytes=0-9").Code
+	}
+	press("one", core.ErrNotAvailable)
+	delete(f.playback.failures, fightClub.Key)
+	if code := file(); code != http.StatusNotFound {
+		t.Fatalf("the refused press itself: %d", code)
+	}
+	press("two", nil)
+	if code := file(); code != http.StatusPartialContent {
+		t.Fatalf("the second press, accepted: %d", code)
+	}
+	press("three", core.ErrNotAvailable)
+	delete(f.playback.failures, fightClub.Key)
+	if code := file(); code != http.StatusNotFound {
+		t.Fatalf("a later press, refused: %d", code)
+	}
+}
+
 func TestRememberedFailureIsPerViewerAndTitle(t *testing.T) {
 	tt := newTranscodeTable()
 	now := fixedNow
@@ -156,8 +193,8 @@ func TestPlaybackMessageKeepsTheCausePrivate(t *testing.T) {
 		err  error
 		want string
 	}{
-		{"no indexers", fmt.Errorf("resolve: %w", core.ErrNoSources), msgPlayFailed},
-		{"debrid without torrent indexer", core.ErrNoTorrentSources, msgPlayFailed},
+		{"no indexers", fmt.Errorf("resolve: %w", core.ErrNoSources), core.ErrNoCopyFound.Error()},
+		{"debrid without torrent indexer", core.ErrNoTorrentSources, core.ErrNoCopyFound.Error()},
 		{"debrid key rejected through failover",
 			fmt.Errorf("%w: 3 releases failed (last: real-debrid: bad_token): %w", core.ErrNotAvailable, core.ErrDebridAuth), msgPlayFailed},
 		{"debrid key rejected in validation", errors.Join(fmt.Errorf("Real-Debrid: %w", core.ErrDebridAuth)), msgPlayFailed},
@@ -207,7 +244,7 @@ func TestDecisionExplainsMissingSources(t *testing.T) {
 	defer f.srv.Close()
 	f.playback.failures[fightClub.Key] = fmt.Errorf("resolve: %w", core.ErrNoTorrentSources)
 	mc := decodeJSON(t, f.get(t, "/video/:/transcode/universal/decision?path=/library/metadata/1000000000000550", jsonAccept...))
-	if mc["generalDecisionText"] != msgPlayFailed || mc["transcodeDecisionText"] != msgPlayFailed {
+	if want := core.ErrNoCopyFound.Error(); mc["generalDecisionText"] != want || mc["transcodeDecisionText"] != want {
 		t.Fatalf("decision: %v", mc)
 	}
 }

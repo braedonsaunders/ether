@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/retryafter"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -36,8 +37,10 @@ CREATE TABLE newznab_account_cooldowns (
 type rateLimitState struct {
 	mu        sync.Mutex
 	account   cooldownAccount
+	keepUntil time.Time
 	until     time.Time // confirmed quota refusal
 	hintUntil time.Time // advisory header on a successful HTTP response
+	recovered time.Time
 }
 
 // There is no universal Newznab account-quota discovery endpoint. Let the
@@ -107,7 +110,8 @@ func (c *Client) selectCooldownAccount() cooldownAccount {
 	account := c.cooldownAccount()
 	if c.rate.account != account {
 		c.rate.account = account
-		c.rate.until, c.rate.hintUntil = time.Time{}, time.Time{}
+		c.rate.keepUntil = time.Time{}
+		c.rate.until, c.rate.hintUntil, c.rate.recovered = time.Time{}, time.Time{}, time.Time{}
 	}
 	return account
 }
@@ -136,7 +140,11 @@ func (c *Client) rateLimitUntil(ctx context.Context) (time.Time, error) {
 			c.rate.until = later(c.rate.until, stored)
 		}
 	}
-	return later(c.rate.until, c.rate.hintUntil), nil
+	until := later(c.rate.until, c.rate.hintUntil)
+	if keepFlight(ctx) {
+		until = later(until, c.rate.keepUntil)
+	}
+	return until, nil
 }
 
 func (c *Client) recordRateLimit(ctx context.Context, retryAfter string, cause error) error {
@@ -159,6 +167,16 @@ func (c *Client) recordRateLimit(ctx context.Context, retryAfter string, cause e
 			until = now.Add(24 * time.Hour)
 		}
 	}
+	if keepFlight(ctx) && c.Config().IsAddon() {
+		account := c.requestCooldownAccount(ctx)
+		c.rate.mu.Lock()
+		if c.selectCooldownAccount() == account {
+			until = later(until, c.rate.keepUntil)
+			c.rate.keepUntil = until
+		}
+		c.rate.mu.Unlock()
+		return &core.SourceCooldownError{Account: c.Name(), Until: until, Cause: errors.Join(core.ErrBudgetExhausted, cause)}
+	}
 	if key := c.requestPaceKey(ctx); key != "" {
 		c.hosts.pacer(key).noteThrottle()
 	}
@@ -174,26 +192,42 @@ func (c *Client) recordRateLimit(ctx context.Context, retryAfter string, cause e
 	}
 	c.rate.mu.Unlock()
 	if changed && c.db != nil {
-		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-		defer cancel()
-		_, err := c.db.ExecContext(writeCtx, `INSERT INTO newznab_account_cooldowns(indexer_id, endpoint, retry_at_ns) VALUES (?,?,?)
+		// The pause holds in memory already. Nobody who waits for a copy waits until it is stored.
+		write := func(ctx context.Context, db interface {
+			ExecContext(context.Context, string, ...any) (sql.Result, error)
+		}) error {
+			_, err := db.ExecContext(ctx, `INSERT INTO newznab_account_cooldowns(indexer_id, endpoint, retry_at_ns) VALUES (?,?,?)
 ON CONFLICT(indexer_id, endpoint) DO UPDATE SET retry_at_ns=excluded.retry_at_ns
 WHERE excluded.retry_at_ns > newznab_account_cooldowns.retry_at_ns`, account.id, account.endpoint, until.UnixNano())
+			return err
+		}
+		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		err := write(store.WithoutSQLiteWriterWait(writeCtx), c.db)
+		if store.IsDatabaseWriteContention(err) && store.QueueBookkeeping(c.db, store.BookkeepingKey{Kind: "indexer pauses", ID: account.id + "\n" + account.endpoint},
+			store.BookkeepingWrite{ObservedAt: until.UnixNano(), Apply: func(ctx context.Context, tx *sql.Tx) error { return write(ctx, tx) }}) {
+			err = nil
+		}
 		if err != nil {
 			c.log.Warn("could not persist indexer pause", "outcome", logredact.ErrorKind(err))
 		}
 	}
 	if started {
 		c.log.Warn("indexer asked Ether to slow down",
-			"indexer", c.Config().Name, "indexer_id", c.indexerID(), "retry_at", until)
+			"indexer", logredact.IndexerRef(c.indexerID()), "retry_at", until)
 		c.emitRateLimited(until, cause)
+	}
+	if current {
+		c.reportThrottleImpact(ctx, until)
 	}
 	return &core.SourceCooldownError{Account: c.Name(), Until: until, Cause: errors.Join(core.ErrBudgetExhausted, cause)}
 }
 
 func (c *Client) accountCooldown(ctx context.Context) error {
 	if until, err := c.rateLimitUntil(ctx); err == nil {
-		return c.cooldownError(until)
+		err := c.cooldownError(until)
+		c.reportThrottleImpact(ctx, core.SourceRetryAt(err))
+		return err
 	}
 	return nil
 }
@@ -313,4 +347,42 @@ var quotaWindow = regexp.MustCompile(`(?i)\b(?:last|past)\s+(?:(\d+|an?)\s+)?(se
 
 func nextBudgetDay(now time.Time) time.Time {
 	return now.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+}
+
+func (c *Client) reportThrottleImpact(ctx context.Context, until time.Time) {
+	if c.events == nil || core.PlaybackReadFrom(ctx).PlayID == "" || c.requestCooldownAccount(ctx) != c.cooldownAccount() {
+		return
+	}
+	c.rate.mu.Lock()
+	confirmed := c.rate.until
+	c.rate.mu.Unlock()
+	// Advisory quota headers can defer requests without a throttle.
+	if confirmed.IsZero() || !c.now().Before(confirmed) {
+		return
+	}
+	c.events.PublishThrottleImpact(ctx, c.throttleSource(), until)
+}
+
+func (c *Client) throttleSource() events.SourceThrottlePayload {
+	return events.SourceThrottlePayload{SourceID: c.indexerID(), SourceName: c.Name(), SourceKind: "indexer"}
+}
+
+func (c *Client) throttleRecovered(ctx context.Context, began time.Time) {
+	if c.events == nil {
+		return
+	}
+	c.rate.mu.Lock()
+	account := c.selectCooldownAccount()
+	now := c.now()
+	report := c.requestCooldownAccount(ctx) == account && !began.Before(c.rate.until) &&
+		(c.rate.recovered.IsZero() || c.rate.until.After(c.rate.recovered))
+	if report {
+		c.rate.recovered = now
+	}
+	c.rate.mu.Unlock()
+	if report {
+		_ = c.events.PublishTyped(events.EventSourceThrottleRecovered, events.SourceThrottlePayload{
+			SourceID: account.id, SourceName: c.Name(), SourceKind: "indexer",
+		}, events.WithCorrelation(events.Correlation{SourceID: account.id}), events.WithOccurredAt(now))
+	}
 }

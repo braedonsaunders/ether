@@ -333,7 +333,7 @@ func RenderVTTBounded(cues []Cue, maxBytes int) (string, bool) {
 	sb.WriteString(header)
 	for _, c := range cues {
 		start, end := formatTS(c.Start, '.'), formatTS(c.End, '.')
-		text := framedCueText(vttText(c.Text))
+		text := framedCueText(vttText(strings.ToValidUTF8(c.Text, "\uFFFD")))
 		if len(start)+len(end)+len(text)+len(" --> \n\n\n") > maxBytes-sb.Len() {
 			return "", false
 		}

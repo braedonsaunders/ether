@@ -107,6 +107,7 @@ func (r *Runtime) placementPage(ctx context.Context, mode maintenanceMode, after
 			OR EXISTS (SELECT 1 FROM placement_targets w WHERE w.node=p.node AND w.boot<>p.boot)
 		)) OR ((t.generation IS NULL OR t.generation<p.generation) AND ` + missingCoordinator + ` AND (
 			EXISTS (SELECT 1 FROM cluster_nodes n WHERE n.id=p.controller AND n.incarnation<>p.controller_boot)
+			OR EXISTS (SELECT 1 FROM placement_removed_targets m WHERE m.node=p.controller AND m.boot=p.controller_boot)
 			OR EXISTS (SELECT 1 FROM clusterplayback_unpublished u WHERE u.session=p.session AND u.generation=p.generation)
 		)))`
 		args = append(args, local...)

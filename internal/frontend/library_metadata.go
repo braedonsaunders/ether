@@ -18,6 +18,11 @@ type LibraryGUIDs interface {
 	Lookup(context.Context, string) (RatingKey, error)
 }
 
+// LibraryGUIDReader is CachedMany with its error, from a source that tells it.
+type LibraryGUIDReader interface {
+	ReadMany(context.Context, []RatingKey) (map[RatingKey]string, error)
+}
+
 type LibraryCredit = plexguid.Credit
 type LibraryTitleCredits = plexguid.TitleCredits
 type LibraryPersonMapping = plexguid.PersonMapping
@@ -53,4 +58,16 @@ type LibraryMetadata interface {
 	Schedule(...RatingKey)
 }
 
+// LibraryMetadataReader is CachedMany with its error, from a source that tells it.
+type LibraryMetadataReader interface {
+	ReadMany(context.Context, []RatingKey) (map[RatingKey]CachedMetadataOverlay, error)
+}
+
 func MetadataImageHost(host string) bool { return plexmeta.ImageHost(host) }
+
+// LibraryTitlePicker exposes the libraries a viewer can pick and lets an
+// authorized viewer add titles to one of those libraries.
+type LibraryTitlePicker interface {
+	PickableLibraries(context.Context, *Viewer) ([]View, error)
+	AddLibraryTitles(context.Context, *Viewer, Device, LibraryID, []RatingKey) error
+}

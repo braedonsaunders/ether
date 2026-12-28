@@ -2,7 +2,10 @@ package catalog
 
 import (
 	"context"
+	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -65,14 +68,23 @@ END;`
 // filter that constrains the series, and the episodes only by the viewer's
 // rating cap and share filter: the sum of each admitted series' known
 // episodes (under a restriction, of its rating histogram rows the
-// restriction admits), less those not yet aired. ok is false when the filter
+// restriction admits, corrected by the few episodes with facts of their
+// own), less those not yet aired. ok is false when the filter
 // also constrains the episodes otherwise; the caller counts those directly.
 func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter) (int, bool, error) {
-	if ownedLibrarySource(f) || f.EpisodeShowKey != 0 {
+	if f.IndexedSeasons != nil || ownedLibrarySource(f) || f.EpisodeSeasonKey != 0 {
 		return 0, false, nil
 	}
 	show, childExclude := splitStoredFilter(f, core.KindEpisode)
-	if !c.histogramVisible(f.ChildVisibility) {
+	// Count held shows as excluded, then add any episodes that the active
+	// sessions explicitly admit. The stored tally does not carry session IDs.
+	show.StepAsideSessionKeys = nil
+	if f.EpisodeShowKey != 0 {
+		show.IncludeKeys = []core.RatingKey{f.EpisodeShowKey}
+	}
+	if !c.histogramVisible(f.ChildVisibility) && f.EpisodeShowKey != 0 {
+		// The episodes of one series are soon asked themselves, sooner than
+		// those of the server are searched for facts of their own.
 		return 0, false, nil
 	}
 	// The restriction's episode conditions, re-checked on the few episodes
@@ -84,111 +96,203 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 	rest := f
 	clearGateFields(&rest)
 	rest.HiddenEpisodeSeq, rest.AvailabilityKeepKeys = 0, nil
-	if conds, _ := c.childFilterConds("e", rest, nil); len(conds) > 0 {
+	rest.StepAsideProtocol, rest.StepAsideSessionKeys = "", nil
+	if conds, _ := c.childFilterConds(ctx, "e", rest, nil); len(conds) > 0 {
 		return 0, false, nil
 	}
 	if f.Group != nil && !f.Group.ParentOnly {
 		return 0, false, nil
 	}
-	where, args, err := c.browseWhere(show)
+	where, args, err := c.browseWhere(ctx, show)
 	if err != nil {
 		return 0, false, err
 	}
 	if f.Group != nil {
-		clause, vals, err := c.compileBrowseGroup(f.Group, "t", 0, core.TypeShow)
+		clause, vals, err := c.compileBrowseGroup(ctx, f.Group, "t", 0, core.TypeShow)
 		if err != nil {
 			return 0, false, err
 		}
 		where += " AND (" + clause + ")"
 		args = append(args, vals...)
 	}
-	var known int
-	if len(vis) == 0 {
-		err = c.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(a.known),0) FROM catalog_titles t JOIN catalog_show_episodes a ON a.show_key=t.key WHERE `+where, args...).Scan(&known)
-	} else {
-		// The same conditions over each admitted series' histogram rows.
+	// Evaluate the histogram and its corrections in one statement. Each
+	// term sees the same committed catalogue and availability snapshot.
+	sum := func(table, alias, predicate string) string {
+		from := table + " " + alias + c.episodeCountShowJoin(alias)
+		if f.EpisodeShowKey != 0 {
+			// Seek the requested series' tally before checking its parent policy.
+			key := strconv.FormatInt(int64(f.EpisodeShowKey), 10)
+			predicate = alias + ".show_key=" + key + " AND " + predicate
+		}
+		return "SELECT COALESCE(SUM(" + alias + ".known),0) FROM " + from + " WHERE " + predicate
+	}
+	known := sum("catalog_show_episodes", "a", where)
+	bind := append([]any(nil), args...)
+	if len(vis) > 0 {
 		hist, histArgs := c.childVisibilityCondsOn(f.ChildVisibility, childCols{rating: "h.content_rating", rank: "h.rating_rank", collection: "h.collection_name"})
-		err = c.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(h.known),0) FROM catalog_titles t JOIN catalog_show_episode_ratings h ON h.show_key=t.key WHERE `+strings.Join(hist, " AND ")+` AND `+where,
-			append(append([]any{}, histArgs...), args...)...).Scan(&known)
+		admitted := allOf(hist) + " AND " + where
+		if store.DialectOf(c.db) == store.SQLite {
+			admitted = forManyTitles(admitted)
+		}
+		known = sum("catalog_show_episode_ratings", "h", admitted)
+		bind = append(histArgs, args...)
+		if own, ownArgs := c.episodesWithOwnFacts(f.ChildVisibility); own != "" {
+			// The histogram counted these as episodes without facts of their own.
+			// Look at each for what it is.
+			counted, countedArgs := c.childVisibilityCondsOn(f.ChildVisibility, childCols{rating: "e.content_rating", rank: "e.content_rating_rank", collection: "e.collection_name"})
+			member := episodeRatingsMember("e")
+			if f.EpisodeShowKey != 0 {
+				member += " AND e.show_key=" + strconv.FormatInt(int64(f.EpisodeShowKey), 10)
+			}
+			known += ") + (SELECT COUNT(CASE WHEN " + allOf(vis) + " THEN 1 END)-COUNT(CASE WHEN " + allOf(counted) + " THEN 1 END)" +
+				" FROM (SELECT DISTINCT key FROM (" + own + ") named) own" + c.episodeByKeyJoin("own") +
+				c.episodeCountShowJoin("e") + " WHERE " + member + " AND " + where
+			bind = slices.Concat(bind, visArgs, countedArgs, ownArgs, args)
+		}
 	}
-	if err != nil {
-		return 0, false, err
+	if len(vis) == 0 && f.Group == nil {
+		if query, args, ok := c.episodeLibraryKnown(ctx, show, where, args); ok {
+			known, bind = query, args
+		}
 	}
-	// Episodes subtracted below must pass the restriction too. Probing each
-	// candidate episode's show by primary key (with OFFSET 0 so PostgreSQL
-	// never hashes catalog_titles t under generic parameters) keeps unaired
-	// and recent-gate subtractions seeking catalog_titles_episode_release,
-	// while keeping both t and e in scope for childVisibilityConds.
-	probeCond := `t.key=e.show_key AND ` + where
+	query := "SELECT (" + known + ")"
+	subtract := func(sql string, args ...any) {
+		query += " - (" + sql + ")"
+		bind = append(bind, args...)
+	}
+	now := c.now().Unix()
+	// Episodes subtracted below must pass the restriction too. Keep the
+	// show lookup correlated so the unaired and recent-gate subtractions
+	// can seek catalog_titles_episode_release.
+	probeCond := where
 	episodeArgs := append([]any{}, args...)
 	if len(vis) > 0 {
 		probeCond += ` AND ` + strings.Join(vis, " AND ")
 		episodeArgs = append(episodeArgs, visArgs...)
 	}
-	episodes := `EXISTS(SELECT 1 FROM catalog_titles t WHERE ` + probeCond + ` LIMIT 1 OFFSET 0)`
+	episodes := c.storedEpisodeShowProbe(probeCond)
 	// Unaired episodes are few; catalog_titles_episode_release reads only them.
-	var unaired int
-	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles e
-		WHERE e.type='episode' AND e.release_known=1 AND e.released_ts>? AND e.adult=0 AND e.show_key<>0 AND `+episodes,
-		append([]any{c.now().Unix()}, episodeArgs...)...).Scan(&unaired); err != nil {
-		return 0, false, err
+	const stored = ` AND e.type='episode' AND e.adult=0 AND e.show_key<>0 AND `
+	releaseIndex := "catalog_titles_episode_release"
+	releaseWhere := " WHERE e.release_known=1 AND e.released_ts>?"
+	if f.EpisodeShowKey != 0 {
+		releaseIndex = "catalog_latest_show_episode"
+		releaseWhere += " AND e.show_key=" + strconv.FormatInt(int64(f.EpisodeShowKey), 10)
 	}
-	hidden := 0
+	releaseCountPrefix := "SELECT COUNT(*) FROM catalog_titles e" + c.indexedBy(releaseIndex) + releaseWhere
+	releaseCount := func(after int64) string {
+		query := releaseCountPrefix
+		if store.DialectOf(c.db) == store.Postgres {
+			// A generic plan cannot estimate how few episodes fall after an
+			// unknown cutoff. Expose a day-aligned lower bound to the planner
+			// while the parameter still enforces the exact cutoff.
+			dayStart := time.Unix(after, 0).UTC().Truncate(24 * time.Hour).Unix()
+			query += " AND e.released_ts>=" + strconv.FormatInt(min(dayStart, after), 10)
+		}
+		return query
+	}
+	subtract(releaseCount(now)+stored+episodes,
+		append([]any{now}, episodeArgs...)...)
 	if len(childExclude) > 0 {
 		membership, vals := c.keyMembership("e.key", false, childExclude)
-		vals = append(vals, c.now().Unix())
-		vals = append(vals, episodeArgs...)
-		q := `SELECT COUNT(*) FROM catalog_titles e WHERE ` + membership + ` AND e.type='episode' AND e.adult=0 AND e.release_known=1 AND e.released_ts<=? AND e.show_key<>0 AND ` + episodes
-		if err := c.db.QueryRowContext(ctx, q, vals...).Scan(&hidden); err != nil {
-			return 0, false, err
+		vals = append(vals, now)
+		subtract(`SELECT COUNT(*) FROM catalog_titles e WHERE `+membership+
+			` AND e.release_known=1 AND e.released_ts<=?`+stored+episodes,
+			append(vals, episodeArgs...)...)
+	}
+
+	// Playback pins override the release and availability gates. The
+	// histogram already includes aired pins, so add only unknown and
+	// unaired pins, still subject to the same parent and child policy.
+	if c.playbackPins.Load() != nil {
+		if pins := c.pinSnapshot(ctx).keys; len(pins) > 0 {
+			q := `SELECT COUNT(*) FROM catalog_titles e WHERE e.key IN (` + joinInts(pins) +
+				`) AND (e.release_known<>1 OR e.released_ts>?)` + stored + episodes
+			vals := append([]any{now}, episodeArgs...)
+			if len(childExclude) > 0 {
+				exclude, keys := c.keyMembership("e.key", true, childExclude)
+				q += " AND " + exclude
+				vals = append(vals, keys...)
+			}
+			query += " + (" + q + ")"
+			bind = append(bind, vals...)
 		}
 	}
-	if f.GatePolicy != "" && f.EpisodeGateCutoff != 0 {
-		gNow := gateNowTS(f, c.now().Unix())
-		evidence, evidenceArgs := gateEvidenceSQL("e.key", f)
-		vals := append([]any{f.EpisodeGateCutoff, gNow}, evidenceArgs...)
-		vals = append(vals, c.now().Unix())
-		q := `SELECT COUNT(*) FROM catalog_titles e
-		WHERE e.type='episode' AND e.adult=0 AND e.release_known=1 AND e.released_ts>? AND e.released_ts<=?
-		AND NOT (` + evidence + `)
-		AND e.released_ts<=? AND e.show_key<>0 AND ` + episodes
+
+	gate, gateArgs := episodeGateSQL("e", f, now)
+	if gate != "" {
+		vals := []any{f.EpisodeGateCutoff, min(gateNowTS(f, now), now)}
+		vals = append(vals, gateArgs...)
+		q := releaseCount(f.EpisodeGateCutoff) + ` AND e.released_ts<=?
+		AND NOT ` + c.orPlaybackPin(ctx, "e", gate) + stored + episodes
 		vals = append(vals, episodeArgs...)
-		for _, keys := range [][]core.RatingKey{f.AvailabilityKeepKeys, childExclude} {
-			if len(keys) == 0 {
-				continue
-			}
-			q += ` AND e.key NOT IN (` + placeholders(len(keys)) + `)`
-			for _, k := range keys {
-				vals = append(vals, k)
-			}
+		if len(childExclude) > 0 {
+			exclude, keys := c.keyMembership("e.key", true, childExclude)
+			q += " AND " + exclude
+			vals = append(vals, keys...)
 		}
-		var unavailable int
-		if err := c.db.QueryRowContext(ctx, q, vals...).Scan(&unavailable); err != nil {
-			return 0, false, err
-		}
-		hidden += unavailable
+		subtract(q, vals...)
 	}
 	if f.HiddenEpisodeSeq != 0 {
-		// Aired episodes of admitted series in the published hidden set,
-		// less those kept and those already excluded above.
-		vals := []any{f.HiddenEpisodeSeq, f.HiddenEpisodeSeq, c.now().Unix()}
+		// Hidden episodes passing the sticky gate are the ones that have
+		// not already been subtracted. Keeps and pins bypass both gates.
+		vals := []any{f.HiddenEpisodeSeq, f.HiddenEpisodeSeq, now}
 		q := `SELECT COUNT(*) FROM availability_hidden ah JOIN catalog_titles e ON e.key=ah.rating_key
-		WHERE ah.kind='episode' AND ah.from_seq<=? AND ah.to_seq>? AND e.type='episode' AND e.adult=0 AND e.release_known=1 AND e.released_ts<=? AND e.show_key<>0 AND ` + episodes
+		WHERE ah.kind='episode' AND ah.from_seq<=? AND ah.to_seq>? AND e.release_known=1 AND e.released_ts<=?` + stored + episodes +
+			" AND NOT " + c.orPlaybackPin(ctx, "e", "(1=0)")
 		vals = append(vals, episodeArgs...)
+		if gate != "" {
+			q += " AND " + gate
+			vals = append(vals, gateArgs...)
+		}
 		for _, keys := range [][]core.RatingKey{f.AvailabilityKeepKeys, childExclude} {
-			if len(keys) == 0 {
-				continue
-			}
-			q += ` AND e.key NOT IN (` + placeholders(len(keys)) + `)`
-			for _, k := range keys {
-				vals = append(vals, k)
+			if len(keys) > 0 {
+				exclude, args := c.keyMembership("e.key", true, keys)
+				q += " AND " + exclude
+				vals = append(vals, args...)
 			}
 		}
-		var unavailable int
-		if err := c.db.QueryRowContext(ctx, q, vals...).Scan(&unavailable); err != nil {
+		subtract(q, vals...)
+	}
+	if f.StepAsideProtocol != "" && len(f.StepAsideSessionKeys) > 0 {
+		where, args, err := c.storedEpisodesProbeWhere(ctx, f)
+		if err != nil {
 			return 0, false, err
 		}
-		hidden += unavailable
+		member, keys := c.keyMembership("e.key", false, f.StepAsideSessionKeys)
+		query += ` + (SELECT COUNT(*) FROM catalog_titles e WHERE ` + member + ` AND ` + where +
+			` AND EXISTS (SELECT 1 FROM media_server_hidden msh WHERE msh.protocol=? AND msh.key=e.show_key))`
+		bind = append(bind, keys...)
+		bind = append(bind, args...)
+		bind = append(bind, f.StepAsideProtocol)
 	}
-	return max(known-unaired-hidden, 0), true, nil
+
+	var total int
+	if err := store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), query, bind, &total); err != nil {
+		return 0, false, err
+	}
+	return max(total, 0), true, nil
+}
+
+// episodeByKeyJoin reads the title e of each key of a list.
+func (c *Catalog) episodeByKeyJoin(list string) string {
+	if store.DialectOf(c.db) == store.Postgres {
+		return " CROSS JOIN LATERAL (SELECT * FROM catalog_titles WHERE key=" + list + ".key LIMIT 1) e"
+	}
+	return " CROSS JOIN catalog_titles e NOT INDEXED ON e.key=" + list + ".key"
+}
+
+// allOf joins conditions of which there may be none.
+func allOf(conds []string) string {
+	if len(conds) == 0 {
+		return "1=1"
+	}
+	return strings.Join(conds, " AND ")
+}
+
+func (c *Catalog) episodeCountShowJoin(tally string) string {
+	if store.DialectOf(c.db) == store.Postgres {
+		return " CROSS JOIN LATERAL (SELECT * FROM catalog_titles WHERE key=" + tally + ".show_key LIMIT 1) t"
+	}
+	return " CROSS JOIN catalog_titles t NOT INDEXED ON t.key=" + tally + ".show_key"
 }

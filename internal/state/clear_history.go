@@ -8,6 +8,11 @@ import (
 // ClearWatchHistory removes viewing events and progress in one transaction.
 // The callback clears other watch data in the same database.
 func (s *State) ClearWatchHistory(ctx context.Context, id int64, clearRelated func(*sql.Tx) error) error {
+	asked := s.now().UTC()
+	if s.pending != nil {
+		// What the viewer watches while this waits for the writer stays.
+		defer s.pending.holdBack(id, asked)()
+	}
 	if err := s.lockWrites(ctx); err != nil {
 		return err
 	}
@@ -42,7 +47,7 @@ func (s *State) ClearWatchHistory(ctx context.Context, id int64, clearRelated fu
 			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.pending.forgetWatched(ctx, tx, id, asked); err != nil {
 		return err
 	}
 	s.gen.Add(1)

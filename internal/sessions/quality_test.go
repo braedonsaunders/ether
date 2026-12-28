@@ -3,6 +3,7 @@ package sessions
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -432,7 +433,7 @@ func TestAdaptiveQualityVariantsRespectsToneMapCeiling(t *testing.T) {
 			t.Fatalf("PrepareQuality(2160p24000k-hevc-sdr) = %v, want ErrNotAvailable", err)
 		}
 
-		// Another session contended by active-sess's slot gets encoder_tonemap_capacity on 720p too.
+		// Another session contended by active-sess's slot gets encoder_busy on 720p.
 		other := &brokerSession{
 			public:   frontend.Session{ID: "other-sess", Protocol: "vela", ViewerID: viewer.ID, Device: dev, Item: core.MovieKey(1)},
 			playID:   "source",
@@ -446,12 +447,12 @@ func TestAdaptiveQualityVariantsRespectsToneMapCeiling(t *testing.T) {
 		}
 		var saw720Contended bool
 		for _, l := range otherLimits {
-			if l.Height == 720 && l.Reason == transcode.ReasonEncoderToneMapCapacity {
+			if l.Height == 720 && l.Reason == transcode.ReasonEncoderBusy {
 				saw720Contended = true
 			}
 		}
 		if !saw720Contended {
-			t.Fatalf("expected contended 720p limitation with encoder_tonemap_capacity, got %+v", otherLimits)
+			t.Fatalf("expected contended 720p limitation with encoder_busy, got %+v", otherLimits)
 		}
 	})
 }
@@ -484,5 +485,80 @@ func TestVelaKeepsLocalAndroidTVCopy(t *testing.T) {
 				t.Fatalf("prefer copy = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+type slowProcessor struct{ toneMapQualityTranscoder }
+
+func (*slowProcessor) FixedQualityRefusal(info core.MediaInfo, d core.Decision) error {
+	if _, height := transcode.DecisionOutputSize(info.Video(), d); height > 1080 {
+		return errors.New("only the processor could encode it")
+	}
+	return nil
+}
+
+// A player that can't show the film as it was given asks for the first encoded step
+// by itself. A step that would be refused must not be there.
+func TestStepsThatCannotStartAreNotOffered(t *testing.T) {
+	info := core.MediaInfo{Container: "mkv", Duration: time.Hour, BitrateKbps: 27000, Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, PixelFormat: "yuv420p10le", ColorTransfer: "smpte2084"},
+		{Index: 1, Type: "audio", Codec: "eac3", Channels: 6, BitrateKbps: 640}}}
+	playback := &fakePlayback{sessions: map[string]*core.PlaySession{"source": {ID: "source", Info: info}}}
+	heights := func(tc core.Transcoder) (first int, limits []core.QualityLimitation) {
+		b := &Broker{deps: BrokerDeps{Playback: playback, Transcoder: tc, Now: time.Now, Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, k core.RatingKey) (*core.Title, error) {
+			return &core.Title{Key: k}, nil
+		}}}
+		s := &brokerSession{public: frontend.Session{Protocol: "vela", ViewerID: 1, Item: core.MovieKey(1)}, playID: "source",
+			caps:     core.ClientCaps{VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac", "eac3"}, HDR10: true, HDRFormats: []string{"hdr10"}},
+			opts:     core.DecideOptions{DirectStream: true, AudioStream: -1, SubtitleStream: -1},
+			decision: core.Decision{Kind: core.DecisionTranscode, Container: "fmp4", VideoCopy: true, VideoCodec: "hevc", AudioCodec: "aac", AudioStream: 1, SubtitleStream: -1}}
+		rungs, err := b.qualityRungs(t.Context(), s, &core.Viewer{ID: 1})
+		if err != nil || len(rungs) == 0 {
+			t.Fatal(rungs, err)
+		}
+		_, limits, err = b.offeredQualities(t.Context(), s, &core.Viewer{ID: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rungs[0].Height, limits
+	}
+	if first, _ := heights(&toneMapQualityTranscoder{hevc: true}); first != 2160 {
+		t.Fatalf("a server that can starts with %d", first)
+	}
+	first, limits := heights(&slowProcessor{toneMapQualityTranscoder{hevc: true}})
+	if first > 1080 {
+		t.Fatalf("offers %d first", first)
+	}
+	if !slices.Contains(limits, core.QualityLimitation{Height: 2160, Reason: transcode.ReasonEncoderTooSlow}) {
+		t.Fatalf("limits %+v", limits)
+	}
+}
+
+// Vela's steps are always encoded by the server that offers them, also when another
+// machine could take the start. So its own encoder may say which ones can start.
+func TestVelaStepsStayOnTheServerThatOffersThem(t *testing.T) {
+	b, tc := capBroker(t, 0)
+	remote := newFakeFallbackDistributed()
+	b.deps.DistributedHLS = remote
+	req := capRequest(0, 0, 0)
+	req.Protocol, req.Intent.Options.DirectPlay, req.Intent.OriginalPlayback = "vela", false, nil
+	plan, err := b.Plan(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := b.Open(t.Context(), frontend.OpenRequest{Viewer: req.Viewer, Device: req.Device, Protocol: "vela", PlanID: plan.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	access := frontend.SessionAccess{Viewer: req.Viewer, Device: req.Device, Protocol: "vela"}
+	rungs, err := b.QualityRungs(t.Context(), access, s.ID)
+	if err != nil || len(rungs) == 0 {
+		t.Fatal(rungs, err)
+	}
+	if _, err := b.StartStream(t.Context(), access, s.ID, frontend.StreamRequest{Format: frontend.StreamHLS, LazyStart: true, Continuous: true, FixedQualityRung: rungs[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	if tc.starts != 1 || remote.startCalls != 0 || tc.last.FixedVelaRung != rungs[0].ID {
+		t.Fatalf("%d starts here, %d on the other machine, step %q", tc.starts, remote.startCalls, tc.last.FixedVelaRung)
 	}
 }

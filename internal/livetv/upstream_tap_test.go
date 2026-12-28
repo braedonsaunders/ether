@@ -17,6 +17,13 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+type countedBody struct {
+	io.ReadCloser
+	closed func()
+}
+
+func (b *countedBody) Close() error { b.closed(); return b.ReadCloser.Close() }
+
 // A provider sold by the connection sees one connection per playing
 // channel: the sniff, the probe, ffmpeg and every other viewer of that
 // channel share it, the account's limit refuses a further channel, and
@@ -29,8 +36,6 @@ func TestOneProviderConnectionPerChannel(t *testing.T) {
 			return
 		}
 		total.Add(1)
-		open.Add(1)
-		defer open.Add(-1)
 		w.Header().Set("Content-Type", "video/mp2t")
 		for i := 0; ; i++ {
 			if _, err := fmt.Fprintf(w, "PKT%05d", i); err != nil {
@@ -46,7 +51,16 @@ func TestOneProviderConnectionPerChannel(t *testing.T) {
 	}))
 	defer up.Close()
 	tc := &fakeTranscoder{}
-	s := testService(t, Options{Transcoder: tc, HTTPClient: up.Client()})
+	// Open is what Ether holds open. The provider hears of a closed connection later.
+	client := &http.Client{Transport: lifecycleTransport(func(r *http.Request) (*http.Response, error) {
+		res, err := up.Client().Transport.RoundTrip(r)
+		if err == nil && res.Header.Get("Content-Type") == "video/mp2t" {
+			open.Add(1)
+			res.Body = &countedBody{ReadCloser: res.Body, closed: sync.OnceFunc(func() { open.Add(-1) })}
+		}
+		return res, err
+	})}
+	s := testService(t, Options{Transcoder: tc, HTTPClient: client})
 	ctx := context.Background()
 	playlist := "#EXTM3U\n#EXTINF:-1 tvg-id=\"one\",One\n" + up.URL + "/live/1.ts\n#EXTINF:-1 tvg-id=\"two\",Two\n" + up.URL + "/live/2.ts\n"
 	if _, err := s.ImportSource(ctx, Source{ID: "provider", Name: "Provider", Auth: relayAuth(), Playlist: playlist}); err != nil {
@@ -116,12 +130,8 @@ func TestOneProviderConnectionPerChannel(t *testing.T) {
 	if s.inputRelay.taps.open("provider") != 0 {
 		t.Fatal("the connection outlived its last viewer")
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for open.Load() != 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if open.Load() != 0 {
-		t.Fatal("provider connection still open after the last viewer stopped")
+	if n := open.Load(); n != 0 {
+		t.Fatalf("%d provider connections still open after the last viewer stopped", n)
 	}
 	third, err := s.Tune(ctx, &core.User{ID: 3}, two.ID, core.ClientCaps{})
 	if err != nil {
@@ -185,7 +195,7 @@ func TestAuthCacheRejectsStaleConcurrentFill(t *testing.T) {
 	}
 	s.authCache.mu.Unlock()
 
-	if got := s.sourceConnectionLimit("provider"); got != 1 {
+	if got := s.sourceConnectionLimit(t.Context(), "provider"); got != 1 {
 		t.Fatalf("stale background fill overwrote connection limit: got %d, want 1", got)
 	}
 }
@@ -397,5 +407,49 @@ func TestTapBurstPauseRecovery(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestConcurrentTapReadersDoNotSharePaceAnchor(t *testing.T) {
+	tap := &upstreamTap{
+		active: map[*tapReader]struct{}{},
+		ring:   make([]byte, 8192),
+		ts:     &tsSplicer{clock: 4 * tsClockHz},
+		marks: []tsMark{
+			{off: 0, entry: 0, clock: 0, key: true},
+			{off: 1880, entry: 1880, clock: 2 * tsClockHz, key: true},
+			{off: 3760, entry: 3760, clock: 4 * tsClockHz, key: true},
+		},
+		written: 5640,
+	}
+	tap.cond = sync.NewCond(&tap.mu)
+	g := &inputGrant{reserve: 12 * time.Second, tap: tap, ctx: context.Background()}
+	tap.mu.Lock()
+	rd1 := tap.addReaderLocked(g, 0)
+	rd2 := tap.addReaderLocked(g, 1880)
+	joinOff := tap.joinLocked(g, "keyframe")
+	tap.mu.Unlock()
+
+	if rd1.pace == nil || rd2.pace == nil {
+		t.Fatalf("expected paced readers: rd1=%v rd2=%v", rd1.pace, rd2.pace)
+	}
+	if rd1.pace == rd2.pace {
+		t.Fatal("concurrent readers on the same grant aliased the same tapPace anchor")
+	}
+	if joinOff != 1880 {
+		t.Fatalf("join=keyframe picked offset %d, want 1880 (2s behind 4s head)", joinOff)
+	}
+
+	// Only the isolated reader is at the end of its current allowance.
+	now := time.Now().Add(time.Minute)
+	*rd1.pace = tapPace{anchored: true, wall: now}
+	*rd2.pace = tapPace{anchored: true, wall: now, clock: -2 * tsClockHz}
+	s := &Service{}
+	ss := &session{}
+	s.inputRelay.health.Store(ss, g)
+	s.refillSteadyInput(ss)
+
+	if rd2.pace.anchored || !rd1.pace.anchored {
+		t.Fatalf("after refill, first reader anchored = %v, isolated reader anchored = %v", rd1.pace.anchored, rd2.pace.anchored)
 	}
 }

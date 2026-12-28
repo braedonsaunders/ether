@@ -2,6 +2,7 @@ package livetv
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"time"
 
@@ -90,7 +91,7 @@ func (s *Service) readinessLoop() {
 				missing := s.virtualGuide.entries[c.ID] == nil
 				s.virtualGuide.mu.RUnlock()
 				if missing {
-					if _, err := s.withVirtualGuide(s.serviceContext(), []Channel{c}); err != nil {
+					if _, err := s.withVirtualGuide(ForBackgroundGuide(s.serviceContext()), []Channel{c}); err != nil {
 						continue
 					}
 				}
@@ -109,7 +110,7 @@ func (s *Service) readinessLoop() {
 				}
 				s.mu.Unlock()
 				if len(viewers) == 0 {
-					rows, err := s.o.DB.QueryContext(s.serviceContext(), `SELECT DISTINCT viewer_id FROM livetv_personal WHERE channel_id=? LIMIT 64`, c.ID)
+					rows, err := s.o.DB.QueryContext(s.serviceContext(), `SELECT DISTINCT viewer_id FROM livetv_personal WHERE channel_id=? AND built_at>? LIMIT 64`, c.ID, now.Add(-24*time.Hour).UnixMilli())
 					if err == nil {
 						for rows.Next() {
 							var uid int64
@@ -238,6 +239,12 @@ func (s *Service) readinessSchedule(c Channel, from, until time.Time) []Programm
 	return s.readyProgrammes(c, ent.playback.slice(c.ID, from, until))
 }
 func (s *Service) replaceUnready(c Channel, ps []Programme) {
+	if givesWay(c) && c.Personal == nil {
+		if err := s.withoutCopies(s.serviceContext(), c, ps); err != nil && s.serviceContext().Err() == nil {
+			s.o.Logger.Debug("a channel's plan could not leave titles out", "channel", c.ID, "error", err)
+		}
+		return
+	}
 	for _, p := range ps {
 		if p.Item.Key == 0 {
 			continue
@@ -291,7 +298,9 @@ func (s *Service) replaceUnready(c Channel, ps []Programme) {
 				ok = s.readyTitles[it.Key]
 				s.mu.Unlock()
 			}
-			if !ok || it.Key == p.Item.Key {
+			if !ok || it.Key == p.Item.Key || c.Personal != nil && slices.ContainsFunc(ps, func(other Programme) bool {
+				return other.Item.Key == it.Key && other.readinessViewer == p.readinessViewer && other.Start.Sub(p.Start).Abs() < standInApart
+			}) {
 				continue
 			}
 			sub, ok := joinStandIn(p, it, s.o.Now())

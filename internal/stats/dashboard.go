@@ -1,6 +1,7 @@
 package stats
 
 import (
+	"context"
 	"hash/maphash"
 	"slices"
 	"sort"
@@ -26,6 +27,7 @@ type Dashboard struct {
 	deviceWrites       [64]sync.Mutex
 	registry           *deviceRegistry
 	nextDev            int64
+	unnumbered         bool // the local numbers are not reserved yet
 	byClient           map[string]*Device
 	byID               map[int64]*Device
 	accounts           map[int64]string
@@ -153,12 +155,16 @@ var deviceHashSeed = maphash.MakeSeed()
 
 // SeeDevice records or updates a client. An empty client identifier is device 1.
 func (d *Dashboard) SeeDevice(clientID, name, platform string) Device {
+	return d.seeDeviceContext(context.Background(), clientID, name, platform)
+}
+
+func (d *Dashboard) seeDeviceContext(ctx context.Context, clientID, name, platform string) Device {
 	// Shared databases allocate IDs durably. The client stripe keeps
 	// two observations of the same client ordered without holding devMu.
 	slot := maphash.String(deviceHashSeed, clientID) % uint64(len(d.deviceWrites))
 	write := &d.deviceWrites[slot]
 	write.Lock()
-	dev, created := d.seeDevice(clientID, name, platform)
+	dev, created := d.seeDevice(ctx, clientID, name, platform)
 	write.Unlock()
 	if created {
 		d.notifyDeviceRegistered(dev)
@@ -191,7 +197,37 @@ func (d *Dashboard) ObserveDevice(clientID, name, platform string) {
 
 const maxDevices = 512
 
-func (d *Dashboard) seeDevice(clientID, name, platform string) (Device, bool) {
+// loadDevices reads the known players and, on a standalone server, reserves
+// the numbers for new ones.
+func (d *Dashboard) loadDevices(ctx context.Context) error {
+	devices, err := d.registry.load(ctx)
+	if err != nil {
+		return err
+	}
+	local := d.registry.localWrites != nil
+	var next int64
+	if local {
+		if next, err = d.registry.reserveLocalIDs(ctx); err != nil {
+			return err
+		}
+	}
+	d.devMu.Lock()
+	defer d.devMu.Unlock()
+	for _, device := range devices {
+		if device.CreatedAt == 0 {
+			device.CreatedAt = d.now().Unix()
+			d.registry.update(device)
+		}
+		d.byClient[device.ClientIdentifier] = &device
+		d.byID[device.ID] = &device
+	}
+	if local {
+		d.nextDev, d.unnumbered = next, false
+	}
+	return nil
+}
+
+func (d *Dashboard) seeDevice(ctx context.Context, clientID, name, platform string) (Device, bool) {
 	d.devMu.Lock()
 	if dev, ok := d.byClient[clientID]; ok {
 		changed := name != "" && name != dev.Name || platform != "" && platform != dev.Platform
@@ -215,7 +251,7 @@ func (d *Dashboard) seeDevice(clientID, name, platform string) (Device, bool) {
 	}
 	if d.registry != nil && d.registry.localWrites == nil {
 		d.devMu.Unlock()
-		dev, err := d.registry.allocate(Device{ClientIdentifier: clientID, Name: name, Platform: platform, CreatedAt: d.now().Unix()})
+		dev, err := d.registry.allocate(ctx, Device{ClientIdentifier: clientID, Name: name, Platform: platform, CreatedAt: d.now().Unix()})
 		if err != nil {
 			return Device{ClientIdentifier: clientID, Name: name, Platform: platform}, false
 		}
@@ -229,6 +265,9 @@ func (d *Dashboard) seeDevice(clientID, name, platform string) (Device, bool) {
 		return dev, true
 	}
 	defer d.devMu.Unlock()
+	if d.unnumbered {
+		return Device{ClientIdentifier: clientID, Name: name, Platform: platform}, false
+	}
 	dev := &Device{ID: d.nextDev, ClientIdentifier: clientID, Name: name, Platform: platform, CreatedAt: d.now().Unix()}
 	d.nextDev++
 	d.byClient[clientID] = dev

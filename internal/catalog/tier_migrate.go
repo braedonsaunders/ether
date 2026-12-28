@@ -76,7 +76,7 @@ const (
 	tierPlanPage = 5000
 	// tierBatchMax bounds the rows one removal transaction deletes; the
 	// hold-time rule (nextBatch) shrinks it on a slow disk.
-	tierBatchMax   = 2000
+	tierBatchMax   = titleLockRows
 	tierBatchStart = 500
 	// tierRetry spaces attempts after a failure (a backup that could not be
 	// taken, a database error).
@@ -126,13 +126,10 @@ type TierMigration struct {
 
 type tierMigrationState struct {
 	running atomic.Bool
-	// hintsOff leaves INDEXED BY pins out while the swap rebuilds the
-	// pinned indexes (indexedBy).
-	hintsOff atomic.Bool
-	mu       sync.Mutex
-	backup   TierBackupFunc
-	done     func()
-	wake     chan struct{}
+	mu      sync.Mutex
+	backup  TierBackupFunc
+	done    func()
+	wake    chan struct{}
 }
 
 // SetTierBackup wires the backup check the tier migration waits for.
@@ -250,6 +247,12 @@ func (c *Catalog) runTierMigration(ctx context.Context) {
 		if err == nil || ctx.Err() != nil {
 			return
 		}
+		if errors.Is(err, store.ErrMoveTableRebuildDeferred) {
+			if !c.waitTier(ctx, tierPausePoll) {
+				return
+			}
+			continue
+		}
 		c.log.Error("catalog: tier migration", "err", err, "retry_after", tierRetry)
 		p := c.TierMigrationStatus(ctx)
 		p.LastError = err.Error()
@@ -318,8 +321,20 @@ func (c *Catalog) migrateTiers(ctx context.Context) error {
 	if p.StartedAt.IsZero() {
 		p.StartedAt = c.now().UTC()
 	}
+	// It rewrites what an upgrade builds, so it waits for the end of one. (An
+	// upgrade ends what it finds half done: settleTierSwap.)
+	for store.OnlineUpgrade(ctx, c.db).Pending() {
+		if !c.waitTier(ctx, tierPausePoll) {
+			return ctx.Err()
+		}
+	}
 	if !c.waitTierUnpaused(ctx, &p) {
 		return ctx.Err()
+	}
+	if store.DialectOf(c.db) == store.SQLite {
+		if err := c.deferTierWhileMoving(ctx); err != nil {
+			return err
+		}
 	}
 	p.State = "planning"
 	if err := c.saveTierProgress(ctx, c.db, p); err != nil {
@@ -435,7 +450,7 @@ func (c *Catalog) tierKeepsOwnFacts(r tierRow, minPop float64, minVotes int, now
 	}
 	if r.releasedTS != 0 {
 		rel := time.Unix(r.releasedTS, 0)
-		if !rel.After(now) && now.Sub(rel) <= 45*24*time.Hour {
+		if !rel.After(now) && now.Sub(rel) <= newReleaseWindow {
 			if r.popularity >= math.Max(2.5, minPop*0.6) && r.votes >= max(10, minVotes/5) {
 				return true
 			}
@@ -548,7 +563,6 @@ var tierDependents = []struct{ table, column string }{
 	{"catalog_show_episodes", "show_key"},
 	{"catalog_season_episode_counts", "show_key"},
 	{"catalog_show_episode_ratings", "show_key"},
-	{"availability_title_checks", "rating_key"},
 	{"collections_air_dates", "show_key"},
 	{"plexmeta_titles", "rating_key"},
 	{"plex_ultrablur", "key"},
@@ -640,6 +654,15 @@ func (c *Catalog) removeTierBatch(ctx context.Context, tables map[string]bool, b
 			keys = append(keys, int64(k))
 		}
 	}
+	if store.DialectOf(c.db) == store.Postgres {
+		titleKeys := make([]int64, 0, len(keys))
+		for _, key := range keys {
+			titleKeys = append(titleKeys, key.(int64))
+		}
+		if _, err := store.LockCatalogueShows(ctx, tx, nil, titleKeys); err != nil {
+			return 0, 0, err
+		}
+	}
 	for start := 0; start < len(keys); start += 500 {
 		chunk := keys[start:min(start+500, len(keys))]
 		in := placeholders(len(chunk))
@@ -679,12 +702,16 @@ func (c *Catalog) removeTierBatch(ctx context.Context, tables map[string]bool, b
 // movies, its shows, and those shows' seasons and episodes.
 func tierBatchRanges(batch []tierGroup) []keyRange {
 	var movies, shows []core.RatingKey
+	var firstTMDB, lastTMDB int64 = math.MaxInt64, 0
 	for _, g := range batch {
 		switch g.head.Kind() {
 		case core.KindMovie:
 			movies = append(movies, g.head)
 		case core.KindShow:
 			shows = append(shows, g.head)
+			if id := g.head.TMDB(); id > 0 {
+				firstTMDB, lastTMDB = min(firstTMDB, id), max(lastTMDB, id)
+			}
 		}
 	}
 	var out []keyRange
@@ -692,11 +719,12 @@ func tierBatchRanges(batch []tierGroup) []keyRange {
 		out = append(out, keyRange{slices.Min(movies), slices.Max(movies)})
 	}
 	if len(shows) > 0 {
-		lo, hi := slices.Min(shows).TMDB(), slices.Max(shows).TMDB()
+		out = append(out, keyRange{slices.Min(shows), slices.Max(shows)})
+	}
+	if lastTMDB > 0 {
 		out = append(out,
-			keyRange{core.ShowKey(lo), core.ShowKey(hi)},
-			keyRange{core.SeasonKey(lo, 0), core.SeasonKey(hi, 9999)},
-			keyRange{core.EpisodeKey(lo, 0, 0), core.EpisodeKey(hi, 999, 9999)})
+			keyRange{core.SeasonKey(firstTMDB, 0), core.SeasonKey(lastTMDB, 9999)},
+			keyRange{core.EpisodeKey(firstTMDB, 0, 0), core.EpisodeKey(lastTMDB, 999, 9999)})
 	}
 	return out
 }

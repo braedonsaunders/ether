@@ -2,6 +2,7 @@ package viewerpolicy
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -150,21 +151,64 @@ func insertInputs(ctx context.Context, tx *sql.Tx, source string, in Inputs) err
 	return nil
 }
 
-// PublishConfig records the inputs of a newly published configuration and
-// advances the epoch in one transaction (the config store's policy bump).
-func PublishConfig(ctx context.Context, db *sql.DB, in Inputs) error {
+// owedField marks a saved change of the rules that the epoch does not know of yet. No
+// trigger asks for it, and it is never among what rules read: a start that finds one
+// (RebuildInputs) advances the epoch, whatever the rules read before and after.
+const owedField = "owed"
+
+// OweConfig leaves such a mark in the transaction that saves the rules, for rules that are
+// in use only after they are saved: an epoch advanced here would be taken for answers of
+// the old ones.
+func OweConfig(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO viewer_policy_inputs(field,value,source) VALUES(?,?,?)`, owedField, rand.Text(), SourceConfig)
+	return err
+}
+
+// OwedConfig returns the marks there are. PublishConfig takes them away for whoever read
+// them before the rules it publishes.
+func OwedConfig(ctx context.Context, db *sql.DB) ([]string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT value FROM viewer_policy_inputs WHERE field=? AND source=?`, owedField, SourceConfig)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var owed []string
+	for rows.Next() {
+		var mark string
+		if err := rows.Scan(&mark); err != nil {
+			return nil, err
+		}
+		owed = append(owed, mark)
+	}
+	return owed, rows.Err()
+}
+
+// PublishConfig records the inputs of a newly published configuration, advances the epoch
+// and takes the marks owed away in one transaction (the config store's policy bump).
+func PublishConfig(ctx context.Context, db *sql.DB, in Inputs, owed ...string) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := PublishConfigTx(ctx, db, tx, in); err != nil {
+		return err
+	}
+	for _, mark := range owed {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM viewer_policy_inputs WHERE field=? AND value=? AND source=?`, owedField, mark, SourceConfig); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// PublishConfigTx is PublishConfig in the transaction that saves the change.
+func PublishConfigTx(ctx context.Context, db *sql.DB, tx *sql.Tx, in Inputs) error {
 	if err := AddInputs(ctx, db, tx, SourceConfig, in); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE viewer_policy_epoch SET generation=generation+1 WHERE id=1`); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := tx.ExecContext(ctx, `UPDATE viewer_policy_epoch SET generation=generation+1 WHERE id=1`)
+	return err
 }
 
 // Input sources.
@@ -185,7 +229,12 @@ type Rebuild struct {
 
 // RebuildInputs compares each source to durable state and publishes changed
 // dependencies together. Once all sources are known, remove the migration seed.
+// When nothing would change, as on a start with the same settings, it writes
+// nothing.
 func RebuildInputs(ctx context.Context, db *sql.DB, sources ...Rebuild) error {
+	if current, err := inputsCurrent(ctx, db, sources); err != nil || current {
+		return err
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -232,6 +281,45 @@ func RebuildInputs(ctx context.Context, db *sql.DB, sources ...Rebuild) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// inputsCurrent reports, from a read-only transaction, that RebuildInputs
+// would change nothing: every source read matches its stored rows, and the
+// migration seed is gone or stays because not every source is known.
+func inputsCurrent(ctx context.Context, db *sql.DB, sources []Rebuild) (bool, error) {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	complete := map[string]bool{}
+	for _, s := range sources {
+		if s.Read == nil {
+			continue
+		}
+		in, err := s.Read(ctx, tx)
+		if err != nil {
+			return false, err
+		}
+		stored, err := readInputs(ctx, tx, s.Source)
+		if err != nil {
+			return false, err
+		}
+		if !maps.Equal(stored, in) {
+			return false, nil
+		}
+		complete[s.Source] = true
+	}
+	if complete[SourceConfig] && complete[SourceSafety] && complete[SourceRules] {
+		var seeded int
+		if err := tx.QueryRowContext(ctx, `SELECT CASE WHEN EXISTS(SELECT 1 FROM viewer_policy_inputs WHERE source=?) THEN 1 ELSE 0 END`, sourceSeed).Scan(&seeded); err != nil {
+			return false, err
+		}
+		if seeded != 0 {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func readInputs(ctx context.Context, tx *sql.Tx, source string) (Inputs, error) {

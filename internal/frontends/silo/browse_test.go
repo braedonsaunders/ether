@@ -49,11 +49,11 @@ func TestHomeOnNowUsesGuideChannels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest("GET", "/api/v2/home/sections", nil)
+	r := httptest.NewRequest("GET", "/api/v2/home/sections?timezone=Europe/Paris", nil)
 	r.Header.Set("Authorization", "Bearer grant")
 	w := httptest.NewRecorder()
 	inst.Handler().ServeHTTP(w, r)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"section_type":"live"`) || !strings.Contains(w.Body.String(), `"title":"On Now"`) || !strings.Contains(w.Body.String(), `"title":"Evening News"`) || !strings.Contains(w.Body.String(), `"series_title":"2 News"`) || !strings.Contains(w.Body.String(), `"item_source":"live"`) {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"section_type":"live"`) || !strings.Contains(w.Body.String(), `"title":"On Now"`) || !strings.Contains(w.Body.String(), `"title":"News"`) || !strings.Contains(w.Body.String(), `"overview":"Evening News · 13:00–14:00"`) || strings.Contains(w.Body.String(), `"title":"2 News"`) || !strings.Contains(w.Body.String(), `"item_source":"live"`) {
 		t.Fatalf("on now %d %s", w.Code, w.Body.String())
 	}
 	id, err := ids.StringGUID(ids.Channel, "news")
@@ -82,8 +82,30 @@ func TestHomeNextUpReportsActualSource(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer grant")
 	w := httptest.NewRecorder()
 	inst.Handler().ServeHTTP(w, r)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"item_source":"next_up"`) {
-		t.Fatalf("next-up source: %d %s", w.Code, w.Body.String())
+	if w.Code != 200 {
+		t.Fatalf("next-up response: %d %s", w.Code, w.Body.String())
+	}
+	var body struct {
+		Sections []struct {
+			ID          string `json:"id"`
+			SectionType string `json:"section_type"`
+			Items       []struct {
+				ItemSource string `json:"item_source"`
+			} `json:"items"`
+		} `json:"sections"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode next-up response: %v", err)
+	}
+	if len(body.Sections) != 1 || body.Sections[0].ID != "next" {
+		t.Fatalf("expected the next-up section: %s", w.Body.String())
+	}
+	section := body.Sections[0]
+	if section.SectionType != "next_up" {
+		t.Errorf("next-up section type = %q, want next_up", section.SectionType)
+	}
+	if len(section.Items) != 1 || section.Items[0].ItemSource != "next_up" {
+		t.Errorf("expected a next-up item with source next_up: %s", w.Body.String())
 	}
 }
 
@@ -349,7 +371,9 @@ func TestEmptyHomeStaysOnExperienceRows(t *testing.T) {
 func TestBrowseAndMutationsUseViewer(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 5}
 	key := frontend.RatingKey(1000000000000001)
-	var played frontend.RatingKey
+	var played, dismissed frontend.RatingKey
+	var seen frontend.ContinueCard
+	var overtaken bool
 	var excluded bool
 	ident := frontendtest.Identity{ResolveFunc: func(_ context.Context, s string) (*frontend.Viewer, error) {
 		if s != "grant" {
@@ -381,6 +405,15 @@ func TestBrowseAndMutationsUseViewer(t *testing.T) {
 		}
 		played = k
 		return nil
+	}, DismissContinueFunc: func(_ context.Context, v *frontend.Viewer, k frontend.RatingKey, card frontend.ContinueCard) (bool, error) {
+		if v.ID != 5 {
+			t.Fatal("wrong dismissal owner")
+		}
+		if k != key {
+			return false, frontend.ErrNotFound
+		}
+		dismissed, seen = k, card
+		return !overtaken, nil
 	}, SetNotInterestedFunc: func(_ context.Context, v *frontend.Viewer, k frontend.RatingKey, on bool) error {
 		if v.ID != 5 {
 			t.Fatal("wrong exclusion owner")
@@ -396,7 +429,7 @@ func TestBrowseAndMutationsUseViewer(t *testing.T) {
 		t.Fatal(err)
 	}
 	call := func(method, path string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(method, path, nil)
+		r := httptest.NewRequest(method, path, strings.NewReader(`{"progress_updated_at":"2026-12-21T09:00:00.000Z","series_id":"series"}`))
 		r.Header.Set("Authorization", "Bearer grant")
 		w := httptest.NewRecorder()
 		inst.Handler().ServeHTTP(w, r)
@@ -441,6 +474,38 @@ func TestBrowseAndMutationsUseViewer(t *testing.T) {
 	}
 	if w := call("PUT", "/api/v2/not-interested/"+ids.RatingKeyGUID(key+1)); w.Code != 404 || excluded {
 		t.Fatalf("hidden exclusion %d", w.Code)
+	}
+	dismiss := func(surface string, k frontend.RatingKey, body string) int {
+		r := httptest.NewRequest("PUT", "/api/v2/home/dismissals/"+surface+"/"+ids.RatingKeyGUID(k), strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer grant")
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		return w.Code
+	}
+	if code := dismiss("next_up", key, `{"series_id":"show"}`); code != 204 || dismissed != key || !seen.ProgressAt.IsZero() {
+		t.Fatalf("next up dismissal %d %d %v", code, dismissed, seen)
+	}
+	at := time.Date(2026, 12, 21, 9, 10, 52, 543000000, time.UTC)
+	if code := dismiss("continue_watching", key, `{"progress_updated_at":"2026-12-21T09:10:52.543Z"}`); code != 204 || !seen.ProgressAt.Equal(at) {
+		t.Fatalf("continue dismissal %d %v", code, seen)
+	}
+	// A card overtaken by newer progress still answers 204, so the app reads
+	// Home again and shows the newer card.
+	overtaken = true
+	if code := dismiss("continue_watching", key, `{"progress_updated_at":"2026-12-21T09:10:52.543Z"}`); code != 204 {
+		t.Fatalf("overtaken dismissal %d", code)
+	}
+	if code := dismiss("watchlist", key, `{"series_id":"show"}`); code != 404 {
+		t.Fatalf("unknown dismissal surface %d", code)
+	}
+	if code := dismiss("next_up", key+1, `{"series_id":"show"}`); code != 404 {
+		t.Fatalf("hidden dismissal %d", code)
+	}
+	dismissed = 0
+	for surface, body := range map[string]string{"continue_watching": `{"series_id":"show"}`, "next_up": `{}`} {
+		if code := dismiss(surface, key, body); code != 422 || dismissed != 0 {
+			t.Fatalf("%s without its anchor: %d %d", surface, code, dismissed)
+		}
 	}
 }
 

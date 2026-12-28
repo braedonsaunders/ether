@@ -48,7 +48,7 @@ func TestRevealSeason(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res := resolver.New(nil, nil, nil, cfg, resolver.Options{})
+	res := resolver.New(nil, nil, nil, cfg, resolver.Options{Now: func() time.Time { return now }})
 	defer res.Close()
 
 	seedShow := func(tmdbID int64, name string, eps []core.Title) core.RatingKey {
@@ -148,9 +148,9 @@ func TestRevealSeason(t *testing.T) {
 			}, nil
 		case "Cunk on Cinema":
 			return []core.Release{
-				{ID: "cunk-e02", Name: "Cunk.on.Cinema.S01E02.1080p.WEB-DL.x264", Protocol: core.ProtocolTorrent, InfoHash: "hashe02", Indexer: "Tor", Size: 2 << 30},
+				{ID: "cunk-e02", Name: "Cunk.on.Cinema.S01E02.1080p.WEB-DL.x264-QUAY", PubDate: now, Protocol: core.ProtocolTorrent, InfoHash: "hashe02", Indexer: "Tor", Size: 2 << 30},
 				{ID: "cunk-pack", Name: "Cunk.on.Cinema.S01.1080p.WEB-DL.x264", Protocol: core.ProtocolTorrent, InfoHash: "hashpack", Indexer: "Tor", Size: 8 << 30},
-				{ID: "cunk-e04-nzb", Name: "Cunk.on.Cinema.S01E04.1080p.WEB-DL.x264", Protocol: core.ProtocolUsenet, Indexer: "NZB", Size: 2 << 30},
+				{ID: "cunk-e04-nzb", Name: "Cunk.on.Cinema.S01E04.1080p.WEB-DL.x264-QUAY", PubDate: now, Protocol: core.ProtocolUsenet, Indexer: "NZB", Size: 2 << 30},
 			}, nil
 		default:
 			return nil, nil
@@ -260,10 +260,11 @@ func TestRevealSeason(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cunkPage.Items) != 4 {
-		t.Fatalf("expected E01..E04 visible in Cunk S01, got %d (%+v)", len(cunkPage.Items), cunkPage.Items)
+	// E03 is only in a pack, and a pack shows no episode before its day.
+	if len(cunkPage.Items) != 3 {
+		t.Fatalf("expected E01, E02 and E04 visible in Cunk S01, got %d", len(cunkPage.Items))
 	}
-	for i, wantEp := range []int{1, 2, 3, 4} {
+	for i, wantEp := range []int{1, 2, 4} {
 		if cunkPage.Items[i].Episode != wantEp {
 			t.Fatalf("item[%d] episode=%d want %d", i, cunkPage.Items[i].Episode, wantEp)
 		}
@@ -274,7 +275,7 @@ func TestRevealSeason(t *testing.T) {
 
 	// Verified releases are retained for Play/version selection on revealed episodes.
 	svcCheck := newSvc()
-	for _, epNum := range []int{2, 3, 4} {
+	for _, epNum := range []int{2, 4} {
 		ep, err := cat.Get(ctx, core.EpisodeKey(100, 1, epNum))
 		if err != nil {
 			t.Fatal(err)
@@ -336,5 +337,66 @@ func TestEnsureEpisodeTargetUsenetRangePack(t *testing.T) {
 	}
 	if got.ID == "nzb-pack" || got.ID == "" {
 		t.Fatalf("ID = %q, want per-episode target release ID", got.ID)
+	}
+}
+
+type pausedRevealCatalog struct {
+	*fakeCatalog
+	lookup, episodes chan struct{}
+}
+
+func (c *pausedRevealCatalog) LatestStartedSeason(ctx context.Context, key core.RatingKey) (core.RatingKey, error) {
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-c.lookup:
+		return core.SeasonKey(key.TMDB(), 1), nil
+	}
+}
+
+func (c *pausedRevealCatalog) SeasonEpisodesAll(ctx context.Context, key core.RatingKey) ([]core.Title, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case c.episodes <- struct{}{}:
+		return nil, core.ErrNotFound
+	}
+}
+
+func TestSeasonRevealsIdleIncludesLookupAndDirectSeason(t *testing.T) {
+	x := setup(t)
+	defer x.s.Close()
+	cat := &pausedRevealCatalog{fakeCatalog: x.cat, lookup: make(chan struct{}), episodes: make(chan struct{})}
+	x.s.d.Catalog = cat
+	x.s.d.Search = func(context.Context, core.SearchRequest) ([]core.Release, error) { return nil, nil }
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	x.s.RevealTitleSeason(core.ShowKey(100))
+	done := x.s.SeasonRevealsIdle()
+	if done == nil {
+		t.Fatal("pending show lookup reported idle")
+	}
+	x.s.RevealSeason(ctx, core.SeasonKey(101, 1))
+	// Complete only the direct request. The first show is still resolving.
+	select {
+	case <-cat.episodes:
+	case <-ctx.Done():
+		t.Fatal("direct season check did not start")
+	}
+	close(cat.lookup)
+	select {
+	case <-done:
+		t.Fatal("idle before the resolved season check finished")
+	case <-cat.episodes:
+	case <-ctx.Done():
+		t.Fatal("resolved season check did not start")
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("season checks did not drain")
+	}
+	if x.s.SeasonRevealsIdle() != nil {
+		t.Fatal("finished season checks retained activity")
 	}
 }

@@ -12,11 +12,11 @@ import (
 
 // DiscoveryCandidate is local, name-based negative evidence only. It does not
 // certify quality or fetch a provider. Feed and playback share this policy.
-func (s *Service) DiscoveryCandidate(t *core.Title, r core.Release) string {
-	if s.stereoRelease(r) {
+func (s *Service) DiscoveryCandidate(ctx context.Context, t *core.Title, r core.Release) string {
+	if s.stereoRelease(ctx, r) {
 		return "3D copies require Play Version"
 	}
-	return sourceSuitability(r, t, s.ProfileForTitle(context.Background(), feedClient, nil, t), false)
+	return sourceSuitability(r, t, s.ProfileForTitle(ctx, feedClient, nil, t), false)
 }
 
 func sourceSuitability(r core.Release, t *core.Title, p core.QualityProfile, explicit bool) string {
@@ -37,7 +37,7 @@ func sourceSuitabilityWithLanguages(r core.Release, t *core.Title, p core.Qualit
 		// screeners, R5s and workprints all play only where it is on.
 		switch {
 		case info.Source == core.SourceCam || r.Info.Source == core.SourceCam:
-			return "cam not allowed"
+			return camNotAllowed
 		case info.Source == core.SourceScreener || r.Info.Source == core.SourceScreener:
 			return "screener not allowed"
 		}
@@ -150,3 +150,5 @@ func (s *Service) knownUnavailableSince(ctx context.Context, keys []core.RatingK
 	}
 	return out
 }
+
+const camNotAllowed = "cam not allowed"

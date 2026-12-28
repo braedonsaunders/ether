@@ -3,12 +3,16 @@ package personalize
 import (
 	"context"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/state"
-	"github.com/braedonsaunders/ether/internal/store"
+	"math/rand/v2"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/state"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestDiscoveryStickyShowDismissalAndViewerIsolation(t *testing.T) {
@@ -43,6 +47,60 @@ func TestDiscoveryStickyShowDismissalAndViewerIsolation(t *testing.T) {
 		t.Fatalf("show duplicated %v", filtered)
 	}
 }
+
+func TestDiscoveryContinueBatchesUniqueShowsAndReadsLiveDismissals(t *testing.T) {
+	ctx := reqmemo.With(t.Context())
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cat := newFakeCatalog(testNow)
+	show, _ := core.AllocatedKey(core.KindShow, 1)
+	firstKey, _ := core.AllocatedKey(core.KindEpisode, 1)
+	secondKey, _ := core.AllocatedKey(core.KindEpisode, 2)
+	first := core.Title{Key: firstKey, ShowKey: show, Type: core.TypeEpisode, ContentRating: "PG"}
+	second := core.Title{Key: secondKey, ShowKey: show, Type: core.TypeEpisode, ContentRating: "PG"}
+	movie := core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, ContentRating: "PG"}
+	cat.set(first)
+	titles := append([]core.Title{first, second, movie}, slices.Repeat([]core.Title{second}, 400)...)
+	titles = append(titles,
+		core.Title{Key: core.MovieKey(2), Type: core.TypeMovie, Adult: true},
+		core.Title{Key: core.MovieKey(3), Type: core.TypeMovie, ContentRating: "R"},
+	)
+	d := NewDiscovery(db, cat, nil, func(_ context.Context, _ *core.User, title *core.Title) bool {
+		return title.Key != firstKey
+	})
+	check := func(uid int64, scoped bool, want ...core.RatingKey) {
+		t.Helper()
+		readCtx, stats := store.WithQueryStats(ctx)
+		viewer := &core.User{ID: uid, MaxContentRating: "PG"}
+		var rows []core.Title
+		if scoped {
+			rows = d.FilterContinueScoped(readCtx, viewer, titles)
+		} else {
+			rows = d.FilterContinue(readCtx, viewer, titles)
+		}
+		var keys []core.RatingKey
+		for _, row := range rows {
+			keys = append(keys, row.Key)
+		}
+		if !slices.Equal(keys, want) || stats.Queries() != 1 || stats.Writes() != 0 {
+			t.Fatalf("viewer %d scoped=%v: keys=%v want=%v statements=%v", uid, scoped, keys, want, stats.Statements())
+		}
+	}
+	check(1, false, secondKey, movie.Key)
+	if err := d.RemoveContinue(ctx, 1, firstKey); err != nil {
+		t.Fatal(err)
+	}
+	check(1, false, movie.Key)
+	check(2, true, firstKey, movie.Key)
+	if err := d.RestoreContinue(ctx, 1, firstKey); err != nil {
+		t.Fatal(err)
+	}
+	check(1, false, secondKey, movie.Key)
+}
+
 func TestDiscoveryReviewRespectsYearCompletionAndSafety(t *testing.T) {
 	ctx := context.Background()
 	db, e := store.OpenMemory(ctx)
@@ -141,6 +199,88 @@ func TestYearInReviewSkipsAlreadyPresentedShowBeforeLookup(t *testing.T) {
 	}
 	if calls := cat.callCount("get") - before; calls != 2 {
 		t.Fatalf("got %d title loads for one show, want first episode + show only", calls)
+	}
+}
+
+// reviewCatalog counts the stored rows that are read.
+type reviewCatalog struct {
+	*fakeCatalog
+	read int
+}
+
+func (c *reviewCatalog) CachedVisibilityRows(_ context.Context, keys []core.RatingKey, _ core.TitleFacts) (map[core.RatingKey]core.Title, error) {
+	c.dataMu.RLock()
+	defer c.dataMu.RUnlock()
+	out := map[core.RatingKey]core.Title{}
+	for _, t := range c.resolve(keys) {
+		out[t.Key] = t
+	}
+	c.read += len(out)
+	return out, nil
+}
+
+// Somebody has seen many episodes of a few shows. The row of Home has the shows of the latest five
+// hundred that may be shown, by the latest episode that may be, and reads little more than
+// one episode for each show.
+func TestYearInReviewReadsOneEpisodeOfEachShow(t *testing.T) {
+	const shows, episodes = 40, 40
+	db, err := store.OpenMemory(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cat := &reviewCatalog{fakeCatalog: newFakeCatalog(testNow)}
+	st := state.New(db, state.Options{})
+	tx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for i := range int64(shows) {
+		cat.set(core.Title{Key: core.ShowKey(9100 + i), Type: core.TypeShow, Title: fmt.Sprint("Show ", i), Adult: i == 5})
+	}
+	random := rand.New(rand.NewPCG(3, 4))
+	var plays []core.Title // the latest first
+	for n := range shows * episodes {
+		show := int64(random.IntN(shows))
+		ep := core.Title{Key: core.EpisodeKey(9100+show, 1, n+1), ShowKey: core.ShowKey(9100 + show), Type: core.TypeEpisode}
+		// The latest of one show may not be shown. It still has its place by the next.
+		ep.Adult = show == 7 && n >= shows*episodes-600
+		cat.set(ep)
+		at := time.Date(2026, 9, 1, 0, n, 0, 0, time.UTC)
+		if _, err := tx.ExecContext(t.Context(), `INSERT INTO state_history(user_id,rating_key,viewed_at,completed) VALUES(1,?,?,1)`, int64(ep.Key), at.UnixNano()); err != nil {
+			t.Fatal(err)
+		}
+		plays = append(plays, ep)
+	}
+	slices.Reverse(plays)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for _, limit := range []int{12, 200} {
+		var want []core.RatingKey
+		for _, ep := range plays[:512] {
+			if !ep.Adult && ep.ShowKey != core.ShowKey(9105) && !slices.Contains(want, ep.ShowKey) && len(want) < limit {
+				want = append(want, ep.ShowKey)
+			}
+		}
+		d := NewDiscovery(db, cat, st, nil)
+		d.now = func() time.Time { return time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC) }
+		cat.read = 0
+		hub, err := d.yearInReview(t.Context(), &core.User{ID: 1}, 2026, limit, true, "", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []core.RatingKey
+		for _, item := range hub.Items {
+			got = append(got, item.Key)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("limit %d: %v, want %v", limit, got, want)
+		}
+		if most := 2*shows + 2*30; cat.read > most {
+			t.Errorf("limit %d: %d stored titles were read, at most %d were needed", limit, cat.read, most)
+		}
 	}
 }
 

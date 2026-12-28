@@ -12,9 +12,11 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/trackprefs"
 )
 
@@ -31,6 +33,12 @@ type AutomaticPlayback struct {
 	Preferences                Preferences
 	Streams                    []core.StreamInfo
 	Release                    string
+	// Foreground marks a play response that waits for the lookup. The queue
+	// and the decision of one Play share a single allowance per lookup.
+	Foreground  bool
+	RequestedAt time.Time // when that Play arrived
+	// Searching reports when the search that a Play waits for has begun.
+	Searching func(began time.Time)
 }
 
 // NeededAutomaticLanguages is conservative when playback or language evidence is
@@ -127,6 +135,11 @@ type AutomaticTarget struct {
 	Attach  func(context.Context, AutomaticPlayback, core.StreamInfo) error
 	// NoMatch reports an affirmative lookup miss, including one still in backoff.
 	NoMatch func(string)
+	// Source lets NapiProjekt read the playing file's hash
+	// ranges. Without it only cached hashes are used.
+	Source         *AutomaticSource
+	PreparedSource PreparedTrackSource
+	UsePrepared    func(context.Context, AutomaticPlayback, core.StreamInfo) error
 }
 
 var errAutomaticProviderPaused = errors.New("automatic subtitle provider paused")
@@ -177,6 +190,14 @@ func sameAutomaticPlayback(expected, current AutomaticPlayback) bool {
 }
 
 func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBudget, target AutomaticTarget, p AutomaticPlayback, lang string) error {
+	if target.UsePrepared != nil {
+		if track, ok := s.preparedAutomaticTrack(ctx, p, target.PreparedSource, lang); ok {
+			return target.UsePrepared(ctx, p, track)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	attach := func(st core.StreamInfo) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -212,76 +233,171 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		_ = budget.finish(finishCtx, attempt, status, lookupKey)
 		s.log.Info("automatic subtitle", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "status", status)
 	}
-	ctx = context.WithValue(ctx, automaticHTTPKey{}, budget)
-	candidates, err := s.searchProviders(ctx, p.Title, lang, p.Release, hash, size)
-	if errors.Is(err, errAutomaticProviderPaused) {
-		finish("paused")
-		return nil
-	}
-	if err != nil {
+	fail := func(c *Candidate, err error) {
+		s.warnAutomaticFailure(p.Viewer, p.Title.Key, lang, c, err)
 		finish("error")
-		return err
 	}
-	chosen, fallback := automaticCandidate(p.Release, lang, p.Preferences, candidates)
-	if fallback {
-		s.log.Info("automatic subtitle nearest release", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "release", chosen.Release)
-	}
-	if chosen == nil {
+	if s.preparedTrackMiss(p, target.PreparedSource, lang) {
 		finish("no_match")
 		if target.NoMatch != nil {
 			target.NoMatch(lang)
 		}
 		return nil
 	}
-	current, err := target.Current(ctx)
+	ctx = context.WithValue(ctx, automaticHTTPKey{}, budget)
+	ctx = withAutomaticSource(ctx, target.Source)
+	candidates, err := s.searchProviders(ctx, p.Title, lang, p.Release, hash, size)
+	if errors.Is(err, errAutomaticProviderPaused) {
+		finish("paused")
+		return nil
+	}
 	if err != nil {
-		finish("cancelled")
+		fail(nil, err)
 		return err
 	}
-	if !sameAutomaticPlayback(p, current) || !slices.Contains(NeededAutomaticLanguages(current), lang) {
-		finish("cancelled")
-		return core.ErrSourceChanged
-	}
-	id := cacheID(p.Title, chosen.languageMatch.actual, chosen.FileID)
-	if !s.cached(id, "srt") || !s.cached(id, "vtt") {
-		ok, err = budget.Spend(ctx, attempt, s.now(), chosen.ProviderID == "opensubtitles")
-		if err != nil || !ok {
+	var spent bool
+	var failed error
+	// One reservation covers the attempt. A file that cannot be fetched or read
+	// gives way to the next match, so one bad file does not leave the viewer
+	// without a subtitle that another provider has.
+	for range maxAutomaticFiles {
+		chosen, fallback := automaticCandidate(p.Release, lang, p.Preferences, candidates)
+		if chosen == nil {
+			break
+		}
+		if fallback {
+			s.log.Info("automatic subtitle nearest release", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "release", chosen.Release)
+		}
+		current, err := target.Current(ctx)
+		if err != nil {
 			finish("cancelled")
 			return err
 		}
-		downloadCtx, err := s.pickPluginSubtitle(ctx, p.Title, *chosen)
-		if err == nil {
-			_, err = s.fetchAndCache(downloadCtx, id, *chosen, p.Title.Key)
+		if !sameAutomaticPlayback(p, current) || !slices.Contains(NeededAutomaticLanguages(current), lang) {
+			finish("cancelled")
+			return core.ErrSourceChanged
 		}
-		if err != nil {
-			if errors.Is(err, ErrQuota) {
-				finish("quota")
-			} else {
-				finish("error")
+		id := cacheID(p.Title, chosen.languageMatch.actual, chosen.FileID)
+		if !s.cached(id, "srt") || !s.cached(id, "vtt") {
+			if spent && budget.fallbackPaused(ctx, *chosen, s.now()) {
+				candidates = withoutFailedCandidate(candidates, *chosen)
+				continue
 			}
+			if !spent {
+				spent, err = budget.Spend(ctx, attempt, s.now(), chosen.ProviderID == "opensubtitles")
+				if err != nil || !spent {
+					finish("cancelled")
+					return err
+				}
+			}
+			downloadCtx, err := s.pickPluginSubtitle(ctx, p.Title, *chosen)
+			if err == nil {
+				_, err = s.fetchAndCache(downloadCtx, id, *chosen, p.Title.Key)
+			}
+			if err != nil {
+				s.warnAutomaticFailure(p.Viewer, p.Title.Key, lang, chosen, err)
+				failed = settlingFailure(failed, err)
+				if ctx.Err() != nil {
+					break
+				}
+				candidates = withoutFailedCandidate(candidates, *chosen)
+				continue
+			}
+		}
+		sel, err = s.recordAutomaticSelection(p.Title, lang, cacheRelease, p.Preferences, *chosen, id)
+		if err != nil {
+			fail(chosen, err)
 			return err
 		}
+		if err = attach(sidecarStream(0, sel.languageOr(lang), sel)); err != nil {
+			finish("cancelled")
+			return err
+		}
+		finish("attached")
+		return nil
 	}
-	sel = selection{ProviderTitle: chosen.Provider, ID: id, FileID: chosen.FileID, Language: chosen.languageMatch.actual, LookupLanguage: lang, Release: chosen.Release, At: s.now().UTC(), Forced: chosen.Forced, SDH: chosen.HearingImp, Preference: prefSig(p.Preferences)}
-	path := s.indexPath(p.Title, lang, cacheRelease, p.Preferences)
-	if err = os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		finish("error")
+	if failed == nil {
+		finish("no_match")
+		if target.NoMatch != nil {
+			target.NoMatch(lang)
+		}
+		return nil
+	}
+	s.settleAutomaticDownload(ctx, budget, attempt, failed)
+	return failed
+}
+
+// maxAutomaticFiles bounds the files one attempt asks for.
+const maxAutomaticFiles = 3
+
+// withoutFailedCandidate drops the file that failed. OpenSubtitles counts every
+// download against a small daily quota, so one attempt asks it only once.
+func withoutFailedCandidate(candidates []Candidate, failed Candidate) []Candidate {
+	return slices.DeleteFunc(slices.Clone(candidates), func(c Candidate) bool {
+		return c.ProviderID == failed.ProviderID && (c.FileID == failed.FileID || c.ProviderID == "opensubtitles")
+	})
+}
+
+// settlingFailure picks the failure that settles an attempt in which no file
+// worked, from the one picked so far and the next: a refusal, which is the one
+// to count, before a file that could not be read, and that before a service
+// that was not asked. Of two alike, the first.
+func settlingFailure(failed, err error) error {
+	weight := func(err error) int {
+		var refused *refusedError
+		switch {
+		case err == nil:
+			return 0
+		case !errors.As(err, &refused):
+			return 2
+		case refused.unasked:
+			return 1
+		}
+		return 3
+	}
+	if weight(err) > weight(failed) {
 		return err
+	}
+	return failed
+}
+
+// settleAutomaticDownload records why a download brought no file. The request is
+// counted already (Spend), so a refusal that can't be stored costs a try, never
+// allows one.
+func (s *Service) settleAutomaticDownload(ctx context.Context, budget *AutomaticBudget, a AutomaticAttempt, err error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), automaticStatusTimeout)
+	defer cancel()
+	var refused *refusedError
+	if errors.As(err, &refused) {
+		_ = budget.refused(ctx, a, refused, s.now())
+		return
+	}
+	_ = budget.Finish(ctx, a, "error")
+}
+
+// warnAutomaticFailure logs why an automatic subtitle ended in an error. c is
+// nil when the search itself failed. A failed request quotes its URL, and a
+// download link is a credential, so URLs are removed.
+func (s *Service) warnAutomaticFailure(viewer int64, key core.RatingKey, lang string, c *Candidate, err error) {
+	attrs := []any{"viewer", viewer, "key", key, "language", lang}
+	if c != nil {
+		attrs = append(attrs, "provider", c.ProviderID, "file", c.FileID)
+	}
+	s.log.Warn("automatic subtitle failed", append(attrs, "error", logredact.SourceError(err))...)
+}
+
+// recordAutomaticSelection indexes a cached automatic match for the release it
+// was chosen for, so later plays list the file without asking a provider.
+func (s *Service) recordAutomaticSelection(title *core.Title, lang, cacheRelease string, prefs Preferences, c Candidate, id string) (selection, error) {
+	sel := selection{ProviderTitle: c.Provider, ID: id, FileID: c.FileID, Language: c.languageMatch.actual, LookupLanguage: lang, Release: c.Release, At: s.now().UTC(), Forced: c.Forced, SDH: c.HearingImp, Preference: prefSig(prefs)}
+	path := s.indexPath(title, lang, cacheRelease, prefs)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return selection{}, err
 	}
 	raw, _ := json.Marshal(sel)
 	s.pickMu.Lock()
-	err = s.writeIndexFile(path, raw)
-	s.pickMu.Unlock()
-	if err != nil {
-		finish("error")
-		return err
-	}
-	if err = attach(sidecarStream(0, sel.languageOr(lang), sel)); err != nil {
-		finish("cancelled")
-		return err
-	}
-	finish("attached")
-	return nil
+	defer s.pickMu.Unlock()
+	return sel, s.writeIndexFile(path, raw)
 }
 
 // Search ranks the list by hash, release and language. Keep its first
@@ -295,7 +411,7 @@ func automaticCandidate(release, lang string, prefs Preferences, candidates []Ca
 		if c.languageMatch.tier == 0 {
 			c.languageMatch = matchProviderLanguage(searchLanguages(lang), c.Language)
 		}
-		if c.AITranslated || c.languageMatch.tier == 0 || !selectionSatisfies(selection{Forced: c.Forced, SDH: c.HearingImp}, prefs) {
+		if c.Machine() || c.languageMatch.tier == 0 || !selectionSatisfies(selection{Forced: c.Forced, SDH: c.HearingImp}, prefs) {
 			continue
 		}
 		if c.HashMatch {

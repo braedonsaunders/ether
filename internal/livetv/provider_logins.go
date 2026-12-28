@@ -190,30 +190,173 @@ func matchLoginLineup(primary, extra []Channel) (map[string]string, error) {
 	return out, nil
 }
 
-func (s *Service) writeLoginStreams(ctx context.Context, tx *sql.Tx, src Source) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM livetv_login_streams WHERE source_id=?`, src.ID); err != nil {
-		return err
+// writeLoginStreams makes the stored stream addresses of a source's further
+// logins equal the fetched ones. Only what changed is written, new addresses
+// before old ones go. Sealing is randomised, so addresses are compared opened.
+func (s *Service) writeLoginStreams(ctx context.Context, write guideImportWriter, size func() int, src Source, storage string) (changed bool, err error) {
+	type row struct{ login, key, sealed string }
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT login_id,stream_key,url FROM livetv_login_streams WHERE source_id=?`, storage)
+	if err != nil {
+		return false, err
 	}
-	for id, streams := range src.loginStreams {
+	defer rows.Close()
+	same := map[[2]string]bool{}
+	var gone, fresh []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.login, &r.key, &r.sealed); err != nil {
+			return false, err
+		}
+		raw, wanted := src.loginStreams[r.login][r.key]
+		if !wanted {
+			gone = append(gone, r)
+			continue
+		}
+		old, _, err := config.OpenWith(s.o.Sealer, r.sealed, "livetv_login_streams", src.ID, r.login, r.key)
+		same[[2]string{r.login, r.key}] = err == nil && old == raw
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	rows.Close()
+	for login, streams := range src.loginStreams {
 		for key, raw := range streams {
-			sealed, err := config.SealWith(s.o.Sealer, raw, "livetv_login_streams", src.ID, id, key)
+			if same[[2]string{login, key}] {
+				continue
+			}
+			sealed, err := config.SealWith(s.o.Sealer, raw, "livetv_login_streams", src.ID, login, key)
 			if err != nil {
-				return err
+				return false, err
 			}
-			if _, err = tx.ExecContext(ctx, `INSERT INTO livetv_login_streams(source_id,login_id,stream_key,url) VALUES(?,?,?,?)`, src.ID, id, key, sealed); err != nil {
-				return err
-			}
+			fresh = append(fresh, row{login, key, sealed})
 		}
 	}
-	return nil
+	written := func(int) { changed = true }
+	if err := writeGuideRows(write, size, fresh, func(tx *sql.Tx, rows []row) error {
+		args := make([]any, 0, len(rows)*4)
+		for _, r := range rows {
+			args = append(args, storage, r.login, r.key, r.sealed)
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO livetv_login_streams(source_id,login_id,stream_key,url) VALUES `+batchValues("(?,?,?,?)", len(rows))+`
+			ON CONFLICT(source_id,login_id,stream_key) DO UPDATE SET url=excluded.url`, args...)
+		return err
+	}, written); err != nil {
+		return changed, err
+	}
+	err = writeGuideRows(write, size, gone, func(tx *sql.Tx, rows []row) error {
+		args := []any{storage}
+		for _, r := range rows {
+			args = append(args, r.login, r.key)
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM livetv_login_streams WHERE source_id=? AND (login_id,stream_key) IN (`+batchValues("(?,?)", len(rows))+`)`, args...)
+		return err
+	}, written)
+	return changed, err
 }
 
 type loginPool struct {
 	mu       sync.Mutex
 	live     map[string]*loginLease
 	failed   map[string]time.Time
+	full     map[string]time.Duration // the rest of a full one, which ends with a stream on it
 	claiming map[string]chan struct{}
+	accounts map[string]*ProviderAccount // read since the last import (recheckLogin)
+	silent   map[string]time.Time        // when a source's panel last didn't answer that
 }
+
+// newest is what the provider last said of a sign-in.
+func (p *loginPool) newest(login string, imported *ProviderAccount) *ProviderAccount {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if a := p.accounts[login]; a != nil && imported != nil && a.CheckedAt.After(imported.CheckedAt) {
+		return a
+	}
+	return imported
+}
+
+// loginRecheckAfter is how old a provider's count of open connections may be before it
+// refuses somebody, and loginRecheckWait how long they wait for a new one.
+const (
+	loginRecheckAfter = 10 * time.Second
+	loginRecheckWait  = 4 * time.Second
+	loginRecheckLeast = time.Second // less than this is no question
+)
+
+// recheckLogin asks an Xtream panel once more how many connections a sign-in has open,
+// when its last count is all that keeps a stream from it. That count comes with an
+// import, hours ago. A stream that ran then, one of Ether's own above all, stood in it
+// until the next one, and a sign-in for one stream stayed full all that time. It is nil
+// when there is nothing newer. A panel that doesn't answer keeps nobody out: the
+// stream itself then tells.
+func (s *Service) recheckLogin(ctx context.Context, src *Source, source string, login ProviderLogin, known *ProviderAccount) *ProviderAccount {
+	if src.Auth == nil || src.Auth.Type != "xtream" || known == nil || s.o.Now().Sub(known.CheckedAt) < loginRecheckAfter {
+		return nil
+	}
+	auth := *src.Auth
+	if login.ID != "primary" {
+		auth.Username, auth.Password = login.Username, login.Password
+	}
+	// One wait for the whole tune, and one for a panel, however many sign-ins it has.
+	p := &s.loginPool
+	p.mu.Lock()
+	at, quiet := p.silent[source]
+	p.mu.Unlock()
+	left := loginRecheckWait
+	tx, _ := ctx.Value(deviceSwitchKey{}).(*deviceSwitch)
+	if tx != nil {
+		left -= time.Duration(tx.asked.Load())
+	}
+	var now *ProviderAccount
+	var err error
+	quiet = quiet && s.o.Now().Sub(at) < loginRecheckAfter
+	if !quiet && left < loginRecheckLeast {
+		// This tune has waited enough for other providers. It goes on as if this one
+		// were silent, but nothing is known of it and nothing is kept.
+		again := *known
+		again.ActiveConnections, again.CheckedAt = 0, s.o.Now().UTC()
+		return &again
+	}
+	if !quiet {
+		began := time.Now()
+		ask, cancel := context.WithTimeout(ctx, left)
+		now, _, err = newXtreamAPI(s, &auth).account(ask, s.o.Now())
+		cancel()
+		if tx != nil {
+			tx.asked.Add(int64(time.Since(began)))
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		p.mu.Lock()
+		if now != nil {
+			delete(p.silent, source)
+		} else {
+			if p.silent == nil {
+				p.silent = map[string]time.Time{}
+			}
+			p.silent[source] = s.o.Now()
+		}
+		p.mu.Unlock()
+	}
+	refused := now != nil && err != nil
+	if now == nil {
+		s.o.Logger.Debug("livetv: provider did not say how many connections are open", "source", source)
+		again := *known
+		again.ActiveConnections, again.CheckedAt = 0, s.o.Now().UTC()
+		now = &again
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.accounts == nil {
+		p.accounts = map[string]*ProviderAccount{}
+	}
+	p.accounts[source+"\x00"+login.ID] = now
+	if refused {
+		return nil // expired or disabled meanwhile
+	}
+	return now
+}
+
 type loginLease struct {
 	source, login, accountID, key, holder, raw string
 	slot, limit, refs, number                  int
@@ -250,6 +393,7 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 		if p.live == nil {
 			p.live = map[string]*loginLease{}
 			p.failed = map[string]time.Time{}
+			p.full = map[string]time.Duration{}
 			p.claiming = map[string]chan struct{}{}
 		}
 		if l := p.live[key]; l != nil && !l.lost.Load() {
@@ -283,6 +427,7 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 	for key, until := range p.failed {
 		if !now.Before(until) {
 			delete(p.failed, key)
+			delete(p.full, key)
 		}
 	}
 	p.mu.Unlock()
@@ -330,7 +475,7 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 			} else {
 				streamKey := tapKey(raw, nil)
 				var sealed string
-				if err := s.o.DB.QueryRowContext(ctx, `SELECT url FROM livetv_login_streams WHERE source_id=? AND login_id=? AND stream_key=?`, source, candidate.ID, streamKey).Scan(&sealed); err != nil {
+				if err := s.o.DB.QueryRowContext(ctx, `SELECT url FROM livetv_login_streams WHERE source_id=`+guideStorageParam()+` AND login_id=? AND stream_key=?`, source, candidate.ID, streamKey).Scan(&sealed); err != nil {
 					if errors.Is(err, sql.ErrNoRows) {
 						continue
 					}
@@ -366,7 +511,13 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 			r.mu.Unlock()
 		}
 		holder := randomID()
-		slot, err := s.claimLoginSlot(ctx, source, slotLogin, holder, a, limit, unmanaged)
+		a = p.newest(source+"\x00"+candidate.ID, a)
+		slot, reported, err := s.claimLoginSlot(ctx, source, slotLogin, holder, a, limit, unmanaged)
+		if err == nil && slot < 0 && reported {
+			if a = s.recheckLogin(ctx, src, source, candidate, a); a != nil {
+				slot, _, err = s.claimLoginSlot(ctx, source, slotLogin, holder, a, limit, unmanaged)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -397,14 +548,16 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 
 // Count and claim in the same transaction so different inputs and nodes
 // cannot both consume the last slot when some capacity is reserved.
-func (s *Service) claimLoginSlot(ctx context.Context, source, login, holder string, account *ProviderAccount, limit, unmanaged int) (int, error) {
+//
+// full tells that only the provider's own count left no slot.
+func (s *Service) claimLoginSlot(ctx context.Context, source, login, holder string, account *ProviderAccount, limit, unmanaged int) (slot int, full bool, err error) {
 	tx, err := s.o.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return -1, err
+		return -1, false, err
 	}
 	defer tx.Rollback()
 	if err := store.LockKey(ctx, store.DialectOf(s.o.DB), tx, "livetv-login:"+source+":"+login); err != nil {
-		return -1, err
+		return -1, false, err
 	}
 	now := time.Now()
 	var ours, reportedOurs int
@@ -415,26 +568,26 @@ func (s *Service) claimLoginSlot(ctx context.Context, source, login, holder stri
 		checkedAt = account.CheckedAt.UnixMilli()
 	}
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(CASE WHEN claimed_ms>0 AND claimed_ms<? THEN 1 END) FROM livetv_login_slots WHERE source_id=? AND login_id=? AND until_ms>?`, checkedAt, source, login, now.UnixMilli()).Scan(&ours, &reportedOurs); err != nil {
-		return -1, err
+		return -1, false, err
 	}
 	// A claim made after the panel check cannot be part of its count.
 	if ours+max(unmanaged, reported-reportedOurs) >= limit {
-		return -1, nil
+		return -1, ours+unmanaged < limit, nil
 	}
-	for slot := 0; slot < limit; slot++ {
+	for slot = 0; slot < limit; slot++ {
 		result, err := tx.ExecContext(ctx, `INSERT INTO livetv_login_slots(source_id,login_id,slot,holder,until_ms,claimed_ms) VALUES(?,?,?,?,?,?) ON CONFLICT(source_id,login_id,slot) DO UPDATE SET holder=excluded.holder,until_ms=excluded.until_ms,claimed_ms=excluded.claimed_ms WHERE livetv_login_slots.until_ms<=?`, source, login, slot, holder, now.Add(45*time.Second).UnixMilli(), now.UnixMilli(), now.UnixMilli())
 		if err != nil {
-			return -1, err
+			return -1, false, err
 		}
 		n, err := result.RowsAffected()
 		if err != nil {
-			return -1, err
+			return -1, false, err
 		}
 		if n != 0 {
-			return slot, tx.Commit()
+			return slot, false, tx.Commit()
 		}
 	}
-	return -1, nil
+	return -1, false, nil
 }
 
 func (s *Service) renewLogin(ctx context.Context, l *loginLease) {
@@ -493,7 +646,16 @@ func (s *Service) releaseLogin(l *loginLease) {
 	if p.live[l.key] == l {
 		delete(p.live, l.key)
 	}
+	account := l.source + "\x00" + l.accountID
+	room := p.full[account] > 0 && !l.lost.Load()
+	if room {
+		delete(p.failed, account)
+		delete(p.full, account)
+	}
 	p.mu.Unlock()
+	if room {
+		s.bumpHealthRevision()
+	}
 	l.cancel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -502,21 +664,51 @@ func (s *Service) releaseLogin(l *loginLease) {
 	// away from another process.
 	_, _ = s.o.DB.ExecContext(ctx, `DELETE FROM livetv_login_slots WHERE source_id=? AND login_id=? AND slot=? AND holder=?`, l.source, l.login, l.slot, l.holder)
 }
-func (s *Service) failedLogin(l *loginLease) {
+
+// setLoginAside gives a sign-in the provider refused to no new stream for a
+// while. Streams that run on it go on. A full one is free again as soon as one of
+// them ends.
+func (s *Service) setLoginAside(l *loginLease, pause time.Duration, full bool) {
 	if l == nil {
 		return
 	}
-	failedUntil := time.Now().Add(time.Minute)
+	until := time.Now().Add(pause)
 	p := &s.loginPool
 	p.mu.Lock()
-	p.failed[l.source+"\x00"+l.accountID] = failedUntil
+	account := l.source + "\x00" + l.accountID
+	p.failed[account] = until
+	delete(p.full, account)
+	if full {
+		p.full[account] = pause
+	}
 	l.lost.Store(true)
 	for g := range l.grants {
 		g.cancel()
 	}
 	p.mu.Unlock()
 	s.bumpHealthRevision()
-	s.noteHealthExpiry(failedUntil)
+	s.noteHealthExpiry(until)
+}
+
+// roomSoon reports a sign-in of the source on which a stream has just ended,
+// and which the provider still called full.
+func (s *Service) roomSoon(source string) bool {
+	p := &s.loginPool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for account, pause := range p.full {
+		if pause == endedLoginPause && strings.HasPrefix(account, source+"\x00") && time.Now().Before(p.failed[account]) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) failedLogin(l *loginLease) {
+	if l == nil {
+		return
+	}
+	s.setLoginAside(l, time.Minute, false)
 	// Persist a safe status for the source card. Compare-and-swap preserves a
 	// simultaneous owner edit or refresh on another node.
 	ctx, cancel := context.WithTimeout(s.serviceContext(), 2*time.Second)
@@ -612,20 +804,26 @@ func (s *Service) cachedPrimaryLineup(ctx context.Context, src *Source, cause er
 	for _, c := range cs {
 		guide.Channels[c.GuideID] = c
 	}
-	rows, err = s.o.DB.QueryContext(ctx, `SELECT data FROM livetv_programmes WHERE source_id=?`, src.ID)
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return Fetched{}, err
+	}
+	rows, err = s.o.DB.QueryContext(ctx, `SELECT `+form.guide()+`,`+form.data()+` FROM `+form.sourceRows(), src.ID)
 	if err != nil {
 		return Fetched{}, err
 	}
 	for rows.Next() {
 		var b []byte
 		var p Programme
-		if err = rows.Scan(&b); err == nil {
-			err = json.Unmarshal(b, &p)
+		var channel string
+		if err = rows.Scan(&channel, &b); err == nil {
+			err = decodeAiring(b, &p)
 		}
 		if err != nil {
 			rows.Close()
 			return Fetched{}, err
 		}
+		p.ChannelID = channel
 		guide.Programmes = append(guide.Programmes, p)
 	}
 	err = rows.Err()

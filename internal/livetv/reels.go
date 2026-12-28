@@ -2,7 +2,7 @@ package livetv
 
 import (
 	"context"
-	"sort"
+	"slices"
 	"time"
 )
 
@@ -54,7 +54,7 @@ func (s *Service) ensureChannelReels(ctx context.Context, c Channel) {
 		}
 		id := look.ReelID
 		s.mu.Lock()
-		_, loaded := s.reelSnapshots[id]
+		loaded := s.reelSnapshots[id] != nil && !s.reelsStale[id]
 		s.mu.Unlock()
 		if loaded {
 			continue
@@ -68,10 +68,20 @@ func (s *Service) ensureChannelReels(ctx context.Context, c Channel) {
 		if s.reelSnapshots == nil {
 			s.reelSnapshots = map[string]*ReelSnapshot{}
 		}
-		if _, exists := s.reelSnapshots[id]; !exists {
-			s.reelSnapshots[id] = &snapshot
-		}
+		s.reelSnapshots[id] = &snapshot
+		delete(s.reelsStale, id)
 		s.mu.Unlock()
+	}
+}
+
+// staleReels has every reel read again before its next use. They stay until then: a
+// guide that was being made just then came out without its commercials.
+func (s *Service) staleReels() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reelsStale = make(map[string]bool, len(s.reelSnapshots))
+	for id := range s.reelSnapshots {
+		s.reelsStale[id] = true
 	}
 }
 
@@ -108,6 +118,7 @@ func (s *Service) refreshReels() {
 				s.reelSnapshots = map[string]*ReelSnapshot{}
 			}
 			s.reelSnapshots[id] = &snapshot
+			delete(s.reelsStale, id)
 			s.mu.Unlock()
 		}
 	}
@@ -120,10 +131,10 @@ func (c Channel) reelItems(at time.Time, budget time.Duration) []Item {
 	if target <= 0 {
 		target = 60 * time.Second
 	}
-	pool := append([]ReelClip(nil), c.reel.Clips...)
+	pool := c.reel.Clips
 	if c.reel.Order == "shuffle" {
-		sort.SliceStable(pool, func(i, j int) bool {
-			return stepHash(c.Seed, int64(len(pool)), at.UnixNano()+int64Hash(pool[i].ID)) < stepHash(c.Seed, int64(len(pool)), at.UnixNano()+int64Hash(pool[j].ID))
+		pool = orderBy(pool, func(clip ReelClip) uint64 {
+			return stepHash(c.Seed, int64(len(c.reel.Clips)), at.UnixNano()+int64Hash(clip.ID))
 		})
 	}
 	var out []Item
@@ -162,6 +173,88 @@ func (c Channel) reelItems(at time.Time, budget time.Duration) []Item {
 	}
 	return out
 }
+
+// reelRepeat is the owner's least time between two runs of one commercial.
+func (c Channel) reelRepeat() time.Duration {
+	repeat := time.Duration(0)
+	if c.reel != nil {
+		repeat = c.reel.Repeat
+	}
+	if c.Look != nil && c.Look.BreakPattern != nil {
+		repeat = max(repeat, time.Duration(c.Look.BreakPattern.NoRepeatMinutes)*time.Minute)
+	}
+	return repeat
+}
+
+// commercialsWithin fills a gap with the moments and with commercials between them.
+// The bumpers give way when no commercial fits beside them.
+func (c Channel) commercialsWithin(moments []Item, at time.Time, gap time.Duration) []Item {
+	hasClip := func(items []Item) bool {
+		return slices.ContainsFunc(items, func(item Item) bool { return item.ReelClipID != "" })
+	}
+	filled := c.fillWithReel(moments, at, gap)
+	if len(moments) > 0 && !hasClip(filled) {
+		if clips := c.fillWithReel(nil, at, gap); hasClip(clips) {
+			return clips
+		}
+	}
+	return filled
+}
+
+// fillWithReel fills what the moments leave of a gap with whole commercials, on
+// a channel that has them, as far as the owner's rule against repeats allows. A
+// clip doesn't follow itself while another one fits.
+func (c Channel) fillWithReel(moments []Item, at time.Time, gap time.Duration) []Item {
+	look, h := c.Look, c.momentHistory
+	if look == nil || c.clipDuration == nil || c.reel == nil || h == nil || len(c.reel.Clips) == 0 || at.Before(c.reel.Anchor) ||
+		look.BreakPattern == nil && (look.Breaks != "between" || look.BreakContent != "reel") {
+		return moments
+	}
+	repeat := c.reelRepeat()
+	place, cursor := len(moments), at
+	for i, item := range moments {
+		gap -= time.Duration(item.DurationMS) * time.Millisecond
+		if item.ReelClipID != "" {
+			place = i + 1
+		}
+	}
+	last := ""
+	for i, item := range moments[:place] {
+		cursor = cursor.Add(time.Duration(item.DurationMS) * time.Millisecond)
+		if i == place-1 {
+			last = item.ReelClipID
+		}
+	}
+	var clips []Item
+	for len(clips) < 1000 {
+		best, bestRank := -1, 0
+		for n := range c.reel.Clips {
+			i := (h.next + n) % len(c.reel.Clips)
+			clip := c.reel.Clips[i]
+			played, ok := h.last[clip.ID]
+			if clip.Duration <= 0 || clip.Duration > gap || !h.limits.allows(clip.ID, cursor) || ok && repeat > 0 && cursor.Sub(played) < repeat {
+				continue
+			}
+			rank := 1
+			if clip.ID != last {
+				rank = 2
+			}
+			if rank > bestRank {
+				best, bestRank = i, rank
+			}
+		}
+		if best < 0 {
+			break
+		}
+		clip := c.reel.Clips[best]
+		clips = append(clips, Item{Slate: "reel", Title: clip.Name, DurationMS: clip.Duration.Milliseconds(), ReelID: c.reel.ID, ReelClipID: clip.ID})
+		h.last[clip.ID], h.next, last = cursor, (best+1)%len(c.reel.Clips), clip.ID
+		h.limits.record(clip.ID, cursor, repeat)
+		cursor, gap = cursor.Add(clip.Duration), gap-clip.Duration
+	}
+	return slices.Concat(moments[:place], clips, moments[place:])
+}
+
 func int64Hash(id string) int64 {
 	var h uint64 = 1469598103934665603
 	for i := range id {

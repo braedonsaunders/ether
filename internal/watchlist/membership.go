@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -19,11 +21,19 @@ func (s *Service) Membership(ctx context.Context, userID int64, key core.RatingK
 	if userID <= 0 || !key.Valid() {
 		return false, nil, core.ErrUnauthorized
 	}
-	var count int
+	change, waits := s.waiting(userID)[key.String()]
+	if waits && !change.On {
+		return false, nil, nil
+	}
+	var count, manual int
 	var added sql.NullInt64
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*),MAX(added) FROM watchlist_items WHERE user_id=? AND item_key=?`, userID, key).Scan(&count, &added)
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*),MAX(added),COUNT(CASE WHEN source='manual' THEN 1 END) FROM watchlist_items WHERE user_id=? AND item_key=?`, userID, key).Scan(&count, &added, &manual)
 	if err != nil {
 		return false, nil, err
+	}
+	if waits && manual == 0 {
+		at := time.Unix(change.At.Unix(), 0).UTC()
+		return true, &at, nil
 	}
 	if count == 0 {
 		return false, nil, nil
@@ -51,6 +61,11 @@ func (s *Service) MembershipPage(ctx context.Context, viewer *core.User, offset,
 	if offset < 0 || limit < 1 || limit > 200 || offset > int(^uint(0)>>1)-limit {
 		return frontend.PersonalListPage{}, core.ErrNotAvailable
 	}
+	waiting := s.waiting(viewer.ID)
+	read, from := limit+1, offset
+	if len(waiting) > 0 {
+		read, from = math.MaxInt32, 0 // the page is cut from the whole list
+	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT w.item_key,w.title,EXISTS (
 			SELECT 1 FROM watchlist_items ready
@@ -61,38 +76,71 @@ func (s *Service) MembershipPage(ctx context.Context, viewer *core.User, offset,
 			WHERE other.user_id=w.user_id AND other.item_key=w.item_key
 			AND (other.added>w.added OR (other.added=w.added AND other.source<w.source))
 		)
-		ORDER BY w.added DESC,w.item_key,w.source LIMIT ? OFFSET ?`, viewer.ID, limit+1, offset)
+		ORDER BY w.added DESC,w.item_key,w.source LIMIT ? OFFSET ?`, viewer.ID, read, from)
 	if err != nil {
 		return frontend.PersonalListPage{}, err
 	}
 	defer rows.Close()
 	page := frontend.PersonalListPage{Titles: map[core.RatingKey]core.Title{}, Badges: map[core.RatingKey]string{}}
-	seen := 0
 	labels, now := watchlistLabels(language), s.o.Now()
+	type saved struct {
+		key       core.RatingKey
+		raw       string
+		title     core.Title
+		available bool
+	}
+	var list []saved
 	for rows.Next() {
-		if seen == limit {
-			page.NextOffset = offset + seen
-			break
-		}
-		seen++
-		var key core.RatingKey
-		var raw string
-		var available bool
-		if err := rows.Scan(&key, &raw, &available); err != nil {
+		var item saved
+		if err := rows.Scan(&item.key, &item.raw, &item.available); err != nil {
 			return frontend.PersonalListPage{}, err
 		}
-		var title core.Title
-		if err := json.Unmarshal([]byte(raw), &title); err != nil {
+		list = append(list, item)
+	}
+	if err := rows.Err(); err != nil {
+		return frontend.PersonalListPage{}, err
+	}
+	if len(waiting) > 0 {
+		added, gone, err := s.waitingItems(ctx, viewer.ID, waiting, 0)
+		if err != nil {
 			return frontend.PersonalListPage{}, err
 		}
-		if title.Key != key || !s.allowedForSet(viewer, &title) {
+		front := make([]saved, len(added))
+		for i, item := range added {
+			front[i] = saved{key: item.Title.Key, title: item.Title, available: !item.AvailableAt.IsZero()}
+		}
+		list = append(front, slices.DeleteFunc(list, func(item saved) bool { return gone[item.key] })...)
+		list = list[min(offset, len(list)):]
+	}
+	if len(list) > limit {
+		list = list[:limit]
+		page.NextOffset = offset + limit
+	}
+	for i := range list {
+		if list[i].raw == "" {
+			continue
+		}
+		if err := json.Unmarshal([]byte(list[i].raw), &list[i].title); err != nil {
+			return frontend.PersonalListPage{}, err
+		}
+	}
+	list = slices.DeleteFunc(list, func(item saved) bool { return item.title.Key != item.key })
+	// The page's titles are checked against one read of policy evidence.
+	titles := make([]core.Title, len(list))
+	for i := range list {
+		titles[i] = list[i].title
+	}
+	policyCtx := s.policyFor(ctx, viewer, titles)
+	for _, item := range list {
+		title, key := item.title, item.title.Key
+		if !s.allowedForSet(policyCtx, viewer, &title) {
 			continue
 		}
 		page.Keys = append(page.Keys, key)
 		page.Titles[key] = title
-		if !available || !title.IsReleased(now) {
+		if !item.available || !title.IsReleased(now) {
 			page.Badges[key] = labels.badge
 		}
 	}
-	return page, rows.Err()
+	return page, nil
 }

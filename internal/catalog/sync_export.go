@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -55,6 +56,7 @@ type storedSet struct {
 	ids       []uint32
 	pop       []float64
 	browsable []bool
+	recent    []bool // released within newReleaseWindow, or not yet
 	seen      []bool
 }
 
@@ -90,17 +92,18 @@ func (c *Catalog) loadStoredSet(ctx context.Context, tv bool) (*storedSet, error
 	lo, hi := kindRange(tv)
 	s := &storedSet{}
 	last := int64(lo)
+	since := c.now().Add(-newReleaseWindow - 24*time.Hour).Unix() // a day more, as a sync isn't on the minute
 	for {
-		rows, err := c.db.QueryContext(ctx, `SELECT key, popularity, browsable FROM catalog_titles WHERE key>? AND key<? ORDER BY key LIMIT ?`, last, int64(hi), storedSetChunk)
+		rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT key, popularity, browsable, released_ts FROM catalog_titles WHERE key>? AND key<? ORDER BY key LIMIT ?`, last, int64(hi), storedSetChunk)
 		if err != nil {
 			return nil, err
 		}
 		n := 0
 		for rows.Next() {
-			var key int64
+			var key, released int64
 			var pop float64
 			var browsable int
-			if err := rows.Scan(&key, &pop, &browsable); err != nil {
+			if err := rows.Scan(&key, &pop, &browsable, &released); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -113,6 +116,7 @@ func (c *Catalog) loadStoredSet(ctx context.Context, tv bool) (*storedSet, error
 			s.ids = append(s.ids, uint32(id))
 			s.pop = append(s.pop, pop)
 			s.browsable = append(s.browsable, browsable != 0)
+			s.recent = append(s.recent, released > since)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
@@ -207,7 +211,7 @@ func (c *Catalog) runExportPass(ctx context.Context, tv bool) (*exportPass, erro
 				stored.seen[j] = true
 				key := titleKey(tv, row.ID)
 				old := stored.pop[j]
-				if !popularityMatters(cuts, old, row.Popularity, ratingExact(key, now)) {
+				if !popularityMatters(cuts, old, row.Popularity, stored.recent[j], ratingExact(key, now)) {
 					return nil
 				}
 				if !stored.browsable[j] && cfg.MinPopularity > 0 && old < cfg.MinPopularity && row.Popularity >= cfg.MinPopularity {
@@ -297,6 +301,10 @@ type popWriter struct {
 	pending []popUpdate
 	limit   int
 	written int
+
+	// A test's clock, and its runs of a turn.
+	now func() time.Time
+	run func(context.Context, func(context.Context, *sql.Tx) error) error
 }
 
 type popUpdate struct {
@@ -307,7 +315,7 @@ type popUpdate struct {
 func (w *popWriter) add(ctx context.Context, key core.RatingKey, pop float64) error {
 	w.pending = append(w.pending, popUpdate{key, pop})
 	if w.limit <= 0 {
-		w.limit = popWriteBatch
+		w.limit = popWriteStart
 	}
 	if len(w.pending) >= w.limit {
 		return w.flush(ctx)
@@ -317,8 +325,12 @@ func (w *popWriter) add(ctx context.Context, key core.RatingKey, pop float64) er
 
 // popWriteBatch: a popularity update rewrites one row and the entries of
 // the indexes holding popularity, so batches are larger than a full
-// upsert's; the hold-time rule below still shrinks them on a slow disk.
-const popWriteBatch = 1000
+// upsert's. The first is small and the hold-time rule below grows them, because
+// on a slow disk a large one would hold the writer for a minute.
+const (
+	popWriteStart = 64
+	popWriteBatch = 1000
+)
 
 func (w *popWriter) flush(ctx context.Context) error {
 	if len(w.pending) == 0 {
@@ -336,30 +348,68 @@ func (w *popWriter) flush(ctx context.Context) error {
 		}
 		return 0
 	})
-	started := time.Now()
-	tx, err := w.c.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, `UPDATE catalog_titles SET popularity=? WHERE key=? AND popularity<>?`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for _, u := range w.pending {
-		if _, err := stmt.ExecContext(ctx, u.pop, int64(u.key), u.pop); err != nil {
-			return fmt.Errorf("catalog: export popularity %d: %w", u.key, err)
+	for len(w.pending) > 0 {
+		if err := w.write(ctx); err != nil {
+			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	return nil
+}
+
+// write stores the first of the pending popularities in one turn at the writer.
+// The turn ends once it has held the writer long enough, and what it has stored
+// by then stays. Where the index pages come from a slow disk one title can take
+// a tenth of a second, half of it in the commit: a turn that had to store all of
+// them was rolled back for every waiting save, and the next began with the first
+// title again. So a turn that gave way is also followed by one half as large.
+func (w *popWriter) write(ctx context.Context) error {
+	began := time.Now()
+	batch := w.pending[:min(len(w.pending), max(w.limit, 1))]
+	titles := make([]savedTitle, len(batch))
+	for i, u := range batch {
+		titles[i] = savedTitle{key: u.key, popularity: u.pop, votes: -1}
+	}
+	w.c.readTitlesAhead(ctx, titles)
+	read := time.Since(began)
+	now, run := w.now, w.run
+	if now == nil {
+		now = time.Now
+	}
+	if run == nil {
+		run = w.c.runWriteChunk
+	}
+	var started time.Time
+	stored, most := 0, 2*len(batch)
+	err := run(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		turn := now()
+		if started.IsZero() {
+			started = turn // a run that gave way counts too
+		}
+		stored, most = 0, max(most/2, 1)
+		stmt, err := tx.PrepareContext(ctx, `UPDATE catalog_titles SET popularity=? WHERE key=? AND popularity<>?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, u := range batch[:min(len(batch), most)] {
+			if _, err := stmt.ExecContext(ctx, u.pop, int64(u.key), u.pop); err != nil {
+				return fmt.Errorf("catalog: export popularity %d: %w", u.key, err)
+			}
+			if stored++; now().Sub(turn) >= syncWriteHold {
+				break
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	w.c.writeGen.Add(1)
-	w.written += len(w.pending)
-	w.limit = nextBatch(w.limit, len(w.pending), time.Since(started), popWriteBatch)
-	w.pending = w.pending[:0]
-	return nil
+	w.written += stored
+	held := now().Sub(started)
+	w.limit = nextBatch(w.limit, stored, held, popWriteBatch)
+	w.pending = w.pending[:copy(w.pending, w.pending[stored:])]
+	return w.c.restAfter(w.c.resting(ctx), read+held)
 }
 
 // promoteKeys makes stored titles browsable that now meet the browse bar
@@ -374,11 +424,12 @@ func (c *Catalog) promoteKeys(ctx context.Context, keys []core.RatingKey) (int, 
 		for i, k := range chunk {
 			args[i] = int64(k)
 		}
-		rows, err := c.db.QueryContext(ctx, `SELECT key, type, popularity, vote_count, released_ts, adult FROM catalog_titles WHERE browsable=0 AND key IN (`+placeholders(len(chunk))+`)`, args...)
+		rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT key, type, popularity, vote_count, released_ts, adult FROM catalog_titles WHERE browsable=0 AND key IN (`+placeholders(len(chunk))+`)`, args...)
 		if err != nil {
 			return promoted, err
 		}
 		var promote []any
+		var promoteKeys []core.RatingKey
 		for rows.Next() {
 			var key, releasedTS int64
 			var typ string
@@ -393,6 +444,7 @@ func (c *Catalog) promoteKeys(ctx context.Context, keys []core.RatingKey) (int, 
 			}
 			if MeetsThreshold(c.config(), t, now) {
 				promote = append(promote, key)
+				promoteKeys = append(promoteKeys, t.Key)
 			}
 		}
 		rows.Close()
@@ -405,7 +457,7 @@ func (c *Catalog) promoteKeys(ctx context.Context, keys []core.RatingKey) (int, 
 		if err := store.WaitWALBudget(ctx, c.db); err != nil {
 			return promoted, err
 		}
-		res, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET browsable=1, added_at=CASE WHEN added_at=0 THEN ? ELSE added_at END WHERE browsable=0 AND key IN (`+placeholders(len(promote))+`)`,
+		res, err := c.execTitleUpdate(ctx, promoteKeys, nil, `UPDATE catalog_titles SET browsable=1, added_at=CASE WHEN added_at=0 THEN ? ELSE added_at END WHERE browsable=0 AND key IN (`+placeholders(len(promote))+`)`,
 			append([]any{now.Unix()}, promote...)...)
 		if err != nil {
 			return promoted, err
@@ -432,7 +484,7 @@ func (c *Catalog) promoteReleased(ctx context.Context) (int, error) {
 	for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow} {
 		afterTS, afterKey := since, int64(0)
 		for {
-			rows, err := c.db.QueryContext(ctx, `SELECT key, released_ts FROM catalog_titles
+			rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT key, released_ts FROM catalog_titles
 				WHERE type=? AND browsable=0 AND released_ts<=? AND (released_ts>? OR (released_ts=? AND key>?))
 				ORDER BY released_ts, key LIMIT 500`, string(typ), now, afterTS, afterTS, afterKey)
 			if err != nil {
@@ -465,7 +517,10 @@ func (c *Catalog) promoteReleased(ctx context.Context) (int, error) {
 	}
 	if reconsider != "" {
 		// Keep any newer request made while this pass was in flight.
-		if _, err := c.db.ExecContext(ctx, `DELETE FROM catalog_meta WHERE k=? AND v=?`, reconsiderReleasedMeta, reconsider); err != nil {
+		if err := c.retryCatalogWrite(ctx, func(ctx context.Context) error {
+			_, err := store.WorkDB(ctx, c.db).ExecContext(ctx, `DELETE FROM catalog_meta WHERE k=? AND v=?`, reconsiderReleasedMeta, reconsider)
+			return err
+		}); err != nil {
 			return total, err
 		}
 	}

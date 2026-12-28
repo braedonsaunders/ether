@@ -21,6 +21,7 @@ export interface TitleCard {
   summary?: string;
   poster?: string;
   backdrop?: string;
+  networkTile?: boolean;
   rating?: number;
   voteCount?: number;
   popularity?: number;
@@ -41,7 +42,14 @@ export interface ShowOrderCard extends TitleCard {
 export interface TitleDetail extends TitleCard {
   isReleased: boolean;
   episodeOrder?: EpisodeOrderDetails;
+  /** Plugin children can project as episodes without TV episode numbering. */
+  episodeNumbering?: boolean;
+  musicTrack?: { artist?: string; album?: string; number?: number };
+  audiobookPart?: { author?: string; book?: string; number?: number };
   imdbId?: string;
+  tvdbId?: number;
+  /** The show an episode belongs to. */
+  showKey?: string;
   cast?: { id: number; name: string; role?: string; image?: string }[];
   directors?: { id: number; name: string; image?: string }[];
   keywords?: { id: number; name: string }[] | string[];
@@ -111,7 +119,14 @@ const RULE_FIELDS = [
   "displayAddedAt",
 ] as const;
 export type RuleField =
-  (typeof RULE_FIELDS)[number] | `browse:${string}` | "group" | "viewer" | "library" | "tag";
+  | (typeof RULE_FIELDS)[number]
+  | `browse:${string}`
+  | "group"
+  | "viewer"
+  | "library"
+  | "tag"
+  | "seasonNumber"
+  | "seasonTitle";
 
 const RULE_OPS = [
   "is",
@@ -189,14 +204,13 @@ export type CollectionSort =
 
 export type Refresh = "live" | "hourly" | "daily" | "weekly";
 export type ArtworkMode = "auto" | "collage" | "backdrop" | "tmdb" | "custom";
-export type DeviceClass = "tv" | "mobile" | "web" | "desktop";
-
 export type PluginCollectionKind = `plugin:${string}:${string}`;
 
 export type CollectionOrder =
   "existing" | "alphabetical" | "newest" | "updated" | "size" | "custom";
 
 export interface CollectionSpec {
+  key?: string;
   watchOrder?: boolean;
   sortTitle?: string;
   favorite?: boolean;
@@ -230,6 +244,8 @@ export interface CollectionSpec {
   templateId?: string;
   updatedAt?: string;
   lastBuiltAt?: string;
+  /** A list that has never been built, while it is being filled or after it could not be. */
+  fill?: { running?: boolean; stored: number; total: number; reason?: string; nextAt?: string };
   itemCount?: number;
   warnings?: string[];
   /** Optional folder name grouping collections in the console and frontends. */
@@ -357,6 +373,7 @@ export interface AddonCatalogImportItem {
 }
 
 export interface AddonCatalogImportRequest {
+  lan?: boolean;
   url?: string;
   addonId?: string;
   folder?: string;
@@ -526,6 +543,7 @@ interface ViewerActivity {
 
 export interface ViewerDetail extends Viewer {
   profilePinRequired?: boolean;
+  defaultVelaSkinId?: string;
   recent: ViewerActivity[];
 }
 
@@ -555,8 +573,6 @@ export interface TasteProfile {
   };
   overrides: TasteOverride[];
 }
-
-export type Daypart = "morning" | "afternoon" | "evening" | "late";
 
 interface RankerFeature {
   name: string;

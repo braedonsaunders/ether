@@ -34,24 +34,24 @@ func (d historyDimension) expression(alias string) string {
 }
 
 func init() {
-	var old, sqlite, postgres strings.Builder
+	var old, postgres strings.Builder
 	for _, dim := range historyDimensions {
 		index := `stats_history_search_` + dim.name
 		key := dim.expression("") + `,started DESC`
 		old.WriteString(`CREATE INDEX ` + index + ` ON stats_plays(` + key + `);` + "\n")
-		sqlite.WriteString(`DROP INDEX ` + index + `;`)
 		postgres.WriteString(`DROP INDEX ` + index + `;`)
 		for _, population := range []struct{ suffix, where string }{
 			{"", historyRecorded}, {"_refused", historyRefused},
 		} {
 			create := `CREATE INDEX ` + index + population.suffix + ` ON stats_plays(` + key
-			sqlite.WriteString(create + `,user_id,watched_ms,completed) WHERE ` + population.where + `;`)
 			postgres.WriteString(create + `) INCLUDE (user_id,watched_ms,completed) WHERE ` + population.where + `;`)
 		}
 	}
-	store.Register("stats", 31, old.String())
+	// SQLite builds them after the server listens: stats_history_indexes. A beta's of /31
+	// are dropped by /39.
+	store.Register("stats", 31, `SELECT 1;`)
 	store.RegisterDialect("stats", 31, store.Postgres, old.String()+namematch.PostgresFoldFunction())
-	store.Register("stats", 34, sqlite.String())
+	store.Register("stats", 34, `SELECT 1;`)
 	store.RegisterDialect("stats", 34, store.Postgres, postgres.String())
 }
 
@@ -75,8 +75,18 @@ func (f historyFilter) listClause() string {
 	return f.clause
 }
 
-func (s *Service) historySearch(ctx context.Context, tx *sql.Tx, d store.Dialect, needle string) (historyFilter, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT dimension,label,folded,plays FROM stats_history_labels`)
+// labels says the label dictionary counts every play (historyLabelsBackfill),
+// asked before tx began.
+func (s *Service) historySearch(ctx context.Context, tx *sql.Tx, d store.Dialect, needle string, labels bool) (historyFilter, error) {
+	query := `SELECT dimension,label,folded,plays FROM stats_history_labels`
+	if !labels { // An upgrade is still counting the labels.
+		var labels []string
+		for _, dim := range historyDimensions {
+			labels = append(labels, `SELECT '`+dim.name+`' AS dimension,`+dim.expression("")+` AS label,CAST(NULL AS TEXT) AS folded,COUNT(*) AS plays FROM stats_plays GROUP BY 2`)
+		}
+		query = strings.Join(labels, " UNION ALL ")
+	}
+	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
 		return historyFilter{}, err
 	}

@@ -46,8 +46,8 @@ const (
 )
 
 type MutationResult struct {
-	Saved        bool
-	TraktLinked  bool
+	Saved bool
+	// TraktPending says that Trakt has refused an earlier change, which Ether tries again.
 	TraktPending bool
 }
 
@@ -56,15 +56,19 @@ var (
 	errWatchlistLookup       = errors.New("title lookup failed")
 )
 
-// Mutate changes local membership first and attempts delivery of this title
-// only. Other imported sources remain authoritative on their next sync.
+// Mutate changes local membership; Trakt is told of this title behind the answer. Other
+// imported sources remain authoritative on their next sync.
 func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, add bool, source MutationSource) (MutationResult, error) {
 	var result MutationResult
 	if u == nil {
 		return result, core.ErrUnauthorized
 	}
+	// A native personal video has no catalogue identity to put on a watchlist.
+	if key.IsLocalFileKey() {
+		return result, core.ErrNotFound
+	}
 
-	writer, canPush := s.o.Trakt.(traktWriter)
+	_, canPush := s.o.Trakt.(traktWriter)
 	var title *core.Title
 	if add || source == CatalogWrite {
 		if s.o.Catalog == nil {
@@ -78,7 +82,7 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 		if err != nil {
 			return result, fmt.Errorf("%w: %w", errWatchlistLookup, err)
 		}
-		if !s.allowed(u, title) {
+		if !s.allowed(ctx, u, title) {
 			return result, core.ErrNotFound
 		}
 		if source == CatalogWrite && !traktTitle(title) {
@@ -86,62 +90,25 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 		}
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	change := core.ListChange{Subject: key.String(), On: add, At: s.o.Now().UTC()}
+	if title != nil {
+		raw, err := json.Marshal(title)
+		if err != nil {
+			return result, err
+		}
+		change.Note = string(raw)
+	}
+	was, err := s.Contains(ctx, u.ID, key)
 	if err != nil {
 		return result, err
 	}
-	defer tx.Rollback()
-
-	if !add && source == MembershipWrite && canPush {
-		title, err = removalTitle(ctx, tx, u.ID, key)
-		if err != nil {
-			return result, err
-		}
-	}
-	push := canPush && traktTitle(title)
-	var raw []byte
-	if add || push {
-		raw, err = json.Marshal(title)
-		if err != nil {
-			return result, err
-		}
-	}
-
-	var added bool
-	if add {
-		added, err = s.storeAdd(ctx, tx, u.ID, manualWrite, key, string(raw))
-	} else {
-		err = removeMembership(ctx, tx, u.ID, key)
-	}
-	if err != nil {
-		return result, err
-	}
-	var revision string
-	if push {
-		revision, err = queueTraktWrite(ctx, tx, u.ID, key, manualWrite, string(raw), add)
-		if err != nil {
-			return result, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
+	if err := s.changeList(ctx, u.ID, change); err != nil {
 		return result, err
 	}
 	s.gen.Add(1)
-	if added {
-		s.queueAdded(u.ID, key)
-	}
-	if add && s.o.OnAdded != nil {
-		s.o.OnAdded()
-	}
-
+	s.afterStored(changedTitle{viewer: u.ID, key: key, on: add, isNew: add && !was})
 	result.Saved = add
-	if push {
-		var pushErr error
-		result.TraktLinked, result.TraktPending, pushErr = s.deliverTraktWrite(ctx, writer, u.ID, key, revision)
-		if pushErr != nil {
-			s.o.Logger.Warn("watchlist Trakt write pending", "user", u.ID, "item", key, "err", pushErr)
-		}
-	}
+	result.TraktPending = canPush && s.traktBehind(ctx, u.ID)
 	return result, nil
 }
 
@@ -230,6 +197,38 @@ func (s *Service) deliverTraktWrite(ctx context.Context, writer traktWriter, uid
 	_, releaseErr := s.db.ExecContext(finishCtx, `UPDATE watchlist_trakt_writes SET lease='',lease_until=0 WHERE user_id=? AND item_key=? AND lease=?`,
 		uid, key, lease)
 	return linked, true, errors.Join(err, releaseErr)
+}
+
+// retryDueTraktWrites retries the manual Trakt writes that are due, for
+// the viewers that have any: a pass with watchlist sync off reads nothing
+// per viewer.
+func (s *Service) retryDueTraktWrites(ctx context.Context) {
+	if _, ok := s.o.Trakt.(traktWriter); !ok {
+		return
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT user_id FROM watchlist_trakt_writes WHERE source=? AND lease_until<=? ORDER BY user_id`, manualWrite, s.o.Now().Unix())
+	if err != nil {
+		s.o.Logger.Warn("watchlist could not read pending Trakt writes", "err", err)
+		return
+	}
+	var users []int64
+	for rows.Next() {
+		var uid int64
+		if err = rows.Scan(&uid); err != nil {
+			break
+		}
+		users = append(users, uid)
+	}
+	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
+		s.o.Logger.Warn("watchlist could not read pending Trakt writes", "err", err)
+		return
+	}
+	for _, uid := range users {
+		if ctx.Err() != nil {
+			return
+		}
+		s.retryTraktWrites(ctx, uid, manualWrite)
+	}
 }
 
 func (s *Service) retryTraktWrites(ctx context.Context, uid int64, source string) {

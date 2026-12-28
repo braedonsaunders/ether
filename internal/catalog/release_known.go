@@ -15,23 +15,28 @@ import (
 // the no-episode series fallback must use this same predicate.
 const knownReleaseSQL = `release_known=1`
 
-// indexedBy pins a SQLite query on catalog_titles to index (" INDEXED BY
-// index "). PostgreSQL has no INDEXED BY clause; the same predicate selects
-// the index there. While the tier migration swaps catalog_titles the pinned
-// indexes are rebuilt under their names, and queries go unpinned.
-func (c *Catalog) indexedBy(index string) string {
-	if c.db == nil || store.DialectOf(c.db) == store.Postgres || c.tier.hintsOff.Load() {
+// knownAfterSQL asks alias for a known release, for a question that also asks
+// for one after the date. The column is computed from the whole row; a date
+// after zero says the same from the index alone.
+func (c *Catalog) knownAfterSQL(alias string, date int64) string {
+	if date > 0 && store.DialectOf(c.db) == store.SQLite {
 		return ""
 	}
-	if c.titleIndexesSwapped.Load() {
-		for _, s := range titleIndexSwaps {
-			if s.old == index {
-				index = s.replacement
-				break
-			}
-		}
+	return alias + ".release_known=1 AND "
+}
+
+// indexedBy pins a SQLite query to an index. PostgreSQL has no INDEXED BY
+// clause.
+// A zero-value Catalog is used by SQLite migration and restore callbacks,
+// which run without a live catalog.
+func (c *Catalog) indexedBy(index string) string {
+	if store.DialectOf(c.db) == store.Postgres {
+		return ""
 	}
-	if index == "" {
+	if serving, retired := retiredTitleIndexes[index]; retired {
+		index = serving
+	}
+	if missing := c.titleIndexesMissing.Load(); index == "" || missing != nil && (*missing)[index] {
 		return ""
 	}
 	return " INDEXED BY " + index + " "

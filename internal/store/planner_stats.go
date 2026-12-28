@@ -40,6 +40,49 @@ func init() {
 	RegisterDialect("planner_statistics", 1, Postgres, `SELECT 1;`)
 }
 
+// searchInnerTables names the tables in which FTS5 keeps the search tables.
+//
+// The one with the data has no index, so optimize never calls it stale, and it is empty
+// when a database is new. ANALYZE then recorded two rows for it, for good. FTS5 removes
+// the pieces it has merged with DELETE ... WHERE id>=? AND id<=?, and of two rows SQLite
+// reads all rather than seek. With 190,000 rows a merge of 64 pages took 2.7 s instead of
+// 0.02 s, and a save that merged held the writer for two minutes. Without statistics
+// SQLite takes a table for large and seeks. Only FTS5 plans with these tables, always by
+// their keys, so none of them needs any.
+const searchInnerTables = `SELECT f.name||s.value FROM main.sqlite_schema f CROSS JOIN json_each('["_data","_idx","_content","_docsize","_config"]') s
+ WHERE f.type='table' AND f.sql LIKE 'CREATE VIRTUAL TABLE%USING fts5%'`
+
+// forgetSearchStatistics removes what is recorded for searchInnerTables. Every start asks:
+// a tool of the owner's, or an older Ether, may have recorded it again.
+func forgetSearchStatistics(ctx context.Context, db *sql.DB) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	var recorded bool
+	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name='sqlite_stat1')`).Scan(&recorded); err != nil || !recorded {
+		return err
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM main.sqlite_stat1 WHERE tbl IN (`+searchInnerTables+`))`).Scan(&recorded); err != nil || !recorded {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, `DELETE FROM main.sqlite_stat1 WHERE tbl IN (`+searchInnerTables+`)`); err != nil {
+		return err
+	}
+	if err := reloadStatistics(ctx, conn); err != nil {
+		return err
+	}
+	// Every other connection reads the schema again now. This one changed it itself, and
+	// keeps the numbers it has: it closes.
+	return conn.Raw(func(dc any) error {
+		if c, ok := dc.(*stmtConn); ok {
+			c.retireWithCheckout()
+		}
+		return nil
+	})
+}
+
 // RefreshStatistics gives complete planner statistics to every table whose
 // statistics are stale, in SQLite's own terms: an index without statistics,
 // or a row count ten times larger or smaller than they record. It returns
@@ -157,10 +200,9 @@ const maintenanceHold = 10 * time.Minute
 var dbGates sync.Map // weak.Pointer[sql.DB] -> *writeGate
 
 // gateOfDB is db's write gate, or nil where writes are ungated
-// (PostgreSQL, in-memory). The gate outlives the connection used to
+// (PostgreSQL, in-memory). The gate outlives the checkout used to
 // find it: gates are process-wide per database file. The result is
-// cached per *sql.DB so hot callers (BackgroundWrite) do not check out
-// pooled connections or open extra SQLite connections during a burst.
+// cached per *sql.DB for hot callers (BackgroundWrite).
 func gateOfDB(ctx context.Context, db *sql.DB) *writeGate {
 	if db == nil {
 		return nil
@@ -201,11 +243,13 @@ func MaintenanceHold(ctx context.Context, db *sql.DB) (func(), error) {
 	return func() { once.Do(func() { gate.endMaintenance() }) }, nil
 }
 
+// connGate is the write gate of the database conn belongs to. It takes no
+// SQLite connection from the pool to find out.
 func connGate(conn *sql.Conn) *writeGate {
 	var gate *writeGate
 	_ = conn.Raw(func(dc any) error {
 		if c, ok := dc.(*stmtConn); ok {
-			gate = c.gate
+			gate = c.fileGate()
 		}
 		return nil
 	})
@@ -226,6 +270,9 @@ func CreateIndexAnalyzed(ctx context.Context, db *sql.DB, name, create string) e
 		_, err := db.ExecContext(ctx, create)
 		return err
 	}
+	if err := gateOfDB(ctx, db).awaitSaves(ctx); err != nil {
+		return err
+	}
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
@@ -237,13 +284,12 @@ func CreateIndexAnalyzed(ctx context.Context, db *sql.DB, name, create string) e
 		if err != nil {
 			return err
 		}
+		defer tx.Rollback()
 		gate.extendHeld(time.Now().Add(maintenanceHold))
 		if _, err := tx.ExecContext(ctx, create); err != nil {
-			tx.Rollback()
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `ANALYZE `+quoteIdent(name)); err != nil {
-			tx.Rollback()
 			return fmt.Errorf("store: analyze %s: %w", name, err)
 		}
 		return tx.Commit()
@@ -283,6 +329,13 @@ func staleTables(ctx context.Context, conn *sql.Conn) ([]string, error) {
 	out := names[:0]
 	for _, n := range names {
 		var rows, counted int
+		var search bool
+		if err := conn.QueryRowContext(ctx, `SELECT ? IN (`+searchInnerTables+`)`, n).Scan(&search); err != nil {
+			return nil, err
+		}
+		if search {
+			continue
+		}
 		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM `+quoteIdent(n)+`)`).Scan(&rows); err != nil {
 			return nil, err
 		}

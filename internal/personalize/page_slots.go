@@ -147,13 +147,16 @@ func normalizeViewerListPlacement(place *core.RowPlacement) {
 }
 
 func isUneditedSuggestion(key core.PageKey, row core.Row) bool {
+	if core.IsLiveHomeSource(row.Source.Kind) {
+		return false
+	}
 	if row.ID != starterRowID(key, row.Source.Kind) || row.Look != (core.RowLook{}) ||
 		len(row.Scope.Libraries) > 0 || row.Scope.PerLibrary ||
 		row.Source.CollectionID != "" {
 		return false
 	}
 	switch row.Source.Kind {
-	case KindContinue, KindUpNext, KindWatchlist, KindLive:
+	case KindContinue, KindUpNext, KindWatchlist, KindLive, SourceNetworks:
 		return false
 	}
 	for _, template := range [][]templateRow{homeTemplate, moviesTemplate, showsTemplate} {
@@ -274,7 +277,7 @@ func arrangeListRows(rows []core.HomeRow, pl *pagePlan, user int64, hc core.HubC
 	// A viewer's own list positions reorder logical slots, keeping projections
 	// of one row together on a shared slot.
 	if variant := pl.page.VariantFor(user); variant != nil {
-		out = applyViewerListPositions(out, variant)
+		out = applyViewerListPositions(pl.key, out, variant)
 	}
 	return append(dedupeListTitles(out, observe), hidden...)
 }
@@ -351,7 +354,7 @@ func topTenRow(kind string) bool {
 	return kind == KindTop10 || kind == KindTop10Today
 }
 
-func applyViewerListPositions(rows []core.HomeRow, variant *core.PageVariant) []core.HomeRow {
+func applyViewerListPositions(page core.PageKey, rows []core.HomeRow, variant *core.PageVariant) []core.HomeRow {
 	if variant == nil || len(rows) == 0 {
 		return rows
 	}
@@ -359,7 +362,7 @@ func applyViewerListPositions(rows []core.HomeRow, variant *core.PageVariant) []
 	for _, override := range variant.Rows {
 		if p := override.Placement; p != nil && p.Mode == core.PlacementPinned && p.Position > 0 && p.Audience.Includes(variant.Viewer) {
 			if override.Hub != "" {
-				byHub[override.Hub] = p.Position
+				byHub[placementHub(page, override.Hub)] = p.Position
 			} else {
 				byRow[override.Row] = p.Position
 			}
@@ -392,7 +395,7 @@ func applyViewerListPositions(rows []core.HomeRow, variant *core.PageVariant) []
 			// Keep successive shelves from one configured row in their list order.
 			byRow[first.RowID]++
 		} else {
-			hub := core.RowPlacementHub(first.HubID)
+			hub := placementHub(page, first.HubID)
 			position = byHub[hub]
 			if position > 0 {
 				byHub[hub]++
@@ -428,9 +431,9 @@ func (pl *pagePlan) canFillSuggestion(row core.HomeRow, user int64, hc core.HubC
 	if src == KindRecentlyAdded && !strings.HasPrefix(row.HubID, "library.recent.") {
 		return false
 	}
-	hub := core.RowPlacementHub(row.HubID)
+	hub := placementHub(pl.key, row.HubID)
 	if slices.ContainsFunc(pl.page.ExcludedPicks, func(pick core.PagePickExclusion) bool {
-		return pick.Hub == hub && (pick.Viewer == 0 || pick.Viewer == user)
+		return placementHub(pl.key, pick.Hub) == hub && (pick.Viewer == 0 || pick.Viewer == user)
 	}) {
 		return false
 	}
@@ -442,7 +445,7 @@ func (pl *pagePlan) canFillSuggestion(row core.HomeRow, user int64, hc core.HubC
 		if p.Gate == "audience" {
 			continue
 		}
-		if p.Source == src && (p.row == nil || p.row.PickedHub == "" || core.RowPlacementHub(p.row.PickedHub) == hub) {
+		if p.Source == src && (p.row == nil || p.row.PickedHub == "" || placementHub(pl.key, p.row.PickedHub) == hub) {
 			return false
 		}
 		hasSlot = hasSlot || p.Source == KindPickedByEther && p.active(user, hc)

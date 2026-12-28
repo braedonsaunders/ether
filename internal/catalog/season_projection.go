@@ -7,6 +7,8 @@ type seasonProjection struct {
 	added    string
 	eligible string
 	listable string
+	// listableAlone is listable for a season whose series has no stored episode.
+	listableAlone string
 }
 
 func seasonEpisodes(alias string) string {
@@ -34,10 +36,10 @@ func nullableSeasonAddedDateFrom(alias, asOf, episodes string) string {
 // seasonDates shares the indexed episode ranges between membership, ordering
 // and hydration. Membership probes for one eligible episode, while hydration
 // counts the eligible episodes for the seasons it returns.
-func seasonDates(alias string, now int64, episodeHint, airedHint string) seasonProjection {
+func seasonDates(alias string, now int64, episodeHint, airedHint, scope string) seasonProjection {
 	asOf := strconv.FormatInt(now, 10)
-	episodes := seasonEpisodeRows(alias, episodeHint)
-	dated := seasonEpisodeRows(alias, airedHint)
+	episodes := seasonEpisodeRows(alias, episodeHint) + scope
+	dated := seasonEpisodeRows(alias, airedHint) + scope
 	if airedHint != "" {
 		// Match the covering index predicate. Adult is non-null, including
 		// for the added-date projection, which counts all known releases.
@@ -56,9 +58,11 @@ func seasonDates(alias string, now int64, episodeHint, airedHint string) seasonP
 			" WHEN " + alias + ".release_known=0 OR (" + premiered + ") THEN (SELECT COUNT(*)" + aired + ") ELSE 0 END",
 		listable: "((" + premiered + ") AND (" + hasAired + " OR " + fallback + " OR " + alias + ".manual_type='season'))" +
 			" OR (" + alias + ".season=0 AND " + alias + ".release_known=0 AND (" + hasAired + " OR " + alias + ".manual_type='season'))",
+		listableAlone: "((" + premiered + ") AND (" + alias + ".child_count>0 OR " + alias + ".manual_type='season'))" +
+			" OR (" + alias + ".season=0 AND " + alias + ".release_known=0 AND " + alias + ".manual_type='season')",
 	}
 }
 
 func (c *Catalog) seasonDates(alias string, now int64) seasonProjection {
-	return seasonDates(alias, now, c.indexedBy("catalog_titles_show"), c.indexedBy("catalog_titles_episode_counts"))
+	return seasonDates(alias, now, c.indexedBy("catalog_titles_show"), c.indexedBy("catalog_titles_episode_counts"), "")
 }

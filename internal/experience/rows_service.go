@@ -48,10 +48,15 @@ type RowsService struct {
 }
 
 func NewRowsService(d RowServiceDeps) (*RowsService, error) {
-	if d.Source == nil || d.Active == nil || d.AllowRow == nil || d.AllowEntry == nil || d.Receipts == nil || d.Situation == nil || d.Visibility.GetTitle == nil || d.Visibility.SectionFor == nil {
+	if !d.complete() {
 		return nil, errors.New("experience: incomplete row dependencies")
 	}
 	return &RowsService{d: d}, nil
+}
+
+func (d *RowServiceDeps) complete() bool {
+	return d.Source != nil && d.Active != nil && d.AllowRow != nil && d.AllowEntry != nil &&
+		d.Receipts != nil && d.Situation != nil && d.Visibility.GetTitle != nil && d.Visibility.SectionFor != nil
 }
 
 // Rows filters each tagged entry before limiting and never accepts client-made
@@ -63,11 +68,19 @@ func (s *RowsService) Rows(ctx context.Context, req frontend.RowRequest, protoco
 
 // SnapshotRows builds and authorizes the same ranked rows without issuing
 // impressions; a paged row view issues receipts only for delivered entries.
+// An unavailable snapshot service contributes no rows.
 func (s *RowsService) SnapshotRows(ctx context.Context, req frontend.RowRequest, protocol core.Protocol) ([]frontend.Row, error) {
+	if s == nil || !s.d.complete() {
+		return nil, nil
+	}
 	return s.rows(ctx, req, protocol, false)
 }
 
 func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protocol core.Protocol, issue bool) ([]frontend.Row, error) {
+	_, project := frontend.RowSnapshotProjection(ctx)
+	if project != nil {
+		ctx = frontend.WithoutRowSnapshotProjection(ctx)
+	}
 	if req.Viewer == nil || req.Device.ID == "" || protocol == "" || !s.d.Active(ctx, req.Viewer) {
 		return nil, errors.New("experience: invalid row viewer")
 	}
@@ -247,6 +260,12 @@ func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protoco
 		}
 	}
 
+	// Candidate visibility and layout still see the complete selection. Only
+	// delivered rows need their final authorization and presentation pass.
+	if !issue && project != nil {
+		out = project(out)
+	}
+
 	locale := rowtext.Locale(req.Device.Language)
 	for index := range out {
 		// MediaBrowser uses the source title to classify recommendation sections
@@ -372,6 +391,9 @@ func (s *RowsService) appendHomeFallback(ctx context.Context, req frontend.RowRe
 	if err != nil {
 		return nil, err
 	}
+	if s.d.PrepareRows != nil && s.d.Visibility.PrepareTitleScope != nil && frontend.LibraryRestricted(req.Viewer) {
+		ctx = s.d.PrepareRows(ctx, req.Viewer, fallback)
+	}
 	for _, row := range filterOfferedRows(fallback, s.d.RowOffered) {
 		if !s.d.AllowRow(ctx, req.Viewer, row) {
 			continue
@@ -455,8 +477,21 @@ func entryIdentity(e frontend.RowEntry) string {
 func RowEntryIdentity(e frontend.RowEntry) string { return entryIdentity(e) }
 
 // IssueRowReceipts authorizes only the rows delivered by a server surface. It
-// writes one receipt per row, instead of rebuilding and issuing all of Home.
+// issues one receipt per row, without rebuilding Home.
 func (s *RowsService) IssueRowReceipts(ctx context.Context, req frontend.RowRequest, protocol core.Protocol, rows []frontend.Row) ([]frontend.Row, error) {
+	return s.issueRowReceipts(ctx, req, protocol, rows, false)
+}
+
+// IssueDeliveredRowReceipts records the delivery while issuing private play
+// receipts for a MediaBrowser Recommendations response.
+func (s *RowsService) IssueDeliveredRowReceipts(ctx context.Context, req frontend.RowRequest, protocol core.Protocol, rows []frontend.Row) ([]frontend.Row, error) {
+	if (protocol != "jellyfin" && protocol != "emby") || req.Placement != frontend.PlacementLibrary || s.d.Receipts.seal == nil {
+		return nil, frontend.ErrNotAvailable
+	}
+	return s.issueRowReceipts(ctx, req, protocol, rows, true)
+}
+
+func (s *RowsService) issueRowReceipts(ctx context.Context, req frontend.RowRequest, protocol core.Protocol, rows []frontend.Row, delivered bool) ([]frontend.Row, error) {
 	if len(rows) == 0 {
 		return nil, nil
 	}
@@ -478,16 +513,16 @@ func (s *RowsService) IssueRowReceipts(ctx context.Context, req frontend.RowRequ
 				imp.Items = append(imp.Items, entry.Title.Key)
 			}
 		}
-		subjects = append(subjects, ReceiptSubject{Kind: "row", ID: row.ID, Purpose: row.Purpose, Rank: row.Rank, Impression: imp})
+		subjects = append(subjects, ReceiptSubject{Kind: "row", ID: row.ID, Purpose: row.Purpose, Rank: row.Rank, Impression: imp, delivered: delivered})
 	}
 	tokens, err := s.d.Receipts.IssueBatch(ctx, req.Viewer, req.Device, protocol, subjects)
-	if err != nil {
+	if tokens == nil {
 		return nil, err
 	}
 	for n := range out {
 		out[n].Handle = tokens[n]
 	}
-	return out, nil
+	return out, err
 }
 
 func filterOfferedRows(rows []frontend.Row, offered func(frontend.Row) bool) []frontend.Row {

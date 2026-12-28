@@ -2,7 +2,9 @@ package experience
 
 import (
 	"context"
+	"maps"
 	"reflect"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -31,6 +33,9 @@ func readCollectionCard(ctx context.Context, checker collectionCardHeaders, view
 }
 
 type rowEntryBatchKey struct{}
+
+const scopedRowTitleBatchSize = 256
+
 type rowEntryBatchProof struct {
 	viewer       *core.User
 	cols         map[core.RatingKey]*core.Collection
@@ -56,6 +61,12 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 	// together and place conflicting facts for a key in separate batch rounds.
 	byKey := map[core.RatingKey][][]*core.Title{}
 	var batches [][]core.Title
+	var scopedTitles []core.Title
+	var scopedDiscovery []*core.Title
+	var policyTitles, movieTitles []core.Title
+	evidence, prepareEvidence := p.Visibility.Policy.(frontend.VisibilityEvidencePreparer)
+	prepareEvidence = prepareEvidence && core.PublishedAvailability(ctx)
+	scoped := p.Visibility.PrepareTitleScope != nil && frontend.LibraryRestricted(u)
 	checkedCols := map[core.RatingKey]bool{}
 	checkedPls := map[core.RatingKey]bool{}
 	addCol := func(k core.RatingKey) {
@@ -69,6 +80,19 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 		for _, e := range row.Entries {
 			switch e.Kind {
 			case frontend.RowEntryTitle:
+				if e.Title != nil && e.Title.Key.Kind() == core.KindMovie {
+					movieTitles = append(movieTitles, *e.Title)
+				}
+				if prepareEvidence && e.Title != nil {
+					policyTitles = append(policyTitles, *e.Title)
+				}
+				if scoped && e.Title != nil {
+					scopedTitles = append(scopedTitles, *e.Title)
+					if !e.Watchlist {
+						scopedDiscovery = append(scopedDiscovery, e.Title)
+					}
+					continue
+				}
 				if e.Title == nil || e.Watchlist {
 					continue
 				}
@@ -103,7 +127,30 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 			}
 		}
 	}
+	// Every title check below starts with local-library admission. Read it
+	// for all the movies of the pass at once.
+	ctx = p.Visibility.PrepareLocalMovies(ctx, u, movieTitles)
+	if scoped {
+		ctx = p.Visibility.PrepareTitleScope(ctx, u, scopedTitles)
+	}
+	if prepareEvidence && len(policyTitles) > 0 {
+		ctx = evidence.PrepareVisibilityEvidence(ctx, u, policyTitles)
+	}
 	proof := rowEntryBatchProof{viewer: u}
+	if len(scopedDiscovery) > 0 {
+		// Membership is already prepared. Read discovery under each title's
+		// admitted scope, then use the result only in this row pass.
+		proof.available = make(map[*core.Title]bool, len(scopedDiscovery))
+		for part := range slices.Chunk(scopedDiscovery, scopedRowTitleBatchSize) {
+			titles := make([]core.Title, len(part))
+			for i, title := range part {
+				titles[i] = *title
+			}
+			for i, visible := range p.Visibility.PreparedVisibleTitleMask(ctx, u, titles) {
+				proof.available[part[i]] = visible
+			}
+		}
+	}
 	if len(batches) > 0 {
 		proof.available = make(map[*core.Title]bool, len(byKey))
 		for batch, titles := range batches {
@@ -133,7 +180,26 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 		}
 	}
 	if checker, ok := p.Collections.(RowViewCollectionBatchChecker); ok && len(colKeys) > 0 {
-		if cols, _, err := checker.CheckMembersBatch(ctx, u, colKeys, nil, 0); err == nil {
+		cols := make(map[core.RatingKey]*core.Collection, len(colKeys))
+		// Only who may see the collection is asked here, not what is in it.
+		keys, checked := colKeys, true
+		if names, ok := p.Collections.(rowEntryCollectionNames); ok {
+			if named, err := names.CollectionNames(ctx, u, keys); err == nil {
+				keys = slices.DeleteFunc(slices.Clone(keys), func(key core.RatingKey) bool {
+					c, there := named[key]
+					if there {
+						cols[key] = &c
+					}
+					return there
+				})
+			}
+		}
+		if len(keys) > 0 {
+			c, _, err := checker.CheckMembersBatch(ctx, u, keys, nil, 0)
+			checked = err == nil
+			maps.Copy(cols, c)
+		}
+		if checked {
 			proof.cols = cols
 			proof.checkedCols = checkedCols
 		}
@@ -148,6 +214,10 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 		return ctx
 	}
 	return context.WithValue(ctx, rowEntryBatchKey{}, proof)
+}
+
+type rowEntryCollectionNames interface {
+	CollectionNames(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]core.Collection, error)
 }
 
 func (p RowEntryPolicy) Subject(ctx context.Context, u *core.User, kind, id string) bool {

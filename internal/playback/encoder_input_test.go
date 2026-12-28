@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 )
 
 func inputHarness(t *testing.T) (*harness, *core.PlaySession, core.SourceRetirement) {
@@ -144,6 +145,8 @@ func TestEncoderInputSealReleaseRacesAndAdmission(t *testing.T) {
 	if _, err := h.m.ReserveEncoderInput(context.Background(), ps.ID, outcome); !errors.Is(err, core.ErrNotAvailable) {
 		t.Fatalf("scope capacity=%v", err)
 	}
+	other, otherPlay, otherSource := inputHarness(t)
+	inputLease(t, other.m, otherPlay.ID, otherSource)
 	for _, scope := range scopes {
 		scope.SealInput()
 		var called atomic.Bool
@@ -158,6 +161,25 @@ func TestEncoderInputSealReleaseRacesAndAdmission(t *testing.T) {
 	cancel()
 	if _, err := h.m.ReserveEncoderInput(ctx, ps.ID, outcome); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled mint=%v", err)
+	}
+}
+
+func TestEncoderInputManagerCloseSealsOutstandingReservations(t *testing.T) {
+	h, ps, outcome := inputHarness(t)
+	unclaimed := inputLease(t, h.m, ps.ID, outcome)
+	claimed := inputLease(t, h.m, ps.ID, outcome)
+	var calls atomic.Int32
+	if err := claimed.ClaimInput(func(error) { calls.Add(1) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if unclaimed.InputErr() != nil || claimed.InputErr() != nil || calls.Load() != 1 {
+		t.Fatalf("shutdown did not drain input reservations: unclaimed=%v claimed=%v callbacks=%d", unclaimed.InputErr(), claimed.InputErr(), calls.Load())
+	}
+	if h.m.encoderInputHolds(ps.ID) {
+		t.Fatal("shutdown kept input reservations registered")
 	}
 }
 
@@ -202,8 +224,10 @@ func TestEncoderInputExactGenerationAndLegacyWire(t *testing.T) {
 			t.Fatalf("foreign/redirect/generation input accepted: %q", bad)
 		}
 	}
-	if _, err := scope.HeadersForInput(input + "?background=1"); err != nil {
-		t.Fatal(err)
+	for _, background := range []string{"?background=1", "?background=text"} {
+		if _, err := scope.HeadersForInput(input + background); err != nil {
+			t.Fatalf("%s: %v", background, err)
+		}
 	}
 	if w := fetch(map[string]string{core.EncoderInputScopeHeader: "forged"}); w.Code != http.StatusForbidden {
 		t.Fatalf("forged scope fell back: %d", w.Code)
@@ -234,6 +258,62 @@ func TestEncoderInputExactGenerationAndLegacyWire(t *testing.T) {
 	}
 	if _, err := h.m.ReserveEncoderInput(context.Background(), replacement.ID, outcome); err == nil {
 		t.Fatal("stale outcome minted on replacement")
+	}
+}
+
+func TestScopedSubtitleRangePreservesCooldownAfterPartialRead(t *testing.T) {
+	h, ps, outcome := inputHarness(t)
+	g := h.m.lookup(ps.ID).current()
+	// This test observes the current generation's HTTP responses directly.
+	g.backgroundFailover.Store(true)
+	scope := inputLease(t, h.m, ps.ID, outcome)
+	if err := scope.ClaimInput(func(error) {}); err != nil {
+		t.Fatal(err)
+	}
+	input := h.m.urlFor(g)
+	headers, err := scope.HeadersForInput(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readCooldown := scope.SubtitleInputCooldown(input)
+	if readCooldown == nil || readCooldown() != nil {
+		t.Fatal("expected an authorized input with no prior cooldown")
+	}
+	until := time.Now().Add(4 * time.Minute)
+	throttle := &core.SourceCooldownError{Account: "fixture", Until: until, Cause: debrid.ErrRateLimited}
+	h.engine.releases[g.releaseID()].setFail(9004, g.src.Size(), throttle)
+	fetch := func(query, offset string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, input+query, nil)
+		r.Header.Set("Range", "bytes="+offset+"-9009")
+		r.Header.Set(core.EncoderInputScopeHeader, headers[core.EncoderInputScopeHeader])
+		r.SetPathValue("session", ps.ID)
+		r.SetPathValue("token", g.token)
+		w := httptest.NewRecorder()
+		h.m.serveLoopback(w, r)
+		return w
+	}
+	// The index read may stop for somebody else's pause: it says nothing about
+	// this link.
+	fetch("?background=1&subtitle=1", "9004")
+	if err := readCooldown(); err != nil {
+		t.Fatalf("cooldown after the index read = %v", err)
+	}
+	// The small reads of a run that somebody waits for do say it.
+	if refused := fetch("?subtitle=1&probe=1", "9004"); refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("refused read of a line = %d", refused.Code)
+	}
+	if err := readCooldown(); !errors.Is(err, debrid.ErrRateLimited) || !core.SourceRetryAt(err).Equal(until) {
+		t.Fatalf("cooldown after a refused line = %v", err)
+	}
+	g.subtitleCooldown.Store(nil)
+	if partial := fetch("?subtitle=1", "9000"); partial.Code != http.StatusPartialContent || partial.Body.Len() != 4 {
+		t.Fatalf("partial read = %d with %d bytes", partial.Code, partial.Body.Len())
+	}
+	if err := readCooldown(); !errors.Is(err, debrid.ErrRateLimited) || !core.SourceRetryAt(err).Equal(until) {
+		t.Fatalf("cooldown after committed response = %v", err)
+	}
+	if refused := fetch("?subtitle=1", "9004"); refused.Code != http.StatusTooManyRequests || refused.Header().Get("Retry-After") == "" {
+		t.Fatalf("refused read = %d, headers %v", refused.Code, refused.Header())
 	}
 }
 
@@ -268,11 +348,17 @@ func TestScopedSubtitleInputDoesNotCountAsEncoderProgress(t *testing.T) {
 	if got := fetch(subtitleInput, g); got != http.StatusPartialContent {
 		t.Fatalf("subtitle read status=%d", got)
 	}
-	if scope.EncoderInputWroteSince(since) || scope.EncoderInputFlowingSince(since) {
-		t.Fatal("background subtitle read counted as encoder progress")
+	if got := fetch(input+"?subtitle=1&probe=1", g); got != http.StatusPartialContent {
+		t.Fatalf("read of a line status=%d", got)
+	}
+	if scope.EncoderInputWroteSince(since) || scope.EncoderInputFlowingSince(since) || scope.EncoderInputWritten() != 0 {
+		t.Fatal("subtitle read counted as encoder progress")
 	}
 	if got := fetch(input, g); got != http.StatusPartialContent || !scope.EncoderInputWroteSince(since) {
 		t.Fatalf("primary input status=%d, completed write=%v", got, scope.EncoderInputWroteSince(since))
+	}
+	if got := scope.EncoderInputWritten(); got != 1 {
+		t.Fatalf("one-byte read counted %d bytes", got)
 	}
 	other := h.prepare(owner, movie2, "other-input")
 	if got := fetch(subtitleInput, h.m.lookup(other.ID).current()); got != http.StatusForbidden {

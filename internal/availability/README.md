@@ -36,7 +36,7 @@ normal account limits. Every feed page, provider API request and source read goe
 through admission before network work. Ordinary playback does not use the
 background allowance. Shared worker contexts retain the admission hook.
 
-## Sticky release gate and bounded retry schedule
+## Sticky release gate and followed seasons
 
 Newznab/Torznab recent-release pages use an empty `t=search` request, following the
 incremental model documented by [Radarr](https://wiki.servarr.com/radarr/faq#how-does-radarr-work).
@@ -48,15 +48,38 @@ needs (at most `MaxPages` per sync), resuming an unfinished gap every minute
 while its allowance has room. A first sync starts at the head; **catch-up**
 (optional) also walks recent history. Failed requests do not advance the cursor.
 
-In-window titles without an open gate row are checked via an indexed due-retry
-table (`availability_title_checks_due`) anchored to the movie's digital/physical
-release date (falling back to theatrical) or the episode's air date on the
-bounded ladder `[0, 30m, 1h, 90m, 2h, 150m, 3h, 4h, 8h]` and then every `24h`
-until the evidence window ends. At most `probeBatch` (10) due titles are searched
-per minute, ordered by priority (unchecked first-look, watchlisted, and post-date
-titles first), asking one source at a time and stopping at the first acceptable
-release. On an idle server with no due rows, the scheduler performs one indexed
-due-retry query returning zero rows and no catalogue scan or set rebuild.
+A walk has an end (`feed_sync.go`): two days for a gap, 14 for catch-up, and at once
+when an indexer sends the same page for a later offset, or nothing. What it gave then
+decides (`feed_one_page.go`): without the last known release, and with nothing as old
+as that, something was missed. Such a feed isn't asked for a second page for a day, and
+its head is read more often. An empty first page is a failure. A walk that doesn't find its
+place begins anew for an hour and then goes on from where it is.
+
+Availability sends its own title searches only on a server without a feed
+(`due_episodes.go`), for followed seasons, and for what may lie in a feed's gap
+(`feed_gaps.go`): `feedGap` says since when copies weren't told, `missedEpisodes`
+which hidden episodes that can concern, `searchInTurn` spends the allowance. None of
+them shows by its date. After the episodes, `searchMissedFilms`
+(`due_films.go`) does the same for hidden films with a known home date; what it finds
+is stored, and the film review judges it like a feed's releases. Otherwise feeds are the background source of new releases. Searches for a title reuse cached answers
+(a viewer's Play, the owner's console) through `IndexerSearch`, with one
+exception: **followed seasons**.
+
+A regular season a viewer opened or played is followed for 30 days
+(`availability_season_reveal.engaged_at`). Each reveal of it stores its next
+look (`next_at`): the air time of its next episode still hidden for want of a
+playable release, or, while an aired one is still hidden, when the season's
+6-hour cooldown or the server-wide cap of 20 season searches an hour next
+allows a search, until 4 days after that episode aired. The leader arms one
+timer at the earliest `next_at`. A new schedule, a settings change or an
+online upgrade can wake it to read that timestamp again. With nothing
+scheduled it arms no timer. A look sends nothing when the feeds have
+already opened the episode. Otherwise it sends one live season search
+(`core.WithAdmittedBackgroundSearch`), admitted request by request through each
+indexer's daily background allowance after its reserved head polls, and only
+the primary query. This covers an episode a busy indexer posted inside a feed
+gap the day's page allowance could not reach. A newly discovered release can
+open the gate after passing the existing metered availability checks.
 
 Once a title's gate (`availability_gate`, keyed by `(policy, rating_key)`) opens
 under a policy fingerprint, it **never closes**: `Invalidate` retracts that
@@ -71,21 +94,59 @@ Because opening is irreversible, movies and episodes share one strict rule:
   Usenet or direct release (`VerifyFeedCandidate`), a torrent confirmed cached on
   a configured debrid account (`CacheCheck`), or a stream resolved and verified
   during playback (`Observe`).
+- **A real copy of an episode** also opens it, before or after its listed date.
+  `releasepolicy.EpisodeRule` says from the name, the posting time and the day in
+  the series' country whether a copy is real: one that names its group or service
+  at once, one that names nobody only when the day is over, a pack only when the
+  season (or that episode's day) is over. A date alone, and a copy that may be a
+  fake, never do. Its check doesn't wait among the daily candidate checks: up to
+  three copies go at once within the owner's descriptor grabs. Without an answer the
+  episode shows; when every real copy is missing it goes again, unless one was
+  verified. `readFeedAgain` ties stored feed items to episodes that became known, or
+  were let through, only later. It asks no indexer.
 - **Unverified feed or search listings** — uncached torrents, private-tracker
   results without debrid cache confirmation, unresolved add-on links, or a
   `FeedCandidate` profile pass without verification — never open the gate.
   Profile-accepted candidates are queued in `availability_releases` for bounded
   background verification within the existing check allowances.
 
+A server whose sources can only be searched (add-ons, some indexers) has nobody to
+tell it about new episodes, so it looks for them itself (`SearchDueEpisodes`), beside
+the cycles and within the daily search allowance:
+
+- What somebody waits for (watched or opened lately, favourites, watchlists) is
+  searched from the beginning of the episode's day, every 6 hours. Everything else is
+  searched when that day is over where the series is made, and once more 6 hours later.
+  Seasons that nobody has asked for yet go before the repeats, at most 20 an hour.
+- A single due episode is asked for by its number, two or more by their season. An
+  answer that names a neighbour's copy gives it to the neighbour.
+- Half of the day's requests is kept for what somebody waits for.
+- Opening a series or season page searches at once and takes none of the 20.
+- A real copy shows the episode. When the day's requests are used up (for the
+  others: their half), an episode shows once its day is over, and without any copy 48
+  hours after 00:00 UTC of its date.
+- A source that asks for a pause, or doesn't answer, opens nothing: the season keeps its
+  turn until the pause is over, or for 20 minutes.
+
+The log has one line a day about it. What was visible when the server first worked this
+way stays.
+
 Matching scans local title identities and resolves episodes locally; it does not
-call TMDB for every feed item. Conflicting identifiers and ambiguous title matches
+call TMDB for every feed item. A copy of a single episode whose number the series
+doesn't have may count the seasons in another way (`releasepolicy.EpisodeNumbers`). The
+first of these that gives exactly one episode decides, else the copy belongs to none:
+the parts into which TMDB's episode groups divide the only season, the stored order of
+another source, and last the only episode whose day began in the week before the copy
+came, if its number fits and the copy's season is one nobody lists. The parts are asked
+for once a day at most, behind the feed (`ReadSeasonParts`); then the stored feed is
+read again. Play uses the same function. Conflicting identifiers and ambiguous title matches
 are rejected. Once a regular season is in progress (at least one episode released
-and at least one TMDB-listed episode still future-dated), viewing the show, season,
-or episode or resolving an episode runs a bounded season search (`RevealSeason`).
+and at least one TMDB-listed episode still future-dated, or an aired one still
+hidden), viewing the show, season, or episode or resolving an episode runs a
+bounded season reveal (`RevealSeason`) over cached answers.
 Unreleased TMDB-listed episodes are revealed via `catalog_episode_release` only on
-verified evidence — a cached single-episode copy, a cached season pack whose file
-list contains that episode, or a targeted health check — never from an unverified
-search hit alone.
+verified evidence of a real copy (a cached single-episode copy or a targeted health
+check), never from a season pack or an unverified search hit alone.
 
 Library browse, rows, facets, episode counts and search evaluate the sticky gate
 directly inside their existing SQL queries via an indexed `EXISTS` lookup on

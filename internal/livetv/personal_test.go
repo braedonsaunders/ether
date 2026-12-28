@@ -49,7 +49,7 @@ func TestPersonalViewersIsolated(t *testing.T) {
 	}
 	viewers := []core.User{{ID: 1, Title: "Alice"}, {ID: 2, Title: "Bob"}}
 	for _, u := range viewers {
-		if err := s.buildPersonal(ctx, c, &u); err != nil {
+		if err := s.buildPersonal(ctx, c, &u, func() {}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -151,7 +151,7 @@ func TestPersonalHistoryStaysBounded(t *testing.T) {
 		s.personalMu.Lock()
 		s.personalRecipes = nil
 		s.personalMu.Unlock()
-		if err := s.buildPersonal(ctx, c, u); err != nil {
+		if err := s.buildPersonal(ctx, c, u, func() {}); err != nil {
 			t.Fatal(err)
 		}
 		if h%24 == 0 {

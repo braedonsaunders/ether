@@ -775,8 +775,12 @@ function IptvDetail({ row, data }: { row: SourceRow; data: StatsData }) {
       <Block title={t("Lineup")}>
         <Facts>
           <Fact label={t("Channels")}>{count(s.channelCount ?? 0)}</Fact>
-          <Fact label={t("With a guide")}>{count(s.guideChannelCount ?? 0)}</Fact>
-          <Fact label={t("Programmes")}>{count(s.programmeCount ?? 0)}</Fact>
+          <Fact label={t("With a guide")}>
+            {s.guideChannelCount == null ? DASH : count(s.guideChannelCount)}
+          </Fact>
+          <Fact label={t("Programmes")}>
+            {s.programmeCount == null ? DASH : count(s.programmeCount)}
+          </Fact>
           <Fact label={t("Guide until")}>{s.guideUntil ? formatDateTime(s.guideUntil) : DASH}</Fact>
           <Fact label={t("Last refreshed")}>{relativeTime(s.updatedAt)}</Fact>
           <Fact label={t("Next refresh")}>
@@ -795,6 +799,9 @@ function IptvDetail({ row, data }: { row: SourceRow; data: StatsData }) {
           ) : null}
           {s.skippedVod ? (
             <Fact label={t("Movies and series left out")}>{count(s.skippedVod)}</Fact>
+          ) : null}
+          {s.keptChannelCount ? (
+            <Fact label={t("Channels not updated")}>{count(s.keptChannelCount)}</Fact>
           ) : null}
         </Facts>
       </Block>

@@ -132,6 +132,64 @@ func TestNoSpillOntoBackfill(t *testing.T) {
 	}
 }
 
+// The main account is full and the film is about to stall. An account that is paid by the
+// gigabyte is not asked for one article that the main one has, however it was set up; it
+// brings what the main one lacks. A reserve account without a price for each byte helps.
+func TestAMeteredAccountOnlyBringsWhatTheOthersLack(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		backfill, metered bool
+		helps             bool
+	}{{"a backfill account of 0.4.1", true, true, false}, {"metered alone", false, true, false}, {"backfill, not metered", true, false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := nntptest.Start(t, nntptest.Options{})
+			block := nntptest.Start(t, nntptest.Options{})
+			addSeg(t, s, "a@x", []byte("alpha"))
+			addSeg(t, block, "a@x", []byte("alpha"))
+			addSeg(t, block, "lost@x", []byte("lost"))
+			bp := block.Provider("block", 4)
+			bp.Priority, bp.Backfill, bp.Metered = 1, tc.backfill, tc.metered
+			f := newFetcher(t, []config.UsenetProvider{s.Provider("primary", 1), bp}, Options{})
+			stalls := core.WithUsenetThroughputRoute(t.Context(), core.UsenetThroughputRoute{PreferBackup: true, Starting: true, AllowBackfill: true})
+			release := hold(t, poolFor(t, f, "primary"), core.PriorityLive, 1)
+			done := make(chan error, 1)
+			go func() {
+				_, err := f.Body(stalls, "a@x", nil, core.PriorityLive)
+				done <- err
+			}()
+			if tc.helps {
+				if err := <-done; err != nil || block.BodyRequests("a@x") != 1 {
+					t.Fatalf("no help: %v, %d requests", err, block.BodyRequests("a@x"))
+				}
+				release()
+				return
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("it did not wait for the main account: %v", err)
+			case <-time.After(150 * time.Millisecond):
+			}
+			release()
+			if err := <-done; err != nil || block.BodyRequests("a@x") != 0 {
+				t.Fatalf("%v, %d articles were paid that the main account has", err, block.BodyRequests("a@x"))
+			}
+			if _, err := f.Body(stalls, "lost@x", nil, core.PriorityLive); err != nil || block.BodyRequests("lost@x") != 1 {
+				t.Fatalf("a missing article: %v, %d requests", err, block.BodyRequests("lost@x"))
+			}
+		})
+	}
+	t.Run("the only account", func(t *testing.T) {
+		block := nntptest.Start(t, nntptest.Options{})
+		addSeg(t, block, "a@x", []byte("alpha"))
+		bp := block.Provider("block", 4)
+		bp.Metered = true
+		f := newFetcher(t, []config.UsenetProvider{bp}, Options{})
+		if _, err := f.Body(t.Context(), "a@x", nil, core.PriorityLive); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 // Speculative work borrows a lower tier only while it is quiet: no viewer
 // work there and at least half its slots free.
 func TestSpeculativeSpillsOnlyOntoQuietSecondary(t *testing.T) {

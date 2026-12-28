@@ -129,6 +129,17 @@ type plan struct {
 	pending  map[int]chan struct{}
 	exactErr error
 	exact    chan struct{} // non-nil while an exact rebuild runs
+	// Parsed headers from an interrupted exact scan. They describe volumes,
+	// but cannot verify byte positions until the full layout adds up.
+	exactInspected []*volInfo
+
+	// A uniform RAR's file offsets are confirmed from either end. Knowing
+	// one volume's header alone does not prove its position in the member.
+	uniformRAR bool
+	rarFormat  archive.Format
+	rarHead    int  // exclusive verified prefix, under mu
+	rarTail    int  // inclusive verified suffix, under mu
+	rarGap     bool // the initial layout contains an unresolved middle
 
 	// clips, for a Blu-ray main feature of several clips, is where each clip's
 	// bytes end and how far its timestamps are from a continuous timeline.
@@ -172,7 +183,74 @@ func (p *plan) layout() *layout {
 func (p *plan) isVerified(vol int) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.uniformRAR {
+		return vol < p.rarHead || vol >= p.rarTail
+	}
 	return p.verified[vol]
+}
+
+// extendRARAnchors runs before publication or under mu.
+func (p *plan) extendRARAnchors() {
+	for p.rarHead < len(p.verified) && p.verified[p.rarHead] {
+		p.rarHead++
+	}
+	for p.rarTail > p.rarHead && p.verified[p.rarTail-1] {
+		p.rarTail--
+	}
+}
+
+// initRARAnchors installs a layout whose middle piece is a marker for
+// unresolved bytes. Only confirmed head and tail extents can satisfy reads.
+func (p *plan) initRARAnchors() bool {
+	last := len(p.info) - 1
+	if last <= 2 {
+		return false
+	}
+	lay := &layout{size: p.size, version: 1}
+	appendKnown := func(k int, start, available int64) bool {
+		v := p.info[k]
+		if v.dataOff < 0 || v.dataSize <= 0 || v.dataSize > available || v.dataOff > v.size || v.dataSize > v.size-v.dataOff {
+			return false
+		}
+		lay.ext = append(lay.ext, extent{inner: start, size: v.dataSize, vol: k, off: v.dataOff})
+		return true
+	}
+	if !appendKnown(0, 0, p.size) || !appendKnown(1, p.info[0].dataSize, p.size-p.info[0].dataSize) {
+		return false
+	}
+	headEnd := p.info[0].dataSize + p.info[1].dataSize
+	if p.info[last].dataSize <= 0 || p.info[last].dataSize >= p.size-headEnd {
+		return false
+	}
+	tailStart := p.size - p.info[last].dataSize
+	lay.ext = append(lay.ext, extent{inner: headEnd, size: tailStart - headEnd, vol: 2})
+	if !appendKnown(last, tailStart, p.size-headEnd) {
+		return false
+	}
+	p.rarGap, p.lay = true, lay
+	return true
+}
+
+func (p *plan) hasRARGap() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.rarGap
+}
+
+// beforeRARGap clips [from, to) to the reachable prefix. A range entirely
+// in the verified tail can still be fetched.
+func (p *plan) beforeRARGap(from, to int64) int64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.rarGap {
+		return to
+	}
+	// initRARAnchors places the gap immediately before the tail extent.
+	gap := p.lay.ext[len(p.lay.ext)-2]
+	if from >= gap.inner+gap.size {
+		return to
+	}
+	return min(to, max(from, gap.inner))
 }
 
 func (p *plan) buildLocked(version int) (*layout, error) {
@@ -256,11 +334,48 @@ type verifier struct {
 // (possibly after an exact rebuild changed the layout).
 func (p *plan) ensure(ctx context.Context, v verifier, vols []int) error {
 	for _, k := range vols {
-		if err := p.ensureOne(ctx, v, k); err != nil {
+		if !p.uniformRAR {
+			if err := p.ensureOne(ctx, v, k); err != nil {
+				return err
+			}
+			continue
+		}
+		from, to, gap := p.unconfirmed(k)
+		if from == to {
+			continue
+		}
+		if gap {
+			return p.rebuildExact(ctx, v)
+		}
+		if err := (&builder{e: v.e}).parallel(ctx, to-from, func(ctx context.Context, i int) error {
+			return p.ensureOne(ctx, v, from+i)
+		}); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// unconfirmed is the shortest chain of volumes [from, to) whose headers fix volume
+// k's position, empty when it is known. Sequential reads normally need just one
+// new header. With a gap the whole layout has to be read again.
+func (p *plan) unconfirmed(k int) (from, to int, gap bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.uniformRAR {
+		if p.verified[k] {
+			return k, k, false
+		}
+		return k, k + 1, false
+	}
+	if k < p.rarHead || k >= p.rarTail {
+		return k, k, false
+	}
+	from, to = p.rarHead, k+1
+	if p.rarTail-k < to-from {
+		from, to = k, p.rarTail
+	}
+	return from, to, p.rarGap
 }
 
 func (p *plan) ensureOne(ctx context.Context, v verifier, k int) error {
@@ -312,6 +427,9 @@ func (p *plan) ensureOne(ctx context.Context, v verifier, k int) error {
 		}
 		if actual == p.info[k] {
 			p.verified[k] = true
+			if p.uniformRAR {
+				p.extendRARAnchors()
+			}
 			p.mu.Unlock()
 			return nil
 		}
@@ -361,8 +479,12 @@ func (p *plan) inspect(ctx context.Context, v verifier, k int) (volInfo, error) 
 		if f.Name != p.member || (k > 0 && !f.SplitBefore) {
 			return volInfo{}, fmt.Errorf("stream: rar volume %d (%s) starts with %q, not a continuation of %q: %w", k+1, pf.Name(), f.Name, p.member, ErrCorrupt)
 		}
-		if m := rarMember(vol.Format, &f); m.Streamable() != nil {
-			return volInfo{}, fmt.Errorf("stream: rar volume %d (%s): %w", k+1, pf.Name(), m.Streamable())
+		if p.uniformRAR && ((p.rarFormat != 0 && vol.Format != p.rarFormat) || f.SplitAfter != (k+1 < len(p.vols)) || f.Encrypted || f.NonRegular) {
+			return volInfo{}, fmt.Errorf("stream: rar volume %d (%s) has an invalid continuation: %w", k+1, pf.Name(), ErrCorrupt)
+		}
+		m := rarMember(vol.Format, &f)
+		if err := m.Streamable(); err != nil {
+			return volInfo{}, fmt.Errorf("stream: rar volume %d (%s): %w", k+1, pf.Name(), err)
 		}
 		return volInfo{size: rarVolSize(pf, f.DataOffset, f.PackedSize), dataOff: f.DataOffset, dataSize: f.PackedSize}, nil
 	case kind7z, kindZIP:
@@ -381,6 +503,10 @@ func (p *plan) rebuildExact(ctx context.Context, v verifier) error {
 			p.mu.Unlock()
 			return err
 		}
+		if p.rarGap && v.prio != core.PriorityLive {
+			p.mu.Unlock()
+			return core.ErrSourceUnavailable
+		}
 		allVerified := true
 		for _, ok := range p.verified {
 			if !ok {
@@ -389,6 +515,17 @@ func (p *plan) rebuildExact(ctx context.Context, v verifier) error {
 			}
 		}
 		if allVerified {
+			// Every header is already read. A plan whose first layout failed
+			// has none to serve from: build it from those facts or reject.
+			if p.lay == nil {
+				l, err := p.buildLocked(1)
+				if err != nil {
+					p.exactErr = err
+					p.mu.Unlock()
+					return err
+				}
+				p.lay = l
+			}
 			p.mu.Unlock()
 			return nil
 		}
@@ -403,14 +540,25 @@ func (p *plan) rebuildExact(ctx context.Context, v verifier) error {
 		}
 		ch := make(chan struct{})
 		p.exact = ch
+		infos := append([]volInfo(nil), p.info...)
+		verified := append([]bool(nil), p.verified...)
+		inspected := p.exactInspected
+		if inspected == nil {
+			inspected = make([]*volInfo, len(p.vols))
+		}
 		p.mu.Unlock()
 
-		infos := make([]volInfo, len(p.vols))
 		b := &builder{e: v.e, rel: p.rel, prio: v.prio, fo: v.fo}
 		err := b.parallel(ctx, len(p.vols), func(ctx context.Context, k int) error {
+			if inspected[k] != nil || verified[k] {
+				return nil
+			}
 			vi, err := p.inspect(ctx, v, k)
-			infos[k] = vi
-			return err
+			if err != nil {
+				return err
+			}
+			inspected[k] = &vi
+			return nil
 		})
 
 		p.mu.Lock()
@@ -422,14 +570,20 @@ func (p *plan) rebuildExact(ctx context.Context, v verifier) error {
 		if err != nil {
 			if IsRejection(err) && ctx.Err() == nil {
 				p.exactErr = err
+				p.exactInspected = nil
+			} else {
+				p.exactInspected = inspected
 			}
 			finish()
 			return err
 		}
-		p.info = infos
-		for k := range p.verified {
-			p.verified[k] = true
+		p.exactInspected = nil
+		for k, vi := range inspected {
+			if vi != nil {
+				infos[k] = *vi
+			}
 		}
+		p.info = infos
 		version := 1
 		if p.lay != nil {
 			version = p.lay.version + 1
@@ -439,6 +593,13 @@ func (p *plan) rebuildExact(ctx context.Context, v verifier) error {
 			p.exactErr = err
 			finish()
 			return err
+		}
+		for k := range p.verified {
+			p.verified[k] = true
+		}
+		p.rarGap = false
+		if p.uniformRAR {
+			p.extendRARAnchors()
 		}
 		p.lay = l
 		finish()

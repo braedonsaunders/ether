@@ -3,11 +3,15 @@ package availability
 import (
 	"cmp"
 	"context"
+	"database/sql"
+	"errors"
 	"slices"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // RecordSearch retains descriptors for local reuse. An explicit search or a
@@ -25,8 +29,31 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 		return nil
 	}
 	input := s.discoverySnapshot()
-	if !input.evidenceEligible(*t) || !t.IsReleased(input.now) {
+	if !input.awaitsCopy(*t) || !t.IsReleased(input.now) && t.Type != core.TypeEpisode {
 		return nil
+	}
+	publication := releasepolicy.MoviePublicationFor(t, input.now)
+	// This mark stays, so it waits until the film's dates are known.
+	if t.Type == core.TypeMovie && t.Key.Kind() == core.KindMovie && !t.Adult && !publication.AskFirst() {
+		real := false
+		if judge, ok := s.d.Validator.(interface {
+			HomeCopyReal(context.Context, *core.Title, []core.Release) bool
+		}); ok {
+			real = judge.HomeCopyReal(ctx, t, rs)
+		} else {
+			real = slices.ContainsFunc(rs, func(r core.Release) bool {
+				return releasepolicy.NamesHomeSource(r) && releasepolicy.FitsFilm(t, r)
+			})
+		}
+		if real {
+			added, err := insertHomeReleaseSources(ctx, s.db, []core.RatingKey{t.Key})
+			if err != nil {
+				return err
+			}
+			if added > 0 {
+				s.gateChanged()
+			}
+		}
 	}
 	kind := hiddenShows
 	if t.Type == core.TypeMovie {
@@ -36,7 +63,7 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 	// gate. A search listing alone should not launch a brand-new series.
 	premiereWaiting := t.Type == core.TypeEpisode && t.Season == 1 && t.Episode == 1 && input.now.Sub(t.Released) < showEvidence
 	canOpen := interactive && s.hasGateTable && !t.Adult &&
-		(t.Key.Kind() == core.KindMovie || t.Key.Kind() == core.KindEpisode) && input.needsEvidence(*t) &&
+		(t.Key.Kind() == core.KindMovie || t.Key.Kind() == core.KindEpisode) && (input.needsEvidence(*t) || t.Released.IsZero()) &&
 		input.availability.ModeFor(kind) == config.ModePlayable &&
 		!s.isGateOpen(ctx, input.gatePolicy, t.Key)
 	cacheOnlyDetail := interactive && core.IndexerPurpose(ctx) == core.IndexerPurposeDetail && core.CachedIndexerSearch(ctx)
@@ -92,7 +119,7 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 			if err := s.remember(ctx, match.source, *t, match.release, input.policy); err == nil {
 				recorded = true
 				observations = slices.Delete(observations, row, row+1)
-				if err := s.openGate(ctx, input.gatePolicy, t.Key, searchEvidenceSource, input.now.Unix()); err != nil {
+				if err := s.openUnchecked(ctx, input.gatePolicy, t, input.now); err != nil {
 					s.log.Debug("availability search evidence could not be saved", "error", err)
 				}
 			}
@@ -101,9 +128,23 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 	// Opening a detail page can reuse a positive cache hit without
 	// rewriting every candidate or queuing work on a cache miss.
 	if !cacheOnlyDetail {
+		ids := map[string][]string{}
 		for _, o := range observations {
-			if err := s.remember(ctx, o.source, *t, o.release, input.policy); err != nil {
+			ids[o.source.ID] = append(ids[o.source.ID], o.release.ID)
+		}
+		stored := make(map[string]map[string]seenCopyRow, len(ids))
+		for source, ids := range ids {
+			rows, err := s.seenCopies(ctx, source, ids)
+			if err != nil {
 				return err
+			}
+			stored[source] = rows
+		}
+		for _, o := range observations {
+			if !s.sameCopy(stored[o.source.ID], o.source, *t, o.release) {
+				if err := s.rememberNew(ctx, o.source, *t, o.release, input.policy); err != nil {
+					return err
+				}
 			}
 			recorded = true
 		}
@@ -159,7 +200,7 @@ func (s *Service) seedCached(ctx context.Context) error {
 	for i := range rs {
 		rs[i].Info = releaseparse.Parse(rs[i].Name)
 	}
-	feeds := snapshotSources(s.d.Feeds.FeedSources())
+	feeds := snapshotSources(s.feedSources())
 	bySource := map[string][]core.Release{}
 	for _, r := range rs {
 		if f := feeds.origin(r); f.ID != "" {
@@ -190,23 +231,70 @@ func (s *Service) seedCached(ctx context.Context) error {
 // after its upload leaves the feed's first page. Matching later is indexed and
 // local; it never fetches every episode of a show.
 func (s *Service) retainFeed(ctx context.Context, f core.ReleaseFeed, rs []core.Release) error {
-	defer s.clearVisibility()
-	for _, r := range rs {
-		if r.ID == "" {
-			continue
+	written := false
+	defer func() {
+		if written {
+			s.clearVisibility()
 		}
-		if r.Info.Title == "" && r.Name != "" {
-			r.Info = releaseparse.Parse(r.Name)
+	}()
+	type feedRow struct {
+		id, name, raw, digest string
+		seen                  int64
+	}
+	for batch := range slices.Chunk(rs, 64) {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		name := releaseparse.NormalizeTitle(r.Info.Title)
-		if name == "" {
-			continue
+		ids := make([]string, len(batch))
+		for i, r := range batch {
+			ids[i] = r.ID
 		}
-		raw, err := s.encode(r)
+		stored, err := s.seenItems(ctx, f.ID, ids)
 		if err != nil {
 			return err
 		}
-		_, err = s.db.ExecContext(ctx, `INSERT INTO availability_feed_items(id,source_id,generation,match_title,payload,seen_at,policy_digest) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id,source_id) DO UPDATE SET generation=excluded.generation,match_title=excluded.match_title,payload=CASE WHEN availability_feed_items.policy_digest=excluded.policy_digest THEN availability_feed_items.payload ELSE excluded.payload END,seen_at=excluded.seen_at,policy_digest=excluded.policy_digest`, r.ID, f.ID, f.Generation, name, raw, s.now().Unix(), releasePolicyDigest(r))
+		rows := make([]feedRow, 0, len(batch))
+		for _, r := range batch {
+			if r.ID == "" {
+				continue
+			}
+			if r.Info.Title == "" && r.Name != "" {
+				r.Info = releaseparse.Parse(r.Name)
+			}
+			name := releaseparse.NormalizeTitle(r.Info.Title)
+			if name == "" {
+				continue
+			}
+			digest := observationDigest(r)
+			if row, ok := stored[r.ID]; ok && s.seenLately(row.seen) && row.generation == f.Generation && row.title == name && materialDigest(row.digest) == materialDigest(digest) {
+				continue
+			}
+			raw, err := s.encode(r)
+			if err != nil {
+				return err
+			}
+			rows = append(rows, feedRow{r.ID, name, raw, digest, s.now().Unix()})
+		}
+		if len(rows) == 0 {
+			continue
+		}
+		written = true
+		err = store.RunBackgroundTx(ctx, s.db, func(tx *sql.Tx) error {
+			// A generation migration can run between batches.
+			if err := s.guardLegacyFeedWrite(ctx, tx, f); err != nil {
+				return err
+			}
+			for _, row := range rows {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO availability_feed_items(id,source_id,generation,match_title,payload,seen_at,policy_digest) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id,source_id) DO UPDATE SET generation=excluded.generation,match_title=excluded.match_title,payload=CASE WHEN availability_feed_items.policy_digest=excluded.policy_digest THEN availability_feed_items.payload ELSE excluded.payload END,seen_at=excluded.seen_at,policy_digest=excluded.policy_digest`,
+					row.id, f.ID, f.Generation, row.name, row.raw, row.seen, row.digest); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if errors.Is(err, errFeedGenerationMigrated) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}

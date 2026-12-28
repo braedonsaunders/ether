@@ -10,6 +10,7 @@ import (
 	"math"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -587,15 +588,21 @@ func (b *builder) regroupSingleRARs(ctx context.Context, cands []candidate) (boo
 		nameNum int // -1 unknown
 	}
 	segs := make([]*segData, len(singles))
+	unread := make([]error, len(singles))
 	_ = b.parallel(ctx, len(singles), func(ctx context.Context, i int) error {
 		seg, err := b.e.segment(ctx, b.rel, singles[i], 0, b.prio, b.fo)
 		if err == nil {
 			segs[i] = seg
+		} else if !IsRejection(err) {
+			unread[i] = err
 		}
 		return nil
 	})
 	if ctx.Err() != nil {
 		return false, ctx.Err()
+	}
+	if err := firstError(unread); err != nil {
+		return false, fmt.Errorf("stream: a volume can't be read now: %w", err)
 	}
 	renamed := 0
 	if set != nil {
@@ -662,6 +669,16 @@ func (b *builder) regroupSingleRARs(ctx context.Context, cands []candidate) (boo
 	// If RAR4 continuation volumes lack numbers, try their trailing 0x7b end
 	// block when all volumes look streamable.
 	canProbeTails := true
+	lost := false
+	var passing error
+	allNameNumbered := true
+	seenNameNum := make(map[int]bool, len(rars))
+	for _, r := range rars {
+		if r.nameNum < 0 || seenNameNum[r.nameNum] {
+			allNameNumbered = false
+		}
+		seenNameNum[r.nameNum] = true
+	}
 	for _, r := range rars {
 		if seg, ok := b.e.hot.get(segKey{b.rel.digest, r.pf.segBase}); ok && seg != nil && seg.begin == 0 {
 			if v, err := b.readCachedRARVolume(ctx, r.pf, seg.data); err != nil || b.checkRARVolume(v) != nil {
@@ -671,6 +688,7 @@ func (b *builder) regroupSingleRARs(ctx context.Context, cands []candidate) (boo
 		}
 	}
 	var needTail []int
+	var tails []slotRef
 	for i, r := range rars {
 		if r.format == archive.FormatRAR4 && r.number < 0 {
 			if r.pf.numSlots() == 1 {
@@ -679,40 +697,33 @@ func (b *builder) regroupSingleRARs(ctx context.Context, cands []candidate) (boo
 						rars[i].number = n
 					}
 				}
-			} else if r.pf.numSlots() > 1 {
+			} else if slot := r.pf.numSlots() - 1; slot > 0 {
 				needTail = append(needTail, i)
+				tails = append(tails, slotRef{pf: r.pf, slot: slot})
 			}
 		}
 	}
 	if canProbeTails && len(needTail) > 0 {
-		_ = b.parallel(ctx, len(needTail), func(ctx context.Context, k int) error {
-			idx := needTail[k]
-			pf := rars[idx].pf
-			slot := pf.numSlots() - 1
-			msgID := pf.msgID(slot)
-			if msgID == "" {
-				return nil
+		read, err := b.readTailNumbers(ctx, tails)
+		if passing = err; err != nil && (ctx.Err() != nil || !allNameNumbered) {
+			return false, err // with a number in every name the order is no guess
+		}
+		for k, i := range needTail {
+			rars[i].number = read[k].number
+			lost = lost || read[k].lost
+		}
+		if lost {
+			numbers := make([]*int, len(rars))
+			for i := range rars {
+				numbers[i] = &rars[i].number
 			}
-			data, _, err := b.e.bodyPart(ctx, pf, slot, msgID, b.prio, b.fo)
-			if err == nil && len(data) > 0 {
-				if n := archive.ReadRAR4TailVolumeNumber(data); n >= 0 {
-					rars[idx].number = n
-				}
-			}
-			return nil
-		})
+			numberTheOnlyGap(numbers)
+		}
 	}
 	allNumbered := true
-	allNameNumbered := true
-	seenNameNum := make(map[int]bool, len(rars))
 	for _, r := range rars {
 		if r.number < 0 {
 			allNumbered = false
-		}
-		if r.nameNum < 0 || seenNameNum[r.nameNum] {
-			allNameNumbered = false
-		} else {
-			seenNameNum[r.nameNum] = true
 		}
 	}
 	sort.SliceStable(rars, func(i, j int) bool {
@@ -734,16 +745,122 @@ func (b *builder) regroupSingleRARs(ctx context.Context, cands []candidate) (boo
 		}
 		return a.pf.idx < c.pf.idx
 	})
+	if lost && !allNumbered {
+		numbers := make([]int, len(rars))
+		for i, r := range rars {
+			numbers[i] = r.number
+		}
+		if numbersContradictOrder(numbers) {
+			if passing != nil {
+				return false, passing // the numbers that are missing may say more
+			}
+			return false, errLostVolumeOrder
+		}
+	}
 	for i, r := range rars {
 		vol := i
 		if allNumbered {
 			vol = r.number
 		}
-		b.rel.setFileInfo(func() {
+		b.setFileInfo(r.pf, func() {
 			r.pf.file.Info = nzb.FileInfo{Kind: nzb.KindRAR, Ext: "rar", Volume: vol, SetName: "\x00regrouped-rar", NewStyle: true}
 		})
 	}
 	return true, nil
+}
+
+// errLostVolumeOrder: the volumes that still say their number are not in the
+// order of the posting, and more than one of the others can't say it any more.
+var errLostVolumeOrder = fmt.Errorf("stream: the order of the volumes is lost: %w", ErrIncomplete)
+
+// tailNumber is what the last article of a RAR4 volume says about its place.
+type tailNumber struct {
+	number  int  // -1: it says none
+	lost    bool // no provider has it whole
+	corrupt bool // lost, but it is there
+}
+
+// readTailNumbers reads the last articles of RAR4 volumes. One that can't be
+// read now is an error: an order made up without it joins the film wrongly,
+// and no reader of the archive notices. The other numbers come with the error.
+func (b *builder) readTailNumbers(ctx context.Context, tails []slotRef) ([]tailNumber, error) {
+	out := make([]tailNumber, len(tails))
+	unread := make([]error, len(tails))
+	_ = b.parallel(ctx, len(tails), func(ctx context.Context, k int) error {
+		out[k] = tailNumber{number: -1, lost: true}
+		pf, slot := tails[k].pf, tails[k].slot
+		if pf.msgID(slot) == "" {
+			return nil
+		}
+		data, _, err := b.e.bodyPart(ctx, pf, slot, pf.msgID(slot), b.prio, b.fo)
+		switch {
+		case err == nil:
+			out[k] = tailNumber{number: archive.ReadRAR4TailVolumeNumber(data)}
+		case IsRejection(err):
+			out[k].corrupt = !isMissing(err) || errors.Is(err, ErrCorrupt)
+		default:
+			unread[k] = err
+		}
+		return nil
+	})
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	for _, t := range out {
+		if t.lost {
+			b.unreadOrder = true
+		}
+	}
+	if err := firstError(unread); err != nil {
+		return out, fmt.Errorf("stream: the number of a volume can't be read now: %w", err)
+	}
+	return out, nil
+}
+
+func firstError(errs []error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// numberTheOnlyGap gives the one volume without a number (-1) the only number
+// that is left.
+func numberTheOnlyGap(numbers []*int) {
+	seen := make([]bool, len(numbers))
+	var open *int
+	for _, n := range numbers {
+		switch {
+		case *n < 0 && open == nil:
+			open = n
+		case *n < 0 || *n >= len(numbers) || seen[*n]:
+			return
+		default:
+			seen[*n] = true
+		}
+	}
+	if open != nil {
+		*open = slices.Index(seen, false)
+	}
+}
+
+// numbersContradictOrder reports whether the numbers that are known (-1: not)
+// can't be those of volumes in this order. Volumes nobody has looked at yet may
+// belong between them.
+func numbersContradictOrder(numbers []int) bool {
+	last := -1
+	for i, n := range numbers {
+		if n < 0 {
+			continue
+		}
+		if n <= last || n < i {
+			return true
+		}
+		last = n
+	}
+	return false
 }
 
 // trailingRARNumber parses a trailing separator-delimited number before ".rar",
@@ -930,40 +1047,45 @@ func (b *builder) planRAROrdered(ctx context.Context, vols []*postedFile) (*plan
 		return b.rarFullScan(ctx, vols)
 	}
 
-	read := func(k int) (*archive.RARFile, error) {
+	read := func(k int) (*archive.RARFile, int, error) {
 		maxFiles := 1
 		if hasMovieHint && k == n-1 {
 			maxFiles = 0
 		}
 		v, err := archive.ReadRARVolume(b.reader(ctx, vols[k]), vols[k].Size(), b.rarOptionsFor(ctx, vols[k], maxFiles))
 		if err != nil {
-			return nil, fmt.Errorf("stream: rar volume %d (%s): %w", k+1, vols[k].Name(), err)
+			return nil, -1, fmt.Errorf("stream: rar volume %d (%s): %w", k+1, vols[k].Name(), err)
 		}
 		if err := b.checkRARVolume(v); err != nil {
-			return nil, err
+			return nil, -1, err
 		}
 		if hasMovieHint && rarVideoFileCount(v.Files) > 1 {
-			return nil, nil
+			return nil, -1, nil
 		}
 		if (k > 0 && rarVolumeClaimsFirst(v)) || (v.Number >= 0 && v.Number != k) {
-			return nil, nil
+			return nil, -1, nil
 		}
-		if len(v.Files) == 0 || v.Files[0].Name != main.Name || !v.Files[0].SplitBefore {
-			return nil, nil
+		if v.Format != v0.Format || len(v.Files) == 0 {
+			return nil, -1, nil
 		}
-		return &v.Files[0], nil
+		f := &v.Files[0]
+		if f.Name != main.Name || !f.SplitBefore || !f.Stored || f.Encrypted || f.Solid || f.Dir || f.NonRegular {
+			return nil, -1, nil
+		}
+		return f, v.Number, nil
 	}
-	f1, err := read(1)
+	f1, num1, err := read(1)
 	if err != nil {
 		return nil, err
 	}
-	fl := f1
+	fl, numLast := f1, num1
 	if n > 2 {
-		if fl, err = read(n - 1); err != nil {
+		if fl, numLast, err = read(n - 1); err != nil {
 			return nil, err
 		}
 	}
-	if f1 == nil || fl == nil || fl.SplitAfter {
+	if f1 == nil || fl == nil || fl.SplitAfter || f1.SplitAfter != (n > 2) ||
+		!main.Stored || main.Solid || main.Dir || main.NonRegular {
 		return b.rarFullScan(ctx, vols)
 	}
 
@@ -985,13 +1107,27 @@ func (b *builder) planRAROrdered(ctx context.Context, vols []*postedFile) (*plan
 	}
 	p := newPlan(b.rel, kindRAR, path.Base(main.Name), main.UnpackedSize, vols, info, verified)
 	p.member = main.Name
+	p.uniformRAR = true
+	p.rarFormat = v0.Format
+	p.rarTail = n
+	p.extendRARAnchors()
 	if err := p.init(); err != nil {
-		// The uniform model does not add up: learn every volume.
-		if debuggate.Enabled(ctx, b.e.log) {
-			b.e.log.Debug("rar uniform layout rejected; reading all volume headers", "outcome", logredact.ErrorKind(err))
+		if core.DiscNavigation(ctx) || isISOName(p.name) {
+			return b.rarFullScan(ctx, vols)
 		}
-		if err := p.rebuildExact(ctx, verifier{e: b.e, prio: b.prio, fo: b.fo}); err != nil {
-			return nil, err
+		// Archive headers must prove the positions of both continuation
+		// anchors. Filenames and regrouped ordering cannot prove adjacency.
+		if v0.Number != 0 || num1 != 1 || numLast != n-1 {
+			if err := p.rebuildExact(ctx, verifier{e: b.e, prio: b.prio, fo: b.fo}); err != nil {
+				return nil, err
+			}
+			return p, nil
+		}
+		// Even when the middle does not fit the model, the header-proven
+		// head and tail are enough to open an ordinary video and probe it.
+		// Resolve the middle only if a read actually needs it.
+		if !p.initRARAnchors() {
+			return b.rarFullScan(ctx, vols)
 		}
 	}
 	return p, nil
@@ -1097,11 +1233,14 @@ func (b *builder) rarFullScan(ctx context.Context, vols []*postedFile) (*plan, e
 		}); err != nil {
 			return nil, err
 		}
-	} else if err := b.heads(ctx, vols); err != nil {
-		return nil, err
 	}
 	parsed := make([]*archive.RARVolume, len(vols))
 	err := b.parallel(ctx, len(vols), func(ctx context.Context, k int) error {
+		// Parse while the first article is hot. Warming the entire set
+		// before parsing evicts the earliest articles on large archives.
+		if _, err := b.e.segment(ctx, b.rel, vols[k], 0, b.prio, b.fo); err != nil {
+			return err
+		}
 		v, err := archive.ReadRARVolume(b.reader(ctx, vols[k]), vols[k].Size(), b.rarOptionsFor(ctx, vols[k], 0))
 		if err != nil {
 			return fmt.Errorf("stream: rar volume %d (%s): %w", k+1, vols[k].Name(), err)
@@ -1513,7 +1652,7 @@ func (b *builder) chooseMember(members []archive.Member) *archive.Member {
 		var maxSize int64
 		for _, m := range members {
 			info := nzb.Classify(m.Name)
-			if !m.Dir && (info.Kind == nzb.KindVideo || info.Kind == nzb.KindISO) && !info.Sample && !info.Extra {
+			if !m.Dir && (info.Kind == nzb.KindVideo || info.Kind == nzb.KindISO) && !info.Sample && !info.Extra && !info.PossibleExtra {
 				features = append(features, m)
 				if m.Size > maxSize {
 					maxSize = m.Size
@@ -1585,7 +1724,7 @@ func archiveEpisodeSizeGate(members []archive.Member, h nzb.EpisodeHint) release
 	sized := make([]releaseparse.PackSizedFile, 0, len(members))
 	for _, m := range members {
 		info := nzb.Classify(m.Name)
-		if !m.Dir && info.Kind == nzb.KindVideo && !info.Sample && !info.Extra {
+		if !m.Dir && info.Kind == nzb.KindVideo && !info.Sample && !info.Extra && !info.PossibleExtra {
 			sized = append(sized, releaseparse.PackSizedFile{Path: m.Name, Size: m.Size})
 		}
 	}
@@ -1665,7 +1804,7 @@ func singleUnnamedMember(h nzb.EpisodeHint, members []archive.Member) *archive.M
 		}
 		info := nzb.Classify(m.Name)
 		switch {
-		case info.Kind == nzb.KindVideo && !info.Sample && !info.Extra:
+		case info.Kind == nzb.KindVideo && !info.Sample && !info.Extra && (!info.PossibleExtra || m.Name == chosen.Name):
 			playable++
 		case info.Kind == nzb.KindISO:
 			playable++
@@ -1803,8 +1942,16 @@ func (b *builder) checkCachedRAR(ctx context.Context, c candidate) error {
 		return nil
 	}
 	for _, pf := range c.files {
-		seg, ok := b.e.hot.get(segKey{b.rel.digest, pf.segBase})
-		if !ok || seg == nil || seg.begin != 0 {
+		seg, _ := b.e.hot.get(segKey{b.rel.digest, pf.segBase})
+		if seg == nil {
+			// A cold Play may already have the first article from the
+			// descriptor download. Inspect it before planning more volumes.
+			id := pf.msgID(0)
+			if head := openingArticleFor(ctx, id); head != nil {
+				seg = b.e.completedOpeningSegment(pf, 0, head)
+			}
+		}
+		if seg == nil || seg.begin != 0 {
 			continue
 		}
 		v, err := b.readCachedRARVolume(ctx, pf, seg.data)
@@ -1825,7 +1972,8 @@ func (b *builder) checkCachedRAR(ctx context.Context, c candidate) error {
 // is not a sample or extra; failing that (obfuscated inner names), the
 // largest file without a known non-video type if it dominates the archive.
 func chooseMember(members []archive.Member) *archive.Member {
-	var best, disc, anon *archive.Member
+	var best, disc, anon, possible *archive.Member
+	possibleCount := 0
 	better := func(candidate, current *archive.Member) bool {
 		if current == nil {
 			return true
@@ -1846,7 +1994,10 @@ func chooseMember(members []archive.Member) *archive.Member {
 		total += max(m.Size, 0)
 		info := nzb.Classify(m.Name)
 		switch {
-		case info.Kind == nzb.KindVideo && !info.Sample && !info.Extra:
+		case info.Sample || info.Extra:
+		case info.PossibleExtra && (info.Kind == nzb.KindVideo || info.Kind == nzb.KindISO):
+			possible, possibleCount = m, possibleCount+1
+		case info.Kind == nzb.KindVideo:
 			if better(m, best) {
 				best = m
 			}
@@ -1868,6 +2019,9 @@ func chooseMember(members []archive.Member) *archive.Member {
 	}
 	if anon != nil && (anon.Size*2 >= total || (anon.Size < 0 && total == 0)) {
 		return anon
+	}
+	if possibleCount == 1 {
+		return possible
 	}
 	return nil
 }
@@ -1937,7 +2091,8 @@ func (b *builder) unknownFilesExcept(skip map[*postedFile]bool, limit int) []*po
 // fast without downloading every volume's first segment.
 func (b *builder) identifyObfuscated(ctx context.Context) error {
 	b.missingProbeHeads = make(map[*postedFile]error)
-	b.probedTailNumbers = make(map[slotRef]int)
+	b.unreadHeads = make(map[*postedFile]error)
+	b.probedTailNumbers = make(map[slotRef]tailNumber)
 	unknown := b.unknownFiles()
 	if len(unknown) == 0 {
 		return nil
@@ -2199,6 +2354,11 @@ func (b *builder) probeVolumeHeads(ctx context.Context, files []*postedFile) []v
 	if b.missingProbeHeads != nil && ctx.Err() == nil {
 		for i, pr := range probes {
 			pf := files[i]
+			if pr.err != nil && !IsRejection(pr.err) {
+				b.unreadHeads[pf] = pr.err
+			} else {
+				delete(b.unreadHeads, pf)
+			}
 			if pr.err == nil {
 				delete(b.missingProbeHeads, pf)
 			} else if pf.msgID(0) != "" && isMissing(pr.err) && !errors.Is(pr.err, ErrCorrupt) {
@@ -2249,6 +2409,9 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 		}
 		if idx != nil {
 			set = b.rel.loadPar2(ctx, b.prio, b.fo, idx)
+			if ctx.Err() != nil {
+				return nil, nil, ctx.Err() // it may name these files
+			}
 		}
 	}
 	snap := snapshotArchiveOrder(b.rel)
@@ -2267,7 +2430,7 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 			continue
 		}
 		if pr.seg.begin == 0 && isPar2Head(pr.seg.data) {
-			b.rel.setFileInfo(func() {
+			b.setFileInfo(pf, func() {
 				pf.file.Info = nzb.FileInfo{Kind: nzb.KindPar2, Ext: "par2", Volume: -1, SetName: pf.file.Info.SetName}
 			})
 			continue
@@ -2281,7 +2444,7 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 			pf.rememberDiscName(pr.seg.name)
 			if yn := path.Base(strings.ReplaceAll(pr.seg.name, `\`, "/")); yn != "" && yn != "." {
 				if info := nzb.Classify(yn); info.Kind != nzb.KindUnknown && !nzb.IsObfuscated(yn) {
-					b.rel.identifyFile(pf, yn, info, false)
+					b.identifyFile(pf, yn, info, false)
 					continue
 				}
 			}
@@ -2313,22 +2476,22 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 			}
 			rars = append(rars, rarVol{pf: pf, format: f, number: num})
 		case archive.Format7z:
-			b.rel.setFileInfo(func() {
+			b.setFileInfo(pf, func() {
 				pf.file.Info = nzb.FileInfo{Kind: nzb.KindSevenZip, Ext: "7z", Volume: 0, SetName: fmt.Sprintf("\x00obfuscated-7z-%d", pf.idx)}
 			})
 		case archive.FormatZIP:
-			b.rel.setFileInfo(func() {
+			b.setFileInfo(pf, func() {
 				pf.file.Info = nzb.FileInfo{Kind: nzb.KindZIP, Ext: "zip", Volume: 0, SetName: fmt.Sprintf("\x00obfuscated-zip-%d", pf.idx)}
 			})
 		default:
 			if ext := sniffVideoExt(head); ext != "" {
-				b.rel.setFileInfo(func() {
+				b.setFileInfo(pf, func() {
 					pf.file.Info = nzb.FileInfo{Kind: nzb.KindVideo, Ext: ext, Volume: -1, SetName: pf.file.Info.SetName}
 				})
 			} else if par2File != nil {
 				if base := par2File.BaseName(); base != "" && base != "." && !nzb.IsObfuscated(base) {
 					info := nzb.Classify(base)
-					b.rel.identifyFile(pf, base, info, false)
+					b.identifyFile(pf, base, info, false)
 					named[pf] = true
 				}
 			}
@@ -2363,6 +2526,7 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 	if len(rars) == 0 {
 		return named, unreadable, nil
 	}
+	lost := false
 	if set == nil && len(rars) > 3 {
 		// Wait until the leading volume's cached head passes checkRARVolume before
 		// issuing any RAR4 tail probes, so compressed or encrypted sets still
@@ -2400,8 +2564,9 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 					}
 				} else if slot := r.pf.numSlots() - 1; slot > 0 && r.pf.msgID(slot) != "" {
 					ref := slotRef{pf: r.pf, slot: slot}
-					if n, ok := b.probedTailNumbers[ref]; ok {
-						rars[i].number = n
+					if read, ok := b.probedTailNumbers[ref]; ok {
+						rars[i].number = read.number
+						lost = lost || read.lost
 					} else {
 						needTail = append(needTail, tailProbe{index: i, ref: ref})
 					}
@@ -2410,25 +2575,29 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 		}
 		if canProbeTails && !hasSubjectOrder && len(needTail) > 0 {
 			started := debuggate.Start(ctx, b.e.log)
-			resolved := make([]bool, len(needTail))
-			_ = b.parallel(ctx, len(needTail), func(ctx context.Context, k int) error {
-				tail := needTail[k]
-				pf, slot := tail.ref.pf, tail.ref.slot
-				data, _, err := b.e.bodyPart(ctx, pf, slot, pf.msgID(slot), b.prio, b.fo)
-				if err == nil {
-					rars[tail.index].number = archive.ReadRAR4TailVolumeNumber(data)
-				}
-				resolved[k] = err == nil || (isMissing(err) && !errors.Is(err, ErrCorrupt))
-				return nil
-			})
-			if b.probedTailNumbers != nil {
-				for k, tail := range needTail {
-					if resolved[k] {
-						b.probedTailNumbers[tail.ref] = rars[tail.index].number
-					}
-				}
+			refs := make([]slotRef, len(needTail))
+			for k, tail := range needTail {
+				refs[k] = tail.ref
 			}
-			b.logBuildPhase("article checks: volume tails", started, ctx.Err())
+			read, err := b.readTailNumbers(ctx, refs)
+			b.logBuildPhase("article checks: volume tails", started, err)
+			if err != nil {
+				return nil, nil, err
+			}
+			for k, tail := range needTail {
+				rars[tail.index].number = read[k].number
+				if b.probedTailNumbers != nil && !read[k].corrupt {
+					b.probedTailNumbers[tail.ref] = read[k]
+				}
+				lost = lost || read[k].lost
+			}
+		}
+		if lost {
+			numbers := make([]*int, len(rars))
+			for i := range rars {
+				numbers[i] = &rars[i].number
+			}
+			numberTheOnlyGap(numbers)
 		}
 	}
 	allNumbered := true
@@ -2450,12 +2619,21 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 		}
 		return a.pf.idx < c.pf.idx
 	})
+	if lost && !allNumbered {
+		numbers := make([]int, len(rars))
+		for i, r := range rars {
+			numbers[i] = r.number
+		}
+		if numbersContradictOrder(numbers) {
+			return nil, nil, errLostVolumeOrder
+		}
+	}
 	for i, r := range rars {
 		vol := i
 		if allNumbered {
 			vol = r.number
 		}
-		b.rel.setFileInfo(func() {
+		b.setFileInfo(r.pf, func() {
 			r.pf.file.Info = nzb.FileInfo{Kind: nzb.KindRAR, Ext: "rar", Volume: vol, SetName: "\x00obfuscated-rar", NewStyle: true}
 		})
 	}

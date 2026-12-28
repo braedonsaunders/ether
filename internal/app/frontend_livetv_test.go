@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontends/mediabrowser"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/livetv"
+	"github.com/braedonsaunders/ether/internal/livetv/livetvtest"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -114,6 +115,11 @@ func TestFrontendLiveTVUsesViewerPolicy(t *testing.T) {
 	first, err := facade.GuidePage(ctx, owner, paged)
 	if err != nil || len(first.Items) != 1 || !first.More || first.Snapshot == "" {
 		t.Fatal("missing guide continuation", first, err)
+	}
+	every := paged
+	every.All = true
+	if all, err := facade.GuidePage(ctx, owner, every); err != nil || len(all.Items) != first.Total || all.Total != first.Total || all.More || first.Total < 2 {
+		t.Fatal("not every match at once", all, first.Total, err)
 	}
 	paged.Offset, paged.Snapshot = 1, first.Snapshot
 	second, err := facade.GuidePage(ctx, owner, paged)
@@ -267,13 +273,14 @@ func TestM3UGuideOver4096Channels(t *testing.T) {
 		}
 		p := livetv.Programme{ChannelID: id, Start: now, End: now.Add(2 * time.Hour), Item: livetv.Item{Title: "Programme " + id}}
 		b, _ = json.Marshal(p)
-		if _, err = tx.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES(?,?,?,?,?)`, "large", id, p.Start.UnixMilli(), p.End.UnixMilli(), b); err != nil {
+		if _, err = livetvtest.InsertAiring(ctx, tx, "large", id, p.Start.UnixMilli(), p.End.UnixMilli(), b); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
+	a.livetv.LineupWritten(ctx) // channels written in SQL, outside the service
 	inst, err := (m3u.Frontend{}).Mount(ctx, frontend.Host{Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return owner, nil }}, LiveTV: surfaceLiveTV{app: a}, Sessions: frontendtest.Sessions{}})
 	if err != nil {
 		t.Fatal(err)

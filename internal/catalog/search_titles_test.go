@@ -97,6 +97,13 @@ func TestSpellDistanceLeavesShortWordsAndNumbers(t *testing.T) {
 
 func spellTestCatalog(t *testing.T) (*Catalog, context.Context) {
 	t.Helper()
+	c, ctx := coldSpellTestCatalog(t)
+	waitSearchIndex(t, c, ctx)
+	return c, ctx
+}
+
+func coldSpellTestCatalog(t *testing.T) (*Catalog, context.Context) {
+	t.Helper()
 	c := newChunkTestCatalog(t)
 	ctx := context.Background()
 	c.SetNow(func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) })
@@ -121,7 +128,6 @@ func spellTestCatalog(t *testing.T) (*Catalog, context.Context) {
 	if err := c.upsertMany(ctx, titles, upsertOpts{browsable: true}); err != nil {
 		t.Fatal(err)
 	}
-	waitSearchIndex(t, c, ctx)
 	return c, ctx
 }
 
@@ -392,6 +398,46 @@ func TestShortChildLookupFollowsVisibilityAndKeepsLiteralMatch(t *testing.T) {
 	}
 }
 
+func TestShortChildIndexKeepsAlternateTitlesAndRankOrder(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	for _, stmt := range []string{
+		`INSERT INTO catalog_titles(key,type,title,original_title,popularity,adult) VALUES
+		 (1,'episode','Harbor','Azure',5,0), (2,'episode','Harbor','',10,0),
+		 (3,'episode','Harbor','',10,0), (4,'season','Harbor','',20,0),
+		 (5,'episode','Harbor','',30,1), (6,'episode','Harbor','',30,0),
+		 (7,'movie','Harbor','',30,0)`,
+		`INSERT INTO catalog_alt_titles(key,title) VALUES
+		 (1,'Quartz'), (1,'Quartz Wren'), (4,'Quartz'),
+		 (5,'Quartz'), (6,'Quartz'), (7,'Quartz')`,
+		`INSERT INTO catalog_identity_alias(old_key,canonical_key) VALUES (6,2)`,
+	} {
+		if _, err := c.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ix, err := c.buildShortChildIndex(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		query    string
+		seasons  bool
+		episodes bool
+		want     []core.RatingKey
+	}{
+		{"Ha", false, true, []core.RatingKey{2, 3, 1}},
+		{"Az", false, true, []core.RatingKey{1}},
+		{"Qu", false, true, []core.RatingKey{1}},
+		{"Wr", false, true, []core.RatingKey{1}},
+		{"Qu", true, true, []core.RatingKey{4, 1}},
+	} {
+		if got, usable := ix.candidates(tc.query, tc.seasons, tc.episodes); !usable || !slices.Equal(got, tc.want) {
+			t.Errorf("%q (seasons=%t, episodes=%t): got %v (usable=%t), want %v", tc.query, tc.seasons, tc.episodes, got, usable, tc.want)
+		}
+	}
+}
+
 func TestShortHeadsKeepRankedCandidates(t *testing.T) {
 	ix := testTail(t).ix
 	queries := []string{"b", "bl", "l", "cl", "c", "z"}
@@ -443,5 +489,62 @@ func TestSearchLocalBrowseUsesStoredSourceMembership(t *testing.T) {
 	})
 	if err != nil || len(page.Items) != 1 || page.Items[0].Key != title.Key {
 		t.Fatalf("local source search = %+v, %v", page, err)
+	}
+}
+
+func TestShortLiteralMigrationRepairsPendingTitles(t *testing.T) {
+	ctx := t.Context()
+	c := newChunkTestCatalog(t)
+	if store.DialectOf(c.db) != store.SQLite {
+		t.Skip("SQLite short literal FTS")
+	}
+	title := core.Title{Key: core.MovieKey(23), Type: core.TypeMovie, Title: "Before"}
+	if err := c.upsert(ctx, title, upsertOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	// Plain SQL uses the pending fallback. The upgrade materializes it
+	// without requiring a catalogue worker or a search request.
+	if _, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET title='After' WHERE key=?`, int64(title.Key)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE component='catalog_short_literal' AND version=4`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx, c.db); err != nil {
+		t.Fatal(err)
+	}
+	var indexed, pending int
+	if err := c.db.QueryRowContext(ctx, `SELECT
+		(SELECT COUNT(*) FROM catalog_title_short_fts WHERE catalog_title_short_fts MATCH ?),
+		(SELECT COUNT(*) FROM catalog_title_short_pending)`, literalSearchKey("After")).Scan(&indexed, &pending); err != nil {
+		t.Fatal(err)
+	}
+	if indexed != 1 || pending != 0 {
+		t.Fatalf("indexed=%d pending=%d, want 1 and 0", indexed, pending)
+	}
+}
+
+func TestColdTitlePickerMatchesTitleIndex(t *testing.T) {
+	c, ctx := coldSpellTestCatalog(t)
+	// PostgreSQL builds its stored search indexes after startup. Complete
+	// that work while keeping the in-memory title snapshot cold.
+	if ready, err := c.StoredSearchReady(ctx); err != nil || !ready {
+		t.Fatal("stored search is still pending after the fixture upgrade")
+	}
+	ctx = core.WithLocalResponse(core.WithExplicitSearch(ctx))
+	queries := []string{"star", "star wars", "starwars", "new hope star wars", "the gilded", "the guilded age", "the gildd age", "matirx", "amelie", "Amelie Poulain", "spider man", "shogun", "freiren", "The Guilded Age 2022", "up", "1917", "unknown"}
+	got := make(map[string][]string)
+	for _, q := range queries {
+		got[q] = searchTitles(t, c, WithTitlePicker(ctx), q)
+		if c.searchIndexBuilding() || c.searchIx.ix.Load() != nil {
+			t.Fatalf("title picker %q started a catalogue-wide search snapshot", q)
+		}
+	}
+	waitSearchIndex(t, c, ctx)
+	for _, q := range queries {
+		want := searchTitles(t, c, ctx, q)
+		if !slices.Equal(got[q], want) {
+			t.Errorf("picker %q = %v, title index = %v", q, got[q], want)
+		}
 	}
 }

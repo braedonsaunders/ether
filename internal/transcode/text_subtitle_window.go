@@ -66,7 +66,10 @@ func (s *Session) readTextSubtitleWindow(ctx context.Context, input runSpec, lea
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-		input.Input = backgroundReadURL(input.Input)
+		if isNetworkURL(input.Input) {
+			// Not the picture's read, but a viewer waits for it.
+			input.Input = strings.TrimSuffix(backgroundReadURL(input.Input), "1") + "text"
+		}
 		input.InputScopeHeaders, err = encoderScopeHeaders(lease, input.Input)
 		if err != nil {
 			return err
@@ -167,7 +170,7 @@ func (m *Manager) probeSubRipWindow(ctx context.Context, input runSpec, index in
 	var timing result
 	var stdout bytes.Buffer
 	var stderr tailWriter
-	if err := m.runner.Run(ctx, Command{Path: m.hardware().ffprobe, Args: args, Stdout: &boundedImageSubtitle{buf: &stdout}, Stderr: &stderr}); err != nil {
+	if err := m.runner.Run(ctx, Command{Path: m.currentHardware().ffprobe, Args: args, Stdout: &boundedImageSubtitle{buf: &stdout}, Stderr: &stderr}); err != nil {
 		return nil, err
 	}
 	if stderr.String() != "" {
@@ -223,7 +226,7 @@ func (m *Manager) probeSubRipWindow(ctx context.Context, input runSpec, index in
 	done := make(chan error, 1)
 	stderr = tailWriter{}
 	go func() {
-		err := m.runner.Run(payloadCtx, Command{Path: m.hardware().ffprobe, Args: args, Stdout: writer, Stderr: &stderr})
+		err := m.runner.Run(payloadCtx, Command{Path: m.currentHardware().ffprobe, Args: args, Stdout: writer, Stderr: &stderr})
 		writer.CloseWithError(err)
 		done <- err
 	}()
