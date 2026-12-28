@@ -2357,3 +2357,9 @@ type StoredSpokenBook struct {
 	Title  Title
 	Tracks []Title
 }
+
+// LibraryShuffler is implemented by an Experience that can order a plugin
+// library by SortRandom, whole and across pages.
+type LibraryShuffler interface {
+	ShufflesLibrary(ctx context.Context, viewID string) bool
+}

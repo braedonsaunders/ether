@@ -7,7 +7,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-const shuffleRange = 2147483647
+const shuffleRange = core.ShuffleRange
 const shuffleIndex = "catalog_titles_shuffle_order"
 
 // The fixed permutation lets a seeded shuffle make two index range walks.
@@ -17,7 +17,7 @@ func shuffleRank(alias string) string {
 	if alias != "" {
 		key = alias + ".key"
 	}
-	return "((" + key + "%2147483647)*1103515245+(" + key + "/2147483647)*48271)%2147483647"
+	return core.ShuffleRankSQL(key)
 }
 
 func init() {
@@ -25,11 +25,7 @@ func init() {
 }
 
 func shuffleStart(seed int64, desc bool) (int64, bool) {
-	mixed := uint64(seed) + 0x9e3779b97f4a7c15
-	mixed = (mixed ^ mixed>>30) * 0xbf58476d1ce4e5b9
-	mixed = (mixed ^ mixed>>27) * 0x94d049bb133111eb
-	mixed ^= mixed >> 31
-	return int64(mixed % shuffleRange), desc != (mixed>>63 != 0)
+	return core.ShuffleStart(seed, desc)
 }
 
 func (c *Catalog) browseShufflePage(ctx context.Context, q core.BrowseQuery, alias, from, where string, args []any, offset, limit int) ([]core.Title, error) {

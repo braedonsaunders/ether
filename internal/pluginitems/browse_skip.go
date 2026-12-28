@@ -1,6 +1,7 @@
 package pluginitems
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -42,6 +43,12 @@ func (s *Service) skipBrowse(ctx context.Context, q BrowseQuery, n, planLimit in
 		return "", 0, false, nil
 	}
 	col, kind, desc, defaultDesc := parseBrowseSort(q)
+	shuffle, shuffled := parseShuffleSort(q)
+	cursorSort := ""
+	if shuffled {
+		col, kind, desc, defaultDesc = "seq", "int", shuffle.desc, shuffle.desc
+		cursorSort = shuffle.cursorSort()
+	}
 	if kind == "last_viewed" || q.MemberRefs != nil {
 		return "", 0, false, nil
 	}
@@ -57,7 +64,7 @@ func (s *Service) skipBrowse(ctx context.Context, q BrowseQuery, n, planLimit in
 		if err != nil {
 			return "", 0, false, nil // Browse returns the error
 		}
-		if !parsed.matchesSort(col, desc, kind == "field") {
+		if !parsed.matchesSort(cmp.Or(cursorSort, col), desc, kind == "field") {
 			return "", 0, false, nil
 		}
 	}
@@ -95,6 +102,9 @@ func (s *Service) skipBrowse(ctx context.Context, q BrowseQuery, n, planLimit in
 	}
 	if plan.empty {
 		return "", 0, true, nil
+	}
+	if shuffled {
+		return s.skipShuffled(ctx, shufflePlan(plan), shuffle, parsed, n)
 	}
 	restore := func() error { return nil }
 	if q.OrderedLibrary {
