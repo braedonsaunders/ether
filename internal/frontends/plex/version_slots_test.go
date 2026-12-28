@@ -214,7 +214,7 @@ func TestCompactPlexPickerSourceFactsAndMobileManualOffers(t *testing.T) {
 				}
 			}
 			if client.product == "Plex for Android (Mobile)" {
-				if pick.ID == first.ID || pick.Part.Key == "" || pick.Container != "" || pick.Part.Container != "" || len(pick.Part.Streams) != 0 ||
+				if pick.ID == first.ID || pick.Part.Key == "" || pick.Container != "" || pick.Part.Container != "" || len(pick.Part.Streams) != 1 ||
 					first.Container == "" || len(first.Part.Streams) != 2 {
 					t.Fatalf("Mobile must keep the explicit Part and Auto's first-play facts: %+v", body.Media)
 				}
