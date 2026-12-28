@@ -347,11 +347,12 @@ func pluginRowContext(id string) string {
 	return strings.ToLower(parts[2])
 }
 
-// pluginContinueShelf reports a plugin library's own Continue row
-// ("plugin:<view>:continue"), not a shelf the plugin declares.
-func pluginContinueShelf(id string) bool {
+// pluginStandInShelf reports a plugin library's own Continue or New Releases
+// row ("plugin:<view>:continue", "plugin:<view>:released"), not a shelf the
+// plugin declares.
+func pluginStandInShelf(id string) bool {
 	parts := strings.Split(rowHubID(id), ":")
-	return len(parts) == 3 && parts[0] == "plugin" && parts[2] == "continue"
+	return len(parts) == 3 && parts[0] == "plugin" && (parts[2] == "continue" || parts[2] == "released")
 }
 
 // Keep the phase that was active when the request stopped, even when the
@@ -1442,8 +1443,8 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			if pinnedLibraries != nil {
 				allRows = slices.DeleteFunc(allRows, func(row model.Hub) bool {
 					library := row.Library
-					if sec := rowSections[row.HubIdentifier]; library == 0 && isPluginKindSection(sec) && pluginContinueShelf(row.HubIdentifier) {
-						// It takes Home's Continue Watching row, which names no library.
+					if sec := rowSections[row.HubIdentifier]; library == 0 && isPluginKindSection(sec) && pluginStandInShelf(row.HubIdentifier) {
+						// It takes a row of Home's own, which names no library.
 						library = int64(sectionLibraryID(sec))
 					}
 					return library != 0 && !row.ExplicitLibrary && !pinnedLibraries[library]

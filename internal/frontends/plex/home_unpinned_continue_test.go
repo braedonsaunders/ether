@@ -11,11 +11,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/personalize"
 )
 
-// A plugin library's own "continue" shelf takes Home's Continue Watching row,
-// which names no library. The pins still decide whether it shows, also when a
+// A plugin library's own "continue" and "released" shelves take Home's Continue
+// Watching and New Releases rows, which name no library. The pins still decide whether it shows, also when a
 // Home with other pins is stored. A shelf the owner put on Home stays.
-func TestHomeLeavesOutUnpinnedPluginContinueShelf(t *testing.T) {
-	const continueID, shelfID = "plugin:9:continue", "plugin:9:shelf:featured"
+func TestHomeLeavesOutUnpinnedPluginStandInShelves(t *testing.T) {
+	const continueID, releasedID, shelfID = "plugin:9:continue", "plugin:9:released", "plugin:9:shelf:featured"
 	for _, stored := range []bool{false, true} {
 		name := "built for each request"
 		if stored {
@@ -41,6 +41,7 @@ func TestHomeLeavesOutUnpinnedPluginContinueShelf(t *testing.T) {
 						}
 						return []frontend.Row{
 							{ID: continueID, Title: "Continue Watching", Items: kindClipItems()},
+							{ID: releasedID, Title: "New Releases", Items: kindClipItems()},
 							{ID: shelfID, Title: "Featured", Items: kindClipItems()},
 						}, nil
 					},
@@ -54,6 +55,7 @@ func TestHomeLeavesOutUnpinnedPluginContinueShelf(t *testing.T) {
 			defer f.srv.Close()
 			if _, err := engine.SavePage(context.Background(), core.RowPage{Key: core.PageHome, ListOrder: true, Rows: []core.Row{
 				{Source: core.RowSource{Kind: personalize.KindContinue}, Placement: core.RowPlacement{Mode: core.PlacementAuto}},
+				{Source: core.RowSource{Kind: personalize.KindNewReleases}, Placement: core.RowPlacement{Mode: core.PlacementAuto}},
 				{Source: core.RowSource{Kind: personalize.SourceShelf, Params: map[string]string{"shelf": "featured"}}, Placement: core.RowPlacement{Mode: core.PlacementAuto}},
 			}}); err != nil {
 				t.Fatal(err)
@@ -62,15 +64,15 @@ func TestHomeLeavesOutUnpinnedPluginContinueShelf(t *testing.T) {
 				pins string
 				want []string
 			}{
-				{"1,9", []string{continueID, shelfID}},
+				{"1,9", []string{continueID, releasedID, shelfID}},
 				{"1", []string{shelfID}},
-				{"1,9", []string{continueID, shelfID}},
+				{"1,9", []string{continueID, releasedID, shelfID}},
 			} {
 				path := "/hubs/promoted?contentDirectoryID=1&pinnedContentDirectoryID=" + tt.pins + "&excludeContinueWatching=1&count=12"
 				rec := f.get(t, path, "Accept", "application/json", "X-Plex-Product", "Plex Web", "X-Plex-Platform", "Chrome")
 				var got []string
 				for _, id := range hubIDs(t, rec.Body.Bytes()) {
-					if id = rowHubID(id); id == continueID || id == shelfID {
+					if id = rowHubID(id); id == continueID || id == releasedID || id == shelfID {
 						got = append(got, id)
 					}
 				}
