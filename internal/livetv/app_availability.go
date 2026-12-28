@@ -127,20 +127,29 @@ func (s *Service) AppAvailability(ctx context.Context, u *core.User) (bool, int)
 const homeChannelLimit = 51 // Home snapshot cap of 50 plus continuation probe.
 
 // HomeOnNow rechecks current admission and airings for the bounded selection
-// prepared by the availability worker. The request never builds a lineup.
+// prepared by the availability worker, after the channels the viewer watched
+// last. The request never builds a lineup.
 func (s *Service) HomeOnNow(ctx context.Context, u *core.User, now, until time.Time, limit int) ([]Channel, []Programme, error) {
 	snapshot, err := s.homeAvailability(ctx, u)
 	if err != nil {
 		return nil, nil, err
 	}
-	ids := snapshot.homeIDs
+	if len(snapshot.homeIDs) == 0 {
+		return nil, nil, nil
+	}
+	ids := s.recentFirst(ctx, u, snapshot.homeIDs)
 	return s.OnNowForIDs(ctx, u, now, until, ids[:min(max(limit, 0), len(ids))])
 }
 
 // HomeOnNowRevision invalidates persisted Home rows when the worker publishes
-// a new selection. A cold or invalidated selection has an empty revision.
+// a new selection, and when the viewer watches another channel or clears the
+// history. A cold or invalidated selection has an empty revision.
 func (s *Service) HomeOnNowRevision(ctx context.Context, u *core.User) string {
-	return s.appAvailabilityFor(ctx, u).homeRevision
+	revision := s.appAvailabilityFor(ctx, u).homeRevision
+	if revision == "" {
+		return ""
+	}
+	return revision + s.recentHomeRevision(ctx, u)
 }
 
 // LiveHomeRevision changes when ranked membership or the viewer's stars change.
