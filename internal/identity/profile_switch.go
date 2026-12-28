@@ -50,7 +50,7 @@ SELECT u.id,u.username,u.title,u.profile_name,p.password_hash,p.revision,s.activ
 const profileCandidateEligibility = `
 LEFT JOIN vela_profile_pins p ON p.viewer_id=u.id
 WHERE u.active=1 AND u.origin<>'dlna_guest'
-AND (u.id=s.active_id OR ((p.viewer_id IS NOT NULL OR NOT ` + profileRequiresPIN + ` )
+AND (u.id=s.active_id OR (` + profileSwitchable + `
  AND (u.id=s.anchor_id OR ` + profileCommonGroup + `)))
 `
 
