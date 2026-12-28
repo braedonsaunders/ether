@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	clientcaps "github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/libpath"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
@@ -488,6 +489,7 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 				projectSelectedAudio(&m, info, sel, s.audioLanguages(pr.User), pr)
 			}
 		}
+		s.describeAndroidVersion(ctx, pr, t, ik, caps, variant.Release.Info.Height, &m)
 		// The admitted version stays selected while its probe is pending,
 		// so the selection does not move from Auto to it once probed.
 		if (live && played) || i == admittedIdx {
@@ -1481,6 +1483,25 @@ func (s *Server) tvVersionInfo(ctx context.Context, t *frontend.Title, caps fron
 	}
 	info.Streams = append(info.Streams, videoOnly)
 	return info
+}
+
+// describeAndroidVersion gives a version without streams an estimated video
+// stream for the Plex Android phone app. From 2027.0 the app reads a Part with
+// no streams as one "the server hasn't analyzed" (the pre-roll case of #1691)
+// and refuses the version without starting it. Only the stream is added: the
+// Media keeps withholding its dimensions and codecs, which the app ranks, so
+// its own choice stays on Auto. The rows need it before playback too: the app
+// switches versions from the list it already holds. No audio stream is invented, because the
+// player would offer it as a track.
+func (s *Server) describeAndroidVersion(ctx context.Context, pr *Request, t *frontend.Title, ik playIdentityKey, caps frontend.ClientCaps, height int, m *model.Media) {
+	if !clientcaps.AndroidMobile(caps) || len(m.Part) == 0 || len(m.Part[0].Stream) > 0 {
+		return
+	}
+	info := s.tvVersionInfo(ctx, t, caps, frontend.MediaInfo{Estimated: true, Duration: t.Runtime}, height, true)
+	if info.Video() == nil {
+		return
+	}
+	m.Part[0].Stream = s.metadataStreams(t, ik, m.ID, info, selection{audio: -1, subtitle: -1}, pr, false, -1, false)
 }
 
 // manualOnlyOffer reports a version a Plex app must not choose by itself:

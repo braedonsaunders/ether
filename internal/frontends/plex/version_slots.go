@@ -624,6 +624,9 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 				projectSelectedAudio(&m, facts, sel, s.audioLanguages(pr.User), pr)
 			}
 		}
+		if streams {
+			s.describeAndroidVersion(ctx, pr, t, streamIK, caps, v.Release.Info.Height, &m)
+		}
 		if id == selected {
 			m.Selected = model.Ptr(true)
 			m.Part[0].Selected = model.Ptr(true)
