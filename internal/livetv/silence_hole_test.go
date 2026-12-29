@@ -117,6 +117,20 @@ func TestOnlyASilenceClosesAHole(t *testing.T) {
 				f.feed(append(f.other(soundTwo, f.dts+5*second), f.picture()...), after)
 			}
 		}},
+		{name: "7 s, and the sound is a tick earlier than before", cut: 7 * time.Second, send: func(f *holeFeed) {
+			f.run(100, 0)
+			f.dts += 7 * second
+			f.audioLead = -1
+			f.run(100, 7*time.Second)
+		}},
+		{name: "7 s in the middle of a packet with a clock", cut: 7 * time.Second, send: func(f *holeFeed) {
+			f.run(100, 0)
+			b := f.pkt(0x100, false, pcrField(f.dts-64800), make([]byte, 100))
+			f.feed(b[:100], 10*time.Millisecond)
+			f.dts += 7 * second
+			f.feed(b[100:], 7*time.Second)
+			f.run(100, 10*time.Millisecond)
+		}},
 		{name: "a hole of 20 s after a silence of 7 s", cut: 7 * time.Second, send: func(f *holeFeed) { f.run(100, 0); f.dts += 20 * second; f.run(100, 7*time.Second) }},
 
 		{name: "7 s, and the sound comes first", cut: 7 * time.Second, send: func(f *holeFeed) {
@@ -177,6 +191,25 @@ func TestOnlyASilenceClosesAHole(t *testing.T) {
 			}
 			f.feed(b, 3*time.Second)
 		}, now: waitsForNothing},
+		{name: "a picture channel names a radio, and pauses then", send: func(f *holeFeed) {
+			f.run(100, 0)
+			f.pmt = sound2
+			f.feed(f.tables(), 40*time.Millisecond)
+			var b []byte
+			for i := range int64(50) {
+				b = append(b, f.other(soundTwo, f.dts+i*1920)...)
+			}
+			f.feed(b, 3*time.Second)
+		}, now: waitsForNothing},
+		{name: "7 s in the middle of a packet, and its end comes in two parts", send: func(f *holeFeed) {
+			f.run(100, 0)
+			b := f.pkt(0x100, false, pcrField(f.dts-64800), make([]byte, 100))
+			f.feed(b[:100], 10*time.Millisecond)
+			f.dts += 7 * second
+			f.feed(b[100:120], 7*time.Second)
+			f.feed(b[120:], 10*time.Millisecond)
+			f.run(100, 10*time.Millisecond)
+		}},
 		{name: "a picture channel sends sound it doesn't name", send: func(f *holeFeed) {
 			f.run(100, 0)
 			f.feed(f.other(0x105, f.dts+7*second), 3*time.Second)

@@ -274,7 +274,7 @@ func (s *tsSplicer) arrive(now time.Time) {
 		if s.seeking {
 			s.noPicture += step
 		}
-		if gap := now.Sub(s.fedAt); gap >= tsSilence && !s.seeking && s.silence == 0 && s.running >= tsRunning && s.fedAt.Sub(s.heard[s.lastVideo]) < tsSilence {
+		if gap := now.Sub(s.fedAt); gap >= tsSilence && !s.seeking && s.silence == 0 && s.running >= tsRunning && s.videoPID == s.lastVideo && s.fedAt.Sub(s.heard[s.lastVideo]) < tsSilence {
 			s.silence, s.resumed = gap, now
 		}
 	}
@@ -376,14 +376,20 @@ func (s *tsSplicer) feed(p []byte, out []byte, at int64) ([]byte, []tsMark) {
 	data := p
 	if len(s.pend) > 0 {
 		need := tsPacket - len(s.pend)
+		old := s.silence > 0 && len(s.waiting) == 0 && s.fedAt.Equal(s.resumed) // begun before the silence
 		if len(p) < need {
 			s.pend = append(s.pend, p...)
+			if old {
+				s.silence = 0
+			}
 			return out, marks
 		}
 		s.pend = append(s.pend, p[:need]...)
 		pkt := s.pend
 		data = p[need:]
-		if pkt[0] == 0x47 {
+		if pkt[0] == 0x47 && old {
+			s.packet(pkt, queue)
+		} else if pkt[0] == 0x47 {
 			take(pkt)
 		} else {
 			s.synced = false
@@ -609,7 +615,7 @@ func (s *tsSplicer) closeHole(pkt []byte, commit func()) bool {
 	s.tsOff = (s.tsOff - min(hole, int64(s.silence/time.Millisecond)*tsClockHz/1000) + tsWrap) % tsWrap
 	s.running = -1 // pictures that go on this far apart are no holes
 	for p, v := range s.lastDTS {
-		s.guard[p] = (v + s.stepOf(p)) % tsWrap
+		s.guard[p] = (v + 1) % tsWrap // the streams don't end and begin at the very same time
 	}
 	return true
 }
