@@ -111,8 +111,10 @@ const trimStep = 32 << 20
 
 // sweep is what the steps of one sweep share.
 type sweep struct {
-	going        bool     // the sweep has begun
-	segmentsOnly bool     // keep this mode even if the last file goes away
+	going bool // the sweep has begun
+	// Even if all files go away, recompute the goal each step, leave the
+	// last segment and exclude writes in flight until this sweep ends.
+	segmentsOnly bool
 	goal         int64    // absolute segment target for this step
 	more         bool     // the last step stopped at trimStep
 	victims      []*entry // out of the index, their files still to be deleted
