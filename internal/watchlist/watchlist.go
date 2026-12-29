@@ -78,6 +78,12 @@ func requireUsableSnapshot(snapshot core.WatchlistSnapshot) error {
 	if !snapshot.Complete && !snapshot.Capped {
 		return errors.New("The watchlist could not be read in full")
 	}
+	// Entries were observed but not one could be read: that answer is a
+	// failed sync, not an empty watchlist. Read-but-unidentified entries
+	// (no TMDB id) count as read and never trip this.
+	if snapshot.Observed > 0 && len(snapshot.Titles) == 0 && len(snapshot.Unidentified) == 0 {
+		return errors.New("The watchlist answer held no readable entries")
+	}
 	return nil
 }
 

@@ -101,6 +101,15 @@ func (w *WatchlistSource) Watchlist(ctx context.Context, userID int64, limit int
 	if err != nil {
 		return nil, err
 	}
+	readable := 0
+	for _, it := range items {
+		if _, ok := watchlistMediaType(it); ok {
+			readable++
+		}
+	}
+	if len(items) > 0 && readable == 0 {
+		return nil, errors.New("MDBList watchlist response held no readable entries")
+	}
 	return w.watchlistTitles(ctx, items, limit, false)
 }
 
@@ -148,8 +157,33 @@ func (w *WatchlistSource) WatchlistSnapshot(ctx context.Context, userID int64) (
 		}
 	}
 	snapshot.Titles, err = w.watchlistTitles(ctx, items, len(items), true)
-	snapshot.Complete = err == nil
-	return snapshot, err
+	if err != nil {
+		return snapshot, err
+	}
+	readable := 0
+	for _, it := range items {
+		typ, ok := watchlistMediaType(it)
+		if !ok {
+			continue
+		}
+		readable++
+		if firstPositiveInt64(it.TMDBID, it.TMDBIDAlt, it.IDs.TMDB, it.ID) <= 0 {
+			imdb := strings.TrimSpace(it.IMDB)
+			if imdb == "" {
+				imdb = strings.TrimSpace(it.IMDBAlt)
+			}
+			snapshot.Unidentified = append(snapshot.Unidentified, core.Title{
+				Type: typ, Title: strings.TrimSpace(it.Title),
+				Year: int(firstPositiveInt64(it.ReleaseYear, it.Year)),
+				IDs:  core.IDs{IMDB: imdb, TVDB: firstPositiveInt64(it.TVDB, it.TVDBAlt)},
+			})
+		}
+	}
+	if len(items) > 0 && readable == 0 {
+		return snapshot, errors.New("MDBList watchlist response held no readable entries")
+	}
+	snapshot.Complete = true
+	return snapshot, nil
 }
 
 type watchlistIdentity struct {

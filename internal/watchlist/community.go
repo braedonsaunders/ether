@@ -288,6 +288,7 @@ func (s *Service) communitySnapshot(ctx context.Context, token, id string) (core
 			itemType := strings.ToLower(strings.TrimSpace(item.Type))
 			if itemType != "movie" && itemType != "show" {
 				unmatched++
+				snapshot.Unidentified = append(snapshot.Unidentified, core.Title{Type: core.MediaType(itemType)})
 				continue
 			}
 			var title *core.Title
@@ -303,6 +304,7 @@ func (s *Service) communitySnapshot(ctx context.Context, token, id string) (core
 				if e != nil && !errors.Is(e, core.ErrNotFound) {
 					if errors.Is(e, plexguid.ErrAmbiguous) || strings.Contains(e.Error(), "ambiguous Plex identity") {
 						unmatched++
+						snapshot.Unidentified = append(snapshot.Unidentified, core.Title{Type: core.MediaType(itemType)})
 						continue
 					}
 					return snapshot, 0, e
@@ -318,6 +320,7 @@ func (s *Service) communitySnapshot(ctx context.Context, token, id string) (core
 			}
 			if title == nil {
 				unmatched++
+				snapshot.Unidentified = append(snapshot.Unidentified, core.Title{Type: core.MediaType(itemType)})
 			} else {
 				snapshot.Titles = append(snapshot.Titles, *title)
 			}
