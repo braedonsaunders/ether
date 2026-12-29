@@ -1146,19 +1146,21 @@ func (d *providerBroadcastDecoder) freshClock(floor, pts time.Duration) bool {
 		return false
 	}
 	if d.oldEdgeAt.IsZero() {
+		// A reserve replay also advances in real time. Only a step
+		// beyond the entire replay window can establish a new clock.
+		if floor-pts <= steadyReplayLimit {
+			return false
+		}
 		d.oldEdgeAt, d.oldEdge = now, h.EdgePTS
 		return false
 	}
 	elapsed := now.Sub(d.oldEdgeAt)
-	if elapsed < steadyStarvedAfter {
-		return false
-	}
-	advance := time.Duration(h.EdgePTS-d.oldEdge) * time.Second / tsClockHz
-	if advance <= 0 || advance > elapsed*3/2 {
+	advance := tsTime(h.EdgePTS - d.oldEdge)
+	if advance < 0 || advance > elapsed*3/2 || (advance == 0 && elapsed >= steadyStarvedAfter) {
 		d.oldEdgeAt, d.oldEdge = now, h.EdgePTS
 		return false
 	}
-	return advance >= steadyStarvedAfter
+	return elapsed >= steadyStarvedAfter && advance >= steadyStarvedAfter
 }
 
 // oldForItsWholeTime reports an opening whose time ran out while pictures still

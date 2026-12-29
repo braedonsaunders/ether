@@ -578,3 +578,95 @@ func TestLiveCatchUpSpacing(t *testing.T) {
 		d.alone.fill.prev.Video = b.data
 	}
 }
+
+// Use a real empty PID. Leave a hole in both the HTTP delivery and the
+// source PTS, resuming at a keyframe. Let FFmpeg decide the filler cadence.
+func TestLiveEmptyAudioTransportGap(t *testing.T) {
+	checkEmptyTransport(t, "testsrc2=", 250, 450, 8*time.Second)
+}
+
+func TestLiveEmptyAudioStillBatches(t *testing.T) {
+	checkEmptyTransport(t, "color=black:", 150, 150, 6*time.Second)
+}
+
+func checkEmptyTransport(t *testing.T, pattern string, cut, resume int, wait time.Duration) {
+	e := newRealEnv(t, WithoutHWDetection())
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	ts, err := exec.CommandContext(ctx, e.ffmpeg, "-v", "error", "-f", "lavfi", "-i", pattern+"size=160x90:rate=25:d=30", "-f", "lavfi", "-i", "sine=sample_rate=48000:d=30", "-c:v", "libx264", "-preset", "ultrafast", "-bf", "0", "-g", "25", "-sc_threshold", "0", "-c:a", "aac", "-mpegts_start_pid", "0x100", "-f", "mpegts", "-").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before, after []byte
+	n := -1
+	for ; len(ts) >= 188; ts = ts[188:] {
+		pid := int(ts[1]&31)<<8 | int(ts[2])
+		if pid == 0x101 {
+			continue
+		}
+		if pid == 0x100 && ts[1]&64 != 0 {
+			n++
+		}
+		switch {
+		case n < cut:
+			before = append(before, ts[:188]...)
+		case n >= resume:
+			after = append(after, ts[:188]...)
+		}
+	}
+	pause := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp2t")
+		if _, err := w.Write(before); err != nil {
+			return
+		}
+		w.(http.Flusher).Flush()
+		select {
+		case <-r.Context().Done():
+			return
+		case <-pause:
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(wait):
+		}
+		if _, err := w.Write(after); err == nil {
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		}
+	}))
+	defer srv.Close()
+	f := RawFormat{Width: 160, Height: 90, FPSNum: 25, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
+	d, err := e.m.StartDecoder(ctx, DecoderRequest{InputURL: srv.URL + "/gap.ts", InputFormat: "mpegts", Format: f, Live: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	var first time.Duration
+	for i := range 550 {
+		fr, err := d.Next(ctx)
+		if err != nil {
+			t.Fatalf("picture %d: %v", i, err)
+		}
+		if i == 0 {
+			first = fr.SourcePTS
+			close(pause)
+		}
+		elapsed := fr.SourcePTS - first
+		fr.ReleaseVideo()
+		if elapsed >= 20*time.Second {
+			skipped := d.(*continuousDecoder).fillSkipped.Load()
+			t.Logf("20 s of source in %d ticks, %d skipped", i, skipped)
+			if cut == resume {
+				if i != 500 || skipped != 0 {
+					t.Errorf("continuous timestamps: got %d of 500 ticks and %d skipped", i, skipped)
+				}
+			} else if i > 312 || i < 288 {
+				t.Errorf("wanted about 300 ticks with an eight-second gap, got %d", i)
+			}
+			return
+		}
+	}
+	t.Fatal("no picture after the gap")
+}

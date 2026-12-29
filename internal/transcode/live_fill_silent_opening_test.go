@@ -19,6 +19,9 @@ func TestLiveFillSilentOpening(t *testing.T) {
 		start := time.Now()
 		sent := 0
 		for i := range 25 * 60 * 10 {
+			if i == 500 {
+				time.Sleep(time.Second)
+			}
 			at := time.Duration(i) * 40 * time.Millisecond
 			time.Sleep(time.Until(start.Add(at)))
 			if skip, err := d.alignAudio(p, aq, nil, &a.pcm, at, 40*time.Millisecond); skip || err != nil {
@@ -60,4 +63,46 @@ func TestLiveFillEndsWithBurst(t *testing.T) {
 	if tick(40*time.Millisecond) != 1 || l.skipped != 75 {
 		t.Fatalf("normal pace did not resume after 75 filler frames: skipped %d", l.skipped)
 	}
+}
+
+func TestLiveFillSilentOpeningThenGaps(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fill := liveFill{fps: 25}
+		defer fill.close()
+		a := soundAlone{format: RawFormat{FPSNum: 25, FPSDen: 1, SampleRate: 48000, Channels: 2}, fill: &fill}
+		d := continuousDecoder{alone: &a, liveInput: true}
+		d.audioStart.Store(-1)
+		p := &continuousProcess{ctx: t.Context()}
+		aq := make(chan decoderBuffer)
+		var at time.Duration
+		tick := func(delay time.Duration, picture byte) int {
+			time.Sleep(delay)
+			if skip, err := d.alignAudio(p, aq, nil, &a.pcm, at, 40*time.Millisecond); skip || err != nil {
+				t.Fatal(err)
+			}
+			out := fill.next(RawFrame{Video: []byte{picture}, PCM: a.take(), SourcePTS: at, SourcePTSValid: true}, time.Now())
+			for j := range out {
+				out[j].ReleaseVideo()
+			}
+			at += 40 * time.Millisecond
+			return len(out)
+		}
+		for i := range 50 {
+			tick(40*time.Millisecond, byte(i))
+		}
+		for gap := range 3 {
+			time.Sleep(8 * time.Second)
+			fill.gap = 8 * time.Second // input timestamp hole reported before fps
+			for range 200 {
+				tick(time.Millisecond, 49)
+			}
+			tick(40*time.Millisecond, 50)
+			if fill.skipped != (gap+1)*200 {
+				t.Errorf("after gap %d: %v filler aired", gap+1, time.Duration((gap+1)*200-fill.skipped)*40*time.Millisecond)
+			}
+			for i := range 50 {
+				tick(40*time.Millisecond, byte(i))
+			}
+		}
+	})
 }

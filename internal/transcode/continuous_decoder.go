@@ -21,8 +21,9 @@ import (
 )
 
 type decoderBuffer struct {
-	data  []byte
-	video *rawVideoBuffer
+	arrived time.Time
+	data    []byte
+	video   *rawVideoBuffer
 }
 
 type continuousDecoder struct {
@@ -77,7 +78,7 @@ type continuousDecoder struct {
 	lastPTS     atomic.Int64
 	// Queue depths for live diagnostics: picture timestamps parsed from
 	// stderr, raw pictures and raw sound read from ffmpeg's sockets.
-	ptsQ      chan time.Duration
+	ptsQ      chan livePictureStamp
 	vq, aq    chan decoderBuffer
 	ptsLines  atomic.Int64
 	assembled atomic.Int64
@@ -199,7 +200,8 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 	// One stamp per picture, parsed from showinfo. ffmpeg's filter thread runs
 	// ahead of the sockets by its own queues, so stamps may lead pictures by
 	// dozens; the queue holds far more than that.
-	pts := make(chan time.Duration, 4096)
+	pts := make(chan livePictureStamp, 4096)
+	var gap time.Duration
 	d := &continuousDecoder{liveInput: r.Live, videoRoute: core.HWAccel{Name: AccelNone}, args: args, picturesIn: r.PicturesIn}
 	if library != nil {
 		d.libraryRoute = library.route
@@ -244,6 +246,9 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 		if !strings.Contains(line, "showinfo") && (strings.Contains(line, "rror") || strings.Contains(line, "Invalid data")) {
 			d.errorLines.Add(1)
 		}
+		if missing := liveVideoGap(line); missing > 0 {
+			gap = missing
+		}
 		for _, stamp := range liveLogStamps(line) {
 			if stamp.sound {
 				if at := stamp.at(1, 48000); at >= 0 {
@@ -259,9 +264,10 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 			at := stamp.at(f.FPSDen, f.FPSNum)
 			d.newestVideo.Store(int64(at))
 			select {
-			case pts <- at:
+			case pts <- livePictureStamp{at, gap}:
 			default:
 			}
+			gap = 0
 		}
 	})
 	if e != nil {
@@ -313,6 +319,9 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 					frame.ReleaseVideo()
 					return
 				}
+				if video && r.Live {
+					b.arrived = time.Now()
+				}
 				d.reads[i].Add(1)
 				select {
 				case ch <- b:
@@ -348,7 +357,9 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 			if r.Live {
 				d.stage.Store(2)
 				select {
-				case stamp = <-pts:
+				case picture := <-pts:
+					stamp = picture.at
+					fill.gap = picture.gap
 				case <-p.ctx.Done():
 					d.readErr = p.result()
 					return
@@ -389,7 +400,11 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 			frame.PCM, frame.SourcePTS, frame.SourcePTSValid = a, stamp, r.Live && stamp >= 0
 			out := []RawFrame{frame}
 			if r.Live {
-				out = fill.next(frame, time.Now())
+				at := time.Now()
+				if fill.synthetic && !v.arrived.IsZero() {
+					at = v.arrived
+				}
+				out = fill.next(frame, at)
 				d.fillSkipped.Store(int64(fill.skipped))
 				d.lastPTS.Store(int64(stamp))
 			}
@@ -871,8 +886,35 @@ func liveAudioJumps(forward float64) string {
 	return fmt.Sprintf("asetpts='if(eq(N,0),PTS,if(gt((PTS-PREV_INPTS)*TB-NB_SAMPLES/SR,%g)+lt((PTS-PREV_INPTS)*TB,-0.5),PREV_OUTPTS+NB_SAMPLES/(SR*TB),PREV_OUTPTS+PTS-PREV_INPTS))',", forward)
 }
 
+type livePictureStamp struct {
+	at, gap time.Duration
+}
+
+// The fps filter gives inserted copies regular timestamps, just like
+// genuine still pictures. Report only holes before fps, where setpts
+// already measures them. AVExpr print emits a decimal on stderr.
+// Use negative seconds to distinguish the report from progress. Missing
+// or interleaved reports safely keep the pictures.
+func liveVideoGap(line string) time.Duration {
+	if strings.HasPrefix(line, "[Eval @ ") {
+		_, line, _ = strings.Cut(line, "] ")
+	}
+	if !strings.HasPrefix(line, "-") {
+		return 0
+	}
+	seconds, err := strconv.ParseFloat(line, 64)
+	if err != nil || seconds >= -5 || seconds < -10 {
+		return 0
+	}
+	return time.Duration(-seconds * float64(time.Second))
+}
+
 func liveVideoJumps(f RawFormat, forward float64) string {
-	return fmt.Sprintf("setpts='if(eq(N,0),PTS,if(gt((PTS-PREV_INPTS)*TB-%[2]d/%[3]d,%[1]g)+lt((PTS-PREV_INPTS)*TB,-0.5),PREV_OUTPTS+%[2]d/(%[3]d*TB),PREV_OUTPTS+PTS-PREV_INPTS))',", forward, f.FPSDen, f.FPSNum)
+	// setpts runs before deinterlacing and output rate conversion. FRAME_RATE
+	// belongs to the decoded source, including when the probe had no rate.
+	// Keep the output interval as a fallback for inputs with no declared rate.
+	period := fmt.Sprintf("if(gt(FRAME_RATE,0),1/FRAME_RATE,%d/%d)", f.FPSDen, f.FPSNum)
+	return fmt.Sprintf("setpts='if(eq(N,0),PTS,st(0,(PTS-PREV_INPTS)*TB-%[2]s);if(gt(PTS-PREV_INPTS,round((%[1]g+%[2]s)/TB))+lt((PTS-PREV_INPTS)*TB,-0.5),PREV_OUTPTS+%[2]s/TB,if(gt(ld(0),5),print(-ld(0)));PREV_OUTPTS+PTS-PREV_INPTS))',", forward, period)
 }
 
 // liveForwardJump is the forward timestamp step a live input closes rather
@@ -1043,6 +1085,9 @@ type liveFill struct {
 	since     time.Time
 	skipping  bool
 	last      time.Time
+	afterGap  int
+	gap       time.Duration
+	missing   int
 	synthetic bool // opening silence supplied here, not by the decoder
 	skipped   int
 }
@@ -1051,8 +1096,33 @@ func (l *liveFill) next(frame RawFrame, now time.Time) []RawFrame {
 	// Silence we made while waiting for the first samples says nothing
 	// about missing source media. That wait also bunches genuine pictures.
 	paced := now.Sub(l.last) >= 4*time.Second/(5*time.Duration(max(1, l.fps)))
+	// With no source audio, require a decoder pause longer than even
+	// our five-second sound catch-up budget. Decoder reordering and
+	// filter queues may release several distinct pre-gap frames first.
+	// Keep them all. Look for one run of duplicates in the first
+	// second of pictures, and stop on a change or normal pacing.
+	if l.synthetic && !l.last.IsZero() && now.Sub(l.last) > 5*time.Second {
+		l.afterGap = l.fps
+		l.missing = 0
+	} else if !l.synthetic || paced {
+		l.afterGap = 0
+	}
 	l.last = now
-	filler := !l.synthetic && l.prev.Video != nil && silentPCM(frame.PCM) && bytes.Equal(frame.Video, l.prev.Video)
+	if l.gap > 0 && l.afterGap > 0 {
+		l.missing = int(math.Round(l.gap.Seconds() * float64(l.fps)))
+	}
+	l.gap = 0
+	filler := (!l.synthetic || l.afterGap > 0 && l.missing > 0) && l.prev.Video != nil && silentPCM(frame.PCM) && bytes.Equal(frame.Video, l.prev.Video)
+	if l.synthetic && filler {
+		l.missing--
+	}
+	if l.afterGap > 0 && !filler {
+		if l.skipping || len(l.pending) > 0 {
+			l.afterGap = 0
+		} else {
+			l.afterGap--
+		}
+	}
 	if filler {
 		// Identical silent ticks still carry their own audio and timestamps.
 		frame.SetVideoFrom(l.prev)
