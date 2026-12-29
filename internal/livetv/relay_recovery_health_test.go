@@ -42,6 +42,8 @@ func TestRelayRecoveryCountsOnlyInputFailures(t *testing.T) {
 		{"encoder restart failed", "encoder restart failed", &UpstreamHealth{Kind: "ts"}, false, 0},
 		{"stalled", "input stalled, backup available", &UpstreamHealth{Kind: "ts", Stalled: true}, false, 1},
 		{"already reconnected", "input stalled, backup available", &UpstreamHealth{Kind: "ts", Stalls: 2}, false, 1},
+		{"HLS still sending", "no segment", &UpstreamHealth{Kind: "hls", Connected: true}, false, 0},
+		{"HLS silent", "no segment", &UpstreamHealth{Kind: "hls", DataAge: time.Minute}, false, 1},
 		{"silent", "no segment", &UpstreamHealth{Kind: "ts", DataAge: time.Second}, false, 1},
 		{"no snapshot", "no segment", nil, false, 1},
 		{"last check without a snapshot", "last check after silence", nil, false, 1},
