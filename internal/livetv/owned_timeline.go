@@ -993,20 +993,26 @@ func (t *ownedTimeline) liveSegmentCountLocked() int {
 
 func (t *ownedTimeline) trimWindowLocked() {
 	keep := t.liveSegmentCountLocked()
-	if t.dvr != nil && len(t.window) > keep {
-		aged := t.window[len(t.window)-keep-1]
-		if aged.data != nil {
-			if span := t.dashSpanLocked(aged); span != nil {
-				for _, tr := range span.tracks {
-					if start, dur, ok := aged.trackTime(tr); ok {
-						aged.trackTimes = append(aged.trackTimes, ownedTrackTime{tr.ID, start, dur})
-					}
+	// Longer cuts can push several segments into disk history at once.
+	// Stop at the first segment already released by a previous trim.
+	for i := len(t.window) - keep - 1; t.dvr != nil && i >= 0; i-- {
+		aged := t.window[i]
+		if aged.data == nil {
+			break
+		}
+		if span := t.dashSpanLocked(aged); span != nil {
+			for _, tr := range span.tracks {
+				if start, dur, ok := aged.trackTime(tr); ok {
+					aged.trackTimes = append(aged.trackTimes, ownedTrackTime{tr.ID, start, dur})
 				}
 			}
+		}
+		if aged.disk.Ready() {
 			aged.data = nil
-			if !aged.disk.Ready() {
-				t.dvr.DiscardThrough(aged.seq)
-			}
+		} else {
+			// Keep the only copy for readers of the previous playlist.
+			// The floor moves it into bounded history below.
+			t.dvr.DiscardThrough(aged.seq)
 		}
 	}
 	for len(t.window) > 1 {
