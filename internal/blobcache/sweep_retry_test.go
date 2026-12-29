@@ -41,7 +41,7 @@ func TestSweepAfterFailedUnlink(t *testing.T) {
 	t.Skip("counts whole files in the sweep, which comes with the rest of #2154")
 	for _, mode := range []string{"lru", "adaptive"} {
 		for _, kind := range []string{"blob", "partial"} {
-			actions := []string{"retry", "next file", "reopen", "one hour", "another hour"}
+			actions := []string{"retry", "next file", "reopen", "one minute", "another minute"}
 			if kind == "blob" {
 				actions = append(actions, "republish", "size only")
 			}
@@ -128,8 +128,8 @@ func checkSweepAfterFailedUnlink(t *testing.T, mode, kind, action string) {
 	if err := seg.Put("large", 0, make([]byte, 1000)); !errors.Is(err, segcache.ErrPoolFull) {
 		t.Fatalf("admission with stuck %s: %v", kind, err)
 	}
-	if action == "one hour" || action == "another hour" {
-		checkSweepRetryHour(t, seg, files, &now, restore, action == "another hour")
+	if action == "one minute" || action == "another minute" {
+		checkSweepRetryMinute(t, seg, files, &now, restore, action == "another minute")
 		return
 	}
 	if action == "size only" { // no use, so the file stays out
@@ -196,7 +196,7 @@ func checkSweepAfterFailedUnlink(t *testing.T, mode, kind, action string) {
 		return
 	}
 	restore()
-	now = now.Add(time.Hour)
+	now = now.Add(time.Minute)
 	if err := seg.Put("new", 2, make([]byte, 970-want)); err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func checkSweepAfterFailedUnlink(t *testing.T, mode, kind, action string) {
 }
 
 // With just one file, small writes never reach capacity while sweeps skip it.
-func checkSweepRetryHour(t *testing.T, seg *segcache.Cache, files *Cache, now *time.Time, restore func(), failAgain bool) {
+func checkSweepRetryMinute(t *testing.T, seg *segcache.Cache, files *Cache, now *time.Time, restore func(), failAgain bool) {
 	t.Helper()
 	time.Sleep(time.Second) // film segments are newer than the file
 	next := 0
@@ -229,7 +229,7 @@ func checkSweepRetryHour(t *testing.T, seg *segcache.Cache, files *Cache, now *t
 	}
 	write(93, 880)
 	if failAgain {
-		*now = now.Add(time.Hour)
+		*now = now.Add(time.Minute)
 		write(9, 970) // the sweep stops at the file again
 		if err := seg.Put("film", next, make([]byte, 20)); err != nil {
 			t.Fatal(err)
@@ -239,7 +239,7 @@ func checkSweepRetryHour(t *testing.T, seg *segcache.Cache, files *Cache, now *t
 		write(0, 880)
 	}
 	restore()
-	*now = now.Add(time.Hour - time.Nanosecond)
+	*now = now.Add(time.Minute - time.Nanosecond)
 	write(5, 880)
 	*now = now.Add(time.Nanosecond)
 	write(10, 980)
@@ -299,7 +299,7 @@ func checkFilmWrites(t *testing.T, mode, kind string, newer bool, size int) {
 	err := files.WithAllocation(t.Context(), func(_, _ int64, list segcache.FileCandidates) error {
 		candidates, err := list()
 		if len(candidates) != 0 {
-			t.Error("stuck file still offered for eviction during the hour")
+			t.Error("stuck file still offered for eviction during the minute")
 		}
 		return err
 	})
@@ -307,7 +307,7 @@ func checkFilmWrites(t *testing.T, mode, kind string, newer bool, size int) {
 		t.Fatal(err)
 	}
 	restore()
-	time.Sleep(time.Hour)
+	time.Sleep(time.Minute)
 	for i := range 20 {
 		if err := seg.Put("film", i+3000, make([]byte, 100)); err != nil {
 			t.Fatal(err)
@@ -345,8 +345,8 @@ func TestWriteStopsAfterManyStuckFiles(t *testing.T) {
 	}
 }
 
-// The failed file stays charged and cannot supply space to any caller.
-func TestFailedUnlinkExcludesFileFromTrimsAndWrites(t *testing.T) {
+// A lower budget retries even a recent failure. Normal writes and reserve trims wait.
+func TestFailedUnlinkLowerBudget(t *testing.T) {
 	for _, kind := range []string{"blob", "partial"} {
 		t.Run(kind, func(t *testing.T) {
 			now := time.Now()
@@ -360,17 +360,17 @@ func TestFailedUnlinkExcludesFileFromTrimsAndWrites(t *testing.T) {
 			if _, err := ns.Put(t.Context(), "next", bytes.NewReader(make([]byte, 800)), 800); !errors.Is(err, ErrQuotaFull) {
 				t.Errorf("file write: %v, want full", err)
 			}
-			seg.SetBudget(250)
-			if used, _, err := files.FileUsage(); err != nil || used != 300 {
-				t.Fatalf("after budget trim: %d file bytes, want 300: %v", used, err)
-			}
-			seg.SetBudget(1000)
 			seg.SetDiskUsage(func() (int64, int64, error) { return 2000, 50, nil })
 			if err := seg.TrimDiskSpace(false); !errors.Is(err, segcache.ErrPoolFull) {
 				t.Errorf("disk reserve: %v, want full", err)
 			}
 			if used, _, err := files.FileUsage(); err != nil || used != 300 {
 				t.Fatalf("after reserve trim: %d file bytes, want 300: %v", used, err)
+			}
+			seg.SetDiskUsage(nil)
+			seg.SetBudget(250)
+			if used, _, err := files.FileUsage(); err != nil || used != 0 {
+				t.Fatalf("after budget trim: %d file bytes, want 0: %v", used, err)
 			}
 		})
 	}
@@ -441,5 +441,77 @@ func TestFailedUnlinkPoolScope(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestFailedUnlinkMinute(t *testing.T) {
+	now := time.Now()
+	seg, files, ns := sweepCache(t, 1000, "lru", func() time.Time { return now })
+	_, path := sweepFile(t, ns, "blob", 300)
+	restore := blockUnlink(t, path)
+	write := func() error { return seg.Put("film", 0, make([]byte, 1000)) }
+	if err := write(); !errors.Is(err, segcache.ErrPoolFull) {
+		t.Fatal(err)
+	}
+	restore()
+	now = now.Add(time.Minute - time.Nanosecond)
+	if err := write(); !errors.Is(err, segcache.ErrPoolFull) {
+		t.Fatalf("early retry: %v", err)
+	}
+	now = now.Add(time.Nanosecond)
+	if err := write(); err != nil {
+		t.Fatal(err)
+	}
+	if used, _, err := files.FileUsage(); err != nil || used != 0 {
+		t.Fatalf("after retry: %d file bytes, want 0: %v", used, err)
+	}
+}
+
+func TestMaintenanceWholeFilesAfterClose(t *testing.T) {
+	for _, failFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("blocked=%t", failFirst), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const size = 10 << 20
+				seg, files, ns := sweepCache(t, 3*size, "lru", time.Now)
+				_, first := sweepFile(t, ns, "blob", size)
+				time.Sleep(time.Second)
+				ref, err := ns.Put(t.Context(), "second", bytes.NewReader(make([]byte, size)), size)
+				if err != nil {
+					t.Fatal(err)
+				}
+				hash, _ := ref.Hash()
+				second := ns.blobPath(hash)
+				resume := make(chan struct{})
+				files.options.CheckVolume = func() error {
+					// Hold finish outside the allocation lock before its first unlink.
+					if len(ns.pendingBlobs) != 0 {
+						<-resume
+					}
+					return nil
+				}
+				limit := int64(1)
+				if failFirst {
+					limit = size // the second file would need a fresh selection
+					defer blockUnlink(t, first)()
+				}
+				go seg.SetBudget(limit)
+				synctest.Wait()
+				if !ns.pendingBlobs[filepath.Base(first)] {
+					close(resume)
+					t.Fatal("first file was not selected")
+				}
+				seg.SetFilePool(nil)
+				files.Close()
+				seg.Close()
+				close(resume)
+				synctest.Wait()
+				if _, err := os.Stat(second); err != nil {
+					t.Errorf("lost second file after shutdown (first blocked %t): %v", failFirst, err)
+				}
+				if _, err := os.Stat(first); err != nil {
+					t.Error(err)
+				}
+			})
+		})
 	}
 }

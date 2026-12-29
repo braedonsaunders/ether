@@ -1111,11 +1111,16 @@ func (c *Cache) SetBudget(budget int64) {
 	}
 	var pending pendingCacheEvents
 	c.mu.Lock()
+	shrink := budget > 0 && (c.budget == 0 || budget < c.budget)
+	files := c.files
 	c.budget = max(budget, 0)
 	c.publishRoomLocked()
 	c.checkBudgetTransitionLocked(&pending)
 	c.mu.Unlock()
 	c.publishPendingEvents(pending)
+	if pool, ok := files.(interface{ RetryFailedUnlinks() }); shrink && ok {
+		pool.RetryFailedUnlinks()
+	}
 	c.evict()
 }
 
@@ -2078,6 +2083,11 @@ func (c *Cache) deleteFiles(victims []*entry, fromPending bool) error {
 		st := c.segmentLock(e.rel.id, e.seg)
 		st.Lock()
 		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			st.Unlock()
+			return ErrClosed
+		}
 		_, readded := e.rel.segs[e.seg]
 		c.mu.Unlock()
 		gone := readded

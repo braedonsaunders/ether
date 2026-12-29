@@ -11,9 +11,25 @@ import (
 	"github.com/braedonsaunders/ether/internal/segcache"
 )
 
-// A file that could not be deleted is left alone for an hour. Then it
-// stops the sweep again, so that a write can retry it at capacity.
-const unlinkRetryAfter = time.Hour
+// Ordinary writes skip a failed file for a minute.
+const unlinkRetryAfter = time.Minute
+
+// RetryFailedUnlinks lets an explicit budget reduction try local files again.
+func (c *Cache) RetryFailedUnlinks() {
+	if c.options.Shared {
+		return
+	}
+	for _, n := range c.listNamespaces() {
+		n.mu.Lock()
+		for _, e := range n.blobs {
+			e.unlinkFailedAt = time.Time{}
+		}
+		for _, e := range n.partials {
+			e.unlinkFailedAt = time.Time{}
+		}
+		n.mu.Unlock()
+	}
+}
 
 // So many stuck files does one admission pass. More of them means that
 // something is wrong with the whole directory.
@@ -200,6 +216,10 @@ func (p *evictionPass) finish() (int64, error) {
 		failed = check()
 	}
 	for i := range p.pending {
+		if p.cache.isClosed() {
+			failed = ErrClosed
+			break
+		}
 		if failed != nil {
 			break
 		}
@@ -211,7 +231,7 @@ func (p *evictionPass) finish() (int64, error) {
 		}
 		err := os.Remove(path)
 		u.unlinked = err == nil || os.IsNotExist(err)
-		if u.partial && u.unlinked {
+		if u.partial && u.unlinked && !p.cache.isClosed() {
 			_ = os.Remove(n.partialMetaPath(u.id))
 		}
 		if !u.unlinked {
@@ -305,6 +325,10 @@ func (p *evictionPass) finish() (int64, error) {
 		unlock = nil
 	}
 	for n := range changed {
+		if p.cache.isClosed() {
+			failed = ErrClosed
+			break
+		}
 		failed = errors.Join(failed, n.saveIndex())
 	}
 	for _, u := range p.pending {
@@ -312,7 +336,7 @@ func (p *evictionPass) finish() (int64, error) {
 			continue
 		}
 		u.lease.Close()
-		if lockErr == nil && u.unlinked {
+		if lockErr == nil && u.unlinked && !p.cache.isClosed() {
 			kind := "read"
 			if u.partial {
 				kind = "write"
