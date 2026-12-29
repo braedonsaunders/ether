@@ -213,23 +213,27 @@ func (s *Service) askEndedLogin(source, account string) {
 // loginRenewed asks the panel about sign-ins it called ended, for a viewer who has
 // found no other, and reports whether one works again.
 func (s *Service) loginRenewed(ctx context.Context, source string, ended []string) bool {
-	var asked []<-chan struct{}
+	type question struct {
+		account string
+		done    <-chan struct{}
+	}
+	var asked []question
 	for _, account := range ended {
 		if done := s.askLogin(source, account, 0, loginRecheckAfter); done != nil {
-			asked = append(asked, done)
+			asked = append(asked, question{account, done})
 		}
 	}
 	timer := time.NewTimer(refusalAnswerWait)
 	defer timer.Stop()
-	for i, done := range asked {
+	for _, q := range asked {
 		select {
-		case <-done:
+		case <-q.done:
 		case <-timer.C:
 			timer.Reset(0)
 		case <-ctx.Done():
 			return false
 		}
-		if accountUsableAt(s.loginPool.newest(source+"\x00"+ended[i], &ProviderAccount{Status: "Disabled"}), s.o.Now()) {
+		if accountUsableAt(s.loginPool.newest(source+"\x00"+q.account, &ProviderAccount{Status: "Disabled"}), s.o.Now()) {
 			return true
 		}
 	}

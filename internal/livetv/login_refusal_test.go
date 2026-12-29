@@ -490,3 +490,30 @@ func TestStartAsksARefusingLoginOnce(t *testing.T) {
 		t.Fatalf("%d asked after a stream on one of them ended, want that one again", streams())
 	}
 }
+
+func TestRenewalAfterAnEndedLoginWasRemoved(t *testing.T) {
+	p, s, _ := newRefusingPanel(t, ".ts", 3)
+	p.set(func(string, string) bool { return false }, map[string]string{"b": activePanel})
+	src := storedPool(t, s)
+	for i := range src.Logins {
+		src.Logins[i].Account = &ProviderAccount{Status: "Expired", CheckedAt: s.o.Now().Add(-time.Hour)}
+	}
+	// The tune saw both expired logins before the owner removed the first.
+	entry := authEntryFromSource(src, s.o.Now())
+	src.Logins = src.Logins[1:]
+	storePool(t, s, src)
+	first, err := s.leaseLogin(t.Context(), src.ID, p.URL+"/live/first/secret/1.ts", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.releaseLogin(first)
+	raw := p.URL + "/live/first/secret/2.ts"
+	second, err := s.leaseLoginFor(t.Context(), entry, src.ID, raw, nil, providerInputKey(raw, nil, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.releaseLogin(second)
+	if second.accountID != "b" {
+		t.Fatalf("got login %q, want b", second.accountID)
+	}
+}
