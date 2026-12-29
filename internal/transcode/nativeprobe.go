@@ -2174,7 +2174,7 @@ func applyMKVTrackTags(m *core.MediaInfo, parsed []mkvTrack, b []byte) bool {
 				case upper == "BPS" || upper == "BPS-ENG":
 					bps = int(atoi64(value) / 1000)
 				case upper == "DURATION" || strings.HasPrefix(upper, "DURATION-"):
-					if d, ok := mkvDurationTag(value); ok {
+					if d, ok := mkvDurationTag(value); ok && d > duration {
 						duration = d
 					}
 				}
@@ -2183,7 +2183,7 @@ func applyMKVTrackTags(m *core.MediaInfo, parsed []mkvTrack, b []byte) bool {
 		if uid != 0 && bps > 0 {
 			bitrates[uid] = bps
 		}
-		if uid != 0 && duration > 0 {
+		if uid != 0 && duration > durations[uid] {
 			durations[uid] = duration
 		}
 	}

@@ -1468,6 +1468,38 @@ func (c Chapter) OnTimeline(duration time.Duration) (Chapter, bool) {
 // Version 15 refreshes the Matroska track DURATION playable end.
 const ProbeFactsVersion = 15
 
+// ProbeFactsVersionOther is the oldest probe facts version still valid for
+// known containers other than Matroska/WebM. Version 15 only changed the
+// Matroska track end, so every known non-Matroska container stays valid from
+// version 14 up to ProbeFactsVersion. Whoever raises ProbeFactsVersion for a
+// change that affects other containers must raise this one too.
+const ProbeFactsVersionOther = 14
+
+// ProbeFactsCurrent reports whether stored probe facts tagged factsVersion
+// are still valid for a probe whose container is container. The current
+// version is always valid. For known non-Matroska containers every version
+// from ProbeFactsVersionOther up to ProbeFactsVersion is valid, so the
+// Matroska track-duration change does not discard MP4, TS and other probes.
+// Matroska/WebM, an empty or unknown container, an older version and a newer
+// version than ProbeFactsVersion are stale.
+func ProbeFactsCurrent(factsVersion int, container string) bool {
+	if factsVersion == ProbeFactsVersion {
+		return true
+	}
+	if factsVersion < ProbeFactsVersionOther || factsVersion > ProbeFactsVersion {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(container)) {
+	case "mp4", "m4a", "m4b", "m4v", "fmp4", "mov",
+		"mpegts", "ts", "m2ts",
+		"flac", "mp3", "aac", "adts", "wav",
+		"ogg", "oga", "opus",
+		"avi", "wmv", "asf", "mpeg", "mpg", "mpegvideo", "flv", "hls":
+		return true
+	}
+	return false
+}
+
 // MediaByteSpan identifies the portion of the original containing startup media.
 type MediaByteSpan struct {
 	Start int64 `json:"start"`

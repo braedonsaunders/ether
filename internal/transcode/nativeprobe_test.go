@@ -772,6 +772,36 @@ func TestMKVDurationUsesLongestVideoAudioTrackTag(t *testing.T) {
 		}
 	})
 
+	t.Run("longest duration wins on one track", func(t *testing.T) {
+		// A cut or joined file can keep a stale, shorter DURATION next to
+		// the new one. The longest valid value per track must win whether
+		// the stale value comes first or last, in one tag or across tags.
+		tagWithValues := func(uid uint64, values ...string) []byte {
+			body := [][]byte{el(mkvTargets, elU(mkvTagTrackUID, uid))}
+			for _, v := range values {
+				body = append(body, el(mkvSimpleTag, elS(mkvTagName, "DURATION"), elS(mkvTagString, v)))
+			}
+			return el(mkvTag, body...)
+		}
+		audio := tag(78, "DURATION", "00:00:55.000000000")
+		cases := []struct {
+			name string
+			tags []byte
+		}{
+			{"one tag long then short", el(mkvTags, tagWithValues(77, "00:00:55.500000000", "00:00:50.000000000"), audio)},
+			{"one tag short then long", el(mkvTags, tagWithValues(77, "00:00:50.000000000", "00:00:55.500000000"), audio)},
+			{"two tags long then short", el(mkvTags, tag(77, "DURATION", "00:00:55.500000000"), tag(77, "DURATION", "00:00:50.000000000"), audio)},
+			{"two tags short then long", el(mkvTags, tag(77, "DURATION", "00:00:50.000000000"), tag(77, "DURATION", "00:00:55.500000000"), audio)},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := probe(t, file(60000, tc.tags)).Duration; got != 55500*time.Millisecond {
+					t.Fatalf("duration = %v, want 55.5s from the longest video track duration", got)
+				}
+			})
+		}
+	})
+
 	t.Run("normal file unchanged", func(t *testing.T) {
 		tags := el(mkvTags,
 			tag(77, "DURATION", "00:00:59.500000000"),

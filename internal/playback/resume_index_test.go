@@ -63,7 +63,7 @@ func TestRepeatResumeWriteSkipsPayloadCommit(t *testing.T) {
 
 	// Simulate restart with a stale older-generation probe row on disk:
 	// putWithProbe must overwrite it instead of treating COUNT(*)>0 as current.
-	staleProbe, err := json.Marshal(probeFactsRecord{FactsVersion: core.ProbeFactsVersion - 1, Info: probe})
+	staleProbe, err := json.Marshal(probeFactsRecord{FactsVersion: core.ProbeFactsVersionOther - 1, Info: probe})
 	if err != nil {
 		t.Fatal(err)
 	}

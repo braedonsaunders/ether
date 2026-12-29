@@ -355,6 +355,81 @@ func TestPersistedIndexNeverUpgradesUnprovenSource(t *testing.T) {
 	}
 }
 
+// A persisted probe from version 14 is still valid for MP4 and TS, so the
+// first Play after the update reuses it and does not rewrite the row. Only
+// Matroska/WebM rows from version 14 are re-probed.
+func TestPersistedProbeVersion14NonMatroskaReusedWithoutRewrite(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		file      string
+		container string
+	}{
+		{"mp4", "movie.mp4", "mp4"},
+		{"mpegts", "movie.ts", "mpegts"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rels := func() []*fakeRelease {
+				r := mkv("rel1", 20<<20, 100*time.Minute)
+				r.Name = tc.file
+				return []*fakeRelease{r}
+			}
+			ctx := context.Background()
+			db, err := store.OpenMemory(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { db.Close() })
+			dir := t.TempDir()
+			shared := func(h *harness, o *Options) {
+				h.db = db
+				h.dataDir = dir
+				o.DataDir = dir
+			}
+			h1 := newHarness(t, rels(), []string{"rel1"}, shared)
+			h2 := newHarness(t, rels(), []string{"rel1"}, shared)
+
+			h1.prepare(owner, movieKey, "client1")
+			if err := h1.m.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			var raw string
+			if err := db.QueryRowContext(ctx, `SELECT info_json FROM playback_probe WHERE release_id='rel1'`).Scan(&raw); err != nil {
+				t.Fatal(err)
+			}
+			var rec probeFactsRecord
+			if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+				t.Fatal(err)
+			}
+			if rec.Info.Container != tc.container {
+				t.Fatalf("stored container = %q, want %q", rec.Info.Container, tc.container)
+			}
+			rec.FactsVersion = 14
+			oldRaw, err := json.Marshal(rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE playback_probe SET info_json=? WHERE release_id='rel1'`, string(oldRaw)); err != nil {
+				t.Fatal(err)
+			}
+
+			ps := h2.prepare(owner, movieKey, "client1")
+			if got := h2.tr.probes; got != 0 {
+				t.Fatalf("version 14 %s probe re-probed %d times, want reuse", tc.container, got)
+			}
+			if ps.Info.Container != tc.container || ps.Info.Estimated {
+				t.Fatalf("reused info = %+v", ps.Info)
+			}
+			if err := db.QueryRowContext(ctx, `SELECT info_json FROM playback_probe WHERE release_id='rel1'`).Scan(&raw); err != nil {
+				t.Fatal(err)
+			}
+			if raw != string(oldRaw) {
+				t.Fatalf("version 14 %s row was rewritten:\n got %s\nwant %s", tc.container, raw, oldRaw)
+			}
+		})
+	}
+}
+
 // Rows persisted under an older ProbeFactsVersion (before format.start_time and
 // playback_index.source were guaranteed) must be treated as cache misses on
 // restart, re-probed once, and overwritten on disk so the next restart hits
@@ -398,7 +473,7 @@ func TestPersistedProbeOldFactsVersionReprobesAndUpgrades(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
 		t.Fatal(err)
 	}
-	rec.FactsVersion = core.ProbeFactsVersion - 1
+	rec.FactsVersion = core.ProbeFactsVersionOther - 1
 	rec.Info.FormatStartTime = nil
 	oldRaw, err := json.Marshal(rec)
 	if err != nil {
