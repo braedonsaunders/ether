@@ -97,6 +97,7 @@ var keepPreSendSentinels = []struct {
 	{"ErrRateLimited", ErrRateLimited, KeepPreSendAbort},
 	{"ErrTorrentDescriptorDeferred", ErrTorrentDescriptorDeferred, KeepPreSendAbort},
 	{"ErrTransient", ErrTransient, KeepPreSendAbort},
+	{"errBareForbidden", errBareForbidden, KeepPreSendAbort}, // no answer yet about the release or the account; the job tries again later
 	{"ErrTransport", ErrTransport, KeepPreSendAbort},
 	{"ErrUnsupported", ErrUnsupported, KeepPreSendAbort},
 	{"errADList", errADList, KeepPreSendAbort},

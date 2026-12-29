@@ -53,6 +53,10 @@ const (
 	providerOpTimeout  = core.DebridProviderTimeout
 	providerParallel   = 4
 	authBackoff        = 15 * time.Minute
+	// bareForbiddenLimit is unexplained 403s in a row (entry.bareStreak)
+	// after which they count as the key being refused: three asks per
+	// auth pause keeps a wrong key's request rate to a handful an hour.
+	bareForbiddenLimit = 3
 	maxBackoff         = 5 * time.Minute
 	// linkMargin is how long before expiry a link counts as stale, less for
 	// a short link (shortLinkRefresh).
@@ -238,6 +242,10 @@ type entry struct {
 	lastRefusal time.Time
 	addsUntil   time.Time
 	keepLogin   time.Time // no Keep add before this: the login of one was refused
+	// bareStreak counts unexplained 403s (errBareForbidden) in a row with
+	// no good answer between them; at bareForbiddenLimit they are how a
+	// wrong key looks and the account pauses as an auth failure.
+	bareStreak int
 
 	namesCut atomic.Bool // the last reading of its items' names did not get to the end
 }
@@ -667,12 +675,30 @@ func (e *entry) observeTransition(now time.Time, err error) (ev *backoffEvent, p
 	defer e.mu.Unlock()
 	prevState = e.state
 	e.stats.Requests++
+	if errors.Is(err, errBareForbidden) {
+		// One unexplained 403 may be one refused file: no pause, no
+		// verdict. A streak with no good answer between them is a wrong
+		// key on a provider that answers everything this way.
+		e.stats.Failures++
+		e.lastError = cleanDiagnostic(err.Error(), e.config().APIKey)
+		e.bareStreak++
+		if e.bareStreak < bareForbiddenLimit {
+			return nil, prevState, 0
+		}
+		e.bareStreak = 0
+		e.state, e.until = "auth_failed", now.Add(authBackoff)
+		if e.outageAt.IsZero() {
+			e.outageAt = now
+		}
+		return &backoffEvent{Provider: e.config().ID, State: e.state, Until: e.until.UnixMilli(), Error: shortError(e.lastError)}, prevState, 0
+	}
 	if err == nil || errors.Is(err, core.ErrNotCached) || errors.Is(err, core.ErrWrongContent) || errors.Is(err, ErrGone) || errors.Is(err, core.ErrReleaseRejected) || errors.Is(err, core.ErrSourceUnavailable) {
 		// The provider answered; release-level outcomes and explicitly
 		// transient ones (a link still being generated, a torrent's
 		// server under maintenance) are not outages.
 		was := e.state
 		e.failures = 0
+		e.bareStreak = 0 // a good answer: the key works
 		if !now.Before(e.until) {
 			// A call that was already in flight when a pause began does not
 			// end it (nor blank its reported state) early.
@@ -3788,6 +3814,11 @@ func (s *Service) Test(ctx context.Context, cfg config.DebridProvider) error {
 		}
 	}
 	a, err := readProviderAccount(ctx, p, cfg.APIKey)
+	if errors.Is(err, errBareForbidden) {
+		// The account itself was asked: an unexplained 403 here can only
+		// be about the credential, so it means the key at once.
+		err = fmt.Errorf("%v: %w", err, ErrAuth)
+	}
 	if saved != nil {
 		s.observe(saved, err)
 		saved.mu.Lock()

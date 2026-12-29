@@ -172,14 +172,18 @@ func (p *realDebrid) classify(status int, e rdError) error {
 	}
 	switch e.ErrorCode {
 	// Codes from the Real-Debrid API documentation.
-	case 8, 9, 10, 11, 12, 13, 14, 15, 20, 22, 23, 36:
-		// Bad token, permission denied, two-factor, invalid login, account
-		// locked or not activated, premium only, IP not allowed, traffic
-		// exhausted, fair-usage limit: the account, not the release.
+	case 8, 9, 10, 11, 12, 13, 14, 15, 20:
+		// Bad token, permission denied, two-factor, invalid login or
+		// password, account locked, not activated or banned, premium
+		// account only: the account, not the release. Code 20 pauses
+		// with the provider's own words in the error above.
 		return fmt.Errorf("real-debrid: %s: %w", msg, ErrAuth)
 	case 21: // too many active downloads: no new torrent until one finishes
 		return fmt.Errorf("real-debrid: %s: %w", msg, ErrDownloadLimit)
-	case 5, 18, 34: // slow down, hoster limit, too many requests
+	case 5, 18, 22, 23, 34, 36:
+		// Slow down, hoster limit, IP address not allowed, traffic
+		// exhausted, too many requests, fair-usage limit: never the
+		// key, in any language. They rest like other rate limits.
 		return fmt.Errorf("real-debrid: %s: %w", msg, ErrRateLimited)
 	case 7, 24: // resource not found, file unavailable
 		return fmt.Errorf("real-debrid: %s: %w", msg, ErrGone)

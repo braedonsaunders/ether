@@ -1891,6 +1891,7 @@ func TestRestoreUnsent(t *testing.T) {
 		"errKeepLookupAnswer":       {errKeepLookupAnswer, waits},
 		"ErrTransport":              {ErrTransport, waits},
 		"ErrTransient":              {ErrTransient, waits},
+		"errBareForbidden":          {errBareForbidden, waits}, // no answer yet: the row stays open and may be asked again
 		"ErrPending":                {ErrPending, waits},
 		"errListOpen":               {errListOpen, waits},
 		"errKeepRow":                {errKeepRow, waits},

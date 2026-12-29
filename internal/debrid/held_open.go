@@ -525,6 +525,9 @@ func heldAnswer(ctx context.Context, p *accountPacer, key answerKey, now time.Ti
 		err := p.answers.db.QueryRowContext(ctx, `SELECT verdict,torrent_id,expires_at,retry_after FROM debrid_answers
 WHERE account=? AND info_hash=? AND file_key=? AND expires_at>?`, p.identity, key.hash, key.file, now.Unix()).
 			Scan(&a.verdict, &a.torrentID, &at, &a.retryAfter)
+		if err == nil && p.storedBlockedLetGo(a.verdict) {
+			err, a = sql.ErrNoRows, learnedAnswer{}
+		}
 		if err == nil {
 			a.expires = time.Unix(at, 0)
 			return a
@@ -535,7 +538,7 @@ WHERE account=? AND info_hash=? AND file_key=? AND expires_at>?`, p.identity, ke
 	defer p.mu.Unlock()
 	if p.learned != nil {
 		a, _ = p.learned.Peek(key)
-		if now.Before(a.expires) && (!missing || a.needsReconciliation()) {
+		if now.Before(a.expires) && (!missing || a.needsReconciliation() || p.storedBlockedLetGo(a.verdict)) {
 			a.files = nil
 			return a
 		}
