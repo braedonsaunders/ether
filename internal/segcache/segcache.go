@@ -1320,9 +1320,10 @@ func (c *Cache) Close() error {
 	if c.shared != nil {
 		var writesErr error
 		if c.shared.pinWrites != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			// Let any pin that passed the closed check finish enqueueing.
+			// Start the drain budget once the last pin past the closed
+			// check has finished enqueueing. Drain outside the lock.
 			c.shared.pinMu.Lock()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			c.shared.pinMu.Unlock()
 			writesErr = c.shared.pinWrites.Close(ctx)
 			cancel()
