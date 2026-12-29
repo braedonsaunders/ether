@@ -173,7 +173,7 @@ func (c *Cache) PutPreviewParts(ctx context.Context, id string, seg int, tag [8]
 		c.removePreviewTemp(p, tmp)
 		return err
 	}
-	return c.placePreview(p, tmp)
+	return c.placePreview(p, tmp, head)
 }
 
 func (c *Cache) removePreviewTemp(p *previewWrite, tmp string) {
@@ -244,7 +244,7 @@ func (c *Cache) stillWritten(sample previewSample) (bytes int64) {
 
 // A play can replace a linked picture even before we take the piece lock
 // again. In that case its index entry and file both belong to the play.
-func (c *Cache) placePreview(p *previewWrite, tmp string) error {
+func (c *Cache) placePreview(p *previewWrite, tmp string, head []byte) error {
 	defer c.removePreviewTemp(p, tmp)
 	id := p.key.id
 	c.mu.Lock()
@@ -326,7 +326,9 @@ func (c *Cache) placePreview(p *previewWrite, tmp string) error {
 		return errors.Join(err, c.discardPicture(st, p, path, false))
 	}
 	now := c.now().UnixNano()
-	c.markPreviewLocked(c.indexEntryLocked(p.rel, p.seg, p.size, now), p.key)
+	e := c.indexEntryLocked(p.rel, p.seg, p.size, now)
+	e.tagFromHead(head)
+	c.markPreviewLocked(e, p.key)
 	c.previewPending -= p.size
 	p.size = 0
 	wake = c.shouldWakeEvictLocked(now)

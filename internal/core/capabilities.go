@@ -165,6 +165,7 @@ type HeldReaderAt interface {
 // use once a play had them. Plays go first: the next request of one ends a fill,
 // and what has arrived complete by then stays.
 type PreviewFiller interface {
+	PreviewDelivery
 	// FillPreview stores what is missing of the length bytes from off on, in whole
 	// pieces as the source cuts the title. What is here, or on its way to a play,
 	// is left out. One call asks for the first missing pieces in a row and may
@@ -177,9 +178,28 @@ type PreviewFiller interface {
 	//   - context.Canceled: a play went first, or the title's source was closed.
 	//   - ErrDebridThrottled: too many requests, until SourceRetryAt if that is known.
 	FillPreview(ctx context.Context, off, length int64) (PreviewCost, error)
+}
+
+// PreviewDelivery returns pieces to ordinary use, even for a reader
+// that cannot fetch missing pieces itself.
+type PreviewDelivery interface {
 	// DeliveredToPlay tells of bytes that went out to a play. It is called on the
 	// way to the viewer and asks the source's service nothing.
 	DeliveredToPlay(off, length int64)
+}
+
+// PreviewServiceReporter identifies other plays on the same service.
+type PreviewServiceReporter interface{ PreviewService() string }
+
+// PreviewSource can identify the service shared by several plays and prove
+// that every byte in [from, end) belongs to this file and is here. Neither
+// operation may read the disk, change the cache or ask the service.
+type PreviewSource interface {
+	MediaSource
+	PreviewFiller
+	PreviewServiceReporter
+	SourceDeliveryReporter
+	PreviewReserve(from, end int64) bool
 }
 
 // PreviewCost is what FillPreview used of the title's source.

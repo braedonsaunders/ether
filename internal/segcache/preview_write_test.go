@@ -871,7 +871,7 @@ func TestPreviewCountsOnce(t *testing.T) {
 	defer c.endPreview(p)
 	tmp, err := c.writeTemp(p.rel.dir, 0, nil, make([]byte, 10))
 	if err == nil {
-		err = c.placePreview(p, tmp)
+		err = c.placePreview(p, tmp, nil)
 	}
 	if err != nil || c.PreviewRoom("film", [8]byte{1}, 10) != nil || c.PreviewRoom("film", [8]byte{1}, 11) == nil {
 		t.Fatalf("the share is not half used: %v", err)

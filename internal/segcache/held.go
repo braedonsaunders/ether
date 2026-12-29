@@ -51,3 +51,18 @@ func (c *Cache) IndexedSegments(releaseID string) int {
 	}
 	return 0
 }
+
+// HasTaggedSegment checks the in-memory index. After a restart only
+// a verified read can recover the tag from the stored prefix.
+func (c *Cache) HasTaggedSegment(id string, seg int, tag [8]byte, size int64) bool {
+	if c = c.localIndex(); c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if r := c.rels[id]; r != nil && !c.closed && !c.passThrough {
+		e := r.segs[seg]
+		return e != nil && !e.unverified && e.tagged && e.tag == tag && e.size == size
+	}
+	return false
+}

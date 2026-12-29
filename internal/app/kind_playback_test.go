@@ -647,26 +647,41 @@ func (s fillingKindSource) FillPreview(_ context.Context, off, length int64) (co
 }
 func (s fillingKindSource) DeliveredToPlay(off, length int64) { *s.delivered = [2]int64{off, length} }
 
-// A wrapper that drops this keeps thumbnails from being fetched, and those that were
-// from ever being given back.
-func TestKindSourceKeepsPreviewFiller(t *testing.T) {
+// A wrapped play still returns delivered pieces to the ordinary cache.
+func TestKindSourceKeepsPreviewDelivery(t *testing.T) {
 	inner := &fakeDebridKindSource{data: []byte("0123456789"), releaseID: "r"}
 	var delivered [2]int64
 	media := &frontend.KindMedia{ReaderAt: inner, MediaSource: fillingKindSource{inner, &delivered}, Size: 10}
-	wrapped, ok := wrapKindMediaSource(media, "other").(core.PreviewFiller)
-	if !ok {
-		t.Fatal("wrapper does not pass on fills")
+	wrapped := wrapKindMediaSource(media, "other")
+	wrapped.(core.PreviewDelivery).DeliveredToPlay(5, 6)
+	if delivered != [2]int64{5, 6} {
+		t.Fatal(delivered)
 	}
-	if cost, err := wrapped.FillPreview(t.Context(), 3, 4); cost != (core.PreviewCost{Requests: 1, Asked: 4, Received: 3}) || !errors.Is(err, core.ErrPreviewBusy) {
-		t.Fatalf("fill: %+v, %v", cost, err)
+	if _, ok := wrapped.(core.PreviewFiller); ok {
+		t.Fatal("wrapper can fetch")
 	}
-	if wrapped.DeliveredToPlay(5, 6); delivered != [2]int64{5, 6} {
-		t.Fatalf("delivered: %v", delivered)
+}
+
+func TestKindSourceKeepsPreviewGate(t *testing.T) {
+	svc := debrid.NewService(config.Debrid{Providers: []config.DebridProvider{{ID: "account", Kind: config.DebridRealDebrid, Enabled: true, APIKey: "fixture"}}}, debrid.Options{})
+	eng := debrid.NewEngine(svc, debrid.EngineOptions{})
+	defer eng.Close()
+	payload := debrid.Payload{Provider: "account", Kind: config.DebridRealDebrid, InfoHash: "0123456789012345678901234567890123456789", Path: "film.mkv", Size: 100, URL: "https://media.example/film", Expires: time.Now().Add(time.Hour)}
+	src, err := eng.Open(t.Context(), "film", payload.Encode())
+	if err != nil {
+		t.Fatal(err)
 	}
-	media.MediaSource = inner
-	plain := wrapKindMediaSource(media, "other").(core.PreviewFiller)
-	plain.DeliveredToPlay(0, 1)
-	if cost, err := plain.FillPreview(t.Context(), 0, 1); cost != (core.PreviewCost{}) || !errors.Is(err, core.ErrNotAvailable) {
-		t.Fatalf("a source that can't be filled: %+v, %v", cost, err)
+	defer src.Close()
+	media := &frontend.KindMedia{ReaderAt: src, MediaSource: src, Size: src.Size()}
+	wrapped := wrapKindMediaSource(media, "other")
+	gate, ok := wrapped.(core.PreviewServiceReporter)
+	if !ok || gate.PreviewService() != config.DebridRealDebrid {
+		t.Fatalf("lost preview capability on %T", wrapped)
+	}
+	if _, ok := wrapped.(core.PreviewSource); ok {
+		t.Fatal("plugin can fetch")
+	}
+	if _, ok := wrapped.(core.SourceDeliveryReporter); ok {
+		t.Fatal("changed ordinary playback speed tracking")
 	}
 }

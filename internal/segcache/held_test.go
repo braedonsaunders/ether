@@ -55,3 +55,62 @@ func TestReadIndexedSegmentIsNoUse(t *testing.T) {
 		t.Error("a damaged segment was read, or dropped")
 	}
 }
+
+func TestPreviewTaggedPieces(t *testing.T) {
+	c := previewCacheT(t, false, 1<<20)
+	watch(t, c, "film")
+	tag := [8]byte{7}
+	putPicture(t, c, "film", 1, tag[0])
+	check := func(stage string, want bool) {
+		t.Helper()
+		if c.HasTaggedSegment("film", 1, tag, 10) != want || c.HasTaggedSegment("film", 1, [8]byte{8}, 10) || c.HasTaggedSegment("film", 1, tag, 11) {
+			t.Errorf("%s: wrong file or size", stage)
+		}
+	}
+	check("preview", true)
+	if !c.PromotePreview("film", 1, tag) {
+		t.Fatal("promotion")
+	}
+	check("promoted", true)
+	fallback := &Cache{shared: &sharedCache{fallback: c}}
+	if !fallback.HasTaggedSegment("film", 1, tag, 10) {
+		t.Fatal("ignored local fallback")
+	}
+	fallback.shared.ready.Store(true)
+	if fallback.HasTaggedSegment("film", 1, tag, 10) {
+		t.Fatal("used inactive fallback")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c = openT(t, c.dir, 1<<20)
+	if err := c.Account(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check("scan", false)
+	if _, ok := c.Get("film", 1); !ok {
+		t.Fatal("read")
+	}
+	check("verified", true)
+	if err := c.Put("film", 1, make([]byte, 10)); err != nil {
+		t.Fatal(err)
+	}
+	check("replaced", false)
+}
+
+// The preview key groups writes for accounting. Only the bytes written
+// to disk can identify the file for the playback reserve.
+func TestPreviewTagFromHead(t *testing.T) {
+	c := previewCacheT(t, false, 1<<20)
+	watch(t, c, "film")
+	key, head := [8]byte{1}, [8]byte{2}
+	for seg, prefix := range [][]byte{nil, head[:7], head[:]} {
+		if err := c.PutPreviewParts(t.Context(), "film", seg, key, prefix, []byte{3}); err != nil {
+			t.Fatal(err)
+		}
+		size := int64(len(prefix) + 1)
+		if c.HasTaggedSegment("film", seg, key, size) || c.HasTaggedSegment("film", seg, head, size) != (len(prefix) == len(head)) {
+			t.Errorf("wrong tag for %d-byte prefix", len(prefix))
+		}
+	}
+}

@@ -1241,9 +1241,9 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			rem -= int64(n)
 		}
 	}()
-	var previews core.PreviewFiller // hears what goes out, if this is a play
+	var previews core.PreviewDelivery // hears what goes out, if this is a play
 	if ctx.Value(playBytesKey{}) != nil {
-		previews, _ = g.src.(core.PreviewFiller)
+		previews, _ = g.src.(core.PreviewDelivery)
 	}
 	flushFirst := !background
 	// Scoped background reads share the input's lifetime. Only primary input

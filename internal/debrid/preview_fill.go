@@ -194,13 +194,22 @@ func (f *remoteFile) missingRun(ctx context.Context, disk core.HeldSegments, off
 	return first, end, nil
 }
 
+// A play can fetch previews only from a provider account on a standalone server.
+func (svc *Service) previewAccount(p Payload) *entry {
+	if svc == nil || svc.clusterNode() != nil || p.IsDirect() || p.IsPluginProvider() || p.isCompressedZip() {
+		return nil
+	}
+	return svc.entryByID(p.Provider)
+}
+
 // previewLink is the link of the file if a preview may use it now. It asks nobody and
 // changes nothing: a link that has to be renewed is left to a play. In a cluster the
 // plays on the other servers are out of sight.
 func (f *remoteFile) previewLink() (p Payload, gen int, ok bool) {
 	svc := f.e.svc
 	p, gen, expired := f.linkSnapshot()
-	if svc == nil || svc.clusterNode() != nil || p.URL == "" || p.IsDirect() || p.IsPluginProvider() || p.isCompressedZip() {
+	account := svc.previewAccount(p)
+	if account == nil || p.URL == "" {
 		return p, gen, false
 	}
 	f.mu.Lock()
@@ -209,8 +218,7 @@ func (f *remoteFile) previewLink() (p Payload, gen int, ok bool) {
 	if expired || refused || svc.expired(p) || !f.currentTorBoxLink(p) || !svc.safeProviderPayloadLinks(p) {
 		return p, gen, false
 	}
-	account := svc.entryByID(p.Provider)
-	return p, gen, account != nil && account.blocked(f.e.now()) == nil &&
+	return p, gen, account.blocked(f.e.now()) == nil &&
 		f.checkMediaPause(p.Provider, p.URL) == nil && f.e.previewHost(p.Provider, p.URL)
 }
 
