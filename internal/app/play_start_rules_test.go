@@ -72,6 +72,10 @@ type startWorld struct {
 const startPlexToken = "start-plex-viewer"
 
 func newStartWorld(t *testing.T) *startWorld {
+	return startWorldWithMedia(t, Options{FixtureMedia: startMedia{newLocalClientsRemoteMedia()}})
+}
+
+func startWorldWithMedia(t *testing.T, opts Options) *startWorld {
 	t.Helper()
 	ctx := t.Context()
 	dialect := store.SQLite
@@ -102,7 +106,7 @@ func newStartWorld(t *testing.T) *startWorld {
 		t.Fatal(err)
 	}
 	a, err := New(ctx, Options{
-		DataDir: dir, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), FixtureMedia: startMedia{newLocalClientsRemoteMedia()},
+		DataDir: dir, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), FixtureMedia: opts.FixtureMedia,
 		FixtureTranscoder: &operabilityTranscoder{max: 64}, plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}},
 		diskUsage: func() (int64, int64, error) { return 1 << 40, 1 << 39, nil }, searchInMemory: true, // a search finds what was just written
 	})

@@ -642,7 +642,13 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 				core.RebindDetailPending(ctx, req.Key, title.Key)
 				ctx = core.WithTitleTrackDetail(ctx, title.Key)
 			}
-			versions, err := scorecardVariants(ctx, a, u, title, caps)
+			menuCaps := caps
+			if protocol == "silo" {
+				// Silo binds a listed file to a concrete release. Look up the
+				// last Auto winner under the same client key as playback.
+				menuCaps.ClientID = frontend.PlaybackClientID(protocol, device.ID)
+			}
+			versions, err := scorecardVariants(ctx, a, u, title, menuCaps)
 			if err != nil {
 				return frontend.ItemDetail{}, err
 			}

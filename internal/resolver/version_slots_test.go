@@ -902,3 +902,39 @@ func TestDetailAutoKeepsAnOfferedCopyUntilReplacementIsPlayable(t *testing.T) {
 		t.Fatalf("an in-progress viewer was shown a different release: %+v", resumeMenu[0])
 	}
 }
+
+func TestEqualCopiesKeepDeliveredAuto(t *testing.T) {
+	news := rel("news", "The.Signal.1999.1080p.WEB-DL.H.264.DDP5.1-GRP", 8000)
+	torrent := news
+	torrent.ID, torrent.GUID = "torrent", "torrent"
+	torrent.Protocol, torrent.InfoHash = core.ProtocolTorrent, strings.Repeat("a", 40)
+	for _, protocol := range []core.Protocol{"plex", "jellyfin", "vela", "ether", "silo"} {
+		t.Run(string(protocol), func(t *testing.T) {
+			idx := &fakeIndexer{releases: []core.Release{news, torrent}}
+			cfg := testCfg()
+			cfg.Resolver.SourcePreference = "usenet"
+			svc := New(idx, fakeHealth{}, nil, cfg, Options{UsenetServing: func() bool { return false }})
+			defer svc.Close()
+			req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()}
+			req.Client.Protocol = protocol
+			ctx := t.Context()
+			res := &core.Resolution{Release: withParsed(torrent)}
+			if done := svc.RefillSearchCache(req.Title); done != nil {
+				<-done
+			}
+			svc.RecordDeliveredAuto(ctx, req, res)
+			for _, saved := range []bool{false, true} {
+				if saved {
+					req.PlayedRelease, req.PlayedReleaseRecord = torrent.ID, &res.Release
+				}
+				menu, err := svc.Variants(core.WithColdDetail(core.WithLocalResponse(ctx), req.Title.Key), req, core.MaxVariants)
+				if err != nil || len(menu) == 0 {
+					t.Fatalf("menu: %v", err)
+				}
+				if menu[0].Release.ID != torrent.ID {
+					t.Errorf("saved=%v: Auto = %q, want delivered torrent", saved, menu[0].Release.ID)
+				}
+			}
+		})
+	}
+}

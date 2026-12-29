@@ -998,6 +998,8 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := frontend.ItemRequest{Viewer: v, Device: device(r), Key: key}
+	// Match the capability builder's product key on playback/start.
+	req.Device.Product = cmp.Or(req.Device.Product, r.UserAgent())
 	d, err := i.host.Experience.Item(frontend.WithViewerZone(frontend.WithColdDetail(r.Context(), key), r.URL.Query().Get("timezone")), req)
 	if err != nil {
 		if detailOpensSource(r.URL.Path) && writePlaybackSourceProblem(w, i.host.UnreleasedPlaybackError(r.Context(), req, time.Now(), err), r.Header.Get("Accept-Language")) {
