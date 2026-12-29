@@ -1155,22 +1155,43 @@ func (c *Cache) Remove(releaseID string) error {
 		return nil
 	}
 	dir := filepath.Join(c.dataDir, releaseDirRel(releaseID))
+	// A failed unlink can outlive the file or even its directory. Include
+	// those keys in this release's inspection even when ReadDir omits them.
+	c.mu.Lock()
+	var missing map[int]bool
+	for file := range c.stuck {
+		if file.release == releaseID {
+			if missing == nil {
+				missing = make(map[int]bool)
+			}
+			missing[file.seg] = true
+		}
+	}
+	c.mu.Unlock()
+	inspect := func(seg int) {
+		st := c.segmentLock(releaseID, seg)
+		st.RLock()
+		c.mu.Lock()
+		c.inspectLocked(context.Background(), releaseID, seg)
+		c.mu.Unlock()
+		st.RUnlock()
+	}
 	if entries, err := os.ReadDir(dir); err == nil {
 		for _, de := range entries {
 			seg, ok := parseSegName(de.Name())
-			if !ok || de.IsDir() {
+			if !ok {
 				continue
 			}
-			st := c.segmentLock(releaseID, seg)
-			st.RLock()
-			c.mu.Lock()
-			// A file whose deletion failed is out of the index and still here.
-			c.inspectLocked(context.Background(), releaseID, seg)
-			c.mu.Unlock()
-			st.RUnlock()
+			delete(missing, seg)
+			if !de.IsDir() {
+				inspect(seg)
+			}
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
+	}
+	for seg := range missing {
+		inspect(seg)
 	}
 
 	c.mu.Lock()
@@ -2301,7 +2322,7 @@ func (c *Cache) inspectLocked(ctx context.Context, id string, seg int) *release 
 	dir := filepath.Join(c.dataDir, releaseDirRel(id))
 	path := filepath.Join(dir, segName(seg))
 	looking := time.Now()
-	info, corrupt := inspectSegment(ctx, id, dir, path)
+	info, corrupt, missing := inspectSegment(ctx, id, dir, path)
 	c.noteDisk(diskLook, looking)
 	var history experience
 	if info != nil && loadHistory && ctx.Err() == nil {
@@ -2312,6 +2333,13 @@ func (c *Cache) inspectLocked(ctx context.Context, id string, seg int) *release 
 		return nil
 	}
 	if r.segs[seg] != nil || r.deleting[seg] > 0 || r.unlinkGeneration != generation {
+		return r
+	}
+	if missing {
+		if len(c.stuck) != 0 {
+			c.unstickLocked(id, seg)
+			c.publishRoomLocked()
+		}
 		return r
 	}
 	if corrupt {
@@ -2341,25 +2369,25 @@ func (c *Cache) inspectLocked(ctx context.Context, id string, seg int) *release 
 	return r
 }
 
-func inspectSegment(ctx context.Context, id, dir, path string) (fs.FileInfo, bool) {
+func inspectSegment(ctx context.Context, id, dir, path string) (info fs.FileInfo, corrupt, missing bool) {
 	info, err := os.Stat(path)
 	if err != nil || ctx.Err() != nil {
-		return nil, false
+		return nil, false, errors.Is(err, fs.ErrNotExist)
 	}
 	stored, err := readReleaseMeta(dir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, errCorrupt) {
-		return nil, false
+		return nil, false, false
 	}
 	if stored != id || info.Size() < headerSize {
-		return nil, true
+		return nil, true, false
 	}
 	if ctx.Err() != nil {
-		return nil, false
+		return nil, false, false
 	}
 	if _, err := peekSegment(path, info.Size()-headerSize, 0); err != nil {
-		return nil, errors.Is(err, errCorrupt)
+		return nil, errors.Is(err, errCorrupt), errors.Is(err, fs.ErrNotExist)
 	}
-	return info, false
+	return info, false, false
 }
 
 // indexDisk accounts for existing local segments once. Run starts it after

@@ -112,3 +112,46 @@ func TestRoomAfterTwoDeletionsOfOneFile(t *testing.T) {
 		}
 	}
 }
+
+func TestRoomAfterStuckFileDisappears(t *testing.T) {
+	for _, what := range []string{"file", "directory", "still blocked", "read"} {
+		t.Run(what, func(t *testing.T) {
+			c := openT(t, t.TempDir(), 1000)
+			if err := c.Account(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			want := c.AdmissibleRoom()
+			mustPut(t, c, "film", 0, make([]byte, 100))
+			path := segPath(c, "film", 0)
+			if err := errors.Join(os.Remove(path), os.MkdirAll(filepath.Join(path, "blocked"), 0o755)); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Remove("film"); err == nil {
+				t.Fatal("expected a failed deletion")
+			}
+			switch what {
+			case "directory":
+				path = filepath.Dir(path)
+			case "still blocked":
+				want -= 100
+			}
+			if what != "still blocked" {
+				if err := os.RemoveAll(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if what == "read" {
+				c.indexed.Store(false)
+				c.Get("film", 0)
+				if err := c.Account(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := c.Remove("film"); err != nil {
+				t.Fatal(err)
+			}
+			if got := c.AdmissibleRoom(); got != want {
+				t.Errorf("room %d, want %d", got, want)
+			}
+		})
+	}
+}
