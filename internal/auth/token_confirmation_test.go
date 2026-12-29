@@ -108,8 +108,17 @@ func TestTokenMarkCleanupFailureAllowsStartup(t *testing.T) {
 	if _, err := s.db.Exec(`UPDATE auth_tokens SET plex_missing_owner=42, plex_missing_since=1 WHERE source='friend'`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.Exec(`CREATE TRIGGER fail_cleanup BEFORE UPDATE OF plex_missing_since ON auth_tokens
- BEGIN SELECT RAISE(ABORT, 'cleanup unavailable'); END`); err != nil {
+	trigger := `CREATE TRIGGER fail_cleanup BEFORE UPDATE OF plex_missing_since ON auth_tokens `
+	if store.DialectOf(s.db) == store.Postgres {
+		if _, err := s.db.Exec(`CREATE FUNCTION fail_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN RAISE EXCEPTION 'cleanup unavailable'; END; $$`); err != nil {
+			t.Fatal(err)
+		}
+		trigger += `FOR EACH ROW EXECUTE FUNCTION fail_cleanup()`
+	} else {
+		trigger += `BEGIN SELECT RAISE(ABORT, 'cleanup unavailable'); END`
+	}
+	if _, err := s.db.Exec(trigger); err != nil {
 		t.Fatal(err)
 	}
 	restarted, err := New(t.Context(), s.db, Options{})
@@ -117,4 +126,8 @@ func TestTokenMarkCleanupFailureAllowsStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	restarted.Close()
+	var marked int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM auth_tokens WHERE plex_missing_since=1`).Scan(&marked); err != nil || marked == 0 {
+		t.Fatalf("expected marks to survive failed cleanup, got %d, err %v", marked, err)
+	}
 }
