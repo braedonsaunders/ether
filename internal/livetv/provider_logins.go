@@ -154,7 +154,14 @@ func (s *Service) refreshLogins(ctx context.Context, src *Source, primary []Chan
 		}
 		mapped, err := matchLoginLineup(primary, cs)
 		if err != nil {
-			return fmt.Errorf("login %d: %w", i+2, err)
+			if l.Account == nil {
+				return fmt.Errorf("login %d: %w", i+2, err)
+			}
+			if len(mapped) == 0 {
+				l.Error = "could not read this login's playlist"
+				continue
+			}
+			s.logger().Warn("Live TV login playlist is incomplete", "source", src.ID, "login", i+2, "unmatched", len(primary)-len(mapped))
 		}
 		src.loginStreams[l.ID] = mapped
 		l.Account = &ProviderAccount{Status: "Active", MaxConnections: 1, CheckedAt: s.o.Now().UTC()}
@@ -163,7 +170,8 @@ func (s *Service) refreshLogins(ctx context.Context, src *Source, primary []Chan
 }
 
 // Match on stable provider IDs first, then a credential-independent URL path.
-// Ambiguous IDs are rejected rather than silently tuning the wrong station.
+// Return the unambiguous matches even on error so an existing login can
+// still serve those channels. A new login must match the whole lineup.
 func matchLoginLineup(primary, extra []Channel) (map[string]string, error) {
 	indexes := []map[string][]Channel{{}, {}, {}}
 	keys := func(c Channel) []string {
@@ -182,7 +190,8 @@ func matchLoginLineup(primary, extra []Channel) (map[string]string, error) {
 		}
 	}
 	out := map[string]string{}
-	used := map[string]bool{}
+	used := map[string]string{}
+	var mismatch error
 	for _, c := range primary {
 		var match *Channel
 		for i, k := range keys(c) {
@@ -192,13 +201,22 @@ func matchLoginLineup(primary, extra []Channel) (map[string]string, error) {
 				break
 			}
 		}
-		if match == nil || used[match.ID] {
-			return nil, fmt.Errorf("playlist does not match channel %q", c.Name)
+		if match != nil {
+			previous, taken := used[match.ID]
+			if !taken {
+				key := tapKey(c.StreamURL, nil)
+				used[match.ID] = key
+				out[key] = match.StreamURL
+				continue
+			}
+			// Neither channel can safely claim the same alternate.
+			delete(out, previous)
 		}
-		used[match.ID] = true
-		out[tapKey(c.StreamURL, nil)] = match.StreamURL
+		if mismatch == nil {
+			mismatch = fmt.Errorf("playlist does not match channel %q", c.Name)
+		}
 	}
-	return out, nil
+	return out, mismatch
 }
 
 // writeLoginStreams makes the stored stream addresses of a source's further
