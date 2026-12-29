@@ -89,7 +89,7 @@ func (s *Service) fetchAniList(ctx context.Context, rawURL string) ([]extRef, er
 		if len(r.Errors) > 0 {
 			return errors.New(r.Errors[0].Message)
 		}
-		if r.Data.Collection == nil {
+		if r.Data.Collection == nil || r.Data.Collection.Lists == nil {
 			return errors.New("unexpected response")
 		}
 		return nil
@@ -113,7 +113,7 @@ func (s *Service) fetchAniList(ctx context.Context, rawURL string) ([]extRef, er
 			return nil, fmt.Errorf("anilist: %w", err)
 		}
 		var res reply
-		if err := json.Unmarshal(body, &res); err != nil || res.Data.Collection == nil {
+		if err := json.Unmarshal(body, &res); err != nil || res.Data.Collection == nil || res.Data.Collection.Lists == nil {
 			return nil, fmt.Errorf("anilist: unexpected response")
 		}
 		c := res.Data.Collection
@@ -122,6 +122,11 @@ func (s *Service) fetchAniList(ctx context.Context, rawURL string) ([]extRef, er
 			names[l.Name] = true
 			if want != "" && !strings.EqualFold(l.Name, want) {
 				continue
+			}
+			if l.Entries == nil {
+				// A readable list carries its (possibly empty) entries
+				// array; none at all is not an empty list.
+				return nil, fmt.Errorf("anilist: unexpected response")
 			}
 			matched = true
 			rawEntries += len(l.Entries)
