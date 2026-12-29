@@ -46,9 +46,22 @@ type MediaPrefix struct {
 // CaptureProgress is the source clock and programme coverage at SizeBytes
 // for a recording in progress.
 type CaptureProgress struct {
-	End      time.Time     `json:"end"`
-	Coverage time.Duration `json:"coverage"`
-	Target   time.Duration `json:"target"`
+	End      time.Time       `json:"end"`
+	Coverage time.Duration   `json:"coverage"`
+	Target   time.Duration   `json:"target"`
+	TSClock  *CaptureTSClock `json:"tsClock,omitempty"`
+}
+
+// CaptureTSClock belongs to the bytes at the last saved checkpoint. Clock
+// values are 90 kHz ticks in the MPEG-TS timestamp domain.
+type CaptureTSClock struct {
+	PictureEnd int64           `json:"pictureEnd"`
+	LastDTS    int64           `json:"lastDts"`
+	LastPCR    int64           `json:"lastPcr"`
+	HasPCR     bool            `json:"hasPcr,omitempty"`
+	Delta      int64           `json:"delta,omitempty"`
+	Rewrite    bool            `json:"rewrite,omitempty"`
+	Counters   map[uint16]byte `json:"counters,omitempty"`
 }
 
 // SaveRecording inserts or replaces a recording.

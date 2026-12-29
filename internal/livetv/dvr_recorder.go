@@ -386,7 +386,15 @@ func openDVRFile(dir string, rec *dvr.Recording) (*os.File, error) {
 		}
 		flags |= os.O_CREATE | os.O_EXCL
 	}
-	f, err := root.OpenFile(partial, flags, 0o644)
+	var f *os.File
+	if size > 0 && (rec.Capture == nil || rec.Capture.TSClock == nil) {
+		// Older partial files have no saved packet clock. Read their tail if
+		// possible, while retaining access to a write-only recording volume.
+		f, _ = root.OpenFile(partial, os.O_RDWR|os.O_APPEND, 0o644)
+	}
+	if f == nil {
+		f, err = root.OpenFile(partial, flags, 0o644)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -502,6 +510,9 @@ func (r *dvrRecorder) pull(ctx context.Context, user *core.User, f *os.File, rec
 	s := r.d.s
 	bg := context.WithoutCancel(ctx)
 	windowStart, _ := r.job.Window()
+	if prog.bytes > 0 && prog.capture.TSClock == nil {
+		prog.capture.TSClock = readDVRTransportTail(f, prog.bytes)
+	}
 	sessionID, variant, lastMap := "", "", ""
 	var lastSeq, lastSpan int64
 	haveLast := false
@@ -626,6 +637,7 @@ func (r *dvrRecorder) pull(ctx context.Context, user *core.User, f *os.File, rec
 				return nil
 			}
 			next := *prog
+			data, next.capture.TSClock = dvrTransportPiece(data, seg.duration, prog.capture.TSClock, !sameSpan || seg.n != lastSeq+1)
 			next.bytes += int64(len(init)) + int64(len(data))
 			next.duration += seg.duration
 			next.capture.End = segEnd
