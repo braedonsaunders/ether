@@ -79,3 +79,54 @@ func TestPaddedSegmentDuringNewsOutage(t *testing.T) {
 		})
 	}
 }
+
+func TestAdaptivePieceRetriedDuringNewsOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lease := &flowLease{}
+		lease.waiting.Store(true)
+		started := time.Now()
+		original := &run{proc: &fakeProc{}, maxDone: -1, inputWait: lease, started: started}
+		s := &Session{proto: core.ProtocolHLS, adaptiveHLS: true, container: ContainerMPEGTS, dir: t.TempDir(), m: &Manager{opts: defaultOptions()}, log: slog.New(slog.DiscardHandler), segDur: 4 * time.Second, total: 900,
+			sessionAdaptation: sessionAdaptation{rungs: []rung{{id: "base"}, {id: "higher"}}},
+			sessionInput:      sessionInput{info: core.MediaInfo{Duration: time.Hour}},
+			sessionEncoding:   sessionEncoding{endSeg: -1, cur: original},
+			sessionDelivery:   sessionDelivery{done: []map[int]bool{{}, {}}, changed: make(chan struct{})}}
+		if err := os.WriteFile(s.trackSegPath(0, 0), []byte("piece zero"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		time.AfterFunc(34*time.Second, func() { lease.waiting.Store(false) })
+		time.AfterFunc(35*time.Second, func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.cur == original && !original.stopped && !original.finished {
+				s.done[0][0] = true
+				original.produced, original.maxDone = 1, 0
+				s.broadcastLocked()
+			}
+		})
+		for attempt := 1; attempt <= 3; attempt++ {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequestWithContext(t.Context(), "GET", "/segment.ts", nil)
+			aborted := false
+			func() {
+				defer func() {
+					if e := recover(); e != nil {
+						if e != http.ErrAbortHandler {
+							panic(e)
+						}
+						aborted = true
+					}
+				}()
+				s.serveSegment(w, r, 0, 0)
+			}()
+			t.Logf("request %d at %v: status %d, aborted %t, bytes %d", attempt, time.Since(started), w.Code, aborted, w.Body.Len())
+			if s.cur != original || original.stopped || original.finished {
+				t.Fatal("lost the original run")
+			}
+			if !aborted && w.Code == http.StatusOK && bytes.HasSuffix(w.Body.Bytes(), []byte("piece zero")) {
+				return
+			}
+		}
+		t.Fatal("retries did not deliver the piece")
+	})
+}
