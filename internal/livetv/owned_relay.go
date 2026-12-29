@@ -72,7 +72,15 @@ func (o *localRelayOrigin) get(ctx context.Context, uri string, _, _ int64) ([]b
 	if rec.Code != http.StatusOK && rec.Code != http.StatusPartialContent {
 		return nil, fmt.Errorf("livetv: relay segment %d status %d", n, rec.Code)
 	}
-	return rec.Body.Bytes(), nil
+	// The timeline keeps the segment long after this request. A recorder
+	// grown in chunks can otherwise retain almost twice the media size.
+	data := rec.Body.Bytes()
+	if cap(data) == len(data) {
+		return data, nil
+	}
+	segment := make([]byte, len(data))
+	copy(segment, data)
+	return segment, nil
 }
 
 type relayProducer struct {
