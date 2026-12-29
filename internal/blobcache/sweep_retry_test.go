@@ -515,3 +515,81 @@ func TestMaintenanceWholeFilesAfterClose(t *testing.T) {
 		})
 	}
 }
+
+func TestFailedUnlinkDuringDiskSample(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const mib = 1 << 20
+		seg, _, ns := sweepCache(t, 200*mib, "lru", time.Now)
+		_, blob := sweepFile(t, ns, "blob", 10*mib)
+		blockUnlink(t, blob)
+		time.Sleep(time.Second)
+		piece := make([]byte, mib)
+		for i := range 55 {
+			if err := seg.Put("old", i, piece); err != nil {
+				t.Fatal(err)
+			}
+		}
+		paths, err := filepath.Glob(filepath.Join(seg.Directory(), "data", "*", "*", "*.seg"))
+		if err != nil || len(paths) != 55 {
+			t.Fatalf("found %d old pieces: %v", len(paths), err)
+		}
+		for _, path := range paths {
+			blockUnlink(t, path)
+		}
+
+		// Both writers count the old pieces before either unlink fails.
+		var pause chan struct{}
+		var spent int64
+		seg.SetDiskUsage(func() (int64, int64, error) {
+			if gate := pause; gate != nil {
+				pause = nil
+				<-gate
+			}
+			return 1000 * mib, 50*mib - spent, nil
+		})
+		for i := range 10 {
+			gate := make(chan struct{})
+			pause = gate
+			done := make(chan error, 1)
+			go func() { done <- seg.Put("second", i, piece) }()
+			synctest.Wait()
+			if pause != nil {
+				close(gate)
+				t.Fatal("second writer did not reach the disk sample")
+			}
+			first := seg.Put("first", i, piece)
+			close(gate)
+			second := <-done
+			synctest.Wait()
+			if first == nil {
+				t.Fatal("first writer spent the reserve")
+			}
+			if second == nil {
+				spent += mib
+				t.Errorf("pair %d: %d MiB below reserve", i+1, spent/mib)
+			} else if !errors.Is(second, segcache.ErrPoolFull) {
+				t.Fatalf("second writer: %v", second)
+			}
+		}
+	})
+}
+
+func TestFailedUnlinkBeforeDiskSample(t *testing.T) {
+	seg, _, _ := sweepCache(t, 1000, "lru", time.Now)
+	if err := seg.Put("old", 0, make([]byte, 100)); err != nil {
+		t.Fatal(err)
+	}
+	paths, err := filepath.Glob(filepath.Join(seg.Directory(), "data", "*", "*", "*.seg"))
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("old piece: %v, %v", paths, err)
+	}
+	blockUnlink(t, paths[0])
+	if err := seg.Remove("old"); err == nil {
+		t.Fatal("expected the old piece to remain on disk")
+	}
+	// This fresh sample already excludes the failed unlink from free space.
+	seg.SetDiskUsage(func() (int64, int64, error) { return 2000, 200, nil })
+	if err := seg.Put("play", 0, make([]byte, 100)); err != nil {
+		t.Fatalf("refused a fill with 100 bytes above reserve: %v", err)
+	}
+}

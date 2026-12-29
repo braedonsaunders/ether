@@ -115,6 +115,7 @@ type Cache struct {
 	pendingUnlinks     []*entry // entries dropped in Put awaiting background unlink
 	pendingUnlinkBytes int64    // queued unlinks counted by disk-floor admission
 	roomUnlinkBytes    int64    // all dropped bytes not yet confirmed gone from disk
+	unlinkFailures     atomic.Uint64
 	floorEnabled       bool
 	floorOKSnap        bool
 	floorCapSnap       int64
@@ -1624,6 +1625,7 @@ func (c *Cache) finishDroppedLocked(e *entry, gone bool) {
 			c.stuck = make(map[stuckFile]int64)
 		}
 		c.stuck[stuckFile{e.rel.id, e.seg}] = e.size
+		c.unlinkFailures.Add(1)
 	}
 	c.publishRoomLocked()
 }

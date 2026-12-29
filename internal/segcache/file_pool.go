@@ -247,6 +247,11 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 		physical = accounted + additional
 	}
 	if policy.disk.valid {
+		// The sample credited a piece that can now be absent from used
+		// without having freed disk space. Let the next write sample again.
+		if policy.admission && !separate && c.shared == nil && policy.disk.unlinkFailures != c.unlinkFailures.Load() {
+			return ErrPoolFull
+		}
 		shortage = max(shortage, physical-policy.disk.bytes)
 	}
 	// Bytes reclaimed from segments or files pay the actual shortage
