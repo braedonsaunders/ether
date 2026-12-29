@@ -11,8 +11,8 @@
 // eviction never deletes a newer file put concurrently and a reader never
 // observes a file being replaced underneath it.
 //
-// A single background worker starts evicting segments at
-// the 95% high watermark and evicts down to the 90% low watermark. If writers
+// A background worker sweeps from 95% to 90% of budget, allowing for
+// whole files in the local cache (sweepGoal). If writers
 // outrun the worker past 110% of budget, Put drops the oldest unprotected
 // entries from the in-memory index and queues their files for the background
 // worker to unlink.
@@ -30,6 +30,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -50,7 +51,7 @@ const (
 	defaultProtectTTL  = 5 * time.Second
 	overBudgetLogEvery = time.Minute
 
-	evictHighPct = 95  // background worker starts evicting at 95% of budget
+	evictHighPct = 95  // background worker starts evicting at 95% of budget (see sweepGoal)
 	evictLowPct  = 90  // background worker evicts down to 90% of budget
 	evictHardPct = 110 // Put drops oldest entries in-memory above 110% of budget
 )
@@ -1292,6 +1293,17 @@ func highWatermark(budget int64) int64 { return scalePercent(budget, evictHighPc
 func lowWatermark(budget int64) int64  { return scalePercent(budget, evictLowPct) }
 func hardWatermark(budget int64) int64 { return budget + scalePercent(budget, evictHardPct-100) }
 
+// Whole files count towards both marks. Above 85% in files, leave segments
+// half the space below the high mark. If files alone fill it, stop sweeping.
+func sweepGoal(budget, used, files int64) (start bool, goal int64) {
+	high := highWatermark(budget)
+	if files > 0 && files >= high {
+		return false, math.MaxInt64
+	}
+	goal = max(lowWatermark(budget)-files, (high-files)/2)
+	return used >= high-files && used > goal, goal
+}
+
 func validKey(releaseID string, segment int) error {
 	if releaseID == "" {
 		return errors.New("segcache: empty release id")
@@ -1642,9 +1654,8 @@ func (c *Cache) evictWorkerPass() {
 
 func (c *Cache) shouldWakeEvictLocked(nowNs int64) bool {
 	if c.budget > 0 {
-		high := highWatermark(c.budget)
-		low := lowWatermark(c.budget)
-		if c.used >= high && c.used > low && !(c.used <= c.budget && c.segCount <= 1) {
+		start, _ := sweepGoal(c.budget, c.used, c.filesLocked())
+		if start && !(c.used <= c.budget && c.segCount <= 1) {
 			return true
 		}
 	}
@@ -1761,12 +1772,9 @@ func (c *Cache) evictThresholdsLocked(floorCap int64, floorOK bool, watermarked 
 	}
 	target = limit
 	if c.budget > 0 {
-		high := highWatermark(c.budget)
-		low := lowWatermark(c.budget)
-		if low < target {
-			target = low
-		}
-		if c.used >= high && !(c.used <= limit && c.segCount <= 1) {
+		start, goal := sweepGoal(c.budget, c.used, c.filesLocked())
+		target = min(target, goal)
+		if start && !(c.used <= limit && c.segCount <= 1) {
 			trigger = true
 		}
 	}
@@ -1844,11 +1852,15 @@ func (c *Cache) evictLocalTarget(watermarked, forceFloor bool, need int64, cutof
 		trigger = true
 		target = max(c.used-need, 0)
 	}
+	segmentsOnly := later != nil && later.segmentsOnly
+	if segmentsOnly {
+		target = max(target, later.goal)
+	}
 	var victims []*entry
 	var evictedBytes int64
 	if trigger {
 		rank := c.policy.ranking(c.now())
-		for c.used > target && !(watermarked && limit >= 0 && c.used <= limit && c.segCount <= 1) {
+		for c.used > target && !(watermarked && c.segCount <= 1 && (segmentsOnly || limit >= 0 && c.used <= limit)) {
 			e, score := c.victimLocked(prot, rank)
 			if e == nil {
 				break
@@ -1867,6 +1879,9 @@ func (c *Cache) evictLocalTarget(watermarked, forceFloor bool, need int64, cutof
 			c.dropLocked(e)
 			victims = append(victims, e)
 		}
+	}
+	if segmentsOnly {
+		later.more = evictedBytes >= trimStep && c.used > later.goal
 	}
 	var pending pendingCacheEvents
 	c.recordEvictionLocked(evictedBytes, len(victims), &pending)

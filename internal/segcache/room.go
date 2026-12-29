@@ -60,11 +60,17 @@ func (c *Cache) roomLocked(limit int64) int64 {
 	} else {
 		limit = highWatermark(limit) - 1
 	}
-	used := c.used + c.segmentReserved + c.roomUnlinkBytes
-	if c.files != nil {
-		// Conservative against the segment volume floor when whole files
-		// live on a separate disk. Both still count against the budget.
-		used += c.fileAccounted
-	}
+	// The files are conservative against the segment volume floor when they
+	// live on a separate disk. Both still count against the budget.
+	used := c.used + c.segmentReserved + c.roomUnlinkBytes + c.filesLocked()
 	return max(0, limit-used)
+}
+
+// filesLocked is what the whole files take of the budget, as the last admission
+// saw them: 0 without a file pool and before its first admission.
+func (c *Cache) filesLocked() int64 {
+	if c.files == nil || !c.filesKnown {
+		return 0
+	}
+	return c.fileAccounted
 }

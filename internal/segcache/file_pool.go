@@ -111,9 +111,11 @@ const trimStep = 32 << 20
 
 // sweep is what the steps of one sweep share.
 type sweep struct {
-	going   bool     // it has begun, so it goes on to the low watermark
-	more    bool     // the last step stopped at trimStep
-	victims []*entry // out of the index, their files still to be deleted
+	going        bool     // the sweep has begun
+	segmentsOnly bool     // keep this mode even if the last file goes away
+	goal         int64    // absolute segment target for this step
+	more         bool     // the last step stopped at trimStep
+	victims      []*entry // out of the index, their files still to be deleted
 }
 
 // trimInSteps gives the allocation lock away between the steps and deletes the
@@ -219,6 +221,37 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 	if err != nil {
 		return err
 	}
+	s := policy.sweep
+	_, separate := c.fileVolume()
+	if policy.watermarked && c.shared == nil && (accounted > 0 || s.segmentsOnly) {
+		// Only admissions enforce the budget and disk reserve here. A segment
+		// being published can already be on disk and still be reserved.
+		s.more = false
+		start, goal := sweepGoal(cap, used, accounted)
+		if cap == math.MaxInt64 || separate || !start && !s.going || used <= goal {
+			return nil
+		}
+		if !c.hasMultipleSegments() {
+			return nil
+		}
+		// Stop at the oldest eligible file. Taking newer segments would
+		// keep writes below capacity and leave idle files there forever.
+		var cutoff time.Time
+		if accounted > 0 && candidates != nil {
+			files, err := candidates()
+			if err != nil {
+				return err
+			}
+			if len(files) > 0 {
+				cutoff = files[0].LastUsed
+			}
+		}
+		s.going, s.segmentsOnly, s.goal = true, true, goal
+		c.evictMu.Lock()
+		defer c.evictMu.Unlock()
+		_, err := c.evictLocalTarget(true, false, trimStep, cutoff, s)
+		return err
+	}
 	total, err := sumSizes(used, pending, accounted, additional)
 	if err != nil {
 		return err
@@ -227,7 +260,6 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 	if !policy.staging {
 		shortage = max(total-cap, 0)
 	}
-	_, separate := c.fileVolume()
 	begun := policy.sweep != nil && policy.sweep.going
 	if policy.watermarked && !separate && cap < math.MaxInt64 && (begun || used >= highWatermark(cap)) {
 		if accounted != 0 || used > cap || c.hasMultipleSegments() {
