@@ -25,7 +25,7 @@ func TestIdleRetryOnlyPublishesChanges(t *testing.T) {
 		}
 		path := CapabilityCachePath(dir, "hardware.json")
 		m := newDeferredManagerIn(t, fr, dir, WithHardwareCapabilityCache(path), testHardwareIdentity("GPU:driver1"))
-		var log strings.Builder
+		var log lockedBuffer
 		m.log = slog.New(slog.NewTextHandler(&log, nil))
 		m.StartHardwareDetection()
 		synctest.Wait()
@@ -37,10 +37,10 @@ func TestIdleRetryOnlyPublishesChanges(t *testing.T) {
 			return info
 		}
 		first, st := stat(), m.currentHardware()
-		if tries.Load() != 1 || !strings.Contains(log.String(), "transcoder ready") {
-			t.Fatalf("initial run: %s", log.String())
+		initial := log.String()
+		if tries.Load() != 1 || !strings.Contains(initial, "transcoder ready") {
+			t.Fatalf("initial run: %s", initial)
 		}
-		log.Reset()
 		for i, delay := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second} {
 			time.Sleep(delay)
 			synctest.Wait()
@@ -51,8 +51,9 @@ func TestIdleRetryOnlyPublishesChanges(t *testing.T) {
 				time.Sleep(time.Second)
 				synctest.Wait()
 			}
-			if tries.Load() != int32(i+2) || (st != m.currentHardware()) != changed || !os.SameFile(first, stat()) != changed || (log.Len() > 0) != changed {
-				t.Errorf("retry %d: %d probes, state changed %t, file changed %t, log bytes %d", i, tries.Load(), st != m.currentHardware(), !os.SameFile(first, stat()), log.Len())
+			logged := len(log.String()) - len(initial)
+			if tries.Load() != int32(i+2) || (st != m.currentHardware()) != changed || !os.SameFile(first, stat()) != changed || (logged > 0) != changed {
+				t.Errorf("retry %d: %d probes, state changed %t, file changed %t, log bytes %d", i, tries.Load(), st != m.currentHardware(), !os.SameFile(first, stat()), logged)
 			}
 		}
 		if m.HWAccel().Name != AccelVideoToolbox {
