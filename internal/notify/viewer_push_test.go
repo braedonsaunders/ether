@@ -98,13 +98,14 @@ func TestViewerPushIsolationClaimsAndRevocation(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM notify_queue`).Scan(&ownerQueue); err != nil || ownerQueue != 0 {
 		t.Fatalf("owner queue used: %d %v", ownerQueue, err)
 	}
+	// A local viewer is still enabled in the database despite a stale refusal.
 	active[1] = false
 	if err := push.Drain(ctx); err != nil {
 		t.Fatal(err)
 	}
 	active[1] = true
-	if ok, err := push.Registered(ctx, a, one.Endpoint); err != nil || ok {
-		t.Fatal("inactive destination retained", ok, err)
+	if ok, err := push.Registered(ctx, a, one.Endpoint); err != nil || !ok {
+		t.Fatal("local device lost after a stale refusal", ok, err)
 	}
 }
 

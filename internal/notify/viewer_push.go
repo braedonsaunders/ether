@@ -123,15 +123,15 @@ func (p *ViewerPush) Registered(ctx context.Context, viewer *core.User, endpoint
 	return found, err
 }
 
-// PurgeViewer keeps devices parked while Plex sharing is absent. The active
-// viewer and grant checks still gate each delivery. Explicit logout and
-// account deletion have their own unconditional cleanup paths.
+// PurgeViewer can be called from a stale membership snapshot. A refusal
+// stops delivery, but only a missing account or an owner pause removes
+// devices here. Explicit logout and grant revocation clean up separately.
 func (p *ViewerPush) PurgeViewer(ctx context.Context, viewerID int64) error {
 	if !p.ready() || viewerID <= 0 {
 		return core.ErrUnauthorized
 	}
 	_, err := p.Preferences.DB.ExecContext(ctx, `DELETE FROM viewer_push_subscriptions WHERE viewer_id=?
- AND NOT EXISTS (SELECT 1 FROM auth_users WHERE id=? AND plex_id IS NOT NULL AND owner_enabled=1 AND plex_shared=0)`, viewerID, viewerID)
+ AND NOT EXISTS (SELECT 1 FROM auth_users WHERE id=? AND owner_enabled=1)`, viewerID, viewerID)
 	return err
 }
 
