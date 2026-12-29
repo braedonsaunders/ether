@@ -388,7 +388,9 @@ func (s *tsSplicer) feed(p []byte, out []byte, at int64) ([]byte, []tsMark) {
 		pkt := s.pend
 		data = p[need:]
 		if pkt[0] == 0x47 && old {
-			s.packet(pkt, queue)
+			if s.packet(pkt, queue); s.videoPID != s.lastVideo {
+				s.silence = 0 // it was the end of another program's table
+			}
 		} else if pkt[0] == 0x47 {
 			take(pkt)
 		} else {

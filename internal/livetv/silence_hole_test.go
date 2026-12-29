@@ -201,6 +201,17 @@ func TestOnlyASilenceClosesAHole(t *testing.T) {
 			}
 			f.feed(b, 3*time.Second)
 		}, now: waitsForNothing},
+		{name: "a picture channel names a radio, and pauses within the table", send: func(f *holeFeed) {
+			f.run(100, 0)
+			f.pmt = sound2
+			b := f.tables()
+			f.feed(b[:tsPacket+100], 40*time.Millisecond)
+			b = b[tsPacket+100:]
+			for i := range int64(50) {
+				b = append(b, f.other(soundTwo, f.dts+i*1920)...)
+			}
+			f.feed(b, 3*time.Second)
+		}, now: waitsForNothing},
 		{name: "7 s in the middle of a packet, and its end comes in two parts", send: func(f *holeFeed) {
 			f.run(100, 0)
 			b := f.pkt(0x100, false, pcrField(f.dts-64800), make([]byte, 100))
