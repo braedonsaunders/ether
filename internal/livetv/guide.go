@@ -1532,7 +1532,7 @@ func (s *Service) refreshSource(ctx context.Context, id, reason string) (Source,
 		}
 	}
 	s.o.Logger.Debug("Live TV source refresh", "sourceId", id, "reason", reason)
-	v, err := s.importSourceLogged(ctx, src, reason == "scheduled", lease)
+	v, err := s.importSourceLogged(ctx, src, reason, lease)
 	if err != nil {
 		at := s.o.Now().UTC().Format(time.RFC3339Nano)
 		msg := err.Error()

@@ -139,3 +139,77 @@ func TestM3ULoginPartialRefresh(t *testing.T) {
 		})
 	}
 }
+
+func TestM3ULoginMustMatchOnceBeforeUse(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().UTC()
+	var phase atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stage := phase.Load()
+		switch r.URL.Path {
+		case "/guide":
+			fmt.Fprintf(w, `<tv><channel id="new%[1]d"><display-name>New</display-name></channel><programme channel="new%[1]d" start="%[2]s" stop="%[3]s"><title>Update %[1]d</title></programme></tv>`, stage, formatXMLTVTime(now.Add(-time.Hour)), formatXMLTVTime(now.Add(time.Hour)))
+		case "/one", "/two":
+			if r.URL.Path == "/two" && stage == 0 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprintln(w, "#EXTM3U")
+			for _, id := range []string{"music", "sport", fmt.Sprintf("new%d", stage)} {
+				if r.URL.Path == "/two" && stage == 1 && id == "new1" {
+					continue
+				}
+				fmt.Fprintf(w, "#EXTINF:-1 tvg-id=\"%s\",%s\nhttp://%s%s/%s.ts\n", id, id, r.Host, r.URL.Path, id)
+			}
+		}
+	}))
+	defer up.Close()
+	s := testService(t, Options{HTTPClient: up.Client()})
+	src := Source{ID: "pool", Name: "Pool", PlaylistURL: up.URL + "/one", GuideURL: up.URL + "/guide", Logins: []ProviderLogin{{ID: "second", PlaylistURL: up.URL + "/two"}}}
+	for stage, want := range []string{"could not fetch this login's playlist", "could not read this login's playlist", ""} {
+		phase.Store(int32(stage))
+		var err error
+		if stage == 0 {
+			_, err = s.ImportSource(ctx, src)
+		} else {
+			_, err = s.RefreshSource(ctx, src.ID)
+		}
+		if err != nil {
+			t.Fatalf("stage %d: %v", stage, err)
+		}
+		saved, err := s.storedSourceByID(ctx, src.ID)
+		if err != nil || len(saved.Logins) != 1 || saved.Logins[0].Error != want || (saved.Logins[0].Account != nil) != (stage == 2) {
+			t.Fatalf("stage %d: expected login error %q and account only after complete match, %v", stage, want, err)
+		}
+		cs, err := s.Channels(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fresh Channel
+		for _, c := range cs {
+			if c.GuideID == fmt.Sprintf("new%d", stage) {
+				fresh = c
+			}
+		}
+		ps, err := s.LiveProgrammes(ctx, fresh, now)
+		if err != nil || len(ps) != 1 || ps[0].Item.Title != fmt.Sprintf("Update %d", stage) {
+			t.Fatalf("stage %d: stale lineup or guide: %v %v", stage, ps, err)
+		}
+		first, err := s.leaseLogin(ctx, src.ID, up.URL+"/one/music.ts", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := s.leaseLogin(ctx, src.ID, up.URL+"/one/sport.ts", nil)
+		s.releaseLogin(first)
+		if second != nil {
+			s.releaseLogin(second)
+		}
+		if stage < 2 {
+			if !errors.Is(err, ErrProviderBusy) || second != nil {
+				t.Fatalf("stage %d offered unverified login: %v", stage, err)
+			}
+		} else if err != nil || second == nil || second.raw != up.URL+"/two/sport.ts" {
+			t.Fatalf("complete login unavailable: %v", err)
+		}
+	}
+}

@@ -3176,13 +3176,14 @@ func (s *Service) ImportSource(ctx context.Context, src Source) (Source, error) 
 	}
 	defer s.startGuideCleanup() // after the release: it needs the lease
 	defer lease.release()
-	return s.importSourceLogged(ctx, src, false, lease)
+	return s.importSourceLogged(ctx, src, "", lease)
 }
 
 // importSourceLogged is called only while the source refresh lease is held.
-func (s *Service) importSourceLogged(ctx context.Context, src Source, scheduled bool, lease *refreshLease) (Source, error) {
+// An empty refreshReason means the owner is saving the source.
+func (s *Service) importSourceLogged(ctx context.Context, src Source, refreshReason string, lease *refreshLease) (Source, error) {
 	started := s.o.Now()
-	v, err := s.importSource(ctx, src, lease)
+	v, err := s.importSource(ctx, src, refreshReason != "", lease)
 	if err != nil {
 		s.o.Logger.Warn("Live TV source import failed",
 			"sourceId", v.ID, "source", v.Name, "url", sourceOrigin(v), "error", err)
@@ -3206,12 +3207,12 @@ func (s *Service) importSourceLogged(ctx context.Context, src Source, scheduled 
 	s.o.Logger.Info("Live TV source imported",
 		"sourceId", v.ID, "source", v.Name, "url", sourceOrigin(v),
 		"channels", v.ChannelCount, "guideChannels", v.GuideChannelCount)
-	s.emitGuideRefreshed(v, s.o.Now().Sub(started), scheduled)
+	s.emitGuideRefreshed(v, s.o.Now().Sub(started), refreshReason == "scheduled")
 	return v, nil
 }
 
 // importSource is ImportSource without the outcome log.
-func (s *Service) importSource(whole context.Context, src Source, lease *refreshLease) (Source, error) {
+func (s *Service) importSource(whole context.Context, src Source, refreshing bool, lease *refreshLease) (Source, error) {
 	began := time.Now()
 	ctx, cancel := context.WithTimeout(whole, refreshBudget)
 	defer cancel()
@@ -3319,7 +3320,7 @@ func (s *Service) importSource(whole context.Context, src Source, lease *refresh
 	src.Account, src.Groups, src.ArchiveTimezone = nil, nil, ""
 	fetched, err := kind.Fetch(ctx, s, &src)
 	if err == nil {
-		err = s.refreshLogins(ctx, &src, fetched.Channels)
+		err = s.refreshLogins(ctx, &src, fetched.Channels, refreshing)
 	}
 	if err != nil {
 		if whole.Err() == nil && ctx.Err() != nil {

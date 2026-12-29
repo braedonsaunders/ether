@@ -109,7 +109,7 @@ func (s *Service) prepareLogins(ctx context.Context, src *Source) error {
 	return nil
 }
 
-func (s *Service) refreshLogins(ctx context.Context, src *Source, primary []Channel) error {
+func (s *Service) refreshLogins(ctx context.Context, src *Source, primary []Channel, refreshing bool) error {
 	if !src.LoginPool && len(src.Logins) == 0 {
 		return nil
 	}
@@ -154,10 +154,12 @@ func (s *Service) refreshLogins(ctx context.Context, src *Source, primary []Chan
 		}
 		mapped, err := matchLoginLineup(primary, cs)
 		if err != nil {
-			if l.Account == nil {
+			// A login saved during an outage must match once before use.
+			// Only an owner save rejects the whole source for that mismatch.
+			if l.Account == nil && !refreshing {
 				return fmt.Errorf("login %d: %w", i+2, err)
 			}
-			if len(mapped) == 0 {
+			if l.Account == nil || len(mapped) == 0 {
 				l.Error = "could not read this login's playlist"
 				continue
 			}
