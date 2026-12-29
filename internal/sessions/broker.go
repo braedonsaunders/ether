@@ -1128,6 +1128,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 		}
 		offer.ID = req.Version
 		chosen = &offer
+		req.Intent.AutoVersion = core.IsAutoVersionSelector(req.Version)
 		req.Version = req.ListedRelease
 	} else if allowListedLookup && versionHandle != "" {
 		offer := b.shownVersionOffer(req.Protocol, v.ID, req.Device.ID, versionHandle)
@@ -1179,7 +1180,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	if req.ListedRelease != "" && offered.Release.ID != req.ListedRelease {
 		offered = core.ReleaseVariant{}
 	}
-	if req.Intent.ExactVersion && !req.Intent.AutoVersion && !discStart && !req.Intent.Estimate && !core.IsAutoVersionSelector(req.Version) {
+	if req.Intent.ExactVersion && (!req.Intent.AutoVersion || req.ListedRelease != "") && !discStart && !req.Intent.Estimate && !core.IsAutoVersionSelector(req.Version) {
 		if _, err := b.checkVersionDelivery(req, versionDeliveryFacts(chosen, offered), clientCap); err != nil {
 			return frontend.PlayPlan{}, err
 		}
@@ -1253,7 +1254,9 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	}
 	// A client can echo the release it was shown as Auto after an owner
 	// changes the pin. Re-select before making a new exact source binding.
-	autoRelease := req.Intent.AutoVersion && detail == nil
+	// A listed Silo file keeps its exact admission and fallback rules even
+	// when it filled Auto. A later pin must not silently change that file.
+	autoRelease := req.Intent.AutoVersion && detail == nil && req.ListedRelease == ""
 	if release != "" && !selectedDisc && !discStart && req.ExpectedSourceETag == "" && (autoRelease || rememberedFallback) {
 		if pins, ok := b.deps.Playback.(interface {
 			AutomaticSourceMatchesPin(context.Context, *core.Title, *core.User, core.ClientCaps, string) bool
@@ -1299,7 +1302,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 		b.videoOff(req.Caps) {
 		ctx = b.withVideoCopyAdmission(ctx, req, title, clientCap)
 	}
-	if autoDiscRelease || autoRelease || rememberedFallback {
+	if autoDiscRelease || (req.Intent.AutoVersion && detail == nil) || rememberedFallback {
 		ctx = core.WithAutomaticVersion(ctx)
 	}
 	prepStarted := time.Now()
@@ -1462,6 +1465,9 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 			return frontend.PlayPlan{}, core.ErrVersionUnavailable
 		}
 		return frontend.PlayPlan{PrerollSource: ps.ID}, nil
+	}
+	if req.ListedRelease != "" && req.Intent.AutoVersion {
+		autoRelease = true
 	}
 	// An exact start is the viewer's pick only when they chose a version.
 	// The Auto entry a client was handed (Silo's default file, Jellyfin's
