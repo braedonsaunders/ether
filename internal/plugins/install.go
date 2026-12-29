@@ -847,6 +847,12 @@ type InstallOptions struct {
 	permissionConfirmation     string
 }
 
+type pluginDowngradeError struct{ installed, offered string }
+
+func (e *pluginDowngradeError) Error() string {
+	return fmt.Sprintf("A newer version of this plugin is already installed (%s). This package is %s.", e.installed, e.offered)
+}
+
 type libraryLevelChangeError struct {
 	*ValidationError
 	confirmation string
@@ -977,11 +983,9 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 	}
 	replaceLibraries := false
 	if existing {
-		if CompareSemVer(man.Version, cur.Version) <= 0 && man.Version != cur.Version {
-			// Same-version reinstall is allowed (Studio); older is not.
-			if CompareSemVer(man.Version, cur.Version) < 0 {
-				return Record{}, fmt.Errorf("plugins: version %s is older than the installed %s; use rollback", man.Version, cur.Version)
-			}
+		// Studio can reinstall the same version.
+		if CompareSemVer(man.Version, cur.Version) < 0 {
+			return Record{}, &pluginDowngradeError{installed: cur.Version, offered: man.Version}
 		}
 		added := m.permissionDiff(cur.Manifest, man)
 		if len(added) > 0 {
