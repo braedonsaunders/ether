@@ -349,11 +349,17 @@ func (s *Service) servedSectionMembersBatch(ctx context.Context, rows []*specRow
 	groups := make([]int, len(rows))
 	for i, row := range rows {
 		if _, dynamicSource := etherSource(row.spec); dynamicSource {
+			dynamic[i] = true
 			keys, ms, err := s.serveWithMembers(ctx, row, user, true)
+			if core.PublishedCollectionReads(ctx) && errors.Is(err, errIncompleteBuild) {
+				// A row whose provider rule has no published result cannot
+				// contribute to this page or its total yet.
+				continue
+			}
 			if err != nil {
 				return nil, nil, fmt.Errorf("collections: live row: %w", err)
 			}
-			served[i], members[i], dynamic[i] = keys, ms, true
+			served[i], members[i] = keys, ms
 			continue
 		}
 		first := i < len(sections) && sectionFirst(row.spec, sections[i])
