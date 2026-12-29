@@ -719,7 +719,7 @@ func (s *Service) versionSlotsWithSavedResults(ctx context.Context, req core.Res
 	var candidates, strictCandidates []candidate
 	var discCandidates []candidate
 	var stereoCandidates []candidate
-	var auto core.Release
+	var auto, rankedWinner core.Release
 	// anchor is the release the configured rows are filled against. A
 	// positional (Plex) menu uses the first file of its stable order (the
 	// owner's pin, if any), never the Auto being shown: Auto moves with the
@@ -860,7 +860,11 @@ func (s *Service) versionSlotsWithSavedResults(ctx context.Context, req core.Res
 			}
 		}
 		if ranked {
-			auto, autoRemembered = s.slotAutoWithSource(ctx, req, s.autoVersionCandidates(req.Client, profile, autoStrict), titleVC, showVC)
+			eligible := s.autoVersionCandidates(req.Client, profile, autoStrict)
+			auto, autoRemembered = s.slotAutoWithSource(ctx, req, eligible, titleVC, showVC)
+			if autoRemembered && len(eligible) > 0 {
+				rankedWinner = eligible[0].rel
+			}
 			if s.resolverCfg().SameQualityAlternatives > 0 {
 				if selected := s.selectedSlotAuto(ctx, req, profile, autoClear); selected.ID != "" {
 					autoRemembered = autoRemembered && selected.ID == auto.ID
@@ -1065,6 +1069,16 @@ func (s *Service) versionSlotsWithSavedResults(ctx context.Context, req core.Res
 			out[0] = slotVariant(0, slots[0], auto)
 			out = labelEditionAuto(out, true)
 		}
+	}
+	// Same-quality alternatives follow Auto. Keep the best eligible copy
+	// selectable when a remembered choice moved Auto to another tier.
+	if autoRemembered && rankedWinner.ID != "" && qualityTier(rankedWinner.Info) != qualityTier(auto.Info) &&
+		len(out) < limit && !slices.ContainsFunc(out, func(v core.ReleaseVariant) bool {
+		return sameReleaseFile(v.Release, rankedWinner)
+	}) {
+		v := slotVariant(len(out), versionSlot{Kind: "resolution", Height: rankedWinner.Info.ResolutionTier()}, rankedWinner)
+		v.ID = rankedWinner.ID
+		out = append(out, v)
 	}
 	for i := range out {
 		v := &out[i]

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -335,5 +336,51 @@ func TestShowChoiceYieldsToDeclaredHeightCap(t *testing.T) {
 	}
 	if got := capped(3, 720); got != "ep3-1080p" {
 		t.Fatalf("720 cap without a 720p copy = %s, want ep3-1080p", got)
+	}
+}
+
+func TestRememberedShowStillOffersRankedWinner(t *testing.T) {
+	ctx := t.Context()
+	lo := withParsed(rel("hd", "Severance.S01E02.1080p.WEB-DL.H264.AAC-GRP", 4000))
+	hi := withParsed(rel("uhd", "Severance.S01E02.2160p.WEB-DL.HEVC.AAC-GRP", 8000))
+	idx := &episodeChoiceIndexer{byEpisode: map[int][]core.Release{2: {lo, hi}}}
+	cfg := testCfg()
+	cfg.Quality.Rules = append([]config.QualityRule{{ID: "limited", Viewers: []int64{8}, Profile: "1080p"}}, cfg.Quality.Rules...)
+	svc := New(idx, fakeHealth{}, nil, cfg, Options{})
+	defer svc.Close()
+	req := core.ResolveRequest{Title: testEpisodeTitle(95396, 1, 2), Client: appleTVCaps(), User: &core.User{ID: 7}}
+	req.Client.Protocol = "silo"
+	if done := svc.RefillSearchCache(req.Title); done != nil {
+		<-done
+	}
+	menu := func() []core.ReleaseVariant {
+		t.Helper()
+		vs, err := svc.VersionSlots(ctx, req, core.MaxVariants, true)
+		if err != nil || len(vs) == 0 {
+			t.Fatalf("menu: %v", err)
+		}
+		return vs
+	}
+	before := menu()
+	if len(before) != 1 || before[0].Release.ID != hi.ID {
+		t.Fatalf("default menu: %d rows, Auto %q", len(before), before[0].Release.ID)
+	}
+	first := withParsed(rel("first", "Severance.S01E01.1080p.WEB-DL.H264.AAC-GRP", 4000))
+	if err := svc.RecordViewerChoice(ctx, req.User.ID, testEpisodeTitle(95396, 1, 1), first.ID, first, nil); err != nil {
+		t.Fatal(err)
+	}
+	vs := menu()
+	if !vs[0].Remembered || vs[0].Release.ID != lo.ID {
+		t.Fatalf("Auto %q remembered=%v", vs[0].Release.ID, vs[0].Remembered)
+	}
+	if len(vs) != 2 || vs[1].Release.ID != hi.ID {
+		t.Errorf("got %d rows, want remembered 1080p then ranked 2160p", len(vs))
+	}
+	req.User = &core.User{ID: 8}
+	if err := svc.RecordViewerChoice(ctx, req.User.ID, testEpisodeTitle(95396, 1, 1), first.ID, first, nil); err != nil {
+		t.Fatal(err)
+	}
+	if capped := menu(); len(capped) != 1 || capped[0].Release.ID != lo.ID || !capped[0].Remembered {
+		t.Fatalf("1080p profile: %d rows, Auto %q", len(capped), capped[0].Release.ID)
 	}
 }
