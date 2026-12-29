@@ -456,31 +456,23 @@ func (c *Cache) unmarkPreviewLocked(e *entry) {
 	}
 }
 
-// PromotePreview records successful playback of the matching file.
+// PromotePreview records successful playback of the matching file. It is called on the
+// way to the viewer, so it leaves the disk alone: until the piece is read from there
+// again, its file keeps the time of its download, as a piece of the read-ahead does.
 func (c *Cache) PromotePreview(id string, seg int, tag [8]byte) bool {
 	if c.previewUsed.Load() == 0 {
 		return false
 	}
-	st := c.segmentLock(id, seg)
-	st.RLock()
-	defer st.RUnlock()
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	r := c.rels[id]
 	if c.closed || r == nil || r.previews[seg] == nil || r.previews[seg].key.tag != tag {
-		c.mu.Unlock()
 		return false
 	}
 	e := r.segs[seg]
-	now := c.now()
 	c.unmarkPreviewLocked(e)
 	c.publishRoomLocked()
-	c.useEntryLocked(e, now.UnixNano())
-	e.touched = now.UnixNano()
-	c.mu.Unlock()
-	path := filepath.Join(r.dir, segName(seg))
-	if err := os.Chtimes(path, now, now); err != nil && !errors.Is(err, os.ErrNotExist) {
-		c.logger.Debug("touch segment", "path", path, "err", err)
-	}
+	c.useEntryLocked(e, c.now().UnixNano())
 	return true
 }
 

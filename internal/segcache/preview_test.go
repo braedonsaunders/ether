@@ -144,11 +144,17 @@ func TestPreviewPlaybackReadPromotesPiece(t *testing.T) {
 	recent := r.lastUsed == now.UnixNano() && r.head.seg == 1 && c.lru.head == r.head
 	c.mu.Unlock()
 	info, err = os.Stat(path)
-	if err != nil || !info.ModTime().Equal(now) {
-		t.Fatalf("promotion left stale time: %v %v", info, err)
+	if err != nil || !info.ModTime().Equal(written) {
+		t.Fatalf("promotion touched the file: %v %v", info, err)
 	}
 	if !recent {
 		t.Fatal("promotion did not update recency")
+	}
+	if _, ok := c.GetContext(t.Context(), "a", 1); !ok {
+		t.Fatal("missing payload after promotion")
+	}
+	if info, err = os.Stat(path); err != nil || !info.ModTime().Equal(now) {
+		t.Fatalf("an ordinary read left the stale time: %v %v", info, err)
 	}
 	mustPut(t, c, "a", 2, []byte{3})
 	if p.PromotePreview("a", 2, tag) || p.PreviewRoom("a", tag, 20) != nil || c.ReleaseBytes("a") != 12 {
@@ -536,6 +542,24 @@ func TestPreviewSegmentLock(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// A play gives a piece back on the way to the viewer. Whatever holds the piece on the
+// disk meanwhile, it does not wait for that.
+func TestPreviewPromotionDoesNotWaitForTheDisk(t *testing.T) {
+	c := previewCacheT(t, false, 1000)
+	watch(t, c, "film")
+	if err := putPreview(c, "film", 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	st := c.segmentLock("film", 0)
+	st.Lock()
+	defer st.Unlock()
+	promoted := make(chan bool)
+	go func() { promoted <- previews(c).PromotePreview("film", 0, [8]byte{1}) }()
+	if !<-promoted {
+		t.Fatal("the piece is still a preview")
+	}
 }
 
 func TestPreviewLiveShareAtWatermark(t *testing.T) {
