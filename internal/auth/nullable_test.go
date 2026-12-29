@@ -44,8 +44,12 @@ func TestNullablePlexIDMigrationPreservesCredentials(t *testing.T) {
 	if _, err := db.Exec(`ALTER TABLE auth_users DROP COLUMN plex_home_pin`); err != nil {
 		t.Fatal(err)
 	}
-	// Restore the historical layout and let auth/17 add the skin setting on replay.
-	for _, column := range []string{"profile_name", "profile_photo_tag", "profile_photo", "inherits_languages", "cast_generation", "default_vela_skin_id"} {
+	// Rewind columns with their migration records. SQLite rebuilds the
+	// table at auth/4 while PostgreSQL keeps the existing columns.
+	for _, column := range []string{
+		"profile_name", "profile_photo_tag", "profile_photo", "inherits_languages", "cast_generation", "default_vela_skin_id",
+		"plex_missing_since", "plex_missing_owner", "plex_recheck",
+	} {
 		if _, err := db.Exec(`ALTER TABLE auth_users DROP COLUMN ` + column); err != nil {
 			t.Fatal(err)
 		}
@@ -59,7 +63,7 @@ func TestNullablePlexIDMigrationPreservesCredentials(t *testing.T) {
 	if _, err := db.Exec(`DROP TABLE auth_cast_signing_key`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`DELETE FROM schema_migrations WHERE component='auth' AND version IN (10,11,12,13,14,16,17,21)`); err != nil {
+	if _, err := db.Exec(`DELETE FROM schema_migrations WHERE component='auth' AND version IN (10,11,12,13,14,16,17,19,20,21)`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`DELETE FROM schema_migrations WHERE component='auth' AND version=6`); err != nil {
@@ -83,6 +87,11 @@ func TestNullablePlexIDMigrationPreservesCredentials(t *testing.T) {
 	}
 	if err := store.Migrate(ctx, db); err != nil {
 		t.Fatal(err)
+	}
+	var unmarked int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM auth_users WHERE id=41 AND plex_missing_since IS NULL
+ AND plex_missing_owner IS NULL AND plex_recheck IS NULL`).Scan(&unmarked); err != nil || unmarked != 1 {
+		t.Fatalf("expected one unmarked viewer after migration, got %d, err %v", unmarked, err)
 	}
 	for _, table := range []string{"auth_tokens", "auth_delegations"} {
 		var id int
