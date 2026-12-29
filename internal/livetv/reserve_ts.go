@@ -201,7 +201,7 @@ func (s *tsSplicer) reconnect(dedupe bool) {
 	s.dedupe = dedupe
 	s.pend = s.pend[:0]
 	s.held, s.heldFor, s.pieceAt = s.held[:0], 0, 0
-	s.silence, s.waiting = 0, nil
+	s.running, s.silence, s.waiting = 0, 0, nil
 	s.synced = false
 	s.epoch++
 	s.seeking = true
@@ -579,30 +579,31 @@ func (s *tsSplicer) seek(pkt []byte, pl, id int, pusi, key bool, queue func([]by
 	return true
 }
 
-// closeHole reports the first picture after a silence of the provider. If its time lies
-// behind a hole, because what belongs into the silence is never sent, everything from the
-// silence on moves back by what is missing, at most by the silence itself. A player would
-// wait that long a second time: the piece over the hole is as long as the silence was.
+// closeHole ends the wait after a silence of the provider. The first picture can lie behind
+// a hole, because what belongs into the silence is never sent. A player would wait that long
+// a second time: the piece over the hole is as long as the silence was. So everything from
+// the silence on moves back by what is missing, at most by the silence itself. Where sound
+// goes on, nothing is missing, and another program has other clocks.
 func (s *tsSplicer) closeHole(pkt []byte, commit func()) bool {
-	if pid(pkt) != s.lastVideo || pkt[1]&0x40 == 0 {
-		return false
+	id, pl := pid(pkt), payloadAt(pkt)
+	if id == 0 || id == s.pmtPID {
+		same := func(known []byte) bool { return samePrint(pkt, known) }
+		return pl >= 0 && !slices.ContainsFunc(s.pat, same) && !slices.ContainsFunc(s.pmt, same)
 	}
-	pts, dts := pesTimes(pkt, payloadAt(pkt))
-	if dts < 0 {
-		dts = pts
-	}
-	if dts < 0 {
-		return false
-	}
-	missing := func() int64 {
-		return (readTS(pkt[dts:]) + s.tsOff - s.lastDTS[s.lastVideo] - s.stepOf(s.lastVideo) + 2*tsWrap) % tsWrap
-	}
-	if hole := missing(); hole < tsClockHz || hole > tsWrap/2 {
+	if startsMedia(pkt, pl) && (!s.pesPIDs[id] || id == s.lastVideo && pkt[pl+3] < 0xe0) {
 		return true
 	}
+	hole, ok := s.missing(pkt)
+	if !ok || id != s.lastVideo || hole < tsClockHz {
+		return ok && hole < tsClockHz
+	}
 	commit() // the picture before the silence
-	hole := missing()
-	if hole < tsClockHz || hole > tsWrap/2 {
+	for b := s.waiting; len(b) > 0; b = b[tsPacket:] {
+		if h, ok := s.missing(b[:tsPacket]); ok {
+			hole = min(hole, h)
+		}
+	}
+	if hole < tsClockHz {
 		return true
 	}
 	s.tsOff = (s.tsOff - min(hole, int64(s.silence/time.Millisecond)*tsClockHz/1000) + tsWrap) % tsWrap
@@ -611,6 +612,24 @@ func (s *tsSplicer) closeHole(pkt []byte, commit func()) bool {
 		s.guard[p] = (v + s.stepOf(p)) % tsWrap
 	}
 	return true
+}
+
+// missing is the time between the last sound or picture of a stream and the one that starts
+// in the packet, beyond the usual step.
+func (s *tsSplicer) missing(pkt []byte) (int64, bool) {
+	last, known := s.lastDTS[pid(pkt)]
+	pts, dts := pesTimes(pkt, payloadAt(pkt))
+	if dts < 0 {
+		dts = pts
+	}
+	if !known || dts < 0 || pkt[1]&0x40 == 0 {
+		return 0, false
+	}
+	d := (readTS(pkt[dts:]) + s.tsOff - last - s.stepOf(pid(pkt)) + 2*tsWrap) % tsWrap
+	if d > tsWrap/2 {
+		d -= tsWrap
+	}
+	return d, true
 }
 
 // samePrint compares a packet's payload with a recorded fingerprint;

@@ -23,6 +23,7 @@ const (
 type holeFeed struct {
 	*tsGen
 	c    *clockedFeed
+	as   *clockedFeed // the same without the cure
 	sent []byte
 	pmt  []byte // for a program that isn't one picture and one sound
 }
@@ -30,6 +31,21 @@ type holeFeed struct {
 func (f *holeFeed) feed(b []byte, after time.Duration) {
 	f.sent = append(f.sent, b...)
 	f.c.feed(b, after)
+	f.as.s.running = -1 << 30
+	f.as.feed(b, after)
+}
+
+// burst is a second of picture and sound at once, without what drop names.
+func (f *holeFeed) burst(after time.Duration, drop func(i int) bool) {
+	var b []byte
+	for i := range 25 {
+		p := f.picture()
+		if drop != nil && drop(i) {
+			p = without(p, 0x100)
+		}
+		b = append(b, p...)
+	}
+	f.feed(b, after)
 }
 
 // picture is one frame with its sound, 40 ms.
@@ -57,6 +73,12 @@ func (f *holeFeed) other(pid int, at int64) []byte {
 	return f.pkt(pid, true, nil, append(pesHeader(0xc1, at, at), 0xff, 0xf1))
 }
 
+func waitsForNothing(t *testing.T, f *holeFeed) {
+	if !bytes.Equal(f.c.out, f.as.out) || len(f.c.s.waiting) > 0 {
+		t.Errorf("%d packets wait for the next burst", len(f.c.s.waiting)/tsPacket)
+	}
+}
+
 // A provider that comes back after a silence without what it left out has a clock that jumped.
 // All its streams go on where they ended, by the same step. The silence says how much can be
 // missing, and a picture that ran until then where it goes on. Everything else is passed on as
@@ -68,6 +90,7 @@ func TestOnlyASilenceClosesAHole(t *testing.T) {
 		start int64
 		pmt   []byte
 		send  func(f *holeFeed)
+		now   func(t *testing.T, f *holeFeed) // before anything more comes
 		cut   time.Duration
 	}{
 		{name: "7 s", cut: 7 * time.Second, send: func(f *holeFeed) { f.run(100, 0); f.dts += 7 * second; f.run(100, 7*time.Second) }},
@@ -95,6 +118,69 @@ func TestOnlyASilenceClosesAHole(t *testing.T) {
 			}
 		}},
 		{name: "a hole of 20 s after a silence of 7 s", cut: 7 * time.Second, send: func(f *holeFeed) { f.run(100, 0); f.dts += 20 * second; f.run(100, 7*time.Second) }},
+
+		{name: "7 s, and the sound comes first", cut: 7 * time.Second, send: func(f *holeFeed) {
+			f.run(100, 0)
+			f.dts += 7 * second
+			f.feed(f.other(0x101, f.dts-3600), 7*time.Second)
+			f.run(100, 10*time.Millisecond)
+		}},
+
+		{name: "3 s without a picture, and all the sound at once", send: func(f *holeFeed) {
+			f.run(101, 0)
+			f.burst(3*time.Second, func(int) bool { return true })
+			f.burst(0, func(int) bool { return true })
+			f.burst(0, func(i int) bool { return i < 24 })
+			f.run(50, 40*time.Millisecond)
+		}},
+		{name: "bursts of 2 s, and in one 1.5 s of picture are missing", send: func(f *holeFeed) {
+			for i := range 6 {
+				f.burst(2*time.Second, func(p int) bool { return i == 3 })
+				f.burst(0, func(p int) bool { return i == 3 && p < 12 })
+			}
+		}},
+		{name: "bursts of 2 s, and from one on a picture every 3 s", send: func(f *holeFeed) {
+			n := 0
+			for i := range 12 {
+				still := func(int) bool { n++; return i >= 3 && n%75 != 0 }
+				f.burst(2*time.Second, still)
+				f.burst(0, still)
+			}
+		}},
+		{name: "a new connection falls silent at its second picture", send: func(f *holeFeed) {
+			f.run(100, 0)
+			f.c.s.reconnect(false)
+			f.as.s.reconnect(false)
+			f.frame = 0
+			f.run(3, 40*time.Millisecond)
+			f.dts += 7 * second
+			f.run(100, 7*time.Second)
+		}},
+		{name: "a picture channel becomes a radio on another PID", send: func(f *holeFeed) {
+			f.run(100, 0)
+			f.pmt = sound2
+			b := f.tables()
+			for i := range int64(50) {
+				b = append(b, f.other(soundTwo, f.dts+7*second+i*1920)...)
+			}
+			f.feed(b, 3*time.Second)
+		}, now: waitsForNothing},
+		{name: "a picture channel becomes a radio on the picture's PID", send: func(f *holeFeed) {
+			f.run(100, 0)
+			var b []byte
+			for i := range int64(50) {
+				if i == 5 {
+					f.pmt = []byte{0x0f, 0xe1, 0, 0xf0, 0}
+					b = append(b, f.tables()...)
+				}
+				b = append(b, f.other(0x100, f.dts+7*second+i*1920)...)
+			}
+			f.feed(b, 3*time.Second)
+		}, now: waitsForNothing},
+		{name: "a picture channel sends sound it doesn't name", send: func(f *holeFeed) {
+			f.run(100, 0)
+			f.feed(f.other(0x105, f.dts+7*second), 3*time.Second)
+		}, now: waitsForNothing},
 
 		{name: "7 s that are sent afterwards", send: func(f *holeFeed) { f.run(100, 0); f.run(100, 7*time.Second) }},
 		{name: "bursts of 6 s", send: func(f *holeFeed) {
@@ -186,16 +272,18 @@ func TestOnlyASilenceClosesAHole(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := &holeFeed{tsGen: &tsGen{cc: map[int]byte{}, dts: max(tc.start, second), gop: 25}, c: newClockedFeed(), pmt: tc.pmt}
+			f := &holeFeed{tsGen: &tsGen{cc: map[int]byte{}, dts: max(tc.start, second), gop: 25}, c: newClockedFeed(), as: newClockedFeed(), pmt: tc.pmt}
 			tc.send(f)
-			before := len(f.sent)
+			if tc.now != nil {
+				tc.now(t, f)
+			}
 			f.feed(f.picture(), time.Second) // so nothing is held back any more
 			out := f.c.out
-			if len(out) < before*9/10 {
-				t.Fatalf("%d of %d packets came through", len(out)/tsPacket, len(f.sent)/tsPacket)
+			if len(out) != len(f.as.out) {
+				t.Fatalf("%d packets came through, %d without the cure", len(out)/tsPacket, len(f.as.out)/tsPacket)
 			}
 			if tc.cut == 0 {
-				if !bytes.Contains(f.sent, out) {
+				if !bytes.Equal(out, f.as.out) {
 					t.Error("something was changed")
 				}
 				return
