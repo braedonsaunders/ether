@@ -42,6 +42,8 @@ func TestDVRRecordingClockKeepsSeeksAcrossBreaks(t *testing.T) {
 		breaks    []int
 		restart   int
 		converted bool
+		audioOnly []int
+		newPIDs   bool
 	}{
 		{name: "clock back", clocks: []float64{100, 5, 7}, breaks: []int{1}},
 		{name: "clock far ahead", clocks: []float64{5, 200}, breaks: []int{1}},
@@ -49,6 +51,10 @@ func TestDVRRecordingClockKeepsSeeksAcrossBreaks(t *testing.T) {
 		{name: "restart after a break", clocks: []float64{100, 5, 45}, breaks: []int{1}, restart: 2},
 		{name: "33-bit wrap", clocks: []float64{float64(1<<33)/90000 - 2.5, 5}, breaks: []int{1}},
 		{name: "converted clock back", clocks: []float64{8, 0}, breaks: []int{1}, converted: true},
+		{name: "sound before pictures after break", clocks: []float64{100, 5, 7}, breaks: []int{1}, audioOnly: []int{1}},
+		{name: "sound before pictures after restart", clocks: []float64{100, 5, 7}, breaks: []int{1}, audioOnly: []int{1}, restart: 2},
+		{name: "radio clock back", clocks: []float64{100, 5}, breaks: []int{1}, audioOnly: []int{0, 1}},
+		{name: "backup changes PIDs", clocks: []float64{100, 5}, breaks: []int{1}, newPIDs: true},
 		{name: "continuous", clocks: []float64{20, 22}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -57,13 +63,33 @@ func TestDVRRecordingClockKeepsSeeksAcrossBreaks(t *testing.T) {
 			var pieces [][]byte
 			for i, offset := range row.clocks {
 				path := filepath.Join(dir, fmt.Sprintf("piece-%d.ts", i))
-				runDVRClockTool(t, ffmpeg, "-f", "lavfi", "-i", "color=c="+colors[i]+":s=64x64:r=12",
+				args := []string{"-f", "lavfi", "-i", "color=c=" + colors[i] + ":s=64x64:r=12",
 					"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "2", "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast",
 					"-g", "12", "-bf", "2", "-c:a", "aac", "-muxpreload", "0", "-muxdelay", "0", "-mpegts_copyts", "1",
-					"-output_ts_offset", strconv.FormatFloat(offset, 'f', 6, 64), "-f", "mpegts", path)
+					"-output_ts_offset", strconv.FormatFloat(offset, 'f', 6, 64), "-f", "mpegts"}
+				radio := len(row.audioOnly) == len(row.clocks)
+				if radio {
+					args = append(args, "-vn")
+				}
+				if row.newPIDs && i > 0 {
+					args = append(args, "-mpegts_start_pid", "512", "-mpegts_pmt_start_pid", "4352")
+				}
+				runDVRClockTool(t, ffmpeg, append(args, path)...)
 				piece, err := os.ReadFile(path)
 				if err != nil {
 					t.Fatal(err)
+				}
+				if !radio && slices.Contains(row.audioOnly, i) {
+					// Leave the program map and audio packets from a video
+					// stream whose first piece had no readable video PES.
+					var damaged []byte
+					for off := 0; off+tsPacket <= len(piece); off += tsPacket {
+						p := piece[off : off+tsPacket]
+						if uint16(p[1]&0x1f)<<8|uint16(p[2]) != 0x100 {
+							damaged = append(damaged, p...)
+						}
+					}
+					piece = damaged
 				}
 				pieces = append(pieces, piece)
 			}
@@ -94,10 +120,37 @@ func TestDVRRecordingClockKeepsSeeksAcrossBreaks(t *testing.T) {
 			}
 			for i := range pieces {
 				at := strconv.FormatFloat(float64(i)*2+.5, 'f', 1, 64)
+				if row.newPIDs || len(row.audioOnly) > 0 {
+					sound := runDVRClockTool(t, ffmpeg, "-ss", at, "-i", rec.Path, "-map", "0:a:0", "-t", "0.05", "-f", "s16le", "pipe:1")
+					if len(bytes.Trim(sound, "\x00")) == 0 {
+						t.Errorf("seek to %s s got no sound", at)
+					}
+				}
+				if slices.Contains(row.audioOnly, i) {
+					continue
+				}
 				frame := runDVRClockTool(t, ffmpeg, "-ss", at, "-i", rec.Path, "-map", "0:v:0", "-frames:v", "1",
 					"-vf", "scale=1:1", "-threads", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1")
 				if len(frame) != 3 || frame[i] < 90 || frame[i] <= frame[(i+1)%3] || frame[i] <= frame[(i+2)%3] {
 					t.Errorf("seek to %s s got RGB %v, want %s picture", at, frame, colors[i])
+				}
+			}
+			if row.newPIDs {
+				out := runDVRClockTool(t, ffprobe, "-show_entries", "stream=codec_type", "-of", "json", rec.Path)
+				var info struct {
+					Streams []struct {
+						Kind string `json:"codec_type"`
+					}
+				}
+				if err := json.Unmarshal(out, &info); err != nil {
+					t.Fatal(err)
+				}
+				counts := map[string]int{}
+				for _, stream := range info.Streams {
+					counts[stream.Kind]++
+				}
+				if counts["video"] != 1 || counts["audio"] != 1 {
+					t.Errorf("streams after changing source PIDs: %v, want one picture and one sound stream", counts)
 				}
 			}
 			if row.name == "clock back" {
@@ -161,7 +214,10 @@ func recordDVRClockFixture(t *testing.T, dir string, pieces [][]byte, breaks []i
 	now, advance := dvrTestClock()
 	start := now()
 	owner := &core.User{ID: 1, IsOwner: true}
-	options := Options{DB: db, Now: now, DVR: func() DVRSettings { return DVRSettings{Dir: dir} },
+	// The fixture starts each recorder itself, including after restarting
+	// the service. Keep the background planner from claiming the same job.
+	options := Options{DB: db, Now: now, WorkAllowed: func() bool { return false },
+		DVR: func() DVRSettings { return DVRSettings{Dir: dir} },
 		InputUser: func(context.Context) (*core.User, error) { return owner, nil }}
 	s := testService(t, options)
 	channel := Channel{ID: "clock", Name: "Clock", Number: "1", Kind: "iptv", Enabled: true, Transcode: converted, StreamURL: "http://example.invalid/clock"}

@@ -55,13 +55,32 @@ type CaptureProgress struct {
 // CaptureTSClock belongs to the bytes at the last saved checkpoint. Clock
 // values are 90 kHz ticks in the MPEG-TS timestamp domain.
 type CaptureTSClock struct {
-	PictureEnd int64           `json:"pictureEnd"`
-	LastDTS    int64           `json:"lastDts"`
-	LastPCR    int64           `json:"lastPcr"`
-	HasPCR     bool            `json:"hasPcr,omitempty"`
-	Delta      int64           `json:"delta,omitempty"`
-	Rewrite    bool            `json:"rewrite,omitempty"`
-	Counters   map[uint16]byte `json:"counters,omitempty"`
+	EndPTS       int64             `json:"pictureEnd"`
+	LastDTS      int64             `json:"lastDts"`
+	LastPCR      int64             `json:"lastPcr"`
+	HasPCR       bool              `json:"hasPcr,omitempty"`
+	Delta        int64             `json:"delta,omitempty"`
+	Rewrite      bool              `json:"rewrite,omitempty"`
+	Video        bool              `json:"video,omitempty"`
+	PendingShift bool              `json:"pendingShift,omitempty"`
+	Counters     map[uint16]byte   `json:"counters,omitempty"`
+	Program      *CaptureTSProgram `json:"program,omitempty"`
+	Source       *CaptureTSProgram `json:"sourceProgram,omitempty"`
+}
+
+// CaptureTSProgram records the track identities used in a single-program
+// transport stream. Track order is the order in the program map.
+type CaptureTSProgram struct {
+	Transport uint16           `json:"transport"`
+	ID        uint16           `json:"id"`
+	PMT       uint16           `json:"pmt"`
+	PCR       uint16           `json:"pcr"`
+	Tracks    []CaptureTSTrack `json:"tracks"`
+}
+
+type CaptureTSTrack struct {
+	PID   uint16 `json:"pid"`
+	Codec string `json:"codec"`
 }
 
 // SaveRecording inserts or replaces a recording.

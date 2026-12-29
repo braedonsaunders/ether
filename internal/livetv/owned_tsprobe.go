@@ -141,7 +141,7 @@ type tsStream struct {
 // pictures). ok is false without enough video timestamps.
 func tsVideoSpan(b []byte) (time.Duration, bool) {
 	var pts []uint64
-	visitTSVideoTimes(b, func(pts90, _ int64) { pts = append(pts, uint64(pts90)) })
+	visitTSMediaTimes(b, "video", func(pts90, _ int64) { pts = append(pts, uint64(pts90)) })
 	if len(pts) < 2 {
 		return 0, false
 	}
@@ -159,12 +159,13 @@ func tsVideoSpan(b []byte) (time.Duration, bool) {
 	return time.Duration(span) * time.Second / 90000, true
 }
 
-// visitTSVideoTimes reports presentation and decode timestamps in packet order.
-func visitTSVideoTimes(b []byte, visit func(pts, dts int64)) {
+// visitTSMediaTimes reports presentation and decode timestamps in packet order
+// for the first PID of the requested kind.
+func visitTSMediaTimes(b []byte, kind string, visit func(pts, dts int64)) {
 	if !isTS(b) {
 		return
 	}
-	pmtPID, videoPID := -1, -1
+	pmtPID, mediaPID := -1, -1
 	for off := 0; off+tsPacket <= len(b); off += tsPacket {
 		p := b[off : off+tsPacket]
 		if p[0] != 0x47 || p[1]&0x40 == 0 {
@@ -178,13 +179,13 @@ func visitTSVideoTimes(b []byte, visit func(pts, dts int64)) {
 		switch {
 		case pid == 0 && pmtPID < 0:
 			pmtPID = ownedParsePAT(payload)
-		case pid == pmtPID && videoPID < 0:
+		case pid == pmtPID && mediaPID < 0:
 			for spid, st := range ownedParsePMT(payload) {
-				if st.kind == "video" {
-					videoPID = int(spid)
+				if st.kind == kind && (mediaPID < 0 || int(spid) < mediaPID) {
+					mediaPID = int(spid)
 				}
 			}
-		case pid == videoPID && len(payload) >= 14 && payload[0] == 0 && payload[1] == 0 && payload[2] == 1 && payload[7]&0x80 != 0:
+		case pid == mediaPID && len(payload) >= 14 && payload[0] == 0 && payload[1] == 0 && payload[2] == 1 && payload[7]&0x80 != 0:
 			pts := readPESTime(payload[9:14])
 			dts := pts
 			if payload[7]>>6 == 3 && len(payload) >= 19 {
@@ -343,7 +344,7 @@ func ownedParsePAT(payload []byte) int {
 }
 
 // ownedPSISection returns a complete PSI section of the given table that starts in
-// this packet, without its CRC, or nil.
+// this packet, including its CRC, or nil.
 func ownedPSISection(payload []byte, table byte) []byte {
 	if len(payload) < 1 {
 		return nil
@@ -762,6 +763,11 @@ func ac3Params(es []byte) (int, int) {
 // continuity counters from cc when supplied. It returns a new slice.
 func shiftTS(src []byte, delta int64, cc map[uint16]byte) []byte {
 	b := append([]byte(nil), src...)
+	shiftTSPackets(b, delta, cc)
+	return b
+}
+
+func shiftTSPackets(b []byte, delta int64, cc map[uint16]byte) {
 	for off := 0; off+tsPacket <= len(b); off += tsPacket {
 		p := b[off : off+tsPacket]
 		if p[0] != 0x47 {
@@ -808,7 +814,6 @@ func shiftTS(src []byte, delta int64, cc map[uint16]byte) []byte {
 			shiftPESTime(pes[14:19], delta)
 		}
 	}
-	return b
 }
 
 const tsClockWrap = 1 << 33
