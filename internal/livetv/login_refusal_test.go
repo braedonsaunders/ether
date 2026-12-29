@@ -34,6 +34,10 @@ func (p *refusingPanel) set(refuse func(login, channel string) bool, panel map[s
 const activePanel = `{"user_info":{"auth":1,"status":"Active","active_cons":"0","max_connections":"1"}}`
 
 func newRefusingPanel(t *testing.T, ext string, logins int) (*refusingPanel, *Service, *events.Recorder) {
+	return refusingPanelWithClock(t, ext, logins, time.Now)
+}
+
+func refusingPanelWithClock(t *testing.T, ext string, logins int, now func() time.Time) (*refusingPanel, *Service, *events.Recorder) {
 	t.Helper()
 	p := &refusingPanel{}
 	p.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -73,7 +77,7 @@ func newRefusingPanel(t *testing.T, ext string, logins int) (*refusingPanel, *Se
 	}))
 	t.Cleanup(p.Close)
 	bus, rec := events.NewTestBus(t)
-	s := testService(t, Options{Transcoder: &fakeTranscoder{}, HTTPClient: p.Client(), Events: bus})
+	s := testService(t, Options{Transcoder: &fakeTranscoder{}, HTTPClient: p.Client(), Events: bus, Now: now})
 	one := &ProviderAccount{Status: "Active", MaxConnections: 1, CheckedAt: s.o.Now().Add(-time.Hour)}
 	src := Source{ID: "pool", Name: "Provider", LoginPool: true, Auth: &SourceAuth{Type: "xtream", Server: p.URL, Username: "first", Password: "secret"}, Account: one}
 	for i := range logins - 1 {
@@ -351,7 +355,9 @@ func TestRenewedAccountIsAskedWhileTheOtherIsInUse(t *testing.T) {
 func TestPlayingStreamTakesTheEndedMarkAway(t *testing.T) {
 	for _, pool := range []bool{false, true} {
 		t.Run(fmt.Sprint("pool ", pool), func(t *testing.T) {
-			p, s, _ := newRefusingPanel(t, ".ts", 1)
+			// Two successive panel answers can share a clock tick.
+			tick := time.Now().UTC()
+			p, s, _ := refusingPanelWithClock(t, ".ts", 1, func() time.Time { return tick })
 			src := storedPool(t, s)
 			src.LoginPool = pool
 			storePool(t, s, src)

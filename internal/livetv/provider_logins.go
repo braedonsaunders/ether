@@ -482,7 +482,18 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 	}
 	l, ended, err := s.claimLogin(ctx, src, source, raw, headers, key)
 	if len(ended) > 0 && err != nil && s.loginRenewed(ctx, source, ended) {
-		l, _, err = s.claimLogin(ctx, src, source, raw, headers, key)
+		// A renewal can share a clock tick with the refusal. On a tie
+		// newestLocked keeps the source snapshot, so read the one the
+		// panel answer just updated before retrying the claim.
+		fresh, readErr := s.sourceEntry(ctx, source)
+		if readErr != nil {
+			return nil, readErr
+		}
+		if fresh.pool == nil {
+			return nil, err
+		}
+		p.know(source, fresh)
+		l, _, err = s.claimLogin(ctx, fresh.pool, source, raw, headers, key)
 	}
 	return l, err
 }
