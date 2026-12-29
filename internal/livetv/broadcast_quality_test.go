@@ -477,8 +477,8 @@ func TestBusyPictureIsLoweredAndBacksOff(t *testing.T) {
 }
 
 // Repeating goes on and off several times a second while an encoder is too slow. A
-// provider's channel gets a lighter picture then as well, once, and keeps it for as long
-// as it runs. A short dip changes nothing.
+// provider channel gets a lighter picture too, then tries full quality once
+// after five healthy minutes. A short dip changes nothing.
 func TestAnEncoderThatRepeatsOftenGetsLessWork(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -545,9 +545,13 @@ func TestAnEncoderThatRepeatsOftenGetsLessWork(t *testing.T) {
 				if half := work.FPSNum/work.FPSDen == 25; half != (tc.lighter != "") {
 					t.Fatalf("reserved for %d/%d pictures a second", work.FPSNum, work.FPSDen)
 				}
-				time.Sleep(20 * time.Minute)
+				time.Sleep(4 * time.Minute)
 				if tc.live && tc.lighter != "" && h.running() != tc.lighter {
-					t.Fatalf("went back to %s", h.running())
+					t.Fatalf("returned too early to %s", h.running())
+				}
+				time.Sleep(16 * time.Minute)
+				if tc.live && h.running() != full {
+					t.Fatalf("after recovery running %s, want %s", h.running(), full)
 				}
 				if tc.live && tc.lighter != "" {
 					again := newStepChannel(t, 1) // the same channel, started again
