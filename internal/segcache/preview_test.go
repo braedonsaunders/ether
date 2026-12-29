@@ -64,14 +64,14 @@ func putPicture(t *testing.T, c *Cache, id string, seg int, tag byte) {
 
 func TestPreviewLimits(t *testing.T) {
 	c := previewCacheT(t, false, 1000)
-	pin(t, c, "a", livePlaybackPin, "b", livePlaybackPin)
+	watch(t, c, "a", "b")
 	p := previews(c)
 	tag := [8]byte{1}
-	if !p.PreviewRoom("a", tag, 20) || p.PreviewRoom("a", tag, 21) || p.PreviewRoom("a", tag, 0) || p.PreviewRoom("", tag, 1) {
+	if p.PreviewRoom("a", tag, 20) != nil || p.PreviewRoom("a", tag, 21) != core.ErrPreviewFull || p.PreviewRoom("a", tag, 0) != core.ErrPreviewFull || p.PreviewRoom("", tag, 1) != core.ErrPreviewFull {
 		t.Fatal("wrong share")
 	}
 	putPicture(t, c, "a", 0, 1)
-	if !p.PreviewRoom("b", tag, 10) || p.PreviewRoom("b", tag, 11) {
+	if p.PreviewRoom("b", tag, 10) != nil || p.PreviewRoom("b", tag, 11) != core.ErrPreviewBusy {
 		t.Fatal("head or another release not counted")
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -85,12 +85,12 @@ func TestPreviewLimits(t *testing.T) {
 	}
 	c.SetBudget(32 << 30)
 	const film = 400 << 20
-	if !p.PreviewRoom("a", tag, film-10) || p.PreviewRoom("a", tag, film-9) || !p.PreviewRoom("a", [8]byte{2}, film) || p.PreviewRoom("a", [8]byte{2}, film+1) {
+	if p.PreviewRoom("a", tag, film-10) != nil || p.PreviewRoom("a", tag, film-9) != core.ErrPreviewFull || p.PreviewRoom("a", [8]byte{2}, film) != nil || p.PreviewRoom("a", [8]byte{2}, film+1) != core.ErrPreviewFull {
 		t.Fatal("film limit must follow both release and tag")
 	}
 	other := previewCacheT(t, false, 1000)
-	pin(t, other, "a", livePlaybackPin)
-	if !previews(other).PreviewRoom("a", tag, 20) {
+	watch(t, other, "a")
+	if previews(other).PreviewRoom("a", tag, 20) != nil {
 		t.Fatal("another cache lost room")
 	}
 }
@@ -134,10 +134,10 @@ func TestPreviewPlaybackReadPromotesPiece(t *testing.T) {
 	if [8]byte(data) != tag {
 		t.Fatal("wrong file tag")
 	}
-	if p.PromotePreview("a", 1, [8]byte{2}) || p.PreviewRoom("a", tag, 1) {
+	if p.PromotePreview("a", 1, [8]byte{2}) || p.PreviewRoom("a", tag, 1) == nil {
 		t.Fatal("read or wrong tag promoted a piece")
 	}
-	if !p.PromotePreview("a", 1, tag) || p.PromotePreview("a", 1, tag) || !p.PreviewRoom("a", tag, 10) || p.PreviewRoom("a", tag, 11) {
+	if !p.PromotePreview("a", 1, tag) || p.PromotePreview("a", 1, tag) || p.PreviewRoom("a", tag, 10) != nil || p.PreviewRoom("a", tag, 11) == nil {
 		t.Fatal("promotion did not give back exactly ten bytes once")
 	}
 	c.mu.Lock()
@@ -151,7 +151,7 @@ func TestPreviewPlaybackReadPromotesPiece(t *testing.T) {
 		t.Fatal("promotion did not update recency")
 	}
 	mustPut(t, c, "a", 2, []byte{3})
-	if p.PromotePreview("a", 2, tag) || !p.PreviewRoom("a", tag, 20) || c.ReleaseBytes("a") != 12 {
+	if p.PromotePreview("a", 2, tag) || p.PreviewRoom("a", tag, 20) != nil || c.ReleaseBytes("a") != 12 {
 		t.Fatal("ordinary replacement miscounted")
 	}
 }
@@ -173,7 +173,7 @@ func TestPreviewRestart(t *testing.T) {
 	}
 	pin(t, next, "a", livePlaybackPin)
 	p := previews(next)
-	if next.ReleaseBytes("a") != 20 || !p.PreviewRoom("a", [8]byte{}, 20) || p.PromotePreview("a", 1, [8]byte{1}) || p.PromotePreview("a", 2, [8]byte{1}) {
+	if next.ReleaseBytes("a") != 20 || p.PreviewRoom("a", [8]byte{}, 20) != nil || p.PromotePreview("a", 1, [8]byte{1}) || p.PromotePreview("a", 2, [8]byte{1}) {
 		t.Fatal("marks survived or bytes counted twice")
 	}
 	checkInvariants(t, next)
@@ -231,7 +231,7 @@ func TestPreviewPins(t *testing.T) {
 			}
 			c.SetBudget(400)
 			space, err := c.SegmentDiskSpace(false)
-			if err != nil || space.Protected != 10 || !c.Has("a", 0) || previews(c).PreviewRoom("a", [8]byte{}, 1) {
+			if err != nil || space.Protected != 10 || !c.Has("a", 0) || previews(c).PreviewRoom("a", [8]byte{}, 1) == nil {
 				t.Fatal("retention pin ignored")
 			}
 			err = c.Unpin("a", reason)
@@ -344,7 +344,7 @@ func TestPreviewUnavailable(t *testing.T) {
 
 func checkPreviewUnavailable(t *testing.T, c *Cache, want error) {
 	t.Helper()
-	if err := putPreview(c, "a", 0, 10); !errors.Is(err, want) || previews(c).PreviewRoom("a", [8]byte{1}, 10) {
+	if err := putPreview(c, "a", 0, 10); !errors.Is(err, want) || !errors.Is(previews(c).PreviewRoom("a", [8]byte{1}, 10), want) {
 		t.Fatalf("got %v, want %v", err, want)
 	}
 }
@@ -415,7 +415,7 @@ func TestPreviewPlayingFilmSurvivesWrites(t *testing.T) {
 			for i := range 200 {
 				mustPut(t, c, "film", i+2, make([]byte, 4))
 				synctest.Wait()
-				if c.previewUsed.Load() != 20 || !c.Has("film", 0) || !c.Has("film", 1) || previews(c).PreviewRoom("film", [8]byte{1}, 1) {
+				if c.previewUsed.Load() != 20 || !c.Has("film", 0) || !c.Has("film", 1) || previews(c).PreviewRoom("film", [8]byte{1}, 1) == nil {
 					t.Fatalf("after %d writes: %d marked bytes, want 20", i+1, c.previewUsed.Load())
 				}
 			}
@@ -603,7 +603,7 @@ func TestPreviewOwnerKeepsIdleFilm(t *testing.T) {
 	watch(t, c, "film")
 	pin(t, c, "idle", "owner")
 	p := previews(c)
-	if p.PreviewRoom("film", [8]byte{}, 10) || !errors.Is(p.PutPreviewParts(t.Context(), "film", 0, [8]byte{}, nil, make([]byte, 10)), core.ErrPreviewBusy) {
+	if p.PreviewRoom("film", [8]byte{}, 10) == nil || !errors.Is(p.PutPreviewParts(t.Context(), "film", 0, [8]byte{}, nil, make([]byte, 10)), core.ErrPreviewBusy) {
 		t.Fatal("counted the owner's picture as replaceable")
 	}
 	c.SetBudget(400)
@@ -623,10 +623,10 @@ func TestPreviewOutstandingBytes(t *testing.T) {
 		c.publishRoomLocked()
 		c.mu.Unlock()
 		p := previews(c)
-		if room := c.AdmissibleRoom(); room != 9 || !p.PreviewRoom("film", [8]byte{}, 9) || p.PreviewRoom("film", [8]byte{}, 10) || !errors.Is(putPreview(c, "film", 0, 10), core.ErrPreviewBusy) {
+		if room := c.AdmissibleRoom(); room != 9 || p.PreviewRoom("film", [8]byte{}, 9) != nil || p.PreviewRoom("film", [8]byte{}, 10) == nil || !errors.Is(putPreview(c, "film", 0, 10), core.ErrPreviewBusy) {
 			t.Fatalf("expected nine bytes, and there are %d", room)
 		}
-		if err := putPreview(c, "film", 0, 9); err != nil || c.AdmissibleRoom() != 9 || p.PreviewRoom("film", [8]byte{}, 1) {
+		if err := putPreview(c, "film", 0, 9); err != nil || c.AdmissibleRoom() != 9 || p.PreviewRoom("film", [8]byte{}, 1) == nil {
 			t.Fatal(err)
 		}
 	})

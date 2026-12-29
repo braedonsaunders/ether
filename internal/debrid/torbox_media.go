@@ -570,7 +570,8 @@ func (e *Engine) doMediaRequest(hc *http.Client, req *http.Request) (*http.Respo
 		return nil, err
 	}
 	client := *hc
-	if route.key == config.DebridTorBox {
+	mode, _ := req.Context().Value(fetchModeKey{}).(fetchMode)
+	if route.key == config.DebridTorBox && mode != fetchPreview { // a preview does not queue with the plays
 		atConnection := e.ownedPrimary && (hc == e.hc || hc == e.hcReplay || req.Context().Value(speedDialKey{}) != nil) ||
 			e.ownedHedge && (hc == e.hedge || hc == e.hedgeReplay)
 		client = *e.torBoxMedia.client(hc, e.now, atConnection, e.noteMediaRequest)

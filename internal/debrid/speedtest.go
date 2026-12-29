@@ -196,6 +196,7 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool, expect
 	})
 	fileSize := p.streamSize()
 	from, to, size := p.wireRange(fileSize/8, fileSize-1)
+	e.previewGivesWay()
 	resp, _, err := e.send(test, client, p.URL, from, to, nil)
 	var bytes int64
 	var readers int

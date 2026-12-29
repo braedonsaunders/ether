@@ -432,6 +432,17 @@ func (k *kindMediaSource) ReadHeldAtContext(ctx context.Context, p []byte, off i
 	}
 	return 0, core.ErrNotAvailable
 }
+func (k *kindMediaSource) FillPreview(ctx context.Context, off, length int64) (core.PreviewCost, error) {
+	if pf, ok := k.inner.(core.PreviewFiller); ok {
+		return pf.FillPreview(ctx, off, length)
+	}
+	return core.PreviewCost{}, core.ErrNotAvailable
+}
+func (k *kindMediaSource) DeliveredToPlay(off, length int64) {
+	if pf, ok := k.inner.(core.PreviewFiller); ok {
+		pf.DeliveredToPlay(off, length)
+	}
+}
 func (k *kindMediaSource) BufferedAhead() int64 {
 	if bs, ok := k.inner.(core.BufferedSource); ok {
 		return bs.BufferedAhead()

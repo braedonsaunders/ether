@@ -160,6 +160,35 @@ type HeldReaderAt interface {
 	HeldParts() int
 }
 
+// PreviewFiller brings parts of a title that no play has loaded into the previews'
+// share of the disk cache (SegmentPreviewCache), and gives them back to ordinary
+// use once a play had them. Plays go first: the next request of one ends a fill,
+// and what has arrived complete by then stays.
+type PreviewFiller interface {
+	// FillPreview stores what is missing of the length bytes from off on, in whole
+	// pieces as the source cuts the title. What is here, or on its way to a play,
+	// is left out. One call asks for the first missing pieces in a row and may
+	// follow redirects. Check HeldFrom afterwards. If a play is loading all
+	// that is missing, the cost is zero and the error nil while HeldFrom is
+	// still short. A request being written when the fill is cancelled still counts.
+	// The errors a caller tells apart:
+	//   - ErrNotAvailable: the source can't be asked now, or has nothing for this.
+	//   - ErrPreviewBusy, ErrPreviewFull: of the cache, see there.
+	//   - context.Canceled: a play went first, or the title's source was closed.
+	//   - ErrDebridThrottled: too many requests, until SourceRetryAt if that is known.
+	FillPreview(ctx context.Context, off, length int64) (PreviewCost, error)
+	// DeliveredToPlay tells of bytes that went out to a play. It is called on the
+	// way to the viewer and asks the source's service nothing.
+	DeliveredToPlay(off, length int64)
+}
+
+// PreviewCost is what FillPreview used of the title's source.
+type PreviewCost struct {
+	Requests int   // each request, including each redirect followed
+	Asked    int64 // whole pieces requested, counted again at each hop
+	Received int64
+}
+
 // HeldSegments is what a source needs of the disk cache to say what is here.
 // All three keep to an index in this server's memory, and none counts as use.
 type HeldSegments interface {
@@ -327,7 +356,8 @@ var (
 // Room counts head and payload together and reserves nothing. Only after
 // delivering bytes for the matching file should playback promote a piece.
 type SegmentPreviewCache interface {
-	PreviewRoom(releaseID string, tag [8]byte, bytes int64) bool
+	// PreviewRoom returns nil, ErrPreviewBusy or ErrPreviewFull.
+	PreviewRoom(releaseID string, tag [8]byte, bytes int64) error
 	PutPreviewParts(ctx context.Context, releaseID string, segment int, tag [8]byte, head, payload []byte) error
 	PromotePreview(releaseID string, segment int, tag [8]byte) bool
 }
