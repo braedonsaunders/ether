@@ -125,6 +125,8 @@ type Visibility struct {
 	// PrepareTitleChecks batches surface-specific reads without changing
 	// how TitleScope is applied to a child or its parent.
 	PrepareTitleChecks func(context.Context, *core.User, []core.Title) context.Context
+	// PluginParents resolves roots from active plugin libraries granted to the viewer.
+	PluginParents func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]core.Title, error)
 	// LocalMovies provides an alternate admission backed by current file membership.
 	LocalMovies     func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]core.Title, error)
 	GetTitle        func(context.Context, core.RatingKey) (*core.Title, error)
@@ -244,6 +246,18 @@ func (v Visibility) titleVisible(ctx context.Context, viewer *core.User, title *
 func (v Visibility) parentAllowed(ctx context.Context, viewer *core.User, title *core.Title) (bool, error) {
 	if title.ShowKey == 0 {
 		return true, nil
+	}
+	if title.ShowKey.IsPluginKey() && v.PluginParents != nil {
+		batch, ok := ctx.Value(pluginParentsKey{}).(pluginParents)
+		if !ok || batch.viewer != viewer || !batch.requested[title.ShowKey] {
+			parents, err := v.PluginParents(ctx, viewer, []core.RatingKey{title.ShowKey})
+			if err != nil {
+				return false, err
+			}
+			batch.titles = parents
+		}
+		parent, found := batch.titles[title.ShowKey]
+		return found && TitleAllowedContext(ctx, v.Policy, viewer, &parent), nil
 	}
 	if v.GetTitle == nil {
 		return false, nil

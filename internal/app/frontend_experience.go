@@ -277,6 +277,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	libraryDeps := a.experienceLibraryDeps(protocol)
 	libraryDeps.Visibility = vis
 	vis = experience.BindLibraryTitleScope(vis, libraryDeps)
+	vis.PluginParents = a.pluginParentsFor(protocol)
 	rowVis := vis
 	rowVis.LocalMovies = func(ctx context.Context, u *core.User, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
 		return a.viewerLocalMovies(titleContext(ctx), u, keys)

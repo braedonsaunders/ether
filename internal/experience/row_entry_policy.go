@@ -63,7 +63,7 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 	var batches [][]core.Title
 	var scopedTitles []core.Title
 	var scopedDiscovery []*core.Title
-	var policyTitles, movieTitles []core.Title
+	var policyTitles, movieTitles, pluginChildren []core.Title
 	evidence, prepareEvidence := p.Visibility.Policy.(frontend.VisibilityEvidencePreparer)
 	prepareEvidence = prepareEvidence && core.PublishedAvailability(ctx)
 	scoped := p.Visibility.PrepareTitleScope != nil && frontend.LibraryRestricted(u)
@@ -82,6 +82,9 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 			case frontend.RowEntryTitle:
 				if e.Title != nil && e.Title.Key.Kind() == core.KindMovie {
 					movieTitles = append(movieTitles, *e.Title)
+				}
+				if e.Title != nil && e.Title.ShowKey.IsPluginKey() {
+					pluginChildren = append(pluginChildren, *e.Title)
 				}
 				if prepareEvidence && e.Title != nil {
 					policyTitles = append(policyTitles, *e.Title)
@@ -130,6 +133,7 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 	// Every title check below starts with local-library admission. Read it
 	// for all the movies of the pass at once.
 	ctx = p.Visibility.PrepareLocalMovies(ctx, u, movieTitles)
+	ctx = p.Visibility.PreparePluginParents(ctx, u, pluginChildren)
 	if scoped {
 		ctx = p.Visibility.PrepareTitleScope(ctx, u, scopedTitles)
 	}
