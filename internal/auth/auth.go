@@ -1326,6 +1326,14 @@ func (s *Service) validateOnce(ctx context.Context, token, h string, ownerRead b
 				break
 			}
 		}
+		if inactive && recheck && err == nil && !ok {
+			// A definitive answer consumes the one legacy check. Leave
+			// owner-scoped rechecks and transport failures alone.
+			if _, e := s.db.ExecContext(ctx, `UPDATE auth_users SET plex_recheck=-1 WHERE `+plexRecheckWhere+`
+ AND COALESCE(plex_recheck,0)=0`, localID, acct.ID, owner, owner); e != nil {
+				return validation{}, e
+			}
+		}
 		if inactive {
 			s.rejectNotShared(h, acct.ID)
 			return validation{plexID: acct.ID, notShared: true}, core.ErrUnauthorized
@@ -1985,11 +1993,12 @@ RETURNING id, title`),
 }
 
 // Old versions could lock out a validated viewer on a single bad response.
-// Treat NULL as eligible for a fresh check only for those inactive rows.
+// NULL predates the column. Zero survives a downgrade and a legacy lockout.
+// Positive values allow recovery for that owner only. -1 blocks rechecks.
 // Test the same conditions before contacting Plex and when applying proof.
 const plexRecheckWhere = `id=? AND plex_id=? AND origin='validated'
  AND active=0 AND plex_shared=0 AND owner_enabled=1 AND is_owner=0
- AND (plex_recheck IS NULL OR plex_recheck=?)
+ AND (COALESCE(plex_recheck,0)=0 OR plex_recheck=?)
  AND EXISTS (SELECT 1 FROM auth_users WHERE is_owner=1 AND plex_id=?)`
 
 func init() {
@@ -2314,8 +2323,8 @@ RETURNING id, username, title, plex_shared, is_owner, is_home`),
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	var recheckOwner int64
-	if observed {
+	recheckOwner := int64(-1) // An authoritative local removal cannot be undone by validation.
+	if observed && ownerPlexID != 0 {
 		recheckOwner = ownerPlexID
 	}
 	for _, id := range gone {

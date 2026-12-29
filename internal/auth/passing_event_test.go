@@ -157,20 +157,21 @@ func TestLegacyPlexRecheckRequiresProofAndOwnerConsent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// Replay beta.1 after a downgrade. It leaves beta.2's marker alone.
+			if _, err := s.db.Exec("UPDATE auth_users SET active=0, plex_shared=0 WHERE id=? AND origin=? AND is_owner=0 AND active=1", u.ID, originValidated); err != nil {
+				t.Fatal(err)
+			}
 			if !tc.enabled {
 				if err := s.SetOwnerEnabled(ctx, u.ID, false); err != nil {
 					t.Fatal(err)
 				}
-			}
-			// An upgrade adds the nullable column without rewriting old viewers.
-			if _, err := s.db.Exec("UPDATE auth_users SET active=0,plex_shared=0,plex_recheck=NULL WHERE id=?", u.ID); err != nil {
-				t.Fatal(err)
 			}
 			v.access["home-user"] = tc.shared
 			restarted, err := New(ctx, s.db, Options{Validator: v})
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer restarted.Close()
 			got, err := restarted.Authenticate(ctx, "home-user")
 			if tc.enabled && tc.shared {
 				if err != nil || got.ID != u.ID {
@@ -182,6 +183,16 @@ func TestLegacyPlexRecheckRequiresProofAndOwnerConsent(t *testing.T) {
 				}
 			} else if err == nil {
 				t.Fatal("reactivated without current share and owner consent")
+			} else if tc.enabled {
+				before := v.hasCalls.Load()
+				again, err := New(ctx, s.db, Options{Validator: v})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer again.Close()
+				if _, err := again.Authenticate(ctx, "home-user"); err == nil || v.hasCalls.Load() != before {
+					t.Fatal("repeated a completed legacy check")
+				}
 			}
 		})
 	}
