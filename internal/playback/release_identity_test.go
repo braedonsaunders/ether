@@ -279,6 +279,8 @@ func TestOpenTimeAcceptsResolverSeasonLocalAnimeNumber(t *testing.T) {
 		Season: 2, Episode: 2, CanonicalSeason: 2, CanonicalEpisode: 2, AbsoluteEpisode: 14,
 		Anime: true, ShowYear: 2022, EpisodeTitle: title.Title,
 	}
+	seasonLocalTarget := *target
+	seasonLocalTarget.SeasonLocal = true
 	for _, tc := range []struct {
 		name   string
 		rel    core.Release
@@ -290,6 +292,8 @@ func TestOpenTimeAcceptsResolverSeasonLocalAnimeNumber(t *testing.T) {
 		{"conflicting id", core.Release{Name: "[Erai-raws] Tensei Shitara Ken Deshita II - 02 [720p]", Target: target, TitleIDs: core.IDs{TMDB: 999}}, false},
 		{"explicit season and episode", core.Release{Name: "[Erai-raws] Tensei Shitara Ken Deshita II S02E02 [720p HIDIVE WEB-DL AVC AAC][7BA12B85]", Target: target}, true},
 		{"correct absolute number", core.Release{Name: "[Erai-raws] Tensei Shitara Ken Deshita II - 14 [720p HIDIVE WEB-DL AVC AAC][7BA12B85]", Target: target}, true},
+		{"season-local bare number", core.Release{Name: "[Erai-raws] Tensei Shitara Ken Deshita - 02 [720p HIDIVE WEB-DL AVC AAC][7BA12B85]", Target: &seasonLocalTarget}, true},
+		{"season-local absolute number", core.Release{Name: "[Erai-raws] Tensei Shitara Ken Deshita II - 14 [720p HIDIVE WEB-DL AVC AAC][7BA12B85]", Target: &seasonLocalTarget}, false},
 	} {
 		if got := releaseMatchesTitle(tc.rel, title); got != tc.accept {
 			t.Errorf("%s: open-time match = %v, want %v", tc.name, got, tc.accept)
