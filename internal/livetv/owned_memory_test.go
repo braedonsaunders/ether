@@ -30,6 +30,11 @@ func TestOwnedTimelineReleasesShortCuts(t *testing.T) {
 			}
 			keep := tl.liveSegmentCountLocked()
 			resident := 0
+			for _, piece := range tl.history {
+				if piece.data != nil {
+					resident++
+				}
+			}
 			for j, piece := range tl.window {
 				if piece.data != nil {
 					resident++
@@ -39,7 +44,7 @@ func TestOwnedTimelineReleasesShortCuts(t *testing.T) {
 			}
 			peak = max(peak, resident-keep)
 		}
-		if peak > 0 {
+		if peak > ownedHistory {
 			t.Errorf("retained up to %d extra pieces beyond the live window", peak)
 		}
 	})
@@ -53,7 +58,8 @@ func TestOwnedTimelinePreviousPlaylist(t *testing.T) {
 	}{
 		{"one piece", 1, 1, 0},
 		{"third pending", 100, 1, 3},
-		{"oldest evicted", 11, 2, 0},
+		{"eviction after trim", 11, 2, 13},
+		{"another writer", 13, 2, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -95,11 +101,13 @@ func TestOwnedTimelinePreviousPlaylist(t *testing.T) {
 				close(gate)
 				released = true
 				synctest.Wait()
-				fetch := 3
-				if tc.budget == 11 {
-					fetch = 1
+				if tc.budget == 13 {
+					other := cache.Open()
+					defer other.Close()
+					other.Save(0, []byte{99})
+					synctest.Wait()
 				}
-				for _, entry := range list[:fetch] {
+				for _, entry := range list[:3] {
 					seg, _, err := tl.segment(t.Context(), entry.seq)
 					if err != nil || seg == nil || len(seg.data) != 1 || seg.data[0] != byte(entry.seq) {
 						t.Errorf("previous playlist piece %d unavailable: %v", entry.seq, err)

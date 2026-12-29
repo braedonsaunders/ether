@@ -1000,6 +1000,14 @@ func (t *ownedTimeline) trimWindowLocked() {
 		if aged.data == nil {
 			break
 		}
+		// Even a ready file can be evicted before a player fetches the
+		// previous playlist. Share one grace allowance with unlisted history.
+		if !aged.disk.Ready() {
+			t.dvr.DiscardThrough(aged.seq)
+		}
+		if i >= len(t.window)-keep-ownedHistory {
+			continue
+		}
 		if span := t.dashSpanLocked(aged); span != nil {
 			for _, tr := range span.tracks {
 				if start, dur, ok := aged.trackTime(tr); ok {
@@ -1007,13 +1015,7 @@ func (t *ownedTimeline) trimWindowLocked() {
 				}
 			}
 		}
-		if aged.disk.Ready() && aged.seq >= t.dvr.Floor() {
-			aged.data = nil
-		} else {
-			// Keep the only copy for readers of the previous playlist.
-			// The floor moves it into bounded history below.
-			t.dvr.DiscardThrough(aged.seq)
-		}
+		aged.data = nil
 	}
 	for len(t.window) > 1 {
 		first := t.window[0]
@@ -1023,6 +1025,13 @@ func (t *ownedTimeline) trimWindowLocked() {
 			break
 		}
 		t.unlistOldestLocked()
+	}
+	if t.dvr != nil {
+		// Some of the four recent pieces may still be listed for rewind.
+		listed := max(0, len(t.window)-keep)
+		for i := 0; i < len(t.history) && len(t.history)-i+listed > ownedHistory; i++ {
+			t.history[i].data = nil
+		}
 	}
 }
 
