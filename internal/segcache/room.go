@@ -1,7 +1,7 @@
 package segcache
 
 // AdmissibleRoom estimates how many bytes fit below budget eviction and
-// within the measured free-space cap. It deducts resident segments, writes
+// within the measured free-space cap. It deducts played segments, writes
 // still reserved, the dropped bytes still waiting to be unlinked and, with a
 // file pool attached, the whole-file bytes its last admission saw. It is
 // conservative: eviction candidates earn no credit, and a file removed since
@@ -47,6 +47,10 @@ func (c *Cache) publishRoomLocked() {
 }
 
 func (c *Cache) roomLocked(limit int64) int64 {
+	return c.roomForLocked(limit, c.used-c.previewUsed.Load())
+}
+
+func (c *Cache) roomForLocked(limit, resident int64) int64 {
 	if c.closed || c.passThrough || c.shared != nil || c.policy.Mode == "off" || !c.indexed.Load() ||
 		(c.files != nil && !c.filesKnown) || c.admissionFailed || c.floorFailed || c.floorEnabled && !c.floorOKSnap && !c.measuredFloor.valid {
 		return 0 // includes a floor with no measurement yet
@@ -60,7 +64,7 @@ func (c *Cache) roomLocked(limit int64) int64 {
 	} else {
 		limit = highWatermark(limit) - 1
 	}
-	used := c.used + c.segmentReserved + c.roomUnlinkBytes
+	used := resident + c.segmentReserved + c.roomUnlinkBytes
 	if c.files != nil {
 		// Conservative against the segment volume floor when whole files
 		// live on a separate disk. Both still count against the budget.

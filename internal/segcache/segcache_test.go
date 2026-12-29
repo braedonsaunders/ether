@@ -71,12 +71,15 @@ func checkInvariants(t testing.TB, c *Cache) {
 	}
 	var used int64
 	n := 0
-	walk := func(l *lruList, parked bool) {
+	walk := func(l *lruList, parked bool, film *previewFilm) {
 		cnt := 0
 		var prev *entry
 		for e := l.head; e != nil; e = e.next {
 			if e.prev != prev {
 				t.Errorf("broken prev link at %q/%d", e.rel.id, e.seg)
+			}
+			if e.preview != (film != nil) || e.rel.previews[e.seg] != film {
+				t.Errorf("entry %q/%d in wrong preview list", e.rel.id, e.seg)
 			}
 			if e.parked != parked {
 				t.Errorf("entry %q/%d parked=%v in wrong list", e.rel.id, e.seg, e.parked)
@@ -96,8 +99,20 @@ func checkInvariants(t testing.TB, c *Cache) {
 		}
 		n += cnt
 	}
-	walk(&c.lru, false)
-	walk(&c.parked, true)
+	walk(&c.lru, false, nil)
+	walk(&c.parked, true, nil)
+	var marked int64
+	for key, f := range c.previews {
+		before := used
+		walk(&f.pieces, false, f)
+		if f.key != key || f.bytes <= 0 || f.bytes != used-before {
+			t.Errorf("preview film %v: charged %d, counted %d", key, f.bytes, used-before)
+		}
+		marked += f.bytes
+	}
+	if marked != c.previewUsed.Load() {
+		t.Errorf("preview bytes %d, counted %d", c.previewUsed.Load(), marked)
+	}
 	if used != c.used {
 		t.Errorf("used=%d, sum of entries=%d", c.used, used)
 	}
@@ -106,9 +121,20 @@ func checkInvariants(t testing.TB, c *Cache) {
 	}
 	idx := 0
 	for _, r := range c.rels {
-		var b int64
+		var b, previews int64
 		for _, e := range r.segs {
 			b += e.size
+			if e.preview {
+				previews += e.size
+			}
+		}
+		if previews != r.previewBytes {
+			t.Errorf("release %q preview bytes %d, counted %d", r.id, r.previewBytes, previews)
+		}
+		for e := r.head; e != nil; e = e.relNext {
+			if e.preview {
+				t.Errorf("preview on ordinary list: %q/%d", r.id, e.seg)
+			}
 		}
 		if b != r.bytes {
 			t.Errorf("release %q bytes=%d, sum=%d", r.id, r.bytes, b)

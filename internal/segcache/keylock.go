@@ -11,7 +11,8 @@ type keyLocks[K comparable] struct {
 
 type countedLock struct {
 	sync.RWMutex
-	users int
+	users      int32
+	discarding bool // a rejected picture is being unlinked, guarded by RWMutex
 }
 
 // keyLock is the lock of one key, for one Lock or RLock and its unlock.
@@ -48,6 +49,14 @@ func (k keyLock[K]) Lock()    { k.lock.Lock() }
 func (k keyLock[K]) Unlock()  { k.lock.Unlock(); k.done() }
 func (k keyLock[K]) RLock()   { k.lock.RLock() }
 func (k keyLock[K]) RUnlock() { k.lock.RUnlock(); k.done() }
+
+func (k keyLock[K]) TryLock() bool {
+	locked := k.lock.TryLock()
+	if !locked {
+		k.done()
+	}
+	return locked
+}
 
 type segmentKey struct {
 	release string

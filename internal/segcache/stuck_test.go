@@ -83,7 +83,7 @@ func TestRoomAfterFailedUnlink(t *testing.T) {
 
 // Two pieces of one place that wait to be deleted are one file on the disk.
 func TestRoomAfterTwoDeletionsOfOneFile(t *testing.T) {
-	for _, gone := range []bool{false, true} {
+	for _, order := range []string{"both failed", "gone", "reverse"} {
 		c := openT(t, t.TempDir(), 1000)
 		if err := c.Account(t.Context()); err != nil {
 			t.Fatal(err)
@@ -97,15 +97,18 @@ func TestRoomAfterTwoDeletionsOfOneFile(t *testing.T) {
 		c.insertLocked(r, 0, 70, 1)
 		second := r.segs[0]
 		c.dropLocked(second)
+		if order == "reverse" {
+			first, second = second, first
+		}
 		c.finishDroppedLocked(first, false)
-		c.finishDroppedLocked(second, gone)
+		c.finishDroppedLocked(second, order == "gone")
 		c.mu.Unlock()
 		want := empty - 70
-		if gone {
+		if order == "gone" {
 			want = empty
 		}
 		if room := c.AdmissibleRoom(); room != want {
-			t.Errorf("gone %v: room %d, want %d", gone, room, want)
+			t.Errorf("%s: room %d, want %d", order, room, want)
 		}
 	}
 }

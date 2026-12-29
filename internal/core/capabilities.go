@@ -7,6 +7,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -285,6 +286,23 @@ type SegmentCacheLimit interface{ UsageLimit() int64 }
 // within the measured free space. The read takes no lock. Zero means full
 // or unknown. Writes still go through the cache's own admission.
 type SegmentCacheRoom interface{ AdmissibleRoom() int64 }
+
+// PutPreviewParts reports how the preview caller should proceed.
+var (
+	ErrPreviewFull  = errors.New("no room for a preview")  // Stop this round.
+	ErrPreviewTaken = errors.New("segment already cached") // Continue with the next piece.
+	ErrPreviewBusy  = errors.New("preview cache busy")     // Retry with the same bytes.
+)
+
+// SegmentPreviewCache keeps unused seek preview pieces in a share of the
+// disk cache. The opaque file tag distinguishes files of one release.
+// Room counts head and payload together and reserves nothing. Only after
+// delivering bytes for the matching file should playback promote a piece.
+type SegmentPreviewCache interface {
+	PreviewRoom(releaseID string, tag [8]byte, bytes int64) bool
+	PutPreviewParts(ctx context.Context, releaseID string, segment int, tag [8]byte, head, payload []byte) error
+	PromotePreview(releaseID string, segment int, tag [8]byte) bool
+}
 
 // SegmentPresence exposes the optional Has capability.
 type SegmentPresence interface{ Has(string, int) bool }

@@ -17,8 +17,9 @@
 // entries from the in-memory index and queues their files for the background
 // worker to unlink.
 //
-// With a file pool attached, writes reserve space against all retained media
-// before IO. Pinned releases and active file readers survive pool pressure.
+// With a file pool attached, ordinary writes reserve space before IO.
+// Previews only use what is free (preview.go). Idle previews go first under
+// pressure.
 // A segment larger than the whole budget is rejected by Put with ErrTooLarge.
 package segcache
 
@@ -91,13 +92,21 @@ type Cache struct {
 	segmentLocks keyLocks[segmentKey]
 	writers      chan struct{} // maxWriters places
 	times        diskTimes
-	beforeRename func(string) // tests: runs while a writer holds its segment's lock
+	beforeRename func(string) // tests: just before a write publishes its file
 
 	mu                 sync.Mutex // guards everything below up to saveMu
 	closed             bool
 	budget             int64
 	used               int64
 	segCount           int
+	previewUsed        atomic.Int64
+	previews           map[previewKey]*previewFilm
+	temps              tempOwner
+	previewWrites      []*previewWrite
+	previewUnlinks     sync.WaitGroup
+	previewPending     int64 // temporary payloads that already need disk space
+	previewMargin      int64
+	previewBars        map[string]int // releases being removed; no picture of them may begin
 	rels               map[string]*release
 	pins               map[string]map[string]struct{}
 	lru                lruList  // evictable candidates, head = most recent
@@ -196,11 +205,14 @@ type release struct {
 	segs             map[int]*entry
 	head, tail       *entry
 	bytes            int64
+	previewBytes     int64
+	previews         map[int]*previewFilm
 	parts            map[int]int64 // of bytes, those outside part 0 (core.SegmentPart); nil without any
 	lastUsed         int64
-	deleting         map[int]int // count of in-flight unlinks per key; never rediscover before unlink completes
-	unlinkGeneration uint64      // detects unlinks during an unlocked stat
-	users            int         // callers holding the record across unlocked I/O
+	deleting         map[int]int    // count of in-flight unlinks per key; never rediscover before unlink completes
+	latestDrop       map[int]*entry // only for overlapping deletions of one path
+	unlinkGeneration uint64         // detects unlinks during an unlocked stat
+	users            int            // callers holding the record across unlocked I/O
 	historyLoaded    bool
 	metaOK           bool // directory and release.json exist on disk
 	listed           bool // the index holds all that is in the directory (listed.go)
@@ -296,6 +308,8 @@ func openLocal(dir string, budget int64, logger *slog.Logger, now func() time.Ti
 		return nil, err
 	}
 
+	c.temps.open(dir)
+	c.previewMargin = defaultPreviewMargin
 	c.expCond = sync.NewCond(&c.expMu)
 	c.publishRoomLocked()
 	c.initEvictWorker(true)
@@ -313,7 +327,7 @@ func (c *Cache) segCountSafe() int {
 }
 
 // Get returns the cached payload (a fresh buffer owned by the caller) and marks it as
-// recently used. A missing, vanished or corrupt file is a miss.
+// recently used unless it is a preview. A missing, vanished or corrupt file is a miss.
 func (c *Cache) Get(releaseID string, segment int) ([]byte, bool) {
 	return c.GetContext(context.Background(), releaseID, segment)
 }
@@ -407,15 +421,10 @@ func (c *Cache) GetContext(ctx context.Context, releaseID string, segment int) (
 	c.mu.Lock()
 	c.metrics.Hits++
 	c.metrics.ServedBytes += int64(len(data))
-	if r.segs[segment] == e { // may have been evicted while we read; data is still valid
+	if r.segs[segment] == e && !e.preview { // may have been evicted while we read; data is still valid
 		e.unverified = false
-		c.listOf(e).remove(e)
-		e.parked = false
-		c.lru.pushFront(e)
-		r.removeEntry(e)
-		r.pushEntry(e)
-		e.lastUsed = nowNs
-		r.lastUsed = max(r.lastUsed, nowNs)
+		c.unlinkEntryLocked(e)
+		c.useEntryLocked(e, nowNs)
 		if time.Duration(nowNs-e.touched) >= c.touchEvery {
 			e.touched = nowNs
 			touch = true
@@ -644,6 +653,8 @@ func (c *Cache) PutParts(releaseID string, segment int, head, data []byte) error
 	r := c.releaseLocked(releaseID)
 	r.users++
 	defer c.releaseUse(r)
+	c.temps.refs.Add(1)
+	defer c.temps.release()
 	metaOK := r.metaOK
 	c.mu.Unlock()
 
@@ -666,6 +677,13 @@ func (c *Cache) PutParts(releaseID string, segment int, head, data []byte) error
 	final := filepath.Join(r.dir, segName(segment))
 	st := c.segmentLock(releaseID, segment)
 	st.Lock()
+	if st.lock.discarding {
+		// A late unlink would remove this write. Skip just this cache
+		// fill instead of holding a playback writer slot behind it.
+		st.Unlock()
+		os.Remove(tmp)
+		return ErrPoolFull
+	}
 	if c.beforeRename != nil {
 		c.beforeRename(releaseID)
 	}
@@ -702,7 +720,7 @@ func (c *Cache) PutParts(releaseID string, segment int, head, data []byte) error
 	return nil
 }
 
-// Pin protects every segment of a release while at least one pin applies.
+// Pin protects a release. Playback pins leave unused previews evictable.
 // For a local cache, success means the pin is active in memory. The manifest
 // is saved asynchronously, and Close reports the result of the final save.
 // Shared SQLite playback pins are active locally before their database write.
@@ -865,6 +883,37 @@ func (c *Cache) ReleaseBytes(releaseID string) int64 {
 		return r.bytes
 	}
 	return 0
+}
+
+// KeptBytes is the charge to a retention quota, optionally for the part
+// containing segment[0]. Unused pictures have their own share.
+func (c *Cache) KeptBytes(id string, segment ...int) int64 {
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.KeptBytes(id, segment...)
+		}
+		if len(segment) != 0 {
+			return c.PartBytes(id, segment[0])
+		}
+		return c.ReleaseBytes(id)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.rels[id]
+	if r == nil {
+		return 0
+	}
+	if len(segment) == 0 {
+		return r.bytes - r.previewBytes
+	}
+	part := core.SegmentPart(segment[0])
+	n := r.part(part)
+	for seg := range r.previews {
+		if core.SegmentPart(seg) == part {
+			n -= r.segs[seg].size
+		}
+	}
+	return n
 }
 
 // PartBytes reports how many bytes of a release are cached in the part that a segment
@@ -1098,6 +1147,7 @@ func (c *Cache) Remove(releaseID string) error {
 	if c.shared != nil {
 		return c.shared.remove(releaseID)
 	}
+	defer c.barPreviews(releaseID)()
 	c.evictMu.Lock() // a floor measurement must not see these bytes half-freed
 	defer c.evictMu.Unlock()
 	c.drainPendingUnlinks()
@@ -1234,7 +1284,10 @@ func (c *Cache) Close() error {
 	c.mu.Lock()
 	c.closed = true
 	c.publishRoomLocked()
+	sources := c.cancelPreviewsLocked("")
 	c.mu.Unlock()
+	removeSources(sources)
+	c.previewUnlinks.Wait()
 	if c.evictStop != nil {
 		c.evictStopOnce.Do(func() {
 			close(c.evictStop)
@@ -1272,6 +1325,7 @@ func (c *Cache) Close() error {
 		return nil
 	}
 	c.pinOnce.Do(func() {
+		c.temps.release()
 		close(c.pinStop)
 		<-c.pinDone
 		c.pinErr = c.writePinsFile()
@@ -1439,13 +1493,18 @@ func (c *Cache) listOf(e *entry) *lruList {
 }
 
 func (c *Cache) insertLocked(r *release, seg int, size, nowNs int64) {
+	e := c.indexEntryLocked(r, seg, size, nowNs)
+	c.useEntryLocked(e, nowNs)
+	c.publishRoomLocked()
+}
+
+func (c *Cache) indexEntryLocked(r *release, seg int, size, nowNs int64) *entry {
 	c.unstickLocked(r.id, seg) // c.used counts the file from here on
 	e := r.segs[seg]
 	if e != nil {
 		c.used -= e.size
 		r.count(seg, -e.size)
-		c.listOf(e).remove(e)
-		r.removeEntry(e)
+		c.unlinkEntryLocked(e)
 	} else {
 		e = &entry{rel: r, seg: seg}
 		r.segs[seg] = e
@@ -1458,16 +1517,30 @@ func (c *Cache) insertLocked(r *release, seg int, size, nowNs int64) {
 	e.parked = false
 	c.used += size
 	r.count(seg, size)
-	r.lastUsed = max(r.lastUsed, nowNs)
 	if nowNs > 0 {
 		ts := time.Unix(0, nowNs)
 		if r.experience.CachedAt.IsZero() || ts.Before(r.experience.CachedAt) {
 			r.experience.CachedAt = ts
 		}
 	}
+	return e
+}
+
+func (c *Cache) useEntryLocked(e *entry, nowNs int64) {
+	e.lastUsed = nowNs
+	e.rel.lastUsed = max(e.rel.lastUsed, nowNs)
 	c.lru.pushFront(e)
-	r.pushEntry(e)
-	c.publishRoomLocked()
+	e.rel.pushEntry(e)
+}
+
+func (c *Cache) unlinkEntryLocked(e *entry) {
+	if e.preview {
+		c.unmarkPreviewLocked(e)
+		return
+	}
+	c.listOf(e).remove(e)
+	e.parked = false
+	e.rel.removeEntry(e)
 }
 
 // dropLocked removes e from the resident index. Room still counts its file.
@@ -1476,9 +1549,13 @@ func (c *Cache) dropLocked(e *entry) {
 		e.rel.deleting = make(map[int]int)
 	}
 	e.rel.deleting[e.seg]++
-	c.listOf(e).remove(e)
-	e.parked = false
-	e.rel.removeEntry(e)
+	if e.rel.deleting[e.seg] > 1 {
+		if e.rel.latestDrop == nil {
+			e.rel.latestDrop = make(map[int]*entry)
+		}
+		e.rel.latestDrop[e.seg] = e
+	}
+	c.unlinkEntryLocked(e)
 	delete(e.rel.segs, e.seg)
 	c.used -= e.size
 	c.roomUnlinkBytes += e.size
@@ -1498,10 +1575,20 @@ func (c *Cache) finishDeletingLocked(r *release, seg int) {
 }
 
 func (c *Cache) finishDroppedLocked(e *entry, gone bool) {
+	latest, overlap := e.rel.latestDrop[e.seg]
+	if overlap && gone {
+		e.rel.latestDrop[e.seg] = nil // even the newest file is gone
+	}
 	c.finishDeletingLocked(e.rel, e.seg)
-	c.unstickLocked(e.rel.id, e.seg) // one file, charged once
-	if gone {
+	if overlap && e.rel.deleting[e.seg] == 0 {
+		delete(e.rel.latestDrop, e.seg)
+	}
+	// Only the newest drop can leave a file behind, whichever finishes first.
+	if gone || overlap && latest != e || e.rel.segs[e.seg] != nil {
 		c.roomUnlinkBytes -= e.size
+		if gone {
+			c.unstickLocked(e.rel.id, e.seg)
+		}
 	} else {
 		if c.stuck == nil {
 			c.stuck = make(map[stuckFile]int64)
@@ -1674,7 +1761,7 @@ func (c *Cache) shouldWakeEvictLocked(nowNs int64) bool {
 		if !c.floorOKSnap || nowNs-c.floorAtNs >= int64(floorStatEvery) {
 			return true
 		}
-		if c.used > c.floorCapSnap {
+		if c.used+c.previewPending > c.floorCapSnap {
 			return true
 		}
 	}
@@ -1723,33 +1810,10 @@ func (c *Cache) dropOverHardBudget() {
 	if c.protShrank.Swap(false) {
 		c.parkDirty = true
 	}
-	if c.parkDirty {
-		c.unparkLocked()
-		c.parkDirty = false
-	}
-	target := c.budget
-	var evictedBytes int64
-	evictedEntries := 0
-	rank := c.policy.ranking(c.now())
-	for c.used > target {
-		e, _ := c.victimLocked(prot, rank)
-		if e == nil {
-			break
-		}
-		if c.pinnedLocked(e.rel.id) || prot[e.rel.id] {
-			c.lru.remove(e)
-			e.parked = true
-			c.parked.pushFront(e)
-			continue
-		}
-		c.metrics.EvictedBytes += e.size
-		evictedBytes += e.size
-		evictedEntries++
-		c.dropLocked(e)
-		c.pendingUnlinks = append(c.pendingUnlinks, e)
-		c.pendingUnlinkBytes += e.size
-	}
-	c.recordEvictionLocked(evictedBytes, evictedEntries, &pending)
+	before, start := c.used, len(c.pendingUnlinks)
+	c.pendingUnlinks = c.dropForRoomLocked(c.budget, -1, c.budget, c.previewExcessLocked(), time.Time{}, prot, c.pendingUnlinks)
+	c.pendingUnlinkBytes += before - c.used
+	c.recordEvictionLocked(before-c.used, len(c.pendingUnlinks)-start, &pending)
 	c.checkBudgetTransitionLocked(&pending)
 	c.mu.Unlock()
 	c.publishPendingEvents(pending)
@@ -1774,6 +1838,7 @@ func (c *Cache) drainPendingUnlinks() {
 }
 
 func (c *Cache) evictThresholdsLocked(floorCap int64, floorOK bool, watermarked bool) (trigger bool, target, limit int64) {
+	floorCap = max(0, floorCap-c.previewPending)
 	limit = c.limitLocked(floorCap, floorOK)
 	if limit < 0 {
 		return false, -1, -1
@@ -1823,17 +1888,18 @@ func (c *Cache) evict() {
 func (c *Cache) evictLocal(watermarked bool) {
 	c.evictMu.Lock()
 	defer c.evictMu.Unlock()
-	c.evictLocalTarget(watermarked, false, -1, time.Time{}, nil)
+	c.evictLocalTarget(watermarked, false, -1, 0, time.Time{}, nil)
 }
 
-// evictLocalTarget requires evictMu. With later it leaves deleting the files to
-// the caller.
-func (c *Cache) evictLocalTarget(watermarked, forceFloor bool, need int64, cutoff time.Time, later *sweep) (int64, error) {
+// evictLocalTarget requires evictMu. For a pool request, soft is the
+// part of need that only serves to reach the low watermark. With later
+// it leaves deleting the files to the caller.
+func (c *Cache) evictLocalTarget(watermarked, forceFloor bool, need, soft int64, cutoff time.Time, later *sweep) (int64, error) {
 	c.drainPendingUnlinks()
 	var floorCap int64
 	var floorOK bool
 	if need < 0 {
-		floorCap, floorOK = c.floorCap(c.localUsed, forceFloor)
+		floorCap, floorOK = c.floorCap(nil, forceFloor)
 	}
 	c.mu.Lock()
 	if c.closed {
@@ -1841,7 +1907,7 @@ func (c *Cache) evictLocalTarget(watermarked, forceFloor bool, need int64, cutof
 		return 0, nil
 	}
 	trigger, _, _ := c.evictThresholdsLocked(floorCap, floorOK, watermarked)
-	if !trigger && need < 0 {
+	if !trigger && need < 0 && c.previewExcessLocked() <= 0 {
 		c.mu.Unlock()
 		return 0, nil
 	}
@@ -1857,38 +1923,30 @@ func (c *Cache) evictLocalTarget(watermarked, forceFloor bool, need int64, cutof
 	if shrank || c.protShrank.Swap(false) {
 		c.parkDirty = true
 	}
-	if c.parkDirty {
-		c.unparkLocked()
-		c.parkDirty = false
-	}
 	trigger, target, limit := c.evictThresholdsLocked(floorCap, floorOK, watermarked)
+	liveTarget := limit
 	if need >= 0 {
-		trigger = true
 		target = max(c.used-need, 0)
+		liveTarget = max(c.used-max(need-soft, 0), 0)
+	} else if !trigger {
+		target, liveTarget = c.used, c.used
 	}
-	var victims []*entry
-	var evictedBytes int64
-	if trigger {
-		rank := c.policy.ranking(c.now())
-		for c.used > target && !(watermarked && limit >= 0 && c.used <= limit && c.segCount <= 1) {
-			e, score := c.victimLocked(prot, rank)
-			if e == nil {
-				break
-			}
-			if c.pinnedLocked(e.rel.id) || prot[e.rel.id] {
-				c.lru.remove(e)
-				e.parked = true
-				c.parked.pushFront(e)
-				continue
-			}
-			if !cutoff.IsZero() && score > cutoff.UnixNano() {
-				break
-			}
-			c.metrics.EvictedBytes += e.size
-			evictedBytes += e.size
-			c.dropLocked(e)
-			victims = append(victims, e)
-		}
+	// A write pays for what it needs, and a sweep trims the share in its steps too.
+	excess := c.previewExcessLocked()
+	if later != nil {
+		excess = min(excess, trimStep)
+	} else if need >= 0 {
+		excess = min(excess, need)
+	}
+	before := c.used
+	lastLimit := int64(-1)
+	if watermarked {
+		lastLimit = limit
+	}
+	victims := c.dropForRoomLocked(target, lastLimit, liveTarget, excess, cutoff, prot, nil)
+	evictedBytes := before - c.used
+	if later != nil && evictedBytes > 0 && c.previewExcessLocked() > 0 {
+		later.previews = true
 	}
 	var pending pendingCacheEvents
 	c.recordEvictionLocked(evictedBytes, len(victims), &pending)
@@ -1922,6 +1980,45 @@ func (c *Cache) evictLocalTarget(watermarked, forceFloor bool, need int64, cutof
 	}
 	c.drainPendingUnlinks()
 	return evictedBytes, err
+}
+
+// Idle previews go first. Even a playing film gives up unused pictures
+// before media for a hard shortage. A low watermark alone spares its share.
+func (c *Cache) dropForRoomLocked(target, lastLimit, liveTarget, excess int64, cutoff time.Time, prot map[string]bool, victims []*entry) []*entry {
+	if used := c.previewUsed.Load(); used > 0 {
+		victims = c.dropPreviewsLocked(max(excess, c.used-target), false, victims)
+		remaining := excess - (used - c.previewUsed.Load())
+		victims = c.dropPreviewsLocked(max(remaining, c.used-liveTarget), true, victims)
+	}
+	return c.dropOrdinaryLocked(target, lastLimit, cutoff, prot, victims)
+}
+
+// A watermarked pass keeps the last piece if it fits the hard limit.
+func (c *Cache) dropOrdinaryLocked(target, lastLimit int64, cutoff time.Time, prot map[string]bool, victims []*entry) []*entry {
+	if c.parkDirty {
+		c.unparkLocked()
+		c.parkDirty = false
+	}
+	rank := c.policy.ranking(c.now())
+	for c.used > target && !(c.used <= lastLimit && c.segCount <= 1) {
+		e, score := c.victimLocked(prot, rank)
+		if e == nil {
+			break
+		}
+		if c.pinnedLocked(e.rel.id) || prot[e.rel.id] {
+			c.lru.remove(e)
+			e.parked = true
+			c.parked.pushFront(e)
+			continue
+		}
+		if !cutoff.IsZero() && score > cutoff.UnixNano() {
+			break
+		}
+		c.metrics.EvictedBytes += e.size
+		c.dropLocked(e)
+		victims = append(victims, e)
+	}
+	return victims
 }
 
 // unparkLocked merges the parked list back into the LRU list, ordered by
@@ -2337,7 +2434,7 @@ func (c *Cache) indexDisk(ctx context.Context) error {
 				}
 				path := filepath.Join(dir, de.Name())
 				if id != "" && strings.HasSuffix(de.Name(), tmpExt) && !de.IsDir() {
-					if info, err := de.Info(); err == nil && time.Since(info.ModTime()) > time.Hour {
+					if c.abandonedTemp(de) {
 						_ = os.Remove(path)
 					}
 					continue

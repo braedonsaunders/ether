@@ -562,3 +562,16 @@ func TestRetriedFillFollowsOwnerPreference(t *testing.T) {
 		})
 	}
 }
+
+type shelfQuotaCache struct{ Cache }
+
+func (shelfQuotaCache) ReleaseBytes(string) int64      { return 60 }
+func (shelfQuotaCache) KeptBytes(string, ...int) int64 { return 50 }
+
+func TestPreviewDoesNotDisplaceShelfTitle(t *testing.T) {
+	m := &Manager{deps: Deps{Cache: shelfQuotaCache{}}}
+	s := m.shelfSnapshot([]Item{{ReleaseID: "one"}, {ReleaseID: "two"}})
+	if allocated, titles := s.usage(); allocated != 100 || titles != 2 {
+		t.Fatalf("%d bytes for %d titles", allocated, titles)
+	}
+}

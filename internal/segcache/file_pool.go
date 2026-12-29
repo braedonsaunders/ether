@@ -111,9 +111,10 @@ const trimStep = 32 << 20
 
 // sweep is what the steps of one sweep share.
 type sweep struct {
-	going   bool     // it has begun, so it goes on to the low watermark
-	more    bool     // the last step stopped at trimStep
-	victims []*entry // out of the index, their files still to be deleted
+	going    bool     // it has begun, so it goes on to the low watermark
+	more     bool     // the last step stopped at trimStep
+	previews bool     // the last step left previews over their share
+	victims  []*entry // out of the index, their files still to be deleted
 }
 
 // trimInSteps gives the allocation lock away between the steps and deletes the
@@ -122,15 +123,17 @@ type sweep struct {
 func (c *Cache) trimInSteps(ctx context.Context, files FilePool, policy roomPolicy) error {
 	policy.sweep = &sweep{}
 	for {
+		policy.sweep.previews = false
 		err := c.trimFiles(ctx, files, policy)
 		victims := policy.sweep.victims
 		policy.sweep.victims = nil
 		if derr := c.deleteFiles(victims, false); derr != nil {
 			c.logger.Warn("evict segments", "err", derr)
 		}
-		if err != nil || !policy.sweep.more || ctx.Err() != nil {
+		if err != nil || !policy.sweep.more && !policy.sweep.previews || ctx.Err() != nil {
 			return err
 		}
+		policy.sweep.going = policy.sweep.more // a step for the previews' share alone begins nothing
 	}
 }
 
@@ -190,6 +193,7 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 	defer c.publishFileUsage(accounted - unwritten)()
 	c.mu.Lock()
 	c.fileAccounted, c.filesKnown = accounted, true
+	trimPreviews := policy.sweep != nil && c.previewExcessLocked() > 0
 	c.publishRoomLocked()
 	c.mu.Unlock()
 	defer func() {
@@ -228,10 +232,11 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 		shortage = max(total-cap, 0)
 	}
 	_, separate := c.fileVolume()
+	var low int64
 	begun := policy.sweep != nil && policy.sweep.going
 	if policy.watermarked && !separate && cap < math.MaxInt64 && (begun || used >= highWatermark(cap)) {
 		if accounted != 0 || used > cap || c.hasMultipleSegments() {
-			shortage = max(shortage, total-lowWatermark(cap))
+			low = total - lowWatermark(cap)
 		}
 	}
 	physical, err := sumSizes(total, c.pendingSegmentUnlinks())
@@ -244,11 +249,19 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 	if policy.disk.valid {
 		shortage = max(shortage, physical-policy.disk.bytes)
 	}
+	// Bytes reclaimed from segments or files pay the actual shortage
+	// first. Only the remainder of the sweep is optional.
+	hard := shortage
+	shortage = max(hard, low)
 	if policy.sweep != nil {
 		policy.sweep.going, policy.sweep.more = true, shortage > trimStep
 		shortage = min(shortage, trimStep)
 	}
+	soft := max(shortage-hard, 0)
 	if shortage <= 0 {
+		if trimPreviews {
+			_, _ = c.evictSegmentsBefore(0, 0, time.Time{}, policy)
+		}
 		return nil
 	}
 	var files []FileCandidate
@@ -270,7 +283,7 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 	}()
 	for _, file := range files {
 		if used > 0 && !separate {
-			reclaimed, err := c.evictSegmentsBefore(shortage, file.LastUsed, policy)
+			reclaimed, err := c.evictSegmentsBefore(shortage, soft, file.LastUsed, policy)
 			if err != nil {
 				return err
 			}
@@ -291,7 +304,7 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 		}
 	}
 	if used > 0 && !separate {
-		reclaimed, err := c.evictSegmentsBefore(shortage, time.Time{}, policy)
+		reclaimed, err := c.evictSegmentsBefore(shortage, soft, time.Time{}, policy)
 		if err != nil {
 			return err
 		}
@@ -308,9 +321,9 @@ func (c *Cache) publishFileUsage(retained int64) func() {
 	return func() { c.poolUsage.CompareAndSwap(&retained, nil) }
 }
 
-func (c *Cache) evictSegmentsBefore(need int64, cutoff time.Time, policy roomPolicy) (int64, error) {
+func (c *Cache) evictSegmentsBefore(need, soft int64, cutoff time.Time, policy roomPolicy) (int64, error) {
 	if c.shared == nil {
-		if policy.admission {
+		if policy.admission || need == 0 { // trimming only pictures can wait for the next sweep
 			// A local sweep or release removal may be doing disk IO.
 			// Leave the allocation lock available to other writers.
 			if !c.evictMu.TryLock() {
@@ -320,7 +333,7 @@ func (c *Cache) evictSegmentsBefore(need int64, cutoff time.Time, policy roomPol
 			c.evictMu.Lock()
 		}
 		defer c.evictMu.Unlock()
-		return c.evictLocalTarget(false, false, need, cutoff, policy.sweep)
+		return c.evictLocalTarget(false, false, need, soft, cutoff, policy.sweep)
 	}
 	var freed int64
 	for freed < need {
@@ -378,7 +391,8 @@ func (c *Cache) pendingSegmentUnlinks() int64 {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.pendingUnlinkBytes
+	// In-flight pictures spend disk reserve, never a playback budget slot.
+	return c.pendingUnlinkBytes + c.previewPending
 }
 
 func (s *sharedCache) pendingWritesSQL() string {
