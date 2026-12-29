@@ -132,6 +132,7 @@ func forBothModes(t *testing.T, name string, test func(*testing.T, *sharedRun)) 
 					engine, r.run = rollingEngine, (*source).playAheadRun
 				}
 				r.src = goalSource(t, f.fakeFetcher, engine(t, f, cache), "range.mkv")
+				synctest.Wait() // the read above may still look at its reader, which the tests change
 				r.a = goalCursor(t, r.src)
 				r.a.consumed = playMinConsumed
 				r.a.tally.Store(r.src.sessions.of("a"))
