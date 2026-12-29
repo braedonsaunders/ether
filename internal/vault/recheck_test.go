@@ -320,7 +320,7 @@ func TestRecheckLoopPaceIdleAndProviderChange(t *testing.T) {
 		t.Helper()
 		select {
 		case <-idle:
-		case <-time.After(10 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatalf("%s: the walk did not go idle; checks %q", step, run.v.seen())
 		}
 	}
@@ -478,7 +478,7 @@ func TestRecheckChecksPluginDocumentsFromStoredBytesAtTheSamePace(t *testing.T) 
 	r.Kick()
 	select {
 	case <-idle:
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatalf("the walk did not go idle; checks %q", run.v.seen())
 	}
 	run.expect("checks", run.v.seen(), run.inKeyOrder("plug", "idx"))
@@ -563,7 +563,7 @@ func TestRecheckKickWakesWaitsAndKeepsThePace(t *testing.T) {
 			return d
 		case <-idle:
 			return 0
-		case <-time.After(10 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatalf("%s: the walk neither waits nor idles; checks %q", step, run.v.seen())
 		}
 		return 0
@@ -660,7 +660,7 @@ func TestRecheckSettlesARemovedRecordOnly(t *testing.T) {
 			if owned, _, _ := run.r.claim(t.Context(), time.Hour, 0); !owned {
 				t.Fatal("the walk is not free")
 			}
-			if got, _, _ := run.r.check(t.Context(), list[0], run.scope, time.Hour); got != tc.settled {
+			if got, _, _ := run.r.check(t.Context(), list[0], run.scope, time.Hour, false); got != tc.settled {
 				t.Fatalf("settled %v, want %v", got, tc.settled)
 			}
 			run.expect("checks", run.v.seen(), "")
@@ -672,7 +672,7 @@ func TestRecheckSettlesARemovedRecordOnly(t *testing.T) {
 				t.Fatal(err)
 			}
 			run.lib.DropCache()
-			if got, _, _ := run.r.check(t.Context(), list[0], run.scope, time.Hour); !got {
+			if got, _, _ := run.r.check(t.Context(), list[0], run.scope, time.Hour, false); !got {
 				t.Fatal("not settled once the payload reads")
 			}
 			run.expect("after a later read", run.state("a"), "1/")

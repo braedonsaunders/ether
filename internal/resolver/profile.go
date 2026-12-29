@@ -566,10 +566,12 @@ func decideProfile(q config.Quality, caps core.ClientCaps, user *core.User, targ
 	}
 	caps, eff := applyClientRules(q, caps, user, target)
 	prof := eff.choice.profile
+	prof.Upgrade = nil // for kept titles only (withoutUpgrades)
 	// Deep-copy slices so callers cannot mutate config.
 	prof.PreferredLanguages = append([]string(nil), prof.PreferredLanguages...)
 	prof.AllowedQualities = append([]string(nil), prof.AllowedQualities...)
 	prof.QualityOrder = config.CloneQualityOrder(prof.QualityOrder)
+	prof.Sources = prof.Sources.Clone()
 	if prof.PluginScores != nil {
 		cloned := make(map[string]json.RawMessage, len(prof.PluginScores))
 		for k, v := range prof.PluginScores {

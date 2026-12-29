@@ -126,6 +126,10 @@ type Title struct {
 	// AwaitingEpisodeRelease marks a metadata-only episode in a client listing.
 	AwaitingEpisodeRelease bool `json:"-"`
 
+	// CountsLate marks a series on a card whose numbers of seasons and episodes were not
+	// there in time (WithCardCounts). It has none, and no reader keeps it.
+	CountsLate bool `json:"-"`
+
 	// Season summary counts are provisional until the episode mirror commits.
 	SeasonSummaryOnly         bool `json:"-"`
 	SeasonSummaryEpisodeCount int  `json:"-"`
@@ -233,6 +237,15 @@ type Title struct {
 	HomeVideoReleased time.Time `json:"-"`
 	// TheatricalReleaseKnown records cinema evidence, including undated screenings.
 	TheatricalReleaseKnown bool `json:"-"`
+	// NoCinemaRelease tells that TMDB was asked and lists no cinema release or
+	// premiere. False also stands for an answer that didn't keep it.
+	NoCinemaRelease bool `json:"-"`
+	// CinemaReleased is the first ordinary cinema release, without premieres and
+	// limited runs.
+	CinemaReleased time.Time `json:"-"`
+	// HomeListedAt is when Ether first saw the film at a watch provider of any
+	// country.
+	HomeListedAt time.Time `json:"-"`
 	// YearSource records which date produced Year: primary, premiere,
 	// released, none, or missing. Empty means a row stored before that
 	// date was kept. Not serialized.
@@ -313,10 +326,13 @@ type Title struct {
 	CollectionID   int64  `json:"collectionId,omitempty"` // TMDB franchise
 	CollectionName string `json:"collectionName,omitempty"`
 
-	ChildCount        int            `json:"childCount,omitempty"` // seasons of a show, episodes of a season
-	LeafCount         int            `json:"leafCount,omitempty"`  // episodes of a show
-	ChildCounts       map[string]int `json:"-"`                    // plugin container child counts keyed by role (or level key when role-less)
-	PrimaryChildLevel string         `json:"-"`                    // primary direct child level for a branching plugin container
+	ChildCount int `json:"childCount,omitempty"` // seasons of a show, episodes of a season
+	LeafCount  int `json:"leafCount,omitempty"`  // episodes of a show
+	// Waiting are the aired episodes that LeafCount leaves out, because no real copy
+	// shows them yet. Whoever has begun one counts it.
+	Waiting           []RatingKey    `json:"-"`
+	ChildCounts       map[string]int `json:"-"` // plugin container child counts keyed by role (or level key when role-less)
+	PrimaryChildLevel string         `json:"-"` // primary direct child level for a branching plugin container
 
 	UpdatedAt time.Time `json:"updatedAt,omitempty"`
 
@@ -470,8 +486,10 @@ var (
 	ErrPlaybackContentPolicy = fmt.Errorf("blocked by content policy: %w", ErrNotFound)
 	ErrUnreleased            = errors.New("title has not been released")
 	ErrArticleMissing        = errors.New("article missing on all providers")
-	ErrArticleCorrupt        = errors.New("corrupt article or media data")
-	ErrReleaseRejected       = errors.New("release cannot be streamed")
+	// ErrCopyGone marks a finished check: this copy can't be played here.
+	ErrCopyGone        = errors.New("copy is gone")
+	ErrArticleCorrupt  = errors.New("corrupt article or media data")
+	ErrReleaseRejected = errors.New("release cannot be streamed")
 	// ErrNoUsableFile reports a structural verdict that a release contains no
 	// file usable for the request (for example, no matching audio/book file or
 	// no playable video), distinct from transient transport/article failures.
@@ -496,6 +514,10 @@ var (
 	ErrVideoTranscodingDisabled error = videoTranscodingDisabledError{}
 	ErrClientConversionRefused        = errors.New("client requested playback without conversion")
 )
+
+// ErrSourceResting is an account that takes a short rest after failures. It says
+// nothing about the copy that was asked for.
+var ErrSourceResting = fmt.Errorf("%w", ErrSourceUnavailable)
 
 // ChannelSourceLimitError means that every copy of a title that is left is
 // above the bitrate limit of the channel's request. It comes with
@@ -523,6 +545,9 @@ var ErrSourceLayoutUnknown = errors.New("media files could not be identified")
 var ErrKindCandidatesRejected = fmt.Errorf("releases found but rejected: %w", ErrReleaseRejected)
 
 const ReasonNotMediaFile = "Not a media file"
+
+// ReasonOtherTitle blocks a release for what it is, not for how it reads.
+const ReasonOtherTitle = "release names the other title"
 
 // ErrNotMediaFile identifies a release rejected for executable content.
 var ErrNotMediaFile = notMediaFileError{}
@@ -789,6 +814,11 @@ type User struct {
 	AllowedLibraries  []LibraryID `json:"allowedLibraries"` // empty = all libraries (§1.4)
 }
 
+// StoredAllLibraries is the auth_users.allowed_libraries value for a viewer the
+// owner gave every library. An empty list there means Ether adds no
+// restriction, so the libraries shared with the viewer on plex.tv apply.
+const StoredAllLibraries = `"all"`
+
 // ClientCaps is what a Plex client can play, derived from X-Plex-* headers,
 // the client profile and its declared limits.
 // SupportsImageSubtitleWindow checks the Vela client's bitmap declaration.
@@ -886,6 +916,8 @@ type ClientCaps struct {
 	BestEffortLiveStart bool `json:"bestEffortLiveStart,omitempty"`
 	// NativeBrowserLiveHLS requires the browser's minimum startup window.
 	NativeBrowserLiveHLS bool `json:"-"`
+	// AppleBrowserHLS marks a browser that plays a live list with Apple's own player.
+	AppleBrowserHLS bool `json:"appleBrowserHLS,omitempty"`
 	// GuidePreview marks a live session requested by a guide preview.
 	GuidePreview bool `json:"guidePreview,omitempty"`
 	// DeferLivePlaylist permits a cold virtual tune to finish admission before media is published.

@@ -824,6 +824,29 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 			return nil, "", err
 		}
 	}
+	// A search finds only the programmes that name the game. Where one has ended, what the
+	// channel shows now decides whether the game can still be running there.
+	onNow := make(map[guideKey][]Channel)
+	for _, dp := range discoveredProgs {
+		c, ok := allowedChannels[dp.channelID]
+		if _, targeted := coveredWindows[dp.channelID]; !ok || targeted || c.GuideID == "" || dp.prog.End.After(now) || !q.Until.After(now) {
+			continue
+		}
+		if gk := (guideKey{source: guideSource(c), guide: c.GuideID}); !slices.ContainsFunc(onNow[gk], func(o Channel) bool { return o.ID == c.ID }) {
+			onNow[gk] = append(onNow[gk], c)
+		}
+	}
+	current, err := s.programmesForKeys(ctx, onNow, now, now.Add(time.Millisecond), false)
+	if err != nil {
+		return nil, "", err
+	}
+	for gk, ps := range current {
+		for _, p := range ps {
+			for _, c := range onNow[gk] {
+				discoveredProgs = append(discoveredProgs, rawChanProg{channelID: c.ID, prog: p})
+			}
+		}
+	}
 	// Candidate programme links need local visibility facts only. Load them
 	// once by key before enforcing policy, including candidates found via FTS.
 	var keys []core.RatingKey

@@ -68,6 +68,24 @@ func TestPlexMediaCapabilitiesConfirmViewer(t *testing.T) {
 				t.Fatal("policy denial attached an authenticated viewer")
 			}
 
+			for _, answer := range []struct {
+				err  error
+				want int
+			}{
+				{frontend.PlaybackPolicyUnavailable, http.StatusServiceUnavailable}, // nobody could say
+				{frontend.ErrUnauthorized, http.StatusUnauthorized},
+			} {
+				policy.err = answer.err
+				ask := httptest.NewRequest(tc.method, tc.url, nil)
+				ask.Header.Set("X-Plex-Client-Identifier", saved.clientID)
+				ask.RemoteAddr = ip.String() + ":1"
+				w := httptest.NewRecorder()
+				f.srv.ServeHTTP(w, ask)
+				if w.Code != answer.want {
+					t.Fatalf("%v: %d, want %d", answer.err, w.Code, answer.want)
+				}
+			}
+
 			policy.err = frontend.ErrPolicyUnconfirmed
 			if !tc.authenticate(r, pr) || pr.User == nil || pr.User.ID != saved.userID || !pr.Capability {
 				t.Fatal("unconfirmed policy did not use the compatibility check")

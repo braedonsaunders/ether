@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -67,7 +68,8 @@ END;`
 // filter that constrains the series, and the episodes only by the viewer's
 // rating cap and share filter: the sum of each admitted series' known
 // episodes (under a restriction, of its rating histogram rows the
-// restriction admits), less those not yet aired. ok is false when the filter
+// restriction admits, corrected by the few episodes with facts of their
+// own), less those not yet aired. ok is false when the filter
 // also constrains the episodes otherwise; the caller counts those directly.
 func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter) (int, bool, error) {
 	if f.IndexedSeasons != nil || ownedLibrarySource(f) || f.EpisodeSeasonKey != 0 {
@@ -80,7 +82,9 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 	if f.EpisodeShowKey != 0 {
 		show.IncludeKeys = []core.RatingKey{f.EpisodeShowKey}
 	}
-	if !c.histogramVisible(f.ChildVisibility) {
+	if !c.histogramVisible(f.ChildVisibility) && f.EpisodeShowKey != 0 {
+		// The episodes of one series are soon asked themselves, sooner than
+		// those of the server are searched for facts of their own.
 		return 0, false, nil
 	}
 	// The restriction's episode conditions, re-checked on the few episodes
@@ -126,8 +130,25 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 	bind := append([]any(nil), args...)
 	if len(vis) > 0 {
 		hist, histArgs := c.childVisibilityCondsOn(f.ChildVisibility, childCols{rating: "h.content_rating", rank: "h.rating_rank", collection: "h.collection_name"})
-		known = sum("catalog_show_episode_ratings", "h", strings.Join(hist, " AND ")+" AND "+where)
+		admitted := allOf(hist) + " AND " + where
+		if store.DialectOf(c.db) == store.SQLite {
+			admitted = forManyTitles(admitted)
+		}
+		known = sum("catalog_show_episode_ratings", "h", admitted)
 		bind = append(histArgs, args...)
+		if own, ownArgs := c.episodesWithOwnFacts(f.ChildVisibility); own != "" {
+			// The histogram counted these as episodes without facts of their own.
+			// Look at each for what it is.
+			counted, countedArgs := c.childVisibilityCondsOn(f.ChildVisibility, childCols{rating: "e.content_rating", rank: "e.content_rating_rank", collection: "e.collection_name"})
+			member := episodeRatingsMember("e")
+			if f.EpisodeShowKey != 0 {
+				member += " AND e.show_key=" + strconv.FormatInt(int64(f.EpisodeShowKey), 10)
+			}
+			known += ") + (SELECT COUNT(CASE WHEN " + allOf(vis) + " THEN 1 END)-COUNT(CASE WHEN " + allOf(counted) + " THEN 1 END)" +
+				" FROM (SELECT DISTINCT key FROM (" + own + ") named) own" + c.episodeByKeyJoin("own") +
+				c.episodeCountShowJoin("e") + " WHERE " + member + " AND " + where
+			bind = slices.Concat(bind, visArgs, countedArgs, ownArgs, args)
+		}
 	}
 	if len(vis) == 0 && f.Group == nil {
 		if query, args, ok := c.episodeLibraryKnown(ctx, show, where, args); ok {
@@ -251,6 +272,22 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 		return 0, false, err
 	}
 	return max(total, 0), true, nil
+}
+
+// episodeByKeyJoin reads the title e of each key of a list.
+func (c *Catalog) episodeByKeyJoin(list string) string {
+	if store.DialectOf(c.db) == store.Postgres {
+		return " CROSS JOIN LATERAL (SELECT * FROM catalog_titles WHERE key=" + list + ".key LIMIT 1) e"
+	}
+	return " CROSS JOIN catalog_titles e NOT INDEXED ON e.key=" + list + ".key"
+}
+
+// allOf joins conditions of which there may be none.
+func allOf(conds []string) string {
+	if len(conds) == 0 {
+		return "1=1"
+	}
+	return strings.Join(conds, " AND ")
 }
 
 func (c *Catalog) episodeCountShowJoin(tally string) string {

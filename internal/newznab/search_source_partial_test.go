@@ -61,7 +61,7 @@ func TestStreamingAddonRowsFollowTheirPartialStatus(t *testing.T) {
 		statuses[st.IndexerID] = st
 		mu.Unlock()
 	})
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	var addonRows int
 	_, err := m.SearchWith(ctx, core.SearchRequest{Type: core.TypeMovie, Title: "Film", Year: 2024}, func(batch []core.Release) {

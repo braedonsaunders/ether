@@ -616,7 +616,7 @@ describe("Server › Plugins (WS10a)", () => {
               {
                 key: "apps",
                 label: "Apps",
-                body: "[Open Apps](/ether/apps?target=vela#setup) · [Help](https://example.com/help)",
+                body: "[Open Apps](/ether/apps?target=vela#setup) · [Help](https://example.com/help) · [Write](mailto:help@example.com) · [Log](/ether/api/log)",
               },
             ],
           })
@@ -634,10 +634,14 @@ describe("Server › Plugins (WS10a)", () => {
     );
     const link = await screen.findByRole("link", { name: "Open Apps" });
     expect(link).toHaveAttribute("href", "/ether/apps?target=vela#setup");
-    expect(screen.getByRole("link", { name: "Help" })).toHaveAttribute(
-      "href",
-      "https://example.com/help",
-    );
+    expect(link).not.toHaveAttribute("target");
+    // Another site must not replace the console and what was typed in the step.
+    const help = screen.getByRole("link", { name: "Help" });
+    expect(help).toHaveAttribute("href", "https://example.com/help");
+    expect(help).toHaveAttribute("target", "_blank");
+    expect(help).toHaveAttribute("rel", "noopener noreferrer");
+    expect(screen.getByRole("link", { name: "Write" })).not.toHaveAttribute("target");
+    expect(screen.getByRole("link", { name: "Log" })).not.toHaveAttribute("target");
     fireEvent.click(link);
     expect(await screen.findByRole("heading", { name: "Apps route" })).toBeVisible();
   });

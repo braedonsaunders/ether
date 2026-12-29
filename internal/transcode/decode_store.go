@@ -65,9 +65,9 @@ func capabilityBinaryHash(path string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// Version 4 retires all results written by the runtime-rejection logic.
+// Version 5 retires the results that a driver's own words had turned into a no.
 // Keep the measurement version independent of Ether releases and key formats.
-const decodeProbeVersion = 4
+const decodeProbeVersion = 5
 const capabilityKeyFormat = "hardware"
 
 func (c *decodeProbeCache) storeKey(k decodeKey) string {

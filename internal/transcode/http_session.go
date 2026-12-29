@@ -58,7 +58,6 @@ type httpSession struct {
 	life *encoderLifetime
 	log  *slog.Logger
 
-	vaapiToneLogged     sync.Once
 	mu                  sync.Mutex
 	proc                Process
 	pipe                *io.PipeReader
@@ -72,6 +71,7 @@ type httpSession struct {
 	gpuFailover         hardwareFailover
 	forceCPU            bool
 	softwareToneMapOnly bool
+	tone                toneSteps
 	delivered           atomic.Bool
 	deliveredEncoder    atomic.Pointer[core.EncoderStatus]
 	lastAccess          time.Time
@@ -136,6 +136,7 @@ func (m *Manager) startHTTPWithHW(ctx context.Context, req core.HLSRequest, life
 		req:  req,
 		life: life,
 
+		forceCPU:   req.WithoutCard,
 		log:        stub.log,
 		lastAccess: m.now(),
 	}
@@ -492,6 +493,7 @@ func (s *httpSession) ensureAudioSpoolLocked() (*audioSpool, error) {
 		if copyErr == nil && !overflow {
 			copyErr = proc.Err()
 		}
+		inputMissed(s.req.InputLease)
 		if copyErr != nil || (!overflow && written == 0) {
 			// Serialize detaching the failed spool with opening it for a
 			// request. Existing readers keep their own handles and see the error.
@@ -623,6 +625,10 @@ func (s *httpSession) serveAudioSpool(w http.ResponseWriter, r *http.Request) bo
 	}
 }
 
+// httpHeaderBytes is more than the header of a converted file, and less than a picture:
+// eight packets of MPEG-TS, or what comes before the first Matroska cluster.
+const httpHeaderBytes = 8 * 188
+
 func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Each path records pacing after its own request snapshot, where it
 	// writes its headers.
@@ -699,12 +705,14 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	silenceAudio := false
 	busy := make(map[hardwareRoute]bool)
-	for attempt := 0; attempt < len(root.alternatives)+3; attempt++ {
+	// One for each step that can leave a card: the HDR, scaling, decoding, everything.
+	for attempt := 0; attempt < len(root.alternatives)+4; attempt++ {
 		s.mu.Lock()
 		if s.closed || s.life.isSealed() || s.requestSeq != seq || r.Context().Err() != nil {
 			s.mu.Unlock()
 			return
 		}
+		began := time.Now()
 		hw := root
 		accel := hw.hw
 		if s.forceCPU {
@@ -712,7 +720,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		spec := runSpec{SoftwareDecode: s.softwareDecode, SilenceAudio: silenceAudio, LiveInput: s.req.LiveInput, CopyTimestamps: s.req.CopyTimestamps, InputHeaders: s.req.InputHeaders, Input: s.req.InputURL, Info: s.req.Info, Decision: s.req.Decision, Start: s.req.StartOffset, Accel: accel, Features: hw.feat, Protocol: core.ProtocolHTTP, InputTimeout: s.m.opts.stallTimeout}
 		spec.TextBurnPath, spec.TextBurnFonts, spec.SubtitleDir = probe.TextBurnPath, probe.TextBurnFonts, s.dir
-		spec.Features.softwareToneMapOnly = s.softwareToneMapOnly
+		spec.Features.softwareToneMapOnly, spec.Features.noToneScale = s.softwareToneMapOnly || s.tone.convert, s.tone.scale
 		scopeHeaders, err := encoderScopeHeaders(s.req.InputLease, s.req.InputURL)
 		if err != nil {
 			s.mu.Unlock()
@@ -727,7 +735,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			failed := maps.Clone(busy)
 			maps.Copy(failed, s.gpuFailover.failed)
 			hw, spec = s.m.selectRunHardware(root, spec, failed, s.id, func(spec *runSpec, st *hardwareState) {
-				spec.Features.softwareToneMapOnly = s.softwareToneMapOnly
+				spec.Features.softwareToneMapOnly, spec.Features.noToneScale = s.softwareToneMapOnly || s.tone.convert, s.tone.scale
 				s.m.guardDecode(spec, s.req.ReleaseID)
 			})
 			if spec.Accel.Name == AccelNone && s.gpuFailover.softwareToneOnly {
@@ -741,19 +749,13 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		finishTone := s.m.admitVAAPIToneFor(hw, &spec, s.id)
-		if spec.vaapiToneDecision != nil && spec.vaapiToneDecision.Route == "unavailable" {
-			s.mu.Unlock()
-			s.m.recordVAAPIToneFor(hw, spec.vaapiToneDecision, s.log, &s.vaapiToneLogged)
-			http.Error(w, "transcode failed", http.StatusServiceUnavailable)
-			return
-		}
 		pr, pw := io.Pipe()
 		stderr := newTailBuffer(40)
 		corruption := newDecodeCorruption()
 		var hwDecode bool
 		var args []string
 		var hardwareInit hardwareInitCheck
+		var stderrLines *lineWriter
 		start := func(spec runSpec) (Process, error) {
 			if err := graphFailure(spec); err != nil {
 				return nil, err
@@ -762,8 +764,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			hwDecode = hasHardwareDecode(args)
 			hardwareInit = hardwareInitCheckFor(args)
 			hardwareInit.device = hardwareInit.device || spec.usesHardwarePipeline()
-			initCheck := hardwareInit
-			stderrLines := &lineWriter{fn: func(line string) {
+			stderrLines = &lineWriter{fn: func(line string) {
 				stderr.add(line)
 				if hwDecode {
 					corruption.observe(redactRTXLine(line, spec.Input, spec.commandHeaders()))
@@ -774,20 +775,12 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// backpressures them when the client has enough media.
 			cmd.hardwareLoad, cmd.hardwareDevice, cmd.hardwareTry = spec.hardwareLoad(), spec.Accel.Device, true
 			cmd.hardwareOwner = hardwareOwner{s.m, s.id}
-			cmd.hardwareRejectedParameters = func() bool {
-				stderrLines.Flush()
-				diagnostics := stderr.String()
-				return initCheck.vaapiMapFailed(diagnostics) || skipHardwareCooldown(spec, diagnostics)
-			}
 			cmd.Background = !spec.LiveInput && !spec.Decision.EncodesVideo(spec.Info)
 			return startHardwareCommand(r.Context(), s.m.runner, cmd)
 		}
 		encoding := s.req.Info.Video() != nil && !s.req.Decision.VideoCopy
 		work, err := s.life.runWork(encoding)
 		if err != nil {
-			if finishTone != nil {
-				finishTone(nil)
-			}
 			s.mu.Unlock()
 			_ = pw.Close()
 			_ = pr.Close()
@@ -800,9 +793,6 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			spec.SoftwareDecode = true
 			proc, err = start(spec)
 		}
-		if finishTone != nil {
-			finishTone(proc)
-		}
 		if err != nil {
 			busySoftware := errors.Is(err, errSoftwareEncoderBusy)
 			retry := !busySoftware && spec.usesHardwarePipeline() && r.Context().Err() == nil
@@ -810,7 +800,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if errors.Is(err, errHardwareCapacity) {
 					busy[routeFor(spec.Accel)] = true
 				} else {
-					s.gpuFailover.rejectFor(s.m, spec.Accel, "graphics processor could not start")
+					s.gpuFailover.reject(spec.Accel, "graphics processor could not start")
 				}
 			}
 			s.mu.Unlock()
@@ -834,7 +824,6 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "transcode failed", http.StatusInternalServerError)
 			return
 		}
-		s.m.recordVAAPIToneFor(hw, spec.vaapiToneDecision, s.log, &s.vaapiToneLogged)
 		encoder := "copy"
 		if spec.Decision.EncodesVideo(spec.Info) {
 			encoder, _ = spec.videoEncoder()
@@ -869,7 +858,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			work[0].finish()
 		}()
 		stopCancel := context.AfterFunc(r.Context(), func() { _ = pr.CloseWithError(r.Context().Err()); proc.Stop() })
-		var started atomic.Bool
+		var over atomic.Bool // the wait for the first output
 		var timer *time.Timer
 		var guardDone <-chan string
 		var input io.Reader = pr
@@ -877,20 +866,61 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if hwDecode {
 			reader := &decodePipeReader{PipeReader: pr}
 			input = reader
-			guardDone = watchHTTPDecode(proc, reader, corruption, trackDecodeInput(spec.Input, lease), timeout, stderr)
+			guardDone = watchHTTPDecode(proc, reader, corruption, trackDecodeInput(spec.Input, lease), lease, timeout)
 		} else if timeout > 0 {
-			timer = time.AfterFunc(timeout, func() {
-				if !started.Load() {
-					coolDownHardwareProcess(proc)
-					_ = pr.CloseWithError(errors.New("transcode: HTTP startup stalled"))
-					proc.Stop()
+			first, step := make(chan struct{}), min(time.Second, timeout)
+			clock := inputClock{lease: lease, from: time.Now()}
+			timer = time.AfterFunc(step, func() {
+				<-first // timer is set
+				if over.Load() {
+					return
 				}
+				if clock.since(time.Now()) < timeout {
+					timer.Reset(step)
+					return
+				}
+				_ = pr.CloseWithError(errors.New("transcode: HTTP startup stalled"))
+				proc.Stop()
 			})
+			close(first)
+		}
+		if spec.LiveInput && encoding && spec.usesHardwarePipeline() && !s.m.opts.hardwareOnly && s.req.LiveInputGiven != nil {
+			go func() {
+				tick := time.NewTicker(250 * time.Millisecond)
+				defer tick.Stop()
+				for {
+					select {
+					case <-proc.Done():
+						return
+					case <-tick.C:
+					}
+					if over.Load() || cardIsSilent(s.req.LiveInputGiven, began) {
+						if over.CompareAndSwap(false, true) {
+							_ = pr.CloseWithError(errSilentLiveCard)
+							proc.Stop()
+						}
+						return
+					}
+				}
+			}()
 		}
 		buf := make([]byte, 32*1024)
 		n, readErr := input.Read(buf)
-		if n > 0 {
-			started.Store(true)
+		// A converter can write the file's header and die on the first picture.
+		// Once that has gone out there is no second try.
+		for encoding && n <= httpHeaderBytes && readErr == nil {
+			var more int
+			more, readErr = input.Read(buf[n:])
+			n += more
+		}
+		if encoding && n > 0 && n <= httpHeaderBytes && readErr != nil {
+			if <-proc.Done(); proc.Err() != nil {
+				n = 0
+			}
+		}
+		leftCard := !over.CompareAndSwap(false, true) // see leaveSilentCard
+		if leftCard {
+			n = 0 // whatever came at the last moment, nobody has it yet
 		}
 		if timer != nil {
 			timer.Stop()
@@ -912,7 +942,8 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					s.mu.Unlock()
 				},
 			}
-			if spec.usesHW() {
+			// Only Matroska can be cut between two whole clusters when a card fails.
+			if spec.usesHW() && httpContentType(spec.Info, spec.Decision) == "video/x-matroska" {
 				copyErr = copyHTTPMatroska(fw, io.MultiReader(bytes.NewReader(buf[:n]), input))
 			} else {
 				_, copyErr = fw.Write(buf[:n])
@@ -933,6 +964,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			proc.Stop()
 		}
 		<-proc.Done()
+		stderrLines.Flush() // the last line, which says why it ended, may have no end
 		var reason, trigger string
 		if guardDone != nil {
 			reason = <-guardDone
@@ -944,18 +976,31 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		procErr := proc.Err()
+		if r.Context().Err() == nil && !clientWriteFailed {
+			inputMissed(lease)
+		}
 		s.mu.Lock()
 		current := !s.closed && s.requestSeq == seq
 		streamFailed := current && r.Context().Err() == nil && !clientWriteFailed && (procErr != nil || copyErr != nil)
 		diagnostics := stderr.String()
 		outputFailed := procErr != nil && outputWriteFailure(diagnostics)
 		hardwareFailed := streamFailed && spec.usesHardwarePipeline() && procErr != nil && looksLikeEncoderFailure(diagnostics, spec)
-		if outputFailed {
+		toneStep := s.tone.failed(args, diagnostics)
+		if leftCard {
+			s.forceCPU, hardwareFailed, outputFailed = true, true, false
+			s.log.Warn("the card gives no picture of this channel back; the processor goes on with it", "hwaccel", spec.Accel.Name)
+			s.m.emitTranscodeFallback(s.id, spec.Accel.Name, "", "the card gave no picture of the channel back")
+		} else if outputFailed {
 			s.log.Warn("could not write stream output", "err", procErr)
+		} else if streamFailed && procErr != nil && toneStep != "" {
+			s.tone.leaveCard(toneStep)
+			hardwareFailed = true
+			s.log.Warn(toneStep, "hwaccel", spec.Accel.Name)
+			s.m.emitTranscodeFallback(s.id, spec.Accel.Name, "software_tonemap", toneStep)
 		} else if streamFailed && procErr != nil && hardwareInit.failed(diagnostics) {
 			spec.Features.rejectOpenCLIfNoPlatforms(stderr.String())
 			if spec.usesHardwarePipeline() {
-				s.gpuFailover.rejectFor(s.m, spec.Accel, "hardware device failed")
+				s.gpuFailover.reject(spec.Accel, "hardware device failed")
 				s.gpuFailover.softwareToneOnly = true
 			} else {
 				s.forceCPU = true
@@ -963,7 +1008,6 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			hardwareFailed = true
 		} else if streamFailed && procErr != nil && hwDecode && unsupportedHardwareDecode(diagnostics) {
-			s.m.rememberUnsupportedSource(spec, s.req.ReleaseID)
 			s.softwareDecode = true
 			s.m.emitTranscodeFallback(s.id, spec.Accel.Name, "software_decode", unsupportedDecodeReason)
 			hardwareFailed = true
@@ -977,7 +1021,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else if streamFailed && procErr != nil && n == 0 && hardwareInit.vaapiMapFailed(diagnostics) {
 			s.softwareDecode = true
 			hardwareFailed = true
-		} else if hardwareFailed && decodeInitFailure(stderr.String(), spec) {
+		} else if hardwareFailed && (decodeInitFailure(diagnostics, spec) || n == 0 && !killedFromOutside(procErr) && readerFirst(spec, args, diagnostics)) {
 			if !s.m.tryAlternateDecode(root, &s.gpuFailover, spec, s.id) {
 				s.softwareDecode = true
 			}
@@ -986,7 +1030,11 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			s.log.Warn("progressive hardware decode failed; retrying with software decode", "hwaccel", spec.Accel.Name)
 		} else if hardwareFailed {
-			s.gpuFailover.rejectFor(s.m, spec.Accel, "hardware video processing failed")
+			s.gpuFailover.reject(spec.Accel, "hardware video processing failed")
+		} else if streamFailed && procErr != nil && n == 0 && hwDecode && attempt > 0 && !inputGone(lease) {
+			// Twice for a reason that nobody knows: the processor decodes.
+			s.softwareDecode = true
+			hardwareFailed = true
 		}
 		s.lastAccess = s.m.now()
 		if s.proc == proc {

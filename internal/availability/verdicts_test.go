@@ -108,6 +108,9 @@ func TestSectionLoadsJudgeNoFeedReleaseOnceVerdictsExist(t *testing.T) {
 	// The owner blocks the group: every verdict is judged again, exactly.
 	x.c.Resolver.BlockedGroups = []string{"GRP"}
 	r.UpdateConfig(x.c)
+	if err := restarted.reviewAllCarriedGates(ctx); err != nil {
+		t.Fatal(err)
+	}
 	restarted.clearVisibility()
 	if hidden := restarted.HiddenMovies(ctx); len(hidden) != 1 || hidden[0] != movie.Key {
 		t.Fatalf("a blocked group still unlocked the movie: %v", hidden)

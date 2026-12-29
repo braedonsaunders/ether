@@ -381,6 +381,15 @@ func (s *session) resetSpeed(now time.Time, grace time.Duration) {
 	s.speedMu.Unlock()
 }
 
+func (s *session) resetSpeedAfterRefusal(now time.Time, grace time.Duration) {
+	s.speedMu.Lock()
+	defer s.speedMu.Unlock()
+	s.resetSpeedEvidenceLocked()
+	if until := now.Add(grace); until.After(s.graceUntil) {
+		s.graceUntil = until
+	}
+}
+
 func (s *session) resetSpeedEvidenceLocked() {
 	s.speedEpoch++
 	s.speed.reset()
@@ -598,7 +607,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	}
 	blocked := evidence.blocked
 	if (tracksSeeks || (!hasHLS && decision == core.DecisionDirectPlay)) &&
-		m.checkStartupStarvation(s, g, recovery, blocked, now, startupEpoch) {
+		m.checkStartupStarvation(s, g, recovery, evidence.pending, blocked, evidence.netProgress, now, startupEpoch) {
 		return
 	}
 	m.noteTimelineStall(s, now)
@@ -612,6 +621,16 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 		!evidence.netProgress.After(now.Add(-deadSourceReadTime)) &&
 		!evidence.read.last.After(now.Add(-deadSourceReadTime)) {
 		m.recoverStalledRead(s, g, hls, seekSource, recovery, evidence.pending, now, realPlay)
+		return
+	}
+	m.watchSilentServer(s, g, !hasHLS && decision == core.DecisionDirectPlay, evidence.pending, blocked)
+	if g.refuses(now) {
+		// The source isn't slow, its server refuses. Another copy is looked for already, and
+		// what is measured meanwhile says nothing about the time after.
+		s.resetSpeedAfterRefusal(now, m.opts.SpeedGrace)
+		s.mu.Lock()
+		g.stallTimes = [3]time.Time{}
+		s.mu.Unlock()
 		return
 	}
 	// Timeline stalls are independent evidence. Pulled segments can have a

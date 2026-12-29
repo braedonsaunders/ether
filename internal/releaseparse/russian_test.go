@@ -88,26 +88,25 @@ func episodeRange(first, last int) []int {
 	return out
 }
 
+var cyrillicTitles = []titlesMatchCase{
+	{"Доктор Краснов", "Doktor.Krasnov", true},
+	{"ДОКТОР КРАСНОВ", "Доктор Краснов", true},
+	{"Орёл", "Орел", true},
+	{"Орёл", "Oryol", true},
+	{"Орёл", "Orel", true},
+	{"Доктор Краснов / Doctor Krasnov", "Доктор Краснов", true},
+	{"Доктор Краснов / Doctor Krasnov", "Doctor Krasnov", true},
+	{"Жизнь Щуки", "Zhizn Shchuki", true},
+	{"Холодное сердце", "Kholodnoe serdtse", true},
+	{"Юлия и Яков", "Yuliya i Yakov", true},
+	{"Face / Off", "Face", false},
+	{"Доктор Краснов", "Doktor.Krasnov.2", false},
+	{"Доктор Краснов", "Doktor.Krasnikov", false},
+	{"Доктор Краснов", "Doctor Kracsnov", false},
+}
+
 func TestCyrillicTitleMatching(t *testing.T) {
-	for _, tc := range []struct {
-		a, b string
-		want bool
-	}{
-		{"Доктор Краснов", "Doktor.Krasnov", true},
-		{"ДОКТОР КРАСНОВ", "Доктор Краснов", true},
-		{"Орёл", "Орел", true},
-		{"Орёл", "Oryol", true},
-		{"Орёл", "Orel", true},
-		{"Доктор Краснов / Doctor Krasnov", "Доктор Краснов", true},
-		{"Доктор Краснов / Doctor Krasnov", "Doctor Krasnov", true},
-		{"Жизнь Щуки", "Zhizn Shchuki", true},
-		{"Холодное сердце", "Kholodnoe serdtse", true},
-		{"Юлия и Яков", "Yuliya i Yakov", true},
-		{"Face / Off", "Face", false},
-		{"Доктор Краснов", "Doktor.Krasnov.2", false},
-		{"Доктор Краснов", "Doktor.Krasnikov", false},
-		{"Доктор Краснов", "Doctor Kracsnov", false},
-	} {
+	for _, tc := range cyrillicTitles {
 		if got := TitlesMatch(tc.a, tc.b); got != tc.want {
 			t.Errorf("TitlesMatch(%q,%q)=%v", tc.a, tc.b, got)
 		}

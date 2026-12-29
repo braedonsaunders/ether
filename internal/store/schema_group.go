@@ -15,7 +15,8 @@ import (
 // After a commit that changed the schema, every SQLite connection reads the
 // whole schema again at its next statement, about 80 ms for the 2,000 indexes
 // an upgrade can meet. Sixteen of them do it at once and wait for each other
-// at the driver's one allocator: 1.3 seconds for each, for one commit. An
+// at the driver's one allocator: 1.3 seconds for each and more, for one commit
+// (schema_line.go has them read in turn). An
 // upgrade that built and dropped its indexes one by one made 700 such commits,
 // and Homes took 15 seconds and more.
 //
@@ -61,6 +62,7 @@ func (g *writeGate) watchSchema(ctx context.Context, tx *sql.Tx) (changed func()
 			if after != before {
 				g.schemaChanged.Store(time.Now().UnixNano())
 				g.schemaCommits.Add(1)
+				g.kickSchema()
 			}
 		}
 }
@@ -107,77 +109,6 @@ func droppedObjects(ctx context.Context, q queryer, tables ...string) ([]dropped
 	return out, nil
 }
 
-// dropTurn drops the first of objects in one turn, as many as fit in it, and
-// reports how many. SQLite visits every page of a b-tree it drops, so each is
-// read first, without the writer: from a cold disk that is what takes long, 4.2
-// seconds for one index of 27 MB.
-func dropTurn(ctx context.Context, db *sql.DB, objects []droppedObject) (dropped int, err error) {
-	read := time.Now()
-	ready := 0
-	for _, o := range objects {
-		if ready > 0 && time.Since(read) > schemaReadAhead {
-			break
-		}
-		// Best effort: what stays unread is read by the drop.
-		_ = readObject(ctx, db, o)
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		ready++
-	}
-	if ready == 0 {
-		return 0, nil
-	}
-	_, err = runOnlineStep(ctx, db, func(ctx context.Context, tx *sql.Tx) (bool, error) {
-		began := time.Now()
-		// Writers that queue behind one large drop on a slow machine wait for
-		// it rather than failing at the usual ten seconds.
-		gateOfDB(ctx, db).extendHeld(began.Add(maintenanceHold))
-		for _, o := range objects[:ready] {
-			if dropped > 0 && time.Since(began) > schemaGroupHold {
-				break
-			}
-			if _, err := tx.ExecContext(ctx, o.statement()); err != nil {
-				return false, err
-			}
-			dropped++
-		}
-		return true, nil
-	})
-	if err != nil {
-		return 0, err
-	}
-	return dropped, nil
-}
-
-// readObject reads the b-trees that dropping o visits into memory. It sums rather than counts:
-// SQLite answers COUNT(*) from the smallest index of the table, whatever index
-// the statement names.
-func readObject(ctx context.Context, q queryer, o droppedObject) error {
-	objects := []droppedObject{o}
-	if o.index == "" {
-		// The indexes that keep a table's PRIMARY KEY and UNIQUE go with it.
-		keys, err := keyIndexes(ctx, q, o.table)
-		if err != nil {
-			return err
-		}
-		for _, key := range keys {
-			objects = append(objects, droppedObject{table: o.table, index: key})
-		}
-	}
-	for _, o := range objects {
-		read, err := objectRead(ctx, q, o)
-		if err != nil {
-			return err
-		}
-		var rows sql.NullInt64
-		if err := q.QueryRowContext(ctx, read).Scan(&rows); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // keyIndexes lists the indexes SQLite made for table's own constraints. They
 // have no statement, and cannot be dropped alone.
 func keyIndexes(ctx context.Context, q queryer, table string) ([]string, error) {
@@ -197,68 +128,83 @@ func keyIndexes(ctx context.Context, q queryer, table string) ([]string, error) 
 	return out, rows.Err()
 }
 
-func objectRead(ctx context.Context, q queryer, o droppedObject) (string, error) {
-	from := quoteIdent(o.table) + ` NOT INDEXED`
-	if o.index != "" {
-		var ddl sql.NullString
-		if err := q.QueryRowContext(ctx, `SELECT sql FROM main.sqlite_schema WHERE type='index' AND name=? COLLATE NOCASE`, o.index).Scan(&ddl); err != nil {
-			return "", err
-		}
-		// A partial index can only be read with its own terms.
-		from = quoteIdent(o.table) + ` INDEXED BY ` + quoteIdent(o.index) + ` ` + indexCondition(ddl.String)
-	}
-	return `SELECT SUM(1) FROM main.` + from, nil
-}
-
-// indexCondition is what follows the columns in a CREATE INDEX: the WHERE of a
-// partial index, or nothing.
-func indexCondition(ddl string) string {
-	depth, at := 0, 0
-	for _, part := range splitSQL(ddl) {
-		if part.code {
-			for i := range len(part.text) {
-				switch part.text[i] {
-				case '(':
-					depth++
-				case ')':
-					if depth--; depth == 0 {
-						return strings.TrimSpace(ddl[at+i+1:])
-					}
-				}
-			}
-		}
-		at += len(part.text)
-	}
-	return ""
-}
-
-// DropSQLiteTablesTurn takes a turn toward dropping tables (dropTurn) and
-// reports whether none is left.
+// DropSQLiteTablesTurn takes a turn toward taking tables out that nobody uses any more
+// (retireBatch) and reports whether none is left. With ErrOnlinePutOff the turn did nothing,
+// and is to be taken again later. A start must not wait for that: see RetireSQLiteTables.
 func DropSQLiteTablesTurn(ctx context.Context, db *sql.DB, tables ...string) (bool, error) {
-	objects, err := droppedObjects(ctx, db, tables...)
-	if err != nil || len(objects) == 0 {
-		return err == nil, err
+	for _, table := range tables {
+		exists, err := sqliteTableExists(ctx, db, table)
+		if err != nil {
+			return false, err
+		}
+		if !exists {
+			continue
+		}
+		// They would run for each row, and a drop runs none.
+		var trigger string
+		err = db.QueryRowContext(ctx, `SELECT name FROM main.sqlite_schema WHERE type='trigger' AND tbl_name=? COLLATE NOCASE LIMIT 1`, table).Scan(&trigger)
+		if err == nil {
+			_, err = runOnlineStep(ctx, db, func(ctx context.Context, tx *sql.Tx) (bool, error) {
+				_, err := tx.ExecContext(ctx, `DROP TRIGGER IF EXISTS main.`+quoteIdent(trigger))
+				return true, err
+			})
+			return false, err
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+		if g := gateOfDB(ctx, db); g != nil && ctx.Value(chunkPaceKey{}) == nil {
+			ctx = withChunkPace(ctx, g.swapPace(table))
+		}
+		if _, err := retireBatch(ctx, db, table); err != nil {
+			return false, err
+		}
+		return false, nil
 	}
-	n, err := dropTurn(ctx, db, objects)
-	return err == nil && n == len(objects), err
+	return true, nil
 }
 
-// DropSQLiteTables is a turn of it in the caller's transaction.
+// DropSQLiteTables takes tables out in the caller's transaction and reports whether it is
+// done. In a chunk of an online upgrade they only get the name of a retired table, which
+// takes a moment, and go afterwards in turns of their own (resumeSwaps). Elsewhere nobody
+// waits, and they are dropped.
 func DropSQLiteTables(ctx context.Context, tx *sql.Tx, tables ...string) (bool, error) {
-	objects, err := droppedObjects(ctx, tx, tables...)
-	if err != nil {
-		return false, err
-	}
-	began := time.Now()
-	for i, o := range objects {
-		if i > 0 && time.Since(began) > schemaGroupHold {
-			return false, nil
-		}
-		if _, err := tx.ExecContext(ctx, o.statement()); err != nil {
+	online := ctx.Value(chunkPaceKey{}) != nil
+	restore := func() error { return nil }
+	if online {
+		var err error
+		if restore, err = legacyAlterTable(ctx, tx); err != nil {
 			return false, err
 		}
 	}
-	return true, nil
+	err := func() error {
+		for _, table := range tables {
+			if exists, err := sqliteTableExists(ctx, tx, table); err != nil {
+				return err
+			} else if !exists {
+				continue
+			}
+			if online {
+				if left, err := sqliteTableExists(ctx, tx, newTableSwap(table).retired); err != nil {
+					return err
+				} else if left {
+					return errOnlinePutOff // of the last time
+				}
+				if err := retireSQLiteTable(ctx, tx, table); err != nil {
+					return err
+				}
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `DROP TABLE main.`+quoteIdent(table)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}()
+	if rerr := restore(); err == nil {
+		err = rerr
+	}
+	return err == nil, err
 }
 
 // groupTurn runs, in one commit, what the index-only steps can do in one turn:
@@ -299,7 +245,7 @@ func (p *onlineUpgrade) groupTurn(ctx context.Context, db *sql.DB) (bool, error)
 	sizes := map[string]int64{}
 	left := schemaGroupHold
 	for _, s := range steps {
-		done, err := indexOpsDone(ctx, db, s.ops)
+		done, err := s.opsDone(ctx, db)
 		if err != nil {
 			return p.ungroup(ctx, err)
 		}
@@ -343,8 +289,8 @@ func (p *onlineUpgrade) groupTurn(ctx context.Context, db *sql.DB) (bool, error)
 	if len(drops) == 0 {
 		return false, nil
 	}
-	n, err := dropTurn(ctx, db, drops)
-	return n != 0, err
+	n, more, err := dropTurn(ctx, db, drops)
+	return n != 0 || more, err
 }
 
 // ungroup ends the grouping: one of the steps cannot be done, and some may have
@@ -400,6 +346,9 @@ func (p *onlineUpgrade) buildGroup(ctx context.Context, db *sql.DB, builds []onl
 				return false, fmt.Errorf("read %s before building %s: %w", op.table, op.name, err)
 			}
 		}
+	}
+	if err := p.gate.awaitSaves(ctx); err != nil {
+		return false, err
 	}
 	var names []string
 	var held time.Duration

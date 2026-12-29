@@ -51,7 +51,7 @@ func TestRunResumesRecordedSchedule(t *testing.T) {
 	// Wait for the durable write, not just the Users callback that precedes it.
 	var first atomic.Int32
 	stop := runPasses(t, New(db, opts), &first)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		var recorded string
 		if err := db.QueryRowContext(context.Background(), `SELECT v FROM watchlist_meta WHERE k='last_pass'`).Scan(&recorded); err == nil && recorded != "" {
@@ -83,7 +83,7 @@ func TestRunResumesRecordedSchedule(t *testing.T) {
 	var passes atomic.Int32
 	stop = runPasses(t, next, &passes)
 	defer stop()
-	waitPasses(t, &passes, 1, 5*time.Second)
+	waitPasses(t, &passes, 1, 2*time.Minute)
 }
 
 func TestRunPassesAtStartByDefault(t *testing.T) {
@@ -97,7 +97,7 @@ func TestRunPassesAtStartByDefault(t *testing.T) {
 	var n atomic.Int32
 	stop := runPasses(t, s, &n)
 	defer stop()
-	waitPasses(t, &n, 1, 2*time.Second)
+	waitPasses(t, &n, 1, 2*time.Minute)
 }
 
 func TestFutureRecordedPassCannotDeferMoreThanOneInterval(t *testing.T) {

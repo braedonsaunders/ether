@@ -105,7 +105,7 @@ func TestReconcileBindWithoutPublication(t *testing.T) {
 		if tc.inline {
 			by = inline(renew(t, s, clock, j))
 		}
-		in := Settlement{DispatchID: d.ID, Reading: complete(at, ItemUsable, "T1"), SentBy: sentBy(d.AuthorizedAt)}
+		in := Settlement{DispatchID: d.ID, Reading: complete(at, ItemUsable, "T1"), Claim: ownClaim(d, "T1"), SentBy: sentBy(d.AuthorizedAt)}
 		out, err := s.SettleDispatch(ctx, by, in, park)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
@@ -187,6 +187,7 @@ func TestReconcileRecoveryFloor(t *testing.T) {
 					}
 					in := ev.in(d, testEpoch.Add(read))
 					in.DispatchID, in.SentBy = d.ID, sentBy(d.AuthorizedAt)
+					in.Claim = ownClaim(d, in.Reading.ItemID)
 					out, err := s.SettleDispatch(ctx, by, in, park)
 					if err != nil {
 						t.Fatalf("%s: %v", ev.name, err)
@@ -460,9 +461,10 @@ func TestReconcileSelectionInterrupted(t *testing.T) {
 
 // A dispatch whose selections are spent is never resumed: whatever asks
 // for a selection (an interrupted receipt, or a reading of the item waiting
-// for one), the row is followed read-only, stays open, is charged once and
-// is read again no sooner than a download recheck and the backoff from
-// authorization. A recorded selection alone cannot authorize recovery.
+// for one), the row is charged once. A reading that still shows the item
+// waiting ends the add as failed; the owner's own settlement follows it
+// read-only and has it read again no sooner than a download recheck and the
+// backoff from authorization. A recorded selection alone cannot authorize recovery.
 func TestReconcileSpentSelections(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
@@ -471,6 +473,7 @@ func TestReconcileSpentSelections(t *testing.T) {
 		for _, inlineCaller := range []bool{false, true} {
 			for _, receipt := range []bool{false, true} {
 				n++
+				ends := spent && !inlineCaller && !receipt
 				clock.db = testEpoch
 				j, d := openAdd(t, s, clock, n)
 				must(s.BindSelection(ctx, d.ID, "T1", []string{"1"}))
@@ -509,12 +512,16 @@ func TestReconcileSpentSelections(t *testing.T) {
 						}
 					case !spent && (out.Decision.Action != DispatchResume || row.State != DispatchSelecting):
 						t.Errorf("%s: %v %s", name, out.Decision.Action, row.State)
+					case ends:
+						if j := must(s.Job(ctx, j.ID)); out.Decision.Action != DispatchClose || open || j.Adds != 1 || !Spent(j.Attempts, d.ReleaseID, d.ContentKey) {
+							t.Errorf("%s: %v open=%v, job %+v", name, out.Decision.Action, open, j)
+						}
 					case spent && (out.Decision.Action != DispatchFollow || !open || row.State != DispatchPending || row.ItemID != "T1" || !row.Charged || row.ReadAt.Before(floor)):
 						t.Errorf("%s: %v open=%v row %+v, read at +%v, want at least +%v", name, out.Decision.Action, open, row, row.ReadAt.Sub(clock.db), floor.Sub(clock.db))
 					case must(s.Job(ctx, j.ID)).Adds != 1:
 						t.Errorf("%s: adds %d", name, must(s.Job(ctx, j.ID)).Adds)
 					}
-					if !spent {
+					if !spent || ends {
 						break
 					}
 				}
@@ -607,5 +614,77 @@ func TestReconcileTitleDispatches(t *testing.T) {
 	_ = must(db.ExecContext(ctx, `UPDATE keep_bindings SET title_key=? WHERE keep_id=?`, key, j.KeepID))
 	if got, stale := ids(j.KeepID, key), ids(j.KeepID, old); !slices.Equal(got, []string{d.ID}) || len(stale) != 0 {
 		t.Fatalf("after a re-key: new key %v, old key %v", got, stale)
+	}
+}
+
+// RestampDispatch: a row without its authorization time gets the latest
+// time its add could still leave (now plus the send bound) and its first
+// reading a minute after that; a stamp that converts and is set is kept;
+// a row that still does not decode, or does not name its account and
+// content, is refused and left exactly as it was; a running job's row is
+// refused; only the leader restamps; it never closes or charges.
+func TestRestampDispatch(t *testing.T) {
+	s, db, clock := newTestStore(t)
+	ctx := t.Context()
+	idle := func(d Dispatch) {
+		_ = must(db.ExecContext(ctx, `UPDATE keep_jobs SET status='queued',owner_node='',lease_until=0 WHERE id=?`, d.JobID))
+	}
+	stamps := func(d Dispatch) (authorized, read int64) {
+		check(t, db.QueryRowContext(ctx, `SELECT authorized_at,read_at FROM keep_dispatches WHERE dispatch_id=?`, d.ID).Scan(&authorized, &read))
+		return
+	}
+	for i, tc := range []struct {
+		name    string
+		corrupt string // an UPDATE of the row's other columns
+		running bool
+		err     error
+		kept    bool // the stored authorization time stays
+	}{
+		{name: "no authorization time", corrupt: `authorized_at=0`},
+		{name: "a negative authorization time", corrupt: `authorized_at=-5`},
+		{name: "an update time that does not convert, stamp kept", corrupt: `updated_at='later'`, kept: true},
+		{name: "a flag that does not convert", corrupt: `authorized_at=0,private=2`, err: ErrUncheckable},
+		{name: "no account", corrupt: `authorized_at=0,account_fp=''`, err: ErrUncheckable},
+		{name: "no v1 hash", corrupt: `authorized_at=0,content_key='abc'`, err: ErrUncheckable},
+		{name: "running job", corrupt: `authorized_at=0`, running: true, err: ErrStale},
+	} {
+		clock.db = testEpoch
+		_, d := openAdd(t, s, clock, int64(5800+i))
+		if !tc.running {
+			idle(d)
+		}
+		if tc.corrupt == `updated_at='later'` && store.DialectOf(db) == store.Postgres {
+			continue // a typed column there refuses text
+		}
+		_ = must(db.ExecContext(ctx, `UPDATE keep_dispatches SET `+tc.corrupt+` WHERE dispatch_id=?`, d.ID))
+		authorized, _ := stamps(d)
+		clock.db = testEpoch.Add(time.Hour)
+		before := snapshot(t, db)
+		got, err := s.RestampDispatch(ctx, leader, d.ID)
+		switch {
+		case !errors.Is(err, tc.err):
+			t.Fatalf("%s: %v, want %v", tc.name, err, tc.err)
+		case err != nil && snapshot(t, db) != before:
+			t.Fatalf("%s: refused but changed the rows", tc.name)
+		case err != nil:
+			continue
+		}
+		wantAt := clock.db.Add(DispatchSendBound).UnixMilli()
+		if tc.kept {
+			wantAt = authorized
+		}
+		a, r := stamps(d)
+		if a != wantAt || r != max(wantAt+DispatchReadAfter.Milliseconds(), clock.db.UnixMilli()+1) || ms(got.AuthorizedAt) != a || got.Unreadable || got.Charged {
+			t.Fatalf("%s: stamped %d reads %d (%+v)", tc.name, a, r, got)
+		}
+		if open := must(s.TitleDispatches(ctx, d.KeepID, d.TitleKey)); len(open) != 1 || !open[0].Stamped() {
+			t.Fatalf("%s: open %+v", tc.name, open)
+		}
+	}
+	if _, err := s.AsLeader("b", 7).RestampDispatch(ctx, Settler{Node: "a"}, "x"); !errors.Is(err, ErrNotLeader) {
+		t.Fatal(err)
+	}
+	if _, err := s.RestampDispatch(ctx, leader, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
 	}
 }

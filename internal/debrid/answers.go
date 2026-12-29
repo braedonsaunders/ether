@@ -45,6 +45,7 @@ const (
 	answerLimit         = 4096
 	answerFilesLimit    = 64 << 10
 	answerHoldTTL       = 6 * time.Hour
+	answerBlockedTTL    = 7 * 24 * time.Hour
 	answerCached        = "cached"
 	answerCold          = "cold"
 	answerBlockedHash   = "blocked_hash"
@@ -93,6 +94,17 @@ type answerStore struct {
 	db         *sql.DB
 	queueFiles func(answerFileWrite)
 	queuePace  func(*accountPacer)
+	soon       func(ctx context.Context, key string, write func(context.Context) error) error
+	waits      func(key string) bool
+}
+
+// waits reports whether an answer is in memory only for now: what is stored is older.
+func (p *accountPacer) waits(key answerKey) bool {
+	return p.answers != nil && p.answers.waits != nil && p.answers.waits(p.laterKey(key))
+}
+
+func (p *accountPacer) laterKey(key answerKey) string {
+	return "answer/" + p.identity + "/" + key.hash + "/" + key.file
 }
 
 func (p *accountPacer) answer(ctx context.Context, key answerKey, now time.Time) learnedAnswer {
@@ -102,6 +114,16 @@ func (p *accountPacer) answer(ctx context.Context, key answerKey, now time.Time)
 	}
 	var a learnedAnswer
 	var missing bool
+	if p.waits(key) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.learned != nil {
+			if a, _ = p.learned.Get(key); now.Before(a.expires) {
+				return a
+			}
+		}
+		return learnedAnswer{}
+	}
 	if p.answers != nil && p.answers.db != nil {
 		var at int64
 		var files string
@@ -181,6 +203,14 @@ WHERE account=? AND file_key='' AND expires_at>? AND info_hash IN (`+store.Place
 		return out
 	}
 	for _, hash := range keys {
+		if key := (answerKey{hash: hash}); p.waits(key) {
+			if a, _ := p.learned.Get(key); a.verdict != "" && now.Before(a.expires) {
+				out[hash] = a
+			} else {
+				delete(out, hash)
+			}
+			continue
+		}
 		if _, ok := out[hash]; ok {
 			continue
 		}
@@ -231,7 +261,7 @@ func (p *accountPacer) writeAnswer(ctx context.Context, key answerKey, a learned
 			a.expires = now.Add(answerHoldTTL)
 		}
 	case answerBlockedHash, answerBlockedFile:
-		a.expires = now.Add(7 * 24 * time.Hour)
+		a.expires = now.Add(answerBlockedTTL)
 	}
 	files, _ := json.Marshal(a.files)
 	if len(files) > answerFilesLimit {
@@ -287,11 +317,20 @@ func (p *accountPacer) writeAnswer(ctx context.Context, key answerKey, a learned
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	if p.persistAnswer(ctx, p.answers.db, key, a, stored) == nil && a.fileFill != "" {
-		p.answers.queueFiles(answerFileWrite{
-			account: p.identity, key: key, expected: a.fileFill, files: string(files),
-		})
+	write := func(ctx context.Context) error {
+		err := p.persistAnswer(ctx, p.answers.db, key, a, stored)
+		if err == nil && a.fileFill != "" {
+			p.answers.queueFiles(answerFileWrite{
+				account: p.identity, key: key, expected: a.fileFill, files: string(files),
+			})
+		}
+		return err
 	}
+	if p.answers.soon == nil {
+		_ = write(ctx)
+		return
+	}
+	_ = p.answers.soon(ctx, p.laterKey(key), write)
 }
 
 func (p *accountPacer) cacheAnswerLocked(key answerKey, a learnedAnswer, now time.Time) {
@@ -336,7 +375,7 @@ func fileAnswerKey(hash, path string, size int64, id string) answerKey {
 
 // Allow a provider operation (45 seconds) and two one-minute list
 // refreshes before retrying an ambiguous send. A miss does not renew it.
-const keepSendWindow = 3 * time.Minute
+const keepSendWindow = core.KeepSendWindow
 const keepSendLimit = 256
 
 // The caller holds p.mu. Never evict live evidence to admit a new add.
@@ -344,6 +383,17 @@ func (p *accountPacer) pruneKeepSends(now time.Time) {
 	maps.DeleteFunc(p.keepSends, func(_ string, at time.Time) bool {
 		return !now.Before(at.Add(keepSendWindow))
 	})
+}
+
+// keepUnanswered reports a Keep add of the hash whose answer is missing.
+func (p *accountPacer) keepUnanswered(hash string) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	at, sent := p.keepSends[strings.ToLower(hash)]
+	return sent && p.clock().Before(at.Add(keepSendWindow))
 }
 
 type hashOwnerKey struct{}
@@ -432,7 +482,12 @@ func (o *hashOwner) reconcile(ctx context.Context, req *AcquireRequest) error {
 	if req.TorrentID == "" {
 		var id string
 		var err error
-		switch provider := req.provider.(type) {
+		provider := req.provider
+		if keepSent(ctx) && keepFinds(provider) {
+			id, err = keepProgress(ctx, provider, o.hash)
+			provider = nil
+		}
+		switch provider := provider.(type) {
 		case *realDebrid:
 			if since.IsZero() {
 				since = time.Unix(0, 0)
@@ -662,7 +717,7 @@ func (p *accountPacer) acquireLocked(ctx context.Context, req AcquireRequest, no
 		keepNoteAnswer(ctx, err) // answered from memory: a Keep refusal from here on
 		return nil, err
 	}
-	if a.torrentID != "" && req.TorrentID == "" {
+	if a.torrentID != "" && a.torrentID != req.leftover && req.TorrentID == "" {
 		req.TorrentID = a.torrentID
 		p.noteRemembered()
 	}
@@ -674,9 +729,12 @@ func (p *accountPacer) acquireLocked(ctx context.Context, req AcquireRequest, no
 		files = answerFiles(raw)
 		f, err := choose(raw)
 		chosen = f
-		if err == nil && p.answer(ctx, fileAnswerKey(req.InfoHash, f.Path, f.Size, f.ID), now()).verdict == answerBlockedFile {
-			p.noteRemembered()
-			return File{}, ErrBlockedFile
+		if err == nil {
+			if a := p.answer(ctx, fileAnswerKey(req.InfoHash, f.Path, f.Size, f.ID), now()); a.verdict == answerBlockedFile {
+				p.noteRemembered()
+				keepNoteBlocked(ctx, a.expires)
+				return File{}, ErrBlockedFile
+			}
 		}
 		return f, err
 	}
@@ -698,7 +756,9 @@ func (p *accountPacer) acquireLocked(ctx context.Context, req AcquireRequest, no
 		if a.verdict != answerCached || a.torrentID != got.TorrentID || !slices.Equal(a.files, files) || a.expires.Sub(at) <= time.Hour {
 			p.writeAnswer(ctx, key, learnedAnswer{verdict: answerCached, torrentID: got.TorrentID, files: files}, at)
 		}
-	case keepRefusedHere(ctx, err):
+	case errors.Is(err, errKeepItemFailed) && req.TorrentID != "" && req.TorrentID == a.torrentID:
+		p.writeAnswer(ctx, key, learnedAnswer{}, now())
+	case keepTellsPlayNothing(ctx, err):
 		// A Keep refusal is remembered by Keep alone (keep_refusals.go).
 	case errors.Is(err, ErrBlockedFile) && chosen.ID != "":
 		file := fileAnswerKey(req.InfoHash, chosen.Path, chosen.Size, chosen.ID)

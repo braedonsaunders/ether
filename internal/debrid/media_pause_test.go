@@ -351,12 +351,16 @@ func TestStoredFilmPlaysWhileTheAccountRefuses(t *testing.T) {
 		}
 		return nil
 	}
-	src, err := open().Open(t.Context(), rel.ID, raw)
+	first := open()
+	src, err := first.Open(t.Context(), rel.ID, raw)
 	if err != nil {
 		t.Fatal(err)
 	}
 	readAll(t, src)
 	src.Close()
+	if err := first.Close(); err != nil { // the last blocks are on the disk then
+		t.Fatal(err)
+	}
 
 	entry := h.svc.active()[0]
 	entry.api = &accountPacer{kind: entry.config().Kind, now: time.Now, until: time.Now().Add(5 * time.Minute)}

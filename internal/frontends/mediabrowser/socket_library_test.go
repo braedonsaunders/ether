@@ -59,3 +59,63 @@ func TestSocketLibraryChangedNamesTheWatchlistFolder(t *testing.T) {
 		t.Fatalf("%s", b)
 	}
 }
+
+// Jellyfin's Kotlin apps refuse a LibraryChanged that lacks any of these keys,
+// and Jellyfin for Android TV closes on it, so the raw keys are read here.
+func TestSocketLibraryChangedCarriesEveryRequiredField(t *testing.T) {
+	viewer := &frontend.Viewer{ID: 1}
+	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}
+	events := make(socketEvents, 1)
+	inst, err := (Jellyfin{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: ident, Events: events})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(inst.Handler())
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/socket?api_key=grant", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	if _, _, err = c.Read(ctx); err != nil {
+		t.Fatal(err)
+	}
+	item := core.MovieKey(3)
+	for _, tc := range []struct {
+		name  string
+		event frontend.Event
+		named string
+	}{
+		{"added item", frontend.Event{Type: "LibraryChanged", Item: item}, "ItemsAdded"},
+		{"updated item", frontend.Event{Type: "LibraryChanged", Item: item, Cause: frontend.EventCauseItemUpdated}, "ItemsUpdated"},
+		{"watchlist row", frontend.Event{Type: "LibraryChanged", ViewerID: 1, Item: item, RowIDs: []string{"watchlist.saved"}}, "ItemsUpdated"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events <- tc.event
+			_, b, err := c.Read(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var msg struct {
+				MessageType string
+				Data        map[string]json.RawMessage
+			}
+			if err := json.Unmarshal(b, &msg); err != nil || msg.MessageType != "LibraryChanged" {
+				t.Fatalf("%v: %s", err, b)
+			}
+			if got := string(msg.Data["IsEmpty"]); got != "false" {
+				t.Errorf("IsEmpty = %q, want false: %s", got, b)
+			}
+			if got, want := string(msg.Data[tc.named]), `["`+ids.RatingKeyGUID(item)+`"]`; got != want {
+				t.Errorf("%s = %s, want %s", tc.named, got, want)
+			}
+			for _, key := range []string{"ItemsAdded", "ItemsUpdated", "ItemsRemoved", "FoldersAddedTo", "FoldersRemovedFrom", "CollectionFolders"} {
+				if !strings.HasPrefix(string(msg.Data[key]), "[") {
+					t.Errorf("%s = %q, want a list: %s", key, msg.Data[key], b)
+				}
+			}
+		})
+	}
+}

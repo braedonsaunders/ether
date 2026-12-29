@@ -96,11 +96,23 @@ func (s *Service) readyChannelFromMode(ctx context.Context, req core.ResolveRequ
 	profile := SelectProfileForTitle(s.qualityCfg(), req.Client, req.User, req.Title, s.membershipFor(ctx, req.Title))
 	uhdOpening := req.Client.ChannelPreloadMaxHeight() == 2160
 
-	publication := releasepolicy.MoviePublicationFor(req.Title, s.now())
+	doubted := map[string]bool{}
+	uses := s.copyUses(ctx, req.Title, nil, results, nil, nil)
+	s.openFilmUses(ctx, req.Title, results, uses)
+	for i, use := range uses {
+		doubted[results[i].ID] = doubted[results[i].ID] || doubtedCopy(use) != ""
+	}
+	if req.Title.Type == core.TypeMovie {
+		fresh := releasepolicy.MoviePublicationFor(req.Title, s.now()).FirstYear
+		for _, r := range results {
+			doubted[r.ID] = doubted[r.ID] || releasepolicy.RecordedInCinema(r) || fresh && releasepolicy.NearlyFits(req.Title, r) == releasepolicy.NameLoose
+		}
+		ctx = context.WithValue(ctx, filmEvidenceKey{}, results)
+	}
 	eligible := func(r core.Release, requireVerified bool) bool {
 		if explicitPrefer && r.ID != req.Prefer || exclude[r.ID] || excludedByRelease(req.ExcludeReleases, r) ||
 			r.Size <= 0 || r.Info.FullSeason || s.isBadRelease(r) || s.recentlyFailedRelease(r) ||
-			!s.ChannelSourceAllowed(ctx, r, req.Client, req.Title) || publication.Reject(r) != "" {
+			!s.ChannelSourceAllowed(ctx, r, req.Client, req.Title) || doubted[r.ID] {
 			return false
 		}
 		if uhdOpening && (max(r.Info.Height, releaseparse.Parse(r.Name).Height) < 2160 ||

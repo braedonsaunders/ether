@@ -514,7 +514,16 @@ func (c *Catalog) VisibleForLibraryContext(ctx context.Context, f core.Filter, u
 	}
 	return c.strictVisible(ctx, p, strict, t)
 }
+
+// viewerPaging makes f the filter of what a page shows this viewer.
 func (c *Catalog) viewerPaging(ctx context.Context, f core.Filter) core.Filter {
+	f = c.viewerScope(ctx, f)
+	f.SearchRestricted = f.SearchRestricted || core.CatalogViewerRestricted(ctx) && c.rulesNeedDetails(ctx, f)
+	return f
+}
+
+// viewerScope names the viewer in f and the revision of their rules.
+func (c *Catalog) viewerScope(ctx context.Context, f core.Filter) core.Filter {
 	f.CatalogCandidates = core.CatalogCandidates(ctx)
 	if id := core.CatalogViewerID(ctx); id != 0 {
 		f.CatalogViewerID = id
@@ -523,6 +532,17 @@ func (c *Catalog) viewerPaging(ctx context.Context, f core.Filter) core.Filter {
 	f.CatalogRuleRevision = c.viewerRules.entries[f.CatalogViewerID].revision
 	c.viewerRules.RUnlock()
 	return f
+}
+
+// rulesNeedDetails reports whether f's rules can meet a stored title that they cannot
+// judge. Only then does a limited viewer have other pages and totals than everybody else
+// under the same rules, and only then may the filter, which names both, say so.
+func (c *Catalog) rulesNeedDetails(ctx context.Context, f core.Filter) bool {
+	if f.CatalogCandidates {
+		return false
+	}
+	policy := c.libraryViewerPolicy(ctx, f, f.CatalogViewerID, f.SearchVisibility)
+	return !policy.Passive() && policy.SQLUndecidable() != "0=1"
 }
 
 func (c *Catalog) ViewerRulesRevision(u *core.User) int64 {

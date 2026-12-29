@@ -2,7 +2,9 @@ package playback
 
 import (
 	"context"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -68,5 +70,52 @@ func TestCopiesOpenTogetherAfterUncheckedLeadFails(t *testing.T) {
 	defer mu.Unlock()
 	if most != failoverRaceWidth {
 		t.Fatalf("%d copies opened at once, want %d", most, failoverRaceWidth)
+	}
+}
+
+// unansweredChecks picks a copy after its check got no answer. Any further question gets
+// none either.
+type unansweredChecks struct {
+	*fakeResolver
+	asked atomic.Int32
+	old   bool // the copy was picked before the other one broke
+	now   func() time.Time
+}
+
+func (r *unansweredChecks) Resolve(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
+	res, err := r.fakeResolver.Resolve(ctx, req)
+	if err == nil {
+		res.DeferredPlaybackHealth, res.UnverifiedPlaybackFallback, res.ResolvedAt = true, true, r.now()
+		if r.old {
+			res.ResolvedAt = r.now().Add(-time.Minute)
+		}
+	}
+	return res, err
+}
+
+func (r *unansweredChecks) VerifyPlaybackResolution(context.Context, *core.Resolution) error {
+	r.asked.Add(1)
+	return context.DeadlineExceeded
+}
+
+func (*unansweredChecks) CheckDeferredPlaybackHealth(*core.Resolution) {}
+
+// One copy of the film broke and the provider answers no check. The copy that is picked
+// next was asked afresh a moment ago: it opens instead of being asked again.
+func TestAnUnansweredCopyOpensAfterAnotherBroke(t *testing.T) {
+	for _, old := range []bool{false, true} {
+		t.Run(fmt.Sprintf("picked before the other one broke %t", old), func(t *testing.T) {
+			checks := &unansweredChecks{old: old}
+			h := newHarness(t, []*fakeRelease{mkv("broken", 20_000, time.Minute), mkv("B", 20_000, time.Minute)}, []string{"B"}, func(h *harness, _ *Options) {
+				checks.fakeResolver = h.resolver
+				h.testEngine, h.testResolver = &contextEngine{h.engine}, checks
+			})
+			checks.now = h.m.now
+			h.m.rememberOpenFailure(&session{ident: identity{key: movieKey}}, core.Release{ID: "broken"}, core.ErrArticleMissing)
+			ps, err := h.m.PrepareSurface(core.WithExplicitPlay(t.Context()), owner, movieKey, defaultCaps("unanswered"), "", false)
+			if plays := err == nil && ps.Resolution.Release.ID == "B"; plays == old || (checks.asked.Load() > 0) != old {
+				t.Fatalf("Play = %+v, %v, asked %d times again", ps, err, checks.asked.Load())
+			}
+		})
 	}
 }

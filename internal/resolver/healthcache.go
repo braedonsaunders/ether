@@ -22,22 +22,29 @@ const (
 	failedUncachedTTL = 30 * time.Minute
 )
 
+type failedHealthMark struct {
+	at   time.Time
+	copy string // NZB content, "" when unknown
+}
+
 // Failed sources are skipped briefly, so retries reach lower-ranked releases
 // instead of probing the same DMCA'd articles again. This is not MarkBad: a new
 // provider, a repair or a recovered feed can make the source usable later.
-func (s *Service) noteFailedHealth(releaseID string) {
+// contentKeys name the copy, for those a caller knows before the release is linked to it.
+func (s *Service) noteFailedHealth(releaseID string, contentKeys ...string) {
 	if releaseID == "" {
 		return
 	}
 	now := s.now()
+	mark := failedHealthMark{at: now, copy: copyOf(append(slices.Clip(contentKeys), s.idContentKeys(releaseID)...))}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.failedHealth == nil {
-		s.failedHealth = make(map[string]time.Time)
+		s.failedHealth = make(map[string]failedHealthMark)
 	}
 	if len(s.failedHealth) >= 10_000 {
-		for id, at := range s.failedHealth {
-			if now.Sub(at) >= failedHealthTTL {
+		for id, m := range s.failedHealth {
+			if now.Sub(m.at) >= failedHealthTTL {
 				delete(s.failedHealth, id)
 			}
 		}
@@ -45,14 +52,21 @@ func (s *Service) noteFailedHealth(releaseID string) {
 			clear(s.failedHealth)
 		}
 	}
-	s.failedHealth[releaseID] = now
+	s.failedHealth[releaseID] = mark
+}
+
+// recordCheckFailed notes for a short time that rel's payload did not pass its check.
+func (s *Service) recordCheckFailed(ctx context.Context, rel core.Release, payload []byte, contentKeys ...string) {
+	if !s.fileFailed(ctx, rel, payload) {
+		s.noteFailedHealth(rel.ID, contentKeys...)
+	}
 }
 
 func (s *Service) recentlyFailedHealth(releaseID string) bool {
 	s.mu.RLock()
-	at, ok := s.failedHealth[releaseID]
+	m, ok := s.failedHealth[releaseID]
 	s.mu.RUnlock()
-	return ok && s.now().Sub(at) < failedHealthTTL
+	return ok && s.now().Sub(m.at) < failedHealthTTL
 }
 
 func uncachedTorrentKeys(rel core.Release) []string {
@@ -243,7 +257,8 @@ func (s *Service) runHealthCheck(ctx context.Context, releaseID string, payload 
 // validation, including optimistic starts and direct failover alternates.
 func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolution) error {
 	ctx = context.WithValue(ctx, requestBookkeepingKey{}, true)
-	if res.HealthVerified || s.health == nil {
+	doubted := !core.HealthSince(ctx).IsZero()
+	if res.HealthVerified && !doubted || s.health == nil {
 		return nil
 	}
 	id := res.Release.ID
@@ -255,7 +270,7 @@ func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolu
 	if usenet && rel.ContentID == "" {
 		rel.ContentID = nzb.ContentID(res.NZB)
 	}
-	bad := s.isBadRelease(rel) || s.recentlyFailedRelease(rel)
+	bad := s.barred(ctx, rel, res.NZB)
 	if !core.IsOwnerPinnedRelease(ctx, id) {
 		if bad {
 			return core.ErrArticleMissing
@@ -273,6 +288,9 @@ func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolu
 		return err
 	}
 	keys := []string{exactPlaybackHealthKey(id, res.NZB)}
+	if doubted && usenet {
+		keys = append(keys, rel.ContentID) // the search may have checked this very file just now
+	}
 	if usenet && core.ReleaseEvidenceFrom(ctx) == nil {
 		ctx, _ = core.WithReleaseEvidence(ctx)
 	}
@@ -289,12 +307,13 @@ func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolu
 			!core.IsOwnerPinnedRelease(ctx, id) && ctx.Value(speculativeHealthKey{}) == nil &&
 			(errors.Is(err, stream.ErrIncomplete) || missing || errors.Is(err, core.ErrNotMediaFile)) {
 			var extraKeys []string
-			if confirmedAbsent && id != "" {
+			if id != "" {
+				// After a restart only this link says which content failed.
 				rel, extraKeys = s.learnReleaseContent(ctx, res.Title, rel, res.NZB)
 			}
 			s.recordUsenetVerdict(rel, res.NZB, false, err.Error())
-			s.recordFailedValidation(ctx, rel, validation{err: err, healthChecked: true, extraContentKeys: extraKeys})
-			if confirmedAbsent && id != "" {
+			s.recordFailedValidation(ctx, rel, validation{nzb: res.NZB, err: err, healthChecked: true, extraContentKeys: extraKeys})
+			if confirmedAbsent && id != "" && namedFile(rel, res.NZB) == "" {
 				// The existing bookkeeping queue detaches the write from
 				// the check deadline and lets playback try its next copy.
 				s.persistWrite(ctx, func(ctx context.Context) error {
@@ -450,12 +469,13 @@ func classifyVerification(now, at time.Time, window time.Duration) verificationA
 const verifiedMissTTL = 2 * time.Minute
 
 func (s *Service) recentlyVerified(ctx context.Context, id string) bool {
-	return !s.verifiedAmongAt(ctx, []string{id}, s.now(), s.healthTTL)[id].IsZero()
+	return s.recentlyVerifiedKeys(ctx, []string{id})
 }
 
 func (s *Service) verifiedAmong(ctx context.Context, ids []string) map[string]bool {
 	out := make(map[string]bool)
-	for id := range s.verifiedAmongAt(ctx, ids, s.now(), s.healthTTL) {
+	now := s.now()
+	for id := range s.verifiedAmongAt(ctx, ids, now, s.trustWindow(ctx, now)) {
 		out[id] = true
 	}
 	return out

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -399,39 +400,52 @@ func TestKeepExplicitTrial(t *testing.T) {
 	}
 }
 
-func TestKeepListSkipsClaim(t *testing.T) {
-	f := newLifecycle(t, "offcloud", "ready")
-	entered := make(chan struct{})
-	var reads atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/cloud/history" && reads.Add(1) == 1 {
-			close(entered)
-			<-r.Context().Done()
-			return
-		}
-		f.ServeHTTP(w, r)
-	}))
-	defer srv.Close()
-	f.url = srv.URL
-	s, _ := f.nodes(true)
-	done := make(chan error, 1)
-	go func() { done <- f.run(keepAdmitted(t.Context()), s) }()
-	select {
-	case <-entered:
-	case err := <-done:
-		t.Fatal("Keep did not start a list read", err)
-	}
-	if _, err := s.active()[0].p.Find(core.WithExplicitPlay(t.Context()), testHash); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-done; !errors.Is(err, core.ErrBudgetExhausted) {
-		t.Errorf("superseded Keep: %v", err)
-	}
-	var claimed bool
-	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM debrid_torrents WHERE info_hash=?)`, testHash).Scan(&claimed); err != nil {
-		t.Fatal(err)
-	}
-	if claimed || f.adds.Load() != 0 {
-		t.Fatal("superseded Keep reached the add path")
+// A Play does not wait behind the read of the account that Keep makes before
+// an add: neither for its own lookup nor for its add on the same account.
+func TestPlayDoesNotWaitForKeepsSearch(t *testing.T) {
+	for kind, list := range map[string]string{"realdebrid": "/torrents", "offcloud": "/cloud/history"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newLifecycle(t, kind, "ready")
+			entered, release := make(chan struct{}), make(chan struct{})
+			free := sync.OnceFunc(func() { close(release) })
+			defer free()
+			var reads atomic.Int32
+			intercept(t, f, func(_ http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path == list && reads.Add(1) == 1 {
+					close(entered)
+					<-release
+				}
+				return false
+			})
+			s := keepAll(f.service(nil, nil))
+			keep := make(chan error, 1)
+			go func() { keep <- f.run(keepAdmitted(t.Context()), s) }()
+			select {
+			case <-entered:
+			case err := <-keep:
+				t.Fatal("Keep did not read the account:", err)
+			}
+			f.hash.Store(otherHash) // what the add below makes
+			play := make(chan error, 1)
+			go func() {
+				ctx := core.WithExplicitPlay(t.Context())
+				if _, err := s.active()[0].p.Find(ctx, otherHash); err != nil {
+					play <- err
+					return
+				}
+				_, err := s.acquireOn(ctx, s.active()[0], Payload{InfoHash: otherHash, Magnet: bareMagnet(otherHash)}, acquireReq(false).Choose, true, false)
+				play <- err
+			}()
+			select {
+			case err := <-play:
+				if err != nil || f.adds.Load() != 1 {
+					t.Errorf("Play: %d adds, %v", f.adds.Load(), err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Error("Play waits behind Keep's read")
+			}
+			free()
+			<-keep
+		})
 	}
 }

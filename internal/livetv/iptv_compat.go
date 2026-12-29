@@ -136,14 +136,24 @@ func (s *Service) startIPTVRelay(ctx context.Context, ss *session, info core.Med
 	}
 	started := time.Now()
 	attrs := []any{}
+	planned := dec
 	if next, evidence := s.historyDecision(ss, info, dec, cut); evidence != "" {
 		// The source's history says copy would hand damage or stalled
 		// cuts to the player: start re-encoded instead of copy-then-switch.
 		dec = next
 		attrs = append(attrs, "reason", "history", "evidence", evidence)
 	}
+	if dec.VideoCopy && ss.steadyRefused == steadyRefusedCapacity && s.piecesTooLong(ss, info) {
+		return Diagnose("relay_start", transcode.ErrTooManyTranscodes)
+	}
 	s.sessionLog(ss).Info("live playback path selected", append([]any{"path", string(dec.Kind), "decision", dec.Reason, "video_copy", dec.VideoCopy, "audio_copy", dec.AudioCopy, "container", dec.Container, "video_codec", dec.VideoCodec, "audio_codec", dec.AudioCodec}, attrs...)...)
 	lease, err := s.startOwnedRelay(ctx, ss, info, relayCaps(ss.caps), dec, cut)
+	if errors.Is(err, transcode.ErrTooManyTranscodes) && planned.VideoCopy && !dec.VideoCopy && ctx.Err() == nil && !s.piecesTooLong(ss, info) {
+		// Only the source's history asked for an encoder. The viewer can take the picture as it is.
+		s.sessionLog(ss).Info("live relay copies the picture", "reason", "every encoder is in use")
+		dec = planned
+		lease, err = s.startOwnedRelay(ctx, ss, info, relayCaps(ss.caps), dec, cut)
+	}
 	if err != nil {
 		return Diagnose("relay_start", err)
 	}

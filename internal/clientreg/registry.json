@@ -1805,7 +1805,14 @@
           {"field": "product", "op": "contains", "value": "apple"},
           {"field": "platform", "op": "equals", "value": "tvos"},
           {"field": "platform", "op": "equals", "value": "ios"},
-          {"field": "platform", "op": "equals", "value": "android"}
+          {"field": "platform", "op": "equals", "value": "android"},
+          {"field": "product", "op": "contains", "value": "plex for lg"},
+          {
+            "all": [
+              {"field": "platform", "op": "equals", "value": "webos"},
+              {"field": "product", "op": "notContains", "value": "web"}
+            ]
+          }
         ]
       }
     },

@@ -52,6 +52,45 @@ func ProviderScope(providers []config.UsenetProvider) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// ProviderSet is the fingerprint of the enabled providers themselves: host
+// and backbone of each one, two on one backbone counted twice. ProviderScope
+// stays the same when one of those two goes, but what was only ever found
+// through that one is then unproven. Ports, names, priorities, connections
+// and credentials do not count.
+func ProviderSet(providers []config.UsenetProvider) string {
+	var set []string
+	for _, p := range providers {
+		if usable(p) {
+			set = append(set, strings.ToLower(strings.TrimSpace(p.Host))+" "+normBackbone(p.Backbone))
+		}
+	}
+	if len(set) == 0 {
+		return ""
+	}
+	slices.Sort(set)
+	sum := sha256.Sum256([]byte(strings.Join(set, "\n")))
+	return hex.EncodeToString(sum[:8])
+}
+
+// ProviderSet is ProviderSet of the configured providers.
+func (f *Fetcher) ProviderSet() string {
+	_, set := f.providerSet()
+	return set
+}
+
+func (f *Fetcher) providerSet() ([]*pool, string) {
+	if f == nil {
+		return nil, ""
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	cfgs := make([]config.UsenetProvider, len(f.pools))
+	for i, p := range f.pools { // the live backbone: a reused pool keeps its old cfg
+		cfgs[i] = config.UsenetProvider{Enabled: true, Host: p.cfg.Host, Backbone: p.backbone()}
+	}
+	return f.pools, ProviderSet(cfgs)
+}
+
 // usable reports whether a configured provider is an article store the
 // fetcher opens: enabled, with a host.
 func usable(p config.UsenetProvider) bool {
@@ -84,6 +123,10 @@ func sameIgnoringBackbone(a, b config.UsenetProvider) bool {
 	return a == b
 }
 
+// ForgetMissing drops the short memory of missing articles, so that a check sees what
+// the accounts have now.
+func (f *Fetcher) ForgetMissing() { f.misses.clear() }
+
 // noteMissing records that p answered "no such article" for id, and that
 // every other enabled account on p's backbone did too: accounts sharing an
 // article store give the same answer, so asking them again only costs a
@@ -93,7 +136,7 @@ func sameIgnoringBackbone(a, b config.UsenetProvider) bool {
 // Only a real 430/451 goes through here. A corrupt copy or a slot mismatch
 // is specific to one server's reply and is not shared.
 func (f *Fetcher) noteMissing(id string, p *pool) []string {
-	f.misses.add(id, p.key)
+	f.misses.add(id, p.key, true)
 	b := p.backbone()
 	if b == "" {
 		return nil
@@ -104,7 +147,7 @@ func (f *Fetcher) noteMissing(id string, p *pool) []string {
 	var same []string
 	for _, o := range pools {
 		if o != p && o.backbone() == b {
-			f.misses.add(id, o.key)
+			f.misses.add(id, o.key, false)
 			same = append(same, o.key)
 		}
 	}

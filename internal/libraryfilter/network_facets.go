@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/networkindex/drift"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -20,6 +21,8 @@ type NetworkFacetSeek struct {
 	Keywords   []string
 	Score      string
 	ScoreArgs  []any
+	Rank       string // on the popularity of the network's member m
+	RankArgs   []any
 	FactField  string
 	FactWhere  string
 	FactArgs   []any
@@ -105,6 +108,9 @@ func (a NetworkFacetSeek) And(b NetworkFacetSeek) NetworkFacetSeek {
 	if a.Score == "" {
 		a.Score, a.ScoreArgs = b.Score, b.ScoreArgs
 	}
+	if a.Rank == "" {
+		a.Rank, a.RankArgs = b.Rank, b.RankArgs
+	}
 	if a.FactField == "" {
 		a.FactField, a.FactWhere, a.FactArgs, a.FactText = b.FactField, b.FactWhere, b.FactArgs, b.FactText
 	}
@@ -170,6 +176,9 @@ func (c condition) networkFacet(dialect store.Dialect) (NetworkFacetSeek, bool) 
 		if c.op == "unknown" {
 			where = col + "<=0"
 		}
+		if c.field == "popularity" {
+			return c.rankFacet()
+		}
 		return NetworkFacetSeek{Where: "1=1", FactField: c.field, FactWhere: strings.ReplaceAll(where, col, "m.number"), FactArgs: args}, true
 	case "language", "country", "studio":
 		switch c.op {
@@ -202,4 +211,32 @@ func (c condition) networkFacet(dialect store.Dialect) (NetworkFacetSeek, bool) 
 		return NetworkFacetSeek{Where: where, Args: args, Year: c.field == "year"}, true
 	}
 	return NetworkFacetSeek{}, false
+}
+
+// rankFacet asks the networks' own copy of a popularity. That can be off by a certain
+// measure (package drift), and the complete policy reads the title's own. Whether it is
+// known at all is exact.
+func (c condition) rankFacet() (NetworkFacetSeek, bool) {
+	where, args := "m.popularity>0", []any(nil)
+	switch c.op {
+	case "known":
+	case "unknown":
+		where = "m.popularity<=0"
+	case "gte":
+		// One lower bound, so that both databases seek to it.
+		if floor := drift.CandidateFloor(c.nums[0]); floor > 0 {
+			where, args = "m.popularity>=?", []any{floor}
+		}
+	case "lte":
+		where, args = "m.popularity>0 AND m.popularity<=?", []any{drift.CandidateCeiling(c.nums[0])}
+	case "is", "between":
+		ceiling := drift.CandidateCeiling(c.nums[len(c.nums)-1])
+		where, args = "m.popularity>0 AND m.popularity<=?", []any{ceiling}
+		if floor := drift.CandidateFloor(c.nums[0]); floor > 0 {
+			where, args = "m.popularity BETWEEN ? AND ?", []any{floor, ceiling}
+		}
+	default:
+		return NetworkFacetSeek{}, false
+	}
+	return NetworkFacetSeek{Where: "1=1", Rank: where, RankArgs: args}, true
 }

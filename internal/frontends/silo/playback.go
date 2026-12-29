@@ -103,7 +103,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 	requested := time.Now()
 	v, _, err := i.deviceViewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if i.host.Sessions == nil || i.host.Capabilities == nil {
@@ -849,7 +849,7 @@ type progressRequest struct {
 func (i *instance) progress(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.deviceViewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if i.host.Sessions == nil {
@@ -1049,7 +1049,7 @@ func playbackErrorFor(w http.ResponseWriter, policy any, viewer *frontend.Viewer
 func (i *instance) playbackCapabilities(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	state := "available"
@@ -1083,7 +1083,7 @@ func (i *instance) playbackCapabilities(w http.ResponseWriter, r *http.Request) 
 func (i *instance) playbackControlCapabilities(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	_, hasDeviceIdentity := i.host.Identity.(frontend.DeviceIdentity)
@@ -1136,7 +1136,7 @@ func nonFailureReplan(operation string) bool {
 func (i *instance) playbackReplan(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.deviceViewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if i.host.Sessions == nil {
@@ -1478,7 +1478,7 @@ type routeEventRequest struct {
 func (i *instance) routeEvent(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.deviceViewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	var b routeEventRequest
@@ -1515,7 +1515,7 @@ func (i *instance) serveSessionMedia(w http.ResponseWriter, r *http.Request, ses
 	}
 	viewer, _, err := i.deviceViewer(r)
 	if err != nil || viewer == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if _, ok := i.catchUpSession(r, viewer, sessionID); ok {

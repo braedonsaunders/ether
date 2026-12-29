@@ -629,7 +629,7 @@ describe("Cache management", () => {
     );
     fireEvent.click(screen.getByRole("tab", { name: /Explorer/ }));
     expect(await screen.findByRole("main", { name: "Cache explorer" })).toBeInTheDocument();
-    expect(screen.getByLabelText("Search cached media")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Search cached media", {}, WAIT)).toBeInTheDocument();
     expect(screen.queryByText("Playback readiness")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
     expect(await screen.findByText("Playback readiness")).toBeInTheDocument();

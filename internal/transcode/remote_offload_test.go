@@ -10,146 +10,9 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
-	"github.com/braedonsaunders/ether/internal/core"
 )
 
-func TestWorkingHardwareEncoderAndAutoDrop(t *testing.T) {
-	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
-	var clockMu atomic.Int64
-	clockMu.Store(now.UnixNano())
-	clock := func() time.Time { return time.Unix(0, clockMu.Load()).UTC() }
-
-	var onChangeCalls atomic.Int32
-	fr := newFakeRunner()
-	m := newTestManager(t, fr, config.Transcode{
-		HWAccel:       "auto",
-		MaxTranscodes: 2,
-	}, withNow(clock), WithOnChange(func() {
-		onChangeCalls.Add(1)
-	}))
-
-	hw := m.HWAccel()
-	if hw.Name == "" || hw.Name == AccelNone || len(hw.Encoders) == 0 {
-		t.Fatalf("expected detected hardware encoder under hwAccel=auto, got %+v", hw)
-	}
-	if !m.WorkingHardwareEncoder() {
-		t.Fatal("WorkingHardwareEncoder() = false with detected GPU under hwAccel=auto, want true")
-	}
-
-	// Runtime hardware failure flips WorkingHardwareEncoder to false and fires onChange once.
-	beforeChanges := onChangeCalls.Load()
-	m.RecordHardwareFailure(hw)
-	if m.WorkingHardwareEncoder() {
-		t.Fatal("WorkingHardwareEncoder() = true after RecordHardwareFailure, want false")
-	}
-	if got := onChangeCalls.Load() - beforeChanges; got != 1 {
-		t.Fatalf("onChange calls after first failure = %d, want 1", got)
-	}
-
-	// Duplicate failure while already unhealthy must not spuriously re-fire onChange.
-	m.RecordHardwareFailure(hw)
-	if got := onChangeCalls.Load() - beforeChanges; got != 1 {
-		t.Fatalf("onChange calls after duplicate failure = %d, want 1", got)
-	}
-
-	// Runtime recovery via RecordHardwareSuccess flips WorkingHardwareEncoder back to true and fires onChange.
-	m.RecordHardwareSuccess(hw)
-	if !m.WorkingHardwareEncoder() {
-		t.Fatal("WorkingHardwareEncoder() = false after RecordHardwareSuccess, want true")
-	}
-	if got := onChangeCalls.Load() - beforeChanges; got != 2 {
-		t.Fatalf("onChange calls after recovery = %d, want 2", got)
-	}
-
-	// Cooldown expiry restores WorkingHardwareEncoder automatically and fires onChange.
-	m.RecordHardwareFailure(hw)
-	if m.WorkingHardwareEncoder() {
-		t.Fatal("WorkingHardwareEncoder() = true immediately after failure, want false")
-	}
-	beforeCooldownExpiry := onChangeCalls.Load()
-	clockMu.Store(now.Add(hardwareHealthCooldown + time.Second).UnixNano())
-	if !m.WorkingHardwareEncoder() {
-		t.Fatal("WorkingHardwareEncoder() = false after cooldown elapsed, want true")
-	}
-	if onChangeCalls.Load() == beforeCooldownExpiry {
-		t.Fatal("expected onChange when hardware failure cooldown lapsed")
-	}
-
-	// videoTranscoding == "off" disables WorkingHardwareEncoder.
-	beforeToggle := onChangeCalls.Load()
-	m.UpdateConfig(config.Transcode{
-		HWAccel:          "auto",
-		VideoTranscoding: "off",
-		MaxTranscodes:    2,
-	})
-	if m.WorkingHardwareEncoder() {
-		t.Fatal("WorkingHardwareEncoder() = true with videoTranscoding=off, want false")
-	}
-	if onChangeCalls.Load() == beforeToggle {
-		t.Fatal("expected onChange when videoTranscoding=off flipped WorkingHardwareEncoder to false")
-	}
-	m.UpdateConfig(config.Transcode{
-		HWAccel:          "auto",
-		VideoTranscoding: "on",
-		MaxTranscodes:    2,
-	})
-	if !m.WorkingHardwareEncoder() {
-		t.Fatal("WorkingHardwareEncoder() = false after restoring videoTranscoding=on, want true")
-	}
-
-	// Hardware gate cooldown marks the device unavailable.
-	deviceKey, _, _ := hardwareCommand(Command{hardwareBackend: hw.Name, hardwareDevice: hw.Device})
-	m.hwGate.mu.Lock()
-	if m.hwGate.devices == nil {
-		m.hwGate.devices = make(map[string]*hardwareDeviceState)
-	}
-	m.hwGate.devices[deviceKey] = &hardwareDeviceState{until: time.Now().Add(30 * time.Second)}
-	m.hwGate.mu.Unlock()
-	if m.WorkingHardwareEncoder() {
-		t.Fatal("WorkingHardwareEncoder() = true while hwGate device is cooling down, want false")
-	}
-	m.hwGate.mu.Lock()
-	delete(m.hwGate.devices, deviceKey)
-	m.hwGate.mu.Unlock()
-	if !m.WorkingHardwareEncoder() {
-		t.Fatal("WorkingHardwareEncoder() = false after hwGate cooldown cleared, want true")
-	}
-
-	// Multi-device: failing primary leaves alternative healthy until both fail.
-	altHW := core.HWAccel{Name: AccelNVENC, Device: "0", Encoders: []string{"h264_nvenc"}}
-	m.editTestState(func(st *hardwareState) {
-		st.alternatives = []*hardwareState{{hw: altHW}}
-	})
-	m.RecordHardwareFailure(hw)
-	if !m.WorkingHardwareEncoder() {
-		t.Fatal("WorkingHardwareEncoder() = false while alternative GPU is healthy, want true")
-	}
-	m.RecordHardwareFailure(altHW)
-	if m.WorkingHardwareEncoder() {
-		t.Fatal("WorkingHardwareEncoder() = true after all detected GPUs failed, want false")
-	}
-	m.RecordHardwareSuccess(hw)
-	m.RecordHardwareSuccess(altHW)
-
-	// hwAccel == "none" reports WorkingHardwareEncoder() == false.
-	cpuMgr := newTestManager(t, newFakeRunner(), config.Transcode{
-		HWAccel:       AccelNone,
-		MaxTranscodes: 2,
-	})
-	if cpuMgr.WorkingHardwareEncoder() {
-		t.Fatal("WorkingHardwareEncoder() = true under hwAccel=none, want false")
-	}
-
-	// Closed manager reports WorkingHardwareEncoder() == false.
-	if err := m.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if m.WorkingHardwareEncoder() {
-		t.Fatal("WorkingHardwareEncoder() = true on closed manager, want false")
-	}
-}
-
-func TestRuntimeHardwareFailureDropsNodeFromPool(t *testing.T) {
+func TestRuntimeHardwareFailureKeepsNodeInPool(t *testing.T) {
 	fr := newFakeRunner()
 	fr.failStart = func(args []string) (string, bool) {
 		if argValue(args, "-c:v") == "h264_videotoolbox" {
@@ -161,14 +24,6 @@ func TestRuntimeHardwareFailureDropsNodeFromPool(t *testing.T) {
 	if !m.WorkingHardwareEncoder() {
 		t.Fatal("WorkingHardwareEncoder() = false before runtime failure, want true")
 	}
-	changed := make(chan struct{}, 8)
-	m.OnChange(func() {
-		select {
-		case changed <- struct{}{}:
-		default:
-		}
-	})
-
 	s := startSession(t, m, transcodeRequest(t, "hw-fail-local"))
 	if rec := get(t, s, 0); rec.Code != http.StatusOK {
 		t.Fatalf("segment 0 after local CPU fallback: status=%d body=%s", rec.Code, rec.Body.String())
@@ -176,13 +31,8 @@ func TestRuntimeHardwareFailureDropsNodeFromPool(t *testing.T) {
 	if got := argValue(fr.lastStart(), "-c:v"); got != "libx264" {
 		t.Fatalf("local session last encoder = %q, want libx264 fallback", got)
 	}
-	if m.WorkingHardwareEncoder() {
-		t.Fatal("WorkingHardwareEncoder() = true after runtime GPU failure, want false")
-	}
-	select {
-	case <-changed:
-	case <-time.After(10 * time.Second):
-		t.Fatal("OnChange did not fire after runtime GPU failure")
+	if !m.WorkingHardwareEncoder() {
+		t.Fatal("one film took this node's card from the pool")
 	}
 }
 
@@ -198,14 +48,6 @@ func TestHardwareOnlyRemoteSessionFailsInsteadOfSoftwareFallback(t *testing.T) {
 	if !m.WorkingHardwareEncoder() {
 		t.Fatal("WorkingHardwareEncoder() = false before runtime failure, want true")
 	}
-	changed := make(chan struct{}, 8)
-	m.OnChange(func() {
-		select {
-		case changed <- struct{}{}:
-		default:
-		}
-	})
-
 	_, retirement, err := m.StartHLSOwned(context.Background(), transcodeRequest(t, "hw-only-remote"))
 	if err != nil {
 		t.Fatalf("StartHLSOwned: %v", err)
@@ -217,13 +59,8 @@ func TestHardwareOnlyRemoteSessionFailsInsteadOfSoftwareFallback(t *testing.T) {
 		t.Fatal("hardware-only remote session did not retire after runtime GPU failure")
 	}
 
-	if m.WorkingHardwareEncoder() {
-		t.Fatal("WorkingHardwareEncoder() = true after hardware-only runtime GPU failure, want false")
-	}
-	select {
-	case <-changed:
-	case <-time.After(10 * time.Second):
-		t.Fatal("OnChange did not fire after hardware-only runtime GPU failure")
+	if !m.WorkingHardwareEncoder() {
+		t.Fatal("one film took this node's card from the pool")
 	}
 
 	fr.mu.Lock()

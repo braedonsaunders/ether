@@ -161,7 +161,8 @@ func torBoxPlayback(ctx context.Context) bool {
 	}
 	// A Play that somebody has pressed begins with checks of the copy and of its
 	// tracks. He waits for those as he does for the film.
-	return gateUrgent(ctx) && (providerPlayback(ctx) || pressedPlay(ctx))
+	// He waits for the text of that place, too.
+	return gateUrgent(ctx) && (providerPlayback(ctx) || pressedPlay(ctx) || core.IsAwaitedText(ctx))
 }
 
 // Waiters share a single clock per hostname across accounts and transports.
@@ -621,8 +622,14 @@ func (f *remoteFile) askPausedTorBox(ctx context.Context) error {
 	if !f.e.torBoxHostPaused(p.Provider, p.URL) {
 		return nil
 	}
+	// The episodes of a pack share the release and its block numbers on the disk, and
+	// present does not tell them apart. The first block says whose they are.
+	f.bmu.Lock()
+	own := f.inMemoryLocked(0)
+	f.bmu.Unlock()
+	own = own || f.diskHas(ctx, 0)
 	missing := int64(0)
-	for missing < f.nblocks && f.present(missing) {
+	for own && missing < f.nblocks && f.present(missing) {
 		missing++
 	}
 	if missing == f.nblocks {

@@ -562,7 +562,10 @@ func (i *instance) homeSections(w http.ResponseWriter, r *http.Request) {
 		items = append(items, section)
 	}
 	if i.hasDesignerHome() {
-		shelves := i.layoutPersonalShelves(r.Context(), v, device(r))
+		shelves, whole := i.layoutPersonalShelves(r.Context(), v, device(r))
+		if !whole {
+			tellPartialHome(w)
+		}
 		for _, shelf := range shelves {
 			switch shelf.row.Purpose {
 			case frontend.RowContinue:

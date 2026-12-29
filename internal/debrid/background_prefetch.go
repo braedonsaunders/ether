@@ -27,6 +27,7 @@ func (f *remoteFile) prefetchSerial(ctx context.Context, ranges [][2]int64, maxR
 				return err
 			}
 			core.AddPrefetchBytes(ctx, len(data))
+			f.keep(ctx, idx, data)
 		}
 	}
 	return ctx.Err()

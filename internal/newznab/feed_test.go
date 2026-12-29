@@ -115,3 +115,32 @@ func TestRecentCanResumeAtAnOlderPage(t *testing.T) {
 		t.Fatalf("gap page did not reach the source: %v", err)
 	}
 }
+
+// A private item of a feed page that breaks off behind it still counts for who
+// asked for the page.
+func TestPrivateItemOfABrokenPage(t *testing.T) {
+	const hash = "00112233445566778899aabbccddeeff00112233"
+	t.Cleanup(core.ForgetPrivateHashes)
+	for name, body := range map[string]string{
+		"XML":  `<?xml version="1.0"?><rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item><title>Paper.Lanterns.S01E01</title><guid>g</guid><torznab:attr name="infohash" value="` + hash + `"/><torznab:attr name="private" value="1"/></item><item><title`,
+		"JSON": `{"rss":{"channel":{"item":[{"title":"Paper.Lanterns.S01E01","guid":"g","attr":[{"@attributes":{"name":"infohash","value":"` + hash + `"}},{"@attributes":{"name":"private","value":"1"}}]},{"title`,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("t") == "caps" {
+				fmt.Fprint(w, `<caps/>`)
+				return
+			}
+			fmt.Fprint(w, body)
+		}))
+		cfg := testConfig(srv.URL)
+		m := NewManager(store.OpenTest(t), []config.Indexer{cfg}, Options{})
+		ctx, private := core.WithPrivateHashes(t.Context())
+		if rows, err := m.Recent(ctx, cfg.ID, 0, 100); err == nil {
+			t.Errorf("%s: %d rows of a broken page", name, len(rows))
+		}
+		if got := private.Hashes(); len(got) != 1 || got[0] != hash {
+			t.Errorf("%s: private hashes %v", name, got)
+		}
+		srv.Close()
+	}
+}

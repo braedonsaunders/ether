@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // ErrNoChannelCapacity refuses optional channel work. It is never returned for
@@ -193,6 +195,22 @@ func (m *Manager) ReserveChannelWork(work ChannelWork) (*ChannelGrant, error) {
 	l.relieveLocked()
 	if work.Kind == ChannelWorkOptional {
 		m.channelWatch.Do(func() { go m.watchChannelGrants() })
+	}
+	return g, nil
+}
+
+// ReserveChannelEncoder reserves baseline work together with its encoder, for a
+// channel that is about to open an input for it. It doesn't wait: without a free
+// encoder it returns ErrTooManyTranscodes. Release gives both back.
+func (m *Manager) ReserveChannelEncoder(ctx context.Context, work ChannelWork, multiviewGroup string) (*ChannelGrant, error) {
+	work.Kind = ChannelWorkBaseline
+	g, err := m.ReserveChannelWork(work)
+	if err != nil {
+		return nil, err
+	}
+	if _, _, _, err = m.acquireChannelSlot(ctx, EncoderRequest{Grant: g, ClientCaps: core.ClientCaps{MultiviewGroup: multiviewGroup}}); err != nil {
+		g.Release()
+		return nil, err
 	}
 	return g, nil
 }

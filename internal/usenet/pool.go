@@ -45,8 +45,10 @@ type pool struct {
 	bodyPipelined        atomic.Int64
 	speculativeBodyUntil atomic.Int64
 	lastPlaybackTimeout  atomic.Int64
-	key                  string // unique per pool instance (provider id + generation)
-	cfg                  config.UsenetProvider
+	key                  string                // unique per pool instance (provider id + generation)
+	cfg                  config.UsenetProvider // what the pool works by
+	saved                config.UsenetProvider // as the owner saved it, guarded by Fetcher.mu
+	byTheGigabyte        atomic.Bool           // the owner's mark in saved, for those who don't hold Fetcher.mu
 	sockets              *socketBudget
 	socketOwner          socketOwner
 	dialGen              uint64 // fetcher dial generation; a bump drops warm connections
@@ -131,6 +133,8 @@ type pool struct {
 	latMu    sync.Mutex
 	latency  ewma // command round trip
 	fetching ewma // whole article
+	// missing is how long one "no such article" takes here (copy_check.go).
+	missing ewma
 	// solo holds the newest first replies of BODY batches (later pipelined
 	// replies include the earlier transfers in both times); soloNext is the
 	// slot the next one overwrites.
@@ -379,6 +383,11 @@ func (p *pool) get(ctx context.Context, prio core.Priority) (*Conn, error) {
 }
 
 func (p *pool) getFor(ctx context.Context, prio core.Priority, body *bodyFlight, yield *context.CancelCauseFunc, preferFresh bool) (_ *Conn, resultErr error) {
+	defer func() {
+		if resultErr == nil {
+			core.NoteProviderAsked(ctx)
+		}
+	}()
 	if prio == core.PriorityLive {
 		defer func() { p.reportThrottleImpact(ctx, resultErr) }()
 	}
@@ -461,6 +470,9 @@ func (p *pool) checkout(ctx context.Context, prio core.Priority, preferFresh boo
 		}
 		if !preferFresh {
 			c, err := p.takeIdle()
+			if c != nil && c == ctx.Value(copyAvoidKey{}) {
+				c = p.otherIdle(c)
+			}
 			if c != nil || err != nil {
 				return c, false, err
 			}
@@ -591,6 +603,16 @@ func (p *pool) takeIdle() (*Conn, error) {
 	}
 }
 
+// otherIdle gives c back for another idle connection, if there is one.
+func (p *pool) otherIdle(c *Conn) *Conn {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if n := len(p.idle); n > 0 {
+		c, p.idle[n-1] = p.idle[n-1], c
+	}
+	return c
+}
+
 // dialNew dials, negotiates TLS and authenticates one fresh connection,
 // accounting it in live. The caller must hold a semaphore slot. probe marks
 // the circuit breaker's half-open recovery dial, which the breaker already
@@ -675,6 +697,9 @@ func (p *pool) accountDialFailure(dialCtx context.Context, err error, probe uint
 			return atLimitError{err: err, teardown: kind == refusalTeardown}
 		}
 		p.connectFailed(probe, err)
+	case copyRequest(dialCtx) && isNetworkError(err):
+		p.errs.Add(1)
+		p.brk.releaseProbe(probe)
 	default:
 		p.connectFailed(probe, err)
 	}
@@ -819,13 +844,6 @@ func (p *pool) depositDetachedConn(c *Conn) {
 const maxPoolHandshakes = 8
 
 func (p *pool) reserveDial(ctx context.Context, probe uint64, prio core.Priority, hedge, wakeIdle bool) (dialTicket, error) {
-	// Only a pool whose last handshake failed waits here; cold dials start
-	// at once and in parallel. Speculative hedges never wait on a dial pause.
-	if probe == 0 && !hedge {
-		if err := p.paceDial(ctx); err != nil {
-			return dialTicket{}, err
-		}
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if hedge {
@@ -849,8 +867,17 @@ func (p *pool) reserveDial(ctx context.Context, probe uint64, prio core.Priority
 			return dialTicket{}, errAtLimit
 		}
 	} else {
+		// Only a pool whose last handshake failed waits here; cold dials start
+		// at once and in parallel.
 		if err := p.waitForDialLocked(ctx, probe, prio, wakeIdle); err != nil {
 			return dialTicket{}, err
+		}
+		now := time.Now()
+		p.forgetOldRefusalsLocked(now)
+		if l := &p.limit; l.asking > 0 {
+			if l.started++; l.started >= l.asking {
+				p.pauseRefusedLocked(now, prio == core.PriorityLive)
+			}
 		}
 	}
 	if p.limit.dialing == 0 {
@@ -858,7 +885,7 @@ func (p *pool) reserveDial(ctx context.Context, probe uint64, prio core.Priority
 	}
 	p.live++
 	p.limit.dialing++
-	return dialTicket{widenGeneration: p.limit.widenGeneration, refusalRound: p.limit.refusalRound}, nil
+	return dialTicket{widenGeneration: p.limit.widenGeneration, refusalRound: p.limit.refusalRound, viewer: prio == core.PriorityLive}, nil
 }
 
 // waitForDialLocked waits for teardown and a handshake slot with p.mu held
@@ -904,12 +931,15 @@ func (p *pool) waitForDialLocked(ctx context.Context, probe uint64, prio core.Pr
 		}
 		blocked := p.handshakesLocked() >= maxPoolHandshakes ||
 			(probe == 0 && prio != core.PriorityLive && p.limit.liveDialWaiters > 0)
-		// A refusal or failed handshake while this dial waited (or since
-		// paceDial let it through) paces it too: every normal dial is
-		// reserved outside a dial pause, so refusal rounds are a pause apart.
+		// A refusal or failed handshake while this dial waited paces it too:
+		// every normal dial is reserved outside a dial pause.
 		var delay time.Duration
 		if probe == 0 {
-			delay = time.Until(p.limit.dialAfter)
+			delay = time.Until(p.limit.pausedUntil(prio))
+		} else {
+			// The breaker's own wait came before this one. It says nothing
+			// about a server that answers now, but only to refuse.
+			delay = time.Until(p.limit.lastRefusal.Add(p.o.limits.refusalPause))
 		}
 		if !tearingDown && !waitingOnDetached && !blocked && delay <= 0 {
 			return nil
@@ -1448,7 +1478,7 @@ func commandPriority(ctx context.Context) core.Priority {
 type commandYieldKey struct{}
 
 // A verification may spend only the connection capacity left by playback.
-var errPlaybackCheckDeferred = fmt.Errorf("Usenet check yielded to playback: %w", core.ErrBudgetExhausted)
+var errPlaybackCheckDeferred = fmt.Errorf("Usenet check yielded: %w: %w", core.ErrPlaybackFirst, core.ErrBudgetExhausted)
 
 // withConn runs fn on a pooled connection. A transport failure can retry
 // once on another socket without consuming the fetcher's provider retries.
@@ -1528,7 +1558,7 @@ func (p *pool) withConnAttempts(ctx context.Context, prio core.Priority, attempt
 		}
 		err = p.failed(err, reused, ctx)
 		preferFresh = errors.Is(err, errStaleReuse)
-		if ctxErr(ctx) != nil || (!preferFresh && !isNetworkError(err)) {
+		if ctxErr(ctx) != nil || (!preferFresh && (!isNetworkError(err) || copyRequest(ctx))) {
 			return err
 		}
 	}
@@ -2008,7 +2038,11 @@ func (p *pool) commandFailed(c *Conn, err error, reused bool, ctx context.Contex
 	}
 	if !errors.Is(err, ErrInvalidMessageID) && !errors.Is(err, core.ErrBudgetExhausted) && !errors.Is(err, ErrArticleDecodeLimit) {
 		p.errs.Add(1)
-		p.brk.connFailureProbe(probe, err)
+		if copyRequest(ctx) && isNetworkError(err) {
+			p.brk.releaseProbe(probe)
+		} else {
+			p.brk.connFailureProbe(probe, err)
+		}
 	}
 	return err
 }
@@ -2037,6 +2071,9 @@ func (p *pool) failed(err error, reused bool, ctx context.Context) error {
 				// Retire confirmed closes before the fresh retry checks capacity.
 				p.discardClosedIdle()
 				return fmt.Errorf("%w: %w", errStaleReuse, err)
+			}
+			if copyRequest(ctx) {
+				return err
 			}
 			capacity := 0
 			if p.sem != nil {

@@ -85,10 +85,10 @@ type Service struct {
 	running                bool
 	workWasAllowed         bool
 
+	guids                 atomic.Pointer[channelGUIDs]
 	readinessWake         chan struct{}
 	readiness             map[string]channelReadiness
 	readyTitles           map[core.RatingKey]bool
-	awaySearched          map[core.RatingKey]time.Time // titles left out, when somebody was asked for them
 	standInSearches       map[string]placeSearches
 	programmeSubs         map[string]Programme
 	activityWake          chan struct{}
@@ -100,7 +100,6 @@ type Service struct {
 	guideCleanupDone      chan struct{}
 	vodWake               chan struct{}
 	maintainWake          chan struct{}
-	breakWake             chan struct{}
 	personalWake          chan struct{}
 	lengthsWake           chan struct{}
 	showcasePendingTotals map[string][2]int
@@ -111,24 +110,31 @@ type Service struct {
 	maintenance           maintenanceHealth
 	virtualGuide          virtualGuideCache
 	breakObserved         chan breakObservation
-	observedBreaks        map[core.RatingKey]breakObservation
 	guideAIMu             sync.Mutex
 	graphicsWake          chan struct{}
 	reelSnapshots         map[string]*ReelSnapshot
+	reelsStale            map[string]bool // to be read again before the next use (staleReels)
 	graphicsSkips         map[string]time.Time
 	reelSubstitutions     map[string]reelSubEntry
 	personalDirty         map[int64]uint64
 	personalRecipes       map[personalKey]string
 	personalMu            sync.Mutex
 	personalLineup        map[int64]time.Time
+	personalSeen          map[personalKey]time.Time     // when the viewer last looked (planPersonal)
+	personalChecked       map[personalKey]time.Time     // when the plan was last brought up to date
+	personalPlans         map[personalKey]*personalPlan // being made now
+	personalFailed        map[personalKey]int           // failed plans in a row
 	personalClocks        map[personalKey]*personalClock
 	broadcasts            broadcastRegistry
 	broadcastReclaimMu    sync.Mutex
 	libraryStartMu        sync.Mutex
-	uhdFailures           uhdFailures // 4K encoders that stopped or did not start
+	uhdPlayed             sync.Once // a 4K channel has made its first piece
 	libraryStarts         map[broadcastKey]*libraryStart
+	steadyStartMu         sync.Mutex
+	steadyStarts          map[broadcastKey]*steadyStart
 	broadcastProviders    map[string]map[string]string
 	providerWait          providerWaitQueue
+	records               channelRecords  // unpacked own channels, shared by all readers
 	chanSnap              channelSnapshot // decoded lineup shared by request paths (channel_cache.go)
 	guideWindowSources    guideWindowSourceCache
 	guidePreviewMu        sync.Mutex
@@ -156,8 +162,6 @@ type Service struct {
 	kinds                 *KindRegistry
 	policyReads           atomic.Uint64
 	mu                    sync.Mutex
-	breakOwners           map[string]int64 // admitted save identities; never persisted
-	breakOwnerRevision    uint64           // identity admission invalidates background retries
 	lineupUnix            int64
 	onChange              func()
 	sessions              map[string]*session
@@ -251,18 +255,17 @@ func New(o Options) (*Service, error) {
 		kinds = NewKindRegistry()
 	}
 	s := &Service{
-		tapRedirects:   lru.New(lru.Options[string, tapRedirect]{MaxEntries: 512}),
-		watchSearch:    watchChannelSearchCache{results: lru.New(lru.Options[watchChannelSearchKey, []string]{MaxEntries: 2048})},
-		began:          o.Now(),
-		breakObserved:  make(chan breakObservation, 64),
-		observedBreaks: map[core.RatingKey]breakObservation{},
-		graphicsWake:   make(chan struct{}, 1),
-		o:              o,
-		kinds:          kinds,
-		sessions:       map[string]*session{},
-		ctx:            ctx,
-		cancel:         cancel,
-		lineupUnix:     o.Now().Unix(),
+		tapRedirects:  lru.New(lru.Options[string, tapRedirect]{MaxEntries: 512}),
+		watchSearch:   watchChannelSearchCache{results: lru.New(lru.Options[watchChannelSearchKey, []string]{MaxEntries: 2048})},
+		began:         o.Now(),
+		breakObserved: make(chan breakObservation, 64),
+		graphicsWake:  make(chan struct{}, 1),
+		o:             o,
+		kinds:         kinds,
+		sessions:      map[string]*session{},
+		ctx:           ctx,
+		cancel:        cancel,
+		lineupUnix:    o.Now().Unix(),
 	}
 	s.pluginStreamClient = pluginClient
 	// Identity and wake channels stay stable across worker restarts. History
@@ -276,7 +279,6 @@ func New(o Options) (*Service, error) {
 	s.sourceWake = make(chan struct{}, 1)
 	s.vodWake = make(chan struct{}, 1)
 	s.maintainWake = make(chan struct{}, 1)
-	s.breakWake = make(chan struct{}, 1)
 	s.personalWake = make(chan struct{}, 1)
 	s.lengthsWake = make(chan struct{}, 1)
 	s.broadcasts.onAcquire = s.wakeMaintenance
@@ -405,6 +407,7 @@ func (s *Service) ReconcileEnabled() {
 		for _, ss := range all {
 			ss.close(s)
 		}
+		s.closeInputRelay()
 		s.virtualGuide.mu.Lock()
 		s.virtualGuide.entries = nil
 		s.virtualGuide.timeline = nil
@@ -433,9 +436,6 @@ func (s *Service) ReconcileEnabled() {
 	s.broadcasts.closed = false
 	s.broadcasts.mu.Unlock()
 	s.running = true
-	if tc, ok := s.o.Transcoder.(interface{ PrepareLiveSDR(context.Context) }); ok {
-		tc.PrepareLiveSDR(s.serviceContext())
-	}
 	if s.o.Picker != nil && s.o.Users != nil {
 		s.wg.Add(1)
 		go s.personalLoop()
@@ -446,7 +446,7 @@ func (s *Service) ReconcileEnabled() {
 	// TV is turned off and restarts with it.
 	s.wg.Add(1)
 	go s.readinessLoop()
-	if s.o.BreakInput != nil && s.o.BreakAnalyzer != nil {
+	if s.o.BreakPoints != nil {
 		s.wg.Add(1)
 		go s.breakLoop()
 	}
@@ -567,6 +567,7 @@ func (s *Service) Close() error {
 		for _, ss := range all {
 			ss.close(s)
 		}
+		s.closeInputRelay()
 		s.history.close()
 		s.pluginStreamClient.CloseIdleConnections()
 	})
@@ -586,7 +587,7 @@ func (s *Service) notifySourcesChanged() {
 }
 
 func (s *Service) invalidate(channelID, sourceID string) {
-	s.broadcasts.invalidate(channelID, sourceID != "")
+	s.broadcasts.invalidate(channelID, sourceID)
 	s.mu.Lock()
 	var stale []*session
 	for id, ss := range s.sessions {
@@ -665,9 +666,7 @@ func (s *Service) maintain() {
 					steps("refreshReels", s.refreshReels)
 					s.wakeVirtualGuide()
 				} else {
-					s.mu.Lock()
-					s.reelSnapshots = nil
-					s.mu.Unlock()
+					s.staleReels()
 				}
 				continue
 			}
@@ -788,7 +787,7 @@ func (s *Service) warmProgrammes() {
 func (s *Service) expireSessions() {
 	now := s.o.Now()
 	s.mu.Lock()
-	var stale []*session
+	var stale, paused []*session
 	for id, ss := range s.sessions {
 		// A bounded startup or programme preparation may hold the session
 		// lock across I/O. Never let it block monitoring or other viewers.
@@ -796,6 +795,13 @@ func (s *Service) expireSessions() {
 			continue
 		}
 		expired := s.sessionLivenessLocked(ss, now).Expired
+		if expired && s.pausedLocked(ss, now) && !s.providerWanted(ss.providerAccountLocked()) {
+			expired = false
+			if !ss.paused.yielded.Swap(true) && ss.reserved {
+				ss.reserved = false
+				paused = append(paused, ss)
+			}
+		}
 		ss.mu.Unlock()
 		if expired {
 			stale = append(stale, ss)
@@ -803,6 +809,11 @@ func (s *Service) expireSessions() {
 		}
 	}
 	s.mu.Unlock()
+	if limiter, ok := s.o.Playback.(channelLimiter); ok {
+		for _, ss := range paused {
+			limiter.EndChannel(ss.info.ID)
+		}
+	}
 	for _, ss := range stale {
 		s.sessionLog(ss).Info("live session expired", "reason", "liveness")
 		ss.closeExpired(s)
@@ -829,11 +840,16 @@ type queryer interface {
 // channels reads every channel in number order straight from db (a
 // transaction sees its own writes). Request paths use allChannels.
 func channels(ctx context.Context, db store.Querier) ([]Channel, error) {
+	return channelsWith(ctx, db, nil)
+}
+
+// channelsWith is channels for a reader: large records come from shared ones.
+func channelsWith(ctx context.Context, db store.Querier, shared *channelRecords) ([]Channel, error) {
 	rows, err := store.QueryRead(ctx, db, `SELECT id,data FROM livetv_channels ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
-	out, err := decodeChannelRows(rows)
+	out, err := unpackChannelRows(rows, shared)
 	if err != nil {
 		return nil, err
 	}
@@ -894,6 +910,9 @@ func (s *Service) expand(ctx context.Context, c *Channel) error {
 	if c.Personal != nil {
 		return nil
 	}
+	// The titles come anew from the library, without the breaks learned from airings.
+	learned := collectChannelBreaks(c)
+	defer func() { restoreChannelBreaks(c, learned) }()
 	items, err := s.resolveProgramming(ctx, c.Items, c.Collection, c.Filter, c.Sources, c.Watched)
 	if err != nil {
 		return err
@@ -1033,6 +1052,9 @@ func (s *Service) expandQuery(ctx context.Context, collection core.RatingKey, fi
 				return nil, fmt.Errorf("catalogue unavailable")
 			}
 			episodes, err := ShowProgrammes(ctx, s.o.Catalog, t.Key, 10000-len(items))
+			if errors.Is(err, core.ErrNotFound) {
+				continue // one series that no longer exists doesn't cost the others
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1381,17 +1403,15 @@ func (s *Service) saveChannel(ctx context.Context, c Channel, revision *string) 
 		if !c.Enabled {
 			s.cancelGraphics(c.ID)
 		}
-		s.captureBreakOwner(ctx, c.ID)
 		for _, cid := range invalidated {
 			s.invalidate(cid, "")
 		}
 		if !firstRecurringStripDay(c, zoneOf(c.Timezone)).IsZero() {
 			s.RequestGuideRefresh()
-		} else if err = s.refreshVirtualGuideIfWarm(ctx); err != nil {
-			return c, err
+		} else {
+			s.refreshGuideAfterSave(ctx)
 		}
 		s.wakeSourceRefresh()
-		s.wakeBreakLoop()
 		s.wakePersonalLoop()
 		s.wakeLengths()
 		s.bumpLineup()
@@ -1444,15 +1464,9 @@ func (s *Service) DeleteChannel(ctx context.Context, id string) error {
 			s.invalidate(cid, "")
 		}
 		s.cancelGraphics(id)
-		s.mu.Lock()
-		delete(s.breakOwners, id)
-		s.mu.Unlock()
 		s.invalidate(id, "")
-		if err = s.refreshVirtualGuideIfWarm(ctx); err != nil {
-			return err
-		}
+		s.refreshGuideAfterSave(ctx)
 		s.wakeSourceRefresh()
-		s.wakeBreakLoop()
 		s.wakePersonalLoop()
 		s.bumpLineup()
 	}
@@ -1513,9 +1527,7 @@ func (s *Service) SavePolicy(ctx context.Context, p Policy) error {
 	}
 	err := savePolicy(ctx, s.o.DB, p)
 	if err == nil {
-		if err = s.refreshVirtualGuideIfWarm(ctx); err != nil {
-			return err
-		}
+		s.refreshGuideAfterSave(ctx)
 		s.wakePersonalLoop()
 		// The viewer's channel set changed: clients refresh their lineup.
 		s.bumpLineup()
@@ -1705,7 +1717,10 @@ func (s *Service) allowedProgrammeContent(ctx context.Context, u *core.User, c C
 	if c.Kind != "iptv" && p != nil && strings.HasPrefix(p.Item.Slate, "plugin:") && contentrating.EnforceLevelOf(p.Item.Rating) == contentrating.Unrated && (u.MaxContentRating != "" || pol.MaxRating != "") {
 		return false
 	}
-	if u.MaxContentRating != "" || pol.MaxRating != "" {
+	// A personal channel is picked within its viewer's own limits. Until it has a plan
+	// there is nothing to rate, and it stays in their lineup.
+	unplanned := c.Personal != nil && c.Rating == "" && (p == nil || p.Item.Slate == offAirSlate && p.Item.Key == 0)
+	if (u.MaxContentRating != "" || pol.MaxRating != "") && !unplanned {
 		if p != nil && p.Item.EnforcementRating != "" && (p.Item.EnforcementRating == contentrating.UncertifiedAdult || contentrating.EnforceLevelOf(p.Item.EnforcementRating) > contentrating.EnforceLevelOf(rating)) {
 			rating = p.Item.EnforcementRating
 		}
@@ -1771,6 +1786,9 @@ func (s *Service) AllowedChannelCached(ctx context.Context, u *core.User, id str
 	if !allowed {
 		return core.ErrNotFound
 	}
+	// Every app asks this before it opens the channel. Whoever opens their personal channel
+	// for the first time has no plan yet: it is begun here.
+	s.awaitPersonal(ctx, u, []Channel{c}, personalTuneWait)
 	now := s.o.Now()
 	programmes, err := s.programmes(ctx, s.personalChannel(ctx, c, u), now, now.Add(time.Second))
 	if err != nil {
@@ -1968,6 +1986,7 @@ func (s *Service) AllowedChannel(ctx context.Context, u *core.User, key string) 
 
 func (s *Service) allowedChannelRecord(ctx context.Context, u *core.User, c Channel) (Channel, error) {
 	c = s.personalChannel(ctx, c, u)
+	s.awaitPersonal(ctx, u, []Channel{c}, personalTuneWait)
 	p, ok, err := s.programmeAt(ctx, s.personalChannel(ctx, c, u), s.o.Now())
 	if err != nil {
 		return Channel{}, err
@@ -2244,6 +2263,9 @@ func coldCheck(c Channel, cold map[string]string) Channel {
 func (s *Service) unknownProgrammeHides(u *core.User, c Channel, cold map[string]string) bool {
 	if _, ok := cold[c.ID]; !ok {
 		return false
+	}
+	if u != nil && c.Personal != nil && len(c.PINLockedTitles) == 0 {
+		return false // it airs only what this viewer may see
 	}
 	if u == nil || len(c.PINLockedTitles) > 0 || len(u.AllowedLibraries) > 0 || u.PlexRestricted {
 		return true
@@ -2535,6 +2557,7 @@ func (s *Service) ExportGuide(ctx context.Context, u *core.User, from, until tim
 	if currentEnd := now.Add(time.Second); currentEnd.After(personalUntil) {
 		personalUntil = currentEnd
 	}
+	s.awaitPersonal(ctx, u, all, 0)
 	ctx, err = s.withExportPersonalGuide(ctx, u, all, personalFrom, personalUntil)
 	if err != nil {
 		return nil, nil, err
@@ -2572,6 +2595,9 @@ func (s *Service) ExportGuide(ctx context.Context, u *core.User, from, until tim
 }
 
 func (s *Service) guideProgrammes(ctx context.Context, u *core.User, from, until time.Time, cs []Channel, export bool) ([]Programme, error) {
+	if until.Sub(from) > time.Second && !export {
+		s.wantPersonal(ctx, u, cs)
+	}
 	ctx, err := s.withVirtualGuide(ctx, cs)
 	if err != nil {
 		return nil, err
@@ -2582,7 +2608,8 @@ func (s *Service) guideProgrammes(ctx context.Context, u *core.User, from, until
 			return nil, err
 		}
 		cs = slices.DeleteFunc(slices.Clone(cs), func(c Channel) bool {
-			return c.Kind == "virtual" && (!ready[c.ID] || s.checkVirtualWindow(c, from, until) != nil)
+			// A personal channel has each viewer's plan, and needs no guide for all.
+			return c.Kind == "virtual" && c.Personal == nil && (!ready[c.ID] || s.checkVirtualWindow(c, from, until) != nil)
 		})
 	}
 	for _, c := range cs {
@@ -2637,13 +2664,28 @@ func (s *Service) guideProgrammes(ctx context.Context, u *core.User, from, until
 		sort.SliceStable(out, func(i, j int) bool { return out[i].Start.Before(out[j].Start) })
 		return out, nil
 	}
+	var preparing map[string]bool
+	waited := false
 	for _, c := range cs {
 		if !s.audienceAllowed(ctx, u, c) {
 			continue
 		}
 		orderIndex[c.ID] = len(orderIndex)
 		if c.Kind == "virtual" {
-			for _, p := range s.viewerGuide(ctx, s.personalChannel(ctx, c, u), from, until) {
+			ps := s.viewerGuide(ctx, s.personalChannel(ctx, c, u), from, until)
+			// A plan that has nothing for now is missing or has run out: wait a moment for
+			// the next one, once for all these channels.
+			if now := s.o.Now(); c.Personal != nil && !export && until.After(now) && (len(ps) == 0 || !ps[len(ps)-1].End.After(now)) {
+				if !waited {
+					waited, preparing = true, s.awaitPersonal(ctx, u, cs, personalGuideWait)
+				}
+				if ps = s.viewerGuide(ctx, s.personalChannel(ctx, c, u), from, until); preparing[c.ID] {
+					if p := personalPreparing(s.personalChannel(ctx, c, u), now, ps); p.Start.Before(until) && p.End.After(from) {
+						ps = append(ps, p)
+					}
+				}
+			}
+			for _, p := range ps {
 				if export || s.allowedProgramme(ctx, u, c, &p) {
 					out = append(out, p)
 				}
@@ -2800,7 +2842,8 @@ func (s *Service) OnNowSample(ctx context.Context, u *core.User, now time.Time, 
 	if limit <= 0 {
 		return nil, nil, nil
 	}
-	return s.onNow(ctx, u, now, now.Add(time.Millisecond), limit, 256, nil)
+	cs, ps, err := s.onNow(ctx, u, now, now.Add(time.Millisecond), limit, 256, nil)
+	return cs, ps, homeReadError(ctx, err)
 }
 
 // OnNowForIDs rehydrates only the channels in a persisted live shelf.
@@ -2884,10 +2927,17 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 				ps, err = s.virtualNowNext(ctx, c, now, until)
 				if err != nil {
 					if errors.Is(err, core.ErrPreparing) {
-						core.ReportHomeWorkPending(ctx)
-						continue
+						if c.Personal == nil {
+							core.ReportHomeWorkPending(ctx)
+							continue
+						}
+						// Nobody plans it for a Home: its card stands without a
+						// programme until the viewer opens it (planPersonal).
+						ps, err = nil, nil
 					}
-					return nil, nil, err
+					if err != nil {
+						return nil, nil, err
+					}
 				}
 			}
 			var current *Programme
@@ -2901,7 +2951,7 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 			c.redactArchiveSource()
 			c.StreamSources = nil
 			cardChannel := s.personalChannel(ctx, c, u)
-			if maxCandidates > 0 && current == nil {
+			if maxCandidates > 0 && current == nil && c.Personal == nil {
 				if len(withoutProgramme) < limit {
 					withoutProgramme = append(withoutProgramme, cardChannel)
 				}
@@ -3113,25 +3163,26 @@ func (s *Service) ImportSource(ctx context.Context, src Source) (Source, error) 
 		return src, err
 	}
 	defer done()
-	ctx, cancel := context.WithTimeout(ctx, refreshBudget)
-	defer cancel()
+	if v, saved, err := s.saveSourceSettings(ctx, src); saved || err != nil {
+		return v, err
+	}
 	if src.ID == "" {
 		src.ID = randomID()
 	}
-	release, err := s.acquireRefreshWait(ctx, src.ID, ownerEditLeaseWait)
+	lease, err := s.acquireRefreshWait(ctx, src.ID, ownerEditLeaseWait)
 	if err != nil {
 		s.o.Logger.Warn("Live TV source import failed", "sourceId", src.ID, "source", src.Name, "error", err)
 		return src, err
 	}
 	defer s.startGuideCleanup() // after the release: it needs the lease
-	defer release()
-	return s.importSourceLogged(ctx, src, false)
+	defer lease.release()
+	return s.importSourceLogged(ctx, src, false, lease)
 }
 
 // importSourceLogged is called only while the source refresh lease is held.
-func (s *Service) importSourceLogged(ctx context.Context, src Source, scheduled bool) (Source, error) {
+func (s *Service) importSourceLogged(ctx context.Context, src Source, scheduled bool, lease *refreshLease) (Source, error) {
 	started := s.o.Now()
-	v, err := s.importSource(ctx, src)
+	v, err := s.importSource(ctx, src, lease)
 	if err != nil {
 		s.o.Logger.Warn("Live TV source import failed",
 			"sourceId", v.ID, "source", v.Name, "url", sourceOrigin(v), "error", err)
@@ -3160,11 +3211,19 @@ func (s *Service) importSourceLogged(ctx context.Context, src Source, scheduled 
 }
 
 // importSource is ImportSource without the outcome log.
-func (s *Service) importSource(ctx context.Context, src Source) (Source, error) {
+func (s *Service) importSource(whole context.Context, src Source, lease *refreshLease) (Source, error) {
+	began := time.Now()
+	ctx, cancel := context.WithTimeout(whole, refreshBudget)
+	defer cancel()
 	if !src.PlaybackMode.valid() {
 		return src, fmt.Errorf("invalid playback mode")
 	}
-	if old, err := s.storedSourceByID(ctx, src.ID); err == nil && (src.Disabled || old.Disabled != src.Disabled) {
+	old, err := s.storedSourceByID(ctx, src.ID)
+	if err == nil && src.read == nil {
+		read := old.settings()
+		src.read = &read
+	}
+	if err == nil && (src.Disabled || old.Disabled != src.Disabled) {
 		tx, err := s.o.DB.BeginTx(ctx, nil)
 		if err != nil {
 			return old, err
@@ -3226,22 +3285,17 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 		return src, core.ErrNotAvailable
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, refreshBudget)
-	defer cancel()
 	if src.ID == "" {
 		src.ID = randomID()
 	}
 	if strings.TrimSpace(src.Name) == "" {
 		return src, fmt.Errorf("source needs a name")
 	}
-	if src.RefreshHours < -1 || src.RefreshHours > 24*365 || src.ActivityRefreshMinutes < 0 || src.ActivityRefreshMinutes > 24*60 || (src.ActivityRefreshMinutes > 0 && src.ActivityRefreshMinutes < 30) {
-		return src, fmt.Errorf("invalid source refresh interval")
-	}
 	if src.Kind == legacyStremioKind {
 		return src, errLegacyStremio
 	}
-	if src.MaxConnections < 0 || src.MaxConnections > 100 || src.TuneGapSeconds > 60 || src.SlotWaitSeconds < 0 || src.SlotWaitSeconds > 10 || src.TunesPerHour < 0 || src.TunesPerHour > 10000 {
-		return src, fmt.Errorf("connection limits must be between 0 and 100, the gap between streams at most 60 seconds, and streams per hour at most 10,000")
+	if err := src.validateSettings(); err != nil {
+		return src, err
 	}
 	if err := s.keepStoredUploads(ctx, &src); err != nil {
 		return src, err
@@ -3264,13 +3318,16 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	// owner API carries stale read-only copies.
 	src.Account, src.Groups, src.ArchiveTimezone = nil, nil, ""
 	fetched, err := kind.Fetch(ctx, s, &src)
+	if err == nil {
+		err = s.refreshLogins(ctx, &src, fetched.Channels)
+	}
 	if err != nil {
+		if whole.Err() == nil && ctx.Err() != nil {
+			err = fmt.Errorf("%w (a source has %s for its channels and its guide)", err, inMinutes(refreshBudget))
+		}
 		return src, err
 	}
 	cs, g := fetched.Channels, fetched.Guide
-	if err := s.refreshLogins(ctx, &src, cs); err != nil {
-		return src, err
-	}
 	s.matchLogos(ctx, cs)
 	g.Programmes = dedupeProgrammes(g.Programmes)
 	s.enrichImportedArtwork(ctx, g.Programmes)
@@ -3280,14 +3337,19 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 		progress.setPhase("saving")
 	}
 	fetched.Guide = g
+	ctx, moved, stop := storingTime(whole, began, lease)
+	defer stop()
 	form, err := s.guideForm(ctx)
 	if err != nil {
 		return src, err
 	}
 	progPlan := planProgrammes(g.Programmes)
 	for {
-		result, err := s.saveSourceImport(ctx, src, fetched, form, progPlan, progress)
+		result, err := s.saveSourceImport(ctx, src, fetched, form, progPlan, progress, moved)
 		if !errors.Is(err, errImportLineupChanged) {
+			if err != nil && whole.Err() == nil && ctx.Err() != nil {
+				err = context.Cause(ctx)
+			}
 			return result, err
 		}
 		if err := yieldGuideImport(ctx); err != nil {
@@ -3296,9 +3358,36 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 	}
 }
 
-var errImportLineupChanged = errors.New("Live TV lineup changed during source import")
+var (
+	errImportLineupChanged = errors.New("Live TV lineup changed during source import")
+	errImportStands        = fmt.Errorf("source import stopped: nothing more could be stored for %s", inMinutes(importStands))
+)
 
-func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetched, form guideForm, progPlan programmePlan, progress *progressTracker) (Source, error) {
+// storingTime is the time an import has to store what it read: until nothing has moved
+// for importStands, but no less than refreshBudget from its beginning. The import calls
+// moved whenever it got on. That keeps the lease too.
+func storingTime(ctx context.Context, began time.Time, lease *refreshLease) (_ context.Context, moved, stop func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	left := func() time.Duration { return max(importStands, time.Until(began.Add(refreshBudget))) }
+	timer := time.AfterFunc(left(), func() { cancel(errImportStands) })
+	moved = func() {
+		timer.Reset(left())
+		if lease == nil {
+			return
+		}
+		if err := lease.keep(ctx); err != nil {
+			cancel(err)
+		}
+	}
+	return ctx, moved, func() {
+		timer.Stop()
+		cancel(nil)
+	}
+}
+
+func inMinutes(d time.Duration) string { return fmt.Sprintf("%d minutes", d/time.Minute) }
+
+func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetched, form guideForm, progPlan programmePlan, progress *progressTracker, moved func()) (Source, error) {
 	ctx = store.WithSQLiteBackgroundWriter(ctx)
 	cs, g := slices.Clone(fetched.Channels), fetched.Guide
 	pre, err := readImportSnapshot(ctx, s.o.DB, src.ID)
@@ -3372,6 +3461,9 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 	// Bulk edits share this source lock, so refresh cannot restore a stale
 	// enabled/favourite/group snapshot over an edit that already succeeded.
 	if err := s.lockSourceEdits(ctx, tx, []string{src.ID}); err != nil {
+		return src, err
+	}
+	if err := s.keepNewerSettings(ctx, tx, &src); err != nil {
 		return src, err
 	}
 	if err := writeCatchUpRatings(ctx, tx, ratings); err != nil {
@@ -3466,7 +3558,14 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 		}
 	}()
 
-	writeGuide, guideBatch, page := s.guideWriter(ctx, src.ID)
+	writeBatch, guideBatch, page := s.guideWriter(ctx, src.ID)
+	writeGuide := func(rows int, write func(*sql.Tx) error) error {
+		err := writeBatch(rows, write)
+		if err == nil {
+			moved()
+		}
+		return err
+	}
 	marked := markGuideWrites(ctx, writeGuide, src.ID)
 	loginsChanged, err := s.writeLoginStreams(ctx, marked, guideBatch, src, storage)
 	guideCommitted = loginsChanged
@@ -3478,7 +3577,7 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 	pw, err := guideImport{
 		source: src.ID, storage: storage, form: form, plan: guidePlan, now: src.UpdatedAt,
 		archiveSince: importArchiveWindows(src.ID, src.UpdatedAt, old, stored),
-		first:        s.watchedGuides(src.ID, old, stored), saved: savedProgrammes,
+		first:        s.watchedGuides(src.ID, old, stored), saved: savedProgrammes, moved: moved,
 	}.apply(ctx, s.o.DB, marked, guideBatch, page)
 	guideCommitted = guideCommitted || pw.changed()
 	writes.ProgrammesWritten, writes.ProgrammesDeleted, writes.ProgrammesKept = pw.ProgrammesWritten, pw.ProgrammesDeleted, pw.ProgrammesKept
@@ -4043,12 +4142,12 @@ func (s *Service) DeleteSource(ctx context.Context, id string) error {
 	defer s.forgetSourceAuth(id)
 	d := store.DialectOf(s.o.DB)
 	if d == store.SQLite {
-		release, err := s.acquireRefreshWait(ctx, id, ownerEditLeaseWait)
+		lease, err := s.acquireRefreshWait(ctx, id, ownerEditLeaseWait)
 		if err != nil {
 			return err
 		}
 		defer s.startGuideCleanup() // after the release: it needs the lease
-		defer release()
+		defer lease.release()
 	}
 	tx, err := s.o.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -4145,9 +4244,7 @@ func (s *Service) DeleteSource(ctx context.Context, id string) error {
 		if s.o.VODSourceChanged != nil {
 			s.o.VODSourceChanged(id, false)
 		}
-		if err = s.refreshVirtualGuideIfWarm(ctx); err != nil {
-			return err
-		}
+		s.refreshGuideAfterSave(ctx)
 		s.bumpLineup()
 	}
 	return err

@@ -92,8 +92,15 @@ type Caps struct {
 	// Usenet connections (config server.clusterWeight; 0 means 1).
 	Weight int `json:"weight,omitempty"`
 	// EgressIP is the public address the node reaches the internet from,
-	// when known (providers may flag one account used from several).
+	// when known (providers may flag one account used from several). Kept for
+	// rolling upgrades with nodes that still publish one unclassified address.
 	EgressIP string `json:"egressIp,omitempty"`
+	// EgressDirectIP is the default outbound address, independent of managed
+	// service proxy routes. Empty means the probe is unavailable.
+	EgressDirectIP string `json:"egressDirectIp"`
+	// EgressRoutes maps active managed proxy routes to their measured public
+	// addresses. An empty value means a configured route could not be measured.
+	EgressRoutes map[string]string `json:"egressRoutes"`
 	// OnAirAssets is the On Air asset file format the node supports
 	// (onair.AssetFilesVersion); 0 means it reads asset bytes from the
 	// database only.

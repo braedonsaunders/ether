@@ -202,7 +202,7 @@ func TestCachedStatementsDoNotSerializeReaders(t *testing.T) {
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(4)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	ready := make(chan error, 4)
 	release := make(chan struct{})

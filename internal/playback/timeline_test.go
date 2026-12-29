@@ -239,6 +239,11 @@ func TestLivePlayTimelineLifecycleAndBackgroundSuppression(t *testing.T) {
 		Reason:      "viewer lowered remote quality",
 	})
 	h.clock.Advance(time.Second)
+	sent, finish := m.TrackEncodedDelivery(ps.ID)
+	sent(4096)
+	h.clock.Advance(time.Second)
+	sent(4096)
+	finish()
 	m.PlaybackProgress(owner.ID, "shield-tv", movieKey, 10*time.Second, "playing")
 	h.clock.Advance(time.Second)
 	m.PlaybackProgress(owner.ID, "shield-tv", movieKey, 11*time.Second, "buffering")
@@ -254,11 +259,17 @@ func TestLivePlayTimelineLifecycleAndBackgroundSuppression(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	seen := map[string]bool{}
+	seen, at := map[string]bool{}, map[string]time.Time{}
 	for _, ev := range timeline {
-		seen[ev.Kind] = true
+		if strings.HasPrefix(ev.Kind, "first_") && seen[ev.Kind] {
+			t.Errorf("%q came twice", ev.Message)
+		}
+		seen[ev.Kind], at[ev.Kind] = true, ev.At
 	}
-	for _, want := range []string{"started", "resolve", "candidate", "decision", "quality", "stall", "failover", "stop"} {
+	if waited := at["first_picture"].Sub(at["first_bytes"]); waited != time.Second {
+		t.Errorf("the picture was reported %v after the first bytes, want 1s: %+v", waited, timeline)
+	}
+	for _, want := range []string{"started", "resolve", "candidate", "decision", "quality", "first_bytes", "first_picture", "stall", "failover", "stop"} {
 		if !seen[want] {
 			t.Fatalf("missing timeline kind %q in %+v", want, timeline)
 		}

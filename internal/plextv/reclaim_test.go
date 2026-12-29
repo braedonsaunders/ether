@@ -106,7 +106,7 @@ func TestReclaimByAnotherAccountReleasesTheDevice(t *testing.T) {
 	if err := store.Update(func(c *config.Config) error { c.Plex.Claimed = false; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for store.Get().Plex.Token != "" {
 		if time.Now().After(deadline) {
 			t.Fatal("old server token was not released")

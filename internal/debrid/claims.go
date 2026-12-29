@@ -192,8 +192,9 @@ func claimOutcome(err error) string {
 
 // claimAttempt is one add request and its row.
 type claimAttempt struct {
-	scope *claimScope
-	id    string
+	confirmed func(context.Context) bool // only an owner-confirmed preview
+	scope     *claimScope
+	id        string
 
 	mu        sync.Mutex
 	site      string
@@ -234,6 +235,8 @@ type claimAttempt struct {
 	deferred bool
 	issued   bool
 	taken    *atomic.Bool // set by a Play's take-up while a delete is pending (pend)
+	left     atomic.Bool  // the owner's delete was sent
+	shown    *shownItem   // the item of an owner's removal
 	kept     bool         // a removal decision kept the item: never armed for a start
 
 	// inline: a removal recorded and decided on its caller's goroutine
@@ -585,6 +588,9 @@ func (a *claimAttempt) cleanupDueLocked() int64 {
 // claims and unresolved duplicates carry no such evidence.
 const claimNoAdd = `{"answer":"rejected"}`
 
+// claimHeld: the provider answered that it has the torrent already.
+const claimHeld = `{"answer":"held"}`
+
 // fail completes the row from a failed add request: refused when the
 // provider answered, unclear when no answer arrived.
 func (a *claimAttempt) fail(err error) {
@@ -604,6 +610,8 @@ func (a *claimAttempt) fail(err error) {
 	} else if (a.status/100 == 2 || a.status/100 == 4 && a.status != 408 && a.status != 429) &&
 		!errors.Is(err, errDuplicateTorrent) && (keepRefused(err) || errors.Is(err, core.ErrReleaseRejected)) {
 		evidence = claimNoAdd
+	} else if errors.Is(err, errDuplicateTorrent) {
+		evidence = claimHeld
 	}
 	state := a.state
 	a.mu.Unlock()
@@ -711,6 +719,8 @@ func todayWord(veto string, removed bool) string {
 func removeProviderItem(ctx context.Context, att *claimAttempt, reason claimReason, id string, enabled bool, mayRemove func(context.Context, string) bool, remove func(context.Context, string) error) (removalSnapshot, error) {
 	snap := snapshotRemoval(ctx, att, reason, id)
 	switch {
+	case restoresAccount(ctx, att):
+		snap.key.Veto = vetoRule
 	case !enabled:
 		snap.key.Veto = vetoConfig
 	case att.isTaken():
@@ -737,6 +747,9 @@ func removeProviderItem(ctx context.Context, att *claimAttempt, reason claimReas
 				break
 			}
 			err := remove(att.lastCheck(ctx, reason, id), id)
+			if s := att.scope.svc; s != nil {
+				s.deletes.Add(1)
+			}
 			if err == nil {
 				att.auditRemoval(ctx, reason)
 			}

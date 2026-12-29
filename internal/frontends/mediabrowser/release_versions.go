@@ -445,9 +445,19 @@ func compactMediaBrowserVersion(v frontend.ReleaseVariant) bool {
 }
 
 func compactMediaBrowserName(v frontend.ReleaseVariant, language string, used map[string]bool) string {
+	if v.Label != "" && unfoundVersion(v) {
+		return quality.VariantLabel(v)
+	}
 	edition := v.MenuEdition
 	v.MenuEdition = ""
 	return editionSourceName(quality.CompactVersionMenuLabel(v, language, "", false, used), edition)
+}
+
+// unfoundVersion reports a row without a copy that doesn't stand for a resolution. What
+// it knows is only the most the profile allows, and the short name would promise that.
+func unfoundVersion(v frontend.ReleaseVariant) bool {
+	return (v.Release.ID == "" || strings.HasPrefix(v.Release.ID, frontend.VersionSelectorPrefix)) &&
+		strings.HasPrefix(v.ID, frontend.VersionSelectorPrefix) && !frontend.NamesResolutionRow(v.ID)
 }
 
 // menuReleases lists the distinct non-Auto releases a version list issues

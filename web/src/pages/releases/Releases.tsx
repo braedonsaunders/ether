@@ -3,6 +3,8 @@ import { WhoGetsWhat } from "./WhoGetsWhat";
 import { localized, t } from "../../i18n";
 import { ConfigSection } from "../../components/ConfigSection";
 import { DomainPage, useRouteTab } from "../../components/layout";
+import { KeptLists } from "../../components/kept-lists/KeptLists";
+import { KeptRequests } from "../../components/kept-requests/KeptRequests";
 import { PageSections } from "../../components/PageHeader";
 import { RELEASE_SEARCH } from "../settings/schema";
 import { StartSpeed } from "../playback/StartSpeed";
@@ -68,7 +70,15 @@ export default function Releases() {
       {tab === "blocklist" ? <BlocklistSettings hidden={!settings} /> : null}
       {tab === "blocklist" && !settings ? <BlocklistTab /> : null}
       {tab === "pinned" ? <PinnedSettings hidden={!settings} /> : null}
-      {tab === "pinned" && !settings ? <PinnedTab /> : null}
+      {tab === "pinned" && !settings ? (
+        <>
+          <div className="flex flex-wrap gap-2 empty:hidden">
+            <KeptRequests />
+            <KeptLists />
+          </div>
+          <PinnedTab />
+        </>
+      ) : null}
       {tab === "history" ? <HistoryTab /> : null}
     </DomainPage>
   );

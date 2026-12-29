@@ -291,6 +291,28 @@ func (m *Manager) HasTorrentIndexer() bool {
 	return false
 }
 
+// Serves reports whether p leaves an enabled indexer to ask, and one that can
+// return torrents.
+func (m *Manager) Serves(p *core.SourcePolicy) (anyone, torrents bool) {
+	for _, cl := range m.Clients() {
+		cfg := cl.Config()
+		anyone = anyone || cfg.Enabled && !cfg.OwnLibrary && p.MayAsk(sourceOf(cfg, cl.indexerID()))
+	}
+	return anyone, len(m.TorrentSources(p)) > 0
+}
+
+// TorrentSources are the ids of the enabled indexers that can return torrents and may
+// serve them under p.
+func (m *Manager) TorrentSources(p *core.SourcePolicy) (ids []string) {
+	for _, cl := range m.Clients() {
+		cfg := cl.Config()
+		if s := sourceOf(cfg, cl.indexerID()); cfg.Enabled && !cfg.OwnLibrary && cfg.IsTorrent() && p.MayServe(s) {
+			ids = append(ids, s.ID)
+		}
+	}
+	return ids
+}
+
 // Remaining returns budget state for every indexer.
 func (m *Manager) Remaining(ctx context.Context) ([]Remaining, error) {
 	var out []Remaining
@@ -360,6 +382,7 @@ func (m *Manager) SearchRescueWith(ctx context.Context, req core.SearchRequest, 
 			}
 			started := time.Now()
 			res, err := cl.SearchRescue(ctx, req)
+			res = allowedRows(cl, req, res)
 			if !cl.Config().Enabled {
 				return
 			}
@@ -494,6 +517,34 @@ func classifySearchOutcomes(ctx context.Context, outcomes []searchOutcome) ([]co
 	return merged, nil
 }
 
+func sourceOf(cfg config.Indexer, id string) core.IndexerSource {
+	s := cfg.Source()
+	s.ID, s.Name = id, indexerName(cfg)
+	return s
+}
+
+// allowedRows is what req may use of an indexer's answer; an add-on that is asked for
+// its NZBs can list torrents too. It goes by before anybody sees the rows and before
+// doubles are folded, so that an allowed row never goes with one that is not. The
+// indexer's stored answer stays whole.
+func allowedRows(cl *Client, req core.SearchRequest, rows []core.Release) []core.Release {
+	if req.Sources == nil {
+		return rows
+	}
+	return req.Sources.Take(sourceOf(cl.Config(), cl.indexerID()), rows)
+}
+
+func allowedArrivals(cl *Client, req core.SearchRequest, arrived func([]core.Release)) func([]core.Release) {
+	if req.Sources == nil || arrived == nil {
+		return arrived
+	}
+	return func(batch []core.Release) {
+		if batch = allowedRows(cl, req, batch); len(batch) > 0 {
+			arrived(batch)
+		}
+	}
+}
+
 func skipIndexerForRequest(ctx context.Context, req core.SearchRequest, cfg config.Indexer, id string) bool {
 	return indexerRequestSkipReason(ctx, req, cfg, id) != ""
 }
@@ -508,6 +559,8 @@ func indexerRequestSkipReason(ctx context.Context, req core.SearchRequest, cfg c
 		return core.IndexerSkipReasonTorrentOnly
 	case req.UsenetOnly && cfg.IsTorrent() && !cfg.IsAddon() && !cfg.IsStremio():
 		return core.IndexerSkipReasonUsenetOnly
+	case !req.Sources.MayAsk(sourceOf(cfg, id)):
+		return core.IndexerSkipReasonNotChosen
 	default:
 		return ""
 	}
@@ -556,6 +609,11 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 		wg.Add(1)
 		go func(i int, cl *Client, id, name string) {
 			defer wg.Done()
+			ctx, part := ctx, func(error) {}
+			if keepFlight(ctx) {
+				ctx, part = withSourcePart(ctx, sourceOf(cfg, id))
+			}
+			defer func() { part(slots[i].err) }()
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
@@ -604,7 +662,8 @@ func (m *Manager) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 			if fallbacks.appliesTo(cl) {
 				// A request with a private fallback cutoff must not lead or
 				// join a full source search. Exact wire queries still coalesce.
-				res, err = cl.SearchWith(ctx, req, slotArrived)
+				res, err = cl.SearchWith(ctx, req, allowedArrivals(cl, req, slotArrived))
+				res = allowedRows(cl, req, res)
 				if errors.Is(err, context.Canceled) && ctx.Err() == nil && fallbacks.stop.Err() != nil {
 					core.SearchGatherFrom(ctx).MarkIncomplete()
 				}

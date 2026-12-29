@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -9,7 +10,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// CheckLease lets a long step notice Unkeep, replacement or changed settings
+// CheckLease lets a long step notice Unkeep, replacement, changed settings, or
+// that nothing may be done for the title any more (permitted),
 // between renewals. Advance rechecks under lock before committing any result.
 func (s *Store) CheckLease(ctx context.Context, j Job) error {
 	clock, args, err := s.clockSQL(ctx)
@@ -24,7 +26,13 @@ func (s *Store) CheckLease(ctx context.Context, j Job) error {
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrStale
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if ok, err := s.permitted(ctx, j); err != nil || !ok {
+		return cmp.Or(err, ErrStale)
+	}
+	return nil
 }
 
 // Advance serializes a worker update with settings, supersession, and
@@ -61,6 +69,11 @@ func (s *Store) Advance(ctx context.Context, expected Job, node string, epoch in
 		}
 		st.stepAt = now
 		current := settings == j.KeepRevision && binding == j.BindingRevision
+		if current { // a job for what nobody wants ends here
+			if current, err = st.permitted(ctx, j); err != nil {
+				return err
+			}
+		}
 		next, err := change(st, j, now, current)
 		if err != nil {
 			return err
@@ -71,6 +84,9 @@ func (s *Store) Advance(ctx context.Context, expected Job, node string, epoch in
 		if next.Status != JobRunning {
 			next.OwnerNode = j.OwnerNode
 		}
+		if err := st.lockRepaired(ctx, next); err != nil {
+			return err
+		}
 		if err := checkLeader(ctx, tx, s.pool, node, epoch); err != nil {
 			return err
 		}
@@ -80,7 +96,11 @@ func (s *Store) Advance(ctx context.Context, expected Job, node string, epoch in
 		}
 		// Publishing a pending download can advance the choice while parking.
 		if out.Status == JobParked {
+			before := out.BindingRevision
 			err = tx.QueryRowContext(ctx, `UPDATE keep_jobs SET binding_revision=(`+choice+`) WHERE id=? RETURNING binding_revision`, j.KeepID, j.TitleKey, j.ID).Scan(&out.BindingRevision)
+			if err == nil && out.BindingRevision != before {
+				err = st.refreshNeeds(ctx, oneBinding, j.KeepID, j.TitleKey)
+			}
 			if err != nil {
 				return err
 			}

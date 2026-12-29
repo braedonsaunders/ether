@@ -3,6 +3,7 @@ package plex
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"testing"
@@ -33,6 +34,8 @@ func (r realDecidePlexTranscoder) Decide(info frontend.MediaInfo, caps frontend.
 	return transcode.Decide(info, caps, opts, transcode.Policy{})
 }
 
+const offForViewer = "This device needs video conversion, which is turned off for this viewer."
+
 func TestPlaybackMessageVideoTranscodingOff(t *testing.T) {
 	msg := playbackMessage(fmt.Errorf("plan: %w", frontend.ErrVideoTranscodingDisabled))
 	if msg != msgVideoTranscodingOff || !strings.Contains(msg, "video transcode") || !strings.Contains(msg, "turned off") {
@@ -50,6 +53,8 @@ func TestPlexDecisionPerViewerNoVideoTranscode(t *testing.T) {
 
 	pol := viewerVideoOffPolicy{disabled: map[int64]bool{friendUser.ID: true}}
 	f.srv.setTestPolicy(pol)
+	logs := &w88LogHandler{}
+	f.srv.log = slog.New(logs)
 	tr := realDecidePlexTranscoder{fakeTranscoder: f.trans}
 	f.srv.setTranscoder(tr)
 
@@ -117,6 +122,41 @@ func TestPlexDecisionPerViewerNoVideoTranscode(t *testing.T) {
 	})
 	if friendRec.Code != http.StatusOK || !strings.Contains(friendRec.Body.String(), frontend.MsgViewerVideoTranscodingOff) {
 		t.Fatalf("friend HEVC decision = %d %s, want %q", friendRec.Code, friendRec.Body.String(), frontend.MsgViewerVideoTranscodingOff)
+	}
+
+	// Every way to start asks for the switch by itself, and so does its line in the log.
+	for _, start := range []struct{ path, protocol, line string }{
+		{"start.m3u8", "hls", "start playback failed"},
+		{"start.mpd", "dash", "start DASH playback failed"},
+		{"start", "http", "start playback failed"},
+	} {
+		f.request(t, http.MethodGet, "/video/:/transcode/universal/"+start.path+"?path=/library/metadata/"+fightClub.Key.String()+
+			"&protocol="+start.protocol+"&directPlay=0&directStream=1&session=friend-"+start.protocol, map[string]string{
+			"X-Plex-Token": friendToken, "X-Plex-Product": "Plex Web", "X-Plex-Platform": "Firefox",
+			"X-Plex-Client-Identifier": "friend-" + start.protocol, "X-Plex-Client-Profile-Extra": chromeProfile,
+		})
+		if !logs.has(slog.LevelInfo, start.line, map[string]string{"reason": offForViewer}) {
+			t.Errorf("%s: the log doesn't name the viewer's switch: %+v", start.path, logs.entries)
+		}
+	}
+	for _, line := range []string{"playback decision failed", "playback start failed"} {
+		if !logs.has(slog.LevelWarn, line, map[string]string{"reason": offForViewer}) {
+			t.Errorf("%q doesn't name the viewer's switch: %+v", line, logs.entries)
+		}
+	}
+	for _, e := range logs.entries {
+		if reason := e.attrs["reason"]; strings.Contains(reason, "on this server") {
+			t.Errorf("%q blames the server's switch", e.msg)
+		}
+	}
+	refused := fmt.Errorf("plan: %w", frontend.ErrVideoTranscodingDisabled)
+	for _, pr := range []*Request{nil, {}, {User: &ownerUser}} {
+		if got := f.srv.logReason(pr, refused); !strings.Contains(got, "turned off on this server") {
+			t.Errorf("the server's switch is told as %q", got)
+		}
+	}
+	if err := frontend.WithoutPlaybackConversion(refused); f.srv.logReason(&Request{User: &friendUser}, err) != playbackMessage(err) {
+		t.Errorf("an app that asked for no conversion is told as a switch")
 	}
 
 	ownerRec := f.request(t, http.MethodGet, decPath+"&session=owner-hevc", map[string]string{

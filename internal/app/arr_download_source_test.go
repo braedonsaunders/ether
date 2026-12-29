@@ -148,11 +148,14 @@ func TestArrDownloadUsesVaultForNZB(t *testing.T) {
 			defer e.Close()
 			src := arrDownloadSource{app: &App{vault: v, engine: e}}
 			g := arrdownload.Grab{Protocol: core.ProtocolUsenet, Name: "Example.2024.1080p.nzb", Data: []byte(`<?xml version="1.0"?>
-<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file poster="p" date="1700000000" subject="Example.2024.1080p.mkv (1/1)">
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><head><meta type="ether-member">{"name":"other.mkv","files":[0]}</meta></head><file poster="p" date="1700000000" subject="Example.2024.1080p.mkv (1/1)">
 <groups><group>alt.binaries.test</group></groups><segments><segment bytes="32768" number="1">movie@test</segment></segments></file></nzb>`)}
 			prepared, err := src.Prepare(ctx, g)
 			if err != nil || vault.KeyOf(prepared.Release) == "" {
 				t.Fatalf("vault prepare: %+v, %v", prepared, err)
+			}
+			if rec, err := v.Get(ctx, vault.KeyOf(prepared.Release)); err != nil || len(rec.NZB.Meta) != 0 {
+				t.Fatalf("it says itself what is played: %+v, %v", rec, err)
 			}
 			files, err := src.Resolve(ctx, "radarr", prepared)
 			if dead {

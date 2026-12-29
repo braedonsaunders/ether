@@ -84,7 +84,7 @@ func (m *Manager) AcquireRemoteSlot(ctx context.Context, onPreempt func()) (rele
 		m.mu.Unlock()
 		return nil, err
 	}
-	for m.transcodeFullLocked("", "") && m.preemptBackgroundLocked() {
+	for m.crowdedLocked("", "") && m.preemptBackgroundLocked() {
 	}
 	if m.transcodeFullLocked("", "") {
 		err := m.encoderCapacityErrorLocked()
@@ -193,7 +193,11 @@ func (m *Manager) waitBackgroundSlotLocked(ctx context.Context, p SlotPriority, 
 			if m.livePrepEncodes == 0 {
 				return nil
 			}
-		case SlotBackground, slotAdjacentRung:
+		case SlotBackground:
+			if m.slotViewers.Len() == 0 && !m.crowdedLocked("", "") {
+				return nil
+			}
+		case slotAdjacentRung:
 			if m.slotViewers.Len() == 0 && !m.transcodeFullLocked("", "") {
 				return nil
 			}
@@ -269,7 +273,7 @@ func (m *Manager) waitViewerSlotLocked(ctx context.Context, retired <-chan struc
 // Only the next eligible viewer can preempt background or remote work.
 func (m *Manager) viewerSlotAvailableLocked(group, except string) bool {
 	if group == "" || m.groupEncodingCountLocked(group) < maxMultiviewGroupEncoders {
-		for m.transcodeFullLocked(group, except) && m.preemptBackgroundLocked() {
+		for m.crowdedLocked(group, except) && m.preemptBackgroundLocked() {
 		}
 		for m.transcodeFullLocked(group, except) && m.preemptRemoteLocked() {
 		}
@@ -326,7 +330,7 @@ func (m *Manager) preemptBackgroundLocked() bool {
 			m.releaseSlotLocked(h)
 			return true
 		}
-		if h.priority == slotAdjacentRung && h.cancel != nil {
+		if h.priority == slotAdjacentRung && h.cancel != nil && m.transcodeFullLocked("", "") {
 			h.cancel()
 			h.cancel = nil
 		}

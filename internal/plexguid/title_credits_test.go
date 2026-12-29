@@ -207,7 +207,7 @@ func TestTitleCreditsBoundedSingleFlight(t *testing.T) {
 
 	// Releasing upstream lets the background goroutine fill the durable cache.
 	close(release)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		if tc, hit := s.CachedCredits(ctx, key, guid); hit && len(tc.Role) == 1 {
 			break

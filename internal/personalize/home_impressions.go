@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"maps"
 	"math"
 	"slices"
@@ -374,66 +375,44 @@ func pruneHomeRankFeatures(ctx context.Context, db *sql.DB, maxItems int) (int64
 		return 0, nil
 	}
 	var excess int64
-	err := db.QueryRowContext(ctx, `SELECT
-	  (SELECT COUNT(*) FROM personalize_serve_items) +
-	  (SELECT COUNT(*) FROM personalize_home_rank_items) - ?`, maxItems).Scan(&excess)
-	if err != nil || excess <= 0 {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM personalize_serve_items`).Scan(&excess); err != nil {
 		return 0, err
 	}
+	homes, err := featuredHomes(ctx, db)
+	if err != nil {
+		return 0, err
+	}
+	for _, home := range homes {
+		excess += home.items
+	}
+	excess -= int64(maxItems)
 	var removed int64
-	for removed < excess {
-		rows, err := db.QueryContext(ctx, `SELECT h.user_id,h.window_id,h.payload,counts.items FROM (
-		  SELECT user_id,-serve_id AS window_id,COUNT(*) AS items,MIN(first_at) AS oldest
-		  FROM personalize_home_rank_items GROUP BY user_id,serve_id
-		  ORDER BY oldest LIMIT 16
-		) counts JOIN personalize_home_impressions h USING(user_id,window_id) ORDER BY counts.oldest`)
+	for _, home := range homes {
+		if removed >= excess {
+			break
+		}
+		var payload string
+		err := db.QueryRowContext(ctx, `SELECT payload FROM personalize_home_impressions WHERE user_id=? AND window_id=?`, home.viewer, home.window).Scan(&payload)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue // Taken away since.
+		}
 		if err != nil {
 			return removed, err
 		}
-		type packedFeatures struct {
-			viewer, window, items int64
-			payload               string
-		}
-		var windows []packedFeatures
-		for rows.Next() {
-			var window packedFeatures
-			if err := rows.Scan(&window.viewer, &window.window, &window.payload, &window.items); err != nil {
-				rows.Close()
-				return removed, err
-			}
-			windows = append(windows, window)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil || len(windows) == 0 {
+		text, err := withoutFeatures(payload)
+		if err != nil {
 			return removed, err
 		}
-		for _, window := range windows {
-			var observations []homeObservation
-			if err := json.Unmarshal([]byte(window.payload), &observations); err != nil {
-				return removed, err
-			}
-			for i := range observations {
-				observations[i].Features = nil
-			}
-			payload, err := json.Marshal(observations)
-			if err != nil {
-				return removed, err
-			}
-			res, err := db.ExecContext(ctx, `UPDATE personalize_home_impressions SET payload=?
-			  WHERE user_id=? AND window_id=? AND payload=?`, string(payload), window.viewer, window.window, window.payload)
-			if err != nil {
-				return removed, err
-			}
-			changed, err := res.RowsAffected()
-			if err != nil {
-				return removed, err
-			}
-			removed += changed * window.items
-			if removed >= excess {
-				break
-			}
+		res, err := db.ExecContext(ctx, `UPDATE personalize_home_impressions SET payload=?
+		  WHERE user_id=? AND window_id=? AND payload=?`, text, home.viewer, home.window, payload)
+		if err != nil {
+			return removed, err
 		}
+		changed, err := res.RowsAffected()
+		if err != nil {
+			return removed, err
+		}
+		removed += changed * home.items
 	}
 	return removed, nil
 }

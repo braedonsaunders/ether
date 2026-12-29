@@ -86,9 +86,20 @@ var tierTouchSources = []touchSource{
 	{table: "state_playlists", column: "smart_uri", form: touchScan},
 	{table: "collections_members", column: "key", tierA: true},
 	// Titles the owner asked to keep ready, and the titles their chosen
-	// releases are bound to (an episode of a kept show).
+	// releases are bound to.
 	{table: "keep_titles", column: "title_key", tierA: true},
 	{table: "keep_bindings", column: "title_key", tierA: true},
+	// The episodes of a kept show: their dates and numbers decide what is kept.
+	{table: "keep_members", column: "title_key", tierA: true},
+	// Kept for a while after the title is no longer kept, and shown with it.
+	{table: "keep_history", column: "title_key", tierA: true},
+	// What the lists that keep titles have on them, kept yet or not.
+	{table: "keep_list_titles", column: "title_key", tierA: true},
+	// What an import from a Sonarr or Radarr is still to bring in.
+	{table: "keep_imports", column: "title_key", tierA: true},
+	// What people ask for, and what the watchlists that ask have on them.
+	{table: "keep_requests", column: "title_key", tierA: true},
+	{table: "keep_ask_titles", column: "title_key", tierA: true},
 	{table: "arr_titles", column: "key", tierA: true},
 	{table: "local_files", column: "title_key", tierA: true, where: "match_state='matched'"},
 	// Imported folder overrides store a bare TMDB id.
@@ -204,7 +215,6 @@ var tierTouchSources = []touchSource{
 var tierUntouchedTables = []string{
 	"catalog_title_short_", "catalog_alt_short_", "catalog_short_bootstrap", // Derived short-search index and repair state.
 	"catalog_person_search_fold", // Unicode mapping, independent of titles.
-	"catalog_person_title_rank",  // Derived from titles and credits by triggers.
 	"arr_downloaded_",            // Rebuilt from arr_titles, which already pins the parent keys.
 	// Pending favourite-episode alert totals carry their own show and episode
 	// text, so delivering them never reads the catalogue row.
@@ -224,7 +234,10 @@ var tierUntouchedTables = []string{
 	// Jobs reference a permanent keep_bindings row, already a touch
 	// source. Other keep metadata carries no title keys; an open dispatch
 	// names its job's title only to find it, and is removed when settled.
-	"keep_reasons", "keep_holds", "keep_routes", "keep_account_reads", "keep_jobs", "keep_dispatches",
+	"keep_reasons", "keep_holds", "keep_routes", "keep_account_reads", "keep_account_freezes", "keep_identities", "keep_jobs", "keep_dispatches", "keep_candidates", "keep_list", "keep_list_reads", "keep_copy_turns", "keep_exclusions", "keep_season_searches", "keep_season_candidates", "keep_seasons", "keep_show_choices", "keep_alerts", "keep_lists", "keep_account_full",
+	"keep_request_people", "keep_ask_lists", // Whoever asks for a title of keep_requests, and whose watchlist asks.
+	"keep_losses", "keep_repairs", "keep_replaced", // A loss names a keep, a repair its torrent, a replaced copy both.
+	"keep_grabs", // Download receipts name releases, not titles.
 	// Per-viewer Home generations hold no title references.
 	"state_watch_listing", "state_continue_hidden_revision", "state_playlists_revision", "watchlist_items_revision",
 	// Continue Watching projects episode keys from history and watch state,
@@ -239,14 +252,14 @@ var tierUntouchedTables = []string{
 	// Per-viewer counters track changes to watchlist_items, which holds the title keys.
 	"watchlist_revisions",
 	"watchlist_home_items", // Home saved-title projection maintained by watchlist_items triggers, which already keep the title keys.
-	"loudness_",            // Measured loudness, rebuilt on the next play-through.
+	"loudness_",            // Measured loudness is an extra; no title is kept for it.
 	"personalize_meta",     // One-time migration markers, no titles.
 	// Revision and sequencing rows scoped to a viewer, or aggregated globally.
 	"favorites_kind_revisions", "watchlist_snapshot_order", "personalize_ranker_outcomes",
 	"prerolls_cleanup", // Pending storage cleanup by pre-roll clip ID and sequence.
 	// Release identity memory (blocklist links, failed grabs) names releases, not titles.
 	"resolver_content_links",
-	"resolver_failed_grabs",
+	"resolver_failed_grabs", "resolver_copy_holders",
 	// A stored search's candidates; its history row holds the title keys.
 	"resolver_history_candidates",
 	// The NZB vault keeps release payloads and aliases; a removed title's
@@ -376,7 +389,7 @@ var tierUntouchedTables = []string{
 	"live_event_reveals", "viewer_push_liveevent_claims",
 	"sessions_devices", "sessions_play_caps", "sessions_lazy_", "sessions_sample_receipts", "sessions_delivery_tokens", "sessions_version_revocations",
 	"sessions_xtream_connections", "viewer_alert_preferences", "viewer_episode_scan", "viewer_policy_",
-	"viewer_contact_info", "viewer_push_subscriptions", "favorites_mirror", "notinterested_revisions", "state_playlist_markers",
+	"viewer_contact_info", "viewer_push_subscriptions", "favorites_mirror", "favorites_heart", "notinterested_revisions", "state_playlist_markers",
 	"favorites_plex_channels", // Last imported Plex guide snapshot, keyed by channel ID.
 	"state_playlist_posters",  // Custom playlist artwork, keyed by playlist; never names a title.
 	"state_source_sequence", "simkl_devices", "simkl_post_pacing", "simkl_tokens", "trakt_tokens", "trakt_progress_cursor", "trakt_progress_echo",
@@ -387,7 +400,7 @@ var tierUntouchedTables = []string{
 	// An impression does not keep the titles it displayed in the catalogue.
 	"personalize_home_impressions", "personalize_home_rank_labels",
 	"personalize_recommendation_days", "personalize_recommendation_deliveries", "personalize_recommendation_starts", "personalize_recommendation_upgrades", "personalize_row_impressions", "personalize_serves", "personalize_pages", "trackprefs_rules",
-	"episodeorder_groups", "watchlist_meta", "watchlist_settings", "watchlist_community_jobs", "watchlist_community_locks", "watchlist_availability_jobs", "migrate_plans",
+	"episodeorder_groups", "watchlist_meta", "watchlist_settings", "watchlist_trakt_status", "watchlist_community_jobs", "watchlist_community_locks", "watchlist_availability_jobs", "migrate_plans",
 	"episodeorder_positions", // Episode-group coordinates derived from episodeorder_groups; preferences already keep chosen shows.
 	// Cluster, placement, playback plumbing (titles only through the
 	// scanned sources above).
@@ -407,6 +420,7 @@ var tierUntouchedTables = []string{
 	// repeats its rating keys, so it does not independently pin titles.
 	"stats_report_viewer_hours", "stats_report_title_hours", "stats_report_breakdown_minutes",
 	"stats_report_edges", "stats_report_edge_hours", "stats_source_play_hours",
+	"stats_report_fill",         // The watermark row of their fill; no title references.
 	"stats_history_labels",      // Activity search labels are derived from stats_plays, which already pins titles.
 	"stats_history_labels_fill", // The label backfill's watermark row; no title references.
 	"stats_live_home",           // Live watch totals keyed by channel ID.

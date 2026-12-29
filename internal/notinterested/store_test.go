@@ -3,10 +3,12 @@ package notinterested
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -146,5 +148,64 @@ func TestHiddenTitleUndoUsesViewerScopedOpaqueHandle(t *testing.T) {
 	}
 	if _, err = s.Set(ctx, u, key, true); !errors.Is(err, ErrForbidden) {
 		t.Fatal("hidden re-add", err)
+	}
+}
+
+// The viewer's recommendations are held against the revision. It is raised when somebody
+// takes a title away, and not once more when that is stored after a wait.
+func TestRevisionOfWhatWaitsIsTheOneThatItWillBe(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(ctx, t.TempDir()) // others read beside the writer
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	marks := state.New(db, state.Options{PendingSQLite: true})
+	defer marks.Close(context.Background())
+	s, err := New(Options{DB: db, Waiting: marks,
+		Active:  func(_ context.Context, id int64) (*core.User, error) { return &core.User{ID: id}, nil },
+		Allowed: func(context.Context, *core.User, core.RatingKey) bool { return true },
+		Changed: func(context.Context, int64, core.RatingKey) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewer := &core.User{ID: 1}
+	set := func(film int64, on bool) {
+		t.Helper()
+		if changed, err := s.Set(ctx, viewer, core.MovieKey(film), on); err != nil || !changed {
+			t.Fatalf("film %d, %t: changed %t, %v", film, on, changed, err)
+		}
+	}
+	set(1, true)
+	set(2, true)
+	writer, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	if _, err := writer.ExecContext(ctx, `CREATE TABLE built(x)`); err != nil {
+		t.Fatal(err)
+	}
+	_, before, err := s.Snapshot(ctx, viewer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set(3, true)
+	set(1, false)
+	set(4, true)
+	set(4, false) // taken back: nothing is left of it
+	waiting, revision, err := s.Snapshot(ctx, viewer)
+	if err != nil || revision <= before || len(waiting) != 2 {
+		t.Errorf("revision %d after %d, %d titles, %v", revision, before, len(waiting), err)
+	}
+	if err := writer.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if idle := marks.WatchWritesIdle(); idle != nil {
+		<-idle
+	}
+	stored, after, err := s.Snapshot(ctx, viewer)
+	if err != nil || after != revision || !slices.EqualFunc(stored, waiting, func(a, b Entry) bool { return a.Key == b.Key }) {
+		t.Errorf("stored as %v at revision %d, %v, and shown as %v at %d", stored, after, err, waiting, revision)
 	}
 }

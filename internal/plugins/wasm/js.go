@@ -341,6 +341,8 @@ globalThis.ether = (() => {
                hash: (root, path, options) => call("folders.hash", [root, path, options ?? {}]),
                frame: (root, path, options) => call("folders.frame", [root, path, options]),
                stat: (root, path) => call("folders.stat", [root, path]) },
+    livetv: { sources: () => call("livetv.sources", []),
+              channels: (sourceId, options) => call("livetv.channels", [sourceId ?? "", options == null ? {} : options]) },
     events: { publish: (key, payload, correlation) => call("events.publish", correlation == null ? [key, payload == null ? {} : payload] : [key, payload == null ? {} : payload, correlation]) },
     ai: { complete: (req) => call("ai.complete", [req == null ? {} : req]) },
     media: { identifyListing: (arrFolder, files, selected) => call("media.identifyListing", [arrFolder, files, selected]), probe: (source) => call("media.probe", [source == null ? {} : source]) },
@@ -498,6 +500,21 @@ type jsInstance struct {
 	hot          bool
 	cs           *callState // set for the duration of one call
 	pendingJobs  bool
+
+	// Guest memory when built and at its peak, and when it last grew.
+	// Guarded by the pool's lock while idle.
+	built, peak uint32
+	grew        time.Time
+}
+
+func (in *jsInstance) noteMemory(now time.Time) {
+	if mem := in.rt.Mem(); mem != nil && mem.Size() > in.peak {
+		in.peak, in.grew = mem.Size(), now
+	}
+}
+
+func (in *jsInstance) grownSince() (time.Time, bool) {
+	return in.grew, in.peak >= in.built+grownBytes
 }
 
 func newJSArrayBuffer(qc *qjs.Context, data []byte) (*qjs.Value, error) {
@@ -1211,6 +1228,8 @@ func (e *Engine) LoadJS(id, version, source string, host Host, lim Limits) (*Plu
 			in.closeInstance()
 			return nil, err
 		}
+		in.built = in.rt.Mem().Size()
+		in.peak = in.built
 		return in, nil
 	}
 	makeHot := func(ctx context.Context) (instance, error) {

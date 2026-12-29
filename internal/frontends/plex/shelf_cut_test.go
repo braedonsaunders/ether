@@ -200,8 +200,12 @@ func shelfGenerationPagingInvariant(t *testing.T, collection, evidence bool) {
 	} {
 		changed := maps.Clone(headers)
 		changed[header] = value
-		if response := f.request(t, "GET", initial[0].Key, changed); response.Code != http.StatusNotFound {
+		// Each address falls through to the current route for this scope.
+		if response := f.request(t, "GET", initial[0].Key, changed); response.Code != http.StatusOK {
 			t.Fatalf("generation with changed %s: %d", header, response.Code)
+		}
+		if response := f.request(t, "GET", initial[0].HubKey, changed); response.Code != http.StatusOK {
+			t.Fatalf("titles of a generation with changed %s: %d", header, response.Code)
 		}
 	}
 	// An unrecoverable key serves the current route instead of breaking the shelf.
@@ -417,23 +421,26 @@ func TestShelfGenerationAcrossNodesAndRestart(t *testing.T) {
 			if err := json.Unmarshal([]byte(payload), &stored); err != nil || len(stored) != 140 {
 				t.Fatalf("store must hold keys only: %s %v", payload, err)
 			}
-			// Deleted/TTL-expired generations still answer a deduplicated current page.
-			if _, err := db.Exec(`UPDATE plex_shelf_generations SET expires_at=0`); err != nil {
-				t.Fatal(err)
-			}
-			for _, h := range initial {
-				u, _ := url.Parse(h.Key)
-				q := u.Query()
-				q.Set("X-Plex-Container-Start", "0")
-				q.Set("X-Plex-Container-Size", "2")
-				u.RawQuery = q.Encode()
-				mc := get(restarted, u.String())
-				seen := map[string]bool{}
-				for _, md := range mc.Metadata {
-					if seen[md.RatingKey] {
-						t.Fatal("fallback repeated key")
+			// Generations of a version that named the viewer in another way, and
+			// deleted/TTL-expired ones, still answer a deduplicated current page.
+			for _, lost := range []string{`scope='v2:of-before'`, `expires_at=0`} {
+				if _, err := db.Exec(`UPDATE plex_shelf_generations SET ` + lost); err != nil {
+					t.Fatal(err)
+				}
+				for _, h := range initial {
+					u, _ := url.Parse(h.Key)
+					q := u.Query()
+					q.Set("X-Plex-Container-Start", "0")
+					q.Set("X-Plex-Container-Size", "2")
+					u.RawQuery = q.Encode()
+					mc := get(restarted, u.String())
+					seen := map[string]bool{}
+					for _, md := range mc.Metadata {
+						if seen[md.RatingKey] {
+							t.Fatal("fallback repeated key")
+						}
+						seen[md.RatingKey] = true
 					}
-					seen[md.RatingKey] = true
 				}
 			}
 		})

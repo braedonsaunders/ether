@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,7 +24,7 @@ import (
 // have a library listing Keep reads, and which listings can prove absence.
 var (
 	obsListingKinds = []string{config.DebridRealDebrid, config.DebridTorBox, config.DebridTorrin, config.DebridAllDebrid, config.DebridDebridLink, config.DebridOffcloud}
-	obsAbsenceKinds = []string{config.DebridRealDebrid, config.DebridTorrin, config.DebridAllDebrid}
+	obsAbsenceKinds = []string{config.DebridRealDebrid, config.DebridAllDebrid}
 )
 
 // list fills the matcher's view from one reading of p, as KeepInventories
@@ -32,7 +33,7 @@ func (inv *KeepInventory) list(ctx context.Context, p Provider) error {
 	var o Observation
 	o.Err = o.list(ctx, p)
 	view := o.inventory()
-	inv.Items = view.Items
+	inv.Items, inv.Uncertain = view.Items, view.Uncertain
 	return view.Err
 }
 
@@ -101,7 +102,9 @@ func obsServiceH(t *testing.T, kinds []string, listing func(kind string, r *http
 			if h == nil {
 				h = http.Header{}
 				if r.URL.Path == "/torrents" {
-					h.Set("X-Total-Count", fmt.Sprint(strings.Count(body, `"id"`)))
+					var rows []json.RawMessage
+					_ = json.Unmarshal([]byte(body), &rows)
+					h.Set("X-Total-Count", fmt.Sprint(len(rows)))
 				}
 				if status == http.StatusTooManyRequests {
 					h.Set("Retry-After", "120")
@@ -125,6 +128,12 @@ func obsServiceH(t *testing.T, kinds []string, listing func(kind string, r *http
 		}
 		e := newEntry(cfg, 4)
 		e.p = p
+		switch p := p.(type) { // as UpdateConfig sets it
+		case pacedProvider:
+			e.api = p.accountPace()
+		case interface{ apiAccount() *accountPacer }:
+			e.api = p.apiAccount()
+		}
 		s.entries = append(s.entries, e)
 	}
 	return s, requests
@@ -156,15 +165,17 @@ func TestKeepObservationEveryKind(t *testing.T) {
 	for i, o := range obs {
 		kind := kinds[i]
 		lists, absence := slices.Contains(obsListingKinds, kind), slices.Contains(obsAbsenceKinds, kind)
-		if policy := keepPolicies[kind]; policy.lists != lists || policy.absence != absence {
-			t.Errorf("%s: policy %+v, want lists %t, absence %t", kind, policy, lists, absence)
+		want := keepPolicy{lists: lists, absence: absence, gone: lists && kind != config.DebridDebridLink,
+			adds: slices.Contains(keepAdding, kind), settles: kind == config.DebridAllDebrid || kind == config.DebridTorBox, unnamed: kind == config.DebridOffcloud,
+			partial: kind == config.DebridOffcloud || kind == config.DebridTorrin, history: kind == config.DebridOffcloud}
+		if policy := keepPolicies[kind]; policy != want {
+			t.Errorf("%s: policy %+v, want %+v", kind, policy, want)
 		}
-		// For every configured kind, the policy table and the adapter list name
-		// the same readable kinds. (The plugin fixture is a Real-Debrid adapter
-		// under a kind with no policy: the kind gate, not the adapter, refuses it.)
-		if got := keepLists(s.entries[i].p); slices.Contains(config.DebridKinds, kind) && got != keepPolicies[kind].lists {
-			t.Errorf("%s: adapter list says %t, policy table says %t", kind, got, keepPolicies[kind].lists)
+		if got := KeepConfirmsByID(kind); got != (lists && kind != config.DebridOffcloud) {
+			t.Errorf("%s: confirms by ID %v", kind, got)
 		}
+		// (The plugin fixture is a Real-Debrid adapter under a kind with no
+		// policy: the kind, not the adapter, refuses it.)
 		if o.ProviderID != "id-"+kind || o.Kind != kind || o.CredentialFP != s.entries[i].accountFP() {
 			t.Errorf("%s: unnamed observation %+v", kind, o)
 		}
@@ -175,10 +186,10 @@ func TestKeepObservationEveryKind(t *testing.T) {
 			continue
 		}
 		// The account lookup and the listing; TorBox reads its queue too.
-		want := map[string]int32{config.DebridRealDebrid: 2, config.DebridAllDebrid: 2, config.DebridTorBox: 3,
+		reads := map[string]int32{config.DebridRealDebrid: 2, config.DebridAllDebrid: 2, config.DebridTorBox: 3,
 			config.DebridDebridLink: 2, config.DebridOffcloud: 2, config.DebridTorrin: 2}[kind]
-		if o.Coverage != CoverageComplete || o.Err != nil || !o.At.Equal(obsTime) || o.AccountFP == "" || requests[kind].Load() != want || len(o.Rows) != 0 {
-			t.Errorf("%s: empty account not read in full: %+v, %d requests, want %d", kind, o, requests[kind].Load(), want)
+		if o.Coverage != CoverageComplete || o.Err != nil || !o.At.Equal(obsTime) || o.AccountFP == "" || requests[kind].Load() != reads || len(o.Rows) != 0 {
+			t.Errorf("%s: empty account not read in full: %+v, %d requests, want %d", kind, o, requests[kind].Load(), reads)
 		}
 		if o.Absence != absence || !o.CanShowPresence() || o.CanProveAbsence() != absence {
 			t.Errorf("%s: absence %t, can prove %t, want %t", kind, o.Absence, o.CanProveAbsence(), absence)
@@ -188,7 +199,7 @@ func TestKeepObservationEveryKind(t *testing.T) {
 		t.Errorf("%d clock reads for %d listing accounts", clocks, len(obsListingKinds))
 	}
 	var viewed []string
-	for _, inv := range s.KeepInventories(keepReadContext(t.Context())) {
+	for _, inv := range readInventories(s, keepReadContext(t.Context())) {
 		viewed = append(viewed, strings.TrimPrefix(inv.ProviderID, "id-"))
 		if inv.Kind != strings.TrimPrefix(inv.ProviderID, "id-") {
 			t.Errorf("missing provider kind for %s", inv.ProviderID)
@@ -332,7 +343,7 @@ func TestKeepObservationWritesNothingPlayReads(t *testing.T) {
 			t.Errorf("%s: %+v", o.Kind, o)
 		}
 	}
-	s.KeepInventories(keepReadContext(t.Context()))
+	readInventories(s, keepReadContext(t.Context()))
 	for _, e := range s.entries {
 		if list := reflect.ValueOf(e.p).Elem().FieldByName("list"); !list.IsValid() || !list.IsZero() {
 			t.Errorf("%s: Play's list cache written", e.config().Kind)
@@ -390,7 +401,7 @@ func obsRowProviders() []obsRowProvider {
 			},
 			states: map[string]ObservedState{
 				"0": ObservedTransfer, "1": ObservedTransfer, "2": ObservedTransfer, "3": ObservedTransfer, "4": ObservedFinished,
-				"5": ObservedFailed, "6": ObservedFailed, "7": ObservedFailed, "8": ObservedFailed, "9": ObservedFailed, "10": ObservedFailed,
+				"5": ObservedFailed, "6": ObservedFailed, "7": ObservedFailed, "8": ObservedTooLarge, "9": ObservedFailed, "10": ObservedFailed,
 				"11": ObservedFailed, "12": ObservedFailed, "13": ObservedFailed, "14": ObservedFailed, "15": ObservedFailed,
 				"16": ObservedUnknown, "99": ObservedUnknown, "-1": ObservedUnknown, "null": ObservedUnknown,
 			}},
@@ -427,7 +438,7 @@ func obsRowProviders() []obsRowProvider {
 			states: map[string]ObservedState{
 				"downloaded": ObservedFinished, "DOWNLOADED": ObservedFinished,
 				"created": ObservedTransfer, "queued": ObservedTransfer, "downloading": ObservedTransfer,
-				"stalled": ObservedFailed, "Stalled": ObservedFailed, "error": ObservedFailed, "failed": ObservedFailed, "canceled": ObservedFailed, "cancelled": ObservedFailed,
+				"stalled": ObservedTransfer, "Stalled": ObservedTransfer, "error": ObservedFailed, "failed": ObservedFailed, "canceled": ObservedFailed, "cancelled": ObservedFailed,
 				"other": ObservedUnknown, "": ObservedUnknown,
 			}},
 		{kind: config.DebridTorrin, badIDs: []string{" ", ".", "..", strings.Repeat("a", 257)}, goodIDs: [][2]string{{"a/b", "a/b"}, {strings.Repeat("a", 256), strings.Repeat("a", 256)}},
@@ -502,8 +513,8 @@ func obsHeld(kind string) string {
 //     hash, blank, inexact or repeated id) leaves the reading Partial, never
 //     proving absence, and is not kept;
 //   - a valid v2-only hash is skipped without poisoning the reading;
-//   - the matcher's view never offers a failed row and keeps the
-//     account-level error for an Unknown one.
+//   - the matcher's view never offers a failed row, and names the hash of an
+//     Unknown one as uncertain without an error for the account.
 func TestKeepObservationRowRules(t *testing.T) {
 	hashB := strings.Repeat("cd", 20)
 	for _, pv := range obsRowProviders() {
@@ -553,7 +564,7 @@ func TestKeepObservationRowRules(t *testing.T) {
 						}
 					default:
 						kept := []ObservedItem{first}
-						if pv.pagedIDs && (strings.TrimSpace(id.id) == "" || id.id == "1") || pv.kind == config.DebridOffcloud && id.name == "repeated id" {
+						if pv.pagedIDs && id.id == "1" || pv.kind == config.DebridOffcloud && id.name == "repeated id" {
 							kept = nil
 						}
 						if o.Coverage != CoveragePartial || o.Err == nil || o.CanProveAbsence() || !slices.Equal(o.Rows, kept) {
@@ -562,12 +573,12 @@ func TestKeepObservationRowRules(t *testing.T) {
 					}
 					inv := o.inventory()
 					err := inv.Err
-					if got := inv.Items[hashB]; id.valid && want != ObservedFailed && want != ObservedUnknown && !slices.Equal(got, []KeepItem{{id.want, want != ObservedFinished}}) ||
-						(!id.valid || want == ObservedFailed || want == ObservedUnknown) && len(got) != 0 {
+					if got := inv.Items[hashB]; id.valid && !want.Failed() && !slices.Equal(got, []KeepItem{{id.want, want}}) ||
+						(!id.valid || want.Failed()) && len(got) != 0 {
 						t.Errorf("view rows %v", got)
 					}
-					if id.valid && want == ObservedUnknown && !errors.Is(err, ErrListIncomplete) || id.valid && want != ObservedUnknown && err != nil {
-						t.Errorf("view error %v", err)
+					if id.valid && err != nil || len(inv.Uncertain) != 0 {
+						t.Errorf("view error %v, uncertain %v", err, inv.Uncertain)
 					}
 				})
 			}
@@ -604,7 +615,8 @@ func TestKeepObservationAllDebridEmpty(t *testing.T) {
 // kept to the cursor. After the first page any row, skipped ones included,
 // without a time, newer than the cursor or repeating the cursor's own id
 // ends the walk on that page as Partial; so do a null page and the page
-// budget. The rows read are kept.
+// budget. Even a complete walk can only confirm sightings because ties
+// at the cursor can hide rows.
 func TestKeepObservationTorrinWalk(t *testing.T) {
 	// rows answers ids from..to, each one second older than the last.
 	rows := func(from, to int, newest time.Time) string {
@@ -637,6 +649,24 @@ func TestKeepObservationTorrinWalk(t *testing.T) {
 			return rows(51, 52, obsTime)
 		}, true, 52},
 		{"empty", func(int) string { return "[]" }, true, 0},
+		{"tied first page with out-of-order cursor", func(n int) string {
+			if n > 0 {
+				return "[]"
+			}
+			return strings.Replace(tied(2, 51, obsTime), `"j51"`, `"j1"`, 1)
+		}, true, 50},
+		{"disordered first page", func(n int) string {
+			if n > 0 {
+				return "[]"
+			}
+			return strings.Replace(rows(1, 50, obsTime), obsTime.Add(-20*time.Second).Format(time.RFC3339Nano), obsTime.Add(-45*time.Second).Format(time.RFC3339Nano), 1)
+		}, true, 50},
+		{"missing time in first full page", func(n int) string {
+			if n > 0 {
+				return "[]"
+			}
+			return strings.Replace(rows(1, 50, obsTime), obsTime.Add(-20*time.Second).Format(time.RFC3339Nano), time.Time{}.Format(time.RFC3339Nano), 1)
+		}, true, 50},
 		{"null first page", func(int) string { return "null" }, false, 0},
 		{"null second page", func(n int) string {
 			if n == 0 {
@@ -724,8 +754,8 @@ func TestKeepObservationTorrinWalk(t *testing.T) {
 				return 200, body
 			})
 			o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
-			if (o.Coverage == CoverageComplete) != c.complete || o.CanProveAbsence() != c.complete || !c.complete && o.Coverage != CoveragePartial || len(o.Rows) != c.kept {
-				t.Errorf("coverage %d, %d rows, err %v", o.Coverage, len(o.Rows), o.Err)
+			if (o.Coverage == CoverageComplete) != c.complete || !o.CanShowPresence() || o.CanProveAbsence() || !c.complete && o.Coverage != CoveragePartial || len(o.Rows) != c.kept {
+				t.Errorf("coverage %d, %d rows, absence %t, err %v", o.Coverage, len(o.Rows), o.CanProveAbsence(), o.Err)
 			}
 			// A second page that breaks the cursor ends the walk there.
 			if pages > 16 || twoPages[c.name] && pages != 2 {
@@ -754,7 +784,7 @@ func TestKeepObservationTorBoxQueueKind(t *testing.T) {
 		t.Errorf("%+v", o)
 	}
 	inv := o.inventory()
-	if inv.Err != nil || !slices.Equal(inv.Items[testHash], []KeepItem{{"7", true}, {"queued:7", true}}) {
+	if inv.Err != nil || !slices.Equal(inv.Items[testHash], []KeepItem{{"7", ObservedTransfer}, {"queued:7", ObservedTransfer}}) {
 		t.Errorf("view %v, %v", inv.Items, inv.Err)
 	}
 }
@@ -779,7 +809,7 @@ func TestKeepInventoryViewChanges(t *testing.T) {
 		items      []KeepItem // when set, the matcher is still offered exactly these
 	}{
 		{"AllDebrid code after the documented errors", func(o ProviderOptions) Provider { return newAllDebrid(testKey, o) },
-			[]string{ad(`"magnets":[{"id":1,"hash":"` + testHash + `","statusCode":16}]`)}, true, nil},
+			[]string{ad(`"magnets":[{"id":1,"hash":"` + testHash + `","statusCode":16}]`)}, false, []KeepItem{{"1", ObservedUnknown}}},
 		{"AllDebrid id zero", func(o ProviderOptions) Provider { return newAllDebrid(testKey, o) },
 			[]string{ad(`"magnets":[{"id":0,"hash":"` + testHash + `","statusCode":4}]`)}, true, nil},
 		{"AllDebrid fractional id", func(o ProviderOptions) Provider { return newAllDebrid(testKey, o) },
@@ -802,11 +832,11 @@ func TestKeepInventoryViewChanges(t *testing.T) {
 		{"Torrin blank id", func(o ProviderOptions) Provider { return newTorrin(testKey, o) },
 			[]string{`[{"id":" ","info_hash":"` + testHash + `","status":"complete"}]`}, true, []KeepItem{}},
 		{"AllDebrid failed row, then a finished row with its id", func(o ProviderOptions) Provider { return newAllDebrid(testKey, o) },
-			[]string{ad(`"magnets":[{"id":1,"hash":"` + testHash + `","statusCode":5},{"id":1,"hash":"` + testHash + `","statusCode":4}]`)}, true, []KeepItem{{"1", false}}},
+			[]string{ad(`"magnets":[{"id":1,"hash":"` + testHash + `","statusCode":5},{"id":1,"hash":"` + testHash + `","statusCode":4}]`)}, true, []KeepItem{{"1", ObservedFinished}}},
 		{"Torrin finished row, then a failed row with its id", func(o ProviderOptions) Provider { return newTorrin(testKey, o) },
-			[]string{`[{"id":"1","info_hash":"` + testHash + `","status":"complete"},{"id":"1","info_hash":"` + testHash + `","status":"failed"}]`}, true, []KeepItem{{"1", false}}},
+			[]string{`[{"id":"1","info_hash":"` + testHash + `","status":"complete"},{"id":"1","info_hash":"` + testHash + `","status":"failed"}]`}, true, []KeepItem{{"1", ObservedFinished}}},
 		{"Real-Debrid selection wait", func(o ProviderOptions) Provider { return newRealDebrid(testKey, o) },
-			[]string{`[{"id":"1","hash":"` + testHash + `","status":"waiting_files_selection"}]`}, false, []KeepItem{{"1", true}}},
+			[]string{`[{"id":"1","hash":"` + testHash + `","status":"waiting_files_selection"}]`}, false, []KeepItem{{"1", ObservedAwaitSelection}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			page := 0
@@ -894,7 +924,15 @@ func TestKeepObservationReadErrors(t *testing.T) {
 					}
 					return 200, st.page(listed - 1), nil
 				})
-				o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
+				var remembered Observation
+				ctx := WithKeepReadings(keepReadContext(t.Context()), obsClock, func(_ context.Context, o Observation) error {
+					remembered = o
+					return nil
+				})
+				o := s.ObserveKeepAccounts(ctx, obsClock)[0]
+				if o.AccountFP == "" || remembered.AccountFP != o.AccountFP || remembered.CredentialFP != o.CredentialFP || remembered.Coverage != o.Coverage {
+					t.Error("lost the identified account on a listing error")
+				}
 				want := CoverageFailed
 				if st.kept > 0 {
 					want = CoveragePartial
@@ -957,7 +995,7 @@ func TestKeepObservationReadErrors(t *testing.T) {
 			}
 			return "[" + strings.Join(rows, ",") + "]", http.Header{"X-Total-Count": {fmt.Sprint(rdListMaxRows + 4000)}}
 		}},
-		{"realdebrid budget: no count, then the head probe out of budget", func(limit int) (string, http.Header) {
+		{"realdebrid budget: a page too large, then no count", func(limit int) (string, http.Header) {
 			if limit == rdListPage {
 				var rows []string
 				for i := 1; i <= 100; i++ {
@@ -965,8 +1003,7 @@ func TestKeepObservationReadErrors(t *testing.T) {
 				}
 				return "[" + strings.Join(rows, ",") + "]", http.Header{"X-Total-Count": {fmt.Sprint(rdListMaxRows + 4000)}}
 			}
-			// The smaller retry fills what is left of the budget exactly and
-			// carries no count: the head probe has nothing left to read.
+			// The smaller retry and the check of the first row carry no count.
 			return exact(limit, rdListMaxBytes-rdListPageBytes-1), http.Header{}
 		}},
 	} {
@@ -978,7 +1015,7 @@ func TestKeepObservationReadErrors(t *testing.T) {
 				return 200, body, h
 			})
 			o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
-			if len(o.Rows) != 0 || IsListBudgetStop(o.Err) || !errors.Is(o.Err, ErrListIncomplete) || o.Coverage == CoverageComplete {
+			if len(o.Rows) != 0 || IsListBudgetStop(o.Err) || !errors.Is(o.Err, ErrListIncomplete) && !errors.Is(o.Err, errRDListCountMissing) || o.Coverage == CoverageComplete {
 				t.Errorf("coverage %d, %d rows, err %v", o.Coverage, len(o.Rows), o.Err)
 			}
 		})
@@ -1040,13 +1077,14 @@ func TestKeepObservationAccountBound(t *testing.T) {
 
 // obsDupBase is the matcher's view the earlier inventory gave for rows that
 // share one hash, in order: a failed row was dropped before its id was
-// looked at, an unknown row made the account incomplete without taking its
-// id, the first other row with an id won, and the row bound counted the ids
-// kept. With boundAll the bound counts every distinct id read instead,
-// failed and unknown ones included (the listed change).
+// looked at, the first other row with an id won, and the row bound counted the
+// ids kept. With boundAll the bound counts every distinct id read instead,
+// failed ones included (the listed change). A row in an unknown state is
+// offered too, to be asked for by its id, unless another row of the id says
+// more.
 func obsDupBase(rows []ObservedItem, boundAll bool) ([]KeepItem, bool) {
 	var items []KeepItem
-	seen, read := map[string]bool{}, map[string]bool{}
+	seen, read, met := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	incomplete := false
 	for _, r := range rows {
 		if boundAll && !read[r.ID] {
@@ -1058,16 +1096,22 @@ func obsDupBase(rows []ObservedItem, boundAll bool) ([]KeepItem, bool) {
 		}
 		switch {
 		case r.State == ObservedFailed:
-		case r.State == ObservedUnknown:
-			incomplete = true
 		case seen[r.ID]:
 			incomplete = true
+		case r.State == ObservedUnknown:
+			if met[r.ID] {
+				incomplete = true
+			} else {
+				items = append(items, KeepItem{r.ID, r.State})
+			}
 		case !boundAll && len(seen) >= rdListMaxRows:
 			incomplete = true
 		default:
 			seen[r.ID] = true
-			items = append(items, KeepItem{r.ID, r.State != ObservedFinished})
+			items = append(slices.DeleteFunc(items, func(it KeepItem) bool { return it.ID == r.ID }), KeepItem{r.ID, r.State})
+			incomplete = incomplete || met[r.ID]
 		}
+		met[r.ID] = true
 	}
 	return items, incomplete
 }
@@ -1076,7 +1120,7 @@ func obsDupBase(rows []ObservedItem, boundAll bool) ([]KeepItem, bool) {
 // row the earlier inventory offered, in the same order, up to the row bound
 // (the pair is also read with the bound's worth of other ids between).
 // Where a failed row shares the id the account is now incomplete, and past
-// the bound failed and unknown ids count too (listed changes).
+// the bound failed ids count too (listed changes).
 func TestKeepInventoryDuplicateIDs(t *testing.T) {
 	states := []ObservedState{ObservedFinished, ObservedTransfer, ObservedFailed, ObservedUnknown}
 	ad := map[ObservedState]string{ObservedFinished: "4", ObservedTransfer: "1", ObservedFailed: "5", ObservedUnknown: "null"}
@@ -1366,25 +1410,14 @@ func TestKeepObservationFiles(t *testing.T) {
 	}
 }
 
-// A listing kind whose adapter the reading cannot walk (here a wrapped
-// provider) is Unsupported, with no request.
-func TestKeepObservationUnwalkableAdapter(t *testing.T) {
-	s, requests := obsService(t, []string{config.DebridRealDebrid}, nil)
-	s.entries[0].p = struct{ Provider }{s.entries[0].p}
-	o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
-	if o.Coverage != CoverageUnsupported || !errors.Is(o.Err, ErrUnsupported) || requests[config.DebridRealDebrid].Load() != 0 {
-		t.Errorf("%d requests, %+v", requests[config.DebridRealDebrid].Load(), o)
-	}
-}
-
 // An AllDebrid id with a leading zero never reaches the id rule: JSON has no
-// such number and json.Number refuses such a string, so the listing fails.
+// such number, and json.Number refuses such a string: that row is unreadable.
 func TestKeepObservationAllDebridLeadingZero(t *testing.T) {
 	for _, id := range []string{`01`, `"01"`} {
 		s, _ := obsService(t, []string{config.DebridAllDebrid}, func(string, *http.Request) (int, string) {
 			return 200, `{"status":"success","data":{"magnets":[{"id":` + id + `,"hash":"` + testHash + `","statusCode":4}]}}`
 		})
-		if o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]; o.Coverage != CoverageFailed || len(o.Rows) != 0 || o.CanShowPresence() {
+		if o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]; o.Coverage == CoverageComplete || len(o.Rows) != 0 || o.CanProveAbsence() {
 			t.Errorf("%s: %+v", id, o)
 		}
 	}
@@ -1393,3 +1426,16 @@ func TestKeepObservationAllDebridLeadingZero(t *testing.T) {
 // obsBigNumber is a valid JSON number of n bytes that neither integer nor
 // float conversion can hold.
 func obsBigNumber(n int) string { return "1" + strings.Repeat("0", n-5) + "e400" }
+
+// An answer in part, or one that ended at Ether's own limit, is an answer; a
+// refusal, a request to wait and a time-out are none.
+func TestKeepListAnswered(t *testing.T) {
+	for err, want := range map[error]bool{
+		nil: true, ErrListIncomplete: true, errRDListBudget: true, errListUnsettled: true, errRDRowUnread: true, errRDHeadUnread: true,
+		ErrAuth: false, ErrRateLimited: false, context.DeadlineExceeded: false, errProviderCredentialEcho: false,
+	} {
+		if got := (Observation{Err: err}).ListAnswered(); got != want {
+			t.Errorf("%v: %v", err, got)
+		}
+	}
+}

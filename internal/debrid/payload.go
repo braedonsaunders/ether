@@ -14,6 +14,7 @@ package debrid
 import (
 	"bytes"
 	"crypto/sha1"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -106,6 +107,30 @@ type Payload struct {
 	// Zip is set when the provider holds the torrent only as a server-side ZIP
 	// and Path/Size name a member inside that archive.
 	Zip *ZipMember `json:"zip,omitempty"`
+	// Held marks a payload opened from a recorded account item (OpenHeld).
+	// Its link is renewed on that provider and item only: never another
+	// account, a stored payload or an add.
+	Held bool `json:"held,omitempty"`
+	// HeldAccount is the account a held payload was opened on (the
+	// entry's account fingerprint): a relink is refused on any other.
+	HeldAccount string `json:"heldAccount,omitempty"`
+	// HeldChoice is what Keep's chooser took the file by. A renewal chooses
+	// again; without it a held payload renews nothing.
+	HeldChoice *HeldChoice `json:"heldChoice,omitempty"`
+}
+
+// HeldChoice is what KeepChoose reads besides the files: the release name the
+// file was chosen under, the target as it was before the exact file was set,
+// and the title. Without the name it was stored when the chooser read the
+// release's seasons (Seasons), and is chosen by them again.
+type HeldChoice struct {
+	Name     string             `json:"name,omitempty"`
+	Seasons  []int              `json:"seasons,omitempty"`
+	Target   core.ReleaseTarget `json:"target"`
+	Type     core.MediaType     `json:"type,omitempty"`
+	Season   int                `json:"season,omitempty"`
+	Episode  int                `json:"episode,omitempty"`
+	Absolute int                `json:"absolute,omitempty"`
 }
 
 // IsPayload reports whether b is an encoded debrid Payload.
@@ -212,12 +237,43 @@ func (p Payload) handle() Handle {
 	return Handle{TorrentID: p.TorrentID, FileID: p.FileID, Path: p.Path, Size: size, Link: p.Link, Magnet: p.Magnet, InfoHash: p.InfoHash, Private: p.Private}
 }
 
+// engineKey names the open file p shares under release id: the id alone, so
+// every ordinary payload of a release shares one, whose link may move to
+// another item. A held payload's link never does, so it shares a file only
+// with payloads of the same recorded file. Cached blocks are shared by
+// release, cachePart and fileTag.
+func (p Payload) engineKey(id string) string {
+	if !p.Held {
+		return id
+	}
+	return strings.Join([]string{id, "held", p.Provider, p.HeldAccount, p.TorrentID, keepPath(p.Path)}, "\x00")
+}
+
+// cachePart is the part of its release's cache that the file's blocks are in
+// (core.SegmentPart). A kept file has one of its own, by its tag: an ordinary play of
+// the release stores its file under the same block numbers, and asked whether a block
+// is there the cache knows no tags. Other files stay in part 0, where they have always
+// been. Two kept files could share a part, once in a million: the tags still tell
+// their blocks apart.
+func (p Payload) cachePart() int {
+	if !p.Held {
+		return 0
+	}
+	tag := p.fileTag()
+	return max(1, int(binary.BigEndian.Uint32(tag[:4])>>12))
+}
+
 // fileTag identifies the file independently of the provider (base name and
-// size); cached chunks carry it so a chunk of another file is never served.
+// size); cached chunks carry it so a chunk of another file is never served. A
+// kept file is this path of this torrent: a release may hold another file of
+// the same base name and size, and nothing else tells their bytes apart.
 func (p Payload) fileTag() [8]byte {
 	key := strings.ToLower(p.Name()) + "|" + fmt.Sprint(p.Size)
 	if p.isCompressedZip() {
 		key += fmt.Sprintf("|zip:%d:%d", p.Zip.Method, p.Zip.CompSize)
+	}
+	if p.Held {
+		key += "|held|" + strings.ToLower(p.InfoHash) + "|" + keepPath(p.Path)
 	}
 	sum := sha1.Sum([]byte(key))
 	var t [8]byte

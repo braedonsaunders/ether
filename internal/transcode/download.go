@@ -537,11 +537,11 @@ func (d *DownloadRemuxer) runDownload(ctx context.Context, hw *hardwareState, re
 		cmd.Stdout = &progressWriter{dur: req.Info.Duration, fn: progress}
 	}
 	d.m.log.Info("download "+kind+" starting", "input", req.InputURL, "estimateBytes", est)
-	err := d.runDownloadWatched(ctx, cmd, part, grow)
+	err := d.runDownloadWatched(ctx, cmd, part, req.Info.Duration, grow)
 	if errors.Is(err, errVAAPIUHDDecodeBusy) {
 		stderr.Reset() // judge the second run by its own words
 		cmd.Args = argsFn(part, true)
-		err = d.runDownloadWatched(ctx, cmd, part, grow)
+		err = d.runDownloadWatched(ctx, cmd, part, req.Info.Duration, grow)
 	}
 	if ctx.Err() != nil {
 		return "", 0, ctx.Err()

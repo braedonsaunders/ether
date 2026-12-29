@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
@@ -16,6 +17,25 @@ func (s *Service) catalogLanguage() string {
 	s.cfgMu.RLock()
 	defer s.cfgMu.RUnlock()
 	return s.catalogLang
+}
+
+// germanCatalogue reports a server whose language is German, or whose region is
+// Germany, Austria or Switzerland.
+func germanCatalogue(cfg config.Catalog) bool {
+	language, _, _ := strings.Cut(strings.TrimSpace(cfg.Language), "-")
+	return strings.EqualFold(language, "de") || slices.Contains([]string{"DE", "AT", "CH"}, strings.ToUpper(strings.TrimSpace(cfg.Region)))
+}
+
+// germanSpelling reports whether releases of t may be named without its umlauts
+// ("Pfefferkoerner"). Swedish or Turkish titles have the same letters, and each
+// more name is a request at every indexer.
+func (s *Service) germanSpelling(t *core.Title) bool {
+	if s == nil {
+		return false
+	}
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.germanServer || t != nil && strings.EqualFold(t.Language, "de")
 }
 
 // profileLanguageMode reads a profile's Language (Radarr-style): specific

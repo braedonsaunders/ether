@@ -121,7 +121,7 @@ func (a *App) buildExtensibility(ctx context.Context, cfg config.Config) error {
 					continue
 				}
 				if previous := upgradeState.Swap(uint32(state)); previous != uint32(state) && a.availability != nil {
-					a.availability.InvalidateTitleMatches()
+					a.availability.FeedUpgradeChanged()
 				}
 				if state == availability.FeedUpgradeComplete {
 					return

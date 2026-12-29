@@ -145,7 +145,8 @@ func TestSideFileReadsLetTheWALGo(t *testing.T) {
 				return
 			default:
 			}
-			if held, waiting, settled := holdState(gate); held && waiting == 1 && settled {
+			opening := opening(gate) // looked at first: its end is an event
+			if held, waiting, settled := holdState(gate); held && waiting == 1 && settled && opening == 0 {
 				t.Fatal("the chunk waits for the WAL and nothing will truncate it")
 			}
 			runtime.Gosched()

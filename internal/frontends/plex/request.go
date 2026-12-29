@@ -20,6 +20,7 @@ import (
 type Request struct {
 	RowLocale        string
 	Token            string
+	policyUnanswered bool   // the viewer's rules could not be read
 	ClientID         string // X-Plex-Client-Identifier
 	Product          string // X-Plex-Product
 	AppName          string // X-Plex-App-Name
@@ -96,6 +97,8 @@ type Request struct {
 	versionFlowKey       frontend.RatingKey // selected pre-play/queue item only
 	configuredSlots      bool               // configured identities, independent of discovery
 	versionErr           error
+	continueLost         *atomic.Bool // Continue Watching could not be read for this screen
+	cardsUnread          *atomic.Bool // cards of it could not be read
 	episodeBrowse        bool
 	episodeBrowsePartial bool
 	path                 string

@@ -206,6 +206,7 @@ func SupportsRequest(r core.HLSRequest, c Capabilities) bool { return Unsupporte
 // with capabilities c, or returns "" when r is supported. The names are
 // short, stable log values.
 func UnsupportedReason(r core.HLSRequest, c Capabilities) string {
+	r = transcode.WithoutUnusedKeyframes(r)
 	if !transcode.ValidDistributedRamp(r) {
 		return "startup ramp"
 	}

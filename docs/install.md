@@ -11,8 +11,8 @@ open it, and follow the wizard in the browser. No terminal is needed.
 Linux packages and Docker are further down. Packaged installers bundle
 FFmpeg and FFprobe.
 
-Signed macOS releases open normally. An unsigned build needs one right-click -> Open the first time.
-The Windows installer is signed; SmartScreen can still warn about a new release.
+The macOS app is signed and notarized since 0.4.2. macOS asks once before it opens it.
+The Windows installer is signed. SmartScreen can still ask while a version is new.
 The automatic-update manifest is signed separately with Ether's release key.
 
 If you already have an Ether executable, run it and open
@@ -74,8 +74,7 @@ from an elevated prompt, or from the tray menu.
    running the previous release, it restarts the server once onto the
    new one.
 
-Requires macOS 13+. Signing and notarisation depend on the published package;
-check its release notes before installing.
+Requires macOS 13+.
 
 ## Linux (.deb / .rpm)
 
@@ -807,12 +806,15 @@ and one-time join tokens. No terminal commands are required for setup.
 
 ### Budget PostgreSQL connections
 
-Each open Ether store can use up to 25 PostgreSQL connections. That includes 12
-general, 4 catalogue, 4 background, 4 session-lock and 1 worker-lock. Size the budget
+Each Ether server can use about 30 PostgreSQL connections. That includes 12
+general, 4 catalogue, 4 background, 4 session-lock and 1 worker-lock, and one
+each for its own bookkeeping of connections, the database monitor, the cluster's
+leadership and its messages. Size the budget
 for the largest number of nodes that can be running together, including any
-extra instances during a deployment. Four active nodes can use up to 100
-connections, or 125 with one replacement running before the old node exits.
-These are pool limits. Idle nodes generally use fewer connections.
+extra instances during a deployment. Four active nodes can use about 120
+connections, or 150 with one replacement running before the old node exits.
+These are limits. Idle nodes generally use fewer connections. Ether writes a
+warning to its log when the running servers may need more than PostgreSQL allows.
 
 Compare that demand with `max_connections` after subtracting
 `superuser_reserved_connections`, `reserved_connections` where configured,
@@ -879,7 +881,7 @@ scripted deployments; the web flow performs their operations automatically.
 ### Transcode offload and internal certificates
 
 Full-server nodes can optionally offload hardware video transcodes to another
-node in the cluster when **Accept remote transcodes** is enabled on at least one
+node in the cluster when **Accept transcodes from other nodes** is enabled on at least one
 node. While the switch is off on every node, Ether does not create an internal
 certificate authority, bind a private listener, or advertise an internal
 address.
@@ -1198,23 +1200,54 @@ notes contain the line `<!-- ether-update: critical -->`.
 
 ### Database snapshots before upgrades
 
-When an upgrade brings database migrations, Ether first writes a consistent
+When an upgrade brings database migrations, Ether makes a consistent
 copy of a SQLite database (`ether.db.pre-migrate.bak` in the data directory).
 It stores the matching `config.json` and credential key, as they were before
 the upgrade touched them, in `ether.db.pre-migrate.bak.files/`. Only the newest
 set is kept: the next upgrade replaces it, and Ether deletes it once the new
 version has run cleanly for seven days. Copy it somewhere else if you want to
 keep a way back for longer. Everything is readable only by the server account.
-To roll back by hand, stop Ether, install the previous version, and replace
-`ether.db`, `config.json` and `.credentials-key` with the set's copies.
 
 Plan for free space of about twice the size of the database, because the copy
 is as large as the database itself. Without room for it, Ether upgrades without
-a copy, and there is no way back. You can use Ether while the copy is written
-and the rest of the upgrade runs behind it. The copy steps aside for people, for
-up to half an hour in all. The longest index builds wait until nobody is
-watching, but for six hours at most. **Maintenance › Database** says what the
+a copy, and only a backup of your own leads back. You can use Ether while the copy
+is written and the rest of the upgrade runs behind it. The copy steps aside for
+people, for up to half an hour in all. The longest index builds wait until nobody
+is watching, but for six hours at most. **Maintenance › Database** says what the
 upgrade is waiting for. If Ether restarts in between, it goes on where it was.
+
+To roll back by hand:
+
+1. Check that the copy is there and complete, before you change anything. On many
+   disks Ether starts first and writes the copy behind it, which takes a while.
+   `ether.db.pre-migrate.bak` has to have the date of this upgrade. If there is
+   a small text file `ether.db.pre-migrate.bak.incomplete` that begins with
+   `copying`, the copy is not finished: start the new version again and leave it
+   running until the file is gone or begins with something else. If the new
+   version no longer starts, see below.
+2. Stop Ether and make sure it is no longer running.
+3. In the data directory, move `ether.db`, `ether.db-wal` and `ether.db-shm` to
+   another folder on the same disk. An `ether.db-wal` left behind damages the
+   restored copy.
+4. Copy `ether.db.pre-migrate.bak` to `ether.db`, and `config.json` and
+   `.credentials-key` from `ether.db.pre-migrate.bak.files/` to the data directory.
+   The server account has to own them.
+5. Install the previous version and start it. Its first start can take several
+   minutes, longer with a large database or a slow disk, and nothing answers until
+   it is done. Let it finish. Delete the files from step 3 only when it runs as
+   before.
+
+Everything done since the upgrade is gone then. An older version started on the
+upgraded database itself may run, but its search and some pages can fail.
+
+If the new version no longer starts and the copy is not finished, `ether.db`
+itself still is the database from before the upgrade, and everything newer is in
+`ether.db-wal`. Stop Ether, copy the three files of step 3 to another folder
+first, then remove `ether.db-wal` and `ether.db-shm`, put `config.json` and
+`.credentials-key` back from `ether.db.pre-migrate.bak.files.tmp/` (owned by the
+server account), and go on with step 5. This holds only while `ether.db.pre-migrate.bak.incomplete` begins with
+`copying`, and only if no other version and no database tool has opened
+`ether.db` since the upgrade.
 
 Do not start binaries from before the multi-app upgrade against a migrated database. Older
 binaries may merely log newer migration versions and continue running; that

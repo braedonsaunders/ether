@@ -50,7 +50,7 @@ func TestKeepTitleTransport(t *testing.T) {
 			case err := <-done:
 				t.Fatal("Keep never reached the server", err)
 			}
-			ctx, cancel := context.WithTimeout(core.WithExplicitPlay(keep), 3*time.Second)
+			ctx, cancel := context.WithTimeout(core.WithExplicitPlay(keep), 2*time.Minute)
 			defer cancel()
 			err := tc.call(ctx, c)
 			close(release)

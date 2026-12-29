@@ -728,7 +728,7 @@ func TestFreshEpisodeShortCooloffAndReResolveWhenUploaded(t *testing.T) {
 	// Release lands at 10:00 PM (90 minutes later — well inside the 6h/24h old cooloff,
 	// past the 3-minute fresh-release cooloff).
 	clock.add(90 * time.Minute)
-	idx.releases = []core.Release{rel("bb25", "Big.Brother.S28E25.1080p.WEB-DL.H264-GRP", 1800)}
+	idx.releases = []core.Release{rel("bb25", "Big.Brother.S28E25.1080p.WEB-DL.H264-QUAY", 1800)}
 	res, err := svc.Resolve(ctx, core.ResolveRequest{Title: ep, Client: webCaps()})
 	if err != nil || res == nil || res.Release.ID != "bb25" {
 		t.Fatalf("expected fresh episode to resolve at 10:00 PM without waiting 24h, got res=%+v err=%v", res, err)

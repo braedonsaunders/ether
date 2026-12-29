@@ -60,6 +60,8 @@ const (
 	// maxPeopleForTitles bounds how many matched people expand to credits on a
 	// single search.
 	maxPeopleForTitles = 4
+	// peopleForTitles is how many a search for titles ranks to find them.
+	peopleForTitles = 12
 	// primaryPersonCreditCap and secondaryPersonCreditCap bound the credit rows
 	// read per matched person so even a prolific career stays well inside the
 	// search row budget with zero SQL sorting.
@@ -93,7 +95,7 @@ func (c *Catalog) matchPeople(ctx context.Context, terms namematch.Terms, limit 
 	if len(terms.Split) == 0 {
 		return nil, nil
 	}
-	fetchLimit := min(max(max(limit, core.SearchPeopleLimit(ctx))*4, 64), peopleSearchCandidateCap)
+	fetchLimit := min(max(2*max(limit, core.SearchPeopleLimit(ctx)), 24), peopleSearchCandidateCap)
 	memo := core.SearchMemoFrom(ctx)
 	key := "people:ranked:" + strconv.Itoa(fetchLimit) + "\x00" + terms.IndexText()
 	load := sync.OnceValues(func() ([]scoredPersonMatch, error) {
@@ -107,32 +109,17 @@ func (c *Catalog) matchPeople(ctx context.Context, terms namematch.Terms, limit 
 }
 
 func (c *Catalog) readPeopleMatches(ctx context.Context, terms namematch.Terms, fetchLimit int) ([]scoredPersonMatch, error) {
-	joined := sqlitePersonJoined
-	if store.DialectOf(c.db) == store.Postgres {
-		joined = postgresPersonJoined
+	people, ok, err := c.peopleInFile(ctx, terms, fetchLimit)
+	if err == nil && !ok {
+		people, err = c.peopleInDatabase(ctx, terms, fetchLimit)
 	}
-	exact := `SELECT person_tmdb,name,credits FROM catalog_person_names WHERE ` + joined + `=? AND credits>0
-		ORDER BY credits DESC, person_tmdb LIMIT ?`
-	prefix, args := c.personPrefixSQL(terms, fetchLimit)
-	reader, cleanup, err := store.CustomPlanReader(ctx, c.db)
 	if err != nil {
 		return nil, err
 	}
-	defer cleanup()
-	rows, err := reader.QueryContext(ctx, `SELECT * FROM (`+exact+`) AS exact_names
-		UNION ALL SELECT * FROM (`+prefix+`) AS prefix_names`, append([]any{terms.Joined, fetchLimit}, args...)...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := make([]scoredPersonMatch, 0, fetchLimit)
-	seen := make(map[int64]bool, fetchLimit)
+	out := make([]scoredPersonMatch, 0, len(people))
+	seen := make(map[int64]bool, len(people))
 	var scratch []int
-	for rows.Next() {
-		var person PersonMatch
-		if err := rows.Scan(&person.TMDB, &person.Name, &person.Credits); err != nil {
-			return nil, err
-		}
+	for _, person := range people {
 		if seen[person.TMDB] {
 			continue
 		}
@@ -142,7 +129,38 @@ func (c *Catalog) readPeopleMatches(ctx context.Context, terms namematch.Terms, 
 		}
 	}
 	sortPersonMatches(out)
-	return out, rows.Err()
+	return out, nil
+}
+
+// peopleInDatabase finds people while the search file is being made: those of exactly
+// that name, and any with the words.
+func (c *Catalog) peopleInDatabase(ctx context.Context, terms namematch.Terms, limit int) ([]PersonMatch, error) {
+	joined := sqlitePersonJoined
+	if store.DialectOf(c.db) == store.Postgres {
+		joined = postgresPersonJoined
+	}
+	prefix, args := c.personPrefixSQL(terms, limit)
+	query := `SELECT * FROM (SELECT person_tmdb,name,credits FROM catalog_person_names WHERE ` + joined + `=? AND credits>0
+		ORDER BY credits DESC, person_tmdb LIMIT ?) AS exact_names UNION ALL SELECT * FROM (` + prefix + `) AS prefix_names`
+	reader, cleanup, err := store.CustomPlanReader(ctx, c.db)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	rows, err := reader.QueryContext(ctx, query, append([]any{terms.Joined, limit}, args...)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var people []PersonMatch
+	for rows.Next() {
+		var person PersonMatch
+		if err := rows.Scan(&person.TMDB, &person.Name, &person.Credits); err != nil {
+			return nil, err
+		}
+		people = append(people, person)
+	}
+	return people, rows.Err()
 }
 
 // hasExactPersonMatch reports whether sq names a credited person by exact or
@@ -168,7 +186,7 @@ func (c *Catalog) peopleSearchMatches(ctx context.Context, sq searchQuery, exact
 	if utf8.RuneCountInString(terms.Joined) < 3 {
 		return nil, nil
 	}
-	scored, err := c.matchPeople(ctx, terms, 64)
+	scored, err := c.matchPeople(ctx, terms, peopleForTitles)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +195,7 @@ func (c *Catalog) peopleSearchMatches(ctx context.Context, sq searchQuery, exact
 		first, last := []rune(terms.Split[0]), []rune(terms.Split[len(terms.Split)-1])
 		if len(first) >= 3 && len(last) >= 3 {
 			short := namematch.Parse(string(first[:3]) + " " + string(last[:3]))
-			more, err := c.matchPeople(ctx, short, 64)
+			more, err := c.matchPeople(ctx, short, peopleForTitles)
 			if err == nil {
 				seen := make(map[int64]bool, len(scored))
 				for _, m := range scored {
@@ -740,4 +758,10 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 		c.rememberSearchShowEvidence(ctx, gen, items)
 	}
 	return items, nil
+}
+
+// peopleOfThatName returns the people whose whole name sq is.
+func (c *Catalog) peopleOfThatName(ctx context.Context, sq searchQuery) ([]scoredPersonMatch, error) {
+	scored, err := c.peopleSearchMatches(ctx, sq, true)
+	return scored[:min(len(scored), maxPeopleForTitles)], err
 }

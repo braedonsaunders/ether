@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -35,16 +34,14 @@ func TestUHDChannelNeedsTheServerAndTheViewer(t *testing.T) {
 		name     string
 		measured *transcode.ChannelCapability
 		viewer   bool
-		failed   bool
 		height   int
 		limit    core.ChannelPictureLimit
 	}{
-		{"passes", uhdMeasured(2.4), true, false, 2160, core.ChannelPictureUnlimited},
-		{"too slow", uhdMeasured(1.3), true, false, 1080, core.ChannelPictureGraphics},
-		{"4K did not run in the check", measuredAt(12, 9), true, false, 1080, core.ChannelPictureGraphics},
-		{"app cannot play it", uhdMeasured(2.4), false, false, 1080, core.ChannelPictureNextStart},
-		{"failed twice here", uhdMeasured(2.4), true, true, 1080, core.ChannelPictureGraphics},
-		{"not checked", nil, true, false, 1080, core.ChannelPictureUntested},
+		{"passes", uhdMeasured(2.4), true, 2160, core.ChannelPictureUnlimited},
+		{"too slow", uhdMeasured(1.3), true, 1080, core.ChannelPictureGraphics},
+		{"4K did not run in the check", measuredAt(12, 9), true, 1080, core.ChannelPictureGraphics},
+		{"app cannot play it", uhdMeasured(2.4), false, 1080, core.ChannelPictureNextStart},
+		{"not checked", nil, true, 1080, core.ChannelPictureUntested},
 	} {
 		if tc.measured != nil {
 			for i := range tc.measured.Tiers {
@@ -52,11 +49,6 @@ func TestUHDChannelNeedsTheServerAndTheViewer(t *testing.T) {
 			}
 		}
 		s := testService(t, Options{Transcoder: &pictureTranscoder{hw: uhdHardware, cores: 8, measured: tc.measured}})
-		if tc.failed {
-			first := time.Now()
-			s.noteUHDFailure(first)
-			s.noteUHDFailure(first.Add(time.Minute)) // a later start, whatever the clock's resolution
-		}
 		if p := s.newLibraryPicture(true, tc.viewer); p.height != tc.height || p.limit != tc.limit || p.reason == "" {
 			t.Errorf("%s: %dp limit %q reason %q, want %dp %q", tc.name, p.height, p.limit, p.reason, tc.height, tc.limit)
 		}
@@ -106,9 +98,6 @@ func TestUHDChannelThatCannotStartPlaysAt1080p(t *testing.T) {
 			t.Errorf("broken=%v: sends %s %dp", broken, last.VideoCodec, last.MaxHeight)
 		}
 		viewer.broadcast.close()
-		if noted := !s.uhdFailures.last.IsZero(); noted != broken {
-			t.Errorf("broken=%v: 4K failure noted: %v", broken, noted)
-		}
 	}
 }
 
@@ -176,12 +165,9 @@ func TestCancelledOrBusyUHDStartDoesNotTurnUHDOff(t *testing.T) {
 		first := &session{info: SessionInfo{ID: "a", Channel: c}, user: core.User{ID: 1, IsOwner: true}}
 		if err := s.startBroadcast(ctx, first); err == nil {
 			first.broadcast.close()
-			s.broadcasts.invalidate(c.ID, false)
+			s.broadcasts.invalidate(c.ID, "")
 		}
 		cancel()
-		if !s.uhdFailures.last.IsZero() {
-			t.Fatalf("%s: turned 4K off for everyone", name)
-		}
 		runner.failure = nil
 		second := &session{info: SessionInfo{ID: "b", Channel: c}, user: core.User{ID: 2, IsOwner: true}}
 		if err := s.startBroadcast(t.Context(), second); err != nil {
@@ -510,14 +496,6 @@ func TestUHDChannelGoesOnAt1080p(t *testing.T) {
 			if got := strings.Trim(fmt.Sprint(sizes), "[]"); got != tc.sizes {
 				t.Errorf("runs %s, want %s", got, tc.sizes)
 			}
-			if noted := !s.uhdFailures.last.IsZero(); noted != tc.dies {
-				t.Errorf("4K failure noted: %v", noted)
-			}
-			// Not newLibraryPicture: a slow test machine rightly gets the
-			// busy-server picture while this channel falls behind.
-			if s.uhdFailures.paused(time.Now()) {
-				t.Error("one failure pauses 4K for the next channel")
-			}
 			if third, _ := s.libraryPictureFor(broadcastKey{channelID: c.ID}, true); tc.sizes == "1080" && third.height != 1080 {
 				t.Errorf("offers %dp again", third.height)
 			}
@@ -614,109 +592,45 @@ func TestWatchingViewerRejoinsWithoutAnOpeningCushion(t *testing.T) {
 	}
 }
 
-// One failure costs one channel. A channel started after it that fails too, within
-// ten minutes, pauses 4K for an hour and tells the owner once.
-func TestRepeatedUHDFailuresPauseUHD(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var told, closed atomic.Int32
-		s := &Service{o: Options{Now: time.Now, Logger: slog.New(slog.DiscardHandler), UHDPaused: func(time.Time) { told.Add(1) }, UHDWorks: func() { closed.Add(1) }}}
-		expect := func(what string, paused bool, notices int32) {
-			t.Helper()
-			synctest.Wait()
-			if got := s.uhdFailures.paused(time.Now()); got != paused || told.Load() != notices {
-				t.Fatalf("%s: paused=%v after %d notices, want %v and %d", what, got, told.Load(), paused, notices)
-			}
-		}
-		early := time.Now()
-		time.Sleep(time.Minute)
-		s.noteUHDFailure(early)
-		expect("one failure", false, 0)
-		s.noteUHDFailure(early)
-		expect("a channel that ran beside it stops with it", false, 0)
-		time.Sleep(uhdFailuresWithin)
-		s.noteUHDFailure(time.Now())
-		expect("two failures far apart", false, 0)
-		time.Sleep(time.Minute)
-		late := time.Now()
-		time.Sleep(time.Minute)
-		s.noteUHDFailure(late)
-		expect("a later channel fails soon after", true, 1)
-		s.noteUHDFailure(late)
-		s.noteUHDPicture() // from a channel that began before the pause
-		expect("another failure and a picture during the pause", true, 1)
-		if closed.Load() != 0 {
-			t.Fatal("the notice was withdrawn during the pause")
-		}
-		time.Sleep(uhdPause)
-		expect("an hour later", false, 1)
-		s.noteUHDPicture()
-		s.noteUHDPicture()
-		synctest.Wait()
-		if closed.Load() != 1 {
-			t.Fatalf("the notice was withdrawn %d times", closed.Load())
-		}
-		s.noteUHDFailure(time.Now())
-		expect("one failure after the pause", false, 1)
-		s.noteUHDFailure(time.Now())
-		expect("a start in the same clock tick as the failure", false, 1)
-	})
-}
-
-// Channels that start side by side and all fail are one failure, however long each
-// took to fail. One that starts afterwards and fails is the second.
-func TestOverlappingUHDStartsCountOnce(t *testing.T) {
-	release := make(chan struct{})
-	runner := &waitingUHDRunner{mvSeqRunner: &mvSeqRunner{segment: 2 * time.Second, readyIndex: true}, waiting: make(chan struct{}, 2), release: release}
+// A 4K encoder that failed says nothing about the next channel, however often it
+// has failed. The notice of an earlier version goes with the first 4K picture.
+func TestFailedUHDStartsLeaveTheNextChannelAlone(t *testing.T) {
+	var closed atomic.Int32
+	runner := &brokenUHDRunner{mvSeqRunner: &mvSeqRunner{segment: 2 * time.Second, readyIndex: true}, broken: true}
 	tc := &uhdTranscoder{plays: true}
 	tc.hw, tc.cores, tc.measured, tc.runner = uhdHardware, 32, uhdMeasured(2.4), runner
-	s := testService(t, Options{Transcoder: tc})
-	start := func(number string) *session {
+	s := testService(t, Options{Transcoder: tc, UHDWorks: func() { closed.Add(1) }})
+	start := func(number string) int {
 		c, err := s.SaveChannel(t.Context(), Channel{Name: "UHD " + number, Number: number, Kind: "virtual", OffAir: true, Enabled: true})
 		if err != nil {
-			t.Error(err)
+			t.Fatal(err)
 		}
 		ss := &session{info: SessionInfo{ID: number, Channel: c}, user: core.User{ID: 1, IsOwner: true}, caps: core.ClientCaps{VideoCodecs: []string{"hevc", "h264"}}}
 		if err := s.startBroadcast(t.Context(), ss); err != nil {
-			t.Errorf("channel %s: %v", number, err)
+			t.Fatalf("channel %s: %v", number, err)
 		}
-		return ss
+		// The channel ends here. One that runs on and falls behind on a slow machine
+		// rightly gives the next one the busy server's picture.
+		defer s.broadcasts.discardCold(ss.broadcast.broadcast)
+		defer ss.broadcast.close()
+		return ss.broadcast.broadcast.format.Height
 	}
-	var wg sync.WaitGroup
-	for _, number := range []string{"91", "92"} {
-		wg.Go(func() { start(number).broadcast.close() })
-	}
-	<-runner.waiting
-	<-runner.waiting // both are starting in 4K
-	close(release)
-	wg.Wait()
-	if s.uhdFailures.paused(time.Now()) {
-		t.Fatal("two channels that failed side by side paused 4K")
-	}
-	for !time.Now().After(s.uhdFailures.last) { // some clocks tick slowly
-		time.Sleep(time.Millisecond)
-	}
-	start("93").broadcast.close()
-	if !s.uhdFailures.paused(time.Now()) {
-		t.Fatal("a later failed start did not pause 4K")
-	}
-}
-
-type waitingUHDRunner struct {
-	*mvSeqRunner
-	waiting chan struct{}
-	release chan struct{}
-}
-
-func (r *waitingUHDRunner) StartEncoder(ctx context.Context, req transcode.EncoderRequest) (transcode.ContinuousEncoder, error) {
-	if req.Decision.MaxHeight > 1080 {
-		select {
-		case r.waiting <- struct{}{}:
-		default:
+	for _, number := range []string{"91", "92", "93"} {
+		if got := start(number); got != 1080 {
+			t.Fatalf("a channel whose 4K encoder failed plays at %dp", got)
 		}
-		<-r.release
-		return nil, errors.New("hevc_nvenc: device lost")
 	}
-	return r.mvSeqRunner.StartEncoder(ctx, req)
+	runner.broken = false
+	if got := start("94"); got != 2160 {
+		t.Fatalf("after three failed 4K starts the next channel plays at %dp", got)
+	}
+	s.noteUHDPicture()
+	s.noteUHDPicture()
+	for deadline := time.Now().Add(time.Minute); closed.Load() == 0 && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+	}
+	if got := closed.Load(); got != 1 {
+		t.Fatalf("the notice was withdrawn %d times", got)
+	}
 }
 
 // previewTranscoder counts the running encoders against a limit, as a server does.
@@ -809,9 +723,6 @@ func TestPreviewThatLosesTheSpareEncoderStartsAt1080p(t *testing.T) {
 	defer ss.broadcast.close()
 	if p := ss.broadcast.broadcast.picture; p.height != 1080 || p.kbps != 8000 {
 		t.Errorf("started at %dp and %d kbps", p.height, p.kbps)
-	}
-	if !s.uhdFailures.last.IsZero() {
-		t.Error("counted as a failed 4K encoder")
 	}
 }
 

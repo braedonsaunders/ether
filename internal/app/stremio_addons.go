@@ -110,4 +110,5 @@ func (a *App) applyAddonIndexerConfig(ctx context.Context, c config.Config) {
 	if a.resolver != nil {
 		a.resolver.UpdateConfig(c)
 	}
+	a.keptSources(c)
 }

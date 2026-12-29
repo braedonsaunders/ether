@@ -166,7 +166,7 @@ func (c *Cache) trimFloor() error {
 	}
 	c.evictMu.Lock()
 	defer c.evictMu.Unlock()
-	_, err := c.evictLocalTarget(false, true, -1, time.Time{})
+	_, err := c.evictLocalTarget(false, true, -1, time.Time{}, nil)
 	return err
 }
 

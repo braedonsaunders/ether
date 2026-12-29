@@ -72,7 +72,7 @@ func (a *App) playableMembership(ctx context.Context, viewer *core.User, visibil
 // cannot judge as titles that passed the same checks, for the caller to add.
 func (a *App) watchlistCount(visibility experience.Visibility) func(context.Context, *core.User, bool) (map[core.MediaType]int, []core.Title, error) {
 	return func(ctx context.Context, viewer *core.User, unwatched bool) (map[core.MediaType]int, []core.Title, error) {
-		if a.watchlist == nil || a.catalog == nil {
+		if a.watchlist == nil || a.catalog == nil || viewer != nil && a.watchlist.ChangesWait(viewer.ID) {
 			return nil, nil, core.ErrNotAvailable
 		}
 		if visibility.SectionFor != nil && a.membershipRestricted(viewer) {

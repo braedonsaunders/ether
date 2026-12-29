@@ -443,7 +443,8 @@ func TestRecheckLeaseMigration(t *testing.T) {
 			if upgrade {
 				for _, stmt := range []string{
 					`DROP TABLE vault_recheck_lease`,
-					`DELETE FROM schema_migrations WHERE component='vault' AND version>=24`,
+					`ALTER TABLE vault_releases DROP COLUMN dead_looks`,
+					`DELETE FROM schema_migrations WHERE component='vault' AND version IN (24,25,27)`,
 				} {
 					if _, err := run.db.ExecContext(t.Context(), stmt); err != nil {
 						t.Fatal(err)
@@ -457,8 +458,8 @@ func TestRecheckLeaseMigration(t *testing.T) {
 			if err := run.db.QueryRowContext(t.Context(), `SELECT count(*) FROM vault_recheck_lease`).Scan(&rows); err != nil || rows != 1 {
 				t.Fatalf("lease rows %d (%v), want 1", rows, err)
 			}
-			if err := run.db.QueryRowContext(t.Context(), `SELECT max(version) FROM schema_migrations WHERE component='vault'`).Scan(&version); err != nil || version != 25 {
-				t.Fatalf("vault version %d (%v), want 25", version, err)
+			if err := run.db.QueryRowContext(t.Context(), `SELECT max(version) FROM schema_migrations WHERE component='vault'`).Scan(&version); err != nil || version != 27 {
+				t.Fatalf("vault version %d (%v), want 27", version, err)
 			}
 			run.expect("record", run.state("a"), deadOn("S1"))
 			run.lib.leaseNow = nil

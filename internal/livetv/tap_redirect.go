@@ -145,6 +145,11 @@ func (s *Service) fetchTap(ctx context.Context, cancel context.CancelFunc, g *in
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		var early *earlyOpeningError
+		if errors.As(err, &early) {
+			return nil, err
+		}
+		s.inputRelay.door.again(g.openingKey(cached.url))
 	}
 	var observed tapRedirect
 	hops := 0

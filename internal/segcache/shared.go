@@ -1,6 +1,7 @@
 package segcache
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -796,21 +797,29 @@ func sharedPinUpsert(expiry string) string {
 func (s *sharedCache) pins() map[string][]string {
 	ctx, cancel := s.context()
 	defer cancel()
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT release_id,reason FROM segcache_pins WHERE expires=0 OR expires>`+s.nowSQL()+` ORDER BY reason`)
+	out, err := s.pinsWhole(ctx)
+	s.logRows("pins", err)
+	return out
+}
+
+// pinsWhole returns what it could read also with an error.
+func (s *sharedCache) pinsWhole(ctx context.Context) (map[string][]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT release_id,reason FROM segcache_pins WHERE release_id<>'' AND (expires=0 OR expires>`+s.nowSQL()+`) ORDER BY reason`)
 	if err != nil {
-		s.log(err)
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
 	out := map[string][]string{}
+	var unread error
 	for rows.Next() {
 		var id, reason string
-		if rows.Scan(&id, &reason) == nil {
-			out[id] = append(out[id], reason)
+		if err := rows.Scan(&id, &reason); err != nil {
+			unread = err
+			continue
 		}
+		out[id] = append(out[id], reason)
 	}
-	s.logRows("pins", rows.Err())
-	return out
+	return out, cmp.Or(rows.Err(), unread)
 }
 func (s *sharedCache) usage() (int64, int64) {
 	ctx, cancel := s.context()
@@ -829,6 +838,25 @@ func (s *sharedCache) releaseBytes(id string) int64 {
 	s.log(s.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT bytes FROM segcache_releases WHERE release_id=?),0)`, id).Scan(&n))
 	return n
 }
+
+// partBytes is asked when a Play begins during a provider's pause. Only a release with
+// files in several parts has its rows added up; for any other the release says it.
+func (s *sharedCache) partBytes(id string, seg int) int64 {
+	ctx, cancel := s.context()
+	defer cancel()
+	part := core.SegmentPart(seg)
+	var n int64
+	from, to := core.PartSegment(part, 0), core.PartSegment(part+1, 0)
+	s.log(s.db.QueryRowContext(ctx, partBytesSQL, id, from, id, to, id, id, from, to).Scan(&n))
+	return n
+}
+
+// The database takes the second way, which reads rows, only where the first does not hold.
+const partBytesSQL = `SELECT COALESCE(CASE
+	WHEN NOT EXISTS(SELECT 1 FROM segcache_segments WHERE release_id=? AND segment<?)
+		AND NOT EXISTS(SELECT 1 FROM segcache_segments WHERE release_id=? AND segment>=?)
+	THEN (SELECT bytes FROM segcache_releases WHERE release_id=?)
+	ELSE (SELECT SUM(size) FROM segcache_segments WHERE release_id=? AND segment>=? AND segment<?) END,0)`
 
 func (s *sharedCache) releaseCacheStates(ctx context.Context, ids []string) map[string]core.ReleaseCacheState {
 	out := make(map[string]core.ReleaseCacheState, len(ids))
@@ -849,8 +877,13 @@ func (s *sharedCache) readReleaseCacheStates(ctx context.Context, ids []string, 
 	if store.DialectOf(s.db) == store.Postgres {
 		idsSQL = `SELECT jsonb_array_elements_text(CAST(? AS jsonb))`
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT release_id,bytes,size,played FROM segcache_releases
-		WHERE release_id IN (`+idsSQL+`)`, string(encoded))
+	// With files in several parts (core.SegmentPart) the bytes together do not say
+	// that one of them is whole. Counting each would read all their rows. The key has
+	// the first and the last block.
+	rows, err := s.db.QueryContext(ctx, `SELECT release_id,bytes,size,played,
+		COALESCE((SELECT MIN(segment) FROM segcache_segments s WHERE s.release_id=r.release_id),0),
+		COALESCE((SELECT MAX(segment) FROM segcache_segments s WHERE s.release_id=r.release_id),0)
+		FROM segcache_releases r WHERE release_id IN (`+idsSQL+`)`, string(encoded))
 	if err != nil {
 		return err
 	}
@@ -858,9 +891,13 @@ func (s *sharedCache) readReleaseCacheStates(ctx context.Context, ids []string, 
 	for rows.Next() {
 		var id string
 		var played int64
+		var first, last int
 		var state core.ReleaseCacheState
-		if err := rows.Scan(&id, &state.Bytes, &state.Size, &played); err != nil {
+		if err := rows.Scan(&id, &state.Bytes, &state.Size, &played, &first, &last); err != nil {
 			return err
+		}
+		if core.SegmentPart(first) != core.SegmentPart(last) && state.Size > 0 {
+			state.Bytes = min(state.Bytes, state.Size-1)
 		}
 		if played > 0 {
 			state.LastPlayed = time.Unix(played, 0)

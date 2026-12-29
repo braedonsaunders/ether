@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/livetv/guideprovider"
 	"github.com/braedonsaunders/ether/internal/markers"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const Provider = "tv.plex.providers.epg.xmltv:1"
@@ -158,6 +159,7 @@ type Channel struct {
 	segmentInfo          func(string) (string, string, bool)
 	reel                 *ReelSnapshot
 	momentHistory        *momentHistory
+	memo                 *scheduleMemo
 	DVRMinutes           int             `json:"dvrMinutes,omitempty"`
 	Personal             *PersonalRecipe `json:"personal,omitempty"`
 	personalViewer       *core.User
@@ -292,6 +294,7 @@ type Source struct {
 	LoginPool     bool            `json:"loginPool,omitempty"`
 	Logins        []ProviderLogin `json:"logins,omitempty"`
 	loginStreams  map[string]map[string]string
+	read          *sourceSettings // the stored settings when an import began
 
 	Disabled bool `json:"disabled,omitempty"`
 	// LiveTV defaults to true for existing connections; VOD is opt-in.
@@ -498,9 +501,17 @@ type Options struct {
 	// Settled, when set, holds back the first plan of the guide refreshes
 	// until it is closed, some time after a start.
 	Settled <-chan struct{}
+	// WaitingLists has changes of favourite channels that are not stored yet.
+	WaitingLists core.WaitingLists
 	// WorkAllowed gates the local Live TV worker. Shared lineup reads remain
 	// available on the serving node when media processing is placed elsewhere.
-	WorkAllowed     func() bool
+	WorkAllowed func() bool
+	// Database is this node's view of whether the database can be reached. While
+	// it can't, every request is refused, and no viewer's silence counts.
+	Database *store.Availability
+	// Alone reports that no other server could use the providers' connections.
+	// Nil is a server that has no others.
+	Alone           func() bool
 	AdmitWork       func(context.Context) (context.Context, func(), error)
 	PlacedGuide     func(context.Context, string) (PlacedGuideSnapshot, error)
 	PlacedVODSearch func(context.Context, core.SearchRequest, func([]core.Release)) ([]core.Release, error)
@@ -513,20 +524,16 @@ type Options struct {
 
 	VODChanged        func()                                                      // provider index or connection changed
 	VODSourceChanged  func(providerID string, refreshIfStale bool)                // one Xtream source's VOD index or state changed
-	UHDPaused         func(until time.Time)                                       // 4K channels are held back after repeated failures
 	UHDWorks          func()                                                      // a 4K channel plays, so an earlier pause is over
 	SessionsChanged   func()                                                      // viewer live sessions started, stopped or expired
 	SessionExpired    func(string)                                                // called with the live session ID after idle expiration
 	VelaPlaybackEvent func(context.Context, string, *core.PlaySession)            // direct Vela tunes without broker events
 	ObserveSession    func(session *core.PlaySession, ended bool, problem string) // called on media delivery, stop/expiry and tune failure
 	SourcesChanged    func()                                                      // IPTV source health or lineup changed
-	// BreakInput opens an exclusive background playback source, never a viewer session.
-	// The final argument is an identity captured from an admitted save, never
-	// a request context. The callback must revalidate it on each background run.
-	BreakInput    func(context.Context, core.RatingKey, int64) (markers.BreakInput, error)
-	BreakAnalyzer *markers.BreakAnalyzer
-	GuideAI       GuideAIClient
-	Reels         func(context.Context, string) (ReelSnapshot, error)
+	// BreakPoints keeps the act breaks seen while episodes air.
+	BreakPoints *markers.BreakStore
+	GuideAI     GuideAIClient
+	Reels       func(context.Context, string) (ReelSnapshot, error)
 	// FileLengths returns how long the owner's files of these titles run, without
 	// opening one, and the titles whose files were never measured. MeasureFile
 	// reads the headers of one of those.
@@ -553,7 +560,9 @@ type Options struct {
 	GuideProvider   guideprovider.Provider
 	ImageURL        core.ImageURLFunc
 
-	ConfirmAdmission      func(context.Context, *core.User, bool, time.Time) (*core.User, error)
+	ConfirmAdmission func(context.Context, *core.User, bool, time.Time) (*core.User, error)
+	// CurrentPlay is the viewer as of now, for something that runs already.
+	CurrentPlay           func(context.Context, *core.User, bool, time.Time) (*core.User, error)
 	CanPlay               func(*core.User, bool, time.Time) bool
 	StreamLimit           func(*core.User) int
 	RemoteUploadCap       func(ctx context.Context, sessionID string, caps core.ClientCaps, allowTranscoding bool, existingCapKbps int, demandKbps int) (capKbps int, fromBudget bool)

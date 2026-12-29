@@ -11,6 +11,8 @@ import (
 type SourceProgress struct {
 	Received func(int)
 	Read     func(int)
+	Answered func() // a provider answered without sending a part of the file; may be nil
+	Asked    func() // a provider was asked
 }
 
 type sourceProgressKey struct{}
@@ -27,6 +29,21 @@ func SourceProgressFrom(ctx context.Context) *SourceProgress {
 func NoteSourceBytesRead(ctx context.Context, n int) {
 	if p := SourceProgressFrom(ctx); n > 0 && p != nil && p.Read != nil {
 		p.Read(n)
+	}
+}
+
+// NoteProviderAnswer tells who waits for a check that the provider still answers.
+func NoteProviderAnswer(ctx context.Context) {
+	if p := SourceProgressFrom(ctx); p != nil && p.Answered != nil {
+		p.Answered()
+	}
+}
+
+// NoteProviderAsked reports that a question got its connection. Until then it waited for
+// other work or for the login, and nobody could answer it.
+func NoteProviderAsked(ctx context.Context) {
+	if p := SourceProgressFrom(ctx); p != nil && p.Asked != nil {
+		p.Asked()
 	}
 }
 

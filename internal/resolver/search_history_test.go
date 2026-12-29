@@ -379,13 +379,14 @@ func TestStoredSearchKeepsNoSecrets(t *testing.T) {
 	}
 }
 
-// A full queue drops history writes instead of waiting; the next written
-// row records how many were lost before it.
+// The database was away until even the last limit of the queue was reached. History
+// writes are dropped then, and the next written row records how many were lost before it.
 func TestDroppedHistoryLeavesVisibleGap(t *testing.T) {
 	ctx := t.Context()
 	db := store.OpenTest(t)
 	svc := New(&fakeIndexer{}, fakeHealth{}, db, testCfg(), Options{})
 	defer svc.Close()
+	svc.bookkeepingLimit = 256
 	release := holdBookkeeping(t, svc)
 	const queued = 300
 	for i := range queued {
@@ -408,71 +409,123 @@ func TestDroppedHistoryLeavesVisibleGap(t *testing.T) {
 	}
 }
 
-// At a queue holding only selected releases (256 of them, the worker busy),
-// what full search history adds never displaces one: a background search is
-// dropped and counted, a stored search is shed to the history row older
-// versions wrote. That row, and every other write, replaces the oldest
-// selected release exactly as before.
-func TestQueueFullOfSelectedReleases(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		queue         func(svc *Service, foreground context.Context, wrote *atomic.Bool)
-		choicesKept   int64
-		rows          int
-		searchStored  bool
-		unrecordedNow int
-	}{
-		{"other write, as before", func(svc *Service, fg context.Context, wrote *atomic.Bool) {
-			svc.persistBookkeeping(fg, func(context.Context) { wrote.Store(true) })
-		}, 255, 0, false, 0},
-		{"history row without a large search, as before", func(svc *Service, _ context.Context, _ *atomic.Bool) {
-			svc.queueHistory(searchTrace(core.MovieKey(9), 5), nil)
-		}, 255, 1, true, 0},
-		{"large search: shed to the history row", func(svc *Service, _ context.Context, _ *atomic.Bool) {
-			svc.queueHistory(searchTrace(core.MovieKey(9), 1000), nil)
-		}, 255, 1, false, 0},
-		{"background search: dropped", func(svc *Service, _ context.Context, _ *atomic.Bool) {
-			tr := searchTrace(core.MovieKey(9), 1000)
-			tr.Speculative = true
-			svc.queueHistory(tr, nil)
-		}, 256, 0, false, 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			db := store.OpenTest(t)
-			svc := New(&fakeIndexer{}, fakeHealth{}, db, testCfg(), Options{})
-			defer svc.Close()
-			foreground := context.WithValue(ctx, requestBookkeepingKey{}, true)
-			started, hold := make(chan struct{}), make(chan struct{})
-			svc.persistBookkeeping(foreground, func(context.Context) { close(started); <-hold })
-			<-started // the worker is busy and the queue is empty
-			release := sync.OnceFunc(func() { close(hold) })
-			defer release()
-			var written atomic.Int64
-			var wrote atomic.Bool
-			for range 256 {
-				svc.persistChoice(foreground, func(context.Context) error { written.Add(1); return nil })
+// A writer that is behind loses nothing. What waits are marks and verdicts that a restart
+// would forget, selected releases and history rows. Only the stored searches are large:
+// past their limit a history row goes on without its search, and the search of a
+// preparation nobody waited for is left out.
+func TestASlowWriterLosesNoWrite(t *testing.T) {
+	ctx := t.Context()
+	svc := New(&fakeIndexer{}, fakeHealth{}, store.OpenTest(t), testCfg(), Options{})
+	defer svc.Close()
+	foreground := context.WithValue(ctx, requestBookkeepingKey{}, true)
+	release := holdBookkeeping(t, svc)
+	const each = 600
+	var choices, notes atomic.Int64
+	for n := range each {
+		if err := svc.MarkBad(foreground, fmt.Sprintf("bad-%d", n), "no video"); err != nil {
+			t.Fatal(err)
+		}
+		svc.persistChoice(foreground, func(context.Context) error { choices.Add(1); return nil })
+		svc.persistBookkeeping(foreground, func(context.Context) { notes.Add(1) })
+		svc.queueHistory(searchTrace(core.MovieKey(int64(1000+n)), 2), nil)
+	}
+	large, prepared := searchTrace(core.MovieKey(8), 1000), searchTrace(core.MovieKey(9), 5)
+	prepared.Speculative = true
+	svc.queueHistory(large, nil)
+	svc.queueHistory(prepared, nil)
+	release()
+	if err := svc.flushBookkeeping(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var bad int
+	if err := svc.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM resolver_bad WHERE release_id LIKE 'bad-%'`).Scan(&bad); err != nil {
+		t.Fatal(err)
+	}
+	if choices.Load() != each || notes.Load() != each || bad != each {
+		t.Fatalf("written: %d selected releases, %d notes, %d bad marks; want %d each", choices.Load(), notes.Load(), bad, each)
+	}
+	var stored, rows int
+	for offset := 0; ; offset += 200 {
+		items, _, err := svc.History(ctx, HistoryFilter{Background: true, Limit: 200, Offset: offset})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(items) == 0 {
+			break
+		}
+		for _, h := range items {
+			rows++
+			if h.TitleKey == core.MovieKey(9) {
+				t.Fatal("the search of a preparation was stored although many waited")
 			}
-			tc.queue(svc, foreground, &wrote)
-			release()
-			if err := svc.flushBookkeeping(ctx); err != nil {
-				t.Fatal(err)
+			if h.TitleKey == core.MovieKey(8) && (h.SearchStored || h.Candidates != len(large.Candidates)) {
+				t.Fatalf("the large search is stored: %v, with %d candidates; want its row only, and %d", h.SearchStored, h.Candidates, len(large.Candidates))
 			}
-			svc.queueHistory(searchTrace(core.MovieKey(10), 5), nil)
-			if err := svc.flushBookkeeping(ctx); err != nil {
-				t.Fatal(err)
+			if h.SearchStored {
+				stored++
 			}
-			items, _, err := svc.History(ctx, HistoryFilter{Limit: 10})
-			if err != nil || written.Load() != tc.choicesKept || len(items) != tc.rows+1 || items[0].UnrecordedBefore != tc.unrecordedNow {
-				t.Fatalf("%d selected releases written, want %d; history %+v %v", written.Load(), tc.choicesKept, items, err)
+		}
+	}
+	if rows != each+1 || stored != bookkeepingSearches {
+		t.Fatalf("%d history rows, %d with their search; want %d and %d", rows, stored, each+1, bookkeepingSearches)
+	}
+}
+
+// What searches have found is large and comes again with the next search. Past its own
+// limit the oldest of these lists go, and nothing else does.
+func TestASlowWriterHoldsFewListsOfCopies(t *testing.T) {
+	ctx := t.Context()
+	var saved []int
+	svc := New(&fakeIndexer{}, fakeHealth{}, store.OpenTest(t), testCfg(), Options{
+		PersistSearch: func(_ context.Context, title *core.Title, _ []core.Release) error {
+			saved = append(saved, title.Year) // the queue's one writer
+			return nil
+		},
+	})
+	defer svc.Close()
+	foreground := core.WithIndexerPurpose(context.WithValue(ctx, requestBookkeepingKey{}, true), core.IndexerPurposePlayback)
+	release := holdBookkeeping(t, svc)
+	const lists, copies = 30, 1000
+	var notes atomic.Int64
+	for n := range lists {
+		svc.observeSearchResults(foreground, &core.Title{Year: n}, make([]core.Release, copies))
+		svc.persistBookkeeping(foreground, func(context.Context) { notes.Add(1) })
+	}
+	release()
+	if err := svc.flushBookkeeping(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if kept := bookkeepingSeen / copies; len(saved) != kept || saved[0] != lists-kept || notes.Load() != lists {
+		t.Fatalf("saved the lists %v and %d notes, want the last %d lists and %d notes", saved, notes.Load(), kept, lists)
+	}
+}
+
+// When even the last limit is reached and only selected releases wait, a new write
+// replaces the oldest of them.
+func TestLastLimitOfSelectedReleases(t *testing.T) {
+	ctx := t.Context()
+	svc := New(&fakeIndexer{}, fakeHealth{}, store.OpenTest(t), testCfg(), Options{})
+	defer svc.Close()
+	svc.bookkeepingLimit = 20
+	foreground := context.WithValue(ctx, requestBookkeepingKey{}, true)
+	release := holdBookkeeping(t, svc)
+	var first, choices, notes atomic.Int64
+	for n := range 20 {
+		svc.persistChoice(foreground, func(context.Context) error {
+			if n == 0 {
+				first.Add(1)
 			}
-			if tc.rows == 1 && (items[1].TitleKey != core.MovieKey(9) || items[1].SearchStored != tc.searchStored) {
-				t.Fatalf("history row %+v", items[1])
-			}
-			if tc.name == "other write, as before" && !wrote.Load() {
-				t.Fatal("the other write was not done")
-			}
+			choices.Add(1)
+			return nil
 		})
+	}
+	svc.persistBookkeeping(foreground, func(context.Context) { notes.Add(1) })
+	release()
+	if err := svc.flushBookkeeping(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if first.Load() != 0 || choices.Load() != 19 || notes.Load() != 1 {
+		t.Fatalf("%d selected releases written, the oldest %d times, and %d notes; want 19, 0, 1", choices.Load(), first.Load(), notes.Load())
 	}
 }
 

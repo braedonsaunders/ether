@@ -974,3 +974,36 @@ func TestPlaybackHealthJoinsCheckUntilVerdict(t *testing.T) {
 		}
 	})
 }
+
+// Once a copy of a title turned out to be broken, only what passed a check after that is
+// still taken as whole, and one new check is enough.
+func TestAnOldPassedCheckIsDoubtedAfterACopyBroke(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		whole := true
+		s := New(nil, preparedHealthFunc(func(context.Context, []byte) (bool, error) {
+			calls.Add(1)
+			return whole, nil
+		}), nil, testCfg(), Options{})
+		defer s.Close()
+		ctx := core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback)
+		check := func(ctx context.Context, verified bool, want error, wantCalls int32) {
+			t.Helper()
+			res := &core.Resolution{Release: core.Release{ID: "copy", Protocol: core.ProtocolUsenet}, NZB: []byte("payload"), HealthVerified: verified}
+			if err := s.VerifyPlaybackResolution(ctx, res); !errors.Is(err, want) || calls.Load() != wantCalls {
+				t.Fatalf("answer %v after %d checks, want %v after %d", err, calls.Load(), want, wantCalls)
+			}
+		}
+		check(ctx, false, nil, 1)
+		time.Sleep(time.Second)
+		check(ctx, false, nil, 1)
+		doubt := core.WithHealthSince(ctx, time.Now())
+		time.Sleep(time.Second)
+		check(doubt, true, nil, 2)
+		check(doubt, true, nil, 2)
+		whole = false
+		later := core.WithHealthSince(ctx, time.Now())
+		time.Sleep(time.Second)
+		check(later, true, core.ErrArticleMissing, 3)
+	})
+}

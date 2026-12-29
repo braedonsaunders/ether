@@ -220,14 +220,15 @@ func TestStoredHomeChecksUpcomingEvents(t *testing.T) {
 	if row == nil || len(row.Metadata) != 2 {
 		t.Fatalf("row = %+v", row)
 	}
+	f.srv.homePtr.Store(newHomeCache())
 	mc := &model.MediaContainer{Hub: []model.Hub{*row}}
 	e := &homeEntry{builtAt: time.Now(), shows: f.srv.collectHomeShows(r.Context(), &viewer, mc, nil, true)}
-	if e.shows.unknown != "" || !e.shows.collected || len(e.shows.events) != 2 {
+	if len(e.shows.unknown) != 0 || !e.shows.collected || len(e.shows.events) != 2 {
 		t.Fatalf("shows = %+v", e.shows)
 	}
 	check := func(name string, want ...string) {
 		t.Helper()
-		cut, _, ok := f.srv.cutNow(r.Context(), pr, e, true, false)
+		cut, _, ok := f.srv.cutNow(r.Context(), pr, e, homeStamp{}, true, false)
 		slices.Sort(cut.cards)
 		slices.Sort(want)
 		if !ok || !slices.Equal(cut.cards, want) {

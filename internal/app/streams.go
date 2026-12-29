@@ -368,19 +368,24 @@ func (a *App) onPlaybackSubtitleEvent(ev playback.Event) {
 	if len(pending) == 0 {
 		return
 	}
-	var title *core.Title
-	if a.catalog != nil && live.Key != 0 {
-		title, _ = a.catalog.CachedTitle(context.Background(), live.Key)
-	}
-	if title == nil && live.Key != 0 {
-		title = &core.Title{Key: live.Key}
-	}
 	sctx := a.playback.SessionContext(live.ID)
 	if sctx == nil {
 		sctx = context.Background()
 	}
+	// Whoever starts the film doesn't wait until its title has been read.
+	title := func(ctx context.Context) *core.Title {
+		if live.Key == 0 {
+			return nil
+		}
+		if a.catalog != nil {
+			if t, _ := a.catalog.CachedTitle(ctx, live.Key); t != nil {
+				return t
+			}
+		}
+		return &core.Title{Key: live.Key}
+	}
 	for _, extURL := range pending {
-		a.subtitles.StartCorrection(sctx, title, extURL, a.liveReleaseAccess(live))
+		a.subtitles.StartCorrectionOf(sctx, title, extURL, a.liveReleaseAccess(live))
 	}
 }
 

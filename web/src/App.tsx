@@ -1062,7 +1062,7 @@ export default function App() {
       /* Storage is optional. */
     }
   }, []);
-  const portal = /^\/me(?:\/(?:apps|account|help))?$/.test(location.pathname);
+  const portal = /^\/me(?:\/(?:apps|help|account(?:\/[^/]+)?))?$/.test(location.pathname);
   const [ready, setReady] = useState(false);
   const [bootVersion, setBootVersion] = useState<string | null>(null);
   // Decide at page open using the device preference and last known server

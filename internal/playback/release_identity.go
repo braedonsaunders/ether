@@ -411,11 +411,12 @@ func (m *Manager) releaseIdentityRejection(ctx context.Context, rel core.Release
 	year := releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year)
 	dailyMatch := daily && (releaseparse.TitleMatchesAny(info, title.ShowTitle, title.ShowAlternativeTitles) ||
 		releaseparse.TitleMatchesAny(info, title.ShowOriginalTitle, []string{title.ShowEnglishTitle}) ||
-		(rel.Target != nil && releaseparse.TitleMatchesAny(info, title.ShowTitle, rel.Target.ShowTitles)))
+		(rel.Target != nil && releaseparse.TitleMatchesAny(info, title.ShowTitle, rel.Target.ShowTitles)) ||
+		releaseparse.DatedSeriesMatches(info, title.ShowTitle))
 	if daily && !idMatch && !dailyMatch {
 		return "daily_episode_identity"
 	}
-	if !releaseparse.SeriesYearMatches(year, title.ShowYear) {
+	if !releaseparse.EpisodeYearMatches(year, title.ShowYear, cmp.Or(title.EpisodeAirDate, title.Released).Year()) {
 		return "series_year"
 	}
 	if !daily && releaseparse.ExactNumberedEpisode(rel.Name, info, season, episode) {
@@ -653,7 +654,7 @@ func (m *Manager) ownerChoiceCovers(s *session, releaseID string) bool {
 // explicitly attached them to. Plain targets retain the existing checks.
 func targetEpisodeNumbers(target *core.ReleaseTarget, season, episode int) (int, int, bool) {
 	if target != nil && target.SeasonSplit &&
-		(target.CanonicalSeason != 1 || target.CanonicalEpisode <= 1 || target.Season <= 1) {
+		(target.CanonicalSeason < 1 || target.CanonicalEpisode < 1 || target.Season < 1) {
 		return season, episode, false
 	}
 	if target == nil || target.CanonicalEpisode <= 0 {

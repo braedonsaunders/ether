@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/startup"
+	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -521,8 +522,16 @@ func TestNewRollsBackARestoreThatCannotStart(t *testing.T) {
 	if err := backup.RequestStaged(dataDir, st.ID); err != nil {
 		t.Fatal(err)
 	}
+	// Saves that waited when the server stopped for the restore.
+	waiting := filepath.Join(dataDir, state.NotebookName)
+	if err := os.WriteFile(waiting, []byte("lines"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := New(context.Background(), Options{DataDir: dataDir, Logger: quietLog()}); err == nil || !strings.Contains(err.Error(), "original data was put back") {
 		t.Fatalf("New on a broken restore = %v", err)
+	}
+	if lines, err := os.ReadFile(waiting); err != nil || string(lines) != "lines" {
+		t.Errorf("the saves beside the original database: %q, %v", lines, err)
 	}
 	rep, _ := backup.ReadReport(dataDir)
 	if rep == nil || rep.Status != "failed" || !rep.RolledBack {

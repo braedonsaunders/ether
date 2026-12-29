@@ -164,6 +164,21 @@ func TestUnchangedGuideReimportWritesNothing(t *testing.T) {
 		t.Fatalf("unchanged re-import: %v, epoch %d -> %d", again, before, epoch())
 	}
 
+	// A provider whose list has other addresses each time: the channels are written, and
+	// nothing of the guide.
+	keyed := src
+	keyed.Playlist = strings.ReplaceAll(m3u, ".ts", ".ts?key=1")
+	wrote = rows()
+	if _, err := s.ImportSource(ctx, keyed); err != nil {
+		t.Fatal(err)
+	}
+	if moved := log.last(); rows() != wrote || moved["channels_written"] != 50 || moved["programmes_unchanged"] != 5000 {
+		t.Fatalf("other addresses, the same guide: %v, programme row writes %d", moved, rows()-wrote)
+	}
+	if _, err := s.ImportSource(ctx, src); err != nil {
+		t.Fatal(err)
+	}
+
 	_, changed := bigGuide(base, 50, 100, func(ch, i int) string {
 		if ch == 7 && i == 42 {
 			return "R"

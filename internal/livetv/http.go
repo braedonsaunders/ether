@@ -30,7 +30,9 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request, id string, u
 	defer observed.done()
 	ss.activeReads.Add(1)
 	defer ss.activeReads.Add(-1)
-	hs.ServeHTTP(observed, r)
+	allowed, stop := s.followRules(r.Context(), ss, u, false)
+	defer stop()
+	hs.ServeHTTP(observed, r.WithContext(allowed))
 	return nil
 }
 
@@ -160,7 +162,7 @@ func (s *Service) startHTTPStream(ctx context.Context, ss *session, id string, i
 	}
 
 	hs, err := s.transcoder().StartHLS(s.serviceContext(), core.HLSRequest{
-		SessionID: "livetv-http-" + id, InputURL: input, LiveInput: liveInput,
+		SessionID: "livetv-http-" + id, InputURL: input, LiveInput: liveInput, LiveInputGiven: s.inputGiven(ss),
 		Info: copyInfo, Decision: dec, Protocol: core.ProtocolHTTP, SegmentDuration: segmentDuration,
 	})
 	if err != nil {

@@ -1,6 +1,7 @@
 package livetv
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -475,6 +476,101 @@ func TestBusyPictureIsLoweredAndBacksOff(t *testing.T) {
 	})
 }
 
+// Repeating goes on and off several times a second while an encoder is too slow. A
+// provider's channel gets a lighter picture then as well, once, and keeps it for as long
+// as it runs. A short dip changes nothing.
+func TestAnEncoderThatRepeatsOftenGetsLessWork(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		live    bool
+		seconds int // that repeat
+		each    int // pictures a second
+		lighter string
+	}{
+		{"a provider's channel, one in five", true, 60, 10, "7500"},
+		{"a provider's channel, every one", true, 60, 50, "7500"},
+		{"a provider's channel that starts slowly", true, 5, 50, ""},
+		{"a provider's channel, a dip", true, 1, 45, ""},
+		{"a provider's channel, one in twenty-five", true, 60, 2, ""},
+		{"an own channel, one in five", false, 60, 10, "5000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newStepChannel(t, 1)
+				defer h.stop()
+				h.b.format.FPSNum = 50
+				full := "8000"
+				if tc.live {
+					h.b.ladder, h.b.picture, full = pictureLadder{}, libraryPicture{}, "12000"
+					r, _, err := h.b.attachRendition(t.Context(), "live", core.Decision{VideoCodec: "h264", MaxHeight: 1080, BitrateKbps: 12000}, core.ClientCaps{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer h.b.releaseRendition("live", r, 0)
+				} else {
+					ss, err := h.tune(t.Context(), "full", 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer ss.broadcast.close()
+				}
+				h.b.mu.Lock()
+				var r *broadcastRendition
+				for _, r = range h.b.renditions {
+				}
+				h.b.mu.Unlock()
+				if tc.each == 45 {
+					time.Sleep(20 * time.Second)
+				}
+				lowered := time.Duration(0)
+				start := time.Now()
+				for range tc.seconds {
+					r.queue.mu.Lock()
+					r.queue.repeats += tc.each // and it isn't repeating when looked at
+					r.queue.mu.Unlock()
+					time.Sleep(time.Second)
+					if h.running() != full && lowered == 0 {
+						lowered = time.Since(start)
+					}
+				}
+				if want := cmp.Or(tc.lighter, full); h.running() != want {
+					t.Fatalf("running %s, want %s", h.running(), want)
+				}
+				if tc.lighter != "" && lowered > 22*time.Second {
+					t.Fatalf("lowered only after %s", lowered)
+				}
+				h.b.mu.Lock()
+				work := h.b.channelWork(r.now)
+				h.b.mu.Unlock()
+				if half := work.FPSNum/work.FPSDen == 25; half != (tc.lighter != "") {
+					t.Fatalf("reserved for %d/%d pictures a second", work.FPSNum, work.FPSDen)
+				}
+				time.Sleep(20 * time.Minute)
+				if tc.live && tc.lighter != "" && h.running() != tc.lighter {
+					t.Fatalf("went back to %s", h.running())
+				}
+				if tc.live && tc.lighter != "" {
+					again := newStepChannel(t, 1) // the same channel, started again
+					defer again.stop()
+					again.b.format.FPSNum, again.b.ladder, again.b.picture = 50, pictureLadder{}, libraryPicture{}
+					r, _, err := again.b.attachRendition(t.Context(), "live", core.Decision{VideoCodec: "h264", MaxHeight: 1080, BitrateKbps: 12000}, core.ClientCaps{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer again.b.releaseRendition("live", r, 0)
+					time.Sleep(time.Minute)
+					again.b.mu.Lock()
+					work := again.b.channelWork(r.now)
+					again.b.mu.Unlock()
+					if again.running() != full || work.FPSNum/work.FPSDen != 50 {
+						t.Fatalf("the next start runs %s at %d/%d pictures a second", again.running(), work.FPSNum, work.FPSDen)
+					}
+				}
+			})
+		})
+	}
+}
+
 // The bitrate reported and encoded stay the same thing when a change fails, and a
 // failure is not repeated every second.
 func TestFailedLoweringLeavesTheBitrateAsItIs(t *testing.T) {
@@ -829,5 +925,24 @@ func (r *stepRunner) release() {
 	r.mu.Unlock()
 	for _, apply := range held {
 		apply()
+	}
+}
+
+// A provider that pauses makes segments late as a slow encoder does. Its channel would
+// stay lighter for something the encoder had nothing to do with.
+func TestAProvidersPauseSaysNothingAboutTheEncoder(t *testing.T) {
+	for _, provider := range []bool{false, true} {
+		h, now, down := &pictureHealth{}, time.Now(), false
+		for i := range 20 {
+			s := pictureSample{provider: provider, speed: 1, fps: 50, segment: 4 * time.Second, seq: int64(i / 5)}
+			if i/5 == 1 || i/5 == 2 {
+				s.lag = 5 * time.Second
+			}
+			d, _ := h.observe(now.Add(time.Duration(i)*time.Second), s)
+			down = down || d
+		}
+		if down == provider {
+			t.Errorf("a provider's channel: %v, asked for less work: %v", provider, down)
+		}
 	}
 }

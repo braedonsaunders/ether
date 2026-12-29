@@ -145,6 +145,7 @@ func preparePluginSearchNZB(body []byte, password string, maxBytes int) ([]byte,
 	if len(body) > maxBytes || len(password) > MaxPluginSearchNZBPasswordBytes {
 		return nil, nil, errPluginNZB
 	}
+	body = nzb.WithoutHints(body)
 	doc, err := nzb.Parse(body)
 	if err != nil {
 		return nil, nil, errPluginNZB

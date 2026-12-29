@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -49,26 +50,75 @@ type pgConnector struct {
 	onClose func() error
 	// domain names the database for request lineage (lineage.go).
 	domain string
+	name   string      // application_name
+	places *pgPlaces   // nil: not counted
+	few    atomic.Bool // see identify
+	// silence is how long PostgreSQL hears nothing from a client of this pool until it takes
+	// it for dead; 0 leaves that to PostgreSQL.
+	silence time.Duration
+	// watches: the watch of places is this connector's own and ends with it.
+	watches bool
 }
 
 func newPGConnector(cfg *pgx.ConnConfig, onClose func() error, opts ...stdlib.OptionOpenDB) *pgConnector {
+	cfg = cfg.Copy()
+	cfg.DialFunc = notePGCalls(cfg.DialFunc)
 	domain := fmt.Sprintf("postgres:%s:%d/%s", cfg.Host, cfg.Port, cfg.Database)
-	return &pgConnector{inner: stdlib.GetConnector(*cfg, opts...), onClose: onClose, domain: domain}
+	return &pgConnector{silence: postgresSilence, inner: stdlib.GetConnector(*cfg, opts...), onClose: onClose, domain: domain, name: cfg.RuntimeParams["application_name"]}
 }
 
 var _ io.Closer = (*pgConnector)(nil)
 
+// limit keeps the connections that live in PostgreSQL to n (pgPlaces).
+func (c *pgConnector) limit(n int, watch *pgWatch) *pgConnector {
+	c.places = newPGPlaces(n, watch, c.name)
+	return c
+}
+
+// open makes one attempt. way is the last call that a server, any of those it tries, took.
+func (c *pgConnector) open(ctx context.Context) (_ *stdlib.Conn, way *pgNet, err error) {
+	var taken atomic.Pointer[pgNet]
+	conn, err := c.inner.Connect(context.WithValue(ctx, pgCallKey{}, &taken))
+	if err != nil {
+		return nil, taken.Load(), err
+	}
+	return conn.(*stdlib.Conn), taken.Load(), nil
+}
+
 func (c *pgConnector) Connect(ctx context.Context) (driver.Conn, error) {
-	conn, err := c.inner.Connect(ctx)
+	if c.places == nil {
+		conn, _, err := c.open(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &pgConn{inner: conn, domain: c.domain}, nil
+	}
+	place, err := c.places.take(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &pgConn{inner: conn.(*stdlib.Conn), domain: c.domain}, nil
+	conn, way, err := c.places.connect(ctx, c.open)
+	if err != nil {
+		place.failed(ctx, way != nil, err)
+		return nil, err
+	}
+	place.net = way
+	if place.proc, err = identify(ctx, conn.Conn(), c.silence, &c.few); err != nil {
+		_ = place.closeConn(conn)
+		return nil, err
+	}
+	return &pgConn{inner: conn, domain: c.domain, place: place}, nil
 }
 
 func (c *pgConnector) Driver() driver.Driver { return &pgDriver{} }
 
 func (c *pgConnector) Close() error {
+	if c.places != nil {
+		c.places.close()
+		if c.watches {
+			c.places.watch.close()
+		}
+	}
 	if c.onClose == nil {
 		return nil
 	}
@@ -81,6 +131,7 @@ func (c *pgConnector) Close() error {
 type pgConn struct {
 	inner  *stdlib.Conn
 	domain string
+	place  *pgPlace // nil: not counted
 }
 
 var (
@@ -127,7 +178,12 @@ func (s pgStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (dri
 	})
 }
 
-func (c *pgConn) Close() error { return c.inner.Close() }
+func (c *pgConn) Close() error {
+	if c.place != nil {
+		return c.place.closeConn(c.inner)
+	}
+	return c.inner.Close()
+}
 
 func (c *pgConn) Begin() (driver.Tx, error) {
 	return c.inner.BeginTx(context.Background(), driver.TxOptions{})

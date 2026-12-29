@@ -470,21 +470,57 @@ func (s *Service) Emit(ctx context.Context, e Event) error {
 		}
 	}
 
-	for _, c := range selected {
-		if err := enqueueWith(ctx, tx, c, e, s.opts.Now()); err != nil {
-			return err
-		}
-	}
-	published, err := s.wakeTx(ctx, tx)
+	published, err := s.enqueue(ctx, tx, selected, e)
 	if err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.wakeAfter(ctx, published)
-	s.publishEvent(e)
+	s.emitted(ctx, selected, e, published)
 	return nil
+}
+
+// EmitTx queues e in a caller's transaction, for what has to commit with it: it
+// chooses the channels now, queue writes the deliveries in the transaction, and
+// sent, called once that has committed, starts them. A failed playback is Emit's
+// alone, which tells it once.
+func (s *Service) EmitTx(ctx context.Context, e Event) (queue func(context.Context, *sql.Tx) error, sent func(), err error) {
+	e, selected, err := s.prepare(ctx, e)
+	if err != nil {
+		return nil, nil, err
+	}
+	if e.Kind == "playback.error" {
+		return nil, nil, errors.New("a failed playback is not emitted in a caller's transaction")
+	}
+	published := false
+	queue = func(ctx context.Context, tx *sql.Tx) (err error) {
+		published, err = s.enqueue(ctx, tx, selected, e)
+		return err
+	}
+	return queue, func() { s.emitted(ctx, selected, e, published) }, nil
+}
+
+// enqueue writes e's delivery to each selected channel on tx, and the wake for
+// the other nodes where the bus can carry it there (wakeTx).
+func (s *Service) enqueue(ctx context.Context, tx *sql.Tx, selected []Channel, e Event) (published bool, err error) {
+	for _, c := range selected {
+		if err := enqueueWith(ctx, tx, c, e, s.opts.Now()); err != nil {
+			return false, err
+		}
+	}
+	if len(selected) == 0 {
+		return false, nil
+	}
+	return s.wakeTx(ctx, tx)
+}
+
+// emitted follows the commit of enqueue.
+func (s *Service) emitted(ctx context.Context, selected []Channel, e Event, published bool) {
+	if len(selected) > 0 {
+		s.wakeAfter(ctx, published)
+	}
+	s.publishEvent(e)
 }
 
 // wakeTx queues the delivery wake for other nodes on tx when the bus can

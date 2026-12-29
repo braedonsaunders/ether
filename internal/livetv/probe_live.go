@@ -98,8 +98,12 @@ func (s *Service) probeLiveCached(ctx context.Context, key, input string) (*core
 		s.probeMu.Unlock()
 		info, err := s.probeLiveUncached(ctx, input)
 		s.probeMu.Lock()
-		if err == nil && info != nil && info.Video() != nil {
-			s.storeProbeLocked(key, *info)
+		// A look that began between two full pictures can miss the size. It
+		// serves this opening; the next one looks again.
+		if err == nil && info != nil {
+			if v := info.Video(); v != nil && v.Width > 0 && v.Height > 0 {
+				s.storeProbeLocked(key, *info)
+			}
 		}
 		s.probeMu.Unlock()
 		return info, err

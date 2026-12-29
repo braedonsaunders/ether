@@ -356,6 +356,7 @@ type guideImport struct {
 	archiveSince map[string]int64
 	first        map[string]bool // the guide channels to write before the others
 	saved        func(int)
+	moved        func() // after each page of the stored guide
 }
 
 // apply compares exact stored bytes and retains omitted, ended programmes
@@ -424,6 +425,9 @@ func (g guideImport) apply(ctx context.Context, read queryer, writeBatch guideIm
 		}
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 			return w, err
+		}
+		if g.moved != nil {
+			g.moved()
 		}
 		if count < pageSize {
 			break

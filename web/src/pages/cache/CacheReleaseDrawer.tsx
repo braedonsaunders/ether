@@ -217,8 +217,12 @@ function SegmentMap({
 }) {
   const slots = 48;
   const ratio = release.Size > 0 ? Math.min(1, release.Bytes / release.Size) : 0;
+  // The detail is of one file. A release can have two, and their bytes together say
+  // nothing about either.
+  const segments = Math.min(release.Segments, detail?.segments ?? release.Segments);
+  const oneFile = segments === release.Segments;
   const complete =
-    (release.Size > 0 && release.Bytes >= release.Size * 0.995) ||
+    (oneFile && release.Size > 0 && release.Bytes >= release.Size * 0.995) ||
     Boolean(
       detail &&
       detail.estimatedTotal &&
@@ -240,7 +244,7 @@ function SegmentMap({
 
   const spans = detail?.spans ?? [];
   const spanSummary = complete
-    ? t("Complete source · all {count} segments", { count: formatNumber(release.Segments) })
+    ? t("Complete source · all {count} segments", { count: formatNumber(segments) })
     : spans.length > 0
       ? (() => {
           const shown = spans

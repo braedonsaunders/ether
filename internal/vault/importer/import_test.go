@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/vault"
@@ -44,7 +45,8 @@ func TestSABBackupUsesHistoryWithoutExposingPassword(t *testing.T) {
 		t.Fatal(err)
 	}
 	z := gzip.NewWriter(f)
-	if _, err = z.Write([]byte("<nzb/>")); err != nil {
+	const file = `<file subject="a.mkv" poster="p"><groups><group>g</group></groups><segments><segment bytes="5" number="1">a@x</segment></segments></file></nzb>`
+	if _, err = z.Write([]byte(`<nzb><head><meta type="ether-member">{"name":"b.mkv","files":[0]}</meta></head>` + file)); err != nil {
 		t.Fatal(err)
 	}
 	if err = z.Close(); err != nil {
@@ -56,7 +58,7 @@ func TestSABBackupUsesHistoryWithoutExposingPassword(t *testing.T) {
 	s := new(capture)
 	var complete bool
 	err = Run(t.Context(), s, root, func() error { return nil }, func(ok, completed bool) { complete = ok && completed })
-	if err != nil || !complete || s.got.Source != "import:sabnzbd" || s.got.Release.Name != "Movie" || string(s.got.NZB) != "<nzb/>" || !s.got.Private {
+	if err != nil || !complete || s.got.Source != "import:sabnzbd" || s.got.Release.Name != "Movie" || strings.Contains(string(s.got.NZB), "ether-") || !strings.Contains(string(s.got.NZB), "a@x") || !s.got.Private {
 		t.Fatal("SAB import lost history, privacy, or payload", err)
 	}
 }

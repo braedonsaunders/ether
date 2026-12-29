@@ -37,7 +37,7 @@ type subtitleDownloadBody struct {
 func (i *instance) searchSubtitles(w http.ResponseWriter, r *http.Request) {
 	viewer, _, err := i.viewer(r)
 	if err != nil || viewer == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	var body subtitleSearchBody
@@ -108,7 +108,7 @@ func (i *instance) searchSubtitles(w http.ResponseWriter, r *http.Request) {
 func (i *instance) downloadSubtitle(w http.ResponseWriter, r *http.Request) {
 	viewer, _, err := i.viewer(r)
 	if err != nil || viewer == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	var body subtitleDownloadBody

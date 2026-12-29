@@ -13,25 +13,23 @@ import (
 // reopened at once, twice more within 1.5 s, and then the next backup is
 // opened immediately. Health only orders sources (orderedSourceCandidates).
 //
-// Provider safety bounds the ladder per source, matching the relay's refusal
-// pacing: after the opening rungs a source is retried at most once a second,
-// and a source that fails steadyRefusalCeiling consecutive opens without
-// delivering playback is parked for steadyParked. A source that delivers
-// steadyDelivered of aired media is healthy again.
+// After the opening rungs a source is retried at most once a second. How often
+// a provider that sends no picture is asked is the opening door's business
+// alone (opening_door.go): no number of failures stops the ladder. Only a
+// source that keeps changing its format rests, for steadyParked. A source that
+// delivers steadyDelivered of aired media is healthy again.
 var steadyRungs = []time.Duration{0, 500 * time.Millisecond, 1500 * time.Millisecond}
 
 const (
-	steadyRefusalCeiling = 28
-	steadyParked         = 2 * time.Minute
-	steadySpacing        = time.Second
-	steadyDelivered      = 4 * time.Second
-	steadyRoundMax       = 8 * time.Second
-	steadyChangeWindow   = 20 * time.Second
-	steadyChangeLimit    = 3
+	steadyParked       = 2 * time.Minute
+	steadySpacing      = time.Second
+	steadyDelivered    = 4 * time.Second
+	steadyRoundMax     = 8 * time.Second
+	steadyChangeWindow = 20 * time.Second
+	steadyChangeLimit  = 3
 )
 
 type ladderSource struct {
-	fails      int                          // consecutive opens that never delivered
 	last       time.Time                    // last open attempt
 	parked     time.Time                    // no attempt before this
 	wokeParked bool                         // a healthy tap already got an immediate probe
@@ -78,7 +76,7 @@ func (l *steadyLadder) opened(id string, now time.Time) {
 // delivered marks id healthy: it aired steadyDelivered of media.
 func (l *steadyLadder) delivered(id string) {
 	st := l.state(id)
-	st.fails, st.parked, st.wokeParked = 0, time.Time{}, false
+	st.parked, st.wokeParked = time.Time{}, false
 	st.changes = [steadyChangeLimit]time.Time{}
 	if id == l.source {
 		l.episode = time.Time{}
@@ -161,14 +159,6 @@ func (l *steadyLadder) failed(id string, err error, aired, failover bool, candid
 		l.tried[id] = true
 	}
 	st := l.state(id)
-	if !aired {
-		st.fails++
-		if st.fails >= steadyRefusalCeiling {
-			st.parked = now.Add(steadyParked)
-			// One probe per parked interval afterwards, never another burst.
-			st.fails = steadyRefusalCeiling - 1
-		}
-	}
 	l.source = id
 	changed := errors.Is(err, transcode.ErrInputChanged)
 	if errors.Is(err, errSteadyChangeStorm) || changed && l.changed(id, aired, now) {

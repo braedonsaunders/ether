@@ -81,6 +81,9 @@ func (s *Service) acquirePassthrough(ctx context.Context, ss *session) *ownedLea
 		// A capped provider account gets one timeline per channel, whatever
 		// the viewers' capabilities: it is one provider connection.
 		key += "|" + variantClass(ss.caps)
+		if leavesStillPlaylist(ss.caps) {
+			key += "|apple"
+		}
 	}
 	if c.Personal != nil {
 		key += "|" + strconv.FormatInt(ss.info.UserID, 10)
@@ -159,6 +162,9 @@ func (s *Service) acquirePassthrough(ctx context.Context, ss *session) *ownedLea
 		case sh.p.suggest <- sourceChoice{src: ss.inputSource, raw: ss.inputURL, headers: ss.inputHeaders.Clone()}:
 		default:
 		}
+	}
+	if leavesStillPlaylist(ss.caps) {
+		sh.tl.leavesStill.Store(true)
 	}
 	sh.refs++
 	if sh.sessions == nil {
@@ -293,7 +299,6 @@ type passthroughProducer struct {
 	steadyClass   string
 	churnAt       []time.Time
 	seenSplices   int
-	seenSkipped   int64
 }
 
 func (p *passthroughProducer) manifestFor(raw string) *cachedManifest {
@@ -624,11 +629,10 @@ func (p *passthroughProducer) run(ctx context.Context) {
 			td = max(p.ingest.target, 2*time.Second)
 		}
 		stale := p.ingest.stale(now)
-		if err == nil && !progress && !p.ingest.renewing && p.ingest.position.valid &&
+		if p.tl.leavesStill.Load() && err == nil && !progress && !p.ingest.renewing && p.ingest.position.valid &&
 			!p.ingest.lastNew.Equal(overlongAttempt) && now.Sub(p.ingest.lastNew) >= td+passthroughCutGrace {
-			// With a healthy playlist and no closed cut, the next one is
-			// already late. Prepare the encoder while the timeline holds;
-			// ordinary HLS cannot supply its bytes until the cut closes.
+			// The next cut is already late. Prepare the encoder while the
+			// timeline holds; the provider lists the cut only once it is whole.
 			overlongAttempt = p.ingest.lastNew
 			if p.handoffOverlong(ctx) {
 				return
@@ -691,7 +695,6 @@ func (p *passthroughProducer) run(ctx context.Context) {
 			if rerr := p.reresolve(ctx); rerr != nil {
 				p.log.Warn("owned passthrough re-resolution failed", Diagnose("source_resolve", rerr).LogAttrs()...)
 			}
-			p.churn(ctx, "stall")
 			continue
 		case p.reresolved && (hard || p.errs >= 6 || stale >= 2*td):
 			// Third rung: the next source in the channel's health order.
@@ -702,9 +705,7 @@ func (p *passthroughProducer) run(ctx context.Context) {
 				p.stalls++
 			}
 			p.s.recordSourceHealth(p.c.ID, p.src, firstErr(err, errOriginStalled), false)
-			if p.failover(ctx) && pluginDenied {
-				p.churn(ctx, "stall")
-			}
+			p.failover(ctx)
 			sleepCtx(ctx, p.roundDelay())
 			p.reresolved, p.errs = false, 0
 			continue
@@ -717,9 +718,6 @@ func (p *passthroughProducer) run(ctx context.Context) {
 			// The next segment is due one segment duration after this one
 			// was listed; poll just before then.
 			wait = max(p.ingest.lastDur*8/10, 250*time.Millisecond)
-		} else if p.ingest.position.valid && !p.ingest.lastNew.Equal(overlongAttempt) {
-			untilDeadline := p.ingest.lastNew.Add(td + passthroughCutGrace).Sub(now)
-			wait = min(wait, max(untilDeadline, 250*time.Millisecond))
 		}
 		sleepCtx(ctx, wait)
 	}

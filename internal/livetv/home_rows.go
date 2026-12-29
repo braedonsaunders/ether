@@ -3,6 +3,7 @@ package livetv
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"maps"
 	"math"
 	"slices"
@@ -12,7 +13,6 @@ import (
 	"unicode"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/favorites"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/stats"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -32,7 +32,7 @@ func (s *Service) HomeLiveRows(ctx context.Context, u *core.User, now, until tim
 	limit = min(max(limit, 1), homeChannelLimit)
 	snapshot, err := s.homeAvailability(ctx, u)
 	if err != nil {
-		return nil, err
+		return nil, homeReadError(ctx, err)
 	}
 	wanted := func(kind string) bool { return len(kinds) == 0 || slices.Contains(kinds, kind) }
 	wantTrending := wanted(core.LiveHomeTrending) || !snapshot.liveHistory && wanted(core.LiveHomeForYou)
@@ -42,14 +42,13 @@ func (s *Service) HomeLiveRows(ctx context.Context, u *core.User, now, until tim
 		}
 		return wanted(kind)
 	}
+	starred, err := s.favoriteHomeIDs(ctx, u)
+	if err != nil {
+		return nil, homeReadError(ctx, err)
+	}
 	var favorites []string
 	if wanted(core.LiveHomeFavourites) {
-		var err error
-		favorites, err = s.favoriteHomeIDs(ctx, u)
-		if err != nil {
-			return nil, err
-		}
-		favorites = favorites[:min(len(favorites), limit*2)]
+		favorites = starred[:min(len(starred), limit*2)]
 	}
 	out := make(map[string]HomeLiveRow, len(snapshot.liveRows)+1)
 	ids := slices.Clone(favorites)
@@ -68,29 +67,36 @@ func (s *Service) HomeLiveRows(ctx context.Context, u *core.User, now, until tim
 			}
 		}
 	}
-	cs, ps, err := s.OnNowForIDs(ctx, u, now, until, ids)
-	if err != nil {
+	channels := make(map[string]Channel, len(ids))
+	programmes := make(map[string][]Programme, len(ids))
+	current := make(map[string]time.Time, len(ids))
+	read := func(ids []string) error {
+		cs, ps, err := s.OnNowForIDs(ctx, u, now, until, ids)
+		if err != nil {
+			return homeReadError(ctx, err)
+		}
+		for _, c := range cs {
+			channels[c.ID] = c
+		}
+		for _, p := range ps {
+			if p.Item.Slate != "" {
+				continue
+			}
+			programmes[p.ChannelID] = append(programmes[p.ChannelID], p)
+			if !p.Start.After(now) && p.End.After(now) {
+				current[p.ChannelID] = p.Start
+			}
+		}
+		return nil
+	}
+	if err := read(ids); err != nil {
 		return nil, err
 	}
-	channels := make(map[string]Channel, len(cs))
-	programmes := make(map[string][]Programme, len(cs))
-	current := make(map[string]time.Time, len(cs))
-	for _, c := range cs {
-		channels[c.ID] = c
-	}
-	for _, p := range ps {
-		if p.Item.Slate != "" {
-			continue
-		}
-		programmes[p.ChannelID] = append(programmes[p.ChannelID], p)
-		if !p.Start.After(now) && p.End.After(now) {
-			current[p.ChannelID] = p.Start
-		}
-	}
 	over := false
+	// A channel without a start was chosen for itself: it has its card without a guide, too.
 	appendChannel := func(kind, id string, start time.Time) {
 		nowStart, ok := current[id]
-		if _, allowed := channels[id]; !allowed || !ok || !start.IsZero() && !nowStart.Equal(start) {
+		if _, allowed := channels[id]; !allowed || !start.IsZero() && (!ok || !nowStart.Equal(start)) {
 			over = over || allowed && !start.IsZero()
 			return
 		}
@@ -116,15 +122,64 @@ func (s *Service) HomeLiveRows(ctx context.Context, u *core.User, now, until tim
 	if over && s.selectionPending(ctx, u, snapshot.liveRowsRevision) {
 		core.ReportHomeWorkPending(ctx)
 	}
-	if wanted(core.LiveHomeForYou) && !snapshot.liveHistory && len(out[core.LiveHomeTrending].Channels) > 0 {
-		row := out[core.LiveHomeTrending]
-		row.TrendingFallback = true
-		out[core.LiveHomeForYou] = row
+	if wanted(core.LiveHomeForYou) {
+		row := out[core.LiveHomeForYou]
+		trending := !snapshot.liveHistory && len(out[core.LiveHomeTrending].Channels) > 0
+		if trending {
+			row = out[core.LiveHomeTrending]
+			row.Channels, row.Programmes = slices.Clone(row.Channels), slices.Clone(row.Programmes)
+		}
+		// Behind what fits the viewer stands what is on now, until the row is full: on many
+		// servers they have watched one channel, or somebody else has.
+		var more []string
+		if len(row.Channels) < limit {
+			more = slices.DeleteFunc(slices.Clone(snapshot.homeIDs), func(id string) bool {
+				return slices.ContainsFunc(row.Channels, func(c Channel) bool { return c.ID == id })
+			})
+		}
+		if unread := slices.DeleteFunc(slices.Clone(more), func(id string) bool { return seen[id] }); len(unread) > 0 {
+			if err := read(unread); err != nil {
+				return nil, err
+			}
+		}
+		// Those without a programme come later, and last those that have a card among the
+		// viewer's favourites.
+		rank := func(id string) (n int) {
+			if _, on := current[id]; !on {
+				n++
+			}
+			if slices.Contains(starred, id) {
+				n += 2
+			}
+			return n
+		}
+		slices.SortStableFunc(more, func(a, b string) int { return rank(a) - rank(b) })
+		for _, id := range more {
+			c, allowed := channels[id]
+			if !allowed || len(row.Channels) >= limit {
+				continue
+			}
+			trending = false // no longer only that
+			row.Channels = append(row.Channels, c)
+			row.Programmes = append(row.Programmes, programmes[id]...)
+		}
+		if row.TrendingFallback = trending; len(row.Channels) > 0 {
+			out[core.LiveHomeForYou] = row
+		}
 	}
 	if !wanted(core.LiveHomeTrending) {
 		delete(out, core.LiveHomeTrending)
 	}
 	return out, nil
+}
+
+// homeReadError tells a database that was only busy, or gone for a moment, from a source
+// that can't be read: its rows are late, and a page may wait for them.
+func homeReadError(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() == nil && (store.IsTemporary(err) || store.IsDatabaseWriteContention(err)) {
+		return fmt.Errorf("%w: %w", core.ErrPreparing, err)
+	}
+	return err
 }
 
 type HomeLiveRow struct {
@@ -138,7 +193,7 @@ func (s *Service) favoriteHomeIDs(ctx context.Context, u *core.User) ([]string, 
 		return nil, nil
 	}
 	return reqmemo.Do(ctx, "livetv-home-favourites:"+strconv.FormatInt(u.ID, 10), func() ([]string, error) {
-		return favorites.ChannelIDs(ctx, s.o.DB, u.ID, homeChannelLimit*2)
+		return s.channelFavorites(ctx, u)
 	})
 }
 
@@ -169,6 +224,12 @@ func (s *Service) rankLiveHome(ctx context.Context, u *core.User, channels []Cha
 	programmes, err := s.readProgrammesAt(guideCtx, channels, now, ready)
 	if err != nil {
 		return nil, false, err
+	}
+	for i, c := range channels {
+		// One they watch has no guide: it is theirs all the same, behind those that have.
+		if _, ok := programmes[i]; !ok && c.Kind != "virtual" && personal[c.ID] > 0 {
+			rows[core.LiveHomeForYou] = append(rows[core.LiveHomeForYou], homeAiring{channel: c.ID, score: math.SmallestNonzeroFloat64})
+		}
 	}
 	for i, p := range programmes {
 		if p.Start.After(now) || !p.End.After(now) || p.Item.Slate != "" {

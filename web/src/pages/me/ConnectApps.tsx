@@ -19,6 +19,7 @@ import {
   protocolMark,
 } from "../../components/integration-brands";
 import { StremioMark } from "../sources/marks";
+import { VelaRow, useVela } from "./VelaRow";
 import { t } from "../../i18n";
 
 type Connection = {
@@ -40,6 +41,10 @@ const names: Record<string, string> = {
   xtream: "Xtream",
 };
 
+/** Few people need these: on the viewer page they share one line under the rest. */
+const isRare = (id: string, protocolHint?: string) =>
+  ["webdav", "m3u", "xtream"].includes(id) || protocolHint === "subsonic";
+
 function isSafeLogo(logo?: string): logo is string {
   return typeof logo === "string" && /^(https?:|data:image\/|\/)/.test(logo);
 }
@@ -59,6 +64,8 @@ function ConnectAppsSession({
   manageLogins?: boolean;
 }) {
   const { apps, adapters, error: loadError, refreshApps } = useConnectApps(base, token);
+  // The owner's list for one viewer (manageLogins) stays as it is.
+  const vela = useVela(manageLogins ? "" : token);
   const [selectedApp, setSelectedApp] = useState<string>();
   const [connection, setConnection] = useState<Connection>();
 
@@ -67,10 +74,9 @@ function ConnectAppsSession({
   function appName(id: string): string {
     if (id === "xtream") return t("IPTV apps (Xtream)");
     if (names[id]) return names[id];
-    const adapterName = adapters[id]?.name?.trim();
-    if (adapterName) return adapterName;
-    if (id.startsWith("plugin:")) return id.split(":").at(-1) || id;
-    return id;
+    const adapterName =
+      adapters[id]?.name?.trim() || (id.startsWith("plugin:") ? id.split(":").at(-1) : id);
+    return adapterName === "subsonic" ? "Subsonic" : adapterName || id;
   }
   function openApp(id: string) {
     setSelectedApp(id);
@@ -126,14 +132,42 @@ function ConnectAppsSession({
       Boolean(names[id] || adapters[id] || id.startsWith("plugin:")) &&
       !(manageLogins && (id === "xtream" || adapters[id]?.auth === "query_credentials")),
   );
-  if (!visibleApps.length && !loadError) return null;
+  if (!visibleApps.length && !vela && !loadError) return null;
+  const rareApps = manageLogins
+    ? []
+    : visibleApps.filter(
+        (id) => isRare(id, adapters[id]?.protocolHint) && !adapters[id]?.pending?.length,
+      );
+  const listedApps = visibleApps.filter((id) => !rareApps.includes(id));
   const activePending = selectedApp ? (adapters[selectedApp]?.pending ?? []) : [];
+  const mark = (id: string) =>
+    id === "plex" ? (
+      <PlexMark />
+    ) : id === "jellyfin" ? (
+      <JellyfinMark />
+    ) : id === "emby" ? (
+      <EmbyMark />
+    ) : id === "silo" ? (
+      <SiloMark />
+    ) : id === "stremio" ? (
+      <StremioMark />
+    ) : isSafeLogo(adapters[id]?.logo) ? (
+      <ConsoleImage
+        src={adapters[id]?.logo}
+        alt=""
+        aria-hidden
+        className="block size-7 rounded-md object-contain"
+      />
+    ) : (
+      (protocolMark(adapters[id]?.protocolHint) ?? householdIcon(id))
+    );
   return (
     <>
       <SettingsSection title={t("Connect apps")}>
-        {visibleApps.length > 0 ? (
+        {visibleApps.length > 0 || vela ? (
           <ul className="divide-y divide-border">
-            {visibleApps.map((id) => {
+            {vela ? <VelaRow address={vela} token={token} /> : null}
+            {listedApps.map((id) => {
               const pendingCount = adapters[id]?.pending?.length ?? 0;
               return (
                 <li key={id}>
@@ -145,26 +179,7 @@ function ConnectAppsSession({
                   >
                     <span className="flex min-w-0 items-center gap-3">
                       <span aria-hidden="true" className="shrink-0">
-                        {id === "plex" ? (
-                          <PlexMark />
-                        ) : id === "jellyfin" ? (
-                          <JellyfinMark />
-                        ) : id === "emby" ? (
-                          <EmbyMark />
-                        ) : id === "silo" ? (
-                          <SiloMark />
-                        ) : id === "stremio" ? (
-                          <StremioMark />
-                        ) : isSafeLogo(adapters[id]?.logo) ? (
-                          <ConsoleImage
-                            src={adapters[id]?.logo}
-                            alt=""
-                            aria-hidden
-                            className="block size-7 rounded-md object-contain"
-                          />
-                        ) : (
-                          (protocolMark(adapters[id]?.protocolHint) ?? householdIcon(id))
-                        )}
+                        {mark(id)}
                       </span>
                       <span className="min-w-0 truncate text-sm font-medium text-fg">
                         {appName(id)}
@@ -184,6 +199,25 @@ function ConnectAppsSession({
                 </li>
               );
             })}
+            {rareApps.length > 0 ? (
+              <li className="flex flex-wrap gap-2 px-5 py-3">
+                {rareApps.map((id) => (
+                  <Button
+                    key={id}
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    aria-label={appName(id)}
+                    onClick={() => openApp(id)}
+                  >
+                    <span aria-hidden className="shrink-0 [&>*]:size-4 [&>*]:rounded-sm">
+                      {mark(id)}
+                    </span>
+                    {id === "xtream" ? t("IPTV") : appName(id)}
+                  </Button>
+                ))}
+              </li>
+            ) : null}
           </ul>
         ) : null}
         {loadError ? (

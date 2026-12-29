@@ -8,8 +8,22 @@
 // arrive in later changes.
 package keep
 
-import "github.com/braedonsaunders/ether/internal/store"
+import (
+	"context"
+	"database/sql"
+	"strings"
 
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+// SchemaStep is the version of Keep's schema that this server needs, and that every
+// server of a household has to know before one of them does what an older one would
+// not understand. It is there before the server listens.
+const SchemaStep = 9
+
+// Versions 1 to 8 are those of 0.4.2 beta 10 and 11, where Keep had tables and nobody
+// could switch it on. Version 9 makes all tables complete in one step (makeTables).
+//
 // Settings belong to the keep. Each monitored title has a permanent
 // binding row, even while it has no hold. Jobs reference that row and
 // capture both revisions. Holds can also exist before a keep is accepted.
@@ -213,4 +227,45 @@ CREATE INDEX keep_routes_by_item ON keep_routes(item_id,hold_id) WHERE item_id<>
 	store.Register("keep", 8, `
 CREATE INDEX keep_jobs_adopting ON keep_jobs(adopting_hash) WHERE status='running' AND adopting_hash<>'';
 `)
+	// The script is what makeTables runs on tables without a row.
+	store.Register("keep", SchemaStep, dropFirstTables+firstTables+allTables())
+	store.RegisterSQLiteApply("keep", SchemaStep, func(ctx context.Context, tx *sql.Tx) error { return makeTables(ctx, tx, store.SQLite) })
+	store.RegisterPostgresApply("keep", SchemaStep, func(ctx context.Context, tx *sql.Tx) error { return makeTables(ctx, tx, store.Postgres) })
+	store.RegisterSQLiteSchemaChanges("keep", SchemaStep, dropFirstTables+dropFirstIndexes)
+}
+
+// allTables is what follows the first tables: their later indexes, and all other tables.
+func allTables() string {
+	return firstIndexes + strings.Join([]string{
+		accountTables, candidateTables, grabTables, seasonSearchTables, seasonTurnTables, historyTables, listIndexTables, listTables,
+		requestTables, importTables, showPassTables, stallTables, lossTables, roomTables, alertTables, upgradeTables,
+	}, "") + laterIndexes
+}
+
+// makeTables makes the first tables anew as they are now, and all the others. A column
+// that is added costs SQLite a read of its whole schema, some 80 ms each before the
+// server listens, and there would be forty. If any of the tables has a row they get the
+// columns that way all the same, and nothing is lost.
+func makeTables(ctx context.Context, tx *sql.Tx, d store.Dialect) error {
+	if d == store.Postgres {
+		if _, err := tx.ExecContext(ctx, lockFirstTables); err != nil {
+			return err
+		}
+	}
+	var used bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_titles) OR EXISTS(SELECT 1 FROM keep_reasons) OR EXISTS(SELECT 1 FROM keep_holds)
+ OR EXISTS(SELECT 1 FROM keep_bindings) OR EXISTS(SELECT 1 FROM keep_routes) OR EXISTS(SELECT 1 FROM keep_account_reads)
+ OR EXISTS(SELECT 1 FROM keep_jobs) OR EXISTS(SELECT 1 FROM keep_dispatches)`).Scan(&used); err != nil {
+		return err
+	}
+	script := dropFirstTables + firstTables
+	if used {
+		script = growFirstTables + dropFirstIndexes
+	}
+	script += allTables()
+	if d == store.Postgres {
+		script = store.TranslateDDL(script)
+	}
+	_, err := tx.ExecContext(ctx, script)
+	return err
 }

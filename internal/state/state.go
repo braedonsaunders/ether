@@ -254,6 +254,7 @@ type State struct {
 	db                *sql.DB
 	log               *slog.Logger
 	now               func() time.Time
+	lastSave          atomic.Int64 // when somebody last saved something (Saves)
 
 	// wmu serialises this process's read-modify-write updates of watch rows
 	// so they do not retry against each other. Correctness across processes
@@ -276,6 +277,9 @@ type State struct {
 	// Options.Availability is nil).
 	progress            *store.Outbox[progressKey, progressWrite]
 	pending             *pendingWrites
+	patience            time.Duration // watchWriterPatience, shorter in tests
+	lists               sync.Map      // by name, how each is stored (KeepList)
+	changeDismissed     atomic.Pointer[func(context.Context, *sql.Tx, int64, core.RatingKey, time.Time) error]
 	requireViewer       bool
 	resolveTitleAlias   func(context.Context, *sql.Tx, core.RatingKey) (core.RatingKey, error)
 	resolveTitleAliases func(context.Context, *sql.Tx, []core.RatingKey) (map[core.RatingKey]core.RatingKey, error)
@@ -338,7 +342,7 @@ func New(db *sql.DB, opts Options) *State {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	s := &State{db: db, log: opts.Logger, now: opts.Now, subs: map[int]*subscription{}, draining: map[*subscription]struct{}{}, wmu: make(chan struct{}, 1), skipResume: opts.SkipResume, ancestry: opts.Ancestry, requireViewer: opts.RequireViewer, resolveTitleAlias: opts.ResolveTitleAlias, resolveTitleAliases: opts.ResolveTitleAliases}
+	s := &State{patience: watchWriterPatience, db: db, log: opts.Logger, now: opts.Now, subs: map[int]*subscription{}, draining: map[*subscription]struct{}{}, wmu: make(chan struct{}, 1), skipResume: opts.SkipResume, ancestry: opts.Ancestry, requireViewer: opts.RequireViewer, resolveTitleAlias: opts.ResolveTitleAlias, resolveTitleAliases: opts.ResolveTitleAliases}
 	s.hiddenCache = lru.New(lru.Options[int64, hiddenRecordings]{
 		MaxEntries: 256,
 		MaxCost:    262144,
@@ -376,7 +380,9 @@ func (s *State) ClosePendingWatchWrites(ctx context.Context) error {
 	if s.pending == nil {
 		return nil
 	}
-	return s.pending.close(ctx)
+	err := s.pending.close(ctx)
+	s.pending.closeNotebook(ctx)
+	return err
 }
 
 // Close writes progress still held from a database outage (bounded by
@@ -482,6 +488,9 @@ func (s *State) shouldSkipResume(ctx context.Context, key core.RatingKey) bool {
 type progressKey struct {
 	user int64
 	key  core.RatingKey
+	// own is empty for what is watched of a title. Its rating and its return to
+	// Continue Watching wait beside that, and each only replaces itself.
+	own watchActionKind
 }
 
 const (
@@ -913,7 +922,10 @@ func (s *State) GetMany(ctx context.Context, userID int64, keys []core.RatingKey
 	if s != nil && s.pending != nil {
 		pending = s.pending.snapshot(userID, keys)
 	}
-	return s.getMany(ctx, userID, keys, pending)
+	rated := s.pendingRatings(userID, keys)
+	out, err := s.getMany(ctx, userID, keys, pending)
+	overlayRatings(out, rated, s.now())
+	return out, err
 }
 
 func (s *State) getMany(ctx context.Context, userID int64, keys []core.RatingKey, pending map[core.RatingKey]pendingWrite) (map[core.RatingKey]core.WatchStatus, error) {
@@ -1019,6 +1031,8 @@ func (s *State) PageUserData(ctx context.Context, userID int64, keys []core.Rati
 	if s != nil && s.pending != nil {
 		pending = s.pending.snapshot(userID, keys)
 	}
+	marks := s.waitingMarks(userID)
+	rated := s.pendingRatings(userID, keys)
 	out := make(map[core.RatingKey]core.WatchStatus, len(keys))
 	saved := make(map[core.RatingKey]row, len(pending))
 	for _, key := range keys {
@@ -1119,6 +1133,8 @@ func (s *State) PageUserData(ctx context.Context, userID int64, keys []core.Rati
 		cur.ws = out[k]
 		out[k] = overlayWatchActions(cur, w, s.ResumeAfter())
 	}
+	overlayRatings(out, rated, s.now())
+	marks(out)
 	return out, nil
 }
 
@@ -1227,12 +1243,11 @@ func (s *State) lockWrites(ctx context.Context) error {
 func (s *State) unlockWrites() { <-s.wmu }
 
 func (s *State) updateTx(ctx context.Context, userID int64, keys []core.RatingKey, now time.Time, fn func(cur *row, now time.Time) (bool, bool, []Event)) ([]Event, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, commit, rollback, err := s.beginWatchTx(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-	watchWriteBegan(ctx)
+	defer rollback()
 	if s.requireViewer {
 		query := `SELECT id FROM auth_users WHERE id=?`
 		if store.DialectOf(s.db) == store.Postgres {
@@ -1305,7 +1320,44 @@ func (s *State) updateTx(ctx context.Context, userID int64, keys []core.RatingKe
 	if err := s.journalEvents(ctx, tx, events, false); err != nil {
 		return nil, err
 	}
-	return events, tx.Commit()
+	return events, commit()
+}
+
+// watchGroup is the transaction in which the queue's worker writes several entries
+// that waited together.
+type watchGroup struct{ tx *sql.Tx }
+
+type watchGroupKey struct{}
+
+// beginWatchTx begins a transaction for one change, or a part of the group's that
+// can be undone by itself.
+func (s *State) beginWatchTx(ctx context.Context) (tx *sql.Tx, commit func() error, rollback func(), err error) {
+	group, _ := ctx.Value(watchGroupKey{}).(*watchGroup)
+	if group == nil {
+		if tx, err = s.db.BeginTx(ctx, nil); err != nil {
+			return nil, nil, nil, err
+		}
+		watchWriteBegan(ctx)
+		return tx, tx.Commit, func() { _ = tx.Rollback() }, nil
+	}
+	if _, err := group.tx.ExecContext(ctx, `SAVEPOINT watch_entry`); err != nil {
+		return nil, nil, nil, err
+	}
+	ended := false
+	release := func(ctx context.Context) error {
+		ended = true
+		_, err := group.tx.ExecContext(ctx, `RELEASE watch_entry`)
+		return err
+	}
+	return group.tx, func() error { return release(ctx) }, func() {
+		if ended {
+			return
+		}
+		undo := context.WithoutCancel(ctx)
+		if _, err := group.tx.ExecContext(undo, `ROLLBACK TO watch_entry`); err == nil {
+			_ = release(undo)
+		}
+	}, nil
 }
 
 func loadTx(ctx context.Context, tx *sql.Tx, userID int64, key core.RatingKey) (row, error) {
@@ -1378,14 +1430,18 @@ func (s *State) submitProgress(ctx context.Context, userID int64, key core.Ratin
 	w.timelineState = frontend.TimelineStatus(ctx)
 	if s.pending != nil {
 		w.attribution = store.CaptureQueryAttribution(ctx)
-		return s.pending.put(progressKey{userID, key}, pendingWrite{kind: watchProgress, progress: w})
+		accepted, err := s.pending.put(progressKey{user: userID, key: key}, pendingWrite{kind: watchProgress, progress: w})
+		if accepted {
+			s.pending.writeDown(ctx, false)
+		}
+		return accepted, err
 	}
 	if s.progress == nil {
 		err := s.progressAt(ctx, userID, key, w)
 		return err == nil, err
 	}
 	w.at = s.now()
-	_, err := s.progress.Write(ctx, progressKey{userID, key}, w)
+	_, err := s.progress.Write(ctx, progressKey{user: userID, key: key}, w)
 	return err == nil, err
 }
 
@@ -1404,13 +1460,20 @@ func (s *State) progressAt(ctx context.Context, userID int64, key core.RatingKey
 }
 
 func (s *State) progressChange(ctx context.Context, userID int64, key core.RatingKey, w progressWrite) rowChange {
-	if w.explicit() {
+	switch {
+	case w.explicit():
 		return s.explicitProgressChange(ctx, userID, key, w)
+	case w.patch != nil:
+		return patchChange(userID, key, w)
+	case w.reading != nil:
+		return readingChange(userID, w)
 	}
 	return func(cur *row, now time.Time) (bool, bool, []Event) {
 		if w.offline != nil {
-			*w.offlineResult = frontend.TimelinePersistenceResult{
-				PlaybackState: "ignore", ViewOffset: cur.ws.ViewOffset, ViewCount: cur.ws.ViewCount,
+			if w.offlineResult != nil {
+				*w.offlineResult = frontend.TimelinePersistenceResult{
+					PlaybackState: "ignore", ViewOffset: cur.ws.ViewOffset, ViewCount: cur.ws.ViewCount,
+				}
 			}
 			if staleOfflineProgress(cur, now) {
 				cur.skipSave = true
@@ -1440,7 +1503,7 @@ func (s *State) progressChange(ctx context.Context, userID int64, key core.Ratin
 				ResumeSet: !w.skipResume && cur.ws.ViewOffset != before, Resume: cur.ws.ViewOffset}}
 		}
 
-		if w.offline != nil {
+		if w.offlineResult != nil {
 			mode := "progress"
 			if completed {
 				mode = "complete"
@@ -1470,8 +1533,8 @@ func (s *State) progressChange(ctx context.Context, userID int64, key core.Ratin
 
 // Scrobble marks an item watched: view count increments, offset clears.
 func (s *State) Scrobble(ctx context.Context, userID int64, key core.RatingKey) error {
-	if s.pending != nil {
-		return s.queueWatchMark(ctx, userID, key, true, false)
+	if s.pending != nil && !s.pending.diskRefuses() {
+		return s.queueWatchMark(ctx, userID, key, true)
 	}
 	return s.ScrobbleMany(ctx, userID, []core.RatingKey{key})
 }
@@ -1479,9 +1542,15 @@ func (s *State) Scrobble(ctx context.Context, userID int64, key core.RatingKey) 
 // ScrobbleMany marks several items watched in one transaction — the Plex
 // front end expands a show or season scrobble into its episode keys and
 // calls this. Each key gets a history entry and an EventScrobble.
+//
+// While the writer is held (standalone SQLite) they wait in the queue like one mark,
+// all of them: with more than it has room for, the call waits for the writer.
 func (s *State) ScrobbleMany(ctx context.Context, userID int64, keys []core.RatingKey) error {
-	return s.scrobbleManyAt(ctx, userID, keys, time.Time{})
+	return s.writeOrQueueMarks(ctx, userID, keys, nil, true, false, func(ctx context.Context) error {
+		return s.scrobbleManyAt(ctx, userID, keys, time.Time{})
+	})
 }
+
 func (s *State) scrobbleManyAt(ctx context.Context, userID int64, keys []core.RatingKey, at time.Time) error {
 	ctx = context.WithValue(ctx, historyScrobbleKey{}, true)
 	return s.updateWatchAt(ctx, userID, keys, at, s.markChange(ctx, userID, progressWrite{kind: watchScrobble, at: at}))
@@ -1490,8 +1559,8 @@ func (s *State) scrobbleManyAt(ctx context.Context, userID int64, keys []core.Ra
 // Unscrobble marks an item unwatched: view count and offset clear. The
 // user's rating and history log are kept (history is a log, not status).
 func (s *State) Unscrobble(ctx context.Context, userID int64, key core.RatingKey) error {
-	if s.pending != nil {
-		return s.queueWatchMark(ctx, userID, key, false, false)
+	if s.pending != nil && !s.pending.diskRefuses() {
+		return s.queueWatchMark(ctx, userID, key, false)
 	}
 	return s.UnscrobbleMany(ctx, userID, []core.RatingKey{key})
 }
@@ -1499,7 +1568,9 @@ func (s *State) Unscrobble(ctx context.Context, userID int64, key core.RatingKey
 // UnscrobbleMany marks several items unwatched in one transaction (show or
 // season "mark unwatched").
 func (s *State) UnscrobbleMany(ctx context.Context, userID int64, keys []core.RatingKey) error {
-	return s.unscrobbleManyAt(ctx, userID, keys, time.Time{})
+	return s.writeOrQueueMarks(ctx, userID, keys, nil, false, false, func(ctx context.Context) error {
+		return s.unscrobbleManyAt(ctx, userID, keys, time.Time{})
+	})
 }
 func (s *State) unscrobbleManyAt(ctx context.Context, userID int64, keys []core.RatingKey, at time.Time) error {
 	return s.updateWatchAt(ctx, userID, keys, at, s.markChange(ctx, userID, progressWrite{kind: watchUnscrobble, at: at}))
@@ -1513,21 +1584,45 @@ func watchMarkEvent(userID int64, key core.RatingKey, now time.Time, played bool
 	return ev
 }
 
-func (s *State) queueWatchMark(ctx context.Context, userID int64, key core.RatingKey, played, plexTree bool) error {
+func (s *State) queueWatchMark(ctx context.Context, userID int64, key core.RatingKey, played bool) error {
+	err := s.queueMarks(ctx, userID, []core.RatingKey{key}, nil, played, false)
+	if err == nil {
+		s.pending.writeDown(ctx, false)
+	}
+	return err
+}
+
+// queueMarks queues a mark for every key, or for none. Those in touched only get the
+// time of the last view.
+func (s *State) queueMarks(ctx context.Context, userID int64, keys []core.RatingKey, touched map[core.RatingKey]bool, played, plexTree bool) error {
 	kind := watchUnscrobble
 	if played {
 		kind = watchScrobble
 	}
-	write := progressWrite{at: s.now().UTC(), origin: originFrom(ctx), publishLocalMark: true, plexTree: plexTree,
-		attribution: store.CaptureQueryAttribution(ctx)}
-	accepted, err := s.pending.put(progressKey{userID, key}, pendingWrite{kind: kind, progress: write})
-	if err == nil && accepted {
-		ev := watchMarkEvent(userID, key, write.at, played)
-		ev.Origin = write.origin
-		ev.queryStats = write.attribution.WithContext(context.Background())
+	slots := make([]progressKey, len(keys))
+	writes := make([]pendingWrite, len(keys))
+	for i, key := range keys {
+		slots[i] = progressKey{user: userID, key: key}
+		writes[i] = pendingWrite{kind: kind, progress: progressWrite{at: s.now().UTC(), origin: originFrom(ctx),
+			attribution: store.CaptureQueryAttribution(ctx), publishLocalMark: true, plexTree: plexTree}}
+		if touched[key] {
+			writes[i].kind, writes[i].progress.publishLocalMark, writes[i].progress.plexTree = watchTouch, false, false
+		}
+	}
+	accepted, err := s.pending.putAll(slots, writes)
+	if err != nil {
+		return err
+	}
+	for i, w := range writes {
+		if !accepted[i] || w.kind == watchTouch {
+			continue
+		}
+		ev := watchMarkEvent(userID, keys[i], w.progress.at, played)
+		ev.Origin = w.progress.origin
+		ev.queryStats = w.progress.attribution.WithContext(context.Background())
 		s.dispatchWatchEvents(ctx, []Event{ev}, true)
 	}
-	return err
+	return nil
 }
 
 func (s *State) markChange(ctx context.Context, userID int64, w progressWrite) rowChange {
@@ -1552,12 +1647,7 @@ func (s *State) Rate(ctx context.Context, userID int64, key core.RatingKey, rati
 	if rating < 0 || rating > 10 || rating != rating {
 		return fmt.Errorf("rating %v out of range 0-10", rating)
 	}
-	return s.update(ctx, userID, []core.RatingKey{key}, func(cur *row, now time.Time) (bool, bool, []Event) {
-		cur.ws.UserRating = rating
-		cur.ws.UpdatedAt = now
-		cur.ratingAt = now
-		return false, false, []Event{{Kind: EventRated, UserID: userID, Key: cur.ws.Key, Rating: rating, At: now}}
-	})
+	return s.writeOwn(ctx, progressKey{userID, key, watchRating}, pendingWrite{rating: rating})
 }
 
 // WatchSample counts, over at most limit of a viewer's watch-state rows, how
@@ -1601,6 +1691,28 @@ func (s *State) PendingKeys(userID int64) []core.RatingKey {
 		return nil
 	}
 	return s.pending.userKeys(userID)
+}
+
+// PendingPlays are those of the PendingKeys that were played, not only marked.
+func (s *State) PendingPlays(userID int64) []core.RatingKey {
+	if s == nil || s.pending == nil {
+		return nil
+	}
+	s.pending.mu.Lock()
+	defer s.pending.mu.Unlock()
+	var keys []core.RatingKey
+	for k, w := range s.pending.entries {
+		if k.user != userID || k.own != "" {
+			continue
+		}
+		for action := &w.progress; action != nil; action = action.before {
+			if action.played() {
+				keys = append(keys, k.key)
+				break
+			}
+		}
+	}
+	return keys
 }
 
 // resumableStatus reports whether a merged watch status may appear in

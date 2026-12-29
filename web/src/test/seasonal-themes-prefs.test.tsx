@@ -1,9 +1,14 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SEASON_CHANGED } from "../components/SeasonLayer";
-import { SeasonalThemes } from "../pages/me/SeasonalThemes";
+import { SeasonalThemes, useSeasonalThemes } from "../pages/me/SeasonalThemes";
 
 const WAIT = { timeout: 4000 };
+
+function Themes() {
+  const themes = useSeasonalThemes("viewer-token");
+  return themes ? <SeasonalThemes themes={themes} /> : null;
+}
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -33,7 +38,7 @@ describe("SeasonalThemes", () => {
     const fetchMock = stub({ allOff: false, off: [] });
     const changed = vi.fn();
     window.addEventListener(SEASON_CHANGED, changed);
-    render(<SeasonalThemes token="viewer-token" />);
+    render(<Themes />);
     const christmas = await screen.findByRole("checkbox", { name: /Christmas/ }, WAIT);
     expect(christmas).toBeChecked();
     fireEvent.click(christmas);
@@ -50,7 +55,7 @@ describe("SeasonalThemes", () => {
 
   it("turns every theme off and hides the list", async () => {
     stub({ allOff: false, off: [] });
-    render(<SeasonalThemes token="viewer-token" />);
+    render(<Themes />);
     fireEvent.click(await screen.findByRole("switch", { name: "Show seasonal themes" }, WAIT));
     await waitFor(
       () => expect(screen.queryByRole("checkbox", { name: /Halloween/ })).toBeNull(),
@@ -66,7 +71,7 @@ describe("SeasonalThemes", () => {
           new Response(JSON.stringify({ allOff: false, off: [], choices: [] }), { status: 200 }),
       ),
     );
-    const { container } = render(<SeasonalThemes token="viewer-token" />);
+    const { container } = render(<Themes />);
     await new Promise((r) => setTimeout(r, 50));
     expect(container.textContent).toBe("");
   });
@@ -92,7 +97,7 @@ describe("SeasonalThemes", () => {
           ),
       ),
     );
-    render(<SeasonalThemes token="viewer-token" />);
+    render(<Themes />);
     const box = await screen.findByRole("checkbox", { name: /Mascot/ }, WAIT);
     expect(box).toBeChecked();
     expect(box).toBeDisabled();

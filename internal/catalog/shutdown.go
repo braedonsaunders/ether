@@ -35,6 +35,9 @@ func (c *Catalog) shutdownContext(ctx context.Context) (context.Context, context
 
 	values := context.WithValue(context.WithoutCancel(ctx), providerBudgetKey{}, nil)
 	bg, cancel := context.WithCancel(values)
+	if lifecycle.Err() != nil {
+		cancel() // AfterFunc would do it on its own goroutine, a moment later
+	}
 	stop := context.AfterFunc(lifecycle, cancel)
 	return bg, func() {
 		stop()
@@ -78,4 +81,5 @@ func (c *Catalog) Close() {
 	if idle := c.BackgroundIdle(); idle != nil {
 		<-idle
 	}
+	c.closeSearchFile()
 }

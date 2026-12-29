@@ -113,6 +113,15 @@ func (i *instance) viewer(r *http.Request) (*frontend.Viewer, string, error) {
 	}
 	return v, token, err
 }
+
+// refused answers a request without a viewer. The app signs its user out on a
+// 401, so a sign-in that could not be looked up is answered with a 503.
+func refused(w http.ResponseWriter, err error) {
+	if !frontend.SignInUnanswered(w, err) {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	}
+}
+
 func (i *instance) observeAuthenticatedDevice(r *http.Request) {
 	if !frontend.QuietIdentity(r.Context()) && i.host.ClientSeen != nil {
 		i.host.ClientSeen(device(r).ID)
@@ -235,11 +244,11 @@ func (i *instance) refresh(w http.ResponseWriter, r *http.Request) {
 func (i *instance) logout(w http.ResponseWriter, r *http.Request) {
 	v, token, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
-	if i.host.Identity.Revoke(r.Context(), token) != nil {
-		http.Error(w, "Unauthorized", 401)
+	if err := i.host.Identity.Revoke(r.Context(), token); err != nil {
+		refused(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -295,7 +304,7 @@ func (i *instance) devicePoll(w http.ResponseWriter, r *http.Request) {
 	ctx := i.identityContext(r)
 	details, err := i.host.Identity.QuickConnectDetails(ctx, b.Code)
 	if err != nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if !details.Approved {
@@ -304,7 +313,7 @@ func (i *instance) devicePoll(w http.ResponseWriter, r *http.Request) {
 	}
 	access, err := i.host.Identity.QuickConnectPoll(ctx, b.Code)
 	if err != nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	v, ttl, err := i.resolveDevice(ctx, access, details.Device)

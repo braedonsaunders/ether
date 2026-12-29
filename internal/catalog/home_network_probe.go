@@ -68,7 +68,7 @@ func (p networkReadPlan) keywordCandidates(alias, name string, seek libraryfilte
 	raw, rawArgs := p.keywordFacetIntersection(seek, "raw_buckets", true, unicode)
 	var saved string
 	var savedArgs []any
-	if seek.Genre || seek.Year || seek.FactField != "" {
+	if seek.Genre || seek.Year || seek.FactField != "" || seek.Rank != "" {
 		saved, savedArgs = p.keywordFacetIntersection(seek, "saved_buckets", false, false)
 	} else {
 		index := ""
@@ -141,6 +141,16 @@ func (p networkReadPlan) keywordFacetIntersection(seek libraryfilter.NetworkFace
 			pointArgs: seek.ScoreArgs,
 		})
 	}
+	if seek.Rank != "" {
+		sides = append(sides, networkIntersectionSide{
+			name: "rank", from: members + p.indexedBy("network_index_rank"),
+			match: memberMatch + " AND (" + seek.Rank + ")",
+			args:  append(slices.Clone(releaseArgs), seek.RankArgs...),
+			point: "EXISTS (SELECT 1 FROM network_index_members s WHERE s.key=m.key AND " +
+				strings.ReplaceAll(networkBucketMatch+" AND ("+seek.Rank+")", "m.", "s.") + " LIMIT 1 OFFSET 0)",
+			pointArgs: seek.RankArgs,
+		})
+	}
 	if seek.Genre || seek.Year {
 		const facets = "network_index_facets f"
 		facetMatch := "f.scope=b.scope AND f.studio=b.studio AND f.rating_rank=b.rating_rank AND (" + seek.Where + ")"
@@ -160,7 +170,7 @@ func (p networkReadPlan) keywordFacetIntersection(seek libraryfilter.NetworkFace
 		})
 	}
 	if raw {
-		if !seek.Genre && !seek.Year && seek.Score == "" {
+		if !seek.Genre && !seek.Year && seek.Score == "" && seek.Rank == "" {
 			// The network side is also needed when the only other selector
 			// is a fact that has not been saved.
 			sides = append(sides, networkIntersectionSide{
@@ -267,6 +277,10 @@ func (p networkReadPlan) keywordBucketLinks(buckets, table, index string, seek l
 func (p networkReadPlan) scoreCandidates(alias, name string, seek libraryfilter.NetworkFacetSeek) (string, []any) {
 	return p.valueCandidates(alias, name, "network_index_members", "network_index_score",
 		strings.ReplaceAll(seek.Score, "r.rating", "m.score"), seek.ScoreArgs)
+}
+
+func (p networkReadPlan) rankCandidates(alias, name string, seek libraryfilter.NetworkFacetSeek) (string, []any) {
+	return p.valueCandidates(alias, name, "network_index_members", "network_index_rank", seek.Rank, seek.RankArgs)
 }
 
 func (p networkReadPlan) factCandidates(alias, name string, seek libraryfilter.NetworkFacetSeek) (string, []any) {

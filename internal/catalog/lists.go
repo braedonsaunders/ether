@@ -64,11 +64,18 @@ func (c *Catalog) upsertSummaryBatch(ctx context.Context, titles []core.Title, b
 		})
 		if err == nil {
 			c.writeGen.Add(1)
+			c.noteSlowTitle(ctx, titles[start:end])
 			c.publishSourceAliases(ctx, aliases, titles[start:end])
 		}
 		return err
 	}
-	return c.writeSummaryChunks(ctx, len(titles), write)
+	return c.writeSummaryChunks(ctx, len(titles), func(ctx context.Context, start, end int) {
+		ahead := make([]savedTitle, 0, end-start)
+		for _, t := range titles[start:end] {
+			ahead = append(ahead, savedAs(t))
+		}
+		c.readTitlesAhead(ctx, ahead)
+	}, write)
 }
 
 func limitTitles(items []core.Title, limit int) []core.Title {
@@ -147,7 +154,9 @@ func (c *Catalog) reloadSummariesIndividually(ctx context.Context, titles []core
 func (c *Catalog) reloadSearchRows(ctx context.Context, titles []core.Title) []core.Title {
 	byKey := make(map[core.RatingKey]core.Title, len(titles))
 	const batch = 200
-	for chunk := range store.Chunks(titles, batch) {
+	notStored := c.notStored(ctx, titleKeys(titles))
+	stored := slices.DeleteFunc(slices.Clone(titles), func(t core.Title) bool { return notStored(t.Key) })
+	for chunk := range store.Chunks(stored, batch) {
 		part := chunk
 		args := make([]any, len(part))
 		for i := range part {
@@ -311,7 +320,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	tmdbLookupStarted := false
 	awaitedTMDB := false
 	externalID, personID := false, false
-	rankedRoots := false
+	rankedRoots, joinedSearch := false, false
 	finish := func(items []core.Title) ([]core.Title, error) {
 		defer core.MeasureSearch(ctx, "catalog_finish")()
 		doneVisibility := core.MeasureSearch(ctx, "catalog_policy")
@@ -365,7 +374,10 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			}
 		}
 		if !personID {
-			if !rankedRoots {
+			// As the stored search does: what the viewer has watched moves a
+			// title only in a search for several titles at once. In any other
+			// it put a watched sequel before the film the viewer had typed.
+			if joinedSearch {
 				applySearchAffinity(ctx, items)
 			}
 		} else if PersonSearchCandidatesRequested(ctx) {
@@ -446,6 +458,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			for i, t := range items {
 				if full, ok := byRemote[t.Key]; ok {
 					full.SearchScore = t.SearchScore
+					full.SearchOutside = t.SearchOutside
 					full.SearchExactName = t.SearchExactName
 					full.SearchOutside = t.SearchOutside
 					items[i] = full
@@ -562,7 +575,8 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		if err != nil {
 			return nil, err
 		}
-		picker = ready
+		// Whoever picks a title asks once, and has to hear of every one there is.
+		picker = ready && !c.searchFileInPart()
 	}
 	if picker {
 		waitSearchLoads(ctx, nil, c.startTailLoad())
@@ -614,7 +628,9 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			// same name cannot crowd out a different requested title.
 			pageLimit := limit
 			limit = len(out)
+			joinedSearch = true
 			joined, err := finish(out)
+			joinedSearch = false
 			limit = pageLimit
 			if err != nil {
 				return nil, err
@@ -957,6 +973,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		}
 		tailAnswered = tailAnswers(tail, scores)
 		if len(tail) > 0 {
+			liftKnownTitles(out)
 			out = mergeTailHits(out, tail, scores, limit)
 			for _, t := range out {
 				seen[t.Key] = true
@@ -1150,7 +1167,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			t.SearchScore = searchRemoteOnly + popularityPrior(t.Popularity, t.VoteCount)
 		}
 		if !inLibrary(t.Key) {
-			t.SearchScore = outsideScore(t.SearchScore)
+			t.SearchScore, t.SearchOutside = outsideScore(t.SearchScore), true
 		}
 		if tailKeys[t.Key] {
 			// TMDB's summary of a tail hit: its display title, date,
@@ -1860,7 +1877,7 @@ func (c *Catalog) collection(ctx context.Context, tmdbCollection int64) (string,
 		if name == "" {
 			name = items[0].CollectionName
 		}
-		return name, c.releasedTitles(ctx, items), nil
+		return name, c.seriesTitles(ctx, items), nil
 	}
 	if c.TMDBConfigured() {
 		if !core.LocalResponse(ctx) {
@@ -1912,7 +1929,7 @@ func (c *Catalog) fetchCollection(ctx context.Context, tmdbCollection int64, bac
 		_ = c.hydrate(ctx, fmt.Sprintf("collection-refresh:%d", tmdbCollection), 0, save)
 	}
 	out := c.reloadSummaries(ctx, items)
-	return d.Name, c.releasedTitles(ctx, out), nil
+	return d.Name, c.seriesTitles(ctx, out), nil
 }
 
 func isNotFound(err error) bool {
@@ -2083,6 +2100,11 @@ func (c *Catalog) getOrStored(ctx context.Context, key core.RatingKey, allowUnfi
 	return t, err
 }
 
+// ErrNoSuchTitle is the ErrNotFound of ByExternalID and ByExternalIDForType
+// when TMDB and every other configured source answered and none has the title.
+// A title that is hidden, or a source that failed, gives another error.
+var ErrNoSuchTitle = fmt.Errorf("no metadata source has this title: %w", core.ErrNotFound)
+
 func (c *Catalog) byExternalID(ctx context.Context, source, id string, typ core.MediaType, allowUnfiltered bool) (*core.Title, error) {
 	source = strings.ToLower(strings.TrimSpace(source))
 	id = strings.TrimSpace(id)
@@ -2124,12 +2146,22 @@ func (c *Catalog) byExternalID(ctx context.Context, source, id string, typ core.
 		return c.getOrStored(ctx, items[0].Key, allowUnfiltered)
 	}
 	fromSource, sourceErr := c.findSourceExternal(ctx, externalMetadataIDs(source, id), typ, allowUnfiltered)
-	if !errors.Is(sourceErr, core.ErrNotFound) || !c.TMDBConfigured() {
+	if !errors.Is(sourceErr, core.ErrNotFound) {
 		return fromSource, sourceErr
 	}
+	if !c.TMDBConfigured() {
+		return nil, core.ErrNotFound
+	}
 	found, err := c.tmdb().FindByExternalID(ctx, source, id)
-	if err != nil {
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
 		return nil, err
+	}
+	if found == nil {
+		found = &tmdb.FindResult{}
+	}
+	nothing := ErrNoSuchTitle
+	if !errors.Is(sourceErr, ErrNoSuchTitle) {
+		nothing = core.ErrNotFound // TMDB has none, another source did not answer
 	}
 	pickMovie := func() (*core.Title, bool, error) {
 		if len(found.MovieResults) == 0 {
@@ -2167,7 +2199,7 @@ func (c *Catalog) byExternalID(ctx context.Context, source, id string, typ core.
 		if res, ok, err := pickMovie(); ok {
 			return res, err
 		}
-		return nil, core.ErrNotFound
+		return nil, nothing
 	case core.TypeShow:
 		if res, ok, err := pickTV(); ok {
 			return res, err
@@ -2177,12 +2209,12 @@ func (c *Catalog) byExternalID(ctx context.Context, source, id string, typ core.
 				return c.getOrStored(ctx, core.ShowKey(e.ShowID), allowUnfiltered)
 			}
 		}
-		return nil, core.ErrNotFound
+		return nil, nothing
 	case core.TypeEpisode:
 		if res, ok, err := pickEpisode(); ok {
 			return res, err
 		}
-		return nil, core.ErrNotFound
+		return nil, nothing
 	}
 	if source == "tvdb" || source == "tvdb_id" {
 		if res, ok, err := pickTV(); ok {
@@ -2202,7 +2234,7 @@ func (c *Catalog) byExternalID(ctx context.Context, source, id string, typ core.
 	if res, ok, err := pickEpisode(); ok {
 		return res, err
 	}
-	return nil, core.ErrNotFound
+	return nil, nothing
 }
 
 // Apply the same release rule to remote lists and cached responses as SQL reads.

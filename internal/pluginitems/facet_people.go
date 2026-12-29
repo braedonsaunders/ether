@@ -1,10 +1,12 @@
 package pluginitems
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -211,6 +213,50 @@ func (s *Service) FacetPeople(ctx context.Context, q FacetPeopleQuery) (FacetPeo
 			return FacetPeoplePage{}, err
 		}
 	}
+	var limited []viewerFacetValue
+	var isLimited bool
+	if q.Policy.HasPluginViewerScope() {
+		_, where, args, err := s.buildRootItemPredicates(ctx, rec, q.Level, q.Policy)
+		if err != nil {
+			return FacetPeoplePage{}, err
+		}
+		if limited, isLimited, err = s.limitedFacet(ctx, rec, viewerFacet{level: targetLevel, field: fieldKey, people: true, terms: terms}, true, where, args); err != nil {
+			return FacetPeoplePage{}, err
+		}
+	}
+	if isLimited {
+		var plays map[int64]int64
+		if order == "plays" {
+			if plays, err = s.artistPlays(ctx, playCTE, playArgs); err != nil {
+				return FacetPeoplePage{}, err
+			}
+		}
+		slices.SortStableFunc(limited, func(a, b viewerFacetValue) int {
+			metric := 0
+			switch order {
+			case "count":
+				metric = cmp.Compare(a.count, b.count)
+			case "plays":
+				metric = cmp.Compare(plays[a.person], plays[b.person])
+			}
+			if metricDir == "DESC" {
+				metric = -metric
+			}
+			name := a.byName(b)
+			if nameDir == "DESC" {
+				name = -name
+			}
+			return cmp.Or(metric, name)
+		})
+		for _, v := range limited[min(offset, len(limited)):min(offset+limit, len(limited))] {
+			out = append(out, FacetPerson{PersonID: v.person, Name: v.text, Count: v.count})
+			pageRepRefs, pageThumbRefs = append(pageRepRefs, v.ref), append(pageThumbRefs, "")
+		}
+		total, more = len(limited), offset+limit < len(limited)
+		if len(out) == 0 {
+			return FacetPeoplePage{Items: []FacetPerson{}, Total: total}, nil
+		}
+	}
 
 	if q.Policy.Passive() && libTally.active {
 		if err := s.requirePersonTallies(ctx, rec.LibraryID); err != nil {
@@ -293,7 +339,8 @@ func (s *Service) FacetPeople(ctx context.Context, q FacetPeopleQuery) (FacetPeo
 	}
 
 	var fallbackIdxs []int
-	if q.Policy.Passive() && libTally.active && len(pageRepRefs) == len(out) {
+	stored := q.Policy.Passive() && libTally.active || isLimited
+	if stored && len(pageRepRefs) == len(out) {
 		chosenRefs := make([]string, len(out))
 		for i := range out {
 			if pageThumbRefs[i] != "" {
@@ -310,7 +357,9 @@ func (s *Service) FacetPeople(ctx context.Context, q FacetPeopleQuery) (FacetPeo
 			ref := chosenRefs[i]
 			it, ok := byRef[ref]
 			if !ok {
-				fallbackIdxs = append(fallbackIdxs, i)
+				if !isLimited { // it was just there; nothing is looked for in all items
+					fallbackIdxs = append(fallbackIdxs, i)
+				}
 				continue
 			}
 			cp := it
@@ -339,13 +388,13 @@ func (s *Service) FacetPeople(ctx context.Context, q FacetPeopleQuery) (FacetPeo
 		}
 	}
 
-	if !(q.Policy.Passive() && libTally.active) || len(fallbackIdxs) > 0 {
+	if !stored || len(fallbackIdxs) > 0 {
 		itemWhere, fieldDrivenWhere, itemArgs, err := s.buildRootItemPredicates(ctx, rec, q.Level, q.Policy)
 		if err != nil {
 			return FacetPeoplePage{}, err
 		}
 
-		if !(q.Policy.Passive() && libTally.active) {
+		if !stored {
 			orderBy := "LOWER(MIN(f.v_text)) " + nameDir + ", MIN(f.v_text) " + nameDir + ", f.v_int ASC"
 			switch order {
 			case "count":

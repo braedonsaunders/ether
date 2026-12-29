@@ -392,6 +392,17 @@ has SHA-256 `939fea723dad24504f40faadc34eeffadfbbee558754f70c3c736e13786b0ab6`.
 The complete licence is `internal/overlays/labelfonts/bebasneue-OFL.txt`.
 Source: https://github.com/dharmatype/Bebas-Neue.
 
+Imported PostersPlus text uses these additional unmodified SIL Open Font
+License 1.1 faces. Their TTFs and complete licence notices are bundled with
+the other font data in `internal/onair/fonts/data`.
+
+- [Pacifico Regular](https://github.com/google/fonts/tree/main/ofl/pacifico)
+  with `pacifico-OFL.txt`.
+- [Creepster Regular](https://github.com/google/fonts/tree/main/ofl/creepster)
+  with `creepster-OFL.txt`.
+- [Libre Baskerville Bold](https://github.com/impallari/Libre-Baskerville/tree/master/fonts/ttf)
+  with `librebaskerville-OFL.txt`.
+
 ## Posters Studio label fonts
 
 `internal/overlays/labelfonts` holds Bold instances of Google Fonts families,

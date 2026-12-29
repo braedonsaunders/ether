@@ -262,6 +262,12 @@ func (p networkReadPlan) policyMembers(alias, name string) (string, string, []an
 			args = append(args, params...)
 			continue
 		}
+		if seek.Rank != "" && len(seek.Keywords) == 0 {
+			query, params := p.rankCandidates(alias, name, seek)
+			queries = append(queries, query)
+			args = append(args, params...)
+			continue
+		}
 		if len(seek.Keywords) > 0 {
 			query, params := p.keywordCandidates(alias, name, seek)
 			queries = append(queries, "SELECT m.key FROM ("+query+") m")

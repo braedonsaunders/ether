@@ -42,9 +42,7 @@ func TestCommitWorkQueuesKeepTitleUpsertInStmtCache(t *testing.T) {
 	// The durable queues the persistent triggers write, and each
 	// connection's own copies that the commit work drains.
 	for _, table := range []struct{ schema, name string }{
-		{"main", "catalog_search_pending"},
 		{"main", "catalog_rating_pending"},
-		{"temp", "catalog_search_queued"},
 		{"temp", "catalog_rating_queued"},
 		{"temp", "catalog_rating_due"},
 		{"main", "catalog_season_sort_pending"},

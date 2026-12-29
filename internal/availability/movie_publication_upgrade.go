@@ -3,14 +3,15 @@ package availability
 import (
 	"context"
 	"database/sql"
-	"strings"
+	"strconv"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const moviePublicationBackfill = "availability_movie_publication_backfill"
 
-// moviePublicationTitles is the most catalogue titles one chunk covers.
+// moviePublicationTitles is the most films one chunk covers.
 const moviePublicationTitles = 2000
 
 func init() {
@@ -20,15 +21,22 @@ func init() {
 	// chunks of movie keys. Until a chunk reaches a movie, the movie keeps
 	// the admission v0.4.1 gave it.
 	store.Register(component, 1, store.BackfillPending(moviePublicationBackfill))
+	store.RegisterOnlinePlace(moviePublicationBackfill, store.OnlineSoon)
 	store.RegisterBackfill(moviePublicationBackfill, component, 1, moviePublicationChunk(store.SQLite), moviePublicationChunk(store.Postgres))
+}
+
+func movieKeys(key string) string {
+	return key + "<" + strconv.FormatInt(int64(core.ShowKey(0)), 10)
 }
 
 func moviePublicationChunk(d store.Dialect) store.BackfillChunk {
 	return func(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
-		r, err := store.NextKeyRange(ctx, tx, "catalog_titles", "t", "key", cursor, moviePublicationTitles)
+		// The films' keys lie together, before those of everything else.
+		r, err := store.NextKeyRange(ctx, tx, "(SELECT key FROM catalog_titles"+store.ByRowid(ctx)+" WHERE "+movieKeys("key")+") AS films", "t", "key", cursor, moviePublicationTitles)
 		if err != nil {
 			return "", false, err
 		}
+		r.Where += " AND " + movieKeys("t.key")
 		for _, statement := range recheckMoviePublication(d, r.Where) {
 			if _, err := tx.ExecContext(ctx, statement, r.Args...); err != nil {
 				return "", false, err
@@ -72,53 +80,24 @@ func pendingMoviesSQL(d store.Dialect, where string) string {
  `
 }
 
-// Sticky openings and the home-source flag predate the publication check.
-// Clear admissions for movies still awaiting home release, then let the
-// normal queue rejudge each retained descriptor before reusing its check.
-// Each statement takes the arguments of where once.
+// reviewedAgain marks an opening that has to be judged again. It counts as one
+// carried from other settings: the film stays visible until its saved copies have
+// been judged, and is closed only when none of them is real.
+const reviewedAgain = "again:"
+
+// judgeAgainSQL marks the openings of the films that follow. One that was judged
+// again already, by an earlier step, stays as it is.
+const judgeAgainSQL = `UPDATE availability_gate SET policy='` + reviewedAgain + `'||policy
+ WHERE closed=0 AND policy NOT LIKE '` + reviewedAgain + `%' AND NOT EXISTS (SELECT 1 FROM availability_gate marked
+ WHERE marked.policy='` + reviewedAgain + `'||availability_gate.policy AND marked.rating_key=availability_gate.rating_key) AND `
+
+// Openings and the home-source flag of 0.4.1 predate the judgement of a film's
+// copies. Have the movies still awaiting home release judged again, each from its
+// saved copies. Each statement takes the arguments of where once.
 func recheckMoviePublication(d store.Dialect, where string) []string {
 	pending := pendingMoviesSQL(d, where)
 	return []string{
-		pending + `DELETE FROM availability_gate WHERE closed=0 AND rating_key IN (SELECT key FROM pending_movies WHERE checked=1)`,
-		pending + `UPDATE catalog_section_hub_revision SET generation=generation+1,visibility=visibility+1
- WHERE media='movie' AND EXISTS (SELECT 1 FROM catalog_home_release_sources WHERE key IN (SELECT key FROM pending_movies WHERE checked=1))`,
-		pending + `DELETE FROM catalog_home_release_sources WHERE key IN (SELECT key FROM pending_movies WHERE checked=1)`,
+		pending + judgeAgainSQL + `rating_key IN (SELECT key FROM pending_movies WHERE checked=1)`,
 		pending + `UPDATE availability_releases SET next_check=0 WHERE rating_key IN (SELECT key FROM pending_movies)`,
 	}
-}
-
-// withoutPendingMovies keeps the keys of movies known to be out at home, or
-// too old to wait for a date.
-func withoutPendingMovies(ctx context.Context, tx *sql.Tx, d store.Dialect, keys []int64) ([]int64, error) {
-	if len(keys) == 0 {
-		return nil, nil
-	}
-	args := make([]any, len(keys))
-	for i, key := range keys {
-		args[i] = key
-	}
-	in := "t.key IN (" + strings.TrimSuffix(strings.Repeat("?,", len(keys)), ",") + ")"
-	rows, err := tx.QueryContext(ctx, pendingMoviesSQL(d, in)+"SELECT key FROM pending_movies", args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	pending := map[int64]bool{}
-	for rows.Next() {
-		var key int64
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
-		}
-		pending[key] = true
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	kept := keys[:0]
-	for _, key := range keys {
-		if !pending[key] {
-			kept = append(kept, key)
-		}
-	}
-	return kept, nil
 }

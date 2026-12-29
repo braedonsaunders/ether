@@ -28,7 +28,8 @@ func ImportTitleTx(ctx context.Context, tx *sql.Tx, userID int64, title core.Tit
 
 // ExportKeys reads the live watchlist, including manual and synced sources.
 // Multiple sources for one title produce one exported entry.
-func ExportKeys(ctx context.Context, db *sql.DB, userID int64) ([]core.RatingKey, error) {
+func ExportKeys(ctx context.Context, db *sql.DB, lists core.WaitingLists, userID int64) ([]core.RatingKey, error) {
+	waiting := waitingChanges(lists, userID)
 	rows, err := db.QueryContext(ctx, `SELECT DISTINCT item_key FROM watchlist_items WHERE user_id=? ORDER BY item_key`, userID)
 	if err != nil {
 		return nil, err
@@ -42,5 +43,5 @@ func ExportKeys(ctx context.Context, db *sql.DB, userID int64) ([]core.RatingKey
 		}
 		keys = append(keys, key)
 	}
-	return keys, rows.Err()
+	return exportedKeys(waiting, keys), rows.Err()
 }

@@ -255,28 +255,57 @@ func TrustedPeer(r *http.Request, trusted ...netip.Prefix) bool {
 	return ok && isTrustedAddr(peer, trusted)
 }
 
-// ClientNet classifies the peer and returns its client address. Forwarding
-// headers are trusted only from loopback or explicitly configured proxies.
-// Malformed chains and untrusted local forwarders have no resolved client
-// address. A public hop cannot be hidden by a preceding private address.
+// ClientNet names the client an app's request comes from. Forwarding headers
+// are trusted only from loopback or explicitly configured proxies, and the
+// first kind present decides: X-Forwarded-For, then Forwarded, then X-Real-IP.
+// Proxies in a row often name different machines in them, so a difference is
+// no reason to have no client. A public hop cannot be hidden by a preceding
+// private address. Whether a request may use something only the home network
+// may use is LocalClientNet's question, not this one's.
 func ClientNet(r *http.Request, trusted ...netip.Prefix) (netip.Addr, bool) {
-	return clientNet(r, false, trusted)
-}
-
-// LocalClientNet classifies an address for a local-only listener. A public hop
-// in a forwarded address chain also makes the request non-local.
-func LocalClientNet(r *http.Request, trusted ...netip.Prefix) (netip.Addr, bool) {
-	return clientNet(r, true, trusted)
-}
-
-func clientNet(r *http.Request, localOnly bool, trusted []netip.Prefix) (netip.Addr, bool) {
 	peer, ok := PeerAddr(r)
 	if !ok {
 		return netip.Addr{}, false
 	}
 	if !isTrustedAddr(peer, trusted) {
 		local := LAN(peer)
-		if local && hasForwardingAddresses(r) {
+		if local && (len(r.Header.Values("X-Forwarded-For")) > 0 ||
+			len(r.Header.Values("Forwarded")) > 0 || len(r.Header.Values("X-Real-IP")) > 0) {
+			noteUntrustedForwarder(r, peer)
+			// The local socket belongs to a suspected forwarder. Returning
+			// it as the client address would also mislead IP-only callers.
+			return netip.Addr{}, false
+		}
+		return peer, local
+	}
+	var client netip.Addr
+	if values := r.Header.Values("X-Forwarded-For"); len(values) > 0 {
+		client = nearestClient(strings.Split(strings.Join(values, ","), ","), trusted)
+	} else if values := r.Header.Values("Forwarded"); len(values) > 0 {
+		client = nearestClient(forwardedNodes(values), trusted)
+	} else if values := r.Header.Values("X-Real-IP"); len(values) > 0 {
+		if len(values) != 1 {
+			return netip.Addr{}, false
+		}
+		client = nearestClient(values, trusted)
+	} else {
+		return peer, LAN(peer)
+	}
+	return client, LAN(client)
+}
+
+// LocalClientNet decides whether a request comes from the home network, for
+// everything only the home network may use. Every header has to name the same
+// client, and a public hop anywhere in a chain makes the request non-local.
+// Headers that differ or can't be read resolve to no client at all.
+func LocalClientNet(r *http.Request, trusted ...netip.Prefix) (netip.Addr, bool) {
+	peer, ok := PeerAddr(r)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	if !isTrustedAddr(peer, trusted) {
+		local := LAN(peer)
+		if local && len(ForwardingHeaders(r)) > 0 {
 			noteUntrustedForwarder(r, peer)
 			return netip.Addr{}, false
 		}
@@ -289,7 +318,7 @@ func clientNet(r *http.Request, localOnly bool, trusted []netip.Prefix) (netip.A
 	if !client.IsValid() {
 		return peer, LAN(peer)
 	}
-	return client, LAN(client) && (!localOnly || allLocal)
+	return client, LAN(client) && allLocal
 }
 
 // ParseProxyEntry parses one trusted proxy IP address (treated as /32 or /128)

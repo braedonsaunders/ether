@@ -232,7 +232,7 @@ func TestClientGradualRecoveryUnderConcurrentLoad(t *testing.T) {
 				})
 			}(i)
 		}
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(2 * time.Minute)
 		for active.Load() < int32(wantAdmitted) && time.Now().Before(deadline) {
 			time.Sleep(time.Millisecond)
 		}

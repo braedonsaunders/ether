@@ -26,6 +26,15 @@ func guideCleanupFixture(t *testing.T, now func() time.Time) (*Service, func(str
 	}
 }
 
+// waitFirstLook returns when Live TV, which the first source has started, has looked for
+// refreshes that were cut off. It takes one that runs at that moment for such a one. The
+// loop takes a wake only after that look, and the second one finds room only then.
+func waitFirstLook(s *Service) {
+	for range 2 {
+		s.sourceWake <- struct{}{}
+	}
+}
+
 // waitGuideCleanup returns when no old guide is left.
 func waitGuideCleanup(t *testing.T, s *Service) {
 	t.Helper()
@@ -160,6 +169,7 @@ func TestMovedTimesNeverStandBesideTheOldOnes(t *testing.T) {
 			ON b.channel=a.channel AND b.start_ms>a.start_ms AND b.start_ms<a.end_ms`
 	)
 	refresh(0)
+	waitFirstLook(s)
 	before := count(epoch)
 	refresh(0)
 	if after := count(epoch); after != before {
@@ -236,6 +246,7 @@ func TestKilledRefreshIsSignalledByTheNext(t *testing.T) {
 		}
 	}
 	refresh()
+	waitFirstLook(s)
 	g, err := ParseXMLTV(strings.NewReader(xml))
 	if err != nil {
 		t.Fatal(err)

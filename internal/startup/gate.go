@@ -151,6 +151,9 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.console(http.HandlerFunc(g.serveStatus)).ServeHTTP(w, r)
 		return
 	}
+	if g.app.Load() != nil && saves(r) {
+		g.databaseOutage().await(r.Context(), saveWait)
+	}
 	for {
 		// Counted before the handler is read, so Close never misses a
 		// request that is about to reach the server.

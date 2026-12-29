@@ -22,6 +22,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
 	"github.com/braedonsaunders/ether/internal/handles/capability"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // LazyGrants authenticates an issuing surface credential and rechecks the
@@ -623,7 +624,12 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		err = s.db.QueryRowContext(ctx, `SELECT viewer_id,grant_reference,request,expires FROM sessions_lazy_streams WHERE hash=? AND protocol=?`, hash, string(s.protocol)).Scan(&viewerID, &reference, &raw, &expires)
 	}
-	if err != nil || expires <= s.broker.deps.Now().UnixMilli() || s.grants.ValidateGrantReference(ctx, string(s.protocol), reference, viewerID) != nil {
+	binding := hash
+	if lineup {
+		binding = hash + "/" + base64.RawURLEncoding.EncodeToString([]byte(channel))
+	}
+	over := err == nil && s.linkOver(expires)
+	if err != nil || over && !s.mayOutliveLink(binding) || s.grants.ValidateGrantReference(ctx, string(s.protocol), reference, viewerID) != nil {
 		http.NotFound(w, r)
 		return
 	}
@@ -654,10 +660,8 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	req := stored.PlanRequest
 	req.Caps.StaticRead, _ = r.Context().Value(staticReadKey{}).(bool)
-	binding := hash
 	if lineup {
 		req.Channel = channel
-		binding = hash + "/" + base64.RawURLEncoding.EncodeToString([]byte(channel))
 	}
 	if stored.HLS != nil && (stored.HLS.Format != frontend.StreamHLS || stored.HLS.Position < 0 || stored.HLS.SegmentDuration < 0 || req.Channel != "") {
 		http.NotFound(w, r)
@@ -737,7 +741,7 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	fileHead := r.Method == http.MethodHead && req.Item != 0 && stored.HLS == nil
 	if r.Method == http.MethodHead {
-		if expires <= s.broker.deps.Now().UnixMilli() || s.grants.ValidateGrantReference(ctx, string(s.protocol), reference, viewerID) != nil {
+		if s.linkOver(expires) && !s.mayOutliveLink(binding) || s.grants.ValidateGrantReference(ctx, string(s.protocol), reference, viewerID) != nil {
 			http.NotFound(w, r)
 			return
 		}
@@ -901,6 +905,11 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if over && id == "" {
+		// Only a playback that already ran may go on under this link.
+		http.NotFound(w, r)
+		return
+	}
 	opened := false
 	reserved := false
 	defer func() {
@@ -1005,7 +1014,7 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return renewBinding(ctx, hash, binding, reference, viewerID, id)
 	}
-	if expires <= s.broker.deps.Now().UnixMilli() || s.grants.ValidateGrantReference(ctx, string(s.protocol), reference, viewerID) != nil || renew(ctx) != nil {
+	if !s.statelessLinks && s.linkOver(expires) || s.grants.ValidateGrantReference(ctx, string(s.protocol), reference, viewerID) != nil || renew(ctx) != nil {
 		if opened {
 			if s.discardOpened(ctx, access, id) {
 				reserved = false // retry worker owns the reservation
@@ -1281,42 +1290,86 @@ func (s *lazyStreams) heartbeatBinding(ctx context.Context, cancel context.Cance
 		case <-ctx.Done():
 			return
 		case <-ticks:
-			viewer, err := s.broker.deps.ActiveViewer(ctx, viewerID)
-			if _, confirmErr := s.broker.confirmCurrent(ctx, viewer, req.Caps); err != nil || viewer == nil || s.grants.ValidateGrantReference(ctx, string(s.protocol), reference, viewerID) != nil || confirmErr != nil {
-				cancel()
-				return
-			}
-			access := frontend.SessionAccess{Viewer: viewer, Device: req.Device, Protocol: s.protocol}
-			if _, _, err = s.broker.access(ctx, access, id); err != nil {
-				cancel()
-				return
-			}
-			if req.Channel != "" {
-				if s.broker.deps.Live == nil || s.broker.deps.Live.Allowed(core.WithLiveApp(ctx, string(s.protocol)), viewer, req.Channel) != nil {
-					cancel()
-					return
-				}
-			} else {
-				if s.broker.deps.MediaLookup == nil {
-					cancel()
-					return
-				}
-				lookup := s.broker.deps.CurrentMediaLookup
-				if lookup == nil {
-					lookup = s.broker.deps.MediaLookup
-				}
-				title, err := lookup(core.WithLiveApp(ctx, string(req.Protocol)), viewer, req.Device, req.Item)
-				if err != nil || title == nil || title.Key != req.Item || s.broker.titleUnreleased(ctx, title) {
-					cancel()
-					return
-				}
-			}
-			if renew(ctx) != nil {
+			if answered(ctx, s.databaseAway, func(ctx context.Context) error { return s.confirmBinding(ctx, reference, viewerID, id, req, renew) }) != nil {
 				cancel()
 				return
 			}
 		}
 	}
+}
+
+// answered runs the check that lets a stream go on. A refusal counts only when
+// the database was there for it: while it is away, nothing that plays ends.
+func answered(ctx context.Context, databaseAway func(context.Context) bool, check func(context.Context) error) error {
+	err := check(ctx)
+	for err != nil && ctx.Err() == nil {
+		away := false
+		for databaseAway(ctx) {
+			away = true
+			timer := time.NewTimer(time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		// It may have come back between the check and the question.
+		if err = check(ctx); !away {
+			return err
+		}
+	}
+	return err
+}
+
+func (s *lazyStreams) databaseAway(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return store.IsUnavailable(s.db.PingContext(ctx))
+}
+
+func (s *lazyStreams) confirmBinding(ctx context.Context, reference string, viewerID int64, id string, req frontend.PlanRequest, renew func(context.Context) error) error {
+	viewer, err := s.broker.deps.ActiveViewer(ctx, viewerID)
+	if err != nil {
+		return err
+	}
+	if viewer == nil {
+		return core.ErrUnauthorized
+	}
+	if _, err := s.broker.confirmCurrent(ctx, viewer, req.Caps); err != nil {
+		return err
+	}
+	if err := s.grants.ValidateGrantReference(ctx, string(s.protocol), reference, viewerID); err != nil {
+		return err
+	}
+	access := frontend.SessionAccess{Viewer: viewer, Device: req.Device, Protocol: s.protocol}
+	if _, _, err := s.broker.access(ctx, access, id); err != nil {
+		return err
+	}
+	if req.Channel != "" {
+		if s.broker.deps.Live == nil {
+			return core.ErrNotAvailable
+		}
+		if err := s.broker.deps.Live.Allowed(core.WithLiveApp(ctx, string(s.protocol)), viewer, req.Channel); err != nil {
+			return err
+		}
+		return renew(ctx)
+	}
+	if s.broker.deps.MediaLookup == nil {
+		return core.ErrNotAvailable
+	}
+	lookup := s.broker.deps.CurrentMediaLookup
+	if lookup == nil {
+		lookup = s.broker.deps.MediaLookup
+	}
+	title, err := lookup(core.WithLiveApp(ctx, string(req.Protocol)), viewer, req.Device, req.Item)
+	if err != nil {
+		return err
+	}
+	if title == nil || title.Key != req.Item || s.broker.titleUnreleased(ctx, title) {
+		return core.ErrNotFound
+	}
+	return renew(ctx)
 }
 
 func (s *lazyStreams) renewBindingIfDue(ctx context.Context, hash, binding, reference string, viewerID int64, sessionID string) error {

@@ -30,6 +30,7 @@ type release struct {
 	feedbackMu   sync.Mutex // orders health writes from concurrent reads
 
 	saved       *vault.Layout
+	yield       func() bool // set for LearnLayout: asked before every article
 	e           *Engine
 	digest      string
 	doc         *nzb.NZB
@@ -95,6 +96,7 @@ func newRelease(e *Engine, digest string, doc *nzb.NZB) *release {
 			r.postings = append(r.postings, pf)
 		}
 	}
+	r.targetMember()
 	r.indexArticleCheckNames()
 	r.archivePlanLocked()
 	return r
@@ -137,7 +139,8 @@ func (r *release) hasReusablePlan() bool {
 
 // ensurePlan builds the plan once. Rejections (compressed, encrypted, no
 // playable file ...) are cached; transient errors are retried by the next
-// caller.
+// caller, and so is a missing article: the accounts remember those, and only
+// as long as they hold.
 func (r *release) ensurePlan(ctx context.Context, prio core.Priority, cacheID string) (*plan, error) {
 	return r.ensurePlanWithCandidate(ctx, prio, cacheID, nil)
 }
@@ -252,8 +255,11 @@ func (r *release) buildPlan(ctx context.Context, prio core.Priority, cacheID str
 	if err == nil && (p == nil || p.layout() == nil) {
 		err = fmt.Errorf("stream: planner returned no layout: %w", ErrCorrupt)
 	}
+	if want, ok := r.doc.MemberHint(); err == nil && ok && p.memberName() != want.Name {
+		err = fmt.Errorf("stream: another file than the one asked for: %w", ErrNoPlayableFile)
+	}
 	if err != nil {
-		if IsRejection(err) && !probeOnly {
+		if IsRejection(err) && !isMissing(err) && !probeOnly {
 			r.planErr = err
 		}
 		return nil, err
@@ -270,8 +276,15 @@ func (r *release) runBuild(ctx context.Context, b *builder) (*plan, error) {
 	if ended := ctx.Err(); ended != nil && (err == nil || IsRejection(err)) {
 		err = ended // it hasn't seen enough for either
 	}
+	if unread := b.unreadHead(); unread != nil {
+		if errors.Is(err, errUnidentifiedVolumes) {
+			err = fmt.Errorf("%w: %w", err, unread)
+		} else if needsEveryHead(err) {
+			err = fmt.Errorf("stream: a file of the release can't be read now: %w", unread)
+		}
+	}
 	if err != nil {
-		if !IsRejection(err) {
+		if !IsRejection(err) || isMissing(err) {
 			b.takeBack()
 		}
 		return nil, err
@@ -280,6 +293,23 @@ func (r *release) runBuild(ctx context.Context, b *builder) (*plan, error) {
 		r.unreadOrder.Store(true)
 	}
 	return p, nil
+}
+
+// needsEveryHead reports a verdict about what a release lacks. While a file couldn't be
+// read it isn't one: that file may be the film, or the volume that is missing.
+func needsEveryHead(err error) bool {
+	return errors.Is(err, ErrNoPlayableFile) || errors.Is(err, ErrIncomplete) || errors.Is(err, archive.ErrMissingVolume)
+}
+
+// unreadHead is why a file couldn't be read, or nil when all were. One that says when
+// its server is asked again comes first.
+func (b *builder) unreadHead() (why error) {
+	for _, err := range b.unreadHeads {
+		if why == nil || core.SourcePausedUntil(why).IsZero() {
+			why = err
+		}
+	}
+	return why
 }
 
 // builder builds a plan: it picks the main video and maps it.
@@ -306,6 +336,8 @@ type builder struct {
 	// wave. Keep confirmed head misses and tail numbering results for this build.
 	missingProbeHeads map[*postedFile]error
 	probedTailNumbers map[slotRef]tailNumber
+	// unreadHeads are the files whose first article failed for now.
+	unreadHeads map[*postedFile]error
 	// memberISOs are the other disc images of the archive planFor just planned,
 	// the further discs of a multi-disc release.
 	memberISOs        []*plan
@@ -388,10 +420,12 @@ func (b *builder) build(ctx context.Context) (_ *plan, err error) {
 	}
 	// A season held in archives (an nzb.MetaEpisode hint) may list the sets
 	// of other episodes too: one of them being broken or protected says
-	// nothing about the wanted episode's set, so every set is tried.
+	// nothing about the wanted episode's set, so every set is tried. So it is
+	// for a file that is named (nzb.MetaMember).
 	_, hinted := b.rel.doc.EpisodeHint()
 	_, movieHinted := b.rel.doc.MovieHint()
-	hinted = hinted || movieHinted || (nonVideo && !hint.ExplicitFile)
+	member, named := b.rel.doc.MemberHint()
+	hinted = hinted || movieHinted || named || (nonVideo && !hint.ExplicitFile)
 	hinted = hinted && len(cands) > 1
 	if !hinted {
 		if err := b.archiveGap(cands[0]); err != nil {
@@ -439,6 +473,9 @@ func (b *builder) build(ctx context.Context) (_ *plan, err error) {
 			// A disc image, plain, split or inside an archive: play its
 			// main feature, not the image. Further discs of the release join it.
 			p, err = b.expandISO(ctx, p, b.isoSiblings(cands, i))
+		}
+		if err == nil && named && p.memberName() != member.Name {
+			err = fmt.Errorf("%w: another file than the one asked for", ErrNoPlayableFile)
 		}
 		if err == nil {
 			if !nonVideo && p.disc == nil && p.kind == kindPlain && len(p.vols) == 1 {

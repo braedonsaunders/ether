@@ -102,6 +102,16 @@ func (s *Service) relayCopyGOP(ss *session, info core.MediaInfo) time.Duration {
 	return 0
 }
 
+// piecesTooLong reports an app that can't open a copy of this source, because a copy is
+// cut only at a full picture. Plex Web opened all of 4 s, seldom those of 6 s, none of 8 s.
+func (s *Service) piecesTooLong(ss *session, info core.MediaInfo) bool {
+	if !strings.EqualFold(ss.caps.Product, "Plex Web") {
+		return false
+	}
+	h, _ := s.sourceHistory(ss.info.Channel.ID, ss.inputSource)
+	return max(s.relayCopyGOP(ss, info), h.MaxKeyframeGap()) > 4500*time.Millisecond
+}
+
 const relayCopyTargetLimit = 12 * time.Second
 
 func (s *Service) relayCopyTarget(ss *session, info core.MediaInfo, cut time.Duration) time.Duration {
@@ -110,8 +120,7 @@ func (s *Service) relayCopyTarget(ss *session, info core.MediaInfo, cut time.Dur
 		// The muxer waits until the first keyframe after its requested cut.
 		target = max(target, min(gop+cut, relayCopyTargetLimit))
 	}
-	v := info.Video()
-	if v != nil && v.Codec == "hevc" && (v.Height >= 2160 || v.Width >= 3840) {
+	if transcode.HEVC4K(info) {
 		// A short UHD probe can see only a regular part of a variable GOP
 		// sequence. Leave room for irregular cuts such as 8.008 or 10.01 s.
 		target = max(target, 11*time.Second)
@@ -155,22 +164,6 @@ func (s *Service) learnedHealth(channelID string, src StreamSource) *LearnedSour
 	return &l
 }
 
-// noteRelayEscalation records why a copy relay left copy, into the source's
-// decaying evidence and its mode history.
-func (p *relayProducer) noteRelayEscalation(class string, gap time.Duration) {
-	ss := p.sess.Load()
-	ss.mu.Lock()
-	c, src := ss.info.Channel, ss.inputSource
-	ss.mu.Unlock()
-	switch class {
-	case "damage":
-		p.s.noteSourceEvidence(c.ID, src, SourceEvidence{DamageEvents: 1})
-	case "keyframe":
-		p.s.noteSourceEvidence(c.ID, src, SourceEvidence{KeyframeGap: gap})
-	}
-	p.s.noteSourceMode(c.ID, src, "copy", "escalated")
-}
-
 // noteRelayEnd records the mode a relay session ended in.
 func (p *relayProducer) noteRelayEnd() {
 	ss := p.sess.Load()
@@ -188,12 +181,8 @@ func (p *relayProducer) noteRelayEnd() {
 	case p.dec.VideoCopy:
 		mode = "copy"
 	}
-	outcome := "ok"
-	if p.escalated {
-		outcome = "escalated"
-	}
 	p.mu.Unlock()
-	p.s.noteSourceMode(c.ID, src, mode, outcome)
+	p.s.noteSourceMode(c.ID, src, mode, "ok")
 }
 
 // churn counts a slate episode or format reopen and reports whether the
@@ -216,7 +205,7 @@ func (p *relayProducer) churn(now time.Time) bool {
 // its init section at a discontinuity.
 func (p *relayProducer) wantSteady(ctx context.Context, class string) {
 	p.mu.Lock()
-	busy := p.closed || p.steady != nil || p.steadyBusy || time.Now().Before(p.steadyRetryAt) || p.dec.Container == transcode.ContainerFMP4
+	busy := p.closed || p.steady != nil || p.steadyReady != nil || p.steadyBusy || time.Now().Before(p.steadyRetryAt) || p.dec.Container == transcode.ContainerFMP4
 	if !busy {
 		p.steadyBusy = true
 	}
@@ -225,14 +214,18 @@ func (p *relayProducer) wantSteady(ctx context.Context, class string) {
 		return
 	}
 	ss := p.sess.Load()
-	if !p.s.steadyAllowed(ss) {
+	p.mu.Lock()
+	info := p.info
+	p.steadyLesser = aboveSteady(info.Video())
+	p.mu.Unlock()
+	if !p.s.steadyAllowedFor(ss, true) {
 		p.mu.Lock()
 		p.steadyBusy, p.steadyRetryAt = false, time.Now().Add(steadyRetry)
 		p.mu.Unlock()
 		return
 	}
 	go func() {
-		feed, err := p.s.steadyHandoff(ctx, ss)
+		feed, err := p.s.steadyHandoff(ctx, ss, &info)
 		if err == nil {
 			rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			err = feed.Ready(rctx)
@@ -253,12 +246,104 @@ func (p *relayProducer) wantSteady(ctx context.Context, class string) {
 			}
 			return
 		}
-		p.steadyReady, p.steadyClass = feed, class
+		p.offerSteadyLocked(feed, class)
 	}()
 }
 
+// step asks the producer once for new segments. A new encoder answers at its
+// first one, or after 30 s without any, and the run loop would not see a ready
+// Steady feed before that: the feed ends this wait.
+func (p *relayProducer) step(ctx context.Context, in *hlsIngest) (bool, error) {
+	wait, end := context.WithCancel(ctx)
+	defer end()
+	p.mu.Lock()
+	if p.steadyReady != nil && p.steadyDueLocked() {
+		p.mu.Unlock()
+		return false, nil
+	}
+	p.endWait = end
+	p.mu.Unlock()
+	progress, err := in.step(wait)
+	p.mu.Lock()
+	p.endWait = nil
+	p.mu.Unlock()
+	if wait.Err() != nil && ctx.Err() == nil {
+		err = nil // the wait ended, not the producer
+	}
+	return progress, err
+}
+
+// offerSteadyLocked leaves a ready feed to the run loop.
+func (p *relayProducer) offerSteadyLocked(feed SteadyFeed, class string) {
+	p.steadyReady, p.steadyClass = feed, class
+	if !p.steadyLesser {
+		p.endWaitLocked()
+		return
+	}
+	go func() {
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			p.mu.Lock()
+			waits := p.steadyReady == feed && !p.openedMedia
+			if waits && p.steadyDueLocked() {
+				p.endWaitLocked()
+				waits = false
+			}
+			p.mu.Unlock()
+			if !waits {
+				return
+			}
+			<-tick.C
+		}
+	}()
+}
+
+// steadyDueLocked reports that a ready feed goes before the producer, which has
+// brought nothing yet. A feed with a smaller picture leaves the producer the
+// time until the viewer has nothing left to see.
+func (p *relayProducer) steadyDueLocked() bool {
+	return !p.openedMedia && (!p.steadyLesser || p.tl.onSlate())
+}
+
+func (p *relayProducer) endWaitLocked() {
+	if p.endWait != nil && !p.openedMedia {
+		p.endWait()
+	}
+}
+
 // takeSteady splices a ready Steady feed in as the producer (run loop only).
-func (p *relayProducer) takeSteady() bool {
+// If the feed has ended meanwhile, the producer stays. It stays as well if it
+// brings a larger picture than the feed.
+func (p *relayProducer) takeSteady(ctx context.Context) bool {
+	p.mu.Lock()
+	ready := p.steadyReady
+	unwanted := ready != nil && p.steadyLesser && p.openedMedia
+	early := ready != nil && p.steadyLesser && !p.steadyDueLocked()
+	if unwanted {
+		p.steadyReady = nil
+	}
+	p.mu.Unlock()
+	if unwanted {
+		ready.Close()
+	}
+	if ready == nil || early {
+		return false
+	}
+	if _, err := ready.Playlist(ctx); err != nil {
+		p.mu.Lock()
+		if p.steadyReady == nil { // closed with the producer
+			p.mu.Unlock()
+			return false
+		}
+		p.steadyReady, p.steadyRetryAt = nil, time.Now().Add(steadyRetry)
+		p.mu.Unlock()
+		ready.Close()
+		if ctx.Err() == nil {
+			p.log.Info("owned relay stays Direct; Steady ended before the hand-off", Diagnose("steady_handoff", err).LogAttrs()...)
+		}
+		return false
+	}
 	p.mu.Lock()
 	feed, class := p.steadyReady, p.steadyClass
 	p.steadyReady = nil
@@ -276,7 +361,6 @@ func (p *relayProducer) takeSteady() bool {
 	if f, ok := feed.(*steadyFeed); ok {
 		p.providerFeed.Store(f)
 	}
-	wasCopy := p.dec.VideoCopy && !p.escalated
 	p.escalated = true
 	p.dec.VideoCopy, p.dec.Container = false, transcode.ContainerMPEGTS
 	p.startedAt = time.Now()
@@ -291,9 +375,6 @@ func (p *relayProducer) takeSteady() bool {
 	}
 	hedge.close()
 	overlap.close()
-	if wasCopy {
-		p.noteRelayEscalation(class, 0)
-	}
 	p.log.Warn("owned relay handed off to Steady", "evidence", class)
 	return true
 }

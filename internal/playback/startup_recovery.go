@@ -10,6 +10,9 @@ import (
 )
 
 const (
+	// pickSilentTime is how long a picked copy may stay silent before another one is
+	// opened beside it. The first that delivers plays.
+	pickSilentTime       = 4 * time.Second
 	startupStallEvidence = 6 * time.Second
 	startupStallDeadline = 12 * time.Second
 	startupRecoveryLimit = 25 * time.Second
@@ -46,7 +49,7 @@ var errChosenSourceTooSlow = errors.New("the source is too slow to play the vers
 // checkStartupStarvation gives a blocked startup read a recovery window.
 // Once armed, the deadline belongs to the playback session: encoder retries,
 // short gaps between reads and provisional selections cannot renew it.
-func (m *Manager) checkStartupStarvation(s *session, g *generation, b core.RecoveryBuffer, blocked time.Duration, now time.Time, epoch uint64) bool {
+func (m *Manager) checkStartupStarvation(s *session, g *generation, b core.RecoveryBuffer, read *sourceRead, blocked time.Duration, lastByte, now time.Time, epoch uint64) bool {
 	s.mu.Lock()
 	if s.closed || s.cur != g {
 		s.mu.Unlock()
@@ -65,6 +68,16 @@ func (m *Manager) checkStartupStarvation(s *session, g *generation, b core.Recov
 	if blocked >= startupStallEvidence && s.startupDeliveryEpoch == epoch && s.tracksStartupDeliveryLocked(g) {
 		s.startupDeliveryInterrupted = true
 	}
+	if !s.pickSearched && blocked >= pickSilentTime && now.Sub(lastByte) >= pickSilentTime && s.pickCanGiveWayLocked() {
+		s.pickSearched = true
+		s.mu.Unlock()
+		m.noteUnansweredRead(g, read) // the next start asks for it before it takes this copy
+		m.recoverStartup(s, g, b.Position, startupStallDeadline, failoverOpts{
+			reason: "the picked copy sends nothing", startup: true, followPlayer: true, quietFailure: true,
+			stillNeeded: func() bool { return s.current() == g && !m.startupHasOutput(s) },
+		})
+		return true
+	}
 	armed := !s.startupDeadline.IsZero()
 	if !armed || now.Before(s.startupDeadline) || s.startupRecovering {
 		s.mu.Unlock()
@@ -72,30 +85,42 @@ func (m *Manager) checkStartupStarvation(s *session, g *generation, b core.Recov
 	}
 	s.startupRecovering = true
 	s.mu.Unlock()
+	if blocked >= startupStallEvidence {
+		m.noteUnansweredRead(g, read)
+	}
+	m.recoverStartup(s, g, b.Position, startupRecoveryLimit, failoverOpts{
+		reason: "source stalled before first playable media",
+		down:   true, startup: true, stopOnFailure: true, followPlayer: true,
+		hangingFile: g.ownFile() && blocked >= startupStallEvidence,
+	})
+	return true
+}
 
+// recoverStartup looks for a copy that delivers. With stopOnFailure the play ends when
+// there is none.
+func (m *Manager) recoverStartup(s *session, g *generation, at, limit time.Duration, fo failoverOpts) {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return true
+		return
 	}
 	m.wg.Add(1)
 	m.mu.Unlock()
 	go func() {
 		defer m.wg.Done()
-		ctx, cancel := context.WithTimeout(s.stopCtx, min(m.opts.FailoverTimeout, startupRecoveryLimit))
+		ctx, cancel := context.WithTimeout(s.stopCtx, min(m.opts.FailoverTimeout, limit))
 		defer cancel()
-		_, err := m.failoverWith(ctx, s, g, b.Position, failoverOpts{
-			reason: "source stalled before first playable media",
-			down:   true, startup: true, stopOnFailure: true, followPlayer: true,
-			hangingFile: g.ownFile() && blocked >= startupStallEvidence,
-		})
-		if err != nil && !errors.Is(err, errRequireRemux) {
-			if !m.startupHasOutput(s) {
-				m.failStarvedStartup(s, s.current(), errStartupSourceUnavailable)
-			}
+		_, err := m.failoverWith(ctx, s, g, at, fo)
+		if fo.stopOnFailure && err != nil && !errors.Is(err, errRequireRemux) && !m.startupHasOutput(s) {
+			m.failStarvedStartup(s, s.current(), errStartupSourceUnavailable)
 		}
 	}()
-	return true
+}
+
+// pickCanGiveWayLocked reports a version the viewer picked for this play, not a file that
+// was promised or pinned. Caller holds s.mu.
+func (s *session) pickCanGiveWayLocked() bool {
+	return s.binding == core.SourceBindingExplicit && s.sourcePins == 0 && s.originalRevision == "" && !s.isKind()
 }
 
 func (m *Manager) startupHasOutput(s *session) bool {

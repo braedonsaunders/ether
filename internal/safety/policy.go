@@ -514,6 +514,11 @@ func PolicyInputs(p Policy) viewerpolicy.Inputs {
 	return in
 }
 
+// ratingRule names the reading of a share's ratings (internal/sharefilter). It
+// is one of the inputs, so the first start with another reading advances the
+// policy generation: nothing stored under the one before is served again.
+const ratingRule = "shareRatings2"
+
 // ReadPolicyInputs is the safety source of a viewer-policy inputs rebuild.
 func ReadPolicyInputs(ctx context.Context, tx *sql.Tx) (viewerpolicy.Inputs, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT policy FROM safety_policies`)
@@ -522,6 +527,7 @@ func ReadPolicyInputs(ctx context.Context, tx *sql.Tx) (viewerpolicy.Inputs, err
 	}
 	defer rows.Close()
 	in := viewerpolicy.Inputs{}
+	in.Field(ratingRule)
 	for rows.Next() {
 		var raw string
 		if err := rows.Scan(&raw); err != nil {

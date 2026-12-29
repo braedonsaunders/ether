@@ -1264,15 +1264,15 @@ func TestPluginAudioBranchingPlayQueueAndFixes756(t *testing.T) {
 		t.Fatalf("empty shells artist expanded %d albums, want <= %d", albumExpands, maxGrandchildAlbumExpands)
 	}
 
-	// 2. PR #756 fix 4: POST /playQueues accepts type=music as well as type=audio; rejects type=photo.
+	// 2. PR #756 fix 4: POST /playQueues accepts type=music as well as type=audio; rejects an unknown type.
 	albumURI := "server://" + machineID + "/com.plexapp.plugins.library/library/metadata/" + albumKey.String()
 	musicTypeRec := f.request(t, http.MethodPost, "/playQueues?type=music&uri="+url.QueryEscape(albumURI), headers)
 	if musicTypeRec.Code != http.StatusOK {
 		t.Fatalf("POST /playQueues?type=music status=%d body=%s", musicTypeRec.Code, musicTypeRec.Body.String())
 	}
-	photoTypeRec := f.request(t, http.MethodPost, "/playQueues?type=photo&uri="+url.QueryEscape(albumURI), headers)
-	if photoTypeRec.Code != http.StatusBadRequest {
-		t.Fatalf("POST /playQueues?type=photo status=%d, want 400", photoTypeRec.Code)
+	otherTypeRec := f.request(t, http.MethodPost, "/playQueues?type=book&uri="+url.QueryEscape(albumURI), headers)
+	if otherTypeRec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /playQueues?type=book status=%d, want 400", otherTypeRec.Code)
 	}
 
 	// 3. PR #756 fix 6: 4-level plugin container (league -> season -> round -> match) queues matches

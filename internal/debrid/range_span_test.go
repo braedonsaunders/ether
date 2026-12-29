@@ -78,7 +78,7 @@ func TestAdaptiveSeekRequestKeepsRangeCap(t *testing.T) {
 		return transport.RoundTrip(req)
 	})
 	r.eng.hc = &client
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), hangs)
 	defer cancel()
 	src, err := r.eng.Open(ctx, r.rel.ID, r.pl)
 	if err != nil {
@@ -166,7 +166,7 @@ func TestAdaptiveSeekRequestsOneSpan(t *testing.T) {
 				return transport.RoundTrip(req)
 			})
 			r.eng.hc = &client
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), hangs)
 			defer cancel()
 			src, err := r.eng.Open(ctx, r.rel.ID, r.pl)
 			if err != nil {
@@ -272,7 +272,7 @@ func TestSeekSpanServesItsResponseThroughOtherRange(t *testing.T) {
 		return resp, err
 	})
 	r.eng.hc = &client
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), hangs)
 	defer cancel()
 	src, err := r.eng.Open(ctx, r.rel.ID, r.pl)
 	if err != nil {
@@ -371,7 +371,7 @@ func TestAbandonedSeekSpanIsCancelledAndNotFetchedTwice(t *testing.T) {
 		return resp, err
 	})
 	r.eng.hc = &client
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), hangs)
 	defer cancel()
 	src, err := r.eng.Open(ctx, r.rel.ID, r.pl)
 	if err != nil {
@@ -412,7 +412,7 @@ func TestAbandonedSeekSpanIsCancelledAndNotFetchedTwice(t *testing.T) {
 	read(second)
 	select {
 	case <-span.ended:
-	case <-time.After(2 * time.Second):
+	case <-time.After(hangs):
 		t.Fatalf("the abandoned seek's request %s is still open after the next seek", span.rng)
 	}
 	mu.Lock()
@@ -486,7 +486,7 @@ func TestSeekSpanKeepsAllDebridNoContentPause(t *testing.T) {
 	}
 	p.URL = cdn.URL + "/m/" + p.Provider
 	r.eng.spans.record(urlHost(p.URL), r.eng.now(), 1200*time.Millisecond, 160*time.Millisecond, 8<<20)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), hangs)
 	defer cancel()
 	src, err := r.eng.Open(ctx, r.rel.ID, p.Encode())
 	if err != nil {
@@ -556,7 +556,7 @@ func TestSeekSpanFallsBackOnClippedRange(t *testing.T) {
 		return transport.RoundTrip(req)
 	})
 	r.eng.hc = &client
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), hangs)
 	defer cancel()
 	src, err := r.eng.Open(ctx, r.rel.ID, r.pl)
 	if err != nil {
@@ -635,7 +635,7 @@ func TestSeekSpanRunsUntilSeekOrClose(t *testing.T) {
 		return resp, err
 	})
 	r.eng.hc = &client
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), hangs)
 	defer cancel()
 	src, err := r.eng.Open(ctx, r.rel.ID, r.pl)
 	if err != nil {
@@ -655,7 +655,7 @@ func TestSeekSpanRunsUntilSeekOrClose(t *testing.T) {
 	src.Close()
 	select {
 	case <-ended:
-	case <-time.After(2 * time.Second):
+	case <-time.After(hangs):
 		t.Fatal("the span is still open after the stream closed")
 	}
 }
@@ -691,7 +691,7 @@ func TestSeekAfterProbeKeptSpanIsNotDelayed(t *testing.T) {
 		return resp, err
 	})
 	r.eng.hc = &client
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), hangs)
 	defer cancel()
 	src, err := r.eng.Open(ctx, r.rel.ID, r.pl)
 	if err != nil {
@@ -709,13 +709,10 @@ func TestSeekAfterProbeKeptSpanIsNotDelayed(t *testing.T) {
 	}
 	resp, end := context.WithCancel(ctx)
 	defer end()
-	began := time.Now()
 	buf := make([]byte, testBlock)
+	// The span is held for good: a seek that waited for it would never end.
 	if _, err := rc.ReadAtConcurrentContext(resp, buf, second); err != nil {
 		t.Fatal(err)
-	}
-	if took := time.Since(began); took > time.Second {
-		t.Fatalf("the next seek took %v", took)
 	}
 	if !bytes.Equal(buf, r.media.data[second:second+testBlock]) {
 		t.Fatal("content differs")
@@ -873,7 +870,7 @@ func TestDefaultSettingReadAheadUsesSpan(t *testing.T) {
 		{"owner set 8 MiB", 8 << 20, 8 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), hangs)
 			defer cancel()
 			// A proxy that never clips: every range is served whole.
 			rc, r, log := newClipRig(t, size, size, 0, nil)

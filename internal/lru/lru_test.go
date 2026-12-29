@@ -3,6 +3,8 @@ package lru
 import (
 	"slices"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestEntryBoundEvictsLeastRecentlyUsed(t *testing.T) {
@@ -74,4 +76,24 @@ func TestRemoveFuncAndClear(t *testing.T) {
 	if c.Len() != 0 || c.Cost() != 0 {
 		t.Fatal("Clear")
 	}
+}
+
+func TestRemoveUnused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New(Options[string, int]{Cost: func(string, int) int64 { return 1 }})
+		c.Add("old", 1)
+		c.Add("got", 1)
+		c.Add("put again", 1)
+		time.Sleep(time.Minute)
+		c.Get("got")
+		c.Add("put again", 2)
+		c.Peek("old")
+		if n := c.RemoveUnused(time.Minute); n != 1 || c.Contains("old") || c.Len() != 2 || c.Cost() != 2 {
+			t.Fatalf("removed %d, %d left", n, c.Len())
+		}
+		time.Sleep(time.Minute)
+		if n := c.RemoveUnused(time.Minute); n != 2 || c.Len() != 0 || c.Cost() != 0 {
+			t.Fatalf("removed %d, %d left", n, c.Len())
+		}
+	})
 }

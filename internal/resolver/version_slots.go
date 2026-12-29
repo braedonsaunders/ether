@@ -109,7 +109,7 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 		plex := positionalMenu(req)
 		slots, err := s.versionSlots(ctx, req, limit, false)
 		search, complete := s.searchEntry(searchCacheKey(s.titleSearchRequest(req.Title)))
-		if complete && search.completeForVersionSlots() {
+		if complete && search.completeForVersionSlots(s.sourcesFor(ctx, req)) {
 			slots = slices.DeleteFunc(slots, func(slot core.ReleaseVariant) bool {
 				return !slot.Auto && !slices.ContainsFunc(cached, func(v core.ReleaseVariant) bool { return v.ID == slot.ID })
 			})
@@ -159,13 +159,13 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 			return nil, err
 		}
 		searchExpires := s.detailSearchExpiry(ctx, req)
-		versions, fresh, err := s.detailVariantRead(ctx, req, limit, key, searchExpires)
+		versions, fresh, current, err := s.detailVariantRead(ctx, req, limit, key, searchExpires)
 		if err != nil {
 			return versions, err
 		}
 		versions = s.filterCachedLocalVariants(ctx, req, versions)
 		if positionalMenu(req) {
-			if len(versions) == 0 || (!fresh && !s.detailSnapshotCurrent(key, searchExpires)) {
+			if len(versions) == 0 || !current {
 				// A stable menu gets the same layout on every read. A snapshot
 				// of the same release set lists the same rows however old
 				// it is (the worker refreshes its labels in the background);
@@ -177,7 +177,7 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 			}
 		} else if core.ColdDetail(ctx, req.Title.Key) {
 			entry, found := s.searchEntry(searchCacheKey(s.titleSearchRequest(req.Title)))
-			searchWarm := found && entry.completeForVersionSlots()
+			searchWarm := found && entry.completeForVersionSlots(s.sourcesFor(ctx, req))
 			if !fresh || len(versions) == 0 || versions[0].Release.ID == versions[0].ID {
 				// The already-cached search or a native local file can supply tracks
 				// before a background version snapshot exists. Plugin ranking remains
@@ -186,10 +186,11 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 				for _, r := range s.nativeLocalFilesFor(ctx, req) {
 					results = withRelease(results, r)
 				}
-				// A remembered or played source can be ranked even if the
-				// search cache is empty. Keep plugin ranking off this path.
+				// A pinned, remembered or played source can be ranked even if
+				// the search cache is empty. Keep plugin ranking off this path.
+				_, pinned := s.PinFor(req.Title.Key)
 				if searchWarm || len(results) > 0 || req.PlayedRelease != "" ||
-					s.viewerTitleChoiceForResolve(ctx, req, nil) != nil {
+					(pinned && !req.Client.Download) || s.viewerTitleChoiceForResolve(ctx, req, nil) != nil {
 					dec := decideProfile(s.qualityCfg(), req.Client, req.User, titleTarget(req.Title, s.membershipFor(ctx, req.Title)))
 					if !usesPluginRanking(dec.profile) {
 						if cached, err := s.versionSlotsWithSavedResults(ctx, req, limit, true, results, nil, searchWarm); err == nil && len(cached) > 0 {
@@ -225,10 +226,12 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 			versions = mergeDiscVariants(versions, s.currentDiscVariants(ctx, req, limit))
 			versions = s.retainDiscVariants(ctx, req, limit, versions)
 		}
-		// The provider's cache verdict can change while the ranked menu is cached.
+		// The provider's cache verdict can change while the ranked menu is cached,
+		// and a copy can fail.
 		for j := range versions {
 			v := &versions[j]
-			if v.Release.Protocol == core.ProtocolTorrent || v.DiscFormat != "" {
+			listed := !v.Auto && v.Release.ID != "" && !strings.HasPrefix(v.Release.ID, core.VersionSelectorPrefix)
+			if v.Release.Protocol == core.ProtocolTorrent || v.DiscFormat != "" || listed && s.VersionSourceUnavailable(req.Title.Key, v.Release) {
 				v.Availability, v.AvailabilityNote = s.classifyVariantAvailability(ctx, req.Title.Key, v.Release, false, true)
 			} else if positionalMenu(req) {
 				v.Availability, v.AvailabilityNote = s.promoteVaultVersionAvailability(req, v.Release, v.Availability, v.AvailabilityNote)
@@ -543,10 +546,10 @@ func (s *Service) evalVersionSlots(ctx context.Context, req core.ResolveRequest,
 				searchExpires = s.detailSearchExpiry(ctx, req)
 			}
 		}
-		key := searchCacheKey(search)
+		key, sources := searchCacheKey(search), s.sourcesFor(ctx, req)
 		entry, ok := s.searchEntry(key)
 		var live []core.Release
-		if (!ok || !entry.completeForVersionSlots()) && allowLive {
+		if (!ok || !entry.completeForVersionSlots(sources)) && allowLive {
 			live = s.peekLiveSearch(key)
 			// The search publishes its cache entry before retiring the live
 			// search. Recheck after sampling live so that a refill finishing
@@ -555,7 +558,7 @@ func (s *Service) evalVersionSlots(ctx context.Context, req core.ResolveRequest,
 		}
 		if ok {
 			results = slices.Clone(entry.results)
-			searchWarm = entry.completeForVersionSlots()
+			searchWarm = entry.completeForVersionSlots(sources)
 			if searchWarm {
 				if !positional {
 					searchExpires = entry.expires
@@ -597,7 +600,7 @@ func (s *Service) evalVersionSlots(ctx context.Context, req core.ResolveRequest,
 // (detailSearchExpiry). Before the set is known Auto is listed alone.
 func (s *Service) positionalLocalMenu(ctx context.Context, req core.ResolveRequest, limit int, key [32]byte, stamp time.Time) ([]core.ReleaseVariant, error) {
 	entry, found := s.searchEntry(searchCacheKey(s.titleSearchRequest(req.Title)))
-	searchWarm := found && entry.completeForVersionSlots()
+	searchWarm := found && entry.completeForVersionSlots(s.sourcesFor(ctx, req))
 	var results []core.Release
 	if found {
 		results = slices.Clone(entry.results)
@@ -677,7 +680,7 @@ func (s *Service) positionalRows(ctx context.Context, req core.ResolveRequest) (
 	req.Client = dec.caps
 	langs := s.languageVersionLanguages(dec.profile, req.User)
 	entry, found := s.searchEntry(searchCacheKey(s.titleSearchRequest(req.Title)))
-	pool := s.positionalMenuPool(ctx, req, dec.profile, langs, nil, found && entry.completeForVersionSlots())
+	pool := s.positionalMenuPool(ctx, req, dec.profile, langs, nil, found && entry.completeForVersionSlots(s.playSources(dec.profile)))
 	plan, picks := s.positionalMenuPicks(dec.profile, menuRequest(req), core.MaxVariants, langs, pool.rows, pool.anchor)
 	return pool, dec.profile, plan, picks
 }
@@ -2665,6 +2668,7 @@ func (s *Service) DiscVariants(ctx context.Context, req core.ResolveRequest, exa
 	// The broker validates the selected source during open. Here an eligible
 	// offer is enough to proceed while slower indexers finish discovery.
 	discProfile := s.ProfileForTitle(ctx, req.Client, req.User, req.Title)
+	search.Sources = s.playSources(discProfile)
 	prep := &searchPreparation{ctx: ctx, svc: s, req: req, search: search, profile: discProfile, seen: make(map[string]bool)}
 	offersFor := func(results []core.Release) ([]core.ReleaseVariant, error) {
 		if exact != "" {

@@ -299,8 +299,9 @@ func (d *Dictionarry) fetchAndCompile(ctx context.Context) (*dictionarryCatalog,
 }
 
 type dictionarryOp struct {
-	seq int
-	sql string
+	seq  int
+	file string
+	sql  string
 }
 
 func compileDictionarryArchive(ctx context.Context, archiveBytes []byte) (*dictionarryCatalog, error) {
@@ -397,7 +398,7 @@ func compileDictionarryArchiveForDB(ctx context.Context, archiveBytes []byte, db
 				return nil, fmt.Errorf("%w: SQL operations exceed size limit", ErrDictionarryUnavailable)
 			}
 			totalSQL += int64(len(sqlBytes))
-			ops = append(ops, dictionarryOp{seq: seq, sql: string(sqlBytes)})
+			ops = append(ops, dictionarryOp{seq: seq, file: clean, sql: string(sqlBytes)})
 		}
 	}
 
@@ -432,6 +433,10 @@ func compileDictionarryArchiveForDB(ctx context.Context, archiveBytes []byte, db
 		return err
 	})
 	if err != nil {
+		var op *store.SQLiteDataOperationError
+		if errors.As(err, &op) {
+			return nil, fmt.Errorf("%w: %q: %w", ErrDictionarryUnavailable, ops[op.Index].file, err)
+		}
 		return nil, fmt.Errorf("%w: %w", ErrDictionarryUnavailable, err)
 	}
 	return catalog, nil
@@ -457,6 +462,8 @@ type dictionarryQualityItem struct {
 	name    string
 	group   bool
 	members []string
+	enabled bool
+	until   bool // upgrades stop here
 }
 
 const (
@@ -755,20 +762,21 @@ func (r *dictionarryReader) qualities() (map[string][]dictionarryQualityItem, er
 
 	qualities := map[string][]dictionarryQualityItem{}
 	err = r.read("profile qualities", `
-        SELECT quality_profile_name, COALESCE(quality_name, ''), COALESCE(quality_group_name, '')
-        FROM quality_profile_qualities WHERE enabled = 1 ORDER BY quality_profile_name, position, id
+        SELECT quality_profile_name, COALESCE(quality_name, ''), COALESCE(quality_group_name, ''), enabled, upgrade_until
+        FROM quality_profile_qualities WHERE enabled = 1 OR upgrade_until = 1 ORDER BY quality_profile_name, position, id
     `, 8192, func(rows *sql.Rows) error {
 		var profile, name, group string
-		if err := r.scan(rows, &profile, &name, &group); err != nil {
+		var enabled, until int
+		if err := r.scan(rows, &profile, &name, &group, &enabled, &until); err != nil {
 			return err
 		}
 		if len(qualities[profile]) >= 128 {
 			return errors.New("too many profile qualities")
 		}
 		if group != "" {
-			qualities[profile] = append(qualities[profile], dictionarryQualityItem{name: group, group: true, members: members[groupKey{profile, group}]})
+			qualities[profile] = append(qualities[profile], dictionarryQualityItem{name: group, group: true, members: members[groupKey{profile, group}], enabled: enabled != 0, until: until != 0})
 		} else if name != "" {
-			qualities[profile] = append(qualities[profile], dictionarryQualityItem{name: name})
+			qualities[profile] = append(qualities[profile], dictionarryQualityItem{name: name, enabled: enabled != 0, until: until != 0})
 		}
 		return nil
 	})
@@ -789,9 +797,19 @@ func (r *dictionarryReader) buildImport(
 		Items   []string `json:"items,omitempty"`
 	}
 	var items []starrItem
+	cutoff := ""
 	for _, qi := range qItems {
 		if err := r.charge(6*(len(qi.name)+len(apiMap[qi.name])) + 32); err != nil {
 			return QualityImport{}, false, err
+		}
+		if qi.until {
+			cutoff = qi.name
+			if api := apiMap[qi.name]; api != "" && !qi.group {
+				cutoff = api
+			}
+		}
+		if !qi.enabled {
+			continue
 		}
 		if qi.group {
 			var members []string
@@ -831,6 +849,9 @@ func (r *dictionarryReader) buildImport(
 		"minUpgradeFormatScore": p.incrementScore,
 		"items":                 items,
 		"formatItems":           formatItems,
+	}
+	if cutoff != "" {
+		payload["cutoff"] = cutoff
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

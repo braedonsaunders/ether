@@ -314,6 +314,10 @@ func kindFailureReason(err error) string {
 	if isPermanentReleaseFailure(err) {
 		return core.ErrReleaseRejected.Error()
 	}
+	var unavailable *core.SourceUnavailableError
+	if errors.As(err, &unavailable) {
+		return unavailable.Reason
+	}
 	return core.ErrSourceUnavailable.Error()
 }
 
@@ -422,7 +426,7 @@ func (r *KindResolver) emptyKindResolve(ctx context.Context, rec pluginitems.Kin
 		return kindResolveResult{}, err
 	}
 	if state.indexerLookupLimitHit() {
-		return kindResolveResult{}, core.ErrSourceUnavailable
+		return kindResolveResult{}, core.SourceUnavailable("the plugin reached its indexer search limit")
 	}
 	if state.hasPending() {
 		if state.playbackCtx != nil {

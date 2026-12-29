@@ -239,6 +239,21 @@ func TestSlotterFlush(t *testing.T) {
 	if got := slotLog(sl.flush(true)); got != "1:[8.000] 2=1" {
 		t.Errorf("flush: %s", got)
 	}
+	// What a source declares past its last frames repeats them once a run got
+	// there. A source that broke off before them ends the same way and fills nothing.
+	for _, tc := range []struct {
+		end  float64
+		want string
+	}{{14.5, "2:[10.000] 3=2 4=2 5=2 6=2"}, {9.5, "1:[5.000]"}} {
+		sl = newSlotter(0, 5*time.Second, 7, 0)
+		sl.lastMedia = 2
+		for at := 0.0; at < tc.end; at += 5 {
+			feed(sl, [2]float64{at, min(at+4.5, tc.end)})
+		}
+		if got := slotLog(sl.flush(true)); got != tc.want {
+			t.Errorf("input ends at %.1f s: %s, want %s", tc.end, got, tc.want)
+		}
+	}
 	// A stopped run drops its partial segment.
 	sl = newSlotter(0, 5*time.Second, 10, 0)
 	feed(sl, [2]float64{0, 2})

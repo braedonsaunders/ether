@@ -206,18 +206,23 @@ func (p *scheduleBroadcastPlanner) planWorker() {
 		case now := <-p.requests:
 			c := p.s.personalChannel(p.workerCtx, p.channel, &p.user)
 			var ps []Programme
+			var err error
 			if c.Personal != nil {
-				ps, _ = p.s.programmes(p.workerCtx, c, now, now.Add(12*time.Minute))
+				ps, err = p.s.programmes(p.workerCtx, c, now, now.Add(12*time.Minute))
+				if errors.Is(err, errVirtualGuidePreparing) {
+					err = nil // an answer: there is no plan
+				}
 				if welcome, ok := p.s.personalWelcome(c, now); ok {
 					ps = append([]Programme{welcome}, ps...)
 				}
 			} else {
 				ps = p.s.snapshotBroadcastSchedule(p.workerCtx, c, now, now.Add(12*time.Minute), true)
 			}
-			for i := range ps {
-				if ps[i].policyTag == nil {
-					ps[i].policyTag = p.s.programmePolicy(p.workerCtx, ps[i])
-				}
+			if err == nil {
+				err = p.s.tagProgrammes(p.workerCtx, ps)
+			}
+			if err != nil {
+				continue // no answer: the plan read last goes on
 			}
 			p.mu.Lock()
 			p.window = ps
@@ -378,7 +383,7 @@ func (p *scheduleBroadcastPlanner) programme(programme Programme, plannedAt ...t
 			if path == "" {
 				return nil, nil, core.ErrNotAvailable
 			}
-			decoder, err := p.runner.StartDecoder(ctx, transcode.DecoderRequest{SessionID: "reel-" + programme.Item.ReelClipID, InputURL: path, Format: p.format})
+			decoder, err := p.runner.StartDecoder(ctx, transcode.DecoderRequest{SessionID: "reel-" + programme.Item.ReelClipID, InputURL: path, Offset: p.clipOffset(programme), Format: p.format})
 			return decoder, nil, err
 		}
 		if programme.Item.Slate != "" {
@@ -414,6 +419,20 @@ func (p *scheduleBroadcastPlanner) programme(programme Programme, plannedAt ...t
 		return p.openProgrammeSources(ctx, c, programme, plan, plannedAt)
 	}
 	return plan
+}
+
+// clipOffset is where a commercial is by now, for a channel opened in its
+// middle. One that is all but over plays from its beginning until its time is up.
+func (p *scheduleBroadcastPlanner) clipOffset(clip Programme) time.Duration {
+	now := p.s.o.Now()
+	if p.joinAt.After(now) {
+		now = p.joinAt
+	}
+	offset := clip.Offset(now)
+	if clip.End.Sub(clip.Start)-offset < time.Second {
+		return 0
+	}
+	return offset
 }
 
 // movesUpLocked reports that the next programme starts early when there is no copy

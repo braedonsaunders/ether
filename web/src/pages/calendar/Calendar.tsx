@@ -1,5 +1,6 @@
 import { Button, Popover, buttonVariants, cn } from "@braedonsaunders/appkit-ui";
 import {
+  Archive,
   CalendarDays,
   ChevronLeft,
   ChevronRight,
@@ -21,17 +22,18 @@ import { Segmented } from "../../components/fields";
 import { ErrorPanel } from "../../components/feedback";
 import { ToolbarPicker } from "../../components/ToolbarPicker";
 import { Workspace } from "../../components/workspace";
-import { t, tn } from "../../i18n";
+import { t, tc, tn } from "../../i18n";
 import { usePageTitle } from "../../lib/document-title";
 import { useAsync, useInterval, useMediaQuery } from "../../lib/hooks";
 import { TitleInspector } from "../libraries/browser/TitleInspector";
 import { AgendaView } from "./AgendaView";
 import { DayList } from "./DayList";
 import { MonthView } from "./MonthView";
-import { EmptyNote, StateDot } from "./parts";
+import { EmptyNote, KeptIcon, StateDot } from "./parts";
 import { Spotlight } from "./Spotlight";
 import { WeekView } from "./WeekView";
 import {
+  KEPT_META,
   STATE_META,
   addDays,
   calendarApi,
@@ -48,6 +50,7 @@ import {
   type CalendarViewer,
   type EntryState,
   type Filters,
+  type KeptState,
   type MoviePolicy,
   type Types,
   type View,
@@ -107,7 +110,13 @@ export default function Calendar() {
     movies: (["popular", "watchlist", "hidden"].includes(params.get("movies") ?? "")
       ? params.get("movies")
       : "foryou") as MoviePolicy,
+    kept: params.get("kept") === "only",
   };
+  const filtered =
+    filters.viewer !== "all" ||
+    filters.types !== "all" ||
+    filters.movies !== "foryou" ||
+    filters.kept;
   const titleKey = params.get("title");
 
   const first = weekStartDay();
@@ -143,7 +152,7 @@ export default function Calendar() {
     [goDate, view, anchor],
   );
 
-  const filterKey = [filters.viewer, filters.types, filters.movies];
+  const filterKey = [filters.viewer, filters.types, filters.movies, filters.kept];
   const nextEnd = addDays(today, 13);
   const state = useAsync(
     (signal) => calendarApi.load(from, to, filters, signal),
@@ -183,6 +192,13 @@ export default function Calendar() {
     () => new Map<number, CalendarViewer>(viewerList.map((v) => [v.id, v])),
     [viewerList],
   );
+  // Nor is whether anything is kept: the filter stays where it is while a period loads.
+  const kept = data?.kept ?? nextData?.kept;
+  const loaded = Boolean(data ?? nextData);
+  const [lastKept, setLastKept] = useState(false);
+  useEffect(() => {
+    if (loaded) setLastKept(Boolean(kept));
+  }, [loaded, kept]);
   const byDay = useMemo(() => groupByDay(data?.entries ?? []), [data]);
 
   // Month keyboard focus: the anchor's day, or today when it is in view.
@@ -217,7 +233,8 @@ export default function Calendar() {
   }, [step, goDate, goView, today, titleKey]);
 
   const isCurrent = anchor === today;
-  const emptyHousehold = data && data.entries.length === 0 && data.shows === 0 && !data.warming;
+  const emptyHousehold =
+    data && data.entries.length === 0 && data.shows === 0 && !data.kept && !data.warming;
 
   let body: ReactNode;
   if (state.error) {
@@ -228,7 +245,12 @@ export default function Calendar() {
     );
   } else if (!data) {
     body = <Skeleton view={view} />;
-  } else if (emptyHousehold && filters.viewer === "all" && filters.types === "all") {
+  } else if (
+    emptyHousehold &&
+    filters.viewer === "all" &&
+    filters.types === "all" &&
+    !filters.kept
+  ) {
     body = (
       <EmptyNote icon={<CalendarDays size={26} />} title={t("Nothing on the calendar yet")}>
         <div className="flex flex-wrap justify-center gap-2">
@@ -261,7 +283,7 @@ export default function Calendar() {
           onSelectDay={setSelectedDay}
           onOpen={open}
         />
-        <Legend />
+        <Legend kept={data.kept} />
       </>
     );
   } else if (view === "week") {
@@ -285,6 +307,22 @@ export default function Calendar() {
       hint: v.owner ? t("Owner") : undefined,
     })),
   ];
+
+  // Without anything kept there is nothing to choose, except to leave the filter.
+  const keptToggle =
+    (loaded ? kept : lastKept) || filters.kept ? (
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        aria-pressed={filters.kept}
+        className={cn(isPhone && "w-full", filters.kept && "border-primary/40 bg-primary-subtle")}
+        onClick={() => update({ kept: filters.kept ? null : "only" })}
+      >
+        <Archive size={14} aria-hidden />
+        {tc("kept titles", "Kept")}
+      </Button>
+    ) : null;
 
   const dayEntries = selectedDay ? (byDay.get(selectedDay) ?? []) : [];
   const titleInspector = titleKey ? (
@@ -399,13 +437,7 @@ export default function Calendar() {
                   type="button"
                   size="sm"
                   variant="outline"
-                  className={cn(
-                    "shrink-0",
-                    (filters.viewer !== "all" ||
-                      filters.types !== "all" ||
-                      filters.movies !== "foryou") &&
-                      "border-primary/40 bg-primary-subtle",
-                  )}
+                  className={cn("shrink-0", filtered && "border-primary/40 bg-primary-subtle")}
                   onClick={() => setFilterOpen(true)}
                 >
                   <SlidersHorizontal size={14} aria-hidden />
@@ -418,13 +450,13 @@ export default function Calendar() {
                   title={t("Filters")}
                   footer={
                     <div className="flex items-center justify-between gap-2">
-                      {filters.viewer !== "all" ||
-                      filters.types !== "all" ||
-                      filters.movies !== "foryou" ? (
+                      {filtered ? (
                         <Button
                           size="sm"
                           variant="ghost"
-                          onClick={() => update({ viewer: null, types: null, movies: null })}
+                          onClick={() =>
+                            update({ viewer: null, types: null, movies: null, kept: null })
+                          }
                         >
                           {t("Reset")}
                         </Button>
@@ -514,6 +546,7 @@ export default function Calendar() {
                         />
                       </div>
                     ) : null}
+                    {keptToggle}
                   </div>
                 </Drawer>
               </>
@@ -576,6 +609,7 @@ export default function Calendar() {
                     menuClassName="w-80 max-w-[calc(100vw-2rem)]"
                   />
                 ) : null}
+                {keptToggle}
               </>
             )}
           </div>
@@ -646,7 +680,7 @@ export default function Calendar() {
   );
 }
 
-function Legend() {
+function Legend({ kept }: { kept?: boolean }) {
   const states: EntryState[] = ["available", "today", "upcoming", "unavailable"];
   return (
     <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-t border-border bg-surface px-3 py-2 sm:px-5">
@@ -666,6 +700,14 @@ function Legend() {
       <span className="flex items-center gap-1.5 text-[11px] text-fg-muted">
         <span className="size-1.5 rounded-full bg-danger" aria-hidden /> {t("Finale")}
       </span>
+      {kept
+        ? (Object.keys(KEPT_META) as KeptState[]).map((s) => (
+            <span key={s} className="flex items-center gap-1.5 text-[11px] text-fg-muted">
+              <KeptIcon state={s} />
+              {`${tc("kept titles", "Kept")}: ${KEPT_META[s].label}`}
+            </span>
+          ))
+        : null}
     </div>
   );
 }

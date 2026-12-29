@@ -39,7 +39,7 @@ func TestMissingArticleMidPlayIsTiedToTheProviders(t *testing.T) {
 	}
 	k := put("idx1")
 	a.streamScopes.note(k, a.fetcher) // the stream opens
-	a.vaultStreamOptions(config.Config{}).OnMissing(vaultStreamPrefix + string(k))
+	a.vaultStreamOptions(config.Config{}).OnMissing(vaultStreamPrefix+string(k), "m1@x")
 	scope, _ := a.fetcher.Scope()
 	if o, err := v.(vault.OutcomeReader).Outcome(ctx, k); err != nil || o.Health != vault.HealthDead || o.Scope != vault.PlaybackScopePrefix+scope {
 		t.Fatalf("after a missing article: %+v (%v)", o, err)
@@ -79,7 +79,7 @@ func TestMissingArticleAfterAProviderChangeHasNoScope(t *testing.T) {
 	providers[0].Host = "127.0.0.2"
 	a.fetcher.Update(providers)
 	a.syncProviderScope()
-	a.vaultStreamOptions(config.Config{}).OnMissing(vaultStreamPrefix + string(k))
+	a.vaultStreamOptions(config.Config{}).OnMissing(vaultStreamPrefix+string(k), "m1@x")
 	if o, err := v.(vault.OutcomeReader).Outcome(ctx, k); err != nil || o.Health != vault.HealthDead || o.Scope != "" {
 		t.Fatalf("after a miss from before the change: %+v (%v)", o, err)
 	}
@@ -288,7 +288,7 @@ func TestHealthyReadClearsOnlyAMidPlayDead(t *testing.T) {
 	}
 	opts := a.vaultStreamOptions(config.Config{})
 	a.streamScopes.note(k, a.fetcher)
-	opts.OnMissing(vaultStreamPrefix + string(k))
+	opts.OnMissing(vaultStreamPrefix+string(k), "m1@x")
 	opts.OnHealthy(vaultStreamPrefix + string(k))
 	if o, err := v.(vault.OutcomeReader).Outcome(ctx, k); err != nil || o.Health != vault.HealthOK {
 		t.Fatalf("a healthy read after a mid-play miss: %+v (%v)", o, err)

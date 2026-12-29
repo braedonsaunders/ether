@@ -45,6 +45,32 @@ func (f *Fetcher) HasServingProvider() bool {
 	return false
 }
 
+// WaitRest waits for the first account to end a rest it takes after failures. It
+// reports false at once when none rests, or when ctx ends before that rest does.
+func (f *Fetcher) WaitRest(ctx context.Context) bool {
+	if f == nil || ctxErr(ctx) != nil {
+		return false
+	}
+	f.mu.RLock()
+	pools := append([]*pool(nil), f.pools...)
+	f.mu.RUnlock()
+	var first *pool
+	var soonest time.Duration
+	for _, p := range pools {
+		_, _, rests, wait, _, _ := p.backoffWait()
+		if rests && (first == nil || wait < soonest) {
+			first, soonest = p, wait
+		}
+	}
+	if first == nil {
+		return false
+	}
+	if end, limited := ctx.Deadline(); limited && time.Until(end) < soonest {
+		return false
+	}
+	return first.brk.waitReady(ctx) == nil
+}
+
 // WaitProviderBackoff waits until at least one provider able to serve
 // messageID leaves backoff (or returns an idle connection), or until no
 // non-disabled provider remains, or ctx ends. It returns ok=true when the

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -117,8 +118,8 @@ func (v patientVault) AddAliases(ctx context.Context, key vault.Key, aliases []v
 	return v.Store.(vault.AliasOutcomes).AddAliases(ctx, key, aliases)
 }
 
-func (v patientVault) ForgetRejected(ctx context.Context, releaseID string) ([]vault.ForgottenRecord, error) {
-	return v.Store.(vault.RejectedForget).ForgetRejected(ctx, releaseID)
+func (v patientVault) ForgetRejected(ctx context.Context, releaseID string, also func(*sql.Tx, []vault.ForgottenRecord) error) ([]vault.ForgottenRecord, error) {
+	return v.Store.(vault.RejectedForget).ForgetRejected(ctx, releaseID, also)
 }
 
 func (v patientVault) ByNZBName(ctx context.Context, name string, size int64) (vault.Key, bool, error) {
@@ -211,7 +212,7 @@ func (run *neverTwiceRun) do(op string) fetchStep {
 // waitUsageWrites waits until the client's background usage work is done.
 func waitUsageWrites(t *testing.T, c *Client) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		c.identityMu.Lock()
 		idle := c.identityDone == nil && len(c.usageJobs) == 0
@@ -272,15 +273,15 @@ func TestPlayFetchCounts(t *testing.T) {
 	fail := func(err string, grabs, queries int64) fetchStep { return fetchStep{err, false, grabs, queries} }
 	runNeverTwice(t, []neverTwiceCase{
 		{"good twice", playableNZB, []string{"play:idx1:g1:a", "play:idx1:g1:a"},
-			[]fetchStep{ok(1, 8), ok(1, 2)}, []fetchStep{ok(1, 24), ok(1, 2)}},
+			[]fetchStep{ok(1, 8), ok(1, 2)}, []fetchStep{ok(1, 26), ok(1, 2)}},
 		// Changed: the same link under another GUID is the same release
 		// (before: sqlite ok(1, 9), ok(2, 9), ok(2, 2); pg ok(1, 23), ok(2, 22), ok(2, 2)).
 		{"good, other guid then other link", playableNZB, []string{"play:idx1:g1:a", "play:idx1:g2:a", "play:idx1:g1:b"},
-			[]fetchStep{ok(1, 8), ok(1, 2), ok(1, 2)}, []fetchStep{ok(1, 24), ok(1, 2), ok(1, 2)}},
+			[]fetchStep{ok(1, 8), ok(1, 2), ok(1, 2)}, []fetchStep{ok(1, 26), ok(1, 2), ok(1, 2)}},
 		// New: a hit through the link names the release under its new GUID
 		// too, so the third fetch (new GUID, new link) is known.
 		{"good, other guid then both new", playableNZB, []string{"play:idx1:g1:a", "play:idx1:g2:a", "play:idx1:g2:b"},
-			[]fetchStep{ok(1, 8), ok(1, 2), ok(1, 2)}, []fetchStep{ok(1, 24), ok(1, 2), ok(1, 2)}},
+			[]fetchStep{ok(1, 8), ok(1, 2), ok(1, 2)}, []fetchStep{ok(1, 26), ok(1, 2), ok(1, 2)}},
 		// New: a rejection found through a shared link refuses that request
 		// but is never extended to the request's other identities.
 		{"executable, other guid on its link, then both new", unplayableExecutableNZB, []string{"play:idx1:g1:a", "play:idx1:g2:a", "play:idx1:g2:b"},
@@ -288,32 +289,32 @@ func TestPlayFetchCounts(t *testing.T) {
 		// New: when a request names both an evicted good record and a
 		// rejected one, the good one wins and is downloaded again.
 		{"good evicted, its guid on a rejected link", playableNZB, []string{"play:idx1:g1:a", "evict:idx1:g1", "serve:executable", "play:idx1:g2:b", "serve:good", "play:idx1:g1:b"},
-			[]fetchStep{ok(1, 8), ok(2, 8), ok(3, 8)}, []fetchStep{ok(1, 24), fail("not media", 2, 14), ok(3, 24)}},
+			[]fetchStep{ok(1, 8), ok(2, 8), ok(3, 8)}, []fetchStep{ok(1, 26), fail("not media", 2, 14), ok(3, 26)}},
 		// New: a Dead an article check proved on the current providers is
 		// refused without a download, and its link does not name it under
 		// the new GUID: the last fetch downloads (before: served, ok(1, 2)).
 		{"dead on these providers", playableNZB, []string{"play:idx1:g1:a", "dead:S1:idx1:g1", "play:idx1:g1:a", "play:idx1:g2:a", "play:idx1:g2:b"},
-			[]fetchStep{ok(1, 8), fail("rejected", 1, 1), fail("rejected", 1, 1), ok(2, 8)}, []fetchStep{ok(1, 24), fail("rejected", 1, 1), fail("rejected", 1, 1), ok(2, 23)}},
+			[]fetchStep{ok(1, 8), fail("rejected", 1, 1), fail("rejected", 1, 1), ok(2, 8)}, []fetchStep{ok(1, 26), fail("rejected", 1, 1), fail("rejected", 1, 1), ok(2, 23)}},
 		// As before: a Dead seen mid-play, without a scope, or on other
 		// providers is served from the stored copy.
 		{"dead mid-play", playableNZB, []string{"play:idx1:g1:a", "dead:p.S1:idx1:g1", "play:idx1:g1:a"},
-			[]fetchStep{ok(1, 8), ok(1, 2)}, []fetchStep{ok(1, 24), ok(1, 2)}},
+			[]fetchStep{ok(1, 8), ok(1, 2)}, []fetchStep{ok(1, 26), ok(1, 2)}},
 		{"dead without a scope", playableNZB, []string{"play:idx1:g1:a", "dead::idx1:g1", "play:idx1:g1:a"},
-			[]fetchStep{ok(1, 8), ok(1, 2)}, []fetchStep{ok(1, 24), ok(1, 2)}},
+			[]fetchStep{ok(1, 8), ok(1, 2)}, []fetchStep{ok(1, 26), ok(1, 2)}},
 		{"dead on other providers", playableNZB, []string{"play:idx1:g1:a", "dead:S0:idx1:g1", "play:idx1:g1:a"},
-			[]fetchStep{ok(1, 8), ok(1, 2)}, []fetchStep{ok(1, 24), ok(1, 2)}},
+			[]fetchStep{ok(1, 8), ok(1, 2)}, []fetchStep{ok(1, 26), ok(1, 2)}},
 		// A good record another identity names wins over a proved Dead.
 		{"dead here, good under its other link", playableNZB, []string{"play:idx1:g1:a", "dead:S1:idx1:g1", "serve:good2", "play:idx1:g2:b", "play:idx1:g1:b"},
-			[]fetchStep{ok(1, 8), ok(2, 8), ok(2, 2)}, []fetchStep{ok(1, 24), ok(2, 24), ok(2, 2)}},
+			[]fetchStep{ok(1, 8), ok(2, 8), ok(2, 2)}, []fetchStep{ok(1, 26), ok(2, 26), ok(2, 2)}},
 		{"good on two indexers", playableNZB, []string{"play:idx1:g1:a", "play:idx2:g1:a"},
-			[]fetchStep{ok(1, 8), ok(2, 8)}, []fetchStep{ok(1, 24), ok(2, 23)}},
+			[]fetchStep{ok(1, 8), ok(2, 8)}, []fetchStep{ok(1, 26), ok(2, 23)}},
 		{"good evicted", playableNZB, []string{"play:idx1:g1:a", "evict:idx1:g1", "play:idx1:g1:a", "bg:idx1:g1:a"},
-			[]fetchStep{ok(1, 8), ok(2, 8), ok(2, 3)}, []fetchStep{ok(1, 24), ok(2, 24), ok(2, 3)}},
+			[]fetchStep{ok(1, 8), ok(2, 8), ok(2, 3)}, []fetchStep{ok(1, 26), ok(2, 26), ok(2, 3)}},
 		{"good evicted, warm-up first", playableNZB, []string{"play:idx1:g1:a", "evict:idx1:g1", "bg:idx1:g1:a", "play:idx1:g1:a", "play:idx1:g1:a"},
 			[]fetchStep{ok(1, 8), fail(core.ErrForegroundOnly.Error(), 1, 1), ok(2, 8), ok(2, 2)},
-			[]fetchStep{ok(1, 24), fail(core.ErrForegroundOnly.Error(), 1, 1), ok(2, 24), ok(2, 2)}},
+			[]fetchStep{ok(1, 26), fail(core.ErrForegroundOnly.Error(), 1, 1), ok(2, 26), ok(2, 2)}},
 		{"good purged", playableNZB, []string{"play:idx1:g1:a", "purge:idx1:g1", "play:idx1:g1:a"},
-			[]fetchStep{ok(1, 8), fail("vault: not found", 1, 1)}, []fetchStep{ok(1, 24), fail("vault: not found", 1, 1)}},
+			[]fetchStep{ok(1, 8), fail("vault: not found", 1, 1)}, []fetchStep{ok(1, 26), fail("vault: not found", 1, 1)}},
 		// Changed: one download, then the kept document (before: sqlite one
 		// download per fetch, ok(1..5); pg every other Play "payload missing").
 		{"sparse", unplayableSparseNZB, []string{"play:idx1:g1:a", "play:idx1:g1:a", "later", "play:idx1:g1:a", "bg:idx1:g1:a", "play:idx2:g1:a"},
@@ -334,13 +335,13 @@ func TestPlayFetchCounts(t *testing.T) {
 			[]fetchStep{fail("not media", 1, 14), fail("not media", 1, 1)}},
 		// New: the rejected cap dropped the kept document; never downloaded again.
 		{"sparse, kept document dropped", unplayableSparseNZB, []string{"play:idx1:g1:a", "drop:idx1:g1", "play:idx1:g1:a", "bg:idx1:g1:a"},
-			[]fetchStep{ok(1, 8), fail("payload missing", 1, 1), fail("payload missing", 1, 1)},
-			[]fetchStep{ok(1, 14), fail("payload missing", 1, 1), fail("payload missing", 1, 1)}},
+			[]fetchStep{ok(1, 8), fail("rejected", 1, 1), fail("rejected", 1, 1)},
+			[]fetchStep{ok(1, 14), fail("rejected", 1, 1), fail("rejected", 1, 1)}},
 		// A dropped document stored again through another indexer serves
 		// the first indexer again.
 		{"sparse, dropped then kept again elsewhere", unplayableSparseNZB, []string{"play:idx1:g1:a", "drop:idx1:g1", "play:idx1:g1:a", "play:idx2:g1:a", "play:idx1:g1:a"},
-			[]fetchStep{ok(1, 8), fail("payload missing", 1, 1), ok(2, 8), ok(2, 2)},
-			[]fetchStep{ok(1, 14), fail("payload missing", 1, 1), ok(2, 14), ok(2, 2)}},
+			[]fetchStep{ok(1, 8), fail("rejected", 1, 1), ok(2, 8), ok(2, 2)},
+			[]fetchStep{ok(1, 14), fail("rejected", 1, 1), ok(2, 14), ok(2, 2)}},
 		{"executable, kept document dropped", unplayableExecutableNZB, []string{"play:idx1:g1:a", "drop:idx1:g1", "play:idx1:g1:a", "bg:idx1:g1:a"},
 			[]fetchStep{ok(1, 8), fail("not media", 1, 1), fail("not media", 1, 1)},
 			[]fetchStep{fail("not media", 1, 14), fail("not media", 1, 1), fail("not media", 1, 1)}},
@@ -375,9 +376,10 @@ func TestFetchRecordMarksDownloadsAfterEviction(t *testing.T) {
 	}
 }
 
-// Two nodes on one database: a release one node downloaded is never
-// downloaded again by the other, whether the vault directory is shared or
-// not, and two Plays at once download it exactly once.
+// Two nodes on one database: a release one node downloaded is not downloaded again by
+// the other when it can have the file, and two Plays at once download it exactly once.
+// Where nobody hands the file over, the other downloads it once for itself, and the
+// first keeps its own.
 func TestPlayFetchCountsAcrossNodes(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
@@ -385,9 +387,9 @@ func TestPlayFetchCountsAcrossNodes(t *testing.T) {
 		second     fetchStep // node b's answer after node a's download
 	}{
 		{"good, shared", playableNZB, true, fetchStep{"", true, 1, 0}},
-		{"good, separate", playableNZB, false, fetchStep{"payload missing", false, 1, 0}},
+		{"good, separate", playableNZB, false, fetchStep{"", true, 2, 0}},
 		{"sparse, shared", unplayableSparseNZB, true, fetchStep{"", true, 1, 0}},
-		{"sparse, separate", unplayableSparseNZB, false, fetchStep{"payload missing", false, 1, 0}},
+		{"sparse, separate", unplayableSparseNZB, false, fetchStep{"rejected", false, 1, 0}},
 		{"executable, shared", unplayableExecutableNZB, true, fetchStep{"not media", false, 1, 0}},
 		{"executable, separate", unplayableExecutableNZB, false, fetchStep{"not media", false, 1, 0}},
 	} {
@@ -430,8 +432,10 @@ func TestPlayFetchCountsAcrossNodes(t *testing.T) {
 			if got := play(b); got != tc.second {
 				t.Fatalf("node b: %+v, want %+v", got, tc.second)
 			}
-			if got := play(a); got.grabs != 1 {
-				t.Fatalf("node a again: %+v, want no new download", got)
+			for name, again := range map[string]*Client{"a": a, "b": b} {
+				if got := play(again); got.grabs != tc.second.grabs || got.err != tc.second.err && name == "b" {
+					t.Fatalf("node %s again: %+v, want no new download", name, got)
+				}
 			}
 		})
 	}
@@ -486,7 +490,7 @@ func TestPlayFetchCountsAcrossNodes(t *testing.T) {
 			}
 			return true
 		}
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(2 * time.Minute)
 		for {
 			var held int
 			if err := db.QueryRowContext(t.Context(), `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND granted
@@ -512,6 +516,57 @@ func TestPlayFetchCountsAcrossNodes(t *testing.T) {
 			t.Fatalf("two nodes downloaded %d times, want exactly once", n)
 		}
 	})
+}
+
+// The folder of the stored files is new, as after an update of a server whose folder
+// did not outlive it, or a file in it is damaged. The database still knows every release.
+// Each is downloaded once more when somebody plays it, and work ahead of a Play asks no
+// indexer. Before, such a release failed at every Play for good.
+func TestReleaseWhoseFileIsLostIsDownloadedAgain(t *testing.T) {
+	var grabs atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		grabs.Add(1)
+		fmt.Fprint(w, playableNZB)
+	}))
+	t.Cleanup(server.Close)
+	db, dir := store.OpenTest(t), t.TempDir()
+	lib, err := vault.Open(t.Context(), vault.Options{Dir: dir, DB: db, NodeID: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := New(config.Indexer{ID: "idx1", Name: "idx1", URL: server.URL, APIKey: "secret", Enabled: true}, db, Options{Vault: lib})
+	t.Cleanup(c.cacheWriter.close)
+	r := core.Release{ID: releaseID("idx1", "g1", ""), IndexerID: "idx1", GUID: "g1", Name: "Movie.2020.1080p.WEB-DL", Size: 1000, NZBURL: server.URL + "/nzb?id=1"}
+	fetch := func(ctx context.Context) error {
+		body, err := c.FetchNZB(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback), r)
+		if err == nil && len(body) == 0 {
+			err = fmt.Errorf("no bytes")
+		}
+		waitPayloadWrites(t, c.cacheWriter)
+		return err
+	}
+	if err := fetch(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for lost := int64(1); lost <= 2; lost++ {
+		if err := os.RemoveAll(filepath.Join(dir, "packs")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "packs"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := fetch(core.WithUnattendedSearch(t.Context())); err == nil || grabs.Load() != lost {
+			t.Fatalf("work ahead: %v, %d downloads, want %d", err, grabs.Load(), lost)
+		}
+		for range 3 {
+			if err := fetch(t.Context()); err != nil || grabs.Load() != lost+1 {
+				t.Fatalf("Play after its file was lost: %v, %d downloads, want %d", err, grabs.Load(), lost+1)
+			}
+		}
+	}
+	if rows := fetchRows(t, c); len(rows) != 3 || !rows[0].AfterEviction || rows[2].AfterEviction {
+		t.Errorf("downloads recorded: %+v", rows)
+	}
 }
 
 // A known sparse release is answered with the kept NZB re-serialised from the

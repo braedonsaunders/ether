@@ -997,8 +997,13 @@ func (s *Service) Stream(ctx context.Context, id, sig string) (http.Handler, str
 	ss.assetsMu.Lock()
 	h, check := ss.stream, ss.mediaAccess
 	ss.assetsMu.Unlock()
-	if h == nil || (check != nil && check(ctx) != nil) || ss.ctx.Err() != nil {
+	if h == nil || ss.ctx.Err() != nil {
 		return nil, "", ErrNotFound
+	}
+	if check != nil {
+		if err := check(ctx); err != nil {
+			return nil, "", fmt.Errorf("%w: %w", ErrNotFound, err)
+		}
 	}
 	return h, ss.request.ClientID, nil
 }

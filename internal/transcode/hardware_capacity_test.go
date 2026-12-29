@@ -2,51 +2,47 @@ package transcode
 
 import (
 	"errors"
-	"io"
 	"log/slog"
-	"strings"
-	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
-func TestHardwareCapacityHoldsUntilProcessExit(t *testing.T) {
-	fake := newFakeRunner()
-	waiting := make(chan struct{})
-	log := slog.New(slog.NewTextHandler(&hardwareQueueLog{waiting: waiting}, nil))
-	runner := hardwareRunner{Runner: fake, gate: &hardwareCapacity{}, log: log}
-	other := hardwareRunner{Runner: fake, gate: runner.gate, log: log}
+// What runs on a card keeps nobody off it: only the driver says when it is full. The
+// charge of a run, which puts a second card first, stays until its process has gone.
+func TestWhatRunsOnTheCardKeepsNobodyOffIt(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	runner := hardwareRunner{gate: &hardwareCapacity{}, log: log}
 	heavy := Command{Args: []string{"-c:v", "hevc_vaapi", "-vaapi_device", "/dev/dri/renderD128"},
 		hardwareLoad: hardwareLoad{width: 3840, height: 2160, tenBit: true}}
 	light := Command{Args: []string{"-c:v", "h264_qsv", "-qsv_device", "/dev/dri/renderD128"},
 		hardwareLoad: hardwareLoad{width: 1920, height: 1080}}
-	// Use a controllable FFmpeg stand-in so the encoder stays charged even
-	// after cancellation has been signaled but before process exit.
+	device, _, _ := hardwareCommand(light)
+	admitted := func(when string) {
+		t.Helper()
+		for range 3 {
+			res, err := runner.gate.acquire(t.Context(), light, log)
+			if err != nil {
+				t.Fatalf("refused %s: %v", when, err)
+			}
+			defer res.release()
+		}
+	}
 	child := &fakeProc{done: make(chan struct{}), kill: make(chan struct{})}
-	start := func(Command) (Process, error) { return child, nil }
-	active, err := runner.startUsing(t.Context(), heavy, start)
+	active, err := runner.startUsing(t.Context(), heavy, func(Command) (Process, error) { return child, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
 	go active.Stop()
 	<-child.kill
-
-	result := make(chan *hardwareReservation, 1)
-	go func() {
-		res, _ := other.gate.acquire(t.Context(), light, log)
-		result <- res
-	}()
-	<-waiting
-	select {
-	case <-result:
-		t.Fatal("replacement admitted before the old encoder exited")
-	default:
+	if used := runner.gate.otherLoad(device, light); used != integratedEncodeBudget {
+		t.Fatalf("a run that is being ended counts %d", used)
 	}
+	admitted("beside a run that takes the whole card")
 	close(child.done)
 	<-active.Done()
-	if res := <-result; res == nil {
-		t.Fatal("replacement was not admitted after process exit")
-	} else {
-		res.release()
+	if used := runner.gate.otherLoad(device, light); used != 0 {
+		t.Fatalf("a run that has ended counts %d", used)
 	}
 
 	failed := &fakeProc{done: make(chan struct{}), err: errors.New("driver failed")}
@@ -56,28 +52,44 @@ func TestHardwareCapacityHoldsUntilProcessExit(t *testing.T) {
 	}
 	close(failed.done)
 	<-p.Done()
-	if _, err := other.gate.acquire(t.Context(), light, log); !errors.Is(err, ErrTooManyTranscodes) {
-		t.Fatalf("same-device retry after failure: %v", err)
-	}
-	different := heavy
-	different.Args = []string{"-c:v", "hevc_vaapi", "-vaapi_device", "/dev/dri/renderD199"}
-	res, err := other.gate.acquire(t.Context(), different, log)
-	if err != nil {
-		t.Fatalf("different device blocked: %v", err)
-	}
-	res.release()
+	admitted("after a run that failed")
 }
 
-type hardwareQueueLog struct {
-	waiting chan struct{}
-	once    sync.Once
-}
-
-func (w *hardwareQueueLog) Write(p []byte) (int, error) {
-	if strings.Contains(string(p), "Waiting for the graphics processor") {
-		w.once.Do(func() { close(w.waiting) })
-	}
-	return io.Discard.Write(p)
+// Ether's own checks of a card wait while somebody uses it. Nobody waits for them.
+func TestOwnChecksStepAsideForAFilm(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log := slog.New(slog.DiscardHandler)
+		film := Command{Args: []string{"-c:v", "hevc_vaapi", "-vaapi_device", "/dev/dri/renderD128"},
+			hardwareLoad: hardwareLoad{width: 3840, height: 2160, tenBit: true}}
+		for name, check := range map[string]Command{
+			"a check":       {Args: film.Args, hardwareProbe: true},
+			"a measurement": {Args: film.Args, measuring: true},
+		} {
+			gate := &hardwareCapacity{}
+			playing, err := gate.acquire(t.Context(), film, log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			at := check
+			at.hardwareTry = true
+			if _, err := gate.acquire(t.Context(), at, log); !errors.Is(err, errHardwareCapacity) {
+				t.Errorf("%s that waits for nothing runs beside a film: %v", name, err)
+			}
+			began := time.Now()
+			time.AfterFunc(time.Second, playing.release)
+			checking, err := gate.acquire(t.Context(), check, log)
+			if err != nil || time.Since(began) != time.Second {
+				t.Fatalf("%s began after %v (%v), the film ended after 1s", name, time.Since(began), err)
+			}
+			began = time.Now()
+			next, err := gate.acquire(t.Context(), film, log)
+			if err != nil || time.Since(began) != 0 {
+				t.Fatalf("beside %s a film starts after %v (%v)", name, time.Since(began), err)
+			}
+			next.release()
+			checking.release()
+		}
+	})
 }
 
 func TestHardwareEncodeWeight(t *testing.T) {
@@ -88,10 +100,6 @@ func TestHardwareEncodeWeight(t *testing.T) {
 	}
 	if got := uhd.weight(integratedEncodeBudget); got != integratedEncodeBudget {
 		t.Errorf("4K Main10 costs %d units, want all %d", got, integratedEncodeBudget)
-	}
-	hd.speed = 1.8
-	if got := hd.weight(integratedEncodeBudget); got != integratedEncodeBudget {
-		t.Errorf("measured 1.8x real-time route costs %d units, want all %d", got, integratedEncodeBudget)
 	}
 	_, _, weight := hardwareCommand(Command{Args: []string{"-hwaccel", "vaapi", "-c:v", "copy"}})
 	if weight != 0 {
@@ -164,9 +172,8 @@ func TestHardwareCapacitySharesRetiringPlaybackSlot(t *testing.T) {
 
 	replacement := opening
 	replacement.hardwareReservation = nil
-	replacement.hardwareLoad.width, replacement.hardwareLoad.height = 1920, 1080
-	replacement.hardwareLoad.speed = 1.5 // This route needs the full budget.
-	if available, _ := gate.availability(replacement, log); !available {
+	replacement.hardwareLoad.width, replacement.hardwareLoad.height, replacement.hardwareLoad.tenBit = 3840, 2160, true // the full budget
+	if gate.denial(replacement, log) != nil {
 		t.Fatal("outgoing rung blocked the replacement's route")
 	}
 	next, err := gate.acquire(ctx, replacement, log)

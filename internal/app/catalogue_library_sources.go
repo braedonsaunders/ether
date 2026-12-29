@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/collections"
@@ -64,11 +65,15 @@ func libraryCatalogueSources(libs []core.Library, picker bool) []catalogueSource
 }
 
 func scheduledCatalogueSource(id string) bool {
-	return core.IsArrCatalogueSource(id) || core.IsIPTVCatalogueSource(id) || strings.HasPrefix(id, core.ListCatalogueSourcePrefix)
+	return core.IsArrCatalogueSource(id) || core.IsIPTVCatalogueSource(id) || core.IsKeptCatalogueSource(id) || strings.HasPrefix(id, core.ListCatalogueSourcePrefix)
 }
 
 // Mark the source due. Membership stays readable while the scheduler works.
 func (a *App) queueCatalogueSync(ctx context.Context, id string) error {
+	if core.IsKeptCatalogueSource(id) {
+		a.wakeKept(ctx)
+		return nil
+	}
 	key := core.CatalogueSourceStorageKey(id)
 	var err error
 	if core.IsArrCatalogueSource(id) {
@@ -98,16 +103,24 @@ func (a *App) runCatalogueSync(ctx context.Context) {
 	if a.catalog == nil || a.collections == nil {
 		return
 	}
+	var kept sync.WaitGroup
+	defer kept.Wait()
+	kept.Go(func() { a.followKept(ctx, keptLibraryEvery, a.syncKeptLibraries) })
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
-	// Beside the copy from before an upgrade only what somebody asks for is
-	// read. What is due again waits for it.
-	for copying := store.UpgradeSnapshotGone(ctx, a.db); copying != nil; {
+	// Beside the copy from before an upgrade, and until the start has settled, only what
+	// was never read, or what somebody asks for, is read. What is due again waits.
+	resting := store.UpgradeSnapshotGone(ctx, a.db)
+	if a.settled != nil && !a.startIsSettled() {
+		resting = a.settled // which waits for that copy too
+		a.refreshCatalogueSources(ctx, true)
+	}
+	for resting != nil {
 		select {
 		case <-ctx.Done():
 			return
-		case <-copying:
-			copying = nil
+		case <-resting:
+			resting = nil
 		case <-a.catalogueWake:
 			a.refreshCatalogueSources(ctx, true)
 		}
@@ -141,7 +154,7 @@ func (a *App) refreshCatalogueSources(ctx context.Context, askedOnly bool) {
 	seen := map[string]bool{}
 	var due []string
 	consider := func(id string, queuedOnly bool) {
-		if !scheduledCatalogueSource(id) || seen[id] {
+		if !scheduledCatalogueSource(id) || core.IsKeptCatalogueSource(id) || seen[id] { // followKept has those
 			return
 		}
 		seen[id] = true

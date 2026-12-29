@@ -20,7 +20,7 @@ func TestBackgroundRecoveryOfIncompletePickedRelease(t *testing.T) {
 		pin  bool
 	}{
 		{name: "equivalent release", alt: "C"},
-		{name: "no equivalent release"},
+		{name: "no equivalent release", alt: "B"},
 		{name: "pinned revision", pin: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -28,7 +28,7 @@ func TestBackgroundRecoveryOfIncompletePickedRelease(t *testing.T) {
 			a.AudioLanguages, b.AudioLanguages, c.AudioLanguages = []string{"eng"}, []string{"eng"}, []string{"eng"}
 			b.Height = 720
 			ids := []string{"A", "B"}
-			if tc.alt != "" || tc.pin {
+			if tc.alt == "C" || tc.pin {
 				ids = append(ids, "C")
 			}
 			h := newHarness(t, []*fakeRelease{a, b, c}, ids)
@@ -98,7 +98,7 @@ func TestBackgroundRecoveryOfIncompletePickedRelease(t *testing.T) {
 					t.Fatalf("live=%v incomplete errors=%d, want one terminal error", live, failed)
 				}
 			} else if !live || current.SourceReleaseID() != tc.alt {
-				t.Fatalf("wanted equivalent release %s, got %+v", tc.alt, current)
+				t.Fatalf("wanted release %s, got %+v", tc.alt, current)
 			}
 			if !h.resolver.isBad("A") || bad.n.Load() != 1 {
 				t.Fatalf("bad release marks = %d, want one for A", bad.n.Load())

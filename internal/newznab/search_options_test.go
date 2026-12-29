@@ -754,3 +754,36 @@ func TestSearchCategoryCapabilityStatuses(t *testing.T) {
 		})
 	}
 }
+
+// An indexer that may not serve is left out of the search with a reason of its own,
+// and the feeds say which indexer each of them is.
+func TestManagerLeavesOutWhoMayNotServe(t *testing.T) {
+	usenet, special := testConfig("https://a.example"), testConfig("https://b.example")
+	usenet.ID, usenet.Name = "a", "A"
+	special.ID, special.Name, special.OnlyWhereChosen = "b", "B", true
+	m := NewManager(nil, []config.Indexer{usenet, special}, Options{})
+	defer m.Close()
+	named := func(ids ...string) *core.SourcePolicy {
+		return core.NewSourcePolicy(nil, "", &core.ReleaseSources{Indexers: ids})
+	}
+	const left = core.IndexerSkipReasonNotChosen
+	for _, tc := range []struct {
+		sources *core.SourcePolicy
+		a, b    string
+		anyone  bool
+	}{{nil, "", left, true}, {named("b"), left, "", true}, {named("a", "b"), "", "", true}, {named("gone"), left, left, false}} {
+		req := core.SearchRequest{Type: core.TypeMovie, Title: "Film", Sources: tc.sources}
+		a, b := indexerRequestSkipReason(t.Context(), req, usenet, "a"), indexerRequestSkipReason(t.Context(), req, special, "b")
+		if a != tc.a || b != tc.b {
+			t.Errorf("under %q A is left out for %q and B for %q", tc.sources.Key(), a, b)
+		}
+		if anyone, torrents := m.Serves(tc.sources); anyone != tc.anyone || torrents {
+			t.Errorf("under %q somebody is left: %v, for torrents: %v", tc.sources.Key(), anyone, torrents)
+		}
+	}
+	for _, f := range m.FeedSources() {
+		if f.Source.ID != f.ID || f.Source.Name != f.Name || f.Source.OnlyChosen != (f.ID == "b") {
+			t.Errorf("feed %+v", f)
+		}
+	}
+}

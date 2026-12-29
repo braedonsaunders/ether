@@ -61,8 +61,9 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusBadRequest)
 		return
 	}
-	// Music and audiobook libraries (plugin kinds) queue with type=audio (or music).
-	if t := q.Get("type"); t != "video" && t != "audio" && t != "music" {
+	// Music and audiobook libraries (plugin kinds) queue with type=audio (or music),
+	// photo libraries with type=photo, for the videos in them too.
+	if t := q.Get("type"); t != "video" && t != "audio" && t != "music" && t != "photo" {
 		writeHTTPError(w, http.StatusBadRequest)
 		return
 	}

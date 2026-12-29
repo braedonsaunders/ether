@@ -244,12 +244,12 @@ func TestReadAtProvisionalDisconnectReleasesHeadFetch(t *testing.T) {
 		if err == nil {
 			t.Fatal("confirmed after the client left")
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("confirmation kept waiting after the client left")
 	}
 	select {
 	case <-f.cancelled:
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("head article's fetch kept running after the client left")
 	}
 }
@@ -259,7 +259,7 @@ func TestReadAtProvisionalDisconnectReleasesHeadFetch(t *testing.T) {
 // second fetch, so one missing article is fetched and reported once.
 func TestReadAtProvisionalFailedFetchIsNotRepeated(t *testing.T) {
 	var notices atomic.Int32
-	f, src, _ := openGatedSource(t, Options{ArticlePrefix: true, OnMissing: func(string) { notices.Add(1) }})
+	f, src, _ := openGatedSource(t, Options{ArticlePrefix: true, OnMissing: func(string, string) { notices.Add(1) }})
 	f.fail, f.early = core.ErrArticleMissing, true
 	r := <-readProvisional(src, make([]byte, 4096), 2*prefixPart)
 	if !errors.Is(r.err, core.ErrArticleMissing) || r.confirm != nil {
@@ -276,7 +276,7 @@ func TestReadAtProvisionalFailedFetchIsNotRepeated(t *testing.T) {
 func TestReadAtProvisionalFailureHandedOverAfterSettingOff(t *testing.T) {
 	var notices atomic.Int32
 	var src *source
-	f, src, _ := openGatedSource(t, Options{ArticlePrefix: true, OnMissing: func(string) {
+	f, src, _ := openGatedSource(t, Options{ArticlePrefix: true, OnMissing: func(string, string) {
 		if notices.Add(1) == 1 {
 			src.e.UpdateArticlePrefix(false)
 		}

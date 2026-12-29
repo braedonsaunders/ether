@@ -32,8 +32,9 @@ ceiling               no            yes              no   yes           yes  no 
 pace                  waits         yields           waits-keep-yields yields yields  yields yields
 live-search           unless-cached unless-cached    unless-cached unless-cached unless-cached  no no
 rescue                unless-cached no               unless-cached no            no  no no
-grab                  yes           when-granted     yes  when-granted  no  no no
+grab                  yes           when-granted     yes-keep-granted when-granted when-granted  no no
 burst                 yes           when-detail      yes  no            no  no no
+keep-season           no            no               no   no            yes no no
 `
 
 func TestTableMatchesWrittenTable(t *testing.T) {
@@ -125,7 +126,7 @@ func TestPinnedCells(t *testing.T) {
 	}
 	for a := Action(0); a < numActions; a++ {
 		for c := Class(0); c < numClasses; c++ {
-			if k, b := Lookup(BackgroundKept, a, c), Lookup(Background, a, c); a != Grab && k != b {
+			if k, b := Lookup(BackgroundKept, a, c), Lookup(Background, a, c); a != Grab && a != KeepSeason && k != b {
 				t.Errorf("background-kept %s %s is %s, background is %s", a, c, k, b)
 			}
 			if Lookup(Play, a, c) == Yields {
@@ -167,6 +168,11 @@ func TestKeepMarkCells(t *testing.T) {
 			if got := Decide(plain, a, AddOnly); got != Waits {
 				t.Errorf("an owner's ask without the mark, %s: %s, want waits", a, got)
 			}
+		}
+		granted := keep
+		granted.Granted = true
+		if keepAdd, receipt, ask := Decide(keep, Grab, AddOnly), Decide(granted, Grab, AddOnly), Decide(FromMarks(0, p), Grab, AddOnly); keepAdd != No || receipt != Yes || keep.Lane == Ask && p == PurposeConsole && ask != Yes {
+			t.Errorf("keep add grab with purpose %s: %s, with a receipt %s, the owner's ask %s", p, keepAdd, receipt, ask)
 		}
 		for c := range numClasses {
 			if got, want := Decide(keep, Add, c), Decide(Read{Lane: Ask, Purpose: p}, Add, c); got != want {
@@ -217,7 +223,12 @@ func TestDecideResolvesConditionalCells(t *testing.T) {
 		{Read{Lane: Background, Purpose: PurposeDetail, CachedOnly: true}, SearchHints, No},
 		{Read{Lane: Background}, LiveSearch, Yes},
 		{Read{Lane: Background, Granted: true}, Grab, Yes},
-		{Read{Lane: BackgroundKept, Granted: true}, Grab, No},
+		{Read{Lane: BackgroundKept, Granted: true}, Grab, Yes},
+		{Read{Lane: BackgroundKept}, Grab, No},
+		{FromMarks(MarkKeepAdd, PurposeConsole), Grab, No},
+		{Read{Lane: Ask, Marks: MarkKeepAdd, Granted: true}, Grab, Yes},
+		{FromMarks(MarkKeepAdd|MarkExplicitPlay, PurposePlayback), Grab, Yes},
+		{FromMarks(0, PurposeConsole), Grab, Yes},
 		{Read{Lane: Background}, Grab, No},
 	} {
 		if got := Decide(tc.r, tc.a, CacheChecked); got != tc.want {
@@ -263,7 +274,7 @@ func TestKeepAdmittedCells(t *testing.T) {
 						t.Errorf("%s %s: %s, want yields", want, a, got)
 					}
 				}
-				for _, a := range []Action{PlayHints, SearchHints, SharedListRead, ListWarm, OnDemand, LiveSearch, Rescue, Grab, Burst, SeasonPacks, Ceiling} {
+				for _, a := range []Action{PlayHints, SearchHints, SharedListRead, ListWarm, OnDemand, LiveSearch, Rescue, Grab, Burst, SeasonPacks, Ceiling, KeepSeason} {
 					if got := Decide(granted, a, c); got != No {
 						t.Errorf("%s %s on %s: %s, want no", want, a, c, got)
 					}

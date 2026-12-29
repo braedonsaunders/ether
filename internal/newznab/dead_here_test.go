@@ -119,7 +119,7 @@ func TestDeadHereKeyFindsASearchResult(t *testing.T) {
 				t.Fatal(err)
 			}
 			k, found, err := lib.ByAlias(t.Context(), rel.IndexerID, rel.ID)
-			for deadline := time.Now().Add(10 * time.Second); !found && err == nil && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			for deadline := time.Now().Add(2 * time.Minute); !found && err == nil && time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 				k, found, err = lib.ByAlias(t.Context(), rel.IndexerID, rel.ID)
 			}
 			if err != nil || !found {

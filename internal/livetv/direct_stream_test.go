@@ -490,7 +490,7 @@ func TestDirectStreamSingleUseMasterReusedAcrossSteadyHandoffAndReopen(t *testin
 	}
 	defer link.close(s)
 
-	if _, err := s.probeSteadyLink(context.Background(), 2*time.Second, ss.info.Channel, link); err != nil {
+	if _, _, err := s.probeSteadyLink(context.Background(), 2*time.Second, time.Minute, ss.info.Channel, link, func() bool { return true }); err != nil {
 		t.Fatalf("probeSteadyLink failed: %v", err)
 	}
 	linkInput, err := s.relayInputLive(link.ss)
@@ -572,7 +572,7 @@ func TestLiveTVChannelSteadyAdmissionReusesSingleUseMaster(t *testing.T) {
 	}
 	defer link.close(s)
 
-	if _, err := s.probeSteadyLink(context.Background(), 2*time.Second, ch, link); err != nil {
+	if _, _, err := s.probeSteadyLink(context.Background(), 2*time.Second, time.Minute, ch, link, func() bool { return true }); err != nil {
 		t.Fatalf("probeSteadyLink failed: %v", err)
 	}
 	// Decoder opens link.ss after probeSteadyLink transferred the cached master via retainProbedTap.
@@ -1003,6 +1003,34 @@ func TestClassifySegmentDamageStderr(t *testing.T) {
 				"Last message repeated 2 times",
 			}, "\n") + "\n",
 			wantDamaged: false,
+		},
+		{
+			name: "side_message_before_the_description",
+			stderr: strings.Join([]string{
+				"[h264 @ 0x1] non-existing SPS 0 referenced in buffering period",
+				"[h264 @ 0x1] non-existing SPS 0 referenced in buffering period",
+			}, "\n") + "\n",
+			wantDamaged: false,
+		},
+		{
+			name: "side_message_before_the_description_repeated",
+			stderr: strings.Join([]string{
+				"[h264 @ 0x1] non-existing SPS 0 referenced in buffering period",
+				"    Last message repeated 1 times",
+			}, "\n") + "\n",
+			wantDamaged: false,
+		},
+		{
+			name: "the_description_is_really_missing",
+			stderr: strings.Join([]string{
+				"[h264 @ 0x1] non-existing SPS 0 referenced in buffering period",
+				"    Last message repeated 1 times",
+				"[h264 @ 0x1] non-existing PPS 0 referenced",
+				"[h264 @ 0x1] decode_slice_header error",
+				"[h264 @ 0x1] no frame!",
+			}, "\n") + "\n",
+			wantDamaged: true,
+			wantSample:  "[h264 @ 0x1] non-existing PPS 0 referenced",
 		},
 		{
 			name:        "single_real_error_below_threshold",

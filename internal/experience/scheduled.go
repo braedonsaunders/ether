@@ -15,7 +15,7 @@ import (
 // show's recursive episode list. They stay out of playback: the broker
 // refuses a future premiere before it resolves a release.
 func (s *Service) appendScheduled(ctx context.Context, v *core.User, parent *core.Title, items []core.Title, q frontend.ItemQuery) ([]core.Title, error) {
-	if s.d.Scheduled == nil || s.scheduleBlocked(ctx, v, seriesOfTitle(*parent)) {
+	if s.d.Scheduled == nil || q.NoPlaceholders || s.scheduleBlocked(ctx, v, seriesOfTitle(*parent)) {
 		return items, nil
 	}
 	var seasons []core.Title
@@ -160,7 +160,7 @@ func (s *Service) scheduledTitle(ctx context.Context, v *core.User, key core.Rat
 // futureSeasonEpisodes is the metadata-only tail of one season. It does not
 // walk the show's other seasons.
 func (s *Service) futureSeasonEpisodes(ctx context.Context, v *core.User, show core.RatingKey, season int, aired []core.Title, q frontend.ItemQuery) ([]core.Title, error) {
-	if s.d.Scheduled == nil || season <= 0 {
+	if s.d.Scheduled == nil || q.NoPlaceholders || season <= 0 {
 		return nil, nil
 	}
 	if s.scheduleBlocked(ctx, v, show) {
@@ -223,7 +223,7 @@ func (s *Service) futureSeasonEpisodes(ctx context.Context, v *core.User, show c
 
 func episodePlaceholderQuery(parent *core.Title, q frontend.ItemQuery) bool {
 	return (parent.Type == core.TypeSeason || parent.Type == core.TypeShow && q.Recursive) &&
-		!q.Resumable && q.Watched == nil && q.Favorite == nil && q.StartAt == 0 && q.AdjacentTo == 0 &&
+		!q.NoPlaceholders && !q.Resumable && q.Watched == nil && q.Favorite == nil && q.StartAt == 0 && q.AdjacentTo == 0 &&
 		q.Sort != core.SortEpisodeSequence
 }
 
@@ -321,7 +321,7 @@ func (s *Service) pagedSeason(ctx context.Context, v *core.User, key core.Rating
 		return core.Page{}, true, err
 	}
 	var waiting map[core.RatingKey]core.Title
-	if len(out) < len(matched) {
+	if len(out) < len(matched) && !q.NoPlaceholders {
 		waiting = s.waitingEpisodes(ctx, v, matched)
 	}
 	if len(waiting) > 0 {
@@ -335,7 +335,15 @@ func (s *Service) pagedSeason(ctx context.Context, v *core.User, key core.Rating
 			}
 		}
 	}
-	return core.Page{Items: out, Total: aired.Total + len(future)}, true, nil
+	total := aired.Total + len(future)
+	if len(out) < len(matched) {
+		// The catalogue's page counts what isn't listed, too.
+		if q.Limit != 0 {
+			return core.Page{}, false, nil
+		}
+		total = len(out)
+	}
+	return core.Page{Items: out, Total: total}, true, nil
 }
 
 func (s *Service) scheduleBlocked(ctx context.Context, v *core.User, show core.RatingKey) bool {

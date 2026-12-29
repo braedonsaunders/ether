@@ -103,6 +103,11 @@ type DetailRevealer interface {
 	RevealDetail(user *User, clientID string, key RatingKey)
 }
 
+// PageOpener is told when a device opens a title's own page.
+type PageOpener interface {
+	OpenPage(userID int64, clientID string, key RatingKey)
+}
+
 // WithNextEpisodePreparation identifies a pre-play metadata request for the
 // immediate next episode of the queue. Playback checks the preceding session.
 func WithNextEpisodePreparation(ctx context.Context, previous RatingKey) context.Context {

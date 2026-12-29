@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -77,8 +78,12 @@ func (j DownloadJob) hold(id string) (release func()) {
 	if !ok {
 		return func() {}
 	}
+	keeper.KeepPrerollAlive(id)
 	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		tick := time.NewTicker(downloadHoldInterval)
 		defer tick.Stop()
 		for {
@@ -90,7 +95,7 @@ func (j DownloadJob) hold(id string) (release func()) {
 			}
 		}
 	}()
-	return func() { close(done) }
+	return func() { close(done); wg.Wait() }
 }
 
 // DownloadRequest and DownloadPreparationError live in internal/frontend

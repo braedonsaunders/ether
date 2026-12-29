@@ -3,6 +3,7 @@ package plex
 import (
 	"context"
 	"errors"
+	"net/http"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
@@ -46,6 +47,16 @@ func (s *Server) resolveIssuedStream(ctx context.Context, u *frontend.Viewer, cl
 		binding.Estimated = issuedEst
 	}
 	return binding, nil
+}
+
+// writeStreamRefusal answers for a stream id the broker did not resolve. Only
+// ErrUnauthorized is a refusal; anything else is a lookup that failed.
+func writeStreamRefusal(w http.ResponseWriter, err error) {
+	if errors.Is(err, frontend.ErrUnauthorized) && !errors.Is(err, frontend.PlaybackPolicyUnavailable) {
+		writeHTTPError(w, http.StatusUnauthorized)
+		return
+	}
+	writePolicyUnanswered(w)
 }
 
 func streamMiss(err error) bool {

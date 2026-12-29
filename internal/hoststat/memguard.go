@@ -65,7 +65,7 @@ func memoryCeiling(cgroupLimit, physicalRAM uint64, swap swapAvailability) int64
 	if physicalRAM > ramReserve {
 		host = physicalRAM - ramReserve
 	} else {
-		host = physicalRAM
+		host = physicalRAM / 2
 	}
 	return int64(smallerMemoryBound(container, host))
 }
@@ -81,6 +81,19 @@ func OptionalMemoryLimit() int64 {
 	limit := debug.SetMemoryLimit(-1)
 	if MemoryPressure() {
 		return limit / 2
+	}
+	return limit
+}
+
+// chosenLimit is the limit Ether chose at start, 0 when it chose none.
+var chosenLimit atomic.Int64
+
+// PlanningMemoryLimit is what decides how much this machine may take on. The
+// guard raises the limit because memory is short, not because there is more.
+func PlanningMemoryLimit() int64 {
+	limit := OptionalMemoryLimit()
+	if chosen := chosenLimit.Load(); chosen > 0 {
+		limit = min(limit, chosen)
 	}
 	return limit
 }

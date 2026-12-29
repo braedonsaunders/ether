@@ -955,6 +955,14 @@ func (s *Service) cachedIndex() *index {
 // (part) number within that season, its 1-based episode inside that cour, and
 // its anime-lists TVDB season/episode numbering when present.
 func (s *Service) LookupCour(ctx context.Context, req core.SearchRequest) (core.CourMapping, bool, error) {
+	if core.KeepWork(ctx) && core.LocalResponse(ctx) {
+		// Only the snapshot Keep has checked, without a load.
+		if idx := s.idx.Load(); idx != nil && idx.keepChecked.Load() && !s.expired(idx) {
+			m, ok := idx.lookupCour(req)
+			return m, ok, nil
+		}
+		return core.CourMapping{}, false, core.ErrSourceUnavailable
+	}
 	idx, err := s.load(ctx)
 	if err != nil {
 		return core.CourMapping{}, false, err

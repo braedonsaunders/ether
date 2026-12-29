@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -292,6 +293,77 @@ func TestRemovalAdoptedItemIsKeptAtStart(t *testing.T) {
 				}
 				if err := e.db.QueryRow(`SELECT remove_state FROM debrid_claims ORDER BY sent_at, claim_id LIMIT 1`).Scan(&state); err != nil || state != want {
 					t.Fatalf("after a second start row %q (%v), want %q", state, err, want)
+				}
+			})
+		}
+	}
+}
+
+// A restart deletes only what the record it finds proves: on every provider
+// Ether deletes from, an armed row whose item was already there, may have
+// been, is only partly proven, is named by another record or is too old is
+// kept, at the first start and at the next. The unchanged row is deleted
+// once. The record says so too: a kept item is due for nothing any more, a
+// deleted one keeps the time of its one delete, and a record past its
+// window stays as it was, for no start to act on.
+func TestRemovalRestartKeepsUnprovenItems(t *testing.T) {
+	const others = `INSERT INTO debrid_claims (claim_id, provider_id, provider_kind, account_fp, info_hash, install_id, purpose, state, sent_at, item_id, item_kind)
+SELECT 'other', provider_id, provider_kind, account_fp, `
+	for _, kind := range deletingKindsWithAllDebrid {
+		for _, row := range []struct {
+			name, edit string
+			age        time.Duration
+			removes    int32
+			stored     string // remove_state; empty: kept
+		}{
+			{name: "eligible", removes: 1, stored: "removed"},
+			{name: "reused", edit: `UPDATE debrid_claims SET origin='` + originReused + `'`},
+			{name: "reconciled", edit: `UPDATE debrid_claims SET origin='` + originReconciled + `'`},
+			{name: "ambiguous", edit: `UPDATE debrid_claims SET origin='` + originUnknown + `'`},
+			{name: "partly proven", edit: `UPDATE debrid_claims SET proof='` + proofPartial + `'`},
+			{name: "shared item", edit: others + `'another', install_id, purpose, 'acked', sent_at+1, item_id, item_kind FROM debrid_claims`},
+			{name: "shared hash", edit: others + `info_hash, install_id, purpose, 'sent', sent_at+1, '', '' FROM debrid_claims`},
+			{name: "stale", age: claimCleanupWindow, stored: removeDue},
+		} {
+			t.Run(kind+"/"+row.name, func(t *testing.T) {
+				e := newAdoptEnv(t, kind, 0)
+				e.crashed()
+				if row.edit != "" {
+					if _, err := e.db.Exec(row.edit); err != nil {
+						t.Fatal(err)
+					}
+				}
+				e.f.clock.add(row.age)
+				// The trial's row is the oldest.
+				stored := func() (r struct {
+					state        string
+					due, removed int64
+				}) {
+					if err := e.db.QueryRow(`SELECT remove_state, cleanup_due, removed_at FROM debrid_claims ORDER BY sent_at, claim_id LIMIT 1`).Scan(&r.state, &r.due, &r.removed); err != nil {
+						t.Fatal(err)
+					}
+					return r
+				}
+				before := stored()
+				for start := range 2 {
+					s := e.f.service(e.db, nil)
+					s.cleanups.Wait()
+					flushClaims(t, s.claims)
+					s.Close()
+					if got := e.f.removes.Load(); got != row.removes {
+						t.Fatalf("start %d: deletes %d, want %d", start+1, got, row.removes)
+					}
+					got := stored()
+					if got.state != cmp.Or(row.stored, removeKept) || (got.due != 0) != (row.stored == removeDue) || (got.removed != 0) != (row.removes == 1) {
+						t.Fatalf("start %d: the record says %+v", start+1, got)
+					}
+					if start == 1 && got != before {
+						t.Fatalf("the second start changed the record: %+v, was %+v", got, before)
+					}
+					if row.stored == removeDue && got != before {
+						t.Fatalf("start %d changed a record past its window: %+v, was %+v", start+1, got, before)
+					}
+					before = got
 				}
 			})
 		}

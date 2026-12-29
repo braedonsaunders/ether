@@ -15,6 +15,21 @@ import (
 )
 
 func TestSequentialCrossReplicaCapacityRetirement(t *testing.T) {
+	remux := core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, SubtitleStream: -1}
+	// Another server could carry this one on, as long as its lease lasts.
+	recoverable := core.Decision{Kind: core.DecisionTranscode, Container: "mpegts", VideoCodec: "h264", AudioCopy: true, SubtitleStream: -1}
+	for _, tc := range []struct {
+		name    string
+		crash   core.Decision
+		retired bool // the owner retires the worker's boot; it doesn't come back
+	}{{"remux", remux, false}, {"recoverable conversion", recoverable, false}, {"recoverable conversion on a retired node", recoverable, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			testSequentialCrossReplicaCapacityRetirement(t, tc.crash, tc.retired)
+		})
+	}
+}
+
+func testSequentialCrossReplicaCapacityRetirement(t *testing.T, crash core.Decision, retired bool) {
 	sourceID := nodewire.Identity{Cluster: "plex-composition", NodeID: "source", Boot: "source-boot"}
 	workerID := nodewire.Identity{Cluster: sourceID.Cluster, NodeID: "worker", Boot: "worker-boot"}
 	ownerID := nodewire.Identity{Cluster: sourceID.Cluster, NodeID: "owner", Boot: "owner-boot"}
@@ -225,7 +240,7 @@ func TestSequentialCrossReplicaCapacityRetirement(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := "crash-before-stop"
-	if _, err = owner.StartPreparedHLS(ctx, 9, prepared, core.HLSRequest{SessionID: id, Info: prepared.Info, Decision: core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, SubtitleStream: -1}}); err != nil {
+	if _, err = owner.StartPreparedHLS(ctx, 9, prepared, core.HLSRequest{SessionID: id, Info: prepared.Info, Decision: crash}); err != nil {
 		t.Fatal(err)
 	}
 	route, err := owner.route(ctx, id)
@@ -240,8 +255,22 @@ func TestSequentialCrossReplicaCapacityRetirement(t *testing.T) {
 	owner.mu.Unlock()
 	delete(endpoints, workerID)
 	delete(endpoints, sourceID)
-	if _, err = db.ExecContext(ctx, `UPDATE placement_sessions SET deadline=1 WHERE session=?`, id); err != nil {
+	expire := func() {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `UPDATE placement_sessions SET deadline=1 WHERE session=?`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	admission, err := owner.readExecutionAdmission(ctx, route)
+	if err != nil {
 		t.Fatal(err)
+	}
+	recoverable := encoderRecoverySupported(admission.Request, admission.Route.Encoder)
+	if want := crash.Kind == core.DecisionTranscode; recoverable != want {
+		t.Fatalf("the plan can be carried on: %t, want %t", recoverable, want)
+	}
+	if !recoverable {
+		expire()
 	}
 	assertHeld := func() {
 		t.Helper()
@@ -253,7 +282,11 @@ func TestSequentialCrossReplicaCapacityRetirement(t *testing.T) {
 	}
 	assertHeld()
 	nextWorker := placement.Target{NodeID: workerID.NodeID, Boot: "replacement-worker-boot"}
-	if err = ledger.SetTarget(ctx, nextWorker, config.NodeRoles{config.RoleTranscode}, map[config.NodeRole][]string{config.RoleTranscode: {"plex-worker"}}); err != nil {
+	if retired {
+		if err = ledger.RemoveTarget(ctx, placement.Target{NodeID: workerID.NodeID, Boot: workerID.Boot}, "the owner removed it"); err != nil {
+			t.Fatal(err)
+		}
+	} else if err = ledger.SetTarget(ctx, nextWorker, config.NodeRoles{config.RoleTranscode}, map[config.NodeRole][]string{config.RoleTranscode: {"plex-worker"}}); err != nil {
 		t.Fatal(err)
 	}
 	assertHeld() // source outcome remains independently required
@@ -269,6 +302,10 @@ func TestSequentialCrossReplicaCapacityRetirement(t *testing.T) {
 	}
 	assertHeld() // a replacement row without authenticated membership is insufficient
 	owner.o.MemberRole = eligible
+	if recoverable {
+		assertHeld() // another server can still take it up
+		expire()
+	}
 	if err = owner.reconcileBootRetirements(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -53,16 +53,19 @@ type deviceRegistry struct {
 	once         sync.Once
 	closeOnce    sync.Once
 	localWrites  *store.Outbox[int64, Device]
+	// number loads and reserves the local numbers. It is set while that has
+	// not worked yet; run repeats it.
+	number func(context.Context) error
 }
 
 func newDeviceRegistry(db *sql.DB, log *slog.Logger) *deviceRegistry {
 	return &deviceRegistry{db: db, log: log, requests: make(chan deviceRequest, 64), observed: make(chan func(), 64), observerDone: make(chan struct{}), stop: make(chan struct{}), done: make(chan struct{})}
 }
-func (r *deviceRegistry) load() ([]Device, error) {
-	if err := r.seedHistory(); err != nil {
+func (r *deviceRegistry) load(ctx context.Context) ([]Device, error) {
+	if err := r.seedHistory(ctx); err != nil {
 		return nil, err
 	}
-	rows, err := r.db.Query(`SELECT id,client_identifier,name,platform,created_at FROM stats_device_registry ORDER BY id LIMIT ?`, maxDevices)
+	rows, err := r.db.QueryContext(ctx, `SELECT id,client_identifier,name,platform,created_at FROM stats_device_registry ORDER BY id LIMIT ?`, maxDevices)
 	if err != nil {
 		return nil, err
 	}
@@ -81,17 +84,16 @@ func (r *deviceRegistry) load() ([]Device, error) {
 // reserveLocalIDs reserves the whole bounded local registry before the app
 // starts serving. Its watermark survives even a crash before device metadata
 // flushes, so a previously issued number cannot be attached to another client.
-func (r *deviceRegistry) reserveLocalIDs() (int64, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
+func (r *deviceRegistry) reserveLocalIDs(ctx context.Context) (int64, error) {
 	var next int64
 	err := r.db.QueryRowContext(ctx, `UPDATE stats_device_registry_counter
 SET next_id=MAX(next_id,(SELECT COALESCE(MAX(id),1)+1 FROM stats_device_registry))+?
 WHERE id=1 AND MAX(next_id,(SELECT COALESCE(MAX(id),1)+1 FROM stats_device_registry))<=?
 RETURNING next_id-?`, maxDevices, int64(^uint64(0)>>1)-maxDevices, maxDevices).Scan(&next)
-	if err != nil {
-		return 0, err
-	}
+	return next, err
+}
+
+func (r *deviceRegistry) queueLocalWrites() {
 	r.localWrites = store.NewOutbox(store.OutboxOptions[int64, Device]{
 		SQLiteDB: r.db,
 		Name:     "playback device registry", Logger: r.log, Cap: maxDevices, Timeout: time.Second,
@@ -104,7 +106,30 @@ created_at=CASE WHEN stats_device_registry.created_at=0 THEN excluded.created_at
 			return err
 		},
 	})
-	return next, nil
+}
+
+// numberLater repeats what failed at the start, on a slow disk or behind a
+// long write, until it works. Players seen before that have no number.
+func (r *deviceRegistry) numberLater() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-r.stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	for wait := time.Second; ; wait = min(2*wait, time.Minute) {
+		select {
+		case <-r.stop:
+			return
+		case <-time.After(wait):
+		}
+		if r.number(ctx) == nil {
+			return
+		}
+	}
 }
 
 // A play write can finish before its device metadata leaves the queue. Upsert
@@ -216,6 +241,9 @@ func (r *deviceRegistry) close(ctx context.Context) error {
 }
 func (r *deviceRegistry) run() {
 	defer close(r.done)
+	if r.number != nil {
+		r.numberLater()
+	}
 	for {
 		var batch []deviceRequest
 		var settled chan struct{}
@@ -268,7 +296,7 @@ func (r *deviceRegistry) run() {
 func (r *deviceRegistry) apply(batch []deviceRequest) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	seedErr := r.seedHistory()
+	seedErr := r.seedHistory(ctx)
 	// The batch has one transaction. Keep each device statement with its
 	// own caller, and charge the transaction to the first queued operation.
 	tx, err := r.db.BeginTx(batch[0].statementContext(ctx), nil)
@@ -334,12 +362,10 @@ func (r deviceRequest) statementContext(ctx context.Context) context.Context {
 
 // Older history has no client identifier, so its IDs cannot be reconstructed.
 // Reserve the full old range instead of ever attaching a new client to it.
-func (r *deviceRegistry) seedHistory() error {
+func (r *deviceRegistry) seedHistory(ctx context.Context) error {
 	if r.seeded {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
 	var floor int64
 	err := r.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(device_id),0) FROM state_history`).Scan(&floor)
 	if err != nil {

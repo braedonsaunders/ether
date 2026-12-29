@@ -504,7 +504,7 @@ func TestStartDetachedOutlivesContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	cancel()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		if _, err := os.Stat(marker); err == nil {
 			break

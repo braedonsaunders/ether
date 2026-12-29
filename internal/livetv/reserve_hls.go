@@ -388,6 +388,7 @@ type hlsInput struct {
 	fetching, helping bool        // the own fetcher and the extra-slot helper are running
 	held              int
 	renewalClosing    bool
+	given             []hlsGiven // the newest segments a reader got whole; see gave
 	renewalReaders    int
 	renewalIdle       chan struct{}
 	// Media served but not yet reported to the source history.

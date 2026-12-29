@@ -231,11 +231,8 @@ func (s *Service) UpdateChannels(ctx context.Context, change ChannelBatch) (int,
 	for _, id := range slices.Compact(invalidated) {
 		s.invalidate(id, "")
 	}
-	if err = s.refreshVirtualGuideIfWarm(ctx); err != nil {
-		return 0, err
-	}
+	s.refreshGuideAfterSave(ctx)
 	s.wakeSourceRefresh()
-	s.wakeBreakLoop()
 	s.wakePersonalLoop()
 	s.bumpLineup()
 	return len(ids), nil

@@ -43,7 +43,7 @@ func TestPreResolveReusedWithoutLiveSessionOrHistory(t *testing.T) {
 	if !h.m.Prewarm(context.Background(), owner, movieKey, caps, core.PrewarmOptions{Reason: core.PrewarmDetail}) {
 		t.Fatal("first warm skipped")
 	}
-	if h.m.Prewarm(context.Background(), owner, movie2, caps, core.PrewarmOptions{Reason: core.PrewarmDetail}) {
+	if h.m.Prewarm(context.Background(), owner, movie2, defaultCaps("other"), core.PrewarmOptions{Reason: core.PrewarmDetail}) {
 		t.Fatal("per-user budget ignored")
 	}
 	h.m.mu.Lock()

@@ -43,6 +43,11 @@ type ConsoleDeps struct {
 	// Dictionarry reads Profilarr (Dictionarry) quality profiles for
 	// imports; nil uses GitHub with default options.
 	Dictionarry *Dictionarry
+	// ArrConnections lists the Radarr and Sonarr connections profiles can be
+	// imported from, and ReadArrQuality reads those of one, with its custom
+	// formats if asked; core.ErrNotFound means the connection is gone. Its errors are shown to the owner. nil offers none.
+	ArrConnections func() []ArrConnection
+	ReadArrQuality func(ctx context.Context, connection string, formats bool) (ArrQuality, error)
 	// SaveConfig saves an import through the owner's validated config
 	// path: it applies mutate to the current settings (again if they changed
 	// meanwhile), validates and saves them. nil disables imports.
@@ -73,6 +78,10 @@ type ConsoleDeps struct {
 //	GET    /dictionarry/{app}/profiles   Profilarr (Dictionarry) quality profiles (radarr, sonarr)
 //	POST   /quality-import/preview       {app, source, profile | json}
 //	POST   /quality-import               {app, source, profile | json, name}
+//	GET    /arr                          Radarr and Sonarr connections (owner only, as all of /arr)
+//	GET    /arr/{connection}/profiles    the quality profiles one has
+//	POST   /arr/{connection}/preview     {profiles: [id]}
+//	POST   /arr/{connection}/import      {profiles: [{id, name}]}
 //	POST   /quality/sync                 sync imported profiles from their guides
 func (s *Service) ConsoleHandler(deps ConsoleDeps) http.Handler {
 	if deps.Logger == nil {
@@ -114,6 +123,10 @@ func (s *Service) ConsoleHandler(deps ConsoleDeps) http.Handler {
 	mux.HandleFunc("POST /quality-databases/check", h.checkQualityDatabase)
 	mux.HandleFunc("POST /quality-import/preview", h.previewImport)
 	mux.HandleFunc("POST /quality-import", h.applyImport)
+	mux.HandleFunc("GET /arr", h.arrConnections)
+	mux.HandleFunc("GET /arr/{connection}/profiles", h.arrProfiles)
+	mux.HandleFunc("POST /arr/{connection}/preview", h.previewArrImport)
+	mux.HandleFunc("POST /arr/{connection}/import", h.applyArrImport)
 	mux.HandleFunc("POST /quality/sync", h.syncQuality)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		consoleError(w, http.StatusNotFound, "not_found", "no such release console endpoint")

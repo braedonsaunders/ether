@@ -143,6 +143,19 @@ func localAgentGUID(key frontend.RatingKey) string {
 	return "com.plexapp.agents.none://" + key.String() + "?lang=xn"
 }
 
+// movieGUID is guidFor for a title served as plexType. A plugin film no agent
+// matched is named the way Plex's own server names one: Plex Web files a movie
+// under the com.plexapp.agents.none scheme as a home video, whose page has no
+// Cast & Crew.
+func movieGUID(t *frontend.Title, plexType string) string {
+	guid := guidFor(t)
+	if id, ok := strings.CutPrefix(guid, "com.plexapp.agents.none://"); ok && plexType == plexBaseMovie && t.Key.IsPluginKey() {
+		id, _, _ = strings.Cut(id, "?")
+		return "local://" + id
+	}
+	return guid
+}
+
 func showGUID(show frontend.RatingKey, ids frontend.IDs) string {
 	return guidFor(&frontend.Title{Key: show, Type: frontend.TypeShow, IDs: ids})
 }
@@ -393,6 +406,7 @@ func (s *Server) metadataInto(ctx context.Context, pr *Request, t *frontend.Titl
 		AddedAt:       unixOrZero(added),
 		UpdatedAt:     unixOrZero(t.UpdatedAt),
 	}
+	m.GUID = movieGUID(t, m.Type)
 	if t.Key.IsPluginKey() && t.MediaClass == frontend.MediaClassVideo && m.Type == "clip" {
 		if base, ok := s.kindSectionBaseForTitle(ctx, t); ok && base == plexBaseArtist {
 			stampMusicVideo(m, t)
@@ -1165,6 +1179,9 @@ func (s *Server) mediaFor(ctx context.Context, pr *Request, t *frontend.Title, w
 }
 
 func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.Title, library string, withStreams, withVariants, sessionMedia, batchDetail, searchSummary bool, deferSlots func([]frontend.VariantRef, slotMediaRender), selectedChapterMedia *frontend.MediaInfo, pageState map[frontend.RatingKey]frontend.WatchStatus) ([]model.Media, string, frontend.MediaInfo) {
+	if s.isPluginPhoto(ctx, t) {
+		return []model.Media{s.photoMedia(ctx, pr, t, library, max(1, unixOrZero(t.UpdatedAt)), withStreams && withVariants)}, "", frontend.MediaInfo{}
+	}
 	info, ps, resumed, probedSource := s.mediaInfoWithResumed(ctx, pr, t)
 	singleDetail := !batchDetail && withStreams && pr != nil && pr.versionItemKey == t.Key
 	identityKey := s.playIdentityFor(pr, t.Key)
@@ -1328,6 +1345,12 @@ func (s *Server) mediaForWithInfo(ctx context.Context, pr *Request, t *frontend.
 		if err != nil {
 			pr.versionErr = err
 			return nil, "", info
+		}
+		if reuseMenu && ps == nil {
+			versions = s.withKnownHealth(t.Key, versions, func() []frontend.ReleaseVariant {
+				latest, _ := source.VersionSlots(vctx, req, frontend.MaxVariants, true)
+				return latest
+			})
 		}
 		// Pinned menus still require the viewer's current permission for
 		// release choices.
@@ -2047,14 +2070,7 @@ func (s *Server) renderStreamsWithMode(key frontend.RatingKey, partID int64, inf
 			if i == audioSelected {
 				ps.Selected = model.Ptr(true)
 			}
-			measurement, measured := s.videoLoudness(info, key, st)
-			ps.CanNormalizeLoudness = model.Ptr(measured || (!st.External && info.Video() != nil && s.svc().trackPrefs != nil))
-			if measured {
-				ps.Loudness = model.Ptr(measurement.LUFS)
-				ps.Peak = model.Ptr(measurement.PeakDBTP)
-				ps.LRA = model.Ptr(measurement.RangeLU)
-				ps.Threshold = model.Ptr(measurement.ThresholdLUFS)
-			}
+			ps.CanNormalizeLoudness = model.Ptr(!st.External && info.Video() != nil && s.svc().trackPrefs != nil)
 			ps.DisplayTitle = audioDisplayTitle(st)
 			ps.ExtendedDisplayTitle = extendedTitle(st, ps.DisplayTitle, audioStreamCodecLabel(st))
 		case "subtitle":
@@ -2562,6 +2578,7 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 	lookup := renderTitleKeys(ts)
 	guidSrc := s.libraryGUIDs()
 	var guids map[frontend.RatingKey]string
+	var guidsUnread error
 	var credits plexCreditsBatch
 	var meta plexMetaBatch
 	var reads sync.WaitGroup
@@ -2573,16 +2590,18 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 			if batched && (!o.searchIdentity || batch.searchShared) {
 				guids = batch.guids
 			} else {
-				guids = guidSrc.CachedMany(readCtx, lookup)
+				guids, guidsUnread = readManyGUIDs(readCtx, guidSrc, lookup)
 			}
 		}
 		credits = s.readPlexCredits(readCtx, lookup, guids, o.detail && !o.storedOnly)
 	}
-	readMeta := func() { meta = s.readPlexMeta(readCtx, lookup, o.searchIdentity && !batch.searchShared) }
+	readMeta := func(usable []frontend.RatingKey) {
+		meta = s.readPlexMeta(readCtx, lookup, usable, o.searchIdentity && !batch.searchShared)
+	}
 	parallel := !batched && !o.searchIdentity && len(ts) > 1
 	if parallel {
 		reads.Go(readIdentity)
-		reads.Go(readMeta)
+		reads.Go(func() { readMeta(lookup) })
 	}
 	if d := s.discovery(); d != nil {
 		if d.Ratings != nil {
@@ -2622,8 +2641,9 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 	} else {
 		readCtx = ctx
 		readIdentity()
-		readMeta()
+		readMeta(provenKeys(lookup, guids))
 	}
+	meta.guidsUnread = meta.guidsUnread || guidsUnread != nil
 	ctx = s.attachPlexMeta(ctx, lookup, guids, !o.storedOnly, meta)
 	ctx = context.WithValue(ctx, plexCreditsCtxKey{}, credits)
 	var missingGUIDs []frontend.RatingKey
@@ -3387,6 +3407,11 @@ func (s *Server) applyLeafCountsWith(ctx context.Context, pr *Request, items []m
 		}
 		pages = append(pages, leafPage{i, eps, regularSeasons, countSeasons, shared})
 	}
+	var counted []frontend.Title
+	for _, page := range pages {
+		counted = append(counted, page.episodes...)
+	}
+	waiting := s.waitingEpisodes(ctx, pr, counted)
 	// Grouped shows and individually scoped seasons can miss the canonical
 	// prefetch. Read their episode state together after resolving membership.
 	fallback := s.stateFor(ctx, pr, missingState)
@@ -3396,10 +3421,14 @@ func (s *Server) applyLeafCountsWith(ctx context.Context, pr *Request, items []m
 		if page.useSharedState {
 			st = states
 		}
-		viewed := 0
+		viewed, leaves := 0, 0
 		for _, e := range eps {
-			if st[e.Key].ViewCount > 0 {
-				viewed++
+			switch {
+			case waiting[e.Key]: // also when it is marked as watched
+			case st[e.Key].ViewCount > 0:
+				viewed, leaves = viewed+1, leaves+1
+			default:
+				leaves++
 			}
 		}
 		// The episodes just counted are the ones the viewer can list and
@@ -3408,7 +3437,7 @@ func (s *Server) applyLeafCountsWith(ctx context.Context, pr *Request, items []m
 		// from the same list as viewedLeafCount and a fully watched show
 		// or season reads as watched.
 		items[i].ViewedLeafCount = model.Ptr(viewed)
-		items[i].LeafCount = model.Ptr(len(eps))
+		items[i].LeafCount = model.Ptr(leaves)
 		if page.countSeasons {
 			items[i].ChildCount = model.Ptr(page.regularSeasons)
 		}

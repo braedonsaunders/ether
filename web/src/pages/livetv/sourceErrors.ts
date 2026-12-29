@@ -30,7 +30,7 @@ export function sourceImportError(error: unknown, previous = true): string {
     cause = t("The provider refused the connection. Check the address and try again.");
   else if (/certificate|\btls\b|x509/i.test(raw))
     cause = t("A secure connection to the provider could not be established.");
-  else if (/timeout|timed out|deadline|within \d|stopped sending/i.test(raw))
+  else if (/timeout|timed out|deadline|within \d|did not answer in time|stopped sending/i.test(raw))
     cause = t("The provider took too long to respond. Try again shortly.");
   else if (/still updating/i.test(raw))
     cause = t("This source is still updating. Try again in a minute.");

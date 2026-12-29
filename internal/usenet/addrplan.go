@@ -16,6 +16,8 @@ import (
 
 const (
 	addrRefreshTTL        = 5 * time.Minute
+	addrRefreshTimeout    = 30 * time.Second // of a lookup nobody waits for
+	addrMovedWait         = time.Second      // a failed dial waits this long to hear that the host moved
 	addrMaxRaceCandidates = 6
 	addrV4HeadStart       = 150 * time.Millisecond
 	addrRepinCooldown     = 30 * time.Second
@@ -44,6 +46,7 @@ type addrPlan struct {
 	addrs       []netip.Addr
 	preferred   netip.Addr
 	resolvedAt  time.Time
+	refreshing  chan struct{} // closed when the lookup beside the dials ends; nil without one
 	v4DeadUntil time.Time
 	v6DeadUntil time.Time
 	rates       map[netip.Addr]addrRateStat
@@ -70,51 +73,36 @@ func newAddrPlan(host string, port int, tls bool) *addrPlan {
 	}
 }
 
+// candidates returns the addresses to dial, best first. Only a host with no
+// known address waits for the name server. Known ones older than addrRefreshTTL
+// are used at once and looked up anew beside the dial: a name server that is
+// slow or silent must not hold up a login to an address that works.
 func (ap *addrPlan) candidates(ctx context.Context, network string) ([]netip.Addr, error) {
-	now := ap.now()
 	ap.mu.Lock()
-	stale := len(ap.addrs) == 0 || now.Sub(ap.resolvedAt) >= addrRefreshTTL
-	ap.mu.Unlock()
-
+	known := len(ap.addrs) > 0
+	stale := known && ap.now().Sub(ap.resolvedAt) >= addrRefreshTTL && ap.refreshing == nil
 	if stale {
-		if ip, err := netip.ParseAddr(ap.host); err == nil {
-			ap.mu.Lock()
-			ap.addrs = []netip.Addr{ip.Unmap()}
-			ap.resolvedAt = now
-			if !ap.preferred.IsValid() {
-				ap.preferred = ip.Unmap()
-			}
-			ap.mu.Unlock()
-		} else {
-			ips, err := ap.lookup(ctx, ap.host)
-			if err != nil {
-				ap.mu.Lock()
-				cached := slices.Clone(ap.addrs)
-				ap.mu.Unlock()
-				if len(cached) == 0 {
-					return nil, err
-				}
-				ips = cached
-			}
-			var clean []netip.Addr
-			for _, ip := range ips {
-				ip = ip.Unmap()
-				if ip.IsValid() && !slices.Contains(clean, ip) {
-					clean = append(clean, ip)
-				}
-			}
-			ap.mu.Lock()
-			if len(clean) > 0 {
-				ap.addrs = clean
-				ap.resolvedAt = now
-				if ap.preferred.IsValid() && !slices.Contains(clean, ap.preferred) {
-					ap.preferred = netip.Addr{}
-				}
-			}
-			ap.mu.Unlock()
+		ap.refreshing = make(chan struct{})
+	}
+	ap.mu.Unlock()
+	switch {
+	case !known:
+		if err := ap.resolve(ctx); err != nil {
+			return nil, err
 		}
+	case stale:
+		go func() {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), addrRefreshTimeout)
+			defer cancel()
+			_ = ap.resolve(ctx) // the known ones stay
+			ap.mu.Lock()
+			close(ap.refreshing)
+			ap.refreshing = nil
+			ap.mu.Unlock()
+		}()
 	}
 
+	now := ap.now()
 	ap.mu.Lock()
 	defer ap.mu.Unlock()
 	if len(ap.addrs) == 0 {
@@ -168,6 +156,42 @@ func (ap *addrPlan) candidates(ctx context.Context, network string) ([]netip.Add
 	return selectRaceCandidates(out, addrMaxRaceCandidates), nil
 }
 
+// resolve asks for the host's addresses. If that fails, the known ones stay for
+// another addrRefreshTTL.
+func (ap *addrPlan) resolve(ctx context.Context) error {
+	var ips []netip.Addr
+	ip, err := netip.ParseAddr(ap.host)
+	if err == nil {
+		ips = []netip.Addr{ip}
+	} else {
+		ips, err = ap.lookup(ctx, ap.host)
+	}
+	var clean []netip.Addr
+	for _, ip := range ips {
+		if ip = ip.Unmap(); ip.IsValid() && !slices.Contains(clean, ip) {
+			clean = append(clean, ip)
+		}
+	}
+	ap.mu.Lock()
+	defer ap.mu.Unlock()
+	if err == nil && len(clean) > 0 {
+		ap.addrs = clean
+		if !slices.Contains(clean, ap.preferred) {
+			ap.preferred = netip.Addr{}
+		}
+	}
+	ap.resolvedAt = ap.now()
+	return err
+}
+
+// moved returns the lookup that runs beside a dial of cands, and whether the
+// host has none of these addresses any more.
+func (ap *addrPlan) moved(cands []netip.Addr) (refreshing <-chan struct{}, moved bool) {
+	ap.mu.Lock()
+	defer ap.mu.Unlock()
+	return ap.refreshing, !slices.ContainsFunc(cands, func(ip netip.Addr) bool { return slices.Contains(ap.addrs, ip) })
+}
+
 // selectRaceCandidates caps candidates at limit while ensuring both IPv4 and
 // IPv6 families are represented when both are available, so a large set of
 // unreachable IPv6 records cannot starve IPv4 out of the dial race.
@@ -205,14 +229,64 @@ func selectRaceCandidates(out []netip.Addr, limit int) []netip.Addr {
 	return res
 }
 
-// dialContext connects to the provider. When a single candidate exists, it
-// dials directly; with multiple candidates, it races up to 6 in parallel,
-// returning the first TCP connection to complete and cancelling the losers.
+// dialContext connects to the provider. When a lookup beside the dial finds that
+// the host has moved, it gives up the old addresses and dials the new ones.
 func (ap *addrPlan) dialContext(ctx context.Context, network, _ string) (net.Conn, error) {
 	cands, err := ap.candidates(ctx, network)
 	if err != nil {
 		return nil, err
 	}
+	refreshing, moved := ap.moved(cands)
+	if moved { // the lookup was quicker than this
+		if cands, err = ap.candidates(ctx, network); err != nil {
+			return nil, err
+		}
+	}
+	if refreshing == nil {
+		return ap.dialCandidates(ctx, network, cands)
+	}
+	old, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	dialed := make(chan result, 1)
+	go func() {
+		c, err := ap.dialCandidates(old, network, cands)
+		dialed <- result{c, err}
+	}()
+	var r result
+	select {
+	case r = <-dialed:
+		if r.err != nil {
+			wait := time.NewTimer(addrMovedWait)
+			defer wait.Stop()
+			select {
+			case <-refreshing:
+			case <-wait.C:
+			case <-ctx.Done():
+			}
+		}
+	case <-refreshing:
+		if _, moved := ap.moved(cands); moved {
+			cancel()
+		}
+		r = <-dialed
+	}
+	if _, moved := ap.moved(cands); r.err == nil || !moved || ctx.Err() != nil {
+		return r.conn, r.err
+	}
+	if cands, err = ap.candidates(ctx, network); err != nil {
+		return nil, err
+	}
+	return ap.dialCandidates(ctx, network, cands)
+}
+
+// dialCandidates connects to one of cands. When a single candidate exists, it
+// dials directly; with multiple candidates, it races up to 6 in parallel,
+// returning the first TCP connection to complete and cancelling the losers.
+func (ap *addrPlan) dialCandidates(ctx context.Context, network string, cands []netip.Addr) (net.Conn, error) {
 	portStr := strconv.Itoa(ap.port)
 	if len(cands) == 1 {
 		c, derr := ap.dialAddr(ctx, network, cands[0], portStr)

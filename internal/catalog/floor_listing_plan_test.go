@@ -37,7 +37,9 @@ func TestColdSectionListingPlans(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer rows.Close()
+			// The seasons of a finished page may be sorted, not those it is chosen from.
 			ordered := false
+			sorts, walks := map[int]string{}, map[int]bool{}
 			for rows.Next() {
 				var id, parent, unused int
 				var step string
@@ -46,6 +48,12 @@ func TestColdSectionListingPlans(t *testing.T) {
 				}
 				ordered = ordered || strings.Contains(step, "catalog_plex_cover_fetched_at_asc")
 				if strings.Contains(step, "TEMP B-TREE FOR ORDER BY") {
+					sorts[parent] = step
+				}
+				walks[parent] = walks[parent] || strings.Contains(step, " s ") && !strings.Contains(step, "(rowid=?)")
+			}
+			for parent, step := range sorts {
+				if walks[parent] {
 					t.Fatalf("season page sorts its candidates: %s", step)
 				}
 			}

@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type titleUnionPlan struct {
@@ -21,6 +23,9 @@ type titleUnionPlan struct {
 	hasPlugins             bool
 	collections            []int64
 	clock                  titleUnionClock
+	scopes                 titleUnionScopes
+	totalKey, totalState   string // see itemtotal.Kept
+	now                    int64
 }
 
 type titleUnionCountScope struct {
@@ -33,6 +38,29 @@ type titleUnionSource struct {
 	core.TitleBrowseRank
 	partsOnly bool
 	order     string
+	typ       core.MediaType // set when it holds the catalogue's titles of one type
+	reversed  bool           // its index gives equal values in descending key order
+	seek      string         // the column to read on by in its index, "" for one that can't
+}
+
+// walksIndexes reports parts that name the columns of their index in their own
+// order. A condition on the part's result can't be laid over that: such a list
+// reads on by its offset, but for the parts that take the condition in (seek).
+func (p titleUnionPlan) walksIndexes() bool {
+	return slices.ContainsFunc(p.nativeRanks, func(rank titleUnionSource) bool { return rank.order != "" && rank.seek == "" })
+}
+
+// onlyType is the type of all titles of the list, or empty when it can hold both.
+func (p titleUnionPlan) onlyType() core.MediaType {
+	var only core.MediaType
+	for i, scope := range p.scopes.scopes {
+		if typ := scope.filter.Type; typ == "" || i > 0 && typ != only {
+			return ""
+		} else {
+			only = typ
+		}
+	}
+	return only
 }
 
 func newTitleUnionPlan(catalogue core.TitleBrowseRank, plugins []core.TitleBrowseRank) titleUnionPlan {
@@ -109,6 +137,10 @@ func (c *Catalog) countTitleUnion(ctx context.Context, plan titleUnionPlan) (int
 }
 
 func (c *Catalog) titleUnionTotal(ctx context.Context, plan titleUnionPlan, bounded bool) (int, bool, error) {
+	plan, err := c.labelledTitleUnion(ctx, plan, nil)
+	if err != nil {
+		return 0, false, err
+	}
 	parts := make([]string, 0, len(plan.sources))
 	var args []any
 	useNativeTallies := len(plan.nativeCounts) > 0
@@ -168,8 +200,11 @@ func (c *Catalog) titleUnionTotal(ctx context.Context, plan titleUnionPlan, boun
 	if len(parts) == 0 {
 		return nativeTotal, true, nil
 	}
-	var total int
-	err := c.db.QueryRowContext(ctx, "SELECT "+strings.Join(parts, " + ")+" AS title_union_total", args...).Scan(&total)
+	total, err := readSQLiteMovieLabels("SELECT "+strings.Join(parts, " + ")+" AS title_union_total", func(query string) (int, error) {
+		var total int
+		err := c.db.QueryRowContext(ctx, query, args...).Scan(&total)
+		return total, err
+	})
 	return nativeTotal + total, !bounded || total <= itemTotalCap, err
 }
 
@@ -181,6 +216,10 @@ type titleUnionRow struct {
 }
 
 func (c *Catalog) rankTitleUnion(ctx context.Context, plan titleUnionPlan, q core.BrowseQuery, total int, after *titleUnionRow) ([]titleUnionRow, error) {
+	plan, err := c.labelledTitleUnion(ctx, plan, &q)
+	if err != nil {
+		return nil, err
+	}
 	direction, ties := " ASC", ", rating_key ASC"
 	if q.Desc && q.Sort != core.SortEpisodeSequence {
 		direction = " DESC"
@@ -206,6 +245,10 @@ func (c *Catalog) rankTitleUnion(ctx context.Context, plan titleUnionPlan, q cor
 	if len(plan.nativeRanks) > 0 && (after == nil || q.Sort != core.SortRating) {
 		plan.sources = append(append([]titleUnionSource(nil), plan.nativeRanks...), plan.sources[1:]...)
 	}
+	// SQLite keeps one index per sort of a whole plugin library, in ascending
+	// order. See tiedRankPage.
+	reversed := q.Desc && (q.Sort == core.SortAdded || q.Sort == core.SortPopularity) && !q.SortLastViewed &&
+		store.DialectOf(c.db) == store.SQLite
 	parts := make([]string, 0, len(plan.sources))
 	var args []any
 	for i, rank := range plan.sources {
@@ -227,12 +270,20 @@ func (c *Catalog) rankTitleUnion(ctx context.Context, plan titleUnionPlan, q cor
 		}
 		for _, seek := range seeks {
 			source := candidate
-			args = append(args, rank.Args...)
-			args = append(args, binds...)
-			if seek.where != "" {
+			values := append(slices.Clone(rank.Args), binds...)
+			if seek.where != "" && rank.seek != "" && exclude == "" {
+				source += " AND " + strings.NewReplacer("sort_value", rank.seek, "rating_key", "t.key").Replace(seek.where)
+				values = append(values, seek.args...)
+			} else if seek.where != "" {
 				source = "SELECT * FROM (" + source + ") seek_source WHERE " + seek.where
-				args = append(args, seek.args...)
+				values = append(values, seek.args...)
 			}
+			if (rank.reversed || reversed && rank.PluginLibrary != 0 && rank.CollectionID == 0) && prefix > 0 {
+				source, values = tiedRankPage(source, q.Desc, values, prefix)
+				parts, args = append(parts, source), append(args, values...)
+				continue
+			}
+			args = append(args, values...)
 			if len(plan.sources) > 1 || len(seeks) > 1 || rank.order != "" {
 				// The per-source indexes bound the inputs to the final merge.
 				sourceOrder := order
@@ -247,8 +298,10 @@ func (c *Catalog) rankTitleUnion(ctx context.Context, plan titleUnionPlan, q cor
 	}
 	ranks := strings.Join(parts, " UNION ALL ")
 	from := " FROM (" + ranks + ") ranked"
-	rows, err := c.db.QueryContext(ctx, "SELECT rating_key, "+viewed+", sort_value, sort_title"+from+order+
-		" LIMIT ? OFFSET ?", append(args, q.Limit, offset)...)
+	args = append(args, q.Limit, offset)
+	rows, err := readSQLiteMovieLabels("SELECT rating_key, "+viewed+", sort_value, sort_title"+from+order+" LIMIT ? OFFSET ?", func(query string) (*sql.Rows, error) {
+		return c.db.QueryContext(ctx, query, args...)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -267,6 +320,31 @@ func (c *Catalog) rankTitleUnion(ctx context.Context, plan titleUnionPlan, q cor
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+// tiedRankPage reads the first titles of a source from an index that runs the
+// other way. Read backwards it gives equal values in descending key order, so one
+// LIMIT in key order sorts every title that shares the last value of the page: the
+// whole library when one import gave all its items the same date, or when no item
+// has a value.
+//
+// Walk the index once and keep what it gives. All titles before the last value are
+// among them; those that share it are read again in key order. The source stands in
+// the statement twice and no oftener: a library's rule can cost more than the read.
+func tiedRankPage(source string, desc bool, args []any, limit int) (string, []any) {
+	direction, before, none := " DESC", ">", "-9e999"
+	if !desc {
+		direction, before, none = " ASC", "<", "9e999"
+	}
+	const last = "(SELECT value FROM last_value)"
+	// A page that ends among titles without a value, or is not full, has no
+	// last value: everything with a value lies before it. SQLite sorts numbers
+	// between the infinities, text above both, and NULL never compares.
+	query := "SELECT * FROM (WITH walked AS MATERIALIZED (SELECT * FROM (" + source + ") walked_source ORDER BY sort_value" + direction + " NULLS LAST LIMIT ?)," +
+		" last_value(value) AS MATERIALIZED (SELECT sort_value FROM walked ORDER BY sort_value" + direction + " NULLS LAST LIMIT 1 OFFSET ?)" +
+		" SELECT * FROM walked WHERE sort_value" + before + "COALESCE(" + last + "," + none + ")" +
+		" UNION ALL SELECT * FROM (SELECT * FROM (" + source + ") tied_source WHERE sort_value IS " + last + " ORDER BY rating_key ASC LIMIT ?) tied) source_page"
+	return query, slices.Concat(args, []any{limit, limit - 1}, args, []any{limit})
 }
 
 type titleUnionSeek struct {
@@ -313,12 +391,24 @@ func titleUnionAfter(q core.BrowseQuery, after titleUnionRow) []titleUnionSeek {
 
 func (c *Catalog) readTitleUnionPage(ctx context.Context, q core.BrowseQuery, plan titleUnionPlan) (core.Page, error) {
 	if q.NoTotal || core.BoundedItemTotals(ctx) {
-		total, exact := 0, false
+		total, known, exact := 0, false, false
 		if !q.NoTotal {
 			var err error
-			total, exact, err = c.titleUnionTotal(ctx, plan, true)
+			total, err = cappedCount(ctx, func(ctx context.Context) (n int, err error) {
+				n, exact, err = c.titleUnionTotal(ctx, plan, true)
+				exact = exact && err == nil
+				return n, err
+			})
 			if err != nil {
 				return core.Page{}, err
+			}
+			if !exact {
+				all, current, ok := c.itemTotals.Exact(ctx, plan.totalKey, plan.totalState, q.Offset == 0, func(ctx context.Context) (int, error) {
+					return c.countTitleUnion(core.WithoutBoundedItemTotals(ctx), plan)
+				})
+				if ok {
+					total, known, exact = all, true, current
+				}
 			}
 		}
 		if q.Limit <= 0 || exact && q.Offset >= total {
@@ -337,7 +427,7 @@ func (c *Catalog) readTitleUnionPage(ctx context.Context, q core.BrowseQuery, pl
 			return core.Page{}, err
 		}
 		if !exact {
-			total = c.itemPageTotal(ctx, "", total, q.Offset, q.Limit, len(rows))
+			total = c.itemPageTotal(ctx, plan.onlyType(), total, known, q.Offset, q.Limit, len(rows))
 			exact = !q.NoTotal && len(rows) > 0 && len(rows) <= q.Limit
 			rows = rows[:min(q.Limit, len(rows))]
 		}

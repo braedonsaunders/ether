@@ -69,9 +69,11 @@ func (s *Service) ServeContinuous(w http.ResponseWriter, r *http.Request, id str
 			releaseOnDisconnect = true
 		}
 	}()
+	allowed, stop := s.followRules(r.Context(), ss, u, true)
+	defer stop()
 	for {
-		seg, _, err := tl.segment(r.Context(), seq)
-		if errors.Is(err, core.ErrNotFound) && r.Context().Err() == nil && !ss.isClosed() {
+		seg, _, err := tl.segment(allowed, seq)
+		if errors.Is(err, core.ErrNotFound) && allowed.Err() == nil && !ss.isClosed() {
 			// The producer is between segments or restarting; keep the edge.
 			tl.mu.Lock()
 			behind := seq < tl.nextSeq-int64(len(tl.window))
@@ -85,7 +87,7 @@ func (s *Service) ServeContinuous(w http.ResponseWriter, r *http.Request, id str
 			}
 			continue
 		}
-		if err != nil || seg.ext != "ts" {
+		if err != nil || seg.ext != "ts" || allowed.Err() != nil {
 			return true
 		}
 		s.touchMedia(ss)

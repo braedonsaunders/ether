@@ -94,3 +94,21 @@ func (s *Service) BrowseMusicArtists(ctx context.Context, q BrowseQuery, search 
 	}
 	return BrowsePage{Items: items, Total: total, TotalExact: true}, nil
 }
+
+// artistPlays are the plays of each person that the artist_plays of cte counts.
+func (s *Service) artistPlays(ctx context.Context, cte string, args []any) (map[int64]int64, error) {
+	rows, err := s.db.QueryContext(ctx, cte+`SELECT person_id,plays FROM artist_plays`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]int64{}
+	for rows.Next() {
+		var person, plays int64
+		if err := rows.Scan(&person, &plays); err != nil {
+			return nil, err
+		}
+		out[person] = plays
+	}
+	return out, rows.Err()
+}

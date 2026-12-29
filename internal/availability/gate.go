@@ -158,7 +158,30 @@ func (s *Service) feedSources() []core.ReleaseFeed {
 	return s.feedsForUpgradeState(s.feedUpgradeState())
 }
 
+// feedsForUpgradeState are the indexers' feeds. One that nobody here may use is not
+// read; what it listed before still counts for the titles it was seen for.
 func (s *Service) feedsForUpgradeState(mode FeedUpgradeState) []core.ReleaseFeed {
+	feeds := s.configuredFeeds(mode)
+	rules, ok := s.d.Validator.(interface{ FeedSources() *core.SourcePolicy })
+	if !ok {
+		return feeds
+	}
+	sources := rules.FeedSources()
+	unused := func(f core.ReleaseFeed) bool { return f.Supported && f.Source.ID != "" && !sources.MayServe(f.Source) }
+	if !slices.ContainsFunc(feeds, unused) {
+		return feeds
+	}
+	feeds = slices.Clone(feeds)
+	for i := range feeds {
+		if unused(feeds[i]) {
+			feeds[i].Supported = false
+			feeds[i].Reason = "No quality profile in use may take releases from this source, so its feed is not read."
+		}
+	}
+	return feeds
+}
+
+func (s *Service) configuredFeeds(mode FeedUpgradeState) []core.ReleaseFeed {
 	if s.d.Feeds == nil {
 		return nil
 	}
@@ -746,7 +769,7 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 	openedSet := map[core.RatingKey]bool{}
 	for _, o := range found {
 		if o.t.Type == core.TypeMovie && !o.t.Adult && o.t.IsReleased(input.now) && releasepolicy.IsHomeVideoSource(o.r.Info.Source) &&
-			!releasepolicy.MoviePublicationFor(o.t, input.now).DatesUnknown {
+			!releasepolicy.MoviePublicationFor(o.t, input.now).AskFirst() {
 			homeKeys[o.t.Key] = true
 		}
 		okKey := observationKey(o.r.ID, o.t.Key, o.feed.ID)

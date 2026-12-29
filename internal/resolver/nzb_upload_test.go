@@ -237,3 +237,24 @@ func TestConsoleAddNZBMovieEpisodeDuplicateInvalidAndMissing(t *testing.T) {
 		t.Fatalf("vault entry after queued playback health = %+v, err=%v; want HealthDead", entry, err)
 	}
 }
+
+// An uploaded NZB cannot say either which of its files is played.
+func TestAddedNZBHasNoHints(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	library, err := vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := New(nil, nil, db, testCfg(), Options{Vault: library})
+	defer svc.Close()
+	title := &core.Title{Key: core.MovieKey(550), Type: core.TypeMovie, Title: "Glass Orchard", Year: 2026}
+	added, err := svc.AddNZB(ctx, title, "Glass.Orchard.2026.1080p.nzb", "", []byte(`<nzb><head><meta type="ether-member">{"name":"other.mkv","files":[0]}</meta></head><file subject="Glass.Orchard.2026.1080p.mkv" poster="p"><groups><group>g</group></groups><segments><segment bytes="1000" number="1">a@x</segment></segments></file></nzb>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := library.Get(ctx, vault.Key(added.VaultKey))
+	if err != nil || len(rec.NZB.Files) != 1 || len(rec.NZB.Meta) != 0 {
+		t.Errorf("%+v, %v", rec, err)
+	}
+}

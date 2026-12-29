@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -328,16 +329,7 @@ func (b *Broker) qualityVariants(info core.MediaInfo, dec core.Decision, s *brok
 	height := stricterLimit(stricterLimit(s.opts.MaxHeight, caps.MaxHeight), s.opts.EncodeMaxHeight)
 	height = stricterLimit(height, transcode.SDROutputHeightLimit(info.Video(), s.opts, adaptive && dec.ToneMap))
 	if adaptive && dec.ToneMap {
-		// A speed-based starting size belongs to the base encode. The
-		// other variants still have to fit the requested and decoder limits.
-		switch dec.ReasonCode {
-		case transcode.ReasonEncoderToneMapCapacity, transcode.ReasonEncoderToneMapCalibrationPending:
-			if s.opts.QualityPinned {
-				height = stricterLimit(height, dec.MaxHeight)
-			}
-		default:
-			height = stricterLimit(height, dec.MaxHeight)
-		}
+		height = stricterLimit(height, dec.MaxHeight)
 	}
 	support := transcode.QualitySupport{}
 	if provider, ok := b.deps.Transcoder.(interface {
@@ -377,21 +369,17 @@ func (b *Broker) qualityVariants(info core.MediaInfo, dec core.Decision, s *brok
 			continue
 		}
 		if decisionEncodesVideo(d, info) {
-			if err := b.admitPlannedEncoder(info, d, s.public.ID); err != nil {
+			if err := b.admitPlannedEncoder(info, d); err != nil {
 				reason := "encoder_unavailable"
 				if d.ToneMap {
 					reason = "encoder_tonemap_unavailable"
-				}
-				if errors.Is(err, transcode.ErrVAAPIToneCapacity) {
-					reason = transcode.ReasonEncoderBusy
 				}
 				var graph *transcode.GraphError
 				if errors.As(err, &graph) && graph.Code != "" {
 					reason = graph.Code
 				}
-				// A tone-map speed estimate or temporary load can change
-				// by the time the player requests the variant.
-				if !adaptive || (reason != transcode.ReasonEncoderToneMapCapacity && reason != transcode.ReasonEncoderBusy) {
+				// The load can change by the time the player requests the variant.
+				if !adaptive || reason != transcode.ReasonEncoderBusy {
 					limits = append(limits, core.QualityLimitation{Height: limitHeight, Reason: reason})
 					continue
 				}
@@ -412,8 +400,34 @@ func (b *Broker) qualityVariants(info core.MediaInfo, dec core.Decision, s *brok
 	return out, filteredLimits
 }
 
+// offeredQualities is qualityPlan without the steps that would be refused when
+// they start, such as 4K HDR where only the processor can encode it. A player
+// that can't show what it was given takes the first step in the list by itself.
+func (b *Broker) offeredQualities(ctx context.Context, s *brokerSession, viewer *core.Viewer) ([]core.QualityVariant, []core.QualityLimitation, error) {
+	variants, limits, err := b.qualityPlan(ctx, s, viewer)
+	encoder, ok := b.deps.Transcoder.(interface {
+		FixedQualityRefusal(core.MediaInfo, core.Decision) error
+	})
+	if err != nil || !ok || len(variants) == 0 {
+		return variants, limits, err
+	}
+	ps, ok := b.deps.Playback.Session(s.playID)
+	if !ok || ps == nil {
+		return nil, nil, core.ErrNotAvailable
+	}
+	out := variants[:0]
+	for _, variant := range variants {
+		if encoder.FixedQualityRefusal(ps.Info, variant.Decision) == nil {
+			out = append(out, variant)
+		} else if height := cmp.Or(variant.StepHeight, variant.Rung.Height); !slices.ContainsFunc(limits, func(l core.QualityLimitation) bool { return l.Height == height }) {
+			limits = append(limits, core.QualityLimitation{Height: height, Reason: transcode.ReasonEncoderTooSlow})
+		}
+	}
+	return out, limits, nil
+}
+
 func (b *Broker) qualityRungs(ctx context.Context, s *brokerSession, viewer *core.Viewer) ([]core.HLSRung, error) {
-	variants, _, err := b.qualityPlan(ctx, s, viewer)
+	variants, _, err := b.offeredQualities(ctx, s, viewer)
 	out := make([]core.HLSRung, 0, len(variants))
 	for _, variant := range variants {
 		out = append(out, variant.Rung)
@@ -427,7 +441,7 @@ func (b *Broker) QualityLimitations(ctx context.Context, a frontend.SessionAcces
 	if err != nil {
 		return nil, err
 	}
-	_, limits, err := b.qualityPlan(ctx, s, v)
+	_, limits, err := b.offeredQualities(ctx, s, v)
 	return limits, err
 }
 

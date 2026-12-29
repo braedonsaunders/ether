@@ -171,6 +171,7 @@ type fakeEngine struct {
 	opens    []string
 	sources  []*fakeSource
 	prefetch []prefetchCall
+	wrap     func(id string, opened core.MediaSource) core.MediaSource
 }
 
 func newFakeEngine(rels ...*fakeRelease) *fakeEngine {
@@ -197,6 +198,9 @@ func (e *fakeEngine) Open(ctx context.Context, releaseID string, nzb []byte) (co
 	}
 	s := &fakeSource{rel: r}
 	e.sources = append(e.sources, s)
+	if e.wrap != nil {
+		return e.wrap(releaseID, s), nil
+	}
 	return s, nil
 }
 
@@ -797,6 +801,7 @@ func newHarness(t *testing.T, rels []*fakeRelease, ids []string, opts ...harness
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { m.Close() })
+	m.pageHold = 5 * time.Millisecond
 	h.m = m
 	return h
 }

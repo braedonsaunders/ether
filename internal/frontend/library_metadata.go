@@ -18,6 +18,11 @@ type LibraryGUIDs interface {
 	Lookup(context.Context, string) (RatingKey, error)
 }
 
+// LibraryGUIDReader is CachedMany with its error, from a source that tells it.
+type LibraryGUIDReader interface {
+	ReadMany(context.Context, []RatingKey) (map[RatingKey]string, error)
+}
+
 type LibraryCredit = plexguid.Credit
 type LibraryTitleCredits = plexguid.TitleCredits
 type LibraryPersonMapping = plexguid.PersonMapping
@@ -51,6 +56,11 @@ type LibraryMetadata interface {
 	Cached(context.Context, RatingKey) (CachedMetadataOverlay, bool)
 	CachedMany(context.Context, []RatingKey) map[RatingKey]CachedMetadataOverlay
 	Schedule(...RatingKey)
+}
+
+// LibraryMetadataReader is CachedMany with its error, from a source that tells it.
+type LibraryMetadataReader interface {
+	ReadMany(context.Context, []RatingKey) (map[RatingKey]CachedMetadataOverlay, error)
 }
 
 func MetadataImageHost(host string) bool { return plexmeta.ImageHost(host) }

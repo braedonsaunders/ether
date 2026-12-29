@@ -80,7 +80,8 @@ type sqliteChunkWriterKey struct{}
 // RunChunkTx runs one chunk of a long run of background writes, and keeps
 // the run within the WAL budget. It is RunBackgroundTx with two differences:
 // the chunk does not start while the WAL is over its budget, and the end of
-// its writer turn measures the WAL for the next chunk.
+// its writer turn measures the WAL for the next chunk. Before it starts it also
+// waits until the disk has what was written before (payDebt).
 //
 // The wait holds nothing: no admission slot, no place in the writer queue
 // and no connection. It ends when the WAL has been truncated, which a long
@@ -101,6 +102,10 @@ type chunkBeginner interface {
 func runChunkTxOn(ctx context.Context, db *sql.DB, on chunkBeginner, write func(*sql.Tx) error) error {
 	gate := gateOfDB(ctx, db)
 	begin := context.WithValue(WithSQLiteBackgroundWriter(ctx), sqliteChunkWriterKey{}, true)
+	left, err := gate.payDebt(ctx, db)
+	if err != nil {
+		return err
+	}
 	for {
 		if QueryStatsFrom(ctx) == nil {
 			if err := gate.waitSnapshotWAL(ctx); err != nil {
@@ -139,6 +144,7 @@ func runChunkTxOn(ctx context.Context, db *sql.DB, on chunkBeginner, write func(
 				return err
 			}
 			committed()
+			noteChunkPrice(ctx, db, left)
 			return nil
 		}()
 	}
@@ -396,8 +402,9 @@ func (g *writeGate) reportWALHold(r WALHoldReport) {
 }
 
 // reportStuckHold reports hold, once, after an attempt to truncate the WAL
-// was refused and the hold has lasted walHoldReportAfter. Announced reads
-// are named in the log. Unannounced reads also raise a database problem.
+// was refused and the hold has lasted walHoldReportAfter. Announced reads, and others of
+// this process with their statement, are named in the log. A reader from elsewhere also
+// raises a database problem.
 //
 // The copy, which came as far as frame copied, stops at a reader's snapshot, but also
 // before everything that was committed while it ran. If it comes further from one
@@ -425,14 +432,27 @@ func (g *writeGate) reportStuckHold(hold *walHold, copied int, size int64, sizeE
 		return
 	}
 	hold.reported = true
-	if reader == "" {
+	own := g.ownRead(time.Now())
+	if reader == "" && own != nil && own.since.Before(started) {
+		reader = "one of Ether's own reads"
+	} else if reader == "" {
+		// One of Ether's that began later can be a second one, but not the first.
 		reader = "an unannounced reader"
 		hold.readerAlert = true
 		g.reportWALHold(WALHoldReport{WAL: g.walPath(), Bytes: size, Since: started})
 	}
 	g.mu.Unlock()
-	storeLog().Warn("store: a reader has kept the write-ahead log from being truncated; background writers keep waiting for it",
-		"wal", g.walPath(), "hold", hold.seq, "wal_bytes", walLogValue(size, sizeErr), "since", started, "reader", reader)
+	line := []any{"wal", g.walPath(), "hold", hold.seq, "wal_bytes", walLogValue(size, sizeErr), "since", started, "reader", reader}
+	if own != nil {
+		line = append(line, "reading_since", own.since, "statement", readName(own.query))
+	}
+	storeLog().Warn("store: a reader has kept the write-ahead log from being truncated; background writers keep waiting for it", line...)
+}
+
+// readName is the beginning of a statement, for the log.
+func readName(query string) string {
+	name := strings.Join(strings.Fields(query), " ")
+	return name[:min(len(name), 300)]
 }
 
 // endHold ends hold outside a writer's turn: the reclaimer found the WAL
@@ -560,7 +580,7 @@ func (g *writeGate) attempted(hold *walHold, seen int64, err error) {
 // reclaimOnce takes one attempt at a WAL within budget: copy every frame,
 // then truncate under the writer fence. A reader on an older snapshot, a
 // writer's turn or another checkpoint stops it without waiting.
-func (g *writeGate) reclaimOnce(ctx context.Context, hold *walHold) error {
+func (g *writeGate) reclaimOnce(ctx context.Context, hold *walHold) (err error) {
 	size, sizeErr := g.walSize()
 	if sizeErr == nil && size <= g.walBudget.Load() {
 		// Truncated by someone else (the runtime checkpointer, another
@@ -570,13 +590,24 @@ func (g *writeGate) reclaimOnce(ctx context.Context, hold *walHold) error {
 		g.endHold(hold)
 		return nil
 	}
+	var done func()
 	db := g.poolDB()
-	if db == nil {
+	pool := sqlitePoolOf(db)
+	if pool != nil {
+		ctx, done, _ = pool.beginOwn(ctx)
+	}
+	if done == nil {
 		// No pool is open on the file: there is no writer here to hold,
 		// and the reclaimer has no connection to keep.
 		g.endHold(hold)
 		return nil
 	}
+	defer func() {
+		if pool.isClosed() {
+			err = nil // ended by the close, not refused
+		}
+		done()
+	}()
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err

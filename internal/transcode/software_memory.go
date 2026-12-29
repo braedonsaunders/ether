@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -58,6 +59,28 @@ func softwareOutputs(c Command) (video, audio bool) {
 		}
 	}
 	return video, audio && !rawFrames
+}
+
+// convertsOnProcessor reports whether the processor encodes the video, or
+// decodes it for a graphics card or a channel. Stills don't count.
+func (c Command) convertsOnProcessor() bool {
+	if c.measuring || c.hardwareProbe || c.hardwareBackend != "" || c.audioForHardwareVideo {
+		return false
+	}
+	decodes := false
+	for i := max(slices.Index(c.Args, "-i"), 0); i+1 < len(c.Args); i++ {
+		if c.Args[i] != "-c:v" && !strings.HasPrefix(c.Args[i], "-c:v:") {
+			continue
+		}
+		switch codec := c.Args[i+1]; {
+		case codec == "copy" || codec == "mjpeg":
+		case codec == "rawvideo" || hardwareVideoBackend(codec) != "":
+			decodes = true
+		default:
+			return true
+		}
+	}
+	return decodes && !c.rawPictures && !hasHardwareDecode(c.Args)
 }
 
 // hardwareVideoBackend returns the backend for a hardware encoder, when known.

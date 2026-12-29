@@ -20,20 +20,21 @@ import (
 // reopen, codec-change rejoin, backup source, hot standby) is a new decoder
 // spliced into the same encoder timeline by the broadcast clock.
 type providerBroadcastPlanner struct {
-	provider              providerTracker
-	guideCancel           context.CancelFunc
-	guideDone             chan struct{}
-	guideFrom, guideUntil time.Time
-	guide                 []Programme
-	s                     *Service
-	channel               Channel
-	format                transcode.RawFormat
-	runner                transcode.ContinuousRunner
-	mu                    sync.Mutex
-	lastAired             map[string]time.Duration
-	firstAired            bool
-	startupOutage         bool
-	startupFailures       []TuneInputFailure
+	provider        providerTracker
+	guideCancel     context.CancelFunc
+	guideDone       chan struct{}
+	guideFrom       time.Time // when guide was read
+	guide           []Programme
+	s               *Service
+	channel         Channel
+	format          transcode.RawFormat
+	runner          transcode.ContinuousRunner
+	mu              sync.Mutex
+	lastAired       map[string]time.Duration
+	clockAnew       map[string]bool // see oldForItsWholeTime
+	firstAired      bool
+	startupOutage   bool
+	startupFailures []TuneInputFailure
 
 	ladder          *steadyLadder
 	direct          *directStreamState
@@ -44,6 +45,10 @@ type providerBroadcastPlanner struct {
 	handoffPosition sourcePosition
 	attempt         *steadyAttempt
 	stalledAttempt  *steadyAttempt
+	leftFor         string // the backup a silent input was left for, until it shows a picture
+	leftAt          time.Time
+	backAt          time.Time // when it was left again for the input before it
+	leftAway        bool      // a source was left because it sent sound without a picture
 	standby         *steadyStandby
 	lastOpened      StreamSource
 	pendingStandby  bool
@@ -146,13 +151,17 @@ const (
 
 var (
 	errSteadyFirstFrame  = errors.New("live input produced no picture in time")
+	errDecoderStalled    = errors.New("decoder stalled")
 	errSteadyStarved     = errors.New("live input stopped delivering pictures")
+	errPictureAway       = errors.New("live input sends sound without a picture")
 	errSteadyChangeStorm = errors.New("live input repeatedly changed without delivering pictures")
 )
 
 func (p *providerBroadcastPlanner) plans(now time.Time) (broadcastPlan, *broadcastPlan) {
 	p.mu.Lock()
-	ready := !now.Before(p.guideFrom) && now.Before(p.guideUntil)
+	// Without a newer answer the last one holds: a programme until its end, and what
+	// follows is as unknown as a gap in the guide.
+	ready := !p.guideFrom.IsZero() && !now.Before(p.guideFrom)
 	var tag *broadcastPolicyTag
 	if ready {
 		for _, programme := range p.guide {
@@ -166,7 +175,6 @@ func (p *providerBroadcastPlanner) plans(now time.Time) (broadcastPlan, *broadca
 	if !ready {
 		// Hold on a neutral signal screen until the background EPG snapshot is
 		// ready. A placeholder denial must never poison a published screen segment.
-		// Changing identity also retires an active source if its policy expires.
 		return broadcastPlan{id: "provider-policy-wait-" + p.channel.ID}, nil
 	}
 	return broadcastPlan{element: "programme", policy: tag, programme: true, id: "provider-" + p.channel.ID, open: p.open, failed: p.failed}, nil
@@ -418,11 +426,24 @@ func (p *providerBroadcastPlanner) failed(err error) time.Time {
 		tapped = h.Kind == "ts"
 		failover = failover || h.Failed
 	}
-	failover = failover || tapped && steadyFailover(err) || errors.Is(err, errSteadyChangeStorm)
+	failover = failover || tapped && steadyFailover(err) || errors.Is(err, errSteadyChangeStorm) || errors.Is(err, errPictureAway)
+	p.leftAway = p.leftAway || errors.Is(err, errPictureAway)
+	if (errors.Is(err, errSteadyFirstFrame) || errors.Is(err, errDecoderStalled)) && a.decoder.oldForItsWholeTime(now) {
+		if p.clockAnew == nil {
+			p.clockAnew = map[string]bool{}
+		}
+		p.clockAnew[a.src.ID] = true
+	}
+	if a.src.ID == p.leftFor && !p.leftAt.IsZero() && a.decoder.sinceDecoded(now) == 0 && now.Sub(p.leftAt) >= openingGap {
+		// The place is free by now and the backup still brings nothing: back to
+		// the input that was only silent. Once; then the ladder decides again.
+		failover = true
+		p.leftAt, p.backAt = time.Time{}, now
+	}
 	if changed && a.decoder.decodedPairs.Load() != 0 {
 		p.ladder.changed(a.src.ID, true, now)
 	}
-	at := p.ladder.failed(a.src.ID, err, aired, failover, sourceIDs(candidates), now)
+	at := p.nextOpening(p.ladder.failed(a.src.ID, err, aired, failover, sourceIDs(candidates), now), now)
 	if p.ladder.state(a.src.ID).parked.After(now) && changed {
 		err, changed, failover = errSteadyChangeStorm, false, true
 	}
@@ -650,7 +671,11 @@ func (p *providerBroadcastPlanner) open(ctx context.Context) (transcode.Decoder,
 		if positioned && link.handoffPosition.valid {
 			liveEdge = false
 		}
-		decoder, err := p.startDecoder(ctx, link, liveEdge, nil)
+		join := ""
+		if liveEdge {
+			join = "live"
+		}
+		decoder, err := p.startDecoder(ctx, link, join, nil)
 		if err != nil {
 			last = err
 			var releasePlanner bool
@@ -726,8 +751,17 @@ func (p *providerBroadcastPlanner) syncFailure(src StreamSource, err error, now 
 	candidates := sourceIDs(p.s.orderedSourceCandidates(p.channel))
 	p.mu.Lock()
 	p.ladder.opened(src.ID, now)
-	p.retryAt = p.ladder.failed(src.ID, err, false, true, candidates, now)
+	p.retryAt = p.nextOpening(p.ladder.failed(src.ID, err, false, true, candidates, now), now)
 	p.mu.Unlock()
+}
+
+// nextOpening is when the source the ladder chose is opened: when the ladder
+// says so, or else when the provider may be asked again.
+func (p *providerBroadcastPlanner) nextOpening(at, now time.Time) time.Time {
+	if due := p.s.inputRelay.door.due(p.channel.ID, p.ladder.next); due.After(now) {
+		return due
+	}
+	return at
 }
 
 func (p *providerBroadcastPlanner) firstFrameDeadline(id string, backup bool) time.Duration {
@@ -751,27 +785,28 @@ func (p *providerBroadcastPlanner) firstFrameDeadlineLocked(id string, backup bo
 	return steadyFirstFrameBackup
 }
 
-func (p *providerBroadcastPlanner) startDecoder(ctx context.Context, link *steadyLink, liveEdge bool, spliceAt *time.Duration) (transcode.Decoder, error) {
+func (p *providerBroadcastPlanner) startDecoder(ctx context.Context, link *steadyLink, join string, spliceAt *time.Duration) (transcode.Decoder, error) {
 	if link.primedDecoder != nil {
 		d := link.primedDecoder
 		link.primedDecoder = nil
 		return d, nil
 	}
 	input, err := p.s.relayInput(link.ss)
-	if liveEdge {
-		input, err = p.s.relayInputLive(link.ss)
-	}
-	if spliceAt != nil && err == nil {
-		input += "?" + relayJoinQuery + "=decoder-splice&pts_ns=" + strconv.FormatInt(int64(*spliceAt), 10)
-	}
 	if err != nil {
 		return nil, err
 	}
+	if spliceAt != nil {
+		join = "decoder-splice&pts_ns=" + strconv.FormatInt(int64(*spliceAt), 10)
+	}
+	if join != "" {
+		input += "?" + relayJoinQuery + "=" + join
+	}
+	input, picturesIn := p.s.pairedInput(link.ss, input)
 	p.mu.Lock()
 	_, aired := p.lastAired[link.src.ID]
 	p.mu.Unlock()
 	reserve := p.s.stabilityReserve(p.channel) > 0 || link.handoffPosition.valid
-	return p.runner.StartDecoder(ctx, transcode.DecoderRequest{SessionID: link.ss.info.ID, InputURL: input, Format: p.format, Live: true, PoolVideo: true, PrimeLive: !aired && !reserve && spliceAt == nil, ReserveStart: (reserve && !liveEdge) || spliceAt != nil, InputFormat: link.format, InputVideo: p.s.steadyDecodeVideo(link), LiveDecode: &link.decode, LiveInputKey: link.decodeInputKey()})
+	return p.runner.StartDecoder(ctx, transcode.DecoderRequest{SessionID: link.ss.info.ID, Channel: link.ss.info.Channel.ID, InputURL: input, Format: p.format, Live: true, PoolVideo: true, PrimeLive: !aired && !reserve && spliceAt == nil, ReserveStart: reserve && join != "live" || spliceAt != nil, InputFormat: link.format, InputVideo: p.s.steadyDecodeVideo(link), LiveDecode: &link.decode, LiveInputKey: link.decodeInputKey(), PicturesIn: picturesIn})
 }
 
 func (s *Service) steadyDecodeVideo(link *steadyLink) *core.StreamInfo {
@@ -786,13 +821,17 @@ func (p *providerBroadcastPlanner) wrap(ctx context.Context, src StreamSource, l
 	c := p.channel
 	life, cancel := context.WithCancel(ctx)
 	var reopen func() (transcode.Decoder, error)
+	var reopenBack func(int64) (transcode.Decoder, error)
 	var reopenSlow func(time.Duration) (transcode.Decoder, error)
 	var inputHealth func() UpstreamHealth
 	var provider servingProvider
 	if link != nil {
-		reopen = func() (transcode.Decoder, error) { return p.startDecoder(life, link, true, nil) }
+		reopen = func() (transcode.Decoder, error) { return p.startDecoder(life, link, "live", nil) }
+		reopenBack = func(at int64) (transcode.Decoder, error) {
+			return p.startDecoder(life, link, "back&at="+strconv.FormatInt(at, 10), nil)
+		}
 		reopenSlow = func(at time.Duration) (transcode.Decoder, error) {
-			return p.startDecoder(life, link, false, &at)
+			return p.startDecoder(life, link, "", &at)
 		}
 		inputHealth = func() UpstreamHealth {
 			h, _ := p.s.inputHealth(link.ss)
@@ -802,7 +841,7 @@ func (p *providerBroadcastPlanner) wrap(ctx context.Context, src StreamSource, l
 			provider = g.provider
 		}
 	}
-	return &providerBroadcastDecoder{reopen: reopen, reopenSlow: reopenSlow, inputHealth: inputHealth, life: life, cancel: cancel, decoder: d, planner: p, provider: provider, sourceID: src.ID, firstFrame: firstFrame, started: time.Now(), frame: time.Second * time.Duration(p.format.FPSDen) / time.Duration(p.format.FPSNum), ready: func() {}, healthy: func() {
+	return &providerBroadcastDecoder{reopen: reopen, reopenBack: reopenBack, reopenSlow: reopenSlow, inputHealth: inputHealth, life: life, cancel: cancel, decoder: d, planner: p, provider: provider, sourceID: src.ID, firstFrame: firstFrame, started: time.Now(), frame: time.Second * time.Duration(p.format.FPSDen) / time.Duration(p.format.FPSNum), ready: func() {}, healthy: func() {
 		p.s.recordSourceHealth(c.ID, src, nil, true)
 		p.mu.Lock()
 		p.ladder.delivered(src.ID)
@@ -861,12 +900,8 @@ func (s *Service) linkSteadySource(ctx context.Context, c Channel, src StreamSou
 }
 
 func (s *Service) linkSteadySourceWithState(ctx context.Context, c Channel, src StreamSource, reservation string, lead time.Duration, direct *directStreamState, cached *cachedManifest, admission context.Context) (*steadyLink, error) {
-	account := providerSourceID(c, src)
-	release, err := s.trackBroadcastProvider(account, c.ID, reservation)
-	if err != nil {
-		return nil, err
-	}
 	var ss *session
+	var release func()
 	linked := false
 	defer func() {
 		if !linked {
@@ -874,7 +909,9 @@ func (s *Service) linkSteadySourceWithState(ctx context.Context, c Channel, src 
 				s.revokeInput(ss)
 				ss.cancel()
 			}
-			release()
+			if release != nil {
+				release()
+			}
 		}
 	}()
 	var resolved string
@@ -909,6 +946,12 @@ func (s *Service) linkSteadySourceWithState(ctx context.Context, c Channel, src 
 		if cached != nil && cached.isMaster && cached.raw == resolved {
 			manifest = cached
 		}
+	}
+	account := providerSourceID(c, src)
+	var err error
+	release, err = s.trackBroadcastProvider(account, c.ID, reservation)
+	if err != nil {
+		return nil, err
 	}
 	inputCtx, cancel := context.WithCancel(s.serviceContext())
 	ss = &session{ctx: inputCtx, cancel: cancel, info: SessionInfo{ID: reservation, Channel: c}, ephemeral: ephemeral, direct: direct, sniffedManifest: manifest, inputSource: src, inputURL: resolved, inputHeaders: headers}
@@ -983,12 +1026,14 @@ type providerBroadcastDecoder struct {
 	frame      time.Duration
 	passed     bool
 	skipped    int
+	onlyOld    atomic.Bool // what it decoded so far was on air before
 	decodedAt  atomic.Int64
 	aired      atomic.Int64
 	healthOnce sync.Once
 	// Stream-change splicing (broadcast_splice.go): reopen starts a decoder
 	// on the same input at its live edge; life bounds the frame pumps.
 	reopen         func() (transcode.Decoder, error)
+	reopenBack     func(int64) (transcode.Decoder, error) // begins with the picture that came back
 	reopenSlow     func(time.Duration) (transcode.Decoder, error)
 	life           context.Context
 	cancel         context.CancelFunc
@@ -998,10 +1043,12 @@ type providerBroadcastDecoder struct {
 	changePictures int64         // accepted pictures at the previous distinct change
 	slowVideo      atomic.Uint64 // decode epoch + 1, or zero when idle
 	slowPending    bool
-	hardwareTrial  bool
 	decodeEpoch    atomic.Uint64
 	slowAttempts   int
 	lastDecodedPTS time.Duration
+	stayedAway     bool // no other source to leave for while the picture is away
+	pictureBack    bool // the last decoder ended because pictures come in again
+	backAt         transcode.PictureBackError
 	decodedPairs   atomic.Int64
 	// Only the output clock samples decoding throughput.
 	inputHealth        func() UpstreamHealth
@@ -1058,13 +1105,16 @@ func (d *providerBroadcastDecoder) next(ctx context.Context) (transcode.RawFrame
 			// A source whose clock restarted far below the floor is new media.
 			d.planner.mu.Lock()
 			floor, seen := d.planner.lastAired[d.sourceID]
+			anew := d.planner.clockAnew[d.sourceID]
 			d.planner.mu.Unlock()
-			if seen && frame.SourcePTS <= floor && floor-frame.SourcePTS < steadyClockReset && time.Duration(d.skipped)*d.frame < steadyReplayLimit {
+			if seen && !anew && frame.SourcePTS <= floor && floor-frame.SourcePTS < steadyClockReset && time.Duration(d.skipped)*d.frame < steadyReplayLimit {
 				d.skipped++
+				d.onlyOld.Store(true)
 				frame.ReleaseVideo()
 				continue
 			}
 			d.passed = true
+			d.onlyOld.Store(false)
 			details := ""
 			if source, ok := d.currentDecoder().(interface{ Diagnostics() string }); ok {
 				details = source.Diagnostics()
@@ -1076,6 +1126,14 @@ func (d *providerBroadcastDecoder) next(ctx context.Context) (transcode.RawFrame
 		d.decodedPairs.Add(1)
 		return frame, nil
 	}
+}
+
+// oldForItsWholeTime reports an opening whose time ran out while pictures still
+// came, all with times that were on air before: the provider starts its clock anew
+// at every opening, and the next one is taken as it comes. A playlist that stands
+// still, or a line that repeats its end and falls silent, is none.
+func (d *providerBroadcastDecoder) oldForItsWholeTime(now time.Time) bool {
+	return d.onlyOld.Load() && !d.starved(now) && d.inputHealth != nil && d.inputHealth().Kind == "ts"
 }
 
 func (d *providerBroadcastDecoder) Aired(frame transcode.RawFrame) {
@@ -1091,6 +1149,7 @@ func (d *providerBroadcastDecoder) Aired(frame transcode.RawFrame) {
 		d.planner.lastAired = map[string]time.Duration{}
 	}
 	d.planner.lastAired[d.sourceID] = frame.SourcePTS
+	delete(d.planner.clockAnew, d.sourceID)
 	if d.provider.sourceID != "" {
 		d.planner.provider.set(d.provider)
 	}
@@ -1148,24 +1207,25 @@ func (p *providerBroadcastPlanner) startPlanner(parent context.Context) {
 	workers.Add(2)
 	go func() {
 		defer workers.Done()
-		tick := time.NewTicker(30 * time.Second)
-		defer tick.Stop()
 		for {
 			now := p.s.o.Now()
-			until := now.Add(2 * time.Minute)
-			ps, err := p.s.programmes(ctx, p.channel, now, until)
+			next := time.NewTimer(30 * time.Second)
+			ps, err := p.s.programmes(ctx, p.channel, now, now.Add(2*time.Minute))
 			if err == nil {
-				for i := range ps {
-					ps[i].policyTag = p.s.programmePolicy(ctx, ps[i])
-				}
+				err = p.s.tagProgrammes(ctx, ps)
+			}
+			if err == nil {
 				p.mu.Lock()
-				p.guideFrom, p.guideUntil, p.guide = now, until, ps
+				p.guideFrom, p.guide = now, ps
 				p.mu.Unlock()
+			} else {
+				next.Reset(2 * time.Second)
 			}
 			select {
 			case <-ctx.Done():
+				next.Stop()
 				return
-			case <-tick.C:
+			case <-next.C:
 			}
 		}
 	}()

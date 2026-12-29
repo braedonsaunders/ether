@@ -88,10 +88,12 @@ func TestLiveDiagnosticsRetainProviderFailureAndReleaseResources(t *testing.T) {
 					t.Fatalf("missing %s", msg)
 				}
 			}
+			// A new press asks the provider again; the door alone sets the pace.
+			s.inputRelay.door.inputs = nil
 			before := requests.Load()
 			_, err = s.Tune(ctx, &core.User{ID: 1}, channels[0].ID, core.ClientCaps{ClientID: "test-tv"})
-			if Diagnose("tune", err).Code != "source_cooldown" || requests.Load() != before {
-				t.Fatal("cooldown did not explain refusal without opening another provider connection")
+			if Diagnose("tune", err).UpstreamStatus != status || requests.Load() != before+1 {
+				t.Fatalf("a new press was refused for an old failure: %v", err)
 			}
 		})
 	}

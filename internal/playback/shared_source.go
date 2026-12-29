@@ -121,11 +121,16 @@ func unwrapShared(src core.MediaSource) (core.MediaSource, func() error) {
 	return sharedInner(src), sharedClose(src)
 }
 
-func (m *Manager) openResolution(ctx context.Context, res *core.Resolution) (core.MediaSource, error) {
+func (m *Manager) openResolution(ctx context.Context, res *core.Resolution) (src core.MediaSource, err error) {
 	if m.deps.OpenResolution != nil {
-		return m.deps.OpenResolution(ctx, res)
+		src, err = m.deps.OpenResolution(ctx, res)
+	} else {
+		src, err = m.deps.Engine.Open(ctx, res.Release.ID, res.NZB)
 	}
-	return m.deps.Engine.Open(ctx, res.Release.ID, res.NZB)
+	if err == nil {
+		noteSourceOpened(ctx)
+	}
+	return src, err
 }
 
 func (m *Manager) openShared(ctx context.Context, res *core.Resolution) (core.MediaSource, error) {

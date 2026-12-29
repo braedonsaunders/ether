@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // CanonicalSearchPage is a page of already-authorized search results after
@@ -11,6 +12,7 @@ import (
 type CanonicalSearchPage struct {
 	Items            []Title
 	Total            int
+	NoTotal          bool // Total only says whether more follows (SearchPageOrder.NoTotal)
 	ExactTitlePrefix int
 	Named            bool
 }
@@ -33,7 +35,14 @@ type SearchPageOrder struct {
 	CollectionTitleOrder bool
 	EpisodeOrder         *IndexedSeasonFilter
 	MatchEpisodeParents  bool
-	StartAt, AdjacentTo  RatingKey
+	// NoTotal reads the page and whether more follows, and counts nothing:
+	// CanonicalSearchPage.Total then ends one past the page if more follows.
+	// Only relevance order can do without the count.
+	NoTotal bool
+	// TotalWait is how long the page waits for a total that has to be counted
+	// anew, before it says only that more follow. Zero is a moment.
+	TotalWait           time.Duration
+	StartAt, AdjacentTo RatingKey
 }
 
 // Indexed reports whether both stored search ranks and live search results
@@ -71,3 +80,11 @@ func SearchPluginIndexOrder(t Title) string {
 	return fmt.Sprintf("%s\x01%020d%020d%020d%s", strings.ToLower(t.ParentTitle), t.ParentKey, max(t.Disc, 1),
 		t.ItemIndex, EffectiveSortTitle(t.Title, t.SortTitle))
 }
+
+// PluginSearchScore is a plugin item's score beside the films, series and
+// people of a search in all libraries. In a search of its own library the item
+// keeps its full score.
+func PluginSearchScore(score float64) float64 { return min(1, score) * PluginSearchDiscount }
+
+// PluginSearchDiscount keeps the hundreds of songs called "Home" below Home Alone.
+const PluginSearchDiscount = 0.82

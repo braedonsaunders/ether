@@ -10,6 +10,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/nodewire"
 	"github.com/braedonsaunders/ether/internal/nodewire/outbound"
 	"github.com/braedonsaunders/ether/internal/remotetranscode"
+	"github.com/braedonsaunders/ether/internal/transcode"
 	"io"
 	"net/http"
 	"strings"
@@ -82,7 +83,8 @@ func (r *Runtime) workerCapabilities(ctx context.Context, id nodewire.Identity, 
 		return remotetranscode.Capabilities{}, "", e
 	}
 	defer transport.CloseIdleConnections()
-	raw, e := json.Marshal(capabilityRequest{Request: q, Keyframes: q.Info.Keyframes})
+	sent := transcode.WithoutUnusedKeyframes(q)
+	raw, e := json.Marshal(capabilityRequest{Request: sent, Keyframes: sent.Info.Keyframes})
 	if e != nil || len(raw) > remotetranscode.MaxMessage {
 		return remotetranscode.Capabilities{}, "", ErrDenied
 	}

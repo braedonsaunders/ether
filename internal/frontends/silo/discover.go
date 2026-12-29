@@ -285,7 +285,7 @@ func (i *instance) editionOverlays(r *http.Request, v *frontend.Viewer, keys []f
 func (i *instance) discover(w http.ResponseWriter, r *http.Request) {
 	v, credential, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if i.host.Experience == nil {

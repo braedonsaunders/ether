@@ -642,8 +642,12 @@ func TestViewerWithLimitsGetsRowsOfTheirOwnAtOnce(t *testing.T) {
 			t.Errorf("the child has %d rows of their own and %d others, pending %t, later %t", theirs, others, pending, later)
 		}
 	}
-	if theirs, others, _, _ := open(core.User{ID: 12}); theirs != 0 || others < firstHomeRows {
-		t.Errorf("a viewer without limits has %d quick rows and %d shared ones", theirs, others)
+	if theirs, others, pending, _ := open(core.User{ID: 12}); theirs != 0 || others < firstHomeRows || pending {
+		t.Errorf("somebody new has %d quick rows and %d shared ones, pending %t", theirs, others, pending)
+	}
+	h.finish(13, movieKey(0, 1), testNow.Add(-24*time.Hour))
+	if theirs, others, pending, _ := open(core.User{ID: 13}); theirs < firstHomeRows || others != 0 || !pending {
+		t.Errorf("somebody who has watched a film has %d quick rows and %d shared ones, pending %t", theirs, others, pending)
 	}
 	f := h.e.ensureModel(child.ID)
 	close(whole)
@@ -695,8 +699,8 @@ func TestQuickRowsAreWaitedForOnceAndMadeTwoAtATime(t *testing.T) {
 			t.Error("the shared rows count as theirs")
 		}
 	}
-	if took := time.Since(start); took < wait || took > 2*wait+time.Second {
-		t.Errorf("five questions waited %v, want %v in all", took, wait)
+	if took := time.Since(start); took < wait/3 || took > 2*wait+time.Second {
+		t.Errorf("five questions waited %v, at most %v in all", took, wait)
 	}
 	var friends sync.WaitGroup
 	for i := range 20 {
@@ -736,6 +740,106 @@ func TestQuickRowsAreWaitedForOnceAndMadeTwoAtATime(t *testing.T) {
 	}
 }
 
+// On a slow disk the quick rows take half a minute. A page waited for them until its limit
+// and then had the shared rows all the same, while they were read beside it. When they are late
+// again nobody waits for them any more, and they stand back while a page is built.
+func TestNobodyWaitsForQuickRowsThatTakeLong(t *testing.T) {
+	begun, slow, whole := make(chan int64, 10), make(chan struct{}), make(chan struct{})
+	var busy atomic.Bool
+	var looks atomic.Int64
+	h, _ := newServerRows(t, time.Minute, func(int32) int { return 12 }, func(b *builder) {
+		switch {
+		case b.generic:
+		case b.stored:
+			begun <- b.user.ID
+			if b.user.ID == 21 {
+				<-slow
+			}
+		default:
+			<-whole // their whole model would take the place of the quick rows
+		}
+	})
+	defer close(whole)
+	h.e.opts.ClientBusy = func() bool { looks.Add(1); return busy.Load() }
+	<-h.e.ensureModel(genericID).done
+	open := func(id int64) *ownRows {
+		if _, err := h.e.HomeHubsFor(t.Context(), &core.User{ID: id, MaxContentRating: "PG"}, hubContext(testNow, core.DeviceTV), 12); err != nil {
+			t.Fatal(err)
+		}
+		h.e.mu.Lock()
+		defer h.e.mu.Unlock()
+		return h.e.ownRows[id]
+	}
+	closed := func(c chan struct{}) bool {
+		select {
+		case <-c:
+			return true
+		default:
+			return false
+		}
+	}
+
+	// Whoever waits for them gets them, also while others wait for a page.
+	busy.Store(true)
+	if own := open(20); !closed(own.done) || own.model == nil || <-begun != 20 {
+		t.Error("the page went out without the rows it waited for")
+	}
+	busy.Store(false)
+
+	// The first ones that take long: the page doesn't wait to the end of its time.
+	own := open(21)
+	if !closed(own.vain) || closed(own.done) {
+		t.Error("waited to the end for rows that can't be there in time")
+	}
+	<-begun
+	h.e.opts.FirstModelWait = time.Millisecond // so they were late
+	close(slow)
+	<-own.done
+	h.e.opts.FirstModelWait = time.Minute
+	h.e.mu.Lock()
+	if h.e.ownRowsLate != 1 || !h.e.ownRowsBy(testNow).After(testNow) {
+		t.Errorf("late %d times: nobody waits any more", h.e.ownRowsLate)
+	}
+	h.e.ownRowsLate = 2
+	h.e.mu.Unlock()
+
+	// The second time it is known. The page goes out, and they are not even begun.
+	busy.Store(true)
+	own = open(22)
+	for from := looks.Load(); looks.Load() < from+10; {
+		select {
+		case <-begun:
+			t.Fatal("made while somebody waits for a page")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	busy.Store(false)
+	<-own.done
+	if id := <-begun; id != 22 || own.model == nil {
+		t.Errorf("made for %d: %v", id, own.model)
+	}
+}
+
+// Right after an update the first page of all shows that. The shared rows were made before it,
+// on the same disk: when they took long, the viewer's own aren't waited for.
+func TestSlowSharedRowsTellThatNobodyWaitsForTheirOwn(t *testing.T) {
+	for _, slow := range []bool{false, true} {
+		wait := time.Hour
+		if slow {
+			wait = 1 // so they took long
+		}
+		// A clock can stand still for a moment, as that of Windows does.
+		h, _ := newServerRows(t, wait, func(int32) int { return 12 }, func(*builder) { time.Sleep(20 * time.Millisecond) })
+		<-h.e.ensureModel(genericID).done
+		h.e.mu.Lock()
+		waits := h.e.ownRowsBy(testNow).After(testNow)
+		h.e.mu.Unlock()
+		if waits == slow {
+			t.Errorf("slow %v: a page waits for own rows: %v", slow, waits)
+		}
+	}
+}
+
 // The quick rows of a viewer take no row off the screen: what they lack comes from the
 // shared model, thin or not.
 func TestQuickRowsTakeNoRowAway(t *testing.T) {
@@ -762,5 +866,70 @@ func TestQuickRowsTakeNoRowAway(t *testing.T) {
 	}
 	if len(own.with(nil).rows) != 4 {
 		t.Error("without a shared model the quick rows are all there is")
+	}
+}
+
+// The whole model of somebody can take as long as a provider doesn't answer. Their quick rows
+// hang on nobody: a page that waited in vain has the rows of the server, and the next one
+// has theirs. An app that keeps the list of the rows is told that it isn't theirs yet.
+func TestLateQuickRowsComeAlthoughTheWholeModelDoesNot(t *testing.T) {
+	slow, whole := make(chan struct{}), make(chan struct{})
+	h, _ := newServerRows(t, 90*time.Millisecond, func(int32) int { return 12 }, func(b *builder) {
+		switch {
+		case b.generic:
+		case b.stored:
+			<-slow
+		default:
+			<-whole
+		}
+	})
+	defer close(whole)
+	<-h.e.ensureModel(genericID).done
+	h.finish(13, movieKey(0, 1), testNow.Add(-24*time.Hour))
+	open := func(viewer int64) (rows int, pending bool) {
+		ctx := core.WithKeptHome(core.WithHomeWorkPending(t.Context(), func() { pending = true }))
+		hubs, err := h.e.HomeHubsFor(ctx, &core.User{ID: viewer}, hubContext(testNow, core.DeviceTV), 12)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(hubs), pending
+	}
+	for viewer, coming := range map[int64]bool{13: true, 14: false} { // 14 is new
+		if rows, pending := open(viewer); rows < firstHomeRows || pending != coming || h.e.OwnModelComing(viewer) != coming {
+			t.Errorf("viewer %d: %d rows, told that others are coming %t", viewer, rows, pending)
+		}
+	}
+	h.e.mu.Lock()
+	own := h.e.ownRows[13]
+	h.e.mu.Unlock()
+	close(slow)
+	<-own.done
+	if rows, pending := open(13); rows < firstHomeRows || pending || own.model == nil {
+		t.Errorf("with their quick rows: %d rows, told that others are coming %t", rows, pending)
+	}
+}
+
+// A Home without any suggestions needs no model. Nobody waits for one there, and the page is
+// whole as it is, also for somebody who has watched something.
+func TestAHomeWithoutSuggestionsWaitsForNothing(t *testing.T) {
+	h, _ := newServerRows(t, time.Minute, func(int32) int { return 12 }, func(b *builder) {
+		if !b.generic {
+			t.Errorf("suggestions were made for viewer %d", b.user.ID)
+		}
+	})
+	h.finish(13, movieKey(0, 1), testNow.Add(-24*time.Hour))
+	mustSavePage(t, h.e, rpage(core.PageHome, prow(KindContinue, core.PlacementPinned, 1)))
+	for range 2 {
+		pending := false
+		ctx := core.WithHomeWorkPending(t.Context(), func() { pending = true })
+		if _, err := h.e.HomeHubsFor(ctx, &core.User{ID: 13}, hubContext(testNow, core.DeviceTV), 12); err != nil {
+			t.Fatal(err)
+		}
+		h.e.mu.Lock()
+		own := h.e.ownRows[13]
+		h.e.mu.Unlock()
+		if pending || own != nil || h.e.OwnModelComing(13) {
+			t.Errorf("unfinished %t, rows of their own %v", pending, own)
+		}
 	}
 }

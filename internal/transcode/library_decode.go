@@ -82,7 +82,7 @@ func planLibraryDecode(st *hardwareState, r DecoderRequest) (libraryDecode, erro
 	if hdr {
 		var ok bool
 		if len(plan.graph.input) > 0 && !st.hw.NoGPUTonemap {
-			plan.graph.filters, ok = gpuLibraryTone(st.feat, plan.route, plan.graph.filters)
+			plan.graph.filters, ok = gpuLibraryTone(st.feat, plan.route, plan.graph.filters, cardProcessingTone(st.feat, st.hw, plan.route, v))
 		}
 		if !ok {
 			if tone, ok = softwareLibraryTone(st.feat); !ok {
@@ -110,16 +110,31 @@ func planLibraryDecode(st *hardwareState, r DecoderRequest) (libraryDecode, erro
 	return plan, nil
 }
 
+// cardProcessingTone reports that this card takes the HDR out in its own video
+// processing. FFmpeg lists those filters with drivers that can't do it, too.
+func cardProcessingTone(f features, hw core.HWAccel, route string, v *core.StreamInfo) bool {
+	height, full := max(v.Height, v.Width*9/16), pictureOf(v).full
+	switch route {
+	case AccelVAAPI:
+		return f.vaapiToneMap != nil && f.hasFilter("tonemap_vaapi") &&
+			f.vaapiToneMap(vaapiToneKey{source: encodedRange(v), encoder: "h264_vaapi", full: full, probeHeight: height}) == vaapiToneVPP
+	case AccelQSV:
+		return f.qsvToneMap != nil && encodedRange(v) == rangeHDR10 && !full && qsvToneMethodAt(f, hw, false, height) == qsvToneMapVPP
+	}
+	return false
+}
+
 // gpuLibraryTone converts HDR on the GPU, before the frames are downloaded.
-// VAAPI is left to the processor: the filter exists on drivers that refuse HDR.
-func gpuLibraryTone(f features, route string, filters []string) ([]string, bool) {
+func gpuLibraryTone(f features, route string, filters []string, own bool) ([]string, bool) {
 	tone := ""
 	switch {
 	case route == AccelVideoToolbox && f.hasFilter("tonemap_videotoolbox"):
 		tone = "tonemap_videotoolbox=tonemap=hable:format=nv12:t=bt709:m=bt709:p=bt709"
 	case route == "cuda" && f.hasFilter("tonemap_cuda"):
 		tone = "tonemap_cuda=tonemap=hable:format=nv12:t=bt709:m=bt709:p=bt709"
-	case route == AccelQSV && f.vppQSVTonemap && f.qsvToneMap != nil && len(filters) > 0 && strings.HasPrefix(filters[0], "vpp_qsv="):
+	case own && route == AccelVAAPI:
+		tone = "tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709"
+	case own && len(filters) > 0 && strings.HasPrefix(filters[0], "vpp_qsv="):
 	default:
 		return filters, false
 	}

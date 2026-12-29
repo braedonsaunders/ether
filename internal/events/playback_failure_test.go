@@ -51,3 +51,26 @@ func TestPlaybackFailureReasonForOfflineLocalRoot(t *testing.T) {
 		t.Fatalf("local root outage outcome = %+v", outcome)
 	}
 }
+
+// The owner reads which profile's sources left nothing, and whether nobody was left to
+// ask or those that were have no copy.
+func TestPlaybackFailureReasonForSources(t *testing.T) {
+	for _, tc := range []struct {
+		nobody       bool
+		code, reason string
+		kind         error
+	}{
+		{true, "no_sources", core.SourcesNobodyMessage, core.ErrNoSources},
+		{false, "no_release", core.SourcesNoCopyMessage, core.ErrNoCopyFound},
+	} {
+		err := fmt.Errorf("resolve: %w", &core.SourcesError{Profile: "4K", Nobody: tc.nobody})
+		var p PlaybackSessionFailedPayload
+		p.SetPlaybackFailureReason(err, nil)
+		if p.ReasonCode != tc.code || p.Reason != tc.reason || p.QualityProfile != "4K" {
+			t.Errorf("nobody %v: %+v", tc.nobody, p)
+		}
+		if !errors.Is(err, tc.kind) || !errors.Is(err, core.ErrNotAvailable) {
+			t.Errorf("nobody %v: %v is not what callers look for", tc.nobody, err)
+		}
+	}
+}

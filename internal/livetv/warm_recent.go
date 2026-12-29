@@ -35,7 +35,6 @@ func (s *Service) noteWatchedLocked(channelID string) {
 	s.watched[channelID] = now
 	s.activeWatched[channelID] = now
 	s.wakeMaintenance()
-	s.wakeBreakLoop()
 	s.wakePersonalLoop()
 	if !existed {
 		if w, ok := s.o.Graphics.(interface{ WakeUpcoming() }); ok {

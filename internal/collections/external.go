@@ -36,6 +36,7 @@ type ExternalBases struct {
 	MDBListAPI      string // https://api.mdblist.com
 	MDBListPageSize int    // optional page size override for tests; defaults to 1000
 	MDBListMaxItems int    // optional item cap override for tests; defaults to maxMembers (5000)
+	ListMaxItems    int    // optional title cap override for tests of Trakt and Letterboxd lists; defaults to maxMembers (5000)
 	AniListAPI      string // https://graphql.anilist.co
 	AnimeIDs        string // the anime id mapping document (anilist -> TMDB/TVDB/IMDb)
 	StevenLu        string // https://popular-movies-data.stevenlu.com
@@ -361,7 +362,100 @@ func parseMDBListURL(raw string) (string, url.Values, error) {
 
 const maxExternalPages = 10
 
-func (s *Service) fetchTrakt(ctx context.Context, rawURL string) ([]extRef, error) {
+const (
+	// traktListPage is how many entries Ether asks for on one page.
+	traktListPage = 100
+	// The most pages one build reads of a list. Trakt's leave room for
+	// entries a collection does not take. Letterboxd's fit the build's time
+	// (longListBudget) at the pace its site is asked.
+	traktListPages      = 100
+	letterboxdListPages = 50
+)
+
+// listWant is what a list is read for.
+type listWant struct {
+	// sample takes the first pages as they come, without asking whether the
+	// list ends there: a library keeps few titles, a preview shows some.
+	sample bool
+	// only is the one media type a collection takes, or empty.
+	only string
+	// share is how many lists of the same site the collection is made from.
+	// Together they get the pages of one, and each at least maxExternalPages.
+	share int
+}
+
+// listNote is something to tell the owner about a list whose titles can be
+// used, unlike those of a list that broke off (partialListError).
+type listNote struct {
+	msg    string
+	longer bool // the list goes on
+}
+
+func (e *listNote) Error() string { return e.msg }
+
+// listReader collects the titles of a list read page by page.
+type listReader struct {
+	name  string
+	want  listWant
+	limit int
+	refs  []extRef
+	seen  map[string]bool
+	other bool // left out titles of a type the collection does not take
+}
+
+func (s *Service) newListReader(name string, want listWant) *listReader {
+	limit := s.bases.ListMaxItems
+	if limit <= 0 {
+		limit = maxMembers
+	}
+	return &listReader{name: name, want: want, limit: limit, seen: map[string]bool{}}
+}
+
+// add takes one entry and reports whether there was room for it. An entry of
+// which the list says the same as of one before needs none.
+func (l *listReader) add(r extRef) bool {
+	if l.want.sample {
+		l.refs = append(l.refs, r)
+		return true
+	}
+	key := refID(r)
+	if l.seen[key] {
+		return true
+	}
+	if len(l.refs) >= l.limit {
+		return false
+	}
+	l.seen[key] = true
+	l.refs = append(l.refs, r)
+	return true
+}
+
+func (l *listReader) pages(most int) int {
+	if l.want.sample {
+		return maxExternalPages
+	}
+	return max(maxExternalPages, most/max(l.want.share, 1))
+}
+
+// refID is everything a list says about a title.
+func refID(r extRef) string { return mdbListRefKey(r) + "|slug:" + r.Slug }
+
+func (l *listReader) end() ([]extRef, error) {
+	if len(l.refs) == 0 && l.other {
+		return nil, &listNote{msg: fmt.Sprintf("the %s list has no titles of the type this collection takes", l.name)}
+	}
+	return l.refs, nil
+}
+
+func (l *listReader) longer() ([]extRef, error) {
+	return l.refs, &listNote{longer: true, msg: fmt.Sprintf("%s list is incomplete: it is longer than Ether reads, so only its first %d titles are used", l.name, len(l.refs))}
+}
+
+func (l *listReader) brokeOff(why string) ([]extRef, error) {
+	return l.refs, &partialListError{msg: l.name + " list is incomplete: " + why}
+}
+
+func (s *Service) fetchTrakt(ctx context.Context, rawURL string, want listWant) ([]extRef, error) {
 	path, err := parseTraktURL(rawURL)
 	if err != nil {
 		return nil, err
@@ -374,14 +468,16 @@ func (s *Service) fetchTrakt(ctx context.Context, rawURL string) ([]extRef, erro
 		return nil, fmt.Errorf("Trakt lists need a Trakt client ID (Settings → Trakt)")
 	}
 	hdr := map[string]string{"trakt-api-version": "2", "trakt-api-key": clientID, "Content-Type": "application/json"}
-	var out []extRef
-	for page := 1; page <= maxExternalPages; page++ {
-		body, h, err := s.web.get(ctx, s.bases.TraktAPI+path+"?page="+strconv.Itoa(page)+"&limit=100", hdr)
+	list := s.newListReader("Trakt", want)
+	pages := 0
+	var before []byte
+	for page := 1; ; page++ {
+		body, h, err := s.web.get(ctx, s.bases.TraktAPI+path+"?page="+strconv.Itoa(page)+"&limit="+strconv.Itoa(traktListPage), hdr)
 		if err != nil {
 			if page == 1 || ctx.Err() != nil {
 				return nil, fmt.Errorf("trakt: %w", err)
 			}
-			return out, &partialListError{msg: fmt.Sprintf("Trakt list is incomplete: page %d failed: %v", page, err)}
+			return list.brokeOff(fmt.Sprintf("page %d failed: %v", page, err))
 		}
 		var items []struct {
 			Type  string `json:"type"`
@@ -405,40 +501,100 @@ func (s *Service) fetchTrakt(ctx context.Context, rawURL string) ([]extRef, erro
 			} `json:"show"`
 		}
 		if err := json.Unmarshal(body, &items); err != nil {
-			if page > 1 && len(out) > 0 {
-				return out, &partialListError{msg: fmt.Sprintf("Trakt list is incomplete: page %d has an invalid response: %v", page, err)}
+			if page > 1 && len(list.refs) > 0 {
+				return list.brokeOff(fmt.Sprintf("page %d has an invalid response: %v", page, err))
 			}
 			return nil, fmt.Errorf("trakt: unexpected response: %w", err)
 		}
 		for _, it := range items {
+			var ref extRef
 			switch {
 			case it.Movie != nil && (it.Type == "movie" || it.Type == ""):
-				out = append(out, extRef{TMDB: it.Movie.IDs.TMDB, IMDB: it.Movie.IDs.IMDB, Type: "movie", Title: it.Movie.Title, Year: it.Movie.Year})
+				ref = extRef{TMDB: it.Movie.IDs.TMDB, IMDB: it.Movie.IDs.IMDB, Type: "movie", Title: it.Movie.Title, Year: it.Movie.Year}
 			case it.Show != nil:
 				// Seasons and episodes of a show count as the show.
-				out = append(out, extRef{TMDB: it.Show.IDs.TMDB, IMDB: it.Show.IDs.IMDB, TVDB: it.Show.IDs.TVDB, Type: "show", Title: it.Show.Title, Year: it.Show.Year})
+				ref = extRef{TMDB: it.Show.IDs.TMDB, IMDB: it.Show.IDs.IMDB, TVDB: it.Show.IDs.TVDB, Type: "show", Title: it.Show.Title, Year: it.Show.Year}
+			default:
+				continue
+			}
+			// Trakt says what each entry is. Letterboxd calls everything a
+			// film, so its lists are sorted out after matching.
+			if !want.sample && want.only != "" && ref.Type != want.only {
+				list.other = true
+				continue
+			}
+			if !list.add(ref) {
+				return list.longer()
 			}
 		}
-		pages, _ := strconv.Atoi(h.Get("X-Pagination-Page-Count"))
-		if pages <= page || len(items) == 0 {
-			break
+		count := h.Get("X-Pagination-Page-Count")
+		if want.sample {
+			n, _ := strconv.Atoi(count)
+			if n <= page || len(items) == 0 {
+				return list.refs, nil
+			}
+		} else {
+			empty := h.Get("X-Pagination-Item-Count") == "0"
+			n, end, why := traktListEnd(page, len(items), count, pages, empty)
+			if why == "" && len(items) > 0 && bytes.Equal(body, before) {
+				why = fmt.Sprintf("page %d repeats the page before it", page)
+			}
+			if why != "" {
+				return list.brokeOff(why)
+			}
+			if end {
+				return list.end()
+			}
+			pages, before = n, body
+		}
+		if page >= list.pages(traktListPages) {
+			return list.longer()
 		}
 	}
-	return out, nil
+}
+
+// traktListEnd decides after a page whether the list ends there. count is
+// the number of pages Trakt gives with the page and before the one it gave
+// with the page before (0 for none); empty says that Trakt counts no items.
+// A why means that Trakt's answer does not add up, so the list goes on or
+// changed while it was read.
+func traktListEnd(page, items int, count string, before int, empty bool) (pages int, end bool, why string) {
+	pages, err := strconv.Atoi(count)
+	known := err == nil && pages > 0
+	full := items >= traktListPage
+	switch {
+	case items == 0 && page == 1 && (!known || empty):
+		return pages, true, ""
+	case items == 0:
+		return pages, false, fmt.Sprintf("page %d of %d is empty", page, max(pages, before))
+	case full && !known:
+		return pages, false, fmt.Sprintf("page %d is full, but Trakt did not say how many pages there are", page)
+	case full && pages < before:
+		return pages, false, fmt.Sprintf("the list went from %d to %d pages while it was read", before, pages)
+	case !known && before > page:
+		return pages, false, fmt.Sprintf("page %d of %d does not say how many pages there are", page, before)
+	case !known:
+		return pages, true, ""
+	}
+	return pages, page >= pages, ""
 }
 
 // ---------------------------------------------------------------------------
 // Letterboxd
 
 var (
-	lbTagRe  = regexp.MustCompile(`<(?:div|li)\b[^>]*\bdata-(?:film|item)-slug="[^"]*"[^>]*>`)
-	lbAttrRe = regexp.MustCompile(`\bdata-([a-z-]+)="([^"]*)"`)
-	lbImgAlt = regexp.MustCompile(`<img\b[^>]*\balt="([^"]*)"`)
-	lbNextRe = regexp.MustCompile(`<a\b[^>]*class="[^"]*\bnext\b[^"]*"[^>]*href="([^"]+)"`)
-	lbYearRe = regexp.MustCompile(`^(.*?)\s*\((\d{4})\)\s*$`)
-	lbTMDBRe = regexp.MustCompile(`data-tmdb-id="(\d+)"`)
-	lbTypeRe = regexp.MustCompile(`data-tmdb-type="(movie|tv)"`)
-	lbLinkRe = regexp.MustCompile(`themoviedb\.org/(movie|tv)/(\d+)`)
+	lbTagRe     = regexp.MustCompile(`<(?:div|li)\b[^>]*\bdata-(?:film|item)-slug="[^"]*"[^>]*>`)
+	lbAttrRe    = regexp.MustCompile(`\bdata-([a-z-]+)="([^"]*)"`)
+	lbImgAlt    = regexp.MustCompile(`<img\b[^>]*\balt="([^"]*)"`)
+	lbLinkTagRe = regexp.MustCompile(`<a\b[^>]*>`)
+	lbNextRe    = regexp.MustCompile(`\bclass="[^"]*\bnext\b[^"]*"`)
+	lbHrefRe    = regexp.MustCompile(`\bhref="([^"]+)"`)
+	lbSelfTagRe = regexp.MustCompile(`<(?:link|meta)\b[^>]*(?:rel="canonical"|property="og:url")[^>]*>`)
+	lbSelfURLRe = regexp.MustCompile(`\b(?:href|content)="([^"]+)"`)
+	lbYearRe    = regexp.MustCompile(`^(.*?)\s*\((\d{4})\)\s*$`)
+	lbTMDBRe    = regexp.MustCompile(`data-tmdb-id="(\d+)"`)
+	lbTypeRe    = regexp.MustCompile(`data-tmdb-type="(movie|tv)"`)
+	lbLinkRe    = regexp.MustCompile(`themoviedb\.org/(movie|tv)/(\d+)`)
 )
 
 // parseLetterboxdList extracts films from one list page and the next
@@ -482,40 +638,94 @@ func parseLetterboxdList(page []byte) ([]extRef, string) {
 		out = append(out, ref)
 	}
 	next := ""
-	if m := lbNextRe.FindStringSubmatch(s); m != nil {
-		next = html.UnescapeString(m[1])
+	for _, tag := range lbLinkTagRe.FindAllString(s, -1) {
+		if m := lbHrefRe.FindStringSubmatch(tag); m != nil && lbNextRe.MatchString(tag) {
+			next = html.UnescapeString(m[1])
+			break
+		}
 	}
 	return out, next
 }
 
-func (s *Service) fetchLetterboxd(ctx context.Context, rawURL string) ([]extRef, error) {
+// letterboxdPageIs reports whether a page says that it is the one at path.
+// A login page or an error page names another address or none.
+func letterboxdPageIs(page []byte, path string) bool {
+	for _, tag := range lbSelfTagRe.FindAll(page, -1) {
+		m := lbSelfURLRe.FindSubmatch(tag)
+		if m == nil {
+			continue
+		}
+		if u, err := url.Parse(html.UnescapeString(string(m[1]))); err == nil && strings.EqualFold(strings.Trim(u.Path, "/"), strings.Trim(path, "/")) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) fetchLetterboxd(ctx context.Context, rawURL string, want listWant) ([]extRef, error) {
 	path, err := parseLetterboxdURL(rawURL)
 	if err != nil {
 		return nil, err
 	}
-	var out []extRef
-	next := path
-	for page := 1; page <= maxExternalPages && next != ""; page++ {
-		if !strings.HasPrefix(next, "/") {
-			if u, err := url.Parse(next); err == nil {
-				next = u.Path
-			}
-		}
-		body, _, err := s.web.get(ctx, s.bases.Letterboxd+next, nil)
+	list := s.newListReader("Letterboxd", want)
+	at := &url.URL{Scheme: "https", Host: "letterboxd.com", Path: path}
+	read := map[string]bool{}
+	for page := 1; ; page++ {
+		read[at.RequestURI()] = true
+		body, _, err := s.web.get(ctx, s.bases.Letterboxd+at.RequestURI(), nil)
 		if err != nil {
 			if page == 1 || ctx.Err() != nil {
 				return nil, fmt.Errorf("letterboxd: %w", err)
 			}
-			return out, &partialListError{msg: fmt.Sprintf("Letterboxd list is incomplete: page %d failed: %v", page, err)}
+			return list.brokeOff(fmt.Sprintf("page %d failed: %v", page, err))
 		}
-		refs, nxt := parseLetterboxdList(body)
-		out = append(out, refs...)
-		if nxt == next {
-			break
+		films, link := parseLetterboxdList(body)
+		known := len(list.refs)
+		for _, film := range films {
+			if !list.add(film) {
+				return list.longer()
+			}
 		}
-		next = nxt
+		next, end, why := letterboxdListEnd(page, at, path, link, len(films), len(list.refs)-known, letterboxdPageIs(body, path), read)
+		switch {
+		case want.sample && next == nil:
+			return list.refs, nil
+		case !want.sample && why != "":
+			return list.brokeOff(why)
+		case !want.sample && end:
+			return list.end()
+		case page >= list.pages(letterboxdListPages):
+			return list.longer()
+		}
+		at = next
 	}
-	return out, nil
+}
+
+// letterboxdListEnd decides after a page whether the list ends there, and
+// gives the next page if it goes on. at is the page's address, path the
+// list's, link the page's "next" link, films how many films the page names
+// and fresh how many of them no page before it named. isList says that the
+// page calls itself this list, and read has the pages read so far. A why
+// means that this is not the end of the list although the read cannot go on.
+func letterboxdListEnd(page int, at *url.URL, path, link string, films, fresh int, isList bool, read map[string]bool) (next *url.URL, end bool, why string) {
+	if link != "" {
+		if u, err := at.Parse(link); err == nil && strings.EqualFold(strings.TrimPrefix(u.Host, "www."), "letterboxd.com") && strings.HasPrefix(u.Path, path) && !read[u.RequestURI()] {
+			next = u
+		}
+	}
+	switch {
+	case films == 0 && page == 1 && link == "" && isList:
+		return nil, true, ""
+	case films == 0:
+		return next, false, fmt.Sprintf("page %d shows no films", page)
+	case link == "":
+		return nil, true, ""
+	case next == nil:
+		return nil, false, fmt.Sprintf("the link after page %d leads out of the list or back", page)
+	case fresh == 0:
+		return next, false, fmt.Sprintf("page %d repeats films of the pages before it", page)
+	}
+	return next, false, ""
 }
 
 // letterboxdFilmTMDB reads the TMDB id from a Letterboxd film page.
@@ -535,6 +745,9 @@ func (s *Service) letterboxdFilmTMDB(ctx context.Context, slug string) (int64, s
 	if m := lbLinkRe.FindSubmatch(body); m != nil {
 		id, _ := strconv.ParseInt(string(m[2]), 10, 64)
 		return id, string(m[1]), nil
+	}
+	if !letterboxdPageIs(body, "/film/"+slug+"/") {
+		return 0, "", errors.New("letterboxd: not a film page")
 	}
 	return 0, "", errUnresolved
 }

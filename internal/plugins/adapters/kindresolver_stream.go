@@ -611,6 +611,7 @@ func (r *KindResolver) startStreamingIndexerSearch(ctx context.Context, pluginID
 			CategoryKey:   q.CategoryKey,
 			SourceLibrary: q.SourceLibrary,
 			Lookup:        q.Lookup,
+			Sources:       r.profileSources(q.Profile),
 		}
 		onArrived := func(batch []core.Release) {
 			if len(batch) == 0 {

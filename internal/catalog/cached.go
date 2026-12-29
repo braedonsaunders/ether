@@ -521,6 +521,9 @@ func (c *Catalog) rememberStoredSnapshot(ctx context.Context, gen uint64, minute
 		snapshot.mu.Lock()
 		defer snapshot.mu.Unlock()
 		for _, st := range items {
+			if st.t.CountsLate {
+				continue
+			}
 			if prior, ok := snapshot.titles[st.t.Key]; !ok || st.metaKnown && !prior.metaKnown {
 				st.t = cloneTitle(st.t)
 				snapshot.titles[st.t.Key] = st
@@ -589,7 +592,7 @@ func (c *Catalog) ClearTitleSnapshots() {
 // minute. The caller holds cacheMu. A later hydrate must not replace it:
 // a background browse can read a credit row another writer just changed.
 func (c *Catalog) putSnapshotLocked(key core.RatingKey, gen uint64, minute int64, st storedTitle) {
-	if !cacheStoredTitle(key.Kind()) {
+	if !cacheStoredTitle(key.Kind()) || st.t.CountsLate {
 		return
 	}
 	if c.titleCache == nil {
@@ -637,6 +640,16 @@ func (c *Catalog) putSnapshotLocked(key core.RatingKey, gen uint64, minute int64
 // Hidden and missing titles are omitted.
 func (c *Catalog) CachedGetMany(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
 	return c.cachedProjectedTitles(ctx, keys, nil)
+}
+
+type judgedTitlesKey struct{}
+
+// JudgedTitles is CachedGetMany for who only wants to know which titles somebody may see.
+// They have what a rule can ask for (core.VisibilityFacts), but no cast, trailers or other
+// names, nor the dates a list shows. On a disk with nothing in memory those are most of
+// what a title costs.
+func (c *Catalog) JudgedTitles(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	return c.CachedGetMany(context.WithValue(ctx, judgedTitlesKey{}, true), keys)
 }
 
 // SessionTitles reads stored playback metadata, including locally owned
@@ -741,7 +754,8 @@ func (c *Catalog) cachedProjectedTitles(ctx context.Context, keys []core.RatingK
 func (c *Catalog) cachedGetMany(ctx context.Context, keys []core.RatingKey, reuse bool, visible func(*core.Title) bool) (map[core.RatingKey]core.Title, error) {
 	out := make(map[core.RatingKey]core.Title, len(keys))
 	projected := reuse && c.canProjectAlternateOrders()
-	if reuse && pageTitleSnapshotsEnabled(ctx) {
+	judged, _ := ctx.Value(judgedTitlesKey{}).(bool)
+	if reuse && pageTitleSnapshotsEnabled(ctx) && !judged {
 		stored, err := c.readStoredBatch(ctx, keys)
 		if err != nil {
 			return nil, err
@@ -800,7 +814,14 @@ func (c *Catalog) cachedGetMany(ctx context.Context, keys []core.RatingKey, reus
 		if err != nil {
 			return nil, err
 		}
-		if err := c.hydrateSlice(ctx, items); err != nil {
+		if judged {
+			if err = c.airedCounts(ctx, items); err == nil {
+				err = c.hydrateMetadataFacts(ctx, items, factsVisibility)
+			}
+		} else {
+			err = c.hydrateSlice(ctx, items)
+		}
+		if err != nil {
 			return nil, err
 		}
 		// Remember every row read, not only the admitted ones: a snapshot
@@ -815,7 +836,7 @@ func (c *Catalog) cachedGetMany(ctx context.Context, keys []core.RatingKey, reus
 				out[items[i].Key] = items[i]
 			}
 		}
-		if reuse {
+		if reuse && !judged { // those are no whole titles
 			c.rememberStoredSnapshot(ctx, gen, minute, read)
 		}
 	}

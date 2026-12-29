@@ -22,6 +22,7 @@ func (m *Manager) DistributedRefusal(req core.HLSRequest) string {
 }
 
 func (m *Manager) distributedRefusal(st *hardwareState, req core.HLSRequest) string {
+	req = WithoutUnusedKeyframes(req)
 	if !ValidDistributedRamp(req) || m == nil || req.RecoveryStart != nil || len(req.Info.Streams) > 64 || len(req.Info.Chapters) > 128 || req.StartOffset < 0 || req.SegmentDuration < 0 || req.SegmentDuration > time.Minute || req.LiveInput || req.ArchiveInput || req.CopyTimestamps || len(req.SlateText) > 0 || len(req.InputHeaders) > 0 || req.InputLease != nil || !ValidateDistributedKeyframes(req.Info) || !distributedRequestSize(req) {
 		return "request shape"
 	}

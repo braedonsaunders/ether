@@ -30,6 +30,26 @@ func TrackEncodedResponse(w http.ResponseWriter, r *http.Request, playback Playb
 	return w, func() {}
 }
 
+// startupStreamBytes is more than the header of a converted film that is one long
+// response: what comes after it is picture and sound.
+const startupStreamBytes = 1 << 20
+
+// TrackEncodedStream is TrackEncodedResponse for a converted film that is one long
+// response. It has no pieces to complete, so its start is delivered with the first bytes
+// after the header.
+func TrackEncodedStream(w http.ResponseWriter, r *http.Request, playback Playback, playID string) (http.ResponseWriter, func()) {
+	w, finish := TrackEncodedResponse(w, r, playback, playID)
+	r = ObserveStartupSegment(r, playback, playID, true)
+	left := startupStreamBytes
+	return MeterMediaResponse(w, func(n int) {
+		if left > 0 {
+			if left -= n; left <= 0 {
+				core.NoteStartupSegmentDelivered(r.Context())
+			}
+		}
+	}), finish
+}
+
 // ObserveStartupSegment binds a video segment response to its source playback.
 func ObserveStartupSegment(r *http.Request, playback Playback, playID string, videoSegment bool) *http.Request {
 	if r.Method == http.MethodGet && videoSegment {

@@ -38,7 +38,7 @@ func TestOneProviderConnectionPerChannel(t *testing.T) {
 		total.Add(1)
 		w.Header().Set("Content-Type", "video/mp2t")
 		for i := 0; ; i++ {
-			if _, err := fmt.Fprintf(w, "PKT%05d", i); err != nil {
+			if _, err := fmt.Fprintf(w, "PKT\x00%04d", i); err != nil {
 				return
 			}
 			w.(http.Flusher).Flush()
@@ -90,7 +90,7 @@ func TestOneProviderConnectionPerChannel(t *testing.T) {
 		head := make([]byte, 8)
 		_, err = io.ReadFull(res.Body, head)
 		res.Body.Close()
-		if err != nil || string(head) != "PKT00000" {
+		if err != nil || string(head) != "PKT\x000000" {
 			t.Fatalf("reader started at %q: %v", head, err)
 		}
 	}
@@ -148,17 +148,17 @@ func TestTapPacesNewProviderStreams(t *testing.T) {
 	var r tapRegistry
 	now := time.Unix(1_000_000, 0)
 	for i, want := range []time.Duration{0, 2 * time.Second, 4 * time.Second} {
-		if wait, err := r.reserveOpen("p", 2*time.Second, 3, now); err != nil || wait != want {
+		if wait, _, err := r.reserveOpen("p", 2*time.Second, 3, now); err != nil || wait != want {
 			t.Fatalf("open %d: wait %v err %v", i, wait, err)
 		}
 	}
-	if _, err := r.reserveOpen("p", 2*time.Second, 3, now.Add(time.Minute)); !errors.Is(err, ErrProviderPaced) {
+	if _, _, err := r.reserveOpen("p", 2*time.Second, 3, now.Add(time.Minute)); !errors.Is(err, ErrProviderPaced) {
 		t.Fatalf("fourth open in the hour: %v", err)
 	}
-	if wait, err := r.reserveOpen("p", 2*time.Second, 3, now.Add(time.Hour+5*time.Second)); err != nil || wait != 0 {
+	if wait, _, err := r.reserveOpen("p", 2*time.Second, 3, now.Add(time.Hour+5*time.Second)); err != nil || wait != 0 {
 		t.Fatalf("after the hour: %v %v", wait, err)
 	}
-	if wait, err := r.reserveOpen("other", 0, 0, now); err != nil || wait != 0 {
+	if wait, _, err := r.reserveOpen("other", 0, 0, now); err != nil || wait != 0 {
 		t.Fatalf("unpaced source: %v %v", wait, err)
 	}
 }
@@ -451,5 +451,30 @@ func TestConcurrentTapReadersDoNotSharePaceAnchor(t *testing.T) {
 
 	if rd2.pace.anchored || !rd1.pace.anchored {
 		t.Fatalf("after refill, first reader anchored = %v, isolated reader anchored = %v", rd1.pace.anchored, rd2.pace.anchored)
+	}
+}
+
+// A reader more than a minute behind catches up at a keyframe. While the source
+// has sent none for that long, it reads on instead of starting over.
+func TestALateReaderNeverGoesBack(t *testing.T) {
+	const second = 188
+	tap := &upstreamTap{active: map[*tapReader]struct{}{}, ring: make([]byte, 200*second), ts: &tsSplicer{clock: 100 * tsClockHz}, written: 100 * second}
+	tap.cond = sync.NewCond(&tap.mu)
+	for i := range int64(100) {
+		tap.marks = append(tap.marks, tsMark{off: i * second, entry: i * second, clock: i * tsClockHz, key: i == 5})
+	}
+	rd := &tapReader{g: &inputGrant{steady: true}}
+	buf := make([]byte, 10*second)
+	off := int64(5 * second)
+	for range 3 {
+		_, next, err := tap.readAs(t.Context(), rd, off, buf)
+		if err != nil || next != off+int64(len(buf)) {
+			t.Fatalf("read at %d went on at %d, %v", off, next, err)
+		}
+		off = next
+	}
+	tap.marks[90].key = true
+	if _, next, _ := tap.readAs(t.Context(), rd, off, buf); next != 100*second {
+		t.Fatalf("with a keyframe near the live edge it went on at %d", next)
 	}
 }

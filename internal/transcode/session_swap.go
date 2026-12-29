@@ -239,7 +239,7 @@ func (s *Session) swapInput(ctx context.Context, inputURL string, info core.Medi
 	s.swapSeekAt = s.recoverySeekAt
 	s.failures = 0
 	s.failErr = nil
-	s.inputFailed = false
+	s.inputFailed, s.goneInput = false, nil
 	s.headerRecovering = false
 	s.headerFallbackPending = ""
 	s.headerCopyDecision = nil
@@ -651,7 +651,7 @@ func (s *Session) SkipDamagedSegment(ctx context.Context, inputURL string, info 
 		s.resumeAt = -1
 		s.failures = 0
 		s.failErr = nil
-		s.inputFailed = false
+		s.inputFailed, s.goneInput = false, nil
 		s.headerRecovering = false
 		s.headerFallbackPending = ""
 		s.retryRecovering = false
@@ -796,7 +796,7 @@ func (s *Session) CheckSwap(info core.MediaInfo) error {
 			return errCopyRecoveryHardware
 		}
 	}
-	return s.m.admitReplacementDecisionFor(hw, info, next, s.hardwareSessionID())
+	return s.m.admitDecisionFor(hw, info, next)
 }
 
 func copyRecoveryNeedsHardware(spec runSpec) bool {

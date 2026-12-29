@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/libraries"
@@ -26,9 +25,6 @@ func TestHomeVideoLibrarySearchDuringStoredLexiconFill(t *testing.T) {
 		fixtureDisablePluginWriteChunkBudget: true,
 	})
 	a.catalog.SetTMDB(searchDown{})
-	if store.DialectOf(a.db) == store.Postgres {
-		a.catalog.RunPostgresStoredLexicon(ctx)
-	}
 	if err := store.FinishOnlineUpgrade(ctx, a.db); err != nil {
 		t.Fatal(err)
 	}
@@ -76,9 +72,7 @@ func TestHomeVideoLibrarySearchDuringStoredLexiconFill(t *testing.T) {
 	const film = "Copper Astrolabe"
 	title := core.Title{Key: core.MovieKey(71234), Type: core.TypeMovie, Title: film,
 		Released: time.Unix(1_600_000_000, 0), HomeReleased: time.Unix(1_601_000_000, 0), ContentRating: "PG"}
-	if _, err := a.db.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET pending=1 WHERE id=1"); err != nil {
-		t.Fatal(err)
-	}
+	release := a.catalog.HoldSearchFile()
 	if err := a.catalog.UpsertDetailedTitle(ctx, title); err != nil {
 		t.Fatal(err)
 	}
@@ -86,16 +80,7 @@ func TestHomeVideoLibrarySearchDuringStoredLexiconFill(t *testing.T) {
 	for _, ready := range []bool{false, true} {
 		t.Run(map[bool]string{false: "building", true: "ready"}[ready], func(t *testing.T) {
 			if ready {
-				if store.DialectOf(a.db) == store.Postgres {
-					a.catalog.RunPostgresStoredLexicon(ctx)
-				} else {
-					if err := catalog.BackfillSQLiteStoredSearch(ctx, a.db, []catalog.StoredSearchWrite{{Key: title.Key, Title: film}}); err != nil {
-						t.Fatal(err)
-					}
-					if _, err := a.db.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET pending=0 WHERE id=1"); err != nil {
-						t.Fatal(err)
-					}
-				}
+				release()
 			}
 			if got, err := a.catalog.StoredSearchReady(ctx); err != nil || got != ready {
 				t.Fatalf("stored search readiness = %v, %v; want %v", got, err, ready)

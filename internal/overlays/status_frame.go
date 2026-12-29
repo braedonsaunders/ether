@@ -59,8 +59,8 @@ type frameEvidence struct {
 	playable bool
 }
 
-func (s *Service) withFrameEvidence(ctx context.Context, titles []core.Title) context.Context {
-	if s.o.ReleaseEvidence == nil {
+func (s *Service) withFrameEvidence(ctx context.Context, titles []core.Title, wanted bool) context.Context {
+	if !wanted || s.o.ReleaseEvidence == nil {
 		return ctx
 	}
 	previous, _ := ctx.Value(frameEvidenceKey{}).(map[core.RatingKey]frameEvidence)
@@ -71,10 +71,6 @@ func (s *Service) withFrameEvidence(ctx context.Context, titles []core.Title) co
 		}
 	}
 	if len(missing) == 0 {
-		return ctx
-	}
-	cfg, _ := s.resolvedSettings(ctx)
-	if !cfg.StatusFrame.active() {
 		return ctx
 	}
 	awaiting, playable := s.o.ReleaseEvidence(ctx, missing)

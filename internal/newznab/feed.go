@@ -13,8 +13,25 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// maxDailyFeedHits bounds the single-page recent-release poll per source.
-const maxDailyFeedHits = 48
+// A feed may be read this often a day, polls and the pages of a gap together. 48 pages
+// bring 4,800 releases at most, and an indexer that posts nearly as many is never read
+// to its end. So where the daily limit is known, a feed may use a twentieth of it. With
+// Unlimited it has room for 50,000 a day, more than indexers post.
+const (
+	minDailyFeedHits   = 48
+	maxDailyFeedHits   = 150
+	dailyFeedHitsShare = 20
+
+	unlimitedDailyFeedHits = 500
+)
+
+// dailyFeedLimit is how many pages of its feed a day an indexer is asked for.
+func (c *Client) dailyFeedLimit() int {
+	if c.Config().UnlimitedDailyLimit {
+		return unlimitedDailyFeedHits
+	}
+	return min(maxDailyFeedHits, max(minDailyFeedHits, c.DailyAPILimit()/dailyFeedHitsShare))
+}
 
 // FeedSources reports capabilities without making a request. Built-in sites
 // remain searchable but are not treated as paginated feeds without that contract.
@@ -66,16 +83,12 @@ func (m *Manager) feedSources(upgrade bool) []core.ReleaseFeed {
 			mediaTypes = append(mediaTypes, core.TypeEpisode)
 		}
 		categories := supportedCategories(recentCategories(cfg), caps)
-		feedLimit := maxDailyFeedHits
-		if cfg.UnlimitedDailyLimit {
-			feedLimit = 0
-		}
 		f := core.ReleaseFeed{
 			ID: indexerIDFor(cfg), Name: indexerName(cfg), Protocol: cfg.Protocol,
-			Generation: feedGeneration(cfg),
+			Generation: feedGeneration(cfg), Source: sourceOf(cfg, indexerIDFor(cfg)),
 			Categories: categories, MediaTypes: mediaTypes, Supported: hasRecentFeed(cfg) && caps.allowsMode("search") && !anime && len(categories) > 0,
 			DailyLimit: c.DailyAPILimit(), UnlimitedDailyLimit: cfg.UnlimitedDailyLimit,
-			PageMax: page, DailyFeedLimit: feedLimit,
+			PageMax: page, DailyFeedLimit: c.dailyFeedLimit(),
 			SinglePage: cfg.UsesBackend(), AnimeOnly: anime,
 		}
 		if upgrade {

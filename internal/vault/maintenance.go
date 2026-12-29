@@ -126,6 +126,7 @@ func (v *library) migrateOne(ctx context.Context, path, id string) error {
 	if e != nil {
 		return e
 	}
+	b = nzb.WithoutHints(b)
 	doc, e := nzb.Parse(b)
 	if e != nil {
 		return fmt.Errorf("%w: %v", errUnreadableNZB, e)
@@ -140,7 +141,7 @@ func (v *library) migrateOne(ctx context.Context, path, id string) error {
 	}
 	if !ok || !v.sameNZB(ctx, k, want) {
 		// Keep the new frame live until the legacy copy has been verified.
-		if k, e = v.put(ctx, PutRequest{NZB: b, Source: "legacy:nzb", Release: core.Release{IndexerID: LegacyAliasIndexer, ID: id}}, false); e != nil {
+		if k, _, e = v.put(ctx, PutRequest{NZB: b, Source: "legacy:nzb", Release: core.Release{IndexerID: LegacyAliasIndexer, ID: id}}, false); e != nil {
 			if errors.Is(e, invalid) {
 				return fmt.Errorf("%w: %v", errUnreadableNZB, e)
 			}
@@ -242,7 +243,7 @@ func (v *library) Compact(ctx context.Context) error {
 			if e != nil {
 				return e
 			}
-			rows, e := tx.QueryContext(ctx, `SELECT key,off,len,crc,0 FROM vault_releases WHERE pack=? AND dead IN (0,?) AND holders=? UNION ALL SELECT c.key,c.off,c.len,c.crc,1 FROM vault_copies c JOIN vault_releases r ON r.key=c.key AND r.crc=c.crc AND r.dead=0 WHERE c.pack=? AND c.node=?`, pack, rejectedDead, v.node(), pack, v.node())
+			rows, e := tx.QueryContext(ctx, `SELECT key,off,len,crc,0 FROM vault_releases WHERE pack=? AND dead IN (0,?) AND holders=? UNION ALL SELECT c.key,c.off,c.len,c.crc,1 FROM vault_copies c JOIN vault_releases r ON r.key=c.key AND r.dead=0 AND r.holders<>c.node WHERE c.pack=? AND c.node=?`, pack, rejectedDead, v.node(), pack, v.node())
 			if e != nil {
 				return e
 			}
@@ -306,7 +307,7 @@ func (v *library) Compact(ctx context.Context) error {
 			removed := false
 			e = v.write(ctx, func(tx *sql.Tx) error {
 				var n int
-				e := tx.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM vault_releases WHERE pack=? AND dead IN (0,?) AND holders=?) + (SELECT count(*) FROM vault_copies c JOIN vault_releases r ON r.key=c.key AND r.crc=c.crc AND r.dead=0 WHERE c.pack=? AND c.node=?)`, pack, rejectedDead, v.node(), pack, v.node()).Scan(&n)
+				e := tx.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM vault_releases WHERE pack=? AND dead IN (0,?) AND holders=?) + (SELECT count(*) FROM vault_copies c JOIN vault_releases r ON r.key=c.key AND r.dead=0 AND r.holders<>c.node WHERE c.pack=? AND c.node=?)`, pack, rejectedDead, v.node(), pack, v.node()).Scan(&n)
 				if e != nil || n != 0 {
 					return e
 				}

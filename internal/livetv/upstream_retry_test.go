@@ -77,7 +77,8 @@ func TestProviderRefusalEpisodeHasHardCeiling(t *testing.T) {
 				}
 				cancel()
 			}
-			if count.Load() != 28 {
+			// Nobody gets past the openings the input has before it rests.
+			if count.Load() != openingBurst {
 				t.Fatalf("provider saw %d requests", count.Load())
 			}
 		})

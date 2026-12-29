@@ -185,10 +185,19 @@ func (c *Catalog) policySQLShownMode(f core.Filter, policy *libraryfilter.Filter
 	default:
 		q, a = policy.SQLShown()
 	}
-	if !policy.Passive() && !c.hasCustomViewerRules(f.CatalogViewerID) && c.hasOwnerIncludes() {
-		q = "(" + q + " OR EXISTS (SELECT 1 FROM catalog_owner_includes oi WHERE oi.key=t.key LIMIT 1 OFFSET 0))"
+	if included := c.ownerIncludeSQL(f.CatalogViewerID); included != "" && !policy.Passive() {
+		q = "(" + q + " OR " + included + ")"
 	}
 	return "(" + q + ")", a
+}
+
+// ownerIncludeSQL is true for a title the owner put into the library in spite of its
+// rules. Empty when there is none, or for a viewer with rules of their own.
+func (c *Catalog) ownerIncludeSQL(viewer int64) string {
+	if c.hasCustomViewerRules(viewer) || !c.hasOwnerIncludes() {
+		return ""
+	}
+	return "EXISTS (SELECT 1 FROM catalog_owner_includes oi WHERE oi.key=t.key LIMIT 1 OFFSET 0)"
 }
 
 func meetsBars(cfg config.Catalog, t core.Title) bool {

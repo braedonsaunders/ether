@@ -1012,6 +1012,7 @@ export const SPIKE: FieldGroup[] = localized(() => [
     title: t("Test playback with a local file"),
     description: t("Play a local file in Plex to see if the problem is the app or the stream."),
     fields: [
+      { key: "enabled", label: t("Serve test files"), kind: "bool" },
       {
         key: "localFiles",
         label: t("Test files"),

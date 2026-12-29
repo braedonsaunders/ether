@@ -116,6 +116,9 @@ func (l *libraryProfiles) InLibrary(ctx context.Context, t *core.Title, id core.
 	if l == nil || l.app == nil || l.app.libraries == nil || t == nil || id <= 0 {
 		return false
 	}
+	if in, known := l.withoutKept(ctx, t, id); known {
+		return in
+	}
 	if page, ok := ctx.Value(libraryProfilePageKey{}).(map[core.LibraryID]map[core.RatingKey]bool); ok {
 		if member, known := page[id][t.Key]; known {
 			return member

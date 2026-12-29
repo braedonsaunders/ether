@@ -98,7 +98,7 @@ func TestForgetRejected(t *testing.T) {
 		if known, found, err := lib.ByAliases(ctx, []Alias{{"idx1", "r1"}}); err != nil || !found || known.Key != shared {
 			t.Fatalf("ByAliases before: %+v %v %v", known, found, err)
 		}
-		out, err := lib.ForgetRejected(ctx, "r1")
+		out, err := lib.ForgetRejected(ctx, "r1", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -143,7 +143,7 @@ func TestForgetRejected(t *testing.T) {
 			}
 		}
 		// Forgetting again finds nothing.
-		if out, err := lib.ForgetRejected(ctx, "r1"); err != nil || len(out) != 0 {
+		if out, err := lib.ForgetRejected(ctx, "r1", nil); err != nil || len(out) != 0 {
 			t.Fatalf("again: %v %v", out, err)
 		}
 		// Rejected again, it is recorded again.
@@ -160,10 +160,10 @@ func TestForgetRejected(t *testing.T) {
 		if got := aliases(lib, k); got != "idx1/ep1 idx1/pack1" {
 			t.Fatalf("aliases %s", got)
 		}
-		if out, err := lib.ForgetRejected(ctx, "ep2"); err != nil || len(out) != 0 {
+		if out, err := lib.ForgetRejected(ctx, "ep2", nil); err != nil || len(out) != 0 {
 			t.Fatalf("an episode id the vault never stored forgot %v (%v)", out, err)
 		}
-		if out, err := lib.ForgetRejected(ctx, "pack1"); err != nil || len(out) != 1 || out[0].Key != k {
+		if out, err := lib.ForgetRejected(ctx, "pack1", nil); err != nil || len(out) != 1 || out[0].Key != k {
 			t.Fatalf("the pack id: %v %v", out, err)
 		}
 		if got := row(lib, k) + aliases(lib, k); got != "gone" {
@@ -183,7 +183,7 @@ func TestForgetRejected(t *testing.T) {
 		if !ok {
 			t.Fatal("the clustered store cannot forget")
 		}
-		if out, err := f.ForgetRejected(ctx, "r1"); err != nil || len(out) != 1 || out[0].Key != k {
+		if out, err := f.ForgetRejected(ctx, "r1", nil); err != nil || len(out) != 1 || out[0].Key != k {
 			t.Fatalf("forget: %v %v", out, err)
 		}
 		if row(lib, k) != "gone" {

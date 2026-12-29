@@ -40,16 +40,17 @@ var releaseListenDebtPostgres = map[string][]string{
 	// Steps that still backfill rows, or build indexes that keep their place
 	// (store/postgres_online_split.go), in the transaction before a
 	// PostgreSQL server listens.
-	"v0.4.1": {},
+	// The films and series that people see, counted once.
+	"v0.4.1": {"catalog_browsable_counts/1"},
 	"v0.4.0": {"arr_download/4", "auth/11", "availability/10", "catalog/93",
-		"catalog_aired_counts/2", "catalog_bulk/3", "collections/33",
+		"catalog_browsable_counts/1", "catalog_aired_counts/2", "catalog_bulk/3", "collections/33",
 		"collections_removed_refs/1",
 		"livetv/35", "livetv/37", "livetv/39", "livetv_dvr/9",
 		"localmedia/12", "localmedia/15", "localmedia/16", "localmedia/24",
 		"newznab/16", "onair/8", "plex/3", "plexwatch_pms/9",
 		"pluginitems/55", "pluginitems/58", "pluginitems/61", "pluginitems/71",
 		"problems/5",
-		"state_history_projection/1", "stats/27", "stats/37", "stats_report_rollup/1", "watchlist/18",
+		"state_history_projection/1", "watchlist/18",
 	},
 }
 
@@ -166,6 +167,7 @@ func releaseWorkBeforeListeningPostgres(t *testing.T, dsn, release string, scale
 	defer db.Close()
 	t.Logf("size %d: schema %s, seed %s, upgrade %s", scale, created.Sub(began).Round(time.Millisecond),
 		seeded.Sub(created).Round(time.Millisecond), time.Since(seeded).Round(time.Millisecond))
+	guardLibraryHolds(t, db, scale)
 	return steps()
 }
 
@@ -205,16 +207,24 @@ type guardPostgresColumn struct {
 // guardOverridesPostgres are guardOverrides in PostgreSQL's dialect.
 var guardOverridesPostgres = map[string]map[string]string{
 	"catalog_titles": {
-		"type":     `(CASE i%4 WHEN 0 THEN 'movie' WHEN 1 THEN 'show' WHEN 2 THEN 'season' ELSE 'episode' END)`,
-		"show_key": `(CASE WHEN i%4=0 THEN 0 ELSE 2000000000000000+i END)`,
-		"adult":    "0",
+		"type":      `(CASE i%4 WHEN 0 THEN 'movie' WHEN 1 THEN 'show' WHEN 2 THEN 'season' ELSE 'episode' END)`,
+		"show_key":  `(CASE WHEN i%4=0 THEN 0 ELSE 2000000000000000+i END)`,
+		"browsable": "1",
+		"adult":     "0",
 	},
 	"vault_releases":   {"kind": `(CASE i%2 WHEN 0 THEN 'usenet' ELSE 'torrent' END)`},
 	"resolver_history": {"release_id": `'k'||lpad(i::text,7,'0')`},
 	"state_history":    {"completed": "1"},
 	"state_watch":      {"view_count": "1"},
+	"arr_titles": {
+		"data": `'{"path":"/data/media/Title '||i||'"}'`,
+	},
 	"stats_plays": {
 		"started":    "i*3600",
+		"ended":      "i*3600+1800",
+		"played":     "1",
+		"pictured":   "1",
+		"watched_ms": "i%3*60000",
 		"attempt_ms": "(CASE WHEN i%10=0 THEN i END)",
 		"id":         `(CASE WHEN i%10=0 THEN 'refusal-' ELSE 'k' END)||lpad(i::text,7,'0')`,
 	},
@@ -462,8 +472,8 @@ func guardPostgresStrings(t *testing.T, db *sql.DB, query string, args ...any) [
 	return out
 }
 
-// A server coming from 0.4.1 answers a search as soon as it listens, and its writers do
-// not fold the search counters once the rest of the update is through.
+// A server coming from 0.4.1 answers a search as soon as it listens, and after the rest
+// of the update from the file of names.
 func TestPostgresSearchAnswersWhileTheUpdateRuns(t *testing.T) {
 	dsn := os.Getenv(store.TestPostgresEnv)
 	if dsn == "" {
@@ -497,42 +507,15 @@ func TestPostgresSearchAnswersWhileTheUpdateRuns(t *testing.T) {
 	if err := c.UpsertTitle(ctx, core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "Orchid", Released: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)}, true); err != nil {
 		t.Fatal(err)
 	}
-	left := func() (left bool) {
-		if err := db.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM schema_migrations WHERE component='catalog_search_writer_fold')`).Scan(&left); err != nil {
-			t.Fatal(err)
-		}
-		return left
-	}
-	if !left() {
-		t.Fatal("nothing of the update is left")
-	}
 	search("right after listening")
-	// The writers are never without the cure, not even until the last step.
-	watched, stop := context.WithCancel(ctx)
-	folding := make(chan bool, 1)
-	go func() {
-		seen := false
-		for watched.Err() == nil {
-			var ranked, folds bool
-			_ = db.QueryRowContext(watched, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE component='catalog_search_rank' AND version=1),
-				EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('catalog_search_frequency_fold') AND NOT tgisinternal)`).Scan(&ranked, &folds)
-			seen = seen || ranked && folds
-		}
-		folding <- seen
-	}()
 	store.RunDeferredPostgresIndexes(ctx, db, nil, quietLog())
-	stop()
-	if <-folding {
-		t.Error("writers folded the counters between two steps of the update")
-	}
-	if err := store.DrainOnlineWork(ctx, db); err != nil || left() {
+	if err := store.DrainOnlineWork(ctx, db); err != nil {
 		t.Fatalf("the update is not through: %v", err)
 	}
-	search("after the update")
-	var folds int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_trigger WHERE tgrelid=to_regclass('catalog_search_frequency_fold') AND NOT tgisinternal`).Scan(&folds); err != nil || folds != 0 {
-		t.Fatalf("%d triggers fold in the writer, %v", folds, err)
+	if ready, err := c.StoredSearchReady(ctx); err != nil || !ready {
+		t.Fatalf("the search is ready %t after the update: %v", ready, err)
 	}
+	search("after the update")
 }
 
 // People save titles and open Home while the steps that are left for after the start of

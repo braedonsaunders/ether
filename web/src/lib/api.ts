@@ -90,6 +90,7 @@ import type {
   UsenetProvider,
 } from "./types";
 import { getLocale, t } from "../i18n";
+import { setKeepShown } from "./keepShown";
 
 export interface SupportDevice {
   id: string;
@@ -554,10 +555,25 @@ function withIndexerTestNote<T extends IndexerTestResult>(res: T): T {
   };
 }
 
+/**
+ * The settings without what former profiles lead to. The server keeps that, and an entry in a
+ * save is the word for a name that goes with it. Sent back by an old page it would answer for
+ * somebody who was not asked, and a server that does not know the field refuses the save.
+ */
+function withoutFormerProfiles(config: EtherConfig): EtherConfig {
+  if (!config.quality?.formerProfiles) return config;
+  const { formerProfiles: _, ...quality } = config.quality;
+  return { ...config, quality };
+}
+
 export const api = {
   // ---- Bootstrap, sign-in, setup -----------------------------------------
   redeemSetupCode: (code: string) => post<{ ok: boolean }>("/setup/code", { code }),
-  bootstrap: () => apiFetch<Bootstrap>("/bootstrap"),
+  bootstrap: async () => {
+    const boot = await apiFetch<Bootstrap>("/bootstrap");
+    setKeepShown(boot.keep);
+    return boot;
+  },
   localSignIn: (username: string, password: string) =>
     post<{ token: string }>("/auth/local", { username, password }),
   requestOwnerReset: () => post<{ ok: boolean }>("/auth/owner-reset/request"),
@@ -608,14 +624,14 @@ export const api = {
   syncPlexFriends: () => post<{ ok: boolean }>("/plex/friends/sync"),
 
   // ---- Config ---------------------------------------------------------------
-  getConfig: async () => (await apiFetch<ConfigResponse>("/config")).config,
+  getConfig: async () => withoutFormerProfiles((await apiFetch<ConfigResponse>("/config")).config),
   getConfigDefaults: async () => (await apiFetch<ConfigResponse>("/config/defaults")).config,
   getConfigComparison: () =>
     apiFetch<{ config: EtherConfig; defaults: EtherConfig }>("/config?include=defaults"),
   getConfigResponse: (includeStreamLimit: boolean) =>
     apiFetch<ConfigResponse>(includeStreamLimit ? "/config?include=streamLimit" : "/config"),
   putConfig: async (config: EtherConfig) =>
-    (await put<{ config: EtherConfig }>("/config", config)).config,
+    withoutFormerProfiles((await put<{ config: EtherConfig }>("/config", config)).config),
   getSection: <T>(section: string) =>
     apiFetch<{
       section: string;

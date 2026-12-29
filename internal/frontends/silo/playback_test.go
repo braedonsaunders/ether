@@ -227,7 +227,7 @@ func TestMediaRequiresBoundLiveDeviceGrant(t *testing.T) {
 	r.Header.Set("X-Silo-Device-Id", "tv")
 	w := httptest.NewRecorder()
 	inst.Handler().ServeHTTP(w, r)
-	if w.Code != http.StatusUnauthorized {
+	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("missing device resolver: %d", w.Code)
 	}
 	inst, err = (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: identity, Sessions: sessions})

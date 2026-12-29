@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -473,6 +474,39 @@ func TestVelaUHDCopyOpeningWithMissingOrFastLinkEvidence(t *testing.T) {
 				t.Fatalf("opening budget or manual copy missing: %+v", plan.Decision)
 			}
 		})
+	}
+}
+
+func TestVelaUnmeasuredFileOpensAsItIsAwayFromHome(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hint *frontend.VelaABRHint
+		fits bool
+	}{
+		{"app without a measured speed", nil, true},
+		{"measured speed carries the file", &frontend.VelaABRHint{NetworkClass: "unmetered", EstimateSource: "history", SustainableBitrateKbps: 500_000}, true},
+		{"measured speed is too low", &frontend.VelaABRHint{NetworkClass: "unmetered", EstimateSource: "history", SustainableBitrateKbps: 5_000}, false},
+		{"app starts from a guess", &frontend.VelaABRHint{NetworkClass: "unmetered", EstimateSource: "seed", SustainableBitrateKbps: 5_000}, false},
+	} {
+		for _, remote := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, away %t", tc.name, remote), func(t *testing.T) {
+				b, _ := capBrokerWithMedia(t, capUHD, 0, false)
+				req := capRequest(0, 0, 0)
+				req.Caps.Remote = remote
+				plan, err := b.Plan(t.Context(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				opened, err := b.Open(t.Context(), frontend.OpenRequest{Protocol: req.Protocol, Viewer: req.Viewer, Device: req.Device, PlanID: plan.ID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				access := frontend.SessionAccess{Protocol: req.Protocol, Viewer: req.Viewer, Device: req.Device}
+				if fits, opening := b.VelaDirectOpeningFits(t.Context(), access, opened.ID, tc.hint); fits != tc.fits {
+					t.Fatalf("file opens = %t, want %t: %+v", fits, tc.fits, opening)
+				}
+			})
+		}
 	}
 }
 

@@ -166,11 +166,23 @@ func dotnetLayout(f string) string {
 // parseLayout parses value with a Go or .NET layout. Times without a zone
 // are taken as UTC.
 func parseLayout(value, layout string) (time.Time, error) {
-	if !goLayoutHint(layout) {
+	dotnet := !goLayoutHint(layout)
+	if dotnet {
 		layout = dotnetLayout(layout)
 	}
 	value = strings.TrimSpace(value)
 	t, err := time.Parse(layout, value)
+	// .NET reads "zzz" with or without the colon ("+00:00", "+0000"), Go
+	// only as the layout spells it.
+	if err != nil && dotnet && strings.Contains(layout, "-07:00") {
+		bare := strings.ReplaceAll(layout, "-07:00", "-0700")
+		if t2, err2 := time.Parse(bare, value); err2 == nil {
+			return t2, nil
+		}
+		if t2, err2 := time.Parse(bare, titleWords(value)); err2 == nil {
+			return t2, nil
+		}
+	}
 	if err != nil {
 		// Month and day names are matched case-sensitively by Go; retry
 		// with title case ("JAN" → "Jan").

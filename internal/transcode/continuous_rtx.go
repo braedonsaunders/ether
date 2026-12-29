@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -259,7 +260,10 @@ func continuousTeeArgs(r EncoderRequest, base string, startSeq, tsOffsetTick int
 	ds := strconv.FormatFloat(duration, 'f', 6, 64)
 	window := continuousWindow(r.DVRWindow, time.Second*time.Duration(g*int64(f.FPSDen))/time.Duration(f.FPSNum)) + 3
 	opt := strings.ReplaceAll(base, ":", `\\\:`)
-	put := "method=PUT:http_persistent=1"
+	// Every file gets a connection of its own. On a reused one ffmpeg ends with the answer
+	// to an earlier file unread: the system then resets the connection, and a last segment
+	// the store has not read yet is gone, though ffmpeg reports no error.
+	put := "method=PUT:http_persistent=0"
 
 	var args []string
 	if tsOffsetTick > 0 {
@@ -409,20 +413,29 @@ func (c *continuousChild) drainInputsAndWait(e *continuousEncoder, targetSeq int
 	defer deadline.Stop()
 	ticker := time.NewTicker(15 * time.Millisecond)
 	defer ticker.Stop()
+	ended := c.proc.done
 	for e.index.nextSeq() < targetSeq {
 		select {
 		case <-e.ctx.Done():
 			c.retire()
 			return
-		case <-c.proc.done:
-			e.index.refresh()
-			c.retire()
-			return
+		case <-ended:
+			ended = nil
+			if !e.store.uploading() {
+				e.index.refresh()
+				c.retire()
+				return
+			}
 		case <-deadline.C:
 			c.retire()
 			return
 		case <-ticker.C:
+			gone := ended == nil && !e.store.uploading() // asked first: what came before is in
 			e.index.refresh()
+			if gone {
+				c.retire()
+				return
+			}
 		}
 	}
 	c.retire()
@@ -571,16 +584,17 @@ func (e *continuousEncoder) startOrdinaryChild(startSeq, startTick, tsOffsetTick
 	var enc string
 	var hardware bool
 	var accel core.HWAccel
-	candidates := append(hw.devices(), emptyHardwareState)
+	cards := e.m.roomFirst(hw.devices(), hardwareOwner{})
+	candidates := append(slices.Clone(cards), emptyHardwareState)
 	wait := len(candidates)
 	if e.req.HardwareOnly {
-		candidates = hw.devices()
+		candidates = slices.Clone(cards)
 		if startTick == 0 {
 			// 4K can take a whole graphics card, so a title card or a check in
 			// progress is enough to refuse it. Without a free card, wait for
 			// that. On air every moment counts, and 1080p goes on at once.
 			wait = len(candidates)
-			candidates = append(candidates, hw.devices()...)
+			candidates = append(candidates, cards...)
 		}
 		err = errors.New("transcode: no graphics card can encode this picture")
 	}
@@ -603,7 +617,7 @@ func (e *continuousEncoder) startOrdinaryChild(startSeq, startTick, tsOffsetTick
 			runHW = hw
 		}
 		args := e.m.continuousEncodeArgsAtFor(runHW, e.req, sockets, e.store.url(), startSeq, tsOffsetTick, accel)
-		cmd := Command{Path: hw.ffmpeg, Args: args, Dir: e.workDir(), Stdout: e.stream,
+		cmd := Command{Path: hw.ffmpeg, rawPictures: true, Args: args, Dir: e.workDir(), Stdout: e.stream,
 			hardwareLoad: hardwareLoad{width: w, height: h}, hardwareDevice: accel.Device, hardwareTry: true, hardwareAfterBrief: afterBrief}
 		p, err = e.m.startContinuousCommand(e.ctx, cmd, false, sockets, nil, e.speedObserver)
 		if err == nil || !hardware || e.ctx.Err() != nil {
@@ -611,7 +625,7 @@ func (e *continuousEncoder) startOrdinaryChild(startSeq, startTick, tsOffsetTick
 		}
 		if !errors.Is(err, errHardwareCapacity) {
 			e.m.log.Warn("continuous hardware encoder could not start", "session", e.req.SessionID, "hwaccel", accel.Name, "encoder", enc, "err", err)
-			e.gpuFailover.rejectFor(e.m, accel, "live graphics processor could not start")
+			e.gpuFailover.reject(accel, "live graphics processor could not start")
 		}
 	}
 	if err != nil {

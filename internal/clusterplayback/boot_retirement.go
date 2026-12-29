@@ -115,7 +115,7 @@ func (r *Runtime) reconcileBootRetirement(ctx context.Context, candidate mainten
 	// Never seal a recoverable current gate here: Supersede must seal it in
 	// the same ledger transaction that publishes generation+1. Its displaced
 	// claim can then retire independently on the next reconciliation.
-	active, err := r.preserveDeadBootRecovery(ctx, route)
+	active, err := r.preserveDeadBootRecovery(ctx, route, record.Authority)
 	if err != nil {
 		return err
 	}
@@ -163,7 +163,12 @@ func (r *Runtime) reconcileBootRetirement(ctx context.Context, candidate mainten
 // abandonment. Use durable admission to preserve a supported recovery plan until
 // the coordinator can attach it. Cancellation is durable and wins against the
 // recovery transaction's unsealed-gate CAS.
-func (r *Runtime) preserveDeadBootRecovery(ctx context.Context, route Route) (bool, error) {
+//
+// A coordinator can attach a plan only while its lease has authority, and an expired
+// lease is never renewed (attachExecution, placement.Renew). Without anybody who
+// holds the plan in memory there is nothing left to preserve then: the claim would
+// stay charged for ever when a server and its worker die together.
+func (r *Runtime) preserveDeadBootRecovery(ctx context.Context, route Route, authority bool) (bool, error) {
 	h, err := r.readOperationGate(ctx, operationKey{r.o.Self.Cluster, route.Fence.Session, route.Fence.Generation})
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
@@ -181,6 +186,9 @@ func (r *Runtime) preserveDeadBootRecovery(ctx context.Context, route Route) (bo
 	}
 	if localRecoverable {
 		return true, nil
+	}
+	if x == nil && !authority {
+		return false, nil
 	}
 	a, err := r.readExecutionAdmission(ctx, route)
 	if err != nil {

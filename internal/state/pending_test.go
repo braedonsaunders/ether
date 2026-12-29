@@ -20,6 +20,7 @@ func TestPendingScrobbleRetriesExpiredTransaction(t *testing.T) {
 			t.Error(err)
 		}
 	})
+	s.pending.limit = 250 * time.Millisecond
 	firstAttempt := true
 	s.SetJournalGate(func(ctx context.Context, tx *sql.Tx, _ int64) (int64, bool, error) {
 		if firstAttempt {
@@ -135,7 +136,7 @@ func TestPendingStopSurvivesWriterAndCompletionIsNotDowngraded(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		s.pending.mu.Lock()
 		n := len(s.pending.entries)

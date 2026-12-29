@@ -37,6 +37,7 @@ type continuousStore struct {
 	budgeted bool
 
 	mu      sync.Mutex
+	conns   int // open upload connections
 	files   map[string]*storeFile
 	order   []string // segment files in arrival order, for the memory window
 	queue   chan storeJob
@@ -87,9 +88,7 @@ func newBudgetedContinuousStore(dir string, keep int, notify func(), cache *Live
 		return nil, err
 	}
 	s := &continuousStore{dir: dir, token: hex.EncodeToString(b[:]), ln: ln, keep: max(keep, 4), notify: notify, files: map[string]*storeFile{}, queue: make(chan storeJob, storeQueue), done: make(chan struct{}), writeFile: os.WriteFile}
-	// ffmpeg keeps its PUT connections open between segments; an idle
-	// close would make it reconnect on the publication path.
-	s.srv = &http.Server{Handler: http.HandlerFunc(s.serveHTTP), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 10 * time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
+	s.srv = &http.Server{Handler: http.HandlerFunc(s.serveHTTP), ReadHeaderTimeout: 10 * time.Second, ErrorLog: log.New(io.Discard, "", 0), ConnState: s.connState}
 	if cache != nil {
 		s.budgeted = true
 		if rewind {
@@ -142,6 +141,26 @@ func storeSequence(name string) (int64, bool) {
 	_, number, _ := strings.Cut(name, "-")
 	seq, err := strconv.ParseInt(strings.TrimSuffix(number, filepath.Ext(name)), 10, 64)
 	return seq, err == nil
+}
+
+func (s *continuousStore) connState(_ net.Conn, state http.ConnState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch state {
+	case http.StateNew:
+		s.conns++
+	case http.StateClosed:
+		s.conns--
+	}
+}
+
+// uploading reports whether something may still arrive. ffmpeg does not wait for the
+// answer to its last upload: it can have ended before that is stored. Its connections
+// close behind what they carried.
+func (s *continuousStore) uploading() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.conns > 0
 }
 
 func (s *continuousStore) serveHTTP(w http.ResponseWriter, r *http.Request) {

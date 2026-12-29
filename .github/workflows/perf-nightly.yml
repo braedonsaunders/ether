@@ -122,7 +122,7 @@ jobs:
       fail-fast: false
       matrix:
         postgres: [14, 17]
-        part: [personalize, resolver, plugins, keep, frontends, rest]
+        part: [personalize, resolver, plugins, frontends, rest, keep-a-l, keep-m-r, keep-s-z, keep-match-a-h, keep-match-i-n, keep-match-o-r, keep-match-s-z, keep-runner]
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}
@@ -150,6 +150,19 @@ jobs:
         run: |
           bash scripts/fetch-ffmpeg.sh linux-amd64
           echo "$GITHUB_WORKSPACE/dist/ffmpeg/linux-amd64" >> "$GITHUB_PATH"
+      - name: Give PostgreSQL room for the locks of several packages at once
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          # Each package makes every table in one transaction, and a job tests
+          # several packages side by side on this one server.
+          docker exec "$PG_CONTAINER" psql -U ether -d ether -c 'ALTER SYSTEM SET max_locks_per_transaction = 1024'
+          docker restart "$PG_CONTAINER"
+          for _ in $(seq 60); do
+            if docker exec "$PG_CONTAINER" pg_isready -h 127.0.0.1 -U ether -d ether; then exit 0; fi
+            sleep 1
+          done
+          exit 1
       - name: Test on PostgreSQL
         env:
           CGO_ENABLED: "0"
@@ -160,8 +173,9 @@ jobs:
           source scripts/ci/checks.sh
           source scripts/ci/go-test-shards.sh
           pkgs=$(go_test_postgres_packages "$PART")
+          run=$(go_test_postgres_run "$PART")
           # shellcheck disable=SC2086 # one argument per package
-          run_ci_check go test -count=1 -timeout 2h $pkgs
+          run_ci_check go test -count=1 -timeout 2h ${run:+-run "$run"} $pkgs
           finish_ci_checks
       - name: Summarize test failures
         if: ${{ !cancelled() }}

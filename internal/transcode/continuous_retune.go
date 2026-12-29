@@ -13,10 +13,10 @@ import (
 var ErrRetuneSuperseded = errors.New("transcode: a newer picture change replaced this one")
 
 // RetuneStep is how hard an encoder works on its picture. The picture itself,
-// its size, frame rate and codec, and the sound stay as the encoder started.
+// its size and codec, and the sound stay as the encoder started.
 type RetuneStep struct {
 	BitrateKbps int
-	Faster      bool // trade quality for speed when the processor encodes
+	Faster      bool // trade quality for speed when the processor encodes, and send at most 30 pictures a second
 	Work        ChannelWork
 }
 

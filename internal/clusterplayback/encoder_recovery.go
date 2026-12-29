@@ -337,7 +337,7 @@ func (r *Runtime) finishSupersession(ctx context.Context, x *execution) error {
 				Request        core.HLSRequest
 				OriginalDigest [32]byte
 				Keyframes      []core.KeyframePoint
-			}{old, route, request, replacement.initial.request, binding.AdmissionDigest, replacement.initial.request.Info.Keyframes})
+			}{old, route, request, replacement.initial.request, binding.AdmissionDigest, transcode.WithoutUnusedKeyframes(replacement.initial.request).Info.Keyframes})
 			if err != nil || len(decision) > maxAdmissionBytes {
 				return ErrDenied
 			}

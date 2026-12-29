@@ -39,6 +39,10 @@ const (
 	// StreamProblemsChanged says a problem opened, changed or resolved. It
 	// carries no data: the console refetches the list and the summary.
 	StreamProblemsChanged = "problems.changed"
+	// StreamKeptChanged says a title was kept, unkept or changed state. It
+	// carries no data and many changes can be one event: the console
+	// refetches what it shows.
+	StreamKeptChanged = "kept.changed"
 )
 
 // KnownStreamType reports whether typ is a console event type.
@@ -55,7 +59,8 @@ func KnownStreamType(typ string) bool {
 		StreamSessions,
 		StreamFlowsChanged,
 		StreamFlowRun,
-		StreamProblemsChanged:
+		StreamProblemsChanged,
+		StreamKeptChanged:
 		return true
 	}
 	return false
@@ -94,6 +99,7 @@ type StreamHub struct {
 	next              uint64
 	subs              map[int]streamSubscriber
 	seq               int
+	onSubscribe       func()
 }
 
 type streamSubscriber struct {
@@ -140,6 +146,9 @@ func (h *StreamHub) Publish(typ string, data json.RawMessage) (StreamEvent, erro
 	return ev, nil
 }
 
+// OnSubscribe has fn called after each console that connects. Set it before the first.
+func (h *StreamHub) OnSubscribe(fn func()) { h.onSubscribe = fn }
+
 // Subscribers is the number of connected consoles.
 func (h *StreamHub) Subscribers() int {
 	h.mu.Lock()
@@ -165,6 +174,9 @@ type streamSubscription struct {
 // subscribe selects replay and installs the live subscriber under the same lock.
 // HTTP drains replay separately so a full replay leaves room for live traffic.
 func (h *StreamHub) subscribe(lastID uint64, resume, unknownGeneration bool, accept func(StreamEvent) bool, preload bool) streamSubscription {
+	if h.onSubscribe != nil {
+		defer h.onSubscribe()
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	sub := streamSubscription{ch: make(chan StreamEvent, streamConnCap), checkpoint: h.next, gap: unknownGeneration}

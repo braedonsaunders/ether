@@ -31,9 +31,16 @@ type CatalogSchedule interface {
 }
 
 // GatedEpisodeCatalog identifies aired episodes that can be shown as metadata
-// while they wait for release evidence. Callers still authorize the viewer.
+// while they wait for release evidence, where the owner wants that. Callers
+// still authorize the viewer.
 type GatedEpisodeCatalog interface {
 	GatedEpisodes(context.Context, []Title) []Title
+}
+
+// WaitingEpisodeCatalog identifies the aired episodes that wait for release
+// evidence, for the numbers: they aren't counted, whether they are listed or not.
+type WaitingEpisodeCatalog interface {
+	WaitingEpisodes(context.Context, []Title) []Title
 }
 
 // CachedTitleSource is the optional capability reading titles already in
@@ -56,6 +63,12 @@ type StoredTitleKeys interface {
 // CachedTitleReader reads one mirrored title without triggering a provider refresh.
 type CachedTitleReader interface {
 	CachedGet(context.Context, RatingKey) (*Title, error)
+}
+
+// JudgedTitleReader reads stored titles with only what decides whether somebody may see
+// them.
+type JudgedTitleReader interface {
+	JudgedTitles(context.Context, []RatingKey) (map[RatingKey]Title, error)
 }
 
 // CachedTitleBatchReader reads mirrored titles in bulk without provider refresh.

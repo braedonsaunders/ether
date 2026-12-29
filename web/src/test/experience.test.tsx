@@ -61,6 +61,15 @@ describe("failed-start reasons", () => {
     );
   });
 
+  it("says that the settings left the sources out, whatever was listed", () => {
+    const none = "No source is set up that the quality profile may use";
+    const without = "The sources that the quality profile may use have no copy";
+    expect(failedReason("", { state: "failed", code: "no_sources", detail: none })).toBe(none);
+    expect(
+      failedReason("", { state: "empty", code: "no_release", detail: without, candidates: 3 }),
+    ).toBe(without);
+  });
+
   it("merges per-title reasons that mean the same thing", () => {
     expect(
       groupFailedReasons([

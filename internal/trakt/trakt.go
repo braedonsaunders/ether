@@ -452,6 +452,19 @@ func (c *Client) Connected(ctx context.Context, userID int64) bool {
 	return err == nil && ok
 }
 
+// WatchlistAccount names the viewer's Trakt connection. A new login is another
+// one, a renewed token is not.
+func (c *Client) WatchlistAccount(ctx context.Context, userID int64) (account string, connected bool, err error) {
+	if !c.Enabled() || c.db == nil {
+		return "", false, nil
+	}
+	err = c.db.QueryRowContext(ctx, `SELECT link_id FROM trakt_tokens WHERE user_id=?`, userID).Scan(&account)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	return account, err == nil, err
+}
+
 // Disconnect removes a user's stored tokens and clears any pending device code.
 func (c *Client) Disconnect(ctx context.Context, userID int64) error {
 	if c.db == nil {

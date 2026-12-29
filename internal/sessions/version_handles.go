@@ -725,8 +725,8 @@ func (v *versionHandles) MatchSession(ctx context.Context, scope frontend.Versio
 		}
 	}
 	ps, ok := v.broker.deps.Playback.Session(s.playID)
-	// An Auto entry may already have failed over to another release.
-	if !ok || ps == nil || ps.Resolution == nil || (ps.Resolution.Release.ID != s.exactRelease && !s.autoRelease) {
+	// Playback may have gone on with another release, unless the source was promised.
+	if !ok || ps == nil || ps.Resolution == nil || (ps.Resolution.Release.ID != s.exactRelease && !s.autoRelease && s.sourcePinned) {
 		return core.ErrNotAvailable
 	}
 	return nil

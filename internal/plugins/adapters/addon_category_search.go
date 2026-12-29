@@ -238,7 +238,7 @@ func (b *addonBackend) pluginCategoryNZB(ctx context.Context, plugin string, st 
 func (b *addonBackend) fetchSearchNZB(ctx context.Context, mgr *plugins.Manager, rec plugins.Record, r core.Release, reserve func(context.Context, string) error) ([]byte, error) {
 	indexers, ok := b.s.inner.(*newznab.Manager)
 	if !ok || !rec.Enabled || rec.Shadow || rec.Manifest.SourceSearch() == nil {
-		return nil, core.ErrSourceUnavailable
+		return nil, core.SourceUnavailable("the source plugin is off or no longer installed")
 	}
 	id, password, err := indexers.PluginSearchNZBRoute(ctx, rec.ID, r.GUID)
 	if err != nil {
@@ -259,7 +259,7 @@ func (b *addonBackend) fetchSearchNZB(ctx context.Context, mgr *plugins.Manager,
 		if he.RateLimited() {
 			return nil, &newznab.RateLimitError{RetryAfter: he.RetryAfter, Err: he}
 		}
-		return nil, core.ErrSourceUnavailable
+		return nil, core.SourceUnavailable(fmt.Sprintf("the source plugin answered with HTTP %d", resp.Status))
 	}
 	body := []byte(resp.Body)
 	if bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) {
@@ -269,7 +269,7 @@ func (b *addonBackend) fetchSearchNZB(ctx context.Context, mgr *plugins.Manager,
 		}
 		if err := json.Unmarshal(body, &download); err != nil || download.URL == "" ||
 			len(download.Password) > newznab.MaxPluginSearchNZBPasswordBytes {
-			return nil, core.ErrSourceUnavailable
+			return nil, core.SourceUnavailable("the source plugin sent an unreadable download link")
 		}
 		if strings.TrimSpace(download.Password) != "" {
 			password = download.Password
@@ -282,7 +282,7 @@ func (b *addonBackend) fetchSearchNZB(ctx context.Context, mgr *plugins.Manager,
 		// The hosted ABI wraps XML text in a JSON response envelope.
 		var xml string
 		if err := json.Unmarshal(body, &xml); err != nil {
-			return nil, core.ErrSourceUnavailable
+			return nil, core.SourceUnavailable("the source plugin sent an unreadable release file")
 		}
 		body = []byte(xml)
 	}

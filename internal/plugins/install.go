@@ -70,6 +70,7 @@ type Preview struct {
 	ReviewFingerprint    string   `json:"reviewFingerprint"`
 	NeedsViewers         bool     `json:"needsViewers"`
 	NeedsFolders         bool     `json:"needsFolders"`
+	NeedsLiveTVSources   bool     `json:"needsLiveTVSources,omitempty"`
 	NeedsOperatorHosts   bool     `json:"needsOperatorHosts,omitempty"`
 	LocalHosts           []string `json:"localHosts,omitempty"`
 	PendingOperatorHosts []string `json:"pendingOperatorHosts,omitempty"`
@@ -347,6 +348,22 @@ func (m *Manager) fetchSiblings(ctx context.Context, manURL string, manRaw []byt
 	}
 	if ref := settingsRef(man.Ether.Settings); ref != "" {
 		paths = append(paths, ref)
+	}
+	for _, sc := range man.Ether.Contributes.Screens {
+		for _, k := range slices.Sorted(maps.Keys(sc.Pages)) {
+			for _, raw := range sc.Pages[k] {
+				if p := strings.TrimSpace(raw); p != "" {
+					paths = append(paths, p)
+				}
+			}
+		}
+	}
+	for _, sf := range man.Ether.Contributes.Surfaces {
+		for _, raw := range sf.Document {
+			if p := strings.TrimSpace(raw); p != "" {
+				paths = append(paths, p)
+			}
+		}
 	}
 	for _, p := range paths {
 		if _, exists := files[p]; exists || unsafePath(p) {
@@ -742,6 +759,7 @@ func (m *Manager) PreviewInstall(ctx context.Context, src Source) (*Preview, err
 	p.ListItems = m.ListItemsGrant(man.ID, man)
 	p.DurableQuota = m.grantedDurableQuota(man)
 	p.PermissionLines, p.NeedsViewers, p.NeedsFolders = PermissionSheet(man)
+	p.NeedsLiveTVSources = DeclaresLiveTVRead(man)
 	p.LocalHosts = DeclaredLocalHosts(man)
 	if err := p.resolve(); err != nil {
 		return nil, err

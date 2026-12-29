@@ -10,14 +10,12 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestExactStoredRootOnlyAnswersForAdmittedViewer(t *testing.T) {
 	c := newChunkTestCatalog(t)
 	t.Cleanup(c.Close)
 	ctx := t.Context()
-	c.RunPostgresStoredLexicon(ctx)
 	movie := core.Title{
 		Key: core.MovieKey(6001), Type: core.TypeMovie, Title: "The Social Reckoning",
 		Released: c.now().Add(-30 * 24 * time.Hour), ContentRating: "R",
@@ -160,11 +158,11 @@ func TestStoredLexicalKeysFindOwnedSubstrings(t *testing.T) {
 		t.Fatal(err)
 	}
 	types := []core.MediaType{core.TypeMovie}
-	unscoped, err := c.readStoredLexemeRanks(t.Context(), "戦士", types, UnmatchedTitleName, 20)
+	unscoped, err := findByName(c, t.Context(), "戦士", types, UnmatchedTitleName, 20)
 	if err != nil || len(unscoped) != 0 {
 		t.Fatalf("unscoped search returned %v, error %v", unscoped, err)
 	}
-	scoped, err := c.readStoredLexemeRanks(core.WithScopedSearch(t.Context()), "戦士", types, UnmatchedTitleName, 20)
+	scoped, err := findByName(c, core.WithScopedSearch(t.Context()), "戦士", types, UnmatchedTitleName, 20)
 	if err != nil || len(scoped) != 1 || scoped[0].Key != key {
 		t.Fatalf("scoped substring returned %v, error %v; want %v", scoped, err, key)
 	}
@@ -281,22 +279,23 @@ func TestStoredPostingShortQueriesAndRename(t *testing.T) {
 		core.Title{Key: banana, Type: core.TypeMovie, Title: "Banana"},
 	)
 	types := []core.MediaType{core.TypeMovie}
-	hits, err := c.readStoredLexemeRanks(ctx, "a", types, UnmatchedTitleName, 10)
+	hits, err := findByName(c, ctx, "a", types, UnmatchedTitleName, 10)
 	if err != nil || len(hits) != 1 || hits[0].Key != alphabet {
 		t.Fatalf("short prefix returned %v, error %v", hits, err)
 	}
-	hits, err = c.readStoredLexemeRanks(ctx, "the matrix", types, ExactTitleName, 10)
+	hits, err = findByName(c, ctx, "the matrix", types, ExactTitleName, 10)
 	if err != nil || len(hits) != 1 || hits[0].Key != matrix {
 		t.Fatalf("exact name returned %v, error %v", hits, err)
 	}
 	put(core.Title{Key: alphabet, Type: core.TypeMovie, Title: "Primer"})
-	counts, err := c.storedPostingFrequencies(ctx, []string{"w:a", "w:p"})
-	if err != nil || counts["w:a"] != 0 || counts["w:p"] != 1 {
-		t.Fatalf("posting frequencies after rename = %v, error %v", counts, err)
+	for query, want := range map[string]int{"a": 0, "p": 1} {
+		if hits, err := findByName(c, ctx, query, types, UnmatchedTitleName, 10); err != nil || len(hits) != want {
+			t.Fatalf("after a rename %q returned %v, error %v", query, hits, err)
+		}
 	}
 }
 
-func TestStoredSearchUsesFrequencyOnlyWhenTheScopeAdmitsEveryPosting(t *testing.T) {
+func TestTotalLeavesOutWhatTheScopeExcludes(t *testing.T) {
 	c := newChunkTestCatalog(t)
 	ctx := t.Context()
 	first, second := core.MovieKey(12310), core.MovieKey(12311)
@@ -309,30 +308,14 @@ func TestStoredSearchUsesFrequencyOnlyWhenTheScopeAdmitsEveryPosting(t *testing.
 		t.Fatal(err)
 	}
 	types := []core.MediaType{core.TypeMovie}
-	parsed := parseSearchQuery("alpha")
-	arms, err := c.storedPostingArms(ctx, parsed, types, false, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	countArms := consolidateSingleTermPostings(parsed, arms)
-	scope := []core.Filter{{Type: core.TypeMovie}}
-	var count core.CanonicalSearchPage
-	frequency, err := c.readStoredFrequencyTotal(ctx, countArms, nil, scope, &count)
-	if err != nil || frequency.coverage != "v:alpha" || count.Total != 2 || count.ExactTitlePrefix != 1 {
-		t.Fatalf("unrestricted scope: frequency = %+v, count = %+v, error = %v", frequency, count, err)
-	}
-	scope[0].ExcludeKeys = []core.RatingKey{first}
-	frequency, err = c.readStoredFrequencyTotal(ctx, countArms, nil, scope, &count)
-	if err != nil || frequency.coverage != "" {
-		t.Fatalf("restricted scope should count admitted postings: frequency = %+v, error = %v", frequency, err)
-	}
+	scope := []core.Filter{{Type: core.TypeMovie, ExcludeKeys: []core.RatingKey{first}}}
 	page, _, err := c.StoredRootSearchPage(core.WithSearchLocalOnly(ctx), "alpha", types, scope, core.SearchPageOrder{}, 0, 10, nil, nil, nil, nil)
 	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Key != second {
 		t.Fatalf("restricted page = %+v, error = %v", page, err)
 	}
 }
 
-func TestStoredFrequencyAppliesAliasAndReleaseTransitions(t *testing.T) {
+func TestTotalFollowsReleasesAndOtherIdentities(t *testing.T) {
 	c := newChunkTestCatalog(t)
 	ctx := t.Context()
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -345,19 +328,11 @@ func TestStoredFrequencyAppliesAliasAndReleaseTransitions(t *testing.T) {
 	}, upsertOpts{detail: true, browsable: true}); err != nil {
 		t.Fatal(err)
 	}
-	types := []core.MediaType{core.TypeMovie}
-	query := parseSearchQuery("orchid")
-	arms, err := c.storedPostingArms(ctx, query, types, false, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	arms = consolidateSingleTermPostings(query, arms)
 	check := func(want int) {
 		t.Helper()
-		var page core.CanonicalSearchPage
-		frequency, err := c.readStoredFrequencyTotal(ctx, arms, nil, []core.Filter{{Type: core.TypeMovie}}, &page)
-		if err != nil || frequency.coverage == "" || page.Total != want || page.ExactTitlePrefix != want {
-			t.Fatalf("frequency = %+v, page = %+v, error = %v; want %d admitted titles", frequency, page, err, want)
+		page, _, err := c.StoredRootSearchPage(core.WithSearchLocalOnly(ctx), "orchid", []core.MediaType{core.TypeMovie}, []core.Filter{{Type: core.TypeMovie}}, core.SearchPageOrder{}, 0, 10, nil, nil, nil, nil)
+		if err != nil || page.Total != want || page.ExactTitlePrefix != want || len(page.Items) != want {
+			t.Fatalf("page = %+v, error = %v; want %d admitted titles", page, err, want)
 		}
 	}
 	check(1)
@@ -369,7 +344,7 @@ func TestStoredFrequencyAppliesAliasAndReleaseTransitions(t *testing.T) {
 	check(1)
 }
 
-func TestStoredPostingsCompactFootprintAndDistinctSpellings(t *testing.T) {
+func TestAWordLeavesWithItsLastName(t *testing.T) {
 	c := newChunkTestCatalog(t)
 	ctx := t.Context()
 	released := c.now().Add(-24 * time.Hour)
@@ -393,27 +368,6 @@ func TestStoredPostingsCompactFootprintAndDistinctSpellings(t *testing.T) {
 	}, upsertOpts{detail: true, browsable: true}); err != nil {
 		t.Fatal(err)
 	}
-	var postings, longPrefixes int
-	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(CASE WHEN substr(gram,1,2) IN ('w:','h:') AND length(gram)>5 THEN 1 END) FROM catalog_search_postings WHERE key=?`, triple).Scan(&postings, &longPrefixes); err != nil {
-		t.Fatal(err)
-	}
-	if postings == 0 || postings > 40 || longPrefixes != 0 {
-		t.Fatalf("3-name movie postings = %d (long prefixes = %d), want compact set <= 40 with zero >3-char edge prefixes", postings, longPrefixes)
-	}
-	// On PostgreSQL the fold after the commit writes the vocabulary.
-	fold := func() {
-		if err := c.FoldCommittedCounters(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
-	fold()
-	var badSpellings int
-	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_search_spellings s WHERE NOT EXISTS (SELECT 1 FROM catalog_search_frequency f WHERE f.gram='v:'||s.word)`).Scan(&badSpellings); err != nil {
-		t.Fatal(err)
-	}
-	if badSpellings != 0 {
-		t.Fatalf("spellings contain %d non-vocabulary entries", badSpellings)
-	}
 	// A word that leaves the vocabulary takes its spellings with it.
 	if err := c.upsertMany(ctx, []core.Title{{
 		Key:           triple,
@@ -425,85 +379,13 @@ func TestStoredPostingsCompactFootprintAndDistinctSpellings(t *testing.T) {
 	}}, upsertOpts{detail: true, browsable: true}); err != nil {
 		t.Fatal(err)
 	}
-	fold()
-	var gone, kept int
-	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(CASE WHEN word='chronicles' THEN 1 END), COUNT(CASE WHEN word='international' THEN 1 END) FROM catalog_search_spellings`).Scan(&gone, &kept); err != nil {
+	m, err := c.matchTitles(ctx, parseSearchQuery("bang"), []core.MediaType{core.TypeMovie}, false, false)
+	if err != nil {
 		t.Fatal(err)
 	}
+	gone, kept := m.snapshot.NamesWith("chronicles"), m.snapshot.NamesWith("international")
 	if gone != 0 || kept == 0 {
-		t.Fatalf("spellings of a removed word = %d, of a kept word = %d; want 0 and some", gone, kept)
-	}
-}
-
-func TestStoredPostingsSkipWithinRankPopularityUpdatesAndCrossRanks(t *testing.T) {
-	c := newChunkTestCatalog(t)
-	ctx := t.Context()
-	released := c.now().Add(-24 * time.Hour)
-	first, second := core.MovieKey(12501), core.MovieKey(12502)
-	if quantizeSearchImpactRank(10, 100) != quantizeSearchImpactRank(10.3, 100) || quantizeSearchImpactRank(10, 100) != quantizeSearchImpactRank(12, 100) {
-		t.Fatal("expected popularity 10, 10.3 and 12 at 100 votes to share a stored rank")
-	}
-	if err := c.upsertMany(ctx, []core.Title{
-		{Key: first, Type: core.TypeMovie, Title: "Supernova", Released: released, Popularity: 10, VoteCount: 100},
-		{Key: second, Type: core.TypeMovie, Title: "Supernova", Released: released, Popularity: 12, VoteCount: 100},
-	}, upsertOpts{detail: true, browsable: true}); err != nil {
-		t.Fatal(err)
-	}
-	// Count every posting row update with a row-level trigger on both engines.
-	tallySQL := `
-		CREATE TEMP TABLE posting_write_tally(updates INTEGER NOT NULL);
-		INSERT INTO posting_write_tally(updates) VALUES (0);
-		CREATE TEMP TRIGGER tally_posting_updates AFTER UPDATE ON catalog_search_postings BEGIN
-			UPDATE posting_write_tally SET updates = updates + 1;
-		END;
-	`
-	if store.DialectOf(c.db) == store.Postgres {
-		// PostgreSQL temp tables are per session and the pool spans sessions,
-		// so the tally is a regular table in the test database.
-		tallySQL = `
-		CREATE TABLE posting_write_tally(updates INTEGER NOT NULL);
-		INSERT INTO posting_write_tally(updates) VALUES (0);
-		CREATE FUNCTION tally_posting_update() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN
-			UPDATE posting_write_tally SET updates = updates + 1;
-			RETURN NULL;
-		END;
-		$$;
-		CREATE TRIGGER tally_posting_updates AFTER UPDATE ON catalog_search_postings
-			FOR EACH ROW EXECUTE FUNCTION tally_posting_update();
-	`
-	}
-	if _, err := c.db.ExecContext(ctx, tallySQL); err != nil {
-		t.Fatal(err)
-	}
-	// A daily popularity update within the stored rank performs zero
-	// posting writes. Titles of one rank are in key order.
-	if _, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET popularity=10.3 WHERE key=?`, first); err != nil {
-		t.Fatal(err)
-	}
-	var updates int
-	if err := c.db.QueryRowContext(ctx, `SELECT updates FROM posting_write_tally`).Scan(&updates); err != nil {
-		t.Fatal(err)
-	}
-	if updates != 0 {
-		t.Fatalf("within-rank popularity update rewrote %d posting rows, want 0", updates)
-	}
-	types := []core.MediaType{core.TypeMovie}
-	scope := []core.Filter{{Type: core.TypeMovie}}
-	page, _, err := c.StoredRootSearchPage(core.WithSearchLocalOnly(ctx), "supernova", types, scope, core.SearchPageOrder{}, 0, 10, nil, nil, nil, nil)
-	if err != nil || len(page.Items) != 2 || page.Items[0].Key != first || page.Items[1].Key != second {
-		t.Fatalf("key order within one rank = %+v, error = %v", page, err)
-	}
-	// Crossing a rank (and a band) updates the stored rank and band.
-	if _, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET vote_count=50000, popularity=250 WHERE key=?`, second); err != nil {
-		t.Fatal(err)
-	}
-	var band, rank int64
-	if err := c.db.QueryRowContext(ctx, `SELECT band,impact FROM catalog_search_postings WHERE key=? AND gram='v:supernova'`, second).Scan(&band, &rank); err != nil {
-		t.Fatal(err)
-	}
-	if band != quantizeSearchImpactBand(250, 50000) || rank != quantizeSearchImpactRank(250, 50000) {
-		t.Fatalf("band, rank after crossing = %d, %d, want %d, %d", band, rank, quantizeSearchImpactBand(250, 50000), quantizeSearchImpactRank(250, 50000))
+		t.Fatalf("a removed word is in %d names, a kept word in %d; want 0 and some", gone, kept)
 	}
 }
 
@@ -564,7 +446,7 @@ func TestStoredSearchWalksLongPostingListsInImpactOrder(t *testing.T) {
 	var popular []core.RatingKey
 	// Every list and range is longer than a complete read: v:star,
 	// v:starlight..v:stardust and n:star.. are all walked.
-	for i := range 3*storedPostingCompleteRead + 3 {
+	for i := range 3*256 + 3 {
 		key := core.MovieKey(int64(20000 + i))
 		name := [...]string{"Star Over", "Starlight", "Stardust"}[i%3]
 		title := core.Title{Key: key, Type: core.TypeMovie, Title: fmt.Sprintf("%s %d", name, i), Released: released, Popularity: 0.5, VoteCount: 1}
@@ -615,7 +497,7 @@ func TestStoredSearchRanksBetterTierFromLowerRankBeyondWindow(t *testing.T) {
 	ctx := t.Context()
 	released := c.now().Add(-72 * time.Hour)
 	var titles []core.Title
-	for i := range 3*storedPostingCompleteRead + 3 {
+	for i := range 3*256 + 3 {
 		titles = append(titles, core.Title{Key: core.MovieKey(int64(30000 + i)), Type: core.TypeMovie,
 			Title: fmt.Sprintf("Over Star %d", i), Released: released, Popularity: 19.5, VoteCount: 40000})
 	}
@@ -623,17 +505,8 @@ func TestStoredSearchRanksBetterTierFromLowerRankBeyondWindow(t *testing.T) {
 	titles = append(titles, core.Title{Key: best, Type: core.TypeMovie, Title: "Over Star Best", Released: released, Popularity: 273, VoteCount: 40000})
 	unknown := core.MovieKey(39999)
 	titles = append(titles, core.Title{Key: unknown, Type: core.TypeMovie, Title: "Star Gazer", Released: released})
-	// The best title shares the others' band (the previous ranking's
-	// order) with a higher stored rank.
-	if quantizeSearchImpactBand(19.5, 40000) != 9 || quantizeSearchImpactBand(273, 40000) != 9 ||
-		quantizeSearchImpactRank(19.5, 40000) != 90 || quantizeSearchImpactRank(273, 40000) != 99 {
-		t.Fatal("fixture popularity does not give bands 9/9 and ranks 90/99")
-	}
 	if err := c.upsertMany(ctx, titles, upsertOpts{detail: true, browsable: true}); err != nil {
 		t.Fatal(err)
-	}
-	if !c.storedRankReady(ctx) {
-		t.Fatal("a new catalogue ranks by stored rank")
 	}
 	movies := []core.MediaType{core.TypeMovie}
 	page, _, err := c.StoredRootSearchPage(core.WithSearchLocalOnly(ctx), "star", movies, []core.Filter{{Type: core.TypeMovie}}, core.SearchPageOrder{}, 0, 4, nil, nil, nil, nil)
@@ -653,27 +526,11 @@ func TestStoredSearchRanksBetterTierFromLowerRankBeyondWindow(t *testing.T) {
 	}
 }
 
-// Writers only queue what they add to the shared counters. With the fold in their
-// commit, two of them locked the counters and the collections in opposite order.
-func TestPostgresWritersDoNotFoldTheSearchCounters(t *testing.T) {
-	c := newChunkTestCatalog(t)
-	if store.DialectOf(c.db) != store.Postgres {
-		t.Skip("PostgreSQL only")
+// findByName returns the titles that a search without a viewer finds by name.
+func findByName(c *Catalog, ctx context.Context, query string, types []core.MediaType, minimum core.TitleNameRank, limit int) ([]core.TitleSearchKey, error) {
+	m, err := c.matchTitles(ctx, parseSearchQuery(query), types, minimum == ExactTitleName, false)
+	if err != nil {
+		return nil, err
 	}
-	folds := func() (n int) {
-		if err := c.db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM pg_trigger WHERE tgrelid=to_regclass('catalog_search_frequency_fold') AND NOT tgisinternal`).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
-	// As a server from before the rank has it after beta 9 or 10.
-	if _, err := c.db.ExecContext(t.Context(), postgresStoredPostingFunctions()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.db.ExecContext(t.Context(), `DELETE FROM schema_migrations WHERE component=?`, storedSearchFoldComponent); err != nil || folds() != 1 {
-		t.Fatalf("%d triggers fold in the writer before, %v", folds(), err)
-	}
-	if err := store.Migrate(t.Context(), c.db); err != nil || folds() != 0 {
-		t.Fatalf("%d triggers fold in the writer, %v", folds(), err)
-	}
+	return c.nameMatches(ctx, m, minimum, limit)
 }

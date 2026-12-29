@@ -444,8 +444,10 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 		if id == "jellyfin" || id == "emby" {
 			viewerAdmin = a.viewerAdmin(local, grants)
 		}
+		stepAside := a.newStepAsideFor(core.Protocol(id))
 		pageFreshness := func() frontend.PageFreshness {
 			f := a.browseFreshness()
+			f.StepAside = stepAside.Revision()
 			if id == "jellyfin" || id == "emby" || id == "plex" || id == "vela" {
 				f.Catalog = a.catalog.ContentGeneration()
 				if a.availability != nil {
@@ -481,7 +483,7 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 			clientDiagnostics = frontendClientDiagnostics{recorder: a.support}
 		}
 		titleNames := &frontend.TitleNameSearch{Matcher: catalog.TitleNameMatcher, Ranker: catalog.RankTitleNames, Leader: catalog.TitleNameLeads}
-		viewerPolicy := surfaceViewerPolicy{app: a, stepAside: a.newStepAsideFor(core.Protocol(id))}
+		viewerPolicy := surfaceViewerPolicy{app: a, stepAside: stepAside}
 		var velaPlayback func(context.Context, *frontend.Viewer) []frontend.VelaPlayback
 		if id == "plex" {
 			velaPlayback = a.velaPlaybackReader(r.broker)
@@ -525,7 +527,7 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 			return a.catalog.NextBrowseBoundary(ctx, now, a.cfg.Read().Availability, hasPluginItems, revision)
 		}, ObserveLineupBuild: func(ctx context.Context, build func(context.Context) error) error {
 			return a.perf.observeLineupBuild(ctx, build)
-		}, PageFreshness: pageFreshness, BeginPageBuild: a.beginPageBuild, StrictViewer: a.liveTitlesRestricted, RecommendationRevision: a.recommendationRevision, CollectionRevision: func(ctx context.Context) (string, error) {
+		}, PageFreshness: pageFreshness, BeginPageBuild: a.beginPageBuild, StrictViewer: a.liveTitlesRestricted, SavedPageInputs: a.savedPageInputs, SavedPageTitles: a.savedPageTitles, RatingsSince: a.ratingsSince, RatedAbove: a.ratedAbove, ShownRows: a.shownRows, RecommendationRevision: a.recommendationRevision, CollectionRevision: func(ctx context.Context) (string, error) {
 			if a.collections == nil {
 				return "", nil
 			}
@@ -565,6 +567,7 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 	r.control.listeners.sqliteBulkAdmission = a.sqliteBulkAdmission
 	r.control.listeners.sqliteBulkRender = a.sqliteBulkRender
 	r.control.listeners.sqliteReadGate = a.sqliteReadGate
+	r.control.listeners.pageBuilds = &a.pageBuilds
 	r.control.listeners.trustedProxies = a.trustedProxyPrefixes
 	r.control.listeners.discovery = newSharedDiscovery(r.ctx)
 	if a.opts.fixtureListenPacket != nil {
@@ -628,7 +631,13 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 }
 
 func (a *App) frontendClientIP(req *http.Request) (netip.Addr, bool) {
-	ip, _ := identity.ClientNet(req, a.trustedProxyPrefixes()...)
+	trusted := a.trustedProxyPrefixes()
+	ip, _ := identity.ClientNet(req, trusted...)
+	if !ip.IsValid() && a.log != nil && a.noClientIPLog.allow(netip.Addr{}) {
+		// Without an address an app can neither sign in nor play.
+		a.log.Warn("An app's request has no client address: the proxy isn't trusted or its headers can't be read",
+			"headers", clientnet.ForwardingHeaders(req), "trusted_proxy", identity.TrustedPeer(req, trusted...))
+	}
 	return ip, ip.IsValid()
 }
 
@@ -1076,6 +1085,7 @@ func (a *App) browseFreshness() frontend.PageFreshness {
 	}
 	if a.cfg != nil {
 		f.Config = a.cfg.Generation()
+		f.HomeLook, f.HomeLimits = a.homeSettings(f.Config)
 	}
 	if a.state != nil {
 		f.Watch = a.state.Generation()

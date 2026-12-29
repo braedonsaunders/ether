@@ -155,8 +155,10 @@ var plansCatalogueTables = regexp.MustCompile(`^(catalog_\w+|collections_(member
 
 // plansFixed are tables of those families whose size does not follow the
 // library or the history: per-facet totals, revisions, progress markers,
-// commit queues and each viewer's few playlists.
-var plansFixed = regexp.MustCompile(`(tally|^catalog_meta|_revision$|_progress$|_pending$|_generations?$|_state$|^catalog_browsable_counts$|^catalog_step_aside_versions$|^catalog_person_search_fold$|^state_playlists$)`)
+// commit queues and each viewer's few playlists. catalog_show_episode_ratings has a row
+// a series and not one a title: the total of a share limited by ratings is its sum, where
+// every episode of the library was counted before.
+var plansFixed = regexp.MustCompile(`(tally|^catalog_meta|_revision$|_progress$|_pending$|_generations?$|_state$|^catalog_browsable_counts$|^catalog_step_aside_versions$|^catalog_person_search_fold$|^catalog_show_episode_ratings$|^state_playlists$)`)
 
 // plansHistoryTables grow with each viewer's history and lists.
 var plansHistoryTables = regexp.MustCompile(`^(state_\w+|favorites_items|personalize_recommendation_(days|starts|titles))$`)
@@ -479,7 +481,11 @@ func plansCheckCatalog598(t *testing.T, pg *sql.DB, stmts map[string]*planTraced
 		// 2b. Episode release-ordered browse and RecentPage: walk
 		// catalog_titles_released on e and probe show by key, never Hash
 		// Join, Seq Scan, or full-type catalog_plex_shelf_order on episodes.
-		if strings.Contains(q, "ORDER BY e.released_ts DESC, e.key ASC") || strings.Contains(q, "recent_ep") {
+		// A page that lies further than a hundredth into its list (foundByWalking) is
+		// read over the series, all episodes of the list at once: of this small library
+		// that is the first page already, of a large one a page of 50 behind the 5,000th.
+		overSeries := strings.HasPrefix(q, "WITH page AS MATERIALIZED (SELECT e.key FROM (SELECT t.key AS key FROM catalog_titles t WHERE ")
+		if !overSeries && (strings.Contains(q, "ORDER BY e.released_ts DESC, e.key ASC") || strings.Contains(q, "recent_ep")) {
 			episodeJoinChecked++
 			if !plansEpisodeReleaseSeek(joined, true) {
 				t.Errorf("episode release page plan missing an ordered release range on e using catalog_titles_released:\n  steps: %s\n  sql: %.400s\n  plan:\n%s", keysOf(e.steps), q, joined)
@@ -656,7 +662,8 @@ func plansConn(t *testing.T, dir string) (*sql.DB, string) {
 // actual pages) is a full mirror's, and the watch tables' a large
 // household's. Fractions in pg_statistic (null and most-common-value
 // frequencies, negative n_distinct) scale with them. Autovacuum is held off
-// so nothing re-analyses the tables during the check.
+// every table first, and its workers that may have looked at a table before
+// that are waited for: one of them would write the real count back.
 func plansSeedStatistics(t *testing.T, ctx context.Context, db *sql.DB, s perfharness.Scale) {
 	t.Helper()
 	catalogue := float64(plansFullMirror) / float64(s.Titles())
@@ -674,6 +681,8 @@ func plansSeedStatistics(t *testing.T, ctx context.Context, db *sql.DB, s perfha
 		tables = append(tables, n)
 	}
 	rows.Close()
+	type scaled struct{ table, factor string }
+	var scale []scaled
 	for _, table := range tables {
 		var pages int64
 		if err := db.QueryRowContext(ctx, `SELECT pg_relation_size('"`+table+`"'::regclass) / current_setting('block_size')::bigint`).Scan(&pages); err != nil {
@@ -696,17 +705,43 @@ func plansSeedStatistics(t *testing.T, ctx context.Context, db *sql.DB, s perfha
 		default:
 			continue
 		}
-		f := strconv.FormatFloat(factor, 'f', 2, 64)
-		for _, q := range []string{
-			`ALTER TABLE "` + table + `" SET (autovacuum_enabled = false)`,
-			// The table and each of its indexes: tuples scaled, pages as they
-			// are, so tuples per page carries the factor.
-			`UPDATE pg_class SET reltuples = GREATEST(reltuples, 1) * ` + f + `, relpages = GREATEST(relpages, 1) WHERE oid = '"` + table + `"'::regclass
-			  OR oid IN (SELECT indexrelid FROM pg_index WHERE indrelid = '"` + table + `"'::regclass)`,
-		} {
-			if _, err := db.ExecContext(ctx, q); err != nil {
-				t.Fatalf("%s: %v", q, err)
-			}
+		q := `ALTER TABLE "` + table + `" SET (autovacuum_enabled = false)`
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		scale = append(scale, scaled{table, strconv.FormatFloat(factor, 'f', 2, 64)})
+	}
+	plansAwaitAutovacuum(t, ctx, db)
+	for _, s := range scale {
+		// The table and each of its indexes: tuples scaled, pages as they
+		// are, so tuples per page carries the factor.
+		q := `UPDATE pg_class SET reltuples = GREATEST(reltuples, 1) * ` + s.factor + `, relpages = GREATEST(relpages, 1) WHERE oid = '"` + s.table + `"'::regclass
+			  OR oid IN (SELECT indexrelid FROM pg_index WHERE indrelid = '"` + s.table + `"'::regclass)`
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+}
+
+// plansAwaitAutovacuum waits until the autovacuum workers now busy in this
+// database have ended. A later one sees what the tables say about autovacuum.
+func plansAwaitAutovacuum(t *testing.T, ctx context.Context, db *sql.DB) {
+	t.Helper()
+	const workers = ` FROM pg_stat_activity WHERE backend_type = 'autovacuum worker' AND datname = current_database()`
+	var now time.Time
+	if err := db.QueryRowContext(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(5 * time.Minute); ; time.Sleep(20 * time.Millisecond) { // against hanging only
+		var busy int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*)`+workers+` AND backend_start <= $1`, now).Scan(&busy); err != nil {
+			t.Fatal(err)
+		}
+		if busy == 0 {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("%d autovacuum workers did not end", busy)
 		}
 	}
 }

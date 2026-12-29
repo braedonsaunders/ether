@@ -247,3 +247,104 @@ func TestSettleOneDeadline(t *testing.T) {
 		t.Fatalf("open=%v: job due %d, row read at %d", open, got.WaitUntil.UnixMilli(), readAt)
 	}
 }
+
+func TestSelectionTransitions(t *testing.T) {
+	for _, writer := range []string{"inline", "resume", "reconcile"} {
+		for _, next := range []string{"same", "transfer", "usable", "closed", "superseded"} {
+			t.Run(writer+"/"+next, func(t *testing.T) {
+				h := newHarness(t)
+				ctx := t.Context()
+				w := worker{store: h.s, node: "a"}
+				j, d := claimedAdd(t, h.s, w, 1)
+				d = must(h.s.BindSelection(ctx, d.ID, "T1", []string{"1"}))
+				result := Result{Settle: &keep.Settlement{DispatchID: d.ID, Receipt: keep.Receipt{Outcome: keep.ReceiptPending, ItemID: "T1"}}}
+				if writer == "inline" {
+					result.Settle.SelectionStop = "no selectable file"
+					result.Settle.Receipt.ClaimID = d.ClaimID
+					result.Settle.Receipt.Origin = keep.ClaimOriginCreated
+					result.Settle.Receipt.Proof = keep.ClaimProofStrong
+				}
+				if writer == "resume" {
+					result = Result{SelectionStop: "invalid stored file target", Err: Permanent(errors.New("target"))}
+				}
+				check(t, w.run(ctx, j, stepFunc(func(context.Context, keep.Job) Result { return result }), nil, nil))
+				read := func(item keep.ItemState) {
+					row := must(h.s.TitleDispatches(ctx, j.KeepID, j.TitleKey))[0]
+					h.clock.add(row.ReadAt.Sub(h.now()))
+					in := keep.Settlement{DispatchID: d.ID, Reading: keep.Reading{State: keep.ReadComplete, At: h.now(), Item: item, ItemID: "T1"}, Claim: keep.Claim{State: keep.ClaimAcked, Origin: keep.ClaimOriginCreated, Proof: keep.ClaimProofStrong, KeepLane: true, ClaimID: d.ClaimID, InstallID: d.InstallID, ItemID: "T1"}}
+					if item == keep.ItemAbsent {
+						in.Reading.ItemID = ""
+					}
+					must(h.s.SettleDispatch(ctx, keep.Settler{Node: "a"}, in, Continuation(Result{})))
+				}
+				if writer == "reconcile" {
+					read(keep.ItemSelect)
+				}
+				before := must(h.view.Job(ctx, j.ID))
+				if before.Outcome != keep.JobSelectionStopped || before.SelectionStop == "" || (before.Park == "") != (writer == "inline") || !before.WaitUntil.After(h.now()) {
+					t.Fatal("stop", before)
+				}
+				switch next {
+				case "superseded":
+					must(h.s.SupersedeJob(ctx, before, keep.JobRetry))
+				case "transfer":
+					read(keep.ItemTransfer)
+				case "usable":
+					read(keep.ItemUsable)
+				case "closed":
+					read(keep.ItemAbsent)
+				case "same":
+					read(keep.ItemSelect)
+				}
+				got := must(h.view.Job(ctx, j.ID))
+				if next == "same" {
+					if got.SelectionStop != before.SelectionStop || got.Park != before.Park {
+						t.Fatal("lost stop", got)
+					}
+				} else if got.SelectionStop != "" || got.Park != "" || next == "transfer" && (got.Outcome != keep.JobDownloading || !got.WaitUntil.After(h.now())) {
+					t.Fatal("still stopped", got)
+				}
+			})
+		}
+	}
+}
+
+// An add that was sent has its answer recorded although the show that alone
+// kept the title stopped meanwhile, whether the job hears of that while it
+// works, at its next renewal, or only at its end.
+func TestAnswerOfStoppedShow(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	s := testStore(db)
+	w := worker{store: s, node: "a"}
+	n := int64(50)
+	for _, hears := range []string{"at once", "at a renewal", "at the end"} {
+		for _, tc := range []struct {
+			receipt keep.ReceiptOutcome
+			adds    int
+		}{{keep.ReceiptRejected, 1}, {keep.ReceiptUnsent, 0}} {
+			n++
+			j, d := claimedAdd(t, s, w, n)
+			wake, heartbeat := make(chan struct{}), make(chan time.Time, 1)
+			step := stepFunc(func(child context.Context, _ keep.Job) Result {
+				must(db.ExecContext(ctx, `UPDATE keep_reasons SET reason='monitor',source='999' WHERE keep_id=?`, j.KeepID))
+				switch hears {
+				case "at once":
+					close(wake)
+					<-child.Done()
+				case "at a renewal":
+					heartbeat <- time.Time{}
+					<-child.Done()
+				}
+				return Result{Settle: &keep.Settlement{DispatchID: d.ID, Receipt: keep.Receipt{Outcome: tc.receipt}}}
+			})
+			if err := w.run(ctx, j, step, wake, heartbeat); err != nil && !errors.Is(err, keep.ErrStale) {
+				t.Fatal(err)
+			}
+			open, _, _ := dispatchRow(t, db, d.ID)
+			if got := must(s.Job(ctx, j.ID)); open || got.Status != keep.JobCancelled || got.Adds != tc.adds {
+				t.Errorf("%s, %s: open=%v job %+v", tc.receipt, hears, open, got)
+			}
+		}
+	}
+}

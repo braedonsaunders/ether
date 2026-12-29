@@ -126,8 +126,9 @@ func TestServeLogCapturesAssemblyFeatures(t *testing.T) {
 
 func TestRankerRefreshHasMaintenanceOrigin(t *testing.T) {
 	h := newHarness(t, func(o *Options) { o.Ranker.Disabled = true })
-	// Run a single refresh synchronously. None of the three exposure
-	// queries should disappear from accounting when no request owns it.
+	// Run a single refresh synchronously. None of its questions (three to the
+	// serve log, and those to what Homes showed) should disappear from
+	// accounting when no request owns it.
 	rs := &rankerState{db: h.db, statsDemand: make(chan struct{})}
 	e := &Engine{opts: h.e.opts, log: h.e.log, rk: rs}
 	census := store.StartCensus()
@@ -137,7 +138,7 @@ func TestRankerRefreshHasMaintenanceOrigin(t *testing.T) {
 	e.rankerLoop(t.Context())
 	for _, origin := range census.Origins() {
 		if origin.Origin == "personalize ranker maintenance" {
-			if origin.Unattributed || origin.Reads != 3 || origin.Writes != 0 {
+			if origin.Unattributed || origin.Reads < 4 || origin.Writes != 0 {
 				t.Fatalf("ranker refresh counts: %+v", origin.CensusCounts)
 			}
 			return
@@ -312,7 +313,7 @@ func TestServeAttribution(t *testing.T) {
 		t.Fatal("play outside the window relabelled a serve")
 	}
 	// The completed play is a full-reward positive in the training set.
-	xs, _, err := loadExamples(ctx, h.db, testNow.AddDate(0, 0, -60), 1000)
+	xs, _, err := loadExamples(ctx, h.db, 1000)
 	if err != nil {
 		t.Fatal(err)
 	}

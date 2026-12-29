@@ -875,6 +875,11 @@ func (h *dryRunHost) CallHost(ctx context.Context, name string, raw json.RawMess
 	case "folders.stat":
 		return marshalResult(plugins.FolderEntry{Name: str(1), Path: str(1)})
 
+	case "livetv.sources":
+		return json.RawMessage(`[]`), nil
+	case "livetv.channels":
+		return json.RawMessage(`{"channels":[],"nextCursor":"","truncated":false}`), nil
+
 	case "calendar.active":
 		ok, err := plugins.CalendarActive(raw, time.Now())
 		if err != nil {

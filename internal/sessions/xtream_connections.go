@@ -72,7 +72,7 @@ func (s *lazyStreams) acquireXtreamConnection(r *http.Request, reference string,
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if update(ctx) != nil {
+				if answered(ctx, s.databaseAway, update) != nil {
 					cancel()
 					return
 				}

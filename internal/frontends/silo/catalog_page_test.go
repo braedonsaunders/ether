@@ -113,6 +113,12 @@ func TestSeasonEpisodesPageInsteadOfRefusing(t *testing.T) {
 	read := func(t *testing.T, path string) collection {
 		t.Helper()
 		w := call(path)
+		// The first opening of a season nobody has read waits a few seconds at
+		// most. The season is still being stored then, and an app asks again.
+		for end := time.Now().Add(2 * time.Minute); w.Code == http.StatusServiceUnavailable && time.Now().Before(end); w = call(path) {
+			time.Sleep(20 * time.Millisecond)
+			artworkBatches = nil
+		}
 		var body collection
 		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil {
 			t.Fatalf("season response %d: %s", w.Code, w.Body.String())

@@ -79,7 +79,7 @@ func TestKeepRankingEvidence(t *testing.T) {
 				}
 				return
 			}
-			if !called || !errors.Is(err, core.ErrSourceUnavailable) || len(rows) != 0 {
+			if !called || !errors.Is(err, core.ErrKeepUnranked) || !errors.Is(err, core.ErrSourceUnavailable) || len(rows) != 0 {
 				t.Fatalf("called=%v err=%v rows=%v", called, err, idsForKeep(rows))
 			}
 		})

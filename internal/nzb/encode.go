@@ -161,3 +161,51 @@ func subjectFor(f *File) string {
 	}
 	return subject
 }
+
+// hintPrefix begins the type of every <meta> that Ether writes for itself.
+const hintPrefix = "ether-"
+
+// mayHint reports whether a <meta> of data, wherever it stands, can have such a type:
+// it is there in letters, or with a character written as its number. A tag has no "<"
+// but its own.
+func mayHint(data []byte) bool {
+	for tag := range bytes.SplitSeq(data, []byte("<")) {
+		name := tag
+		if i := bytes.IndexAny(tag, " \t\r\n/>"); i >= 0 {
+			name = tag[:i]
+		}
+		if !bytes.EqualFold(name[bytes.LastIndexByte(name, ':')+1:], []byte("meta")) {
+			continue
+		}
+		if bytes.Contains(tag, []byte("&#")) || bytes.Contains(bytes.ToLower(tag), []byte(hintPrefix)) {
+			return true
+		}
+	}
+	return false
+}
+
+// WithoutHints is a document from outside without the <meta> values that only Ether
+// writes: they choose which file is played. One that has none, as nearly all, comes
+// back as it is. How its articles are numbered chooses nothing and stays.
+func WithoutHints(data []byte) []byte {
+	// Whoever reads it later goes by Parse, so that decides. Only a document that
+	// cannot have one, however it is written, is not read for it.
+	if !mayHint(data) {
+		return data
+	}
+	doc, err := Parse(data)
+	if err != nil {
+		return data // and nobody else can read it
+	}
+	had := len(doc.Meta)
+	maps.DeleteFunc(doc.Meta, func(typ string, _ []string) bool {
+		return strings.HasPrefix(typ, hintPrefix) && typ != MetaCorrectedSegmentNumbers && typ != MetaCorrectedPartCounts
+	})
+	if len(doc.Meta) == had {
+		return data
+	}
+	if clean, ok := doc.Subset(func(*File) bool { return true }); ok {
+		return clean
+	}
+	return data
+}

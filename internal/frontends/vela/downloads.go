@@ -562,26 +562,30 @@ func (i *instance) acquireDownload(w http.ResponseWriter, r *http.Request) *down
 	}
 	ticket := i.downloads.acquire(r.PathValue("ticket"), i.serverNow())
 	if ticket != nil {
-		if i.downloadAccessible(r.Context(), ticket.access) {
+		ok, err := i.downloadAccessible(r.Context(), ticket.access)
+		if ok {
 			return ticket
 		}
 		i.downloads.release(ticket)
+		if frontend.SignInUnanswered(w, err) {
+			return nil
+		}
 	}
 	http.NotFound(w, r)
 	return nil
 }
 
-func (i *instance) downloadAccessible(ctx context.Context, access ticketAccess) bool {
+func (i *instance) downloadAccessible(ctx context.Context, access ticketAccess) (bool, error) {
 	viewer, err := access.currentViewer(ctx, i.host.Identity)
 	if err != nil {
-		return false
+		return false, err
 	}
 	if _, allowed := i.downloadPolicy(viewer); !allowed {
-		return false
+		return false, nil
 	}
 	detail, err := i.downloadItem(ctx, access.itemRequest(viewer))
 	return err == nil && detail.Title.Key == access.key && detail.Unavailable == nil &&
-		!detail.Title.IsFutureRelease(i.serverNow()) && (detail.CanPlay == nil || *detail.CanPlay)
+		!detail.Title.IsFutureRelease(i.serverNow()) && (detail.CanPlay == nil || *detail.CanPlay), nil
 }
 
 func (i *instance) downloadFile(w http.ResponseWriter, r *http.Request) {

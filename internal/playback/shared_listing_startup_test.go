@@ -158,7 +158,7 @@ func TestJoinedViewerOfAnotherListingIsNotAStalledStartup(t *testing.T) {
 		}()
 		<-f.entered // A's fetch is at the provider
 
-		attempt, state, cancel := startupAttemptContext(play("roku"))
+		attempt, state, cancel := startupAttemptContext(play("roku"), 0)
 		defer cancel()
 		got, err := read(attempt, b)
 		if cause := context.Cause(attempt); cause != nil {

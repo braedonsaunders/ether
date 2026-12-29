@@ -703,7 +703,8 @@ func TestPlexDecisionRetriesMissingCopyOnlyForQualitySlot(t *testing.T) {
 		wantRelease    string
 	}{
 		{"client picks quality slot", slot, []string{missing, slot}, codeDirectPlayOK, ready},
-		{"pinned release", missing, []string{missing}, codeGeneralError, ""},
+		// The row is named by its file, as the rows of the other cuts are. No pin.
+		{"client picks the row of one file", missing, []string{missing}, codeDirectPlayOK, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pb := &missingIssue1439Copy{

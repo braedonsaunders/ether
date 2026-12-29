@@ -2,6 +2,7 @@ package remotetranscode
 
 import (
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -40,5 +41,22 @@ func TestUnsupportedReasonNamesTheRule(t *testing.T) {
 		if SupportsRequest(r, Supported()) {
 			t.Errorf("%s: request still supported", tc.want)
 		}
+	}
+}
+
+func TestLongIndexOnlyBlocksCopiedVideo(t *testing.T) {
+	_, _, start := fixture(t)
+	r := core.HLSRequest{Decision: start.Decision}
+	r.Info.Streams = []core.StreamInfo{{Type: "video", Codec: "hevc"}}
+	for i := range 1025 {
+		r.Info.Keyframes = append(r.Info.Keyframes, core.KeyframePoint{Time: time.Duration(i) * time.Second, Offset: int64(i)})
+	}
+	r.Decision.Kind, r.Decision.VideoCopy = core.DecisionTranscode, false
+	if reason := UnsupportedReason(r, Supported()); reason != "" {
+		t.Errorf("converted video: reason %q", reason)
+	}
+	r.Decision.Kind, r.Decision.VideoCopy = core.DecisionRemux, true
+	if reason := UnsupportedReason(r, Supported()); reason != "keyframe index" {
+		t.Errorf("copied video: reason %q", reason)
 	}
 }

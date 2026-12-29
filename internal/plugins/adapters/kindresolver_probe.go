@@ -323,7 +323,7 @@ func (r *KindResolver) ProbeMedia(ctx context.Context, pluginID string, src core
 			return core.MediaProbeResult{}, err
 		}
 		if !st.Mode().IsRegular() {
-			return core.MediaProbeResult{}, core.ErrSourceUnavailable
+			return core.MediaProbeResult{}, core.SourceUnavailable("the file is not a regular file")
 		}
 		bs := &kindLocalFile{File: f, size: st.Size(), mime: src.MIME}
 		info, err := r.probeOpenByteSource(pctx, pluginID, src, "", bs)

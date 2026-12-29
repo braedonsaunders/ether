@@ -360,9 +360,13 @@ func (f *remoteFile) reserveRequest() int64 {
 // the player asks for no more before the end of his range. Until then the last of
 // them runs alone while connections are free that the film needs.
 func (f *remoteFile) reservePast(ctx context.Context, idx, end int64) {
-	// With one connection none is free. With several viewers a free one belongs to
-	// the one who has less.
-	if limit, _, _ := f.directCapacity(); limit < 2 || f.isRateLimited() || !f.slowConnections() || f.e.directRanges.Load() > 1 {
+	// Where only one connection is allowed none is free, and yet this stays: the
+	// reserve then holds the player's next bytes, and he takes them over with his own
+	// request. Without it read-ahead holds the first 8 MB of his next range, and his
+	// request for the rest can get the only connection before that: the player waited
+	// 15 seconds for one read, in a third of the test's runs.
+	// With several viewers a free connection belongs to the one who has less.
+	if f.isRateLimited() || !f.slowConnections() || f.e.directRanges.Load() > 1 {
 		return
 	}
 	f.bmu.Lock()
@@ -394,7 +398,7 @@ func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, window *core.War
 		return offset, offset, core.ErrNotAvailable
 	}
 	end := offset + min(length, f.size-offset)
-	ctx = core.WithWarmReadWindow(core.WithReadOrigin(ctx, "playback.reserve", "resume"), window)
+	ctx = withKeepOnly(core.WithWarmReadWindow(core.WithReadOrigin(ctx, "playback.reserve", "resume"), window))
 	// A Range often starts well ahead of the last reported viewer position.
 	// Obsolete runs may be retired while we wait for them.
 	start, next = offset, offset
@@ -423,8 +427,9 @@ func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, window *core.War
 			if err != nil {
 				return start, next, err
 			}
+			f.keep(ctx, idx, data)
 			if !f.diskHas(ctx, idx) {
-				f.diskPut(idx, data)
+				f.diskPut(ctx, idx, data)
 				if !f.diskHas(ctx, idx) {
 					return start, next, core.ErrNotAvailable
 				}

@@ -14,7 +14,17 @@ const (
 	EventSystemDiskLow             = "system.disk.low"
 	EventSystemProblemOpened       = "system.problem.opened"
 	EventSystemProblemResolved     = "system.problem.resolved"
+	EventSystemKeptAttention       = "system.kept.attention"
 )
+
+// SystemKeptAttentionPayload is what Keep tells the owner once: kept titles that
+// need them, or a debrid account that holds kept titles up.
+type SystemKeptAttentionPayload struct {
+	Title   string `json:"title" event:"label=Title;desc=What needs attention;example=2 kept titles need you"`
+	Message string `json:"message" event:"label=Message;desc=The titles and what each one needs, or what the account needs"`
+	Count   int    `json:"count" event:"label=Count;desc=How many kept titles it is about;example=2"`
+	Service string `json:"service,omitempty" event:"label=Service;desc=The debrid service when it is about an account;example=Real-Debrid"`
+}
 
 // SystemProblemPayload describes a problem in the console's Problems page.
 type SystemProblemPayload struct {
@@ -255,6 +265,17 @@ func RegisterSystemSchemas(r *Registry) {
 		Description: "Ether noticed something going wrong and opened a problem on the Problems page.",
 		LegacyNames: []string{"problem.opened"},
 		Sample:      problemSample,
+	})
+	mustRegisterBuiltin[SystemKeptAttentionPayload](r, EventSchema{
+		Type:        EventSystemKeptAttention,
+		Label:       "Kept Titles Need You",
+		Description: "Kept titles need your help, a debrid account is holding kept titles up, or people ask for titles.",
+		LegacyNames: []string{"kept.attention"},
+		Sample: SystemKeptAttentionPayload{
+			Title:   "2 kept titles need you",
+			Message: "Example Film (2024): no release could be added. Pick one.\nAnd 1 more.",
+			Count:   2,
+		},
 	})
 	mustRegisterBuiltin[SystemProblemPayload](r, EventSchema{
 		Type:        EventSystemProblemResolved,

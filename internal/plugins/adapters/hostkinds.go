@@ -100,25 +100,25 @@ func (c *KindCatalog) RegisterHostKind(ctx context.Context, hk HostKind) (core.L
 func openHostFile(hk *HostKind, src core.PlayableSource) (kindstream.ByteSource, error) {
 	root := hk.Root()
 	if root == "" || !filepath.IsAbs(root) || src.Path == "" {
-		return nil, core.ErrSourceUnavailable
+		return nil, core.SourceUnavailable("the library folder is not set up")
 	}
 	rel, err := filepath.Rel(root, src.Path)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return nil, core.ErrSourceUnavailable
+		return nil, core.SourceUnavailable("the file is outside the library folder")
 	}
 	r, err := os.OpenRoot(root)
 	if err != nil {
-		return nil, core.ErrSourceUnavailable
+		return nil, core.SourceUnavailable("the library folder can't be opened")
 	}
 	defer r.Close()
 	f, err := encguard.KeepOpen(r.Open(rel))
 	if err != nil {
-		return nil, core.ErrSourceUnavailable
+		return nil, core.SourceUnavailable("the file can't be opened")
 	}
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		f.Close()
-		return nil, core.ErrSourceUnavailable
+		return nil, core.SourceUnavailable("the file is not a regular file")
 	}
 	mime := src.MIME
 	if mime == "" {

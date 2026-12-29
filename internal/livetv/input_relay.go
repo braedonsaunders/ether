@@ -59,8 +59,11 @@ var (
 
 type inputRelay struct {
 	taps       tapRegistry // shared provider connections (upstream_tap.go)
+	door       openingDoor // how often each input is opened (opening_door.go)
 	mu         sync.Mutex
 	host       string // 127.0.0.1:port; "" until first use
+	srv        *http.Server
+	closing    chan struct{} // closed once the current/last srv.Close() returns
 	grants     map[[sha256.Size]byte]*inputGrant
 	bySess     map[*session]*inputGrant
 	copyInputs map[copyInputKey]*sharedCopyInput
@@ -114,7 +117,7 @@ type inputGrant struct {
 	splitPrograms  atomic.Bool
 	ownedRelay     atomic.Bool
 	renewalBacklog atomic.Bool
-	copyFallback   atomic.Pointer[relayCopyInput]
+	joinAt         atomic.Pointer[pieceStart] // where the next reader begins, once
 	refreshable    bool
 	streamRenewAt  time.Time
 	streamDenied   atomic.Bool
@@ -122,13 +125,16 @@ type inputGrant struct {
 	// original source entry, not the resolved URL); immutable.
 	histChannel string
 	histSrc     StreamSource
-	admitting   atomic.Bool // cold admission tries another input after one refusal
-	paced       atomic.Bool // initial provider tune-gap slot booked once per grant
-	reported    atomic.Bool // the grant's session has been counted in history
+	admitting   atomic.Bool  // cold admission tries another input after one refusal
+	paced       atomic.Bool  // initial provider tune-gap slot booked once per grant
+	reported    atomic.Bool  // the grant's session has been counted in history
+	handOver    atomic.Int64 // how far its reader runs ahead when it copies whole pieces (time.Duration); see relayProducer.handOver
 	service     *Service
 	direct      *directStreamState // shared reuse/re-resolve state for direct live streams
 
 	mu               sync.Mutex
+	paired           map[int]*pairedReader // the inputs of its last decoders; see pairedInput
+	pairs            int
 	directGen        uint64
 	tap              *upstreamTap    // the shared connection the root input reads through
 	manifest         *cachedManifest // cached root manifest (master kept for grant lifetime; media consumed once)
@@ -328,6 +334,16 @@ func (s *Service) grantInputForContext(ctx context.Context, ss *session, src Str
 	if ss.inputSource.ID != "" {
 		histSrc = ss.inputSource
 	}
+	if src.ID != "" && src.ID != histSrc.ID {
+		// The session changes its input and still names the one it leaves. The
+		// new one goes by its own entry: its address here may be a resolved one.
+		histSrc = src
+		for _, entry := range c.StreamSources {
+			if entry.ID == src.ID {
+				histSrc = entry
+			}
+		}
+	}
 	g := &inputGrant{policy: policy, finite: ss.archiveInput, variantCaps: core.ClientCaps{MaxHeight: ss.caps.MaxHeight, MaxBitrateKbps: ss.caps.MaxBitrateKbps}, login: lease, provider: providerForInput(entry, src, lease), reserve: reserve, lead: lead, steady: steady, service: s, direct: direct, directGen: directGen, histChannel: c.ID, histSrc: histSrc,
 		log:   s.sessionLog(ss).With("input", src.ID),
 		token: base64.RawURLEncoding.EncodeToString(b[:]), origin: relayOrigin(u), headers: headers.Clone(), mediaHeaders: redirectMediaHeaders(src.Headers),
@@ -486,11 +502,17 @@ func (s *Service) paceNewSessionInput(ctx context.Context, g *inputGrant) (time.
 // Subsequent HLS manifest reloads on the same grant reuse that initial open
 // instead of pacing the stream against itself.
 func (s *Service) paceGrant(ctx context.Context, g *inputGrant) (time.Duration, error) {
-	if g == nil || g.source == "" || !g.paced.CompareAndSwap(false, true) {
+	if g == nil || g.source == "" || g.paced.Load() {
+		return 0, nil
+	}
+	if err := s.earlyForDoor(g); err != nil {
+		return 0, err // before it takes a place in the provider's queue
+	}
+	if !g.paced.CompareAndSwap(false, true) {
 		return 0, nil
 	}
 	e, _ := s.sourceEntry(ctx, g.source)
-	wait, err := s.inputRelay.taps.reserveOpen(g.source, e.gap, e.perHour, time.Now())
+	wait, booked, err := s.inputRelay.taps.reserveOpen(g.source, e.gap, e.perHour, time.Now())
 	if err != nil || wait <= 0 {
 		return 0, err
 	}
@@ -503,10 +525,13 @@ func (s *Service) paceGrant(ctx context.Context, g *inputGrant) (time.Duration, 
 	case <-timer.C:
 		return wait, nil
 	case <-ctx.Done():
-		return 0, context.Cause(ctx)
+		err = context.Cause(ctx)
 	case <-g.ctx.Done():
-		return 0, context.Cause(g.ctx)
+		err = context.Cause(g.ctx)
 	}
+	s.inputRelay.taps.giveBack(g.source, e.gap, booked, time.Now())
+	g.paced.Store(false)
+	return 0, err
 }
 
 func (r *inputRelay) dropLocked(ss *session, g *inputGrant) {
@@ -591,7 +616,8 @@ func (s *Service) relayInput(ss *session) (string, error) {
 
 func (s *Service) startRelayLocked() error {
 	r := &s.inputRelay
-	if s.serviceContext().Err() != nil {
+	ctx := s.serviceContext()
+	if ctx.Err() != nil {
 		return core.ErrNotAvailable
 	}
 	if r.host != "" {
@@ -610,13 +636,58 @@ func (s *Service) startRelayLocked() error {
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
 	r.host = ln.Addr().String()
-	r.grants, r.bySess = map[[sha256.Size]byte]*inputGrant{}, map[*session]*inputGrant{}
+	r.srv = srv
+	r.closing = make(chan struct{})
+	if r.grants == nil {
+		r.grants = map[[sha256.Size]byte]*inputGrant{}
+	}
+	if r.bySess == nil {
+		r.bySess = map[*session]*inputGrant{}
+	}
 	go srv.Serve(ln)
 	go func() {
-		<-s.serviceContext().Done()
-		srv.Close()
+		<-ctx.Done()
+		s.stopRelayServer(srv)
 	}()
 	return nil
+}
+
+func (s *Service) stopRelayServer(srv *http.Server) {
+	r := &s.inputRelay
+	r.mu.Lock()
+	var done chan struct{}
+	if r.srv == srv {
+		r.host = ""
+		r.srv = nil
+		done = r.closing
+	}
+	r.mu.Unlock()
+	if done != nil {
+		_ = srv.Close()
+		close(done)
+	}
+}
+
+func (s *Service) closeInputRelay() {
+	r := &s.inputRelay
+	r.mu.Lock()
+	srv := r.srv
+	done := r.closing
+	if srv != nil {
+		r.host = ""
+		r.srv = nil
+	}
+	r.mu.Unlock()
+	if srv != nil {
+		_ = srv.Close()
+		if done != nil {
+			close(done)
+		}
+		return
+	}
+	if done != nil {
+		<-done
+	}
 }
 
 func (g *inputGrant) requestScope() (origin string, headers, mediaHeaders http.Header) {
@@ -802,19 +873,6 @@ func (s *Service) serveInputRelay(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	if token, name, ok := strings.Cut(strings.TrimPrefix(r.URL.EscapedPath(), relayPathPrefix), "/copy-fallback/"); ok && strings.HasPrefix(r.URL.EscapedPath(), relayPathPrefix) {
-		s.inputRelay.mu.Lock()
-		grant := s.inputRelay.grants[tokenKey(token)]
-		s.inputRelay.mu.Unlock()
-		if grant != nil && grant.ctx.Err() == nil {
-			if input := grant.copyFallback.Load(); input != nil {
-				input.serve(w, r, name)
-				return
-			}
-		}
-		http.NotFound(w, r)
-		return
-	}
 	g, raw, root, ok := s.inputRelay.lookup(r.URL.EscapedPath())
 	if !ok {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -935,6 +993,10 @@ func (s *Service) serveInputRelay(w http.ResponseWriter, r *http.Request) {
 		s.serveRelayManifest(w, g, raw, res.Request.URL, body, hls)
 		return
 	}
+	if b, _ := body.Peek(min(body.Buffered(), 512)); root && !g.finite && textAnswer(b, raw) != nil {
+		http.Error(w, "upstream unavailable", http.StatusBadGateway)
+		return
+	}
 	if h := g.hlsIfAny(); h != nil {
 		h.servedSegment(raw)
 	}
@@ -977,6 +1039,9 @@ func (s *Service) serveInputRelay(w http.ResponseWriter, r *http.Request) {
 			_ = rc.Flush()
 		}
 		if err != nil {
+			if h := g.hlsIfAny(); err == io.EOF && h != nil {
+				h.gave(raw)
+			}
 			if err == io.EOF && fingerprint != nil {
 				var digest [sha256.Size]byte
 				fingerprint.Sum(digest[:0])
@@ -1627,7 +1692,14 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 				req.Header.Set(name, v)
 			}
 		}
-		if !segment && !g.reserveUpstreamAttempt(ctx) {
+		door, opening := &s.inputRelay.door, ""
+		if !segment && g.opens(raw) {
+			opening = g.openingKey(raw)
+			if err := door.enter(ctx, opening); err != nil {
+				return nil, err
+			}
+		}
+		if opening == "" && !segment && !g.reserveUpstreamAttempt(ctx) {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -1641,7 +1713,7 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 		if err == nil && g.refreshable && streamAccessExpired(res.StatusCode) {
 			g.streamDenied.Store(true)
 		}
-		if !segment {
+		if opening == "" && !segment {
 			g.finishUpstreamAttempt(err != nil || res.StatusCode >= 400)
 		}
 		t.Stop()
@@ -1659,6 +1731,11 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 				res.Body.Close()
 			}
 			return nil, context.DeadlineExceeded
+		}
+		if opening != "" && err == nil && res.StatusCode < 400 {
+			res.Body = &openingBody{ReadCloser: res.Body, door: door, key: opening, input: raw, opened: time.Now()}
+		} else if opening != "" && err == nil {
+			door.failed(opening, providerResponseError(res.StatusCode))
 		}
 		if err == nil && res.StatusCode < 500 && res.StatusCode != 429 {
 			return res, nil
@@ -1734,11 +1811,13 @@ func (r *idleReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Bound a refusal episode across relay and media-tool retries. Successful
-// responses replenish it; concurrent requests reserve before touching the panel.
+// reserveUpstreamAttempt paces the playlists an input names, across relay and
+// media-tool retries: a second apart after a failure, and after openingBurst of
+// them one in openingRest. One that would wait longer than a player's request
+// lives is refused. A good answer ends it. The input itself has its own door.
 func (g *inputGrant) reserveUpstreamAttempt(ctx context.Context) bool {
 	g.mu.Lock()
-	if g.upstreamFailures+g.upstreamPending >= 28 {
+	if g.upstreamFailures >= openingBurst && (g.upstreamPending > 0 || time.Until(g.upstreamRetryAt) > openingWait) {
 		g.mu.Unlock()
 		return false
 	}
@@ -1771,7 +1850,11 @@ func (g *inputGrant) finishUpstreamAttempt(failed bool) {
 	g.upstreamPending--
 	if failed {
 		g.upstreamFailures++
-		if at := time.Now().Add(time.Second); g.upstreamRetryAt.Before(at) {
+		rest := time.Second
+		if g.upstreamFailures >= openingBurst {
+			rest = openingRest
+		}
+		if at := time.Now().Add(rest); g.upstreamRetryAt.Before(at) {
 			g.upstreamRetryAt = at
 		}
 	} else {

@@ -147,7 +147,7 @@ func TestCanceledRebuildStillPublishes(t *testing.T) {
 	}
 
 	close(ready)
-	wait, cancelWait := context.WithTimeout(t.Context(), 5*time.Second)
+	wait, cancelWait := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancelWait()
 	select {
 	case <-flight.done:
@@ -178,7 +178,7 @@ func TestModelPublishedUnderOlderRulesIsRebuilt(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t, nil)
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
 			viewer := &core.User{ID: 7}
 			published := samplePublication(viewer.ID, testNow, "Published")

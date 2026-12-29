@@ -132,8 +132,9 @@ When a title has more than one release, the Jellyfin and Emby apps' version
 picker lists Ether's top ranked releases: an **Auto** entry, which is the
 release Ether picks for the device, followed by each ranked release named by
 its resolution, source, codec/HDR, audio and size, such as
-`2160p WEB-DL HEVC DV · TrueHD 7.1 · 18.4 GB`. Picking a version plays exactly
-that release. **Auto** avoids a video transcode when another release can play
+`2160p WEB-DL HEVC DV · TrueHD 7.1 · 18.4 GB`. Picking a version plays that
+release. If it does not open, or breaks while it plays, Ether goes on with the
+copy nearest to it. **Auto** avoids a video transcode when another release can play
 directly or remux for the device. **Playback › Streams & transcoding › Automatic playback**
 controls how much weight that device fit receives: **Prefer** is the default,
 **Strongly prefer** gives it more weight, and **Only when possible** excludes
@@ -239,8 +240,10 @@ Ether supplies no media, provider accounts or indexer access.
 
 Add and edit Usenet providers, debrid accounts, and Newznab or Torznab indexers
 under **Sources › Usenet**, **Debrid**, and **Indexers**. Each editor shows its
-stable **Source ID** and **Priority**. Lower priorities are tried first, and
-indexers and plugin sources share the same search order. On Usenet providers,
+stable **Source ID** and **Priority**. Providers and accounts with lower
+priorities are tried first. Indexers are all searched together: their priority
+decides between equally good releases, and which indexer a post comes from when
+several list it. Plugin sources share that order. On Usenet providers,
 **Warm connections** uses the Usenet default at zero and disables the warm
 floor for that provider with a negative value. On debrid accounts,
 **Account capacity** uses automatic measurement at zero. On indexers and
@@ -555,7 +558,8 @@ remove action removes it for all. These titles use Ether's watchlist monitoring,
 including the Watchlist and Now available rows and availability alerts when
 those features are enabled under **Viewers › Watchlists**.
 
-Ether also sends the change to an enabled, linked Trakt account. If that write
+Ether also sends the change to an enabled, linked Trakt account while
+**Trakt watchlists** is on in **Viewers › Watchlists › Sources**. If that write
 fails, the console reports it and the change remains in Ether; update Trakt
 separately. Plex watchlist changes stay in Ether: Ether does not write to
 plex.tv, and a subsequent Plex watchlist sync can restore an item removed in
@@ -809,6 +813,51 @@ Plex watchlist access covers the owner and supported Plex Home members.
 Sharing a server with a friend does not grant access to that friend's Plex
 Watchlist. Trakt watchlist monitoring is a separate option and requires that
 viewer's linked account.
+
+With **Trakt watchlists** off in **Viewers › Watchlists › Sources**, Ether
+neither imports Trakt watchlists nor writes to them, and the owner's Plex
+watchlist feed is not copied to Trakt. When Trakt refuses a write, Ether keeps
+the change, tries again on the next sync and shows the error on the viewer's
+profile under **Lists › Watchlist**. When Trakt refuses because the viewer's account is at
+its list limit, that tab says **{name}'s Trakt watchlist is full. Changes are
+kept in Ether.**, and the viewer reads **Your Trakt watchlist is full. Changes
+are kept in Ether.** at **/ether/me** under **Account › Connected accounts**. Ether then stops retrying that viewer's changes: a new add waits
+without being sent, except one add a day, and a removal is sent once and,
+if Trakt refuses it, waits. Up to 1,000 adds wait; a
+removal of a title on Trakt always waits, since it can only free room, and
+removing a title that is only in Ether sends nothing. A later change to the
+same title replaces the waiting one, so removing a title cancels its waiting
+add, and re-adding a title past the 1,000 adds cancels its waiting removal and
+leaves it as it is on Trakt. A removal that waits keeps the next import from
+bringing the title back. A complete import drops waiting removals of titles
+no longer on Trakt and waiting adds of titles already there. When Trakt lists
+a title without a TMDB ID that could be the removed one, the removal keeps
+waiting. The first removal
+Trakt accepts clears the message at once, and so does the one add a day
+that Ether still sends: after room was made on Trakt itself, an add made a
+day or more after the last one sent clears it, with nothing taken off. If
+Trakt refuses that add, it waits and the next is due a day later. Once the
+message clears, Ether
+sends every waiting change in order, with no restart or setting needed. If
+Trakt refuses one of those again, the message returns and the rest keep
+waiting. A change that fails for another reason waits for the next sync and
+does not hold back the others. Turning **Trakt watchlists** off stops the
+sending after the change in progress. While it is off, a change to a title
+replaces one that already waits, and no other change is kept for Trakt.
+
+### Hearts as the watchlist in Jellyfin and Emby apps
+
+**My heart is my watchlist** is a per-viewer switch, off by default. Viewers
+turn it on at **/ether/me** under **Account**; the owner sets it on the viewer's profile under
+**Lists › Watchlist**, where it reads **The heart is the watchlist**. On both
+pages it is on the **Heart in Jellyfin and Emby** card. While it is on, in Infuse, Jellyfin Web, Jellyfin for
+Android TV and other Jellyfin or Emby apps, the heart on a film or series adds
+it to or removes it from that viewer's Ether watchlist, and the heart on a
+season or episode does the same for its series. Hearts and favourites lists in
+those apps show the watchlist; a season or episode shows its series' state.
+People, music, plugin items and collections keep real favourites, and Plex,
+Vela and Silo are unchanged. Turning the switch on or off deletes neither
+favourites nor watchlist items.
 
 When **Watchlist monitoring** is on, Ether also syncs MDBList watchlists for
 linked viewers. Turn on MDBList in **Integrations**, then link each viewer's
@@ -1443,13 +1492,13 @@ processor cores. A channel picks its picture when it starts.
 For 4K, the first person to tune in needs an app that plays it, at least four
 videos must be allowed to convert at once, and there must be enough free memory:
 about 16 GB in the server, or a container with at least 10 GB. If the server is
-busy, or 4K fails while the channel is on, the channel goes on at 1080p. After two
-failures in a short time, new channels start at 1080p for an hour, and
-**Problems** says so.
+busy, or 4K fails while the channel is on, the channel goes on at 1080p. The next
+channel starts in 4K again.
 
 **Playback › Streams & transcoding › Simultaneous transcodes** limits how many
-videos are converted at once. **Automatic** takes the number from the same
-measurement and uses 2 until there is a result.
+videos are converted at once. **Automatic** sets no limit for a graphics card, and
+one for a processor by the number of its cores. When a card has no room for one more
+video, the processor converts that one.
 
 If Ether keeps its files on a slow hard disk and channels sometimes fail to
 start, put the **Temporary folder** in the same settings on a faster disk.
@@ -1948,7 +1997,8 @@ new releases and upcoming titles. Settings apply without a restart.
 off by default. When enabled, a season that has already started can list unaired
 episodes with known air dates.
 They show an **Unaired** label and the scheduled date in their description, with
-no playable media. Unknown dates and wholly future seasons stay hidden. Autoplay,
+no playable media. Aired episodes that no playable copy has been found for are
+listed in the same way then; with the option off they stay hidden until there is one. Unknown dates and wholly future seasons stay hidden. Autoplay,
 Continue Watching and alternate episode-order lists keep their released episodes.
 Turning the option off removes access to these placeholders and their artwork.
 **Show upcoming movies**, also off by default, lists movies before their release date.
@@ -2128,6 +2178,11 @@ exports your design.
 **Poster sources** picks TMDB (the default) or a poster provider you have set
 up under **Integrations**.
 
+**Use your PostersPlus style:** paste the settings link you copied in PostersPlus into
+**Server URL** on the **PostersPlus** card. The copied link of any app works. Ether
+keeps the style and fills in each title itself. Keys in the link are stored sealed and
+not shown again. A share link changes the style and keeps the server you have set up.
+
 Cinema combines scores and title details in glass badges. Spotlight uses the
 accent colour for prominent badges and adds recent-release signals when they
 exist. Essential keeps a small, unboxed score. Finishes, placement, size, colour
@@ -2211,9 +2266,23 @@ gap is read in later cycles from what the day's allowance has left. **Catch-up**
 (off by default) additionally walks the recent feed history once, ending at the
 feed's available history or a page entirely older than 61 days. Unfinished gaps
 retain their boundaries and page progress across restarts, and a mismatched
-boundary triggers a rescan. Provider retention, rate limits and exhausted daily
-allowances can still leave gaps; these stay visible instead of being reported as
-a successful sync. Feed discovery is not equivalent to an Arr-completed download.
+boundary triggers a rescan. All pages of a feed, polls and gaps together, take at
+most a twentieth of the indexer's daily limit, but at least 48 and at most 150 a
+day, or 500 at an indexer set to Unlimited. A gap that isn't closed after two
+days is given up, and so is one whose indexer has no older pages; the feed's
+status says so. Many trackers, also through Prowlarr or Jackett, only give their
+newest releases. When one of them posts more than that between two syncs, Ether
+reads its feed more often from then on, with the same number of requests a day
+at most and at most every ten minutes. While a gap has been open for six hours,
+and for four days after one was given up, Ether searches for the episodes of the
+last four days that are still hidden: once when the day is over, once more six
+hours later, for a series somebody watches also once on the day itself, and once
+a day after a gap was given up. After the episodes it also searches for hidden
+films that came home since two weeks before the gap: once when their home
+release day is over and again after a gap was given up, at most 40 films a day.
+What a search finds passes the same checks as a feed's releases; a film without
+a known home release date isn't searched for. Feed discovery is not equivalent
+to an Arr-completed download.
 These are normal API hits, not free RSS traffic.
 
 Ether searches a recent movie by ID only on events, never on a timer: once when

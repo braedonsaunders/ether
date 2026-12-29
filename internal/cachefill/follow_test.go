@@ -560,3 +560,32 @@ func TestOlderShelfLearnsFollowedShows(t *testing.T) {
 		t.Fatalf("follows %v, want show 10", upgraded.following)
 	}
 }
+
+// One check serves both the titles kept warm and the episodes owed to followed
+// shows, and neither moves the other's shelf.
+func TestOneCheckServesKeptAndFollowedShows(t *testing.T) {
+	m, c, _, res := followHarness(t)
+	w := m.deps.State.(*watchFake)
+	c.PreloadEpisodesAhead = 2
+	c.KeepWarmTitles = []core.RatingKey{core.ShowKey(20)}
+	followed := []core.RatingKey{core.EpisodeKey(10, 1, 2), core.EpisodeKey(10, 1, 3)}
+	calls := res.calls.Load()
+	m.NotePlayable(followed[1:])
+	if !m.checkNoted(t.Context()) {
+		t.Fatal("a new episode of a followed show was ignored")
+	}
+	mustTurn(t, m)
+	onShelf(t, m, append(followed, core.EpisodeKey(20, 1, 1), core.EpisodeKey(20, 1, 2))...)
+	if n := res.calls.Load() - calls; n != 3 || len(m.owed) != 0 {
+		t.Fatalf("resolved %d titles with %v still owed, want 3 and nothing", n, m.owed)
+	}
+	// The kept series moves on, with something owed to the other show and without.
+	completed(w, 1, core.EpisodeKey(20, 1, 1), m.deps.Now())
+	m.NotePlayable(followed[1:])
+	m.checkNoted(t.Context())
+	mustTurn(t, m)
+	onShelf(t, m, append(followed, core.EpisodeKey(20, 1, 2), core.EpisodeKey(20, 1, 3))...)
+	completed(w, 1, core.EpisodeKey(20, 1, 2), m.deps.Now())
+	mustTurn(t, m)
+	onShelf(t, m, append(followed, core.EpisodeKey(20, 1, 3), core.EpisodeKey(20, 1, 4))...)
+}

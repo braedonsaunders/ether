@@ -238,6 +238,14 @@ func (i *plexInstance) Status(ctx context.Context) frontend.Status {
 		LiveStreamsKnown: true,
 	}
 }
+
+// RefreshPersonalHome says that the viewer's own suggestions are there.
+func (i *plexInstance) RefreshPersonalHome(viewerID int64) {
+	if i.server != nil {
+		i.server.ownHomeReady(viewerID)
+	}
+}
+
 func (i *plexInstance) Close(ctx context.Context) error {
 	i.closeOnce.Do(func() {
 		if i.server != nil {

@@ -226,6 +226,9 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 		if s.serveWideCardArtwork(w, r, key, requestedWidth) {
 			return
 		}
+		if r.URL.Query().Has(wideDesignParam) {
+			kitimages.MarkNoStore(r.Context())
+		}
 	}
 	if element == "thumb" || element == "poster" {
 		switch key.Kind() {
@@ -626,7 +629,7 @@ func writeArtworkBytes(w http.ResponseWriter, r *http.Request, data []byte, cont
 		h.Add("Vary", "X-Plex-Platform, X-Plex-Device")
 	}
 	h.Set("Cache-Control", cacheControl)
-	if kitimages.NoStore(r.Context()) {
+	if kitimages.NoStoreByReference(r.Context()) {
 		h.Set("Cache-Control", "private, no-store")
 	} else if kitimages.NotModified(w, r, kitimages.ETagFor(r.Context(), data, contentType)) {
 		return
@@ -842,7 +845,8 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 		(metadataImageRe.MatchString(u.Path) || discoveryImageRe.MatchString(u.Path) || personImageRe.MatchString(u.Path) || playlistImageRe.MatchString(u.Path) || liveChannelLogoRe.MatchString(u.Path))
 	// Plexamp and iOS can also keep plugin artwork URLs across connection
 	// changes. Only resolve a recognized plugin key, under the current viewer.
-	pluginLocal := httpURL && u.User == nil && pluginMetadataImagePath(u.Path)
+	photoKey, photoPart := pluginPhotoPart(u.Path)
+	pluginLocal := httpURL && u.User == nil && (photoPart || pluginMetadataImagePath(u.Path))
 	if !u.IsAbs() || s.isSelfHost(r, u.Scheme, u.Host) || androidLocal || pluginLocal {
 		path := u.Path
 		if m := liveChannelLogoRe.FindStringSubmatch(path); m != nil {
@@ -892,7 +896,7 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 			if inner.Has("collection") || inner.Has("ranked") || inner.Has("collectionCard") || inner.Has("studio") || inner.Has(wideCardImageParam) {
 				r = r.Clone(r.Context())
 				q := r.URL.Query()
-				for _, name := range []string{"collection", "ranked", "rankshape", rankedStyleParam, "rv", "collectionCard", "studio", wideCardImageParam} {
+				for _, name := range []string{"collection", "ranked", "rankshape", rankedStyleParam, "rv", "collectionCard", "studio", wideCardImageParam, wideDesignParam} {
 					if v := inner.Get(name); v != "" {
 						q.Set(name, v)
 					}
@@ -919,6 +923,10 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			s.serveIndexFrame(w, r, partID, m[2], offsetMS)
+			return
+		}
+		if photoPart {
+			s.servePhotoPart(w, r, photoKey)
 			return
 		}
 		writeHTTPError(w, http.StatusNotFound)

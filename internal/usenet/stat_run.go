@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -24,7 +25,10 @@ import (
 //   - re-send the unanswered ids of a straggling batch, one id per idle
 //     connection of the same provider, once answers stop arriving for about
 //     three median batch times (statHedgeMin..statHedgeMax); first answer
-//     wins.
+//     wins;
+//   - keep one connection of a provider that has not answered for statSilence
+//     while other viewer work waits for one, and give the rest back until the
+//     next answer: copies nobody answers for must not hold a whole account.
 //
 // Which articles are asked, of which provider, and what an answer means are
 // unchanged: a re-send asks the same provider again, and a 430 is counted
@@ -36,6 +40,9 @@ const (
 	// statHedgeRetry spaces another try of a re-send that found no idle
 	// connection, so an idle worker does not spin on it.
 	statHedgeRetry = 25 * time.Millisecond
+
+	statSilence      = time.Second
+	statSilenceCheck = 50 * time.Millisecond
 
 	// statPipeSamples recent clean multi-STAT batches, all answered
 	// together and none older than statPipeWindow, open the deeper live
@@ -172,14 +179,23 @@ type statWork struct {
 	// re-send; hedged is set once all were.
 	resent int
 	hedged bool
+	// ctx ends the batch alone; givenBack is set when that made room for others.
+	ctx       context.Context
+	cancel    context.CancelFunc
+	asked     atomic.Bool // it has a connection
+	givenBack bool
 }
 
 // statRun is one provider's share of a StatStream pass. Only the pass's
 // collector goroutine touches it.
 type statRun struct {
 	ps      *poolPass
-	pull    int  // ids per batch
-	hedging bool // viewer-facing: re-send stragglers
+	ctx     context.Context
+	one     bool         // until the next answer one batch at a time
+	heard   atomic.Int64 // when the latest single answer came, within a batch too
+	asking  atomic.Int32 // batches that have a connection
+	pull    int          // ids per batch
+	hedging bool         // viewer-facing: re-send stragglers
 	queue   []string
 	// copies counts batches holding an id that are out with a worker.
 	copies    map[string]int
@@ -238,6 +254,91 @@ func (r *statRun) hedgeDelay() time.Duration {
 // re-send of the oldest straggler once answers have stopped for the hedge
 // delay. It returns nil when there is nothing to do right now.
 func (r *statRun) next(now time.Time) *statWork {
+	if r.oneOnly() {
+		return nil
+	}
+	w := r.take(now)
+	if w != nil && r.ctx != nil {
+		r.listen(w)
+	}
+	return w
+}
+
+// listen gives w a context that notes each answer and hands it on.
+func (r *statRun) listen(w *statWork) {
+	before := core.SourceProgressFrom(r.ctx)
+	var progress core.SourceProgress
+	if before != nil {
+		progress = *before
+	}
+	progress.Answered = func() {
+		r.heard.Store(time.Now().UnixNano())
+		if before != nil && before.Answered != nil {
+			before.Answered()
+		}
+	}
+	progress.Asked = func() {
+		if !w.asked.Swap(true) && r.asking.Add(1) == 1 {
+			r.heard.Store(time.Now().UnixNano()) // only from here on it can be silent
+		}
+		if before != nil && before.Asked != nil {
+			before.Asked()
+		}
+	}
+	w.ctx, w.cancel = context.WithCancel(core.WithSourceProgress(r.ctx, &progress))
+}
+
+// ended notes that the batch no longer waits for an answer.
+func (r *statRun) ended(w *statWork) {
+	if w.asked.Load() {
+		r.asking.Add(-1)
+	}
+}
+
+// lastAnswer is when the provider said something last, or the pass's start.
+func (r *statRun) lastAnswer() time.Time {
+	if at := time.Unix(0, r.heard.Load()); at.After(r.last) {
+		return at
+	}
+	return r.last
+}
+
+// oneOnly reports that the batch in flight is the only one until the next answer.
+func (r *statRun) oneOnly() bool { return r.one && len(r.inflight) > 0 }
+
+// silentAt is when a silent provider's connections are looked at next, zero when
+// only one is in use.
+func (r *statRun) silentAt(now time.Time) time.Time {
+	if !r.hedging || r.one || len(r.inflight) < 2 {
+		return time.Time{}
+	}
+	at := r.lastAnswer().Add(statSilence)
+	if !at.After(now) {
+		at = now.Add(statSilenceCheck)
+	}
+	return at
+}
+
+// giveBack ends all batches but one when the provider is silent, or none of them got a
+// connection yet, and other viewer work waits for one.
+func (r *statRun) giveBack(now time.Time) {
+	if !r.hedging || r.one || len(r.inflight) < 2 || now.Sub(r.lastAnswer()) < statSilence {
+		return
+	}
+	if waiting := r.ps.p.sem.stats().Waiting; waiting[core.PriorityLive]+waiting[core.PriorityReadahead] == 0 {
+		return
+	}
+	r.one = true
+	keep := max(0, slices.IndexFunc(r.inflight, func(w *statWork) bool { return w.asked.Load() }))
+	for i, w := range r.inflight {
+		if i != keep && w.cancel != nil {
+			w.givenBack = true
+			w.cancel()
+		}
+	}
+}
+
+func (r *statRun) take(now time.Time) *statWork {
 	if len(r.queue) > 0 {
 		n := min(r.pull, len(r.queue))
 		w := &statWork{ids: slices.Clone(r.queue[:n]), started: now}
@@ -298,6 +399,9 @@ func (r *statRun) straggler(now time.Time) (*statWork, bool) {
 // wakeAt is when an idle worker could next be given a re-send (zero when
 // none is due).
 func (r *statRun) wakeAt() time.Time {
+	if r.oneOnly() {
+		return time.Time{}
+	}
 	at, w := r.hedgeAt()
 	if w == nil {
 		at = time.Time{}
@@ -397,10 +501,14 @@ func statWorker(ctx context.Context, run *statRun, worker int, extra bool, slotP
 			err = errStatNoSpare
 		} else {
 			bctx := ctx
+			if w.ctx != nil {
+				bctx = w.ctx
+			}
 			if borrow {
-				bctx = withStatBorrow(ctx)
+				bctx = withStatBorrow(bctx)
 			}
 			values, err = p.statMany(bctx, w.ids)
+			run.ended(w)
 		}
 		select {
 		case replies <- statReply{run: run, w: w, worker: worker, values: values, err: err, borrowed: borrow, took: time.Since(started)}:

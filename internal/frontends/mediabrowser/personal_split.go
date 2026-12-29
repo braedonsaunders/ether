@@ -2,6 +2,7 @@ package mediabrowser
 
 import (
 	"net/http"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
@@ -74,9 +75,34 @@ func (i *instance) splitsMixedRows(r *http.Request) bool {
 	return i.protocol == "jellyfin" && isInfuseRequest(r)
 }
 
+// findPersonalFolder finds a row by its number, or the half of a mixed one that has it.
+func findPersonalFolder(shelves []personalShelf, number int64, language string) (personalShelf, bool) {
+	if shelf, ok := findPersonalShelf(shelves, number); ok {
+		return shelf, true
+	}
+	for _, shelf := range shelves {
+		if slices.ContainsFunc(shelf.parts, func(part personalPart) bool { return part.Number == number }) {
+			return findPersonalShelf(personalParts(language, shelf), number)
+		}
+	}
+	return personalShelf{}, false
+}
+
+// personalKeyMayBe reports whether the title of key can belong in a folder of typ. The keys
+// of plugins and of the viewer's own files don't say what they are.
+func personalKeyMayBe(key frontend.RatingKey, typ frontend.MediaType) bool {
+	switch key.Kind() {
+	case frontend.KindMovie:
+		return typ == frontend.TypeMovie
+	case frontend.KindShow, frontend.KindSeason, frontend.KindEpisode:
+		return typ == frontend.TypeShow
+	}
+	return true
+}
+
 // personalParts is a mixed row as its Movies and Shows folders.
-func personalParts(r *http.Request, shelf personalShelf) []personalShelf {
-	name := shelf.row.TitleMessage.Render(rowtext.Locale(device(r).Language), shelf.name)
+func personalParts(language string, shelf personalShelf) []personalShelf {
+	name := shelf.row.TitleMessage.Render(rowtext.Locale(language), shelf.name)
 	out := make([]personalShelf, 0, len(shelf.parts))
 	for _, part := range shelf.parts {
 		folder := shelf
@@ -89,7 +115,12 @@ func personalParts(r *http.Request, shelf personalShelf) []personalShelf {
 				folder.name = name + typ.label
 			}
 		}
-		folder.titles = nil
+		folder.titles, folder.keys = nil, nil
+		for _, key := range shelf.keys {
+			if personalKeyMayBe(key, part.Type) {
+				folder.keys = append(folder.keys, key)
+			}
+		}
 		for _, title := range shelf.titles {
 			if personalMediaType(title) == part.Type {
 				folder.titles = append(folder.titles, title)

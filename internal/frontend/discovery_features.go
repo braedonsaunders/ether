@@ -17,6 +17,9 @@ type DiscoveryArtworkSelection struct {
 	ReleaseFrame                                bool
 	ReleaseLabel                                string
 	PosterVersion, BackdropVersion, LogoVersion string
+	// WideCardVersion stands for the owner's design of the title's card in a
+	// wide row. It is empty without one, and says nothing about the backdrop.
+	WideCardVersion string
 }
 
 // DiscoveryRatingBadge is a normalized external rating badge for a title.

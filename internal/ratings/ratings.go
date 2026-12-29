@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,14 +79,18 @@ type Service struct {
 	flights flight.Group[refreshKey, lookupResult]
 	// Publication serializes cache and catalogue writes with settings saves.
 	// Queue admission uses only qmu and never waits on database or network I/O.
-	publication sync.Mutex
-	qmu         sync.Mutex
-	generation  uint64
-	active      map[core.RatingKey]*refreshState
-	cooldown    map[string]*ProviderError
-	queue       chan core.Title
-	queued      map[core.RatingKey]core.Title
-	retryAt     map[core.RatingKey]queueRetry
+	publication  sync.Mutex
+	qmu          sync.Mutex
+	generation   uint64
+	active       map[core.RatingKey]*refreshState
+	cooldown     map[string]*ProviderError
+	queue        chan core.Title
+	queued       map[core.RatingKey]core.Title
+	retryAt      map[core.RatingKey]queueRetry
+	awardQueue   chan core.Title
+	awardQueued  map[core.RatingKey]bool
+	awardRetryAt map[core.RatingKey]queueRetry
+	awardChanged chan struct{}
 
 	backfillMu    sync.Mutex
 	backfillAfter core.RatingKey
@@ -112,6 +117,8 @@ func New(db *sql.DB, o Options) *Service {
 		db: db, o: o, queue: make(chan core.Title, 128),
 		queued: make(map[core.RatingKey]core.Title), retryAt: make(map[core.RatingKey]queueRetry),
 		active: make(map[core.RatingKey]*refreshState), cooldown: make(map[string]*ProviderError),
+		awardQueue: make(chan core.Title, awardQueueLimit), awardQueued: make(map[core.RatingKey]bool),
+		awardRetryAt: make(map[core.RatingKey]queueRetry), awardChanged: make(chan struct{}, 1),
 	}
 }
 
@@ -266,17 +273,26 @@ func (s *Service) Settings(ctx context.Context) (Settings, error) {
 
 // MDBListAPIKey returns the configured MDBList credential for server-side list reads.
 func MDBListAPIKey(ctx context.Context, db *sql.DB, sealer config.FieldSealer) string {
-	cfg, err := readSettings(ctx, db, sealer)
+	key, err := ReadMDBListAPIKey(ctx, db, sealer)
 	if err != nil {
 		return ""
 	}
-	if cfg.Provider == "mdblist" {
-		return cfg.APIKey
+	return key
+}
+
+// ReadMDBListAPIKey is MDBListAPIKey for whoever has to tell a credential that is
+// not there from one that could not be read.
+func ReadMDBListAPIKey(ctx context.Context, db *sql.DB, sealer config.FieldSealer) (string, error) {
+	cfg, err := readSettings(ctx, db, sealer)
+	switch {
+	case err != nil:
+		return "", err
+	case cfg.Provider == "mdblist":
+		return cfg.APIKey, nil
+	case cfg.BackupProvider == "mdblist":
+		return cfg.BackupAPIKey, nil
 	}
-	if cfg.BackupProvider == "mdblist" {
-		return cfg.BackupAPIKey
-	}
-	return ""
+	return "", nil
 }
 
 func (s *Service) SaveSettings(ctx context.Context, v Settings) error {
@@ -348,6 +364,11 @@ func (s *Service) SaveSettings(ctx context.Context, v Settings) error {
 		s.generation++
 		clear(s.cooldown)
 		clear(s.retryAt)
+		clear(s.awardRetryAt)
+		select {
+		case s.awardChanged <- struct{}{}:
+		default:
+		}
 		s.qmu.Unlock()
 		reqmemo.Forget(ctx, fmt.Sprintf("ratings:settings:%p", s.db))
 		if s.settingsCache != nil {
@@ -514,23 +535,9 @@ func parseMDBList(data []byte) ([]Badge, string, error) {
 	if json.Unmarshal(data, &response) != nil || (len(response.Error) > 0 && string(response.Error) != "null") {
 		return nil, "", errors.New("invalid MDBList response")
 	}
-	certifiedFresh := false
-	for _, raw := range response.Keywords {
-		var name string
-		if json.Unmarshal(raw, &name) != nil {
-			var keyword struct {
-				Name string `json:"name"`
-			}
-			if json.Unmarshal(raw, &keyword) == nil {
-				name = keyword.Name
-			}
-		}
-		name = strings.ToLower(strings.TrimSpace(name))
-		if name == "certified-fresh" || strings.HasSuffix(name, ".certified-fresh") {
-			certifiedFresh = true
-			break
-		}
-	}
+	certifiedFresh := slices.ContainsFunc(mdblistKeywords(response.Keywords), func(name string) bool {
+		return name == "certified-fresh" || strings.HasSuffix(name, ".certified-fresh")
+	})
 	var out []Badge
 	for _, r := range response.Ratings {
 		source := ratings.CanonicalSource(r.Source)
@@ -551,9 +558,28 @@ func parseMDBList(data []byte) ([]Badge, string, error) {
 	return CanonicalBadges(out), response.Certification, nil
 }
 
+// mdblistKeywords reads keywords given as words or as named objects.
+func mdblistKeywords(raws []json.RawMessage) []string {
+	out := make([]string, 0, len(raws))
+	for _, raw := range raws {
+		var name string
+		if json.Unmarshal(raw, &name) != nil {
+			var keyword struct {
+				Name string `json:"name"`
+			}
+			if json.Unmarshal(raw, &keyword) == nil {
+				name = keyword.Name
+			}
+		}
+		out = append(out, strings.ToLower(strings.TrimSpace(name)))
+	}
+	return out
+}
+
 type providerReply struct {
 	badges        []Badge
 	certification string
+	award         string
 	dailyPause    *ProviderError
 }
 
@@ -623,8 +649,10 @@ func (s *Service) fetchProvider(ctx context.Context, t *core.Title, provider, ap
 	}
 	if provider == "omdb" {
 		reply.badges, reply.certification, e = parseOMDb(data)
+		reply.award = omdbAward(data)
 	} else {
 		reply.badges, reply.certification, e = parseMDBList(data)
+		reply.award = mdblistAward(data)
 	}
 	if e != nil {
 		return providerReply{}, unusableReply(provider, e.Error())

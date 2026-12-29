@@ -102,6 +102,19 @@ func (s *Service) titleReleaseTorrent(ctx context.Context, key core.RatingKey, i
 	return torrentKeyOf(rel), nil
 }
 
+// titleNameBlocked reports a block of a release with this name for the
+// title. A stored torrent record does not carry the release ID a block names.
+func (s *Service) titleNameBlocked(key core.RatingKey, name string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, blocked := range s.titleBlocks[key] {
+		if name != "" && strings.EqualFold(blocked.name, name) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Service) loadTitleBlocks(ctx context.Context) {
 	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,release_id,name,content_key FROM resolver_title_blocks`)
 	if err != nil {

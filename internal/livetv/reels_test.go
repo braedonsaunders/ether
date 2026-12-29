@@ -1,12 +1,14 @@
 package livetv
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 func TestReelScheduleWindowRepeatAndWholeClips(t *testing.T) {
@@ -132,5 +134,39 @@ func TestShippedReelEpochZeroDoesNotWalkFrom1970(t *testing.T) {
 		if pods == 0 {
 			t.Fatalf("anchor=%v omitted shipped reel pods", anchor)
 		}
+	}
+}
+
+// A channel opened in the middle of a commercial shows the rest of it.
+func TestCommercialOpenedInItsMiddleGoesOnThere(t *testing.T) {
+	start := time.Date(2026, 12, 25, 20, 0, 0, 0, time.UTC)
+	now := start
+	s := testService(t, Options{Graphics: &linkTestGraphics{}, Now: func() time.Time { return now }})
+	s.reelSnapshots = map[string]*ReelSnapshot{"ads": {ID: "ads", Clips: []ReelClip{{ID: "spot", Duration: 30 * time.Second, Path: "/tmp/spot.mp4"}}}}
+	var asked transcode.DecoderRequest
+	f := smallBroadcastFormat()
+	runner := &broadcastFakeRunner{decoder: func(_ context.Context, req transcode.DecoderRequest) (transcode.Decoder, error) {
+		asked = req
+		return &broadcastFakeDecoder{format: f, closed: make(chan struct{})}, nil
+	}}
+	c := Channel{ID: "ch", Kind: "virtual", Look: &ChannelLook{BreakContent: "reel", ReelID: "ads"}}
+	p := &scheduleBroadcastPlanner{s: s, channel: c, format: f, runner: runner}
+	clip := Programme{ID: "clip", Start: start, End: start.Add(30 * time.Second), Item: Item{Slate: "reel", ReelID: "ads", ReelClipID: "spot"}}
+	for at, want := range map[time.Duration]time.Duration{
+		-5 * time.Second: 0, 0: 0, 12 * time.Second: 12 * time.Second,
+		29500 * time.Millisecond: 0, // all but over
+	} {
+		now = start.Add(at)
+		if _, _, err := p.programme(clip).open(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if asked.InputURL != "/tmp/spot.mp4" || asked.Offset != want {
+			t.Errorf("opened %v after its start: %q from %v, want %v", at, asked.InputURL, asked.Offset, want)
+		}
+	}
+	// The channel's title stands until 20:00:08: the commercial is joined there.
+	now, p.joinAt = start, start.Add(8*time.Second)
+	if _, _, err := p.programme(clip).open(t.Context()); err != nil || asked.Offset != 8*time.Second {
+		t.Errorf("behind the channel's title: %v from %v", err, asked.Offset)
 	}
 }

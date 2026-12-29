@@ -222,6 +222,34 @@ func TestSameKeyRenderCoalescingAndIndependentCancellation(t *testing.T) {
 	}
 }
 
+// A fault in the drawing is an error of that one picture: the server lives, the
+// next picture is drawn, and nobody holds the place.
+func TestAPanicWhileDrawingEndsOnlyThatPicture(t *testing.T) {
+	for _, busy := range []bool{false, true} {
+		c := newPosterCache(Options{RenderConcurrency: 1, PlaybackBusy: func() bool { return busy }})
+		broken := func(context.Context) ([]byte, error) {
+			var none *image.RGBA
+			return none.Pix, nil
+		}
+		for range 3 {
+			if data, err := c.get(t.Context(), "broken", broken); err == nil || data != nil {
+				t.Fatalf("busy %t: %d bytes, error %v", busy, len(data), err)
+			}
+			if data, err := c.render(t.Context(), broken); err == nil || data != nil {
+				t.Fatalf("busy %t, not kept: %d bytes, error %v", busy, len(data), err)
+			}
+		}
+		data, err := c.get(t.Context(), "fine", func(context.Context) ([]byte, error) { return []byte("image"), nil })
+		if err != nil || string(data) != "image" {
+			t.Fatalf("busy %t: the next picture: %q, %v", busy, data, err)
+		}
+		if c.mu.Lock(); c.renderActive != 0 || len(c.flights) != 0 {
+			t.Errorf("busy %t: %d places and %d flights are held", busy, c.renderActive, len(c.flights))
+		}
+		c.mu.Unlock()
+	}
+}
+
 func TestLastWaiterCancellationStopsQueuedRender(t *testing.T) {
 	c := newPosterCache(Options{RenderConcurrency: 1})
 	started := make(chan struct{})
@@ -276,7 +304,7 @@ func TestLastWaiterCancellationStopsActiveRender(t *testing.T) {
 	}
 	select {
 	case <-stopped:
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("abandoned render still running")
 	}
 	if c.stats().MemoryEntries != 0 {

@@ -29,7 +29,7 @@ func relayCopyMuxArgs(s runSpec) []string {
 		"-avoid_negative_ts", "disabled", "-max_muxing_queue_size", "4096",
 		"-f", "segment", "-segment_format", "mp4", "-segment_format_options", options,
 		"-individual_header_trailer", "0", "-reference_stream", "v:0",
-		"-segment_time", secs(s.SegDur), "-segment_start_number", strconv.Itoa(s.StartSeg),
+		"-segment_time", secs(liveCopyCut(s.Info, s.SegDur)), "-segment_start_number", strconv.Itoa(s.StartSeg),
 		"-segment_list_type", "m3u8", "-segment_list", filepath.Join(s.Dir, s.Playlist),
 		filepath.Join(s.Dir, "%05d.m4s"),
 	}

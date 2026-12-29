@@ -12,8 +12,6 @@ import (
 	"math"
 	"strings"
 
-	"github.com/braedonsaunders/ether/internal/overlays/landscapelook"
-
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/font"
 	"golang.org/x/image/math/fixed"
@@ -31,6 +29,7 @@ type PosterElements struct {
 	statusFallback     string
 	StatusColor        string   `json:"statusColor,omitempty"`
 	StatusLabels       []string `json:"statusLabels,omitempty"`
+	StatusFact         string   `json:"statusFact,omitempty"` // what the label tells, for a badge that picks a fact
 	QualityTokens      []string `json:"qualityTokens,omitempty"`
 	RatingLabels       []string `json:"ratingLabels,omitempty"`
 	ratingIcons        []ratingIcon
@@ -44,6 +43,7 @@ type PosterElements struct {
 	ContentRating      string   `json:"contentRating,omitempty"`
 	Year               int      `json:"year,omitempty"`
 	Genre              string   `json:"genre,omitempty"`
+	TitleGenre         string   `json:"titleGenre,omitempty"`
 }
 
 // score100 is the averaged score out of 100, 0 when there is none.
@@ -56,8 +56,10 @@ func (e PosterElements) hasVisualContent(cfg Settings, hasLogo bool) bool {
 		return cfg.Canvas == nil || !cfg.Canvas.isHidden(id)
 	}
 	if cfg.usesLandscapeLook() {
-		shade := cfg.Canvas.LandscapeLook.Shade
-		if (shade == "black" || shade == "colored") && visible("landscape-shade") {
+		if cfg.hasWideShade() && visible("landscape-shade") {
+			return true
+		}
+		if cfg.Canvas.WideInfo != nil && visible("ratings") {
 			return true
 		}
 		if visible("ratings") && cfg.Details && cfg.RatingLayout != RatingLayoutOff && e.Genre != "" {
@@ -276,6 +278,9 @@ type topZonePlan struct {
 func sampleRibbonText(cfg Settings) string {
 	if custom := sanitizeLabel(cfg.RibbonText); custom != "" {
 		return custom
+	}
+	if len(cfg.badgeFacts()) > 0 {
+		return "#3 Today"
 	}
 	switch cfg.RibbonTrigger {
 	case RibbonTriggerLeaving:
@@ -1041,9 +1046,14 @@ func (s *Service) paintStudioInterior(ctx context.Context, dst *image.RGBA, elem
 	if exact == nil {
 		exact = &DesignLayers{}
 	}
-	if exact.usesArtColor() {
-		art = readArtColors(dst, exact.Tint)
-		if exact.BottomShade != nil && exact.BottomShade.Height > 0 {
+	landscape := cfg.usesLandscapeLook()
+	if exact.usesArtColor() || landscape {
+		tint := exact.Tint
+		if landscape {
+			tint = (&wideLook{set: *cfg.Canvas.LandscapeLook}).tint()
+		}
+		art = readArtColors(dst, tint)
+		if !landscape && exact.BottomShade != nil && exact.BottomShade.Height > 0 {
 			art.foot = 1 - exact.BottomShade.Height
 		}
 	}
@@ -1063,41 +1073,46 @@ func (s *Service) paintStudioInterior(ctx context.Context, dst *image.RGBA, elem
 		layers[len(layers)-1].paintOver = fn
 	}
 
-	landscape := cfg.usesLandscapeLook()
-	var landscapePlan landscapelook.Layout
-	var landscapePalette landscapelook.Palette
+	var wide *wideLook
 	var titleLogo image.Image
-	if elements.titleFallback != "" {
+	if elements.titleFallback != "" && !landscape {
 		var err error
 		style := defaultTitleTextStyle()
 		if exact.TitleText != nil {
 			style = *exact.TitleText
 		}
-		titleLogo, err = renderTitleText(elements.titleFallback, style, dst.Bounds())
+		titleLogo, err = renderTitleText(elements.titleFallback, style.forGenre(elements.TitleGenre), dst.Bounds())
 		if err != nil {
 			return err
 		}
 	}
 	if landscape {
-		logo := titleLogo
-		if cfg.ArtworkMode == ArtworkModeTextless && len(logoBytes) > 0 {
-			logo = decodeLandscapeLogo(logoBytes)
-			if logo != nil && exact.Logo != nil {
-				logo = tintStudioLogo(logo, nil, *exact.Logo, posterAccent)
+		content := wideContent{title: elements.titleFallback}
+		if ribbonVisible && topPlan.ribbonLogo == nil {
+			content.label = topPlan.ribbonText
+		}
+		if cfg.ArtworkMode == ArtworkModeTextless && len(logoBytes) > 0 && (isPreview || !cfg.Canvas.isHidden("logo")) {
+			content.logo = decodeLandscapeLogo(logoBytes)
+			if content.logo != nil && exact.Logo != nil {
+				content.logo = tintStudioLogo(content.logo, nil, *exact.Logo, posterAccent)
 			}
 		}
-		content := landscapelook.Content{Label: topPlan.ribbonText, Logo: logo}
 		if cfg.Details {
-			content.Genre, content.Year = elements.Genre, elements.Year
+			content.genre, content.year = elements.Genre, elements.Year
 		}
 		if cfg.Ratings {
-			content.Score = float64(elements.score100())
+			content.score = elements.score100()
 		}
-		landscapePlan = landscapelook.Plan(dst.Bounds(), content, *cfg.Canvas.LandscapeLook)
-		landscapePalette = landscapePlan.Sample(dst)
-		if shade := cfg.Canvas.LandscapeLook.Shade; shade == "black" || shade == "colored" {
-			addBuiltin("landscape-shade", "landscape-shade", false, func(target *image.RGBA) error {
-				landscapePlan.PaintShade(target, landscapePalette)
+		look := *cfg.Canvas.LandscapeLook
+		if look.Font == "" {
+			look.Font = exact.Font
+		}
+		if wide, err = s.planWideLook(dst, look, content, cfg.Canvas.WideInfo); err != nil {
+			return err
+		}
+		if cfg.hasWideShade() {
+			addOver("landscape-shade", false, func(target, under *image.RGBA) error {
+				wide.paintShade(target, under, art)
 				return nil
 			})
 		}
@@ -1123,10 +1138,10 @@ func (s *Service) paintStudioInterior(ctx context.Context, dst *image.RGBA, elem
 	}
 
 	// 2. Clearlogo overlay (when textless mode is enabled and logo bytes exist)
-	if cfg.ArtworkMode == ArtworkModeTextless && (len(logoBytes) > 0 || titleLogo != nil) {
+	if cfg.ArtworkMode == ArtworkModeTextless && (len(logoBytes) > 0 || elements.titleFallback != "") {
 		addBuiltin("logo", "logo", false, func(target *image.RGBA) error {
 			if landscape {
-				landscapePlan.PaintLogo(target)
+				wide.paintLogo(target)
 				return nil
 			}
 			if titleLogo != nil {
@@ -1166,12 +1181,13 @@ func (s *Service) paintStudioInterior(ctx context.Context, dst *image.RGBA, elem
 		addOver("ribbon", topPlan.ribbonSample, func(target, under *image.RGBA) error {
 			switch {
 			case landscape && topPlan.ribbonLogo == nil:
-				return landscapePlan.PaintBadge(target, landscapePalette)
+				wide.paintBadge(target, art)
+				return nil
 			case topPlan.ribbonText == "":
 			case exact.Notch != nil && topPlan.ribbonShape == RibbonShapeNotch:
 				return s.paintNotch(target, under, exact, art, topPlan.ribbonText)
 			case exact.Sash != nil:
-				return s.paintSash(target, exact, art, topPlan.ribbonText)
+				return s.paintSash(target, exact, art, topPlan.ribbonText, elements.StatusFact)
 			}
 			return s.paintPlannedRibbon(target, topPlan, cfg, tint, posterAccent, customAccent, scale)
 		})
@@ -1220,7 +1236,7 @@ func (s *Service) paintStudioInterior(ctx context.Context, dst *image.RGBA, elem
 		}
 		addOver("ratings", false, func(target, under *image.RGBA) error {
 			if landscape {
-				return landscapePlan.PaintDetails(target)
+				return s.paintWideDetails(target, under, wide, art, elements)
 			}
 			if exact.Info != nil && exact.Info.Kind == "bar" {
 				return s.paintBarLine(target, under, exact, art, elements.Genre, elements.Year, elements.score100())

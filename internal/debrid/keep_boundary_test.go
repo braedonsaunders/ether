@@ -79,6 +79,8 @@ type keepAddingPlugin struct {
 	adds atomic.Int32
 }
 
+func (p *keepAddingPlugin) Kind() string { return "plugin:fixture" }
+
 func (p *keepAddingPlugin) CheckCached(context.Context, []string) (map[string]bool, error) {
 	return nil, ErrUnsupported
 }
@@ -479,8 +481,9 @@ func TestKeepCancelledDuringAuthorize(t *testing.T) {
 }
 
 // A refused selection is the boundary's, not the provider's: the item the
-// add created is named and the outcome is not a provider failure. So is a
-// selection refused on an item found by reconciliation.
+// add created is named and the outcome is not a provider failure. An add
+// that got no answer names no item: what has its hash on the account is not
+// looked up for it (TestKeepUnnamedAdd).
 func TestKeepLocalStopIsNotFailure(t *testing.T) {
 	t.Run("selection refused", func(t *testing.T) {
 		a := newRDSelect(t, false, false, "/Show.S01E01.mkv", "/Show.S01E02.mkv")
@@ -491,7 +494,7 @@ func TestKeepLocalStopIsNotFailure(t *testing.T) {
 			t.Fatalf("refused selection: receipt %+v, %v", r, err)
 		}
 	})
-	t.Run("reconciled item", func(t *testing.T) {
+	t.Run("no answer", func(t *testing.T) {
 		a := newRDSelect(t, false, false, "/Show.S01E01.mkv", "/Show.S01E02.mkv")
 		intercept(t, a.f, func(w http.ResponseWriter, r *http.Request) bool {
 			if r.URL.Path == "/torrents/addMagnet" {
@@ -510,8 +513,8 @@ func TestKeepLocalStopIsNotFailure(t *testing.T) {
 		})
 		s := keepAll(a.f.service(nil, nil))
 		r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepEpisode(), Download: true}))
-		if r.Outcome != KeepInterrupted || r.ItemID != "77" || !r.Sent || len(a.selects()) != 0 {
-			t.Fatalf("reconciled item: receipt %+v, selects %v, %v", r, a.selects(), err)
+		if r.Outcome != KeepUncertain || r.ItemID != "" || !r.Sent || len(a.selects()) != 0 {
+			t.Fatalf("no answer: receipt %+v, selects %v, %v", r, a.selects(), err)
 		}
 	})
 }
@@ -1001,8 +1004,8 @@ func TestKeepOneAddPerTicket(t *testing.T) {
 			}
 		}
 	})
-	// A plugin may add even when handed an item id, and the re-add after a
-	// gone item adds again: the second add is refused at the guard.
+	// A plugin may add even when handed an item id. Its gone is no proof, so
+	// nothing is added again.
 	t.Run("plugin readd", func(t *testing.T) {
 		f := newLifecycle(t, "plugin", "ready")
 		s := f.service(nil, nil)
@@ -1012,7 +1015,7 @@ func TestKeepOneAddPerTicket(t *testing.T) {
 		var auth keepAuth
 		r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, auth.req(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
 		adds, _ := auth.counts()
-		if p.adds.Load() != 1 || adds != 1 || !r.Sent || !errors.Is(err, ErrKeepDenied) || !errors.Is(err, errKeepSecondAdd) {
+		if p.adds.Load() != 1 || adds != 1 || !r.Sent || r.Outcome != KeepUncertain || !errors.Is(err, errKeepLookupAnswer) {
 			t.Fatalf("plugin re-add: %d adds, Authorize %d, receipt %+v, %v", p.adds.Load(), adds, r, err)
 		}
 	})

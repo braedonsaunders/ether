@@ -2,6 +2,7 @@ package watchlist
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -42,6 +43,9 @@ func (s *Service) queueAdded(viewer int64, key core.RatingKey) {
 // RunAddedChecks waits for a membership change on this node. It uses the
 // same resolver slot and pacing as the scheduled pass, independent of Prewarm.
 func (s *Service) RunAddedChecks(ctx context.Context) {
+	var stored sync.WaitGroup
+	defer stored.Wait()
+	stored.Go(func() { s.runAfterStored(ctx) })
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():

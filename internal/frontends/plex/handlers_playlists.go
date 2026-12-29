@@ -100,8 +100,7 @@ func (s *Server) expandKeyForQueue(ctx context.Context, pr *Request, k frontend.
 			tracks, err := s.pluginPlaylistTracks(ctx, pr, k)
 			return titleKeys(tracks), err
 		}
-		base, _ := s.kindSectionBaseForTitle(ctx, t)
-		excludeVideo := base == plexBaseArtist || (t.MediaClass != "" && t.MediaClass != frontend.MediaClassVideo)
+		excludeVideo := s.leavesOutVideos(ctx, t)
 		var titles []frontend.Title
 		switch t.Type {
 		case frontend.TypeShow, frontend.TypeSeason:
@@ -436,38 +435,6 @@ func (s *Server) expandURIWith(ctx context.Context, pr *Request, uri string, for
 		if err != nil {
 			return nil, err
 		}
-		if generation := q.Get(shelfGenerationParam); forQueue && generation != "" {
-			g, total, ok := s.shelfPageSource(ctx, generation)
-			if !ok || g.expires < s.now().Unix() || g.path != path {
-				return nil, frontend.ErrNotFound
-			}
-			scope, authorized := s.shelfAuthorizationScope(ctx, pr)
-			if !authorized || g.scope != scope {
-				return nil, frontend.ErrNotFound
-			}
-			keys, err := s.shelfPageKeys(ctx, generation, g, 0, min(total, maxExpand))
-			if err != nil {
-				return nil, err
-			}
-			titles, _ := s.visibleOrWatchlistTitles(ctx, pr, s.getTitles(withStoredPolicy(ctx), keys))
-			allowed := make(map[frontend.RatingKey]bool, len(titles))
-			for _, title := range titles {
-				allowed[title.Key] = true
-			}
-			var out []frontend.RatingKey
-			for _, key := range keys {
-				if !allowed[key] {
-					continue
-				}
-				if sub, err := expand(frontend.WithNoContainerExpand(ctx), key); err == nil {
-					out = append(out, sub...)
-				}
-				if len(out) >= maxExpand {
-					break
-				}
-			}
-			return capKeys(out), ctx.Err()
-		}
 		id := q.Get("identifier")
 		if path != "/hubs/items" {
 			id, err = url.PathUnescape(strings.TrimPrefix(path, "/hubs/items/"))
@@ -475,11 +442,48 @@ func (s *Server) expandURIWith(ctx context.Context, pr *Request, uri string, for
 				return nil, err
 			}
 		}
+		generation := q.Get(shelfGenerationParam)
+		revision := cmp.Or(generation, q.Get(publishedHubRevisionParam))
+		if forQueue && generation != "" {
+			scope, authorized := s.shelfAuthorizationScope(ctx, pr)
+			if !authorized || id == "" {
+				return nil, frontend.ErrNotFound
+			}
+			g, total, ok := s.shelfPageSource(ctx, generation)
+			if ok && (g.path != path || g.hub.id != "" && g.hub.id != id) {
+				return nil, frontend.ErrNotFound
+			}
+			if ok && g.expires >= s.now().Unix() && g.scope == scope {
+				keys, err := s.shelfPageKeys(ctx, generation, g, 0, min(total, maxExpand))
+				if err != nil {
+					return nil, err
+				}
+				titles, _ := s.visibleOrWatchlistTitles(ctx, pr, s.getTitles(withStoredPolicy(ctx), keys))
+				allowed := make(map[frontend.RatingKey]bool, len(titles))
+				for _, title := range titles {
+					allowed[title.Key] = true
+				}
+				var out []frontend.RatingKey
+				for _, key := range keys {
+					if !allowed[key] {
+						continue
+					}
+					if sub, err := expand(frontend.WithNoContainerExpand(ctx), key); err == nil {
+						out = append(out, sub...)
+					}
+					if len(out) >= maxExpand {
+						break
+					}
+				}
+				return capKeys(out), ctx.Err()
+			}
+			revision = ""
+		}
 		ctx = s.withHomePins(ctx, pr, q)
 		sections := parseSectionList(q.Get("contentDirectoryID"))
 		var h hubSpec
 		var ok bool
-		if revision := cmp.Or(q.Get(shelfGenerationParam), q.Get(publishedHubRevisionParam)); revision != "" {
+		if revision != "" {
 			h, ok, err = s.resolvePublishedHub(ctx, pr, id, revision, q.Get("metadataID"), sections, false)
 		} else if h, ok, err = s.readPublishedHub(ctx, pr, id, "", q.Get("metadataID"), sections, false); err == nil && !ok {
 			h, ok, err = s.findHub(ctx, pr, id, sections, q.Get("metadataID"), maxExpand)

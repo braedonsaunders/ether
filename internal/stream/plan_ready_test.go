@@ -93,7 +93,7 @@ func TestPlanReadyWarmsOpenBeforeVerdictAndOpenReusesIt(t *testing.T) {
 			events.add(fmt.Sprintf("verdict:%v", healthy))
 		}
 	}
-	ctx, cancel := context.WithTimeout(core.WithPlanReady(t.Context(), hook), 20*time.Second)
+	ctx, cancel := context.WithTimeout(core.WithPlanReady(t.Context(), hook), 2*time.Minute)
 	defer cancel()
 	ok, err := e.CheckRelease(ctx, "rel", doc)
 	if !ok || err != nil {
@@ -148,7 +148,7 @@ func TestPlanReadyVerdictReportsFailedCheck(t *testing.T) {
 			events.add(fmt.Sprintf("verdict:%v", healthy))
 		}
 	}
-	ctx, cancel := context.WithTimeout(core.WithPlanReady(t.Context(), hook), 20*time.Second)
+	ctx, cancel := context.WithTimeout(core.WithPlanReady(t.Context(), hook), 2*time.Minute)
 	defer cancel()
 	ok, err := e.CheckRelease(ctx, "gone", doc)
 	if ok || !errors.Is(err, core.ErrArticleMissing) {

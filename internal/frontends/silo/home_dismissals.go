@@ -19,7 +19,7 @@ import (
 func (i *instance) homeDismissal(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	surface := r.PathValue("surface")

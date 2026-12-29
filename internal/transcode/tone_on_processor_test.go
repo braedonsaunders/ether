@@ -2,7 +2,6 @@ package transcode
 
 import (
 	"testing"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -37,9 +36,8 @@ func TestToneMapsOnProcessor(t *testing.T) {
 	}
 	cannotTone := func(st *hardwareState) { st.feat.vaapiToneMap = func(vaapiToneKey) vaapiToneMethod { return "" } }
 	for name, tc := range map[string]struct {
-		card  *hardwareState
-		rests bool // it has failed a moment ago
-		want  bool
+		card *hardwareState
+		want bool
 	}{
 		"no card":                             {card: emptyHardwareState, want: true},
 		"Intel or AMD":                        {card: toneCard(AccelVAAPI, nil)},
@@ -52,15 +50,11 @@ func TestToneMapsOnProcessor(t *testing.T) {
 		"no 10-bit decoder": {card: toneCard(AccelVAAPI, func(st *hardwareState) {
 			st.feat.decode = fakeDecodeCapabilities{allow: func(_ core.HWAccel, v *core.StreamInfo) bool { return v.BitDepth <= 8 }}
 		}), want: true},
-		"failed, so it rests":  {card: toneCard(AccelVAAPI, nil), rests: true, want: true},
 		"the second card does": {card: toneCard(AccelVAAPI, func(st *hardwareState) { cannotTone(st); st.alternatives = []*hardwareState{toneCard(AccelNVENC, nil)} })},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m, _, _ := ledgerManager(2)
 			m.state.Store(tc.card)
-			if tc.rests {
-				m.hwFailed = map[hardwareRoute]time.Time{routeFor(tc.card.hw): m.now().Add(time.Minute)}
-			}
 			if got := m.ToneMapsOnProcessor(info, d); got != tc.want {
 				t.Fatalf("on the processor: %v, want %v", got, tc.want)
 			}

@@ -242,6 +242,22 @@ func (p *playIdentities) pinned(k playIdentityKey, live bool, now time.Time) pin
 	return pinnedVariants{variants: cloneVariants(e.variants), resolved: e.resolved, configured: e.configured, frozen: e.frozen, selected: e.selected, admittedRelease: e.admittedRelease, lastMedia: e.lastMedia, lastRelease: e.lastRelease, autoAligned: e.autoAligned}
 }
 
+// issued returns the list this client was given. Unlike pinned it is no render: the
+// copy that plays stays known, so the next read of its Part finds it again.
+func (p *playIdentities) issued(k playIdentityKey, now time.Time) []frontend.ReleaseVariant {
+	if p == nil || !k.valid() {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.m[k]
+	if e == nil || !e.frozen && now.Sub(e.at) > playIdentityTTL {
+		return nil
+	}
+	e.at = now
+	return cloneVariants(e.variants)
+}
+
 func (p *playIdentities) admittedPlayID(k playIdentityKey) string {
 	if p == nil || !k.valid() {
 		return ""

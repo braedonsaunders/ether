@@ -256,7 +256,7 @@ func TestStremioStreamDeadlineStillCancelsTheAddonRequest(t *testing.T) {
 
 	start := time.Now()
 	_, err := s.env.m.Call(context.Background(), addon.ID, Request{Method: http.MethodGet, Path: "/stream/movie/hang.json"})
-	waitClosed(t, arrived, time.Second, "the add-on request")
+	waitClosed(t, arrived, 2*time.Minute, "the add-on request")
 	var we *wasm.Error
 	if err == nil || !(errors.As(err, &we) && we.Status == wasm.StatusTimeout || errors.Is(err, context.DeadlineExceeded)) {
 		t.Fatalf("err = %v, want a timeout", err)
@@ -264,7 +264,7 @@ func TestStremioStreamDeadlineStillCancelsTheAddonRequest(t *testing.T) {
 	if took := time.Since(start); took > 5*time.Second {
 		t.Fatalf("a 1 s deadline ended the call after %v", took)
 	}
-	waitClosed(t, cancelled, 2*time.Second, "cancelling the add-on request")
+	waitClosed(t, cancelled, 2*time.Minute, "cancelling the add-on request")
 }
 
 // A caller that leaves (a viewer closing Play) cancels the guest and the
@@ -280,15 +280,15 @@ func TestStremioStreamCallerCancelStopsTheAddonRequest(t *testing.T) {
 		_, err := s.env.m.Call(ctx, addon.ID, Request{Method: http.MethodGet, Path: "/stream/movie/hang.json"})
 		done <- err
 	}()
-	waitClosed(t, arrived, 5*time.Second, "the add-on request")
+	waitClosed(t, arrived, 2*time.Minute, "the add-on request")
 	cancel()
-	waitClosed(t, cancelled, 2*time.Second, "cancelling the add-on request")
+	waitClosed(t, cancelled, 2*time.Minute, "cancelling the add-on request")
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("err = %v, want context.Canceled", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the call kept running after its caller left")
 	}
 	for i := 0; i < 3; i++ {

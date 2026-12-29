@@ -88,7 +88,10 @@ func (run *scanRun) dropped(ctx context.Context, entry Entry) (stays bool, err e
 			return false, err
 		}
 	}
-	if _, err := os.Lstat(filepath.Join(run.root.Path, filepath.FromSlash(disk))); errors.Is(err, fs.ErrNotExist) {
+	_, err = mountCall(ctx, run, func() (os.FileInfo, error) {
+		return os.Lstat(filepath.Join(run.root.Path, filepath.FromSlash(disk)))
+	})
+	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
 	return true, nil
@@ -96,15 +99,26 @@ func (run *scanRun) dropped(ctx context.Context, entry Entry) (stays bool, err e
 
 // noteDropped keeps such a file as one that nobody manages. If it can't be read
 // now, everything stays as it is.
-func (run *scanRun) noteDropped(entry Entry, byPath map[string]Entry, seen map[string]bool, dirty *bool, changed *[]Entry) error {
-	abs, err := run.links.Resolve(filepath.Join(run.root.Path, filepath.FromSlash(entryDiskPath(entry))))
+func (run *scanRun) noteDropped(ctx context.Context, entry Entry, byPath map[string]Entry, seen map[string]bool, dirty *bool, changed *[]Entry) error {
+	abs, err := run.resolve(ctx, filepath.Join(run.root.Path, filepath.FromSlash(entryDiskPath(entry))))
 	if err == nil {
 		var own Entry
-		if own, err = run.entryFor(entry.RelPath, entryDiskPath(entry), abs, entry.Kind); err == nil {
+		if own, err = run.entryFor(ctx, entry.RelPath, entryDiskPath(entry), abs, entry.Kind); err == nil {
 			run.sum.Dropped = append(run.sum.Dropped, own)
-			return run.noteSeen(own, byPath, seen, dirty, changed)
+			return run.noteSeen(ctx, own, byPath, seen, dirty, changed)
 		}
 	}
+	run.sum.Incomplete = true
+	return ctx.Err()
+}
+
+// unanswered leaves the files of the current window as they are stored when the
+// mount did not answer. Other errors end the scan.
+func (run *scanRun) unanswered(err error) error {
+	if !errors.Is(err, errCallTimedOut) {
+		return err
+	}
+	run.sum.TimedOut++
 	run.sum.Incomplete = true
 	return nil
 }
@@ -241,7 +255,14 @@ func (run *scanRun) reconcileIndexedEntries(ctx context.Context, dir string, pri
 		if disk == "" {
 			disk = rel
 		}
-		if !filepath.IsLocal(filepath.FromSlash(disk)) || run.ignoresFor(dir, slashClean(path.Dir(disk))).ignored(rel, false) {
+		if !filepath.IsLocal(filepath.FromSlash(disk)) {
+			continue
+		}
+		ign, err := run.ignoresFor(ctx, dir, slashClean(path.Dir(disk)))
+		if err != nil {
+			return run.unanswered(err)
+		}
+		if ign.ignored(rel, false) {
 			continue
 		}
 		if old, ok := byPath[rel]; ok && old.IndexRevision == file.IndexRevision && old.DiskRelPath == disk &&
@@ -251,16 +272,21 @@ func (run *scanRun) reconcileIndexedEntries(ctx context.Context, dir string, pri
 			continue
 		}
 		entry := Entry{RootID: run.root.ID, RelPath: rel, DiskRelPath: disk, Kind: kind, Size: file.IndexedSize, Unreadable: true}
-		if abs, err := run.links.Resolve(filepath.Join(run.root.Path, filepath.FromSlash(disk))); err == nil {
-			if observed, err := run.entryFor(rel, disk, abs, kind); err == nil {
+		abs, err := run.resolve(ctx, filepath.Join(run.root.Path, filepath.FromSlash(disk)))
+		if err == nil {
+			var observed Entry
+			if observed, err = run.entryFor(ctx, rel, disk, abs, kind); err == nil {
 				entry = observed
 			}
+		}
+		if callGaveUp(err) {
+			return run.unanswered(err)
 		}
 		if old, ok := byPath[rel]; entry.Unreadable && ok && old.IndexKey == file.IndexKey &&
 			(entry.Size == old.Size || entry.Size == 0) {
 			entry.Size, entry.Key, entry.ModTime = old.Size, old.Key, old.ModTime
 		}
-		if err := run.noteSeen(entry, byPath, seen, &dirty, &changed); err != nil || run.offline {
+		if err := run.noteSeen(ctx, entry, byPath, seen, &dirty, &changed); err != nil || run.offline {
 			return err
 		}
 		run.sum.FilesSeen++
@@ -280,13 +306,13 @@ func (run *scanRun) reconcileIndexedEntries(ctx context.Context, dir string, pri
 		if run.offline {
 			return nil
 		}
-		if err := run.noteDropped(entry, byPath, seen, &dirty, &changed); err != nil || run.offline {
+		if err := run.noteDropped(ctx, entry, byPath, seen, &dirty, &changed); err != nil || run.offline {
 			return err
 		}
 	}
 	if len(missing) > 0 {
-		if offline, err := run.checkOffline(); offline || err != nil {
-			return err
+		if offline, err := run.checkOffline(ctx); offline || err != nil {
+			return run.unanswered(err)
 		}
 	}
 	return run.reconcileDirectory(ctx, changed, missing, byPath)

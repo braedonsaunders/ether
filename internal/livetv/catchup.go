@@ -316,6 +316,9 @@ func (s *Service) openCatchUpInput(ctx context.Context, ss *session, info CatchU
 		priorities[input.ID] = input.Priority
 	}
 	candidates := s.orderedSourceCandidates(c)
+	if own, ok := c.archiveOnly(); ok {
+		candidates = append(candidates, own)
+	}
 	candidates = slices.DeleteFunc(candidates, func(input StreamSource) bool {
 		days := c.archiveForInput(input).days()
 		return days <= 0 || start.Before(now.Add(-time.Duration(min(days, 30))*24*time.Hour))
@@ -778,7 +781,12 @@ func (s *Service) TouchLiveSession(ctx context.Context, u *core.User, id string)
 		if s.acceptVelaLivePlayback(ctx, ss) {
 			observed = ss.velaLive
 		}
-		ss.lastControl = s.clockNow()
+		if report, ok := core.ObservedVelaLivePlayback(ctx); ok && report.State == "paused" && ss.mediaStarted && archive == nil {
+			// It keeps the channel as asking for the playlist does (pausedPlace).
+			ss.paused.asked.Store(s.clockNow().UnixNano())
+		} else {
+			ss.lastControl = s.clockNow()
+		}
 		if report := core.LiveAudioShaping(ctx); report != nil && (ss.audioShaping == nil || report.Sequence > ss.audioShaping.Sequence) {
 			ss.audioShaping = report
 			ss.observedAudioEffects |= report.State.Effects()

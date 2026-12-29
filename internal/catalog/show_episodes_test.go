@@ -101,11 +101,20 @@ func TestSharedShowEpisodesFollowEveryChange(t *testing.T) {
 	}
 	for step := range 900 {
 		what := fmt.Sprintf("step %d, %s", step, write())
-		shared, err := c.loadAiredCounts(ctx, now, shows)
+		shared, err := c.loadAiredCounts(ctx, now, shows, step%2 == 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		anew, err := c.queryAiredCounts(ctx, c.db, now, shows)
+		anew, err := c.queryAiredCounts(ctx, c.db, now, shows, true)
+		if step%2 != 0 {
+			// Not asked for: only a season's card shows it.
+			for _, counts := range []airedResult{shared, anew} {
+				for id, season := range counts.seasons {
+					season.mirrorComplete = false
+					counts.seasons[id] = season
+				}
+			}
+		}
 		if err != nil || !reflect.DeepEqual(shared, anew) {
 			t.Fatalf("%s: counts\n%v\nwant\n%v, %v", what, shared, anew, err)
 		}
@@ -161,7 +170,7 @@ func TestShowEpisodesAreReadOnce(t *testing.T) {
 	}
 	read := func() (queries int64, episodes int) {
 		ctx, stats := store.WithQueryStats(context.Background())
-		facts, err := c.showEpisodeFacts(ctx, now, shows)
+		facts, err := c.showEpisodeFacts(ctx, now, shows, false)
 		if err != nil || len(facts) != 2 {
 			t.Fatalf("%v, %v", facts, err)
 		}
@@ -187,7 +196,7 @@ func TestShowEpisodesAreReadOnce(t *testing.T) {
 		t.Errorf("after a change: %d queries, %d episodes", again, episodes)
 	}
 	exec(`DELETE FROM catalog_show_version`)
-	if facts, err := c.showEpisodeFacts(t.Context(), now, shows); facts != nil || err != nil {
+	if facts, err := c.showEpisodeFacts(t.Context(), now, shows, false); facts != nil || err != nil {
 		t.Errorf("without versions: %v, %v", facts, err)
 	}
 }

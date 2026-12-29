@@ -181,6 +181,70 @@ func probeSavedCopies(t *testing.T, ctx context.Context, mode string, rels []cor
 	}
 }
 
+// A read that hands out the rows from before a release joined says so, even when
+// its refresh has stored the new menu by the time the caller looks at them.
+func TestStaleMenuRowsAreNotTakenForTheNewOnes(t *testing.T) {
+	old := rel("hd-a", "The.Signal.1999.1080p.BluRay.x264.DTS-HD.MA.5.1-GRP", 12000)
+	joined := rel("uhd", "The.Signal.1999.2160p.UHD.BluRay.x265.DTS-HD.MA.5.1-GRP", 40000)
+	indexer := &propertyIndexer{fakeIndexer: fakeIndexer{releases: []core.Release{old}}}
+	var mu sync.Mutex
+	clock := time.Now()
+	svc := New(indexer, fakeHealth{}, store.OpenTest(t), testCfg(), Options{Now: func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return clock
+	}})
+	t.Cleanup(func() { _ = svc.Close() })
+	caps := appleTVCaps()
+	caps.Protocol, caps.ClientID = "plex", "plex-web-client"
+	req := core.ResolveRequest{Title: matrixTitle(), Client: caps, User: &core.User{ID: 7, Username: "viewer"}}
+	ctx := core.WithLocalResponse(context.Background())
+	search := func() {
+		t.Helper()
+		forgetSearchCache(svc)
+		if done := svc.RefillSearchCache(matrixTitle()); done != nil {
+			<-done
+		}
+	}
+	search()
+	if _, err := svc.VersionSlots(ctx, req, core.MaxVariants, true); err != nil {
+		t.Fatal(err)
+	}
+	svc.bgWG.Wait()
+
+	req = svc.withClientDeliveryBudget(req)
+	key, err := svc.detailVariantKey(req, core.MaxVariants, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := svc.detailSearchExpiry(ctx, req)
+	mu.Lock()
+	clock = clock.Add(24 * time.Hour)
+	mu.Unlock()
+	rows, fresh, current, err := svc.detailVariantRead(ctx, req, core.MaxVariants, key, before)
+	if err != nil || len(rows) == 0 || fresh || !current {
+		t.Fatalf("an aged menu of the same releases: %d rows, fresh %t, current %t, %v; want its rows, aged and current", len(rows), fresh, current, err)
+	}
+	svc.bgWG.Wait()
+
+	indexer.mu.Lock()
+	indexer.releases = []core.Release{old, joined}
+	indexer.mu.Unlock()
+	search()
+	stamp := svc.detailSearchExpiry(ctx, req)
+	if stamp.Equal(before) {
+		t.Fatal("the joined release did not change the menu's inputs")
+	}
+	rows, fresh, current, err = svc.detailVariantRead(ctx, req, core.MaxVariants, key, stamp)
+	svc.bgWG.Wait()
+	if err != nil || len(rows) == 0 || fresh || current {
+		t.Fatalf("the rows from before the release joined: %v, fresh %t, current %t, %v; want those rows, neither fresh nor current", plexRows(rows), fresh, current, err)
+	}
+	if rows, _, current, err = svc.detailVariantRead(ctx, req, core.MaxVariants, key, stamp); err != nil || !current || !slices.ContainsFunc(rows, func(v core.ReleaseVariant) bool { return v.Release.ID == joined.ID }) {
+		t.Fatalf("the refreshed menu: %v, current %t, %v; want the joined release in it", plexRows(rows), current, err)
+	}
+}
+
 // A property test of the invariant Plex needs: the file behind a position a
 // client was shown never changes because of something the viewer did not do.
 // Random sequences of plays, picks, verifications, rechecks, saved-window
@@ -387,7 +451,7 @@ func runPositionProperty(t *testing.T, mode string, seed uint64) {
 			if done := svc.RefillSearchCache(matrixTitle()); done != nil {
 				<-done
 			}
-			if e, ok := svc.searchEntryFor(svc.cachedSearchRequest(matrixTitle())); !ok || !e.completeForVersionSlots() {
+			if e, ok := svc.searchEntryFor(svc.cachedSearchRequest(matrixTitle())); !ok || !e.completeForVersionSlots(nil) {
 				t.Fatalf("the search did not complete\n%s", strings.Join(log, "\n"))
 			}
 			warm = true
@@ -564,7 +628,9 @@ func runPositionProperty(t *testing.T, mode string, seed uint64) {
 			warm = false
 			event = "removed from the search " + f.ID
 		case 7: // A restart: a new process with an empty search cache.
-			_ = svc.Close()
+			if err := svc.Close(); err != nil {
+				t.Fatalf("the restart lost what wasn't stored yet: %v\n%s", err, strings.Join(log, "\n"))
+			}
 			svc = newService()
 			t.Cleanup(func() { _ = svc.Close() })
 			warm = false

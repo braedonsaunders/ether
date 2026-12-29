@@ -53,9 +53,10 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	}
 
 	a, err := New(ctx, Options{
-		DataDir: dir,
-		Version: "2.0.0-test",
-		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DataDir:        dir,
+		Version:        "2.0.0-test",
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		searchInMemory: true,
 	})
 	if err != nil {
 		t.Fatal(err)

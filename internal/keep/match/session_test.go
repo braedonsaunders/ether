@@ -2,6 +2,7 @@ package match
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -103,7 +104,7 @@ search:
 			res := resolver.New(sessionSources{source, lower}, nil, db, config.Defaults(t.TempDir()), resolver.Options{})
 			defer res.Close()
 			s := Sources{RemovalStarted: noRemoval, Store: st, Vault: v, Search: res.SearchForKeep, Inventories: func(context.Context) []debrid.KeepInventory {
-				return []debrid.KeepInventory{{ProviderID: "one", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "lower"}}, signedInHash: {{ID: "best"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+				return []debrid.KeepInventory{{ProviderID: "one", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "lower", State: debrid.ObservedFinished}}, signedInHash: {{ID: "best", State: debrid.ObservedFinished}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 					return []debrid.KeepFile{file("The.Signal.1999.mkv")}, nil
 				}}}
 			}}
@@ -118,7 +119,7 @@ search:
 					return title, nil
 				}
 				c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
-				runner.Runner{Store: st, Cluster: c, NewPass: s.LeaderPass}.Run(walk)
+				runner.Runner{Store: st, Cluster: c, Enabled: func() bool { return true }, NewPass: s.LeaderPass}.Run(walk)
 				return must(st.Job(ctx, j.ID))
 			}
 			first := run()
@@ -160,5 +161,18 @@ search:
 				t.Fatalf("after Play sign-in: second=%+v bound=%s want best", second, h.ContentKey)
 			}
 		})
+	}
+}
+
+// A profile that this server does not know, or not yet, ends the step before a source
+// is asked: the job waits, and neither an attempt nor an add counts against it.
+func TestUnknownProfileCostsNothing(t *testing.T) {
+	s, j := fixture(t)
+	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		return nil, resolver.ErrUnknownProfile
+	}
+	r := s.NewPass().Run(t.Context(), j)
+	if !errors.Is(r.Err, resolver.ErrUnknownProfile) || runner.IsPermanent(r.Err) || len(r.Attempts) != 0 || r.ResumeRelease != "" || r.Publish != nil {
+		t.Errorf("%+v", r)
 	}
 }

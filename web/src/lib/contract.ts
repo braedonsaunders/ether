@@ -244,6 +244,8 @@ export interface CollectionSpec {
   templateId?: string;
   updatedAt?: string;
   lastBuiltAt?: string;
+  /** A list that has never been built, while it is being filled or after it could not be. */
+  fill?: { running?: boolean; stored: number; total: number; reason?: string; nextAt?: string };
   itemCount?: number;
   warnings?: string[];
   /** Optional folder name grouping collections in the console and frontends. */

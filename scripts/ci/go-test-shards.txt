@@ -240,6 +240,17 @@ linux    pluginitems-tab-search             ./internal/pluginitems        ^TestT
 linux    resolver-a-o                       ./internal/resolver/...       ^(Test[A-O]|Fuzz|Example)  -
 linux    resolver-p-z                       ./internal/resolver/...       ^Test[^A-O]  -
 
+# internal/keep, Linux: 295 s, keep/match 302 s and keep/runner 328 s of tests that
+# run one after the other, without the race detector on a machine of ours. More cores
+# don't help them. One test, TestRequestsForManyAdds, is a third of keep/runner.
+linux    keep-a-l                           ./internal/keep               ^(Test[A-L]|Fuzz|Example)  -
+linux    keep-m-r                           ./internal/keep               ^Test[M-R]  -
+linux    keep-s-z                           ./internal/keep               ^Test[^A-R]  -
+linux    keep-match-a-n                     ./internal/keep/match         ^(Test[A-N]|Fuzz|Example)  -
+linux    keep-match-o-z                     ./internal/keep/match         ^Test[^A-N]  -
+linux    keep-runner                        ./internal/keep/runner        -  ^TestRequestsForManyAdds$
+linux    keep-runner-many-adds              ./internal/keep/runner        ^TestRequestsForManyAdds$  -
+
 # internal/plugins/adapters, Linux: 880-1200 s on a shared runner (run
 # 49945779203 timed out). Its TestK* half and the rest take about half each.
 linux    adapters-k                         ./internal/plugins/adapters   ^TestK  -
@@ -276,3 +287,4 @@ darwin   app-upgrade                        ./internal/app                ^Test(
 darwin   app-upgrade-older                  ./internal/app                ^TestOnlineUpgradeFromOlderReleasesMatchesOffline$  -
 darwin   transcode-playback                 ./internal/transcode/...,./internal/playback/...,./internal/usenet/... -  -
 darwin   catalog-livetv                     ./internal/catalog/...,./internal/livetv/... -  -
+darwin   keep                               ./internal/keep/...           -  -

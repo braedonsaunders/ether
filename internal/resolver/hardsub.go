@@ -291,6 +291,11 @@ func (s *Service) rejectedFor(key core.RatingKey, r core.Release) bool {
 	return s.rankRejection(context.Background(), rankEnv{}, key, r) != ""
 }
 
+// rejectedAs is rejectedFor for a release that ctx may say is Keep's (keptNZBKey).
+func (s *Service) rejectedAs(ctx context.Context, key core.RatingKey, r core.Release) bool {
+	return s.rankRejection(context.WithValue(context.Background(), keptNZBKey{}, ctx.Value(keptNZBKey{})), rankEnv{}, key, r) != ""
+}
+
 // releaseRejection returns the stored record, preferring explicit rejections
 // if both an owner action and a runtime verdict match an alias.
 func releaseRejection(rejections []core.Release, rel core.Release) core.Release {

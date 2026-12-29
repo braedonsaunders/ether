@@ -3,6 +3,7 @@ package resolver
 import (
 	"bytes"
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -19,6 +20,93 @@ import (
 // A probe proves compatibility, but only cached or verified sources get an
 // admission attempt here. A failed attempt falls through to live discovery.
 func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, prepared *core.Resolution, library, feed []core.Release, trace *Trace) *core.Resolution {
+	return s.readyAuto(ctx, req, search, profile, prepared, library, feed, trace, 0)
+}
+
+// PreparedLeads reports whether an Auto Play would start prepared right now, as
+// the best of what is known. A source that is still being prepared may only
+// overtake Play's own choice then. The caller has checked that it was chosen for
+// this viewer's profile. waited: the indexers had their time, so that what they
+// have named until now decides.
+func (s *Service) PreparedLeads(ctx context.Context, req core.ResolveRequest, prepared *core.Resolution, waited bool) bool {
+	if req.Title == nil || prepared == nil || len(prepared.NZB) == 0 {
+		return false
+	}
+	if req.User != nil {
+		ctx = core.WithCatalogViewer(ctx, req.User)
+	}
+	dec := decideProfile(s.qualityCfg(), req.Client, req.User, titleTarget(req.Title, s.membershipFor(ctx, req.Title)))
+	req.Client = s.playbackRankingCaps(dec.caps)
+	source := *prepared
+	source.ProfileIdentity, source.PreparedAhead = "", true
+	search, mode := s.cachedSearchRequest(req.Title), readyAsk
+	var named []core.Release
+	if waited {
+		mode |= readyAhead
+		if live := s.activeLiveSearch(searchCacheKey(search)); live != nil {
+			named, _, _ = live.playSnapshot()
+		}
+	}
+	return s.readyAuto(ctx, s.withClientDeliveryBudget(req), search, dec.profile, &source, named, nil, &Trace{}, mode) != nil
+}
+
+// tallestAllowed reports that no other copy could have a larger picture under this
+// profile and on this device, so that nothing is lost by not waiting for one.
+func tallestAllowed(c candidate, req core.ResolveRequest, profile core.QualityProfile, chosen int) bool {
+	limit := 2160
+	for _, h := range []int{profile.MaxHeight, req.Client.MaxHeight, req.Client.DeviceMaxHeight, req.Client.PreferredSourceHeight, chosen} {
+		if h > 0 {
+			limit = min(limit, h)
+		}
+	}
+	return c.pictureTier() >= core.ResolutionTier(0, limit)
+}
+
+// pictureTier is the height of c's picture as measured, or as its name says.
+func (c candidate) pictureTier() int {
+	height := c.rel.Info.Height
+	if v := c.media.Video(); c.videoProbed && v != nil {
+		height = max(height, core.ResolutionTier(v.Width, v.Height))
+	}
+	return core.ResolutionTier(0, height)
+}
+
+type largestNamed struct {
+	tier  int
+	until time.Time
+}
+
+// noteNoLarger remembers that the indexers had their time for search and named no
+// picture larger than tier, so that a title costs Play that time once.
+func (s *Service) noteNoLarger(search core.SearchRequest, tier int) {
+	now, key := s.now(), searchCacheKey(search)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	maps.DeleteFunc(s.largestNamed, func(_ string, n largestNamed) bool { return !now.Before(n.until) })
+	if s.largestNamed == nil {
+		s.largestNamed = map[string]largestNamed{}
+	}
+	if len(s.largestNamed) < 5000 {
+		s.largestNamed[key] = largestNamed{tier, now.Add(s.searchTTL())}
+	}
+}
+
+func (s *Service) noLargerNamed(search core.SearchRequest, tier int) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n, ok := s.largestNamed[searchCacheKey(search)]
+	return ok && tier >= n.tier && s.now().Before(n.until)
+}
+
+type readyMode int
+
+const (
+	readyAsk   readyMode = 1 << iota // says whether the prepared source would start, and starts nothing
+	readyAhead                       // the indexers had their time: what is known now decides
+)
+
+// readyAuto is resolveReadyAuto with a mode, 0 for the ordinary one.
+func (s *Service) readyAuto(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, prepared *core.Resolution, library, feed []core.Release, trace *Trace, mode readyMode) *core.Resolution {
 	if !playbackSearch(ctx) || trace.Speculative || !core.IsAutoVersionSelector(req.Prefer) || req.PreferredOnly ||
 		req.Client.Download || req.Client.BroadcastBitrateKbps > 0 || core.DiscNavigation(ctx) ||
 		channelAvailabilityCheck(ctx) {
@@ -34,9 +122,15 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 		(streamScoped && !hasPrepared)) {
 		return nil
 	}
+	preparedOnly := mode&readyAsk != 0
 	cached, hasSearch := s.searchEntryFor(search)
 	if hasSearch && cached.incomplete {
-		return nil
+		// The missing sources had their time already for this prepared copy.
+		waited := hasPrepared && prepared.PreparedAhead && s.noLargerNamed(search, core.ResolutionTier(0, prepared.Release.Info.Height))
+		if mode&readyAhead == 0 && !waited {
+			return nil
+		}
+		hasSearch = false
 	}
 	mobile := mobileAuto(req.Client)
 	// A prepared release already has a payload. It can start while mobile
@@ -137,20 +231,15 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 		if attempt.Err() != nil {
 			return nil
 		}
+		// Without a complete search a better copy may still be found. What was
+		// prepared ahead may start before that only when none can be better.
+		if mode&readyAhead == 0 && isPrepared && prepared.PreparedAhead && !hasSearch && !c.localFirst &&
+			!tallestAllowed(c, req, profile, selection.Options.MaxHeight) && !s.noLargerNamed(search, c.pictureTier()) {
+			continue
+		}
 		// Without a complete search, give discovery a chance to find a
 		// copy before fast-starting a prepared encode or an unknown source.
 		if !hasSearch && c.autoVideo > autoVideoCopy {
-			continue
-		}
-		if c.fallback || c.belowScore || c.identityWeak || c.identityConflict || c.audioUnverified ||
-			!c.langOK || c.policy.Fallback > 0 || c.rel.OpensOnDemand() {
-			continue
-		}
-		if s.recentlyFailedRelease(c.rel) || s.isBadRelease(c.rel) || s.rejectedFor(req.Title.Key, c.rel) ||
-			s.recentlyFailedForTitle(req.Title.Key, c.rel) || (!isPrepared && s.recentlyUncachedTorrent(c.rel)) {
-			continue
-		}
-		if c.audioEvidence < core.AudioUnknown || core.PlaybackAudioSearch(ctx).PrefersVerifiedAudio() && c.audioEvidence != core.AudioConfirmed {
 			continue
 		}
 		if !isPrepared && prepared != nil && (c.rel.Info.Edition != baseline.rel.Info.Edition ||
@@ -160,46 +249,44 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 		if !isPrepared && !c.verified && c.cacheTier == 0 && !s.candidateKnownCached(c) && vault.KeyOf(c.rel) == "" {
 			continue
 		}
-		probe, ok := c.media, c.videoProbed
-		if !ok && preferReadyCopy && c.knownVideoCopy() {
-			// A known-cached release can be tried before discovery using
-			// its existing compatibility estimate. Open still probes the
-			// actual media before choosing delivery.
-			probe = estimateVariantInfo(req.Title, sizedForEpisode(c.rel), nil)
-		}
-		video := probe.Video()
-		if video == nil || video.Codec == "" ||
-			profile.MinHeight > 0 && max(video.Height, core.ResolutionTier(video.Width, video.Height)) < profile.MinHeight {
-			continue
-		}
-		if selection.Decide != nil {
-			d := selection.Decide(probe, &core.Resolution{Release: c.rel, Title: req.Title.Key})
-			// An estimate can earn a ready attempt by confirming a copy.
-			// Measured media can also start with an allowed encode.
-			if d.Kind == "" || (videoOff || !ok) && d.EncodesVideo(probe) ||
-				d.Kind == core.DecisionDirectPlay && !selection.Options.DirectPlay ||
-				d.VideoCopy && d.Kind != core.DecisionDirectPlay && !selection.Options.DirectStream {
-				continue
-			}
-		} else if videoOff && c.videoPenalty != 0 {
+		// A prepared copy without measured media is still being opened. Play opens and
+		// measures it itself.
+		opening := preparedOnly && isPrepared && !c.videoProbed
+		if !s.readyAdmits(ctx, req, profile, c, readyAdmission{selection: selection, videoOff: videoOff,
+			skipUncached: isPrepared, opening: opening, estimate: preferReadyCopy && c.knownVideoCopy()}) {
 			continue
 		}
 		ready = append(ready, i)
-		if len(ready) >= 4 {
+		if opening || len(ready) >= 4 {
 			break
 		}
 	}
+	plays := func(i int) bool {
+		return core.HasSilentCopy(ctx) && s.recentlyVerifiedKeys(ctx, s.allVerificationKeys(ranked[i].rel))
+	}
+	slices.SortStableFunc(ready, func(a, b int) int {
+		switch x, y := plays(a), plays(b); {
+		case x == y:
+			return 0
+		case x:
+			return -1
+		}
+		return 1
+	})
 	for _, i := range ready {
 		if attempt.Err() != nil {
 			return nil
 		}
-		if !s.canReuseAutoWinner(req.Title.Key, ranked, i, &local) {
+		if !plays(i) && !s.canReuseAutoWinner(req.Title.Key, ranked, i, &local) {
 			continue
 		}
 		var payload []byte
 		if c := ranked[i]; hasPrepared && preparedMatchesRelease(prepared, c.rel) {
 			if !s.preparedReadyValid(attempt, req.Title.Key, c.rel, prepared.NZB) {
 				continue
+			}
+			if preparedOnly {
+				return prepared
 			}
 			verified := s.preparedPlaybackVerified(ctx, prepared, s.allVerificationKeys(c.rel))
 			ct := &local.Candidates[c.trace]
@@ -208,6 +295,8 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 			if !verified && protocolOf(c.rel) == core.ProtocolUsenet && core.PlaybackAudioSearch(ctx) == nil {
 				s.optimisticCheck(c.rel, payload)
 			}
+		} else if preparedOnly {
+			return nil // Play would start another one
 		} else {
 			winner, data, err := s.validateCandidates(attempt, ranked[i:i+1], &local, 1)
 			if err != nil || winner != 0 || attempt.Err() != nil {
@@ -228,10 +317,70 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 	return nil
 }
 
+// readyAdmission is what a known source is judged with before it may start
+// without waiting for live discovery.
+type readyAdmission struct {
+	selection core.SourceDecision // the request's device decision, if any
+	videoOff  bool                // video conversion is off for this client
+	// skipUncached skips the recent cache-miss mark: the source's payload
+	// is already in hand.
+	skipUncached bool
+	// estimate lets an unprobed source be judged on its parsed-info
+	// estimate; open still probes the actual media before delivery.
+	estimate bool
+	// opening takes a source that is still being opened without looking at its media.
+	opening bool
+}
+
+// readyAdmits applies the conditions a known source must meet to start
+// before live discovery: its ranking flags, failure and rejection marks,
+// audio evidence, the profile's minimum height and the device decision.
+func (s *Service) readyAdmits(ctx context.Context, req core.ResolveRequest, profile core.QualityProfile, c candidate, a readyAdmission) bool {
+	if c.fallback || c.belowScore || c.identityWeak || c.identityConflict || c.audioUnverified ||
+		!c.langOK || c.policy.Fallback > 0 || c.rel.OpensOnDemand() {
+		return false
+	}
+	if s.barred(ctx, c.rel, nil) || s.rejectedAs(ctx, req.Title.Key, c.rel) ||
+		s.recentlyFailedForTitle(req.Title.Key, c.rel) || (!a.skipUncached && s.recentlyUncachedTorrent(c.rel)) {
+		return false
+	}
+	if c.audioEvidence < core.AudioUnknown || core.PlaybackAudioSearch(ctx).PrefersVerifiedAudio() && c.audioEvidence != core.AudioConfirmed {
+		return false
+	}
+	if a.opening {
+		return true
+	}
+	probe, ok := c.media, c.videoProbed
+	if !ok && a.estimate {
+		// A known-cached release can be tried before discovery using
+		// its existing compatibility estimate. Open still probes the
+		// actual media before choosing delivery.
+		probe = estimateVariantInfo(req.Title, sizedForEpisode(c.rel), nil)
+	}
+	video := probe.Video()
+	if video == nil || video.Codec == "" ||
+		profile.MinHeight > 0 && max(video.Height, core.ResolutionTier(video.Width, video.Height)) < profile.MinHeight {
+		return false
+	}
+	if a.selection.Decide != nil {
+		d := a.selection.Decide(probe, &core.Resolution{Release: c.rel, Title: req.Title.Key})
+		// An estimate can earn a ready attempt by confirming a copy.
+		// Measured media can also start with an allowed encode.
+		if d.Kind == "" || (a.videoOff || !ok) && d.EncodesVideo(probe) ||
+			d.Kind == core.DecisionDirectPlay && !a.selection.Options.DirectPlay ||
+			d.VideoCopy && d.Kind != core.DecisionDirectPlay && !a.selection.Options.DirectStream {
+			return false
+		}
+	} else if a.videoOff && c.videoPenalty != 0 {
+		return false
+	}
+	return true
+}
+
 // A prepared pass can bridge requests independently of the verification
 // cache. An explicit Forget of its identity requires fresh evidence.
 func (s *Service) preparedPlaybackVerified(ctx context.Context, prepared *core.Resolution, keys []string) bool {
-	return (prepared.HealthVerified && !s.playbackPassForgotten(keys, prepared.ResolvedAt)) || s.recentlyVerifiedKeys(ctx, keys)
+	return (prepared.HealthVerified && !prepared.ResolvedAt.Before(core.HealthSince(ctx)) && !s.playbackPassForgotten(keys, prepared.ResolvedAt)) || s.recentlyVerifiedKeys(ctx, keys)
 }
 
 func preparedMatchesRelease(prepared *core.Resolution, rel core.Release) bool {
@@ -247,7 +396,7 @@ func preparedMatchesRelease(prepared *core.Resolution, rel core.Release) bool {
 // preparedReadyValid verifies that a remembered prepared release and payload
 // have not been invalidated, removed, or left with an expired unverified link.
 func (s *Service) preparedReadyValid(ctx context.Context, titleKey core.RatingKey, rel core.Release, payload []byte) bool {
-	if len(payload) == 0 || s.isBadRelease(rel) || s.recentlyFailedRelease(rel) || s.rejectedFor(titleKey, rel) ||
+	if len(payload) == 0 || s.barred(ctx, rel, payload) || s.rejectedFor(titleKey, rel) ||
 		s.recentlyFailedForTitle(titleKey, rel) {
 		return false
 	}

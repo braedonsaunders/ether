@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,6 +14,10 @@ var ErrPrepareSlow = errors.New("playback preparation is still running")
 
 // ErrPlaybackSourceTimeout means a startup deadline expired and preparation ended.
 var ErrPlaybackSourceTimeout = errors.New(CopyCheckTimeoutMessage)
+
+// ErrPlaybackSourceArriving is a copy that ran out of time while it still
+// arrived. Nothing is known against it.
+var ErrPlaybackSourceArriving = fmt.Errorf("the copy still arrived: %w", ErrPlaybackSourceTimeout)
 
 // PlayStartBudget bounds foreground source discovery and pre-open health work.
 const PlayStartBudget = 5 * time.Second
@@ -276,41 +281,66 @@ func WithNextEpisodePreparation(ctx context.Context, previous RatingKey, playing
 	return context.WithValue(ctx, nextEpisodePreparationKey{}, nextEpisodePreparation{previous, playing})
 }
 
-// NextEpisodeAllowance is what preparing one episode ahead may cost at the
-// indexers: one search and one NZB (or .torrent file). Every attempt for the
-// episode, from any device, shares it, so repeated progress reports cannot
-// spend more.
-type NextEpisodeAllowance struct {
-	searched, downloaded atomic.Bool
+// PreparedPatience is how long Play lets the indexers name a larger picture than
+// that of the source which was prepared for it.
+const PreparedPatience = time.Second
+
+// PreparationAllowance is what preparing one title ahead of Play may cost at
+// the indexers: one search and one NZB (or .torrent file). Every attempt for
+// the title, from any device, shares it, so repeated progress reports or page
+// reads cannot spend more. Its purpose is the daily share an attempt counts
+// toward.
+type PreparationAllowance struct {
+	purpose string
+	*preparationSpent
 }
 
-// TakeDownload claims the episode's one download. ReturnDownload gives it
+type preparationSpent struct{ searched, downloaded atomic.Bool }
+
+func NewPreparationAllowance(purpose string) *PreparationAllowance {
+	return &PreparationAllowance{purpose, &preparationSpent{}}
+}
+
+// For is the same allowance, counted toward another purpose's share.
+func (a *PreparationAllowance) For(purpose string) *PreparationAllowance {
+	return &PreparationAllowance{purpose, a.preparationSpent}
+}
+
+func (a *PreparationAllowance) Purpose() string { return a.purpose }
+
+// SearchLeft reports whether the title's one search is still to be had.
+func (a *PreparationAllowance) SearchLeft() bool { return a != nil && !a.searched.Load() }
+
+// Used reports whether an indexer may already have been asked for the title.
+func (a *PreparationAllowance) Used() bool { return a.searched.Load() || a.downloaded.Load() }
+
+// TakeDownload claims the title's one download. ReturnDownload gives it
 // back when no indexer was asked.
-func (a *NextEpisodeAllowance) TakeDownload() bool { return a.downloaded.CompareAndSwap(false, true) }
-func (a *NextEpisodeAllowance) ReturnDownload()    { a.downloaded.Store(false) }
+func (a *PreparationAllowance) TakeDownload() bool { return a.downloaded.CompareAndSwap(false, true) }
+func (a *PreparationAllowance) ReturnDownload()    { a.downloaded.Store(false) }
 
-type nextEpisodeAllowanceKey struct{}
+type preparationAllowanceKey struct{}
 
-func WithNextEpisodeAllowance(ctx context.Context, a *NextEpisodeAllowance) context.Context {
-	return context.WithValue(ctx, nextEpisodeAllowanceKey{}, a)
+func WithPreparationAllowance(ctx context.Context, a *PreparationAllowance) context.Context {
+	return context.WithValue(ctx, preparationAllowanceKey{}, a)
 }
 
-func NextEpisodeAllowanceFrom(ctx context.Context) *NextEpisodeAllowance {
-	a, _ := ctx.Value(nextEpisodeAllowanceKey{}).(*NextEpisodeAllowance)
+func PreparationAllowanceFrom(ctx context.Context) *PreparationAllowance {
+	a, _ := ctx.Value(preparationAllowanceKey{}).(*PreparationAllowance)
 	return a
 }
 
-// WithNextEpisodeSearch claims the episode's one search and returns the
+// WithPreparationSearch claims the title's one search and returns the
 // context to run it with: each indexer is asked its primary query once, as
 // background use. ok is false when the search is spent or not allowed.
-func WithNextEpisodeSearch(ctx context.Context) (_ context.Context, ok bool) {
-	a := NextEpisodeAllowanceFrom(ctx)
-	if !NextEpisodeDownload(ctx) || !a.searched.CompareAndSwap(false, true) {
+func WithPreparationSearch(ctx context.Context) (_ context.Context, ok bool) {
+	a := PreparationAllowanceFrom(ctx)
+	if !PreparationDownload(ctx) || !a.searched.CompareAndSwap(false, true) {
 		return ctx, false
 	}
 	var mu sync.Mutex
 	asked := map[string]bool{}
-	ctx = context.WithValue(ctx, cachedIndexerSearchKey{}, false)
+	ctx = context.WithValue(WithIndexerPurpose(ctx, a.purpose), cachedIndexerSearchKey{}, false)
 	return WithAdmittedBackgroundSearch(WithQuotaBudget(ctx, func(ctx context.Context, resource, source string, n int64) error {
 		switch {
 		case n < 0, resource == "debrid", resource == "hit" && IndexerPurpose(ctx) == IndexerPurposeCaps:
@@ -328,10 +358,10 @@ func WithNextEpisodeSearch(ctx context.Context) (_ context.Context, ok bool) {
 	})), true
 }
 
-// NextEpisodeDownload reports next-episode preparation that may spend its
-// allowance: the owner has the preparation on (WithSpeculativeGrabs).
-func NextEpisodeDownload(ctx context.Context) bool {
-	return NextEpisodeAllowanceFrom(ctx) != nil && SpeculativeGrabsAllowed(ctx)
+// PreparationDownload reports preparation that may spend its allowance: the
+// owner has it on (WithSpeculativeGrabs).
+func PreparationDownload(ctx context.Context) bool {
+	return PreparationAllowanceFrom(ctx) != nil && SpeculativeGrabsAllowed(ctx)
 }
 
 // NextEpisodePreparation returns the preceding episode and its live session check.

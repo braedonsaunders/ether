@@ -187,16 +187,9 @@ func newSharedRemoteEncoder(a *App) *sharedRemoteEncoder {
 		if err != nil {
 			return nil, err
 		}
-		// Propagate runtime hardware encoder failures from remote encodes to
-		// the primary transcoder so the node drops out of the accepting pool.
+		// The primary transcoder judges the card for both (WithHardwareCapabilitySource),
+		// so a card that is set aside takes the node out of the accepting pool.
 		w.OnChange(func() {
-			if a.transcoder != nil && !w.WorkingHardwareEncoder() {
-				hw := w.HWAccel()
-				if hw.Name == "" || hw.Name == transcode.AccelNone {
-					hw = a.transcoder.HWAccel()
-				}
-				a.transcoder.RecordHardwareFailure(hw)
-			}
 			if beat, ok := a.cluster.(interface{ Beat() }); ok {
 				beat.Beat()
 			}

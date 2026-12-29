@@ -933,4 +933,56 @@ describe("Libraries workspace", () => {
       ).toHaveLength(1);
     });
   });
+
+  it("makes a library of kept titles and says beside its source what it has", async () => {
+    const { fake } = renderApp("/libraries");
+    fireEvent.click(await screen.findByRole("button", { name: "New library" }, { timeout: 15000 }));
+    const kept = await screen.findByRole("region", { name: "Kept titles" });
+    expect(
+      within(kept)
+        .getAllByRole("button")
+        .map((row) => row.textContent),
+    ).toEqual([
+      "Kept movies that are here",
+      "Kept TV shows that are here",
+      "Kept movies",
+      "Kept TV shows",
+    ]);
+    expect(within(kept).getByText("Movies you keep that have their copy")).toBeInTheDocument();
+    fireEvent.click(within(kept).getByRole("button", { name: "Kept TV shows that are here" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    fireEvent.click(screen.getByRole("button", { name: /Everything from this source/ }));
+    expect(await screen.findByRole("textbox", { name: "Library name" })).toHaveValue(
+      "Kept TV shows",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Create library" }));
+    await settleUi(() => {
+      expect(calls(fake, "POST", "/libraries").at(-1)?.body).toMatchObject({
+        name: "Kept TV shows",
+        mediaType: "show",
+        sources: ["kept-here:show"],
+      });
+    });
+    expect(
+      await screen.findByRole("heading", { name: "Kept TV shows", level: 1 }, { timeout: 15000 }),
+    ).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("tab", { name: "Sources" }));
+    const sourcesList = await screen.findByRole(
+      "list",
+      { name: "Library sources" },
+      { timeout: 15000 },
+    );
+    expect(within(sourcesList).getByText("Kept TV shows that are here")).toBeInTheDocument();
+    expect(within(sourcesList).getByText("37 titles")).toBeInTheDocument();
+    fireEvent.click(within(sourcesList).getByRole("button", { name: "More actions" }));
+    const actions = await screen.findAllByRole("menuitem");
+    expect(actions.map((action) => action.textContent)).toEqual(["Sync now", "Remove"]);
+    expect(actions[1]).toBeDisabled(); // it is the only one
+    fireEvent.click(actions[0]!);
+    await settleUi(() => {
+      expect(
+        calls(fake, "POST", "/libraries/catalogue-sources/kept-here%3Ashow/sync"),
+      ).toHaveLength(1);
+    });
+  });
 });

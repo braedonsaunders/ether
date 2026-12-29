@@ -58,8 +58,15 @@ const SetupLink: Components["a"] = ({ href, title, children }) => {
       );
     }
   }
+  // Another site opens beside the setup: here it would replace the console, with
+  // whatever was typed in the step.
+  const elsewhere = url && /^https?:$/.test(url.protocol) && url.origin !== window.location.origin;
   return (
-    <a href={href} title={title}>
+    <a
+      href={href}
+      title={title}
+      {...(elsewhere ? { target: "_blank", rel: "noopener noreferrer" } : {})}
+    >
       {children}
     </a>
   );

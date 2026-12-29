@@ -207,9 +207,11 @@ func (pass *resolvePass) tryPin() passAnswer {
 // tryCachedCopy answers Auto from a cached copy that already fits.
 func (pass *resolvePass) tryCachedCopy() passAnswer {
 	s := pass.s
-	if core.IsAutoVersionSelector(pass.req.Prefer) && !pass.req.PreferredOnly && pass.pin == nil &&
-		s.viewerTitleChoiceForResolve(pass.ctx, pass.req, pass.skipIDs) == nil && s.viewerShowChoiceForResolve(pass.req) == nil {
+	if autoFastStart(pass.ctx, pass.req, &pass.trace, savedChoices{pin: pass.pin != nil,
+		title: func() bool { return s.viewerTitleChoiceForResolve(pass.ctx, pass.req, pass.skipIDs) != nil },
+		show:  func() bool { return s.viewerShowChoiceForResolve(pass.req) != nil }}) && knownCopyOnly(pass.ctx, pass.req, pass.profile) {
 		search := s.cachedSearchRequest(pass.title)
+		search.Sources = s.playSources(pass.profile)
 		// A file the owner has plays before any copy Ether fetched earlier.
 		mayHaveLocal := s.mayHaveLocalFileFor(pass.ctx, search)
 		if mayHaveLocal {
@@ -241,6 +243,7 @@ func (pass *resolvePass) tryLocalFile() passAnswer {
 	}
 	s := pass.s
 	pass.search = s.explicitNumberedRequest(pass.ctx, s.searchRequest(pass.ctx, pass.title))
+	pass.search.Sources = s.playSources(pass.profile)
 	mayHaveLocal := !pass.streamOnly && s.mayHaveLocalFileFor(pass.ctx, pass.search)
 	needArr := !pass.req.PreferredOnly || pass.req.Prefer == "" || strings.HasPrefix(pass.req.Prefer, "arr:") || strings.HasPrefix(pass.req.Prefer, "local:") || strings.HasPrefix(pass.req.Prefer, core.VersionSelectorPrefix)
 	if needArr && mayHaveLocal {
@@ -383,6 +386,28 @@ func (pass *resolvePass) loadPrepared() passAnswer {
 	return nextStage
 }
 
+// tryKept plays the copy this title is kept with. It asks no indexer and adds
+// nothing to an account. Whatever outranks the kept copy has had its turn: the
+// owner's pin, a cached copy that fits, a local file and the viewer's saved
+// version. When the kept copy cannot be opened, the later stages run as they
+// do without Keep.
+func (pass *resolvePass) tryKept() passAnswer {
+	s := pass.s
+	kept := s.resolveKept(pass.ctx, pass.req, pass.search, pass.profile, keptRequest{
+		warming: pass.warming, excluded: pass.hasExclude, forgotten: pass.forgotten, routed: pass.route != nil,
+		playing: pass.prepared != nil || len(pass.playPick.nzb) > 0, local: len(pass.localFiles) > 0 || pass.waitForLocal,
+		showFits: s.showChoiceFits(pass.ctx, pass.showChoice),
+		saved:    savedChoices{pin: pass.pin != nil, title: func() bool { return pass.titleChoice != nil }},
+	}, &pass.trace)
+	if kept != nil {
+		if pass.req.Prefer != "" {
+			pass.selector, pass.slotRelease = pass.req.Prefer, kept.Release.ID
+		}
+		return answered(kept, nil)
+	}
+	return nextStage
+}
+
 // resolveOwnerPin plays the pinned release and nothing else.
 func (pass *resolvePass) resolveOwnerPin() (*core.Resolution, error) {
 	s := pass.s
@@ -391,7 +416,10 @@ func (pass *resolvePass) resolveOwnerPin() (*core.Resolution, error) {
 	// A stored pin already has the complete source. Do not search, rescue,
 	// race other releases or return alternates for automatic failover.
 	var pinRelease core.Release
-	reason := releasepolicy.MoviePublicationFor(pass.title, s.now()).Reject(pass.pin.Release)
+	reason := ""
+	if pass.pin.byArr() {
+		reason = doubtedCopy(s.filmCopyUse(pass.ctx, pass.title, pass.pin.Release, nil))
+	}
 	if reason == "" {
 		sreq := s.numberedRequest(pass.ctx, s.searchRequest(pass.ctx, pass.title), true)
 		sreq = s.withBroadcastEpisodes(pass.ctx, sreq, []core.Release{pass.pin.Release})

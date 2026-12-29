@@ -172,6 +172,34 @@ func TestCollectionsExistenceStopsEarly(t *testing.T) {
 	}
 }
 
+// The app asks before each list of libraries whether there are collections. One title of one
+// of them says so: it doesn't wait until all of them are counted.
+func TestCollectionsExistenceCountsNothing(t *testing.T) {
+	v := &core.User{ID: 1, IsOwner: true}
+	var looked int
+	s := &Service{d: ServiceDeps{
+		Active:     func(context.Context, int64) (*core.User, error) { return v, nil },
+		Libraries:  []Library{{ID: 1, Type: core.TypeMovie}},
+		Visibility: Visibility{SectionFor: func(core.MediaType) (int, bool) { return 1, true }},
+		Browse:     func(context.Context, core.BrowseQuery) (core.Page, error) { return core.Page{}, nil },
+		Collections: &pageFirstCollectionsFake{owned: map[core.MediaType][]core.Collection{
+			core.TypeMovie: {{Key: core.SmartKey(7), Type: core.TypeMovie, Title: "Seven", ChildCount: 900}},
+		}},
+		Franchises: &stubFranchiseStore{},
+		CollectionMemberCounts: func(context.Context, core.Filter, []int64) (map[int64]int, error) {
+			return nil, errors.New("existence must not count titles")
+		},
+		CollectionMemberPresence: func(_ context.Context, _ core.Filter, ids []int64) (map[int64]int, error) {
+			looked++
+			return map[int64]int{ids[0]: 1}, nil
+		},
+	}}
+	page, err := s.Collections(t.Context(), v, core.Device{}, frontend.CollectionQuery{ExistsOnly: true, Limit: 1})
+	if err != nil || page.Total != 1 || looked != 1 {
+		t.Fatalf("page %+v, looked %d times: %v", page, looked, err)
+	}
+}
+
 type pageFirstCollectionsFake struct {
 	core.Collections
 	owned  map[core.MediaType][]core.Collection

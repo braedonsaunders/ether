@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 	"github.com/go-chi/chi/v5"
 )
@@ -345,7 +344,8 @@ func (s *Server) liveDiscoveryItems(r *http.Request, id string, limit int) ([]fr
 		if reader, ok := s.svc().liveTV.(frontend.LiveTVOnNowSampler); ok {
 			items, channels, err := s.liveDiscoverySample(r, reader, s.now(), limit)
 			if err != nil {
-				responseexpiry.Note(r.Context(), s.now())
+				s.log.WarnContext(r.Context(), "Live TV Home rows", "row", liveHomeHubID, "err", err)
+				homeSourceFailed(r.Context(), err)
 			}
 			return items, channels, err
 		}

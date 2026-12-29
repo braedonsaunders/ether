@@ -81,6 +81,17 @@ func (c *Client) keepRejected(ctx context.Context, req vault.PutRequest) {
 	}
 }
 
+// keepRejectedNow keeps the document before the fetch returns. Keep never
+// downloads a release twice, so it cannot rely on the queue, which may drop it.
+func (c *Client) keepRejectedNow(ctx context.Context, req vault.PutRequest) {
+	req.KeepRejected = true
+	key, err := c.vault.Put(ctx, req)
+	c.settleFetchRecord(ctx, key, err)
+	if rejected := (*vault.RejectedError)(nil); !errors.As(err, &rejected) {
+		c.log.Warn("could not keep unplayable indexer release in vault", "outcome", "failed")
+	}
+}
+
 func (c *Client) writeRejected(idle chan struct{}) {
 	k := &c.rejected
 	defer c.keepers.running.Done()

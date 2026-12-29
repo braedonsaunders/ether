@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -30,7 +29,6 @@ type hardwareState struct {
 	reason                  string
 	detectErr               string
 	feat                    features
-	vaapiSpeed              *vaapiSpeedCache
 	videoEncoderUnavailable bool
 	// pending marks the state of a deferred manager before its first
 	// detection: executables only, nothing probed.
@@ -38,9 +36,9 @@ type hardwareState struct {
 	// unsettled marks a result that is good for work now but is detected again
 	// at the next start: no graphics card found, the configured one missing, or
 	// a test that ended without an answer.
-	unsettled         bool
-	alternatives      []*hardwareState
-	liveSpeedIdentity *hardwareState // shared by copies retaining this device snapshot
+	unsettled    bool
+	alternatives []*hardwareState
+	original     *hardwareState // shared by copies retaining this device snapshot
 }
 
 var emptyHardwareState = &hardwareState{
@@ -51,6 +49,37 @@ var emptyHardwareState = &hardwareState{
 // validation never block a decision, encoder start, or channel tune.
 func (m *Manager) hardware() *hardwareState {
 	return m.currentHardware()
+}
+
+// firstLook is how long a stream waits for a graphics card that is not known yet.
+const firstLook = 5 * time.Second
+
+// awaitFirstLook is for the start of a stream only. The first one ever, or one
+// after the card was changed, waits for the first look at the hardware, and never
+// longer than firstLook after it began. The caller holds no lock.
+func (m *Manager) awaitFirstLook(ctx context.Context) {
+	if m == nil || m.HardwareDetected() || m.currentHardware().hw.Name != AccelNone {
+		return
+	}
+	began := m.lookBegan.Load()
+	if began == 0 {
+		return // nobody looks yet
+	}
+	m.mu.Lock()
+	wanted := m.graphicsEnabled(m.cfg)
+	m.mu.Unlock()
+	left := time.Until(time.Unix(0, began).Add(firstLook))
+	if !wanted || left <= 0 {
+		return
+	}
+	limit := time.NewTimer(left)
+	defer limit.Stop()
+	select {
+	case <-m.hwReady:
+	case <-limit.C:
+	case <-ctx.Done():
+	case <-m.stop:
+	}
 }
 
 // currentHardware is the state as it stands, without waiting for a
@@ -106,6 +135,7 @@ func (m *Manager) StartHardwareDetection() {
 		return
 	}
 	m.hwStart.Do(func() {
+		m.lookBegan.Store(time.Now().UnixNano())
 		m.mu.Lock()
 		cfg := m.cfg
 		// A settings change may already have scheduled the first one.
@@ -167,14 +197,10 @@ func (st *hardwareState) closeExcept(keep ...*hardwareState) {
 			retained = append(retained, k.devices()...)
 		}
 	}
-	closeSpeed := st.vaapiSpeed != nil
 	decodeCache, closeDecode := st.feat.decode.(*decodeProbeCache)
 	for _, k := range retained {
 		if k == nil {
 			continue
-		}
-		if closeSpeed && k.vaapiSpeed == st.vaapiSpeed {
-			closeSpeed = false
 		}
 		if closeDecode {
 			if kDecode, ok := k.feat.decode.(*decodeProbeCache); ok && kDecode == decodeCache {
@@ -182,14 +208,9 @@ func (st *hardwareState) closeExcept(keep ...*hardwareState) {
 			}
 		}
 	}
-	var wg sync.WaitGroup
-	if closeSpeed {
-		wg.Go(st.vaapiSpeed.close)
-	}
 	if closeDecode {
-		wg.Go(decodeCache.close)
+		decodeCache.close()
 	}
-	wg.Wait()
 }
 
 func normalizeHWAccelMode(mode string) string {
@@ -212,7 +233,7 @@ func (f features) withoutHardwareFilters() features {
 	f.softwareToneMapOnly = true
 	f.decode, f.openCL, f.qsvToneMap, f.vaapiToneMap, f.vaapiVulkan = nil, nil, nil, nil, nil
 	f.hwaccels, f.drm = nil, nil
-	f.cudaP010ToneMap, f.scaleVTFormat, f.vppQSVTonemap, f.vaapiMeasured = false, false, false, false
+	f.cudaP010ToneMap, f.scaleVTFormat, f.vppQSVTonemap = false, false, false
 	return f
 }
 
@@ -240,16 +261,6 @@ type hwDetectWorker struct {
 	confirmQuiet     bool   // such a run is due
 	quietUntil       time.Time
 	forceDecodeEpoch uint64
-	faultEpoch       uint64
-	recoveryEpoch    uint64
-	persistedFault   uint64
-	seenFault        uint64
-	faultRoute       hardwareRoute // the card that failed last
-	faults           int           // in a row, each less than a day after the one before
-	faultAt          time.Time
-	faultRun         uint64 // the epoch that asks the failed card again
-	askCard          bool   // it was missing in that run
-	overdueEpoch     uint64 // has waited for quiet already
 	startupInputs    hardwareInputKeys
 	startupConfig    config.Transcode
 	savedCompatible  string
@@ -297,6 +308,12 @@ func (m *Manager) scheduleHWDetectLocked(forceDecode bool) bool {
 	return true
 }
 
+// processorOnly is st without any card.
+func (st *hardwareState) processorOnly() *hardwareState {
+	return &hardwareState{ffmpeg: st.ffmpeg, ffprobe: st.ffprobe, doviTool: st.doviTool, version: st.version,
+		hw: core.HWAccel{Name: AccelNone, Encoders: st.feat.processorEncoders()}, feat: st.feat.withoutHardwareFilters(), pending: true}
+}
+
 // Only the state and its published facts change here. The existing playback
 // keeps its encoder snapshot and follows its ordinary fallback path.
 func (m *Manager) invalidateHardwareFactsLocked() {
@@ -305,63 +322,8 @@ func (m *Manager) invalidateHardwareFactsLocked() {
 	if st.hw.Name == "" || st.hw.Name == AccelNone {
 		return
 	}
-	next := &hardwareState{ffmpeg: st.ffmpeg, ffprobe: st.ffprobe, doviTool: st.doviTool, version: st.version,
-		hw: core.HWAccel{Name: AccelNone}, feat: st.feat.withoutHardwareFilters(), pending: true}
-	m.state.Store(next)
+	m.state.Store(st.processorOnly())
 	m.retired = append(m.retired, st)
-}
-
-// noteFault starts the wait before a failed card is asked again.
-func (w *hwDetectWorker) noteFault() {
-	if time.Since(w.faultAt) > 24*time.Hour {
-		w.faults = 0
-	}
-	w.faults++
-	w.faultAt = time.Now()
-}
-
-// processHardwareFault asks a card again that failed during a film: at the
-// first quiet moment, or beside viewers after five minutes. Each time it fails
-// again, or is still missing, the wait doubles, so that a broken card does not
-// keep hurting films.
-func (m *Manager) processHardwareFault(w *hwDetectWorker) {
-	m.mu.Lock()
-	fault, recovered, ran := w.faultEpoch, w.recoveryEpoch, w.faultRun != 0 && w.doneEpoch >= w.faultRun
-	found := !m.graphicsEnabled(m.cfg) || slices.ContainsFunc(m.currentHardware().devices(), func(st *hardwareState) bool { return routeFor(st.hw) == w.faultRoute })
-	m.mu.Unlock()
-	if ran {
-		w.faultRun = 0
-		if !found {
-			w.askCard = true
-			w.noteFault()
-		}
-	}
-	if fault != w.seenFault {
-		w.seenFault = fault
-		w.noteFault()
-	}
-	w.askCard = w.askCard && !found
-	if fault == recovered && !w.askCard {
-		return
-	}
-	if fault != w.persistedFault && w.savedKey != "" {
-		m.invalidateHardwareCache(w.savedKey)
-		w.persistedFault = fault
-	}
-	due := time.Since(w.faultAt) >= hardwareHealthCooldown<<min(w.faults-1, 6)
-	quiet := m.hardwareChecksIdle()
-	if !due && (!quiet || w.faults > 1) {
-		return
-	}
-	m.mu.Lock()
-	if w.faultEpoch == fault && (due || m.encodingLocked("") == 0) && m.scheduleHWDetectLocked(true) {
-		w.recoveryEpoch = fault
-		w.askCard, w.faultRun = false, w.epoch
-		if !quiet {
-			w.overdueEpoch = w.epoch
-		}
-	}
-	m.mu.Unlock()
 }
 
 func (m *Manager) runHWDetect(w *hwDetectWorker) {
@@ -381,7 +343,6 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 			m.detecting.Store(false)
 			return
 		case <-quietTick:
-			m.processHardwareFault(w)
 			if !m.detecting.Load() {
 				if w.confirmQuiet && m.hardwareChecksIdle() {
 					w.confirmQuiet = false
@@ -419,7 +380,6 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 		}
 		cfg := m.cfg
 		epoch := w.epoch
-		faultEpoch := w.faultEpoch
 		forceDecode := w.doneEpoch < w.forceDecodeEpoch
 		ctx, cancel := context.WithCancel(w.ctx)
 		w.attempt = cancel
@@ -432,10 +392,12 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 			// second run after the graphics changed.
 			switch epoch {
 			case w.repeatEpoch:
-			case w.overdueEpoch:
-				w.quietUntil = time.Now()
 			default:
-				w.quietUntil = time.Now().Add(quietPatience)
+				patience := quietPatience
+				if prev.pending {
+					patience = firstPatience
+				}
+				w.quietUntil = time.Now().Add(patience)
 			}
 			ctx = waitQuietUntil(ctx, w.quietUntil)
 		}
@@ -464,11 +426,12 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 				}
 			}
 			m.mu.Lock()
-			current := !m.closed && epoch == w.epoch && faultEpoch == w.faultEpoch && ctx.Err() == nil
+			current := !m.closed && epoch == w.epoch && ctx.Err() == nil
 			compatible := m.HardwareCompatibilityKey()
 			if current && compatible != "" && compatible != keys.compatible {
-				m.invalidateHardwareFactsLocked()
-				prev = m.currentHardware()
+				// The card that was found last stays in use. The detection below
+				// runs beside it and corrects what has changed.
+				m.hardwareKeys.Store(nil)
 			}
 			matched := current && compatible != "" && compatible == keys.compatible && keys.full == w.savedKey && !prev.unsettled && !forceDecode
 			m.mu.Unlock()
@@ -482,13 +445,10 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 						m.loadHardwareMeasurements(ctx, device, decode)
 					}
 				}
-				if !matched {
-					m.prepareCurrentLiveSDR()
-				}
 			}
 			if matched {
 				m.mu.Lock()
-				accepted := !m.closed && epoch == w.epoch && faultEpoch == w.faultEpoch && ctx.Err() == nil
+				accepted := !m.closed && epoch == w.epoch && ctx.Err() == nil
 				if accepted {
 					w.doneEpoch, w.attempt = epoch, nil
 					m.hardwareKeys.Store(&keys)
@@ -502,7 +462,6 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 				if accepted {
 					m.refreshRTXAfterHardware(cfg, false)
 					m.markHardwareReady()
-					m.prepareCurrentLiveSDR()
 					m.syncHardwareHealth()
 					m.notifyChange()
 				}
@@ -512,7 +471,7 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 		isCurrent := func() bool {
 			m.mu.Lock()
 			defer m.mu.Unlock()
-			return !m.closed && epoch == w.epoch && faultEpoch == w.faultEpoch
+			return !m.closed && epoch == w.epoch
 		}
 		next, err := m.detectHardwareWhenIdle(ctx, cfg, prev, forceDecode, isCurrent)
 		if left, limited := quietOverdue(ctx); limited && left <= 0 && (next == nil || next.unsettled) {
@@ -527,7 +486,7 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 			}
 			if confirmed != keys {
 				m.mu.Lock()
-				if !m.closed && epoch == w.epoch && faultEpoch == w.faultEpoch {
+				if !m.closed && epoch == w.epoch {
 					m.invalidateHardwareFactsLocked()
 					// The first use of a card can create its device files or
 					// load its driver. What is there now stays, so a second
@@ -574,7 +533,7 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 		var toClose []*hardwareState
 		published := false
 		m.mu.Lock()
-		if !m.closed && epoch == w.epoch && faultEpoch == w.faultEpoch {
+		if !m.closed && epoch == w.epoch {
 			w.doneEpoch = epoch
 			w.attempt = nil
 			old := m.state.Swap(next)
@@ -584,8 +543,6 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 					m.hardwareKeys.Store(&keys)
 				}
 				m.graphErr = ""
-				clear(m.hwFailed)
-				m.stopCooldownTimerLocked()
 			}
 			if old != nil && old != emptyHardwareState && old != next {
 				if m.sessionsIdleLocked() {
@@ -624,7 +581,6 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 		}
 		m.refreshRTXAfterHardware(cfg, true)
 		m.markHardwareReady()
-		m.prepareCurrentLiveSDR()
 		m.syncHardwareHealth()
 		m.notifyChange()
 	}
@@ -643,7 +599,7 @@ func (m *Manager) hardwareChecksIdle() bool {
 
 func (m *Manager) currentHardwareContains(st *hardwareState) bool {
 	return slices.ContainsFunc(m.currentHardware().devices(), func(device *hardwareState) bool {
-		return device == st || st.liveSpeedIdentity != nil && device.liveSpeedIdentity == st.liveSpeedIdentity
+		return device == st || st.original != nil && device.original == st.original
 	})
 }
 
@@ -718,10 +674,6 @@ func (m *Manager) probeObservedFormats(st *hardwareState) {
 		if c, ok := device.feat.decode.(*decodeProbeCache); ok {
 			c.checkObserved()
 		}
-		if device.vaapiSpeed != nil {
-			device.vaapiSpeed.checkObserved()
-			device.vaapiSpeed.checkUsual()
-		}
 	}
 }
 
@@ -729,17 +681,10 @@ func hasObservedHardwareFormats(st *hardwareState) bool {
 	for _, device := range st.devices() {
 		if c, ok := device.feat.decode.(*decodeProbeCache); ok {
 			c.mu.Lock()
+			c.observeUnfinishedLocked()
 			pending := len(c.observed) != 0
 			c.mu.Unlock()
 			if pending {
-				return true
-			}
-		}
-		if c := device.vaapiSpeed; c != nil {
-			c.mu.Lock()
-			pending := len(c.observed) != 0
-			c.mu.Unlock()
-			if _, usual := c.nextUsual(); pending || usual {
 				return true
 			}
 		}
@@ -1082,7 +1027,7 @@ func (m *Manager) makeHardwareState(ctx context.Context, detector hwDetector, ff
 		hw:      hw,
 		feat:    feat,
 	}
-	st.liveSpeedIdentity = st
+	st.original = st
 	if decode != nil && decode.nonblocking {
 		until, limited := ctx.Value(quietUntilKey{}).(time.Time)
 		decode.analysis = func(ctx context.Context) (context.Context, func() bool) {
@@ -1096,10 +1041,6 @@ func (m *Manager) makeHardwareState(ctx context.Context, detector hwDetector, ff
 			}
 			return quiet, finish
 		}
-	}
-	if (hw.Name == AccelQSV && feat.hasEncoder("libx265")) || feat.vaapiToneMap != nil {
-		st.feat.vaapiMeasured = hw.Name == AccelVAAPI
-		st.vaapiSpeed = newVAAPISpeedCacheFor(m, st)
 	}
 	if restored == nil {
 		m.loadHardwareMeasurements(ctx, st, decode)
@@ -1123,12 +1064,5 @@ func (m *Manager) loadHardwareMeasurements(ctx context.Context, st *hardwareStat
 		} else {
 			decode.loadStoredHardwareVerdicts(ctx, st.hw)
 		}
-	}
-	if err := m.liveDecodeSpeeds.load(ctx, st, decode); err != nil && ctx.Err() == nil {
-		m.log.Warn("Live video decoder speeds could not be loaded", "err", err)
-	}
-	if st.vaapiSpeed != nil {
-		st.vaapiSpeed.loadStored(ctx, decode)
-		st.vaapiSpeed.wantUsual()
 	}
 }

@@ -1,12 +1,22 @@
 package resolver
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
+)
+
+const (
+	// bookkeepingSearches bounds the stored searches that wait for the writer,
+	// bookkeepingSeen the copies that searches found (some 1.5 KB each), and
+	// defaultBookkeepingLimit all that waits.
+	bookkeepingSearches     = 256
+	bookkeepingSeen         = 25_000
+	defaultBookkeepingLimit = 8192
 )
 
 type requestBookkeepingKey struct{}
@@ -28,7 +38,7 @@ func (s *Service) observeSearchResults(ctx context.Context, title *core.Title, r
 		releases := slices.Clone(results)
 		// Once an observation commits, a later timeout cannot send it back to
 		// the front of a potentially large indexer answer.
-		s.persistWrite(ctx, func(ctx context.Context) error {
+		s.enqueueBookkeeping(ctx, func(ctx context.Context) error {
 			purpose := core.IndexerPurpose(ctx)
 			if !core.UnattendedIndexerSearch(ctx) && (core.ExplicitPlay(ctx) ||
 				purpose == core.IndexerPurposePlayback || purpose == core.IndexerPurposeConsole || purpose == core.IndexerPurposeDetail) {
@@ -41,11 +51,14 @@ func (s *Service) observeSearchResults(ctx context.Context, title *core.Title, r
 				releases = releases[1:]
 			}
 			return nil
-		})
+		}, bookkeepingJob{seen: len(results)})
 	}
 	if s.searchObserved != nil {
 		observed := slices.Clone(results)
-		s.persistBookkeeping(ctx, func(ctx context.Context) { s.searchObserved(ctx, title, observed) })
+		s.enqueueBookkeeping(ctx, func(ctx context.Context) error {
+			s.searchObserved(ctx, title, observed)
+			return nil
+		}, bookkeepingJob{seen: len(results)})
 	}
 }
 
@@ -56,6 +69,7 @@ type bookkeepingJob struct {
 	// keep marks a write that is never displaced from a full queue (a
 	// title's release set: one queued job per title at most).
 	keep bool
+	seen int // the copies of a search it holds
 }
 
 // units weighs a job in the queue bound; a stored search weighs by its size.
@@ -79,13 +93,15 @@ func (j bookkeepingJob) backgroundOnly() bool {
 func (j bookkeepingJob) withoutSearch() bookkeepingJob {
 	j.history = slices.Clone(j.history)
 	for i := range j.history {
-		j.history[i].skipSearch = true
+		// The history row shows these few candidates; the others go now, not
+		// only when the row is written.
+		j.history[i].trace, j.history[i].skipSearch = compactTrace(j.history[i].trace), true
 	}
 	return j
 }
 
 // Client admission must not wait for optional evidence/history writes behind
-// the catalog's SQLite writer. Keep a bounded queue and one lazy worker; idle
+// the catalog's SQLite writer. Keep a queue and one lazy worker; idle
 // resolvers have no worker. Memory state is updated before enqueuing persistence.
 func (s *Service) persistBookkeeping(ctx context.Context, write func(context.Context)) {
 	s.persistWrite(ctx, func(ctx context.Context) error {
@@ -95,7 +111,7 @@ func (s *Service) persistBookkeeping(ctx context.Context, write func(context.Con
 }
 
 func (s *Service) persistWrite(ctx context.Context, write func(context.Context) error) {
-	s.enqueueBookkeeping(ctx, write, false)
+	s.enqueueBookkeeping(ctx, write, bookkeepingJob{})
 }
 
 func (s *Service) observeReleaseSearch(ctx context.Context, title *core.Title, releases []core.Release) {
@@ -106,10 +122,10 @@ func (s *Service) observeReleaseSearch(ctx context.Context, title *core.Title, r
 
 // A full optional-bookkeeping queue must not discard the selected release.
 func (s *Service) persistChoice(ctx context.Context, write func(context.Context) error) {
-	s.enqueueBookkeeping(ctx, write, true)
+	s.enqueueBookkeeping(ctx, write, bookkeepingJob{choice: true})
 }
 
-func (s *Service) enqueueBookkeeping(ctx context.Context, write func(context.Context) error, choice bool) {
+func (s *Service) enqueueBookkeeping(ctx context.Context, write func(context.Context) error, job bookkeepingJob) {
 	if foreground, _ := ctx.Value(requestBookkeepingKey{}).(bool); !foreground || s.db == nil {
 		if err := write(ctx); err != nil {
 			s.log.Debug("resolver bookkeeping write", "err", err)
@@ -117,9 +133,10 @@ func (s *Service) enqueueBookkeeping(ctx context.Context, write func(context.Con
 		return
 	}
 	values := store.DetachQueryStats(context.WithValue(context.WithoutCancel(ctx), requestBookkeepingKey{}, false))
-	s.queueBookkeeping(bookkeepingJob{write: func(attempt context.Context) error {
+	job.write = func(attempt context.Context) error {
 		return write(bookkeepingContext{Context: attempt, values: values})
-	}, choice: choice})
+	}
+	s.queueBookkeeping(job)
 }
 
 func (s *Service) queueBookkeeping(job bookkeepingJob) {
@@ -128,41 +145,64 @@ func (s *Service) queueBookkeeping(job bookkeepingJob) {
 		s.bgMu.Unlock()
 		return
 	}
-	const limit = 256
 	units := job.units()
+	if len(job.history) != 0 {
+		searches := units
+		for _, pending := range s.bookkeeping {
+			if len(pending.history) != 0 {
+				searches += pending.units()
+			}
+		}
+		// Only the stored searches are large. When many of them wait, a history
+		// row goes on without its search. That of a search nobody waited for is
+		// left out: the title's next one replaces it anyway.
+		if searches > bookkeepingSearches {
+			if job.backgroundOnly() {
+				waiting := len(s.bookkeeping)
+				s.historyDropped.Add(int64(len(job.history)))
+				s.bgMu.Unlock()
+				s.log.Warn("resolver bookkeeping is behind; left out a background search", "waiting", waiting)
+				return
+			}
+			job = job.withoutSearch()
+			units = job.units()
+		}
+	}
+	if job.seen > 0 {
+		seen := job.seen
+		for _, pending := range s.bookkeeping {
+			seen += pending.seen
+		}
+		// The next search finds again what an earlier one had seen, unlike a mark
+		// or a verdict. So these lists have a limit of their own, and the oldest go.
+		for seen > bookkeepingSeen {
+			index := slices.IndexFunc(s.bookkeeping, func(pending bookkeepingJob) bool { return pending.seen > 0 })
+			if index < 0 {
+				break
+			}
+			seen -= s.bookkeeping[index].seen
+			s.removeBookkeepingLocked(index)
+			s.log.Warn("resolver bookkeeping is behind; left out what an earlier search had found", "copies", bookkeepingSeen)
+		}
+	}
+	limit := cmp.Or(s.bookkeepingLimit, defaultBookkeepingLimit)
 	for s.bookkeepingSize+units > limit && len(s.bookkeeping) > 0 {
-		// Prefer to replace old diagnostics before a selected release.
-		// A kept write is never replaced.
-		index := slices.IndexFunc(s.bookkeeping, func(pending bookkeepingJob) bool { return !pending.keep })
+		// Every write waits for its turn: a verdict, a mark or a history row
+		// that is not stored is missing after a restart. Only a database that is
+		// away for hours gets here. Prefer to replace old diagnostics before a
+		// selected release. A kept write is never replaced.
+		index := -1
+		if !job.choice {
+			index = slices.IndexFunc(s.bookkeeping, func(pending bookkeepingJob) bool { return !pending.choice && !pending.keep })
+		}
+		if index < 0 {
+			index = slices.IndexFunc(s.bookkeeping, func(pending bookkeepingJob) bool { return !pending.keep })
+		}
 		if index < 0 {
 			break
 		}
-		if !job.choice {
-			index = slices.IndexFunc(s.bookkeeping, func(pending bookkeepingJob) bool { return !pending.choice && !pending.keep })
-			// What full search history adds never displaces a selected
-			// release: a background row is dropped, a stored search is shed
-			// down to the history row older versions wrote. Other writes keep
-			// replacing the oldest selected release, as before.
-			switch {
-			case index >= 0:
-			case job.backgroundOnly():
-				s.historyDropped.Add(int64(len(job.history)))
-				s.bgMu.Unlock()
-				s.log.Warn("resolver bookkeeping queue full of selected releases; dropped a background search", "capacity", limit)
-				return
-			case units > max(1, len(job.history)):
-				job = job.withoutSearch()
-				units = job.units()
-				continue
-			default:
-				index = slices.IndexFunc(s.bookkeeping, func(pending bookkeepingJob) bool { return !pending.keep })
-			}
-		}
-		s.bookkeepingSize -= s.bookkeeping[index].units()
 		s.historyDropped.Add(int64(len(s.bookkeeping[index].history)))
-		copy(s.bookkeeping[index:], s.bookkeeping[index+1:])
-		s.bookkeeping[len(s.bookkeeping)-1] = bookkeepingJob{}
-		s.bookkeeping = s.bookkeeping[:len(s.bookkeeping)-1]
+		s.removeBookkeepingLocked(index)
 		s.log.Warn("resolver bookkeeping queue full; replaced an older write", "capacity", limit)
 	}
 	s.bookkeepingSize += units
@@ -213,7 +253,14 @@ func (s *Service) queueBookkeeping(job bookkeepingJob) {
 	}()
 }
 
-// flushBookkeeping is a deterministic barrier for evidence readers in tests.
+func (s *Service) removeBookkeepingLocked(index int) {
+	s.bookkeepingSize -= s.bookkeeping[index].units()
+	copy(s.bookkeeping[index:], s.bookkeeping[index+1:])
+	s.bookkeeping[len(s.bookkeeping)-1] = bookkeepingJob{}
+	s.bookkeeping = s.bookkeeping[:len(s.bookkeeping)-1]
+}
+
+// flushBookkeeping is a deterministic barrier for evidence readers.
 // It waits for the current queue to drain, without joining unrelated discovery.
 func (s *Service) flushBookkeeping(ctx context.Context) error {
 	s.bgMu.Lock()

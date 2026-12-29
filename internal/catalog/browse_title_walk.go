@@ -173,7 +173,11 @@ func (c *Catalog) titlePageKeys(ctx context.Context, where string, args []any, q
 // This clears fields only for the eligibility check. The page retains the
 // complete predicate and the cursor scope retains the complete filter.
 func smallTitleWalkPage(q core.BrowseQuery, limit int) bool {
-	if limit > 50 || q.Desc {
+	if limit > mergedPageMax || q.Desc {
+		return false
+	}
+	if limit > 50 && len(q.Filter.IncludeCollectionNames) > 0 {
+		// The label leads to the few titles that may be listed.
 		return false
 	}
 	q.Filter.StepAsideProtocol, q.Filter.StepAsideRevision, q.Filter.StepAsideSessionKeys = "", 0, nil

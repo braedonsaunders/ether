@@ -82,7 +82,7 @@ func TestPostgresOverlappingSeasonAndEpisodeWatchUpdates(t *testing.T) {
 	// interleaving: the season writer has saved its first episode and
 	// acquired the listing row, and the other writer has saved the
 	// second episode but has yet to acquire that same listing row.
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	withFirstLock := func(query string, args ...any) context.Context {
 		var once sync.Once

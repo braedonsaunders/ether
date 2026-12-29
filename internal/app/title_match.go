@@ -12,6 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/overlays"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/simkl"
@@ -331,6 +332,10 @@ func (a *App) rekeyTitleBindings(ctx context.Context, tx *sql.Tx, old, next *cor
 		return nil, err
 	}
 	if err := vault.RekeyTitle(ctx, tx, old, next, explicit); err != nil {
+		return nil, err
+	}
+	// What is kept does not move with a title; what people ask for does.
+	if err := keep.RekeyRequests(ctx, tx, old.Key, next.Key); err != nil {
 		return nil, err
 	}
 	if err := catalog.RekeyTitle(ctx, tx, ranges, next.Key); err != nil {

@@ -921,6 +921,7 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 			if row.Layout.Present.Surface != nil {
 				wireID = surfaceRowWire(row)["id"].(string)
 			}
+			noteBootstrapPlainRow(r, wireID, view)
 			rowLeases[wireID] = rowLease{id: view.ID, expires: expiry, limit: pageRequest(view).Limit}
 			rows = append(rows, row)
 		}
@@ -1511,6 +1512,9 @@ func (i *instance) buildBootstrap(r *http.Request, v *frontend.Viewer, t string,
 	if e != nil {
 		return nil, e
 	}
+	if lease, ok := r.Context().Value(bootstrapDeadlineKey{}).(*bootstrapDeadline); ok {
+		lease.heroes = sources
+	}
 	var heroes []object
 	settings, _ := i.velaSettings()
 	if offersFeaturedBanner(settings) {
@@ -1749,7 +1753,9 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	if d.CanPlay == nil || *d.CanPlay {
 		frontend.RefillDetailSearch(i.host.Editions, i.host.DetailBursts(&i.detailBursts), v.ID, requestDevice(r).ID, d.Title)
 	}
-	i.warmDetail(r, v, d)
+	if i.warmDetail(r, v, d) && out["mediaSummary"] == nil {
+		frontend.ReportDetailPending(r.Context(), d.Title.Key, "media")
+	}
 	varyLanguage(w)
 	cacheDetail(w, r, out, pending)
 }

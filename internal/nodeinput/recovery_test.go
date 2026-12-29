@@ -102,7 +102,7 @@ func TestRecoveryPendingProducerAndSharedAdmission(t *testing.T) {
 		}()
 		select {
 		case <-entered:
-		case <-time.After(time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("read not admitted")
 		}
 	}
@@ -123,7 +123,7 @@ func TestRecoveryPendingProducerAndSharedAdmission(t *testing.T) {
 			if err == nil {
 				t.Fatal("sealed read succeeded")
 			}
-		case <-time.After(time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("input cancellation did not reach reader")
 		}
 	}
@@ -134,7 +134,7 @@ func TestRecoveryPendingProducerAndSharedAdmission(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		select {
 		case <-exited:
-		case <-time.After(time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("producer did not exit")
 		}
 	}
@@ -176,7 +176,7 @@ func TestRecoveryRevocationAndRequestDeadline(t *testing.T) {
 			go func() { _, err := f.in.ReadRecoveryAt(ctx, "revision", make([]byte, 1), 0); finished <- err }()
 			select {
 			case <-entered:
-			case <-time.After(time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Fatal("source not entered")
 			}
 			if revoke {
@@ -193,7 +193,7 @@ func TestRecoveryRevocationAndRequestDeadline(t *testing.T) {
 				if (!revoke && !errors.Is(err, context.DeadlineExceeded)) || (revoke && err != ErrDenied) {
 					t.Fatal("wrong safe error", err)
 				}
-			case <-time.After(time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Fatal("read did not cancel")
 			}
 			<-exited

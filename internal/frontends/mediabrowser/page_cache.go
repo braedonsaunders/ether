@@ -39,8 +39,8 @@ type cachedBody struct {
 	// kept under the home-work epoch check in checks and sent as no-store.
 	partial bool
 
-	// warm is the play warm-up the handler started for this page; a cached
-	// copy starts it again (zero Item when the handler did not).
+	// warm is the title page this is, with the play warm-up its handler
+	// started; a cached copy repeats both (zero item for other pages).
 	warm detailWarm
 }
 
@@ -48,9 +48,10 @@ type cachedBody struct {
 // version's item read, that version's source check (version is its handle,
 // release what the handle resolved to).
 type detailWarm struct {
-	item    frontend.RatingKey
-	version string
-	release string
+	item     frontend.RatingKey
+	version  string
+	release  string
+	pageOnly bool // a page without a warm-up, such as a season's
 }
 
 type changingVersionMenuKey struct{}
@@ -66,6 +67,11 @@ func noteChangingVersionMenu(r *http.Request) {
 // detailWarmKey carries a *detailWarm the detail handler sets when it starts
 // an item's play warm-up, so the cached page can repeat it.
 type detailWarmKey struct{}
+
+// noteDetailPage records that the page being rendered is key's own.
+func noteDetailPage(r *http.Request, key frontend.RatingKey) {
+	noteWarm(r, detailWarm{item: key, pageOnly: true})
+}
 
 // noteDetailWarm records that the page being rendered warmed key.
 func noteDetailWarm(r *http.Request, key frontend.RatingKey) {
@@ -310,7 +316,7 @@ func browseCacheKey(f frontend.PageFreshness, r *http.Request) string {
 		r.Header.Get("X-Emby-Device-Name"),
 		r.Header.Get("User-Agent"),
 	}, "\n")))
-	return fmt.Sprintf("%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%s|%s|%s", f.Catalog, f.Config, f.Watch, f.Favorite, f.Hidden, f.Listed, f.Images, f.Grants, f.Accounts, f.Safety, f.Libraries, f.KindSync, f.Layout, f.Availability, r.URL.RequestURI(), hex.EncodeToString(sum[:8]), device(r).Language)
+	return fmt.Sprintf("%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%s|%s|%s", f.Catalog, f.Config, f.Watch, f.Favorite, f.Hidden, f.Listed, f.Images, f.Grants, f.Accounts, f.Safety, f.Libraries, f.KindSync, f.Layout, f.Availability, f.StepAside, r.URL.RequestURI(), hex.EncodeToString(sum[:8]), device(r).Language)
 }
 
 type bodyCapture struct {

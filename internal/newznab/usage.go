@@ -298,6 +298,9 @@ func (c *Client) startUsageWriterLocked() {
 }
 
 func (c *Client) playbackAccounting(ctx context.Context) bool {
+	if keepGrabFor(ctx, "grab") != nil {
+		return false // its charge and receipt need the database
+	}
 	if core.IsPlaybackDelivery(ctx) || core.ExplicitPlay(ctx) || core.IndexerPurpose(ctx) == core.IndexerPurposePlayback {
 		return true
 	}

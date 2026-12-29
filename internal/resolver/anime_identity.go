@@ -4,7 +4,6 @@ import (
 	"context"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/animemap"
@@ -13,7 +12,7 @@ import (
 )
 
 func animeTitleKey(name string) string {
-	return releaseparse.NormalizeTitle(animeWidth.Replace(name))
+	return releaseparse.NormalizeTitle(releaseparse.FoldAnimeWidth(name))
 }
 
 type animeNameOwner struct {
@@ -239,18 +238,6 @@ func (a *animeReleaseIdentity) applyAnimeOffset(req core.SearchRequest, offset i
 		(slices.Contains(i.Episodes, local) || slices.Contains(i.AbsoluteEpisodes, local)) {
 		a.fileEpisode = local
 	}
-}
-
-func animeTitleStem(raw string) string {
-	raw = strings.TrimSpace(raw)
-	for strings.HasPrefix(raw, "[") {
-		end := strings.IndexByte(raw, ']')
-		if end < 0 {
-			break
-		}
-		raw = strings.TrimSpace(raw[end+1:])
-	}
-	return raw
 }
 
 func (a animeReleaseIdentity) targetRelease(rel core.Release, req core.SearchRequest) core.Release {

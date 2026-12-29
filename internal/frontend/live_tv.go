@@ -130,7 +130,10 @@ type LiveGuidePageQuery struct {
 	// CountLimit stops after this many authorized matches for a standalone
 	// page. The caller must leave room for its requested offset and items.
 	CountLimit int
-	Filter     LiveGuideFilter
+	// All returns every match at once, without a snapshot. It is for an order
+	// that the guide can't be read in; Offset, Snapshot and Limit are not used.
+	All    bool
+	Filter LiveGuideFilter
 }
 
 // LiveGuideFilter uses inclusive date bounds. EndsAfter is exclusive, for

@@ -13,7 +13,6 @@ const amdPreview: Hardware = {
   hwaccel: { name: "vaapi", device: "/dev/dri/renderD128", encoders: ["h264_vaapi", "hevc_vaapi"] },
   toneMap: ["vaapi", "zscale"],
   hardwareToneMap: true,
-  toneMapDecision: { route: "cpu", output: 1080, cpu: 1.61, gpu: 1.14 },
   colour: ["zscale", "colorspace", "scale"],
   hardwareVerdicts: (
     [

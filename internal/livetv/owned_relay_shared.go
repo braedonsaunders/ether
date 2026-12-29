@@ -89,6 +89,9 @@ func (s *Service) acquireOwnedRelay(ctx context.Context, ss *session, info core.
 		}
 		if sh.p != nil && sh.stopping == nil {
 			sh.refs++
+			if leavesStillPlaylist(caps) {
+				sh.p.tl.leavesStill.Store(true)
+			}
 			state.mu.Unlock()
 			s.revokeInput(ss) // discard the joiner's probe grant
 			return s.sharedRelayLease(key, sh), nil

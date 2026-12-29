@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -220,6 +221,51 @@ func (*recordingPosterRatings) NeedsPosterRating(context.Context, *core.Title) b
 func (q *recordingPosterRatings) QueuePosterRating(title core.Title) bool {
 	q.queued = append(q.queued, title.Key)
 	return true
+}
+
+type recordingPosterAwards struct {
+	recordingPosterRatings
+	awards []core.RatingKey
+}
+
+func (*recordingPosterAwards) NeedsPosterAward(context.Context, *core.Title, bool) bool { return true }
+
+func (q *recordingPosterAwards) QueuePosterAward(title core.Title) bool {
+	q.awards = append(q.awards, title.Key)
+	return true
+}
+
+func TestPosterAwardsSubmitAllTheSentDesigns(t *testing.T) {
+	queue := &recordingPosterAwards{}
+	page := &posterRatingPage{queue: queue, remaining: posterRatingsPerPage, awardQueue: queue}
+	ctx := context.WithValue(t.Context(), posterRatingPageKey{}, page)
+	var items []model.Metadata
+	var want []core.RatingKey
+	for i := int64(1); i <= 7; i++ {
+		title := core.Title{Key: core.MovieKey(i)}
+		key := title.Key.String()
+		thumb := discoveryArtworkURL(title.Key, "poster", "v1", "en")
+		notePosterRating(ctx, &title, key)
+		notePosterAwards(ctx, &title, key, thumb, "wide-v1")
+		if i == 7 {
+			continue // painted and dropped before sending
+		}
+		if i%2 == 0 {
+			thumb = appendWideCardParam(thumb, "wide-v1")
+		}
+		items = append(items, model.Metadata{RatingKey: key, Thumb: thumb, WideCardVersion: "wide-v1"})
+		want = append(want, title.Key)
+	}
+	batch := page.awardBatch([]model.Hub{{Metadata: items}})
+	if len(queue.awards) != 0 {
+		t.Fatal("collecting cards queued awards before a response")
+	}
+	page.submit(items)
+	batch.submit()
+	batch.submit()
+	if len(queue.queued) != posterRatingsPerPage || !slices.Equal(queue.awards, want) {
+		t.Fatalf("scores = %v, awards = %v, want %v", queue.queued, queue.awards, want)
+	}
 }
 
 func TestHomePosterRatingsSkipSupersededRefresh(t *testing.T) {

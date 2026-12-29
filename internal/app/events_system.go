@@ -476,7 +476,11 @@ func (a *App) onCatalogMetadataError(ev catalog.MetadataErrorEvent) {
 }
 
 func (a *App) onCollectionRebuilt(ev collections.RebuildEvent) {
-	if a == nil || a.eventBus == nil {
+	if a == nil {
+		return
+	}
+	a.keptCollectionBuilt(ev)
+	if a.eventBus == nil {
 		return
 	}
 	sourceKind := ev.SourceKind
@@ -554,6 +558,7 @@ func (a *App) onWatchlistSynced(ev watchlist.SyncEvent) {
 	if a == nil {
 		return
 	}
+	a.lookAtKeptList(keptListSource(keptWatchlist, ev.ViewerID))
 	if (ev.Added > 0 || ev.Removed > 0) && a.personalize != nil {
 		a.personalize.InvalidateViewerOwnerRows(ev.ViewerID)
 	}
@@ -607,8 +612,10 @@ func (a *App) onAuthViewerEvent(ev auth.ViewerEvent) {
 		a.publishViewerPluginShelfAdmission(context.Background(), ev.ViewerID)
 	case "deactivated":
 		a.removeViewerPluginShelfAdmission(context.Background(), ev.ViewerID)
+		a.lookAtKeptList(keptListSource(keptWatchlist, ev.ViewerID)) // it goes off with a viewer who is gone
 	case "merged":
 		a.removeViewerPluginShelfAdmission(context.Background(), ev.FromViewerID)
+		a.lookAtKeptList(keptListSource(keptWatchlist, ev.FromViewerID))
 		a.publishViewerPluginShelfAdmission(context.Background(), ev.IntoViewerID)
 	}
 	if a.eventBus == nil {
@@ -1231,6 +1238,7 @@ func (a *App) observeClusterMembership(ctx context.Context) {
 		h.lastLeaderEp = a.cluster.Epoch()
 		h.clusterSeeded = true
 		h.clusterMu.Unlock()
+		a.checkPostgresRoom(qctx, len(live))
 		return
 	}
 	var joined []cluster.Node
@@ -1249,6 +1257,9 @@ func (a *App) observeClusterMembership(ctx context.Context) {
 	h.clusterMu.Unlock()
 
 	memberCount := len(liveMap)
+	if len(joined) > 0 {
+		a.checkPostgresRoom(qctx, memberCount)
+	}
 	for _, n := range joined {
 		a.publishEvent(events.EventClusterNodeJoined, events.ClusterNodeJoinedPayload{
 			NodeID:      n.ID,

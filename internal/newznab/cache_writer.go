@@ -161,6 +161,19 @@ func (w *searchCacheWriter) pendingNZB(key string) []byte {
 	return bytes.Clone(body)
 }
 
+// pendingReleases are an indexer's releases whose NZB is still to be written.
+func (w *searchCacheWriter) pendingReleases(indexerID string) []core.Release {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []core.Release
+	for _, job := range w.nzbs {
+		if job.client.indexerID() == indexerID {
+			out = append(out, job.rel)
+		}
+	}
+	return out
+}
+
 // Managers attached to the same DB pool see outstanding writes during a
 // handoff. Entries live here only until their bounded flush finishes.
 type searchWriteKey struct {

@@ -45,8 +45,10 @@ func (s *Service) notify(hint string) {
 	iv.Notify(hint)
 }
 
-// notifyPin tells the other nodes a title's pin changed.
+// notifyPin tells the other nodes, and this node's PinChanged, that a
+// title's pin changed. It follows the pin's database write.
 func (s *Service) notifyPin(key core.RatingKey) {
+	s.notePinChanged(key)
 	s.notify("pin:" + strconv.FormatInt(int64(key), 10))
 }
 
@@ -61,6 +63,7 @@ func (s *Service) applyRemote(ctx context.Context, hints []string, all bool) {
 		s.failedGrabs = map[string]failedGrabMark{}
 		s.reps = map[string]reputation{}
 		s.avail = map[int64]availEntry{}
+		clear(s.limitedAvail)
 		s.clearAvailabilityEpochLocked()
 		clear(s.verified)
 		clear(s.verificationScopes)
@@ -114,12 +117,17 @@ func (s *Service) applyRemote(ctx context.Context, hints []string, all bool) {
 			}
 		case "bad":
 			s.reloadBad(ctx, arg)
+		case "copyread":
+			if keys, err := s.copyKeys(ctx, arg); err == nil {
+				s.forgetCopyFailuresHere(arg, keys)
+			}
 		case "grabfail":
 			s.reloadFailedGrab(ctx, arg)
 		case "avail":
 			if k, err := strconv.ParseInt(arg, 10, 64); err == nil {
 				s.mu.Lock()
 				delete(s.avail, k)
+				delete(s.limitedAvail, k)
 				s.forgetAvailabilityEpochLocked(k)
 				s.mu.Unlock()
 			}
@@ -174,7 +182,7 @@ func (s *Service) reloadBad(ctx context.Context, id string) {
 	}
 	switch {
 	case err == nil:
-		mark := badMark{reason: reason, at: time.Unix(at, 0), manual: manual == 1}
+		mark := badMark{reason: reason, at: time.Unix(at, 0), manual: manual == 1, copy: copyOf(contentKeys)}
 		s.bad[id] = mark
 		s.markBadContentLocked(contentKeys, mark)
 	case errors.Is(err, sql.ErrNoRows):

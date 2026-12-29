@@ -135,11 +135,11 @@ func (s *Servers) SetStepAside(ctx context.Context, id int64, stepAside bool) (P
 	return s.Server(ctx, id)
 }
 
-func (s *Servers) runDueHeld(ctx context.Context) {
+func (s *Servers) runDueHeld(ctx context.Context, began int64) {
 	now := s.now().UnixNano()
 	rows, err := s.db.QueryContext(ctx, `SELECT id FROM plexwatch_pms
-		WHERE step_aside<>0 AND held_next_run<=? AND held_next_allowed<=? AND held_lease<=?
-		ORDER BY held_next_run LIMIT ?`, now, now, now, pmsDuePerTick)
+		WHERE step_aside<>0 AND held_next_run<=? AND held_next_allowed<=? AND held_lease<=? AND (held_next_run>=? OR held_synced_at=0)
+		ORDER BY held_next_run LIMIT ?`, now, now, now, began, pmsDuePerTick)
 	if err != nil {
 		return
 	}

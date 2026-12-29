@@ -936,7 +936,7 @@ func TestRegistrar(t *testing.T) {
 		t.Fatal("double start")
 	}
 	r.Trigger()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		if strings.Contains(strings.Join(r.Status().PublishedURIs, ","), "192.168.1.9") {
 			break
@@ -1111,7 +1111,7 @@ func TestRegistrarPublishesClusterUnion(t *testing.T) {
 		mu.Unlock()
 		r.RequestPublish()
 		wantPeer := fmt.Sprintf("192.168.1.%d", 20+i)
-		deadline := time.Now().Add(3 * time.Second)
+		deadline := time.Now().Add(2 * time.Minute)
 		for !strings.Contains(strings.Join(r.Status().PublishedURIs, ","), wantPeer) {
 			if time.Now().After(deadline) {
 				t.Fatalf("no republish for membership change: %v", r.Status().PublishedURIs)

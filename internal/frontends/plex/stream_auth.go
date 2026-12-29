@@ -87,7 +87,10 @@ func (s *Server) activeViewer(ctx context.Context, id int64) *frontend.User {
 	return nil
 }
 
-func (s *Server) confirmMediaViewer(ctx context.Context, u *frontend.User, remote bool) *frontend.User {
+// confirmMediaViewer notes on the request when nobody could answer, so that it is
+// not answered like a refusal.
+func (s *Server) confirmMediaViewer(ctx context.Context, u *frontend.User, pr *Request) *frontend.User {
+	remote := pr.Remote
 	policy := s.policy()
 	if source, ok := policy.(frontend.UserPolicySource); ok {
 		u = source.UserPolicy(u)
@@ -105,6 +108,7 @@ func (s *Server) confirmMediaViewer(ctx context.Context, u *frontend.User, remot
 			return confirmed
 		}
 		if !errors.Is(err, frontend.ErrPolicyUnconfirmed) {
+			pr.policyUnanswered = errors.Is(err, frontend.PlaybackPolicyUnavailable)
 			return nil
 		}
 	}
@@ -136,7 +140,7 @@ func (s *Server) authenticateStreamGrant(r *http.Request, pr *Request) bool {
 	if !ok {
 		return false
 	}
-	u = s.confirmMediaViewer(r.Context(), u, pr.Remote)
+	u = s.confirmMediaViewer(r.Context(), u, pr)
 	if u == nil {
 		return false
 	}
@@ -179,7 +183,7 @@ func (s *Server) authenticateSessionRead(r *http.Request, pr *Request) bool {
 	if u == nil {
 		return false
 	}
-	u = s.confirmMediaViewer(r.Context(), u, pr.Remote)
+	u = s.confirmMediaViewer(r.Context(), u, pr)
 	if u == nil {
 		return false
 	}
@@ -312,7 +316,7 @@ func (s *Server) authenticateManifestRefetch(r *http.Request, pr *Request) (*htt
 	if u == nil {
 		return nil, false
 	}
-	u = s.confirmMediaViewer(r.Context(), u, pr.Remote)
+	u = s.confirmMediaViewer(r.Context(), u, pr)
 	if u == nil {
 		return nil, false
 	}

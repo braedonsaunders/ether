@@ -41,10 +41,8 @@ func TestImportQualityProfileSkipsQualitiesEtherCannotMatch(t *testing.T) {
 	if p.Language != "original" {
 		t.Errorf("language %q, want original", p.Language)
 	}
-	for _, want := range []string{"Left out Raw-HD, SDTV", "Upgrade and cutoff"} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("warnings lack %q:\n%s", want, joined)
-		}
+	if len(imp.Warnings) != 1 || !strings.HasPrefix(joined, "Left out Raw-HD, SDTV") {
+		t.Errorf("warnings:\n%s", joined)
 	}
 }
 

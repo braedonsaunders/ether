@@ -85,6 +85,7 @@ func (f *fakeRD) handler(t *testing.T) http.Handler {
 	mux.HandleFunc("GET /torrents", auth(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		w.Header().Set("X-Total-Count", map[bool]string{true: "1", false: "0"}[f.existing])
 		if f.existing {
 			fmt.Fprintf(w, `[{"id":"OLD","hash":"%s","status":"downloaded"}]`, strings.ToUpper(testHash))
 			return

@@ -353,6 +353,15 @@ func (m *Manager) NotePlaybackMediaRequest(id, trace string) {
 	}
 }
 
+// noteFirstBytes ends the part of a start that Ether answers for: from here on
+// the app has something to read.
+func (m *Manager) noteFirstBytes(ctx context.Context, s *session) {
+	if s.firstBytesNoted.Load() || s.firstBytesNoted.Swap(true) {
+		return
+	}
+	m.recordTimelineContext(ctx, s, TimelineEvent{Kind: "first_bytes", Level: "info", Message: "First bytes sent"})
+}
+
 func timelineStartDetail(ctx context.Context, caps core.ClientCaps, prefer string) string {
 	var parts []string
 	dev := strings.TrimSpace(caps.DeviceName)

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // slateTS is one TS packet carrying a PES with a PTS, enough for shiftTS.
@@ -73,7 +75,7 @@ func TestOwnedTimelineKeepsPublishingWhileReplacementWarms(t *testing.T) {
 	tl.expectStart(1, 4*time.Second)
 	tl.ingest(&ownedSegment{ext: "ts", dur: 4 * time.Second})
 	tl.producerChanging()
-	clock = clock.Add(5 * time.Second)
+	clock = clock.Add(lateSegmentTargets * 4 * time.Second)
 	tl.tickLocked(clock)
 	tl.ingest(&ownedSegment{ext: "ts", dur: 4 * time.Second, disc: true})
 
@@ -87,7 +89,7 @@ func TestOwnedTimelineKeepsPublishingWhileReplacementWarms(t *testing.T) {
 			t.Fatalf("segment = %+v, want media and discontinuity sequence %d", seg, i)
 		}
 	}
-	for range 12 {
+	for range 24 {
 		tl.ingest(&ownedSegment{ext: "ts", dur: time.Second})
 	}
 	target, segments = parseOwned(t, tl.render(func(seq int64, _ string) string { return strconv.FormatInt(seq, 10) },
@@ -277,15 +279,80 @@ func TestOwnedCopyOutputDeadlineWithHealthyInput(t *testing.T) {
 	tl.setRelayOutputDeadline(false, true, false)
 	tl.expectStart(1, 6*time.Second)
 	tl.ingest(&ownedSegment{ext: "ts", dur: 5 * time.Second})
-	clock = clock.Add(6 * time.Second)
+	clock = clock.Add(lateSegmentTargets*6*time.Second - time.Millisecond)
 	tl.tickLocked(clock)
 	if len(tl.window) != 1 {
 		t.Fatal("replaced the source before the deadline")
 	}
-	clock = clock.Add(250 * time.Millisecond)
+	clock = clock.Add(time.Millisecond)
 	tl.tickLocked(clock)
 	if len(tl.window) != 2 || !tl.window[1].slate || tl.window[1].seq != 1 || !tl.window[1].disc {
 		t.Fatal("healthy transport kept the copy output deadline from publishing slate")
+	}
+}
+
+// A late segment is not an outage. One piece of slate instead of a segment
+// that came 0.3 s late stopped the picture of an Android TV box for good.
+func TestALateSegmentIsAwaitedWhileTheProviderSends(t *testing.T) {
+	sending := UpstreamHealth{Kind: "ts", Connected: true, LiveSocket: true, StallAfter: tapStallAfter, DataAge: 50 * time.Millisecond}
+	silent := sending
+	silent.Connected, silent.Stalled, silent.DataAge = false, true, tapStallAfter
+	failed := silent
+	failed.Failed = true
+	copied := func(tl *ownedTimeline) { tl.setRelayOutputDeadline(false, true, false) }
+	heldCut := func(tl *ownedTimeline) { tl.setRelayOutputDeadline(false, true, true) }
+	encoded := func(tl *ownedTimeline) { tl.setRelayOutputDeadline(true, false, false) }
+	replaced := func(tl *ownedTimeline) { tl.producerChanging() }
+	passthrough := func(tl *ownedTimeline) { tl.passthroughOutputDeadline = true }
+	ended := func(tl *ownedTimeline) { tl.noteInputFailure() }
+	copiedFor := func(caps core.ClientCaps) func(*ownedTimeline) {
+		return func(tl *ownedTimeline) { copied(tl); tl.leavesStill.Store(leavesStillPlaylist(caps)) }
+	}
+	for _, tc := range []struct {
+		name   string
+		mode   func(*ownedTimeline)
+		health *UpstreamHealth
+		slate  time.Duration // after the newest segment
+	}{
+		{"copied for Apple, the provider sends", func(tl *ownedTimeline) { copied(tl); tl.leavesStill.Store(true) }, &sending, 2500 * time.Millisecond},
+		{"copied for Vela in Safari, the provider sends", copiedFor(core.ClientCaps{Product: "Vela", Platform: "web", AppleBrowserHLS: true}), &sending, 2500 * time.Millisecond},
+		{"copied for Vela in Chrome, the provider sends", copiedFor(core.ClientCaps{Product: "Vela", Platform: "web"}), &sending, 6 * time.Second},
+		{"Ether's encoder ended for Apple, the provider sends", func(tl *ownedTimeline) { ended(tl); tl.leavesStill.Store(true) }, &sending, 2500 * time.Millisecond},
+		{"copied, the provider sends", copied, &sending, 6 * time.Second},
+		{"copied, the provider is silent", copied, &silent, 2250 * time.Millisecond},
+		{"copied, the input is gone", copied, &failed, 2 * time.Second},
+		{"copied cut held for the encoder, the provider sends", heldCut, &sending, 6 * time.Second},
+		{"copied cut held for the encoder, the provider is silent", heldCut, &silent, 2250 * time.Millisecond},
+		{"encoded, the provider sends", encoded, &sending, 6 * time.Second},
+		{"encoded, the provider is silent", encoded, &silent, 2500 * time.Millisecond},
+		{"another producer starts, the provider sends", replaced, &sending, 6 * time.Second},
+		{"Ether's encoder ended, the provider sends", ended, &sending, 6 * time.Second},
+		{"Ether's encoder ended, the provider is silent", ended, &silent, 2 * time.Second},
+		{"passed on, the provider refuses", ended, nil, 2 * time.Second},
+		{"passed on, no new segment listed", passthrough, nil, 4 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := time.Unix(1_000_000, 0)
+			tl := newOwnedTimeline("late", slog.New(slog.DiscardHandler), func() time.Time { return clock }, 0,
+				func(slateProfile) *slateClip { return &slateClip{ext: "ts", dur: 2 * time.Second, data: slateTS(0)} })
+			if tc.health != nil {
+				tl.inputHealth = func() (UpstreamHealth, bool) { return *tc.health, true }
+			}
+			tc.mode(tl)
+			tl.expectStart(1, 2*time.Second)
+			tl.ingest(&ownedSegment{ext: "ts", dur: 2 * time.Second})
+			tc.mode(tl)
+			clock = clock.Add(tc.slate - time.Millisecond)
+			tl.tickLocked(clock)
+			if tl.slateSegments != 0 {
+				t.Fatalf("slate before %s", tc.slate)
+			}
+			clock = clock.Add(time.Millisecond)
+			tl.tickLocked(clock)
+			if tl.slateSegments != 1 {
+				t.Fatalf("slate segments after %s = %d, want 1", tc.slate, tl.slateSegments)
+			}
+		})
 	}
 }
 
@@ -298,7 +365,7 @@ func TestOwnedCopyHandoffPacesHolds(t *testing.T) {
 	tl.expectStart(1, 6*time.Second)
 	tl.ingest(&ownedSegment{ext: "ts", dur: 5 * time.Second})
 
-	clock = clock.Add(6*time.Second + 250*time.Millisecond)
+	clock = clock.Add(lateSegmentTargets * 6 * time.Second)
 	tl.tickLocked(clock)
 	if len(tl.window) != 2 || !tl.window[1].slate {
 		t.Fatal("copy did not publish a hold at the deadline")

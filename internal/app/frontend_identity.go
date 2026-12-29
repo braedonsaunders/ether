@@ -478,7 +478,7 @@ func (s surfaceIdentity) QuickConnectPoll(ctx context.Context, secret string) (s
 	if errors.Is(err, identity.ErrQuickConnectPending) {
 		return "", frontend.ErrQuickConnectPending
 	}
-	return grant, err
+	return grant, identityLookupErr(err)
 }
 
 // QuickConnectPollDevice redeems or replays a secret for one device.
@@ -523,7 +523,7 @@ func (s surfaceIdentity) QuickConnectDetails(ctx context.Context, secret string)
 	}
 	details, err := s.quick.DetailsSurface(ctx, string(s.surface), secret)
 	if err != nil {
-		return frontend.QuickConnectDetails{}, err
+		return frontend.QuickConnectDetails{}, identityLookupErr(err)
 	}
 	return frontend.QuickConnectDetails{Approved: details.Approved, Code: details.Code, Secret: secret, Device: details.Device, CreatedAt: details.CreatedAt, ExpiresAt: details.ExpiresAt}, nil
 }
@@ -578,7 +578,7 @@ func (s surfaceIdentity) checkAppLogin(ctx context.Context) error {
 	}
 	retry, err := s.appLogin.RetryAfter(ctx, string(s.surface), ip)
 	if err != nil {
-		return err
+		return identityLookupErr(err)
 	}
 	if retry > 0 {
 		return &frontend.IdentityRateLimitError{RetryAfter: retry}
@@ -602,6 +602,9 @@ func (s surfaceIdentity) AuthenticateAppPassword(ctx context.Context, username, 
 		if err == nil && viewer != nil {
 			return viewer, nil
 		}
+		if errors.Is(err, frontend.ErrIdentityUnavailable) {
+			return nil, err // nobody looked at the password, so it is no failed attempt
+		}
 	}
 	if err := s.allow(ctx, s.appLogin, string(s.surface)); err != nil {
 		return nil, err
@@ -619,10 +622,17 @@ func (s surfaceIdentity) AuthenticateAppToken(ctx context.Context, username, tok
 	if err := s.checkAppLogin(ctx); err != nil {
 		return nil, err
 	}
-	if credential, ok := s.grants.AppLoginTokenCredential(ctx, string(s.surface), username, token, salt); ok {
+	credential, ok, err := s.grants.AppLoginTokenCredential(ctx, string(s.surface), username, token, salt)
+	if err = identityLookupErr(err); errors.Is(err, frontend.ErrIdentityUnavailable) {
+		return nil, err
+	}
+	if ok {
 		viewer, err := s.Resolve(ctx, credential)
 		if err == nil && viewer != nil {
 			return viewer, nil
+		}
+		if errors.Is(err, frontend.ErrIdentityUnavailable) {
+			return nil, err // nobody looked at the password, so it is no failed attempt
 		}
 	}
 	if err := s.allow(ctx, s.appLogin, string(s.surface)); err != nil {
@@ -667,7 +677,8 @@ func (s surfaceIdentity) GrantScopeCurrent(ctx context.Context, scope string, de
 	if s.grants == nil || s.policy.ExternalIdentity {
 		return nil, core.ErrUnauthorized
 	}
-	return s.grants.GrantScopeCurrent(ctx, string(s.surface), scope, device)
+	viewer, err := s.grants.GrantScopeCurrent(ctx, string(s.surface), scope, device)
+	return viewer, identityLookupErr(err)
 }
 func (s surfaceIdentity) plexConfigured() bool {
 	if s.users == nil {

@@ -2,6 +2,7 @@ package playback
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -59,10 +60,17 @@ const (
 type warmEntry struct {
 	detailPreparation   bool
 	detailProbeObserved bool // guarded by Manager.mu
-	plexTap             bool // guarded by Manager.mu
-	headers             plexHeaderProbe
-	tapHeaders          *plexTapHeaders
-	missingUsenet       *missingUsenetChecks
+	// holding is set (mu) while a page's preparation waits to see whether the
+	// viewer stays, and takes no slot meanwhile. stayed is set once they did.
+	holding, stayed bool
+	// held is closed when that wait begins. Nobody waits for the tracks then:
+	// they can't come before the viewer has stayed and an indexer has answered.
+	held          chan struct{}
+	plexTap       bool           // guarded by Manager.mu
+	arrival       startupArrival // of the copy a queue or page opened first
+	headers       plexHeaderProbe
+	tapHeaders    *plexTapHeaders
+	missingUsenet *missingUsenetChecks
 
 	nextEpisode    bool
 	offset         time.Duration
@@ -93,6 +101,7 @@ type warmEntry struct {
 	opening        *core.Resolution // mu; the current candidate, published before opening
 	openingPinned  bool             // mu; whether opening is covered by an owner pin
 	openingTitle   *core.Title      // mu; title metadata for opening
+	silent         *core.Resolution // mu; the first candidate given up because it sent nothing
 	openingUpdate  chan struct{}    // mu; signals a change in candidate or probe ownership
 	probing        bool             // mu; this entry owns the current candidate's probe
 	playOpenRacers int              // mu; Play selections taking over the pending open
@@ -491,6 +500,7 @@ func (m *Manager) ProbePlexPlayHeaders(ctx context.Context, user *core.User, key
 	if user == nil || caps.ClientID == "" {
 		return core.ErrPrepareSlow
 	}
+	defer m.playStarts(ctx)()
 	sharedTracks := core.QueuePlayProbe(ctx)
 	// Queue creation already supplies the client's play deadline. Keep
 	// that allowance when waiting for its accepted source.
@@ -709,6 +719,7 @@ func (m *Manager) ProbePlayMetadata(ctx context.Context, user *core.User, key co
 	if user == nil || caps.ClientID == "" {
 		return core.ErrPrepareSlow
 	}
+	defer m.playStarts(ctx)()
 	id := identity{userID: user.ID, clientID: caps.ClientID, key: key, surface: m.playbackSurface(string(caps.Protocol))}
 	previous, _ := core.NextEpisodePreparation(ctx)
 	if previous == 0 {
@@ -892,6 +903,98 @@ func (m *Manager) HasActivePrepare(user *core.User, key core.RatingKey, caps cor
 	return false
 }
 
+// SourceArriving reports whether the copy a Play of this title opens still gets
+// somewhere, and whether it waits for the disk of an own file, which may sleep.
+func (m *Manager) SourceArriving(user *core.User, key core.RatingKey, caps core.ClientCaps) (arriving, disk bool) {
+	if user == nil || caps.ClientID == "" {
+		return false, false
+	}
+	now, surface := time.Now(), m.playbackSurface(string(caps.Protocol))
+	look := func(id identity, a *startupArrival) {
+		if a != nil && id.userID == user.ID && id.clientID == caps.ClientID && id.key == key && id.surface == surface {
+			arriving = arriving || a.coming(now)
+			disk = disk || a.files.Pending()
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, f := range m.flights {
+		look(k.id, f.arrival)
+	}
+	for id, e := range m.warm {
+		look(id, &e.arrival)
+	}
+	return arriving, disk
+}
+
+// AutoSourceArriving is SourceArriving for the copy that is opened for Auto. The search
+// for one, and its first two seconds, count as getting somewhere, unless a copy of the
+// title sent nothing just before.
+func (m *Manager) AutoSourceArriving(user *core.User, key core.RatingKey, caps core.ClientCaps) (arriving, disk bool) {
+	if user == nil || caps.ClientID == "" {
+		return false, false
+	}
+	m.mu.Lock()
+	e := m.warm[identity{userID: user.ID, clientID: caps.ClientID, key: key, surface: m.playbackSurface(string(caps.Protocol))}]
+	silent := m.copySilentLocked(key)
+	m.mu.Unlock()
+	if silent && e != nil {
+		return e.arrival.coming(time.Now()), e.arrival.files.Pending()
+	}
+	return e == nil || !e.arrival.silent(&e.arrival.quiet, time.Now(), autoSourceGrace), e != nil && e.arrival.files.Pending()
+}
+
+// CopySilent reports that a copy of the title sends nothing, or did so in the last
+// minutes: then the one a viewer picks gets no more time than a copy that Auto took.
+func (m *Manager) CopySilent(user *core.User, key core.RatingKey, caps core.ClientCaps) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.copySilentLocked(key) {
+		return true
+	}
+	if user == nil || caps.ClientID == "" {
+		return false
+	}
+	surface := m.playbackSurface(string(caps.Protocol))
+	for id, e := range m.warm {
+		if id.userID != user.ID || id.clientID != caps.ClientID || id.key != key || id.surface != surface {
+			continue
+		}
+		select {
+		case <-e.done: // it found one
+		default:
+			if e.arrival.silent(&e.arrival.quiet, time.Now(), autoSourceGrace) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// silentWarmKey carries the place for a copy that a queue or page had begun to open and
+// that Play gave up. What was listed after it is opened next.
+type silentWarmKey struct{}
+
+func (e *warmEntry) noteSilent(m *Manager, res *core.Resolution) {
+	e.arrival.gaveUp.Store(true)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if e.silent == nil {
+		first := *res
+		e.silent = &first
+	}
+}
+
+// handOverLocked fills that place. The caller holds m.mu.
+func (e *warmEntry) handOverLocked(ctx context.Context) {
+	place, ok := ctx.Value(silentWarmKey{}).(*core.Resolution)
+	if first := cmp.Or(e.silent, e.opening); ok && first != nil {
+		*place = *first
+	}
+}
+
+const autoSourceGrace = 2 * time.Second
+
 // waitActivePrepare joins a foreground Prepare until it publishes the probed
 // session. Once either path has a source, use the remaining probe budget.
 func (m *Manager) waitActivePrepare(ctx context.Context, pf *flight, searchDeadline, deadline time.Time, id identity, user *core.User, key core.RatingKey, caps core.ClientCaps) error {
@@ -1001,10 +1104,66 @@ func waitFlightDone(ctx context.Context, done <-chan struct{}, deadline time.Tim
 	}
 }
 
-// nextEpisodeSearcher is a resolver that can search for an episode ahead of
-// Play, within core.NextEpisodeAllowance.
-type nextEpisodeSearcher interface {
-	SearchNextEpisode(ctx context.Context, title *core.Title) bool
+// preparationAllowanceTTL is how long a title's preparation shares one
+// allowance, however often it is attempted.
+const preparationAllowanceTTL = 6 * time.Hour
+
+type titleAllowance struct {
+	*core.PreparationAllowance
+	at time.Time
+}
+
+// preparationAllowance is what preparing title may cost at the indexers. All
+// viewers and devices share it, and so do its page and the episode before it.
+func (m *Manager) preparationAllowance(title core.RatingKey, purpose string) *core.PreparationAllowance {
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if a, ok := m.allowances[title]; ok && now.Sub(a.at) < preparationAllowanceTTL {
+		return a.For(purpose)
+	}
+	for k, a := range m.allowances {
+		if now.Sub(a.at) >= preparationAllowanceTTL {
+			delete(m.allowances, k)
+		}
+	}
+	if m.allowances == nil {
+		m.allowances = map[core.RatingKey]titleAllowance{}
+	}
+	a := titleAllowance{core.NewPreparationAllowance(purpose), now}
+	m.allowances[title] = a
+	return a.PreparationAllowance
+}
+
+// maxPagesAnHour is how many of a viewer's pages may ask an indexer in an
+// hour. It bounds an app that reads titles steadily, also where the indexers
+// have no daily limit.
+const maxPagesAnHour = 20
+
+// pageAllowance is preparationAllowance for a page viewer stays on.
+func (m *Manager) pageAllowance(viewer int64, title core.RatingKey) (_ *core.PreparationAllowance, ok bool) {
+	a := m.preparationAllowance(title, core.IndexerPurposeDetail)
+	if a.Used() {
+		return a, true
+	}
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	recent := slices.DeleteFunc(m.pagesAsked[viewer], func(at time.Time) bool { return now.Sub(at) >= time.Hour })
+	if ok = len(recent) < maxPagesAnHour; ok {
+		recent = append(recent, now)
+	}
+	if m.pagesAsked == nil {
+		m.pagesAsked = map[int64][]time.Time{}
+	}
+	m.pagesAsked[viewer] = recent
+	return a, ok
+}
+
+// aheadSearcher is a resolver that can search for a title ahead of
+// Play, within core.PreparationAllowance.
+type aheadSearcher interface {
+	SearchAhead(ctx context.Context, next core.ResolveRequest) bool
 }
 
 func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.RatingKey, caps core.ClientCaps, opts core.PrewarmOptions, metadata, playProbe bool, report func(core.PrefetchResult)) core.PrewarmAdmission {
@@ -1023,6 +1182,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		reason = core.PrewarmDetail
 	}
 	if !playProbe && reason == core.PrewarmDetail && !opts.DuringPlayback {
+		m.OpenPage(user.ID, caps.ClientID, key)
 		if m.DetailBurst(user.ID, caps.ClientID, key) {
 			return core.PrewarmDeferred
 		}
@@ -1210,9 +1370,13 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			default:
 			}
 		}
-		if reason == core.PrewarmDetail && ident.userID == user.ID && ident.clientID == caps.ClientID && ident.key != key && (playProbe || now.Sub(e.started) >= 2*time.Second) {
+		// A page that asks an indexer goes on: its title has spent its one search.
+		if reason == core.PrewarmDetail && ident.userID == user.ID && ident.clientID == caps.ClientID && ident.key != key && !e.stayed && (playProbe || now.Sub(e.started) >= 2*time.Second) {
 			m.removeWarmLocked(ident)
 			continue
+		}
+		if e.holding || e.stayed {
+			continue // pages that may ask an indexer have slots of their own
 		}
 		active++
 		if !playProbe && ident.userID == user.ID {
@@ -1315,7 +1479,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 	if playProbe && previous == 0 && core.ExplicitPlay(requestCtx) {
 		markPlay()
 	}
-	e := &warmEntry{nextEpisode: previous != 0, offset: opts.StartOffset, profileKey: profileKey(profileObj), profileObj: profileObj, caps: caps, done: make(chan struct{}), finished: make(chan struct{}), opened: make(chan struct{}), sourced: make(chan struct{}), foreground: fg, play: markPlay, playProbe: playProbe, plexTap: tap, promoted: promoted, openingPrefetch: prefetchBytes > 0, started: now, expires: now.Add(preResolveTTL)}
+	e := &warmEntry{nextEpisode: previous != 0, offset: opts.StartOffset, profileKey: profileKey(profileObj), profileObj: profileObj, caps: caps, done: make(chan struct{}), finished: make(chan struct{}), opened: make(chan struct{}), sourced: make(chan struct{}), held: make(chan struct{}), foreground: fg, play: markPlay, playProbe: playProbe, plexTap: tap, promoted: promoted, openingPrefetch: prefetchBytes > 0, started: now, expires: now.Add(preResolveTTL)}
 	if tap {
 		// The queue can stop waiting before we publish the source for Play.
 		// Its deadline only limits the extra wait for Matroska track headers.
@@ -1412,7 +1576,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			// successor tracks gets a playback probe without explicit Play.
 			if !playProbe {
 				ctx = core.WithUnattendedSearch(ctx)
-				ctx = core.WithNextEpisodeAllowance(ctx, core.NextEpisodeAllowanceFrom(requestCtx))
+				ctx = core.WithPreparationAllowance(ctx, m.preparationAllowance(key, core.IndexerPurposeWarmup))
 			}
 			probeCtx := ctx
 			isSuccessor := sync.OnceValue(func() bool {
@@ -1433,6 +1597,8 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		}
 		e.setCancel(cancel)
 		ctx = context.WithValue(ctx, warmOpenOwnerKey{}, e)
+		ctx, _ = m.doubtOldChecks(ctx, key)
+		ctx = core.WithSourceProgress(e.arrival.watch(ctx), &core.SourceProgress{Received: e.arrival.note})
 		if caps.Protocol == "plex" {
 			ctx = context.WithValue(ctx, plexHeaderProbeKey{}, &e.headers)
 		}
@@ -1580,7 +1746,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			info.Size = size
 			return info
 		}
-		resolveCtx := ctx
+		resolveCtx, pageSpent := ctx, false
 		if playProbe {
 			resolveCtx = core.WithPlaybackProbe(ctx)
 			if caps.Protocol == "plex" {
@@ -1650,13 +1816,40 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 						// The only copy must remain playable.
 						res, err = m.deps.Resolver.Resolve(resolveCtx, retryReq)
 					}
-					if res == nil && reason == core.PrewarmNextEpisode && ctx.Err() == nil {
-						// Nothing Ether knows could be prepared. Look for the
-						// episode once instead of leaving it to Play.
-						if searcher, ok := m.deps.Resolver.(nextEpisodeSearcher); ok && searcher.SearchNextEpisode(ctx, title) {
-							res, err = m.deps.Resolver.Resolve(resolveCtx, req)
+					endTurn := func() {}
+					var known *core.Resolution // the page's best copy without asking an indexer
+					if pagesAskIndexers && e.detailPreparation && !cachedMetadata && !id.exact && !m.playWouldTake(session, res) &&
+						!m.playedBefore(ctx, u.ID, title, profile, caps) {
+						if release, ok := m.pageHeld(ctx, id, e, wallStarted); ok {
+							// What Ether knows isn't what Play would take, and the
+							// viewer stays on the page: the title may spend its
+							// allowance.
+							release = sync.OnceFunc(release)
+							endTurn = release
+							defer release()
+							if allowance, ok := m.pageAllowance(u.ID, key); ok {
+								ctx = core.WithSpeculativeGrabs(core.WithPreparationAllowance(ctx, allowance))
+								resolveCtx, pageSpent, known = ctx, true, res
+								res, err = m.deps.Resolver.Resolve(resolveCtx, req)
+							}
 						}
 					}
+					if res == nil && (reason == core.PrewarmNextEpisode || pageSpent) && ctx.Err() == nil {
+						// Nothing Ether knows could be prepared, or a better copy may
+						// exist. Look for the title once instead of leaving it to
+						// Play. The best known copy was left aside for that search, so
+						// it has its turn again also when the search has failed.
+						allowance := core.PreparationAllowanceFrom(ctx)
+						if searcher, ok := m.deps.Resolver.(aheadSearcher); ok && allowance.SearchLeft() {
+							if searcher.SearchAhead(ctx, req); !allowance.SearchLeft() && ctx.Err() == nil {
+								res, err = m.deps.Resolver.Resolve(resolveCtx, req)
+							}
+						}
+					}
+					if res == nil && known != nil && ctx.Err() == nil {
+						res, err = known, nil
+					}
+					endTurn() // opening and measuring the file asks no indexer
 					if (err != nil || res == nil) && !id.exact && !playProbe && reason == core.PrewarmDetail && caps.BroadcastBitrateKbps == 0 {
 						// A detail page for a title the viewer played keeps that
 						// file's stored tracks while no search can answer. The
@@ -1712,7 +1905,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 					continue
 				}
 				if m.releaseNamesakeRejected(ctx, session, res.Release) {
-					m.markBad(res.Release.ID, "release names the other title")
+					m.markBad(res.Release, res.NZB, core.ReasonOtherTitle)
 					tried = append(tried, res.Release.ID)
 					if len(res.Alternates) > 0 {
 						alternates = res.Alternates
@@ -1751,11 +1944,23 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				candidate := *res
 				m.mu.Lock()
 				e.opening = &candidate
+				e.arrival.chose(time.Now().Add(-res.SilentFor))
 				e.openingPinned = pinned
 				e.openingTitle = title
 				e.notifyCandidateChangedLocked()
 				m.mu.Unlock()
 			}
+			// Somebody waits for this copy, or presses again soon: one that sends nothing
+			// makes room for the next.
+			probeCtx, settled := ctx, func() {}
+			if playProbe && auto && !pinned && !cachedMetadata && !detailOnly {
+				var endOpen context.CancelFunc
+				probeCtx, endOpen, settled = e.arrival.whileComing(ctx, &e.arrival.began)
+				//nolint:gocritic // what opened is read until the warm-up ends
+				defer endOpen()
+				openCtx = core.WithCatalogViewer(probeCtx, &u)
+			}
+			wentSilent := func() bool { return probeCtx.Err() != nil && ctx.Err() == nil }
 			src, finish, err := m.openSource(openCtx, session.sources, res)
 			if tap && waitTransientSourceOpen(openCtx, err) && !e.openingAborted() {
 				// A recent checkFiles read can be retiring this payload.
@@ -1763,6 +1968,11 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				src, finish, err = m.openSource(openCtx, session.sources, res)
 			}
 			if err != nil {
+				if wentSilent() {
+					err = core.ErrPlaybackSourceTimeout
+					e.noteSilent(m, res)
+				}
+				settled()
 				if searchEnded() {
 					break
 				}
@@ -1803,7 +2013,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				return
 			}
 			m.noteWarmCause(res, src, reason, cacheTitle(*title))
-			probeCtx := withDeferredGenerationFills(ctx)
+			probeCtx = withDeferredGenerationFills(probeCtx)
 			if !cachedMetadata && !detailOnly {
 				probeCtx = withRuntimeTracker(probeCtx, rt)
 			}
@@ -1814,7 +2024,12 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				cached = e.tapHeaders.probeFor(probeCtx, res.Release.ID)
 			}
 			generation, err := m.probeGeneration(probeCtx, session, res, src, finish, fallbackInfo, cached)
+			settled()
 			if err != nil {
+				if wentSilent() {
+					err = core.ErrPlaybackSourceTimeout
+					e.noteSilent(m, res)
+				}
 				if searchEnded() {
 					break
 				}
@@ -2073,6 +2288,12 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		}
 		if facts != nil && !facts.info.Estimated {
 			m.RecordReleaseProbe(ctx, res.Release, res.NZB, facts.info)
+			if (e.nextEpisode || reason == core.PrewarmPostPlay) && m.deps.OnUpNext != nil {
+				m.deps.OnUpNext(key, facts.info)
+			}
+			if e.detailPreparation && !detailOnly && m.deps.OnPageMeasured != nil {
+				m.deps.OnPageMeasured(title, &u, caps)
+			}
 		}
 		m.log.Debug("prewarm ready", "key", key, "reason", reason, "release", res.Release.Name, "prefetch", prefetchBytes, "detailOnly", detailOnly)
 		if prefetchBytes <= 0 || detailOnly {
@@ -2141,7 +2362,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 					})
 					cancel()
 				} else {
-					m.markBad(res.Release.ID, "opening prefetch: "+err.Error())
+					m.markBad(res.Release, res.NZB, "opening prefetch: "+err.Error())
 				}
 				m.log.Warn("prepared opening rejected", "key", key, "release", res.Release.ID, "err", err)
 			} else {
@@ -2240,6 +2461,9 @@ func (m *Manager) warmNextEpisodeHead(requestCtx context.Context, id identity, e
 	m.mu.Unlock()
 
 	if probe != nil {
+		if m.deps.OnUpNext != nil {
+			m.deps.OnUpNext(id.key, probe.info)
+		}
 		if probe.info.Size > 0 {
 			length = openingPrefetchBytes(length, probe.info.Size, probe.info.Duration)
 		}
@@ -2389,27 +2613,136 @@ const (
 	onDemandWarmAddonWindow = 10 * time.Minute
 )
 
+// pagesAskIndexers lets a page that somebody stays on spend its title's one search
+// and one download. Without it a page only prepares what Ether knows.
+const pagesAskIndexers = true
+
+// playWouldTake reports whether a Play of s now would start res by itself.
+func (m *Manager) playWouldTake(s *session, res *core.Resolution) bool {
+	if res == nil {
+		return false
+	}
+	if res.Release.OpensOnDemand() {
+		return true // an add-on's stream has rules of its own (onDemandWarmAdmit)
+	}
+	ctx, cancel := context.WithTimeout(core.WithExplicitPlay(context.Background()), 5*time.Second)
+	defer cancel()
+	return m.preparedLeads(ctx, s, &warmEntry{nextEpisode: true}, res, false)
+}
+
+// waitWarmHold waits until a warm-up has lasted hold since started. A Play
+// that takes it over ends the wait.
+func waitWarmHold(ctx context.Context, e *warmEntry, started time.Time, hold time.Duration) bool {
+	if e.isPromoted() {
+		return ctx.Err() == nil
+	}
+	if wait := time.Until(started.Add(hold)); wait > 0 {
+		t := time.NewTimer(wait)
+		defer t.Stop()
+		select {
+		case <-t.C:
+		case <-e.promoted:
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return ctx.Err() == nil
+}
+
+// pageHeld waits until the viewer has stayed on the page e prepares and one of
+// the two slots for pages that may ask an indexer is free. Until then opening
+// another page or playing something ends it, as if it had not begun.
+func (m *Manager) pageHeld(ctx context.Context, id identity, e *warmEntry, started time.Time) (release func(), ok bool) {
+	hold := onDemandWarmHold
+	if m.pageHold > 0 {
+		hold = m.pageHold
+	}
+	m.mu.Lock()
+	e.holding = true
+	select {
+	case <-e.held:
+	default:
+		close(e.held)
+	}
+	m.mu.Unlock()
+	stayed := waitWarmHold(ctx, e, started, hold)
+	if stayed {
+		select {
+		case m.pageSlots <- struct{}{}:
+			release = func() { <-m.pageSlots }
+		case <-e.promoted: // a Play waits for this title and takes no turn
+			release = func() {}
+		case <-ctx.Done():
+			stayed = false
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e.holding = false
+	if stayed && !e.isPromoted() && m.userPlaybackActiveLocked(id.userID) && m.warm[id] == e {
+		m.removeWarmLocked(id)
+	}
+	e.stayed = stayed && !m.closed && m.warm[id] == e
+	if !e.stayed && release != nil {
+		release()
+	}
+	return release, e.stayed
+}
+
+// waiting reports a page preparation that has nothing to open yet and may
+// still learn that the viewer has moved on. Manager.mu is held.
+func (e *warmEntry) waiting() bool {
+	return e.detailPreparation && !e.sourceReady && !e.stayed && !e.isPromoted()
+}
+
+// pageReads is how long after an episode's page opens a read of its show or
+// season still counts as part of that page: some apps show both on it.
+const pageReads = time.Second
+
+// OpenPage notes that a device opened a title's own page, a show's and a
+// season's included. The page it was on before has been left, so a
+// preparation still waiting there ends.
+func (m *Manager) OpenPage(viewer int64, client string, title core.RatingKey) {
+	if m == nil || client == "" {
+		return
+	}
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, e := range m.warm {
+		if id.userID != viewer || id.clientID != client || id.key == title || !e.waiting() ||
+			contains(title, id.key) && now.Sub(e.started) < pageReads {
+			continue
+		}
+		m.removeWarmLocked(id)
+	}
+}
+
+// contains reports whether title is the show or season of episode.
+func contains(title, episode core.RatingKey) bool {
+	if title.IsPluginKey() || episode.IsPluginKey() || episode.Kind() != core.KindEpisode || title.TMDB() == 0 || title.TMDB() != episode.TMDB() {
+		return false
+	}
+	return title.Kind() == core.KindShow || title.Kind() == core.KindSeason && title.Season() == episode.Season()
+}
+
+// playedBefore reports whether the page can show the tracks of the file the
+// viewer played last, so that no indexer need be asked for them.
+func (m *Manager) playedBefore(ctx context.Context, viewer int64, title *core.Title, profile core.QualityProfile, caps core.ClientCaps) bool {
+	return caps.BroadcastBitrateKbps == 0 && m.lastPlayedResolution(ctx, viewer, title, profile, caps) != nil
+}
+
 // onDemandWarmAdmit is the budget behind core.WithOnDemandWarm for one
 // warm-up: after the hold, the entry must still be the device's current
 // warm-up, the viewer must not have warmed an add-on stream within the gap,
 // and the add-on must be under its window limit.
 func (m *Manager) onDemandWarmAdmit(ctx context.Context, id identity, e *warmEntry, started time.Time, hold time.Duration) func(core.Release) bool {
 	return func(rel core.Release) bool {
-		if !e.isPromoted() {
-			if wait := time.Until(started.Add(hold)); wait > 0 {
-				t := time.NewTimer(wait)
-				select {
-				case <-t.C:
-				case <-e.promoted:
-					t.Stop()
-				case <-ctx.Done():
-					t.Stop()
-					return false
-				}
-			}
+		if !waitWarmHold(ctx, e, started, hold) {
+			return false
 		}
-		if ctx.Err() != nil || !core.IsSpeculative(ctx) || e.isPromoted() {
-			return ctx.Err() == nil // Play took the warm-up over: normal rules apply
+		if !core.IsSpeculative(ctx) || e.isPromoted() {
+			return true // Play took the warm-up over: normal rules apply
 		}
 		addon := rel.IndexerID
 		if addon == "" {
@@ -2818,6 +3151,8 @@ func (m *Manager) WaitWarmProbe(ctx context.Context, user *core.User, caps core.
 	defer stop()
 	select {
 	case <-e.done:
+	case <-e.held:
+		return core.MediaInfo{}, false
 	case <-ctx.Done():
 		return core.MediaInfo{}, false
 	case <-timeout:
@@ -2916,8 +3251,8 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 		m.mu.Unlock()
 		if race.resolution != nil && isAutoVersionSelector(prefer) &&
 			(!e.originalAudio || e.originalLanguage == strings.TrimSpace(originalLanguage)) &&
-			!m.releaseBlocked(ctx, race.resolution.Release.ID) {
-			return &warmEntry{res: race.resolution, detailPreparation: e.detailPreparation && caps.Protocol == "jellyfin", resolveViewer: race.viewer}
+			!m.releaseBlocked(ctx, race.resolution.Release) {
+			return &warmEntry{res: race.resolution, detailPreparation: e.detailPreparation && caps.Protocol == "jellyfin", nextEpisode: e.nextEpisode, resolveViewer: race.viewer}
 		}
 		return nil
 	}
@@ -2953,6 +3288,9 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 			return nil
 		}
 		if !warmID.exact && e.opening != nil && !e.openingPinned && m.preparedSourceCoolingDownLocked(ctx, id.key, prefer, e.opening, now) {
+			if m.copySilentLocked(id.key) {
+				e.handOverLocked(ctx)
+			}
 			if warmID == id {
 				m.removeWarmLocked(warmID)
 				e.cancelOpening()
@@ -2999,7 +3337,16 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 		} else if deadline, ok := ctx.Deadline(); ok {
 			budget = min(budget, deadline.Sub(started)/2)
 		}
-		waitErr := waitFlightDone(ctx, e.done, started.Add(budget))
+		// For a version somebody picked, the press says when it has had its time.
+		coming, endWait := ctx, func() {}
+		if !warmID.exact && isAutoVersionSelector(prefer) {
+			coming, endWait, _ = e.arrival.whileComing(ctx, &e.arrival.quiet)
+		}
+		waitErr := waitFlightDone(coming, e.done, started.Add(budget))
+		endWait()
+		if errors.Is(waitErr, context.Canceled) && ctx.Err() == nil {
+			waitErr = core.ErrPlaybackSourceTimeout // the copy sent nothing
+		}
 		m.mu.Lock()
 		if waitErr != nil {
 			// Publication and expiry can race. Prefer a result that is
@@ -3009,6 +3356,9 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 			default:
 				var stalled *core.Resolution
 				var stalledTitle *core.Title
+				if e.silent != nil {
+					e.handOverLocked(ctx)
+				}
 				// The joining attempt's deadline expiring while this
 				// candidate is still opening is the remembering event.
 				// Requiring a wall-clock share of the warm entry's life
@@ -3027,6 +3377,9 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 				m.mu.Unlock()
 				if stalled != nil {
 					m.noteTransientAttemptFailure(id.key, stalledTitle, stalled, waitErr)
+					if silent, ok := ctx.Value(silentWarmKey{}).(*core.Resolution); ok && silent.Release.ID == "" {
+						*silent = *stalled
+					}
 				}
 				return nil
 			}
@@ -3065,7 +3418,7 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 	if !isAutoVersionSelector(prefer) && (e.res == nil || !e.res.AcceptsVersion(prefer)) {
 		return nil // keep it: a plain Prepare may still use it
 	}
-	blocked := e.res != nil && m.releaseBlocked(ctx, e.res.Release.ID)
+	blocked := e.res != nil && m.releaseBlocked(ctx, e.res.Release)
 	if !warmAcceptable(e, profile, caps, originalLanguage) || blocked {
 		if warmID == id {
 			m.removeWarmLocked(warmID)
@@ -3172,7 +3525,22 @@ func (m *Manager) releaseBlockedLocally(id string) bool {
 	return ok && local.LocalReleaseBlocked(id)
 }
 
-func (m *Manager) releaseBlocked(ctx context.Context, id string) bool {
+// fileBlocked is asked for a release that names a file Keep is bound to: that is judged
+// by itself, not by the release's ID. named is false for any other.
+func (m *Manager) fileBlocked(ctx context.Context, rel core.Release) (blocked, named bool) {
+	if r, ok := m.deps.Resolver.(interface {
+		KeptFileBlocked(context.Context, core.Release) (blocked, named bool)
+	}); ok {
+		return r.KeptFileBlocked(ctx, rel)
+	}
+	return false, false
+}
+
+func (m *Manager) releaseBlocked(ctx context.Context, rel core.Release) bool {
+	if blocked, named := m.fileBlocked(ctx, rel); named {
+		return blocked
+	}
+	id := rel.ID
 	if m.releaseBlockedLocally(id) {
 		return true
 	}
