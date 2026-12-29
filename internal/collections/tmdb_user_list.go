@@ -54,6 +54,7 @@ func (tmdbUserListKind) Gather(g *Gather) {
 		g.Warn("%v", err)
 		return
 	}
+	rawItems, usableItems := 0, 0
 	for page := 1; page <= maxMembers; page++ {
 		p, err := tmdb.GetUserListPage(g.Ctx, g.Svc.api.c, id, page)
 		if err != nil {
@@ -68,18 +69,32 @@ func (tmdbUserListKind) Gather(g *Gather) {
 			}
 			return
 		}
+		if p.Results == nil && p.Items == nil {
+			// A readable list always carries its (possibly empty) array;
+			// no array at all is not an empty list.
+			if page > 1 {
+				g.Res.err = &partialListError{msg: fmt.Sprintf("TMDB list is incomplete: page %d has no list", page)}
+				g.SourceError("TMDB list page %d has no list; keeping the titles this collection has", page)
+				return
+			}
+			g.SourceError("TMDB list response has no list; keeping the titles this collection has")
+			return
+		}
 		items := p.Results
 		if items == nil {
 			items = p.Items
 		}
+		rawItems += len(items)
 		for _, it := range items {
 			if it.ID <= 0 {
 				continue
 			}
 			switch it.MediaType {
 			case "movie":
+				usableItems++
 				g.Res.keys = append(g.Res.keys, core.MovieKey(it.ID))
 			case "tv":
+				usableItems++
 				g.Res.keys = append(g.Res.keys, core.ShowKey(it.ID))
 			}
 			limit := maxMembers
@@ -91,6 +106,9 @@ func (tmdbUserListKind) Gather(g *Gather) {
 			}
 		}
 		if len(items) == 0 || p.TotalPages <= page {
+			if rawItems > 0 && usableItems == 0 {
+				g.SourceError("TMDB list response has no readable entries; keeping the titles this collection has")
+			}
 			return
 		}
 	}

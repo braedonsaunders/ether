@@ -95,6 +95,7 @@ func (s *Service) fetchAniList(ctx context.Context, rawURL string) ([]extRef, er
 		return nil
 	}
 	var entries []media
+	rawEntries := 0
 	seen := map[int64]bool{}
 	names := map[string]bool{}
 	matched, more := false, true
@@ -123,6 +124,7 @@ func (s *Service) fetchAniList(ctx context.Context, rawURL string) ([]extRef, er
 				continue
 			}
 			matched = true
+			rawEntries += len(l.Entries)
 			for _, e := range l.Entries {
 				if e.Media != nil && e.Media.ID > 0 && !seen[e.Media.ID] {
 					seen[e.Media.ID] = true
@@ -138,6 +140,9 @@ func (s *Service) fetchAniList(ctx context.Context, rawURL string) ([]extRef, er
 		}
 		sort.Strings(have)
 		return nil, fmt.Errorf("anilist: %s has no list named %q (lists: %s)", user, want, strings.Join(have, ", "))
+	}
+	if matched && rawEntries > 0 && len(entries) == 0 {
+		return nil, fmt.Errorf("anilist: unexpected response: no readable list entries")
 	}
 	ids, err := s.anime.load(ctx, s)
 	if err != nil {
