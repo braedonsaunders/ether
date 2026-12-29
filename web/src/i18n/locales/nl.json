@@ -9669,7 +9669,7 @@
   "m_13015a8f86fa51": "Voorbeeld van import",
   "m_1301dc6d318105": "De meest specifieke regel wint: indexer, exacte host, wildcardhost, daarna downloadtype of alle zoekopdrachten (een mediatype wint van Elk op hetzelfde niveau). Sleep om gelijkspel te beslissen.",
   "m_13020ee42957cc": "{watched} en {inProgress} in Ether voor deze kijker.",
-  "m_130371aec14410": "Bij het starten zoekt Ether voor iedere voorkeurstaal waarvoor de titel geen ondertitels heeft naar ondertitels bij OpenSubtitles en downloadt ze. Dit gebeurt alleen tijdens werkelijk afspelen. Kijkers die zelf ondertitels kozen worden overgeslagen. Ether downloadt maximaal één spoor per kijker, titel en taal.",
+  "m_10af774c39a0fe": "Bij het starten zoekt Ether voor iedere voorkeurstaal waarvoor de titel geen ondertitels heeft naar ondertitels bij OpenSubtitles en downloadt ze. Dit gebeurt alleen tijdens werkelijk afspelen. Kijkers die zelf ondertitels kozen worden overgeslagen. Ether downloadt maximaal één spoor per kijker, release en taal.",
   "m_13039d5da0df3f": "Hoe Ether collecties benoemt wanneer catalogi dezelfde titel delen.",
   "m_1303afda1c1d95": "Op de meeste servers starten titels sneller wanneer iemand op Afspelen drukt.",
   "m_1304148a757620": "Locatie: {venue}",

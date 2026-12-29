@@ -1113,9 +1113,11 @@ Manual subtitle choices and subtitles-off settings take precedence.
   Choosing a result downloads it, adds it to the title for every viewer and
   selects it for you.
 - OpenSubtitles downloads count toward its daily quota. Ether limits automatic
-  downloads to one per viewer, title and language. When a service refuses a
-  download, for example because its daily limit is used up, Ether tries again
-  the next time you play the title, at least six hours later.
+  downloads to one per viewer, release and language, and only for a release that
+  is played. A fitting file that is already stored costs no download. When a
+  service refuses a download, for example because its daily limit is used up,
+  Ether tries again the next time you play that release, at least six hours
+  later.
 - Napisy24 and NapiProjekt supply Polish subtitles. Both are off by default
   and work without an account. Napisy24 searches by title and lists the
   available releases. NapiProjekt searches by file fingerprint. For a stream,

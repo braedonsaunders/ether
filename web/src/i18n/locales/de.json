@@ -9669,7 +9669,7 @@
   "m_13015a8f86fa51": "Importvorschau",
   "m_1301dc6d318105": "Die genaueste Regel gewinnt: Indexer, exakter Host, Platzhalter-Host, dann Download-Art oder alle Suchen (ein Medientyp schlägt „Beliebig“ auf derselben Stufe). Zum Entscheiden bei Gleichstand ziehen.",
   "m_13020ee42957cc": "{watched} und {inProgress} in Ether für diesen Zuschauer.",
-  "m_130371aec14410": "Beim Wiedergabestart sucht Ether bei OpenSubtitles nach Untertiteln in jeder bevorzugten Sprache, die beim Titel fehlt. Das passiert nur bei tatsächlicher Wiedergabe. Zuschauer, die selbst eine Spur gewählt haben, werden übersprungen. Je Zuschauer, Titel und Sprache lädt Ether höchstens eine Spur herunter.",
+  "m_10af774c39a0fe": "Beim Wiedergabestart sucht Ether bei OpenSubtitles nach Untertiteln in jeder bevorzugten Sprache, die beim Titel fehlt. Das passiert nur bei tatsächlicher Wiedergabe. Zuschauer, die selbst eine Spur gewählt haben, werden übersprungen. Je Zuschauer, Release und Sprache lädt Ether höchstens eine Spur herunter.",
   "m_13039d5da0df3f": "Wie Ether Sammlungen benennt, wenn Kataloge denselben Titel tragen.",
   "m_1303afda1c1d95": "Für die meisten Server, damit Titel beim Drücken auf Wiedergabe schneller starten.",
   "m_1304148a757620": "Ort: {venue}",

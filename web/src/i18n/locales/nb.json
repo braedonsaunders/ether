@@ -9669,7 +9669,7 @@
   "m_13015a8f86fa51": "Forhåndsvis import",
   "m_1301dc6d318105": "Den mest spesifikke regelen vinner: indekserer, nøyaktig vert, jokertegnvert, deretter nedlastingstype eller alle søk (en medietype slår Alle på samme nivå). Dra for å avgjøre uavgjort.",
   "m_13020ee42957cc": "{watched} og {inProgress} i Ether for denne seeren.",
-  "m_130371aec14410": "Når avspillingen starter, søker Ether etter undertekster fra OpenSubtitles på alle seerens foretrukne språk som tittelen mangler. Det skjer bare ved reell avspilling, og seere som selv valgte tekst, hoppes over. Ether henter opptil ett spor per seer, tittel og språk.",
+  "m_10af774c39a0fe": "Når avspillingen starter, søker Ether etter undertekster fra OpenSubtitles på alle seerens foretrukne språk som tittelen mangler. Det skjer bare ved reell avspilling, og seere som selv valgte tekst, hoppes over. Ether henter opptil ett spor per seer, utgivelse og språk.",
   "m_13039d5da0df3f": "Hvordan Ether navngir samlinger når kataloger deler samme tittel.",
   "m_1303afda1c1d95": "På de fleste servere starter titlene raskere når noen trykker på Spill av.",
   "m_1304148a757620": "Sted: {venue}",

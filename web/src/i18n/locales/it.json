@@ -9880,7 +9880,7 @@
   "m_13015a8f86fa51": "Anteprima dell'importazione",
   "m_1301dc6d318105": "Vince la regola più specifica: indexer, host esatto, host con carattere jolly, poi tipo di download o tutte le ricerche (un tipo di media prevale su «Qualsiasi» allo stesso livello). Trascina per risolvere i pareggi.",
   "m_13020ee42957cc": "{watched} e {inProgress} in Ether per questo spettatore.",
-  "m_130371aec14410": "Durante la riproduzione, Ether cerca su OpenSubtitles una traccia per ogni lingua preferita dello spettatore che manca al titolo. Succede solo per le riproduzioni effettive. Se lo spettatore ha scelto un sottotitolo a mano, Ether non lo cambia. Scarica al massimo una traccia per spettatore, titolo e lingua.",
+  "m_10af774c39a0fe": "Durante la riproduzione, Ether cerca su OpenSubtitles una traccia per ogni lingua preferita dello spettatore che manca al titolo. Succede solo per le riproduzioni effettive. Se lo spettatore ha scelto un sottotitolo a mano, Ether non lo cambia. Scarica al massimo una traccia per spettatore, release e lingua.",
   "m_13039d5da0df3f": "Come Ether assegna i nomi quando più cataloghi hanno lo stesso titolo.",
   "m_1303afda1c1d95": "Per avviare più velocemente la riproduzione sulla maggior parte dei server.",
   "m_1304148a757620": "Luogo: {venue}",

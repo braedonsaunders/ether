@@ -667,7 +667,7 @@ export const entries: Record<string, Explain> = {
     aliases: ["auto subs", "opensubtitles", "download subs", "missing subtitles"],
     get what() {
       return t(
-        "When playback starts, Ether looks for a subtitle in each of the viewer's preferred languages that the title lacks and downloads it from OpenSubtitles. It does this only for real playback and skips viewers who chose a subtitle by hand. Ether downloads at most one per viewer, title and language.",
+        "When playback starts, Ether looks for a subtitle in each of the viewer's preferred languages that the title lacks and downloads it from OpenSubtitles. It does this only for real playback and skips viewers who chose a subtitle by hand. Ether downloads at most one per viewer, release and language.",
       );
     },
     get impact() {

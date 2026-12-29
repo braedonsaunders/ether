@@ -127,7 +127,7 @@ func TestAutomaticLogsWhyADownloadFailed(t *testing.T) {
 			if strings.Contains(got.log.String(), automaticLinkSecret) {
 				t.Errorf("the log holds the download link:\n%s", got.log.String())
 			}
-			status, err := got.budget.Status(t.Context(), 1, episode.Key, "pl")
+			status, err := got.budget.Status(t.Context(), 1, episode.Key, "pl", automaticFixture().Release)
 			if err != nil || status.Status != "error" || !status.Spent || got.links.Load() != 2 {
 				t.Errorf("status %+v, links %d, err %v", status, got.links.Load(), err)
 			}
@@ -190,7 +190,7 @@ func TestAutomaticTriesTheNextProviderAfterAFailedFile(t *testing.T) {
 			if got.links.Load() != 2 || !strings.Contains(got.log.String(), "automatic subtitle failed") {
 				t.Errorf("links %d\n%s", got.links.Load(), got.log.String())
 			}
-			status, err := got.budget.Status(t.Context(), 1, episode.Key, "pl")
+			status, err := got.budget.Status(t.Context(), 1, episode.Key, "pl", automaticFixture().Release)
 			if err != nil || status.Status != "attached" || !status.Spent {
 				t.Errorf("status %+v, %v", status, err)
 			}
@@ -251,7 +251,7 @@ func TestOfferServesTheNextProviderAfterAFailedFile(t *testing.T) {
 	if later := svc.PrepareTracks(ctx, start, budget, p, src, time.Now().Add(10*time.Second)); len(later) != 1 || later[0].ExternalURL != offers[0].ExternalURL {
 		t.Errorf("the offer changed its address: %+v", later)
 	}
-	status, err := budget.Status(ctx, p.Viewer, p.Title.Key, "pl")
+	status, err := budget.Status(ctx, p.Viewer, p.Title.Key, "pl", p.Release)
 	if err != nil || status.Status != "attached" || !strings.Contains(log.String(), "404 Not Found") {
 		t.Fatalf("status %+v, %v\n%s", status, err, log.String())
 	}
@@ -324,7 +324,7 @@ type attemptRow struct {
 func (f *refusingService) row() attemptRow {
 	var row attemptRow
 	var retry int64
-	if err := f.budget.db.QueryRowContext(f.t.Context(), `SELECT status,spent,failures,retry_at FROM subtitles_auto_attempts WHERE viewer_id=1 AND rating_key=? AND language='de'`,
+	if err := f.budget.db.QueryRowContext(f.t.Context(), `SELECT status,spent,failures,retry_at FROM subtitles_auto_releases WHERE viewer_id=1 AND rating_key=? AND language='de'`,
 		int64(episode.Key)).Scan(&row.status, &row.spent, &row.failures, &retry); err != nil {
 		f.t.Fatal(err)
 	}
@@ -387,5 +387,97 @@ func TestFailedFilesOfOneAttemptAreSettledOnce(t *testing.T) {
 				t.Fatalf("row %+v, of the lone failure %+v", row, alone.row())
 			}
 		})
+	}
+}
+
+// The play is over once OpenSubtitles has failed, before the next provider is asked.
+// interrupt also cancels the worker, as a stop does and a pause doesn't.
+func (f *refusingService) endAfterFailedFile(svc *Service, interrupt bool) error {
+	ctx, cancel := context.WithCancel(f.t.Context())
+	defer cancel()
+	p, asked := automaticFixture(), f.downloads.Load()
+	return svc.RunAutomatic(ctx, f.budget, AutomaticTarget{
+		Current: func(context.Context) (AutomaticPlayback, error) {
+			if f.downloads.Load() == asked {
+				return p, nil
+			}
+			if interrupt {
+				cancel()
+			}
+			return AutomaticPlayback{}, core.ErrSourceChanged
+		},
+		Attach: func(context.Context, AutomaticPlayback, core.StreamInfo) error {
+			f.t.Error("attached a file")
+			return nil
+		},
+	})
+}
+
+// A play that ends between two files is settled by the file that failed, like an
+// attempt in which none worked: the title is tried again after the same rest.
+func TestPlayEndedAfterAFailedFileIsSettledByIt(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		answer func(*refusingService, http.ResponseWriter)
+		status string
+		spent  int64
+		rest   time.Duration
+	}{
+		{"unavailable", status(503), "quota", 0, 6 * time.Hour},
+		{"limit of the day", usedUp, "quota", 0, 20 * time.Hour},
+		{"broken line", broken, "error", 1, 24 * time.Hour},
+	} {
+		for _, interrupt := range []bool{false, true} {
+			t.Run(tc.name+map[bool]string{false: ", paused", true: ", stopped"}[interrupt], func(t *testing.T) {
+				f, next := newRefusingService(t, tc.answer), &fallbackProvider{lang: "de"}
+				svc := f.service()
+				svc.RegisterPluginProvider(next)
+				if err := f.endAfterFailedFile(svc, interrupt); !errors.Is(err, core.ErrSourceChanged) || f.downloads.Load() != 1 || next.downloads != 0 {
+					t.Fatalf("%d requests, %d from the next provider, err %v", f.downloads.Load(), next.downloads, err)
+				}
+				alone := newRefusingService(t, tc.answer)
+				alone.open(alone.service(), episode.Key)
+				row := f.row()
+				if row != alone.row() || row.status != tc.status || row.spent != tc.spent || !row.retry.Equal(f.now.Add(tc.rest)) {
+					t.Fatalf("row %+v, of the lone failure %+v", row, alone.row())
+				}
+				works := link
+				f.answer.Store(&works)
+				f.now = f.now.Add(tc.rest - time.Minute)
+				f.open(svc, episode.Key)
+				if f.downloads.Load() != 1 || next.downloads != 0 || f.attached != 0 {
+					t.Fatalf("asked during the rest: %d requests, %d from the next provider", f.downloads.Load(), next.downloads)
+				}
+				f.now = f.now.Add(time.Minute)
+				f.open(svc, episode.Key)
+				if f.downloads.Load() != 2 || f.attached != 1 {
+					t.Fatalf("%d requests, %d attached after the rest", f.downloads.Load(), f.attached)
+				}
+			})
+		}
+	}
+}
+
+// The file is stored, but the play ended before it could be attached. The title keeps
+// that download, and its next play takes the file from the disk.
+func TestPlayEndedAfterAStoredFileKeepsTheDownload(t *testing.T) {
+	f := newRefusingService(t, link)
+	svc, p := f.service(), automaticFixture()
+	err := svc.RunAutomatic(t.Context(), f.budget, AutomaticTarget{
+		Current: func(context.Context) (AutomaticPlayback, error) { return p, nil },
+		Attach:  func(context.Context, AutomaticPlayback, core.StreamInfo) error { return core.ErrSourceChanged },
+	})
+	if row := f.row(); !errors.Is(err, core.ErrSourceChanged) || row.status != "cached" || row.spent != 1 {
+		t.Fatalf("row %+v, err %v", row, err)
+	}
+	f.open(svc, episode.Key)
+	if f.downloads.Load() != 1 || f.attached != 1 {
+		t.Fatalf("%d requests, %d attached", f.downloads.Load(), f.attached)
+	}
+	// Without the file, on another server, the download still counts.
+	f.now = f.now.Add(365 * 24 * time.Hour)
+	f.open(f.service(), episode.Key)
+	if f.downloads.Load() != 1 {
+		t.Fatalf("%d requests", f.downloads.Load())
 	}
 }

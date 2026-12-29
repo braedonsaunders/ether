@@ -10093,7 +10093,7 @@
   "m_13015a8f86fa51": "Podgląd importu",
   "m_1301dc6d318105": "Wygrywa najbardziej szczegółowa reguła: indeksator, dokładny host, host z symbolem wieloznacznym, a potem typ pobierania lub wszystkie wyszukiwania (na tym samym poziomie typ mediów wygrywa z „Dowolny”). Przeciągnij, aby rozstrzygnąć remis.",
   "m_13020ee42957cc": "{watched} oraz {inProgress} w Ether dla tego widza.",
-  "m_130371aec14410": "Po rozpoczęciu odtwarzania Ether szuka w OpenSubtitles napisów w każdym preferowanym języku widza, którego brakuje w tytule, i je pobiera. Działa tylko dla faktycznego odtwarzania i pomija widzów, którzy ręcznie wybrali napisy. Pobiera najwyżej jeden plik na widza, tytuł i język.",
+  "m_10af774c39a0fe": "Po rozpoczęciu odtwarzania Ether szuka w OpenSubtitles napisów w każdym preferowanym języku widza, którego brakuje w tytule, i je pobiera. Działa tylko dla faktycznego odtwarzania i pomija widzów, którzy ręcznie wybrali napisy. Pobiera najwyżej jeden plik na widza, wydanie i język.",
   "m_13039d5da0df3f": "Jak Ether nazywa kolekcje, gdy katalogi mają tę samą nazwę.",
   "m_1303afda1c1d95": "Większość serwerów, na których tytuły mają startować szybciej po naciśnięciu „Odtwórz”.",
   "m_1304148a757620": "Miejsce: {venue}",

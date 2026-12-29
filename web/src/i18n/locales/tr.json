@@ -9660,7 +9660,7 @@
   "m_13015a8f86fa51": "İçe aktarmayı önizle",
   "m_1301dc6d318105": "En belirgin kural kazanır: dizinleyici, tam sunucu, joker sunucu, ardından indirme türü veya tüm aramalar (aynı düzeyde medya türü “Herhangi”yi geçer). Eşitliği bozmak için sürükleyin.",
   "m_13020ee42957cc": "Bu izleyici için Ether'de {watched} ve {inProgress}.",
-  "m_130371aec14410": "Oynatma başladığında Ether, içeriğin altyazısının olmadığı her tercih edilen izleyici dili için OpenSubtitles’ta altyazı arar ve indirir. Yalnızca gerçek oynatmada çalışır ve elle altyazı seçen izleyicileri atlar. İzleyici, içerik ve dil başına en fazla bir altyazı indirir.",
+  "m_10af774c39a0fe": "Oynatma başladığında Ether, içeriğin altyazısının olmadığı her tercih edilen izleyici dili için OpenSubtitles’ta altyazı arar ve indirir. Yalnızca gerçek oynatmada çalışır ve elle altyazı seçen izleyicileri atlar. İzleyici, sürüm ve dil başına en fazla bir altyazı indirir.",
   "m_13039d5da0df3f": "Kataloglar aynı başlığı paylaştığında Ether’in koleksiyonları nasıl adlandıracağı.",
   "m_1303afda1c1d95": "Çoğu sunucu için. Bir kişi oynatmaya bastığında içerik daha hızlı başlar.",
   "m_1304148a757620": "Yer: {venue}",

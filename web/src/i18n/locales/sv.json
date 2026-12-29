@@ -9669,7 +9669,7 @@
   "m_13015a8f86fa51": "Förhandsgranska import",
   "m_1301dc6d318105": "Den mest specifika regeln vinner: indexerare, exakt värd, jokerteckenvärd, sedan nedladdningstyp eller alla sökningar (en medietyp slår Alla på samma nivå). Dra för att avgöra lika.",
   "m_13020ee42957cc": "{watched} och {inProgress} i Ether för den här tittaren.",
-  "m_130371aec14410": "När uppspelningen börjar söker Ether i OpenSubtitles och hämtar undertexter på varje föredraget språk som titeln saknar. Gäller bara faktisk uppspelning och hoppar över tittare som valt en undertext manuellt. Ether hämtar högst en undertext per tittare, titel och språk.",
+  "m_10af774c39a0fe": "När uppspelningen börjar söker Ether i OpenSubtitles och hämtar undertexter på varje föredraget språk som titeln saknar. Gäller bara faktisk uppspelning och hoppar över tittare som valt en undertext manuellt. Ether hämtar högst en undertext per tittare, release och språk.",
   "m_13039d5da0df3f": "Hur Ether namnger samlingar när kataloger har samma titel.",
   "m_1303afda1c1d95": "De flesta servrar, där titlar ska starta snabbare när någon trycker på spela upp.",
   "m_1304148a757620": "Plats: {venue}",

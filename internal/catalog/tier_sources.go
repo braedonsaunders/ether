@@ -330,7 +330,7 @@ var tierUntouchedTables = []string{
 	"livetv_channel_epoch", "livetv_plex_guide_gate", "livetv_source_history", "livetv_login_", "artwork_image_",
 	// Channel asset digests and derived schedule checkpoints do not keep catalogue titles.
 	"livetv_channel_assets", "livetv_strip_checkpoints",
-	"subtitles_auto_attempts", "subtitles_auto_provider_pause",
+	"subtitles_auto_attempts", "subtitles_auto_releases", "subtitles_auto_provider_pause",
 	// Libraries hold owner filter definitions and plugin-owned items; a
 	// plugin match naming a removed title is promoted again on open.
 	"libraries", "libraries_", "plugin_", "plugins_setup", "plugins_schedule_runs",

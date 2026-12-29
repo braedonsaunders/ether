@@ -9880,7 +9880,7 @@
   "m_13015a8f86fa51": "Aperçu de l’import",
   "m_1301dc6d318105": "La règle la plus précise l’emporte : indexeur, hôte exact, hôte générique, puis type de téléchargement ou toutes les recherches (un type de média l’emporte sur « Tout » au même niveau). Faites glisser pour départager.",
   "m_13020ee42957cc": "{watched} et {inProgress} dans Ether pour ce spectateur.",
-  "m_130371aec14410": "Au début de la lecture, Ether cherche sur OpenSubtitles un sous-titre pour chaque langue préférée qui manque au titre. Il le fait uniquement pendant une vraie lecture et laisse de côté les spectateurs qui ont choisi eux-mêmes un sous-titre. Ether télécharge au plus une piste par spectateur, titre et langue.",
+  "m_10af774c39a0fe": "Au début de la lecture, Ether cherche sur OpenSubtitles un sous-titre pour chaque langue préférée qui manque au titre. Il le fait uniquement pendant une vraie lecture et laisse de côté les spectateurs qui ont choisi eux-mêmes un sous-titre. Ether télécharge au plus une piste par spectateur, release et langue.",
   "m_13039d5da0df3f": "Façon dont Ether nomme les collections lorsque des catalogues partagent le même titre.",
   "m_1303afda1c1d95": "Pour la plupart des serveurs, afin que les titres démarrent plus vite.",
   "m_1304148a757620": "Lieu : {venue}",

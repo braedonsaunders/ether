@@ -8440,6 +8440,7 @@
   "m_10aea138220ce4": "the audio format ({format})",
   "m_10af52e918f6a3": "Direct and transcoded plays",
   "m_10af59ca44fa2d": "GPU · {encoder}",
+  "m_10af774c39a0fe": "When playback starts, Ether looks for a subtitle in each of the viewer's preferred languages that the title lacks and downloads it from OpenSubtitles. It does this only for real playback and skips viewers who chose a subtitle by hand. Ether downloads at most one per viewer, release and language.",
   "m_10b013603e6ea1": "Set it to the number your plan allows.",
   "m_10b0719f1823bf": {
     "one": "{count} member",
@@ -9682,7 +9683,6 @@
   "m_1301dc6d318105": "The most specific rule wins: indexer, exact host, wildcard host, then download type or all searches (a media type beats Any in the same tier). Drag to break ties.",
   "m_13020ee42957cc": "{watched} and {inProgress} in Ether for this viewer.",
   "m_130211b9576391": "On Disc",
-  "m_130371aec14410": "When playback starts, Ether looks for a subtitle in each of the viewer's preferred languages that the title lacks and downloads it from OpenSubtitles. It does this only for real playback and skips viewers who chose a subtitle by hand. Ether downloads at most one per viewer, title and language.",
   "m_13039d5da0df3f": "How Ether names collections when catalogues share bare titles.",
   "m_1303afda1c1d95": "Most servers: titles start faster when someone presses play.",
   "m_1304148a757620": "Venue: {venue}",

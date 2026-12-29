@@ -546,7 +546,7 @@ func (s *Service) CanSelectPreparedTrack(ctx context.Context, budget *AutomaticB
 			return true
 		}
 	}
-	return budget.canStartPreparedDownload(ctx, viewer, title, entry.key.lang, now, entry.match.ProviderID == "opensubtitles")
+	return budget.canStartPreparedDownload(ctx, viewer, title, entry.key.lang, s.automaticRelease(&entry.title, entry.key.release), now, entry.match.ProviderID == "opensubtitles")
 }
 
 func (t *preparedTracks) matchOffer(viewer int64, title core.RatingKey, src PreparedTrackSource, id string, gen uint64, now time.Time) (preparedTrackOffer, bool) {
@@ -610,7 +610,7 @@ func (s *Service) fetchPreparedTrack(ctx context.Context, budget *AutomaticBudge
 			return
 		}
 	}
-	a, ok, err := budget.Begin(spendCtx, entry.viewer, entry.key.title, entry.key.lang, s.now())
+	a, ok, err := budget.Begin(spendCtx, entry.viewer, entry.key.title, entry.key.lang, s.automaticRelease(&entry.title, entry.key.release), s.now())
 	if err != nil || !ok {
 		return
 	}

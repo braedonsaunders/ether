@@ -9669,7 +9669,7 @@
   "m_13015a8f86fa51": "Esikatsele tuontia",
   "m_1301dc6d318105": "Tarkin sääntö voittaa: indeksoija, tarkka palvelin, jokerimerkkipalvelin, sitten lataustyyppi tai kaikki haut (mediatyyppi voittaa ”Mikä tahansa” samalla tasolla). Ratkaise tasapelit vetämällä.",
   "m_13020ee42957cc": "{watched} ja {inProgress} Etherissä tälle katsojalle.",
-  "m_130371aec14410": "Toiston alkaessa Ether etsii ja lataa OpenSubtitlesista tekstityksen kullekin katselijan suosimalle kielelle, joka nimikkeestä puuttuu. Se tekee tämän vain aidossa toistossa ja ohittaa käsin tekstityksen valinneet. Ether lataa enintään yhden raidan katselijaa, nimikettä ja kieltä kohti.",
+  "m_10af774c39a0fe": "Toiston alkaessa Ether etsii ja lataa OpenSubtitlesista tekstityksen kullekin katselijan suosimalle kielelle, joka nimikkeestä puuttuu. Se tekee tämän vain aidossa toistossa ja ohittaa käsin tekstityksen valinneet. Ether lataa enintään yhden raidan katselijaa, julkaisua ja kieltä kohti.",
   "m_13039d5da0df3f": "Miten Ether nimeää kokoelmat, kun luetteloilla on sama nimi.",
   "m_1303afda1c1d95": "Useimmilla palvelimilla nimikkeet käynnistyvät nopeammin, kun joku painaa toistopainiketta.",
   "m_1304148a757620": "Paikka: {venue}",

@@ -9880,7 +9880,7 @@
   "m_13015a8f86fa51": "Pré-visualizar importação",
   "m_1301dc6d318105": "Vence a regra mais específica: indexador, host exato, host curinga e depois tipo de download ou todas as buscas (um tipo de mídia vence “Qualquer” no mesmo nível). Arraste para desempatar.",
   "m_13020ee42957cc": "{watched} e {inProgress} no Ether para este espectador.",
-  "m_130371aec14410": "Quando a reprodução começa, o Ether procura no OpenSubtitles uma legenda para cada idioma preferido do espectador que não esteja disponível no título. Isso só ocorre durante uma reprodução de verdade e não se aplica a quem já escolheu uma legenda. O Ether baixa no máximo uma faixa por espectador, título e idioma.",
+  "m_10af774c39a0fe": "Quando a reprodução começa, o Ether procura no OpenSubtitles uma legenda para cada idioma preferido do espectador que não esteja disponível no título. Isso só ocorre durante uma reprodução de verdade e não se aplica a quem já escolheu uma legenda. O Ether baixa no máximo uma faixa por espectador, release e idioma.",
   "m_13039d5da0df3f": "Como o Ether nomeia coleções quando catálogos compartilham o mesmo título.",
   "m_1303afda1c1d95": "Para a maioria dos servidores, de modo que a reprodução comece mais rápido ao apertar Reproduzir.",
   "m_1304148a757620": "Local: {venue}",

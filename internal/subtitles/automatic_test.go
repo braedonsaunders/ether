@@ -192,7 +192,7 @@ func TestAutomaticQuotaRestsAndManualStillWorks(t *testing.T) {
 	if f.downloads.Load() != 1 {
 		t.Fatal("quota retried", f.downloads.Load())
 	}
-	status, err := budget.Status(ctx, p.Viewer, p.Title.Key, "de")
+	status, err := budget.Status(ctx, p.Viewer, p.Title.Key, "de", p.Release)
 	if err != nil || status.Spent || status.Status != "quota" || time.Until(status.RetryAt) < 5*time.Hour {
 		t.Fatal(status, err)
 	}

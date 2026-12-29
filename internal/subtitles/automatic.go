@@ -2,8 +2,6 @@ package subtitles
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -215,9 +213,11 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 	if found && selectionSatisfies(sel, p.Preferences) {
 		return attach(sidecarStream(0, sel.languageOr(lang), sel))
 	}
-	lookupSum := sha256.Sum256([]byte(cacheRelease + "\x00" + prefSig(p.Preferences)))
-	lookupKey := hex.EncodeToString(lookupSum[:16])
-	attempt, ok, err := budget.Begin(ctx, p.Viewer, p.Title.Key, lang, s.now())
+	if sel, found = s.storedForRelease(p.Title, lang, p.Release, cacheRelease, p.Preferences); found {
+		return attach(sidecarStream(0, sel.languageOr(lang), sel))
+	}
+	lookupKey := automaticLookupKey(cacheRelease, p.Preferences)
+	attempt, ok, err := budget.Begin(ctx, p.Viewer, p.Title.Key, lang, automaticReleaseOf(p.Release, hash), s.now())
 	if err != nil || !ok {
 		if err == nil && target.NoMatch != nil && budget.recentLookupMiss(ctx, p.Viewer, p.Title.Key, lang, lookupKey, s.now()) {
 			target.NoMatch(lang)
@@ -269,13 +269,17 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 			s.log.Info("automatic subtitle nearest release", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "release", chosen.Release)
 		}
 		current, err := target.Current(ctx)
-		if err != nil {
-			finish("cancelled")
-			return err
+		if err == nil && (!sameAutomaticPlayback(p, current) || !slices.Contains(NeededAutomaticLanguages(current), lang)) {
+			err = core.ErrSourceChanged
 		}
-		if !sameAutomaticPlayback(p, current) || !slices.Contains(NeededAutomaticLanguages(current), lang) {
-			finish("cancelled")
-			return core.ErrSourceChanged
+		if err != nil {
+			// A play that ends after a failed file is settled by that failure.
+			if failed != nil {
+				s.settleAutomaticDownload(ctx, budget, attempt, failed)
+			} else {
+				finish("cancelled")
+			}
+			return err
 		}
 		id := cacheID(p.Title, chosen.languageMatch.actual, chosen.FileID)
 		if !s.cached(id, "srt") || !s.cached(id, "vtt") {
@@ -310,7 +314,11 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 			return err
 		}
 		if err = attach(sidecarStream(0, sel.languageOr(lang), sel)); err != nil {
-			finish("cancelled")
+			if spent {
+				finish("cached") // stored for the release's next play
+			} else {
+				finish("cancelled")
+			}
 			return err
 		}
 		finish("attached")
@@ -390,14 +398,44 @@ func (s *Service) warnAutomaticFailure(viewer int64, key core.RatingKey, lang st
 // was chosen for, so later plays list the file without asking a provider.
 func (s *Service) recordAutomaticSelection(title *core.Title, lang, cacheRelease string, prefs Preferences, c Candidate, id string) (selection, error) {
 	sel := selection{ProviderTitle: c.Provider, ID: id, FileID: c.FileID, Language: c.languageMatch.actual, LookupLanguage: lang, Release: c.Release, At: s.now().UTC(), Forced: c.Forced, SDH: c.HearingImp, Preference: prefSig(prefs)}
-	path := s.indexPath(title, lang, cacheRelease, prefs)
+	return sel, s.storeSelection(s.indexPath(title, lang, cacheRelease, prefs), sel)
+}
+
+func (s *Service) storeSelection(path string, sel selection) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return selection{}, err
+		return err
 	}
 	raw, _ := json.Marshal(sel)
 	s.pickMu.Lock()
 	defer s.pickMu.Unlock()
-	return sel, s.writeIndexFile(path, raw)
+	return s.writeIndexFile(path, raw)
+}
+
+// storedForRelease finds a file with this release's own name that was fetched for
+// another release of the title, as its nearest match. It is on disk already, so it
+// needs no reservation. It is indexed for this release too.
+func (s *Service) storedForRelease(title *core.Title, lang, release, cacheRelease string, prefs Preferences) (selection, bool) {
+	sig := releaseSig(cleanReleaseName(release))
+	if sig == "any" {
+		return selection{}, false
+	}
+	for _, e := range s.titleSelections(title.Key) {
+		if e.lang != lang || e.sig == manualSig || e.sig == uploadSig || releaseSig(cleanReleaseName(e.sel.Release)) != sig || !selectionSatisfies(e.sel, prefs) {
+			continue
+		}
+		sel := e.sel
+		sel.Preference, sel.At = prefSig(prefs), s.now().UTC()
+		if err := s.storeSelection(s.indexPath(title, lang, cacheRelease, prefs), sel); err != nil {
+			s.log.Warn("subtitle selection not stored", "key", title.Key, "error", err)
+		}
+		return sel, true
+	}
+	return selection{}, false
+}
+
+func (s *Service) automaticRelease(title *core.Title, name string) automaticRelease {
+	hash, _ := s.lookupVideoHash(title, name)
+	return automaticReleaseOf(name, hash)
 }
 
 // Search ranks the list by hash, release and language. Keep its first

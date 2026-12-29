@@ -10093,7 +10093,7 @@
   "m_13015a8f86fa51": "Náhled importu",
   "m_1301dc6d318105": "Vyhrává nejkonkrétnější pravidlo: indexer, přesný hostitel, hostitel se zástupným znakem, pak typ stahování nebo všechna hledání (typ médií má na stejné úrovni přednost před „Libovolný“). Pořadí upravte přetažením.",
   "m_13020ee42957cc": "{watched} a {inProgress} v Ether pro tohoto diváka.",
-  "m_130371aec14410": "Po zahájení přehrávání Ether vyhledá chybějící titulky v každém upřednostňovaném jazyce diváka a stáhne je z OpenSubtitles. Dělá to pouze při skutečném přehrávání a vynechá diváky, kteří zvolili titulky ručně. Stáhne nejvýše jednu stopu na diváka, titul a jazyk.",
+  "m_10af774c39a0fe": "Po zahájení přehrávání Ether vyhledá chybějící titulky v každém upřednostňovaném jazyce diváka a stáhne je z OpenSubtitles. Dělá to pouze při skutečném přehrávání a vynechá diváky, kteří zvolili titulky ručně. Stáhne nejvýše jednu stopu na diváka, vydání a jazyk.",
   "m_13039d5da0df3f": "Jak Ether pojmenuje kolekce, když mají katalogy stejný název.",
   "m_1303afda1c1d95": "Na většině serverů se po stisknutí tlačítka Přehrát tituly spustí rychleji.",
   "m_1304148a757620": "Místo: {venue}",

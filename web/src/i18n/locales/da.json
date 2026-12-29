@@ -9669,7 +9669,7 @@
   "m_13015a8f86fa51": "Forhåndsvis import",
   "m_1301dc6d318105": "Den mest specifikke regel vinder: indekser, præcis vært, wildcard-vært, derefter downloadtype eller alle søgninger (en medietype slår Alle på samme niveau). Træk for at afgøre uafgjort.",
   "m_13020ee42957cc": "{watched} og {inProgress} i Ether for denne seer.",
-  "m_130371aec14410": "Når afspilning begynder, søger Ether efter undertekster til hvert af seerens foretrukne sprog, som titlen mangler, og henter dem fra OpenSubtitles. Det sker kun under rigtig afspilning og ikke for seere, der har valgt undertekster manuelt. Ether henter højst ét spor pr. seer, titel og sprog.",
+  "m_10af774c39a0fe": "Når afspilning begynder, søger Ether efter undertekster til hvert af seerens foretrukne sprog, som titlen mangler, og henter dem fra OpenSubtitles. Det sker kun under rigtig afspilning og ikke for seere, der har valgt undertekster manuelt. Ether henter højst ét spor pr. seer, udgivelse og sprog.",
   "m_13039d5da0df3f": "Hvordan Ether navngiver samlinger, når kataloger har samme titel.",
   "m_1303afda1c1d95": "På de fleste servere starter titler hurtigere, når nogen trykker på Afspil.",
   "m_1304148a757620": "Sted: {venue}",
