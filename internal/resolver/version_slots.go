@@ -1072,10 +1072,12 @@ func (s *Service) versionSlotsWithSavedResults(ctx context.Context, req core.Res
 	}
 	// Same-quality alternatives follow Auto. Keep the best eligible copy
 	// selectable when a remembered choice moved Auto to another tier.
-	if autoRemembered && rankedWinner.ID != "" && qualityTier(rankedWinner.Info) != qualityTier(auto.Info) &&
-		len(out) < limit && !slices.ContainsFunc(out, func(v core.ReleaseVariant) bool {
-		return sameReleaseFile(v.Release, rankedWinner)
-	}) {
+	// Plex sends back a mediaIndex, so only its Auto row may change.
+	// Vela shares the layout but selects a version by handle.
+	plexPositions := positional && req.Client.Protocol == "plex"
+	if !plexPositions && autoRemembered && rankedWinner.ID != "" && len(out) < limit &&
+		qualityTier(rankedWinner.Info) != qualityTier(auto.Info) &&
+		!slices.ContainsFunc(out, func(v core.ReleaseVariant) bool { return sameReleaseFile(v.Release, rankedWinner) }) {
 		v := slotVariant(len(out), versionSlot{Kind: "resolution", Height: rankedWinner.Info.ResolutionTier()}, rankedWinner)
 		v.ID = rankedWinner.ID
 		out = append(out, v)
