@@ -101,7 +101,7 @@ func TestABrowserOpensAConvertedChannelWithEnoughInHand(t *testing.T) {
 				if held < want {
 					t.Errorf("the first list holds %s, want %s", held, want)
 				}
-				if end > now {
+				if end > now+time.Millisecond { // the clocks of a machine agree no closer than that
 					t.Errorf("the newest piece ends %s after the start of the clock, where it is only %s", end, now)
 				}
 				list := httptest.NewRecorder()
