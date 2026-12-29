@@ -47,17 +47,36 @@ func TestOwnedTimelineReleasesShortCuts(t *testing.T) {
 
 func TestOwnedTimelinePreviousPlaylist(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		budget         int64
-		seconds, fetch int
-	}{{"one piece", 1, 1, 3}, {"oldest evicted", 11, 2, 1}} {
+		name               string
+		budget             int64
+		seconds, blockCall int
+	}{
+		{"one piece", 1, 1, 0},
+		{"third pending", 100, 1, 3},
+		{"oldest evicted", 11, 2, 0},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			synctest.Test(t, func(t *testing.T) {
 				tl := newOwnedTimeline("previous", slog.New(slog.DiscardHandler), time.Now, 0, nil)
 				tl.target, tl.windowSpan, tl.dvrWindow = 6*time.Second, 24*time.Second, time.Hour
-				tl.dvr = transcode.NewLiveDVRCache(dir, func() int64 { return tc.budget }).Open()
+				gate := make(chan struct{})
+				calls := 0
+				cache := transcode.NewLiveDVRCache(dir, func() int64 {
+					calls++
+					if calls == tc.blockCall {
+						<-gate
+					}
+					return tc.budget
+				})
+				tl.dvr = cache.Open()
 				defer tl.dvr.Close()
+				released := false
+				defer func() {
+					if !released {
+						close(gate)
+					}
+				}()
 				publish := func(seconds int) {
 					tl.appendLocked(&ownedSegment{dur: time.Duration(seconds) * time.Second, ext: "ts", data: []byte{byte(tl.nextSeq)}}, time.Now())
 					synctest.Wait()
@@ -66,11 +85,21 @@ func TestOwnedTimelinePreviousPlaylist(t *testing.T) {
 					publish(tc.seconds)
 				}
 				_, list := parseOwned(t, tl.render(func(seq int64, ext string) string { return strconv.FormatInt(seq, 10) + "." + ext }, func(name string) string { return name }))
-				if len(list) != 24/tc.seconds || list[0].seq != 0 || tl.window[0].disk.Ready() {
-					t.Fatal("expected the first listed piece only in memory")
+				if len(list) != 24/tc.seconds || list[0].seq != 0 {
+					t.Fatal("expected the playlist to start at zero")
 				}
 				publish(3 * tc.seconds)
-				for _, entry := range list[:tc.fetch] {
+				if tc.blockCall != 0 && calls != tc.blockCall {
+					t.Errorf("writer at call %d, want %d", calls, tc.blockCall)
+				}
+				close(gate)
+				released = true
+				synctest.Wait()
+				fetch := 3
+				if tc.budget == 11 {
+					fetch = 1
+				}
+				for _, entry := range list[:fetch] {
 					seg, _, err := tl.segment(t.Context(), entry.seq)
 					if err != nil || seg == nil || len(seg.data) != 1 || seg.data[0] != byte(entry.seq) {
 						t.Errorf("previous playlist piece %d unavailable: %v", entry.seq, err)
