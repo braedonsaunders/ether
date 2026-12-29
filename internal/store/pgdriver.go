@@ -82,7 +82,12 @@ func (c *pgConnector) open(ctx context.Context) (_ *stdlib.Conn, way *pgNet, err
 	if err != nil {
 		return nil, taken.Load(), err
 	}
-	return conn.(*stdlib.Conn), taken.Load(), nil
+	pg := conn.(*stdlib.Conn)
+	if err := configureSerialPostgres(ctx, pg.Conn()); err != nil {
+		_ = pg.Close()
+		return nil, taken.Load(), err
+	}
+	return pg, taken.Load(), nil
 }
 
 func (c *pgConnector) Connect(ctx context.Context) (driver.Conn, error) {

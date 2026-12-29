@@ -1486,7 +1486,7 @@ func (p *Postgres) connect(ctx context.Context, role string, params map[string]s
 	cfg.RuntimeParams = rp
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return pgx.ConnectConfig(cctx, cfg)
+	return store.ConnectPostgresSession(cctx, cfg)
 }
 
 // connConfigOf copies the configuration of one of db's connections.

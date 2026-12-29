@@ -172,6 +172,29 @@ func parsePostgresConfig(raw string) (*pgx.ConnConfig, error) {
 	return cfg, nil
 }
 
+// configureSerialPostgres keeps Ether's query plans out of
+// PostgreSQL's dynamic shared memory. Parallel plans can exhaust Docker's
+// default /dev/shm across independent sessions. Apply the settings with SQL
+// after connecting so connection poolers can accept the handshake.
+func configureSerialPostgres(ctx context.Context, conn *pgx.Conn) error {
+	_, err := conn.Exec(ctx, `SET max_parallel_workers_per_gather = 0`)
+	return err
+}
+
+// ConnectPostgresSession opens a dedicated PostgreSQL connection with the
+// same parallel-work policy as Ether's database/sql connections.
+func ConnectPostgresSession(ctx context.Context, cfg *pgx.ConnConfig) (*pgx.Conn, error) {
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := configureSerialPostgres(ctx, conn); err != nil {
+		_ = conn.Close(ctx)
+		return nil, err
+	}
+	return conn, nil
+}
+
 // How long either end of a connection hears nothing from the other's machine until it
 // takes it for dead (identify sets PostgreSQL's end). A database that is only busy still
 // answers there. People wait on the pools for requests. Nobody waits for work behind the

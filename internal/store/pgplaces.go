@@ -229,7 +229,7 @@ func newPGWatch(cfg *pgx.ConnConfig, log *slog.Logger) *pgWatch {
 	var few atomic.Bool
 	return &pgWatch{log: log, lost: map[pgProc]bool{}, said: map[string]time.Time{}, wake: make(chan struct{}, 1), stop: make(chan struct{}), held: map[*pgPlace]pgHeld{},
 		connect: func(ctx context.Context) (pgAsker, error) {
-			conn, err := pgx.ConnectConfig(ctx, cfg)
+			conn, err := ConnectPostgresSession(ctx, cfg)
 			if err != nil {
 				return nil, err
 			}

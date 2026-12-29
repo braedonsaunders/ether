@@ -402,6 +402,42 @@ func BuildPostgresIndex(ctx context.Context, conn *sql.Conn, name, definition st
 
 // buildPostgresIndex is BuildPostgresIndex for a unique index too.
 func buildPostgresIndex(ctx context.Context, conn *sql.Conn, name, definition string, unique bool) (err error) {
+	err = buildPostgresIndexOnce(ctx, conn, name, definition, unique)
+	if !postgresIndexSharedMemory(err) || ctx.Err() != nil {
+		return err
+	}
+	var workers string
+	if readErr := conn.QueryRowContext(ctx, `SHOW max_parallel_maintenance_workers`).Scan(&workers); readErr != nil || workers == "0" {
+		return errors.Join(err, readErr)
+	}
+	defer func() {
+		restore, cancel := context.WithTimeout(context.WithoutCancel(ctx), indexBuildUnlockTimeout)
+		defer cancel()
+		if _, restoreErr := conn.ExecContext(restore, `SELECT set_config('max_parallel_maintenance_workers', ?, false)`, workers); restoreErr != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			err = errors.Join(err, restoreErr)
+		}
+	}()
+	if _, setErr := conn.ExecContext(ctx, `SET max_parallel_maintenance_workers = 0`); setErr != nil {
+		return errors.Join(err, setErr)
+	}
+	// The first attempt can leave an invalid concurrent index. The
+	// same builder already removes it before starting the replacement.
+	return buildPostgresIndexOnce(ctx, conn, name, definition, unique)
+}
+
+func postgresIndexSharedMemory(err error) bool {
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Code != "53100" {
+		return false
+	}
+	if pg.File == "dsm_impl.c" || strings.HasPrefix(pg.Routine, "dsm_impl_") {
+		return true
+	}
+	return pg.File == "" && pg.Routine == ""
+}
+
+func buildPostgresIndexOnce(ctx context.Context, conn *sql.Conn, name, definition string, unique bool) (err error) {
 	var qualified string
 	var valid sql.NullBool
 	err = conn.QueryRowContext(ctx, `SELECT name, (SELECT indisvalid FROM pg_index WHERE indexrelid=to_regclass(name))
