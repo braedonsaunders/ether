@@ -538,6 +538,7 @@ type row struct {
 	// viewer (plex_shared); HasPlex is plex_id IS NOT NULL.
 	OwnerEnabled      bool
 	PlexShared        bool
+	plexMissing       bool
 	HasPlex           bool
 	inheritsLanguages bool
 }
@@ -637,7 +638,7 @@ const (
 	CASE WHEN inherits_languages=1 AND audio_languages='[]' AND subtitle_languages='[]'
 		AND NOT EXISTS (SELECT 1 FROM trackprefs_rules WHERE user_id=auth_users.id)
 		THEN (SELECT languages FROM auth_language_defaults) END,
-	(SELECT rules FROM trackprefs_rules WHERE user_id=0), default_vela_skin_id`
+	(SELECT rules FROM trackprefs_rules WHERE user_id=0), default_vela_skin_id, plex_missing_since IS NOT NULL`
 	userColsStored = userColsHead + `CASE WHEN created_at>0 THEN created_at ELSE 0 END` + userColsTail
 	userColsLegacy = userColsHead + `CASE WHEN created_at>0 THEN created_at ELSE ` + identityschema.LegacyCreatedAt + ` END` + userColsTail
 )
@@ -650,7 +651,7 @@ func scanRow(sc interface{ Scan(...any) error }) (*row, error) {
 	var rawPlexID sql.NullInt64
 	var languageFallback, sharedRules sql.NullString
 	if err := sc.Scan(&r.ID, &r.PlexID, &r.UUID, &r.Username, &r.Title, &r.Email, &r.Thumb, &isOwner, &home,
-		&restricted, &active, &r.Origin, &plexSecs, &r.StreamLimit, &r.MaxContentRating, &subs, &auds, &secs, &lastSeen, &created, &updated, &ownerEnabled, &plexShared, &rawPlexID, &hidden, &r.ProfileName, &languageFallback, &sharedRules, &r.DefaultVelaSkinID); err != nil {
+		&restricted, &active, &r.Origin, &plexSecs, &r.StreamLimit, &r.MaxContentRating, &subs, &auds, &secs, &lastSeen, &created, &updated, &ownerEnabled, &plexShared, &rawPlexID, &hidden, &r.ProfileName, &languageFallback, &sharedRules, &r.DefaultVelaSkinID, &r.plexMissing); err != nil {
 		return nil, err
 	}
 	r.IsOwner, r.Home, r.Restricted, r.Active = isOwner == 1, home == 1, restricted == 1, active == 1
@@ -879,13 +880,19 @@ func (s *Service) reload(ctx context.Context) error {
 	}
 	for h, n := range s.neg {
 		if n.plexID != 0 {
-			if id, ok := byPlex[n.plexID]; ok && users[id] != nil && users[id].Active {
+			if id, ok := byPlex[n.plexID]; ok && users[id].clearsShareDenial(oldUsers[id]) {
 				delete(s.neg, h)
 			}
 		}
 	}
 	s.mu.Unlock()
 	return nil
+}
+
+// During confirmation an active viewer can keep playing, but another
+// device still needs proof. Retry immediately on a share or owner re-enable.
+func (r *row) clearsShareDenial(previous *row) bool {
+	return r != nil && r.Active && (!r.plexMissing || (previous != nil && !previous.OwnerEnabled && r.OwnerEnabled))
 }
 
 func userThumbsChanged(prev, next map[int64]*row) bool {
