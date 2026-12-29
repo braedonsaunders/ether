@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -114,6 +115,13 @@ func TestUnreadableTMDBUserListKeepsStoredTitles(t *testing.T) {
 	if g.Res.incomplete || len(g.Res.keys) != 1 {
 		t.Fatalf("good TMDB user list entry lost: %+v", g.Res)
 	}
+	// Only entries of a kind the list does not take, each with an ID:
+	// read, so the empty answer stands.
+	g = mk(`{"results":[{"id":3,"media_type":"person"}],"total_pages":1}`)
+	tmdbUserListKind{}.Gather(g)
+	if g.Res.incomplete || len(g.Res.keys) != 0 {
+		t.Fatalf("person-only TMDB user list refused: %+v", g.Res)
+	}
 }
 
 func TestUnreadableDiscoverPageFailsReadableEmptyStands(t *testing.T) {
@@ -128,5 +136,41 @@ func TestUnreadableDiscoverPageFailsReadableEmptyStands(t *testing.T) {
 	out, _, err := mk(`{"results":[],"total_results":0,"total_pages":0}`).discoverPages(context.Background(), "movie", url.Values{}, 10, 1)
 	if err != nil || len(out) != 0 {
 		t.Fatalf("readable empty discover answer: out=%v err=%v", out, err)
+	}
+	// Only adult entries, each with an ID: read and rightly left out, so
+	// the empty answer stands.
+	out, _, err = mk(`{"results":[{"id":5,"title":"Adults Only","adult":true}],"total_results":1,"total_pages":1}`).discoverPages(context.Background(), "movie", url.Values{}, 10, 1)
+	if err != nil || len(out) != 0 {
+		t.Fatalf("adult-only discover answer refused: out=%v err=%v", out, err)
+	}
+}
+
+// Entries of known other Trakt kinds with an identity were read; a bare
+// kind with no ID and no title was not.
+func TestUnreadableTraktKindsNeedIdentity(t *testing.T) {
+	fetch := func(t *testing.T, body string) error {
+		t.Helper()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, body)
+		}))
+		t.Cleanup(server.Close)
+		s := &Service{web: newWebClient(server.Client(), "Ether/test", time.Now), bases: ExternalBases{TraktAPI: server.URL},
+			traktCfg: func() config.Trakt { return config.Trakt{ClientID: "client-123"} }}
+		_, err := s.fetchTrakt(context.Background(), longListSources["Trakt"].URL, listWant{})
+		return err
+	}
+	for _, body := range []string{`[{"type":"movie"}]`, `[{"type":"movie","movie":{}}]`, `[{"type":"person","person":{}}]`} {
+		if err := fetch(t, body); err == nil {
+			t.Fatalf("Trakt body %q read as a list", body)
+		}
+	}
+	for _, body := range []string{
+		`[{"type":"person","person":{"name":"A Person","ids":{"trakt":9}}}]`,
+		`[{"type":"season","show":{"title":"Show","ids":{"tmdb":4}}}]`,
+		`[{"type":"movie","movie":{"title":"Film"}}]`,
+	} {
+		if err := fetch(t, body); err != nil {
+			t.Fatalf("Trakt body %q refused: %v", body, err)
+		}
 	}
 }

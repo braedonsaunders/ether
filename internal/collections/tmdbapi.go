@@ -245,7 +245,7 @@ func (a *tmdbAPI) discoverPages(ctx context.Context, kind string, params url.Val
 	}
 	var out []core.Title
 	total := 0
-	rawResults := 0
+	rawResults, readResults := 0, 0
 	for page := 1; page <= maxPages; page++ {
 		q := url.Values{}
 		for k, v := range params {
@@ -274,6 +274,11 @@ func (a *tmdbAPI) discoverPages(ctx context.Context, kind string, params url.Val
 		total = res.TotalResults
 		rawResults += len(res.Results)
 		for _, it := range res.Results {
+			// An entry with an ID was read, even one toTitle rightly
+			// leaves out (adult, a kind this discover does not take).
+			if it.ID > 0 {
+				readResults++
+			}
 			if t, ok := a.toTitle(ctx, it, kind); ok {
 				out = append(out, t)
 			}
@@ -282,7 +287,7 @@ func (a *tmdbAPI) discoverPages(ctx context.Context, kind string, params url.Val
 			break
 		}
 	}
-	if rawResults > 0 && len(out) == 0 {
+	if rawResults > 0 && readResults == 0 {
 		return nil, 0, fmt.Errorf("tmdb: discover response has no readable entries")
 	}
 	return out, total, nil

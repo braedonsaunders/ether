@@ -103,7 +103,7 @@ func (w *WatchlistSource) Watchlist(ctx context.Context, userID int64, limit int
 	}
 	readable := 0
 	for _, it := range items {
-		if _, ok := watchlistMediaType(it); ok {
+		if _, ok := watchlistMediaType(it); ok && watchlistItemIdentified(it) {
 			readable++
 		}
 	}
@@ -163,7 +163,7 @@ func (w *WatchlistSource) WatchlistSnapshot(ctx context.Context, userID int64) (
 	readable := 0
 	for _, it := range items {
 		typ, ok := watchlistMediaType(it)
-		if !ok {
+		if !ok || !watchlistItemIdentified(it) {
 			continue
 		}
 		readable++
@@ -300,6 +300,15 @@ func decodeWatchlistItems(raw []byte) ([]watchlistItem, *int, error) {
 	out = append(out, obj.Movies...)
 	out = append(out, obj.Shows...)
 	return out, obj.Total, nil
+}
+
+// watchlistItemIdentified reports whether an entry carries an identity:
+// any ID, or a title. A bare kind ({"type":"movie"} alone) has none and
+// does not count as read.
+func watchlistItemIdentified(it watchlistItem) bool {
+	return strings.TrimSpace(it.Title) != "" ||
+		firstPositiveInt64(it.TMDBID, it.TMDBIDAlt, it.IDs.TMDB, it.ID, it.TVDB, it.TVDBAlt) > 0 ||
+		strings.TrimSpace(it.IMDB) != "" || strings.TrimSpace(it.IMDBAlt) != ""
 }
 
 func watchlistMediaType(it watchlistItem) (core.MediaType, bool) {

@@ -36,7 +36,7 @@ func TestPassingUnusableMDBListPreservesWatchlist(t *testing.T) {
 		t.Fatal(err)
 	}
 	u := &core.User{ID: 1, IsOwner: true}
-	for _, body := range []string{"", "null", "[{}]", "[]"} {
+	for _, body := range []string{"", "null", "[{}]", `[{"type":"movie"}]`, "[]"} {
 		tr.body = `[{"type":"movie","tmdb_id":42,"title":"Film"}]`
 		now = now.Add(time.Hour)
 		if err := svc.Sync(ctx, u); err != nil {

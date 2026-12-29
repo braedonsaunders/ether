@@ -1064,9 +1064,13 @@ func (c *Client) recommendations(ctx context.Context, userID int64, limit int) (
 }
 
 type watchlistItem struct {
-	Type  string      `json:"type"`
-	Movie *traktTitle `json:"movie,omitempty"`
-	Show  *traktTitle `json:"show,omitempty"`
+	Type   string      `json:"type"`
+	Movie  *traktTitle `json:"movie,omitempty"`
+	Show   *traktTitle `json:"show,omitempty"`
+	Person *struct {
+		Name string   `json:"name"`
+		IDs  traktIDs `json:"ids"`
+	} `json:"person,omitempty"`
 }
 
 // Watchlist returns the user's Trakt watchlist as catalogue titles.
@@ -1208,7 +1212,25 @@ func (c *Client) WatchlistSnapshot(ctx context.Context, userID int64) (core.Watc
 	snapshot.Titles, err = c.watchlistTitles(ctx, items, len(items), true)
 	snapshot.Complete = err == nil
 	for _, it := range items {
-		if title, typ := it.title(); title != nil && title.IDs.TMDB == 0 {
+		title, typ := it.title()
+		if title == nil {
+			// Seasons, episodes and people are entries Ether reads and
+			// rightly leaves out of a watchlist of films and shows; with
+			// an identity (an ID or a name) they still count as read,
+			// under their own kind, so a list holding only such entries
+			// is not an unreadable answer. A bare kind with no identity
+			// does not count.
+			identified := (it.Show != nil && (it.Show.Title != "" || it.Show.IDs != (traktIDs{}))) ||
+				(it.Person != nil && (it.Person.Name != "" || it.Person.IDs != (traktIDs{})))
+			switch it.Type {
+			case "season", "episode", "person":
+				if identified {
+					snapshot.Unidentified = append(snapshot.Unidentified, core.Title{Type: core.MediaType(it.Type)})
+				}
+			}
+			continue
+		}
+		if title.IDs.TMDB == 0 && (title.Title != "" || title.IDs != (traktIDs{})) {
 			snapshot.Unidentified = append(snapshot.Unidentified, core.Title{Type: typ, Title: title.Title, Year: title.Year,
 				IDs: core.IDs{IMDB: title.IDs.IMDB, TVDB: title.IDs.TVDB}})
 		}

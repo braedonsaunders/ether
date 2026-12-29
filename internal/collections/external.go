@@ -508,6 +508,14 @@ func (s *Service) fetchTrakt(ctx context.Context, rawURL string, want listWant) 
 					TVDB int64  `json:"tvdb"`
 				} `json:"ids"`
 			} `json:"show"`
+			Person *struct {
+				Name string `json:"name"`
+				IDs  struct {
+					Trakt int64  `json:"trakt"`
+					TMDB  int64  `json:"tmdb"`
+					IMDB  string `json:"imdb"`
+				} `json:"ids"`
+			} `json:"person"`
 		}
 		if err := json.Unmarshal(body, &items); err != nil || items == nil {
 			if err == nil {
@@ -528,9 +536,20 @@ func (s *Service) fetchTrakt(ctx context.Context, rawURL string, want listWant) 
 				// Seasons and episodes of a show count as the show.
 				ref = extRef{TMDB: it.Show.IDs.TMDB, IMDB: it.Show.IDs.IMDB, TVDB: it.Show.IDs.TVDB, Type: "show", Title: it.Show.Title, Year: it.Show.Year}
 			default:
+				// A person entry was read and rightly left out of a
+				// collection of films and shows; with an identity (a
+				// name or an ID) it still counts as read, so a list of
+				// only people is not unreadable. A bare kind with no
+				// identity - {"type":"movie"} alone - does not count.
+				if it.Type == "person" && it.Person != nil &&
+					(it.Person.Name != "" || it.Person.IDs.Trakt > 0 || it.Person.IDs.TMDB > 0 || it.Person.IDs.IMDB != "") {
+					readable++
+				}
 				continue
 			}
-			readable++
+			if extRefUsable(ref) {
+				readable++
+			}
 			// Trakt says what each entry is. Letterboxd calls everything a
 			// film, so its lists are sorted out after matching.
 			if !want.sample && want.only != "" && ref.Type != want.only {

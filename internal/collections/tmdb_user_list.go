@@ -54,7 +54,7 @@ func (tmdbUserListKind) Gather(g *Gather) {
 		g.Warn("%v", err)
 		return
 	}
-	rawItems, usableItems := 0, 0
+	rawItems, readItems := 0, 0
 	for page := 1; page <= maxMembers; page++ {
 		p, err := tmdb.GetUserListPage(g.Ctx, g.Svc.api.c, id, page)
 		if err != nil {
@@ -89,12 +89,13 @@ func (tmdbUserListKind) Gather(g *Gather) {
 			if it.ID <= 0 {
 				continue
 			}
+			// An entry with an ID was read, even of a kind this list
+			// does not take (a person on a TMDB list).
+			readItems++
 			switch it.MediaType {
 			case "movie":
-				usableItems++
 				g.Res.keys = append(g.Res.keys, core.MovieKey(it.ID))
 			case "tv":
-				usableItems++
 				g.Res.keys = append(g.Res.keys, core.ShowKey(it.ID))
 			}
 			limit := maxMembers
@@ -106,7 +107,7 @@ func (tmdbUserListKind) Gather(g *Gather) {
 			}
 		}
 		if len(items) == 0 || p.TotalPages <= page {
-			if rawItems > 0 && usableItems == 0 {
+			if rawItems > 0 && readItems == 0 {
 				g.SourceError("TMDB list response has no readable entries; keeping the titles this collection has")
 			}
 			return

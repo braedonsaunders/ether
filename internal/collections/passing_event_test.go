@@ -40,7 +40,7 @@ func TestPassingUnusableTraktListPreservesCollection(t *testing.T) {
 	f.svc.web.http = &http.Client{Transport: tr}
 	f.know(1, 1)
 	id := f.create(longListSources["Trakt"])
-	for _, body := range []string{"", "null", "[{}]", "[]"} {
+	for _, body := range []string{"", "null", "[{}]", `[{"type":"movie","movie":{}}]`, "[]"} {
 		tr.body = good
 		f.mustRun(id, true)
 		f.wantStored(id, []int{1})
