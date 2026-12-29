@@ -222,10 +222,8 @@ func (p *relayProducer) overlapRenewal(ctx context.Context, ss *session, src Str
 	p.renewalPositions = old.renewalPositions()
 	positions := p.renewalPositions
 	type replacement struct {
-		id     string
-		hls    core.HLSSession
-		cancel context.CancelFunc
-		err    error
+		relayLaunch
+		err error
 	}
 	ready := make(chan replacement, 1)
 	go func() {
@@ -233,18 +231,18 @@ func (p *relayProducer) overlapRenewal(ctx context.Context, ss *session, src Str
 			ready <- replacement{err: err}
 			return
 		}
-		id, hls, cancel, err := p.launchFrom(ctx, next, info, dec, cut, false)
-		ready <- replacement{id, hls, cancel, err}
+		launch, err := p.launchFrom(ctx, next, info, dec, cut, false)
+		ready <- replacement{launch, err}
 	}()
 	p.ingestRenewalTail(ctx)
 	result := <-ready
 	if errors.Is(result.err, transcode.ErrTooManyTranscodes) && ctx.Err() == nil && p.retireForReplacement() {
-		result.id, result.hls, result.cancel, result.err = p.launchFrom(ctx, next, info, dec, cut, false)
+		result.relayLaunch, result.err = p.launchFrom(ctx, next, info, dec, cut, false)
 	}
 	if result.err != nil {
 		return result.err
 	}
-	if err := p.adopt(result.id, result.hls, result.cancel, info, dec, cut, false); err != nil {
+	if err := p.adoptLaunch(result.relayLaunch, info, dec, cut, false); err != nil {
 		return err
 	}
 	ss.mu.Lock()

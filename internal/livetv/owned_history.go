@@ -204,7 +204,7 @@ func (p *relayProducer) step(ctx context.Context, in *hlsIngest) (bool, error) {
 	report, reports := p.hls.(interface{ Progress() transcode.Progress })
 	check := reports && !p.openedMedia && !p.retriedEncoder && p.steady == nil &&
 		p.dec.EncodesVideo(p.info) && p.tl.started()
-	from, cut := p.startedAt, p.cut
+	from, cut := p.inputFrom, p.cut
 	p.endWait = end
 	p.mu.Unlock()
 	// Once frames appear, let the normal playlist wait finish. Repeated

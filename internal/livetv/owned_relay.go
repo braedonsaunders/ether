@@ -163,6 +163,7 @@ type relayProducer struct {
 	reopened      time.Time
 	created       time.Time // immutable
 	startedAt     time.Time
+	inputFrom     time.Time // this encoder may start reading before adoption
 	progress      time.Time
 	leftCard      bool // see noteLeftCardLocked
 	openedMedia   bool // true once the current producer published an aligned segment
@@ -378,15 +379,15 @@ func (p *relayProducer) start(ctx context.Context, info core.MediaInfo, dec core
 		return core.ErrNotFound
 	}
 
-	id, hls, cancel, err := p.launch(ctx, info, dec, cut, newFormat)
+	launch, err := p.launch(ctx, info, dec, cut, newFormat)
 	// A copy has no encoder to give back.
 	if errors.Is(err, transcode.ErrTooManyTranscodes) && ctx.Err() == nil && !p.copying() && p.retireForReplacement() {
-		id, hls, cancel, err = p.launch(ctx, info, dec, cut, newFormat)
+		launch, err = p.launch(ctx, info, dec, cut, newFormat)
 	}
 	if err != nil {
 		return err
 	}
-	if err := p.adopt(id, hls, cancel, info, dec, cut, discard); err != nil {
+	if err := p.adoptLaunch(launch, info, dec, cut, discard); err != nil {
 		return err
 	}
 	if g := p.s.sessionGrant(p.sess.Load()); g != nil {
@@ -434,19 +435,26 @@ func (p *relayProducer) servingProvider() *providerChange {
 	return steadyProvider(p.providerFeed.Load(), p.provider.current.Load())
 }
 
+type relayLaunch struct {
+	id        string
+	hls       core.HLSSession
+	cancel    context.CancelFunc
+	inputFrom time.Time
+}
+
 // launch starts a relay session on the session's current input without
 // making it the producer.
-func (p *relayProducer) launch(ctx context.Context, info core.MediaInfo, dec core.Decision, cut time.Duration, newFormat bool) (string, core.HLSSession, context.CancelFunc, error) {
+func (p *relayProducer) launch(ctx context.Context, info core.MediaInfo, dec core.Decision, cut time.Duration, newFormat bool) (relayLaunch, error) {
 	return p.launchFrom(ctx, p.sess.Load(), info, dec, cut, newFormat)
 }
 
-func (p *relayProducer) launchFrom(ctx context.Context, ss *session, info core.MediaInfo, dec core.Decision, cut time.Duration, newFormat bool) (string, core.HLSSession, context.CancelFunc, error) {
+func (p *relayProducer) launchFrom(ctx context.Context, ss *session, info core.MediaInfo, dec core.Decision, cut time.Duration, newFormat bool) (relayLaunch, error) {
 	input, err := p.s.relayInput(ss)
 	if newFormat {
 		input, err = p.s.relayInputFormat(ss)
 	}
 	if err != nil {
-		return "", nil, nil, err
+		return relayLaunch{}, err
 	}
 	p.mu.Lock()
 	p.noteLeftCardLocked(p.hls)
@@ -475,6 +483,7 @@ func (p *relayProducer) launchFrom(ctx context.Context, ss *session, info core.M
 			g.splitPrograms.Store(true)
 		}
 	}
+	from := time.Now()
 	hls, cancel, err := p.s.startOwnedHLS(ctx, ss, core.HLSRequest{
 		SessionID: id, InputURL: input, LiveInput: true, OwnedRelay: true, LiveFromBacklog: backlog,
 		LiveInputGiven: p.s.inputGiven(ss), WithoutCard: withoutCard,
@@ -483,7 +492,7 @@ func (p *relayProducer) launchFrom(ctx context.Context, ss *session, info core.M
 		LiveKeyframeOpening: id == "livetv-"+ss.info.ID && keyframeRelayOpening(info),
 		RelayCopyChunks:     p.usesRelayCopyChunks(info, dec),
 	})
-	return id, hls, cancel, err
+	return relayLaunch{id, hls, cancel, from}, err
 }
 
 func (p *relayProducer) usesRelayCopyChunks(info core.MediaInfo, dec core.Decision) bool {
@@ -491,10 +500,11 @@ func (p *relayProducer) usesRelayCopyChunks(info core.MediaInfo, dec core.Decisi
 		dec.VideoCopy && dec.Container == transcode.ContainerFMP4 && !dec.ConvertDolbyVision
 }
 
-// adopt makes a started relay session the producer. Its first segment is
+// adoptLaunch makes a started relay session the producer. Its first segment is
 // spliced in with a discontinuity unless it is the first producer. A
 // planned splice keeps old media already queued on the timeline.
-func (p *relayProducer) adopt(id string, hls core.HLSSession, cancel context.CancelFunc, info core.MediaInfo, dec core.Decision, cut time.Duration, discard bool) error {
+func (p *relayProducer) adoptLaunch(launch relayLaunch, info core.MediaInfo, dec core.Decision, cut time.Duration, discard bool) error {
+	id, hls, cancel := launch.id, launch.hls, launch.cancel
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -512,6 +522,7 @@ func (p *relayProducer) adopt(id string, hls core.HLSSession, cancel context.Can
 	p.reformat = nil
 	p.openedMedia, p.droppedSkewed = false, 0
 	p.startedAt = time.Now()
+	p.inputFrom = launch.inputFrom
 	p.tl.producerStarted(p.startedAt)
 	p.tl.setPicture(info, dec)
 	p.updateOutputDeadline(info, dec)
@@ -1327,12 +1338,10 @@ func (p *relayProducer) reencodeDecision() (core.Decision, bool) {
 }
 
 type relayHedge struct {
-	id     string
-	hls    core.HLSSession
-	cancel context.CancelFunc
-	dec    core.Decision
-	info   core.MediaInfo
-	at     time.Time
+	relayLaunch
+	dec  core.Decision
+	info core.MediaInfo
+	at   time.Time
 }
 
 func (h *relayHedge) close() {
@@ -1355,7 +1364,7 @@ func (p *relayProducer) startHedge(ctx context.Context) {
 	p.mu.Unlock()
 	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	id, hls, hcancel, err := p.launch(sctx, info, next, p.s.latencyPolicy().SegmentDuration(), false)
+	launch, err := p.launch(sctx, info, next, p.s.latencyPolicy().SegmentDuration(), false)
 	if err != nil {
 		p.log.Warn("owned relay could not hedge a slow copy start", Diagnose("relay_hedge", err).LogAttrs()...)
 		return
@@ -1363,13 +1372,13 @@ func (p *relayProducer) startHedge(ctx context.Context) {
 	p.mu.Lock()
 	if p.closed || p.hedge != nil {
 		p.mu.Unlock()
-		hcancel()
-		hls.Close()
+		launch.cancel()
+		launch.hls.Close()
 		return
 	}
-	p.hedge = &relayHedge{id: id, hls: hls, cancel: hcancel, dec: next}
+	p.hedge = &relayHedge{relayLaunch: launch, dec: next}
 	p.mu.Unlock()
-	p.log.Info("owned relay hedging a slow copy start with a re-encode", "producer", id)
+	p.log.Info("owned relay hedging a slow copy start with a re-encode", "producer", launch.id)
 }
 
 func (p *relayProducer) hedgeState() *relayHedge {
@@ -1398,7 +1407,7 @@ func (p *relayProducer) adoptHedge(h *relayHedge) {
 	info := p.info
 	p.mu.Unlock()
 	p.log.Warn("owned relay switching producer to re-encode", "reason", "the re-encode cut first")
-	if err := p.adopt(h.id, h.hls, h.cancel, info, h.dec, p.s.latencyPolicy().SegmentDuration(), true); err != nil {
+	if err := p.adoptLaunch(h.relayLaunch, info, h.dec, p.s.latencyPolicy().SegmentDuration(), true); err != nil {
 		h.close()
 	}
 }
@@ -1437,7 +1446,7 @@ func (p *relayProducer) reopen(ctx context.Context, f mediaFormat) {
 		if match {
 			// Started when the program changed: its first segment is
 			// already cut, ready at the splice.
-			if err := p.adopt(overlap.id, overlap.hls, overlap.cancel, info, overlap.dec, cut, true); err != nil {
+			if err := p.adoptLaunch(overlap.relayLaunch, info, overlap.dec, cut, true); err != nil {
 				overlap.close()
 			}
 			return
@@ -1528,7 +1537,7 @@ func (p *relayProducer) startOverlap(ctx context.Context) {
 	}
 	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	id, hls, hcancel, err := p.launch(sctx, info, dec, cut, true)
+	launch, err := p.launch(sctx, info, dec, cut, true)
 	if err != nil {
 		p.log.Warn("owned relay could not overlap a program change", Diagnose("relay_overlap", err).LogAttrs()...)
 		return
@@ -1537,13 +1546,13 @@ func (p *relayProducer) startOverlap(ctx context.Context) {
 	if p.closed || p.overlap != nil || p.reopened.After(began) {
 		// Closed, raced, or the reopen already happened without it.
 		p.mu.Unlock()
-		hcancel()
-		hls.Close()
+		launch.cancel()
+		launch.hls.Close()
 		return
 	}
-	p.overlap = &relayHedge{id: id, hls: hls, cancel: hcancel, dec: dec, info: info, at: time.Now()}
+	p.overlap = &relayHedge{relayLaunch: launch, dec: dec, info: info, at: time.Now()}
 	p.mu.Unlock()
-	p.log.Info("owned relay started a producer on the input's new program", "producer", id, "format", f.String(), "audio_copy", dec.AudioCopy, "audio_codec", dec.AudioCodec)
+	p.log.Info("owned relay started a producer on the input's new program", "producer", launch.id, "format", f.String(), "audio_copy", dec.AudioCopy, "audio_codec", dec.AudioCodec)
 }
 
 // sniffInputFormat reads the start of the input's newest program (the tap
