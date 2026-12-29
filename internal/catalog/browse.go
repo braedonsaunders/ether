@@ -1942,8 +1942,9 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 	}
 	if f.MaxContentRating != "" {
 		if level := contentrating.EnforceLevelOf(f.MaxContentRating); level != contentrating.Unrated {
-			conds = append(conds, "t.content_rating_rank>0 AND t.content_rating_rank<=?")
-			args = append(args, int(level))
+			sql, vals := store.RatingRankSQL(store.DialectOf(c.db), "<=", int(level))
+			conds = append(conds, sql)
+			args = append(args, vals...)
 			if f.SaferPlexRating && c.saferRating != nil {
 				overlaySQL, overlayArgs := c.saferRating.HideExceeding("t.key", int(level))
 				conds = append(conds, overlaySQL)
@@ -1955,8 +1956,9 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 	}
 	if f.MinContentRating != "" {
 		if level := contentrating.EnforceLevelOf(f.MinContentRating); level != contentrating.Unrated {
-			conds = append(conds, "t.content_rating_rank>0 AND t.content_rating_rank>=?")
-			args = append(args, int(level))
+			sql, vals := store.RatingRankSQL(store.DialectOf(c.db), ">=", int(level))
+			conds = append(conds, sql)
+			args = append(args, vals...)
 		} else {
 			conds = append(conds, "0=1")
 		}

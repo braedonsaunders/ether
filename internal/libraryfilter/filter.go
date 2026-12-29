@@ -1402,9 +1402,9 @@ func (c condition) sqlMode(d store.Dialect, probe bool) (string, []any) {
 		var q string
 		switch c.op {
 		case "gte":
-			q = "t.content_rating_rank>0 AND t.content_rating_rank>=?"
+			return store.RatingRankSQL(d, ">=", int(c.levels[0]))
 		case "lte":
-			q = "t.content_rating_rank>0 AND t.content_rating_rank<=?"
+			return store.RatingRankSQL(d, "<=", int(c.levels[0]))
 		default:
 			q = "0=1"
 			if len(c.levels) > 0 {
