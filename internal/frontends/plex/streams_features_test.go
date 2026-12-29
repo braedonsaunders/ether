@@ -79,6 +79,8 @@ func TestPersistentShowChoiceAppliesToNextEpisodeDecision(t *testing.T) {
 		t.Fatal(err)
 	}
 	frID := f.bindStream(bbE1.Key, 2, sampleInfo.Streams[2])
+	// This is an explicit Off from a client shown subtitles.
+	f.srv.issuedStreams(bbE1.Key, playIdentityKey{userID: ownerUser.ID, clientID: "client-1", key: bbE1.Key}, int64(bbE1.Key), sampleInfo, selection{}, &ownerUser)
 	f.request(t, http.MethodPut, fmt.Sprintf("/library/parts/%s?audioStreamID=%d&subtitleStreamID=0", bbE1.Key, frID), nil)
 	f.get(t, "/video/:/transcode/universal/decision?path=/library/metadata/"+bbE2.Key.String()+"&session=showmemory")
 	if f.trans.lastOpts.AudioStream != 2 || f.trans.lastOpts.SubtitleStream != -1 || len(f.trans.lastOpts.AudioFilters) != 1 {

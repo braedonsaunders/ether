@@ -5211,6 +5211,14 @@ func (s *Server) handlePartSelect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Some players send zero with the audio choice even when the menu
+	// contained no subtitles. Drop that echo from both selection and memory.
+	if subErr == nil && subID == 0 && !s.playIDs.listedSubtitles(s.playIdentityFor(pr, key), s.now()) {
+		clearSub = false
+		q.Del("subtitleStreamID")
+		r = r.Clone(r.Context())
+		r.URL.RawQuery = q.Encode()
+	}
 	if q.Has("subtitleStreamID") {
 		if err := s.recordManualSubtitle(r.Context(), pr.User.ID, key, !subDefault); err != nil {
 			writeHTTPError(w, http.StatusServiceUnavailable)

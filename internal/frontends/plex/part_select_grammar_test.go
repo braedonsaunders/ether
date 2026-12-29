@@ -11,6 +11,8 @@ func TestPartSelectionValueGrammars(t *testing.T) {
 	f := newFixture()
 	defer f.srv.Close()
 	const key int64 = 1000000000000550
+	// This is an explicit Off from a client shown subtitles.
+	f.srv.issuedStreams(fightClub.Key, playIdentityKey{userID: ownerUser.ID, clientID: "client-1", key: fightClub.Key}, int64(fightClub.Key), sampleInfo, selection{}, &ownerUser)
 	for _, tc := range []struct {
 		query string
 		code  int

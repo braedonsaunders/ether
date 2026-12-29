@@ -318,7 +318,7 @@ func (s *Server) rememberStreamRequest(r *http.Request, user *frontend.Viewer, k
 		// A timeline "None" from a client that was only ever sent stream
 		// lists without subtitle rows (the pre-playback estimate) is the app's
 		// empty menu, not a choice: saving it would veto automatic subtitles
-		// for the title. Off sent through the part-selection command stays.
+		// for the title. Part selection filters the same echo before recording intent.
 		if kind == "subtitle" && track == nil && r.URL.Path == "/:/timeline" && s.playIDs != nil &&
 			!s.playIDs.listedSubtitles(s.playIdentityFor(FromContext(r.Context()), key), s.now()) {
 			continue
