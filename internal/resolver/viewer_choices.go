@@ -29,8 +29,8 @@ import (
 //     next episode resolves to its matching slot automatically.
 //
 // Precedence in the Auto slot:
-//   1. Viewer remembered choice (title, then show profile for episodes)
-//   2. Owner pin
+//   1. Applicable owner pin
+//   2. Viewer remembered choice (title, then show profile for episodes)
 //   3. Owner quality rules
 //
 // Safety gates always apply: blocklisted, recently failed, rejected, or

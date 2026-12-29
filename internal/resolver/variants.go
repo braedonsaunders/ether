@@ -82,8 +82,8 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	if req.Client.Download {
 		hasOwnerPin = false
 	}
-	// An owner pin that applies to this client is kept in the candidate pool,
-	// while an active viewer remembered choice takes precedence in Auto.
+	// Keep the owner's pin in the candidate pool. When it applies to this
+	// client, Auto gives it priority over the viewer's remembered choice.
 	pinID := ""
 	if hasOwnerPin {
 		pinID = ownerPin.Release.ID
