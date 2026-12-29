@@ -1858,7 +1858,7 @@ func (c *Catalog) collection(ctx context.Context, tmdbCollection int64) (string,
 		return "", nil, core.ErrNotFound
 	}
 	// A franchise the mirror holds is served from it; TMDB refreshes it
-	// behind the read daily or to repair missing links (new parts land for
+	// behind the read at most once a day (new parts land in the mirror for
 	// the next read). A franchise page never waits on TMDB or writes on the
 	// request, except for one the mirror has no parts of yet.
 	var name string
@@ -1872,11 +1872,20 @@ func (c *Catalog) collection(ctx context.Context, tmdbCollection int64) (string,
 		return "", nil, err
 	}
 	if len(items) > 0 {
-		if c.TMDBConfigured() && (c.now().Sub(time.Unix(fetchedAt, 0)) > collectionRefreshAfter || c.collectionLinksMissing(ctx, tmdbCollection, parts, len(items))) {
+		if c.TMDBConfigured() && c.now().Sub(time.Unix(fetchedAt, 0)) > collectionRefreshAfter {
 			_ = c.hydrate(ctx, fmt.Sprintf("collection-refresh:%d", tmdbCollection), 0, func(ctx context.Context) error {
 				_, _, err := c.fetchCollection(ctx, tmdbCollection, true)
 				return err
 			})
+		}
+		// Repair missing links from the stored part list without asking TMDB.
+		if keys, ok := storedCollectionKeys(parts); ok && c.collectionNeedsLink(ctx, keys) {
+			linkKey := fmt.Sprintf("collection-links:%d", tmdbCollection)
+			if !c.refreshMissed(linkKey) {
+				_ = c.hydrate(ctx, linkKey, 0, func(ctx context.Context) error {
+					return c.repairCollectionLinks(ctx, tmdbCollection)
+				})
+			}
 		}
 		if name == "" {
 			name = items[0].CollectionName
@@ -1901,20 +1910,53 @@ func (c *Catalog) collection(ctx context.Context, tmdbCollection int64) (string,
 // collectionRefreshAfter spaces a mirrored franchise's TMDB refreshes.
 const collectionRefreshAfter = 24 * time.Hour
 
-// Reuse the published membership rather than keeping a second part count.
-// A viewer may not see every movie; check the underlying links before refetching.
-func (c *Catalog) collectionLinksMissing(ctx context.Context, id int64, parts sql.NullString, visible int) bool {
+// storedCollectionKeys reads the stored part list of a collection. No stored
+// list (or one that cannot be read) leaves repair to the daily refresh.
+func storedCollectionKeys(parts sql.NullString) ([]core.RatingKey, bool) {
+	if !parts.Valid {
+		return nil, false
+	}
 	var keys []core.RatingKey
-	if !parts.Valid || json.Unmarshal([]byte(parts.String), &keys) != nil {
-		return true
+	if err := json.Unmarshal([]byte(parts.String), &keys); err != nil {
+		return nil, false
 	}
-	if len(keys) <= visible {
-		return false
-	}
+	return keys, len(keys) > 0
+}
+
+// collectionNeedsLink reports whether a movie row named by the stored part
+// list has no collection yet. Only rows with no collection are repaired on a
+// read; a row in another collection waits for the daily TMDB refresh, so two
+// stored lists cannot take a film from each other. linkCollectionMovies with
+// noCollection clears exactly this condition.
+func (c *Catalog) collectionNeedsLink(ctx context.Context, keys []core.RatingKey) bool {
 	where, args := c.keyMembership("key", false, keys)
-	var linked int
-	err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles WHERE type='movie' AND collection_id=? AND `+where, append([]any{id}, args...)...).Scan(&linked)
-	return err == nil && linked < len(keys)
+	var unlinked int
+	err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles WHERE type='movie' AND COALESCE(collection_id,0)=0 AND `+where, args...).Scan(&unlinked)
+	return err == nil && unlinked > 0
+}
+
+// repairCollectionLinks links unassigned movie rows of the stored part list
+// to their collection without contacting TMDB.
+func (c *Catalog) repairCollectionLinks(ctx context.Context, id int64) error {
+	var parts, listName sql.NullString
+	var name string
+	err := c.db.QueryRowContext(ctx, `SELECT d.items, d.name, COALESCE(c.name, '') FROM catalog_detail_lists d
+		LEFT JOIN catalog_collections c ON c.tmdb_id=d.id
+		WHERE d.source='collection' AND d.id=?`, id).Scan(&parts, &listName, &name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	keys, ok := storedCollectionKeys(parts)
+	if !ok {
+		return nil
+	}
+	if listName.String != "" {
+		name = listName.String
+	}
+	return c.linkCollectionMovies(ctx, id, name, keys, true)
 }
 
 // fetchCollection reads TMDB parts. Only the detached fill writes them directly.

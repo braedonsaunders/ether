@@ -26,6 +26,33 @@ func init() {
 	);`)
 }
 
+// linkCollectionMovies sets the collection on the movie rows of a part list.
+// With noCollection it touches only rows that have no collection yet, so a
+// read-time repair cannot take a film another stored list names.
+func (c *Catalog) linkCollectionMovies(ctx context.Context, id int64, name string, keys []core.RatingKey, noCollection bool) error {
+	if id <= 0 || len(keys) == 0 {
+		return nil
+	}
+	where, args := c.keyMembership("key", false, keys)
+	scope := ""
+	if noCollection {
+		scope = " AND COALESCE(collection_id,0)=0"
+	}
+	res, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET collection_id=?,
+		collection_name=COALESCE(NULLIF(?, ''), collection_name)
+		WHERE type='movie' AND (collection_id<>? OR (?<>'' AND collection_name<>?)) AND `+where+scope,
+		append([]any{id, name, id, name, name}, args...)...)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n > 0 {
+		c.writeGen.Add(1)
+	}
+	return nil
+}
+
 // saveDetailList publishes membership only once its summaries can be read.
 func (c *Catalog) saveDetailList(ctx context.Context, source string, id int64, name string, items []core.Title) error {
 	list := fmt.Sprintf("detail:%s:%d", source, id)
@@ -41,19 +68,9 @@ func (c *Catalog) saveDetailList(ctx context.Context, source string, id int64, n
 	}
 	// Summary upserts preserve detailed rows. Link those movies too, without
 	// replacing their details or advancing their own freshness timestamp.
-	if source == "collection" && id > 0 && len(items) > 0 {
-		where, args := c.keyMembership("key", false, keyList(items))
-		res, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET collection_id=?,
-			collection_name=COALESCE(NULLIF(?, ''), collection_name)
-			WHERE type='movie' AND (collection_id<>? OR (?<>'' AND collection_name<>?)) AND `+where,
-			append([]any{id, name, id, name, name}, args...)...)
-		if err != nil {
+	if source == "collection" {
+		if err := c.linkCollectionMovies(ctx, id, name, keyList(items), false); err != nil {
 			return err
-		}
-		if n, err := res.RowsAffected(); err != nil {
-			return err
-		} else if n > 0 {
-			c.writeGen.Add(1)
 		}
 	}
 	_, err = c.db.ExecContext(ctx, `INSERT INTO catalog_detail_lists(source,id,fetched_at,name,items) VALUES(?,?,?,?,?)
