@@ -15,7 +15,6 @@ const (
 	slowEncodeSpeed       = 0.95
 	ladderAdmissionSpeed  = 1.3
 	ladderWithdrawalSpeed = 1.1
-	unknownLadderSpeed    = -1
 )
 
 type ladderSpeedSample struct {
@@ -74,9 +73,6 @@ func encodeToneRoute(spec runSpec, args []string) string {
 	}
 	graph := filterGraph(args)
 	if hardwareToneGraph(videoPlan{graph: graph, inputArgs: args}) {
-		if choice := spec.vaapiToneDecision; choice != nil && choice.method != "" {
-			return string(choice.method)
-		}
 		return "gpu"
 	}
 	switch {
@@ -281,7 +277,7 @@ func (r *run) trackEncodeSpeed(cmd Command) {
 }
 
 // Evaluate the ordinary route for this particular rendition, rather than
-// inheriting the base's speed or height. Consult calibration without starting it.
+// inheriting the base's speed or height.
 func (s *Session) ladderSpeedAdmittedLocked(track int) bool {
 	admission, _ := s.ladderRungSpeedLocked(track)
 	return admission >= ladderAdmissionSpeed
@@ -302,8 +298,6 @@ func (s *Session) ladderRungSpeedLocked(track int) (admission, estimate float64)
 	}
 	if override, ok := s.capacityDecisions[s.videoTrackForRung(track)]; ok {
 		d = override
-	} else if track == 0 && d.ToneMap && s.toneMapRunHeight > 0 {
-		d.MaxHeight = s.toneMapRunHeight
 	}
 	return s.ladderDecisionSpeedLocked(d)
 }
@@ -319,12 +313,7 @@ func (s *Session) ladderDecisionSpeedLocked(d core.Decision) (admission, estimat
 		if speed := s.m.measuredEncodeSpeed(spec, continuationCommand(spec)); speed > 0 {
 			return speed, speed
 		}
-		if key, ok := vaapiToneKeyForState(device, spec); ok {
-			speed := s.m.ladderToneSpeed(device, spec, key, s.hardwareSessionID())
-			return speed, max(0, speed)
-		}
-		// Routes without calibration retain the existing graph-based estimate
-		// until progress gives a measurement.
+		// The graph is the estimate until progress gives a measurement.
 		return ladderAdmissionSpeed, 0
 	}
 	spec.Accel, spec.Features = core.HWAccel{Name: AccelNone}, s.featuresForLocked(root)

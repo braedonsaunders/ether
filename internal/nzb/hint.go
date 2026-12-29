@@ -1,8 +1,11 @@
 package nzb
 
 import (
+	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -62,6 +65,46 @@ func (n *NZB) EpisodeHint() (EpisodeHint, bool) {
 // MetaRuntimeExcluded lists the first article IDs of posted files already
 // tried and ruled out by the playback runtime gate.
 const MetaRuntimeExcluded = "ether-runtime-excluded"
+
+// MetaMember names the one file inside a posting that is to be played (MemberHint). No
+// other is played in its place, whatever the other hints say.
+const MetaMember = "ether-member"
+
+// MemberHint is a file as the stored layout names it, and the posted files it is in, by
+// their place in the document. The document is never narrowed to them: what is cached of
+// a release goes by the place of its articles.
+type MemberHint struct {
+	Name  string `json:"name"`
+	Files []int  `json:"files"`
+}
+
+func (h MemberHint) String() string { b, _ := json.Marshal(h); return string(b) }
+
+// MemberHint returns the document's member hint, if it has one that can be followed.
+func (n *NZB) MemberHint() (h MemberHint, ok bool) {
+	if json.Unmarshal([]byte(n.MetaValue(MetaMember)), &h) != nil || h.Name == "" || len(h.Files) == 0 {
+		return MemberHint{}, false
+	}
+	for _, i := range h.Files {
+		if i < 0 || i >= len(n.Files) {
+			return MemberHint{}, false
+		}
+	}
+	return h, true
+}
+
+// MemberName is the file that data, a document Ether wrote, names as the one to play, ""
+// without one. It reads no more than the head.
+func MemberName(data []byte) string {
+	head, _, _ := bytes.Cut(data, []byte("<file "))
+	_, rest, named := bytes.Cut(head, []byte(`<meta type="`+MetaMember+`">`))
+	value, _, _ := bytes.Cut(rest, []byte("</meta>"))
+	var h MemberHint
+	if !named || xml.Unmarshal(slices.Concat([]byte("<m>"), value, []byte("</m>")), &value) != nil || json.Unmarshal(value, &h) != nil {
+		return ""
+	}
+	return h.Name
+}
 
 // MetaMovie carries the requested movie identity and audio language preferences
 // into multi-file NZB and archive member selection.

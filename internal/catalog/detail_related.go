@@ -119,7 +119,7 @@ func (c *Catalog) readDetailListTitles(ctx context.Context, keys []core.RatingKe
 	return out, nil
 }
 
-// DetailCollection reads the last TMDB membership. Older mirrors can serve
+// DetailCollection reads the last TMDB membership, as far as lists show it. Older mirrors can serve
 // their known members while the existing collection fill obtains the parts.
 func (c *Catalog) DetailCollection(ctx context.Context, viewer *core.User, id int64) (string, []core.Title, error) {
 	type detailCollection struct {
@@ -132,7 +132,7 @@ func (c *Catalog) DetailCollection(ctx context.Context, viewer *core.User, id in
 		if err != nil {
 			return detailCollection{name: name}, err
 		}
-		return detailCollection{name, c.visibleDetailCollection(ctx, viewer, items)}, nil
+		return detailCollection{name, c.seriesTitles(c.PrepareVisibilityEvidence(ctx, viewer, items), items)}, nil
 	})
 	return result.name, slices.Clone(result.items), err
 }
@@ -192,12 +192,13 @@ func (c *Catalog) readDetailCollection(ctx context.Context, id int64) (string, [
 	return name, items, nil
 }
 
-func (c *Catalog) visibleDetailCollection(ctx context.Context, viewer *core.User, items []core.Title) []core.Title {
-	ctx = core.WithDetailCollectionPolicy(c.PrepareVisibilityEvidence(ctx, viewer, items))
+// seriesTitles keeps the films of a series that lists and search show too: those that
+// are out, and the coming ones when the owner has switched them on.
+func (c *Catalog) seriesTitles(ctx context.Context, items []core.Title) []core.Title {
 	policy := c.visibilityFor(ctx)
-	out := items[:0]
+	out := make([]core.Title, 0, len(items))
 	for _, item := range items {
-		if c.visibleFor(ctx, policy, &item) {
+		if (item.IsReleased(c.now()) || c.upcomingMovie(&item)) && c.visibleTitleAt(ctx, &item) && c.visibleFor(ctx, policy, &item) {
 			out = append(out, item)
 		}
 	}

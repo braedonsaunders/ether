@@ -250,8 +250,19 @@ func holdCount(g *writeGate) int {
 	return g.walHolds
 }
 
+// opening counts the connections that are being opened beside one that came back.
+func opening(g *writeGate) (n int) {
+	pool := sqlitePoolOf(g.poolDB())
+	if pool == nil {
+		return 0
+	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	return len(pool.opening)
+}
+
 // awaitHold waits until the hold that has begun has waiting chunk writers
-// and the reclaimer waits for an event. Without a hold there is nothing to
+// and the reclaimer waits for an event, with none on its way. Without a hold there is nothing to
 // wait for: it fails at once, as it does if the hold ends meanwhile.
 func awaitHold(t *testing.T, g *writeGate, waiting int) {
 	t.Helper()
@@ -260,7 +271,8 @@ func awaitHold(t *testing.T, g *writeGate, waiting int) {
 		t.Fatalf("chunk turns are not held, with a WAL of %d bytes and a %d-byte budget", measuredWAL(t, g), g.walBudget.Load())
 	}
 	for {
-		if held, n, settled := holdState(g); held && n == waiting && settled {
+		opening := opening(g) // looked at first: its end is an event
+		if held, n, settled := holdState(g); held && n == waiting && settled && opening == 0 {
 			return
 		}
 		select {
@@ -488,7 +500,7 @@ func (c bulkWaitContext) Done() <-chan struct{} {
 func TestSnapshotWALPausesBulkWriters(t *testing.T) {
 	for _, outcome := range []string{"publish", "copy fails", "stop and restart"} {
 		t.Run(outcome, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
 			dir, gate := holdLibrary(t)
 			addMigrations(migration{component: "hold", version: 2, registered: true,
@@ -1173,5 +1185,64 @@ func TestWALHoldEndsWithItsPool(t *testing.T) {
 	}
 	if n := logs.count(gate, "store: background chunk writers resumed"); n != 1 {
 		t.Errorf("%d lines for the hold ending, want 1", n)
+	}
+}
+
+// Whoever closes a database may replace its file next. The reclaimer is the store's own and
+// nobody else can wait for it: its sync, which nothing can end, and its connection are over
+// when the close returns.
+func TestCloseWaitsForTheReclaimer(t *testing.T) {
+	db, gate, _ := openHoldDB(t)
+	begun, goOn := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	var synced atomic.Bool
+	gate.synced.fault = func() error {
+		once.Do(func() { close(begun); <-goOn; synced.Store(true) })
+		return nil
+	}
+	pool := sqlitePoolOf(db)
+	exec := func(query string) {
+		t.Helper()
+		if _, err := db.ExecContext(t.Context(), query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(holdRows)
+	unpin := pinSnapshot(t, db) // the copy ends here, so something is left to sync
+	exec(`INSERT INTO hold_rows(v) VALUES (x'beef')`)
+	hold := &walHold{done: make(chan struct{}), began: time.Now(), settled: -1}
+	gate.mu.Lock()
+	gate.walHold, gate.reclaiming = hold, true // the test makes the attempt
+	gate.walTailRefusals, gate.walTailSince, gate.walTailLast = 1, time.Now().Add(-reclaimTailWait), time.Now()
+	gate.mu.Unlock()
+	attempt := make(chan error, 1)
+	go func() { attempt <- gate.reclaimOnce(context.Background(), hold) }()
+	<-begun
+	unpin()
+	closed := make(chan error)
+	go func() { closed <- db.Close() }()
+	for !pool.isClosed() {
+		runtime.Gosched()
+	}
+	select {
+	case <-closed:
+		t.Fatal("the close returned during a sync")
+	default:
+	}
+	close(goOn)
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-attempt; err != nil {
+		t.Errorf("an attempt that the close ended counts as failed: %v", err)
+	}
+	gate.mu.Lock()
+	gate.walHold, gate.reclaiming = nil, false
+	gate.walHolding.Store(false)
+	gate.mu.Unlock()
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if !synced.Load() || pool.live != 0 {
+		t.Errorf("synced %v, %d connections open after the close", synced.Load(), pool.live)
 	}
 }

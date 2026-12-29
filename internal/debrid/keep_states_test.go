@@ -16,6 +16,12 @@ import (
 func keepReadOptions(answer func(*http.Request) (int, string)) ProviderOptions {
 	return ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		status, body := answer(r)
+		if status < 0 {
+			if err := r.Context().Err(); err != nil {
+				return nil, err
+			}
+			return nil, errors.New("connection reset")
+		}
 		h := http.Header{}
 		if r.URL.Path == "/torrents" {
 			h.Set("X-Total-Count", fmt.Sprint(strings.Count(body, `"id"`)))
@@ -56,8 +62,8 @@ func TestKeepInventoryStates(t *testing.T) {
 			}
 			cases := []rowCase{
 				{"pending", testHash, tc.pending, true, false, false},
-				{"failed", testHash, tc.failed, false, true, tc.name == "DebridLink"},
-				{"unknown", testHash, tc.unknown, false, true, true},
+				{"failed", testHash, tc.failed, false, true, false}, // Debrid-Link has no failed state: unknown
+				{"unknown", testHash, tc.unknown, false, true, false},
 				{"empty", "", tc.pending, false, true, true},
 				{"corrupt", "bad", tc.pending, false, true, true},
 				{"v2", strings.Repeat("a", 64), tc.pending, false, true, false},
@@ -71,16 +77,20 @@ func TestKeepInventoryStates(t *testing.T) {
 				// A row at 0% is moving, not unknown.
 				cases = append(cases, rowCase{"zero", testHash, `"status":4,"downloadPercent":0`, true, false, false})
 			case "Offcloud":
-				// An Offcloud stall is failed, as before: no end is documented.
-				cases = append(cases, rowCase{"stalled", testHash, "stalled", false, true, false})
+				// An Offcloud stall is moving: no end is documented for it.
+				cases = append(cases, rowCase{"stalled", testHash, "stalled", true, false, false})
 			}
 			for _, state := range cases {
 				body = fmt.Sprintf(tc.list, fmt.Sprintf(tc.row, 1, testHash, tc.held)+","+fmt.Sprintf(tc.row, 2, state.hash, state.state))
 				inv := KeepInventory{Items: map[string][]KeepItem{}}
 				err := inv.list(ctx, p)
 				rows := inv.Items[testHash]
-				if (err != nil) != state.incomplete || len(inv.Items) != 1 || len(rows) == 0 || rows[0] != (KeepItem{"1", false}) || state.skip && len(rows) != 1 || state.pending && (len(rows) != 2 || rows[1] != (KeepItem{"2", true})) {
+				unknown := state.name == "unknown" || state.name == "failed" && tc.name == "DebridLink"
+				if (err != nil) != state.incomplete || len(inv.Items) != 1 || len(rows) == 0 || rows[0] != (KeepItem{"1", ObservedFinished}) || unknown && (len(rows) != 2 || rows[1] != (KeepItem{"2", ObservedUnknown})) || state.skip && !unknown && len(rows) != 1 || state.pending && (len(rows) != 2 || rows[1] != (KeepItem{"2", ObservedTransfer})) {
 					t.Errorf("%s: items %v, err %v", state.name, inv.Items, err)
+				}
+				if len(inv.Uncertain) != 0 {
+					t.Errorf("%s: uncertain %v", state.name, inv.Uncertain)
 				}
 			}
 			// A ready row can change while Keep is choosing which details to read.
@@ -209,7 +219,7 @@ func TestKeepTorBoxQueue(t *testing.T) {
 		body   string
 		empty  bool
 	}{
-		{200, `{"success":true,"data":[]}`, true}, {200, `{"success":true,"data":null}`, true}, {200, "null", true}, {204, "", true},
+		{200, `{"success":true,"data":[]}`, true}, {200, `{"success":true,"data":null}`, false}, {200, "null", false}, {204, "", false}, {206, "", false},
 		{200, `{"success":true,"data":{"message":"bad"}}`, false}, {404, `{"success":false,"error":"ITEM_NOT_FOUND"}`, false}, {404, "", false},
 	} {
 		p := newTorBox(testKey, keepReadOptions(func(r *http.Request) (int, string) {
@@ -401,7 +411,7 @@ func TestKeepTorBoxQueueAndList(t *testing.T) {
 		incomplete, auth bool
 	}{
 		{"unknown listed row beside a queued row", `{"success":true,"data":[{"id":1,"hash":"` + testHash + `","download_state":"other"}]}`, 200,
-			`{"success":true,"data":[{"id":7,"hash":"` + strings.Repeat("b", 40) + `","download_state":"queued"}]}`, true, true, false},
+			`{"success":true,"data":[{"id":7,"hash":"` + strings.Repeat("b", 40) + `","download_state":"queued"}]}`, true, false, false},
 		// The main listing itself ends incomplete (no page it can confirm).
 		{"incomplete listing beside a queued row", `{"success":true,"data":null}`, 200,
 			`{"success":true,"data":[{"id":7,"hash":"` + strings.Repeat("b", 40) + `","download_state":"queued"}]}`, true, true, false},

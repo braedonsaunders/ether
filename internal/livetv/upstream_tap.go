@@ -15,6 +15,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -272,10 +273,11 @@ func (r *tapRegistry) sourcePaceLocked(source string) *sourcePace {
 }
 
 // reserveOpen books the source's next stream start and returns how long the
-// caller waits for it. A spent hourly allowance refuses the stream.
-func (r *tapRegistry) reserveOpen(source string, gap time.Duration, perHour int, now time.Time) (time.Duration, error) {
+// caller waits for it, and the booked time for giveBack. A spent hourly
+// allowance refuses the stream.
+func (r *tapRegistry) reserveOpen(source string, gap time.Duration, perHour int, now time.Time) (time.Duration, time.Time, error) {
 	if source == "" {
-		return 0, nil
+		return 0, now, nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -288,7 +290,7 @@ func (r *tapRegistry) reserveOpen(source string, gap time.Duration, perHour int,
 	}
 	p.opens = kept
 	if perHour > 0 && len(p.opens) >= perHour {
-		return 0, ErrProviderPaced
+		return 0, time.Time{}, ErrProviderPaced
 	}
 	start := now
 	if p.next.After(start) {
@@ -296,14 +298,53 @@ func (r *tapRegistry) reserveOpen(source string, gap time.Duration, perHour int,
 	}
 	p.next = start.Add(gap)
 	p.opens = append(p.opens, start)
-	return start.Sub(now), nil
+	return start.Sub(now), start, nil
+}
+
+// giveBack returns a booked start whose caller left before its time came. The
+// next start keeps the gap to the latest one left, used or still waited for.
+// Those already waiting keep their time.
+func (r *tapRegistry) giveBack(source string, gap time.Duration, booked, now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p := r.pace[source]
+	if p == nil || !booked.After(now) {
+		return
+	}
+	i := slices.IndexFunc(p.opens, booked.Equal)
+	if i < 0 {
+		return
+	}
+	p.opens = slices.Delete(p.opens, i, i+1)
+	p.next = time.Time{}
+	for _, at := range p.opens {
+		p.next = maxTime(p.next, at.Add(gap))
+	}
+}
+
+// queued is how long an opening of source would wait now. It books nothing.
+func (r *tapRegistry) queued(source string, now time.Time) time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if p := r.pace[source]; p != nil {
+		return max(p.next.Sub(now), 0)
+	}
+	return 0
 }
 
 // tapReader is one reader's position, for health and for resuming a
 // restarted decoder where its grant's previous reader stopped.
 type tapReader struct {
 	g          *inputGrant
+	paired     *pairedReader // a decoder's input; see pairedInput
 	start, off int64
+	began      time.Time
+	keyed      bool // it began at a full picture, at this clock
+	clock      int64
+	// The first full picture with its description that the reader has been given;
+	// looked is how far the search for it has come. See notePictureLocked.
+	pictureAt            time.Time
+	pictureClock, looked int64
 	// A paced reader (a real-time consumer's grant) shares its grant's
 	// schedule; see tapPace.
 	pace *tapPace
@@ -834,6 +875,14 @@ func (t *upstreamTap) joinLocked(g *inputGrant, join string) int64 {
 	if join == "keyframe" && t.ts != nil && len(t.marks) > 0 {
 		return t.keyBeforeLocked(t.written, 2*time.Second)
 	}
+	if g != nil && join == "" {
+		if at := g.joinAt.Swap(nil); at != nil && at.tap == t && at.entry >= t.ringStartLocked() {
+			if p := t.paces[g]; p != nil {
+				p.anchored = false // the copy has used up what may be read ahead
+			}
+			return at.entry
+		}
+	}
 	live := join == "live"
 	if t.ts == nil || len(t.marks) == 0 {
 		if live && t.written > 0 {
@@ -853,7 +902,7 @@ func (t *upstreamTap) joinLocked(g *inputGrant, join string) int64 {
 		return t.resumeLocked(r)
 	}
 	if t.youngLocked() {
-		return 0
+		return t.openingLocked()
 	}
 	if g != nil {
 		if r, ok := t.resume[g]; ok {
@@ -864,6 +913,30 @@ func (t *upstreamTap) joinLocked(g *inputGrant, join string) int64 {
 		}
 	}
 	return t.keyBeforeLocked(t.written, 2*time.Second)
+}
+
+// openingLocked is where the readers of a new connection start: its first
+// keyframe. ffmpeg looks at half a second of a live stream. Without the
+// parameter sets of a keyframe in it, it finds no picture size and ends.
+func (t *upstreamTap) openingLocked() int64 {
+	for _, m := range t.marks {
+		if m.key {
+			return m.entry
+		}
+	}
+	return 0
+}
+
+// opened reports that a tune which has waited this long need not wait longer
+// for the connection's first keyframe: it is there, the provider stopped
+// sending, or the media has none (a playlist, a file, a radio channel, no
+// program) or keeps it in a way isKey cannot see.
+func (t *upstreamTap) opened(waited time.Duration) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.ts == nil || t.finite || t.closed || t.stalled || t.failed || t.reconnects > 0 || t.written > int64(len(t.ring)) ||
+		t.ts.pmtSig != "" && !t.ts.findsKeys() || t.ts.pmtSig == "" && waited > time.Second ||
+		slices.ContainsFunc(t.marks, func(m tsMark) bool { return m.key })
 }
 
 func (t *upstreamTap) youngLocked() bool {
@@ -887,7 +960,8 @@ func (t *upstreamTap) headClockLocked() int64 {
 // died) it is the keyframe before where it stopped.
 func (t *upstreamTap) resumeLocked(r tapResume) int64 {
 	if r.start >= t.ringStartLocked() && time.Duration(t.clockAtLocked(r.last)-t.clockAtLocked(r.start))*time.Second/tsClockHz <= tapYoung {
-		return r.start
+		// The sniff may have started before the connection's first keyframe.
+		return max(r.start, t.openingLocked())
 	}
 	return t.keyBeforeLocked(r.last, 0)
 }
@@ -910,6 +984,38 @@ func (t *upstreamTap) formatEntryLocked() (int64, bool) {
 		}
 	}
 	return off, ok
+}
+
+// anewLocked is where a reader comes to a picture whose time began anew.
+func (t *upstreamTap) anewLocked(start, off int64) (int64, bool) {
+	i := sort.Search(len(t.marks), func(i int) bool { return t.marks[i].off >= off })
+	for ; i < len(t.marks); i++ {
+		if m := t.marks[i]; m.anew && m.entry > start {
+			return m.off, true
+		}
+	}
+	return 0, false
+}
+
+// anewWait is how much a decoder's input waits for behind such a place without a
+// keyframe. Some channels never send one.
+const anewWait = 12 * time.Second
+
+// anewEntryLocked is where the next decoder begins after one was stopped at that place:
+// the entry of the first keyframe from there on, or of the place itself when none came
+// for anewWait, or the live edge once the place is no longer buffered. False while a
+// keyframe may still come.
+func (t *upstreamTap) anewEntryLocked(at int64) (int64, bool) {
+	i := sort.Search(len(t.marks), func(i int) bool { return t.marks[i].off >= at })
+	if i == len(t.marks) || !t.marks[i].anew || t.marks[i].off != at || t.marks[i].entry < t.ringStartLocked() {
+		return t.keyBeforeLocked(t.written, 0), true
+	}
+	for _, m := range t.marks[i:] {
+		if m.key {
+			return m.entry, true
+		}
+	}
+	return t.marks[i].entry, !t.ts.findsKeys() || time.Duration(t.headClockLocked()-t.marks[i].clock)*time.Second/tsClockHz >= anewWait
 }
 
 // keyBeforeLocked is the entry of the last keyframe at or before off whose
@@ -1026,14 +1132,34 @@ func (t *upstreamTap) readAs(ctx context.Context, rd *tapReader, off int64, p []
 	} else if t.ts != nil && g != nil && g.steady && t.depthLocked(off) > max(60*time.Second, g.joinDepth()+10*time.Second) {
 		// Safety valve: if accumulated hold delay ever exceeds 60 s, make one
 		// single clean cut at a keyframe rather than dropping frames per tick.
-		off = t.keyAtDepthLocked(max(g.joinDepth(), 2*time.Second))
-		if rd.pace != nil {
-			rd.pace.anchored = false
+		// Never backwards: with no keyframe for that long it would serve the
+		// same media again and again.
+		if key := t.keyAtDepthLocked(max(g.joinDepth(), 2*time.Second)); key > off {
+			off = key
+			if rd.pace != nil {
+				rd.pace.anchored = false
+			}
 		}
 	}
 	end := t.written
+	if rd != nil && rd.paired != nil && t.ts != nil {
+		if at, ok := t.anewLocked(rd.start, off); ok && off < at {
+			end = at
+		} else if ok {
+			// Sound ran on without the picture, whose time then began anew. ffmpeg
+			// closes that step in the picture alone. Another decoder takes both
+			// from the first full picture on. ffmpeg would come back at an end, so
+			// this reader gets nothing more, and is closed with its decoder.
+			for ; ctx.Err() == nil && !t.closed; t.cond.Wait() {
+				if _, ok := t.anewEntryLocked(at); ok {
+					rd.paired.stopped.Store(at)
+				}
+			}
+			return 0, off, io.EOF
+		}
+	}
 	if rd != nil && rd.pace != nil && t.ts != nil && len(t.marks) > 0 {
-		end = t.paceLocked(rd.pace, off)
+		end = min(end, t.paceLocked(rd, off))
 		if end <= off {
 			return 0, off, nil
 		}
@@ -1043,6 +1169,11 @@ func (t *upstreamTap) readAs(ctx context.Context, rd *tapReader, off int64, p []
 	copy(p, t.ring[at:at+n])
 	if rd != nil {
 		rd.off = off + int64(n)
+		if rd.paired != nil && t.ts != nil {
+			rd.paired.pictures.Add(t.picturesLocked(off, rd.off))
+			rd.paired.fullOnes.Add(t.fullPicturesLocked(off, rd.off))
+		}
+		t.notePictureLocked(rd)
 		if t.finite {
 			t.cond.Broadcast()
 		}
@@ -1051,18 +1182,80 @@ func (t *upstreamTap) readAs(ctx context.Context, rd *tapReader, off int64, p []
 }
 
 // paceLocked is the end of what a paced reader at off may have now: media
-// up to its start plus elapsed play time plus tapPaceLead.
-func (t *upstreamTap) paceLocked(p *tapPace, off int64) int64 {
-	now := time.Now()
+// up to its start plus elapsed play time plus its grant's paceLead.
+func (t *upstreamTap) paceLocked(rd *tapReader, off int64) int64 {
+	p, now := rd.pace, time.Now()
 	if !p.anchored {
 		p.anchored, p.clock, p.wall = true, t.clockAtLocked(off), now
 	}
-	limit := p.dueClock(now) + int64(tapPaceLead/time.Millisecond)*tsClockHz/1000
+	limit := t.leadEndLocked(p.dueClock(now), rd.g.paceLead())
 	i := sort.Search(len(t.marks), func(i int) bool { return t.marks[i].clock > limit })
 	if i == len(t.marks) {
 		return t.written
 	}
 	return t.marks[i].off
+}
+
+// paceLead is how far ahead of real time the grant's reader may run. A copy hands
+// its app nothing but whole pieces, so it runs ahead by those (handOver).
+func (g *inputGrant) paceLead() time.Duration {
+	return max(tapPaceLead, time.Duration(g.handOver.Load()))
+}
+
+// leadPictures bounds a lead beyond tapPaceLead: the list the pieces are taken from
+// names only the newest ten, and a piece that it no longer names is lost.
+const leadPictures = 8
+
+// leadEndLocked is the clock up to which a reader due at the given one may have media:
+// lead beyond it, but beyond tapPaceLead no more than leadPictures full pictures.
+func (t *upstreamTap) leadEndLocked(due int64, lead time.Duration) int64 {
+	end := due + int64(lead/time.Millisecond)*tsClockHz/1000
+	sure := due + int64(tapPaceLead/time.Millisecond)*tsClockHz/1000
+	if end <= sure {
+		return end
+	}
+	n := 0
+	for i := sort.Search(len(t.marks), func(i int) bool { return t.marks[i].clock > due }); i < len(t.marks) && t.marks[i].clock <= end; i++ {
+		if t.marks[i].key {
+			if n++; n == leadPictures {
+				return max(sure, t.marks[i].clock)
+			}
+		}
+	}
+	return end
+}
+
+// wholePieces is how many pieces of at least cut, from one full picture to a later
+// one, already lie within what g's reader may have at its start.
+func (t *upstreamTap) wholePieces(g *inputGrant, cut time.Duration) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ts == nil {
+		return 0
+	}
+	from := int64(-1)
+	for rd := range t.active {
+		if rd.g == g && (from < 0 || rd.start < from) {
+			from = rd.start
+		}
+	}
+	n, begun, last, end := 0, false, int64(0), int64(0)
+	for _, m := range t.marks {
+		if from < 0 || !m.key || m.entry < from {
+			continue
+		}
+		if !begun {
+			begun, last, end = true, m.clock, t.leadEndLocked(t.clockAtLocked(m.entry), g.paceLead())
+			continue
+		}
+		if m.clock > end {
+			break
+		}
+		if time.Duration(m.clock-last)*time.Second/tsClockHz >= cut {
+			n, last = n+1, m.clock
+		}
+	}
+	return n
 }
 
 // refillSteadyInput re-anchors ss's paced release at its reader, so the
@@ -1178,7 +1371,13 @@ func (t *upstreamTap) detach() {
 // addReader registers a positioned reader for g; dropReader records where
 // it stopped so a restarted decoder on the same grant resumes there.
 func (t *upstreamTap) addReaderLocked(g *inputGrant, off int64) *tapReader {
-	rd := &tapReader{g: g, start: off, off: off}
+	rd := &tapReader{g: g, start: off, off: off, began: time.Now()}
+	for _, m := range t.marks {
+		if m.key && m.entry == off {
+			rd.keyed, rd.clock = true, m.clock
+			break
+		}
+	}
 	if g != nil && g.reserve > 0 {
 		if t.paces == nil {
 			t.paces = map[*inputGrant]*tapPace{}
@@ -1482,7 +1681,24 @@ func (s *Service) serveTapped(w http.ResponseWriter, r *http.Request, g *inputGr
 	t.mu.Lock()
 	query := r.URL.Query()
 	join := query.Get(relayJoinQuery)
-	off := t.joinLocked(g, join)
+	if join == "" && g.reserve > 0 {
+		// A provider that sends some seconds at once has its first full picture
+		// further back in them. A reader that began before that one was read in
+		// would run into its pace ahead of it, and see no picture at all.
+		t.mu.Unlock()
+		t.awaitOpened(r.Context(), openingKeyNear)
+		t.mu.Lock()
+	}
+	back, _ := strconv.ParseInt(query.Get("at"), 10, 64)
+	if join == "back" && back == 0 {
+		join = "live"
+	}
+	off := int64(0)
+	if join == "back" && t.ts != nil {
+		off, _ = t.anewEntryLocked(back)
+	} else {
+		off = t.joinLocked(g, join)
+	}
 	if join == "decoder-splice" && t.ts != nil && t.ts.maxPTS >= 0 {
 		if ns, err := strconv.ParseInt(query.Get("pts_ns"), 10, 64); err == nil && ns >= 0 {
 			wrap := time.Duration(tsWrap) * time.Second / tsClockHz
@@ -1500,6 +1716,11 @@ func (s *Service) serveTapped(w http.ResponseWriter, r *http.Request, g *inputGr
 		return true
 	}
 	rd := t.addReaderLocked(g, off)
+	rd.paired = g.pairedReader(query.Get(relayPairQuery))
+	if rd.paired != nil {
+		rd.paired.open.Add(1)
+		defer rd.paired.open.Add(-1)
+	}
 	t.mu.Unlock()
 	defer t.dropReader(rd)
 	ctx, cancel := context.WithCancel(r.Context())
@@ -1716,6 +1937,14 @@ func (s *Service) openTap(t *upstreamTap, g *inputGrant, raw string, hdr http.He
 	// its initial DATA frame) decide whether this is a transport stream the
 	// reserve can index and splice; anything else is relayed as before.
 	ts := !g.finite && tsPrefixWithType(body, ctype)
+	if b, _ := body.Peek(min(body.Buffered(), 512)); !ts && !g.finite {
+		if t.openErr = textAnswer(b, raw); t.openErr != nil {
+			idle.Stop()
+			closer.Close()
+			t.close(nil)
+			return
+		}
+	}
 	if !g.finite {
 		closer = t.trackMediaClose(closer)
 		openingBody = closer
@@ -1919,27 +2148,32 @@ func (t *upstreamTap) fillTS(body io.Reader) error {
 					return true
 				}
 				now := time.Now()
-				prev := t.lastData
-				t.lastData = now
-				t.dataAt.Store(now.UnixNano())
 				t.epochReads++
 				t.epochBytes += int64(n)
-				var gap time.Duration
-				if t.epochReads > 1 && !prev.IsZero() && now.After(prev) {
-					gap = now.Sub(prev)
-				}
-				recovered = t.stalled && t.body != nil
-				if recovered {
-					t.stalled = false
-					t.failed = false
-				}
-				clockBefore := t.ts.clock
+				clockBefore, programmeBefore := t.ts.clock, t.ts.programme
 				var marks []tsMark
+				t.ts.arrive(now)
 				out, marks = t.ts.feed(buf[:n], out[:0], t.written)
 				if len(out) > 0 {
 					t.writeLocked(out)
 					t.indexLocked(marks)
 					t.cond.Broadcast()
+				}
+				// Only programme counts as delivery. A provider that sends stuffing,
+				// or bytes no packet can be found in, has stalled like a silent one.
+				sent := t.ts.programme != programmeBefore
+				var gap time.Duration
+				if sent {
+					if prev := t.lastData; t.epochReads > 1 && !prev.IsZero() && now.After(prev) {
+						gap = now.Sub(prev)
+					}
+					t.lastData = now
+					t.dataAt.Store(now.UnixNano())
+					recovered = t.stalled && t.body != nil
+					if recovered {
+						t.stalled = false
+						t.failed = false
+					}
 				}
 				adaptLog, learnedGap, stallAfter = t.observeRhythmLocked(now, gap, clockBefore, marks)
 				if c := t.ts.cadence(); t.ts.format != t.published || c != t.publishedCadence {
@@ -1952,7 +2186,7 @@ func (t *upstreamTap) fillTS(body io.Reader) error {
 					t.burstProbeUsed = false
 					t.failures, t.refusals, t.failed = 0, 0, false
 				}
-				if t.raceCancel != nil {
+				if sent && t.raceCancel != nil {
 					abortRace, doneRace = t.raceCancel, t.raceDone
 					t.raceCancel, t.raceDone, t.raceActive = nil, nil, false
 				}
@@ -2127,7 +2361,7 @@ func (t *upstreamTap) stallDecisionLocked(now time.Time) tapStallDecision {
 			}
 			if p := rd.pace; p != nil && p.anchored && i > 0 {
 				held := t.marks[i-1].clock - p.dueClock(now)
-				ahead = min(time.Duration(max(held, 0))*time.Second/tsClockHz, tapPaceLead)
+				ahead = min(time.Duration(max(held, 0))*time.Second/tsClockHz, rd.g.paceLead())
 			}
 		}
 		if first {
@@ -2219,15 +2453,44 @@ func (t *upstreamTap) resizeLocked(n int) {
 	t.ring = next
 }
 
+// picturesLocked counts the packets from one offset to another that start a
+// picture. The ring holds whole packets from offset 0 on.
+func (t *upstreamTap) picturesLocked(from, to int64) (n int64) {
+	var pkt [tsPacket]byte
+	for at := (from + tsPacket - 1) / tsPacket * tsPacket; at < to; at += tsPacket {
+		i := int(at % int64(len(t.ring)))
+		if t.ring[(i+1)%len(t.ring)]&0x40 == 0 {
+			continue
+		}
+		c := copy(pkt[:], t.ring[i:])
+		copy(pkt[c:], t.ring)
+		if pl := payloadAt(pkt[:]); startsMedia(pkt[:], pl) && pkt[pl+3]&0xf0 == 0xe0 {
+			n++
+		}
+	}
+	return n
+}
+
+// fullPicturesLocked counts the full pictures among them.
+func (t *upstreamTap) fullPicturesLocked(from, to int64) (n int64) {
+	i := sort.Search(len(t.marks), func(i int) bool { return t.marks[i].off >= from })
+	for ; i < len(t.marks) && t.marks[i].off < to; i++ {
+		if t.marks[i].key {
+			n++
+		}
+	}
+	return n
+}
+
 // readerDepthLocked is a reader's whole reserve: media in the tap ahead of
 // it, plus, for a paced reader, what it has been handed beyond play time
-// (up to tapPaceLead), which its consumer holds and plays through a stall.
+// (up to its paceLead), which its consumer holds and plays through a stall.
 func (t *upstreamTap) readerDepthLocked(rd *tapReader) time.Duration {
 	d := t.depthLocked(rd.off)
 	if p := rd.pace; p != nil && p.anchored && t.ts != nil && len(t.marks) > 0 {
 		due := p.dueClock(time.Now())
 		if held := t.clockAtLocked(rd.off) - due; held > 0 {
-			d += min(time.Duration(held)*time.Second/tsClockHz, tapPaceLead)
+			d += min(time.Duration(held)*time.Second/tsClockHz, rd.g.paceLead())
 		}
 	}
 	return d
@@ -2455,7 +2718,7 @@ func (s *Service) runTapRace(candCtx context.Context, candCancel context.CancelF
 
 	if g.source != "" {
 		e, _ := s.sourceEntry(candCtx, g.source)
-		wait, err := t.reg.reserveOpen(g.source, e.gap, e.perHour, time.Now())
+		wait, booked, err := t.reg.reserveOpen(g.source, e.gap, e.perHour, time.Now())
 		if err != nil {
 			finishLose(err)
 			return
@@ -2464,6 +2727,7 @@ func (s *Service) runTapRace(candCtx context.Context, candCancel context.CancelF
 			select {
 			case <-time.After(wait):
 			case <-candCtx.Done():
+				t.reg.giveBack(g.source, e.gap, booked, time.Now())
 				finishLose(nil)
 				return
 			}
@@ -2613,6 +2877,9 @@ func (s *Service) reconnectTap(t *upstreamTap, raw string, cause error, decision
 			}
 			return body, nil
 		}
+		if waitForOpening(ctx, err) {
+			continue
+		}
 		if ctx.Err() != nil {
 			return nil, io.EOF
 		}
@@ -2644,7 +2911,7 @@ func (t *upstreamTap) reconnectCount() int {
 func (s *Service) reopenTap(ctx context.Context, t *upstreamTap, g *inputGrant, raw string) (io.Reader, error) {
 	if g.source != "" {
 		e, _ := s.sourceEntry(ctx, g.source)
-		wait, err := t.reg.reserveOpen(g.source, e.gap, e.perHour, time.Now())
+		wait, booked, err := t.reg.reserveOpen(g.source, e.gap, e.perHour, time.Now())
 		if err != nil {
 			return nil, err
 		}
@@ -2652,6 +2919,7 @@ func (s *Service) reopenTap(ctx context.Context, t *upstreamTap, g *inputGrant, 
 			select {
 			case <-time.After(wait):
 			case <-ctx.Done():
+				t.reg.giveBack(g.source, e.gap, booked, time.Now())
 				return nil, ctx.Err()
 			}
 		}
@@ -2761,6 +3029,7 @@ func (t *upstreamTap) healthForLocked(g *inputGrant, now time.Time, decision tap
 	liveSocket := !t.closed && t.body != nil
 	h := UpstreamHealth{
 		Stalled:    t.stalled,
+		Stalls:     t.stallCount,
 		Failed:     t.failed,
 		Reconnects: t.reconnects,
 		Bitrate:    t.bitrate,

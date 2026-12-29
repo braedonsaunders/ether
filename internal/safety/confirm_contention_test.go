@@ -66,7 +66,7 @@ func TestConfirmAdmissionRestrictedViewerSurvivesEpochContention(t *testing.T) {
 	}()
 
 	// Wait until the concurrent writer is actively bumping viewer_policy_epoch.
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for bumps.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}

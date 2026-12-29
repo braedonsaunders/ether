@@ -201,20 +201,3 @@ func later(a, b time.Time) time.Time {
 	}
 	return a
 }
-
-// keepADActiveFull reports, for a Keep add on AllDebrid, that the account
-// already has keepADActiveShare magnets downloading: Keep adds nothing
-// that could take one of the rest. ms is the listing the upload reads
-// anyway.
-func keepADActiveFull(ctx context.Context, ms []adListed) bool {
-	if !keepSent(ctx) {
-		return false
-	}
-	active := 0
-	for _, m := range ms {
-		if m.StatusCode != nil && *m.StatusCode < adStatusReady {
-			active++
-		}
-	}
-	return active >= keepADActiveShare
-}

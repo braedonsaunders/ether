@@ -269,7 +269,7 @@ func (f Frontend) Mount(ctx context.Context, host frontend.Host) (frontend.Insta
 		}
 	}
 	if f.QueuePlaybackReplays && i.db != nil {
-		i.initPlaybackReplayWrites()
+		i.initLocalReplays()
 	}
 	i.routes()
 	return i, nil
@@ -314,37 +314,38 @@ type instance struct {
 	trickplayPollInterval    time.Duration
 	trickplayPublishInterval time.Duration
 
-	host                 frontend.Host
-	attachedSubtitles    AttachedSubtitleReader
-	ctx                  context.Context
-	cancel               context.CancelFunc
-	mux                  *http.ServeMux
-	registered           []frontend.Route
-	assets               string
-	mu                   sync.Mutex
-	previewRates         map[int64]previewRate
-	previewRequests      map[previewRequestKey]previewRequest
-	themes               map[string]themeGrant
-	sessions             map[string]*playSession
-	stallsMu             sync.Mutex // taken with a session's own lock held
-	stalls               map[stallKey][3]time.Time
-	replayMu             sync.Mutex
-	replaySwept          atomic.Int64
-	replays              map[string]*replay
-	publicReplays        map[string]*replay
-	playbackReplayWrites *writequeue.Queue[string, playbackReplayWrite]
-	plexSelMu            sync.Mutex
-	plexSels             map[string]*plexSelection
-	aiMu                 sync.Mutex
-	aiJobs               map[string]*aiSearchJob
-	aiActive             int
-	warmMu               sync.Mutex
-	warmClients          map[string]negotiatedClient
-	warmPending          map[string]bool
-	readMu               sync.Mutex
-	readTickets          map[string]*readTicket
-	downloads            downloadTickets
-	prepared             frontend.PreparedDownloads
+	host              frontend.Host
+	attachedSubtitles AttachedSubtitleReader
+	ctx               context.Context
+	cancel            context.CancelFunc
+	mux               *http.ServeMux
+	registered        []frontend.Route
+	assets            string
+	mu                sync.Mutex
+	previewRates      map[int64]previewRate
+	previewRequests   map[previewRequestKey]previewRequest
+	themes            map[string]themeGrant
+	sessions          map[string]*playSession
+	stallsMu          sync.Mutex // taken with a session's own lock held
+	stalls            map[stallKey][3]time.Time
+	replayMu          sync.Mutex
+	replaySwept       atomic.Int64
+	replays           map[string]*replay
+	publicReplays     map[string]*replay
+	localReplays      *writequeue.Queue[string, localReplayWrite]
+	plexSelMu         sync.Mutex
+	plexSels          map[string]*plexSelection
+	aiMu              sync.Mutex
+	aiJobs            map[string]*aiSearchJob
+	aiActive          int
+	warmMu            sync.Mutex
+	warmClients       map[string]negotiatedClient
+	warmPages         map[string]*warmPage // warmMu; by viewer and device
+	warmPending       map[string]bool
+	readMu            sync.Mutex
+	readTickets       map[string]*readTicket
+	downloads         downloadTickets
+	prepared          frontend.PreparedDownloads
 }
 
 func (i *instance) cursorNonce(domain string, plain []byte) ([]byte, error) {
@@ -462,10 +463,10 @@ func (i *instance) Close(ctx context.Context) error {
 	if i.prepared != nil {
 		i.prepared.Close()
 	}
-	if i.playbackReplayWrites != nil {
+	if i.localReplays != nil {
 		drain, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		return i.playbackReplayWrites.Close(drain)
+		return i.localReplays.Close(drain)
 	}
 	return nil
 }
@@ -618,7 +619,9 @@ func failWithPolicy(w http.ResponseWriter, policy any, viewer *frontend.Viewer, 
 		w.Header().Set("Retry-After", "2")
 		send(w, 409, object{"error": object{"class": "conflict", "code": "authorization_pending", "message": "authorization pending", "retry": object{"allowed": true, "afterSeconds": 2, "maxAttempts": 3}}})
 	case errors.Is(err, frontend.ErrIdentityUnavailable):
-		problem(w, 403, "policy", "identity_unavailable")
+		// Nobody said no: the database could not say whose sign-in it is.
+		w.Header().Set("Retry-After", "2")
+		send(w, http.StatusServiceUnavailable, object{"error": object{"class": "transient", "code": "identity_unavailable", "message": "identity unavailable", "retry": object{"allowed": true, "afterSeconds": 2, "maxAttempts": 3}}})
 	case errors.Is(err, context.Canceled):
 		problem(w, 408, "request", "request_canceled")
 	case errors.Is(err, frontend.ErrJobsBusy):
@@ -814,6 +817,9 @@ func (i *instance) resolveViewer(r *http.Request) (*frontend.Viewer, string, err
 		return nil, "", frontend.ErrUnauthorized
 	}
 	v, _, err := resolver.ResolveDevice(r.Context(), token, requestDevice(r))
+	if errors.Is(err, frontend.ErrIdentityUnavailable) {
+		return nil, "", err
+	}
 	if err != nil || v == nil {
 		return nil, "", frontend.ErrUnauthorized
 	}
@@ -901,6 +907,11 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(frontend.WithQuietIdentity(r.Context()))
 	case "GET /vela/v0/live/guide", "POST /vela/v0/live/guide/window":
 		w, r = timeLiveGuide(w, r)
+	}
+	if r.Pattern == "POST /vela/v0/titles/{id}/watch" {
+		var done context.CancelFunc
+		r, done = frontend.KeepSave(r)
+		defer done()
 	}
 	if r.Pattern == "POST /vela/v0/titles/{id}/watch" || r.Pattern == "POST /vela/v0/playback" {
 		r = r.WithContext(context.WithValue(r.Context(), requestReceivedKey{}, received))
@@ -1165,8 +1176,8 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 	}()
 	if !durable {
 		i.mux.ServeHTTP(out, r)
-	} else if i.playbackReplayWrites != nil && playbackReplayRoute(r.Pattern) {
-		i.serveLocalPlaybackMutation(out, r, replayDevice, key, digest)
+	} else if i.localReplays != nil {
+		i.serveLocalMutation(out, r, replayDevice, key, digest)
 	} else {
 		i.serveDurableMutation(out, r, replayDevice, key, digest, &claimed)
 	}
@@ -1227,8 +1238,9 @@ func (i *instance) serveDurableMutation(out *httptest.ResponseRecorder, r *http.
 }
 
 // authMutationBound caps an auth mutation that runs on after its caller
-// disconnected. Well under replayLease.
-const authMutationBound = 15 * time.Second
+// disconnected. An update can hold the database's only writer for half a minute, and nobody
+// can use Ether without signing in. Under replayLease.
+const authMutationBound = 50 * time.Second
 
 // Allow for guide preparation, encoder admission and playback projection while
 // leaving time to save the response before another node can take the claim.
@@ -1715,6 +1727,9 @@ func (i *instance) serveMedia(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	viewer, err := scopes.GrantScopeCurrent(r.Context(), scope, frontend.Device{ID: deviceID})
+	if frontend.SignInUnanswered(w, err) {
+		return
+	}
 	if err != nil || viewer == nil {
 		http.NotFound(w, r)
 		return

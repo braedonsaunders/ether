@@ -17,6 +17,27 @@ import (
 // The normal preview queue owns one job per release. Fan out only within
 // that job, under the same background playback permit and read budgets.
 func (t *Thumbnails) generateSeekSheet(ctx context.Context, src core.TrickplaySource, toneMapped bool) {
+	// A film's conversion may break it off again and again. It goes on as long as
+	// that leaves time for a picture.
+	for empty := 0; empty < maxEmptyPreviewRuns; {
+		if !t.awaitProcessor(ctx, src) {
+			return
+		}
+		run, stop := t.untilConverting(ctx, src)
+		if t.extractSeekSheet(run, src, toneMapped) > 0 {
+			empty = 0
+		} else {
+			empty++
+		}
+		done := run.Err() == nil || ctx.Err() != nil
+		stop()
+		if done {
+			return
+		}
+	}
+}
+
+func (t *Thumbnails) extractSeekSheet(ctx context.Context, src core.TrickplaySource, toneMapped bool) int {
 	start := src.Request.Start - src.Request.Start%t.interval
 	slots := src.Request.Slots
 	targets := make(chan time.Duration, maxPreviewWindowSlots)
@@ -30,14 +51,14 @@ func (t *Thumbnails) generateSeekSheet(ctx context.Context, src core.TrickplaySo
 	t.mu.Unlock()
 	close(targets)
 	if len(targets) == 0 {
-		return
+		return 0
 	}
 	ctx, cancel := context.WithTimeout(ctx, min(t.frameTimeout, t.seekSheetTimeout))
 	defer cancel()
 	if t.waitForPlayback != nil {
 		ready, release, err := t.waitForPlayback(ctx)
 		if err != nil {
-			return
+			return 0
 		}
 		defer release()
 		ctx = ready
@@ -47,14 +68,14 @@ func (t *Thumbnails) generateSeekSheet(ctx context.Context, src core.TrickplaySo
 	if toneMapped {
 		dir, err := os.MkdirTemp("", "ether-seek-sheet-")
 		if err != nil {
-			return
+			return 0
 		}
 		defer os.RemoveAll(dir)
 		lut = filepath.Join(dir, "tone.cube")
 	}
 	filter, err := previewPictureFilter(t.width, src.Info.Video(), lut)
 	if err != nil {
-		return
+		return 0
 	}
 
 	var workers sync.WaitGroup
@@ -86,6 +107,7 @@ func (t *Thumbnails) generateSeekSheet(ctx context.Context, src core.TrickplaySo
 	}
 	workers.Wait()
 	t.log.Debug("seek sheet extraction finished", "key", src.ReleaseID, "start", start, "slots", slots, "frames", published.Load(), "err", ctx.Err())
+	return int(published.Load())
 }
 
 // Spread the first four seeks across the sheet. A slow source can hit the

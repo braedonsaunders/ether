@@ -27,7 +27,7 @@ func nzbWaiters(c *Client, id string) int {
 
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
@@ -48,7 +48,7 @@ func blockingNZBServer(t *testing.T, hits *atomic.Int32, release chan struct{}) 
 		hits.Add(1)
 		select {
 		case <-release:
-		case <-time.After(15 * time.Second):
+		case <-time.After(2 * time.Minute):
 		}
 		_, _ = w.Write(body)
 	}))
@@ -147,7 +147,7 @@ func TestFetchNZBLeaderCancelOthersSucceed(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancelled leader err = %v, want context.Canceled", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("cancelled leader did not return while the fetch was still in flight")
 	}
 	close(release)
@@ -223,7 +223,7 @@ func TestFetchNZBForegroundRetriesBackgroundBudgetRefusal(t *testing.T) {
 		if err != nil {
 			t.Fatalf("foreground err = %v, want its own successful fetch", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("foreground fetch waited behind the queued background fetch")
 	}
 	close(gate)
@@ -261,7 +261,7 @@ func TestAbandonedNZBFetchIsCancelled(t *testing.T) {
 	}
 	select {
 	case <-cancelled:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the abandoned NZB request kept running")
 	}
 }

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -63,6 +64,19 @@ func (a *App) newRowViews(protocol core.Protocol, rows *experience.RowsService, 
 			offers := a.cfg.Read().Frontends["vela"].CapabilitiesRevision
 			return revision + "." + strconv.FormatUint(offers, 10), nil
 		}
+		d.Saved = &experience.SavedListings{Store: a.personalHomeDisk(), Background: a.background.Start,
+			Rights: func(ctx context.Context, viewer *core.User) (string, error) {
+				rights, _, err := a.savedPageInputs(ctx, viewer)
+				if err != nil {
+					return "", err
+				}
+				_, limits := a.homeSettings(a.cfg.Generation())
+				return rights + "." + strconv.FormatUint(limits, 36), nil
+			},
+			Counts: a.velaRowCounts, Busy: a.somebodyWaits,
+			Read: func(ctx context.Context) context.Context {
+				return core.WithLocalResponse(catalog.WithReadWaitBudget(ctx, 0))
+			}}
 		if now := a.fixtureClock(); now != nil {
 			d.Situation = func(req frontend.RowRequest) core.HomeSituation {
 				return situationAt(req, now())
@@ -80,6 +94,17 @@ func rowSnapshotContext(ctx context.Context, situation core.HomeSituation) conte
 	ctx = frontend.WithPublishedAvailability(ctx)
 	ctx = catalog.WithPageTitleSnapshots(ctx)
 	return availability.WithDiscoveryMemo(livetv.WithChannelMemo(context.WithValue(ctx, experienceSituationKey{}, situation)))
+}
+
+// velaRowCounts counts the changes to what can be on Vela's rows. The titles themselves are
+// counted in the database (experience.ReadVelaHomeRevision). The catalogue's own generation also
+// moves with each picture and summary, such as those a Home asks for itself.
+func (a *App) velaRowCounts() string {
+	f := a.browseFreshness()
+	if a.availability != nil {
+		f.Availability = a.availability.PublishedVisibilityGeneration()
+	}
+	return fmt.Sprint(f.Availability, f.Libraries, f.KindSync, f.HomeLook)
 }
 
 func (a *App) velaHomeRowsRevision(ctx context.Context, viewer *core.User) string {

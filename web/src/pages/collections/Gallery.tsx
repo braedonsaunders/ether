@@ -37,6 +37,7 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { PluginActionMenu } from "../../viewspec/slots/Slots";
 import { BulkBar } from "../../components/BulkBar";
 import { Artwork } from "../../components/Artwork";
+import { KeepListAction } from "../../components/kept-lists/KeepList";
 import { ErrorPanel } from "../../components/feedback";
 import { ChipGroup } from "../../components/fields";
 import { ResponsiveActions } from "../../components/ResponsiveActions";
@@ -842,6 +843,7 @@ export default function CollectionsGallery({
               key={selected.id}
               spec={selected}
               onMembersChanged={selectMode ? undefined : () => void collections.reload()}
+              offerKeep={!selectMode && !(compact && !showDetail) && browseSearch === undefined}
               actions={
                 selectMode ? undefined : (
                   <>
@@ -870,6 +872,7 @@ export default function CollectionsGallery({
                       <LayoutGrid size={14} /> {t("Artwork")}
                     </Button>
                     <AddToPageButton spec={selected} variant="button" />
+                    <KeepListAction />
                     <PluginActionMenu
                       slot="actionMenu.collection"
                       triggerRef={collectionActions}

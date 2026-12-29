@@ -34,6 +34,17 @@ export function checksumMismatchSummary(reason: string): string {
 
 type DecisionClause = { text: string; generic?: boolean; unknown?: boolean; canceled?: boolean };
 
+/** What the settings for where releases may come from left out, or "" for another reason. */
+export function sourcesReason(reason: string): string {
+  switch (reason) {
+    case "No source is set up that the quality profile may use":
+      return t("No source is set up that the quality profile may use");
+    case "The sources that the quality profile may use have no copy":
+      return t("The sources that the quality profile may use have no copy");
+  }
+  return "";
+}
+
 export function differentTitleReason(reason: string): string {
   if (reason === "The search only found copies for other titles.") {
     return t("The search only found copies for other titles.");

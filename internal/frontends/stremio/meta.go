@@ -9,16 +9,15 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/stremiolinks"
 )
 
 func (i *instance) meta(w http.ResponseWriter, r *http.Request) {
-	credential := r.PathValue("credential")
-	viewer, err := i.host.Identity.Resolve(r.Context(), credential)
-	if err != nil || viewer == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	credential, viewer := i.signedIn(w, r)
+	if viewer == nil {
 		return
 	}
-	i.observeClient(r, credential, viewer)
+	var err error
 	typ, raw := r.PathValue("type"), r.PathValue("id")
 	if !strings.HasSuffix(raw, ".json") {
 		http.NotFound(w, r)
@@ -87,6 +86,9 @@ func (i *instance) buildMeta(r *http.Request, credential string, viewer *fronten
 	if trailers, streams := stremioTrailers(detail.Extras); len(trailers) > 0 {
 		meta["trailers"] = trailers
 		meta["trailerStreams"] = streams
+	}
+	if links := stremiolinks.For(typ, title); len(links) > 0 {
+		meta["links"] = links
 	}
 	return meta
 }

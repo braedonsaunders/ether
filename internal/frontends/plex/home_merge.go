@@ -70,6 +70,7 @@ func producerStem(id string) string {
 // lists exactly its titles: it has no further pages to load.
 func interleaveHubs(hubs []model.Hub) model.Hub {
 	h := hubs[0]
+	h.ShelfGeneration, h.MembershipSize = "", nil // they name the first library's titles only
 	total := 0
 	for _, piece := range hubs {
 		total += len(piece.Metadata)

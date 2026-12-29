@@ -216,8 +216,11 @@ type PluginLibraryDecl struct {
 type Options struct {
 	CompileCataloguePolicy func(context.Context, []core.LibraryExclusion, string) (*libraryfilter.Filter, error)
 	CompilePluginPolicy    func(context.Context, core.LibraryID, []core.LibraryExclusion, string) (*libraryfilter.Filter, error)
-	Logger                 *slog.Logger
-	Now                    func() time.Time
+	// CatalogueRulesTx runs in the transaction that changes the rules of the built-in
+	// Movies or TV Shows library, also by deleting or restoring it.
+	CatalogueRulesTx func(context.Context, *sql.Tx) error
+	Logger           *slog.Logger
+	Now              func() time.Time
 }
 
 // Service is the libraries store. List/Get are plain indexed reads of
@@ -226,6 +229,7 @@ type Options struct {
 type Service struct {
 	compileCataloguePolicy func(context.Context, []core.LibraryExclusion, string) (*libraryfilter.Filter, error)
 	compilePluginPolicy    func(context.Context, core.LibraryID, []core.LibraryExclusion, string) (*libraryfilter.Filter, error)
+	catalogueRulesTx       func(context.Context, *sql.Tx) error
 	db                     *sql.DB
 	log                    *slog.Logger
 	now                    func() time.Time
@@ -257,7 +261,7 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 	if value, err := strconv.ParseBool(os.Getenv("ETHER_SHOW_SPECIALS")); err == nil {
 		showSpecials = value
 	}
-	s := &Service{showSpecialsDefault: showSpecials, compileCataloguePolicy: o.CompileCataloguePolicy, compilePluginPolicy: o.CompilePluginPolicy, db: db, log: o.Logger.With("component", "libraries"), now: o.Now}
+	s := &Service{showSpecialsDefault: showSpecials, compileCataloguePolicy: o.CompileCataloguePolicy, compilePluginPolicy: o.CompilePluginPolicy, catalogueRulesTx: o.CatalogueRulesTx, db: db, log: o.Logger.With("component", "libraries"), now: o.Now}
 	// Both one-time steps are decided by one plain read, so a database that
 	// has done them opens no transaction for them on later starts.
 	seeded, converted, err := s.startupDone(ctx)
@@ -383,6 +387,14 @@ func (s *Service) RightsGeneration() uint64 {
 // The hook runs after the local generation has advanced.
 func (s *Service) SetChangeHook(hook func()) {
 	s.onChange.Store(&hook)
+}
+
+// rulesChanged tells CatalogueRulesTx that id's rules change in tx.
+func (s *Service) rulesChanged(ctx context.Context, tx *sql.Tx, id core.LibraryID) error {
+	if s.catalogueRulesTx == nil || id != core.LibraryMovies && id != core.LibraryShows {
+		return nil
+	}
+	return s.catalogueRulesTx(ctx, tx)
 }
 
 func (s *Service) changed() {

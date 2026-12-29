@@ -243,8 +243,10 @@ type ReleaseFeed struct {
 	// site's latest releases); it cannot page back to close a gap.
 	SinglePage bool `json:"singlePage,omitempty"`
 	// DailyFeedLimit bounds the shared quota for query-less pages.
-	DailyFeedLimit int  `json:"-"`
-	AnimeOnly      bool `json:"-"`
+	DailyFeedLimit int `json:"-"`
+	// Source is what the rule on who may serve reads of the indexer.
+	Source    IndexerSource `json:"-"`
+	AnimeOnly bool          `json:"-"`
 }
 type foregroundReserveKey struct{}
 
@@ -305,8 +307,25 @@ func WithIndexerSkip(ctx context.Context, ids map[string]bool) context.Context {
 	return context.WithValue(ctx, indexerSkipKey{}, ids)
 }
 
+type onlyIndexerKey struct{}
+
+// WithOnlyIndexer leaves out every indexer but id, one that is added or
+// switched on meanwhile included. When id is not there, nobody is asked.
+func WithOnlyIndexer(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, onlyIndexerKey{}, id)
+}
+
+// OnlyOneIndexer reports whether ctx's search is WithOnlyIndexer's.
+func OnlyOneIndexer(ctx context.Context) bool {
+	_, ok := ctx.Value(onlyIndexerKey{}).(string)
+	return ok
+}
+
 // IndexerSkipped reports whether ctx's search leaves out the indexer id.
 func IndexerSkipped(ctx context.Context, id string) bool {
+	if only, ok := ctx.Value(onlyIndexerKey{}).(string); ok && id != only {
+		return true
+	}
 	ids, _ := ctx.Value(indexerSkipKey{}).(map[string]bool)
 	return ids[id]
 }

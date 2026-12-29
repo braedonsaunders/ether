@@ -2,7 +2,6 @@ package transcode
 
 import (
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -48,22 +47,6 @@ func (c ladderCapacity) rejection(d core.Decision) string {
 
 func (c ladderCapacity) route(spec runSpec, st *hardwareState, alternate bool) (reason string, usable bool) {
 	v := spec.Info.Video()
-	key, calibrates := vaapiToneKeyForState(st, spec)
-	var result vaapiSpeedResult
-	if calibrates {
-		if measured, ok := st.vaapiSpeed.measured(key); ok {
-			result = measured
-		}
-		if st.feat.vaapiVulkan.unavailable() && result.method.usesVulkan() {
-			result.gpu, result.method = 0, ""
-		}
-		choice := c.manager.chooseLoadedToneRoute(spec, key, result, c.session)
-		spec.vaapiToneDecision = &choice
-		spec.SoftwareDecode = spec.SoftwareDecode || choice.Route == "cpu" && choice.softwareDecode
-		if choice.Route == "unavailable" {
-			return "tone-map route below realtime margin", true
-		}
-	}
 	plan := planVideo(spec, v)
 	encoder, hardwareEncode := spec.videoEncoder()
 	pic := planPicture(spec, v, spec.Decision.VideoCodec)
@@ -77,21 +60,10 @@ func (c ladderCapacity) route(spec runSpec, st *hardwareState, alternate bool) (
 		Args:           append(plan.inputArgs, "-filter_complex", plan.graph, "-c:v", encoder),
 		hardwareDevice: spec.Accel.Device, hardwareLoad: spec.hardwareLoad(),
 	}
-	speed := c.manager.measuredEncodeSpeed(spec, cmd)
-	// The synthetic tone-map sample is Main10 HEVC. Only use its speed
-	// for the route that was actually measured, with the same decode mode
-	// and no extra subtitle or deinterlace work.
-	if speed == 0 && calibrates && NormalizeCodec(v.Codec) == "hevc" && v.BitDepth == 10 &&
-		v.Width <= key.input*16/9 && v.Height <= key.input && pic.w <= key.output*16/9+2 && pic.h <= key.output &&
-		!spec.Decision.BurnSubtitles && !v.Interlaced && !v.VariableFrameRate {
-		switch {
-		case hardwareTone && hardwareDecode && spec.vaapiToneDecision.Route == "gpu":
-			speed = spec.vaapiToneDecision.speed
-		case !hardwareTone && !hardwareDecode == result.softwareDecode && spec.vaapiToneDecision.Route == "cpu" &&
-			result.cpuScale == strings.Contains(plan.graph, "scale_vaapi="):
-			speed = spec.vaapiToneDecision.speed
-		}
+	if hardwareEncode {
+		return "", true // how fast the card was before is not asked
 	}
+	speed := c.manager.measuredEncodeSpeed(spec, cmd)
 	if speed > 0 {
 		if speed < ladderRealtimeMargin {
 			return fmt.Sprintf("%s route measured %.2fx (requires %.1fx)", encoder, speed, ladderRealtimeMargin), true
@@ -102,7 +74,7 @@ func (c ladderCapacity) route(spec runSpec, st *hardwareState, alternate bool) (
 		switch {
 		case !hardwareDecode && pic.tonemap && !hardwareTone:
 			return fmt.Sprintf("%s with software decode and CPU tone mapping needs a speed measurement above 1080p", encoder), true
-		case !hardwareEncode:
+		default:
 			return fmt.Sprintf("%s software encode needs a speed measurement above 1080p", encoder), true
 		}
 	}
@@ -122,7 +94,6 @@ func (c ladderCapacity) capBase(d core.Decision) (core.Decision, string) {
 			continue
 		}
 		spec.Decision = lowerEncodeDecision(spec, targetH, lowerQualityForSpeed)
-		spec.Decision.ToneMapCalibrationMaxHeight = 0
 		if c.rejection(spec.Decision) == "" {
 			break
 		}

@@ -168,7 +168,7 @@ func (c *Catalog) visibleTitle(t *core.Title) bool {
 
 func (c *Catalog) visibleTitleAt(ctx context.Context, t *core.Title) bool {
 	now, cfg := c.now(), c.config()
-	return c.visibleLocalTitle(t) && (core.DetailCollectionPolicy(ctx) && t.Type == core.TypeMovie || c.HasPlaybackPin(t.Key) || c.upcomingMovie(t) ||
+	return c.visibleLocalTitle(t) && (core.Unreleased(ctx) && t.Type == core.TypeMovie || c.HasPlaybackPin(t.Key) || c.upcomingMovie(t) ||
 		(selectedEpisodeReleased(t, now) && (cfg.ReleaseMode != config.ModeDigital || c.homeVisibleAt(ctx, t, now, cfg.HomeReleaseOffsetDays))))
 }
 
@@ -1395,6 +1395,19 @@ func (c *Catalog) Children(ctx context.Context, key core.RatingKey) ([]core.Titl
 
 // Grandchildren: all episodes of a show.
 func (c *Catalog) Grandchildren(ctx context.Context, key core.RatingKey) ([]core.Title, error) {
+	items, err := c.grandchildren(ctx, key)
+	if err != nil || !core.UnlistedEpisodes(ctx, key) || key.Kind() != core.KindShow {
+		return items, err
+	}
+	if _, show, order, err := c.orderForParent(ctx, key); err != nil || show != nil && providerLayout(show, order) {
+		return items, err // another order has its own episodes
+	}
+	unlisted, err := c.queryTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles ep`+c.indexedBy("catalog_titles_show")+
+		` WHERE type='episode' AND key<5000000000000000 AND show_key=? AND NOT `+c.listedSeason("ep")+` ORDER BY season ASC, episode ASC`, key, key)
+	return append(items, unlisted...), err
+}
+
+func (c *Catalog) grandchildren(ctx context.Context, key core.RatingKey) ([]core.Title, error) {
 	if key.Kind() != core.KindShow {
 		if key.Kind() == core.KindSeason || key.Kind() == core.KindMovie || key.Kind() == core.KindEpisode {
 			return []core.Title{}, nil
@@ -1657,12 +1670,11 @@ func showEpisodesPending(ctx context.Context, key core.RatingKey) error {
 	return core.ErrDetailPending
 }
 
-// Read episodes in the canonical season membership, including Specials and
-// headerless episodes from incomplete mirrors. queryTitles applies release gates.
+// Read all canonical episodes of the seasons the series lists, including Specials.
+// queryTitles applies the regular release gates.
 func (c *Catalog) storedShowEpisodes(ctx context.Context, key core.RatingKey) ([]core.Title, error) {
 	items, err := c.queryTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles ep`+c.indexedBy("catalog_titles_show")+
-		` WHERE type='episode' AND key<5000000000000000 AND show_key=? AND `+c.canonicalEpisodeMembership("ep", "?")+
-		` ORDER BY season ASC, episode ASC`, key, key)
+		` WHERE type='episode' AND key<5000000000000000 AND show_key=? AND `+c.listedSeason("ep")+` ORDER BY season ASC, episode ASC`, key, key)
 	if items == nil && err == nil {
 		items = []core.Title{}
 	}

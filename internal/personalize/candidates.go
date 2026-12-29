@@ -39,6 +39,8 @@ type candRow struct {
 	// keepOrder rows have a meaningful order (franchise release order,
 	// recency) that ranking must not change.
 	keepOrder bool
+	// additions: a Recently Added row that the page trims in the end (curateFeed).
+	additions bool
 	// scale multiplies the row's predicted engagement (seed recency for
 	// Because-you-watched rows).
 	scale float64

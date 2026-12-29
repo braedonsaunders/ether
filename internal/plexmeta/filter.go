@@ -14,3 +14,9 @@ func (RatingSQL) HideExceeding(keyColumn string, maxRank int) (string, []any) {
 	verified, cutoff := plexguid.VerifiedMappingSQL("p.rating_key", "p.guid")
 	return `NOT EXISTS (SELECT 1 FROM plexmeta_titles p WHERE p.rating_key=` + keyColumn + ` AND p.rating_level>? AND ` + verified + ` LIMIT 1 OFFSET 0)`, []any{maxRank, cutoff}
 }
+
+// ExceedingKeys selects the keys from first on with a cached overlay that exceeds
+// maxRank, whether or not its guid still matches.
+func (RatingSQL) ExceedingKeys(first string, maxRank int) (string, []any) {
+	return `SELECT rating_key AS key FROM plexmeta_titles WHERE rating_key>=` + first + ` AND rating_level>?`, []any{maxRank}
+}

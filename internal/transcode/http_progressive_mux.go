@@ -420,6 +420,9 @@ func (s *httpSession) runProgressiveMux(p *progressiveMux, req core.HLSRequest) 
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		err = s.runProgressiveMuxAttempt(p, spec)
+		if p.ctx.Err() == nil {
+			inputMissed(req.InputLease)
+		}
 		if errors.Is(err, errSoftwareEncoderBusy) {
 			return err
 		}
@@ -469,10 +472,11 @@ func (s *httpSession) runProgressiveMuxAttempt(p *progressiveMux, spec runSpec) 
 	s.life.fenceProcess(proc, work[2])
 	// A stalled first packet has the same startup budget as the pipe path.
 	var deadline <-chan time.Time
-	if timeout := s.m.opts.stallTimeout; timeout > 0 {
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		deadline = timer.C
+	timeout, clock := s.m.opts.stallTimeout, inputClock{lease: s.req.InputLease, from: time.Now()}
+	if timeout > 0 {
+		ticker := time.NewTicker(min(time.Second, timeout))
+		defer ticker.Stop()
+		deadline = ticker.C
 	}
 	for {
 		select {
@@ -482,12 +486,14 @@ func (s *httpSession) runProgressiveMuxAttempt(p *progressiveMux, spec runSpec) 
 			proc.Stop()
 			return p.ctx.Err()
 		case <-deadline:
+			if clock.since(time.Now()) < timeout {
+				continue
+			}
 			deadline = nil
 			p.mu.Lock()
 			empty := p.written == 0
 			p.mu.Unlock()
 			if empty {
-				coolDownHardwareProcess(proc)
 				cancel()
 				proc.Stop()
 				return errors.New("transcode: HTTP startup stalled")

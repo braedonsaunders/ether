@@ -31,10 +31,10 @@ func (c *Catalog) writeLocalPage(ctx context.Context, items []upsertItem, warmSn
 			return c.tryWriteLocalPage(ctx, chunk, warmSnapshots, &aliasLocks)
 		})
 	}
-	if store.DialectOf(c.db) == store.Postgres && !warmSnapshots && len(items) > 1+seasonWriteRows && items[0].t.Type == core.TypeSeason {
+	if store.DialectOf(c.db) == store.Postgres && !warmSnapshots && len(items) > 1+postgresSeasonRows && items[0].t.Type == core.TypeSeason {
 		season, episodes := items[0], items[1:]
-		for start := 0; start < len(episodes); start += seasonWriteRows {
-			end := min(start+seasonWriteRows, len(episodes))
+		for start := 0; start < len(episodes); start += postgresSeasonRows {
+			end := min(start+postgresSeasonRows, len(episodes))
 			chunk := make([]upsertItem, 0, end-start+1)
 			if end == len(episodes) {
 				chunk = append(chunk, season)

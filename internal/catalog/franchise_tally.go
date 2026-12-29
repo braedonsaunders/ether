@@ -441,9 +441,11 @@ func (c *Catalog) franchiseMemberWhere(ctx context.Context, f core.Filter) (stri
 	if err != nil {
 		return "", nil, err
 	}
-	nowTS := c.now().Unix()
-	extra := []string{"t.browsable=1", "t.released_ts<=?"}
-	args = append(args, nowTS)
+	extra := []string{"t.browsable=1"}
+	if !c.config().ShowUpcomingMovies || f.RuleVisibility != "" {
+		extra = append(extra, "t.released_ts<=?")
+		args = append(args, c.now().Unix())
+	}
 	if f.MaxContentRating != "" && contentrating.EnforceLevelOf(f.MaxContentRating) != contentrating.Unrated {
 		extra = append(extra, "t.enforcement_rating<>'XXX'")
 	}

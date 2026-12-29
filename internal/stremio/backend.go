@@ -116,7 +116,7 @@ func NewService(client *http.Client) *Service {
 // NewServiceWithOptions returns a Service built from o.
 func NewServiceWithOptions(o Options) *Service {
 	if o.Client == nil {
-		o.Client = egress.Client(egress.CapStremio, defaultTimeout)
+		o.Client = (&safefetch.Guard{}).OwnerClient(egress.Client(egress.CapStremio, defaultTimeout))
 	}
 	if o.NZBClient == nil {
 		o.NZBClient = (&safefetch.Guard{}).Client(egress.Client(egress.CapStremio, nzbTimeout))
@@ -170,8 +170,17 @@ func (s *Service) Backend(cfg config.Indexer) (newznab.Backend, error) {
 
 // Test checks that the addon at cfg.URL can be searched.
 func (s *Service) Test(ctx context.Context, cfg config.Indexer) error {
-	_, err := FetchManifest(ctx, s.client, cfg.URL)
+	base, err := BaseURL(cfg.URL)
+	if err != nil {
+		return err
+	}
+	_, err = FetchManifest((&Backend{base: base}).owned(ctx), s.client, cfg.URL)
 	return err
+}
+
+// owned names the add-on's address as the owner's, for the way there (OwnerClient).
+func (b *Backend) owned(ctx context.Context) context.Context {
+	return safefetch.WithTrustedOrigin(ctx, b.base.String())
 }
 
 // Search implements newznab.Backend. Movies are looked up by id and
@@ -212,7 +221,7 @@ func (b *Backend) Search(ctx context.Context, req core.SearchRequest, reserve fu
 	incomplete := false
 	succeeded := 0
 	for _, look := range looks {
-		if len(merged) >= maxResults {
+		if len(merged) >= maxResults || newznab.RequestsSpent(ctx) {
 			break
 		}
 		if err := reserve(ctx, "hit"); err != nil {
@@ -227,7 +236,7 @@ func (b *Backend) Search(ctx context.Context, req core.SearchRequest, reserve fu
 			return nil, err
 		}
 		var answer StreamAnswer
-		err := getJSON(ctx, b.client, b.base, "/stream/"+look.kind+"/"+url.PathEscape(look.id)+".json", maxStreams, &answer)
+		err := getJSON(b.owned(ctx), b.client, b.base, "/stream/"+look.kind+"/"+url.PathEscape(look.id)+".json", maxStreams, &answer)
 		if core.KeepWork(ctx) {
 			outcome := err
 			var he *httpError
@@ -334,7 +343,7 @@ func (b *Backend) currentManifest(ctx context.Context) (*Manifest, error) {
 	if m == nil || b.now().Sub(at) > manifestTTL {
 		var fetched Manifest
 		mctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := getJSON(mctx, b.client, b.base, "/manifest.json", maxManifest, &fetched)
+		err := getJSON(b.owned(mctx), b.client, b.base, "/manifest.json", maxManifest, &fetched)
 		cancel()
 		if err == nil && !fetched.Valid() && len(fetched.Resources) == 0 {
 			// Such as an error object. Some addons leave out their id, so

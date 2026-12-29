@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -185,6 +187,9 @@ func confirmFallback(ctx context.Context, restricted bool) (*core.User, error) {
 	return nil, core.ErrPolicyUnconfirmed
 }
 
+// unreadableTold holds what the log was told about saved rules, so each is there once.
+var unreadableTold sync.Map
+
 func readFreshPlayback(ctx context.Context, db *sql.DB, u *core.User) (*core.User, Policy, int64, error) {
 	var active, owner, streams, restricted int
 	var epoch int64
@@ -202,10 +207,15 @@ func readFreshPlayback(ctx context.Context, db *sql.DB, u *core.User) (*core.Use
 	}
 	var policy Policy
 	if raw != "" {
-		if err := json.Unmarshal([]byte(raw), &policy); err != nil {
-			return nil, Policy{}, 0, err
+		err := json.Unmarshal([]byte(raw), &policy)
+		if err == nil {
+			err = policy.Validate()
 		}
-		if err := policy.Validate(); err != nil {
+		if err != nil {
+			// Unlike a database that is away, this doesn't pass by itself.
+			if _, told := unreadableTold.LoadOrStore(fmt.Sprint(u.ID, ":", err), true); !told {
+				slog.Warn("safety: a viewer's saved rules can't be read; a viewer with limits can't play until they are saved again", "viewer", u.ID, "err", err)
+			}
 			return nil, Policy{}, 0, err
 		}
 	}
@@ -216,9 +226,12 @@ func readFreshPlayback(ctx context.Context, db *sql.DB, u *core.User) (*core.Use
 	out.MaxContentRating = rating
 	var sections []core.LibraryID
 	var plex []int
-	_ = json.Unmarshal([]byte(allowed), &sections)
+	allLibraries := allowed == core.StoredAllLibraries
+	if !allLibraries {
+		_ = json.Unmarshal([]byte(allowed), &sections)
+	}
 	_ = json.Unmarshal([]byte(plexSecs), &plex)
-	if len(sections) == 0 && len(plex) > 0 && !out.IsOwner {
+	if len(sections) == 0 && !allLibraries && len(plex) > 0 && !out.IsOwner {
 		// Plex section id == LibraryID.
 		for _, sec := range plex {
 			sections = append(sections, core.LibraryID(sec))

@@ -35,7 +35,7 @@ func (r *KindResolver) resolveSourcesFlight(ctx context.Context, rec pluginitems
 		return kindResolveResult{}, core.ErrNotAvailable
 	}
 	if r.mgr == nil {
-		return kindResolveResult{}, core.ErrSourceUnavailable
+		return kindResolveResult{}, core.SourceUnavailable("plugins are not running")
 	}
 	if err := ctx.Err(); err != nil {
 		return kindResolveResult{}, err

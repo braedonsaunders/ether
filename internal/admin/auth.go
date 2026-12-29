@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/identity"
 )
 
@@ -64,9 +65,11 @@ func (h *Handler) ownerAccess(r *http.Request, token string) (bool, int64) {
 	return h.deps.IsOwnerToken != nil && h.deps.IsOwnerToken(r.Context(), token), 0
 }
 
-// isLocalOrLAN classifies the real client behind a trusted proxy.
+// isLocalOrLAN classifies the real client behind a trusted proxy. Setup is
+// open to the local network, so a header the visitor wrote must not decide:
+// where the proxy's headers differ, nobody counts as local.
 func isLocalOrLAN(r *http.Request, trusted ...netip.Prefix) bool {
-	ip, _ := identity.ClientNet(r, trusted...)
+	ip, _ := clientnet.LocalClientNet(r, trusted...)
 	return ip.IsValid() && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast())
 }
 
@@ -327,6 +330,7 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"ok":                  true,
 		"version":             h.version,
 		"setupComplete":       cfg.SetupComplete,
+		"keep":                cfg.Keep.Enabled,
 		"ownerConfigured":     h.deps.OwnerConfigured != nil && h.deps.OwnerConfigured(r.Context()),
 		"authenticated":       authed,
 		"authRequired":        authRequired,

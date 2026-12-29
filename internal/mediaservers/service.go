@@ -280,10 +280,7 @@ func (s *Service) Poll(ctx context.Context, refreshPlex func(context.Context)) {
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	for {
-		if refreshPlex != nil {
-			refreshPlex(ctx)
-		}
-		if err := s.Reload(ctx); err != nil && ctx.Err() == nil {
+		if err := s.reload(ctx, refreshPlex); err != nil && ctx.Err() == nil {
 			s.log.Warn("read media server snapshot", "error", err)
 		}
 		select {
@@ -294,15 +291,33 @@ func (s *Service) Poll(ctx context.Context, refreshPlex func(context.Context)) {
 	}
 }
 
-func (s *Service) Reload(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.reloadIndex(ctx); err != nil {
-		return err
+// Reload reads what the servers hold and what is hidden for it.
+func (s *Service) Reload(ctx context.Context) error { return s.reload(ctx, nil) }
+
+// reload takes an index only when it was there before the servers, and Plex, were looked at.
+// So a page that was made with the new index (IndexRevision) has nothing that it hides. What
+// is stored in between waits for the next look.
+func (s *Service) reload(ctx context.Context, refreshPlex func(context.Context)) error {
+	revision, err := s.storedIndexRevision(ctx)
+	if refreshPlex != nil {
+		refreshPlex(ctx)
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT id,protocol,snapshot_rev,unreachable_since FROM media_servers WHERE step_aside=1 AND snapshot_rev>0")
 	if err != nil {
 		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if whole, err := s.reloadHeld(ctx); err != nil || !whole || revision == s.IndexRevision() {
+		return err
+	}
+	return s.readIndex(ctx, revision)
+}
+
+// reloadHeld says no when a newer snapshot was stored while it read.
+func (s *Service) reloadHeld(ctx context.Context) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT id,protocol,snapshot_rev,unreachable_since FROM media_servers WHERE step_aside=1 AND snapshot_rev>0")
+	if err != nil {
+		return false, err
 	}
 	defer rows.Close()
 	next := make(map[int64]snapshot)
@@ -312,7 +327,7 @@ func (s *Service) Reload(ctx context.Context) error {
 		var id int64
 		var v snapshot
 		if err := rows.Scan(&id, &v.protocol, &v.rev, &v.unreachableSince); err != nil {
-			return err
+			return false, err
 		}
 		v.offline = v.unreachableSince > 0 && v.unreachableSince <= cutoff
 		if old, ok := s.snapshots[id]; ok && old.rev == v.rev {
@@ -322,7 +337,7 @@ func (s *Service) Reload(ctx context.Context) error {
 		next[id] = v
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return false, err
 	}
 	changed = changed || len(next) != len(s.snapshots)
 	for id, v := range next {
@@ -332,19 +347,19 @@ func (s *Service) Reload(ctx context.Context) error {
 		var raw string
 		if err := s.db.QueryRowContext(ctx, "SELECT snapshot FROM media_servers WHERE id=? AND snapshot_rev=?", id, v.rev).Scan(&raw); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				return nil
+				return false, nil
 			} // The writer will reload, or the next poll will.
-			return err
+			return false, err
 		}
 		if err := json.Unmarshal([]byte(raw), &v.items); err != nil {
-			return err
+			return false, err
 		}
 		next[id] = v
 		changed = true
 	}
 	s.snapshots = next
 	if !changed {
-		return nil
+		return true, nil
 	}
 
 	s.revision++
@@ -387,14 +402,20 @@ func (s *Service) Reload(ctx context.Context) error {
 		views[protocol] = h
 	}
 	s.held.Store(&views)
-	return nil
+	return true, nil
 }
 
-func (s *Service) Run(ctx context.Context) {
+// Run syncs the servers that are due. Until settled closes these are only the ones that were
+// never read, or that somebody asked for.
+func (s *Service) Run(ctx context.Context, settled <-chan struct{}) {
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	for {
-		if err := s.runDue(ctx); err != nil && ctx.Err() == nil {
+		var dueBefore int64 // 0 marks those (Save, Refresh)
+		if settled == nil {
+			dueBefore = time.Now().Unix()
+		}
+		if err := s.runDue(ctx, dueBefore); err != nil && ctx.Err() == nil {
 			s.log.Warn("sync media servers", "error", err)
 		}
 		select {
@@ -402,12 +423,14 @@ func (s *Service) Run(ctx context.Context) {
 			return
 		case <-tick.C:
 		case <-s.wake:
+		case <-settled:
+			settled = nil
 		}
 	}
 }
 
-func (s *Service) runDue(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, "SELECT id FROM media_servers WHERE next_run<=? ORDER BY next_run,id", time.Now().Unix())
+func (s *Service) runDue(ctx context.Context, dueBefore int64) error {
+	rows, err := s.db.QueryContext(ctx, "SELECT id FROM media_servers WHERE next_run<=? ORDER BY next_run,id", dueBefore)
 	if err != nil {
 		return err
 	}

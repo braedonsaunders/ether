@@ -57,6 +57,16 @@ func (s *StepAside) Generation() uint64 {
 	return h.Rev*1099511628211 ^ rev
 }
 
+// Revision moves with each change of what is hidden, and not with a look at a server that
+// found nothing new.
+func (s *StepAside) Revision() uint64 {
+	if s == nil {
+		return 0
+	}
+	_, rev := s.indexedShows()
+	return rev
+}
+
 // HoldsTitle reports membership independently of request and viewer state.
 func (s *StepAside) HoldsTitle(t *core.Title) bool {
 	snap := s.snapshot()

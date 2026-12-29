@@ -639,7 +639,7 @@ func (s *Server) scrobble(w http.ResponseWriter, r *http.Request, watched bool) 
 	// Containers mark every episode.
 	keys := []frontend.RatingKey{key}
 	if key.Kind() == frontend.KindShow || key.Kind() == frontend.KindSeason || (s.isExpKindKey(key) && title != nil && !s.isSpokenAlbum(ctx, title) && (title.Type == frontend.TypeShow || title.Type == frontend.TypeSeason)) {
-		episodes, err := s.expandKey(noExpandCtx, pr, key)
+		episodes, err := s.expandKey(frontend.WithUnlistedEpisodes(noExpandCtx, key), pr, key)
 		if err != nil {
 			if errors.Is(err, frontend.ErrDetailPending) && errors.Is(err, frontend.ErrNotAvailable) {
 				s.writePendingDetail(w, r, err)

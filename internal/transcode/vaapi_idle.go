@@ -29,6 +29,10 @@ type (
 // watching, and until then everything is converted on the processor.
 const quietPatience = time.Minute
 
+// While nothing is known about the graphics, films and channels that start stay
+// on the processor. The first check doesn't make them wait for a quiet minute.
+const firstPatience = 2 * time.Second
+
 // waitQuietUntil limits the wait for a quiet moment in ctx.
 func waitQuietUntil(ctx context.Context, until time.Time) context.Context {
 	return context.WithValue(ctx, quietUntilKey{}, until)

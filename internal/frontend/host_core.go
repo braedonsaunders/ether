@@ -155,6 +155,7 @@ var (
 	ErrPolicyUnconfirmed      = core.ErrPolicyUnconfirmed
 	ErrPrepareSlow            = core.ErrPrepareSlow
 	ErrPlaybackSourceTimeout  = core.ErrPlaybackSourceTimeout
+	ErrPlaybackSourceArriving = core.ErrPlaybackSourceArriving
 	ErrPreparing              = core.ErrPreparing
 	ErrSessionOwnerGone       = core.ErrSessionOwnerGone
 	ErrImageGrantSigning      = errors.New("could not sign artwork")
@@ -388,7 +389,12 @@ func VersionSlotLanguage(selector string) string {
 
 var WithVersionOffer = core.WithVersionOffer
 var RetryVersionCopy = core.RetryVersionCopy
+
+// VersionGivesWay reports a picked version that another one may replace (core.VersionGivesWay).
+func VersionGivesWay(err error) bool { return core.VersionGivesWay(err) }
+
 var WithExactReleaseChoice = core.WithExactReleaseChoice
+var WithSourceCheck = core.WithSourceCheck
 var WithVersionVariantOffer = core.WithVersionVariantOffer
 var ExactVersionRelease = core.ExactVersionRelease
 
@@ -498,6 +504,16 @@ func WithPublicationWaitScope(ctx context.Context, scope func(func() error) erro
 	return core.WithPublicationWaitScope(ctx, scope)
 }
 
+// DuringLateRows runs wait, in which a page only waits for rows that are made behind it
+// (core.DuringLateRows).
+func DuringLateRows(ctx context.Context, wait func()) { core.DuringLateRows(ctx, wait) }
+
+// WithWaitingCount tells how a request leaves a count of those who wait for a page
+// (core.WithWaitingCount).
+func WithWaitingCount(ctx context.Context, leave func() (back func())) context.Context {
+	return core.WithWaitingCount(ctx, leave)
+}
+
 // DuringPublicationWait runs wait through the request's publication wait scope.
 func DuringPublicationWait(ctx context.Context, wait func() error) error {
 	return core.DuringPublicationWait(ctx, wait)
@@ -541,6 +557,10 @@ var HLSMasterRungs = core.HLSMasterRungs
 
 func WithCompleteEpisodeList(ctx context.Context, show RatingKey) context.Context {
 	return core.WithCompleteEpisodeList(ctx, show)
+}
+
+func WithUnlistedEpisodes(ctx context.Context, show RatingKey) context.Context {
+	return core.WithUnlistedEpisodes(ctx, show)
 }
 
 func CompleteEpisodeList(ctx context.Context, show RatingKey) bool {
@@ -594,6 +614,11 @@ func HomeWorkEpochFor(ctx context.Context) uint64 { return core.HomeWorkEpochFor
 // as pending has finished (core.HomeWorkSettled).
 func HomeWorkSettled() { core.HomeWorkSettled() }
 
+// WithCountBehindPage marks a count that its page may leave behind.
+func WithCountBehindPage(ctx context.Context, waiting func() bool) context.Context {
+	return core.WithCountBehindPage(ctx, waiting)
+}
+
 // ReportHomeWorkPending marks the home page being built as incomplete. A
 // cache keeps such a page only while HomeWorkEpoch is the one it was built
 // under, and rebuilds it once pending work finishes.
@@ -601,9 +626,23 @@ func ReportHomeWorkPending(ctx context.Context) {
 	core.ReportHomeWorkPending(ctx)
 }
 
+// ReportHomeWorkLater is ReportHomeWorkPending for work that nobody waits for with the page
+// (core.ReportHomeWorkLater).
+func ReportHomeWorkLater(ctx context.Context) { core.ReportHomeWorkLater(ctx) }
+
 // WithBoundedItemTotals caps the catalogue count of a client item listing.
 func WithBoundedItemTotals(ctx context.Context) context.Context {
 	return core.WithBoundedItemTotals(ctx)
+}
+
+// WithCardCounts marks a list whose series may go out without their numbers of episodes.
+func WithCardCounts(ctx context.Context, patience time.Duration) context.Context {
+	return core.WithCardCounts(ctx, patience)
+}
+
+// UnwatchedCountsUntil tells how long a list waits for its numbers of unwatched episodes.
+func UnwatchedCountsUntil(ctx context.Context) (time.Time, bool) {
+	return core.UnwatchedCountsUntil(ctx)
 }
 
 // WithFirstPageItemTotal keeps the total of a listing's first page stable.

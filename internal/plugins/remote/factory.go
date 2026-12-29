@@ -505,6 +505,24 @@ func (a HostAdapter) CollectionsUpsert(ctx context.Context, pluginID string, col
 	return mapHostErr(h.CollectionsUpsert(ctx, collection))
 }
 
+func (a HostAdapter) LiveTVSources(ctx context.Context, pluginID string) ([]plugins.GrantedLiveTVSource, error) {
+	h, err := a.host(pluginID)
+	if err != nil {
+		return nil, err
+	}
+	out, err := h.LiveTVSources(ctx)
+	return out, mapHostErr(err)
+}
+
+func (a HostAdapter) LiveTVChannels(ctx context.Context, pluginID, sourceID string, opts plugins.LiveTVChannelsOptions) (plugins.LiveTVChannelsPage, error) {
+	h, err := a.host(pluginID)
+	if err != nil {
+		return plugins.LiveTVChannelsPage{}, err
+	}
+	out, err := h.LiveTVChannels(ctx, sourceID, opts)
+	return out, mapHostErr(err)
+}
+
 func (a HostAdapter) KindUpsert(ctx context.Context, pluginID, kindKey string, items []core.KindItem) (int, error) {
 	h, err := a.host(pluginID)
 	if err != nil {

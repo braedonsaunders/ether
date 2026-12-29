@@ -408,6 +408,7 @@ func (a Source) entriesForPageViewer(ctx context.Context, req frontend.ArtworkRe
 	if primaryOnly {
 		haveKind = map[string]bool{}
 	}
+	var selected frontend.DiscoveryArtworkSelection
 	add := func(kind, source string, entry frontendArtworkEntry) {
 		if !frontend.ArtworkKindWanted(ctx, kind) {
 			return
@@ -435,10 +436,12 @@ func (a Source) entriesForPageViewer(ctx context.Context, req frontend.ArtworkRe
 			Kind: kind, Path: ref, Tag: ref, Subject: entry.subject,
 			Width: entry.image.Width, Height: entry.image.Height,
 		}
+		if kind == frontend.ImageBackdrop {
+			entry.image.WideVersion = selected.WideCardVersion
+		}
 		entry.virtualSeason = virtualSeason
 		entries = append(entries, entry)
 	}
-	var selected frontend.DiscoveryArtworkSelection
 	if title != nil && virtualSeason == nil && s.Discovery != nil {
 		allowed := false
 		if frontend.CalendarArtwork(ctx) || pageViewer != nil && s.PrepareTitlePolicy != nil {

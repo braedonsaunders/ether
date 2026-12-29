@@ -110,7 +110,7 @@ func (s *Service) readinessLoop() {
 				}
 				s.mu.Unlock()
 				if len(viewers) == 0 {
-					rows, err := s.o.DB.QueryContext(s.serviceContext(), `SELECT DISTINCT viewer_id FROM livetv_personal WHERE channel_id=? LIMIT 64`, c.ID)
+					rows, err := s.o.DB.QueryContext(s.serviceContext(), `SELECT DISTINCT viewer_id FROM livetv_personal WHERE channel_id=? AND built_at>? LIMIT 64`, c.ID, now.Add(-24*time.Hour).UnixMilli())
 					if err == nil {
 						for rows.Next() {
 							var uid int64

@@ -137,6 +137,8 @@ func libErrStatus(err error) int {
 	switch {
 	case errors.Is(err, core.ErrNotFound):
 		return http.StatusNotFound
+	case errors.Is(err, errKeptList{}):
+		return http.StatusConflict
 	case errors.Is(err, libraries.ErrInvalid):
 		return http.StatusBadRequest
 	case errors.Is(err, libraries.ErrBuiltinLibrary):
@@ -878,6 +880,7 @@ func (c *librariesConsole) handler() http.Handler {
 			libError(w, 400, err.Error())
 			return
 		}
+		c.app.fillKeptOnce(r.Context(), body.Sources)
 		sf := libraryScopeFilter(lib, core.Filter{RuleVisibility: "all"})
 		result, err := c.app.catalog.PreviewVisibilityScoped(r.Context(), body.Rules, body.VisibilityDefault, &sf)
 		if err != nil {
@@ -1066,6 +1069,9 @@ func (c *librariesConsole) handler() http.Handler {
 		if slices.ContainsFunc(lib.Sources, core.IsIPTVCatalogueSource) {
 			c.app.syncIPTVCatalogueSourcesNow(r.Context(), lib.Sources)
 		}
+		if slices.ContainsFunc(lib.Sources, core.IsKeptCatalogueSource) {
+			c.app.wakeKept(r.Context())
+		}
 		if slices.ContainsFunc(lib.Sources, scheduledCatalogueSource) {
 			c.app.wakeCatalogueSync()
 		}
@@ -1182,6 +1188,9 @@ func (c *librariesConsole) handler() http.Handler {
 			}
 			if slices.ContainsFunc(*body.Sources, core.IsIPTVCatalogueSource) {
 				c.app.syncIPTVCatalogueSourcesNow(ctx, *body.Sources)
+			}
+			if slices.ContainsFunc(*body.Sources, core.IsKeptCatalogueSource) {
+				c.app.wakeKept(ctx)
 			}
 			if slices.ContainsFunc(*body.Sources, scheduledCatalogueSource) {
 				c.app.wakeCatalogueSync()

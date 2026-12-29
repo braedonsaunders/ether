@@ -992,7 +992,13 @@ func TestWorkerLossWithNobodyToTakeOverEndsTheStream(t *testing.T) {
 				session.ServeSegment(w, httptest.NewRequest(http.MethodGet, "https://public/seg", nil).WithContext(ctx), n)
 				return w.Code
 			}
-			if code := segment(0); code != http.StatusOK {
+			// On a busy machine the first piece can take longer than the short
+			// wait above. The app is told to ask again then, and so does this.
+			code := segment(0)
+			for code == http.StatusServiceUnavailable && ctx.Err() == nil {
+				code = segment(0)
+			}
+			if code != http.StatusOK {
 				t.Fatalf("before the loss: %d", code)
 			}
 			h.workerServer.Close()

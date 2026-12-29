@@ -3,6 +3,7 @@ package personalize
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"math"
 	"strconv"
 	"strings"
@@ -229,39 +230,70 @@ func placeholders(n int) string {
 // shown to the user since `since` in rows other than Continue Watching and
 // Up Next (those list titles the viewer is already watching).
 func (s *sqlStore) shownDays(ctx context.Context, userID int64, since time.Time) (map[core.RatingKey]int, error) {
-	giveWay, id, done, err := store.LongRead(ctx, s.db)
-	if err != nil {
-		return nil, err
+	type shown struct {
+		key core.RatingKey
+		day int
 	}
-	defer done()
-	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT item_key, COUNT(DISTINCT day) FROM (
-		SELECT user_id,item_key,day,last_at,kind FROM personalize_item_impressions
-		UNION ALL SELECT user_id,item_key,day,observed_at,kind FROM personalize_home_items WHERE window_id >= ?
-		) exposures
-		WHERE `+giveWay+` AND user_id = ? AND last_at >= ? AND kind NOT IN (?, ?)
-		GROUP BY item_key`, homeWindowsSince(since), id, userID, ms(since), KindContinue, KindUpNext)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[core.RatingKey]int{}
-	for rows.Next() {
-		var k int64
-		var n int
-		if err := rows.Scan(&k, &n); err != nil {
-			return nil, err
+	seen := map[shown]struct{}{}
+	from := ms(since)
+	err := s.eachDay(ctx, s.dayBefore(since), `SELECT MIN(day) FROM personalize_item_impressions WHERE user_id=? AND day>?`, []any{userID}, func(db *sql.DB, day int) error {
+		rows, err := db.QueryContext(ctx, `SELECT item_key FROM personalize_item_impressions
+			WHERE user_id=? AND day=? AND last_at>=? AND kind NOT IN (?,?)`, userID, day, from, KindContinue, KindUpNext)
+		if err != nil {
+			return err
 		}
-		out[core.RatingKey(k)] = n
+		defer rows.Close()
+		for rows.Next() {
+			it := shown{day: day}
+			if err := rows.Scan(&it.key); err != nil {
+				return err
+			}
+			seen[it] = struct{}{}
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
-	return out, rows.Err()
+	type row struct {
+		Day  int
+		At   int64
+		Kind string
+		Keys []core.RatingKey
+	}
+	err = eachHome(ctx, s.db, userID, homeWindowsSince(since), func(_, _ int64, rows []row) error {
+		for _, r := range rows {
+			if r.At < from || r.Kind == KindContinue || r.Kind == KindUpNext {
+				continue
+			}
+			for _, key := range r.Keys {
+				if key != 0 {
+					seen[shown{key, r.Day}] = struct{}{}
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := map[core.RatingKey]int{}
+	for it := range seen {
+		out[it.key]++
+	}
+	return out, nil
+}
+
+// dayBefore is a day before every one that something shown at t or later can have, also
+// if the server's time zone was another one then.
+func (s *sqlStore) dayBefore(t time.Time) int {
+	return shiftCalendarDay(dayOf(t, s.loc), -2)
 }
 
 // lastSeen returns each user's latest impression time.
 func (s *sqlStore) lastSeen(ctx context.Context) (map[int64]time.Time, error) {
-	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT user_id, MAX(last_at) FROM (
-		SELECT user_id,last_at FROM personalize_row_impressions
-		UNION ALL SELECT user_id,observed_at FROM personalize_home_impressions
-	) exposure GROUP BY user_id`)
+	db := store.WorkDB(ctx, s.db)
+	rows, err := db.QueryContext(ctx, `SELECT user_id, MAX(last_at) FROM personalize_row_impressions GROUP BY user_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -274,7 +306,33 @@ func (s *sqlStore) lastSeen(ctx context.Context) (map[int64]time.Time, error) {
 		}
 		out[id] = fromMS(at)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	// The last Home of a viewer is among the few last ones recorded: it was shown before
+	// that, and never long before.
+	for viewer := everyViewer; ; {
+		next, err := nextHomeViewer(ctx, s.db, viewer)
+		if err != nil || next == viewer {
+			return out, err
+		}
+		viewer = next
+		var at int64
+		if err := db.QueryRowContext(ctx, `SELECT observed_at FROM personalize_home_impressions WHERE user_id=? ORDER BY window_id DESC LIMIT 1`, viewer).Scan(&at); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue // Taken away since.
+			}
+			return nil, err
+		}
+		if err := db.QueryRowContext(ctx, `SELECT COALESCE(MAX(observed_at),0) FROM personalize_home_impressions WHERE user_id=? AND window_id>=?`,
+			viewer, homeWindowsSince(fromMS(at))).Scan(&at); err != nil {
+			return nil, err
+		}
+		if last := fromMS(at); last.After(out[viewer]) {
+			out[viewer] = last
+		}
+	}
 }
 
 // kindShows counts days each kind was shown per (user, kind) since
@@ -282,58 +340,85 @@ func (s *sqlStore) lastSeen(ctx context.Context) (map[int64]time.Time, error) {
 // rows), or the kind on Home and in a section, are one day of exposure,
 // matching how plays count (one success per row kind and day).
 func (s *sqlStore) kindShows(ctx context.Context, since time.Time) (map[int64]map[string]float64, error) {
-	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT user_id, kind, COUNT(DISTINCT day) FROM (
-		SELECT user_id,kind,day,last_at FROM personalize_row_impressions
-		UNION ALL SELECT user_id,kind,day,observed_at FROM personalize_home_rows WHERE window_id >= ?
-		) exposures WHERE last_at >= ? GROUP BY user_id, kind`, homeWindowsSince(since), ms(since))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[int64]map[string]float64{}
-	for rows.Next() {
-		var uid int64
-		var kind string
-		var n float64
-		if err := rows.Scan(&uid, &kind, &n); err != nil {
-			return nil, err
-		}
-		if out[uid] == nil {
-			out[uid] = map[string]float64{}
-		}
-		out[uid][kind] = n
-	}
-	return out, rows.Err()
+	kinds, _, err := s.shows(ctx, since)
+	return kinds, err
 }
 
 // surfaceShows counts days each kind was shown per (user, surface, kind)
 // since `since`, keyed surfaceKey(surface, kind). The surface is the hub
 // id's screen prefix ("movie.", "tv."; anything else is Home).
 func (s *sqlStore) surfaceShows(ctx context.Context, since time.Time) (map[int64]map[string]float64, error) {
-	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT user_id, kind,
-		CASE WHEN hub_id LIKE 'movie.%' THEN 'movies' WHEN hub_id LIKE 'tv.%' THEN 'shows' ELSE 'home' END AS surface,
-		COUNT(DISTINCT day) FROM (
-		SELECT user_id,kind,hub_id,day,last_at FROM personalize_row_impressions
-		UNION ALL SELECT user_id,kind,hub_id,day,observed_at FROM personalize_home_rows WHERE window_id >= ?
-		) exposures WHERE last_at >= ? GROUP BY user_id, kind, surface`, homeWindowsSince(since), ms(since))
+	_, surfaces, err := s.shows(ctx, since)
+	return surfaces, err
+}
+
+// shows is kindShows and surfaceShows from one reading.
+func (s *sqlStore) shows(ctx context.Context, since time.Time) (kinds, surfaces map[int64]map[string]float64, err error) {
+	type shown struct {
+		user          int64
+		surface, kind string
+		day           int
+	}
+	seen := map[shown]struct{}{}
+	kinds, surfaces = map[int64]map[string]float64{}, map[int64]map[string]float64{}
+	count := func(to map[int64]map[string]float64, key string, it shown) {
+		if _, counted := seen[it]; counted {
+			return
+		}
+		seen[it] = struct{}{}
+		if to[it.user] == nil {
+			to[it.user] = map[string]float64{}
+		}
+		to[it.user][key]++
+	}
+	add := func(user int64, day int, hub, kind string) {
+		surface := surfHome
+		switch {
+		case strings.HasPrefix(hub, "movie."):
+			surface = surfMovies
+		case strings.HasPrefix(hub, "tv."):
+			surface = surfShows
+		}
+		count(kinds, kind, shown{user, "", kind, day})
+		count(surfaces, surfaceKey(surface, kind), shown{user, surface, kind, day})
+	}
+	from := ms(since)
+	err = s.eachDay(ctx, s.dayBefore(since), `SELECT MIN(day) FROM personalize_row_impressions WHERE day>?`, nil, func(db *sql.DB, day int) error {
+		rows, err := db.QueryContext(ctx, `SELECT user_id,hub_id,kind FROM personalize_row_impressions WHERE day=? AND last_at>=?`, day, from)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var user int64
+			var hub, kind string
+			if err := rows.Scan(&user, &hub, &kind); err != nil {
+				return err
+			}
+			add(user, day, hub, kind)
+		}
+		return rows.Err()
+	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defer rows.Close()
-	out := map[int64]map[string]float64{}
-	for rows.Next() {
-		var uid int64
-		var kind, surface string
-		var n float64
-		if err := rows.Scan(&uid, &kind, &surface, &n); err != nil {
-			return nil, err
-		}
-		if out[uid] == nil {
-			out[uid] = map[string]float64{}
-		}
-		out[uid][surfaceKey(surface, kind)] = n
+	type row struct {
+		Day       int
+		At        int64
+		Hub, Kind string
 	}
-	return out, rows.Err()
+	err = eachHome(ctx, s.db, everyViewer, homeWindowsSince(since), func(viewer, _ int64, rows []row) error {
+		for _, r := range rows {
+			if r.At >= from {
+				add(viewer, r.Day, r.Hub, r.Kind)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return kinds, surfaces, nil
 }
 
 // ---- plays -----------------------------------------------------------------

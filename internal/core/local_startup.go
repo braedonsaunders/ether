@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -188,6 +189,29 @@ func ReadLocalStartupByte(src MediaSource) error {
 	return nil
 }
 
+type localFileWatchKey struct{}
+
+// LocalFileWatch knows whether an own file is still being opened, on a disk that may
+// sleep. It only tells: the time limits are the startup wait's.
+type LocalFileWatch struct{ opening atomic.Int32 }
+
+func WithLocalFileWatch(ctx context.Context, w *LocalFileWatch) context.Context {
+	return context.WithValue(ctx, localFileWatchKey{}, w)
+}
+
+func (w *LocalFileWatch) Pending() bool { return w.opening.Load() > 0 }
+
+// WatchLocalFile tells the watch of ctx that an own file is being opened until the
+// returned func is called.
+func WatchLocalFile(ctx context.Context) func() {
+	w, _ := ctx.Value(localFileWatchKey{}).(*LocalFileWatch)
+	if w == nil {
+		return func() {}
+	}
+	w.opening.Add(1)
+	return func() { w.opening.Add(-1) }
+}
+
 // The kernel can keep a filesystem call blocked after its waiter leaves.
 // Reserve capacity until the physical call and any late cleanup finish.
 var localStartupWorkers = make(chan struct{}, 32)
@@ -201,6 +225,7 @@ func RunLocalStartupIO[T any](ctx context.Context, checkRoot func() error, clean
 	if err := ctx.Err(); err != nil {
 		return value, err
 	}
+	defer WatchLocalFile(ctx)()
 	finish, active := beginLocalStartupIO(ctx)
 	if !active {
 		if err := ctx.Err(); err != nil {

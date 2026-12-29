@@ -2,6 +2,7 @@ package experience
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -117,5 +118,38 @@ func TestIndexedLibraryPageFallsBackWhenARowIsHidden(t *testing.T) {
 	}
 	if calls < 2 || page.Total != 2 || len(page.Items) != 1 || page.Items[0].Key != core.MovieKey(3) {
 		t.Fatalf("calls=%d page=%+v", calls, page)
+	}
+}
+
+// One title of a page that the checks in Go turn down sends the page through
+// the library. That walk, too, reads only what the viewer's share allows.
+func TestLibraryPageWalkKeepsTheShareInSQL(t *testing.T) {
+	viewer := &core.User{ID: 3, MaxContentRating: "TV-14"}
+	var asked []core.Filter
+	s := &Service{d: ServiceDeps{Active: func(context.Context, int64) (*core.User, error) { return viewer, nil }, Libraries: []Library{{ID: 1, Type: core.TypeMovie}},
+		Visibility: Visibility{SectionFor: func(core.MediaType) (int, bool) { return 1, true }, FilterAvailable: func(_ context.Context, items []core.Title) []core.Title {
+			return slices.DeleteFunc(slices.Clone(items), func(t core.Title) bool { return t.Key == core.MovieKey(2) })
+		}},
+		PageExclusions: func(context.Context, *core.User, core.MediaType) LibraryPageExclusions {
+			return LibraryPageExclusions{Movie: core.Filter{IncludeCollectionNames: []string{"family"}}}
+		}, Browse: func(_ context.Context, q core.BrowseQuery) (core.Page, error) {
+			asked = append(asked, q.Filter)
+			var items []core.Title
+			for i := q.Offset; i < 3; i++ {
+				items = append(items, core.Title{Key: core.MovieKey(int64(i + 1)), Type: core.TypeMovie, Title: "Movie", ContentRating: "PG"})
+			}
+			return core.Page{Items: items, Total: 3}, nil
+		}}}
+	page, err := s.LibraryItems(context.Background(), viewer, core.Device{}, "1", frontend.ItemQuery{Limit: 5})
+	if err != nil || len(page.Items) != 2 || page.Items[0].Key != core.MovieKey(1) || page.Items[1].Key != core.MovieKey(3) {
+		t.Fatalf("page %+v, %v", page, err)
+	}
+	if len(asked) < 2 {
+		t.Fatalf("%d reads: the page did not take the walk this test is about", len(asked))
+	}
+	for i, f := range asked {
+		if !slices.Equal(f.IncludeCollectionNames, []string{"family"}) || f.MaxContentRating != "TV-14" {
+			t.Errorf("read %d asks without the share: labels %q, rating %q", i, f.IncludeCollectionNames, f.MaxContentRating)
+		}
 	}
 }

@@ -528,7 +528,7 @@ func (f *Fetcher) verifyUntrustedStatClaims(
 					st.backbones = append(st.backbones, b)
 				}
 			} else {
-				f.misses.add(id, p.key)
+				f.misses.add(id, p.key, false)
 			}
 			if finalMiss(st) {
 				delete(pend, id)

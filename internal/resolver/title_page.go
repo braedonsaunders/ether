@@ -27,6 +27,7 @@ func (s *Service) TitlePageCopies(ctx context.Context, req core.ResolveRequest, 
 	if searchAll {
 		ctx = core.WithCompleteDetailSearch(core.WithIndexerPurpose(ctx, core.IndexerPurposeDetail))
 		search = s.searchRequest(ctx, title)
+		search.Sources = s.playSources(dec.profile)
 		search.UsenetOnly = usenetOnlyConfigured(s.resolverCfg())
 		rows = s.searchTitlePage(withSeasonSplit(ctx, wanted, title), &search)
 		if ctx.Err() != nil {
@@ -34,6 +35,7 @@ func (s *Service) TitlePageCopies(ctx context.Context, req core.ResolveRequest, 
 		}
 	} else {
 		search = s.cachedSearchRequest(title)
+		search.Sources = s.playSources(dec.profile)
 		rows, _, _ = s.searchCached(ctx, search, false)
 		rows = s.withVaultVersionSources(ctx, title, rows)
 	}
@@ -83,11 +85,11 @@ func (s *Service) titlePageSearchAnswer(req core.SearchRequest) (searchCacheEntr
 
 func (s *Service) searchTitlePage(ctx context.Context, req *core.SearchRequest) []core.Release {
 	// Only Play may reconsider a failed playback verdict.
-	if _, unavailable := s.lastUnavailableChecked(ctx, int64(req.ItemKey)); unavailable {
+	if _, unavailable := s.lastUnavailableFor(ctx, int64(req.ItemKey), req.Sources); unavailable {
 		return nil
 	}
 	*req = s.explicitNumberedRequest(ctx, *req)
-	if entry, ok := s.searchEntryFor(*req); ok && entry.completeForVersionSlots() {
+	if entry, ok := s.searchEntryFor(*req); ok && entry.completeForVersionSlots(req.Sources) {
 		*req = withSearchEnrichment(*req, entry.req)
 		return slices.Clone(entry.results)
 	}

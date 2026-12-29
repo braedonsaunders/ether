@@ -254,11 +254,12 @@ func TestPlayIdentityStableAcrossRefillProbeFailover(t *testing.T) {
 	}
 	setSession("rel-failover", failover)
 	check("after failover")
-	// The manufactured failover dropped Dolby Vision. It cannot satisfy a
-	// fresh decision for the original Dolby Vision version.
+	// The manufactured failover dropped Dolby Vision, and no copy of the Dolby Vision
+	// version opens any more. A fresh decision plays the nearest version, under the
+	// Media the client asked for.
 	reopened := f.get(t, decisionPath, web...)
-	if media := decodeWireMedia(t, "reopen after failover", reopened.Body); len(media) != 0 {
-		t.Fatalf("explicit reopen crossed the selected HDR tier: %+v", media)
+	if media := decodeWireMedia(t, "reopen after failover", reopened.Body); len(media) != 1 || media[0].ID != played.ID {
+		t.Fatalf("reopen after failover: %+v, the client asked for Media %d", media, played.ID)
 	}
 }
 

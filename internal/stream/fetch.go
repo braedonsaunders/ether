@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/diskroom"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/textclip"
@@ -55,6 +56,9 @@ type flight struct {
 	encoderWarm bool
 	warmDemand  atomic.Pointer[warmArticleDemand]
 	transfer    core.SourceTransfer
+	received    atomic.Int64     // bytes of the article that arrived, for awaitArriving
+	receiving   atomic.Int64     // when the first of them did, in Unix nanoseconds
+	nearWaiters int              // near read-ahead that took this over; guarded by Engine.mu
 	decoded     chan struct{}    // validated bytes ready; independent of cache persistence
 	stored      chan struct{}    // completed any cache persistence, for durable prefetch waiters
 	cacheID     string           // cache namespace owned by this flight
@@ -84,7 +88,8 @@ type flight struct {
 	retryPutErr         error
 	// putErr is the result of this flight's disk write, set before stored
 	// is closed.
-	putErr error
+	putErr      error
+	maybeStored bool // fetched without the disk's answer; the flight's own
 
 	// article is this flight's entry in Engine.articleFlights when indexed.
 	// Guarded by Engine.mu.
@@ -134,6 +139,8 @@ type fetchOpts struct {
 	prefix           *articlePrefix        // a live flight this fetch starts publishes its decoded prefix here
 	progress         *core.ArticleProgress // non-nil for the opt-in fetch, including CRC-only retry
 	prefixFailure    *prefixFailure        // the provisional read already tried the first slot
+	diskWait         time.Duration         // a live read may wait so long for the disk (source.diskPatience)
+	patient          bool                  // a live read that no picture waits for: it has no limit at the disk
 	throughputCursor *cursor               // playback read or its near read-ahead
 	windowRead       windowRead            // foreground read eligible for the full-window hedge
 	windowHead       func() bool           // predicate owned by an actual flight
@@ -144,10 +151,15 @@ type fetchOpts struct {
 	deferObserve bool // readFile observes assembled segments in file order
 	noRepair     bool // dependency reads must never recursively enter repair
 	noHot        bool // don't fill the hot buffer (background prefetch)
+	maybeStored  bool // the disk was not asked or is late: a missing article may be there
 	hedged       bool // a live read already waited out the hedge delay on a lower lane
 	// drain keeps a slot charged through persistence if the waiter started
 	// the flight or is its last waiter. Other waiters may still use the data.
 	drain bool
+	// near is set for the player's own read-ahead, which takes over an article
+	// of the reserve that will arrive in time (awaitArriving): how long until
+	// the player reads this one, 0 when that isn't known.
+	near func() time.Duration
 }
 
 // segmentRaw returns slot i of pf: from the hot buffer, the disk cache, or
@@ -157,6 +169,9 @@ func (e *Engine) segmentRaw(ctx context.Context, rel *release, pf *postedFile, i
 	if core.IsBackgroundCheck(ctx) {
 		prio = core.PriorityPrefetch
 		fo.burstUntil = time.Time{}
+	}
+	if rel.yield != nil && rel.yield() {
+		return nil, core.ErrPlaybackFirst
 	}
 hedge:
 	if prio == core.PriorityLive && !fo.hedged {
@@ -172,6 +187,11 @@ hedge:
 		}
 		if e.testHook != nil {
 			e.testHook(hookAfterHedge, prio)
+		}
+	}
+	if fo.near != nil {
+		if seg, err := e.awaitArriving(ctx, rel, pf, i, fo); seg != nil || err != nil {
+			return seg, err
 		}
 	}
 	// Another listing of the same posting may be fetching this article.
@@ -218,7 +238,7 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 			}
 		}
 
-		e.noteMissing(pf, fo)
+		e.noteMissing(pf, id, fo)
 		return nil, false, fmt.Errorf("stream: %s part %d not in nzb: %w", pf.Name(), i+1, core.ErrArticleMissing)
 	}
 	e.mu.Lock()
@@ -248,6 +268,15 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 		e.mu.Unlock()
 		e.learnHot(rel, pf, i, p.seg)
 		return p.seg, false, nil
+	}
+	if p := e.flights[flightKey{key, core.PriorityPrefetch}]; p != nil && !fo.noHot && p.decodedClosed && p.seg != nil {
+		// Fetched to be kept and waiting for the disk.
+		seg := p.seg
+		e.mu.Unlock()
+		e.putHot(rel, key, seg)
+		e.learnHot(rel, pf, i, seg)
+		e.coalesced.Add(1)
+		return seg, false, nil
 	}
 	// Bound even malformed callers to the three supported priority lanes.
 	prio = min(max(prio, core.PriorityLive), core.PriorityPrefetch)
@@ -371,10 +400,17 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 			}
 		}
 		e.flights[fkey] = fl
-		e.indexArticleFlightLocked(fl, fkey, pf, i)
+		if rel.yield == nil { // playback may join it
+			e.indexArticleFlightLocked(fl, fkey, pf, i)
+		}
 		rel.refs++ // pin this untrimmed instance through hot and disk publication
 		e.wg.Add(1)
-		fctx = core.WithSourceProgress(fctx, &core.SourceProgress{Received: fl.transfer.Receive})
+		fctx = core.WithSourceProgress(fctx, &core.SourceProgress{Received: func(n int) {
+			if fl.received.Add(int64(n)) == int64(n) {
+				fl.receiving.Store(time.Now().UnixNano())
+			}
+			fl.transfer.Receive(n)
+		}})
 		go e.run(fctx, fl, fkey, rel, pf, i, id, prio, fo)
 	}
 	stopWatching := fl.transfer.Watch(ctx)
@@ -396,8 +432,10 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 			// run removes this canceled lane only after its worker exits.
 			fl.cancel(nil)
 		}
+		taken := fl.nearWaiters > 0
 		e.mu.Unlock()
-		if fo.drain && (!joined || last) {
+		// An article the near read-ahead took over is its work from here on.
+		if fo.drain && (!joined || last) && !taken {
 			<-fl.stored
 		}
 		if last && ctx.Value(archiveListWorkKey{}) == true {
@@ -591,14 +629,102 @@ func (e *Engine) hedgeSpeculative(ctx context.Context, rel *release, pf *postedF
 	return lower.seg, true, nil
 }
 
+const (
+	// arrivingBytes is more than a provider's answer without an article.
+	arrivingBytes = 512
+	// arrivingCheck is how often the near read-ahead looks at an article it
+	// waits for.
+	arrivingCheck = 250 * time.Millisecond
+	// arrivingStall is how long the article may stand still meanwhile.
+	arrivingStall = time.Second
+)
+
+// arrivesWithin reports whether the rest of an article of size bytes arrives
+// within d, going by how its bytes have come so far.
+func (fl *flight) arrivesWithin(size int64, d time.Duration) bool {
+	got := fl.received.Load()
+	if got < arrivingBytes || d <= 0 {
+		return false
+	}
+	took := time.Since(time.Unix(0, fl.receiving.Load()))
+	return float64(size-got)*took.Seconds() <= float64(got)*d.Seconds()
+}
+
+// awaitArriving waits for slot i of pf if the reserve is receiving it and will
+// have it before the player reads it. Ordered a second time it would take its
+// size from the line again: once the player has caught up with the reserve, a
+// line without much to spare then carries every article twice and the reserve
+// never grows. An article still waiting for its connection, one that comes too
+// slowly or stands still, one that fails and one the reserve cannot have are
+// the caller's to order: nil, nil. The player's own read does not wait here
+// (hedgeSpeculative).
+func (e *Engine) awaitArriving(ctx context.Context, rel *release, pf *postedFile, i int, fo fetchOpts) (*segData, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	key := segKey{rel.digest, pf.cacheSlot(i)}
+	begin, end, _ := pf.rangeOf(i)
+	inTime := fo.near()
+	e.mu.Lock()
+	fl := e.flights[flightKey{key, core.PriorityPrefetch}]
+	if e.closed || fl == nil || fl.waiters == 0 || fl.decodedClosed || fl.cacheID != fo.cacheID || !fl.arrivesWithin(end-begin, inTime) ||
+		e.hot.has(key) || e.flights[flightKey{key, core.PriorityLive}] != nil || e.flights[flightKey{key, core.PriorityReadahead}] != nil {
+		e.mu.Unlock()
+		return nil, nil
+	}
+	fl.waiters++
+	fl.nearWaiters++
+	stopWatching := fl.transfer.Watch(ctx)
+	e.mu.Unlock()
+	defer func() {
+		stopWatching()
+		e.mu.Lock()
+		fl.nearWaiters--
+		if fl.waiters--; fl.waiters == 0 {
+			fl.cancel(nil)
+		}
+		e.mu.Unlock()
+	}()
+	tick := time.NewTicker(arrivingCheck)
+	defer tick.Stop()
+	got, still := fl.received.Load(), time.Duration(0)
+	for {
+		select {
+		case <-fl.decoded:
+			if fl.err != nil {
+				return nil, nil
+			}
+			e.learnHot(rel, pf, i, fl.seg)
+			e.coalesced.Add(1)
+			return fl.seg, nil
+		case <-tick.C:
+			if now := fl.received.Load(); now != got {
+				got, still = now, 0
+			} else if still += arrivingCheck; still >= arrivingStall {
+				return nil, nil
+			}
+			if !fl.arrivesWithin(end-begin, fo.near()) || e.hot.has(key) {
+				return nil, nil
+			}
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-e.ctx.Done():
+			return nil, ErrClosed
+		}
+	}
+}
+
 // settlePeersLocked publishes seg, a live or read-ahead flight's validated
 // article, to the other of those two lanes if it is in progress for the same
 // slot and cache namespace, fills the hot buffer, and one of the two is
 // raised or the reader is waiting at the head of a full near window. It
 // cancels and removes the other flight and reports settlement. Disk
-// prefetch stays independent. e.mu must be held.
+// prefetch stays independent, except that the near read-ahead may have taken
+// over its article (awaitArriving): both lanes are then given that. e.mu must
+// be held.
 func (e *Engine) settlePeersLocked(fl *flight, key flightKey, seg *segData) bool {
-	if fl.noHot || key.priority > core.PriorityReadahead {
+	taken := fl.nearWaiters > 0
+	if !taken && (fl.noHot || key.priority > core.PriorityReadahead) {
 		return false
 	}
 	settled := false
@@ -613,7 +739,7 @@ func (e *Engine) settlePeersLocked(fl *flight, key flightKey, seg *segData) bool
 			live = peer
 		}
 		windowHead := live.windowHead != nil && live.windowHead()
-		if !(fl.raised || peer.raised || windowHead || fl.encoderWarm || peer.encoderWarm) {
+		if !(taken || fl.raised || peer.raised || windowHead || fl.encoderWarm || peer.encoderWarm) {
 			// A read-ahead flight still waiting for a slot may yet be
 			// granted one past the share; it then takes this article.
 			if p == core.PriorityReadahead {
@@ -822,20 +948,17 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 	// the layout or either cache.
 	// Errors are published to their own flight only.
 	write := err == nil && !fromCache && fo.cacheID != "" && e.cache != nil
-	var releaseWrite func()
-	if write {
-		release, reserveErr := e.reserveSegmentWrite(ctx, int64(cap(seg.data)))
-		if reserveErr != nil {
-			seg, err, write = nil, reserveErr, false
-		} else {
-			releaseWrite = release
-			defer func() {
-				if releaseWrite != nil {
-					releaseWrite()
-				}
-			}()
-		}
+	if write && fl.maybeStored {
+		// The disk was only too slow to be asked.
+		listed, ok := e.cache.(interface{ Listed(string, int) bool })
+		write = !ok || !listed.Listed(fo.cacheID, key.seg)
 	}
+	var releaseWrite func()
+	defer func() {
+		if releaseWrite != nil {
+			releaseWrite()
+		}
+	}()
 	e.mu.Lock()
 	if fl.decodedClosed {
 		// Given another flight's article: a durable waiter is told it is
@@ -843,10 +966,6 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 		// write failed this flight writes the article itself.
 		winner, won := fl.winner, fl.seg
 		e.mu.Unlock()
-		if releaseWrite != nil {
-			releaseWrite()
-			releaseWrite = nil
-		}
 		if winner != nil {
 			if e.testHook != nil {
 				e.testHook(hookSettledWait, prio)
@@ -854,19 +973,26 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 			<-winner.stored
 			if winner.putErr != nil && won != nil && fo.cacheID != "" && e.cache != nil {
 				winner.retryPut.Do(func() {
-					// Peer settlement canceled this flight's context. The
-					// retry still belongs to the engine's cache, as before.
-					release, err := e.reserveSegmentWrite(e.ctx, int64(cap(won.data)))
-					if err == nil {
+					winner.retryPutErr = diskroom.ErrBehind
+					if release := e.diskRoom.Try(int64(cap(won.data))); release != nil {
 						defer release()
-						err = e.putSegment(fo.cacheID, key.seg, won)
+						winner.retryPutErr = e.putSegment(fo.cacheID, key.seg, won)
 					}
-					winner.retryPutErr = err
 				})
 				fl.putErr = winner.retryPutErr
 			}
 		}
 		return
+	}
+	// An article the near read-ahead took over is kept and handed on like one
+	// it ordered itself, whether or not the reserve still waits for it.
+	forReader := !fo.noHot || fl.nearWaiters > 0
+	skipped := false
+	if write && forReader {
+		// A reader gets its article whether or not the disk has time for it.
+		if releaseWrite = e.diskRoom.Try(int64(cap(seg.data))); releaseWrite == nil && !fo.noHot {
+			write, skipped, fl.putErr = false, true, diskroom.ErrBehind
+		}
 	}
 	if err == nil {
 		if !fromCache && prio == core.PriorityLive && rel.feedbackID != "" && !fo.layoutProbe {
@@ -876,7 +1002,7 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 	}
 	registered := false
 	pkey := persistKey{key.segKey, fo.cacheID}
-	if err == nil && !fo.noHot {
+	if err == nil && forReader {
 		e.hot.put(key.segKey, seg, rel.aliases)
 		settled := e.settlePeersLocked(fl, key, seg)
 		// Only where lanes were settled does a reader rely on finding the
@@ -894,6 +1020,9 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 	}
 	e.publishLocked(fl, seg, err)
 	e.mu.Unlock()
+	if skipped {
+		e.diskRoom.Skipped(e.playedRate)
+	}
 	if registered {
 		defer func() {
 			e.mu.Lock()
@@ -922,7 +1051,14 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 	}
 	if fo.noHot {
 		// Background prefetch exists to fill the disk cache: finish the
-		// write before reporting success.
+		// write before reporting success. The article is published, so a
+		// reader that needs it meanwhile has it.
+		if write && releaseWrite == nil {
+			var perr error
+			if releaseWrite, perr = e.diskRoom.Wait(ctx, int64(cap(seg.data))); perr != nil {
+				write, fl.putErr = false, perr
+			}
+		}
 		persist()
 	}
 	e.mu.Lock()
@@ -940,18 +1076,8 @@ func (e *Engine) load(ctx context.Context, pf *postedFile, i int, id string, glo
 	return e.loadFlight(ctx, nil, pf, i, id, global, prio, fo)
 }
 
-func (e *Engine) loadFlight(ctx context.Context, fl *flight, pf *postedFile, i int, id string, global int, prio core.Priority, fo fetchOpts) (*segData, bool, error) {
-	if fo.cacheID != "" && e.cache != nil {
-		if seg, ok := e.cachedSegment(ctx, fo.cacheID, global, pf, i); ok {
-			e.cacheHits.Add(1)
-			return seg, true, nil
-		}
-		// Another indexer's listing of the same posting may hold it.
-		if seg, ok := e.sharedFileSegment(ctx, fo.cacheID, pf, i); ok {
-			e.cacheHits.Add(1)
-			return seg, true, nil
-		}
-	}
+// fetchFlight asks the providers for the article of a flight.
+func (e *Engine) fetchFlight(ctx context.Context, fl *flight, pf *postedFile, i int, id string, prio core.Priority, fo fetchOpts) (*segData, bool, error) {
 	// A flight settled by another lane while it looked in the cache (its
 	// context canceled, so the lookup missed) asks no provider.
 	if err := ctx.Err(); err != nil {
@@ -1033,8 +1159,8 @@ func (e *Engine) loadFlight(ctx context.Context, fl *flight, pf *postedFile, i i
 			if seg, aerr := e.loadAlternate(ctx, pf, i, prio, fo); seg != nil || aerr != nil {
 				return seg, false, aerr
 			}
-			if errors.Is(err, core.ErrArticleMissing) {
-				e.noteMissing(pf, fo)
+			if errors.Is(err, core.ErrArticleMissing) && !fo.maybeStored {
+				e.noteMissing(pf, id, fo)
 			}
 			return nil, false, fmt.Errorf("stream: %s part %d <%s>: %w", pf.Name(), i+1, id, err)
 		}
@@ -1111,7 +1237,7 @@ func (e *Engine) bodyPart(ctx context.Context, pf *postedFile, i int, id string,
 	}
 	if fo.throughputCursor != nil && fo.meter != nil && fo.meter.owner != nil &&
 		prio != core.PriorityPrefetch && fo.allowance == nil && !core.IsBackgroundCheck(ctx) {
-		ctx = core.WithUsenetThroughputRoute(ctx, fo.meter.owner.throughputRoute(fo.throughputCursor, prio))
+		ctx = core.WithUsenetThroughputRoute(ctx, fo.meter.owner.throughputRoute(fo.throughputCursor))
 	}
 	started := fo.meter.begin()
 	ctx = core.WithProviderMissHint(ctx, &pf.misses)
@@ -1644,7 +1770,7 @@ func (e *Engine) readFile(ctx context.Context, rel *release, pf *postedFile, p [
 	return n, nil
 }
 
-func (e *Engine) noteMissing(pf *postedFile, fo fetchOpts) {
+func (e *Engine) noteMissing(pf *postedFile, article string, fo fetchOpts) {
 	e.missing.Add(1)
 	if cb := e.opts.OnMissing; cb != nil && fo.cacheID != "" && !fo.layoutProbe {
 		id := fo.cacheID
@@ -1654,6 +1780,6 @@ func (e *Engine) noteMissing(pf *postedFile, fo fetchOpts) {
 			defer r.feedbackMu.Unlock()
 			id = r.feedbackID
 		}
-		cb(id)
+		cb(id, article)
 	}
 }

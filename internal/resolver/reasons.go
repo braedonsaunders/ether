@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 func missingPreferredError(ctx context.Context, prefer string, trace *Trace) error {
@@ -62,5 +63,5 @@ func emptyCandidateError(profile string, results []core.Release, candidates []Ca
 
 func titleMismatchReason(reason string) bool {
 	return strings.HasPrefix(reason, "title mismatch") || strings.HasSuffix(reason, "title identifier mismatch") ||
-		reason == "episode title mismatch" || reason == "special identity mismatch"
+		reason == "episode title mismatch" || reason == "special identity mismatch" || reason == releasepolicy.PostedBeforeEpisode
 }

@@ -20,16 +20,17 @@ import (
 
 // TuneInputFailure retains a safe per-input startup diagnosis.
 type TuneInputFailure struct {
-	Input          string `json:"input"`
-	Code           string `json:"code"`
-	Stage          string `json:"stage"`
-	UpstreamStatus int    `json:"upstream_status,omitempty"`
-	BlockedHost    string `json:"blocked_host,omitempty"`
+	Input          string    `json:"input"`
+	Code           string    `json:"code"`
+	Stage          string    `json:"stage"`
+	UpstreamStatus int       `json:"upstream_status,omitempty"`
+	BlockedHost    string    `json:"blocked_host,omitempty"`
+	askAt          time.Time // see TuneError
 }
 
 func inputFailure(id string, err error) TuneInputFailure {
 	d := Diagnose("source_start", err)
-	return TuneInputFailure{Input: id, Code: d.Code, Stage: d.Stage, UpstreamStatus: d.UpstreamStatus, BlockedHost: d.BlockedHost}
+	return TuneInputFailure{Input: id, Code: d.Code, Stage: d.Stage, UpstreamStatus: d.UpstreamStatus, BlockedHost: d.BlockedHost, askAt: d.askAt}
 }
 
 // TuneError retains machine-readable evidence without provider URLs, bodies or
@@ -44,6 +45,8 @@ type TuneError struct {
 	Stage          string
 	UpstreamStatus int
 	RetryAfter     time.Duration
+	early          bool      // the provider was not asked (opening_door.go)
+	askAt          time.Time // when it may be
 	cause          error
 	ownerCause     error
 }

@@ -530,7 +530,7 @@ globalThis.handle = function(req) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = p.Close() })
-	callCtx, cancelCall := context.WithTimeout(ctx, 10*time.Second)
+	callCtx, cancelCall := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancelCall()
 	callDeadline, _ := callCtx.Deadline()
 	reqJSON, _ := json.Marshal(map[string]any{

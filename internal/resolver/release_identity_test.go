@@ -602,7 +602,7 @@ type broadcastSearchIndexer struct {
 func (i *broadcastSearchIndexer) Search(_ context.Context, req core.SearchRequest) ([]core.Release, error) {
 	i.queries = append(i.queries, req)
 	if req.Daily {
-		return []core.Release{{ID: "wanted", Name: "Friday.Night.Showcase.S28E48.2026-12-11.1080p", Protocol: core.ProtocolUsenet}}, nil
+		return []core.Release{{ID: "wanted", Name: "Friday.Night.Showcase.S28E48.2026-12-11.1080p.WEB.h264-QUAY", Protocol: core.ProtocolUsenet}}, nil
 	}
 	return []core.Release{{ID: "old", Name: "Friday.Night.Showcase.S28E50.2026-05-08.1080p", Protocol: core.ProtocolUsenet}}, nil
 }

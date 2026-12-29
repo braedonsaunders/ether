@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -10,13 +11,19 @@ import (
 	"github.com/braedonsaunders/ether/internal/keep"
 )
 
-// warnCount counts the warnings logged while a test runs.
+// warnCount counts the runner's warnings logged while a test runs. Others do not
+// count: the store warns of a write that took a second, as on a busy machine.
 type warnCount struct{ n atomic.Int32 }
 
 func (w *warnCount) Enabled(_ context.Context, l slog.Level) bool { return l >= slog.LevelWarn }
-func (w *warnCount) Handle(context.Context, slog.Record) error    { w.n.Add(1); return nil }
 func (w *warnCount) WithAttrs([]slog.Attr) slog.Handler           { return w }
 func (w *warnCount) WithGroup(string) slog.Handler                { return w }
+func (w *warnCount) Handle(_ context.Context, r slog.Record) error {
+	if strings.HasPrefix(r.Message, "keep") {
+		w.n.Add(1)
+	}
+	return nil
+}
 
 func countWarnings(t *testing.T) *warnCount {
 	w := &warnCount{}

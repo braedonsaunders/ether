@@ -47,7 +47,7 @@ func TestReconcilePass(t *testing.T) {
 		{"present in the reading", onAccount("a", "ca", nil), nil, keep.ReadLookup, nil},
 		{"gone by id", onAccount("a", "ca", item("gone")), nil, keep.ReadLookup, nil},
 		{"queue entry promoted: read", onAccount("a", "ca", queue("q-moved")), nil, keep.ReadLookup, nil},
-		{"partial reading without the hash", onAccount("p", "cp", nil), nil, keep.ReadFailed, nil},
+		{"partial reading without the hash", onAccount("p", "cp", nil), nil, keep.ReadPartial, nil},
 		{"failed reading", onAccount("b", "cb", nil), nil, keep.ReadFailed, errAny},
 		{"account not read", onAccount("c", "cc", nil), nil, keep.ReadFailed, errNoReading},
 		{"claims read failed", onAccount("a", "ca", nil), claimErr, keep.ReadFailed, claimErr},
@@ -74,16 +74,17 @@ func TestReconcilePass(t *testing.T) {
 			t.Errorf("%s: settlement %+v, Reduce gives %+v", tc.name, in, want)
 		}
 	}
-	// One reading per pass, a new one for the next pass.
+	// One reading per account per pass, a new one for the next pass.
 	f.claimErr, f.observe = nil, 0
 	read := f.sources().Pass()
 	_, _ = read(ctx, onAccount("a", "ca", nil))
 	_, _ = read(ctx, onAccount("b", "cb", nil))
-	if f.observe != 1 {
+	_, _ = read(ctx, onAccount("a", "ca", nil))
+	if f.observe != 2 {
 		t.Fatalf("one pass observed %d times", f.observe)
 	}
 	_, _ = f.sources().Pass()(ctx, onAccount("a", "ca", nil))
-	if f.observe != 2 {
+	if f.observe != 3 {
 		t.Fatalf("a second pass observed %d times in all", f.observe)
 	}
 }
@@ -102,7 +103,12 @@ func TestSelectionPass(t *testing.T) {
 			src.Claim = func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error) {
 				return debrid.KeepClaim{ItemID: "item"}, name != "missing", nil
 			}
-			src.CanResume = func(c debrid.KeepClaim, id string) bool { return name != "disabled" && c.ItemID == id }
+			src.ResumeStop = func(c debrid.KeepClaim, id, _ string, _ debrid.KeepContent) string {
+				if name == "disabled" || c.ItemID != id {
+					return keep.StopAddsOff
+				}
+				return ""
+			}
 			d := rcDispatch(func(d *keep.Dispatch) { d.ItemID = "item" })
 			if name == "unsupported" {
 				d.ProviderKind = "torbox"

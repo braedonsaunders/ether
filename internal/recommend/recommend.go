@@ -328,7 +328,7 @@ func (r *Recommender) Related(ctx context.Context, user *core.User, key core.Rat
 		name, items, err := load(collectionCtx, title.CollectionID)
 		cancelCollection()
 		r.warnRelated(ctx, "collection", err)
-		if err == nil && len(items) > 0 {
+		if err == nil && !core.DetailCollectionAlone(items, key) {
 			if !slices.ContainsFunc(items, func(item core.Title) bool { return item.Key == key }) {
 				items = append(slices.Clone(items), *title)
 			}

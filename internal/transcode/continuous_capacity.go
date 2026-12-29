@@ -19,3 +19,7 @@ func (m *Manager) ContinuousBudget() (cores float64, hardware bool) {
 	hw := m.HWAccel()
 	return hoststat.CPUAllowance().Cores * continuousHostShare, hw.Name != "" && hw.Name != AccelNone
 }
+
+// ConvertsOnProcessor reports whether anything converts video on the processor
+// now, a film, a channel or a download.
+func (m *Manager) ConvertsOnProcessor() bool { return m.processorWork.Load() > 0 }

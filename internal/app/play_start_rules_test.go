@@ -104,7 +104,7 @@ func newStartWorld(t *testing.T) *startWorld {
 	a, err := New(ctx, Options{
 		DataDir: dir, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), FixtureMedia: startMedia{newLocalClientsRemoteMedia()},
 		FixtureTranscoder: &operabilityTranscoder{max: 64}, plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}},
-		diskUsage: func() (int64, int64, error) { return 1 << 40, 1 << 39, nil },
+		diskUsage: func() (int64, int64, error) { return 1 << 40, 1 << 39, nil }, searchInMemory: true, // a search finds what was just written
 	})
 	if err != nil {
 		t.Fatal(err)

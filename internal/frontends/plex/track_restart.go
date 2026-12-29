@@ -218,6 +218,14 @@ func (s *Server) livePlay(k playIdentityKey) *frontend.PlaySession {
 	return ps
 }
 
+// leavePinned ends the pin when another copy was opened in place of the pinned one.
+// Until then every step of the same start asked for the old copy again.
+func (s *Server) leavePinned(ik playIdentityKey, ps *frontend.PlaySession) {
+	if ps != nil && ps.Resolution != nil && ps.Resolution.Release.ID != "" {
+		s.trackRestarts.tookOver(ik, ps.Resolution.Release.ID)
+	}
+}
+
 // tookOver ends a pin on a copy that playback has left for another one.
 func (t *trackRestarts) tookOver(k playIdentityKey, release string) {
 	if t == nil || !k.valid() {
@@ -240,18 +248,18 @@ func openCause(err error) error {
 }
 
 // pinnedCopyFailed reports that the pinned copy can't be opened, so that the
-// restart chooses again. That includes a copy that didn't bring enough in the
-// time a start has: one that comes slower than it plays would stop again and
-// again. One that is slow to begin and then keeps up opens in that time. An error
-// that says nothing about the copy, such as a busy database or a viewer at the
-// limit of streams, is answered as it is.
+// restart chooses again. That includes a copy of which nothing arrived in the
+// time a start has. One that is slow but still arrives is waited for, and an
+// error that says nothing about the copy, such as a busy database or a viewer
+// at the limit of streams, is answered as it is. The caller's own end is for the
+// caller to see.
 func pinnedCopyFailed(err error) bool {
 	cause := openCause(err)
 	if errors.Is(cause, frontend.ErrSourceUnavailable) && errors.Is(cause, frontend.ErrPrepareSlow) {
 		return true // a host that did not answer in time
 	}
 	for _, other := range []error{
-		frontend.ErrPreparing, frontend.ErrPrepareSlow, frontend.ErrJobsBusy,
+		frontend.ErrPlaybackSourceArriving, frontend.ErrPreparing, frontend.ErrPrepareSlow, frontend.ErrJobsBusy,
 		frontend.ErrStreamLimit, frontend.ErrUnauthorized, frontend.ErrPolicyUnconfirmed,
 	} {
 		if errors.Is(cause, other) {
@@ -261,7 +269,7 @@ func pinnedCopyFailed(err error) bool {
 	if frontend.DatabaseBusy(cause) {
 		return false
 	}
-	return versionSourceUnavailable(err) || !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled)
+	return versionSourceUnavailable(err) || !errors.Is(err, context.Canceled)
 }
 
 // restartRelease is the release a play of selection must open: the pinned

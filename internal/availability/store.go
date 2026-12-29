@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -331,6 +332,15 @@ func observationDigest(r core.Release) string {
 
 // remember records an observed release candidate without opening its gate.
 func (s *Service) remember(ctx context.Context, f core.ReleaseFeed, t core.Title, r core.Release, policy string) error {
+	stored, err := s.seenCopies(ctx, f.ID, []string{r.ID})
+	if err != nil || s.sameCopy(stored, f, t, r) {
+		return err
+	}
+	return s.rememberNew(ctx, f, t, r, policy)
+}
+
+// rememberNew writes a copy that isn't stored as it is.
+func (s *Service) rememberNew(ctx context.Context, f core.ReleaseFeed, t core.Title, r core.Release, policy string) error {
 	_, err := s.rememberRevision(ctx, f, t, r, policy)
 	if errors.Is(err, errFeedGenerationMigrated) || errors.Is(err, store.ErrAvailabilityPolicyChanged) {
 		return nil
@@ -492,25 +502,9 @@ func (s *Service) prune(ctx context.Context) error {
 		}
 	}
 	cutoff := s.retentionCutoff().Unix()
-	var hasExpiredFeedItems bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM availability_feed_items WHERE seen_at<?)`, cutoff).Scan(&hasExpiredFeedItems); err != nil {
+	retainedChanged, err := s.pruneFeedRows(ctx, cutoff)
+	if err != nil {
 		return err
-	}
-	retainedChanged := hasExpiredFeedItems
-	if hasExpiredFeedItems {
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM availability_feed_items WHERE seen_at<?`, cutoff); err != nil {
-			return err
-		}
-	}
-	var hasOverflowFeedItems bool
-	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM availability_feed_items LIMIT 1 OFFSET 30000)`).Scan(&hasOverflowFeedItems); err != nil {
-		return err
-	}
-	retainedChanged = retainedChanged || hasOverflowFeedItems
-	if hasOverflowFeedItems {
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM availability_feed_items WHERE (id,source_id) IN (SELECT id,source_id FROM availability_feed_items ORDER BY seen_at DESC LIMIT 2147483647 OFFSET 30000)`); err != nil {
-			return err
-		}
 	}
 
 	var hasExpiredReleases bool
@@ -547,7 +541,7 @@ func (s *Service) prune(ctx context.Context) error {
 	if !hasExpiredBudget {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM availability_budget WHERE day<?`, budgetCutoff)
+	_, err = s.db.ExecContext(ctx, `DELETE FROM availability_budget WHERE day<?`, budgetCutoff)
 	return err
 }
 
@@ -561,6 +555,7 @@ type feedState struct {
 	anchor                   string
 	polled, checked, lastNew int64
 	gap                      bool
+	onePage                  bool // it loses releases between two looks
 }
 
 func (s *Service) feedState(ctx context.Context, f core.ReleaseFeed) (feedState, error) {
@@ -571,6 +566,7 @@ func (s *Service) feedState(ctx context.Context, f core.ReleaseFeed) (feedState,
 		return feedState{}, nil
 	}
 	st.gap = gap != 0
+	st.onePage = !s.onePageSince(ctx, f).IsZero()
 	return st, err
 }
 
@@ -578,6 +574,21 @@ func (s *Service) feedState(ctx context.Context, f core.ReleaseFeed) (feedState,
 // waits a full interval either way.
 func (s *Service) markPolled(ctx context.Context, f core.ReleaseFeed) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE availability_feeds SET polled_at=? WHERE source_id=? AND generation=?`, s.now().Unix(), f.ID, f.Generation)
+	return err
+}
+
+// notePagesUsedUp says in a feed's state, and once a day in the log, why its gap waits.
+func (s *Service) notePagesUsedUp(ctx context.Context, f core.ReleaseFeed) error {
+	day := s.now().UTC().Format(time.DateOnly)
+	if s.pagesUsedUp[f.ID] != day {
+		if s.pagesUsedUp == nil {
+			s.pagesUsedUp = map[string]string{}
+		}
+		s.pagesUsedUp[f.ID] = day
+		s.log.Info("a release feed had its requests for the day; its gap waits, new releases are still read", "source", logredact.IndexerRef(f.ID), "pages", s.used(ctx, feedPagesBucket(f.ID)))
+	}
+	reason := safeReason(core.ErrBudgetExhausted)
+	_, err := s.db.ExecContext(ctx, `UPDATE availability_feeds SET message=? WHERE source_id=? AND generation=? AND message<>?`, reason, f.ID, f.Generation, reason)
 	return err
 }
 

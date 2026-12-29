@@ -99,7 +99,7 @@ type guideWindowChannelMeta struct {
 
 func authEntryFromSource(src Source, now time.Time) authEntry {
 	if src.Disabled {
-		return authEntry{at: now, disabled: true}
+		return authEntry{at: now, exists: src.ID != "", disabled: true}
 	}
 	e := authEntry{
 		playbackMode:    src.PlaybackMode,
@@ -113,6 +113,11 @@ func authEntryFromSource(src Source, now time.Time) authEntry {
 		perHour:         max(src.TunesPerHour, 0),
 		unratedRating:   src.UnratedRating,
 		adultGroups:     map[string]bool{},
+		exists:          src.ID != "",
+		pluginOwned:     sourcePluginID(src) != "",
+		sourceKind:      strings.TrimSpace(src.Kind),
+		hasPlaylist:     src.HasPlaylist || strings.TrimSpace(src.Playlist) != "" || strings.TrimSpace(src.PlaylistURL) != "",
+		logoHosts:       liveTVSourceLogoHosts(src),
 	}
 	for _, g := range src.Groups {
 		if g.Adult {
@@ -304,7 +309,7 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 
 	auth := make(map[string]authEntry, len(sources))
 	for id, info := range sources {
-		if info.exists {
+		if info.exists || info.auth.unreadable != nil {
 			auth[id] = info.auth
 		}
 	}
@@ -332,14 +337,14 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 	var virtualEntries map[string]*virtualGuideSnapshot
 	var currentPersonal context.Context
 	var virtualPreparing bool
+	var unplanned map[string]bool
 	if len(virtualChannels) > 0 {
-		virtualEntries = s.guideWindowVirtualEntries(virtualChannels, epoch)
 		// The existing demand-driven maintenance loop publishes the shared
 		// guide. Window reads never wait for it or build a multi-day schedule.
-		for _, c := range virtualChannels {
-			if c.Enabled {
-				s.noteVirtualGuideDemand(c.ID, false)
-			}
+		s.noteLineupDemand(virtualChannels)
+		virtualEntries = s.guideWindowVirtualEntries(virtualChannels, epoch)
+		if len(s.wantPersonal(ctx, u, virtualChannels)) > 0 {
+			unplanned = s.personalMissing(ctx, u, virtualChannels)
 		}
 		if rated {
 			currentPersonal, err = s.withExportPersonalGuide(ctx, u, virtualChannels, now, now.Add(time.Second))
@@ -450,7 +455,7 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 		var nextChange time.Time
 		if c.Personal != nil {
 			guide, _ := ctx.Value(exportPersonalGuideKey{}).(exportPersonalGuide)
-			if _, prepared := guide.channels[c.ID]; !prepared {
+			if _, prepared := guide.channels[c.ID]; !prepared || unplanned[c.ID] {
 				virtualPreparing = true
 				continue
 			}
@@ -802,8 +807,13 @@ LEFT JOIN livetv_source_refresh r ON r.id=q.id`, args...)
 				if raw != nil {
 					src, _, derr := s.decodeSource(raw)
 					if derr != nil {
-						rows.Close()
-						return nil, derr
+						// One that is damaged, or whose key is lost, must not cost the others their
+						// guide. Its own channels get what is stored for them.
+						s.o.Logger.Debug("Live TV guide without a source that can't be opened", "source", id, "err", derr)
+						info.auth.unreadable = &sourceUnreadable{derr}
+						info.hasAnyGuideChannels = hasGuide
+						out[id] = info
+						continue
 					}
 					if src.ID == "" {
 						src.ID = id

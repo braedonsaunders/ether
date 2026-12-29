@@ -178,7 +178,7 @@ func (s *Session) waitClientRungWarmLocked(ctx context.Context, warm *adjacentRu
 	if warm.run != nil && (s.cur == warm.run || s.adjacentWarm == warm && warm.ctx.Err() == nil) {
 		return "", ""
 	}
-	if errors.Is(warm.launchErr, errHardwareCapacity) || errors.Is(warm.launchErr, ErrVAAPIToneCapacity) {
+	if errors.Is(warm.launchErr, errHardwareCapacity) {
 		return "warm_unavailable", "encoder_busy"
 	}
 	return "warm_unavailable", ""
@@ -247,7 +247,7 @@ func (s *Session) adjacentWarmTimeLocked(demand bool, replacing *adjacentRungWar
 	if !demand && now.Sub(s.lastAdjacentWarm) < adjacentWarmCooldown {
 		return time.Time{}, "cooldown"
 	}
-	if s.m.opts.cpuLoad != nil && s.m.opts.cpuLoad() >= vaapiHighCPU {
+	if s.m.opts.cpuLoad != nil && s.m.opts.cpuLoad() >= highCPULoad {
 		return time.Time{}, "cpu_high"
 	}
 	return now, ""
@@ -418,7 +418,7 @@ func (s *Session) startAdjacentWarm(ctx context.Context, warm *adjacentRungWarm,
 	}
 	warm.planning = true
 	s.wantTrack = warm.track
-	err := s.startRunAttemptLocked(ctx, warm.segment, false, false, false, false, nil, nil, warm)
+	err := s.startRunAttemptLocked(ctx, warm.segment, false, false, false, nil, nil, warm)
 	warm.launchErr = err
 	close(warm.launchDone)
 	if warm.planning {

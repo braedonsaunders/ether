@@ -2,7 +2,10 @@ package app
 
 import (
 	"context"
+	"net/http"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -12,10 +15,65 @@ import (
 // beginPageBuild counts a page that Ether is building as a waiting client: the
 // upgrade's copy and the other work after a start give way to it.
 func (a *App) beginPageBuild() func() {
+	a.pageBuilds.Add(1)
 	if a.sqliteReadGate == nil {
-		return func() {}
+		return func() { a.pageBuilds.Add(-1) }
 	}
-	return a.sqliteReadGate.ClientRequest()
+	done := a.sqliteReadGate.ClientRequest()
+	return func() { done(); a.pageBuilds.Add(-1) }
+}
+
+// countAsking counts the requests of an app that somebody sits in front of as pages that
+// are built, from their beginning to their end. On PostgreSQL nothing else sees them.
+func countAsking(surface string, pages *atomic.Int64, next http.Handler) http.Handler {
+	if pages == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if asksForPage(surface, r) {
+			ctx, done := countWaiting(r.Context(), func() func() { pages.Add(1); return func() { pages.Add(-1) } })
+			defer done()
+			r = r.WithContext(ctx)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// countWaiting enters a request into a count until done, but for the times in which it only
+// waits for late rows (core.DuringLateRows). A handler can go on after its request is over;
+// it doesn't come back into the count then.
+func countWaiting(ctx context.Context, enter func() (leave func())) (counted context.Context, done func()) {
+	var mu sync.Mutex
+	leave, away, over := enter(), false, false
+	pause := func() (back func()) {
+		mu.Lock()
+		defer mu.Unlock()
+		if away || over {
+			return func() {}
+		}
+		leave()
+		away = true
+		return func() {
+			mu.Lock()
+			defer mu.Unlock()
+			if away = false; !over {
+				leave = enter()
+			}
+		}
+	}
+	return core.WithWaitingCount(ctx, pause), func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if !away && !over {
+			leave()
+		}
+		over = true
+	}
+}
+
+// somebodyWaits reports that a page is being built or read for somebody.
+func (a *App) somebodyWaits() bool {
+	return a.pageBuilds.Load() > 0 || a.sqliteReadGate.ClientBusy() || frontend.HomeBuildsUnderWay()
 }
 
 const (
@@ -92,6 +150,11 @@ func (a *App) prepareLiveHomes(ctx context.Context) {
 	}
 	cfg := a.cfg.Read()
 	if !cfg.LiveTV.AppsOffered() || !a.livetv.Enabled() {
+		return
+	}
+	// It reads all channels and makes their guides. Somebody who opens Home meanwhile has
+	// theirs made at once.
+	if awaitQuiet(ctx, settledAfter, a.somebodyWaits) != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, aheadLimit)

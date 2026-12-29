@@ -39,6 +39,7 @@ type stalePreference struct {
 	reason           string
 	release          core.Release
 	transientAttempt bool
+	silent           bool // it sent nothing
 }
 
 type stalePreferKey struct {
@@ -244,7 +245,9 @@ func (m *Manager) noteStaleReleaseDetails(key core.RatingKey, release string, co
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := stalePreferKey{key, release}
+	silent := false
 	if old, ok := m.stalePrefers[k]; ok && now.Sub(old.at) < old.ttl {
+		silent = old.silent
 		// An Auto timeout must not turn a slot recovery cooldown into a
 		// hint a slot can ignore. A new recovery can supersede an Auto hint.
 		if !old.transientAttempt && transientAttempt ||
@@ -278,13 +281,14 @@ func (m *Manager) noteStaleReleaseDetails(key core.RatingKey, release string, co
 		reason:           reason,
 		release:          content,
 		transientAttempt: transientAttempt,
+		silent:           silent,
 	}
 	m.stalePrefers[k] = entry
 	return entry, true
 }
 
 func shouldRememberTransientOpenFailure(err error, fromResume bool) bool {
-	if err == nil || permanentSourceFailure(err) || errors.Is(err, errStartupArriving) {
+	if err == nil || permanentSourceFailure(err) || errors.Is(err, core.ErrPlaybackSourceArriving) || errors.Is(err, core.ErrSourceResting) {
 		return false
 	}
 	if errors.Is(err, core.ErrPlaybackSourceTimeout) || errors.Is(err, context.DeadlineExceeded) {
@@ -328,6 +332,15 @@ func (m *Manager) noteTransientAttemptFailure(key core.RatingKey, title *core.Ti
 	}
 	content := staleContentRelease(res)
 	m.noteStaleReleaseDetails(key, res.Release.ID, content, title, "", reason, slowSourceTTL, true)
+	if errors.Is(err, core.ErrPlaybackSourceTimeout) && !errors.Is(err, core.ErrPlaybackSourceArriving) {
+		m.mu.Lock()
+		k := stalePreferKey{key, res.Release.ID}
+		if entry, ok := m.stalePrefers[k]; ok {
+			entry.silent = true
+			m.stalePrefers[k] = entry
+		}
+		m.mu.Unlock()
+	}
 	if forgetter, ok := m.deps.Resolver.(interface {
 		ForgetTransientPick(core.RatingKey, core.Release)
 	}); ok {
@@ -349,6 +362,110 @@ func (m *Manager) notePreferenceStale(ctx context.Context, s *session, played, r
 func (m *Manager) forgetStalePrefersLocked(key core.RatingKey) {
 	for k := range m.stalePrefers {
 		if titleIncludes(key, k.key) {
+			delete(m.stalePrefers, k)
+		}
+	}
+}
+
+// titleHasBroken reports that a copy of the title could not be read.
+func (m *Manager) titleHasBroken(key core.RatingKey) bool {
+	_, broken := m.doubtOldChecks(context.Background(), key)
+	return broken
+}
+
+// NoteReleaseSilent notes a picked copy that was given up because it sent nothing, like one
+// that ran out of its time here. What a queue began to open of it ends too: the next press
+// would wait for the same silent open instead of asking the copy again.
+func (m *Manager) NoteReleaseSilent(user *core.User, key core.RatingKey, caps core.ClientCaps, release core.Release) {
+	m.noteTransientAttemptFailure(key, nil, &core.Resolution{Release: release}, core.ErrPlaybackSourceTimeout)
+	if user == nil || caps.ClientID == "" {
+		return
+	}
+	id := identity{userID: user.ID, clientID: caps.ClientID, key: key, surface: m.playbackSurface(string(caps.Protocol)), variant: release.ID, exact: true}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e := m.warm[id]
+	if e == nil || !e.arrival.nothingRead(time.Now()) {
+		return
+	}
+	select {
+	case <-e.done:
+	default:
+		m.removeWarmLocked(id)
+		e.cancelOpening()
+	}
+}
+
+// ReleaseSilent reports that this copy sent nothing in the last minutes.
+func (m *Manager) ReleaseSilent(key core.RatingKey, release string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.stalePrefers[stalePreferKey{key, release}]
+	return ok && entry.silent && m.now().Sub(entry.at) < entry.ttl
+}
+
+// copySilentLocked reports that a copy of the title sent nothing in the last minutes.
+// The caller holds m.mu.
+func (m *Manager) copySilentLocked(key core.RatingKey) bool {
+	for k, entry := range m.stalePrefers {
+		if k.key == key && entry.silent && m.now().Sub(entry.at) < entry.ttl {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) copySilent(key core.RatingKey) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.copySilentLocked(key)
+}
+
+// dropSilentFlights ends the opens of the title that everybody left and that read nothing.
+// They would go on for a while in case somebody asks again, and hold the connections the
+// good copy needs.
+func (m *Manager) dropSilentFlights(key core.RatingKey) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for fk, f := range m.flights {
+		if fk.id.key == key && f.waiters == 0 && !f.detached && f.fallbackWaiters == 0 && f.arrival != nil && f.arrival.nothingRead(time.Now()) {
+			m.cancelFlightLocked(fk, f)
+		}
+	}
+}
+
+// doubtOldChecks lets only checks count that ran after a copy of the title turned out to
+// be broken. It reports whether one did.
+func (m *Manager) doubtOldChecks(ctx context.Context, key core.RatingKey) (context.Context, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.copySilentLocked(key) {
+		ctx = core.WithSilentCopy(ctx)
+	}
+	if len(m.openFailures[key]) == 0 {
+		return ctx, false
+	}
+	return core.WithHealthSince(ctx, m.brokenAt[key]), true
+}
+
+// ForgetCopyFailures opens copies again that could not be read before and count as
+// whole now: those of the given releases, or all for nil.
+func (m *Manager) ForgetCopyFailures(releases []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if releases == nil {
+		clear(m.openFailures)
+		clear(m.brokenAt)
+		clear(m.stalePrefers)
+		return
+	}
+	for _, failed := range m.openFailures {
+		for _, id := range releases {
+			delete(failed, id)
+		}
+	}
+	for k := range m.stalePrefers {
+		if slices.Contains(releases, k.release) {
 			delete(m.stalePrefers, k)
 		}
 	}

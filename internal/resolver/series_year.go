@@ -197,8 +197,8 @@ func (s *Service) hasSeriesNamesakeTitle(ctx context.Context, showKey core.Ratin
 	if ok && now.Sub(v.at) < seriesYearTTL {
 		return v.conflict
 	}
-	if core.LocalResponse(ctx) {
-		return false
+	if core.LocalResponse(ctx) && !core.KeepWork(ctx) {
+		return false // a Play does not wait for the read
 	}
 	lookup, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()

@@ -25,7 +25,7 @@ func TestHomeLayoutChangeReachesOtherNode(t *testing.T) {
 	p := rpage(core.PageHome, prow(KindTrending, core.PlacementAuto, 0))
 	viewerOverride(&p, 1, p.Rows[0].ID, core.PlacementPinned, 2)
 	mustSavePage(t, h.e, p)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		got, _ := e2.Page(ctx, core.PageHome)
 		if len(got.Variants) == 1 && got.Variants[0].Viewer == 1 {

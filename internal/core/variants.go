@@ -331,7 +331,6 @@ type VersionIneligibilityCode string
 
 const (
 	VersionVideoTranscodingDisabled VersionIneligibilityCode = "video_transcoding_disabled"
-	VersionToneMapCapacity          VersionIneligibilityCode = "encoder_tonemap_capacity"
 	VersionEncoderUnavailable       VersionIneligibilityCode = "encoder_unavailable"
 	VersionNoCompatiblePath         VersionIneligibilityCode = "no_compatible_path"
 )

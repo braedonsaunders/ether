@@ -26,6 +26,9 @@ type candidate struct {
 	sourcePreferred    bool     // source routing deliberately selected this candidate as the leader
 	knownCachedHint    bool     // caller already knows this torrent candidate is cached on debrid
 	seasonEvidence     bool     // release names the requested season or episode of a named season
+	loose              bool     // a new film's copy under a name that fits only loosely
+	behind             bool     // a film's copy that counts only since the film is out for long
+	cinema             bool     // recorded in a cinema: doesn't show the film
 	identityWeak       bool     // shared title without evidence identifying this show
 	localFirst         bool     // a granted local file the owner plays before any fetched release
 	audioUnverified    bool     // required audio language is unverified in the release name (probe required)
@@ -106,6 +109,7 @@ func (s *Service) Close() error {
 		s.relSets.sweep.Stop()
 	}
 	s.relSets.mu.Unlock()
+	s.keepRounds.close()
 	s.clearVersionPrechecks()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	err := s.flushBookkeeping(ctx)
@@ -140,12 +144,12 @@ func (s *Service) optimisticCheck(r core.Release, nzb []byte) {
 			s.rememberExecutableRelease(ctx, r)
 			return
 		}
-		ok, _, err := s.checkHealthCachedKeys(ctx, r.ID, s.allVerificationKeys(r, extraKeys...), nzb)
+		ok, _, err := s.checkHealthCachedKeys(ctx, r.ID, s.checkKeys(r, nzb, extraKeys...), nzb)
 		if ctx.Err() != nil {
 			return
 		}
 		if (!ok && err == nil) || permanentFailure(err) {
-			_ = s.MarkBad(ctx, r.ID, "optimistic background health check failed")
+			_ = s.MarkUnreadable(ctx, r, nzb, "optimistic background health check failed")
 		}
 	}()
 }
@@ -521,6 +525,9 @@ func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr 
 	// With a preferred audio language the first copy runs alone. Once it has
 	// failed, the next ones share the places of any other Play.
 	share := width == 1 && ownerRace != 1 && languagePlay(ctx)
+	if share && len(cands) > 0 && plainUsenet(cands[0].rel) && cands[0].keys.addonOrder == 0 {
+		return s.validateRankedFrom(ctx, cands, 0, tr)
+	}
 	if share {
 		places := newCheckPlaces(ctx, coldPlayCheckWidth(ownerRace))
 		places.enter(true)
@@ -659,7 +666,7 @@ func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr 
 				if v.healthChecked && !v.healthCached && v.stagedHealth == nil {
 					// A real check always counts, even when a coarse clock
 					// (Windows) measured it as taking no time.
-					s.markVerifiedKeys(ctx, s.allVerificationKeys(cands[v.index].rel, v.extraContentKeys...))
+					s.markVerifiedKeys(ctx, s.checkKeys(cands[v.index].rel, v.nzb, v.extraContentKeys...))
 					s.noteStartup(cands[v.index].rel, max(v.fetchDuration+v.healthDuration, time.Microsecond))
 				}
 				s.recordReputation(ctx, cands[v.index].rel.Indexer, true)

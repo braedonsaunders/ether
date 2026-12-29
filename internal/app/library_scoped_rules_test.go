@@ -61,10 +61,11 @@ func checkLibraryScopedHideRules(t *testing.T, membership bool) {
 		t.Fatal(err)
 	}
 	a, err := New(ctx, Options{
-		DataDir:    dir,
-		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-		plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}},
-		diskUsage:  func() (int64, int64, error) { return 1 << 40, 1 << 39, nil },
+		DataDir:        dir,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		plextvHTTP:     &http.Client{Transport: fakePlexTVTransport{}},
+		diskUsage:      func() (int64, int64, error) { return 1 << 40, 1 << 39, nil },
+		searchInMemory: true,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -103,7 +103,11 @@ func (b *broadcast) channelWork(step pictureStep) transcode.ChannelWork {
 	if step.optional {
 		kind = transcode.ChannelWorkOptional
 	}
-	return transcode.ChannelWork{Kind: kind, Codec: pictureCodec(step.height), Height: step.height, WorkingHeight: b.format.Height, FPSNum: b.format.FPSNum, FPSDen: b.format.FPSDen}
+	work := transcode.ChannelWork{Kind: kind, Codec: pictureCodec(step.height), Height: step.height, WorkingHeight: b.format.Height, FPSNum: b.format.FPSNum, FPSDen: b.format.FPSDen}
+	if step.faster && work.FPSNum > 30*work.FPSDen {
+		work.FPSDen *= 2 // see transcode.RetuneStep
+	}
+	return work
 }
 
 // stepChange is one requested bitrate. done closes once it applied or failed.
@@ -235,7 +239,11 @@ const reducedHold = 10 * time.Second
 // wantLocked is what r should encode, given everyone watching it.
 func (b *broadcast) wantLocked(r *broadcastRendition, busy bool) pictureStep {
 	want := r.own
-	if busy && b.isFull(r) {
+	switch {
+	case !busy:
+	case !b.shared():
+		want.kbps = min(want.kbps, max(2000, want.kbps*5/8))
+	case b.isFull(r):
 		want = b.steps().busy
 	}
 	want.faster = busy
@@ -381,19 +389,22 @@ func (b *broadcast) spareLocked() *broadcastRendition {
 type pictureSample struct {
 	speed     float64 // ffmpeg's average since it started; 0 unknown
 	repeating bool    // the output repeats pictures because this encoder is behind
+	repeats   int     // pictures repeated so far
 	backlog   int     // ticks waiting for the encoder
 	seq       int64   // newest finished segment
 	lag       time.Duration
+	provider  bool // whose own pauses make segments late as well
 	segment   time.Duration
 	fps       int
 }
 
 const (
-	pictureSlowAfter  = 5 * time.Second
-	pictureSettle     = 10 * time.Second
-	pictureReturn     = time.Minute
-	pictureReturnMax  = 10 * time.Minute
-	pictureReturnFail = 2 * time.Minute // a step down this soon after a return makes it a failed one
+	pictureSlowAfter   = 5 * time.Second
+	pictureRepeatLooks = 11 // ten seconds
+	pictureSettle      = 10 * time.Second
+	pictureReturn      = time.Minute
+	pictureReturnMax   = 10 * time.Minute
+	pictureReturnFail  = 2 * time.Minute // a step down this soon after a return makes it a failed one
 )
 
 // pictureHealth turns samples into step-down and return decisions.
@@ -401,6 +412,7 @@ type pictureHealth struct {
 	slowSince, healthySince, settled, raised time.Time
 	wait                                     time.Duration
 	backlog, late                            int
+	repeats                                  []int // at the last looks, one a second
 	lateSeq                                  int64
 }
 
@@ -412,7 +424,7 @@ func (h *pictureHealth) observe(now time.Time, s pictureSample) (down, up bool) 
 	h.backlog = s.backlog
 	if s.seq != h.lateSeq {
 		h.lateSeq = s.seq
-		if s.segment > 0 && s.lag > s.segment/2 {
+		if !s.provider && s.segment > 0 && s.lag > s.segment/2 {
 			h.late++
 		} else {
 			h.late = 0
@@ -420,9 +432,18 @@ func (h *pictureHealth) observe(now time.Time, s pictureSample) (down, up bool) 
 	}
 	if now.Before(h.settled) {
 		// The change itself holds up one segment.
-		h.slowSince, h.late, h.healthySince = time.Time{}, 0, now
+		h.slowSince, h.late, h.healthySince, h.repeats = time.Time{}, 0, now, nil
 		return false, false
 	}
+	// A repeated picture lets the encoder catch up, so the repeating itself goes on and
+	// off several times a second. What counts is how many there were: a tenth of the last
+	// ten seconds is too many.
+	h.repeats = append(h.repeats, s.repeats)
+	if n := len(h.repeats); n > 1 && s.repeats > h.repeats[n-2] {
+		h.healthySince = now
+	}
+	h.repeats = h.repeats[max(0, len(h.repeats)-pictureRepeatLooks):]
+	often := s.repeats-h.repeats[0] > s.fps
 	if s.repeating || s.speed > 0 && s.speed < 0.98 && growing {
 		if h.slowSince.IsZero() {
 			h.slowSince = now
@@ -436,7 +457,7 @@ func (h *pictureHealth) observe(now time.Time, s pictureSample) (down, up bool) 
 	if h.healthySince.IsZero() {
 		h.healthySince = now
 	}
-	if h.late >= 2 || !h.slowSince.IsZero() && now.Sub(h.slowSince) >= pictureSlowAfter {
+	if often || h.late >= 2 || !h.slowSince.IsZero() && now.Sub(h.slowSince) >= pictureSlowAfter {
 		return true, false
 	}
 	return false, now.Sub(h.healthySince) >= h.wait
@@ -461,12 +482,12 @@ func (h *pictureHealth) returned(now time.Time) {
 func (h *pictureHealth) refused(now time.Time) { h.healthySince = now }
 
 func (h *pictureHealth) settle(now time.Time) {
-	h.settled, h.slowSince, h.late, h.healthySince = now.Add(pictureSettle), time.Time{}, 0, now
+	h.settled, h.slowSince, h.late, h.healthySince, h.repeats = now.Add(pictureSettle), time.Time{}, 0, now, nil
 }
 
 func (b *broadcast) samplePicture(r *broadcastRendition) pictureSample {
-	s := pictureSample{segment: b.segment, fps: b.format.FPSNum / max(1, b.format.FPSDen)}
-	s.repeating, s.backlog = r.queue.pressure()
+	s := pictureSample{provider: !b.shared(), segment: b.segment, fps: b.format.FPSNum / max(1, b.format.FPSDen)}
+	s.repeating, s.repeats, s.backlog = r.queue.pressure()
 	if source, ok := r.encoder.(interface{ RealtimeSpeed() float64 }); ok {
 		s.speed = source.RealtimeSpeed()
 	}
@@ -478,14 +499,17 @@ func (b *broadcast) samplePicture(r *broadcastRendition) pictureSample {
 	return s
 }
 
-func (q *broadcastFrameQueue) pressure() (repeating bool, backlog int) {
+func (q *broadcastFrameQueue) pressure() (repeating bool, repeats, backlog int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.repeating, len(q.frames) - q.head
+	return q.repeating, q.repeats, len(q.frames) - q.head
 }
 
 // watchPicture keeps one encoder at the bitrate it should have, for its lifetime.
 func (b *broadcast) watchPicture(ctx context.Context, r *broadcastRendition) {
+	if !b.shared() {
+		r.health.settle(time.Now()) // it stays lighter, so a slow start must not count
+	}
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
@@ -563,7 +587,8 @@ func (b *broadcast) stepPicture(now time.Time, r *broadcastRendition, sample pic
 	switch {
 	case down || yielding:
 		busy = true
-	case up:
+	case up && b.shared():
+		// A provider's channel stays lighter for as long as it runs.
 		busy = false
 	}
 	want := b.wantLocked(r, busy)

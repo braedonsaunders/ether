@@ -391,7 +391,7 @@ func (i *instance) playback(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	clientOpening := item != 0 && (b.Client.HLS || b.Client.MSE)
-	plan, e := i.host.Sessions.Plan(r.Context(), frontend.PlanRequest{Protocol: "vela", Viewer: v, Device: requestDevice(r), Item: item, Channel: b.ChannelID, Multiview: mvTarget, Version: b.VersionID, Caps: declared.Client, VelaClientOpening: clientOpening, Intent: frontend.PlayIntent{StartOver: item != 0 && b.PositionSeconds != nil && *b.PositionSeconds == 0, Options: options, AudioSet: audioSet, SubtitleSet: subtitleSet, Position: pos, ExactVersion: b.VersionID != "", AllowVersionFallback: true, KeepVersion: b.VersionID != "", AllowTranscoding: b.AllowTranscode, DeclaredCaps: true, OriginalPlayback: b.Client.OriginalPlayback, Queued: b.Queued && b.TitleID != "", ViewerPlay: true, AdaptiveHLS: b.Client.Features.AdaptiveHLS}})
+	plan, e := i.host.Sessions.Plan(r.Context(), frontend.PlanRequest{Protocol: "vela", Viewer: v, Device: requestDevice(r), Item: item, Channel: b.ChannelID, Multiview: mvTarget, Version: b.VersionID, Caps: declared.Client, VelaClientOpening: clientOpening, Intent: frontend.PlayIntent{StartOver: item != 0 && b.PositionSeconds != nil && *b.PositionSeconds == 0, Options: options, AudioSet: audioSet, SubtitleSet: subtitleSet, Position: pos, ExactVersion: b.VersionID != "", AllowVersionFallback: true, AllowTranscoding: b.AllowTranscode, DeclaredCaps: true, OriginalPlayback: b.Client.OriginalPlayback, Queued: b.Queued && b.TitleID != "", ViewerPlay: true, AdaptiveHLS: b.Client.Features.AdaptiveHLS}})
 	if e != nil {
 		e = i.host.UnreleasedPlaybackError(r.Context(), frontend.ItemRequest{Viewer: v, Device: requestDevice(r), Key: item}, i.serverNow(), e)
 		if b.VersionID != "" && errors.Is(e, frontend.ErrNotFound) {
@@ -620,8 +620,6 @@ func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *fro
 				p["loudness"] = loudnessWire(l)
 			}
 		}
-	} else if b.ChannelID == "" {
-		i.setVideoLoudness(p, s.Item, plan.Media, plan.Decision.AudioStream)
 	}
 	if plan.Media.Duration <= 0 {
 		delete(p, "durationSeconds")
@@ -1423,7 +1421,6 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		}
 		if audio != nil {
 			s.plan["selectedAudioTrackId"] = b.AudioTrackID
-			i.setVideoLoudness(s.plan, s.item, s.media, *audio)
 		}
 		s.setSubtitleSelection(desired, subID)
 		s.invalidatePrepared(path)
@@ -1587,7 +1584,6 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		} else {
 			delete(s.plan, "selectedAudioTrackId")
 		}
-		i.setVideoLoudness(s.plan, s.item, plan.Media, plan.Decision.AudioStream)
 		s.setSubtitleSelection(plan.SubtitleStream(), selectedSub)
 		s.plan["chapters"] = chapters(plan.Media)
 		setSkipMarkers(s.plan, markers)

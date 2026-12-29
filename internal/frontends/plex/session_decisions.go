@@ -99,7 +99,7 @@ func (s *Server) admitStart(w http.ResponseWriter, r *http.Request) *http.Reques
 			if strings.HasSuffix(r.URL.Path, "/start.m3u8") {
 				return r // use the completed decision, if any, under the owner gate
 			}
-			writePlaybackStatus(w, http.StatusBadRequest)
+			s.refuseLateStart(w, r, pr, &p, "delivery_stopped")
 			return nil
 		}
 		if tt := chi.URLParam(r, "ttype"); tt != "video" && tt != "music" && tt != "audio" {
@@ -125,7 +125,7 @@ func (s *Server) admitStart(w http.ResponseWriter, r *http.Request) *http.Reques
 				return nil
 			}
 		}
-		s.log.Info("start playback failed", "key", p.key, "reason", playbackMessage(err), "err", err, "decision", "implicit")
+		s.log.Info("start playback failed", "key", p.key, "reason", s.logReason(pr, err), "err", err, "decision", "implicit")
 		s.writeStartErr(w, r, pr, err)
 		return nil
 	}

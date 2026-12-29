@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -181,10 +182,12 @@ func TestGateOpenAndCloseDrains(t *testing.T) {
 	g, _ := newGate(t)
 	release := make(chan struct{})
 	entered := make(chan struct{})
+	var finished atomic.Bool
 	g.Open(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/slow" {
 			close(entered)
 			<-release
+			finished.Store(true)
 		}
 		w.Write([]byte("app"))
 	}))
@@ -196,12 +199,9 @@ func TestGateOpenAndCloseDrains(t *testing.T) {
 	}
 	go get(g, "GET", "/slow")
 	<-entered
-	closed := make(chan struct{})
-	go func() { g.Close(context.Background()); close(closed) }()
-	time.Sleep(20 * time.Millisecond)
 	select {
-	case <-closed:
-		t.Fatal("Close returned with a request in flight")
+	case <-g.BeginClose():
+		t.Fatal("the gate is idle with a request in flight")
 	default:
 	}
 	// New requests already see the stopping server.
@@ -211,21 +211,27 @@ func TestGateOpenAndCloseDrains(t *testing.T) {
 	if s := status(t, g); s.Phase != PhaseStopping {
 		t.Fatalf("phase while stopping = %s", s.Phase)
 	}
+	early := make(chan bool)
+	go func() { g.Close(context.Background()); early <- !finished.Load() }()
 	close(release)
 	select {
-	case <-closed:
-	case <-time.After(2 * time.Second):
+	case early := <-early:
+		if early {
+			t.Fatal("Close returned with a request in flight")
+		}
+	case <-time.After(time.Minute):
 		t.Fatal("Close did not return after the request finished")
 	}
 	// A deadline bounds the wait.
-	g.Open(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	streaming := make(chan struct{})
+	g.Open(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { close(streaming); <-r.Context().Done() }))
 	ctx, cancel := context.WithCancel(context.Background())
 	req := httptest.NewRequest("GET", "/stream", nil).WithContext(ctx)
 	go g.ServeHTTP(httptest.NewRecorder(), req)
-	time.Sleep(10 * time.Millisecond)
-	short, done := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer done()
-	g.Close(short)
+	<-streaming
+	over, done := context.WithCancel(context.Background())
+	done()
+	g.Close(over)
 	cancel()
 }
 

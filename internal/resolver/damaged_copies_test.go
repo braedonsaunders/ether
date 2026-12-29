@@ -48,6 +48,19 @@ func (h *copyHealth) Check(ctx context.Context, nzb []byte) (bool, error) {
 	// The real check runs its steps in contexts of their own.
 	step, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// It is slow, not silent: it answers all the time.
+	tick := time.NewTicker(300 * time.Millisecond)
+	defer tick.Stop()
+	go func() {
+		for {
+			select {
+			case <-tick.C:
+				core.NoteProviderAnswer(ctx)
+			case <-step.Done():
+				return
+			}
+		}
+	}()
 	select {
 	case <-time.After(state.after):
 		return state.err == nil, state.err

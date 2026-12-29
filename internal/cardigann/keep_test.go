@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/newznab"
 )
@@ -378,4 +379,64 @@ func TestKeepSiteDeparture(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A site is charged two requests at most by a search with few, however many
+// pages its definition reads for one query, and never for another title.
+func TestKeepFewRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ids      bool
+		tvPaths  int
+		finds    string
+		requests int
+	}{
+		{"by id, then by title", true, 1, "", 2},
+		{"found by id", true, 1, "tt0000009", 1},
+		{"no ids", false, 1, "", 1},
+		{"three pages for a query", false, 3, "", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			def := loadDef(t, "public.yml")
+			def.RequestDelay, def.Search.KeywordsFilters = 0, nil
+			if tc.ids {
+				def.Caps.Modes["tv-search"] = append(def.Caps.Modes["tv-search"], "imdbid")
+			}
+			for range tc.tvPaths - 1 {
+				def.Search.Paths = append(def.Search.Paths, def.Search.Paths[len(def.Search.Paths)-1])
+			}
+			r := testRunner(t, def, "https://fakepublic.invalid/", runnerSetup{})
+			var asked []string
+			r.http.client.Transport = keepTransport(func(req *http.Request) (*http.Response, error) {
+				q := req.URL.Query().Get("search")
+				asked = append(asked, q)
+				w := httptest.NewRecorder()
+				row := ""
+				if tc.finds != "" && q == tc.finds {
+					row = `<tr><td><a href="?cat=2">TV</a></td><td><a class="title" href="/d/1">Signal.S01.COMPLETE.1080p</a><a href="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567">dl</a></td><td class="size">8 GB</td><td class="seeders">9</td><td class="leechers">1</td></tr>`
+				}
+				w.WriteString(`<table id="torrents"><tbody>` + row + `</tbody></table>`)
+				return w.Result(), nil
+			})
+			c := newznab.New(config.Indexer{ID: "site", Name: "Site", Kind: config.IndexerKindCardigann, Definition: "fakepublic", Protocol: "torrent", Enabled: true, UnlimitedDailyLimit: true}, nil,
+				newznab.Options{Backend: func(config.Indexer) (newznab.Backend, error) { return backend{r: r}, nil }})
+			keep := core.WithIndexerPurpose(core.WithKeptBackground(t.Context()), core.IndexerPurposeKeep)
+			ctx, coverage := core.WithSearchCoverage(core.WithFewRequests(keep))
+			ctx, answers := core.WithSourceAnswers(ctx)
+			req := core.SearchRequest{Type: core.TypeEpisode, Title: "Signal", OriginalTitle: "Signaal", Season: 1, IDs: core.IDs{IMDB: "tt0000009"}}
+			rows, err := c.Search(ctx, req)
+			if err != nil || (len(rows) > 0) != (tc.finds != "") || coverage.Incomplete() || !answers.Answered() {
+				t.Errorf("%d rows, %v, incomplete %v, answered %v", len(rows), err, coverage.Incomplete(), answers.Answered())
+			}
+			if len(asked) != tc.requests || slices.Contains(asked, "Signaal S01") {
+				t.Errorf("asked %q, want %d requests", asked, tc.requests)
+			}
+			if tc.finds == "" {
+				asked = nil
+				if _, err := c.Search(keep, req); err != nil || !slices.Contains(asked, "Signaal S01") {
+					t.Errorf("a full search after it asked %q, %v", asked, err)
+				}
+			}
+		})
+	}
 }

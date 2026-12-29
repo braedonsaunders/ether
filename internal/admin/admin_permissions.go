@@ -1,12 +1,14 @@
 package admin
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/admins"
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 func (h *Handler) admitAdministrator(r *http.Request, actorID int64, role admins.Role) bool {
@@ -48,17 +50,28 @@ func (h *Handler) admitAdministrator(r *http.Request, actorID int64, role admins
 	// The viewer workspace must never let a delegated role change the server
 	// owner or bypass the checks on administrator membership.
 	id, err := strconv.ParseInt(target, 10, 64)
-	if err != nil || id <= 0 || (!read && id == actorID) || h.deps.ActiveViewer == nil {
+	if err != nil || id <= 0 || (!read && id == actorID) {
 		return false
 	}
-	viewer, err := h.deps.ActiveViewer(r.Context(), id)
-	if err != nil || viewer == nil || viewer.IsOwner {
+	return MayTarget(r.Context(), h.deps.ActiveViewer, h.deps.Admins, id, !read)
+}
+
+// MayTarget is whether an administrator who is not the owner may see what is another
+// viewer's, or change it: nobody the owner's, and nobody changes another
+// administrator's. It is the one rule for the viewer pages and for what else is of a
+// viewer. What cannot be read is refused.
+func MayTarget(ctx context.Context, viewer func(context.Context, int64) (*core.User, error), roles *admins.Store, id int64, change bool) bool {
+	if viewer == nil || roles == nil {
 		return false
 	}
-	if read {
+	u, err := viewer(ctx, id)
+	if err != nil || u == nil || u.IsOwner {
+		return false
+	}
+	if !change {
 		return true
 	}
-	_, err = h.deps.Admins.RoleOf(r.Context(), id)
+	_, err = roles.RoleOf(ctx, id)
 	return errors.Is(err, admins.ErrNotFound)
 }
 

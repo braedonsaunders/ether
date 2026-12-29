@@ -73,8 +73,8 @@ func TestDecodeCapabilityGraphs(t *testing.T) {
 }
 
 // Cold/warm admission and bounded waiting are coupled:
-// the first HDR run must neither stall nor assume support, and a later run may
-// use only the exact device/profile/chroma result, including after a restart.
+// the first HDR run must not stall and tries the card, and a later run uses the
+// exact device/profile/chroma result, including after a restart.
 func TestDecodeToneMapAdmission(t *testing.T) {
 	for _, tc := range []struct{ accel, hw string }{{AccelVideoToolbox, "videotoolbox"}, {AccelNVENC, "cuda"}, {AccelQSV, "qsv"}} {
 		for _, dv := range []int{0, 5, 7, 8} {
@@ -93,9 +93,8 @@ func TestDecodeToneMapAdmission(t *testing.T) {
 				c := newDecodeProbeCache(main10ProbeRunner(nil), "ffmpeg", "ffprobe", t.TempDir(), map[string]bool{"libx265": true})
 				defer c.close()
 				s.Features.decode = c
-				// Before the demand budget, identical lab facts choose software decode.
-				if s.canGPUDecode() {
-					t.Fatal("cold cache admitted unverified decode")
+				if !s.canGPUDecode() {
+					t.Fatal("a format that nobody has tested is not tried on the card")
 				}
 				args := buildArgs(s)
 				mustContain(t, args, "-hwaccel "+tc.hw, "-c:v h264_"+tc.accel, "tonemapx=", "scale=1280:720")
@@ -383,8 +382,7 @@ func TestCompleteDecodeKey(t *testing.T) {
 
 // #1742: a 4K HEVC Main10 file whose stored facts came from Radarr (no profile,
 // no pixel format) decodes on the GPU once the GPU has passed the Main10 decode
-// probe. A refusal at runtime keeps that file on software decode without
-// withdrawing the Main10 verdict every other file relies on.
+// probe.
 func TestIndexedSourceUsesStoredDecodeCapability(t *testing.T) {
 	hw := core.HWAccel{Name: AccelVAAPI, Device: "/dev/dri/renderD128", Encoders: []string{"h264_vaapi"}}
 	cache := newDecodeProbeCache(nil, "ffmpeg", "ffprobe", t.TempDir(), nil)
@@ -400,31 +398,6 @@ func TestIndexedSourceUsesStoredDecodeCapability(t *testing.T) {
 	s.Features.decode = cache
 	if !s.canGPUDecode() {
 		t.Fatal("indexed HEVC Main10 source was refused GPU decode")
-	}
-
-	m := &Manager{}
-	m.rememberUnsupportedSource(s, "local-file:7")
-	if !cache.supports(hw, &main10DecodeSample) || !s.canGPUDecode() {
-		t.Fatal("a refusal of an assumed-chroma source withdrew the shared Main10 verdict")
-	}
-	if _, ok := m.softwareDecodeReleases.Load("local-file:7"); !ok {
-		t.Fatal("the refused release was not kept on software decode")
-	}
-	spec := s
-	m.guardDecode(&spec, "local-file:7")
-	if !spec.SoftwareDecode {
-		t.Fatal("next session of the refused release still tries hardware decode")
-	}
-
-	// An ffprobed source with known chroma still records the format verdict.
-	probed := runSpec{Accel: hw, Info: core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", Profile: "Main 10", PixelFormat: "yuv420p10le", BitDepth: 10}}}}
-	probed.Features.decode = cache
-	m.rememberUnsupportedSource(probed, "local-file:8")
-	if cache.supports(hw, &main10DecodeSample) {
-		t.Fatal("a refusal of a fully probed source was not remembered for its format")
-	}
-	if _, ok := m.softwareDecodeReleases.Load("local-file:8"); ok {
-		t.Fatal("a format-level refusal was also pinned to the release")
 	}
 }
 

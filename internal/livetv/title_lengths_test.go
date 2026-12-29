@@ -127,7 +127,7 @@ func TestLengthsLearnedOneByOne(t *testing.T) {
 		}
 	}
 	short := c
-	short.lengths = newTitleLengths(placed, []loopPlace{{half.Start.UnixMilli(), int(half.Item.Key-core.MovieKey(1)) % 5, loopOrder(c.Items)}}, "short")
+	short.lengths = newTitleLengths(placed, []loopPlace{{half.Start.UnixMilli(), int(half.Item.Key-core.MovieKey(1)) % 5, loopOrder(refsOf(c.Items))}}, "short")
 	if got, want := airingsOf(Schedule(short, half.Start, at)), aired[30:]; !slices.Equal(got, want) {
 		t.Fatalf("from a place in the list: %v, want %v", got, want)
 	}
@@ -161,7 +161,7 @@ func BenchmarkScheduleWithLengths(b *testing.B) {
 		rows[c.Items[i*7].Key] = []titleLength{{now.Add(-time.Duration(i) * 24 * time.Hour).UnixMilli(), 23 * 60_000, 0}}
 	}
 	run("300 changes", newTitleLengths(rows, nil, ""))
-	run("300 changes, placed", newTitleLengths(rows, []loopPlace{{now.Add(-time.Hour).UnixMilli(), 17, loopOrder(c.Items)}}, ""))
+	run("300 changes, placed", newTitleLengths(rows, []loopPlace{{now.Add(-time.Hour).UnixMilli(), 17, loopOrder(refsOf(c.Items))}}, ""))
 }
 
 // A whole day of every kind of channel, with everything that takes air time. The

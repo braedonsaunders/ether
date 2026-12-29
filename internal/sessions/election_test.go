@@ -96,7 +96,7 @@ func testConcurrentOpenElectsOneDeviceSessionAcrossNodes(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO plex_sessions(id,node_id,user_id,session_key,data,updated_at) VALUES(?,?,?,?,?,?)`, "legacy", "old-node", viewer.ID, 1000, `{}`, time.Now().UnixMilli()); err != nil {
 		t.Fatalf("old-shape writer rejected: %v", err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		a.mu.Lock()
 		na := len(a.sessions)

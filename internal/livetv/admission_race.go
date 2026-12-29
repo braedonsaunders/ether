@@ -1,9 +1,12 @@
 package livetv
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -34,6 +37,9 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 		info        *core.MediaInfo
 		startBudget time.Duration
 		err         error
+		// It sent without a keyframe that Ether can see, and is counted in left
+		// already. The last input is tried all the same.
+		gaveWay, last bool
 
 		sourceOpenElapsed, probeElapsed, pictureElapsed time.Duration
 	}
@@ -61,6 +67,10 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 		deadlineMu.Unlock()
 	}
 
+	// The inputs that have not failed. The last one is tried even without a
+	// keyframe that Ether can see.
+	var left atomic.Int32
+	left.Store(int32(len(candidates)))
 	results := make(chan result, 3)
 	pending := append([]StreamSource(nil), candidates...)
 	active := map[string]int{}
@@ -69,8 +79,28 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 	var failures []TuneInputFailure
 	var last error = core.ErrNotAvailable
 	silent, radio := false, false
-	for len(pending) > 0 || running > 0 {
-		for winner == nil && life.Err() == nil && running < 3 {
+	// Every input is asked for a place before the viewer waits for one, once for all.
+	var full []StreamSource
+	var waitUntil time.Time
+	waited, faulty := false, false
+	var unseen *StreamSource // the first that gave way
+	lastTried := false
+	for len(pending) > 0 || running > 0 || (len(full) > 0 && !waited || unseen != nil && !lastTried) && winner == nil && ctx.Err() == nil {
+		if len(pending) == 0 && running == 0 && (len(full) == 0 || waited) {
+			// The others don't work, so it is the last one after all.
+			pending = []StreamSource{*unseen}
+			failures = slices.DeleteFunc(failures, func(f TuneInputFailure) bool { return f.Input == unseen.ID })
+			unseen = nil
+			left.Store(1)
+			restoreProbe(steadyProbeBudget)
+		} else if len(pending) == 0 && running == 0 {
+			waited = true
+			pending, full = full, nil
+			waitUntil = time.Now().Add(s.longestSlotWait(ctx, c, pending))
+			restoreProbe(steadyProbeBudget)
+		}
+		// An input that waits for a place opens nothing yet, so all of them may wait.
+		for winner == nil && life.Err() == nil && (running < 3 || waited) {
 			if remainingProbe() < steadyMinRemainingProbe {
 				if len(candidates) > 0 && len(failures) == 0 && errors.Is(last, core.ErrNotAvailable) {
 					last = context.DeadlineExceeded
@@ -116,11 +146,13 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 			}
 			active[account]++
 			running++
+			admission := context.WithValue(life, providerWaitKey{}, waitUntil)
 			go func(src StreamSource, account string, serial bool) {
 				started := time.Now()
 				var link *steadyLink
 				var sourceOpenElapsed, probeElapsed, pictureElapsed, startBudget time.Duration
 				var info *core.MediaInfo
+				gaveWay, last := false, false
 				defer func() {
 					if recover() != nil {
 						link.close(s)
@@ -138,7 +170,7 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 					openCtx, stopOpen := context.WithTimeout(life, openBudget)
 					opened := time.Now()
 					var err error
-					link, err = s.linkSteadySourceWithState(openCtx, c, src, "broadcast-"+c.ID+"-admit-"+randomID(), s.latencyPolicy().TargetLatency()+s.latencyPolicy().SegmentDuration(), direct, manifest, life)
+					link, err = s.linkSteadySourceWithState(openCtx, c, src, "broadcast-"+c.ID+"-admit-"+randomID(), s.latencyPolicy().TargetLatency()+s.latencyPolicy().SegmentDuration(), direct, manifest, admission)
 					sourceOpenElapsed += time.Since(opened)
 					stopOpen()
 					if err != nil {
@@ -174,11 +206,15 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 					if len(candidates) == 1 {
 						probeBudget += liveSampleBudget
 					}
-					probeCtx, stopProbe := context.WithTimeout(life, probeBudget)
+					rem = remainingProbe()
 					probeStarted := time.Now()
-					info, err = s.probeSteadyLink(probeCtx, sniffBudget, c, link)
-					probeElapsed += time.Since(probeStarted)
-					stopProbe()
+					var waited time.Duration
+					info, waited, err = s.probeSteadyLink(life, sniffBudget, probeBudget, c, link, func() bool {
+						gaveWay, last = true, left.Add(-1) == 0
+						return last
+					})
+					probeElapsed += time.Since(probeStarted) - waited
+					restoreProbe(rem - probeElapsed)
 					if err != nil {
 						return err
 					}
@@ -191,7 +227,7 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 					return err
 				}()
 				s.logger().Debug("live admission input finished", "channel", c.ID, "input", src.ID, "elapsed", time.Since(started), "source_open_elapsed", sourceOpenElapsed, "probe_elapsed", probeElapsed, "first_picture_elapsed", pictureElapsed, "success", err == nil)
-				results <- result{src: src, account: account, link: link, info: info, startBudget: startBudget, err: err,
+				results <- result{src: src, account: account, link: link, info: info, startBudget: startBudget, err: err, gaveWay: gaveWay, last: last,
 					sourceOpenElapsed: sourceOpenElapsed, probeElapsed: probeElapsed, pictureElapsed: pictureElapsed}
 			}(src, account, serial)
 		}
@@ -218,7 +254,19 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 			pending = nil
 			continue
 		}
+		ours := false
+		if r.link != nil && r.err != nil {
+			h, known := s.inputHealth(r.link.ss)
+			ours = known && h.sending() && endedByOurLimit(Diagnose("source_start", r.err), len(candidates) == 1)
+		}
 		r.link.close(s)
+		lastTried = lastTried || r.last
+		if r.gaveWay && !r.last && unseen == nil {
+			unseen = &r.src
+		}
+		if !r.gaveWay && (r.err == nil || !errors.Is(r.err, ErrProviderBusy) || waited) {
+			left.Add(-1)
+		}
 		if r.err == nil && r.info != nil && len(r.info.Streams) > 0 {
 			if r.info.Video() == nil {
 				radio = true
@@ -230,9 +278,30 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 		if r.err == nil {
 			r.err = core.ErrNotAvailable
 		}
-		last = r.err
+		if errors.Is(r.err, ErrProviderBusy) {
+			if !waited {
+				full = append(full, r.src)
+				if r.gaveWay {
+					left.Add(1)
+				}
+				continue
+			}
+			// The others of this account wait for the same place.
+			pending = slices.DeleteFunc(pending, func(src StreamSource) bool {
+				same := r.account != "" && cmp.Or(src.AuthSourceID, c.SourceID) == r.account
+				if same {
+					left.Add(-1)
+					failures = append(failures, inputFailure(src.ID, r.err))
+				}
+				return same
+			})
+		}
+		// A fault says more of the channel than an input that is only full.
+		if busy := errors.Is(r.err, ErrProviderBusy); !busy || !faulty {
+			last, faulty = r.err, !busy
+		}
 		failures = append(failures, inputFailure(r.src.ID, r.err))
-		if !errors.Is(r.err, ErrProviderBusy) && !errors.Is(r.err, ErrProviderPaced) && !errors.Is(r.err, ErrProviderAccountInactive) && life.Err() == nil {
+		if !ours && !errors.Is(r.err, ErrProviderBusy) && !errors.Is(r.err, ErrProviderPaced) && !errors.Is(r.err, ErrProviderAccountInactive) && life.Err() == nil {
 			s.recordSourceHealth(c.ID, r.src, r.err, false)
 		}
 	}
@@ -281,12 +350,11 @@ func (d *admissionDecoder) StarvingErrors() (time.Duration, bool) {
 	return 0, false
 }
 
-func (d *admissionDecoder) RetrySlowLiveVideo() (bool, bool) {
+func (d *admissionDecoder) PictureAway() time.Duration { return pictureAway(d.Decoder) }
+
+func (d *admissionDecoder) RetrySlowLiveVideo() bool {
 	source, ok := d.Decoder.(slowLiveVideoRetrier)
-	if !ok {
-		return false, false
-	}
-	return source.RetrySlowLiveVideo()
+	return ok && source.RetrySlowLiveVideo()
 }
 
 func (d *admissionDecoder) Diagnostics() string {
@@ -329,7 +397,8 @@ func (s *Service) primeAdmissionPicture(ctx context.Context, c Channel, link *st
 	stopStartup := context.AfterFunc(ctx, link.ss.cancel)
 	defer stopStartup()
 	reserve := s.stabilityReserve(c) > 0
-	d, err := runner.StartDecoder(link.ss.ctx, transcode.DecoderRequest{SessionID: link.ss.info.ID, InputURL: input, Format: s.steadyShapeFor(info).format, Live: true, PoolVideo: true, PrimeLive: !reserve, ReserveStart: reserve, InputFormat: steadyInputFormat(info), InputVideo: info.Video(), LiveDecode: &link.decode, LiveInputKey: link.decodeInputKey()})
+	input, picturesIn := s.pairedInput(link.ss, input)
+	d, err := runner.StartDecoder(link.ss.ctx, transcode.DecoderRequest{SessionID: link.ss.info.ID, Channel: link.ss.info.Channel.ID, InputURL: input, Format: s.steadyShapeFor(info).format, Live: true, PoolVideo: true, PrimeLive: !reserve, ReserveStart: reserve, InputFormat: steadyInputFormat(info), InputVideo: info.Video(), LiveDecode: &link.decode, LiveInputKey: link.decodeInputKey(), PicturesIn: picturesIn})
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()

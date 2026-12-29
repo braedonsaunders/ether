@@ -729,7 +729,7 @@ it("deep-links to list sub-tabs and restores hidden recommendations", async () =
   expect(screen.queryByRole("switch")).toBeNull();
   await openSection("Watchlist", "Lists and alerts sections");
   expect(
-    await screen.findByRole("switch", { name: "Show my favourites as a playlist in Plex." }),
+    await screen.findByRole("switch", { name: "Show favourites as a playlist in Plex." }),
   ).toBeInTheDocument();
 });
 

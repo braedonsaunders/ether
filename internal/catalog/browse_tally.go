@@ -139,21 +139,11 @@ func rebuildBrowseTally(ctx context.Context, db execer) error {
 
 // RebuildLibraryCounts recounts the trigger-kept library totals (the browse
 // and dashboard tallies and the series' episode rating histograms) from the
-// stored titles and credits, including facet identifiers and people ranks,
+// stored titles and credits, including facet identifiers,
 // for a bulk load that set the catalogue's triggers aside (the performance
 // fixture). now is the catalogue's clock: the members released after it are
 // pending, so a fixture on a fixed clock settles against that clock.
 func RebuildLibraryCounts(ctx context.Context, db *sql.DB, now time.Time) error {
-	return rebuildLibraryCounts(ctx, db, now, true)
-}
-
-// RebuildPostgresStagingCounts omits the SQLite-only credit ranking index
-// from a staging database whose rows are copied into PostgreSQL.
-func RebuildPostgresStagingCounts(ctx context.Context, db *sql.DB, now time.Time) error {
-	return rebuildLibraryCounts(ctx, db, now, false)
-}
-
-func rebuildLibraryCounts(ctx context.Context, db *sql.DB, now time.Time, includePersonRank bool) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -200,11 +190,6 @@ func rebuildLibraryCounts(ctx context.Context, db *sql.DB, now time.Time, includ
 	if err := rebuildFranchiseTally(ctx, tx, sqlite, !sqlite); err != nil {
 		return err
 	}
-	if sqlite && includePersonRank {
-		if err := rebuildPersonTitleRank(ctx, tx); err != nil {
-			return err
-		}
-	}
 	return tx.Commit()
 }
 
@@ -246,6 +231,7 @@ var libraryTallies = []libraryTally{
 // neither.
 func (c *Catalog) foldLibraryTallies(ctx context.Context) (int64, error) {
 	var moved int64
+	rows := tallyWriteRows
 	for _, tally := range libraryTallies {
 		for ctx.Err() == nil {
 			var pending int
@@ -256,13 +242,24 @@ func (c *Catalog) foldLibraryTallies(ctx context.Context) (int64, error) {
 			if pending == 0 {
 				break
 			}
-			limit := tallyWriteRows
+			if _, err := payForWrites(ctx, c.db); err != nil {
+				return moved, err
+			}
+			limit := rows
 			var n int64
-			err = store.GiveWayToSaves(ctx, c.db, func(ctx context.Context) (err error) {
+			turn := ctx
+			if limit > 1 {
+				turn = store.Splittable(ctx)
+			}
+			err = store.GiveWayToSaves(turn, c.db, func(ctx context.Context) (err error) {
 				n, err = c.foldTallyChunk(ctx, tally, limit)
 				return err
 			})
-			if err != nil {
+			if limit > 1 && store.GaveWay(err) {
+				rows = limit / 2 // the same rows would hold the writer for as long again
+				continue
+			}
+			if rows = min(2*limit, tallyWriteRows); err != nil {
 				return moved, err
 			}
 			moved += n
@@ -319,11 +316,18 @@ SELECT COUNT(*) FROM moved`, limit).Scan(&n); err != nil {
  ON CONFLICT(`+dims+`) DO UPDATE SET n=`+table+`.n+excluded.n`, hi); err != nil {
 			return 0, err
 		}
+		// Only a count that has just changed can have become 0. To look through all
+		// of them, 170,000 on a large library, read the whole table under the
+		// writer's turn for every chunk.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE n=0 AND (`+dims+`) IN (SELECT `+dims+` FROM `+delta+` WHERE id<=?)`, hi); err != nil {
+			return 0, err
+		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM `+delta+` WHERE id<=?`, hi)
 		if err != nil {
 			return 0, err
 		}
 		n, _ = res.RowsAffected()
+		return n, tx.Commit()
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE n=0`); err != nil {
 		return 0, err
@@ -943,7 +947,7 @@ func (c *Catalog) tallyUnsettled(s tallyShape, f core.Filter) (string, []any) {
 		unsettled, unsettledArgs = append(unsettled, arms...), append(unsettledArgs, args...)
 		if gated {
 			// The gate's evidence window: the titles released between
-			// its cutoff and now (at most homeReleaseAge for movies, a day
+			// its cutoff and now (at most HomeReleaseAge for movies, a day
 			// for series). Later titles are pending and fail both.
 			for _, typ := range s.types {
 				cutoff := f.MovieGateCutoff

@@ -39,31 +39,18 @@ func (f *hardwareFailover) reject(hw core.HWAccel, reason string) {
 	f.from, f.reason, f.diag = hw, reason, fallbackDiagnostics{}
 }
 
-// rejectFor excludes hw for this session and records the runtime failure on m,
-// notifying capability listeners immediately if WorkingHardwareEncoder flipped.
-func (f *hardwareFailover) rejectFor(m *Manager, hw core.HWAccel, reason string) {
-	f.reject(hw, reason)
-	if m != nil && m.recordHardwareFailure(hw) {
-		go m.notifyChange()
-	}
-}
-
-// rejectEncoderFailure takes a failed encoder route out of this session. A
-// device fault also records the route as unhealthy for every session. A run
-// stopped by its own rate control, or an Intel encode that failed after the
-// device opened (MFX_ERR_DEVICE_FAILED, qsvEncodeFailed), showed no device
-// fault: other sessions and later runs keep the GPU, without a recovery
-// cooldown.
+// rejectEncoderFailure takes a failed encoder route out of this session. Other
+// sessions and later runs keep the card.
 // args is the failed command; the fallback problem carries it, redacted,
 // with the source picture and FFmpeg's error.
-func (f *hardwareFailover) rejectEncoderFailure(m *Manager, spec runSpec, args []string, stderr, reason string) {
+func (f *hardwareFailover) rejectEncoderFailure(spec runSpec, args []string, stderr, reason string) {
 	switch {
 	case rateControlFailure(spec, stderr):
 		f.reject(spec.Accel, "hardware encoder could not keep to this video's bitrate limit")
 	case qsvEncodeFailed(spec, stderr):
 		f.reject(spec.Accel, "hardware encoder could not convert this video")
 	default:
-		f.rejectFor(m, spec.Accel, reason)
+		f.reject(spec.Accel, reason)
 	}
 	f.diag = fallbackDiagnosticsFor(spec, args, stderr)
 }
@@ -151,8 +138,7 @@ func hardwareDisplayName(hw core.HWAccel) string {
 
 func (m *Manager) hardwareAvailable(c Command) bool {
 	if runner, ok := m.runner.(hardwareRunner); ok {
-		available, _ := runner.gate.availability(c, runner.log)
-		return available
+		return runner.gate.denial(c, runner.log) == nil
 	}
 	return true
 }
@@ -190,21 +176,15 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 			softwareReason = reason
 		}
 	}
-	noteDenial := func(denial *hardwareDenial) {
-		if errors.Is(denial.cause, errHardwareCoolingDown) {
-			noteReason(core.SoftwareEncodeFailed)
-		} else {
-			noteReason(core.SoftwareEncodeBusy)
-		}
-	}
 	skip := func(st *hardwareState, reason string) {
 		skipped = append(skipped, hardwareDisplayName(st.hw)+": "+reason)
 	}
-	devices := root.devices()
+	devices := m.roomFirst(root.devices(), original.hardwareOwner)
 	if held := original.hardwareReservation; held != nil {
 		if i := slices.IndexFunc(devices, func(st *hardwareState) bool { return routeFor(st.hw) == held.route }); i > 0 {
+			card := devices[i]
 			copy(devices[1:i+1], devices[:i])
-			devices[0] = root.alternatives[i-1]
+			devices[0] = card
 		}
 	}
 	for _, st := range devices {
@@ -217,7 +197,6 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 		}
 		spec := original
 		spec.Accel, spec.Features = st.hw, st.feat
-		spec.vaapiToneDecision = nil
 		if routeFor(original.Accel) != routeFor(st.hw) {
 			spec.QSVMode = ""
 		}
@@ -253,9 +232,9 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 		// Check encode capacity before queuing source-specific decode probes.
 		runner, guarded := m.runner.(hardwareRunner)
 		if contended == nil && guarded {
-			if denial := runner.gate.denial(cmd, runner.log); denial != nil {
-				skip(st, "device is busy or cooling down")
-				noteDenial(denial)
+			if runner.gate.denial(cmd, runner.log) != nil {
+				skip(st, "device is busy")
+				noteReason(core.SoftwareEncodeBusy)
 				continue
 			}
 		}
@@ -304,37 +283,16 @@ func (m *Manager) pickRunHardware(root *hardwareState, original runSpec, failed 
 			noteReason(core.SoftwareEncodeFormat)
 			continue
 		}
-		if err := m.checkVAAPIToneFor(st, spec, session); err != nil {
-			skip(st, err.Error())
-			if errors.Is(err, ErrVAAPIToneCapacity) {
-				noteReason(core.SoftwareEncodeBusy)
-			} else {
-				noteReason(core.SoftwareEncodeSpeed)
-			}
-			if rejected != nil {
-				var refusal *continuationRefusal
-				if errors.As(err, &refusal) {
-					rejected(refusal.PlaybackDeliveryDetail())
-				} else {
-					rejected(continuationPlan(spec, err.Error()))
-				}
-			}
-			if contended != nil && errors.Is(err, ErrVAAPIToneCapacity) {
-				available, full := m.runner.(hardwareRunner).gate.availability(cmd, nil)
-				*contended = *contended || available || full
-			}
-			continue
-		}
 		if guarded {
 			if denial := runner.gate.denial(cmd, runner.log); denial != nil {
 				if contended != nil {
-					*contended = *contended || denial.cause != errHardwareCoolingDown
+					*contended = true
 				}
 				if rejected != nil {
 					rejected(continuationPlan(spec, denial.String()))
 				}
-				skip(st, "device is busy or cooling down")
-				noteDenial(denial)
+				skip(st, "device is busy")
+				noteReason(core.SoftwareEncodeBusy)
 				continue
 			}
 		}

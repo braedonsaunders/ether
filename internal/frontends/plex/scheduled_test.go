@@ -34,6 +34,10 @@ type gatedScheduleCatalog struct {
 	waiting core.RatingKey
 }
 
+func (c *gatedScheduleCatalog) WaitingEpisodes(ctx context.Context, items []core.Title) []core.Title {
+	return c.GatedEpisodes(ctx, items)
+}
+
 func (c *gatedScheduleCatalog) GatedEpisodes(_ context.Context, items []core.Title) []core.Title {
 	for _, item := range items {
 		if item.Key == c.waiting {

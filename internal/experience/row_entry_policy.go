@@ -2,6 +2,7 @@ package experience
 
 import (
 	"context"
+	"maps"
 	"reflect"
 	"slices"
 
@@ -54,7 +55,7 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 	if u == nil || len(rows) == 0 {
 		return ctx
 	}
-	var colKeys, detailColKeys, plKeys, cardKeys []core.RatingKey
+	var colKeys, plKeys, cardKeys []core.RatingKey
 	var channelIDs []string
 	// Rows often hold separate copies of the same title. Keep those copies
 	// together and place conflicting facts for a key in separate batch rounds.
@@ -74,18 +75,8 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 			colKeys = append(colKeys, k)
 		}
 	}
-	addDetailCol := func(k core.RatingKey) {
-		if k != 0 && !checkedCols[k] {
-			checkedCols[k] = true
-			detailColKeys = append(detailColKeys, k)
-		}
-	}
 	for _, row := range rows {
-		if core.IsDetailCollectionRow(row.ID) {
-			addDetailCol(row.Collection)
-		} else {
-			addCol(row.Collection)
-		}
+		addCol(row.Collection)
 		for _, e := range row.Entries {
 			switch e.Kind {
 			case frontend.RowEntryTitle:
@@ -97,12 +88,12 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 				}
 				if scoped && e.Title != nil {
 					scopedTitles = append(scopedTitles, *e.Title)
-					if !e.Watchlist && !e.DetailCollectionMember {
+					if !e.Watchlist {
 						scopedDiscovery = append(scopedDiscovery, e.Title)
 					}
 					continue
 				}
-				if e.Title == nil || e.Watchlist || e.DetailCollectionMember {
+				if e.Title == nil || e.Watchlist {
 					continue
 				}
 				key := e.Title.Key
@@ -188,24 +179,25 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 			addCol(key)
 		}
 	}
-	if checker, ok := p.Collections.(RowViewCollectionBatchChecker); ok && len(colKeys)+len(detailColKeys) > 0 {
-		cols := make(map[core.RatingKey]*core.Collection, len(colKeys)+len(detailColKeys))
-		checked := true
-		for _, batch := range []struct {
-			ctx  context.Context
-			keys []core.RatingKey
-		}{{ctx, colKeys}, {core.WithDetailCollectionPolicy(ctx), detailColKeys}} {
-			if len(batch.keys) == 0 {
-				continue
+	if checker, ok := p.Collections.(RowViewCollectionBatchChecker); ok && len(colKeys) > 0 {
+		cols := make(map[core.RatingKey]*core.Collection, len(colKeys))
+		// Only who may see the collection is asked here, not what is in it.
+		keys, checked := colKeys, true
+		if names, ok := p.Collections.(rowEntryCollectionNames); ok {
+			if named, err := names.CollectionNames(ctx, u, keys); err == nil {
+				keys = slices.DeleteFunc(slices.Clone(keys), func(key core.RatingKey) bool {
+					c, there := named[key]
+					if there {
+						cols[key] = &c
+					}
+					return there
+				})
 			}
-			c, _, err := checker.CheckMembersBatch(batch.ctx, u, batch.keys, nil, 0)
-			if err != nil {
-				checked = false
-				break
-			}
-			for k, v := range c {
-				cols[k] = v
-			}
+		}
+		if len(keys) > 0 {
+			c, _, err := checker.CheckMembersBatch(ctx, u, keys, nil, 0)
+			checked = err == nil
+			maps.Copy(cols, c)
 		}
 		if checked {
 			proof.cols = cols
@@ -222,6 +214,10 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 		return ctx
 	}
 	return context.WithValue(ctx, rowEntryBatchKey{}, proof)
+}
+
+type rowEntryCollectionNames interface {
+	CollectionNames(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]core.Collection, error)
 }
 
 func (p RowEntryPolicy) Subject(ctx context.Context, u *core.User, kind, id string) bool {
@@ -291,9 +287,6 @@ func (p RowEntryPolicy) Entry(ctx context.Context, u *core.User, e frontend.RowE
 }
 
 func rowTitleAllowed(ctx context.Context, vis Visibility, u *core.User, e frontend.RowEntry) bool {
-	if e.DetailCollectionMember {
-		return vis.Playable(core.WithDetailCollectionPolicy(ctx), u, e.Title)
-	}
 	if !e.Watchlist {
 		if proof, ok := ctx.Value(rowEntryBatchKey{}).(rowEntryBatchProof); ok && proof.viewer == u {
 			if available, checked := proof.available[e.Title]; checked {

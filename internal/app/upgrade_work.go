@@ -14,17 +14,24 @@ import (
 // The first clients after a start have the disk to themselves for
 // upgradeHeadStart, and then until no page has been built for settledAfter,
 // but not beyond settleLimit. An unfinished upgrade, rebuilds of stored
-// recommendations and their statistics wait for that. They read whole tables
+// recommendations and their statistics wait for that, and whatever is due by
+// itself: overdue collections, guides, reviews. They read whole tables
 // and indexes, and on a slow disk with nothing cached that took the first
 // Home past the 15 seconds Plex on Fire TV waits for it.
 const (
 	upgradeHeadStart = 45 * time.Second
 	settledAfter     = 3 * time.Second
-	settleLimit      = 5 * time.Minute
+	settleLimit      = 3 * time.Minute
 )
 
 // awaitSettled returns when the start has settled, or with ctx's error.
 func awaitSettled(ctx context.Context, busy func() bool) error {
+	return awaitQuiet(ctx, upgradeHeadStart, busy)
+}
+
+// awaitQuiet returns once nobody has waited for a page for settledAfter, no
+// sooner than atLeast and no later than settleLimit after it began.
+func awaitQuiet(ctx context.Context, atLeast time.Duration, busy func() bool) error {
 	start := time.Now()
 	lastBusy := start.Add(-settledAfter)
 	tick := time.NewTicker(100 * time.Millisecond)
@@ -38,7 +45,7 @@ func awaitSettled(ctx context.Context, busy func() bool) error {
 				lastBusy = now
 			}
 			since := now.Sub(start)
-			if since >= settleLimit || since >= upgradeHeadStart && now.Sub(lastBusy) >= settledAfter {
+			if since >= settleLimit || since >= atLeast && now.Sub(lastBusy) >= settledAfter {
 				return nil
 			}
 		}
@@ -72,6 +79,14 @@ func (a *App) afterSnapshot(job func(context.Context)) func(context.Context) {
 	}
 }
 
+// warmTitleIndex has search's title index ready while an upgrade runs, but reads
+// the titles only when nobody waits for a page.
+func (a *App) warmTitleIndex(ctx context.Context) {
+	if awaitQuiet(ctx, settledAfter, a.sqliteReadGate.ClientBusy) == nil {
+		a.catalog.WarmTitleIndex(ctx)
+	}
+}
+
 func (a *App) awaitSnapshot(ctx context.Context) error {
 	if a.db == nil {
 		return ctx.Err()
@@ -88,12 +103,15 @@ func (a *App) awaitSnapshot(ctx context.Context) error {
 // before an upgrade is written. Until the start has settled it holds an
 // unfinished upgrade back, except for the small steps pages wait for.
 func (a *App) settleStart(ctx context.Context, background *backgroundGroup) {
-	if a.db == nil || store.DialectOf(a.db) != store.SQLite || a.opts.fixtureFakeClock {
+	if a.db == nil || a.opts.fixtureFakeClock {
 		return
 	}
-	goOn := store.RestOnlineUpgrade(ctx, a.db)
+	goOn := func() {}
+	if store.DialectOf(a.db) == store.SQLite {
+		goOn = store.RestOnlineUpgrade(ctx, a.db)
+	}
 	background.run(ctx, "settle start", func(ctx context.Context) {
-		if awaitSettled(ctx, a.sqliteReadGate.ClientBusy) == nil {
+		if awaitSettled(ctx, a.somebodyWaits) == nil {
 			a.startSettled(ctx, goOn)
 		}
 	})
@@ -105,6 +123,19 @@ func (a *App) startSettled(ctx context.Context, goOn func()) {
 	goOn()
 	if a.settled != nil && a.awaitSnapshot(ctx) == nil {
 		close(a.settled)
+	}
+}
+
+// startIsSettled reports whether work that nobody waits for may begin.
+func (a *App) startIsSettled() bool {
+	if a.settled == nil {
+		return true
+	}
+	select {
+	case <-a.settled:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -165,7 +196,8 @@ func (a *App) runUpgradeWork(ctx context.Context) {
 	defer ticker.Stop()
 	idle := 0
 	problem := ""
-	lastProgress := time.Now()
+	begun := time.Now()
+	lastProgress := begun
 	var lastSpaceError string
 	for {
 		if upgrading {
@@ -193,10 +225,11 @@ func (a *App) runUpgradeWork(ctx context.Context) {
 		if err := a.catalog.LoadTitleIndexes(ctx); err != nil && ctx.Err() == nil {
 			a.log.Warn("catalog: read the title indexes", "err", err)
 		}
-		if !repaired && !upgrading && !a.upgradeSpacePending.Load() {
+		if !repaired && !upgrading {
 			// The schema is the one this release describes: the indexes
 			// the database should have and lacks are rebuilt, on every
-			// start, as on PostgreSQL (runDeferredPostgresIndexes).
+			// start, as on PostgreSQL (runDeferredPostgresIndexes). The
+			// space of the upgrade can wait: they take some of it.
 			repaired = true
 			a.repairMissingIndexes()
 		}
@@ -214,6 +247,9 @@ func (a *App) runUpgradeWork(ctx context.Context) {
 		}
 		if a.upgradeSpacePending.Load() {
 			idle = 0
+			if time.Since(begun) < upgradeSpaceDelay {
+				continue // the first Homes read a cold disk
+			}
 			if err := a.releaseUpgradeSpace(ctx, path); err != nil && ctx.Err() == nil {
 				if detail := err.Error(); detail != lastSpaceError {
 					a.log.Warn("database: will retry returning space after the upgrade", "err", err)
@@ -276,6 +312,9 @@ func (a *App) serveOnlineWork(ctx context.Context) {
 		return
 	}
 	store.SetViewers(ctx, a.db, func() bool { return a.activeSessionCount() > 0 })
+	if a.state != nil {
+		store.SetSaves(ctx, a.db, a.state.Saves)
+	}
 	store.ServeOnlineWork(ctx, a.db, func(work string, err error) {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, store.ErrWriteGateBusy) {
 			a.log.Warn("database: will retry online work", "work", work, "err", err)

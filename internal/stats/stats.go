@@ -45,16 +45,17 @@ ALTER TABLE stats_plays ADD COLUMN delivery_height INTEGER NOT NULL DEFAULT 0;`)
 	store.Register("stats", 29, `ALTER TABLE stats_plays ADD COLUMN attempt_outcome TEXT NOT NULL DEFAULT '';`)
 	store.Register("stats", 36, `ALTER TABLE stats_plays ADD COLUMN recovered_cancel INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX stats_recovered_cancels_by_start ON stats_plays(started) WHERE recovered_cancel=1;`)
-	store.Register("stats", 37, `UPDATE stats_plays SET error='`+stalledPictureReason+`',start_failed=1,
-		attempt_outcome='{"state":"failed","code":"`+stalledPictureCode+`","stage":"playback","detail":"`+stalledPictureReason+`"}'
-		WHERE attempt_ms IS NULL AND pictured=1 AND ended<>0 AND played=1 AND channel_id='' AND origin<>'Catch-up'
-		AND watched_ms=0 AND completed=0 AND NOT `+adapterDelivery+`
-		AND error='' AND (attempt_outcome='' OR attempt_outcome LIKE '%"state":"succeeded"%');`)
-	// Earlier versions inferred stalls from every pictured play with zero
-	// progress. Keep legacy stalls with recorded buffering evidence.
-	// It reads every play, so it runs after the server listens.
-	store.Register("stats", 38, store.BackfillPending(legacyStallsBackfill))
+	// Up to beta 11 this step marked every old play with a picture and no
+	// watched time as a stalled start. Plays of apps that never tell a
+	// position look the same, so old plays stay as they were recorded.
+	store.Register("stats", 37, "")
+	store.Register("stats", 38, "")
+	// A beta that has begun it finishes it.
 	store.RegisterBackfill(legacyStallsBackfill, "stats", 38, legacyStallsChunk, legacyStallsChunk)
+	// Take the mark back in databases of those betas. It reads every play, so
+	// it runs after the server listens.
+	store.Register("stats", 47, store.BackfillPending(markedStallsBackfill))
+	store.RegisterBackfill(markedStallsBackfill, "stats", 47, markedStallsChunk, markedStallsChunk)
 	store.Register("stats", 35, `ALTER TABLE stats_plays ADD COLUMN transcode_node_id TEXT NOT NULL DEFAULT '';`)
 	store.Register("stats", 1, `
 CREATE TABLE stats_plays (id TEXT PRIMARY KEY,user_id INTEGER NOT NULL,rating_key INTEGER NOT NULL,username TEXT NOT NULL,title TEXT NOT NULL,platform TEXT NOT NULL,device TEXT NOT NULL,decision TEXT NOT NULL,started INTEGER NOT NULL,updated INTEGER NOT NULL,ended INTEGER NOT NULL DEFAULT 0,bytes INTEGER NOT NULL DEFAULT 0,watched_ms INTEGER NOT NULL DEFAULT 0,duration_ms INTEGER NOT NULL DEFAULT 0,completed INTEGER NOT NULL DEFAULT 0,failovers INTEGER NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '',timeline INTEGER NOT NULL DEFAULT 0,timeline_state TEXT NOT NULL DEFAULT '');
@@ -195,7 +196,8 @@ type Service struct {
 	mu       sync.Mutex
 	previous map[string]usenet.ProviderStats
 	// Fold cache for labels first observed after the history dictionary migration.
-	historyLabelFolds atomic.Pointer[map[string]string]
+	historyLabelFolds   atomic.Pointer[map[string]string]
+	historyIndexesThere atomic.Bool // historyIndexed
 	// prevDebrid and prevStream are the last debrid samples (under mu).
 	prevDebrid map[string]DebridSample
 	prevStream StreamSample
@@ -329,27 +331,20 @@ func New(db *sql.DB, opts Options) *Service {
 	}
 	svc := &Service{db: db, opts: opts, previous: map[string]usenet.ProviderStats{}, viewings: newViewings(), dash: NewDashboard(DashboardOptions{Now: opts.Now})}
 	svc.dash.registry = newDeviceRegistry(db, opts.Logger)
-	if devices, err := svc.dash.registry.load(); err != nil {
+	if opts.AsyncObservations && store.DialectOf(db) == store.SQLite {
+		// Nobody waits for the database to number a player here.
+		svc.dash.registry.queueLocalWrites()
+		svc.dash.unnumbered = true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if err := svc.dash.loadDevices(ctx); err != nil {
 		opts.Logger.Warn("load device registry", "err", err)
-	} else {
-		if opts.AsyncObservations && store.DialectOf(db) == store.SQLite {
-			next, err := svc.dash.registry.reserveLocalIDs()
-			if err != nil {
-				opts.Logger.Warn("reserve local playback device IDs", "err", err)
-			} else {
-				svc.dash.nextDev = next
-			}
-		}
-		for i := range devices {
-			device := devices[i]
-			if device.CreatedAt == 0 {
-				device.CreatedAt = opts.Now().Unix()
-				svc.dash.registry.update(device)
-			}
-			svc.dash.byClient[device.ClientIdentifier] = &device
-			svc.dash.byID[device.ID] = &device
+		if svc.dash.unnumbered {
+			svc.dash.registry.number = svc.dash.loadDevices
+			svc.dash.registry.start()
 		}
 	}
+	cancel()
 	if opts.AsyncObservations {
 		// Replay must acquire the per-play turn before taking a database
 		// slot, in the same order as a foreground write through plays.
@@ -1214,7 +1209,7 @@ func (s *Service) historyRange(ctx context.Context) (historyYearRange, error) {
 	until := time.Date(span.CurrentYear+1, 1, 1, 0, 0, 0, 0, time.UTC)
 	where, args := historyWindow(since, until, 0)
 	recordedTable, refusedTable := "stats_plays", "stats_plays"
-	if store.DialectOf(s.db) == store.SQLite {
+	if store.DialectOf(s.db) == store.SQLite && s.historyIndexed(ctx, s.db) {
 		recordedTable += " INDEXED BY stats_history_totals_by_start"
 		refusedTable += " INDEXED BY stats_history_refused_by_start"
 	}
@@ -1368,7 +1363,7 @@ func (s *Service) readHistory(ctx context.Context, since, until time.Time, user 
 		page.Rows = mergeHistory(page.Rows, visible, limit)
 	}
 	if withTotals {
-		page.Totals, err = readHistoryTotals(ctx, tx, d, since, until, user, filter, daily)
+		page.Totals, err = readHistoryTotals(ctx, tx, d, since, until, user, filter, daily, d == store.SQLite && s.historyIndexed(ctx, tx))
 		if err == nil && len(visible) > 0 {
 			err = addPendingHistoryTotals(ctx, tx, &page.Totals, listWhere, listArgs, visible)
 		}
@@ -1381,16 +1376,16 @@ func (s *Service) readHistory(ctx context.Context, since, until time.Time, user 
 
 // daily says the daily totals hold every play (historyDailyBackfill); until
 // they do, the totals are read from the plays.
-func readHistoryTotals(ctx context.Context, tx *sql.Tx, d store.Dialect, since, until time.Time, user int64, filter historyFilter, daily bool) (historyTotals, error) {
+func readHistoryTotals(ctx context.Context, tx *sql.Tx, d store.Dialect, since, until time.Time, user int64, filter historyFilter, daily, indexed bool) (historyTotals, error) {
 	var totals historyTotals
 	var groups string
 	var groupArgs []any
 	if filter.clause == "" || filter.complementDimension != "" {
-		groups, groupArgs = historyDailyGroups(d, since, until, user, daily)
+		groups, groupArgs = historyDailyGroups(indexed, since, until, user, daily)
 	}
 	if filter.clause != "" {
 		where, args := historyWindow(since, until, user)
-		filtered := historyViewerGroups(d, where+` AND `+filter.clause, filter.complementDimension, false)
+		filtered := historyViewerGroups(indexed, where+` AND `+filter.clause, filter.complementDimension, false)
 		args = append(args, filter.args...)
 		if groups != "" {
 			// Subtract misses per viewer so anyone with no remaining matches
@@ -1415,7 +1410,7 @@ func readHistoryTotals(ctx context.Context, tx *sql.Tx, d store.Dialect, since, 
 	return totals, err
 }
 
-func historyDailyGroups(d store.Dialect, since, until time.Time, user int64, daily bool) (string, []any) {
+func historyDailyGroups(indexed bool, since, until time.Time, user int64, daily bool) (string, []any) {
 	const day = historyDaySeconds * time.Second
 	first := since.UTC().Truncate(day)
 	if first.Unix() < since.Unix() {
@@ -1426,7 +1421,7 @@ func historyDailyGroups(d store.Dialect, since, until time.Time, user int64, dai
 		// No whole UTC day fits, or the daily totals are still being filled.
 		// Read the window once even if both ends fall on the same day.
 		where, args := historyWindow(since, until, user)
-		return historyViewerGroups(d, where, "", true), append(args, args...)
+		return historyViewerGroups(indexed, where, "", true), append(args, args...)
 	}
 
 	groups := `SELECT user_id,plays,watched_ms AS watched,completed FROM stats_history_daily WHERE day>=? AND day<?`
@@ -1438,7 +1433,7 @@ func historyDailyGroups(d store.Dialect, since, until time.Time, user int64, dai
 	for _, edge := range [][2]time.Time{{since, first}, {end, until}} {
 		if edge[0].Unix() < edge[1].Unix() {
 			where, args := historyWindow(edge[0], edge[1], user)
-			groups += ` UNION ALL ` + historyViewerGroups(d, where, "", true)
+			groups += ` UNION ALL ` + historyViewerGroups(indexed, where, "", true)
 			groupArgs = append(groupArgs, args...)
 			groupArgs = append(groupArgs, args...)
 		}
@@ -1446,18 +1441,19 @@ func historyDailyGroups(d store.Dialect, since, until time.Time, user int64, dai
 	return groups, groupArgs
 }
 
-func historyViewerGroups(d store.Dialect, where, complementDimension string, edge bool) string {
+// indexed says that SQLite has the indexes (historyIndexed).
+func historyViewerGroups(indexed bool, where, complementDimension string, edge bool) string {
 	const counts = `SELECT user_id, COUNT(*) AS plays, SUM(watched_ms) AS watched, SUM(completed) AS completed FROM stats_plays`
 	const subtract = `SELECT user_id, -COUNT(*) AS plays, -SUM(watched_ms) AS watched, -SUM(completed) AS completed FROM stats_plays`
 	selectGroup, recordedIndex, refusedIndex := counts, "", ""
 	if complementDimension != "" {
 		selectGroup = subtract
-		if d == store.SQLite {
+		if indexed {
 			// Drive the complement from the selective dimension before grouping.
 			recordedIndex = ` INDEXED BY stats_history_search_` + complementDimension
 			refusedIndex = recordedIndex + `_refused`
 		}
-	} else if d == store.SQLite && edge {
+	} else if indexed && edge {
 		// Bound each raw scan by its started timestamps before grouping.
 		recordedIndex = ` INDEXED BY stats_history_totals_by_start`
 		refusedIndex = ` INDEXED BY stats_history_refused_by_start`
@@ -1705,7 +1701,11 @@ func (s *Service) Summary(ctx context.Context, since, until time.Time, user int6
 	if err != nil {
 		return out, err
 	}
-	period, args := reportViewers.period(since, until, user, 3600)
+	ready, err := s.reportReady(ctx)
+	if err != nil {
+		return out, err
+	}
+	period, args := reportViewers.period(ready, since, until, user, 3600)
 	var bitrateBytes, bitrateTime int64
 	err = s.db.QueryRowContext(ctx, `SELECT CAST(COALESCE(SUM(bitrate_bytes),0) AS BIGINT),CAST(COALESCE(SUM(bitrate_time),0) AS BIGINT)`+` FROM `+period, args...).Scan(&bitrateBytes, &bitrateTime)
 	if err != nil {
@@ -1714,7 +1714,7 @@ func (s *Service) Summary(ctx context.Context, since, until time.Time, user int6
 	if bitrateTime > 0 {
 		out.AvgBitrateKbps = float64(bitrateBytes) * 8 / float64(bitrateTime)
 	}
-	period, args = reportBreakdown.period(since, until, user, 60)
+	period, args = reportBreakdown.period(ready, since, until, user, 60)
 	where := ` FROM ` + period
 	shift := tzShift(tzMinutes...)
 	// Day and hour buckets group on integer arithmetic (portable across
@@ -1841,6 +1841,23 @@ func (s *Service) dailyKinds(ctx context.Context, out *Summary, where string, ar
 const legacyStallsBackfill = "stats_legacy_stalls_backfill"
 
 func legacyStallsChunk(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+	return unmarkStalls(ctx, tx, cursor, `buffer_ms<3000`)
+}
+
+const markedStallsBackfill = "stats_marked_stalls_backfill"
+
+// stallsJudgedSince is when Ether began to judge a stalled start while it
+// plays (2026-12-15 10:51:43 UTC). The mark on a play that had ended by then
+// comes from the upgrade. A later play may have been judged, and keeps it.
+const stallsJudgedSince = 1797331903
+
+func markedStallsChunk(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+	return unmarkStalls(ctx, tx, cursor, `attempt_ms IS NULL AND ended<>0 AND ended<?`, stallsJudgedSince)
+}
+
+// unmarkStalls takes the mark of a stalled start from the next range of plays
+// that match where.
+func unmarkStalls(ctx context.Context, tx *sql.Tx, cursor, where string, args ...any) (string, bool, error) {
 	r, err := store.NextKeyRange(ctx, tx, "stats_plays", "p", "id", cursor, 2000)
 	if err != nil {
 		return "", false, err
@@ -1849,7 +1866,7 @@ func legacyStallsChunk(ctx context.Context, tx *sql.Tx, cursor string) (string, 
 		attempt_outcome='{"state":"succeeded","stage":"playback"}'
 		WHERE id IN (SELECT p.id FROM stats_plays p WHERE `+r.Where+`)
 		AND error='`+stalledPictureReason+`' AND attempt_outcome LIKE '%"code":"`+stalledPictureCode+`"%'
-		AND buffer_ms<3000`, r.Args...)
+		AND `+where, append(r.Args, args...)...)
 	if err != nil {
 		return "", false, err
 	}

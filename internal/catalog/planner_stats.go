@@ -33,7 +33,17 @@ func (c *Catalog) RunPlannerStats(ctx context.Context) {
 		case <-timer.C:
 		}
 		timer.Stop()
-		work, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		if store.OnlineUpgrade(ctx, c.db).Pending() {
+			// It changes the schema all along, and statistics taken from a copy go only
+			// into the schema they were taken for. Its end wakes this job.
+			if !schedule.Wait(ctx, time.Now, 2*time.Minute) {
+				return
+			}
+			continue
+		}
+		// The copy holds nobody up. The limit is for one that never ends: four million
+		// titles take more than five minutes on a small machine.
+		work, cancel := context.WithTimeout(ctx, 2*time.Hour)
 		err := c.refreshGrownTitleStats(work)
 		cancel()
 		if err != nil && ctx.Err() == nil {
@@ -57,6 +67,15 @@ func (c *Catalog) wakePlannerStats() {
 }
 
 func (c *Catalog) refreshGrownTitleStats(ctx context.Context) error {
+	if old, err := store.StatisticsLevelled(ctx, c.db, "catalog_titles"); err != nil {
+		return err
+	} else if old {
+		if err := store.AnalyzeFull(ctx, c.db, "catalog_titles"); err != nil {
+			return err
+		}
+		c.log.Info("refreshed catalogue planner statistics of a smaller library")
+		return nil
+	}
 	// Inspect the season index independently. A movie-heavy catalogue can
 	// gain many shows without changing its total row count by SQLite's 10x.
 	for _, subset := range []struct{ index, where string }{

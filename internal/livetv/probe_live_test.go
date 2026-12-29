@@ -64,6 +64,32 @@ func TestLiveCodecCacheExpiresAndDoesNotCacheFailures(t *testing.T) {
 	}
 }
 
+// A look that missed the picture's size is for the opening it was made for. The
+// next viewer gets a new one, and a whole one is kept as ever.
+func TestALookWithoutASizeIsNotKept(t *testing.T) {
+	p := &sizeProber{}
+	s := testService(t, Options{Transcoder: p})
+	for i, want := range []int{0, 720, 720} {
+		info, err := s.probeLiveInput(t.Context(), "https://fixture.invalid/channel")
+		if err != nil || info.Video() == nil || info.Video().Height != want {
+			t.Fatalf("viewer %d: %+v, %v, want a height of %d", i, info, err, want)
+		}
+	}
+	if p.calls != 2 {
+		t.Fatalf("%d looks for three viewers, want 2", p.calls)
+	}
+}
+
+type sizeProber struct{ fixtureLiveProber }
+
+func (p *sizeProber) ProbeLive(ctx context.Context, input string) (*core.MediaInfo, error) {
+	info, err := p.fixtureLiveProber.ProbeLive(ctx, input)
+	if p.calls == 1 {
+		info.Streams[0].Width, info.Streams[0].Height = 0, 0
+	}
+	return info, err
+}
+
 func TestLiveProbeSingleflight(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -202,8 +228,9 @@ func TestIPTVLateTSRetriesExpiredProbeOnSameInput(t *testing.T) {
 		opens.Add(1)
 		time.Sleep(2100 * time.Millisecond)
 		w.Header().Set("Content-Type", "video/mp2t")
-		for range 512 {
-			w.Write(makeValidTSPacket())
+		gen := &tsGen{cc: map[int]byte{}, gop: 25, dts: 900000}
+		for range 100 {
+			w.Write(gen.next())
 		}
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()

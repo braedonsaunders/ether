@@ -472,12 +472,15 @@ func donorPrimaryStream(donor Channel) (StreamSource, bool) {
 			continue
 		}
 		src.URL = strings.TrimSpace(src.URL)
+		if isLiveTVRefStreamURL(src.URL) {
+			continue
+		}
 		if validStreamURL(src.URL) {
 			return src, true
 		}
 	}
 	rawURL := strings.TrimSpace(donor.StreamURL)
-	if !validStreamURL(rawURL) {
+	if isLiveTVRefStreamURL(rawURL) || !validStreamURL(rawURL) {
 		return StreamSource{}, false
 	}
 	id := stableID(donor.ID, "primary")

@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"context"
 	"io"
 	"os"
 	"path"
@@ -73,8 +74,9 @@ func loadIgnores(absDir, relDir string, open func(string) (*os.File, error)) *ig
 }
 
 // ignoresFor returns the ancestor ignore chain for rel, caching only the
-// active path from root to rel so memory stays O(tree depth).
-func (run *scanRun) ignoresFor(rel, diskRel string) ignoreChain {
+// active path from root to rel so memory stays O(tree depth). It fails when the
+// mount does not answer: without its rules, ignored files would come in.
+func (run *scanRun) ignoresFor(ctx context.Context, rel, diskRel string) (ignoreChain, error) {
 	type step struct{ rel, diskRel string }
 	steps := []step{{rel: "", diskRel: ""}}
 	if rel != "" {
@@ -101,10 +103,15 @@ func (run *scanRun) ignoresFor(rel, diskRel string) ignoreChain {
 		if st.diskRel != "" {
 			abs = filepath.Join(run.root.Path, filepath.FromSlash(st.diskRel))
 		}
-		run.ignoreStack = append(run.ignoreStack, cachedIgnore{
-			rel: st.rel,
-			set: loadIgnores(abs, st.rel, run.links.Open),
-		})
+		open := run.links.Open
+		if run.s.openIgnoreFn != nil {
+			open = run.s.openIgnoreFn
+		}
+		set, err := mountCall(ctx, run, func() (*ignoreSet, error) { return loadIgnores(abs, st.rel, open), nil })
+		if err != nil {
+			return nil, err
+		}
+		run.ignoreStack = append(run.ignoreStack, cachedIgnore{rel: st.rel, set: set})
 	}
 	var chain ignoreChain
 	for _, ci := range run.ignoreStack {
@@ -112,14 +119,14 @@ func (run *scanRun) ignoresFor(rel, diskRel string) ignoreChain {
 			chain = append(chain, ci.set)
 		}
 	}
-	return chain
+	return chain, nil
 }
 
 // isAncestorIgnored reports whether rel or any of its ancestor directories
 // is ignored by an ancestor .plexignore/.etherignore (used by targeted Rescan).
-func (run *scanRun) isAncestorIgnored(rel, diskRel string) bool {
+func (run *scanRun) isAncestorIgnored(ctx context.Context, rel, diskRel string) (bool, error) {
 	if rel == "" {
-		return false
+		return false, nil
 	}
 	relParts := strings.Split(rel, "/")
 	diskParts := strings.Split(diskRel, "/")
@@ -128,15 +135,18 @@ func (run *scanRun) isAncestorIgnored(rel, diskRel string) bool {
 	}
 	var parentRel, parentDisk, curRel string
 	for i := range relParts {
-		chain := run.ignoresFor(parentRel, parentDisk)
+		chain, err := run.ignoresFor(ctx, parentRel, parentDisk)
+		if err != nil {
+			return false, err
+		}
 		curRel = joinRel(curRel, relParts[i])
 		if chain.ignored(curRel, true) {
-			return true
+			return true, nil
 		}
 		parentRel = curRel
 		parentDisk = joinRel(parentDisk, diskParts[i])
 	}
-	return false
+	return false, nil
 }
 
 func (c ignoreChain) ignored(rel string, isDir bool) bool {

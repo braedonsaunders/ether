@@ -119,12 +119,11 @@ func (d *standbyDecoder) StarvingErrors() (time.Duration, bool) {
 	return 0, false
 }
 
-func (d *standbyDecoder) RetrySlowLiveVideo() (bool, bool) {
+func (d *standbyDecoder) PictureAway() time.Duration { return pictureAway(d.sb.decoder) }
+
+func (d *standbyDecoder) RetrySlowLiveVideo() bool {
 	source, ok := d.sb.decoder.(slowLiveVideoRetrier)
-	if !ok {
-		return false, false
-	}
-	return source.RetrySlowLiveVideo()
+	return ok && source.RetrySlowLiveVideo()
 }
 
 func (d *standbyDecoder) Diagnostics() string {
@@ -142,6 +141,11 @@ func (p *providerBroadcastPlanner) watchStandby(ctx context.Context) {
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
 	serial := 0
+	// Often one login has one place: a backup is refused as long as the silent
+	// input holds it. beside is the input whose backup found no place beside it.
+	var beside *steadyAttempt
+	var backup StreamSource
+	left := "" // the input left for a backup that has not shown a picture yet
 	for {
 		select {
 		case <-ctx.Done():
@@ -159,6 +163,9 @@ func (p *providerBroadcastPlanner) watchStandby(ctx context.Context) {
 				p.standby = nil
 			}
 			p.mu.Unlock()
+			if !sb.produced.Load() && p.s.inputRelay.door.full(p.channel.ID, sb.src.ID, time.Time{}) {
+				beside, backup = a, sb.src
+			}
 			sb.close(p.s)
 			continue
 		}
@@ -208,6 +215,25 @@ func (p *providerBroadcastPlanner) watchStandby(ctx context.Context) {
 		h, healthy := p.s.inputHealth(a.link.ss)
 		sinceDecoded := a.decoder.sinceDecoded(now)
 		stressed, threshold := standbyStress(h, healthy, sinceDecoded)
+		if sb != nil && !sb.produced.Load() && p.s.inputRelay.door.full(p.channel.ID, sb.src.ID, time.Time{}) {
+			beside, backup = a, sb.src // its decoder asks again by itself
+		}
+		if healthy && !h.Stalled && h.DataAge < time.Second {
+			beside = nil // it sends again
+		}
+		if sinceDecoded > 0 && a.src.ID != left {
+			left = ""
+		}
+		if sinceDecoded == 0 && p.placeStillTaken(a) {
+			continue
+		}
+		if sinceDecoded > 0 || sb.ready() {
+			p.mu.Lock()
+			if sinceDecoded > 0 && a.src.ID == p.leftFor || sb.ready() && sb.src.ID == p.leftFor {
+				p.leftFor = "" // it works
+			}
+			p.mu.Unlock()
+		}
 		// Switch on failure: once the primary stops delivering pictures past
 		// its adapted threshold (or its tap gave up) a ready standby takes over
 		// at once, before the clock's picture hold would expire.
@@ -237,9 +263,17 @@ func (p *providerBroadcastPlanner) watchStandby(ctx context.Context) {
 			p.lastStress = now
 			racing := p.stalledAttempt != nil
 			p.mu.Unlock()
+			if !racing && beside == a {
+				// Asking again beside it changes nothing. One that stays silent
+				// is left for the backup, with the decoder that waits for it.
+				if healthy && h.Stalled && h.DataAge > standbyGone && p.leaveFor(a, backup) {
+					left = a.src.ID
+				}
+				continue
+			}
 			if sb == nil && !racing {
 				serial++
-				p.openStandby(ctx, a.src, serial, h, threshold)
+				p.openStandby(ctx, a.src, left, serial, h, threshold)
 			}
 			continue
 		}
@@ -256,6 +290,49 @@ func (p *providerBroadcastPlanner) watchStandby(ctx context.Context) {
 			sb.close(p.s)
 		}
 	}
+}
+
+// standbyGone is how long an input is silent before it is left for a backup that
+// did not open beside it.
+const standbyGone = 4 * time.Second
+
+// leaveFor gives a silent input up, and with it its place, and opens src. It does
+// so once for a backup that then shows no picture.
+func (p *providerBroadcastPlanner) leaveFor(a *steadyAttempt, src StreamSource) bool {
+	p.mu.Lock()
+	retry := p.retry
+	if p.attempt != a || retry == nil || p.leftFor == src.ID {
+		p.mu.Unlock()
+		return false
+	}
+	p.attempt = nil
+	p.leftFor, p.leftAt, p.backAt = src.ID, p.s.o.Now(), time.Time{}
+	p.ladder.next, p.ladder.liveEdge = src.ID, false
+	p.mu.Unlock()
+	p.s.inputRelay.door.besideOnly(p.channel.ID, src.ID)
+	p.s.recordSourceHealth(p.channel.ID, a.src, errSteadyStarved, false)
+	p.logger().Info("live input lost", append([]any{"input", a.src.ID, "reason", errSteadyStarved, "next", src.ID, "standby", false}, p.s.duplicateFailoverLogAttrs(p.channel, a.src, src)...)...)
+	retry()
+	return true
+}
+
+// placeStillTaken goes on with the backup an input was left for when the input
+// taken instead of it is refused too: the provider has not freed the place yet,
+// and the backup's refusal said nothing about the backup.
+func (p *providerBroadcastPlanner) placeStillTaken(a *steadyAttempt) bool {
+	p.mu.Lock()
+	retry := p.retry
+	if p.attempt != a || retry == nil || p.leftFor == "" || a.src.ID == p.leftFor || p.backAt.IsZero() || !p.s.inputRelay.door.full(p.channel.ID, a.src.ID, p.backAt) {
+		p.mu.Unlock()
+		return false
+	}
+	p.attempt, p.backAt = nil, time.Time{}
+	p.ladder.next, p.ladder.liveEdge = p.leftFor, false
+	next := p.leftFor
+	p.mu.Unlock()
+	p.logger().Info("live input refused", "input", a.src.ID, "next", next)
+	retry()
+	return true
 }
 
 const standbyReserveFloor = 2 * time.Second
@@ -291,9 +368,11 @@ func standbyStress(h UpstreamHealth, hasHealth bool, sinceDecoded time.Duration)
 	return sinceDecoded > steadyStress || lowReserve && h.DataAge > threshold, threshold
 }
 
-func (p *providerBroadcastPlanner) openStandby(ctx context.Context, primary StreamSource, serial int, h UpstreamHealth, threshold time.Duration) {
+// openStandby opens a backup beside primary. The input just left stays closed: it
+// would take the place it was left for.
+func (p *providerBroadcastPlanner) openStandby(ctx context.Context, primary StreamSource, left string, serial int, h UpstreamHealth, threshold time.Duration) {
 	c := p.channel
-	for _, src := range p.s.orderedSourceCandidates(c, primary.ID) {
+	for _, src := range p.s.orderedSourceCandidates(c, primary.ID, left) {
 		p.mu.Lock()
 		parked := p.ladder.sources[src.ID] != nil && p.ladder.sources[src.ID].parked.After(p.s.o.Now())
 		p.mu.Unlock()
@@ -309,7 +388,8 @@ func (p *providerBroadcastPlanner) openStandby(ctx context.Context, primary Stre
 		input, err := p.s.relayInputLive(link.ss)
 		var decoder transcode.Decoder
 		if err == nil {
-			decoder, err = p.runner.StartDecoder(ctx, transcode.DecoderRequest{SessionID: link.ss.info.ID, InputURL: input, Format: p.format, Live: true, PoolVideo: true, InputFormat: link.format, InputVideo: p.s.steadyDecodeVideo(link), LiveDecode: &link.decode, LiveInputKey: link.decodeInputKey()})
+			paired, picturesIn := p.s.pairedInput(link.ss, input)
+			decoder, err = p.runner.StartDecoder(ctx, transcode.DecoderRequest{SessionID: link.ss.info.ID, Channel: link.ss.info.Channel.ID, InputURL: paired, Format: p.format, Live: true, PoolVideo: true, InputFormat: link.format, InputVideo: p.s.steadyDecodeVideo(link), LiveDecode: &link.decode, LiveInputKey: link.decodeInputKey(), PicturesIn: picturesIn})
 		}
 		if err != nil {
 			link.close(p.s)

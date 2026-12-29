@@ -48,6 +48,12 @@ func MarkChecked(ctx context.Context, s Store, k Key, h Health, scope string) er
 	return s.MarkHealth(ctx, k, h)
 }
 
+// DeadOn reports a Dead seen on the providers of scope, by a check or mid-play. What
+// others called Dead is no more than unknown on these.
+func (e Entry) DeadOn(scope string) bool {
+	return e.Health == HealthDead && scope != "" && strings.TrimPrefix(e.Scope, PlaybackScopePrefix) == scope
+}
+
 func (v *library) SetProviderScope(scope string) { v.scope.Store(&scope) }
 
 func (v *library) providerScope() string {
@@ -81,13 +87,17 @@ func (v *library) provenArgs() []any {
 	return []any{HealthDead, cur, cur}
 }
 
+// deadLooks is dead_looks after a write of health and scope: a record called Dead
+// once more on the same providers keeps its count.
+const deadLooks = `CASE WHEN CAST(? AS INTEGER)=2 AND health=2 AND outcome_scope=? THEN dead_looks ELSE 0 END`
+
 // markScoped writes h with scope unless the row's state matches guard.
 func (v *library) markScoped(ctx context.Context, k Key, h Health, scope, guard string, args ...any) (bool, error) {
 	if h != HealthDead {
 		scope = ""
 	}
-	r, err := v.DB.ExecContext(ctx, `UPDATE vault_releases SET health=?,health_at=?,outcome_scope=? WHERE key=? AND dead=0 AND NOT `+guard,
-		append([]any{h, v.Now().Unix(), scope, k}, args...)...)
+	r, err := v.DB.ExecContext(ctx, `UPDATE vault_releases SET dead_looks=`+deadLooks+`,health=?,health_at=?,outcome_scope=? WHERE key=? AND dead=0 AND NOT `+guard,
+		append([]any{h, scope, h, v.Now().Unix(), scope, k}, args...)...)
 	if err != nil {
 		return false, err
 	}

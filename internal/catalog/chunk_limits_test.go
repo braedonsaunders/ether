@@ -18,6 +18,7 @@ func newChunkTestCatalog(t *testing.T) *Catalog {
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.itemTotals.Patience = time.Hour // for a number, however slow the machine is
 	return c
 }
 

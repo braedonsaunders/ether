@@ -511,3 +511,71 @@ func TestTitleUnionCacheExpiresAtRelease(t *testing.T) {
 		}
 	}
 }
+
+// Where films show when they are out at home, a found copy shows one by its mark. A kept
+// page, its total and the shared list notice a new mark and one that is taken away.
+func TestFilmMarkRefreshesKeptPages(t *testing.T) {
+	ctx, now := t.Context(), time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	c, err := New(store.OpenTest(t), nil, config.Catalog{ReleaseMode: config.ModeDigital}, nil, WithNow(func() time.Time { return now }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	film, shown := core.MovieKey(1), core.MovieKey(2)
+	for key, released := range map[core.RatingKey]time.Time{film: now.AddDate(0, 0, -20), shown: now.AddDate(-2, 0, 0)} {
+		if err := c.UpsertTitle(ctx, core.Title{Key: key, Type: core.TypeMovie, Title: "Film", Released: released}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The availability service counts its changes in the filter of each request.
+	f := core.Filter{Type: core.TypeMovie, DigitalDiscovery: true, GatePolicy: "policy", GateNow: now.Unix(), GateRev: 1}
+	read := func(want int) (kept responseexpiry.Checks) {
+		t.Helper()
+		for name, browse := range map[string]func(context.Context) (core.Page, error){
+			"page": func(ctx context.Context) (core.Page, error) {
+				return c.Browse(ctx, core.BrowseQuery{Filter: f, Limit: 10, Sort: core.SortTitle})
+			},
+			"shared list": func(ctx context.Context) (core.Page, error) {
+				return c.BrowseTitleUnion(ctx, core.BrowseQuery{Limit: 10, Sort: core.SortTitle}, []core.Filter{f})
+			},
+		} {
+			request, expiry := responseexpiry.Track(ctx, nil)
+			expiry.TrackAvailability()
+			p, err := browse(request)
+			if err != nil || p.Total != want || len(p.Items) != want {
+				t.Fatalf("%s has %d of %d films, want %d: %v", name, len(p.Items), p.Total, want, err)
+			}
+			kept = append(kept, expiry.Checks()...)
+		}
+		if n, err := c.CountLibraryBrowse(ctx, f); err != nil || n != want {
+			t.Fatalf("counted %d films, want %d: %v", n, want, err)
+		}
+		return kept
+	}
+	change := func(query string) {
+		t.Helper()
+		if _, err := c.db.ExecContext(ctx, query, film); err != nil {
+			t.Fatal(err)
+		}
+		f.GateRev++
+		c.ConsoleGateChanged()
+	}
+	kept := read(1)
+	c.ConsoleGateChanged() // something else, an episode for instance
+	if !kept.Valid(ctx) {
+		t.Error("a page is dropped although no film changed")
+	}
+	change(`INSERT INTO catalog_home_release_sources(key) VALUES(?)`)
+	if kept.Valid(ctx) {
+		t.Error("a kept page doesn't notice the new film")
+	}
+	kept = read(2)
+	change(`DELETE FROM catalog_home_release_sources WHERE key=?`)
+	if _, err := c.db.ExecContext(ctx, `UPDATE catalog_section_hub_revision SET visibility=visibility+1 WHERE media='movie'`); err != nil {
+		t.Fatal(err)
+	}
+	if kept.Valid(ctx) {
+		t.Error("a kept page doesn't notice that the film is gone")
+	}
+	read(1)
+}

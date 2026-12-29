@@ -40,6 +40,8 @@ func PlaybackHistoryOutcome(outcome core.AttemptOutcome, consoleReason string) c
 	return outcome
 }
 
+const videoConversionOff = "video_conversion_off"
+
 // SetPlaybackFailureReason describes the failure without exposing provider URLs or credentials.
 func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title *core.Title) {
 	var picked *core.PickedVersionError
@@ -58,6 +60,7 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 	var refusal core.PlaybackRefusal
 	var throttled *core.DebridThrottleError
 	var profile *core.NoProfileReleaseError
+	var sources *core.SourcesError
 	var differentTitles *core.OnlyDifferentTitlesError
 	var copies interface{ OtherCopiesTried() bool }
 	p.OtherCopiesTried = errors.As(err, &copies) && copies.OtherCopiesTried()
@@ -182,7 +185,7 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 	case errors.Is(err, core.ErrClientConversionRefused):
 		p.ReasonCode, p.Reason = "client_conversion_refused", "The app asked to play without converting, and no version can play that way."
 	case errors.Is(err, core.ErrVideoTranscodingDisabled):
-		p.ReasonCode, p.Reason = "video_conversion_off", "this device needs video conversion, which is turned off"
+		p.ReasonCode, p.Reason = videoConversionOff, "this device needs video conversion, which is turned off"
 	case errors.As(err, &audio):
 		p.ReasonCode, p.Reason = "required_audio_missing", logredact.Source(audio.Error())
 	case errors.Is(err, core.ErrTrackNotInRelease):
@@ -229,6 +232,11 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 		p.ReasonCode, p.Reason = "timeout", core.CopyCheckTimeoutMessage
 	case errors.Is(err, context.DeadlineExceeded):
 		p.ReasonCode, p.Reason = "timeout", "the source took too long to respond"
+	case errors.As(err, &sources):
+		p.QualityProfile, p.ReasonCode, p.Reason = sources.Profile, "no_release", sources.Error()
+		if sources.Nobody {
+			p.ReasonCode = "no_sources"
+		}
 	case errors.Is(err, core.ErrNoSources), errors.Is(err, core.ErrNoTorrentSources):
 		p.ReasonCode, p.Reason = "no_sources", "No sources are set up to search for this title"
 	case errors.Is(err, core.ErrDownloadPaused):
@@ -299,6 +307,14 @@ func (b *Bus) PublishPlaybackAttemptFailure(ctx context.Context, stage string, u
 		}
 	}
 	p.SetPlaybackFailureReason(err, title)
+	if p.ReasonCode == videoConversionOff && b.opts.VideoConversionOff != nil {
+		// "Turned off" is said by several switches and by a server without a converter.
+		if reason := b.opts.VideoConversionOff(user); reason != "" {
+			p.Reason = reason
+		} else if caps.NoVideoTranscode {
+			p.SetPlaybackFailureReason(core.ErrClientConversionRefused, title)
+		}
+	}
 	_ = b.PublishTyped(EventPlaybackSessionFailed, p, WithCorrelation(Correlation{
 		ViewerID: p.Viewer.ID, TitleID: p.TitleKey, DeviceID: caps.ClientID,
 	}), WithPlaybackQueryStats(ctx))

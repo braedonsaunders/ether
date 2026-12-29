@@ -2,6 +2,7 @@ package segcache
 
 import (
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -54,9 +55,34 @@ const (
 	coverageSlots    = 48
 )
 
+// fullestPart is what the part has that holds most of the sorted segment numbers
+// (core.SegmentPart), counted from its first block. The number of a block in another
+// part is far beyond the end of any file, so a strip over all of them would show none.
+func fullestPart(sorted []int) []int {
+	var most []int
+	for len(sorted) > 0 {
+		part := core.SegmentPart(sorted[0])
+		n := sort.SearchInts(sorted, core.PartSegment(part+1, 0))
+		if n > len(most) {
+			most = sorted[:n]
+		}
+		sorted = sorted[n:]
+	}
+	out := slices.Clone(most)
+	for i := range out {
+		out[i] -= core.PartSegment(core.SegmentPart(out[i]), 0)
+	}
+	return out
+}
+
 // buildReleaseDetail summarizes sorted segment numbers into contiguous spans
-// and a fixed-width coverage strip over the estimated file length.
+// and a fixed-width coverage strip over the estimated file length. Of a release with
+// files in several parts it shows the one that holds most.
 func buildReleaseDetail(id string, sorted []int, bytes, size int64, firstCached time.Time) ReleaseDetail {
+	if all := len(sorted); all > 0 && core.SegmentPart(sorted[all-1]) > 0 {
+		sorted = fullestPart(sorted)
+		bytes = int64(float64(bytes) * float64(len(sorted)) / float64(all))
+	}
 	d := ReleaseDetail{
 		ReleaseID:   id,
 		Segments:    len(sorted),

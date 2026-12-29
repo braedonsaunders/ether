@@ -52,7 +52,7 @@ func TestContinuousHardwareRecovery(t *testing.T) {
 			// Segment zero is published, but the hardware dies during segment one.
 			e.index.next = 1
 			child.forceClose()
-			if err := e.recoverFromEncoderFailure(&child, 20); err != nil {
+			if err := e.recoverFromEncoderFailure(&child, 20, true); err != nil {
 				t.Fatal(err)
 			}
 			args = strings.Join(runner.args[1], " ")
@@ -65,7 +65,7 @@ func TestContinuousHardwareRecovery(t *testing.T) {
 				t.Fatal("software fallback did not latch")
 			}
 			child.forceClose()
-			if err := e.recoverFromEncoderFailure(&child, 21); err == nil || len(runner.args) != 2 {
+			if err := e.recoverFromEncoderFailure(&child, 21, true); err == nil || len(runner.args) != 2 {
 				t.Fatal("software failure must terminate rather than loop")
 			}
 		})
@@ -106,15 +106,13 @@ func TestHardwareOnlyEncoderDoesNotUseTheProcessor(t *testing.T) {
 	}
 }
 
-// A 4K picture takes all of an integrated graphics card. The title card drawn as
-// the channel starts must not cost it the 4K picture, a film being converted may.
-func TestUHDChannelWaitsForTheTitleCard(t *testing.T) {
+// What else runs on the card costs a channel neither its 4K picture nor a wait.
+func TestUHDChannelStartsBesideOtherWork(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		film, plugin bool
-		onAir, want  bool
+		name                string
+		film, plugin, onAir bool
 	}{
-		{name: "title card", want: true},
+		{name: "title card"},
 		{name: "title card and a film", film: true},
 		{name: "a plugin's long scene", plugin: true},
 		{name: "a channel on air", onAir: true},
@@ -125,12 +123,12 @@ func TestUHDChannelWaitsForTheTitleCard(t *testing.T) {
 			m.editTestState(func(st *hardwareState) {
 				st.hw = core.HWAccel{Name: AccelVAAPI, Encoders: []string{"h264_vaapi", "hevc_vaapi"}}
 			})
-			var finish func(error)
+			var finish func()
 			waited := false
 			log := slog.New(onLog(func(r slog.Record) {
 				if strings.HasPrefix(r.Message, "Waiting for the graphics processor") {
 					waited = true
-					finish(nil)
+					finish()
 				}
 			}))
 			gate := &hardwareCapacity{}
@@ -163,7 +161,7 @@ func TestUHDChannelWaitsForTheTitleCard(t *testing.T) {
 					defer enc.Close()
 				}
 			}
-			if (err == nil) != tc.want || waited != tc.want || err != nil && !errors.Is(err, ErrTooManyTranscodes) {
+			if err != nil || waited {
 				t.Fatalf("started: %v, waited: %v", err, waited)
 			}
 		})

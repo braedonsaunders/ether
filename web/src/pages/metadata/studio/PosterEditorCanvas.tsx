@@ -164,6 +164,7 @@ function stripGeometryForFetch(settings: Overlays): Overlays {
 
     const out: CanvasDesign = {};
     if (srcCanvas.landscapeLook) out.landscapeLook = srcCanvas.landscapeLook;
+    if (srcCanvas.wideInfo) out.wideInfo = srcCanvas.wideInfo;
     if (Object.keys(objects).length > 0) out.objects = objects;
     if (elements.length > 0) out.elements = elements;
     if (srcCanvas.creditsIcon !== undefined) out.creditsIcon = srcCanvas.creditsIcon;
@@ -228,6 +229,7 @@ export function PosterEditorCanvas({
   zoom,
   onZoomChange,
   safeGuides = false,
+  wide = false,
   disabled = false,
   onLayersMeasured,
 }: PosterEditorCanvasProps) {
@@ -263,6 +265,10 @@ export function PosterEditorCanvas({
     };
   }, []);
 
+  // Lettering is drawn at the size it is shown, in steps so that dragging the
+  // window does not fetch at every pixel.
+  const pixels = Math.ceil((fitWidth * (window.devicePixelRatio || 1)) / 240) * 240;
+
   const fetchSettings = useMemo(
     () => stripGeometryForFetch(effectiveSettings),
     [effectiveSettings],
@@ -271,11 +277,12 @@ export function PosterEditorCanvas({
   const fetchUrl = useMemo(
     () =>
       canvasPreviewURL(fetchSettings, title.key, user, lang, nonce, {
-        aspect: fetchSettings.canvas?.landscapeLook ? "landscape" : undefined,
+        aspect: wide ? "landscape" : undefined,
+        width: pixels,
         library: scopeLibrary || undefined,
         client: scopeClient || undefined,
       }),
-    [fetchSettings, title.key, user, lang, nonce, scopeLibrary, scopeClient],
+    [fetchSettings, title.key, user, lang, nonce, scopeLibrary, scopeClient, wide, pixels],
   );
 
   const debouncedUrl = useDebouncedValue(fetchUrl, 180);
@@ -321,7 +328,7 @@ export function PosterEditorCanvas({
       fetchedById.set(layer.id, layer);
     }
 
-    const desired = listPosterLayers(effectiveSettings);
+    const desired = listPosterLayers(effectiveSettings, wide);
     const hasHidden = desired.some((entry) => entry.hidden);
     if (!effectiveSettings.enabled && !hasHidden) {
       return [];
@@ -403,7 +410,7 @@ export function PosterEditorCanvas({
     }
 
     return items;
-  }, [canvas, effectiveSettings, dragOverride, locale]);
+  }, [canvas, effectiveSettings, dragOverride, locale, wide]);
 
   const measuredForPanels = useMemo(() => {
     const visible = liveItems.map((item) => item.layer);
@@ -871,7 +878,7 @@ export function PosterEditorCanvas({
       if (e.key === "Delete" || e.key === "Backspace") {
         if (item.locked) return;
         e.preventDefault();
-        onChange(removePosterElement(settings, selectedId));
+        onChange(removePosterElement(settings, selectedId, wide));
         onSelect(null);
         return;
       }
@@ -1007,10 +1014,25 @@ export function PosterEditorCanvas({
                       top: `${item.layer.y * 100}%`,
                       width: `${item.layer.width * 100}%`,
                       height: `${item.layer.height * 100}%`,
-                      opacity: item.opacity,
+                      opacity: item.layer.sample ? item.opacity * 0.4 : item.opacity,
                     }}
                   />
                 ))}
+                {liveItems
+                  .filter((item) => item.layer.sample)
+                  .map((item) => (
+                    <span
+                      key={item.layer.id}
+                      data-sample={item.layer.id}
+                      className="absolute -translate-x-1/2 -translate-y-1/2 rounded bg-black/80 px-1 text-[9px] font-medium leading-[14px] text-white"
+                      style={{
+                        left: `${(item.layer.x + item.layer.width / 2) * 100}%`,
+                        top: `${(item.layer.y + item.layer.height * 0.78) * 100}%`,
+                      }}
+                    >
+                      {t("Sample")}
+                    </span>
+                  ))}
               </div>
 
               <StudioSelectionOverlay

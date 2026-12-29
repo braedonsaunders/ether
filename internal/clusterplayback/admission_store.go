@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/placement"
 	"github.com/braedonsaunders/ether/internal/remotetranscode"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 const maxAdmissionBytes = 256 << 10
@@ -82,6 +83,9 @@ func (r *Runtime) persistAdmission(ctx context.Context, x *execution, id remotet
 	}
 	a := admissionRecord{Version: 1, Route: x.initial.route, Operation: sha256.Sum256([]byte(x.request.Operation)), Request: cloneAdmissionRequest(x.initial.request), Identity: id, StartHash: hash}
 	r.mu.Unlock()
+	// The stored record follows what the encoder was sent, so an index it never
+	// reads cannot exceed maxAdmissionBytes.
+	a.Request = transcode.WithoutUnusedKeyframes(a.Request)
 	a.Keyframes = append([]core.KeyframePoint(nil), a.Request.Info.Keyframes...)
 	a.SlateText = cloneAdmissionStrings(a.Request.SlateText)
 	raw, err := a.encode()

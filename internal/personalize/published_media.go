@@ -233,6 +233,9 @@ type outputTitle struct {
 	FirstPublicScreening        time.Time                    `json:"firstPublicScreening,omitzero"`
 	HomeVideoReleased           time.Time                    `json:"homeVideoReleased,omitzero"`
 	TheatricalReleaseKnown      bool                         `json:"theatricalReleaseKnown,omitzero"`
+	NoCinemaRelease             bool                         `json:"noCinemaRelease,omitzero"`
+	CinemaReleased              time.Time                    `json:"cinemaReleased,omitzero"`
+	HomeListedAt                time.Time                    `json:"homeListedAt,omitzero"`
 	YearSource                  string                       `json:"yearSource,omitzero"`
 	Released                    time.Time                    `json:"released,omitzero"`
 	AddedAt                     time.Time                    `json:"addedAt,omitzero"`
@@ -354,6 +357,9 @@ func encodeOutputTitle(v core.Title) outputTitle {
 		FirstPublicScreening:        v.FirstPublicScreening,
 		HomeVideoReleased:           v.HomeVideoReleased,
 		TheatricalReleaseKnown:      v.TheatricalReleaseKnown,
+		NoCinemaRelease:             v.NoCinemaRelease,
+		CinemaReleased:              v.CinemaReleased,
+		HomeListedAt:                v.HomeListedAt,
 		YearSource:                  v.YearSource,
 		Released:                    v.Released,
 		AddedAt:                     v.AddedAt,
@@ -476,6 +482,9 @@ func decodeOutputTitle(v outputTitle) core.Title {
 		FirstPublicScreening:        v.FirstPublicScreening,
 		HomeVideoReleased:           v.HomeVideoReleased,
 		TheatricalReleaseKnown:      v.TheatricalReleaseKnown,
+		NoCinemaRelease:             v.NoCinemaRelease,
+		CinemaReleased:              v.CinemaReleased,
+		HomeListedAt:                v.HomeListedAt,
 		YearSource:                  v.YearSource,
 		Released:                    v.Released,
 		AddedAt:                     v.AddedAt,

@@ -139,7 +139,7 @@ func (m *Manager) downloadReadFailure(g *generation, offset int64, cause error) 
 	g.downloadFailure.Do(func() {
 		g.noteReadFailure(cause)
 		if g.releaseID() != "" {
-			m.markBad(g.releaseID(), "download source read failed")
+			m.markBad(g.res.Release, g.res.NZB, "download source read failed")
 		}
 	})
 	// A kind session read in download-range mode has no failover: its bytes

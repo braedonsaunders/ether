@@ -356,7 +356,7 @@ func TestLazyClaimReleaseSerializesSuccessor(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			db := store.OpenTest(t)
 			db.SetMaxOpenConns(1)
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 			now := time.Now()
 			hash := lazyHash("overlapping-lazy-flights")

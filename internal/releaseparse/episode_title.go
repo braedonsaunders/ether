@@ -56,6 +56,24 @@ func isGenericEpisodeLabel(word string) bool {
 	return false
 }
 
+// GenericEpisodeTitle reports whether title is one that any show can have for an
+// episode: "Pilot", or a chapter's, part's or episode's number alone.
+func GenericEpisodeTitle(title string) bool {
+	labelled := false
+	for _, word := range strings.Fields(NormalizeTitle(title)) {
+		switch {
+		case word == "pilot", word == "chapter", word == "part", word == "pt", isGenericEpisodeLabel(word):
+			labelled = true
+		case partNumbers[word] > 0:
+		default:
+			if _, err := strconv.Atoi(word); err != nil {
+				return false
+			}
+		}
+	}
+	return labelled
+}
+
 // EpisodeTitleMatches rejects an explicitly different episode title between
 // SxxExx and the technical metadata. Unnamed scene releases remain eligible.
 // A title is only extracted when a recognized metadata boundary follows it.
@@ -201,46 +219,67 @@ var reAudioChannelTag = regexp.MustCompile(`^(?:AAC|AC3|EAC3|DD\+|DDP?|DTS(?:-?H
 // that such a word was found.
 func splitEpisodeTail(tailWords []string) (words, rest []string, boundary bool) {
 	for i, w := range tailWords {
-		u := strings.ToUpper(strings.Trim(w, "-"))
-		base := strings.SplitN(u, "-", 2)[0]
-		technical := false
-		for _, kw := range boundaryKeywords {
-			if u == kw || base == kw {
-				technical = true
-				break
-			}
-		}
-		for _, l := range languages {
-			if u == l.token {
-				technical = true
-				break
-			}
-		}
-		if shortLanguageName(u) != "" && reAudioAfterLanguage.MatchString(" "+strings.Join(tailWords[i+1:], " ")) {
-			technical = true
-		}
-		switch u {
-		case "AAC", "AC3", "EAC3", "DDP", "DDP5", "DTS", "TRUEHD", "MP3", "FLAC", "OPUS",
-			"READNFO", "UNCENSORED", "EXTENDED", "WS", "FS", "NTSC", "PAL",
-			// Release tags that can precede the resolution; they are not
-			// episode title words ("Show.S01E01.DV.2160p.WEB").
-			"DV", "DOVI", "HDR10PLUS", "SDR", "HYBRID", "RERIP", "REAL", "10BIT", "DUAL", "DL",
-			"SUBT", "SUBTITULADO", "VOSE", "VOS",
-			"UNCUT", "REMASTERED", "IMAX",
-			"BW", "FINAL", "REPACK2", "REPACK3", "PROPER2",
-			"ALL4", "IP", "ITVX", "MY5", "NORDIC", "DSNP", "AMZN", "ATVP", "NF", "HMAX", "MAX",
-			"PCOK", "HULU", "STAN", "CRAV", "APTV", "APTV+", "CR", "PMTP", "PPLUS", "SHO", "RKTN", "VIKI":
-			technical = true
-		}
-		if reAudioChannelTag.MatchString(u) {
-			technical = true
-		}
-		if technical {
+		if technicalEpisodeWord(tailWords, i) || marksBeforeMetadata(tailWords, i) {
 			return words, tailWords[i:], true
 		}
 		words = append(words, w)
 	}
 	return words, nil, false
+}
+
+// Languages and picture marks that can also be a word of a title. They are a mark
+// where nothing but other marks and the release metadata follow.
+var episodeTailMarks = map[string]bool{
+	"FLEMISH": true, "BASQUE": true, "WELSH": true, "CATALAN": true, "GALICIAN": true, "IRISH": true, "GAELIC": true, "SAMI": true, "FAROESE": true,
+	"LUXEMBOURGISH": true, "VOSTFR": true, "VOSTA": true, "VOSTEN": true, "VOST": true, "VOF": true, "VFF": true, "VFQ": true, "VFI": true, "VF2": true,
+	"SUBFRENCH": true, "TRUEFRENCH": true, "SUBITA": true, "SUBBED": true, "DUBBED": true, "HLG": true, "HDR": true, "HDR10": true, "HFR": true, "50FPS": true, "60FPS": true,
+}
+
+func marksBeforeMetadata(tailWords []string, i int) bool {
+	start := i
+	for i < len(tailWords) && episodeTailMarks[strings.ToUpper(strings.Trim(tailWords[i], "-"))] {
+		i++
+	}
+	return i > start && i < len(tailWords) && technicalEpisodeWord(tailWords, i)
+}
+
+// technicalEpisodeWord reports a word that begins the release metadata.
+func technicalEpisodeWord(tailWords []string, i int) bool {
+	u := strings.ToUpper(strings.Trim(tailWords[i], "-"))
+	base := strings.SplitN(u, "-", 2)[0]
+	technical := false
+	for _, kw := range boundaryKeywords {
+		if u == kw || base == kw {
+			technical = true
+			break
+		}
+	}
+	for _, l := range languages {
+		if u == l.token {
+			technical = true
+			break
+		}
+	}
+	if shortLanguageName(u) != "" && reAudioAfterLanguage.MatchString(" "+strings.Join(tailWords[i+1:], " ")) {
+		technical = true
+	}
+	switch u {
+	case "AAC", "AC3", "EAC3", "DDP", "DDP5", "DTS", "TRUEHD", "MP3", "FLAC", "OPUS",
+		"READNFO", "UNCENSORED", "EXTENDED", "WS", "FS", "NTSC", "PAL",
+		// Release tags that can precede the resolution; they are not
+		// episode title words ("Show.S01E01.DV.2160p.WEB").
+		"DV", "DOVI", "HDR10PLUS", "SDR", "HYBRID", "RERIP", "REAL", "10BIT", "DUAL", "DL",
+		"SUBT", "SUBTITULADO", "VOSE", "VOS",
+		"UNCUT", "REMASTERED", "IMAX",
+		"BW", "FINAL", "REPACK2", "REPACK3", "PROPER2",
+		"ALL4", "IP", "ITVX", "MY5", "NORDIC", "DSNP", "AMZN", "ATVP", "NF", "HMAX", "MAX",
+		"PCOK", "HULU", "STAN", "CRAV", "APTV", "APTV+", "CR", "PMTP", "PPLUS", "SHO", "RKTN", "VIKI":
+		technical = true
+	}
+	if reAudioChannelTag.MatchString(u) {
+		technical = true
+	}
+	return technical
 }
 
 func episodeTail(spaced string, marker []int) (words, rest []string, boundary bool) {
@@ -528,7 +567,8 @@ func episodeSeriesYear(name string) seriesYear {
 	consider(reKoreanSeason.FindStringIndex(spaced))
 	consider(reKoreanEpisode.FindStringIndex(spaced))
 	consider(spanishEpisodeIndexWithRaw(name, spaced))
-	consider(reSeasonOnly.FindStringIndex(spaced))
+	_, season, _ := parseSeasonOnly(normName, spaced)
+	consider([]int{season})
 	consider(reSeasonWord.FindStringIndex(spaced))
 	consider(reOrdinalSeasonWord.FindStringIndex(spaced))
 	consider(reMiniseriesPart.FindStringIndex(spaced))

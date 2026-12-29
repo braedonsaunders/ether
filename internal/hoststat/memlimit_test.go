@@ -3,6 +3,7 @@ package hoststat
 import (
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"testing"
 )
 
@@ -52,6 +53,23 @@ func TestMemoryCeiling(t *testing.T) {
 	}
 	if got := memoryCeiling(0, 8*gib, swapUnknown); got != 7*gib {
 		t.Errorf("bare-metal guard ceiling = %d, want %d", got, 7*gib)
+	}
+	if got := memoryCeiling(0, gib, swapUnknown); got != gib/2 {
+		t.Errorf("guard ceiling of a 1 GiB machine = %d, want %d", got, gib/2)
+	}
+}
+
+// A raise gives the heap room. It does not make the machine larger.
+func TestRaisedLimitDoesNotPromiseMoreWork(t *testing.T) {
+	const gib = 1 << 30
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(9 * gib))
+	defer chosenLimit.Store(chosenLimit.Swap(6 * gib))
+	defer optionalMemoryPressure.Store(optionalMemoryPressure.Swap(false))
+	if got := PlanningMemoryLimit(); got != 6*gib {
+		t.Errorf("planning with %d after a raise, want %d", got, 6*gib)
+	}
+	if got := OptionalMemoryLimit(); got != 9*gib {
+		t.Errorf("caches may use %d after a raise, want %d", got, 9*gib)
 	}
 }
 

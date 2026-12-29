@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/braedonsaunders/ether/internal/overlays/landscapelook"
 	"github.com/braedonsaunders/ether/internal/ratings"
 )
 
@@ -180,9 +182,64 @@ type Preset struct {
 
 func boolPtr(v bool) *bool { return &v }
 
+// marqueePresets are whole looks for posters and wide cards together: the title
+// logo on textless art over a soft shade, with the facts in one quiet line.
+func marqueePresets() []Preset {
+	look := func(id, name, description string, change func(*StyleOverride)) Preset {
+		p := Preset{ID: id, Name: name, Description: description, Override: StyleOverride{
+			Enabled: boolPtr(true), Status: boolPtr(false), Quality: boolPtr(false), Ratings: boolPtr(false), Details: boolPtr(false),
+			AgeRating: boolPtr(false), HideDenominator: boolPtr(true),
+			ArtworkMode: ArtworkModeTextless, Vignette: VignetteDark, RatingStyle: "combined", RatingPalette: RatingPaletteTiered,
+			RatingLayout: RatingLayoutOff, RibbonShape: RibbonShapeOff, QualityStyle: QualityStyleOff,
+			Layers: &DesignLayers{
+				Font:        "inter",
+				Logo:        &LogoBox{MaxWidth: .75, MaxHeight: .25, Bottom: .28, Anchor: "center", CapHeight: .2267},
+				TitleText:   &TitleTextStyle{Font: "bebasneue", Uppercase: true, MaxLines: 2, Size: .1427, LineHeight: .832, Bottom: .28, Shadow: .0053, Height: .2267},
+				TopShade:    &ShadeBand{Height: .4, Opacity: .86, Curve: 1},
+				BottomShade: &ShadeBand{Height: .5, Opacity: .88, Curve: 1.5},
+			},
+			Canvas: &CanvasDesign{LandscapeLook: &landscapelook.Settings{
+				Artwork: "textless", Shade: "black", Badge: "on", BadgeFacts: slices.Clone(highlightFacts), LogoScale: 1.3, Details: []string{"genre", "year"},
+			}},
+		}}
+		change(&p.Override)
+		return p
+	}
+	line := func(o *StyleOverride) {
+		o.Ratings, o.Details, o.RatingLayout = boolPtr(true), boolPtr(true), RatingLayoutMinimalist
+		o.Layers.Info = &InfoLine{
+			Kind: "minimalist", Fields: []string{"genre", "year", "rating"}, ScoreAs: "number", Separator: "pip", ScoreMark: "star",
+			Size: .055, X: .05, Y: .92, Color: infoDefaultColor, Palette: slices.Clone(PrestigeScorePalette),
+		}
+	}
+	return []Preset{
+		look("marquee", "Marquee", "Title logo on a dark shade, for posters and wide cards", func(o *StyleOverride) {
+			o.Layers.TopShade = nil
+			o.Layers.Logo.Anchor, o.Layers.Logo.Bottom, o.Layers.TitleText.Bottom = "bottom", .056, .056
+		}),
+		look("marquee_tint", "Marquee Tint", "The shade takes the artwork's own colour", func(o *StyleOverride) {
+			line(o)
+			o.Layers.TopShade = nil
+			o.Layers.BottomShade = &ShadeBand{Height: .5, Opacity: .88, Curve: 1, Tint: "poster", Fade: "smooth", Frost: 1}
+			o.Canvas.LandscapeLook.Shade = "colored"
+			o.Canvas.LandscapeLook.Details = []string{"genre", "year", "score"}
+		}),
+		look("marquee_notch", "Marquee Notch", "Frosted notch, with genre, year and score", func(o *StyleOverride) {
+			line(o)
+			o.Status, o.RibbonShape, o.RibbonFinish = boolPtr(true), RibbonShapeNotch, RibbonFinishFrosted
+			o.RibbonTrigger, o.RibbonContent = RibbonTriggerAutomatic, RibbonContentText
+			o.Layers.Facts = slices.Clone(highlightFacts)
+			o.Layers.Notch = &NotchLayer{Position: "center", Width: 1.05, Height: 1.05, Font: .43, Pad: 1, Opacity: .92,
+				Plate: Plate{Style: "frosted", Glass: &Glass{Tone: "soft", Opacity: .75}}}
+			o.Canvas.LandscapeLook.BadgeShape = "chip"
+			o.Canvas.LandscapeLook.Details = []string{"genre", "year", "score"}
+		}),
+	}
+}
+
 // Presets returns the built-in curated Poster Studio presets.
 func Presets() []Preset {
-	presets := []Preset{
+	presets := append(marqueePresets(), []Preset{
 		{
 			ID:          "dark_matte",
 			Name:        "Dark Matte",
@@ -460,7 +517,7 @@ func Presets() []Preset {
 				QualityStyle: QualityStyleOff,
 			},
 		},
-	}
+	}...)
 	for i := range presets {
 		presets[i].Override.RatingSourceFormat = RatingSourceIcon
 		if presets[i].Override.AgeRatingFormat == "" {

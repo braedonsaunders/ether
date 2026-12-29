@@ -37,10 +37,10 @@ func cloudGuideLogoClient(pr *Request) bool {
 	if pr == nil || strings.EqualFold(pr.Product, "Plex Web") {
 		return false
 	}
-	if strings.EqualFold(pr.Product, "Plex for Apple TV") || strings.EqualFold(pr.Product, "Plex for iOS") || plexAndroidClient(pr) {
+	if strings.EqualFold(pr.Product, "Plex for Apple TV") || strings.EqualFold(pr.Product, "Plex for iOS") || strings.EqualFold(pr.Product, "Plex for LG") || plexAndroidClient(pr) {
 		return true
 	}
-	cloud := strings.EqualFold(pr.Platform, "tvOS") || strings.EqualFold(pr.Platform, "iOS") || strings.EqualFold(pr.Platform, "iPadOS") || strings.EqualFold(pr.Platform, "Android")
+	cloud := strings.EqualFold(pr.Platform, "tvOS") || strings.EqualFold(pr.Platform, "iOS") || strings.EqualFold(pr.Platform, "iPadOS") || strings.EqualFold(pr.Platform, "Android") || strings.EqualFold(pr.Platform, "webOS")
 	return cloud && (pr.Product == "" || strings.HasPrefix(strings.ToLower(pr.Product), "plex"))
 }
 

@@ -44,6 +44,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/llm"
 	"github.com/braedonsaunders/ether/internal/mediaservers"
 	"github.com/braedonsaunders/ether/internal/plextv"
@@ -107,10 +108,14 @@ type Sessions interface {
 }
 
 // UserStore is the user-administration surface (satisfied by core.Auth
-// implementations; only the two admin methods are required here).
+// implementations; only the admin methods are required here).
 type UserStore interface {
 	Users(ctx context.Context) ([]core.User, error)
+	// UpdateUser saves the settings including the libraries; an empty list
+	// opens every library.
 	UpdateUser(ctx context.Context, u core.User) error
+	// UpdateUserLimits saves the settings and leaves the libraries as stored.
+	UpdateUserLimits(ctx context.Context, u core.User) error
 }
 
 // StatusFunc returns a JSON-able status blob for a dashboard card. It may
@@ -148,6 +153,10 @@ type IndexerTestReport struct {
 }
 
 type Deps struct {
+	// Kept serves /api/kept; nil answers 503.
+	Kept *keep.Service
+	// OwnRequests are the titles that a viewer asked for; nil for none.
+	OwnRequests   func(ctx context.Context, viewer int64) ([]OwnRequest, error)
 	ConsoleStream *StreamHub
 	SignInPlugins func(context.Context) ([]SignInChoice, error)
 	SQLiteHealth  func() *store.SQLiteHealth
@@ -165,6 +174,7 @@ type Deps struct {
 	PeerWebPlayers     func(context.Context) map[string]string
 	FrontendAPIKeys    FrontendAPIKeys
 	FavoritesMirror    FavoritesMirror
+	HeartWatchlist     HeartWatchlist
 	ViewerReports      ViewerReports
 	NotInterested      NotInterestedPortal
 	ViewerContacts     ViewerContacts
@@ -430,6 +440,10 @@ type Deps struct {
 	// Trakt is the per-viewer Trakt OAuth device-code integration.
 	// Nil answers 503.
 	Trakt Trakt
+	// TraktWatchlistFull reports whether a viewer's Trakt watchlist is marked
+	// full. It is read only for the signed-in viewer on /api/me/trakt.
+	// Optional.
+	TraktWatchlistFull func(context.Context, int64) (bool, error)
 
 	// Prerolls backs /api/admin/prerolls*. Nil hides the routes.
 	Prerolls Prerolls
@@ -667,6 +681,35 @@ func (h *Handler) routes() *route.Mux {
 		method, path, _ := strings.Cut(pattern, " ")
 		ownerRoutes = append(ownerRoutes, route.Route{Method: method, Pattern: path})
 	}
+	api("GET /api/kept", h.handleKept)
+	api("GET /api/kept/{key}", h.handleKept)
+	api("PUT /api/kept/{key}", h.handleKept)
+	api("DELETE /api/kept/{key}", h.handleKept)
+	api("PUT /api/kept/{key}/episodes/{episode}", h.handleKept)
+	api("POST /api/kept/{key}/retry", h.handleKept)
+	api("POST /api/kept/{key}/search", h.handleKept)
+	api("GET /api/kept/{key}/preview", h.handleKept)
+	api("GET /api/kept/{key}/candidates", h.handleKept)
+	api("POST /api/kept/{key}/candidates", h.handleKept)
+	api("GET /api/kept/{key}/season-candidates", h.handleKept)
+	api("POST /api/kept/{key}/season-candidates", h.handleKept)
+	api("POST /api/kept/{key}/pick", h.handleKept)
+	api("DELETE /api/kept/{key}/pick", h.handleKept)
+	api("POST /api/kept/confirm-loss", h.handleKept)
+	api("GET /api/kept/profiles", h.handleKept)
+	api("GET /api/kept-lists", h.handleKept)
+	api("PUT /api/kept-lists", h.handleKept)
+	api("PUT /api/kept-lists/asks", h.handleKept)
+	api("GET /api/kept-lists/{id}/titles", h.handleKept)
+	api("DELETE /api/kept-lists/{id}/stopped/{key}", h.handleKept)
+	api("POST /api/kept-lists/preview", h.handleKept)
+	api("DELETE /api/kept-lists/{id}", h.handleKept)
+	api("POST /api/kept-lists/{id}/answer", h.handleKept)
+	api("POST /api/kept-lists/{id}/let-go", h.handleKept)
+	api("GET /api/kept-requests", h.handleKept)
+	api("POST /api/kept-requests/seen", h.handleKept)
+	api("POST /api/kept-requests/{id}/answer", h.handleKept)
+	api("POST /api/kept-requests/{id}/allow", h.handleKept)
 	// Public bootstrap: minimal, non-sensitive; the SPA needs it before auth.
 	mux.HandleFunc("GET /api/bootstrap", h.handleBootstrap)
 	mux.HandleFunc("GET /api/health", h.handleHealth)
@@ -685,14 +728,19 @@ func (h *Handler) routes() *route.Mux {
 	mux.HandleFunc("GET /api/me/season", h.handleMeSeason)
 	mux.HandleFunc("GET /api/me/season/prefs", h.handleMeSeasonPrefs)
 	mux.HandleFunc("GET /api/me/watch-together", h.handleMeWatchTogether)
+	mux.HandleFunc("GET /api/me/web-player", h.portalWebPlayer)
+	mux.HandleFunc("POST /api/me/web-player", h.portalWebPlayer)
 	mux.HandleFunc("PUT /api/me/season/prefs", h.handleMeSeasonPrefs)
 	api("GET /api/season", h.handleSeason)
 	mux.HandleFunc("GET /api/me/favorite-episode-alert", h.portalFavoriteEpisodeAlert)
 	mux.HandleFunc("POST /api/me/favorite-episode-alert", h.portalFavoriteEpisodeAlert)
 	mux.HandleFunc("GET /api/me/reports", h.viewerReports)
 	mux.HandleFunc("POST /api/me/reports", h.viewerReports)
+	mux.HandleFunc("GET /api/me/requests", h.ownRequests)
 	mux.HandleFunc("GET /api/me/favorites-mirror", h.portalFavoritesMirror)
 	mux.HandleFunc("POST /api/me/favorites-mirror", h.portalFavoritesMirror)
+	mux.HandleFunc("GET /api/me/heart-watchlist", h.portalHeartWatchlist)
+	mux.HandleFunc("POST /api/me/heart-watchlist", h.portalHeartWatchlist)
 	mux.HandleFunc("GET /api/me/apps", h.portalConnectApps)
 	mux.HandleFunc("GET /api/me/apps/{surface}/logo", h.portalConnectAppLogo)
 	mux.HandleFunc("GET /api/me/kids", h.handleMyKids)
@@ -745,6 +793,8 @@ func (h *Handler) routes() *route.Mux {
 	api("POST /api/viewers/{id}/favorites-mirror", h.ownerFavoritesMirror)
 	api("GET /api/viewers/{id}/default-vela-skin", h.handleViewerSkin)
 	api("PUT /api/viewers/{id}/default-vela-skin", h.handleViewerSkin)
+	api("GET /api/viewers/{id}/heart-watchlist", h.ownerHeartWatchlist)
+	api("POST /api/viewers/{id}/heart-watchlist", h.ownerHeartWatchlist)
 	api("GET /api/viewers/{id}/contact-info", h.handleViewerContactInfo)
 	api("PUT /api/viewers/{id}/contact-info", h.handleViewerContactInfo)
 	api("GET /api/viewers/{id}/apps", h.ownerConnectApps)

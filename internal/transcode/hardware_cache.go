@@ -77,15 +77,15 @@ type cachedHardwareDevice struct {
 }
 
 type cachedHardwareFeatures struct {
-	SoftwareToneMapOnly                                             bool
-	DRM                                                             *drmGraphicsFacts
-	GOOS                                                            string
-	Encoders, HWAccels, Filters, OverlayEOF                         map[string]bool
-	Muxers, Demuxers, Decoders, BSFs, InputProtocols                map[string]bool
-	FiltersProbed, CUDAP010, ScaleVTFormat, VPPQSVToneMap           bool
-	X265DolbyVision, JellyfinClock, InputThreadQueue, VAAPIMeasured bool
-	ProbeDetail                                                     string
-	OpenCL                                                          *bool
+	SoftwareToneMapOnly                                   bool
+	DRM                                                   *drmGraphicsFacts
+	GOOS                                                  string
+	Encoders, HWAccels, Filters, OverlayEOF               map[string]bool
+	Muxers, Demuxers, Decoders, BSFs, InputProtocols      map[string]bool
+	FiltersProbed, CUDAP010, ScaleVTFormat, VPPQSVToneMap bool
+	X265DolbyVision, JellyfinClock, InputThreadQueue      bool
+	ProbeDetail                                           string
+	OpenCL                                                *bool
 }
 
 func saveHardwareFeatures(f features) cachedHardwareFeatures {
@@ -94,7 +94,7 @@ func saveHardwareFeatures(f features) cachedHardwareFeatures {
 		Muxers: f.muxers, Demuxers: f.demuxers, Decoders: f.decoders, BSFs: f.bsfs, InputProtocols: f.inputProtocols,
 		FiltersProbed: f.filtersProbed, CUDAP010: f.cudaP010ToneMap, ScaleVTFormat: f.scaleVTFormat, VPPQSVToneMap: f.vppQSVTonemap,
 		X265DolbyVision: f.x265DolbyVisionOption, JellyfinClock: f.jellyfinSegmentClock, InputThreadQueue: f.inputThreadQueue,
-		VAAPIMeasured: f.vaapiMeasured, ProbeDetail: f.probeDetail, DRM: f.drm, SoftwareToneMapOnly: f.softwareToneMapOnly,
+		ProbeDetail: f.probeDetail, DRM: f.drm, SoftwareToneMapOnly: f.softwareToneMapOnly,
 	}
 	if f.openCL != nil && f.openCL.ready.Load() {
 		ok := !f.openCL.unavailable.Load()
@@ -109,7 +109,7 @@ func (s cachedHardwareFeatures) restore() features {
 		muxers: s.Muxers, demuxers: s.Demuxers, decoders: s.Decoders, bsfs: s.BSFs, inputProtocols: s.InputProtocols,
 		filtersProbed: s.FiltersProbed, cudaP010ToneMap: s.CUDAP010, scaleVTFormat: s.ScaleVTFormat, vppQSVTonemap: s.VPPQSVToneMap,
 		x265DolbyVisionOption: s.X265DolbyVision, jellyfinSegmentClock: s.JellyfinClock, inputThreadQueue: s.InputThreadQueue,
-		vaapiMeasured: s.VAAPIMeasured, probeDetail: s.ProbeDetail, drm: s.DRM, softwareToneMapOnly: s.SoftwareToneMapOnly,
+		probeDetail: s.ProbeDetail, drm: s.DRM, softwareToneMapOnly: s.SoftwareToneMapOnly,
 	}
 	if s.OpenCL != nil {
 		f.openCL = &openCLProbe{}

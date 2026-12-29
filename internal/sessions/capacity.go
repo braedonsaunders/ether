@@ -21,7 +21,7 @@ func capacityError(err error) error {
 	if errors.Is(err, transcode.ErrEncoderCapacity) {
 		return &frontend.TranscodeCapacityError{RetryAfter: time.Second, Cause: err}
 	}
-	if errors.Is(err, transcode.ErrTooManyTranscodes) || errors.Is(err, transcode.ErrVAAPIToneCapacity) {
+	if errors.Is(err, transcode.ErrTooManyTranscodes) {
 		return &frontend.TranscodeCapacityError{RetryAfter: 5 * time.Second, Cause: err}
 	}
 	var graphErr *transcode.GraphError
@@ -49,7 +49,7 @@ func admissionRefusalReason(err error) string {
 			msg += " (" + strings.Join(capacity.Viewers, ", ") + ")"
 		}
 		return msg
-	case errors.Is(err, transcode.ErrEncoderCapacity), errors.Is(err, transcode.ErrVAAPIToneCapacity):
+	case errors.Is(err, transcode.ErrEncoderCapacity):
 		return err.Error()
 	case errors.Is(err, transcode.ErrTooManyTranscodes), errors.Is(err, frontend.ErrTranscodeCapacity):
 		return "all video conversion slots in use"

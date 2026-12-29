@@ -9,6 +9,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -24,11 +25,12 @@ import (
 // switch streams.
 //
 // The client contract it enforces: a new segment appears within about one
-// target duration, always. Producers ingest segments; the timeline publishes
-// them at real-time pace from an optional reserve (a server-side buffer of
-// already-fetched provider segments) and, when nothing is ready about a
-// quarter target duration after a segment is due, publishes pre-encoded
-// slate instead.
+// target duration. Producers ingest segments; the timeline publishes them at
+// real-time pace from an optional reserve (a server-side buffer of
+// already-fetched provider segments). When nothing is ready it publishes
+// pre-encoded slate: about a quarter target duration after a segment is due
+// if the provider went silent, and only after lateSegmentTargets while it
+// keeps sending.
 type ownedTimeline struct {
 	hasA53Captions bool // caption packets observed in the actual HLS output
 	label          string
@@ -52,8 +54,10 @@ type ownedTimeline struct {
 	mu                 sync.Mutex
 	changingProducer   bool
 	copyOutputDeadline bool
+	leavesStill        atomic.Bool   // see leavesStillPlaylist
 	holdCopyCut        bool          // pace holds while an exact fMP4 copy cut is carried into the encoder
 	target             time.Duration // fixed at the first publication
+	movedAt            time.Time     // when a late segment last let the playlist move without one
 	windowSpan         time.Duration
 	dvrWindow          time.Duration
 	dvr                *transcode.LiveDVRStore
@@ -65,6 +69,11 @@ type ownedTimeline struct {
 	// startMedia, when set, also starts the first playlist once that much
 	// media is in hand (a real-time producer's long first segment).
 	startMedia time.Duration
+	// startPair, when set, is the length from which one segment does not begin
+	// the first playlist alone, if the next one can come within startWait.
+	startPair time.Duration
+	// startPairEnd, when set, is when that wait ends for the app's sake.
+	startPairEnd time.Time
 	// startMinMedia, when set, requires the first playlist to hold both
 	// startSegs segments and at least max(startMinMedia, ~2*target) of
 	// media (within startWait) so a player does not stall on a single short
@@ -80,6 +89,14 @@ type ownedTimeline struct {
 	// HLS player fails a live playlist that first lists fewer than three.
 	startAheadSegs int
 	producerAt     time.Time // when the current producer started (startAheadSegs)
+	// handOver, set for a copy, is how much media the app is to have in hand:
+	// pieces are not held back while it has less. Zero paces every piece.
+	handOver time.Duration
+	// startPieces is how many whole pieces of the first playlist the provider has
+	// already handed over; they are cut within moments.
+	startPieces int
+	hand        time.Duration // media published and not played yet, at handAt
+	handAt      time.Time
 	// rebaseMedia, set for Ether's own producers (the relay), rewrites each
 	// published fMP4 segment's decode times so its media time is its place
 	// on the session clock (seg.start, the plan's windowStartSeconds): a
@@ -405,6 +422,13 @@ func (t *ownedTimeline) tsOnly() bool {
 	return t.mapRes == "" || strings.HasPrefix(t.mapRes, "slate-")
 }
 
+// onSlate reports that the reconnect screen stands, for want of media.
+func (t *ownedTimeline) onSlate() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.slating > 0
+}
+
 // slateRunCount is how many slate episodes the timeline has published.
 func (t *ownedTimeline) slateRunCount() int {
 	t.mu.Lock()
@@ -502,6 +526,23 @@ func (t *ownedTimeline) fail(err error) {
 	t.mu.Unlock()
 }
 
+// lateSegmentTargets is how many target durations the playlist may stand
+// still while the provider keeps sending. ExoPlayer gives a playlist up
+// after 3.5 of them.
+const lateSegmentTargets = 3
+
+// lateListKeeps is how many segments stay listed while a copy's next one is late.
+const lateListKeeps = 3
+
+// leavesStillPlaylist reports a player that gives a live playlist up when a
+// segment is longer than promised or fails to come: Apple's. An iPhone never
+// asked for a segment of five seconds under a target of two: iOS refuses the
+// playlist as soon as one is listed. Such a player gets the reconnect screen
+// first, and never a segment that rounds above the target.
+func leavesStillPlaylist(caps core.ClientCaps) bool {
+	return caps.NativeBrowserLiveHLS || caps.AppleBrowserHLS || transcode.AppleClient(caps)
+}
+
 func (t *ownedTimeline) tickLocked(now time.Time) {
 	if t.closed || t.recoveryFailed != nil {
 		return
@@ -532,6 +573,17 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 			// ingest and the next publication tick, even with a one-second target.
 			enough = len(t.pending) >= t.startSegs || t.startMedia > 0 && depth >= t.startMedia
 		}
+		if t.startPair > 0 && len(t.pending) == 1 && depth >= t.startPair*19/20 && depth < t.startWaitLocked() &&
+			(t.startPairEnd.IsZero() || now.Before(t.startPairEnd)) {
+			// A player asks again after the target, just when it has
+			// played this one. The next is then only just there, or not.
+			enough = false
+		}
+		if len(t.pending) < min(t.startPieces, browserOpeningSegments) && now.Sub(t.firstAt) < startPiecesWait {
+			// An app asks again only after the target. What is there already
+			// belongs in the first list, or it has nothing to play until then.
+			enough = false
+		}
 		// A producer still ahead of real time is racing through the
 		// backlog: its next segments are moments away, so the first
 		// playlist lists startAheadSegs. It waits only while ahead, never
@@ -540,7 +592,7 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 		if enough && ahead && len(t.pending) < t.startAheadSegs {
 			enough = false
 		}
-		if !enough && now.Sub(t.firstAt) < t.startWaitLocked() {
+		if !enough && now.Sub(t.firstAt) < max(t.startWaitLocked(), t.startPiecesWaitLocked()) {
 			return
 		}
 		t.target = projTarget
@@ -578,7 +630,8 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 		// must not hold the next one back for its whole length.
 		due := t.lastAt.Add(t.nextDueLocked())
 		excess := t.depthLocked()-head.dur >= t.reserve+t.target
-		if t.nextSeq >= t.openingDemand && t.reserve > 0 && now.Before(due) && !excess {
+		short := t.inHandLocked(now) < t.handOver
+		if t.nextSeq >= t.openingDemand && t.reserve > 0 && now.Before(due) && !excess && !short {
 			break
 		}
 		at := due
@@ -595,11 +648,8 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 			t.recoverySince = time.Time{}
 		case t.recoverySince.IsZero() && !now.Before(t.lastAt.Add(t.nextDueLocked())):
 			t.recoverySince = now
-		case !t.recoverySince.IsZero() && now.Sub(t.recoverySince) >= iptvStartMax:
-			t.recoveryFailed = ownedStartError("timeout", context.DeadlineExceeded, nil)
-			t.err = t.recoveryFailed
-			t.wakeLocked()
-			t.stopRecovery()
+		case !t.recoverySince.IsZero() && now.Sub(t.recoverySince) >= silentChannelEnd:
+			t.endSilentLocked()
 			return
 		}
 	}
@@ -607,24 +657,77 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 		// Playlist sources have no persistent socket. Use the last new
 		// media received unless the producer has transport health.
 		quiet := now.Sub(t.lastIngestAt) >= 2*t.target
+		sending, encoderOnly := !quiet, false
 		if t.inputHealth != nil {
 			if health, ok := t.inputHealth(); ok {
 				quiet = liveInputOutage(health, t.target)
+				sending = !quiet && !health.Stalled
+				// The producer also ends when Ether's own encoder stops.
+				encoderOnly = sending
 			}
 		}
 		elapsed := now.Sub(t.lastAt)
+		inputFailed := t.inputFailed
 		outputLate := (t.guardOutputDeadline || t.changingProducer) && (t.slating > 0 || elapsed >= 5*t.target/4)
 		outputLate = outputLate || t.passthroughOutputDeadline && (t.slating > 0 || elapsed >= t.target+passthroughCutGrace)
-		// Copy cannot cut until another keyframe arrives. Transport health
-		// can stay green for the whole long GOP. Cover that wait from the
-		// last published cut, allowing a small poll/muxer scheduling margin.
 		outputLate = outputLate || t.copyOutputDeadline && (t.slating > 0 || elapsed >= t.target+250*time.Millisecond)
 		if t.holdCopyCut {
 			// A long GOP or its handoff can run past one short hold.
 			// Recheck at the playlist deadline before inserting another.
 			outputLate = elapsed >= t.target+250*time.Millisecond
 		}
-		for (t.inputFailed || quiet || outputLate) && !now.Before(t.lastAt.Add(t.nextDueLocked())) {
+		await := max(lateSegmentTargets*t.target, t.lastDur+t.target)
+		if t.leavesStill.Load() {
+			await = 5 * t.target / 4 // the longest segment it takes is in by then
+		}
+		if sending && t.slating == 0 && t.copyOutputDeadline && !t.leavesStill.Load() && elapsed < copyCutWait {
+			// A copy is cut where the provider has a full picture, so this segment may
+			// take as long as a copied one can last. The player waits for it as long as
+			// the playlist moves, and to it one segment less at the front is a move.
+			moved := later(t.lastAt, t.movedAt)
+			if len(t.window) > lateListKeeps && lateSegmentTargets*t.target < copyCutWait && now.Sub(moved) >= 5*t.target/2 {
+				t.unlistOldestLocked()
+				t.movedAt, moved = now, now
+				changed = true
+			}
+			await = max(await, min(copyCutWait, moved.Sub(t.lastAt)+lateSegmentTargets*t.target))
+		}
+		if sending && t.slating == 0 && elapsed < await {
+			// The provider is still sending, so the next segment is only
+			// late. A player waits for it. Slate changes the picture
+			// format twice, and some players never show a picture again.
+			// A segment longer than the target gives it more to play.
+			outputLate = false
+			inputFailed = inputFailed && !encoderOnly
+		}
+		if t.slating == 0 && elapsed < await && t.handOver > 0 && t.inHandLocked(now) > t.target {
+			// The app was given its pieces ahead and still plays them. The
+			// provider may well be back before they are through.
+			quiet, inputFailed, outputLate = false, false, false
+		}
+		if t.slating == 0 && !t.leavesStill.Load() && t.listsHEVCLocked() {
+			// A weak box's HEVC decoder stands still for good after the reconnect
+			// screen, while its player goes on fetching. So the last picture stays as
+			// long as the playlist can still move. After that the channel ends, and
+			// the app starts it anew with a new decoder.
+			moved := later(t.lastAt, t.movedAt)
+			usedUp := now.Sub(moved) >= lateSegmentTargets*t.target
+			if len(t.window) > lateListKeeps && now.Sub(moved) >= 5*t.target/2 {
+				t.unlistOldestLocked()
+				t.movedAt = now
+				changed, usedUp = true, false
+			} else if usedUp && t.stopRecovery != nil && !sending && !t.recoverySince.IsZero() &&
+				now.Sub(t.recoverySince) >= iptvStartMax {
+				t.endSilentLocked()
+				return
+			}
+			if !usedUp || t.stopRecovery != nil {
+				quiet, inputFailed, outputLate = false, false, false
+			}
+			// A provider's own playlist has no such end: a new start would find
+			// the same segments. The reconnect screen stands until it is back.
+		}
+		for (inputFailed || quiet || outputLate) && !now.Before(t.lastAt.Add(t.nextDueLocked())) {
 			if !t.publishSlateLocked() {
 				break
 			}
@@ -634,6 +737,72 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 	if changed {
 		t.wakeLocked()
 	}
+}
+
+// startPiecesWait bounds the wait for pieces that only have to be cut, in case the
+// copy cuts them otherwise than expected.
+const startPiecesWait = time.Second
+
+func (t *ownedTimeline) startPiecesWaitLocked() time.Duration {
+	if t.startPieces > 1 {
+		return startPiecesWait
+	}
+	return 0
+}
+
+// setHandOver says how much media the app is to have in hand, and how many whole
+// pieces of the first playlist are only waiting to be cut.
+func (t *ownedTimeline) setHandOver(d time.Duration, pieces int) {
+	t.mu.Lock()
+	t.handOver, t.startPieces = d, pieces
+	t.mu.Unlock()
+}
+
+// inHandLocked is the media the app has been offered and cannot have played yet.
+func (t *ownedTimeline) inHandLocked(now time.Time) time.Duration {
+	return max(0, t.hand-max(0, now.Sub(t.handAt)))
+}
+
+// expectedTarget is the target duration, or what it will be as far as is known.
+func (t *ownedTimeline) expectedTarget() time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.target > 0 {
+		return t.target
+	}
+	return t.projectedTargetLocked()
+}
+
+// silentChannelEnd is how long a channel that had a picture may go without one.
+// The reconnect screen stands meanwhile and the inputs are asked again and again.
+const silentChannelEnd = 5 * time.Minute
+
+func (t *ownedTimeline) endSilentLocked() {
+	t.recoveryFailed = ownedStartError("timeout", context.DeadlineExceeded, nil)
+	t.err = t.recoveryFailed
+	t.wakeLocked()
+	t.stopRecovery()
+}
+
+// listsHEVCLocked reports whether the newest picture on the playlist is HEVC.
+func (t *ownedTimeline) listsHEVCLocked() bool {
+	if t.mapRes != "" {
+		return bytes.Contains(t.resources[t.mapRes].data, []byte("hvcC"))
+	}
+	return t.format.video == "hevc"
+}
+
+// silentFor is how long the channel's next picture has been due.
+func (t *ownedTimeline) silentFor() time.Duration {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.recoverySince.IsZero() {
+		return 0
+	}
+	return t.now().Sub(t.recoverySince)
 }
 
 func (t *ownedTimeline) noteInputFailure() {
@@ -710,6 +879,7 @@ func (t *ownedTimeline) appendLocked(seg *ownedSegment, at time.Time) {
 	}
 	seg.pdt = pdt
 	t.window = append(t.window, seg)
+	t.hand, t.handAt = t.inHandLocked(at)+seg.dur, at
 	t.lastAt, t.lastDur = at, seg.dur
 	if t.dvr != nil {
 		seg.disk = t.dvr.Save(seg.seq, seg.data)
@@ -723,8 +893,9 @@ func (t *ownedTimeline) liveSegmentCountLocked() int {
 		keep = max(keep, int(math.Ceil(float64(t.playlistWindow())/float64(t.target))))
 		// A splice can replace long copy cuts with shorter encoded cuts
 		// or slate. Keep enough actual media that sliding the playlist
-		// cannot leave less than three target durations (RFC 8216).
-		for keep < len(t.window) && t.elapsed-t.window[len(t.window)-keep].start < 3*t.target {
+		// cannot leave less than three target durations (RFC 8216), nor
+		// less than the window when segments are shorter than the target.
+		for span := max(3*t.target, t.playlistWindow()); keep < len(t.window) && t.elapsed-t.window[len(t.window)-keep].start < span; {
 			keep++
 		}
 	}
@@ -749,7 +920,6 @@ func (t *ownedTimeline) trimWindowLocked() {
 			}
 		}
 	}
-	dropped := false
 	for len(t.window) > 1 {
 		first := t.window[0]
 		expired := transcode.LiveDVREvict(len(t.window), keep, first.start+first.dur, t.elapsed, t.dvrWindow)
@@ -757,20 +927,23 @@ func (t *ownedTimeline) trimWindowLocked() {
 		if !expired && !unavailable {
 			break
 		}
-		t.window[0] = nil
-		t.window = t.window[1:]
-		if first.disc {
-			t.discSeq++
-		}
-		t.history = append(t.history, first)
-		if len(t.history) > ownedHistory {
-			t.history[0].disk.Forget()
-			t.history[0] = nil
-			t.history = t.history[1:]
-			dropped = true
-		}
+		t.unlistOldestLocked()
 	}
-	if dropped {
+}
+
+// unlistOldestLocked takes the oldest segment off the playlist. It can still be fetched.
+func (t *ownedTimeline) unlistOldestLocked() {
+	first := t.window[0]
+	t.window[0] = nil
+	t.window = t.window[1:]
+	if first.disc {
+		t.discSeq++
+	}
+	t.history = append(t.history, first)
+	if len(t.history) > ownedHistory {
+		t.history[0].disk.Forget()
+		t.history[0] = nil
+		t.history = t.history[1:]
 		t.collectLocked()
 	}
 }

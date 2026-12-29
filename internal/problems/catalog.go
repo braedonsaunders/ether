@@ -37,6 +37,7 @@ const (
 	TypeLiveUHDPaused        = "livetv.uhd_paused"
 	TypeLibrarySourceMissing = "library.source_missing"
 	TypeLibrarySync          = "library.sync"
+	TypeListNotFilled        = "library.list_not_filled"
 	TypeMetadata             = "library.metadata"
 	TypePluginHealth         = "plugin.health"
 	TypePluginJob            = "plugin.job"
@@ -563,6 +564,12 @@ var catalog = map[string]spec{
 			def("library.sync.done.next_update", "Will try again on the next update"),
 		},
 		fixes: []fixSpec{link(fixOpenLibraries, "/libraries")},
+	},
+	TypeListNotFilled: {severity: Warning,
+		headline:    fixed(def("library.list_not_filled.headline", "{name} couldn't be filled")),
+		summary:     fixed(def("library.list_not_filled.summary", "Ether tried several times to get the titles of this collection.")),
+		alreadyDone: []template{doneTryAgain},
+		fixes:       []fixSpec{link(def("library.list_not_filled.fix.collections", "Open collections"), "/collections")},
 	},
 	TypeMetadata: {severity: Info, quiet: 24 * time.Hour,
 		headline: counted(metadataHeadline, titleCount),

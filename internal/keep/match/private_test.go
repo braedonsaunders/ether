@@ -173,12 +173,13 @@ func TestPrivateSearchAndPass(t *testing.T) {
 				if err := r.Publish(ctx, st, j); !errors.Is(err, keep.ErrStale) {
 					t.Errorf("stale publish %v", err)
 				}
-				cached := step.Run(ctx, j)
-				if cached.Release != nil {
-					defer cached.Release()
+				// The next job decides again: a dead copy is none, a private one is.
+				next := step.Run(ctx, j)
+				if next.Release != nil {
+					defer next.Release()
 				}
-				if cached.Publish != nil {
-					t.Error("stale cache hit")
+				if (next.Publish != nil) != (mode == "late private") {
+					t.Errorf("the next job of the pass: %+v", next)
 				}
 				if mode == "late death" {
 					return

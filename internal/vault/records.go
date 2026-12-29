@@ -86,6 +86,20 @@ func (v *library) Get(ctx context.Context, k Key) (*Record, error) {
 	if e != nil {
 		return nil, e
 	}
+	return v.recordAt(ctx, k, l)
+}
+
+// ownCopy is this node's file of k as it was before another node took the record over.
+// The articles are the same.
+func (v *library) ownCopy(ctx context.Context, k Key) (*Record, error) {
+	l, e := v.ownLoc(ctx, v.DB, k)
+	if e != nil {
+		return nil, e
+	}
+	return v.recordAt(ctx, k, l)
+}
+
+func (v *library) recordAt(ctx context.Context, k Key, l location) (*Record, error) {
 	// Check the indexed frame even on a cache hit: a restore may leave
 	// the index intact while removing or replacing its packs.
 	b, e := v.read(l)
@@ -199,12 +213,31 @@ func first(a []int) int {
 	return 0
 }
 func (v *library) Put(ctx context.Context, p PutRequest) (Key, error) {
-	return v.put(ctx, p, true)
+	k, _, err := v.put(ctx, p, true)
+	return k, err
 }
 
-func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, error) {
+// torrentState is what a kept title's state reads of its torrent record.
+type torrentState struct {
+	crc    int64
+	dead   int
+	health Health
+}
+
+func readTorrentState(ctx context.Context, tx *sql.Tx, k Key) (*torrentState, error) {
+	var s torrentState
+	err := tx.QueryRowContext(ctx, `SELECT crc,dead,health FROM vault_releases WHERE key=?`, k).Scan(&s.crc, &s.dead, &s.health)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return &s, err
+}
+
+// put is Put. changed says that a torrent's record is new, was dead or has
+// another payload now, which HealthChanged was told.
+func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (_ Key, changed bool, _ error) {
 	if p.PluginNZBID != "" && p.Release.IndexerID == "" {
-		return "", invalid
+		return "", false, invalid
 	}
 	r := Record{Name: p.Release.Name, Kind: KindUsenet}
 	var size int64
@@ -213,7 +246,7 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 		t := *p.Torrent
 		t.InfoHash = strings.ToLower(t.InfoHash)
 		if t.InfoHash == "" {
-			return "", invalid
+			return "", false, invalid
 		}
 		r.Kind = KindTorrent
 		r.Torrent = &t
@@ -224,9 +257,10 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 		d, e := nzb.ParseMedia(p.NZB)
 		if e != nil {
 			if p.KeepRejected {
-				return v.putRejected(ctx, p, e)
+				k, err := v.putRejected(ctx, p, e)
+				return k, false, err
 			}
-			return "", e
+			return "", false, e
 		}
 		r.NZB = d
 		size = d.TotalBytes()
@@ -255,7 +289,7 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 		size = p.Release.Size
 	}
 	if e := v.passwords(&r, true); e != nil {
-		return "", e
+		return "", false, e
 	}
 	info := releaseparse.Parse(r.Name)
 	ranking := p.Release.Info
@@ -264,7 +298,7 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 	}
 	metadata, err := json.Marshal(ranking)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	source := p.Source
 	if source == "" {
@@ -298,6 +332,13 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 		season, episode = p.Season, p.Episode
 	}
 	e := v.write(ctx, func(tx *sql.Tx) error {
+		var before *torrentState
+		if r.Torrent != nil {
+			var e error
+			if before, e = readTorrentState(ctx, tx, k); e != nil {
+				return e
+			}
+		}
 		l, e := v.loc(ctx, tx, k)
 		write := true
 		var pendingPluginFrame []byte
@@ -335,6 +376,17 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 					}
 				}
 			}
+		} else if errors.Is(e, ErrPayloadMissing) && r.NZB != nil && v.NeededFiles != nil {
+			// Another server has the record, perhaps with a layout this one
+			// does not know. While a title is bound to a file of it, it stays.
+			if e := v.lockRecord(ctx, tx, k); e != nil {
+				return e
+			}
+			needed, e := v.NeededFiles(ctx, tx, k)
+			if e != nil {
+				return e
+			}
+			write = len(needed) == 0
 		} else if !errors.Is(e, ErrNotFound) && !errors.Is(e, ErrPayloadMissing) {
 			return e
 		}
@@ -356,6 +408,9 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 				written = true
 				writtenLoc = l
 			}
+			if e := v.keepOthersFile(ctx, tx, k); e != nil {
+				return e
+			}
 			now := v.Now().Unix()
 			_, e = tx.ExecContext(ctx, `INSERT INTO vault_releases(key,name,name_sort,kind,title_key,tmdb,year,season,episode,size,segments,pack,off,len,crc,holders,source,added,last_used,private,profile_fp,info,tvdb,imdb) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 				ON CONFLICT(key) DO UPDATE SET pack=excluded.pack,off=excluded.off,len=excluded.len,crc=excluded.crc,holders=excluded.holders,
@@ -369,7 +424,15 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 				for _, f := range r.Torrent.Files {
 					m = append(m, Member{Name: f.Path, Size: f.Size, Season: f.Season, Episode: f.Episode})
 				}
-				if e = members(ctx, tx, k, m); e != nil {
+				if e = members(ctx, tx, k, m, nil); e != nil {
+					return e
+				}
+			}
+			if r.NZB != nil && r.Layout == nil {
+				// What stands there describes the files of a record that is
+				// gone or could not be read. With a password added it is the
+				// old record, and stays.
+				if _, e = tx.ExecContext(ctx, `UPDATE vault_members SET file_sum=NULL WHERE key=? AND file_sum IS NOT NULL`, k); e != nil {
 					return e
 				}
 			}
@@ -406,6 +469,13 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 			} else if n == 0 {
 				return ErrDead
 			}
+		}
+		if r.Torrent != nil {
+			after, e := readTorrentState(ctx, tx, k)
+			if e != nil {
+				return e
+			}
+			changed = before == nil || after == nil || *before != *after
 		}
 		if p.OwnerMatch {
 			now := v.Now().Unix()
@@ -496,10 +566,17 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 	if e == nil {
 		v.invalidateSearchProbeCache()
 	}
+	changed = changed && e == nil
+	if changed && v.HealthChanged != nil {
+		v.HealthChanged(k)
+	}
 	if e == nil && checkedCap != nil {
 		checkedCap.checked.Store(true)
 	}
-	if e == nil && written && v.Events != nil {
+	// An event leaves the server with the release's name. Nobody asked for an
+	// NZB that Keep fetched by itself, so a private one is not told of.
+	quiet := core.KeepWork(ctx) && r.NZB != nil && (p.Private || p.Release.Private)
+	if e == nil && written && !quiet && v.Events != nil {
 		v.publishEvent(events.EventVaultRecordStored, events.VaultRecordStoredPayload{
 			VaultKey:        string(k),
 			Kind:            string(r.Kind),
@@ -513,7 +590,7 @@ func (v *library) put(ctx context.Context, p PutRequest, enforceCap bool) (Key, 
 	if e == nil && !pluginDocument && (written || checkedCap != nil) && v.Events != nil {
 		v.checkQuotaWarning(quotaUsed, v.capBytes(), quotaCount)
 	}
-	return k, e
+	return k, changed, e
 }
 
 // rejectedDead marks a rejected record in the dead column: every reader
@@ -720,8 +797,12 @@ func (v *library) emitPayloadMissing(ctx context.Context, k Key, packID string) 
 		return
 	}
 	var titleKey string
+	var private int
 	if v.DB != nil {
-		_ = v.DB.QueryRowContext(ctx, `SELECT title_key FROM vault_releases WHERE key=?`, k).Scan(&titleKey)
+		_ = v.DB.QueryRowContext(ctx, `SELECT title_key,private FROM vault_releases WHERE key=?`, k).Scan(&titleKey, &private)
+	}
+	if private != 0 && core.KeepWork(ctx) {
+		return // as in put: the key names the posting
 	}
 	v.publishEvent(events.EventVaultPayloadMissing, events.VaultPayloadMissingPayload{
 		VaultKey: string(k),
@@ -854,7 +935,9 @@ func (v *library) retainedIDRows() string {
 	return pinRows
 }
 
-func members(ctx context.Context, tx *sql.Tx, k Key, m []Member) error {
+// members writes the files of a layout. sums are the checksums (FileSum) of
+// the needed ones, by position.
+func members(ctx context.Context, tx *sql.Tx, k Key, m []Member, sums map[int]int64) error {
 	if _, e := tx.ExecContext(ctx, "DELETE FROM vault_members WHERE key=?", k); e != nil {
 		return e
 	}
@@ -872,7 +955,11 @@ func members(ctx context.Context, tx *sql.Tx, k Key, m []Member) error {
 		if primary.Episode == 0 && len(episodes) > 0 {
 			primary = episodes[0]
 		}
-		_, e := tx.ExecContext(ctx, "INSERT INTO vault_members(key,member,season,episode,size) VALUES(?,?,?,?,?)", k, i, primary.Season, primary.Episode, f.Size)
+		var sum any
+		if s, ok := sums[i]; ok {
+			sum = s
+		}
+		_, e := tx.ExecContext(ctx, "INSERT INTO vault_members(key,member,season,episode,size,file_sum) VALUES(?,?,?,?,?,?)", k, i, primary.Season, primary.Episode, f.Size, sum)
 		if e != nil {
 			return e
 		}
@@ -895,6 +982,23 @@ func members(ctx context.Context, tx *sql.Tx, k Key, m []Member) error {
 	return nil
 }
 
+// lockRecord locks k's row before the question which files are needed. Whoever
+// binds a file holds that row too: a title is either seen by the question, or
+// finds the new record.
+//
+// Every write to vault_releases locks the library's totals before a release's
+// row (vault_library_write_lock, vault/20, and vault_library_backfill_lock while
+// the counts are backfilled). A SELECT ... FOR UPDATE does not, and the write
+// after it would then take them in the other order. An update that changes
+// nothing takes them all as any other write does.
+func (v *library) lockRecord(ctx context.Context, tx *sql.Tx, k Key) error {
+	if store.DialectOf(v.DB) != store.Postgres {
+		return nil // one writer at a time
+	}
+	_, e := tx.ExecContext(ctx, `UPDATE vault_releases SET crc=crc WHERE key=?`, k)
+	return e
+}
+
 func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 	first := map[int][]byte{}
 	remaining := 2 << 20
@@ -911,8 +1015,12 @@ func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 		}
 	}
 	l.FirstArticles = first
+	var needed []string
 	err := v.write(ctx, func(tx *sql.Tx) error {
 		loc, e := v.loc(ctx, tx, k)
+		if errors.Is(e, ErrPayloadMissing) {
+			loc, e = v.ownLoc(ctx, tx, k)
+		}
 		if e != nil {
 			return e
 		}
@@ -924,7 +1032,24 @@ func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 		if e != nil {
 			return e
 		}
+		if v.NeededFiles != nil && r.NZB != nil {
+			// The record read above stays: write lets one writer of records
+			// in at a time.
+			if e = v.lockRecord(ctx, tx, k); e != nil {
+				return e
+			}
+			if needed, e = v.NeededFiles(ctx, tx, k); e != nil {
+				return e
+			}
+			l.keep(r.Layout, needed)
+		}
 		r.Layout = &l
+		sums := map[int]int64{}
+		for _, name := range needed {
+			if i, sum, ok := FileSum(r, name); ok {
+				sums[i] = sum
+			}
+		}
 		b, e = Encode(r)
 		if e != nil {
 			return e
@@ -933,11 +1058,14 @@ func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 		if e != nil {
 			return e
 		}
+		if e = v.keepOthersFile(ctx, tx, k); e != nil {
+			return e
+		}
 		_, e = tx.ExecContext(ctx, "UPDATE vault_releases SET pack=?,off=?,len=?,crc=?,holders=? WHERE key=?", loc.pack, loc.off, loc.length, loc.crc, v.node(), k)
 		if e != nil {
 			return e
 		}
-		if e = members(ctx, tx, k, l.Members); e != nil {
+		if e = members(ctx, tx, k, l.Members, sums); e != nil {
 			return e
 		}
 		if err := publishVaultParts(ctx, tx, k, v.partsCatalogue); err != nil {
@@ -948,6 +1076,9 @@ func (v *library) SetLayout(ctx context.Context, k Key, l Layout) error {
 	})
 	if err == nil {
 		v.invalidateSearchProbeCache()
+		if len(needed) > 0 && v.HealthChanged != nil {
+			v.HealthChanged(k)
+		}
 	}
 	return err
 }

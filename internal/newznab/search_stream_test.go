@@ -26,7 +26,7 @@ func TestSearchItemArrivesBeforeFeedFinishes(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := New(config.Indexer{Name: "test", Enabled: true}, nil, Options{})
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	r, err := c.getSearchStream(ctx, srv.URL, func(batch []core.Release) {
 		if len(batch) != 1 || batch[0].Name != "Example.2025.1080p.WEB-DL" {
@@ -53,7 +53,7 @@ func TestJSONSearchItemArrivesBeforeFeedFinishes(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := New(config.Indexer{Name: "test", Enabled: true}, nil, Options{})
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	count := 0
 	rs, err := c.getSearchStream(ctx, srv.URL, func(batch []core.Release) {

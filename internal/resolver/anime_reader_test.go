@@ -109,7 +109,7 @@ func TestMappedAnimeDottedEpisodeIdentity(t *testing.T) {
 		anime := identifyAnimeRelease(ctx, rel, req)
 		rel.Info = anime.info
 		rel = anime.targetRelease(rel, req)
-		why := checkIdentityMetadata(rel, title, req, "en-US", nil, false, nil, &anime)
+		why := checkIdentityMetadata(rel, title, req, "en-US", nil, false, nil, &anime, nil)
 		if (why == "") != tc.accept {
 			t.Errorf("%q: reason %q, want accept %v", tc.name, why, tc.accept)
 		}

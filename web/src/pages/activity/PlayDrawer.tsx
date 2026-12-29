@@ -207,6 +207,12 @@ function timelineMessage(entry: TimelineEntry) {
   if (entry.kind === "media_request") {
     return t("Media request");
   }
+  if (entry.kind === "first_bytes") {
+    return t("First bytes sent");
+  }
+  if (entry.kind === "first_picture") {
+    return t("First picture reported");
+  }
   if (entry.kind === "version_copy") {
     return t("Picked copy unavailable; playing another copy of the same version");
   }

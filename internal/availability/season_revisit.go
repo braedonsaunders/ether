@@ -273,6 +273,9 @@ func (s *Service) seasonRevisitPass(ctx context.Context) time.Time {
 	if _, cfg := s.discoverySnap(); !cfg.Monitor || cfg.ModeFor(hiddenShows) != config.ModePlayable {
 		return time.Time{}
 	}
+	if s.discoverySnapshot().searchesForEpisodes {
+		return time.Time{} // SearchDueEpisodes looks for all of them
+	}
 	now := s.now()
 	rows, err := s.db.QueryContext(ctx, `SELECT season_key,next_at FROM availability_season_reveal
  WHERE next_at>0 AND next_at<=? ORDER BY next_at LIMIT ?`, now.Unix(), seasonRevisitBatch)

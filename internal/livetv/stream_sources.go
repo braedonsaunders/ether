@@ -110,10 +110,14 @@ type StreamSourceStatus struct {
 type streamSourceHealth struct {
 	StreamSourceStatus
 	gone bool // the provider's last answer (streamGone)
+	// An input that stopped while it played (noteStop): since when it had played, and when
+	// it stopped.
+	playingSince time.Time
+	stopped      time.Time
 }
 
 func validStreamURL(raw string) bool {
-	if validHTTP(raw) {
+	if validHTTP(raw) || isLiveTVRefStreamURL(raw) {
 		return true
 	}
 	u, e := url.Parse(raw)
@@ -430,7 +434,11 @@ func mergeImportedInputs(imported, previous Channel, kind importedInputKind) []S
 }
 
 func sourceHealthKey(channelID string, src StreamSource) string {
-	// A replacement URL starts with fresh health even when its entry ID survives.
+	// A replacement URL starts with fresh health even when its entry ID survives. The
+	// address a plugin opens for an entry differs each time and is no other input.
+	if src.streamOpenURL != "" {
+		return stableID(channelID, src.ID, src.streamOpenURL)
+	}
 	return stableID(channelID, src.ID, src.URL)
 }
 
@@ -469,11 +477,47 @@ func (s *Service) autoDonorActive(donorID string) bool {
 // in the background, so without an end the input would never get its turn again.
 const sourceFailureCounts = 10 * time.Minute
 
+// sourceStopRecovers is how long it has to play on until its stop no longer counts.
+const sourceStopRecovers = 2 * time.Minute
+
+// noteStop notes that an input which was playing has stopped. It may open well at every
+// check and stop again after twenty seconds with every viewer, so a check that opens it
+// doesn't give its place back: it goes last for sourceFailureCounts. What it does meanwhile
+// adds nothing: in one outage every input fails many times.
+func (h *streamSourceHealth) noteStop(now time.Time, err error, played bool) {
+	switch {
+	case played:
+		if h.playingSince.IsZero() {
+			h.playingSince = now
+		}
+		if now.Sub(h.playingSince) >= sourceStopRecovers {
+			h.stopped = time.Time{} // it stumbled, and plays on
+		}
+	case err != nil && !h.playingSince.IsZero():
+		h.playingSince = time.Time{}
+		if !h.heldBack(now) {
+			h.stopped = now
+		}
+	}
+}
+
+func (h *streamSourceHealth) heldBack(now time.Time) bool {
+	return !h.stopped.IsZero() && now.Sub(h.stopped) < sourceFailureCounts
+}
+
+// sourceStopped reports whether an input is held back because it stopped (noteStop).
+func (s *Service) sourceStopped(channelID string, src StreamSource) bool {
+	s.sourceMu.Lock()
+	h := s.sourceHealth[sourceHealthKey(channelID, src)]
+	s.sourceMu.Unlock()
+	return h.heldBack(s.o.Now())
+}
+
 // orderedSourceCandidates lists a channel's enabled inputs, best first. Health
 // only orders them: a cooling-down source still appears, after every source
 // that is not, so recovery never waits out a cooldown while any input remains.
-// An order the owner gave counts: only an input that is failing now steps back
-// from its place. Otherwise the channel's own healthy or unchecked primary inputs
+// An order the owner gave counts: only an input that is failing now, or that stopped
+// while it played (noteStop), steps back from its place. Otherwise the channel's own healthy or unchecked primary inputs
 // always precede automatic duplicate backups, and automatic backups rank by
 // measured stall history, resolution closeness and source affinity. exclude skips source IDs (typically the one that just failed).
 func (s *Service) orderedSourceCandidates(c Channel, exclude ...string) []StreamSource {
@@ -511,6 +555,9 @@ func (s *Service) orderedSourceCandidates(c Channel, exclude ...string) []Stream
 		}
 		if c.OwnerStreamSources && (band < 3 || band == 3 && s.o.Now().Sub(st.LastChecked) >= sourceFailureCounts) {
 			band = 0
+			if s.sourceStopped(c.ID, src) {
+				band = 3
+			}
 		}
 		out = append(out, ranked{src: src, band: band, retry: st.RetryAfter, played: st.LastPlayed})
 	}
@@ -566,6 +613,9 @@ func (s *Service) recordSourceHealth(channelID string, src StreamSource, err err
 		errors.Is(err, ErrProviderPaced) || errors.Is(err, ErrProviderAccountInactive) || errors.Is(err, errStreamDestination) {
 		return
 	}
+	if tune := (*TuneError)(nil); errors.As(err, &tune) && tune.early {
+		return // it was not asked, which says nothing against it
+	}
 	s.sourceMu.Lock()
 	if s.sourceHealth == nil {
 		s.sourceHealth = map[string]streamSourceHealth{}
@@ -574,6 +624,7 @@ func (s *Service) recordSourceHealth(channelID string, src StreamSource, err err
 	h := s.sourceHealth[key]
 	h.ID, h.LastChecked = src.ID, s.o.Now()
 	h.gone = streamGone(err)
+	h.noteStop(s.o.Now(), err, played)
 	if err != nil {
 		h.Failures++
 		cooldown := 15 * time.Second
@@ -741,6 +792,17 @@ func (s *Service) resolveStreamSource(ctx context.Context, c Channel, src *Strea
 	request := *src
 	if src.streamOpenURL != "" {
 		request.URL = src.streamOpenURL
+	}
+	if targetSourceID, entryID, ok := ParseLiveTVRefURL(request.URL); ok {
+		resolvedURL, refHeaders, authSourceID, rawHeaders, err := s.resolveLiveTVRef(ctx, c, targetSourceID, entryID)
+		if err != nil {
+			return "", nil, err
+		}
+		src.streamOpenURL = request.URL
+		src.AuthSourceID = authSourceID
+		src.Headers = rawHeaders
+		src.resolvedPolicy = &streamURLPolicy{}
+		return resolvedURL, refHeaders, nil
 	}
 	// Check availability and identify the owner from the same source row.
 	policy, err := s.loadStreamPolicy(ctx, c, request, true)
@@ -970,24 +1032,25 @@ func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyL
 			return err
 		}
 	}
-	var candidates []StreamSource
-	var earliestRetry time.Time
-	for _, src := range c.StreamSources {
+	inputs := c.StreamSources
+	if !ss.ephemeral && c.OwnerStreamSources {
+		inputs = s.orderedSourceCandidates(c)
+	}
+	// An input that failed a moment ago is asked after all others, but it is
+	// asked: the provider may be well again.
+	var candidates, resting []StreamSource
+	for _, src := range inputs {
 		if !src.Enabled || !s.autoDonorActive(src.AutoFrom) {
 			continue
 		}
-		retry := s.sourceStatus(c.ID, src).RetryAfter
-		if retry.After(s.o.Now()) {
-			if earliestRetry.IsZero() || retry.Before(earliestRetry) {
-				earliestRetry = retry
-			}
+		if s.sourceStatus(c.ID, src).RetryAfter.After(s.o.Now()) {
+			resting = append(resting, src)
 			continue
 		}
 		candidates = append(candidates, src)
 	}
-	// Fresh tunes retry the configured primary once its cooldown expires.
-	// Only automatic backups without an owner-defined order are ranked by
-	// learned health.
+	// Without an owner's order, fresh tunes ask the configured primary first
+	// unless it failed a moment ago; only automatic backups are ranked by learned health.
 	if !ss.ephemeral && !c.OwnerStreamSources {
 		sort.SliceStable(candidates, func(i, j int) bool {
 			a, b := candidates[i], candidates[j]
@@ -999,16 +1062,88 @@ func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyL
 	}
 	var last error = core.ErrNotAvailable
 	var firstOpeningError error
+	// The first input that was opened and did not start. When the retry then
+	// finds no free connection, that is our own first one still closing.
+	var opened *TuneError
 	var failures []TuneInputFailure
-	if len(candidates) == 0 && !earliestRetry.IsZero() {
-		return &TuneError{Code: "source_cooldown", Stage: "source_selection", RetryAfter: earliestRetry.Sub(s.o.Now()), cause: core.ErrNotAvailable}
+	if len(candidates) == 0 {
+		candidates, resting = resting, nil
 	}
 	remaining := iptvProbeBudget
 	if deadline, ok := ctx.Deadline(); ok {
 		remaining = min(remaining, max(time.Until(deadline), 0))
 	}
-	primaryCount := len(candidates)
-	for index := 0; index < len(candidates); index++ {
+	candidates = s.runningFirst(ctx, c, candidates)
+	only, primaryCount := len(candidates) == 1, len(candidates)
+	// Every input is asked for a place before the viewer waits for one.
+	type fullInput struct {
+		candidate, src, grant StreamSource
+		headers               http.Header
+	}
+	var full []fullInput
+	var admitted *fullInput
+	waited, refused := false, 0
+	// An input that sent without a keyframe Ether can see and left the turn to others.
+	var unseen *StreamSource
+	lastTried := false
+	noWait := context.WithValue(ctx, providerWaitKey{}, time.Time{})
+	grantInput := func(ctx context.Context, in fullInput) error {
+		ss.inputURL, ss.inputSource = in.grant.URL, in.grant
+		ss.inputHeaders = in.headers.Clone()
+		ss.setSniffedManifest(nil)
+		return s.grantInputForContext(ctx, ss, in.grant, in.headers, true, s.latencyPolicy().TargetLatency())
+	}
+	for index := 0; ; index++ {
+		if index == primaryCount && len(full) > 0 && !waited {
+			waited = true
+			busy := make([]StreamSource, len(full))
+			for i := range full {
+				busy[i] = full[i].src
+			}
+			started := time.Now()
+			free, err := s.awaitFreeSource(ctx, c, busy, func(ctx context.Context, i int) error { return grantInput(ctx, full[i]) })
+			if err != nil && (free < 0 || ctx.Err() != nil) {
+				last = Diagnose("source_start", err)
+				if ctx.Err() == nil {
+					for _, src := range busy {
+						failures = append(failures, inputFailure(src.ID, last))
+						s.recordSourceHealth(c.ID, src, err, false)
+					}
+				}
+				s.sessionLog(ss).Warn("live sources all in use", append(Diagnose("source_start", err).LogAttrs(), "elapsed", time.Since(started), "sources", len(busy))...)
+			} else {
+				if err == nil {
+					admitted = &full[free]
+				}
+				again := []StreamSource{full[free].candidate}
+				for i := range full {
+					if i != free {
+						again = append(again, full[i].candidate)
+					}
+				}
+				candidates = slices.Insert(candidates, index, again...)
+				primaryCount += len(again)
+			}
+		}
+		if index >= len(candidates) {
+			switch {
+			case unseen != nil && !lastTried && ctx.Err() == nil:
+				// The inputs behind it don't work, so it is the last one after all.
+				// It gets this one turn more, however that ends, and before the
+				// inputs that rest: it sends.
+				turn := *unseen
+				unseen, lastTried = nil, true
+				candidates = append(candidates, turn)
+				failures = slices.DeleteFunc(failures, func(f TuneInputFailure) bool { return f.Input == turn.ID })
+				remaining = iptvProbeBudget
+			case len(resting) > 0 && remaining > openingGap && ctx.Err() == nil:
+				candidates, resting = append(candidates, resting...), nil
+				primaryCount = len(candidates) // a full one of them is waited for, too
+			}
+		}
+		if index >= len(candidates) {
+			break
+		}
 		src := candidates[index]
 		if relaySeed != nil && (index > 0 || src.ID != relaySeed.src.ID) {
 			// Give different candidates the full provider capacity.
@@ -1026,7 +1161,22 @@ func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyL
 		connectBudget := remaining / time.Duration(len(candidates)-index)
 		resolveCtx, stopResolve := context.WithTimeout(ctx, connectBudget)
 		resolveStarted := time.Now()
-		resolvedURL, resolvedRawHdrs, headers, err := s.resolveSessionSource(resolveCtx, ss, c, &src)
+		var resolvedURL string
+		var resolvedRawHdrs map[string]string
+		var headers http.Header
+		var err error
+		if admitted != nil {
+			resolvedURL, resolvedRawHdrs, headers, src = admitted.grant.URL, admitted.grant.Headers, admitted.headers, admitted.src
+		} else {
+			// Asking an add-on for the address of an input that rests is paced
+			// like an opening.
+			if isPluginStreamURL(src.URL) && s.sourceStatus(c.ID, src).RetryAfter.After(s.o.Now()) {
+				err = s.inputRelay.door.enter(resolveCtx, openingKey(c.ID, src.ID)+"\x00address")
+			}
+			if err == nil {
+				resolvedURL, resolvedRawHdrs, headers, err = s.resolveSessionSource(resolveCtx, ss, c, &src)
+			}
+		}
 		resolveElapsed := time.Since(resolveStarted)
 		stopResolve()
 		if err != nil {
@@ -1041,7 +1191,7 @@ func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyL
 		}
 		sniffBudget := max(connectBudget-resolveElapsed, 0)
 		probeBudget := max(remaining-resolveElapsed, 0)
-		if len(candidates) > 1 {
+		if !only {
 			probeBudget = min(max(sniffBudget, steadyProbeBudget-resolveElapsed), max(iptvProbeBudget-resolveElapsed, 0))
 			if deadline, ok := ctx.Deadline(); ok {
 				probeBudget = min(probeBudget, max(time.Until(deadline), 0))
@@ -1054,18 +1204,26 @@ func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyL
 			relaySeed.close(s)
 			relaySeed = nil
 		}
-		ss.inputURL, ss.inputSource = resolvedURL, grantSrc
-		ss.inputHeaders = headers.Clone()
-		ss.setSniffedManifest(nil)
 		ss.info.MediaInfo, ss.relayInfo = nil, nil
 		ss.startDeadline = time.Time{}
 		// ffmpeg and ffprobe read this input through a loopback grant, never
 		// with the provider URL or headers on their command line.
 		var spent, openingWait time.Duration
 		admissionStarted := time.Now()
-		err = s.withProviderCapacity(ctx, c, src, func(admitCtx context.Context) error {
-			return s.grantInputForContext(admitCtx, ss, grantSrc, headers, true, s.latencyPolicy().TargetLatency())
-		})
+		if admitted != nil {
+			admitted = nil
+		} else {
+			in := fullInput{candidate: candidates[index], src: src, grant: grantSrc, headers: headers}
+			err = s.withProviderCapacity(noWait, c, src, func(admitCtx context.Context) error { return grantInput(admitCtx, in) })
+			if errors.Is(err, ErrProviderBusy) && !waited && ctx.Err() == nil {
+				relaySeed.close(s)
+				relaySeed = nil
+				remaining = max(remaining-min(resolveElapsed, connectBudget), 0)
+				full = append(full, in)
+				log.Debug("live source has no free connection", "next_candidate", index+1 < primaryCount)
+				continue
+			}
+		}
 		// Provider pacing and slot contention have their own budgets.
 		if err == nil {
 			_, err = s.paceSessionInput(ctx, ss)
@@ -1073,7 +1231,14 @@ func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyL
 		admissionElapsed := time.Since(admissionStarted)
 		if err == nil {
 			probeStarted := time.Now()
-			err = s.startIPTVSource(ctx, ss, sniffBudget, probeBudget, primaryCount > 1 && index < primaryCount, primaryCount == 1)
+			err = s.startIPTVSource(ctx, ss, sniffBudget, probeBudget, !only && index < primaryCount, only, func() bool {
+				if index == len(candidates)-1 && (waited || len(full) == 0) {
+					lastTried = true
+				} else if unseen == nil {
+					unseen = &candidates[index]
+				}
+				return lastTried
+			})
 			spent = time.Since(probeStarted)
 			if err == nil {
 				openingStarted := time.Now()
@@ -1099,13 +1264,14 @@ func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyL
 				s.rememberTuneFacts(ss)
 			}
 			readyAttrs := []any{"elapsed", time.Since(started), "resolve", resolveElapsed, "admission_and_pacing", admissionElapsed, "prepare_input_and_output", spent, "opening_window_wait", openingWait}
-			if index > 0 {
+			if candidates[0].ID != src.ID {
 				readyAttrs = append(readyAttrs, "from", candidates[0].ID, "to", src.ID)
 				readyAttrs = append(readyAttrs, s.duplicateFailoverLogAttrs(c, candidates[0], src)...)
 			}
 			log.Info("live source ready", readyAttrs...)
 			return nil
 		}
+		h, known := s.inputHealth(ss)
 		ss.owned.close()
 		ss.owned = nil
 		s.revokeInput(ss)
@@ -1116,13 +1282,26 @@ func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyL
 			log.Info("live silent source deferred", "reason", "trying other candidates before silent fallback")
 			continue
 		}
+		if refusedInText(err) && unseen == nil && refused < openingBurst && remaining > openingGap && ctx.Err() == nil {
+			// The account is full, often only until the place of the channel
+			// watched before is free. Ask again after the other inputs, unless
+			// one of them sends.
+			refused++
+			candidates = append(candidates, candidates[index])
+			log.Info("live source refused the stream in plain text; asking again", Diagnose("source_start", err).LogAttrs()...)
+			continue
+		}
 		attempt := Diagnose("source_start", err)
+		if opened == nil && !attempt.early && !errors.Is(err, ErrProviderBusy) {
+			opened = attempt
+		}
+		ours := known && h.sending() && endedByOurLimit(attempt, only)
 		if firstOpeningError == nil {
 			firstOpeningError = attempt.ownerCause
 		}
 		last = attempt
 		failures = append(failures, inputFailure(src.ID, last))
-		if !errors.Is(ctx.Err(), context.Canceled) {
+		if !ours && !errors.Is(ctx.Err(), context.Canceled) {
 			s.recordSourceHealth(c.ID, src, err, false)
 		}
 		health := s.sourceStatus(c.ID, src)
@@ -1133,6 +1312,9 @@ func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyL
 			log.Warn("live source attempt failed", attrs...)
 		}
 	}
+	if opened != nil && errors.Is(last, ErrProviderBusy) {
+		last = opened
+	}
 	detail := *Diagnose("source_start", last)
 	if firstOpeningError != nil {
 		detail.ownerCause = firstOpeningError
@@ -1141,13 +1323,20 @@ func (s *Service) startIPTV(ctx context.Context, ss *session, relaySeed *steadyL
 	return &detail
 }
 
+// endedByOurLimit reports a failed start that says nothing against an input
+// which still sends, so that the next press may use it at once. Where FFmpeg
+// found fault with it, another input goes first if there is one.
+func endedByOurLimit(attempt *TuneError, only bool) bool {
+	return attempt.Code == "timeout" && (only || attempt.ownerCause == nil)
+}
+
 func (s *Service) channelSourceEnabled(ctx context.Context, id string) bool {
 	if id == "" {
 		return true
 	}
 	if sources, ok := ctx.Value(exportSourcesKey{}).(map[string]authEntry); ok {
 		entry, exists := sources[id]
-		return exists && !entry.disabled
+		return exists && !entry.disabled && entry.unreadable == nil
 	}
 	src, err := s.storedSourceByID(ctx, id)
 	return err == nil && !src.Disabled

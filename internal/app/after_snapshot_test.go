@@ -3,9 +3,11 @@ package app
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -72,6 +74,71 @@ func TestWorkThatStartsByItselfWaitsForTheCopy(t *testing.T) {
 	}
 	a.afterSnapshot(func(context.Context) { began <- false })(ctx)
 	<-began
+}
+
+// waitedOn closes waited when somebody first waits for the end of the context.
+type waitedOn struct {
+	context.Context
+	waited chan struct{}
+	once   *sync.Once
+}
+
+func (c waitedOn) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waited) })
+	return c.Context.Done()
+}
+
+// Keep reads whole accounts and rewrites what it knows of them.
+func TestKeepWaitsForTheCopy(t *testing.T) {
+	a := &App{db: copyingDatabase(t), cluster: cluster.NewSolo(cluster.Local{}, nil), log: quietLog()}
+	a.initKeep("")
+	began := make(chan error, 1)
+	ctx := waitedOn{t.Context(), make(chan struct{}), new(sync.Once)}
+	go func() {
+		err := a.keepRunner.Begin(ctx)
+		if store.UpgradeSnapshotPending(t.Context(), a.db) {
+			err = errors.New("Keep began beside the copy")
+		}
+		began <- err
+	}()
+	select {
+	case <-ctx.waited: // it stands there until the copy is there or ctx ends
+	case err := <-began:
+		t.Fatalf("Keep waited for nothing: %v", err)
+	}
+	if err := store.FinishUpgradeSnapshot(t.Context(), a.db); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-began; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The libraries of kept titles follow the kept list, which waits too.
+func TestKeptLibrariesWaitForTheCopy(t *testing.T) {
+	inner, stop := context.WithCancel(t.Context())
+	a := &App{db: copyingDatabase(t), cluster: cluster.NewSolo(cluster.Local{}, nil), log: quietLog()}
+	beside, done := make(chan bool, 1), make(chan struct{})
+	ctx := waitedOn{inner, make(chan struct{}), new(sync.Once)}
+	go func() {
+		defer close(done)
+		a.followKept(ctx, time.Hour, func(context.Context) error {
+			beside <- store.UpgradeSnapshotPending(t.Context(), a.db)
+			return nil
+		})
+	}()
+	defer func() { stop(); <-done }()
+	select {
+	case <-ctx.waited:
+	case <-beside:
+		t.Fatal("the libraries were compared before anything was waited for")
+	}
+	if err := store.FinishUpgradeSnapshot(t.Context(), a.db); err != nil {
+		t.Fatal(err)
+	}
+	if <-beside {
+		t.Fatal("the libraries were compared beside the copy")
+	}
 }
 
 // What waits for the start to settle waits for the copy, which waits for the

@@ -29,7 +29,7 @@ func (c *Catalog) PluginBrowseReleaseTimes() (oldest, upcoming time.Time) {
 	if cfg.ShowUpcomingMovies {
 		upcoming = now
 	}
-	return now.Add(-homeReleaseAge), upcoming
+	return now.Add(-HomeReleaseAge), upcoming
 }
 
 // PluginBrowseDeadline converts the next stored dates to the wall clock
@@ -39,7 +39,7 @@ func PluginBrowseDeadline(home, cinema int64) time.Time {
 	if home > 0 {
 		// Cinema-age admission is strict: a release exactly 120 days old
 		// enters immediately after that instant.
-		until = time.Unix(home, 0).Add(homeReleaseAge + time.Nanosecond)
+		until = time.Unix(home, 0).Add(HomeReleaseAge + time.Nanosecond)
 	}
 	if cinema > 0 {
 		next := time.Unix(cinema, 0)

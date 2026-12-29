@@ -7,6 +7,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/discovery"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/langfeat"
 	"github.com/braedonsaunders/ether/internal/mdblist"
@@ -56,6 +57,7 @@ func (a *App) buildDiscovery() {
 			}
 			return a.discoveryPersonal.LibraryAllowed(ctx, u, titles)
 		},
+		Waiting:  a.state,
 		Logger:   a.log.With("component", "watchlist"),
 		Sealer:   a.cfg,
 		Catalog:  a.catalog,
@@ -66,11 +68,12 @@ func (a *App) buildDiscovery() {
 		MDBList: &mdblist.WatchlistSource{
 			Tokens:  a.mdblistService().Tokens,
 			Catalog: a.catalog,
-			OwnerKey: func(ctx context.Context, userID int64) string {
-				if viewer, err := a.users.User(ctx, userID); err == nil && viewer != nil && viewer.IsOwner {
-					return ratings.MDBListAPIKey(ctx, a.db, a.cfg)
+			OwnerKey: func(ctx context.Context, userID int64) (string, error) {
+				viewer, err := a.users.User(ctx, userID)
+				if err != nil || viewer == nil || !viewer.IsOwner {
+					return "", err
 				}
-				return ""
+				return ratings.ReadMDBListAPIKey(ctx, a.db, a.cfg)
 			},
 		},
 		Users: a.users.Users,
@@ -105,6 +108,7 @@ func (a *App) buildDiscovery() {
 		PreparePolicy: a.safety.PrepareVisibilityEvidence,
 		Notifier:      a.notifications,
 		Tokens:        a.discoveryToken,
+		PlexAccount:   a.discoveryAccount,
 		OwnerToken:    func(context.Context) (string, error) { return a.cfg.Read().Plex.Token, nil },
 		PlexLookup: func(ctx context.Context, guid string) (core.RatingKey, error) {
 			if a.plexGUID == nil {
@@ -158,6 +162,9 @@ func (a *App) buildDiscovery() {
 			a.publishWatchlistChange(ctx, userID, title.Key, frontend.EventCauseUnavailable)
 		},
 		OnSynced: a.onWatchlistSynced,
+		OnChanged: func(viewer int64) {
+			a.lookAtKeptList(keptListSource(keptWatchlist, viewer))
+		},
 		OnFriendsRSSChanged: func(ctx context.Context) {
 			if a.collections != nil {
 				if err := a.collections.SyncFriendsWatchlist(ctx); err != nil && a.log != nil {
@@ -169,6 +176,8 @@ func (a *App) buildDiscovery() {
 			}
 		},
 	})
+	// Ends the sending of waiting Trakt changes before Trakt and the database close.
+	a.closers = append(a.closers, a.watchlist.Close)
 	repairCtx, cancelRepair := context.WithTimeout(context.Background(), 10*time.Second)
 	repaired, err := a.watchlist.RepairTitleSnapshots(repairCtx, a.catalog.StoredTitle)
 	if err != nil && a.log != nil {
@@ -202,7 +211,7 @@ func (a *App) buildDiscovery() {
 		deps.Visibility = vis
 		return discoveryLibraryAllowed(experience.BindLibraryTitleScope(vis, deps))(ctx, u, titles)
 	}
-	a.overlays = overlays.New(a.db, overlays.Options{CacheDir: filepath.Join(a.localCacheRoot(), "overlays"), BackgroundDisk: true, PlaybackBusy: func() bool { return a.transcoder.LocalEncodingCount() > 0 }, Images: a.images, PosterSources: a.posterSources, OwnerArtworkVersion: a.studioOwnerArtworkVersion, OwnerArtwork: a.studioOwnerArtwork, MediuxAttribution: a.studioMediuxAttribution, SkipTitleLayers: a.studioSkipTitleLayers, CollectionSubject: a.studioCollectionSubject, Allowed: a.safety.ScheduledAllowedInContext, Ratings: a.ratings, CatalogueRatings: a.catalog.TMDBConfigured, CatalogRegion: func() string { return a.cfg.Read().Catalog.Region }, FactsFor: a.overlayFacts, PreparePage: a.prepareOverlayPage, CreditsPage: a.catalog.CreditsPage, ReleaseEvidence: a.posterReleaseEvidence, Variants: a.artworkVariants, PickerVariants: a.posterPickerVariants, PluginBadges: a.overlayPluginBadgeSets, Taste: func(ctx context.Context, u *core.User) []string {
+	a.overlays = overlays.New(a.db, overlays.Options{CacheDir: filepath.Join(a.localCacheRoot(), "overlays"), BackgroundDisk: true, PlaybackBusy: func() bool { return a.transcoder.LocalEncodingCount() > 0 }, Images: a.images, PosterSources: a.posterSources, OwnerArtworkVersion: a.studioOwnerArtworkVersion, OwnerArtwork: a.studioOwnerArtwork, MediuxAttribution: a.studioMediuxAttribution, SkipTitleLayers: a.studioSkipTitleLayers, CollectionSubject: a.studioCollectionSubject, Allowed: a.safety.ScheduledAllowedInContext, Ratings: a.ratings, CatalogueRatings: a.catalog.TMDBConfigured, CatalogRegion: func() string { return a.cfg.Read().Catalog.Region }, FactsFor: a.overlayFacts, PreparePage: a.prepareOverlayPage, CreditsPage: a.catalog.CreditsPage, Highlights: a.overlayHighlights, SashEvidence: a.overlaySashEvidence, ReleaseEvidence: a.posterReleaseEvidence, Variants: a.artworkVariants, PickerVariants: a.posterPickerVariants, PluginBadges: a.overlayPluginBadgeSets, Taste: func(ctx context.Context, u *core.User) []string {
 		p, err := a.personalize.Taste(ctx, u)
 		if err != nil {
 			return nil
@@ -416,6 +425,26 @@ func (a *App) prepareOverlayPage(ctx context.Context, u *core.User, titles []cor
 	return context.WithValue(ctx, key, next)
 }
 
+// overlayHighlights reads a page's highlights from what Ether has: today's
+// stored charts, the stored credits and the cached answers for ratings.
+func (a *App) overlayHighlights(ctx context.Context, titles []core.Title) map[core.RatingKey]overlays.Highlight {
+	keys := make([]core.RatingKey, len(titles))
+	for i := range titles {
+		keys[i] = titles[i].Key
+	}
+	ranks := a.catalog.TrendRanks(ctx)
+	makers, err := a.catalog.LeadMakers(ctx, keys)
+	if err != nil {
+		kitimages.MarkNoStore(ctx)
+	}
+	awards := a.ratings.Awards(ctx, titles)
+	out := make(map[core.RatingKey]overlays.Highlight, len(keys))
+	for _, key := range keys {
+		out[key] = overlays.Highlight{TrendRank: ranks[key], Maker: makers[key], Award: awards[key]}
+	}
+	return out
+}
+
 func (a *App) overlayFacts(ctx context.Context, u *core.User, t *core.Title, status, quality bool) overlays.Facts {
 	f := overlays.Facts{}
 	var (
@@ -502,6 +531,28 @@ func (a *App) discoveryToken(ctx context.Context, id int64) (string, error) {
 		return "", err
 	}
 	return discoveryViewerToken(ctx, u, a.users.HomeMember(id), a.cfg.Read().Plex.Token, a.plextv.HomeUserToken)
+}
+
+// discoveryAccount is the account that discoveryToken has a token for, by what is
+// stored: Plex is not asked.
+func (a *App) discoveryAccount(ctx context.Context, id int64) (account string, connected bool, err error) {
+	u, err := a.users.User(ctx, id)
+	if err != nil {
+		return "", false, err
+	}
+	// None while Plex did not say. Then it may be readable, and is not taken for
+	// an account that is not there.
+	pin, err := a.users.HomePin(ctx, id)
+	if err != nil {
+		return "", false, err
+	}
+	account, connected = discoveryViewerAccount(u, a.users.HomeMember(id), pin, a.cfg.Read().Plex.Token)
+	return account, connected, nil
+}
+
+// Nobody gets into the account of a member of the home behind a PIN without it.
+func discoveryViewerAccount(u *core.User, home, pin bool, ownerToken string) (string, bool) {
+	return strconv.FormatInt(u.PlexID, 10), ownerToken != "" && (u.IsOwner || home && !pin && u.PlexID > 0)
 }
 
 func discoveryViewerToken(ctx context.Context, u *core.User, home bool, ownerToken string, switchHome func(context.Context, string, int64, string) (string, error)) (string, error) {
@@ -605,6 +656,9 @@ func (a *App) artworkVariants(ctx context.Context, t *core.Title, lang string) (
 	for _, img := range images.Backdrops {
 		out.Backdrops = append(out.Backdrops, overlays.Variant{Path: img.FilePath, Language: img.ISO639})
 	}
+	for _, img := range images.Logos {
+		out.Logos = append(out.Logos, overlays.Variant{Path: img.FilePath, Language: img.ISO639})
+	}
 	for _, img := range images.Still {
 		out.Stills = append(out.Stills, overlays.Variant{Path: img.FilePath, Language: img.ISO639})
 	}
@@ -690,6 +744,39 @@ func (a *App) overlayPluginBadgeSets(ctx context.Context) []overlays.PluginBadge
 			Label:         ps.Label,
 			Description:   ps.Description,
 		}
+	}
+	return out
+}
+
+func (a *App) overlaySashEvidence(ctx context.Context, titles []core.Title, now time.Time) map[core.RatingKey]overlays.SashEvidence {
+	keys := make([]core.RatingKey, 0, len(titles))
+	var shows, movies []core.RatingKey
+	for _, title := range titles {
+		keys = append(keys, title.Key)
+		switch title.Type {
+		case core.TypeShow:
+			shows = append(shows, title.Key)
+		case core.TypeMovie:
+			movies = append(movies, title.Key)
+		}
+	}
+	seasons, seasonsErr := a.catalog.SashSeasons(ctx, shows, now)
+	home, homeErr := a.catalog.SashHomeReleases(ctx, movies)
+	scores, scoresErr := a.ratings.CachedMany(ctx, titles)
+	cast, castErr := a.catalog.FirstBilled(ctx, keys)
+	if seasonsErr != nil || homeErr != nil || scoresErr != nil || castErr != nil {
+		kitimages.MarkProvisional(ctx)
+	}
+	out := make(map[core.RatingKey]overlays.SashEvidence, len(keys))
+	for _, key := range keys {
+		ev := overlays.SashEvidence{Seasons: seasons[key], Home: home[key], FirstCast: cast[key]}
+		for _, badge := range scores[key] {
+			if badge.Source == "metacritic" && badge.Scale > 0 {
+				ev.Metacritic = badge.Value * 100 / badge.Scale
+				break
+			}
+		}
+		out[key] = ev
 	}
 	return out
 }

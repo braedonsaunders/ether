@@ -11,12 +11,34 @@ import (
 // drops warm NNTP connections when the route they dial changes.
 func (a *App) applyOutbound(c config.Config) {
 	egress.Use(c.Outbound, a.log.With("component", "egress"))
+	a.egress.updatePolicyKey(outboundEgressKey(c.Outbound))
 	key := outboundDialKey(c.Outbound)
 	changed := a.outboundDial != "" && a.outboundDial != key
 	a.outboundDial = key
 	if changed && a.fetcher != nil {
 		a.fetcher.Redial()
 	}
+}
+
+func outboundEgressKey(o config.Outbound) string {
+	if !o.Enabled {
+		return "disabled"
+	}
+	b, _ := json.Marshal(struct {
+		Enabled  bool   `json:"enabled"`
+		URL      string `json:"url"`
+		Username string `json:"username"`
+		Password string `json:"password"`
+		Indexers bool   `json:"indexers"`
+		Stremio  bool   `json:"stremio"`
+		LiveTV   bool   `json:"liveTV"`
+		Debrid   bool   `json:"debrid"`
+		Usenet   bool   `json:"usenet"`
+		Metadata bool   `json:"metadata"`
+		Extras   bool   `json:"extras"`
+		PlexTV   bool   `json:"plextv"`
+	}{o.Enabled, o.URL, o.Username, o.Password, o.Indexers, o.Stremio, o.LiveTV, o.Debrid, o.Usenet, o.Metadata, o.Extras, o.PlexTV})
+	return string(b)
 }
 
 func outboundDialKey(o config.Outbound) string {

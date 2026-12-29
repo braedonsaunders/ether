@@ -124,7 +124,7 @@ func (s *Service) reuseWarmPick(ctx context.Context, key warmPickKey, ranked []c
 		return nil
 	}
 	pick := s.takeWarmPick(key)
-	if !rememberedVersionEligible(core.Protocol(key.surface), pick.release) || len(pick.nzb) == 0 || pick.optimistic || s.recentlyFailedRelease(pick.release) || s.isBadRelease(pick.release) ||
+	if !rememberedVersionEligible(core.Protocol(key.surface), pick.release) || len(pick.nzb) == 0 || pick.optimistic || s.barred(ctx, pick.release, pick.nzb) ||
 		(pick.verified && s.readyPeer(ranked) >= 0) {
 		return nil
 	}
@@ -138,7 +138,7 @@ func (s *Service) reuseWarmPick(ctx context.Context, key warmPickKey, ranked []c
 		if !pick.matches(c.rel) || tr.Candidates[c.trace].Rejected ||
 			drasticDowngrade(c, reference) ||
 			lead.keys.sourceBand != c.keys.sourceBand ||
-			s.recentlyFailedRelease(c.rel) || s.isBadRelease(c.rel) {
+			s.barred(ctx, c.rel, pick.nzb) {
 			continue
 		}
 		if s.checkReleaseChoice(ctx, c.rel, pick.nzb) != nil {
@@ -178,7 +178,7 @@ func (s *Service) reuseVerifiedPlay(ctx context.Context, req core.ResolveRequest
 	}
 	if pick.release.Protocol != core.ProtocolUsenet || len(pick.nzb) == 0 ||
 		pick.release.OpensOnDemand() || usesPluginRanking(profile) ||
-		s.recentlyFailedRelease(pick.release) || s.isBadRelease(pick.release) ||
+		s.barred(ctx, pick.release, pick.nzb) ||
 		!s.recentlyVerifiedKeys(ctx, s.allVerificationKeys(pick.release)) {
 		return nil
 	}

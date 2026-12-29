@@ -197,10 +197,12 @@ type Entry struct {
 	ProfileFP    string // profile fingerprint when it was chosen
 	Info         core.ReleaseInfo
 
-	// Scope is the provider scope a Dead health was seen on, read by Entry
-	// and the stale listing (not by list pages); a conditional health write
-	// compares it. It is never shown.
+	// Scope is the provider scope a Dead health was seen on; a conditional
+	// health write compares it. It is never shown.
 	Scope string
+	// Looks counts the automatic checks since the current providers called the record
+	// Dead. Only DueDead reads it.
+	Looks int
 }
 
 // PutRequest stores a release.
@@ -420,6 +422,15 @@ type Options struct {
 	Events   *events.Bus
 	// PinnedReleases reads the owner and playback pins for quota eviction.
 	PinnedReleases func(context.Context, *sql.Tx) ([]core.Release, error)
+	// HealthChanged, when set, is called on this node after a record's
+	// stored health changed, a torrent's record was removed, stored anew or stored
+	// with another payload, or an NZB with needed files got another layout. It
+	// must not block.
+	HealthChanged func(Key)
+	// NeededFiles names the files of a stored NZB that a kept title is bound
+	// to. It is asked in the transaction that writes another layout, with the
+	// record's row locked, and must lock nothing itself.
+	NeededFiles func(ctx context.Context, tx *sql.Tx, key Key) ([]string, error)
 }
 
 // Capper changes the payload cap at run time (0 = no limit).

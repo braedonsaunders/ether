@@ -422,7 +422,7 @@ func (s *Service) screenPlan(c Channel, runner transcode.ContinuousRunner, forma
 var (
 	// errUHDStart marks a tune that was starting a new 4K output.
 	errUHDStart = errors.New("live TV: 4K channel did not start")
-	// errUHDEncoder marks a 4K encoder this server could not run.
+	// errUHDEncoder marks a 4K encoder that did not start.
 	errUHDEncoder = errors.New("live TV: 4K encoder did not start")
 )
 
@@ -434,15 +434,11 @@ func (s *Service) startBroadcastWithRelaySeed(ctx context.Context, ss *session, 
 	if err := ss.live(ctx); err != nil {
 		return err
 	}
-	started := time.Now()
 	failed, err := s.startBroadcastAttempt(ctx, ss, nil, relaySeed)
 	if errors.Is(err, errUHDStart) && ss.live(ctx) == nil {
-		// Whatever went wrong with 4K, this tune still gets its channel. Only an
-		// encoder that does not run says anything about the next one.
+		// Whatever went wrong with 4K, this tune still gets its channel. It says
+		// nothing about the next one.
 		encoder := errors.Is(err, errUHDEncoder)
-		if encoder {
-			s.noteUHDFailure(started)
-		}
 		s.sessionLog(ss).Warn("4K channel could not start; using 1080p", "reason", err, "encoder", encoder)
 		ss.mu.Lock()
 		ss.noUHD = true
@@ -460,6 +456,7 @@ func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed
 	ss.mu.Lock()
 	c, user, caps, refused := ss.info.Channel, ss.user, ss.caps, ss.steadyRefused
 	initialTune, copyFirst := !ss.ready, ss.copyFirst
+	watching := ss.broadcast != nil // its output has ended
 	ss.mu.Unlock()
 	if copyFirst {
 		return nil, fmt.Errorf("%w: copy-first playback", errSteadyRefused)
@@ -497,38 +494,47 @@ func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed
 	defer func() { started() }()
 	var baseHeight, baseBitrate int
 	if c.Kind == "iptv" {
-		if refused != "" {
-			// A direct tune that Steady already refused never escalates back.
+		if refused != "" && !(watching && refusedForNow(refused)) {
+			// A direct tune that Steady already refused never escalates back. A
+			// viewer who has had this output has no direct way: they ask again.
 			return nil, fmt.Errorf("%w: %s", errSteadyRefused, refused)
 		}
-		full := 0
-		if running := s.broadcasts.running(key); running != nil {
-			format, full = running.format, running.steadyBitrate
-		} else if !s.preferSteadyAtTune(c, key) {
-			s.sessionLog(ss).Debug("live steady deferred", "reason", steadyRefusedCopy)
+		refuse := func(code, detail string) error {
 			ss.mu.Lock()
-			ss.steadyRefused = steadyRefusedCopy
+			ss.steadyRefused = code
 			ss.mu.Unlock()
-			return nil, fmt.Errorf("%w: direct copy preferred", errSteadyRefused)
-		} else {
+			return fmt.Errorf("%w: %s", errSteadyRefused, detail)
+		}
+		full := 0
+		for until := time.Now().Add(steadyStartWait); ; {
+			if running := s.broadcasts.running(key); running != nil {
+				format, full = running.format, running.steadyBitrate
+				break
+			}
+			if !watching && !s.preferSteadyAtTune(c, key) {
+				s.sessionLog(ss).Debug("live steady deferred", "reason", steadyRefusedCopy)
+				return nil, refuse(steadyRefusedCopy, "direct copy preferred")
+			}
 			var code, detail string
 			var admissionErr error
 			ss.mu.Lock()
 			direct := ss.direct
 			inputURL := ss.inputURL
 			ss.mu.Unlock()
-			admitted, code, detail, admissionErr = s.admitSteadySeed(ctx, c, direct, ss.cachedMasterFor(inputURL), relaySeed)
+			admitted, code, detail, admissionErr = s.admitSteadySeed(ctx, c, key, caps.MultiviewGroup, until, direct, ss.cachedMasterFor(inputURL), relaySeed)
+			if errors.Is(admissionErr, errSteadyStarted) {
+				continue // somebody else's start of this channel has ended; join it
+			}
 			if admissionErr != nil {
 				return nil, admissionErr
 			}
 			if code != "" {
 				s.sessionLog(ss).Info("live playback path selected", "path", "direct", "reason", code, "detail", detail)
-				ss.mu.Lock()
-				ss.steadyRefused = code
-				ss.mu.Unlock()
-				return nil, fmt.Errorf("%w: %s", errSteadyRefused, detail)
+				return nil, refuse(code, detail)
 			}
 			format, full = admitted.shape.format, admitted.shape.bitrateKbps
+			picture.grant, started = admitted.grant, admitted.started
+			break
 		}
 		outputHeight, bitrate = steadyRendition(format, full, caps)
 	} else {
@@ -593,6 +599,14 @@ func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed
 		lease, info, err = s.launchBroadcast(startCtx, ss, launch)
 	}
 	started()
+	if c.Kind == "iptv" && !c.Transcode && errors.Is(err, transcode.ErrTooManyTranscodes) && ctx.Err() == nil {
+		// Whoever can take the picture as it is needs no encoder.
+		s.sessionLog(ss).Info("live playback path selected", "path", "direct", "reason", steadyRefusedCapacity, "detail", "every encoder is in use")
+		ss.mu.Lock()
+		ss.steadyRefused = steadyRefusedCapacity
+		ss.mu.Unlock()
+		return nil, fmt.Errorf("%w: every encoder is in use", errSteadyRefused)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -695,7 +709,7 @@ func (s *Service) awaitBroadcastStart(ctx context.Context, ss *session, lease *b
 		cushionCtx, cancel = context.WithTimeout(ctx, broadcastSegment(lease)+time.Second)
 		defer cancel()
 	}
-	if err := awaitBroadcastCushion(cushionCtx, lease, playing || c.Kind == "iptv" || core.LiveApp(ctx) != "", minSegments); err != nil {
+	if err := awaitBroadcastCushion(cushionCtx, lease, playing || c.Kind == "iptv" || core.LiveApp(ctx) != "", leavesStillPlaylist(caps) && !playing, minSegments); err != nil {
 		return err
 	}
 	index, err := lease.renditionOutput(false)
@@ -751,7 +765,7 @@ type broadcastLaunch struct {
 	outputHeight int
 	bitrate      int
 	admitted     *steadyAdmission
-	picture      libraryPicture // library channels only
+	picture      libraryPicture // of a library channel; a provider's channel has only the grant
 	logAttrs     []any
 	late         bool // the viewer is already tuned; do not wait for media within a new limit
 }
@@ -853,10 +867,9 @@ func (s *Service) launchBroadcast(ctx context.Context, ss *session, l broadcastL
 		}
 		b.dvrCache = s.liveDVRCache()
 		b.providerBacked = c.Kind == "iptv"
+		b.channelID, b.sourceID = c.ID, c.SourceID
 		b.picture, b.pictureGrant = l.picture, l.picture.grant
-		started := time.Now()
 		b.uhdWorks = s.noteUHDPicture
-		b.uhdFailed = func() { s.noteUHDFailure(started) }
 		b.picture.grant = nil
 		b.renditionID = renditionID
 		if c.Kind == "virtual" && b.picture.height > 0 {

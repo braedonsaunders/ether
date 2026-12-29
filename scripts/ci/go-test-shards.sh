@@ -72,16 +72,36 @@ go_test_rest_packages() {
 
 # go_test_postgres_packages PART prints the packages of one part of the nightly
 # PostgreSQL run: together every package with a test database that the PostgreSQL job
-# of ci.yml leaves out. "rest" takes what no other part names.
+# of ci.yml leaves out. "rest" takes what no other part names. Keep's packages have
+# several parts each, see go_test_postgres_run.
 go_test_postgres_packages() {
-    local named='^\./internal/(personalize|resolver|plugins|keep|frontends)(/|$)' packages
+    local named='^\./internal/((personalize|resolver|plugins|frontends)(/|$)|keep(/match|/runner)?$)' packages
     packages=$(go run ./scripts/ci/changedtests postgres-rest) || return 1
     case "$1" in
-        personalize|resolver|plugins|keep|frontends) grep -E "^\./internal/$1(/|\$)" <<< "$packages" ;;
+        personalize|resolver|plugins|frontends) grep -E "^\./internal/$1(/|\$)" <<< "$packages" ;;
+        keep-match-*) grep -xF ./internal/keep/match <<< "$packages" ;;
+        keep-runner) grep -xF ./internal/keep/runner <<< "$packages" ;;
+        keep-*) grep -xF ./internal/keep <<< "$packages" ;;
         rest) grep -vE "$named" <<< "$packages" ;;
         *)
             printf '::error::unknown part of the PostgreSQL run: %s\n' "$1" >&2
             return 1
             ;;
+    esac
+}
+
+# go_test_postgres_run PART prints the -run pattern of a part that is not whole
+# packages. The last part of a package takes every name that the ones before leave.
+# On PostgreSQL internal/keep took 75 minutes and keep/match more than 90 on a busy
+# machine of ours: every test makes a database of its own.
+go_test_postgres_run() {
+    case "$1" in
+        keep-a-l)       echo '^(Test[A-L]|Fuzz|Example)' ;;
+        keep-m-r)       echo '^Test[M-R]' ;;
+        keep-s-z)       echo '^Test[^A-R]' ;;
+        keep-match-a-h) echo '^(Test[A-H]|Fuzz|Example)' ;;
+        keep-match-i-n) echo '^Test[I-N]' ;;
+        keep-match-o-r) echo '^Test[O-R]' ;;
+        keep-match-s-z) echo '^Test[^A-R]' ;;
     esac
 }

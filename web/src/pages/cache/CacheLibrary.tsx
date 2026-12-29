@@ -255,7 +255,15 @@ export function CacheLibrary({
         await Promise.all([list.reload(), releases.reload()]);
       }
     } catch (e) {
-      setError(e);
+      setError(
+        e instanceof ApiError && e.code === "usenet_unanswered"
+          ? new Error(
+              t(
+                "A Usenet account didn't answer, so the check couldn't be finished. Try again later.",
+              ),
+            )
+          : e,
+      );
     } finally {
       setBusy(false);
     }

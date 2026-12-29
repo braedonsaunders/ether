@@ -49,9 +49,9 @@ func (s *Service) judge(ctx context.Context, pairs []feedPair, anyPerTitle bool)
 	return s.judgeWithRejections(ctx, pairs, anyPerTitle, nil)
 }
 
-// judgeWithRejections can also report durable rejections. An error or a
-// transient verdict leaves the rejection unset.
-func (s *Service) judgeWithRejections(ctx context.Context, pairs []feedPair, anyPerTitle bool, rejected []bool) []bool {
+// judgeWithRejections can also report the reasons of durable rejections. An error or a
+// transient verdict leaves the reason empty.
+func (s *Service) judgeWithRejections(ctx context.Context, pairs []feedPair, anyPerTitle bool, rejected []string) []bool {
 	ok := make([]bool, len(pairs))
 	if len(pairs) == 0 {
 		return ok
@@ -69,7 +69,10 @@ func (s *Service) judgeWithRejections(ctx context.Context, pairs []feedPair, any
 			_, reason, err := s.d.Validator.FeedCandidate(ctx, p.t, p.r)
 			ok[i] = err == nil && reason == ""
 			if rejected != nil {
-				rejected[i] = err == nil && reason != ""
+				rejected[i] = reason
+				if err != nil {
+					rejected[i] = ""
+				}
 			}
 			accepted[p.t.Key] = accepted[p.t.Key] || ok[i]
 		}
@@ -105,7 +108,7 @@ func (s *Service) judgeWithRejections(ctx context.Context, pairs []feedPair, any
 		if reason, hit := stored[verdictKey(p.t.Key, p.r.ID, digests[i])]; hit {
 			hits[i] = true
 			if rejected != nil {
-				rejected[i] = reason != ""
+				rejected[i] = reason
 			}
 			ok[i] = reason == "" && ev.Transient(p.r.ID) == ""
 			accepted[p.t.Key] = accepted[p.t.Key] || ok[i]
@@ -157,8 +160,9 @@ func (s *Service) judgeWithRejections(ctx context.Context, pairs []feedPair, any
 			for j, i := range batch {
 				v := verdicts[j]
 				ok[i] = v.Reason == ""
-				if rejected != nil {
-					rejected[i] = !v.Volatile && v.Reason != ""
+				if rejected != nil && (!v.Volatile || releasepolicy.DoubtedReason(v.Reason)) {
+					// A doubted copy is refused now, although another copy can clear it.
+					rejected[i] = v.Reason
 				}
 				accepted[k] = accepted[k] || ok[i]
 				vk := verdictKey(k, pairs[i].r.ID, digests[i])
@@ -397,7 +401,7 @@ func (s *Service) storedVerdicts(ctx context.Context, policy string, pairs []fee
 }
 
 // titleDigest covers the title facts release matching and the quality
-// policy read: identity, names, year and dates, runtime (size sanity),
+// policy read: identity, names (the season's too), year and dates, runtime (size sanity),
 // languages, genres and keywords (anime), countries and directors.
 // Popularity and artwork churn do not invalidate a verdict.
 func titleDigest(t *core.Title, now time.Time) string {
@@ -406,10 +410,10 @@ func titleDigest(t *core.Title, now time.Time) string {
 		directors[i] = d.Name
 	}
 	facts := []any{t.Key, t.Type, t.IDs, t.ShowKey, t.ShowIDs, t.ShowTitle, t.ShowOriginalTitle, t.ShowYear,
-		t.Season, t.Episode, t.AbsoluteEpisode, t.Title, t.OriginalTitle, t.Year, t.Released, t.PrimaryReleased, t.FirstPublicScreening, t.Runtime, t.Genres,
+		t.Season, t.SeasonTitle, t.Episode, t.AbsoluteEpisode, t.Title, t.OriginalTitle, t.Year, t.Released, t.EpisodeAirDate, t.PrimaryReleased, t.FirstPublicScreening, t.Runtime, t.Genres,
 		t.Keywords, t.AlternativeTitles, t.ShowAlternativeTitles, t.Countries, t.Language, directors}
 	if t.Type == core.TypeMovie {
-		facts = append(facts, releasepolicy.MoviePublicationFor(t, now))
+		facts = append(facts, t.EnglishTitle, releasepolicy.MoviePublicationFor(t, now))
 	}
 	b, _ := json.Marshal(facts)
 	sum := sha256.Sum256(b)

@@ -60,8 +60,7 @@ type hlsIngest struct {
 	// split may cut a segment into several (a relay's overlong copy cut).
 	split func(*ownedSegment) []*ownedSegment
 	// copyFits checks the whole cut before any split piece can be queued.
-	copyFits     func([]*ownedSegment) bool
-	skipOverlong bool // advance past a cut that cannot fit without re-encoding
+	copyFits func([]*ownedSegment) bool
 	// accept may veto a segment (the relay drops keyframe-starved
 	// overlong segments); a vetoed segment is not ingested.
 	accept func(*ownedSegment) bool
@@ -78,12 +77,13 @@ type hlsIngest struct {
 	// for the source's history (read and reset by the producer).
 	media   time.Duration
 	skipped int64
-	// skippedTotal is never reset: the producer watches it for churn.
-	skippedTotal int64
+	// taken is how much of this origin, from its first segment on, is behind lastMSN.
+	taken     time.Duration
+	uncounted bool // numbers are missing in between, so taken says nothing
 
 	lastMSN     int64
 	lastURI     string
-	passthrough bool // keep provider cuts within the timeline's fixed target
+	passthrough bool // the provider's own cuts, passed on as they are
 	pluginInput bool // authorization failures are handled by stream renewal
 	rebaseMedia bool
 	position    sourcePosition
@@ -114,7 +114,7 @@ func newHLSIngest(tl *ownedTimeline, origin hlsOrigin, log *slog.Logger, reserve
 func (in *hlsIngest) rebase(origin hlsOrigin) {
 	in.origin = origin
 	in.position, in.renewing = sourcePosition{}, false
-	in.lastMSN, in.lastURI = -1, ""
+	in.lastMSN, in.lastURI, in.taken, in.uncounted = -1, "", 0, false
 	in.gapNext = true
 	in.failMSN, in.failures = -1, 0
 	in.maps = map[string]string{}
@@ -263,6 +263,7 @@ func (in *hlsIngest) step(ctx context.Context) (progress bool, err error) {
 				// The origin restarted its numbering: a new stream.
 				from = startIndex(segs, in.reserve, in.startSegs)
 				in.gapNext = true
+				in.uncounted = true
 				in.log.Info("owned live source restarted its media sequence", "origin", in.origin.label())
 			}
 		}
@@ -279,12 +280,14 @@ func (in *hlsIngest) step(ctx context.Context) (progress bool, err error) {
 	defer func() { in.tl.ingestBatch(opening) }()
 	for i := from; i < len(segs); i++ {
 		s := segs[i]
+		in.uncounted = in.uncounted || s.msn > in.lastMSN+1
 		if s.gap {
 			in.lastMSN, in.lastURI = s.msn, s.uri
+			in.taken += s.dur
 			in.gapNext = true
 			continue
 		}
-		if in.passthrough && in.overTarget(s.dur) {
+		if in.overTarget(s.dur) {
 			return progress, &passthroughOversize{s}
 		}
 		if in.lastMSN >= 0 && s.msn > in.lastMSN+1 && !in.gapNext {
@@ -314,29 +317,26 @@ func (in *hlsIngest) step(ctx context.Context) (progress bool, err error) {
 			// A segment that keeps failing is skipped; the gap is marked.
 			in.log.Warn("owned live segment skipped after repeated failures", "origin", in.origin.label(), "err", err)
 			in.skipped++
-			in.skippedTotal++
 			in.lastMSN, in.lastURI = s.msn, s.uri
+			in.taken += s.dur
 			in.gapNext = true
 			continue
 		}
-		parts := []*ownedSegment{seg}
-		if in.passthrough && in.overTarget(seg.dur) {
+		if in.overTarget(seg.dur) {
 			return progress, &passthroughOversize{s}
 		}
+		parts := []*ownedSegment{seg}
 		if in.split != nil {
 			parts = in.split(seg)
 		}
 		if in.copyFits != nil && !in.copyFits(parts) {
-			if in.skipOverlong {
-				in.log.Warn("owned live copy cut exceeds the playlist target", "duration", seg.dur)
-				in.lastMSN, in.lastURI, in.gapNext = s.msn, s.uri, true
-				continue
-			}
-			init, _ := in.tl.resource(seg.mapRes)
-			return progress, &overlongRelayCut{playlist: m, segment: s, data: seg.data, init: init.data}
+			in.log.Warn("owned live copy cut is too long to air", "duration", seg.dur)
+			in.lastMSN, in.lastURI, in.gapNext = s.msn, s.uri, true
+			return progress, nil // the producer may leave the copy here; if not, it looks again
 		}
 		disc := s.disc && (in.lastMSN >= 0 || in.position.valid)
 		in.lastMSN, in.lastURI = s.msn, s.uri
+		in.taken += s.dur
 		for _, part := range parts {
 			if in.accept != nil && !in.accept(part) {
 				in.gapNext = true
@@ -367,11 +367,6 @@ func (in *hlsIngest) step(ctx context.Context) (progress bool, err error) {
 		return progress, errOriginEnded
 	}
 	return progress, nil
-}
-
-func (in *hlsIngest) overTarget(d time.Duration) bool {
-	target := in.tl.targetDuration()
-	return target > 0 && segmentHLSTarget(d) > target
 }
 
 // Retain a bounded number of origin lookups. The timeline owns the copies

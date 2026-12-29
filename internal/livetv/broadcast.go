@@ -337,6 +337,8 @@ type broadcast struct {
 	renditions           map[string]*broadcastRendition
 	lastViewer           time.Time
 	providerBacked       bool
+	channelID            string
+	sourceID             string // the source its channel came from; empty for an own channel
 	closed               bool
 	wg                   sync.WaitGroup
 	prepared             chan broadcastPrepared
@@ -389,10 +391,9 @@ type broadcast struct {
 	// which keep a rendition for each limit.
 	ladder       pictureLadder
 	uhdWorks     func()                         // a 4K encoder made its first piece
-	uhdFailed    func()                         // a 4K encoder stopped
 	reduced      atomic.Pointer[libraryPicture] // the 1080p picture a 4K channel went to
 	renditionID  func(height, kbps int, effects core.AudioEffects) string
-	pictureGrant *transcode.ChannelGrant // reserved with the picture, for its first encoder
+	pictureGrant *transcode.ChannelGrant // reserved with the picture or before the input was opened, for the first encoder
 	// airedProgramme latches at the first programme picture. Before it, a
 	// cold programme holds the opening look until coldHoldUntil rather
 	// than falling to the screen (whose styled card is the off-air scene).
@@ -710,7 +711,7 @@ func (b *broadcast) closeEncoder(r *broadcastRendition) {
 
 // reserveRendition takes the reservation a new encoder runs under.
 func (b *broadcast) reserveRendition(step pictureStep) (*transcode.ChannelGrant, error) {
-	if step.height == b.steps().full.height {
+	if !b.shared() || step.height == b.steps().full.height {
 		b.mu.Lock()
 		grant := b.pictureGrant
 		b.pictureGrant = nil
@@ -761,7 +762,7 @@ func (b *broadcast) startRendition(ctx context.Context, id string, decision core
 	}
 	lifetime, cancel := context.WithCancel(b.ctx)
 	stop := context.AfterFunc(ctx, cancel)
-	encoder, err := b.runner.StartEncoder(lifetime, transcode.EncoderRequest{SessionID: id, Grant: grant, Source: b.format, Decision: decision, ClientCaps: clientCaps, SegmentDuration: b.segment, DVRWindow: b.dvr, DVRCache: b.dvrCache, DVRLiveWindow: b.dvrLiveWindow, LiveSource: b.burstNoWait, StartSeq: startSeq,
+	encoder, err := b.runner.StartEncoder(lifetime, transcode.EncoderRequest{SessionID: id, Channel: b.channelID, Grant: grant, Source: b.format, Decision: decision, ClientCaps: clientCaps, SegmentDuration: b.segment, DVRWindow: b.dvr, DVRCache: b.dvrCache, DVRLiveWindow: b.dvrLiveWindow, LiveSource: b.burstNoWait, StartSeq: startSeq,
 		HardwareOnly: b.picture.hardware && decision.MaxHeight > 1080, KeepOneFree: clientCaps.GuidePreview && decision.MaxHeight > 1080 && b.shared()})
 	stop()
 	if err != nil {
@@ -783,10 +784,17 @@ func (b *broadcast) startRendition(ctx context.Context, id string, decision core
 	}
 	r.grant, r.startSeq, r.originDone, r.height, r.kbps, r.id, r.encoder, r.cancel, r.viewers = grant, startSeq, make(chan struct{}), decision.MaxHeight, decision.BitrateKbps, id, encoder, cancel, 1
 	r.queue = newBroadcastFrameQueue((b.format.FPSNum + b.format.FPSDen - 1) / b.format.FPSDen)
+	r.queue.guarantee(broadcastGuaranteedPictures, rawPictureBytes(b.format))
+	if cuts, ok := encoder.(interface {
+		PieceAt(tick int64) (at, every int64)
+	}); ok {
+		r.queue.pieceAt = cuts.PieceAt
+	}
 	b.mu.Lock()
 	if b.closed || b.ctx.Err() != nil {
 		b.mu.Unlock()
 		cancel()
+		r.queue.close()
 		b.closeEncoder(r)
 		return nil, core.ErrNotFound
 	}
@@ -795,13 +803,9 @@ func (b *broadcast) startRendition(ctx context.Context, id string, decision core
 	b.hadViewer = true
 	b.lastViewer = time.Now()
 	b.updateExtraLocked()
-	b.wg.Add(2)
-	if b.shared() {
-		b.wg.Add(1)
-		go func() { defer b.wg.Done(); b.watchPicture(lifetime, r) }()
-	}
+	b.wg.Add(3)
+	go func() { defer b.wg.Done(); b.watchPicture(lifetime, r) }()
 	b.mu.Unlock()
-	r.queue.guarantee(broadcastGuaranteedPictures, rawPictureBytes(b.format))
 	go func() {
 		defer b.wg.Done()
 		defer b.closeEncoder(r)
@@ -823,9 +827,6 @@ func (b *broadcast) startRendition(ctx context.Context, id string, decision core
 			if err != nil {
 				b.logger.Warn("broadcast rendition write stopped", "rendition", id, "reason", err)
 				if b.picture.height > 1080 && decision.MaxHeight > 1080 && lifetime.Err() == nil {
-					if b.uhdFailed != nil {
-						b.uhdFailed()
-					}
 					b.continueReduced(decision)
 				}
 				b.dropRendition(id, r)
@@ -1285,8 +1286,8 @@ func (b *broadcast) step(now time.Time) bool {
 		var ready bool
 		startupPictures, ready = b.reserveStartupPictures()
 		defer func() {
-			for _, charge := range startupPictures {
-				transcode.ReleaseRawLookahead(charge)
+			for queue, charge := range startupPictures {
+				queue.room.Release(charge)
 			}
 		}()
 		if !ready {
@@ -1414,7 +1415,7 @@ func (b *broadcast) step(now time.Time) bool {
 				b.replacing = nil
 			default:
 				if b.replacing.lastFrameAt.IsZero() && now.Sub(b.replacing.started) >= broadcastStartup {
-					b.noteFailure(current, fmt.Errorf("decoder stalled"), now)
+					b.noteFailure(current, errDecoderStalled, now)
 					b.closeInput(b.replacing)
 					b.replacing = nil
 				}
@@ -1824,10 +1825,10 @@ func (b *broadcast) step(now time.Time) bool {
 				b.current.stalledNoted = true
 				b.stallSince = b.current.lastFrameAt
 				b.logHealth("stall", now, time.Time{})
-				b.noteFailure(current, fmt.Errorf("decoder stalled"), now)
+				b.noteFailure(current, errDecoderStalled, now)
 			}
 		} else {
-			b.noteFailure(current, fmt.Errorf("decoder stalled"), now)
+			b.noteFailure(current, errDecoderStalled, now)
 			b.closeInput(b.current)
 			b.current = nil
 			if pl, ok := b.planner.(interface{ commitReplacement() }); ok {
@@ -2347,7 +2348,7 @@ func (b *broadcast) reserveStartupPictures() (map[*broadcastFrameQueue]int64, bo
 			return reservations, false
 		}
 		if pending >= broadcastPictureHandoff {
-			if !transcode.TryRawLookahead(pictureBytes) {
+			if !r.queue.room.Try(pictureBytes) {
 				return reservations, false
 			}
 			if reservations == nil {

@@ -11,7 +11,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/arrdownload"
 	"github.com/braedonsaunders/ether/internal/cachefill"
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/episodeorder"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/spike"
@@ -65,6 +67,21 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 	a.episodeorder = episodeorder.New(a.db, a.tmdb, a.catalog)
 	a.closers = append(a.closers, a.episodeorder.StartGroupWrites(a.log))
 	a.catalog.SetMetadataEpisodeGroupMapping(a.episodeorder.MetadataGroupMapping)
+	a.catalog.SetSeasonParts(catalog.SeasonParts{
+		// An owner who chose a release numbering keeps exactly that one.
+		Automatic: func(ctx context.Context, show core.RatingKey) (bool, error) {
+			pref, err := a.episodeorder.ReleasePreference(ctx, show)
+			return pref.Mode == "automatic", err
+		},
+		Fetch: func(ctx context.Context, tmdbID int64) ([]core.SeasonSplit, error) {
+			show := core.ShowKey(tmdbID)
+			layout, err := a.catalog.ReleaseEpisodeLayout(ctx, show)
+			if err != nil {
+				return nil, err
+			}
+			return a.episodeorder.SeasonSplits(ctx, show, layout)
+		},
+	})
 	a.buildUploadBudget()
 	step()
 	step = a.startupStep("live TV and calendar")
@@ -98,6 +115,7 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 			CacheDir: filepath.Join(a.opts.DataDir, "seek-previews-v1"),
 			OnDemand: true, Disabled: !cfg.Transcode.SeekPreviews,
 			WaitForPlayback: a.waitForPreviewCapacity,
+			Converting:      a.transcoder.ConvertsOnProcessor,
 			PreviewInput:    a.previewInput,
 			StoredPreview:   a.storedPreview,
 			IndexedPreviewInput: func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
@@ -112,11 +130,14 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 	}
 	a.frontendClients = newFrontendClients(a.db, a.log.With("component", "frontend-clients"), nil)
 	a.closers = append(a.closers, a.frontendClients.Close)
+	// The test files are the whole library while they are served. A list that was left
+	// there with the switch off must not take its place; one from the environment has no
+	// switch, and counts for itself.
 	_, envFilesSet, testFilesErr := config.EnvSpikeLocalFiles()
 	if len(cfg.Spike.LocalFiles) == 0 && cfg.Spike.Enabled && !envFilesSet {
 		a.log.Warn("No test files were added. Ether will start with its usual library.")
 	}
-	if len(cfg.Spike.LocalFiles) > 0 {
+	if len(cfg.Spike.LocalFiles) > 0 && (cfg.Spike.Enabled || envFilesSet) {
 		a.spikeLibrary, testFilesErr = spike.New(ctx, a.cfg.Read, spike.Options{Logger: a.log.With("component", "spike")})
 	}
 	a.optionalStartup(ctx, "test-files", "Test files", testFilesErr)

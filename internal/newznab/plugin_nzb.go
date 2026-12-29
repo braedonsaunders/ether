@@ -3,6 +3,7 @@ package newznab
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/safefetch"
@@ -67,6 +69,49 @@ func (m *Manager) ResolvePluginFolderFile(ctx context.Context, plugin, ref strin
 }
 
 var errPluginNZB = fmt.Errorf("indexer NZB unavailable: %w", core.ErrSourceUnavailable)
+
+// pluginNZBFailure is errPluginNZB with a reason the owner can act on. The
+// reason is a fixed text: it never carries the indexer's name, address, key
+// or own words, because plugins can read this error.
+type pluginNZBFailure struct{ reason string }
+
+func (e *pluginNZBFailure) Error() string { return "indexer NZB unavailable: " + e.reason }
+
+func (e *pluginNZBFailure) Unwrap() []error {
+	return []error{errPluginNZB, core.SourceUnavailable(e.reason)}
+}
+
+// failPluginNZB reports why a release file could not be handed to a plugin.
+// One title can try many copies, so a single copy stays at debug. A title that
+// cannot be opened at all gets one warning, which names these reasons.
+func (m *Manager) failPluginNZB(ctx context.Context, reason string, err error) error {
+	detail := ""
+	if err != nil {
+		detail = logredact.String(err.Error())
+	}
+	m.log.DebugContext(ctx, "plugin release file unavailable", "reason", reason, "err", detail)
+	return &pluginNZBFailure{reason}
+}
+
+func pluginNZBReason(err error) string {
+	var api *APIError
+	var network net.Error
+	switch {
+	case errors.Is(err, vault.ErrPayloadMissing), errors.Is(err, vault.ErrNotFound):
+		return "the saved copy is missing"
+	case errors.Is(err, core.ErrSourceAuth):
+		return "the indexer refused the API key"
+	case errors.As(err, &api) && api.HTTPStatus >= 400:
+		return fmt.Sprintf("the indexer answered with HTTP %d", api.HTTPStatus)
+	case errors.As(err, &api):
+		return fmt.Sprintf("the indexer answered with error %d", api.Code)
+	case errors.As(err, &network) && network.Timeout():
+		return "the indexer did not answer in time"
+	case errors.As(err, &network):
+		return "the indexer could not be reached"
+	}
+	return "the download from the indexer failed"
+}
 
 // IsIndexerHost is evaluated against the current configuration on every call.
 // An empty port stands for every one.
@@ -259,7 +304,13 @@ func (m *Manager) openPluginRef(ctx context.Context, purpose, ref string) (plugi
 			}
 			sealed = value.(string)
 		} else if err := m.db.QueryRowContext(ctx, `SELECT descriptor FROM newznab_plugin_refs WHERE ref=?`, ref).Scan(&sealed); err != nil {
-			return release, errPluginNZB
+			if ctx.Err() != nil {
+				return release, ctx.Err()
+			}
+			if errors.Is(err, sql.ErrNoRows) {
+				return release, m.failPluginNZB(ctx, "the saved search result is gone", nil)
+			}
+			return release, m.failPluginNZB(ctx, "the database did not answer", err)
 		}
 		purpose += "/" + ref
 	}
@@ -515,7 +566,7 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 				return nil, "", public
 			}
 		}
-		return nil, "", errPluginNZB
+		return nil, "", m.failPluginNZB(ctx, pluginNZBReason(err), err)
 	}
 	if vaultedOnly {
 		return data, "", nil
@@ -523,13 +574,13 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 	if key == "" {
 		doc, parseErr := nzb.Parse(data)
 		if parseErr != nil {
-			return nil, "", errPluginNZB
+			return nil, "", m.failPluginNZB(ctx, "the indexer sent a damaged release file", parseErr)
 		}
 		key = vault.ContentKey(doc)
 		if isPluginSearchNZB(hint) {
 			key, err = m.grabbedPluginSearchNZBKey(ctx, hint, key)
 			if err != nil {
-				return nil, "", errPluginNZB
+				return nil, "", m.failPluginNZB(ctx, "the saved copy could not be found", err)
 			}
 		}
 		// A successful central grab must have reached durable storage.
@@ -539,8 +590,11 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 			// queued. The plugin needs a durable reference, so commit those
 			// same bytes here with the originating indexer's policy.
 			client, bound, err := m.boundClient(hint)
-			if err != nil || client.cacheWriter == nil || store.DialectOf(client.db) != store.SQLite {
-				return nil, "", errPluginNZB
+			if err != nil {
+				return nil, "", m.failPluginNZB(ctx, "its indexer is no longer set up", err)
+			}
+			if client.cacheWriter == nil || store.DialectOf(client.db) != store.SQLite {
+				return nil, "", m.failPluginNZB(ctx, "the release file could not be saved", entryErr)
 			}
 			entryErr = client.persistPlaybackNZB(ctx, bound, data)
 			if entryErr == nil {
@@ -551,7 +605,7 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 			return nil, "", ctx.Err()
 		}
 		if entryErr != nil {
-			return nil, "", errPluginNZB
+			return nil, "", m.failPluginNZB(ctx, "the release file could not be saved", entryErr)
 		}
 	}
 	storeRef := ref
@@ -563,7 +617,7 @@ func (m *Manager) RequestPluginNZB(ctx context.Context, ref string, hint core.Re
 		storeRef = m.savePluginRef(ctx, pluginNZBSeal, descriptor)
 	}
 	if storeRef == "" {
-		return nil, "", errPluginNZB
+		return nil, "", m.failPluginNZB(ctx, "its reference could not be saved", nil)
 	}
 	return data, storeRef, nil
 }
@@ -790,14 +844,23 @@ func (c *Client) rememberNZBRefusal(ctx context.Context, r core.Release, until t
 // accounting while a session connection is reserved during the network call.
 var nzbSessionSlots = semaphore.NewWeighted(4)
 
-func (c *Client) lockNZBGrab(ctx context.Context, id string) (func(), error) {
+// nzbNameLock is held, shared, by whoever downloads an NZB for playback, for
+// every name of the release.
+func (c *Client) nzbNameLock(name string) string { return "nzb-name:" + c.indexerID() + ":" + name }
+
+// lockNZBGrab waits for the grab lock of id only; names are shown with it.
+func (c *Client) lockNZBGrab(ctx context.Context, id string, names ...string) (func(), error) {
 	if c.db == nil || c.vault == nil || store.DialectOf(c.db) != store.Postgres {
 		return nil, nil
 	}
 	if err := acquireSlot(ctx, nzbSessionSlots, 1); err != nil {
 		return nil, err
 	}
-	unlock, err := store.SessionLock(ctx, c.db, "nzb-grab:"+c.indexerID()+":"+id)
+	shown := make([]string, len(names))
+	for i, name := range names {
+		shown[i] = c.nzbNameLock(name)
+	}
+	unlock, err := store.PersonSessionLock(ctx, c.db, "nzb-grab:"+c.indexerID()+":"+id, shown...)
 	if err != nil {
 		nzbSessionSlots.Release(1)
 		return nil, err

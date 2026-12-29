@@ -2,6 +2,7 @@ import { IntegrationSetupFooter } from "../../components/IntegrationSetupFooter"
 import { Badge, Input, SettingsSection, toast } from "@braedonsaunders/appkit-ui";
 import { useEffect, useState, type ReactNode } from "react";
 import { Drawer } from "../../components/Drawer";
+import { useInlineConfigError } from "../../components/ConfigProblems";
 import { MutationError } from "../../components/feedback";
 import { Field, SecretInput } from "../../components/fields";
 import { IntegrationAppCard } from "../../components/IntegrationAppCard";
@@ -9,9 +10,10 @@ import { IntegrationTab } from "../../components/IntegrationTab";
 import { IntegrationMark } from "../../components/integration-brands";
 import { SaveBar } from "../../components/SaveBar";
 import { localized, t } from "../../i18n";
-import { api, apiFetch, errorMessage } from "../../lib/api";
+import { api, ApiError, apiFetch, errorMessage } from "../../lib/api";
+import { configFieldMessage } from "../../lib/config-fields";
 import { useAsync } from "../../lib/hooks";
-import type { PosterProviderConfig as Posters } from "../../lib/types";
+import type { FieldError, PosterProviderConfig as Posters } from "../../lib/types";
 const emptyPoster: Posters = {
   enabled: false,
   source: "tmdb",
@@ -20,11 +22,23 @@ const emptyPoster: Posters = {
   urlTemplate: "",
   profile: "",
 };
-export const POSTER_SERVICES = localized(() => [
+
+interface PosterService {
+  id: string;
+  name: string;
+  description: string;
+  /** The field without which this provider has no posters. */
+  needs?: "baseUrl" | "apiKey" | "urlTemplate";
+  key: boolean;
+  template: boolean;
+}
+
+export const POSTER_SERVICES = localized((): PosterService[] => [
   {
     id: "postersplus",
     name: "PostersPlus",
     description: t("Alternate posters from your PostersPlus server."),
+    needs: "baseUrl",
     key: true,
     template: false,
   },
@@ -32,6 +46,7 @@ export const POSTER_SERVICES = localized(() => [
     id: "xrdb",
     name: "XRDB",
     description: t("Posters from an XRDB server."),
+    needs: "baseUrl",
     key: true,
     template: false,
   },
@@ -46,6 +61,7 @@ export const POSTER_SERVICES = localized(() => [
     id: "rpdb",
     name: "RPDB",
     description: t("Rating posters from Rating Poster Database."),
+    needs: "apiKey",
     key: true,
     template: false,
   },
@@ -53,6 +69,7 @@ export const POSTER_SERVICES = localized(() => [
     id: "custom",
     name: t("Custom posters"),
     description: t("Posters from a URL template you provide."),
+    needs: "urlTemplate",
     key: false,
     template: true,
   },
@@ -76,11 +93,61 @@ export function normalizePosters(value?: Posters | null): Posters {
     ),
   };
 }
+
+/** What the server refused of one account: at its fields, and the rest. */
+function refusal(error: unknown, id: string) {
+  const at: Record<string, string> = {};
+  const named: FieldError[] = [];
+  const fields = error instanceof ApiError ? (error.fields ?? []) : [];
+  for (const problem of fields) {
+    const field =
+      problem.field.startsWith(`posters.accounts.${id}.`) && problem.field.split(".")[3];
+    if (!field) continue;
+    at[field] = configFieldMessage(problem);
+    named.push(problem);
+  }
+  return { at, named, rest: named.length > 0 && named.length === fields.length ? null : error };
+}
+/**
+ * Moves the keys of a pasted PostersPlus link out of the readable address: the
+ * access key into the key field, the others into the template, which isn't shown.
+ * Saving takes the link apart the same way (config.WithPostersPlusLink).
+ */
+export function hideLinkKeys(value: Posters): Posters {
+  const [server = "", ...rest] = value.baseUrl.split("?");
+  if (value.source !== "postersplus" || rest.length === 0) return value;
+  const kept: string[] = [];
+  const keys: string[] = [];
+  let apiKey = value.apiKey;
+  for (const part of rest.join("?").split("&")) {
+    const at = part.indexOf("=");
+    const name = (at < 0 ? part : part.slice(0, at)).trim().toLowerCase();
+    if (!/key|token|secret|password|auth/.test(name) || part.includes("{")) kept.push(part);
+    else if (name !== "access_key") keys.push(part);
+    else {
+      try {
+        apiKey = decodeURIComponent(part.slice(at + 1).replaceAll("+", " ")) || apiKey;
+      } catch {
+        kept.push(part);
+      }
+    }
+  }
+  if (kept.length === rest.join("?").split("&").length) return value;
+  return {
+    ...value,
+    baseUrl: kept.length ? server + "?" + kept.join("&") : server,
+    apiKey,
+    urlTemplate: keys.length ? keys.join("&") : value.urlTemplate,
+  };
+}
+
 function PosterAccountForm({
   value,
+  refused,
   onChange,
 }: {
   value: Posters;
+  refused: Record<string, string>;
   onChange: (p: Posters) => void;
 }) {
   const service = POSTER_SERVICES.find((s) => s.id === value.source)!;
@@ -88,11 +155,23 @@ function PosterAccountForm({
     <SettingsSection title={undefined}>
       <div className="space-y-4 p-5">
         {["postersplus", "xrdb"].includes(value.source) && (
-          <Field label={t("Server URL")} htmlFor="poster-url">
+          <Field label={t("Server URL")} htmlFor="poster-url" error={refused.baseUrl}>
             <Input
               id="poster-url"
               value={value.baseUrl}
-              onChange={(e) => onChange({ ...value, baseUrl: e.target.value })}
+              placeholder={
+                value.source === "postersplus" ? "https://postersplus.example/poster?…" : undefined
+              }
+              spellCheck={false}
+              onChange={(e) => {
+                const next = { ...value, baseUrl: e.target.value };
+                const pasted = (e.nativeEvent as InputEvent).inputType === "insertFromPaste";
+                onChange(pasted ? hideLinkKeys(next) : next);
+              }}
+              onBlur={() => {
+                const next = hideLinkKeys(value);
+                if (next !== value) onChange(next);
+              }}
             />
           </Field>
         )}
@@ -106,7 +185,7 @@ function PosterAccountForm({
           </Field>
         )}
         {(service.key || service.template) && (
-          <Field label={t("API key")} htmlFor="poster-key">
+          <Field label={t("API key")} htmlFor="poster-key" error={refused.apiKey}>
             <SecretInput
               id="poster-key"
               value={value.apiKey}
@@ -115,7 +194,11 @@ function PosterAccountForm({
           </Field>
         )}
         {(service.template || value.source === "betterposters") && (
-          <Field label={t("Poster URL template")} htmlFor="poster-template">
+          <Field
+            label={t("Poster URL template")}
+            htmlFor="poster-template"
+            error={refused.urlTemplate}
+          >
             <SecretInput
               id="poster-template"
               value={value.urlTemplate}
@@ -144,6 +227,8 @@ export function PosterAccounts({
   const [error, setError] = useState<unknown>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const refused = refusal(error, (draft ?? editing)?.source ?? "");
+  useInlineConfigError(error, refused.named);
   useEffect(() => {
     if (config.data)
       onEnabled?.(
@@ -192,12 +277,17 @@ export function PosterAccounts({
     source: id,
   });
   // A disabled provider has no tab yet: its setup opens the shared drawer form.
-  const openSetup = (id: string) => setDraft({ ...accountOf(id), enabled: true });
+  const openSetup = (id: string) => {
+    setError(null);
+    setDraft({ ...accountOf(id), enabled: true });
+  };
   const cards = POSTER_SERVICES.map((service) => {
     const stored = config.data?.accounts?.[service.id];
     const enabled = stored?.enabled === true;
     const toggle = (next: boolean) => {
-      if (next && !stored) openSetup(service.id);
+      // After a first save the server lists every provider, the ones never set up with
+      // empty fields.
+      if (next && (service.needs ? !stored?.[service.needs] : !stored)) openSetup(service.id);
       else void save({ ...accountOf(service.id), enabled: next });
     };
     return (
@@ -216,7 +306,7 @@ export function PosterAccounts({
         onToggle={toggle}
         configureHref={enabled ? "/services/" + service.id : undefined}
         configureLabel={t(enabled ? "Manage {app}" : "Set up {app}", { app: service.name })}
-        onConfigure={() => toggle(true)}
+        onConfigure={() => openSetup(service.id)}
       />
     );
   });
@@ -243,13 +333,13 @@ export function PosterAccounts({
             })}
             current={config.data?.source === tab}
           >
-            <PosterAccountForm value={editing} onChange={setEditing} />
+            <PosterAccountForm value={editing} refused={refused.at} onChange={setEditing} />
             {savedNote}
           </IntegrationTab>
           <SaveBar
             dirty={JSON.stringify(editing) !== JSON.stringify(config.data?.accounts?.[tab])}
             saving={saving}
-            error={error}
+            error={refused.rest}
             onSave={() => save(editing)}
             onDiscard={() => setEditing(config.data?.accounts?.[tab] ?? null)}
           />
@@ -273,8 +363,8 @@ export function PosterAccounts({
           />
         }
       >
-        {error ? <MutationError error={error} /> : null}
-        {draft && <PosterAccountForm value={draft} onChange={setDraft} />}
+        {refused.rest ? <MutationError error={refused.rest} /> : null}
+        {draft && <PosterAccountForm value={draft} refused={refused.at} onChange={setDraft} />}
       </Drawer>
     </>
   );

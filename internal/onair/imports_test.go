@@ -97,7 +97,7 @@ func TestImportsStartWhileRenderLaneBlocked(t *testing.T) {
 	}
 	select {
 	case <-blocked:
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("render did not start")
 	}
 	started := make(chan struct{}, 2)
@@ -109,7 +109,7 @@ func TestImportsStartWhileRenderLaneBlocked(t *testing.T) {
 	for range 2 {
 		select {
 		case <-started:
-		case <-time.After(time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("render blocked import download start")
 		}
 	}
@@ -226,7 +226,7 @@ func TestExtractorImportProvenanceAndCancel(t *testing.T) {
 
 	select {
 	case <-dlStarted:
-	case <-time.After(2 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("slow download did not start")
 	}
 
@@ -239,7 +239,7 @@ func TestExtractorImportProvenanceAndCancel(t *testing.T) {
 		if !errors.Is(runErr, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", runErr)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("cancelled download did not exit")
 	}
 

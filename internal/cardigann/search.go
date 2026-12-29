@@ -310,6 +310,11 @@ func (r *Runner) fallbackAttempts(req core.SearchRequest, movieCats, tvCats []in
 	if req.EnglishTitle != "" {
 		addTitle(req.EnglishTitle)
 	}
+	if req.GermanSpelling {
+		for _, title := range []string{req.Title, req.OriginalTitle, req.EnglishTitle} {
+			addTitle(releaseparse.GermanSpelling(title))
+		}
+	}
 	for _, a := range releaseparse.TitleAliases(req.Title) {
 		addTitle(a)
 	}
@@ -434,7 +439,7 @@ func (r *Runner) Search(ctx context.Context, req core.SearchRequest, movieCats, 
 	out := newznab.AttemptResult{}
 	seen := map[string]bool{}
 	run := func(queries []query, width, required int) {
-		for base := 0; base < len(queries) && ctx.Err() == nil; base += width {
+		for base := 0; base < len(queries) && ctx.Err() == nil && !newznab.RequestsSpent(ctx); base += width {
 			batch := queries[base:min(base+width, len(queries))]
 			results := make([]newznab.AttemptResult, len(batch))
 			if len(batch) == 1 {
@@ -484,7 +489,7 @@ func (r *Runner) Search(ctx context.Context, req core.SearchRequest, movieCats, 
 		}
 	}
 	run(attempts, 1, required)
-	if out.Err == nil && len(out.Releases) == 0 && ctx.Err() == nil {
+	if out.Err == nil && len(out.Releases) == 0 && ctx.Err() == nil && !core.FewRequests(ctx) {
 		fallbacks := r.fallbackAttempts(req, movieCats, tvCats)
 		width := 1
 		// Only a viewer waiting for results can burst the fallback queries.
@@ -562,7 +567,7 @@ func (r *Runner) search(ctx context.Context, q query, reserve Reserver) newznab.
 	var rows []found
 	var firstErr error
 	for _, p := range r.def.Search.Paths {
-		if err := ctx.Err(); err != nil {
+		if ctx.Err() != nil || newznab.RequestsSpent(ctx) {
 			break
 		}
 		if !pathApplies(p.Categories, cats) {

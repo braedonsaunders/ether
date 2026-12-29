@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -59,6 +60,78 @@ func TestBrokenLiveRowsLeaveTheRestOfHome(t *testing.T) {
 			}
 		}
 		f.srv.Close()
+	}
+}
+
+type slowLiveHome struct {
+	liveHomeLineup
+	takes time.Duration // the first time
+	asks  int
+}
+
+func (l *slowLiveHome) LiveHomeShelves(ctx context.Context, v *frontend.Viewer, now time.Time, limit int, kinds ...string) (map[string]frontend.LiveHomeShelf, error) {
+	if l.asks++; l.asks == 1 {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(l.takes):
+		}
+	}
+	return l.liveHomeLineup.LiveHomeShelves(ctx, v, now, limit, kinds...)
+}
+
+// slowHomeHubs takes its time to choose the rows of titles.
+type slowHomeHubs struct {
+	*fakeRecommender
+	takes time.Duration
+}
+
+func (s slowHomeHubs) HomeHubs(ctx context.Context, v *core.User, n int) ([]core.Hub, error) {
+	time.Sleep(s.takes)
+	return s.fakeRecommender.HomeHubs(ctx, v, n)
+}
+
+// The Live now rows are on a first Home also when its titles take all of the time. A
+// guide that hangs does not cost the titles, and is asked once more behind them.
+func TestSlowHomeHasItsLiveRows(t *testing.T) {
+	for name, tc := range map[string]struct {
+		titles, live time.Duration
+		asks         int
+		shown        bool
+	}{
+		"quick":           {0, 0, 1, true},
+		"slow titles":     {homeCutAfter + 100*time.Millisecond, 0, 1, true},
+		"a guide hangs":   {0, time.Hour, 2, true},
+		"both take long":  {homeCutAfter, time.Hour, 1, false},
+		"a guide is slow": {0, 3 * time.Second, 1, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(func(d *testServerDeps) {
+					d.Recommender = slowHomeHubs{d.Recommender.(*fakeRecommender), tc.titles}
+				})
+				defer f.srv.Close()
+				live := &slowLiveHome{takes: tc.live}
+				f.srv.setLiveTV(live)
+				f.srv.setTestSubscription(true)
+				start := time.Now()
+				steps := &homeSteps{c: newHomeCache(), work: &homeWork{waiting: 1}, started: start, end: start.Add(homeCutAfter)}
+				ctx, _ := responseexpiry.Track(withRequest(t.Context(), &Request{User: &ownerUser}), nil)
+				ctx = context.WithValue(context.WithValue(ctx, homePluginReadKey{}, &atomic.Bool{}), homeStepsKey{}, steps)
+				built := f.srv.buildHomeHubs(httptest.NewRequestWithContext(ctx, http.MethodGet, "/hubs/promoted?count=12", nil), true)
+				var titles, shown int
+				for _, row := range built.mc.Hub {
+					if f.srv.liveHomeRow(row) {
+						shown++
+					} else {
+						titles++
+					}
+				}
+				if built.err != nil || titles == 0 || time.Since(start) > homeCutAfter+homeCutBefore || (shown > 0) != tc.shown || live.asks != tc.asks {
+					t.Errorf("%d rows of titles, %d of Live TV, asked %d times, after %v: %v", titles, shown, live.asks, time.Since(start), built.err)
+				}
+			})
+		})
 	}
 }
 
@@ -176,5 +249,60 @@ func TestPluginLibraryPageStopsOnlyForRights(t *testing.T) {
 			t.Errorf("%v: %d, live row %t, headers %v", err, w.Code, live, w.Header())
 		}
 		srv.Close()
+	}
+}
+
+// A Live TV source that has failed is not waited for: the first Home goes out at once with
+// all the other rows, says that it isn't whole, and is whole once the source works again.
+// One that is slow or still at work is waited for as before.
+func TestFirstHomeDoesNotWaitForAFailedSource(t *testing.T) {
+	for _, tc := range []struct {
+		err   error
+		waits bool
+	}{
+		{errors.New("cannot unmarshal number"), false},
+		{fmt.Errorf("guide: %w", frontend.ErrPreparing), true},
+		{fmt.Errorf("guide: %w", context.DeadlineExceeded), true},
+	} {
+		t.Run(tc.err.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(func(d *testServerDeps) {
+					d.HomeCache = &testHomeCache{Revision: func(context.Context, *core.User) (experience.HomeRevision, error) {
+						return experience.HomeRevision{}, nil
+					}}
+				})
+				defer f.srv.Close()
+				f.srv.mutateHost(func(host *frontend.Host) { host.Now = time.Now }) // one clock, as in a server
+				live := &brokenLiveHome{err: tc.err}
+				f.srv.setLiveTV(live)
+				f.srv.setTestSubscription(true)
+				open := func() (rows, liveRows int, partial bool, took time.Duration) {
+					ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+					defer cancel()
+					ctx = withRequest(ctx, &Request{User: &ownerUser, Format: model.JSON, Product: "Plex Web", Platform: "Chrome"})
+					w, start := httptest.NewRecorder(), time.Now()
+					f.srv.homeHubs(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/hubs/promoted?count=12", nil), true)
+					page := decodeShelfContainer(t, w.Body.Bytes())
+					for _, row := range page.Hub {
+						if frontend.IsLiveHomeSource(row.HubIdentifier) {
+							liveRows++
+						}
+					}
+					return len(page.Hub), liveRows, w.Header().Get("X-Ether-Home-Partial") != "" && w.Header().Get("Cache-Control") == "no-store", time.Since(start)
+				}
+				rows, liveRows, partial, took := open()
+				if rows == 0 || liveRows != 0 || !partial || (took > 0) != tc.waits {
+					t.Errorf("first: %d rows, %d of Live TV, says that it isn't whole %t, after %s", rows, liveRows, partial, took)
+				}
+				if _, _, partial, took := open(); !partial || took > 0 {
+					t.Errorf("again at once: says that it isn't whole %t, after %s", partial, took)
+				}
+				live.err = nil
+				time.Sleep(homeFailedRowRetry + time.Second)
+				if again, liveRows, partial, _ := open(); again <= rows || liveRows == 0 || partial {
+					t.Errorf("once it works again: %d rows, %d of Live TV, says that it isn't whole %t", again, liveRows, partial)
+				}
+			})
+		})
 	}
 }

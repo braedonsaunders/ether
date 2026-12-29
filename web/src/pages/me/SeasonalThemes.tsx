@@ -47,11 +47,8 @@ async function call(
   };
 }
 
-/**
- * The viewer's own seasonal theme switch on /ether/me: every theme off, or
- * single occasions. Hidden when no installed plugin lets viewers choose.
- */
-export function SeasonalThemes({ token }: { token: string }) {
+/** The viewer's own choice, or null while no installed plugin lets viewers choose. */
+export function useSeasonalThemes(token: string, enabled = true) {
   const [prefs, setPrefs] = useState<SeasonPrefs | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
@@ -59,6 +56,7 @@ export function SeasonalThemes({ token }: { token: string }) {
   useEffect(() => {
     let active = true;
     setPrefs(null);
+    if (!enabled) return;
     void call(token)
       .then((next) => active && setPrefs(next))
       .catch(() => {
@@ -67,7 +65,7 @@ export function SeasonalThemes({ token }: { token: string }) {
     return () => {
       active = false;
     };
-  }, [token]);
+  }, [token, enabled]);
 
   const save = useCallback(
     async (allOff: boolean, off: string[]) => {
@@ -87,7 +85,15 @@ export function SeasonalThemes({ token }: { token: string }) {
     [prefs, busy, token],
   );
 
-  if (!prefs || prefs.choices.length === 0) return null;
+  return prefs && prefs.choices.length > 0 ? { prefs, busy, error, save } : null;
+}
+
+/** The seasonal theme switch on /ether/me: every theme off, or single occasions. */
+export function SeasonalThemes({
+  themes: { prefs, busy, error, save },
+}: {
+  themes: NonNullable<ReturnType<typeof useSeasonalThemes>>;
+}) {
   const off = new Set(prefs.off);
   // Locked occasions stay on, so they are listed even with every theme off.
   const listed = prefs.allOff ? prefs.choices.filter((c) => c.locked) : prefs.choices;
@@ -101,7 +107,6 @@ export function SeasonalThemes({ token }: { token: string }) {
   return (
     <SettingsSection title={t("Seasonal themes")}>
       <SettingsRow
-        setting="me-seasonal-themes"
         className="max-sm:flex-row max-sm:items-center"
         title={t("Show seasonal themes")}
         control={
@@ -143,7 +148,11 @@ export function SeasonalThemes({ token }: { token: string }) {
           </fieldset>
         </div>
       ) : null}
-      {error ? <p role="alert">{t("The request could not be completed. Try again.")}</p> : null}
+      {error ? (
+        <p role="alert" className="px-5 py-4 text-sm text-danger">
+          {t("The request could not be completed. Try again.")}
+        </p>
+      ) : null}
     </SettingsSection>
   );
 }

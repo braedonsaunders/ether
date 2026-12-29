@@ -191,10 +191,13 @@ func (a *App) nodeAddrs(ctx context.Context) []string {
 
 func (a *App) nodeCaps() cluster.Caps {
 	cfg := a.cfg.Get()
+	legacy, direct, routes := a.egress.snapshot()
 	caps := cluster.Caps{
 		LiveTVPlacement:        true,
 		Weight:                 cfg.Server.ClusterWeight,
-		EgressIP:               a.egress.get(),
+		EgressIP:               legacy,
+		EgressDirectIP:         direct,
+		EgressRoutes:           routes,
 		WebPlayers:             a.nodeWebPlayers(cfg),
 		AcceptRemoteTranscodes: cfg.Transcode.AcceptRemoteTranscodes && !a.autoPrivateLoopbackBlocked(*cfg),
 	}
@@ -524,7 +527,7 @@ func (a *App) removeOfflineNodeHandler() http.Handler {
 // clusterLoginLock serialises indexer-site logins across nodes, so one
 // node logs in while the others wait and then reuse the shared session.
 func (a *App) clusterLoginLock(ctx context.Context, key string) (func(), error) {
-	unlock, err := store.SessionLock(ctx, a.db, "cardigann-login:"+key)
+	unlock, err := store.PersonSessionLock(ctx, a.db, "cardigann-login:"+key)
 	if err != nil {
 		return nil, err
 	}

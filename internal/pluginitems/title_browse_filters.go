@@ -52,7 +52,7 @@ func pluginTitleRequestPredicate(d store.Dialect, q BrowseQuery, decl plugins.Me
 			names = []string{f.Studio}
 		}
 		match, bind := store.FoldInSQL(d, "st.value", foldProjectionValues(names))
-		studios := projectedTextValues(d, []string{"studio", "studios", "channel", "publisher", "author"})
+		studios := projectedTextValues(d, core.StudioFieldKeys)
 		add("EXISTS (SELECT 1 FROM ("+studios+") st WHERE "+match+")", bind...)
 	}
 	if len(f.Tags) > 0 {
@@ -80,7 +80,7 @@ func pluginTitleRequestPredicate(d store.Dialect, q BrowseQuery, decl plugins.Me
 		add(year+" IN ("+store.Placeholders(len(bind))+")", bind...)
 	}
 	if len(f.ContentRatings) > 0 {
-		match, bind := pluginRatingMatches(d, f.ContentRatings)
+		match, bind := sharefilter.RatingsInSQL(projectedRating(d), "i.rating_level", f.ContentRatings)
 		add(match, bind...)
 	}
 	if f.MinRating > 0 {

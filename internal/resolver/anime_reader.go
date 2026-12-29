@@ -6,11 +6,10 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 var (
-	animeWidth      = strings.NewReplacer("０", "0", "１", "1", "２", "2", "３", "3", "４", "4", "５", "5", "６", "6", "７", "7", "８", "8", "９", "9", "　", " ", "–", "-", "—", "-", "−", "-")
-	animeMarker     = regexp.MustCompile(`(?i)(?: +(?:- *|(?:episode|ep)\.? *-? *|\[)|[ ._]s[0-9]{1,3}e[0-9]|[ ._](?:NCOP|NCED|OP|ED|OVA|OAD|SP|SPECIAL|EXTRA|PV|TRAILER|CREDIT(?:LESS)?)(?:[ ._\[-]|[0-9]|$))`)
 	animeSingle     = regexp.MustCompile(`(?i)^(?:(?:ep(?:isode)?)[ ._-]*)?([0-9]{1,4})(?:v[0-9]{1,2})?`)
 	animeStructured = regexp.MustCompile(`(?i)^s([0-9]{1,3})e([0-9]{1,4})(?:v[0-9]{1,2})?`)
 	animeRange      = regexp.MustCompile(`(?i)^ *[-~] *([0-9]{1,4})(?:v[0-9]{1,2})?`)
@@ -21,26 +20,16 @@ var (
 // Read only after a whole stem is recognized. An explicit separator and a
 // bounded number keep codec, resolution and date tokens out of the episode.
 func readAnimeEpisode(raw string, known func(string) bool) (core.ReleaseInfo, bool, bool) {
-	if len(raw) > 2048 {
-		return core.ReleaseInfo{}, false, false
-	}
-	raw = animeTitleStem(animeWidth.Replace(raw))
-	for _, ext := range []string{".mkv", ".mp4", ".avi", ".webm", ".m4v", ".nzb"} {
-		if strings.HasSuffix(strings.ToLower(raw), ext) {
-			raw = raw[:len(raw)-len(ext)]
-			break
-		}
-	}
-	markers := animeMarker.FindAllStringIndex(raw, -1)
+	raw, markers := releaseparse.AnimeMarks(raw)
 	// A title can contain a separator of its own. Prefer the longest
 	// recognized stem, including an explicit season or edition suffix.
 	for j := len(markers) - 1; j >= 0; j-- {
 		marker := markers[j]
-		title := strings.TrimRight(raw[:marker[0]], " ._-")
+		title := releaseparse.AnimeTitleBefore(raw, marker)
 		if !known(title) {
 			continue
 		}
-		tail := strings.TrimLeft(raw[marker[0]:], " ._-=[")
+		tail := strings.TrimLeft(raw[marker:], " ._-=[")
 		if animeExtra.MatchString(tail) {
 			return core.ReleaseInfo{}, false, true
 		}

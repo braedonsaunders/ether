@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"database/sql"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -73,6 +74,10 @@ func TestScheduledBackupYieldsToUpgradeSpaceReturn(t *testing.T) {
 		}
 	}
 	pass(0)
+	// So does the full check, which decides what becomes of the copy from before the upgrade.
+	if !a.databaseIntegrityDeferred(ctx) {
+		t.Fatal("the full check does not wait for the space return")
+	}
 	if _, err := a.requestMaintenance(ctx, "backup", true); err != nil {
 		t.Fatal(err)
 	}
@@ -80,6 +85,12 @@ func TestScheduledBackupYieldsToUpgradeSpaceReturn(t *testing.T) {
 	resetDue()
 	stale := now.Add(-24 * time.Hour)
 	if err := os.Chtimes(marker, stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	if a.databaseIntegrityDeferred(ctx) {
+		t.Fatal("the full check waits for the space return for more than a day")
+	}
+	if err := a.saveMaintenance(ctx, "database", now, now.Add(time.Hour), "", nil); err != nil {
 		t.Fatal(err)
 	}
 	pass(2)
@@ -137,5 +148,72 @@ func TestLegacyUpgradeLeavesSpaceReusableUntilConversion(t *testing.T) {
 	}
 	if strings.Contains(log.String(), "returned free space") {
 		t.Fatalf("legacy cleanup falsely reported freeing space: %s", log.String())
+	}
+}
+
+// Returning the space of an upgrade can take weeks on a busy server. "Check again" and "Run
+// now" were switched off for as long, with the word that the update had to finish.
+func TestOwnersCheckDoesNotWaitForTheSpaceOfAnUpgrade(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	path := filepath.Join(dir, "ether.db")
+	db, err := store.OpenPath(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	cfg, err := config.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cfg.Close()
+	a := &App{opts: Options{DataDir: dir}, db: db, cfg: cfg, log: quietLog(), cluster: cluster.NewSolo(cluster.Local{}, nil)}
+	defer a.background.Close()
+	a.maintenance.wake = make(chan struct{}, 1)
+	if err := os.WriteFile(path+upgradeSpaceSuffix, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.prepareUpgradeSpace(ctx, path)
+	if a.databaseStepsPending(ctx) || !a.databaseIntegrityDeferred(ctx) {
+		t.Fatal("fixture must have only space return pending")
+	}
+
+	if check := a.databaseHealth().Check; check != nil {
+		t.Errorf("the page says %+v", *check)
+	}
+	if _, err := a.checkDatabase(ctx); err != nil {
+		t.Fatal(err)
+	}
+	<-a.background.Idle()
+	first := a.integrity.Load()
+	if first == nil || !first.OK {
+		t.Fatalf("the owner's check says %+v", first)
+	}
+
+	if _, err := a.requestMaintenance(ctx, "database", true); err != nil {
+		t.Fatal(err)
+	}
+	quietest := 0
+	if err := a.maintenancePass(ctx, &quietest); err != nil {
+		t.Fatal(err)
+	}
+	var ran int64
+	if err := db.QueryRowContext(ctx, `SELECT last_run FROM maintenance_task WHERE id='database'`).Scan(&ran); err != nil || ran == 0 {
+		t.Fatalf("the optimising that the owner started did not run: %d, %v", ran, err)
+	}
+
+	// What begins by itself waits.
+	if err := a.maintainDatabase(ctx); !errors.Is(err, errIntegrityDeferred) {
+		t.Errorf("the nightly check does not wait for the space: %v", err)
+	}
+	// And the space waits for a check.
+	run := a.startCheckRun(ctx)
+	if run == nil || !a.databaseBeingChecked() {
+		t.Error("a check that runs does not hold the space back")
+	}
+	if run != nil {
+		run.end()
+	}
+	if a.databaseBeingChecked() {
+		t.Error("a check that has ended holds the space back")
 	}
 }

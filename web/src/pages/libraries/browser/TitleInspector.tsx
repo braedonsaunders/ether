@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { Artwork } from "../../../components/Artwork";
 import { Drawer } from "../../../components/Drawer";
+import { BetterCopy } from "../../../components/kept/BetterCopy";
 import { ErrorPanel } from "../../../components/feedback";
 import { getLocale, t, tn } from "../../../i18n";
 import { api, apiFetch, errorMessage } from "../../../lib/api";
@@ -799,6 +800,9 @@ function Overview({
       </div>
       <div className="catalog-detail-body">
         <LibraryStatusSection titleKey={title.key} status={library} onChanged={onLibraryReload} />
+        {title.type === "movie" || title.type === "episode" ? (
+          <BetterCopy titleKey={title.key} />
+        ) : null}
         <ArrTitleFacts arr={arr} />
         {isShow ? (
           <NextEpisodeCard

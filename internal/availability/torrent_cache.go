@@ -47,9 +47,7 @@ func recheckTorrentFileEvidence(d store.Dialect, where string) []string {
 	pending := pendingMoviesSQL(d, where)
 	const awaitingHome = `SELECT key FROM pending_movies WHERE checked=1`
 	return []string{
-		pending + `DELETE FROM availability_gate
- WHERE closed=0
- AND rating_key IN (` + awaitingHome + `)
+		pending + judgeAgainSQL + `rating_key IN (` + awaitingHome + `)
  AND EXISTS (SELECT 1 FROM availability_releases
   WHERE rating_key=availability_gate.rating_key AND source_id=availability_gate.source_id AND ` + legacyHit + `)
  AND NOT EXISTS (SELECT 1 FROM availability_releases
@@ -71,11 +69,14 @@ func (s *Service) checkTorrentCache(ctx context.Context, hashes []string) (map[s
 	return cached, nil, definitive
 }
 
-func cachedTorrentRejection(title core.Title, target *core.ReleaseTarget, lists [][]debrid.File, now time.Time) string {
+func cachedTorrentRejection(title core.Title, r core.Release, target *core.ReleaseTarget, lists [][]debrid.File, now time.Time) string {
 	if len(lists) == 0 {
-		// The cached files may be a cinema recording while the film is not
-		// out at home. An older film has nothing to wait for.
-		if policy := releasepolicy.MoviePublicationFor(&title, now); policy.AwaitingHomeDate || policy.HomeReleasePending {
+		// The cached files may be a cinema recording while the film is not out at
+		// home. A copy that names a home release has been judged by its name, and
+		// an older film has nothing to wait for.
+		policy := releasepolicy.MoviePublicationFor(&title, now)
+		if !policy.Start.IsZero() && !policy.OutAtHome && !policy.LateSettled && !policy.DoubtOver &&
+			title.TheatricalReleaseKnown && !releasepolicy.NamesHomeSource(r) {
 			return "Could not check which files are in this copy"
 		}
 		return ""

@@ -76,7 +76,7 @@ func (s *Server) handleStartDASH(w http.ResponseWriter, r *http.Request) {
 	s.logPlaybackStart(r, p)
 	if !s.startDecisionArmed(r, pr, p) {
 		// admitStart decided; a stop since then ended this delivery.
-		writePlaybackStatus(w, http.StatusBadRequest)
+		s.refuseLateStart(w, r, pr, &p, "decision_no_longer_armed")
 		return
 	}
 	unlockEncoder, lockErr := s.lockEncoder(ctx, p.sessionID)
@@ -99,7 +99,7 @@ func (s *Server) handleStartDASH(w http.ResponseWriter, r *http.Request) {
 	// A slow decision leaves acquisition running. Join that shared flight
 	// below; only a completed source failure should short-circuit start.
 	if err, failed := s.transcodes.takeFailure(p.sessionID, pr.User.ID, p.key, s.now()); failed && !errors.Is(err, frontend.ErrPrepareSlow) && !errors.Is(err, frontend.ErrPreparing) && !errors.Is(err, frontend.ErrJobsBusy) {
-		s.log.Info("start DASH playback failed", "key", p.key, "reason", playbackMessage(err), "err", err, "decision", "remembered")
+		s.log.Info("start DASH playback failed", "key", p.key, "reason", s.logReason(pr, err), "err", err, "decision", "remembered")
 		s.writeStartErr(w, r, pr, err)
 		return
 	}
@@ -127,7 +127,7 @@ func (s *Server) handleStartDASH(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
-			s.log.Info("start DASH playback failed", "key", p.key, "reason", playbackMessage(err), "err", err)
+			s.log.Info("start DASH playback failed", "key", p.key, "reason", s.logReason(pr, err), "err", err)
 			s.writeStartErr(w, r, pr, err)
 			return
 		}

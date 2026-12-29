@@ -176,8 +176,28 @@ func pluginPageError(ctx context.Context, err error, rows int) error {
 // homeRowLeftOut marks a screen that lacks a row. Nobody keeps it, or only the
 // server and for so long. A refresh behind a stored screen never takes its place.
 func homeRowLeftOut(ctx context.Context, keep time.Duration) {
-	frontend.ReportHomeWorkPending(ctx)
 	responseexpiry.From(ctx).MarkUnread()
+	homeLacksRow(ctx, keep, frontend.ReportHomeWorkPending)
+}
+
+// homeRowFailed is homeRowLeftOut for a row whose source has failed. Asking it again and
+// again would only keep the rows that are there from the person: the screen goes out
+// without it, and the next one asks once more.
+func homeRowFailed(ctx context.Context, keep time.Duration) {
+	homeLacksRow(ctx, keep, frontend.ReportHomeWorkLater)
+}
+
+// homeSourceFailed marks a screen that lacks the rows of a source for this error.
+func homeSourceFailed(ctx context.Context, err error) {
+	if frontend.SourceLate(err) {
+		homeRowLeftOut(ctx, homeFailedRowRetry)
+	} else {
+		homeRowFailed(ctx, homeFailedRowRetry)
+	}
+}
+
+func homeLacksRow(ctx context.Context, keep time.Duration, report func(context.Context)) {
+	report(ctx)
 	until := responseexpiry.Never
 	if keep > 0 && ctx.Value(homeRefreshKey{}) == nil {
 		until = time.Now().Add(keep)
@@ -198,12 +218,27 @@ const (
 // that are not done stay empty. above is how many rows were painted before these:
 // with one of them there is something to show, so all of these may be left out.
 func (s *Server) paintHomeRows(ctx context.Context, pr *Request, above int, pages []hubRender, groups [][]int, prepare func(context.Context, int) hubRender) []model.Hub {
+	rows := s.paintHomeRowsOnce(ctx, pr, above, pages, groups, prepare)
+	s.widenHomeRows(ctx, pr, rows, pages)
+	return rows
+}
+
+func (s *Server) paintHomeRowsOnce(ctx context.Context, pr *Request, above int, pages []hubRender, groups [][]int, prepare func(context.Context, int) hubRender) []model.Hub {
 	rows := make([]model.Hub, len(pages))
 	apart := homePaintsApart(ctx) // the first rows by themselves
+	front, shown := homeFrontOf(ctx)
 	for next := 0; next < len(groups); {
 		first := next
+		upTo := len(groups)
+		if shown > 0 {
+			// The page would leave the others out, but for as many as had nothing to show.
+			if upTo = max(shown, first+shown-paintedGroups(rows, groups[:first])); upTo <= first {
+				return rows
+			}
+		}
 		part, done := ctx, func() bool { return true }
-		if above > 0 || first >= homeRowsAlways {
+		something := front && paintedGroups(rows, groups[:first]) > 0
+		if above > 0 || first >= homeRowsAlways || something {
 			var ok bool
 			if part, done, ok = homePart(ctx); !ok {
 				return rows
@@ -217,7 +252,7 @@ func (s *Server) paintHomeRows(ctx context.Context, pr *Request, above int, page
 				groups = groups[:next]
 				break
 			}
-			if next-first >= homeRowsAlways && (homeIsSlow(ctx) || above+first == 0 && apart) {
+			if next-first >= homeRowsAlways && (homeIsSlow(ctx) || above+first == 0 && apart) || front && (!something && next > first || next-first >= homeFrontAtOnce) || next >= upTo {
 				break // paint what there is before the time is up
 			}
 			var row *homeLateRow
@@ -251,9 +286,182 @@ func (s *Server) paintHomeRows(ctx context.Context, pr *Request, above int, page
 		for n, row := range painted {
 			rows[at[n]], pages[at[n]] = row, chunk[n]
 		}
-		homeRowsPainted(ctx)
+		if !front || paintedGroups(rows, groups[:next]) > 0 {
+			homeRowsPainted(ctx)
+		}
 	}
 	return rows
+}
+
+// homeFrontAtOnce is how many rows of homeFront are made ready together once there is one,
+// which is Continue Watching if that has anything. That one is made ready alone and may take
+// as long as it needs. Of the others is lost what is not done when the time is up.
+const homeFrontAtOnce = 3
+
+// homeFrontOf reports whether this is a screen of homeFront, and how many rows the page
+// takes, 0 when that isn't known.
+func homeFrontOf(ctx context.Context) (front bool, shown int) {
+	if steps, _ := ctx.Value(homeStepsKey{}).(*homeSteps); steps != nil && steps.front.Load() {
+		return true, steps.shown
+	}
+	return false, 0
+}
+
+// homeFront decides whether a screen gets only the rows that the page will show, in their
+// order, and of each only the cards that are shown. That is so when somebody waits with
+// nothing to look at meanwhile and the disk is slow. The whole screen, which chooses among
+// all rows and up to fifty cards of each, is made behind it. specs are the rows of places.
+func (s *Server) homeFront(ctx context.Context, pr *Request, count int, places []homePagePlace, specs []frontend.Hub) ([]homePagePlace, bool) {
+	steps, _ := ctx.Value(homeStepsKey{}).(*homeSteps)
+	if steps == nil || !steps.work.first || steps.end.IsZero() {
+		return places, false
+	}
+	ordered, shown := s.homeFrontOrder(ctx, pr, count, places, specs)
+	if !homePaintsApart(ctx) && !s.homeReadsSlowly(ctx, count, ordered, specs) {
+		return places, false
+	}
+	steps.shown = shown
+	steps.front.Store(true)
+	return ordered, true
+}
+
+// homeFrontSpare is how many more cards of a row are asked whether they may be shown, for
+// those that may not. Each costs a viewer with limits several reads.
+const homeFrontSpare = 4
+
+// homeFrontHub is a row of homeFront with only its first n cards. Where it has more, the
+// app gets the whole row when it is opened.
+func homeFrontHub(h frontend.Hub, n int) frontend.Hub {
+	if h.Key == 0 && len(hubCandidates(h)) > n {
+		h.Items, h.PublishedItems, h.More = slices.Clip(hubCandidates(h)[:n]), nil, true
+	}
+	return h
+}
+
+// homeFrontPage makes a row of homeFront ready with its first n cards. If a viewer with
+// limits may see less than half of what is shown, the next ones are asked for (wider).
+func homeFrontPage(ctx context.Context, h frontend.Hub, count, n int, prepare func(ctx context.Context, h frontend.Hub, spare int) hubRender) hubRender {
+	page := prepare(ctx, homeFrontHub(h, n), n-count)
+	if h.Key == 0 && len(hubCandidates(h)) > n {
+		page.least = (count + 1) / 2
+		page.wider = func(ctx context.Context) hubRender {
+			return homeFrontPage(ctx, h, count, n+count+homeFrontSpare, prepare)
+		}
+	}
+	return page
+}
+
+// widenHomeRows fills the rows of homeFront that have few cards left, all at once, while
+// there is time. rows and pages belong together.
+func (s *Server) widenHomeRows(ctx context.Context, pr *Request, rows []model.Hub, pages []hubRender) {
+	for {
+		var at []int
+		for i, page := range pages {
+			if page.wider != nil && len(rows[i].Metadata) < page.least {
+				at = append(at, i)
+			}
+		}
+		if len(at) == 0 {
+			return
+		}
+		part, done, ok := homePart(ctx)
+		if !ok {
+			return
+		}
+		chunk := make([]hubRender, len(at))
+		for n, i := range at {
+			chunk[n] = pages[i].wider(part)
+		}
+		painted := s.paintHomePages(part, pr, chunk, nil)
+		if !done() {
+			return
+		}
+		for n, i := range at {
+			if pages[i].wider = chunk[n].wider; len(painted[n].Metadata) > len(rows[i].Metadata) {
+				rows[i], pages[i] = painted[n], chunk[n]
+			}
+		}
+	}
+}
+
+// homeFrontCandidates are the cards that homeFront needs of the rows the page will show.
+func homeFrontCandidates(ctx context.Context, count int, places []homePagePlace, specs []frontend.Hub) (candidates []frontend.Title) {
+	_, shown := homeFrontOf(ctx)
+	for i, place := range places {
+		if shown == 0 || place.rank < shown {
+			candidates = append(candidates, hubCandidates(homeFrontHub(specs[i], count+homeFrontSpare))...)
+		}
+	}
+	return candidates
+}
+
+// homeSlowRead is how long reading some of the cards of the first rows takes on a slow disk
+// at least. From memory it is a millisecond or two, and a quick disk needs some twenty.
+const homeSlowRead = 100 * time.Millisecond
+
+// homeReadsSlowly reads what is dearest of the cards of the first rows. How long the
+// candidates took says nothing of it: they can be in memory from a search just before.
+func (s *Server) homeReadsSlowly(ctx context.Context, count int, places []homePagePlace, specs []frontend.Hub) bool {
+	var keys []frontend.RatingKey
+	for i, place := range places {
+		if place.rank >= homeRowsAlways {
+			continue
+		}
+		for _, title := range specs[i].Items[:min(len(specs[i].Items), count)] {
+			keys = append(keys, title.Key)
+		}
+	}
+	source, begun := s.libraryGUIDs(), time.Now()
+	if source == nil {
+		return false
+	}
+	if guids := source.CachedMany(ctx, keys); s.plexMetaOn() {
+		s.libraryMetadata().CachedMany(ctx, provenKeys(keys, guids))
+	}
+	return time.Since(begun) > homeSlowRead
+}
+
+// homeFrontOrder ranks the rows as the page will show them, and those last that it leaves
+// out. Only the page knows, and it is asked with the candidates, before any card is
+// painted. shown is how many rows it takes, 0 when it can't tell.
+func (s *Server) homeFrontOrder(ctx context.Context, pr *Request, count int, places []homePagePlace, specs []frontend.Hub) (ordered []homePagePlace, shown int) {
+	source, ok := s.recommender().(frontend.NeutralHomeLayoutSource)
+	if !ok || !s.designerPageActive() {
+		return places, 0
+	}
+	hc := s.hubContext(pr, 0)
+	var rows []frontend.NeutralHomeRow
+	seen := map[string]bool{}
+	for i, place := range places {
+		if hub := specs[i]; place.rank >= 0 && place.id != "" && !seen[place.id] {
+			seen[place.id] = true
+			rows = append(rows, frontend.NeutralHomeRow{ID: place.id, Title: hub.Title, Type: hub.Type, Purpose: frontend.HomePurpose(hub),
+				Items: slices.Clone(hub.Items[:min(len(hub.Items), count)]), ItemCount: len(hub.Items), PreviewOnFocus: hub.PreviewOnFocus, RankedTop10: hub.RankedTop10})
+		}
+	}
+	arranged, err := source.FinalizeNeutralHome(ctx, pr.User, homeSituation(hc), "home", rows)
+	if err != nil {
+		return places, 0
+	}
+	rank := make(map[string]int, len(arranged))
+	for i, row := range arranged {
+		rank[row.ID] = i
+	}
+	taken := map[string]bool{}
+	ordered = slices.Clone(places)
+	for i, place := range ordered {
+		if place.rank >= 0 {
+			at, there := rank[place.id]
+			if !there {
+				at = len(arranged) + place.rank
+			}
+			ordered[i].rank = at
+		}
+		if ordered[i].rank < len(arranged) && (place.rank >= 0 || len(specs[i].Items) > 0) {
+			taken[place.row] = true
+		}
+	}
+	return ordered, len(taken)
 }
 
 // paintedGroups counts the rows that have something on them.
@@ -277,6 +485,30 @@ func (s *Server) liveHomePart(ctx context.Context, r *http.Request, count int) (
 		return nil, ctx.Err()
 	}
 	return rows, err
+}
+
+// liveHomeFirst reads the Live now rows before the titles are painted: a few short
+// reads, which a slow screen would otherwise come to when its time is up. They have a
+// quarter of the time. read is false when that was not enough, and liveHomePart tries
+// again behind the titles.
+func (s *Server) liveHomeFirst(ctx context.Context, r *http.Request, count int) (rows []model.Hub, read bool, err error) {
+	part, cancel, keep := ctx, context.CancelFunc(func() {}), func() {}
+	if steps, _ := ctx.Value(homeStepsKey{}).(*homeSteps); steps != nil && !steps.end.IsZero() {
+		all := steps.end.Sub(steps.started)
+		until := steps.end.Add(min(homeCutBefore, all/3) / 2) // as for the last part
+		if quarter := time.Now().Add(all / 4); quarter.Before(until) {
+			until = quarter
+		}
+		part, cancel = context.WithDeadline(ctx, until)
+		part, _, keep = responseexpiry.Fork(part)
+	}
+	defer cancel()
+	rows, err = s.liveHomeRows(r.WithContext(part), count)
+	if part.Err() != nil {
+		return nil, false, ctx.Err()
+	}
+	keep()
+	return rows, true, err
 }
 
 // playlistsHomePart is the same for the row of playlists.

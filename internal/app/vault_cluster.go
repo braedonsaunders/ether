@@ -57,6 +57,10 @@ func (a *App) clusterVault(ctx context.Context, local vault.Store, shared bool) 
 	return wrapped
 }
 
+// vaultPeerAnswer is how long another server has for the first word of its answer to a
+// question for a file: a Play waits for it.
+const vaultPeerAnswer = 2 * time.Second
+
 func (a *App) vaultExchange(ctx context.Context, id string, key vault.Key, frame []byte) ([]byte, error) {
 	guard := a.deployment.getGuard()
 	if guard == nil {
@@ -94,12 +98,23 @@ func (a *App) vaultExchange(ctx context.Context, id string, key vault.Key, frame
 		if frame != nil {
 			method = "PUT"
 		}
-		req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(endpoint, "/")+"/private/vault/"+url.PathEscape(string(key)), bytes.NewReader(frame))
+		asked, end := context.WithCancelCause(ctx)
+		defer end(nil)
+		req, err := http.NewRequestWithContext(asked, method, strings.TrimRight(endpoint, "/")+"/private/vault/"+url.PathEscape(string(key)), bytes.NewReader(frame))
 		if err != nil {
 			return nil, err
 		}
+		patience := time.AfterFunc(vaultPeerAnswer, func() {
+			if frame == nil { // a file that is handed over takes its time
+				end(vault.ErrPeerSilent)
+			}
+		})
 		res, err := tr.RoundTrip(req)
+		patience.Stop()
 		if err != nil {
+			if cause := context.Cause(asked); errors.Is(cause, vault.ErrPeerSilent) {
+				return nil, cause
+			}
 			return nil, err
 		}
 		defer res.Body.Close()

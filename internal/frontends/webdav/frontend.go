@@ -103,6 +103,9 @@ func (i *instance) authenticate(r *http.Request) (*frontend.Viewer, frontend.Dev
 		return nil, frontend.Device{}, "", errors.New("missing app password")
 	}
 	viewer, err := i.host.Identity.Resolve(r.Context(), token)
+	if errors.Is(err, frontend.ErrIdentityUnavailable) {
+		return nil, frontend.Device{}, "", err
+	}
 	if err != nil || viewer == nil || username != strconv.FormatInt(viewer.ID, 10) {
 		return nil, frontend.Device{}, "", errors.New("invalid app password")
 	}
@@ -113,6 +116,9 @@ func (i *instance) authenticate(r *http.Request) (*frontend.Viewer, frontend.Dev
 func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 	mediasafety.SetHeaders(w)
 	viewer, device, credential, err := i.authenticate(r)
+	if frontend.SignInUnanswered(w, err) {
+		return
+	}
 	if err != nil {
 		w.Header().Set("WWW-Authenticate", `Basic realm="Ether WebDAV", charset="UTF-8"`)
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)

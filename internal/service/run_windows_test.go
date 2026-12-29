@@ -46,7 +46,7 @@ func TestWindowsServiceReportsCheckpointsUntilRunExits(t *testing.T) {
 		select {
 		case status := <-changes:
 			return status
-		case <-time.After(5 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("timed out waiting for SCM status")
 			return svc.Status{}
 		}
@@ -64,7 +64,7 @@ func TestWindowsServiceReportsCheckpointsUntilRunExits(t *testing.T) {
 	}
 	select {
 	case <-stopping:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("shutdown was not requested")
 	}
 	next := status()

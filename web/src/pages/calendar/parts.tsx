@@ -1,12 +1,24 @@
 import { ConsoleImage } from "../../components/ConsoleImage";
 import { cn } from "@braedonsaunders/appkit-ui";
-import { Check, Clapperboard, Film, Sparkles, Tv } from "lucide-react";
+import {
+  Archive,
+  ArrowDownToLine,
+  Check,
+  CircleAlert,
+  Clapperboard,
+  Clock,
+  Film,
+  Sparkles,
+  Tv,
+  type LucideIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { Artwork } from "../../components/Artwork";
 import { initials } from "../../lib/format";
-import { t, tn } from "../../i18n";
+import { t, tc, tn } from "../../i18n";
 import {
   BADGE_LABEL,
+  KEPT_META,
   STATE_META,
   entrySubtitle,
   formatDay,
@@ -14,6 +26,7 @@ import {
   type CalendarEntry,
   type CalendarViewer,
   type EntryState,
+  type KeptState,
 } from "./model";
 
 /** Wide artwork for an entry: the episode still, else the backdrop. */
@@ -102,6 +115,46 @@ export function StateChip({ state, className }: { state: EntryState; className?:
       ) : (
         <StateDot state={state} className="size-1.5" />
       )}
+      {m.label}
+    </span>
+  );
+}
+
+// A sign each: the month has no room for the word.
+const KEPT_ICON: Record<KeptState, LucideIcon> = {
+  here: Archive,
+  coming: ArrowDownToLine,
+  missing: CircleAlert,
+  unreleased: Clock,
+};
+
+export function KeptIcon({
+  state,
+  size = 11,
+  className,
+}: {
+  state: KeptState;
+  size?: number;
+  className?: string;
+}) {
+  const Icon = KEPT_ICON[state];
+  return (
+    <Icon size={size} className={cn("shrink-0", KEPT_META[state].text, className)} aria-hidden />
+  );
+}
+
+/** How a kept title stands; nothing for one that is not kept. */
+export function KeptChip({ entry }: { entry: CalendarEntry }) {
+  if (!entry.kept) return null;
+  const m = KEPT_META[entry.kept];
+  return (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ring-inset",
+        m.chip,
+      )}
+    >
+      <KeptIcon state={entry.kept} />
       {m.label}
     </span>
   );
@@ -207,6 +260,7 @@ export function entryLabel(e: CalendarEntry, state: EntryState): string {
     entrySubtitle(e),
     formatDay.long(e.date),
     STATE_META[state].label,
+    e.kept ? `${tc("kept titles", "Kept")}: ${KEPT_META[e.kept].label}` : "",
     ...(e.badges ?? []).map((b) => BADGE_LABEL[b]),
   ];
   if (e.watched?.length)

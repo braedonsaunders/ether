@@ -259,7 +259,7 @@ func (m *Manager) externalProbeCache(title *core.Title, rel core.Release, expect
 		return nil
 	}
 	ext, ok := m.deps.ExternalMediaInfo(title, rel, "")
-	if !ok {
+	if !ok || ext.UnknownDolbyVision() {
 		return nil
 	}
 	if expectedSize > 0 && ext.Size <= 0 {

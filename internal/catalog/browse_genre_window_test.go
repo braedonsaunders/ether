@@ -40,13 +40,6 @@ func genreWindowCatalog(t *testing.T) *Catalog {
 	return c
 }
 
-func titleKeys(titles []core.Title) (keys []core.RatingKey) {
-	for _, title := range titles {
-		keys = append(keys, title.Key)
-	}
-	return keys
-}
-
 func TestGenreWindowIsTheFirstPageOfTheGenre(t *testing.T) {
 	c := genreWindowCatalog(t)
 	c.FreezeCacheMinute()

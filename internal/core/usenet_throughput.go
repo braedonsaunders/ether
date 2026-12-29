@@ -5,13 +5,13 @@ import (
 	"errors"
 )
 
-// UsenetThroughputRoute describes how a playback fetch may borrow capacity.
+// UsenetThroughputRoute describes how a playback fetch may borrow capacity. An account
+// that is paid by the gigabyte never lends any.
 // The provider router still chooses a pool and admits the request normally.
 type UsenetThroughputRoute struct {
 	PreferBackup  bool
 	Starting      bool // the router can start with the first available tier
 	AllowBackfill bool
-	AllowBlock    bool
 	UseBackup     func(primary, backup string, tier UsenetAssistTier) bool
 	// Consult on dispatch, including hedges started after the original route.
 	PrimaryOnly func() bool
@@ -22,7 +22,6 @@ type UsenetAssistTier uint8
 const (
 	UsenetAssistRegular UsenetAssistTier = iota
 	UsenetAssistBackfill
-	UsenetAssistMetered
 )
 
 type usenetThroughputRouteKey struct{}

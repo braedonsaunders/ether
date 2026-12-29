@@ -28,6 +28,16 @@ func (h Host) DetailBursts(fallback *DetailBurstTracker) DetailBurstRecorder {
 	return fallback
 }
 
+// OpenPage reports a title's own page to playback (PageOpener) when a frontend
+// answers it without asking the experience service.
+func (h Host) OpenPage(userID int64, clientID string, key RatingKey) {
+	if runtime, ok := h.Sessions.(SessionRuntime); ok {
+		if opener, ok := runtime.Playback().(PageOpener); ok {
+			opener.OpenPage(userID, clientID, key)
+		}
+	}
+}
+
 // RefillDetailSearch starts a released movie or episode's release search in
 // the background when its detail page opens, as the Plex and Jellyfin detail
 // pages do, so versions and Play find warm results. It never waits. A client

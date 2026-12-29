@@ -428,6 +428,27 @@ func (m *Manager) emitSourceFailover(s *session, from, to *generation, down bool
 	}, playbackCorrelation(s, nil))
 }
 
+// stallReport is what lay ready beyond pos and how fast the device took the original
+// file, the only delivery whose writes are measured.
+func (m *Manager) stallReport(s *session, snap *core.PlaySession, pos time.Duration) (r events.PlaybackStallReport) {
+	ready, at := *snap, pos.Milliseconds()
+	ready.ViewOffset = &at
+	measured := m.addBuffered(&ready)
+	if n := max(0, (ready.BufferedUntil - pos).Milliseconds()); n > 0 || measured {
+		r.ReadyMS = &n
+	}
+	s.speedMu.Lock()
+	r.SentKbps = int64(s.clientWrites.evidence(m.now(), 0).bps * 8 / 1000)
+	s.speedMu.Unlock()
+	if snap.Resolution != nil {
+		r.SourceProtocol = string(snap.Resolution.Release.Protocol)
+		if strings.HasPrefix(snap.Resolution.Release.ID, "local:") {
+			r.SourceProtocol = "local"
+		}
+	}
+	return r
+}
+
 func (m *Manager) emitStreamStalled(s *session, stalls int, pos time.Duration) {
 	if m == nil || m.deps.Events == nil || s == nil {
 		return
@@ -439,6 +460,7 @@ func (m *Manager) emitStreamStalled(s *session, stalls int, pos time.Duration) {
 	}
 	ctx := m.buildSessionContext(s, snap)
 	m.publishDomainEvent(events.EventPlaybackStreamStalled, events.PlaybackStreamStalledPayload{
+		Report:                 m.stallReport(s, snap, pos),
 		SessionID:              snap.ID,
 		PlayID:                 snap.ID,
 		StallCount:             stalls,

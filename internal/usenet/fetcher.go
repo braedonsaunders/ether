@@ -222,6 +222,9 @@ type Fetcher struct {
 	misses *missCache
 	// live tracks live BODY fetches for head-of-line hedging (hedge.go).
 	live *liveHedger
+	// copyWait replaces the wait of a copy check until it may doubt a "no".
+	// Only tests set it.
+	copyWait func(ctx context.Context, until time.Time) error
 }
 
 var _ core.ArticleFetcher = (*Fetcher)(nil)
@@ -259,7 +262,7 @@ func (f *Fetcher) Redial() {
 	f.dialGen++
 	cfgs := make([]config.UsenetProvider, len(f.pools))
 	for i, p := range f.pools {
-		cfgs[i] = p.cfg
+		cfgs[i] = p.saved
 	}
 	retired := f.replacePoolsLocked(cfgs)
 	f.mu.Unlock()
@@ -332,10 +335,18 @@ func (f *Fetcher) replacePoolsLocked(providers []config.UsenetProvider) []*pool 
 	old := f.pools
 	var next, created []*pool
 	reused := make(map[*pool]bool)
+	others := slices.ContainsFunc(providers, func(cfg config.UsenetProvider) bool {
+		return usable(cfg) && !cfg.Backfill && !cfg.Metered
+	})
 	for _, cfg := range providers {
 		if !usable(cfg) {
 			continue
 		}
+		saved := cfg
+		// One that is paid by the gigabyte is only for what the others lack.
+		// With no others it is an account like any other.
+		cfg.Metered = cfg.Metered && (others || cfg.Backfill)
+		cfg.Backfill = cfg.Backfill || cfg.Metered
 		var p *pool
 		for _, op := range old {
 			if sameIgnoringBackbone(op.cfg, cfg) && op.dialGen == f.dialGen && !reused[op] {
@@ -351,6 +362,8 @@ func (f *Fetcher) replacePoolsLocked(providers []config.UsenetProvider) []*pool 
 			p.dialGen = f.dialGen
 			p.setShare(shareFor(f.share, p.size))
 		}
+		p.saved = saved
+		p.byTheGigabyte.Store(saved.Metered)
 		reused[p] = true
 		next = append(next, p)
 	}
@@ -482,7 +495,24 @@ func (f *Fetcher) orderSnapshot() ([]*pool, bool) {
 		})
 		out = append(out, t...)
 	}
-	return out, balanced
+	return askSilentLast(out), balanced
+}
+
+// askSilentLast puts the providers whose last commands got no answer behind
+// the others.
+func askSilentLast(pools []*pool) []*pool {
+	if len(pools) < 2 {
+		return pools
+	}
+	var silent []*pool
+	rest := slices.DeleteFunc(pools, func(p *pool) bool {
+		last := p.brk.askedLast()
+		if last {
+			silent = append(silent, p)
+		}
+		return last
+	})
+	return append(rest, silent...)
 }
 
 // Body returns the decoded payload of one article.
@@ -620,7 +650,7 @@ func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, pri
 		return out
 	}
 	err := f.each(ctx, id, "fetch-body", req, func(ctx context.Context, p *pool) error {
-		if startup != nil && (p.cfg.Backfill || p.cfg.Metered) {
+		if startup != nil && p.paid() {
 			if err := startup.beforePaid(ctx); err != nil {
 				return err
 			}
@@ -1083,6 +1113,7 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 					ps.claimed = make(map[string]bool)
 				}
 				run := newStatRun(ps, pull, live, passStart)
+				run.ctx = ctx
 				runs = append(runs, run)
 				for i := range base + extra {
 					workers.Add(1)
@@ -1124,8 +1155,11 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 				for _, id := range w.ids {
 					r.copies[id]--
 				}
+				if w.cancel != nil {
+					w.cancel()
+				}
 				switch {
-				case errors.Is(rep.err, errStatNoSpare):
+				case errors.Is(rep.err, errStatNoSpare), w.givenBack && errors.Is(rep.err, context.Canceled) && ctx.Err() == nil:
 					// Not sent. A batch goes back to the front of the
 					// queue; a re-send is tried again shortly.
 					if w.hedge {
@@ -1158,7 +1192,7 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 					}
 				default:
 					r.senders[rep.worker] = true
-					r.last = time.Now()
+					r.last, r.one = time.Now(), false
 					r.lats = append(r.lats, rep.took)
 					if w.hedge {
 						passResent += len(w.ids)
@@ -1242,6 +1276,11 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 						at = t
 					}
 				}
+				for _, r := range runs {
+					if t := r.silentAt(time.Now()); !t.IsZero() && (at.IsZero() || t.Before(at)) {
+						at = t
+					}
+				}
 				if !at.IsZero() {
 					timer = time.NewTimer(max(time.Until(at), 0))
 					wake = timer.C
@@ -1266,6 +1305,7 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 					}
 				case <-wake:
 					for _, r := range runs {
+						r.giveBack(time.Now())
 						dispatch(r)
 					}
 				}
@@ -1565,7 +1605,7 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 			lastMissing = m.err
 			// A provider skipped for capacity or policy did not answer
 			// this race. Leave it eligible for the ordinary loop.
-			f.misses.add(id, q.key)
+			f.misses.add(id, q.key, true)
 			known = append(known, q.key)
 			if hint != nil {
 				hint.Miss(q.key)
@@ -1836,6 +1876,9 @@ providers:
 			hosts := evidencePoolHosts(pools)
 			evidence.NoteAbsent(id, hosts)
 			miss = core.WithConfirmedArticleAbsence(miss, hosts)
+		}
+		if directMisses == len(pools) || f.misses.answeredBy(id, pools) {
+			miss = core.WithEveryAccountDenied(miss)
 		}
 		return miss
 	case answered == 0:

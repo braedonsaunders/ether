@@ -9,7 +9,7 @@ import "fmt"
 // planVideo then retains the software-filter path (including subtitle burn-in).
 func gpuPipeline(s runSpec, accel string, w, h int, toneMap, tenBit, burn bool) (input, filters []string, ok bool) {
 	decodeOK := s.canGPUDecode()
-	if burn || (!decodeOK && !(accel == AccelQSV && toneMap)) || w <= 0 || h <= 0 {
+	if burn || (!decodeOK && !(accel == AccelQSV && toneMap)) || w <= 0 || h <= 0 || toneMap && s.Features.softwareToneMapOnly {
 		return nil, nil, false
 	}
 	format := "nv12"
@@ -69,9 +69,6 @@ func gpuPipeline(s runSpec, accel string, w, h int, toneMap, tenBit, burn bool) 
 			if v == nil || encodedRange(v) != rangeHDR10 || pictureOf(v).full || v.Interlaced {
 				return nil, nil, false
 			}
-			if d := s.vaapiToneDecision; d != nil && d.Route == "cpu" {
-				return nil, nil, false
-			}
 			hw := s.Accel
 			if encoder, hardware := s.videoEncoder(); hardware {
 				hw.Encoders = []string{encoder}
@@ -79,9 +76,6 @@ func gpuPipeline(s runSpec, accel string, w, h int, toneMap, tenBit, burn bool) 
 				hw.Encoders = []string{"h264_qsv"}
 			}
 			method := qsvToneMethodAt(s.Features, hw, s.waitDecode, max(v.Height, v.Width*9/16))
-			if d := s.vaapiToneDecision; d != nil && d.Route == "gpu" && qsvToneMapMethod(d.method) != method {
-				return nil, nil, false
-			}
 			if method != qsvToneMapOpenCLUpload {
 				verifiedD3D11 := method == qsvToneMapD3D11 && !s.SoftwareDecode && v.Codec == "hevc" && v.BitDepth == 10
 				if !decodeOK && !verifiedD3D11 {

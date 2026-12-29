@@ -48,7 +48,9 @@ func (s *Service) InspectWithLang(ctx context.Context, u *core.User, t *core.Tit
 type studioExplainKey struct{}
 
 func (s *Service) inspectWithAspect(ctx context.Context, u *core.User, t *core.Title, cfg Settings, lang string, landscape bool) Presentation {
-	cfg.landscapeTarget = landscape
+	if landscape {
+		cfg = cfg.forLandscape()
+	}
 	out := s.presentation(ctx, u, t, cfg, lang)
 	if cfg.hasCreditsLayer() {
 		out.Layers = append(out.Layers, creditsLayerReport(t, cfg, out.Elements.CreditsLabel, lang))
@@ -89,14 +91,20 @@ func (s *Service) logoLayerReport(ctx context.Context, u *core.User, t *core.Tit
 		l.Reason = "Clearlogo is not added to episode stills"
 		return l
 	}
-	if t.LogoPath == "" || ctx.Value(studioExplainKey{}) == true && len(s.loadClearlogo(ctx, t)) == 0 {
+	explains := ctx.Value(studioExplainKey{}) == true
+	noLogo := func() LayerReport {
 		l.State = "unavailable"
 		l.Reason = "No clearlogo available for this title"
 		return l
 	}
+	if !explains && t.LogoPath == "" {
+		return noLogo()
+	}
 	var isTextless bool
+	var offered []Variant
 	if landscape {
 		art := s.resolveArtwork(ctx, u, t, cfg, lang, true, artworkTargetLandscape)
+		offered = art.Logos
 		if art.Backdrop != "" {
 			isTextless = art.BackdropTextless
 		} else {
@@ -104,7 +112,10 @@ func (s *Service) logoLayerReport(ctx context.Context, u *core.User, t *core.Tit
 		}
 	} else if !s.usesExternalPosterOverride(ctx, t) {
 		art := s.resolveArtwork(ctx, u, t, cfg, lang, true, artworkTargetPoster)
-		isTextless = art.PosterTextless
+		isTextless, offered = art.PosterTextless, art.Logos
+	}
+	if explains && len(s.loadClearlogo(ctx, t, offered, lang, 500)) == 0 {
+		return noLogo()
 	}
 	if !isTextless {
 		l.State = "unavailable"
@@ -129,11 +140,25 @@ func (s *Service) ArtworkRowFacts(ctx context.Context) core.TitleFacts {
 		return 0
 	}
 	var facts core.TitleFacts
-	if cfg.showsPortraitGenre() || cfg.Details && cfg.Canvas != nil && cfg.Canvas.LandscapeLook != nil {
+	if cfg.showsPortraitGenre() || cfg.usesGenreTitleFont() || cfg.Canvas != nil && cfg.Canvas.LandscapeLook != nil && cfg.forLandscape().Details {
 		facts |= core.FactGenres
 	}
 	if cfg.showsCreditsLayer() {
 		facts |= core.FactKeywords
+	}
+	for _, list := range [][]string{cfg.badgeFacts(), cfg.forLandscape().badgeFacts()} {
+		for _, fact := range list {
+			switch fact {
+			case factCult, factTrueStory, factMiniSeries:
+				facts |= core.FactKeywords
+			case factStudio:
+				facts |= core.FactStudios
+			case factForeign, factAnimeForeign:
+				facts |= core.FactKeywords | core.FactGenres
+			case factCinema, factProduction, factRecentFilm:
+				facts |= core.FactHomeRelease
+			}
+		}
 	}
 	return facts
 }
@@ -142,6 +167,12 @@ func (cfg Settings) showsPortraitGenre() bool {
 	return cfg.RatingLayout != RatingLayoutOff && (cfg.Ratings || cfg.Details || cfg.RatingLayout == RatingLayoutInfoStrip && cfg.ShowAgeRating()) &&
 		cfg.Layers != nil && cfg.Layers.Info != nil && slices.Contains(cfg.Layers.Info.Fields, "genre") &&
 		(cfg.Canvas == nil || !cfg.Canvas.isHidden("ratings"))
+}
+
+func (cfg Settings) usesGenreTitleFont() bool {
+	return !cfg.landscapeTarget && cfg.ArtworkMode == ArtworkModeTextless && cfg.Layers != nil &&
+		cfg.Layers.TitleText != nil && cfg.Layers.TitleText.GenreFont &&
+		(cfg.Canvas == nil || !cfg.Canvas.isHidden("logo"))
 }
 
 func episodeBadgesOff(t *core.Title, cfg Settings) bool {
@@ -157,6 +188,8 @@ func (s *Service) presentation(ctx context.Context, u *core.User, t *core.Title,
 		evalCfg.Enabled = true
 	}
 	var f Facts
+	now := s.o.Now()
+	facts := evalCfg.badgeFacts()
 	wantQuality := evalCfg.Quality || (evalCfg.Status && evalCfg.RibbonTrigger == RibbonTriggerQuality)
 	if evalCfg.Enabled && (evalCfg.Status || wantQuality) {
 		if s.o.FactsFor != nil {
@@ -164,6 +197,13 @@ func (s *Service) presentation(ctx context.Context, u *core.User, t *core.Title,
 		} else if s.o.Facts != nil {
 			f = s.o.Facts(ctx, u, t)
 		}
+		f.Highlight = s.highlight(ctx, evalCfg, t)
+		ctx = s.withSashEvidence(ctx, []core.Title{*t}, needsSashEvidence(facts), now)
+		page, _ := ctx.Value(sashEvidenceKey{s}).(map[core.RatingKey]SashEvidence)
+		f.sash = page[t.Key]
+		ctx = s.withFrameEvidence(ctx, []core.Title{*t}, evalCfg.StatusFrame.active() || needsFilmReleaseEvidence(facts))
+		evidence, _ := ctx.Value(frameEvidenceKey{}).(map[core.RatingKey]frameEvidence)
+		f.release = evidence[t.Key]
 	}
 	sets := s.PluginBadgeSets(ctx)
 	var pluginLabels map[string][]string
@@ -184,7 +224,6 @@ func (s *Service) presentation(ctx context.Context, u *core.User, t *core.Title,
 		}
 		regions = contentrating.PreferredRegions(lang, serverRegion)
 	}
-	now := s.o.Now()
 	if evalCfg.showsCreditsLayer() {
 		page, _ := ctx.Value(creditsPageKey{}).(map[core.RatingKey]core.CreditsEvidence)
 		if evidence, ok := page[t.Key]; ok {
@@ -193,7 +232,7 @@ func (s *Service) presentation(ctx context.Context, u *core.User, t *core.Title,
 	}
 	result := posterPlan(t, evalCfg, now, f, scores, sets, pluginLabels, lang, regions...)
 	if evalCfg.Enabled && !result.EpisodeBadgesOff && evalCfg.StatusFrame.active() {
-		ctx = s.withFrameEvidence(ctx, []core.Title{*t})
+		ctx = s.withFrameEvidence(ctx, []core.Title{*t}, true)
 		evidence, _ := ctx.Value(frameEvidenceKey{}).(map[core.RatingKey]frameEvidence)
 		result.Elements.Frame = evalCfg.StatusFrame.mark(t, now, evidence[t.Key], lang)
 		if mark := result.Elements.Frame; mark != nil && !mark.releaseDate.IsZero() {
@@ -275,6 +314,34 @@ func posterAge(t *core.Title, cfg Settings, lang string, regions []string) (age,
 	return age, badge
 }
 
+// posterGenres ranks genre names by how much they say about a title, with the
+// short form a poster prints where the full name is a list. Row reads and full
+// hydration bring the same names in no fixed order, so the rank also keeps a
+// poster's genre and version the same on either path.
+var posterGenres = []struct{ name, short string }{
+	{"Horror", ""}, {"Thriller", ""}, {"Science Fiction", "Sci-Fi"}, {"Sci-Fi", ""}, {"Sci-Fi & Fantasy", "Sci-Fi"}, {"Fantasy", ""}, {"Mystery", ""},
+	{"Crime", ""}, {"Rom-Com", ""}, {"Comedy", ""}, {"Romance", ""}, {"Family", ""}, {"War", ""}, {"War & Politics", "War"}, {"Action", ""},
+	{"Action & Adventure", "Action"}, {"History", ""}, {"Music", ""}, {"Western", ""}, {"Documentary", ""}, {"Drama", ""}, {"Adventure", ""},
+	{"Animation", ""}, {"Reality", ""}, {"Kids", ""}, {"News", ""}, {"Soap", ""}, {"Talk", ""},
+}
+
+// posterGenre is the one genre a poster prints: the most telling of a title's.
+func posterGenre(genres []string) string {
+	if slices.Contains(genres, "Comedy") && slices.Contains(genres, "Romance") {
+		genres = append(slices.Clone(genres), "Rom-Com")
+	}
+	for _, g := range posterGenres {
+		if !slices.Contains(genres, g.name) {
+			continue
+		}
+		if g.short != "" {
+			return g.short
+		}
+		return g.name
+	}
+	return sanitizeLabel(slices.Min(genres))
+}
+
 func posterPlan(t *core.Title, cfg Settings, now time.Time, f Facts, scores []ratings.Badge, pluginSets []PluginBadgeSet, pluginLabels map[string][]string, lang string, regions ...string) Presentation {
 	out := Presentation{Labels: []string{}, Layers: []LayerReport{}, EpisodeBadgesOff: episodeBadgesOff(t, cfg)}
 	enabled := cfg.Enabled && !out.EpisodeBadgesOff
@@ -354,6 +421,7 @@ func posterPlan(t *core.Title, cfg Settings, now time.Time, f Facts, scores []ra
 
 	var status []string
 	var studioStatus []string
+	var statusFact string
 	if enabled && cfg.Status {
 		var newLabel, studioNewLabel, leavingLabel string
 		switch {
@@ -371,7 +439,7 @@ func posterPlan(t *core.Title, cfg Settings, now time.Time, f Facts, scores []ra
 				newLabel = "NEW EPISODE"
 			}
 			studioNewLabel = "New Episode"
-		case (t.Type == core.TypeMovie || t.Type == core.TypeShow) && !t.Released.IsZero() && !t.Released.After(now) && now.Sub(t.Released) < 30*24*time.Hour:
+		case newlyReleased(t, now):
 			if studio {
 				newLabel = "New Release"
 			} else {
@@ -385,13 +453,18 @@ func posterPlan(t *core.Title, cfg Settings, now time.Time, f Facts, scores []ra
 			leavingLabel = formatLeavingDate(f.LastChance, lang)
 		}
 
-		switch cfg.RibbonTrigger {
-		case RibbonTriggerStatus:
+		facts := cfg.badgeFacts()
+		if fact, label := highlight(facts, t, f, now, lang); label != "" {
+			statusFact, status, studioStatus = fact, []string{label}, []string{label}
+		}
+		switch trigger := cfg.RibbonTrigger; {
+		case len(facts) > 0:
+		case trigger == RibbonTriggerStatus:
 			if label, _ := showRibbonStatus(t, lang); label != "" {
 				status = []string{label}
 				studioStatus = status
 			}
-		case "", RibbonTriggerAutomatic:
+		case trigger == "" || trigger == RibbonTriggerAutomatic:
 			if newLabel != "" {
 				status = append(status, newLabel)
 				studioStatus = append(studioStatus, studioNewLabel)
@@ -400,27 +473,27 @@ func posterPlan(t *core.Title, cfg Settings, now time.Time, f Facts, scores []ra
 				status = append(status, leavingLabel)
 				studioStatus = append(studioStatus, leavingLabel)
 			}
-		case RibbonTriggerNew:
+		case trigger == RibbonTriggerNew:
 			if newLabel != "" {
 				status = []string{newLabel}
 				studioStatus = []string{studioNewLabel}
 			}
-		case RibbonTriggerLeaving:
+		case trigger == RibbonTriggerLeaving:
 			if leavingLabel != "" {
 				status = []string{leavingLabel}
 				studioStatus = []string{leavingLabel}
 			}
-		case RibbonTriggerTopRated:
+		case trigger == RibbonTriggerTopRated:
 			if scoreAvg >= 8.0 {
 				status = []string{"TOP RATED"}
 				studioStatus = []string{"TOP RATED"}
 			}
-		case RibbonTriggerQuality:
+		case trigger == RibbonTriggerQuality:
 			if ql := ribbonQualityLabel(observedQuality); ql != "" {
 				status = []string{ql}
 				studioStatus = []string{ql}
 			}
-		case RibbonTriggerCollection:
+		case trigger == RibbonTriggerCollection:
 			label := sanitizeLabel(t.CollectionName)
 			if label == "" {
 				label = firstEnabledPluginLabel(cfg, pluginSets, pluginLabels)
@@ -429,7 +502,7 @@ func posterPlan(t *core.Title, cfg Settings, now time.Time, f Facts, scores []ra
 				status = []string{label}
 				studioStatus = []string{label}
 			}
-		case RibbonTriggerCustom:
+		case trigger == RibbonTriggerCustom:
 			if label := sanitizeLabel(cfg.RibbonText); label != "" {
 				status = []string{label}
 				studioStatus = []string{label}
@@ -481,11 +554,19 @@ func posterPlan(t *core.Title, cfg Settings, now time.Time, f Facts, scores []ra
 	add("ratings", cfg.Ratings, ratingLabels, ratingsReason, "No rated votes yet; optional rating providers can add more sources")
 	var details []string
 	var detailBase []string
-	var genre string
-	if enabled && len(t.Genres) != 0 && (cfg.usesLandscapeLook() && cfg.Details || !cfg.landscapeTarget && cfg.showsPortraitGenre()) {
-		// Both row reads and full hydration aggregate genre facts without
-		// an order. Use the same displayed genre and version on either path.
-		genre = sanitizeLabel(slices.Min(t.Genres))
+	var genre, titleGenre string
+	if enabled && len(t.Genres) != 0 {
+		showGenre := cfg.usesLandscapeLook() && cfg.Details || !cfg.landscapeTarget && cfg.showsPortraitGenre()
+		useTitleGenre := cfg.usesGenreTitleFont()
+		if showGenre || useTitleGenre {
+			selected := posterGenre(t.Genres)
+			if showGenre {
+				genre = selected
+			}
+			if useTitleGenre {
+				titleGenre = selected
+			}
+		}
 	}
 	detailsReason := "Year, runtime and content rating from the catalogue"
 	if enabled && cfg.Details {
@@ -551,10 +632,12 @@ func posterPlan(t *core.Title, cfg Settings, now time.Time, f Facts, scores []ra
 	if enabled {
 		out.Elements = PosterElements{
 			StatusLabels:       studioStatus,
+			StatusFact:         statusFact,
 			QualityTokens:      qualityTokens,
 			RatingLabels:       studioRatings,
 			DetailParts:        detailBase,
 			Genre:              genre,
+			TitleGenre:         titleGenre,
 			PluginLabels:       allPluginLabels,
 			NumericScore:       numericScore,
 			ContentRating:      age,

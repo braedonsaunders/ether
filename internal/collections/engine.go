@@ -28,12 +28,20 @@ import (
 // maxMembers caps how many titles a collection keeps (before its limit).
 const maxMembers = 5000
 
+// keepMost is maxMembers for an evaluation, and pieceTitles how many titles it reads at a
+// time. Tests make them small.
+var (
+	keepMost    = maxMembers
+	pieceTitles = catalog.MirrorPiece
+)
+
 // buildResult is one evaluation of a spec.
 type buildResult struct {
 	keys       []core.RatingKey // sorted members, before the spec's limit
 	total      int              // matches (may exceed len(keys) when capped)
 	warnings   []string
 	incomplete bool
+	keepWhy    string // why an incomplete build does not replace a stored one
 	// A partial add-on list keeps the previous build on refresh.
 	partialList string
 	// A failed rule lookup leaves membership unknown, even on a first build.
@@ -48,6 +56,7 @@ type buildResult struct {
 	builtAt  time.Time
 	hash     string
 	resolved core.CollectionSpec // spec with labels resolved to ids
+	matched  int                 // see sourceResult.matched
 	// For a build deltas can keep (delta.go): the change journal position
 	// it read the catalogue at, and each member's sort key.
 	changeEpoch int64
@@ -63,6 +72,9 @@ func (b *buildResult) itemCount() int {
 	}
 	return n
 }
+
+// progress grows from one build to the next while a list is still being matched.
+func (b *buildResult) progress() int { return b.matched + len(b.keys) }
 
 type evalOptions struct {
 	seed string // stable id for random sort
@@ -165,6 +177,8 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 	}
 	for i, r := range results {
 		res.incomplete = res.incomplete || r.incomplete || r.err != nil
+		res.keepWhy = firstNonEmpty(res.keepWhy, r.keepWhy)
+		res.matched += r.matched
 		if res.partialList == "" {
 			res.partialList = r.partialList
 		}
@@ -238,6 +252,32 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 		}
 	}
 
+	// With match "any", per-user rules are alternatives to the shared ones:
+	// a title failing every shared rule may still match for some viewer, so
+	// the build keeps it and serving decides.
+	anyPersonal := sp.Match == MatchAny && len(res.personal) > 0
+	var sections map[int]core.MediaType
+	if s.librarySections != nil {
+		sections = s.librarySections(ctx)
+	}
+	removed := excludedKeySet(sp.ExcludeKeys)
+	// Release dates are mandatory for movies and shows, including explicit upcoming sources.
+	// Plugin items (books, albums, photos) may carry no release date outside upcoming-only specs.
+	nowUnix, lastUnix := ec.now.Unix(), ec.now.AddDate(0, 0, sp.LookaheadDays).Unix()
+	fits := func(e *entry) bool {
+		if !entryMatchesSpecType(sp, e, sections) || removed[e.key] {
+			return false
+		}
+		if e.released == 0 {
+			return (sp.WatchOrder || e.key.IsPluginKey()) && sp.ReleaseMode != "upcoming"
+		}
+		if e.released > nowUnix {
+			return (sp.ReleaseMode == "upcoming" || sp.ReleaseMode == "mixed") && e.released <= lastUnix
+		}
+		return sp.ReleaseMode != "upcoming"
+	}
+	scoped := sp.HasLibraryScope() || (sp.MediaType == MediaMixed && specHasNonCatalogScopes(sp) && !slices.Contains(sp.ContentScope, "all"))
+
 	// Join external and plugin titles to the snapshot (and TMDB titles to the browsable catalogue).
 	var external []core.Title
 	for _, r := range results {
@@ -256,9 +296,8 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 			named = append(named, t.Key)
 		}
 		named = append(named, opt.prior...)
-		anyPersonal := sp.Match == MatchAny && len(res.personal) > 0
 		if opt.only != nil {
-			snap, err = s.onlySnapshot(ctx, opt.only, res.builtAt)
+			snap, err = s.onlySnapshot(ctx, opt.only, factsOf(append(slices.Clone(rules), excludes...)).Credits, res.builtAt)
 		} else {
 			if opt.persist && hasCatalog && s.deltaCapable(ctx, sp) {
 				// Deltas keep this build from the catalogue's changes after
@@ -269,7 +308,8 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 					res.changeEpoch, res.changePos = 0, 0
 				}
 			}
-			snap, err = s.ruleSnapshot(ctx, sp, rules, excludes, ec, hasCatalog, anyPersonal, named, res.builtAt)
+			snap, err = s.ruleSnapshot(ctx, &catalogueSieve{sp: sp, rules: rules, excludes: excludes, ec: ec, now: res.builtAt,
+				anyPersonal: anyPersonal, fits: fits, scoped: scoped}, hasCatalog, named)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("collections: catalogue read: %w", err)
@@ -412,16 +452,18 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 			}
 		}
 	}
-	if sp.HasLibraryScope() || (sp.MediaType == MediaMixed && specHasNonCatalogScopes(sp) && !slices.Contains(sp.ContentScope, "all")) {
-		keys := make([]core.RatingKey, len(cands))
-		for i, c := range cands {
-			keys[i] = c.e.key
+	if scoped {
+		keys := make([]core.RatingKey, 0, len(cands))
+		for _, c := range cands {
+			if c.e.judged == unjudged {
+				keys = append(keys, c.e.key)
+			}
 		}
 		members, err := s.scopedMembers(ctx, sp, keys)
 		if err != nil {
 			return nil, err
 		}
-		cands = slices.DeleteFunc(cands, func(c *cand) bool { return !members[c.e.key] })
+		cands = slices.DeleteFunc(cands, func(c *cand) bool { return c.e.judged == unjudged && !members[c.e.key] })
 	}
 	for k, as := range assured {
 		if c := seen[k]; c != nil {
@@ -446,39 +488,26 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 		defer cancel()
 		airCtx = context.WithValue(ctx, requestAirBudgetKey{}, &requestAirBudget{ctx: fetchCtx, remaining: airFetchBudget})
 	}
-	if err := s.evalAirRules(airCtx, &sp, cands, externalKeys, rules, excludes, ec); err != nil {
-		return nil, fmt.Errorf("collections: air-date rules: %w", err)
-	}
-
-	// Release dates are mandatory for movies and shows, including explicit upcoming sources.
-	// Plugin items (books, albums, photos) may carry no release date outside upcoming-only specs.
-	nowUnix := ec.now.Unix()
-	// With match "any", per-user rules are alternatives to the shared ones:
-	// a title failing every shared rule may still match for some viewer, so
-	// the build keeps it and serving decides.
-	anyPersonal := sp.Match == MatchAny && len(res.personal) > 0
-
-	var sections map[int]core.MediaType
-	if s.librarySections != nil {
-		sections = s.librarySections(ctx)
+	if ec.airMatches == nil || len(externalKeys) > 0 {
+		if err := s.evalAirRules(airCtx, &sp, cands, externalKeys, rules, excludes, ec); err != nil {
+			return nil, fmt.Errorf("collections: air-date rules: %w", err)
+		}
 	}
 
 	// Filter.
-	want := func(e *entry) bool {
-		return entryMatchesSpecType(sp, e, sections)
-	}
-	removed := excludedKeySet(sp.ExcludeKeys)
 	var kept []*cand
 	for _, c := range cands {
-		if !want(c.e) || removed[c.e.key] {
+		if c.e.judged != unjudged {
+			kept = append(kept, c)
+			if c.e.judged == matchesNoShared {
+				if res.unshared == nil {
+					res.unshared = map[core.RatingKey]bool{}
+				}
+				res.unshared[c.e.key] = true
+			}
 			continue
 		}
-		if c.e.released == 0 {
-			if (!sp.WatchOrder && !c.e.key.IsPluginKey()) || sp.ReleaseMode == "upcoming" {
-				continue
-			}
-		} else if (sp.ReleaseMode == "upcoming" && c.e.released <= nowUnix) ||
-			(c.e.released > nowUnix && (sp.ReleaseMode != "upcoming" && sp.ReleaseMode != "mixed" || c.e.released > ec.now.AddDate(0, 0, sp.LookaheadDays).Unix())) {
+		if !fits(c.e) {
 			continue
 		}
 		shared := true
@@ -505,10 +534,29 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 		}
 	}
 
-	if sp.Sort == "latestEpisode" || sp.Sort == "latestSeasonPremiere" {
-		unknown, stale, err := s.hydrateAirDates(airCtx, kept, sp.Sort, ec.now, !sp.LocalOnly)
+	more := snap.passed.more
+	if airSort(sp) {
+		waiting := snap.passed.waiting
+		// TMDB is asked for a few dates at a time, for the most popular series first.
+		slices.SortFunc(waiting, func(a, b waitingShow) int { return cmp.Or(cmp.Compare(b.pop, a.pop), compareKeys(a.key, b.key)) })
+		shows := airShows(kept)
+		for i := range waiting {
+			shows = append(shows, airShow{waiting[i].key, &waiting[i].airDate})
+		}
+		unknown, stale, err := s.hydrateAirDates(airCtx, shows, sp.Sort, ec.now, !sp.LocalOnly)
 		if err != nil {
 			return nil, fmt.Errorf("collections: air dates: %w", err)
+		}
+		first, others := firstByAirDate(waiting, sp.SortDesc)
+		more += others
+		for _, c := range first {
+			kept = append(kept, c)
+			if c.e.judged == matchesNoShared {
+				if res.unshared == nil {
+					res.unshared = map[core.RatingKey]bool{}
+				}
+				res.unshared[c.e.key] = true
+			}
 		}
 		if stale > 0 {
 			warn("Air dates may be out of date for %d shows; they will refresh as the collection updates", stale)
@@ -517,9 +565,35 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 			warn("Air dates are still loading or unavailable for %d shows; shows without dates appear last", unknown)
 		}
 	}
-	sortCands(kept, sp.Sort, sp.SortDesc, randomSeed(opt.seed, sp, ec.now))
-	res.total = len(kept)
-	if res.changePos > 0 && len(kept) >= maxMembers {
+	res.total = len(kept) + more
+	if drawn := snap.passed.drawn; len(drawn) > 0 {
+		for _, c := range kept {
+			drawn = append(drawn, drawnTitle{c.e.key, res.unshared[c.e.key]})
+		}
+		kept, res.unshared = nil, nil
+		res.total = 0
+		for _, t := range drawn {
+			if !t.unshared {
+				res.total++
+			}
+		}
+		for _, t := range draw(drawn, randomSeed(opt.seed, sp, ec.now)) {
+			e := snap.entries[t.key]
+			if e == nil {
+				e = &entry{key: t.key}
+			}
+			kept = append(kept, &cand{e: e})
+			if t.unshared {
+				if res.unshared == nil {
+					res.unshared = map[core.RatingKey]bool{}
+				}
+				res.unshared[t.key] = true
+			}
+		}
+	} else {
+		sortCands(kept, sp.Sort, sp.SortDesc, randomSeed(opt.seed, sp, ec.now))
+	}
+	if res.changePos > 0 && res.total >= keepMost {
 		// A capped build leaves matches out, which a delta cannot see.
 		res.changeEpoch, res.changePos = 0, 0
 	}
@@ -534,14 +608,14 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 		// count and the cap belong to titles meeting a shared rule, which
 		// keep their places ahead of the candidates (each group in sort
 		// order) so a large catalogue cannot crowd real matches out.
-		res.total = len(kept) - len(res.unshared)
-		kept = sharedFirst(kept, res.unshared, maxMembers)
-	}
-	if len(kept) > maxMembers {
-		kept = kept[:maxMembers]
-		if sp.Limit == 0 && res.total > maxMembers {
-			warn("%d titles match; only the first %d are kept", res.total, maxMembers)
+		if len(snap.passed.drawn) == 0 {
+			res.total -= len(res.unshared)
 		}
+		kept = sharedFirst(kept, res.unshared, keepMost)
+	}
+	kept = kept[:min(len(kept), keepMost)]
+	if sp.Limit == 0 && res.total > keepMost {
+		warn("%d titles match; only the first %d are kept", res.total, keepMost)
 	}
 	res.keys = make([]core.RatingKey, len(kept))
 	for i, c := range kept {
@@ -549,9 +623,9 @@ func (s *Service) evaluate(ctx context.Context, spIn core.CollectionSpec, opt ev
 	}
 	res.snap = snap
 	if len(kept) == 0 && len(res.warnings) == 0 {
-		if len(cands) == 0 && IsPreview(ctx) {
+		if found := len(cands) > 0 || snap.passed.read; !found && IsPreview(ctx) {
 			warn("%s", extend.T("No titles are available from these sources yet.").Source)
-		} else if len(cands) > 0 && !IsPreview(ctx) {
+		} else if found && !IsPreview(ctx) {
 			warn("no titles match; loosen the rules or add a source")
 		}
 	}
@@ -676,14 +750,30 @@ func randomSeed(seed string, sp core.CollectionSpec, now time.Time) uint64 {
 	return h.Sum64()
 }
 
-func (s *Service) loadAirDates(ctx context.Context, cs []*cand, mode string, now time.Time) error {
+// airShow is a series whose date is looked up.
+type airShow struct {
+	key  core.RatingKey
+	date *int64
+}
+
+func airShows(cs []*cand) []airShow {
+	var out []airShow
+	for _, c := range cs {
+		if c.e.typ == core.TypeShow {
+			out = append(out, airShow{c.e.key, &c.airDate})
+		}
+	}
+	return out
+}
+
+func (s *Service) loadAirDates(ctx context.Context, shows []airShow, mode string, now time.Time) error {
 	dates, err := catalog.NewMirror(s.db, nil).AirDates(ctx, now, mode == "latestSeasonPremiere")
 	if err != nil {
 		return err
 	}
-	for _, c := range cs {
-		if !c.e.key.IsPluginKey() && c.e.typ == core.TypeShow {
-			c.airDate = dates[c.e.key]
+	for _, show := range shows {
+		if !show.key.IsPluginKey() {
+			*show.date = dates[show.key]
 		}
 	}
 	return nil
@@ -696,6 +786,14 @@ func sortCands(cs []*cand, mode string, desc bool, seed uint64) {
 		r.Shuffle(len(cs), func(i, j int) { cs[i], cs[j] = cs[j], cs[i] })
 		return
 	}
+	sort.SliceStable(cs, func(i, j int) bool { return candBefore(cs[i], cs[j], mode, desc) })
+}
+
+// candBefore reports whether a comes before b in any order but the random one.
+func candBefore(a, b *cand, mode string, desc bool) bool {
+	if mode == "latestEpisode" || mode == "latestSeasonPremiere" {
+		return airDateBefore(a.airDate, b.airDate, a.e.pop, b.e.pop, a.e.key, b.e.key, desc)
+	}
 	less := func(a, b *cand) (bool, bool) { // (less, equal)
 		switch mode {
 		case "rating":
@@ -703,8 +801,6 @@ func sortCands(cs []*cand, mode string, desc bool, seed uint64) {
 				return a.e.rating < b.e.rating, false
 			}
 			return a.e.votes < b.e.votes, a.e.votes == b.e.votes
-		case "latestEpisode", "latestSeasonPremiere":
-			return a.airDate < b.airDate, a.airDate == b.airDate
 		case "released":
 			return a.e.released < b.e.released, a.e.released == b.e.released
 		case "title":
@@ -725,25 +821,29 @@ func sortCands(cs []*cand, mode string, desc bool, seed uint64) {
 		// switch, so a spec may carry the default "descending" (#264).
 		desc = false
 	}
-	sort.SliceStable(cs, func(i, j int) bool {
-		if mode == "latestEpisode" || mode == "latestSeasonPremiere" {
-			if (cs[i].airDate == 0) != (cs[j].airDate == 0) {
-				return cs[i].airDate != 0
-			}
+	l, eq := less(a, b)
+	if eq {
+		// Ties: popularity, then key, for a stable result.
+		if a.e.pop != b.e.pop {
+			return a.e.pop > b.e.pop
 		}
-		l, eq := less(cs[i], cs[j])
-		if eq {
-			// Ties: popularity, then key, for a stable result.
-			if cs[i].e.pop != cs[j].e.pop {
-				return cs[i].e.pop > cs[j].e.pop
-			}
-			return cs[i].e.key < cs[j].e.key
-		}
-		if desc {
-			return !l
-		}
-		return l
-	})
+		return a.e.key < b.e.key
+	}
+	return l != desc
+}
+
+// airDateBefore is the order by an air date: those without one last, ties as in every
+// other order.
+func airDateBefore(a, b int64, aPop, bPop float64, aKey, bKey core.RatingKey, desc bool) bool {
+	switch {
+	case a != b && (a == 0 || b == 0):
+		return a != 0
+	case a != b:
+		return (a < b) != desc
+	case aPop != bPop:
+		return aPop > bPop
+	}
+	return aKey < bKey
 }
 
 func buildHash(sp core.CollectionSpec, keys []core.RatingKey, unshared map[core.RatingKey]bool) string {

@@ -156,7 +156,7 @@ func TestRepairReadaheadFinishesBeforeReaderReachesHole(t *testing.T) {
 	if _, err := src.ReadAt(make([]byte, 1024), 0); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for e.Stats().RepairSuccesses == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
@@ -184,7 +184,7 @@ func TestRepairForegroundKeepsUsefulBackgroundJob(t *testing.T) {
 	if _, err := src.ReadAt(make([]byte, 1024), 0); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for e.Stats().RepairAttempts == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
@@ -225,7 +225,7 @@ func TestRepairCloseCancelsWork(t *testing.T) {
 	e.Close()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("repair did not cancel")
 	}
 }

@@ -60,7 +60,7 @@ func TestOriginIgnoresUntrustedProxyHeaders(t *testing.T) {
 func TestOriginUsesNearestProxyAuthority(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/", nil)
 	req.RemoteAddr = "127.0.0.1:1234"
-	req.Header.Set("X-Forwarded-Proto", "http, https")
+	req.Header.Set("X-Forwarded-Proto", "https, http")
 	req.Header.Add("X-Forwarded-Host", "upstream.example")
 	req.Header.Add("X-Forwarded-Host", "media.example")
 	req.Header.Set("X-Forwarded-Prefix", "/upstream, /media")
@@ -71,6 +71,29 @@ func TestOriginUsesNearestProxyAuthority(t *testing.T) {
 	req.Header.Set("X-Forwarded-Host", "upstream.example, invalid host")
 	if origin, ok := Origin(req); ok {
 		t.Fatalf("invalid authority was accepted: %+v", origin)
+	}
+}
+
+func TestOriginSchemeOfProxiesInARow(t *testing.T) {
+	for _, tc := range []struct {
+		name, peer string
+		protos     []string
+		want       string
+	}{
+		{"list", "10.0.0.5:1", []string{"https, http"}, "https"},
+		{"two header lines", "10.0.0.5:1", []string{"https", "http"}, "https"},
+		{"one value", "10.0.0.5:1", []string{"https"}, "https"},
+		{"http outside", "10.0.0.5:1", []string{"http, https"}, "http"},
+		{"unreadable", "10.0.0.5:1", []string{"ftp, https"}, "http"},
+		{"untrusted peer", "192.168.1.9:1", []string{"https, http"}, "http"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "http://ether.lan/", nil)
+		req.RemoteAddr = tc.peer
+		req.Header["X-Forwarded-Proto"] = tc.protos
+		origin, ok := Origin(req, netip.MustParsePrefix("10.0.0.5/32"))
+		if !ok || origin.Scheme != tc.want {
+			t.Errorf("%s: %+v %v, want %s", tc.name, origin, ok, tc.want)
+		}
 	}
 }
 

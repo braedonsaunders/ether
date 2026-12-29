@@ -461,15 +461,14 @@ func TestHomeExcludeContinueKeepsDesignerSlots(t *testing.T) {
 		}
 	}
 
-	// Plex Web, Desktop, mobile and Apple TV still receive the moved shelf
-	// in Designer order through promoted Home.
+	// Plex Web, Desktop and mobile receive the moved shelf in Designer order through
+	// promoted Home.
 	const projection = "contentDirectoryID=1&excludeElements=Actor,Collection&excludeFields=file,tagline"
 	products := []string{
 		"Plex Web",
 		"Plex Desktop",
 		"Plex for iOS",
 		"Plex for Android (Mobile)",
-		"Plex for Apple TV",
 	}
 	for _, product := range products {
 		headers := []string{"Accept", "application/json", "X-Plex-Product", product}
@@ -526,6 +525,37 @@ func TestHomeExcludeContinueKeepsDesignerSlots(t *testing.T) {
 		before := decodeJSON(t, f.get(t, items, headers...))
 		if before["totalSize"] != float64(1) {
 			t.Errorf("%s item refresh has totalSize %v, want 1", product, before["totalSize"])
+		}
+	}
+
+	// Apple TV keeps it where it always was: the deck at the top of Home, and by itself the
+	// row that it draws with wide pictures.
+	apple := []string{"Accept", "application/json", "X-Plex-Product", "Plex for Apple TV", "X-Plex-Platform", "tvOS"}
+	appleHome := projection + "&pinnedContentDirectoryID=1,2&count=20&excludeContinueWatching=1"
+	row := func(path string) (is model.Hub) {
+		t.Helper()
+		var envelope struct{ MediaContainer model.MediaContainer }
+		if err := json.Unmarshal(f.get(t, path, apple...).Body.Bytes(), &envelope); err != nil {
+			t.Fatal(err)
+		}
+		for _, hub := range envelope.MediaContainer.Hub {
+			if hub.HubIdentifier == movedContinueHubID {
+				t.Errorf("%s has the moved shelf", path)
+			}
+			if hub.HubIdentifier == "home.continue" || hub.HubIdentifier == "continueWatching" {
+				is = hub
+			}
+		}
+		return is
+	}
+	for path, want := range map[string]model.Hub{
+		"/hubs/continueWatching?" + appleHome: {HubIdentifier: "continueWatching", Context: "hub.continueWatching", Style: "hero"},
+		"/hubs/promoted?" + appleHome:         {},
+		"/hubs/promoted":                      {HubIdentifier: "home.continue", Context: "hub.home.continue", Style: "hero"},
+	} {
+		got := row(path)
+		if got.HubIdentifier != want.HubIdentifier || got.Context != want.Context || got.Style != want.Style || want.Style != "" && len(got.Metadata) != 1 {
+			t.Errorf("%s: %q, %q, %q with %d titles", path, got.HubIdentifier, got.Context, got.Style, len(got.Metadata))
 		}
 	}
 

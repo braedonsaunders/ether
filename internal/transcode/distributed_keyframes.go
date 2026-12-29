@@ -24,6 +24,24 @@ func ValidateDistributedKeyframes(info core.MediaInfo) bool {
 	}
 	return true
 }
+
+// WithoutUnusedKeyframes returns req as another node needs it. Converted video
+// is cut by time and keyed by the encoder, so the source index is left out when
+// neither the decision nor any quality variant copies the video. The index is
+// removed whole, never shortened. req is a copy: the caller keeps its own index.
+func WithoutUnusedKeyframes(req core.HLSRequest) core.HLSRequest {
+	if !req.Decision.EncodesVideo(req.Info) {
+		return req
+	}
+	for _, variant := range req.QualityVariants {
+		if variant.Decision.VideoCopy {
+			return req
+		}
+	}
+	req.Info.Keyframes = nil
+	return req
+}
+
 func distributedRequestSize(req core.HLSRequest) bool {
 	// MediaInfo intentionally excludes indexes from ordinary JSON. Admission must
 	// count the same explicit complete index that the private protocol transports.

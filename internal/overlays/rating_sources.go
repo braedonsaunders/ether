@@ -34,6 +34,28 @@ func (s *Service) QueuePosterRating(title core.Title) bool {
 	return s.o.Ratings.QueueVisible(title)
 }
 
+func (s *Service) NeedsPosterAward(ctx context.Context, title *core.Title, wide bool) bool {
+	if s.o.Ratings == nil || title.Key == 0 || title.Adult ||
+		(title.Type != core.TypeMovie && title.Type != core.TypeShow) {
+		return false
+	}
+	cfg, err := s.resolvedSettings(ctx)
+	if err != nil || !cfg.Enabled {
+		return false
+	}
+	if wide {
+		if !cfg.hasWideCard(title) {
+			return false
+		}
+		cfg = cfg.forLandscape()
+	}
+	return cfg.wantsAwards() && s.o.Ratings.NeedsPosterAward(ctx, title)
+}
+
+func (s *Service) QueuePosterAward(title core.Title) bool {
+	return s.o.Ratings.QueueVisibleAward(title)
+}
+
 func (s *Service) ratingSources(ctx context.Context) (ratingSourceRegistry, error) {
 	var cfg ratings.Settings
 	if s.o.Ratings != nil {

@@ -382,8 +382,19 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			frontend.ServeCatalogueViewer(w, withAuthenticatedViewer(r, pr), u.ID, next)
 			return
 		}
+		if pr.policyUnanswered {
+			writePolicyUnanswered(w)
+			return
+		}
 		refusePlexSignIn(w, r)
 	})
+}
+
+// writePolicyUnanswered answers a request whose viewer or rules could not be
+// looked up. The app may ask again, unlike after a 401 or a 403.
+func writePolicyUnanswered(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "2")
+	writeHTTPError(w, http.StatusServiceUnavailable)
 }
 
 func (s *Server) noteAuthenticatedClient(r *http.Request, pr *Request) {
@@ -451,7 +462,7 @@ func (s *Server) authenticateLiveGrant(r *http.Request, pr *Request) bool {
 	if !ok {
 		return false
 	}
-	u = s.confirmMediaViewer(r.Context(), u, pr.Remote)
+	u = s.confirmMediaViewer(r.Context(), u, pr)
 	if u == nil {
 		return false
 	}

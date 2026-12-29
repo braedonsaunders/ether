@@ -478,12 +478,16 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 							pr.detailRefill = variants.RefillSearchCache(t)
 						}
 					}
-					// Title-page opens warm through their own lookup.
-					warmDetail = !pageHandled
+					// The title page's own lookup reads what is known. This
+					// prepares the file when nothing is.
+					warmDetail = true
 				}
 			}
 			// Live session intent (#32): a single-item detail open.
 			s.recordDetailIntent(ctx, pr, t)
+			if opener, ok := s.playback().(frontend.PageOpener); ok && pr.User != nil && (pageOpen || !pageHandled) {
+				opener.OpenPage(pr.User.ID, pr.ClientID, t.Key)
+			}
 			s.revealDetail(pr, t)
 			// renderTitles uses verified cached GUIDs and queues missing identities.
 			// Remote identity enrichment must not hold detail or Play requests.
@@ -2695,10 +2699,16 @@ func (s *Server) collectionSnapshotPage(ctx context.Context, pr *Request, c *fro
 	if !ok {
 		return nil, 0, "", frontend.ErrNotAvailable
 	}
-	address := shelfRevisionAddress(scope, h, hubCtx{}, revision, viewerRevision)
-	if g, total, ok := s.shelfPageSource(ctx, address); ok && g.scope == scope && g.expires >= s.now().Unix() {
-		if page, authorizedTotal, ok := s.collectionGenerationPage(ctx, pr, address, g, total, offset, size); ok {
-			return page, authorizedTotal, address, nil
+	identity, revision := shelfIdentity(scope, h, hubCtx{}), pinnedShelfRevision(revision, viewerRevision)
+	generation, ok := s.pinnedShelf(identity, revision)
+	if !ok {
+		generation, ok = s.storedCollectionShelf(ctx, scope, h.ID, identity, revision)
+	}
+	if ok {
+		if g, total, ok := s.shelfPageSource(ctx, generation); ok && g.scope == scope && g.expires >= s.now().Unix() {
+			if page, authorizedTotal, ok := s.collectionGenerationPage(ctx, pr, generation, g, total, offset, size); ok {
+				return page, authorizedTotal, generation, nil
+			}
 		}
 	}
 

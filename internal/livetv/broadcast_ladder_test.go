@@ -50,7 +50,7 @@ func TestSteadyLadderRungsThenBackup(t *testing.T) {
 		t.Fatalf("backup opened %s after the loss", at.Sub(t0))
 	}
 	l.delivered("backup")
-	if l.episode != (time.Time{}) || l.sources["backup"].fails != 0 {
+	if l.episode != (time.Time{}) {
 		t.Fatal("delivery did not end the episode")
 	}
 }
@@ -89,41 +89,23 @@ func TestSteadyLadderFailoverCodecChangeAndRounds(t *testing.T) {
 	}
 }
 
-// Provider safety: a source refusing every open is tried at most 28 times
-// without delivering, then rests for steadyParked, with one probe after.
-func TestSteadyLadderParksARefusingSource(t *testing.T) {
+// A source that refuses is never given up while somebody watches. How often its
+// provider hears of it is the opening door's business.
+func TestSteadyLadderNeverRestsForARefusal(t *testing.T) {
 	l := newSteadyLadder()
-	now := time.Unix(1000, 0)
+	start := time.Unix(1000, 0)
 	sources := []string{"only"}
-	opens := 0
-	start := now
-	for opens < 100 {
+	for now := start; now.Sub(start) < 5*time.Minute; {
 		id, _, ok, _ := l.choose(sources, now)
 		if !ok {
-			t.Fatal("source parked before its retry time")
+			t.Fatalf("the source rests after %s", now.Sub(start))
 		}
-		opens++
 		l.opened(id, now)
 		next := l.failed(id, errors.New("HTTP 509"), false, false, sources, now)
-		if next.Sub(now) >= time.Minute {
-			if _, _, ok, _ := l.choose(sources, now.Add(time.Second)); ok {
-				t.Fatal("parked source still chosen")
-			}
-			now = next
-			break
+		if next.Sub(now) > steadyRoundMax {
+			t.Fatalf("after %s the next try is %s away", now.Sub(start), next.Sub(now))
 		}
-		now = next
-	}
-	if opens != steadyRefusalCeiling || now.Sub(start) < 26*time.Second {
-		t.Fatalf("%d opens over %s before parking, want %d paced over >= 26 s", opens, now.Sub(start), steadyRefusalCeiling)
-	}
-	if _, _, ok, _ := l.choose(sources, now); !ok {
-		t.Fatal("source never unparked")
-	}
-	l.opened("only", now)
-	l.failed("only", errors.New("HTTP 509"), false, false, sources, now)
-	if _, _, ok, _ := l.choose(sources, now.Add(time.Second)); ok {
-		t.Fatal("a parked source got a second burst after its probe")
+		now = later(next, now.Add(time.Millisecond))
 	}
 }
 

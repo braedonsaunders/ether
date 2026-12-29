@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -42,8 +43,17 @@ type unverifiedPool struct {
 	unsafeLayout map[string]bool   // layout rejected or still unidentified
 	previous     map[string][]byte // prior capped passes, read-only
 	final        bool
-	warm         recentWarmPick // consumed by this Resolve only
-	playDeadline time.Time      // zero for speculative/background resolves
+	warm         recentWarmPick          // consumed by this Resolve only
+	playDeadline time.Time               // zero for speculative/background resolves
+	silent       map[string]bool         // their checks got no answer at all
+	waiting      map[string]checkAnswers // running checks
+	onQuiet      map[*func()]struct{}
+}
+
+// checkAnswers tells how a running check is answered.
+type checkAnswers struct {
+	last  *atomic.Int64 // when the latest answer came, or the check began
+	quiet bool          // that was longer ago than quietCheckTime
 }
 
 type autoPlayChecksKey struct{}
@@ -107,8 +117,18 @@ func (s *Service) deferFixedUsenetHealth(ctx context.Context, req core.ResolveRe
 func (s *Service) canStartUsenetBeforeFullHealth(ctx context.Context, rel core.Release) bool {
 	return !channelAvailabilityCheck(ctx) && playbackSearch(ctx) &&
 		core.PlaybackAudioSearch(ctx) == nil && protocolOf(rel) == core.ProtocolUsenet &&
-		vault.KeyOf(rel) == "" && !rel.OpensOnDemand() && !rel.GrantedLocalFile() &&
+		(vault.KeyOf(rel) == "" || s.savedUnjudged(ctx, rel)) && !rel.OpensOnDemand() && !rel.GrantedLocalFile() &&
 		!s.isBadRelease(rel) && !s.recentlyFailedRelease(rel) && !s.usenetVerdictRejected(rel, nil)
+}
+
+// savedUnjudged reports a saved copy that no check has judged yet, such as one that was
+// fetched beside another version a moment ago. That it is saved says nothing about it.
+func (s *Service) savedUnjudged(ctx context.Context, rel core.Release) bool {
+	if s.vault == nil {
+		return false
+	}
+	e, err := s.vault.Entry(ctx, vault.KeyOf(rel))
+	return err == nil && e.Kind == vault.KindUsenet && e.Health == vault.HealthUnknown
 }
 
 func (s *Service) usenetVerdictRejected(rel core.Release, payload []byte) bool {
@@ -247,6 +267,9 @@ func withHealthDeadline(ctx context.Context, minimum time.Duration, local bool) 
 	}
 	waited, _ := core.UsenetConnectWaitTime(ctx)
 	cutoff := p.playDeadline.Add(waited)
+	if ctx.Value(besideQuietKey{}) != nil && time.Now().Before(cutoff) {
+		minimum = 0
+	}
 	if floor := time.Now().Add(minimum); cutoff.Before(floor) {
 		cutoff = floor
 	}
@@ -304,16 +327,225 @@ func (p *unverifiedPool) identifying(id string) bool {
 	return p.obfuscated[id]
 }
 
+// silentCheckTime is how long a check in a Play may go without any answer. One that is
+// given up then is cancelled and does not count against the provider, as a timeout would.
+const silentCheckTime = 2 * time.Second
+
+// quietCheckTime is when the next copies are asked beside it: early enough for a good one to
+// answer before silentCheckTime, and not yet when a provider only takes long over every
+// question. Each copy asked costs an NZB.
+const quietCheckTime = 1200 * time.Millisecond
+
+// checksBesideQuiet is how many copies a Play checks at once while the best of them gets no
+// answer. That one takes nobody's place: the next ones are asked beside it.
+const checksBesideQuiet = 5
+
+// besideQuietKey marks a check that runs beside the one of a better copy. It ends with the
+// time a Play has for its checks: nobody waits longer because more copies were asked.
+type besideQuietKey struct{}
+
+// noteWaiting records whether the running check of release id gets answers. The first
+// quietCheckTime without one makes it quiet.
+func (p *unverifiedPool) noteWaiting(id string, last *atomic.Int64, quiet bool) {
+	p.mu.Lock()
+	if p.waiting == nil {
+		p.waiting = make(map[string]checkAnswers)
+	}
+	became := quiet && !p.waiting[id].quiet
+	p.waiting[id] = checkAnswers{last, quiet}
+	var tell []func()
+	if became {
+		for f := range p.onQuiet {
+			tell = append(tell, *f)
+		}
+	}
+	p.mu.Unlock()
+	for _, f := range tell {
+		f()
+	}
+}
+
+func (p *unverifiedPool) endWaiting(id string) {
+	p.mu.Lock()
+	delete(p.waiting, id)
+	p.mu.Unlock()
+}
+
+// whenQuiet calls f each time a running check gets no answer, until stop is called.
+func (p *unverifiedPool) whenQuiet(f func()) (stop func()) {
+	if p == nil {
+		return func() {}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.onQuiet == nil {
+		p.onQuiet = make(map[*func()]struct{})
+	}
+	p.onQuiet[&f] = struct{}{}
+	return func() {
+		p.mu.Lock()
+		delete(p.onQuiet, &f)
+		p.mu.Unlock()
+	}
+}
+
+// isQuiet reports a candidate whose running checks, its own and those of its reposts, all
+// get no answer.
+func (p *unverifiedPool) isQuiet(c candidate) bool {
+	_, quiet := p.answersOf(c)
+	return quiet
+}
+
+// answersOf returns when a candidate's running checks were answered last, zero when none
+// runs, and whether all of them are quiet.
+func (p *unverifiedPool) answersOf(c candidate) (last time.Time, quiet bool) {
+	if p == nil {
+		return time.Time{}, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	look := func(id string) {
+		a, runs := p.waiting[id]
+		if !runs {
+			return
+		}
+		quiet = a.quiet && (quiet || last.IsZero())
+		if at := time.Unix(0, a.last.Load()); at.After(last) {
+			last = at
+		}
+	}
+	look(c.rel.ID)
+	for _, fb := range c.fallbacks {
+		look(fb.rel.ID)
+	}
+	return last, quiet
+}
+
+// watchSilence ends the returned context once the check under it gets no answer, unless
+// another copy passed its check already: then that one waits for a better one as long as it
+// always does. given says whether it ended the check. What that receives is still reported
+// to who asked before. Before that, a check without an answer is noted as quiet, and
+// onQuiet is called.
+func watchSilence(ctx context.Context, id string, onQuiet func()) (watched context.Context, given func() bool, end func()) {
+	pool, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
+	watched, cancel := context.WithCancel(ctx)
+	before := core.SourceProgressFrom(ctx)
+	var last atomic.Int64
+	last.Store(time.Now().UnixNano())
+	progress := &core.SourceProgress{Answered: func() { last.Store(time.Now().UnixNano()) }}
+	// Only from here on it can be silent. Later connections are no answer.
+	var asked atomic.Bool
+	progress.Asked = func() {
+		if !asked.Swap(true) {
+			progress.Answered()
+		}
+	}
+	progress.Received = func(n int) {
+		progress.Answered()
+		if before != nil && before.Received != nil {
+			before.Received(n)
+		}
+	}
+	if before != nil {
+		progress.Read = before.Read
+	}
+	watched = core.WithSourceProgress(watched, progress)
+	var silent atomic.Bool
+	waitedBefore, _ := core.UsenetConnectWaitTime(ctx)
+	pool.noteWaiting(id, &last, false)
+	go func() {
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
+		defer pool.endWaiting(id)
+		quiet := false
+		for {
+			select {
+			case <-watched.Done():
+				return
+			case <-tick.C:
+			}
+			waited, dialing := core.UsenetConnectWaitTime(ctx)
+			if (waited != waitedBefore || dialing) && !asked.Load() {
+				waitedBefore = waited
+				progress.Answered() // it is still being connected to
+			}
+			idle := time.Since(time.Unix(0, last.Load()))
+			if now := idle >= quietCheckTime; now != quiet {
+				quiet = now
+				if quiet {
+					onQuiet()
+				}
+				pool.noteWaiting(id, &last, quiet)
+			}
+			if idle >= silentCheckTime && !pool.hasVerified() {
+				silent.Store(true)
+				cancel()
+				return
+			}
+		}
+	}()
+	return watched, silent.Load, cancel
+}
+
+// opensAnyway reports a check whose copy Play opens when the check has no result.
+func opensAnyway(ctx context.Context, rel core.Release) bool {
+	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
+	return p != nil && !p.playDeadline.IsZero() && core.ExplicitPlay(ctx) && playbackSearch(ctx) && !core.DiscNavigation(ctx) &&
+		protocolOf(rel) == core.ProtocolUsenet && !rel.GrantedLocalFile() && !rel.OpensOnDemand()
+}
+
+func noteSilentCheck(ctx context.Context, id string) {
+	p := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.silent == nil {
+		p.silent = make(map[string]bool)
+	}
+	p.silent[id] = true
+}
+
+func (p *unverifiedPool) hasVerified() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.verified) > 0
+}
+
+func (p *unverifiedPool) hasSilent() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.silent) > 0
+}
+
+// opensUnchecked reports a Play of a title one copy of which lately sent nothing. A check
+// of the next one can hang as long, and one that runs out of its time makes the provider
+// rest, for the good copies too. Opening them finds out sooner: Play goes on to the next
+// copy after a second, and what it opens is checked then.
+func opensUnchecked(ctx context.Context) bool {
+	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
+	_, auto := equivalentGraceFrom(ctx)
+	auto = auto || ctx.Value(autoPlayChecksKey{}) != nil // the checks that run beside the search
+	return p != nil && !p.playDeadline.IsZero() && (auto && core.HasSilentCopy(ctx) || p.hasSilent())
+}
+
 func pastPlayDeadline(ctx context.Context) bool {
 	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
 	if p == nil || p.playDeadline.IsZero() {
 		return false
+	}
+	if opensUnchecked(ctx) {
+		return true
 	}
 	waited, active := core.UsenetConnectWaitTime(ctx)
 	if active {
 		return false
 	}
 	return !time.Now().Before(p.playDeadline.Add(waited))
+}
+
+// outOfTime reports a check that had all the time of its Play and stays without a result.
+// A connection that is still being made at that moment gives the Play no more of it.
+func (p *unverifiedPool) outOfTime(ctx context.Context, v validation) bool {
+	return p != nil && !p.playDeadline.IsZero() && inconclusiveCheck(ctx, v) && !time.Now().Before(p.playDeadline)
 }
 
 func hasUnverified(ctx context.Context) bool {
@@ -518,7 +750,7 @@ func (s *Service) lastResort(ctx context.Context, p *unverifiedPool, key core.Ra
 				return p.previous[c.rel.ID]
 			}
 			if p.warm.matches(c.rel) && s.now().Before(p.warm.expires) &&
-				!s.recentlyFailedRelease(p.warm.release) && !s.isBadRelease(p.warm.release) {
+				!s.barred(ctx, p.warm.release, p.warm.nzb) {
 				return p.warm.nzb
 			}
 		}
@@ -544,10 +776,21 @@ func (s *Service) lastResort(ctx context.Context, p *unverifiedPool, key core.Ra
 			return res
 		}
 	}
-	for _, c := range expanded {
+	// A copy that answered goes before a better one that said nothing.
+	answered := slices.Clone(expanded)
+	slices.SortStableFunc(answered, func(a, b candidate) int {
+		switch silent := p.silent[a.rel.ID]; {
+		case silent == p.silent[b.rel.ID]:
+			return 0
+		case silent:
+			return 1
+		}
+		return -1
+	})
+	for _, c := range answered {
 		nzb := nzbFor(c)
 		// Another Resolve may have confirmed this release dead meanwhile.
-		if len(nzb) == 0 || s.recentlyFailedRelease(c.rel) || s.isBadRelease(c.rel) {
+		if len(nzb) == 0 || s.barred(ctx, c.rel, nzb) {
 			continue
 		}
 		if s.checkReleaseChoice(ctx, c.rel, nzb) != nil {
@@ -582,6 +825,9 @@ func (s *Service) lastResort(ctx context.Context, p *unverifiedPool, key core.Ra
 			!core.IsOwnerPinnedRelease(ctx, c.rel.ID) && protocolOf(c.rel) == core.ProtocolUsenet &&
 			!debrid.IsPayload(nzb) && !c.rel.GrantedLocalFile() && !c.rel.OpensOnDemand()
 		res.UnverifiedPlaybackFallback = res.DeferredPlaybackHealth
+		if res.DeferredPlaybackHealth && p.silent[c.rel.ID] {
+			res.SilentFor = silentCheckTime
+		}
 		if c.fallback || c.belowScore {
 			res.QualityFallback = qualityFallbackReason(c.rel, tr)
 			tr.Downgrade = res.QualityFallback

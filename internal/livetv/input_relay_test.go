@@ -195,7 +195,7 @@ func TestFFmpegArgvCarriesNoProviderURLOrHeaders(t *testing.T) {
 		}
 		hits.Add(1)
 		w.Header().Set("Content-Type", "video/mp2t")
-		io.WriteString(w, "TS-FIXTURE")
+		io.WriteString(w, "TS\x00FIXTURE")
 	}))
 	defer up.Close()
 	dir := t.TempDir()
@@ -213,6 +213,15 @@ func TestFFmpegArgvCarriesNoProviderURLOrHeaders(t *testing.T) {
 	}
 	defer tc.Close()
 	s := testService(t, Options{Transcoder: tc, HTTPClient: up.Client()})
+	// This provider ends every answer after a few bytes. How often such a one is
+	// asked is another test's business: here every tool gets its turn.
+	go func() {
+		for sleepCtx(t.Context(), 10*time.Millisecond) {
+			s.inputRelay.door.mu.Lock()
+			clear(s.inputRelay.door.inputs)
+			s.inputRelay.door.mu.Unlock()
+		}
+	}()
 	// A Direct relay whose stub encoder never publishes a segment ends its
 	// tune at the deadline; the argv it was started with is what this test
 	// inspects.
@@ -276,7 +285,7 @@ func TestFFmpegArgvCarriesNoProviderURLOrHeaders(t *testing.T) {
 	if !analysis || !packetProbe || !encoder || len(inputs) == 0 {
 		t.Fatalf("tool inputs = %q", inputs)
 	}
-	grantPattern := regexp.MustCompile(`^http://127\.0\.0\.1:\d+/livetv/input/[A-Za-z0-9_-]{43}/0/stream\.ts$`)
+	grantPattern := regexp.MustCompile(`^http://127\.0\.0\.1:\d+/livetv/input/[A-Za-z0-9_-]{43}/0/stream\.ts(\?pair=\d+)?$`)
 	// Steady probes through its own grant and decodes through another: every
 	// tool reads a loopback grant, never the provider URL.
 	for _, input := range inputs {
@@ -288,7 +297,7 @@ func TestFFmpegArgvCarriesNoProviderURLOrHeaders(t *testing.T) {
 		t.Fatalf("tools did not read the authenticated upstream: %q hits=%d", bodies, hits.Load())
 	}
 	for _, body := range bodies {
-		if body != "200 TS-FIXTURE" {
+		if body != "200 TS\x00FIXTURE" {
 			t.Fatalf("tool read unexpected relay content: %q", bodies)
 		}
 	}
@@ -301,7 +310,7 @@ func TestFFmpegArgvCarriesNoProviderURLOrHeaders(t *testing.T) {
 	}
 	// A continuous channel output keeps its input warm through the idle
 	// grace after its last viewer; ending the output must revoke the grant.
-	s.broadcasts.invalidate("", true)
+	s.broadcasts.invalidate("", "provider")
 	for _, input := range inputs {
 		if code, _, _ := relayGet(t, input, nil); code != http.StatusNotFound {
 			t.Fatalf("grant outlived its session: %d", code)
@@ -836,5 +845,72 @@ func TestRelayResourcesStayBounded(t *testing.T) {
 	}
 	if again := g.relayURL("relay", "https://origin.invalid/seg0.ts"); again == first {
 		t.Fatal("evicted resource kept its capability")
+	}
+}
+
+func TestInputRelayRestartsAfterPlacementReconcile(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp2t")
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer up.Close()
+
+	var allowed atomic.Bool
+	allowed.Store(true)
+	s := testService(t, Options{WorkAllowed: allowed.Load, HTTPClient: up.Client()})
+	if _, err := s.SaveChannel(context.Background(), Channel{ID: "ch1", Name: "News", Number: "1", Kind: "virtual", Enabled: true, OffAir: true}); err != nil {
+		t.Fatal(err)
+	}
+	s.ReconcileEnabled()
+
+	grantAndFetch := func(id string) (string, *http.Response, error) {
+		ss := &session{info: SessionInfo{ID: id, Channel: Channel{ID: "ch1", Name: "News"}}}
+		ss.ctx, ss.cancel = context.WithCancel(s.serviceContext())
+		t.Cleanup(ss.cancel)
+		if err := s.grantInput(ss, StreamSource{ID: "src", URL: up.URL + "/live/stream.ts", Enabled: true}, http.Header{}); err != nil {
+			return "", nil, err
+		}
+		t.Cleanup(func() { s.revokeInput(ss) })
+		relayURL, err := s.relayInput(ss)
+		if err != nil {
+			return "", nil, err
+		}
+		resp, err := (&http.Client{Timeout: time.Minute}).Get(relayURL)
+		return relayURL, resp, err
+	}
+
+	firstURL, resp, err := grantAndFetch("s1")
+	if err != nil {
+		t.Fatalf("initial relay GET failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("initial relay status = %d, want 200", resp.StatusCode)
+	}
+
+	// Hand Live TV placement away to another node.
+	allowed.Store(false)
+	s.ReconcileEnabled()
+	s.inputRelay.mu.Lock()
+	hostAfterStop := s.inputRelay.host
+	s.inputRelay.mu.Unlock()
+	if hostAfterStop != "" {
+		t.Fatalf("inputRelay.host = %q after handoff away, want empty", hostAfterStop)
+	}
+	if oldResp, err := (&http.Client{Timeout: time.Minute}).Get(firstURL); err == nil {
+		_ = oldResp.Body.Close()
+		t.Fatalf("stopped relay still accepted GET %s with status %d", firstURL, oldResp.StatusCode)
+	}
+
+	// Hand Live TV placement back to this node.
+	allowed.Store(true)
+	s.ReconcileEnabled()
+	_, resp, err = grantAndFetch("s2")
+	if err != nil {
+		t.Fatalf("restarted relay GET failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("restarted relay status = %d, want 200", resp.StatusCode)
 	}
 }

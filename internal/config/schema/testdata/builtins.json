@@ -1444,6 +1444,13 @@
           },
           "fields": [
             {
+              "key": "enabled",
+              "kind": "bool",
+              "label": {
+                "source": "Serve test files"
+              }
+            },
+            {
               "help": {
                 "source": "Add full paths to video files on this computer. Restart Ether after changing the list."
               },

@@ -68,7 +68,8 @@ func (s *Service) tuneSourceGOP(ss *session) time.Duration {
 	if tap.ts == nil {
 		return 0
 	}
-	return tap.ts.maxGap
+	// maxGap starts over with every report to the source's history.
+	return max(tap.ts.maxGap, tap.ts.cadence())
 }
 
 func sameTuneStreams(cached, fresh *core.MediaInfo) bool {

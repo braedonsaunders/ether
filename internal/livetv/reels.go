@@ -3,7 +3,6 @@ package livetv
 import (
 	"context"
 	"slices"
-	"sort"
 	"time"
 )
 
@@ -55,7 +54,7 @@ func (s *Service) ensureChannelReels(ctx context.Context, c Channel) {
 		}
 		id := look.ReelID
 		s.mu.Lock()
-		_, loaded := s.reelSnapshots[id]
+		loaded := s.reelSnapshots[id] != nil && !s.reelsStale[id]
 		s.mu.Unlock()
 		if loaded {
 			continue
@@ -69,10 +68,20 @@ func (s *Service) ensureChannelReels(ctx context.Context, c Channel) {
 		if s.reelSnapshots == nil {
 			s.reelSnapshots = map[string]*ReelSnapshot{}
 		}
-		if _, exists := s.reelSnapshots[id]; !exists {
-			s.reelSnapshots[id] = &snapshot
-		}
+		s.reelSnapshots[id] = &snapshot
+		delete(s.reelsStale, id)
 		s.mu.Unlock()
+	}
+}
+
+// staleReels has every reel read again before its next use. They stay until then: a
+// guide that was being made just then came out without its commercials.
+func (s *Service) staleReels() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reelsStale = make(map[string]bool, len(s.reelSnapshots))
+	for id := range s.reelSnapshots {
+		s.reelsStale[id] = true
 	}
 }
 
@@ -109,6 +118,7 @@ func (s *Service) refreshReels() {
 				s.reelSnapshots = map[string]*ReelSnapshot{}
 			}
 			s.reelSnapshots[id] = &snapshot
+			delete(s.reelsStale, id)
 			s.mu.Unlock()
 		}
 	}
@@ -121,10 +131,10 @@ func (c Channel) reelItems(at time.Time, budget time.Duration) []Item {
 	if target <= 0 {
 		target = 60 * time.Second
 	}
-	pool := append([]ReelClip(nil), c.reel.Clips...)
+	pool := c.reel.Clips
 	if c.reel.Order == "shuffle" {
-		sort.SliceStable(pool, func(i, j int) bool {
-			return stepHash(c.Seed, int64(len(pool)), at.UnixNano()+int64Hash(pool[i].ID)) < stepHash(c.Seed, int64(len(pool)), at.UnixNano()+int64Hash(pool[j].ID))
+		pool = orderBy(pool, func(clip ReelClip) uint64 {
+			return stepHash(c.Seed, int64(len(c.reel.Clips)), at.UnixNano()+int64Hash(clip.ID))
 		})
 	}
 	var out []Item

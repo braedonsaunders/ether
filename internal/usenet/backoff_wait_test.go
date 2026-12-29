@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -186,4 +187,28 @@ func TestWaitProviderBackoffWakesWhenIdleSocketReturns(t *testing.T) {
 	if err := p.brk.allow(); !errors.Is(err, ErrProviderBackoff) {
 		t.Fatalf("new dials after reusing the idle socket = %v, want ErrProviderBackoff", err)
 	}
+}
+
+// WaitRest ends when the first account is ready again. It does not wait when none rests
+// or when the rest would last beyond the time there is.
+func TestWaitRestWaitsForTheFirstAccount(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pools := []*pool{{brk: newBreaker(20*time.Second, time.Minute, 1, time.Now)}, {brk: newBreaker(5*time.Second, time.Minute, 1, time.Now)}}
+		f := &Fetcher{pools: pools}
+		if f.WaitRest(t.Context()) {
+			t.Fatal("waited although no account rests")
+		}
+		for _, p := range pools {
+			p.brk.connFailureProbe(0, errors.New("refused"))
+		}
+		began := time.Now()
+		soon, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if f.WaitRest(soon) || time.Since(began) != 0 {
+			t.Fatalf("waited %s for a rest that outlasts the time there is", time.Since(began))
+		}
+		if !f.WaitRest(t.Context()) || time.Since(began) != 5*time.Second {
+			t.Fatalf("the first account's rest took %s", time.Since(began))
+		}
+	})
 }

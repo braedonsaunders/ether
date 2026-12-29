@@ -340,28 +340,29 @@ func TestObscureAndLegacyReleaseParsing(t *testing.T) {
 	}
 }
 
+var equalTitles = [][2]string{
+	{"L.A. Confidential", "LA Confidential"},
+	{"M*A*S*H", "MASH"},
+	{"S.W.A.T.", "SWAT"},
+	{"A.I. Artificial Intelligence", "AI Artificial Intelligence"},
+	{"The Man from U.N.C.L.E.", "The Man from UNCLE"},
+	{"Le Samouraï AKA The Godson", "Le Samourai"},
+	{"Le Samouraï AKA The Godson", "The Godson"},
+	{"Sen to Chihiro no Kamikakushi A.K.A. Spirited Away", "Spirited Away"},
+	{"Dr. Strangelove or: How I Learned to Stop Worrying and Love the Bomb", "Dr Strangelove"},
+	{"Birdman or (The Unexpected Virtue of Ignorance)", "Birdman"},
+	{"The Godfather Part II", "The Godfather Part 2"},
+	{"Dune: Part Two", "Dune Part 2"},
+	{"Rocky IV", "Rocky 4"},
+	{"The Office (US)", "The Office US"},
+	{"The Office", "The Office US"},
+	{"Ghosts (UK)", "Ghosts"},
+	{"86", "Eighty-Six"},
+	{"Fate/Zero", "Fate Zero"},
+}
+
 func TestObscureTitleEquivalenceAndAliases(t *testing.T) {
-	pairs := [][2]string{
-		{"L.A. Confidential", "LA Confidential"},
-		{"M*A*S*H", "MASH"},
-		{"S.W.A.T.", "SWAT"},
-		{"A.I. Artificial Intelligence", "AI Artificial Intelligence"},
-		{"The Man from U.N.C.L.E.", "The Man from UNCLE"},
-		{"Le Samouraï AKA The Godson", "Le Samourai"},
-		{"Le Samouraï AKA The Godson", "The Godson"},
-		{"Sen to Chihiro no Kamikakushi A.K.A. Spirited Away", "Spirited Away"},
-		{"Dr. Strangelove or: How I Learned to Stop Worrying and Love the Bomb", "Dr Strangelove"},
-		{"Birdman or (The Unexpected Virtue of Ignorance)", "Birdman"},
-		{"The Godfather Part II", "The Godfather Part 2"},
-		{"Dune: Part Two", "Dune Part 2"},
-		{"Rocky IV", "Rocky 4"},
-		{"The Office (US)", "The Office US"},
-		{"The Office", "The Office US"},
-		{"Ghosts (UK)", "Ghosts"},
-		{"86", "Eighty-Six"},
-		{"Fate/Zero", "Fate Zero"},
-	}
-	for _, p := range pairs {
+	for _, p := range equalTitles {
 		if !TitlesMatch(p[0], p[1]) || !TitlesMatch(p[1], p[0]) {
 			t.Errorf("TitlesMatch(%q, %q) = false, want true", p[0], p[1])
 		}

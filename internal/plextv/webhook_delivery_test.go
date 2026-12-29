@@ -142,7 +142,7 @@ func TestPlaybackWebhookSubscriberBoundsQueue(t *testing.T) {
 	bus.Publish(event)
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("webhook subscriber did not receive playback event")
 	}
 	for range 65 {

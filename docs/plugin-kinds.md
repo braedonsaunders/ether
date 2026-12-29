@@ -212,7 +212,7 @@ art, including a landscape fallback when there is no poster.
     }
     ```
 - The owner console names facet filters and custom sorts using the corresponding `fields[].label`. Use literal text or a `$t:<key>` reference in the plugin’s strings. The console uses its selected language, falls back to the plugin’s English, and humanizes the field key when no label resolves.
-- `browse.sorts` and `browse.facets`: surfaced directly on `GET /vela/v0/libraries` under `browse.sorts` and `browse.filters.facets` (with `"lastViewed"` always available for recently watched ordering). Facet values are paged at `GET /vela/v0/libraries/{id}/facets/{field}` (`int`, `date`, and `duration` fields are served as discrete buckets — years for `date`, duration ranges for `duration`, and distinct integers up to 50 or ranges above 50) and filtered with repeatable `facet.<field>=<bucketId>` on `GET /vela/v0/libraries/{id}/items` alongside in-library `query=`.
+- `browse.sorts` and `browse.facets`: surfaced directly on `GET /vela/v0/libraries` under `browse.sorts` and `browse.filters.facets` (with `"lastViewed"` always available for recently watched ordering). Facet values are paged at `GET /vela/v0/libraries/{id}/facets/{field}` (`int`, `date`, and `duration` fields are served as discrete buckets — years for `date`, duration ranges for `duration`, and distinct integers up to 50 or ranges above 50) and filtered with repeatable `facet.<field>=<bucketId>` on `GET /vela/v0/libraries/{id}/items` alongside in-library `query=`. A viewer with rules or limits of their own gets only values of items they may see. In a library of more than 5,000 items at one level those come from a sample, so their counts are lower bounds, and a value of which very few items are left for that viewer can be missing.
 - Recommended rows (`GET /vela/v0/libraries/{id}/rows`):
   - Accepts optional `?tab=<tabKey>` to query a specific `"recommended"` tab's shelves. An unknown `tab` id answers `404` (`not_found`), and a tab whose `kind` is not `"recommended"` answers `400` (`unsupported_library_query`).
   - When `library.shelves` is omitted, Ether builds auto-generated shelves (up to 8 by default, 20 items each) from your stored items — Continue watching, Newest, Recently added, Top rated (when `rating` is a declared sort), and daily-rotating values from your declared facets.
@@ -1561,7 +1561,7 @@ unless the plugin explicitly declares a custom mapping.
   else is a manifest error). `homevideos` with a `Folder` level over a
   `Video` level is a plain folder library: its videos carry no series,
   season or episode number. This folder presentation may still change
-  until Ether 0.5.0 is stable. Any unmapped level is inferred from `media`,
+  until Ether 0.4.5 is stable. Any unmapped level is inferred from `media`,
   `levels[].role`, and hierarchy shape. The resolved type drives the item's `Type`, its
   `MediaType` (`Audio` for `Audio`/`AudioBook`, `Book` for `Book`,
   `Photo` for `Photo`, `Video` for `Movie`/`Episode`/`Video`), `IsFolder`
@@ -2354,6 +2354,11 @@ downloads. The owner
 sees requested versus granted values before install and in the drawer, and can
 raise or lower ceilings under Plugins → Settings or for one plugin. Saving
 stops affected jobs so the new ceilings apply immediately.
+
+A hosted plugin's variables belong to one instance. The next call can reach another
+one, and Ether closes or replaces instances at any time, for example after a timeout
+or to give memory back. Keep anything a later call needs, such as a sign-in token,
+in KV.
 
 Viewer search and playback calls derive their unit budget directly from each
 route's deadline (`10,000 units/s`): `/stream/*` and `/ether/open*` get 3 s

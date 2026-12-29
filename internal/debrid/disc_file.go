@@ -28,7 +28,7 @@ func CachedReleaseFile(rel core.Release) (File, bool) {
 		return File{}, false
 	}
 	if rel.Target != nil && rel.Target.Episode > 0 && (rel.Info.FullSeason || len(files) > 1) {
-		strict, err := chooseKeepReleaseFile(files, rel)
+		strict, err := chooseReleaseFileWith(files, rel, ChooseKeepFile)
 		if err != nil || strict.Path != chosen.Path || strict.Size != chosen.Size {
 			return File{}, false
 		}
@@ -39,14 +39,6 @@ func CachedReleaseFile(rel core.Release) (File, bool) {
 		}
 	}
 	return File{}, false
-}
-
-// chooseKeepReleaseFile is chooseReleaseFile for a Keep add: the same
-// rules, with Keep's file chooser, which never takes the unnumbered
-// single-video fallback for an episode (Keep's matching refuses that file
-// later, so adding and selecting it would be wasted).
-func chooseKeepReleaseFile(files []File, rel core.Release) (File, error) {
-	return chooseReleaseFileWith(files, rel, ChooseKeepFile)
 }
 
 func chooseReleaseFileWith(files []File, rel core.Release, choose func([]File, *core.ReleaseTarget) (File, error)) (File, error) {

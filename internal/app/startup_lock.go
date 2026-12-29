@@ -26,14 +26,14 @@ func (a *App) withStartupMigrationLock(ctx context.Context, fn func() error) err
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	conn, err := a.db.Conn(ctx)
+	conn, done, err := store.LockConn(ctx, a.db)
 	if err != nil {
 		return fmt.Errorf("startup migration lock: acquire connection: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(CAST(? AS BIGINT))`, startupMigrationLockKey); err != nil {
 		// A canceled acquire may have reached the server; discard the session.
 		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-		_ = conn.Close()
+		done()
 		return fmt.Errorf("startup migration lock: acquire: %w", err)
 	}
 	defer func() {
@@ -42,7 +42,7 @@ func (a *App) withStartupMigrationLock(ctx context.Context, fn func() error) err
 		if _, err := conn.ExecContext(uctx, `SELECT pg_advisory_unlock(CAST(? AS BIGINT))`, startupMigrationLockKey); err != nil {
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
-		_ = conn.Close()
+		done()
 	}()
 	return fn()
 }

@@ -60,10 +60,13 @@ const (
 	guideHorizonMargin     = time.Hour
 	refreshCheckInterval   = 5 * time.Minute
 	refreshTimeout         = 5 * time.Minute
-	// refreshBudget bounds one manual import or automatic refresh. A panel that composes a
-	// large guide can take many minutes; the per-document idle timeout ends a
-	// stalled fetch, so this only caps a source that keeps sending data.
-	refreshBudget  = 30 * time.Minute
+	// refreshBudget bounds what one manual import or automatic refresh reads. A panel
+	// that composes a large guide can take many minutes; the per-document idle timeout
+	// ends a stalled fetch, so this only caps a source that keeps sending data.
+	refreshBudget = 30 * time.Minute
+	// importStands ends an import that has nothing more stored for so long. A large
+	// guide on a slow disk takes longer than refreshBudget, and it may.
+	importStands   = 10 * time.Minute
 	coverageWindow = 24 * time.Hour
 )
 
@@ -259,10 +262,17 @@ func (s *Service) storedSourceByID(ctx context.Context, id string) (Source, erro
 		return src, core.ErrNotFound
 	}
 	if err == nil {
-		src, _, err = s.decodeSource(b)
+		if src, _, err = s.decodeSource(b); err != nil {
+			err = &sourceUnreadable{err}
+		}
 	}
 	return src, err
 }
+
+// sourceUnreadable is the error of a stored source that was read and can't be opened.
+type sourceUnreadable struct{ error }
+
+func (e *sourceUnreadable) Unwrap() error { return e.error }
 
 // keepStoredUploads lets an owner edit a source (for example its name or
 // refresh interval) without re-uploading inline files, which GET never returns.
@@ -297,8 +307,14 @@ func changedStreams(old map[string]Channel, cs []Channel) []string {
 	}
 	var out []string
 	for id, o := range old {
-		if n, ok := now[id]; !ok || n.StreamURL != o.StreamURL || n.Transcode != o.Transcode ||
-			(hasInputMergeRules(o) || hasInputMergeRules(n) || o.MergedInto != n.MergedInto) && mergePlaybackChanged(o, n) {
+		n, ok := now[id]
+		changed := !ok || n.Transcode != o.Transcode
+		if hasInputMergeRules(o) || hasInputMergeRules(n) || o.MergedInto != n.MergedInto {
+			changed = changed || mergePlaybackChanged(o, n)
+		} else {
+			changed = changed || n.StreamURL != o.StreamURL
+		}
+		if changed {
 			out = append(out, id)
 		}
 	}
@@ -1484,18 +1500,18 @@ func (s *Service) refreshSource(ctx context.Context, id, reason string) (Source,
 	if reason != "manual" && !s.Enabled() {
 		return Source{}, core.ErrNotAvailable
 	}
-	ctx, cancel := context.WithTimeout(ctx, refreshBudget)
-	defer cancel()
-	release, err := s.acquireRefresh(ctx, id)
+	lease, err := s.acquireRefresh(ctx, id)
 	if err != nil {
 		return Source{}, err
 	}
 	defer s.startGuideCleanup() // after the release: it needs the lease
-	defer release()
+	defer lease.release()
 	src, err := s.storedSourceByID(ctx, id)
 	if err != nil {
 		return src, err
 	}
+	read := src.settings()
+	src.read = &read
 	if src.Disabled {
 		return src, core.ErrNotAvailable
 	}
@@ -1516,7 +1532,7 @@ func (s *Service) refreshSource(ctx context.Context, id, reason string) (Source,
 		}
 	}
 	s.o.Logger.Debug("Live TV source refresh", "sourceId", id, "reason", reason)
-	v, err := s.importSourceLogged(ctx, src, reason == "scheduled")
+	v, err := s.importSourceLogged(ctx, src, reason == "scheduled", lease)
 	if err != nil {
 		at := s.o.Now().UTC().Format(time.RFC3339Nano)
 		msg := err.Error()
@@ -1612,13 +1628,11 @@ func (s *Service) refreshSources(ctx context.Context, activity bool) []string {
 		if ctx.Err() != nil {
 			break
 		}
-		rctx, cancel := context.WithTimeout(ctx, refreshBudget)
 		reason := "scheduled"
 		if activity {
 			reason = "activity"
 		}
-		s.refreshSource(rctx, id, reason)
-		cancel()
+		s.refreshSource(ctx, id, reason)
 	}
 	return due
 }

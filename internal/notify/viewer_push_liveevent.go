@@ -24,11 +24,10 @@ CREATE INDEX viewer_push_liveevent_claims_at ON viewer_push_liveevent_claims(cla
 // stale or pre-subscription alerts are skipped, and viewer status, opt-in, and
 // grant validity are rechecked immediately before delivery.
 func (p *ViewerPush) DeliverLiveEventAlert(ctx context.Context, viewerID int64, alert core.LiveEventAlert) error {
-	if !p.ready() || viewerID <= 0 || strings.TrimSpace(alert.ID) == "" {
+	if !p.ready() {
 		return nil
 	}
-	now := p.now()
-	alertAt := now
+	alertAt := p.now()
 	if raw := strings.TrimSpace(alert.At); raw != "" {
 		if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
 			alertAt = parsed
@@ -36,6 +35,21 @@ func (p *ViewerPush) DeliverLiveEventAlert(ctx context.Context, viewerID int64, 
 			alertAt = parsed
 		}
 	}
+	kind := "liveevent.alert"
+	if alert.Kind != "" {
+		kind = "liveevent." + alert.Kind
+	}
+	return p.Deliver(ctx, viewerID, alert.ID, Event{Title: alert.Title, Message: alert.Body, Kind: kind, At: alertAt})
+}
+
+// Deliver sends event, under an id of its own, to the browsers of a viewer who has alerts
+// switched on, at most once to each and by the rules of DeliverLiveEventAlert. For a viewer
+// without any it does nothing.
+func (p *ViewerPush) Deliver(ctx context.Context, viewerID int64, id string, event Event) error {
+	if !p.ready() || viewerID <= 0 || strings.TrimSpace(id) == "" {
+		return nil
+	}
+	now, alertAt := p.now(), event.At
 	// Never deliver stale alerts older than an hour.
 	if now.Sub(alertAt) > time.Hour {
 		return nil
@@ -60,7 +74,7 @@ func (p *ViewerPush) DeliverLiveEventAlert(ctx context.Context, viewerID int64, 
 		 JOIN identity_grants g ON g.hash=s.grant_hash AND g.viewer_id=s.viewer_id AND g.surface='viewer-portal' AND g.revoked=0 AND g.expires>?
 		 LEFT JOIN viewer_push_liveevent_claims c ON c.viewer_id=s.viewer_id AND c.alert_key=? AND c.endpoint_hash=s.endpoint_hash
 		 WHERE s.viewer_id=? AND c.viewer_id IS NULL AND pr.enabled=1 AND s.created_at<=?`,
-		now.UnixMilli(), alert.ID, viewerID, alertAt.Unix(),
+		now.UnixMilli(), id, viewerID, alertAt.Unix(),
 	)
 	if err != nil {
 		return err
@@ -90,7 +104,7 @@ func (p *ViewerPush) DeliverLiveEventAlert(ctx context.Context, viewerID int64, 
 		}
 		res, err := p.Preferences.DB.ExecContext(ctx,
 			`INSERT INTO viewer_push_liveevent_claims(viewer_id,alert_key,endpoint_hash,claimed_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`,
-			viewerID, alert.ID, d.hash, now.Unix(),
+			viewerID, id, d.hash, now.Unix(),
 		)
 		if err != nil {
 			return err
@@ -135,20 +149,10 @@ func (p *ViewerPush) DeliverLiveEventAlert(ctx context.Context, viewerID int64, 
 			continue
 		}
 
-		kind := "liveevent.alert"
-		if alert.Kind != "" {
-			kind = "liveevent." + alert.Kind
-		}
-		ev := Event{
-			Title:   alert.Title,
-			Message: alert.Body,
-			Kind:    kind,
-			At:      alertAt,
-		}
 		if p.Send != nil {
-			_ = p.Send(ctx, subscription, ev)
+			_ = p.Send(ctx, subscription, event)
 		} else {
-			_ = p.send(ctx, subscription, ev)
+			_ = p.send(ctx, subscription, event)
 		}
 	}
 

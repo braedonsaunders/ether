@@ -184,7 +184,7 @@ func TestPersonalChannelHasRealLengths(t *testing.T) {
 		t.Fatal(err)
 	}
 	alice := &core.User{ID: 1, Title: "Alice"}
-	if err := s.buildPersonal(t.Context(), c, alice); err != nil {
+	if err := s.buildPersonal(t.Context(), c, alice, func() {}); err != nil {
 		t.Fatal(err)
 	}
 	c = s.personalChannel(t.Context(), c, alice)
@@ -352,8 +352,9 @@ func TestCancelledRecordingStaysCancelledWhenThePlanMoves(t *testing.T) {
 		if _, err := s.setLengths(t.Context(), c.ID, first[1].Start, lengths); err != nil {
 			t.Fatal(err)
 		}
-		for range 2 {
-			after := jobs()
+		// The recorder plans by itself, too. What it read before the plan moved can be
+		// stored after ours, until it plans again.
+		wrong := func(after []dvr.Job) string {
 			cancelled := 0
 			for _, job := range after {
 				if job.Status == dvr.JobCancelled {
@@ -365,12 +366,22 @@ func TestCancelledRecordingStaysCancelledWhenThePlanMoves(t *testing.T) {
 				}
 				on := s.virtualProgrammes(c, job.Programme.Start, job.Programme.Start.Add(time.Second), "guide")
 				if len(on) != 1 || on[0].ID != job.Programme.ID || on[0].Item.Key != film.Key {
-					t.Fatalf("with films of %v a job is %s at %v, where %v", short, job.Status, job.Programme.Start, airingsOf(on))
+					return fmt.Sprintf("a job is %s at %v, where %v", job.Status, job.Programme.Start, airingsOf(on))
 				}
 			}
 			// Shorter films air more often, and an airing that is new is planned.
 			if cancelled != stay || after[0].Status != dvr.JobCancelled {
-				t.Fatalf("with films of %v %d of %d stayed cancelled", short, cancelled, stay)
+				return fmt.Sprintf("%d of %d stayed cancelled", cancelled, stay)
+			}
+			return ""
+		}
+		for range 2 {
+			said := wrong(jobs())
+			for hang := time.Now().Add(time.Minute); said != "" && time.Now().Before(hang); {
+				said = wrong(jobs())
+			}
+			if said != "" {
+				t.Fatalf("with films of %v %s", short, said)
 			}
 		}
 	}

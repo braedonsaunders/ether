@@ -165,6 +165,7 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 		body = bytes.Replace(body, []byte("#EXT-X-MEDIA-SEQUENCE:"), []byte("#EXT-X-ALLOW-CACHE:NO\n#EXT-X-MEDIA-SEQUENCE:"), 1)
 	}
 	if r.Method == http.MethodGet {
+		s.askedForMoreLocked()
 		s.noteAdvertisedSegmentsLocked(0, body)
 		s.noteStartupManifestLocked("hls", started, len(body))
 	}

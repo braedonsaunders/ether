@@ -495,14 +495,27 @@ func (l *linkFetcher) BodyPart(ctx context.Context, id string, groups []string, 
 	}
 	until := l.free
 	l.mu.Unlock()
-	select {
-	case <-time.After(time.Until(until)):
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		l.got[id] = true
-		return b, part, nil
-	case <-ctx.Done():
-		return nil, core.ArticlePart{}, ctx.Err()
+	// All requests under way share the link: each receives a little of its
+	// article all the time, and none does while the link hangs.
+	for progress, rest := core.SourceProgressFrom(ctx), len(b); ; {
+		left := time.Until(until)
+		if left <= 0 {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.got[id] = true
+			return b, part, nil
+		}
+		step := min(left, 100*time.Millisecond)
+		select {
+		case <-time.After(step):
+		case <-ctx.Done():
+			return nil, core.ArticlePart{}, ctx.Err()
+		}
+		if now := time.Now(); progress != nil && progress.Received != nil && (now.Before(l.hang) || now.After(l.back)) {
+			n := int(int64(rest) * int64(step) / int64(left))
+			rest -= n
+			progress.Received(n)
+		}
 	}
 }
 
@@ -725,6 +738,46 @@ func TestBothViewersOfOneFilmAreFilled(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// A line with little to spare fills the reserve, also after it hung. What the
+// reserve is receiving isn't ordered a second time when the player catches up.
+func TestAThinLineFillsTheReserve(t *testing.T) {
+	const often = 500 * time.Millisecond
+	one := []sharedViewer{{every: often}}
+	two := []sharedViewer{{every: often}, {at: sharedFilm / 2, every: often}}
+	for _, tc := range []struct {
+		name    string
+		viewers []sharedViewer
+		speed   float64
+		hang    bool
+	}{
+		{"one viewer", one, 1.7, false},
+		{"one viewer after the line hung", one, 1.7, true},
+		{"two viewers", two, 2.7, false},
+	} {
+		for mode, parallel := range map[string]int{"batch": defaultPrefetchParallel, "rolling": defaultPrefetchParallel + 1} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				p := sharedPlay{viewers: tc.viewers, speed: tc.speed, parallel: parallel, length: 260 * time.Second}
+				if tc.hang {
+					p.hang, p.back = 40*time.Second, 75*time.Second
+				}
+				r := p.play(t)
+				for i := range tc.viewers {
+					// A line that carries everything once has far more by then.
+					if got := r.ready(i, 250*time.Second); got < sharedDepth/2 {
+						t.Errorf("viewer %d has %v ready after 250 s", i, got)
+					}
+				}
+				if r.twice > r.total/10 {
+					t.Errorf("%d of %d requests were repeated", r.twice, r.total)
+				}
+				if t.Failed() {
+					t.Log(r)
+				}
+			})
 		}
 	}
 }

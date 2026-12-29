@@ -22,6 +22,7 @@ type missCache struct {
 type missEntry struct {
 	id        string
 	providers []string // pool keys that said 430
+	answered  []string // those asked themselves, not a sibling on their backbone
 	expires   time.Time
 }
 
@@ -52,8 +53,26 @@ func (m *missCache) get(id string) []string {
 	return slices.Clone(e.providers)
 }
 
-// add records that pool key has no article id.
-func (m *missCache) add(id, key string) {
+// answeredBy reports whether every pool answered 430 for id itself.
+func (m *missCache) answeredBy(id string, pools []*pool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	el, ok := m.items[id]
+	if !ok || m.now().After(el.Value.(*missEntry).expires) {
+		return false
+	}
+	return !slices.ContainsFunc(pools, func(p *pool) bool { return !slices.Contains(el.Value.(*missEntry).answered, p.key) })
+}
+
+func (m *missCache) clear() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clear(m.items)
+	m.order.Init()
+}
+
+// add records that pool key has no article id; answered says that it was asked.
+func (m *missCache) add(id, key string, answered bool) {
 	if m.ttl <= 0 {
 		return
 	}
@@ -63,16 +82,23 @@ func (m *missCache) add(id, key string) {
 	if el, ok := m.items[id]; ok {
 		e := el.Value.(*missEntry)
 		if now.After(e.expires) {
-			e.providers = e.providers[:0]
+			e.providers, e.answered = e.providers[:0], e.answered[:0]
 			e.expires = now.Add(m.ttl)
 			m.order.MoveToBack(el)
 		}
 		if !slices.Contains(e.providers, key) {
 			e.providers = append(e.providers, key)
 		}
+		if answered && !slices.Contains(e.answered, key) {
+			e.answered = append(e.answered, key)
+		}
 		return
 	}
-	m.items[id] = m.order.PushBack(&missEntry{id: id, providers: []string{key}, expires: now.Add(m.ttl)})
+	e := &missEntry{id: id, providers: []string{key}, expires: now.Add(m.ttl)}
+	if answered {
+		e.answered = []string{key}
+	}
+	m.items[id] = m.order.PushBack(e)
 	// Drop expired entries from the front, then enforce the size bound.
 	for m.order.Len() > 0 {
 		front := m.order.Front()

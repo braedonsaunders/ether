@@ -422,7 +422,7 @@ func (m *Manager) streamClient(ctx context.Context, w io.Writer, s *session, sta
 
 func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session, g *generation, start, length int64, freshCoordinates, capacityFailover bool, grant *provisionalGrant) error {
 	if ctx.Value(directReadBudgetKey{}) == nil {
-		ctx = context.WithValue(ctx, directReadBudgetKey{}, 25*time.Second)
+		ctx = context.WithValue(ctx, directReadBudgetKey{}, m.opts.DirectReadBudget)
 	}
 	if g == nil || s.current() != g {
 		return errEndResponse
@@ -498,6 +498,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 			s.mu.Unlock()
 			if !core.IsPlaybackProbe(ctx) {
 				m.activateDecisionSource(ctx, s)
+				m.noteFirstBytes(ctx, s)
 			}
 			m.recordDeliveredRelease(ctx, s, g)
 		}
@@ -533,6 +534,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 		}
 		srcpos += n
 		if n > 0 {
+			g.served(srcpos-n, srcpos, refusals.tries > 0)
 			refusals.progress()
 		}
 		if werr != nil {
@@ -580,7 +582,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 				// client may never repeat. This path does not return a
 				// retryable error, so arm the same bounded recovery the
 				// recoverable path uses: a client that stops requesting
-				// still ends or restarts within two windows (issue #169).
+				// still ends or restarts within four windows (issue #169).
 				m.limitDirectRetry(s, g, at)
 			}
 			if err != nil && !errors.Is(err, errRequireRemux) && ctx.Err() == nil {
@@ -607,9 +609,44 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 				m.emitSessionFailed(s, nil, "delivery", rerr)
 				return rerr
 			}
+			refused := errors.Is(rerr, debrid.ErrRateLimited) && !core.SourceRetryAt(rerr).IsZero()
+			if refused {
+				refusals.since = g.refused(srcpos, m.now(), false)
+			}
+			refusals.limit = maxRefusalWait
+			if s.mediaBytes.Load() == 0 {
+				// The player has no buffer yet, and somebody looks at a spinner.
+				refusals.limit = core.PlayerRefusalWait
+			}
+			again := func() (time.Duration, bool) { return refusals.allows(m.now(), rerr) }
+			wait, waits := again()
 			boundedDirect := false
 			if retry, ok := g.src.(core.DirectPlayRetrier); ok && errors.Is(rerr, core.ErrSourceUnavailable) && !permanentSourceFailure(rerr) {
-				if !errors.Is(rerr, debrid.ErrProviderMediaRefused) && retry.RetryDirectPlay() {
+				if retries := retry.RetryDirectPlay(); retries && waits && wait <= refusalRest && refusals.tries == 0 {
+					// The refusal is over by the time it is read here. One that comes
+					// again goes the way of the others, with the look for another copy.
+					if m.outlast(ctx, s, g, &refusals, wait) {
+						continue
+					}
+					return errEndResponse
+				} else if !errors.Is(rerr, debrid.ErrProviderMediaRefused) && !refused && retries && srcpos > start {
+					// A response that has begun waits, as for a refusal: many players don't
+					// ask again for the rest of one that ends early. A new one is answered
+					// with the error, so that the player isn't left without a word.
+					again = func() (time.Duration, bool) {
+						refusals.since = g.refused(srcpos, m.now(), false)
+						return refusals.rests(m.now())
+					}
+					// Another copy has its bytes at other places and makes the player begin
+					// anew. It is only looked for when the errors last.
+					if wait, waits = again(); waits && m.now().Sub(refusals.since) < core.PlayerRefusalWait {
+						m.log.InfoContext(ctx, "temporary direct-play read failure; reading again", "session", s.id, "release", g.releaseID(), "offset", srcpos, "wait_ms", wait.Milliseconds(), "err", rerr)
+						if m.outlast(ctx, s, g, &refusals, wait) {
+							continue
+						}
+						return errEndResponse
+					}
+				} else if !errors.Is(rerr, debrid.ErrProviderMediaRefused) && !refused && retries {
 					// Keep coordinates for a brief interruption, but arm the
 					// bounded recovery even if the client never retries.
 					m.log.WarnContext(ctx, "temporary direct-play read failure; retaining source for range retry", "session", s.id, "release", g.releaseID(), "offset", srcpos, "err", rerr)
@@ -622,6 +659,13 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 			if errors.Is(rerr, debrid.ErrProviderMediaRefused) {
 				boundedDirect = true
 			}
+			if waits && !g.looksForAnother(m.now()) {
+				m.noteRefusalWait(s, g, rerr, wait)
+				if m.outlast(ctx, s, g, &refusals, wait) {
+					continue
+				}
+				return errEndResponse
+			}
 			reason := "source read failed during direct play"
 			if usenetFull {
 				reason = OwnerError(rerr)
@@ -630,7 +674,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 			}
 			at = g.directFailureTime(srcpos)
 			ng, err := m.failoverWith(ctx, s, g, at, failoverOpts{
-				reason: reason, strictDirect: boundedDirect, quietFailure: usenetFull,
+				reason: reason, strictDirect: boundedDirect, quietFailure: usenetFull || waits,
 				missingArticle: errors.Is(rerr, core.ErrArticleMissing),
 			})
 			if errors.Is(err, errRequireRemux) {
@@ -641,11 +685,20 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 					m.emitSessionFailed(s, nil, "delivery", rerr)
 					return rerr
 				}
-				if wait, ok := refusals.allows(m.now(), rerr); ok && ctx.Err() == nil {
+				// The look for another copy took a part of the wait.
+				if wait, ok := again(); ok && ctx.Err() == nil {
 					m.noteRefusalWait(s, g, rerr, wait)
 					if m.outlast(ctx, s, g, &refusals, wait) {
 						continue
 					}
+					return errEndResponse
+				}
+				if waits && ctx.Err() == nil && !s.isClosed() {
+					// The look was quiet, but the film does end.
+					m.log.ErrorContext(ctx, "the source did not come back and there is no other copy", "session", s.id, "release", g.releaseID(), "waited_ms", m.now().Sub(refusals.since).Milliseconds(), "err", err)
+					m.recordTimelineContext(ctx, s, TimelineEvent{Kind: "failover", Level: "warn", Failing: true,
+						Message: "Playback recovery found no working alternate", Detail: reason})
+					m.emitEvent("error", s, err)
 				}
 				if boundedDirect && ctx.Err() == nil {
 					m.Stop(s.id)
@@ -693,6 +746,12 @@ func (m *Manager) limitDirectRetryAfter(s *session, g *generation, at, delay tim
 		return g.retryPending && g.retryEpoch == epoch && !g.retired
 	}
 	go func() {
+		// A film that has begun outlasts three of these windows, as it does a refusal:
+		// another copy is looked for in each, and without one the source may come back.
+		windows := 3
+		if s.mediaBytes.Load() == 0 {
+			windows = 1
+		}
 		// One spent stall grace re-waits in this goroutine rather than
 		// re-arming through limitDirectRetryAfter: capturing one epoch at
 		// arm time keeps the epoch guarantee, so a read that progresses
@@ -711,11 +770,16 @@ func (m *Manager) limitDirectRetryAfter(s *session, g *generation, at, delay tim
 			}
 			g.noteReadFailure(core.ErrSourceUnavailable)
 			ctx, cancel := context.WithTimeout(g.ctx, 25*time.Second)
-			res, err := m.failoverWith(ctx, s, g, at, failoverOpts{reason: "media source unavailable", stillNeeded: pending, strictDirect: true, stallRecovery: true})
+			res, err := m.failoverWith(ctx, s, g, at, failoverOpts{reason: "media source unavailable", stillNeeded: pending, strictDirect: true, stallRecovery: true, quietFailure: windows > 1})
 			continued := err == nil && res == g && pending()
 			if err != nil && !errors.Is(err, errRequireRemux) && pending() {
-				m.emitEvent("error", s, err)
-				m.Stop(s.id)
+				windows--
+				if continued = windows > 0 && !permanentSourceFailure(g.sourceFailure()); continued {
+					m.log.Info("no other copy; the source may come back", "session", s.id, "release", g.releaseID(), "err", err)
+				} else {
+					m.emitEvent("error", s, err)
+					m.Stop(s.id)
+				}
 			}
 			cancel()
 			if !continued {
@@ -1065,6 +1129,9 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			if n > 0 && meter && g.sess.current() == g {
 				m.noteStalledRangeRead(g, pos, int64(n))
 			}
+			if n == 0 && meter && ctx.Err() == nil && unanswered(err) {
+				m.noteUnansweredRead(g, &sourceRead{offset: pos, length: want})
+			}
 			if n > 0 && meter && g.sess.isRegistered() && g.sess.current() == g {
 				now := m.now()
 				// An encoder can open several overlapping HTTP ranges in
@@ -1119,6 +1186,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 	for {
 		var c chunk
 		var ok bool
+		asked := time.Now()
 		if trackInput {
 			select {
 			case c, ok = <-ch:
@@ -1159,6 +1227,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 				g.sess.speedMu.Lock()
 				g.sess.clientWrites.add(int64(k), elapsed, now)
 				g.sess.speedMu.Unlock()
+				m.noteDelivery(g, k, writeAt.Sub(asked), elapsed)
 			}
 			if trackInput {
 				if k > 0 {
@@ -1199,15 +1268,15 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			pool.Put(c.buf)
 		}
 		if c.err != nil {
-			if errors.Is(context.Cause(ctx), errStalledPlaybackRead) {
-				return written, errStalledPlaybackRead, nil
+			if cause := context.Cause(ctx); errors.Is(cause, errStalledPlaybackRead) || errors.Is(cause, errRetired) {
+				return written, cause, nil
 			}
 			return written, c.err, nil
 		}
 	}
 	if err := ctx.Err(); err != nil && written < length {
-		if errors.Is(context.Cause(ctx), errStalledPlaybackRead) {
-			return written, errStalledPlaybackRead, nil
+		if cause := context.Cause(ctx); errors.Is(cause, errStalledPlaybackRead) || errors.Is(cause, errRetired) {
+			return written, cause, nil
 		}
 		return written, err, nil
 	}
@@ -1264,7 +1333,8 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 	}
 	s := g.sess
 	registered := s.isRegistered()
-	background := r.URL.Query().Get("background") == "1"
+	awaitedText := r.URL.Query().Get("background") == "text"
+	background := awaitedText || r.URL.Query().Get("background") == "1"
 	preview, valid := m.previewRead(r)
 	if !valid {
 		http.Error(w, "expired preview input", http.StatusGone)
@@ -1299,6 +1369,12 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 	}
 	if background && (r.URL.Query().Get("subtitle") == "1" || preview != nil && preview.subtitle) {
 		readCtx = core.WithSubtitleRead(readCtx)
+	}
+	if preview != nil && preview.subtitle {
+		readCtx = core.WithAwaitedText(readCtx)
+	}
+	if awaitedText {
+		readCtx = core.WithAwaitedTextRun(readCtx)
 	}
 	// The quick index read in the background also stops for a pause that another
 	// file or an API call caused. FFmpeg's own read of the link decides.
@@ -1503,6 +1579,11 @@ func (m *Manager) noteEncoderReadFailure(ctx context.Context, g *generation, off
 // backgroundFailover fails a session over outside any request, for errors
 // seen by ffmpeg on the loopback server.
 func (m *Manager) backgroundFailover(s *session, g *generation, at time.Duration) {
+	m.backgroundLook(s, g, at, false)
+}
+
+// backgroundLook is backgroundFailover, quiet when the film goes on without another copy.
+func (m *Manager) backgroundLook(s *session, g *generation, at time.Duration, quiet bool) {
 	// A channel clock owns decoder recovery and its programme offset. ffmpeg
 	// also reads the file tail for metadata: mapping that byte to time seeks
 	// to EOF, not to the airing position. It has no HLS session to swap here.
@@ -1540,7 +1621,8 @@ func (m *Manager) backgroundFailover(s *session, g *generation, at time.Duration
 			preserveBuffer: true,
 			followPlayer:   true,
 			inputFailure:   true,
-		}); err != nil && ctx.Err() == nil && !errors.Is(err, errRequireRemux) && !errors.Is(err, core.ErrVersionUnreadable) {
+			quietFailure:   quiet,
+		}); err != nil && !quiet && ctx.Err() == nil && !errors.Is(err, errRequireRemux) && !errors.Is(err, core.ErrVersionUnreadable) {
 			m.log.Error("background failover failed", "session", s.id, "err", err)
 		}
 	}()

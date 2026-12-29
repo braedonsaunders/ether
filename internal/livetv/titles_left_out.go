@@ -2,8 +2,6 @@ package livetv
 
 import (
 	"context"
-	"maps"
-	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -12,17 +10,15 @@ import (
 const (
 	// A stand-in isn't on anyway this long before or after.
 	standInApart = 6 * time.Hour
-	// A title that is left out is searched for once in this time.
-	searchAway = 24 * time.Hour
 	// So many titles are searched for one place at most, one in a round, when none
 	// that is known to have a copy can stand in it.
 	standInSearches = 2
 )
 
 // withoutCopies handles the titles that are known to have no copy on a channel
-// that plays its list over and over. From the next night on they are left out of
-// the plan, and until then another title stands in each one's place, so that no time
-// in the guide of today moves.
+// that plays its list over and over. Another title stands in each one's place, so that
+// no time in the guide moves. None is left out of the plan: what says that there is no
+// copy is a search in the background, which asks less than Play does and can be wrong.
 func (s *Service) withoutCopies(ctx context.Context, c Channel, ps []Programme) error {
 	replaced, searched := false, false
 	for _, p := range ps {
@@ -48,7 +44,7 @@ func (s *Service) withoutCopies(ctx context.Context, c Channel, ps []Programme) 
 	if !s.lengthsReady() {
 		return nil
 	}
-	return s.leaveOut(ctx, c, ps)
+	return s.takeBack(ctx, c)
 }
 
 // standInFor is the ready title of the channel that fits best into a programme's
@@ -112,21 +108,13 @@ type placeSearches struct {
 	searches int
 }
 
-// leaveOut takes titles out of the plan from the next night on, and brings those
-// back that have a copy again.
-func (s *Service) leaveOut(ctx context.Context, c Channel, ps []Programme) error {
+// takeBack brings back the titles that a beta of 0.4.2 left out of the plan, from the
+// next night on.
+func (s *Service) takeBack(ctx context.Context, c Channel) error {
 	lengths, titles, now := s.knownChannelLengths(c.ID), c.titles(), s.o.Now()
-	change, away := map[core.RatingKey]time.Duration{}, 0
-	search := core.RatingKey(0)
-	for _, key := range slices.Sorted(maps.Keys(titles)) {
+	change := map[core.RatingKey]time.Duration{}
+	for key, title := range titles {
 		if !lengths.out(key) {
-			continue
-		}
-		away++
-		if !s.storedCopy(ctx, key) {
-			if s.searchedAway(key).Add(searchAway).Before(now) && search == 0 {
-				search = key
-			}
 			continue
 		}
 		facts, err := s.titleFacts(ctx)
@@ -134,56 +122,18 @@ func (s *Service) leaveOut(ctx context.Context, c Channel, ps []Programme) error
 			return err
 		}
 		if change[key] = facts[key].length; change[key] == 0 {
-			change[key] = time.Duration(titles[key].DurationMS) * time.Millisecond
+			change[key] = time.Duration(title.DurationMS) * time.Millisecond
 		}
 	}
-	for _, p := range ps {
-		// With half of the titles gone something else is wrong.
-		key := p.Item.Key
-		if _, own := titles[key]; own && !lengths.out(key) && s.unready(key) && 2*(away+1) <= len(titles) {
-			if _, again := change[key]; !again {
-				change[key] = 0
-				away++
-				s.noteSearchedAway(key, now) // it was looked for just now
-			}
-		}
+	if len(change) == 0 {
+		return nil
 	}
-	if len(change) > 0 {
-		if _, err := s.setLengths(ctx, c.ID, lengths.nextGiven(now, zoneOf(c.Timezone)), change); err != nil {
-			return err
-		}
-		s.o.Logger.Info("a channel's titles changed with the copies there are", "channel", c.ID, "titles", len(change), "away", away)
-		s.planChanged()
+	if _, err := s.setLengths(ctx, c.ID, lengths.nextGiven(now, zoneOf(c.Timezone)), change); err != nil {
+		return err
 	}
-	if search != 0 && s.readinessWatched(c.ID) {
-		s.noteSearchedAway(search, now)
-		s.checkReady(ctx, search) // the one real search of this round; the next one reads its answer
-	}
+	s.o.Logger.Info("titles are back in a channel's plan", "channel", c.ID, "titles", len(change))
+	s.planChanged()
 	return nil
-}
-
-func (s *Service) noteSearchedAway(key core.RatingKey, now time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.awaySearched == nil {
-		s.awaySearched = map[core.RatingKey]time.Time{}
-	}
-	s.awaySearched[key] = now
-}
-
-func (s *Service) searchedAway(key core.RatingKey) time.Time {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.awaySearched[key]
-}
-
-// storedCopy reports a title of which a copy is known without asking anybody.
-func (s *Service) storedCopy(ctx context.Context, key core.RatingKey) bool {
-	if s.o.Availability == nil {
-		return false
-	}
-	known, ready := s.o.Availability.Available(ctx, key)
-	return known && ready
 }
 
 func (s *Service) isReady(key core.RatingKey) bool {

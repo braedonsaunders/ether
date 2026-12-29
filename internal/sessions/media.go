@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
 	"github.com/braedonsaunders/ether/internal/perftrace"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/streamgrant"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
@@ -229,6 +230,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		// opens /Videos/{id}/stream?Static=true instead of waiting on HLS.
 		if !s.opts.DirectPlay && !s.opts.DirectStream {
 			return "", core.ErrNotAvailable
+		}
+		if err := b.restoreRuntimePin(ctx, s); err != nil {
+			return "", err
 		}
 		if b.deps.Transcoder != nil {
 			if s.public.Protocol == "vela" && !s.live {
@@ -866,6 +870,22 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			}
 		}
 	}
+	if !distributed && !ownsDistributed(remote, id) {
+		// A change that can't be converted (a subtitle in the picture, another
+		// quality) must not end the film that runs.
+		if admission, ok := b.deps.Transcoder.(interface {
+			AdmitReplacement(context.Context, core.HLSRequest) error
+		}); ok {
+			if running, ok := b.deps.Transcoder.Session(id); ok && running != nil && !core.OutputStopped(running) {
+				if err := admission.AdmitReplacement(ctx, request); err != nil {
+					if b.deps.Logger != nil {
+						b.deps.Logger.Info("a change was refused; the stream goes on as it was", "session", id, "protocol", string(s.public.Protocol), "err", err)
+					}
+					return "", capacityError(err)
+				}
+			}
+		}
+	}
 	// The encoder registry has a gap between stopping an HLS producer and
 	// installing its replacement. Requests from the outgoing playlist can
 	// arrive during this gap, even though the public media grant stays valid.
@@ -1120,6 +1140,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	b.mu.Unlock()
 	if !req.PrepareOnly || s.format != frontend.StreamDirect {
 		b.recordPlaybackDecision(ctx, s.playID, dec, openingDecision)
+	}
+	if !req.PrepareOnly {
+		b.releaseRuntimePin(s)
 	}
 	if b.deliveryWrites != nil {
 		b.queueDeliveryAuthority(s, ps)
@@ -1641,29 +1664,50 @@ func sessionResource(sessionID, resource string) bool {
 }
 
 func (b *Broker) currentMediaPolicy(ctx context.Context, viewer *core.Viewer, s *brokerSession) bool {
+	return b.mediaRefusal(ctx, viewer, s) == nil
+}
+
+// mediaRefusal says why the viewer may not go on reading the session, or nil.
+func (b *Broker) mediaRefusal(ctx context.Context, viewer *core.Viewer, s *brokerSession) error {
 	confirmed, err := b.confirmCurrent(ctx, viewer, s.caps)
-	if err != nil || confirmed.ID != s.public.ViewerID {
-		return false
+	if err != nil {
+		return err
 	}
-	return b.currentItemPolicy(ctx, confirmed, s)
+	if confirmed.ID != s.public.ViewerID {
+		return core.ErrUnauthorized
+	}
+	return b.itemRefusal(ctx, confirmed, s)
+}
+
+// policyUnanswered reports a check nobody answered, because the database was
+// away. It is no refusal: the same request can be allowed a moment later.
+func policyUnanswered(err error) bool {
+	return errors.Is(err, core.PlaybackPolicyUnavailable) || store.IsTemporary(err)
 }
 
 func (b *Broker) currentItemPolicy(ctx context.Context, viewer *core.Viewer, s *brokerSession) bool {
+	return b.itemRefusal(ctx, viewer, s) == nil
+}
+
+func (b *Broker) itemRefusal(ctx context.Context, viewer *core.Viewer, s *brokerSession) error {
 	if s.live {
 		if b.deps.Live == nil {
-			return false
+			return core.ErrUnauthorized
 		}
 		liveCtx := core.WithLiveApp(ctx, string(s.public.Protocol))
 		if s.directLive != nil {
 			db, ok := b.deps.Live.(DirectLiveBackend)
-			return ok && db.DirectAllowed(liveCtx, viewer, s.directLive) == nil
+			if !ok {
+				return core.ErrUnauthorized
+			}
+			return db.DirectAllowed(liveCtx, viewer, s.directLive)
 		}
 		if live, ok := b.deps.Live.(interface {
 			AllowedSession(context.Context, *core.Viewer, string, string) error
 		}); ok {
-			return live.AllowedSession(liveCtx, viewer, s.public.Channel, s.playID) == nil
+			return live.AllowedSession(liveCtx, viewer, s.public.Channel, s.playID)
 		}
-		return b.deps.Live.Allowed(liveCtx, viewer, s.public.Channel) == nil
+		return b.deps.Live.Allowed(liveCtx, viewer, s.public.Channel)
 	}
 	lookup := b.deps.CurrentMediaLookup
 	if lookup == nil {
@@ -1675,12 +1719,18 @@ func (b *Broker) currentItemPolicy(ctx context.Context, viewer *core.Viewer, s *
 	if lookup == nil {
 		if b.isKindKey(s.public.Item) && b.deps.KindSource != nil {
 			in, err := b.deps.KindSource(core.WithLiveApp(ctx, string(s.public.Protocol)), viewer, s.public.Item)
-			return err == nil && in != nil && in.Title != nil && in.Title.Key == s.public.Item && !b.titleUnreleased(ctx, in.Title)
+			if err == nil && (in == nil || in.Title == nil || in.Title.Key != s.public.Item || b.titleUnreleased(ctx, in.Title)) {
+				err = core.ErrNotFound
+			}
+			return err
 		}
-		return false
+		return core.ErrNotFound
 	}
 	title, err := lookup(core.WithLiveApp(ctx, string(s.public.Protocol)), viewer, s.public.Device, s.public.Item)
-	return err == nil && title != nil && title.Key == s.public.Item && !b.titleUnreleased(ctx, title)
+	if err == nil && (title == nil || title.Key != s.public.Item || b.titleUnreleased(ctx, title)) {
+		err = core.ErrNotFound
+	}
+	return err
 }
 
 func (b *Broker) serveMedia(protocol frontend.Protocol, access *frontend.SessionAccess, w http.ResponseWriter, r *http.Request) {
@@ -1854,7 +1904,13 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 	}
 	// Grants do not freeze library, rating, release, or channel permissions.
 	// Check the current policy before handing any bytes to a backend.
-	if !b.currentMediaPolicy(r.Context(), viewer, s) {
+	if err := b.mediaRefusal(r.Context(), viewer, s); err != nil {
+		if policyUnanswered(err) {
+			b.logMasterFailure(r, s.public.ID, "current media policy not answered")
+			w.Header().Set("Retry-After", "2")
+			http.Error(w, "session policy unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		b.logMasterFailure(r, s.public.ID, "current media policy denied")
 		http.NotFound(w, r)
 		return
@@ -2066,7 +2122,8 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 					return
 				}
 			}
-			w, finish := trackMedia()
+			core.SetMediaPaced(w, false)
+			w, finish := frontend.TrackEncodedStream(w, r, b.Playback(), s.playID)
 			defer finish()
 			httpSess.ServeHTTP(w, r)
 			return

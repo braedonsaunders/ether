@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/dburl"
@@ -32,6 +33,7 @@ type postgresWorkPools struct {
 	background *sql.DB
 	locks      *sql.DB
 	workerLock *sql.DB
+	places     *lockPlaces
 }
 
 var postgresWorkers sync.Map // primary *sql.DB -> postgresWorkPools
@@ -60,13 +62,31 @@ func BackgroundDB(db *sql.DB) *sql.DB {
 
 const postgresConnMaxLifetime = 30 * time.Minute
 
-func postgresAuxPool(cfg *pgx.ConnConfig, name string, capacity int, opts ...stdlib.OptionOpenDB) *sql.DB {
+// How long a connection that nobody uses stays open. Each is one of max_connections, which
+// other servers and programs of the owner share. A new one costs whoever opens Home after
+// a quiet while something, and work behind the scenes nothing.
+const (
+	postgresConnIdle = 5 * time.Minute
+	postgresWorkIdle = time.Minute
+)
+
+// postgresLockPool ends the names of the pools whose connections hold a lock.
+const postgresLockPool = "-lock"
+
+func postgresAuxPool(cfg *pgx.ConnConfig, watch *pgWatch, name string, capacity int, opts ...stdlib.OptionOpenDB) *sql.DB {
 	cfg = cfg.Copy()
 	cfg.RuntimeParams["application_name"] += "-" + name
-	db := sql.OpenDB(newPGConnector(cfg, nil, opts...))
+	connector, idle, rests := newPGConnector(cfg, nil, opts...).limit(capacity, watch), capacity, postgresConnIdle
+	switch {
+	case strings.HasSuffix(name, postgresLockPool):
+		connector.silence, idle, rests = 0, 1, postgresWorkIdle // see identify
+	case name == "background":
+		connector.silence, idle, rests = postgresWorkSilence, 2, postgresWorkIdle
+	}
+	db := sql.OpenDB(connector)
 	db.SetMaxOpenConns(capacity)
-	db.SetMaxIdleConns(capacity)
-	db.SetConnMaxIdleTime(5 * time.Minute)
+	db.SetMaxIdleConns(idle)
+	db.SetConnMaxIdleTime(rests)
 	db.SetConnMaxLifetime(postgresConnMaxLifetime)
 	return db
 }
@@ -144,7 +164,53 @@ func parsePostgresConfig(raw string) (*pgx.ConnConfig, error) {
 		// explicit owner mode while providing a secure default otherwise.
 		raw = "sslmode=verify-full " + raw
 	}
-	return pgx.ParseConfig(raw)
+	cfg, err := pgx.ParseConfig(raw)
+	if err != nil {
+		return nil, err
+	}
+	cfg.DialFunc = postgresDialer(cfg.ConnectTimeout, postgresWorkSilence).DialContext
+	return cfg, nil
+}
+
+// How long either end of a connection hears nothing from the other's machine until it
+// takes it for dead (identify sets PostgreSQL's end). A database that is only busy still
+// answers there. People wait on the pools for requests. Nobody waits for work behind the
+// scenes, and a machine that stands still while its disk is copied goes on after a minute
+// or two: an index of an hour is not to begin anew for that.
+const (
+	postgresSilence     = 15 * time.Second
+	postgresWorkSilence = 3 * time.Minute
+)
+
+func postgresDialer(timeout, silence time.Duration) *net.Dialer {
+	d := &net.Dialer{Timeout: timeout, KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: silence / 3, Interval: silence / 3, Count: 2}}
+	if unsentFor(silence) > 0 {
+		// What was sent and isn't confirmed is not covered by the above, and is repeated less
+		// and less often. A server that is there but doesn't read counts as silent here, too:
+		// that happens with a COPY, and none goes through these pools.
+		d.Control = func(network, _ string, c syscall.RawConn) error {
+			if strings.HasPrefix(network, "tcp") {
+				_ = c.Control(func(fd uintptr) { _ = setUnsentTimeout(fd, unsentFor(silence)) })
+			}
+			return nil
+		}
+	}
+	return d
+}
+
+// unsentFor is how long something sent may stay unconfirmed; 0 leaves that to the system.
+func unsentFor(silence time.Duration) time.Duration {
+	if silence == postgresSilence {
+		return silence - silence/3
+	}
+	return 0
+}
+
+// forPeople is a configuration for a pool that people wait on.
+func forPeople(cfg *pgx.ConnConfig) *pgx.ConnConfig {
+	cfg = cfg.Copy()
+	cfg.DialFunc = postgresDialer(cfg.ConnectTimeout, postgresSilence).DialContext
+	return cfg
 }
 
 // PostgresEndpoint returns the configured host and port without credentials.
@@ -167,7 +233,12 @@ func OpenPostgresMonitor(rawURL string) (*sql.DB, error) {
 		cfg.RuntimeParams = make(map[string]string)
 	}
 	cfg.RuntimeParams["application_name"] = "ether-database-monitor"
-	db := sql.OpenDB(newPGConnector(cfg, nil))
+	// It asks every second and waits one: while the server hung, it left a connection
+	// behind each time. Now the next question waits until the last one's is really gone.
+	// It has its own watch, for the pools may be what is in trouble.
+	connector := newPGConnector(forPeople(cfg), nil).limit(1, newPGWatch(cfg, nil))
+	connector.watches = true
+	db := sql.OpenDB(connector)
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(postgresConnMaxLifetime)
@@ -195,36 +266,56 @@ func openPostgres(ctx context.Context, rawURL string, log *slog.Logger, gate Mig
 	}
 	commits := &postgresCatalogueCommitObserver{}
 	watchCommit := stdlib.OptionBeforeConnect(commits.configure)
-	connect := []stdlib.OptionOpenDB{watchCommit}
-	if schema, ok := ctx.Value(postgresTransferSchemaKey{}).(string); ok {
+	schema, transfer := ctx.Value(postgresTransferSchemaKey{}).(string)
+	_, compiles := cfg.RuntimeParams["jit"]
+	connect := []stdlib.OptionOpenDB{watchCommit, stdlib.OptionAfterConnect(func(ctx context.Context, conn *pgx.Conn) error {
+		if !compiles {
+			// PostgreSQL compiles a statement whose estimate is high, anew each time it
+			// runs. Ether's have many conditions, a viewer's rules above all, and read
+			// few rows: the compiler takes seconds for what is read in milliseconds.
+			// The owner's connection string can say jit itself.
+			if _, err := conn.Exec(ctx, `SET jit = off`); err != nil {
+				return err
+			}
+		}
+		if !transfer {
+			return nil
+		}
 		// A migration can drop an obsolete unqualified name. Limit these
 		// sessions to the validated schema, with SQL after connecting.
-		connect = append(connect, stdlib.OptionAfterConnect(func(ctx context.Context, conn *pgx.Conn) error {
-			_, err := conn.Exec(ctx, `SELECT set_config('search_path',$1,false)`, quoteIdent(schema))
-			return err
-		}))
+		_, err := conn.Exec(ctx, `SELECT set_config('search_path',$1,false)`, quoteIdent(schema))
+		return err
+	})}
+	watch := newPGWatch(cfg, log)
+	people, silence := forPeople(cfg), postgresSilence
+	if transfer {
+		people, silence = cfg, postgresWorkSilence // the move goes through these pools, and nobody else does
 	}
-	reader := postgresAuxPool(cfg, "catalogue", PostgresCatalogueCapacity, connect...)
+	reader := postgresAuxPool(people, watch, "catalogue", PostgresCatalogueCapacity, connect...)
 	workers := postgresWorkPools{
-		background: postgresAuxPool(cfg, "background", 4, connect...),
-		locks:      postgresAuxPool(cfg, "session-lock", 4, connect...),
-		workerLock: postgresAuxPool(cfg, "worker-lock", 1, connect...),
+		places:     newLockPlaces(),
+		background: postgresAuxPool(cfg, watch, "background", 4, connect...),
+		locks:      postgresAuxPool(cfg, watch, "session"+postgresLockPool, lockPlacesAll, connect...),
+		workerLock: postgresAuxPool(cfg, watch, "worker"+postgresLockPool, 1, connect...),
 	}
 	var db *sql.DB
-	db = sql.OpenDB(newPGConnector(cfg, func() error {
+	connector := newPGConnector(people, func() error {
 		postgresCatalogueReaders.Delete(db)
 		postgresWorkers.Delete(db)
 		postgresCatalogueCommitObservers.Delete(db)
 		return errors.Join(reader.Close(), workers.background.Close(), workers.locks.Close(), workers.workerLock.Close())
-	}, connect...))
+	}, connect...).limit(16-PostgresCatalogueCapacity, watch)
+	connector.watches, connector.silence = true, silence
+	db = sql.OpenDB(connector)
 	db.SetMaxOpenConns(16 - PostgresCatalogueCapacity)
 	db.SetMaxIdleConns(8)
-	db.SetConnMaxIdleTime(5 * time.Minute)
+	db.SetConnMaxIdleTime(postgresConnIdle)
 	db.SetConnMaxLifetime(postgresConnMaxLifetime)
 	if err := preparePostgres(ctx, db, log.With("database", dburl.Redact(rawURL)), gate, progress); err != nil {
 		db.Close()
 		return nil, err
 	}
+	watch.start()
 	postgresCatalogueReaders.Store(db, reader)
 	postgresWorkers.Store(db, workers)
 	postgresCatalogueCommitObservers.Store(db, commits)
@@ -308,8 +399,10 @@ func beginPostgresMigration(ctx context.Context, db *sql.DB, log *slog.Logger) (
 	if err != nil {
 		return nil, nil, err
 	}
+	back := takeTime(ctx, conn)
 	marked := false
 	release := func() {
+		defer func() { back(); _ = conn.Close() }()
 		if marked {
 			unlock, cancel := context.WithTimeout(context.WithoutCancel(ctx), indexBuildUnlockTimeout)
 			_, err := conn.ExecContext(unlock, `SELECT pg_advisory_unlock_shared(?, hashtext(current_schema()))`, openerWaitingKey)
@@ -319,7 +412,6 @@ func beginPostgresMigration(ctx context.Context, db *sql.DB, log *slog.Logger) (
 				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 			}
 		}
-		_ = conn.Close()
 	}
 	defer func() {
 		if err != nil {
@@ -366,6 +458,9 @@ func beginPostgresMigration(ctx context.Context, db *sql.DB, log *slog.Logger) (
 			return tx, release, nil
 		}
 		if err := tx.Rollback(); err != nil {
+			if ctx.Err() != nil {
+				err = ctx.Err() // the end of ctx has rolled it back already
+			}
 			return nil, nil, err
 		}
 		if since.IsZero() {
@@ -455,7 +550,10 @@ func migratePostgresWithLog(ctx context.Context, db *sql.DB, log *slog.Logger, g
 			return err
 		}
 		if finished {
-			return finishPostgresChunkMigrations(ctx, db, gate, chunked)
+			if err := finishPostgresChunkMigrations(ctx, db, gate, chunked); err != nil {
+				return err
+			}
+			return takeRetiredPostgres(ctx, db, log, gate)
 		}
 	}
 }
@@ -702,7 +800,13 @@ func migratePostgresBatch(ctx context.Context, db *sql.DB, log *slog.Logger, gat
 // the upgrade promptly (it rolls back) instead of after the statement in
 // progress, which can run for many minutes and holds its locks meanwhile.
 // Servers whose platform lacks the check upgrade without it.
+//
+// It also gives the transaction the server's own setting for its compiler, which is off
+// for everything else (openPostgres): a step reads whole tables, not a few rows.
 func tunePostgresUpgrade(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `SET LOCAL jit TO DEFAULT`); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT upgrade_connection_check`); err != nil {
 		return err
 	}

@@ -64,7 +64,7 @@ func TestNestedRARNNTP(t *testing.T) {
 			fetcher := usenet.New([]config.UsenetProvider{p, b}, usenet.Options{MinIdle: -1, KeepAlive: -1, CommandTimeout: 3 * time.Second})
 			t.Cleanup(func() { _ = fetcher.Close() })
 			e := newTestEngine(t, fetcher, nil, Options{ReadAheadMin: 1, ReadAheadMax: 1})
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 			if ok, err := e.Check(ctx, post.NZB); err != nil || !ok {
 				t.Fatalf("Check: %v %v", ok, err)

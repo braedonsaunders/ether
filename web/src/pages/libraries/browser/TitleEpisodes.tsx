@@ -1,4 +1,5 @@
 import { Drawer } from "../../../components/Drawer";
+import { BetterCopy } from "../../../components/kept/BetterCopy";
 import { ArrMonitorButtons, type ArrTitle } from "./arrTitle";
 import { Badge, Button, Spinner, cn } from "@braedonsaunders/appkit-ui";
 import { CalendarClock, ChevronRight, Clock, Pin, Search, Star, Tv, Upload } from "lucide-react";
@@ -416,6 +417,7 @@ export function TitleEpisodes({
                           </span>
                         ) : null}
                       </div>
+                      <BetterCopy titleKey={e.key} />
                       <div className="flex flex-wrap items-center gap-2">
                         <ArrMonitorButtons arr={arr} season={e.season} episode={e.episode} />
                         <Button

@@ -31,11 +31,20 @@ Pass `playingVersionId` as `versionId` on `POST /vela/v0/playback` to
 reopen that release, or send it on
 `POST /vela/v0/sessions/{id}/commands` with `kind: "version"` to select it
 on the active session. An explicit selection opens the requested release.
-If it is unavailable, Ether returns HTTP 409 with `version_unavailable`
-and keeps the existing session on its current source. A source still
-being prepared can return HTTP 503 with `version_preparing` and retry
-guidance. Auto can choose another release and reports the release it
-actually opened.
+
+A start (`POST /vela/v0/playback`) whose release does not open goes on in the
+same request: with another copy of the same picture and edition, then with the
+automatic choice. The plan still names the selection in `selectedVersionId`,
+and `playingVersionId` and `playingLabel` say what plays. The same holds for a
+selected release that breaks while it plays. HTTP 409 with
+`version_unavailable` means that nothing plays.
+
+A `version` command on an active session does not fall back. If the release is
+unavailable, Ether returns HTTP 409 with `version_unavailable` and keeps the
+session on its current source. A source still being prepared can return HTTP 503
+with `version_preparing` and retry guidance.
+
+Auto can choose another release and reports the release it actually opened.
 
 A listed release with a recorded source failure has
 `sourceAvailability: "unavailable"`, `availability: "unavailable"`,
@@ -97,18 +106,7 @@ the same meaning on direct, remuxed and transcoded delivery.
 {"audioDefaults":{"nightMode":false,"dialogueBoost":"low","loudness":true}}
 ```
 
-For video titles, plan `loudness` describes Ether's measurement for the
-selected audio track of the opened source. If that track has no measurement,
-Ether uses the source's default audio track (the first embedded audio track
-when the container has no default flag). Ether omits the field when neither
-track has been measured. Track and version changes refresh this metadata.
-
-Catalogue cards can include `media.loudness` for a measured video title.
-A card has no selected track or version, so it prefers a measured default
-track when known and otherwise uses a measured track for the title. Use the
-plan value for playback. Video measurements use the same shape as measured
-audio titles, including integrated `lufs`, `trackGainDb`, linear `trackPeak`,
-`reference: -18`, and `source: "measured"`.
+Video titles carry no `loudness`: Ether levels them while they play.
 
 For an effect delegated to the client, update it locally during playback.
 To change a server-side override during title playback, restart with a new

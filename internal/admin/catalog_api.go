@@ -519,7 +519,8 @@ func (h *Handler) handleCatalogSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	if commandSearch {
 		items = distinctCommandTitles(items)
-		items = diversifyCommandTitles(q.Get("q"), items, limit)
+		known := knownCommandTitles(q.Get("q"), items)
+		items = keepKnownCommandTitles(q.Get("q"), diversifyCommandTitles(q.Get("q"), items, limit), known)
 	} else {
 		items = items[:min(limit, len(items))]
 	}
@@ -588,6 +589,54 @@ func diversifyCommandTitles(query string, items []core.Title, limit int) []core.
 		}
 	}
 	return items[:limit]
+}
+
+// commandKnownVotes is the vote count from which a title counts as well known.
+const commandKnownVotes = 1000
+
+// knownCommandTitles returns the well-known titles whose name holds the typed
+// words, the last perhaps unfinished, in their order.
+func knownCommandTitles(query string, items []core.Title) []core.Title {
+	typed := core.FoldSearchWords(query)
+	if len(typed) == 0 {
+		return nil
+	}
+	last := len(typed) - 1
+	var known []core.Title
+	for _, t := range items {
+		name := core.FoldSearchWords(t.Title)
+		if t.VoteCount >= commandKnownVotes &&
+			!slices.ContainsFunc(typed[:last], func(w string) bool { return !slices.Contains(name, w) }) &&
+			slices.ContainsFunc(name, func(w string) bool { return strings.HasPrefix(w, typed[last]) }) {
+			known = append(known, t)
+		}
+	}
+	return known
+}
+
+// keepKnownCommandTitles gives up to half the cards to well-known titles: many
+// little-known films and episodes are called "Home", and Home Alone is a likelier answer
+// than the fifth of them. Titles called exactly what was typed come first, then these,
+// then what else the page had.
+func keepKnownCommandTitles(query string, page, known []core.Title) []core.Title {
+	match := catalog.TitleNameMatcher(query)
+	exact := func(t core.Title) bool { return match(t) == catalog.ExactTitleName }
+	known = slices.DeleteFunc(known, exact)
+	known = known[:min(len(known), len(page)/2)]
+	if len(known) == 0 {
+		return page
+	}
+	var named, others []core.Title
+	for _, t := range page {
+		switch {
+		case exact(t):
+			named = append(named, t)
+		case !slices.ContainsFunc(known, func(k core.Title) bool { return k.Key == t.Key }):
+			others = append(others, t)
+		}
+	}
+	named = named[:min(len(named), len(page)-len(known))]
+	return slices.Concat(named, known, others[:max(0, min(len(others), len(page)-len(named)-len(known)))])
 }
 
 func (h *Handler) handleCatalogFacets(w http.ResponseWriter, r *http.Request) {

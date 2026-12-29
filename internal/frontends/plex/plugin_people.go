@@ -76,8 +76,9 @@ func (s *Server) searchPluginTitles(ctx context.Context, pr *Request, query stri
 	for _, sec := range secs {
 		pages = append(pages, frontend.StartSearchRead(ctx, func(ctx context.Context) frontend.Page {
 			page, _ := s.exp().LibraryItems(ctx, pr.User, plexDevice(pr), sec.IDString(), frontend.ItemQuery{
-				Filter: frontend.Filter{Query: query},
-				Limit:  limit,
+				Filter:  frontend.Filter{Query: query},
+				Limit:   limit,
+				NoTotal: true,
 			})
 			return page
 		}))
@@ -108,6 +109,13 @@ func (s *Server) searchPluginTitles(ctx context.Context, pr *Request, query stri
 	s.getHost().TitleNames.Rank(query, out)
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
+	}
+	if sectionID <= 0 {
+		// Each library answered as if it were searched alone. Plex sorts by
+		// score, so without this the song "Potter Waltz" leads Harry Potter.
+		for i := range out {
+			out[i].SearchScore = frontend.PluginSearchScore(out[i].SearchScore)
+		}
 	}
 	return out
 }

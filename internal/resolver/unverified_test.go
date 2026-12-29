@@ -398,6 +398,57 @@ func TestPlayDeadlineBoundsValidationOnceUnverifiedCollected(t *testing.T) {
 	}
 }
 
+// After a copy that sent nothing Auto opens the next one instead of checking it first. A
+// picked version and the work nobody waits for check as always.
+func TestAutoOpensTheNextCopyUncheckedAfterASilentOne(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		silent, auto bool
+		checks       bool
+	}{
+		{"after a silent copy", true, true, false},
+		{"no copy was silent", false, true, true},
+		{"not Auto", true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rels := continuationReleases(3)
+			h := timeoutHealth(nil)
+			s := New(&fakeIndexer{releases: rels}, h, nil, testCfg(), Options{})
+			defer s.Close()
+			ctx, pool := withUnverifiedPool(t.Context())
+			pool.playDeadline = time.Now().Add(time.Hour)
+			if tc.silent {
+				ctx = core.WithSilentCopy(ctx)
+			}
+			if tc.auto {
+				ctx = withEquivalentGrace(ctx, time.Time{})
+			}
+			cands := make([]candidate, len(rels))
+			tr := &Trace{Candidates: make([]CandidateTrace, len(rels))}
+			for i, r := range rels {
+				cands[i] = candidate{rel: r, trace: i}
+				tr.Candidates[i] = CandidateTrace{ReleaseID: r.ID, Name: r.Name}
+			}
+			idx, _, err := s.validateRanked(ctx, cands, tr)
+			h.mu.Lock()
+			checks := len(h.checks)
+			h.mu.Unlock()
+			if tc.checks {
+				if idx != 0 || checks == 0 {
+					t.Fatalf("chose %d, %v after %d checks; want the first copy, checked", idx, err, checks)
+				}
+				return
+			}
+			if idx >= 0 || checks != 0 {
+				t.Fatalf("chose %d after %d checks, want none", idx, checks)
+			}
+			if res := s.lastResort(ctx, pool, matrixTitle().Key, cands, tr); res == nil || res.Release.ID != "source00" {
+				t.Fatalf("opens %+v, want source00", res)
+			}
+		})
+	}
+}
+
 func TestCappedValidationCarriesOnlyEligibleTimeoutsToFinalPass(t *testing.T) {
 	ctx := t.Context()
 	s := New(&fakeIndexer{}, nil, nil, testCfg(), Options{})

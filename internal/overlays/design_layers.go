@@ -44,6 +44,11 @@ type DesignLayers struct {
 	Tint *TintLayer `json:"tint,omitempty"`
 	// ArtGain dims the art itself before anything is drawn; 0 or 1 leaves it.
 	ArtGain float64 `json:"artGain,omitempty"`
+	// Facts is what the ribbon picks from when its trigger is automatic: the
+	// first that is true of the title. Empty keeps to new and leaving titles.
+	Facts []string `json:"facts,omitempty"`
+	// Labels carries a complete imported priority. Facts is the downgrade order.
+	Labels []string `json:"labels,omitempty"`
 }
 
 // ArtFrame zooms and shifts the base artwork before shades and badges paint.
@@ -96,7 +101,8 @@ type ShadeBand struct {
 	Curve float64 `json:"curve,omitempty"`
 	// Tint "poster" takes the colour from the art; empty is black.
 	Tint string `json:"tint,omitempty"`
-	// Fade "smooth" eases in and out in place of Curve.
+	// Fade "smooth" eases in and out in place of Curve; "late" does so nearer
+	// the edge.
 	Fade string `json:"fade,omitempty"`
 	// Frost softens the art under the band, more toward the edge.
 	Frost float64 `json:"frost,omitempty"`
@@ -110,7 +116,7 @@ type ShadeBand struct {
 const logoDefaultCapHeight = 170.0 / 750.0
 
 // designLayersRendererVersion changes whenever an exact layer's pixels do.
-const designLayersRendererVersion = 6
+const designLayersRendererVersion = 7
 
 func (l *DesignLayers) hasFraming() bool {
 	return l != nil && (l.Frame.active() || l.Border != nil && l.Border.Width > 0)
@@ -133,6 +139,8 @@ func cloneDesignLayers(l *DesignLayers) *DesignLayers {
 		return nil
 	}
 	out := *l
+	out.Facts = slices.Clone(l.Facts)
+	out.Labels = slices.Clone(l.Labels)
 	if l.Frame != nil {
 		v := *l.Frame
 		out.Frame = &v
@@ -165,17 +173,7 @@ func cloneDesignLayers(l *DesignLayers) *DesignLayers {
 		}
 		out.Sash = &v
 	}
-	if l.Info != nil {
-		v := *l.Info
-		v.Fields = slices.Clone(v.Fields)
-		v.Palette = slices.Clone(v.Palette)
-		if v.Plate != nil {
-			p := *v.Plate
-			p.Glass = cloneGlass(p.Glass)
-			v.Plate = &p
-		}
-		out.Info = &v
-	}
+	out.Info = cloneInfoLine(l.Info)
 	out.Notch = cloneNotchLayer(l.Notch)
 	if l.Marks != nil {
 		v := *l.Marks
@@ -186,6 +184,21 @@ func cloneDesignLayers(l *DesignLayers) *DesignLayers {
 		out.Tint = &v
 	}
 	return &out
+}
+
+func cloneInfoLine(l *InfoLine) *InfoLine {
+	if l == nil {
+		return nil
+	}
+	v := *l
+	v.Fields = slices.Clone(v.Fields)
+	v.Palette = slices.Clone(v.Palette)
+	if v.Plate != nil {
+		p := *v.Plate
+		p.Glass = cloneGlass(p.Glass)
+		v.Plate = &p
+	}
+	return &v
 }
 
 func normalizeDesignLayers(l *DesignLayers) *DesignLayers {
@@ -253,6 +266,9 @@ func inRange(v, lo, hi float64) bool { return finite(v) && v >= lo && v <= hi }
 func validateDesignLayers(l *DesignLayers) error {
 	if l == nil {
 		return nil
+	}
+	if !validHighlightFacts(l.Facts) || !validHighlightLabels(l.Labels) {
+		return errors.New("invalid facts for the ribbon")
 	}
 	if l.Font != "" {
 		if !labelFontKnown(l.Font) {
@@ -336,7 +352,7 @@ func validateDesignLayers(l *DesignLayers) error {
 		}
 		if !inRange(band.Matte, 0, .5) || !inRange(band.Height, 0, 1) || !inRange(band.Opacity, 0, 1) || !inRange(band.Curve, .2, 4) ||
 			(band.Tint != "" && band.Tint != "poster") ||
-			(band.Fade != "" && band.Fade != "smooth") || !inRange(band.Frost, 0, 1) {
+			(band.Fade != "" && band.Fade != "smooth" && band.Fade != "late") || !inRange(band.Frost, 0, 1) {
 			return errors.New("shade band is out of range")
 		}
 	}
@@ -491,8 +507,12 @@ func paintShadeBand(dst, under *image.RGBA, band ShadeBand, top bool, art *artCo
 			continue
 		}
 		shape := 1 - math.Pow(1-t, curve)
-		if band.Fade == "smooth" {
+		switch band.Fade {
+		case "smooth":
 			shape = t * t * (3 - 2*t)
+		case "late":
+			late := math.Pow(t, 1.3)
+			shape = late * late * (3 - 2*late)
 		}
 		y := rowAt(i)
 		p := dst.PixOffset(b.Min.X, y)
@@ -718,7 +738,7 @@ func paintLogoBox(dst *image.RGBA, logoBytes []byte, box LogoBox, posterAccent c
 
 func paintLogoBoxImage(dst *image.RGBA, src image.Image, box LogoBox, posterAccent color.NRGBA) {
 	rgba := toRGBA(src)
-	ink := alphaBounds(rgba)
+	ink := solidBounds(rgba)
 	if ink.Empty() {
 		return
 	}

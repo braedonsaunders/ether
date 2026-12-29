@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -147,26 +148,42 @@ func steadyRefusal(info *core.MediaInfo) (string, string) {
 		// The continuous decoder pairs every picture with its sound.
 		return steadyRefusedVideoOnly, "source without audio plays direct"
 	}
-	if v.Height > 1080 || v.Width > 1920 {
+	if aboveSteady(v) {
 		return steadyRefusedUHD, "source above 1080p stays direct"
 	}
-	if v.DolbyVision || v.ColorTransfer == "smpte2084" || v.ColorTransfer == "arib-std-b67" {
+	if hdrPicture(v) {
 		return steadyRefusedHDR, "HDR source stays direct"
 	}
 	return "", ""
 }
 
+// aboveSteady reports a picture larger than Steady's own.
+func aboveSteady(v *core.StreamInfo) bool { return v != nil && (v.Height > 1080 || v.Width > 1920) }
+
+func hdrPicture(v *core.StreamInfo) bool {
+	return v.DolbyVision || v.ColorTransfer == "smpte2084" || v.ColorTransfer == "arib-std-b67"
+}
+
 // steadyAllowed reports a session Steady could still take over: it was never
 // refused, or refused only because capacity was short at the time.
-func (s *Service) steadyAllowed(ss *session) bool {
+func (s *Service) steadyAllowed(ss *session) bool { return s.steadyAllowedFor(ss, false) }
+
+// steadyAllowedFor also allows a session that was refused for the size of its
+// picture, if lesser says that a smaller one will do.
+func (s *Service) steadyAllowedFor(ss *session, lesser bool) bool {
 	ss.mu.Lock()
 	c, refused, copyFirst := ss.info.Channel, ss.steadyRefused, ss.copyFirst
 	ss.mu.Unlock()
 	if copyFirst || !s.useBroadcast(c) || c.Kind != "iptv" {
 		return false
 	}
-	switch refused {
-	case "", steadyRefusedCopy, steadyRefusedCapacity, steadyRefusedClean, steadyRefusedStrain:
+	return refused == "" || refusedForNow(refused) || refused == steadyRefusedUHD && lesser
+}
+
+// refusedForNow reports a refusal that says nothing against the source.
+func refusedForNow(code string) bool {
+	switch code {
+	case steadyRefusedCopy, steadyRefusedCapacity, steadyRefusedClean, steadyRefusedStrain:
 		return true
 	}
 	return false
@@ -308,9 +325,11 @@ type steadyAdmission struct {
 	shape       steadyShape
 	link        *steadyLink
 	info        *core.MediaInfo
-	class       string        // allocation class of its source
-	startBudget time.Duration // post-probe output startup window
-	outage      bool          // every candidate returned a confirmed source failure
+	class       string                  // allocation class of its source
+	startBudget time.Duration           // post-probe output startup window
+	outage      bool                    // every candidate returned a confirmed source failure
+	grant       *transcode.ChannelGrant // the output's first encoder; nil if the transcoder reserves none
+	started     func()                  // the output is running, or did not start
 
 	sourceOpenElapsed, probeElapsed, pictureElapsed time.Duration
 }
@@ -333,10 +352,10 @@ func confirmedSteadyOutage(candidates int, failures []TuneInputFailure) bool {
 // bytes the probe already read on the same provider connection. It returns
 // a refusal reason when the tune must take a direct path.
 func (s *Service) admitSteady(ctx context.Context, c Channel) (*steadyAdmission, string, string, error) {
-	return s.admitSteadySeed(ctx, c, nil, nil, nil)
+	return s.admitSteadySeed(ctx, c, broadcastKey{channelID: c.ID}, "", time.Time{}, nil, nil, nil)
 }
 
-func (s *Service) admitSteadySeed(ctx context.Context, c Channel, direct *directStreamState, manifest *cachedManifest, relaySeed **steadyLink) (*steadyAdmission, string, string, error) {
+func (s *Service) admitSteadySeed(ctx context.Context, c Channel, key broadcastKey, multiviewGroup string, until time.Time, direct *directStreamState, manifest *cachedManifest, relaySeed **steadyLink) (admitted *steadyAdmission, _, _ string, _ error) {
 	if _, ok := s.transcoder().(continuousBudget); !ok {
 		return nil, steadyRefusedNoTranscoder, "transcoder runs no continuous outputs", nil
 	}
@@ -350,7 +369,23 @@ func (s *Service) admitSteadySeed(ctx context.Context, c Channel, direct *direct
 	if ok, load, budget := s.steadyCapacity(smallest); !ok && !rockSolid {
 		return nil, steadyRefusedCapacity, "encode capacity in use (" + formatCores(load) + " of " + formatCores(budget) + " cores)", nil
 	}
-	candidates := s.orderedSourceCandidates(c)
+	grant, started, err := s.reserveSteadyEncoder(ctx, key, multiviewGroup, smallest, until)
+	if err != nil {
+		if errors.Is(err, transcode.ErrTooManyTranscodes) && !c.Transcode {
+			return nil, steadyRefusedCapacity, "every encoder is in use", nil
+		}
+		// The direct path of a channel that is always converted needs one as well.
+		return nil, "", "", err
+	}
+	defer func() {
+		if admitted != nil {
+			admitted.grant, admitted.started = grant, started
+		} else {
+			grant.Release()
+			started()
+		}
+	}()
+	candidates := s.runningFirst(ctx, c, s.orderedSourceCandidates(c))
 	probed, failures, silent, radio, last := s.raceSteadyInputsSeed(ctx, c, candidates, direct, manifest)
 	if radio && probed == nil {
 		return nil, steadyRefusedAudioOnly, "audio-only source plays direct", nil
@@ -401,6 +436,87 @@ func (s *Service) admitSteadySeed(ctx context.Context, c Channel, direct *direct
 	return probed, "", "", nil
 }
 
+// errSteadyStarted says that somebody else's start of the same channel has ended
+// while this one waited for it.
+var errSteadyStarted = errors.New("live TV: another start of this channel has ended")
+
+// steadyStartWait bounds that wait: no longer than a start of one's own may last.
+const steadyStartWait = steadyProbeBudget + iptvStartFloor
+
+// steadyStart is a channel whose output is being started with an encoder in hand.
+type steadyStart struct {
+	n    int
+	done chan struct{} // closed when one of them has ended
+}
+
+// reserveSteadyEncoder takes the encoder of a new output before a line at the
+// provider is opened for it; started must be called once the output runs or did
+// not start. Without a free encoder it waits for a start of the same channel that
+// is under way, until the given time, and returns errSteadyStarted. The grant is
+// nil if the transcoder reserves none.
+func (s *Service) reserveSteadyEncoder(ctx context.Context, key broadcastKey, multiviewGroup string, f transcode.RawFormat, until time.Time) (_ *transcode.ChannelGrant, started func(), _ error) {
+	source, ok := s.transcoder().(interface {
+		ReserveChannelEncoder(context.Context, transcode.ChannelWork, string) (*transcode.ChannelGrant, error)
+	})
+	if !ok {
+		return nil, func() {}, nil
+	}
+	work := transcode.ChannelWork{Codec: "h264", Height: f.Height, WorkingHeight: f.Height, FPSNum: f.FPSNum, FPSDen: f.FPSDen}
+	// One step: whoever is refused sees the start that has the encoder.
+	reserve := func() (*transcode.ChannelGrant, <-chan struct{}, error) {
+		s.steadyStartMu.Lock()
+		defer s.steadyStartMu.Unlock()
+		start := s.steadyStarts[key]
+		grant, err := source.ReserveChannelEncoder(ctx, work, multiviewGroup)
+		if err != nil {
+			if start != nil {
+				return nil, start.done, err
+			}
+			return nil, nil, err
+		}
+		if start == nil {
+			start = &steadyStart{done: make(chan struct{})}
+			if s.steadyStarts == nil {
+				s.steadyStarts = map[broadcastKey]*steadyStart{}
+			}
+			s.steadyStarts[key] = start
+		}
+		start.n++
+		return grant, nil, nil
+	}
+	grant, other, err := reserve()
+	if errors.Is(err, transcode.ErrTooManyTranscodes) && other == nil && ctx.Err() == nil && s.broadcasts.makeRoom(ctx, nil) {
+		grant, other, err = reserve()
+	}
+	if err == nil {
+		return grant, sync.OnceFunc(func() { s.endSteadyStart(key) }), nil
+	}
+	if wait := time.Until(until); errors.Is(err, transcode.ErrTooManyTranscodes) && other != nil && wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-other:
+			return nil, nil, errSteadyStarted
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, nil, err
+}
+
+func (s *Service) endSteadyStart(key broadcastKey) {
+	s.steadyStartMu.Lock()
+	defer s.steadyStartMu.Unlock()
+	start := s.steadyStarts[key]
+	close(start.done)
+	if start.n--; start.n == 0 {
+		delete(s.steadyStarts, key)
+	} else {
+		start.done = make(chan struct{})
+	}
+}
+
 func formatCores(v float64) string {
 	b, _ := json.Marshal(math.Round(v*10) / 10)
 	return string(b)
@@ -411,7 +527,14 @@ func formatCores(v float64) string {
 // probing through the link would start the decoder at the probe's position,
 // near the live edge, instead of at the stability reserve. A transport
 // stream's probe still shares the link's one provider connection (the tap).
-func (s *Service) probeSteadyLink(ctx context.Context, sniffBudget time.Duration, c Channel, link *steadyLink) (*core.MediaInfo, error) {
+//
+// waited is the time the input took to its first keyframe. It does not count
+// against budget. Without one, last tells whether this is the last input that is
+// left: ffmpeg may play what Ether finds no keyframe in.
+func (s *Service) probeSteadyLink(life context.Context, sniffBudget, budget time.Duration, c Channel, link *steadyLink, last func() bool) (_ *core.MediaInfo, waited time.Duration, _ error) {
+	ctx, stop := context.WithTimeout(life, budget)
+	defer stop()
+	began := time.Now()
 	link.ss.mu.Lock()
 	ephemeral := link.ss.ephemeral
 	direct := link.ss.direct
@@ -433,7 +556,7 @@ func (s *Service) probeSteadyLink(ctx context.Context, sniffBudget time.Duration
 	grant := link.src
 	grant.URL = inputURL
 	if err := s.grantInput(probe, grant, inputHeaders); err != nil {
-		return nil, err
+		return nil, waited, err
 	}
 	defer s.revokeInput(probe)
 	s.setInputAdmission(probe, true)
@@ -448,8 +571,23 @@ func (s *Service) probeSteadyLink(ctx context.Context, sniffBudget time.Duration
 		sniffCtx, stopSniff = context.WithTimeout(ctx, sniffBudget)
 		defer stopSniff()
 	}
-	if _, _, err := s.sniffInput(sniffCtx, probe, 1); err != nil {
-		return nil, Diagnose("input_sniff", err)
+	prefix, _, err := s.sniffInput(sniffCtx, probe, 1)
+	if err != nil {
+		return nil, waited, Diagnose("input_sniff", err)
+	}
+	if len(prefix) > 0 && prefix[0] == 0x47 {
+		waiting := time.Now()
+		found := s.awaitOpeningKey(life, probe, copyCutWait)
+		waited = time.Since(waiting)
+		if err := life.Err(); err != nil {
+			return nil, waited, err
+		}
+		if !found && !last() {
+			return nil, waited, errNoKeyframe()
+		}
+		var again context.CancelFunc
+		ctx, again = context.WithDeadline(life, began.Add(budget+waited))
+		defer again()
 	}
 	if direct != nil {
 		dURL, dRawHdrs, dHdrs, _, dGen, _, _ := direct.current()
@@ -477,9 +615,9 @@ func (s *Service) probeSteadyLink(ctx context.Context, sniffBudget time.Duration
 	s.retainProbedTap(probe, link.ss)
 	info, err := s.probeSessionInput(ctx, probe)
 	if err != nil {
-		return nil, Diagnose("probe", err)
+		return nil, waited, Diagnose("probe", err)
 	}
-	return info, nil
+	return info, waited, nil
 }
 
 func (s *Service) retainProbedTap(from, into *session) {
@@ -556,6 +694,9 @@ func (s *Service) reserveDirectViewer(ctx context.Context, u *core.User, caps co
 	}
 	limiter.EndChannel(ss.info.ID)
 	reserve := func() error { return limiter.BeginChannel(u, caps, ss.info.ID) }
+	ss.mu.Lock()
+	ss.paused.reserve = reserve
+	ss.mu.Unlock()
 	tx, _ := ctx.Value(deviceSwitchKey{}).(*deviceSwitch)
 	if err := tx.reserve(ctx, reserve); err != nil {
 		ss.mu.Lock()

@@ -566,6 +566,66 @@ func TestEveryGoTestHasTheOneLimit(t *testing.T) {
 	}
 }
 
+// The nightly PostgreSQL run has parts of its own (perf-nightly.yml). Together they run
+// each test of the packages that the PostgreSQL job leaves out, once.
+func TestNightlyPostgresPartsRunEveryTestOnce(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the shell functions are tested where the run is")
+	}
+	t.Chdir(filepath.Join("..", "..", ".."))
+	raw, err := os.ReadFile(".github/workflows/perf-nightly.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	match := regexp.MustCompile(`\n        part: \[([^\]]+)\]`).FindSubmatch(raw)
+	if match == nil {
+		t.Fatal("the nightly run has no parts")
+	}
+	ask := func(script string, args ...string) string {
+		out, err := exec.Command("bash", append([]string{"-c", "source scripts/ci/go-test-shards.sh && " + script, "bash"}, args...)...).Output()
+		if err != nil {
+			t.Fatalf("%s %v: %v", script, args, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	type part struct{ name, run string }
+	parts := map[string][]part{}
+	for name := range strings.SplitSeq(strings.ReplaceAll(string(match[1]), " ", ""), ",") {
+		packages := strings.Fields(ask(`go_test_postgres_packages "$1"`, name))
+		if len(packages) == 0 {
+			t.Errorf("the part %s has no package", name)
+		}
+		for _, pkg := range packages {
+			parts[pkg] = append(parts[pkg], part{name, ask(`go_test_postgres_run "$1"`, name)})
+		}
+	}
+	for _, pkg := range strings.Fields(ask("go run ./scripts/ci/changedtests postgres-rest")) {
+		in := parts[pkg]
+		if len(in) == 1 && in[0].run == "" {
+			continue
+		}
+		paths, err := importPaths("linux", []string{pkg})
+		if err != nil {
+			t.Fatal(err)
+		}
+		names, err := listTests("linux", paths[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range names {
+			var ran []string
+			for _, p := range in {
+				if p.run == "" || regexp.MustCompile(p.run).MatchString(name) {
+					ran = append(ran, p.name)
+				}
+			}
+			if len(ran) != 1 {
+				t.Errorf("%s of %s runs in %d parts: %v", name, pkg, len(ran), ran)
+			}
+		}
+	}
+}
+
 // A fork's pull request runs every Go test once, in the shards of the Windows
 // runners but on Linux. Each Linux test of the packages the table splits there needs
 // a shard, and the rest shards together are all other packages, each once.

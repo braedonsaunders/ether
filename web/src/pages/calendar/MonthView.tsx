@@ -2,7 +2,7 @@ import { cn } from "@braedonsaunders/appkit-ui";
 import { Check } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { t, tn } from "../../i18n";
-import { EntryArt, StateDot, entryLabel } from "./parts";
+import { EntryArt, KeptIcon, StateDot, entryLabel } from "./parts";
 import { STATE_META, addDays, episodeCode, formatDay, stateOn, type CalendarEntry } from "./model";
 
 /** Chip height plus the gap above it, and the day header with padding. */
@@ -252,6 +252,7 @@ function Chip({
           aria-hidden
         />
       ) : null}
+      {entry.kept ? <KeptIcon state={entry.kept} /> : null}
       {entry.watched?.length ? (
         <Check size={11} className="shrink-0 text-success" aria-hidden />
       ) : null}

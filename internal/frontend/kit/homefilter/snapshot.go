@@ -21,10 +21,11 @@ func With(ctx context.Context, snapshot *Snapshot) context.Context {
 }
 
 // Allowed preserves the producer's first occurrence for each key, just as the
-// catalogue filter does. Oversized pools are processed but never retained.
+// catalogue filter does. Oversized pools are processed but never retained. A library that
+// has its own titles, such as a folder, decides for itself: what it lacks another may have.
 func Allowed(ctx context.Context, titles []core.Title, filter func(context.Context, []core.Title) []core.Title) map[core.RatingKey]bool {
 	s, _ := ctx.Value(contextKey{}).(*Snapshot)
-	if s == nil {
+	if _, scoped := core.LibraryVisibilityScope(ctx); s == nil || scoped {
 		out := map[core.RatingKey]bool{}
 		for _, t := range filter(ctx, titles) {
 			out[t.Key] = true

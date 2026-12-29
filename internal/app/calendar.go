@@ -32,6 +32,10 @@ func (a *App) buildCalendar() {
 			}
 			return out, nil
 		},
+		Kept: func(ctx context.Context) calendar.Kept {
+			access, _ := admin.RequestAccess(ctx)
+			return a.calendarKept(access)
+		},
 		WatchedPage: a.state.CalendarWatched,
 		Watchlisted: a.watchlist.Watchlisted,
 		LookAheads: func(ctx context.Context, from, until time.Time, tasteLimit int) ([]calendar.LookAhead, error) {

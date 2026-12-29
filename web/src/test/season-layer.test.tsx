@@ -89,6 +89,29 @@ describe("SeasonLayer", () => {
       WAIT,
     );
   });
+
+  it("comes hidden when a video plays already", async () => {
+    let arrive = (_: Response) => {};
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise<Response>((resolve) => (arrive = resolve))),
+    );
+    const { container } = render(
+      <>
+        <SeasonLayer portalToken="t" />
+        <video data-testid="v" />
+      </>,
+    );
+    const video = screen.getByTestId("v") as HTMLVideoElement;
+    Object.defineProperty(video, "paused", { value: false, configurable: true });
+    fireEvent(video, new Event("play"));
+    const season = { id: "halloween", name: "Halloween", css: "a{}", key: "k3" };
+    arrive(new Response(JSON.stringify({ season }), { status: 200 }));
+    await waitFor(
+      () => expect(container.querySelector(".ether-season[data-playing]")).not.toBeNull(),
+      WAIT,
+    );
+  });
 });
 
 describe("plugin setting kinds", () => {

@@ -116,7 +116,13 @@ func (c *Catalog) refreshTrend(ctx context.Context, name string, typ core.MediaT
 			return old, err
 		}
 		at := c.now()
-		_, err = c.db.ExecContext(ctx, `INSERT INTO catalog_trends(name,media_type,items,fetched_at,attempted_at,failed) VALUES(?,?,?,?,?,0) ON CONFLICT(name,media_type) DO UPDATE SET items=excluded.items,fetched_at=excluded.fetched_at,attempted_at=excluded.attempted_at,failed=0`, name, string(typ), string(raw), at.Unix(), at.Unix())
+		// A chart is one row of some hundred kilobytes. SQLite reads the pages of the old one
+		// to give them back: before the writer's turn, not in it.
+		c.loadTrend(ctx, name, typ)
+		err = c.retryCatalogWrite(ctx, func(ctx context.Context) error {
+			_, err := c.db.ExecContext(ctx, `INSERT INTO catalog_trends(name,media_type,items,fetched_at,attempted_at,failed) VALUES(?,?,?,?,?,0) ON CONFLICT(name,media_type) DO UPDATE SET items=excluded.items,fetched_at=excluded.fetched_at,attempted_at=excluded.attempted_at,failed=0`, name, string(typ), string(raw), at.Unix(), at.Unix())
+			return err
+		})
 		if err != nil {
 			return old, err
 		}

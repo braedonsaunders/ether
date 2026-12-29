@@ -127,7 +127,7 @@ func TestCacheHintSearchNeverQueues(t *testing.T) {
 			}()
 			// The holders stay, so an ask that waits does so for its whole 2 seconds.
 			start := time.Now()
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
 			_, err = p.Call(ctx, Request{Method: "POST", Path: "/ether/debrid/hints", Deadline: 2 * time.Second, CacheHintSearch: true})
 			if took := time.Since(start); took >= 2*time.Second {

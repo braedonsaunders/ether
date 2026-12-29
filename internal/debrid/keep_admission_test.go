@@ -53,6 +53,13 @@ func keepAll(s *Service) *Service {
 	return s
 }
 
+// setRemoval sets whether uncached items of cached-only adds are removed.
+func setRemoval(s *Service, on bool) {
+	cfg := s.Config()
+	cfg.RemoveUncached = on
+	s.UpdateConfig(cfg)
+}
+
 // playState is the state Ether's own Play reads before an add on the
 // account, for the given hashes: the account's add pause and its
 // refusal count, every remembered refusal of a hash (in memory and in
@@ -605,7 +612,7 @@ func TestKeepPrivatePayload(t *testing.T) {
 			core.NotePrivateHashes(t.Context(), []string{strings.ToUpper(testHash)})
 			t.Cleanup(core.ForgetPrivateHashes)
 		}
-		base, download := keepPayload(tc.rel, testHash, true)
+		base, download, _ := keepPayload(tc.rel, testHash, true)
 		if base.Private != tc.private || download != tc.download || tc.private && (base.Magnet != bareMagnet(testHash) || base.torrentData != nil) {
 			t.Errorf("%s: private=%v download=%v magnet=%q", tc.name, base.Private, download, base.Magnet)
 		}
@@ -626,15 +633,13 @@ func TestKeepSwitchReadAtGate(t *testing.T) {
 		for _, purpose := range []string{KeepPurposeNew, KeepPurposeRestore} {
 			for _, refusal := range []string{"veto", "switch-off"} {
 				for _, account := range []string{"uncached", "cached", "stale"} {
-					if account == "stale" && (kind == "debridge" || kind == "premiumize") {
-						continue // no remembered torrent: they keep no torrent id
+					if _, says := noSuchItem[kind]; account == "stale" && !says {
+						continue // it cannot tell Keep that a remembered torrent is gone, so there is no re-add
 					}
 					t.Run(fmt.Sprintf("%s/%s/%s/%s", kind, purpose, refusal, account), func(t *testing.T) {
 						state := "pending"
 						switch { // the remembered torrent is gone (RD: its id 88)
 						case account != "stale" || kind == "realdebrid":
-						case kind == "plugin":
-							state = "terminal"
 						default:
 							state = "invisible"
 						}
@@ -1044,6 +1049,22 @@ func TestKeepAddsAndProviderHealth(t *testing.T) {
 					t.Fatalf("a Keep success left Play's health at %s", got)
 				}
 			})
+		}
+	}
+}
+
+func TestKeepAccountWait(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		wait bool
+	}{
+		{ErrStoredLimit, true}, {ErrDownloadLimit, true}, {keepWaitError("kind", time.Unix(123, 0)), true},
+		{errRDAddPaused, true}, {errAddsPaused, true}, {errKeepPaced, false}, {errKeepMarked, false},
+		{ErrAddRefused, false}, {ErrTooLarge, false}, {ErrRateLimited, false}, {core.ErrWaitingForSlot, false},
+		{ErrAuth, false}, {ErrTransport, false}, {ErrKeepAddsOff, false}, {errKeepPlayWaiting, false},
+	} {
+		if KeepAccountWait(errors.Join(ErrKeepDenied, tc.err)) != tc.wait {
+			t.Errorf("%v: want %t", tc.err, tc.wait)
 		}
 	}
 }

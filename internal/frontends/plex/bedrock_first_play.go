@@ -31,6 +31,7 @@ const (
 
 const (
 	queuePlayProbeWait       = 8 * time.Second
+	queueSilentWait          = 3500 * time.Millisecond // while the copy sends nothing
 	coldTVQueuePlayProbeWait = time.Second
 )
 
@@ -154,6 +155,8 @@ func (s *Server) probePlayIntent(ctx context.Context, pr *Request, t *frontend.T
 	}
 	caps := s.clientCapsForKey(pr, t.Key)
 	var release string
+	var pressed *frontend.PickedPress // of a picked version
+	var silent time.Duration          // when it has had its time here if it delivers nothing
 	if play != nil {
 		selector := s.resolveVariantSelection(ctx, pr, play)
 		if isReleaseChoice(selector) || (play.mediaIndex > 0 && selector == "" && play.requestedPart == 0) {
@@ -167,6 +170,13 @@ func (s *Server) probePlayIntent(ctx context.Context, pr *Request, t *frontend.T
 			}
 			if offer.Release.ID == release {
 				ctx = frontend.WithExactReleaseChoice(ctx, offer.Release)
+			}
+			ik := s.playIdentityFor(pr, t.Key)
+			pressed, silent = s.pickedPresses.began(pressKey{ik, selector}, itemID, "", time.Now()), pickedSilentWait
+			if s.copySilent(pr, t.Key, caps) {
+				silent = min(silent, frontend.SilentTitleWait-pickedDecisionWait)
+			} else if len(s.readyInstead(ik, selector)) > 0 {
+				silent -= pickedDecisionWait
 			}
 		}
 		caps = play.sourceSelectionCaps()
@@ -191,6 +201,17 @@ func (s *Server) probePlayIntent(ctx context.Context, pr *Request, t *frontend.T
 	defer cancel()
 	if probeCtx.Err() != nil {
 		return true
+	}
+	if pressed != nil {
+		var end context.CancelFunc
+		probeCtx, end = s.limitPress(probeCtx, pr, t.Key, caps, pressed, silent, 0)
+		defer end()
+	} else if source, ok := s.playback().(autoArriving); ok {
+		// Play goes on where the queue stops, and looks for another copy.
+		var end context.CancelFunc
+		probeCtx, end = s.pickedPresses.began(pressKey{s.playIdentityFor(pr, t.Key), ""}, itemID, "", time.Now()).
+			Limit(probeCtx, queueSilentWait, 0, func() (arriving, disk bool) { return source.AutoSourceArriving(pr.User, t.Key, caps) })
+		defer end()
 	}
 	var autoProbe func(context.Context) error
 	if !exact || release != "" {

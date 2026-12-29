@@ -16,17 +16,15 @@ func TestScopedRowEntriesBatchDiscoveryWithFreshPolicy(t *testing.T) {
 	entry := func(id int64) frontend.RowEntry {
 		return frontend.RowEntry{Kind: frontend.RowEntryTitle, Title: &core.Title{Key: core.ShowKey(id), Type: core.TypeShow, Released: now}}
 	}
-	first, second, owned, denied, watchlist, member := entry(1), entry(2), entry(3), entry(4), entry(5), entry(6)
+	first, second, owned, denied, watchlist := entry(1), entry(2), entry(3), entry(4), entry(5)
 	future := entry(1)
 	future.Title.Released = now.Add(time.Hour)
 	watchlist.Watchlist = true
 	watchlist.Title.Released = future.Title.Released
-	member.DetailCollectionMember = true
-	member.Title.Released = future.Title.Released
 	child := frontend.RowEntry{Kind: frontend.RowEntryTitle, Title: &core.Title{
 		Key: core.EpisodeKey(7, 1, 1), Type: core.TypeEpisode, ShowKey: core.ShowKey(7), Released: now,
 	}}
-	rows := []frontend.Row{{Entries: []frontend.RowEntry{first, second, owned, denied, watchlist, member, future, child}}}
+	rows := []frontend.Row{{Entries: []frontend.RowEntry{first, second, owned, denied, watchlist, future, child}}}
 	type scopeKey struct{}
 	var membershipReads int
 	var batches [][]core.RatingKey
@@ -34,7 +32,7 @@ func TestScopedRowEntriesBatchDiscoveryWithFreshPolicy(t *testing.T) {
 	policy := RowEntryPolicy{Visibility: Visibility{
 		PrepareTitleScope: func(ctx context.Context, _ *core.User, titles []core.Title) context.Context {
 			membershipReads++
-			if len(titles) != 8 {
+			if len(titles) != 7 {
 				t.Fatalf("membership read got %d entries", len(titles))
 			}
 			return context.WithValue(ctx, scopeKey{}, true)
@@ -73,7 +71,7 @@ func TestScopedRowEntriesBatchDiscoveryWithFreshPolicy(t *testing.T) {
 	}}
 	ctx := core.WithPublishedAvailability(t.Context())
 	pass := policy.PrepareRows(ctx, viewer, rows)
-	for i, want := range []bool{true, true, true, false, true, true, false, false} {
+	for i, want := range []bool{true, true, true, false, true, false, false} {
 		if got := policy.Entry(pass, viewer, rows[0].Entries[i]); got != want {
 			t.Errorf("entry %d admitted = %t, want %t", i, got, want)
 		}

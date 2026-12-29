@@ -191,7 +191,7 @@ func TestPlaybackReadAheadStopsOnClose(t *testing.T) {
 	go func() { _ = src.Close(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("Close waited for stalled read-ahead")
 	}
 	waitFor(t, "stalled fetches cancelled", func() bool { return f.stalled.Load() == 0 })

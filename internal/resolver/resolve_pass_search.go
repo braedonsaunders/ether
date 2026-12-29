@@ -53,6 +53,10 @@ func (pass *resolvePass) prepareSearch() passAnswer {
 		pass.early.refreshingProfile = playbackSearch(pass.ctx) && core.IsAutoVersionSelector(pass.req.Prefer) && !pass.req.PreferredOnly
 		pass.early.disabled = pass.early.disabled || !pass.early.refreshingProfile
 	}
+	if prepared := pass.prepared; prepared != nil && prepared.PreparedAhead && !pass.profileChanged && playbackSearch(pass.ctx) &&
+		core.IsAutoVersionSelector(pass.req.Prefer) && !pass.req.PreferredOnly {
+		pass.early.ahead = &prepared.Release
+	}
 	pass.early.shareSearch = !pass.profileChanged && !pass.retryLibrary && !pass.forgotten && !pass.hasExclude && !pass.req.PreferredOnly &&
 		playbackSearch(pass.ctx) && core.IsAutoVersionSelector(pass.req.Prefer) && !core.DiscNavigation(pass.ctx) &&
 		!core.PlaybackAudioSearch(pass.ctx).PrefersVerifiedAudio() && !core.PlaybackAudioSearch(pass.ctx).Exhausted()
@@ -71,7 +75,8 @@ func (pass *resolvePass) prepareSearch() passAnswer {
 // tryReadySource answers Auto from a source known to be playable now.
 func (pass *resolvePass) tryReadySource() passAnswer {
 	s := pass.s
-	if !pass.profileChanged && !pass.retryLibrary && !pass.forgotten && pass.pin == nil && pass.showChoice == nil && pass.titleChoice == nil && (!pass.hasExclude || pass.prepared != nil) && !pass.early.disabled && !pass.waitForLocal {
+	if !pass.profileChanged && !pass.retryLibrary && !pass.forgotten && (!pass.hasExclude || pass.prepared != nil || core.HasSilentCopy(pass.ctx)) && !pass.early.disabled && !pass.waitForLocal &&
+		autoFastStart(pass.ctx, pass.req, &pass.trace, savedChoices{pin: pass.pin != nil, title: func() bool { return pass.titleChoice != nil }, show: func() bool { return pass.showChoice != nil }}) {
 		if res := s.resolveReadyAuto(pass.ctx, pass.req, pass.search, pass.profile, pass.prepared, pass.library, pass.discovered, &pass.trace); res != nil {
 			if pass.req.Prefer != "" {
 				pass.selector, pass.slotRelease = pass.req.Prefer, res.Release.ID
@@ -100,6 +105,11 @@ func (pass *resolvePass) tryReadySource() passAnswer {
 // tryFeed checks releases the feeds found, before any search.
 func (pass *resolvePass) tryFeed() passAnswer {
 	s := pass.s
+	if core.PreparationDownload(pass.ctx) {
+		// A title is prepared with one download. It goes to the best
+		// of all known releases, not to the first one a feed names.
+		return nextStage
+	}
 	if len(pass.discovered) > 0 && !pass.profileChanged {
 		pass.early.arrived(pass.discovered)
 		pass.early.startFeed()
@@ -151,8 +161,14 @@ func (pass *resolvePass) decideFreshness() passAnswer {
 	// source without a torrent indexer) is a setup problem: say so instead
 	// of "not available", and record nothing about the title.
 	pass.offer = core.PlaybackVersionOffer(pass.ctx, pass.req.Prefer)
-	if pass.prepared == nil && pass.search.AttachedKey == 0 && pass.pin == nil && pass.offer.ID == "" && len(pass.discovered) == 0 && len(pass.library) == 0 {
+	if pass.prepared == nil && pass.search.AttachedKey == 0 && pass.pin == nil && pass.offer.ID == "" && len(pass.library) == 0 &&
+		!slices.ContainsFunc(pass.discovered, s.sourceRule(pass.profile, false).takes) {
 		if err := s.missingSources(); err != nil {
+			pass.trace.Err = err.Error()
+			return answered(nil, err)
+		}
+		if pass.titleChoice == nil && s.nobodyServes(pass.search.Sources) {
+			err := &core.SourcesError{Profile: pass.profile.Name, Nobody: true}
 			pass.trace.Err = err.Error()
 			return answered(nil, err)
 		}
@@ -177,7 +193,7 @@ func (pass *resolvePass) decideFreshness() passAnswer {
 		// viewer gets the plain "can't play right now" answer at once.
 		pass.forceFresh = pass.forceFresh || (!followingSearch && !pass.offerFailed && s.searchNeedsRefresh(pass.ctx, pass.title, pass.search))
 	} else if !pass.forceFresh && !pass.hasExclude && pass.req.Prefer == "" && pass.pin == nil && len(pass.discovered) == 0 && len(pass.library) == 0 && !s.hasRuntimeReprobe(pass.ctx, pass.title.Key) {
-		if e, ok := s.getAvailability(pass.ctx, int64(pass.title.Key)); ok && !e.available {
+		if e, ok := s.availabilityFor(pass.ctx, int64(pass.title.Key), pass.search.Sources); ok && !e.available {
 			// With cached-only off, a remembered unavailable answer older
 			// than unavailableRecheck may predate a download that has since
 			// become ready: skip the fast path and fall through to a fresh
@@ -200,7 +216,7 @@ func (pass *resolvePass) decideFreshness() passAnswer {
 			// unavailable check instead: within the window the remembered
 			// answer still serves (without refreshing its checked time),
 			// past it this Resolve rechecks with a fresh search.
-			if checked, ok := s.lastUnavailableChecked(pass.ctx, int64(pass.title.Key)); ok {
+			if checked, ok := s.lastUnavailableFor(pass.ctx, int64(pass.title.Key), pass.search.Sources); ok {
 				if s.now().Sub(checked) <= unavailableRecheck {
 					if pass.route != nil {
 						pass.route.cooloff = true
@@ -396,6 +412,27 @@ func (pass *resolvePass) mergeResults() passAnswer {
 		pass.results = withRelease(pass.results, pass.pin.Release)
 	}
 	return nextStage
+}
+
+// tryPreparedAhead starts the source that was prepared for this Play when the
+// indexers had their time and nobody has named one with a larger picture. The
+// search goes on behind it.
+func (pass *resolvePass) tryPreparedAhead() passAnswer {
+	if pass.early.ahead == nil || pass.early.largerNamed() {
+		return nextStage
+	}
+	pass.s.noteNoLarger(pass.search, core.ResolutionTier(0, pass.prepared.Release.Info.Height))
+	if !pass.early.aheadStands {
+		return nextStage // the search has ended, and the whole list decides
+	}
+	res := pass.s.readyAuto(pass.ctx, pass.req, pass.search, pass.profile, pass.prepared, slices.Concat(pass.library, pass.results), pass.discovered, &pass.trace, readyAhead)
+	if res == nil {
+		return nextStage
+	}
+	if pass.req.Prefer != "" {
+		pass.selector, pass.slotRelease = pass.req.Prefer, res.Release.ID
+	}
+	return answered(res, nil)
 }
 
 // rankResults filters and orders the results, refreshing an incomplete

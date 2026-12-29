@@ -28,6 +28,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/subtitles"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/trakt"
@@ -36,8 +37,13 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
-func (a *App) buildAdmin() http.Handler {
+// administrators are the roles of those who are not the owner.
+func (a *App) administrators() *admins.Store {
 	a.adminRolesOnce.Do(func() { a.adminRoles = admins.NewStore(a.db) })
+	return a.adminRoles
+}
+
+func (a *App) buildAdmin() http.Handler {
 	local, _ := identity.NewLocal(a.db)
 	grants, _ := identity.NewGrants(a.db, a.users, 30*24*time.Hour, nil, a.cfg)
 	limiter, _ := identity.NewLoginLimiter(a.db, 15*time.Minute, 30, 8, nil)
@@ -72,13 +78,16 @@ func (a *App) buildAdmin() http.Handler {
 		EventBus:         a.eventBus,
 		AuditLog:         a.auditLog(),
 		Problems:         a.problemsHandler(),
-		Admins:           a.adminRoles,
+		Admins:           a.administrators(),
+		Kept:             a.keptService(),
+		OwnRequests:      a.ownRequests,
 		HasSeasons:       a.hasSeasons,
 		Season:           a.seasonFor,
 		SeasonPrefs:      a.seasonPrefs,
 		SaveSeasonPrefs:  a.saveSeasonPrefs,
 		Flows:            a.flowsAdminDeps(),
 		FavoritesMirror:  a.favorites,
+		HeartWatchlist:   a.favorites,
 		ViewerReports:    viewerReports{a},
 		NotInterested:    notInterestedPortal{a},
 		ViewerContacts:   contactinfo.Store{DB: a.db},
@@ -332,9 +341,6 @@ func (a *App) buildAdmin() http.Handler {
 			if cap.PlaybackError != "" {
 				hw["playbackError"] = cap.PlaybackError
 			}
-			if decision := a.transcoder.VAAPIToneDecision(); decision != nil {
-				hw["toneMapDecision"] = decision
-			}
 			if cap.HardwareToneMap != nil {
 				hw["hardwareToneMap"] = *cap.HardwareToneMap
 			}
@@ -369,6 +375,7 @@ func (a *App) buildAdmin() http.Handler {
 				return a.prefetch.Stats()
 			},
 			"debrid": a.debridStatus,
+			"keep":   a.keepStatus,
 			"sources": func(context.Context) any {
 				if a.resolver == nil {
 					return nil
@@ -460,6 +467,7 @@ func (a *App) buildAdmin() http.Handler {
 		OwnerArtwork:          a.artwork,
 		PlexWatch:             a.plexWatchAPI(),
 		Trakt:                 a.traktAPI(),
+		TraktWatchlistFull:    a.traktWatchlistFull,
 		PlexServers:           a.plexServersAPI(),
 		MediaServers:          a.mediaServers,
 		SharePlexViewer:       a.sharePlexViewer,
@@ -547,11 +555,22 @@ func (a *App) buildAdmin() http.Handler {
 	a.startCatalogStatus()
 	// A preview can wait for a fresh personalization model. Reserve the
 	// client catalogue slots for interactive pages even while previews run.
-	console := catalogueDeadline("console", sourceOwnerContext(h), semaphore.NewWeighted(1), nil, nil, nil)
+	console := catalogueDeadline("console", consoleSaves(sourceOwnerContext(h)), semaphore.NewWeighted(1), nil, nil, nil)
 	if a.proxyAuth != nil {
 		return console
 	}
 	return lanOnly(a.log, a.lanRefusalLimiter(), console, a.cfg.TrustedProxyCIDRs, a.cfg.AllowRemoteConsole, h.RemoteSetupAccess)
+}
+
+// consoleSaves lets whatever somebody saves in the console wait for the database:
+// settings, users, libraries, collections, plugins and all else.
+func consoleSaves(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			r = r.WithContext(store.WithPersonSave(r.Context()))
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (a *App) plexWatchAPI() admin.PlexWatch {

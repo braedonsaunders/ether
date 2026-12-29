@@ -21,8 +21,7 @@ func TestSearchPlannedOnceKeepsEveryViewersPage(t *testing.T) {
 	var titles []core.Title
 	ratings := [...]string{"PG", "R", "PG-13", ""}
 	genres := [...][]string{{"Horror"}, {"Drama"}, {"Comedy", "Horror"}, nil, {"Drama"}}
-	// Longer than one complete read, so the ordered walks run as well.
-	for i := range 2*storedPostingCompleteRead + 7 {
+	for i := range 519 {
 		title := core.Title{
 			Key: core.MovieKey(int64(30000 + i)), Type: core.TypeMovie, Title: fmt.Sprintf("%s %d", [...]string{"Star Over", "Starlight", "The Star"}[i%3], i),
 			ContentRating: ratings[i%len(ratings)], Genres: genres[i%len(genres)], Released: released, Popularity: float64(i % 50), VoteCount: i,
@@ -66,7 +65,7 @@ func TestSearchPlannedOnceKeepsEveryViewersPage(t *testing.T) {
 	if _, err := c.db.ExecContext(ctx, "ANALYZE"); err != nil {
 		t.Fatal(err)
 	}
-	read := func(query string, args []any) (rows []core.TitleSearchKey) {
+	read := func(query string, args []any) (keys []core.RatingKey) {
 		t.Helper()
 		result, err := c.db.QueryContext(ctx, query, args...)
 		if err != nil {
@@ -74,16 +73,17 @@ func TestSearchPlannedOnceKeepsEveryViewersPage(t *testing.T) {
 		}
 		defer result.Close()
 		for result.Next() {
-			var row core.TitleSearchKey
-			if err := result.Scan(&row.Key, &row.NameRank, &row.Score); err != nil {
+			var key core.RatingKey
+			if err := result.Scan(&key); err != nil {
 				t.Fatal(err)
 			}
-			rows = append(rows, row)
+			keys = append(keys, key)
 		}
 		if err := result.Err(); err != nil {
 			t.Fatal(err)
 		}
-		return rows
+		slices.Sort(keys)
+		return keys
 	}
 	// Planned once, a lookup may use another index, but nothing that was
 	// looked up may turn into a scan.
@@ -132,26 +132,28 @@ func TestSearchPlannedOnceKeepsEveryViewersPage(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, text := range []string{"star", "sta", "starlight", "star 12"} {
-					arms, err := c.titlePostingArms(viewerCtx, parseSearchQuery(text), []core.MediaType{typ}, false, false, false)
-					if err != nil {
-						t.Fatal(err)
+				// What a viewer may see is asked in this form (judgeMatches).
+				keys := make([]int64, 0, len(titles))
+				for _, title := range titles {
+					if title.Type == typ {
+						keys = append(keys, int64(title.Key))
 					}
-					source := c.renderStoredPostingRanks(viewerCtx, arms, visible, visibleArgs, 24, false)
-					if source.sql == "" {
-						continue
-					}
-					written := "SELECT key,name_rank,score FROM (" + source.sql + ") AS ranked ORDER BY score DESC,name_rank DESC,key"
-					once := store.PlanOnce(c.db, written)
-					want, got := read(written, source.args), read(once, source.args)
-					if !slices.Equal(got, want) {
-						t.Fatalf("%q planned once = %v, as written %v", text, got, want)
-					}
-					compared += len(want)
-					if store.DialectOf(c.db) == store.SQLite {
-						if want, got := scans(written, source.args), scans(once, source.args); !slices.Equal(got, want) {
-							t.Fatalf("%q planned once scans %q, as written %q", text, got, want)
-						}
+				}
+				raw, err := json.Marshal(keys)
+				if err != nil {
+					t.Fatal(err)
+				}
+				written := c.judgeSQL(visible)
+				once := store.PlanOnce(c.db, written)
+				args := append([]any{string(raw)}, visibleArgs...)
+				want, got := read(written, args), read(once, args)
+				if !slices.Equal(got, want) {
+					t.Fatalf("planned once = %v, as written %v", got, want)
+				}
+				compared += len(want)
+				if store.DialectOf(c.db) == store.SQLite {
+					if want, got := scans(written, args), scans(once, args); !slices.Equal(got, want) {
+						t.Fatalf("planned once it scans %q, as written %q", got, want)
 					}
 				}
 			})

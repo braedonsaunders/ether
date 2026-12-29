@@ -103,6 +103,7 @@ type accountPacer struct {
 	learned                                         *lru.Cache[answerKey, learnedAnswer]
 	acquiring                                       map[string]*hashOwner
 	keepSends                                       map[string]time.Time
+	known                                           atomic.Pointer[keepKnown]
 	api                                             APICallStats
 	onPause                                         func(*accountPacer, time.Time, bool)
 	onAddPause                                      func()
@@ -320,6 +321,41 @@ func (p *accountPacer) reserve(ctx context.Context, add bool) (admission, func()
 	}
 }
 
+// addReady is what reserve would refuse a Keep add with now. It takes
+// nothing: the add asks again when it leaves.
+func (p *accountPacer) addReady(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.clock().Before(p.until) {
+		return fmt.Errorf("%w: %w", p.throttleErrorAt(p.until), core.ErrBudgetExhausted)
+	}
+	if p.waiting > 0 || p.foreground > 0 || p.background > 0 {
+		return core.ErrWaitingForSlot
+	}
+	var next time.Time
+	if p.pacesRDAdds() {
+		state, err := p.keepRDState(ctx, &admission{})
+		if err != nil {
+			return err
+		}
+		if keepOwnPaced(ctx) {
+			return nil
+		}
+		for _, times := range state.windows() {
+			*times = slices.Clone(*times)
+		}
+		next = state.reserveWithin(p.clock(), p.rdAddPace(ctx, true))
+	} else {
+		taken := slices.Clone(p.adds)
+		next = p.windowAt(p.clock(), true, true, nil)
+		p.adds = taken
+	}
+	if next.IsZero() {
+		return nil
+	}
+	return &core.SourceCooldownError{Account: p.kind, Until: next, Cause: core.ErrWaitingForSlot}
+}
+
 // windowAt reserves a request or returns the earliest free slot, recording
 // the place taken in slot. The default budget is 132/min against Real-Debrid's
 // documented 250/min. Background calls can use at most a third of either
@@ -460,6 +496,7 @@ func (p *accountPacer) throttleErrorAt(until time.Time) error {
 func pacedCall[T any](ctx context.Context, p *accountPacer, r apiRequest, add bool, request func(context.Context, apiRequest) (T, error)) (T, error) {
 	var zero T
 	r.pace, r.paced = p, true
+	keepWholeOf(ctx).ask()
 	if _, bounded := core.DebridPlaybackDeadline(ctx); !bounded {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, providerOpTimeout)

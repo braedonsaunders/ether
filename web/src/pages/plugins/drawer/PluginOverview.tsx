@@ -593,6 +593,61 @@ function formatUpcomingWhen(ev: PluginLiveEventSummary): string {
   return formatDateTime(d);
 }
 
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function broadcastMentioned(existingText: string, name: string): boolean {
+  if (!existingText || !name) return false;
+  const escaped = escapeRegExp(name.trim());
+  if (!escaped) return false;
+  return new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, "i").test(existingText);
+}
+
+function formatBroadcastSummary(ev: PluginLiveEventSummary, existingText: string): string {
+  const list = ev.broadcasts ?? [];
+  if (list.length === 0) return "";
+  const collect = (kind: string) => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const b of list) {
+      if ((b.kind ?? "").toLowerCase() !== kind) continue;
+      const name = b.name.trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(name);
+    }
+    return out;
+  };
+  const ranked: string[] = [];
+  const seen = new Set<string>();
+  const push = (names: string[]) => {
+    for (const name of names) {
+      const key = name.toLowerCase();
+      if (seen.has(key) || broadcastMentioned(existingText, name)) continue;
+      seen.add(key);
+      ranked.push(name);
+      if (ranked.length >= 2) return;
+    }
+  };
+  push(collect("tv"));
+  if (ranked.length < 2) push(collect("stream"));
+  if (ranked.length === 0) {
+    for (const b of list) {
+      const name = b.name.trim();
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (seen.has(key) || broadcastMentioned(existingText, name)) continue;
+      seen.add(key);
+      ranked.push(name);
+      if (ranked.length >= 2) break;
+    }
+  }
+  return ranked.join(" / ");
+}
+
 function orderedCompetitors(ev: PluginLiveEventSummary) {
   const list = ev.competitors ?? [];
   if (list.length !== 2) return list;
@@ -692,6 +747,13 @@ function LiveEventsNow({
           const watch = ev.watch ?? [];
           const watchOpen = watch.length > 0 && openWatch.has(ev.id);
           const watchLabel = tn(ev.watchCount, "{count} watch target", "{count} watch targets");
+          const statusText =
+            ev.status.state === "in"
+              ? ev.status.detail || t("Live")
+              : ev.status.state === "delayed"
+                ? ev.status.detail || t("Delayed")
+                : formatUpcomingWhen(ev);
+          const broadcast = formatBroadcastSummary(ev, statusText);
           return (
             <li
               key={ev.id}
@@ -707,13 +769,14 @@ function LiveEventsNow({
                   {ev.status.state === "in" ? (
                     <span className="inline-flex items-center gap-1.5 text-xs font-medium text-success">
                       <span className="size-1.5 rounded-full bg-success" aria-hidden />
-                      {ev.status.detail || t("Live")}
+                      {statusText}
                     </span>
                   ) : ev.status.state === "delayed" ? (
-                    <Badge variant="warning">{ev.status.detail || t("Delayed")}</Badge>
+                    <Badge variant="warning">{statusText}</Badge>
                   ) : (
-                    <span className="text-xs text-fg-muted">{formatUpcomingWhen(ev)}</span>
+                    <span className="text-xs text-fg-muted">{statusText}</span>
                   )}
+                  {broadcast ? <span className="text-xs text-fg-subtle">· {broadcast}</span> : null}
                 </div>
                 {watch.length > 0 ? (
                   <button
@@ -791,7 +854,12 @@ function LiveEventsNow({
   }
 
   return (
-    <DashboardPanel title={t("Live now")} icon={<Radio size={16} />} actions={actions}>
+    <DashboardPanel
+      title={t("Live now")}
+      icon={<Radio size={16} />}
+      actions={actions}
+      className="[&>header]:flex-wrap [&>header]:gap-y-2 [&>header]:py-2 [&>header>h3]:max-w-full [&>header>h3]:shrink-0 [&>header>h3]:whitespace-normal"
+    >
       {body}
     </DashboardPanel>
   );
@@ -885,22 +953,29 @@ function LiveTVNow({ detail, onClose }: { detail: PluginDetail; onClose: () => v
         setSource(src);
         if (!src) return;
         const now = new Date();
-        const to = new Date(now.getTime() + 3 * 3600_000);
-        const [channels, guide] = await Promise.all([
-          apiFetch<LiveChannel[]>("/livetv/channels"),
-          apiFetch<Programme[]>(
-            `/livetv/guide?from=${encodeURIComponent(now.toISOString())}&to=${encodeURIComponent(to.toISOString())}`,
-          ).catch(() => [] as Programme[]),
-        ]);
+        const until = new Date(now.getTime() + 3 * 3600_000);
+        const channels = await apiFetch<LiveChannel[]>("/livetv/channels");
+        const mine = channels
+          .filter((c) => c.sourceId === src.id && c.enabled)
+          .sort((a, b) => Number(a.number) - Number(b.number));
+        if (!mine.length) {
+          if (live) setRows([]);
+          return;
+        }
+        const ids = mine
+          .slice(0, 64)
+          .map((c) => c.id)
+          .join(",");
+        const guide = await apiFetch<Programme[]>(
+          `/livetv/guide?from=${encodeURIComponent(now.toISOString())}&until=${encodeURIComponent(until.toISOString())}&channels=${encodeURIComponent(ids)}`,
+          { method: "POST" },
+        ).catch(() => [] as Programme[]);
         const byChannel = new Map<string, Programme[]>();
         for (const p of guide) {
           const list = byChannel.get(p.channelId) ?? [];
           list.push(p);
           byChannel.set(p.channelId, list);
         }
-        const mine = channels
-          .filter((c) => c.sourceId === src.id && c.enabled)
-          .sort((a, b) => Number(a.number) - Number(b.number));
         const out: GuideChannel[] = [];
         for (const c of mine) {
           const progs = (byChannel.get(c.id) ?? []).sort((a, b) => a.start.localeCompare(b.start));

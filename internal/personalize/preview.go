@@ -41,7 +41,7 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 	}
 	// Like the apps, take the published availability. Judging each stored
 	// release here took 45 s after an update that changed the verdicts.
-	ctx = reqmemo.With(core.WithPublishedAvailability(core.WithLocalResponse(ctx)))
+	ctx = core.WithUnhurriedRows(reqmemo.With(core.WithPublishedAvailability(core.WithLocalResponse(ctx))))
 	ctx, user, hc, err := e.previewContext(ctx, viewer, key, req.Page, req.At)
 	if err != nil {
 		return nil, err

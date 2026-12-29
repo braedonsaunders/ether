@@ -479,6 +479,9 @@ func headerValue(headers map[string]string, name string) string {
 // 404 (never 403) so its existence does not leak; missing credentials
 // answer 401 with a Basic challenge so readers prompt for one.
 func writeAuthError(w http.ResponseWriter, err error) {
+	if frontend.SignInUnanswered(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, errRateLimited):
 		w.Header().Set("Retry-After", "900")

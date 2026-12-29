@@ -1,6 +1,15 @@
 import { ConsoleAvatar } from "../../components/ConsoleImage";
-import { Button, EmptyState, Input, Select, Skeleton, cn, toast } from "@braedonsaunders/appkit-ui";
-import { useState } from "react";
+import {
+  Button,
+  Checkbox,
+  EmptyState,
+  Input,
+  Select,
+  Skeleton,
+  cn,
+  toast,
+} from "@braedonsaunders/appkit-ui";
+import { useEffect, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -34,6 +43,7 @@ import { useAsync, useMediaQuery } from "../../lib/hooks";
 import type { EtherUser } from "../../lib/types";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 import { isActiveViewer, isPlexSource, KidBadge, LifecycleBadges, lifecycleOf } from "./lifecycle";
+import { BulkViewerBar } from "./BulkViewers";
 import { ViewerGroups } from "./ViewerGroups";
 import { AddViewerDrawer } from "./ManageViewers";
 import { ImportPlexViewersDrawer } from "./ImportPlexViewersDrawer";
@@ -43,6 +53,9 @@ import Admins from "./Administrators";
 import { WatchlistAlerts } from "./sections/WatchlistDefaults";
 import "../../components/paged-table-toolbar.css";
 import "./people.css";
+
+/** The viewers checked on the People list, for the actions in the page header. */
+type Selection = { viewers: Viewer[]; clear: () => void; reload: () => void };
 
 type PeopleFilter = "all" | "active" | "paused" | "plex";
 
@@ -82,6 +95,7 @@ export default function ViewersList({ tab = "people" }: { tab?: ViewersTab }) {
   const [syncing, setSyncing] = useState(false);
   const [importing, setImporting] = useState(false);
   const [version, setVersion] = useState(0);
+  const [selection, setSelection] = useState<Selection | null>(null);
   const syncPlex = async () => {
     setSyncing(true);
     try {
@@ -135,7 +149,13 @@ export default function ViewersList({ tab = "people" }: { tab?: ViewersTab }) {
       active={tab === "access" && !hasAccess ? "people" : tab}
       tabHref={tabHref}
       actions={
-        tab === "people" ? (
+        tab === "people" && selection ? (
+          <BulkViewerBar
+            selected={selection.viewers}
+            onClear={selection.clear}
+            onChange={selection.reload}
+          />
+        ) : tab === "people" ? (
           <ResponsiveActions
             primary={
               <Button size="sm" onClick={() => setAdding(true)}>
@@ -154,7 +174,7 @@ export default function ViewersList({ tab = "people" }: { tab?: ViewersTab }) {
     >
       {tab === "people" && (
         <>
-          <People key={version} />
+          <People key={version} onSelection={setSelection} />
           <AddViewerDrawer
             open={adding}
             onClose={() => setAdding(false)}
@@ -196,7 +216,7 @@ function limitsSummary(u: EtherUser | undefined): string {
 
 const DEFAULT_PEOPLE_SORT: PagedTableSort = { key: "name", dir: "asc" };
 
-function People() {
+function People({ onSelection }: { onSelection: (selection: Selection | null) => void }) {
   const isPhone = useMediaQuery("(max-width: 767px)");
   const navigate = useNavigate();
   const plexConnected = useAppOptional()?.boot.plexEnabled !== false;
@@ -207,6 +227,10 @@ function People() {
   const state = useAsync(() => loadViewers(true), []);
   // Limits come from the user records; the list still works without them.
   const users = useAsync(() => api.users().catch(() => [] as EtherUser[]), []);
+  // Bulk actions are the owner's, on a screen wide enough for the checkboxes.
+  const administrator = Boolean(useAppOptional()?.boot.admins);
+  const canSelect = !isPhone && !administrator;
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
   const byId = new Map((users.data ?? []).map((u) => [u.id, u]));
   const viewers = state.data ?? [];
   const isPaused = (v: Viewer) => lifecycleOf(v).paused;
@@ -236,6 +260,31 @@ function People() {
         ]
       : []),
   ];
+  const selectable = filtered.filter((v) => !v.isOwner);
+  const selected = viewers.filter((v) => selectedIds.has(v.id));
+  const allSelected = selectable.length > 0 && selectable.every((v) => selectedIds.has(v.id));
+  const toggle = (id: number) =>
+    setSelectedIds((ids) => {
+      const next = new Set(ids);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+  const toggleAll = () =>
+    setSelectedIds(allSelected ? new Set() : new Set(selectable.map((v) => v.id)));
+  const reload = () => {
+    void state.reload();
+    void users.reload();
+  };
+  useEffect(() => {
+    onSelection(
+      canSelect && selected.length > 0
+        ? { viewers: selected, clear: () => setSelectedIds(new Set()), reload }
+        : null,
+    );
+    // The selection only changes with the checked viewers and the loaded list.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canSelect, selectedIds, state.data]);
+  useEffect(() => () => onSelection(null), [onSelection]);
   const phoneFilterActive =
     status !== "active" ||
     sort?.key !== DEFAULT_PEOPLE_SORT.key ||
@@ -420,6 +469,32 @@ function People() {
             }
             labels={pagedTableLabels({ searchPlaceholder: t("Search viewers…") })}
             columns={[
+              ...(canSelect
+                ? [
+                    {
+                      key: "select",
+                      header: (
+                        <Checkbox
+                          aria-label={t("Select every viewer in this list")}
+                          checked={allSelected}
+                          disabled={selectable.length === 0}
+                          onChange={toggleAll}
+                        />
+                      ),
+                      mobileRole: "hide" as const,
+                      cell: (v: Viewer) =>
+                        v.isOwner ? null : (
+                          <Checkbox
+                            aria-label={t("Select {name}", { name: viewerName(v) })}
+                            checked={selectedIds.has(v.id)}
+                            onChange={() => toggle(v.id)}
+                            // Ticking the box doesn't open the viewer like the row does.
+                            onClick={(e) => e.stopPropagation()}
+                          />
+                        ),
+                    },
+                  ]
+                : []),
               {
                 key: "name",
                 header: t("Viewer"),

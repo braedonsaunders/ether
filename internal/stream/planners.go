@@ -1029,7 +1029,8 @@ func (b *builder) planRAROrdered(ctx context.Context, vols []*postedFile) (*plan
 		setBytes += int64(n-2) * vols[1].Size()
 	}
 	_, hasMovieHint := b.rel.doc.MovieHint()
-	if main == nil || main.Encrypted || (hasMovieHint && rarVideoFileCount(v0.Files) > 1) || b.startsWithRAR(ctx, vols[0], main) || !main.SplitAfter || main.SplitBefore || main.UnpackedSize <= 0 || main.UnpackedSize*2 < setBytes {
+	want, named := b.rel.doc.MemberHint()
+	if main == nil || named && main.Name != want.Name || main.Encrypted || (hasMovieHint && rarVideoFileCount(v0.Files) > 1) || b.startsWithRAR(ctx, vols[0], main) || !main.SplitAfter || main.SplitBefore || main.UnpackedSize <= 0 || main.UnpackedSize*2 < setBytes {
 		for _, k := range []int{1, n - 1} {
 			if k <= 0 || k >= n {
 				continue
@@ -1042,7 +1043,7 @@ func (b *builder) planRAROrdered(ctx context.Context, vols []*postedFile) (*plan
 				return nil, err
 			}
 		}
-		// The video is not a single member spanning the set from volume 1
+		// The wanted video is not a single member spanning the set from volume 1
 		// (or volume 1 has no video): read every volume's headers.
 		return b.rarFullScan(ctx, vols)
 	}
@@ -1647,6 +1648,14 @@ func (b *builder) planZIP(ctx context.Context, vols []*postedFile) (*plan, error
 // (nzb.MetaEpisode), when it names one. A member that is not that episode is
 // never played in its place.
 func (b *builder) chooseMember(members []archive.Member) *archive.Member {
+	if want, ok := b.rel.doc.MemberHint(); ok {
+		for _, m := range members {
+			if m.Name == want.Name {
+				return &m
+			}
+		}
+		return nil
+	}
 	if movie, ok := b.rel.doc.MovieHint(); ok {
 		var features []archive.Member
 		var maxSize int64
@@ -2091,6 +2100,7 @@ func (b *builder) unknownFilesExcept(skip map[*postedFile]bool, limit int) []*po
 // fast without downloading every volume's first segment.
 func (b *builder) identifyObfuscated(ctx context.Context) error {
 	b.missingProbeHeads = make(map[*postedFile]error)
+	b.unreadHeads = make(map[*postedFile]error)
 	b.probedTailNumbers = make(map[slotRef]tailNumber)
 	unknown := b.unknownFiles()
 	if len(unknown) == 0 {
@@ -2353,6 +2363,11 @@ func (b *builder) probeVolumeHeads(ctx context.Context, files []*postedFile) []v
 	if b.missingProbeHeads != nil && ctx.Err() == nil {
 		for i, pr := range probes {
 			pf := files[i]
+			if pr.err != nil && !IsRejection(pr.err) {
+				b.unreadHeads[pf] = pr.err
+			} else {
+				delete(b.unreadHeads, pf)
+			}
 			if pr.err == nil {
 				delete(b.missingProbeHeads, pf)
 			} else if pf.msgID(0) != "" && isMissing(pr.err) && !errors.Is(pr.err, ErrCorrupt) {

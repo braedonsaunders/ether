@@ -144,7 +144,7 @@ const postgresChunkLockWait = 100 * time.Millisecond
 // time, one of them is always in its way. Once it has given way to them a few times it
 // takes the titles first as well.
 var titleSteps = map[string]bool{
-	"catalog_search_rank": true, "catalog_search_writer_fold": true, "catalog_tally_pending": true, "catalog_tally_unaired": true,
+	"catalog_tally_pending": true, "catalog_tally_unaired": true,
 	"catalog_franchise_known": true, "collections_release_counts": true,
 }
 

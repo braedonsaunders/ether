@@ -663,6 +663,7 @@ const (
 	IndexerSkipReasonFiltered         = "The search filters left out this source."
 	IndexerSkipReasonTorrentOnly      = "This search only includes torrent sources."
 	IndexerSkipReasonUsenetOnly       = "This search only includes Usenet sources."
+	IndexerSkipReasonNotChosen        = "The settings for where releases may come from leave out this source."
 	IndexerSkipReasonDisabled         = "This source was turned off."
 	IndexerSkipReasonCategory         = "This source doesn't support the requested category."
 	IndexerSkipReasonBudget           = "Background searches have reached their request limit."

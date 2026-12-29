@@ -498,29 +498,36 @@ func (f *Fetcher) hedgeLimit() int {
 	defer f.mu.RUnlock()
 	slots := 0
 	for _, p := range f.pools {
-		if !p.cfg.Backfill {
+		if !p.paid() {
 			slots += p.sem.stats().Size
 		}
 	}
 	return max(1, slots/f.live.policy.slotsPerHedge)
 }
 
+// paid reports an account on which every article costs: a reserve, or one that the owner
+// marked as paid by the gigabyte. That one is read ahead like any other when there is no
+// other, but what asks for one article twice goes by the owner's mark.
+func (p *pool) paid() bool {
+	return p.cfg.Backfill || p.cfg.Metered || p.byTheGigabyte.Load()
+}
+
 // hedgeTarget reserves a spare live slot for a hedge: another provider in the
 // usual order first, then the primary's own pool. Block accounts qualify only
 // when the primary path has already fallen back to one.
 func (f *Fetcher) hedgeTarget(id string, primary *pool, hint *core.ProviderMissHint, blocksWindow, blockThroughput, primaryOnly, unmeteredOnly bool) *pool {
-	if primary != nil && (primary.cfg.Backfill || primary.cfg.Metered) && blockThroughput {
+	if primary != nil && primary.paid() && blockThroughput {
 		// A block account engaged for speed must not start a second block
 		// transfer. The existing hedge can still use a regular account.
 		primary = nil
 	}
 	known := f.misses.get(id)
-	backfill := !unmeteredOnly && primary != nil && primary.cfg.Backfill
+	backfill := !unmeteredOnly && primary != nil && primary.paid()
 	minSamples := f.live.policy.minSamples
 	if !primaryOnly {
 		pools, balanced := f.orderSnapshot()
 		for _, p := range demoteMissed(hint, pools, balanced) {
-			if p == primary || ((p.cfg.Backfill || p.cfg.Metered) && !backfill) || slices.Contains(known, p.key) {
+			if p == primary || (p.paid() && !backfill) || slices.Contains(known, p.key) {
 				continue
 			}
 			if hint != nil && hint.LacksWholeFile(p.key) {
@@ -531,7 +538,7 @@ func (f *Fetcher) hedgeTarget(id string, primary *pool, hint *core.ProviderMissH
 			}
 		}
 	}
-	if primary != nil && (!(primaryOnly || unmeteredOnly) || (!primary.cfg.Backfill && !primary.cfg.Metered)) &&
+	if primary != nil && (!(primaryOnly || unmeteredOnly) || !primary.paid()) &&
 		!slices.Contains(known, primary.key) && primary.reserveHedge(minSamples, blocksWindow) {
 		return primary
 	}

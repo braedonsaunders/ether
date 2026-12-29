@@ -21,6 +21,7 @@ type deviceSwitch struct {
 	cancel         context.CancelCauseFunc
 	previous       map[string]bool
 	yielded        atomic.Bool
+	asked          atomic.Int64 // how long providers were asked for their open connections (recheckLogin)
 }
 
 func switchConflicts(oldUser int64, old core.ClientCaps, userID int64, caps core.ClientCaps) bool {
@@ -143,10 +144,7 @@ func (tx *deviceSwitch) dropPrevious(ctx context.Context, account string) bool {
 			}
 			if account != "" {
 				old.mu.Lock()
-				matches := providerSourceID(old.info.Channel, old.inputSource) == account
-				if serving := old.servingProviderLocked(); serving != nil {
-					matches = matches || serving.active.loginKey.source == account
-				}
+				matches := old.holdsAccountLocked(account)
 				old.mu.Unlock()
 				if !matches {
 					continue
@@ -175,7 +173,7 @@ func (tx *deviceSwitch) commit(ctx context.Context, ss *session, archive *catchU
 		s.mu.Unlock()
 		return core.ErrNotFound
 	}
-	ss.ready = true
+	ss.ready, ss.readyAt = true, s.o.Now()
 	ss.catchUp = archive
 	vela := ss.velaLive
 	ss.mu.Unlock()

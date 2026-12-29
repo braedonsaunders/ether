@@ -18,8 +18,9 @@ import (
 var errBroadcastFirstMediaPending = fmt.Errorf("broadcast still waiting for first media: %w", core.ErrNotAvailable)
 
 // awaitBroadcastCushion waits for playable media before returning a tune URL.
-// Handovers can gather a larger buffer while the previous rendition plays.
-func awaitBroadcastCushion(ctx context.Context, lease *broadcastLease, firstPlayable bool, minSegments int) error {
+// Handovers can gather a larger buffer while the previous rendition plays. An
+// Apple player gets a whole target: on a quarter second it starts late or not at all.
+func awaitBroadcastCushion(ctx context.Context, lease *broadcastLease, firstPlayable, apple bool, minSegments int) error {
 	index, err := lease.renditionOutput(false)
 	if err != nil {
 		return err
@@ -31,6 +32,8 @@ func awaitBroadcastCushion(ctx context.Context, lease *broadcastLease, firstPlay
 		if lease.broadcast.pictureNow().quickStart {
 			targets = 2
 		}
+	} else if apple {
+		targets = 1
 	}
 	firstLimit := max(12*time.Second, segment*4)
 	cushionLimit := max(3*time.Second, segment*time.Duration(targets)+2*time.Second)

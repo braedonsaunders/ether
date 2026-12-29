@@ -3,13 +3,16 @@ package availability
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -17,6 +20,12 @@ import (
 type selectiveValidator struct {
 	r      *resolver.Service
 	verify func(ep core.Title, r core.Release) error
+	// sources is who may serve the searches.
+	sources *core.SourcePolicy
+}
+
+func (v selectiveValidator) EvidenceSources(context.Context, *core.Title) *core.SourcePolicy {
+	return v.sources
 }
 
 func (v selectiveValidator) FeedCandidate(ctx context.Context, t *core.Title, r core.Release) (core.Release, string, error) {
@@ -48,7 +57,7 @@ func TestRevealSeason(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res := resolver.New(nil, nil, nil, cfg, resolver.Options{})
+	res := resolver.New(nil, nil, nil, cfg, resolver.Options{Now: func() time.Time { return now }})
 	defer res.Close()
 
 	seedShow := func(tmdbID int64, name string, eps []core.Title) core.RatingKey {
@@ -148,9 +157,9 @@ func TestRevealSeason(t *testing.T) {
 			}, nil
 		case "Cunk on Cinema":
 			return []core.Release{
-				{ID: "cunk-e02", Name: "Cunk.on.Cinema.S01E02.1080p.WEB-DL.x264", Protocol: core.ProtocolTorrent, InfoHash: "hashe02", Indexer: "Tor", Size: 2 << 30},
+				{ID: "cunk-e02", Name: "Cunk.on.Cinema.S01E02.1080p.WEB-DL.x264-QUAY", PubDate: now, Protocol: core.ProtocolTorrent, InfoHash: "hashe02", Indexer: "Tor", Size: 2 << 30},
 				{ID: "cunk-pack", Name: "Cunk.on.Cinema.S01.1080p.WEB-DL.x264", Protocol: core.ProtocolTorrent, InfoHash: "hashpack", Indexer: "Tor", Size: 8 << 30},
-				{ID: "cunk-e04-nzb", Name: "Cunk.on.Cinema.S01E04.1080p.WEB-DL.x264", Protocol: core.ProtocolUsenet, Indexer: "NZB", Size: 2 << 30},
+				{ID: "cunk-e04-nzb", Name: "Cunk.on.Cinema.S01E04.1080p.WEB-DL.x264-QUAY", PubDate: now, Protocol: core.ProtocolUsenet, Indexer: "NZB", Size: 2 << 30},
 			}, nil
 		default:
 			return nil, nil
@@ -185,7 +194,8 @@ func TestRevealSeason(t *testing.T) {
 		}
 	}
 	val := selectiveValidator{
-		r: res,
+		r:       res,
+		sources: core.NewSourcePolicy(nil, "", &core.ReleaseSources{Indexers: []string{"tor", "nzb"}}),
 		verify: func(ep core.Title, r core.Release) error {
 			if ep.Key == core.EpisodeKey(100, 1, 4) && r.ID == "cunk-e04-nzb" {
 				return nil
@@ -232,11 +242,51 @@ func TestRevealSeason(t *testing.T) {
 	svc.bg.Wait()
 	svc.Close()
 
+	// Where only Usenet may serve, no account is asked about the torrents that a
+	// named add-on lists beside its NZBs.
+	quietShow := seedShow(500, "Quiet House", []core.Title{
+		{Season: 1, Episode: 1, Title: "One", Released: now.Add(-2 * 24 * time.Hour)},
+		{Season: 1, Episode: 2, Title: "Two", Released: now.Add(5 * 24 * time.Hour)},
+	})
+	var addon revealAddon
+	indexers := newznab.NewManager(nil, []config.Indexer{{ID: "plugin:a", Name: "A", Kind: config.IndexerKindAddon, Plugin: "a", Protocol: "torrent", Enabled: true}},
+		newznab.Options{Backend: func(config.Indexer) (newznab.Backend, error) { return &addon, nil }})
+	defer indexers.Close()
+	limited := val
+	limited.sources = core.NewSourcePolicy(nil, "", &core.ReleaseSources{From: core.SourcesUsenet, Indexers: []string{"plugin:a"}})
+	quiet, err := New(Deps{DB: db, Config: func() config.Config { return cfg }, Feeds: &fakeFeeds{}, Catalog: cat, Validator: limited, PackFiles: packFiles,
+		Now: func() time.Time { return now },
+		Search: func(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
+			// In the background an add-on serves what it answered a viewer.
+			all := req
+			all.Sources = nil
+			if rows, err := indexers.Search(context.Background(), all); err != nil || len(rows) != 1 {
+				t.Errorf("a viewer finds %d, %v", len(rows), err)
+			}
+			return indexers.Search(ctx, req)
+		},
+		CacheCheck: func(_ context.Context, hashes []string) (map[string]bool, bool) {
+			t.Errorf("an account is asked about %v", hashes)
+			return nil, true
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	quiet.RevealTitleSeason(quietShow)
+	quiet.bg.Wait()
+	quiet.Close()
+	if addon.asked.Load() == 0 {
+		t.Error("the add-on was not asked")
+	}
+
 	// One season search per eligible season; still-hidden episodes then get
 	// bounded per-episode lookups (Weekly Noise's unverified E02/E03).
 	mu.Lock()
 	seasonSearches, episodeSearches := 0, 0
 	for _, req := range searches {
+		if req.Sources != val.sources {
+			t.Errorf("season %d episode %d of %s asks whom the profile does not name", req.Season, req.Episode, req.Title)
+		}
 		if req.Episode == 0 {
 			seasonSearches++
 		} else {
@@ -260,10 +310,11 @@ func TestRevealSeason(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cunkPage.Items) != 4 {
-		t.Fatalf("expected E01..E04 visible in Cunk S01, got %d (%+v)", len(cunkPage.Items), cunkPage.Items)
+	// E03 is only in a pack, and a pack shows no episode before its day.
+	if len(cunkPage.Items) != 3 {
+		t.Fatalf("expected E01, E02 and E04 visible in Cunk S01, got %d", len(cunkPage.Items))
 	}
-	for i, wantEp := range []int{1, 2, 3, 4} {
+	for i, wantEp := range []int{1, 2, 4} {
 		if cunkPage.Items[i].Episode != wantEp {
 			t.Fatalf("item[%d] episode=%d want %d", i, cunkPage.Items[i].Episode, wantEp)
 		}
@@ -274,7 +325,7 @@ func TestRevealSeason(t *testing.T) {
 
 	// Verified releases are retained for Play/version selection on revealed episodes.
 	svcCheck := newSvc()
-	for _, epNum := range []int{2, 3, 4} {
+	for _, epNum := range []int{2, 4} {
 		ep, err := cat.Get(ctx, core.EpisodeKey(100, 1, epNum))
 		if err != nil {
 			t.Fatal(err)
@@ -398,4 +449,20 @@ func TestSeasonRevealsIdleIncludesLookupAndDirectSeason(t *testing.T) {
 	if x.s.SeasonRevealsIdle() != nil {
 		t.Fatal("finished season checks retained activity")
 	}
+}
+
+// revealAddon lists a torrent for whatever it is asked.
+type revealAddon struct{ asked atomic.Int64 }
+
+func (a *revealAddon) Search(context.Context, core.SearchRequest, func(context.Context, string) error) ([]core.Release, error) {
+	a.asked.Add(1)
+	return []core.Release{{ID: "quiet", GUID: "quiet", Name: "Quiet.House.S01E02.1080p.WEB-DL.x264", Protocol: core.ProtocolTorrent, InfoHash: strings.Repeat("c", 40), Size: 2 << 30}}, nil
+}
+
+func (*revealAddon) FetchNZB(context.Context, core.Release, func(context.Context, string) error) ([]byte, error) {
+	return nil, core.ErrNotFound
+}
+
+func (*revealAddon) ResolveTorrent(_ context.Context, r core.Release, _ func(context.Context, string) error) (core.Release, error) {
+	return r, nil
 }

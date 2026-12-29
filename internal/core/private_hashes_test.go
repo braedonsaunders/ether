@@ -35,6 +35,23 @@ func TestPrivateHashesNoteToParents(t *testing.T) {
 	}
 }
 
+// What is stored takes the room that is left, and that of nothing that was seen.
+func TestStoredPrivateHashesTakeRoomOnly(t *testing.T) {
+	ForgetPrivateHashes()
+	t.Cleanup(ForgetPrivateHashes)
+	NotePrivateHashes(context.Background(), []string{"seen"})
+	var stored []string
+	for i := range maxSeenPrivate - 1 {
+		stored = append(stored, fmt.Sprintf("%040x", i+1))
+	}
+	if !NoteStoredPrivateHashes(stored) || !NoteStoredPrivateHashes([]string{"SEEN", stored[0]}) {
+		t.Fatal("no room")
+	}
+	if NoteStoredPrivateHashes([]string{"another"}) || PrivateHashSeen("another") || !PrivateHashSeen("seen") || !PrivateHashSeen(stored[len(stored)-1]) {
+		t.Error("one that was seen is forgotten for one that is stored")
+	}
+}
+
 // Every note reaches the process-wide record, with or without a record on
 // the context, in any case and spelling; past maxSeenPrivate the oldest
 // hash is forgotten first.

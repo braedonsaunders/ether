@@ -57,7 +57,7 @@ func TestConfirmPlaybackSeesDurableRestrictionBeforeCacheReload(t *testing.T) {
 	}
 	// Bound a regression that waits on the writer, which cannot commit
 	// until this call returns. Uncommitted policy must stay invisible.
-	playCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	playCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	if _, err := policy.ConfirmAdmission(playCtx, friend, false, time.Now()); err != nil {
 		t.Fatalf("restricted admission while writer holds a pending deactivation: %v", err)
@@ -72,6 +72,40 @@ func TestConfirmPlaybackSeesDurableRestrictionBeforeCacheReload(t *testing.T) {
 	}
 	if _, err := users.Authenticate(ctx, "friend-token"); !errors.Is(err, core.ErrUnauthorized) {
 		t.Fatalf("deactivated viewer credential: %v", err)
+	}
+}
+
+// Playback reads the viewer's libraries itself, so it must agree with the
+// viewer record when the owner opens every library over a plex.tv share.
+func TestConfirmPlaybackOpensAllLibrariesOverPlexShare(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	users, err := auth.New(ctx, db, auth.Options{Now: time.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := users.SyncFriends(ctx, []plextv.Friend{{PlexID: 9, Username: "friend", Token: "friend-token", Sections: []string{"1"}}}); err != nil {
+		t.Fatal(err)
+	}
+	friend, err := users.Authenticate(ctx, "friend-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := New(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := *friend
+	all.AllowedLibraries = nil
+	if err := users.UpdateUser(ctx, all); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := policy.ConfirmPlayback(ctx, friend, false, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fresh.AllowedLibraries) != 0 {
+		t.Fatalf("playback still limited to %v", fresh.AllowedLibraries)
 	}
 }
 
@@ -114,7 +148,7 @@ func TestUnrestrictedConfirmSkipsStartupWrite(t *testing.T) {
 	// the epoch read, which opens a fresh SQLite connection (hold has the
 	// idle one) and takes hundreds of milliseconds under -race on a loaded
 	// runner.
-	playCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	playCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	started := time.Now()
 	fresh, err := policy.ConfirmPlayback(playCtx, owner, false, time.Now())

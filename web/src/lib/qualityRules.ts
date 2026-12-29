@@ -590,10 +590,15 @@ export function profileUses(quality: Quality, name: string, names: RuleNames): P
   return out;
 }
 
-/** quality with every reference to profile from pointing at to. */
+/**
+ * quality with every reference to profile from pointing at to, and the word for the server that
+ * what is kept with it gets that one too.
+ */
 export function withProfileRenamed(quality: Quality, from: string, to: string): Quality {
   return {
     ...quality,
+    // An emptied name is refused at its field.
+    ...(to.trim() ? { formerProfiles: [{ from, to }] } : {}),
     default: quality.default === from ? to : quality.default,
     defaultAway: quality.defaultAway === from ? to : quality.defaultAway,
     rules: (quality.rules ?? []).map((r) => (r.profile === from ? { ...r, profile: to } : r)),

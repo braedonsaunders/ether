@@ -49,6 +49,9 @@ func (s *Server) serveWideCardArtwork(w http.ResponseWriter, r *http.Request, ke
 	if backdropImg.Path == "" {
 		return false
 	}
+	if !r.URL.Query().Has(wideDesignParam) {
+		backdropImg.WideVersion = ""
+	}
 	data, ct, err := art.Read(ctx, req, frontend.WideCardArtwork(backdropImg), frontend.ArtworkTransform{Width: width})
 	if err != nil || len(data) == 0 {
 		return false

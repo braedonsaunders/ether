@@ -1629,11 +1629,13 @@ func (b *builder) showcaseWindows() (map[string][]core.Title, bool) {
 	}
 	// Resolve the policy's vote floors before the candidate query opens rows.
 	b.floors()
-	windows, supported, err := catalog.PopularGenreCandidates(b.ctx, genres, b.user.MaxContentRating, 200, func(t core.Title) bool {
-		// The scalar projection omits the release date. Applying the older
-		// title's vote floor here cannot exclude a recently released title
-		// that passes the stricter floor after release facts are hydrated.
-		return b.acclaimed(&t, 1, 7.0) || t.VoteCount == 0 && t.Rating >= 7.0
+	windows, supported, err := b.e.showcases.read(b.ctx, b.showcaseKey(), b.now, func() (map[string][]core.Title, bool, error) {
+		return catalog.PopularGenreCandidates(b.ctx, genres, b.user.MaxContentRating, 200, func(t core.Title) bool {
+			// The scalar projection omits the release date. Applying the older
+			// title's vote floor here cannot exclude a recently released title
+			// that passes the stricter floor after release facts are hydrated.
+			return b.acclaimed(&t, 1, 7.0) || t.VoteCount == 0 && t.Rating >= 7.0
+		})
 	})
 	if err != nil {
 		b.e.log.Debug("personalize: batch showcase windows failed", "err", err)

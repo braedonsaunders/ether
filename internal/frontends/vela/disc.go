@@ -718,6 +718,9 @@ func (i *instance) serveDiscMedia(w http.ResponseWriter, r *http.Request, id, gr
 		return "", false
 	}
 	h, clientID, err := i.discs.Stream(r.Context(), id, grant)
+	if frontend.SignInUnanswered(w, err) {
+		return "", false
+	}
 	if err != nil {
 		http.NotFound(w, r)
 		return "", false

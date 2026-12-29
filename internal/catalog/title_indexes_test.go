@@ -69,7 +69,7 @@ INSERT INTO catalog_titles(key,type,title,show_key,season,episode,released_ts,fe
 	}
 	count := func(when string) {
 		t.Helper()
-		res, err := c.queryAiredCounts(ctx, c.db, time.Now(), []core.RatingKey{show})
+		res, err := c.queryAiredCounts(ctx, c.db, time.Now(), []core.RatingKey{show}, true)
 		if err != nil || res.shows[show].episodes != 2 || res.shows[show].seasons != 1 {
 			t.Fatalf("%s: %+v, %v", when, res.shows[show], err)
 		}
@@ -98,14 +98,14 @@ INSERT INTO catalog_titles(key,type,title,show_key,season,episode,released_ts,fe
 	if err := c.LoadTitleIndexes(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := queryAiredCounts(ctx, c.db, c.db, time.Now(), []core.RatingKey{show}, c.oldIndexedBy); err == nil {
+	if _, err := queryAiredCounts(ctx, c.db, c.db, time.Now(), []core.RatingKey{show}, true, c.oldIndexedBy); err == nil {
 		t.Fatal("the index answers the query; the fixture no longer exercises the second try")
 	}
 	count("with one that does not fit")
 	// The upgrade drops an index after a request has chosen its name, and the
 	// catalogue has forgotten the old indexes by the time the query runs.
 	named := 0
-	res, err := c.queryAiredCountsBy(ctx, c.db, time.Now(), []core.RatingKey{show}, func(index string) string {
+	res, err := c.queryAiredCountsBy(ctx, c.db, time.Now(), []core.RatingKey{show}, true, func(index string) string {
 		hint := c.oldIndexedBy(index)
 		if hint != "" {
 			named++

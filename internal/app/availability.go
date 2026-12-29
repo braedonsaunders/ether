@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -49,7 +51,7 @@ func (a *App) buildAvailability(upgradeState func() availability.FeedUpgradeStat
 			}
 		}
 	}
-	s, err := availability.New(availability.Deps{Settled: a.settled, FeedUpgradeState: upgradeState, Clustered: a.clustered(), DB: a.db, Config: a.cfg.Read, ConfigGeneration: a.cfg.Generation, Feeds: a.indexers, Catalog: a.catalog, Validator: a.resolver,
+	s, err := availability.New(availability.Deps{Settled: a.settled, FeedUpgradeState: upgradeState, Clustered: a.clustered(), DB: a.db, Config: a.cfg.Read, ConfigGeneration: a.cfg.Generation, Feeds: a.indexers, SavedFeeds: a.savedFeeds, Catalog: a.catalog, Validator: a.resolver, OpenFolders: a.openFolders, PendingPlays: func(user int64) []core.RatingKey { return a.state.PendingPlays(user) },
 		CacheCheck: a.debrid.CheckCached, CacheCheckFiles: a.debrid.CheckCachedFiles, CachedRelease: a.debrid.KnownCachedRelease, PackFiles: a.debrid.CachedPackMatcher, Search: availability.IndexerSearch(func(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
 			if a.indexers == nil {
 				return nil, nil
@@ -65,6 +67,7 @@ func (a *App) buildAvailability(upgradeState func() availability.FeedUpgradeStat
 		Logger:                a.log.With("component", "availability"),
 		ReportDiscoveryDemand: reportDiscoveryDemand,
 		ReportSeasonRevisit:   reportSeasonRevisit,
+		FeedsBrought:          a.feedsBrought,
 		// Section and home loads can start policy seeding, then read the
 		// published and provisional evidence while the worker runs.
 		Async: true,
@@ -142,7 +145,31 @@ func (a *App) upgradeAvailabilityFeeds(ctx context.Context, lastUnreadableWarnin
 		}
 		return availability.FeedUpgradeComplete, nil
 	}
-	err = a.withStartupMigrationLock(ctx, func() error {
+	var copied availability.GateCopy
+	for {
+		var inventory *savedSources
+		state, inventory, err = a.switchAvailabilityFeeds(ctx, lastUnreadableWarning, copied)
+		if err != nil || inventory == nil {
+			return state, err
+		}
+		// Outside the lock, which holds up the start of every other server.
+		if copied, err = availability.CopyGate(ctx, a.db, inventory.config, inventory.feeds); err != nil {
+			return state, err
+		}
+	}
+}
+
+type savedSources struct {
+	config config.Config
+	feeds  []core.ReleaseFeed
+}
+
+// switchAvailabilityFeeds does the short part under the lock. It answers with the
+// sources whose gate has to be copied before that.
+func (a *App) switchAvailabilityFeeds(ctx context.Context, lastUnreadableWarning *time.Time, copied availability.GateCopy) (availability.FeedUpgradeState, *savedSources, error) {
+	state := availability.FeedUpgradeWaitingForPeers
+	var uncopied *savedSources
+	err := a.withStartupMigrationLock(ctx, func() error {
 		done, err := availability.FeedPolicyMigrated(ctx, a.db)
 		if err != nil {
 			return err
@@ -195,7 +222,13 @@ func (a *App) upgradeAvailabilityFeeds(ctx context.Context, lastUnreadableWarnin
 
 		runtime := admin.RuntimeSourceConfig(saved)
 		runtime.Indexers = adapters.OrderSourceRows(runtime.Indexers, adapters.PluginSourceRows(records, saved.PluginIndexers, false))
-		if err := availability.MigrateFeedPolicy(ctx, a.db, saved, newznab.FeedPolicySources(runtime.EffectiveIndexers())); err != nil {
+		feeds := newznab.FeedPolicySources(runtime.EffectiveIndexers())
+		err = availability.MigrateFeedPolicy(ctx, a.db, saved, feeds, copied)
+		if errors.Is(err, availability.ErrGateNotCopied) {
+			uncopied = &savedSources{saved, feeds}
+			return nil
+		}
+		if err != nil {
 			return err
 		}
 		if a.pluginsRT == nil {
@@ -204,7 +237,19 @@ func (a *App) upgradeAvailabilityFeeds(ctx context.Context, lastUnreadableWarnin
 		state = availability.FeedUpgradeComplete
 		return nil
 	})
-	return state, err
+	return state, uncopied, err
+}
+
+// savedFeeds are the sources as they are saved, whether or not they run already. An
+// add-on that can't be read is an error.
+func (a *App) savedFeeds(ctx context.Context) ([]core.ReleaseFeed, error) {
+	records, unreadable, err := plugins.LoadSourceUpgradeRecords(ctx, a.db, a.cfg)
+	if err := errors.Join(err, unreadable); err != nil {
+		return nil, err
+	}
+	runtime := admin.RuntimeSourceConfig(a.cfg.Read())
+	runtime.Indexers = adapters.OrderSourceRows(runtime.Indexers, adapters.PluginSourceRows(records, runtime.PluginIndexers, false))
+	return newznab.FeedPolicySources(runtime.EffectiveIndexers()), nil
 }
 
 // A peer may have migrated while this node could not load its plugin host.
@@ -237,6 +282,47 @@ func (a *App) savedVersionCandidates(ctx context.Context, t *core.Title) []core.
 	return a.availability.VersionCandidates(ctx, t)
 }
 
+// openFolders lists the libraries of own folders that every viewer may see.
+func (a *App) openFolders(ctx context.Context) ([]core.LibraryID, error) {
+	if a.libraries == nil || a.users == nil {
+		return nil, nil
+	}
+	libraries, err := a.libraries.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	viewers, err := a.users.Users(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var open []core.LibraryID
+	for _, library := range libraries {
+		if library.Hidden || slices.ContainsFunc(viewers, func(viewer core.User) bool {
+			return !viewer.AllowsLibrary(library.ID) && !slices.Contains(a.expandLocalAllowedLibraries(ctx, viewer.AllowedLibraries, "episode"), library.ID)
+		}) {
+			continue
+		}
+		open = append(open, library.ID)
+	}
+	return open, nil
+}
+
+// episodesByDate reports that every episode is shown on its date.
+func (a *App) episodesByDate() bool {
+	return a.cfg.Read().Availability.ModeFor("show") != config.ModePlayable
+}
+
+func (a *App) savedFilmCopies(ctx context.Context, t *core.Title) []core.Release {
+	if a.availability == nil {
+		return nil
+	}
+	return a.availability.FilmCopies(ctx, t)
+}
+
+func (a *App) filmShown(ctx context.Context, key core.RatingKey) bool {
+	return a.availability != nil && a.availability.FilmShown(ctx, key)
+}
+
 func (a *App) beginReleaseObservation(ctx context.Context, t *core.Title, r core.Release) func(context.Context, core.Release) error {
 	if a.availability == nil {
 		return nil
@@ -256,6 +342,13 @@ func (a *App) invalidatePinVisibility() {
 func (a *App) invalidateRelease(ctx context.Context, id string) {
 	if a.availability != nil {
 		a.availability.Invalidate(ctx, id)
+	}
+}
+
+// copyFailuresForgotten lets playback open copies again that count as whole.
+func (a *App) copyFailuresForgotten(releases []string) {
+	if a.playback != nil {
+		a.playback.ForgetCopyFailures(releases)
 	}
 }
 

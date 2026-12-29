@@ -313,7 +313,7 @@ func TestSavePartCandidatesKeepsWinnerSavedAfterTheRead(t *testing.T) {
 		{name: "same source saved again", winner: old},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
 			if err := s.SavePartResolution(ctx, ref, nil, old); err != nil {
 				t.Fatal(err)

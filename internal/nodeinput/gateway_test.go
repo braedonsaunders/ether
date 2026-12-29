@@ -426,7 +426,7 @@ func TestRemoteProducerProofStaysSeparate(t *testing.T) {
 	f.in.SealInput()
 	<-finished
 	<-sourceExited
-	until := time.Now().Add(time.Second)
+	until := time.Now().Add(2 * time.Minute)
 	for f.g.Reconcile().Pending != 0 && time.Now().Before(until) {
 		time.Sleep(time.Millisecond)
 	}
@@ -437,7 +437,7 @@ func TestRemoteProducerProofStaysSeparate(t *testing.T) {
 		t.Fatal("local input done discarded remote source producer")
 	}
 	remoteRelease()
-	until = time.Now().Add(time.Second)
+	until = time.Now().Add(2 * time.Minute)
 	for f.h.Reconcile() != 0 && time.Now().Before(until) {
 		time.Sleep(time.Millisecond)
 	}

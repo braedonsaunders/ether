@@ -409,8 +409,15 @@ func (s *Service) Cached(ctx context.Context, k core.RatingKey) string {
 // CachedMany batch-loads the current proofs Cached returns, in one read,
 // without network activity or queued work.
 func (s *Service) CachedMany(ctx context.Context, keys []core.RatingKey) map[core.RatingKey]string {
+	out, _ := s.ReadMany(ctx, keys)
+	return out
+}
+
+// ReadMany is CachedMany for who has to tell a title without a proof from one that
+// couldn't be read.
+func (s *Service) ReadMany(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]string, error) {
 	if s == nil || s.db == nil || len(keys) == 0 {
-		return nil
+		return nil, nil
 	}
 	uniq := make([]core.RatingKey, 0, len(keys))
 	seen := make(map[core.RatingKey]struct{}, len(keys))
@@ -425,7 +432,7 @@ func (s *Service) CachedMany(ctx context.Context, keys []core.RatingKey) map[cor
 		uniq = append(uniq, k)
 	}
 	if len(uniq) == 0 {
-		return nil
+		return nil, nil
 	}
 	cutoff := time.Now().Add(-cacheTTL).Unix()
 	out := make(map[core.RatingKey]string, len(uniq))
@@ -451,20 +458,23 @@ func (s *Service) CachedMany(ctx context.Context, keys []core.RatingKey) map[cor
 			AND NOT ` + childGUIDCollision
 	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), query, arg, cutoff)
 	if err != nil {
-		return out
+		return out, err
 	}
+	var unread error
 	for rows.Next() {
 		var key core.RatingKey
 		var guid string
-		if err := rows.Scan(&key, &guid); err == nil {
-			out[key] = guid
+		if err := rows.Scan(&key, &guid); err != nil {
+			unread = err
+			continue
 		}
+		out[key] = guid
 	}
-	if err := rows.Err(); err != nil {
+	if err = errors.Join(unread, rows.Err()); err != nil {
 		slog.Default().Warn("plexguid: cached mappings not fully loaded", "err", err)
 	}
 	_ = rows.Close()
-	return out
+	return out, err
 }
 
 func (s *Service) freshCached(ctx context.Context, k core.RatingKey) (string, bool) {

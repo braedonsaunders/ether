@@ -683,6 +683,23 @@ type Host struct {
 	BrowseBoundary     func(context.Context, time.Time) (time.Time, error)
 	ObserveLineupBuild func(context.Context, func(context.Context) error) error
 	PageFreshness      func() PageFreshness
+	// SavedPageInputs names the libraries and the viewer's limits by what
+	// they are, and the saved layout of Home. The counters of PageFreshness begin anew
+	// with each start, so a page that was saved before is compared with these. Nil keeps
+	// no page beyond the end of the server.
+	SavedPageInputs func(context.Context, *Viewer) (rights, layout string, err error)
+	// SavedPageTitles names, as the database counts them, all changes that can take a title
+	// from a viewer with limits. A saved page with the same name shows nothing they may not
+	// see now, except for ratings that Plex gave since (RatingsSince).
+	SavedPageTitles func(context.Context) (string, error)
+	RatingsSince    func(ctx context.Context, since time.Time, keys []RatingKey) (bool, error)
+	// RatedAbove returns those of keys that have a rating from Plex above maxRating, also one
+	// that doesn't count because the title isn't proven to be the one Plex means.
+	RatedAbove func(ctx context.Context, keys []RatingKey, maxRating string) ([]RatingKey, error)
+	// ShownRows names for each row of a Home that was made before what the owner's layout
+	// has for it now, without its place. One that is not on it any more has no name, and one
+	// that was changed has another. layout is that of SavedPageInputs.
+	ShownRows func(ctx context.Context, viewer *Viewer, ids []string) (names map[string]string, layout string)
 	// StrictViewer reports a viewer with limits or rules of their own, for whom a
 	// change to a title can mean that they may no longer see it. Nil: unknown.
 	StrictViewer func(*Viewer) bool
@@ -721,8 +738,8 @@ func (h Host) Origin(r *http.Request) (clientnet.RequestOrigin, bool) {
 	return clientnet.Origin(r)
 }
 
-// PersonalHomeStore persists one viewer's personalized library list.
-// The body is an opaque JSON document owned by the Media Browser frontend.
+// PersonalHomeStore persists what a frontend shows a viewer first after a start.
+// The body is an opaque JSON document owned by that frontend.
 type PersonalHomeStore interface {
 	LoadPersonalHome(ctx context.Context, protocol string, viewerID int64, config string) ([]byte, error)
 	SavePersonalHome(ctx context.Context, protocol string, viewerID int64, config string, body []byte) error
@@ -735,10 +752,25 @@ type PageFreshness struct {
 	Catalog, Config, Layout, Watch, Favorite, Hidden, Listed, Images, Grants, Accounts, Safety, Libraries, KindSync, Screens uint64
 	LayoutSettings                                                                                                           uint64 // Saved layout changes, separate from generated row content.
 	Availability, EpisodeOrder, PlaybackPins                                                                                 uint64
+	// StepAside moves when a title is hidden, or shown again, because a server of the
+	// owner's that this app sees as well has it. No other input tells of that.
+	StepAside uint64
 	// LibraryRights and AccountAccess are Libraries and Accounts without what
 	// says nothing about who may see what: other titles in a library, a new
 	// picture, another language.
 	LibraryRights, AccountAccess uint64
+	// HomeLook and HomeLimits name, by content, the settings a Home depends on
+	// (config.Config.HomeSettings). Config counts every change to any setting.
+	HomeLook, HomeLimits uint64
+}
+
+// HomeSettings returns HomeLook and HomeLimits. For a host that does not tell them every
+// setting is one of the limits.
+func (f PageFreshness) HomeSettings() (look, limits uint64) {
+	if f.HomeLook|f.HomeLimits == 0 {
+		return 0, f.Config
+	}
+	return f.HomeLook, f.HomeLimits
 }
 
 // VirtualPathGeneration selects the inputs shared by both virtual path indexes.

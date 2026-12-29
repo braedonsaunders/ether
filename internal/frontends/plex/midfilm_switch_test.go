@@ -33,6 +33,10 @@ func (s breakingSource) ReadAt(p []byte, off int64) (int, error) {
 	return s.issue94Source.ReadAt(p, off)
 }
 
+func (s breakingSource) ReadAtContext(_ context.Context, p []byte, off int64) (int, error) {
+	return s.ReadAt(p, off)
+}
+
 type breakingEngine struct {
 	issue94Engine
 	gone *atomic.Pointer[error] // why the first copy can't be opened any more
@@ -85,7 +89,7 @@ func TestPlexGoesOnAtPictureInSameLanguageAfterCopyBreaks(t *testing.T) {
 	}{
 		{"nothing of it arrives", core.ErrPlaybackSourceTimeout, false},
 		{"its host does not answer", fmt.Errorf("debrid: %w: %w", core.ErrSourceUnavailable, core.ErrPrepareSlow), false},
-		{"it arrives too slowly to play", fmt.Errorf("the copy still arrived: %w", core.ErrPlaybackSourceTimeout), false},
+		{"it still arrives", core.ErrPlaybackSourceArriving, true},
 		{"the database is busy", errors.New("database is locked"), true},
 		{"playback is busy", core.ErrJobsBusy, true},
 	} {

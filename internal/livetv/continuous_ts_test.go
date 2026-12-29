@@ -60,7 +60,7 @@ func TestServeContinuousDisconnectReleasesSessionAndProviderSlot(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "video/mp2t")
 		for i := 0; ; i++ {
-			if _, err := fmt.Fprintf(w, "PKT%05d", i); err != nil {
+			if _, err := fmt.Fprintf(w, "PKT\x00%04d", i); err != nil {
 				return
 			}
 			w.(http.Flusher).Flush()
@@ -184,7 +184,7 @@ func TestServeContinuousDisconnectKeepsSessionOpenWithConcurrentReader(t *testin
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "video/mp2t")
 		for i := 0; ; i++ {
-			if _, err := fmt.Fprintf(w, "PKT%05d", i); err != nil {
+			if _, err := fmt.Fprintf(w, "PKT\x00%04d", i); err != nil {
 				return
 			}
 			w.(http.Flusher).Flush()

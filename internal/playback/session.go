@@ -114,6 +114,8 @@ type generation struct {
 	deadRead               atomic.Pointer[sourceRead] // most recent hard stall
 	deadReadAttempt        atomic.Pointer[sourceRead] // most recent attempted recovery
 	backgroundFailover     atomic.Bool                // at most one recovery worker for this source
+	refusalLooked          atomic.Int64               // when another copy was looked for because of a refusal
+	refusal                refusal                    // guarded by mu
 	badReadMarked          atomic.Bool                // record permanent read failure once per source
 	originalRejected       bool                       // guarded by the failover semaphore
 	admissionIndexExtended bool                       // guarded by mu; Android Matroska uses the shared longer window
@@ -303,6 +305,8 @@ type session struct {
 	trials               *debrid.PlayTrials
 	rawTicket            bool // accounting for a raw ticket response that owns its own reader
 	adapterReported      bool
+	appLeftAt            time.Time // when the app dropped a start that nobody took up again; guarded by mu
+	silentCopies         []string  // left out of this start because their server still sends nothing; guarded by mu
 	adapterDeviceName    string
 	adapterDuration      time.Duration
 	rawTicketDuration    time.Duration
@@ -342,6 +346,8 @@ type session struct {
 	clientLinkQuality     string
 	stallObserved         int // guarded by mu; timeline stalls evaluated against delivery
 	timelineEnabled       bool
+	firstBytesNoted       atomic.Bool // the timeline names the first media sent
+	firstPictureNoted     bool        // guarded by mu; and the app's first report that it plays
 	decisionPending       atomic.Bool
 	decisionMu            sync.Mutex
 	decisionTimeline      []TimelineEvent
@@ -375,6 +381,7 @@ type session struct {
 	startupDeadline       time.Time // guarded by mu, survives generation and encoder changes
 	startupReady          bool
 	startupRecovering     bool
+	pickSearched          bool
 	startupFailed         bool
 
 	decisionTracks           plexDecisionTracks // guarded by mu
@@ -420,7 +427,6 @@ type session struct {
 
 	mu                 sync.Mutex
 	preparedOnly       bool
-	abandonedAt        time.Time // when the last caller dropped an unclaimed preparation
 	discPrewarm        bool
 	switchFrom         string // staged source, awaiting the active session handover
 	preparedForPreroll bool
@@ -517,6 +523,7 @@ type session struct {
 	deliverySlowChecks slowSpeedChecks
 	speed              speedTracker
 	clientWrites       speedTracker
+	deliveryTimes      deliveryTimes // for the log
 	delivery           deliveryTracker
 	genSince           time.Time     // when the current generation started serving
 	graceUntil         time.Time     // slow-source checks are ignored before this

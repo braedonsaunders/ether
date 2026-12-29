@@ -248,6 +248,13 @@ func (s *Service) adoptionScope(account, also string) (on, ids []string, known b
 type pendingRemoval struct {
 	taken atomic.Bool
 	refs  int
+	// The rest is guarded by playTrialsMu.
+	kind   string          // provider kind
+	hash   string          // of the item
+	gone   chan struct{}   // set with sent, closed when sent ends
+	claims map[string]bool // the claims whose deletes are pending
+	owner  bool            // the owner asked: a use through any login stops it
+	sent   bool            // the owner's delete left and is not answered yet
 }
 
 // pend marks a delete of id as pending until done is called; a take-up of
@@ -269,12 +276,25 @@ func (a *claimAttempt) pend(id string) (done func()) {
 		s.svc.pendingRemovals[key] = p
 	}
 	p.refs++
+	p.kind, p.hash = s.kind, torrentKey(s.hash)
+	if p.claims == nil {
+		p.claims = map[string]bool{}
+	}
+	p.claims[a.id] = true
+	p.owner = p.owner || a.anyAccount()
 	s.svc.playTrialsMu.Unlock()
 	a.mu.Lock()
 	a.taken = &p.taken
 	a.mu.Unlock()
 	return sync.OnceFunc(func() {
 		s.svc.playTrialsMu.Lock()
+		delete(p.claims, a.id)
+		if p.sent && a.left.Load() {
+			// The owner's delete is answered or given up, within
+			// removalTimeout. Other removals of the item may stay pending.
+			p.sent = false
+			close(p.gone)
+		}
 		if p.refs--; p.refs == 0 && s.svc.pendingRemovals[key] == p {
 			delete(s.svc.pendingRemovals, key)
 		}
@@ -287,14 +307,13 @@ func (a *claimAttempt) pend(id string) (done func()) {
 // playTrialsMu.
 // An unknown account (a provider no longer configured) marks the item's
 // id on every account: keeping too much is the safe side.
+// So does the owner's removal of an item: another login may be the same
+// account.
 func (s *Service) takeUpLocked(key removalKey) {
-	if key.account == "" {
-		for k, p := range s.pendingRemovals {
-			if k.id == key.id {
-				p.taken.Store(true)
-			}
+	for k, p := range s.pendingRemovals {
+		if k.id == key.id && (key.account == "" || p.owner) {
+			p.taken.Store(true)
 		}
-		return
 	}
 	if p := s.pendingRemovals[key]; p != nil {
 		p.taken.Store(true)
@@ -407,8 +426,13 @@ func (a *claimAttempt) markRemoving(ctx context.Context) bool {
 	}
 	done := make(chan bool, 1)
 	var rows int64
-	op := claimOp{kind: "removing", query: `UPDATE debrid_claims SET cleanup_due=0, remove_state=?, remove_started_at=?, revision=revision+1 WHERE claim_id=? AND removed_at=0 AND remove_state IN ('', ?)`,
-		args: []any{removeStarting, a.scope.now().UnixMilli(), a.id, removeDue}, rows: func(n int64) { rows = n },
+	// Recovery compares the stamp with the database clock.
+	stamp, args := `?`, []any{removeStarting, a.scope.now().UnixMilli(), a.id, removeDue}
+	if a.anyAccount() {
+		stamp, args = store.ClockMillisSQL(store.DialectOf(a.scope.w.db)), []any{removeStarting, a.id, removeDue}
+	}
+	op := claimOp{kind: "removing", query: `UPDATE debrid_claims SET cleanup_due=0, remove_state=?, remove_started_at=` + stamp + `, revision=revision+1 WHERE claim_id=? AND removed_at=0 AND remove_state IN ('', ?)`,
+		args: args, rows: func(n int64) { rows = n },
 		after: func(err error) {
 			if err == nil && rows == 1 && s != nil {
 				if wake := s.keepRemovalWake.Load(); wake != nil {
@@ -484,6 +508,9 @@ func (a *claimAttempt) recheck(ctx context.Context, id string, mayRemove func(co
 	if !recorded {
 		return true
 	}
+	if a.confirmed != nil {
+		return a.confirmed(ctx)
+	}
 	// Retry only an unreadable protection answer, before any delete
 	// leaves. Recheck the other conditions under the same intent.
 	for _, delay := range [...]time.Duration{0, 25 * time.Millisecond, 50 * time.Millisecond} {
@@ -521,6 +548,10 @@ func (a *claimAttempt) adoptionRecorded(ctx context.Context, id string) bool {
 	err := s.w.db.QueryRowContext(ctx, q, args...).Scan(&n)
 	return err != nil || n > 0
 }
+
+// anyAccount reports a removal that rules out no record by its account: the
+// owner's, of an item of unknown history. Two logins can be one account.
+func (a *claimAttempt) anyAccount() bool { return a.scope.purpose == string(reasonOwnerConfirmed) }
 
 // adoptionQuery is adoptionRecorded's read: two lookups, the torrents
 // searched by hash (every write that stores a torrent id sets checked_at,
@@ -576,28 +607,64 @@ func (a *claimAttempt) settleKept() {
 // account's pacing and any retry wait, right before the client sends it.
 type removeGuardKey struct{}
 
+// removeGuard is that check (sends: for the delete itself, not a read on
+// its way), and leave, which follows it only where the delete is sent.
+type removeGuard struct {
+	check func(sends bool) bool
+	leave func() bool
+}
+
 // errRemovalKept is a delete the last check stopped before it was sent.
 var errRemovalKept = errors.New("debrid: removal kept at the last check")
 
-// lastCheck carries the checks that wait for nothing (the window, sharing,
-// a Play's use or take-up) to the request that deletes the item.
+// lastCheck carries the window, sharing and take-up checks to the send.
+// Only an owner-confirmed removal also reads fresh membership here, once,
+// for the delete itself.
 func (a *claimAttempt) lastCheck(ctx context.Context, reason claimReason, id string) context.Context {
-	wire := context.WithValue(ctx, removeGuardKey{}, func() bool {
+	check := func(sends bool) bool {
 		if a.ownsIntent() && (ctx.Err() != nil || a.closing()) {
 			return false // interrupted: nothing leaves, the record stays
 		}
+		if a.confirmed != nil && reason != reasonOwnerConfirmed {
+			return false
+		}
+		if a.confirmed != nil && sends {
+			// The account's slot is held meanwhile.
+			short, cancel := context.WithTimeout(ctx, lastCheckTimeout)
+			defer cancel()
+			if !a.confirmed(short) {
+				return false
+			}
+		}
 		return snapshotRemoval(ctx, a, reason, id).key.Would() && !a.isTaken() &&
 			!a.scope.svc.followsQueued(a.scope.providerID, a.scope.accountFP, a.scope.hash, id)
-	})
+	}
+	wire := context.WithValue(ctx, removeGuardKey{}, removeGuard{check, func() bool {
+		if a.confirmed != nil && !a.ownerSends(id) {
+			return false
+		}
+		if s := a.scope.svc; s != nil {
+			s.deletes.Add(1)
+		}
+		return true
+	}})
 	if a.scope.kind == config.DebridAllDebrid {
-		wire = context.WithValue(wire, adRemovalHashKey{}, a.scope.hash)
+		wire = context.WithValue(wire, adRemovalKey{}, adRemoval{a.scope.hash, a.scope.purpose == string(reasonOwnerConfirmed), a.shown})
 	}
 	return wire
 }
 
 // guardRemove runs a delete's last check, if it carries one.
 func guardRemove(ctx context.Context) error {
-	if check, _ := ctx.Value(removeGuardKey{}).(func() bool); check != nil && !check() {
+	if g, ok := ctx.Value(removeGuardKey{}).(removeGuard); ok && (!g.check(true) || !g.leave()) {
+		return errRemovalKept
+	}
+	return nil
+}
+
+// guardRemovalRead is the check before a read a delete makes on its way.
+func guardRemovalRead(ctx context.Context) error {
+	if g, ok := ctx.Value(removeGuardKey{}).(removeGuard); ok && !g.check(false) {
 		return errRemovalKept
 	}
 	return nil
@@ -664,12 +731,13 @@ func (a *claimAttempt) othersCommitted(ctx context.Context, id string) bool {
 	return err != nil || n > 0
 }
 
+// Owner removals record no add. They count for recovery only.
 // othersCommittedQuery is two lookups, each served by one index of
 // debrid_claims, that stop at their first match. The hash lookup takes
 // any kind: an add not answered yet names no item. Only a definite
 // rejection of the add clears the hash, never an exact item match.
-const othersCommittedQuery = `SELECT CASE WHEN EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND item_kind=? AND item_id=? AND claim_id<>?)
- OR EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND info_hash=? AND sent_at>=? AND claim_id<>? AND NOT (state='refused' AND evidence=?)) THEN 1 ELSE 0 END`
+const othersCommittedQuery = `SELECT CASE WHEN EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND item_kind=? AND item_id=? AND claim_id<>? AND purpose<>'` + string(reasonOwnerConfirmed) + `')
+ OR EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND info_hash=? AND sent_at>=? AND claim_id<>? AND purpose<>'` + string(reasonOwnerConfirmed) + `' AND NOT (state='refused' AND evidence=?)) THEN 1 ELSE 0 END`
 
 func othersCommittedArgs(account, claim, kind, item, hash string, since int64) []any {
 	return []any{account, kind, item, claim, account, strings.ToLower(hash), since, claim, claimNoAdd}

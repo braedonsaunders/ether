@@ -74,6 +74,7 @@ func noteSearchAdmitted(ctx context.Context) {
 }
 
 type searchFlight struct {
+	answers *core.SourceAnswers // of a Keep search: how the source took part
 	done    chan struct{}
 	results []core.Release
 	err     error
@@ -83,6 +84,7 @@ type searchFlight struct {
 	// copies it saw (core.PrivateHashes); all set before done closes.
 	incomplete bool
 	gapUntil   time.Time
+	spared     bool // an indexer kept its requests for Play (core.NoteSearchSpared)
 	private    []string
 	// keep is the leader's coverage when Keep's own refusals were all it
 	// missed (core.SearchCoverage.KeepRefusalsOnly); set before done closes.
@@ -708,11 +710,21 @@ func (m *Manager) searchClientCoalesced(ctx context.Context, cl *Client, req cor
 	return m.searchClientCoalescedWith(ctx, cl, req, nil)
 }
 
+// searchClientCoalescedWith returns what req may use of cl's answer, which others with
+// the same question share whole.
 func (m *Manager) searchClientCoalescedWith(ctx context.Context, cl *Client, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
+	res, err := m.shareClientSearch(ctx, cl, req, allowedArrivals(cl, req, arrived))
+	return allowedRows(cl, req, res), err
+}
+
+func (m *Manager) shareClientSearch(ctx context.Context, cl *Client, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
 	if core.CachedIndexerSearch(ctx) {
 		return cl.SearchWith(ctx, req, arrived)
 	}
 	key := cl.indexerID() + "|" + cacheKey(cl, req)
+	if core.FewRequests(ctx) {
+		key += fewKey // a full search must not take its answer
+	}
 	if req.Fresh {
 		key += "|fresh"
 	}
@@ -793,6 +805,10 @@ func (g *searchFlights) run(ctx context.Context, key string, arrived func([]core
 					continue
 				}
 				f.noteCoverage(ctx)
+				core.NoteSourceAnswers(ctx, f.answers)
+				if f.err == nil {
+					noteKnown(ctx)
+				}
 				if f.partial {
 					core.NoteSourcePartial(ctx)
 				}
@@ -825,14 +841,18 @@ func (g *searchFlights) run(ctx context.Context, key string, arrived func([]core
 			}
 			rctx, private := core.WithPrivateHashes(rctx)
 			rctx, partial := core.WithSourcePartial(rctx)
+			if keepFlight(ctx) {
+				rctx, f.answers = core.WithSourceAnswers(rctx)
+			}
 			defer func() {
+				core.NoteSourceAnswers(ctx, f.answers)
 				f.results, f.err, f.private = slices.Clone(res), err, private.Hashes()
 				if coverage.KeepRefusalsOnly() {
 					f.keep = coverage
 				} else if until, gapOnly := coverage.GapOnly(); gapOnly {
 					f.gapUntil = until
 				} else {
-					f.incomplete = coverage.Incomplete()
+					f.incomplete, f.spared = coverage.Incomplete(), coverage.Spared()
 				}
 				f.noteCoverage(ctx)
 				if f.partial = partial.Load(); f.partial {
@@ -943,6 +963,8 @@ func (f *searchFlight) follow(ctx context.Context, arrived func([]core.Release))
 func (f *searchFlight) noteCoverage(ctx context.Context) {
 	if f.keep != nil {
 		core.NoteKeepRefusals(ctx, f.keep)
+	} else if f.spared {
+		core.NoteSearchSpared(ctx)
 	} else if f.incomplete {
 		core.NoteSearchIncomplete(ctx)
 	} else if !f.gapUntil.IsZero() {

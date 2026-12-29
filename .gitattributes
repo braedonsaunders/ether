@@ -8,3 +8,8 @@
 *.7z binary
 *.zip binary
 *.p12 binary
+
+# Keep these upstream font notices verbatim, including their line endings.
+internal/onair/fonts/data/creepster-OFL.txt whitespace=-blank-at-eol
+internal/onair/fonts/data/librebaskerville-OFL.txt -text !eol whitespace=cr-at-eol,-blank-at-eol
+internal/onair/fonts/data/pacifico-OFL.txt whitespace=-blank-at-eol

@@ -25,13 +25,14 @@ const (
 	Rescue     // a second-pass rescue search
 	Grab       // download an NZB
 	Burst      // a parallel fallback burst
+	KeepSeason // Keep's one search for a whole season
 	numActions
 )
 
 var actionNames = [numActions]string{
 	"add", "cached-acquire", "download", "list-read", "shared-list-read", "list-warm", "wait",
 	"on-demand", "play-hints", "search-hints", "season-packs",
-	"share", "grab-share", "ceiling", "pace", "live-search", "rescue", "grab", "burst",
+	"share", "grab-share", "ceiling", "pace", "live-search", "rescue", "grab", "burst", "keep-season",
 }
 
 func (a Action) String() string { return nameOf(actionNames[:], a) }
@@ -78,13 +79,14 @@ const (
 	WhenHintTag     // Yes for a purpose that asks hints, or a hint quota grant
 	ShareByTag      // the share of the purpose tag: shares are purpose budgets
 	WaitsKeepYields // Waits, except a keep add yields to anyone playing
+	YesKeepGranted  // Yes, except a keep add needs the grant the site read
 	numCells
 )
 
 var cellNames = [numCells]string{
 	"unset", "no", "yes", "waits", "yields", "share-none", "share-warm", "share-detail",
 	"when-live", "when-granted", "when-stream-grant", "unless-no-streams", "when-budgeted", "when-detail", "when-explicit", "unless-cached", "when-playback-tag", "when-hint-tag", "share-by-tag",
-	"waits-keep-yields",
+	"waits-keep-yields", "yes-keep-granted",
 }
 
 func (c Cell) String() string { return nameOf(cellNames[:], c) }
@@ -134,12 +136,15 @@ func (c Cell) resolve(r Read) Cell {
 			return Yields
 		}
 		return Waits
+	case YesKeepGranted:
+		return Bool(r.Granted || !keepYields(r.Marks))
 	}
 	return c
 }
 
 // keepYields is a keep add without explicit Play: it queues behind anyone
-// playing instead of waiting beside them.
+// playing instead of waiting beside them, and downloads an NZB only with a
+// grant.
 func keepYields(m Marks) bool {
 	return m&MarkKeepAdd != 0 && m&MarkExplicitPlay == 0
 }
@@ -167,7 +172,9 @@ var addTable = [numClasses]row{
 	Indexer:         {Play: No, Prepare: No, Ask: No, Background: No, BackgroundKept: No, KeepAdd: No, KeptPutBack: No},
 }
 
-// table is every other action; none depends on the provider class.
+// table is every other action; none depends on the provider class. The grant
+// at the Grab cells is Keep's download receipt for Keep's own work, and the
+// speculative grant for everything else in the background.
 var table = [numActions]row{
 	Add:            {}, // see addTable
 	CachedAcquire:  {Play: Yes, Prepare: Yes, Ask: Yes, Background: Yes, BackgroundKept: Yes, KeepAdd: Yes, KeptPutBack: Yes},
@@ -186,8 +193,9 @@ var table = [numActions]row{
 	Pace:           {Play: Waits, Prepare: Yields, Ask: WaitsKeepYields, Background: Yields, BackgroundKept: Yields, KeepAdd: Yields, KeptPutBack: Yields},
 	LiveSearch:     {Play: UnlessCached, Prepare: UnlessCached, Ask: UnlessCached, Background: UnlessCached, BackgroundKept: UnlessCached, KeepAdd: No, KeptPutBack: No},
 	Rescue:         {Play: UnlessCached, Prepare: No, Ask: UnlessCached, Background: No, BackgroundKept: No, KeepAdd: No, KeptPutBack: No},
-	Grab:           {Play: Yes, Prepare: WhenGranted, Ask: Yes, Background: WhenGranted, BackgroundKept: No, KeepAdd: No, KeptPutBack: No},
+	Grab:           {Play: Yes, Prepare: WhenGranted, Ask: YesKeepGranted, Background: WhenGranted, BackgroundKept: WhenGranted, KeepAdd: No, KeptPutBack: No},
 	Burst:          {Play: Yes, Prepare: WhenDetail, Ask: Yes, Background: No, BackgroundKept: No, KeepAdd: No, KeptPutBack: No},
+	KeepSeason:     {Play: No, Prepare: No, Ask: No, Background: No, BackgroundKept: Yes, KeepAdd: No, KeptPutBack: No},
 }
 
 // Lookup returns the table's cell for lane l doing a on class c.

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"time"
 )
 
 // ErrWaitingForSlot lets a job distinguish local contention from a full account.
@@ -47,4 +48,33 @@ func KeepWork(ctx context.Context) bool {
 // KeepPlay reports explicit playback carrying a Keep hint.
 func KeepPlay(ctx context.Context) bool {
 	return (KeepAdd(ctx) || KeptBackground(ctx)) && ExplicitPlay(ctx)
+}
+
+type patientAnswersKey struct{}
+
+// WithPatientAnswers marks background work that can wait seconds for the local
+// catalogue where somebody at a screen can't.
+func WithPatientAnswers(ctx context.Context) context.Context {
+	return context.WithValue(ctx, patientAnswersKey{}, true)
+}
+
+// PatientAnswers reports work marked by WithPatientAnswers.
+func PatientAnswers(ctx context.Context) bool {
+	patient, _ := ctx.Value(patientAnswersKey{}).(bool)
+	return patient
+}
+
+type homeSinceKey struct{}
+
+// WithHomeSince has a ranking for Keep believe that a film's home release posted
+// since then is one, though its known date is ahead. Only what the feeds brought is
+// ranked so; Play and every search go by the date.
+func WithHomeSince(ctx context.Context, since time.Time) context.Context {
+	return context.WithValue(ctx, homeSinceKey{}, since)
+}
+
+// HomeSince is that time, zero for none.
+func HomeSince(ctx context.Context) time.Time {
+	since, _ := ctx.Value(homeSinceKey{}).(time.Time)
+	return since
 }

@@ -162,6 +162,14 @@ type KeyRange struct {
 // order must be the table's primary key, or another unique key with an
 // index, so that the range is found without reading what precedes it.
 func NextKeyRange(ctx context.Context, tx *sql.Tx, table, alias, order, cursor string, ceiling int) (KeyRange, error) {
+	named, err := KeyOrder(ctx, tx, table, strings.Split(order, ",")...)
+	if err != nil {
+		return KeyRange{}, err
+	}
+	return nextKeyRange(ctx, tx, table, named, alias, order, cursor, ceiling)
+}
+
+func nextKeyRange(ctx context.Context, tx *sql.Tx, table, named, alias, order, cursor string, ceiling int) (KeyRange, error) {
 	columns := strings.Split(order, ",")
 	qualified := make([]string, len(columns))
 	for i, column := range columns {
@@ -199,29 +207,112 @@ func NextKeyRange(ctx context.Context, tx *sql.Tx, table, alias, order, cursor s
 	for i := range high {
 		targets[i] = &high[i]
 	}
-	err := tx.QueryRowContext(ctx, "SELECT "+order+" FROM "+table+" WHERE "+after+" ORDER BY "+order+" LIMIT 1 OFFSET ?",
+	pinned := ByRowid(ctx) != "" && strings.HasPrefix(table, "(") // its caller names the order inside
+	err := tx.QueryRowContext(ctx, "SELECT "+order+" FROM "+table+named+" WHERE "+after+" ORDER BY "+order+" LIMIT 1 OFFSET ?",
 		append(append([]any(nil), low...), ChunkRows(ctx, ceiling)-1)...).Scan(targets...)
 	r.Last = errors.Is(err, sql.ErrNoRows)
 	if err != nil && !r.Last {
 		return KeyRange{}, err
 	}
-	r.Where, r.Args = "1=1", nil
+	within := ""
 	if low != nil {
-		r.Where, r.Args = tuple(qualified)+">"+marks, low
+		within, r.Args = after, low
+	}
+	if !r.Last {
+		for i, v := range high {
+			if b, ok := v.([]byte); ok {
+				high[i] = string(b)
+			}
+		}
+		if within != "" {
+			within += " AND "
+		}
+		within += tuple(columns) + "<=" + marks
+		r.Args = append(append([]any(nil), r.Args...), high...)
+	}
+	switch {
+	case within == "":
+		r.Where = "1=1"
+	case pinned || named != "":
+		// SQLite reckons a list of keys as a few rows whatever its statistics say, and
+		// goes by it in any statement that has it. Of a range between two keys it takes
+		// a sixty-fourth of the table, and an old index can look cheaper.
+		r.Where = tuple(qualified) + " IN (SELECT " + order + " FROM " + table + named + " WHERE " + within + ")"
+	default:
+		r.Where = strings.ReplaceAll(within, tuple(columns), tuple(qualified))
 	}
 	if r.Last {
 		return r, nil
 	}
-	for i, v := range high {
-		if b, ok := v.([]byte); ok {
-			high[i] = string(b)
-		}
-	}
-	r.Where += " AND " + tuple(qualified) + "<=" + marks
-	r.Args = append(append([]any(nil), r.Args...), high...)
 	next, err := json.Marshal(high)
 	r.Next = string(next)
 	return r, err
+}
+
+// ByKey hands bite the rows of table after cursor, one at a time in the order of its key
+// (see NextKeyRange), until the turn has taken as long as one should (chunkTarget), or has
+// ChunkRows(ctx, ceiling) rows. It is for rows that lie scattered over large indexes: on a
+// disk that others keep busy one such row can take a second, and no number of rows says
+// beforehand how long the writer is held.
+func ByKey(ctx context.Context, tx *sql.Tx, table, order, cursor string, ceiling int, bite func(KeyRange) error) (next string, last bool, err error) {
+	named, err := KeyOrder(ctx, tx, table, strings.Split(order, ",")...)
+	if err != nil {
+		return "", false, err
+	}
+	most, began := ChunkRows(ctx, ceiling), time.Now()
+	for taken := 1; ; taken++ {
+		r, err := nextKeyRange(ctx, tx, table, named, "", order, cursor, 1)
+		if err != nil {
+			return "", false, err
+		}
+		// SQLite compiles a statement again each time a bound end of a range changes, to
+		// plan by its value. For one row that took as long as the row itself. "+?" has no value
+		// to plan by.
+		r.Where = strings.ReplaceAll(r.Where, "?", "+?")
+		if err := bite(r); err != nil {
+			return "", false, err
+		}
+		if cursor = r.Next; r.Last || taken >= most || time.Since(began) >= chunkTarget {
+			return cursor, r.Last, nil
+		}
+	}
+}
+
+type sqliteChunkKey struct{}
+
+// ByRowid is what a chunk of a SQLite migration puts after a table it reads in the order
+// of its INTEGER PRIMARY KEY, and "" on PostgreSQL. SQLite chooses by its statistics, and
+// those of an upgrade are of an earlier day: it has read and sorted a whole index of 3.9
+// million titles for each next eight of them.
+func ByRowid(ctx context.Context) string {
+	if on, _ := ctx.Value(sqliteChunkKey{}).(bool); on {
+		return " NOT INDEXED"
+	}
+	return ""
+}
+
+// KeyOrder is ByRowid for a table whose key may be another one: it names the index that
+// has the columns in their order. It is "" for a query in place of a table, whose caller
+// says it inside, and where there is no such index.
+func KeyOrder(ctx context.Context, tx *sql.Tx, table string, columns ...string) (string, error) {
+	byRowid := ByRowid(ctx)
+	if byRowid == "" || strings.HasPrefix(table, "(") {
+		return "", nil
+	}
+	if len(columns) == 1 {
+		var rowid bool
+		if err := tx.QueryRowContext(ctx, `SELECT ?='rowid' OR (SELECT COUNT(*)=1 AND MAX(name=? AND UPPER(type)='INTEGER') FROM pragma_table_info(?) WHERE pk>0)
+ AND EXISTS(SELECT 1 FROM pragma_table_list(?) WHERE wr=0)`, columns[0], columns[0], table, table).Scan(&rowid); err != nil || rowid {
+			return byRowid, err
+		}
+	}
+	var index string
+	err := tx.QueryRowContext(ctx, `SELECT i.name FROM pragma_index_list(?) i WHERE i."unique"=1 AND i.partial=0
+ AND (SELECT group_concat(name) FROM (SELECT name FROM pragma_index_info(i.name) ORDER BY seqno))=? LIMIT 1`, table, strings.Join(columns, ",")).Scan(&index)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return " INDEXED BY " + quoteIdent(index), err
 }
 
 // WhenApplied calls done once component/version is recorded on db, looking

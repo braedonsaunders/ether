@@ -146,7 +146,7 @@ func TestURLClientDeadlineExpiryAndSizeCap(t *testing.T) {
 		case "/slow":
 			select {
 			case <-r.Context().Done():
-			case <-time.After(2 * time.Second):
+			case <-time.After(2 * time.Minute):
 			}
 		case "/huge":
 			w.WriteHeader(http.StatusOK)
@@ -409,7 +409,7 @@ func TestTunnelAuthMultiplexDeadlineBackpressureAndReconnect(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, totalCalls)
 	go func() {
-		timer := time.NewTimer(5 * time.Second)
+		timer := time.NewTimer(2 * time.Minute)
 		defer timer.Stop()
 		select {
 		case <-allStarted:
@@ -464,7 +464,7 @@ func TestTunnelAuthMultiplexDeadlineBackpressureAndReconnect(t *testing.T) {
 		if id != "hang-1" {
 			t.Fatalf("canceled requestId = %q, want hang-1", id)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatalf("sidecar did not observe cancel after deadline")
 	}
 
@@ -522,7 +522,7 @@ func TestTunnelAuthMultiplexDeadlineBackpressureAndReconnect(t *testing.T) {
 		if !errors.Is(err, ErrDisconnected) {
 			t.Fatalf("in-flight call across reconnect err = %v, want ErrDisconnected", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatalf("in-flight call did not fail promptly on reconnect")
 	}
 	<-done1b
@@ -923,6 +923,14 @@ func (f *fakeHost) CollectionsUpsert(_ context.Context, pluginID string, collect
 	f.collections = append(f.collections, pluginID+":"+string(collection))
 	f.mu.Unlock()
 	return nil
+}
+
+func (f *fakeHost) LiveTVSources(_ context.Context, _ string) ([]plugins.GrantedLiveTVSource, error) {
+	return []plugins.GrantedLiveTVSource{}, nil
+}
+
+func (f *fakeHost) LiveTVChannels(_ context.Context, _ string, _ string, _ plugins.LiveTVChannelsOptions) (plugins.LiveTVChannelsPage, error) {
+	return plugins.LiveTVChannelsPage{Channels: []plugins.GrantedLiveTVChannel{}}, nil
 }
 
 func (f *fakeHost) KindUpsert(_ context.Context, pluginID, kindKey string, items []core.KindItem) (int, error) {
@@ -1407,7 +1415,7 @@ def handle(req):
 t = Tunnel(sys.argv[2], pair_code="TESTCODE", handler=handle, file_root=sys.argv[3])
 t.serve_once()
 `
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, pythonBin, "-B", "-c", script, fixtureDir, srv.URL+TunnelPath, tmpDir)
 	var stderr bytes.Buffer
@@ -1460,7 +1468,7 @@ func TestSubprotocolCredentialAuth(t *testing.T) {
 	srv := httptest.NewServer(tunnel.Handler())
 	defer srv.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	wsURL := "ws://" + strings.TrimPrefix(srv.URL, "http://")
 	ws, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
@@ -1482,7 +1490,7 @@ func TestSubprotocolCredentialAuth(t *testing.T) {
 
 func waitConnected(t *testing.T, tunnel *TunnelServer, pluginID string) {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) {
 		if tunnel.IsConnected(pluginID) {
 			return
@@ -1544,7 +1552,7 @@ func TestTypeScriptReferencePairing(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	script := `const {pathToFileURL}=await import("node:url"); const {Tunnel,json}=await import(pathToFileURL(process.argv[1]).href); const t=new Tunnel({url:process.argv[2],pairCode:"TESTCODE",handler:()=>json({ok:true})}); await t.serveOnce();`
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, node, "--input-type=module", "-e", script, fixture, "ws"+strings.TrimPrefix(srv.URL, "http")+TunnelPath)
 	var stderr bytes.Buffer
@@ -1633,7 +1641,7 @@ func TestCancelledStreamUnblocksTunnelDispatch(t *testing.T) {
 	cancel()
 	select {
 	case <-finished:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("cancelled stream left the tunnel reader blocked")
 	}
 }

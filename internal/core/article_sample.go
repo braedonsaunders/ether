@@ -1,6 +1,9 @@
 package core
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 // ErrSampledArticlesAbsent carries a missing verdict based entirely on
 // explicit absence across providers, even if the check was interrupted.
@@ -22,3 +25,14 @@ func ArticleSampleVerdict(ctx context.Context, planned, observed, damaged int) s
 		return "sampled-healthy"
 	}
 }
+
+type everyAccountDenied struct{ error }
+
+func (e everyAccountDenied) Unwrap() error { return e.error }
+
+// WithEveryAccountDenied marks err as proof that an article is gone: every configured
+// account was asked for it and said no, now or a moment ago. It is Ether's own note
+// about a copy. What the health hub is told rests on ConfirmedArticleAbsence alone.
+func WithEveryAccountDenied(err error) error { return everyAccountDenied{err} }
+
+func EveryAccountDenied(err error) bool { return errors.As(err, new(everyAccountDenied)) }

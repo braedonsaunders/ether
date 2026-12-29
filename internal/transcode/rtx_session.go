@@ -91,8 +91,6 @@ type rtxPermitProcess struct {
 	release func()
 }
 
-func (p *rtxPermitProcess) hardwareTimedOut() { coolDownHardwareProcess(p.Process) }
-
 func (p *rtxPermitProcess) Done() <-chan struct{} { return p.done }
 func (p *rtxPermitProcess) Stop()                 { p.Process.Stop(); <-p.done }
 

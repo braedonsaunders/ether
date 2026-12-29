@@ -323,7 +323,7 @@ func (m *Manager) openKindCandidateWatched(ctx context.Context, s *session, excl
 		g, err = m.kindSourceGeneration(ctx, s, res, src, fallback)
 		return g, res, false, err
 	}
-	attempt, progress, cancel := startupAttemptContext(ctx)
+	attempt, progress, cancel := startupAttemptContext(ctx, 0)
 	defer cancel()
 	g, err = m.kindSourceGeneration(attempt, s, res, src, fallback)
 	timeout, expired := progress.timeout(attempt)

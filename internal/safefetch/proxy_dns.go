@@ -2,11 +2,14 @@ package safefetch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/egress"
 	"golang.org/x/net/idna"
@@ -58,6 +61,48 @@ func isLocalDNSName(host string) bool {
 		host == "home.arpa" || strings.HasSuffix(host, ".home.arpa")
 }
 
+// ownerLookupLimit bounds the lookup of an owner's address before the proxy
+// gets its name.
+const ownerLookupLimit = 2 * time.Second
+
+// lookupOwnerAddress resolves a host the owner entered. final reports that the
+// answer stands: the proxy may not be asked by name, or the name is one only
+// the owner's own network can know.
+func (g *Guard) lookupOwnerAddress(ctx context.Context, host string, allowLoopback, byName bool) (ips []netip.Addr, final bool, err error) {
+	final = !byName
+	name := strings.TrimSuffix(strings.ToLower(host), ".")
+	if _, notIP := netip.ParseAddr(name); notIP != nil {
+		final = final || !strings.Contains(name, ".") || isLocalDNSName(name)
+	}
+	if !final {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, ownerLookupLimit)
+		defer cancel()
+	}
+	ips, err = g.resolveValidatedIPs(ctx, host, true, allowLoopback)
+	var refused *BlockedAddressError
+	if !final && (slices.ContainsFunc(ips, sinkholeIP) || errors.As(err, &refused) && sinkholeIP(refused.Addr)) {
+		return nil, false, fmt.Errorf("%s is blocked by the local DNS", host)
+	}
+	return ips, final, err
+}
+
+// sinkholeIP reports what a DNS blocker answers for a name it hides.
+func sinkholeIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsUnspecified() || ip.IsLoopback()
+}
+
+func publicOnly(ips []netip.Addr) []netip.Addr {
+	var public []netip.Addr
+	for _, ip := range ips {
+		if IsPublicIP(ip) {
+			public = append(public, ip)
+		}
+	}
+	return public
+}
+
 func validateProxyDestination(u *url.URL) error {
 	host := u.Hostname()
 	if ip, err := netip.ParseAddr(strings.TrimSuffix(host, ".")); err == nil {
@@ -86,7 +131,7 @@ func (p policyTransport) roundTripWithProxyDNS(req *http.Request, proxy *url.URL
 		}
 		return nil, err
 	}
-	dec := &routeDecision{trusted: p.trusted, proxy: proxy, host: req.URL.Hostname()}
+	dec := &routeDecision{trusted: p.trusted, proxy: proxy, host: req.URL.Hostname(), port: urlDefaultPort(req.URL)}
 	bound := req.Clone(context.WithValue(req.Context(), routeDecisionKey{}, dec))
 	// net/http uses Request.Host for the HTTP proxy request URI. Bind that
 	// field to the same hostname checked above so it cannot select a second

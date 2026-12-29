@@ -57,7 +57,7 @@ func (s *Service) storeAirRecord(ctx context.Context, k core.RatingKey, r airRec
 	return err
 }
 
-func (s *Service) hydrateAirDates(ctx context.Context, cs []*cand, mode string, now time.Time, online bool) (int, int, error) {
+func (s *Service) hydrateAirDates(ctx context.Context, shows []airShow, mode string, now time.Time, online bool) (int, int, error) {
 	budget, _ := ctx.Value(requestAirBudgetKey{}).(*requestAirBudget)
 	fetchCtx := ctx
 	if budget != nil {
@@ -72,13 +72,13 @@ func (s *Service) hydrateAirDates(ctx context.Context, cs []*cand, mode string, 
 	if err := fetchCtx.Err(); err != nil {
 		return 0, 0, err
 	}
-	if err := s.loadAirDates(ctx, cs, mode, now); err != nil {
+	if err := s.loadAirDates(ctx, shows, mode, now); err != nil {
 		return 0, 0, err
 	}
 	var missingStored []core.RatingKey
-	for _, c := range cs {
-		if c.e.typ == core.TypeShow && c.airDate == 0 {
-			missingStored = append(missingStored, c.e.key)
+	for _, show := range shows {
+		if *show.date == 0 {
+			missingStored = append(missingStored, show.key)
 		}
 	}
 	if len(missingStored) > 0 {
@@ -86,18 +86,16 @@ func (s *Service) hydrateAirDates(ctx context.Context, cs []*cand, mode string, 
 		if err != nil {
 			return 0, 0, err
 		}
-		for _, c := range cs {
-			if c.e.typ == core.TypeShow && c.airDate == 0 {
-				c.airDate = stored[c.e.key]
+		for _, show := range shows {
+			if *show.date == 0 {
+				*show.date = stored[show.key]
 			}
 		}
 	}
 	records := map[core.RatingKey]airRecord{}
-	keys := make([]any, 0, len(cs))
-	for _, c := range cs {
-		if c.e.typ == core.TypeShow {
-			keys = append(keys, c.e.key)
-		}
+	keys := make([]any, len(shows))
+	for i, show := range shows {
+		keys[i] = show.key
 	}
 	for start := 0; start < len(keys); start += 300 {
 		chunk := keys[start:min(start+300, len(keys))]
@@ -122,14 +120,14 @@ func (s *Service) hydrateAirDates(ctx context.Context, cs []*cand, mode string, 
 		rows.Close()
 	}
 
-	var pending []*cand
+	var pending []airShow
 	if online && s.api.configured() {
-		for _, c := range cs {
-			if c.e.typ != core.TypeShow || c.airDate != 0 {
+		for _, show := range shows {
+			if *show.date != 0 {
 				continue
 			}
-			r := records[c.e.key]
-			if budget != nil && (c.e.key.IsPluginKey() ||
+			r := records[show.key]
+			if budget != nil && (show.key.IsPluginKey() ||
 				(mode == "latestSeasonPremiere" && r.premiere != 0) ||
 				(mode == "latestEpisode" && r.episode != 0)) {
 				continue
@@ -142,11 +140,11 @@ func (s *Service) hydrateAirDates(ctx context.Context, cs []*cand, mode string, 
 				retry = int64(time.Hour.Seconds())
 			}
 			if r.attempted == 0 || now.Unix()-r.attempted >= retry {
-				pending = append(pending, c)
+				pending = append(pending, show)
 			}
 		}
 	}
-	sort.SliceStable(pending, func(i, j int) bool { return records[pending[i].e.key].attempted < records[pending[j].e.key].attempted })
+	sort.SliceStable(pending, func(i, j int) bool { return records[pending[i].key].attempted < records[pending[j].key].attempted })
 	limit := airFetchBudget
 	if budget != nil {
 		limit = budget.remaining
@@ -163,7 +161,7 @@ func (s *Service) hydrateAirDates(ctx context.Context, cs []*cand, mode string, 
 	results := make(chan result, len(pending))
 	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
-	for _, c := range pending {
+	for _, show := range pending {
 		wg.Add(1)
 		go func(k core.RatingKey) {
 			defer wg.Done()
@@ -181,7 +179,7 @@ func (s *Service) hydrateAirDates(ctx context.Context, cs []*cand, mode string, 
 				return
 			}
 			results <- result{k, r, err}
-		}(c.e.key)
+		}(show.key)
 	}
 	wg.Wait()
 	close(results)
@@ -203,21 +201,18 @@ func (s *Service) hydrateAirDates(ctx context.Context, cs []*cand, mode string, 
 		return 0, 0, err
 	}
 	unknown, stale := 0, 0
-	for _, c := range cs {
-		if c.e.typ != core.TypeShow {
-			continue
-		}
-		r := records[c.e.key]
+	for _, show := range shows {
+		r := records[show.key]
 		d := r.episode
 		if mode == "latestSeasonPremiere" {
 			d = r.premiere
 		}
 		// A successful show-details response describes the current show;
 		// a partial mirror cannot establish a more recent season or episode.
-		if r.fetched != 0 && (c.airDate == 0 || d > c.airDate) {
-			c.airDate = d
+		if r.fetched != 0 && (*show.date == 0 || d > *show.date) {
+			*show.date = d
 		}
-		if c.airDate == 0 {
+		if *show.date == 0 {
 			unknown++
 		} else if r.fetched != 0 && (r.failed || now.Unix()-r.fetched >= int64(airFreshness.Seconds())) {
 			stale++
@@ -326,7 +321,7 @@ func (s *Service) evalAirRules(ctx context.Context, sp *core.CollectionSpec, can
 				if premiere {
 					mode = "latestSeasonPremiere"
 				}
-				if _, _, err := s.hydrateAirDates(ctx, cold, mode, ec.now, true); err != nil {
+				if _, _, err := s.hydrateAirDates(ctx, airShows(cold), mode, ec.now, true); err != nil {
 					return err
 				}
 			}

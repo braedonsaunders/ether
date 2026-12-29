@@ -33,6 +33,7 @@ func (s *Service) TitleMembership(ctx context.Context, viewerID int64, keys []co
 	if store.DialectOf(s.o.DB) == store.Postgres {
 		source = "SELECT value FROM json_array_elements_text(CAST(? AS JSON))"
 	}
+	defer s.addWaitingTitles(s.waiting(viewerID), keys, out)
 	rows, err := s.o.DB.QueryContext(ctx, `SELECT subject_id FROM favorites_items
 		WHERE viewer_id=? AND kind=? AND subject_id IN (`+source+`)`, viewerID, string(KindTitle), string(raw))
 	if err != nil {

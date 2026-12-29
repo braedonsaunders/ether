@@ -1,9 +1,10 @@
 package availability
 
 import (
-	"github.com/braedonsaunders/ether/internal/core"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 func TestUpcomingMovieDiscoveryOptIn(t *testing.T) {

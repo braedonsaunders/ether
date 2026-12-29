@@ -94,7 +94,6 @@ func (s *Server) unboundPartSelector(ctx context.Context, pr *Request, key front
 	if pr.User == nil || !isUnboundVariantPart(id) {
 		return ""
 	}
-	now := s.now()
 	ik := s.playIdentityFor(pr, key)
 	match := func(versions []frontend.ReleaseVariant) string {
 		for _, v := range versions {
@@ -105,7 +104,7 @@ func (s *Server) unboundPartSelector(ctx context.Context, pr *Request, key front
 		}
 		return ""
 	}
-	selector := match(s.playIDs.pinned(ik, s.trackRestarts.pending(ik, now), now).variants)
+	selector := match(s.playIDs.issued(ik, s.now()))
 	if selector != "" {
 		return selector
 	}
@@ -1055,8 +1054,7 @@ func (s *Server) preparePlayback(ctx context.Context, pr *Request, p *playReques
 // A file's release that keys a configured row's Part (versionPartIdentity)
 // finds that row, so the Part opens as the row's slot.
 func (s *Server) issuedVersion(ik playIdentityKey, selector string) (frontend.ReleaseVariant, bool) {
-	now := s.now()
-	versions := s.playIDs.pinned(ik, s.trackRestarts.pending(ik, now), now).variants
+	versions := s.playIDs.issued(ik, s.now())
 	for _, v := range versions {
 		if versionIdentity(v) == selector {
 			return v, true
@@ -1211,6 +1209,9 @@ func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key fron
 		}
 		started := s.now()
 		ps, err := s.prepareForRelease(ctx, pr.User, key, caps, "", false)
+		if err == nil && pinned {
+			s.leavePinned(ik, ps)
+		}
 		if s.log != nil {
 			s.log.Info("plex: auto play prepared", "key", key, "explicit_play", explicit,
 				"cache_hints_eligible", explicit, "prepare_ms", s.now().Sub(started).Milliseconds(), "ok", err == nil)
@@ -1233,6 +1234,24 @@ func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key fron
 	if !frontend.IsPlaybackProbe(ctx) {
 		playCtx = frontend.WithExplicitPlay(ctx)
 	}
+	givesWay := allowVersionCopy && issued && !s.isExpKindKey(key)
+	var ready []frontend.ReleaseVariant
+	var pressed *frontend.PickedPress
+	if givesWay {
+		if _, again := s.pickedPresses.instead(pressKey{ik, selector}, pr.SessionID, time.Now()); again {
+			if t, _ := s.metadataTitle(ctx, pr, key); t != nil {
+				if ps := s.playWhatGaveWay(ctx, pr, t, caps, selector); ps != nil {
+					return ps, nil
+				}
+			}
+		}
+		ready = s.readyInstead(ik, selector)
+		pressed = s.pickedPresses.began(pressKey{ik, selector}, 0, pr.SessionID, time.Now())
+		defer s.pickedPresses.end(pressKey{ik, selector})
+		var cancel context.CancelFunc
+		playCtx, cancel = s.withPickedPatience(playCtx, pr, key, caps, pressed, len(ready) > 0)
+		defer cancel()
+	}
 	openCtx := playCtx
 	if issued && offer.Release.ID == release {
 		openCtx = frontend.WithExactReleaseChoice(openCtx, offer.Release)
@@ -1242,13 +1261,20 @@ func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key fron
 		fellBack(release, err)
 		return s.prepareForRelease(ctx, pr.User, key, caps, "", false)
 	}
-	if err != nil && allowVersionCopy && slot && issued && release != selector && !s.isExpKindKey(key) {
+	if err != nil && givesWay && slot && release != selector && !s.copySilent(pr, key, caps) {
 		// Plex clients can send a quality slot for the main Play action.
 		// Open its listed copy first, then try another copy within that
 		// slot while preserving the Media and Part IDs the client selected.
-		return frontend.RetryVersionCopy(playCtx, offer, "", err, open)
+		ps, err = frontend.RetryVersionCopy(playCtx, offer, "", err, open)
 	}
-	return ps, err
+	if err == nil || !givesWay || ctx.Err() != nil || playCtx.Err() == nil && !frontend.VersionGivesWay(err) {
+		return ps, err
+	}
+	t, titleErr := s.metadataTitle(ctx, pr, key)
+	if titleErr != nil || t == nil {
+		return nil, err
+	}
+	return s.playNearestVersion(ctx, pr, t, caps, selector, pressed, ready, err)
 }
 
 // admittedMedia is the Media id a prepared request plays: the Part it

@@ -122,7 +122,7 @@ func fetchErrName(err error) string {
 // waitPayloadWrites waits until the writer has stored every queued payload.
 func waitPayloadWrites(t *testing.T, w *searchCacheWriter) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		w.mu.Lock()
 		idle := len(w.nzbs) == 0 && w.idle == nil
@@ -141,7 +141,7 @@ func waitPayloadWrites(t *testing.T, w *searchCacheWriter) {
 // document.
 func waitRejectedKeeps(t *testing.T, c *Client) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		c.rejected.mu.Lock()
 		idle := c.rejected.idle == nil && len(c.rejected.queue) == 0

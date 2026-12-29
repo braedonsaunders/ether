@@ -213,7 +213,7 @@ func TestPlayFollowsDetailRequestOnTheWire(t *testing.T) {
 	}()
 	select {
 	case <-first:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("detail request did not reach the indexer")
 	}
 	ctx, joins := playCtx(t.Context())

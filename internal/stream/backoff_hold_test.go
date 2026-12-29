@@ -55,7 +55,7 @@ func TestLiveByteRangeHoldsAcrossProviderBackoffAndKeepsHTTPAlive(t *testing.T) 
 		ReadAheadMax:      4 * part,
 		ReadAheadParallel: 2,
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
 	media, err := e.Open(ctx, "backoff-http", postRes.NZB)

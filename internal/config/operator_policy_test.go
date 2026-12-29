@@ -93,6 +93,23 @@ func TestOperatorPolicySettings(t *testing.T) {
 	}
 }
 
+// A file written for an earlier version may lock what no longer exists.
+func TestOperatorPolicyIgnoresRetiredSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.json")
+	raw := `{"lock":{"liveTV.breakScanDailyBytes":-1,"liveTV.breakScanReleaseBytes":1,"liveTV.breakScanLargeReleaseBytes":1,"liveTV.breakScanAllowLarge":true,"server.friendlyName":"Managed"}}`
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(operatorpolicy.FileEnv, path)
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name := s.Read().Server.FriendlyName; name != "Managed" {
+		t.Fatalf("the other lock: %q", name)
+	}
+}
+
 func TestOperatorPolicyInvalidFiles(t *testing.T) {
 	for _, raw := range []string{
 		`{"disable":["updaets"]}`, `{"lock":{"cache.nonexistent":false}}`, `{"lock":{"cache.mode":"oops"}}`,

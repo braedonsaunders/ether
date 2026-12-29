@@ -23,7 +23,7 @@ func laneOf(ctx context.Context) lane.Read {
 	}
 	if t := keepTicketOf(ctx); t != nil {
 		m := r.Marks | lane.MarkKeepAdmitted
-		if t.purpose == KeepPurposeRestore {
+		if t.purpose == KeepPurposeRestore || t.purpose == purposeAccountRestore {
 			m |= lane.MarkKeepRestore
 		}
 		r = lane.FromMarks(m, r.Purpose)

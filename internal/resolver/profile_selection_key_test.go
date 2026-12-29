@@ -71,4 +71,10 @@ func TestSelectProfileSelectionKeyUsesDefinition(t *testing.T) {
 	if edited := SelectProfile(q, tv, nil); edited.SelectionKey == pTV.SelectionKey {
 		t.Fatal("minimum score edit kept the selection key")
 	}
+	// When a kept copy is upgraded chooses nothing at Play.
+	q = mkQuality(2160, nil)
+	q.Profiles[0].Upgrade = upgradeSettings()
+	if edited := SelectProfile(q, tv, nil); edited.SelectionKey != pTV.SelectionKey {
+		t.Fatal("upgrade settings changed the selection key")
+	}
 }

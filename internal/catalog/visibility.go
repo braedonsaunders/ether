@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -81,7 +82,7 @@ func (c *Catalog) SearchVisibleInScope(ctx context.Context, t *core.Title) bool 
 
 func (c *Catalog) visibleWithContext(ctx context.Context, f *libraryfilter.Filter, t *core.Title) bool {
 	cfg := c.config()
-	return !f.Hidden(ctx, t) && (core.DetailCollectionPolicy(ctx) || c.upcomingMovie(t) || cfg.ReleaseMode != config.ModeDigital ||
+	return !f.Hidden(ctx, t) && (core.Unreleased(ctx) || c.upcomingMovie(t) || cfg.ReleaseMode != config.ModeDigital ||
 		c.homeVisibleAt(ctx, t, c.now(), cfg.HomeReleaseOffsetDays))
 }
 
@@ -131,8 +132,9 @@ func (c *Catalog) loadStoredRatings(ctx context.Context, out []core.Title, idx m
 	facts.mu.Lock()
 	defer facts.mu.Unlock()
 	var missing []core.RatingKey
+	notStored := c.notStored(ctx, slices.Collect(maps.Keys(idx)))
 	for key := range idx {
-		if _, ok := facts.byKey[key]; !ok {
+		if _, ok := facts.byKey[key]; !ok && !notStored(key) {
 			missing = append(missing, key)
 		}
 	}
@@ -189,6 +191,13 @@ func (c *Catalog) loadStoredRatings(ctx context.Context, out []core.Title, idx m
 	return nil
 }
 
+// ListsAll reports that FilterVisibility keeps every title for this viewer, and
+// only adds stored ratings to them. Who only wants to know which titles are left need
+// not ask it: that reads each of them.
+func (c *Catalog) ListsAll(ctx context.Context) bool {
+	return c.visibilityFor(ctx).Passive() && c.config().ReleaseMode != config.ModeDigital
+}
+
 // FilterVisibility enriches remote summaries with already-known local facets;
 // there are no detail fetches or indexer calls. Unknown metadata stays unknown,
 // and for a restricted viewer an undetailed summary their rules cannot judge
@@ -200,7 +209,7 @@ func (c *Catalog) FilterVisibility(ctx context.Context, ts []core.Title) []core.
 		return ts
 	}
 	f := c.visibilityFor(ctx)
-	if f.Passive() && !(c.config().ReleaseMode == config.ModeDigital) {
+	if c.ListsAll(ctx) {
 		out := make([]core.Title, len(ts))
 		copy(out, ts)
 		idx := make(map[core.RatingKey][]int, len(out))
@@ -249,8 +258,11 @@ func (c *Catalog) FilterVisibility(ctx context.Context, ts []core.Title) []core.
 		}
 	}
 	keys := make([]core.RatingKey, 0, len(ts))
+	notStored := c.notStored(ctx, titleKeys(ts))
 	for _, title := range ts {
-		keys = append(keys, title.Key)
+		if !notStored(title.Key) {
+			keys = append(keys, title.Key)
+		}
 	}
 	source, arg := store.IntegerKeyRows(store.DialectOf(c.db), keys)
 	rows, err := store.QueryRead(ctx, c.sqliteCatalogueReader(ctx), "WITH wanted(key) AS ("+source+") SELECT t.key,"+strings.Join(columns, ",")+
@@ -557,7 +569,7 @@ func (c *Catalog) searchVisibilityMask(ctx context.Context, f *libraryfilter.Fil
 	custom := c.hasCustomViewerRules(viewer)
 	strict := !f.Passive() && (custom || core.CatalogViewerRestricted(ctx))
 	cfg, now := c.config(), c.now()
-	if cfg.ReleaseMode == config.ModeDigital && !core.DetailCollectionPolicy(ctx) {
+	if cfg.ReleaseMode == config.ModeDigital && !core.Unreleased(ctx) {
 		var pending []core.RatingKey
 		for i := range items {
 			title := &items[i]

@@ -1,3 +1,4 @@
+import { keepShown } from "../../lib/keepShown";
 import { t } from "../../i18n";
 import { newId } from "../../lib/api";
 import { textOf, type Descriptor, type ExtendText } from "../../lib/extend";
@@ -91,7 +92,10 @@ export function channelKindDescriptors(
 export function eventKindDescriptors(
   descriptors: readonly Descriptor[] = [],
 ): EventKindDescriptor[] {
-  return descriptors.filter((d): d is EventKindDescriptor => d.kind === "eventKind");
+  return descriptors.filter(
+    (d): d is EventKindDescriptor =>
+      d.kind === "eventKind" && (keepShown() || d.id !== "kept.attention"),
+  );
 }
 
 export function channelKindDescriptor(

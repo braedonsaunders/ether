@@ -38,24 +38,51 @@ func PluginProjectedPredicate(ctx context.Context, library core.LibraryID) Proje
 	return p.rule
 }
 
+// pluginViewerPredicate has PluginProjectedPredicate say all that keeps an item of lib
+// from v: the viewer's own rules, rating limit, blocked genres and hidden titles. ok is
+// false when the store knows no such condition, and err why it can't be made now.
+func (s *Service) pluginViewerPredicate(ctx context.Context, v *core.User, lib core.Library, q frontend.ItemQuery) (_ context.Context, ok bool, err error) {
+	if v == nil || s.d.PageExclusions == nil {
+		return ctx, false, nil
+	}
+	sink, canCompile := s.d.PluginLibraries.(interface {
+		CompilePluginListing(context.Context, core.Library, frontend.ItemQuery, libraryfilter.PluginTitlePolicy) (ProjectedPluginPredicate, bool)
+	})
+	provider, known := s.d.Visibility.Policy.(interface {
+		PluginTitleCataloguePolicy(*core.User) libraryfilter.PluginTitlePolicy
+	})
+	if !canCompile || !known {
+		return ctx, false, nil
+	}
+	ex := s.d.PageExclusions(ctx, v, s.d.PluginLibraries.RootMediaType(ctx, lib))
+	if ex.Err != nil {
+		return ctx, false, ex.Err
+	}
+	policy := provider.PluginTitleCataloguePolicy(v)
+	policy.RatingCap, policy.HiddenKeys, policy.BlockedGenres = v.MaxContentRating, ex.Keys, ex.ExcludeGenres
+	policy.Movie, policy.Show = ex.Movie, ex.Television
+	rule, ok := sink.CompilePluginListing(ctx, lib, q, policy)
+	if !ok {
+		return ctx, false, fmt.Errorf("the rules of a viewer can't be applied to library %d", lib.ID)
+	}
+	return context.WithValue(ctx, pluginProjectedPredicateKey{}, projectedPredicateScope{lib.ID, rule}), true, nil
+}
+
+// pluginFacetScope has the values and counts of a plugin library's facets follow what v
+// may see. A viewer whom nothing is kept from costs no more than before. When it can't be
+// told what is kept from v, there are no values: they could name just that.
+func (s *Service) pluginFacetScope(ctx context.Context, v *core.User, lib core.Library) (context.Context, error) {
+	if lib.Source != core.LibraryPlugin {
+		return ctx, nil
+	}
+	ctx, _, err := s.pluginViewerPredicate(core.WithCatalogViewer(ctx, v), v, lib, frontend.ItemQuery{})
+	return ctx, err
+}
+
 func (s *Service) pluginProjectedBrowseContext(ctx context.Context, v *core.User, lib core.Library, q frontend.ItemQuery) context.Context {
-	if core.ExactListingTotal(ctx) && v != nil {
-		sink, canCompile := s.d.PluginLibraries.(interface {
-			CompilePluginListing(context.Context, core.Library, frontend.ItemQuery, libraryfilter.PluginTitlePolicy) (ProjectedPluginPredicate, bool)
-		})
-		provider, known := s.d.Visibility.Policy.(interface {
-			PluginTitleCataloguePolicy(*core.User) libraryfilter.PluginTitlePolicy
-		})
-		if canCompile && known && s.d.PageExclusions != nil {
-			ex := s.d.PageExclusions(ctx, v, s.d.PluginLibraries.RootMediaType(ctx, lib))
-			if ex.Err == nil {
-				policy := provider.PluginTitleCataloguePolicy(v)
-				policy.RatingCap, policy.HiddenKeys, policy.BlockedGenres = v.MaxContentRating, ex.Keys, ex.ExcludeGenres
-				policy.Movie, policy.Show = ex.Movie, ex.Television
-				if rule, ok := sink.CompilePluginListing(ctx, lib, q, policy); ok {
-					return context.WithValue(ctx, pluginProjectedPredicateKey{}, projectedPredicateScope{lib.ID, rule})
-				}
-			}
+	if core.ExactListingTotal(ctx) {
+		if scoped, ok, err := s.pluginViewerPredicate(ctx, v, lib, q); ok && err == nil {
+			return scoped
 		}
 	}
 	source, ok := s.d.PluginLibraries.(interface {

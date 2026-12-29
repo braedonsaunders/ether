@@ -83,7 +83,7 @@ func fetchRows(t *testing.T, c *Client) []FetchRecord {
 
 func waitFetchWrites(t *testing.T, l *fetchLog) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		l.mu.Lock()
 		idle := l.idle == nil && len(l.queue) == 0

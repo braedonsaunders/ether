@@ -84,7 +84,9 @@ func (c *Catalog) swapTiers(ctx context.Context, touched *tierTouched, p *TierMi
 			if errors.Is(err, errTierCopyStale) {
 				// Later writes went to both tables, so nothing is lost.
 				c.log.Info("catalog: tier migration copies again: an index of catalog_titles changed meanwhile")
-				err = discardTierCopy(ctx, c.db)
+				if err = discardTierCopy(ctx, c.db); err == nil {
+					err = store.QueueRetiredSQLiteTables(ctx, c.db)
+				}
 			}
 		case "cleanup":
 			// Restore bounded rank reads before the potentially long orphan
@@ -622,7 +624,7 @@ func (c *Catalog) tierSwap(ctx context.Context, p *TierMigration) error {
 	lateTook := time.Since(lateBegan)
 	type trig struct{ name, sql string }
 	var saved []trig
-	rows, err := tx.QueryContext(ctx, `SELECT name, sql FROM sqlite_master WHERE type='trigger' AND (tbl_name IN ('catalog_titles', ?) OR name IN ('catalog_person_title_rank_credit_insert','catalog_person_title_rank_credit_update')) ORDER BY name`, tierKeepTable)
+	rows, err := tx.QueryContext(ctx, `SELECT name, sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN ('catalog_titles', ?) ORDER BY name`, tierKeepTable)
 	if err != nil {
 		return err
 	}
@@ -774,6 +776,12 @@ func (c *Catalog) tierCopyLate(ctx context.Context, tx *sql.Tx, late *tierTouche
 	return nil
 }
 
+// tierPutOffWait is how long the clean-up waits when its moment has not come.
+var tierPutOffWait = time.Minute
+
+// dropTierTurn is store.DropSQLiteTablesTurn, but for tests.
+var dropTierTurn = store.DropSQLiteTablesTurn
+
 // tierCleanup drops the old table and FTS table, in bounded turns.
 func (c *Catalog) tierCleanup(ctx context.Context, p *TierMigration) error {
 	for done := false; !done; {
@@ -781,7 +789,11 @@ func (c *Catalog) tierCleanup(ctx context.Context, p *TierMigration) error {
 			return ctx.Err()
 		}
 		var err error
-		if done, err = store.DropSQLiteTablesTurn(ctx, c.db, tierOldFTS, tierOldTable); err != nil {
+		if done, err = dropTierTurn(ctx, c.db, tierOldFTS, tierOldTable); errors.Is(err, store.ErrOnlinePutOff) {
+			if !c.waitTier(ctx, tierPutOffWait) {
+				return ctx.Err()
+			}
+		} else if err != nil {
 			return fmt.Errorf("catalog: tier migration: drop the old rows: %w", err)
 		}
 	}
@@ -807,30 +819,20 @@ func settleTierTx(ctx context.Context, db *sql.DB, write func(*sql.Tx) error) er
 	return tx.Commit()
 }
 
-func dropTierTables(ctx context.Context, db *sql.DB, tables ...string) error {
-	for done := false; !done; {
-		var err error
-		if done, err = store.DropSQLiteTablesTurn(ctx, db, tables...); err != nil {
-			return fmt.Errorf("catalog: end a tier migration: %w", err)
-		}
-	}
-	return nil
-}
-
-// discardTierCopy throws the copy away, wherever it stopped: the migration
-// starts again with a new one.
+// discardTierCopy gives the copy up, wherever it stopped: the migration starts again with
+// a new one, and what was copied goes behind the pages.
 func discardTierCopy(ctx context.Context, db *sql.DB) error {
-	if err := settleTierTx(ctx, db, func(tx *sql.Tx) error {
+	return settleTierTx(ctx, db, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `DROP TRIGGER IF EXISTS catalog_tier_capture_insert;
 DROP TRIGGER IF EXISTS catalog_tier_capture_update;
 DROP TRIGGER IF EXISTS catalog_tier_capture_delete;
 DELETE FROM catalog_meta WHERE k='`+tierMetaCursor+`' AND EXISTS(SELECT 1 FROM catalog_meta WHERE k='`+tierMetaPhase+`');
 DELETE FROM catalog_meta WHERE k IN ('`+tierMetaPhase+`','`+tierMetaIndex+`');`)
-		return err
-	}); err != nil {
-		return err
-	}
-	return dropTierTables(ctx, db, tierKeepTable, tierKeepFTS)
+		if err != nil {
+			return err
+		}
+		return store.RetireSQLiteTables(ctx, tx, tierKeepTable, tierKeepFTS)
+	})
 }
 
 // finishTierExchange gives the indexes of an exchanged table their names. The
@@ -851,12 +853,9 @@ func finishTierExchange(ctx context.Context, db *sql.DB) error {
 				return err
 			}
 		}
-		return nil
+		return store.RetireSQLiteTables(ctx, tx, tierOldFTS, tierOldTable)
 	})
 	if err != nil {
-		return err
-	}
-	if err := dropTierTables(ctx, db, tierOldFTS, tierOldTable); err != nil {
 		return err
 	}
 	return settleTierTx(ctx, db, func(tx *sql.Tx) error {
@@ -914,8 +913,8 @@ func tierIndexes(ctx context.Context, q store.Querier, where string) ([]tierInde
 // settleTierSwap ends what a tier migration of an earlier release left half
 // done, before this release's first migration. A copy is thrown away: the
 // migration makes it again after the upgrade, of the upgraded table. An
-// exchanged table keeps its place: the old one goes, whose indexes still had
-// the real names, and its own take them.
+// exchanged table keeps its place, and its indexes take the real names, which those of
+// the old one had. What is left over only gets another name here: no start waits for it.
 func settleTierSwap(ctx context.Context, db *sql.DB) error {
 	var phase string
 	var known bool

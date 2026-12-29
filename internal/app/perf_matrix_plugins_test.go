@@ -311,6 +311,11 @@ func installPerfMatrixSports(ctx context.Context, a *App) error {
 			status: {state: "in", detail: "Second period", period: 2},
 			competitors: [{id: "home-" + i, name: "Home " + i}, {id: "away-" + i, name: "Away " + i}]
 		}));
+		// One that is still to come, for the schedule and its picture.
+		events.push(Object.assign({}, events[0], {
+			id: "coming", title: "Fixture final", start: new Date(Date.now() + 72000000).toISOString(),
+			status: {state: "pre", detail: "Tomorrow"}
+		}));
 		if (req.path && req.path.indexOf("/events/game-") >= 0) {
 			const id = req.path.split("/").pop();
 			return {status:200, body:events.find(event => event.id === id) || events[0]};

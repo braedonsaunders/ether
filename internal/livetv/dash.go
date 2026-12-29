@@ -22,7 +22,7 @@ import (
 var dashURL = regexp.MustCompile(`(initialization|media)="([^"]+)"`)
 
 func (s *Service) ServeDASH(w http.ResponseWriter, r *http.Request, id string, u *core.User) error {
-	ss, done, err := s.beginDelivery(r, id, u)
+	ss, done, err := s.beginDelivery(r, id, u, false)
 	if err != nil {
 		writeStreamError(w, err)
 		return nil
@@ -296,7 +296,7 @@ func (s *Service) ensureDASH(ctx context.Context, ss *session, id string) (core.
 	if err := ss.live(ctx); err != nil {
 		return nil, err
 	}
-	hs, err := runner.StartHLS(s.serviceContext(), core.HLSRequest{SessionID: "livetv-dash-" + id, InputURL: input, LiveInput: true, Info: *info, Decision: dec, Protocol: core.ProtocolDASH, SegmentDuration: s.latencyPolicy().SegmentDuration()})
+	hs, err := runner.StartHLS(s.serviceContext(), core.HLSRequest{SessionID: "livetv-dash-" + id, InputURL: input, LiveInput: true, LiveInputGiven: s.inputGiven(ss), Info: *info, Decision: dec, Protocol: core.ProtocolDASH, SegmentDuration: s.latencyPolicy().SegmentDuration()})
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +334,7 @@ func (s *Service) ensureDASH(ctx context.Context, ss *session, id string) (core.
 }
 
 func (s *Service) ServeDASHPart(w http.ResponseWriter, r *http.Request, id string, u *core.User, rep, n int, init bool) {
-	ss, done, err := s.beginDelivery(r, id, u)
+	ss, done, err := s.beginDelivery(r, id, u, true)
 	if err != nil {
 		writeStreamError(w, err)
 		return

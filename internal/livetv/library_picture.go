@@ -22,7 +22,7 @@ const (
 	baselineSoftwareKbps = 3000 // 720p, and the source limit of a host without hardware
 	baselineHardwareKbps = 6000 // 1080p, and the source limit of a host with hardware
 
-	// The first try at a programme that is on already may open a larger copy: the
+	// The first try at a programme, on already or next, may open a larger copy: the
 	// baseline's limit leaves copies that look worse than the channel's picture.
 	// A copy that doesn't open or keep up gives way to one within the baseline.
 	firstCopySoftwareKbps = 10000
@@ -72,7 +72,6 @@ const (
 	pictureFewEncoders    = "720p, so a movie can be converted at the same time."
 	pictureFewFor4K       = "Too few videos can be converted at the same time here for a 4K channel."
 	pictureUHDStopped     = "The graphics card stopped making 4K, so this channel continues at 1080p."
-	pictureUHDPaused      = "4K failed twice in a short time, so new channels start at 1080p for an hour."
 	pictureUHDShared      = "Someone's app can't play 4K, and the server had no room for a second picture."
 	pictureOtherChannels  = "Other channels are using the processor right now."
 )
@@ -220,11 +219,6 @@ func (s *Service) uhdLibraryPicture(p *libraryPicture, measured transcode.Channe
 		return false
 	}
 	p.limit, p.reason = core.ChannelPictureNextStart, pictureReason(core.ChannelPictureNextStart, 0)
-	if s.uhdFailures.paused(time.Now()) {
-		p.limit, p.reason = core.ChannelPictureGraphics, pictureUHDPaused
-		stays("4K encoders failed twice within a short time")
-		return false
-	}
 	if !viewer {
 		stays("the first viewer does not take it")
 		return false

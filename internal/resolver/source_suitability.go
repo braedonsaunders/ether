@@ -37,7 +37,7 @@ func sourceSuitabilityWithLanguages(r core.Release, t *core.Title, p core.Qualit
 		// screeners, R5s and workprints all play only where it is on.
 		switch {
 		case info.Source == core.SourceCam || r.Info.Source == core.SourceCam:
-			return "cam not allowed"
+			return camNotAllowed
 		case info.Source == core.SourceScreener || r.Info.Source == core.SourceScreener:
 			return "screener not allowed"
 		}
@@ -150,3 +150,5 @@ func (s *Service) knownUnavailableSince(ctx context.Context, keys []core.RatingK
 	}
 	return out
 }
+
+const camNotAllowed = "cam not allowed"

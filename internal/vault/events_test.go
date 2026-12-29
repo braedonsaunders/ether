@@ -41,7 +41,7 @@ func TestVaultEmitsAllEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	evStored := rec.WaitFor(t, events.EventVaultRecordStored, time.Second)
+	evStored := rec.WaitFor(t, events.EventVaultRecordStored, 2*time.Minute)
 	if err := reg.ValidatePayload(evStored.Type, evStored.Payload); err != nil {
 		t.Fatalf("stored payload invalid: %v", err)
 	}
@@ -53,7 +53,7 @@ func TestVaultEmitsAllEvents(t *testing.T) {
 		t.Fatalf("unexpected stored payload: %+v", stored)
 	}
 
-	evQuota := rec.WaitFor(t, events.EventVaultQuotaWarning, time.Second)
+	evQuota := rec.WaitFor(t, events.EventVaultQuotaWarning, 2*time.Minute)
 	if err := reg.ValidatePayload(evQuota.Type, evQuota.Payload); err != nil {
 		t.Fatalf("quota payload invalid: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestVaultEmitsAllEvents(t *testing.T) {
 	if err := s.MarkHealth(ctx, k2, HealthDead); err != nil {
 		t.Fatal(err)
 	}
-	evDead := rec.WaitFor(t, events.EventVaultRecordDead, time.Second)
+	evDead := rec.WaitFor(t, events.EventVaultRecordDead, 2*time.Minute)
 	if err := reg.ValidatePayload(evDead.Type, evDead.Payload); err != nil {
 		t.Fatalf("dead payload invalid: %v", err)
 	}
@@ -117,7 +117,7 @@ func TestVaultEmitsAllEvents(t *testing.T) {
 	if err := lib.Compact(ctx); err != nil {
 		t.Fatal(err)
 	}
-	evCompacted := rec.WaitFor(t, events.EventVaultPackCompacted, time.Second)
+	evCompacted := rec.WaitFor(t, events.EventVaultPackCompacted, 2*time.Minute)
 	if err := reg.ValidatePayload(evCompacted.Type, evCompacted.Payload); err != nil {
 		t.Fatalf("compacted payload invalid: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestVaultEmitsAllEvents(t *testing.T) {
 	if _, err := s.Get(ctx, k3); !errors.Is(err, ErrPayloadMissing) {
 		t.Fatalf("expected ErrPayloadMissing, got %v", err)
 	}
-	evMissing := rec.WaitFor(t, events.EventVaultPayloadMissing, time.Second)
+	evMissing := rec.WaitFor(t, events.EventVaultPayloadMissing, 2*time.Minute)
 	if err := reg.ValidatePayload(evMissing.Type, evMissing.Payload); err != nil {
 		t.Fatalf("missing payload invalid: %v", err)
 	}

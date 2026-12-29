@@ -166,7 +166,7 @@ func TestOutboxLogsOnlyHeldWrites(t *testing.T) {
 			if tc.down {
 				avail.OK()
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 			if err := ob.Close(ctx); err != nil {
 				t.Fatal(err)
@@ -351,7 +351,7 @@ func TestOutboxFailedDirectWriteDoesNotOverwriteNewerQueued(t *testing.T) {
 	t.Cleanup(func() {
 		stopDirect()
 		stopReplay()
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		select {
 		case <-done:
@@ -366,7 +366,7 @@ func TestOutboxFailedDirectWriteDoesNotOverwriteNewerQueued(t *testing.T) {
 		t.Helper()
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal(failure)
 		}
 	}
@@ -599,7 +599,7 @@ func TestNestedOutboxApplySharesWriteSlot(t *testing.T) {
 	})
 	defer inner.Close(t.Context())
 	defer outer.Close(t.Context())
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	if err := outer.apply(ctx, "a", 1); err != nil {
 		t.Fatal(err)

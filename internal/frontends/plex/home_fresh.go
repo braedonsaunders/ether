@@ -34,6 +34,15 @@ func continueRow(id string) bool {
 	return strings.Contains(id, ".inprogress.")
 }
 
+// ContinueWatchingRead reports a request for what the viewer has begun, and nothing else.
+func ContinueWatchingRead(r *http.Request) bool {
+	switch r.URL.Path {
+	case "/hubs/continueWatching", "/hubs/continueWatching/items", "/hubs/home/continueWatching", movedContinueItemURL:
+		return true
+	}
+	return false
+}
+
 // upNextRow reports the row of the next episodes.
 func upNextRow(id string) bool { return !continueRow(id) && producerStem(rowHubID(id)) == "ondeck" }
 

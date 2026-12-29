@@ -34,19 +34,22 @@ func (i *instance) playlistRoutes() error {
 	return nil
 }
 
-func (i *instance) playlistLibrary(r *http.Request) (*frontend.Viewer, string, frontend.PlaylistLibrary, bool) {
+func (i *instance) playlistLibrary(r *http.Request) (*frontend.Viewer, string, frontend.PlaylistLibrary, error) {
 	viewer, token, err := i.viewer(r)
-	if err != nil || viewer == nil {
-		return nil, "", nil, false
+	if err == nil && viewer == nil {
+		err = frontend.ErrUnauthorized
+	}
+	if err != nil {
+		return nil, "", nil, err
 	}
 	library, _ := i.host.Experience.(frontend.PlaylistLibrary)
-	return viewer, token, library, true
+	return viewer, token, library, nil
 }
 
 func (i *instance) playlists(w http.ResponseWriter, r *http.Request) {
-	viewer, _, library, ok := i.playlistLibrary(r)
-	if !ok {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	viewer, _, library, err := i.playlistLibrary(r)
+	if err != nil {
+		refused(w, err)
 		return
 	}
 	if library == nil {
@@ -121,9 +124,9 @@ func writePlaylistSummary(w http.ResponseWriter, playlist *frontend.Playlist) {
 }
 
 func (i *instance) createPlaylist(w http.ResponseWriter, r *http.Request) {
-	viewer, _, library, ok := i.playlistLibrary(r)
-	if !ok {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	viewer, _, library, err := i.playlistLibrary(r)
+	if err != nil {
+		refused(w, err)
 		return
 	}
 	if library == nil {
@@ -369,9 +372,9 @@ func (i *instance) editPlaylistItem(w http.ResponseWriter, r *http.Request, move
 }
 
 func (i *instance) siloPlaylistKey(w http.ResponseWriter, r *http.Request) (*frontend.Viewer, string, frontend.PlaylistLibrary, frontend.RatingKey, bool) {
-	viewer, token, library, ok := i.playlistLibrary(r)
-	if !ok {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	viewer, token, library, err := i.playlistLibrary(r)
+	if err != nil {
+		refused(w, err)
 		return nil, "", nil, 0, false
 	}
 	if library == nil || i.host.Experience == nil {

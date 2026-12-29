@@ -63,7 +63,7 @@ func TestPrefixConfirmIgnoresRejectedHedgeCRC(t *testing.T) {
 	if _, err := src.ReadMetadataAtContext(context.Background(), make([]byte, 4096), 0); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	fetch := src.startTestPrefix(ctx)
 	got := make([]byte, 4096)

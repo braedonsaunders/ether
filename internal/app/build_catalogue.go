@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/catalog"
@@ -20,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
+	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -43,20 +45,19 @@ func (a *App) refreshLibraryPolicies(ctx context.Context) error {
 	if a == nil || a.catalog == nil {
 		return nil
 	}
+	// Before the rules are read: a mark that comes later belongs to a later change.
+	var owed []string
+	if a.db != nil {
+		var err error
+		if owed, err = viewerpolicy.OwedConfig(ctx, a.db); err != nil {
+			a.log.Warn("libraries: read the notes owed", "err", err)
+		}
+	}
 	if err := a.catalog.SetLibraryPolicies(ctx, a.loadLibraryPolicies(ctx)); err != nil {
 		return err
 	}
 	if a.db != nil {
-		if err := a.publishPolicyConfig(); err != nil && a.log != nil {
-			a.log.Error("libraries: publish policy config", "err", err)
-		}
-	}
-	if a.pluginsRT != nil && a.users != nil {
-		if viewers, err := a.users.Users(ctx); err == nil {
-			for _, viewer := range viewers {
-				a.publishViewerPluginShelfAdmission(ctx, viewer.ID)
-			}
-		}
+		a.publishLibraryRules(owed)
 	}
 	a.publishDashboard()
 	return nil
@@ -101,6 +102,8 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 		if err := store.PrimeSQLiteReaders(ctx, browseReader, min(4, sqliteBrowseCapacity)); err != nil {
 			log.Warn("catalogue reader initialization", "err", err)
 		}
+		// So is what people press served, however busy the disk is then.
+		store.KeepForSaves(ctx, a.db, 10*time.Second)
 		a.keepReaders = func(ctx context.Context) {
 			if hoststat.SmallMemoryHost() {
 				store.KeepSQLiteReaders(ctx, browseReader, 1)
@@ -127,10 +130,15 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 			// Built and kept only where RunTail runs (nodes that serve search).
 			catalog.WithTailIndex(dir, admin.DiskFree))
 	}
-	opts = append(opts, catalog.WithContinueTables(state.ContinueTables))
+	a.closers = append(a.closers, store.CountPeople(a.db, a.somebodyWaits))
+	opts = append(opts, catalog.WithContinueTables(state.ContinueTables), catalog.WithClientBusy(a.somebodyWaits))
+	if !a.opts.searchInMemory {
+		opts = append(opts, catalog.WithSearchFile(a.opts.DataDir, a.clusterNodeID()))
+	}
 	if a.catalog, err = catalog.New(a.db, a.tmdb, cfg.Catalog, log.With("component", "catalog"), opts...); err != nil {
 		return fmt.Errorf("catalog: %w", err)
 	}
+	a.catalog.OpenSearchFile()
 	a.catalog.OnLibraryMembershipRefreshed(a.libraries.ContentsChanged)
 	a.catalog.SetTallyPendingHealth(func(problem string) {
 		if problem == "" {

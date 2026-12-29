@@ -3,7 +3,7 @@ name: ether
 description: Ether role pools with persistent node identity and private TLS transport
 # Both follow the newest stable release; the release workflow refuses a stable
 # tag until they match it.
-version: 0.4.1
-appVersion: "0.4.1"
+version: 0.4.3
+appVersion: "0.4.3"
 type: application
 kubeVersion: ">=1.32.0-0"

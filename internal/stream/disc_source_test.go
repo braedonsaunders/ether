@@ -297,7 +297,7 @@ func TestDiscNavigationDoesNotFetchDVDTitleVOB(t *testing.T) {
 	last := postID("dvd.iso", (len(image)+(64<<10)-1)/(64<<10))
 	f.setMissing(last)
 	e := newTestEngine(t, f, nil, Options{})
-	ctx, cancel := context.WithTimeout(core.WithDiscNavigation(t.Context()), 5*time.Second)
+	ctx, cancel := context.WithTimeout(core.WithDiscNavigation(t.Context()), 2*time.Minute)
 	defer cancel()
 	src, err := e.Open(ctx, "menu-first-dvd", doc)
 	if err != nil {
@@ -341,7 +341,7 @@ func TestDiscNavigationLoadsPAR2AlongsideRARDirectory(t *testing.T) {
 		postFile{name: "disc.par2", data: par2Index(4096, par2test.File{Name: "disc.rar", Data: volumes[0]})},
 	)
 	e := newTestEngine(t, f, nil, Options{})
-	ctx, cancel := context.WithTimeout(core.WithDiscNavigation(t.Context()), 5*time.Second)
+	ctx, cancel := context.WithTimeout(core.WithDiscNavigation(t.Context()), 2*time.Minute)
 	defer cancel()
 	src, err := e.Open(ctx, "parallel-menu-index", doc)
 	if err != nil {
@@ -563,7 +563,7 @@ func TestDiscRARLayoutPersistsAcrossRestart(t *testing.T) {
 	doc := postVolumes(t, f, 4<<10, volumes, newStyle("cached-hdmv"))
 	dir := t.TempDir()
 	open := func(e *Engine) *source {
-		ctx, cancel := context.WithTimeout(core.WithDiscNavigation(t.Context()), 10*time.Second)
+		ctx, cancel := context.WithTimeout(core.WithDiscNavigation(t.Context()), 2*time.Minute)
 		defer cancel()
 		media, err := e.Open(ctx, "cached-hdmv", doc)
 		if err != nil {

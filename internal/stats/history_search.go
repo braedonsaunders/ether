@@ -34,24 +34,24 @@ func (d historyDimension) expression(alias string) string {
 }
 
 func init() {
-	var old, sqlite, postgres strings.Builder
+	var old, postgres strings.Builder
 	for _, dim := range historyDimensions {
 		index := `stats_history_search_` + dim.name
 		key := dim.expression("") + `,started DESC`
 		old.WriteString(`CREATE INDEX ` + index + ` ON stats_plays(` + key + `);` + "\n")
-		sqlite.WriteString(`DROP INDEX ` + index + `;`)
 		postgres.WriteString(`DROP INDEX ` + index + `;`)
 		for _, population := range []struct{ suffix, where string }{
 			{"", historyRecorded}, {"_refused", historyRefused},
 		} {
 			create := `CREATE INDEX ` + index + population.suffix + ` ON stats_plays(` + key
-			sqlite.WriteString(create + `,user_id,watched_ms,completed) WHERE ` + population.where + `;`)
 			postgres.WriteString(create + `) INCLUDE (user_id,watched_ms,completed) WHERE ` + population.where + `;`)
 		}
 	}
-	store.Register("stats", 31, old.String())
+	// SQLite builds them after the server listens: stats_history_indexes. A beta's of /31
+	// are dropped by /39.
+	store.Register("stats", 31, `SELECT 1;`)
 	store.RegisterDialect("stats", 31, store.Postgres, old.String()+namematch.PostgresFoldFunction())
-	store.Register("stats", 34, sqlite.String())
+	store.Register("stats", 34, `SELECT 1;`)
 	store.RegisterDialect("stats", 34, store.Postgres, postgres.String())
 }
 

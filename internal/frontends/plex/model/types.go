@@ -200,6 +200,9 @@ type Metadata struct {
 	LiveChannel string `plex:"-"`
 	LiveStart   int64  `plex:"-"`
 	LiveEnd     int64  `plex:"-"`
+	// WideCardVersion stands for the owner's design of the title's card in a
+	// wide row. Only the addresses of such a row carry it.
+	WideCardVersion string `plex:"-"`
 
 	// On Deck items lead with their sync flag and section (PMS).
 	AllowSync             *bool    `plex:"allowSync"`

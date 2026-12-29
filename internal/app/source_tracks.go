@@ -116,6 +116,14 @@ func (s subtitleSurface) ProjectSourceTracks(ctx context.Context, request fronte
 	return info
 }
 
+// fetchNextMarkers asks for the skip markers of the next episode while this one plays. It
+// begins by itself: no page opens that would ask, and a start hardly waits for them.
+func (a *App) fetchNextMarkers(key core.RatingKey, info core.MediaInfo) {
+	if a.markers != nil {
+		a.markers.WarmForViewer(key, info)
+	}
+}
+
 func (a *App) prepareDetailTracks(title *core.Title, user *core.User, caps core.ClientCaps, rel core.Release, info core.MediaInfo) {
 	if a.markers != nil && title != nil {
 		a.markers.WarmForViewer(title.Key, info) // so that Play has them without waiting
@@ -143,9 +151,13 @@ func (a *App) prepareDetailTracks(title *core.Title, user *core.User, caps core.
 	})
 }
 
-// beginPlayTracks starts the subtitle search of a Play before its queue and menu
-// are written, which can take seconds on a busy server. They join the search.
+// beginPlayTracks starts the subtitle search of a Play, and asks for its skip markers,
+// before its queue and menu are written, which can take seconds on a busy server. They
+// join both. A Play straight from a card has had no page that asked before.
 func (a *App) beginPlayTracks(title *core.Title, user *core.User, caps core.ClientCaps, rel core.Release, info core.MediaInfo) {
+	if a.markers != nil && title != nil {
+		a.markers.WarmForViewer(title.Key, info)
+	}
 	if a.subtitles == nil || !a.subtitles.Enabled() || title == nil || user == nil || caps.ClientID == "" {
 		return
 	}
@@ -154,6 +166,18 @@ func (a *App) beginPlayTracks(title *core.Title, user *core.User, caps core.Clie
 			Access: frontend.SessionAccess{Viewer: user, Device: frontend.Device{ID: caps.ClientID}, Protocol: frontend.Protocol(caps.Protocol)},
 			Title:  title, Media: info, ReleaseID: rel.ID, ReleaseName: rel.Name, AtStart: true, SuppressAutomaticSelection: true,
 		})
+	})
+}
+
+// notifyPageMeasured asks an open page to read its title again. Plex pages are
+// told by the frontend that rendered them, and Vela reads such a page again by
+// itself.
+func (a *App) notifyPageMeasured(title *core.Title, viewer *core.User, caps core.ClientCaps) {
+	if a.sessionEvents == nil || caps.Protocol == "plex" || caps.Protocol == "vela" {
+		return
+	}
+	a.background.Start(func(ctx context.Context) {
+		_ = a.sessionEvents.Publish(ctx, frontend.Event{Type: "LibraryChanged", Cause: frontend.EventCauseItemUpdated, ViewerID: viewer.ID, Item: title.Key})
 	})
 }
 

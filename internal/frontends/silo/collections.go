@@ -43,7 +43,7 @@ func (i *instance) collectionRoutes() error {
 func (i *instance) collectionCapabilities(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	_, allowed := i.host.Experience.(frontend.CollectionReads)
@@ -78,7 +78,7 @@ func (i *instance) collectionUnavailable(w http.ResponseWriter, r *http.Request,
 func (i *instance) collectionReader(w http.ResponseWriter, r *http.Request) (*frontend.Viewer, string, frontend.CollectionReads) {
 	v, token, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return nil, "", nil
 	}
 	if r.Header.Get("X-Profile-Id") == "" {

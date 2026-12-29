@@ -75,8 +75,10 @@ type onlineWork struct {
 	home map[string]bool
 	// early is set while an unfinished upgrade rests (RestOnlineUpgrade): the
 	// only units of it that run. rested is closed when the rest ends.
-	early   map[string]bool
-	rested  chan struct{}
+	early  map[string]bool
+	rested chan struct{}
+	// turns counts what each unit of an upgrade has had (online_order.go).
+	turns   map[string]int
 	wake    chan struct{}
 	changed chan struct{}
 }
@@ -98,7 +100,7 @@ func onlineWorkOf(db *sql.DB) *onlineWork {
 	}
 	w, _ := onlineWorks.LoadOrStore(db, &onlineWork{
 		steps: make(map[string]onlineUnit), failed: make(map[string]int), failure: make(map[string]error),
-		retryAt: make(map[string]time.Time), progress: time.Now(), home: make(map[string]bool),
+		retryAt: make(map[string]time.Time), progress: time.Now(), home: make(map[string]bool), turns: make(map[string]int),
 		wake: make(chan struct{}, 1), changed: make(chan struct{}),
 	})
 	return w.(*onlineWork)
@@ -256,7 +258,8 @@ func queueOnlineUnit(db *sql.DB, key string, step onlineUnit, home bool) {
 
 // ServeOnlineWork resumes unfinished work and then runs the queue until ctx
 // ends, one step at a time and in turn, so a short unit does not wait for a
-// long one to finish. report receives each failure; it may be nil.
+// long one to finish. The long ones of an upgrade go in their order
+// (online_order.go). report receives each failure; it may be nil.
 func ServeOnlineWork(ctx context.Context, db *sql.DB, report func(key string, err error)) {
 	if db == nil {
 		return
@@ -311,6 +314,10 @@ func ServeOnlineWork(ctx context.Context, db *sql.DB, report func(key string, er
 // It is no failure: the unit is tried again after viewersPoll.
 var errOnlinePutOff = errors.New("store: online work waits for a better moment")
 
+// ErrOnlinePutOff is that end for who takes turns outside the queue (DropSQLiteTablesTurn):
+// no failure, and the same turn can be taken again later.
+var ErrOnlinePutOff = errOnlinePutOff
+
 // Every source must answer before the queue runs, so a restart cannot leave
 // half-built work waiting for an unrelated trigger.
 func resumeOnlineSources(ctx context.Context, db *sql.DB, report func(string, error)) bool {
@@ -350,6 +357,7 @@ func DrainOnlineWork(ctx context.Context, db *sql.DB) error {
 	}
 	w := onlineWorkOf(db)
 	w.endRest()
+	alone := context.WithValue(ctx, onlineAloneKey{}, true)
 	for {
 		w.mu.Lock()
 		if len(w.order) == 0 && w.running == "" {
@@ -371,7 +379,7 @@ func DrainOnlineWork(ctx context.Context, db *sql.DB) error {
 		if step == nil {
 			continue
 		}
-		done, err := step(ctx, db)
+		done, err := step(alone, db)
 		w.finish(key, done, err)
 		if err != nil {
 			return err
@@ -384,6 +392,10 @@ func DrainOnlineWork(ctx context.Context, db *sql.DB) error {
 	}
 }
 
+// onlineAloneKey marks work that DrainOnlineWork runs without a server: nobody waits behind
+// it, and it has to come to its end.
+type onlineAloneKey struct{}
+
 type onlineTurnKey struct{}
 
 // WithOnlineTurn calls after between two turns of the work DrainOnlineWork runs
@@ -395,6 +407,7 @@ func WithOnlineTurn(ctx context.Context, after func() error) context.Context {
 
 func runOnlineStep(ctx context.Context, db *sql.DB, step OnlineStep) (bool, error) {
 	var done bool
+	ctx = context.WithValue(ctx, chunkPriceKey{}, &chunkPrice{})
 	// A long run of steps keeps to the WAL budget: a step that leaves the
 	// WAL over it makes the next one wait, here between steps and holding
 	// nothing, until the WAL has been truncated (wal_hold.go).
@@ -418,8 +431,9 @@ func (w *onlineWork) take(now time.Time, ignoreDelay bool) (string, onlineUnit, 
 		return "", nil, 0
 	}
 	var wait time.Duration
+	parked := w.parkedLocked(now, ignoreDelay)
 	for i, key := range w.order {
-		if w.restsLocked(key) {
+		if w.restsLocked(key) || parked[key] {
 			continue
 		}
 		if at, delayed := w.retryAt[key]; delayed && !ignoreDelay && at.After(now) {
@@ -449,6 +463,7 @@ func (w *onlineWork) finish(key string, done bool, err error) {
 	settle = w.home[key] && (done || err != nil)
 	w.running = ""
 	if err == nil {
+		w.turns[key]++
 		w.progress = time.Now()
 	}
 	switch {
@@ -473,6 +488,7 @@ func (w *onlineWork) finish(key string, done bool, err error) {
 		delete(w.retryAt, key)
 		delete(w.steps, key)
 		delete(w.home, key)
+		delete(w.turns, key)
 	}
 	w.again = false
 	w.changedLocked()

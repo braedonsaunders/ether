@@ -217,6 +217,11 @@ type HLSRequest struct {
 	// LiveEndOnEOF publishes the final live segments and ends the playlist
 	// on a clean encoder exit, letting an owned relay splice the next input.
 	LiveEndOnEOF bool `json:"-"`
+	// LiveInputGiven reports how much of a channel the input has handed to the reader
+	// that began after a time, counted from its first full picture, and when that was.
+	LiveInputGiven func(from time.Time) (media time.Duration, first time.Time) `json:"-"`
+	// WithoutCard goes on with a channel that has left the graphics card.
+	WithoutCard bool `json:"-"`
 	// CopyTimestamps preserves source timestamps for HTTP Matroska output.
 	CopyTimestamps bool
 	// InputHeaders are optional HTTP headers ffmpeg must send when reading
@@ -317,7 +322,6 @@ type AudioProcessing struct {
 	PlexBoostDialog *bool
 	Loudness        *bool
 	VolumePercent   int
-	Measurement     *Loudness
 }
 
 // RequestsFilters reports an explicit request to process the audio.
@@ -361,8 +365,8 @@ type DecideOptions struct {
 
 	DirectPlay   bool // client allows direct play
 	DirectStream bool // client allows remux
-	// PreferHLSCopyContainer selects an explicitly requested HLS container
-	// over direct play when both video and audio can be copied.
+	// PreferHLSCopyContainer is the HLS container an app names for a film that has to be
+	// repackaged. It is no reason to repackage one.
 	PreferHLSCopyContainer string `json:",omitempty"`
 	// ServerHLS records when Ether chooses HLS instead of the allowed original delivery.
 	ServerHLS       bool            `json:",omitempty"`
@@ -717,6 +721,21 @@ func RetainPlexDecisionHistory(ctx context.Context, publish func()) bool {
 	return true
 }
 
+type sourceCheckKey struct{}
+
+// WithSourceCheck lets the caller refuse an opened and probed source before
+// playback registers it. A refused source is not remembered as the one that
+// played last, which a resumed title opens again without another look.
+func WithSourceCheck(ctx context.Context, check func(context.Context, Release, MediaInfo) error) context.Context {
+	return context.WithValue(ctx, sourceCheckKey{}, check)
+}
+
+// SourceCheck is the check of WithSourceCheck, or nil.
+func SourceCheck(ctx context.Context) func(context.Context, Release, MediaInfo) error {
+	check, _ := ctx.Value(sourceCheckKey{}).(func(context.Context, Release, MediaInfo) error)
+	return check
+}
+
 // WithPlaybackProbe identifies a metadata-only request for attempt accounting.
 func WithPlaybackProbe(ctx context.Context) context.Context {
 	return context.WithValue(ctx, playbackProbeKey{}, true)
@@ -787,6 +806,9 @@ type PlayExperience struct {
 	StartFailure string `json:"startFailure,omitempty"`
 	// StartupStalled records playing reports that stayed at the starting position.
 	StartupStalled bool `json:"startupStalled,omitempty"`
+	// PositionTold is set once the app has told where it is while it plays. Some
+	// only say that they begin and stop, or nothing at all.
+	PositionTold bool `json:"positionTold,omitempty"`
 	// BufferEvents counts mid-play stalls after the first picture; Buffering
 	// is their total length (startup excluded).
 	BufferEvents int           `json:"bufferEvents"`
@@ -892,9 +914,10 @@ type SourceBinding uint8
 const (
 	// SourceBindingUnspecified keeps the exact selection locked.
 	SourceBindingUnspecified SourceBinding = iota
-	// SourceBindingExplicit is a version the viewer picked. Active encoder
-	// playback can recover an unreadable source with an equivalent release.
-	// Otherwise permanent read failures end it with ErrVersionUnreadable.
+	// SourceBindingExplicit is a version the viewer picked. A copy that is proven
+	// unreadable, or delivers nothing before the picture, gives way to the nearest copy
+	// that plays; when there is none, playback ends with an error. One that stalls later
+	// is replaced only by an equivalent release.
 	SourceBindingExplicit
 	// SourceBindingRemembered resumes the release this viewer last played.
 	// It is replaced only when it is proven unreadable.
@@ -904,8 +927,8 @@ const (
 	SourceBindingAuto
 )
 
-// ErrVersionUnreadable ends playback of a picked version whose release is
-// provably unreadable (corrupt or missing data on every provider).
+// ErrVersionUnreadable ends playback of a picked version whose release is provably
+// unreadable (corrupt or missing data on every provider) when no other copy plays.
 var ErrVersionUnreadable = fmt.Errorf("this version can't be played: the file is incomplete on your provider: %w", ErrReleaseRejected)
 
 // ErrOriginalLost means all eligible debrid accounts confirmed that the

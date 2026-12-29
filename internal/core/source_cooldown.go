@@ -5,8 +5,8 @@ import (
 	"time"
 )
 
-// PlayerRefusalWait is how long a playing film waits for a source that refuses
-// before it ends or goes on elsewhere.
+// PlayerRefusalWait is a refusal that a player's buffer usually covers. A film
+// may begin when the source serves again within it.
 const PlayerRefusalWait = 25 * time.Second
 
 // SourceCooldownError carries a safe internal deadline and the account label.
@@ -42,6 +42,17 @@ func SourceRetryAt(err error) time.Time {
 	default:
 		return time.Time{}
 	}
+}
+
+// SourcePausedUntil returns when Ether itself asks a source again that failed for
+// now, or a zero time for any other error. Nobody named that time, unlike
+// SourceRetryAt's: the source may be back sooner or later, and no viewer is told.
+func SourcePausedUntil(err error) time.Time {
+	var pause interface{ PausedUntil() time.Time }
+	if errors.As(err, &pause) {
+		return pause.PausedUntil()
+	}
+	return time.Time{}
 }
 
 // SourceRetryAssumed reports that SourceRetryAt is only when Ether asks again,

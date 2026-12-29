@@ -15,7 +15,7 @@ import (
 // Wait for the worker's bookkeeping, not merely the HTTP response.
 func waitRatingsIdle(t *testing.T, s *Service, key core.RatingKey) {
 	t.Helper()
-	deadline := time.NewTimer(5 * time.Second)
+	deadline := time.NewTimer(2 * time.Minute)
 	defer deadline.Stop()
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
@@ -151,7 +151,7 @@ func TestRetryOldFailureAfterSettingsSave(t *testing.T) {
 	s.Queue(title)
 	select {
 	case <-started:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("provider not called")
 	}
 	cfg.APIKey = "synthetic-b"
@@ -253,7 +253,7 @@ func TestRetrySaveSeparatesIdenticalSettingsFlight(t *testing.T) {
 	old := callRefresh(s, ctx, &title)
 	select {
 	case <-started:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("old lookup not started")
 	}
 	cfg, err := s.Settings(ctx)

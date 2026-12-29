@@ -332,7 +332,7 @@ func TestLostVolumeNumbers(t *testing.T) {
 				if n, err := readPlan(t.Context(), e, rel, p, data, 0, core.PriorityLive, fetchOpts{cacheID: "copy"}); n != len(film) || !bytes.Equal(data, film) {
 					t.Fatalf("%d bytes (%v), and they are not the film", n, err)
 				}
-				if p.vaultLayout(t.Context(), "copy") != nil {
+				if l, err := p.vaultLayout(t.Context(), "copy"); l != nil || !errors.Is(err, ErrIncomplete) {
 					t.Fatal("an order that was not read is saved")
 				}
 			})

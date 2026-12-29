@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/writequeue"
 )
 
 const restartHLSWindow = 5 * time.Minute
@@ -37,13 +38,59 @@ type restartHLSWork struct {
 	closed   bool
 	active   map[string]bool
 	wg       sync.WaitGroup
+	writes   *writequeue.Queue[string, *restartHLSRow]
 }
 
-func (w *restartHLSWork) close() {
+// restartHLSRow is a binding to store; nil removes it.
+type restartHLSRow struct {
+	viewer, item, savedAt int64
+	client, binding       string
+}
+
+// openRestartHLS begins to store bindings. A film starts without waiting for that: an index
+// that is built can hold the database's only writer for half a minute, and only the next
+// start of the server reads them.
+func (s *Server) openRestartHLS() {
+	s.restartHLS.started = s.now()
+	s.restartHLS.writes = writequeue.New(writequeue.Options[string, *restartHLSRow]{
+		Name: "Plex HLS restart bindings", Cap: 1024, Timeout: time.Second,
+		MinBackoff: 100 * time.Millisecond, MaxBackoff: time.Second,
+		Apply: func(ctx context.Context, id string, row *restartHLSRow) error {
+			db := s.runtimeDB()
+			if db == nil {
+				return nil
+			}
+			if row == nil {
+				_, err := db.ExecContext(ctx, `DELETE FROM plex_restart_hls WHERE id=?`, id)
+				return err
+			}
+			_, err := db.ExecContext(ctx, `INSERT INTO plex_restart_hls(id,viewer_id,client_id,item,saved_at,binding)
+		VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET viewer_id=excluded.viewer_id,
+		client_id=excluded.client_id,item=excluded.item,saved_at=excluded.saved_at,binding=excluded.binding`,
+				id, row.viewer, row.client, row.item, row.savedAt, row.binding)
+			return err
+		},
+	})
+}
+
+// store writes row behind whoever asks for it; the last one of an ID counts.
+func (w *restartHLSWork) store(id string, row *restartHLSRow) {
+	if w.writes != nil {
+		w.writes.Enqueue(id, row)
+	}
+}
+
+func (w *restartHLSWork) close() error {
 	w.mu.Lock()
 	w.closed = true
 	w.mu.Unlock()
 	w.wg.Wait()
+	if w.writes == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return w.writes.Close(ctx)
 }
 
 type restartHLSBinding struct {
@@ -59,10 +106,9 @@ type restartHLSBinding struct {
 	Request                          frontend.HLSRequest
 }
 
-func (s *Server) saveRestartHLS(ctx context.Context, e *transcodeEntry, hs frontend.HLSSession, req frontend.HLSRequest) {
-	db := s.runtimeDB()
+func (s *Server) saveRestartHLS(e *transcodeEntry, hs frontend.HLSSession, req frontend.HLSRequest) {
 	generation, ok := hs.(frontend.HLSMediaGenerationSource)
-	if db == nil || s.clusterNode() != nil || e.localOnly || !ok || e.clientID == "" || req.ReleaseID == "" || req.LiveInput {
+	if s.runtimeDB() == nil || s.clusterNode() != nil || e.localOnly || !ok || e.clientID == "" || req.ReleaseID == "" || req.LiveInput {
 		return
 	}
 	req.InputURL, req.InputHeaders = "", nil
@@ -89,22 +135,12 @@ func (s *Server) saveRestartHLS(ctx context.Context, e *transcodeEntry, hs front
 	if err != nil || len(raw) > 256<<10 {
 		return
 	}
-	_, err = db.ExecContext(ctx, `INSERT INTO plex_restart_hls(id,viewer_id,client_id,item,saved_at,binding)
-		VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET viewer_id=excluded.viewer_id,
-		client_id=excluded.client_id,item=excluded.item,saved_at=excluded.saved_at,binding=excluded.binding`,
-		e.id, e.userID, e.clientID, int64(e.key), s.now().UnixMilli(), string(raw))
-	if err != nil {
-		s.log.Warn("save HLS restart binding", "session", e.id, "err", err)
-	}
+	s.restartHLS.store(e.id, &restartHLSRow{viewer: e.userID, client: e.clientID, item: int64(e.key), savedAt: s.now().UnixMilli(), binding: string(raw)})
 }
 
 func (s *Server) deleteRestartHLS(id string) {
 	if db := s.runtimeDB(); db != nil && s.clusterNode() == nil && !s.restartHLS.preserve.Load() {
-		ctx, cancel := context.WithTimeout(s.ctx, time.Second)
-		defer cancel()
-		if _, err := db.ExecContext(ctx, `DELETE FROM plex_restart_hls WHERE id=?`, id); err != nil && ctx.Err() == nil {
-			s.log.Warn("remove HLS restart binding", "session", id, "err", err)
-		}
+		s.restartHLS.store(id, nil)
 	}
 }
 
@@ -325,7 +361,7 @@ func (s *Server) restartPlexHLS(ctx context.Context, pr *Request, b restartHLSBi
 	if req.RestartPosition > 0 {
 		s.reportBrokerTimeline(frontend.WithTimelineStored(ctx), pr, b.Item, position, req.Info.Duration, "playing", b.ID)
 	}
-	s.saveRestartHLS(ctx, entry, hs, req)
+	s.saveRestartHLS(entry, hs, req)
 }
 
 // A suffix or multipart range does not identify a forward playback position.

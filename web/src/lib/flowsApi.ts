@@ -4,6 +4,7 @@
  * so mock mode and the live Go API (F4) stay seamlessly compatible.
  */
 import { apiFetch } from "./api";
+import { keepShown } from "./keepShown";
 import type {
   ActionSpec,
   EventSchema,
@@ -227,10 +228,10 @@ export const flowsApi = {
       | EventSchema[]
       | { events?: EventSchema[] | null; domains?: { domain: string; events: EventSchema[] }[] }
     >("/flows/catalogue/events", { signal });
-    if (Array.isArray(raw)) return raw;
-    if (raw?.events) return raw.events;
-    if (raw?.domains) return raw.domains.flatMap((d) => d.events ?? []);
-    return [];
+    const all = Array.isArray(raw)
+      ? raw
+      : (raw?.events ?? raw?.domains?.flatMap((d) => d.events ?? []) ?? []);
+    return keepShown() ? all : all.filter((event) => event.type !== "system.kept.attention");
   },
 
   async actionCatalogue(signal?: AbortSignal): Promise<ActionSpec[]> {

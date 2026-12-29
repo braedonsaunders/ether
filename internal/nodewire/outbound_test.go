@@ -73,7 +73,7 @@ func TestOutboundCancellationBeforeAnyApplicationBytes(t *testing.T) {
 	}()
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("policy not reached")
 	}
 	cancel()
@@ -82,7 +82,7 @@ func TestOutboundCancellationBeforeAnyApplicationBytes(t *testing.T) {
 	}
 	select {
 	case <-exited:
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("dial lost operation cancellation")
 	}
 	if n := <-received; n != 0 {

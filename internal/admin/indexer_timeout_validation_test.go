@@ -60,3 +60,17 @@ func TestValidateConfigIndexerTimeoutSeconds(t *testing.T) {
 		t.Fatalf("reloaded timeoutSeconds = %+v, want 75", reloaded.Indexers)
 	}
 }
+
+func TestValidateConfigIndexerKeepDailyGrabs(t *testing.T) {
+	for value, bad := range map[int]bool{0: false, 20: false, -1: true} {
+		cfg := config.Defaults(t.TempDir())
+		cfg.Indexers = []config.Indexer{{ID: "ix-1", Name: "Indexer", URL: "https://indexer.example.com", Enabled: true, KeepDailyGrabs: value}}
+		found := false
+		for _, e := range ValidateConfig(cfg) {
+			found = found || e.Field == "indexers[0].keepDailyGrabs"
+		}
+		if found != bad {
+			t.Errorf("%d refused: %t", value, found)
+		}
+	}
+}

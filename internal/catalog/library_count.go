@@ -43,13 +43,32 @@ func (c *Catalog) CountLibraryBrowse(ctx context.Context, f core.Filter) (int, e
 		if err != nil {
 			return 0, err
 		}
-		where = strings.Join(conditions, " AND ")
 	} else if from == "catalog_titles t" && f.IncludeKeys == nil {
 		from += c.indexedBy(keysetIndex)
 	}
+	conditions, args, done, err := c.countGivesWay(ctx, conditions, args)
+	if err != nil {
+		return 0, err
+	}
+	defer done()
+	where = strings.Join(conditions, " AND ")
 	var count int
 	err = store.ScanRead(ctx, c.metadataReader(ctx), "SELECT COUNT(*) FROM "+from+" WHERE "+where, append(sourceArgs, args...), &count)
 	return count, err
+}
+
+// countGivesWay lets a count that its page has left behind stand back, row by row,
+// while anybody waits for a page.
+func (c *Catalog) countGivesWay(ctx context.Context, conditions []string, args []any) ([]string, []any, func(), error) {
+	waiting := core.CountBehindPage(ctx)
+	if waiting == nil {
+		return conditions, args, func() {}, nil
+	}
+	condition, id, done, err := store.LongRead(store.WithClientWaiting(ctx, waiting), c.db)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return append(slices.Clip(conditions), condition), append(slices.Clip(args), id), done, nil
 }
 
 // countLabelledLibrary reads the live label grants and the admitted titles in
@@ -64,18 +83,33 @@ func (c *Catalog) countLabelledLibrary(ctx context.Context, f core.Filter, cfg c
 	if err != nil {
 		return 0, err
 	}
+	conditions, args, done, err := c.countGivesWay(ctx, conditions, args)
+	if err != nil {
+		return 0, err
+	}
+	defer done()
 	if dialect == store.SQLite && f.Type == core.TypeMovie && len(allowLabels) > 0 {
 		scope := c.sqliteMovieLabelScope(labelFilter, strings.Join(conditions, " AND "), args, now)
 		return scope.count(ctx, c.metadataReader(ctx))
 	}
 
+	scope := c.labelScope(dialect, f, conditions, args, allowLabels, denyLabels)
+	return scope.count(ctx, c.metadataReader(ctx))
+}
+
+// labelScope starts from the titles that carry one of allow, where there are any,
+// and leaves out those with one of deny. conditions are the browse conditions of f
+// without its labels.
+func (c *Catalog) labelScope(dialect store.Dialect, f core.Filter, conditions []string, args []any, allow, deny []string) labelledMovies {
+	conditions, args = slices.Clone(conditions), slices.Clone(args)
 	var ctes []string
 	var bind []any
+	var scope labelledMovies
 	from := "catalog_titles t" + c.indexedBy(keysetIndex)
 	for _, part := range []struct {
 		labels []string
 		deny   bool
-	}{{allowLabels, false}, {denyLabels, true}} {
+	}{{allow, false}, {deny, true}} {
 		if len(part.labels) == 0 {
 			continue
 		}
@@ -88,6 +122,13 @@ func (c *Catalog) countLabelledLibrary(ctx context.Context, f core.Filter, cfg c
 			names, nameArgs := movieLibraryCountNames(dialect, f, conditions, part.labels)
 			ctes = append(ctes, movieLibraryCountCandidates(dialect, label, names))
 			bind = append(bind, nameArgs...)
+			members := ""
+			if label.MemberKeys != "" {
+				members = " UNION ALL SELECT key FROM " + label.MemberKeys
+			}
+			scope.marks = "WITH " + strings.ReplaceAll(label.CTEs, " AS MATERIALIZED ", " AS NOT MATERIALIZED ") + " SELECT COUNT(*) FROM (SELECT 1 FROM (" +
+				names + " UNION ALL SELECT key FROM " + label.TagKeys + members + ") marked LIMIT ?) marks"
+			scope.markArgs = slices.Concat(label.CTEArgs, nameArgs)
 			from = `library_count_candidates candidate
 				CROSS JOIN LATERAL (SELECT * FROM catalog_titles WHERE key=candidate.key OFFSET 0) t`
 			continue
@@ -96,10 +137,9 @@ func (c *Catalog) countLabelledLibrary(ctx context.Context, f core.Filter, cfg c
 		conditions = append(conditions, label.Predicate)
 		args = append(args, label.PredicateArgs...)
 	}
-	query := "WITH " + strings.Join(ctes, ", ") + " SELECT COUNT(*) FROM " + from + " WHERE " + strings.Join(conditions, " AND ")
-	var count int
-	err = store.ScanRead(ctx, c.metadataReader(ctx), query, append(bind, args...), &count)
-	return count, err
+	scope.with, scope.from, scope.where = "WITH "+strings.Join(ctes, ", "), " FROM "+from, " WHERE "+strings.Join(conditions, " AND ")
+	scope.args = slices.Concat(bind, args)
+	return scope
 }
 
 func (c *Catalog) libraryCountLabels(dialect store.Dialect, labels []string, deny bool) sharefilter.PostgresBrowseLabels {
@@ -171,13 +211,17 @@ func movieLibraryCountNames(dialect store.Dialect, f core.Filter, conditions, la
 	// Use the same rating cap as the browse predicate for policies that can
 	// admit rows outside the PostgreSQL name index.
 	match, args := store.FoldInSQL(dialect, "TRIM(t.collection_name)", folded)
-	bounds := "t.type='movie' AND t.content_rating_rank>0 AND t.content_rating_rank<=?"
+	bounds := "t.type='movie'"
+	if level := contentrating.EnforceLevelOf(f.MaxContentRating); level != contentrating.Unrated {
+		bounds += " AND t.content_rating_rank>0 AND t.content_rating_rank<=?"
+		args = append([]any{int(level)}, args...)
+	}
 	if slices.Contains(conditions, browsableTitlePredicate) {
 		bounds += " AND t.browsable=1"
 	}
 	return `SELECT t.key FROM catalog_titles t WHERE ` + bounds +
 			" AND (" + match + ")",
-		append([]any{int(contentrating.EnforceLevelOf(f.MaxContentRating))}, args...)
+		args
 }
 
 func movieLibraryCountCandidates(dialect store.Dialect, label sharefilter.PostgresBrowseLabels, names string) string {

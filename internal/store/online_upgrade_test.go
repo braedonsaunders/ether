@@ -40,7 +40,7 @@ func TestOnlineUpgradeWaitsForAnExistingBackupReader(t *testing.T) {
 		return "", err == nil, err
 	})
 	db := mustOpenOnline(t, path)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	queue := onlineWorkOf(db)
 	then := time.Now().Add(-2 * upgradeStallAfter)

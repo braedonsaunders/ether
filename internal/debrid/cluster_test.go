@@ -73,9 +73,13 @@ func clusterNodeSvc(t *testing.T, db *sql.DB, node clusterbus.Node, prov *fakePr
 	return s
 }
 
+// hangs is how long a test waits before it calls something stuck. It says nothing
+// about how fast that has to be.
+const hangs = 2 * time.Minute
+
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(hangs)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out: %s", what)

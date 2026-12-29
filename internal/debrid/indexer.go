@@ -113,6 +113,19 @@ func (x *Indexer) MissingSources() error {
 	return nil
 }
 
+// Serves reports whether p leaves anybody to ask, and anybody who can return
+// torrents.
+func (x *Indexer) Serves(p *core.SourcePolicy) (anyone, torrents bool) {
+	if l, ok := x.inner.(sourceLister); ok {
+		return l.Serves(p)
+	}
+	return true, true
+}
+
+type sourceLister interface {
+	Serves(*core.SourcePolicy) (anyone, torrents bool)
+}
+
 // Inner returns the wrapped indexer.
 func (x *Indexer) Inner() core.Indexer { return x.inner }
 
@@ -165,6 +178,9 @@ func (x *Indexer) Search(ctx context.Context, req core.SearchRequest) ([]core.Re
 	// Keep reads inventory once across searches. Skip playback cache probes,
 	// list warmups and follow-up pack queries. The resolver owns FinishSearch.
 	if core.KeptBackground(ctx) && core.IndexerPurpose(ctx) == core.IndexerPurposeKeep {
+		if req.Type == core.TypeEpisode && req.Episode == 0 {
+			lane.Shadow(lane.SiteKeepSeason, laneOf(ctx), lane.KeepSeason, lane.Indexer, lane.Yes)
+		}
 		return x.inner.Search(ctx, req)
 	}
 	return x.SearchWith(ctx, req, nil)
@@ -299,6 +315,13 @@ func (x *Indexer) filterFinishedSearch(ctx context.Context, res core.IndexerSear
 func (x *Indexer) warmAccountLists(ctx context.Context, req core.SearchRequest) {
 	if req.UsenetOnly || x.svc == nil || ctx.Err() != nil {
 		return
+	}
+	// Whether a torrent comes is not known yet, only whether one can. A plugin's own
+	// library is searched in that plugin alone, which Serves does not count.
+	if req.Sources != nil {
+		if _, torrents := x.Serves(req.Sources); !torrents && (req.SourceLibrary == "" || !req.Sources.Takes(core.ProtocolTorrent)) {
+			return
+		}
 	}
 	warm := !core.CachedIndexerSearch(ctx)
 	if warm {

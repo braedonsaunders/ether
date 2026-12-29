@@ -531,12 +531,13 @@ func (p *scheduleBroadcastPlanner) readyUHDCopy(ctx context.Context, c Channel, 
 	return ready.ChannelReadyRelease(ctx, &p.user, programme.Item.Key, caps)
 }
 
-// openBestCopy opens an upcoming programme's best copy, chosen as for a movie
-// and without the ordinary channel limit on its size. nil means that there is
-// no time for it, or that it did not open: the ordinary copy is used.
+// openBestCopy opens an upcoming programme's best copy for a 4K channel, chosen
+// as for a movie and without the ordinary channel limit on its size. nil means
+// that there is no time for it, or that it did not open: the ordinary copy is
+// used, as on every smaller channel, whose picture gains little from 30 Mbps.
 func (p *scheduleBroadcastPlanner) openBestCopy(parent context.Context, c Channel, programme Programme, plan broadcastPlan, plannedAt []time.Time) *programmeSourceResult {
 	spare := min(bestCopyMost, programme.Start.Sub(p.s.o.Now())-bestCopyReserve)
-	if spare < bestCopyLeast || programme.Item.Key == 0 || programme.Item.BreakReleaseID != "" ||
+	if p.format.Height <= 1080 || spare < bestCopyLeast || programme.Item.Key == 0 || programme.Item.BreakReleaseID != "" ||
 		p.s.knownUnavailable(parent, programme.Item.Key) || !p.s.allowed(parent, &p.user, c, &programme) {
 		return nil
 	}
@@ -825,9 +826,9 @@ func (p *scheduleBroadcastPlanner) openProgrammeCandidate(ctx, parent context.Co
 		return
 	}
 	result.decoder = &primedProgrammeDecoder{Decoder: result.decoder, first: &first}
-	if programme.naturalBreaks && p.s.o.BreakAnalyzer != nil && candidate.Item.Key.Kind() == core.KindEpisode {
+	if programme.naturalBreaks && p.s.o.BreakPoints != nil && candidate.Item.Key.Kind() == core.KindEpisode {
 		input := markers.PlaybackBreakInput(ps)
-		input.Info = core.MediaInfo{Duration: info.Duration, Size: info.Size, Estimated: info.Estimated}
+		input.Info = core.MediaInfo{Duration: info.Duration, Size: info.Size, Estimated: info.Estimated, Chapters: info.Chapters}
 		if input.Revision != "" {
 			result.decoder = &breakTapDecoder{Decoder: result.decoder, tap: markers.NewBreakTap(info.Duration), input: input, format: p.format, at: offset, output: p.s.breakObserved}
 		}

@@ -1,7 +1,6 @@
 package app
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -21,23 +20,25 @@ import (
 
 // Order the output after selection so row priority does not change which
 // titles the existing cross-row deduplication keeps. Vela's collection shelf
-// lists the rest of the franchise in release order, without the opened title.
+// lists the rest of the franchise, without the opened title.
 func orderVelaDetailRows(rows []experience.RankedCandidate, current core.RatingKey) []experience.RankedCandidate {
+	others := func(items []core.Title) []core.Title {
+		return slices.DeleteFunc(slices.Clone(items), func(t core.Title) bool { return t.Key == current })
+	}
 	for i := range rows {
-		if core.IsDetailCollectionRow(rows[i].ID) || rows[i].ID == "tv.collection" {
-			rows[i].Items = velaFranchiseOrder(rows[i].Items, current)
-			rows[i].Backfill = velaFranchiseOrder(rows[i].Backfill, current)
+		if core.IsDetailCollectionRow(rows[i].ID) {
+			rows[i].Items, rows[i].Backfill = others(rows[i].Items), others(rows[i].Backfill)
 		}
 	}
 	rows = slices.DeleteFunc(rows, func(row experience.RankedCandidate) bool {
-		return (core.IsDetailCollectionRow(row.ID) || row.ID == "tv.collection") && len(row.Items) == 0
+		return core.IsDetailCollectionRow(row.ID) && len(row.Items) == 0
 	})
 	rank := func(id string) int {
 		switch id {
 		case "tv.upnext":
 			// The next episode leads an episode page, as DetailRows emits it.
 			return -1
-		case "movie.collection", "tv.collection":
+		case "movie.collection":
 			return 0
 		case "movie.similar", "tv.similar":
 			return 1
@@ -55,24 +56,6 @@ func orderVelaDetailRows(rows []experience.RankedCandidate, current core.RatingK
 		return rank(a.ID) - rank(b.ID)
 	})
 	return rows
-}
-
-// velaFranchiseOrder keeps the other entries oldest first, undated last.
-func velaFranchiseOrder(items []core.Title, current core.RatingKey) []core.Title {
-	out := slices.DeleteFunc(slices.Clone(items), func(t core.Title) bool { return t.Key == current })
-	slices.SortStableFunc(out, func(a, b core.Title) int {
-		switch {
-		case a.Released.IsZero() != b.Released.IsZero():
-			if a.Released.IsZero() {
-				return 1
-			}
-			return -1
-		case !a.Released.Equal(b.Released):
-			return a.Released.Compare(b.Released)
-		}
-		return cmp.Compare(a.Key, b.Key)
-	})
-	return out
 }
 
 // appCandidateRanker translates the neutral situation into the existing

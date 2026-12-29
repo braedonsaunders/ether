@@ -122,16 +122,103 @@ func (r reportRollup) prune(removed string) string {
 		keys + " FROM (" + removed + ") AS previous);"
 }
 
+// reportBackfill counts the plays that a server held when it got these tables, after it
+// listens, in ranges of play IDs: a play over midnight has its edges in two hours, so
+// they are not cut by time. The triggers count a change only to a play that has been
+// counted already. Until all are, the report reads the plays themselves (period).
+const reportBackfill = "stats_report_rollup_backfill"
+
+var reportRollups = []reportRollup{reportViewers, reportTitles, reportBreakdown, reportEdges, reportEdgeHours}
+
+func reportCovered(id string) string { return playCovered("stats_report_fill", id) }
+
+// reportReady reports whether the totals count every play.
+func (s *Service) reportReady(ctx context.Context) (bool, error) {
+	return store.Applied(ctx, s.db, reportBackfill, 1)
+}
+
+func reportFillChunk(pg bool) store.BackfillChunk {
+	return func(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+		if pg {
+			if err := store.HoldBackfill(ctx, tx, reportBackfill); err != nil {
+				return "", false, err
+			}
+		}
+		var done bool
+		if err := tx.QueryRowContext(ctx, `SELECT done=1 FROM stats_report_fill WHERE id=1`).Scan(&done); err != nil || done {
+			return "", done, err // a restored backup has been counted whole
+		}
+		r, err := store.NextKeyRange(ctx, tx, "stats_plays", "p", "id", cursor, 2000)
+		if err != nil {
+			return "", false, err
+		}
+		plays := "(SELECT * FROM stats_plays p WHERE " + r.Where + ") AS play"
+		for _, rollup := range reportRollups {
+			add := rollup.apply(rollup.contributions(plays, "1"))
+			var args []any
+			for range strings.Count(add, plays) {
+				args = append(args, r.Args...)
+			}
+			if _, err := tx.ExecContext(ctx, add, args...); err != nil {
+				return "", false, err
+			}
+		}
+		if r.Last {
+			_, err = tx.ExecContext(ctx, `UPDATE stats_report_fill SET done=1 WHERE id=1`)
+		} else {
+			_, err = tx.ExecContext(ctx, `UPDATE stats_report_fill SET last=? WHERE id=1`, r.Args[len(r.Args)-1])
+		}
+		return r.Next, r.Last, err
+	}
+}
+
 func init() {
 	const component = "stats_report_rollup"
 	store.RegisterAfter(component, "stats")
-	rollups := []reportRollup{reportViewers, reportTitles, reportBreakdown, reportEdges, reportEdgeHours}
-	var schema, sqlite, postgres strings.Builder
-	// Raw name lookups are needed only when the rollup found conflicting
-	// nonempty names for a title or viewer in the window.
-	schema.WriteString("CREATE INDEX stats_report_title_label ON stats_plays(channel_id, (" + reportTitleKey +
-		"), (" + reportFallback + "), started DESC,id DESC) WHERE " + summaryPlayFilter + " AND (" + reportLabel + ")<>'';" +
-		"CREATE INDEX stats_report_viewer_label ON stats_plays(user_id,started DESC,id DESC) WHERE " + summaryPlayFilter + " AND username<>'';")
+	const fill = `CREATE TABLE IF NOT EXISTS stats_report_fill(id INTEGER PRIMARY KEY, last TEXT, done INTEGER NOT NULL);`
+	var schema strings.Builder
+	for _, r := range reportRollups {
+		schema.WriteString(r.schema())
+		all := r.apply(r.contributions("stats_plays", "1"))
+		store.RegisterDerivedViewerTable(r.name, "Maintained by stats_plays triggers during viewer purge and merge")
+		store.RegisterLocalTable(r.name)
+		store.RegisterRestore(r.name, func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+			return func(ctx context.Context, tx *sql.Tx) error {
+				if _, err := tx.ExecContext(ctx, "DELETE FROM "+r.name); err != nil {
+					return err
+				}
+				_, err := tx.ExecContext(ctx, all)
+				return err
+			}, nil
+		}, r.name)
+	}
+	store.RegisterLocalTable("stats_report_fill")
+	store.RegisterRestore("stats_report_fill", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		return func(ctx context.Context, tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE stats_report_fill SET done=1 WHERE id=1`)
+			return err
+		}, nil
+	}, "stats_report_fill")
+	store.Register(component, 1, schema.String()+fill+
+		`INSERT INTO stats_report_fill(id,last,done) VALUES(1,NULL,0);`+store.BackfillPending(reportBackfill))
+	// After /2: the fill relies on the triggers that keep to its line.
+	store.RegisterBackfill(reportBackfill, component, 2, reportFillChunk(false), reportFillChunk(true))
+
+	// The betas counted all plays in /1, with triggers that knew of no such order.
+	counted := fill + `INSERT INTO stats_report_fill(id,last,done) VALUES(1,NULL,1) ON CONFLICT(id) DO NOTHING;`
+	store.Register(component, 2, counted+reportTriggers(store.SQLite))
+	store.RegisterDialect(component, 2, store.Postgres, counted+reportTriggers(store.Postgres))
+
+	// Names are looked up in the plays only when the totals found several for a title or
+	// viewer in the window. Without these that takes longer.
+	store.RegisterAfter("stats_report_labels", component)
+	store.Register("stats_report_labels", 1, "CREATE INDEX IF NOT EXISTS stats_report_title_label ON stats_plays(channel_id, ("+reportTitleKey+
+		"), ("+reportFallback+"), started DESC,id DESC) WHERE "+summaryPlayFilter+" AND ("+reportLabel+")<>'';"+
+		"CREATE INDEX IF NOT EXISTS stats_report_viewer_label ON stats_plays(user_id,started DESC,id DESC) WHERE "+summaryPlayFilter+" AND username<>'';")
+}
+
+// reportTriggers keep the totals, in place of those that are there.
+func reportTriggers(d store.Dialect) string {
 	fields := strings.Fields("started ended user_id username channel_id rating_key title channel_name decision audio_copy origin uhd hdr remote platform completed watched_ms bytes attempt_ms pictured start_failed client_protocol")
 	row := func(alias string) string {
 		columns := make([]string, len(fields))
@@ -140,53 +227,45 @@ func init() {
 		}
 		return "(SELECT " + strings.Join(columns, ",") + ") AS play"
 	}
-	for _, r := range rollups {
-		backfill := r.apply(r.contributions("stats_plays", "1"))
-		schema.WriteString(r.schema() + backfill)
-		install := func(w *strings.Builder, d store.Dialect, added, removed string) {
-			add, remove := r.contributions(added, "1"), r.contributions(removed, "-1")
-			for _, op := range []struct{ name, body, references string }{
-				{"INSERT", r.apply(add), "NEW TABLE AS added"},
-				{"DELETE", r.apply(remove) + r.prune(remove), "OLD TABLE AS removed"},
-				{"UPDATE", r.apply(remove+" UNION ALL "+add) + r.prune(remove), "OLD TABLE AS removed NEW TABLE AS added"},
-			} {
-				name := r.name + "_" + strings.ToLower(op.name)
-				if d == store.Postgres {
-					fmt.Fprintf(w, "CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN %s RETURN NULL; END $$;\n", name, op.body)
-					fmt.Fprintf(w, "CREATE TRIGGER %s AFTER %s ON stats_plays REFERENCING %s FOR EACH STATEMENT EXECUTE FUNCTION %s();\n", name, op.name, op.references, name)
-				} else {
-					event := op.name
-					if event == "UPDATE" {
-						event += " OF " + strings.Join(fields, ",")
-					}
-					fmt.Fprintf(w, "CREATE TRIGGER %s AFTER %s ON stats_plays BEGIN %s END;\n", name, event, op.body)
-				}
-			}
-		}
-		install(&sqlite, store.SQLite, row("NEW"), row("OLD"))
-		install(&postgres, store.Postgres, "added", "removed")
-		fmt.Fprintf(&postgres, "CREATE FUNCTION %s_truncate() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN TRUNCATE %s; RETURN NULL; END $$;\n", r.name, r.name)
-		fmt.Fprintf(&postgres, "CREATE TRIGGER %s_truncate AFTER TRUNCATE ON stats_plays FOR EACH STATEMENT EXECUTE FUNCTION %s_truncate();\n", r.name, r.name)
-
-		store.RegisterDerivedViewerTable(r.name, "Maintained by stats_plays triggers during viewer purge and merge")
-		store.RegisterLocalTable(r.name)
-		store.RegisterRestore(r.name, func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
-			return func(ctx context.Context, tx *sql.Tx) error {
-				if _, err := tx.ExecContext(ctx, "DELETE FROM "+r.name); err != nil {
-					return err
-				}
-				_, err := tx.ExecContext(ctx, backfill)
-				return err
-			}, nil
-		}, r.name)
+	added, removed := row("NEW"), row("OLD")
+	if d == store.Postgres {
+		added = "(SELECT * FROM added WHERE " + reportCovered("added.id") + ") AS added"
+		removed = "(SELECT * FROM removed WHERE " + reportCovered("removed.id") + ") AS removed"
 	}
-	store.Register(component, 1, schema.String()+sqlite.String())
-	store.RegisterDialect(component, 1, store.Postgres, "LOCK TABLE stats_plays IN SHARE ROW EXCLUSIVE MODE;"+schema.String()+postgres.String())
+	var w strings.Builder
+	for _, r := range reportRollups {
+		add, remove := r.contributions(added, "1"), r.contributions(removed, "-1")
+		for _, op := range []struct{ name, body, references, row string }{
+			{"INSERT", r.apply(add), "NEW TABLE AS added", "NEW"},
+			{"DELETE", r.apply(remove) + r.prune(remove), "OLD TABLE AS removed", "OLD"},
+			{"UPDATE", r.apply(remove+" UNION ALL "+add) + r.prune(remove), "OLD TABLE AS removed NEW TABLE AS added", "NEW"},
+		} {
+			name := r.name + "_" + strings.ToLower(op.name)
+			if d == store.Postgres {
+				fmt.Fprintf(&w, "CREATE OR REPLACE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN %s%s RETURN NULL; END $$;\n", name, store.BackfillHold(reportBackfill), op.body)
+				fmt.Fprintf(&w, "DROP TRIGGER IF EXISTS %s ON stats_plays;\n", name)
+				fmt.Fprintf(&w, "CREATE TRIGGER %s AFTER %s ON stats_plays REFERENCING %s FOR EACH STATEMENT EXECUTE FUNCTION %s();\n", name, op.name, op.references, name)
+				continue
+			}
+			event := op.name
+			if event == "UPDATE" {
+				event += " OF " + strings.Join(fields, ",")
+			}
+			fmt.Fprintf(&w, "DROP TRIGGER IF EXISTS %s;\nCREATE TRIGGER %s AFTER %s ON stats_plays WHEN %s BEGIN %s END;\n", name, name, event, reportCovered(op.row+".id"), op.body)
+		}
+		if d == store.Postgres {
+			name := r.name + "_truncate"
+			fmt.Fprintf(&w, "CREATE OR REPLACE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN TRUNCATE %s; RETURN NULL; END $$;\n", name, r.name)
+			fmt.Fprintf(&w, "DROP TRIGGER IF EXISTS %s ON stats_plays;\nCREATE TRIGGER %s AFTER TRUNCATE ON stats_plays FOR EACH STATEMENT EXECUTE FUNCTION %s();\n", name, name, name)
+		}
+	}
+	return w.String()
 }
 
 // period combines full buckets with disjoint, indexed edge ranges. The
-// minute rollup keeps legacy integer bucketing for pre-epoch local dates.
-func (r reportRollup) period(since, until time.Time, user, seconds int64) (string, []any) {
+// minute rollup keeps legacy integer bucketing for pre-epoch local dates. Until the
+// totals are ready it is the plays of the whole window.
+func (r reportRollup) period(ready bool, since, until time.Time, user, seconds int64) (string, []any) {
 	start, end := since.Unix(), until.Unix()
 	first := floorReportBucket(start, seconds)
 	if first < start {
@@ -209,8 +288,11 @@ func (r reportRollup) period(since, until time.Time, user, seconds int64) (strin
 	if user != 0 {
 		viewer, viewerArgs = " AND user_id=?", []any{user}
 	}
-	args := append([]any{first / seconds, last / seconds}, viewerArgs...)
 	raw := "SELECT " + strings.Join(rawCols, ",") + " FROM stats_plays WHERE started>=? AND started<? AND " + summaryPlayFilter + viewer
+	if !ready {
+		return "(" + raw + ") AS period", append([]any{start, end}, viewerArgs...)
+	}
+	args := append([]any{first / seconds, last / seconds}, viewerArgs...)
 	args = append(args, start, first)
 	args = append(args, viewerArgs...)
 	args = append(args, last, end)

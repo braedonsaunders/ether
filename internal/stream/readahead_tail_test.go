@@ -156,7 +156,7 @@ func gotSeg(t *testing.T, ch <-chan segResult, what string) *segData {
 			t.Fatalf("%s: %v", what, r.err)
 		}
 		return r.seg
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatalf("%s: not published", what)
 	}
 	return nil
@@ -170,7 +170,7 @@ func gotErr(t *testing.T, ch <-chan segResult, what string) error {
 			t.Fatalf("%s: no error", what)
 		}
 		return r.err
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatalf("%s: not published", what)
 	}
 	return nil
@@ -183,7 +183,7 @@ func gotCause(t *testing.T, f *tailLaneFetcher, what string) {
 		if !errors.Is(err, core.ErrArticleSuperseded) {
 			t.Fatalf("%s cancelled with %v, want the superseded cause", what, err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatalf("%s fetch not cancelled", what)
 	}
 }
@@ -436,7 +436,7 @@ func TestFailedCopySettledBeforePublishing(t *testing.T) {
 	f.open(core.PriorityReadahead) // the read-ahead copy fails ...
 	select {
 	case <-inGap: // ... and stops before publishing
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("failed copy did not reach publishing")
 	}
 	f.open(core.PriorityLive)
@@ -456,7 +456,7 @@ func TestFailedCopySettledBeforePublishing(t *testing.T) {
 		if err != nil {
 			t.Fatalf("next read: %v", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("engine stopped serving after the failed copy returned")
 	}
 	if err := e.Close(); err != nil {
@@ -583,13 +583,13 @@ func TestThirdReaderFindsWinnerHot(t *testing.T) {
 	third := fetchLane(e, rel, pf, core.PriorityLive)
 	select {
 	case <-paused: // it saw the live flight
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("third reader did not pass the hedge")
 	}
 	f.open(core.PriorityReadahead) // the read-ahead copy wins
 	select {
 	case <-published:
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("winner did not publish")
 	}
 	// The live flight was settled with the winner's bytes.
@@ -649,7 +649,7 @@ func TestPrefetchJoinedToSettledCopyWritesOnce(t *testing.T) {
 	select {
 	case <-waiting: // the settled flight waits for the live copy's write
 	case <-returned: // the prefetch finished while the write was held
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("settled flight neither waited nor finished")
 	}
 	close(cache.written)
@@ -658,7 +658,7 @@ func TestPrefetchJoinedToSettledCopyWritesOnce(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("prefetch did not finish")
 	}
 	if err := e.Close(); err != nil {
@@ -823,7 +823,7 @@ func TestSettledCopyWritesWhenWinnerWriteFails(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-		case <-time.After(3 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("prefetch did not finish")
 		}
 	}

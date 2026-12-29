@@ -199,7 +199,7 @@ func projectAirAddedTimes(items []core.Title, now time.Time, read func([]core.Ra
 			if released := items[i].Released; !released.IsZero() && released.Unix() <= now.Unix() {
 				items[i].AddedAt = time.Unix(released.Unix(), 0).UTC()
 			}
-		} else {
+		} else if !items[i].CountsLate { // the same episodes would have to be read now
 			keys = append(keys, items[i].Key)
 		}
 	}
@@ -208,7 +208,7 @@ func projectAirAddedTimes(items []core.Title, now time.Time, read func([]core.Ra
 		return err
 	}
 	for i := range items {
-		if items[i].Type != core.TypeMovie && items[i].Type != core.TypeEpisode {
+		if items[i].Type != core.TypeMovie && items[i].Type != core.TypeEpisode && !items[i].CountsLate {
 			items[i].AddedAt = times[items[i].Key]
 		}
 	}
@@ -239,7 +239,7 @@ func (c *Catalog) showAddedTimes(ctx context.Context, keys []core.RatingKey, now
 			shows = append(shows, key)
 		}
 	}
-	facts, err := c.showEpisodeFacts(ctx, now, shows)
+	facts, err := c.showEpisodeFacts(ctx, now, shows, false)
 	if err != nil {
 		return nil, nil, err
 	}

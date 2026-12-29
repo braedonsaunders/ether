@@ -83,7 +83,7 @@ func TestConfirmedMissingSampleWinsOverEarlierTransientSample(t *testing.T) {
 		f := &mixedSampleFetcher{fakeFetcher: newFakeFetcher(), missing: missing}
 		doc := post(t, f.fakeFetcher, 10_000, postFile{name: "movie.mkv", data: mkvBytes(1, 1_000_000)})
 		e := newTestEngine(t, f, nil, Options{HealthSamples: 12, HealthParallel: 12})
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		ok, err := e.Check(ctx, doc)
 		cancel()
 		if ok || err == nil {

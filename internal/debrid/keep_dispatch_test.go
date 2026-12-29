@@ -75,7 +75,12 @@ func (f *lifecycleAccount) loseID(s *Service) {
 	if e.api.answer(ctx, key, f.clock.now()).torrentID != "" {
 		e.api.writeAnswer(ctx, key, learnedAnswer{}, f.clock.now())
 	}
-	s.forgetTorrent(ctx, e.config().ID, testHash)
+	if s.db == nil {
+		return
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE debrid_torrents SET torrent_id='' WHERE provider_id=? AND info_hash=?`, e.config().ID, testHash); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 func TestKeepDispatchWindow(t *testing.T) {
@@ -106,7 +111,11 @@ func TestKeepDispatchWindow(t *testing.T) {
 					}
 					answer := lifecycleAnswer(a)
 					if i < 4 {
-						if want := replayResults[kind][i].answer; answer != want {
+						want := replayResults[kind][i].answer
+						if state == "terminal" && (kind == "torbox" || kind == "realdebrid" || kind == "offcloud") {
+							want = "-" // Play goes on as before; Keep has its item's end
+						}
+						if answer != want {
 							t.Fatalf("Keep changed the provider answer: got %q want %q", answer, want)
 						}
 					} else if strings.HasPrefix(answer, "pending/") {

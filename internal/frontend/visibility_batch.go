@@ -23,6 +23,12 @@ type CollectionShareLabels interface {
 	CollectionsExcludedByShareLabels(ctx context.Context, viewer *core.User, typ core.MediaType, ids []int64) (map[int64]bool, error)
 }
 
+// CollectionNamer reads collections by name and type, without the titles in them. One whose
+// type only they tell is not in the result, nor one the viewer may not see.
+type CollectionNamer interface {
+	CollectionNames(ctx context.Context, viewer *core.User, keys []core.RatingKey) (map[core.RatingKey]core.Collection, error)
+}
+
 // LocalMovieReader resolves titles admitted through current local-library membership.
 type LocalMovieReader interface {
 	ReadLocalMovieTitles(context.Context, *core.Viewer, []core.RatingKey) (map[core.RatingKey]core.Title, error)

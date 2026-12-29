@@ -147,7 +147,7 @@ func graceHedge(ctx context.Context, lead, backup candidate, margin float64) boo
 // lead. leadStarted is when the lead's check began.
 func playStartHedge(ctx context.Context, lead, backup candidate, leadStarted time.Time) time.Time {
 	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
-	if p == nil || p.playDeadline.IsZero() || !coldPlay(ctx) || lead.verified ||
+	if p == nil || p.playDeadline.IsZero() || !coldPlay(ctx) && !languagePlay(ctx) || lead.verified ||
 		worseLanguageOrIdentity(lead, backup) || !p.identifying(lead.rel.ID) && !onlyWorsePicture(lead, backup) {
 		return time.Time{}
 	}
@@ -161,12 +161,19 @@ func playStartHedge(ctx context.Context, lead, backup candidate, leadStarted tim
 // worseLanguageOrIdentity reports whether backup lacks the audio or the
 // certainty of the right title that lead has. No start time makes up for it.
 func worseLanguageOrIdentity(lead, backup candidate) bool {
+	return worseLanguageOrTitle(lead, backup) || backup.audioEvidence < lead.audioEvidence ||
+		!core.SameReleaseCut(lead.rel.Info, backup.rel.Info)
+}
+
+// worseLanguageOrTitle leaves out what is worth no wait at a copy that says nothing: the
+// cut, and how sure an accepted language is.
+func worseLanguageOrTitle(lead, backup candidate) bool {
 	return lead.langOK != backup.langOK || lead.langRank != backup.langRank ||
 		lead.trackPreference != backup.trackPreference || lead.audioPenalty != backup.audioPenalty ||
-		backup.audioEvidence < lead.audioEvidence || backup.audioUnverified && !lead.audioUnverified ||
+		backup.audioUnverified && !lead.audioUnverified ||
 		backup.audioKnownWrong && !lead.audioKnownWrong ||
 		backup.identityWeak && !lead.identityWeak || backup.identityConflict && !lead.identityConflict ||
-		lead.seasonEvidence && !backup.seasonEvidence || !core.SameReleaseCut(lead.rel.Info, backup.rel.Info)
+		lead.seasonEvidence && !backup.seasonEvidence
 }
 
 // onlyWorsePicture reports whether the owner's order of sources, tiers and

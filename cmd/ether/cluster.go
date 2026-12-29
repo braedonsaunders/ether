@@ -84,7 +84,7 @@ func runCluster(args []string, defaultDataDir string, stdout, stderr io.Writer) 
 	case "retire-node":
 		err = retireClusterNode(ctx, *dataDir, placement.Target{NodeID: *nodeID, Boot: *boot}, *evidence, log)
 		if err == nil {
-			fmt.Fprintln(stdout, "Exact node boot removed; displaced encoder claims released.")
+			fmt.Fprintln(stdout, "Exact node boot removed. A running server frees the encoder claims it held within seconds.")
 		}
 	case "ledger-quota":
 		err = raiseLedgerQuota(ctx, *dataDir, *expectedQuota, *newQuota, log)

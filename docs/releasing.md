@@ -7,15 +7,17 @@ new work goes on in the betas.
 
 | Line | Branch | Versions |
 | --- | --- | --- |
-| Stable | `stable/0.4.2`, one branch per stable version | `v0.4.2`, then hotfixes `v0.4.3`, `v0.4.4` |
-| Beta | `beta` | `v0.5.0-beta.1` and on, the next minor version |
+| Stable | `stable/0.4.2`, one branch per stable version | `v0.4.2`, and a hotfix only for a loss, a crash or a failed update |
+| Beta | `beta` | `v0.4.5-beta.1` and on, above every stable version that is planned |
 
 - **Every fix goes into `beta` first.** Take it over to the stable branch with
   `git cherry-pick -x` once it is proven. Stable gets no new features and no
   migrations: a server that goes back from a beta must be able to read its database.
-- **A beta never carries the number of the next hotfix.** A server on the beta
-  channel takes the higher version of both channels. `v0.4.3-beta.1` would be
-  replaced by the hotfix `v0.4.3` and take its server back to the older line.
+- **The beta takes a number above every stable release that is planned.** A server on
+  the beta channel takes the higher version of both channels: a stable `v0.4.4` would
+  replace `v0.4.4-beta.1` and take its server back to the older line. So before a
+  stable release with the beta's number is published from the stable line, the beta
+  goes out with a higher one and the same fix.
 - **Docker:** `latest` follows stable releases. `beta` moves only to a version higher
   than what both channels offer, so a hotfix leaves it alone.
 - A tag needs green push CI on its exact commit. Pushes to `main`, `beta` and
@@ -54,9 +56,9 @@ push CI is still pending for all new commits, the train tries again on its
 next scheduled run. The release workflow also requires green push CI for the
 tagged SHA.
 
-`release-notes/beta-version` sets the target minor, `v0.5.0` now.
-Each series starts at `-beta.1`. Once that minor has a stable release, the train
-moves to the next minor. The annotated tag points to the verified commit and
+`release-notes/beta-version` sets the target version, `v0.4.5` now.
+Each series starts at `-beta.1`. Once that version has a stable release, the train
+moves to the next patch number. The annotated tag points to the verified commit and
 carries the same notes as the separate notes commit on `beta`. The train
 approves the beta's `release-publish` deployment using the coordinator's
 GitHub credentials.
@@ -74,4 +76,4 @@ the version, and wait for successful push CI on the exact release commit. Tag th
 commit `vX.Y.Z`. Review the built release and approve `release-publish` in GitHub
 Actions with the owner's approval. Afterwards bring `main`, which shows the public
 README and docs, to the released commit. Update `release-notes/beta-version` on
-`beta` for the next minor when the line is cut.
+`beta` for the next version when the line is cut.

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ConnectApps } from "../pages/me/ConnectApps";
 
@@ -159,8 +159,8 @@ it("does not show a mint that finishes after changing profiles", async () => {
 });
 
 it("shows only enabled apps and opens Plex or Create connection from their drawer", async () => {
-  vi.spyOn(globalThis, "fetch").mockResolvedValue(
-    new Response(JSON.stringify({ apps: ["plex", "jellyfin"] }), { status: 200 }),
+  vi.spyOn(globalThis, "fetch").mockImplementation(
+    async () => new Response(JSON.stringify({ apps: ["plex", "jellyfin"] }), { status: 200 }),
   );
   render(<ConnectApps base="/me" token="portal" />);
   const plexRow = await screen.findByRole("button", { name: "Plex" });
@@ -178,4 +178,85 @@ it("shows only enabled apps and opens Plex or Create connection from their drawe
   fireEvent.click(screen.getByRole("button", { name: "Jellyfin" }));
   const jellyfinDialog = await screen.findByRole("dialog", { name: "Jellyfin" });
   expect(within(jellyfinDialog).getByRole("button", { name: "Create connection" })).toBeVisible();
+});
+
+const everyApp = ["plex", "jellyfin", "emby", "silo", "stremio", "webdav", "m3u", "xtream"];
+const appNames = (container: HTMLElement) =>
+  within(container)
+    .getAllByRole("listitem")
+    .flatMap((row) =>
+      [...within(row).queryAllByRole("button"), ...within(row).queryAllByRole("link")].map((el) =>
+        el.getAttribute("aria-label"),
+      ),
+    );
+
+it("offers Vela first while the server serves it and opens it signed in", async () => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+    if (!String(url).includes("/me/web-player"))
+      return new Response(JSON.stringify({ apps: everyApp }));
+    expect((init?.headers as Record<string, string>).Authorization).toBe("Bearer portal");
+    const code = init?.method === "POST" ? "#code=once" : "";
+    return new Response(
+      JSON.stringify({
+        available: true,
+        players: [{ id: "vela", url: `https://ether.example/vela/${code}` }],
+      }),
+    );
+  });
+  const replace = vi.fn();
+  const tab = { opener: window, location: { replace } } as unknown as Window;
+  vi.spyOn(window, "open").mockReturnValue(tab);
+  const { container } = render(<ConnectApps base="/me" token="portal" />);
+  const vela = await screen.findByRole("link", { name: "Open Vela" });
+  expect(vela).toHaveAttribute("href", "https://ether.example/vela/");
+  expect(appNames(container)).toEqual([
+    "Open Vela",
+    "Plex",
+    "Jellyfin",
+    "Emby",
+    "Silo",
+    "Stremio",
+    "WebDAV",
+    "M3U",
+    "IPTV apps (Xtream)",
+  ]);
+  fireEvent.click(vela);
+  await waitFor(() =>
+    expect(replace).toHaveBeenCalledWith("https://ether.example/vela/#code=once"),
+  );
+  expect(tab.opener).toBeNull();
+});
+
+it("does not offer Vela when the server has none", async () => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(
+    async (url) =>
+      new Response(
+        JSON.stringify(
+          String(url).includes("/web-player")
+            ? { available: true, players: [{ id: "jellyfin", url: "/jellyfin/web/ether-signin" }] }
+            : { apps: ["jellyfin"] },
+        ),
+      ),
+  );
+  render(<ConnectApps base="/me" token="portal" />);
+  expect(await screen.findByRole("button", { name: "Jellyfin" })).toBeInTheDocument();
+  expect(screen.queryByText("Vela")).not.toBeInTheDocument();
+});
+
+it("keeps the owner's list for a viewer as it was", async () => {
+  const fetchMock = vi
+    .spyOn(globalThis, "fetch")
+    .mockImplementation(async () => new Response(JSON.stringify({ apps: everyApp })));
+  const { container } = render(<ConnectApps base="/viewers/2" token="owner" manageLogins />);
+  await screen.findByRole("button", { name: "Plex" });
+  expect(appNames(container)).toEqual([
+    "Plex",
+    "Jellyfin",
+    "Emby",
+    "Silo",
+    "Stremio",
+    "WebDAV",
+    "M3U",
+  ]);
+  expect(fetchMock.mock.calls.some(([url]) => String(url).includes("web-player"))).toBe(false);
 });

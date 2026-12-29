@@ -623,7 +623,7 @@ func (s *ImageGrantService) writeAuthorizedImage(w http.ResponseWriter, r *http.
 	// after a provider refresh. Collage grants must revalidate because their
 	// selection can become unauthorized when the viewer's policy changes.
 	ranked := frontend.IsRankedArtworkPath(img.Path)
-	immutable := !ranked && recheck == nil && !kitimages.NoStore(r.Context()) && ((s.artwork == nil && !strings.HasPrefix(img.Path, frontend.LibraryLiveThumbPrefix) &&
+	immutable := !ranked && recheck == nil && !kitimages.NoStoreByReference(r.Context()) && ((s.artwork == nil && !strings.HasPrefix(img.Path, frontend.LibraryLiveThumbPrefix) &&
 		!strings.HasPrefix(img.Path, frontend.PluginImagePrefix) && !strings.HasPrefix(img.Path, frontend.PersonalPosterPrefix) && !strings.HasPrefix(img.Path, frontend.LibraryCollagePrefix)) ||
 		strings.HasPrefix(img.Path, frontend.ImmutableArtworkPrefix))
 	var etag string
@@ -723,7 +723,7 @@ func (s *ImageGrantService) writeAuthorizedImage(w http.ResponseWriter, r *http.
 	h := w.Header()
 	h.Set("Content-Type", contentType)
 	kitimages.SetSandboxHeaders(h)
-	if kitimages.NoStore(ctx) {
+	if kitimages.NoStoreByReference(ctx) {
 		h.Set("Cache-Control", "private, no-store")
 	} else {
 		cacheControl := kitimages.Revalidate

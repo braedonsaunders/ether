@@ -17,7 +17,7 @@ import (
 // ordinary miss.
 func TestKeepRefusalCoverage(t *testing.T) {
 	until := time.Unix(1800000000, 0)
-	type state struct{ policyOnly, shareOnly, keepGap, gapOnly bool }
+	type state struct{ policyOnly, keepGap, gapOnly bool }
 	for _, tc := range []struct {
 		name  string
 		keep  bool
@@ -25,35 +25,35 @@ func TestKeepRefusalCoverage(t *testing.T) {
 		kinds []string
 		want  state
 	}{
-		{"policy", true, func(ctx context.Context) { NoteKeepPolicy(ctx, KeepCoverageTunnel) }, []string{"tunnel"}, state{true, false, false, false}},
+		{"policy", true, func(ctx context.Context) { NoteKeepPolicy(ctx, KeepCoverageTunnel) }, []string{"tunnel"}, state{true, false, false}},
 		{"two policies", true, func(ctx context.Context) {
 			NoteKeepPolicy(ctx, KeepCoverageTunnel)
 			NoteKeepPolicy(ctx, KeepCoverageSignedOut)
-		}, []string{"signed-out", "tunnel"}, state{true, false, false, false}},
-		{"share", true, func(ctx context.Context) { NoteKeepShare(ctx, KeepCoverageIndexerShare, until) }, []string{"indexer-share"}, state{false, true, true, true}},
+		}, []string{"signed-out", "tunnel"}, state{true, false, false}},
+		{"share", true, func(ctx context.Context) { NoteKeepShare(ctx, KeepCoverageIndexerShare, until) }, []string{"indexer-share"}, state{false, true, true}},
 		{"share error", true, func(ctx context.Context) {
 			NoteKeepMiss(ctx, fmt.Errorf("wrapped: %w", errors.Join(errors.New("x"), &KeepShareError{Kind: KeepCoverageSourceShare, Until: until, Err: ErrBudgetExhausted})))
-		}, []string{"source-share"}, state{false, true, true, true}},
+		}, []string{"source-share"}, state{false, true, true}},
 		{"policy error", true, func(ctx context.Context) {
 			NoteKeepMiss(ctx, &KeepPolicyError{Kind: KeepCoverageSourceLimit, Err: ErrBudgetExhausted})
-		}, []string{"source-limit"}, state{true, false, false, false}},
+		}, []string{"source-limit"}, state{true, false, false}},
 		{"policy and share", true, func(ctx context.Context) {
 			NoteKeepPolicy(ctx, KeepCoverageTunnel)
 			NoteKeepShare(ctx, KeepCoverageIndexerShare, until)
-		}, []string{"indexer-share", "tunnel"}, state{false, true, true, false}},
+		}, []string{"indexer-share", "tunnel"}, state{false, true, false}},
 		{"share and other gap", true, func(ctx context.Context) {
 			NoteKeepShare(ctx, KeepCoverageIndexerShare, until)
 			NoteSearchGap(ctx, until.Add(time.Hour))
-		}, []string{"indexer-share"}, state{false, false, true, true}},
+		}, []string{"indexer-share"}, state{false, true, true}},
 		{"policy and outage", true, func(ctx context.Context) {
 			NoteKeepPolicy(ctx, KeepCoverageTunnel)
 			NoteSearchIncomplete(ctx)
-		}, []string{"tunnel"}, state{false, false, false, false}},
-		{"unknown kind", true, func(ctx context.Context) { NoteKeepPolicy(ctx, "tracker.example") }, nil, state{false, false, false, false}},
-		{"share as policy", true, func(ctx context.Context) { NoteKeepPolicy(ctx, KeepCoverageIndexerShare) }, nil, state{false, false, false, false}},
-		{"share without end", true, func(ctx context.Context) { NoteKeepShare(ctx, KeepCoverageSourceShare, time.Time{}) }, nil, state{false, false, false, false}},
-		{"policy outside Keep", false, func(ctx context.Context) { NoteKeepPolicy(ctx, KeepCoverageTunnel) }, nil, state{false, false, false, false}},
-		{"share outside Keep", false, func(ctx context.Context) { NoteKeepShare(ctx, KeepCoverageIndexerShare, until) }, nil, state{false, false, true, true}},
+		}, []string{"tunnel"}, state{false, false, false}},
+		{"unknown kind", true, func(ctx context.Context) { NoteKeepPolicy(ctx, "tracker.example") }, nil, state{false, false, false}},
+		{"share as policy", true, func(ctx context.Context) { NoteKeepPolicy(ctx, KeepCoverageIndexerShare) }, nil, state{false, false, false}},
+		{"share without end", true, func(ctx context.Context) { NoteKeepShare(ctx, KeepCoverageSourceShare, time.Time{}) }, nil, state{false, false, false}},
+		{"policy outside Keep", false, func(ctx context.Context) { NoteKeepPolicy(ctx, KeepCoverageTunnel) }, nil, state{false, false, false}},
+		{"share outside Keep", false, func(ctx context.Context) { NoteKeepShare(ctx, KeepCoverageIndexerShare, until) }, nil, state{false, true, true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -66,7 +66,7 @@ func TestKeepRefusalCoverage(t *testing.T) {
 			for _, cov := range []*SearchCoverage{c, parent} {
 				_, gapOnly := cov.GapOnly()
 				_, keepGap := cov.KeepGapUntil()
-				got := state{cov.KeepPolicyOnly(), cov.KeepShareOnly(), keepGap, gapOnly}
+				got := state{cov.KeepPolicyOnly(), keepGap, gapOnly}
 				if !cov.Incomplete() || got != tc.want || !slices.Equal(cov.KeepCoverage(), tc.kinds) && len(tc.kinds)+len(cov.KeepCoverage()) > 0 {
 					t.Fatalf("incomplete %t state %+v kinds %v, want %+v %v", cov.Incomplete(), got, cov.KeepCoverage(), tc.want, tc.kinds)
 				}
@@ -75,7 +75,7 @@ func TestKeepRefusalCoverage(t *testing.T) {
 			jctx, joined := WithSearchCoverage(ctx)
 			if c.KeepRefusalsOnly() {
 				NoteKeepRefusals(jctx, c)
-				if !slices.Equal(joined.KeepCoverage(), tc.kinds) || joined.KeepPolicyOnly() != tc.want.policyOnly || joined.KeepShareOnly() != tc.want.shareOnly {
+				if !slices.Equal(joined.KeepCoverage(), tc.kinds) || joined.KeepPolicyOnly() != tc.want.policyOnly {
 					t.Fatalf("joined kinds %v", joined.KeepCoverage())
 				}
 			}

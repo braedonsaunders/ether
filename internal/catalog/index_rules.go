@@ -54,18 +54,4 @@ func init() {
 		phase, err := catalogMeta(ctx, q, tierMetaPhase)
 		return phase == "cleanup" || phase == "orphans" || phase == "swept", err
 	}})
-	// The stored search lexicon builds these when its backfill finishes
-	// (finishPostgresStoredLexicon).
-	lexiconDone := func(ctx context.Context, q store.Querier) (bool, error) {
-		var pending int
-		err := q.QueryRowContext(ctx, `SELECT pending FROM catalog_search_lexicon_progress WHERE id=1`).Scan(&pending)
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		return pending == 0, err
-	}
-	for _, ix := range postgresLexiconFinishIndexes {
-		table, _, _ := strings.Cut(ix.def, "(")
-		store.RegisterRuntimeIndex(store.Postgres, store.ExpectedIndex{Name: ix.name, Table: table, Def: "ON " + ix.def}, lexiconDone)
-	}
 }

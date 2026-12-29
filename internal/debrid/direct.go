@@ -107,7 +107,7 @@ func (d *directClients) init() {
 func dropHeadersAcrossOrigins(req *http.Request, via []*http.Request) error {
 	p, _ := req.Context().Value(directKey{}).(Payload)
 	if p.MediaLink && invalidMediaLink(req.URL) {
-		return core.ErrSourceUnavailable
+		return core.SourceUnavailable("the add-on redirected to an unsafe link")
 	}
 	if p.OnDemand && p.Link != "" {
 		if link, err := url.Parse(p.Link); err == nil && strings.EqualFold(req.URL.Host, link.Host) && req.URL.Path == link.Path {
@@ -360,7 +360,7 @@ func (s *Service) refreshAddonStream(ctx context.Context, p Payload, force bool)
 			return p, err
 		}
 	} else if !force && p.Link == p.URL {
-		return p, core.ErrSourceUnavailable
+		return p, core.SourceUnavailable("the add-on's link could not be renewed")
 	}
 	return s.probeAddonStream(ctx, p, rel)
 }
@@ -496,7 +496,7 @@ func (s *Service) directRequest(hc *http.Client, req *http.Request, p Payload) (
 			}
 		}
 		if s.opts.AcquireStreamProvider == nil {
-			return nil, core.ErrSourceUnavailable
+			return nil, core.SourceUnavailable("the plugin's stream service is not running")
 		}
 		ctx, cancel := context.WithCancel(req.Context())
 		req = req.WithContext(core.WithProviderLeaseCancel(ctx, cancel))

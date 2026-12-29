@@ -213,7 +213,7 @@ func TestIPTVSlowProbeStartupBudget(t *testing.T) {
 					t.Fatal(err)
 				}
 				origin := time.Now()
-				if _, err := s.inputRelay.taps.reserveOpen("provider", defaultTuneGap, 0, origin); err != nil {
+				if _, _, err := s.inputRelay.taps.reserveOpen("provider", defaultTuneGap, 0, origin); err != nil {
 					s.Close()
 					t.Fatal(err)
 				}

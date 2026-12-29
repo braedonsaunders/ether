@@ -35,9 +35,21 @@ func TestFrontendClientIPAcceptsPublicPeersAndRejectsSpoofedHeaders(t *testing.T
 	if !ok || ip.String() != "198.51.100.9" {
 		t.Fatal(ip, ok)
 	}
-	req.Header.Set("X-Forwarded-For", "invalid")
-	if ip, ok = a.frontendClientIP(req); ok || ip.IsValid() {
+	// Two proxies in a row: the nearer one names the other in X-Real-IP.
+	req.Header.Set("X-Real-IP", "172.18.0.9")
+	if ip, ok = a.frontendClientIP(req); !ok || ip.String() != "198.51.100.9" {
 		t.Fatal(ip, ok)
+	}
+	var logs bytes.Buffer
+	a.log = slog.New(slog.NewTextHandler(&logs, nil))
+	req.Header.Set("X-Forwarded-For", "invalid")
+	for range 3 {
+		if ip, ok = a.frontendClientIP(req); ok || ip.IsValid() {
+			t.Fatal(ip, ok)
+		}
+	}
+	if out := logs.String(); strings.Count(out, "level=WARN") != 1 || !strings.Contains(out, "X-Real-IP") || strings.Contains(out, "172.18.0.9") {
+		t.Fatalf("log of a request without an address: %s", out)
 	}
 }
 

@@ -620,6 +620,7 @@ func (c *Conn) Stat(ctx context.Context, messageID string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	core.NoteProviderAnswer(ctx)
 	return c.statReply(id, code, msg)
 }
 
@@ -692,6 +693,7 @@ func (c *Conn) StatMany(ctx context.Context, messageIDs []string) (map[string]bo
 			c.broken = true
 			return out, fmt.Errorf("nntp: STAT pipeline reply %d/%d: %w", i+1, len(ids), end(readErr))
 		}
+		core.NoteProviderAnswer(ctx)
 		present, replyErr := c.statReply(ids[i], code, msg)
 		if replyErr != nil {
 			c.broken = true

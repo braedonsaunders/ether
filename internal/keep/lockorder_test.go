@@ -5,20 +5,17 @@ import (
 	"database/sql"
 	"errors"
 	"maps"
-	"slices"
 	"testing"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// parkFixture is two show keeps, A and B, with two episodes each, all four
-// bound to one provisional Usenet hold and parked permanently. The jobs'
-// IDs run against both the index order (keep, title) and the heap order:
-// the lowest ID is the last episode of B and its row was rewritten last.
+// parkFixture is four kept episodes, all bound to one provisional Usenet
+// hold and parked permanently. The jobs' IDs run against both the index
+// order (keep, title) and the heap order: the lowest ID is of the last keep
+// and its row was rewritten last.
 type parkFixture struct {
-	a, b Keep
 	hold Hold
 	jobs []Job // ascending ID
 }
@@ -26,21 +23,13 @@ type parkFixture struct {
 func newParkFixture(t *testing.T, s *Store, db *sql.DB) parkFixture {
 	t.Helper()
 	ctx := t.Context()
-	f := parkFixture{
-		a:    must(s.Add(ctx, Keep{TitleKey: core.ShowKey(1), Scope: ScopeShow}, owner)),
-		b:    must(s.Add(ctx, Keep{TitleKey: core.ShowKey(2), Scope: ScopeShow}, owner)),
-		hold: must(s.PutHold(ctx, Hold{Protocol: "usenet", ContentKey: "pre:pack"})),
+	f := parkFixture{hold: must(s.PutHold(ctx, Hold{Protocol: "usenet", ContentKey: "pre:pack"}))}
+	for e := 1; e <= 4; e++ {
+		k := keptEpisode(t, s, 1, e)
+		check(t, s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: 1, HoldID: f.hold.ID, BoundBy: BoundByMatch}))
 	}
-	type title struct {
-		k  Keep
-		ep core.RatingKey
-	}
-	titles := []title{{f.b, core.EpisodeKey(2, 1, 2)}, {f.b, core.EpisodeKey(2, 1, 1)}, {f.a, core.EpisodeKey(1, 1, 2)}, {f.a, core.EpisodeKey(1, 1, 1)}}
-	for _, x := range slices.Backward(titles) {
-		check(t, s.Bind(ctx, Binding{KeepID: x.k.ID, KeepRevision: x.k.Revision, TitleKey: x.ep, Revision: 1, HoldID: f.hold.ID, BoundBy: BoundByMatch}))
-	}
-	for _, x := range titles {
-		f.jobs = append(f.jobs, must(s.AddJob(ctx, Job{KeepID: x.k.ID, TitleKey: x.ep, Kind: JobAdd, Status: JobParked, WaitUntil: Passive, Park: ParkPermanent})))
+	for e := 4; e > 0; e-- {
+		f.jobs = append(f.jobs, episodeJob(t, s, 1, e, Job{Status: JobParked, WaitUntil: Passive, Park: ParkPermanent}))
 	}
 	must(db.ExecContext(ctx, `UPDATE keep_jobs SET updated_at=updated_at+1 WHERE id=?`, f.jobs[0].ID))
 	return f
@@ -60,19 +49,19 @@ func TestJobLocksAscend(t *testing.T) {
 		{"leadership start", func(f parkFixture) []Job { return f.jobs }, func(ctx context.Context, s *Store, _ parkFixture) (int, error) {
 			return s.RequeueParked(ctx)
 		}, nil},
-		{"settings", func(f parkFixture) []Job { return f.jobs[2:] }, func(ctx context.Context, s *Store, f parkFixture) (int, error) {
-			_, err := s.Update(ctx, f.a)
-			return 2, err
+		{"settings", func(f parkFixture) []Job { return f.jobs[2:3] }, func(ctx context.Context, s *Store, f parkFixture) (int, error) {
+			_, err := s.Update(ctx, must(s.Get(ctx, f.jobs[2].KeepID)))
+			return 1, err
 		}, nil},
 		{"rekey", func(f parkFixture) []Job { return f.jobs }, func(ctx context.Context, s *Store, f parkFixture) (int, error) {
 			_, err := s.RekeyUsenet(ctx, f.hold.ID, "nzb:pack")
 			return 4, err
 		}, nil},
-		{"unkeep", func(f parkFixture) []Job { return f.jobs[2:] }, func(ctx context.Context, s *Store, f parkFixture) (int, error) {
-			_, err := s.RemoveReason(ctx, f.a.ID, owner)
+		{"unkeep", func(f parkFixture) []Job { return f.jobs[2:3] }, func(ctx context.Context, s *Store, f parkFixture) (int, error) {
+			_, err := s.RemoveReason(ctx, f.jobs[2].KeepID, owner)
 			return 0, err
 		}, func(f parkFixture) map[int64]string {
-			return map[int64]string{f.jobs[0].ID: ParkPermanent, f.jobs[1].ID: ParkPermanent}
+			return map[int64]string{f.jobs[0].ID: ParkPermanent, f.jobs[1].ID: ParkPermanent, f.jobs[3].ID: ParkPermanent}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -139,6 +128,40 @@ func free(t *testing.T, tx *sql.Tx, id int64) bool {
 	}
 	check(t, err)
 	return true
+}
+
+// A page of keeps that end waits for a job of its last one before it holds
+// anything of the first: a hold, or a binding.
+func TestEndKeepsLocksByTable(t *testing.T) {
+	s, db, _ := newTestStore(t)
+	if store.DialectOf(db) != store.Postgres {
+		t.Skip("row lock probe")
+	}
+	ctx := t.Context()
+	var ids []int64
+	var last Job
+	for n := 1; n <= 2; n++ {
+		k := keptEpisode(t, s, 1, n)
+		h := must(s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: hashOf(n)}))
+		check(t, s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: 1, HoldID: h.ID, BoundBy: BoundByMatch}))
+		last = episodeJob(t, s, 1, n, Job{})
+		ids = append(ids, k.ID)
+	}
+	blocker, done := blockedWriter(t, db, `SELECT id FROM keep_jobs WHERE id=? FOR UPDATE`, last.ID, func(ctx context.Context, tx *sql.Tx) error {
+		return s.WithTx(tx).endKeeps(ctx, ids, owner)
+	})
+	for table, want := range map[string]int{"keep_holds": 2, "keep_bindings": 2} {
+		rows := 0
+		check(t, s.WithTx(blocker).each(ctx, `SELECT 1 FROM `+table+` FOR UPDATE SKIP LOCKED`, func(*sql.Rows) error { rows++; return nil }))
+		if rows != want {
+			t.Errorf("%d rows of %s are free, want %d", rows, table, want)
+		}
+	}
+	check(t, blocker.Rollback())
+	check(t, <-done)
+	if left := must(s.List(ctx)); len(left) != 0 {
+		t.Fatalf("%d keeps left", len(left))
+	}
 }
 
 // The maintainer's case: a rekey of a hold several keeps bind races the

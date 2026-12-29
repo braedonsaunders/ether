@@ -230,6 +230,14 @@ type SourceDelivery struct {
 // SourceDeliveryReporter exposes the optional SourceDelivery capability.
 type SourceDeliveryReporter interface{ SourceDelivery() SourceDelivery }
 
+// SilentSource tells how long the source's server has been asked without sending a byte.
+// Zero while nothing is awaited, and while the source itself waits before it asks again.
+type SilentSource interface{ SilentFor() time.Duration }
+
+// RefusingSource tells whether the source's server gave an error as its last answer, a
+// short while ago. The source asks again by itself before a read says so.
+type RefusingSource interface{ Refuses() bool }
+
 // PlaybackPreparer warms a title without reserving playback or changing history.
 type PlaybackPreparer interface {
 	PreResolve(context.Context, *User, RatingKey, ClientCaps) bool
@@ -276,6 +284,23 @@ type SegmentCacheRoom interface{ AdmissibleRoom() int64 }
 
 // SegmentPresence exposes the optional Has capability.
 type SegmentPresence interface{ Has(string, int) bool }
+
+// segmentPartBits leaves room for 4 billion blocks in each part of a release's cache.
+const segmentPartBits = 32
+
+// SegmentPart is the part of a release's cache that a segment number is in. Two files
+// of one release that must not be taken for each other are in parts of their own: a
+// release is pinned, protected and dropped as a whole, and each part is counted by
+// itself. Ordinary files are in part 0. A segment number stays below 2^53, so it is
+// exact in JSON as well, while its part is below 2^21.
+func SegmentPart(segment int) int { return int(int64(segment) >> segmentPartBits) }
+
+// PartSegment is the segment number of block idx in a part (SegmentPart).
+func PartSegment(part int, idx int64) int { return int(int64(part)<<segmentPartBits | idx) }
+
+// SegmentPartSize exposes the optional PartBytes capability: how many bytes of a
+// release are cached in the part that a segment is in.
+type SegmentPartSize interface{ PartBytes(string, int) int64 }
 
 // GetCachedSegment uses a cache's context-aware read when available.
 func GetCachedSegment(ctx context.Context, cache SegmentCache, releaseID string, segment int) ([]byte, bool) {

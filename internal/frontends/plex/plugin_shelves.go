@@ -227,6 +227,10 @@ func (s *Server) beginPluginShelfRows(ctx context.Context, pr *Request, sec Sect
 				s.log.Warn("using last plugin shelf rows", "section", sec.ID, "err", read.err)
 				return useSnapshot(), true, nil
 			}
+			// Half a row does not take the place of the whole one, however quick it was.
+			if read.err == nil && (read.partial || read.result.ScanTruncated) && canFallback && valid() {
+				return useSnapshot(), true, nil
+			}
 			return finishedPluginShelfRows(ctx, read)
 		}
 		// The page goes out without the read's rows, and nobody waits for them: a read

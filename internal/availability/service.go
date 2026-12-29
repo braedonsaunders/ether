@@ -5,6 +5,7 @@
 package availability
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -12,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"sort"
@@ -25,6 +27,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/lifecycle"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/schedule"
@@ -64,15 +67,22 @@ type Deps struct {
 	DB               *sql.DB
 	Config           func() config.Config
 	Feeds            Feeds
-	Catalog          Catalog
-	Validator        Validator
-	Seal             func(string) (string, error)
-	Open             func(string) (string, error)
-	CacheCheck       func(context.Context, []string) (map[string]bool, bool)
-	CacheCheckFiles  func(context.Context, []string) (map[string]bool, map[string][][]debrid.File, bool)
+	// SavedFeeds are the sources as saved, or an error if one can't be read. Nil: Feeds.
+	SavedFeeds      func(context.Context) ([]core.ReleaseFeed, error)
+	Catalog         Catalog
+	Validator       Validator
+	Seal            func(string) (string, error)
+	Open            func(string) (string, error)
+	CacheCheck      func(context.Context, []string) (map[string]bool, bool)
+	CacheCheckFiles func(context.Context, []string) (map[string]bool, map[string][][]debrid.File, bool)
 	// CachedRelease reports a provider-confirmed cached file without a request.
 	CachedRelease func(core.Release) bool
 	PackFiles     func(context.Context, core.Release) (func(*core.ReleaseTarget) bool, bool)
+	// OpenFolders lists the libraries of own folders that every viewer may see.
+	OpenFolders func(context.Context) ([]core.LibraryID, error)
+	// PendingPlays lists the titles that a viewer has played and whose last position isn't
+	// stored yet.
+	PendingPlays func(userID int64) []core.RatingKey
 	// Search reads cached releases for season detail evidence.
 	Search           func(context.Context, core.SearchRequest) ([]core.Release, error)
 	Active           func() bool
@@ -85,6 +95,8 @@ type Deps struct {
 	// ReportSeasonRevisit tells the leader that a followed season's next
 	// look was scheduled on this node (WakeSeasonRevisits there).
 	ReportSeasonRevisit func(context.Context)
+	// FeedsBrought is told once in a cycle in which feeds listed new rows.
+	FeedsBrought func(context.Context)
 	// Pace is the least time between two background requests to one
 	// indexer (zero: no spacing), keeping feed and verification traffic paced.
 	Pace time.Duration
@@ -94,7 +106,8 @@ type Deps struct {
 }
 
 type Service struct {
-	episodeGateCutoff    time.Time
+	episodeGateCutoff    atomic.Int64 // Unix time
+	noFeedSince          *time.Time   // zero with a feed; guarded by runMu
 	verdictMu            sync.Mutex
 	verdictQueue         verdictQueue // guarded by verdictMu
 	verdictCtx           context.Context
@@ -113,8 +126,12 @@ type Service struct {
 	now                  func() time.Time
 	log                  *slog.Logger
 	runMu                sync.Mutex
+	feedRests            map[string]time.Time // until when a feed's gap isn't asked for; guarded by runMu
+	feedRepeats          map[string]int       // how often in a row a feed has sent the same page for an older one; guarded by runMu
+	pagesUsedUp          map[string]string    // day on which a feed's requests were used up; guarded by runMu
 	wake                 chan struct{}
 	cacheSeeded          bool
+	rowLimit             int // retainedRows, smaller in tests
 	discoveryDemand      atomic.Bool
 	discoveryReport      atomic.Int64
 	hasGateTable         bool
@@ -133,6 +150,39 @@ type Service struct {
 	gateSeeds            map[string]gateSeedState // guarded by visibilityMu
 	lastVerifyPolicy     string
 	carryReview          gateCarryReview // guarded by runMu
+	startedAt            time.Time       // of the first cycle; guarded by runMu
+	filmsRejudged        bool            // guarded by runMu
+	episodesRejudged     bool
+	marksSettled         bool // guarded by runMu
+	hasLocalFiles        bool
+	dueEpisodesSince     atomic.Int64 // Unix time
+	shownDatesMu         sync.Mutex
+	shownDatesRead       atomic.Pointer[shownDatesRead]
+	storedShownDates     func(context.Context) (cutoff, since int64, err error)
+	dueCopies            atomic.Uint64 // copies found by searches for due episodes
+	dueMu                sync.Mutex
+	due                  dueSearches                  // guarded by dueMu
+	openedSearches       map[core.RatingKey]time.Time // guarded by revealMu
+	hasWatchState        bool
+	begunMu              sync.Mutex
+	begun                map[int64]begunEpisodes // by viewer; guarded by begunMu
+	ownFilesNew          atomic.Bool
+	ownFilesDue          time.Time                    // guarded by runMu
+	ownUndatedNew        bool                         // guarded by runMu
+	ownUndatedDue        time.Time                    // guarded by runMu
+	feedAgain            feedRereading                // guarded by runMu
+	refusalsAsked        bool                         // guarded by runMu
+	filmsInReview        bool                         // guarded by runMu
+	reviewPolicy         string                       // of filmsReviewed; guarded by runMu
+	stampsCarried        bool                         // guarded by runMu
+	stampsWait           time.Time                    // how long checks wait for a source; guarded by runMu
+	lastReviewPolicy     string                       // by which every film has been judged; guarded by runMu
+	datesLate            int                          // answers of TMDB waited for in vain in this cycle; guarded by runMu
+	filmsReviewed        map[core.RatingKey]time.Time // when a film may be judged again; guarded by runMu
+	filmReviewFor        time.Duration
+	began                int64                  // when a version with these rules first ran here, 0 = unknown
+	marks                markReview             // guarded by runMu
+	titleChecks          map[core.RatingKey]int // copies checked outside the allowance in this cycle; guarded by runMu
 	snapMu               sync.RWMutex
 	snap                 discoverySnap
 	paceMu               sync.Mutex
@@ -161,23 +211,32 @@ func New(d Deps) (*Service, error) {
 		d.Logger = slog.Default()
 	}
 	s := &Service{
-		db:           d.DB,
-		cfg:          d.Config,
-		d:            d,
-		now:          d.Now,
-		log:          d.Logger,
-		verdictQueue: verdictQueue{behind: true},
-		wake:         make(chan struct{}, 1),
-		revisitWake:  make(chan struct{}, 1),
+		db:            d.DB,
+		cfg:           d.Config,
+		d:             d,
+		now:           d.Now,
+		log:           d.Logger,
+		filmReviewFor: filmReviewFor,
+		verdictQueue:  verdictQueue{behind: true},
+		rowLimit:      retainedRows,
+		wake:          make(chan struct{}, 1),
+		revisitWake:   make(chan struct{}, 1),
 	}
 	// Grandfather the existing catalogue once. The boundary stays fixed so
 	// an episode covered by this policy never becomes visible by ageing out.
 	cutoff := initialEpisodeGateCutoff(s.now()).Unix()
+	fresh := false
 	if err := d.DB.QueryRow(`SELECT cutoff_ts FROM availability_episode_gate WHERE id=1`).Scan(&cutoff); errors.Is(err, sql.ErrNoRows) {
+		fresh = true
 		_, _ = d.DB.Exec(`INSERT INTO availability_episode_gate(id,cutoff_ts) VALUES(1,?) ON CONFLICT(id) DO NOTHING`, cutoff)
 		_ = d.DB.QueryRow(`SELECT cutoff_ts FROM availability_episode_gate WHERE id=1`).Scan(&cutoff)
 	}
-	s.episodeGateCutoff = time.Unix(cutoff, 0)
+	s.episodeGateCutoff.Store(cutoff)
+	s.storedShownDates = s.readStoredDates
+	since, saved := loadDueEpisodesSince(d.DB, s.now(), fresh)
+	s.due.saved = saved
+	s.dueEpisodesSince.Store(since.Unix())
+	s.noteBeginning(context.Background())
 	s.bgCtx, s.bgStop = context.WithCancel(context.Background())
 	s.verdictCtx, s.verdictStop = context.WithCancel(context.Background())
 	if rows, err := d.DB.Query(`SELECT 1 FROM catalog_titles LIMIT 0`); err == nil {
@@ -187,6 +246,14 @@ func New(d Deps) (*Service, error) {
 	if rows, err := d.DB.Query(`SELECT 1 FROM availability_gate LIMIT 0`); err == nil {
 		rows.Close()
 		s.hasGateTable = true
+	}
+	if rows, err := d.DB.Query(`SELECT 1 FROM state_watch LIMIT 0`); err == nil {
+		rows.Close()
+		s.hasWatchState = true
+	}
+	if rows, err := d.DB.Query(`SELECT 1 FROM local_file_episodes LIMIT 0`); err == nil {
+		rows.Close()
+		s.hasLocalFiles = true
 	}
 	if rows, err := d.DB.Query(`SELECT 1 FROM availability_season_reveal LIMIT 0`); err == nil {
 		rows.Close()
@@ -251,8 +318,13 @@ func (s *Service) decode(raw string) (core.Release, error) {
 		}
 	}
 	err = json.Unmarshal([]byte(raw), &r)
-	if err == nil && r.Info.Title == "" && r.Name != "" {
+	switch {
+	case err != nil || r.Name == "":
+	case r.Info.Title == "":
 		r.Info = releaseparse.Parse(r.Name)
+	case r.Info.Group == "":
+		// An earlier version may not have read it from this name.
+		r.Info.Group = releaseparse.Parse(r.Name).Group
 	}
 	return r, err
 }
@@ -336,8 +408,16 @@ func settingsPolicyForUpgrade(c config.Config, mode FeedUpgradeState) string {
 	return settingsPolicy(c)
 }
 
+// legacySettingsPolicy is the stamp 0.4.1 wrote for these settings, byte for
+// byte: the update finds the stored copies by it. A field that 0.4.1 did not
+// know must stay out, or every stored copy counts as unchecked again.
 func legacySettingsPolicy(c config.Config) string {
-	return hashSettings("source-suitability-v2", c.Quality, c.Resolver, c.Usenet.WithoutStreamParallelism(), c.Debrid, c.Indexers)
+	usenet, _ := json.Marshal(c.Usenet.WithoutStreamParallelism())
+	// Quotes inside a value are escaped, so this only ever meets the field.
+	for _, unknown := range []string{`,"metered":false`, `,"metered":true`} {
+		usenet = bytes.ReplaceAll(usenet, []byte(unknown), nil)
+	}
+	return hashSettings("source-suitability-v2", c.Quality, c.Resolver, json.RawMessage(usenet), c.Debrid, c.Indexers)
 }
 
 func settingsPolicy(c config.Config) string {
@@ -476,7 +556,7 @@ func (s *Service) needsPlayableGate(t core.Title, now time.Time, cfg config.Avai
 		}
 		return evidenceWindow(t, now, cfg)
 	case core.TypeEpisode:
-		return cfg.ModeFor(hiddenShows) == config.ModePlayable && (!t.IsReleased(now) || t.Released.After(s.episodeGateCutoff))
+		return cfg.ModeFor(hiddenShows) == config.ModePlayable && (!t.IsReleased(now) || t.Released.After(s.gateCutoff()))
 	default:
 		return false
 	}
@@ -518,18 +598,29 @@ func (s *Service) verifyTitle(ctx context.Context, key core.RatingKey, now time.
 }
 
 // withReleaseDates reads the release dates of a recent film that has copies but
-// was never asked about. Without an answer its copies are judged as usual.
+// was never asked about, or whose cinema dates aren't stored. Without an answer its copies are judged as usual.
 func (s *Service) withReleaseDates(ctx context.Context, t *core.Title, now time.Time) *core.Title {
+	if !releasepolicy.MoviePublicationFor(t, now).AskFirst() {
+		return t
+	}
+	dated, _ := s.readReleaseDates(ctx, t)
+	return dated
+}
+
+// readReleaseDates asks for a film's dates again, as often as the catalogue allows. An
+// error tells that no answer came; the title is still the stored one.
+func (s *Service) readReleaseDates(ctx context.Context, t *core.Title) (*core.Title, error) {
 	c, ok := s.d.Catalog.(interface {
 		ReadReleaseDates(context.Context, core.RatingKey) (*core.Title, error)
 	})
-	if !ok || !releasepolicy.MoviePublicationFor(t, now).DatesUnknown {
-		return t
+	if !ok {
+		return t, nil
 	}
-	if dated, err := c.ReadReleaseDates(ctx, t.Key); err == nil && dated != nil {
-		return dated
+	dated, err := c.ReadReleaseDates(ctx, t.Key)
+	if err != nil || dated == nil {
+		return t, err
 	}
-	return t
+	return dated, nil
 }
 
 // RequestDiscoverySeed records demand for discovery seeding on the next
@@ -574,12 +665,57 @@ func (s *Service) Run(ctx context.Context) {
 		if err := s.cycle(ctx, false); err != nil && !benign(err) {
 			s.log.Warn("availability cycle failed", "error", err)
 		}
+		s.startDueSearches(ctx)
 		timer.Reset(time.Minute)
 	}
 }
 
 // Cycle explicitly runs release maintenance, including discovery seeding.
-func (s *Service) Cycle(ctx context.Context) error { return s.cycle(ctx, true) }
+func (s *Service) Cycle(ctx context.Context) error {
+	if err := s.cycle(ctx, true); err != nil {
+		return err
+	}
+	before := s.dueCopies.Load()
+	if err := s.SearchDueEpisodes(ctx); err != nil && !benign(err) {
+		return err
+	}
+	if s.dueCopies.Load() == before && !s.discoverySnapshot().searchesForEpisodes {
+		return nil
+	}
+	return s.cycle(ctx, false)
+}
+
+// startDueSearches searches beside the cycles, so that a slow source holds up no check:
+// what somebody has opened is shown as soon as its copy is there.
+func (s *Service) startDueSearches(ctx context.Context) {
+	if a := s.discoverySnapshot().availability; !s.settled() || !s.canSearchForEpisodes(a) && !s.canSearchForFilms(a) {
+		return
+	}
+	s.visibilityMu.Lock()
+	defer s.visibilityMu.Unlock()
+	if s.closed {
+		return
+	}
+	s.bg.Go(func() {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(s.bgCtx, cancel)()
+		before := s.dueCopies.Load()
+		if err := s.SearchDueEpisodes(ctx); err != nil && !benign(err) {
+			s.log.Warn("due episodes not searched", "error", err)
+		}
+		if s.dueCopies.Load() != before {
+			s.wakeUp()
+		}
+	})
+}
+
+func (s *Service) wakeUp() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
 
 func (s *Service) settled() bool {
 	if s.d.Settled == nil {
@@ -593,16 +729,36 @@ func (s *Service) settled() bool {
 	}
 }
 
+// polled reports whether a feed is read while the household watches its feeds: it has
+// recent releases, and is one of those that were chosen.
+func polled(cfg config.Availability, f core.ReleaseFeed) bool {
+	return f.Supported && selected(cfg.IndexerIDs, f.ID)
+}
+
+// PolledFeeds are the feeds that are read while the household watches its feeds.
+func (s *Service) PolledFeeds() []core.ReleaseFeed {
+	cfg := s.cfg().Availability
+	return slices.DeleteFunc(slices.Clone(s.feedSources()), func(f core.ReleaseFeed) bool { return !polled(cfg, f) })
+}
+
 func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 	if !s.runMu.TryLock() {
 		return nil
 	}
 	defer s.runMu.Unlock()
+	ctx = core.WithPatientAnswers(ctx)
 	// The check of saved releases reads all that are due. Behind the server it
 	// waits for the first pages after a start; the next cycle does it.
 	verify := seedDiscovery || s.settled()
+	if _, err := s.carryStamps(ctx); err != nil && !benign(err) {
+		s.log.Warn("stamps of an earlier version not carried over", "error", err)
+	}
 	seedDiscovery = s.discoveryDemand.Swap(false) || seedDiscovery
 	_, cfg := s.discoverySnap()
+	// What the feeds bring meanwhile has its keys, and leaves the old rows alone.
+	if _, err := s.keyRows(ctx); err != nil && !benign(err) {
+		s.log.Warn("retained releases were not indexed", "error", err)
+	}
 	if seedDiscovery && !s.cacheSeeded {
 		s.backfillConsoleEvidence(ctx)
 		if err := s.seedCached(ctx); err != nil {
@@ -620,7 +776,7 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 		}
 		var work []due
 		for _, f := range feeds {
-			if !f.Supported || !selected(cfg.IndexerIDs, f.ID) {
+			if !polled(cfg, f) {
 				continue
 			}
 			st, err := s.feedState(ctx, f)
@@ -632,15 +788,21 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 			// allowance left after today's head polls.
 			scheduled := st.polled == 0 || schedule.Due(s.now(), time.Unix(st.polled, 0), headPollInterval(f, live, st, s.now()))
 			resume := !scheduled && st.gap && !f.SinglePage && schedule.Due(s.now(), time.Unix(st.checked, 0), time.Minute)
-			if resume {
+			if resume = resume && !s.now().Before(s.feedRests[f.ID]); resume {
 				if resume, err = s.pageRoom(ctx, f, live); err != nil {
 					return err
+				}
+				if !resume {
+					if err := s.notePagesUsedUp(ctx, f); err != nil {
+						return err
+					}
 				}
 			}
 			if scheduled || resume {
 				work = append(work, due{f, st.checked, scheduled})
 			}
 		}
+		began := s.now().Unix()
 		sort.SliceStable(work, func(i, j int) bool { return work[i].at < work[j].at })
 		for _, w := range work {
 			if ctx.Err() != nil {
@@ -650,23 +812,74 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 				break
 			}
 			err := s.syncFeed(ctx, w.f, w.scheduled)
+			if errors.Is(err, core.ErrBudgetExhausted) {
+				// Asked before the poll is marked as made: that is how it was refused.
+				if room, e := s.pageRoom(ctx, w.f, live); e != nil {
+					return e
+				} else if !room {
+					if e := s.notePagesUsedUp(ctx, w.f); e != nil {
+						return e
+					}
+				}
+			}
 			if w.scheduled {
 				if e := s.markPolled(ctx, w.f); e != nil {
 					return e
 				}
 			}
+			delete(s.feedRests, w.f.ID)
 			if err != nil {
+				// A gap waits for the next poll then, or it would be asked for every minute.
+				if s.feedRests == nil {
+					s.feedRests = map[string]time.Time{}
+				}
+				s.feedRests[w.f.ID] = s.now().Add(pollInterval(w.f, live))
 				if benign(err) {
 					continue // A paused indexer must not starve other feeds.
 				}
-				s.log.Warn("release feed sync failed", "source", w.f.Name, "error", err)
+				s.log.Warn("release feed sync failed", "source", logredact.IndexerRef(w.f.ID), "reason", safeReason(err))
+			}
+		}
+		if len(work) > 0 {
+			if err := s.tellBrought(ctx, began); err != nil && !benign(err) {
+				s.log.Warn("what feeds brought was not told of", "error", err)
 			}
 		}
 	}
+	if err := s.showOwnEpisodes(ctx); err != nil && !benign(err) {
+		s.log.Warn("episodes in own folders not shown", "error", err)
+	}
+	if err := s.keepShownByDate(ctx); err != nil && !benign(err) {
+		s.log.Warn("shown episodes not noted", "error", err)
+	}
+	if s.checksEnabled(cfg) {
+		if err := s.readFeedAgain(ctx); err != nil && !benign(err) {
+			s.log.Warn("stored releases not read again", "error", err)
+		}
+		if err := s.readSeasonParts(ctx); err != nil && !benign(err) {
+			s.log.Debug("parts of a season not read", "error", err)
+		}
+	}
 	if s.hasGateTable && s.checksEnabled(cfg) {
-		_, err := s.reviewCarriedGates(ctx)
-		if err != nil && !benign(err) {
+		if err := s.judgeOpenFilmsAgain(ctx); err != nil && !benign(err) {
+			s.log.Warn("open films not judged again", "error", err)
+		}
+		if err := s.judgeOpenEpisodesAgain(ctx); err != nil && !benign(err) {
+			s.log.Warn("open episodes not judged again", "error", err)
+		}
+	}
+	// Also where nothing is checked: what is shown is decided here and nowhere else.
+	if s.hasGateTable && (s.checksEnabled(cfg) || s.playableGateActive(cfg)) && s.settled() {
+		if err := s.reviewAllCarriedGates(ctx); err != nil && !benign(err) {
 			s.log.Warn("availability gate review failed", "error", err)
+		}
+	}
+	if verify {
+		if err := s.judgeMarksAgain(ctx); err != nil && !benign(err) {
+			s.log.Warn("marks of an earlier version not judged", "error", err)
+		}
+		if err := s.reviewFilms(ctx); err != nil && !benign(err) {
+			s.log.Warn("film copies not judged", "error", err)
 		}
 	}
 	if verify && s.checksEnabled(cfg) {
@@ -685,8 +898,10 @@ type queued struct {
 	revision                        int64
 	checkAt                         int64
 	checkResult, checkScope         string
+	firstSeen                       int64
 	invalidated                     bool
 	recovery                        bool
+	waiting                         bool // a title that isn't shown before this check
 }
 
 const (
@@ -695,6 +910,9 @@ const (
 	verifyBatchLimit = 24
 )
 
+// filmKeysSQL is a release of a film.
+var filmKeysSQL = fmt.Sprintf("(release.rating_key>=%d AND release.rating_key<%d)", int64(core.MovieKey(0)), int64(core.ShowKey(0)))
+
 func (s *Service) verify(parent context.Context) error {
 	if s.d.VerifyContext != nil {
 		ctx, release := s.d.VerifyContext(parent)
@@ -702,6 +920,7 @@ func (s *Service) verify(parent context.Context) error {
 		parent = ctx
 	}
 	freeOnly := false
+	s.titleChecks = map[core.RatingKey]int{}
 	for range maxVerifyPasses {
 		if parent.Err() != nil {
 			return parent.Err()
@@ -726,17 +945,28 @@ func unverifiableHTTPStream(r core.Release, protocol string) bool {
 }
 
 func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error) {
-	input := s.discoverySnapshot()
+	input, ok, err := s.checkInput(parent)
+	if err != nil || !ok {
+		return false, err
+	}
 	policy, cfg := input.policy, input.availability
 	nowTime := input.now
 	now := nowTime.Unix()
 	gp := input.gatePolicy
 	gateExclude := ""
 	if s.hasGateTable && gp != "" {
-		gateExclude = " AND NOT " + store.AvailabilityGateVisibleSQL("release.rating_key")
 		if cfg.Verify {
 			gateExclude = " AND NOT (EXISTS (SELECT 1 FROM availability_gate ago WHERE ago.rating_key=release.rating_key AND ago.closed=0 AND ago.source_id<>'" +
 				searchEvidenceSource + "' LIMIT 1 OFFSET 0) AND " + store.AvailabilityGateNotClosedSQL("release.rating_key") + ")"
+		} else {
+			// A title shown before a check is still checked, and goes again when
+			// every real copy is missing (copiesDecide).
+			decide := fmt.Sprintf("(release.rating_key<%d", int64(core.ShowKey(0)))
+			if s.hasCatalogTitles {
+				decide += fmt.Sprintf(" OR EXISTS (SELECT 1 FROM catalog_titles shown WHERE shown.key=release.rating_key AND shown.released_ts>%d LIMIT 1 OFFSET 0)", nowTime.Add(-episodeCopiesDecide).Unix())
+			}
+			gateExclude = " AND (NOT " + store.AvailabilityGateVisibleSQL("release.rating_key") + " OR " + decide + `) AND NOT EXISTS (
+ SELECT 1 FROM availability_gate ago WHERE ago.rating_key=release.rating_key AND ago.closed=0 AND ago.source_id<>'` + searchEvidenceSource + "' LIMIT 1 OFFSET 0))"
 		}
 	}
 	sources := map[string]core.ReleaseFeed{}
@@ -761,18 +991,11 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 	}
 
 	var used int64
-	err := s.db.QueryRowContext(parent, `SELECT used FROM availability_budget WHERE day=? AND resource='checks'`, nowTime.UTC().Format("2006-01-02")).Scan(&used)
+	err = s.db.QueryRowContext(parent, `SELECT used FROM availability_budget WHERE day=? AND resource='checks'`, nowTime.UTC().Format("2006-01-02")).Scan(&used)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
 	budgetFull := freeOnly || used >= int64(cfg.Checks)
-	normal := "current_generation"
-	if budgetFull && len(sources) != 0 {
-		// Preserve room in each batch for checks that can still run.
-		// Torrent policy judgment is local even without a cache checker.
-		const freeCheck = "(source_id=? AND COALESCE(NULLIF(protocol,''),?) IN (?,?))"
-		normal += " AND (" + strings.Repeat(freeCheck+" OR ", len(sources)-1) + freeCheck + ")"
-	}
 	where := "next_check<=?"
 	args = append(args, invalidatedSourceReason, now, now)
 	if s.lastVerifyPolicy != policy {
@@ -782,13 +1005,20 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 		args = append(args, policy)
 	}
 	args = append(args, now-int64(positiveCheckAge.Seconds()))
-	if budgetFull {
-		for _, f := range sources {
-			args = append(args, f.ID, f.Protocol, core.ProtocolHTTP, core.ProtocolTorrent)
-		}
-	}
 	if gateExclude != "" {
 		args = append(args, gp)
+	}
+	// All copies of a hidden film are judged together first, and TMDB is asked if
+	// nothing speaks for them. Until then the film takes no place here.
+	reviewed := ""
+	if s.filmsInReview && s.hasGateTable && gp != "" {
+		keys := make([]core.RatingKey, 0, len(s.filmsReviewed))
+		for key := range s.filmsReviewed {
+			keys = append(keys, key)
+		}
+		source, encoded := s.discoveryKeys(keys)
+		reviewed = " AND (NOT " + filmKeysSQL + " OR " + store.AvailabilityGateVisibleSQL("release.rating_key") + " OR release.rating_key IN (" + source + "))"
+		args = append(args, gp, encoded)
 	}
 	queuePriority := "priority"
 	if s.hasCatalogTitles {
@@ -801,6 +1031,13 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
  WHERE episode.key=candidate.rating_key AND episode.type='episode'
  ),priority)`
 		args = append(args, input.episodeGateCutoff.Unix(), now)
+	}
+	// What nobody sees yet goes before the later checks of what is shown, and before
+	// another look for a missing copy.
+	shown := "0"
+	if s.hasGateTable && gp != "" {
+		shown = "CASE WHEN candidate.check_result='unavailable' OR " + store.AvailabilityGateVisibleSQL("candidate.rating_key") + " THEN 1 ELSE 0 END"
+		args = append(args, gp)
 	}
 	args = append(args, verifyScanLimit, verifyScanLimit)
 	// Rank and cap recovery separately so retired or outdated rows cannot
@@ -815,25 +1052,25 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
  ), candidates AS (
  SELECT id,rating_key,source_id,generation,policy,attempts,revision,check_at,check_result,check_scope,invalidated,recovery,priority,first_seen,
  ROW_NUMBER() OVER (PARTITION BY recovery,rating_key ORDER BY
- CASE WHEN recovery THEN 0 WHEN check_result='verified' AND check_at>? THEN 1 WHEN verified_at=0 THEN 2 ELSE 3 END,last_seen DESC,id) AS position
- FROM classified AS release WHERE recovery OR (`+normal+gateExclude+`)
+ CASE WHEN recovery THEN 0 WHEN check_result='verified' AND check_at>? THEN 1 WHEN verified_at=0 THEN 2 ELSE 3 END,attempts,last_seen DESC,id) AS position
+ FROM classified AS release WHERE (recovery OR (current_generation`+gateExclude+`))`+reviewed+`
  ), ranked AS (
- SELECT candidate.*, `+queuePriority+` AS queue_priority,
+ SELECT candidate.*, `+queuePriority+` AS queue_priority, `+shown+` AS shown,
  COALESCE((SELECT MAX(CASE WHEN last_attempt_at>0 THEN last_attempt_at
                            WHEN check_at>0 THEN check_at ELSE first_seen END)
  FROM availability_releases AS tried WHERE tried.rating_key=candidate.rating_key
  AND (last_attempt_at>0 OR attempts>0 OR check_at>0)),0) AS last_title_attempt
  FROM candidates AS candidate WHERE position=1
  ), current_batch AS (
- SELECT * FROM ranked WHERE NOT recovery ORDER BY queue_priority DESC,last_title_attempt,first_seen DESC,rating_key LIMIT ?
+ SELECT * FROM ranked WHERE NOT recovery ORDER BY shown,queue_priority DESC,last_title_attempt,first_seen DESC,rating_key LIMIT ?
  ), recovery_batch AS (
  SELECT * FROM ranked WHERE recovery ORDER BY queue_priority DESC,last_title_attempt,first_seen DESC,rating_key LIMIT ?
  )
  SELECT work.id,work.rating_key,work.source_id,work.generation,release.payload,work.policy,work.attempts,
-        work.revision,work.check_at,work.check_result,work.check_scope,work.invalidated,work.recovery
+        work.revision,work.check_at,work.check_result,work.check_scope,work.invalidated,work.recovery,work.first_seen
  FROM (SELECT * FROM current_batch UNION ALL SELECT * FROM recovery_batch) AS work
  JOIN availability_releases AS release ON release.id=work.id AND release.rating_key=work.rating_key AND release.source_id=work.source_id
- ORDER BY work.recovery,work.queue_priority DESC,work.last_title_attempt,work.first_seen DESC,work.rating_key`, args...)
+ ORDER BY work.recovery,work.shown,work.queue_priority DESC,work.last_title_attempt,work.first_seen DESC,work.rating_key`, args...)
 	if err != nil {
 		return false, err
 	}
@@ -841,7 +1078,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 	var currentScanned, recoveryScanned int
 	for rows.Next() {
 		var q queued
-		if err = rows.Scan(&q.id, &q.key, &q.source, &q.generation, &q.raw, &q.policy, &q.attempts, &q.revision, &q.checkAt, &q.checkResult, &q.checkScope, &q.invalidated, &q.recovery); err != nil {
+		if err = rows.Scan(&q.id, &q.key, &q.source, &q.generation, &q.raw, &q.policy, &q.attempts, &q.revision, &q.checkAt, &q.checkResult, &q.checkScope, &q.invalidated, &q.recovery, &q.firstSeen); err != nil {
 			rows.Close()
 			return false, err
 		}
@@ -892,15 +1129,6 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 			retryWithoutGate = true
 			continue
 		}
-		gateOpen := s.isGateOpenFor(parent, gp, q.key, cfg.Verify)
-		titleChecked := gateOpen || (fresh[q.key] && !s.hasGateTable)
-		olderGeneration := f.Generation != q.generation
-		if titleChecked && !olderGeneration && !q.invalidated {
-			if err := s.deferObservation(parent, q, policy, now+int64(positiveCheckAge.Seconds())); err != nil {
-				return false, err
-			}
-			continue
-		}
 		r, e := s.decode(q.raw)
 		if e != nil {
 			if err := s.deferObservation(parent, q, policy, now+3600); err != nil {
@@ -919,26 +1147,46 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 			}
 			continue
 		}
+		gateOpen := s.isGateOpenFor(parent, gp, q.key, cfg.Verify || copiesDecide(t, nowTime))
+		titleChecked := gateOpen || (fresh[q.key] && !s.hasGateTable)
+		olderGeneration := f.Generation != q.generation
+		if titleChecked && !olderGeneration && !q.invalidated {
+			if err := s.deferObservation(parent, q, policy, now+int64(positiveCheckAge.Seconds())); err != nil {
+				return false, err
+			}
+			continue
+		}
 		t = s.withReleaseDates(parent, t, nowTime)
 		// Only content-addressed torrents can be checked across generations.
 		// An old grab or stream link still needs a current descriptor.
 		canCheck := !titleChecked && (cfg.Verify || s.needsPlayableGate(*t, nowTime, cfg)) &&
-			(t.IsReleased(nowTime) || t.Type == core.TypeEpisode && (!r.Info.FullSeason || protocol != core.ProtocolTorrent)) &&
+			(t.IsReleased(nowTime) || t.Type == core.TypeEpisode) &&
 			s.usable(protocol) && !unverifiableHTTPStream(r, protocol) &&
 			(protocol != core.ProtocolTorrent || r.InfoHash != "" && s.hasTorrentCacheCheck()) &&
 			(!olderGeneration || protocol == core.ProtocolTorrent)
 		metered := protocol != core.ProtocolHTTP && protocol != core.ProtocolTorrent
+		// A film or an episode with a real copy that isn't shown yet is checked at
+		// once, outside the daily allowance.
+		waiting := s.hasGateTable && !titleChecked && !olderGeneration && (t.IsReleased(nowTime) || t.Type == core.TypeEpisode) && s.usable(protocol) &&
+			(q.checkResult != "unavailable" || freshCopy(q, r, nowTime)) && s.needsPlayableGate(*t, nowTime, cfg) && !s.isGateOpen(parent, gp, q.key)
 		judgeCtx := parent
-		if olderGeneration || !canCheck || !checkSlot || budgetFull && metered {
+		if olderGeneration || !canCheck || !checkSlot || budgetFull && metered && !waiting {
 			// Recovery has no allowance for new title metadata lookups.
 			judgeCtx = core.WithLocalResponse(parent)
 		}
-		accepted, reason, e := s.d.Validator.FeedCandidate(judgeCtx, t, r)
+		accepted, reason, e := s.d.Validator.FeedCandidate(judgeCtx, t, seenCopy(t, r, q))
+		if e != nil && parent.Err() == nil {
+			// One title that can't be judged now doesn't hold up the others.
+			if err := s.deferObservation(parent, q, policy, now+600); err != nil {
+				return false, err
+			}
+			continue
+		}
 		if e != nil {
 			return false, e
 		}
 		if reason != "" {
-			_, e = s.completeObservation(parent, q, "policy", reason, "", policy, 0, now+86400, 0)
+			_, e = s.completeObservation(parent, q, "policy", reason, "", policy, 0, s.askAgainAt(parent, t, seenCopy(t, r, q), reason, nowTime).Unix(), 0)
 			if e != nil {
 				return false, e
 			}
@@ -963,7 +1211,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 				continue
 			}
 		}
-		if budgetFull && metered {
+		if budgetFull && metered && !waiting {
 			if err := s.deferObservation(parent, q, policy, now+3600); err != nil {
 				return false, err
 			}
@@ -971,6 +1219,23 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 		}
 		if !checkSlot {
 			continue
+		}
+		if waiting && metered && cfg.Checks <= 0 {
+			// The owner wants no checks: the real copy is enough.
+			if err := s.openUnchecked(parent, gp, t, nowTime); err != nil {
+				return false, err
+			}
+			if err := s.deferObservation(parent, q, policy, now+3600); err != nil {
+				return false, err
+			}
+			continue
+		}
+		if waiting && metered {
+			if s.titleChecks[q.key] >= realCopyChecks {
+				continue // the next cycle goes on
+			}
+			s.titleChecks[q.key]++
+			q.waiting = true
 		}
 		eligible = append(eligible, q)
 		checkingTitle[q.key] = true
@@ -1039,7 +1304,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 			result := results[q]
 			var cacheRejection string
 			if result.cached {
-				cacheRejection = cachedTorrentRejection(cacheTargets[q].title, fileTargets[q], result.files, nowTime)
+				cacheRejection = cachedTorrentRejection(cacheTargets[q].title, r, fileTargets[q], result.files, nowTime)
 			}
 			switch {
 			case result.cached && cacheRejection == "":
@@ -1061,6 +1326,10 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 					return false, e
 				}
 				if applied {
+					title := cacheTargets[q].title
+					if err := s.hideUnavailable(parent, gp, &title); err != nil && !benign(err) {
+						s.log.Warn("title without a copy not hidden", "error", err)
+					}
 					r.ID = q.id
 					s.publishConsoleEvidence(parent, q.key, r, q.source, policy, 0)
 				}
@@ -1111,7 +1380,9 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 		if protocol == core.ProtocolHTTP {
 			r.Protocol = protocol
 		}
-		r, reason, e := s.d.Validator.FeedCandidate(parent, t, r)
+		posted := r.PubDate
+		r, reason, e := s.d.Validator.FeedCandidate(parent, t, seenCopy(t, r, q))
+		r.PubDate = posted
 		var state string
 		attempts := 1
 		verified := int64(0)
@@ -1122,12 +1393,12 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 		}
 		if reason != "" {
 			state = "policy"
-			retry = s.now().Add(24 * time.Hour).Unix()
+			retry = s.askAgainAt(parent, t, seenCopy(t, r, q), reason, s.now()).Unix()
 			retryWithoutGate = true
 		} else {
 			metered := protocol != core.ProtocolHTTP
 			var checkDay string
-			if metered {
+			if metered && !q.waiting {
 				if budgetFull {
 					budgetBlocked = true
 					continue
@@ -1141,6 +1412,9 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 				}
 			}
 			opCtx, op := s.startSpending(parent, "check", f.Name)
+			if q.waiting {
+				opCtx = context.WithValue(opCtx, waitingTitleKey{}, true)
+			}
 			ctx, stop := context.WithTimeout(s.budgetContext(opCtx, verifyCheck), 20*time.Second)
 			e = func() error {
 				defer stop()
@@ -1149,7 +1423,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 					if metered {
 						if keepCheck {
 							op.add("check", "", 1)
-						} else {
+						} else if !q.waiting {
 							s.refundDay(parent, checkDay, "checks", 1)
 						}
 					}
@@ -1179,15 +1453,20 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 			default:
 				state = "unknown"
 				reason = safeReason(e)
-				if errors.Is(e, core.ErrArticleMissing) || errors.Is(e, core.ErrReleaseRejected) || errors.Is(e, core.ErrNotCached) {
+				gone := errors.Is(e, core.ErrCopyGone)
+				if gone || errors.Is(e, core.ErrArticleMissing) || errors.Is(e, core.ErrReleaseRejected) || errors.Is(e, core.ErrNotCached) {
 					state = "unavailable"
 					// A target/policy rejection is not physical evidence about a source.
-					if errors.Is(e, core.ErrArticleMissing) || errors.Is(e, core.ErrNotCached) {
+					if gone || errors.Is(e, core.ErrArticleMissing) || errors.Is(e, core.ErrNotCached) {
 						checkAt, checkResult, checkScope = s.now().Unix(), state, input.checkScopes.forProtocol(protocol)
 					}
 				}
 				// Recheck only discovered candidates, backing off repeated outcomes.
-				retry = s.now().Add(time.Duration(min(360, 5*(1<<min(q.attempts, 6)))) * time.Minute).Unix()
+				wait := time.Duration(min(360, 5*(1<<min(q.attempts, 6)))) * time.Minute
+				if gone || errors.Is(e, core.ErrArticleMissing) || q.checkResult == "unavailable" {
+					wait = missingCopyRest(q, r, s.now())
+				}
+				retry = s.now().Add(wait).Unix()
 				retryWithoutGate = true
 			}
 		}
@@ -1198,8 +1477,17 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 		if !applied {
 			continue
 		}
-		if state == "verified" {
+		switch {
+		case state == "verified":
 			_ = s.openGate(parent, gp, q.key, q.source, verified)
+		case state == "unknown" && q.waiting && q.checkResult != "unavailable":
+			// No answer is not "missing": a real copy shows the title, and the
+			// check comes later.
+			_ = s.openUnchecked(parent, gp, t, s.now())
+		case state == "unavailable":
+			if err := s.hideUnavailable(parent, gp, t); err != nil && !benign(err) {
+				s.log.Warn("title without a copy not hidden", "error", err)
+			}
 		}
 		r.ID = q.id
 		s.publishConsoleEvidence(parent, q.key, r, q.source, policy, -1)

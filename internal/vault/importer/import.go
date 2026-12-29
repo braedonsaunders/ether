@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/vault"
 	_ "modernc.org/sqlite"
 )
@@ -136,7 +137,7 @@ func put(ctx context.Context, s vault.Store, kind, name string, h historyRow, r 
 	if err := guard(); err != nil {
 		return err
 	}
-	_, err = s.Put(ctx, vault.PutRequest{Release: core.Release{Name: title}, NZB: data, Source: "import:" + kind, Private: true})
+	_, err = s.Put(ctx, vault.PutRequest{Release: core.Release{Name: title}, NZB: nzb.WithoutHints(data), Source: "import:" + kind, Private: true})
 	return err
 }
 func directory(path string) bool { i, e := os.Stat(path); return e == nil && i.IsDir() }

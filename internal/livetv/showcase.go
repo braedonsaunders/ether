@@ -648,11 +648,11 @@ func (s *Service) refreshShowcaseChannel(ctx context.Context, row showcaseRow, r
 		// Never move a programme under a viewer; the next pass retries.
 		return core.ErrNotAvailable
 	}
-	release, err := s.acquireRefresh(ctx, "showcase:"+row.id)
+	lease, err := s.acquireRefresh(ctx, "showcase:"+row.id)
 	if err != nil {
 		return err
 	}
-	defer release()
+	defer lease.release()
 	if _, err = s.o.DB.ExecContext(ctx, `UPDATE livetv_showcase SET attempted_ms=? WHERE id=?`, s.o.Now().UnixMilli(), row.id); err != nil {
 		return err
 	}

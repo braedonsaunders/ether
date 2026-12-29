@@ -92,12 +92,6 @@ export type Hardware = {
     testing: boolean;
     reason?: string;
   }[];
-  toneMapDecision?: {
-    route: "cpu" | "gpu" | "unavailable";
-    output: number;
-    cpu?: number;
-    gpu?: number;
-  };
   toneMap?: string[];
   colour?: string[];
   enhancement?: {
@@ -113,6 +107,7 @@ export type Hardware = {
 
 export function automaticEncoderLimitText(data: Hardware | null): string | undefined {
   if (!data?.videoEncoderLimitAutomatic || typeof data.videoEncoderLimit !== "number") return;
+  if (!data.videoEncoderLimit) return `${t("Automatic")} (${t("No limit")})`;
   return t("Automatic ({count})", { count: data.videoEncoderLimit });
 }
 
@@ -291,46 +286,10 @@ function HardwareRow({ label, children }: { label: string; children: ReactNode }
 
 function ToneMapping({ data }: { data: Hardware }) {
   const paths = [...new Set((data.toneMap ?? []).map(toneMapName))];
-  const decision = data.toneMapDecision;
-  const speedFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
-  const methods = [
-    { route: "cpu", label: t("Software"), speed: decision?.cpu, otherSpeed: decision?.gpu },
-    {
-      route: "gpu",
-      label: t("Hardware tone mapping"),
-      speed: decision?.gpu,
-      otherSpeed: decision?.cpu,
-    },
-  ];
 
   return (
     <HardwareRow label={t("HDR → SDR")}>
-      {decision ? (
-        <>
-          {decision.cpu || decision.gpu ? (
-            <span className="tabular-nums">{t("{height}p", { height: decision.output })}</span>
-          ) : null}
-          {methods.map(({ route, label, speed, otherSpeed }) => {
-            const selected = decision.route === route;
-            if (!speed && !selected && !(route === "gpu" && data.hardwareToneMap)) return null;
-            const faster =
-              speed && otherSpeed && Math.round(speed * 100) > Math.round(otherSpeed * 100);
-            return (
-              <Badge
-                key={route}
-                variant={selected ? "success" : "secondary"}
-                className="whitespace-normal"
-              >
-                {label}
-                {speed ? <span className="tabular-nums">{speedFormat.format(speed)}×</span> : null}
-                {selected ? <span>· {t("In use")}</span> : null}
-                {faster ? <span>· {t("Measured faster")}</span> : null}
-              </Badge>
-            );
-          })}
-          {decision.route === "unavailable" ? <span>{t("Unavailable")}</span> : null}
-        </>
-      ) : paths.length ? (
+      {paths.length ? (
         <>
           <span>{paths.join(" · ")}</span>
           {data.hardwareToneMap ? (

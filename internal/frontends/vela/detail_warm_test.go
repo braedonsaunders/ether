@@ -8,8 +8,10 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type embeddedWarmSessions = frontendtest.Sessions
@@ -75,5 +77,51 @@ func TestVelaDetailWarmContract(t *testing.T) {
 	defer i.warmMu.Unlock()
 	if len(i.warmPending) != 1 {
 		t.Fatalf("pending admission = %d", len(i.warmPending))
+	}
+}
+
+type answeringWarmSessions struct {
+	embeddedWarmSessions
+	starts bool
+	asked  chan struct{}
+}
+
+func (s answeringWarmSessions) WarmDetail(context.Context, frontend.PlanRequest) bool {
+	defer func() { s.asked <- struct{}{} }()
+	return s.starts
+}
+
+// A page whose file is being measured is worth reading again; one whose
+// preparation was refused is not.
+func TestVelaPageIsReadAgainWhileItsFileIsMeasured(t *testing.T) {
+	title := core.Title{Key: core.MovieKey(42), Type: core.TypeMovie, Title: "Movie", IDs: core.IDs{TMDB: 42}}
+	for _, starts := range []bool{true, false} {
+		broker := answeringWarmSessions{starts: starts, asked: make(chan struct{}, 4)}
+		s := detailColdService(t, store.OpenTest(t), experience.ServiceDeps{
+			Get:      func(context.Context, *core.User, core.RatingKey) (*core.Title, error) { return &title, nil },
+			Children: func(context.Context, *core.User, core.RatingKey) ([]core.Title, error) { return nil, nil },
+			Enrich: func(context.Context, *core.User, frontend.ItemRequest, *core.Title) (frontend.ItemDetail, error) {
+				return frontend.ItemDetail{Title: title}, nil
+			},
+		})
+		i := &instance{ctx: t.Context(), host: frontend.Host{Identity: identityFake{}, Experience: s, Sessions: broker, Capabilities: frontendtest.Capabilities{BuildFunc: func(_ context.Context, req frontend.CapabilityRequest) (frontend.CapabilityResult, error) {
+			return frontend.CapabilityResult{Client: core.ClientCaps{ClientID: req.Device.ClientID}}, nil
+		}}}}
+		read := func() bool {
+			_, out := detailColdRead(t, i, title.Key, "", "")
+			<-broker.asked
+			for settled := false; !settled; {
+				i.warmMu.Lock()
+				settled = len(i.warmPending) == 0
+				i.warmMu.Unlock()
+			}
+			return string(out["pending"]) == `["media"]`
+		}
+		if !read() {
+			t.Fatal("the first read of a page did not expect its file's facts")
+		}
+		if again := read(); again != starts {
+			t.Fatalf("preparation started=%v: read again=%v", starts, again)
+		}
 	}
 }

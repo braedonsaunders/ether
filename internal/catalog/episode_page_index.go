@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -44,7 +45,47 @@ func (c *Catalog) indexedEpisodeReleaseWindow(ctx context.Context, q core.Browse
 	if q.Desc {
 		index, order = "catalog_episode_release_desc", "(e.released_ts=0), e.released_ts DESC, e.key ASC"
 	}
+	if store.DialectOf(c.db) == store.Postgres && q.Filter.EpisodeShowKey == 0 {
+		// No index of a whole library has the undated last and the others newest
+		// first. Each of the two parts by itself is a walk of catalog_titles_released.
+		dated, undated := consoleSeekRange{predicate: " AND e.released_ts<>0"}, consoleSeekRange{predicate: " AND e.released_ts=0"}
+		return c.readEpisodeRanges(ctx, "catalog_titles e", where, args, episodeDateOrder(q.Desc), []consoleSeekRange{dated, undated}, offset, limit, false)
+	}
+	if q.Desc && q.Filter.EpisodeShowKey == 0 && q.Filter.EpisodeSeasonKey == 0 {
+		if byDate := "catalog_titles_episode_date_desc"; c.readsInOrder(byDate) {
+			// The index of the date alone has the episodes without one between the others.
+			_, dates, _ := strings.Cut(order, ", ")
+			return c.pageOfGroups(ctx, "catalog_titles e"+c.indexedBy(byDate), "e.key", where, args, []pageGroup{
+				{"e.released_ts>0", dates}, {"e.released_ts<0", dates}, {"e.released_ts=0", "e.key ASC"},
+			}, offset, limit)
+		}
+	}
 	return c.indexedEpisodeWindow(ctx, episodeParentOrderIndex(q.Filter, index), where, args, order, offset, limit)
+}
+
+func episodeDateOrder(desc bool) string {
+	if desc {
+		return "e.released_ts DESC, e.key ASC"
+	}
+	return "e.released_ts ASC, e.key DESC"
+}
+
+// episodeDateWalk is how many episodes a walk by date looks at before it leaves the page
+// to the series. A viewer can be shown only old series, and all newer ones come first.
+const episodeDateWalk = 5000
+
+// firstEpisodesByDate reads a page near the start of a library's episodes by date on
+// PostgreSQL, looking at most episodes. ok is false if they don't fill the page.
+func (c *Catalog) firstEpisodesByDate(ctx context.Context, q core.BrowseQuery, offset, limit, most int) (items []core.Title, ok bool, err error) {
+	where, args, err := c.storedEpisodesProbeWhere(ctx, q.Filter)
+	if err != nil {
+		return nil, false, err
+	}
+	order := episodeDateOrder(q.Desc)
+	from := "(SELECT e.* FROM catalog_titles e WHERE e.type='episode' AND e.adult=0 AND e.released_ts<>0 ORDER BY " + order +
+		" LIMIT " + strconv.Itoa(max(most, 2*(offset+limit))) + ") e"
+	items, err = c.readEpisodeRanges(ctx, from, where, args, order, []consoleSeekRange{{}}, offset, limit, false)
+	return items, len(items) == limit, err
 }
 
 var episodeScopedOrders = []struct{ index, columns string }{

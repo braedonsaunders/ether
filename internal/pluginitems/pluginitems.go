@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/itemtotal"
 	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -629,6 +630,7 @@ type Service struct {
 
 	countCacheMu      sync.RWMutex
 	countCache        map[string]cachedBrowseCount
+	itemTotals        itemtotal.Kept
 	visibleChecks     map[string]struct{}
 	releaseBoundaries map[core.LibraryID]pluginReleaseBoundary
 

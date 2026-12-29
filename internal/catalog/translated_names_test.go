@@ -267,3 +267,31 @@ func TestEnglishTitleForNonEnglishCatalog(t *testing.T) {
 		t.Fatalf("English catalogue set EnglishTitle = %q, want empty", enTitle.EnglishTitle)
 	}
 }
+
+func TestRegionalTranslationAsReleaseAlias(t *testing.T) {
+	de := tmdb.Translation{Language: "de", Country: "DE"}
+	de.Data.Title, de.Data.Name = "Die Verurteilten", "Haus des Geldes"
+	fr := tmdb.Translation{Language: "fr", Country: "FR"}
+	fr.Data.Title, fr.Data.Name = "Les Évadés", "La Casa de Papel"
+	tr := &tmdb.Translations{Translations: []tmdb.Translation{fr, de, de}}
+	for _, tc := range []struct {
+		title core.Title
+		want  string
+	}{
+		{core.Title{Type: core.TypeMovie, Title: "The Shawshank Redemption"}, de.Data.Title},
+		{core.Title{Type: core.TypeShow, Title: "Money Heist"}, de.Data.Name},
+	} {
+		for _, region := range []string{"DE", "US", ""} {
+			c := &Catalog{cfg: config.Catalog{Language: "en-US", Region: region}}
+			got := tc.title
+			c.applyTranslatedNames(&got, tr, nil)
+			var want []string
+			if region == "DE" {
+				want = []string{tc.want}
+			}
+			if got.Title != tc.title.Title || !slices.Equal(got.AlternativeTitles, want) {
+				t.Errorf("region %q: title %q, aliases %v, want %q and %v", region, got.Title, got.AlternativeTitles, tc.title.Title, want)
+			}
+		}
+	}
+}

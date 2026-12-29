@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/atomicfile"
@@ -132,6 +133,7 @@ type Manager struct {
 	cancel      context.CancelFunc
 	wake        chan struct{}
 	intentsWake chan struct{}
+	heldBack    atomic.Bool // the last pass waits until nobody is watching
 	// settings is the preload configuration of the last pass: a change
 	// gives failed titles another try at once.
 	settings       string
@@ -376,6 +378,26 @@ func (m *Manager) WakeIntents() {
 	case m.intentsWake <- struct{}{}:
 	default:
 	}
+}
+
+// PlaybackEnded takes up the titles kept warm when a play ends: the next episode
+// of a kept series, and what waited until nobody was watching.
+func (m *Manager) PlaybackEnded(key core.RatingKey) {
+	if m == nil {
+		return
+	}
+	cfg := m.deps.Config()
+	if len(cfg.KeepWarmTitles) == 0 {
+		return
+	}
+	if !m.heldBack.Load() && !keptWarm(cfg, key) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if show := m.episodePosition(ctx, key).show; show == 0 || !keptWarm(cfg, show) {
+			return
+		}
+	}
+	m.WakeIntents()
 }
 
 func (m *Manager) Pause(v bool) error {
@@ -786,10 +808,23 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 		m.state("disabled", "Enable a preload allocation to build a local shelf")
 		return nil
 	}
-	if scheduled && len(intents) == 0 {
+	// Timers, feed wakes and the end of a play service only what somebody asked
+	// for: the titles kept warm and persisted title requests. The rest of the
+	// shelf waits for an owner or application wake.
+	var plan selectionPlan
+	m.heldBack.Store(false)
+	if scheduled && len(cfg.KeepWarmTitles) > 0 {
+		kept, err := m.planTitles(ctx, cfg, 0, true)
+		if err != nil {
+			return err
+		}
+		plan = kept
+	}
+	if scheduled && len(intents) == 0 && !m.hasWork(plan) {
 		return nil
 	}
 	if err := m.allowed(); err != nil {
+		m.heldBack.Store(errors.Is(err, errPlaybackActive))
 		return err
 	}
 	owner, err := m.deps.Owner(ctx)
@@ -805,10 +840,10 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 	// Defer the entire page so receipts with failing acknowledgments cannot
 	// keep later requests out of the next pass.
 	intents = slices.DeleteFunc(slices.Clone(intents), m.hasReceipt)
-	var plan selectionPlan
 	if scheduled {
-		// Timers and feed wakes service only persisted title requests.
-		plan.Candidates, plan.CompletionError, err = m.watchlistCandidates(ctx, cfg, intents)
+		var requested []candidate
+		requested, plan.CompletionError, err = m.watchlistCandidates(ctx, cfg, intents)
+		plan.Candidates = append(plan.Candidates, requested...)
 		sortCandidates(plan.Candidates)
 	} else {
 		pageLimit := 0
@@ -844,7 +879,7 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 		if plan.UnavailableShows[show] {
 			continue
 		}
-		if scheduled || catalogue && it.Complete && it.CatalogueMode == cfg.PreloadSource && !plan.Shows[show] {
+		if scheduled && !plan.Shows[show] || catalogue && it.Complete && it.CatalogueMode == cfg.PreloadSource && !plan.Shows[show] {
 			rankCandidates = append(rankCandidates, candidate{Selection: Selection{Key: it.Key, Score: it.Score}})
 		} else {
 			if err := m.forget(it.Key); err != nil {
@@ -880,10 +915,7 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 		if candidate.priority == priorityCatalogue && warmedByWatchlist[title.Key] {
 			continue
 		}
-		m.mu.Lock()
-		existing, ok := m.items[title.Key]
-		m.mu.Unlock()
-		if ok && existing.covers(prefix) && m.retained(existing, nil) {
+		if m.holds(candidate) {
 			if candidate.intent == nil {
 				m.recordSelection(cfg, candidate)
 			}
@@ -893,13 +925,13 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 			}
 			continue
 		}
-		m.mu.Lock()
-		failures := m.failuresFor(prefix)
-		f, waiting := failures[title.Key]
-		m.mu.Unlock()
-		if waiting && m.deps.Now().Before(f.at.Add(f.retryAfter())) {
+		if m.failedLately(candidate) {
 			continue
 		}
+		m.mu.Lock()
+		failures := m.failuresFor(prefix)
+		f := failures[title.Key]
+		m.mu.Unlock()
 		// Resolving searches indexers and may grab an NZB. Skip a title that
 		// cannot be admitted even after evicting every lower-ranked entry:
 		// no source fits in its bare overhead, nor in less than the
@@ -980,6 +1012,38 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 	}
 	return nil
 }
+
+// holds reports that the shelf already has all that the candidate asks for.
+func (m *Manager) holds(c candidate) bool {
+	m.mu.Lock()
+	existing, ok := m.items[c.Title.Key]
+	m.mu.Unlock()
+	return ok && existing.covers(wantsPrefix(c.ReasonCodes)) && m.retained(existing, nil)
+}
+
+func (m *Manager) failedLately(c candidate) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.failuresFor(wantsPrefix(c.ReasonCodes))[c.Title.Key]
+	return ok && m.deps.Now().Before(f.at.Add(f.retryAfter()))
+}
+
+// hasWork reports whether a plan of the titles kept warm would change the shelf:
+// a title is missing, or a series has moved past an episode that is still held.
+func (m *Manager) hasWork(plan selectionPlan) bool {
+	wanted := map[core.RatingKey]bool{}
+	for _, c := range plan.Candidates {
+		if !m.holds(c) && !m.failedLately(c) {
+			return true
+		}
+		wanted[c.Title.Key] = true
+	}
+	_, items := m.localSnapshot()
+	return slices.ContainsFunc(items, func(it Item) bool {
+		return !wanted[it.Key] && plan.Shows[cmp.Or(it.ShowKey, rootKey(it.Key))]
+	})
+}
+
 func (m *Manager) recordSelection(cfg config.Cache, c candidate) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1110,7 +1174,7 @@ func (m *Manager) fill(ctx context.Context, owner *core.User, title *core.Title,
 		m.mu.Lock()
 		m.status.Fetched = off
 		m.mu.Unlock()
-		if m.deps.Cache.ReleaseBytes(res.Release.ID) > overheadLimit {
+		if m.deps.Cache.ReleaseBytes(res.Release.ID) > overheadLimit && m.filledBytes(res.Release.ID, slots) > overheadLimit {
 			return sourceFailure{"space", errors.New("source overhead exceeded its reservation")}
 		}
 		if rate := m.deps.Config().PreloadRateMiB; rate > 0 {

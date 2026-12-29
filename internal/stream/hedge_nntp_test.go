@@ -41,7 +41,7 @@ func TestLiveReadStalledHeadIsHedged(t *testing.T) {
 	t.Cleanup(func() { _ = fetcher.Close() })
 	e := newTestEngine(t, fetcher, nil, Options{ReadAheadMin: 1, ReadAheadMax: 1})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	start := time.Now()
 	media, err := e.Open(ctx, "hedge", post.NZB)

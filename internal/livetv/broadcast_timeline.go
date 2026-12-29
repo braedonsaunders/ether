@@ -53,7 +53,7 @@ type deliverySegment struct {
 	span *deliverySpan
 }
 
-// deliverySpanLimit bounds the encoder runs one viewer can keep readable. A
+// deliverySpanLimit bounds the outputs one viewer can keep readable. A
 // rewind window reaches further back than any other; nobody needs more.
 const deliverySpanLimit = 12
 
@@ -72,10 +72,22 @@ func (t *broadcastTimeline) openLocked(index transcode.SegmentIndex, first trans
 	}
 	t.opened++
 	t.spans = append(t.spans, &deliverySpan{index: index, generation: first.Generation, number: t.opened, shift: next - first.Seq, first: first.Seq, last: first.Seq, clock: clock, start: first.Start.Add(clock), end: first.Start.Add(first.Duration + clock), release: release})
-	for len(t.spans) > deliverySpanLimit {
+	for t.outputsLocked() > deliverySpanLimit {
 		t.dropLocked()
 	}
 	return true
+}
+
+// outputsLocked is how many outputs the spans come from. Breaks within one output cost
+// nothing to keep: its own window ends them.
+func (t *broadcastTimeline) outputsLocked() int {
+	n := 0
+	for i, span := range t.spans {
+		if i == 0 || span.index != t.spans[i-1].index {
+			n++
+		}
+	}
+	return n
 }
 
 func (t *broadcastTimeline) dropLocked() {

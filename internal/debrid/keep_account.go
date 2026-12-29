@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"strings"
@@ -18,4 +19,16 @@ func (a Account) KeepFingerprint(cfg config.DebridProvider, lookupErr error) str
 	identity := "user\x00" + user
 	sum := sha256.Sum256([]byte(cfg.Kind + "\x00" + identity))
 	return hex.EncodeToString(sum[:])
+}
+
+// keepAccountNow asks the provider whose account e is, by a whole answer
+// only. The caller holds the account's slot. "" is an account that cannot be
+// identified.
+func keepAccountNow(ctx context.Context, e *entry) (string, error) {
+	ctx, whole := withKeepWhole(ctx)
+	account, err := readProviderAccount(ctx, e.p, e.config().APIKey)
+	if err == nil && !whole.complete() {
+		err = ErrListIncomplete
+	}
+	return account.KeepFingerprint(e.config(), err), err
 }
