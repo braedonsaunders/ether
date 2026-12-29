@@ -112,6 +112,7 @@ type EngineOptions struct {
 	Now                func() time.Time
 	HedgeDelay         time.Duration // 0 = 400ms; negative disables hedging
 	BlockSize          int64         // tests; 0 = 512 KiB
+	dialMedia          dialFunc      // tests with the engine's transports on an in-memory network
 }
 
 // Engine implements core.Engine and core.HealthChecker: debrid payloads
@@ -152,9 +153,9 @@ type Engine struct {
 	// token, as Go's Referer) never hops to an unvetted host.
 	hcReplay, hedgeReplay *http.Client
 
-	previewClient *http.Client                       // see preview_fill.go
-	previewStop   atomic.Pointer[context.CancelFunc] // ends the preview's request in work
-	previewWait   time.Duration                      // previewStoreWait; tests shorten it
+	previewClient *http.Client // see preview_fill.go
+	previewPace   previewPace
+	previewWait   time.Duration // previewStoreWait; tests shorten it
 
 	// recent records edges that served completed media blocks, per provider
 	// account, so a file whose provider-pinned edge died can replay its
@@ -282,14 +283,21 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 	// CDN counts every open connection from this server.
 	e.providerMedia = newProviderMediaBudget()
 	e.torBoxMedia.log = e.log
+	e.torBoxMedia.previews = &e.previewPace
 	e.backgroundRange = make(chan struct{}, 1)
 	limit := newConnCap(defaultHostConnections)
 	limit.dialGap = 250 * time.Millisecond
+	dial := func(next dialFunc) dialFunc {
+		if opts.dialMedia != nil {
+			return opts.dialMedia
+		}
+		return next
+	}
 	var owned []*http.Client
 	client := func(pool *connCap, wrap func(dialFunc) dialFunc) *http.Client {
 		base := newDebridClient(0)
 		t := base.Transport.(*http.Transport)
-		configureStreamingTransport(t, pool, wrap)
+		configureStreamingTransport(t, pool, dial, wrap)
 		if pool == nil {
 			t.DisableKeepAlives, t.ForceAttemptHTTP2 = true, false // one request, one connection
 			// The guard also uses this template for its own TLS handshake.

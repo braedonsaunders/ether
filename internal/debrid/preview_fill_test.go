@@ -283,7 +283,7 @@ type stateDump struct {
 
 func (d stateDump) write(name string, v reflect.Value) {
 	switch v.Type() {
-	case reflect.TypeFor[Service](), reflect.TypeFor[http.Client](), reflect.TypeFor[slog.Logger](), reflect.TypeFor[sync.WaitGroup](), reflect.TypeFor[diskroom.Room](),
+	case reflect.TypeFor[previewPace](), reflect.TypeFor[Service](), reflect.TypeFor[http.Client](), reflect.TypeFor[slog.Logger](), reflect.TypeFor[sync.WaitGroup](), reflect.TypeFor[diskroom.Room](),
 		reflect.TypeFor[previewShare](), reflect.TypeFor[fakeProvider](), reflect.TypeFor[fakeInner](),
 		reflect.TypeFor[sync.Mutex](), reflect.TypeFor[sync.RWMutex](), reflect.TypeFor[sync.Once]():
 		return
@@ -497,7 +497,8 @@ func TestPreviewFillChangesNothingForThePlay(t *testing.T) {
 					t.Errorf("%d bytes counted for the account, want %d", n, want.Received)
 				}
 				sent := len(r.requests())
-				if _, err := r.fill(50, 51); c.refused && !errors.Is(err, core.ErrNotAvailable) || len(r.requests()) == sent != (c.refused || c.host != "") {
+				paused := c.tooMany || strings.HasPrefix(c.name, "unavailable")
+				if _, err := r.fill(50, 51); (c.refused || paused) && !errors.Is(err, core.ErrNotAvailable) || len(r.requests()) == sent != (c.refused || paused || c.host != "") {
 					t.Errorf("%s: %v; the next preview: %v, %d requests before and %d now", bad, c.refused, err, sent, len(r.requests()))
 				}
 				r.watch(t, 30)

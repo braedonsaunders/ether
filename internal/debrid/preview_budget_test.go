@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
@@ -14,12 +15,18 @@ import (
 )
 
 type previewTestCache struct {
+	busy atomic.Bool
 	*memCache
 	core.HeldSegments
 	core.SegmentPreviewCache
 }
 
-func (*previewTestCache) PreviewRoom(string, [8]byte, int64) error    { return nil }
+func (c *previewTestCache) PreviewRoom(string, [8]byte, int64) error {
+	if c.busy.Load() {
+		return core.ErrPreviewBusy
+	}
+	return nil
+}
 func (c *previewTestCache) HasIndexedSegment(id string, seg int) bool { return c.Has(id, seg) }
 
 // Each handoff to the writer needs its own allowance for the rounded run.

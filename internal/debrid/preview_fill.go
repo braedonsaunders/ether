@@ -14,7 +14,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/httpclient"
-	"github.com/braedonsaunders/ether/internal/retryafter"
 )
 
 // A preview fills only the disk share. It stays out of rangeGet, which
@@ -35,8 +34,8 @@ const (
 // direct links. admitProviderRequest catches hedges and edge probes before
 // their first wait. They can start after the original range signaled.
 func (e *Engine) previewGivesWay() {
-	if stop := e.previewStop.Load(); stop != nil {
-		(*stop)()
+	if active := e.previewPace.active.Load(); active != nil {
+		active.stop()
 	}
 }
 
@@ -59,10 +58,11 @@ func (e *Engine) wrapPreviewDial(next dialFunc) dialFunc {
 // and when a play wants something. done is nil without a place.
 func (s *httpSource) beginPreview(ctx context.Context) (_ context.Context, done func()) {
 	e := s.f.e
+	key := s.PreviewService()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	ctx, stop := context.WithCancel(ctx)
-	if e.closed || s.ctx.Err() != nil || !e.previewStop.CompareAndSwap(nil, &stop) {
+	if e.closed || s.ctx.Err() != nil || !e.previewPace.active.CompareAndSwap(nil, &previewRequest{key, stop}) {
 		stop()
 		return nil, nil
 	}
@@ -71,7 +71,7 @@ func (s *httpSource) beginPreview(ctx context.Context) (_ context.Context, done 
 	return ctx, func() {
 		unbind()
 		stop()
-		e.previewStop.Store(nil)
+		e.previewPace.active.Store(nil)
 		e.wg.Done()
 	}
 }
@@ -103,9 +103,6 @@ func (s *httpSource) FillPreview(ctx context.Context, off, length int64) (cost c
 		return cost, core.ErrNotAvailable
 	}
 	from, to := first*e.block, min(end*e.block, f.size)
-	if err := share.PreviewRoom(f.id, f.tag, to-from+(end-first)*int64(len(f.tag))); err != nil {
-		return cost, err
-	}
 	if err := ctx.Err(); err != nil {
 		return cost, err
 	}
@@ -229,6 +226,9 @@ func (e *Engine) previewPlace(provider, raw string) bool {
 // Release only a reservation that never became a request. A write still
 // in progress when a play cuts in counts, even if it later fails.
 type previewTransport struct {
+	file  *remoteFile
+	from  int64
+	gen   int
 	next  http.RoundTripper
 	cost  *core.PreviewCost
 	bytes int64
@@ -237,21 +237,73 @@ type previewTransport struct {
 func (t *previewTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
 	route, _ := ctx.Value(providerMediaKey{}).(mediaRoute)
+	f := t.file
+	host := torBoxMediaHostKey(req.URL)
+	first := t.cost.Requests == 0
+	wait := f.e.previewPace.next.Sub(f.e.now())
+	if wait > 0 {
+		if err := sleep(ctx, wait); err != nil {
+			return nil, err
+		}
+	}
+	slow, err := f.admitPreview(ctx, route.key, host, first)
+	if err != nil {
+		return nil, err
+	}
+	share := f.e.cache.(previewCache)
+	blocks := (t.bytes-1)/f.e.block + 1
+	// Only a wait or a redirect separates us from the initial checks.
+	// A play may have taken some pieces. Never alter a checked Range.
+	if !first || wait > 0 {
+		link, gen, ok := f.previewLink()
+		if !ok || gen != t.gen || !f.e.previewHost(link.Provider, req.URL.String()) || !f.e.previewPlace(link.Provider, req.URL.String()) {
+			return nil, core.ErrNotAvailable
+		}
+		start, end, err := f.missingRun(ctx, share, t.from, t.bytes)
+		if err != nil {
+			return nil, err
+		}
+		if start*f.e.block != t.from || end-start != blocks {
+			return nil, core.ErrNotAvailable
+		}
+	}
+	if err := share.PreviewRoom(f.id, f.tag, t.bytes+blocks*int64(len(f.tag))); err != nil {
+		return nil, err
+	}
 	settle, err := core.ReserveBackground(ctx, "bytes", route.key, t.bytes)
 	if err != nil {
 		return nil, err
 	}
-	var sent atomic.Bool
+	var sent atomic.Pointer[time.Time]
+	var denied atomic.Bool
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) { sent.Store(true) },
+		GotConn: func(info httptrace.GotConnInfo) {
+			if _, err := f.admitPreview(req.Context(), route.key, host, first); err != nil {
+				denied.Store(true)
+				if info.Conn != nil {
+					info.Conn.Close()
+				}
+				return
+			}
+			now := f.e.now()
+			sent.Store(&now)
+		},
 	})
 	resp, err := t.next.RoundTrip(req.WithContext(ctx))
-	if sent.Load() {
+	if at := sent.Load(); at != nil {
+		f.e.previewPace.sent(*at, route.key, host, slow)
+		f.e.noteMediaRequest(req)
 		t.cost.Requests++
 		t.cost.Asked += t.bytes
 		settle(t.bytes)
 	} else {
 		settle(0)
+		if denied.Load() {
+			if resp != nil {
+				resp.Body.Close()
+			}
+			return nil, core.ErrNotAvailable
+		}
 	}
 	return resp, err
 }
@@ -276,7 +328,7 @@ func (f *remoteFile) askForPreview(ctx context.Context, link Payload, gen int, f
 		notNow = !e.previewHost(link.Provider, raw) || !e.previewPlace(link.Provider, raw)
 		return !notNow
 	})
-	client.Transport = &previewTransport{next: client.Transport, cost: cost, bytes: last - first + 1}
+	client.Transport = &previewTransport{file: f, from: first, gen: gen, next: client.Transport, cost: cost, bytes: last - first + 1}
 	request, stop := context.WithCancel(ctx)
 	request = context.WithValue(request, previewRequestKey{}, request)
 	resp, err := e.doMediaRequest(client, req.WithContext(request))
@@ -285,7 +337,7 @@ func (f *remoteFile) askForPreview(ctx context.Context, link Payload, gen int, f
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		for _, refusal := range []error{core.ErrNotAvailable, core.ErrPreviewBusy, core.ErrBudgetExhausted} {
+		for _, refusal := range []error{core.ErrNotAvailable, core.ErrPreviewBusy, core.ErrPreviewFull, core.ErrBudgetExhausted} {
 			if errors.Is(err, refusal) {
 				return nil, refusal
 			}
@@ -303,7 +355,7 @@ func (f *remoteFile) askForPreview(ctx context.Context, link Payload, gen int, f
 	switch {
 	case status/100 == 3 && notNow:
 		return nil, core.ErrNotAvailable
-	case status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable:
+	case mediaRefused(resp):
 		return nil, e.previewThrottle(link.Provider, resp)
 	case status >= 500 || status == http.StatusNoContent:
 		return nil, fmt.Errorf("debrid: HTTP %d: %w", status, core.ErrSourceUnavailable)
@@ -320,20 +372,20 @@ func (f *remoteFile) askForPreview(ctx context.Context, link Payload, gen int, f
 // previewThrottle is the error for a service that wants to be left alone, with its time
 // if there is one.
 func (e *Engine) previewThrottle(provider string, resp *http.Response) error {
-	route, now := e.mediaRoute(provider), e.now()
-	after, named := retryafter.Parse(resp.Header.Get("Retry-After"), now, 0)
+	route := e.mediaRoute(provider)
+	until, named := e.previewPace.refused(route.key, resp, e.now())
 	if resp.StatusCode == http.StatusTooManyRequests {
 		refusal := &core.DebridThrottleError{Provider: route.name}
 		if named {
-			refusal.Until = now.Add(after)
+			refusal.Until = until
 		} else if route.key == config.DebridTorBox {
-			refusal.Until, refusal.Assumed = now.Add(torBoxHostCooldown), true
+			refusal.Until, refusal.Assumed = until, true
 		}
 		return fmt.Errorf("debrid: HTTP 429: %w: %w", core.ErrSourceUnavailable, refusal)
 	}
 	err := fmt.Errorf("debrid: HTTP %d: %w", resp.StatusCode, core.ErrSourceUnavailable)
 	if named {
-		return &core.SourceCooldownError{Account: route.name, Until: now.Add(after), Cause: err}
+		return &core.SourceCooldownError{Account: route.name, Until: until, Cause: err}
 	}
 	return err
 }
