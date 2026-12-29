@@ -222,6 +222,7 @@ func (m *Manager) restoreHardware(path *hardwareState, cfg config.Transcode, f f
 	// A missing field after an update is not a failed detection. Only a
 	// genuinely doubtful result needs a deadline on a continuously busy server.
 	st.idleRefresh = graphics && !record.CheckedRefusals
+	st.retryEncoder = graphics && record.OpenChecks && st.hw.Name == AccelNone
 	// Keep the old graph available immediately. The existing idle
 	// worker checks option support once for this FFmpeg build.
 	for _, device := range record.Devices {
@@ -236,13 +237,13 @@ func (m *Manager) writeHardwareCache(st *hardwareState, keys hardwareInputKeys) 
 	if m.opts.hardwareCachePath == "" || keys.full == "" || st == nil || st.pending || st.detectErr != "" {
 		return false
 	}
-	record := hardwareCacheResult{CheckedRefusals: !st.idleRefresh, OpenChecks: st.encoderAnswers != nil, FFmpeg: st.ffmpeg, FFprobe: st.ffprobe, DoviTool: st.doviTool, Version: st.version,
+	record := hardwareCacheResult{CheckedRefusals: !st.idleRefresh, OpenChecks: st.retryEncoder || st.encoderAnswers != nil && st.hw.Name != AccelNone, FFmpeg: st.ffmpeg, FFprobe: st.ffprobe, DoviTool: st.doviTool, Version: st.version,
 		Reason: st.reason, Family: st.configuredEncoderFamily, Unavailable: st.videoEncoderUnavailable, Unsettled: st.unsettled, Compatibility: keys.compatible}
 	for _, device := range st.devices() {
 		hw := device.hw
 		entry := cachedHardwareDevice{Hardware: hw, VAAPIDeinterlace: hw.VAAPIDeinterlace, VAAPIMain10Scale: hw.VAAPIMain10Scale,
 			Features: saveHardwareFeatures(device.feat)}
-		if record.OpenChecks && entry.Features.OpenCL != nil && !*entry.Features.OpenCL {
+		if st.encoderAnswers != nil && entry.Features.OpenCL != nil && !*entry.Features.OpenCL {
 			entry.Features.OpenCL = nil
 		}
 		if c, ok := device.feat.decode.(*decodeProbeCache); ok {

@@ -20,6 +20,7 @@ func WaitForIdleAnalysis(ctx context.Context) (run context.Context, finish func(
 
 type (
 	quietUntilKey    struct{}
+	playNowKey       struct{}
 	yieldsKey        struct{}
 	besideViewersKey struct{}
 )
@@ -44,8 +45,25 @@ func yieldToStarts(ctx context.Context) context.Context {
 	return context.WithValue(ctx, yieldsKey{}, true)
 }
 
+func playNow(ctx context.Context) <-chan struct{} {
+	ch, _ := ctx.Value(playNowKey{}).(chan struct{})
+	return ch
+}
+
+func playRequested(ctx context.Context) bool {
+	select {
+	case <-playNow(ctx):
+		return true
+	default:
+		return false
+	}
+}
+
 // quietOverdue reports how long ctx may still wait for a quiet moment.
 func quietOverdue(ctx context.Context) (left time.Duration, limited bool) {
+	if playRequested(ctx) {
+		return 0, true
+	}
 	until, limited := ctx.Value(quietUntilKey{}).(time.Time)
 	return time.Until(until), limited
 }
@@ -142,6 +160,10 @@ func (g *calibrationGate) waitIdleFor(ctx context.Context, waitForDrain bool) (c
 		changed := g.changed
 		g.mu.Unlock()
 		var patience <-chan time.Time
+		var play <-chan struct{}
+		if !overdue {
+			play = playNow(ctx)
+		}
 		if limited && !overdue {
 			patience = time.After(left)
 		}
@@ -149,6 +171,7 @@ func (g *calibrationGate) waitIdleFor(ctx context.Context, waitForDrain bool) (c
 		case <-ctx.Done():
 		case <-changed:
 		case <-patience:
+		case <-play:
 		}
 		g.mu.Lock()
 	}

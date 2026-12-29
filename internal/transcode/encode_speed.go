@@ -39,6 +39,7 @@ type encodeSpeedSampler struct {
 	key                      encodeSpeedKey
 	baseline                 Progress
 	slow                     int
+	belowRealtime            int
 	ladderSlow               int
 	checkedAt                time.Time
 	live                     LiveEncodeSpeed
@@ -46,6 +47,7 @@ type encodeSpeedSampler struct {
 	offered, made, window    time.Duration
 	first                    time.Time
 	delivered, suppliedUntil time.Time
+	continuous               bool
 }
 
 // LiveEncodeSpeed belongs to one running encoder. A slow output alone
@@ -200,6 +202,9 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 			}
 			sample.given, sample.first = s.liveInputGiven(r.requested)
 			sample.delivered = p.Updated
+			if r.spec.Info.Container == "hls" {
+				sample.delivered = now
+			}
 			sample.live.since = p.Updated
 		}
 		return
@@ -222,6 +227,7 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 	if speed < 0 || math.IsNaN(speed) || math.IsInf(speed, 0) || elapsed > 3*speedSampleWindow {
 		sample.slow = 0
 		sample.ladderSlow = 0
+		sample.belowRealtime = 0
 		sample.live = LiveEncodeSpeed{}
 		sample.offered, sample.made, sample.window = 0, 0, 0
 		return
@@ -234,12 +240,16 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 			*sample = encodeSpeedSampler{}
 			return
 		}
-		given, first := s.liveInputGiven(r.requested)
+		var given time.Duration
+		var first, arrival time.Time
 		if r.spec.Info.Container == "hls" {
 			// HLS keeps a sliding log, not a lifetime total. Only ask
 			// for segments completed since the previous delivery.
-			pieces, _ := s.liveInputGiven(sample.delivered.Add(time.Nanosecond))
+			var pieces time.Duration
+			pieces, arrival = s.liveInputGiven(sample.delivered.Add(time.Nanosecond))
 			given, first = sample.given+pieces, sample.first
+		} else {
+			given, first = s.liveInputGiven(r.requested)
 		}
 		// A playlist reader advances by whole segments. Compare successive
 		// deliveries and credit only the duration actually supplied. A new
@@ -249,14 +259,27 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 			return
 		}
 		delta := given - sample.given
-		if delta > 0 {
+		if r.spec.Info.Container == "hls" {
+			// Anchor the supplied duration to actual segment arrivals. Polls can
+			// drift past segment boundaries. Require two deliveries on the same
+			// timeline before treating queued pictures as sustained pressure.
+			if delta > 0 {
+				sample.continuous = !arrival.After(sample.suppliedUntil)
+				if !sample.continuous {
+					sample.suppliedUntil = arrival
+				}
+				sample.suppliedUntil = sample.suppliedUntil.Add(delta)
+			}
+			sample.delivered = now
+		} else if delta > 0 {
+			sample.continuous = true
 			sample.suppliedUntil = time.Time{}
 			if delta >= p.Updated.Sub(sample.delivered) {
 				sample.suppliedUntil = p.Updated.Add(delta)
 			}
 			sample.delivered = p.Updated
 		}
-		ready := p.Updated.Before(sample.suppliedUntil)
+		ready := sample.continuous && p.Updated.Before(sample.suppliedUntil)
 		sample.given, sample.first = given, first
 		// A live encoder follows the input clock. Normal scheduling
 		// jitter can leave three samples just below 1x. Count lost
@@ -322,7 +345,14 @@ func (s *Session) observeEncodeSpeedLocked(r *run) {
 	} else {
 		sample.slow = 0
 	}
-	if speed >= 1 || sample.slow >= 2 {
+	// Remember a sustained smaller deficit for the next opening.
+	// Keep the existing two-window threshold for an immediate change.
+	if speed < 1 {
+		sample.belowRealtime++
+	} else {
+		sample.belowRealtime = 0
+	}
+	if speed >= 1 || sample.slow >= 2 || sample.belowRealtime >= 3 {
 		m.encodeSpeeds.Add(key, encodeSpeedSample{at: p.Updated, speed: speed})
 	}
 	m.encodeSpeedsMu.Unlock()

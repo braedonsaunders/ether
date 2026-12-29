@@ -430,8 +430,9 @@ type hwDetector struct {
 // answers to exact probe commands so the idle retry asks only what is open.
 // Never persist the driver's output (it can contain paths or device details).
 type encoderChecks struct {
-	answers map[string]string
-	open    bool
+	answers     map[string]string
+	open        bool
+	encoderOpen bool
 }
 
 func (c *encoderChecks) note(ctx context.Context, key string, err error, said string) {
@@ -481,6 +482,13 @@ func (d hwDetector) testRun(ctx context.Context, args []string) error {
 	err := d.runner.Run(ctx, Command{Path: d.ffmpeg, Args: args, Stderr: d.vaapiVulkan.watch(args, &stderr), Background: d.background, hardwareProbe: true})
 	if d.checks != nil {
 		d.checks.note(ctx, key, err, stderr.String())
+		if _, settled := d.checks.answers[key]; !settled {
+			for i := len(args) - 2; i >= 0 && args[i] != "-i"; i-- {
+				if args[i] == "-c:v" && hardwareVideoBackend(args[i+1]) != "" {
+					d.checks.encoderOpen = true
+				}
+			}
+		}
 	}
 	if err == nil {
 		return nil

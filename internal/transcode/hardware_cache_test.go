@@ -147,8 +147,10 @@ func TestHardwareCacheIdleRetry(t *testing.T) {
 				viewers.Store(false)
 				time.Sleep(time.Minute)
 				if refused == "always busy" {
-					if asks.Load() != 4 || !m.currentHardware().unsettled {
-						t.Fatalf("after retry limit: %d asks, unsettled %v", asks.Load(), m.currentHardware().unsettled)
+					time.Sleep(time.Hour)
+					// 1, 2, 4, ... 256 seconds, then once every five minutes.
+					if asks.Load() < 19 || asks.Load() > 22 || !m.currentHardware().unsettled {
+						t.Fatalf("after an idle hour: %d asks, unsettled %v", asks.Load(), m.currentHardware().unsettled)
 					}
 				} else if asks.Load() != 2 || len(m.HWAccel().Encoders) != 2 || m.currentHardware().encoderAnswers != nil {
 					t.Fatalf("after idle: %d asks, encoders %v", asks.Load(), m.HWAccel().Encoders)

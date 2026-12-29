@@ -1037,23 +1037,29 @@ func (s logStamp) at(num, den int) time.Duration {
 // than real time; a genuinely still and silent programme arrives at real
 // time and is kept.
 type liveFill struct {
-	fps      int
-	prev     RawFrame
-	pending  []RawFrame
-	since    time.Time
-	skipping bool
-	skipped  int
+	fps       int
+	prev      RawFrame
+	pending   []RawFrame
+	since     time.Time
+	skipping  bool
+	last      time.Time
+	synthetic bool // opening silence supplied here, not by the decoder
+	skipped   int
 }
 
 func (l *liveFill) next(frame RawFrame, now time.Time) []RawFrame {
-	filler := l.prev.Video != nil && silentPCM(frame.PCM) && bytes.Equal(frame.Video, l.prev.Video)
+	// Silence we made while waiting for the first samples says nothing
+	// about missing source media. That wait also bunches genuine pictures.
+	paced := now.Sub(l.last) >= 4*time.Second/(5*time.Duration(max(1, l.fps)))
+	l.last = now
+	filler := !l.synthetic && l.prev.Video != nil && silentPCM(frame.PCM) && bytes.Equal(frame.Video, l.prev.Video)
 	if filler {
 		// Identical silent ticks still carry their own audio and timestamps.
 		frame.SetVideoFrom(l.prev)
 	} else {
 		l.prev.SetVideoFrom(frame)
 	}
-	if !filler {
+	if !filler || l.skipping && paced {
 		l.skipping = false
 		out := append(l.pending, frame)
 		l.pending = nil
@@ -1121,6 +1127,9 @@ func (d *continuousDecoder) alignAudio(p *continuousProcess, aq, vq chan decoder
 	for len(*pcm) == 0 {
 		if d.silentOpening {
 			d.joinOpeningSound(p.ctx, aq, pcm, video)
+			if d.alone.fill != nil {
+				d.alone.fill.synthetic = d.silentOpening
+			}
 			return false, nil
 		}
 		select {

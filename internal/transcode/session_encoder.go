@@ -924,6 +924,9 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	if d, ok := s.capacityDecisions[s.wantTrack]; ok && rp.decision.EncodesVideo(s.info) {
 		rp.decision.MaxHeight = minPositive(rp.decision.MaxHeight, d.MaxHeight)
 		rp.decision.BitrateKbps = minPositive(rp.decision.BitrateKbps, d.BitrateKbps)
+		if s.liveInput && d.H264FrameRate > 0 && (rp.decision.H264FrameRate == 0 || d.H264FrameRate < rp.decision.H264FrameRate) {
+			rp.decision.H264FrameRate = d.H264FrameRate
+		}
 		rp.decision.Reason, rp.rate = d.Reason, rateControl{}
 	}
 	if s.container == ContainerFMP4 && !s.isDASH() {

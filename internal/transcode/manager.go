@@ -1186,7 +1186,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	if req.RecoveryStart != nil {
 		return nil, ErrRecoveryUnsupported
 	}
-	m.awaitFirstLook(ctx)
+	m.prepareEncoder(ctx, req.Decision.EncodesVideo(req.Info))
 	hw := m.hardware()
 	var slateData []byte
 	if len(req.SlateText) > 0 {
