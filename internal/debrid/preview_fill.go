@@ -110,20 +110,7 @@ func (s *httpSource) FillPreview(ctx context.Context, off, length int64) (cost c
 		return cost, err
 	}
 	ctx = context.WithValue(ctx, fetchModeKey{}, fetchPreview)
-	// Charge each handoff to the writer. A canceled request can return
-	// before the writer reports its result. In doubt, keep the charge.
-	var sent atomic.Int64
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) { sent.Add(1) },
-		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			if info.Err != nil {
-				sent.Add(-1)
-			}
-		},
-	})
-	body, err := f.askForPreview(ctx, link, gen, from, to-1)
-	cost.Requests = int(sent.Load())
-	cost.Asked = int64(cost.Requests) * (to - from)
+	body, err := f.askForPreview(ctx, link, gen, from, to-1, &cost)
 	if err != nil {
 		return cost, err
 	}
@@ -237,10 +224,42 @@ func (e *Engine) previewPlace(provider, raw string) bool {
 		e.limit.leavesRoom(addr) && e.providerMedia.leavesRoom(e.mediaRoute(provider))
 }
 
+// previewTransport sees each checked hop, including the first one. Each
+// has a fresh connection. Reserve the whole run before handing it over.
+// Release only a reservation that never became a request. A write still
+// in progress when a play cuts in counts, even if it later fails.
+type previewTransport struct {
+	next  http.RoundTripper
+	cost  *core.PreviewCost
+	bytes int64
+}
+
+func (t *previewTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
+	route, _ := ctx.Value(providerMediaKey{}).(mediaRoute)
+	settle, err := core.ReserveBackground(ctx, "bytes", route.key, t.bytes)
+	if err != nil {
+		return nil, err
+	}
+	var sent atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { sent.Store(true) },
+	})
+	resp, err := t.next.RoundTrip(req.WithContext(ctx))
+	if sent.Load() {
+		t.cost.Requests++
+		t.cost.Asked += t.bytes
+		settle(t.bytes)
+	} else {
+		settle(0)
+	}
+	return resp, err
+}
+
 // askForPreview asks for the file's bytes from first to last. An answer
 // that says something about the link itself keeps previews away from it. What a service
 // says about its load is told to the caller. No play hears of either.
-func (f *remoteFile) askForPreview(ctx context.Context, link Payload, gen int, first, last int64) (io.ReadCloser, error) {
+func (f *remoteFile) askForPreview(ctx context.Context, link Payload, gen int, first, last int64, cost *core.PreviewCost) (io.ReadCloser, error) {
 	e := f.e
 	ctx = core.WithReadOrigin(ctx, "preview.fill", "thumbnails ahead of time")
 	ctx = e.svc.withProviderLinkDNS(e.providerMediaContext(ctx, link.Provider, link.URL), link, link.URL)
@@ -257,6 +276,7 @@ func (f *remoteFile) askForPreview(ctx context.Context, link Payload, gen int, f
 		notNow = !e.previewHost(link.Provider, raw) || !e.previewPlace(link.Provider, raw)
 		return !notNow
 	})
+	client.Transport = &previewTransport{next: client.Transport, cost: cost, bytes: last - first + 1}
 	request, stop := context.WithCancel(ctx)
 	request = context.WithValue(request, previewRequestKey{}, request)
 	resp, err := e.doMediaRequest(client, req.WithContext(request))
@@ -264,6 +284,11 @@ func (f *remoteFile) askForPreview(ctx context.Context, link Payload, gen int, f
 		stop()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		for _, refusal := range []error{core.ErrNotAvailable, core.ErrPreviewBusy, core.ErrBudgetExhausted} {
+			if errors.Is(err, refusal) {
+				return nil, refusal
+			}
 		}
 		return nil, fmt.Errorf("debrid: media request: %w: %w", core.ErrSourceUnavailable, err)
 	}

@@ -1357,7 +1357,7 @@ func TestPreviewStallCancelsRequest(t *testing.T) {
 				Header: http.Header{"Content-Range": {fmt.Sprintf("bytes 0-%d/%d", testBlock-1, previewFilmSize)}}}, nil
 		}
 		ctx := context.WithValue(t.Context(), fetchModeKey{}, fetchPreview)
-		body, err := r.src.f.askForPreview(ctx, p, gen, 0, testBlock-1)
+		body, err := r.src.f.askForPreview(ctx, p, gen, 0, testBlock-1, &core.PreviewCost{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1513,23 +1513,20 @@ func TestPreviewCancelsDial(t *testing.T) {
 }
 
 // A handed-off write may finish after cancellation returns to the caller.
-// Charge it unless the writer has already reported failure.
+// Charge the handoff even if the writer reports failure.
 func TestPreviewWriteInProgress(t *testing.T) {
 	for _, failure := range []error{nil, io.ErrClosedPipe} {
 		r := watchedPreviewRig(t, config.DebridRealDebrid)
 		r.carry = func(req *http.Request) (*http.Response, error) {
 			trace := httptrace.ContextClientTrace(req.Context())
 			trace.GotConn(httptrace.GotConnInfo{})
-			if failure != nil {
+			if failure != nil && trace.WroteRequest != nil {
 				trace.WroteRequest(httptrace.WroteRequestInfo{Err: failure})
 			}
 			r.eng.previewGivesWay()
 			return nil, context.Canceled
 		}
 		want := core.PreviewCost{Requests: 1, Asked: testBlock}
-		if failure != nil {
-			want = core.PreviewCost{}
-		}
 		if cost, err := r.fill(40, 41); cost != want || !errors.Is(err, context.Canceled) {
 			t.Errorf("write %v: %+v, %v, want %+v", failure, cost, err, want)
 		}
