@@ -470,6 +470,15 @@ func (s *Service) fetchTrakt(ctx context.Context, rawURL string, want listWant) 
 	hdr := map[string]string{"trakt-api-version": "2", "trakt-api-key": clientID, "Content-Type": "application/json"}
 	list := s.newListReader("Trakt", want)
 	pages := 0
+	// A readable empty list ("[]") may empty a collection; an answer that
+	// is no list at all, or in which not one entry can be read, may not.
+	entries, readable := 0, 0
+	noReadable := func() error {
+		if entries > 0 && readable == 0 {
+			return fmt.Errorf("trakt: unexpected response: no readable list entries")
+		}
+		return nil
+	}
 	var before []byte
 	for page := 1; ; page++ {
 		body, h, err := s.web.get(ctx, s.bases.TraktAPI+path+"?page="+strconv.Itoa(page)+"&limit="+strconv.Itoa(traktListPage), hdr)
@@ -499,13 +508,25 @@ func (s *Service) fetchTrakt(ctx context.Context, rawURL string, want listWant) 
 					TVDB int64  `json:"tvdb"`
 				} `json:"ids"`
 			} `json:"show"`
+			Person *struct {
+				Name string `json:"name"`
+				IDs  struct {
+					Trakt int64  `json:"trakt"`
+					TMDB  int64  `json:"tmdb"`
+					IMDB  string `json:"imdb"`
+				} `json:"ids"`
+			} `json:"person"`
 		}
-		if err := json.Unmarshal(body, &items); err != nil {
+		if err := json.Unmarshal(body, &items); err != nil || items == nil {
+			if err == nil {
+				err = fmt.Errorf("response is not a list")
+			}
 			if page > 1 && len(list.refs) > 0 {
 				return list.brokeOff(fmt.Sprintf("page %d has an invalid response: %v", page, err))
 			}
 			return nil, fmt.Errorf("trakt: unexpected response: %w", err)
 		}
+		entries += len(items)
 		for _, it := range items {
 			var ref extRef
 			switch {
@@ -515,7 +536,19 @@ func (s *Service) fetchTrakt(ctx context.Context, rawURL string, want listWant) 
 				// Seasons and episodes of a show count as the show.
 				ref = extRef{TMDB: it.Show.IDs.TMDB, IMDB: it.Show.IDs.IMDB, TVDB: it.Show.IDs.TVDB, Type: "show", Title: it.Show.Title, Year: it.Show.Year}
 			default:
+				// A person entry was read and rightly left out of a
+				// collection of films and shows; with an identity (a
+				// name or an ID) it still counts as read, so a list of
+				// only people is not unreadable. A bare kind with no
+				// identity - {"type":"movie"} alone - does not count.
+				if it.Type == "person" && it.Person != nil &&
+					(it.Person.Name != "" || it.Person.IDs.Trakt > 0 || it.Person.IDs.TMDB > 0 || it.Person.IDs.IMDB != "") {
+					readable++
+				}
 				continue
+			}
+			if extRefUsable(ref) {
+				readable++
 			}
 			// Trakt says what each entry is. Letterboxd calls everything a
 			// film, so its lists are sorted out after matching.
@@ -531,6 +564,9 @@ func (s *Service) fetchTrakt(ctx context.Context, rawURL string, want listWant) 
 		if want.sample {
 			n, _ := strconv.Atoi(count)
 			if n <= page || len(items) == 0 {
+				if err := noReadable(); err != nil {
+					return nil, err
+				}
 				return list.refs, nil
 			}
 		} else {
@@ -543,6 +579,9 @@ func (s *Service) fetchTrakt(ctx context.Context, rawURL string, want listWant) 
 				return list.brokeOff(why)
 			}
 			if end {
+				if err := noReadable(); err != nil {
+					return nil, err
+				}
 				return list.end()
 			}
 			pages, before = n, body
@@ -852,6 +891,12 @@ func mdbListExtRef(it mdbListItem) extRef {
 	return r
 }
 
+// extRefUsable reports whether a list entry said anything a title can be
+// matched from. An entry without any of it (a bare {}) was not read.
+func extRefUsable(r extRef) bool {
+	return r.TMDB > 0 || r.FallbackID > 0 || r.IMDB != "" || r.TVDB > 0 || strings.TrimSpace(r.Title) != ""
+}
+
 func mdbListRefKey(r extRef) string {
 	return fmt.Sprintf("%s|tmdb:%d|fallback:%d|imdb:%s|tvdb:%d|title:%s|year:%d",
 		r.Type, r.TMDB, r.FallbackID, strings.ToLower(strings.TrimSpace(r.IMDB)), r.TVDB,
@@ -1008,6 +1053,7 @@ func (s *Service) fetchMDBListJSON(ctx context.Context, base, path string, query
 	var out []extRef
 	seen := make(map[string]struct{})
 	offset := 0
+	rawCount, usableCount := 0, 0
 	query.Set("limit", strconv.Itoa(pageSize))
 	for page := 1; ; page++ {
 		query.Set("offset", strconv.Itoa(offset))
@@ -1029,9 +1075,13 @@ func (s *Service) fetchMDBListJSON(ctx context.Context, base, path string, query
 		if len(items) == 0 {
 			break
 		}
+		rawCount += len(items)
 		addedOnPage := 0
 		for _, it := range items {
 			r := mdbListExtRef(it)
+			if extRefUsable(r) {
+				usableCount++
+			}
 			key := mdbListRefKey(r)
 			if _, dup := seen[key]; dup {
 				continue
@@ -1053,6 +1103,9 @@ func (s *Service) fetchMDBListJSON(ctx context.Context, base, path string, query
 			return out, &partialListError{msg: fmt.Sprintf("MDBList list is incomplete: exceeded %d pages without reaching end", maxPages)}
 		}
 		offset += len(items)
+	}
+	if rawCount > 0 && usableCount == 0 {
+		return nil, errors.New(extend.T("Couldn't read this MDBList link. MDBList sent no list data.").Source)
 	}
 	return out, nil
 }
@@ -1093,16 +1146,26 @@ func (s *Service) fetchStevenLu(ctx context.Context, list string) ([]extRef, err
 		TMDBID json.Number `json:"tmdb_id"`
 		IMDB   string      `json:"imdb_id"`
 	}
-	if err := json.Unmarshal(body, &items); err != nil {
+	if err := json.Unmarshal(body, &items); err != nil || items == nil {
+		if err == nil {
+			err = fmt.Errorf("response is not a list")
+		}
 		return nil, fmt.Errorf("stevenlu: unexpected response: %w", err)
 	}
 	out := make([]extRef, 0, len(items))
+	usable := 0
 	for _, it := range items {
 		r := extRef{IMDB: it.IMDB, Title: it.Title, Type: "movie"}
 		if n, err := it.TMDBID.Int64(); err == nil && n > 0 {
 			r.TMDB = n
 		}
+		if extRefUsable(r) {
+			usable++
+		}
 		out = append(out, r)
+	}
+	if len(items) > 0 && usable == 0 {
+		return nil, fmt.Errorf("stevenlu: unexpected response: no readable list entries")
 	}
 	return out, nil
 }

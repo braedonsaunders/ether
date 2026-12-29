@@ -245,6 +245,7 @@ func (a *tmdbAPI) discoverPages(ctx context.Context, kind string, params url.Val
 	}
 	var out []core.Title
 	total := 0
+	rawResults, readResults := 0, 0
 	for page := 1; page <= maxPages; page++ {
 		q := url.Values{}
 		for k, v := range params {
@@ -261,8 +262,23 @@ func (a *tmdbAPI) discoverPages(ctx context.Context, kind string, params url.Val
 			}
 			return out, total, &partialListError{msg: fmt.Sprintf("discover results are incomplete: page %d failed: %v", page, err)}
 		}
+		if res.Results == nil {
+			// TMDB always sends its (possibly empty) results array; none
+			// at all is not an empty answer.
+			err := fmt.Errorf("tmdb: discover response has no results list")
+			if page == 1 || ctx.Err() != nil {
+				return nil, 0, err
+			}
+			return out, total, &partialListError{msg: fmt.Sprintf("discover results are incomplete: page %d has no results list", page)}
+		}
 		total = res.TotalResults
+		rawResults += len(res.Results)
 		for _, it := range res.Results {
+			// An entry with an ID was read, even one toTitle rightly
+			// leaves out (adult, a kind this discover does not take).
+			if it.ID > 0 {
+				readResults++
+			}
 			if t, ok := a.toTitle(ctx, it, kind); ok {
 				out = append(out, t)
 			}
@@ -270,6 +286,9 @@ func (a *tmdbAPI) discoverPages(ctx context.Context, kind string, params url.Val
 		if page >= res.TotalPages || (want > 0 && len(out) >= want) {
 			break
 		}
+	}
+	if rawResults > 0 && readResults == 0 {
+		return nil, 0, fmt.Errorf("tmdb: discover response has no readable entries")
 	}
 	return out, total, nil
 }

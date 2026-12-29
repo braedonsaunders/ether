@@ -107,6 +107,10 @@ func (s *Service) plex(ctx context.Context, token string) (core.WatchlistSnapsho
 			}
 			if title != nil {
 				snapshot.Titles = append(snapshot.Titles, *title)
+			} else {
+				// Read, with an identity, but not resolved to a title:
+				// counts as read, never as an unreadable answer.
+				snapshot.Unidentified = append(snapshot.Unidentified, core.Title{Type: core.MediaType(item.Type)})
 			}
 		}
 		if snapshot.Observed == expected || (expected < 0 && n < limit) {

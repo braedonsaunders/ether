@@ -317,6 +317,21 @@ func (s *Service) pollRSSFeed(ctx context.Context, feedURL, metaKey, source stri
 		recordStatus()
 		return err
 	}
+	if len(items) > 0 {
+		readable := false
+		for _, it := range items {
+			if it.Title != "" || len(it.Guids) > 0 || len(it.Links) > 0 {
+				readable = true
+				break
+			}
+		}
+		if !readable {
+			meta.Problem = rssProblemInvalidFeed
+			meta.Error = "Feed held no readable entries"
+			recordStatus()
+			return errors.New("Plex watchlist RSS held no readable entries")
+		}
+	}
 
 	var resolved []core.Title
 	byAuthor := map[string][]core.Title{}

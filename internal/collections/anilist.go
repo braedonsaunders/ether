@@ -89,12 +89,13 @@ func (s *Service) fetchAniList(ctx context.Context, rawURL string) ([]extRef, er
 		if len(r.Errors) > 0 {
 			return errors.New(r.Errors[0].Message)
 		}
-		if r.Data.Collection == nil {
+		if r.Data.Collection == nil || r.Data.Collection.Lists == nil {
 			return errors.New("unexpected response")
 		}
 		return nil
 	}
 	var entries []media
+	rawEntries := 0
 	seen := map[int64]bool{}
 	names := map[string]bool{}
 	matched, more := false, true
@@ -112,7 +113,7 @@ func (s *Service) fetchAniList(ctx context.Context, rawURL string) ([]extRef, er
 			return nil, fmt.Errorf("anilist: %w", err)
 		}
 		var res reply
-		if err := json.Unmarshal(body, &res); err != nil || res.Data.Collection == nil {
+		if err := json.Unmarshal(body, &res); err != nil || res.Data.Collection == nil || res.Data.Collection.Lists == nil {
 			return nil, fmt.Errorf("anilist: unexpected response")
 		}
 		c := res.Data.Collection
@@ -122,7 +123,13 @@ func (s *Service) fetchAniList(ctx context.Context, rawURL string) ([]extRef, er
 			if want != "" && !strings.EqualFold(l.Name, want) {
 				continue
 			}
+			if l.Entries == nil {
+				// A readable list carries its (possibly empty) entries
+				// array; none at all is not an empty list.
+				return nil, fmt.Errorf("anilist: unexpected response")
+			}
 			matched = true
+			rawEntries += len(l.Entries)
 			for _, e := range l.Entries {
 				if e.Media != nil && e.Media.ID > 0 && !seen[e.Media.ID] {
 					seen[e.Media.ID] = true
@@ -138,6 +145,9 @@ func (s *Service) fetchAniList(ctx context.Context, rawURL string) ([]extRef, er
 		}
 		sort.Strings(have)
 		return nil, fmt.Errorf("anilist: %s has no list named %q (lists: %s)", user, want, strings.Join(have, ", "))
+	}
+	if matched && rawEntries > 0 && len(entries) == 0 {
+		return nil, fmt.Errorf("anilist: unexpected response: no readable list entries")
 	}
 	ids, err := s.anime.load(ctx, s)
 	if err != nil {
