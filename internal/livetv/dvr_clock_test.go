@@ -217,7 +217,7 @@ func recordDVRClockFixture(t *testing.T, dir string, pieces [][]byte, breaks []i
 	// The fixture starts each recorder itself, including after restarting
 	// the service. Keep the background planner from claiming the same job.
 	options := Options{DB: db, Now: now, WorkAllowed: func() bool { return false },
-		DVR: func() DVRSettings { return DVRSettings{Dir: dir} },
+		DVR:       func() DVRSettings { return DVRSettings{Dir: dir} },
 		InputUser: func(context.Context) (*core.User, error) { return owner, nil }}
 	s := testService(t, options)
 	channel := Channel{ID: "clock", Name: "Clock", Number: "1", Kind: "iptv", Enabled: true, Transcode: converted, StreamURL: "http://example.invalid/clock"}
