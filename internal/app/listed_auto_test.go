@@ -107,7 +107,7 @@ func (w *startWorld) watchSiloEpisode(key core.RatingKey, allow *bool, picked bo
 	}
 	code, body := w.siloPlayWithOptions(key, more)
 	var p struct {
-		ID   string `json:"session_id"`
+		ID   string                                `json:"session_id"`
 		Plan struct{ Stream struct{ URL string } } `json:"playback_plan"`
 	}
 	if code != 201 || json.Unmarshal([]byte(body), &p) != nil || p.ID == "" {
