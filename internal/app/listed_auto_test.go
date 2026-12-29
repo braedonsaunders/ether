@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -60,14 +63,107 @@ func (w *startWorld) checkEpisodeChoice(protocol core.Protocol, key core.RatingK
 	return ps.SourceReleaseID()
 }
 
+type failingEpisodes struct {
+	episodeCopies
+	failed atomic.Bool
+}
+
+type failingEpisodeSource struct {
+	*operabilitySource
+	failed *atomic.Bool
+}
+
+func (m *failingEpisodes) Open(ctx context.Context, id string, data []byte) (core.MediaSource, error) {
+	src, err := m.startMedia.Open(ctx, id, data)
+	if err != nil || strings.HasSuffix(id, "-two") {
+		return src, err
+	}
+	return &failingEpisodeSource{src.(*operabilitySource), &m.failed}, nil
+}
+
+func (s *failingEpisodeSource) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if s.failed.Load() {
+		return 0, core.ErrArticleMissing
+	}
+	return s.operabilitySource.ReadAtContext(ctx, p, off)
+}
+
+func (s *failingEpisodeSource) ReadAt(p []byte, off int64) (int, error) {
+	return s.ReadAtContext(context.Background(), p, off)
+}
+
+type convertedEpisode struct{ *operabilityTranscoder }
+
+func (c convertedEpisode) Decide(info core.MediaInfo, caps core.ClientCaps, _ core.DecideOptions) core.Decision {
+	return c.operabilityTranscoder.Decide(info, caps, core.DecideOptions{})
+}
+
+func (w *startWorld) watchSiloEpisode(key core.RatingKey, allow *bool, picked bool) string {
+	t := w.t
+	t.Helper()
+	more := ""
+	if allow != nil {
+		more = fmt.Sprintf(`,"allow_alternate_versions":%t`, *allow)
+	}
+	code, body := w.siloPlayWithOptions(key, more)
+	var p struct {
+		ID   string `json:"session_id"`
+		Plan struct{ Stream struct{ URL string } } `json:"playback_plan"`
+	}
+	if code != 201 || json.Unmarshal([]byte(body), &p) != nil || p.ID == "" {
+		t.Fatalf("start %d %.500s", code, body)
+	}
+	if code, _ := w.call("GET", "/silo"+p.Plan.Stream.URL, "", w.siloHeaders()); code >= 300 {
+		t.Fatalf("stream %d", code)
+	}
+	path := "/silo/api/v2/playback/" + p.ID
+	for n := 1; n <= 6; n++ {
+		msg := fmt.Sprintf(`{"installation_id":%q,"sequence":%d,"position":%d,"is_paused":false}`, w.siloID, n, n*60)
+		if code, body := w.call("POST", path+"/progress", msg, w.siloHeaders()); code != 200 {
+			t.Fatalf("progress %d %s", code, body)
+		}
+	}
+	got := w.checkEpisodeChoice("silo", key, picked)
+	if allow != nil {
+		id := w.frontends.broker.PlayIDFor(p.ID)
+		input := w.playback.InputURL(id)
+		w.opts.FixtureMedia.(*failingEpisodes).failed.Store(true)
+		resp, err := http.Get(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, _ := io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		// The opening bytes may already be buffered.
+		if n >= 8<<20 {
+			t.Fatalf("failed input still delivered %d bytes", n)
+		}
+		err = w.playback.FailoverInput(t.Context(), id, input, 0)
+		ps, _ := w.playback.Session(id)
+		if switched := ps != nil && ps.SourceReleaseID() != got; switched != *allow {
+			t.Errorf("switched=%t, allow=%t, error=%v", switched, *allow, err)
+		}
+	}
+	if code, body := w.call("DELETE", path, `{"stop_id":"stop","installation_id":"`+w.siloID+`"}`, w.siloHeaders()); code != 200 {
+		t.Fatalf("stop %d %s", code, body)
+	}
+	return got
+}
+
 func TestSiloListedAutoChoice(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		row  int
 		pin  bool
-	}{{"auto", 0, false}, {"picked", 1, false}, {"pin changed", 0, true}} {
+	}{{"keep file", 0, false}, {"allow alternates", 0, false}, {"auto", 0, false}, {"picked", 1, false}, {"pin changed", 0, true}} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := startWorldWithMedia(t, Options{FixtureMedia: episodeCopies{startMedia{newLocalClientsRemoteMedia()}}})
+			fail := tc.name == "keep file" || tc.name == "allow alternates"
+			opts := Options{FixtureMedia: episodeCopies{startMedia{newLocalClientsRemoteMedia()}}}
+			if fail {
+				opts.FixtureMedia = &failingEpisodes{episodeCopies: opts.FixtureMedia.(episodeCopies)}
+				opts.FixtureTranscoder = convertedEpisode{&operabilityTranscoder{max: 64}}
+			}
+			w := startWorldWithMedia(t, opts)
 			w.title(core.ShowKey(9201), "Show Drama", "Drama")
 			key := w.listedEpisode(1)
 			w.siloPage(key)
@@ -103,35 +199,19 @@ func TestSiloListedAutoChoice(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				code, body = w.siloPlay(key)
-				var p struct {
-					ID   string `json:"session_id"`
-					Plan struct{ Stream struct{ URL string } } `json:"playback_plan"`
+				var alternates *bool
+				if fail {
+					allow := tc.name == "allow alternates"
+					alternates = &allow
 				}
-				if code != 201 || json.Unmarshal([]byte(body), &p) != nil || p.ID == "" {
-					t.Fatalf("start %d %.500s", code, body)
-				}
-				if code, _ := w.call("GET", "/silo"+p.Plan.Stream.URL, "", w.siloHeaders()); code >= 300 {
-					t.Fatalf("stream %d", code)
-				}
-				path := "/silo/api/v2/playback/" + p.ID
-				for n := 1; n <= 6; n++ {
-					msg := fmt.Sprintf(`{"installation_id":%q,"sequence":%d,"position":%d,"is_paused":false}`, w.siloID, n, n*60)
-					if code, body := w.call("POST", path+"/progress", msg, w.siloHeaders()); code != 200 {
-						t.Fatalf("progress %d %s", code, body)
-					}
-				}
-				got := w.checkEpisodeChoice("silo", key, index != 0)
+				got := w.watchSiloEpisode(key, alternates, index != 0)
 				if got != offer.Target.ListedRelease {
 					t.Errorf("served %q, listed %q", got, offer.Target.ListedRelease)
-				}
-				if code, body := w.call("DELETE", path, `{"stop_id":"stop","installation_id":"`+w.siloID+`"}`, w.siloHeaders()); code != 200 {
-					t.Fatalf("stop %d %s", code, body)
 				}
 				return got
 			}
 			play(key, tc.row)
-			if tc.row == 0 && !tc.pin {
+			if tc.name == "auto" {
 				if got := play(w.listedEpisode(2), 0); !strings.HasSuffix(got, "-two") {
 					t.Errorf("next episode opened %q, want 1080p", got)
 				}

@@ -1469,15 +1469,12 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	if req.ListedRelease != "" && req.Intent.AutoVersion {
 		autoRelease = true
 	}
-	// An exact start is the viewer's pick only when they chose a version.
-	// The Auto entry a client was handed (Silo's default file, Jellyfin's
-	// transcode-avoiding Auto switch) and a remembered resume open their
-	// release exactly, but must still fail over when it cannot be read.
+	// The binding controls recovery independently of who chose the file.
 	if prepareExact && detail == nil {
 		binding := core.SourceBindingExplicit
 		if rememberedFallback {
 			binding = core.SourceBindingRemembered
-		} else if autoRelease {
+		} else if autoRelease && !(req.ListedRelease != "" && req.Intent.KeepVersion) {
 			binding = core.SourceBindingAuto
 		}
 		if binder, ok := b.deps.Playback.(core.SourceBinder); ok {
@@ -1544,6 +1541,14 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	var pinErr error
 	if ps.Resolution != nil && offered.Release.ID != "" && offered.Release.ID != ps.Resolution.Release.ID {
 		remapOfferedAudio(&req.Intent, offered.Info, ps.Info)
+	}
+	// Even explicit picks can give way to another copy on corrupt input.
+	// Keep the listed revision when Silo forbids that substitution.
+	if req.ListedRelease != "" && req.Intent.KeepVersion && req.ExpectedSourceETag == "" {
+		req.ExpectedSourceETag = sourceRevision(ps)
+		if req.ExpectedSourceETag == "" {
+			return frontend.PlayPlan{}, frontend.ErrSourceGone
+		}
 	}
 	ps, pinned, pinErr = b.pinRequestedTracks(ctx, &req, ps)
 	if pinErr != nil {

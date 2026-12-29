@@ -64,7 +64,7 @@ func (m *Manager) observeViewerVersionChoice(s *session, position time.Duration,
 	if kind := s.ident.key.Kind(); kind != core.KindMovie && kind != core.KindEpisode && !s.ident.key.IsPluginKey() {
 		return
 	}
-	if s.prefer == "" || isAutoVersionSelector(s.prefer) {
+	if s.prefer == "" || isAutoVersionSelector(s.prefer) || (s.exact && s.ident.automaticVersion) {
 		return
 	}
 	resumeAfter := time.Duration(m.config().Server.ResumeAfterSeconds) * time.Second
