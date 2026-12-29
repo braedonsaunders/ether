@@ -1,8 +1,10 @@
 package segcache
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 )
 
 // holdRenames starts n writes of a release whose renames don't end until release is
@@ -97,5 +99,52 @@ func TestClearingAReleaseHoldsUpNoOther(t *testing.T) {
 	}
 	if _, err := c.Pins(), c.Unpin("other", livePlaybackPin); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestUnpinDoesNotWaitForSweep(t *testing.T) {
+	for _, closing := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			c := openT(t, t.TempDir(), 1000)
+			resume := make(chan struct{})
+			c.Protect(func() map[string]bool { <-resume; return nil })
+			mustPut(t, c, "film", 0, make([]byte, 100))
+			mustPut(t, c, "old", 0, make([]byte, 100))
+			if err := c.Pin("film", livePlaybackPin); err != nil {
+				t.Fatal(err)
+			}
+			c.mu.Lock()
+			c.budget = 150
+			c.mu.Unlock()
+			done := make(chan error, 2)
+			go func() {
+				done <- errors.Join(c.Unpin("film", livePlaybackPin),
+					c.Pin("film", livePlaybackPin), c.Pin("new", livePlaybackPin))
+			}()
+			synctest.Wait()
+			select {
+			case err := <-done:
+				if err != nil || len(c.Pins()) != 2 {
+					t.Errorf("pins during sweep: %v %v", c.Pins(), err)
+				}
+			default:
+				t.Error("unpin is waiting for the sweep")
+				close(resume)
+				return
+			}
+			if closing {
+				go func() { done <- c.Close() }()
+				synctest.Wait()
+			}
+			close(resume)
+			synctest.Wait()
+			if closing {
+				if err := <-done; err != nil {
+					t.Error(err)
+				}
+			} else if used, _ := c.Usage(); used != 100 || !c.Has("film", 0) {
+				t.Errorf("after sweep: %d bytes, pins %v", used, c.Pins())
+			}
+		})
 	}
 }

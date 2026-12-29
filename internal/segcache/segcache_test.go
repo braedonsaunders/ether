@@ -348,10 +348,11 @@ func TestPinnedNeverEvicted(t *testing.T) {
 	if used, _ := c.Usage(); used != 6*sz {
 		t.Fatalf("used=%d after partial unpin", used)
 	}
-	// Last reason gone: evicted down to budget immediately.
+	// Last reason gone: the worker can reclaim space.
 	if err := c.Unpin("pinned", "in-progress"); err != nil {
 		t.Fatal(err)
 	}
+	c.waitEvict()
 	if used, _ := c.Usage(); used != 4*sz {
 		t.Fatalf("used=%d after unpin, want %d", used, 4*sz)
 	}
