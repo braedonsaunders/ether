@@ -11,6 +11,14 @@ import (
 	"github.com/braedonsaunders/ether/internal/segcache"
 )
 
+// A file that could not be deleted is left alone for an hour. Then it
+// stops the sweep again, so that a write can retry it at capacity.
+const unlinkRetryAfter = time.Hour
+
+// So many stuck files does one admission pass. More of them means that
+// something is wrong with the whole directory.
+const maxStuckFiles = 8
+
 type evictionKey struct {
 	ns      *Namespace
 	id      string
@@ -22,6 +30,8 @@ type pendingUnlink struct {
 	lease       *os.File
 	partialLock chan struct{}
 	unlinked    bool
+
+	unlinkFailedAt *time.Time // belongs to the selected entry, protected by ns.mu
 }
 
 type evictionPass struct {
@@ -72,21 +82,30 @@ func (p *evictionPass) fileCandidates() ([]segcache.FileCandidate, error) {
 // succeeds. On shared mounts the old index and partial bodies also preserve
 // the charge for other processes while the volume lock is dropped.
 func (p *evictionPass) fileCandidatesExcept(protect *Namespace, digest string) ([]segcache.FileCandidate, error) {
+	// Only local entries keep their identity between admissions. Shared
+	// pools reload their index and partials from disk.
+	var now time.Time
+	if !p.cache.options.Shared {
+		now = p.cache.now()
+	}
+	recentFailure := func(at time.Time) bool {
+		return !p.cache.options.Shared && !at.IsZero() && now.Sub(at) < unlinkRetryAfter
+	}
 	var candidates []segcache.FileCandidate
 	for _, n := range p.cache.listNamespaces() {
 		n.mu.Lock()
 		busy := n.busyReadersLocked()
 		for h, e := range n.blobs {
 			key := evictionKey{ns: n, id: h}
-			if p.skip[key] || n.pendingBlobs[h] || (n == protect && (digest == "" || h == digest)) ||
-				fileDisposition(e, busy[h]) != fileIdle || e.Size == 0 {
+			if p.skip[key] || recentFailure(e.unlinkFailedAt) || n.pendingBlobs[h] ||
+				(n == protect && (digest == "" || h == digest)) || fileDisposition(e, busy[h]) != fileIdle || e.Size == 0 {
 				continue
 			}
 			candidates = append(candidates, p.candidate(key, e.LastOpen))
 		}
 		for id, pe := range n.partials {
 			key := evictionKey{ns: n, id: id, partial: true}
-			if p.skip[key] || pe.Size == 0 || n.partialDispositionLocked(id) != fileIdle {
+			if p.skip[key] || recentFailure(pe.unlinkFailedAt) || pe.Size == 0 || n.partialDispositionLocked(id) != fileIdle {
 				continue
 			}
 			candidates = append(candidates, p.candidate(key, pe.UpdatedAt))
@@ -114,12 +133,14 @@ func (p *evictionPass) candidate(key evictionKey, lastUsed int64) segcache.FileC
 					return 0, nil
 				}
 				kind, size = "write", entry.Size
+				unlink.unlinkFailedAt = &entry.unlinkFailedAt
 			} else {
 				entry := n.blobs[key.id]
 				if entry == nil || entry.Retained || n.pendingBlobs[key.id] || n.openCounts[key.id] > 0 {
 					return 0, nil
 				}
 				kind, size = "read", entry.Size
+				unlink.unlinkFailedAt = &entry.unlinkFailedAt
 			}
 			if n.cache.options.Shared {
 				lease, err := n.lease(kind, key.id, true)
@@ -194,7 +215,15 @@ func (p *evictionPass) finish() (int64, error) {
 			_ = os.Remove(n.partialMetaPath(u.id))
 		}
 		if !u.unlinked {
-			if u.partial {
+			if !p.cache.options.Shared {
+				at := p.cache.now()
+				n.mu.Lock()
+				*u.unlinkFailedAt = at
+				n.mu.Unlock()
+				p.cache.logger.Warn("remove cache file", "err", err)
+			}
+			if u.partial || !p.cache.options.Shared && len(p.skip) < maxStuckFiles {
+				// The same admission goes on to the next file.
 				if p.skip == nil {
 					p.skip = make(map[evictionKey]bool)
 				}

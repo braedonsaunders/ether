@@ -98,6 +98,8 @@ type partialEntry struct {
 	ID        string
 	Size      int64
 	UpdatedAt int64 // UnixNano
+
+	unlinkFailedAt time.Time // reopening or updating a partial replaces the entry
 }
 
 func hashPartialKey(key string) string {
