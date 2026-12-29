@@ -199,3 +199,57 @@ func TestPreviewCancelledDuringDiskSample(t *testing.T) {
 		t.Fatal("accepted cancelled picture")
 	}
 }
+
+func TestPreviewDiscardAndRemove(t *testing.T) {
+	for _, order := range []string{"remove-first", "picture-first", "stuck"} {
+		t.Run(order, func(t *testing.T) {
+			c := marginCacheT(t, true, 1000, 0)
+			mustPut(t, c, "film", 0, make([]byte, 10))
+			path := segPath(c, "film", 0)
+			st := c.segmentLock("film", 0)
+			st.Lock()
+			c.mu.Lock()
+			r := c.rels["film"]
+			r.users++
+			e := r.segs[0]
+			c.dropLocked(e)
+			switch order {
+			case "stuck":
+				c.finishDroppedLocked(e, false)
+			case "picture-first":
+				// Leave a linked file with no index entry, as before publication.
+				c.finishDroppedLocked(e, true)
+				c.beforeUnlink = func() {
+					if err := c.Remove("film"); err != nil {
+						t.Error(err)
+					}
+					if _, err := os.Stat(path); err != nil {
+						t.Error("Remove took the picture's file", err)
+					}
+				}
+			}
+			p := &previewWrite{rel: r, size: e.size}
+			err := c.discardPicture(st, p, path, false)
+			st.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if order == "picture-first" {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Error("discard left its own link")
+				}
+			} else if _, err := os.Stat(path); err != nil {
+				t.Error("discard took the removal's file", err)
+			}
+			c.mu.Lock()
+			if order == "remove-first" {
+				c.finishDroppedLocked(e, false)
+			}
+			c.releaseUseLocked(r)
+			c.mu.Unlock()
+			if err := c.Remove("film"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

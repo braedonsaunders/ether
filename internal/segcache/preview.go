@@ -327,6 +327,11 @@ func (c *Cache) placePreview(p *previewWrite, tmp string) error {
 // Keep the key registered, but let playback pass during the unlink.
 // The deleting count also keeps a directory scan from adopting the file.
 func (c *Cache) discardPicture(st keyLock[segmentKey], p *previewWrite, path string, retry bool) error {
+	// Remove may have claimed this link or already charged its failed unlink.
+	if _, stuck := c.stuck[stuckFile{p.rel.id, p.seg}]; p.rel.deleting[p.seg] > 0 || stuck && !retry {
+		c.mu.Unlock()
+		return nil
+	}
 	// Register under mu before Close can hand this path to a new cache.
 	c.previewUnlinks.Add(1)
 	defer c.previewUnlinks.Done()
