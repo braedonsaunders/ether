@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -77,6 +78,28 @@ func (c *waitStartedContext) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 
+// bodyReadConn tells when the client starts to read the answer to its first BODY.
+type bodyReadConn struct {
+	net.Conn
+	asked   atomic.Bool
+	once    sync.Once
+	reading chan struct{}
+}
+
+func (c *bodyReadConn) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte("BODY ")) {
+		c.asked.Store(true)
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *bodyReadConn) Read(b []byte) (int, error) {
+	if c.asked.Load() {
+		c.once.Do(func() { close(c.reading) })
+	}
+	return c.Conn.Read(b)
+}
+
 func TestWaitProviderBackoffWakesWhenIdleSocketReturns(t *testing.T) {
 	srv := nntptest.Start(t, nntptest.Options{Username: "u", Password: "p"})
 	wantA := []byte("first-article")
@@ -85,9 +108,9 @@ func TestWaitProviderBackoffWakesWhenIdleSocketReturns(t *testing.T) {
 	addSeg(t, srv, "wait@test", wantB)
 
 	var ipLocked atomic.Bool
-	inBody := make(chan struct{})
+	reading := make(chan struct{})
 	releaseBody := make(chan struct{})
-	var bodyOnce sync.Once
+	var first atomic.Bool
 	defer func() {
 		select {
 		case <-releaseBody:
@@ -101,7 +124,6 @@ func TestWaitProviderBackoffWakesWhenIdleSocketReturns(t *testing.T) {
 			return nntptest.Fault{Code: 481, Text: "max number of simultaneous IP addresses reached"}
 		}
 		if cmd == "BODY" && arg == "hold@test" {
-			bodyOnce.Do(func() { close(inBody) })
 			<-releaseBody
 		}
 		return nntptest.Fault{}
@@ -112,6 +134,13 @@ func TestWaitProviderBackoffWakesWhenIdleSocketReturns(t *testing.T) {
 		BackoffMin:        30 * time.Second,
 		BackoffMax:        time.Minute,
 		Retries:           0,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil || !first.CompareAndSwap(false, true) {
+				return c, err
+			}
+			return &bodyReadConn{Conn: c, reading: reading}, nil
+		},
 	})
 
 	// Exercise the idle handoff with one BODY worker and no speculative readers.
@@ -127,7 +156,8 @@ func TestWaitProviderBackoffWakesWhenIdleSocketReturns(t *testing.T) {
 		_, err := f.Body(context.Background(), "hold@test", nil, core.PriorityLive)
 		firstDone <- err
 	}()
-	<-inBody
+	// Not when the server has the BODY: the worker still needs latMu before it reads.
+	<-reading
 
 	// Lock out any new dial while the first connection is still active.
 	ipLocked.Store(true)
