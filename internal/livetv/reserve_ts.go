@@ -52,6 +52,10 @@ const (
 	// tsNoPicture is how long a new connection may go on without the start of a
 	// picture before it is entered with its sound.
 	tsNoPicture = time.Second
+	// tsSilence is how long a provider sends nothing before its clock may lie behind a hole,
+	// and tsRunning how many pictures in a row, less than a second apart, came before it.
+	tsSilence = time.Second
+	tsRunning = 10
 	// tsEnded is how long a stream is silent while others arrive before a
 	// reconnect forgets its times. Half a wrap away, past is future.
 	tsEnded      = 10 * time.Second
@@ -88,6 +92,10 @@ type tsSplicer struct {
 	heldFor time.Duration // how long the first of them has waited
 	pieceAt time.Duration // heldFor at the picture's last piece
 	fedAt   time.Time
+	running int           // pictures in a row, less than a second apart
+	silence time.Duration // for this long nothing came; until a picture tells what is missing
+	resumed time.Time     // when something came again
+	waiting []byte        // what came since, before that picture
 	// loose: the last picture went on without the start of the next one, so it
 	// may be cut short. Nothing is held until the next one starts, and a new
 	// connection that sends it again isn't taken to follow it.
@@ -193,6 +201,7 @@ func (s *tsSplicer) reconnect(dedupe bool) {
 	s.dedupe = dedupe
 	s.pend = s.pend[:0]
 	s.held, s.heldFor, s.pieceAt = s.held[:0], 0, 0
+	s.silence, s.waiting = 0, nil
 	s.synced = false
 	s.epoch++
 	s.seeking = true
@@ -264,6 +273,9 @@ func (s *tsSplicer) arrive(now time.Time) {
 		}
 		if s.seeking {
 			s.noPicture += step
+		}
+		if gap := now.Sub(s.fedAt); gap >= tsSilence && !s.seeking && s.silence == 0 && s.running >= tsRunning && s.fedAt.Sub(s.heard[s.lastVideo]) < tsSilence {
+			s.silence, s.resumed = gap, now
 		}
 	}
 	s.fedAt = now
@@ -348,6 +360,19 @@ func (s *tsSplicer) feed(p []byte, out []byte, at int64) ([]byte, []tsMark) {
 			s.loose = true
 		}
 	}
+	take := func(pkt []byte) {
+		if s.silence > 0 {
+			s.waiting = append(s.waiting, pkt...)
+			if !s.closeHole(pkt, commit) && len(s.waiting) < tsHeldLimit*tsPacket && s.fedAt.Sub(s.resumed) < tsSilence/2 {
+				return
+			}
+			s.silence, pkt = 0, s.waiting
+			s.waiting = nil
+		}
+		for ; len(pkt) > 0; pkt = pkt[tsPacket:] {
+			s.packet(pkt[:tsPacket], queue)
+		}
+	}
 	data := p
 	if len(s.pend) > 0 {
 		need := tsPacket - len(s.pend)
@@ -359,7 +384,7 @@ func (s *tsSplicer) feed(p []byte, out []byte, at int64) ([]byte, []tsMark) {
 		pkt := s.pend
 		data = p[need:]
 		if pkt[0] == 0x47 {
-			s.packet(pkt, queue)
+			take(pkt)
 		} else {
 			s.synced = false
 		}
@@ -383,7 +408,7 @@ func (s *tsSplicer) feed(p []byte, out []byte, at int64) ([]byte, []tsMark) {
 			s.pend = append(s.pend[:0], data...)
 			break
 		}
-		s.packet(data[:tsPacket], queue)
+		take(data[:tsPacket])
 		data = data[tsPacket:]
 	}
 	return out, marks
@@ -464,7 +489,7 @@ func (s *tsSplicer) packet(in []byte, queue func([]byte, bool)) {
 			return
 		}
 	}
-	if s.epoch > 0 && s.tsOff != 0 {
+	if s.tsOff != 0 {
 		s.shift(pkt, pl)
 	}
 	if s.pesPIDs[id] && !s.monotonic(pkt, pl, id, pusi) {
@@ -550,6 +575,40 @@ func (s *tsSplicer) seek(pkt []byte, pl, id int, pusi, key bool, queue func([]by
 	}
 	for _, psi := range append(append([][]byte{}, s.pat...), s.pmt...) {
 		queue(append([]byte(nil), psi...), false)
+	}
+	return true
+}
+
+// closeHole reports the first picture after a silence of the provider. If its time lies
+// behind a hole, because what belongs into the silence is never sent, everything from the
+// silence on moves back by what is missing, at most by the silence itself. A player would
+// wait that long a second time: the piece over the hole is as long as the silence was.
+func (s *tsSplicer) closeHole(pkt []byte, commit func()) bool {
+	if pid(pkt) != s.lastVideo || pkt[1]&0x40 == 0 {
+		return false
+	}
+	pts, dts := pesTimes(pkt, payloadAt(pkt))
+	if dts < 0 {
+		dts = pts
+	}
+	if dts < 0 {
+		return false
+	}
+	missing := func() int64 {
+		return (readTS(pkt[dts:]) + s.tsOff - s.lastDTS[s.lastVideo] - s.stepOf(s.lastVideo) + 2*tsWrap) % tsWrap
+	}
+	if hole := missing(); hole < tsClockHz || hole > tsWrap/2 {
+		return true
+	}
+	commit() // the picture before the silence
+	hole := missing()
+	if hole < tsClockHz || hole > tsWrap/2 {
+		return true
+	}
+	s.tsOff = (s.tsOff - min(hole, int64(s.silence/time.Millisecond)*tsClockHz/1000) + tsWrap) % tsWrap
+	s.running = -1 // pictures that go on this far apart are no holes
+	for p, v := range s.lastDTS {
+		s.guard[p] = (v + s.stepOf(p)) % tsWrap
 	}
 	return true
 }
@@ -991,10 +1050,16 @@ func (s *tsSplicer) observe(pkt []byte, video bool) (anew bool) {
 			if id == s.clockPID && s.soundPIDs[id] {
 				s.soundRun += d
 			}
+			if video {
+				s.running++
+			}
 			if video && s.haveOrig && id == s.lastVideo && d >= 900 && d <= 9000 {
 				s.frameDur = d
 			}
 		} else {
+			if video {
+				s.running = 0
+			}
 			anew = video && s.soundRun > tsClockHz/2 && d > 9*tsClockHz && d < tsWrap-tsClockHz/2
 		}
 	}
