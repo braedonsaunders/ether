@@ -317,8 +317,8 @@ func TestPluginStreamRedirectStopsAndHidesURLs(t *testing.T) {
 }
 
 func TestPluginStreamRedirectProxyDNS(t *testing.T) {
-	t.Setenv("NO_PROXY", "bypass.edge.example")
 	t.Setenv("no_proxy", "")
+	t.Setenv("NO_PROXY", "bypass.edge.example") // last: Windows knows only one of the two names
 	previous := egress.Current()
 	t.Cleanup(func() { egress.Set(previous) })
 	var proxyRequests, startLookups, privateLookups, bypassLookups atomic.Int64
