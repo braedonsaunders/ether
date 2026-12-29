@@ -78,53 +78,55 @@ func TestSweepCountsWholeFiles(t *testing.T) {
 	} {
 		for _, policy := range sweepPolicies {
 			t.Run(fmt.Sprintf("%d%% files/%s", tc.files, policy.Mode), func(t *testing.T) {
-				c := openIndexed(t, budget)
-				c.SetPolicy(policy)
-				pool := attachFiles(c, tc.files*budget/100)
-				last := tc.start*budget/100/size - 1
-				for seg := range int(last) {
-					mustPut(t, c, "film", seg, make([]byte, size))
-				}
-				c.waitEvict()
-				if got := segmentBytes(c); got != last*size {
-					t.Fatalf("swept before the start: %d bytes of segments, want %d", got, last*size)
-				}
-				signals := c.evictReq.Load()
-				mustPut(t, c, "film", int(last), make([]byte, size))
-				c.waitEvict()
-				if tc.files > 0 && tc.start != tc.goal {
-					if got := segmentBytes(c); got != tc.start*budget/100 || c.AdmissibleRoom() != 0 {
-						t.Fatalf("swept past an older file: %d bytes of segments", got)
+				synctest.Test(t, func(t *testing.T) {
+					c := openIndexed(t, budget)
+					c.SetPolicy(policy)
+					pool := attachFiles(c, tc.files*budget/100)
+					last := tc.start*budget/100/size - 1
+					for seg := range int(last) {
+						mustPut(t, c, "film", seg, make([]byte, size))
 					}
-					// Once the file is used again, the segments are older.
-					pool.mu.Lock()
-					pool.recent = true
-					pool.mu.Unlock()
-					c.evictWorkerPass()
-				}
-				if got := segmentBytes(c); got != tc.goal*budget/100 {
-					t.Errorf("%d bytes of segments left, want %d", got, tc.goal*budget/100)
-				}
-				if tc.start == tc.goal {
-					if c.evictReq.Load() != 0 {
-						t.Error("files at or above the high mark woke the worker")
+					synctest.Wait() // the worker is done
+					if got := segmentBytes(c); got != last*size {
+						t.Fatalf("swept before the start: %d bytes of segments, want %d", got, last*size)
 					}
-				} else {
-					if got := c.evictReq.Load(); got != signals+1 {
-						t.Errorf("%d signals for one sweep", got-signals)
+					signals := c.evictReq.Load()
+					mustPut(t, c, "film", int(last), make([]byte, size))
+					synctest.Wait() // the worker is done
+					if tc.files > 0 && tc.start != tc.goal {
+						if got := segmentBytes(c); got != tc.start*budget/100 || c.AdmissibleRoom() != 0 {
+							t.Fatalf("swept past an older file: %d bytes of segments", got)
+						}
+						// Once the file is used again, the segments are older.
+						pool.mu.Lock()
+						pool.recent = true
+						pool.mu.Unlock()
+						c.evictWorkerPass()
 					}
-					want := highWatermark(budget) - 1 - segmentBytes(c) - pool.bytes.Load()
-					if got := c.AdmissibleRoom(); got != want || got <= 0 {
-						t.Errorf("room %d after the sweep, want %d", got, want)
+					if got := segmentBytes(c); got != tc.goal*budget/100 {
+						t.Errorf("%d bytes of segments left, want %d", got, tc.goal*budget/100)
 					}
-					if !c.Has("film", int(last)) || c.Has("film", 0) {
-						t.Error("the sweep did not take the oldest segments")
+					if tc.start == tc.goal {
+						if c.evictReq.Load() != 0 {
+							t.Error("files at or above the high mark woke the worker")
+						}
+					} else {
+						if got := c.evictReq.Load(); got != signals+1 {
+							t.Errorf("%d signals for one sweep", got-signals)
+						}
+						want := highWatermark(budget) - 1 - segmentBytes(c) - pool.bytes.Load()
+						if got := c.AdmissibleRoom(); got != want || got <= 0 {
+							t.Errorf("room %d after the sweep, want %d", got, want)
+						}
+						if !c.Has("film", int(last)) || c.Has("film", 0) {
+							t.Error("the sweep did not take the oldest segments")
+						}
 					}
-				}
-				if pool.evicted.Load() != 0 {
-					t.Error("the marks evicted a whole file")
-				}
-				checkInvariants(t, c)
+					if pool.evicted.Load() != 0 {
+						t.Error("the marks evicted a whole file")
+					}
+					checkInvariants(t, c)
+				})
 			})
 		}
 	}
