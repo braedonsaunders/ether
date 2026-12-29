@@ -34,6 +34,7 @@ import { WatchTogether } from "./WatchTogether";
 import { MIN_LOCAL_PASSWORD } from "./SignInMethods";
 import { Account, viewerDisplayName, type Viewer } from "./Account";
 import { PortalError, request } from "./portal-request";
+import { NewPasswordFields, ResetPassword } from "./ResetPassword";
 
 const SESSION_KEY = "ether.viewerPortal";
 const CODE_LENGTH = 6;
@@ -140,6 +141,7 @@ export default function Me() {
   const [pinURL, setPinURL] = useState("");
   const [inviteSecret, setInviteSecret] = useState("");
   const [inviteUnavailable, setInviteUnavailable] = useState(false);
+  const [resetSecret, setResetSecret] = useState("");
   const cancelled = useRef(false);
   const codeRef = useRef<HTMLInputElement>(null);
   const submitted = useRef("");
@@ -157,8 +159,10 @@ export default function Me() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.hash.slice(1));
     const secret = params.get("invite");
-    if (secret) {
-      setInviteSecret(secret);
+    const reset = params.get("reset");
+    if (secret || reset) {
+      if (secret) setInviteSecret(secret);
+      else if (reset) setResetSecret(reset);
       window.history.replaceState(
         window.history.state,
         "",
@@ -331,14 +335,15 @@ export default function Me() {
   const localOn = methods?.includes("local") ?? false;
   const plexOn = methods?.includes("plex") ?? false;
   const inviting = Boolean(inviteSecret);
-  const settingUp = !inviting && Boolean(token && viewer?.needsSignInSetup);
-  const signedIn = !inviting && !settingUp && Boolean(token && viewer);
+  const resetting = Boolean(resetSecret);
+  const settingUp = !inviting && !resetting && Boolean(token && viewer?.needsSignInSetup);
+  const signedIn = !inviting && !resetting && !settingUp && Boolean(token && viewer);
   const detail = approved ? approvalDetail(approved.device ?? "", approved.app ?? "") : "";
   const heading = inviting
     ? inviteUnavailable
       ? t("Invite link")
       : t("You're invited")
-    : settingUp
+    : settingUp || resetting
       ? t("Choose your password")
       : code
         ? t("Approve a TV")
@@ -347,7 +352,7 @@ export default function Me() {
     ? inviteUnavailable
       ? ""
       : t("You were invited to watch on this server. Accept to create your account.")
-    : settingUp
+    : settingUp || resetting
       ? t("You'll use it to sign in here and in the Jellyfin and Emby apps.")
       : code
         ? t("Sign in to approve the TV showing {code}.", { code })
@@ -586,6 +591,23 @@ export default function Me() {
                 </button>
               </p>
             </div>
+          ) : resetting ? (
+            <ResetPassword
+              secret={resetSecret}
+              onSignIn={() => setResetSecret("")}
+              onDone={(name, session) => {
+                // A different viewer may have been signed in on this browser.
+                signOut();
+                if (session) sessionStorage.setItem(SESSION_KEY, session);
+                setToken(session);
+                setResetSecret("");
+                setMessage(
+                  t("All set. Next time, sign in with {username} and your password.", {
+                    username: name,
+                  }),
+                );
+              }}
+            />
           ) : settingUp && viewer ? (
             methods === null ? (
               <p role="status">{t("Loading…")}</p>
@@ -685,7 +707,7 @@ export default function Me() {
           ) : (
             <p role="status">{t("Loading…")}</p>
           )}
-          {token && !inviting && !settingUp ? (
+          {token && !inviting && !resetting && !settingUp ? (
             <Button variant="ghost" type="button" className="w-full" onClick={signOut}>
               {t("Sign out")}
             </Button>
@@ -735,7 +757,6 @@ function FirstPassword({
   }, []);
 
   const tooShort = password !== "" && password.length < MIN_LOCAL_PASSWORD;
-  const mismatch = confirm !== "" && confirm !== password;
 
   async function save(e: FormEvent) {
     e.preventDefault();
@@ -817,37 +838,12 @@ function FirstPassword({
               required
             />
           </div>
-          <div className="space-y-2">
-            <Label htmlFor="setup-password">{t("New password")}</Label>
-            <PasswordInput
-              id="setup-password"
-              autoComplete="new-password"
-              aria-invalid={tooShort || undefined}
-              value={password}
-              onChange={(e) => setPassword(e.currentTarget.value)}
-              autoFocus
-              required
-            />
-            <p className={tooShort ? "text-xs text-danger" : "text-xs text-fg-muted"}>
-              {t("Use at least 12 characters.")}
-            </p>
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="setup-confirm">{t("Confirm new password")}</Label>
-            <PasswordInput
-              id="setup-confirm"
-              autoComplete="new-password"
-              aria-invalid={mismatch || undefined}
-              value={confirm}
-              onChange={(e) => setConfirm(e.currentTarget.value)}
-              required
-            />
-            {mismatch ? (
-              <p role="alert" className="text-xs text-danger">
-                {t("Passwords do not match.")}
-              </p>
-            ) : null}
-          </div>
+          <NewPasswordFields
+            password={password}
+            confirm={confirm}
+            onPassword={setPassword}
+            onConfirm={setConfirm}
+          />
           <Button
             type="submit"
             className="w-full"

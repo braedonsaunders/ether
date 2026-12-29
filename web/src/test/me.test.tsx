@@ -324,6 +324,69 @@ it("keeps invite onboarding ahead of TV approval across a reload", async () => {
   window.history.replaceState(null, "", "/");
 });
 
+it("lets a viewer choose a new password from a reset link", async () => {
+  window.history.replaceState(null, "", "/ether/me#reset=secret-reset");
+  sessionStorage.setItem("ether.viewerPortal", "someone-else");
+  const fetchMock = portalFetch((url, init) => {
+    if (url.endsWith("/me/password/reset")) {
+      const body = JSON.parse(String(init?.body)) as { secret: string; password?: string };
+      expect(body.secret).toBe("secret-reset");
+      expect((init?.headers as Record<string, string>).Authorization).toBeUndefined();
+      return new Response(
+        JSON.stringify(
+          body.password ? { username: "sam", token: "reset-grant" } : { username: "sam" },
+        ),
+      );
+    }
+    if (url.endsWith("/ether/api/me"))
+      return new Response(
+        JSON.stringify({ id: 2, username: "sam", title: "Sam Rivera", needsSignInSetup: false }),
+      );
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  renderPortal();
+  expect(window.location.hash).toBe("");
+  expect(await screen.findByRole("heading", { name: "Choose your password" })).toBeInTheDocument();
+  expect(await screen.findByLabelText("Username")).toHaveValue("sam");
+  fireEvent.change(screen.getByLabelText("New password"), {
+    target: { value: "a-long-enough-password" },
+  });
+  expect(screen.getByRole("button", { name: "Save and continue" })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("Confirm new password"), {
+    target: { value: "a-long-enough-password" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save and continue" }));
+  expect(await screen.findByLabelText("Enter the code shown on your TV")).toBeInTheDocument();
+  expect(
+    screen.getByText("All set. Next time, sign in with sam and your password."),
+  ).toBeInTheDocument();
+  expect(sessionStorage.getItem("ether.viewerPortal")).toBe("reset-grant");
+  window.history.replaceState(null, "", "/");
+});
+
+it("says when a reset link no longer works", async () => {
+  window.history.replaceState(null, "", "/ether/me#reset=old-reset");
+  vi.stubGlobal(
+    "fetch",
+    portalFetch((url) => {
+      if (url.endsWith("/me/password/reset"))
+        return new Response(JSON.stringify({ error: { code: "reset_unavailable" } }), {
+          status: 401,
+        });
+    }),
+  );
+  renderPortal();
+  expect(
+    await screen.findByText(
+      "This reset link has already been used or has expired. Ask the person who sent it for a new one.",
+    ),
+  ).toBeInTheDocument();
+  expect(screen.queryByLabelText("New password")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+  expect(await screen.findByRole("heading", { name: "Sign in" })).toBeInTheDocument();
+  window.history.replaceState(null, "", "/");
+});
+
 it("renders Watch together on the TV & apps tab when available", async () => {
   sessionStorage.setItem("ether.viewerPortal", "viewer-grant");
   vi.stubGlobal(

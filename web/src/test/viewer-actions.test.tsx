@@ -60,6 +60,16 @@ describe("Viewer Actions menu", () => {
     expect(calls(fake, "POST", "/users/2/invite")).toHaveLength(1);
   });
 
+  it("shows a password reset link with a copy button", async () => {
+    const { fake } = renderApp("/viewers/2/overview");
+    await openActions();
+    await pick("Send password reset link");
+    expect(await screen.findByText(/reset=mock-secret/, {}, WAIT)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Copy link/ })).toBeInTheDocument();
+    expect(calls(fake, "POST", "/users/2/password-link")).toHaveLength(1);
+    expect(calls(fake, "POST", "/users/2/invite")).toHaveLength(0);
+  });
+
   it("approves a 6-character TV code for the viewer", async () => {
     const { fake } = renderApp("/viewers/2/overview");
     await openActions();
@@ -201,6 +211,7 @@ describe("Viewer Actions menu", () => {
     expect(screen.queryByRole("menuitem", { name: "Remove viewer" })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: "Merge into another viewer" })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: "Send invite link" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Send password reset link" })).toBeNull();
     expect(
       screen.queryByRole("menuitem", { name: "Copy settings from another viewer" }),
     ).toBeNull();
@@ -217,6 +228,7 @@ describe("Viewer Actions menu", () => {
     expect(screen.queryByRole("menuitem", { name: "Remove viewer" })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: "Merge into another viewer" })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: "Send invite link" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Send password reset link" })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: "Reset password" })).toBeNull();
     expect(screen.getByRole("menuitem", { name: "Approve a TV code" })).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: "Sign out everywhere" })).toBeInTheDocument();

@@ -172,6 +172,49 @@ func TestLocalOwnerAndPortalIsolation(t *testing.T) {
 	if _, err := users.Authenticate(ctx, v.Token); err != core.ErrUnauthorized {
 		t.Fatalf("Plex accepted portal: %v", err)
 	}
+
+	resetLink := func() *httptest.ResponseRecorder {
+		r := req("POST", "/ether/api/users/22/password-link", `{}`)
+		r.Header.Set("Authorization", "Bearer "+ownerGrant)
+		return serve(h, r)
+	}
+	if res = resetLink(); res.Code != 409 || !strings.Contains(res.Body.String(), "no_local_sign_in") {
+		t.Fatalf("reset link without a password: %d %s", res.Code, res.Body)
+	}
+	if err := local.UpsertPassword(ctx, 22, "viewer", "first-password-1"); err != nil {
+		t.Fatal(err)
+	}
+	r = req("POST", "/ether/api/users/22/password-link", `{}`)
+	r.Header.Set("Authorization", "Bearer "+v.Token)
+	if res = serve(h, r); res.Code != 401 {
+		t.Fatalf("viewer made a reset link: %d", res.Code)
+	}
+	if res = resetLink(); res.Code != 200 {
+		t.Fatalf("reset link: %d %s", res.Code, res.Body)
+	}
+	decode(t, res, &invite)
+	secret, found := strings.CutPrefix(invite.URL, "/ether/me#reset=")
+	if !found {
+		t.Fatalf("reset link has no fragment: %s", invite.URL)
+	}
+	res = serve(h, req("POST", "/ether/api/me/password/reset", `{"secret":"`+secret+`"}`))
+	if res.Code != 200 || !strings.Contains(res.Body.String(), `"username":"viewer"`) || strings.Contains(res.Body.String(), "token") {
+		t.Fatalf("reset lookup: %d %s", res.Code, res.Body)
+	}
+	if res = serve(h, req("POST", "/ether/api/me/password/reset", `{"secret":"`+secret+`","password":"short"}`)); res.Code != 400 {
+		t.Fatalf("short password: %d %s", res.Code, res.Body)
+	}
+	res = serve(h, req("POST", "/ether/api/me/password/reset", `{"secret":"`+secret+`","password":"second-password-2"}`))
+	if res.Code != 200 {
+		t.Fatalf("reset: %d %s", res.Code, res.Body)
+	}
+	decode(t, res, &v)
+	if u, err := grants.Resolve(ctx, "viewer-portal", v.Token); err != nil || u.ID != 22 {
+		t.Fatalf("reset did not sign in: %v %v", u, err)
+	}
+	if res = serve(h, req("POST", "/ether/api/me/password/reset", `{"secret":"`+secret+`","password":"third-password-3"}`)); res.Code != 401 || !strings.Contains(res.Body.String(), "reset_unavailable") {
+		t.Fatalf("reset link reuse: %d %s", res.Code, res.Body)
+	}
 }
 
 func TestBootstrapPlexSignInAfterUnclaim(t *testing.T) {

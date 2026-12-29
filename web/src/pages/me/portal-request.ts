@@ -48,6 +48,10 @@ function failureMessage(status: number, code: string | undefined): string {
     return t(
       "This invite link has already been used or has expired. Ask the person who sent it for a new one.",
     );
+  if (code === "reset_unavailable")
+    return t(
+      "This reset link has already been used or has expired. Ask the person who sent it for a new one.",
+    );
   if (code === "used")
     return t(
       "This code has already been used to sign in a device. If the TV still isn't signed in, start again on the TV to get a new code.",

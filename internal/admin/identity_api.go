@@ -575,6 +575,66 @@ func (h *Handler) handleInviteRedeem(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]string{"token": token})
 }
 
+// handlePasswordReset serves a reset link. Without a password it names the
+// account the link is for; with one it saves the password and signs in.
+func (h *Handler) handlePasswordReset(w http.ResponseWriter, r *http.Request) {
+	if !csrfOK(r) {
+		writeError(w, 403, "csrf", "request rejected")
+		return
+	}
+	if h.deps.LocalIdentity == nil || h.deps.IdentityGrants == nil || h.deps.IdentityLimiter == nil {
+		writeError(w, 503, "unavailable", "unavailable")
+		return
+	}
+	ip, _ := identity.ClientNet(r, h.proxyPrefixes()...)
+	ok, err := h.deps.IdentityLimiter.Allow(identity.WithRateLimitApp(r.Context(), "Ether viewer portal"), "password-reset", ip)
+	if err != nil || !ok {
+		writeError(w, 429, "rate_limit", "try again later")
+		return
+	}
+	var body struct {
+		Secret   string  `json:"secret"`
+		Password *string `json:"password"`
+	}
+	if decodeJSON(r, &body) != nil {
+		writeError(w, 400, "invalid", "invalid request")
+		return
+	}
+	if body.Password == nil {
+		username, err := h.deps.LocalIdentity.PasswordResetUsername(r.Context(), body.Secret, time.Now())
+		if err != nil {
+			writePasswordResetError(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]string{"username": username})
+		return
+	}
+	viewerID, identityID, username, err := h.deps.LocalIdentity.ResetPassword(r.Context(), body.Secret, *body.Password, time.Now())
+	if err != nil {
+		writePasswordResetError(w, err)
+		return
+	}
+	token, err := h.deps.IdentityGrants.IssueLogin(r.Context(), viewerID, &identityID, "viewer-portal", core.Device{Client: "Ether browser"})
+	if err != nil {
+		// The password is saved; the viewer can sign in with it.
+		writeJSON(w, 200, map[string]string{"username": username})
+		return
+	}
+	h.emitLoginSucceeded(viewerID, username, "password_reset", "Ether browser", "Web", ip.String())
+	writeJSON(w, 200, map[string]string{"username": username, "token": token})
+}
+
+func writePasswordResetError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, core.ErrUnauthorized):
+		writeError(w, 401, "reset_unavailable", "invalid reset link")
+	case errors.Is(err, identity.ErrPasswordTooShort):
+		writePasswordError(w, err, "could not set password")
+	default:
+		writeError(w, 503, "unavailable", "unavailable")
+	}
+}
+
 func (h *Handler) ownerIdentityManagement(w http.ResponseWriter, r *http.Request) {
 	access, _ := RequestAccess(r.Context())
 	if !access.Owner || h.deps.LocalIdentity == nil || h.deps.IdentityGrants == nil {
@@ -627,6 +687,18 @@ func (h *Handler) ownerIdentityManagement(w http.ResponseWriter, r *http.Request
 			return
 		}
 		writeJSON(w, 200, map[string]bool{"ok": true})
+	case strings.HasSuffix(r.URL.Path, "/password-link"):
+		secret, e := h.deps.LocalIdentity.CreatePasswordReset(r.Context(), id, time.Now())
+		switch {
+		case errors.Is(e, identity.ErrNoLocalSignIn):
+			writeError(w, 409, "no_local_sign_in", "this viewer has no password to reset; send an invite link instead")
+		case errors.Is(e, core.ErrUnauthorized):
+			writeError(w, 400, "invalid", "a reset link cannot be made for this viewer")
+		case e != nil:
+			writeError(w, 503, "unavailable", "could not create the reset link")
+		default:
+			writeJSON(w, 200, map[string]string{"url": h.passwordResetURL(secret)})
+		}
 	case strings.HasSuffix(r.URL.Path, "/invite"):
 		if h.deps.Invites == nil {
 			writeError(w, 503, "unavailable", "unavailable")

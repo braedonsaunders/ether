@@ -11237,6 +11237,12 @@ export function createFakeServer(opts: FakeOptions = {}) {
         if (target.isOwner) return err(403, "forbidden", "The owner needs no invite.");
         return json({ url: "/ether/me#invite=mock-secret" });
       }
+      if (seg[2] === "password-link" && method === "POST") {
+        if (!target || state.removedViewers.has(id)) return err(404, "not_found", "no such viewer");
+        if (target.isOwner)
+          return err(400, "invalid", "a reset link cannot be made for this viewer");
+        return json({ url: "/ether/me#reset=mock-secret" });
+      }
       if (!seg[2] && method === "GET") {
         const user = state.users.find((u) => u.id === id);
         if (!user || state.removedViewers.has(id)) return err(404, "not_found", "no such user");

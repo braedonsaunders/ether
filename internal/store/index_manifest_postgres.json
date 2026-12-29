@@ -313,6 +313,7 @@
 {"name":"identity_invites_expiry","table":"identity_invites","def":"ON identity_invites USING btree (expires)"},
 {"name":"identity_links_local_viewer","table":"identity_links","def":"ON identity_links USING btree (viewer_id) WHERE (provider = 'local'::text)"},
 {"name":"identity_links_viewer","table":"identity_links","def":"ON identity_links USING btree (viewer_id)"},
+{"name":"identity_password_resets_expiry","table":"identity_password_resets","def":"ON identity_password_resets USING btree (expires)"},
 {"name":"identity_quickconnect_expiry","table":"identity_quickconnect","def":"ON identity_quickconnect USING btree (expires)"},
 {"name":"identity_quickconnect_replay_expiry","table":"identity_quickconnect","def":"ON identity_quickconnect USING btree (replay_until) WHERE (replay_token \u003c\u003e ''::text)"},
 {"name":"identity_rate_buckets_namespace_window","table":"identity_rate_buckets","def":"ON identity_rate_buckets USING btree (namespace, window_start)"},

@@ -16,6 +16,8 @@ func matrixConsolePortalScenarios() []Step {
 			Body: `{"username":"matrix-console-scratch","password":"Matrix-local-002-fixture"}`, Discover: discoverConsoleScratchPortalToken},
 		{Name: "fixture create portal invitation", Method: http.MethodPost, Path: "/me/invite", Headers: portal, Discover: discoverConsoleInvite},
 		{Name: "fixture redeem portal invitation", Method: http.MethodPost, Path: "/me/invite/redeem", Body: `{"secret":"{consolePortalInvite}"}`, Discover: discoverConsoleScratchPortalToken},
+		{Name: "fixture create viewer reset link", Method: http.MethodPost, Path: "/users/{consoleScratchViewer}/password-link", Discover: discoverConsoleReset},
+		{Name: "fixture look up portal reset link", Method: http.MethodPost, Path: "/me/password/reset", Body: `{"secret":"{consolePortalReset}"}`},
 		{Name: "fixture set portal episode alerts", Method: http.MethodPost, Path: "/me/favorite-episode-alert", Headers: portal, Body: `{"enabled":false}`},
 		{Name: "fixture set portal contact info", Method: http.MethodPut, Path: "/me/contact-info", Headers: portal, Body: `{"email":"viewer@example.com"}`},
 		{Name: "fixture set portal favorites mirror", Method: http.MethodPost, Path: "/me/favorites-mirror", Headers: portal, Body: `{"enabled":true}`},
@@ -39,13 +41,21 @@ func discoverConsoleScratchPortalToken(vars map[string]string, body []byte) {
 }
 
 func discoverConsoleInvite(vars map[string]string, body []byte) {
+	discoverConsoleLink(vars, body, "invite", "consolePortalInvite")
+}
+
+func discoverConsoleReset(vars map[string]string, body []byte) {
+	discoverConsoleLink(vars, body, "reset", "consolePortalReset")
+}
+
+func discoverConsoleLink(vars map[string]string, body []byte, fragmentKey, name string) {
 	var response struct {
 		URL string `json:"url"`
 	}
 	if json.Unmarshal(body, &response) == nil {
 		if u, err := url.Parse(response.URL); err == nil {
 			if fragment, err := url.ParseQuery(u.Fragment); err == nil {
-				setOnce(vars, "consolePortalInvite", fragment.Get("invite"))
+				setOnce(vars, name, fragment.Get(fragmentKey))
 			}
 		}
 	}

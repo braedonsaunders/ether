@@ -118,6 +118,10 @@ func (l *Local) upsertPassword(ctx context.Context, viewerID int64, username, pa
 	if n != 1 {
 		return core.ErrUnauthorized
 	}
+	// A password chosen since ends any reset link sent before it.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM identity_password_resets WHERE viewer_id=?`, viewerID); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 

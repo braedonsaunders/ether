@@ -198,6 +198,13 @@ func (h *Handler) inviteURL(secret string) string {
 	return "/ether/me#invite=" + secret
 }
 
+func (h *Handler) passwordResetURL(secret string) string {
+	if portal := h.publishedPortalURL(); portal != "" {
+		return portal + "#reset=" + secret
+	}
+	return "/ether/me#reset=" + secret
+}
+
 func localConsoleHost(host string) bool {
 	h := strings.TrimSpace(strings.Trim(host, "[]"))
 	if h == "" {
