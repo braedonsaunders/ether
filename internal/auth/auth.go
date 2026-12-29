@@ -590,7 +590,7 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 	// A downgraded server can see a token again without clearing its mark.
 	// Start a fresh confirmation window, including for peers sharing this DB.
 	if _, err := db.ExecContext(ctx, `UPDATE auth_tokens SET plex_missing_since=NULL, plex_missing_owner=NULL WHERE plex_missing_since IS NOT NULL`); err != nil {
-		return nil, err
+		s.log.Warn("could not restart Plex token confirmation", "err", err)
 	}
 	if err := backfillPlexLinks(ctx, db); err != nil {
 		return nil, err

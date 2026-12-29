@@ -101,3 +101,20 @@ func TestFriendTokenConfirmation(t *testing.T) {
 	observe(s, all[:1], false)
 	check(s, false)
 }
+
+func TestTokenMarkCleanupFailureAllowsStartup(t *testing.T) {
+	s, _, _ := setup(t)
+	defer s.Close()
+	if _, err := s.db.Exec(`UPDATE auth_tokens SET plex_missing_owner=42, plex_missing_since=1 WHERE source='friend'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`CREATE TRIGGER fail_cleanup BEFORE UPDATE OF plex_missing_since ON auth_tokens
+ BEGIN SELECT RAISE(ABORT, 'cleanup unavailable'); END`); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := New(t.Context(), s.db, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.Close()
+}
