@@ -1070,7 +1070,11 @@ func (s *Service) LiveVideoEncoded(id string) (bool, error) {
 		relay := ss.owned.relay
 		relay.mu.Lock()
 		defer relay.mu.Unlock()
-		return !relay.dec.VideoCopy, nil
+		// An audio-only source carries VideoCopy=false because there is no
+		// video stream to copy; it never counts as a video encode
+		// (Decision.EncodesVideo), so a direct audio live stream is not
+		// reported to clients as a video transcode.
+		return relay.dec.EncodesVideo(relay.info), nil
 	}
 	return false, nil
 }

@@ -50,7 +50,11 @@ func (s *Service) relayPlan(ss *session, info core.MediaInfo) (dec core.Decision
 		}
 	}
 	canSteady := !ss.copyFirst && (ss.steadyRefused == "" || ss.steadyRefused == steadyRefusedCopy)
-	steady = videoEncode && !ss.caps.LiveRecoveryEncode && canSteady && s.screenStyle(ss.info.Channel, false) != "error" && !dec.VideoCopy && s.canEscalateSteady(info)
+	// Steady is the shared video encoder: it only applies to a decision that
+	// re-encodes a video stream. An audio-only source carries VideoCopy=false
+	// because there is no video stream to copy, and must stay on its own
+	// relay instead of escalating into a video broadcast.
+	steady = videoEncode && !ss.caps.LiveRecoveryEncode && canSteady && s.screenStyle(ss.info.Channel, false) != "error" && dec.EncodesVideo(info) && s.canEscalateSteady(info)
 	if relayTSOnly(ss.caps) {
 		dec.Container = "mpegts"
 	} else if broadcastUsesFMP4(ss.caps) {
