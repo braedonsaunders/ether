@@ -4,6 +4,8 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Issue #410: a Plex client that went silent (app backgrounded) kept its
@@ -77,5 +79,39 @@ func TestSegmentFetchRetainsSilentTimeline(t *testing.T) {
 	expired := f.srv.expirePlaybackActivities(fake.lastAccess.Add(3*time.Minute+time.Second), 3*time.Minute)
 	if len(expired) != 1 {
 		t.Fatalf("idle entries = %d", len(expired))
+	}
+}
+
+// The broker owns a remote encoder that is stopping or not yet running without
+// having a session to show for it. The janitor has no recover: reading that
+// missing session's last access took the whole server down.
+func TestExpiryToleratesOwnedEncoderWithoutSession(t *testing.T) {
+	remote := &recordedPlexEncoder{sessions: map[string]core.HLSSession{}}
+	f := newFixture(withTestEncoder(remote))
+	defer f.srv.Close()
+	h := []string{"X-Plex-Client-Identifier", "phone", "X-Plex-Session-Identifier", "play-remote"}
+	for _, path := range []string{"decision?", "start.m3u8?"} {
+		if r := f.get(t, "/video/:/transcode/universal/"+path+issue94Query("trans-remote", 3000), h...); r.Code != 200 {
+			t.Fatalf("%s %d", path, r.Code)
+		}
+	}
+	if r := f.get(t, "/:/timeline?ratingKey=1000000000000550&state=playing&time=1000", h...); r.Code != 200 {
+		t.Fatalf("timeline %d", r.Code)
+	}
+	if _, ok := remote.sessions["trans-remote"]; !ok {
+		t.Fatal("play did not start on the remote encoder")
+	}
+	remote.sessions["trans-remote"] = nil
+	if hs, owned := f.srv.plexHLSSession("trans-remote"); !owned || hs != nil {
+		t.Fatal("want an owned encoder without a session")
+	}
+
+	expired := f.srv.expirePlaybackActivities(fixedNow.Add(3*time.Minute+time.Second), 3*time.Minute)
+	if len(expired) != 1 {
+		t.Fatalf("expired entries = %d, want 1", len(expired))
+	}
+	f.srv.endExpiredEntry(expired[0])
+	if remote.stops != 1 {
+		t.Fatalf("remote encoder stops = %d, want 1", remote.stops)
 	}
 }
