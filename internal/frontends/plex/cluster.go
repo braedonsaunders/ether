@@ -491,7 +491,7 @@ func (s *Server) expirePlaybackActivities(now time.Time, ttl time.Duration) []pl
 			if !ok || (e.client.SessionID != "" && binding.playbackID != "" && binding.playbackID != e.client.SessionID) {
 				continue
 			}
-			if hls, ok := s.plexHLSSession(id); ok && hls.LastAccess().After(last) {
+			if hls, ok := s.plexHLSSession(id); ok && hls != nil && hls.LastAccess().After(last) {
 				last = hls.LastAccess()
 			}
 		}
