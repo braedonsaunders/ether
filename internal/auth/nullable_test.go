@@ -14,6 +14,12 @@ func TestNullablePlexIDMigrationPreservesCredentials(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO auth_users(id,plex_id,username,created_at,updated_at) VALUES (41,123,'viewer',1,1)`); err != nil {
 		t.Fatal(err)
 	}
+	// Recreate the four-column token table expected by the auth/4 rebuild.
+	for _, column := range []string{"plex_missing_since", "plex_missing_owner"} {
+		if _, err := db.Exec(`ALTER TABLE auth_tokens DROP COLUMN ` + column); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, err := db.Exec(`INSERT INTO auth_tokens VALUES ('hash',41,'friend',1)`); err != nil {
 		t.Fatal(err)
 	}
@@ -53,7 +59,7 @@ func TestNullablePlexIDMigrationPreservesCredentials(t *testing.T) {
 	if _, err := db.Exec(`DROP TABLE auth_cast_signing_key`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`DELETE FROM schema_migrations WHERE component='auth' AND version IN (10,11,12,13,14,16,17)`); err != nil {
+	if _, err := db.Exec(`DELETE FROM schema_migrations WHERE component='auth' AND version IN (10,11,12,13,14,16,17,21)`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`DELETE FROM schema_migrations WHERE component='auth' AND version=6`); err != nil {
