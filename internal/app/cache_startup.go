@@ -79,6 +79,7 @@ func (a *App) tryCacheBackend(ctx context.Context, policy config.Cache, sharedPo
 		return nil, err
 	}
 
+	cache.SetDatabaseAvailability(a.dbAvail)
 	a.cache = cache
 	shared := policy.Storage == "shared" && policy.NASShare == ""
 	local, err := vault.Open(ctx, vault.Options{

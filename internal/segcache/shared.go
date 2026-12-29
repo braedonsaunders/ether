@@ -85,12 +85,13 @@ type sharedCache struct {
 	fallback *Cache
 	root     string
 	c        *Cache
-	// WAL pools update transient pins locally and serialize their database
-	// changes in the outbox. Cluster pools serialize them through commit.
+	health   atomic.Pointer[store.Availability]
+	// WAL shares its playback outbox. PostgreSQL queues transient pins only.
 	pinMu        sync.Mutex
 	active       map[string]map[string]bool
 	touches      map[sharedTouch]time.Time // pending recency updates, guarded by c.mu
 	liveSegments map[string]bool           // live pins with a successful segment read or write, guarded by c.mu
+	pinWrites    *store.Outbox[sharedWriteKey, func(context.Context) error]
 	writes       *store.Outbox[sharedWriteKey, func(context.Context) error]
 	writeID      atomic.Uint64
 }
@@ -153,20 +154,23 @@ func openShared(dir, root string, budget int64, db *sql.DB, node string, logger 
 	if err != nil {
 		return nil, err
 	}
-	if wal {
-		s.writes = store.NewOutbox(store.OutboxOptions[sharedWriteKey, func(context.Context) error]{
+	if wal || store.DialectOf(db) == store.Postgres {
+		s.pinWrites = store.NewOutbox(store.OutboxOptions[sharedWriteKey, func(context.Context) error]{
 			SQLiteDB: db,
 			Name:     "shared cache playback", Logger: c.logger, Cap: 4096, MaxBackoff: 4 * time.Second,
 			Apply: func(ctx context.Context, _ sharedWriteKey, write func(context.Context) error) error {
 				return write(ctx)
 			},
 		})
+		if wal {
+			s.writes = s.pinWrites
+		}
 	}
 	err = s.initialize(ctx)
 	if err != nil && smb == nil {
-		if s.writes != nil {
+		if s.pinWrites != nil {
 			closeCtx, stop := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = s.writes.Close(closeCtx)
+			_ = s.pinWrites.Close(closeCtx)
 			stop()
 		}
 		return nil, err
@@ -405,22 +409,43 @@ func validFile(file string) bool {
 	_, err := hex.DecodeString(file)
 	return err == nil
 }
+
+// SetDatabaseAvailability connects shared index reads to the node's monitor.
+func (c *Cache) SetDatabaseAvailability(health *store.Availability) {
+	if c.shared != nil {
+		c.shared.health.Store(health)
+	}
+}
+
+// Only the index question gets the shorter deadline. The mount and media
+// read use the caller's original budget, and the next piece can try again.
+func (s *sharedCache) lookup(ctx context.Context, id string, seg int) (string, int64, bool) {
+	if s.health.Load().Down() {
+		return "", 0, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	var file string
+	var size int64
+	err := s.db.QueryRowContext(ctx, `SELECT file,size FROM segcache_segments WHERE release_id=? AND segment=?`, id, seg).Scan(&file, &size)
+	return file, size, err == nil && validFile(file)
+}
+
 func (s *sharedCache) get(ctx context.Context, id string, seg int) ([]byte, bool) {
 	if s.closed() {
 		return nil, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	var file string
-	var size int64
-	err := s.db.QueryRowContext(ctx, `SELECT file,size FROM segcache_segments WHERE release_id=? AND segment=?`, id, seg).Scan(&file, &size)
-	if err != nil || !validFile(file) || ctx.Err() != nil {
+	file, size, ok := s.lookup(ctx, id, seg)
+	if !ok || ctx.Err() != nil {
 		return s.miss()
 	}
 	if s.checkMountContext(ctx) != nil || ctx.Err() != nil {
 		return s.miss()
 	}
 	var b []byte
+	var err error
 	if s.smb == nil {
 		b, err = readSegment(s.path(file), size)
 	} else {
@@ -498,10 +523,8 @@ func (s *sharedCache) peek(id string, seg, n int) ([]byte, int64, bool) {
 	}
 	ctx, cancel := s.context()
 	defer cancel()
-	var file string
-	var size int64
-	err := s.db.QueryRowContext(ctx, `SELECT file,size FROM segcache_segments WHERE release_id=? AND segment=?`, id, seg).Scan(&file, &size)
-	if err != nil || !validFile(file) || size < 0 || s.checkMountContext(ctx) != nil {
+	file, size, ok := s.lookup(ctx, id, seg)
+	if !ok || size < 0 || s.checkMountContext(ctx) != nil {
 		return nil, 0, false
 	}
 	f, err := s.files.OpenFile(ctx, s.path(file), os.O_RDONLY, 0)
@@ -530,9 +553,8 @@ func (s *sharedCache) has(id string, seg int) bool {
 	}
 	ctx, cancel := s.context()
 	defer cancel()
-	var file string
-	var size int64
-	if s.db.QueryRowContext(ctx, `SELECT file,size FROM segcache_segments WHERE release_id=? AND segment=?`, id, seg).Scan(&file, &size) != nil || !validFile(file) || s.checkMountContext(ctx) != nil {
+	file, size, ok := s.lookup(ctx, id, seg)
+	if !ok || s.checkMountContext(ctx) != nil {
 		return false
 	}
 	info, err := s.files.Lstat(ctx, s.path(file))
@@ -726,9 +748,12 @@ func (s *sharedCache) pin(id, reason string, add bool) error {
 	if transient(reason) {
 		s.pinMu.Lock()
 		defer s.pinMu.Unlock()
-		if s.writes != nil {
-			s.queuePin(id, reason, add)
+		if s.pinWrites != nil {
+			if s.closed() {
+				return ErrClosed
+			}
 			s.setActivePin(id, reason, add)
+			s.queuePin(id, reason, add)
 			return nil
 		}
 	}
@@ -742,7 +767,7 @@ func (s *sharedCache) pin(id, reason string, add bool) error {
 }
 
 func (s *sharedCache) queuePin(id, reason string, add bool) {
-	s.writes.Enqueue(sharedWriteKey{id: id, purpose: reason}, func(ctx context.Context) error {
+	s.pinWrites.Enqueue(sharedWriteKey{id: id, purpose: reason}, func(ctx context.Context) error {
 		return s.writePin(ctx, id, reason, add)
 	})
 }
@@ -1262,7 +1287,7 @@ func (s *sharedCache) evictTarget(id string, expire, watermarked, forceFloor boo
 			return nil
 		}
 		now := s.c.now()
-		if s.writes != nil {
+		if s.pinWrites != nil {
 			// A local playback pin protects immediately, even while its row
 			// waits behind this eviction transaction.
 			local := make(map[string]bool, len(prot))
@@ -1524,7 +1549,7 @@ func (s *sharedCache) heartbeat() {
 func (s *sharedCache) renewPins(ctx context.Context) error {
 	s.pinMu.Lock()
 	defer s.pinMu.Unlock()
-	if s.writes != nil {
+	if s.pinWrites != nil {
 		for id, reasons := range s.active {
 			for reason := range reasons {
 				s.queuePin(id, reason, true)

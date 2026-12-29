@@ -1319,9 +1319,12 @@ func (c *Cache) Close() error {
 	c.listers.Wait()
 	if c.shared != nil {
 		var writesErr error
-		if c.shared.writes != nil {
+		if c.shared.pinWrites != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			writesErr = c.shared.writes.Close(ctx)
+			// Let any pin that passed the closed check finish enqueueing.
+			c.shared.pinMu.Lock()
+			c.shared.pinMu.Unlock()
+			writesErr = c.shared.pinWrites.Close(ctx)
 			cancel()
 		}
 		if c.shared.smb != nil {
@@ -1330,7 +1333,7 @@ func (c *Cache) Close() error {
 				_ = c.shared.fallback.Close()
 			}
 		}
-		if c.shared.writes != nil {
+		if c.shared.pinWrites != nil {
 			return writesErr
 		}
 	}
@@ -2668,7 +2671,7 @@ func (c *Cache) clearUnpinned(id string, discard []string, blocked bool) error {
 
 func (c *Cache) releasePinned(id string) (bool, error) {
 	if c.shared != nil {
-		if c.shared.writes != nil {
+		if c.shared.pinWrites != nil {
 			c.shared.pinMu.Lock()
 			active := len(c.shared.active[id]) != 0
 			c.shared.pinMu.Unlock()

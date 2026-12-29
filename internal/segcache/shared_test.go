@@ -80,6 +80,10 @@ func TestSharedCachePinsAreNodeOwned(t *testing.T) {
 	if err = b.Unpin("tv", "playback:live"); err != nil {
 		t.Fatal(err)
 	}
+	defer a.Close()
+	defer b.Close()
+	waitPinWrites(a)
+	waitPinWrites(b)
 	b.SetBudget(1)
 	if !b.Has("tv", 0) {
 		t.Fatal("node b removed node a live protection")
