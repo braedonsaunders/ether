@@ -1,13 +1,10 @@
 package playback
 
 import (
-	"context"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/speedtest"
 )
 
@@ -50,30 +47,6 @@ func (m *Manager) observeThroughput(key core.RatingKey, protocol, release string
 	})
 }
 
-// playbackDeliveryRelease keeps the resolved identity and adds the account
-// actually delivering it. An open source can switch accounts after preparation.
-func playbackDeliveryRelease(res *core.Resolution, src core.MediaSource) core.Release {
-	r := res.Release
-	if r.Protocol != core.ProtocolTorrent {
-		return r
-	}
-	if observed, ok := src.(interface{ PlaybackProvider() string }); ok {
-		r.PlaybackProvider = observed.PlaybackProvider()
-	} else if payload, err := debrid.DecodePayload(res.NZB); err == nil {
-		r.PlaybackProvider = payload.Provider
-	}
-	return r
-}
-
-func (m *Manager) rememberedSourceSlow(ctx context.Context, key core.RatingKey, release core.Release) bool {
-	if history, ok := m.deps.Resolver.(interface {
-		PlaybackSourceWasSlow(context.Context, core.RatingKey, core.Release) bool
-	}); ok {
-		return history.PlaybackSourceWasSlow(ctx, key, release)
-	}
-	return false
-}
-
 // ProviderSpeedEvidence reuses the playback rate estimator's bounded window
 // of recent titles. The median is a recent-playback baseline for the console.
 func (m *Manager) ProviderSpeedEvidence() (typicalMbps float64, usenet []speedtest.Observation) {
@@ -111,30 +84,14 @@ func (m *Manager) ProviderSpeedEvidence() (typicalMbps float64, usenet []speedte
 	return
 }
 
-type playbackDeliveryVerdict struct {
-	mu       sync.Mutex
-	at       time.Time
-	provider string
-	slow     bool
-}
-
-// Confirmed fast observations often recur on every speed tick. Write once
-// per state and account, and refresh a sustained slow verdict periodically.
-func (g *generation) observePlaybackSpeed(observer core.PlaybackSourceSpeedObserver, title core.RatingKey, now time.Time, slow bool) {
-	release := playbackDeliveryRelease(g.res, g.src)
-	verdict := &g.deliveryVerdict
-	verdict.mu.Lock()
-	defer verdict.mu.Unlock()
-	same := !verdict.at.IsZero() && verdict.slow == slow && verdict.provider == release.PlaybackProvider
-	if same && (!slow || now.Sub(verdict.at) < 15*time.Minute) {
+// A fast burst clears the current delivery stall once. Another stall on
+// this input lets the next burst report recovery again.
+func (g *generation) observePlaybackSpeed(observer core.PlaybackSourceSpeedObserver, _ core.RatingKey, _ time.Time, slow bool) {
+	if slow {
+		g.reportedRecovery.Store(false)
 		return
 	}
-	verdict.at = now
-	verdict.provider = release.PlaybackProvider
-	verdict.slow = slow
-	if slow {
-		observer.ObserveSlowPlaybackSource(title, release)
-	} else {
-		observer.ObserveRecoveredPlaybackSource(title, release)
+	if !g.reportedRecovery.Swap(true) {
+		observer.ObserveRecoveredPlaybackSource(g.res.Release)
 	}
 }

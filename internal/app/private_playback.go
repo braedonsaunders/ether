@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/clusterplayback"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -50,6 +51,7 @@ func (a *App) buildClusterPlaybackOptionsWithGuard(p *deploymentRuntime, ledger 
 	// both real worker preflight and execution; all other extensions stay closed.
 	capabilities := remotetranscode.Supported()
 	capabilities.Keyframes = true
+	capabilities.MuxedSubtitles = true
 	capabilities.AuthoredRamp = true
 	capabilities.CopyTimeline = true
 	o.RemoteCapabilities, o.WorkerCapabilities = capabilities, capabilities
@@ -232,13 +234,19 @@ func (a *App) privateEligible(ctx context.Context, id nodewire.Identity, role co
 	if err != nil {
 		return err
 	}
+	return a.privateEligibleNode(n, a.cluster.Self().ID, role)
+}
+
+// The source picker already has a membership snapshot. Admission still
+// verifies the exact boot and heartbeat through privateMember above.
+func (a *App) privateEligibleNode(n cluster.Node, self string, role config.NodeRole) error {
 	if n.Caps.Diagnostics != nil && n.Caps.Diagnostics.Clock != nil && !n.Caps.Diagnostics.Clock.Ready {
 		return nodewire.ErrDenied
 	}
-	if id.NodeID == a.cluster.Self().ID && !a.privateClockReady() {
+	if n.ID == self && !a.privateClockReady() {
 		return nodewire.ErrDenied
 	}
-	if n.Draining || id.NodeID == a.cluster.Self().ID && a.nodeDraining() || !n.Caps.Roles.Has(role) || !n.RemoteCompatible(1) {
+	if n.Draining || n.ID == self && a.nodeDraining() || !n.Caps.Roles.Has(role) || !n.RemoteCompatible(1) {
 		return nodewire.ErrDenied
 	}
 	if role == config.RoleTranscode {

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -14,13 +15,10 @@ type budgetTranscoder struct{ *fakeTranscoder }
 
 func (budgetTranscoder) ContinuousBudget() (float64, bool) { return 100, false }
 
-// A direct session handed off to Steady shares its provider connection: on a
-// one-connection account the hand-off is admitted, and the Steady output
-// reads the session's own resolved input. Sessions refused for reasons other
-// than capacity are never handed off.
-func TestSteadyHandoffSharesTheDirectConnection(t *testing.T) {
+func directHandoffSession(t *testing.T) (*Service, *session) {
+	t.Helper()
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	defer up.Close()
+	t.Cleanup(up.Close)
 	s := testService(t, Options{Transcoder: budgetTranscoder{&fakeTranscoder{}}, HTTPClient: up.Client()})
 	ctx := context.Background()
 	if _, err := s.ImportSource(ctx, Source{ID: "acct", Name: "Provider", Playlist: "#EXTM3U\n#EXTINF:-1 tvg-id=\"one\",One\n" + up.URL + "/live/1.ts\n"}); err != nil {
@@ -39,10 +37,36 @@ func TestSteadyHandoffSharesTheDirectConnection(t *testing.T) {
 	}
 	direct := &session{info: SessionInfo{ID: "direct-session-0001", Channel: c}, user: core.User{ID: 1, IsOwner: true}, ready: true, inputSource: c.StreamSources[0], inputURL: c.StreamSources[0].URL, inputHeaders: http.Header{}, steadyRefused: steadyRefusedCapacity}
 	direct.ctx, direct.cancel = context.WithCancel(ctx)
-	defer direct.cancel()
+	t.Cleanup(direct.cancel)
 	s.mu.Lock()
 	s.sessions[direct.info.ID] = direct
 	s.mu.Unlock()
+	return s, direct
+}
+
+func TestSteadyHandoffDeclinesAudioOnly(t *testing.T) {
+	s, direct := directHandoffSession(t)
+	p := &relayProducer{info: core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "audio", Codec: "aac"}}}}
+	now := time.Now()
+	if p.churn(now) || !p.churn(now.Add(time.Minute)) {
+		t.Fatal("expected the second stall to trigger a hand-off")
+	}
+	feed, err := s.steadyHandoff(t.Context(), direct, &p.info)
+	if feed != nil {
+		feed.Close()
+	}
+	if !errors.Is(err, core.ErrNotAvailable) || feed != nil {
+		t.Errorf("audio-only hand-off got feed=%t err=%v", feed != nil, err)
+	}
+}
+
+// A direct session handed off to Steady shares its provider connection: on a
+// one-connection account the hand-off is admitted, and the Steady output
+// reads the session's own resolved input. Sessions refused for reasons other
+// than capacity are never handed off.
+func TestSteadyHandoffSharesTheDirectConnection(t *testing.T) {
+	s, direct := directHandoffSession(t)
+	ctx, c := direct.ctx, direct.info.Channel
 
 	// The viewer's app has a limit, so the channel's facts are kept under
 	// another key than the shared output's.

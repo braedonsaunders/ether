@@ -114,6 +114,21 @@ func WithColdDetail(ctx context.Context, key RatingKey) context.Context {
 	return context.WithValue(ctx, coldDetailKey{}, key)
 }
 
+type coldDetailUntilKey struct{}
+
+// WithColdDetailUntil gives all that a page's first opening waits for one end.
+func WithColdDetailUntil(ctx context.Context, until time.Time) context.Context {
+	return context.WithValue(ctx, coldDetailUntilKey{}, until)
+}
+
+// ColdDetailWait is how much of wait is left for a part of that page.
+func ColdDetailWait(ctx context.Context, wait time.Duration) time.Duration {
+	if until, ok := ctx.Value(coldDetailUntilKey{}).(time.Time); ok {
+		return min(wait, time.Until(until))
+	}
+	return wait
+}
+
 type coldDetailKey struct{}
 type coldPublicationWaitKey struct{}
 

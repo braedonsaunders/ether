@@ -1,69 +1,19 @@
-import { Switch, SettingsSection } from "@braedonsaunders/appkit-ui";
-import { useCallback, useEffect, useState } from "react";
-import { SettingsRow } from "../../components/SettingsRow";
+import { useCallback } from "react";
 import { t } from "../../i18n";
+import { ViewerPreference, type PreferenceProps } from "./ViewerPreference";
 
-type Props = {
-  load: () => Promise<{ enabled: boolean }>;
-  save: (enabled: boolean) => Promise<unknown>;
-  /** The owner sets it for a viewer in the console: the line is not "my". */
-  owner?: boolean;
-};
-
-/**
- * One viewer's "My heart is my watchlist" switch for Jellyfin and Emby apps.
- * Shown to the viewer on /me and to the owner on the viewer's Watchlist tab.
- */
-export function HeartWatchlist({ load, save, owner }: Props) {
-  const [enabled, setEnabled] = useState<boolean>();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(false);
-  useEffect(() => {
-    let active = true;
-    void load()
-      .then((v) => {
-        if (active) setEnabled(v.enabled);
-      })
-      .catch(() => {
-        if (active) setError(true);
-      });
-    return () => {
-      active = false;
-    };
-  }, [load]);
-  async function change() {
-    if (enabled === undefined) return;
-    setBusy(true);
-    setError(false);
-    try {
-      await save(!enabled);
-      setEnabled(!enabled);
-    } catch {
-      setError(true);
-    } finally {
-      setBusy(false);
-    }
-  }
+export function HeartWatchlist({ owner, ...props }: PreferenceProps) {
   const line = owner ? t("The heart is the watchlist") : t("My heart is my watchlist");
   return (
-    <SettingsSection title={t("Heart in Jellyfin and Emby")}>
-      <SettingsRow
-        setting="heart-is-watchlist"
-        title={line}
-        description={t(
-          "In Infuse, Jellyfin and Emby apps, the heart on a film or series adds it to the watchlist, and on an episode or season it adds the series. Favourites are kept and come back when this is off.",
-        )}
-        control={
-          <Switch
-            aria-label={line}
-            checked={enabled ?? false}
-            disabled={enabled === undefined || busy}
-            onChange={() => void change()}
-          />
-        }
-      />
-      {error && <p role="alert">{t("The request could not be completed. Try again.")}</p>}
-    </SettingsSection>
+    <ViewerPreference
+      {...props}
+      heading={t("Heart in Jellyfin and Emby")}
+      setting="heart-is-watchlist"
+      line={line}
+      description={t(
+        "In Infuse, Jellyfin and Emby apps, the heart on a film or series adds it to the watchlist, and on an episode or season it adds the series. Favourites are kept and come back when this is off.",
+      )}
+    />
   );
 }
 

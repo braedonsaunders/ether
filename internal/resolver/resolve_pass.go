@@ -63,20 +63,18 @@ type resolvePass struct {
 	reportsSearch     bool
 
 	// Releases to skip, and the kind of request this is.
-	exclusions         core.ReleaseExclusions
-	hasExclude         bool
-	hasFailoverExclude bool
-	exclude            map[string]bool
-	skipIDs            map[string]bool // exclude and the releases set aside as slow
-	streamOnly         bool            // the More versions selector
-	warming            bool            // a warm-up, not a viewer
-	warmKey            warmPickKey
-	shareWarmPick      bool
-	preferLocal        bool
-	localTried         bool // tryLocalFile ran before the cached copies
-	hdrAuto            bool
-	threeD             string
-	requiredLanguage   string
+	exclusions       core.ReleaseExclusions
+	hasExclude       bool
+	exclude          map[string]bool
+	streamOnly       bool // the More versions selector
+	warming          bool // a warm-up, not a viewer
+	warmKey          warmPickKey
+	shareWarmPick    bool
+	preferLocal      bool
+	localTried       bool // tryLocalFile ran before the cached copies
+	hdrAuto          bool
+	threeD           string
+	requiredLanguage string
 
 	// Choices made before this request. nil when there is none that applies.
 	pin          *Pin

@@ -105,7 +105,7 @@ func (s *Service) fetchTap(ctx context.Context, cancel context.CancelFunc, g *in
 		// Leave the cached endpoint its full connect budget after any cooldown.
 		account, limit := s.tapSource(ctx, g)
 		if account != "" {
-			if err := s.inputRelay.taps.waitForProviderRelease(ctx, account, limit); err != nil {
+			if err := s.inputRelay.taps.waitForProviderRelease(ctx, account, limit, isStart(ctx)); err != nil {
 				return nil, err
 			}
 		}

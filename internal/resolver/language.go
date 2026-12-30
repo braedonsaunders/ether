@@ -530,6 +530,19 @@ func viewerLanguageFormatName(m viewerLanguageMatch) string {
 	}
 }
 
+// episodeTitleLanguages names the languages catalogue episode titles are
+// known in: the catalogue's and the series' original.
+func episodeTitleLanguages(catalogLang string, t *core.Title) []string {
+	var out []string
+	if base, _, _ := strings.Cut(strings.TrimSpace(catalogLang), "-"); base != "" {
+		out = append(out, base)
+	}
+	if orig := titleOriginalLanguage(t); orig != "" && !slices.Contains(out, orig) {
+		out = append(out, orig)
+	}
+	return out
+}
+
 // localizedEpisodeTitle reports a release dubbed into a language that is
 // neither the catalogue's nor the title's original: its name carries the
 // episode title in that language ("S06E06.La.resa.dei.conti.ITA.ENG"), so

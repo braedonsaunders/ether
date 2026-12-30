@@ -184,10 +184,8 @@ func TestHomePosterRatingsRefreshWithoutOpeningTitle(t *testing.T) {
 	if stale := home(ownerToken); stale[key] != first[key] {
 		t.Fatalf("Home did not serve the cached screen during refresh: %#v", stale)
 	}
-	select {
-	case <-cache.activity.Idle():
-	case <-time.After(5 * time.Second):
-		t.Fatal("Home did not finish its background refresh")
+	if idle := cache.activity.Idle(); idle != nil { // nil: the refresh is over already
+		<-idle
 	}
 	next := home(ownerToken)
 	if !pmsThumbPathRe.MatchString(next[key]) || next[key] == first[key] || next[unrelated] != first[unrelated] {

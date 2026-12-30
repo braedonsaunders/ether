@@ -21,6 +21,7 @@ import (
 // Local authenticates unique local usernames, independent of display names.
 // Membership is checked at authentication time against the viewer record.
 type Local struct {
+	OnPassword      func(int64)
 	external        *SignInProviders
 	db              *sql.DB
 	verify          func(string, string) bool
@@ -203,7 +204,7 @@ func (l *Local) SetPassword(ctx context.Context, viewerID int64, username, passw
 	if n != 1 {
 		return core.ErrNotFound
 	}
-	return nil
+	return forgetAfter(nil, viewerID, l.OnPassword)
 }
 
 // Authenticate returns the viewer and identity IDs only for active members.

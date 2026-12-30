@@ -157,31 +157,18 @@ func testXtreamOfflineRoutesThroughRealBroker(t *testing.T, deviceCap int) {
 	if w.Code != 307 {
 		t.Fatalf("live primary: %d %s", w.Code, w.Body.String())
 	}
-	if deviceCap == 1 {
-		// The old response has to be canceled before the new one is let in. Waiting
-		// for its end would not show that: its own connection check ends it too,
-		// ten seconds later.
-		if pb.held.Err() == nil {
-			t.Fatal("original response not canceled when the new one was let in")
-		}
-		<-done
-	}
 	location := strings.TrimPrefix(w.Header().Get("Location"), "http://ether.test")
 	w = call(location, "")
 	if w.Code != 200 || live.tunes != 1 {
 		t.Fatalf("live broker: %d %s tunes=%d", w.Code, w.Body.String(), live.tunes)
 	}
-	if deviceCap == 2 {
-		// The second item has actually opened through the broker. The original
-		// response must still be alive, not merely admitted before being cancelled.
-		select {
-		case <-pb.stopped:
-			t.Fatal("multi-view canceled original response")
-		case <-time.After(50 * time.Millisecond):
-		}
-		cancelHeld()
-		<-done
+	// The broker ends nobody, whatever the limit: that is decided where a channel or film
+	// opens. The original response must still be alive.
+	if pb.held.Err() != nil {
+		t.Fatal("the channel ended the film that was being sent")
 	}
+	cancelHeld()
+	<-done
 	// The live backend can expire before the broker receives a client switch.
 	// Exact authenticated retirement is idempotent when that backend is absent.
 	live.stopErr = core.ErrNotFound

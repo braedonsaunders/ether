@@ -144,6 +144,14 @@ type ChannelArchive struct {
 }
 
 type Channel struct {
+	EventSeen int64 `json:"eventSeen,omitempty"`
+	// EventPrimary is the channel of the same game this one is a backup of; see
+	// shownUnder.
+	EventPrimary         string `json:"eventPrimary,omitempty"`
+	labelChecked         bool
+	explicitName         bool
+	EditRevision         string       `json:"editRevision,omitempty"`
+	Tidy                 *ChannelTidy `json:"tidy,omitempty"`
 	PINLocked            bool         `json:"pinLocked,omitempty"`
 	PINLockedTitles      []string     `json:"pinLockedTitles,omitempty"`
 	Pins                 []PinnedSlot `json:"pins,omitempty"`
@@ -175,11 +183,13 @@ type Channel struct {
 	inputsKey     string
 	numberMissing bool
 	playlistFresh bool
-	Health        string       `json:"health,omitempty"`
-	Transcode     bool         `json:"transcode"`              // IPTV: normalize codecs through the transcoder
-	PlaybackMode  PlaybackMode `json:"playbackMode,omitempty"` // empty inherits the source setting
-	Stability     string       `json:"stability,omitempty"`    // fastest, balanced, rocksolid; "" inherits the server preset
-	ID            string       `json:"id"`
+	Health        string `json:"health,omitempty"`
+	// Failing marks a channel none of whose inputs works (channel_marks.go).
+	Failing      string       `json:"failing,omitempty"`
+	Transcode    bool         `json:"transcode"`              // IPTV: normalize codecs through the transcoder
+	PlaybackMode PlaybackMode `json:"playbackMode,omitempty"` // empty inherits the source setting
+	Stability    string       `json:"stability,omitempty"`    // fastest, balanced, rocksolid; "" inherits the server preset
+	ID           string       `json:"id"`
 	// Private channels are hidden from every viewer whose policy does not
 	// grant them: a restricted viewer needs it in Channels, an unrestricted
 	// one in Granted. Owners always see them.
@@ -212,6 +222,8 @@ type Channel struct {
 	// it again. The order ends with the rules.
 	OwnerInputOrder []string  `json:"ownerInputOrder,omitempty"`
 	MergedInto      string    `json:"mergedInto,omitempty"`
+	tuneInputs      bool      // its inputs are an add-on's answer to one tune
+	audience        string    // backups closed to whoever watches; see backupAudience
 	Group           string    `json:"group,omitempty"`
 	CustomGroup     bool      `json:"customGroup,omitempty"` // preserve owner grouping on provider refresh
 	Epoch           time.Time `json:"epoch"`
@@ -381,9 +393,10 @@ type Source struct {
 
 	// Provider etiquette for the source's streams. MaxConnections caps
 	// simultaneous provider connections below what the panel allows (0 uses
-	// the panel's limit; it can never raise it). TuneGapSeconds is the least
-	// time between two new provider streams: 0 is the default (2 s on a
-	// connection-limited account, none otherwise), negative turns it off.
+	// the panel's limit; it can never raise it). TuneGapSeconds is how long
+	// after the end of a stream the next one is opened when no connection is
+	// free (newStreamAt): 0 is the default (1 s on a connection-limited
+	// account, none otherwise), negative turns it off.
 	// SlotWaitSeconds is the viewer's capacity wait, from 0 to 10 seconds.
 	// TunesPerHour caps new provider streams per hour; 0 is no cap.
 	MaxConnections  int `json:"maxConnections,omitempty"`
@@ -401,9 +414,8 @@ type ProviderAccount struct {
 	ActiveConnections int        `json:"activeConnections"`
 	Formats           []string   `json:"formats,omitempty"`
 	CheckedAt         time.Time  `json:"checkedAt"`
-	// Inferred is true when Ether synthesized Status locally (unreachable
-	// panel, failed playlist fetch, or stream-level auth refusal) rather than
-	// reading it from the provider's account info.
+	// Inferred marks a Status that Ether up to 0.4.3-beta.1 wrote without the
+	// provider having said so. It is only read, to forget it.
 	Inferred bool `json:"inferred,omitempty"`
 }
 
@@ -428,6 +440,7 @@ type EventStreamRef struct {
 }
 
 type Programme struct {
+	GuideGap           bool   `json:"guideGap,omitempty"`
 	stripPosition      *int   // used while rendering a day; cleared before returning it
 	guideArtworkSource string // set from the stored guide row, never from feed data
 
@@ -496,6 +509,11 @@ type Policy struct {
 	blockedGenres []string
 }
 type Options struct {
+	// Busy reports that somebody waits for a page. Ether tests channels by itself
+	// (channel_probe.go) only where it can tell.
+	Busy func() bool
+	// AwayStreams, when set, knows what a viewer's app for lists plays on other servers.
+	AwayStreams AwayStreams
 	// Offers, when set, remembers who was offered Live TV across restarts.
 	Offers OfferStore
 	// Settled, when set, holds back the first plan of the guide refreshes
@@ -511,7 +529,12 @@ type Options struct {
 	Database *store.Availability
 	// Alone reports that no other server could use the providers' connections.
 	// Nil is a server that has no others.
-	Alone           func() bool
+	Alone func() bool
+	// Node is this server among several, empty on one that has no others.
+	Node string
+	// AskPlaces asks another server which of its places (HeldPlaces) it still
+	// shows. One that doesn't answer shows none.
+	AskPlaces       func(ctx context.Context, node string, holders []string) []string
 	AdmitWork       func(context.Context) (context.Context, func(), error)
 	PlacedGuide     func(context.Context, string) (PlacedGuideSnapshot, error)
 	PlacedVODSearch func(context.Context, core.SearchRequest, func([]core.Release)) ([]core.Release, error)
@@ -555,10 +578,11 @@ type Options struct {
 	Users      interface {
 		Users(context.Context) ([]core.User, error)
 	}
-	PersonalChanged func(int64)
-	Graphics        core.ChannelGraphics
-	GuideProvider   guideprovider.Provider
-	ImageURL        core.ImageURLFunc
+	PersonalChanged  func(int64)
+	RemindersChanged func(int64)
+	Graphics         core.ChannelGraphics
+	GuideProvider    guideprovider.Provider
+	ImageURL         core.ImageURLFunc
 
 	ConfirmAdmission func(context.Context, *core.User, bool, time.Time) (*core.User, error)
 	// CurrentPlay is the viewer as of now, for something that runs already.

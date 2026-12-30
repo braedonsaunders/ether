@@ -635,12 +635,17 @@ func applyRule(row *core.HomeRow, p *rule) {
 	}
 	if p.Name != "" && !(p.Source == KindWatchlist && row.Hub.TitleMessage != nil &&
 		(core.WatchlistHubAvailable(row.HubID) || core.WatchlistHubComing(row.HubID))) {
-		// Fill "{library}" when the rule belongs to a single library (a fan-out
-		// row, a library page, or a Home row scoped to one library); strip it otherwise.
-		if name := core.FillRowLibraryName(p.Name, p.libraryName); name != "" {
+		var args map[string]string
+		if row.Hub.TitleMessage != nil {
+			args = row.Hub.TitleMessage.Args
+		}
+		if name := core.FillRowName(p.Name, p.libraryName, args); name != "" {
 			row.Title = name
 			row.Hub.Title = name
 			row.Hub.TitleMessage = nil
+			if len(args) != 0 {
+				row.Hub.TitleMessage = &rowtext.Message{Args: args}
+			}
 			return
 		}
 	}

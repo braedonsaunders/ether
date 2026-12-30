@@ -4644,6 +4644,9 @@ class SourceCandidate(TypedDict, total=False):
     Search returns opaque ``nzbRef`` and ``torrentRef`` values. The deprecated
     ``nzbUrl`` and ``torrentUrl`` fields mirror them with an ``ether-nzb:``
     or ``ether-torrent:`` prefix.
+
+    On ``debrid_check``, ``unknown`` is true when no service confirmed a
+    cache hit and at least one could not answer for this hash.
     """
 
     infoHash: str
@@ -4658,6 +4661,7 @@ class SourceCandidate(TypedDict, total=False):
     size: int
     seeders: int
     cached: bool
+    unknown: bool
     cachedBy: List[DebridServiceRef]
     indexer: str
     indexerId: str

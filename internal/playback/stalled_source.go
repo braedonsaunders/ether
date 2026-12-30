@@ -22,12 +22,40 @@ type stalledFileRange struct {
 	offset, length int64
 }
 
+// waitsForConnection reports that g's news server can't be reached and its reads wait
+// for that.
+func (g *generation) waitsForConnection() bool {
+	if g == nil {
+		return false
+	}
+	src, ok := g.src.(core.ConnectionWaiter)
+	return ok && src.WaitsForConnection()
+}
+
 func (m *Manager) recoverStalledRead(s *session, g *generation, hls core.HLSSession, seekSource core.RecoveryBufferSource, recovery core.RecoveryBuffer, read *sourceRead, now time.Time, realPlay bool) {
 	if s.current() != g || !g.reads.contains(read) {
 		return
 	}
-	previous := g.deadRead.Swap(read)
-	if previous != read {
+	// While the news server can't be reached the copy is not to blame. Once it is
+	// connected again, the read has as long as any other to bring something.
+	away := g.waitsForConnection()
+	noted := &g.deadRead
+	if away {
+		noted = &g.awayRead
+		g.awayAt.Store(now.UnixNano())
+	} else if now.Sub(time.Unix(0, g.awayAt.Load())) < deadSourceReadTime {
+		return
+	} else if waited := g.awayRead.Swap(nil); waited != nil {
+		g.deadReadAttempt.CompareAndSwap(waited, nil) // silence is another reason to look
+	}
+	first := noted.Swap(read) != read
+	attempted := g.deadReadAttempt.Load()
+	sameRange := attempted != nil && attempted.offset == read.offset && attempted.length == read.length
+	// Without a copy from elsewhere, or when none of them has opened, an end would only show
+	// the viewer an error. The read waits for the connection, until the switch below finds
+	// a copy after all.
+	waits := away && read.interrupt != nil && (hls != nil || sameRange && !g.backgroundFailover.Load() || !m.playsElsewhere(s))
+	if first && !away {
 		m.rememberStalledRead(g, read)
 		// A live read that made no progress is source evidence on its
 		// own. Keep the verdict even if this client can't switch sources.
@@ -42,26 +70,28 @@ func (m *Manager) recoverStalledRead(s *session, g *generation, hls core.HLSSess
 	}
 	if output, ok := hls.(interface {
 		NoteStalledInput(string, time.Duration, time.Time, func() bool)
-	}); ok && previous != read {
+	}); ok && first && !away {
 		output.NoteStalledInput(m.urlFor(g), at, recovery.SeekAt, func() bool { return g.reads.contains(read) })
 	}
 
-	attempted := g.deadReadAttempt.Load()
-	sameRange := attempted != nil && attempted.offset == read.offset && attempted.length == read.length
 	if !sameRange {
 		if m.startDownFailover(s, g, at, failoverOpts{
-			reason: "media source stalled", hardStall: true, followPlayer: true, preserveBuffer: true,
+			reason: "media source stalled", hardStall: true, followPlayer: true, preserveBuffer: true, quietFailure: waits,
 			stillNeeded: func() bool {
 				s.mu.Lock()
 				active := s.cur == g && !s.closed && s.viewerState != "paused" && s.viewerState != "stopped"
 				s.mu.Unlock()
-				return active && (seekSource == nil || seekSource.RecoveryBuffer().SeekAt == recovery.SeekAt)
+				return active && (!waits || g.reads.contains(read)) && (seekSource == nil || seekSource.RecoveryBuffer().SeekAt == recovery.SeekAt)
 			},
 		}) {
 			g.deadReadAttempt.Store(read)
 		}
 	}
-	if read.interrupt != nil {
+	if waits {
+		if g.ctx != nil && first {
+			context.AfterFunc(g.ctx, func() { read.interrupt(errRetired) })
+		}
+	} else if read.interrupt != nil {
 		read.interrupt(errStalledPlaybackRead)
 	}
 }
@@ -147,7 +177,7 @@ func (m *Manager) noteUnansweredStart(ctx context.Context, s *session, err error
 			return // says nothing about the copy
 		}
 	}
-	m.noteTransientAttemptFailure(s.ident.key, s.title, &core.Resolution{Release: core.Release{ID: s.prefer}}, err)
+	m.noteFailedAttempt(ctx, s.ident.key, &core.Resolution{Release: core.Release{ID: s.prefer}}, err)
 }
 
 func (m *Manager) rememberStalledRead(g *generation, read *sourceRead) {

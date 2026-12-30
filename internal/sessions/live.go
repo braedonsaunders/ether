@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"fmt"
@@ -79,6 +80,12 @@ type LiveBackend interface {
 	Tune(context.Context, *core.Viewer, string, core.ClientCaps, string) (string, error)
 	Serve(http.ResponseWriter, *http.Request, *core.Viewer, string, string, string)
 	Stop(context.Context, *core.Viewer, string) error
+}
+
+// FilmOpener optionally opens a film where the streams of its viewer are looked after: at
+// their limit, one that its app has left ends for it.
+type FilmOpener interface {
+	OpenFilm(context.Context, *core.Viewer, core.ClientCaps, func(context.Context) error) error
 }
 
 // LiveMediaBackend optionally returns the live session's probed or output MediaInfo.
@@ -301,7 +308,7 @@ func (b *Broker) openLive(ctx context.Context, req frontend.OpenRequest, p broke
 		_ = b.deps.Live.Stop(ctx, viewer, liveID)
 		return frontend.Session{}, err
 	}
-	b.publishSessionDeviceID(ctx, session.Device.ID)
+	b.publishSessionDeviceID(ctx, cmp.Or(p.request.Caps.App, session.Device.ID))
 	mvGroup := ""
 	mvTile := 0
 	if mvSession != nil {

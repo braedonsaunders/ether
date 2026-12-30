@@ -235,6 +235,17 @@ SELECT 'again', provider_id, provider_kind, account_fp, info_hash, install_id, p
 				tc.edit(t, db, &now, &node)
 			}
 			svc := startRunOff(t, db, f, srv.URL, now, hub.Node(node), tc.after < 0)
+			if tc.name == "window passed" {
+				// Nothing sends that delete any more, and a clean-up does not wait for it.
+				item := ObservedItem{Kind: ObservedTorrent, ID: "T1", Hash: testHash}
+				x := newCleanupIndex([]ObservedItem{item})
+				if err := svc.cleanupStored(t.Context(), []ObservedItem{item}, x, now, "another"); err != nil {
+					t.Fatal(err)
+				}
+				if why := x.use(item).Reasons; len(why) > 0 {
+					t.Errorf("a clean-up keeps the item: %v", why)
+				}
+			}
 			svc.SetCluster(nil)
 			svc.Close()
 			if want := max(tc.after, 0); len(f.deleted) != want {

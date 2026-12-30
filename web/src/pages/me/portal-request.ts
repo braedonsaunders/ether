@@ -1,4 +1,5 @@
 import { t } from "../../i18n";
+import { signInAdmissionMessage } from "../../lib/sign-in-error";
 
 export class PortalError extends Error {
   code: string;
@@ -44,6 +45,8 @@ export async function request<T>(
 }
 
 function failureMessage(status: number, code: string | undefined): string {
+  const admissionMessage = signInAdmissionMessage(code);
+  if (admissionMessage) return admissionMessage;
   if (code === "invite_unavailable")
     return t(
       "This invite link has already been used or has expired. Ask the person who sent it for a new one.",

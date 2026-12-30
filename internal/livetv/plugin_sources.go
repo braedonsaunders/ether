@@ -2,6 +2,7 @@ package livetv
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
@@ -381,7 +382,7 @@ func (s *Service) PluginSourceChannels(ctx context.Context, sourceID string, inc
 		out = append(out, PluginChannelInfo{
 			ID:        ch.ID,
 			SourceID:  sourceID,
-			Name:      ch.Name,
+			Name:      ch.displayName(),
 			Group:     ch.Group,
 			Number:    ch.Number,
 			Logo:      logo,
@@ -480,6 +481,9 @@ func (s *Service) LiveTVRefTargetsAdult(ctx context.Context, rawRef string) bool
 	return s.channelIsAdultForPlugin(ch, targetSrc)
 }
 
+// Refusing a grant says nothing about the provider's health.
+var errPluginLiveAccess = fmt.Errorf("%w", core.ErrNotAvailable)
+
 // resolveLiveTVRef resolves an opaque livetv-ref://<targetSourceID>/ch:<id>
 // back to its real upstream URL, headers, and owning auth source ID at tune
 // time. Strictly requires the playing channel to belong to an enabled plugin
@@ -491,26 +495,26 @@ func (s *Service) LiveTVRefTargetsAdult(ctx context.Context, rawRef string) bool
 func (s *Service) resolveLiveTVRef(ctx context.Context, c Channel, targetSourceID, entryID string) (string, http.Header, string, map[string]string, error) {
 	ownerSourceID := strings.TrimSpace(c.SourceID)
 	if ownerSourceID == "" {
-		return "", nil, "", nil, core.ErrNotAvailable
+		return "", nil, "", nil, errPluginLiveAccess
 	}
 	ownerSrc, err := s.storedSourceByID(ctx, ownerSourceID)
 	if err != nil || ownerSrc.Disabled {
-		return "", nil, "", nil, core.ErrNotAvailable
+		return "", nil, "", nil, errPluginLiveAccess
 	}
 	pluginID := sourcePluginID(ownerSrc)
 	if pluginID == "" {
-		return "", nil, "", nil, core.ErrNotAvailable
+		return "", nil, "", nil, errPluginLiveAccess
 	}
 	r := s.kindRegistry()
 	r.mu.RLock()
 	authz := r.pluginLiveTVAuthorizer
 	r.mu.RUnlock()
 	if authz == nil {
-		return "", nil, "", nil, core.ErrNotAvailable
+		return "", nil, "", nil, errPluginLiveAccess
 	}
 	allowed, includeAdult := authz(ctx, pluginID, targetSourceID)
 	if !allowed {
-		return "", nil, "", nil, core.ErrNotAvailable
+		return "", nil, "", nil, errPluginLiveAccess
 	}
 
 	targetSrc, err := s.storedSourceByID(ctx, targetSourceID)
@@ -529,14 +533,14 @@ func (s *Service) resolveLiveTVRef(ctx context.Context, c Channel, targetSourceI
 		return "", nil, "", nil, core.ErrNotAvailable
 	}
 	if s.channelRestrictedForPlugin(ctx, ch, targetSrc, includeAdult) {
-		return "", nil, "", nil, core.ErrNotAvailable
+		return "", nil, "", nil, errPluginLiveAccess
 	}
 	// The owner's adult grant only lets the plugin import the channel. Carry
 	// that classification onto the plugin-owned channel so viewer age limits
 	// still apply when it is listed or tuned. Recheck here as a target may have
 	// become adult after the plugin channel was last refreshed.
 	if s.channelIsAdultForPlugin(ch, targetSrc) && !s.adultChannel(ctx, c) {
-		return "", nil, "", nil, core.ErrNotAvailable
+		return "", nil, "", nil, errPluginLiveAccess
 	}
 
 	var chosen StreamSource

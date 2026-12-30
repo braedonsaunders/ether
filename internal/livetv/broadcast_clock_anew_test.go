@@ -102,3 +102,21 @@ func TestAClockStartedAnewIsNewMedia(t *testing.T) {
 		})
 	}
 }
+
+// A fresh TS connection restarted at zero while the backup is down. Its
+// live edge advances well below the old clock, not just the reader's PTS.
+func TestFreshTransportClockDoesNotCostAnotherOpening(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const step = 40 * time.Millisecond
+		p := &providerBroadcastPlanner{s: &Service{}, lastAired: map[string]time.Duration{"primary": time.Minute}}
+		src := &pacedDecoder{last: 2 * time.Minute, step: step}
+		d := &providerBroadcastDecoder{decoder: src, planner: p, sourceID: "primary", ready: func() {}, frame: step, started: time.Now(), firstFrame: steadyFirstFrameRejoin,
+			inputHealth: func() UpstreamHealth {
+				return UpstreamHealth{Kind: "ts", LiveSocket: true, Connected: true, EdgePTS: int64(src.at) * tsClockHz / int64(time.Second)}
+			}}
+		f, err := d.Next(t.Context())
+		if err != nil || f.SourcePTS >= steadyFirstFrameRejoin {
+			t.Fatalf("lost a working connection: %s %v", f.SourcePTS, err)
+		}
+	})
+}

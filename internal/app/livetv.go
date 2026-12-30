@@ -50,7 +50,7 @@ func (a *App) buildLiveTV() error {
 	if a.state != nil {
 		waitingLists = a.state
 	}
-	svc, err := livetv.New(livetv.Options{Offers: liveOffers{a.personalHomeDisk()}, Settled: a.settled, WaitingLists: waitingLists, CatchUpTitleAdmission: a.catchUpTitleAdmission, WorkAllowed: workAllowed, Database: a.dbAvail, Alone: a.liveTVAloneNow, AdmitWork: a.admitLiveTVWork, PlacedVODSearch: a.searchPlacedVOD, PlacedGuide: placedGuide, CheckProfilePIN: func(ctx context.Context, viewer int64, pin core.LivePIN) error {
+	svc, err := livetv.New(livetv.Options{Busy: a.somebodyWaits, AwayStreams: awayStreams{a}, Offers: liveOffers{a.personalHomeDisk()}, Settled: a.settled, WaitingLists: waitingLists, CatchUpTitleAdmission: a.catchUpTitleAdmission, WorkAllowed: workAllowed, Database: a.dbAvail, Alone: a.liveTVAloneNow, Node: a.clusterNodeID(), AskPlaces: a.askShownPlaces, AdmitWork: a.admitLiveTVWork, PlacedVODSearch: a.searchPlacedVOD, PlacedGuide: placedGuide, CheckProfilePIN: func(ctx context.Context, viewer int64, pin core.LivePIN) error {
 		return identity.CheckLivePIN(ctx, a.db, viewer, pin)
 	}, OperatorPolicy: a.cfg.OperatorPolicy(), ActivityChanged: a.onair.SetEnabled, SessionsChanged: a.notifySessionsChanged, UHDWorks: a.resolveUHDPaused, SessionExpired: a.liveTVSessionExpired, VelaPlaybackEvent: a.publishVelaDirectLiveEvent, ObserveSession: func(p *core.PlaySession, ended bool, problem string) {
 		if a.stats == nil || p == nil {
@@ -74,6 +74,13 @@ func (a *App) buildLiveTV() error {
 		}
 	}, VODSourceChanged: a.onIPTVVODSourceChanged, BreakPoints: &markers.BreakStore{DB: a.db}, GuideAI: a.llm, Reels: a.onairReelSnapshot, Graphics: a.onair, InputUser: a.liveTVInputUser, StyleScreens: a.onair.StyleScreens, AudioTrack: a.liveTVAudioTrack, PersonalChanged: func(viewer int64) {
 		a.frontends.notifyLiveLineup(viewer)
+	}, RemindersChanged: func(viewer int64) {
+		if a.frontends != nil && a.frontends.registry != nil {
+			inst, _ := a.frontends.registry.Instance("vela")
+			if obs, ok := inst.(interface{ NotifyLiveLineupChanged(int64) }); ok {
+				obs.NotifyLiveLineupChanged(viewer)
+			}
+		}
 	}, Picker: a.personalize, Watchlist: a.watchlist, State: a.state, Users: a.users, Logger: a.log.With("component", "livetv"), Events: a.eventBus, GuideProvider: &guide.Client{DB: a.db, HTTPClient: egress.Client(egress.CapDirect, 20*time.Second), Token: func() string { return a.cfg.Read().Plex.Token }}, Now: a.fixtureClock(), Showcase: parityShowcase(), DB: a.db, Sealer: a.cfg, Catalog: a.catalog, ImageURL: imageURL, Collections: a.collections, Playback: a.playback, Transcoder: tc, Availability: avail, CheckAvailability: func(ctx context.Context, key core.RatingKey) (bool, bool) {
 		if a.resolver == nil {
 			return false, false
@@ -268,7 +275,7 @@ func (a *App) titleFileLengths(ctx context.Context, keys []core.RatingKey, since
 func (a *App) measureTitleFile(ctx context.Context, key core.RatingKey) ([]time.Duration, error) {
 	runner := a.localRunner()
 	if runner == nil {
-		return nil, nil
+		return nil, core.ErrNotAvailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute) // a folder in the cloud is slow
 	defer cancel()

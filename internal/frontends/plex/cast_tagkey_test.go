@@ -211,13 +211,17 @@ func TestDetailWarmsRealTagKeysAndCachesDurably(t *testing.T) {
 		t.Fatalf("second open status=%d calls=%d", rec2.Code, calls.Load())
 	}
 
-	// Catalogue refresh invalidates the cached credits and triggers one fresh fetch.
+	// A catalogue refresh asks for the credits once more, behind the page. The
+	// page keeps the ones it has.
 	if _, err := db.Exec(`UPDATE catalog_titles SET detail_at=2000 WHERE key=?`, int64(burbs.Key)); err != nil {
 		t.Fatal(err)
 	}
-	rec3 := waitForCredits()
-	if rec3.Code != http.StatusOK || calls.Load() != 2 || !strings.Contains(rec3.Body.String(), `"tagKey":"`+hanksKey+`"`) {
-		t.Fatalf("post-refresh open status=%d calls=%d", rec3.Code, calls.Load())
+	rec3 := f.get(t, path, jsonAccept...)
+	if rec3.Code != http.StatusOK || !strings.Contains(rec3.Body.String(), `"tagKey":"`+hanksKey+`"`) {
+		t.Fatalf("post-refresh open status=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+	for calls.Load() < 2 {
+		time.Sleep(time.Millisecond)
 	}
 }
 

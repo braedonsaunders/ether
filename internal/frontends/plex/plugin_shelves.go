@@ -161,6 +161,12 @@ func (s *Server) beginPluginShelfRows(ctx context.Context, pr *Request, sec Sect
 	if ownerOpen {
 		readKey += "/open"
 	}
+	// An observed read may omit shelves while their index builds. Keep
+	// both in-flight and landed reads separate. Only complete results
+	// are published to the shared last-good snapshot below.
+	if frontend.HomePageWorkObserved(ctx) {
+		readKey += "/observed"
+	}
 	// The next Home build can reuse a detached read's rows or error.
 	if known && buildingHomeScreen(ctx) {
 		if landed := s.landedPluginShelfRead(readKey); landed != nil &&

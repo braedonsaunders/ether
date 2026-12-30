@@ -59,7 +59,7 @@ func TestVirtualChannelDASHPlaysThroughPlexWeb(t *testing.T) {
 		t.Fatalf("dash %d %s", mpd.Code, mpd.Body.String())
 	}
 	manifest := mpd.Body.String()
-	for _, want := range []string{`minimumUpdatePeriod="PT2S"`, `timeShiftBufferDepth="PT1800S"`, `avc1.640028`, `mp4a.40.2`, `width="1280"`} {
+	for _, want := range []string{`minimumUpdatePeriod="PT1S"`, `timeShiftBufferDepth="PT1800S"`, `avc1.640028`, `mp4a.40.2`, `width="1280"`} {
 		if !strings.Contains(manifest, want) {
 			t.Errorf("manifest missing %s\n%s", want, manifest)
 		}

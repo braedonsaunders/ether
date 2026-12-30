@@ -1034,9 +1034,6 @@ type ResolveRequest struct {
 	PresentedAudioLanguages []string
 	// Exclude releases already tried (failover).
 	Exclude []string
-	// SetAsideSlow skips prepared releases held back as a fallback because a
-	// prior playback recorded a slow-delivery verdict for them.
-	SetAsideSlow []string
 	// ExcludeReleases excludes every copy/repost matching these releases
 	// (same content/source/info/stream identity or normalized release name),
 	// used for content-level rejections such as probed audio language mismatch.
@@ -1230,6 +1227,8 @@ type MIMESource interface {
 // the host in the URL so a redirect is auditable without logging a signed
 // link; it is display metadata, never part of the address.
 type DirectSourceLink struct {
+	// DebridKind names the debrid service holding the file; "" for an add-on.
+	DebridKind string
 	Addon      bool
 	CachedHead bool
 	URL        string
@@ -1383,6 +1382,9 @@ type StreamInfo struct {
 	Rotation      *float64 `json:"rotation,omitempty"`
 	BitDepth      int      `json:"bitDepth,omitempty"`
 	ColorTransfer string   `json:"colorTransfer,omitempty"` // smpte2084 = HDR10, arib-std-b67 = HLG
+	// HEVCFieldSequence means each decoded picture is one field. Height
+	// describes the reconstructed frame, not the individual field.
+	HEVCFieldSequence bool `json:"hevcFieldSequence,omitempty"`
 	// HEVCParameterSets reports a complete VPS/SPS/PPS hvcC record, safe for mp4toannexb.
 	HEVCParameterSets bool `json:"hevcParameterSets,omitempty"`
 	// InBandParameterSets reports an ISO decoder configuration record (avcC
@@ -1465,7 +1467,27 @@ func (c Chapter) OnTimeline(duration time.Duration) (Chapter, bool) {
 // scan and rotation facts, duration provenance, and format start_time.
 // Persisted probes from an older generation are cache misses. Version 14
 // excludes best-effort probes whose stream list may be incomplete.
-const ProbeFactsVersion = 14
+// Version 15 refreshes the Matroska track DURATION playable end.
+const ProbeFactsVersion = 15
+
+// probeFactsVersionOtherContainers is the oldest version whose facts still hold
+// for a file that isn't Matroska: 15 changed only what a Matroska probe reads.
+// A version that changes what other containers yield raises this to itself.
+const probeFactsVersionOtherContainers = 14
+
+// ProbeFactsCurrent reports whether facts stored with version by an earlier
+// probe of info's file still hold.
+func ProbeFactsCurrent(version int, info MediaInfo) bool {
+	if version == ProbeFactsVersion {
+		return true
+	}
+	// Only a container known not to be Matroska: an unnamed one may be.
+	switch info.Container {
+	case "", "mkv", "webm":
+		return false
+	}
+	return version >= probeFactsVersionOtherContainers && version < ProbeFactsVersion
+}
 
 // MediaByteSpan identifies the portion of the original containing startup media.
 type MediaByteSpan struct {

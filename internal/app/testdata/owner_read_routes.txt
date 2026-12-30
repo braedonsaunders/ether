@@ -88,6 +88,7 @@ admin/admin.go routes GET /api/users | read
 admin/admin.go routes GET /api/users/{id} | read
 admin/admin.go routes GET /api/users/{id}/devices | read
 admin/admin.go routes GET /api/users/{id}/identities | read
+admin/admin.go routes GET /api/viewers/{id}/app-settings | read
 admin/admin.go routes GET /api/viewers/{id}/apps | read
 admin/admin.go routes GET /api/viewers/{id}/contact-info | read
 admin/admin.go routes GET /api/viewers/{id}/default-vela-skin | read
@@ -272,6 +273,7 @@ app/extensions.go extensionHandlers mount "subtitle-sync" | mount
 app/extensions.go extensionHandlers mount "updates" | mount
 app/extensions.go extensionHandlers mount "viewer-plex-defaults" | mount
 app/frontend_adapter.go mountAdapterMedia pattern frontendadapter.KindMediaPath | protocol
+app/libraries_console.go handler GET /cache | read
 app/libraries_console.go handler GET /catalogue-sources | derived
 app/libraries_console.go handler GET /child-setup | read
 app/libraries_console.go handler GET /pickable | read
@@ -354,6 +356,7 @@ clusterconfig/handler.go Handler GET /settings | read
 episodeorder/http.go Router GET /shows/{show}/groups | read
 episodeorder/http.go Router GET /shows/{show}/release-numbering | read
 episodeorder/http.go Router GET /shows/{show}/users/{user} | read
+livetv/channel_tidy_http.go tidyRoutes GET /tidy | read
 livetv/dvr_http.go dvrRoutes GET /dvr | read
 livetv/dvr_http.go dvrRoutes GET /dvr/jobs | read
 livetv/dvr_http.go dvrRoutes GET /dvr/jobs/{id} | read

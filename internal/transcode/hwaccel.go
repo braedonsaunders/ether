@@ -32,6 +32,8 @@ const DefaultVAAPIDevice = "/dev/dri/renderD128"
 
 // features is what the ffmpeg build offers: encoders, hwaccels, filters.
 type features struct {
+	openCLHelpAnswered  bool
+	openCLPeak          bool // this build exposes both peak and brightest-channel mode
 	openCL              *openCLProbe
 	softwareToneMapOnly bool
 	noToneScale         bool // the card could not make an HDR picture smaller for the processor
@@ -199,6 +201,18 @@ func probeFeatures(ctx context.Context, r Runner, ffmpeg string, probeVideo, pro
 		// Optional probing cannot make a formerly usable build fail startup.
 		if help, helpErr := run("-h", "filter=scale_vt"); helpErr == nil {
 			f.scaleVTFormat = filterHasOption(help, "format")
+		}
+	}
+	if probeHardware && f.hasFilter("tonemap_opencl") {
+		help, err := run("-h", "filter=tonemap_opencl")
+		f.openCLHelpAnswered = err == nil && (filterHasOption(help, "tonemap") || filterHasOption(help, "tonemap_mode") || filterHasOption(help, "peak"))
+		if f.openCLHelpAnswered && filterHasOption(help, "tonemap_mode") && filterHasOption(help, "peak") {
+			for _, line := range strings.Split(string(help), "\n") {
+				if fields := strings.Fields(line); len(fields) > 1 && fields[0] == "max" && fields[1] == "0" {
+					f.openCLPeak = true
+					break
+				}
+			}
 		}
 	}
 	if probeHardware && f.hasFilter("vpp_qsv") {
@@ -399,6 +413,7 @@ func vaapiRCProbeArgs(encoder, device, rcMode string, main10, scale bool) []stri
 
 // hwDetector confirms hardware encoders.
 type hwDetector struct {
+	checks      *encoderChecks
 	runner      Runner
 	ffmpeg      string
 	goos        string
@@ -411,11 +426,70 @@ type hwDetector struct {
 	vendor        func(string) string
 }
 
+// encoderChecks lives only during detection. An incomplete result keeps
+// answers to exact probe commands so the idle retry asks only what is open.
+// Never persist the driver's output (it can contain paths or device details).
+type encoderChecks struct {
+	answers     map[string]string
+	open        bool
+	encoderOpen bool
+}
+
+func (c *encoderChecks) note(ctx context.Context, key string, err error, said string) {
+	if ctx.Err() != nil || endedWithoutAnswer(ctx, err) || killedFromOutside(err) {
+		c.open = true
+		return
+	}
+	if err == nil {
+		c.answers[key] = ""
+		return
+	}
+	line := strings.ToLower(said + " " + err.Error())
+	if !passingTrouble(line) && !strings.Contains(line, "temporarily unavailable") {
+		for _, reason := range []string{
+			"not supported", "does not support", "no capable device", "no nvenc capable devices",
+			"unknown encoder", "encoder not found", "unsupported codec", "unsupported profile",
+			"no usable encoding entrypoint", "no usable encoding profile", "amf_not_supported",
+			"mfxvideoencode_query: unsupported", "mfx video encoder: unsupported",
+		} {
+			if strings.Contains(line, reason) {
+				c.answers[key] = reason
+				return
+			}
+		}
+		if isQSVSessionUnsupported(err) || strings.Contains(line, "mfx session") && strings.Contains(line, "unsupported") {
+			c.answers[key] = "MFX session unsupported"
+			return
+		}
+	}
+	c.open = true
+}
+
 func (d hwDetector) testRun(ctx context.Context, args []string) error {
+	var key string
+	if d.checks != nil {
+		key = strings.Join(args, "\x00")
+		if reason, ok := d.checks.answers[key]; ok {
+			if reason != "" {
+				return fmt.Errorf("hardware probe: %s", reason)
+			}
+			return nil
+		}
+	}
 	var stderr bytes.Buffer
 	ctx, cancel := context.WithTimeout(ctx, hardwareTestLimit(ctx, 20*time.Second))
 	defer cancel()
 	err := d.runner.Run(ctx, Command{Path: d.ffmpeg, Args: args, Stderr: d.vaapiVulkan.watch(args, &stderr), Background: d.background, hardwareProbe: true})
+	if d.checks != nil {
+		d.checks.note(ctx, key, err, stderr.String())
+		if _, settled := d.checks.answers[key]; !settled {
+			for i := len(args) - 2; i >= 0 && args[i] != "-i"; i-- {
+				if args[i] == "-c:v" && hardwareVideoBackend(args[i+1]) != "" {
+					d.checks.encoderOpen = true
+				}
+			}
+		}
+	}
 	if err == nil {
 		return nil
 	}

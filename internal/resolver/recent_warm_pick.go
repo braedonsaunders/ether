@@ -24,7 +24,7 @@ type warmPickKey struct {
 }
 
 func recentWarmKey(req core.ResolveRequest) (warmPickKey, bool) {
-	if req.Prefer != "" || len(req.Exclude) != 0 || len(req.ExcludeReleases) != 0 || len(req.SetAsideSlow) != 0 {
+	if req.Prefer != "" || len(req.Exclude) != 0 || len(req.ExcludeReleases) != 0 {
 		return warmPickKey{}, false
 	}
 	return playPickKey(req)
@@ -67,8 +67,7 @@ func (s *Service) rememberWarmPick(key warmPickKey, res *core.Resolution, unveri
 }
 
 // ForgetTransientPick drops in-memory warm and automatic-slot caches for a
-// release whose playback open failed or timed out, so the next press does not
-// reuse the stalled pick before exclusions run.
+// release whose playback open failed or timed out, so a fresh resolve can weigh it again.
 func (s *Service) ForgetTransientPick(title core.RatingKey, rel core.Release) {
 	if s == nil || (rel.ID == "" && rel.EffectiveContentID() == "" && rel.SourceHash == "" && rel.InfoHash == "" && rel.StreamURL == "") {
 		return

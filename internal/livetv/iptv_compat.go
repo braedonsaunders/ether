@@ -32,7 +32,7 @@ func (s *Service) relayPlan(ss *session, info core.MediaInfo) (dec core.Decision
 	videoEncode := s.o.OperatorPolicy.Allows(operatorpolicy.VideoEncode)
 	tc := s.transcoder()
 	opts := liveAudioOptions(info, caps)
-	opts.DirectStream = !ss.info.Channel.Transcode || !videoEncode
+	opts.DirectStream = !ss.info.Channel.Transcode && (ss.copyFirst || !s.piecesTooLong(ss, info)) || !videoEncode
 	opts.ForceAudioEncode = ss.caps.LiveRecoveryEncode
 	dec = tc.Decide(info, caps, opts)
 	if videoEncode && !dec.VideoCopy && dec.VideoCodec == "hevc" && ss.caps.SupportsVideo("h264") &&
@@ -50,7 +50,11 @@ func (s *Service) relayPlan(ss *session, info core.MediaInfo) (dec core.Decision
 		}
 	}
 	canSteady := !ss.copyFirst && (ss.steadyRefused == "" || ss.steadyRefused == steadyRefusedCopy)
-	steady = videoEncode && !ss.caps.LiveRecoveryEncode && canSteady && s.screenStyle(ss.info.Channel, false) != "error" && !dec.VideoCopy && s.canEscalateSteady(info)
+	// Steady is the shared video encoder: it only applies to a decision that
+	// re-encodes a video stream. An audio-only source carries VideoCopy=false
+	// because there is no video stream to copy, and must stay on its own
+	// relay instead of escalating into a video broadcast.
+	steady = videoEncode && !ss.caps.LiveRecoveryEncode && canSteady && s.screenStyle(ss.info.Channel, false) != "error" && dec.EncodesVideo(info) && s.canEscalateSteady(info)
 	if relayTSOnly(ss.caps) {
 		dec.Container = "mpegts"
 	} else if broadcastUsesFMP4(ss.caps) {
@@ -117,7 +121,8 @@ func (s *Service) startIPTVRelay(ctx context.Context, ss *session, info core.Med
 	}
 	if steady {
 		prevTranscode := ss.info.Channel.Transcode
-		s.revokeInput(ss)
+		ctx, letGo := s.keepLine(ctx, ss)
+		defer letGo()
 		c := ss.info.Channel
 		c.Transcode = true
 		ss.info.Channel = c
@@ -135,25 +140,8 @@ func (s *Service) startIPTVRelay(ctx context.Context, ss *session, info core.Med
 		}
 	}
 	started := time.Now()
-	attrs := []any{}
-	planned := dec
-	if next, evidence := s.historyDecision(ss, info, dec, cut); evidence != "" {
-		// The source's history says copy would hand damage or stalled
-		// cuts to the player: start re-encoded instead of copy-then-switch.
-		dec = next
-		attrs = append(attrs, "reason", "history", "evidence", evidence)
-	}
-	if dec.VideoCopy && ss.steadyRefused == steadyRefusedCapacity && s.piecesTooLong(ss, info) {
-		return Diagnose("relay_start", transcode.ErrTooManyTranscodes)
-	}
-	s.sessionLog(ss).Info("live playback path selected", append([]any{"path", string(dec.Kind), "decision", dec.Reason, "video_copy", dec.VideoCopy, "audio_copy", dec.AudioCopy, "container", dec.Container, "video_codec", dec.VideoCodec, "audio_codec", dec.AudioCodec}, attrs...)...)
+	s.logPlaybackPath(ss, &info, dec, "path", string(dec.Kind), "decision", dec.Reason)
 	lease, err := s.startOwnedRelay(ctx, ss, info, relayCaps(ss.caps), dec, cut)
-	if errors.Is(err, transcode.ErrTooManyTranscodes) && planned.VideoCopy && !dec.VideoCopy && ctx.Err() == nil && !s.piecesTooLong(ss, info) {
-		// Only the source's history asked for an encoder. The viewer can take the picture as it is.
-		s.sessionLog(ss).Info("live relay copies the picture", "reason", "every encoder is in use")
-		dec = planned
-		lease, err = s.startOwnedRelay(ctx, ss, info, relayCaps(ss.caps), dec, cut)
-	}
 	if err != nil {
 		return Diagnose("relay_start", err)
 	}
@@ -172,6 +160,10 @@ func liveRelayInfo(source core.MediaInfo, dec core.Decision) core.MediaInfo {
 		video := *v
 		video.Index = 0
 		if !dec.VideoCopy {
+			if video.HEVCFieldSequence {
+				video.HEVCFieldSequence, video.Interlaced = false, false
+				video.FieldOrder, video.ProbedInterlaced = "progressive", nil
+			}
 			video.Codec = dec.VideoCodec
 			video.CodecString, video.Profile, video.Level = "", "", 0
 			video.DolbyVision = false

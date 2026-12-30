@@ -153,6 +153,8 @@ type playSession struct {
 	multiviewTile                            int
 	trickplayCurrent                         trickplayOfferKey
 	trickplayPublished                       trickplayOfferKey
+	trickplayPointed                         int // 1 + the slot somebody last asked for, until it is told
+	trickplayPointedTold                     time.Time
 	trickplayLastPublish                     time.Time
 	trickplayGenerating                      bool
 	trickplayRefreshSeq, trickplayAppliedSeq uint64
@@ -433,7 +435,7 @@ func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *fro
 	if e != nil {
 		var capErr *frontend.ProviderConnectionCapError
 		if errors.As(e, &capErr) {
-			sendProviderConnectionCap(w, requestDevice(r).Language)
+			sendProviderConnectionCap(w, e, requestDevice(r).Language)
 			return
 		}
 		if b.ChannelID != "" {
@@ -871,6 +873,9 @@ func (s *playSession) publishPlanState(kind string) {
 	if kind == "plan" {
 		s.lastPlanEvent = time.Now()
 		if s.trickplayCurrent != s.trickplayPublished {
+			if s.trickplayPointedReadyLocked() {
+				s.trickplayPointed, s.trickplayPointedTold = 0, s.lastPlanEvent
+			}
 			s.trickplayPublished = s.trickplayCurrent
 			s.trickplayLastPublish = s.lastPlanEvent
 		}
@@ -1080,7 +1085,9 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		s.stopping = true
 		defer func() { s.stopping = false }()
 		var e error
-		if !s.stopPort(w, func() { e = i.host.Sessions.Stop(r.Context(), i.access(r, v), id) }) {
+		if !s.stopPort(w, func() {
+			e = frontend.StopAfterRequest(r.Context(), func(ctx context.Context) error { return i.host.Sessions.Stop(ctx, i.access(r, v), id) })
+		}) {
 			return
 		}
 		if e != nil {
@@ -1212,10 +1219,12 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 				var err error
 				if !s.stopPort(w, func() {
 					access := i.access(r, v)
-					err = i.host.Sessions.Report(r.Context(), access, id, frontend.Timeline{Position: duration, Duration: duration, State: "ended", UserAction: true})
-					if err == nil {
-						err = i.host.Sessions.Stop(r.Context(), access, id)
-					}
+					err = frontend.StopAfterRequest(r.Context(), func(ctx context.Context) error {
+						if e := i.host.Sessions.Report(ctx, access, id, frontend.Timeline{Position: duration, Duration: duration, State: "ended", UserAction: true}); e != nil {
+							return e
+						}
+						return i.host.Sessions.Stop(ctx, access, id)
+					})
 				}) {
 					return
 				}

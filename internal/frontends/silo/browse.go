@@ -998,6 +998,8 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := frontend.ItemRequest{Viewer: v, Device: device(r), Key: key}
+	// Match the capability builder's product key on playback/start.
+	req.Device.Product = cmp.Or(req.Device.Product, r.UserAgent())
 	d, err := i.host.Experience.Item(frontend.WithViewerZone(frontend.WithColdDetail(r.Context(), key), r.URL.Query().Get("timezone")), req)
 	if err != nil {
 		if detailOpensSource(r.URL.Path) && writePlaybackSourceProblem(w, i.host.UnreleasedPlaybackError(r.Context(), req, time.Now(), err), r.Header.Get("Accept-Language")) {
@@ -1405,10 +1407,16 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				}
 				// Silo’s Apple DTO decodes file_size as a required Int64.
 				// Zero remains the compatibility value for an unknown size.
-				item := map[string]any{"file_id": id, "resolution": resolution, "codec_video": video, "codec_audio": audio, "hdr": hdr, "container": container, "duration": duration, "file_size": size, "bitrate": bitrate, "added_at": d.Title.DateAdded(time.Now()).UTC().Format("2006-01-02T15:04:05.000Z")}
-				if d.Title.DateAdded(time.Now()).IsZero() {
-					delete(item, "added_at")
+				// Silo's Apple DTO decodes added_at as a required Date, so
+				// it is always present. Date added is the release or air
+				// date; a title without one, or with one still ahead,
+				// gets the epoch, as a live channel's version does —
+				// never a date the title does not have.
+				addedAt := d.Title.DateAdded(time.Now())
+				if addedAt.IsZero() {
+					addedAt = time.Unix(0, 0)
 				}
+				item := map[string]any{"file_id": id, "resolution": resolution, "codec_video": video, "codec_audio": audio, "hdr": hdr, "container": container, "duration": duration, "file_size": size, "bitrate": bitrate, "added_at": addedAt.UTC().Format("2006-01-02T15:04:05.000Z")}
 				if version.FileName != "" || version.Display.ReleaseName != "" ||
 					len(versions) > 1 && (version.Display.FileLabel != "" || !estimated) ||
 					estimated && resolution == "" && audio == "" && !hdr && version.Display.Label != "" {

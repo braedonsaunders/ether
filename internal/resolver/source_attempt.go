@@ -3,10 +3,10 @@ package resolver
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/nzb"
 )
@@ -135,10 +135,12 @@ func describeSourceAttempt(ctx context.Context, v validation) sourceAttemptResul
 		result.reason, result.scope, result.retry = attemptMissingArticle, attemptTarget, retryOtherSource
 	case errors.Is(err, core.ErrArticleCorrupt):
 		result.reason, result.scope, result.retry = attemptCorruptArticle, attemptTarget, retryOtherSource
-	case errors.Is(err, nzb.ErrInvalid), strings.Contains(err.Error(), "is not an NZB"):
+	case errors.Is(err, nzb.ErrInvalid), errors.Is(err, newznab.ErrNotNZB):
 		result.reason, result.scope, result.retry = attemptInvalidNZB, attemptRelease, retryOtherSource
 	case errors.Is(err, core.ErrNoUsableFile):
 		result.reason, result.scope, result.retry = attemptNoUsableFile, attemptTarget, retryOtherSource
+	case accountUnavailable(err):
+		result.reason, result.scope, result.retry = attemptRejected, attemptAccount, retryOtherSource
 	case errors.Is(err, core.ErrReleaseRejected), errors.Is(err, core.ErrReleaseIdentity):
 		// This error can describe a title-specific rejection. Leave the
 		// durable scope to the existing evidence and failed-grab rules.
@@ -162,8 +164,21 @@ func (a sourceAttemptResult) permanentGrab() bool {
 	return permanentGrabFailure(a.err)
 }
 
+// The account can disappear between selection and the actual open.
+// A refused debrid login reaches us after acquisition tried the other accounts.
+func accountUnavailable(err error) bool {
+	return errors.Is(err, debrid.ErrNoProvider) || errors.Is(err, debrid.ErrAuth) || errors.Is(err, debrid.ErrNoUsenetProvider)
+}
+
+// A mismatched release or a vanished account rules out this candidate
+// without saying anything about its health. Keep trying other copies,
+// including lower qualities, without recording a failed grab.
+func skipCandidate(err error) bool {
+	return errors.Is(err, core.ErrReleaseIdentity) || accountUnavailable(err)
+}
+
 // refundHealthSlot follows the existing admission rule even if a joined error
 // also carries another failure. The attempt did not reach the health check.
 func (a sourceAttemptResult) refundHealthSlot() bool {
-	return !a.healthChecked && (errors.Is(a.err, core.ErrBudgetExhausted) || errors.Is(a.err, core.ErrReleaseIdentity))
+	return !a.healthChecked && (errors.Is(a.err, core.ErrBudgetExhausted) || skipCandidate(a.err))
 }

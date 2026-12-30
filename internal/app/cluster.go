@@ -173,7 +173,7 @@ func (a *App) describeLiveGroup(group string) *core.PlaySession {
 	if a.livetv == nil {
 		return nil
 	}
-	for _, s := range a.livetv.ViewingSessions() {
+	for _, s := range a.livetv.DisplayedSessions() {
 		if s.ID == group {
 			return s
 		}

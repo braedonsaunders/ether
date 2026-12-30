@@ -1853,7 +1853,7 @@ func decodeVaultMedia(raw string) (core.MediaInfo, bool) {
 	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
 		return core.MediaInfo{}, false
 	}
-	if rec.FactsVersion != core.ProbeFactsVersion || rec.Info.Estimated || rec.Info.Video() == nil {
+	if !core.ProbeFactsCurrent(rec.FactsVersion, rec.Info) || rec.Info.Estimated || rec.Info.Video() == nil {
 		return core.MediaInfo{}, false
 	}
 	return rec.Info, true

@@ -74,3 +74,23 @@ func TestPosterColourPicks(t *testing.T) {
 		t.Fatalf("grey art gave coloured glass %v", c.nrgba())
 	}
 }
+
+// With no release known the tier mark draws nothing: a bare grey bar read as a
+// divider whose label was missing.
+func TestTierMarkNeedsAKnownQuality(t *testing.T) {
+	l := normalizeDesignLayers(&DesignLayers{Marks: &MarksLayer{X: .05, Y: .05}})
+	s := &Service{}
+	for _, tokens := range [][]string{nil, {"4K"}} {
+		poster := image.NewRGBA(image.Rect(0, 0, 500, 750))
+		if err := s.paintMarks(poster, l, tokens); err != nil {
+			t.Fatal(err)
+		}
+		drawn := false
+		for _, v := range poster.Pix {
+			drawn = drawn || v != 0
+		}
+		if drawn != (len(tokens) > 0) {
+			t.Errorf("quality %v: drawn %t", tokens, drawn)
+		}
+	}
+}

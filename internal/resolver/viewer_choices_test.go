@@ -2,9 +2,11 @@ package resolver
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -335,5 +337,100 @@ func TestShowChoiceYieldsToDeclaredHeightCap(t *testing.T) {
 	}
 	if got := capped(3, 720); got != "ep3-1080p" {
 		t.Fatalf("720 cap without a 720p copy = %s, want ep3-1080p", got)
+	}
+}
+
+func TestRememberedShowStillOffersRankedWinner(t *testing.T) {
+	ctx := t.Context()
+	lo := withParsed(rel("hd", "Severance.S01E02.1080p.WEB-DL.H264.AAC-GRP", 4000))
+	hi := withParsed(rel("uhd", "Severance.S01E02.2160p.WEB-DL.HEVC.AAC-GRP", 8000))
+	idx := &episodeChoiceIndexer{byEpisode: map[int][]core.Release{2: {lo, hi}}}
+	cfg := testCfg()
+	cfg.Quality.Rules = append([]config.QualityRule{{ID: "limited", Viewers: []int64{8}, Profile: "1080p"}}, cfg.Quality.Rules...)
+	svc := New(idx, fakeHealth{}, nil, cfg, Options{})
+	defer svc.Close()
+	req := core.ResolveRequest{Title: testEpisodeTitle(95396, 1, 2), Client: appleTVCaps(), User: &core.User{ID: 7}}
+	req.Client.Protocol = "silo"
+	if done := svc.RefillSearchCache(req.Title); done != nil {
+		<-done
+	}
+	menu := func() []core.ReleaseVariant {
+		t.Helper()
+		vs, err := svc.VersionSlots(ctx, req, core.MaxVariants, true)
+		if err != nil || len(vs) == 0 {
+			t.Fatalf("menu: %v", err)
+		}
+		return vs
+	}
+	before := menu()
+	if len(before) != 1 || before[0].Release.ID != hi.ID {
+		t.Fatalf("default menu: %d rows, Auto %q", len(before), before[0].Release.ID)
+	}
+	first := withParsed(rel("first", "Severance.S01E01.1080p.WEB-DL.H264.AAC-GRP", 4000))
+	if err := svc.RecordViewerChoice(ctx, req.User.ID, testEpisodeTitle(95396, 1, 1), first.ID, first, nil); err != nil {
+		t.Fatal(err)
+	}
+	vs := menu()
+	if !vs[0].Remembered || vs[0].Release.ID != lo.ID {
+		t.Fatalf("Auto %q remembered=%v", vs[0].Release.ID, vs[0].Remembered)
+	}
+	if len(vs) != 2 || vs[1].Release.ID != hi.ID {
+		t.Errorf("got %d rows, want remembered 1080p then ranked 2160p", len(vs))
+	}
+	req.User = &core.User{ID: 8}
+	if err := svc.RecordViewerChoice(ctx, req.User.ID, testEpisodeTitle(95396, 1, 1), first.ID, first, nil); err != nil {
+		t.Fatal(err)
+	}
+	if capped := menu(); len(capped) != 1 || capped[0].Release.ID != lo.ID || !capped[0].Remembered {
+		t.Fatalf("1080p profile: %d rows, Auto %q", len(capped), capped[0].Release.ID)
+	}
+}
+
+func TestRememberedShowKeepsPlexPositions(t *testing.T) {
+	for _, protocol := range []core.Protocol{"plex", "vela", "jellyfin"} {
+		t.Run(string(protocol), func(t *testing.T) {
+			ctx := t.Context()
+			lo := withParsed(rel("hd", "Severance.S01E02.1080p.WEB-DL.H264.AAC-GRP", 4000))
+			hi := withParsed(rel("uhd", "Severance.S01E02.2160p.WEB-DL.HEVC.AAC-GRP", 8000))
+			idx := &episodeChoiceIndexer{byEpisode: map[int][]core.Release{2: {lo, hi}}}
+			cfg := testCfg()
+			cfg.Resolver.SameQualityAlternatives = 2
+			svc := New(idx, fakeHealth{}, nil, cfg, Options{})
+			defer svc.Close()
+			req := core.ResolveRequest{Title: testEpisodeTitle(95396, 1, 2), Client: appleTVCaps(), User: &core.User{ID: 7}}
+			req.Client.Protocol = protocol
+			if done := svc.RefillSearchCache(req.Title); done != nil {
+				<-done
+			}
+			menu := func(auto string) []string {
+				t.Helper()
+				vs, err := svc.VersionSlots(ctx, req, core.MaxVariants, true)
+				if err != nil || len(vs) == 0 || vs[0].Release.ID != auto {
+					t.Fatalf("expected Auto %q, got %d rows, error %v", auto, len(vs), err)
+				}
+				var rows []string
+				for _, v := range vs[1:] {
+					rows = append(rows, v.ID+"="+v.Release.ID)
+				}
+				return rows
+			}
+			before := menu(hi.ID)
+			first := withParsed(rel("first", "Severance.S01E01.1080p.WEB-DL.H264.AAC-GRP", 4000))
+			if err := svc.RecordViewerChoice(ctx, req.User.ID, testEpisodeTitle(95396, 1, 1), first.ID, first, nil); err != nil {
+				t.Fatal(err)
+			}
+			during := menu(lo.ID)
+			if _, err := svc.ClearViewerChoice(ctx, req.User.ID, req.Title, "all"); err != nil {
+				t.Fatal(err)
+			}
+			after := menu(hi.ID)
+			want := before
+			if protocol != "plex" {
+				want = []string{hi.ID + "=" + hi.ID}
+			}
+			if !slices.Equal(want, during) || !slices.Equal(before, after) {
+				t.Errorf("non-Auto rows before %v, remembered %v, cleared %v", before, during, after)
+			}
+		})
 	}
 }

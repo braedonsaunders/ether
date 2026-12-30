@@ -729,15 +729,6 @@ func (m *Manager) recordSourceSelection(ctx context.Context, s *session, g *gene
 }
 
 func (m *Manager) noteUsenetThroughput(s *session, ev core.UsenetThroughputEvent) {
-	if ev.Ineffective {
-		before, after := ev.DeliveredBefore/1e6, ev.Delivered/1e6
-		m.recordTimeline(s, TimelineEvent{
-			Kind: "usenet_backup_ineffective", Level: "info",
-			Message: fmt.Sprintf("Backup providers didn't help (shared bottleneck): %.1f MB/s before, %.1f MB/s after", before, after),
-			Detail:  fmt.Sprintf("%.1f|%.1f", before, after),
-		})
-		return
-	}
 	kind, message := "usenet_backup_added", "Primary provider was too slow. Added backup providers."
 	if ev.Recovered {
 		kind, message = "usenet_primary_recovered", "Returned to the primary provider."

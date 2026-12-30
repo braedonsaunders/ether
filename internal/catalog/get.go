@@ -154,7 +154,13 @@ func (c *Catalog) getVisibleTitle(ctx context.Context, key core.RatingKey) (*cor
 }
 
 func (c *Catalog) getVisible(ctx context.Context, t *core.Title) bool {
-	return t != nil && (c.visibleTitle(t) || c.hasPinnedChild(ctx, t) || c.ArrLibraryDownloaded(ctx, t.Key))
+	// Availability is asked for nobody in particular, as visibleTitle does;
+	// somebody bringing in a title they keep stays that.
+	at := context.Background()
+	if ctx.Value(keepingKey{}) != nil {
+		at = Keeping(at)
+	}
+	return !c.hiddenFrom(ctx, t) && (c.visibleTitleAt(at, t) || c.hasPinnedChild(ctx, t) || c.ArrLibraryDownloaded(ctx, t.Key))
 }
 
 // upcomingMovie permits metadata browsing only; playback still enforces release availability.
@@ -168,12 +174,12 @@ func (c *Catalog) visibleTitle(t *core.Title) bool {
 
 func (c *Catalog) visibleTitleAt(ctx context.Context, t *core.Title) bool {
 	now, cfg := c.now(), c.config()
-	return c.visibleLocalTitle(t) && (core.Unreleased(ctx) && t.Type == core.TypeMovie || c.HasPlaybackPin(t.Key) || c.upcomingMovie(t) ||
+	return c.visibleLocalTitle(ctx, t) && (core.Unreleased(ctx) && t.Type == core.TypeMovie || c.HasPlaybackPin(t.Key) || c.upcomingMovie(t) ||
 		(selectedEpisodeReleased(t, now) && (cfg.ReleaseMode != config.ModeDigital || c.homeVisibleAt(ctx, t, now, cfg.HomeReleaseOffsetDays))))
 }
 
-func (c *Catalog) visibleLocalTitle(t *core.Title) bool {
-	return t != nil && !t.Adult && (t.Type != core.TypeSeason || listableSeason(t, c.now()))
+func (c *Catalog) visibleLocalTitle(ctx context.Context, t *core.Title) bool {
+	return !c.hiddenFrom(ctx, t) && (t.Type != core.TypeSeason || listableSeason(t, c.now()))
 }
 
 // CachedGet serves the stored title with the same visibility gates as Get.
@@ -183,7 +189,7 @@ func (c *Catalog) CachedGet(ctx context.Context, key core.RatingKey) (*core.Titl
 	if err != nil {
 		return nil, err
 	}
-	if !c.visibleTitleAt(ctx, t) && !c.hasPinnedChild(ctx, t) && !c.ArrLibraryDownloaded(ctx, t.Key) {
+	if c.hiddenTitle(t) || !c.visibleTitleAt(ctx, t) && !c.hasPinnedChild(ctx, t) && !c.ArrLibraryDownloaded(ctx, t.Key) {
 		return nil, core.ErrNotFound
 	}
 	if !noReadWait(ctx) {

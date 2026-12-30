@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/livetv/dvr"
@@ -105,6 +107,7 @@ func dvrItemFields(ms int64, rating string, genres []string) map[string]json.Raw
 type dvrHints struct {
 	Path        string  `json:"path"`
 	DurationSec float64 `json:"durationSec,omitempty"`
+	ClockCheck  bool    `json:"clockCheck,omitempty"`
 	// Genres are this recording's own; the item carries its whole show's.
 	Genres []string `json:"genres,omitempty"`
 }
@@ -116,8 +119,10 @@ type dvrRegFlight struct {
 
 // dvrLibrary keeps the recordings libraries in step with the DVR store.
 type dvrLibrary struct {
-	a     *App
-	store *dvr.Store
+	a          *App
+	store      *dvr.Store
+	clocks     singleflight.Group
+	clockWaits recordingClockWaiters
 	// items is taken once at build: the sync runs in the background and
 	// must not read App fields that tests or shutdown may clear.
 	items *pluginitems.Service
@@ -139,6 +144,8 @@ type dvrLibrary struct {
 	failed int
 	stuck  bool            // only what failed is left
 	named  map[string]bool // the failed recordings the log names
+
+	clockProjectionReady bool
 }
 
 // recordingGenres follows the genres of the recordings made before the
@@ -233,7 +240,8 @@ func (a *App) buildDVRLibrary(ctx context.Context) {
 	l := &dvrLibrary{a: a, store: dvr.NewStore(a.db, nil), items: a.pluginsRT.pluginitems, libs: a.libraries, wake: make(chan struct{}, 1)}
 	l.register = func(ctx context.Context) error {
 		for _, k := range dvrKinds() {
-			_, err := kinds.RegisterHostKind(ctx, adapters.HostKind{PluginID: dvrLibraryPlugin, Kind: k, Root: root, Resolve: l.resolve, OpenPlacedFile: a.openPlacedRecording})
+			_, err := kinds.RegisterHostKind(ctx, adapters.HostKind{PluginID: dvrLibraryPlugin, Kind: k, Root: root, Resolve: l.resolve,
+				OpenPlacedFile: a.openPlacedRecording, WrapLocalFile: l.wrapLocalRecording})
 			if err != nil && !errors.Is(err, libraries.ErrDeleted) {
 				return fmt.Errorf("register %s: %w", k.Key, err)
 			}
@@ -318,11 +326,16 @@ func (l *dvrLibrary) changed() {
 		for {
 			ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 			more, err := l.sync(ctx)
+			if !more && !l.clockProjectionReady && err == nil {
+				l.clockProjectionReady, err = l.store.ClockProjectionReady(ctx)
+				// Check the queue once more after the backfill commits its last page.
+				more = l.clockProjectionReady
+			}
 			cancel()
 			if err != nil && parent.Err() == nil {
 				l.a.log.Warn("recordings library sync failed", "error", err)
 			}
-			if !more && !l.a.recordingGenres.settled.Load() {
+			if !more && (!l.a.recordingGenres.settled.Load() || !l.clockProjectionReady) {
 				// The update still queues recordings, or some keep failing.
 				wait := 2 * time.Second
 				if l.stuck {
@@ -577,6 +590,12 @@ func (l *dvrLibrary) project(ctx context.Context, change dvr.Projection) error {
 		if _, err := l.items.UpsertItems(ctx, dvrLibraryPlugin, kind, items); err != nil {
 			return err
 		}
+		if r.Gaps > 0 {
+			ref := core.NewItemRef(dvrLibraryPlugin, kind, "rec-"+r.ID)
+			if err := l.items.InvalidateResolution(ctx, ref); err != nil {
+				return err
+			}
+		}
 	} else {
 		if err := l.items.DeleteItems(ctx, dvrLibraryPlugin, kind, []string{"rec-" + r.ID}); err != nil {
 			return err
@@ -663,7 +682,7 @@ func dvrLibraryItems(recs []dvr.Recording) (tv, movies []core.KindItem) {
 		p := r.Programme
 		p.Genres = dvrGenres(p.Genres)
 		name := dvr.NameRecording(p)
-		hints, _ := json.Marshal(dvrHints{Path: r.Path, DurationSec: float64(r.DurationMS) / 1000, Genres: p.Genres})
+		hints, _ := json.Marshal(dvrHints{Path: r.Path, DurationSec: float64(r.DurationMS) / 1000, Genres: p.Genres, ClockCheck: r.Gaps > 0})
 		released := p.Start.Unix()
 		playable := r.SizeBytes > 0 && r.DurationMS > 0
 		if name.Movie {
@@ -714,6 +733,9 @@ func (l *dvrLibrary) resolve(ctx context.Context, item core.KindItem) ([]core.Pl
 	if err != nil || recording.SizeBytes <= 0 || (recording.Status != dvr.JobCompleted && recording.Status != dvr.JobPartial) {
 		return nil, core.ErrSourceUnavailable
 	}
+	if recording.Gaps > 0 {
+		id += recordingClockProbe
+	}
 	return []core.PlayableSource{{
 		ID: "recording", Label: "Recording", Pattern: "file", URL: id,
 		MIME: "video/mp2t", Size: recording.SizeBytes, DurationSec: float64(recording.DurationMS) / 1000,
@@ -729,7 +751,14 @@ func dvrResolve(_ context.Context, item core.KindItem) ([]core.PlayableSource, e
 	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
 		return nil, core.ErrSourceUnavailable
 	}
-	return []core.PlayableSource{{ID: "recording", Label: "Recording", Pattern: "file", Path: h.Path, MIME: "video/mp2t", Size: info.Size(), DurationSec: h.DurationSec}}, nil
+	source := core.PlayableSource{ID: "recording", Label: "Recording", Pattern: "file", Path: h.Path,
+		MIME: "video/mp2t", Size: info.Size(), DurationSec: h.DurationSec}
+	if h.ClockCheck {
+		if id, ok := strings.CutPrefix(item.Ref.External(), "rec-"); ok {
+			source.URL = id + recordingClockProbe
+		}
+	}
+	return []core.PlayableSource{source}, nil
 }
 
 func (l *dvrLibrary) watched(state *state.State) func(dvr.Recording) (bool, time.Time) {

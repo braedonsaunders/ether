@@ -716,3 +716,53 @@ func TestFindroidPlaybackInfoOffersSeekableHLSPath(t *testing.T) {
 		t.Fatalf("static alias = %d %q, stream starts = %d", alias.Code, alias.Header().Get("Location"), starts)
 	}
 }
+
+func TestPlaybackInfoStreamLimitProtocol(t *testing.T) {
+	for _, row := range []struct {
+		app           frontend.Protocol
+		code, message string
+		status        int
+		err           error
+	}{
+		{"jellyfin", "RateLimitExceeded", "", http.StatusOK, frontend.ErrStreamLimit},
+		{"emby", "", "Playback unavailable", http.StatusServiceUnavailable, &core.ViewerStreamLimitError{Viewer: "fixture", Limit: 1, InUse: 1}},
+		{"jellyfin", "NotAllowed", frontend.PlaybackUnavailableMessage("en"), http.StatusOK, &core.ServerStreamLimitError{Limit: 1}},
+		{"emby", "NotAllowed", frontend.PlaybackUnavailableMessage("en"), http.StatusOK, &core.ServerStreamLimitError{Limit: 1}},
+	} {
+		t.Run(string(row.app)+"/"+row.code, func(t *testing.T) {
+			i := &instance{protocol: row.app}
+			w := httptest.NewRecorder()
+			if row.code == "NotAllowed" {
+				i.playbackInfoError(w, nil, "plan", row.err, "en")
+			} else {
+				host := frontend.Host{
+					Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
+						return &frontend.Viewer{ID: 1}, nil
+					}},
+					Sessions: frontendtest.Sessions{PlanFunc: func(context.Context, frontend.PlanRequest) (frontend.PlayPlan, error) {
+						return frontend.PlayPlan{}, row.err
+					}},
+					Capabilities: frontendtest.Capabilities{},
+				}
+				inst, err := mount(t.Context(), host, "fixture", row.app)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := httptest.NewRequest("POST", "/"+string(row.app)+"/Items/"+ids.RatingKeyGUID(5)+"/PlaybackInfo", strings.NewReader(`{"IsPlayback":true}`))
+				r.Header.Set("X-Emby-Token", "grant")
+				inst.Handler().ServeHTTP(w, r)
+			}
+			if row.code == "" {
+				if w.Code != row.status || strings.TrimSpace(w.Body.String()) != row.message {
+					t.Fatalf("PlaybackInfo %d %s", w.Code, w.Body.String())
+				}
+				return
+			}
+			var body struct{ ErrorCode, Message string }
+			err := json.Unmarshal(w.Body.Bytes(), &body)
+			if w.Code != row.status || err != nil || body.ErrorCode != row.code || body.Message != row.message {
+				t.Fatalf("PlaybackInfo %d %s", w.Code, w.Body.String())
+			}
+		})
+	}
+}

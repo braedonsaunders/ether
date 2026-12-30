@@ -33,8 +33,8 @@ import (
 )
 
 const (
-	legacyPosterRendererVersion = "compositor-v7"
-	studioPosterRendererVersion = "compositor-studio-v12"
+	legacyPosterRendererVersion = "compositor-v8"
+	studioPosterRendererVersion = "compositor-studio-v13"
 	wideLookRendererVersion     = "landscape-look-v3"
 	statusFrameRendererVersion  = "status-frame-v2"
 )
@@ -498,6 +498,20 @@ func (s *Service) SaveArtwork(ctx context.Context, key core.RatingKey, v Artwork
 	_, e = s.db.ExecContext(ctx, `INSERT INTO overlays_artwork(item_key,value) VALUES(?,?) ON CONFLICT(item_key) DO UPDATE SET value=excluded.value`, key, string(raw))
 	return e
 }
+
+// tasteDecides reports whether a viewer's taste can change what choose picks:
+// it only breaks a tie between two saved images, by their tags.
+func tasteDecides(variants []Variant, pinned string) bool {
+	return pinned == "" && len(variants) > 1 && slices.ContainsFunc(variants, func(v Variant) bool { return len(v.Tags) > 0 })
+}
+
+func (s *Service) tasteFor(ctx context.Context, u *core.User, cfg Settings, decides bool) []string {
+	if !decides || !cfg.Personalize || s.o.Taste == nil {
+		return nil
+	}
+	return s.o.Taste(ctx, u)
+}
+
 func choose(variants []Variant, pinned, fallback string, pref selection.Preference, taste []string) string {
 	path, _ := selection.Pick(pref, variants, pinned, fallback, func(v Variant) (string, string, int) {
 		score := 0
@@ -614,15 +628,12 @@ func (s *Service) resolveArtwork(ctx context.Context, u *core.User, t *core.Titl
 	if e != nil {
 		return res
 	}
-	var taste []string
-	if cfg.Personalize && s.o.Taste != nil {
-		taste = s.o.Taste(ctx, u)
-	}
 	var pref selection.Preference
 	if cfg.Localize {
 		pref = selection.New(lang, t.Language)
 	}
 	posters, backdrops := automaticSavedVariants(v.Posters), automaticSavedVariants(v.Backdrops)
+	taste := s.tasteFor(ctx, u, cfg, tasteDecides(posters, v.PinnedPoster) || tasteDecides(backdrops, v.PinnedBackdrop))
 	chosenPoster := choose(posters, v.PinnedPoster, t.PosterPath, pref, taste)
 	chosenBackdrop := choose(backdrops, v.PinnedBackdrop, t.BackdropPath, pref, taste)
 	res.Poster = chosenPoster
@@ -1265,7 +1276,11 @@ func studioPixelStyle(v Settings) []any {
 	return style
 }
 
-func (s *Service) decodeAndScale(ctx context.Context, data []byte, width int) (*image.RGBA, error) {
+// decodeAndScale decodes a title's artwork at width. Poster cards are 2:3 and
+// cut away what overflows, overlays at the edges included, so with card set a
+// source that is nearly 2:3 fills exactly that shape before overlays are drawn:
+// the artwork loses a few percent at two sides, the overlays nothing.
+func (s *Service) decodeAndScale(ctx context.Context, data []byte, width int, card bool) (*image.RGBA, error) {
 	cfg, _, e := image.DecodeConfig(bytes.NewReader(data))
 	if e != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > 20_000_000 {
 		return nil, errors.New("poster dimensions invalid")
@@ -1282,17 +1297,32 @@ func (s *Service) decodeAndScale(ctx context.Context, data []byte, width int) (*
 	}
 	w := max(1, min(width, cfg.Width, 4000*cfg.Width/cfg.Height))
 	h := max(1, min(cfg.Height*w/cfg.Width, 4000))
+	art := src.Bounds()
+	if card && nearlyPosterShape(cfg.Width, cfg.Height) {
+		w = min(w, 2666)
+		h = max(1, (w*3+1)/2)
+		aw, ah := min(art.Dx(), (art.Dy()*2+1)/3), min(art.Dy(), (art.Dx()*3+1)/2)
+		art = image.Rect(0, 0, aw, ah).Add(art.Min).Add(image.Pt((art.Dx()-aw)/2, (art.Dy()-ah)/2))
+	}
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	if src.Bounds().Dx() == w && src.Bounds().Dy() == h {
-		draw.Draw(dst, dst.Bounds(), src, src.Bounds().Min, draw.Src)
+	if art.Dx() == w && art.Dy() == h {
+		draw.Draw(dst, dst.Bounds(), src, art.Min, draw.Src)
 	} else {
-		scalePoster(dst, dst.Bounds(), src, src.Bounds(), draw.Src)
+		scalePoster(dst, dst.Bounds(), src, art, draw.Src)
 	}
 	return dst, ctx.Err()
 }
 
+// nearlyPosterShape reports a source within 7% of 2:3, which loses little by
+// being cut to it. Fanart.tv's 1000x1426 is 5% off; TVDB and TMDB have posters
+// up to 6% off. A square or 3:4 picture keeps its shape.
+func nearlyPosterShape(width, height int) bool {
+	off := 3*width - 2*height
+	return max(off, -off) <= 14*height/100
+}
+
 func (s *Service) renderPoster(ctx context.Context, data []byte, labels []string, settings Settings, width int, marks legacyRatingMarks) ([]byte, error) {
-	dst, e := s.decodeAndScale(ctx, data, width)
+	dst, e := s.decodeAndScale(ctx, data, width, true)
 	if e != nil {
 		return nil, e
 	}
@@ -1307,7 +1337,7 @@ func (s *Service) renderPoster(ctx context.Context, data []byte, labels []string
 
 func (s *Service) renderStudioPoster(ctx context.Context, data []byte, elements PosterElements, labels []string, logoBytes []byte, settings Settings, width int) ([]byte, error) {
 	preview, _ := ctx.Value(canvasPreviewKey{}).(*canvasPreview)
-	dst, e := s.decodeAndScale(ctx, data, width)
+	dst, e := s.decodeAndScale(ctx, data, width, !settings.usesLandscapeLook())
 	if e != nil {
 		if preview == nil || ctx.Err() != nil {
 			return nil, e

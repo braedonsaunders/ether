@@ -274,7 +274,7 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			}
 		}
 		if pr.Token != "" && s.getHost().Identity != nil {
-			u, receipt, err := s.acceptToken(r.Context(), pr.Token)
+			u, receipt, err := s.acceptToken(clientnet.WithCaller(r.Context(), pr.RemoteIP), pr.Token)
 			switch {
 			case err == nil && u != nil:
 				if policy, ok := s.policy().(frontend.UserPolicySource); ok {

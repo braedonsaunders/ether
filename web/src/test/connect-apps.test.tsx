@@ -260,3 +260,43 @@ it("keeps the owner's list for a viewer as it was", async () => {
   ]);
   expect(fetchMock.mock.calls.some(([url]) => String(url).includes("web-player"))).toBe(false);
 });
+
+it("speaks of the viewer's own password only to the viewer, and only for apps that take it", async () => {
+  const own = /^Use your own username and password/;
+  const keeps = /Your own password keeps working\.$/;
+  for (const [app, label, props, says] of [
+    ["jellyfin", "Jellyfin", { base: "/me" }, true],
+    ["emby", "Emby", { base: "/me" }, true],
+    ["jellyfin", "Jellyfin", { base: "/viewers/7", manageLogins: true }, false],
+    ["silo", "Silo", { base: "/me" }, false],
+  ] as const) {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const body =
+        init?.method === "POST"
+          ? { surface: app, url: "https://ether.example", username: "a", password: "p", qr: "" }
+          : { apps: [app] };
+      return new Response(JSON.stringify(body), { status: 200 });
+    });
+    const page = render(<ConnectApps token="portal" {...props} />);
+    await screen.findByRole("button", { name: label });
+    expect(screen.queryAllByText(own)).toHaveLength(says ? 1 : 0);
+    await openAndCreate(label);
+    expect(await screen.findByText("This secret is shown only once.")).toBeInTheDocument();
+    expect(screen.queryAllByText(keeps)).toHaveLength(says ? 1 : 0);
+    page.unmount();
+  }
+});
+
+it("does not speak of a password for a connection without one", async () => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+    const body =
+      init?.method === "POST"
+        ? { surface: "jellyfin", url: "https://ether.example", token: "secret", qr: "" }
+        : { apps: ["jellyfin"] };
+    return new Response(JSON.stringify(body), { status: 200 });
+  });
+  render(<ConnectApps base="/me" token="portal" />);
+  await openAndCreate("Jellyfin");
+  expect(await screen.findByText("This secret is shown only once.")).toBeInTheDocument();
+  expect(screen.queryByText(/Your own password keeps working/)).not.toBeInTheDocument();
+});

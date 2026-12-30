@@ -43,7 +43,7 @@ func (s *Service) TitlePageCopies(ctx context.Context, req core.ResolveRequest, 
 		rows = withRelease(rows, r)
 	}
 	pinID := ""
-	if pin, ok := s.PinFor(title.Key); ok {
+	if pin, ok := s.playbackPin(ctx, title.Key); ok {
 		rows = withRelease(rows, pin.Release)
 		pinID = pin.Release.ID
 	}

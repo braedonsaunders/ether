@@ -13,7 +13,9 @@ import (
 // client joins one cushion behind the first picture: two more one-half
 // segments let it start 1.5 segments behind with no cut longer than its
 // lead. Split the first two quarters of a live segment again so the
-// browser has three complete cuts within the first half segment. All cuts
+// browser has three complete cuts within the first half segment, and go on
+// with halves for one segment more: a browser waits for one and a half segments
+// and more, and shouldn't wait for the rest of a whole one. All cuts
 // are integer frames.
 func continuousLadder(f RawFormat, segment time.Duration, live bool) (g int64, startup []int64, steady int64) {
 	if segment <= 0 {
@@ -25,9 +27,12 @@ func continuousLadder(f RawFormat, segment time.Duration, live bool) (g int64, s
 	if live {
 		startup = append(startup, g, g+g/2)
 		if g >= 8 {
-			startup = []int64{0, g / 8, g / 4, 3 * g / 8, g / 2, g, g + g/2}
+			startup = []int64{0, g / 8, g / 4, 3 * g / 8, g / 2, g, g + g/2, 2 * g, 2*g + g/2}
 		}
 		steady = 2 * g
+		if g >= 8 {
+			steady = 3 * g
+		}
 	}
 	return g, startup, steady
 }

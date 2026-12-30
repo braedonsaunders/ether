@@ -137,7 +137,7 @@ func (a *App) ManualTitleSuggestions(ctx context.Context, t core.Title) ([]front
 		if err != nil {
 			return nil, err
 		}
-		return a.lookupMetadataMatches(ctx, source, t.Type, refs)
+		return a.lookupMetadataMatches(catalog.Keeping(ctx), source, t.Type, refs)
 	}
 	hits, err := a.SearchMetadataMatches(ctx, core.MetadataTMDB, core.MetadataSearch{Title: t.Title, Year: t.Year, Type: t.Type})
 	if err != nil {
@@ -156,6 +156,7 @@ func (a *App) ManualTitleSuggestions(ctx context.Context, t core.Title) ([]front
 // AttachFileMatch materializes the selected provider record and binds the file
 // using the same grant checks as the Create title drawer.
 func (a *App) AttachFileMatch(ctx context.Context, ref core.ProviderRef, source core.ManualTitleSource) (core.RatingKey, error) {
+	ctx = catalog.Keeping(ctx)
 	var attached core.ManualTitleSource
 	if source != (core.ManualTitleSource{}) {
 		if source.Kind != "file" || a.streamSources() == nil {
@@ -196,6 +197,7 @@ func (a *App) ManualHierarchy(ctx context.Context, key core.RatingKey) (catalog.
 }
 
 func (a *App) AttachManualShowMatch(ctx context.Context, ref core.ProviderRef, seasons []catalog.ManualSeasonInput) (core.RatingKey, error) {
+	ctx = catalog.Keeping(ctx)
 	if _, err := a.matchSource(ref.Source, ref.Type); err != nil {
 		return 0, err
 	}

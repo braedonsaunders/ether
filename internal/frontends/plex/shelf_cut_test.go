@@ -225,6 +225,7 @@ func decodeShelfContainer(t *testing.T, data []byte) model.MediaContainer {
 			TotalSize *int
 			Offset    *int
 			Hub       []model.Hub
+			Directory []model.Directory
 			Metadata  []struct{ RatingKey string }
 		}
 	}
@@ -232,7 +233,7 @@ func decodeShelfContainer(t *testing.T, data []byte) model.MediaContainer {
 		t.Fatal(err)
 	}
 	wire := body.MediaContainer
-	mc := model.MediaContainer{Size: wire.Size, TotalSize: wire.TotalSize, Offset: wire.Offset, Hub: wire.Hub}
+	mc := model.MediaContainer{Size: wire.Size, TotalSize: wire.TotalSize, Offset: wire.Offset, Hub: wire.Hub, Directory: wire.Directory}
 	for _, item := range wire.Metadata {
 		mc.Metadata = append(mc.Metadata, model.Metadata{RatingKey: item.RatingKey})
 	}

@@ -176,11 +176,18 @@ func (w *bookkeepingWriter) run() {
 	defer close(w.done)
 	timer := time.NewTicker(250 * time.Millisecond)
 	defer timer.Stop()
+	limit := time.Second
 	for {
 		select {
 		case <-timer.C:
-			ctx, cancel := context.WithTimeout(perftrace.WithOrigin(context.Background(), "store bookkeeping"), time.Second)
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(perftrace.WithOrigin(context.Background(), "store bookkeeping"), limit)
 			w.flush(ctx)
+			if ctx.Err() != nil && DialectOf(w.db) == Postgres {
+				limit = longerWrite(limit)
+			} else if time.Since(start) < time.Second/2 {
+				limit = time.Second
+			}
 			cancel()
 		case ctx := <-w.stop:
 			w.flush(ctx)

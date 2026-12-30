@@ -1831,6 +1831,9 @@ func singleUnnamedMember(h nzb.EpisodeHint, members []archive.Member) *archive.M
 
 // memberMatchesHint reports whether an archive member's name is the episode h.
 func memberMatchesHint(h nzb.EpisodeHint, name string) bool {
+	if h.ThroughNumbered {
+		return releaseparse.ThroughNumberedFile(name, h.Season, h.Episode, h.Absolute)
+	}
 	info := releaseparse.Parse(path.Base(strings.ReplaceAll(name, `\`, "/")))
 	if releaseparse.EpisodeMatches(info, h.Season, h.Episode) ||
 		(h.Absolute > 0 && releaseparse.EpisodeMatchesAbsolute(info, h.Absolute)) ||

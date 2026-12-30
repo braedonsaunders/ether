@@ -32,6 +32,9 @@ type bodyFlight struct {
 	staleRetried bool          // one free fresh dial after a dropped idle socket
 	started      bool          // BODY window flushed; guarded by bodyMu
 	startedAt    time.Time     // when the BODY went on the wire; guarded by bodyMu
+	overtaken    bool          // another provider delivered in half its time (Fetcher.noteArrived); guarded by bodyMu
+	outrun       bool          // so did this one, on another connection; guarded by bodyMu
+	received     atomic.Int64  // bytes on the wire so far
 	behind       bool          // pipelined behind a reply not yet received; guarded by bodyMu
 	liveWaiters  int           // urgent callers sharing a transmitted speculative flight
 	abandonTimer *time.Timer   // defers cancelling a freshly-sent BODY while 222 is in transit; guarded by bodyMu
@@ -56,6 +59,11 @@ type bodyFlight struct {
 	hasSlot       atomic.Bool
 	abandoned     atomic.Bool
 	firstBodyByte atomic.Bool
+}
+
+func (f *bodyFlight) receive(n int) {
+	f.received.Add(int64(n))
+	f.transfer.Receive(n)
 }
 
 func (f *bodyFlight) stopAbandonTimerLocked() {
@@ -851,7 +859,7 @@ func (p *pool) runBodyBatchContext(parent context.Context, c *Conn, batch []*bod
 	// Keep the rolling window separate from the caller's initial batch.
 	batch = slices.Clone(batch)
 	firstFlight := batch[0]
-	c.wireConn.onRead = firstFlight.transfer.Receive
+	c.wireConn.onRead = firstFlight.receive
 	c.bodyInput.onReady = func() { firstFlight.firstBodyByte.Store(true) }
 	c.bodyPipelineStarted(ctx, ids, opt, report, func() {
 		p.bodyMu.Lock()
@@ -886,7 +894,7 @@ func (p *pool) runBodyBatchContext(parent context.Context, c *Conn, batch []*bod
 		}
 		if !last {
 			nextFlight := batch[1]
-			c.wireConn.onRead = nextFlight.transfer.Receive
+			c.wireConn.onRead = nextFlight.receive
 			c.bodyInput.onReady = func() { nextFlight.firstBodyByte.Store(true) }
 		} else {
 			c.wireConn.onRead = nil
@@ -924,7 +932,8 @@ func (p *pool) runBodyBatchContext(parent context.Context, c *Conn, batch []*bod
 		if err != nil {
 			p.bodyMu.Lock()
 			f.stopAbandonTimerLocked()
-			f.started = false
+			f.started, f.overtaken, f.outrun = false, false, false
+			f.received.Store(0)
 			f.firstBodyByte.Store(false)
 			p.bodyMu.Unlock()
 		}
@@ -973,6 +982,9 @@ func (p *pool) runBodyBatchContext(parent context.Context, c *Conn, batch []*bod
 				p.addSoloLocked(c.lastRTT, time.Since(start))
 			}
 			p.latMu.Unlock()
+			if p.onArrived != nil {
+				p.onArrived(p, f.received.Load(), time.Since(f.startedAt))
+			}
 		}
 		p.statTrust.noteBodyResult(f.key.id, err, bodyStarted, f.ctx)
 		if f.ctx.Err() != nil {

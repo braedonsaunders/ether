@@ -460,6 +460,7 @@ func (a *App) keptEvents() func(context.Context) {
 				_ = a.streamRT.Publish(ctx, admin.StreamKeptChanged, nil)
 			}
 			a.wakeKept(ctx)
+			a.catalog.KeptChanged()
 		})
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/livetv"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 )
 
 const maxLiveProgrammes = 10000
@@ -81,7 +82,7 @@ func (s surfaceLiveTV) liveChannel(ctx context.Context, viewer *core.Viewer, c l
 	if err != nil {
 		return frontend.LiveChannel{}, err
 	}
-	result := frontend.LiveChannel{ArchiveDays: c.ArchiveDays(), ID: c.ID, Number: c.Number, Name: c.Name, Kind: c.Kind, Rating: c.Rating, Favorite: c.Favorite, Group: c.Group, Groups: groups}
+	result := frontend.LiveChannel{ArchiveDays: c.ArchiveDays(), ID: c.ID, Number: c.Number, Name: c.Name, Kind: c.Kind, Rating: c.Rating, Favorite: c.Favorite, Group: c.Group, Groups: groups, Failing: c.Failing}
 	if s.channelArtwork != nil {
 		if image := s.channelArtwork(viewer, c); image.Path != "" {
 			result.Images = []frontend.Image{image}
@@ -563,7 +564,10 @@ func (s surfaceLiveTV) guidePage(ctx context.Context, v *core.Viewer, pageQuery 
 }
 
 func rawLiveProgramme(p livetv.Programme, archiveDays int) frontend.LiveProgramme {
-	return frontend.LiveProgramme{ArchiveDays: archiveDays, ID: p.ID, ChannelID: p.ChannelID, Start: p.Start, End: p.End, Item: p.Item.Key, MediaType: p.Item.MediaType, Title: p.Item.Title, Summary: p.Item.Summary, Rating: p.Item.Rating, ShowTitle: p.Item.ShowTitle, EpisodeTitle: p.Item.EpisodeTitle, Season: p.Item.Season, Episode: p.Item.Episode, Live: p.Item.Live, Premiere: p.Item.Premiere, Genres: p.Item.Genres}
+	if p.GuideGap {
+		archiveDays = 0
+	}
+	return frontend.LiveProgramme{GuideGap: p.GuideGap, ArchiveDays: archiveDays, ID: p.ID, ChannelID: p.ChannelID, Start: p.Start, End: p.End, Item: p.Item.Key, MediaType: p.Item.MediaType, Title: p.Item.Title, Summary: p.Item.Summary, Rating: p.Item.Rating, ShowTitle: p.Item.ShowTitle, EpisodeTitle: p.Item.EpisodeTitle, Season: p.Item.Season, Episode: p.Item.Episode, Live: p.Item.Live, Premiere: p.Item.Premiere, Genres: p.Item.Genres}
 }
 
 func fingerprintLiveProgramme(encoder *json.Encoder, item frontend.LiveProgramme, p livetv.Programme) error {
@@ -867,11 +871,23 @@ func (s surfaceLiveTV) ResolveProgrammeGUID(ctx context.Context, v *core.Viewer,
 	return s.liveProgramme(ctx, viewer, q.Device, p, channel.ArchiveDays(), make(map[core.RatingKey][]frontend.Image), q.SkipImages, nil), nil
 }
 
+type liveVisibleQuestion struct {
+	app    string
+	viewer int64
+}
+
 func (s surfaceLiveTV) VisibleTo(ctx context.Context, u *frontend.User) bool {
-	if !s.appsOffered() {
+	if !s.appsOffered() || u == nil {
 		return false
 	}
-	visible, _ := s.app.livetv.AppAvailability(s.withApp(ctx), u)
+	ctx = s.withApp(ctx)
+	visible, _ := mediacheck.Ask(ctx, liveVisibleQuestion{core.LiveApp(ctx), u.ID}, func(ctx context.Context) (bool, error) {
+		visible, err := s.app.livetv.AppVisible(ctx, u)
+		if err == nil && !visible {
+			err = core.ErrUnauthorized // a no, which ends the answers a play goes on with
+		}
+		return visible, err
+	})
 	return visible
 }
 
@@ -1006,12 +1022,12 @@ func (s surfaceLiveTV) ChannelForViewer(ctx context.Context, u *frontend.User, i
 	}
 	return h.ChannelForViewer(ctx, u, id)
 }
-func (s surfaceLiveTV) AllChannels(ctx context.Context) ([]frontend.LiveTVChannel, error) {
+func (s surfaceLiveTV) AllChannels(ctx context.Context, viewer *frontend.User) ([]frontend.LiveTVChannel, error) {
 	h := s.host()
 	if h == nil {
 		return nil, core.ErrNotAvailable
 	}
-	return h.AllChannels(ctx)
+	return h.AllChannels(s.withApp(ctx), viewer)
 }
 func (s surfaceLiveTV) PermittedChannels(ctx context.Context, u *frontend.User, ids []string) (map[string]frontend.LiveTVChannel, error) {
 	h := s.host()

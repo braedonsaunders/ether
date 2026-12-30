@@ -2,6 +2,7 @@
 package clientnet
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -215,6 +216,30 @@ func LocalityReason(ipStr string, remote bool, home ...string) string {
 		return c.Reason
 	}
 	return fmt.Sprintf("Home network (source %s)", ip)
+}
+
+// LimitKey is what one address's limits are counted under. IPv6 privacy
+// addresses on the same network are one.
+func LimitKey(ip netip.Addr) string {
+	ip = ip.Unmap()
+	if ip.Is6() {
+		return netip.PrefixFrom(ip.WithZone(""), 64).Masked().String()
+	}
+	return ip.String()
+}
+
+type callerKey struct{}
+
+// WithCaller names the address a presented credential came from, as ClientNet
+// reads it, so what checking it costs can be bounded per address.
+func WithCaller(ctx context.Context, ip netip.Addr) context.Context {
+	return context.WithValue(ctx, callerKey{}, ip)
+}
+
+// Caller is the address WithCaller named, or the zero address.
+func Caller(ctx context.Context) netip.Addr {
+	ip, _ := ctx.Value(callerKey{}).(netip.Addr)
+	return ip
 }
 
 // PeerAddr returns the direct connecting IP without consulting forwarding headers.

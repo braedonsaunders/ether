@@ -64,6 +64,16 @@ type DetailProbeObserver interface {
 	ObserveDetailProbe(*User, ClientCaps, RatingKey) func(context.Context) bool
 }
 
+// PlayedWeigher finds out in the background whether Auto still takes the copy that
+// an opened title page shows, which is the one played last. It reports whether the
+// answer is on its way; DetailProbeObserver tells when the page has to be renewed.
+type PlayedWeigher interface {
+	WeighPlayed(*User, ClientCaps, RatingKey, PlayedPage) bool
+}
+
+// PlayedPage is a title page that shows the copy played last.
+type PlayedPage = core.PlayedPage
+
 // MetadataProber obtains exact pre-play source facts without admitting a
 // live session. An error means facts are not ready.
 type MetadataProber interface {

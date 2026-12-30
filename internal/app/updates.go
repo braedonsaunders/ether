@@ -110,7 +110,7 @@ func (a *App) initUpdates() {
 		Target:             exe,
 		SelfApply:          selfApply,
 		NotifyReason:       why,
-		ActiveSessions:     a.activeSessionCount,
+		ActiveSessions:     a.restartActive,
 		RequestRestart:     a.requestRestart,
 		Boot:               a.updates.boot,
 		VersionRecordError: a.updates.versionRecordErr,
@@ -171,16 +171,19 @@ func (a *App) initUpdates() {
 	}
 }
 
-// activeSessionCount is everything an update or maintenance restart would
-// interrupt under the shared liveness rule: actively playing local streams,
-// active brokered playback sessions, and active remote transcode worker
-// sessions (excluding paused, starting/abandoned, idle, prepared-only, and
-// stopped).
+// activeSessionCount is who plays now under the shared liveness rule: actively
+// playing local streams, active brokered playback sessions, and active remote
+// transcode worker sessions (excluding paused, starting/abandoned, idle,
+// prepared-only, and stopped).
 func (a *App) activeSessionCount() int {
 	if a == nil {
 		return 0
 	}
-	local := (ownerPlayback{Playback: a.playback, app: a}).activeLocalSessions()
+	return a.sessionCount((ownerPlayback{Playback: a.playback, app: a}).localSessionsWhere(core.SessionActiveStream))
+}
+
+// sessionCount adds the pictures made for other servers to this server's viewers.
+func (a *App) sessionCount(local []*core.PlaySession) int {
 	seen := make(map[string]struct{}, len(local))
 	count := 0
 	add := func(id string) {
@@ -193,18 +196,10 @@ func (a *App) activeSessionCount() int {
 		count++
 	}
 	for _, s := range local {
-		if s == nil {
+		if s == nil || liveProgrammeSource(s) {
 			continue
 		}
 		add(s.ID)
-	}
-	if a.brokerPlayback != nil {
-		for _, s := range a.brokerPlayback.Sessions() {
-			if s == nil || !core.SessionActiveStream(s) || liveProgrammeSource(s) {
-				continue
-			}
-			add(s.ID)
-		}
 	}
 	if a.deployment != nil && a.deployment.encoder != nil {
 		for _, enc := range a.deployment.encoder.ActiveMediaSessions() {

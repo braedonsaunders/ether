@@ -202,7 +202,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.stopPlexHLS(p.sessionID)
 	}
-	startAt := ps.SourcePosition(p.offset)
+	startAt := ps.SourceResumePosition(p.offset)
 	if restartAt := directRestartOffset(ps, p, entry, priorEntry); restartAt > 0 {
 		startAt = restartAt
 	}

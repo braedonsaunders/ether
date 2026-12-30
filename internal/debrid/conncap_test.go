@@ -42,7 +42,7 @@ func TestConnCapNeverExceedsHostLimit(t *testing.T) {
 	a, b := newStreamingTransport(limit), newStreamingTransport(limit)
 	a.DialContext, b.DialContext = limit.wrap(counting), limit.wrap(counting)
 	limit.closeIdle = func() { a.CloseIdleConnections(); b.CloseIdleConnections() }
-	clients := []*http.Client{{Transport: a}, {Transport: b}}
+	clients := []*http.Client{{Transport: capTransport{a, limit}}, {Transport: capTransport{b, limit}}}
 	var wg sync.WaitGroup
 	for i := 0; i < 40; i++ {
 		wg.Add(1)

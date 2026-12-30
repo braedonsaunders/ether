@@ -78,7 +78,7 @@ func (m *Manager) ReplaceLostOriginal(ctx context.Context, id, revision string, 
 		}
 		if alt.Protocol != core.ProtocolTorrent || alt.OpensOnDemand() || alt.ID == "" || alt.ID == old.releaseID() ||
 			slices.Contains(tried, alt.ID) || !strings.EqualFold(alt.Info.Edition, old.res.Release.Info.Edition) ||
-			!m.ownerPinAllows(s, alt.ID) || gate.blocks(alt.ID) || m.titleReleaseRejected(search, s.ident.key, alt) ||
+			!m.ownerPinAllows(s, alt.ID) || gate.blocks(alt.ID) || m.releaseRejected(search, s, alt) ||
 			m.releaseNamesakeRejected(search, s, alt) || !m.releaseMatchesTitle(search, alt, s.title) {
 			continue
 		}

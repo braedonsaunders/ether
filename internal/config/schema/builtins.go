@@ -59,7 +59,7 @@ func Builtins() []Builtin {
 		}}},
 		{ID: "mediaDelivery", ConfigKey: "server", Label: extend.T("Media delivery"), Schema: Schema{Groups: []Group{
 			{ID: "delivery", Title: extend.T("Media delivery"), Fields: []Field{
-				{Key: "mediaDelivery", Label: extend.T("Delivery"), Kind: KindSelect, Help: extend.T("This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats. TorBox files always play through Ether."), Options: []Option{{Value: "relay", Label: extend.T("Relay through Ether")}, {Value: "auto", Label: extend.T("Auto")}, {Value: "redirect", Label: extend.T("Redirect to the source")}}},
+				{Key: "mediaDelivery", Label: extend.T("Delivery"), Kind: KindSelect, Help: extend.T("This setting applies to all playback apps. In Auto, an app can play straight from the source to save upload bandwidth or start sooner. Ether does not count this traffic in its bandwidth stats. It covers add-on and Debridge files. Real-Debrid, AllDebrid and Premiumize are chosen on the debrid account; files from TorBox and other debrid services play through Ether. A link that contains your account's key never leaves Ether."), Options: []Option{{Value: "relay", Label: extend.T("Relay through Ether")}, {Value: "auto", Label: extend.T("Auto")}, {Value: "redirect", Label: extend.T("Redirect to the source")}}},
 			}},
 		}}},
 		// CACHE
@@ -87,7 +87,7 @@ func Builtins() []Builtin {
 			{Title: extend.T("What's browsable"), Description: extend.T("Hide obscure titles from libraries. They stay searchable."), Fields: []Field{
 				{Key: "minPopularity", Label: extend.T("Minimum popularity"), Kind: KindNumber, Min: F(0), Step: F(1)},
 				{Key: "minVotes", Label: extend.T("Minimum votes"), Kind: KindNumber, Min: F(0), Step: F(10)},
-				{Key: "includeAdult", Label: extend.T("Include adult titles"), Kind: KindBool},
+				{Key: "includeAdult", Label: extend.T("Include erotic films and shows"), Kind: KindBool, Help: extend.T("Off: what TMDB marks as erotic is hidden from everyone, except titles you keep. Porn is never shown either way.")},
 				{Key: "hideFranchiseCollections", Label: extend.T("Hide automatic franchise collections"), Kind: KindBool, Help: extend.T("Hide automatic franchise groups, such as Zootopia.")},
 			}},
 		}}},

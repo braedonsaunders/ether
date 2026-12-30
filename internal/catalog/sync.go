@@ -672,19 +672,22 @@ func dropStored(backlog []uint64, stored map[int64]bool) []uint64 {
 	return out
 }
 
+// The walks ask for softcore titles also with the switch off: that is how a
+// stored title gets its mark, and it is hidden from the answer.
+
 // popularityWalk reads titles by popularity; under a popularity bar each
 // slice stops at the first title under both bars.
 func (c *Catalog) popularityWalk(tv bool) walkSpec {
 	cfg := c.config()
 	return walkSpec{tv: tv, pass: "popularity", stopBelow: cfg.MinPopularity > 0,
-		params: tmdb.DiscoverParams{SortBy: "popularity.desc", IncludeAdult: cfg.IncludeAdult}}
+		params: tmdb.DiscoverParams{SortBy: "popularity.desc", IncludeSoftcore: true}}
 }
 
 // voteWalk reads every title at or above the vote bar.
 func (c *Catalog) voteWalk(tv bool) walkSpec {
 	cfg := c.config()
 	return walkSpec{tv: tv, pass: "votes",
-		params: tmdb.DiscoverParams{SortBy: "vote_count.desc", VoteCountGTE: cfg.MinVotes, IncludeAdult: cfg.IncludeAdult}}
+		params: tmdb.DiscoverParams{SortBy: "vote_count.desc", VoteCountGTE: cfg.MinVotes, IncludeSoftcore: true}}
 }
 
 // walkFallback is the sync without an export: /discover alone. A

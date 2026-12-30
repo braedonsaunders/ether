@@ -582,7 +582,7 @@ func (h liveTVHost) searchLiveTV(ctx context.Context, viewer *core.Viewer, query
 	}
 	// An incomplete imported index is never read: what it would return
 	// depends on how far its backfill has come. The fallbacks below read
-	// every imported channel instead, and programmes wait for the index.
+	// every imported channel instead.
 	if !out.Partial {
 		if err := collectChannelIDs(cq, match); err != nil {
 			return out, err
@@ -640,7 +640,9 @@ func (h liveTVHost) searchLiveTV(ctx context.Context, viewer *core.Viewer, query
 		}
 		return re
 	}
-	if !out.Partial {
+	// Airings are indexed as they are stored, independently of channel
+	// backfill. Only the legacy programme table needs that backfill.
+	if form.lean || !out.Partial {
 		// What the words of an airing are costs PostgreSQL half a millisecond, and
 		// "the" is in nearly every description: that took 13 seconds. Apps that search
 		// with every letter send it on the way to a title. The films, shows and channels
@@ -711,12 +713,20 @@ func (h liveTVHost) searchLiveTV(ctx context.Context, viewer *core.Viewer, query
 		rank int
 	}
 	matched := make([]rankedChannel, 0, len(channelCandIDs))
-	for _, id := range channelCandIDs {
+	for _, id := range unique {
 		c, ok := allowed[id]
+		if !seenCand[id] && (c.Tidy == nil || c.Tidy.Event == nil) {
+			continue
+		}
 		if !ok {
 			continue
 		}
-		rank, ok := channelSearchRank(c.Name, c.Number, c.GuideID, plainWords, compactQ)
+		rank, ok := channelSearchRank(c.displayName(), c.Number, c.GuideID, plainWords, compactQ)
+		if automaticName(c.Tidy) {
+			if raw, hit := channelSearchRank(c.ProviderName, c.Number, c.GuideID, plainWords, compactQ); hit && (!ok || raw < rank) {
+				rank, ok = raw, true
+			}
+		}
 		if !ok {
 			continue
 		}
@@ -779,7 +789,7 @@ func (h liveTVHost) searchLiveTV(ctx context.Context, viewer *core.Viewer, query
 			c := allowed[p.ChannelID]
 			if h.s.allowedProgrammeWithLookup(ctx, viewer, c, &p, policyCache.lookup(c)) {
 				if groupAirings {
-					programme := dvrProgramme(p, c.Name)
+					programme := dvrProgramme(p, c.displayName())
 					slot := dvr.AiringKey(programme)
 					identity := consoleProgrammeIdentity(p, programme, slot)
 					if seenSlots[slot] || seenProgrammes[identity] {
@@ -817,7 +827,7 @@ func consoleProgrammeIdentity(p Programme, programme dvr.Programme, slot string)
 // First use asks for preparation and returns immediately; never walk a large
 // lineup in a search request. Backfill yields between small write transactions.
 //
-// Whether a search reads the imported guide's index is decided by the
+// Whether a search reads the imported channel index is decided by the
 // index's recorded state alone (livetv_search_state.ready), read once: a
 // complete index is used from the first request, and an incomplete one (a
 // restored or upgraded guide whose backfill has not finished) is not read
@@ -1008,10 +1018,13 @@ func (s *Service) searchAllowedChannelsWithPolicy(ctx context.Context, viewer *c
 	for i, p := range current {
 		airing[iptv[i].ID] = p
 	}
+	if err := s.wakeSlots(ctx, viewer, cs); err != nil {
+		return nil, err
+	}
 	audienceOK := make([]Channel, 0, len(cs))
 	personalIDs := []string{}
 	for _, c := range cs {
-		if !s.audienceAllowed(ctx, viewer, c) {
+		if !s.eventListed(ctx, c) || !s.audienceAllowed(ctx, viewer, c) {
 			continue
 		}
 		audienceOK = append(audienceOK, c)

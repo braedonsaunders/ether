@@ -219,16 +219,6 @@ export function ambiguousSetTypes(err: unknown): MediuxSetType[] | null {
   return known.length ? known : null;
 }
 
-/** Asset groups shown as checkboxes, in the order of the owner mockup. */
-export const MEDIUX_GROUPS: readonly MediuxAssetKind[] = [
-  "poster",
-  "backdrop",
-  "season_poster",
-  "title_card",
-  "logo",
-  "collection_poster",
-];
-
 /**
  * Splits the single filter box into the API's filters: `textless`/`xx` is the
  * textless language, a two-letter code is a language, `@name` is a creator and

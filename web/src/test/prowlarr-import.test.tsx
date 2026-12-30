@@ -1,13 +1,7 @@
+import { jsonResponse } from "./jsonResponse";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { ProwlarrImport, ProwlarrImportDrawer } from "../components/ProwlarrImport";
-
-function jsonResponse(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
 
 describe("Prowlarr import limits", () => {
   it("previews and imports without requiring plan quotas or imposing arbitrary caps", async () => {

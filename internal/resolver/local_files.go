@@ -181,7 +181,7 @@ func (s *Service) ResolveOwnFile(ctx context.Context, req core.ResolveRequest) *
 	if req.Title == nil || !core.IsAutoVersionSelector(req.Prefer) || !s.MayHaveLocalFile(ctx, req) {
 		return nil
 	}
-	if pin, _ := s.pinForResolve(req); pin != nil {
+	if pin, _ := s.pinForResolve(ctx, req); pin != nil {
 		return nil
 	}
 	if req.User != nil {

@@ -1509,6 +1509,12 @@ func (s *Session) notifyInputFailureLocked(r *run) {
 			s.failedInputs = make(map[string]bool)
 		}
 		s.failedInputs[s.input] = true
+		if r.produced == 0 && !r.hw {
+			// The processor could not read this file either, so the card that
+			// failed at it before is not to blame. The next file begins on it.
+			s.cardMisses = 0
+			s.takeCardAgainLocked()
+		}
 	}
 	if h := s.m.opts.onInputFailure; h != nil {
 		at, input, ferr := s.segStart(r.next()), s.input, s.failErr
@@ -1734,7 +1740,9 @@ func encoderStartupOutputError(stderr string) bool {
 	if outputWriteFailure(stderr) {
 		return false
 	}
-	text := strings.ToLower(stderr)
+	// FFmpeg ends every run without a picture with this line, also when the film
+	// is damaged and the encoder was never opened. A refused picture says more.
+	text := strings.ReplaceAll(strings.ToLower(stderr), "could not open encoder before eof", "")
 	for _, marker := range []string{
 		"error while opening encoder", "error opening encoder", "could not open encoder",
 		"error initializing output stream", "error submitting a frame to the encoder",

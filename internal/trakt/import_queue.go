@@ -7,6 +7,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -34,7 +35,7 @@ const importClaimTimeout = 5 * time.Minute
 // enqueueImport keeps historical writes out of the bounded live timeline
 // queue. Only an integration connected at import time receives the history.
 func (c *Client) enqueueImport(ev state.Event) {
-	if ev.Kind != state.EventScrobble && ev.Kind != state.EventRated || ev.At.IsZero() || !c.Enabled() || !isSyncableTraktEvent(ev) {
+	if ev.Kind != state.EventScrobble && ev.Kind != state.EventUnscrobble && ev.Kind != state.EventRated || ev.At.IsZero() || !c.Enabled() || !isSyncableTraktEvent(ev) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -57,10 +58,36 @@ func (c *Client) enqueueImport(ev state.Event) {
 	}
 }
 
+// hasWaitingImport reports a durable row for this viewer and title:
+// a live mark for the same title must queue behind it, or the queue
+// would later undo the newer mark.
+func (c *Client) hasWaitingImport(ctx context.Context, userID int64, key core.RatingKey) bool {
+	if c.db == nil {
+		return false
+	}
+	rows, err := c.db.QueryContext(ctx, `SELECT event_json FROM trakt_import_queue WHERE user_id=? ORDER BY id`, userID)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw string
+		if rows.Scan(&raw) != nil {
+			return false
+		}
+		var ev state.Event
+		if json.Unmarshal([]byte(raw), &ev) == nil && ev.Key == key {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) drainImports(ctx context.Context) error {
 	if c.db == nil || !c.Enabled() {
 		return nil
 	}
+	args := []any{nil} // claim cutoff, then viewers resting during this drain
 	for {
 		if !c.Enabled() {
 			return nil
@@ -82,13 +109,30 @@ func (c *Client) drainImports(ctx context.Context) error {
 		var raw, account, currentAccount string
 		now := c.now().Unix()
 		stale := now - int64(importClaimTimeout/time.Second)
-		err := c.db.QueryRowContext(ctx, `SELECT q.id,q.event_json,q.username,t.username FROM trakt_import_queue q JOIN trakt_tokens t ON t.user_id=q.user_id
-			WHERE q.claimed_by='' OR q.claimed_at<? ORDER BY q.id LIMIT 1`, stale).Scan(&id, &raw, &account, &currentAccount)
+		// Pass over viewers whose token is resting: claiming and
+		// releasing their rows every drain would write for nothing,
+		// and stopping at the first would hold up everybody else.
+		args[0] = stale
+		query := `SELECT q.id,q.user_id,q.event_json,q.username,t.username FROM trakt_import_queue q JOIN trakt_tokens t ON t.user_id=q.user_id
+			WHERE (q.claimed_by='' OR q.claimed_at<?)`
+		if len(args) > 1 {
+			query += " AND q.user_id NOT IN (" + store.Placeholders(len(args)-1) + ")"
+		}
+		var userID int64
+		err := c.db.QueryRowContext(ctx, query+" ORDER BY q.id LIMIT 1", args...).Scan(&id, &userID, &raw, &account, &currentAccount)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
+		}
+		if account == currentAccount {
+			if tokens, connected, err := c.Tokens(ctx, userID); err == nil && connected {
+				if _, _, resting := c.restUntil(tokens.AccessToken, false); resting {
+					args = append(args, userID)
+					continue
+				}
+			}
 		}
 		// Claim the record; if another node claimed it first, pick again.
 		res, err := c.db.ExecContext(ctx, `UPDATE trakt_import_queue SET claimed_by=?, claimed_at=? WHERE id=? AND (claimed_by='' OR claimed_at<?)`,

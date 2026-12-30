@@ -42,7 +42,7 @@ func TestHomeDuringUpgradeIsConstantAndCached(t *testing.T) {
 	}
 	// What a page waits for can get ready while it is read, whenever this machine finds the
 	// time for it, and the page is built again then. Such a read says nothing about one
-	// build. So each of Plex's pages is read twice, under two names, and where the first read
+	// build. So each of Plex's pages and Vela's is read twice, under two names, and where the first read
 	// was not a single build at either size, the second ones are compared.
 	type measured struct{ cold, again homeUpgradeRead }
 	alone := func(read func() homeUpgradeRead) (homeUpgradeRead, bool) {
@@ -86,7 +86,7 @@ func TestHomeDuringUpgradeIsConstantAndCached(t *testing.T) {
 			}
 			cold, single := alone(func() homeUpgradeRead { return read(route) })
 			var again homeUpgradeRead
-			if strings.HasPrefix(route.name, "plex") {
+			if strings.HasPrefix(route.name, "plex") || route.name == "vela" {
 				for n := range 50 {
 					other, sep := route, "?"
 					if strings.Contains(route.path, "?") {

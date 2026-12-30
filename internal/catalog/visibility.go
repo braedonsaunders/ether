@@ -82,7 +82,7 @@ func (c *Catalog) SearchVisibleInScope(ctx context.Context, t *core.Title) bool 
 
 func (c *Catalog) visibleWithContext(ctx context.Context, f *libraryfilter.Filter, t *core.Title) bool {
 	cfg := c.config()
-	return !f.Hidden(ctx, t) && (core.Unreleased(ctx) || c.upcomingMovie(t) || cfg.ReleaseMode != config.ModeDigital ||
+	return !c.hiddenTitle(t) && !f.Hidden(ctx, t) && (core.Unreleased(ctx) || c.upcomingMovie(t) || cfg.ReleaseMode != config.ModeDigital ||
 		c.homeVisibleAt(ctx, t, c.now(), cfg.HomeReleaseOffsetDays))
 }
 
@@ -207,6 +207,12 @@ func (c *Catalog) ListsAll(ctx context.Context) bool {
 func (c *Catalog) FilterVisibility(ctx context.Context, ts []core.Title) []core.Title {
 	if len(ts) == 0 {
 		return ts
+	}
+	for i := range ts {
+		if c.hiddenTitle(&ts[i]) {
+			ts = slices.DeleteFunc(slices.Clone(ts), func(t core.Title) bool { return c.hiddenTitle(&t) })
+			break
+		}
 	}
 	f := c.visibilityFor(ctx)
 	if c.ListsAll(ctx) {

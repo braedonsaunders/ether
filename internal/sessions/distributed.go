@@ -2,6 +2,8 @@ package sessions
 
 import (
 	"context"
+	"net/http"
+
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -13,6 +15,39 @@ type DistributedHLS interface {
 	StartDistributedHLS(context.Context, int64, string, string, core.HLSRequest) (core.HLSSession, error)
 	Session(string) (core.HLSSession, bool)
 	Stop(string)
+}
+
+// PlexExecutionOwner distinguishes the local input feeding a conversion
+// from another broker's decision under the same public ID.
+type PlexExecutionOwner interface {
+	OwnsPlexExecution(id, playID string) bool
+}
+
+// FullDistributedHLS collects the optional capabilities the broker uses.
+// Keep both the runtime and its automatic wrapper checked against this set
+// when adding a capability. Smaller backends can still implement a subset.
+type FullDistributedHLS interface {
+	DistributedHLS
+	distributedLocalFallback
+	neutralBindingStore
+	neutralControl
+	versionEncoderRetirer
+	PlexExecutionOwner
+	UnsupportedReason(core.HLSRequest) string
+	CheckDistributedHLSSource(int64, string, string, core.HLSRequest) error
+	EncoderRetirement(string) (core.EncoderRetirement, bool)
+	DistributedEnded(string) bool
+	BindDelivery(func(http.ResponseWriter, *http.Request, string)) error
+	BindLocalClientSession(context.Context, string, *core.PlaySession) error
+	BindMediaBrowserDelivery(http.Handler) error
+	BindPlexDelivery(http.Handler) error
+	ForwardMedia(http.ResponseWriter, *http.Request, string, string) bool
+	ForwardEncodedMedia(http.ResponseWriter, *http.Request, string) bool
+	ForwardGrantMedia(http.ResponseWriter, *http.Request, string) bool
+	SavePlexBinding(context.Context, string, []byte) error
+	LoadPlexBinding(context.Context, string) ([]byte, error)
+	DeleteBinding(context.Context, string) error
+	NeutralMediaCurrent(context.Context, string) bool
 }
 
 // distributedLocalFallback is optionally implemented by DistributedHLS backends

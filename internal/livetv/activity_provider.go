@@ -201,6 +201,7 @@ type servingProvider struct {
 	sourceID string
 	provider core.LiveProvider
 	loginKey providerLoginKey
+	lease    *loginLease
 }
 
 func providerForInput(entry authEntry, src StreamSource, lease *loginLease) servingProvider {
@@ -237,7 +238,7 @@ func providerForInput(entry authEntry, src StreamSource, lease *loginLease) serv
 		out.provider.LoginNumber = lease.number
 		out.provider.LoginSlot = lease.slot + 1
 		out.provider.LoginLimit = lease.limit
-		out.loginKey = providerLoginKey{lease.source, lease.login}
+		out.loginKey, out.lease = providerLoginKey{lease.source, lease.login}, lease
 	}
 	return out
 }

@@ -653,8 +653,10 @@ func cleanupAnswersSQL(column string, n int) string {
 // cleanupOpenSQL finds every claim record something may still act on, of
 // any account and at any age: an add not answered or not settled, a send
 // whose answer never came, and a removal not settled, the owner's included.
+// Among them is a removal that was due and never left. Nothing sends it once its
+// time is over, and nothing settles it either: cleanupStored passes it by then.
 func cleanupOpenSQL(column string, n int) string {
-	return `SELECT claim_id,item_id,info_hash,state,remove_state FROM debrid_claims WHERE ` + column + ` IN (` + store.Placeholders(n) + `) AND ` + cleanupOpenRows
+	return `SELECT claim_id,item_id,info_hash,state,outcome,remove_state,cleanup_due FROM debrid_claims WHERE ` + column + ` IN (` + store.Placeholders(n) + `) AND ` + cleanupOpenRows
 }
 
 // cleanupStored adds what the database says is in use, asked by the items'
@@ -672,18 +674,21 @@ func (s *Service) cleanupStored(ctx context.Context, items []ObservedItem, x cle
 	}
 	open := func(query string, args []any) error {
 		return s.readStored(ctx, func(rows *sql.Rows) error {
-			var record, id, hash, state, remove string
-			if err := rows.Scan(&record, &id, &hash, &state, &remove); err != nil {
+			var record, id, hash, state, outcome, remove string
+			var due int64
+			if err := rows.Scan(&record, &id, &hash, &state, &outcome, &remove, &due); err != nil {
 				return err
 			}
 			why := CleanupOpenClaim
 			switch {
 			case record == claim:
 				return nil
-			case remove == removeDue || remove == removeStarting:
+			case remove == removeStarting || remove == removeDue && at.UnixMilli() <= due:
 				why = CleanupRemoving
 			case state == claimUnclear:
 				why = CleanupUnclearSend
+			case state == claimAcked && outcome != "":
+				return nil // an earlier add like any other
 			}
 			x.add(id, hash, why)
 			return nil

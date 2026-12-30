@@ -852,7 +852,18 @@ func (f LiveTV) ServeResource(w http.ResponseWriter, r *http.Request, _, _ strin
 func (f LiveTV) AllowedChannels(context.Context, *frontend.User) ([]frontend.LiveTVChannel, error) {
 	return nil, nil
 }
-func (f LiveTV) AllowedChannel(context.Context, *frontend.User, string) (frontend.LiveTVChannel, error) {
+func (f LiveTV) AllowedChannel(ctx context.Context, u *frontend.User, id string) (frontend.LiveTVChannel, error) {
+	if f.ChannelsFunc != nil {
+		rows, err := f.ChannelsFunc(ctx, u)
+		if err != nil {
+			return frontend.LiveTVChannel{}, err
+		}
+		for _, row := range rows {
+			if row.ID == id {
+				return frontend.LiveTVChannel{ID: id}, nil
+			}
+		}
+	}
 	return frontend.LiveTVChannel{}, core.ErrNotFound
 }
 func (f LiveTV) Channel(context.Context, string) (frontend.LiveTVChannel, error) {
@@ -861,7 +872,9 @@ func (f LiveTV) Channel(context.Context, string) (frontend.LiveTVChannel, error)
 func (f LiveTV) ChannelForViewer(context.Context, *frontend.User, string) (frontend.LiveTVChannel, error) {
 	return frontend.LiveTVChannel{}, core.ErrNotFound
 }
-func (f LiveTV) AllChannels(context.Context) ([]frontend.LiveTVChannel, error) { return nil, nil }
+func (f LiveTV) AllChannels(context.Context, *frontend.User) ([]frontend.LiveTVChannel, error) {
+	return nil, nil
+}
 func (f LiveTV) ChannelPermitted(context.Context, *frontend.User, string) (bool, error) {
 	return false, nil
 }

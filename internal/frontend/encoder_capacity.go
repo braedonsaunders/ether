@@ -3,6 +3,7 @@ package frontend
 import (
 	"errors"
 	"fmt"
+	"github.com/braedonsaunders/ether/internal/core"
 
 	"github.com/braedonsaunders/ether/internal/transcode"
 	"golang.org/x/text/language"
@@ -35,7 +36,7 @@ var videoEncoderCapacityText = [...]string{
 // VideoEncoderCapacityMessage localizes an exhausted local video budget.
 func VideoEncoderCapacityMessage(err error, languages ...string) string {
 	var capacity *transcode.EncoderCapacityError
-	if !errors.As(err, &capacity) {
+	if !errors.As(err, &capacity) || errors.As(err, new(*core.RecordingHoldsError)) {
 		return ""
 	}
 	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)

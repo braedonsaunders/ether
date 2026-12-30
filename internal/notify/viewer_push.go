@@ -8,11 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"strconv"
 	"time"
-
-	webpush "github.com/SherClockHolmes/webpush-go"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -126,12 +123,15 @@ func (p *ViewerPush) Registered(ctx context.Context, viewer *core.User, endpoint
 	return found, err
 }
 
-// PurgeViewer removes all destinations after membership deactivation or revocation.
+// PurgeViewer can be called from a stale membership snapshot. A refusal
+// stops delivery, but only a missing account or an owner pause removes
+// devices here. Explicit logout and grant revocation clean up separately.
 func (p *ViewerPush) PurgeViewer(ctx context.Context, viewerID int64) error {
 	if !p.ready() || viewerID <= 0 {
 		return core.ErrUnauthorized
 	}
-	_, err := p.Preferences.DB.ExecContext(ctx, `DELETE FROM viewer_push_subscriptions WHERE viewer_id=?`, viewerID)
+	_, err := p.Preferences.DB.ExecContext(ctx, `DELETE FROM viewer_push_subscriptions WHERE viewer_id=?
+ AND NOT EXISTS (SELECT 1 FROM auth_users WHERE id=? AND owner_enabled=1)`, viewerID, viewerID)
 	return err
 }
 
@@ -252,11 +252,7 @@ ON CONFLICT DO NOTHING`, now.Unix(), p.now().UnixMilli(), item.key, item.id, ite
 				continue
 			}
 			event := Event{Title: item.show, Message: item.episode, Kind: "viewer.episode", At: now}
-			send := p.Send
-			if send == nil {
-				send = p.send
-			}
-			if err := send(ctx, subscription, event); err != nil {
+			if err := p.deliverSubscription(ctx, item.id, item.hash, item.sealed, subscription, event); err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
@@ -326,25 +322,25 @@ func (p *ViewerPush) openSubscription(viewerID int64, hash, sealed string) (Push
 }
 
 func (p *ViewerPush) send(ctx context.Context, subscription PushSubscription, event Event) error {
-	private, public, err := p.Notifications.pushKeys(ctx)
-	if err != nil {
-		return err
-	}
 	payload, err := json.Marshal(map[string]string{"title": clip(event.Title, 150), "message": clip(event.Message, 450), "url": "/ether/me"})
 	if err != nil {
 		return err
 	}
 	// Delivery goes through a public-only guard so viewer-supplied endpoints
 	// cannot reach loopback or private network hosts at dial time.
-	client := p.Notifications.viewerPushClient()
-	resp, err := webpush.SendNotificationWithContext(ctx, payload, &webpush.Subscription{Endpoint: subscription.Endpoint, Keys: webpush.Keys{Auth: subscription.Keys.Auth, P256dh: subscription.Keys.P256dh}}, &webpush.Options{HTTPClient: client, Subscriber: "https://ether.local", VAPIDPrivateKey: private, VAPIDPublicKey: public, TTL: 3600, Urgency: webpush.UrgencyHigh})
-	if err != nil {
-		return errors.New("browser push transport failed")
+	return p.Notifications.sendWebPush(ctx, p.Notifications.viewerPushClient(), &subscription, payload)
+}
+
+func (p *ViewerPush) deliverSubscription(ctx context.Context, viewerID int64, hash, sealed string, sub PushSubscription, event Event) error {
+	send := p.Send
+	if send == nil {
+		send = p.send
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return errors.New("browser push service rejected notification")
+	err := send(ctx, sub, event)
+	if expiredPush(err) {
+		if _, retireErr := p.Preferences.DB.ExecContext(ctx, `DELETE FROM viewer_push_subscriptions WHERE viewer_id=? AND endpoint_hash=? AND subscription=?`, viewerID, hash, sealed); retireErr != nil {
+			p.Notifications.opts.Logger.Warn("could not retire expired viewer push subscription", "viewer_id", viewerID)
+		}
 	}
-	return nil
+	return err
 }

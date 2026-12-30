@@ -150,6 +150,25 @@ func (l sessionLive) LiveVideoEncoded(id string) (bool, error) {
 	return l.service.LiveVideoEncoded(id)
 }
 
+// OpenFilm opens a film of an app that doesn't say which device it is beside what its viewer
+// watches, or in the place of what they have left.
+func (l sessionLive) OpenFilm(ctx context.Context, viewer *core.Viewer, caps core.ClientCaps, open func(context.Context) error) error {
+	if l.service == nil || l.app.liveTVRemote() {
+		return open(ctx)
+	}
+	return l.service.OpenFilm(ctx, viewer, caps, open)
+}
+
+// Running reports a channel that hasn't ended. One that nobody can be asked about counts as
+// running: serving it says more.
+func (l sessionLive) Running(id string) bool {
+	if l.app.liveTVRemote() {
+		running, err := callLiveTVWorker[bool](context.Background(), l.app, "running", liveTVWorkRequest{ID: id})
+		return err != nil || running
+	}
+	return l.service.Running(id)
+}
+
 func (l sessionLive) Stop(ctx context.Context, viewer *core.Viewer, id string) error {
 	if l.app.liveTVRemote() {
 		in := liveTVWorkFor(ctx, viewer)

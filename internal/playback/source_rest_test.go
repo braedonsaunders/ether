@@ -67,11 +67,6 @@ func TestPlayWaitsForAnAccountThatRests(t *testing.T) {
 				if took := time.Since(began); tc.plays != (err == nil) || err == nil && ps.Resolution.Release.ID != "good" || took != tc.took || waits != tc.waits {
 					t.Fatalf("Play = %+v, %v after %s and %d waits; want it to play %t after %s and %d", ps, err, took, waits, tc.plays, tc.took, tc.waits)
 				}
-				h.m.mu.Lock()
-				defer h.m.mu.Unlock()
-				if _, marked := h.m.stalePrefers[stalePreferKey{movieKey, "good"}]; marked {
-					t.Fatal("the good copy is marked although only the account rested")
-				}
 			})
 		})
 	}

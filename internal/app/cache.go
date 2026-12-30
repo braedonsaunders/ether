@@ -58,16 +58,61 @@ func (a *App) adoptMountedCache(cfg config.Config) config.Config {
 }
 
 func (a *App) configureCache(c config.Cache) {
+	a.cacheBudgetMu.Lock()
+	defer a.cacheBudgetMu.Unlock()
+	if a.previewThumbnails != nil {
+		// Config callbacks can arrive out of order after their saves.
+		c = a.cfg.Read().EffectiveCache()
+	}
 	a.memoryCache.SetBudget(c.MemoryBytes)
 	// Keep the active backend and its policy together until the node restarts.
-	if !cacheLocationMatches(c, a.runningCacheConfig()) {
+	current := a.runningCacheConfig()
+	if !cacheLocationMatches(c, current) {
+		a.setCacheBudgets(current)
 		return
 	}
 	a.cacheConfig.Store(&c)
+	a.setCacheBudgets(c)
 	a.cache.SetPolicy(segcache.Policy{Mode: c.Mode, Retention: time.Duration(c.RetentionDays) * 24 * time.Hour, ReplayBoost: time.Duration(c.ReplayBoostHours) * time.Hour})
-	a.cache.SetBudget(c.BudgetBytes)
 	if capper, ok := a.vault.(vault.Capper); ok {
 		capper.SetCapBytes(c.LibraryBudgetBytes)
+	}
+}
+
+// setCacheBudgets requires cacheBudgetMu. Shrink the previews before handing
+// room back to the media cache, and shrink the media cache before giving
+// that room to previews.
+func (a *App) setCacheBudgets(c config.Cache) {
+	if a.previewDisk == nil {
+		a.cache.SetBudget(c.BudgetBytes)
+		return
+	}
+	cfg := a.cfg.Read()
+	media, share, spacing := seekPreviewCacheBudgets(c, cfg.Transcode)
+	if spacing == 0 && a.previewThumbnails != nil {
+		a.previewThumbnails.SetPreviewAhead(0)
+	}
+	oldShare := a.previewDisk.Budget()
+	if share < oldShare {
+		a.previewDisk.SetBudget(share)
+		// For a reduction to both shares, stop new media admissions over
+		// the new cap before touching disk. Trim previews before media.
+		_, oldMedia := a.cache.SegmentUsage()
+		if !a.cache.Shared() && media > 0 && (oldMedia == 0 || media <= oldMedia) {
+			a.cache.SetBudgetBeforeEviction(media, a.previewDisk.Trim)
+		} else {
+			a.previewDisk.Trim()
+			a.cache.SetBudget(media)
+		}
+	} else {
+		a.cache.SetBudget(media)
+		if share > oldShare {
+			a.previewDisk.SetBudget(share)
+		}
+	}
+	if a.previewThumbnails != nil {
+		a.previewThumbnails.SetPreviewEnabled(cfg.Transcode.SeekPreviews)
+		a.previewThumbnails.SetPreviewAhead(spacing)
 	}
 }
 

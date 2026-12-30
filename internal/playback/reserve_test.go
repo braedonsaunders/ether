@@ -486,6 +486,11 @@ func TestBuiltBufferDrainingDryRecoversInsideGrace(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("draining built buffer did not recover before running dry")
 	}
+	h.engine.mu.Lock()
+	defer h.engine.mu.Unlock()
+	if !slices.Contains(h.engine.opens, "B") || slices.Contains(h.engine.opens[1:], "A") {
+		t.Fatalf("wanted a replacement without reopening the draining copy, opened %v", h.engine.opens)
+	}
 }
 
 type observingResolver struct {

@@ -107,6 +107,16 @@ func (s *Service) serveOwnedDASH(w http.ResponseWriter, r *http.Request, ss *ses
 	}
 	delaySec := max(minBufSec, int(math.Ceil(policy.TargetLatency().Seconds())))
 
+	// A viewer joining just before the next cut needs a full cut plus
+	// one manifest refresh and transfer behind the availability clock.
+	if lease.relay != nil && strings.EqualFold(ss.caps.Product, "Plex Web") && broadcastUsesFMP4(ss.caps) {
+		for _, piece := range periods[len(periods)-1].segs {
+			if !piece.slate && piece.dur >= historyKeyframeGap {
+				delaySec = max(delaySec, int(math.Ceil(handOver(ownedDASHReload, piece.dur).Seconds())))
+			}
+		}
+	}
+
 	videoBW, audioBW := ownedDASHBandwidths(ss)
 	var b strings.Builder
 	fmt.Fprintf(&b, `<?xml version="1.0" encoding="utf-8"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" availabilityStartTime="%s" publishTime="%s" minimumUpdatePeriod="PT2S" minBufferTime="PT%dS" timeShiftBufferDepth="PT%dS" suggestedPresentationDelay="PT%dS">`,

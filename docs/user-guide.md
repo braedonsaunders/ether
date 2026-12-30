@@ -549,6 +549,21 @@ changing a Home row does not delete a library or remove a title from the
 catalogue. Plex's own Watchlist and other Plex-provided navigation remain
 client features.
 
+Under **Integrations › TMDB**, **Include erotic films and shows** is off by
+default. Off, Ether hides titles TMDB marks as erotic from everyone, including
+a show’s seasons and episodes. Titles you keep stay visible: your own files,
+Radarr and Sonarr downloads, and titles you added by hand. Turn it on to
+include the rest under your usual age limits, PIN and sharing rules. Ether
+always excludes titles TMDB marks as pornographic from its catalogue.
+
+The switch keeps your previous **Include adult titles** setting. Hiding a
+title preserves watch history and playback progress. After an update, titles
+already in the catalogue get TMDB's mark when Ether next reads them. With
+**Hide obscure titles** at **Some** or **Most**, the titles above its vote bar
+(100 or 500 votes) are read within a week. The others are read only when TMDB
+changes them or someone opens them. TMDB can also miss a title. To hide one yourself, open **Libraries**, choose the library and
+go to **Rules**.
+
 In a library's **Browse** tab, use **Add to Watchlist** on a title card or in its
 details drawer. The watchlist viewer picker starts with your owner profile;
 select up to ten household viewers to update them together. A card shows the
@@ -1044,7 +1059,18 @@ file under these names:
   environment, use `ETHER_USENET_STAGED_HEALTH=true` or `false`.
 
 Preview thumbnails appear while a title plays and fill in as playback
-progresses.
+progresses. There are two ways:
+
+- When someone drags the seek bar, Ether makes the ones they look at.
+- **Thumbnails ahead of time** makes one for every 10 seconds before anyone
+  seeks, for the parts of the video that have already loaded. It never downloads
+  anything for them. For a 4K film on a server without a graphics chip that
+  takes about 3 % of one processor core. Playing, converting and thumbnails that
+  someone waits for always go first. It is on unless you switch it off under
+  **Playback > Streams & transcoding**; your choice stays when you update.
+  Without **Seek previews** it does nothing.
+
+Thumbnails are kept in the data folder, so the next play finds them.
 
 If a Plex Media Server that uses the same local files has already made
 thumbnails, Ether can show those instead. Give Ether read-only access to the
@@ -1113,9 +1139,11 @@ Manual subtitle choices and subtitles-off settings take precedence.
   Choosing a result downloads it, adds it to the title for every viewer and
   selects it for you.
 - OpenSubtitles downloads count toward its daily quota. Ether limits automatic
-  downloads to one per viewer, title and language. When a service refuses a
-  download, for example because its daily limit is used up, Ether tries again
-  the next time you play the title, at least six hours later.
+  downloads to one per viewer, release and language, and only for a release that
+  is played. A fitting file that is already stored costs no download. When a
+  service refuses a download, for example because its daily limit is used up,
+  Ether tries again the next time you play that release, at least six hours
+  later.
 - Napisy24 and NapiProjekt supply Polish subtitles. Both are off by default
   and work without an account. Napisy24 searches by title and lists the
   available releases. NapiProjekt searches by file fingerprint. For a stream,
@@ -1325,8 +1353,8 @@ log says what changed.
   pin first.
 
   Choose **Play Version** to play a different release once, or remove the pin to
-  restore automatic selection. A viewer's own remembered version choice comes
-  before either mode. Offline downloads use their own profile.
+  restore automatic selection. An applicable owner pin takes precedence over
+  the viewer's remembered version choice. Offline downloads use their own profile.
   The [owner release pins API](protocols/owner-release-pins.md) documents the
   pin modes for console integrations.
 - **Blocklist** lists releases Ether will not pick: ones that failed health
@@ -1548,6 +1576,62 @@ type and flags invalid patterns before you save. Matched channels inherit the
 group's **Show in apps** and unrated content-rating settings automatically,
 including channels a provider adds on a later refresh.
 
+### Clean up channel names
+
+In **Live TV › Channels**, select one or more groups under **Providers** or
+**Your groups**. **All groups** selects the groups you have now. New channels
+in those groups follow the rule. New groups wait for you to select them.
+
+Choose **Clean up** to preview changes. **UK| Willow 1 HD** can become
+**Willow 1**. If two channels in the same provider group would have the
+same name, both keep their full names. Your own names and channel numbers
+stay as you set them. Playlist headings stay editable in the console and
+disappear from viewer apps.
+
+Uncheck a channel to keep its provider name in every group. Choose
+**Original** to check it again. **Apply** uses the latest channel list.
+You can still search for the provider name.
+
+**Restore** on a channel keeps its original name. **Restore** on a group
+removes that group from cleanup. Other groups and your individual choices
+stay in effect. **All groups › Restore** clears both.
+
+### Event schedule
+
+In **Live TV › Channels**, select groups under **Providers** or **Your groups**.
+Choose **Event schedule**, check the names and start times, then choose **Apply**.
+**All groups** includes the groups you have now. New channels in those groups
+follow the schedule. The channels keep their numbers and stay in their groups.
+
+A slot such as **PPV 01: Otters @ Comets 13:00–15:00 UTC** appears as
+**Otters at Comets** from noon until 16:00 UTC. Apps see the change when they
+refresh. Ether reads UTC, GMT, offsets like -05:00, and ET, CT, MT, PT, UK,
+BST, WET, CET and EET with their summer forms, written in capitals. Dates can
+be written 29 Dec, Dec 29, or 12/29 with an American zone. Where both numbers
+in 02/01 could be the month, Ether takes the weekday's word for it, or else the
+date nearer to today. A title with another
+zone, or a day Ether can't be sure of, stays on the list. Ether uses the channel
+time zone or UTC when the title has no zone.
+Check the preview carefully for times without a date. Ether uses the nearest
+start to the time it first saw the title. An end time can be an estimate.
+
+Empty slots stay editable in the console. Titles without a clear start time
+stay on the list. While a schedule is on, a channel name fills empty guide
+space. These labels cannot be recorded. Real programmes keep their listings.
+
+The preview has two times for all event channels. **Show before the start** is
+1 hour unless you change it (up to 24). **Keep after the end** is 1 hour (up to
+12) and applies to the guide and to M3U and Xtream lists. Those lists for other
+apps always show the next 24 hours. Anyone already watching stays on.
+
+When two providers list the same game with the same start, the guide shows the
+first channel once and the other one backs it up. The list says **Backup for**
+with the first channel's number. A viewer only gets a backup they are allowed
+to watch as a channel of its own.
+
+Select the groups and choose **Turn off schedule** to preview and apply the
+change. Other selected groups and **Clean up** keep working.
+
 ### Channel logos from your own network
 
 Ether loads a channel logo from the internet or from the channel's own source.
@@ -1659,7 +1743,7 @@ What syncs:
 
 - Movies and episodes, watched and unwatched, and ratings. Ether's ratings map
   to Plex's stars (half stars included); clearing a rating clears it in Plex.
-  Resume positions are not synced.
+  Resume positions for movies and episodes sync in the direction you choose.
 - **Ether → Plex:** each change is sent within seconds. Turning sending on
   starts from that moment; **Send watched titles to Plex** queues the viewer's
   existing watched and rated titles once.
@@ -1929,7 +2013,11 @@ connections.
 ## Cache management
 
 **Cache** controls media retention, opening and resume warming, and an
-optional managed shelf of preloaded movies and TV episodes. Playback segments and verified files downloaded by plugin libraries, including disc images, share the configured media volume and its budget. Open **Cache › Explorer** to see a file’s library and size or clear it. Files being read or written stay protected. **Cache › Libraries** can set a smaller limit for a particular library. Plugin save data lives outside the evictable media cache.
+optional managed shelf of preloaded movies and TV episodes. Playback segments and verified files downloaded by plugin libraries, including disc images, share the configured media volume and its budget. Plugin save data lives outside the evictable media cache.
+
+- **Cache › Libraries** shows the space each library uses. A title in two libraries counts once in the total. Open **Limits** to change how much a plugin library can keep and for how long. Libraries that only contain local files or recordings use no cache space and are omitted.
+- **Cache › Releases** lists saved NZBs and torrent records, grouped by title. Search for a title to see each release’s source, size, health, and last use. You can also import releases from an existing setup.
+- **Cache › Explorer** shows the media currently on disk. Check a file’s library and size or clear it. Files being read or written stay protected.
 
 Selecting a preset
 only updates the draft until you review and save.

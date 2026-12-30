@@ -2524,3 +2524,36 @@ func TestHostRateLimitRetryMetadata(t *testing.T) {
 		t.Fatalf("rate_limited error body = %+v", doc.Error)
 	}
 }
+
+func TestHostJobsBusyRetryMetadata(t *testing.T) {
+	srv := httptest.NewServer(NewHostHandler(HostOptions{
+		Host: &fakeSourcesResultHost{
+			fakeHost: newFakeHost(),
+			fn: func(_ context.Context, _ string, _ core.SourceQuery) (core.SourceResolveResult, error) {
+				return core.SourceResolveResult{}, mapHostErr(core.JobsBusyFromPending("Four jobs are running", 3000))
+			},
+		},
+		Auth: remotetest.Credentials{"cred-src": "plug.src"},
+	}))
+	defer srv.Close()
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/ether/plugin-host/sources/resolve", strings.NewReader(`{"kind":"release_files","candidate":{"title":"r1"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(HeaderCredential, "cred-src")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "3" ||
+		!strings.Contains(string(body), `"code":"jobs_busy"`) || !strings.Contains(string(body), `"retryAfterSec":3`) {
+		t.Fatalf("jobs_busy answer = %d, Retry-After %q, %s", resp.StatusCode, resp.Header.Get("Retry-After"), body)
+	}
+}

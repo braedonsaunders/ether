@@ -1114,6 +1114,9 @@ func classifyIndexerError(err error) string {
 		return "category_unsupported"
 	}
 	if errors.Is(err, core.ErrSourceAuth) {
+		if refusalCode(err) == http.StatusForbidden {
+			return "refused" // a bare 403 is never reported as a wrong key
+		}
 		return "auth_failed"
 	}
 	var ae *APIError

@@ -1580,8 +1580,8 @@ func (s *Service) pluginLibraryItems(ctx context.Context, v *core.User, lib core
 	if (q.Favorite != nil && *q.Favorite) || (lib.IsPluginBacked() && s.pluginTitlesHidden(v)) {
 		return core.Page{Items: []core.Title{}, TotalExact: true}, nil
 	}
-	// Opening a studio or performer starts its fill. MediaBrowser serves the
-	// stored window while the plugin continues publishing titles.
+	// Opening a studio or performer starts its fill; the first page waits
+	// briefly for its first stored page (MaybeExpand).
 	expanding := false
 	if !q.SeekOnly && !q.SuppressExpand && strings.TrimSpace(q.Filter.Query) == "" {
 		if exp, ok := s.d.PluginLibraries.(PluginSliceExpander); ok {
@@ -1601,6 +1601,11 @@ func (s *Service) pluginLibraryItems(ctx context.Context, v *core.User, lib core
 		return core.Page{}, err
 	}
 	page.Expanding = expanding
+	if expanding {
+		// The fill is still publishing titles behind this page, so its
+		// count is the stored part, never the whole bucket.
+		page.TotalExact = false
+	}
 	return page, nil
 }
 

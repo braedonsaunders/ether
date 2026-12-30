@@ -12,12 +12,62 @@ import (
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Daily watch time, bonus minutes and episodes in a row. Usage is counted
 // from real playback by the limit enforcer (EnforceLimits) on the server
 // clock, bucketed by local day in the policy time zone.
+
+type interval struct {
+	end     time.Time
+	watched time.Duration
+}
+
+func (s *Service) CountOffline(id int64, from, to time.Time) {
+	v, _ := s.offline.Load(id)
+	prev, _ := v.(interval)
+	s.offline.Store(id, interval{to, prev.watched + to.Sub(from)})
+}
+func (s *Service) FlushOffline(ctx context.Context) {
+	s.offline.Range(func(k, v any) bool {
+		id, x := k.(int64), v.(interval)
+		if err := s.RecordWatch(ctx, id, s.Get(id), x.end.Add(-x.watched), x.end, nil); !store.IsTemporary(err) {
+			s.offline.CompareAndDelete(k, v)
+		}
+		return true
+	})
+}
+
+// RunningAllowed checks the clock and address without making another read.
+func (s *Service) RunningAllowed(ctx context.Context, u *core.User, p Policy, now time.Time) bool {
+	if !CanPlayWithPolicy(u, p, mediacheck.Remote(ctx, false), now) {
+		return false
+	}
+	if u.IsOwner || !p.KidProfile {
+		return true
+	}
+	if p.StopAtBedtime && PlaybackTimeState(u, p, now).Active {
+		return false
+	}
+	loc := PolicyLocation(p)
+	day := watchDay(now, loc)
+	value, _ := s.daily.Load(u.ID)
+	status, _ := value.(WatchStatus)
+	if status.Day != day {
+		status = WatchStatus{}
+	}
+	if v, ok := s.offline.Load(u.ID); ok {
+		x := v.(interval)
+		for _, span := range splitByDay(x.end.Add(-x.watched), x.end, loc) {
+			if span.day == day {
+				status.UsedSeconds += int64(span.d.Round(time.Second) / time.Second)
+			}
+		}
+	}
+	return !buildWatchStatus(p, now, status.UsedSeconds, status.BonusMinutes, sitting{}, false).Exhausted
+}
 
 func init() {
 	// safety_watch_days: seconds watched and bonus minutes granted for one

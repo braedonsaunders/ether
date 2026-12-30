@@ -23,6 +23,12 @@ func (s *Service) ShelfFacetBuckets(ctx context.Context, lib core.Library, rec K
 	if len(rec.Decl.Levels) > 0 {
 		level = rec.Decl.Levels[0].Key
 	}
+	if own, err := s.own(ctx, rec.LibraryID); err != nil {
+		return nil, err
+	} else if own {
+		buckets, err := s.FacetBuckets(ctx, rec.LibraryID, level, nil, field)
+		return buckets[:min(len(buckets), max(0, limit))], err
+	}
 	base, _ := libraryfilter.SplitDateDecadeFacet(field)
 	var fieldType, baseType string
 	var pickerValues []string

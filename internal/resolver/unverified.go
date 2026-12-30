@@ -347,6 +347,9 @@ type besideQuietKey struct{}
 // noteWaiting records whether the running check of release id gets answers. The first
 // quietCheckTime without one makes it quiet.
 func (p *unverifiedPool) noteWaiting(id string, last *atomic.Int64, quiet bool) {
+	if p == nil {
+		return
+	}
 	p.mu.Lock()
 	if p.waiting == nil {
 		p.waiting = make(map[string]checkAnswers)
@@ -366,6 +369,9 @@ func (p *unverifiedPool) noteWaiting(id string, last *atomic.Int64, quiet bool) 
 }
 
 func (p *unverifiedPool) endWaiting(id string) {
+	if p == nil {
+		return
+	}
 	p.mu.Lock()
 	delete(p.waiting, id)
 	p.mu.Unlock()
@@ -428,20 +434,26 @@ func (p *unverifiedPool) answersOf(c candidate) (last time.Time, quiet bool) {
 // onQuiet is called.
 func watchSilence(ctx context.Context, id string, onQuiet func()) (watched context.Context, given func() bool, end func()) {
 	pool, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
-	watched, cancel := context.WithCancel(ctx)
+	watched, cancel := context.WithCancelCause(ctx)
 	before := core.SourceProgressFrom(ctx)
 	var last atomic.Int64
-	last.Store(time.Now().UnixNano())
-	progress := &core.SourceProgress{Answered: func() { last.Store(time.Now().UnixNano()) }}
+	heard := func() { last.Store(time.Now().UnixNano()) }
+	heard()
+	progress := &core.SourceProgress{Answered: func() {
+		heard()
+		if before != nil && before.Answered != nil {
+			before.Answered()
+		}
+	}}
 	// Only from here on it can be silent. Later connections are no answer.
 	var asked atomic.Bool
 	progress.Asked = func() {
 		if !asked.Swap(true) {
-			progress.Answered()
+			heard()
 		}
 	}
 	progress.Received = func(n int) {
-		progress.Answered()
+		heard()
 		if before != nil && before.Received != nil {
 			before.Received(n)
 		}
@@ -467,7 +479,7 @@ func watchSilence(ctx context.Context, id string, onQuiet func()) (watched conte
 			waited, dialing := core.UsenetConnectWaitTime(ctx)
 			if (waited != waitedBefore || dialing) && !asked.Load() {
 				waitedBefore = waited
-				progress.Answered() // it is still being connected to
+				heard() // it is still being connected to
 			}
 			idle := time.Since(time.Unix(0, last.Load()))
 			if now := idle >= quietCheckTime; now != quiet {
@@ -479,12 +491,18 @@ func watchSilence(ctx context.Context, id string, onQuiet func()) (watched conte
 			}
 			if idle >= silentCheckTime && !pool.hasVerified() {
 				silent.Store(true)
-				cancel()
+				cancel(core.ErrPlaybackSourceTimeout)
 				return
 			}
 		}
 	}()
-	return watched, silent.Load, cancel
+	return watched, silent.Load, func() { cancel(nil) }
+}
+
+// wasGivenUp reports that a check ended because watchSilence cancelled it. Some readers
+// return the cause instead of the plain cancellation.
+func wasGivenUp(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, core.ErrPlaybackSourceTimeout)
 }
 
 // opensAnyway reports a check whose copy Play opens when the check has no result.
@@ -505,6 +523,9 @@ func noteSilentCheck(ctx context.Context, id string) {
 }
 
 func (p *unverifiedPool) hasVerified() bool {
+	if p == nil {
+		return false
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.verified) > 0

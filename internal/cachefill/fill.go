@@ -1142,7 +1142,7 @@ func (m *Manager) fill(ctx context.Context, owner *core.User, title *core.Title,
 	}
 	m.noteShelf(title.Key, res.Release, src, src.Name(), displayTitle(*title), size, shelf)
 	m.state("filling", "Fetching complete source at background priority")
-	overheadLimit := max(reservation, m.deps.Cache.ReleaseBytes(it.ReleaseID))
+	overheadLimit := max(reservation, m.keptBytes(it.ReleaseID))
 	slots := make(map[int]core.DurableSlot)
 	step := chunkBytes
 	if debrid.IsPayload(res.NZB) {
@@ -1174,7 +1174,7 @@ func (m *Manager) fill(ctx context.Context, owner *core.User, title *core.Title,
 		m.mu.Lock()
 		m.status.Fetched = off
 		m.mu.Unlock()
-		if m.deps.Cache.ReleaseBytes(res.Release.ID) > overheadLimit && m.filledBytes(res.Release.ID, slots) > overheadLimit {
+		if m.keptBytes(res.Release.ID) > overheadLimit && m.filledBytes(res.Release.ID, slots) > overheadLimit {
 			return sourceFailure{"space", errors.New("source overhead exceeded its reservation")}
 		}
 		if rate := m.deps.Config().PreloadRateMiB; rate > 0 {

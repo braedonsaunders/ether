@@ -104,6 +104,7 @@ type Movie struct {
 	VoteAverage      float64 `json:"vote_average"`
 	VoteCount        int     `json:"vote_count"`
 	Adult            bool    `json:"adult"`
+	Softcore         *bool   `json:"softcore"`
 	// Video marks a video release (a recorded concert, a compilation)
 	// rather than a feature. /discover leaves them out unless asked.
 	Video     bool   `json:"video"`
@@ -231,6 +232,7 @@ type TVShow struct {
 	VoteAverage      float64  `json:"vote_average"`
 	VoteCount        int      `json:"vote_count"`
 	Adult            bool     `json:"adult"`
+	Softcore         *bool    `json:"softcore"`
 	MediaType        string   `json:"media_type"`
 }
 
@@ -333,6 +335,7 @@ type CollectionDetails struct {
 type MultiResult struct {
 	ID               int64   `json:"id"`
 	Adult            bool    `json:"adult"`
+	Softcore         *bool   `json:"softcore"`
 	Video            bool    `json:"video"` // see Movie.Video
 	MediaType        string  `json:"media_type"`
 	Title            string  `json:"title"`
@@ -353,12 +356,12 @@ type MultiResult struct {
 }
 
 func (m MultiResult) AsMovie() Movie {
-	return Movie{ID: m.ID, Adult: m.Adult, Video: m.Video, Title: cmp.Or(m.Title, m.Name), OriginalTitle: cmp.Or(m.OriginalTitle, m.OriginalName),
+	return Movie{ID: m.ID, Adult: m.Adult, Softcore: m.Softcore, Video: m.Video, Title: cmp.Or(m.Title, m.Name), OriginalTitle: cmp.Or(m.OriginalTitle, m.OriginalName),
 		Overview: m.Overview, PosterPath: m.PosterPath, BackdropPath: m.BackdropPath, ReleaseDate: m.ReleaseDate,
 		GenreIDs: m.GenreIDs, OriginalLanguage: m.OriginalLanguage, Popularity: m.Popularity, VoteAverage: m.VoteAverage, VoteCount: m.VoteCount, MediaType: m.MediaType}
 }
 func (m MultiResult) AsTV() TVShow {
-	return TVShow{ID: m.ID, Adult: m.Adult, Name: cmp.Or(m.Name, m.Title), OriginalName: cmp.Or(m.OriginalName, m.OriginalTitle),
+	return TVShow{ID: m.ID, Adult: m.Adult, Softcore: m.Softcore, Name: cmp.Or(m.Name, m.Title), OriginalName: cmp.Or(m.OriginalName, m.OriginalTitle),
 		Overview: m.Overview, PosterPath: m.PosterPath, BackdropPath: m.BackdropPath, FirstAirDate: m.FirstAirDate,
 		GenreIDs: m.GenreIDs, OriginalLanguage: m.OriginalLanguage, Popularity: m.Popularity, VoteAverage: m.VoteAverage, VoteCount: m.VoteCount, MediaType: m.MediaType}
 }

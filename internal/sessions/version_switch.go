@@ -234,7 +234,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		openCtx := ctx
 		if exact {
 			ctx = core.WithExplicitPlay(ctx)
-			openCtx = b.exactVersionContext(ctx, s.public.Item, targetSelector, offered)
+			openCtx, _ = b.exactVersionContext(ctx, s.public.Item, targetSelector, offered)
 			if slot := pickedSlotFor(targetSelector, chosen, offered); slot != "" {
 				openCtx = core.WithPickedVersionSlot(openCtx, targetSelector, slot)
 			}

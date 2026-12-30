@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 	"github.com/go-chi/chi/v5"
 )
@@ -211,7 +212,7 @@ func (s *Server) buildLiveDiscovery(ctx context.Context, viewer *frontend.User) 
 		}
 		for _, p := range batch.programmes {
 			c, ok := channels[p.ChannelID]
-			if !ok || !p.End.After(now) {
+			if !ok || p.GuideGap || !p.End.After(now) {
 				continue
 			}
 			if !p.Start.After(now) {
@@ -439,8 +440,12 @@ func (s *Server) liveDiscoveryToMetadata(r *http.Request, ps []frontend.LiveTVPr
 	for _, p := range ps {
 		c := cs[p.ChannelID]
 		if p.ID == "" {
-			md := s.liveChannelMetadata(r, c)
-			md.LiveChannel = c.ID
+			// Match the grid's validity window without giving a channel a
+			// programme duration. Keep its key and skipDetails for tuning.
+			start, end := liveNoGuideWindow(now)
+			md := s.liveChannelCard(r, c, start.Unix(), end.Unix())
+			md.LiveChannel, md.LiveEnd = c.ID, end.Unix()
+			responseexpiry.Note(r.Context(), end)
 			out = append(out, md)
 			continue
 		}

@@ -17,6 +17,8 @@ const (
 	maxHeldGlobally  = 32
 )
 
+var errMediaWaitExpired = errors.New("media preparation wait expired")
+
 // DownloadWait converts the ticket policy to a bounded duration.
 func DownloadWait(policy *plugins.StreamWaitPolicy) time.Duration {
 	if policy == nil || policy.MaxSeconds <= 0 {
@@ -56,7 +58,7 @@ func (s *mediaWaitSlots) release(pluginID string) {
 	}
 }
 
-func (h *MediaHandler) waitForMedia(ctx context.Context, cancel context.CancelFunc, pluginID string, budget time.Duration, open func(context.Context) (*frontend.KindMedia, error)) (media *frontend.KindMedia, err error) {
+func (h *MediaHandler) waitForMedia(ctx context.Context, cancel context.CancelCauseFunc, pluginID string, budget time.Duration, open func(context.Context) (*frontend.KindMedia, error)) (media *frontend.KindMedia, err error) {
 	started := time.Now()
 	if h.deps.Log != nil {
 		defer func() {
@@ -67,20 +69,20 @@ func (h *MediaHandler) waitForMedia(ctx context.Context, cancel context.CancelFu
 	// Disarm timeout and Activity cancellation before handing off the
 	// stream. The client context continues to govern delivery.
 	var endWait sync.Once
-	abort := func() { endWait.Do(cancel) }
-	expiry := time.AfterFunc(budget, abort)
+	abort := func(cause error) { endWait.Do(func() { cancel(cause) }) }
+	expire := func() { abort(errMediaWaitExpired) }
+	expiry := time.AfterFunc(budget, expire)
 	defer expiry.Stop()
 	if h.deps.TrackWait != nil {
-		defer h.deps.TrackWait(pluginID, budget, abort)()
+		defer h.deps.TrackWait(pluginID, budget, func() { abort(context.Canceled) })()
 	}
 
 	lastPending := core.ErrPrepareSlow
 	for {
 		media, err = open(ctx)
-		pending := errors.Is(err, core.ErrPreparing) || errors.Is(err, core.ErrPrepareSlow) || errors.Is(err, core.ErrDownloadQueued)
-		if !pending || ctx.Err() != nil {
+		if !plugins.FrontendPreparationPending(err) || ctx.Err() != nil {
 			if !expiry.Stop() {
-				abort()
+				expire()
 			}
 			endWait.Do(func() {})
 			if ctx.Err() != nil {

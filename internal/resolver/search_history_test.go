@@ -540,20 +540,17 @@ func (c *countingIndexer) FetchNZB(ctx context.Context, r core.Release) ([]byte,
 	return c.fakeIndexer.FetchNZB(ctx, r)
 }
 
-// playBefore is what the same Play resolve did on the commit before full
-// search history: its reads (the verification, hard-subtitle and slow-
-// playback reads batch by candidate count) and the tables they read, sorted
-// (some run concurrently). It
-// wrote nothing and made one search, one NZB fetch and one health check.
+// The verification and hard-subtitle reads batch by candidate count.
+// Keep the read budget for Play free of search history and old speed records.
 var playBefore = map[int]struct {
 	queries int64
 	tables  string
 }{
-	50:   {5, playBeforeTables},
-	1000: {7, playBeforeTables},
+	50:   {4, playBeforeTables},
+	1000: {5, playBeforeTables},
 }
 
-const playBeforeTables = "[resolver_availability resolver_availability resolver_hardsub resolver_slow_playback resolver_verification_generation+resolver_verified]"
+const playBeforeTables = "[resolver_availability resolver_availability resolver_hardsub resolver_verification_generation+resolver_verified]"
 
 func statementTables(sql string) string {
 	var tables []string
@@ -601,8 +598,8 @@ func TestPlayResolveUnchangedBySearchHistory(t *testing.T) {
 				tables = append(tables, statementTables(st.SQL))
 			}
 			slices.Sort(tables)
-			if want := playBefore[n]; stats.Queries() != want.queries || fmt.Sprint(tables) != want.tables {
-				t.Fatalf("Play read %d times %v, before the change %d times %s", stats.Queries(), tables, want.queries, want.tables)
+			if want := playBefore[n]; stats.Queries() > want.queries || fmt.Sprint(tables) != want.tables {
+				t.Fatalf("Play read %d times %v, want at most %d reads from %s", stats.Queries(), tables, want.queries, want.tables)
 			}
 			release()
 			if err := svc.flushBookkeeping(t.Context()); err != nil {

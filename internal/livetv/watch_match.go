@@ -221,20 +221,18 @@ func (s *Service) sourceAccountHealthy(sourceID string, entry authEntry, now tim
 		src := entry.pool
 		candidates := append([]ProviderLogin{{ID: "primary", Account: src.Account}}, src.Logins...)
 		p := &s.loginPool
+		p.know(sourceID, entry)
 		p.mu.Lock()
 		var earliestRetry time.Time
 		usable := false
 		for _, cand := range candidates {
-			if cand.Error != "" {
-				continue
-			}
 			if until := p.failed[sourceID+"\x00"+cand.ID]; now.Before(until) {
 				if earliestRetry.IsZero() || until.Before(earliestRetry) {
 					earliestRetry = until
 				}
 				continue
 			}
-			if !accountUsableAt(cand.Account, now) {
+			if !accountUsableAt(p.newestLocked(sourceID+"\x00"+cand.ID, cand.Account), now) {
 				continue
 			}
 			usable = true
@@ -744,7 +742,7 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 		}
 		out = append(out, WatchGuideEntry{
 			ChannelID:     c.ID,
-			ChannelName:   c.Name,
+			ChannelName:   c.displayName(),
 			ChannelNumber: c.Number,
 			ChannelLogo:   c.Logo,
 			TvgName:       c.TvgName,
@@ -890,7 +888,7 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 		}
 		out = append(out, WatchGuideEntry{
 			ChannelID:     c.ID,
-			ChannelName:   c.Name,
+			ChannelName:   c.displayName(),
 			ChannelNumber: c.Number,
 			ChannelLogo:   c.Logo,
 			TvgName:       c.TvgName,
@@ -1278,7 +1276,7 @@ func (s *Service) CurrentProgrammeForWatch(ctx context.Context, u *core.User, ch
 		// link it to an unambiguously matching live event.
 		entry := &WatchGuideEntry{
 			ChannelID:     c.ID,
-			ChannelName:   c.Name,
+			ChannelName:   c.displayName(),
 			ChannelNumber: c.Number,
 			ChannelLogo:   c.Logo,
 			TvgName:       c.TvgName,
@@ -1290,7 +1288,7 @@ func (s *Service) CurrentProgrammeForWatch(ctx context.Context, u *core.User, ch
 			WatchedAt:     recentWatched[c.ID],
 			Live:          true,
 		}
-		progKey := fmt.Sprintf("%s|channel-only|%s|%s|%s", c.ID, c.Name, c.TvgName, c.Group)
+		progKey := fmt.Sprintf("%s|channel-only|%s|%s|%s", c.ID, rawChannel(c).Name, c.TvgName, c.Group)
 		return entry, progKey, nil
 	}
 	if !s.allowedProgramme(ctx, u, c, &p) {
@@ -1298,7 +1296,7 @@ func (s *Service) CurrentProgrammeForWatch(ctx context.Context, u *core.User, ch
 	}
 	entry := &WatchGuideEntry{
 		ChannelID:     c.ID,
-		ChannelName:   c.Name,
+		ChannelName:   c.displayName(),
 		ChannelNumber: c.Number,
 		ChannelLogo:   c.Logo,
 		TvgName:       c.TvgName,

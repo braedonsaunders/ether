@@ -3,17 +3,19 @@ package livetv
 import (
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // The reader of a copied channel runs ahead by whole pieces, but by no more of them than
 // the lists behind ffmpeg name. With close full pictures it stops at the 4 s it always had.
-func TestTheReaderOfACopyStopsAtEightFullPictures(t *testing.T) {
+func TestTheReaderOfACopyStopsBeforeTheListsAreFull(t *testing.T) {
 	const lead = 12500 * time.Millisecond
 	for _, tc := range []struct {
 		gop    int // pictures, 25 a second
 		ahead  time.Duration
 		pieces int
-	}{{6, 4 * time.Second, 17}, {13, 4160 * time.Millisecond, 8}, {25, 8 * time.Second, 8}, {40, lead, 7}, {50, lead, 6}, {100, lead, 3}, {250, lead, 1}} {
+	}{{3, 4 * time.Second, 34}, {6, 7680 * time.Millisecond, 32}, {13, lead, 24}, {25, lead, 12}, {40, lead, 7}, {50, lead, 6}, {100, lead, 3}, {250, lead, 1}} {
 		gen := &tsGen{cc: map[int]byte{}, gop: tc.gop, dts: 900000}
 		tap, feed := keyStartTap()
 		feed(gen.psi())
@@ -38,8 +40,8 @@ func TestTheReaderOfACopyStopsAtEightFullPictures(t *testing.T) {
 		}
 		// One that waited a little less than tapPaceStarved gets that much more at once.
 		late := tap.paceLocked(&tapReader{g: g, pace: &tapPace{anchored: true, clock: tap.clockAtLocked(0), wall: time.Now().Add(-900 * time.Millisecond)}}, 0)
-		if n := int(tap.fullPicturesLocked(0, late)) - 1; tc.gop >= 13 && n > 10 {
-			t.Errorf("a full picture every %d: %d pieces at once for a reader that is late, the list names 10", tc.gop, n)
+		if n := int(tap.fullPicturesLocked(0, late)) - 1; n >= transcode.LiveOpeningList {
+			t.Errorf("a full picture every %d: %d pieces at once for a reader that is late, the lists name %d", tc.gop, n, transcode.LiveOpeningList)
 		}
 		tap.active[&tapReader{g: g}] = struct{}{}
 		if n := tap.wholePieces(g, 100*time.Millisecond); n > max(pieces, 0) {

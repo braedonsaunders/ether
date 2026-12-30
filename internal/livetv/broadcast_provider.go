@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 // spliced into the same encoder timeline by the broadcast clock.
 type providerBroadcastPlanner struct {
 	provider        providerTracker
+	inputs          atomic.Pointer[Channel] // channel with the inputs stored at the last opening
 	guideCancel     context.CancelFunc
 	guideDone       chan struct{}
 	guideFrom       time.Time // when guide was read
@@ -47,17 +49,25 @@ type providerBroadcastPlanner struct {
 	stalledAttempt  *steadyAttempt
 	leftFor         string // the backup a silent input was left for, until it shows a picture
 	leftAt          time.Time
-	backAt          time.Time // when it was left again for the input before it
-	leftAway        bool      // a source was left because it sent sound without a picture
+	backAt          time.Time       // when it was left again for the input before it
+	awayTried       map[string]bool // left for sound alone since the last steady pictures
+	leftAway        bool            // a source was left because it sent sound without a picture
 	standby         *steadyStandby
+	recovered       bool // the input has delivered for a second since it was last in trouble
 	lastOpened      StreamSource
 	pendingStandby  bool
 	retryAt         time.Time
-	lastStress      time.Time
 	retry           func() // asks the clock to replace the current input now
 	waiting         bool   // failed() scheduled a later retry than now
 	openGen         uint64
 	linkSeq         atomic.Uint64
+}
+
+func (p *providerBroadcastPlanner) current() Channel {
+	if c := p.inputs.Load(); c != nil {
+		return *c
+	}
+	return p.channel
 }
 
 // steadyLink is one granted provider input: the relay grant (and with it the
@@ -71,6 +81,7 @@ type steadyLink struct {
 	uses            int
 	directGen       uint64
 	admissionWait   time.Duration
+	admittedVideo   *core.StreamInfo
 	primedDecoder   transcode.Decoder // admission already obtained its first picture
 	handoffPosition sourcePosition
 	refs            atomic.Int32
@@ -138,9 +149,8 @@ const (
 	steadyHoldStalled      = 20 * time.Second
 	// steadyDecoderHung is how long a decoder may sit on a buffered reserve
 	// without producing a picture before it is replaced.
-	steadyDecoderHung   = 3 * time.Second
-	steadyStandbyLinger = 30 * time.Second
-	steadyClockReset    = 2 * time.Minute
+	steadyDecoderHung = 3 * time.Second
+	steadyClockReset  = 2 * time.Minute
 	// Skip at most this much already-aired media on a reopen: a longest
 	// reserve plus one provider segment. Longer means the clock moved.
 	steadyReplayLimit        = 40 * time.Second
@@ -247,8 +257,6 @@ func (p *providerBroadcastPlanner) setInputPlayRate(rate float64) {
 		p.s.setSteadyInputRate(a.link.ss, rate)
 	}
 }
-
-const steadySegment = 2 * time.Second
 
 func (p *providerBroadcastPlanner) canShowReconnect(target time.Duration) bool {
 	p.mu.Lock()
@@ -395,7 +403,7 @@ func (p *providerBroadcastPlanner) abortReplacement() {
 // opens its next one. It never parks the channel behind a source cooldown.
 func (p *providerBroadcastPlanner) failed(err error) time.Time {
 	now := p.s.o.Now()
-	candidates := p.s.orderedSourceCandidates(p.channel)
+	candidates := p.s.orderedSourceCandidates(p.current())
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	a := p.attempt
@@ -427,7 +435,14 @@ func (p *providerBroadcastPlanner) failed(err error) time.Time {
 		failover = failover || h.Failed
 	}
 	failover = failover || tapped && steadyFailover(err) || errors.Is(err, errSteadyChangeStorm) || errors.Is(err, errPictureAway)
-	p.leftAway = p.leftAway || errors.Is(err, errPictureAway)
+	if errors.Is(err, errPictureAway) {
+		p.leftAway = true
+		if p.awayTried == nil {
+			p.awayTried = make(map[string]bool)
+		}
+		p.awayTried[a.src.ID] = true
+		candidates = slices.DeleteFunc(candidates, func(src StreamSource) bool { return p.awayTried[src.ID] })
+	}
 	if (errors.Is(err, errSteadyFirstFrame) || errors.Is(err, errDecoderStalled)) && a.decoder.oldForItsWholeTime(now) {
 		if p.clockAnew == nil {
 			p.clockAnew = map[string]bool{}
@@ -455,10 +470,13 @@ func (p *providerBroadcastPlanner) failed(err error) time.Time {
 		// buffered has aired. Rejoin at the live edge rather than re-decode it.
 		p.ladder.liveEdge = true
 	}
-	if sb := p.standby; sb != nil && !changed && sb.src.ID != a.src.ID && sb.ready() {
+	if sb := p.standby; sb != nil && !changed && sb.src.ID != a.src.ID && sb.ready() && (!errors.Is(err, errPictureAway) || !p.awayTried[sb.src.ID]) {
 		// Hot standby: the backup is already decoding at its live edge.
 		p.ladder.next, p.ladder.liveEdge = sb.src.ID, false
 		at = now
+	}
+	if sb := p.standby; sb != nil && p.ladder.next == sb.src.ID {
+		sb.chosen = true
 	}
 	var nextSrc StreamSource
 	for _, cand := range candidates {
@@ -483,6 +501,10 @@ func (p *providerBroadcastPlanner) failed(err error) time.Time {
 // single-connection account's cap leaves no room for a second connection).
 func (p *providerBroadcastPlanner) open(ctx context.Context) (transcode.Decoder, func(), error) {
 	c := p.channel
+	if p.direct == nil {
+		c = p.s.withStoredInputs(ctx, c)
+		p.inputs.Store(&c)
+	}
 	p.mu.Lock()
 	gen := p.openGen
 	p.attempt = nil
@@ -748,7 +770,7 @@ func (p *providerBroadcastPlanner) syncFailure(src StreamSource, err error, now 
 	}
 	p.mu.Unlock()
 	p.s.recordSourceHealth(p.channel.ID, src, err, false)
-	candidates := sourceIDs(p.s.orderedSourceCandidates(p.channel))
+	candidates := sourceIDs(p.s.orderedSourceCandidates(p.current()))
 	p.mu.Lock()
 	p.ladder.opened(src.ID, now)
 	p.retryAt = p.nextOpening(p.ladder.failed(src.ID, err, false, true, candidates, now), now)
@@ -814,7 +836,7 @@ func (s *Service) steadyDecodeVideo(link *steadyLink) *core.StreamInfo {
 	if info != nil {
 		return info.Video()
 	}
-	return nil
+	return link.admittedVideo
 }
 
 func (p *providerBroadcastPlanner) wrap(ctx context.Context, src StreamSource, link *steadyLink, d transcode.Decoder, firstFrame time.Duration) *providerBroadcastDecoder {
@@ -838,6 +860,9 @@ func (p *providerBroadcastPlanner) wrap(ctx context.Context, src StreamSource, l
 			return h
 		}
 		if g := p.s.sessionGrant(link.ss); g != nil {
+			// The shared tap may already be stalled when this decoder
+			// joins. Protect its backup before the first watcher tick.
+			g.backupWaiting.Store(hasAccountBackup(c, src))
 			provider = g.provider
 		}
 	}
@@ -892,6 +917,16 @@ func (p *providerBroadcastPlanner) manifestForLocked(raw string) *cachedManifest
 	}
 	return nil
 }
+
+// Keep only the admission key when a resolved plugin input finds no
+// place. A standby can then notice another viewer sharing that input.
+type busyPluginInput struct {
+	error
+	ref     providerInputRef
+	renewAt time.Time
+}
+
+func (e *busyPluginInput) Unwrap() error { return e.error }
 
 // linkSteadySource reserves the provider account's connection, resolves the
 // input and grants it to the loopback relay.
@@ -970,6 +1005,9 @@ func (s *Service) linkSteadySourceWithState(ctx context.Context, c Channel, src 
 		err = s.grantInputForContext(ctx, ss, grant, headers, true, lead)
 	}
 	if err != nil {
+		if errors.Is(err, ErrProviderBusy) && isPluginStreamURL(src.streamOpenURL) {
+			return nil, &busyPluginInput{err, providerInputRef{account, providerInputKey(resolved, headers, grant.Headers)}, src.streamRenewAt}
+		}
 		return nil, err
 	}
 	sl := newSteadyLink(src, ss, release, s.cachedInputFormat(ss))
@@ -1026,8 +1064,11 @@ type providerBroadcastDecoder struct {
 	frame      time.Duration
 	passed     bool
 	skipped    int
+	oldEdge    int64
+	oldEdgeAt  time.Time
 	onlyOld    atomic.Bool // what it decoded so far was on air before
 	decodedAt  atomic.Int64
+	heldAt     atomic.Int64 // last substitute, never evidence of picture recovery
 	aired      atomic.Int64
 	healthOnce sync.Once
 	// Stream-change splicing (broadcast_splice.go): reopen starts a decoder
@@ -1050,6 +1091,7 @@ type providerBroadcastDecoder struct {
 	pictureBack    bool // the last decoder ended because pictures come in again
 	backAt         transcode.PictureBackError
 	decodedPairs   atomic.Int64
+	realPairs      atomic.Int64 // excludes temporary substitutes made by the assembler
 	// Only the output clock samples decoding throughput.
 	inputHealth        func() UpstreamHealth
 	decodeSampleAt     time.Time
@@ -1096,7 +1138,12 @@ func (d *providerBroadcastDecoder) next(ctx context.Context) (transcode.RawFrame
 			frame.ReleaseVideo()
 			return transcode.RawFrame{}, fmt.Errorf("live decoder did not report a source timestamp")
 		}
-		d.decodedAt.Store(time.Now().UnixNano())
+		if !frame.HeldPicture {
+			d.decodedAt.Store(time.Now().UnixNano())
+			d.realPairs.Add(1)
+		} else {
+			d.heldAt.Store(time.Now().UnixNano())
+		}
 		if !d.passed {
 			// A reopened input may start inside media this source already aired
 			// (a provider playlist that stopped advancing, a reserve backlog).
@@ -1107,7 +1154,7 @@ func (d *providerBroadcastDecoder) next(ctx context.Context) (transcode.RawFrame
 			floor, seen := d.planner.lastAired[d.sourceID]
 			anew := d.planner.clockAnew[d.sourceID]
 			d.planner.mu.Unlock()
-			if seen && !anew && frame.SourcePTS <= floor && floor-frame.SourcePTS < steadyClockReset && time.Duration(d.skipped)*d.frame < steadyReplayLimit {
+			if seen && !anew && frame.SourcePTS <= floor && floor-frame.SourcePTS < steadyClockReset && time.Duration(d.skipped)*d.frame < steadyReplayLimit && !d.freshClock(floor, frame.SourcePTS) {
 				d.skipped++
 				d.onlyOld.Store(true)
 				frame.ReleaseVideo()
@@ -1126,6 +1173,39 @@ func (d *providerBroadcastDecoder) next(ctx context.Context) (transcode.RawFrame
 		d.decodedPairs.Add(1)
 		return frame, nil
 	}
+}
+
+// A reader may be behind the last aired picture. If the live edge
+// itself is behind, and advances with the new pictures in real time,
+// this connection has a new clock. Keep it instead of opening again.
+// A burst of old frames, a stopped edge and playlists prove nothing.
+func (d *providerBroadcastDecoder) freshClock(floor, pts time.Duration) bool {
+	if d.inputHealth == nil {
+		return false
+	}
+	now := time.Now()
+	h := d.inputHealth()
+	edge := time.Duration(h.EdgePTS) * time.Second / tsClockHz
+	if h.Kind != "ts" || !h.LiveSocket || !h.Connected || h.Stalled || h.Failed || h.EdgePTS < 0 || edge < pts || edge >= floor {
+		d.oldEdgeAt = time.Time{}
+		return false
+	}
+	if d.oldEdgeAt.IsZero() {
+		// A reserve replay also advances in real time. Only a step
+		// beyond the entire replay window can establish a new clock.
+		if floor-pts <= steadyReplayLimit {
+			return false
+		}
+		d.oldEdgeAt, d.oldEdge = now, h.EdgePTS
+		return false
+	}
+	elapsed := now.Sub(d.oldEdgeAt)
+	advance := tsTime(h.EdgePTS - d.oldEdge)
+	if advance < 0 || advance > elapsed*3/2 || (advance == 0 && elapsed >= steadyStarvedAfter) {
+		d.oldEdgeAt, d.oldEdge = now, h.EdgePTS
+		return false
+	}
+	return elapsed >= steadyStarvedAfter && advance >= steadyStarvedAfter
 }
 
 // oldForItsWholeTime reports an opening whose time ran out while pictures still
@@ -1266,7 +1346,7 @@ func (p *providerBroadcastPlanner) closePlanner() {
 // A reconnecting screen is useful after playback starts, but cannot make a
 // cold tune successful. Only an actual provider picture satisfies readiness.
 func (p *providerBroadcastPlanner) awaitFirstPicture(ctx context.Context) error {
-	candidates := len(p.s.orderedSourceCandidates(p.channel))
+	candidates := len(p.s.orderedSourceCandidates(p.current()))
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
 	for {

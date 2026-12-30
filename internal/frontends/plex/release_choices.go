@@ -622,6 +622,7 @@ func plexVersionReadiness(availability frontend.VersionAvailability) int {
 }
 
 func (s *Server) prepareReleaseChoice(ctx context.Context, pr *Request, key frontend.RatingKey, caps frontend.ClientCaps, selector string, allowFallback bool) (*frontend.PlaySession, error) {
+	ctx = frontend.WithPress(ctx)
 	t, err := s.choiceTitle(ctx, pr, key)
 	if err != nil {
 		return nil, err
@@ -655,9 +656,10 @@ func (s *Server) playNearestVersion(ctx context.Context, pr *Request, t *fronten
 	if !frontend.IsPlaybackProbe(ctx) {
 		ctx = frontend.WithExplicitPlay(ctx)
 	}
-	if ctx.Err() == nil {
-		s.noteSilentPick(pr, t.Key, caps, selector, err)
+	if ctx.Err() == nil && s.noteSilentPick(pr, t.Key, caps, selector, err) {
+		ctx = frontend.WithSilentCopy(ctx)
 	}
+	ctx = frontend.WithTriedVersion(ctx, s.pickedRelease(s.playIdentityFor(pr, t.Key), selector).ID)
 	if ps := s.openCopyInstead(ctx, pr, t, caps, selector, pressed, ready, err); ps != nil {
 		return ps, nil
 	}
@@ -720,14 +722,11 @@ func (s *Server) openCopyInstead(ctx context.Context, pr *Request, t *frontend.T
 	}
 	// Copies of this title sent nothing before: one more gets a moment, at best one that
 	// is at hand. Then Auto opens several beside each other.
-	silent := s.copySilent(pr, t.Key, caps)
+	silent := frontend.HasSilentCopy(ctx) || s.copySilent(pr, t.Key, caps)
 	triedOne := false
 	dead := make(map[string]bool)
 	try := func(id string, languages []string) *frontend.PlaySession {
 		wait := releaseChoiceWait
-		if s.releaseSilent(t.Key, id) {
-			return nil
-		}
 		if len(ready) > 0 && !atHand[id] {
 			if wait = min(wait, pickedSilentWait-pressed.Took(time.Now())); wait <= 0 {
 				return nil
@@ -939,7 +938,7 @@ func (s *Server) openReleaseChoice(ctx context.Context, pr *Request, t *frontend
 			}
 			release = choices[i].Release
 		} else {
-			release, ok = source.LookupReleaseChoice(ctx, key, id)
+			release, ok = source.LookupReleaseChoice(frontend.WithExplicitPlay(ctx), key, id)
 			if !ok {
 				return nil, frontend.ErrVersionUnavailable
 			}

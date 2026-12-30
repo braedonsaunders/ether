@@ -3,6 +3,7 @@ package playback
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -175,9 +176,9 @@ func (m *Manager) preparedLeads(ctx context.Context, s *session, e *warmEntry, r
 		return true
 	}
 	u := m.effectiveResolveUser(ctx, s.user)
-	req, _, _ := m.sourceSelectionExclusions(ctx, core.ResolveRequest{
+	req := s.sourceSelectionExclusions(ctx, core.ResolveRequest{
 		Title: s.title, Client: s.caps, User: &u, Prefer: s.prefer,
-	}, s.ident.key, "")
+	}, "")
 	return leader.PreparedLeads(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback), req, res, waited)
 }
 
@@ -248,7 +249,7 @@ waitForCandidate:
 	}
 	var resolution *core.Resolution
 	weigh := false
-	if entry.opening != nil && (s.exact || entry.openingPinned || !m.preparedSourceCoolingDownLocked(ctx, s.ident.key, s.prefer, entry.opening, m.now())) {
+	if entry.opening != nil && !slices.Contains(core.TriedVersions(ctx), entry.opening.Release.ID) {
 		snapshot := *entry.opening
 		if snapshot.ProfileIdentity == "" {
 			snapshot.ProfileIdentity = entry.profileKey

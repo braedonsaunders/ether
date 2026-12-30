@@ -78,12 +78,12 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	results, ok := s.peekSearchCache(searchCacheKey(sreq))
 	titleVC := s.viewerTitleChoiceForResolve(ctx, req, nil)
 	showVC := s.viewerShowChoiceForResolve(req)
-	ownerPin, hasOwnerPin := s.PinFor(req.Title.Key)
+	ownerPin, hasOwnerPin := s.playbackPin(ctx, req.Title.Key)
 	if req.Client.Download {
 		hasOwnerPin = false
 	}
-	// An owner pin that applies to this client is kept in the candidate pool,
-	// while an active viewer remembered choice takes precedence in Auto.
+	// Keep the owner's pin in the candidate pool. When it applies to this
+	// client, Auto gives it priority over the viewer's remembered choice.
 	pinID := ""
 	if hasOwnerPin {
 		pinID = ownerPin.Release.ID
@@ -199,7 +199,9 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 				break
 			}
 		}
-		if found {
+		if found && !s.PlaybackAccountAvailable(r) {
+			played = ""
+		} else if found {
 			r = s.withOtherNumbers(ctx, sreq, []core.Release{r})[0]
 			identity := s.localEpisodeIdentity(ctx, req.Title, sreq, results)
 			info, _ := s.probedMediaIn(ctx, r)

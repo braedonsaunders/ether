@@ -475,8 +475,8 @@ func (a *App) clusterSetupHandler() http.Handler {
 					(&clusterUpdates{a: a}).SetDraining(false)
 				}
 			}()
-			if a.activeSessionCount() > 0 {
-				fail(w, 409, "Stop active streams on this server before changing its cluster membership.")
+			if a.restartActive() > 0 {
+				fail(w, 409, inUse)
 				return
 			}
 			s.mu.Lock()

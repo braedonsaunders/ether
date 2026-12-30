@@ -840,11 +840,19 @@ type InstallOptions struct {
 	AcceptAddedPermissions bool
 	// ReplaceLibraries confirms a non-additive media-kind upgrade that
 	// replaces the plugin's library contents (spec §2.5).
-	ReplaceLibraries           bool
-	rebuildConfirmation        string
+	ReplaceLibraries    bool
+	rebuildConfirmation string
+	// unreviewed marks a package installed without the permission review.
+	unreviewed                 bool
 	requireRebuildConfirmation bool
 	fileUpdateDigest           string
 	permissionConfirmation     string
+}
+
+type pluginDowngradeError struct{ installed, offered string }
+
+func (e *pluginDowngradeError) Error() string {
+	return fmt.Sprintf("A newer version of this plugin is already installed (%s). This package is %s.", e.installed, e.offered)
 }
 
 type libraryLevelChangeError struct {
@@ -977,11 +985,9 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 	}
 	replaceLibraries := false
 	if existing {
-		if CompareSemVer(man.Version, cur.Version) <= 0 && man.Version != cur.Version {
-			// Same-version reinstall is allowed (Studio); older is not.
-			if CompareSemVer(man.Version, cur.Version) < 0 {
-				return Record{}, fmt.Errorf("plugins: version %s is older than the installed %s; use rollback", man.Version, cur.Version)
-			}
+		// Studio can reinstall the same version.
+		if CompareSemVer(man.Version, cur.Version) < 0 {
+			return Record{}, &pluginDowngradeError{installed: cur.Version, offered: man.Version}
 		}
 		added := m.permissionDiff(cur.Manifest, man)
 		if len(added) > 0 {
@@ -1047,6 +1053,12 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 	g := opts.Grants
 	if !existing && g.LocalHosts == nil {
 		g.LocalHosts = DeclaredLocalHosts(man)
+	}
+	// The line was on the review the owner accepted: a new install, or an
+	// update that asks to search sources for the first time.
+	g.CopyReleases = ""
+	if !opts.unreviewed && searchesSources(man) && (!existing || !searchesSources(cur.Manifest)) {
+		g.CopyReleases = CopyReleasesAllowed
 	}
 	if g.LocalHosts != nil {
 		normalized, err := normalizeLocalHosts(g.LocalHosts)

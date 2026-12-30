@@ -154,22 +154,30 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if g.app.Load() != nil && saves(r) {
 		g.databaseOutage().await(r.Context(), saveWait)
 	}
-	for {
-		// Counted before the handler is read, so Close never misses a
-		// request that is about to reach the server.
-		g.active.Add(1)
-		outage := g.databaseOutage()
-		if app := g.app.Load(); app != nil && !outage.Down() {
-			defer g.done()
-			outage.Serve(*app, w, r)
+	for !g.tryServe(w, r) {
+		if !g.await(r) {
+			g.serveStarting(w, r)
 			return
 		}
-		g.done()
-		if !g.await(r) {
-			break
-		}
 	}
-	g.serveStarting(w, r)
+}
+
+func (g *Gate) tryServe(w http.ResponseWriter, r *http.Request) bool {
+	// Counted before the handler is read, so Close never misses a
+	// request that is about to reach the server.
+	g.active.Add(1)
+	defer g.done()
+	outage := g.databaseOutage()
+	app := g.app.Load()
+	if app == nil {
+		return false
+	}
+	if outage.Down() {
+		media := outage.media.Load()
+		return media != nil && (*media)(*app, w, r)
+	}
+	outage.Serve(*app, w, r)
+	return true
 }
 
 func (g *Gate) done() {

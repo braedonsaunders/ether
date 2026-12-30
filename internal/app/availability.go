@@ -345,13 +345,6 @@ func (a *App) invalidateRelease(ctx context.Context, id string) {
 	}
 }
 
-// copyFailuresForgotten lets playback open copies again that count as whole.
-func (a *App) copyFailuresForgotten(releases []string) {
-	if a.playback != nil {
-		a.playback.ForgetCopyFailures(releases)
-	}
-}
-
 func (a *App) observeSearch(ctx context.Context, t *core.Title, rs []core.Release) error {
 	if a.availability != nil {
 		return a.availability.RecordSearch(ctx, t, rs)

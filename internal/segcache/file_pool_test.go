@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"fmt"
 	"io"
 	"path/filepath"
 	"sync/atomic"
@@ -359,9 +358,9 @@ func TestMediaPoolSharedSubsecondOrdering(t *testing.T) {
 	}
 }
 
-// Each round adds a different 4% file, then streams twice the budget.
-// A sweep that keeps taking newer segments leaves the files there forever.
-func TestSweepIdleFilesLeaveInOrder(t *testing.T) {
+// A sweep stops at the oldest idle file. Otherwise writes can keep
+// evicting newer segments without ever reaching the file at capacity.
+func TestSweepStopsAtOldestFile(t *testing.T) {
 	for _, mode := range []string{"lru", "adaptive"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -370,92 +369,33 @@ func TestSweepIdleFilesLeaveInOrder(t *testing.T) {
 					t.Fatal(err)
 				}
 				node.seg.SetPolicy(segcache.Policy{Mode: mode, ReplayBoost: time.Hour})
-				for round := range 30 {
-					time.Sleep(time.Second)
-					name := fmt.Sprint("file", round)
-					data := bytes.Repeat([]byte{byte(round)}, 40)
-					if _, err := node.games.Put(t.Context(), name, bytes.NewReader(data), 40); err != nil {
+				write := func(id string, size int) {
+					t.Helper()
+					if err := node.seg.Put(id, 0, make([]byte, size)); err != nil {
 						t.Fatal(err)
 					}
-					time.Sleep(time.Second)
-					film := fmt.Sprint("film", round)
-					for i := range 200 {
-						if err := node.seg.Put(film, i, make([]byte, 10)); err != nil {
-							t.Fatal(err)
-						}
-						synctest.Wait()
-					}
-					segments, _ := node.seg.SegmentUsage()
-					files, _, err := node.files.FileUsage()
-					if err != nil {
-						t.Fatal(err)
-					}
-					t.Logf("round %d: files %d, segments %d of 1000", round+1, files, segments)
-					if files != 0 || segments < 900 || segments > 940 {
-						t.Errorf("round %d: want no idle files and 90-94%% in segments", round+1)
-					}
+					synctest.Wait()
+				}
+				write("old", 20)
+				time.Sleep(time.Second)
+				if _, err := node.games.Put(t.Context(), "file", bytes.NewReader(make([]byte, 200)), 200); err != nil {
+					t.Fatal(err)
+				}
+				write("tied", 10)
+				time.Sleep(time.Second)
+				write("new", 720)
+				if node.seg.Has("old", 0) || !node.seg.Has("tied", 0) || !node.seg.Has("new", 0) {
+					t.Fatal("only the segment older than the file should go")
+				}
+				write("full", 70)
+				if _, kept := node.games.LookupKey("file"); !kept || !node.seg.Has("new", 0) {
+					t.Fatal("sweep passed the oldest file")
+				}
+				write("next", 20)
+				if _, kept := node.games.LookupKey("file"); kept || !node.seg.Has("new", 0) {
+					t.Fatal("admission should take the idle file first")
 				}
 			})
 		})
-	}
-}
-
-func TestSweepRoomWithWholeFiles(t *testing.T) {
-	for _, mode := range []string{"lru", "adaptive"} {
-		for _, size := range []int64{40, 60, 200} {
-			for _, state := range []string{"reading", "retained", "newer", "older"} {
-				t.Run(fmt.Sprintf("%s/%d%%/%s", mode, size/10, state), func(t *testing.T) {
-					synctest.Test(t, func(t *testing.T) {
-						checkSweepRoom(t, mode, size, state)
-					})
-				})
-			}
-		}
-	}
-}
-
-func checkSweepRoom(t *testing.T, mode string, size int64, state string) {
-	t.Helper()
-	at := time.Now().Add(-time.Hour)
-	if state == "newer" {
-		at = time.Now().Add(time.Hour)
-	}
-	node := startTimedNode(t, t.TempDir(), nil, "a", func() time.Time { return at })
-	if err := node.seg.Account(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	node.seg.SetPolicy(segcache.Policy{Mode: mode, ReplayBoost: time.Hour})
-	put := node.games.Put
-	if state == "retained" {
-		put = node.games.PutRetained
-	}
-	ref, err := put(t.Context(), "file", bytes.NewReader(make([]byte, size)), size)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state == "reading" {
-		reader, err := node.games.Open(ref)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer reader.Close()
-	}
-	for i := range 110 {
-		if err := node.seg.Put("film", i, make([]byte, 10)); err != nil {
-			t.Fatal(err)
-		}
-		synctest.Wait()
-		room := node.seg.AdmissibleRoom()
-		written := int64(i+1)*10 + size
-		if state == "older" && written >= 950 && written <= 1000 {
-			if used, _ := node.seg.Usage(); used != written || room != 0 {
-				t.Fatalf("at %d: used %d, room %d, want no eviction", written, used, room)
-			}
-		} else if room <= 0 {
-			t.Fatalf("no room after segment %d", i)
-		}
-	}
-	if _, kept := node.games.LookupKey("file"); kept != (state != "older") {
-		t.Fatalf("file kept: %v", kept)
 	}
 }

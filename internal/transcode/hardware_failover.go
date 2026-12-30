@@ -111,7 +111,11 @@ func logVAAPIHDRRun(log *slog.Logger, spec runSpec, encoder string, args []strin
 	var method vaapiToneMethod
 	if spec.Decision.VAAPISDRFallback {
 		reason = "HDR hardware encode unavailable"
-		method = spec.vaapiToneMethod(v, pic)
+		if strings.Contains(filterGraph(args), "tonemapx=") {
+			method = "tonemapx"
+		} else {
+			method = spec.vaapiToneMethod(v, pic)
+		}
 	}
 	rc := ""
 	if i := slices.Index(args, "-rc_mode"); i >= 0 && i+1 < len(args) {

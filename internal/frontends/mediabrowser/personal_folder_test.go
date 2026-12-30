@@ -493,3 +493,23 @@ func TestHomeViewsAskedTwiceAcrossAChange(t *testing.T) {
 	close(release)
 	wg.Wait()
 }
+
+func TestBareItemsListViewerFolders(t *testing.T) {
+	for _, f := range []frontend.Frontend{Jellyfin{MachineID: "test"}, Emby{MachineID: "test"}} {
+		s, user := newHomeFolderServer(t, f, frontend.Host{}), homeFolderUser(t)
+		views := s.get("ada-limited", "/Users/"+user+"/Views")
+		for _, path := range []string{"/Items", "/Users/" + user + "/Items/"} {
+			for q, header := range map[string]string{"": "ada-limited", "UserId=" + user: "ada-limited", "api_key=ada-limited": "", "ApiKey=ada-limited": "", "X-Emby-Token=ada-limited": ""} {
+				w := s.get(header, path+"?"+q)
+				if w.Code != 200 || !strings.Contains(w.Body.String(), "CollectionFolder") || w.Body.String() != views.Body.String() || cacheableBrowse(httptest.NewRequest("GET", path+"?"+q, nil)) {
+					t.Errorf("%s %s: expected uncached viewer folders for %s", f.Describe().ID, path, strings.Split(q, "=")[0])
+				}
+			}
+			for _, q := range []string{"ParentId=", "Recursive=false", "Ids=" + ids.RatingKeyGUID(core.MovieKey(4)), "IncludeItemTypes=Movie", "ExcludeItemTypes=Episode", "SearchTerm=film", "Filters=IsPlayed", "IsFavorite=true"} {
+				if w := s.get("ada-limited", path+"?"+q); w.Code != 200 || strings.Contains(w.Body.String(), "CollectionFolder") {
+					t.Errorf("%s %s?%s: expected items", f.Describe().ID, path, q)
+				}
+			}
+		}
+	}
+}

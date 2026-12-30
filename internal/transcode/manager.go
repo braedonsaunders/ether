@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -428,6 +429,7 @@ type Manager struct {
 	runner           Runner
 	activeTranscodes atomic.Int32
 	seekPreviews     atomic.Pointer[Thumbnails]
+	encodeBehindAt   atomic.Int64 // UnixNano of the last encoding sample slower than its video
 	remoteDelivery   atomic.Pointer[func(RemoteDeliveryEvent)]
 	tempDir          string
 	// graphErr is the latest owner-visible reason a graph could not be built.
@@ -1168,6 +1170,7 @@ func (m *Manager) StartHLS(ctx context.Context, req core.HLSRequest) (core.HLSSe
 
 func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encoderLifetime, hardwareSession string, warmAt ...int) (result core.HLSSession, resultErr error) {
 	setupStarted := time.Now()
+	life.sourceID = req.ActivitySourceID
 	defer life.finishWork()
 	defer func() {
 		if result == nil {
@@ -1185,7 +1188,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	if req.RecoveryStart != nil {
 		return nil, ErrRecoveryUnsupported
 	}
-	m.awaitFirstLook(ctx)
+	m.prepareEncoder(ctx, req.Decision.EncodesVideo(req.Info))
 	hw := m.hardware()
 	var slateData []byte
 	if len(req.SlateText) > 0 {
@@ -1419,6 +1422,15 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	if ValidCopyTimeline(req) {
 		adapt.FastStart, adapt.Governor, adapt.Ladder = false, false, false
 	}
+	// A VOD playlist may be read only once. Size processor-heavy
+	// HDR conversions before publishing either the base or any alternatives.
+	autoTone := !req.LiveInput && !req.ArchiveInput && !req.QualityPinned && req.Resume == nil && req.RecoveryStart == nil
+	if autoTone {
+		toneLimit := m.processorHDRLimit(hw, req.Info, d)
+		if toneLimit > 0 {
+			d = lowerEncodeDecision(runSpec{Info: req.Info, Decision: d}, toneLimit, lowerQualityForSpeed)
+		}
+	}
 	req.AdaptiveHLS = req.AdaptiveHLS && proto == core.ProtocolHLS && !req.LiveInput && v != nil
 	if req.AdaptiveHLS {
 		req.LazyStart, req.Continuous = true, true
@@ -1486,6 +1498,12 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 			}
 		}
 		rungs = allowed
+	}
+	if autoTone && len(rungs) > 1 {
+		kept := slices.DeleteFunc(rungs[1:], func(r rung) bool {
+			return m.processorHDRLimit(hw, req.Info, r.decision) > 0
+		})
+		rungs = rungs[:1+len(kept)]
 	}
 	if checkLadderSpeed && (automaticLadder || req.SDRFallbackRungID != "") {
 		kept := rungs[:1]

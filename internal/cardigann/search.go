@@ -748,7 +748,9 @@ func (r *Runner) readResponse(resp *response, p SearchPath, v vars) ([]found, er
 		// The indexer client pauses the site until Retry-After.
 		return nil, &newznab.RateLimitError{RetryAfter: resp.header.Get("Retry-After"), Err: fmt.Errorf("%s: the site is rate limiting requests (HTTP 429)", r.def.Name)}
 	case resp.status == http.StatusUnauthorized || resp.status == http.StatusForbidden:
-		return nil, fmt.Errorf("%s: %w: HTTP %d", r.def.Name, ErrLogin, resp.status)
+		// The status goes with the refusal: a 403 rests, but no text
+		// downstream may call it a wrong key.
+		return nil, &newznab.AccountRefusedError{Code: resp.status, Err: fmt.Errorf("%s: %w: HTTP %d", r.def.Name, ErrLogin, resp.status)}
 	case resp.redirected():
 		return nil, fmt.Errorf("%s: search was redirected", r.def.Name)
 	case resp.status/100 == 5:

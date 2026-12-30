@@ -236,11 +236,11 @@ function resolveBuiltinSubparts(
     }
     case "cache": {
       const label = resolveTab(tab, {
+        libraries: () => t("Libraries"),
+        releases: () => t("Releases"),
         explorer: () => t("Explorer"),
-        library: () => t("Library"),
         preloading: () => t("Preloading"),
         artwork: () => t("Artwork"),
-        libraries: () => t("Libraries"),
       });
       return label ? [label] : [];
     }
@@ -383,8 +383,9 @@ export function resolveRouteTitle(
   const path = normalizePath(pathname);
   const query = new URLSearchParams(search);
 
-  if (path === "/me" || path.startsWith("/me/"))
-    return { matched: true, parts: [t("Viewer portal")] };
+  if (path === "/me")
+    return { matched: true, parts: [query.get("code") ? t("Approve a TV") : t("Sign in")] };
+  if (path.startsWith("/me/")) return { matched: true, parts: [t("Viewer portal")] };
   if (path === "/setup") return { matched: true, parts: [t("Setup")] };
   if (path === "/mcp/authorize") return { matched: true, parts: [t("Connect an AI app")] };
 

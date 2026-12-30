@@ -225,3 +225,87 @@ func TestGenerationChangesDuringAcquireDoNotPublishStaleLease(t *testing.T) {
 		t.Fatal("stale acquisition published")
 	}
 }
+
+// ableBackend has every ability that a provider may have.
+type ableBackend struct {
+	backend
+	asked []string
+}
+
+func (b *ableBackend) note(what string) { b.asked = append(b.asked, what) }
+func (b *ableBackend) TrickplayState(string, time.Duration) (core.TrickplayState, bool) {
+	b.note("state")
+	return core.TrickplayState{}, true
+}
+func (b *ableBackend) TrickplaySheetSnapshot(string, time.Duration, int, int) (core.TrickplaySheetSnapshot, bool) {
+	b.note("sheet")
+	return core.TrickplaySheetSnapshot{}, true
+}
+func (b *ableBackend) TrickplayEnabled() bool                                 { b.note("enabled"); return true }
+func (b *ableBackend) RequestTrickplay(context.Context, core.TrickplaySource) { b.note("request") }
+func (b *ableBackend) TrickplayPending(id string, slot int) bool {
+	b.note("pending")
+	return id == "r" && slot == 7
+}
+func (b *ableBackend) TrickplayFailed(string, *core.TrickplayRequest) bool {
+	b.note("failed")
+	return true
+}
+func (b *ableBackend) StoredTrickplayIndex(core.TrickplaySource) string {
+	b.note("stored")
+	return "index"
+}
+
+// What the backend can do, whoever borrows it can use: one that is left out
+// here is missing without a word.
+func TestBorrowedProviderHasEveryAbility(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		use  func(core.TrickplayProvider) bool
+	}{
+		{"state", func(p core.TrickplayProvider) bool {
+			able, ok := p.(core.TrickplayInspector)
+			if ok {
+				_, ok = able.TrickplayState("r", time.Hour)
+			}
+			return ok
+		}},
+		{"sheet", func(p core.TrickplayProvider) bool {
+			able, ok := p.(core.TrickplayInspector)
+			if ok {
+				_, ok = able.TrickplaySheetSnapshot("r", time.Hour, 0, 1)
+			}
+			return ok
+		}},
+		{"enabled", func(p core.TrickplayProvider) bool {
+			able, ok := p.(core.TrickplayDemand)
+			return ok && able.TrickplayEnabled()
+		}},
+		{"request", func(p core.TrickplayProvider) bool {
+			able, ok := p.(core.TrickplayDemand)
+			if ok {
+				able.RequestTrickplay(t.Context(), source("r"))
+			}
+			return ok
+		}},
+		{"pending", func(p core.TrickplayProvider) bool {
+			able, ok := p.(core.TrickplayPending)
+			return ok && able.TrickplayPending("r", 7)
+		}},
+		{"failed", func(p core.TrickplayProvider) bool {
+			able, ok := p.(core.TrickplayFailures)
+			return ok && able.TrickplayFailed("r", nil)
+		}},
+		{"stored", func(p core.TrickplayProvider) bool {
+			able, ok := p.(core.StoredTrickplay)
+			return ok && able.StoredTrickplayIndex(source("r")) == "index"
+		}},
+	} {
+		b := &ableBackend{}
+		o := New(b)
+		if !c.use(o.Borrow()) || len(b.asked) != 1 || b.asked[0] != c.name {
+			t.Errorf("%s: the backend was asked for %v", c.name, b.asked)
+		}
+		_ = o.Close()
+	}
+}

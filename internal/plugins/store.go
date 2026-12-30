@@ -1,6 +1,7 @@
 package plugins
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -157,7 +158,17 @@ type Grants struct {
 	OperatorHosts      []string `json:"operatorHosts,omitempty"`
 	Revoked            []string `json:"revoked,omitempty"`
 	LAN                bool     `json:"lan,omitempty"`
+	// CopyReleases is the owner's answer on copying another source plugin's
+	// files: CopyReleasesAllowed, CopyReleasesDeclined, CopyReleasesWanted
+	// while the question is open, or empty before the plugin ever tried.
+	CopyReleases string `json:"copyReleases,omitempty"`
 }
+
+const (
+	CopyReleasesWanted   = "wanted"
+	CopyReleasesAllowed  = "allowed"
+	CopyReleasesDeclined = "declined"
+)
 
 // keepOmitted preserves owner choices when a reinstall supplies only some grants.
 func (g *Grants) keepOmitted(old Grants) {
@@ -181,6 +192,9 @@ func (g *Grants) keepOmitted(old Grants) {
 	}
 	if g.Revoked == nil {
 		g.Revoked = old.Revoked
+	}
+	if g.CopyReleases == "" {
+		g.CopyReleases = old.CopyReleases
 	}
 	g.LAN = g.LAN || old.LAN
 }
@@ -750,6 +764,34 @@ func readGrants(ctx context.Context, db rowQueryer, plugin string) (Grants, erro
 }
 
 // saveGrants commits a folder change and its private outbox entry together.
+// askToCopyReleases records that the plugin tried to copy a release before the
+// owner answered, so the console asks, and reports whether it opened the
+// question now. An answer already given stays.
+func (s *storage) askToCopyReleases(ctx context.Context, plugin string) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if err := store.LockKey(ctx, store.DialectOf(s.db), tx, "plugins.grants:"+plugin); err != nil {
+		return false, err
+	}
+	g, err := readGrants(ctx, tx, plugin)
+	if err != nil || g.CopyReleases != "" {
+		return false, err
+	}
+	g.CopyReleases = CopyReleasesWanted
+	raw, err := json.Marshal(g)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO plugins_grants(plugin,grants) VALUES(?,?) ON CONFLICT(plugin) DO UPDATE SET grants=excluded.grants`, plugin, string(raw)); err != nil {
+		return false, err
+	}
+	err = tx.Commit()
+	return err == nil, err
+}
+
 func (s *storage) saveGrants(ctx context.Context, r Record, g *Grants, previous Manifest, preserve bool, install func(*sql.Tx) error) (int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -766,10 +808,23 @@ func (s *storage) saveGrants(ctx context.Context, r Record, g *Grants, previous 
 			return 0, err
 		}
 		if preserve {
+			// The copy line this update's review added is an answer of its own.
+			accepted := g.CopyReleases
 			*g = old
+			if accepted != "" {
+				g.CopyReleases = accepted
+			}
 		} else {
 			g.keepOmitted(old)
 		}
+	}
+	// Outside an install, a client that leaves the answer out changes nothing.
+	if install == nil && g.CopyReleases == "" {
+		old, err := readGrants(ctx, tx, r.ID)
+		if err != nil {
+			return 0, err
+		}
+		g.CopyReleases = old.CopyReleases
 	}
 	raw, err := json.Marshal(g)
 	if err != nil {
@@ -1964,4 +2019,14 @@ func (s *storage) files(ctx context.Context, plugin, version string) (map[string
 		out[path] = b
 	}
 	return out, rows.Err()
+}
+
+// A cold settings cache must read on the catalogue transaction's connection.
+func (m *Manager) MatchesLibrarySetting(ctx context.Context, q rowQueryer, id string, rule KeptSetting) (bool, error) {
+	if cache := m.store.currentSettings(); cache != nil {
+		row, err := cmp.Or(cache.docs[id], emptySettingsDocument()).decode()
+		return row.Settings[rule.Setting] == rule.Value, err
+	}
+	row, err := readSettingsRow(ctx, q, id)
+	return row.Settings[rule.Setting] == rule.Value, err
 }

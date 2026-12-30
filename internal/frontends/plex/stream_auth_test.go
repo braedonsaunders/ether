@@ -12,6 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 )
 
 type mediaViewerTestPolicy struct {
@@ -25,6 +26,30 @@ type mediaViewerTestPolicy struct {
 func (p *mediaViewerTestPolicy) ConfirmPlayback(_ context.Context, u *frontend.User, remote bool, _ time.Time) (*frontend.User, error) {
 	p.viewer, p.remote = u.ID, remote
 	return p.fresh, p.err
+}
+
+func TestRunningAccountPieceKeepsAccountChecks(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	front := NewFrontend()
+	front.state.server = f.srv
+	policy := &mediaViewerTestPolicy{err: frontend.ErrUnauthorized}
+	f.srv.setTestPolicy(policy)
+	f.srv.transcodes.put(&transcodeEntry{id: "running", userID: friendUser.ID, playID: "play", started: true, updatedAt: f.srv.now()})
+	r := httptest.NewRequest("GET", "/video/:/transcode/universal/session/running/base/1.ts", nil)
+	r.Header.Set("X-Plex-Token", friendToken)
+	p, key := front.Piece(r, false)
+	w := httptest.NewRecorder()
+	serve := f.srv.parse(f.srv.authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(204)
+	})))
+	k := mediacheck.Keeper{Down: func() bool { return false }, Now: f.srv.now}
+	if !k.Serve(serve, w, r, p, key, false) || w.Code != 204 || policy.viewer != 0 {
+		t.Fatalf("account read got %d, extra playback check for %d", w.Code, policy.viewer)
+	}
+	if fresh, _ := NewFrontend().Piece(r, false); fresh != nil {
+		t.Fatal("new frontend inherited a binding")
+	}
 }
 
 func TestPlexMediaCapabilitiesConfirmViewer(t *testing.T) {

@@ -207,7 +207,12 @@ func (s *Service) FacetPeople(ctx context.Context, q FacetPeopleQuery) (FacetPeo
 		total         int
 		libTally      libraryTallyState
 	)
-	if q.Policy.Passive() {
+	own, err := s.own(ctx, q.LibraryID)
+	if err != nil {
+		return FacetPeoplePage{}, err
+	}
+	own = own && trimmedQuery == ""
+	if !own && q.Policy.Passive() {
 		libTally, err = s.libraryTally(ctx, rec.LibraryID)
 		if err != nil {
 			return FacetPeoplePage{}, err
@@ -215,12 +220,12 @@ func (s *Service) FacetPeople(ctx context.Context, q FacetPeopleQuery) (FacetPeo
 	}
 	var limited []viewerFacetValue
 	var isLimited bool
-	if q.Policy.HasPluginViewerScope() {
+	if own || q.Policy.HasPluginViewerScope() {
 		_, where, args, err := s.buildRootItemPredicates(ctx, rec, q.Level, q.Policy)
 		if err != nil {
 			return FacetPeoplePage{}, err
 		}
-		if limited, isLimited, err = s.limitedFacet(ctx, rec, viewerFacet{level: targetLevel, field: fieldKey, people: true, terms: terms}, true, where, args); err != nil {
+		if limited, isLimited, err = s.limitedFacet(ctx, rec, viewerFacet{kept: own, level: targetLevel, field: fieldKey, people: true, terms: terms}, true, where, args); err != nil {
 			return FacetPeoplePage{}, err
 		}
 	}

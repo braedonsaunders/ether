@@ -78,21 +78,21 @@ const (
 
 	// SessionLivenessPaused means the client explicitly reported "paused" and
 	// had a viewer action within AwaySessionThreshold. Shown as Paused in
-	// Activity/Overview; NOT counted as an active stream for restart gating,
-	// upload budget, or stream limits.
+	// Activity/Overview; a restart waits for it. NOT counted as an active stream
+	// for upload budget or stream limits.
 	SessionLivenessPaused SessionLivenessState = "paused"
 
 	// SessionLivenessAway means the client has been paused with no viewer
 	// control action for at least AwaySessionThreshold (and within
 	// PausedSessionRetention). Excluded from active Now Playing and protocol
-	// session lists, stream limits, upload budget, and restart gating; shown in
+	// session lists, stream limits and upload budget; a restart waits for it; shown in
 	// the owner console as a single paused-since line with resources released.
 	SessionLivenessAway SessionLivenessState = "away"
 
 	// SessionLivenessStarting means the session was just opened/prepared within
 	// StartupGraceWindow and has not yet served media bytes or reported a
 	// playback position. Holds a brief stream-limit slot during client startup;
-	// visible in Activity/Overview and excluded from restart/upload-budget.
+	// visible in Activity/Overview and excluded from the upload budget.
 	SessionLivenessStarting SessionLivenessState = "starting"
 
 	// SessionLivenessOpen holds a file or live output reservation between reads.
@@ -384,8 +384,8 @@ func PlaySessionLiveness(ps *PlaySession) SessionLivenessState {
 	return SessionLivenessPlaying
 }
 
-// SessionActiveStream reports whether ps is an actively playing stream for the
-// restart/update gate and upload budget. Paused, away, idle, abandoned,
+// SessionActiveStream reports whether ps is an actively playing stream, for the
+// upload budget. Paused, away, idle, abandoned,
 // prepared-only, and stopped sessions return false.
 func SessionActiveStream(ps *PlaySession) bool {
 	return PlaySessionLiveness(ps) == SessionLivenessPlaying

@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -56,6 +57,7 @@ type ActiveViewer interface {
 // passwords are also sealed for owner recovery. Each grant is scoped to one
 // surface and expires after a sliding period of inactivity.
 type Grants struct {
+	OnForget       func(int64)
 	external       *SignInProviders
 	sealer         config.FieldSealer
 	db             *sql.DB
@@ -141,9 +143,17 @@ func (g *Grants) Revocations() uint64 {
 	return g.revocations.Load()
 }
 
-func (g *Grants) noteRevocation() {
+func (g *Grants) noteRevocation(viewerID int64) {
 	g.gen.Add(1)
 	g.revocations.Add(1)
+	forgetAfter(nil, viewerID, g.OnForget)
+}
+
+func forgetAfter(err error, viewerID int64, forget func(int64)) error {
+	if err == nil && forget != nil {
+		forget(viewerID)
+	}
+	return err
 }
 
 func NewGrants(db *sql.DB, viewers ActiveViewer, ttl time.Duration, now func() time.Time, sealers ...config.FieldSealer) (*Grants, error) {
@@ -419,7 +429,7 @@ func (g *Grants) resolve(ctx context.Context, surface, credential string, requir
 	copyViewer.IsOwner = row.owner == 1
 	viewer = &copyViewer
 	window := int64((30 * time.Second).Milliseconds())
-	if now-lastUsed >= window || expires < now+g.ttl.Milliseconds()-window {
+	if !mediacheck.Silent(ctx) && (now-lastUsed >= window || expires < now+g.ttl.Milliseconds()-window) {
 		// Sliding expiry is bookkeeping. Queue it for the coalescing
 		// drainer so a valid grant never waits on the SQLite writer (#648).
 		g.enqueueTouch(
@@ -463,8 +473,11 @@ func (g *Grants) GrantReferenceExpiry(ctx context.Context, surface, reference st
 		return time.Time{}, core.ErrUnauthorized
 	}
 	queued := g.queuedExpiry(reference, surface)
-	var id, expires int64
-	err = g.db.QueryRowContext(ctx, `SELECT g.viewer_id,g.expires FROM identity_grants g JOIN auth_users u ON u.id=g.viewer_id WHERE g.hash=? AND g.surface=? AND g.viewer_id=? AND g.revoked=0 AND u.active=1 AND (u.origin<>'dlna_guest' OR g.surface='dlna')`, reference, surface, viewerID).Scan(&id, &expires)
+	expires, err := mediacheck.Ask(ctx, [3]string{surface, strconv.FormatInt(viewerID, 10), reference}, func(ctx context.Context) (int64, error) {
+		var id, expires int64
+		err := g.db.QueryRowContext(ctx, `SELECT g.viewer_id,g.expires FROM identity_grants g JOIN auth_users u ON u.id=g.viewer_id WHERE g.hash=? AND g.surface=? AND g.viewer_id=? AND g.revoked=0 AND u.active=1 AND (u.origin<>'dlna_guest' OR g.surface='dlna')`, reference, surface, viewerID).Scan(&id, &expires)
+		return expires, err
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, core.ErrUnauthorized
 	}
@@ -477,7 +490,7 @@ func (g *Grants) GrantReferenceExpiry(ctx context.Context, surface, reference st
 	if expires <= g.now().UnixMilli() {
 		return time.Time{}, core.ErrUnauthorized
 	}
-	viewer, err := g.viewers.ActiveUser(ctx, id)
+	viewer, err := g.viewers.ActiveUser(ctx, viewerID)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -540,7 +553,7 @@ func (g *Grants) revoke(ctx context.Context, viewerID int64, kind, reason, grant
 		return 0, err
 	}
 	if total > 0 {
-		g.noteRevocation()
+		g.noteRevocation(viewerID)
 		g.emitRevoked(viewerID, kind, reason)
 	}
 	return total, nil

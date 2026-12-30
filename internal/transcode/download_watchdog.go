@@ -87,8 +87,8 @@ func (w *downloadProgressWatch) idle(now time.Time) time.Duration {
 
 // runDownloadWatched cancels and reaps a conversion that stops advancing.
 // Unlike progressive output, a download's unpublished partial file can be
-// discarded and retried from the start. During MP4 +faststart finalization,
-// ffmpeg emits no progress lines while rewriting the file, so file writes
+// discarded and retried from the start. During MP4 trailer/flush finalization,
+// ffmpeg emits no progress lines while finalizing the file, so file writes
 // (size/mtime) and a 2-minute quiet pause prevent killing a complete run.
 func (d *DownloadRemuxer) runDownloadWatched(ctx context.Context, cmd Command, part string, film time.Duration, grow func(int64) error) error {
 	timeout := d.m.opts.stallTimeout

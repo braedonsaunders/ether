@@ -393,6 +393,10 @@ var RetryVersionCopy = core.RetryVersionCopy
 // VersionGivesWay reports a picked version that another one may replace (core.VersionGivesWay).
 func VersionGivesWay(err error) bool { return core.VersionGivesWay(err) }
 
+var WithPress = core.WithPress
+var WithTriedVersion = core.WithTriedVersion
+var WithSilentCopy = core.WithSilentCopy
+var HasSilentCopy = core.HasSilentCopy
 var WithExactReleaseChoice = core.WithExactReleaseChoice
 var WithSourceCheck = core.WithSourceCheck
 var WithVersionVariantOffer = core.WithVersionVariantOffer
@@ -487,6 +491,11 @@ func ExplicitPlay(ctx context.Context) bool {
 // WithClientRead marks a client read that should serve stored metadata during refresh.
 func WithClientRead(ctx context.Context) context.Context {
 	return core.WithClientRead(ctx)
+}
+
+// WithColdDetailUntil gives all that a title page's first opening waits for one end.
+func WithColdDetailUntil(ctx context.Context, until time.Time) context.Context {
+	return core.WithColdDetailUntil(ctx, until)
 }
 
 // WithColdDetail identifies the single title page allowed a minimum cold fill.
@@ -591,6 +600,9 @@ func EstimateDownloadBytes(info MediaInfo, mode DownloadSizeMode, outputKbps int
 func WithHomeWorkPending(ctx context.Context, pending func()) context.Context {
 	return core.WithHomeWorkPending(ctx, pending)
 }
+
+// HomePageWorkObserved reports whether a builder may omit unfinished inputs.
+func HomePageWorkObserved(ctx context.Context) bool { return core.HomePageWorkObserved(ctx) }
 
 // WithRowsJudgedAgain marks a read of rows whose caller judges them again
 // (core.WithRowsJudgedAgain).

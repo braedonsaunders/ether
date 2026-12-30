@@ -13,6 +13,23 @@ import (
 	"testing"
 )
 
+func TestOlderPluginPackageConflict(t *testing.T) {
+	env := newTestEnv(t)
+	installed := env.installHello(t, "2.2.0")
+	pkg := buildTestEtherPkg(t, installed.ID, "2.1.0", nil)
+	req := httptest.NewRequest(http.MethodPost, "/install", bytes.NewReader(pkg))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	res := httptest.NewRecorder()
+	env.m.Handler().ServeHTTP(res, req)
+	var got struct {
+		Error struct{ Code, Message string }
+	}
+	const want = "A newer version of this plugin is already installed (2.2.0). This package is 2.1.0."
+	if err := json.Unmarshal(res.Body.Bytes(), &got); err != nil || res.Code != http.StatusConflict || got.Error.Code != "plugin_downgrade" || got.Error.Message != want {
+		t.Fatalf("install: %d %s", res.Code, res.Body.String())
+	}
+}
+
 func TestPackageInstallOptionsAndAutoUpdate(t *testing.T) {
 	env := newTestEnv(t)
 	files := helloFiles()

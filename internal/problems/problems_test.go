@@ -271,6 +271,32 @@ func TestRecoveryResolvesAndComebackReopens(t *testing.T) {
 	}
 }
 
+func TestRefusedIndexerAccountShowsItsWordsAndEnds(t *testing.T) {
+	ctx := context.Background()
+	s, c := newTestService(t, Options{})
+	began := c.t
+	refused := events.IndexerAccountRefusedPayload{IndexerID: "idx-1", IndexerName: "Example Indexer", Code: 101, Message: "Account suspended", Since: began, RetryAt: began.Add(5 * time.Minute)}
+	for range 2 {
+		s.HandleEvent(ctx, envelope(t, events.EventIndexerAccountRefused, c.t, refused))
+		c.t = c.t.Add(5 * time.Minute)
+	}
+	page, _ := s.List(ctx, Query{})
+	if len(page.Items) != 1 {
+		t.Fatalf("problems %+v", page.Items)
+	}
+	p, err := s.Get(ctx, page.Items[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Type != TypeIndexerAccount || p.Subject.Name != "Example Indexer" || p.Occurrences != 2 || !p.FirstSeen.Equal(began) || !strings.Contains(p.SummaryText, "“Account suspended”") {
+		t.Fatalf("problem %+v", p)
+	}
+	s.HandleEvent(ctx, envelope(t, events.EventIndexerAccountAccepted, c.t, events.IndexerAccountAcceptedPayload{IndexerID: "idx-1", IndexerName: "Example Indexer"}))
+	if page, _ = s.List(ctx, Query{}); len(page.Items) != 0 {
+		t.Fatalf("still open: %+v", page.Items)
+	}
+}
+
 // The figures of a pause go into the exported problem. Nothing ready is a 0, what is
 // not known is left out.
 func TestExportedPauseSaysWhatLayReady(t *testing.T) {
@@ -841,5 +867,16 @@ func TestSlowStartCountsOnePlayOnce(t *testing.T) {
 	page, err := s.List(ctx, Query{})
 	if err != nil || len(page.Items) != 1 || page.Items[0].Occurrences != 2 || page.Items[0].Affected.Plays != 2 {
 		t.Fatalf("two slow Plays = %+v, err=%v", page, err)
+	}
+}
+
+func TestIndexerChangeRetiresOutage(t *testing.T) {
+	s, c := newTestService(t, Options{})
+	ctx := t.Context()
+	s.HandleEvent(ctx, envelope(t, events.EventIndexerServiceOutage, c.t, events.IndexerServiceOutagePayload{IndexerID: "ix", IndexerName: "Example", ConsecutiveFailures: 3, Error: "timeout"}))
+	s.HandleEvent(ctx, envelope(t, events.EventIndexerEndpointChanged, c.t.Add(time.Minute), events.IndexerEndpointChangedPayload{IndexerID: "ix", IndexerName: "Example"}))
+	page, err := s.List(ctx, Query{Status: StatusResolved})
+	if err != nil || len(page.Items) != 1 || page.Counts.Open != 0 {
+		t.Fatalf("resolved page %+v, err %v", page, err)
 	}
 }

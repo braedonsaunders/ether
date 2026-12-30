@@ -49,3 +49,25 @@ func For(typ string, title frontend.Title) []map[string]string {
 	}
 	return append(genres, links...)
 }
+
+// Trailers turns YouTube extras into Stremio's meta.trailers and
+// meta.trailerStreams arrays. Non-YouTube extras have no ytId and are skipped.
+func Trailers(extras []frontend.Extra) ([]map[string]string, []map[string]string) {
+	var trailers, streams []map[string]string
+	for _, extra := range extras {
+		if !strings.EqualFold(extra.Source, "youtube") || extra.SourceID == "" {
+			continue
+		}
+		kind := "Clip"
+		if strings.EqualFold(extra.Kind, "trailer") || strings.EqualFold(extra.Kind, "teaser") {
+			kind = "Trailer"
+		}
+		name := extra.Title
+		if name == "" {
+			name = kind
+		}
+		trailers = append(trailers, map[string]string{"source": extra.SourceID, "type": kind})
+		streams = append(streams, map[string]string{"title": name, "ytId": extra.SourceID})
+	}
+	return trailers, streams
+}

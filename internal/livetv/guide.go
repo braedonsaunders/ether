@@ -152,6 +152,20 @@ func (s *Service) guideRoutes(r chi.Router) {
 		}
 		req.Reviewed = len(req.ChannelIDs) > 0 || len(req.Selections) > 0 || req.UndoToken != ""
 		v, e := s.MatchGuides(r.Context(), req)
+		// Leave the raw proposal fingerprint used on commit intact. Only the
+		// owner-facing response takes its spelling from the lineup.
+		if e == nil && len(v.Changes) > 0 && s.tidyActive.Load() {
+			var labels *tidyLookup
+			labels, e = s.currentLabels(r.Context())
+			if labels != nil {
+				for i := range v.Changes {
+					change := &v.Changes[i]
+					if t := labels.byID[change.ChannelID]; automaticName(t) {
+						change.ChannelName = t.DisplayName
+					}
+				}
+			}
+		}
 		ownerResult(w, v, e)
 	})
 	r.Get("/guide/coverage", func(w http.ResponseWriter, r *http.Request) {
@@ -1532,8 +1546,8 @@ func (s *Service) refreshSource(ctx context.Context, id, reason string) (Source,
 		}
 	}
 	s.o.Logger.Debug("Live TV source refresh", "sourceId", id, "reason", reason)
-	v, err := s.importSourceLogged(ctx, src, reason == "scheduled", lease)
-	if err != nil {
+	v, err := s.importSourceLogged(ctx, src, reason, lease)
+	if err != nil && !overtaken(err) {
 		at := s.o.Now().UTC().Format(time.RFC3339Nano)
 		msg := err.Error()
 		if len(msg) > 500 {

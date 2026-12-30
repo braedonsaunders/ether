@@ -17,6 +17,58 @@ import (
 
 const streamGrantParam = frontend.StreamGrantParam
 
+func (f Frontend) pieceServer() *Server {
+	if f.Server != nil || f.state == nil {
+		return f.Server
+	}
+	f.state.mu.Lock()
+	defer f.state.mu.Unlock()
+	return f.state.server
+}
+func (f Frontend) ForgetPieces(viewer int64) {
+	if s := f.pieceServer(); s != nil {
+		t := s.transcodes.table
+		for _, id := range t.IDs() {
+			if e, ok := t.Get(id); ok && e.UserID == viewer {
+				e.Piece.Forget()
+			}
+		}
+	}
+}
+func (f Frontend) Piece(r *http.Request, remote bool) (*frontend.KeptAnswers, string) {
+	s := f.pieceServer()
+	if s == nil {
+		return nil, ""
+	}
+	if _, ok := partReadOf(r); ok {
+		_, kept := s.runningPart(r)
+		if kept == nil {
+			kept = new(frontend.KeptAnswers) // the first read hands it to its play
+		}
+		// An account's answers at home do not authorize the same read outside.
+		scope := "part:local:"
+		if remote {
+			scope = "part:remote:"
+		}
+		return kept, scope + plexParam(r, "X-Plex-Token")
+	}
+	id, ok := strictPlexMediaID(r)
+	if !ok {
+		return nil, ""
+	}
+	e, ok := s.transcodes.table.Get(id)
+	if !ok || !e.Started || e.LocalOnly || e.PlayID == "" {
+		return nil, ""
+	}
+	if token := plexParam(r, "X-Plex-Token"); token != "" {
+		return e.Piece, "account:" + token
+	}
+	if g := r.URL.Query().Get(streamGrantParam); g != "" && g == e.StreamToken {
+		return e.Piece, "grant:" + g
+	}
+	return nil, ""
+}
+
 func transcodeSessionID(path string) string {
 	var rest string
 	var ok bool

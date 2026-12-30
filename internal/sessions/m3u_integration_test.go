@@ -151,3 +151,106 @@ func TestM3UChannelUsesScopedBrokerAndRevalidates(t *testing.T) {
 		t.Fatalf("denied request tuned again: %d", live.tunes.Load())
 	}
 }
+
+// twoTelevisions is a Live TV that starts channel b only when it is told to.
+type twoTelevisions struct {
+	lazyChannelBackend
+	entered, goOn chan struct{}
+	refuse        error
+}
+
+func (*twoTelevisions) Allowed(context.Context, *core.Viewer, string) error { return nil }
+
+func (l *twoTelevisions) Tune(_ context.Context, _ *core.Viewer, channel string, _ core.ClientCaps, _ string) (string, error) {
+	if l.refuse != nil {
+		return "", l.refuse
+	}
+	if channel == "b" {
+		close(l.entered)
+		<-l.goOn
+	}
+	return "live-" + channel, nil
+}
+
+// Two televisions play from one playlist address. While the second starts a channel, the
+// first goes on getting its pieces, and it isn't ended by that start.
+func TestTwoTelevisionsWithOneM3UAddress(t *testing.T) {
+	ctx := t.Context()
+	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
+	events := NewEventBus(nil, active)
+	defer events.Close()
+	live := &twoTelevisions{entered: make(chan struct{}), goOn: make(chan struct{})}
+	broker, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy, Live: live, Events: events, Playback: &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 2}, Progress: &fakeProgress{}, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true }, BitrateLimit: func(*core.Viewer) int { return 0 }, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {}, Lookup: func(context.Context, *core.Viewer, core.Device, core.RatingKey) (*core.Title, error) {
+		return nil, core.ErrNotFound
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close(context.WithoutCancel(ctx))
+	grants := &m3uGrant{}
+	lazy, err := NewLazyStreams(store.OpenTest(t), broker, "m3u", grants, time.Hour, func(*http.Request) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := (m3u.Frontend{}).Mount(ctx, frontend.Host{
+		Identity: frontendtest.Identity{ResolveFunc: func(_ context.Context, token string) (*frontend.Viewer, error) {
+			_, v, err := grants.GrantReference(ctx, "m3u", token)
+			return v, err
+		}},
+		LiveTV: frontendtest.LiveTV{ChannelsFunc: func(context.Context, *frontend.Viewer) ([]frontend.LiveChannel, error) {
+			return []frontend.LiveChannel{{ID: "a", Name: "A"}, {ID: "b", Name: "B"}, {ID: "c", Name: "C"}}, nil
+		}},
+		Sessions: broker, LazyStreams: lazy, Capabilities: frontendtest.Capabilities{}, ClientIP: func(*http.Request) (netip.Addr, bool) { return netip.MustParseAddr("192.168.1.8"), true },
+		SurfaceURL: func(context.Context, *http.Request) (string, error) { return "http://ether.local/m3u", nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(target string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil))
+		return w
+	}
+	var channels []string
+	for line := range strings.Lines(call("/m3u/grant/playlist.m3u").Body.String()) {
+		if u, err := url.Parse(strings.TrimSpace(line)); err == nil && u.Scheme == "http" {
+			channels = append(channels, u.Path)
+		}
+	}
+	if len(channels) != 3 {
+		t.Fatal(channels)
+	}
+	piece := func(when string) {
+		t.Helper()
+		got := make(chan int, 1)
+		go func() { got <- call(strings.TrimSuffix(channels[0], "index.m3u8") + "relay/0.ts").Code }()
+		select {
+		case code := <-got:
+			if code != http.StatusOK {
+				t.Errorf("%s: a piece for the first television: %d", when, code)
+			}
+		case <-time.After(20 * time.Second):
+			t.Errorf("%s: the first television got no piece", when)
+		}
+	}
+	if w := call(channels[0]); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body)
+	}
+	second := make(chan int, 1)
+	go func() { second <- call(channels[1]).Code }()
+	<-live.entered
+	piece("while the second starts")
+	close(live.goOn)
+	if code := <-second; code != http.StatusOK {
+		t.Error("the second television:", code)
+	}
+	piece("after it")
+	if n := live.stops.Load(); n != 0 {
+		t.Errorf("%d channels were ended", n)
+	}
+	live.refuse = &core.ViewerStreamLimitError{Viewer: "someone", InUse: 2, Limit: 2}
+	w := call(channels[2])
+	if want := frontend.PlaybackStreamLimitMessage("en"); w.Code != http.StatusServiceUnavailable || strings.TrimSpace(w.Body.String()) != want || w.Header().Get("Retry-After") == "" {
+		t.Errorf("a third one: %d %q", w.Code, w.Body)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"image"
+	"image/color"
 	"image/jpeg"
 	"net/http"
 	"net/url"
@@ -44,7 +45,33 @@ const (
 )
 
 func (s *Server) transformPhoto(r *http.Request, data []byte, contentType string) ([]byte, string, error) {
-	return s.transformPhotoWith(r, data, contentType, androidPhotoOutputFormat(r), kitimages.RasterFilters{})
+	format := androidPhotoOutputFormat(r)
+	if filters := photoFilters(r); filters.Blur > 0 || (filters.Background.A != 0 && filters.Opacity < 100) {
+		if out, ct, err := s.transformPhotoWith(r, data, contentType, format, filters); err == nil {
+			return out, ct, nil
+		}
+		// A picture that cannot be filtered is still worth showing plain.
+	}
+	return s.transformPhotoWith(r, data, contentType, format, kitimages.RasterFilters{})
+}
+
+// photoFilters reads the blur and dimming a client asks the photo transcoder
+// for. Plex Web and Tautulli lay their text over the result.
+func photoFilters(r *http.Request) kitimages.RasterFilters {
+	if r.URL.Path != "/photo/:/transcode" {
+		return kitimages.RasterFilters{}
+	}
+	q := r.URL.Query()
+	blur, _ := strconv.Atoi(photoQueryValue(q, "blur"))
+	filters := kitimages.RasterFilters{Blur: max(0, min(blur, 100))}
+	if background := photoQueryValue(q, "background"); q.Has("opacity") && len(background) == 6 {
+		if rgb, err := strconv.ParseUint(background, 16, 24); err == nil {
+			opacity, _ := strconv.Atoi(photoQueryValue(q, "opacity"))
+			filters.Opacity = max(0, min(opacity, 100))
+			filters.Background = color.RGBA{R: uint8(rgb >> 16), G: uint8(rgb >> 8), B: uint8(rgb), A: 255}
+		}
+	}
+	return filters
 }
 
 func (s *Server) transformPhotoWith(r *http.Request, data []byte, contentType, format string, filters kitimages.RasterFilters) ([]byte, string, error) {

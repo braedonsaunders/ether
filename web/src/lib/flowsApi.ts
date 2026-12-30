@@ -202,19 +202,6 @@ export const flowsApi = {
     return { runs: raw?.runs ?? [], nextCursor: raw?.nextCursor };
   },
 
-  async listFlowRuns(
-    flowId: string,
-    params?: { status?: RunStatus | ""; cursor?: string; limit?: number },
-    signal?: AbortSignal,
-  ): Promise<RunListResponse> {
-    const raw = await apiFetch<Run[] | { runs: Run[] | null; nextCursor?: string }>(
-      `/flows/${encodeURIComponent(flowId)}/runs${qs(params ?? {})}`,
-      { signal },
-    );
-    if (Array.isArray(raw)) return { runs: raw };
-    return { runs: raw?.runs ?? [], nextCursor: raw?.nextCursor };
-  },
-
   getRun(runId: string, signal?: AbortSignal): Promise<RunDetailResponse> {
     return apiFetch<RunDetailResponse>(`/flows/runs/${encodeURIComponent(runId)}`, { signal });
   },

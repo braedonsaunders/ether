@@ -858,6 +858,19 @@ func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel, revisio
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
+	if c.EditRevision != "" {
+		if old.ID != "" && c.EditRevision != old.presentationRevision() {
+			return nil, ErrChannelChanged
+		}
+		c.EditRevision = ""
+	}
+	// Whole-row clients can echo an old presentation after Restore.
+	// Compare automatic fields only with their own echoed values.
+	if t := c.Tidy; t != nil && old.ID != "" {
+		if t.CleanName && c.Name == t.DisplayName {
+			c.Name = old.Name
+		}
+	}
 	if revision != nil {
 		storedRevision := ""
 		if old.ID != "" {
@@ -870,6 +883,9 @@ func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel, revisio
 
 	c.Archive = nil
 	c.ImportedInputs = nil
+	c.EventSeen, c.EventPrimary = old.EventSeen, old.EventPrimary
+	c.Tidy = nil
+
 	shown := strings.TrimSpace(c.ProviderName)
 	c.ProviderName = ""
 	numberEdited := false
@@ -885,6 +901,8 @@ func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel, revisio
 		c.ProviderAdult = old.ProviderAdult
 		if old.SourceID != "" {
 			switch source := old.sourceName(); {
+			case c.explicitName && c.Name == old.Name && old.ProviderName == "":
+				c.ProviderName = source
 			case c.Name == strings.TrimSpace(old.Name):
 				c.ProviderName = old.ProviderName
 			case c.Name == shown && old.ProviderName == "":
@@ -914,6 +932,7 @@ func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel, revisio
 		}
 		c.ProviderGuideID = old.ProviderGuideID
 		c.ProviderLogo = old.ProviderLogo
+
 	}
 	if c.SourceID != "" {
 		if err := s.lockSourceEdits(ctx, tx, []string{c.SourceID}); err != nil {
@@ -985,6 +1004,7 @@ func sameButForLabels(old, saved Channel) bool {
 		c.Number, c.NumberOrigin, c.OwnerNumber = "", "", false
 		c.Logo, c.LogoMatched, c.CustomLogo = "", false, false
 		c.Favorite = false
+		c.Tidy = nil
 		var err error
 		if data[i], err = marshalStoredChannel(c); err != nil {
 			return false
@@ -1086,9 +1106,7 @@ func (s *Service) SetSourceOrder(ctx context.Context, ids []string) ([]Source, e
 		s.forgetSourceAuth(ordered[i].ID)
 	}
 	if anyChanged || channelsChanged {
-		for _, cid := range invalidated {
-			s.invalidate(cid, "")
-		}
+		s.channelsSaved(invalidated, true)
 		s.bumpLineup()
 	}
 	return s.Sources(ctx)

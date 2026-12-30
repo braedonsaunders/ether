@@ -39,6 +39,11 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		return nil, err
 	}
 	tc := a.activeTranscoder()
+	// A typed nil resolver makes the optional trace source look present.
+	var traces core.DecisionTraceSource
+	if a.resolver != nil {
+		traces = a.resolver
+	}
 	var live sessions.LiveBackend
 	if a.livetv != nil {
 		live = sessionLive{service: a.livetv, app: a, cached: a.catalog.CachedGet}
@@ -151,7 +156,7 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		ForwardSession:           a.forwardSessionRequest,
 		Logger:                   a.log.With("component", "sessions"),
 		Downloads:                a.downloadRemuxer,
-		DecisionTraces:           a.resolver,
+		DecisionTraces:           traces,
 		LookupVersionRelease:     (surfaceEditions{app: a}).lookupRecentRelease,
 		VersionIDKey:             a.cfg.DerivedKey("ether-version-id-v1"),
 		ProjectVersionSlots:      (surfaceEditions{app: a}).VersionSlots,
@@ -261,7 +266,7 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		RemoteUploadCap:     a.remoteUploadCap,
 		ReserveUploadCap:    a.uploadBudget.ReserveNewStream,
 		RecordUploadCap:     a.recordUploadCap,
-		VideoTranscodingOff: func() bool { return a.cfg.Read().Transcode.VideoTranscodingOff() },
+		VideoTranscodingOff: func() bool { return a.cfg.Read().Transcode.VideoTranscodingOff() || a.videoPoolEmpty() },
 		OnTimelineContext: func(ctx context.Context, v *core.Viewer, key core.RatingKey, pos, dur time.Duration, playState string) {
 			if playState == "playing" && a.personalize != nil {
 				a.personalize.NotePlayback(v, key)

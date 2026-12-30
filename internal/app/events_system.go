@@ -111,7 +111,7 @@ func (a *App) wireSystemEvents() {
 		return
 	}
 	if a.catalog != nil {
-		a.catalog.SetOnViewerRulesWrite(a.publishViewerPluginShelfAdmission)
+		a.catalog.SetOnViewerRulesWrite(func(ctx context.Context, id int64) { a.forgetPieces(id); a.publishViewerPluginShelfAdmission(ctx, id) })
 	}
 	if a.users != nil {
 		a.users.SetOnViewerEvent(a.onAuthViewerEvent)
@@ -603,10 +603,21 @@ func (a *App) onFavoriteEpisodeAired(eps []notify.DetectedEpisode) {
 
 // --- Viewer & Auth domain emitters ---
 
+func (a *App) forgetPieces(id int64) {
+	if a.frontends != nil && a.frontends.broker != nil {
+		a.frontends.broker.ForgetPieces(id)
+		a.frontends.plex.ForgetPieces(id)
+	}
+	if a.livetv != nil {
+		a.livetv.ForgetPieces(id)
+	}
+	a.relayedPlays.forget()
+}
 func (a *App) onAuthViewerEvent(ev auth.ViewerEvent) {
 	if a == nil {
 		return
 	}
+	a.forgetPieces(ev.ViewerID)
 	switch ev.Kind {
 	case "joined", "access_changed", "share_rules_changed":
 		a.publishViewerPluginShelfAdmission(context.Background(), ev.ViewerID)
@@ -683,6 +694,7 @@ func (a *App) onSafetyPolicyUpdated(userID int64, p safety.Policy) {
 	if a == nil {
 		return
 	}
+	a.forgetPieces(userID)
 	a.publishViewerPluginShelfAdmission(context.Background(), userID)
 	if a.eventBus == nil {
 		return
@@ -731,6 +743,7 @@ func (a *App) wireIdentityLocal(local *identity.Local) {
 	if a == nil || local == nil {
 		return
 	}
+	local.OnPassword = a.forgetPieces
 	local.SetOnViewerCreated(func(viewerID int64, username, role, source string, settings identity.ViewerSettings) {
 		if a.eventBus == nil {
 			return
@@ -778,6 +791,7 @@ func (a *App) wireIdentityGrants(grants *identity.Grants) {
 	if a == nil || grants == nil {
 		return
 	}
+	grants.OnForget = a.forgetPieces
 	grants.SetOnRevoked(func(viewerID int64, grantKind, reason string) {
 		if a.eventBus == nil {
 			return

@@ -3,6 +3,7 @@ package livetv
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -80,9 +81,9 @@ func encoders(t *testing.T, limit int) *transcode.Manager {
 	return m
 }
 
-// A channel whose history asks for conversion plays copied when no encoder is
-// free, over one line. Only somebody who can't take its picture is told that the
-// server is full, and only for them a recording gives way.
+// A channel with a history of trouble plays copied where no encoder is free, over one
+// line. Only somebody who can't take its picture is told that the
+// server is full, or that a recording has the encoder: it goes on.
 func TestAFullServerCopiesWhatNeedsNoEncoder(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -99,9 +100,9 @@ func TestAFullServerCopiesWhatNeedsNoEncoder(t *testing.T) {
 		{name: "damage", codec: "libx264", evidence: SourceEvidence{DamageEvents: 30, Stalls: 1}, plays: true, copied: true, lines: 1},
 		{name: "a recording goes on", codec: "libx264", evidence: SourceEvidence{KeyframeGap: 5 * time.Second}, recording: true, plays: true, copied: true, lines: 1},
 		{name: "the viewer can't take the picture", codec: "mpeg2video", evidence: SourceEvidence{KeyframeGap: 5 * time.Second}, lines: 1},
-		{name: "a recording gives way to that viewer", codec: "mpeg2video", evidence: SourceEvidence{KeyframeGap: 5 * time.Second}, recording: true, plays: true},
+		{name: "a recording keeps its encoder", codec: "mpeg2video", evidence: SourceEvidence{KeyframeGap: 5 * time.Second}, recording: true, lines: 1},
 		{name: "pieces too long for Plex Web", codec: "libx264", product: "Plex Web", evidence: SourceEvidence{KeyframeGap: 5 * time.Second}, lines: 1},
-		{name: "a recording gives way to Plex Web", codec: "libx264", product: "Plex Web", evidence: SourceEvidence{KeyframeGap: 5 * time.Second}, recording: true, plays: true},
+		{name: "a recording keeps its encoder from Plex Web", codec: "libx264", product: "Plex Web", evidence: SourceEvidence{KeyframeGap: 5 * time.Second}, recording: true, lines: 1},
 		{name: "the same pieces for another app", codec: "libx264", product: "Jellyfin Web", evidence: SourceEvidence{KeyframeGap: 5 * time.Second}, plays: true, copied: true, lines: 1},
 		{name: "always converted", codec: "libx264", convert: true},
 	} {
@@ -120,9 +121,6 @@ func TestAFullServerCopiesWhatNeedsNoEncoder(t *testing.T) {
 			}
 			tc.evidence.Media = time.Minute
 			s.noteSourceEvidence(c.ID, c.StreamSources[0], tc.evidence)
-			if !s.preferSteadyAtTune(c, broadcastKey{channelID: c.ID}) {
-				t.Fatal("the channel would be copied anyway")
-			}
 			busy, err := spy.ReserveChannelEncoder(t.Context(), transcode.ChannelWork{Codec: "h264", Height: 720, FPSNum: 25, FPSDen: 1}, "")
 			if err != nil {
 				t.Fatal(err)
@@ -136,6 +134,8 @@ func TestAFullServerCopiesWhatNeedsNoEncoder(t *testing.T) {
 				s.sessions[recording.info.ID] = recording
 				s.mu.Unlock()
 				rec := &dvrRecorder{d: s.recorder, userID: 2}
+				rec.running.Store(true)
+				recording.recorder = rec
 				rec.session.Store(&recording.info.ID)
 				s.recorder.mu.Lock()
 				s.recorder.active["job"] = rec
@@ -160,14 +160,18 @@ func TestAFullServerCopiesWhatNeedsNoEncoder(t *testing.T) {
 			if err == nil {
 				defer s.Stop(context.Background(), info.ID, owner)
 				requests, encoders := spy.snapshot()
-				if encoders != 0 || len(requests) == 0 || requests[len(requests)-1].Decision.VideoCopy != tc.copied {
+				if relayed := len(requests) > 0; tc.copied && (encoders != 0 || !relayed || !requests[len(requests)-1].Decision.VideoCopy) ||
+					!tc.copied && encoders == 0 && (!relayed || requests[len(requests)-1].Decision.VideoCopy) {
 					t.Fatalf("%d encoders of the shared output, then %+v", encoders, requests)
 				}
 			}
 			if got := lines.Load(); tc.lines > 0 && got != tc.lines || !tc.plays && got > tc.lines {
 				t.Fatalf("%d lines opened at the provider", got)
 			}
-			if recording != nil && recording.isClosed() == tc.copied {
+			if tc.recording && err != nil && !errors.As(err, new(*core.RecordingHoldsError)) {
+				t.Fatalf("the viewer isn't told of the recording: %v", err)
+			}
+			if recording != nil && recording.isClosed() {
 				t.Fatalf("the recording ended: %v", recording.isClosed())
 			}
 		})
@@ -271,8 +275,9 @@ func TestARefusedOpeningGivesItsEncoderBack(t *testing.T) {
 
 var tvBox = core.ClientCaps{VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}, HLSContainers: []string{"mpegts"}}
 
-// oneLineChannel is a channel of an account that allows a single line.
-func oneLineChannel(t *testing.T, codec string, limit int, history bool) (*Service, Channel, *transcode.Manager, *providerLines) {
+// oneLineChannel is a channel of an account that allows a single line. The owner may have
+// it always converted.
+func oneLineChannel(t *testing.T, codec string, limit int, always bool) (*Service, Channel, *transcode.Manager, *providerLines) {
 	t.Helper()
 	up, lines := slowKeyProvider(t, codec)
 	m := encoders(t, limit)
@@ -295,8 +300,11 @@ func oneLineChannel(t *testing.T, codec string, limit int, history bool) (*Servi
 	if err := normalizeStreamSources(&c); err != nil {
 		t.Fatal(err)
 	}
-	if history {
-		s.noteSourceEvidence(c.ID, c.StreamSources[0], SourceEvidence{Media: time.Minute, KeyframeGap: 5 * time.Second})
+	if always {
+		c.Transcode = true
+		if c, err = s.SaveChannel(t.Context(), c); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return s, c, m, lines
 }
@@ -312,19 +320,20 @@ func firstPlaylist(t *testing.T, s *Service, id string, u *core.User) int {
 // other's start and joins it: both see the channel over one line, and no recording ends.
 func TestTwoPressesShareTheLastEncoder(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		codec   string
-		history bool
-		limit   int
+		name     string
+		codec    string
+		always   bool
+		limit    int
+		encoders int
 	}{
-		{"H.264", "libx264", true, 1},
-		{"a picture they can't take", "mpeg2video", true, 1},
-		{"found out by the direct start", "mpeg2video", false, 1},
-		{"room for both", "libx264", true, 2},
+		{"always converted", "libx264", true, 1, 1},
+		{"a picture they can't take", "mpeg2video", false, 1, 1},
+		{"room for both", "libx264", true, 2, 1},
+		{"a picture they can take", "libx264", false, 1, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			s, c, m, lines := oneLineChannel(t, tc.codec, tc.limit, tc.history)
+			s, c, m, lines := oneLineChannel(t, tc.codec, tc.limit, tc.always)
 			recording := &session{info: SessionInfo{ID: "recording", UserID: 9}, ready: true, ctx: t.Context(), cancel: func() {},
 				owned: &ownedLease{tl: newSyntheticRelayTimeline(time.Now, 2*time.Second), relay: &relayProducer{}, release: func() {}}}
 			s.mu.Lock()
@@ -364,7 +373,7 @@ func TestTwoPressesShareTheLastEncoder(t *testing.T) {
 					t.Fatalf("viewer %d got %d", i, code)
 				}
 			}
-			if lines.most.Load() != 1 || m.EncodingCount() != 1 || recording.isClosed() {
+			if lines.most.Load() != 1 || m.EncodingCount() != tc.encoders || recording.isClosed() {
 				t.Fatalf("%d lines at once, %d encoders, recording ended %v", lines.most.Load(), m.EncodingCount(), recording.isClosed())
 			}
 			s.steadyStartMu.Lock()
@@ -392,14 +401,11 @@ func TestAPressAfterALeftOnePlays(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			s, c, m, lines := oneLineChannel(t, "libx264", 1, true)
+			codec := "mpeg2video" // these viewers can't take it
 			if tc.always {
-				c.Transcode = true
-				var err error
-				if c, err = s.SaveChannel(t.Context(), c); err != nil {
-					t.Fatal(err)
-				}
+				codec = "libx264"
 			}
+			s, c, m, lines := oneLineChannel(t, codec, 1, tc.always)
 			u, caps := &core.User{ID: 2}, tvBox
 			if !tc.nameless {
 				caps.ClientID = "tv"
@@ -449,7 +455,12 @@ func TestAPressAfterALeftOnePlays(t *testing.T) {
 // Another size of a running channel needs an encoder of its own. Without one it is
 // copied from the line that is open already.
 func TestAnotherSizeWithoutAnEncoderSharesTheLine(t *testing.T) {
-	s, c, _, lines := oneLineChannel(t, "libx264", 1, true)
+	s, c, m, lines := oneLineChannel(t, "libx264", 1, false)
+	busy, err := m.ReserveChannelEncoder(t.Context(), transcode.ChannelWork{Codec: "h264", Height: 720, FPSNum: 25, FPSDen: 1}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.Release()
 	for i, height := range []int{0, 360} {
 		caps, u := tvBox, &core.User{ID: int64(i + 2)}
 		caps.ClientID, caps.MaxHeight = "tv"+string(rune('a'+i)), height
@@ -466,20 +477,51 @@ func TestAnotherSizeWithoutAnEncoderSharesTheLine(t *testing.T) {
 	}
 }
 
+// A web page gets no damaged piece of a copy and leaves it sooner than a TV (webPlayer), so
+// the two never share an output. They share the provider's line below it.
+func TestAWebPageAndATVShareTheLineNotTheOutput(t *testing.T) {
+	s, c, _, lines := oneLineChannel(t, "libx264", 1, false)
+	page := tvBox
+	page.Product = "Jellyfin Web"
+	for i, caps := range []core.ClientCaps{tvBox, page} {
+		u := &core.User{ID: int64(i + 2)}
+		caps.ClientID = fmt.Sprint("viewer-", i)
+		info, err := s.Tune(t.Context(), u, c.ID, caps)
+		if err != nil {
+			t.Fatalf("viewer %d: %v", i, err)
+		}
+		if code := firstPlaylist(t, s, info.ID, u); code != http.StatusOK {
+			t.Fatalf("viewer %d got %d", i, code)
+		}
+	}
+	web := map[bool]int{}
+	s.direct.mu.Lock()
+	for _, sh := range s.direct.relays {
+		web[sh.p.web] += sh.refs
+	}
+	s.direct.mu.Unlock()
+	if web[false] != 1 || web[true] != 1 {
+		t.Fatalf("viewers per sort of output: %v", web)
+	}
+	if lines.Load() != 1 {
+		t.Fatalf("%d lines opened", lines.Load())
+	}
+}
+
 // The output of somebody who watches ends, and its encoder goes to another. The
 // refusal holds for that moment only: the picture is back without a new press.
 func TestAViewerComesBackOnceAnEncoderIsFree(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		codec   string
-		history bool
+		name   string
+		codec  string
+		always bool
 	}{
-		{"converted at once", "libx264", true},
+		{"always converted", "libx264", true},
 		{"converted after the direct start", "mpeg2video", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			s, c, m, _ := oneLineChannel(t, tc.codec, 1, tc.history)
+			s, c, m, _ := oneLineChannel(t, tc.codec, 1, tc.always)
 			u := &core.User{ID: 2}
 			info, err := s.Tune(t.Context(), u, c.ID, tvBox)
 			if err != nil {
@@ -513,7 +555,7 @@ func TestAViewerComesBackOnceAnEncoderIsFree(t *testing.T) {
 				defer ss.mu.Unlock()
 				return ss.rejoinErr
 			}
-			if err := rejoin(); !errors.Is(err, errSteadyRefused) {
+			if err := rejoin(); !errors.Is(err, errSteadyRefused) && !errors.Is(err, transcode.ErrTooManyTranscodes) {
 				t.Fatalf("without an encoder: %v", err)
 			}
 			busy.Release()

@@ -4,23 +4,20 @@ import (
 	"context"
 	"errors"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
-// Direct decisions from a source's history (D's decaying source evidence)
-// and the mid-session hand-off of a Direct relay to Steady.
+// What a source's history tells the owner, how long a copy's pieces are, and the
+// mid-session hand-off of a Direct relay to Steady. The history converts no start:
+// every start copies what the viewer can take, and what breaks in it converts it.
 
 const (
-	// historyDamagePerHour is the damage rate (decode errors in copy
-	// segments, transport errors at the tap) at which a source's next relay
-	// starts re-encoded: copy hands damage straight to the player.
+	// historyDamagePerHour is the damage rate at which source reports speak of damage.
 	historyDamagePerHour = 1.0
 	// historyKeyframeGap marks long GOPs in source reports.
 	historyKeyframeGap = 4 * time.Second
@@ -32,63 +29,6 @@ const (
 	// steadyRetry is how long a refused hand-off waits before asking again.
 	steadyRetry = 2 * time.Minute
 )
-
-// historyStart reports the evidence that asks a Direct relay of this source
-// to start re-encoded, or "" when copy is fine.
-func (s *Service) historyStart(channelID string, src StreamSource) string {
-	h, ok := s.sourceHistory(channelID, src)
-	if !ok {
-		return ""
-	}
-	switch {
-	case h.DamageEvents > 0 && h.DamagePerHour() >= historyDamagePerHour:
-		return "damage"
-	case h.MaxKeyframeGap() >= historyKeyframeGap:
-		return "keyframe"
-	}
-	return ""
-}
-
-// historyDecision turns a copy decision into a re-encode when the source's
-// history says copy would fail; evidence is "" when it stays as it was.
-func (s *Service) historyDecision(ss *session, info core.MediaInfo, dec core.Decision, cut time.Duration) (core.Decision, string) {
-	if ss.copyFirst || !dec.VideoCopy || !s.o.OperatorPolicy.Allows(operatorpolicy.VideoEncode) {
-		return dec, ""
-	}
-	ev := s.historyStart(ss.info.Channel.ID, ss.inputSource)
-	if ev == "keyframe" && keyframeRelayOpening(info) {
-		// A measured gap within the copy budget can use a larger fixed target.
-		// Old history sometimes measured elapsed wall time between muxer cuts.
-		gop := s.relayCopyGOP(ss, info)
-		if gop > 0 && gop+cut <= relayCopyTargetLimit {
-			ev = ""
-		}
-	}
-	if ev == "" {
-		return dec, ""
-	}
-	tc := s.transcoder()
-	caps := relayCaps(ss.caps)
-	opts := liveAudioOptions(info, caps)
-	next := tc.Decide(info, caps, opts)
-	if ss.caps.Protocol == "vela" && next.EncodesVideo(info) && next.VideoCodec == "hevc" &&
-		transcode.OutputDynamicRange(info, next) == "sdr" && caps.SupportsVideo("h264") &&
-		(len(caps.TranscodeVideoCodecs) == 0 || slices.Contains(caps.TranscodeVideoCodecs, "h264")) {
-		// A history-driven encode already has to decode a problematic
-		// stream. Use AVC for SDR when available so a software fallback
-		// does not also have to encode HEVC at live speed.
-		caps.TranscodeVideoCodecs = []string{"h264"}
-		alternate := tc.Decide(info, caps, opts)
-		if alternate.EncodesVideo(info) && alternate.VideoCodec == "h264" {
-			next = alternate
-		}
-	}
-	if next.VideoCopy {
-		return dec, ""
-	}
-	next.Container = dec.Container
-	return next, ev
-}
 
 // relayCopyGOP uses the current tap's cadence, falling back to a matching
 // probe until the tap has seen enough keyframes to measure it.
@@ -128,8 +68,7 @@ func (s *Service) relayCopyTarget(ss *session, info core.MediaInfo, cut time.Dur
 	return ((target + time.Second - 1) / time.Second) * time.Second
 }
 
-// LearnedSourceHealth is the owner-facing summary of a source's history: the
-// media evidence behind how Ether starts it. Only what is present is set.
+// LearnedSourceHealth is the owner-facing summary of a source's history. Only what is present is set.
 type LearnedSourceHealth struct {
 	// Damage: picture or sound damage seen recently.
 	Damage bool `json:"damage,omitempty"`
@@ -139,8 +78,6 @@ type LearnedSourceHealth struct {
 	StallsPerHour int `json:"stallsPerHour,omitempty"`
 	// FormatChanges recently seen (program or codec changes).
 	FormatChanges int `json:"formatChanges,omitempty"`
-	// StartsConverted: a direct tune of this source starts re-encoded.
-	StartsConverted bool `json:"startsConverted,omitempty"`
 }
 
 // learnedHealth summarises a source's history for the owner, or nil when
@@ -150,13 +87,11 @@ func (s *Service) learnedHealth(channelID string, src StreamSource) *LearnedSour
 	if !ok {
 		return nil
 	}
-	ev := s.historyStart(channelID, src)
 	l := LearnedSourceHealth{
-		Damage:          h.DamageEvents > 0 && h.DamagePerHour() >= historyDamagePerHour,
-		LongGOP:         h.MaxKeyframeGap() >= historyKeyframeGap,
-		StallsPerHour:   int(h.StallsPerHour() + 0.5),
-		FormatChanges:   int(h.FormatChanges),
-		StartsConverted: ev != "",
+		Damage:        h.DamageEvents > 0 && h.DamagePerHour() >= historyDamagePerHour,
+		LongGOP:       h.MaxKeyframeGap() >= historyKeyframeGap,
+		StallsPerHour: int(h.StallsPerHour() + 0.5),
+		FormatChanges: int(h.FormatChanges),
 	}
 	if l == (LearnedSourceHealth{}) {
 		return nil
@@ -250,6 +185,8 @@ func (p *relayProducer) wantSteady(ctx context.Context, class string) {
 	}()
 }
 
+var errSilentReplacement = errors.New("livetv: replacement received pictures but encoded none")
+
 // step asks the producer once for new segments. A new encoder answers at its
 // first one, or after 30 s without any, and the run loop would not see a ready
 // Steady feed before that: the feed ends this wait.
@@ -261,14 +198,35 @@ func (p *relayProducer) step(ctx context.Context, in *hlsIngest) (bool, error) {
 		p.mu.Unlock()
 		return false, nil
 	}
+	// A replacement's playlist can block longer than the viewer's
+	// supply of media. Look at what the encoder was actually given
+	// before treating an empty playlist as a dead converter.
+	report, reports := p.hls.(interface{ Progress() transcode.Progress })
+	check := reports && !p.openedMedia && !p.retriedEncoder && p.steady == nil &&
+		p.dec.EncodesVideo(p.info) && p.tl.started()
+	from, cut := p.inputFrom, p.cut
 	p.endWait = end
 	p.mu.Unlock()
+	// Once frames appear, let the normal playlist wait finish. Repeated
+	// early returns would expose a slow encoder to the no-segment watchdog.
+	check = check && report.Progress().Frame == 0
+	if check {
+		var cancel context.CancelFunc
+		wait, cancel = context.WithTimeout(wait, max(relayStartWait, 2*cut))
+		defer cancel()
+	}
 	progress, err := in.step(wait)
 	p.mu.Lock()
 	p.endWait = nil
 	p.mu.Unlock()
 	if wait.Err() != nil && ctx.Err() == nil {
 		err = nil // the wait ended, not the producer
+		if check && !progress && errors.Is(wait.Err(), context.DeadlineExceeded) {
+			media, first := p.s.inputGiven(p.inputSession())(from)
+			if media >= cut && !first.IsZero() && time.Since(first) >= cut && report.Progress().Frame == 0 {
+				err = errSilentReplacement
+			}
+		}
 	}
 	return progress, err
 }

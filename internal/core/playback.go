@@ -171,6 +171,8 @@ type HLSRequest struct {
 	// SoftSubtitleStream, when set, asks the encoder to expose this embedded
 	// text stream as ASS alongside its ordinary media output.
 	SoftSubtitleStream *int
+	// SelectedSubtitle is the viewer selection, including out-of-band text.
+	SelectedSubtitle *int `json:"-"`
 	// TextSubtitleStreams tees embedded text tracks from the HLS video input.
 	TextSubtitleStreams []int `json:",omitempty"`
 	// TextSubtitleSource is the host-verified file revision for durable cue windows.
@@ -421,6 +423,9 @@ type PlaySession struct {
 	// VelaLive contains accepted player telemetry for the Plex projection.
 	VelaLive   *VelaLivePlayback `json:"-"`
 	LiveGenres string            `json:"-"` // Normalized guide genres when the channel was tuned.
+	// LiveHistoryPart distinguishes the active portions of a live URL that
+	// survived an idle release. The frontend still uses the public play ID.
+	LiveHistoryPart string `json:"-"`
 	// InputFailure is the last source or encoder failure that interrupted this play.
 	InputFailure string `json:"-"`
 	// DeliveredOutput describes the most recent output that served media.
@@ -479,6 +484,8 @@ type PlaySession struct {
 	// Status for the admin dashboard and /status/sessions, filled on the
 	// snapshots Playback returns.
 	TitleName        string       // "Movie (2024)" or "Show - S01E02 - Episode"
+	MediaClass       MediaClass   `json:"mediaClass,omitempty"`
+	PluginName       string       `json:"pluginName,omitempty"`
 	LiveChannel      *LiveChannel `json:"liveChannel,omitempty"` // selected channel, including when programme metadata is available
 	Username         string       // user display name
 	Client           ClientCaps   // the client's product, device and limits
@@ -533,11 +540,7 @@ type PlaySession struct {
 	PlayedTo time.Duration `json:"playedTo,omitempty"`
 	// OutputWatched is confirmed playhead advance on the current delivery.
 	OutputWatched time.Duration `json:"-"`
-	// OutputConfirmedAt is when this delivery first reached StartupSuccessProgress.
-	OutputConfirmedAt time.Time `json:"-"`
-	Failovers         int       // mid-stream release swaps so far
-	// StartupDeliveryInterrupted records source trouble during the attempt.
-	StartupDeliveryInterrupted bool `json:"-"`
+	Failovers     int           // mid-stream release swaps so far
 	// Origin names where the current release streams from: "Usenet" or the
 	// debrid service, such as "Real-Debrid" (additive).
 	Origin        string `json:"origin,omitempty"`
@@ -681,6 +684,19 @@ func (s *PlaySession) SourcePosition(client time.Duration) time.Duration {
 		return client
 	}
 	return client + s.SegmentStart
+}
+
+// SourceResumePosition starts at the beginning if a saved resume point is
+// beyond the end of a source whose playback clock was repaired.
+func (s *PlaySession) SourceResumePosition(client time.Duration) time.Duration {
+	if s != nil {
+		if source, ok := s.Source.(interface{ PlaybackPositionLimit() time.Duration }); ok {
+			if end := source.PlaybackPositionLimit(); end > 0 && client >= end {
+				client = 0
+			}
+		}
+	}
+	return s.SourcePosition(client)
 }
 
 type playbackProbeKey struct{}

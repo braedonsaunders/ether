@@ -1846,7 +1846,7 @@ func (i *instance) children(w http.ResponseWriter, r *http.Request) {
 		query.After = cur.PersonalAfter
 		query.Offset = 0
 	}
-	p, e := i.host.Experience.Children(r.Context(), v, requestDevice(r), k, query)
+	p, e := i.titleChildren(r, v, k, query)
 	if e != nil {
 		fail(w, e, r)
 		return

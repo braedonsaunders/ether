@@ -68,6 +68,10 @@ type PrewarmOptions struct {
 	// MetadataOnly prepares tracks for an opened detail page without
 	// prefetching the playback window.
 	MetadataOnly bool `json:"-"`
+	// Reweigh, if set, has the title prepared only if Auto takes another copy than the
+	// one that was played last or is prepared. It is told at the end whether Auto
+	// kept that one.
+	Reweigh func(kept bool) `json:"-"`
 	// ExactVersion is a version explicitly selected for tap-time preparation.
 	ExactVersion string `json:"-"`
 }
@@ -79,6 +83,12 @@ type PrewarmOptions struct {
 // scheduled (false when skipped by budgets or already warm).
 type Prewarmer interface {
 	Prewarm(ctx context.Context, user *User, key RatingKey, caps ClientCaps, opts PrewarmOptions) bool
+}
+
+// PlayedPage is a title page that shows the copy played last.
+type PlayedPage struct {
+	Refilled     <-chan struct{} // the end of the search the page started, if any
+	ShowsAnother bool            // the page describes Auto by another copy
 }
 
 // PrewarmAdmission distinguishes newly scheduled work from existing

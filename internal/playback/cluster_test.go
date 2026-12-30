@@ -176,6 +176,61 @@ func TestClusterServerLimitAndLiveTVUnits(t *testing.T) {
 	}
 }
 
+// A claim admitted while a heartbeat is under way is not among the rows that
+// heartbeat may delete, so no other node admits past the limit.
+func TestClusterHeartbeatKeepsAClaimAdmittedMeanwhile(t *testing.T) {
+	a, b, _ := twoNodes(t, func(h *harness, o *Options) {
+		h.cfg.Server.MaxStreams = 4
+		o.SessionHeartbeat = time.Hour
+	})
+	ctx := context.Background()
+	begin := func(u *core.User, client, group string) {
+		t.Helper()
+		if err := b.m.BeginChannel(u, defaultCaps(client), group); err != nil {
+			t.Fatal(err)
+		}
+	}
+	begin(friend, "iptv", "0123456789abcdef0123456789abcdef")
+	var once sync.Once
+	b.m.deps.DescribeGroup = func(string) *core.PlaySession {
+		// The heartbeat is listing what this node holds and has written
+		// nothing yet.
+		once.Do(func() {
+			begin(owner, "iptv2", "fedcba9876543210fedcba9876543210")
+			for _, kind := range []string{unitPending, unitUsenetClaim} {
+				claim := unitRow{id: "starting-" + kind, user: friend.ID, client: kind, kind: kind}
+				id := identity{userID: friend.ID, clientID: kind, key: movie2}
+				if err := b.m.reg.admit(ctx, friend, id, claim, 0, 0, 0, 4); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+		return nil
+	}
+	if err := b.m.reg.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{
+		groupID("0123456789abcdef0123456789abcdef"), groupID("fedcba9876543210fedcba9876543210"),
+		"starting-" + unitPending, "starting-" + unitUsenetClaim,
+	} {
+		var n int
+		if err := b.m.reg.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM playback_live_sessions WHERE id=?`, id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Errorf("claim %s was deleted by the heartbeat it was admitted during", id)
+		}
+	}
+	// Two channels and one starting Play, and one more fills the server.
+	if err := a.m.BeginChannel(owner, defaultCaps("tv"), "11111111111111111111111111111111"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.m.Prepare(ctx, friend, movie3, defaultCaps("other")); !errors.Is(err, core.ErrStreamLimit) {
+		t.Fatalf("server limit exceeded across nodes: %v", err)
+	}
+}
+
 func TestClusterAdmissionIsAtomic(t *testing.T) {
 	a, b, _ := twoNodes(t, func(h *harness, o *Options) { h.cfg.Server.MaxStreams = 1 })
 	groups := []string{

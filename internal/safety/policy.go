@@ -124,6 +124,8 @@ type OwnerTagSource interface {
 }
 
 type Service struct {
+	daily                 sync.Map // last totals read by EnforceLimits, by viewer
+	offline               sync.Map // viewer -> unwritten watch interval
 	ownerTags             OwnerTagSource
 	pluginAncestors       PluginAncestors
 	ownerCollectionLabels bool

@@ -74,7 +74,7 @@ func (p *scheduleBroadcastPlanner) tellEndLocked(plan broadcastPlan, end, now ti
 	}
 	if p.toldEnd != plan.id && !p.shownLonger(plan.airing, end) {
 		p.toldEnd = plan.id
-		p.s.programmeEnds(p.s.forViewer(p.channel, &p.user), plan.airing, end)
+		p.s.programmeEnds(p.s.forViewer(p.air(), &p.user), plan.airing, end)
 	}
 }
 
@@ -88,7 +88,7 @@ func (p *scheduleBroadcastPlanner) tailPlan(id string) (broadcastPlan, bool) {
 		id: tail.id, start: tail.start, end: tail.end,
 		element: "break", interstitial: true, liveMoment: true,
 		open: func(ctx context.Context) (transcode.Decoder, func(), error) {
-			c := p.s.personalChannel(ctx, p.channel, &p.user)
+			c := p.s.personalChannel(ctx, p.air(), &p.user)
 			request := p.s.clipRequest(c, fill)
 			if decoder, release, err := p.s.openGraphicsDecoder(ctx, p.runner, request, p.format, true); err == nil {
 				return decoder, release, nil

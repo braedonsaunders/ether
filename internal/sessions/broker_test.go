@@ -298,7 +298,12 @@ func (s *fakeMediaSession) ServeMedia(w http.ResponseWriter, _ *http.Request, re
 	_, _ = fmt.Fprintf(w, "dash-%d-%d", rep, n)
 }
 
-type fakeMediaTranscoder struct{ sessions map[string]*fakeMediaSession }
+// The broker asks for and stops encodes from several goroutines, as the real
+// manager allows, so the fake guards its map too.
+type fakeMediaTranscoder struct {
+	mu       sync.Mutex
+	sessions map[string]*fakeMediaSession
+}
 
 func (f *fakeMediaTranscoder) Probe(context.Context, string) (*core.MediaInfo, error) {
 	return nil, core.ErrNotAvailable
@@ -316,17 +321,25 @@ func (f *fakeMediaTranscoder) Decide(info core.MediaInfo, caps core.ClientCaps, 
 }
 func (f *fakeMediaTranscoder) StartHLS(_ context.Context, r core.HLSRequest) (core.HLSSession, error) {
 	s := &fakeMediaSession{id: r.SessionID, protocol: r.Protocol}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.sessions[r.SessionID] = s
 	return s, nil
 }
 func (f *fakeMediaTranscoder) Session(id string) (core.HLSSession, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	s, ok := f.sessions[id]
 	if !ok {
 		return nil, false
 	}
 	return s, true
 }
-func (f *fakeMediaTranscoder) Stop(id string)        { delete(f.sessions, id) }
+func (f *fakeMediaTranscoder) Stop(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.sessions, id)
+}
 func (f *fakeMediaTranscoder) HWAccel() core.HWAccel { return core.HWAccel{} }
 func TestBrokerSegmentedMedia(t *testing.T) {
 	ctx := context.Background()

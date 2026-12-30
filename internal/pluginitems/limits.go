@@ -29,6 +29,8 @@ const (
 	MaxFTSTextBytes       = 8 << 10
 	DefaultBrowseLimit    = 200
 	MaxBrowseLimit        = 1000
+	// MaxFacetValues bounds one field's value list, the most used first.
+	MaxFacetValues = 1000
 	// MaxBrowseFacetValues bounds the total facet values across the
 	// any/all/none facet maps and anyGroups of one browse or search query,
 	// so the generated indexed predicates stay bounded.

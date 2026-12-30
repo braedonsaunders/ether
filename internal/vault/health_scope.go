@@ -146,11 +146,47 @@ func (v *library) MarkCheckedHealthIfUnchanged(ctx context.Context, observed Ent
 	if !v.scopeCurrent(scope) {
 		return false, nil
 	}
-	var healthAt int64
-	if !observed.HealthAt.IsZero() {
-		healthAt = observed.HealthAt.Unix()
+	return v.markScoped(ctx, observed.Key, h, scope, `(health<>? OR health_at<>? OR outcome_scope<>?)`, observed.Health, observed.healthTime(), observed.Scope)
+}
+
+func (e Entry) healthTime() int64 {
+	if e.HealthAt.IsZero() {
+		return 0
 	}
-	return v.markScoped(ctx, observed.Key, h, scope, `(health<>? OR health_at<>? OR outcome_scope<>?)`, observed.Health, healthAt, observed.Scope)
+	return e.HealthAt.Unix()
+}
+
+// RetireMissing rechecks the file under the same lock as Put. A restore can
+// leave every health field unchanged. A local miss on a cluster says nothing
+// about another node's copy.
+func RetireMissing(ctx context.Context, s Store, e Entry) (bool, error) {
+	v, ok := s.(*library)
+	if !ok || e.Health == HealthDead {
+		return false, nil
+	}
+	var retired bool
+	err := v.write(ctx, func(tx *sql.Tx) error {
+		l, err := v.loc(ctx, tx, e.Key)
+		if err != nil {
+			return err
+		}
+		if _, err := v.read(l); !errors.Is(err, ErrPayloadMissing) {
+			return err
+		}
+		r, err := tx.ExecContext(ctx, `UPDATE vault_releases SET health=?,health_at=?,outcome_scope='',dead_looks=0
+			WHERE key=? AND dead=0 AND health=? AND health_at=? AND outcome_scope=?`,
+			HealthDead, v.Now().Unix(), e.Key, e.Health, e.healthTime(), e.Scope)
+		if err != nil {
+			return err
+		}
+		n, err := r.RowsAffected()
+		retired = n == 1
+		return err
+	})
+	if err == nil && retired {
+		v.healthChanged(ctx, e.Key, HealthDead)
+	}
+	return retired, err
 }
 
 // MarkPlaybackMissing records a missing article seen mid-play: Dead with

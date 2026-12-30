@@ -39,6 +39,12 @@ func (c *Catalog) saveDetailList(ctx context.Context, source string, id int64, n
 		}
 		c.stampListMirrored(list)
 	}
+	// Summary upserts preserve detailed rows: link those movies too.
+	if source == "collection" && id > 0 && len(items) > 0 {
+		if err := c.linkCollectionParts(ctx, id, name, keyList(items)); err != nil {
+			return err
+		}
+	}
 	_, err = c.db.ExecContext(ctx, `INSERT INTO catalog_detail_lists(source,id,fetched_at,name,items) VALUES(?,?,?,?,?)
 		ON CONFLICT(source,id) DO UPDATE SET fetched_at=excluded.fetched_at, name=excluded.name, items=excluded.items`,
 		source, id, c.now().Unix(), name, ratingKeyJSON(keyList(items)))

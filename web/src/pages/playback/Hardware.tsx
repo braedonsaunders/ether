@@ -11,6 +11,7 @@ import { ResponsiveTable } from "../../components/PagedTable";
 import { StatusDot } from "../../components/status";
 import { msg, t, tn } from "../../i18n";
 import { apiFetch } from "../../lib/api";
+import { relativeTime } from "../../lib/format";
 import { useAsync, useInterval, useMediaQuery, type AsyncState } from "../../lib/hooks";
 import { codecLabel, encodeCodecs } from "./hardwareCodecs";
 import { Disclosure } from "./PrerollParts";
@@ -88,9 +89,11 @@ export type Hardware = {
     codec: string;
     profile?: string;
     pixelFormat?: string;
+    variant?: string;
     supported: boolean;
     testing: boolean;
     reason?: string;
+    checkedAt?: string;
   }[];
   toneMap?: string[];
   colour?: string[];
@@ -306,6 +309,34 @@ function ToneMapping({ data }: { data: Hardware }) {
   );
 }
 
+type HardwareVerdict = NonNullable<Hardware["hardwareVerdicts"]>[number];
+
+function CapabilityFormat({ verdict }: { verdict: HardwareVerdict }) {
+  return (
+    <span className="block wrap-anywhere text-xs">
+      {[verdict.codec, verdict.profile, verdict.pixelFormat, verdict.variant]
+        .filter(Boolean)
+        .join(" ")}
+      {verdict.reason ? <span className="mt-0.5 block text-fg-muted">{verdict.reason}</span> : null}
+      {verdict.checkedAt ? (
+        <span className="mt-0.5 block text-fg-muted">
+          {t("Checked {when}", { when: relativeTime(verdict.checkedAt) })}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+function CapabilityResult({ verdict }: { verdict: HardwareVerdict }) {
+  const pending = verdict.testing && !verdict.reason;
+  return (
+    <span className="inline-flex items-baseline gap-1.5 wrap-anywhere text-xs">
+      <StatusDot level={pending ? "warn" : verdict.supported ? "ok" : "off"} className="size-2" />
+      {pending ? t("Checking…") : verdict.supported ? t("Available") : t("Unavailable")}
+    </span>
+  );
+}
+
 function CapabilityTests({ verdicts }: { verdicts: NonNullable<Hardware["hardwareVerdicts"]> }) {
   const isPhone = useMediaQuery("(max-width: 767px)");
   return (
@@ -330,34 +361,13 @@ function CapabilityTests({ verdicts }: { verdicts: NonNullable<Hardware["hardwar
                 key: "result",
                 header: t("Result"),
                 mobileRole: "badge",
-                cell: (verdict) => (
-                  <span className="inline-flex items-baseline gap-1.5 text-xs">
-                    <StatusDot
-                      level={verdict.testing ? "warn" : verdict.supported ? "ok" : "off"}
-                      className="size-2"
-                    />
-                    {verdict.testing
-                      ? t("Checking…")
-                      : verdict.supported
-                        ? t("Available")
-                        : t("Unavailable")}
-                  </span>
-                ),
+                cell: (verdict) => <CapabilityResult verdict={verdict} />,
               },
               {
                 key: "format",
                 header: t("Format"),
                 mobileRole: "meta",
-                cell: (verdict) => (
-                  <span className="block wrap-anywhere text-xs">
-                    {[verdict.codec, verdict.profile, verdict.pixelFormat]
-                      .filter(Boolean)
-                      .join(" ")}
-                    {verdict.reason ? (
-                      <span className="mt-0.5 block text-fg-muted">{verdict.reason}</span>
-                    ) : null}
-                  </span>
-                ),
+                cell: (verdict) => <CapabilityFormat verdict={verdict} />,
               },
             ]}
           />
@@ -386,25 +396,10 @@ function CapabilityTests({ verdicts }: { verdicts: NonNullable<Hardware["hardwar
                         : t("Hardware tone mapping")}
                     </td>
                     <td className="wrap-anywhere py-2 pe-2">
-                      {[verdict.codec, verdict.profile, verdict.pixelFormat]
-                        .filter(Boolean)
-                        .join(" ")}
-                      {verdict.reason ? (
-                        <p className="mt-0.5 text-fg-muted">{verdict.reason}</p>
-                      ) : null}
+                      <CapabilityFormat verdict={verdict} />
                     </td>
                     <td className="py-2">
-                      <span className="inline-flex items-baseline gap-1.5 wrap-anywhere">
-                        <StatusDot
-                          level={verdict.testing ? "warn" : verdict.supported ? "ok" : "off"}
-                          className="size-2"
-                        />
-                        {verdict.testing
-                          ? t("Checking…")
-                          : verdict.supported
-                            ? t("Available")
-                            : t("Unavailable")}
-                      </span>
+                      <CapabilityResult verdict={verdict} />
                     </td>
                   </tr>
                 ))}

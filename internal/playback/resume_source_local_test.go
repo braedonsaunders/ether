@@ -114,8 +114,8 @@ func TestHalfWatchedFilmGoesOnInTheOwnFile(t *testing.T) {
 }
 
 // The own file opens but breaks in the middle, and the copy goes on. The next
-// Play goes on with the copy as well. Later the file gets another chance.
-func TestOwnFileThatBrokeStaysOut(t *testing.T) {
+// Play asks the file again.
+func TestOwnFileThatBrokeGetsAnotherPlay(t *testing.T) {
 	const length = 112 * time.Minute
 	local := mkv("local:1", 100_000, length)
 	h := newHarness(t, []*fakeRelease{mkv("net", 90_000, length), local}, []string{"net"})
@@ -152,7 +152,6 @@ func TestOwnFileThatBrokeStaysOut(t *testing.T) {
 	}
 	stop(ps)
 
-	stop(play("net"))
-	h.clock.Advance(stalePreferTTL + time.Minute)
+	local.setFail(0, 0, nil)
 	play("local:1")
 }

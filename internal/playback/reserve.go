@@ -666,7 +666,7 @@ func (m *Manager) prepareSpeedAlternate(g *generation) {
 				return
 			}
 			if err := m.warmAlternateWindow(ctx, g, prepared); err != nil {
-				m.rememberOpenFailure(s, prepared.res.Release, err)
+				m.rememberOpenFailure(ctx, s, prepared.res.Release, err)
 				return
 			}
 		}

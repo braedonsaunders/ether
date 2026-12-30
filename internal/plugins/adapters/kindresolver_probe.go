@@ -9,7 +9,6 @@ import (
 	"io"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/kindstream"
@@ -258,14 +257,10 @@ func (r *KindResolver) ProbeMedia(ctx context.Context, pluginID string, src core
 	defer cancel()
 	pctx = core.WithIndexerPurpose(pctx, core.IndexerPurposeAvailability)
 
-	var allowHost func(string) bool
+	var allowHost kindstream.HostCheck
 	var secretFn func(context.Context, string) (string, error)
 	if r.mgr != nil {
-		allowHost = func(host string) bool {
-			hctx, hcancel := context.WithTimeout(pctx, 5*time.Second)
-			defer hcancel()
-			return r.mgr.AllowNetworkHost(hctx, pluginID, host)
-		}
+		allowHost = r.sourceHostCheck(pctx, pluginID)
 		host := r.mgr.HostFor(pluginID)
 		secretFn = func(sctx context.Context, name string) (string, error) {
 			return host.SecretGet(sctx, name)

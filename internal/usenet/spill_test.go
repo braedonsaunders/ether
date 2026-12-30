@@ -150,7 +150,7 @@ func TestAMeteredAccountOnlyBringsWhatTheOthersLack(t *testing.T) {
 			bp := block.Provider("block", 4)
 			bp.Priority, bp.Backfill, bp.Metered = 1, tc.backfill, tc.metered
 			f := newFetcher(t, []config.UsenetProvider{s.Provider("primary", 1), bp}, Options{})
-			stalls := core.WithUsenetThroughputRoute(t.Context(), core.UsenetThroughputRoute{PreferBackup: true, Starting: true, AllowBackfill: true})
+			stalls := core.WithUsenetThroughputRoute(t.Context(), core.UsenetThroughputRoute{Borrow: true, AllowBackfill: true})
 			release := hold(t, poolFor(t, f, "primary"), core.PriorityLive, 1)
 			done := make(chan error, 1)
 			go func() {

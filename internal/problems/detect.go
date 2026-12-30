@@ -11,12 +11,36 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+// RestorePlanRefusals lets the next paid request close a problem from a
+// previous run. A healthy account must not announce a recovery at startup.
+func (s *Service) RestorePlanRefusals(ctx context.Context, accounts *debrid.Service) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+recordColumns+` FROM problems WHERE type=? AND status=?`, TypeProviderAuth, StatusOpen)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		r, err := scanRecord(rows)
+		if err != nil {
+			return err
+		}
+		if planRefused(r) {
+			accounts.RestorePlanRefusal(r.Subject.ID, r.Facts["kind"], r.LastSeen)
+		}
+	}
+	return rows.Err()
+}
 
 // Start loads mutes, records a crash left by the previous run, subscribes to
 // the event bus and starts the housekeeping loop. It does no slow work on
@@ -575,7 +599,7 @@ func (s *Service) changeStatusAt(ctx context.Context, id, status, by, kind, text
 			return nil, nil
 		}
 	}
-	if by == "quiet" && (was != StatusOpen || at.Sub(r.LastSeen) < quietFor(r.Type)) {
+	if by == "quiet" && (was != StatusOpen || planRefused(r) || at.Sub(r.LastSeen) < quietFor(r.Type)) {
 		return nil, nil
 	}
 	r.Status, r.ResolvedBy = status, by

@@ -1,16 +1,22 @@
 package sessions
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -41,21 +47,113 @@ func init() {
 const (
 	xtreamConnectionTTL       = 30 * time.Second
 	xtreamConnectionHeartbeat = 10 * time.Second
+	// xtreamLeaseKeep is how long the row of a stream that is over stays, so that the next
+	// one of its place gets a higher number.
+	xtreamLeaseKeep = time.Hour
 )
 
-// Each login/peer/item has one renewable lease. Different items can play
-// together, with admission serialized on the viewer row across cluster nodes.
-func (s *lazyStreams) acquireXtreamConnection(r *http.Request, reference string, viewer int64, target string) (context.Context, func(), error) {
-	peer, target, err := xtreamBinding(r, target)
+// xtreamLease tells the app and the other servers of a cluster that a stream plays. It
+// refuses and ends nothing: who may play is decided where the channel or film opens. A login
+// has one row for each device and place. Its number says whose it is: a stream renews and
+// ends only what it counted itself. The row ends with its stream, or by itself.
+type xtreamLease struct {
+	b    *Broker
+	db   *sql.DB
+	mu   sync.Mutex
+	row  xtreamLeaseWrite
+	over bool
+}
+
+func (l *xtreamLease) renew(ctx context.Context) error {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.over {
+		return nil
+	}
+	now := l.b.deps.Now().UnixMilli()
+	l.row.now, l.row.expires = now, now+xtreamConnectionTTL.Milliseconds()
+	number, err := l.b.writeXtreamLease(ctx, l.db, l.row)
+	if err == nil {
+		l.row.number = number
+	}
+	return err
+}
+
+// end takes back what the stream counted, and nothing of another one's. Nobody waits for
+// the database.
+func (l *xtreamLease) end() {
+	if l == nil {
+		return
+	}
+	end := func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.over {
+			return
+		}
+		l.over = true
+		if l.row.number == 0 {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		l.row.now = l.b.deps.Now().UnixMilli()
+		l.row.expires = l.row.now
+		if _, err := l.b.writeXtreamLease(ctx, l.db, l.row); err != nil && l.b.deps.OnEventError != nil {
+			l.b.deps.OnEventError(fmt.Errorf("end of an Xtream stream: %w", err)) // it runs out
+		}
+	}
+	if l.b.queuesXtream(l.db) {
+		end()
+		return
+	}
+	go end()
+}
+
+// leaseOf is that of the stream behind a link; nil if there is none.
+func (b *Broker) leaseOf(binding string) *xtreamLease {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if s := b.sessions[b.lazySessions[binding].id]; s != nil {
+		return s.xtreamLease
+	}
+	return nil
+}
+
+// startXtream counts a stream that is about to open. The lease of a link stays that of the
+// place the link was given to, and follows its viewer to another network.
+func (s *lazyStreams) startXtream(ctx context.Context, r *http.Request, ref string, viewer int64, place string, req frontend.PlanRequest) (*xtreamLease, error) {
+	peer, target, err := xtreamBinding(r, place, xtreamTarget(req))
+	if err != nil {
+		return nil, err
+	}
+	l := &xtreamLease{b: s.broker, db: s.db, row: xtreamLeaseWrite{xtreamLeaseKey: xtreamLeaseKey{ref, target}, viewer: viewer, peer: peer, device: req.Device.ID}}
+	return l, l.renew(ctx)
+}
+
+// countXtream goes on counting a stream for as long as a request for it is under way. It
+// fails once the login may not play any more. lease can come later, or be another one's when
+// this request joins a stream.
+func (s *lazyStreams) countXtream(r *http.Request, reference string, viewer int64, lease *atomic.Pointer[xtreamLease]) (context.Context, func(), error) {
+	peer, _, err := xtreamBinding(r, "", "")
 	if err != nil {
 		return nil, nil, err
 	}
 	update := func(ctx context.Context) error {
-		// A segment or heartbeat may only renew its existing admission. Once a
-		// primary URL supersedes it, it cannot recreate the old slot and fight back.
-		return s.admitXtream(ctx, reference, viewer, peer, target, "", xtreamConnectionTTL, false)
+		// The question doesn't name the address: a viewer who changes networks while
+		// the database is away goes on like one who doesn't.
+		return mediacheck.Check(ctx, "lease", func(ctx context.Context) error {
+			if _, _, err := s.xtreamLimits(ctx, s.db, reference, viewer); err != nil {
+				return err
+			}
+			l := lease.Load()
+			l.follow(peer)
+			return l.renew(ctx)
+		})
 	}
-
 	if err := update(r.Context()); err != nil {
 		return nil, nil, err
 	}
@@ -82,6 +180,15 @@ func (s *lazyStreams) acquireXtreamConnection(r *http.Request, reference string,
 	return ctx, func() { cancel(); <-done }, nil
 }
 
+// follow notes where the app asks from now.
+func (l *xtreamLease) follow(peer string) {
+	if l != nil {
+		l.mu.Lock()
+		l.row.peer = peer
+		l.mu.Unlock()
+	}
+}
+
 func (s *lazyStreams) AppConnections(ctx context.Context, credential string) (int, error) {
 	if s.protocol != "xtream" {
 		return 0, fmt.Errorf("unavailable")
@@ -91,8 +198,6 @@ func (s *lazyStreams) AppConnections(ctx context.Context, credential string) (in
 		return 0, fmt.Errorf("unauthorized")
 	}
 	if s.broker.xtreamWrites != nil {
-		s.broker.xtreamWriteMu.Lock()
-		defer s.broker.xtreamWriteMu.Unlock()
 		now := s.broker.deps.Now().UnixMilli()
 		rows, err := s.localXtreamLeases(ctx, viewer.ID, now)
 		count := 0
@@ -108,7 +213,7 @@ func (s *lazyStreams) AppConnections(ctx context.Context, credential string) (in
 	return count, err
 }
 
-func xtreamBinding(r *http.Request, target string) (string, string, error) {
+func xtreamBinding(r *http.Request, place, target string) (string, string, error) {
 	peer, _, err := net.SplitHostPort(r.RemoteAddr)
 	if ip, ok := frontend.ClientIP(r.Context()); ok {
 		peer = ip.String()
@@ -117,7 +222,8 @@ func xtreamBinding(r *http.Request, target string) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("invalid stream peer")
 	}
-	return lazyHash(peer), lazyHash(peer + "/" + target), nil
+	peer = lazyHash(peer)
+	return peer, lazyHash(cmp.Or(place, peer) + "/" + target), nil
 }
 
 // DefersAppConnectionAdmission lets the playback redirect defer admission
@@ -127,22 +233,21 @@ func (s *lazyStreams) DefersAppConnectionAdmission() bool {
 	return s.protocol == "xtream" && s.statelessLinks
 }
 
-// PrepareAppConnection preserves multi-view below the cap. At the cap a new
-// primary request switches the oldest stream on this same login and peer.
+// PrepareAppConnection checks that the login may play, and counts what it asks for.
 func (s *lazyStreams) PrepareAppConnection(r *http.Request, credential string, req frontend.PlanRequest) error {
 	ref, v, err := s.xtreamConnectionGrant(r.Context(), credential, req)
 	if err != nil {
 		return err
 	}
-	return s.prepareXtreamConnection(r, ref, v.ID, fmt.Sprint(req.Item)+"/"+req.Channel, req.Device.ID)
-}
-
-func (s *lazyStreams) prepareXtreamConnection(r *http.Request, ref string, viewer int64, target, device string) error {
-	peer, target, err := xtreamBinding(r, target)
-	if err != nil {
+	if _, _, err := s.xtreamLimits(r.Context(), s.db, ref, v.ID); err != nil {
 		return err
 	}
-	return s.admitXtream(r.Context(), ref, viewer, peer, target, device, xtreamConnectionTTL, true)
+	_, err = s.startXtream(r.Context(), r, ref, v.ID, "", req) // it runs out by itself
+	return err
+}
+
+func xtreamTarget(req frontend.PlanRequest) string {
+	return strconv.FormatInt(int64(req.Item), 10) + "/" + req.Channel + "/" + req.Device.ID
 }
 
 func (s *lazyStreams) RenewAppConnection(r *http.Request, credential string, req frontend.PlanRequest) (context.Context, func(), error) {
@@ -150,7 +255,16 @@ func (s *lazyStreams) RenewAppConnection(r *http.Request, credential string, req
 	if err != nil {
 		return nil, nil, err
 	}
-	return s.acquireXtreamConnection(r, ref, viewer.ID, fmt.Sprint(req.Item)+"/"+req.Channel)
+	if _, _, err := s.xtreamLimits(r.Context(), s.db, ref, viewer.ID); err != nil {
+		return nil, nil, err
+	}
+	started, err := s.startXtream(r.Context(), r, ref, viewer.ID, "", req)
+	if err != nil {
+		return nil, nil, err
+	}
+	var lease atomic.Pointer[xtreamLease]
+	lease.Store(started)
+	return s.countXtream(r, ref, viewer.ID, &lease)
 }
 
 func (s *lazyStreams) xtreamConnectionGrant(ctx context.Context, credential string, req frontend.PlanRequest) (string, *core.Viewer, error) {
@@ -201,105 +315,71 @@ func (s *lazyStreams) xtreamLimits(ctx context.Context, q xtreamQuerier, ref str
 	}
 	return viewerLimit, deviceLimit, nil
 }
-func (s *lazyStreams) admitXtream(ctx context.Context, ref string, id int64, peer, target, deviceID string, ttl time.Duration, primary bool) error {
-	if s.broker.xtreamWrites != nil && s.db == s.broker.deps.DB {
-		displaced, err := s.admitLocalXtream(ctx, ref, id, peer, target, deviceID, ttl, primary)
-		if err != nil {
-			return err
-		}
-		return s.stopDisplacedXtream(ctx, id, displaced)
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	// A write locks this one viewer on PostgreSQL and serializes SQLite writers.
-	// Thus two nodes cannot both see a free last slot and over-admit.
-	if _, err = tx.ExecContext(ctx, `UPDATE auth_users SET id=id WHERE id=? AND active=1`, id); err != nil {
-		return err
-	}
-	viewerLimit, deviceLimit, err := s.xtreamLimits(ctx, tx, ref, id)
-	if err != nil {
-		return err
-	}
-	if !primary {
-		// An existing but idle lease may resume if capacity permits. A removed
-		// lease was superseded/pruned and cannot be brought back by old segments.
-		if err := tx.QueryRowContext(ctx, `SELECT device_id FROM sessions_xtream_connections WHERE grant_reference=? AND viewer_id=? AND peer=? AND target=?`, ref, id, peer, target).Scan(&deviceID); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return core.ErrStreamLimit
-			}
-			return err
-		}
-	}
-	now := s.broker.deps.Now().UnixMilli()
-	var viewerCount, deviceCount int
-	err = tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(CASE WHEN c.grant_reference=? THEN 1 ELSE 0 END),0) FROM sessions_xtream_connections c JOIN identity_grants g ON g.hash=c.grant_reference WHERE c.viewer_id=? AND c.expires>? AND g.revoked=0 AND g.expires>? AND NOT(c.grant_reference=? AND c.target=?)`, ref, id, now, now, ref, target).Scan(&viewerCount, &deviceCount)
-	if err != nil {
-		return err
-	}
-	var displacedDevice string
-	atCap := func() bool {
-		return viewerLimit > 0 && viewerCount >= viewerLimit || deviceLimit > 0 && deviceCount >= deviceLimit
-	}
-	if atCap() {
-		if !primary {
-			return core.ErrStreamLimit
-		}
-		// Only a new primary URL can supersede. Match the exact login and peer;
-		// a different viewer login or peer cannot take another stream's slot.
-		// Creation order, rather than renewal time, makes the oldest stream lose
-		// consistently even when it is actively serving a long response.
-		var staleTarget string
-		err := tx.QueryRowContext(ctx, `SELECT target,device_id FROM sessions_xtream_connections WHERE grant_reference=? AND viewer_id=? AND peer=? AND target<>? AND expires>? ORDER BY created,target LIMIT 1`, ref, id, peer, target, now).Scan(&staleTarget, &displacedDevice)
-		if err == sql.ErrNoRows {
-			return core.ErrStreamLimit
-		}
-		if err != nil {
-			return err
-		}
-		viewerCount--
-		deviceCount--
-		if atCap() {
-			return core.ErrStreamLimit
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions_xtream_connections WHERE grant_reference=? AND viewer_id=? AND peer=? AND target=?`, ref, id, peer, staleTarget); err != nil {
-			return err
-		}
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO sessions_xtream_connections(grant_reference,viewer_id,target,peer,expires,device_id,created) VALUES(?,?,?,?,?,?,?) ON CONFLICT(grant_reference,target) DO UPDATE SET expires=excluded.expires,device_id=excluded.device_id`, ref, id, target, peer, now+ttl.Milliseconds(), deviceID, now)
-	if err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	return s.stopDisplacedXtream(ctx, id, displacedDevice)
-}
 
-func (s *lazyStreams) stopDisplacedXtream(ctx context.Context, id int64, displacedDevice string) error {
-	if displacedDevice == "" {
+// awayLeft is how long an app has asked another server for nothing of a playback when that
+// counts as left there. A request that is under way renews its lease every
+// xtreamConnectionHeartbeat.
+const awayLeft = 22 * time.Second
+
+// LeftAway lists what an Xtream login plays from the same address on other servers. A device
+// is left only when nothing of it asks any more: its playbacks end together.
+func (b *Broker) LeftAway(ctx context.Context, viewer int64, caps core.ClientCaps) (left []core.FilmLeaver) {
+	if b.cluster == nil || caps.Protocol != "xtream" || caps.App == "" {
 		return nil
 	}
-	// Stop only after committing: broker retirement also writes the shared DB.
-	// The stored device is the exact peer/item ownership assigned at admission,
-	// so this cancels its HTTP transfers and frees normal playback capacity too.
-	viewer, err := s.broker.deps.ActiveViewer(ctx, id)
+	now := b.deps.Now()
+	rows, err := b.deps.DB.QueryContext(ctx, `SELECT device_id,MAX(expires) FROM sessions_xtream_connections WHERE viewer_id=? AND expires>?
+GROUP BY device_id HAVING MAX(CASE WHEN peer=? THEN 1 ELSE 0 END)=1`,
+		viewer, now.UnixMilli(), lazyHash(caps.ClientIP))
 	if err != nil {
-		return err
+		return nil
 	}
-	access := frontend.SessionAccess{Viewer: viewer, Protocol: "xtream", Device: core.Device{ID: displacedDevice}}
-	streams, err := s.broker.Sessions(ctx, access)
-	if err != nil {
-		return err
+	defer rows.Close()
+	for rows.Next() {
+		var device string
+		var expires int64
+		if rows.Scan(&device, &expires) != nil {
+			return nil
+		}
+		if !strings.HasPrefix(device, caps.App+"-") || device == caps.ClientID || b.playsHere(viewer, device) {
+			continue
+		}
+		asked := time.UnixMilli(expires).Add(-xtreamConnectionTTL)
+		left = append(left, core.FilmLeaver{ID: device, Client: device, App: caps.App, LeftIn: max(awayLeft-now.Sub(asked), 0)})
 	}
-	for _, stream := range streams {
-		if stream.Protocol == "xtream" && stream.Device.ID == displacedDevice {
-			if err := s.broker.Stop(ctx, access, stream.ID); err != nil && !errors.Is(err, core.ErrNotFound) {
-				return err
-			}
+	return left
+}
+
+func (b *Broker) playsHere(viewer int64, device string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, s := range b.sessions {
+		if s.public.ViewerID == viewer && s.public.Protocol == "xtream" && s.public.Device.ID == device {
+			return true
 		}
 	}
-	return nil
+	return false
+}
+
+// EndLeftAway ends such a playback, unless its viewer has come back meanwhile.
+func (b *Broker) EndLeftAway(ctx context.Context, viewer int64, caps core.ClientCaps, device string) bool {
+	u, err := b.deps.ActiveViewer(ctx, viewer)
+	if err != nil {
+		return false
+	}
+	access := frontend.SessionAccess{Viewer: u, Protocol: "xtream", Device: core.Device{ID: device}}
+	streams, err := b.Sessions(ctx, access)
+	if err != nil {
+		return false
+	}
+	if !slices.ContainsFunc(b.LeftAway(ctx, viewer, caps), func(l core.FilmLeaver) bool { return l.ID == device && l.LeftIn <= 0 }) {
+		return false
+	}
+	ended := false
+	for _, stream := range streams {
+		if stream.Protocol == "xtream" && stream.Device.ID == device && ctx.Err() == nil && b.Stop(ctx, access, stream.ID) == nil {
+			ended = true
+		}
+	}
+	return ended
 }

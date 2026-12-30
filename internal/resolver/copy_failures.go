@@ -13,6 +13,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+const legacyNZBAnswersBackfill = "resolver_legacy_nzb_answers_backfill"
+
+const legacyNZBAnswer = `answer_policy=0 AND (reason LIKE '%not an NZB%' OR reason LIKE '%nzb: invalid document%')`
+
 func init() {
 	// copy is the NZB content a note speaks of. One copy has several names (each
 	// indexer's release, the upload by its facts), and those can change after the note.
@@ -23,6 +27,14 @@ CREATE TABLE resolver_copy_holders (
   id INTEGER PRIMARY KEY,
   holders TEXT NOT NULL
 );`)
+	// An earlier build deleted these rows in 31. Keep that version valid
+	// for databases that already recorded it and defer the cleanup in 32.
+	store.Register("resolver", 31, "")
+	store.Register("resolver", 32, `
+ALTER TABLE resolver_failed_grabs ADD COLUMN answer_policy INTEGER NOT NULL DEFAULT 0;
+`+store.BackfillPending(legacyNZBAnswersBackfill))
+	store.RegisterRangeBackfill(legacyNZBAnswersBackfill, "resolver", 32, "resolver_failed_grabs", "content_id", 500,
+		[]string{`DELETE FROM resolver_failed_grabs WHERE $range AND ` + legacyNZBAnswer}, nil)
 }
 
 // copyOf is the NZB content among the keys of a release, "" before it was fetched.
@@ -125,13 +137,6 @@ func (s *Service) forgetCopyFailuresHere(content string, keys []string) (gone []
 		for _, id := range append(slices.Clone(keys), gone...) {
 			urlKey, hash, _ := s.usenetKeysForReleaseID(id, nil)
 			s.usenetVerdicts.Delete(urlKey, hash)
-		}
-	}
-	if s.copyFailuresForgotten != nil {
-		if content == "" {
-			s.copyFailuresForgotten(nil)
-		} else {
-			s.copyFailuresForgotten(append(slices.Clone(keys), gone...))
 		}
 	}
 	s.InvalidateDetailVariants()

@@ -120,6 +120,7 @@ func (t *ownedTimeline) setPicture(info core.MediaInfo, dec core.Decision) {
 }
 
 type slateClip struct {
+	repeat  func(int) []byte // CRA with a fresh picture order count
 	ext     string
 	dur     time.Duration
 	data    []byte
@@ -270,6 +271,15 @@ func (s *Service) encodeSlate(ctx context.Context, c Channel, p slateProfile) (*
 		args = append(args, "-c:a", p.audio, "-b:a", "192k")
 	default:
 		args = append(args, "-c:a", "aac", "-b:a", "128k")
+		if p.container == "ts" {
+			// TS carries the AAC encoder's priming frame. Fit it and
+			// complete frames of silence inside the cut so looping the
+			// screen never replays audio over the preceding cut.
+			frames := int64(p.segment) * int64(p.sampleRate) / (1024 * int64(time.Second))
+			if frames > 1 {
+				args = append(args, "-af", fmt.Sprintf("atrim=end_sample=%d", (frames-1)*1024))
+			}
+		}
 	}
 	args = append(args, "-ac", strconv.Itoa(p.channels), "-ar", strconv.Itoa(p.sampleRate))
 	segType, name := "mpegts", "s%d.ts"
@@ -286,6 +296,10 @@ func (s *Service) encodeSlate(ctx context.Context, c Channel, p slateProfile) (*
 	}
 	var stderr limitedBuffer
 	cmd.Stderr = &stderr
+	// The slate uses a software encoder even on a hardware-equipped server.
+	if processor, ok := s.transcoder().(interface{ TrackSoftwareEncode() func() }); ok {
+		defer processor.TrackSoftwareEncode()()
+	}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}

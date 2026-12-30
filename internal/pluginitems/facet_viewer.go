@@ -39,6 +39,7 @@ func (v viewerFacetValue) byName(w viewerFacetValue) int {
 
 // viewerFacet is what limitedFacet looks for.
 type viewerFacet struct {
+	kept         bool
 	level, field string
 	people       bool
 	only         []string // the values a plugin declared for its picker
@@ -48,6 +49,27 @@ type viewerFacet struct {
 // limitedFacet are the values of a field for a viewer with rules or limits. ok is false
 // when that is not asked for, or when the library is small enough to look at everything.
 func (s *Service) limitedFacet(ctx context.Context, rec KindRecord, q viewerFacet, scoped bool, where string, args []any) (out []viewerFacetValue, ok bool, err error) {
+	if q.kept {
+		sql, bind, err := s.groupKept(ctx, BrowseQuery{LibraryID: rec.LibraryID, Level: q.level, AnyLevel: q.level == "", ProjectedVisibility: where, ProjectedVisibilityArgs: args}, q.field, &q)
+		if err != nil {
+			return nil, true, err
+		}
+		rows, err := s.catalogueReader(ctx).QueryContext(ctx, sql, bind...)
+		if err != nil {
+			return nil, true, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var v viewerFacetValue
+			if err = rows.Scan(&v.text, &v.count, &v.ref, &v.person); err != nil {
+				return nil, true, err
+			}
+			if len(q.terms) == 0 || foldedWordsMatch(v.text, q.terms) {
+				out = append(out, v)
+			}
+		}
+		return out, true, rows.Err()
+	}
 	if !scoped {
 		return nil, false, nil
 	}

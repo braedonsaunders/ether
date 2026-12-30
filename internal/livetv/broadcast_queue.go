@@ -21,13 +21,12 @@ const broadcastPictureHandoff = 2
 // encoder still taking the previous ticks' pictures never costs a picture.
 const broadcastGuaranteedPictures = broadcastPictureHandoff
 
-// Encoder scheduling must not stop the output clock or discard PCM. Reserve
-// six seconds of ticks. Beyond a second of backlog, retain ten pictures per
-// second while preserving every audio tick. Pictures keep advancing during a
-// dip, and an element cut always carries its new picture on the exact tick.
+// Encoder scheduling must not stop the output clock or discard PCM. Beyond
+// a second of backlog, thin pictures while preserving every audio tick.
+// An element cut always carries its new picture on the exact tick.
 // An encoder reporting below realtime enters pressure at a quarter second,
 // before a fresh viewer's short opening window can run dry.
-// Beyond six seconds, extra backlog retains PCM and cut pictures only.
+// Beyond the queue window, extra backlog retains PCM and cut pictures only.
 type broadcastFrameQueue struct {
 	mu         sync.Mutex
 	frames     []broadcastQueuedFrame
@@ -112,7 +111,13 @@ func (q *broadcastFrameQueue) pushReserved(frame transcode.RawFrame, forcePictur
 	}
 	// Preserve the output clock, exact cut pictures and every audio tick.
 	// Beyond the small handoff allowance, request room for each new picture.
-	repeat := q.repeating && (q.tick%3 != 0 || pending >= q.fps*6)
+	// Past six seconds, keep occasional motion while the shared picture
+	// budget allows. Retain the usual cadence for shorter dips.
+	stride := int64(3)
+	if pending >= 6*q.fps {
+		stride = 9
+	}
+	repeat := q.repeating && (q.tick%stride != 0 || pending >= q.fps*queueWaits)
 	samePicture := len(frame.Video) > 0 && len(frame.Video) == len(q.held.Video) && &frame.Video[0] == &q.held.Video[0]
 	if pending < broadcastPictureHandoff || forcePicture || repeat || samePicture {
 		q.room.Release(charge)

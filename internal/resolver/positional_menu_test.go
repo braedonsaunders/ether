@@ -515,7 +515,7 @@ func runPositionProperty(t *testing.T, mode string, seed uint64) {
 		case 0: // A play of some listed file: saved, verified, resumed.
 			rs := search()
 			f := rs[rng.IntN(len(rs))]
-			svc.RecordDeliveredAuto(bg, base, &core.Resolution{Release: f})
+			svc.PrepareDeliveredAutoNote(bg, base, &core.Resolution{Release: f})()
 			saved = append(saved, f)
 			played, resume = &f, rng.IntN(2) == 0
 			event = "play " + f.ID

@@ -435,7 +435,7 @@ func (c *Catalog) strictVisible(ctx context.Context, f *libraryfilter.Filter, st
 }
 
 func (c *Catalog) strictOwnedVisible(ctx context.Context, f *libraryfilter.Filter, strict bool, t *core.Title) bool {
-	if t == nil || t.Adult {
+	if c.hiddenTitle(t) {
 		return false
 	}
 	if strict && c.undecided(ctx, f, t) {
@@ -477,7 +477,7 @@ func (c *Catalog) VisibleForViewerContext(ctx context.Context, u *core.User, t *
 // rules of the catalogue, the server's or the viewer's own, for a title that can be
 // opened directly.
 func (c *Catalog) RulesAllow(ctx context.Context, u *core.User, t *core.Title) bool {
-	if t == nil || t.Adult {
+	if c.hiddenTitle(t) {
 		return false
 	}
 	var id int64
@@ -503,7 +503,7 @@ func (c *Catalog) VisibleForLibraryContext(ctx context.Context, f core.Filter, u
 	}
 	if t != nil && !c.hasCustomViewerRules(id) && c.isTitleOrShowOwnerIncluded(t) {
 		if localLibrarySource(f) != "" {
-			return !t.Adult
+			return !c.hiddenTitle(t)
 		}
 		return c.visibleWithContext(ctx, nil, t)
 	}
@@ -584,7 +584,7 @@ func (c *Catalog) DiscoveryVisibleForLibraryContext(ctx context.Context, f core.
 	}
 	if t != nil && !c.hasCustomViewerRules(id) && c.isTitleOrShowOwnerIncluded(t) {
 		if localLibrarySource(f) != "" {
-			return !t.Adult
+			return !c.hiddenTitle(t)
 		}
 		return c.visibleWithContext(ctx, nil, t)
 	}

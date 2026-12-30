@@ -2,6 +2,7 @@ package livetv
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -328,6 +329,7 @@ func foldDuplicateChannelName(name string) string {
 type autoProgSlot struct {
 	startMin int64
 	title    string
+	sides    [2]string // of a game, see gameSides
 }
 
 func foldProgrammeTitle(raw string) string {
@@ -386,7 +388,8 @@ func loadAutoBackupSchedules(ctx context.Context, q queryer, form guideForm, key
 			if genericProgrammeTitles[title] {
 				continue
 			}
-			slot := autoProgSlot{startMin: startMS / 60000, title: title}
+			sides, _ := gameSides(decoded.Item.Title)
+			slot := autoProgSlot{startMin: startMS / 60000, title: title, sides: sides}
 			existing := out[k]
 			if len(existing) > 0 && existing[len(existing)-1] == slot {
 				continue
@@ -624,6 +627,17 @@ func resolutionDistance(targetStep int, targetKnown bool, candStep int, candKnow
 	return d * 2, pref
 }
 
+// A demoted input may never get another open to clear its failure.
+// Age the comparison only, leaving the evidence and retry timer intact.
+const sourceOpenMemory = 24 * time.Hour
+
+func rankedOpenHistory(h SourceHistory, now time.Time) SourceHistory {
+	if !h.LastErrorAt.IsZero() && now.Sub(h.LastErrorAt) > sourceOpenMemory && !now.Before(h.RetryAfter) {
+		h.Failures, h.OpenFailures = 0, 0
+	}
+	return h
+}
+
 // autoBackupHistory combines evidence recorded on target's backup input with
 // evidence recorded on the duplicate channel's own primary input, without
 // taking locks or touching the database.
@@ -631,7 +645,9 @@ func (s *Service) autoBackupHistory(targetID string, src StreamSource) SourceHis
 	if s == nil {
 		return SourceHistory{}
 	}
+	now := s.clockNow()
 	out, hasTarget := s.sourceHistory(targetID, src)
+	out = rankedOpenHistory(out, now)
 	if src.AutoFrom == "" {
 		return out
 	}
@@ -643,7 +659,7 @@ func (s *Service) autoBackupHistory(targetID string, src StreamSource) SourceHis
 		AddonInputID(src.AutoFrom, 0),
 	} {
 		if h, ok := s.sourceHistory(src.AutoFrom, StreamSource{ID: candID, URL: src.URL}); ok {
-			donorHist = h
+			donorHist = rankedOpenHistory(h, now)
 			hasDonor = true
 			break
 		}
@@ -657,6 +673,11 @@ func (s *Service) autoBackupHistory(targetID string, src StreamSource) SourceHis
 	failures := out.Failures
 	if donorHist.Updated.After(out.Updated) {
 		failures = donorHist.Failures
+		out.RetryAfter = donorHist.RetryAfter
+	}
+	if donorHist.TuneFacts != nil && (out.TuneFacts == nil || donorHist.TuneFacts.At.After(out.TuneFacts.At)) {
+		out.TuneFacts = donorHist.TuneFacts
+		out.LastPlayed = donorHist.LastPlayed
 	}
 	out.Failures = failures
 	out.OpenFailures += donorHist.OpenFailures
@@ -968,9 +989,14 @@ func (s *Service) reconcileAutoBackups(cs []Channel, srcs []Source, schedules ma
 	}
 	_, sourceRanks := buildSourcePriorityMaps(srcs)
 
+	now := s.o.Now()
+	games := gameKeys(cs, schedules, now)
+	byGame := map[string][]int{}
 	buckets := map[string][]int{}
+	var eligible []int
 	for i := range cs {
 		c := &cs[i]
+		c.EventPrimary = ""
 		if c.Kind != "iptv" {
 			continue
 		}
@@ -980,149 +1006,156 @@ func (s *Service) reconcileAutoBackups(cs []Channel, srcs []Source, schedules ma
 			}
 			continue
 		}
-		folded := foldDuplicateChannelName(c.sourceName())
-		if folded == "" {
+		folded, game := foldDuplicateChannelName(c.sourceName()), games[c.ID]
+		if folded == "" && game == "" {
 			pruneAutoSourcesFromChannel(c)
 			continue
 		}
-		buckets[folded] = append(buckets[folded], i)
+		if folded != "" {
+			buckets[folded] = append(buckets[folded], i)
+		}
+		if game != "" {
+			byGame[game] = append(byGame[game], i)
+		}
+		eligible = append(eligible, i)
 	}
 
-	for _, bucket := range buckets {
-		if len(bucket) < 2 {
-			pruneAutoSourcesFromChannel(&cs[bucket[0]])
+	for _, ti := range eligible {
+		target := &cs[ti]
+		suppressed := make(map[string]bool, len(target.SuppressedAutoBackups))
+		for _, id := range target.SuppressedAutoBackups {
+			suppressed[id] = true
+		}
+		prevByDonor := make(map[string]StreamSource, len(target.StreamSources))
+		for _, src := range target.StreamSources {
+			if src.AutoFrom != "" {
+				prevByDonor[src.AutoFrom] = src
+			}
+		}
+
+		type autoCand struct {
+			src   StreamSource
+			donor Channel
+		}
+		var matched []autoCand
+		peers := slices.Clone(buckets[foldDuplicateChannelName(target.sourceName())])
+		for _, di := range byGame[games[target.ID]] {
+			if !slices.Contains(peers, di) {
+				peers = append(peers, di)
+			}
+		}
+		for _, di := range peers {
+			if di == ti {
+				continue
+			}
+			donor := cs[di]
+			if suppressed[donor.ID] || !channelsAreDuplicates(*target, donor, schedules) && !sameGame(*target, donor, games, now) {
+				continue
+			}
+			dSrc, ok := donorPrimaryStream(donor)
+			if !ok {
+				continue
+			}
+			matched = append(matched, autoCand{
+				src:   syncAutoDonorInput(donor, dSrc, prevByDonor, target.OwnerStreamSources),
+				donor: donor,
+			})
+		}
+
+		if len(matched) == 0 {
+			pruneAutoSourcesFromChannel(target)
 			continue
 		}
-		for _, ti := range bucket {
-			target := &cs[ti]
-			suppressed := make(map[string]bool, len(target.SuppressedAutoBackups))
-			for _, id := range target.SuppressedAutoBackups {
-				suppressed[id] = true
-			}
-			prevByDonor := make(map[string]StreamSource, len(target.StreamSources))
-			for _, src := range target.StreamSources {
-				if src.AutoFrom != "" {
-					prevByDonor[src.AutoFrom] = src
-				}
-			}
 
-			type autoCand struct {
-				src   StreamSource
-				donor Channel
-			}
-			var matched []autoCand
-			for _, di := range bucket {
-				if di == ti {
-					continue
-				}
-				donor := cs[di]
-				if suppressed[donor.ID] || !channelsAreDuplicates(*target, donor, schedules) {
-					continue
-				}
-				dSrc, ok := donorPrimaryStream(donor)
-				if !ok {
-					continue
-				}
-				matched = append(matched, autoCand{
-					src:   syncAutoDonorInput(donor, dSrc, prevByDonor, target.OwnerStreamSources),
-					donor: donor,
-				})
-			}
-
-			if len(matched) == 0 {
-				pruneAutoSourcesFromChannel(target)
+		// Ensure target has its own normalized base stream before attaching backups.
+		if len(target.StreamSources) == 0 {
+			if err := normalizeStreamSources(target); err != nil {
 				continue
 			}
-
-			// Ensure target has its own normalized base stream before attaching backups.
-			if len(target.StreamSources) == 0 {
-				if err := normalizeStreamSources(target); err != nil {
-					continue
-				}
-			}
-			var primarySrc StreamSource
-			for _, src := range target.StreamSources {
-				if src.AutoFrom == "" && src.MergedFrom == "" {
-					primarySrc = src
-					break
-				}
-			}
-			targetStep, targetKnown := channelResolutionStep(s, *target, primarySrc)
-
-			sort.SliceStable(matched, func(i, j int) bool {
-				return s.compareAutoBackupCandidates(*target, targetStep, targetKnown, matched[i].src, matched[i].donor, matched[j].src, matched[j].donor, sourceRanks) < 0
-			})
-
-			matchedByDonor := make(map[string]StreamSource, len(matched))
-			for _, m := range matched {
-				matchedByDonor[m.donor.ID] = m.src
-			}
-
-			seenIDs := make(map[string]bool, MaxChannelInputs)
-			seenURLs := make(map[string]bool, MaxChannelInputs)
-			nextSources := make([]StreamSource, 0, min(len(target.StreamSources)+len(matched), MaxChannelInputs))
-
-			addSource := func(src StreamSource) {
-				if len(nextSources) >= MaxChannelInputs {
-					return
-				}
-				src.URL = strings.TrimSpace(src.URL)
-				if !validStreamURL(src.URL) || seenIDs[src.ID] || seenURLs[src.URL] {
-					return
-				}
-				seenIDs[src.ID] = true
-				seenURLs[src.URL] = true
-				nextSources = append(nextSources, src)
-			}
-
-			if target.OwnerStreamSources {
-				// Owner-edited streamSources win: preserve exact manual + surviving
-				// auto order, then append any newly discovered duplicate backups.
-				for _, existing := range target.StreamSources {
-					if existing.AutoFrom == "" {
-						addSource(existing)
-						continue
-					}
-					if synced, ok := matchedByDonor[existing.AutoFrom]; ok {
-						addSource(synced)
-					}
-				}
-				for _, m := range matched {
-					addSource(m.src)
-				}
-			} else {
-				// Default precedence: channel's own primary stream(s) first, then
-				// ranked automatic duplicate backups.
-				for _, existing := range target.StreamSources {
-					if existing.AutoFrom == "" {
-						addSource(existing)
-					}
-				}
-				for _, m := range matched {
-					addSource(m.src)
-				}
-			}
-
-			if len(nextSources) == 0 {
-				continue
-			}
-			hasEnabled := false
-			for _, src := range nextSources {
-				if src.Enabled {
-					hasEnabled = true
-					break
-				}
-			}
-			if target.Enabled && !hasEnabled {
-				nextSources[0].Enabled = true
-			}
-			for i := range nextSources {
-				nextSources[i].Priority = i
-			}
-			target.StreamSources = nextSources
-			_ = normalizeStreamSources(target)
 		}
+		var primarySrc StreamSource
+		for _, src := range target.StreamSources {
+			if src.AutoFrom == "" && src.MergedFrom == "" {
+				primarySrc = src
+				break
+			}
+		}
+		targetStep, targetKnown := channelResolutionStep(s, *target, primarySrc)
+
+		sort.SliceStable(matched, func(i, j int) bool {
+			return s.compareAutoBackupCandidates(*target, targetStep, targetKnown, matched[i].src, matched[i].donor, matched[j].src, matched[j].donor, sourceRanks) < 0
+		})
+
+		matchedByDonor := make(map[string]StreamSource, len(matched))
+		for _, m := range matched {
+			matchedByDonor[m.donor.ID] = m.src
+		}
+
+		seenIDs := make(map[string]bool, MaxChannelInputs)
+		seenURLs := make(map[string]bool, MaxChannelInputs)
+		nextSources := make([]StreamSource, 0, min(len(target.StreamSources)+len(matched), MaxChannelInputs))
+
+		addSource := func(src StreamSource) {
+			if len(nextSources) >= MaxChannelInputs {
+				return
+			}
+			src.URL = strings.TrimSpace(src.URL)
+			if !validStreamURL(src.URL) || seenIDs[src.ID] || seenURLs[src.URL] {
+				return
+			}
+			seenIDs[src.ID] = true
+			seenURLs[src.URL] = true
+			nextSources = append(nextSources, src)
+		}
+
+		if target.OwnerStreamSources {
+			// Owner-edited streamSources win: preserve exact manual + surviving
+			// auto order, then append any newly discovered duplicate backups.
+			for _, existing := range target.StreamSources {
+				if existing.AutoFrom == "" {
+					addSource(existing)
+					continue
+				}
+				if synced, ok := matchedByDonor[existing.AutoFrom]; ok {
+					addSource(synced)
+				}
+			}
+			for _, m := range matched {
+				addSource(m.src)
+			}
+		} else {
+			// Default precedence: channel's own primary stream(s) first, then
+			// ranked automatic duplicate backups.
+			for _, existing := range target.StreamSources {
+				if existing.AutoFrom == "" {
+					addSource(existing)
+				}
+			}
+			for _, m := range matched {
+				addSource(m.src)
+			}
+		}
+
+		if len(nextSources) == 0 {
+			continue
+		}
+		hasEnabled := false
+		for _, src := range nextSources {
+			if src.Enabled {
+				hasEnabled = true
+				break
+			}
+		}
+		if target.Enabled && !hasEnabled {
+			nextSources[0].Enabled = true
+		}
+		for i := range nextSources {
+			nextSources[i].Priority = i
+		}
+		target.StreamSources = nextSources
+		_ = normalizeStreamSources(target)
 	}
+	markShownUnder(cs, byGame)
 
 	var changed []int
 	for i := range cs {
@@ -1211,11 +1244,25 @@ func (s *Service) planAutoBackups(ctx context.Context, read queryer, all []Chann
 			break
 		}
 	}
+	now := s.o.Now()
+	wantedKeys := map[guideKey]bool{}
+	var keyList []guideKey
+	// A game's start can come from its channel's guide.
+	for _, c := range all {
+		if g, ok := gameOf(c, now); ok && !g.fromName() && c.GuideID != "" {
+			k := guideKey{source: guideSource(c), guide: strings.TrimSpace(c.GuideID)}
+			if !wantedKeys[k] {
+				wantedKeys[k] = true
+				keyList = append(keyList, k)
+				hasCandidates = true
+			}
+		} else if ok {
+			hasCandidates = true
+		}
+	}
 	if !hasCandidates && !slices.ContainsFunc(all, hasAutoStreamSources) {
 		return nil, nil, nil
 	}
-	wantedKeys := map[guideKey]bool{}
-	var keyList []guideKey
 	for _, bucket := range buckets {
 		if len(bucket) < 2 {
 			continue
@@ -1245,7 +1292,6 @@ func (s *Service) planAutoBackups(ctx context.Context, read queryer, all []Chann
 		}
 	}
 
-	now := s.o.Now()
 	form, err := s.guideForm(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -1365,4 +1411,26 @@ func (s *Service) duplicateFailoverLogAttrs(c Channel, from, to StreamSource) []
 		attrs = append(attrs, "to_channel", "#"+toNum)
 	}
 	return attrs
+}
+
+// markShownUnder notes, on each channel of a game that another one has as its
+// backup, the first such other by number: the game is listed there.
+func markShownUnder(cs []Channel, byGame map[string][]int) {
+	for _, group := range byGame {
+		if len(group) < 2 {
+			continue
+		}
+		ordered := slices.Clone(group)
+		slices.SortFunc(ordered, func(a, b int) int {
+			x, y := cs[a], cs[b]
+			return cmp.Or(cmp.Compare(min(1, len(y.Number)), min(1, len(x.Number))), // unnumbered last
+				cmp.Compare(len(x.Number), len(y.Number)), cmp.Compare(x.Number, y.Number), cmp.Compare(x.ID, y.ID))
+		})
+		first := cs[ordered[0]]
+		for _, i := range ordered[1:] {
+			if slices.ContainsFunc(first.StreamSources, func(src StreamSource) bool { return src.AutoFrom == cs[i].ID }) {
+				cs[i].EventPrimary = first.ID
+			}
+		}
+	}
 }

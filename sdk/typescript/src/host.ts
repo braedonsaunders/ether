@@ -147,7 +147,11 @@ export interface ArchiveReadResult { index: number; member: number; size: number
 export interface FetchCacheRequest {
   /** Defaults to 10 minutes (also the ceiling on viewer and request paths). In a job, schedule, or background context, may extend up to the calling job's remaining deadline. Timeout throws an error with code "timeout". */
   timeoutMs?: number;
-  url: string;
+  /** Required unless `release` is set. */
+  url?: string;
+  /** A source plugin's release (`pluginRelease` on a candidate) to save one file of, named by `file`. Its own plugin opens it. Only libraryKey, name and timeoutMs go with it. Needs `sources` permission. */
+  release?: { plugin: string; id: string };
+  file?: string;
   headers?: Record<string, string>;
   /** Optional host or wildcard (`*.example.org`) patterns (within granted network hosts) that may keep credentials and headers across redirects. Never applies across HTTPS -> HTTP downgrades. */
   keepHeadersOnRedirect?: string[];

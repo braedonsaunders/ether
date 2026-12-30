@@ -13,6 +13,16 @@ vi.mock(import("../../../lib/api"), async (original) => ({
 vi.mock("../../../i18n/react", () => ({ useLocale: () => ({ locale: "en" }) }));
 vi.mock("../../../components/pickers", () => ({ useViewers: () => ({ viewers: [] }) }));
 
+// The drawer saves access; here the change is sent as it applies to what the test renders.
+let renderedGrants: Parameters<typeof PluginSetup>[0]["detail"]["permissions"]["grants"] = {};
+let renderedID = "";
+const saveGrants: Parameters<typeof PluginSetup>[0]["saveGrants"] = async (change) => {
+  await apiFetch(`/plugins/${renderedID}/grants`, {
+    method: "PUT",
+    body: JSON.stringify(change(renderedGrants ?? {})),
+  });
+};
+
 afterEach(() => {
   cleanup();
   apiFetch.mockReset();
@@ -54,6 +64,8 @@ const detail: PluginDetail = {
 it("only lets owners revoke saved address approvals after an update drops operator access", async () => {
   apiFetch.mockResolvedValue({});
   const onChanged = vi.fn();
+  renderedID = "sports";
+  renderedGrants = { operatorHosts: ["api.example.com"], viewers: [7] };
   render(
     <PluginSetup
       detail={{
@@ -66,6 +78,7 @@ it("only lets owners revoke saved address approvals after an update drops operat
           grants: { operatorHosts: ["api.example.com"], viewers: [7] },
         },
       }}
+      saveGrants={saveGrants}
       onDetail={async () => {}}
       onChanged={onChanged}
       onError={() => {}}
@@ -154,6 +167,7 @@ it("draws multiSelect chips from static, runtime, and search options and saves s
   render(
     <PluginSetup
       detail={detail}
+      saveGrants={saveGrants}
       onDetail={async () => {}}
       onChanged={() => {}}
       onError={() => {}}
@@ -272,6 +286,8 @@ it("lists only enabled xtream/m3u IPTV sources in LiveTVSourceGrantsPicker and s
     return {};
   });
   const onChanged = vi.fn();
+  renderedID = "community.live-events";
+  renderedGrants = { livetvSources: [] };
   render(
     <PluginSetup
       detail={{
@@ -285,6 +301,7 @@ it("lists only enabled xtream/m3u IPTV sources in LiveTVSourceGrantsPicker and s
           grants: { livetvSources: [] },
         },
       }}
+      saveGrants={saveGrants}
       onDetail={async () => {}}
       onChanged={onChanged}
       onError={() => {}}
@@ -344,6 +361,7 @@ it("does not call a plugin ready that still needs its IPTV sources", async () =>
           grants: { livetvSources: [] },
         },
       }}
+      saveGrants={saveGrants}
       onDetail={async () => {}}
       onChanged={() => {}}
       onError={() => {}}

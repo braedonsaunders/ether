@@ -148,6 +148,18 @@ func TrySessionLock(ctx context.Context, db *sql.DB, key string) (unlock func(),
 	return sessionLock(ctx, db, key, false, lockForWork)
 }
 
+// TrySessionLockWithCheck also returns a check on the reserved
+// connection. Work that outlives a query can verify the session before
+// starting another mutation.
+func TrySessionLockWithCheck(ctx context.Context, db *sql.DB, key string) (unlock func(), check func(context.Context) error, acquired bool, err error) {
+	var conn *sql.Conn
+	unlock, acquired, err = sessionLockOn(ctx, db, key, false, lockForWork, &conn)
+	if conn != nil {
+		check = conn.PingContext
+	}
+	return
+}
+
 // TrySharedSessionLock acquires a lock compatible with other shared holders.
 func TrySharedSessionLock(ctx context.Context, db *sql.DB, key string) (func(), bool, error) {
 	return sessionLock(ctx, db, key, true, lockForWork)
@@ -266,6 +278,10 @@ func lockConn(ctx context.Context, db *sql.DB, use lockUse) (conn *sql.Conn, don
 }
 
 func sessionLock(ctx context.Context, db *sql.DB, key string, shared bool, use lockUse, shown ...string) (unlock func(), acquired bool, err error) {
+	return sessionLockOn(ctx, db, key, shared, use, nil, shown...)
+}
+
+func sessionLockOn(ctx context.Context, db *sql.DB, key string, shared bool, use lockUse, locked **sql.Conn, shown ...string) (unlock func(), acquired bool, err error) {
 	if db == nil || DialectOf(db) != Postgres {
 		return nil, true, nil
 	}
@@ -298,6 +314,9 @@ func sessionLock(ctx context.Context, db *sql.DB, key string, shared bool, use l
 		}
 		done()
 		return nil, false, err
+	}
+	if locked != nil {
+		*locked = conn
 	}
 	// A lock can outlive the acquisition deadline. Retain its accounting
 	// without keeping the caller's request or transaction alive.

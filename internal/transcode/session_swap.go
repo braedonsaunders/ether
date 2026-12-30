@@ -880,7 +880,7 @@ func adaptDecision(old core.Decision, oldInfo, newInfo core.MediaInfo, container
 		if d.VideoCopy {
 			sameRange := oldRange == dynamicRange(newV) ||
 				(dynamicRange(newV) == rangeDV && rangeOfDVBase(newV) == oldRange)
-			if newV.Codec != oldV.Codec || newV.Height > oldV.Height || !sameRange || d.BurnSubtitles {
+			if newV.HEVCFieldSequence || newV.Codec != oldV.Codec || newV.Height > oldV.Height || !sameRange || d.BurnSubtitles {
 				d.Kind = core.DecisionTranscode
 				d.VideoCopy = false
 				d.VideoCodec = oldV.Codec

@@ -725,8 +725,14 @@ type MediaKindMeta struct {
 // MaxKindLibraryTabs is the maximum number of declared sub-tabs per kind library.
 const MaxKindLibraryTabs = 50
 
+type KeptSetting struct {
+	Setting string `json:"setting"`
+	Value   string `json:"value"`
+}
+
 // KindLibraryDecl is the optional library created for a kind on install.
 type KindLibraryDecl struct {
+	KeptOnly       *KeptSetting       `json:"keptOnly,omitempty"`
 	CatalogueField string             `json:"catalogueField,omitempty"` // indexed string or strings field containing catalogue integration keys
 	Name           string             `json:"name"`                     // default name; the owner may rename it after
 	Icon           string             `json:"icon,omitempty"`           // package-relative SVG or PNG shown in Integrations and Libraries
@@ -810,7 +816,7 @@ func (t KindLibraryTab) EffectiveCard() string {
 
 // IsZero reports whether every field of the library declaration is empty.
 func (d KindLibraryDecl) IsZero() bool {
-	return d.Name == "" && d.Icon == "" && d.Card == "" && d.DateDisplay == "" && d.Experience == "" && len(d.Tabs) == 0 && len(d.Shelves) == 0 && d.When.IsZero()
+	return d.KeptOnly == nil && d.Name == "" && d.Icon == "" && d.Card == "" && d.DateDisplay == "" && d.Experience == "" && len(d.Tabs) == 0 && len(d.Shelves) == 0 && d.When.IsZero()
 }
 
 // OpenAt reports whether the library's schedule (When) lets apps show it at
@@ -1265,6 +1271,7 @@ type KindImportDecl struct {
 	Links []string `json:"links,omitempty"`
 	// Identify: the plugin answers /identify, which file imports need.
 	Identify bool `json:"identify,omitempty"`
+	Library  bool `json:"library,omitempty"`
 }
 
 // KindRelatedDecl names which relation purposes a kind's plugin answers.

@@ -10,15 +10,23 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
 // maxExpand caps how many items a URI may expand to (a whole section).
 const maxExpand = frontend.PlaylistExpandLimit
+
+// playQueueRowWait bounds how long a play press waits for a Home row
+// that is still being made. Home itself never waits: it shows what is
+// ready and rebuilds behind it. A press has nothing to show instead,
+// so it waits for the work already running to settle, and no longer.
+const playQueueRowWait = 10 * time.Second
 
 var (
 	reSectionOnDeckPath = regexp.MustCompile(`^/library/sections/(\d+)/onDeck$`)
@@ -481,37 +489,72 @@ func (s *Server) expandURIWith(ctx context.Context, pr *Request, uri string, for
 		}
 		ctx = s.withHomePins(ctx, pr, q)
 		sections := parseSectionList(q.Get("contentDirectoryID"))
-		var h hubSpec
-		var ok bool
-		if revision != "" {
-			h, ok, err = s.resolvePublishedHub(ctx, pr, id, revision, q.Get("metadataID"), sections, false)
-		} else if h, ok, err = s.readPublishedHub(ctx, pr, id, "", q.Get("metadataID"), sections, false); err == nil && !ok {
-			h, ok, err = s.findHub(ctx, pr, id, sections, q.Get("metadataID"), maxExpand)
+		resolveRow := func(actx context.Context) ([]frontend.RatingKey, bool, error) {
+			var h hubSpec
+			var ok bool
+			var err error
+			if revision != "" {
+				h, ok, err = s.resolvePublishedHub(actx, pr, id, revision, q.Get("metadataID"), sections, false)
+			} else if h, ok, err = s.readPublishedHub(actx, pr, id, "", q.Get("metadataID"), sections, false); err == nil && !ok {
+				h, ok, err = s.findHub(actx, pr, id, sections, q.Get("metadataID"), maxExpand)
+			}
+			if err != nil || !ok {
+				return nil, ok, err
+			}
+			// Use the rendered row so availability and viewer restrictions match
+			// the items the client was offered, including episode parent policy.
+			noExpandCtx := frontend.WithNoContainerExpand(actx)
+			var out []frontend.RatingKey
+			for _, md := range s.renderHub(actx, pr, h, hubCtx{}).Metadata {
+				k, err := frontend.ParseRatingKey(md.RatingKey)
+				if err != nil {
+					continue
+				}
+				sub, err := expand(noExpandCtx, k)
+				if err == nil {
+					out = append(out, sub...)
+				}
+				if len(out) >= maxExpand {
+					break
+				}
+			}
+			return out, true, nil
 		}
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, frontend.ErrNotFound
-		}
-		// Use the rendered row so availability and viewer restrictions match
-		// the items the client was offered, including episode parent policy.
-		noExpandCtx := frontend.WithNoContainerExpand(ctx)
-		var out []frontend.RatingKey
-		for _, md := range s.renderHub(ctx, pr, h, hubCtx{}).Metadata {
-			k, err := frontend.ParseRatingKey(md.RatingKey)
+		// Observing lets builders omit rows while an index is being built.
+		// Only the ordinary read can supply the queue, including on retries.
+		var deadline time.Time
+		for {
+			epoch := frontend.HomeWorkEpochFor(ctx)
+			out, ok, err := resolveRow(ctx)
 			if err != nil {
-				continue
+				return nil, err
 			}
-			sub, err := expand(noExpandCtx, k)
-			if err == nil {
-				out = append(out, sub...)
+			if forQueue && len(out) == 0 {
+				if deadline.IsZero() {
+					deadline = time.Now().Add(playQueueRowWait)
+				}
+				// Probe with a fresh memo so a cached miss cannot hide pending
+				// work. It may already have settled since the ordinary read.
+				var work frontend.HomeWork
+				if _, _, err := resolveRow(work.Observe(reqmemo.With(reqmemo.Detach(ctx)))); err != nil {
+					return nil, err
+				}
+				if work.Awaited() || frontend.HomeWorkEpoch() != epoch {
+					if !waitHomeWorkSettled(ctx, epoch, deadline) {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						return nil, frontend.ErrNotAvailable
+					}
+					ctx = reqmemo.With(reqmemo.Detach(ctx))
+					continue
+				}
 			}
-			if len(out) >= maxExpand {
-				break
+			if !ok {
+				return nil, frontend.ErrNotFound
 			}
+			return out, nil
 		}
-		return out, nil
 	case reMetadataPath.MatchString(path):
 		m := reMetadataPath.FindStringSubmatch(path)
 		keys, err := parseKeys(m[1])
@@ -666,6 +709,28 @@ func (s *Server) expandURIWith(ctx context.Context, pr *Request, uri string, for
 		return capKeys(out), nil
 	}
 	return nil, fmt.Errorf("unsupported uri path %q", path)
+}
+
+// waitHomeWorkSettled waits until deferred home work has settled past
+// epoch, the person has gone, or the deadline passes. It only watches
+// the epoch counter; nothing is read again until it moves.
+func waitHomeWorkSettled(ctx context.Context, epoch uint64, deadline time.Time) bool {
+	for {
+		left := time.Until(deadline)
+		if left <= 0 || ctx.Err() != nil {
+			return false
+		}
+		if frontend.HomeWorkEpoch() != epoch {
+			return true
+		}
+		timer := time.NewTimer(min(left, 100*time.Millisecond))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
 }
 
 func capKeys(ks []frontend.RatingKey) []frontend.RatingKey {

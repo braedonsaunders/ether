@@ -10,6 +10,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/playback"
+	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/problems"
 	"github.com/braedonsaunders/ether/internal/stats"
 )
@@ -22,7 +23,7 @@ func (a *App) buildInsights() {
 		return (ownerPlayback{Playback: a.playback, app: a}).Session(context.Background(), id)
 	}
 	nodeNames := &clusterNodeNameCache{}
-	a.stats = stats.New(a.db, stats.Options{AsyncObservations: true, DeliveredVOD: a.personalize.ObserveDeliveredPlay, NodeID: a.clusterNodeID(), NodeName: func(nodeID string) string { return nodeNames.lookup(a, nodeID) }, Now: parityClock(), Availability: a.dbAvail, Playback: a.playback, Session: ownerSession, LocalityReason: a.playbackLocalityReason, LiveSessions: a.placedViewingSessions, OwnsLiveSamples: a.liveTVWorkAllowed, HasRemotePlaybackOwner: func(ctx context.Context, user int64, client string, key core.RatingKey, protocol core.Protocol) (bool, error) {
+	a.stats = stats.New(a.db, stats.Options{AsyncObservations: true, DeliveredVOD: a.personalize.ObserveDeliveredPlay, NodeID: a.clusterNodeID(), NodeName: func(nodeID string) string { return nodeNames.lookup(a, nodeID) }, Now: parityClock(), Availability: a.dbAvail, Playback: a.playback, PluginMedia: pluginitems.ActivityMedia, Session: ownerSession, LocalityReason: a.playbackLocalityReason, LiveSessions: a.placedViewingSessions, OwnsLiveSamples: a.liveTVWorkAllowed, HasRemotePlaybackOwner: func(ctx context.Context, user int64, client string, key core.RatingKey, protocol core.Protocol) (bool, error) {
 		if a.frontends == nil || a.frontends.broker == nil {
 			return false, core.ErrNotAvailable
 		}

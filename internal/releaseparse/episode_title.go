@@ -243,11 +243,26 @@ func marksBeforeMetadata(tailWords []string, i int) bool {
 	return i > start && i < len(tailWords) && technicalEpisodeWord(tailWords, i)
 }
 
+// languagePairTag reports a hyphen-joined list of audio language tags
+// ("SPA-ENG", "ITA-ENG"): release metadata, not an episode subtitle.
+func languagePairTag(u string) bool {
+	parts := strings.Split(u, "-")
+	if len(parts) < 2 {
+		return false
+	}
+	for _, p := range parts {
+		if !slices.ContainsFunc(languages, func(l struct{ token, name string }) bool { return l.token == p }) {
+			return false
+		}
+	}
+	return true
+}
+
 // technicalEpisodeWord reports a word that begins the release metadata.
 func technicalEpisodeWord(tailWords []string, i int) bool {
 	u := strings.ToUpper(strings.Trim(tailWords[i], "-"))
 	base := strings.SplitN(u, "-", 2)[0]
-	technical := false
+	technical := languagePairTag(u)
 	for _, kw := range boundaryKeywords {
 		if u == kw || base == kw {
 			technical = true
@@ -268,7 +283,7 @@ func technicalEpisodeWord(tailWords []string, i int) bool {
 		"READNFO", "UNCENSORED", "EXTENDED", "WS", "FS", "NTSC", "PAL",
 		// Release tags that can precede the resolution; they are not
 		// episode title words ("Show.S01E01.DV.2160p.WEB").
-		"DV", "DOVI", "HDR10PLUS", "SDR", "HYBRID", "RERIP", "REAL", "10BIT", "DUAL", "DL",
+		"DV", "DOVI", "HDR10PLUS", "SDR", "HYBRID", "RERIP", "REAL", "10BIT", "DUAL", "DL", "DUAL-AUDIO", "DUALAUDIO",
 		"SUBT", "SUBTITULADO", "VOSE", "VOS",
 		"UNCUT", "REMASTERED", "IMAX",
 		"BW", "FINAL", "REPACK2", "REPACK3", "PROPER2",
@@ -388,6 +403,17 @@ func trimExplicitPart(words []string) ([]string, bool) {
 		}
 	}
 	return words, false
+}
+
+// EpisodeSubtitleNamesAny uses the same full and split-part evidence as
+// EpisodeSubtitleConflict for the sibling titles on a file target.
+func EpisodeSubtitleNamesAny(name string, titles []string) bool {
+	matches := func(match func(string) bool, ok bool) bool {
+		return ok && slices.ContainsFunc(titles, func(title string) bool {
+			return strings.TrimSpace(title) != "" && matchesCatalogEpisodeTitle(title, match)
+		})
+	}
+	return matches(extractEpisodeTitleMatcher(name, true)) || matches(extractEpisodeTitleMatcherPart(name, true, true))
 }
 
 // EpisodeSubtitleConflict requires a known title of another episode. Titles
@@ -572,10 +598,13 @@ func episodeSeriesYear(name string) seriesYear {
 	consider(reSeasonWord.FindStringIndex(spaced))
 	consider(reOrdinalSeasonWord.FindStringIndex(spaced))
 	consider(reMiniseriesPart.FindStringIndex(spaced))
-	consider(reRussianSeason.FindStringIndex(spaced))
-	consider(reRussianSeasonSuffix.FindStringIndex(spaced))
-	consider(reRussianEpisode.FindStringIndex(spaced))
-	consider(reRussianEpisodeSuffix.FindStringIndex(spaced))
+	if strings.IndexByte(spaced, 0xd0) >= 0 || strings.IndexByte(spaced, 0xd1) >= 0 {
+		consider(reRussianSeason.FindStringIndex(spaced))
+		consider(reRussianSeasonSuffix.FindStringIndex(spaced))
+		consider(reRussianEpisode.FindStringIndex(spaced))
+		consider(reRussianEpisodeSuffix.FindStringIndex(spaced))
+		consider(reRussianCount.FindStringIndex(spaced))
+	}
 	if cut < 0 {
 		return seriesYear{}
 	}

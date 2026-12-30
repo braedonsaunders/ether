@@ -338,6 +338,13 @@ func (s *State) GetPlaylistHeaders(ctx context.Context, userID int64, keys []cor
 	return out, nil
 }
 
+type importGUID struct{}
+
+// WithImportGUID preserves the identity of a playlist across repeated file imports.
+func WithImportGUID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, importGUID{}, id)
+}
+
 // Create makes a playlist with the given items in order.
 func (s *State) Create(ctx context.Context, userID int64, title string, items []core.RatingKey) (*core.Playlist, error) {
 	now := s.now().UTC()
@@ -347,8 +354,12 @@ func (s *State) Create(ctx context.Context, userID int64, title string, items []
 	}
 	defer tx.Rollback()
 	var id int64
+	guid, _ := ctx.Value(importGUID{}).(string)
+	if guid == "" {
+		guid = uuid.NewString()
+	}
 	if err := tx.QueryRowContext(ctx, `INSERT INTO state_playlists(user_id, title, smart, updated_at,added_at,guid) VALUES(?,?,0,?,?,?) RETURNING id`,
-		userID, title, now.UnixNano(), now.UnixNano(), uuid.NewString()).Scan(&id); err != nil {
+		userID, title, now.UnixNano(), now.UnixNano(), guid).Scan(&id); err != nil {
 		return nil, err
 	}
 	for i, k := range items {

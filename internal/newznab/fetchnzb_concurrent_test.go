@@ -43,7 +43,7 @@ func blockingNZBServer(t *testing.T, hits *atomic.Int32, release chan struct{}) 
 	body := make([]byte, 0, (4<<20)+64)
 	body = append(body, []byte(`<?xml version="1.0"?><nzb>`)...)
 	body = append(body, bytes.Repeat([]byte{'A'}, 4<<20)...)
-	body = append(body, []byte(`</nzb>`)...)
+	body = append(body, []byte(`<file subject="x"><segments><segment bytes="10" number="1">m1@test</segment></segments></file></nzb>`)...)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		select {
@@ -171,7 +171,7 @@ func TestFetchNZBErrorNotCachedPastFlight(t *testing.T) {
 			http.Error(w, "boom", http.StatusBadGateway)
 			return
 		}
-		_, _ = w.Write([]byte(`<?xml version="1.0"?><nzb></nzb>`))
+		_, _ = w.Write([]byte(fakeNZB))
 	}))
 	defer srv.Close()
 	c := New(testConfig(srv.URL), nil, Options{Vault: &testVault{}})
@@ -194,7 +194,7 @@ func TestFetchNZBForegroundRetriesBackgroundBudgetRefusal(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		_, _ = w.Write([]byte(`<?xml version="1.0"?><nzb></nzb>`))
+		_, _ = w.Write([]byte(fakeNZB))
 	}))
 	defer srv.Close()
 	c := New(testConfig(srv.URL), nil, Options{Vault: &testVault{}})

@@ -611,3 +611,119 @@ func TestPlutoLiveStreamAuthorizationAfterPluginUpdate(t *testing.T) {
 	check("https://siloh-ns1.plutotv.net", true)
 	check("https://pluto.tv.example.net", false)
 }
+
+func TestLivePlaybackFollowsOnlyOwnerApprovedStarts(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := t.Context()
+	man := baseManifest()
+	man.Ether.Permissions.Network = []string{"manifest.example", "192.0.2.88", OperatorNetworkEntry}
+	raw, err := json.Marshal(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := env.m.PreviewInstall(ctx, Source{Kind: "studio", Manifest: raw, Files: map[string][]byte{"dist/plugin.js": []byte("// example")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grants := Grants{LocalHosts: []string{"tuner.local:8080", "second.local:8080", "192.0.2.88"}, OperatorHosts: []string{"panel.example:8443"}}
+	rec, err := env.m.Install(ctx, p, InstallOptions{Grants: grants})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parse := func(raw string) *url.URL {
+		t.Helper()
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	allowCDN := func(host string) bool { return host == "source.example" }
+	target := parse("https://edge.example/object")
+	for _, tc := range []struct {
+		name, root string
+		approved   bool
+	}{
+		{"operator", "https://panel.example:8443/input", true},
+		{"local", "http://tuner.local:8080/input", true},
+		{"source", "https://source.example/input", true},
+		{"manifest only", "https://manifest.example/input", false},
+		{"legacy manifest IP", "https://192.0.2.88/input", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := parse(tc.root)
+			_, guarded, approved, err := env.m.AuthorizeLivePlaybackRequest(ctx, rec.ID, start, nil, allowCDN)
+			if err != nil || !guarded || approved != tc.approved {
+				t.Fatalf("start guarded=%v approved=%v err=%v", guarded, approved, err)
+			}
+			_, _, _, err = env.m.AuthorizeLivePlaybackRequest(ctx, rec.ID, target, start, allowCDN)
+			if tc.approved && err != nil || !tc.approved && !errors.Is(err, ErrPermissionDenied) {
+				t.Fatalf("followed request: %v", err)
+			}
+		})
+	}
+	if _, _, err := env.m.AuthorizeLiveStreamURL(ctx, rec.ID, target); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("an independent request used another stream's scope: %v", err)
+	}
+	if _, err := env.m.HostFor(rec.ID).HTTPFetch(ctx, FetchRequest{URL: target.String()}); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("plugin fetch used playback scope: %v", err)
+	}
+
+	plain := parse("http://edge.example/object")
+	secureStart := parse("https://panel.example:8443/input")
+	plainStart := parse("http://panel.example:8443/input")
+	if _, _, _, err := env.m.AuthorizeLivePlaybackRequest(ctx, rec.ID, plain, secureStart, allowCDN); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("TLS downgrade: %v", err)
+	}
+	if _, _, _, err := env.m.AuthorizeLivePlaybackRequest(ctx, rec.ID, plain, plainStart, allowCDN); err != nil {
+		t.Fatalf("HTTP start: %v", err)
+	}
+	if _, _, _, err := env.m.AuthorizeLivePlaybackRequest(ctx, rec.ID, target, parse("https://source.example/input"), nil); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("removed source grant: %v", err)
+	}
+
+	otherLocal := parse("http://second.local:8080/object")
+	inherited := safefetch.WithTrustedOrigin(safefetch.WithMediaURLPolicy(ctx), otherLocal.String())
+	requestCtx, _, _, err := env.m.AuthorizeLivePlaybackRequest(inherited, rec.ID, otherLocal, plainStart, allowCDN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, addr := range []string{"10.1.2.3", "127.0.0.1", "169.254.169.254", "168.63.129.16", "100.100.100.200", "0.0.0.0", "224.0.0.1", "192.168.1.2", "100.64.1.2",
+		"fc00::1", "fe80::1", "::1", "::", "ff02::1", "::ffff:10.1.2.3", "::ffff:169.254.169.254"} {
+		guard := &safefetch.Guard{
+			LookupIP: func(context.Context, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr(addr)}, nil
+			},
+			Dial: func(context.Context, string, string) (net.Conn, error) {
+				t.Errorf("dial attempted with a non-public DNS answer %s", addr)
+				return nil, errors.New("unexpected dial")
+			},
+		}
+		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, otherLocal.String(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := guard.Transport(nil).RoundTrip(req); !errors.Is(err, safefetch.ErrBlocked) {
+			t.Errorf("followed DNS address %s: %v", addr, err)
+		}
+	}
+
+	env.m.deps.IsIndexerHost = func(host, port string) bool { return host == "edge.example" && port == "443" }
+	if _, _, _, err := env.m.AuthorizeLivePlaybackRequest(ctx, rec.ID, target, secureStart, allowCDN); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("indexer destination: %v", err)
+	}
+	env.m.deps.IsIndexerHost = nil
+	grants.Revoked = []string{"network"}
+	if err := env.m.SetGrants(ctx, rec.ID, grants); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := env.m.AuthorizeLivePlaybackRequest(ctx, rec.ID, target, secureStart, allowCDN); !errors.Is(err, ErrPermissionDenied) {
+		t.Fatalf("revoked network permission: %v", err)
+	}
+	if err := env.m.SetEnabled(ctx, rec.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := env.m.AuthorizeLivePlaybackRequest(ctx, rec.ID, target, secureStart, allowCDN); !errors.Is(err, ErrDisabled) {
+		t.Fatalf("disabled plugin: %v", err)
+	}
+}

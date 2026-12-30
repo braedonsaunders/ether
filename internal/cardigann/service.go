@@ -299,21 +299,35 @@ type backend struct {
 	tvCats    []int
 }
 
+// accountRefused marks a refused sign-in for the indexer's rest at the
+// newznab layer, which owns the growing pause by account.
+func accountRefused(err error) error {
+	var already *newznab.AccountRefusedError
+	if errors.Is(err, ErrLogin) && !errors.As(err, &already) {
+		return &newznab.AccountRefusedError{Err: err}
+	}
+	return err
+}
+
 func (b backend) Search(ctx context.Context, req core.SearchRequest, reserve func(context.Context, string) error) ([]core.Release, error) {
-	return b.r.Search(ctx, req, b.movieCats, b.tvCats, reserve)
+	rels, err := b.r.Search(ctx, req, b.movieCats, b.tvCats, reserve)
+	return rels, accountRefused(err)
 }
 
 // Recent implements newznab.RecentBackend.
 func (b backend) Recent(ctx context.Context, reserve func(context.Context, string) error) ([]core.Release, error) {
-	return b.r.Recent(ctx, b.movieCats, b.tvCats, reserve)
+	rels, err := b.r.Recent(ctx, b.movieCats, b.tvCats, reserve)
+	return rels, accountRefused(err)
 }
 
 func (b backend) FetchNZB(ctx context.Context, r core.Release, reserve func(context.Context, string) error) ([]byte, error) {
-	return b.r.FetchNZB(ctx, r, reserve)
+	body, err := b.r.FetchNZB(ctx, r, reserve)
+	return body, accountRefused(err)
 }
 
 func (b backend) ResolveTorrent(ctx context.Context, r core.Release, reserve func(context.Context, string) error) (core.Release, error) {
-	return b.r.ResolveTorrent(ctx, r, reserve)
+	out, err := b.r.ResolveTorrent(ctx, r, reserve)
+	return out, accountRefused(err)
 }
 
 // Backend implements newznab.Options.Backend for built-in indexers.

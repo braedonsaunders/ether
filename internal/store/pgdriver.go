@@ -57,14 +57,15 @@ type pgConnector struct {
 	// it for dead; 0 leaves that to PostgreSQL.
 	silence time.Duration
 	// watches: the watch of places is this connector's own and ends with it.
-	watches bool
+	watches  bool
+	readMode *pgReadMode
 }
 
 func newPGConnector(cfg *pgx.ConnConfig, onClose func() error, opts ...stdlib.OptionOpenDB) *pgConnector {
 	cfg = cfg.Copy()
 	cfg.DialFunc = notePGCalls(cfg.DialFunc)
 	domain := fmt.Sprintf("postgres:%s:%d/%s", cfg.Host, cfg.Port, cfg.Database)
-	return &pgConnector{silence: postgresSilence, inner: stdlib.GetConnector(*cfg, opts...), onClose: onClose, domain: domain, name: cfg.RuntimeParams["application_name"]}
+	return &pgConnector{silence: postgresSilence, readMode: &pgReadMode{}, inner: stdlib.GetConnector(*cfg, opts...), onClose: onClose, domain: domain, name: cfg.RuntimeParams["application_name"]}
 }
 
 var _ io.Closer = (*pgConnector)(nil)
@@ -72,6 +73,7 @@ var _ io.Closer = (*pgConnector)(nil)
 // limit keeps the connections that live in PostgreSQL to n (pgPlaces).
 func (c *pgConnector) limit(n int, watch *pgWatch) *pgConnector {
 	c.places = newPGPlaces(n, watch, c.name)
+	c.readMode = watch.readMode
 	return c
 }
 
@@ -91,7 +93,7 @@ func (c *pgConnector) Connect(ctx context.Context) (driver.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &pgConn{inner: conn, domain: c.domain}, nil
+		return &pgConn{inner: conn, domain: c.domain, readMode: c.readMode}, nil
 	}
 	place, err := c.places.take(ctx)
 	if err != nil {
@@ -107,7 +109,7 @@ func (c *pgConnector) Connect(ctx context.Context) (driver.Conn, error) {
 		_ = place.closeConn(conn)
 		return nil, err
 	}
-	return &pgConn{inner: conn, domain: c.domain, place: place}, nil
+	return &pgConn{inner: conn, domain: c.domain, place: place, readMode: c.readMode}, nil
 }
 
 func (c *pgConnector) Driver() driver.Driver { return &pgDriver{} }
@@ -132,6 +134,9 @@ type pgConn struct {
 	inner  *stdlib.Conn
 	domain string
 	place  *pgPlace // nil: not counted
+
+	readMode *pgReadMode
+	serial   bool
 }
 
 var (
@@ -157,23 +162,23 @@ func (c *pgConn) PrepareContext(ctx context.Context, query string) (driver.Stmt,
 	if err != nil {
 		return nil, err
 	}
-	return pgStmt{stmt.(*stdlib.Stmt), query, c.domain}, nil
+	return pgStmt{stmt.(*stdlib.Stmt), query, c}, nil
 }
 
 type pgStmt struct {
 	*stdlib.Stmt
-	query  string
-	domain string
+	query string
+	conn  *pgConn
 }
 
 func (s pgStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
-	return measurePGExec(ctx, s.domain, s.query, args, func() (driver.Result, error) {
+	return s.conn.exec(ctx, s.query, args, func() (driver.Result, error) {
 		return s.Stmt.ExecContext(ctx, args)
 	})
 }
 
 func (s pgStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
-	return measurePGQuery(ctx, s.domain, s.query, args, func() (driver.Rows, error) {
+	return s.conn.query(ctx, s.query, args, func() (driver.Rows, error) {
 		return s.Stmt.QueryContext(ctx, args)
 	})
 }
@@ -186,7 +191,7 @@ func (c *pgConn) Close() error {
 }
 
 func (c *pgConn) Begin() (driver.Tx, error) {
-	return c.inner.BeginTx(context.Background(), driver.TxOptions{})
+	return c.BeginTx(context.Background(), driver.TxOptions{})
 }
 
 func (c *pgConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
@@ -204,6 +209,9 @@ func (c *pgConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx,
 			}
 		}()
 	}
+	if err := c.applyReadMode(ctx); err != nil {
+		return nil, err
+	}
 	tx, err := c.inner.BeginTx(ctx, opts)
 	if err == nil && !opts.ReadOnly {
 		if rec := withCensus(ctx, rec); rec != nil {
@@ -216,7 +224,7 @@ func (c *pgConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx,
 }
 
 func (c *pgConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	res, err := measurePGExec(ctx, c.domain, query, args, func() (driver.Result, error) {
+	res, err := c.exec(ctx, query, args, func() (driver.Result, error) {
 		return c.inner.ExecContext(ctx, sharedRebind.get(query), args)
 	})
 	if err != nil {
@@ -248,7 +256,7 @@ func measurePGExec(ctx context.Context, domain, query string, args []driver.Name
 }
 
 func (c *pgConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	return measurePGQuery(ctx, c.domain, query, args, func() (driver.Rows, error) {
+	return c.query(ctx, query, args, func() (driver.Rows, error) {
 		return c.inner.QueryContext(ctx, sharedRebind.get(query), args)
 	})
 }
@@ -281,7 +289,12 @@ func measurePGQuery(ctx context.Context, domain, query string, args []driver.Nam
 
 func (c *pgConn) Ping(ctx context.Context) error { return c.inner.Ping(ctx) }
 
-func (c *pgConn) ResetSession(ctx context.Context) error { return c.inner.ResetSession(ctx) }
+func (c *pgConn) ResetSession(ctx context.Context) error {
+	if err := c.inner.ResetSession(ctx); err != nil {
+		return err
+	}
+	return c.applyReadMode(ctx)
+}
 
 // CheckNamedValue passes values straight to pgx, except bool and text. The
 // schema stores flags in BIGINT columns (as SQLite stores them in INTEGER),

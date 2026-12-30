@@ -39,6 +39,16 @@ func (m *Manager) sessionFitsSelection(ctx context.Context, s *session, caps cor
 	if g == nil || m.releaseBlockedLocally(g.releaseID()) {
 		return false
 	}
+	// A seek or track change can ask for a new decision on the open
+	// link. Only a new play needs an account to open another link.
+	if !s.isKind() && g.res != nil && !m.playbackAccountAvailable(g.res.Release) {
+		s.mu.Lock()
+		continuing := !s.preparedOnly && !s.stoppedBySurface && s.viewerState != "stopped" && s.stopAt.IsZero()
+		s.mu.Unlock()
+		if !continuing {
+			return false
+		}
+	}
 	if !exact && isAutoVersionSelector(prefer) {
 		req := core.ResolveRequest{Title: s.title, Client: caps, User: &s.user, Prefer: prefer}
 		if (!s.isKind() && g.res != nil && !m.sourceAllowedByAlwaysUsenet(g.res.Release)) ||

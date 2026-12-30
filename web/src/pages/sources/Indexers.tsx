@@ -199,10 +199,13 @@ function LiveStatusBadge({
     status = <Badge variant="warning">{t("Personal cap reached")}</Badge>;
   }
   const loginRejected = s.lastError === "auth_failed";
-  if (!loginRejected) return status ?? null;
+  const refused = s.lastError === "refused";
+  if (!loginRejected && !refused) return status ?? null;
   return (
     <>
-      <Badge variant="destructive">{t("Login rejected")}</Badge>
+      <Badge variant="destructive">
+        {loginRejected ? t("Login rejected") : t("Account refused")}
+      </Badge>
       {status}
     </>
   );

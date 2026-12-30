@@ -208,6 +208,80 @@ func TestARunningCopyStaysCopied(t *testing.T) {
 	}
 }
 
+// While no encoder can take over a damaged copy, a web page gets none of it. The input
+// keeps sending, so only this brings the channel to another one, also when it sends in
+// bursts. No encoder is asked for meanwhile: that would end the checks.
+func TestAWebPageLeavesADamagedInputNoEncoderTakesOver(t *testing.T) {
+	for name, tc := range map[string]struct {
+		caps core.ClientCaps
+		age  time.Duration // of the input's last data
+	}{
+		"a steady input":                        {caps: core.ClientCaps{Product: "Jellyfin Web"}},
+		"bursts":                                {caps: core.ClientCaps{Product: "Jellyfin Web"}, age: 2 * time.Second},
+		"a player that leaves a still playlist": {caps: core.ClientCaps{Protocol: "vela", Platform: "web", NativeBrowserLiveHLS: true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var log lockedBuffer
+				client := &http.Client{Transport: lifecycleTransport(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{Request: r, StatusCode: 404, Header: make(http.Header), Body: http.NoBody}, nil
+				})}
+				s := &Service{ctx: ctx, o: Options{Logger: slog.New(slog.NewTextHandler(&log, nil)), Now: time.Now, HTTPClient: client},
+					inputRelay: inputRelay{host: "unused.test", grants: make(map[[32]byte]*inputGrant), bySess: make(map[*session]*inputGrant)}}
+				s.history.s = s
+				s.setTranscoder(&brokenEncoder{copyOnly: true})
+				channel := Channel{ID: directChannelPrefix + "1", Kind: "iptv", OwnerStreamSources: true, StreamSources: []StreamSource{
+					{ID: "0", URL: "http://provider.test/0.ts", Enabled: true}, {ID: "1", URL: "http://provider.test/1.ts", Enabled: true}}}
+				ss := &session{ctx: ctx, ready: true, info: SessionInfo{ID: "damaged", Channel: channel}, inputSource: channel.StreamSources[0]}
+				g := &inputGrant{ctx: ctx, cancel: func() {}, resources: map[string]*relayResource{"0": {name: "input.ts"}}}
+				g.snap.Store(&healthSnap{h: UpstreamHealth{Kind: "ts", Connected: true, LiveSocket: true, DataAge: tc.age}})
+				s.inputRelay.health.Store(ss, g)
+				s.inputRelay.bySess[ss] = g
+				info := core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}}}
+				dec := core.Decision{Container: transcode.ContainerMPEGTS, VideoCopy: true, AudioCopy: true}
+				p := s.newRelayProducer(ss, info, tc.caps, dec, 2*time.Second)
+				p.tl.slates = func(slateProfile) *slateClip {
+					return &slateClip{ext: "ts", dur: 2 * time.Second, data: slateTS(0)}
+				}
+				p.damageRetryAt = time.Now().Add(steadyRetry)
+				// Five pieces are listed, then none any more.
+				if err := p.adopt("copied", &scriptedCopy{start: time.Now(), cuts: []float64{2, 2, 2, 2, 2}, ext: "ts"}, func() {}, info, dec, 2*time.Second, true); err != nil {
+					t.Fatal(err)
+				}
+				lease := s.runRelay(ss, p)
+				defer lease.release()
+				time.Sleep(10*time.Second + producerHangs - 2*time.Second)
+				p.mu.Lock()
+				escalated := p.escalated
+				p.mu.Unlock()
+				if escalated {
+					t.Error("its copy is no longer checked")
+				}
+				time.Sleep(3 * time.Second)
+				if !strings.Contains(log.String(), `reason="input damaged"`) {
+					t.Errorf("the web page was not taken to another input:\n%s", log.String())
+				}
+			})
+		})
+	}
+}
+
+// A web page's copy that no encoder can take over stays a copy with all its checks,
+// whatever asked for the encoder.
+func TestAWebPagesCopyIsCheckedWithoutAnEncoder(t *testing.T) {
+	s := testService(t, Options{})
+	s.setTranscoder(&brokenEncoder{copyOnly: true})
+	ss := &session{ctx: t.Context(), info: SessionInfo{ID: "refused", Channel: Channel{ID: "c"}}, inputSource: StreamSource{ID: "src"}}
+	info := core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}}}
+	p := s.newRelayProducer(ss, info, core.ClientCaps{Product: "Jellyfin Web"}, core.Decision{Container: "mpegts", VideoCopy: true}, 2*time.Second)
+	p.escalate(t.Context(), "copy cannot cut segments from this source")
+	if p.escalated {
+		t.Fatal("its copy is no longer checked")
+	}
+}
+
 // workingEncoder starts producers that cut every two seconds, and copies with the
 // given cuts.
 type workingEncoder struct {
@@ -321,9 +395,6 @@ func TestAGapTooLongToCopyEndsACopy(t *testing.T) {
 					t.Errorf("the reconnect screen came %d times, want %d", got, tc.cards)
 				}
 				lease.release()
-				if next, why := s.historyDecision(ss, info, dec, 2*time.Second); !next.VideoCopy || why != "" {
-					t.Errorf("the next start is converted: %q", why)
-				}
 			})
 		})
 	}

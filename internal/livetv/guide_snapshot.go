@@ -204,7 +204,7 @@ func (s *Service) waitVirtualGuideInflight() {
 
 func (s *Service) hasLiveActivity() bool {
 	s.mu.Lock()
-	activeSessions := len(s.sessions) > 0
+	activeSessions := s.activeSessionCountLocked() > 0
 	s.mu.Unlock()
 	if activeSessions {
 		return true

@@ -88,7 +88,7 @@ func permanentGrabFailure(err error) bool {
 			return true
 		}
 	}
-	return strings.Contains(err.Error(), "is not an NZB")
+	return false // an answer that is no NZB at all (newznab.ErrNotNZB) says nothing of the post
 }
 
 func appendUniqueKey(dst []string, k string) []string {
@@ -344,7 +344,10 @@ func (s *Service) loadContentIdentityState(ctx context.Context) {
 	}
 
 	if frows, err := s.db.QueryContext(ctx,
-		`SELECT content_id, reason, updated_at, copy FROM resolver_failed_grabs WHERE updated_at>=? ORDER BY updated_at DESC LIMIT ?`,
+		`SELECT content_id, reason, updated_at, copy FROM (
+		   SELECT content_id, reason, updated_at, copy, answer_policy FROM resolver_failed_grabs
+		   WHERE updated_at>=? ORDER BY updated_at DESC LIMIT ?
+		 ) recent WHERE NOT (`+legacyNZBAnswer+`)`,
 		now.Add(-failedGrabRetention).Unix(), maxFailedGrabs); err == nil {
 		s.mu.Lock()
 		if s.failedGrabs == nil {
@@ -674,8 +677,9 @@ func (s *Service) noteFailedGrab(ctx context.Context, keys []string, reason stri
 		}
 		for _, k := range saved {
 			if _, err := s.db.ExecContext(ctx,
-				`INSERT INTO resolver_failed_grabs(content_id, reason, updated_at, copy) VALUES (?, ?, ?, ?)
-				 ON CONFLICT(content_id) DO UPDATE SET reason=excluded.reason, updated_at=excluded.updated_at, copy=excluded.copy`,
+				`INSERT INTO resolver_failed_grabs(content_id, reason, updated_at, copy, answer_policy) VALUES (?, ?, ?, ?, 1)
+				 ON CONFLICT(content_id) DO UPDATE SET reason=excluded.reason, updated_at=excluded.updated_at,
+				 copy=excluded.copy, answer_policy=excluded.answer_policy`,
 				k, reason, now.Unix(), copy); err != nil {
 				return err
 			}
@@ -835,7 +839,7 @@ func (s *Service) reloadFailedGrab(ctx context.Context, id string) {
 	}
 	var reason, copy string
 	var at int64
-	err := s.db.QueryRowContext(ctx, `SELECT reason, updated_at, copy FROM resolver_failed_grabs WHERE content_id=?`, id).Scan(&reason, &at, &copy)
+	err := s.db.QueryRowContext(ctx, `SELECT reason, updated_at, copy FROM resolver_failed_grabs WHERE content_id=? AND NOT (`+legacyNZBAnswer+`)`, id).Scan(&reason, &at, &copy)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.failedGrabs == nil {

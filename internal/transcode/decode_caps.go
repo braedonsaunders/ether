@@ -161,6 +161,11 @@ func (f features) decodeAllowed(hw core.HWAccel, v *core.StreamInfo, budget time
 	return allowed
 }
 
+// Field reconstruction needs the software decoder's per-picture parity.
+func needsSoftwareFields(v *core.StreamInfo) bool {
+	return v != nil && v.HEVCFieldSequence
+}
+
 // decodeAdmission also reports when software is selected by source format
 // before attempting hardware, so live playback can report a normal CPU tune.
 //
@@ -171,6 +176,9 @@ func (f features) decodeAllowed(hw core.HWAccel, v *core.StreamInfo, budget time
 func (f features) decodeAdmission(hw core.HWAccel, v *core.StreamInfo, budget time.Duration, live bool) (allowed, softwareFormat bool) {
 	if v == nil {
 		return live, false
+	}
+	if needsSoftwareFields(v) {
+		return false, live
 	}
 	if f.decode == nil {
 		softwareFormat := live && !cardFormat(sourceDecodeKey(hw, v).codec)
@@ -228,6 +236,7 @@ func (s runSpec) gpuDecodeRoute(v *core.StreamInfo) string {
 type decodeProbeCache struct {
 	mu                   sync.Mutex
 	results              map[decodeKey]bool
+	expiredFailures      map[decodeKey]expiredHardwareFailure // status display only
 	unsupported          map[decodeKey]time.Time
 	refused              map[decodeRefusal]time.Time // by one source, until then
 	pending              map[decodeKey]chan struct{}
@@ -312,6 +321,22 @@ func (c *decodeProbeCache) request(k decodeKey, probe decodeProbeFunc, budget ti
 	return c.requestWithLegacy(k, k, probe, budget)
 }
 
+// Keep a working mapping (or a current refusal) until the idle
+// worker has checked the changed OpenCL arguments. Expired refusals
+// are display-only and never enter results.
+func (c *decodeProbeCache) priorVerdictLocked(k, legacy decodeKey) (decodeKey, bool) {
+	if k.operation == "hdr-to-sdr" && strings.Contains(k.variant, openCLToneVariant(true)) {
+		for _, old := range []decodeKey{k, legacy} {
+			old.variant = strings.Replace(old.variant, openCLToneVariant(true), "", 1)
+			if _, ok := c.results[old]; ok {
+				return old, true
+			}
+		}
+	}
+	_, ok := c.results[legacy]
+	return legacy, ok
+}
+
 func (c *decodeProbeCache) requestWithLegacy(k, legacy decodeKey, probe decodeProbeFunc, budget time.Duration) (bool, string) {
 	c.mu.Lock()
 	if until, rejected := c.unsupported[k]; rejected && c.now().Before(until) {
@@ -329,8 +354,8 @@ func (c *decodeProbeCache) requestWithLegacy(k, legacy decodeKey, probe decodePr
 		if !known || !ok && k.operation == "" && !strings.HasPrefix(strings.TrimPrefix(reason, "stored: "), decodeFailurePrefix) {
 			// A missing sample encoder or an unverified fixture does not
 			// overturn previously measured decode support.
-			if _, exists := c.results[legacy]; exists {
-				ok, reason = c.results[legacy], c.reasons[legacy]
+			if prior, found := c.priorVerdictLocked(k, legacy); found {
+				ok, reason = c.results[prior], c.reasons[prior]
 			}
 		}
 		c.mu.Unlock()
@@ -663,6 +688,7 @@ func (st *hardwareState) forgetDecodeChecks() {
 			clear(c.results)
 			clear(c.reasons)
 			clear(c.retries)
+			clear(c.expiredFailures)
 			c.mu.Unlock()
 		}
 	}
@@ -713,7 +739,7 @@ func (c *decodeProbeCache) work() {
 					retry = capabilityRetry{}
 				} else {
 					retry.attempts = min(retry.attempts+1, 8)
-					retry.at = c.now().Add(time.Minute << (retry.attempts - 1))
+					retry.at = c.now().Add(retry.delay())
 				}
 				// A sample that could not be constructed or verified does not
 				// establish hardware failure. Retry it in memory.
@@ -725,6 +751,7 @@ func (c *decodeProbeCache) work() {
 		c.mu.Lock()
 		published := c.ctx.Err() == nil
 		if published {
+			delete(c.expiredFailures, k)
 			if k.operation != "" && (c.results[k] != ok || (ok && capabilityMethod(c.reasons[k]) != capabilityMethod(reason))) {
 				c.toneRevision++
 				if _, previouslyKnown := c.results[k]; !known || previouslyKnown {

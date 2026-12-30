@@ -7,6 +7,15 @@ import { apiFetch, errorMessage } from "../../lib/api";
 import { useRegistry, type Descriptor } from "../../lib/extend";
 import { blankChannel, type Channel, type NotificationsData } from "./types";
 
+async function browserChannelID(subscription: PushSubscription) {
+  const hash = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(subscription.endpoint)),
+  );
+  return `browser-${Array.from(hash)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("")}`;
+}
+
 export function BrowserPush({
   data,
   descriptors: providedDescriptors,
@@ -41,6 +50,15 @@ export function BrowserPush({
       await navigator.serviceWorker.register("/ether/service-worker.js", { scope: "/ether/" });
       const registration = await navigator.serviceWorker.ready;
       let subscription = await registration.pushManager.getSubscription();
+      let previous: Channel | undefined;
+      if (subscription) {
+        const existingID = await browserChannelID(subscription);
+        previous = data.channels.find((c) => c.id === existingID);
+        if (previous && !previous.secrets?.subscription) {
+          await subscription.unsubscribe();
+          subscription = null;
+        }
+      }
       if (!subscription) {
         const key = Uint8Array.from(atob(publicKey.replace(/-/g, "+").replace(/_/g, "/")), (c) =>
           c.charCodeAt(0),
@@ -51,13 +69,8 @@ export function BrowserPush({
         });
         created = subscription;
       }
-      const hash = new Uint8Array(
-        await crypto.subtle.digest("SHA-256", new TextEncoder().encode(subscription.endpoint)),
-      );
-      const id = `browser-${Array.from(hash)
-        .map((b) => b.toString(16).padStart(2, "0"))
-        .join("")}`;
-      const previous = data.channels.find((c) => c.id === id);
+      const id = await browserChannelID(subscription);
+      previous = data.channels.find((c) => c.id === id) ?? previous;
       const channel: Channel = {
         ...(previous ?? blankChannel(descriptors, "webpush")),
         id,

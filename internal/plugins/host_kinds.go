@@ -86,6 +86,10 @@ type KindBackends struct {
 	// carries per-indexer search status alongside candidates (#733).
 	ResolveSourcesResult func(ctx context.Context, pluginID string, q core.SourceQuery) (core.SourceResolveResult, error)
 
+	// OpenRelease opens one file of a source plugin's release for the plugin
+	// that was offered it (http.fetchToCache with a release).
+	OpenRelease func(ctx context.Context, pluginID string, ref core.PluginReleaseRef, file string) (core.MediaSource, error)
+
 	NormalizeStoredReleaseLinks func(context.Context, []byte) ([]byte, error)
 
 	// PeekUsenetCheck returns a cached shared Usenet verdict by keyless NZB URL
@@ -131,6 +135,7 @@ func (m *Manager) SetKindBackends(b KindBackends) {
 	m.deps.Backends.KindLiveSearch = b.KindLiveSearch
 	m.deps.Backends.ResolveSources = b.ResolveSources
 	m.deps.Backends.ResolveSourcesResult = b.ResolveSourcesResult
+	m.deps.Backends.OpenRelease = b.OpenRelease
 	m.deps.Backends.NormalizeStoredReleaseLinks = b.NormalizeStoredReleaseLinks
 	m.deps.Backends.PeekUsenetCheck = b.PeekUsenetCheck
 	m.deps.Backends.AdmitBackgroundUsenetCheck = b.AdmitBackgroundUsenetCheck
@@ -170,6 +175,7 @@ func (m *Manager) kindBackends() KindBackends {
 		KindLiveSearch:             m.deps.Backends.KindLiveSearch,
 		ResolveSources:             m.deps.Backends.ResolveSources,
 		ResolveSourcesResult:       m.deps.Backends.ResolveSourcesResult,
+		OpenRelease:                m.deps.Backends.OpenRelease,
 		PeekUsenetCheck:            m.deps.Backends.PeekUsenetCheck,
 		AdmitBackgroundUsenetCheck: m.deps.Backends.AdmitBackgroundUsenetCheck,
 		CacheLimit:                 m.deps.Backends.CacheLimit,
@@ -1717,7 +1723,7 @@ func (h *host) cacheWriteCheck(ctx context.Context, libraryKey, name string) (Me
 	found := false
 	if man.Ether != nil {
 		for _, k := range man.Ether.Contributes.MediaKinds {
-			if core.PluginLibraryKey(h.plugin, k.Key) == libraryKey {
+			if k.CacheKey(h.plugin) == libraryKey {
 				decl, found = k, true
 			}
 		}
@@ -1752,7 +1758,7 @@ func (h *host) archiveExtractCheck(ctx context.Context, explicitLibraryKey strin
 		h.noteDenied(ctx, "cache")
 		return "", fmt.Errorf("%w: cache", ErrPermissionDenied)
 	}
-	return core.PluginLibraryKey(h.plugin, man.Ether.Contributes.MediaKinds[0].Key), nil
+	return man.Ether.Contributes.MediaKinds[0].CacheKey(h.plugin), nil
 }
 
 func (h *host) resolveExtractTarget(ctx context.Context, explicitLibraryKey, sourceLibraryKey, name string) (string, int64, error) {

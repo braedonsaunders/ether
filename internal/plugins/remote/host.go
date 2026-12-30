@@ -1056,6 +1056,12 @@ func (h *HostHandler) finishErr(w http.ResponseWriter, err error) bool {
 			return false
 		}
 		writeHostError(w, http.StatusTooManyRequests, "rate_limited", strings.TrimPrefix(err.Error(), "remote: rate limit exceeded: "))
+	case errors.Is(err, plugins.ErrJobsBusy):
+		sec := core.JobsBusyRetrySeconds(err, 5)
+		w.Header().Set("Retry-After", strconv.Itoa(sec))
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{
+			"code": "jobs_busy", "message": core.JobsBusyMessage(err), "retryAfterSec": sec,
+		}})
 	case errors.Is(err, ErrNotConfigured):
 		writeHostError(w, http.StatusNotImplemented, "not_configured", "Language model is not configured")
 	case errors.Is(err, ErrInvalidOutput):
@@ -1132,7 +1138,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 // writeHostError emits the EPP error shape (SPEC §5.1.2).
 func writeHostError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, map[string]any{
-		"error": map[string]any{"code": code, "message": message},
+		"error": map[string]any{"code": code, "message": plugins.RedactAddresses(message)},
 	})
 }
 

@@ -438,9 +438,10 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 		waitForAutomaticTranslation(ctx, t, b, access, session.ID, modelStarted, &searches, &downloads)
 		close(modelRelease)
 	}
+	release := title.Title + ".2000.720p.WEB-DL.H264.AAC" // operabilityMedia
 	for {
-		primary, _ := ledger.Status(ctx, viewer.ID, title.Key, "nl")
-		status, _ := ledger.Status(ctx, viewer.ID, title.Key, "de")
+		primary, _ := ledger.Status(ctx, viewer.ID, title.Key, "nl", release)
+		status, _ := ledger.Status(ctx, viewer.ID, title.Key, "de", release)
 		if translate {
 			live, liveErr := b.CurrentSubtitleSession(ctx, access, session.ID)
 			if liveErr != nil {

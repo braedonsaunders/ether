@@ -171,6 +171,7 @@ func (s *Service) decodeSource(b []byte) (Source, bool, error) {
 	if err := json.Unmarshal(b, &src); err != nil {
 		return Source{}, false, err
 	}
+	forgetGuessedLogins(&src)
 	return s.openSource(src)
 }
 

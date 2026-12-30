@@ -45,7 +45,9 @@ func cloudGuideLogoClient(pr *Request) bool {
 }
 
 func liveChannelImages(c frontend.LiveTVChannel, logo string) []model.Image {
-	return []model.Image{{Alt: c.Name, Type: "logo", URL: logo}}
+	// Plex calls this image type clearLogo. A single "logo" in a promoted
+	// row makes Plex for Fire TV on Vega reject the entire Home screen.
+	return []model.Image{{Alt: c.Name, Type: "clearLogo", URL: logo}}
 }
 
 // Airings with no programme artwork can use their own channel's logo as a tile.

@@ -5,11 +5,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/datafs"
 	"github.com/braedonsaunders/ether/internal/livetv/dvr"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const (
@@ -24,6 +27,43 @@ const (
 
 // dvrDiskUsage reads the volume holding the recordings; tests replace it.
 var dvrDiskUsage = datafs.Usage
+
+var (
+	errDVRStorageBusy         = errors.New("recording storage is in use")
+	errDVRFileUnavailableHere = errors.New("the recording file is unavailable on this node")
+)
+
+// In a standalone runtime, outstanding file appends share the free-space
+// reserve while SQL is unavailable.
+type dvrDiskReservations struct {
+	sync.Mutex
+	pending int64
+}
+
+func (d *dvrRuntime) reserveDVRDisk(path string, size int64, offline bool) (func(), error) {
+	b := &d.diskReservations
+	b.Lock()
+	defer b.Unlock()
+	if offline {
+		if err := d.checkDVRDisk(path, b.pending+size); err != nil {
+			return nil, err
+		}
+	}
+	b.pending += size
+	return func() {
+		b.Lock()
+		b.pending -= size
+		b.Unlock()
+	}, nil
+}
+
+func (d *dvrRuntime) checkDVRDisk(path string, size int64) error {
+	space := d.diskSpace(d.settings(), 0)
+	if !space.FreeKnown || space.freeShort(size) {
+		return &os.PathError{Op: "record", Path: path, Err: syscall.ENOSPC}
+	}
+	return nil
+}
 
 // dvrSpace is the recordings folder's use and the disk's free space.
 type dvrSpace struct {
@@ -68,22 +108,79 @@ func (sp dvrSpace) freeShort(need int64) bool {
 	return sp.FreeKnown && sp.Free-need < max(sp.MinFree, dvrDiskFloor)
 }
 
-// cleanStorage only selects eviction candidates while storage is short.
+type dvrDeletionCheck func(context.Context) error
+
+func (check dvrDeletionCheck) beforeDelete(ctx context.Context) error {
+	if check != nil {
+		return check(ctx)
+	}
+	return ctx.Err()
+}
+
+// Cleanup and buffered writes exclude each other. A competing cleanup
+// leaves the work for the next ordinary storage check.
+func (d *dvrRuntime) tryStorageCleanup(ctx context.Context) (func(), dvrDeletionCheck, error) {
+	if d.s.o.Database.Down() {
+		return nil, nil, errDVRStorageBusy
+	}
+	d.mu.Lock()
+	for _, recorder := range d.active {
+		if recorder.offline.Load() {
+			d.mu.Unlock()
+			return nil, nil, errDVRStorageBusy
+		}
+	}
+	d.mu.Unlock()
+	if !d.s.clustered() {
+		return func() {}, nil, nil
+	}
+	lockCtx, cancel := context.WithTimeout(ctx, dvrDatabaseWait)
+	defer cancel()
+	unlock, ping, acquired, err := store.TrySessionLockWithCheck(lockCtx, d.s.o.DB, dvr.StorageCleanupLock)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !acquired {
+		return nil, nil, errDVRStorageBusy
+	}
+	if unlock == nil {
+		return func() {}, nil, nil
+	}
+	check := func(ctx context.Context) error {
+		if err := dvrDatabaseAttempt(ctx, ping); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return errDVRStorageBusy
+		}
+		return nil
+	}
+	return unlock, check, nil
+}
+
 func (d *dvrRuntime) cleanStorage(ctx context.Context, need int64) (dvrSpace, error) {
-	set := d.settings()
-	totals, err := d.store.Totals(ctx, 0)
+	unlock, check, err := d.tryStorageCleanup(ctx)
 	if err != nil {
 		return dvrSpace{}, err
 	}
-	used := totals.Bytes
-	if set.MaxBytes > 0 {
-		pending, err := d.store.PendingRemovalBytes(ctx)
-		if err != nil {
-			return dvrSpace{}, err
-		}
-		used += pending
+	defer unlock()
+	return d.cleanStorageHeld(ctx, need, check)
+}
+
+func (d *dvrRuntime) recordingSpace(ctx context.Context, set DVRSettings) (dvrSpace, error) {
+	used, err := d.store.RecordingFolderBytes(ctx)
+	if err != nil {
+		return dvrSpace{}, err
 	}
-	sp := d.diskSpace(set, used)
+	return d.diskSpace(set, used), nil
+}
+
+func (d *dvrRuntime) cleanStorageHeld(ctx context.Context, need int64, check dvrDeletionCheck) (dvrSpace, error) {
+	set := d.settings()
+	sp, err := d.recordingSpace(ctx, set)
+	if err != nil {
+		return sp, err
+	}
 	removed := 0
 	for _, watchedFirst := range []bool{true, false} {
 		if watchedFirst && d.watched == nil {
@@ -100,15 +197,35 @@ func (d *dvrRuntime) cleanStorage(ctx context.Context, need int64) (dvrSpace, er
 			}
 			cursor = recs[len(recs)-1]
 			for _, rec := range recs {
+				if err := ctx.Err(); err != nil {
+					return sp, err
+				}
 				if removed == dvrEvictionLimit || !sp.short(need) {
 					break
 				}
 				if seen, _ := dvr.WatchedState(d.watched, rec); seen != watchedFirst {
 					continue
 				}
-				if d.removeRecording(ctx, set.Dir, rec, "space was needed", false, nil) == nil {
+				err := d.removeRecordingChecked(ctx, set.Dir, rec, "space was needed", false, nil, check)
+				if err == nil {
 					removed++
 					sp = d.diskSpace(set, sp.Used-rec.SizeBytes)
+					continue
+				}
+				if errors.Is(err, errDVRStorageBusy) || dvrDatabaseError(err) {
+					// The deletion may already have committed. Start the
+					// next pass with a fresh folder count.
+					return sp, errDVRStorageBusy
+				}
+				if errors.Is(err, core.ErrNotFound) || errors.Is(err, errDVRFileUnavailableHere) {
+					_, err := d.store.Recording(ctx, rec.ID)
+					if errors.Is(err, core.ErrNotFound) {
+						// Another cleanup has already acted on this count.
+						return sp, errDVRStorageBusy
+					}
+					if err != nil {
+						return sp, err
+					}
 				}
 			}
 		}
@@ -118,6 +235,10 @@ func (d *dvrRuntime) cleanStorage(ctx context.Context, need int64) (dvrSpace, er
 
 // removeRecording first commits the database change, then removes its files.
 func (d *dvrRuntime) removeRecording(ctx context.Context, dir string, r dvr.Recording, why string, owner bool, policy *dvr.RetentionPolicy) error {
+	return d.removeRecordingChecked(ctx, dir, r, why, owner, policy, nil)
+}
+
+func (d *dvrRuntime) removeRecordingChecked(ctx context.Context, dir string, r dvr.Recording, why string, owner bool, policy *dvr.RetentionPolicy, check dvrDeletionCheck) error {
 	root, rel, err := openRecordingRemoval(dir, r.Path)
 	if err != nil {
 		return err
@@ -127,8 +248,11 @@ func (d *dvrRuntime) removeRecording(ctx context.Context, dir string, r dvr.Reco
 		_, finalErr := root.Lstat(rel)
 		_, partialErr := root.Lstat(rel + dvrPartialSuffix)
 		if os.IsNotExist(finalErr) && os.IsNotExist(partialErr) {
-			return errors.New("the recording file is unavailable on this node")
+			return errDVRFileUnavailableHere
 		}
+	}
+	if err := check.beforeDelete(ctx); err != nil {
+		return err
 	}
 	committed, err := d.store.DeleteRecordingFile(ctx, r, owner, policy, func() error {
 		return removeRecordingFiles(root, rel)
@@ -189,7 +313,7 @@ func removeRecordingFiles(root *os.Root, rel string) error {
 	return nil
 }
 
-func (d *dvrRuntime) retryRecordingRemovals(ctx context.Context) error {
+func (d *dvrRuntime) retryRecordingRemovals(ctx context.Context, check dvrDeletionCheck) error {
 	pending, err := d.store.PendingRecordingRemovals(ctx)
 	if err != nil {
 		return err
@@ -205,6 +329,10 @@ func (d *dvrRuntime) retryRecordingRemovals(ctx context.Context) error {
 		}
 		root, rel, err := openRecordingRemoval(dir, rec.Path)
 		if err == nil {
+			if err = check.beforeDelete(ctx); err != nil {
+				root.Close()
+				return err
+			}
 			err = removeRecordingFiles(root, rel)
 			root.Close()
 		}
@@ -221,13 +349,49 @@ func (d *dvrRuntime) retryRecordingRemovals(ctx context.Context) error {
 
 // preflight makes room for a job about to start. It returns a reason when
 // the job cannot record at all.
-func (d *dvrRuntime) preflight(ctx context.Context, j dvr.Job) string {
-	d.storageMu.Lock()
+func (d *dvrRuntime) preflight(ctx context.Context, j dvr.Job) error {
+	_, end := j.Window()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !d.s.o.Now().Before(end) {
+			return dvrPreflightFailure("the recording time has passed")
+		}
+		err := d.preflightAttempt(ctx, j)
+		if !errors.Is(err, errDVRStorageBusy) {
+			return err
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			// The scheduler releases and immediately tries again,
+			// without reserving storage or waiting for its usual tick.
+			return err
+		}
+		delay := 250 * time.Millisecond
+		if !j.Created.IsZero() && d.s.o.Now().Sub(j.Created) >= 5*time.Second {
+			delay = time.Second
+		}
+		wait := d.s.newTimer(min(left, delay, max(0, end.Sub(d.s.o.Now()))))
+		select {
+		case <-ctx.Done():
+			wait.Stop()
+			return ctx.Err()
+		case <-wait.C:
+		}
+	}
+}
+
+func (d *dvrRuntime) preflightAttempt(ctx context.Context, j dvr.Job) error {
+	if !d.storageMu.TryLock() {
+		return errDVRStorageBusy
+	}
 	defer d.storageMu.Unlock()
 	start, end := j.Window()
 	now := d.s.o.Now()
 	if !now.Before(end) {
-		return "the recording time has passed"
+		return dvrPreflightFailure("the recording time has passed")
 	}
 	if start.Before(now) {
 		start = now
@@ -237,31 +401,42 @@ func (d *dvrRuntime) preflight(ctx context.Context, j dvr.Job) string {
 	for _, existing := range d.reserved {
 		need += existing
 	}
-	sp, err := d.cleanStorage(ctx, need)
+	// Counting needs no cleanup lease. Take it only if deleting
+	// might make room, and let cleanStorage count again under it.
+	sp, err := d.recordingSpace(ctx, d.settings())
+	if err == nil && sp.short(need) {
+		sp, err = d.cleanStorage(ctx, need)
+	}
 	if err != nil {
-		return "could not check recording space"
+		if errors.Is(err, errDVRStorageBusy) || dvrDatabaseError(err) {
+			return err
+		}
+		return dvrPreflightFailure("could not check recording space")
 	}
 	switch {
 	case sp.MaxBytes > 0 && sp.Used+need > sp.MaxBytes:
-		return "the recordings folder is full"
+		return dvrPreflightFailure("the recordings folder is full")
 	case !sp.FreeKnown || sp.freeShort(need):
-		return "the disk is full"
+		return dvrPreflightFailure("the disk is full")
 	}
 	if !d.s.o.Now().Before(end) {
-		return "the recording time has passed"
+		return dvrPreflightFailure("the recording time has passed")
 	}
 	d.reserved[j.ID] = reservation
-	return ""
+	return nil
 }
 
 // diskFull is checked while recording: it frees space if it can and
 // reports whether the recording must stop.
-func (d *dvrRuntime) diskFull(ctx context.Context, jobID string, bytesWritten int64) bool {
+func (d *dvrRuntime) diskFull(ctx context.Context, jobID string, bytesWritten int64) (bool, error) {
 	d.storageMu.Lock()
 	defer d.storageMu.Unlock()
 	d.reserved[jobID] = max(0, d.reserved[jobID]-bytesWritten)
 	sp, err := d.cleanStorage(ctx, 0)
-	return err != nil || !sp.FreeKnown || sp.short(0)
+	if errors.Is(err, errDVRStorageBusy) {
+		return false, nil
+	}
+	return err == nil && (!sp.FreeKnown || sp.short(0)), err
 }
 
 // applyRuleRetention deletes the recordings one rule's keep policy no longer
@@ -276,11 +451,11 @@ func (d *dvrRuntime) applyRuleRetention(ctx context.Context, rule dvr.Rule) erro
 	d.storageMu.Lock()
 	defer d.storageMu.Unlock()
 	delete(d.watchedCursor, rule.ID)
-	_, err := d.applyRuleRetentionLocked(ctx, rule)
+	_, err := d.applyRuleRetentionLocked(ctx, rule, nil)
 	return err
 }
 
-func (d *dvrRuntime) applyRuleRetentionLocked(ctx context.Context, rule dvr.Rule) (bool, error) {
+func (d *dvrRuntime) applyRuleRetentionLocked(ctx context.Context, rule dvr.Rule, check dvrDeletionCheck) (bool, error) {
 	policy := dvr.RetentionPolicy{Keep: rule.Keep, Now: d.s.o.Now()}
 	var cursor dvr.Recording
 	if rule.Keep.Mode == dvr.KeepUntilWatched {
@@ -306,7 +481,13 @@ func (d *dvrRuntime) applyRuleRetentionLocked(ctx context.Context, rule dvr.Rule
 				continue
 			}
 		}
-		if err := d.removeRecording(ctx, dir, rec, "its rule no longer keeps it", false, &policy); err != nil {
+		if err := d.removeRecordingChecked(ctx, dir, rec, "its rule no longer keeps it", false, &policy, check); err != nil {
+			if errors.Is(err, errDVRStorageBusy) || dvrDatabaseError(err) {
+				if rule.Keep.Mode == dvr.KeepUntilWatched {
+					d.watchedCursor[rule.ID] = cursor
+				}
+				return false, errDVRStorageBusy
+			}
 			if ctx.Err() != nil {
 				return false, ctx.Err()
 			}
@@ -322,7 +503,18 @@ func (d *dvrRuntime) applyRuleRetentionLocked(ctx context.Context, rule dvr.Rule
 func (d *dvrRuntime) sweepStorage(ctx context.Context) error {
 	d.storageMu.Lock()
 	defer d.storageMu.Unlock()
-	if err := d.retryRecordingRemovals(ctx); err != nil {
+	unlock, check, err := d.tryStorageCleanup(ctx)
+	if errors.Is(err, errDVRStorageBusy) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := d.retryRecordingRemovals(ctx, check); err != nil {
+		if errors.Is(err, errDVRStorageBusy) {
+			return nil
+		}
 		return err
 	}
 	rules, err := d.store.TimedRules(ctx)
@@ -331,14 +523,20 @@ func (d *dvrRuntime) sweepStorage(ctx context.Context) error {
 	}
 	var failures error
 	for _, rule := range rules {
-		if _, err := d.applyRuleRetentionLocked(ctx, rule); err != nil {
+		if _, err := d.applyRuleRetentionLocked(ctx, rule, check); err != nil {
+			if errors.Is(err, errDVRStorageBusy) {
+				return failures
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			failures = errors.Join(failures, err)
 		}
 	}
-	_, err = d.cleanStorage(ctx, 0)
+	_, err = d.cleanStorageHeld(ctx, 0, check)
+	if errors.Is(err, errDVRStorageBusy) {
+		return failures
+	}
 	return errors.Join(failures, err)
 }
 
@@ -363,7 +561,7 @@ func (d *dvrRuntime) processLatest(ctx context.Context) error {
 		if errors.Is(err, core.ErrNotFound) {
 			err = nil
 		} else if err == nil && rule.Keep.Mode == dvr.KeepLatest {
-			more, err = d.applyRuleRetentionLocked(ctx, rule)
+			more, err = d.applyRuleRetentionLocked(ctx, rule, nil)
 		}
 		d.storageMu.Unlock()
 		if more || err != nil {

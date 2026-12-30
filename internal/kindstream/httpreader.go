@@ -80,7 +80,7 @@ type httpReaderConfig struct {
 	MIME                  string
 	Client                *http.Client
 	CloseIdleConnections  func()
-	AllowHost             func(host string) bool
+	AllowHost             HostCheck
 	AuthorizeURL          func(context.Context, *url.URL) (context.Context, error)
 	Backoff               *HostBackoff
 }
@@ -104,7 +104,7 @@ type HTTPReaderAt struct {
 	client                *http.Client
 	closeIdleConnections  func()
 	closeOnce             sync.Once
-	allowHost             func(host string) bool
+	allowHost             HostCheck
 	authorizeURL          func(context.Context, *url.URL) (context.Context, error)
 	backoff               *HostBackoff
 

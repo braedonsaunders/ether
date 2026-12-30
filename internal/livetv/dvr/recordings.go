@@ -30,12 +30,42 @@ type Recording struct {
 	Programme  Programme        `json:"programme"`
 	Capture    *CaptureProgress `json:"capture,omitempty"`
 	// Gaps counts interruptions during capture.
-	Gaps int `json:"gaps,omitempty"`
+	Gaps        int             `json:"gaps,omitempty"`
+	ClockRepair *RecordingClock `json:"clockRepair,omitempty"`
 	// MediaPrefix identifies the first bytes committed to this file across
 	// mounts where filesystem device and inode numbers may differ.
 	MediaPrefix *MediaPrefix `json:"mediaPrefix,omitempty"`
 	Created     time.Time    `json:"created"`
 	Updated     time.Time    `json:"updated"`
+}
+
+// RecordingClock describes timestamp offsets in a finished TS file. An
+// empty Spans slice with Unclear false records a successful check.
+type RecordingClock struct {
+	Size        int64           `json:"size"`
+	MTime       int64           `json:"mtime"`
+	ScanVersion int             `json:"scanVersion,omitempty"`
+	Unclear     bool            `json:"unclear,omitempty"`
+	Spans       []RecordingSpan `json:"spans,omitempty"`
+}
+
+type RecordingSpan struct {
+	Offset int64 `json:"offset"`
+	Delta  int64 `json:"delta"`
+}
+
+func (s *Store) SaveRecordingClock(ctx context.Context, rec Recording, clock RecordingClock) error {
+	data, err := json.Marshal(clock)
+	if err != nil {
+		return err
+	}
+	value := "json_set(data,'$.clockRepair',json(?))"
+	if store.DialectOf(s.db) == store.Postgres {
+		value = "jsonb_set(data::jsonb,'{clockRepair}',?::jsonb)::text"
+	}
+	_, err = s.db.ExecContext(ctx, "UPDATE livetv_dvr_recordings SET data="+value+
+		" WHERE id=? AND path=? AND status IN ('completed','partial')", string(data), rec.ID, rec.Path)
+	return err
 }
 
 type MediaPrefix struct {
@@ -46,9 +76,42 @@ type MediaPrefix struct {
 // CaptureProgress is the source clock and programme coverage at SizeBytes
 // for a recording in progress.
 type CaptureProgress struct {
-	End      time.Time     `json:"end"`
-	Coverage time.Duration `json:"coverage"`
-	Target   time.Duration `json:"target"`
+	End      time.Time       `json:"end"`
+	Coverage time.Duration   `json:"coverage"`
+	Target   time.Duration   `json:"target"`
+	TSClock  *CaptureTSClock `json:"tsClock,omitempty"`
+}
+
+// CaptureTSClock belongs to the bytes at the last saved checkpoint. Clock
+// values are 90 kHz ticks in the MPEG-TS timestamp domain.
+type CaptureTSClock struct {
+	EndPTS       int64             `json:"pictureEnd"`
+	AudioEndPTS  *int64            `json:"audioEnd,omitempty"`
+	LastDTS      int64             `json:"lastDts"`
+	LastPCR      int64             `json:"lastPcr"`
+	HasPCR       bool              `json:"hasPcr,omitempty"`
+	Delta        int64             `json:"delta,omitempty"`
+	Rewrite      bool              `json:"rewrite,omitempty"`
+	Video        bool              `json:"video,omitempty"`
+	PendingShift bool              `json:"pendingShift,omitempty"`
+	Counters     map[uint16]byte   `json:"counters,omitempty"`
+	Program      *CaptureTSProgram `json:"program,omitempty"`
+	Source       *CaptureTSProgram `json:"sourceProgram,omitempty"`
+}
+
+// CaptureTSProgram records the track identities used in a single-program
+// transport stream. Track order is the order in the program map.
+type CaptureTSProgram struct {
+	Transport uint16           `json:"transport"`
+	ID        uint16           `json:"id"`
+	PMT       uint16           `json:"pmt"`
+	PCR       uint16           `json:"pcr"`
+	Tracks    []CaptureTSTrack `json:"tracks"`
+}
+
+type CaptureTSTrack struct {
+	PID   uint16 `json:"pid"`
+	Codec string `json:"codec"`
 }
 
 // SaveRecording inserts or replaces a recording.
@@ -236,6 +299,14 @@ func (s *Store) Totals(ctx context.Context, userID int64) (RecordingTotals, erro
 		err = nil
 	}
 	return t, err
+}
+
+// RecordingFolderBytes includes committed media pending removal.
+func (s *Store) RecordingFolderBytes(ctx context.Context) (int64, error) {
+	var size int64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT bytes FROM livetv_dvr_totals WHERE user_id=0),0)
+		+ COALESCE((SELECT SUM(size_bytes) FROM livetv_dvr_removals),0)`).Scan(&size)
+	return size, err
 }
 
 // DeleteRecording removes the row. The caller deletes the file.

@@ -139,7 +139,7 @@ func wantedRecord(rec *vault.Record, t *core.ReleaseTarget, single bool) *vault.
 			doc.Meta = map[string][]string{}
 		}
 		if t.Episode > 0 {
-			h := nzb.EpisodeHint{Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode, SingleOK: single}
+			h := nzb.EpisodeHint{Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode, ThroughNumbered: t.ThroughNumbered, SingleOK: single}
 			for _, v := range t.Aliases {
 				h.Aliases = append(h.Aliases, [2]int{v.Season, v.Episode})
 			}
@@ -315,7 +315,7 @@ func (a *App) openVaultedForProbe(ctx context.Context, r core.Release) (core.Med
 			doc.Meta = map[string][]string{}
 		}
 		if t.Episode > 0 {
-			h := nzb.EpisodeHint{Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode, SingleOK: !r.Info.FullSeason}
+			h := nzb.EpisodeHint{Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode, ThroughNumbered: t.ThroughNumbered, SingleOK: !r.Info.FullSeason}
 			for _, v := range t.Aliases {
 				h.Aliases = append(h.Aliases, [2]int{v.Season, v.Episode})
 			}

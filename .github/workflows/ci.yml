@@ -6,7 +6,7 @@ on:
     # A tag needs push CI on its exact commit, and every release commit
     # carries release-notes/*.md, so release notes still run CI.
     # Not release/X.Y.Z: zizmor takes such a name for a workflow that publishes.
-    branches: [main, beta, 'stable/**']
+    branches: [main, beta, 'stable/**', 'try/**']
     paths-ignore:
       - 'README.md'
       - 'CONTRIBUTING.md'
@@ -186,7 +186,7 @@ jobs:
   beta-preflight:
     name: Build and functional smoke
     needs: changes
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/beta' || startsWith(github.ref, 'refs/heads/stable/')) && needs.changes.outputs.code == 'true'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/beta' || startsWith(github.ref, 'refs/heads/stable/') || startsWith(github.ref, 'refs/heads/try/')) && needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -835,6 +835,9 @@ jobs:
           "$staged/ffmpeg" -hide_banner -version
           "$staged/ffprobe" -hide_banner -version
           echo "$staged" >> "$GITHUB_PATH"
+      - name: Enable report-only work budgets
+        shell: bash
+        run: printf 'ETHER_TEST_WORK_REPORT_DIR=%s/work-budgets-%s-%s\n' "$RUNNER_TEMP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
       - name: Test
         shell: bash
         env:
@@ -919,6 +922,9 @@ jobs:
           "$staged/ffmpeg" -hide_banner -version
           "$staged/ffprobe" -hide_banner -version
           echo "$staged" >> "$GITHUB_PATH"
+      - name: Enable report-only work budgets
+        shell: bash
+        run: printf 'ETHER_TEST_WORK_REPORT_DIR=%s/work-budgets-%s-%s\n' "$RUNNER_TEMP" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
       - name: Test
         shell: bash
         env:

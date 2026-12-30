@@ -31,7 +31,7 @@ import (
 // Only Play requests whose session can replace its source may stage validation, and only
 // while no copy of the title has broken: the one that takes over is checked first.
 func (m *Manager) allowStagedHealth(ctx context.Context, s *session) context.Context {
-	if m.titleHasBroken(s.ident.key) || s.exact || s.isKind() || s.offlineOriginal != nil || s.caps.Download || s.caps.OriginalDownload ||
+	if s.hasBrokenCopy() || s.exact || s.isKind() || s.offlineOriginal != nil || s.caps.Download || s.caps.OriginalDownload ||
 		s.caps.BroadcastBitrateKbps > 0 || s.switchFrom != "" || core.DiscNavigation(ctx) {
 		return ctx
 	}

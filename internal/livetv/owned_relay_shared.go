@@ -3,10 +3,14 @@ package livetv
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 type relayOutputKey struct {
@@ -16,38 +20,154 @@ type relayOutputKey struct {
 	height, bitrate   int
 	copyOnly, hdr, dv bool
 	copyFirst         bool
+	web               bool // see webPlayer: what a web page gets, no TV shares
 	cut               time.Duration
-	viewer            int64 // personal channels are private to a viewer
+	viewer            int64  // personal channels are private to a viewer
+	audience          string // viewers who may not see the same backups don't share
 }
 
 type sharedRelay struct {
 	ready    chan struct{}
 	stopping chan struct{}
-	retiring bool
 	refs     int
 	p        *relayProducer
 	stop     func()
 }
 
-// acquireOwnedRelay shares the selected output without sharing viewer state.
-// Its input grant and encoder lifetime belong to the output, so any viewer
-// can leave first without interrupting the remaining viewers.
-func (s *Service) acquireOwnedRelay(ctx context.Context, ss *session, info core.MediaInfo, caps core.ClientCaps, dec core.Decision, cut time.Duration) (*ownedLease, error) {
+func outputKey(ss *session, caps core.ClientCaps, dec core.Decision, cut time.Duration) relayOutputKey {
 	decision := dec
 	decision.Reason = ""
 	encoded, _ := json.Marshal(decision)
 	ss.mu.Lock()
 	key := relayOutputKey{
-		channel: ss.info.Channel.ID, decision: string(encoded), cut: cut, copyFirst: ss.copyFirst,
+		channel: ss.info.Channel.ID, decision: string(encoded), cut: cut, copyFirst: ss.copyFirst, web: webPlayer(caps),
 		audioShaping: strings.Join(liveAudioFilters(caps, 2), ","),
 		video:        strings.Join(caps.VideoCodecs, ","), audio: strings.Join(caps.AudioCodecs, ","),
-		height: caps.MaxHeight, bitrate: caps.MaxBitrateKbps,
+		height: caps.MaxHeight, bitrate: caps.MaxBitrateKbps, audience: ss.info.Channel.audience,
 		copyOnly: caps.NoVideoTranscode, hdr: caps.HDR10, dv: caps.DolbyVision,
 	}
 	if ss.info.Channel.Personal != nil {
 		key.viewer = ss.info.UserID
 	}
 	ss.mu.Unlock()
+	return key
+}
+
+// The producer keeps its original session even when its first viewer leaves.
+// A new viewer must accept its future audio choices, not just today's track.
+func acceptsRelayAudio(running, viewer core.ClientCaps, out core.MediaInfo) bool {
+	if viewer.ConvertSurroundAudio && !running.ConvertSurroundAudio ||
+		viewer.TranscodeAACMaxChannels > 0 && (running.TranscodeAACMaxChannels == 0 || viewer.TranscodeAACMaxChannels < running.TranscodeAACMaxChannels) {
+		return false
+	}
+	for _, limit := range viewer.AudioLimits {
+		if !slices.Contains(running.AudioLimits, limit) {
+			return false
+		}
+	}
+	for _, list := range [][]string{running.AudioCodecs, running.TranscodeAudioCodecs} {
+		for _, codec := range list {
+			if !viewer.SupportsAudio(codec) || !transcode.SegmentedAudioCopyOK(viewer, codec) {
+				return false
+			}
+		}
+	}
+	for _, a := range out.Streams {
+		if a.Type == "audio" {
+			return a.Codec != "" && a.Channels > 0 && !transcode.AudioNeedsConversion(a, viewer)
+		}
+	}
+	return false
+}
+
+// A recovering output can outlive its input grant. Use its probe only
+// for the same source and only if this viewer would share that output.
+func (s *Service) joinRecoveringRelay(ss *session, src StreamSource, headers http.Header) bool {
+	if ss.owned != nil || ss.ephemeral || ss.caps.LiveRecoveryEncode || ss.info.Channel.Kind != "iptv" || (src.resolvedPolicy != nil && src.resolvedPolicy.pluginID != "") || src.streamOpenURL != "" {
+		return false
+	}
+	state := &s.direct
+	state.mu.Lock()
+	var matches []*sharedRelay
+	for key, sh := range state.relays {
+		if key.channel == ss.info.Channel.ID && sh.p != nil && sh.stopping == nil {
+			matches = append(matches, sh)
+		}
+	}
+	state.mu.Unlock()
+	for _, sh := range matches {
+		p := sh.p
+		p.tl.mu.Lock()
+		recovering := !p.tl.closed && p.tl.err == nil && len(p.tl.window) > 0 && (p.tl.inputFailed || p.tl.slating > 0)
+		p.tl.mu.Unlock()
+		if !recovering {
+			continue
+		}
+		owner := p.sess.Load()
+		owner.mu.Lock()
+		same := owner.inputSource.ID == src.ID && providerSourceID(owner.info.Channel, owner.inputSource) == providerSourceID(ss.info.Channel, src) &&
+			(owner.inputSource.resolvedPolicy == nil || owner.inputSource.resolvedPolicy.pluginID == "") && owner.inputSource.streamOpenURL == "" &&
+			owner.inputURL == src.URL && reflect.DeepEqual(owner.inputHeaders, headers)
+		owner.mu.Unlock()
+		if !same {
+			continue
+		}
+		p.mu.Lock()
+		info, copying := p.info, p.dec.VideoCopy
+		p.mu.Unlock()
+		if !copying {
+			continue
+		}
+		probe := &session{info: ss.info, caps: ss.caps, inputSource: src, copyFirst: ss.copyFirst, steadyRefused: ss.steadyRefused}
+		dec, cut, steady := s.relayPlan(probe, info)
+		if steady || !dec.VideoCopy {
+			continue
+		}
+		caps := relayCaps(ss.caps)
+		key := outputKey(ss, caps, dec, cut)
+		out := liveRelayInfo(info, dec)
+		if !slices.Equal(p.caps.AudioCodecs, caps.AudioCodecs) {
+			if !acceptsRelayAudio(p.caps, caps, out) {
+				continue
+			}
+			// Look up and later release the original lease. All other fields
+			// still have to match, including the decision and audio filters.
+			key.audio = strings.Join(p.caps.AudioCodecs, ",")
+		}
+		// The producer keeps its own video capabilities on every replan.
+		// An extra ability on the joining player cannot change that output.
+		if !p.caps.DolbyVision {
+			key.dv = false
+		}
+		// Planning can overlap a recovery or its last viewer leaving.
+		p.tl.mu.Lock()
+		state.mu.Lock()
+		joined := state.relays[key] == sh && sh.stopping == nil && p.sess.Load() == owner &&
+			!p.tl.closed && p.tl.err == nil && (p.tl.inputFailed || p.tl.slating > 0)
+		if joined {
+			sh.refs++
+		}
+		state.mu.Unlock()
+		p.tl.mu.Unlock()
+		if !joined {
+			continue
+		}
+		if leavesStillPlaylist(caps) {
+			p.tl.leavesStill.Store(true)
+		}
+		ss.inputSource, ss.inputURL, ss.inputHeaders = src, src.URL, headers.Clone()
+		ss.owned = s.sharedRelayLease(key, sh)
+		ss.info.MediaInfo, ss.relayInfo, ss.info.ActiveSourceID = &info, &out, src.ID
+		return true
+	}
+	return false
+}
+
+// acquireOwnedRelay shares the selected output without sharing viewer state.
+// Its input grant and encoder lifetime belong to the output, so any viewer
+// can leave first without interrupting the remaining viewers.
+func (s *Service) acquireOwnedRelay(ctx context.Context, ss *session, info core.MediaInfo, caps core.ClientCaps, dec core.Decision, cut time.Duration) (*ownedLease, error) {
+	key := outputKey(ss, caps, dec, cut)
 
 	state := &s.direct
 	for {
@@ -197,7 +317,7 @@ func (s *Service) sharedRelayLease(key relayOutputKey, sh *sharedRelay) *ownedLe
 		state := &s.direct
 		state.mu.Lock()
 		sh.refs--
-		stop := sh.refs == 0 && (sh.stopping == nil || sh.retiring)
+		stop := sh.refs == 0 && sh.stopping == nil
 		if stop && sh.stopping == nil {
 			sh.stopping = make(chan struct{})
 		}

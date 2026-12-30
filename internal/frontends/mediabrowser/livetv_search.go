@@ -15,6 +15,7 @@ const liveSearchLimit = 100
 
 type liveSearchSources struct {
 	channels, programmes, catchUp bool
+	airings                       bool
 }
 
 func planLiveSearch(r *http.Request, q frontend.ItemQuery) liveSearchSources {
@@ -82,7 +83,7 @@ func (i *instance) liveSearchItems(r *http.Request, viewer *frontend.Viewer, tok
 		}
 	}
 	if lib, ok := i.host.LiveTV.(frontend.CatchUpLibrary); ok && sources.catchUp && query != "" {
-		page, err := lib.CatchUpItems(ctx, viewer, frontend.CatchUpQuery{Search: query, Limit: liveSearchLimit})
+		page, err := lib.CatchUpItems(ctx, viewer, frontend.CatchUpQuery{Search: query, Limit: liveSearchLimit, Recursive: sources.airings})
 		if err == nil {
 			for _, item := range page.Items {
 				out.named = append(out.named, i.catchUpDTO(r, item, token))

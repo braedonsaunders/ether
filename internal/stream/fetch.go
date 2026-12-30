@@ -22,6 +22,7 @@ import (
 type providerBackoffWaiter interface {
 	IsProviderBackoff(err error) bool
 	WaitProviderBackoff(ctx context.Context, messageID string, cause error) (bool, error)
+	Unreachable(messageID string) bool
 }
 
 func (e *Engine) isProviderBackoff(err error) bool {
@@ -53,11 +54,13 @@ type flightKey struct {
 
 // flight is one in-progress segment fetch that same-priority requests join.
 type flight struct {
+	id          string // message-ID of the article
 	encoderWarm bool
 	warmDemand  atomic.Pointer[warmArticleDemand]
 	transfer    core.SourceTransfer
 	received    atomic.Int64     // bytes of the article that arrived, for awaitArriving
 	receiving   atomic.Int64     // when the first of them did, in Unix nanoseconds
+	passed      float64          // fastest pace of an article that arrived while this one was under way; guarded by Engine.mu
 	nearWaiters int              // near read-ahead that took this over; guarded by Engine.mu
 	decoded     chan struct{}    // validated bytes ready; independent of cache persistence
 	stored      chan struct{}    // completed any cache persistence, for durable prefetch waiters
@@ -101,6 +104,7 @@ type flight struct {
 	liveCancel  context.CancelFunc
 	holdUntil   time.Time
 	backoffErr  error
+	recoveryErr error // short BODY wait, independent of the shared hold
 	stateCh     chan struct{}
 }
 
@@ -129,6 +133,7 @@ type fetchOpts struct {
 	burstUntil       time.Time
 	parallel         int                   // independent bulk-reader window concurrency
 	repairValid      func() bool           // readahead cursor still needs this work
+	elsewhere        func() bool           // the viewer has a copy that needs no news server
 	onMissing        func() bool           // speculative caller found a gap, before repair
 	cacheID          string                // release ID for the disk cache; "" = don't use it
 	meter            *deliveryMeter        // the source this fetch delivers for; nil = none
@@ -153,6 +158,7 @@ type fetchOpts struct {
 	noHot        bool // don't fill the hot buffer (background prefetch)
 	maybeStored  bool // the disk was not asked or is late: a missing article may be there
 	hedged       bool // a live read already waited out the hedge delay on a lower lane
+	playing      bool // a live read of a viewer who has played at this place for a while
 	// drain keeps a slot charged through persistence if the waiter started
 	// the flight or is its last waiter. Other waiters may still use the data.
 	drain bool
@@ -348,6 +354,11 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 			parent = core.WithInterruptiblePrefetch(parent)
 		}
 		if prio == core.PriorityLive {
+			// The shared fetch has its own context. Keep the live reader's
+			// alternate check for the provider's own recovery wait as well.
+			if fo.elsewhere != nil {
+				parent = core.WithUsenetPlaybackDemand(parent, core.UsenetPlaybackDemand{Elsewhere: fo.elsewhere})
+			}
 			if core.IndependentUsenetLive(ctx) {
 				parent = core.WithIndependentUsenetLive(parent)
 			}
@@ -378,6 +389,7 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 			fo.windowRead = windowRead{}
 		}
 		fl = &flight{
+			id:          id,
 			encoderWarm: prio == core.PriorityReadahead && core.IsEncoderWarm(ctx),
 			decoded:     make(chan struct{}),
 			stored:      make(chan struct{}),
@@ -397,6 +409,16 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 			fl.liveWaiters = 1
 			if until, ok := backoffHoldDeadline(ctx); ok {
 				fl.holdUntil = until
+				demand := core.UsenetPlaybackDemandFrom(fctx)
+				demand.Recovery = func(err error) {
+					e.mu.Lock()
+					if !fl.decodedClosed {
+						fl.recoveryErr = err
+						fl.notifyStateLocked()
+					}
+					e.mu.Unlock()
+				}
+				fctx = core.WithUsenetPlaybackDemand(fctx, demand)
 			}
 		}
 		e.flights[fkey] = fl
@@ -417,8 +439,8 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 	e.mu.Unlock()
 	defer stopWatching()
 
-	detach := func() bool {
-		e.mu.Lock()
+	// Called with e.mu held. Releases it before waiting for storage.
+	detachLocked := func() bool {
 		fl.waiters--
 		if prio == core.PriorityLive {
 			fl.liveWaiters--
@@ -444,6 +466,7 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 		return last
 	}
 
+	detach := func() bool { e.mu.Lock(); return detachLocked() }
 	ready := fl.done
 	if fo.noHot {
 		ready = fl.stored
@@ -451,12 +474,26 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 	callerHold, hasCallerHold := backoffHoldDeadline(ctx)
 	for {
 		e.mu.Lock()
-		berr := fl.backoffErr
+		berr, recovery := fl.backoffErr, fl.recoveryErr
 		sch := fl.stateCh
 		e.mu.Unlock()
 
+		// A short recovery is not a source rest. Only a viewer with
+		// another playable copy can leave before it ends.
+		if berr == nil && recovery != nil && prio == core.PriorityLive && fo.elsewhere != nil && fo.elsewhere() {
+			// The session check can block while the article arrives.
+			e.mu.Lock()
+			if fl.stateCh != sch || fl.recoveryErr == nil {
+				e.mu.Unlock()
+				continue
+			}
+			detachLocked()
+			return nil, false, fmt.Errorf("stream: %s part %d: %w", pf.Name(), i+1, recovery)
+		}
 		if berr != nil {
-			if prio != core.PriorityLive || !hasCallerHold || !time.Now().Before(callerHold) {
+			// A different viewer waiting on this same article may still
+			// need it. Only detach the reader that can switch copies.
+			if prio != core.PriorityLive || !hasCallerHold || !time.Now().Before(callerHold) || (fo.elsewhere != nil && fo.elsewhere()) {
 				detach()
 				return nil, false, fmt.Errorf("stream: %s part %d: %w", pf.Name(), i+1, berr)
 			}
@@ -601,6 +638,13 @@ func (e *Engine) hedgeSpeculative(ctx context.Context, rel *release, pf *postedF
 	select {
 	case <-lower.decoded:
 	case <-timer.C:
+		if fo.playing && !lower.encoderWarm {
+			// On a line with little to spare every article takes longer than
+			// the hedge delay. Ordered twice each time, they would leave the
+			// line no room to recover.
+			begin, end, _ := pf.rangeOf(i)
+			e.awaitSoon(ctx, lower, end-begin)
+		}
 		// Prefer decoded bytes if completion and the hedge deadline raced.
 		select {
 		case <-lower.decoded:
@@ -632,42 +676,108 @@ func (e *Engine) hedgeSpeculative(ctx context.Context, rel *release, pf *postedF
 const (
 	// arrivingBytes is more than a provider's answer without an article.
 	arrivingBytes = 512
+	// arrivingFirst is how long the near read-ahead leaves the reserve's order
+	// to bring its first bytes, when the player is far from needing it.
+	arrivingFirst = 3 * time.Second
 	// arrivingCheck is how often the near read-ahead looks at an article it
 	// waits for.
 	arrivingCheck = 250 * time.Millisecond
 	// arrivingStall is how long the article may stand still meanwhile.
 	arrivingStall = time.Second
+	// arrivingSoon is how much longer the player's own read waits at most by
+	// the forecast. An order of its own would hardly be quicker.
+	arrivingSoon = time.Second
+	// arrivingEnd is when it orders its own whatever the forecast still says.
+	arrivingEnd = 1500 * time.Millisecond
 )
 
 // arrivesWithin reports whether the rest of an article of size bytes arrives
 // within d, going by how its bytes have come so far.
 func (fl *flight) arrivesWithin(size int64, d time.Duration) bool {
 	got := fl.received.Load()
-	if got < arrivingBytes || d <= 0 {
+	// More than the article has: it is being sent a second time.
+	if got < arrivingBytes || d <= 0 || got > size+size/8 {
 		return false
 	}
 	took := time.Since(time.Unix(0, fl.receiving.Load()))
 	return float64(size-got)*took.Seconds() <= float64(got)*d.Seconds()
 }
 
+// arrival is an article somebody waits for, looked at every arrivingCheck.
+type arrival struct {
+	fl   *flight
+	size int64
+	got  int64
+	last time.Time // when got changed
+}
+
+// within is arrivesWithin, and false once the article has stood still for
+// arrivingStall.
+func (a *arrival) within(d time.Duration) bool {
+	now := time.Now()
+	if got := a.fl.received.Load(); got != a.got || a.last.IsZero() {
+		a.got, a.last = got, now
+	} else if now.Sub(a.last) >= arrivingStall {
+		return false
+	}
+	return a.fl.arrivesWithin(a.size, d)
+}
+
+// awaitSoon keeps the player's own read waiting for fl as long as the rest of
+// the article is about to arrive.
+func (e *Engine) awaitSoon(ctx context.Context, fl *flight, size int64) {
+	coming := arrival{fl: fl, size: size}
+	if !coming.within(arrivingSoon) {
+		return
+	}
+	tick := time.NewTicker(arrivingCheck)
+	defer tick.Stop()
+	end := time.NewTimer(arrivingEnd)
+	defer end.Stop()
+	for {
+		select {
+		case <-fl.decoded:
+			return
+		case <-end.C:
+			return
+		case <-tick.C:
+			if !coming.within(arrivingSoon) {
+				return
+			}
+		case <-ctx.Done():
+			return
+		case <-e.ctx.Done():
+			return
+		}
+	}
+}
+
 // awaitArriving waits for slot i of pf if the reserve is receiving it and will
 // have it before the player reads it. Ordered a second time it would take its
-// size from the line again: once the player has caught up with the reserve, a
-// line without much to spare then carries every article twice and the reserve
-// never grows. An article still waiting for its connection, one that comes too
-// slowly or stands still, one that fails and one the reserve cannot have are
-// the caller's to order: nil, nil. The player's own read does not wait here
-// (hedgeSpeculative).
+// size from the line again: once the near read-ahead has caught up with the
+// reserve, both order the same articles at the same moment, a line without much
+// to spare carries each of them twice, and the reserve never grows. One without
+// a byte yet has arrivingFirst for that, unless the player reads it soon. One
+// that comes too slowly or stands still, one that fails and one the reserve
+// cannot have are the caller's to order: nil, nil. The player's own read does
+// not wait here (hedgeSpeculative, awaitSoon).
 func (e *Engine) awaitArriving(ctx context.Context, rel *release, pf *postedFile, i int, fo fetchOpts) (*segData, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	key := segKey{rel.digest, pf.cacheSlot(i)}
 	begin, end, _ := pf.rangeOf(i)
-	inTime := fo.near()
+	left, asked := fo.near(), time.Now()
 	e.mu.Lock()
 	fl := e.flights[flightKey{key, core.PriorityPrefetch}]
-	if e.closed || fl == nil || fl.waiters == 0 || fl.decodedClosed || fl.cacheID != fo.cacheID || !fl.arrivesWithin(end-begin, inTime) ||
+	coming := arrival{fl: fl, size: end - begin}
+	inTime := func(left time.Duration) bool {
+		if fl.received.Load() < arrivingBytes {
+			return left > comfortable && time.Since(asked) < arrivingFirst
+		}
+		return coming.within(left)
+	}
+	if e.closed || fl == nil || fl.waiters == 0 || fl.decodedClosed || fl.cacheID != fo.cacheID || !inTime(left) ||
 		e.hot.has(key) || e.flights[flightKey{key, core.PriorityLive}] != nil || e.flights[flightKey{key, core.PriorityReadahead}] != nil {
 		e.mu.Unlock()
 		return nil, nil
@@ -687,7 +797,6 @@ func (e *Engine) awaitArriving(ctx context.Context, rel *release, pf *postedFile
 	}()
 	tick := time.NewTicker(arrivingCheck)
 	defer tick.Stop()
-	got, still := fl.received.Load(), time.Duration(0)
 	for {
 		select {
 		case <-fl.decoded:
@@ -698,12 +807,7 @@ func (e *Engine) awaitArriving(ctx context.Context, rel *release, pf *postedFile
 			e.coalesced.Add(1)
 			return fl.seg, nil
 		case <-tick.C:
-			if now := fl.received.Load(); now != got {
-				got, still = now, 0
-			} else if still += arrivingCheck; still >= arrivingStall {
-				return nil, nil
-			}
-			if !fl.arrivesWithin(end-begin, fo.near()) || e.hot.has(key) {
+			if !inTime(fo.near()) || e.hot.has(key) {
 				return nil, nil
 			}
 		case <-ctx.Done():
@@ -712,6 +816,53 @@ func (e *Engine) awaitArriving(ctx context.Context, rel *release, pf *postedFile
 			return nil, ErrClosed
 		}
 	}
+}
+
+// arrivesFaster reports whether another article arrives at least twice as fast
+// as fl, or has arrived so while fl was under way: a quick one is often over
+// before anybody looks. If none does, the line is slow and not the one provider
+// or connection: a second copy would only take from the others. Beside an
+// article without a byte, twice as fast says nothing: the other's pace has to
+// bring size bytes within left.
+func (e *Engine) arrivesFaster(fl *flight, size int64, left time.Duration) bool {
+	enough := 2 * fl.pace(size)
+	if fl.received.Load() < arrivingBytes {
+		enough = float64(size) / left.Seconds()
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if fl.passed >= enough {
+		return true
+	}
+	for _, other := range e.flights {
+		if other != fl && !other.decodedClosed && other.received.Load() >= arrivingBytes && other.pace(size) >= enough {
+			return true
+		}
+	}
+	return false
+}
+
+// notePassedLocked tells the articles still under way how fast fl's arrived,
+// size bytes of it. It is gone with them. e.mu must be held.
+func (e *Engine) notePassedLocked(fl *flight, size int64) {
+	pace := fl.pace(size)
+	for _, other := range e.flights {
+		if other != fl {
+			other.passed = max(other.passed, pace)
+		}
+	}
+}
+
+// pace is how fast fl's article has been arriving, in bytes a second. What two
+// copies brought counts as the size of one.
+func (fl *flight) pace(size int64) float64 {
+	got := min(fl.received.Load(), size)
+	if got == 0 {
+		return 0
+	}
+	// A first piece alone would look endlessly fast.
+	took := max(time.Since(time.Unix(0, fl.receiving.Load())), arrivingCheck)
+	return float64(got) / took.Seconds()
 }
 
 // settlePeersLocked publishes seg, a live or read-ahead flight's validated
@@ -864,6 +1015,7 @@ func (e *Engine) publishLocked(fl *flight, seg *segData, err error) bool {
 		return false
 	}
 	fl.backoffErr = nil
+	fl.recoveryErr = nil
 	fl.seg, fl.err = seg, err
 	fl.decodedClosed = true
 	close(fl.decoded)
@@ -999,6 +1151,9 @@ func (e *Engine) run(ctx context.Context, fl *flight, key flightKey, rel *releas
 			rel.liveArticles.Add(1)
 		}
 		e.learnSegment(rel, pf, i, seg)
+		if !fromCache {
+			e.notePassedLocked(fl, int64(len(seg.data)))
+		}
 	}
 	registered := false
 	pkey := persistKey{key.segKey, fo.cacheID}
@@ -1214,6 +1369,9 @@ func (e *Engine) bodyPart(ctx context.Context, pf *postedFile, i int, id string,
 			}
 		}
 	}
+	if prio == core.PriorityLive && core.IsStartupArticle(ctx) {
+		defer e.noteOpening()()
+	}
 	release, raised, waitErr := fo.meter.acquireRaised(ctx, prio)
 	if waitErr != nil {
 		return nil, core.ArticlePart{}, waitErr
@@ -1246,6 +1404,24 @@ func (e *Engine) bodyPart(ctx context.Context, pf *postedFile, i int, id string,
 	})
 	if prio == core.PriorityLive && fo.windowHead != nil && fo.allowance == nil {
 		ctx = core.WithUsenetWindowHead(ctx, fo.windowHead)
+	}
+	if g, _ := ctx.Value(raisedGrantKey{}).(*raisedGrant); g != nil && prio == core.PriorityReadahead && fo.near != nil && fo.allowance == nil {
+		begin, end, _ := pf.rangeOf(i)
+		ctx = core.WithUsenetLate(ctx, func() bool {
+			left := fo.near()
+			if left <= 0 {
+				return false // the player's own read sees to it
+			}
+			if g.fl.received.Load() < arrivingBytes {
+				// Nothing to judge by yet: it may be waiting behind another.
+				if time.Since(started) < left {
+					return false
+				}
+			} else if g.fl.arrivesWithin(end-begin, left) {
+				return false
+			}
+			return e.arrivesFaster(g.fl, end-begin, left)
+		})
 	}
 	if fo.progress != nil {
 		data, part, err = e.fetcher.(core.ProgressiveArticleFetcher).BodyPartProgress(ctx, id, pf.groups, prio, fo.progress)
@@ -1521,7 +1697,13 @@ func encodeSpanRef(target int, s *segData) []byte {
 // slot's range. A rejected entry is a cache miss and a successful fetch
 // replaces it through the normal persistence path.
 func (e *Engine) cachedSegment(ctx context.Context, cacheID string, global int, pf *postedFile, i int) (*segData, bool) {
-	b, ok := core.GetCachedSegment(ctx, e.cache, cacheID, global)
+	return decodeCachedSegment(func(slot int) ([]byte, bool) {
+		return core.GetCachedSegment(ctx, e.cache, cacheID, slot)
+	}, global, pf, i)
+}
+
+func decodeCachedSegment(get func(slot int) ([]byte, bool), global int, pf *postedFile, i int) (*segData, bool) {
+	b, ok := get(global)
 	if !ok {
 		return nil, false
 	}
@@ -1535,7 +1717,7 @@ func (e *Engine) cachedSegment(ctx context.Context, cacheID string, global int, 
 			(target >= pf.segBase+listed && target < pf.cacheSlot(listed)) {
 			return nil, false
 		}
-		b, ok = core.GetCachedSegment(ctx, e.cache, cacheID, target)
+		b, ok = get(target)
 		if !ok {
 			return nil, false
 		}

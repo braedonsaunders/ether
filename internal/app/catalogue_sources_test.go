@@ -97,6 +97,8 @@ func TestCatalogueSourcesMultiKindContentIntegrationPerKindCountsAndLibraries(t 
 						"levels":  []map[string]any{{"key": "audiobook", "label": "Audiobook", "playable": true}},
 						"sync":    map[string]any{"mode": "push"},
 					},
+					// No library: only a cache for the plugin's own files.
+					{"key": "scratch", "label": "Scratch", "levels": []map[string]any{{"key": "file", "label": "File", "playable": true}}},
 				},
 				"integrations": []map[string]any{
 					{
@@ -171,6 +173,9 @@ func TestCatalogueSourcesMultiKindContentIntegrationPerKindCountsAndLibraries(t 
 	// Before any items are synced, per-kind integration entries must not report a
 	// premature 0 count, while still attaching their non-selectable plugin libraries.
 	before := fetchSources()
+	if _, ok := before["plugin:"+rec.ID+":scratch"]; ok {
+		t.Error("a kind that only has a cache is listed as a catalogue")
+	}
 	comicsID := core.PluginCatalogueSourceID(rec.ID, "comics", "shelf")
 	audioID := core.PluginCatalogueSourceID(rec.ID, "audiobooks", "shelf")
 	if got := before[comicsID]; got.ItemCount != nil {

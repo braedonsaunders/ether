@@ -328,6 +328,14 @@ func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID s
 	rep.body = func(w io.Writer, start, length int64) error {
 		s.activeReads.Add(1)
 		defer s.activeReads.Add(-1)
+		var err error
+		answered := s.asked.begin(r.Context(), true, m.now)
+		defer func() {
+			rangeWriter.offer, rangeWriter.took = nil, nil // the request no longer counts, nor does what is written after it
+			answered(err)
+		}()
+		rangeWriter.offer = func() { s.asked.offer(m.now()) }
+		rangeWriter.took = func(n int) { s.asked.took(n, m.now()) }
 		began := time.Now()
 		var meter *remoteDeliveryMeter
 		if m.remoteDelivery.Load() != nil {
@@ -368,7 +376,7 @@ func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID s
 				w = meter
 			}
 		}
-		err := m.streamClientRange(withViewPolicy(readCtx, r), w, s, rangeGen, start, length, freshCoordinates, capacityFailover, grant)
+		err = m.streamClientRange(withViewPolicy(readCtx, r), w, s, rangeGen, start, length, freshCoordinates, capacityFailover, grant)
 		if errors.Is(err, core.ErrOriginalLost) && onOriginalLost != nil {
 			onOriginalLost()
 		}
@@ -456,13 +464,17 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 		first, last := g.info.Keyframes[0], g.info.Keyframes[len(g.info.Keyframes)-1]
 		media = core.MediaByteSpan{Start: first.Offset, End: last.Offset + int64(max(1, last.SampleSize))}
 	}
+	// Direct songs often have no video index or probed media span. Written
+	// audio counts as delivery even when the player only preloads the song.
+	// The playing report still decides whether the listener started it.
+	audio := media.End <= media.Start && !g.info.Estimated && g.info.AudioOnly()
 	g.mu.Unlock()
 	writeOffset := start
 	checkStartupMedia := !core.IsPlaybackProbe(ctx)
 	count := func(n int) {
 		now := m.now()
 		nextOffset := writeOffset + int64(n)
-		if n > 0 && checkStartupMedia && media.Overlaps(writeOffset, nextOffset) {
+		if n > 0 && checkStartupMedia && (audio || media.Overlaps(writeOffset, nextOffset)) {
 			s.noteStartupMedia(g, now)
 			checkStartupMedia = false
 		}
@@ -956,9 +968,6 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 	}
 	encoderRange, _ := ctx.Value(encoderRangeKey{}).(bool)
 	indexedPreview, _ := ctx.Value(indexedPreviewReadKey{}).(bool)
-	if !background && !indexedPreview && !core.IsSubtitleRead(ctx) {
-		ctx = m.withUsenetPlaybackDemand(ctx, g, encoderRange)
-	}
 	copyOnlyViews, _ := ctx.Value(copyOnlyViewsKey{}).(bool)
 	meter := !background && !core.IsPlaybackProbe(ctx)
 	if meter && !g.sess.caps.NoPlaybackTelemetry {
@@ -976,9 +985,45 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 	ctx, cancelRead := context.WithCancelCause(ctx)
 	cancel := func() { cancelRead(nil) }
 	defer cancel()
+	// A GET can span several outages. Only the source read still waiting
+	// for its bytes may publish a replacement.
+	newsDemand := !background && !indexedPreview && !core.IsSubtitleRead(ctx) && g.tracksUsenetReads()
+	var waiting atomic.Pointer[int64]
+	demandAt := func(pos int64) (context.Context, func()) {
+		if !newsDemand {
+			return ctx, nil
+		}
+		return m.withUsenetPlaybackDemand(ctx, g, encoderRange, pos, cancelRead, &waiting)
+	}
 	var interrupt context.CancelCauseFunc
 	if meter && !encoderRange {
 		interrupt = cancelRead
+		if newsDemand {
+			// A stall tick must not cancel the GET whose alternate is
+			// still opening. Retirement and the read deadline still win.
+			interrupt = func(cause error) {
+				if cause == errStalledPlaybackRead && waiting.Load() != nil && g.waitsForConnection() {
+					return
+				}
+				cancelRead(cause)
+			}
+		}
+	} else if _, news := g.src.(core.ConnectionWaiter); meter && encoderRange && news && g.ctx != nil {
+		// A live encoder can drain the previous copy after a switch.
+		// The server can go away at retirement or during that drain.
+		rangeCtx := ctx
+		stop := context.AfterFunc(g.ctx, func() {
+			for rangeCtx.Err() == nil {
+				if g.waitsForConnection() {
+					cancelRead(errRetired)
+					return
+				}
+				if sleepWithin(rangeCtx, nil, time.Second) != nil {
+					return
+				}
+			}
+		})
+		defer stop()
 	}
 	if meter && core.DirectSeekReadFrom(ctx).Length > 0 {
 		if source, ok := g.src.(interface {
@@ -1033,7 +1078,11 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			!(encoderRange && g.encoderWarmPending(pos)) && grant.CompareAndSwap(true, false) {
 			if _, concurrent := g.src.(core.ConcurrentRangeReaderAt); !concurrent {
 				if src, ok := g.src.(core.ProvisionalReaderAt); ok {
-					n, proceed := m.copyArticlePrefix(ctx, g, src, ch, pool, pos, rem, meter, encoderRange, interrupt)
+					prefixCtx, done := demandAt(pos)
+					n, proceed := m.copyArticlePrefix(prefixCtx, g, src, ch, pool, pos, rem, meter, encoderRange, interrupt)
+					if done != nil {
+						done()
+					}
 					if !proceed {
 						return
 					}
@@ -1065,9 +1114,9 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			var views [][]byte
 			readAt := time.Now()
 			var readFinished func()
-			sourceCtx := ctx
+			sourceCtx, done := demandAt(pos)
 			if encoderRange && !background && g.encoderWarmPending(pos) {
-				sourceCtx = core.WithEncoderWarmPending(ctx)
+				sourceCtx = core.WithEncoderWarmPending(sourceCtx)
 			}
 			if meter && g.sess.current() == g {
 				readFinished = g.reads.beginRange(m.now(), pos, want, interrupt)
@@ -1114,6 +1163,9 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 				}
 			} else {
 				n, err = g.src.ReadAt((*bp)[:want], pos)
+			}
+			if done != nil {
+				done()
 			}
 			if err != nil && errors.Is(readCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
 				err = errDirectReadDeadline
@@ -1191,6 +1243,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			select {
 			case c, ok = <-ch:
 			default:
+				input.reads.Store(g)
 				input.waitingForData.Add(1)
 				c, ok = <-ch
 				input.waitingForData.Add(-1)
@@ -1357,7 +1410,7 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		etag:        `"` + g.releaseID() + "-" + g.token[:8] + `"`,
 		contentType: contentTypeForInfo(g.infoSnapshot(), g.src.Name(), sourceMIME(g.src)),
 	}
-	if preview != nil && preview.clip != nil {
+	if preview != nil && preview.clip != nil && preview.clipAt == 0 {
 		rep.size = int64(len(preview.clip))
 	}
 	readCtx := context.WithValue(withViewPolicy(r.Context(), r), encoderRangeKey{}, true)
@@ -1413,6 +1466,10 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 	}
 	rep.body = func(w io.Writer, start, length int64) error {
 		if preview != nil && preview.clip != nil {
+			start -= preview.clipAt
+			if start < 0 || start > int64(len(preview.clip)) || length > int64(len(preview.clip))-start {
+				return core.ErrNotAvailable // nothing else is here, and nobody asks the source for it
+			}
 			_, err := w.Write(preview.clip[start : start+length])
 			return err
 		}
@@ -1522,6 +1579,21 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		rep.etag = strings.TrimSuffix(rep.etag, `"`) + `-hevc"`
 		rep.body = func(w io.Writer, start, length int64) error {
 			return view.writeRange(w, start, length, rawBody)
+		}
+	}
+	if keep := r.URL.Query().Get(transcode.MP4KeepTracksInputQuery); keep != "" && preview == nil && !background &&
+		(r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		// Any doubt about the file serves it as it is: this only saves time.
+		view, err := m.mp4KeepTracksInput(readCtx, g, keep)
+		if err != nil {
+			m.log.Debug("MP4 track view unavailable", "session", s.id, "err", err)
+		}
+		if view != nil {
+			rawBody := rep.body
+			rep.etag = strings.TrimSuffix(rep.etag, `"`) + `-tracks` + keep + `"`
+			rep.body = func(w io.Writer, start, length int64) error {
+				return view.writeRange(w, start, length, rawBody)
+			}
 		}
 	}
 	if err := serveRepresentation(w, r, rep); err != nil && r.Context().Err() == nil {

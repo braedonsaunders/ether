@@ -357,7 +357,7 @@ func TestSupersededLiveFetchChargesNoHedgeLoss(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no primary BODY sent")
 	}
-	f.live.end(f.live.begin(streamKey), true)
+	f.live.end(f.live.begin(streamKey, false), true)
 	select {
 	case <-hedged:
 	case <-time.After(5 * time.Second):

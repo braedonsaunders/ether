@@ -121,10 +121,7 @@ func (m *Manager) hardSubtitleBlocked(ctx context.Context, r core.Release) bool 
 }
 
 func (m *Manager) titleReleaseRejected(ctx context.Context, key core.RatingKey, r core.Release) bool {
-	m.mu.Lock()
-	failed := m.openFailures[key][r.ID]
-	m.mu.Unlock()
-	if blocked, named := m.fileBlocked(ctx, r); failed || blocked || !named && m.releaseBlockedLocally(r.ID) {
+	if blocked, named := m.fileBlocked(ctx, r); blocked || !named && m.releaseBlockedLocally(r.ID) {
 		return true
 	}
 	checker, ok := m.deps.Resolver.(interface {

@@ -8,9 +8,12 @@ import (
 	"time"
 )
 
-// IsProviderBackoff reports whether err indicates Usenet provider backoff.
+// IsProviderBackoff reports whether err indicates Usenet provider backoff, or a
+// connection that could not be made: the first ones to fail in an outage meet
+// it before the provider is known to rest.
 func (f *Fetcher) IsProviderBackoff(err error) bool {
-	return errors.Is(err, ErrProviderBackoff)
+	var connect connectError
+	return errors.Is(err, ErrProviderBackoff) || errors.As(err, &connect)
 }
 
 // HasServingProvider reports whether at least one enabled primary Usenet
@@ -45,6 +48,29 @@ func (f *Fetcher) HasServingProvider() bool {
 	return false
 }
 
+// Unreachable reports whether no provider that may have messageID has a connection:
+// each of them rests after a failed one, or is trying the next.
+func (f *Fetcher) Unreachable(messageID string) bool {
+	id, err := normalizeMessageID(messageID)
+	if f == nil || err != nil {
+		return false
+	}
+	f.mu.RLock()
+	pools := f.pools
+	f.mu.RUnlock()
+	missing, found := f.misses.get(id), false
+	for _, p := range pools {
+		if slices.Contains(missing, p.key) || p.brk.authDisabled() != nil {
+			continue
+		}
+		if p.establishedCount() > 0 {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
 // WaitRest waits for the first account to end a rest it takes after failures. It
 // reports false at once when none rests, or when ctx ends before that rest does.
 func (f *Fetcher) WaitRest(ctx context.Context) bool {
@@ -71,12 +97,12 @@ func (f *Fetcher) WaitRest(ctx context.Context) bool {
 	return first.brk.waitReady(ctx) == nil
 }
 
-// WaitProviderBackoff waits until at least one provider able to serve
+// WaitProviderBackoff is for a viewer's read. It waits until at least one provider able to serve
 // messageID leaves backoff (or returns an idle connection), or until no
 // non-disabled provider remains, or ctx ends. It returns ok=true when the
 // caller should retry the article fetch.
 func (f *Fetcher) WaitProviderBackoff(ctx context.Context, messageID string, cause error) (bool, error) {
-	if f == nil || !errors.Is(cause, ErrProviderBackoff) {
+	if f == nil || !f.IsProviderBackoff(cause) {
 		return false, nil
 	}
 	id, err := normalizeMessageID(messageID)
@@ -110,6 +136,7 @@ func (f *Fetcher) WaitProviderBackoff(ctx context.Context, messageID string, cau
 			if slices.Contains(knownMissing, p.key) {
 				continue
 			}
+			p.brk.awaited()
 			ready, disabled, hasTimer, wait, brkCh, idleCh := p.backoffWait()
 			if disabled {
 				continue

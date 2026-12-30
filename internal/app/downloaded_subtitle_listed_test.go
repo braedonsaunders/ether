@@ -161,9 +161,23 @@ func TestDownloadedSubtitleStaysListedJellyfin(t *testing.T) {
 				}
 				// The app posts what the page has selected.
 				body := fmt.Sprintf(`{"IsPlayback":true,"MediaSourceId":%q,"AudioStreamIndex":%d,"SubtitleStreamIndex":%d}`, shown.Id, *shown.DefaultAudioStreamIndex, *shown.DefaultSubtitleStreamIndex)
-				_, _, text = read("second play", c.call(http.MethodPost, page+"/PlaybackInfo", body))
+				second, _, text := read("second play", c.call(http.MethodPost, page+"/PlaybackInfo", body))
 				if cues := c.call(http.MethodGet, text, ""); !strings.Contains(cues, "Automatische ondertiteling") {
 					t.Fatalf("second play text: %s", cues)
+				}
+				// A play left running can still hold its files while the server
+				// closes, and Windows then can't remove them.
+				playID := a.frontends.broker.PlayIDFor(second)
+				c.call(http.MethodPost, "/Sessions/Playing/Stopped", `{"ItemId":"`+ids.RatingKeyGUID(item)+`","PlaySessionId":"`+second+`","PositionTicks":10000000}`)
+				for {
+					if _, running := a.playback.Session(playID); !running {
+						break
+					}
+					select {
+					case <-ctx.Done():
+						t.Fatal("the second play never ended")
+					case <-time.After(10 * time.Millisecond):
+					}
 				}
 				if s, d := stopProvider(); s != searches || d != downloads || d != 1 {
 					t.Fatalf("searches %d to %d, downloads %d to %d", searches, s, downloads, d)

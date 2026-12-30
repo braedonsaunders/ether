@@ -214,10 +214,12 @@ func (m *Manager) publishPlaybackAttempt(ctx context.Context, user *core.User, k
 	p := &core.PlaySession{
 		ID: randomID(16), UserID: user.ID, Username: userLabel(user), ClientID: caps.ClientID,
 		Key: key, Client: caps, StartedAt: started, LastActive: ended, AttemptOutcome: outcome,
+		PluginName: caps.PluginName,
 		Experience: &core.PlayExperience{Requested: true, RequestedAt: started, StartTime: -1, StartFailure: reason, AttemptMS: &elapsed},
 	}
 	if title != nil {
 		p.TitleName = displayTitle(title)
+		p.MediaClass = title.MediaClass
 	}
 	if trace := core.PlaybackRequestTrace(ctx); trace != "" {
 		m.recordTimelineByID(ctx, p.ID, TimelineEvent{

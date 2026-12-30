@@ -23,7 +23,7 @@ func audioLanguagePosition(streams []core.StreamInfo, lang string) int {
 		}
 		matched := releaseparse.LanguageMatch(st.Language, lang) != releaseparse.LanguageNoMatch
 		if !matched {
-			for _, tag := range langtag.EffectiveLanguages(st.Language, st.Title) {
+			for _, tag := range langtag.EffectiveLanguages(st.Language, langtag.AudioTitle(st.Title)) {
 				if releaseparse.LanguageMatch(tag, lang) != releaseparse.LanguageNoMatch {
 					matched = true
 					break

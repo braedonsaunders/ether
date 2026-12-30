@@ -476,6 +476,20 @@ func (l *wideLook) paintShade(dst, under *image.RGBA, art *artColors) {
 	paintShadeBands(dst, under, l.shadeLayers(), art, l.badge != "")
 }
 
+// automaticLogoY scales around the lower edge of the solid lettering.
+// The editor moves and scales the whole raster, including its shadow.
+// Only stack the lettering above the line if their horizontal spans meet.
+func (l *wideLook) automaticLogoY(bounds image.Rectangle, x, scale float64) float64 {
+	left := x*float64(l.b.Dx()) + scale*float64(l.logoRect.Min.X-bounds.Min.X)
+	right := left + scale*float64(l.logoRect.Dx())
+	bottom := l.logoRect.Max.Y
+	if !l.partsRect.Empty() && !strings.HasPrefix(l.set.DetailsPos, "top-") &&
+		left < float64(l.partsRect.Max.X) && right > float64(l.partsRect.Min.X) {
+		bottom = min(bottom, l.partsRect.Min.Y-l.px(26))
+	}
+	return (float64(bottom) - scale*float64(l.logoRect.Max.Y-bounds.Min.Y)) / float64(l.b.Dy())
+}
+
 func (l *wideLook) paintLogo(dst *image.RGBA) {
 	if l.logoRect.Empty() {
 		return

@@ -32,8 +32,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontends/xtream"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/livetv"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/sessions"
+	"github.com/braedonsaunders/ether/internal/startup"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/trackprefs"
 	"github.com/braedonsaunders/ether/internal/updater"
@@ -81,6 +83,20 @@ type frontendRuntime struct {
 	discovery      plexDiscovery
 	newDiscovery   func() plexDiscovery
 	closed         bool
+}
+
+// pieceWait is how long a piece of a running play waits for a database that
+// hangs. The outage monitor needs seconds to be sure of one, and a piece can be
+// a second long.
+const pieceWait = 500 * time.Millisecond
+
+// pieceKeeper lets the pieces of a running play go on with their last answers.
+func (a *App) pieceKeeper() mediacheck.Keeper {
+	return mediacheck.Keeper{Down: a.dbAvail.Down, Alone: func() bool { return a.liveTVAloneNow() || a.databaseAwayForAll() }, Window: livetv.LoginPlaceFor, Patience: pieceWait, Now: time.Now, Reach: func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		return a.db.PingContext(ctx)
+	}}
 }
 
 func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
@@ -488,7 +504,7 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 		if id == "plex" {
 			velaPlayback = a.velaPlaybackReader(r.broker)
 		}
-		return frontend.Host{VelaPlayback: velaPlayback, ReportHomeSourceFailure: a.reportHomeSourceFailure, HomePlaylists: frontendHomePlaylists{app: a}, TitleNames: titleNames, NewPreparedDownloads: newPreparedDownloads, ViewerReports: frontendViewerReports{viewerReports{a}}, AwaitingDigitalRelease: a.awaitingDigitalRelease, AwaitingDigitalReleases: a.availability.AwaitingDigitalReleases, ClientLaunch: clientLaunch, Support: a.support, ClientDiagnostics: clientDiagnostics, KeepClientLog: a.keepClientLog, ProfileRowPages: a.personalize, IDs: ids.Codecs{Allocator: compact}, DirectProxy: egress.ProxyFunc(egress.CapExtras), MetadataHTTP: metadataHTTP, Experience: experience, TitleDetails: surfaceTitleDetails{app: a}, ReleaseCalendar: a.viewerReleaseCalendar(experience), EpisodeAlerts: a.frontendEpisodeAlerts, KindStreams: kindStreams, OfflineDownloads: sessions.NewOfflineDownloadSourcesForKind(r.broker.Playback(), a.kindSourceFunc(), a.isKindPlaybackKey), Loudness: a.frontendLoudness(), SkipMarkers: a.frontendSkipMarkers(), LastPlayedSource: surfaceLastPlayedSource{experience: experience, state: a.state, broker: r.broker}, VersionHandles: versionHandles, SourceOffers: sourceOffers, Editions: surfaceEditions{app: a, surface: string(id)}, LibraryScanner: a, TitleRefresh: a.appTitleRefresher(), TitleMatch: a, VirtualPaths: surfaceVirtualPaths{background: &a.background, experience: experience, index: &pathIndex{}, stamp: func(v *core.Viewer) string {
+		return frontend.Host{VelaPlayback: velaPlayback, ReportHomeSourceFailure: a.reportHomeSourceFailure, HomePlaylists: frontendHomePlaylists{app: a}, TitleNames: titleNames, NewPreparedDownloads: newPreparedDownloads, ViewerReports: frontendViewerReports{viewerReports{a}}, AppSettings: appSettingsHost{a}, AwaitingDigitalRelease: a.awaitingDigitalRelease, AwaitingDigitalReleases: a.availability.AwaitingDigitalReleases, ClientLaunch: clientLaunch, Support: a.support, ClientDiagnostics: clientDiagnostics, KeepClientLog: a.keepClientLog, ProfileRowPages: a.personalize, IDs: ids.Codecs{Allocator: compact}, DirectProxy: egress.ProxyFunc(egress.CapExtras), MetadataHTTP: metadataHTTP, Experience: experience, TitleDetails: surfaceTitleDetails{app: a}, ReleaseCalendar: a.viewerReleaseCalendar(experience), EpisodeAlerts: a.frontendEpisodeAlerts, KindStreams: kindStreams, OfflineDownloads: sessions.NewOfflineDownloadSourcesForKind(r.broker.Playback(), a.kindSourceFunc(), a.isKindPlaybackKey), Loudness: a.frontendLoudness(), SkipMarkers: a.frontendSkipMarkers(), LastPlayedSource: surfaceLastPlayedSource{experience: experience, state: a.state, broker: r.broker}, VersionHandles: versionHandles, SourceOffers: sourceOffers, Editions: surfaceEditions{app: a, surface: string(id)}, LibraryScanner: a, TitleRefresh: a.appTitleRefresher(), TitleMatch: a, VirtualPaths: surfaceVirtualPaths{background: &a.background, experience: experience, index: &pathIndex{}, stamp: func(v *core.Viewer) string {
 			if v == nil || a.catalog == nil || a.cfg == nil {
 				return ""
 			}
@@ -553,11 +569,45 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 	}
 	r.control.db = a.db
 	r.control.plexViewer = a.users.PolicyUser
+	r.control.inUse = func() bool { return a.restartActive() > 0 }
 	r.control.portChanged = func() {
 		time.AfterFunc(time.Second, func() { a.requestRestart("listening port changed") })
 	}
 	r.control.listeners.log = a.log.With("component", "frontend-listeners")
 	r.control.listeners.perf = a.perf
+	r.plex = plex.NewFrontend()
+	if a.dbOutage == nil {
+		a.dbOutage = startup.NewDatabaseOutage()
+		a.dbOutage.MediaOnly = true
+		if a.opts.front != nil {
+			a.opts.front.dbOutage.Store(a.dbOutage)
+		}
+	}
+	keeper := a.pieceKeeper()
+	a.dbOutage.SetMedia(func(next http.Handler, w http.ResponseWriter, req *http.Request) bool {
+		if a.answerPlaces(w, req) {
+			return true
+		}
+		if req.Method != "GET" && req.Method != "HEAD" || req.URL.RawPath != "" {
+			return false
+		}
+		ip, ok := a.frontendClientIP(req)
+		remote := !ok || !a.playbackLAN(ip)
+		p, key := r.broker.Piece(req)
+		if p == nil {
+			p, key = r.plex.Piece(req, remote)
+		}
+		if p == nil && a.livetv != nil {
+			p, key = a.livetv.Piece(req)
+		}
+		if p != nil {
+			return keeper.Serve(next, w, req, p, key, remote)
+		}
+		if id, credential := livetv.MediaCredential(req); credential != "" && a.liveTVRemote() {
+			return a.relayedPlays.serve(keeper, next, w, req, id, credential, remote)
+		}
+		return false
+	})
 	r.control.listeners.databaseOutage = a.dbOutage
 	r.control.listeners.catalogueAdmission = a.catalogueAdmission
 	if a.clustered() && a.catalog != nil {
@@ -582,7 +632,7 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 		return countFrontendStreams((ownerPlayback{Playback: a.playback, app: a}).Sessions(ctx)), true
 	}
 	r.control.sharedStatus = r.sharedStatus
-	r.plex = plex.NewFrontend()
+
 	cfgFrontends := builtinfrontends.Config{
 		Plex:      r.plex,
 		MachineID: cfg.Server.MachineIdentifier,

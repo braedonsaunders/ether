@@ -325,7 +325,7 @@ var seasonTables = map[string]struct{ untouched, first, last string }{
 func seasonWriters() []seasonWriter {
 	source := func(w *showWorld, ctx context.Context) error { return w.s.askSources(ctx, testEpoch, true) }
 	edit := func(w *showWorld, ctx context.Context) error {
-		return w.s.tx(ctx, func(tx *sql.Tx) error { return w.s.WithTx(tx).startOver(ctx, w.show.TitleKey, testEpoch, true) })
+		return w.s.tx(ctx, func(tx *sql.Tx) error { return w.s.WithTx(tx).startOver(ctx, w.show.TitleKey, testEpoch, true, nil) })
 	}
 	daily := func(prune func(*Store, context.Context, time.Time) error) func(*showWorld, context.Context) error {
 		return func(w *showWorld, ctx context.Context) error {
@@ -360,6 +360,15 @@ func seasonWriters() []seasonWriter {
 		{"the daily walk", searches, func(w *showWorld) { w.exec(`DELETE FROM keep_season_candidates`) }, daily((*Store).pruneSeasons)},
 		{"a new source", seasons, func(w *showWorld) { w.exec(`UPDATE keep_seasons SET waits=?`, SeasonWaitsNoSource) }, source},
 		{"an edit", seasons, nil, edit},
+		{"an edit of season two", seasons, nil, func(w *showWorld, ctx context.Context) error {
+			return w.s.tx(ctx, func(tx *sql.Tx) error {
+				st := w.s.WithTx(tx)
+				if err := st.startOver(ctx, w.show.TitleKey, testEpoch, false, func(n int) bool { return n == 2 }); err != nil {
+					return err
+				}
+				return st.showChanged(ctx, w.show.ID)
+			})
+		}},
 		{"a profile whose titles get another", episodes, nil, func(w *showWorld, ctx context.Context) error {
 			return w.s.MoveProfiles(ctx, []ProfileMove{{From: w.read().profile, To: "Other"}})
 		}},

@@ -181,6 +181,8 @@ func (s *Service) RejectRelease(ctx context.Context, key core.RatingKey, r core.
 	if pin, ok := s.PinFor(key); ok && nearRelease(pin.Release, r) {
 		return nil
 	}
+	// A rejection only has to recognise the release again: no link is kept.
+	r = r.WithoutLinks()
 	if s.db != nil {
 		raw, err := json.Marshal(r)
 		if err != nil {

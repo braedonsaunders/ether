@@ -28,6 +28,7 @@ type encoderInputScope struct {
 	written                  atomic.Int64
 	pendingWrites            atomic.Int32
 	waitingForData           atomic.Int32
+	reads                    atomic.Pointer[generation] // what the encoder last waited for
 	refusal                  encoderRefusal
 	manager                  *Manager
 	session                  *session
@@ -143,9 +144,10 @@ func (s *encoderInputScope) EncoderInputWaitingForData() bool {
 }
 
 // EncoderInputRefused reports that the encoder gets nothing because the source's server
-// refuses and Ether waits for it, for a limited time.
+// refuses, or can't be reached, and Ether waits for it, for a limited time.
 func (s *encoderInputScope) EncoderInputRefused() bool {
-	return s.refusal.waits(time.Now()) && s.pendingWrites.Load() == 0
+	return (s.refusal.waits(time.Now()) || s.waitingForData.Load() > 0 && s.reads.Load().waitsForConnection()) &&
+		s.pendingWrites.Load() == 0
 }
 
 // EncoderInputGone reports that the wait for the source's server has run out: another

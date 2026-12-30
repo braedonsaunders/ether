@@ -38,7 +38,14 @@ const startupStreamBytes = 1 << 20
 // response. It has no pieces to complete, so its start is delivered with the first bytes
 // after the header.
 func TrackEncodedStream(w http.ResponseWriter, r *http.Request, playback Playback, playID string) (http.ResponseWriter, func()) {
-	w, finish := TrackEncodedResponse(w, r, playback, playID)
+	w, finish := TrackEncodedResponse(w, r.WithContext(core.WithOneFile(r.Context())), playback, playID)
+	if films, ok := playback.(interface {
+		FilmWrites(string) (func(), func(int))
+	}); ok && r.Method == http.MethodGet && playID != "" {
+		if offer, took := films.FilmWrites(playID); offer != nil {
+			w = &filmWriter{w, offer, took}
+		}
+	}
 	r = ObserveStartupSegment(r, playback, playID, true)
 	left := startupStreamBytes
 	return MeterMediaResponse(w, func(n int) {
@@ -48,6 +55,23 @@ func TrackEncodedStream(w http.ResponseWriter, r *http.Request, playback Playbac
 			}
 		}
 	}), finish
+}
+
+// filmWriter tells when the app of a film takes something.
+type filmWriter struct {
+	http.ResponseWriter
+	offer func()
+	took  func(int)
+}
+
+func (w *filmWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *filmWriter) Write(p []byte) (n int, err error) {
+	return core.WriteParts(p, func(part []byte) (n int, err error) {
+		w.offer()
+		defer func() { w.took(n) }()
+		return w.ResponseWriter.Write(part)
+	})
 }
 
 // ObserveStartupSegment binds a video segment response to its source playback.
@@ -112,3 +136,9 @@ func (w *mediaDeliveryWriter) Write(p []byte) (int, error) {
 	}
 	return n, err
 }
+
+// WithPressed and Pressed carry when a request to play came in.
+var (
+	WithPressed = core.WithPressed
+	Pressed     = core.Pressed
+)

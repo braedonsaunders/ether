@@ -354,6 +354,9 @@ type Engine struct {
 
 	shared sharedBrowses // catalogue browses shared by unrestricted viewers
 
+	tasteTagsMu sync.Mutex
+	tasteTags   map[int64]tasteTags
+
 	presentationMu sync.Mutex
 	presentations  map[memoKey]presentation
 
@@ -1314,6 +1317,15 @@ func (e *Engine) dropIdleModelsLocked(now time.Time) {
 			delete(e.models, id)
 		}
 	}
+	// The names hold on to the taste they came from. This also covers a model
+	// that went for another reason.
+	e.tasteTagsMu.Lock()
+	for id := range e.tasteTags {
+		if e.models[id] == nil {
+			delete(e.tasteTags, id)
+		}
+	}
+	e.tasteTagsMu.Unlock()
 }
 
 func (e *Engine) pruneMemos(now time.Time) {

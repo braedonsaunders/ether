@@ -153,7 +153,7 @@ func (s *Service) ownChannels(ctx context.Context, ids []string, out map[string]
 	if len(pending) == 0 {
 		return out, nil
 	}
-	if _, err := s.readChannelsByIDs(ctx, pending, out); err != nil {
+	if _, err := s.readRawChannelsByIDs(ctx, pending, out); err != nil {
 		return nil, err
 	}
 	for _, id := range pending {

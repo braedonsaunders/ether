@@ -8,6 +8,9 @@ import (
 // RuleFieldLibrary compares a title with the membership of a library by ID.
 const RuleFieldLibrary = "library"
 
+// RuleFieldOwnFolders checks files matched in a built-in library's own roots.
+const RuleFieldOwnFolders = "ownFolders"
+
 // RuleFieldTag compares a title with the owner's tags on it (or, for an
 // episode or season, on its show).
 const RuleFieldTag = "tag"

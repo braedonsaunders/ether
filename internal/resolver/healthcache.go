@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/stream"
@@ -254,7 +255,9 @@ func (s *Service) runHealthCheck(ctx context.Context, releaseID string, payload 
 }
 
 // VerifyPlaybackResolution admits payloads acquired outside normal ranked
-// validation, including optimistic starts and direct failover alternates.
+// validation, including optimistic starts and direct failover alternates. It returns
+// core.ErrPlaybackSourceTimeout when the provider stopped answering: that says nothing
+// about the copy, and opening it shows whether it plays.
 func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolution) error {
 	ctx = context.WithValue(ctx, requestBookkeepingKey{}, true)
 	doubted := !core.HealthSince(ctx).IsZero()
@@ -295,7 +298,16 @@ func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolu
 		ctx, _ = core.WithReleaseEvidence(ctx)
 	}
 	started := time.Now()
-	ok, cached, err := s.checkHealthCachedKeys(ctx, id, keys, res.NZB)
+	checkCtx, silent, endWatch := ctx, func() bool { return false }, func() {}
+	if usenet && !doubted && core.ExplicitPlay(ctx) && !core.IsBackgroundCheck(ctx) && !core.DiscNavigation(ctx) &&
+		!core.IsOwnerPinnedRelease(ctx, id) && !debrid.IsPayload(res.NZB) {
+		checkCtx, silent, endWatch = watchSilence(ctx, id, func() {})
+	}
+	ok, cached, err := s.checkHealthCachedKeys(checkCtx, id, keys, res.NZB)
+	endWatch()
+	if silent() && ctx.Err() == nil && wasGivenUp(err) {
+		return core.ErrPlaybackSourceTimeout
+	}
 	if err != nil {
 		missing := errors.Is(err, core.ErrArticleMissing)
 		confirmedAbsent := errors.Is(err, core.ErrSampledArticlesAbsent)
@@ -305,13 +317,13 @@ func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolu
 		if usenet && (ctx.Err() == nil || confirmedAbsent) &&
 			!core.IsSpeculative(ctx) && !core.IsBackgroundCheck(ctx) && !core.IsBackgroundAnalysis(ctx) &&
 			!core.IsOwnerPinnedRelease(ctx, id) && ctx.Value(speculativeHealthKey{}) == nil &&
-			(errors.Is(err, stream.ErrIncomplete) || missing || errors.Is(err, core.ErrNotMediaFile)) {
+			(errors.Is(err, stream.ErrIncomplete) || permanentFailure(err) || errors.Is(err, core.ErrNotMediaFile)) {
 			var extraKeys []string
 			if id != "" {
 				// After a restart only this link says which content failed.
 				rel, extraKeys = s.learnReleaseContent(ctx, res.Title, rel, res.NZB)
 			}
-			s.recordUsenetVerdict(rel, res.NZB, false, err.Error())
+			s.recordUsenetRejection(rel, res.NZB, err)
 			s.recordFailedValidation(ctx, rel, validation{nzb: res.NZB, err: err, healthChecked: true, extraContentKeys: extraKeys})
 			if confirmedAbsent && id != "" && namedFile(rel, res.NZB) == "" {
 				// The existing bookkeeping queue detaches the write from

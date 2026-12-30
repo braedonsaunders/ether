@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -94,22 +95,43 @@ func TestRefusedChannelsLeaveTheCardToTheNextFilm(t *testing.T) {
 	card.feat.filters["zscale"], card.feat.filters["tonemap"] = true, true
 	m.state.Store(card)
 	refuses := talkingRunner{fr, "[h264] Device setup failed for decoder on input stream #0:0: Cannot allocate memory"}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	// The fallback event precedes the actual software decoder start.
+	// Force that start to land after the film command.
+	second := cudaChannel().InputURL + "/two"
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
 	m.runner = hardwareRunner{Runner: retirementRunner{Runner: fr, start: func(c Command) (Process, error) {
 		if c.hardwareDecodeOnly {
 			return refuses.Start(c)
 		}
+		if argValue(c.Args, "-c:v") == "rawvideo" && slices.Contains(c.Args, second) {
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			proc, err := fr.Start(c)
+			started <- struct{}{}
+			return proc, err
+		}
 		return fr.Start(c)
 	}}, gate: m.hwGate, log: m.log}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
 	for _, name := range []string{"one", "two"} {
 		channel := cudaChannel()
 		channel.SessionID, channel.Channel = name, name
+		if name == "two" {
+			channel.InputURL = second
+		}
 		dec, err := m.StartDecoder(ctx, channel)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer dec.Close()
+		if name == "two" {
+			defer cancel()
+		}
 		go func() { _, _ = dec.Next(ctx) }()
 		rec.WaitFor(t, events.EventPlaybackTranscodeFallback, time.Minute)
 		rec.Reset()
@@ -118,8 +140,27 @@ func TestRefusedChannelsLeaveTheCardToTheNextFilm(t *testing.T) {
 	if code := get(t, s, 0).Code; code != http.StatusOK {
 		t.Fatalf("the film: %d", code)
 	}
-	if encoder := argValue(fr.lastStart(), "-c:v"); encoder != card.hw.Encoders[0] {
-		t.Errorf("the film is made by %s", encoder)
+	close(release)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+	found := false
+	for _, cmd := range fr.starts {
+		encoder := argValue(cmd, "-c:v")
+		if len(cmd) == 0 || encoder == "rawvideo" || filepath.Dir(cmd[len(cmd)-1]) != s.dir {
+			continue
+		}
+		found = true
+		if encoder != card.hw.Encoders[0] {
+			t.Errorf("the film is made by %s", encoder)
+		}
+	}
+	if !found {
+		t.Fatal("no film output command")
 	}
 }
 

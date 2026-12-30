@@ -43,7 +43,7 @@ func TestHomeSettings(t *testing.T) {
 // be named here: whether Home shows it, whether it can hide something, or neither.
 func TestEverySettingOfTheServerIsNamedForHome(t *testing.T) {
 	const nothing, seen, limit = "nothing", "seen", "limit"
-	server := map[string]string{"MediaDelivery": nothing, "NodeRoles": nothing, "InternalAddress": nothing, "StartupAnimation": nothing, "TrustedProxyCIDRs": nothing,
+	server := map[string]string{"MediaDelivery": nothing, "MediaDeliveryProviders": nothing, "NodeRoles": nothing, "InternalAddress": nothing, "StartupAnimation": nothing, "TrustedProxyCIDRs": nothing,
 		"HomeNetworks": limit, "AllowRemoteConsole": nothing, "PortExplicit": nothing, "Port": nothing, "ConsolePort": nothing, "DisableConsoleOnMainPort": nothing,
 		"PrivatePort": nothing, "BindAddress": nothing, "FriendlyName": seen, "ResumeAfterSeconds": seen, "PausedStreamMinutes": nothing, "MachineIdentifier": seen,
 		"LogLevel": nothing, "DefaultStreamLimit": nothing, "MaxStreams": nothing, "ClusterWeight": nothing, "WebFrameOrigins": nothing, "Contact": nothing}
@@ -62,6 +62,12 @@ func TestEverySettingOfTheServerIsNamedForHome(t *testing.T) {
 		case reflect.Slice:
 			v.Set(reflect.MakeSlice(v.Type(), 1, 1))
 			fill(v.Index(0))
+		case reflect.Map:
+			v.Set(reflect.MakeMap(v.Type()))
+			key, value := reflect.New(v.Type().Key()).Elem(), reflect.New(v.Type().Elem()).Elem()
+			fill(key)
+			fill(value)
+			v.SetMapIndex(key, value)
 		case reflect.Pointer:
 			v.Set(reflect.New(v.Type().Elem()))
 			fill(v.Elem())

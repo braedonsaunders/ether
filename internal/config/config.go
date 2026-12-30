@@ -241,6 +241,9 @@ func upgradeFrontendPublishedAddresses(doc map[string]any) bool {
 
 type Server struct {
 	MediaDelivery string `json:"mediaDelivery"`
+	// MediaDeliveryProviders counts over MediaDelivery for the debrid
+	// services it names, keyed by their DebridKinds name.
+	MediaDeliveryProviders map[string]string `json:"mediaDeliveryProviders,omitempty"`
 	// NodeRoles is node-local; empty retains every full-server responsibility.
 	NodeRoles NodeRoles `json:"nodeRoles,omitempty"`
 	// InternalAddress is the authenticated private transport origin, never a
@@ -1082,9 +1085,10 @@ type Transcode struct {
 	RTXVideo RTXVideo `json:"rtxVideo"`
 
 	SeekPreviews        bool   `json:"seekPreviews"`
-	PlexMediaDir        string `json:"plexMediaDir"`     // a Plex server's Media folder; local files use the previews stored there
-	VideoTranscoding    string `json:"videoTranscoding"` // "on" (default) or "off" (movies and shows only; Live TV is unaffected)
-	FFmpegPath          string `json:"ffmpegPath"`       // empty = bundled, then PATH
+	SeekPreviewsAhead   bool   `json:"seekPreviewsAhead"` // make them before anyone seeks; nothing without SeekPreviews
+	PlexMediaDir        string `json:"plexMediaDir"`      // a Plex server's Media folder; local files use the previews stored there
+	VideoTranscoding    string `json:"videoTranscoding"`  // "on" (default) or "off" (movies and shows only; Live TV is unaffected)
+	FFmpegPath          string `json:"ffmpegPath"`        // empty = bundled, then PATH
 	FFprobePath         string `json:"ffprobePath"`
 	HWAccel             string `json:"hwAccel"` // "auto", "none", "videotoolbox", "nvenc", "qsv", "vaapi", "amf"
 	VAAPIDevice         string `json:"vaapiDevice"`
@@ -1400,8 +1404,8 @@ type Updates struct {
 	MaintenanceEnd   string `json:"maintenanceEnd"`
 	// MaxDrain bounds how long a clustered node about to install an update
 	// waits for its own playback sessions to end (it admits no new ones
-	// meanwhile) before installing anyway inside the window. 0 means 30
-	// minutes. Ignored on a standalone server, which waits for idle.
+	// meanwhile). If somebody still watches then, it serves again and tries
+	// later. 0 means 30 minutes. Ignored on a standalone server.
 	MaxDrain Duration `json:"maxDrain,omitempty"`
 }
 

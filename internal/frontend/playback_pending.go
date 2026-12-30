@@ -1,6 +1,7 @@
 package frontend
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -9,6 +10,42 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"golang.org/x/text/language"
 )
+
+// PlayOptions identifies a new choice even before probing maps the tracks
+// from a player's menu to stream indices in the opened file.
+type PlayOptions struct {
+	TrackSelection
+	DirectPlay, DirectStream, BurnSubtitles bool
+}
+
+type playOptionsKey struct{}
+
+func WithPlayTracks(ctx context.Context, tracks TrackSelection, opts DecideOptions) context.Context {
+	return context.WithValue(ctx, playOptionsKey{}, playOptions(tracks, opts))
+}
+
+func playOptions(tracks TrackSelection, opts DecideOptions) PlayOptions {
+	return PlayOptions{TrackSelection: tracks, DirectPlay: opts.DirectPlay, DirectStream: opts.DirectStream, BurnSubtitles: opts.BurnSubtitles}
+}
+
+func PlayOptionsFrom(ctx context.Context) (PlayOptions, bool) {
+	if opts, ok := ctx.Value(playOptionsKey{}).(PlayOptions); ok {
+		return opts, true
+	}
+	selection, ok := core.PlaybackSourceDecision(ctx)
+	opts := selection.Options
+	return playOptions(TrackSelection{Audio: opts.AudioStream, Subtitle: opts.SubtitleStream}, opts), ok
+}
+
+// RememberedPrepareError is a final refusal already held by the source
+// manager. An adapter must not extend its lifetime in a session binding.
+type RememberedPrepareError struct {
+	Cause    error
+	Repeated bool
+}
+
+func (e *RememberedPrepareError) Error() string { return e.Cause.Error() }
+func (e *RememberedPrepareError) Unwrap() error { return e.Cause }
 
 var playbackPendingText = [...]string{
 	"Getting playback ready…",

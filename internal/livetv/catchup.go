@@ -49,7 +49,7 @@ type catchUpSession struct {
 }
 
 func (s *Service) catchUpSelection(ctx context.Context, u *core.User, c Channel, req CatchUpRequest, now time.Time) (CatchUpInfo, error) {
-	info := CatchUpInfo{ChannelID: c.ID, Title: c.Name, Start: req.Start, StartOver: req.StartOver, DASH: req.DASH}
+	info := CatchUpInfo{ChannelID: c.ID, Title: c.displayName(), Start: req.Start, StartOver: req.StartOver, DASH: req.DASH}
 	if req.DASH && req.StartOver {
 		return info, ErrInvalidCatchUpRange
 	}
@@ -183,7 +183,7 @@ func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpReq
 	if err != nil {
 		return CatchUpInfo{}, err
 	}
-	c, err := s.Channel(ctx, req.ChannelID)
+	c, err := s.DisplayChannel(ctx, req.ChannelID)
 	if err != nil {
 		return CatchUpInfo{}, err
 	}
@@ -218,19 +218,20 @@ func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpReq
 	if clientSessionID == "" {
 		clientSessionID = caps.ClientID
 	}
-	if err := switchTx.lockAdmission(ctx, u); err != nil {
+	switchTx.archive = true
+	if err := switchTx.lockAdmission(ctx, u, c); err != nil {
 		return CatchUpInfo{}, err
 	}
 	s.nextSubscription++
 	ss := &session{
 		velaLive:      velaDirectLivePlayback(ctx, info.ID, c),
-		tuneStartedAt: now, archiveInput: true, ephemeral: true, streamGrant: newMediaGrant(ctx), user: *u, caps: caps, last: now,
+		tuneStartedAt: now, archiveInput: true, ephemeral: true, streamGrant: newMediaGrant(ctx), user: *u, caps: caps, last: now, pressed: switchTx.pressed,
 		info: SessionInfo{ID: info.ID, SubscriptionID: s.nextSubscription, ActivityID: liveSessionID(),
 			ClientSessionID: clientSessionID, UserID: u.ID, Channel: c, StartedAt: now},
 		view: view,
 	}
 	ss.allowCheck = func(ctx context.Context, viewer *core.User) error {
-		ch, err := s.Channel(ctx, c.ID)
+		ch, err := s.DisplayChannel(ctx, c.ID)
 		if err != nil {
 			return err
 		}
@@ -246,13 +247,13 @@ func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpReq
 		if found {
 			programme = &p
 		}
-		if !s.allowedProgramme(ctx, viewer, ch, programme) {
+		if !s.allowedProgramme(context.WithValue(ctx, playingChannelKey{}, ch.ID), viewer, ch, programme) {
 			return core.ErrUnauthorized
 		}
 		return nil
 	}
 	ss.ctx, ss.cancel = context.WithCancel(s.serviceContext())
-	s.sessions[info.ID] = ss
+	switchTx.insertLocked(ss)
 	s.mu.Unlock()
 	started := false
 	defer func() {
@@ -261,24 +262,24 @@ func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpReq
 		}
 	}()
 	s.notifySessionsChanged()
-	if limiter, ok := s.o.Playback.(channelLimiter); ok {
-		if err := switchTx.reserve(ctx, func() error { return limiter.BeginChannel(u, caps, info.ID) }); err != nil {
+	limiter, _ := s.o.Playback.(channelLimiter)
+	if limiter != nil {
+		ss.paused.reserve = func() error {
+			return ss.reservePlace(func(id string) error { return limiter.BeginChannel(u, caps, id) })
+		}
+		if err := switchTx.reserve(ctx, ss.takeShare(limiter)); err != nil {
 			return CatchUpInfo{}, err
 		}
-		ss.mu.Lock()
-		if ss.closed {
-			ss.mu.Unlock()
-			limiter.EndChannel(info.ID)
-			return CatchUpInfo{}, core.ErrNotFound
-		}
-		ss.reserved = true
-		ss.mu.Unlock()
 	}
 	opened, err := s.openCatchUp(ctx, ss, info)
 	if err != nil {
 		return CatchUpInfo{}, err
 	}
-	if err := switchTx.commit(ctx, ss, opened); err != nil {
+	err = switchTx.settle(ctx, ss.takeShare(limiter))
+	if err == nil {
+		err = switchTx.commit(ctx, ss, opened)
+	}
+	if err != nil {
 		opened.close(s)
 		return CatchUpInfo{}, err
 	}
@@ -315,7 +316,24 @@ func (s *Service) openCatchUpInput(ctx context.Context, ss *session, info CatchU
 	for _, input := range c.StreamSources {
 		priorities[input.ID] = input.Priority
 	}
-	candidates := s.orderedSourceCandidates(c)
+	ss.mu.Lock()
+	viewer := backupViewer{ss.user, ss.channelPIN}
+	ss.mu.Unlock()
+	closed := inputsFrom(c, s.closedBackups([]backupViewer{viewer}, c, start, start.Add(duration), true))
+	// A backup under another name is another channel of the same game, and at
+	// other times it carried something else; so does any backup of a game
+	// channel. A station's own second feed stays.
+	name, shown := foldDuplicateChannelName(c.sourceName()), s.tidyIndex.Load().show(c)
+	event := shown.Tidy != nil && shown.Tidy.Event != nil
+	for _, src := range c.StreamSources {
+		if src.AutoFrom == "" {
+			continue
+		}
+		if donor, err := s.Channel(ctx, src.AutoFrom); event || err != nil || foldDuplicateChannelName(donor.sourceName()) != name {
+			closed = append(closed, src.ID)
+		}
+	}
+	candidates := s.rankInputs(c, s.orders.Load().preference(c), false, closed...)
 	if own, ok := c.archiveOnly(); ok {
 		candidates = append(candidates, own)
 	}
@@ -521,7 +539,7 @@ func (c *catchUpSession) openRange(s *Service, ss *session) core.ArchiveRangeOpe
 
 func (s *Service) catchUpSourceError(ctx context.Context, source string, err error) error {
 	if errors.Is(err, ErrProviderBusy) {
-		return s.wrapProviderConnectionCap(ctx, source, err)
+		return s.wrapProviderConnectionCap(ctx, nil, source, err)
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -781,9 +799,11 @@ func (s *Service) TouchLiveSession(ctx context.Context, u *core.User, id string)
 		if s.acceptVelaLivePlayback(ctx, ss) {
 			observed = ss.velaLive
 		}
-		if report, ok := core.ObservedVelaLivePlayback(ctx); ok && report.State == "paused" && ss.mediaStarted && archive == nil {
-			// It keeps the channel as asking for the playlist does (pausedPlace).
-			ss.paused.asked.Store(s.clockNow().UnixNano())
+		if report, ok := core.ObservedVelaLivePlayback(ctx); ok && report.State == "paused" && archive == nil && (ss.mediaStarted || core.LiveApp(ctx) == "silo") {
+			// A pause before the first piece must not extend the startup window.
+			if ss.mediaStarted {
+				ss.paused.asked.Store(s.clockNow().UnixNano())
+			}
 		} else {
 			ss.lastControl = s.clockNow()
 		}

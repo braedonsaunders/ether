@@ -44,6 +44,8 @@ var (
 	// (expired premium). A configuration problem: never a release failure.
 	// It is core.ErrDebridAuth so a playback error can name the cause.
 	ErrAuth = core.ErrDebridAuth
+	// A plan refusal pauses the same account but changing its key cannot help.
+	errPlan error = planRefusal{}
 	// ErrRateLimited is HTTP 429 or the provider's equivalent.
 	ErrRateLimited = errors.New("debrid: rate limited")
 	// ErrGone is a torrent, file or link the provider no longer has; the
@@ -62,7 +64,14 @@ var (
 	// transient aggregator state). The release is skipped for now and
 	// must never be remembered as not cached.
 	ErrTransient = fmt.Errorf("debrid: transient non-answer: %w", core.ErrSourceUnavailable)
-	ErrPending   = fmt.Errorf("debrid: provider is still processing the torrent: %w", core.ErrSourceUnavailable)
+	// errBareForbidden is an unexplained 403: the provider refused this
+	// request without saying anything about the key, the account or the
+	// release. Alone it proves nothing (one refused file); several in a
+	// row with no good answer between them are how a wrong key looks on
+	// providers that answer everything with a bare 403, and the entry
+	// breaker counts those (bareForbiddenLimit in service.go).
+	errBareForbidden = fmt.Errorf("debrid: refused without words: %w", ErrTransient)
+	ErrPending       = fmt.Errorf("debrid: provider is still processing the torrent: %w", core.ErrSourceUnavailable)
 	// ErrAddRefused is a temporary refusal to add a torrent. The release is
 	// skipped on that provider for now and repeated refusals pause adds.
 	// Permanent per-release rejections (including infringing_file) use
@@ -86,9 +95,8 @@ var (
 	// torrent cached.
 	errItemEnded error = itemEndedError{}
 	// errProviderZipped is a torrent that the provider only holds collapsed
-	// into a single server-side zip archive instead of its individual files.
-	// Another provider may still hold the unzipped files.
-	errProviderZipped = fmt.Errorf("debrid: provider holds torrent only as a single zip archive: %w", core.ErrNotCached)
+	// into a single archive. Another provider may serve individual files.
+	errProviderZipped = fmt.Errorf("debrid: provider holds torrent only as a single archive: %w", core.ErrNotCached)
 	// ErrNoProvider means no debrid provider is enabled.
 	ErrNoProvider = errors.New("debrid: no debrid provider is enabled")
 	// ErrUnsupported is an operation a provider does not offer.
@@ -102,6 +110,11 @@ var (
 	// errFileMissing is a payload's file absent from its torrent.
 	errFileMissing = fmt.Errorf("debrid: file is no longer in the torrent: %w", ErrGone)
 )
+
+type planRefusal struct{}
+
+func (planRefusal) Error() string { return "debrid: paid plan required" }
+func (planRefusal) Unwrap() error { return ErrAuth }
 
 type releaseNoUsableError struct {
 	msg string
@@ -1095,14 +1108,68 @@ func retryAfter(v string) time.Duration {
 	return d
 }
 
-// statusError maps an unexpected HTTP status to a classified error.
+// authWording reports whether a provider message is evidence about the
+// credential or account itself, as opposed to the release that was asked
+// for. Only such evidence may pause the whole account.
+func authWording(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, phrase := range []string{
+		"token", "api key", "apikey", "api-key", "invalid key", "bad key",
+		"log in", "logged in", "login", "credential", "premium", "subscription",
+		"account disabled", "account locked", "account expired", "user disabled",
+	} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// unauthorizedWording reports generic authorization wording. It does not
+// prove that the key is wrong—"not authorized to download this file" may
+// describe the file—so such a 403 counts as a bare one, not as the key.
+func unauthorizedWording(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, phrase := range []string{"unauthorized", "unauthorised", "not authorized", "not authorised"} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// releaseWording reports whether a provider message names the asked-for
+// release (this file/torrent/content) rather than the account.
+func releaseWording(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, phrase := range []string{"file", "torrent", "magnet", "content", "release", "nzb", "this download"} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// statusError maps an unexpected HTTP status to a classified error. A
+// bare 403 says the provider refused this request; without wording about
+// the credential or account it is a non-answer about the release, never
+// proof that the key was rejected, so it must not pause the account.
 func statusError(kind string, status int, msg string) error {
 	if msg == "" {
 		msg = http.StatusText(status)
 	}
 	switch {
-	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+	case status == http.StatusUnauthorized:
 		return fmt.Errorf("%s: %s: %w", kind, msg, ErrAuth)
+	case status == http.StatusForbidden && authWording(msg):
+		return fmt.Errorf("%s: %s: %w", kind, msg, ErrAuth)
+	case status == http.StatusForbidden && releaseWording(msg) && !unauthorizedWording(msg):
+		// The refusal names the release itself ("access to this file"):
+		// a plain non-answer about that file, never counted toward a
+		// bare-403 streak against a working key.
+		return fmt.Errorf("%s: %s: %w", kind, msg, ErrTransient)
+	case status == http.StatusForbidden:
+		return fmt.Errorf("%s: %s: %w", kind, msg, errBareForbidden)
 	case status == http.StatusNotFound || status == http.StatusGone:
 		return fmt.Errorf("%s: %s: %w", kind, msg, ErrGone)
 	case status == http.StatusUnavailableForLegalReasons:
@@ -1703,7 +1770,17 @@ func chooseFile(files []File, target *core.ReleaseTarget, allowUnnumbered bool) 
 	}
 	movieMatches := func(f File) bool { return len(features) <= 1 || movieFileMatches(f.Path, target) }
 
-	if target != nil && (target.FileIndex != nil || target.ExactFile != "") {
+	picked := target != nil && (target.FileIndex != nil || target.ExactFile != "")
+	if picked && target.AddonFile != nil && target.FileIndex != nil && target.ExactFile == "" {
+		if i, ok := onlyNamedFile(files, *target.AddonFile); ok && explicitVideo[i] &&
+			movieMatches(files[i]) && !contradictsBroadcastFile(files[i].Path, target) {
+			return files[i], nil
+		}
+		// A number that lands on no video was counted in another order.
+		i := *target.FileIndex
+		picked = i >= 0 && i < len(files) && explicitVideo[i]
+	}
+	if picked {
 		if target.FileIndex != nil {
 			i := *target.FileIndex
 			if i < 0 || i >= len(files) {
@@ -1768,7 +1845,7 @@ func chooseFile(files []File, target *core.ReleaseTarget, allowUnnumbered bool) 
 		copy.Episode = target.AddonSpecialEpisode
 		target = &copy
 	}
-	if f, ok := sourceNamedFile(features, target); ok && !releaseparse.IsStereo(releaseparse.StereoName(f.Path)) {
+	if f, ok := sourceNamedFile(features, target); ok && !target.ThroughNumbered && !releaseparse.IsStereo(releaseparse.StereoName(f.Path)) {
 		return f, nil
 	}
 	var videos []File
@@ -1821,6 +1898,21 @@ func chooseFile(files []File, target *core.ReleaseTarget, allowUnnumbered bool) 
 			}
 		}
 		return File{}, fmt.Errorf("debrid: no verified special S00E%02d: %w", target.Episode, core.ErrWrongContent)
+	}
+	if target.ThroughNumbered {
+		gate := episodeSizeGate(videos, target)
+		for _, f := range videos {
+			if gate.Accept(f.Path, f.Size) && fitsEpisode(f, target) {
+				if len(videos) > 1 && onlyAnotherShow(videos, target) {
+					break
+				}
+				ep := core.EpisodeNumber{Season: target.Season, Episode: target.Episode}
+				return ownShowFile(f, videos, target, ep, func(o File) bool {
+					return stereo[o.Path] == stereo[f.Path] && gate.Accept(o.Path, o.Size) && fitsEpisode(o, target)
+				}), nil
+			}
+		}
+		return File{}, core.ErrWrongContent
 	}
 	for _, cand := range targetEpisodeCandidates(target) {
 		candCour := target.Cour
@@ -1931,6 +2023,26 @@ func chooseFile(files []File, target *core.ReleaseTarget, allowUnnumbered bool) 
 	return File{}, fmt.Errorf("debrid: no file for S%02dE%02d in torrent (%s): %w", target.Season, target.Episode, torrentFileSummary(files), core.ErrWrongContent)
 }
 
+// onlyNamedFile finds the one file whose basename is the source's file name,
+// with or without its video extension.
+func onlyNamedFile(files []File, name string) (int, bool) {
+	stem := func(p string) string {
+		p = path.Base(strings.ReplaceAll(p, "\\", "/"))
+		if isVideo(p) {
+			p = strings.TrimSuffix(p, path.Ext(p))
+		}
+		return p
+	}
+	found, count := 0, 0
+	for i, f := range files {
+		if name != "" && strings.EqualFold(stem(f.Path), stem(name)) {
+			found = i
+			count++
+		}
+	}
+	return found, count == 1
+}
+
 // sourceNamedFile accepts a unique basename hint only after the normal identity
 // checks. Numbered files still go through the regular selector so the hint
 // cannot override episode, absolute, season, or cour numbering.
@@ -1938,22 +2050,12 @@ func sourceNamedFile(files []File, target *core.ReleaseTarget) (File, bool) {
 	if target == nil || target.Episode <= 0 || target.FileName == "" {
 		return File{}, false
 	}
-	basename := func(p string) string {
-		p = path.Base(strings.ReplaceAll(p, "\\", "/"))
-		if isVideo(p) {
-			p = strings.TrimSuffix(p, path.Ext(p))
-		}
-		return p
+	i, ok := onlyNamedFile(files, target.FileName)
+	if !ok {
+		return File{}, false
 	}
-	var match File
-	count := 0
-	for _, f := range files {
-		if strings.EqualFold(basename(f.Path), basename(target.FileName)) {
-			match = f
-			count++
-		}
-	}
-	if count != 1 || !fileCourMatchesTarget(match.Path, target) || !fileIdentityMatches(match, target) {
+	match := files[i]
+	if !fileCourMatchesTarget(match.Path, target) || !fileIdentityMatches(match, target) {
 		return File{}, false
 	}
 	var peers []File
@@ -2033,7 +2135,7 @@ func chosenFileMatchesTarget(filePath string, target *core.ReleaseTarget) bool {
 	if target == nil || target.Episode <= 0 || filePath == "" {
 		return true
 	}
-	if target.Season != 0 {
+	if target.Season != 0 && !target.ThroughNumbered {
 		for _, cand := range targetEpisodeCandidates(target) {
 			if classicPackEpisodeMatches(filePath, cand.Season, cand.Episode) {
 				return true
@@ -2156,7 +2258,34 @@ func fileIdentityMatches(f File, target *core.ReleaseTarget) bool {
 			return matches && releaseparse.EpisodeYearMatches(year, target.ShowYear, aired.Year())
 		}
 	}
-	return releaseparse.EpisodeYearMatches(year, target.ShowYear, aired.Year()) && (target.Season == 0 || year != 0 || idMatch || releaseparse.EpisodeTitleMatches(path.Base(strings.ReplaceAll(f.Path, "\\", "/")), target.EpisodeTitle))
+	base := path.Base(strings.ReplaceAll(f.Path, "\\", "/"))
+	return releaseparse.EpisodeYearMatches(year, target.ShowYear, aired.Year()) && (target.Season == 0 || year != 0 || idMatch ||
+		releaseparse.EpisodeTitleMatches(base, target.EpisodeTitle) || localizedEpisodeFile(base, target))
+}
+
+// localizedEpisodeFile applies the release-name rule of #1187 to a file: a
+// dubbed file with the exact episode numbers may carry the episode title in
+// its own language ("S01E01.L.engramma.iTALiAN"), so a subtitle that differs
+// from the catalogue's is a translation unless it names another episode.
+// Files in the catalogue's or the original language keep the strict check.
+func localizedEpisodeFile(name string, target *core.ReleaseTarget) bool {
+	if target.Season <= 0 || target.Episode <= 0 || target.CrosswalkPack != nil || len(target.TitleLanguages) == 0 {
+		return false
+	}
+	info := releaseparse.Parse(name)
+	if info.FullSeason || len(info.Seasons) != 1 || len(info.Episodes) != 1 ||
+		!slices.Contains(targetEpisodeCandidates(target), core.EpisodeNumber{Season: info.Seasons[0], Episode: info.Episodes[0]}) {
+		return false
+	}
+	dubbed := slices.ContainsFunc(info.Languages, func(l string) bool {
+		if l == releaseparse.LanguageMulti || l == releaseparse.LanguageDual {
+			return false
+		}
+		return !slices.ContainsFunc(target.TitleLanguages, func(known string) bool {
+			return releaseparse.LanguageMatch(l, known) != releaseparse.LanguageNoMatch
+		})
+	})
+	return dubbed && !releaseparse.EpisodeSubtitleNamesAny(name, target.OtherEpisodeTitles)
 }
 
 func targetEpisodeCandidates(target *core.ReleaseTarget) []core.EpisodeNumber {

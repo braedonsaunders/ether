@@ -344,6 +344,13 @@ type kindMediaSource struct {
 
 func (k *kindMediaSource) StoredMedia() *core.MediaInfo { return k.media.StoredMedia }
 
+func (k *kindMediaSource) PlaybackPositionLimit() time.Duration {
+	if source, ok := k.inner.(interface{ PlaybackPositionLimit() time.Duration }); ok {
+		return source.PlaybackPositionLimit()
+	}
+	return 0
+}
+
 func (k *kindMediaSource) VerifiedPluginAudio() *core.MediaInfo {
 	if src, ok := k.inner.(interface{ VerifiedPluginAudio() *core.MediaInfo }); ok {
 		return src.VerifiedPluginAudio()
@@ -359,6 +366,14 @@ func (k *kindMediaSource) ProbePluginFLAC(ctx context.Context) *core.MediaInfo {
 		return kindstream.ProbePluginFLAC(ctx, src, k.media.Duration)
 	}
 	return nil
+}
+
+func (k *kindMediaSource) StopFetching() {
+	if src, ok := k.inner.(core.ProviderFetchStopper); ok {
+		src.StopFetching()
+	} else if src, ok := k.media.MediaSource.(core.ProviderFetchStopper); ok {
+		src.StopFetching()
+	}
 }
 
 func (k *kindMediaSource) ReadAt(p []byte, off int64) (int, error) { return k.media.ReadAt(p, off) }
@@ -398,6 +413,24 @@ func (k *kindMediaSource) ReadAtAnalysisContext(ctx context.Context, p []byte, o
 		return ar.ReadAtAnalysisContext(ctx, p, off)
 	}
 	return k.ReadAtPrefetchContext(ctx, p, off)
+}
+func (k *kindMediaSource) HeldParts() int {
+	if hr, ok := k.inner.(core.HeldReaderAt); ok {
+		return hr.HeldParts()
+	}
+	return 0
+}
+func (k *kindMediaSource) HeldFrom(off, limit int64) int64 {
+	if hr, ok := k.inner.(core.HeldReaderAt); ok {
+		return hr.HeldFrom(off, limit)
+	}
+	return 0
+}
+func (k *kindMediaSource) ReadHeldAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if hr, ok := k.inner.(core.HeldReaderAt); ok {
+		return hr.ReadHeldAtContext(ctx, p, off)
+	}
+	return 0, core.ErrNotAvailable
 }
 func (k *kindMediaSource) BufferedAhead() int64 {
 	if bs, ok := k.inner.(core.BufferedSource); ok {

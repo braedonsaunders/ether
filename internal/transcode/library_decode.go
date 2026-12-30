@@ -155,7 +155,7 @@ func gpuLibraryTone(f features, route string, filters []string, own bool) ([]str
 // several cores at 4K.
 func softwareLibraryTone(f features) (string, bool) {
 	if f.hasFilter("tonemapx") {
-		return "format=yuv420p10le,tonemapx=tonemap=hable:desat=0:t=bt709:m=bt709:p=bt709:format=yuv420p", true
+		return "format=yuv420p10le," + processorTone, true
 	}
 	return cpuToneMap(f)
 }

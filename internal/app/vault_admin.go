@@ -30,6 +30,13 @@ func vaultJSON(w http.ResponseWriter, status int, value any) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
 }
+
+func vaultUnavailable(w http.ResponseWriter) {
+	vaultJSON(w, http.StatusServiceUnavailable, map[string]string{
+		"code": "saved_releases_unavailable", "error": "Saved releases are unavailable.",
+	})
+}
+
 func vaultError(w http.ResponseWriter, err error) {
 	if errors.Is(err, vault.ErrInvalidCursor) {
 		http.Error(w, "Invalid cursor", http.StatusBadRequest)
@@ -43,7 +50,7 @@ func vaultError(w http.ResponseWriter, err error) {
 		http.Error(w, "Release not found", 404)
 		return
 	}
-	http.Error(w, "Library unavailable", 503)
+	vaultUnavailable(w)
 }
 
 func (a *App) vaultSourceNames(ctx context.Context, configured []config.Indexer) (map[string]string, error) {
@@ -111,7 +118,7 @@ func (a *App) syncVaultSourceNames(ctx context.Context, configured []config.Inde
 		err = library.SetLibrarySourceNames(ctx, names)
 	}
 	if err != nil && a.log != nil {
-		a.log.Warn("update release library source names", "err", err)
+		a.log.Warn("update source names for saved releases", "err", err)
 	}
 }
 
@@ -129,7 +136,7 @@ func (a *App) registerVaultAdmin(mux interface {
 	route := func(pattern string, h http.HandlerFunc) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			if a.vault == nil {
-				http.Error(w, "Library unavailable", 503)
+				vaultUnavailable(w)
 				return
 			}
 			h(w, r)
@@ -240,7 +247,7 @@ func (a *App) registerVaultAdmin(mux interface {
 		if q.Get("group") == "title" || q.Get("title") != "" {
 			library, ok := a.vault.(vault.LibraryTitleLister)
 			if !ok {
-				http.Error(w, "Library unavailable", 503)
+				vaultUnavailable(w)
 				return
 			}
 			var res vault.ListPageResult
@@ -274,7 +281,7 @@ func (a *App) registerVaultAdmin(mux interface {
 				next = string(entries[limit-1].Key)
 			}
 		} else {
-			http.Error(w, "Library unavailable", 503)
+			vaultUnavailable(w)
 			return
 		}
 		tracks, _ := a.vault.(vault.TrackStore)

@@ -1152,9 +1152,21 @@ func (s *Service) paintStudioInterior(ctx context.Context, dst *image.RGBA, elem
 				paintLogoBox(target, logoBytes, *cfg.Layers.Logo, posterAccent)
 				return nil
 			}
-			paintClearlogo(target, logoBytes, cfg.LogoSize, logoBottomReserve, scale)
+			stacked := cfg.landscapeTarget && len(overflow) > 0
+			if stacked {
+				logo := cfg.Canvas.objectPlacement("logo")
+				ratings := cfg.Canvas.objectPlacement("ratings")
+				stacked = !logo.hasGeometry() && !ratings.hasGeometry() && !ratings.Hidden
+			}
+			paintClearlogo(target, logoBytes, cfg.LogoSize, logoBottomReserve, scale, stacked)
 			return nil
 		})
+		if wide != nil && wide.logo != nil && !wide.set.LogoTop && wide.set.LogoAnchor != "top-left" {
+			ratings := cfg.Canvas.objectPlacement("ratings")
+			if !ratings.Hidden && ratings.X == nil && ratings.Y == nil && (ratings.Scale == 0 || ratings.Scale == 1) {
+				layers[len(layers)-1].wideLogo = wide
+			}
+		}
 	}
 
 	if cfg.hasCreditsLayer() && (isPreview || cfg.showsCreditsLayer()) {
@@ -1400,7 +1412,7 @@ func decodeLandscapeLogo(data []byte) image.Image {
 	return logo
 }
 
-func paintClearlogo(dst *image.RGBA, logoBytes []byte, sizeMode string, bottomReserve int, scale float64) {
+func paintClearlogo(dst *image.RGBA, logoBytes []byte, sizeMode string, bottomReserve int, scale float64, stackedRatings bool) {
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(logoBytes))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > 20_000_000 {
 		return
@@ -1437,8 +1449,10 @@ func paintClearlogo(dst *image.RGBA, logoBytes []byte, sizeMode string, bottomRe
 
 	x := (w - tw) / 2
 	y := h - bottomReserve - th - max(8, int(math.Round(12*scale)))
-	if y < int(float64(h)*0.42) {
-		y = int(float64(h) * 0.42)
+	// Keep the usual top limit unless it would push the logo into a ratings row.
+	minY := int(float64(h) * 0.42)
+	if !stackedRatings || minY+th <= h-bottomReserve {
+		y = max(y, minY)
 	}
 
 	// Soft drop shadow from logo alpha channel so white logos read on bright frames.

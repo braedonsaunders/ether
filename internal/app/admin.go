@@ -99,6 +99,7 @@ func (a *App) buildAdmin() http.Handler {
 		StremioPortalURL: a.frontends.viewerPortalSecureURL,
 		WatchTogether:    a.frontends.watchTogether,
 		MyKids:           myKidsPortal{a},
+		AppSettings:      appSettingsHost{a},
 		ProfileDetails:   a.users,
 		IsKidProfile:     func(id int64) bool { return a.safety != nil && a.safety.Get(id).KidProfile },
 		ParentGroupKids: func(ctx context.Context) (map[string][]int64, error) {
@@ -243,6 +244,9 @@ func (a *App) buildAdmin() http.Handler {
 			return a.debrid.Test(ctx, p)
 		},
 		TestTMDB: func(ctx context.Context, key string) error {
+			if a.tmdb != nil {
+				return a.tmdb.TestKey(ctx, key)
+			}
 			c := tmdb.New(key, a.log.With("component", "tmdb"))
 			defer c.Close()
 			_, err := c.Configuration(ctx)

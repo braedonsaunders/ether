@@ -81,5 +81,15 @@ func (c *Catalog) Close() {
 	if idle := c.BackgroundIdle(); idle != nil {
 		<-idle
 	}
+	c.unwrittenMu.Lock()
+	marks := c.markWrites
+	c.unwrittenMu.Unlock()
+	if marks != nil {
+		ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+		if err := marks.Close(ctx); err != nil {
+			c.log.Warn("catalog: erotic film marks left unwritten", "err", err)
+		}
+		stop()
+	}
 	c.closeSearchFile()
 }

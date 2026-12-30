@@ -152,15 +152,13 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 	}
 	alternates = s.orderFallbackQuality(alternates)
 	pool := make([]core.Release, 0, len(alternates))
-	m.mu.Lock()
+	s.mu.Lock()
 	for _, alt := range alternates {
-		if alt.ID != "" && alt.ID != primary.releaseID() && !alt.OpensOnDemand() &&
-			core.SameReleaseCut(alt.Info, primary.res.Release.Info) &&
-			!slices.Contains(tried, alt.ID) && !m.openFailures[s.ident.key][alt.ID] {
+		if alt.ID != "" && alt.ID != primary.releaseID() && !alt.OpensOnDemand() && core.SameReleaseCut(alt.Info, primary.res.Release.Info) && !slices.Contains(tried, alt.ID) && !s.openFailures[alt.ID] {
 			pool = append(pool, alt)
 		}
 	}
-	m.mu.Unlock()
+	s.mu.Unlock()
 	if batcher, ok := m.deps.Resolver.(core.ReleaseBatchBlockChecker); ok && len(pool) > 0 {
 		ids := make([]string, 0, len(pool))
 		for _, alt := range pool {
@@ -192,7 +190,7 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 		if !compatible(facts, &core.Resolution{Release: alt}) || !m.releaseMatchesTitle(ctx, alt, s.title) {
 			continue
 		}
-		if m.releaseBlocked(ctx, alt) || m.titleReleaseRejected(ctx, s.ident.key, alt) ||
+		if m.releaseBlocked(ctx, alt) || m.releaseRejected(ctx, s, alt) ||
 			m.releaseNamesakeRejected(ctx, s, alt) {
 			continue
 		}

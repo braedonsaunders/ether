@@ -72,6 +72,10 @@ type startWorld struct {
 const startPlexToken = "start-plex-viewer"
 
 func newStartWorld(t *testing.T) *startWorld {
+	return startWorldWithMedia(t, Options{FixtureMedia: startMedia{newLocalClientsRemoteMedia()}})
+}
+
+func startWorldWithMedia(t *testing.T, opts Options) *startWorld {
 	t.Helper()
 	ctx := t.Context()
 	dialect := store.SQLite
@@ -101,9 +105,12 @@ func newStartWorld(t *testing.T) *startWorld {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if opts.FixtureTranscoder == nil {
+		opts.FixtureTranscoder = &operabilityTranscoder{max: 64}
+	}
 	a, err := New(ctx, Options{
-		DataDir: dir, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), FixtureMedia: startMedia{newLocalClientsRemoteMedia()},
-		FixtureTranscoder: &operabilityTranscoder{max: 64}, plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}},
+		DataDir: dir, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), FixtureMedia: opts.FixtureMedia,
+		FixtureTranscoder: opts.FixtureTranscoder, plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}},
 		diskUsage: func() (int64, int64, error) { return 1 << 40, 1 << 39, nil }, searchInMemory: true, // a search finds what was just written
 	})
 	if err != nil {
@@ -292,9 +299,13 @@ func (w *startWorld) disc(key core.RatingKey) (int, string) {
 }
 
 func (w *startWorld) siloPlay(key core.RatingKey) (int, string) {
+	return w.siloPlayWithOptions(key, "")
+}
+
+func (w *startWorld) siloPlayWithOptions(key core.RatingKey, more string) (int, string) {
 	w.asked++
-	return w.call(http.MethodPost, "/silo/api/v2/playback/start", fmt.Sprintf(`{"protocol_version":3,"file_id":%q,"profile_id":"%d","installation_id":%q,"playback_attempt_id":"start-%d","client_capabilities":{"codecs_video":["h264"],"codecs_audio":["aac"],"containers":["mp4"]}}`,
-		w.silo[key], w.viewer.ID, w.siloID, w.asked), w.siloHeaders())
+	return w.call(http.MethodPost, "/silo/api/v2/playback/start", fmt.Sprintf(`{"protocol_version":3,"file_id":%q,"profile_id":"%d","installation_id":%q,"playback_attempt_id":"start-%d","client_capabilities":{"codecs_video":["h264"],"codecs_audio":["aac"],"containers":["mp4"]}%s}`,
+		w.silo[key], w.viewer.ID, w.siloID, w.asked, more), w.siloHeaders())
 }
 
 func (w *startWorld) jellyfinHeaders() map[string]string {

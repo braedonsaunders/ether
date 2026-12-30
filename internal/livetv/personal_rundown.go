@@ -176,7 +176,7 @@ func composePersonal(c Channel, old []Programme, picks []core.PersonalPick, now 
 		}
 		if best < 0 {
 			end := at.Add(5 * time.Minute)
-			out = append(out, Programme{ID: fmt.Sprintf("%s-%d", c.ID, at.UnixMilli()), ChannelID: c.ID, Start: at, End: end, Item: Item{Slate: offAirSlate, Title: c.Name, DurationMS: end.Sub(at).Milliseconds()}})
+			out = append(out, Programme{ID: fmt.Sprintf("%s-%d", c.ID, at.UnixMilli()), ChannelID: c.ID, Start: at, End: end, Item: Item{Slate: offAirSlate, Title: c.displayName(), DurationMS: end.Sub(at).Milliseconds()}})
 			at = end
 			continue
 		}
@@ -408,7 +408,7 @@ func personalPreparing(c Channel, now time.Time, old []Programme) Programme {
 	}
 	end := start.Add(time.Hour)
 	return Programme{ID: fmt.Sprintf("%s-%d", c.ID, start.UnixMilli()), ChannelID: c.ID, Start: start, End: end,
-		Item: Item{Slate: offAirSlate, Title: c.Name, DurationMS: end.Sub(start).Milliseconds()}}
+		Item: Item{Slate: offAirSlate, Title: c.displayName(), DurationMS: end.Sub(start).Milliseconds()}}
 }
 
 // personalWanted are the viewers whose plan of a channel is kept current: those who
@@ -417,7 +417,7 @@ func (s *Service) personalWanted(now time.Time) map[personalKey]bool {
 	out := map[personalKey]bool{}
 	s.mu.Lock()
 	for _, ss := range s.sessions {
-		if ss.info.Channel.Personal != nil {
+		if ss.info.Channel.Personal != nil && !ss.parked() {
 			out[personalKey{ss.info.UserID, ss.info.Channel.ID}] = true
 		}
 	}
@@ -605,15 +605,9 @@ func (s *Service) pickLengths(ctx context.Context, picks []core.PersonalPick) ma
 
 // personalPlanned tells a viewer's apps that the plan of a personal channel changed.
 func (s *Service) personalPlanned(viewer int64, now time.Time) {
-	s.personalMu.Lock()
-	if s.personalLineup == nil {
-		s.personalLineup = map[int64]time.Time{}
-	}
-	if !now.After(s.personalLineup[viewer]) {
-		now = s.personalLineup[viewer].Add(time.Second)
-	}
-	s.personalLineup[viewer] = now
-	s.personalMu.Unlock()
+	s.mu.Lock()
+	s.advanceLineupLocked(viewer, now.Unix())
+	s.mu.Unlock()
 	s.noteGuideWarmed("")
 	if s.o.PersonalChanged != nil {
 		s.o.PersonalChanged(viewer)
@@ -867,7 +861,7 @@ func (s *Service) advancePersonal(now time.Time) bool {
 	active := map[personalKey]bool{}
 	s.mu.Lock()
 	for _, ss := range s.sessions {
-		if ss.info.Channel.Personal != nil && ss.info.Channel.Personal.PauseWhenAway {
+		if ss.info.Channel.Personal != nil && ss.info.Channel.Personal.PauseWhenAway && !ss.parked() {
 			active[personalKey{ss.info.UserID, ss.info.Channel.ID}] = true
 		}
 	}
@@ -963,7 +957,7 @@ func (s *Service) endPersonal(c Channel, viewer int64) {
 	s.mu.Lock()
 	active := false
 	for _, ss := range s.sessions {
-		if ss.info.UserID == viewer && ss.info.Channel.ID == c.ID {
+		if ss.info.UserID == viewer && ss.info.Channel.ID == c.ID && !ss.parked() {
 			ss.mu.Lock()
 			active = active || !ss.closed
 			ss.mu.Unlock()

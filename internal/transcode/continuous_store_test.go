@@ -1,16 +1,18 @@
 package transcode
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -29,9 +31,9 @@ func TestContinuousStorePublishesThroughAStalledDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	stalled := make(chan struct{})
-	store.writeFile = func(name string, b []byte, mode os.FileMode) error {
+	store.writeFile = func(name string, b storeBody) error {
 		<-stalled
-		return os.WriteFile(name, b, mode)
+		return writeStoreFile(name, b)
 	}
 	e.store = store
 	go index.watch()
@@ -193,5 +195,73 @@ func TestAnEndedEncodersLastUploadIsWaitedFor(t *testing.T) {
 	<-drained
 	if next := index.nextSeq(); next != 1 {
 		t.Fatalf("the next segment is %d: the last one was lost", next)
+	}
+}
+
+type uploadReader struct {
+	io.Reader
+	largest int
+}
+
+func (r *uploadReader) Read(p []byte) (int, error) {
+	r.largest = max(r.largest, len(p))
+	return r.Reader.Read(p)
+}
+
+func TestContinuousStoreReadsInPieces(t *testing.T) {
+	const name = "seg-000000000.ts"
+	store := &continuousStore{token: "run", run: "run", files: map[string]*storeFile{}, budgeted: true, keep: 4}
+	data := bytes.Repeat([]byte("0123456789abcdefg"), 100000)
+	put := func(body io.Reader, size int64) int {
+		r := httptest.NewRequest(http.MethodPut, "/run/"+name, body)
+		r.ContentLength = size
+		w := httptest.NewRecorder()
+		store.serveHTTP(w, r)
+		return w.Code
+	}
+	for _, size := range []int64{-1, int64(len(data))} {
+		body := &uploadReader{Reader: bytes.NewReader(data)}
+		if code := put(body, size); code != http.StatusCreated {
+			t.Fatalf("upload %d: %d", size, code)
+		}
+		if body.largest > 64<<10 {
+			t.Errorf("upload %d asked for %d bytes at once", size, body.largest)
+		}
+		if got := store.size(name); got != len(data) {
+			t.Fatalf("published %d bytes, want %d", got, len(data))
+		}
+		private, ok := store.read(name)
+		if !ok || !bytes.Equal(private, data) {
+			t.Fatal("could not read segment for track extraction")
+		}
+		private[65536] ^= 1 // DASH edits must not change the shared media.
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Header.Set("Range", "bytes=65529-196611")
+		w := httptest.NewRecorder()
+		index := &continuousSegmentIndex{enc: &continuousEncoder{store: store}}
+		index.serveFile(w, r, name, false)
+		if w.Code != http.StatusPartialContent || !bytes.Equal(w.Body.Bytes(), data[65529:196612]) {
+			t.Fatalf("range across pieces: status %d, %d bytes", w.Code, w.Body.Len())
+		}
+	}
+	// EOF arriving with exactly one full piece still falls short.
+	if code := put(iotest.DataErrReader(bytes.NewReader(data[:65536])), int64(len(data))); code != http.StatusBadRequest {
+		t.Fatalf("truncated on a piece boundary: %d", code)
+	}
+	for _, size := range []int64{-1, int64(len(data)), storeMaxBody + 1} {
+		body := io.MultiReader(strings.NewReader("unfinished"), iotest.ErrReader(io.ErrUnexpectedEOF))
+		if code := put(body, size); code != http.StatusBadRequest {
+			t.Fatalf("incomplete upload %d: %d", size, code)
+		}
+	}
+	var tooLarge []io.Reader
+	for n := 0; n <= storeMaxBody; n += len(data) {
+		tooLarge = append(tooLarge, bytes.NewReader(data))
+	}
+	if code := put(io.MultiReader(tooLarge...), -1); code != http.StatusBadRequest {
+		t.Fatalf("oversized chunked upload: %d", code)
+	}
+	if got, ok := store.read(name); !ok || !bytes.Equal(got, data) {
+		t.Fatal("a failed upload changed the finished segment")
 	}
 }

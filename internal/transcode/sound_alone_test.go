@@ -160,10 +160,10 @@ func TestTheSoundWaitsForALatePicture(t *testing.T) {
 				t.Fatalf("%v late: %d ticks went on without it, %d noted", tc.late, n, d.alone.filled)
 			}
 			if tc.alone {
-				if f := <-d.frames; len(f.PCM) != 1 {
+				if f := <-d.frames; len(f.PCM) != 1 || f.HeldPicture {
 					t.Fatal("what was joined before comes later")
 				}
-				if f := <-d.frames; f.SourcePTS != 1040*time.Millisecond || !f.SourcePTSValid || f.Video[0] != 7 {
+				if f := <-d.frames; f.SourcePTS != 1040*time.Millisecond || !f.SourcePTSValid || f.Video[0] != 7 || !f.HeldPicture {
 					t.Fatalf("the first tick without a picture: %+v", f)
 				}
 			}

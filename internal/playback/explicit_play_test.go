@@ -154,3 +154,41 @@ func TestPlayProbeCarriesExplicitPlay(t *testing.T) {
 		})
 	}
 }
+
+// A play queue can start a preparation before anybody is known to wait. The
+// viewer's Play that joins it marks it, while the copies are still checked.
+func TestPlayMarksThePreparationItJoins(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("r1", 2<<30, 90*time.Minute)}, []string{"r1"})
+	r := &playMarkResolver{Resolver: h.resolver, gate: make(chan struct{}), entered: make(chan struct{}, 1)}
+	h.m.deps.Resolver = r
+	caps := defaultCaps("tv")
+	caps.Protocol = "plex"
+	ctx, cancel := context.WithTimeout(core.WithQueuePlayProbe(t.Context()), 20*time.Second)
+	defer cancel()
+	probed := make(chan error, 1)
+	go func() { probed <- h.m.ProbePlexPlayHeaders(ctx, owner, movieKey, caps, "", true) }()
+	<-r.entered
+	id := identity{userID: owner.ID, clientID: caps.ClientID, key: movieKey, surface: h.m.playbackSurface(string(caps.Protocol))}
+	h.m.mu.Lock()
+	e := h.m.warm[id]
+	h.m.mu.Unlock()
+	if e == nil || !e.plexTap {
+		t.Fatalf("the queue's preparation is %+v", e)
+	}
+	played := make(chan error, 1)
+	go func() {
+		_, err := h.m.Prepare(core.WithExplicitPlay(t.Context()), owner, movieKey, caps)
+		played <- err
+	}()
+	waitFor(t, e.playOwnsOpening)
+	close(r.gate)
+	if err := <-played; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-probed; err != nil {
+		t.Fatal(err)
+	}
+	if marks, _ := r.seen(); len(marks) != 1 || !marks[0] {
+		t.Fatalf("explicit Play read %v by the shared preparation; want [true]", marks)
+	}
+}

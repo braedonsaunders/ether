@@ -160,3 +160,114 @@ func TestPreviewsGiveWayToTheProcessor(t *testing.T) {
 		})
 	}
 }
+
+// A blocked streaming request and a ready local request can use the same
+// preview slot. Neither row depends on how long admission takes.
+func TestPreviewAdmissionLeavesPlaceForLocalPicture(t *testing.T) {
+	for _, pointed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pointed=%v", pointed), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				runner := &heldPreviewRunner{release: make(chan struct{})}
+				waiting := make(chan struct{})
+				left := make(chan struct{})
+				store := NewThumbnails(ThumbOptions{
+					Runner: runner, FFmpeg: "ffmpeg", OnDemand: true,
+					Converting: func() bool { return pointed },
+					WaitForPlayback: func(ctx context.Context, gotPointed bool) (context.Context, func(), error) {
+						if gotPointed != pointed {
+							t.Errorf("pointed admission = %v, want %v", gotPointed, pointed)
+						}
+						close(waiting)
+						<-ctx.Done()
+						close(left)
+						return nil, nil, ctx.Err()
+					},
+					PreviewInput: func(_ context.Context, input string) (string, func(), error) {
+						return input, func() {}, nil
+					},
+				})
+				defer store.Close()
+				store.sem = make(chan struct{}, 1)
+				stream := core.TrickplaySource{ReleaseID: "stream", InputURL: "https://example.invalid/movie",
+					Info: core.MediaInfo{Duration: time.Minute}, Request: &core.TrickplayRequest{Slots: 2, EarlyFrame: true}}
+				viewer, cancelViewer := context.WithCancel(t.Context())
+				defer cancelViewer()
+				if pointed {
+					stream.Viewer = viewer
+					stream.Request = &core.TrickplayRequest{Slots: 1}
+				}
+				store.RequestTrickplay(t.Context(), stream)
+				<-waiting
+				local := core.TrickplaySource{ReleaseID: "local", InputURL: "/movie.mkv", LocalLifetime: t.Context(),
+					Info: stream.Info, Request: &core.TrickplayRequest{Slots: 1}}
+				store.RequestTrickplay(t.Context(), local)
+				synctest.Wait()
+				if runner.running != 1 {
+					t.Errorf("local picture did not reach extraction while the stream waited")
+				}
+				if pointed {
+					cancelViewer()
+				} else {
+					store.SetPreviewEnabled(false)
+				}
+				synctest.Wait()
+				select {
+				case <-left:
+				default:
+					t.Error("canceling the waiting preview did not end admission wait")
+				}
+				store.SetPreviewEnabled(false)
+				synctest.Wait()
+				if len(store.sem) != 0 || len(store.pointed) != 0 {
+					t.Error("canceled previews kept a place")
+				}
+			})
+		})
+	}
+}
+
+// A conversion can begin and end during admission. The sheet's next run
+// still needs a preview place even when it never sees the conversion itself.
+func TestPreviewAdmissionRetryKeepsPlace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runner := &heldPreviewRunner{release: make(chan struct{})}
+		waiting := make(chan struct{})
+		var processorChecks atomic.Int32
+		waits := 0
+		store := NewThumbnails(ThumbOptions{
+			Runner: runner, FFmpeg: "ffmpeg", OnDemand: true,
+			Converting: func() bool {
+				// The worker selects a place, then checks whether to wait.
+				// The next check belongs to the admission context's monitor.
+				if processorChecks.Add(1) == 3 {
+					<-waiting
+					return true
+				}
+				return false
+			},
+			WaitForPlayback: func(ctx context.Context, _ bool) (context.Context, func(), error) {
+				waits++
+				if waits == 1 {
+					close(waiting)
+					<-ctx.Done()
+					return nil, nil, ctx.Err()
+				}
+				return ctx, func() {}, nil
+			},
+			PreviewInput: func(_ context.Context, input string) (string, func(), error) {
+				return input, func() {}, nil
+			},
+		})
+		defer store.Close()
+		store.sem = make(chan struct{}, 1)
+		store.RequestTrickplay(t.Context(), core.TrickplaySource{
+			ReleaseID: "sheet", InputURL: "https://example.invalid/movie",
+			Info:    core.MediaInfo{Duration: time.Minute, Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Width: 1920, Height: 1080}}},
+			Request: &core.TrickplayRequest{Slots: 2, EarlyFrame: true},
+		})
+		synctest.Wait()
+		if waits != 2 || runner.running == 0 || len(store.sem) != 1 {
+			t.Fatalf("retried sheet: %d admission waits, %d workers, %d preview places", waits, runner.running, len(store.sem))
+		}
+	})
+}

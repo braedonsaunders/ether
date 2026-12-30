@@ -393,9 +393,22 @@ func pageCandRow(r *rule, base *pageRowBase, items []candItem, library, id, sour
 	if nameLibrary == "" {
 		nameLibrary = r.libraryName
 	}
+	var genre string
+	if base.kind == KindTopRated {
+		genre = base.genre
+		if genre == "" && r.row != nil {
+			genre = r.row.Source.Param("genre", "")
+		}
+	}
 	title := sourceTitle
+	var titleMessage *rowtext.Message
 	if r.Name != "" {
-		title = core.FillRowLibraryName(r.Name, nameLibrary)
+		var args map[string]string
+		if genre != "" {
+			args = map[string]string{"genre": genre}
+			titleMessage = &rowtext.Message{Args: args}
+		}
+		title = core.FillRowName(r.Name, nameLibrary, args)
 	} else if library != "" {
 		title = sourceTitle + " " + library
 	}
@@ -405,7 +418,7 @@ func pageCandRow(r *rule, base *pageRowBase, items []candItem, library, id, sour
 	}
 	info := infoFor(base.kind)
 	c := &candRow{kind: base.kind, id: id, title: title, reason: base.reason, context: info.context, source: base.source,
-		items: items, minItems: 1, scale: 1, keepOrder: base.keepOrder}
+		items: items, minItems: 1, scale: 1, keepOrder: base.keepOrder, titleMessage: titleMessage}
 	if r.Name == "" && base.source != core.RowSourceOwner && base.kind != SourceShelf {
 		label := sourceTitle
 		if base.kind == KindTrending && r.row != nil {
@@ -417,10 +430,8 @@ func pageCandRow(r *rule, base *pageRowBase, items []candItem, library, id, sour
 		c.titleMessage = rowtext.Label(label)
 		if library != "" {
 			c.titleMessage = rowtext.Template("{row} {library}", "row", label, "library", library)
-		} else if base.kind == KindTopRated && r.row != nil {
-			if genre := r.row.Source.Param("genre", ""); genre != "" {
-				c.titleMessage = rowtext.Template("Top Rated {genre}", "genre", genre)
-			}
+		} else if genre != "" {
+			c.titleMessage = rowtext.Template("Top Rated {genre}", "genre", genre)
 		}
 	}
 	if r.Name == "" && r.Source == core.RowSourceSeasonal && strings.HasPrefix(r.seasonalCollection, seasonalTemplateRef) {

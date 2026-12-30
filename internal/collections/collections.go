@@ -245,6 +245,9 @@ func New(db *sql.DB, cat core.Catalog, log *slog.Logger, opts ...Option) (*Servi
 		s.upserter = u
 	}
 	s.api = newTMDBAPI(s.opts.tmdb, s.now)
+	if catalogue, ok := cat.(*catalog.Catalog); ok {
+		s.api.policy = catalogue
+	}
 	s.names = newNameResolver(db, s.api, s.now)
 	s.mirror = catalog.NewMirror(db, s.now)
 	ua := s.opts.userAgent

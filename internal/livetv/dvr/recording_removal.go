@@ -103,13 +103,6 @@ ORDER BY ` + retentionNewestSQL + ` LIMIT 1 OFFSET ?)`
 	return tx.Commit()
 }
 
-// PendingRemovalBytes accounts for files still on disk after their rows go.
-func (s *Store) PendingRemovalBytes(ctx context.Context) (int64, error) {
-	var size int64
-	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(size_bytes),0) FROM livetv_dvr_removals`).Scan(&size)
-	return size, err
-}
-
 func (s *Store) PendingRecordingRemovals(ctx context.Context) ([]Recording, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id,path FROM livetv_dvr_removals WHERE retry_ms<=? ORDER BY retry_ms,id LIMIT ?`, s.now().UnixMilli(), RetentionBatchSize)
 	if err != nil {

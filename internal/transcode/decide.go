@@ -528,6 +528,9 @@ func collectIssues(v, a, sub *core.StreamInfo, ctx issueContext, original bool) 
 	caps := ctx.caps
 	if v != nil {
 		identity := strings.ToLower(caps.Platform + " " + caps.Product + " " + caps.Device)
+		if v.HEVCFieldSequence {
+			videoIssues = append(videoIssues, "HEVC fields require reconstruction into full pictures")
+		}
 		// PAFF H.264 cannot be decoded by Chromium. The probe cannot
 		// distinguish PAFF from MBAFF, so interlaced H.264 needs conversion
 		// on the measured browser platforms (recorded PMS measurement, 2026-10-27).

@@ -43,7 +43,7 @@ func (f *remoteFile) publish(ctx context.Context, idx int64, fl *blockFlight, mo
 			}
 			f.bmu.Unlock()
 		}
-		f.finish(idx, fl, mode)
+		f.finish(ctx, idx, fl, mode)
 		return true
 	}
 	size, kept := int64(cap(fl.data)), isKeepOnly(ctx)
@@ -54,7 +54,7 @@ func (f *remoteFile) publish(ctx context.Context, idx int64, fl *blockFlight, mo
 	}
 	f.writing[idx] = w
 	f.bmu.Unlock()
-	f.finish(idx, fl, mode)
+	f.finish(ctx, idx, fl, mode)
 	var release func()
 	if kept {
 		release = f.e.diskRoom.TryKept(size)

@@ -103,9 +103,10 @@ func TestProxyConsoleAdmission(t *testing.T) {
 	t.Setenv("ETHER_PROXY_AUTH_SECRET_FILE", file)
 	store := newStore(t, nil)
 	ui := fstest.MapFS{
-		"index.html":    &fstest.MapFile{Data: []byte("console shell")},
-		"assets/app.js": &fstest.MapFile{Data: []byte("app bundle")},
-		"favicon.svg":   &fstest.MapFile{Data: []byte("<svg/>")},
+		"index.html":           &fstest.MapFile{Data: []byte("console shell")},
+		"assets/app.js":        &fstest.MapFile{Data: []byte("app bundle")},
+		"favicon.svg":          &fstest.MapFile{Data: []byte("<svg/>")},
+		"apple-touch-icon.png": &fstest.MapFile{Data: []byte("png")},
 	}
 	h := admin.NewHandler(admin.Deps{Config: store, ProxyAuth: admin.LoadProxyAuth(quietLog()), UI: ui,
 		IsOwnerToken: func(_ context.Context, token string) bool { return token == "owner" }})
@@ -133,6 +134,7 @@ func TestProxyConsoleAdmission(t *testing.T) {
 		{"portal API subtree", "/ether/api/me/devices", "10.12.0.10:80", "", 401},
 		{"portal asset", "/ether/assets/app.js", "10.12.0.10:80", "", 200},
 		{"portal favicon", "/ether/favicon.svg", "10.12.0.10:80", "", 200},
+		{"portal home screen icon", "/ether/apple-touch-icon.png", "10.12.0.10:80", "", 200},
 		{"bootstrap", "/ether/api/bootstrap", "10.12.0.10:80", "", 200},
 		{"metadata isn't portal", "/ether/api/metadata/sources", "10.12.0.10:80", "", 403},
 		{"doubled console prefix", "/ether/ether/me", "10.12.0.10:80", "", 403},

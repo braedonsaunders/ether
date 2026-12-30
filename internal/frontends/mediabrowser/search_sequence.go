@@ -115,9 +115,14 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 		(q.Favorite == nil || !*q.Favorite) && (!hints || queryBool(r, "IncludePeople", true))
 	ctx := r.Context()
 	includeMedia := !hints || queryBool(r, "IncludeMedia", true)
+	// Infuse opens mixed search hits directly. Return playable airings
+	// after the library instead of routing it through catch-up folders.
+	libraryFirst := i.protocol == "jellyfin" && !hints && len(q.Types) == 0 &&
+		len(q.UnservedTypes) == 0 && len(q.ExcludedTypes) == 0 && isInfuseRequest(r)
 	var liveRead <-chan liveSearchFound
 	if includeMedia && !personsEndpoint && !onlyPeople {
 		sources := planLiveSearch(r, q)
+		sources.airings = sources.catchUp && libraryFirst
 		liveRead = startSearchSequenceRead(ctx, hints, "search_hints_live", func(ctx context.Context) liveSearchFound {
 			return i.liveSearchItems(r.WithContext(ctx), v, token, term, sources)
 		})
@@ -188,11 +193,15 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 		page.total = len(people)
 		return page, nil
 	}
+	insertAfter := searchUnnamedAfter
 	if liveRead != nil {
 		searchHintsPhase(ctx, hints, "search_hints_wait_live")
 		found := frontend.ReadSearchResult(ctx, liveRead)
 		live, unnamed = found.named, found.unnamed
-		if len(q.Types) > 0 || len(q.UnservedTypes) > 0 || !includeMedia {
+		if libraryFirst {
+			live, unnamed = nil, append(live, unnamed...)
+			insertAfter = end // capped at the actual library total below
+		} else if len(q.Types) > 0 || len(q.UnservedTypes) > 0 || !includeMedia {
 			live, unnamed = append(live, unnamed...), nil
 		}
 	}
@@ -208,7 +217,7 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 	titlePosition := func(position, exact int) int {
 		position = max(0, position-len(live))
 		position -= min(len(people), max(0, position-exact))
-		return position - min(len(unnamed), max(0, position-max(exact, searchUnnamedAfter)))
+		return position - min(len(unnamed), max(0, position-max(exact, insertAfter)))
 	}
 	titleQuery := q
 	from, to := titlePosition(start, 0), titlePosition(end, end)
@@ -253,7 +262,7 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 		page.titles = paging.Slice(result.Page.Items, max(0, titleStart-titleQuery.Offset), titleEnd-titleStart)
 	}
 	page.exact = min(len(page.titles), max(0, exact-titleStart))
-	unnamedAfter := min(max(exact, searchUnnamedAfter), max(exact, result.Page.Total))
+	unnamedAfter := min(max(exact, insertAfter), max(exact, result.Page.Total))
 	unnamedStart := len(live) + len(people) + unnamedAfter
 	from = max(start, unnamedStart)
 	page.unnamed = paging.Slice(unnamed, from-unnamedStart, max(0, end-from))

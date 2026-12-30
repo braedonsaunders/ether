@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/kindstream"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
+	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/textclip"
 )
@@ -120,6 +121,9 @@ func (r *KindResolver) recordsKindTrace(ctx context.Context) bool {
 }
 
 func (r *KindResolver) recordKindSearch(ctx context.Context, pluginID string, item core.KindItem, log *core.SearchLog, elapsed time.Duration) {
+	if plugins.FrontendPreparationHold(ctx) {
+		return // A held ticket records its outcome, not each flight's searches.
+	}
 	queries, dropped := log.Queries()
 	if len(queries) == 0 {
 		return
@@ -133,14 +137,23 @@ func (r *KindResolver) recordKindDecision(ctx context.Context, pluginID string, 
 	if !r.recordsKindTrace(ctx) {
 		return
 	}
+	if plugins.FrontendPreparationHold(ctx) {
+		if ctx.Err() != nil || plugins.FrontendPreparationPending(err) {
+			return
+		}
+		plugins.NoteFrontendPreparationDecision(ctx)
+	}
 	tr := r.kindTrace(ctx, item)
 	tr.Failover = failover
 	if err == nil {
 		tr.PlaybackReason = r.cleanKindDiagnostic(ctx, pluginID, skipReason)
 	} else {
 		var failure *kindSourceOpenError
+		var unavailable *core.PluginNotAvailableError
 		if errors.As(err, &failure) {
 			tr.PlaybackReason = failure.reason
+		} else if errors.As(err, &unavailable) {
+			tr.PlaybackReason = r.cleanKindDiagnostic(ctx, pluginID, unavailable.Message)
 		}
 	}
 	var decision *kindDecisionError
@@ -191,6 +204,15 @@ func (r *KindResolver) recordKindDecision(ctx context.Context, pluginID string, 
 	r.saveKindTrace(ctx, pluginID, tr)
 }
 
+// RecordFrontendPreparationTimeout records an expired ticket wait in History.
+func (r *KindResolver) RecordFrontendPreparationTimeout(ctx context.Context, viewer *core.Viewer, item core.KindItem) {
+	if ctx.Err() != nil {
+		return
+	}
+	ctx = withKindTraceViewer(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback), viewer)
+	r.recordKindDecision(ctx, item.Ref.Plugin(), item, core.PlayableSource{}, nil, false, "", context.DeadlineExceeded)
+}
+
 func (r *KindResolver) saveKindTrace(ctx context.Context, pluginID string, tr resolver.Trace) {
 	if r.mgr == nil {
 		r.resolver.RecordKindDecision(ctx, tr, nil)
@@ -220,8 +242,7 @@ func (e *kindSourceOpenError) Unwrap() error                 { return e.cause }
 func (e *kindSourceOpenError) PlaybackConsoleReason() string { return e.reason }
 
 func (r *KindResolver) sourceOpenFailure(ctx context.Context, pluginID string, err error, failures []kindstream.SourceFailure) error {
-	if len(failures) == 0 || errors.Is(err, context.Canceled) || errors.Is(err, core.ErrPreparing) ||
-		errors.Is(err, core.ErrPrepareSlow) || errors.Is(err, core.ErrDownloadQueued) || errors.Is(err, core.ErrJobsBusy) ||
+	if len(failures) == 0 || errors.Is(err, context.Canceled) || plugins.FrontendPreparationPending(err) || errors.Is(err, core.ErrJobsBusy) ||
 		errors.Is(err, core.ErrBudgetExhausted) || !core.SourceRetryAt(err).IsZero() {
 		return err
 	}
@@ -486,14 +507,18 @@ func (r *KindResolver) emptyKindResolve(ctx context.Context, rec pluginitems.Kin
 		}
 		return kindResolveResult{}, state.searchError(cause, reason)
 	}
+	reason := core.ParseResolverProblem(reply).Message
 	if key.source == "" && !excluded {
 		if !key.background && r.items != nil && ctx.Value(kindPriorityProbeKey{}) == nil {
 			if isKindTrack(rec, lib, item) {
-				_ = r.items.SaveTrackPartMiss(ctx, item.Ref, part)
+				_ = r.items.SaveTrackPartMiss(ctx, item.Ref, part, reason)
 			} else {
-				_ = r.items.SaveNegativePartResolution(ctx, item.Ref, part)
+				_ = r.items.SaveNegativePartResolution(ctx, item.Ref, part, reason)
 			}
 		}
+	}
+	if reason != "" {
+		return kindResolveResult{}, &core.PluginNotAvailableError{Message: reason}
 	}
 	return kindResolveResult{}, core.ErrNotAvailable
 }

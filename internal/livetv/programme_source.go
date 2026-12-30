@@ -615,7 +615,7 @@ func (p *scheduleBroadcastPlanner) airProgrammeSource(parent context.Context, c 
 	if winner.candidate.Item.Key != programme.Item.Key {
 		p.s.latchProgramme(winner.candidate)
 	} else if !winner.info.Estimated && !winner.info.DurationEstimated {
-		p.s.programmeOpened(p.s.forViewer(p.channel, &p.user), programme, winner.info.Duration, winner.releaseID)
+		p.s.programmeOpened(p.s.forViewer(p.air(), &p.user), programme, winner.info.Duration, winner.releaseID)
 	}
 	duration := winner.info.Duration
 	if winner.info.Estimated {

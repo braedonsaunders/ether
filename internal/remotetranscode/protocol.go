@@ -27,6 +27,9 @@ var ErrUncertain = errors.New("remotetranscode: execution responsibility require
 // probe, subtitles, DASH, HTTP Matroska, ABR and optional session controls are not supported.
 type Capabilities struct {
 	HLS, SegmentSeek, DASH, HTTP, Probe, SourceSwap, Subtitles, ABR, SoftSubtitles, Controls, Observations, Keyframes bool
+	// MuxedSubtitles: the worker writes a selected text subtitle from the source
+	// file into the Matroska segments itself.
+	MuxedSubtitles bool `json:",omitempty"`
 	// RecoveryStart negotiates instruction transport only, never successful recovery.
 	CopyTimeline  bool `json:",omitempty"`
 	AuthoredRamp  bool `json:",omitempty"`
@@ -259,7 +262,9 @@ func UnsupportedReason(r core.HLSRequest, c Capabilities) string {
 	}
 	decision := r.Decision
 	if decision.SubtitleStream >= 0 {
-		if r.SoftSubtitleStream == nil || *r.SoftSubtitleStream != decision.SubtitleStream {
+		soft := r.SoftSubtitleStream != nil && *r.SoftSubtitleStream == decision.SubtitleStream
+		muxed := c.MuxedSubtitles && r.SoftSubtitleStream == nil && transcode.MuxedSourceSubtitle(r.Info, decision, r.Protocol)
+		if !soft && !muxed {
 			return "subtitle selection"
 		}
 		decision.SubtitleStream = -1 // Selection is validated above; retain original DTO on wire/backend.

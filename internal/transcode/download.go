@@ -19,11 +19,11 @@ import (
 
 // Offline downloads: a resolved source is copied, or converted when a
 // copy cannot produce an MP4 the requesting client's download profile
-// plays, into a standalone faststart MP4 under the transcode temp dir.
-// faststart moves the moov atom to the front, which needs a seekable
-// output, so downloads cannot be a pure pipe: the file lands in a temp
-// first and is then served with Range + exact Content-Length (which is
-// also what lets clients resume). Files are bounded by a disk budget
+// plays, into a standalone progressive MP4 (moov at the end, single-pass
+// 1x disk I/O) under the transcode temp dir. Downloads omit +faststart
+// because clients download the complete file before playing it, while
+// still staging on disk for seekable muxing, exact Content-Length, and
+// resumable HTTP Range delivery. Files are bounded by a disk budget
 // and deleted on release, expiry or startup — never permanent storage.
 // Converting downloads reuse the streaming hardware pipeline and take
 // one encode slot per viewer (in addition to the remuxer's global cap).
@@ -215,7 +215,7 @@ func downloadArgs(input string, video, audio *core.StreamInfo, out string) []str
 		// Apple players want the hvc1 sample entry, not hev1.
 		args = append(args, "-tag:v", "hvc1")
 	}
-	return append(args, "-movflags", "+faststart", "-f", "mp4", out)
+	return append(args, "-f", "mp4", out)
 }
 
 // downloadProfile constrains a client's caps to the MP4 download target:
@@ -283,7 +283,7 @@ func downloadConvertArgs(spec runSpec, out string) []string {
 			args = append(args, "-tag:v", "hvc1")
 		}
 	}
-	return append(args, "-movflags", "+faststart", "-f", "mp4", out)
+	return append(args, "-f", "mp4", out)
 }
 
 // downloadTextArgs adds an embedded selected text track to the finished MP4.
@@ -679,6 +679,10 @@ func (d *DownloadRemuxer) UsedBytes() int64 {
 	return d.used
 }
 
+// maxInFlightDownloadProgress keeps live ffmpeg reports below 100% until
+// finalization, duration verification, and rename complete.
+const maxInFlightDownloadProgress = 0.99
+
 // progressWriter turns ffmpeg -progress output into fractions.
 type progressWriter struct {
 	buf    []byte
@@ -701,8 +705,8 @@ func (w *progressWriter) Write(p []byte) (int, error) {
 			if f < 0 {
 				f = 0
 			}
-			if f > 1 {
-				f = 1
+			if f > maxInFlightDownloadProgress {
+				f = maxInFlightDownloadProgress
 			}
 			w.fn(f)
 		}

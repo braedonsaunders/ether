@@ -214,7 +214,7 @@ func (p *velaPreparedDownloads) stagePrepared(ctx context.Context, j *preparedJo
 	if info.Duration <= 0 {
 		return core.ErrSourceChanged
 	}
-	// Reserve for the peak mux rate and for faststart rewriting. FFmpeg's
+	// Reserve for the peak mux rate and MP4 trailer overhead. FFmpeg's
 	// file-size guard uses a smaller bound within this reservation.
 	maxBytes := int64(float64(recipe.Rung.Bandwidth)*info.Duration.Seconds()/8) + 8<<20
 	var out *core.MediaInfo

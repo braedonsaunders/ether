@@ -45,7 +45,7 @@ func (c *Catalog) seekPage(ctx context.Context, q core.BrowseQuery, where string
 	if q.Sort == core.SortTitle {
 		where = c.genreProbe(where, q.Filter)
 		if !rareStudiosResolved {
-			where = c.studioProbe(ctx, where, q.Filter)
+			where, _ = c.studioProbe(ctx, where, q.Filter)
 		}
 	}
 	want := offset + limit

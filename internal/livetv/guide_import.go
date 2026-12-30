@@ -767,18 +767,18 @@ func init() {
 // cleared, and it reports whether it was; every import records its time in
 // livetv_source_refresh. Callers hold lockSourceEdits for the source.
 func (s *Service) writeImportedSource(ctx context.Context, tx *sql.Tx, src *Source) (bool, error) {
-	written, err := s.writeImportedSourceConfig(ctx, tx, src)
+	written, _, err := s.writeImportedSourceConfig(ctx, tx, src)
 	if err != nil {
 		return false, err
 	}
 	return written, stampImportedSource(ctx, tx, *src)
 }
 
-func (s *Service) writeImportedSourceConfig(ctx context.Context, tx *sql.Tx, src *Source) (bool, error) {
+func (s *Service) writeImportedSourceConfig(ctx context.Context, tx *sql.Tx, src *Source) (written, newLogin bool, err error) {
 	var raw []byte
-	err := tx.QueryRowContext(ctx, `SELECT data FROM livetv_sources WHERE id=?`, src.ID).Scan(&raw)
+	err = tx.QueryRowContext(ctx, `SELECT data FROM livetv_sources WHERE id=?`, src.ID).Scan(&raw)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, err
+		return false, false, err
 	}
 	write := err != nil
 	src.PlaybackCDNDomains = nil
@@ -788,7 +788,7 @@ func (s *Service) writeImportedSourceConfig(ctx context.Context, tx *sql.Tx, src
 		old, _, derr := s.decodeSource(raw)
 		if derr == nil {
 			if err := refreshGuideTabs(ctx, tx, old, src); err != nil {
-				return false, err
+				return false, false, err
 			}
 		}
 		// The owner can edit playback grants while a provider import is in flight.
@@ -799,23 +799,24 @@ func (s *Service) writeImportedSourceConfig(ctx context.Context, tx *sql.Tx, src
 			src.Priority = old.Priority
 		}
 		renamed = derr == nil && old.Name != src.Name
+		newLogin = derr == nil && !old.Auth.sameLogin(src.Auth)
 		write = derr != nil || old.LastError != "" || old.LastErrorAt != nil || old.RefreshFailures != 0 || !sameStoredSource(old, *src)
 	}
 	if write {
 		b, err := s.encodeSource(*src)
 		if err != nil {
-			return false, err
+			return false, false, err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO livetv_sources(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, src.ID, b); err != nil {
-			return false, err
+			return false, false, err
 		}
 		if renamed {
 			if _, err = tx.ExecContext(ctx, `UPDATE livetv_channel_epoch SET generation=generation+1 WHERE id=1`); err != nil {
-				return false, err
+				return false, false, err
 			}
 		}
 	}
-	return write, nil
+	return write, newLogin, nil
 }
 
 func stampImportedSource(ctx context.Context, tx *sql.Tx, src Source) error {

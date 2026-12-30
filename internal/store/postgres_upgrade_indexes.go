@@ -451,6 +451,9 @@ func finishDeferredPostgresIndexes(ctx context.Context, conn *sql.Conn, gate Mig
 			return err
 		}
 	} else if len(indexes) == 0 {
+		if _, err := tx.ExecContext(ctx, postgresMigrationReadMode); err != nil {
+			return err
+		}
 		if onlineChunks(ctx) {
 			if err := yields.limit(ctx, tx, m); err != nil {
 				return err

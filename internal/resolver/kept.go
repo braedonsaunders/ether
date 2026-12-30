@@ -190,7 +190,7 @@ func isContent(rel core.Release, content string) bool {
 }
 
 func (s *Service) playKept(ctx context.Context, req core.ResolveRequest, sreq core.SearchRequest, profile core.QualityProfile, k keptRequest, held keep.Held, trace *Trace) (*core.Resolution, keptFall) {
-	if _, pinned := s.PinFor(req.Title.Key); pinned {
+	if _, pinned := s.playbackPin(ctx, req.Title.Key); pinned {
 		return nil, keptPinned
 	}
 	if k.playing {

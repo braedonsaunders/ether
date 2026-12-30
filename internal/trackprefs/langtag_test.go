@@ -102,3 +102,34 @@ func TestSelectExtendedBCP47AndTitleLanguageInference(t *testing.T) {
 		t.Fatalf("und title inference: want audio=1 subtitle=-1 (not foreign), got %+v", sel2)
 	}
 }
+
+// Subtitles that an audio track's title names do not make it a track in that language. The
+// title of a subtitle track is read whole.
+func TestAudioTitleSubtitlesDoNotPickTheTrack(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := New(db)
+	r := Default()
+	r.AudioLanguages = []string{"en"}
+	r.SubtitleLanguages = []string{"en"}
+	r.SubtitleMode = "always"
+	if err := s.PutRules(ctx, 7, r); err != nil {
+		t.Fatal(err)
+	}
+	sel, err := s.Select(ctx, 7, core.MovieKey(12), core.MediaInfo{Streams: []core.StreamInfo{
+		{Type: "audio", Language: "und", Title: "Spanish [English subtitles]", Index: 0, Default: true},
+		{Type: "audio", Language: "eng", Title: "English", Index: 1},
+		{Type: "subtitle", Language: "und", Title: "Spanish", Index: 2, Default: true},
+		{Type: "subtitle", Language: "und", Title: "Spanish / English subtitles", Index: 3},
+	}}, "es")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sel.Audio != 1 || sel.Subtitle != 3 {
+		t.Fatalf("english audio and subtitles: want audio=1 subtitle=3, got %+v", sel)
+	}
+}

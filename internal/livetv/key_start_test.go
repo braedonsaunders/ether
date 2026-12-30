@@ -431,8 +431,8 @@ func TestAnInputThatGaveWayGetsOneTurnMore(t *testing.T) {
 				s.inputRelay.grants = map[[sha256.Size]byte]*inputGrant{}
 				s.inputRelay.bySess = map[*session]*inputGrant{}
 				s.pluginStreamClient = &http.Client{Transport: inputs}
-				s.SetPluginStreamURLAuthorizer(func(ctx context.Context, _ string, _ *url.URL, _ func() bool) (context.Context, bool, error) {
-					return ctx, true, nil
+				s.SetPluginStreamURLAuthorizer(func(ctx context.Context, _ string, _ *url.URL, _ *url.URL, _ func(string) bool) (context.Context, bool, bool, error) {
+					return ctx, true, false, nil
 				})
 				var asked sync.Map
 				s.SetStreamOpener(func(_ context.Context, _ Channel, src StreamSource) (OpenedStream, error) {

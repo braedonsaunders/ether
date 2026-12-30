@@ -60,7 +60,6 @@ type candidate struct {
 	graceStart         time.Time       // discovery start, set only when preparation overran the grace
 	fallbacks          []candidate     // quiet fallbacks inside the same near-duplicate repost group
 
-	playbackSlowness     int
 	preDeliveryBandwidth int
 	deliveryDemotion     core.AutoSelectionReason
 	autoReason           core.AutoSelectionReason
@@ -415,7 +414,7 @@ func (s *Service) applyFallbackValidations(ctx context.Context, tr *Trace, fbs [
 				}
 			}
 		}
-		if errors.Is(fv.val.err, core.ErrReleaseIdentity) || fv.val.healthy && fv.val.err == nil {
+		if skipCandidate(fv.val.err) || fv.val.healthy && fv.val.err == nil {
 			continue
 		}
 		if fv.val.err != nil && !permanentFailure(fv.val.err) {
@@ -523,18 +522,23 @@ func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr 
 	var transient error
 	budgetHit := false
 	// With a preferred audio language the first copy runs alone. Once it has
-	// failed, the next ones share the places of any other Play.
-	share := width == 1 && ownerRace != 1 && languagePlay(ctx)
-	if share && len(cands) > 0 && plainUsenet(cands[0].rel) && cands[0].keys.addonOrder == 0 {
+	// failed, the next ones share the places of any other Play. A preparation
+	// goes on in line until a viewer's Play joins it.
+	share := width == 1 && ownerRace != 1 && core.PlaybackAudioSearch(ctx) != nil
+	if share && languagePlay(ctx) && len(cands) > 0 && plainUsenet(cands[0].rel) && cands[0].keys.addonOrder == 0 {
 		return s.validateRankedFrom(ctx, cands, 0, tr)
 	}
+	var places *checkPlaces
 	if share {
-		places := newCheckPlaces(ctx, coldPlayCheckWidth(ownerRace))
+		places = newCheckPlaces(ctx, coldPlayCheckWidth(ownerRace))
+		viewer := ctx
+		places.wanted = func() bool { return languagePlay(viewer) }
+		places.waited() // a Play that is here from the start stays one
 		places.enter(true)
 		ctx = withCheckPlaces(ctx, places)
 	}
 	for base := 0; base < limit && !core.PlaybackAudioSearch(ctx).Exhausted(); {
-		if share && base > 0 {
+		if base > 0 && places.waited() {
 			winner, nzb, err := s.validateRankedFrom(ctx, cands, base, tr)
 			if winner < 0 {
 				if errors.Is(err, errHealthBudget) && transient != nil {
@@ -683,7 +687,7 @@ func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr 
 			} else {
 				ct.Reason = "health: unhealthy"
 			}
-			if errors.Is(v.err, core.ErrReleaseIdentity) {
+			if skipCandidate(v.err) {
 				continue
 			}
 			if v.err != nil && !permanentFailure(v.err) {

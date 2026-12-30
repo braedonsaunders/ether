@@ -72,8 +72,23 @@ END;`
 // own), less those not yet aired. ok is false when the filter
 // also constrains the episodes otherwise; the caller counts those directly.
 func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter) (int, bool, error) {
+	query, bind, ok, err := c.storedEpisodeCountSQL(ctx, f, false)
+	if !ok || err != nil {
+		return 0, false, err
+	}
+	var total int
+	if err := store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), query, bind, &total); err != nil {
+		return 0, false, err
+	}
+	return max(total, 0), true, nil
+}
+
+// A page in series order needs the same total broken down by show. Keep
+// the show key on each contribution, including the individual corrections,
+// so an unaired or hidden episode cannot move the next page's boundary.
+func (c *Catalog) storedEpisodeCountSQL(ctx context.Context, f core.Filter, byShow bool) (string, []any, bool, error) {
 	if f.IndexedSeasons != nil || ownedLibrarySource(f) || f.EpisodeSeasonKey != 0 {
-		return 0, false, nil
+		return "", nil, false, nil
 	}
 	show, childExclude := splitStoredFilter(f, core.KindEpisode)
 	// Count held shows as excluded, then add any episodes that the active
@@ -85,7 +100,7 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 	if !c.histogramVisible(f.ChildVisibility) && f.EpisodeShowKey != 0 {
 		// The episodes of one series are soon asked themselves, sooner than
 		// those of the server are searched for facts of their own.
-		return 0, false, nil
+		return "", nil, false, nil
 	}
 	// The restriction's episode conditions, re-checked on the few episodes
 	// subtracted below.
@@ -98,19 +113,19 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 	rest.HiddenEpisodeSeq, rest.AvailabilityKeepKeys = 0, nil
 	rest.StepAsideProtocol, rest.StepAsideSessionKeys = "", nil
 	if conds, _ := c.childFilterConds(ctx, "e", rest, nil); len(conds) > 0 {
-		return 0, false, nil
+		return "", nil, false, nil
 	}
 	if f.Group != nil && !f.Group.ParentOnly {
-		return 0, false, nil
+		return "", nil, false, nil
 	}
 	where, args, err := c.browseWhere(ctx, show)
 	if err != nil {
-		return 0, false, err
+		return "", nil, false, err
 	}
 	if f.Group != nil {
 		clause, vals, err := c.compileBrowseGroup(ctx, f.Group, "t", 0, core.TypeShow)
 		if err != nil {
-			return 0, false, err
+			return "", nil, false, err
 		}
 		where += " AND (" + clause + ")"
 		args = append(args, vals...)
@@ -123,6 +138,9 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 			// Seek the requested series' tally before checking its parent policy.
 			key := strconv.FormatInt(int64(f.EpisodeShowKey), 10)
 			predicate = alias + ".show_key=" + key + " AND " + predicate
+		}
+		if byShow {
+			return "SELECT " + alias + ".show_key, " + alias + ".known AS n FROM " + from + " WHERE " + predicate
 		}
 		return "SELECT COALESCE(SUM(" + alias + ".known),0) FROM " + from + " WHERE " + predicate
 	}
@@ -144,20 +162,32 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 			if f.EpisodeShowKey != 0 {
 				member += " AND e.show_key=" + strconv.FormatInt(int64(f.EpisodeShowKey), 10)
 			}
-			known += ") + (SELECT COUNT(CASE WHEN " + allOf(vis) + " THEN 1 END)-COUNT(CASE WHEN " + allOf(counted) + " THEN 1 END)" +
-				" FROM (SELECT DISTINCT key FROM (" + own + ") named) own" + c.episodeByKeyJoin("own") +
+			visible, ordinary := "CASE WHEN "+allOf(vis)+" THEN 1 END", "CASE WHEN "+allOf(counted)+" THEN 1 END"
+			if byShow {
+				known += " UNION ALL SELECT e.show_key, COALESCE(" + visible + ",0)-COALESCE(" + ordinary + ",0)"
+			} else {
+				known += ") + (SELECT COUNT(" + visible + ")-COUNT(" + ordinary + ")"
+			}
+			known += " FROM (SELECT DISTINCT key FROM (" + own + ") named) own" + c.episodeByKeyJoin("own") +
 				c.episodeCountShowJoin("e") + " WHERE " + member + " AND " + where
 			bind = slices.Concat(bind, visArgs, countedArgs, ownArgs, args)
 		}
 	}
-	if len(vis) == 0 && f.Group == nil {
+	if !byShow && len(vis) == 0 && f.Group == nil {
 		if query, args, ok := c.episodeLibraryKnown(ctx, show, where, args); ok {
 			known, bind = query, args
 		}
 	}
 	query := "SELECT (" + known + ")"
-	subtract := func(sql string, args ...any) {
-		query += " - (" + sql + ")"
+	if byShow {
+		query = known
+	}
+	adjust := func(sign, from string, args ...any) {
+		if byShow {
+			query += " UNION ALL SELECT e.show_key, " + sign + "1 " + from
+		} else {
+			query += " " + sign + " (SELECT COUNT(*) " + from + ")"
+		}
 		bind = append(bind, args...)
 	}
 	now := c.now().Unix()
@@ -179,7 +209,7 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 		releaseIndex = "catalog_latest_show_episode"
 		releaseWhere += " AND e.show_key=" + strconv.FormatInt(int64(f.EpisodeShowKey), 10)
 	}
-	releaseCountPrefix := "SELECT COUNT(*) FROM catalog_titles e" + c.indexedBy(releaseIndex) + releaseWhere
+	releaseCountPrefix := "FROM catalog_titles e" + c.indexedBy(releaseIndex) + releaseWhere
 	releaseCount := func(after int64) string {
 		query := releaseCountPrefix
 		if store.DialectOf(c.db) == store.Postgres {
@@ -191,12 +221,12 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 		}
 		return query
 	}
-	subtract(releaseCount(now)+stored+episodes,
+	adjust("-", releaseCount(now)+stored+episodes,
 		append([]any{now}, episodeArgs...)...)
 	if len(childExclude) > 0 {
 		membership, vals := c.keyMembership("e.key", false, childExclude)
 		vals = append(vals, now)
-		subtract(`SELECT COUNT(*) FROM catalog_titles e WHERE `+membership+
+		adjust("-", `FROM catalog_titles e WHERE `+membership+
 			` AND e.release_known=1 AND e.released_ts<=?`+stored+episodes,
 			append(vals, episodeArgs...)...)
 	}
@@ -206,7 +236,7 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 	// unaired pins, still subject to the same parent and child policy.
 	if c.playbackPins.Load() != nil {
 		if pins := c.pinSnapshot(ctx).keys; len(pins) > 0 {
-			q := `SELECT COUNT(*) FROM catalog_titles e WHERE e.key IN (` + joinInts(pins) +
+			q := `FROM catalog_titles e WHERE e.key IN (` + joinInts(pins) +
 				`) AND (e.release_known<>1 OR e.released_ts>?)` + stored + episodes
 			vals := append([]any{now}, episodeArgs...)
 			if len(childExclude) > 0 {
@@ -214,8 +244,7 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 				q += " AND " + exclude
 				vals = append(vals, keys...)
 			}
-			query += " + (" + q + ")"
-			bind = append(bind, vals...)
+			adjust("+", q, vals...)
 		}
 	}
 
@@ -231,13 +260,13 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 			q += " AND " + exclude
 			vals = append(vals, keys...)
 		}
-		subtract(q, vals...)
+		adjust("-", q, vals...)
 	}
 	if f.HiddenEpisodeSeq != 0 {
 		// Hidden episodes passing the sticky gate are the ones that have
 		// not already been subtracted. Keeps and pins bypass both gates.
 		vals := []any{f.HiddenEpisodeSeq, f.HiddenEpisodeSeq, now}
-		q := `SELECT COUNT(*) FROM availability_hidden ah JOIN catalog_titles e ON e.key=ah.rating_key
+		q := `FROM availability_hidden ah JOIN catalog_titles e ON e.key=ah.rating_key
 		WHERE ah.kind='episode' AND ah.from_seq<=? AND ah.to_seq>? AND e.release_known=1 AND e.released_ts<=?` + stored + episodes +
 			" AND NOT " + c.orPlaybackPin(ctx, "e", "(1=0)")
 		vals = append(vals, episodeArgs...)
@@ -252,26 +281,20 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 				vals = append(vals, args...)
 			}
 		}
-		subtract(q, vals...)
+		adjust("-", q, vals...)
 	}
 	if f.StepAsideProtocol != "" && len(f.StepAsideSessionKeys) > 0 {
 		where, args, err := c.storedEpisodesProbeWhere(ctx, f)
 		if err != nil {
-			return 0, false, err
+			return "", nil, false, err
 		}
 		member, keys := c.keyMembership("e.key", false, f.StepAsideSessionKeys)
-		query += ` + (SELECT COUNT(*) FROM catalog_titles e WHERE ` + member + ` AND ` + where +
-			` AND EXISTS (SELECT 1 FROM media_server_hidden msh WHERE msh.protocol=? AND msh.key=e.show_key))`
-		bind = append(bind, keys...)
-		bind = append(bind, args...)
-		bind = append(bind, f.StepAsideProtocol)
+		q := `FROM catalog_titles e WHERE ` + member + ` AND ` + where +
+			` AND EXISTS (SELECT 1 FROM media_server_hidden msh WHERE msh.protocol=? AND msh.key=e.show_key)`
+		adjust("+", q, append(append(keys, args...), f.StepAsideProtocol)...)
 	}
 
-	var total int
-	if err := store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), query, bind, &total); err != nil {
-		return 0, false, err
-	}
-	return max(total, 0), true, nil
+	return query, bind, true, nil
 }
 
 // episodeByKeyJoin reads the title e of each key of a list.

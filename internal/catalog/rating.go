@@ -482,7 +482,12 @@ func (c *Catalog) storeRating(ctx context.Context, key core.RatingKey, show bool
 	certsJSON := encodeCertifications(certs)
 	enfExpr := `?`
 	if enf == "" {
-		enfExpr = `CASE WHEN catalog_titles.enforcement_rating='` + contentrating.UncertifiedAdult + `' OR catalog_titles.adult<>0 OR (` + adultKeywordsExistsSQL("catalog_titles.key") + `) THEN '` + contentrating.UncertifiedAdult + `' ELSE '' END`
+		// A softcore classification affects visibility only.
+		hard := " OR catalog_titles.adult<>0"
+		if c.mark(key).raw == "softcore" {
+			hard = ""
+		}
+		enfExpr = `CASE WHEN catalog_titles.enforcement_rating='` + contentrating.UncertifiedAdult + `'` + hard + ` OR (` + adultKeywordsExistsSQL("catalog_titles.key") + `) THEN '` + contentrating.UncertifiedAdult + `' ELSE '' END`
 	}
 	rankExpr := `?`
 	if enf == "" {

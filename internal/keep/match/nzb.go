@@ -130,7 +130,7 @@ func (p *pass) tryNZB(long context.Context, j keep.Job, t *core.Title, rel core.
 	if end.err != nil {
 		return r, false
 	}
-	said := keep.Attempt{ReleaseID: rel.ID, Outcome: end.outcome}
+	said := keep.Attempt{ReleaseID: rel.ID, Outcome: end.outcome, Final: end.outcome == keep.NZBRefused}
 	switch rounds := undecided(j, rel); {
 	case end.outcome != "":
 	case !end.undecided:

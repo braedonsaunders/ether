@@ -124,6 +124,7 @@ export type RuleField =
   | "group"
   | "viewer"
   | "library"
+  | "ownFolders"
   | "tag"
   | "seasonNumber"
   | "seasonTitle";

@@ -104,7 +104,7 @@ func torrinStatusError(status int, message string) error {
 	case status == http.StatusConflict && (message == "job not complete" || message == "not cached"):
 		return core.ErrNotCached
 	}
-	return statusError("debrid", status, "")
+	return statusError("debrid", status, message)
 }
 
 func torrinJSON(path string, payload any) apiRequest {

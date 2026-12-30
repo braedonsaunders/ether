@@ -311,6 +311,7 @@ func TestFetchRecordStoresNoSecrets(t *testing.T) {
 			{ID: ix.server.URL + "/nzb?apikey=" + secret, GUID: "guid-c", Name: "Show.S01E04", NZBURL: ix.server.URL + "/nzb?apikey=" + secret + "&c=1"},
 		} {
 			_, _ = c.FetchNZB(t.Context(), rel)
+			c.forgetRefusedAccount() // a refused account would rest
 		}
 		rows := fetchRows(t, c)
 		if len(rows) != 3 {

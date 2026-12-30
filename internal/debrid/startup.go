@@ -9,7 +9,6 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type playCacheOnlyKey struct{}
@@ -97,84 +96,6 @@ func (x *Indexer) CachedPlaybackPayload(ctx context.Context, rel core.Release) [
 		return p.Encode()
 	}
 	return nil
-}
-
-// ReusablePlaybackProviders identifies the concrete account behind a saved
-// torrent payload. It is a ranking hint based on local state. Acquisition
-// still checks the provider and can fall through to the other accounts.
-func (x *Indexer) ReusablePlaybackProviders(ctx context.Context, releases []core.Release) map[string]string {
-	s := x.svc
-	if len(releases) == 0 || s.db == nil {
-		return nil
-	}
-	byKey := make(map[string]core.Release, len(releases))
-	keys := make([]string, 0, len(releases))
-	for _, r := range releases {
-		key := payloadKey(r)
-		if _, exists := byKey[key]; !exists {
-			keys = append(keys, key)
-		}
-		byKey[key] = r
-	}
-	out := make(map[string]string)
-	cutoff := s.now().Add(-s.opts.PayloadTTL)
-	active := make(map[string]*entry)
-	for _, e := range s.active() {
-		active[e.config().ID] = e
-	}
-	add := func(key, raw string, at int64) {
-		if time.Unix(at, 0).Before(cutoff) {
-			return
-		}
-		p, err := DecodePayload([]byte(raw))
-		e := active[p.Provider]
-		rel := byKey[key]
-		if err == nil && e != nil && !e.refusesHash(p.InfoHash) &&
-			s.matchesReusablePayload(ctx, p, rel) && s.checkMediaPaused(p.Provider, p.URL) == nil {
-			out[rel.ID] = p.Provider
-		}
-	}
-	for keys := range store.Chunks(keys, 500) {
-		args := make([]any, 0, len(keys)+1)
-		args = append(args, cutoff.Unix())
-		for _, key := range keys {
-			if pending, ok := s.verdictWriter.payload(key); ok && pending.raw != "" {
-				add(key, pending.raw, pending.at)
-			} else {
-				args = append(args, key)
-			}
-		}
-		if len(args) == 1 {
-			continue
-		}
-		rows, err := s.db.QueryContext(ctx, `
-SELECT release_key, payload, updated_at FROM debrid_payloads
-WHERE updated_at>=? AND release_key IN (`+store.Placeholders(len(args)-1)+`)`, args...)
-		if err != nil {
-			return nil
-		}
-		for rows.Next() {
-			var key, raw string
-			var at int64
-			if err := rows.Scan(&key, &raw, &at); err != nil {
-				rows.Close()
-				return nil
-			}
-			if pending, ok := s.verdictWriter.payload(key); ok && pending.raw == "" {
-				p, _ := DecodePayload([]byte(raw))
-				if pending.removes(p) {
-					continue
-				}
-			}
-			add(key, raw, at)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil
-		}
-	}
-	return out
 }
 
 // fetchTorrent shares descriptor lookup and provider work across concurrent

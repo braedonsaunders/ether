@@ -72,18 +72,6 @@ func (p ownerPlayback) activeSessions(ctx context.Context) []*core.PlaySession {
 	return out
 }
 
-// activeLocalSessions returns this node's actively playing sessions only.
-func (p ownerPlayback) activeLocalSessions() []*core.PlaySession {
-	all := p.localSessions()
-	out := make([]*core.PlaySession, 0, len(all))
-	for _, s := range all {
-		if core.SessionActiveStream(s) && !liveProgrammeSource(s) {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
 // localSessions is this node's share of Sessions: in-memory snapshots only,
 // no cluster calls, excluding away sessions.
 func (p ownerPlayback) localSessions() []*core.PlaySession {
@@ -101,7 +89,7 @@ func (p ownerPlayback) localSessionsWhere(keep func(*core.PlaySession) bool) []*
 	backends := []core.Playback{p.Playback}
 	if p.app != nil {
 		if p.app.livetv != nil {
-			live = p.app.livetv.ViewingSessions()
+			live = p.app.livetv.DisplayedSessions()
 		}
 		if p.app.brokerPlayback != nil {
 			backends = append(backends, p.app.brokerPlayback)
@@ -282,7 +270,7 @@ func (a *App) terminateSession(ctx context.Context, id, actor, reason, message s
 		}
 	}
 	if a.livetv != nil && !stoppedLive {
-		for _, s := range a.livetv.ViewingSessions() {
+		for _, s := range a.livetv.DisplayedSessions() {
 			if s.ID == id {
 				stopErr = a.livetv.Stop(ctx, id, &core.User{IsOwner: true})
 				stoppedLive = true

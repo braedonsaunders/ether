@@ -52,6 +52,10 @@ const (
 	// tsNoPicture is how long a new connection may go on without the start of a
 	// picture before it is entered with its sound.
 	tsNoPicture = time.Second
+	// tsSilence is how long a provider sends nothing before its clock may lie behind a hole,
+	// and tsRunning how many pictures in a row, less than a second apart, came before it.
+	tsSilence = time.Second
+	tsRunning = 10
 	// tsEnded is how long a stream is silent while others arrive before a
 	// reconnect forgets its times. Half a wrap away, past is future.
 	tsEnded      = 10 * time.Second
@@ -88,6 +92,10 @@ type tsSplicer struct {
 	heldFor time.Duration // how long the first of them has waited
 	pieceAt time.Duration // heldFor at the picture's last piece
 	fedAt   time.Time
+	running int           // pictures in a row, less than a second apart
+	silence time.Duration // for this long nothing came; until a picture tells what is missing
+	resumed time.Time     // when something came again
+	waiting []byte        // what came since, before that picture
 	// loose: the last picture went on without the start of the next one, so it
 	// may be cut short. Nothing is held until the next one starts, and a new
 	// connection that sends it again isn't taken to follow it.
@@ -108,7 +116,7 @@ type tsSplicer struct {
 	format                   int    // bumped whenever pmtSig changes
 
 	// Splice state.
-	epoch   int
+	tsCounters
 	seeking bool // after a reconnect: waiting for the splice point
 	follow  bool // the new connection carries the committed frame: continue after it
 	// dedupe waits for the new connection to pass content the readers
@@ -120,8 +128,6 @@ type tsSplicer struct {
 	named     bool              // it has sent something of the program it names
 	waitKey   bool              // entered with the sound: the picture joins at a keyframe
 	tsOff     int64             // added to PCR/PTS/DTS in this epoch (mod 2^33)
-	ccOff     map[int]byte      // per-PID continuity adjustment in this epoch
-	lastCC    map[int]byte      // last continuity counter committed per PID
 	guard     map[int]int64     // per-PID floor a PES must reach after a splice
 	dropPES   map[int]bool      // dropping the rest of a PES that failed the guard
 	lastDTS   map[int]int64     // last committed PES DTS (or PTS) per PID, output timeline
@@ -147,6 +153,7 @@ type tsSplicer struct {
 	// Evidence for the source history, as the provider sent it.
 	inputCC map[int]byte // last continuity counter seen per PID, this connection
 	damage  int64        // continuity breaks, transport-error packets, lost sync
+	torn    int64        // those of the picture
 	lastKey int64        // clock of the last committed keyframe, -1 none
 	maxGap  time.Duration
 	// Recent gaps for copy cadence, independent of source history reports.
@@ -163,7 +170,7 @@ type tsSplicer struct {
 
 func newTSSplicer() *tsSplicer {
 	return &tsSplicer{pmtPID: tsNoPID, pcrPID: tsNoPID, videoPID: tsNoPID, pesPIDs: map[int]bool{},
-		ccOff: map[int]byte{}, lastCC: map[int]byte{}, guard: map[int]int64{}, dropPES: map[int]bool{},
+		guard: map[int]int64{}, dropPES: map[int]bool{},
 		lastDTS: map[int]int64{}, lastStep: map[int]int64{}, heard: map[int]time.Time{}, clockPID: tsNoPID, behind: -1, maxPTS: -1, lastPCR: -1, lastPAT: -1, frameDur: 3600,
 		inputCC: map[int]byte{}, lastKey: -1, prevVideo: tsNoPID}
 }
@@ -192,8 +199,8 @@ func (s *tsSplicer) reconnect(dedupe bool) {
 	s.dedupe = dedupe
 	s.pend = s.pend[:0]
 	s.held, s.heldFor, s.pieceAt = s.held[:0], 0, 0
+	s.running, s.silence, s.waiting = 0, 0, nil
 	s.synced = false
-	s.epoch++
 	s.seeking = true
 	s.follow = false
 	s.seekBytes, s.noPicture = 0, 0
@@ -263,6 +270,9 @@ func (s *tsSplicer) arrive(now time.Time) {
 		}
 		if s.seeking {
 			s.noPicture += step
+		}
+		if gap := now.Sub(s.fedAt); gap >= tsSilence && !s.seeking && s.silence == 0 && s.running >= tsRunning && s.videoPID == s.lastVideo && s.fedAt.Sub(s.heard[s.lastVideo]) < tsSilence {
+			s.silence, s.resumed = gap, now
 		}
 	}
 	s.fedAt = now
@@ -347,18 +357,39 @@ func (s *tsSplicer) feed(p []byte, out []byte, at int64) ([]byte, []tsMark) {
 			s.loose = true
 		}
 	}
+	take := func(pkt []byte) {
+		if s.silence > 0 {
+			s.waiting = append(s.waiting, pkt...)
+			if !s.closeHole(pkt, commit) && len(s.waiting) < tsHeldLimit*tsPacket && s.fedAt.Sub(s.resumed) < tsSilence/2 {
+				return
+			}
+			s.silence, pkt = 0, s.waiting
+			s.waiting = nil
+		}
+		for ; len(pkt) > 0; pkt = pkt[tsPacket:] {
+			s.packet(pkt[:tsPacket], queue)
+		}
+	}
 	data := p
 	if len(s.pend) > 0 {
 		need := tsPacket - len(s.pend)
+		old := s.silence > 0 && len(s.waiting) == 0 && s.fedAt.Equal(s.resumed) // begun before the silence
 		if len(p) < need {
 			s.pend = append(s.pend, p...)
+			if old {
+				s.silence = 0
+			}
 			return out, marks
 		}
 		s.pend = append(s.pend, p[:need]...)
 		pkt := s.pend
 		data = p[need:]
-		if pkt[0] == 0x47 {
-			s.packet(pkt, queue)
+		if pkt[0] == 0x47 && old {
+			if s.packet(pkt, queue); s.videoPID != s.lastVideo {
+				s.silence = 0 // it was the end of another program's table
+			}
+		} else if pkt[0] == 0x47 {
+			take(pkt)
 		} else {
 			s.synced = false
 		}
@@ -382,7 +413,7 @@ func (s *tsSplicer) feed(p []byte, out []byte, at int64) ([]byte, []tsMark) {
 			s.pend = append(s.pend[:0], data...)
 			break
 		}
-		s.packet(data[:tsPacket], queue)
+		take(data[:tsPacket])
 		data = data[tsPacket:]
 	}
 	return out, marks
@@ -463,7 +494,7 @@ func (s *tsSplicer) packet(in []byte, queue func([]byte, bool)) {
 			return
 		}
 	}
-	if s.epoch > 0 && s.tsOff != 0 {
+	if s.tsOff != 0 {
 		s.shift(pkt, pl)
 	}
 	if s.pesPIDs[id] && !s.monotonic(pkt, pl, id, pusi) {
@@ -551,6 +582,59 @@ func (s *tsSplicer) seek(pkt []byte, pl, id int, pusi, key bool, queue func([]by
 		queue(append([]byte(nil), psi...), false)
 	}
 	return true
+}
+
+// closeHole ends the wait after a silence of the provider. The first picture can lie behind
+// a hole, because what belongs into the silence is never sent. A player would wait that long
+// a second time: the piece over the hole is as long as the silence was. So everything from
+// the silence on moves back by what is missing, at most by the silence itself. Where sound
+// goes on, nothing is missing, and another program has other clocks.
+func (s *tsSplicer) closeHole(pkt []byte, commit func()) bool {
+	id, pl := pid(pkt), payloadAt(pkt)
+	if id == 0 || id == s.pmtPID {
+		same := func(known []byte) bool { return samePrint(pkt, known) }
+		return pl >= 0 && !slices.ContainsFunc(s.pat, same) && !slices.ContainsFunc(s.pmt, same)
+	}
+	if startsMedia(pkt, pl) && (!s.pesPIDs[id] || id == s.lastVideo && pkt[pl+3] < 0xe0) {
+		return true
+	}
+	hole, ok := s.missing(pkt)
+	if !ok || id != s.lastVideo || hole < tsClockHz {
+		return ok && hole < tsClockHz
+	}
+	commit() // the picture before the silence
+	for b := s.waiting; len(b) > 0; b = b[tsPacket:] {
+		if h, ok := s.missing(b[:tsPacket]); ok {
+			hole = min(hole, h)
+		}
+	}
+	if hole < tsClockHz {
+		return true
+	}
+	s.tsOff = (s.tsOff - min(hole, int64(s.silence/time.Millisecond)*tsClockHz/1000) + tsWrap) % tsWrap
+	s.running = -1 // pictures that go on this far apart are no holes
+	for p, v := range s.lastDTS {
+		s.guard[p] = (v + 1) % tsWrap // the streams don't end and begin at the very same time
+	}
+	return true
+}
+
+// missing is the time between the last sound or picture of a stream and the one that starts
+// in the packet, beyond the usual step.
+func (s *tsSplicer) missing(pkt []byte) (int64, bool) {
+	last, known := s.lastDTS[pid(pkt)]
+	pts, dts := pesTimes(pkt, payloadAt(pkt))
+	if dts < 0 {
+		dts = pts
+	}
+	if !known || dts < 0 || pkt[1]&0x40 == 0 {
+		return 0, false
+	}
+	d := (readTS(pkt[dts:]) + s.tsOff - last - s.stepOf(pid(pkt)) + 2*tsWrap) % tsWrap
+	if d > tsWrap/2 {
+		d -= tsWrap
+	}
+	return d, true
 }
 
 // samePrint compares a packet's payload with a recorded fingerprint;
@@ -929,19 +1013,30 @@ func (s *tsSplicer) monotonic(pkt []byte, pl, id int, pusi bool) bool {
 	return true
 }
 
+type tsCounters struct {
+	lastCC map[int]byte // last continuity counter committed per PID
+	ccOff  map[int]byte // per-PID adjustment, only after a reconnect
+}
+
 // continuity renumbers the packet's continuity counter so each PID stays
 // continuous across epochs.
-func (s *tsSplicer) continuity(pkt []byte) {
+func (s *tsCounters) continuity(pkt []byte) {
 	id := pid(pkt)
 	if id == 0x1fff {
 		return
 	}
 	cc := pkt[3] & 0x0f
 	hasPayload := (pkt[3]>>4)&1 != 0
+	// A packet without payload does not count on: it carries the counter of the
+	// last one with payload (ISO 13818-1, 2.4.3.3). Some providers send another,
+	// and ffmpeg then takes the pictures around it for damaged.
+	if last, seen := s.lastCC[id]; seen && !hasPayload && !announcedBreak(pkt) {
+		pkt[3] = pkt[3]&0xf0 | last
+		return
+	}
 	off, ok := s.ccOff[id]
-	if !ok {
-		last, seen := s.lastCC[id]
-		if seen && s.epoch > 0 {
+	if !ok && s.ccOff != nil {
+		if last, seen := s.lastCC[id]; seen {
 			next := last
 			if hasPayload {
 				next = (last + 1) & 0x0f
@@ -952,6 +1047,9 @@ func (s *tsSplicer) continuity(pkt []byte) {
 	}
 	cc = (cc + off) & 0x0f
 	pkt[3] = pkt[3]&0xf0 | cc
+	if s.lastCC == nil {
+		s.lastCC = make(map[int]byte)
+	}
 	s.lastCC[id] = cc
 }
 
@@ -990,10 +1088,16 @@ func (s *tsSplicer) observe(pkt []byte, video bool) (anew bool) {
 			if id == s.clockPID && s.soundPIDs[id] {
 				s.soundRun += d
 			}
+			if video {
+				s.running++
+			}
 			if video && s.haveOrig && id == s.lastVideo && d >= 900 && d <= 9000 {
 				s.frameDur = d
 			}
 		} else {
+			if video {
+				s.running = 0
+			}
 			anew = video && s.soundRun > tsClockHz/2 && d > 9*tsClockHz && d < tsWrap-tsClockHz/2
 		}
 	}
@@ -1025,10 +1129,21 @@ func (s *tsSplicer) observe(pkt []byte, video bool) (anew bool) {
 	return anew
 }
 
+// announcedBreak reports a discontinuity indicator: the counter may be anything.
+func announcedBreak(pkt []byte) bool {
+	return (pkt[3]>>4)&2 != 0 && pkt[4] > 0 && pkt[4] <= tsPacket-5 && pkt[5]&0x80 != 0
+}
+
 // inspect counts provider damage for the source history: transport-error
 // packets and continuity-counter breaks the provider did not announce with
 // a discontinuity indicator. Duplicates (a repeated counter) are legal.
 func (s *tsSplicer) inspect(pkt []byte, id int) {
+	before := s.damage
+	defer func() {
+		if id == s.videoPID {
+			s.torn += s.damage - before
+		}
+	}()
 	if pkt[1]&0x80 != 0 {
 		s.damage++
 	}
@@ -1036,8 +1151,7 @@ func (s *tsSplicer) inspect(pkt []byte, id int) {
 		return
 	}
 	cc := pkt[3] & 0x0f
-	announced := (pkt[3]>>4)&2 != 0 && pkt[4] > 0 && pkt[4] <= tsPacket-5 && pkt[5]&0x80 != 0
-	if last, ok := s.inputCC[id]; ok && !announced && cc != last && cc != (last+1)&0x0f {
+	if last, ok := s.inputCC[id]; ok && !announcedBreak(pkt) && cc != last && cc != (last+1)&0x0f {
 		s.damage++
 	}
 	s.inputCC[id] = cc

@@ -143,23 +143,19 @@ func (s *Server) pickedRelease(ik playIdentityKey, selector string) frontend.Rel
 	return frontend.Release{ID: strings.TrimPrefix(selector, releaseChoicePrefix)}
 }
 
-// releaseSilent reports a copy that sent nothing in the last minutes.
-func (s *Server) releaseSilent(key frontend.RatingKey, release string) bool {
-	silence, ok := s.playback().(frontend.SilentCopies)
-	return ok && silence.ReleaseSilent(key, release)
-}
-
 // noteSilentPick notes a picked copy that was given up because it sent nothing. What opens
 // next does not wait for each of the others as long.
-func (s *Server) noteSilentPick(pr *Request, key frontend.RatingKey, caps frontend.ClientCaps, selector string, err error) {
+func (s *Server) noteSilentPick(pr *Request, key frontend.RatingKey, caps frontend.ClientCaps, selector string, err error) bool {
 	silence, ok := s.playback().(frontend.SilentCopies)
 	source, looks := s.playback().(arrivingSource)
 	if !ok || !looks || !errors.Is(err, context.Canceled) {
-		return
+		return false
 	}
 	if arriving, disk := source.SourceArriving(pr.User, key, caps); !arriving && !disk {
 		silence.NoteReleaseSilent(pr.User, key, caps, s.pickedRelease(s.playIdentityFor(pr, key), selector))
+		return true
 	}
+	return false
 }
 
 // autoArriving is arrivingSource for the copy that a queue opens for Auto.

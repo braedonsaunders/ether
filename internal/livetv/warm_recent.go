@@ -52,7 +52,7 @@ func (s *Service) onChannelSessionClosed(channelID string) {
 	s.mu.Lock()
 	stillOpen := false
 	for _, ss := range s.sessions {
-		if ss.info.Channel.ID == channelID {
+		if ss.info.Channel.ID == channelID && !ss.parked() {
 			stillOpen = true
 			break
 		}
@@ -80,7 +80,7 @@ func (s *Service) activeWatchedChannels() map[string]bool {
 	defer s.mu.Unlock()
 	for _, ss := range s.sessions {
 		id := ss.info.Channel.ID
-		if id == "" {
+		if id == "" || ss.parked() {
 			continue
 		}
 		if s.watched == nil {
@@ -120,6 +120,9 @@ func (s *Service) recentlyWatched() map[string]bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, ss := range s.sessions {
+		if ss.parked() {
+			continue
+		}
 		if s.watched == nil {
 			s.watched = map[string]time.Time{}
 		}
@@ -208,7 +211,7 @@ func (s *Service) viewerRecentWatched(u *core.User) (map[string]time.Time, uint6
 		}
 	}
 	for _, ss := range s.sessions {
-		if ss.info.UserID != u.ID || ss.info.Channel.ID == "" {
+		if ss.info.UserID != u.ID || ss.info.Channel.ID == "" || ss.parked() {
 			continue
 		}
 		if out == nil {

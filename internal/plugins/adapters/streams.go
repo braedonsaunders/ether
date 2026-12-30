@@ -85,6 +85,9 @@ type openResponse struct {
 	Headers   map[string]string `json:"headers,omitempty"`
 	ExpiresAt string            `json:"expiresAt,omitempty"`
 	File      string            `json:"file,omitempty"`
+	// BlobRef is a file in the plugin's own library cache (category search
+	// releases only).
+	BlobRef string `json:"blobRef,omitempty"`
 }
 
 type sourceLimits struct {

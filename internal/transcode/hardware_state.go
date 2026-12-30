@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -36,9 +39,12 @@ type hardwareState struct {
 	// unsettled marks a result that is good for work now but is detected again
 	// at the next start: no graphics card found, the configured one missing, or
 	// a test that ended without an answer.
-	unsettled    bool
-	alternatives []*hardwareState
-	original     *hardwareState // shared by copies retaining this device snapshot
+	unsettled      bool
+	retryEncoder   bool              // no usable card and at least one unanswered hardware encode
+	idleRefresh    bool              // clean saved result missing information added by an update
+	encoderAnswers map[string]string // non-nil while an encoder or OpenCL check is open
+	alternatives   []*hardwareState
+	original       *hardwareState // shared by copies retaining this device snapshot
 }
 
 var emptyHardwareState = &hardwareState{
@@ -257,6 +263,9 @@ type hwDetectWorker struct {
 	epoch            uint64
 	doneEpoch        uint64
 	repeatEpoch      uint64 // detects once more what changed during the run before
+	playNow          chan struct{}
+	hurried          bool // playNow was closed for this attempt, guarded by m.mu
+	lastPlayCheck    time.Time
 	quietEpoch       uint64 // confirms a result found beside viewers, and waits for quiet
 	confirmQuiet     bool   // such a run is due
 	quietUntil       time.Time
@@ -291,6 +300,11 @@ func (m *Manager) scheduleHWDetectLocked(forceDecode bool) bool {
 	}
 	w := m.hwDetect
 	w.epoch++
+	w.playNow = make(chan struct{})
+	w.hurried = w.hurried && m.detecting.Load()
+	if w.hurried {
+		close(w.playNow)
+	}
 	if keys := m.hardwareKeys.Load(); keys != nil {
 		m.hardwareKeys.Store(&hardwareInputKeys{compatible: keys.compatible})
 	}
@@ -326,12 +340,42 @@ func (m *Manager) invalidateHardwareFactsLocked() {
 	m.retired = append(m.retired, st)
 }
 
+// Keep the first discovery wait. Later conversions only wake the worker:
+// even the pauses between its commands exceed one second beside viewers.
+func (m *Manager) prepareEncoder(ctx context.Context, encode bool) {
+	m.awaitFirstLook(ctx)
+	if !encode || !m.currentHardware().retryEncoder {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	w := m.hwDetect
+	if m.closed || w == nil || w.epoch == 0 || !m.currentHardware().retryEncoder {
+		return
+	}
+	if !m.detecting.Load() {
+		if time.Since(w.lastPlayCheck) < 10*time.Second {
+			return
+		}
+		keys := m.hardwareKeys.Load()
+		m.scheduleHWDetectLocked(false)
+		m.hardwareKeys.Store(keys)
+	}
+	if !w.hurried {
+		w.hurried = true
+		close(w.playNow)
+	}
+}
+
 func (m *Manager) runHWDetect(w *hwDetectWorker) {
 	defer m.wg.Done()
 	defer close(w.done)
 	// Nothing waits for a detection that can no longer run.
 	defer m.markHardwareReady()
 	var quietTick <-chan time.Time
+	var retryAt time.Time
+	var retryKey string
+	retryDelay := time.Second
 	if m.opts.hardwareCachePath != "" {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
@@ -344,10 +388,11 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 			return
 		case <-quietTick:
 			if !m.detecting.Load() {
-				if w.confirmQuiet && m.hardwareChecksIdle() {
+				if (w.confirmQuiet || !retryAt.IsZero() && !time.Now().Before(retryAt)) && m.hardwareChecksIdle() {
+					retryAt = time.Time{}
 					w.confirmQuiet = false
 					m.mu.Lock()
-					if m.scheduleHWDetectLocked(false) {
+					if !m.detecting.Load() && m.scheduleHWDetectLocked(false) {
 						w.quietEpoch = w.epoch
 					}
 					m.mu.Unlock()
@@ -381,7 +426,7 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 		cfg := m.cfg
 		epoch := w.epoch
 		forceDecode := w.doneEpoch < w.forceDecodeEpoch
-		ctx, cancel := context.WithCancel(w.ctx)
+		ctx, cancel := context.WithCancel(context.WithValue(w.ctx, playNowKey{}, w.playNow))
 		w.attempt = cancel
 		m.mu.Unlock()
 
@@ -433,7 +478,7 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 				// runs beside it and corrects what has changed.
 				m.hardwareKeys.Store(nil)
 			}
-			matched := current && compatible != "" && compatible == keys.compatible && keys.full == w.savedKey && !prev.unsettled && !forceDecode
+			matched := current && compatible != "" && compatible == keys.compatible && keys.full == w.savedKey && !prev.unsettled && !prev.idleRefresh && !forceDecode
 			m.mu.Unlock()
 			if !current {
 				cancel()
@@ -472,6 +517,11 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 			m.mu.Lock()
 			defer m.mu.Unlock()
 			return !m.closed && epoch == w.epoch
+		}
+		if !forceDecode && keys.full != "" && keys.full == retryKey && prev.encoderAnswers != nil && (playRequested(ctx) || epoch == w.quietEpoch) {
+			ctx = context.WithValue(ctx, encoderAnswersKey{}, prev.encoderAnswers)
+		} else {
+			retryDelay = time.Second
 		}
 		next, err := m.detectHardwareWhenIdle(ctx, cfg, prev, forceDecode, isCurrent)
 		if left, limited := quietOverdue(ctx); limited && left <= 0 && (next == nil || next.unsettled) {
@@ -518,6 +568,9 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 					notify = true
 				}
 				w.attempt = nil
+				if w.hurried {
+					w.lastPlayCheck = time.Now()
+				}
 				m.detecting.Store(false)
 			}
 			m.mu.Unlock()
@@ -536,7 +589,13 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 		if !m.closed && epoch == w.epoch {
 			w.doneEpoch = epoch
 			w.attempt = nil
-			old := m.state.Swap(next)
+			old := prev
+			if next != prev {
+				old = m.state.Swap(next)
+			}
+			if w.hurried {
+				w.lastPlayCheck = time.Now()
+			}
 			m.detecting.Store(false)
 			if next.detectErr == "" {
 				if keys.full != "" {
@@ -563,6 +622,17 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 			continue
 		}
 
+		retryAt = time.Time{}
+		retryKey = keys.full
+		if retryKey != "" && next.encoderAnswers != nil {
+			// A temporary refusal can outlast the first few seconds.
+			// Keep asking only while idle and reuse every settled answer.
+			retryAt = time.Now().Add(retryDelay)
+			retryDelay = min(2*retryDelay, 5*time.Minute)
+		}
+		if next == prev {
+			continue
+		} // unchanged retry, still completed and backed off
 		if previews := m.seekPreviews.Load(); previews != nil && next.ffmpeg != "" {
 			previews.SetFFmpeg(next.ffmpeg)
 		}
@@ -613,6 +683,8 @@ func (m *Manager) waitHardwareChecksIdle(ctx context.Context) bool {
 		case <-ctx.Done():
 			timer.Stop()
 			return false
+		case <-playNow(ctx):
+			timer.Stop()
 		case <-timer.C:
 		}
 	}
@@ -783,6 +855,8 @@ func losesEncoders(now *hardwareState, next []*hardwareState) bool {
 
 var errGraphicsBusy = errors.New("transcode: viewers kept the graphics card busy")
 
+type encoderAnswersKey struct{}
+
 func (m *Manager) detectHardware(ctx context.Context, cfg config.Transcode, prev *hardwareState, initial, forceDecode bool) (*hardwareState, error) {
 	// The first detection of a deferred manager: nothing probed to carry
 	// over, and a failure keeps the executables it found.
@@ -826,8 +900,15 @@ func (m *Manager) detectHardware(ctx context.Context, cfg config.Transcode, prev
 	feat.goos = f.goos
 	// FFmpeg build identity: detects the patched segment-clock encoder, independent of client frontend.
 	feat.jellyfinSegmentClock = strings.Contains(strings.ToLower(version), "jellyfin")
+	// Only a worker retry with a known matching hardware and tools key
+	// carries answers. Keep routine probe chatter out of the normal log.
+	log := m.log
+	retry := ctx.Value(encoderAnswersKey{}) != nil && prev != nil && prev.ffmpeg == ffmpeg && prev.version == version
+	if retry {
+		log = slog.New(slog.DiscardHandler)
+	}
 	if !feat.hasEncoder("libx264") {
-		m.log.Warn("ffmpeg has no libx264; CPU transcoding unavailable", "ffmpeg", ffmpeg)
+		log.Warn("ffmpeg has no libx264; CPU transcoding unavailable", "ffmpeg", ffmpeg)
 	}
 	mode := cfg.HWAccel
 	if !m.opts.detectHW {
@@ -841,10 +922,18 @@ func (m *Manager) detectHardware(ctx context.Context, cfg config.Transcode, prev
 		runner:        runner,
 		ffmpeg:        ffmpeg,
 		goos:          f.goos,
-		log:           m.log,
+		log:           log,
 		statDevice:    statDev,
 		renderDevices: m.opts.renderDevices,
 		vendor:        m.opts.gpuVendor,
+	}
+	if graphics && m.opts.hardwareCachePath != "" {
+		previous, _ := ctx.Value(encoderAnswersKey{}).(map[string]string)
+		if prev == nil || prev.ffmpeg != ffmpeg || prev.version != version {
+			previous = nil
+		}
+		detector.checks = &encoderChecks{answers: map[string]string{}}
+		maps.Copy(detector.checks.answers, previous)
 	}
 	if !graphics {
 		feat = feat.withoutHardwareFilters()
@@ -889,7 +978,7 @@ func (m *Manager) detectHardware(ctx context.Context, cfg config.Transcode, prev
 					return nil, ctx.Err()
 				}
 				videoEncoderUnavailable = true
-				m.log.Warn("CPU video encoder failed its startup check", "err", err)
+				log.Warn("CPU video encoder failed its startup check", "err", err)
 			}
 		}
 	}
@@ -908,6 +997,9 @@ func (m *Manager) detectHardware(ctx context.Context, cfg config.Transcode, prev
 		inventory = []core.HWAccel{hw}
 	}
 	doviTool, _ := f.find("dovi_tool", "", filepath.Dir(ffmpeg))
+	checks := detector.checks
+	detector.checks = nil // never memoize later format checks
+	detector.log = m.log
 	var states []*hardwareState
 	for _, device := range inventory {
 		var previous *hardwareState
@@ -953,11 +1045,30 @@ func (m *Manager) detectHardware(ctx context.Context, cfg config.Transcode, prev
 	found := func(name string) bool {
 		return slices.ContainsFunc(states, func(device *hardwareState) bool { return device.hw.Name == name })
 	}
-	st.unsettled = cutShort.Load() || feat.probeDetail != "" || videoEncoderUnavailable ||
+	if checks != nil && checks.open {
+		st.encoderAnswers = checks.answers
+		st.retryEncoder = checks.encoderOpen && hw.Name == AccelNone
+	}
+	st.unsettled = st.encoderAnswers != nil || cutShort.Load() || feat.probeDetail != "" || videoEncoderUnavailable ||
 		graphics && (found(AccelNone) || st.configuredEncoderFamily != "" && !found(st.configuredEncoderFamily))
+	if retry && sameOpenCheck(prev, st) {
+		st.closeExcept(prev)
+		return prev, nil
+	}
 	m.log.Info("transcoder ready", "ffmpeg", ffmpeg, "ffprobe", ffprobe, "version", version,
 		"hwaccel", hw.Name, "encoders", hw.Encoders, "devices", len(states), "tempDir", m.tempDir)
 	return st, nil
+}
+
+func sameOpenCheck(old, next *hardwareState) bool {
+	if next.encoderAnswers == nil || !maps.Equal(old.encoderAnswers, next.encoderAnswers) ||
+		old.retryEncoder != next.retryEncoder || old.reason != next.reason || old.videoEncoderUnavailable != next.videoEncoderUnavailable ||
+		old.ffprobe != next.ffprobe || old.doviTool != next.doviTool || old.detectErr != "" {
+		return false
+	}
+	return slices.EqualFunc(old.devices(), next.devices(), func(a, b *hardwareState) bool {
+		return reflect.DeepEqual(a.hw, b.hw) && reflect.DeepEqual(saveHardwareFeatures(a.feat), saveHardwareFeatures(b.feat))
+	})
 }
 
 func (m *Manager) makeHardwareState(ctx context.Context, detector hwDetector, ffprobe, version string, feat features, hw core.HWAccel, prev *hardwareState, initial, forceDecode bool, restored *cachedHardwareDevice) *hardwareState {
@@ -968,7 +1079,9 @@ func (m *Manager) makeHardwareState(ctx context.Context, detector hwDetector, ff
 	}
 	if hw.Name == AccelNVENC && restored == nil {
 		feat.cudaP010ToneMap = probeCUDAP010(ctx, detector, hw, feat)
-		m.log.Info("CUDA P010 tone-map probe", "available", feat.cudaP010ToneMap)
+		if ctx.Value(encoderAnswersKey{}) == nil {
+			m.log.Info("CUDA P010 tone-map probe", "available", feat.cudaP010ToneMap)
+		}
 	}
 	useDecodeCache := initial || prev == nil
 	if !initial && prev != nil {
@@ -1046,6 +1159,9 @@ func (m *Manager) makeHardwareState(ctx context.Context, detector hwDetector, ff
 		m.loadHardwareMeasurements(ctx, st, decode)
 	}
 
+	if ctx.Value(encoderAnswersKey{}) != nil {
+		return st
+	}
 	m.log.Info("ffmpeg features", "ffmpeg", ffmpeg, "version", version,
 		"filters", featureLine(st.feat), "encoders", encoderLine(st.feat),
 		"filtersProbed", st.feat.filtersProbed, "probe", probeState(st.feat))

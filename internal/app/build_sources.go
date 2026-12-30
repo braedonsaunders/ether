@@ -208,6 +208,11 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	}, DB: a.db, Logger: log.With("component", "debrid"), OnChange: a.publishDashboard, Events: a.eventBus, InstallID: installID, ProviderLinkKey: a.cfg.DerivedKey("debrid-provider-link/v1")})
 	// Own the writer even if startup ends before the plugin runtime is built.
 	a.closers = append(a.closers, a.shutdownCloser("debrid workers", "services", a.debrid.Close))
+	if len(cfg.Debrid.Providers) > 0 {
+		if err := a.problemsService().RestorePlanRefusals(ctx, a.debrid); err != nil {
+			log.Warn("read open account refusals", "err", err)
+		}
+	}
 	// Keep adds by provider kind and topology, fixed for the process: a
 	// move into a cluster restarts it.
 	a.debrid.ActivateKeep(a.clustered())
@@ -332,7 +337,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 			return sceneNumbers.Lookup(ctx, req, func() (core.EpisodeLayout, error) { return a.catalog.ReleaseEpisodeLayout(ctx, show) })
 		}
 	}, SeasonSplits: a.catalog.FetchSeasonParts, StoredSeasonSplits: a.catalog.KnownSeasonParts, EpisodeNumbers: a.catalog.EpisodeNumbers, LocalSeasonSplit: a.catalog.LocalReleaseSeasonSplit, EpisodeIdentity: a.catalog.EpisodeIdentity, BroadcastEpisodes: a.catalog.BroadcastEpisodes, BroadcastTitles: a.catalog.BroadcastTitles, MovieTitleConflict: a.catalog.MovieTitleConflict, MovieNamesake: a.movieNamesake, SpecialTitles: a.cachedSpecialTitles, Now: parityClock(), PersistSearch: a.observeSearch, Discovered: a.discoveredReleases,
-		SavedVersionCandidates: a.savedVersionCandidates, FilmCopies: a.savedFilmCopies, EpisodeFacts: a.catalog.EpisodeFacts, EpisodesByDate: a.episodesByDate, FilmNamesakes: a.catalog.FilmNamesakes, FilmShown: a.filmShown, OtherFilmNamed: a.catalog.OtherFilmNamed, BeginObservation: a.beginReleaseObservation, Invalidated: a.invalidateRelease, CopyFailuresForgotten: a.copyFailuresForgotten, SeriesYearConflict: a.seriesYearConflict, ReleaseTitleIDs: releaseTitleIDs, VerifyTitleIDs: verifyTitleIDs, SeriesNamesake: a.seriesNamesake, AnimeCour: animeCour, AnimeIDs: animeIDs, LibraryProfiles: a.libProfiles, UsenetServing: usenetServing, BeginNZBOpening: beginNZBOpening, Logger: log.With("component", "resolver")})
+		SavedVersionCandidates: a.savedVersionCandidates, FilmCopies: a.savedFilmCopies, EpisodeFacts: a.catalog.EpisodeFacts, EpisodesByDate: a.episodesByDate, FilmNamesakes: a.catalog.FilmNamesakes, FilmShown: a.filmShown, OtherFilmNamed: a.catalog.OtherFilmNamed, BeginObservation: a.beginReleaseObservation, Invalidated: a.invalidateRelease, SeriesYearConflict: a.seriesYearConflict, ReleaseTitleIDs: releaseTitleIDs, VerifyTitleIDs: verifyTitleIDs, SeriesNamesake: a.seriesNamesake, AnimeCour: animeCour, AnimeIDs: animeIDs, LibraryProfiles: a.libProfiles, UsenetServing: usenetServing, BeginNZBOpening: beginNZBOpening, Logger: log.With("component", "resolver")})
 	a.resolver.SetSourceSignals(a.debrid)
 	a.startRechecker(ctx, cfg.Server.NodeRoles)
 	a.closers = append(a.closers, func() {

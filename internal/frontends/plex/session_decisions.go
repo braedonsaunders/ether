@@ -60,7 +60,7 @@ func (s *Server) admitStart(w http.ResponseWriter, r *http.Request) *http.Reques
 	if pr == nil || pr.User == nil {
 		return r // lockPlaybackRequest answers 401
 	}
-	p, err := s.parsePlayRequest(r)
+	p, err := s.parseStartRequest(r)
 	if err != nil {
 		return r // the start's own parse answers 400
 	}

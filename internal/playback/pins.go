@@ -349,12 +349,15 @@ func (m *Manager) selectPins(cands map[string]*pinCandidate, now time.Time, maxA
 	_, budget := m.deps.Cache.Usage()
 	limit := budget / 100 * int64(percent)
 	sizer, _ := m.deps.Cache.(releaseSizer)
+	kept, _ := m.deps.Cache.(interface{ KeptBytes(string, ...int) int64 })
 	desired := make(map[string]bool, len(list))
 	var used int64
 	for _, c := range list {
 		if budget > 0 {
 			size := c.size
-			if sizer != nil {
+			if kept != nil {
+				size = kept.KeptBytes(c.id)
+			} else if sizer != nil {
 				size = sizer.ReleaseBytes(c.id)
 			}
 			if used+size > limit {

@@ -7,6 +7,9 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/events"
 )
 
 // Problem types.
@@ -23,6 +26,7 @@ const (
 	TypeIndexerFailing       = "indexer.failing"
 	TypeIndexerBudget        = "indexer.budget"
 	TypeIndexerRateLimited   = "indexer.rate_limited"
+	TypeIndexerAccount       = "indexer.account"
 	TypeProviderAuth         = "provider.auth"
 	TypeProviderOutage       = "provider.outage"
 	TypeProviderQuota        = "provider.quota"
@@ -153,6 +157,8 @@ var (
 	budgetSummaryBare       = def("indexer.budget.summary_no_limit", "{name} has used up what it allows in a day. Ether won't use it again until the limit resets.")
 	indexerFailingSummary   = def("indexer.failing.summary", "Many requests to {name} failed in a short time. Its address, key or account may need attention.")
 	indexerFailingStatus    = def("indexer.failing.summary_status", "Many requests to {name} failed in a short time. It answered with error {status}. Its address, key or account may need attention.")
+	indexerAccountWords     = def("indexer.account.summary_words", "{name} answered: “{words}”. Ether asks it again now and then, and at once when you change its key or address or press Test.")
+	indexerAccountSummary   = def("indexer.account.summary", "{name} doesn't accept the key or account Ether uses there. Ether asks it again now and then, and at once when you change its key or address or press Test.")
 	saturatedSummary        = def("provider.saturated.summary", "Every connection your {name} plan allows ({max}) was busy, so some video had to wait.")
 	saturatedSummaryBare    = def("provider.saturated.summary_no_max", "Every connection your {name} plan allows was busy, so some video had to wait.")
 	debridSummary           = defN("provider.debrid_failed.summary", "{name} couldn't get {count} title ready to play.", "{name} couldn't get {count} titles ready to play.")
@@ -204,11 +210,16 @@ var (
 	recordedOn              = def("recorded.headline_device", "You recorded a problem on {name}")
 	serverErrorSummary      = defN("server.error.summary", "Ether logged this error {count} time: {message}", "Ether logged this error {count} times: {message}")
 	rateLimitExplanation    = def("indexer.rate_limited.summary", "{name} refused requests because too many arrived too quickly.")
-	rateLimitSummary        = def("source.rate_limit.summary", "{name} asked Ether to slow down. Ether will try this account again at {time}.")
-	throttledSummary        = defN("provider.throttled.summary", "{name} refused requests because too many arrived too quickly, so {count} Play couldn't start.", "{name} refused requests because too many arrived too quickly, so {count} Plays couldn't start.")
-	rejectedSummary         = defN("playback.releases_rejected.summary", "Ether found versions of {name}, but none of them matched, so {count} Play couldn't start.", "Ether found versions of {name}, but none of them matched, so {count} Plays couldn't start.")
-	genericHeadline         = def("generic.headline", "Something needs attention")
-	genericSummary          = def("generic.summary", "Ether noticed something going wrong.")
+	// The provider quota sentences double for an indexer whose limit
+	// is reached (document 500/501): they claim no speed and no day,
+	// and they already exist in every language.
+	allowanceHeadline = def("provider.quota.headline", "{name} ran out of its allowance")
+	allowanceSummary  = def("provider.quota.summary", "Your {name} account has used everything its plan allows for now.")
+	rateLimitSummary  = def("source.rate_limit.summary", "{name} asked Ether to slow down. Ether will try this account again at {time}.")
+	throttledSummary  = defN("provider.throttled.summary", "{name} refused requests because too many arrived too quickly, so {count} Play couldn't start.", "{name} refused requests because too many arrived too quickly, so {count} Plays couldn't start.")
+	rejectedSummary   = defN("playback.releases_rejected.summary", "Ether found versions of {name}, but none of them matched, so {count} Play couldn't start.", "Ether found versions of {name}, but none of them matched, so {count} Plays couldn't start.")
+	genericHeadline   = def("generic.headline", "Something needs attention")
+	genericSummary    = def("generic.summary", "Ether noticed something going wrong.")
 )
 
 // recordedSummaries say what the owner recorded, by the category they picked.
@@ -289,7 +300,20 @@ func problemHeadline(r *record) text {
 	return result
 }
 
+var planHeadline = def("provider.auth.plan.headline", "{name} refuses because of your plan")
+var planSummary = def("provider.auth.plan.summary", "{name} no longer accepts requests from this account. The plan may have run out, or it doesn't include this. Renew or upgrade it with {name}; nothing needs changing in Ether.")
+
+func planRefused(r *record) bool {
+	return r.Type == TypeProviderAuth && r.Facts["authReason"] == events.ProviderAuthPlan
+}
+
 func displayedSpec(r *record) spec {
+	if planRefused(r) {
+		sp := specFor(r.Type)
+		sp.headline, sp.summary = fixed(planHeadline), fixed(planSummary)
+		sp.fixes = []fixSpec{link(fixDebridSettings, providerHref)}
+		return sp
+	}
 	if r.Type == TypeIndexerOutage && r.Facts["requestFailure"] != "" && r.Facts["paused"] == "" {
 		return specFor(TypeIndexerFailing)
 	}
@@ -459,6 +483,12 @@ var catalog = map[string]spec{
 		alreadyDone: []template{def("indexer.rate_limited.done.waited", "Waited before asking again")},
 		fixes:       []fixSpec{link(fixIndexerUsage, "/sources/usage")},
 	},
+	TypeIndexerAccount: {severity: Warning,
+		headline:    fixed(def("indexer.account.headline", "{name} refuses Ether's account")),
+		summary:     withFact(indexerAccountWords, indexerAccountSummary, "words", "words"),
+		alreadyDone: []template{def("indexer.account.done.stopped", "Stopped searching and downloading from this indexer"), doneOtherIndexers},
+		fixes:       []fixSpec{link(fixIndexerSettings, "/sources/indexers")},
+	},
 	TypeProviderAuth: {severity: Critical,
 		headline:    fixed(def("provider.auth.headline", "{name} rejected Ether's sign-in")),
 		summary:     fixed(def("provider.auth.summary", "{name} won't accept the saved account details, so nothing can be played through it. The password or key may have changed, or the account may have expired.")),
@@ -472,8 +502,8 @@ var catalog = map[string]spec{
 		fixes:       []fixSpec{link(fixProviderSettings, providerHref)},
 	},
 	TypeProviderQuota: {severity: Warning, quiet: 24 * time.Hour,
-		headline:    fixed(def("provider.quota.headline", "{name} ran out of its allowance")),
-		summary:     fixed(def("provider.quota.summary", "Your {name} account has used everything its plan allows for now.")),
+		headline:    fixed(allowanceHeadline),
+		summary:     fixed(allowanceSummary),
 		alreadyDone: []template{doneOtherProviders},
 		fixes:       []fixSpec{link(fixProviderSettings, providerHref)},
 	},
@@ -888,14 +918,15 @@ func (s *Service) fixesFor(r *record) []Fix {
 		switch href {
 		case providerHref:
 			href = "/sources/usenet"
-			if strings.Contains(strings.ToLower(r.Facts["kind"]), "debrid") {
-				href = "/sources/debrid?provider=" + url.QueryEscape(r.Subject.ID)
+			kind := strings.ToLower(r.Facts["kind"])
+			if _, ok := debrid.LookupKind(kind); ok || strings.HasPrefix(kind, "plugin:") {
+				href = "/sources/debrid"
 			}
 		case flowHref:
 			href = "/flows/" + url.PathEscape(r.Subject.ID)
 		}
-		if r.Type == TypeDebridFailed && href == "/sources/debrid" {
-			href += "?provider=" + url.QueryEscape(r.Subject.ID)
+		if href == "/sources/debrid" && r.Subject.Kind == "provider" {
+			href += "?providerId=" + url.QueryEscape(r.Subject.ID)
 		}
 		if r.Type == TypePluginHealth && href == "/plugins" {
 			href += "?plugin=" + url.QueryEscape(r.Subject.ID)
@@ -923,6 +954,9 @@ func plural(n int, one, many string) string {
 }
 
 func throttleSummary(r *record) text {
+	if code := r.Facts["documentCode"]; code == "500" || code == "501" {
+		return allowanceSummary.with("name", r.Subject.Name)
+	}
 	if r.Status == StatusOpen {
 		if until, err := time.Parse(time.RFC3339Nano, r.Facts[throttleRetryAt]); err == nil {
 			return rateLimitSummary.with("name", r.Subject.Name, "time", throttleRetryTime(until))
@@ -943,6 +977,9 @@ var (
 )
 
 func indexerThrottleHeadline(r *record) text {
+	if code := r.Facts["documentCode"]; code == "500" || code == "501" {
+		return allowanceHeadline.with("name", r.Subject.Name)
+	}
 	headline := throttleHeadline
 	if r.Status == StatusOpen && r.Affected.Plays == 0 {
 		headline = repeatedIndexerThrottleHeadline

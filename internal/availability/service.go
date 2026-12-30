@@ -175,6 +175,7 @@ type Service struct {
 	filmsInReview        bool                         // guarded by runMu
 	reviewPolicy         string                       // of filmsReviewed; guarded by runMu
 	stampsCarried        bool                         // guarded by runMu
+	restedBy             string                       // guarded by runMu, the settings copies rest by
 	stampsWait           time.Time                    // how long checks wait for a source; guarded by runMu
 	lastReviewPolicy     string                       // by which every film has been judged; guarded by runMu
 	datesLate            int                          // answers of TMDB waited for in vain in this cycle; guarded by runMu
@@ -562,6 +563,22 @@ func (s *Service) needsPlayableGate(t core.Title, now time.Time, cfg config.Avai
 	}
 }
 
+// uncheckedRest is how long a copy that needs no check rests. Each look writes its row,
+// and a server can hold tens of thousands. Only another date of the title can bring the
+// need back: a change of the settings looks at every copy again (wakeRested).
+func uncheckedRest(t core.Title, now time.Time) time.Duration {
+	if !t.IsReleased(now) {
+		if out := t.Released.Sub(now); out > 0 {
+			return min(max(out, time.Minute), positiveCheckAge)
+		}
+		return positiveCheckAge
+	}
+	if now.Sub(t.Released) > 180*24*time.Hour {
+		return 24 * time.Hour
+	}
+	return positiveCheckAge
+}
+
 func (s *Service) verifyTitle(ctx context.Context, key core.RatingKey, now time.Time) (*core.Title, error) {
 	t, err := s.d.Catalog.CachedTitle(ctx, key)
 	if err == nil && t != nil {
@@ -883,6 +900,9 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 		}
 	}
 	if verify && s.checksEnabled(cfg) {
+		if err := s.wakeRested(ctx, cfg); err != nil && !benign(err) {
+			s.log.Warn("resting copies wait for the changed settings", "error", err)
+		}
 		if err := s.verify(ctx); err != nil && !benign(err) {
 			return err
 		}
@@ -899,6 +919,7 @@ type queued struct {
 	checkAt                         int64
 	checkResult, checkScope         string
 	firstSeen                       int64
+	lastAttempt                     int64 // when it was last checked
 	invalidated                     bool
 	recovery                        bool
 	waiting                         bool // a title that isn't shown before this check
@@ -1067,7 +1088,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
  SELECT * FROM ranked WHERE recovery ORDER BY queue_priority DESC,last_title_attempt,first_seen DESC,rating_key LIMIT ?
  )
  SELECT work.id,work.rating_key,work.source_id,work.generation,release.payload,work.policy,work.attempts,
-        work.revision,work.check_at,work.check_result,work.check_scope,work.invalidated,work.recovery,work.first_seen
+        work.revision,work.check_at,work.check_result,work.check_scope,work.invalidated,work.recovery,work.first_seen,release.last_attempt_at
  FROM (SELECT * FROM current_batch UNION ALL SELECT * FROM recovery_batch) AS work
  JOIN availability_releases AS release ON release.id=work.id AND release.rating_key=work.rating_key AND release.source_id=work.source_id
  ORDER BY work.recovery,work.shown,work.queue_priority DESC,work.last_title_attempt,work.first_seen DESC,work.rating_key`, args...)
@@ -1078,7 +1099,7 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 	var currentScanned, recoveryScanned int
 	for rows.Next() {
 		var q queued
-		if err = rows.Scan(&q.id, &q.key, &q.source, &q.generation, &q.raw, &q.policy, &q.attempts, &q.revision, &q.checkAt, &q.checkResult, &q.checkScope, &q.invalidated, &q.recovery, &q.firstSeen); err != nil {
+		if err = rows.Scan(&q.id, &q.key, &q.source, &q.generation, &q.raw, &q.policy, &q.attempts, &q.revision, &q.checkAt, &q.checkResult, &q.checkScope, &q.invalidated, &q.recovery, &q.firstSeen, &q.lastAttempt); err != nil {
 			rows.Close()
 			return false, err
 		}
@@ -1159,11 +1180,11 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 		t = s.withReleaseDates(parent, t, nowTime)
 		// Only content-addressed torrents can be checked across generations.
 		// An old grab or stream link still needs a current descriptor.
-		canCheck := !titleChecked && (cfg.Verify || s.needsPlayableGate(*t, nowTime, cfg)) &&
-			(t.IsReleased(nowTime) || t.Type == core.TypeEpisode) &&
-			s.usable(protocol) && !unverifiableHTTPStream(r, protocol) &&
+		checkable := s.usable(protocol) && !unverifiableHTTPStream(r, protocol) &&
 			(protocol != core.ProtocolTorrent || r.InfoHash != "" && s.hasTorrentCacheCheck()) &&
 			(!olderGeneration || protocol == core.ProtocolTorrent)
+		canCheck := checkable && !titleChecked && (cfg.Verify || s.needsPlayableGate(*t, nowTime, cfg)) &&
+			(t.IsReleased(nowTime) || t.Type == core.TypeEpisode)
 		metered := protocol != core.ProtocolHTTP && protocol != core.ProtocolTorrent
 		// A film or an episode with a real copy that isn't shown yet is checked at
 		// once, outside the daily allowance.
@@ -1194,7 +1215,12 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 			continue
 		}
 		if !canCheck {
-			if err := s.deferObservation(parent, q, policy, now+3600); err != nil {
+			rest := uncheckedRest(*t, nowTime)
+			if titleChecked || !checkable {
+				rest = max(rest, positiveCheckAge)
+			}
+			rest = q.restFor(rest, nowTime)
+			if err := s.deferObservation(parent, q, policy, nowTime.Add(rest).Unix()); err != nil {
 				return false, err
 			}
 			continue
@@ -1212,7 +1238,17 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 			}
 		}
 		if budgetFull && metered && !waiting {
-			if err := s.deferObservation(parent, q, policy, now+3600); err != nil {
+			// The day's allowance is given out bit by bit: a new title takes the
+			// next one within the hour, a check of an old one can wait.
+			rest := time.Hour
+			if !s.needsPlayableGate(*t, nowTime, cfg) {
+				rest = positiveCheckAge
+			}
+			if used >= int64(cfg.Checks) {
+				rest = min(positiveCheckAge, nowTime.UTC().Truncate(24*time.Hour).Add(24*time.Hour).Sub(nowTime))
+			}
+			rest = q.restFor(rest, nowTime)
+			if err := s.deferObservation(parent, q, policy, nowTime.Add(rest).Unix()); err != nil {
 				return false, err
 			}
 			continue

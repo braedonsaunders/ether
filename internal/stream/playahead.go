@@ -556,6 +556,7 @@ func (s *source) playAheadFetchOpts(ctx context.Context, c *cursor, parallel int
 	return rangeOpts{
 		parallel: parallel, meter: &s.meter, tally: tally, drain: true, failFast: true,
 		missing: func(begin, end int64) bool { return s.reportReadAheadGap(ctx, c, begin, end) },
+		hold:    func(off int64) bool { return s.holdsBack(c, off) },
 	}
 }
 

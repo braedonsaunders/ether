@@ -398,7 +398,7 @@ func TestPersistedProbeOldFactsVersionReprobesAndUpgrades(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
 		t.Fatal(err)
 	}
-	rec.FactsVersion = core.ProbeFactsVersion - 1
+	rec.FactsVersion = 13 // older than what still holds for any container
 	rec.Info.FormatStartTime = nil
 	oldRaw, err := json.Marshal(rec)
 	if err != nil {

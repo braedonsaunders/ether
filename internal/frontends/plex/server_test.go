@@ -34,7 +34,33 @@ func decodeJSON(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 	if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
 		t.Fatalf("bad JSON: %v\n%s", err, rec.Body.String())
 	}
+	checkPlexImageTypes(t, v["MediaContainer"])
 	return v["MediaContainer"]
+}
+
+// Check Image children at every nesting level of decoded Plex responses.
+// The PMS browse captures include the five standard types below. Apple TV
+// also consumes coverArt for wide shelves (see rankedCoverArt).
+func checkPlexImageTypes(t *testing.T, value any) {
+	switch node := value.(type) {
+	case []any:
+		for _, child := range node {
+			checkPlexImageTypes(t, child)
+		}
+	case map[string]any:
+		images, _ := node["Image"].([]any)
+		for _, raw := range images {
+			image, _ := raw.(map[string]any)
+			switch image["type"] {
+			case "coverPoster", "background", "backgroundSquare", "snapshot", "clearLogo", "coverArt":
+			default:
+				t.Errorf("unsupported Plex Image type %q", image["type"])
+			}
+		}
+		for _, child := range node {
+			checkPlexImageTypes(t, child)
+		}
+	}
 }
 
 func TestAuth(t *testing.T) {

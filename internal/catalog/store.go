@@ -1371,6 +1371,7 @@ func placeholders(n int) string {
 }
 
 type upsertOpts struct {
+	softcore bool
 	// An import stamps detail freshness when it changes the title. A live
 	// metadata fetch also renews freshness when it confirms existing data.
 	detailImport  bool
@@ -1611,6 +1612,8 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 		return err
 	}
 	defer leave()
+	var marked func()
+	wrote := c.writingRows()
 	err = c.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if postgres {
 			if err := lockUpsertShows(ctx, tx, items, aliasLocks); err != nil {
@@ -1691,6 +1694,7 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 			}
 			it := items[i]
 			o := it.o
+			c.applyMark(&it.t, &o)
 			o.joins = joins
 			if orderedCredits != nil {
 				o.orderedCredits = &orderedCredits[i]
@@ -1784,6 +1788,9 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 				return err
 			}
 		}
+		if marked, err = c.storeMarks(ctx, tx, itemMarkKeys(items)); err != nil {
+			return err
+		}
 		aliases, err = c.reconcilePackedWrites(ctx, tx, packedKeys, &aliasLocks)
 		if err != nil {
 			return err
@@ -1801,6 +1808,10 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 		return nil
 	})
 	leave()
+	if err == nil {
+		marked()
+		wrote(itemMarkKeys(items)...)
+	}
 	if err != nil {
 		return err
 	}
@@ -1979,7 +1990,7 @@ func prepareTitleUpsert(t core.Title, o upsertOpts, now int64) (preparedTitleUps
 		detailInt = 1
 	}
 
-	t.EnforcementRating = contentrating.EffectiveEnforcement(t.EnforcementRating, t.ContentRating, t.Adult, t.Keywords)
+	t.EnforcementRating = contentrating.EffectiveEnforcement(t.EnforcementRating, t.ContentRating, t.Adult && !o.softcore, t.Keywords)
 	rank := titleRatingRank(t.ContentRating, t.EnforcementRating)
 
 	homeInt := 0

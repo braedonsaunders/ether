@@ -346,21 +346,22 @@ type remoteSession struct {
 	session  frontend.Session
 	node     string
 	sourceID string
+	sequence string
 }
 
 func (c clusterStore) list(ctx context.Context, cutoff time.Time, live map[string]bool) ([]remoteSession, error) {
-	rows, err := c.db.QueryContext(ctx, `SELECT node_id,user_id,data,protocol,device_data,static_read FROM plex_sessions WHERE node_id<>? AND protocol IS NOT NULL AND active IN (1,2,3) AND updated_at>=?`, c.node, cutoff.UnixMilli())
+	rows, err := c.db.QueryContext(ctx, `SELECT node_id,user_id,data,protocol,device_data,static_read,COALESCE(report_sequence,'') FROM plex_sessions WHERE node_id<>? AND protocol IS NOT NULL AND active IN (1,2,3) AND updated_at>=?`, c.node, cutoff.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []remoteSession
 	for rows.Next() {
-		var node, data, protocol string
+		var node, data, protocol, sequence string
 		var device sql.NullString
 		var viewer int64
 		var staticRead int
-		if err := rows.Scan(&node, &viewer, &data, &protocol, &device, &staticRead); err != nil {
+		if err := rows.Scan(&node, &viewer, &data, &protocol, &device, &staticRead, &sequence); err != nil {
 			return nil, err
 		}
 		if live != nil && !live[node] {
@@ -376,7 +377,7 @@ func (c clusterStore) list(ctx context.Context, cutoff time.Time, live map[strin
 		if e.MultiviewGroup != "" {
 			sess.Multiview = &frontend.MultiviewTarget{GroupID: e.MultiviewGroup, Tile: e.MultiviewTile}
 		}
-		out = append(out, remoteSession{node: node, sourceID: e.SourceID, session: sess})
+		out = append(out, remoteSession{node: node, sourceID: e.SourceID, session: sess, sequence: sequence})
 	}
 	return out, rows.Err()
 }

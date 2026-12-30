@@ -168,6 +168,12 @@ func (m *Manager) distributedRefusal(st *hardwareState, req core.HLSRequest) str
 		if a := findStream(req.Info, decision.AudioStream, "audio"); a != nil && !decision.AudioCopy && (!distributedDecoder(f, a.Codec) || !f.hasFilter("aresample")) {
 			return "decoder for the sound"
 		}
+		if MuxedSourceSubtitle(req.Info, decision, proto) {
+			track := findStream(req.Info, decision.SubtitleStream, "subtitle")
+			if matroskaSubtitleCodec(track.Codec) != "copy" && !distributedDecoder(f, track.Codec) {
+				return "subtitle format"
+			}
+		}
 		spec := runSpec{Info: req.Info, Decision: decision, Protocol: proto, Start: req.StartOffset, SegDur: req.SegmentDuration, Accel: st.hw, Features: f, Dir: "distributed-plan", Playlist: "index.m3u8", InitName: "init.mp4"}
 		if v := req.Info.Video(); v != nil && !decision.VideoCopy {
 			if planVideo(spec, v).err != nil {

@@ -882,6 +882,9 @@
                       "identify": {
                         "type": "boolean"
                       },
+                      "library": {
+                        "type": "boolean"
+                      },
                       "links": {
                         "items": {
                           "type": "string"
@@ -994,6 +997,17 @@
                       },
                       "icon": {
                         "type": "string"
+                      },
+                      "keptOnly": {
+                        "properties": {
+                          "setting": {
+                            "type": "string"
+                          },
+                          "value": {
+                            "type": "string"
+                          }
+                        },
+                        "type": "object"
                       },
                       "name": {
                         "type": "string"

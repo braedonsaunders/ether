@@ -544,6 +544,8 @@ function defaultConfig(remoteBudgetDemo = false): EtherConfig {
       vaapiDevice: "",
       tempDir: "/tmp/ether-transcode",
       maxTranscodes: 2,
+      seekPreviews: true,
+      seekPreviewsAhead: true,
       pauseReleaseMinutes: 15,
       throttleSeconds: 0,
       remoteMaxBitrateKbps: 8000,
@@ -2409,7 +2411,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
           label: "Real-Debrid",
           tokenUrl: "https://real-debrid.com/apitoken",
           blurb: "Stream torrents Real-Debrid already has.",
-          capabilities: { bulkCacheCheck: false, torrentList: true },
+          capabilities: { deliveryChoice: true, bulkCacheCheck: false, torrentList: true },
           allowed: true,
         },
         {
@@ -2436,7 +2438,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
           label: "AllDebrid",
           tokenUrl: "https://alldebrid.com/apikeys",
           blurb: "Stream torrents AllDebrid already has.",
-          capabilities: { bulkCacheCheck: false, torrentList: true },
+          capabilities: { deliveryChoice: true, bulkCacheCheck: false, torrentList: true },
           allowed: true,
         },
         {
@@ -2445,7 +2447,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
           label: "Premiumize",
           tokenUrl: "https://www.premiumize.me/account",
           blurb: "Stream torrents Premiumize already has.",
-          capabilities: { bulkCacheCheck: true, torrentList: false },
+          capabilities: { deliveryChoice: true, bulkCacheCheck: true, torrentList: false },
           allowed: true,
         },
         {
@@ -2470,7 +2472,12 @@ export function createFakeServer(opts: FakeOptions = {}) {
           kind: "debridge",
           label: "Debridge",
           blurb: "Stream torrents Debridge already has.",
-          capabilities: { bulkCacheCheck: true, torrentList: false, cacheVerdicts: true },
+          capabilities: {
+            deliveryChoice: true,
+            bulkCacheCheck: true,
+            torrentList: false,
+            cacheVerdicts: true,
+          },
           needsBaseUrl: true,
           allowed: true,
         },
@@ -5219,6 +5226,24 @@ export function createFakeServer(opts: FakeOptions = {}) {
       }
       return err(405, "method_not_allowed", "method not allowed");
     }
+    if (seg[1] === "cache" && !seg[2] && method === "GET") {
+      const GB = 1024 ** 3;
+      const rows = mockLibs
+        .filter((l) => !hydrateLib(l).ownFiles)
+        .map((l, n) => ({
+          id: Number(l.id),
+          name: l.name,
+          used: Math.round((l.source === "plugin" ? 1.4 : 61.5 / (n + 1)) * GB),
+          ...(l.source === "plugin" ? { files: { maxBytes: 2 * GB, ttlSeconds: 30 * 86400 } } : {}),
+        }));
+      const other = Math.round(2.2 * GB);
+      return json({
+        used: rows.reduce((sum, row) => sum + row.used, 0) + other,
+        budget: state.config.cache.budgetBytes,
+        other,
+        libraries: rows,
+      });
+    }
     const lib = mockLibs.find((l) => l.id === Number(seg[1]));
     if (!lib) return err(404, "not_found", "Library not found");
     hydrateLib(lib);
@@ -5407,10 +5432,10 @@ export function createFakeServer(opts: FakeOptions = {}) {
         return json({ libraryId: lib.id, used: 0, blobs: 0, maxBytes: 2147483648, ttlSeconds: 0 });
       return json({
         libraryId: lib.id,
-        used: 0,
-        blobs: 0,
+        used: Math.round(1.4 * 1024 ** 3),
+        blobs: 12,
         maxBytes: 2147483648,
-        ttlSeconds: 0,
+        ttlSeconds: 30 * 86400,
         sharedUsed: 0,
         sharedBlobs: 0,
         sharedCap: 10737418240,
@@ -7424,40 +7449,6 @@ export function createFakeServer(opts: FakeOptions = {}) {
       return json({ ok: true });
     }
     switch (route) {
-      case "GET /availability/titles":
-        return json([
-          {
-            key: "1",
-            title: "Ready Movie",
-            year: 2026,
-            theatrical: 1_760_000_000,
-            digital: 1_762_000_000,
-            code: "playable",
-            source: "Indexer One",
-          },
-          {
-            key: "2",
-            title: "Waiting Movie",
-            year: 2026,
-            theatrical: 1_761_000_000,
-            code: "waiting",
-          },
-          {
-            key: "3",
-            title: "Theatre Movie",
-            year: 2026,
-            theatrical: 1_762_500_000,
-            code: "theatrical",
-          },
-          {
-            key: "4",
-            title: "Quality Movie",
-            year: 2026,
-            theatrical: 1_760_500_000,
-            code: "quality",
-            reason: "cam",
-          },
-        ]);
       case "GET /availability/title/1":
         return json({ code: "playable" });
       case "GET /availability/summary":
@@ -7466,40 +7457,6 @@ export function createFakeServer(opts: FakeOptions = {}) {
           waiting: 34,
           lastChecked: Math.floor(Date.now() / 1000) - 300,
         });
-      case "GET /availability":
-        return json({
-          mode: state.config.availability?.verify
-            ? "checking"
-            : state.config.availability?.monitor
-              ? "monitoring"
-              : "off",
-          message: "Search results remain independent of source evidence.",
-          feeds: (state.config.indexers ?? [])
-            .filter((x) => x.enabled)
-            .map((x) => ({
-              id: x.id,
-              name: x.name,
-              protocol: x.protocol,
-              supported: true,
-              selected: true,
-              lastSync: 0,
-              gap: false,
-              message: "Ready to monitor",
-              matched: 0,
-            })),
-          usage: { feedRequests: 12 },
-          counts: {},
-          recent: [],
-          day: new Date().toISOString().slice(0, 10),
-          effort: state.config.availability?.effort || "normal",
-          effectiveFeedRequests: state.config.availability?.feedRequests ?? 100,
-          effectivePollMinutes: state.config.availability?.pollMinutes ?? 30,
-          effectiveMaxPages: state.config.availability?.maxPages ?? 3,
-        });
-      case "POST /availability/sync":
-        return state.config.availability?.monitor
-          ? json(null, 202)
-          : err(409, "disabled", "Enable release monitoring first");
       case "GET /web-player":
       case "POST /web-player":
       case "GET /me/web-player":
@@ -7622,8 +7579,6 @@ export function createFakeServer(opts: FakeOptions = {}) {
       case "PUT /stats/costs":
         saveCost(body as { kind: string; id: string; monthly: number; currency: string });
         return json({ ok: true });
-      case "GET /config/defaults":
-        return json(configDefaults);
       case "GET /config": {
         if (q.getAll("include").includes("defaults")) {
           return json({
@@ -9259,12 +9214,6 @@ export function createFakeServer(opts: FakeOptions = {}) {
       case "PATCH /cluster/live-tv": {
         liveTVNode = (body as { nodeId: string }).nodeId;
         return json({});
-      }
-      case "PATCH /cluster/node": {
-        const req = body as { weight?: number; draining?: boolean };
-        if (req.weight !== undefined) state.config.server.clusterWeight = req.weight;
-        if (req.draining !== undefined) nodePaused = req.draining;
-        return json({ weight: state.config.server.clusterWeight || 1, draining: nodePaused });
       }
       case "GET /cluster/settings":
         return json(

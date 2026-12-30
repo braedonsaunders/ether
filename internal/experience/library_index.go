@@ -610,6 +610,10 @@ func indexedBrowseQuery(library *Library, q frontend.ItemQuery) bool {
 		// A Movie+Series ask within one library still names only its root rows.
 		mixedRoots := containsMediaType(q.Types, library.Type) && (library.Type == core.TypeMovie || library.Type == core.TypeShow)
 		for _, typ := range q.Types {
+			// A recursive Movie,Episode count in a movie library can only match movies.
+			if mixedRoots && library.Type == core.TypeMovie && q.MediaBrowserTypes && q.Recursive && typ == core.TypeEpisode {
+				continue
+			}
 			if typ != library.Type && !(mixedRoots && (typ == core.TypeMovie || typ == core.TypeShow)) {
 				return false
 			}

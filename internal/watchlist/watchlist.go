@@ -201,6 +201,8 @@ type Service struct {
 	rssMu              sync.Mutex
 	rssClient          *http.Client
 	communityMu        sync.Mutex
+	traktMu            sync.Mutex
+	traktNotFound      map[traktWriteID]*traktNotFoundRecord
 	nextCheck          time.Time
 	gen                atomic.Uint64
 	friendsSyncRunning atomic.Bool

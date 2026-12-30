@@ -1561,7 +1561,7 @@ func TestOffcloudErrors(t *testing.T) {
 	f.limited = false
 	for body, want := range map[string]error{
 		`{"not_available":"premium"}`:              ErrAuth,
-		`{"error":"User not authorized"}`:          ErrAuth,
+		`{"error":"User not authorized"}`:          errBareForbidden,
 		`{"error":"Request not found"}`:            ErrGone,
 		`{"error":"Too many requests, slow down"}`: ErrRateLimited,
 		`{"error":"File removed due to DMCA"}`:     ErrBlocked,

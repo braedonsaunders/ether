@@ -9,7 +9,6 @@ import (
 )
 
 func TestNarrowsStartedDelivery(t *testing.T) {
-	info := core.MediaInfo{BitrateKbps: 6000, Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Width: 1920, Height: 800}}}
 	directPlay := core.Decision{Kind: core.DecisionDirectPlay}
 	directStream := core.Decision{Kind: core.DecisionRemux, VideoCopy: true}
 	encoded := core.Decision{Kind: core.DecisionTranscode, VideoCodec: "h264", MaxHeight: 720, BitrateKbps: 4000}
@@ -20,35 +19,30 @@ func TestNarrowsStartedDelivery(t *testing.T) {
 		prev core.DecideOptions
 		next core.DecideOptions
 		d    core.Decision
-		info core.MediaInfo
 		want bool
 	}{
 		// A Plex decision call offers direct play; the start request for the
 		// direct-stream answer drops it, under a cap that moved slightly.
-		{"start follows direct stream decision", both, core.DecideOptions{DirectStream: true, MaxBitrateKbps: 257567}, directStream, info, false},
-		{"direct play dropped after direct play", both, core.DecideOptions{DirectStream: true, MaxBitrateKbps: 259800}, directPlay, info, true},
-		{"direct stream dropped after stream-direct delivery", core.DecideOptions{DirectStream: true}, core.DecideOptions{}, directPlay, info, true},
-		{"direct stream dropped after direct stream", both, core.DecideOptions{MaxBitrateKbps: 259800}, directStream, info, true},
-		{"direct stream dropped after encode", both, core.DecideOptions{MaxBitrateKbps: 259800}, encoded, info, false},
-		{"bitrate below copied source", both, core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 5000}, directStream, info, true},
-		{"bitrate below encode", both, core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 3000}, encoded, info, true},
-		{"bitrate above encode", both, core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 5000}, encoded, info, false},
-		{"minor bitrate jitter on encode", core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 4000}, core.DecideOptions{DirectStream: true, MaxBitrateKbps: 3900}, encoded, info, false},
-		{"multi-audio remux uses decision bitrate not container aggregate", core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 40000}, core.DecideOptions{DirectStream: true, MaxBitrateKbps: 38000},
-			core.Decision{Kind: core.DecisionRemux, VideoCopy: true, BitrateKbps: 30640},
-			core.MediaInfo{BitrateKbps: 50000, Streams: info.Streams}, false},
-		{"missing container bitrate falls back to file size and duration", unlimited, core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 4000}, directPlay,
-			core.MediaInfo{Size: 9_000_000_000, Duration: 2 * time.Hour, Streams: info.Streams}, true},
-		{"unlimited to high bitrate cap above source", unlimited, core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 20000}, directStream, info, false},
-		{"height below copied source", both, core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 259800, MaxHeight: 720}, directStream, info, true},
-		{"height above copied source", both, core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 259800, MaxHeight: 1080}, directStream, info, false},
-		{"height below encode", both, core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 259800, MaxHeight: 480}, encoded, info, true},
-		{"height above encode", both, core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 259800, MaxHeight: 720}, encoded, info, false},
-		{"unchanged", both, both, directStream, info, false},
+		{"start follows direct stream decision", both, core.DecideOptions{DirectStream: true, MaxBitrateKbps: 257567}, directStream, false},
+		{"direct play dropped after direct play", both, core.DecideOptions{DirectStream: true, MaxBitrateKbps: 259800}, directPlay, true},
+		{"direct stream dropped after stream-direct delivery", core.DecideOptions{DirectStream: true}, core.DecideOptions{}, directPlay, true},
+		{"direct stream dropped after direct stream", both, core.DecideOptions{MaxBitrateKbps: 259800}, directStream, true},
+		{"direct stream dropped after encode", both, core.DecideOptions{MaxBitrateKbps: 259800}, encoded, false},
+		// A viewer can have picked these, and the request gets what it asks for.
+		{"bitrate below copied source", both, core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 5000}, directStream, false},
+		{"bitrate below encode", both, core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 3000}, encoded, false},
+		{"bitrate above encode", both, core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 5000}, encoded, false},
+		{"minor bitrate jitter on encode", core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 4000}, core.DecideOptions{DirectStream: true, MaxBitrateKbps: 3900}, encoded, false},
+		{"unlimited to high bitrate cap above source", unlimited, core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 20000}, directStream, false},
+		{"height below copied source", both, core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 259800, MaxHeight: 720}, directStream, false},
+		{"height above copied source", both, core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 259800, MaxHeight: 1080}, directStream, false},
+		{"height below encode", both, core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 259800, MaxHeight: 480}, encoded, false},
+		{"height above encode", both, core.DecideOptions{DirectPlay: true, DirectStream: true, MaxBitrateKbps: 259800, MaxHeight: 720}, encoded, false},
+		{"unchanged", both, both, directStream, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := narrowsStartedDelivery(tt.prev, tt.next, tt.d, tt.info); got != tt.want {
+			if got := narrowsStartedDelivery(tt.prev, tt.next, tt.d); got != tt.want {
 				t.Fatalf("narrowsStartedDelivery = %v, want %v", got, tt.want)
 			}
 		})
@@ -56,7 +50,6 @@ func TestNarrowsStartedDelivery(t *testing.T) {
 }
 
 func TestNoteClientStartupRetryServerUploadBudgetAndDeliveryDecision(t *testing.T) {
-	ctx := t.Context()
 	viewer := &core.Viewer{ID: 7}
 	device := core.Device{ID: "tv-1"}
 	item := core.MovieKey(42)
@@ -87,19 +80,16 @@ func TestNoteClientStartupRetryServerUploadBudgetAndDeliveryDecision(t *testing.
 			Caps:   core.ClientCaps{Remote: true, UploadBudgetCapKbps: 6000},
 			Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectStream: true, MaxBitrateKbps: 6000}},
 		}
-		b.noteClientStartupRetry(req, ps, "sess-1")
-		b.saveStartupRetryFailure(ctx, b.sessions["sess-1"])
-		if got := b.startupVideoFailuresForVersion(ctx, deviceKey{viewer: viewer.ID, protocol: "plex", device: device.ID}, startupFailurePrefix(ps), ""); len(got) != 0 {
+		got := b.noteClientStartupRetry(req, ps, "sess-1")
+		if got != nil {
 			t.Fatalf("upload budget drop recorded failure: %v", got)
 		}
 
-		// A client-requested drop below the upload budget still counts.
+		// Nor is a smaller one the client asked for: a viewer can have picked it.
 		req.Caps.UploadBudgetCapKbps = 0
 		req.Intent.Options.MaxBitrateKbps = 4000
-		b.noteClientStartupRetry(req, ps, "sess-1")
-		b.saveStartupRetryFailure(ctx, b.sessions["sess-1"])
-		if got := b.startupVideoFailuresForVersion(ctx, deviceKey{viewer: viewer.ID, protocol: "plex", device: device.ID}, startupFailurePrefix(ps), ""); got[startupAVCEncode] != 1080 {
-			t.Fatalf("client bitrate drop missed failure: %v", got)
+		if got := b.noteClientStartupRetry(req, ps, "sess-1"); got != nil {
+			t.Fatalf("a smaller bitrate counted as a failure: %v", got)
 		}
 	})
 
@@ -114,9 +104,8 @@ func TestNoteClientStartupRetryServerUploadBudgetAndDeliveryDecision(t *testing.
 			Caps:   core.ClientCaps{Remote: true, UploadBudgetCapKbps: 11000},
 			Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: false, DirectStream: true, MaxBitrateKbps: 11000}},
 		}
-		b.noteClientStartupRetry(req, ps, "sess-1")
-		b.saveStartupRetryFailure(ctx, b.sessions["sess-1"])
-		if got := b.startupVideoFailuresForVersion(ctx, deviceKey{viewer: viewer.ID, protocol: "plex", device: device.ID}, startupFailurePrefix(ps), ""); got["h264"] != 1080 {
+		got := b.noteClientStartupRetry(req, ps, "sess-1")
+		if got == nil || got.codec != "h264" || got.height != 1080 {
 			t.Fatalf("direct play drop missed failure: %v", got)
 		}
 	})
@@ -133,9 +122,8 @@ func TestNoteClientStartupRetryServerUploadBudgetAndDeliveryDecision(t *testing.
 			Protocol: "jellyfin", Viewer: viewer, Item: item, Device: device,
 			Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: false, DirectStream: true}},
 		}
-		b.noteClientStartupRetry(req, ps, "sess-1")
-		b.saveStartupRetryFailure(ctx, b.sessions["sess-1"])
-		if got := b.startupVideoFailuresForVersion(ctx, deviceKey{viewer: viewer.ID, protocol: "jellyfin", device: device.ID}, startupFailurePrefix(ps), ""); got["h264"] != 1080 {
+		got := b.noteClientStartupRetry(req, ps, "sess-1")
+		if got == nil || got.codec != "h264" || got.height != 1080 {
 			t.Fatalf("StreamDirect fallback missed failure: %v", got)
 		}
 	})
@@ -158,18 +146,18 @@ func TestNoteClientStartupRetryServerUploadBudgetAndDeliveryDecision(t *testing.
 			b := newBroker(ps, "jellyfin", core.DecideOptions{DirectPlay: true, DirectStream: true},
 				core.Decision{Kind: core.DecisionDirectPlay}, core.ClientCaps{})
 			b.sessions["sess-1"].public.StartedAt = time.Now().Add(-tc.age)
+			var got *startupRetryFailure
 			if tc.retry {
 				req := frontend.PlanRequest{
 					Protocol: "jellyfin", Viewer: viewer, Item: item, Device: device,
 					Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectStream: true}},
 				}
-				b.noteClientStartupRetry(req, ps, "sess-1")
-				b.saveStartupRetryFailure(ctx, b.sessions["sess-1"])
+				got = b.noteClientStartupRetry(req, ps, "sess-1")
 			} else {
-				b.noteStartupVideoFailure(ctx, b.sessions["sess-1"])
+				got = b.ownStartupVideoFailure(b.sessions["sess-1"])
 			}
-			if got := b.startupVideoFailuresForVersion(ctx, deviceKey{viewer: viewer.ID, protocol: "jellyfin", device: device.ID}, startupFailurePrefix(ps), ""); len(got) != 0 {
-				t.Fatalf("unexpected remembered failure: %v", got)
+			if got != nil {
+				t.Fatalf("unexpected failure: %v", got)
 			}
 		})
 	}

@@ -53,15 +53,12 @@ func TestEveryNoteOfAFailedCopyIsForgotten(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := newScopeRun(t, "sqlite")
-			var whole []string
 			start := func(ids ...string) {
 				if run.s != nil {
 					_ = run.s.Close()
 				}
-				whole = []string{}
 				run.s = New(&fakeIndexer{}, run.v, run.db, accounts(ids...), Options{Vault: run.lib, Verifier: run.v,
-					ProviderScope:         func() (string, bool) { return run.scope, run.locked },
-					CopyFailuresForgotten: func(ids []string) { whole = ids }})
+					ProviderScope: func() (string, bool) { return run.scope, run.locked }})
 				t.Cleanup(func() { _ = run.s.Close() })
 			}
 			start("main")
@@ -116,9 +113,6 @@ func TestEveryNoteOfAFailedCopyIsForgotten(t *testing.T) {
 			check("then")
 			if _, bad := run.s.usenetVerdicts.Lookup(time.Now(), "", "", string(run.key)); tc.copy && bad {
 				t.Error("the sampled check still counts")
-			}
-			if tc.another && whole != nil || tc.copy && !tc.another && !slices.Contains(whole, first.ID) || !tc.copy && len(whole) != 0 {
-				t.Errorf("playback was told of %q", whole)
 			}
 			start(map[bool][]string{false: {"main"}, true: {"main", "second"}}[tc.another]...)
 			check("after a restart")

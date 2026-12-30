@@ -2,7 +2,6 @@ package playback
 
 import (
 	"context"
-	"maps"
 	"reflect"
 	"slices"
 	"time"
@@ -176,13 +175,10 @@ func (m *Manager) resolveVelaReplay(ctx context.Context, s *session, profile cor
 	}
 	pool := make([]core.Release, 0, len(previous.candidates))
 	payloads := make(map[string]*core.Resolution, len(previous.candidates))
-	m.mu.Lock()
-	failures := maps.Clone(m.openFailures[s.ident.key])
-	m.mu.Unlock()
 	for _, r := range previous.candidates {
 		id := r.Release.ID
-		if failures[id] || m.isReleaseStale(ctx, s.ident.key, id) || m.releaseNeedsStallVerification(s.ident.key, id) ||
-			m.releaseBlockedLocally(id) || m.alternateUnreachable(r.Release) || !m.sourceAllowedByAlwaysUsenet(r.Release) {
+		if s.openFailed(id) || slices.Contains(core.TriedVersions(ctx), id) || m.releaseNeedsStallVerification(s.ident.key, id) ||
+			m.releaseBlockedLocally(id) || m.alternateUnreachable(r.Release) || !m.cachedSourceAllowed(r.Release) {
 			continue
 		}
 		pool = append(pool, r.Release)
@@ -208,7 +204,7 @@ func (m *Manager) resolveVelaReplay(ctx context.Context, s *session, profile cor
 		// open path checks the resulting payload before admitting it.
 		finish := m.velaSelectionStage(ctx, s, "replay_source_fetch")
 		fetchCtx := core.WithPlaybackDelivery(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback))
-		payload, err := m.fetchAlternate(fetchCtx, chosen.Release, m.deps.FetchNZB)
+		payload, err := m.fetchAlternate(fetchCtx, s, chosen.Release, m.deps.FetchNZB)
 		finish()
 		if err != nil || len(payload) == 0 {
 			return nil, "the selected source could not be prepared"

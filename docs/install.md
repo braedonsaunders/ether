@@ -321,6 +321,8 @@ from support bundles.
 | `ETHER_SOURCES_FILE` | Optional path to a read-only JSON file declaring Usenet providers, debrid accounts, and Newznab/Torznab indexers by stable ID. See [Mounted sources](hosting.md#mounted-sources). |
 | `ETHER_USENET_PROVIDERS` | Optional JSON array of Usenet providers by stable ID. See [Provider declarations in the environment](hosting.md#provider-declarations-in-the-environment). |
 | `ETHER_DEBRID_PROVIDERS` | Optional JSON array of debrid accounts by stable ID. See [Provider declarations in the environment](hosting.md#provider-declarations-in-the-environment). |
+| `ETHER_MEDIA_DELIVERY` | `relay`, `auto` or `redirect` for add-on and Debridge files, and **Relay** for everything. Locks **Delivery** in the console. |
+| `ETHER_MEDIA_DELIVERY_PROVIDERS` | The same choice per debrid service, for example `premiumize=redirect,realdebrid=relay`. See [Delivery per debrid service](hosting.md#delivery-per-debrid-service). |
 | `ETHER_TMDB_API_KEY` | TMDB v3 API key or v4 read access token. The TMDB switch still controls whether TMDB is used. |
 | `ETHER_TVDB_API_KEY` | TheTVDB API key. TheTVDB is enabled while a key is available. |
 | `ETHER_FANART_API_KEY` | Fanart.tv API key. Fanart.tv is on while this is set, and its key and switch are read-only in the console. |
@@ -443,6 +445,9 @@ and fatal crash traces to `<data dir>/logs/crash.log`. Logs and crash reports
 that Jellyfin apps send to the server are kept there too, as
 `clientlog-<app>-<UTC time>.log`: the newest 20, at most 10 MiB together and
 30 days old. Ether masks the credentials it recognises before saving them.
+
+When moving a server, stop Ether and copy the whole data directory, including
+`cache/vault`, where Ether stores the NZB files.
 
 On Linux, burned-in text subtitles (Plex Web asks for its ASS tracks to
 be burned) need fontconfig and at least one font. Without them the burned
@@ -657,7 +662,11 @@ Stremio apps require an **`https://`** addon URL unless you are connecting to
   link with that `https://` address.
 - **With Tailscale:** enable HTTPS in your tailnet and run
   `tailscale serve --bg 32400`, then open `/ether/me` over your
-  `https://<machine>.<tailnet>.ts.net` address.
+  `https://<machine>.<tailnet>.ts.net` address. With Docker bridge networking,
+  keep the published port bound to loopback on the host and add the Docker
+  gateway address Ether sees to **Apps › Overview › Away from home › Reverse proxy**
+  (or set `ETHER_TRUSTED_PROXIES` to that address). Trust just that address.
+  The console's reverse-proxy hint shows which gateway forwarded the request.
 - **With a reverse proxy:** terminate TLS in Caddy, Nginx, Traefik, or
   Cloudflare Tunnel in front of port `32400` and open `/ether/me` over that
   `https://` domain.
@@ -698,6 +707,8 @@ names, point this computer's resolver at the VPN. `ALL_PROXY` is ignored.
 `HTTP_PROXY` and `HTTPS_PROXY` apply only while Ether's own proxy setting is
 off. While it is on, a routed call that cannot reach the proxy fails; Ether
 does not dial that call directly.
+
+Ether hands a plugin stream address it can't look up itself to the proxy you configured, which may look it up in its own network.
 
 Hosted deployments can set the same address and routes with
 `ETHER_OUTBOUND_PROXY` (or `ETHER_OUTBOUND_PROXY_FILE` for a URL containing

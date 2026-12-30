@@ -22,14 +22,14 @@ func TestProviderReleaseCooldown(t *testing.T) {
 		{"provider/login/primary", 2, time.Time{}},
 		{"provider/login/backup", 1, time.Time{}},
 	} {
-		if got := taps.providerReleaseAt(tc.account, tc.limit, now); !got.Equal(tc.want) {
+		if got := taps.providerReleaseAt(tc.account, tc.limit, now, false); !got.Equal(tc.want) {
 			t.Errorf("release for %s with limit %d = %v, want %v", tc.account, tc.limit, got, tc.want)
 		}
 	}
 	taps.noteProviderRelease("provider/login/primary", true, now)
 	nextClose := now.Add(time.Second)
 	taps.noteProviderRelease("provider/login/primary", false, nextClose)
-	if got, want := taps.providerReleaseAt("provider/login/primary", 0, nextClose), nextClose.Add(providerReleaseGrace); !got.Equal(want) {
+	if got, want := taps.providerReleaseAt("provider/login/primary", 0, nextClose, false), nextClose.Add(providerReleaseGrace); !got.Equal(want) {
 		t.Fatalf("release after HTTP 509 = %v, want %v", got, want)
 	}
 }

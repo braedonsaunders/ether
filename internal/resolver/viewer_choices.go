@@ -29,8 +29,8 @@ import (
 //     next episode resolves to its matching slot automatically.
 //
 // Precedence in the Auto slot:
-//   1. Viewer remembered choice (title, then show profile for episodes)
-//   2. Owner pin
+//   1. Applicable owner pin
+//   2. Viewer remembered choice (title, then show profile for episodes)
 //   3. Owner quality rules
 //
 // Safety gates always apply: blocklisted, recently failed, rejected, or
@@ -365,7 +365,7 @@ func (s *Service) ViewerChoiceSummary(ctx context.Context, viewer *core.Viewer, 
 		return nil, nil
 	}
 	if vc, ok := s.ViewerChoiceFor(viewer.ID, title.Key); ok && vc.Scope == "title" && vc.Release.ID != "" {
-		active := !s.isBadRelease(vc.Release) && !s.recentlyFailedRelease(vc.Release) && !s.rejectedFor(title.Key, vc.Release)
+		active := s.PlaybackAccountAvailable(vc.Release) && !s.isBadRelease(vc.Release) && !s.recentlyFailedRelease(vc.Release) && !s.rejectedFor(title.Key, vc.Release)
 		label := VersionProfileLabel(vc.Profile)
 		if label == "" || releaseparse.DiscSourceLabel(vc.Release, "") != "" {
 			media, _ := s.probedMediaIn(ctx, vc.Release)
@@ -403,7 +403,8 @@ func (s *Service) MatchViewerChoice(ctx context.Context, userID int64, title *co
 	if s == nil || userID <= 0 || title == nil || len(releases) == 0 {
 		return -1, ""
 	}
-	if vc, ok := s.ViewerChoiceFor(userID, title.Key); ok && vc.Scope == "title" && vc.Release.ID != "" {
+	accounts := s.playbackAccounts()
+	if vc, ok := s.ViewerChoiceFor(userID, title.Key); ok && vc.Scope == "title" && vc.Release.ID != "" && accounts.Allows(vc.Release.Protocol) {
 		if !s.isBadRelease(vc.Release) && !s.recentlyFailedRelease(vc.Release) && !s.rejectedFor(title.Key, vc.Release) {
 			for i, rel := range releases {
 				if rel.ID == vc.Release.ID && !s.stereoRelease(ctx, rel) && !s.isBadRelease(rel) && !s.recentlyFailedRelease(rel) && !s.rejectedFor(title.Key, rel) {
@@ -416,7 +417,7 @@ func (s *Service) MatchViewerChoice(ctx context.Context, userID int64, title *co
 		if sk := showKeyForTitle(title); sk.Valid() {
 			if vc, ok := s.ViewerChoiceFor(userID, sk); ok && vc.Scope == "show" {
 				for i, rel := range releases {
-					if s.stereoRelease(ctx, rel) || s.isBadRelease(rel) || s.recentlyFailedRelease(rel) || s.rejectedFor(title.Key, rel) {
+					if !accounts.Allows(rel.Protocol) || s.stereoRelease(ctx, rel) || s.isBadRelease(rel) || s.recentlyFailedRelease(rel) || s.rejectedFor(title.Key, rel) {
 						continue
 					}
 					if s.profileMatchesRelease(ctx, vc.Profile, rel) {
@@ -440,7 +441,8 @@ func (s *Service) viewerTitleChoiceForResolve(ctx context.Context, req core.Reso
 	if !ok || vc.Scope != "title" || vc.Release.ID == "" || s.stereoRelease(ctx, vc.Release) {
 		return nil
 	}
-	if !rememberedVersionEligible(req.Client.Protocol, vc.Release) {
+	core.NotePrivate(ctx, []core.Release{vc.Release})
+	if !s.PlaybackAccountAvailable(vc.Release) || !rememberedVersionEligible(req.Client.Protocol, vc.Release) {
 		return nil
 	}
 	if exclude[vc.Release.ID] || excludedByRelease(req.ExcludeReleases, vc.Release) || s.isBadRelease(vc.Release) || s.recentlyFailedRelease(vc.Release) || s.recentlyFailedForTitle(req.Title.Key, vc.Release) || s.rejectedFor(req.Title.Key, vc.Release) {
@@ -616,9 +618,9 @@ func (s *Service) SetLocalCacheLookup(fn func(releaseID string) bool) {
 	s.cfgMu.Unlock()
 }
 
-// VersionSourceUnavailable checks only recorded failures and rejections.
+// VersionSourceUnavailable checks current accounts and recorded failures.
 func (s *Service) VersionSourceUnavailable(titleKey core.RatingKey, rel core.Release) bool {
-	if s.titleReleaseBlocked(titleKey, rel) {
+	if !s.PlaybackAccountAvailable(rel) || s.titleReleaseBlocked(titleKey, rel) {
 		return true
 	}
 	if pin, ok := s.PinFor(titleKey); ok && pin.Release.ID == rel.ID {

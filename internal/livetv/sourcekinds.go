@@ -358,7 +358,6 @@ func fetchPlaylistGuide(ctx context.Context, s *Service, src *Source, withChanne
 		src.Playlist, playlistBase, err = s.readURLWith(ctx, src.PlaylistURL, maxPlaylistBytes, src.Auth.header(), "playlist")
 		if err != nil {
 			if len(src.Logins) > 0 && withChannels {
-				src.Account = &ProviderAccount{Status: "Disabled", Inferred: true, CheckedAt: s.o.Now()}
 				return s.cachedPrimaryLineup(ctx, src, fmt.Errorf("playlist: %w", err))
 			}
 			return Fetched{}, fmt.Errorf("playlist: %w", err)

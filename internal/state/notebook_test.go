@@ -929,7 +929,9 @@ func TestSavesOutliveAStopThatCannotStoreThem(t *testing.T) {
 // On a free writer nothing is written down.
 func TestNotebookStaysEmptyBesideAFreeWriter(t *testing.T) {
 	ctx := t.Context()
-	n := startNotebookServer(t, t.TempDir())
+	n := openNotebookServer(t, t.TempDir())
+	n.s.patience = time.Minute // free is not quick: a slow disk must not count as held
+	go n.s.pending.run()
 	defer n.stop()
 	for i := range 20 {
 		if err := n.s.RateExact(ctx, 1, core.MovieKey(int64(1+i)), 7); err != nil {

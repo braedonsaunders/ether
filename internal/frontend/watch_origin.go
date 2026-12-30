@@ -19,6 +19,7 @@ type WatchOrigin struct {
 	HistoryTitle        *Title
 	Surface             Protocol
 	SessionID, ClientID string
+	App                 string // the list or sign-in whose player ClientID is
 	DeviceID            int64
 }
 type watchOriginKey struct{}

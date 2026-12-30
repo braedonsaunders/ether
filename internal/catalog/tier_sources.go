@@ -121,6 +121,7 @@ var tierTouchSources = []touchSource{
 	{table: "resolver_title_blocks", column: "rating_key", tierA: true},
 	{table: "resolver_runtime_allowances", column: "rating_key", tierA: true}, // "Allow this release" is an owner action.
 	{table: "livetv_channels", column: "data", form: touchScan},
+	{table: "livetv_reminders", column: "data", form: touchScan},
 	{table: "livetv_personal", column: "rundown", form: touchScan},
 	{table: "livetv_personal_programmes", column: "data", form: touchScan},
 	{table: "migrate_watchlist", column: "key", tierA: true},
@@ -330,7 +331,7 @@ var tierUntouchedTables = []string{
 	"livetv_channel_epoch", "livetv_plex_guide_gate", "livetv_source_history", "livetv_login_", "artwork_image_",
 	// Channel asset digests and derived schedule checkpoints do not keep catalogue titles.
 	"livetv_channel_assets", "livetv_strip_checkpoints",
-	"subtitles_auto_attempts", "subtitles_auto_provider_pause",
+	"subtitles_auto_attempts", "subtitles_auto_releases", "subtitles_auto_provider_pause",
 	// Libraries hold owner filter definitions and plugin-owned items; a
 	// plugin match naming a removed title is promoted again on open.
 	"libraries", "libraries_", "plugin_", "plugins_setup", "plugins_schedule_runs",
@@ -408,6 +409,8 @@ var tierUntouchedTables = []string{
 	"placement_claims", "placement_displaced", "placement_displaced_claims", "placement_history_", "placement_policy", "placement_pools",
 	"placement_removed_targets", "placement_targets", "placement_ledger", "playback_payload_",
 	"livetv_readiness", "livetv_refresh_leases", "livetv_source_refresh", "livetv_showcase",
+	"livetv_source_order",    // Source and group identifiers with a sorting preference, no title keys.
+	"livetv_cleanup_rules",   // Channel groups, kept channel IDs and a revision. No catalogue title keys.
 	"livetv_title_lengths",   // Lengths of titles that livetv_channels and livetv_personal name.
 	"livetv_catchup_watch",   // Catch-up watch state names airings (channel and start), never a title.
 	"livetv_catchup_ratings", // Maps Live TV guide content-rating labels to enforcement levels; holds no title keys.
@@ -430,6 +433,7 @@ var tierUntouchedTables = []string{
 	"plugins_remote_hashes", "plugins_remote_hash_budget", "plugins_hash_cache", "plugins_kv_usage", "plugins_event_log", "plugins_grants", "plugins_health", "plugins_installed", "plugins_logs",
 	"plugins_proposals", "season_viewer_prefs", "plugins_settings", "plugins_derived_secrets", "agent_approvals", "agent_audit", "agent_secret_requests",
 	"agent_threads", "assistant_upgrades", "schema_migrations", "sqlite_",
+	"appprefs_viewers", // How a viewer's apps play; names no title.
 }
 
 // tierTouched is the set of titles the touch sources name, collapsed to

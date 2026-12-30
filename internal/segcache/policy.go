@@ -275,6 +275,10 @@ func (c *Cache) SweepContext(ctx context.Context) error {
 			continue
 		}
 		for _, e := range r.segs {
+			// A preview alone leaves the release's last use unset.
+			if e.preview && c.policy.Mode != "off" && now.Sub(time.Unix(0, e.lastUsed)) < c.policy.Retention {
+				continue
+			}
 			c.metrics.EvictedBytes += e.size
 			c.dropLocked(e)
 			victims = append(victims, e)

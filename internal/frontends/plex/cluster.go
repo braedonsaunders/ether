@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -64,6 +65,12 @@ type clusterState struct {
 	kick   chan sessionSyncWake
 	done   chan struct{}
 
+	// notices wait for their turn to the other nodes (share).
+	notices chan clusterNotice
+	full    atomic.Bool   // one was left out since the sender was last through
+	sharing sync.Once     // the sender begins with the first
+	shared  chan struct{} // closed once none is sent any more
+
 	liveMu sync.Mutex
 	liveAt time.Time
 	live   map[string]bool
@@ -77,6 +84,11 @@ type clusterState struct {
 	expireFail *faillog.Tracker
 }
 
+type clusterNotice struct {
+	topic string
+	event notifyEvent
+}
+
 type sessionSyncWake struct {
 	request context.Context
 	finish  func()
@@ -87,6 +99,7 @@ func newClusterState(s *Server, db *sql.DB, node frontend.ClusterNode) *clusterS
 	return &clusterState{s: s, db: db, node: node, self: node.NodeID(), origin: frontend.NewClusterOrigin(),
 		heartbeat: cmp.Or(s.sessionHeartbeat(), sessionHeartbeat), ttl: sessionTTL,
 		ctx: ctx, cancel: cancel, kick: make(chan sessionSyncWake, 1), done: make(chan struct{}),
+		notices: make(chan clusterNotice, 256), shared: make(chan struct{}),
 		syncFail:   faillog.New(s.log, "plex: cluster: heartbeat sessions"),
 		expireFail: faillog.New(s.log, "plex: cluster: expire play queues")}
 }
@@ -117,6 +130,8 @@ func (c *clusterState) close() {
 	}
 	c.cancel()
 	<-c.done
+	c.sharing.Do(func() { close(c.shared) })
+	<-c.shared
 	ctx, cancel := context.WithTimeout(context.Background(), dbTimeout)
 	defer cancel()
 	if _, err := c.db.ExecContext(ctx, `DELETE FROM plex_sessions WHERE node_id=? AND surface IS NULL AND (protocol IS NULL OR protocol='plex')`, c.self); err != nil {
@@ -149,6 +164,46 @@ func (c *clusterState) publish(topic string, v any) {
 	defer cancel()
 	if err := c.node.Publish(ctx, topic, msg); err != nil {
 		c.warn("publish "+topic, err)
+	}
+}
+
+// share sends a notification to the other nodes, in the order of the calls. Nobody
+// waits for that: each request ends with one, and its answer is not complete before. As
+// for a subscriber that doesn't read, those that find no room are left out: apps that
+// listen at another node then see that change when they next ask.
+func (c *clusterState) share(topic string, msg notification, userID int64) {
+	c.sharing.Do(func() { go c.shareNotices() })
+	select {
+	case c.notices <- clusterNotice{topic, notifyEvent{UserID: userID, Type: msg.typ, Data: json.RawMessage(msg.data)}}:
+	default:
+		if !c.full.Swap(true) {
+			c.s.log.Warn("plex: cluster: notices to the other nodes are left out until those waiting are sent", "waiting", cap(c.notices))
+		}
+	}
+}
+
+// shareNotices sends what share was given until close, and then what is still there, for
+// as long as one publish may take.
+func (c *clusterState) shareNotices() {
+	defer close(c.shared)
+	for {
+		select {
+		case n := <-c.notices:
+			c.publish(n.topic, n.event)
+			if len(c.notices) == 0 {
+				c.full.Store(false)
+			}
+		case <-c.ctx.Done():
+			for end := time.Now().Add(frontend.ClusterPublishTimeout); time.Now().Before(end); {
+				select {
+				case n := <-c.notices:
+					c.publish(n.topic, n.event)
+				default:
+					return
+				}
+			}
+			return
+		}
 	}
 }
 
@@ -491,7 +546,7 @@ func (s *Server) expirePlaybackActivities(now time.Time, ttl time.Duration) []pl
 			if !ok || (e.client.SessionID != "" && binding.playbackID != "" && binding.playbackID != e.client.SessionID) {
 				continue
 			}
-			if hls, ok := s.plexHLSSession(id); ok && hls.LastAccess().After(last) {
+			if hls, ok := s.plexHLSSession(id); ok && hls != nil && hls.LastAccess().After(last) {
 				last = hls.LastAccess()
 			}
 		}
@@ -611,7 +666,7 @@ type notifyEvent struct {
 }
 
 func (c *clusterState) shareNotification(msg notification, userID int64) {
-	c.publish(topicNotify, notifyEvent{UserID: userID, Type: msg.typ, Data: json.RawMessage(msg.data)})
+	c.share(topicNotify, msg, userID)
 }
 
 func (c *clusterState) onNotify(msg []byte) {

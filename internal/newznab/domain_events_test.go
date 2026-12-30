@@ -153,3 +153,43 @@ func TestIndexerEmitsAllEvents(t *testing.T) {
 		t.Fatalf("unexpected rate limited payload: %+v", rl)
 	}
 }
+
+func TestReplacementDropsOutageWithoutRecovery(t *testing.T) {
+	bus, rec := events.NewTestBus(t)
+	now := time.Now()
+	cfg := config.Indexer{ID: "ix", URL: "https://old.invalid", Enabled: true}
+	c := New(cfg, nil, Options{Events: bus, Now: func() time.Time { return now }})
+	for _, br := range []*breaker{&c.br, &c.backgroundBR} {
+		for range max(br.threshold, breakerThreshold) {
+			tk, err := br.admit(now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			br.done(now, tk, true, 0)
+		}
+	}
+	if c.searchPaused(t.Context()) == nil {
+		t.Fatal("old endpoint not paused")
+	}
+	now = now.Add(breakerBasePause + time.Second)
+	probe, err := c.br.admit(now)
+	if err != nil || !probe.probe {
+		t.Fatalf("probe %v %v", probe, err)
+	}
+	cfg.URL = "https://new.invalid"
+	c.UpdateConfig(cfg)
+	if err := c.searchPaused(t.Context()); err != nil || c.backgroundBR.pausedUntil(now) != 0 {
+		t.Fatalf("replacement paused: %v", err)
+	}
+	current, err := c.br.admit(now)
+	if err != nil || current.probe || !c.backgroundBR.openUntil.IsZero() {
+		t.Fatalf("replacement inherited old outage: %v %v", current, err)
+	}
+	c.settleBreaker(t.Context(), &c.br, probe, nil, time.Second, true)
+	if c.br.inFlight != 1 {
+		t.Fatal("old probe released the new request")
+	}
+	c.br.neutral(current)
+	rec.WaitFor(t, events.EventIndexerEndpointChanged, 5*time.Second)
+	rec.AssertNone(t, events.EventIndexerServiceRecovered, 50*time.Millisecond)
+}

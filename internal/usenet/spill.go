@@ -16,10 +16,6 @@ type bodySpillClaimKey struct{}
 var errBodyCapacitySpill = errors.New("usenet: BODY moved to a provider with a free connection")
 
 func claimBodySpill(ctx context.Context, primary *pool, prio core.Priority, pools []*pool, known []string) (int, func()) {
-	assist := core.UsenetThroughputRouteFrom(ctx)
-	if assist.PrimaryOnly != nil && assist.PrimaryOnly() {
-		return -1, nil
-	}
 	until := burstUntil(ctx)
 	hint := core.ProviderMissHintFrom(ctx)
 	for i, p := range pools {
@@ -127,6 +123,54 @@ func (p *pool) quiet(prio core.Priority, until time.Time) bool {
 	return queued == 0 && p.spare(prio, until) > 0
 }
 
+// overtakenAfter is how long an article is under way at least before it says
+// anything about its provider.
+const overtakenAfter = 500 * time.Millisecond
+
+// noteArrived marks the articles that have been under way for at least twice as
+// long as from took to deliver one of size bytes, and still have less than that.
+// So a small article says nothing about a large one that comes along well. The
+// mark is gone with the article: it says what a provider does now and is no
+// verdict on it.
+func (f *Fetcher) noteArrived(from *pool, size int64, took time.Duration) {
+	pools, _ := f.providerSet()
+	if len(pools) < 2 {
+		return
+	}
+	now := time.Now()
+	for _, p := range pools {
+		p.bodyMu.Lock()
+		for _, b := range p.bodyFlights {
+			if b.started && !b.behind && now.Sub(b.startedAt) >= max(2*took, overtakenAfter) && b.received.Load() < size {
+				if p == from {
+					b.outrun = true
+				} else {
+					b.overtaken = true
+				}
+			}
+		}
+		p.bodyMu.Unlock()
+	}
+}
+
+// overtaken reports whether most of what this provider has been sending for a
+// while was overtaken by another one. An article its own provider outran as
+// well is on a bad connection, not at a slow provider.
+func (p *pool) overtaken() bool {
+	p.bodyMu.Lock()
+	defer p.bodyMu.Unlock()
+	marked, all := 0, 0
+	for _, b := range p.bodyFlights {
+		if b.started && !b.behind && time.Since(b.startedAt) >= overtakenAfter {
+			all++
+			if b.overtaken && !b.outrun {
+				marked++
+			}
+		}
+	}
+	return 2*marked > all
+}
+
 // routeReq describes one request for route.
 type routeReq struct {
 	prio core.Priority // the slot priority the request will take
@@ -196,62 +240,31 @@ func routePools(ctx context.Context, req routeReq, known []string, pools []*pool
 	if req.joinable != nil && req.joinable(first) {
 		return promotePool(pools, head), nil
 	}
-	if !req.health && prio != core.PriorityPrefetch && !core.IsBackgroundCheck(ctx) {
-		assist := core.UsenetThroughputRouteFrom(ctx)
-		if assist.PrimaryOnly != nil && assist.PrimaryOnly() {
-			// Keep the fallback chain for missing articles and provider errors.
-			return promotePool(pools, head), nil
-		}
-		if assist.PreferBackup {
-			// Try extra capacity before the ordinary busy-primary spill. A
-			// lower tier can contribute while the primary still has slots.
-			// Only the playback lane's normal spare slots are eligible.
-			pick := -1
-			var tier core.UsenetAssistTier
-			age := postAge(core.PostedAtFrom(ctx))
-			for i := head + 1; i < len(pools); i++ {
-				p := pools[i]
-				candidate := core.UsenetAssistRegular
-				switch {
-				case p.cfg.Metered:
-					continue // paid by the gigabyte: only for what the others lack
-				case p.cfg.Backfill:
-					if !assist.Starting && !assist.AllowBackfill {
-						continue
-					}
-					candidate = core.UsenetAssistBackfill
-				}
-				sameTier := candidate == core.UsenetAssistRegular && samePoolTier(first, p, balanced)
-				if sameTier || !usable(p) || p.retention.lacks(age) || (hint != nil && hint.Demoted(p.key)) ||
-					p.spare(prio, until) <= 0 {
-					continue
-				}
-				if pick < 0 || candidate < tier {
-					pick, tier = i, candidate
-				}
-				if tier == core.UsenetAssistRegular {
-					break
-				}
+	if prio != core.PriorityPrefetch && first.overtaken() {
+		// Somebody waits for this one or soon will, and what is asked here right
+		// now comes much later than elsewhere, whether a connection is free or not.
+		for i := head + 1; i < len(pools); i++ {
+			p := pools[i]
+			if p.paid() || !usable(p) || p.overtaken() || hint != nil && !hint.LacksWholeFile(first.key) && hint.LacksWholeFile(p.key) ||
+				p.retention.lacks(postAge(core.PostedAtFrom(ctx))) || req.health && p.statTrust.isUntrusted() {
+				continue
 			}
-			if pick >= 0 {
-				p := pools[pick]
-				if assist.UseBackup == nil || assist.UseBackup(providerLabel(first.cfg), providerLabel(p.cfg), tier) {
-					return promotePool(pools, pick), p
-				}
-			}
-			if assist.PrimaryOnly != nil && assist.PrimaryOnly() {
-				return promotePool(pools, head), nil
-			}
+			return promotePool(pools, i), p
 		}
 	}
 	if first.spare(prio, until) > 0 {
 		return promotePool(pools, head), nil
 	}
+	var assist core.UsenetThroughputRoute
+	if !req.health && prio != core.PriorityPrefetch && !core.IsBackgroundCheck(ctx) {
+		assist = core.UsenetThroughputRouteFrom(ctx)
+	}
+	age := postAge(core.PostedAtFrom(ctx))
 	preferred := hint != nil && !hint.Demoted(first.key)
 	for i := head + 1; i < len(pools); i++ {
 		p := pools[i]
-		if p.cfg.Backfill {
-			break
+		if p.cfg.Backfill && (!assist.AllowBackfill || p.cfg.Metered || p.retention.lacks(age)) {
+			continue
 		}
 		if !usable(p) {
 			continue
@@ -265,7 +278,8 @@ func routePools(ctx context.Context, req routeReq, known []string, pools []*pool
 			continue
 		}
 		ok := p.spare(prio, until) > 0
-		if !sameTier && prio != core.PriorityLive {
+		lends := assist.Borrow && !sameTier && !p.cfg.Metered
+		if !sameTier && !lends && prio != core.PriorityLive {
 			ok = p.quiet(prio, until)
 		}
 		if !ok {
@@ -275,6 +289,13 @@ func routePools(ctx context.Context, req routeReq, known []string, pools []*pool
 		if sameTier {
 			// Load balancing inside a tier, not a spill.
 			return out, nil
+		}
+		if lends && assist.Borrowed != nil {
+			tier := core.UsenetAssistRegular
+			if p.cfg.Backfill {
+				tier = core.UsenetAssistBackfill
+			}
+			assist.Borrowed(providerLabel(first.cfg), providerLabel(p.cfg), tier)
 		}
 		return out, p
 	}

@@ -435,6 +435,7 @@
 {"name":"livetv_guide_generations_source","table":"livetv_guide_generations","def":"ON livetv_guide_generations USING btree (source_id, active)"},
 {"name":"livetv_numbers_seen","table":"livetv_numbers","def":"ON livetv_numbers USING btree (seen_ms)"},
 {"name":"livetv_personal_latest","table":"livetv_personal","def":"ON livetv_personal USING btree (viewer_id, channel_id, built_at DESC)"},
+{"name":"livetv_reminder_channels","table":"livetv_reminders","def":"ON livetv_reminders USING btree (expires_ms, channel_id, viewer_id)"},
 {"name":"livetv_home_virtual_time","table":"livetv_search_virtual","def":"ON livetv_search_virtual USING btree (viewer_id, start_ms, channel_id, end_ms)"},
 {"name":"livetv_search_virtual_channel","table":"livetv_search_virtual","def":"ON livetv_search_virtual USING btree (channel_id, viewer_id, start_ms, end_ms)"},
 {"name":"livetv_search_virtual_text","table":"livetv_search_virtual","def":"ON livetv_search_virtual USING gin (to_tsvector('simple'::regconfig, livetv_strip_search_marks(body)))"},

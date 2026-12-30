@@ -51,6 +51,7 @@ type detailWarm struct {
 	item     frontend.RatingKey
 	version  string
 	release  string
+	played   bool // watched to the end
 	pageOnly bool // a page without a warm-up, such as a season's
 }
 
@@ -71,11 +72,6 @@ type detailWarmKey struct{}
 // noteDetailPage records that the page being rendered is key's own.
 func noteDetailPage(r *http.Request, key frontend.RatingKey) {
 	noteWarm(r, detailWarm{item: key, pageOnly: true})
-}
-
-// noteDetailWarm records that the page being rendered warmed key.
-func noteDetailWarm(r *http.Request, key frontend.RatingKey) {
-	noteWarm(r, detailWarm{item: key})
 }
 
 // noteVersionWarm records that the version item page being rendered started
@@ -250,9 +246,9 @@ func cacheableBrowse(r *http.Request) bool {
 	if strings.Contains(p, "/Images/") || strings.Contains(p, "/Playback") || strings.Contains(p, "/Download") || strings.Contains(p, "/File") || strings.Contains(p, "/Subtitles/") || strings.Contains(p, "/Videos/") {
 		return false
 	}
-	// User views and their synthetic children share a short-lived Home
-	// snapshot. Never retain their bodies beyond the shelf snapshot.
-	if strings.HasSuffix(p, "/Views") || strings.HasSuffix(p, "/UserViews") || personalParent(r) {
+	// Views, bare Items and their children expire with the Home snapshot.
+	if strings.HasSuffix(strings.TrimRight(p, "/"), "/Items") && folderQuery(r) ||
+		strings.HasSuffix(p, "/Views") || strings.HasSuffix(p, "/UserViews") || personalParent(r) {
 		return false
 	}
 	// Search responses can reflect superseded search-as-you-type waits or

@@ -1,8 +1,9 @@
 import { Button, SettingsSection, Spinner, toast } from "@braedonsaunders/appkit-ui";
-import { useId, useMemo, useState } from "react";
+import { useId, useMemo, useState, type ReactNode } from "react";
+import { Drawer } from "../../components/Drawer";
 import { ErrorPanel } from "../../components/feedback";
 import { NumberInput } from "../../components/fields";
-import { SaveBar, useDraft } from "../../components/SaveBar";
+import { useDraft } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
 import { t, tn } from "../../i18n";
 import { errorMessage } from "../../lib/api";
@@ -18,15 +19,13 @@ export function LibraryCacheCard({
   data,
   maxBytes,
   ttlSeconds,
-  title,
   onChange,
   onReload,
 }: {
-  library: Library;
+  library: Pick<Library, "id" | "name">;
   data: LibraryCache;
   maxBytes: number;
   ttlSeconds: number;
-  title?: string;
   onChange: (bytes: number, seconds: number) => void;
   onReload: () => void;
 }) {
@@ -51,7 +50,7 @@ export function LibraryCacheCard({
     }
   };
   return (
-    <SettingsSection title={title ?? t("Downloaded files")}>
+    <SettingsSection title={t("Downloaded files")}>
       <SettingsRow
         setting="library-cache-space-used"
         title={t("Space used")}
@@ -124,37 +123,134 @@ export function LibraryCacheCard({
   );
 }
 
-export function LibraryCaches() {
-  const list = useAsync((signal) => librariesApi.list(signal), []);
-  const contents = list.error ? (
-    <ErrorPanel error={list.error} onRetry={() => void list.reload()} />
-  ) : !list.data ? (
-    <div className="py-10 text-center">
-      <Spinner size={20} label={t("Loading library caches")} />
-    </div>
-  ) : !list.data.some((lib) => lib.source === "plugin") ? (
-    <p className="text-sm text-fg-muted">{t("No plugin libraries")}</p>
-  ) : (
-    list.data
-      .filter((lib) => lib.source === "plugin")
-      .map((library) => <StandaloneCache key={library.id} library={library} />)
+/** Keeps a row's size beside its name on phones. */
+const BESIDE = "max-sm:flex-row max-sm:items-center";
+
+/** Every library in one list, with the space its titles take now. */
+export function LibraryCaches({ onEditBudget }: { onEditBudget?: () => void }) {
+  const usage = useAsync((signal) => librariesApi.cacheUse(signal), []);
+  const [editing, setEditing] = useState<Pick<Library, "id" | "name"> | null>(null);
+  if (usage.error) return <ErrorPanel error={usage.error} onRetry={() => void usage.reload()} />;
+  if (!usage.data)
+    return (
+      <div className="py-10 text-center">
+        <Spinner size={20} label={t("Loading library caches")} />
+      </div>
+    );
+  const { used, budget, other, reading, libraries } = usage.data;
+  return (
+    <>
+      <SettingsSection title={t("Space used")}>
+        <SettingsRow
+          setting="library-cache-total"
+          title={t("All libraries")}
+          description={
+            reading
+              ? t("Still reading the drive. The numbers can be too low.")
+              : budget > 0
+                ? t("They share this budget. A title in two libraries counts once here.")
+                : t("A title in two libraries counts once here.")
+          }
+          control={
+            <span className="flex items-center gap-3">
+              <Size>
+                {budget > 0
+                  ? t("{used} of {budget}", {
+                      used: formatBytes(used),
+                      budget: formatBytes(budget),
+                    })
+                  : formatBytes(used)}
+              </Size>
+              {onEditBudget ? (
+                <Button size="sm" variant="outline" onClick={onEditBudget}>
+                  {t("Change budget")}
+                </Button>
+              ) : null}
+            </span>
+          }
+        />
+        {libraries.map((library) => (
+          <SettingsRow
+            key={library.id}
+            setting={`library-cache-${library.id}`}
+            className={BESIDE}
+            title={library.name}
+            description={limitText(library.files)}
+            control={
+              <span className="flex items-center gap-3">
+                <Size>{formatBytes(library.used)}</Size>
+                {library.files ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    aria-label={t("Limits for {name}", { name: library.name })}
+                    onClick={() => setEditing(library)}
+                  >
+                    {t("Limits")}
+                  </Button>
+                ) : null}
+              </span>
+            }
+          />
+        ))}
+        {other > 0 ? (
+          <SettingsRow
+            setting="library-cache-other"
+            className={BESIDE}
+            title={t("Not in a library")}
+            description={t("Prepared downloads and titles that are in no library.")}
+            control={<Size>{formatBytes(other)}</Size>}
+          />
+        ) : null}
+      </SettingsSection>
+      {editing ? (
+        <LibraryLimits
+          key={editing.id}
+          library={editing}
+          onChanged={() => void usage.reload()}
+          onClose={() => setEditing(null)}
+        />
+      ) : null}
+    </>
   );
-  return <div className="space-y-5">{contents}</div>;
 }
 
-function StandaloneCache({ library }: { library: Library }) {
+function Size({ children }: { children: ReactNode }) {
+  return <span className="text-sm font-medium tabular-nums text-fg">{children}</span>;
+}
+
+/** What a plugin library keeps, when it has limits of its own. */
+function limitText(files?: { maxBytes: number; ttlSeconds: number }) {
+  if (!files) return undefined;
+  const days = Math.round((files.ttlSeconds / 86400) * 100) / 100;
+  return (
+    [
+      files.maxBytes > 0 && t("Keeps at most {size}.", { size: formatBytes(files.maxBytes) }),
+      days > 0 && tn(days, "Forgets files after {count} day.", "Forgets files after {count} days."),
+    ]
+      .filter(Boolean)
+      .join(" ") || undefined
+  );
+}
+
+function LibraryLimits({
+  library,
+  onChanged,
+  onClose,
+}: {
+  library: Pick<Library, "id" | "name">;
+  onChanged: () => void;
+  onClose: () => void;
+}) {
   const cache = useAsync((signal) => librariesApi.cache(library.id, signal), [library.id]);
   const saved = useMemo(
     () =>
       cache.data ? { maxBytes: cache.data.maxBytes, ttlSeconds: cache.data.ttlSeconds } : null,
     [cache.data],
   );
-  const { draft, setDraft, dirty, reset } = useDraft(saved);
+  const { draft, setDraft, dirty } = useDraft(saved);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>(null);
-
-  if (cache.error) return <ErrorPanel error={cache.error} onRetry={() => void cache.reload()} />;
-  if (!cache.data || !draft) return null;
 
   async function save() {
     if (!draft) return;
@@ -162,36 +258,51 @@ function StandaloneCache({ library }: { library: Library }) {
     setError(null);
     try {
       await librariesApi.setCache(library.id, draft.maxBytes, draft.ttlSeconds);
-      await cache.reload();
       toast.success(t("Settings saved"), { description: library.name });
+      onChanged();
+      onClose();
     } catch (e) {
       setError(e);
-    } finally {
       setSaving(false);
     }
   }
 
   return (
-    <>
-      <LibraryCacheCard
-        library={library}
-        title={library.name}
-        data={cache.data}
-        maxBytes={draft.maxBytes}
-        ttlSeconds={draft.ttlSeconds}
-        onChange={(maxBytes, ttlSeconds) => setDraft({ maxBytes, ttlSeconds })}
-        onReload={() => void cache.reload()}
-      />
-      <SaveBar
-        dirty={dirty}
-        saving={saving}
-        error={error}
-        onSave={save}
-        onDiscard={() => {
-          reset();
-          setError(null);
-        }}
-      />
-    </>
+    <Drawer
+      open
+      onClose={onClose}
+      title={library.name}
+      footer={
+        <div className="flex items-center justify-end">
+          <Button onClick={() => void save()} disabled={!dirty || saving}>
+            {saving ? t("Saving…") : t("Save changes")}
+          </Button>
+        </div>
+      }
+    >
+      <div className="space-y-4">
+        {cache.error ? (
+          <ErrorPanel error={cache.error} onRetry={() => void cache.reload()} />
+        ) : null}
+        {error ? <ErrorPanel error={error} /> : null}
+        {cache.data && draft ? (
+          <LibraryCacheCard
+            library={library}
+            data={cache.data}
+            maxBytes={draft.maxBytes}
+            ttlSeconds={draft.ttlSeconds}
+            onChange={(maxBytes, ttlSeconds) => setDraft({ maxBytes, ttlSeconds })}
+            onReload={() => {
+              void cache.reload();
+              onChanged();
+            }}
+          />
+        ) : !cache.error ? (
+          <div className="py-10 text-center">
+            <Spinner size={20} label={t("Loading library caches")} />
+          </div>
+        ) : null}
+      </div>
+    </Drawer>
   );
 }

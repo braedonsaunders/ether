@@ -83,6 +83,9 @@ func (r *Runtime) sourceHTTP(w http.ResponseWriter, q *http.Request) {
 	}
 	reply, e := r.sourceOperation(q.Context(), peer, m)
 	if e != nil {
+		if m.Op == "prepare" && e == core.ErrVideoTranscodingDisabled {
+			w.Header().Set("X-Ether-Source-Error", "video-transcoding-disabled")
+		}
 		http.Error(w, "source unavailable", 409)
 		return
 	}
@@ -404,6 +407,9 @@ func (r *Runtime) sourceCall(ctx context.Context, rt Route, m sourceRequest) (so
 		return sourceResponse{}, ErrPending
 	}
 	defer resp.Body.Close()
+	if m.Op == "prepare" && resp.StatusCode == http.StatusConflict && resp.Header.Get("X-Ether-Source-Error") == "video-transcoding-disabled" {
+		return sourceResponse{}, core.ErrVideoTranscodingDisabled
+	}
 	if resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusServiceUnavailable {
 		return sourceResponse{}, ErrPending
 	}

@@ -737,6 +737,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		KindLiveSearch:             a.adapterKindLiveSearch(),
 		ResolveSources:             kindResolver.ResolveSources,
 		ResolveSourcesResult:       kindResolver.ResolveSourcesWithResult,
+		OpenRelease:                kindResolver.OpenPluginReleaseFile,
 		PeekUsenetCheck:            kindResolver.PeekUsenetCheck,
 		AdmitBackgroundUsenetCheck: admitUsenetCheck,
 		CachePut: func(ctx context.Context, pluginID, libraryKey, name string, data io.Reader) (string, error) {

@@ -3,15 +3,48 @@ package safety
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestAdmittedPieceMayFinishAfterBedtime(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	if _, err := db.ExecContext(ctx, `INSERT INTO auth_users(id,username,title,active,created_at,updated_at) VALUES(2,'viewer','Viewer',1,0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(ctx, 2, Policy{KidProfile: true, Timezone: "UTC", AllowedHours: []int{8}}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+	u := &core.User{ID: 2}
+	if _, err := s.ConfirmAdmission(ctx, u, false, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ConfirmAdmission(ctx, u, false, now); err == nil {
+		t.Fatal("new play admitted after bedtime")
+	}
+	k := mediacheck.Keeper{Down: func() bool { return false }, Now: func() time.Time { return now }}
+	k.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := s.ConfirmPlayback(r.Context(), u, false, now); err != nil {
+			t.Fatal(err)
+		}
+		w.WriteHeader(200)
+	}), httptest.NewRecorder(), httptest.NewRequest("GET", "/piece", nil), new(mediacheck.Play), "grant", false)
+}
 
 func TestConfirmPlaybackSeesDurableRestrictionBeforeCacheReload(t *testing.T) {
 	ctx := context.Background()

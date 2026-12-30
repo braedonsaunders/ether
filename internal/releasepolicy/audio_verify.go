@@ -236,12 +236,12 @@ func ProbedAudioLanguages(streams []core.StreamInfo) []string {
 		if st.Type != "audio" {
 			continue
 		}
-		tags := langtag.EffectiveLanguages(st.Language, st.Title)
-		hasSpecific := false
+		tags := langtag.EffectiveLanguages(st.Language, langtag.AudioTitle(st.Title))
+		// A tag with a region or script stands for its own language only.
+		specific := map[string]bool{}
 		for _, tag := range tags {
-			if strings.Contains(tag, "-") {
-				hasSpecific = true
-				break
+			if base, _, ok := strings.Cut(tag, "-"); ok {
+				specific[base] = true
 			}
 		}
 		for _, tag := range tags {
@@ -249,7 +249,7 @@ func ProbedAudioLanguages(streams []core.StreamInfo) []string {
 			if tag == "" || tag == "und" || tag == "unk" || tag == "mul" || tag == "zxx" {
 				continue
 			}
-			if hasSpecific && !strings.Contains(tag, "-") {
+			if specific[tag] {
 				continue
 			}
 			if !slices.Contains(out, tag) {

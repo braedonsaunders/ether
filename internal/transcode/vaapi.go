@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -201,12 +203,13 @@ func (m *Manager) vaapiHDRFallback(st *hardwareState, info core.MediaInfo, caps 
 				continue
 			}
 			m.guardDecode(&spec, "")
-			method := spec.vaapiToneMethod(v, planPicture(spec, v, codec))
-			if method == "" {
+			amdTone := device.feat.hasFilter("tonemapx") && device.feat.drmGraphics(device.hw).Vendor == "amd"
+			if !amdTone && spec.vaapiToneMethod(v, planPicture(spec, v, codec)) == "" {
 				continue
 			}
 			plan := planVideo(spec, v)
-			if plan.err == nil && hardwareToneGraph(plan) {
+			// The card can encode SDR even when the processor maps HDR.
+			if plan.err == nil && (hardwareToneGraph(plan) || amdTone && strings.Contains(plan.graph, "tonemapx=")) {
 				return sdr, true
 			}
 		}
@@ -226,7 +229,14 @@ func (s runSpec) vaapiToneMethod(v *core.StreamInfo, pic picturePlan) vaapiToneM
 	if cache, ok := s.Features.decode.(*decodeProbeCache); ok && cache.nonblocking && v != nil {
 		key.probeHeight = max(v.Height, v.Width*9/16)
 	}
-	return s.Features.vaapiToneMap(key)
+	method := s.Features.vaapiToneMap(key)
+	// Both copied Vulkan graphs move the picture through host memory
+	// twice. On Radeon, use the existing scale-before-tonemapx path
+	// instead. Native VPP and mapped OpenCL never make that round trip.
+	if (method == vaapiToneVulkan || method == vaapiToneVulkanVPP) && !pic.tenBit && s.Features.hasFilter("tonemapx") && s.Features.drmGraphics(s.Accel).Vendor == "amd" {
+		return ""
+	}
+	return method
 }
 
 func vaapiVulkanDirectCandidate(f features, hw core.HWAccel) bool {
@@ -238,7 +248,7 @@ func vaapiVulkanDirectCandidate(f features, hw core.HWAccel) bool {
 		f.hasFilter("hwmap") && f.hasFilter("scale_vaapi") && f.drmGraphics(hw).Vendor == "intel"
 }
 
-func vaapiToneGraph(method vaapiToneMethod, device string, w, h int, decode, tenBit, softwareOut bool) (input, chain []string, upload string) {
+func vaapiToneGraph(peak bool, method vaapiToneMethod, device string, w, h int, decode, tenBit, softwareOut bool) (input, chain []string, upload string) {
 	if method == vaapiToneVulkanDirect && (!decode || softwareOut) {
 		// Preserve the copied graph for software decode and filters that need
 		// a software canvas, including the first retry after decoder failure.
@@ -274,7 +284,7 @@ func vaapiToneGraph(method vaapiToneMethod, device string, w, h int, decode, ten
 		chain = append(chain, vaapiScale(w, h, "p010le"), "tonemap_vaapi=format="+pixel+":t=bt709:m=bt709:p=bt709")
 	case vaapiToneOpenCL:
 		chain = append(chain, vaapiScale(w, h, "p010le"), "hwmap=derive_device=opencl",
-			"tonemap_opencl=tonemap=hable:desat=0:format=nv12:t=bt709:m=bt709:p=bt709",
+			openCLTone(peak, true),
 			"hwmap=derive_device=vaapi:reverse=1:extra_hw_frames=16", "format=vaapi")
 	case vaapiToneVulkan, vaapiToneVulkanVPP:
 		if method == vaapiToneVulkanVPP {
@@ -352,7 +362,7 @@ func newVAAPIToneMapper(cache *decodeProbeCache, d hwDetector, f features, hw co
 			return likely // no sample to check it with
 		}
 		ok, reason := cache.requestWithLegacy(capKey, legacy, func(ctx context.Context) (bool, string) {
-			method, why := probeVAAPIToneMap(ctx, d, hw, ffprobe, dir, key, candidates)
+			method, why := probeVAAPIToneMap(ctx, d, f, hw, ffprobe, dir, key, candidates)
 			if method == "" {
 				return false, why
 			}
@@ -370,6 +380,9 @@ func newVAAPIToneMapper(cache *decodeProbeCache, d hwDetector, f features, hw co
 
 func vaapiToneVariant(f features, hw core.HWAccel, key vaapiToneKey, candidates []vaapiToneMethod) string {
 	variant := fmt.Sprintf("%t:%t:%v", key.tenBit, key.full, candidates)
+	if slices.Contains(candidates, vaapiToneOpenCL) {
+		variant += openCLToneVariant(f.openCLPeak)
+	}
 	if f.drmGraphics(hw).main10Unsafe() {
 		variant += ":software-upload"
 	}
@@ -396,7 +409,7 @@ func vaapiToneCandidates(f features, hw core.HWAccel, key vaapiToneKey) []vaapiT
 	return candidates
 }
 
-func probeVAAPIToneMap(ctx context.Context, d hwDetector, hw core.HWAccel, ffprobe, dir string, key vaapiToneKey, candidates []vaapiToneMethod) (vaapiToneMethod, string) {
+func probeVAAPIToneMap(ctx context.Context, d hwDetector, f features, hw core.HWAccel, ffprobe, dir string, key vaapiToneKey, candidates []vaapiToneMethod) (vaapiToneMethod, string) {
 	if d.vaapiVulkan.unavailable() && !slices.ContainsFunc(candidates, func(method vaapiToneMethod) bool {
 		return !method.usesVulkan()
 	}) {
@@ -437,7 +450,7 @@ func probeVAAPIToneMap(ctx context.Context, d hwDetector, hw core.HWAccel, ffpro
 		// Qualify the upload path used when the AMD Main10 decode guard
 		// requires software decoding for the actual source.
 		decode := !amdVAAPIMain10Unsafe(vaapiDevice(hw))
-		input, chain, _ := vaapiToneGraph(method, vaapiDevice(hw), pic.w, pic.h, decode, key.tenBit, false)
+		input, chain, _ := vaapiToneGraph(f.openCLPeak, method, vaapiDevice(hw), pic.w, pic.h, decode, key.tenBit, false)
 		args = append(append([]string{}, prefix...), input...)
 		args = append(args, "-i", sample, "-vf", strings.Join(chain, ","), "-an")
 		args = append(args, encode...)
@@ -480,4 +493,66 @@ func vaapiHDRMetadata(source string) string {
 		return ""
 	}
 	return ":hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400"
+}
+
+// processorHDRLimit uses the existing software thread budget only for
+// routes doing substantial HDR work on the host. Recent progress on the
+// same conversion route takes precedence. Never run a trial at Play.
+func (m *Manager) processorHDRLimit(hw *hardwareState, info core.MediaInfo, d core.Decision) int {
+	v := info.Video()
+	if v == nil || !d.ToneMap || !d.EncodesVideo(info) || enhancementSelected(d) {
+		return 0
+	}
+	switch hw.hw.Name {
+	case AccelNone, AccelQSV:
+	case AccelVAAPI:
+		if hw.feat.drmGraphics(hw.hw).Vendor != "amd" {
+			return 0
+		}
+	default:
+		return 0
+	}
+	spec := runSpec{Info: info, Decision: d, Accel: hw.hw, Features: hw.feat}
+	m.guardDecode(&spec, "")
+	plan := planVideo(spec, v)
+	if plan.err != nil {
+		return 0
+	}
+	switch hw.hw.Name {
+	case AccelQSV:
+		// UHD software decode and scale before upload on older Intel.
+		if hasHardwareDecode(plan.inputArgs) || !strings.Contains(plan.graph, "tonemap_opencl=") && !strings.Contains(plan.graph, "tonemapx=") {
+			return 0
+		}
+	case AccelVAAPI:
+		if hardwareToneGraph(plan) || !strings.Contains(plan.graph, "tonemapx=") {
+			return 0
+		}
+	}
+	threads := runtime.GOMAXPROCS(0)
+	limit := 0
+	for {
+		w, h := decisionOutputSize(v, spec.Decision)
+		speed := m.measuredEncodeSpeed(spec, continuationCommand(spec))
+		need := softwareThreadBudget(w, h, math.MaxInt)
+		if hw.hw.Name == AccelNone && int64(v.Width)*int64(v.Height) > 1920*1080 {
+			// Estimate extra software HDR work from one machine, with more headroom above HD.
+			if int64(w)*int64(h) > 1920*1080 {
+				need *= 2
+			} else {
+				need += need / 2
+			}
+		}
+		if speed >= ladderWithdrawalSpeed || speed == 0 && (h <= 720 || threads >= need) {
+			return limit
+		}
+		// Check every lower rung for evidence before applying the
+		// thread estimate, including an already successful 1440p.
+		next := nextEncodeHeight(h)
+		if next == 0 || limit > 0 && next >= limit {
+			return limit
+		}
+		limit = next
+		spec = lowerEncodeSpec(spec, next, lowerQualityForSpeed)
+	}
 }

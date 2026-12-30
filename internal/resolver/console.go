@@ -410,7 +410,7 @@ func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts Search
 	if p, ok := s.PinFor(t.Key); ok {
 		out.Pin = &p
 	}
-	pin, note := s.pinForResolve(req)
+	pin, note := s.pinForResolve(ctx, req)
 	out.PinNote = note
 	if pin != nil {
 		pinned = &pin.Release
@@ -419,7 +419,8 @@ func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts Search
 		}
 	}
 	cands, _, err := s.rankCandidatesWith(ctx, req, sreq, profile, results, &trace, "", rankEnv{
-		consolePin: pinned, allowReleaseTitleSync: releaseTitleLastResortAllowed(ctx, req),
+		consolePin: pinned, consoleRows: &results,
+		allowReleaseTitleSync: releaseTitleLastResortAllowed(ctx, req),
 		allowReleaseTitleWarm: releaseTitleWarmAllowed(ctx, req),
 	})
 	if err != nil {
@@ -878,12 +879,14 @@ func (s *Service) SeasonReleases(ctx context.Context, season *core.Title, episod
 			epOut.Pin = &p
 		}
 		pinID := ""
-		if pin, _ := s.pinForResolve(req); pin != nil {
+		if pin, _ := s.pinForResolve(ctx, req); pin != nil {
 			pinID = pin.Release.ID
 			results = withRelease(results, pin.Release)
 		}
 		var trace Trace
-		cands, _, err := s.rankCandidatesLocal(ctx, req, sreqs[i], profile, results, &trace, pinID, true)
+		cands, _, err := s.rankCandidatesWith(ctx, req, sreqs[i], profile, results, &trace, pinID, rankEnv{
+			consoleRows: &results, allowReleaseTitleWarm: releaseTitleWarmAllowed(ctx, req),
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -1460,7 +1463,8 @@ WHERE h.rating_key=? AND h.release_id<>'' AND h.resolved_at>=? AND h.background=
 			keys[key] = struct{}{}
 		}
 	}
-	err := s.forgetSlowPlaybackSources(ctx, t.Key, releases)
+	s.clearReleaseStalls(releases)
+	var err error
 	forgotAt := s.now()
 	for key := range keys {
 		s.noteForgotPlayback(key, forgotAt)

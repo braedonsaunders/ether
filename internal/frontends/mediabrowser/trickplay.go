@@ -335,7 +335,12 @@ func (i *instance) trickplayBIF(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var width int
-	if raw := r.URL.Query().Get("Width"); raw != "" {
+	raw, _, valid := route.SingleQuery(r.URL.Query(), "Width")
+	if !valid {
+		http.NotFound(w, r)
+		return
+	}
+	if raw != "" {
 		var err error
 		width, err = strconv.Atoi(raw)
 		if err != nil || width <= 0 {

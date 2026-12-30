@@ -2703,16 +2703,24 @@ func recommendationTypeMatches(want, got frontend.MediaType) bool {
 
 func recommendationWire(row frontend.Row) (string, string) {
 	title := strings.TrimSpace(row.Title)
+	baseline := func(key string, prefixes ...string) string {
+		if row.TitleMessage != nil {
+			if value := strings.TrimSpace(row.TitleMessage.Args[key]); value != "" {
+				return value
+			}
+		}
+		return recommendationBaseline(title, prefixes...)
+	}
 	switch row.Kind {
 	case "because-you-watched":
-		return "SimilarToRecentlyPlayed", recommendationBaseline(title, "because you watched ", "because you've watched ")
+		return "SimilarToRecentlyPlayed", baseline("title", "because you watched ", "because you've watched ")
 	case "favorites":
-		return "SimilarToLikedItem", recommendationBaseline(title, "because you liked ", "because you like ")
+		return "SimilarToLikedItem", baseline("title", "because you liked ", "because you like ")
 	case "more-from-person":
 		if strings.Contains(strings.ToLower(title), "director") {
-			return "HasDirectorFromRecentlyPlayed", recommendationBaseline(title, "more from ")
+			return "HasDirectorFromRecentlyPlayed", baseline("name", "more from ")
 		}
-		return "HasActorFromRecentlyPlayed", recommendationBaseline(title, "more from ")
+		return "HasActorFromRecentlyPlayed", baseline("name", "more from ")
 	default:
 		if strings.Contains(strings.ToLower(title), "director") {
 			return "HasDirectorFromRecentlyPlayed", title

@@ -3,6 +3,7 @@
 package stats
 
 import (
+	"cmp"
 	"container/list"
 	"context"
 	"database/sql"
@@ -162,10 +163,12 @@ type Options struct {
 	OwnsLiveSamples func() bool
 	LocalityReason  func(ip string, remote bool) string
 	Playback        core.Playback
-	Providers       func() []usenet.ProviderStats
-	Indexers        func(context.Context) ([]newznab.Remaining, error)
-	Logger          *slog.Logger
-	Now             func() time.Time
+	// PluginMedia names the plugin items and apps of history rows.
+	PluginMedia PluginMediaLookup
+	Providers   func() []usenet.ProviderStats
+	Indexers    func(context.Context) ([]newznab.Remaining, error)
+	Logger      *slog.Logger
+	Now         func() time.Time
 	// NodeID identifies this node in a cluster. Plays are tagged with it and
 	// New closes only this node's unfinished plays. Empty for a standalone
 	// server, which therefore closes every unfinished play as before.
@@ -475,6 +478,11 @@ func (s *Service) Record(ctx context.Context, p *core.PlaySession, ended bool, p
 	if strings.HasPrefix(p.ClientID, "channel-input/") || strings.HasPrefix(p.Client.ClientID, "channel-input/") {
 		return nil
 	}
+	if p.LiveChannel != nil && p.LiveHistoryPart != "" {
+		part := *p
+		part.ID = part.LiveHistoryPart
+		p = &part
+	}
 	problem = clampTimelineText(problem)
 	if ended && p.AttemptOutcome.Code == core.LivePreviewCanceled {
 		return s.recordPreviewCancellation(ctx, *p)
@@ -726,13 +734,14 @@ func (s *Service) record(ctx context.Context, r playSnapshot) error {
 	if clientID == "" {
 		clientID = p.ClientID
 	}
+	deviceID := cmp.Or(p.Client.App, clientID)
 	var registered Device
-	if clientID != "" {
+	if deviceID != "" {
 		deviceCtx := ctx
 		if r.deviceQueryStats != nil {
 			deviceCtx = store.CarryQueryStats(ctx, r.deviceQueryStats)
 		}
-		registered = s.dash.seeDeviceContext(deviceCtx, clientID, device, p.Client.Platform)
+		registered = s.dash.seeDeviceContext(deviceCtx, deviceID, device, p.Client.Platform)
 	}
 	q := r.measure
 	watchedMS := r.watchedMS
@@ -818,13 +827,13 @@ func (s *Service) record(ctx context.Context, r playSnapshot) error {
 		d := r.delivery
 		d.once.Do(func() { s.opts.DeliveredVOD(d.id, d.viewer, d.key, d.protocol, d.started) })
 	}
-	if err == nil && clientID != "" {
+	if err == nil && deviceID != "" {
 		if s.dash.registry.localWrites != nil {
 			if registered.ID > 1 {
 				err = s.dash.registry.noteLocalPlay(ctx, registered, now.Unix(), p.ID, p.Client.Version)
 			}
 		} else {
-			_, err = s.db.ExecContext(ctx, `UPDATE stats_device_registry SET last_seen=?,latest_play_id=?,app_version=COALESCE(NULLIF(?,''),app_version) WHERE client_identifier=? AND last_seen<=?`, now.Unix(), p.ID, p.Client.Version, clientID, now.Unix())
+			_, err = s.db.ExecContext(ctx, `UPDATE stats_device_registry SET last_seen=?,latest_play_id=?,app_version=COALESCE(NULLIF(?,''),app_version) WHERE client_identifier=? AND last_seen<=?`, now.Unix(), p.ID, p.Client.Version, deviceID, now.Unix())
 		}
 	}
 	return err
@@ -868,7 +877,7 @@ func (s *Service) ObserveState(ev state.Event) {
 			if s.opts.AccountName != nil {
 				name = s.opts.AccountName(ev.UserID)
 			}
-			s.dash.RecordPlay(ev.UserID, name, ev.Origin.ClientID, typ, int64(ev.Duration/time.Second))
+			s.dash.RecordPlay(ev.UserID, name, cmp.Or(ev.Origin.App, ev.Origin.ClientID), typ, int64(ev.Duration/time.Second))
 		}
 	}
 }
@@ -1145,6 +1154,8 @@ type Play struct {
 	UserID            int64               `json:"userId"`
 	Key               int64               `json:"ratingKey"`
 	PluginItem        bool                `json:"pluginItem,omitempty"`
+	MediaClass        core.MediaClass     `json:"mediaClass,omitempty"`
+	PluginName        string              `json:"pluginName,omitempty"`
 	Username          string              `json:"username"`
 	Title             string              `json:"title"`
 	ChannelID         string              `json:"channelId,omitempty"`
@@ -1238,11 +1249,12 @@ func historyWindow(since, until time.Time, user int64) (string, []any) {
 	return where, args
 }
 
-type historyReader interface {
+// HistoryReader reads a page of history: the database, or one snapshot of it.
+type HistoryReader = interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-func (s *Service) historyRows(ctx context.Context, db historyReader, where string, args []any, limit int) ([]Play, error) {
+func (s *Service) historyRows(ctx context.Context, db HistoryReader, where string, args []any, limit int) ([]Play, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
@@ -1251,13 +1263,13 @@ func (s *Service) historyRows(ctx context.Context, db historyReader, where strin
 	pageArgs := append(slices.Clone(args), limit)
 	pageArgs = append(pageArgs, args...)
 	pageArgs = append(pageArgs, limit, limit)
-	// Limit both populations before merging. The outer lookup only decodes
-	// the final page, and neither branch needs to sort an unfiltered window.
+	// Limit both populations before merging. The outer lookup reads plays
+	// by primary key.
 	rows, err := db.QueryContext(ctx, `WITH page AS MATERIALIZED (
 		SELECT id,started FROM (`+keys+historyRecorded+` AND `+where+bound+`) recorded
 		UNION ALL
 		SELECT id,started FROM (`+keys+historyRefused+` AND `+where+bound+`) refused`+bound+`
-	) SELECT p.id,user_id,rating_key,username,title,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,platform,device,decision,client_protocol,p.started,updated,ended,bytes,watched_ms,duration_ms,completed,failovers,error,client_ip,
+	) SELECT p.id,user_id,rating_key,username,p.title,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,platform,device,decision,client_protocol,p.started,updated,ended,bytes,watched_ms,duration_ms,completed,failovers,error,client_ip,
 		`+historyFailedStart+`,`+measuredStartMS+`,`+deliveryKind+`,
 		release_id,release_name,quality_fallback,attempt_outcome,transcode_node_id,delivery_processor,delivery_height,audio_effects,software_encode_reason,reason_kind,source_kind
 	FROM page CROSS JOIN stats_plays p WHERE p.id=page.id ORDER BY page.started DESC`, pageArgs...)
@@ -1290,7 +1302,10 @@ func (s *Service) historyRows(ctx context.Context, db historyReader, where strin
 	if len(out) == 0 && scanErr != nil {
 		return nil, scanErr
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, s.setActivityMedia(ctx, db, out)
 }
 
 type historyTotals struct {

@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -47,6 +48,8 @@ func (c *Catalog) upsertSummaryBatch(ctx context.Context, titles []core.Title, b
 		var aliases []sourceAliasWrite
 		var aliasLocks sourceAliasLocks
 		packedKeys := packedWriteKeys(titles[start:end])
+		var marked func()
+		wrote := c.writingRows()
 		err := c.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
 			if postgres {
 				if err := lockUpsertShows(ctx, tx, items, aliasLocks); err != nil {
@@ -54,15 +57,21 @@ func (c *Catalog) upsertSummaryBatch(ctx context.Context, titles []core.Title, b
 				}
 			}
 			for _, item := range items {
+				c.applyMark(&item.t, &item.o)
 				if err := upsertOne(ctx, tx, item.t, item.o, now); err != nil {
 					return err
 				}
 			}
 			var err error
+			if marked, err = c.storeMarks(ctx, tx, itemMarkKeys(items)); err != nil {
+				return err
+			}
 			aliases, err = c.reconcilePackedWrites(ctx, tx, packedKeys, &aliasLocks)
 			return err
 		})
 		if err == nil {
+			marked()
+			wrote(itemMarkKeys(items)...)
 			c.writeGen.Add(1)
 			c.noteSlowTitle(ctx, titles[start:end])
 			c.publishSourceAliases(ctx, aliases, titles[start:end])
@@ -1862,20 +1871,28 @@ func (c *Catalog) collection(ctx context.Context, tmdbCollection int64) (string,
 	// request, except for one the mirror has no parts of yet.
 	var name string
 	var fetchedAt int64
-	_ = c.db.QueryRowContext(ctx, `SELECT name, fetched_at FROM catalog_collections WHERE tmdb_id=?`, tmdbCollection).Scan(&name, &fetchedAt)
+	var parts sql.NullString
+	_ = c.db.QueryRowContext(ctx, `SELECT c.name, c.fetched_at, d.items FROM catalog_collections c
+		LEFT JOIN catalog_detail_lists d ON d.source='collection' AND d.id=c.tmdb_id
+		WHERE c.tmdb_id=?`, tmdbCollection).Scan(&name, &fetchedAt, &parts)
 	items, err := c.queryTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles WHERE collection_id=? AND type='movie' ORDER BY released_ts ASC`, tmdbCollection)
 	if err != nil {
 		return "", nil, err
 	}
 	if len(items) > 0 {
+		if name == "" {
+			name = items[0].CollectionName
+		}
+		if keys := c.unlinkedCollectionParts(ctx, tmdbCollection, parts); keys != nil {
+			_ = c.hydrate(ctx, fmt.Sprintf("collection-link:%d", tmdbCollection), 0, func(ctx context.Context) error {
+				return c.linkCollectionParts(ctx, tmdbCollection, name, keys)
+			})
+		}
 		if c.TMDBConfigured() && c.now().Sub(time.Unix(fetchedAt, 0)) > collectionRefreshAfter {
 			_ = c.hydrate(ctx, fmt.Sprintf("collection-refresh:%d", tmdbCollection), 0, func(ctx context.Context) error {
 				_, _, err := c.fetchCollection(ctx, tmdbCollection, true)
 				return err
 			})
-		}
-		if name == "" {
-			name = items[0].CollectionName
 		}
 		return name, c.seriesTitles(ctx, items), nil
 	}
@@ -1896,6 +1913,42 @@ func (c *Catalog) collection(ctx context.Context, tmdbCollection int64) (string,
 
 // collectionRefreshAfter spaces a mirrored franchise's TMDB refreshes.
 const collectionRefreshAfter = 24 * time.Hour
+
+// unlinkedCollectionParts returns the stored part list of a franchise when a
+// film of it that the catalogue holds isn't linked to it yet. The link is made
+// from what is stored, so TMDB is never asked for it. A part without a film row
+// can't be linked and is no reason to try.
+func (c *Catalog) unlinkedCollectionParts(ctx context.Context, id int64, parts sql.NullString) []core.RatingKey {
+	var keys []core.RatingKey
+	if !parts.Valid || json.Unmarshal([]byte(parts.String), &keys) != nil || len(keys) == 0 {
+		return nil
+	}
+	where, args := c.keyMembership("key", false, keys)
+	var one int
+	if err := c.db.QueryRowContext(ctx, `SELECT 1 FROM catalog_titles WHERE type='movie' AND collection_id<>? AND `+where+` LIMIT 1`,
+		append([]any{id}, args...)...).Scan(&one); err != nil {
+		return nil
+	}
+	return keys
+}
+
+// linkCollectionParts links the films of a franchise's part list to it,
+// without replacing their details or advancing their own freshness timestamp.
+func (c *Catalog) linkCollectionParts(ctx context.Context, id int64, name string, keys []core.RatingKey) error {
+	where, args := c.keyMembership("key", false, keys)
+	res, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET collection_id=?,
+		collection_name=COALESCE(NULLIF(?, ''), collection_name)
+		WHERE type='movie' AND (collection_id<>? OR (?<>'' AND collection_name<>?)) AND `+where,
+		append([]any{id, name, id, name, name}, args...)...)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if n > 0 {
+		c.writeGen.Add(1)
+	}
+	return err
+}
 
 // fetchCollection reads TMDB parts. Only the detached fill writes them directly.
 func (c *Catalog) fetchCollection(ctx context.Context, tmdbCollection int64, background bool) (string, []core.Title, error) {
@@ -2093,7 +2146,7 @@ func (c *Catalog) ByExternalIDForType(ctx context.Context, source, id string, ty
 func (c *Catalog) getOrStored(ctx context.Context, key core.RatingKey, allowUnfiltered bool) (*core.Title, error) {
 	t, err := c.Get(ctx, key)
 	if err != nil && allowUnfiltered {
-		if st, serr := c.loadByKey(ctx, key); serr == nil && st != nil && !st.t.Adult {
+		if st, serr := c.loadByKey(ctx, key); serr == nil && st != nil && !c.hiddenFrom(ctx, &st.t) {
 			return &st.t, nil
 		}
 	}

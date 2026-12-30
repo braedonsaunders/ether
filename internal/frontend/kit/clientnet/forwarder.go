@@ -17,7 +17,7 @@ const forwarderWindow = 24 * time.Hour
 const maxForwarders = 16
 
 // UntrustedForwarderSighting is a home-network peer that is not a trusted
-// proxy but keeps sending forwarding headers that name a public address:
+// proxy but keeps sending forwarding headers that name a public or overlay address:
 // usually a reverse proxy the owner has not trusted yet.
 type UntrustedForwarderSighting struct {
 	Peer      netip.Addr
@@ -31,10 +31,10 @@ var forwarders struct {
 	seen map[netip.Addr]*UntrustedForwarderSighting
 }
 
-// noteUntrustedForwarder records peer when r names a public client address in
+// noteUntrustedForwarder records peer when r names a public or overlay client in
 // a forwarding header. The header is not believed; it only suggests a proxy.
 func noteUntrustedForwarder(r *http.Request, peer netip.Addr) {
-	if peer.IsLoopback() || !localProxyIP(peer) || !forwardsPublicClient(r) {
+	if peer.IsLoopback() || !localProxyIP(peer) || !forwardsRemoteClient(r) {
 		return
 	}
 	now := time.Now()
@@ -63,7 +63,7 @@ func noteUntrustedForwarder(r *http.Request, peer netip.Addr) {
 	s.LastSeen = now
 }
 
-func forwardsPublicClient(r *http.Request) bool {
+func forwardsRemoteClient(r *http.Request) bool {
 	var hops []string
 	for _, v := range r.Header.Values("X-Forwarded-For") {
 		hops = append(hops, strings.Split(v, ",")...)
@@ -84,7 +84,8 @@ func forwardsPublicClient(r *http.Request) bool {
 	}
 	for _, hop := range hops {
 		ip, err := netip.ParseAddr(strings.TrimSpace(hop))
-		if err == nil && ip.Unmap().IsGlobalUnicast() && !LAN(ip.Unmap()) {
+		ip = ip.Unmap()
+		if err == nil && ip.IsGlobalUnicast() && (overlay.Contains(ip) || !LAN(ip)) {
 			return true
 		}
 	}

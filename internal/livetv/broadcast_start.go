@@ -162,8 +162,8 @@ func (s *Service) screenStyle(c Channel, offair bool) string {
 // Steady decode/re-encode pipeline instead of trying direct copy/remux first.
 // Standard IPTV channels copy or remux by default and only escalate to Steady
 // when the viewer cannot decode the source video, the owner opts in (force
-// transcode, rock-solid reserve, or station look), a shared Steady broadcast
-// is already active, or the channel's preferred source has proven flaky.
+// transcode, rock-solid reserve, or station look), or a shared Steady broadcast
+// is already active. What went wrong in an earlier start says nothing here.
 func (s *Service) preferSteadyAtTune(c Channel, key broadcastKey) bool {
 	if c.Kind != "iptv" {
 		return true
@@ -173,22 +173,6 @@ func (s *Service) preferSteadyAtTune(c Channel, key broadcastKey) bool {
 	}
 	if s.broadcasts.running(key) != nil {
 		return true
-	}
-	if candidates := s.orderedSourceCandidates(c); len(candidates) > 0 {
-		// Only the leading candidate decides the initial delivery mode.
-		src := candidates[0]
-		if history, ok := s.sourceHistory(c.ID, src); ok {
-			if facts := history.TuneFacts; facts != nil && s.o.Now().Sub(facts.At) < tuneFactsLifetime {
-				code, _ := steadyRefusal(&facts.Info)
-				if code == steadyRefusedUHD || code == steadyRefusedHDR {
-					// The Direct tune verifies the current stream. Avoid a
-					// separate Steady admission probe for a feed that Steady
-					// could not serve when last measured.
-					return false
-				}
-			}
-		}
-		return s.steadyClass(c, src) == steadyClassFlaky
 	}
 	return false
 }
@@ -238,7 +222,7 @@ func (s *Service) screenRequest(c Channel, reason string) core.ClipRequest {
 	if c.Look != nil && c.Look.LookID != "" {
 		lookID = c.Look.LookID
 	}
-	return core.ClipRequest{LookID: lookID, Moment: "screen." + style, ChannelID: c.ID, Bind: map[string]string{"screen.reason": reason, "screen.back": "", "channel.name": c.Name, "channel.number": c.Number, "screen.stationId": station, "screen.generic": generic}}
+	return core.ClipRequest{LookID: lookID, Moment: "screen." + style, ChannelID: c.ID, Bind: map[string]string{"screen.reason": reason, "screen.back": "", "channel.name": c.displayName(), "channel.number": c.Number, "screen.stationId": station, "screen.generic": generic}}
 }
 func (s *Service) openGraphicsDecoder(ctx context.Context, runner transcode.ContinuousRunner, request core.ClipRequest, format transcode.RawFormat, loop bool) (transcode.Decoder, func(), error) {
 	if s.o.Graphics == nil {
@@ -296,7 +280,7 @@ func (s *Service) openGraphicsDecoder(ctx context.Context, runner transcode.Cont
 }
 
 func (p *scheduleBroadcastPlanner) standbyPlan() (broadcastPlan, bool) {
-	c := p.channel
+	c := p.air()
 	if c.Look == nil || c.Look.LookID == "" || p.s == nil || p.s.o.Graphics == nil {
 		return broadcastPlan{}, false
 	}
@@ -353,13 +337,13 @@ func (p *scheduleBroadcastPlanner) screen(time.Time) broadcastPlan {
 		standby.id = "screen-" + standby.id
 		return standby
 	}
-	return p.s.screenPlan(p.channel, p.runner, p.format)
+	return p.s.screenPlan(p.air(), p.runner, p.format)
 }
 
 // Keep the current title ready independently of provider outage screens.
 // Standby masters contain background only; they cannot air as opening cards.
 func (p *scheduleBroadcastPlanner) momentRequestAt(now time.Time) (core.ClipRequest, string) {
-	c := p.s.graphicsChannel(p.channel)
+	c := p.s.graphicsChannel(p.air())
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	selected := Programme{Item: Item{Slate: "ident"}}
@@ -397,7 +381,7 @@ func (p *scheduleBroadcastPlanner) momentScreenAt(now time.Time) broadcastPlan {
 	if p.s.o.Graphics == nil {
 		return broadcastPlan{}
 	}
-	c := p.channel
+	c := p.air()
 	request, id := p.momentRequestAt(now)
 	return broadcastPlan{id: "moment-card-" + c.ID + "-" + id + "-" + request.Moment, element: request.Moment, open: func(ctx context.Context) (transcode.Decoder, func(), error) {
 		if p.s.o.Graphics == nil || c.Look == nil {
@@ -477,7 +461,7 @@ func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed
 		}
 		return nil, core.ErrNotAvailable
 	}
-	key := broadcastKey{channelID: c.ID}
+	key := broadcastKey{channelID: c.ID, audience: c.audience}
 	if c.Personal != nil {
 		key.viewerID = user.ID
 	}
@@ -565,12 +549,9 @@ func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed
 		baseHeight, baseBitrate = base.height, base.kbps
 	}
 	var attrs []any
-	if admitted != nil {
-		attrs = []any{"allocation", admitted.class}
-		if admitted.link != nil {
-			attrs = append(attrs, "source_open_elapsed", admitted.sourceOpenElapsed,
-				"probe_elapsed", admitted.probeElapsed, "first_picture_elapsed", admitted.pictureElapsed)
-		}
+	if admitted != nil && admitted.link != nil {
+		attrs = append(attrs, "source_open_elapsed", admitted.sourceOpenElapsed,
+			"probe_elapsed", admitted.probeElapsed, "first_picture_elapsed", admitted.pictureElapsed)
 	}
 	startCtx := ctx
 	if c.Kind == "iptv" {
@@ -850,6 +831,9 @@ func (s *Service) launchBroadcast(ctx context.Context, ss *session, l broadcastL
 				provider.startupOutage = admitted.outage
 				if admitted.link != nil {
 					provider.primed = admitted.link
+					if admitted.info != nil {
+						provider.primed.admittedVideo = admitted.info.Video()
+					}
 					provider.ladder.next = admitted.link.src.ID
 					provider.handoffSource = admitted.link.src.ID
 					provider.handoffPosition = admitted.link.handoffPosition
@@ -891,7 +875,13 @@ func (s *Service) launchBroadcast(ctx context.Context, ss *session, l broadcastL
 	}
 	id := renditionID(outputHeight, bitrate, decision.AppliedAudioEffects())
 	if c.Kind == "iptv" {
-		s.sessionLog(ss).Info("live playback path selected", append([]any{"path", "steady", "width", format.Width, "height", format.Height, "fps", rate, "rendition_height", outputHeight, "bitrate_kbps", bitrate}, l.logAttrs...)...)
+		var input *core.MediaInfo
+		output := decision
+		if admitted != nil && admitted.info != nil {
+			input = admitted.info
+			output.AudioStream = input.DefaultEmbeddedAudioIndex()
+		}
+		s.logPlaybackPath(ss, input, output, append([]any{"path", "steady", "width", format.Width, "height", format.Height, "fps", rate, "rendition_height", outputHeight, "bitrate_kbps", bitrate}, l.logAttrs...)...)
 	}
 	lease, err := s.broadcasts.acquire(ctx, key, id, decision, create, caps)
 	if err != nil && outputHeight > 1080 && ctx.Err() == nil && !errors.Is(err, transcode.ErrTooManyTranscodes) && !errors.Is(err, core.ErrNotFound) && !errors.Is(err, context.Canceled) {
@@ -966,7 +956,7 @@ func (p *scheduleBroadcastPlanner) introPlan(now time.Time) (broadcastPlan, time
 		break
 	}
 	p.mu.Unlock()
-	c := p.s.personalChannel(p.s.serviceContext(), p.channel, &p.user)
+	c := p.s.personalChannel(p.s.serviceContext(), p.air(), &p.user)
 	if welcome, ok := p.s.personalWelcome(c, now); ok {
 		p.joinAt = welcome.End
 		return p.programme(welcome), welcome.End.Sub(now)

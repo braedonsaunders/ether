@@ -125,6 +125,29 @@ describe("plugin setting kinds", () => {
     );
   }
 
+  it("reserves room for long plugin choices even when the selected label is short", () => {
+    const groups = schemaToFieldGroups(
+      {
+        fields: [
+          {
+            key: "coverage",
+            kind: "select",
+            label: "Coverage",
+            options: [
+              { value: "live", label: "Live" },
+              { value: "both", label: "Live & upcoming games" },
+            ],
+          },
+        ],
+      },
+      {},
+      {},
+      null,
+    );
+    render(<Harness def={groups[0]!.fields[0]!} initial="live" />);
+    expect(screen.getByRole("button", { name: "Coverage" }).closest(".lg\\:w-56")).toBeTruthy();
+  });
+
   it("maps textarea, color and rows from a plugin schema", () => {
     const groups = schemaToFieldGroups(
       {

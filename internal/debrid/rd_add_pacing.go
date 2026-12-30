@@ -137,14 +137,28 @@ type rdPace struct {
 
 func (p *accountPacer) rdAddPace(ctx context.Context, background bool) rdPace {
 	pace := rdPace{spacing: p.addSpacing, limit: rdAddsPerMinute, background: background, keep: core.KeepWork(ctx), play: !background && laneOf(ctx).Lane == lane.Play}
-	explicit := !background && explicitPlayLane(ctx)
-	if explicit {
+	unspaced := !background && explicitPlayLane(ctx)
+	if !unspaced && pace.play {
+		// A detached range may need to add again on behalf of its viewer.
+		// Check the current read's demand too, since read-ahead inherits the caller.
+		caller := ctx
+		for {
+			inherited, ok := caller.Value(inheritedAddPermissionKey{}).(context.Context)
+			if !ok {
+				break
+			}
+			caller = inherited
+		}
+		unspaced = core.ViewerWaitingForAdapterMedia(caller) && lane.Of(ctx).Lane == lane.Play &&
+			gateUrgent(ctx) && !core.IsUnattendedMedia(caller)
+	}
+	if unspaced {
 		pace.spacing = 0
 	}
 	if background || p.hintedAddSpacing <= 0 || p.hintedAddSpacing >= p.addSpacing {
 		return pace
 	}
-	if explicit {
+	if unspaced {
 		pace.window = rdPlayWindow
 		return pace
 	}

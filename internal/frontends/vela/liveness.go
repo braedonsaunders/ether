@@ -162,6 +162,9 @@ func (i *instance) checkDisconnectedSession(id string, s *playSession) {
 		if s.signal != nil {
 			s.publish("ended")
 		}
+	} else if s.ended.IsZero() && !s.streamOpen {
+		// It didn't stop in time. The app is still gone, so it is tried again.
+		s.armDisconnectTimerLocked(grace, retry)
 	}
 	s.mu.Unlock()
 }

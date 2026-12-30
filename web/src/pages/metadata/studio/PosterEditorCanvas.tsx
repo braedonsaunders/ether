@@ -116,11 +116,11 @@ function isEditableElement(target: EventTarget | null): boolean {
 }
 
 /**
- * Strip purely geometric, visibility, lock, and paint-order fields before
- * building the debounced canvas fetch URL so dragging, resizing, opacity
- * scrubbing, hiding, and reordering run at instant 60fps with zero refetches.
+ * Leave client-only geometry out of the debounced canvas request. The server
+ * needs committed wide placements to keep an automatic logo above the line,
+ * and the network placement to sample its colour. Gestures stay local.
  */
-function stripGeometryForFetch(settings: Overlays): Overlays {
+function stripGeometryForFetch(settings: Overlays, wide: boolean): Overlays {
   const srcCanvas = settings.canvas;
   let hasHiddenLayer = false;
 
@@ -131,11 +131,15 @@ function stripGeometryForFetch(settings: Overlays): Overlays {
       for (const [id, placement] of Object.entries(srcCanvas.objects)) {
         if (!placement) continue;
         if (placement.hidden) hasHiddenLayer = true;
-        // Auto color is sampled at the saved placement. Dragging still uses
-        // the current raster until the new placement is committed.
         objects[id] =
-          id === "network" && srcCanvas.networkColor === "auto"
-            ? { x: placement.x, y: placement.y, scale: placement.scale }
+          (id === "network" && srcCanvas.networkColor === "auto") ||
+          (wide && (id === "logo" || id === "ratings"))
+            ? {
+                x: placement.x,
+                y: placement.y,
+                scale: placement.scale,
+                hidden: wide && id === "ratings" ? placement.hidden : undefined,
+              }
             : id === "age" && placement.hidden
               ? { hidden: true }
               : {};
@@ -270,8 +274,8 @@ export function PosterEditorCanvas({
   const pixels = Math.ceil((fitWidth * (window.devicePixelRatio || 1)) / 240) * 240;
 
   const fetchSettings = useMemo(
-    () => stripGeometryForFetch(effectiveSettings),
-    [effectiveSettings],
+    () => stripGeometryForFetch(effectiveSettings, wide),
+    [effectiveSettings, wide],
   );
 
   const fetchUrl = useMemo(
@@ -356,7 +360,9 @@ export function PosterEditorCanvas({
       const live = dragOverride?.id === entry.id ? dragOverride : null;
       const effScale = live?.scale ?? scale;
       let x = live ? live.x : (entry.placement.x ?? baseLayer.naturalX);
-      let y = live ? live.y : (entry.placement.y ?? baseLayer.naturalY);
+      let y = live
+        ? live.y
+        : (entry.placement.y ?? (wide && entry.id === "logo" ? baseLayer.y : baseLayer.naturalY));
       let width = live?.width ?? baseW * effScale;
       let height = live?.height ?? baseH * effScale;
       const safe = baseLayer.safeArea;
@@ -673,6 +679,16 @@ export function PosterEditorCanvas({
         else dnx = 0;
       }
 
+      // Give an automatic logo axis priority over nearby guides. Small
+      // drift on a sideways drag must not pin this title's top on every card.
+      const keepAxes = wide && g.id === "logo";
+      const threshold = 0.018;
+      if (keepAxes && !e.altKey) {
+        const placement = g.initialSettings.canvas?.objects?.logo;
+        if (placement?.x == null && Math.abs(dnx) < threshold) dnx = 0;
+        if (placement?.y == null && Math.abs(dny) < threshold) dny = 0;
+      }
+
       const rawX = g.initialX + dnx;
       const rawY = g.initialY + dny;
 
@@ -681,7 +697,7 @@ export function PosterEditorCanvas({
         {
           width: 1,
           height: 1,
-          threshold: 0.018,
+          threshold,
           safeInset: 0.04,
           others: g.otherRects,
           enabled: !e.altKey,
@@ -689,13 +705,13 @@ export function PosterEditorCanvas({
       );
 
       const nextGuides: StudioSnapGuides = {};
-      if (snapped.guides.x !== undefined) {
+      if (snapped.guides.x !== undefined && (!keepAxes || dnx !== 0)) {
         const desc = describeGuide(snapped.guides.x, "x", g.siblings);
         nextGuides.x = snapped.guides.x * canvasW;
         nextGuides.xLabel = desc.label;
         nextGuides.xKind = desc.kind;
       }
-      if (snapped.guides.y !== undefined) {
+      if (snapped.guides.y !== undefined && (!keepAxes || dny !== 0)) {
         const desc = describeGuide(snapped.guides.y, "y", g.siblings);
         nextGuides.y = snapped.guides.y * canvasH;
         nextGuides.yLabel = desc.label;
@@ -703,12 +719,13 @@ export function PosterEditorCanvas({
       }
       setGuides(nextGuides);
 
-      const x = round4(clamp(snapped.x, -0.1, 0.98));
-      const y = round4(clamp(snapped.y, -0.1, 0.98));
-      const unchanged = Math.abs(x - g.initialX) < 0.0001 && Math.abs(y - g.initialY) < 0.0001;
-      g.pendingNext = unchanged
-        ? undefined
-        : updateObjectPlacement(g.initialSettings, g.id, { x, y });
+      const x = keepAxes && !dnx ? g.initialX : round4(clamp(snapped.x, -0.1, 0.98));
+      const y = keepAxes && !dny ? g.initialY : round4(clamp(snapped.y, -0.1, 0.98));
+      const movedX = Math.abs(x - g.initialX) >= 0.0001;
+      const movedY = Math.abs(y - g.initialY) >= 0.0001;
+      const patch = !keepAxes || (movedX && movedY) ? { x, y } : movedX ? { x } : { y };
+      g.pendingNext =
+        movedX || movedY ? updateObjectPlacement(g.initialSettings, g.id, patch) : undefined;
       updateLiveTransform({ id: g.id, x, y });
       return;
     }
@@ -797,6 +814,22 @@ export function PosterEditorCanvas({
     const nextScale = round4(clamp(g.initialScale * ratio, 0.3, 3.0));
     const newW = g.naturalWidth * nextScale;
     const newH = g.naturalHeight * nextScale;
+
+    // A logo's measured top belongs to this title only. Resize around its
+    // lower edge without turning either automatic axis into a saved position.
+    if (wide && g.id === "logo") {
+      const canvas = g.initialSettings.canvas;
+      const look = canvas?.landscapeLook;
+      const fixedTop =
+        canvas?.objects?.logo?.y != null || look?.logoTop || look?.logoAnchor === "top-left";
+      const y = fixedTop ? g.initialY : g.initialY + g.height - newH;
+      g.pendingNext =
+        nextScale === g.initialScale
+          ? undefined
+          : updateObjectPlacement(g.initialSettings, g.id, { scale: nextScale });
+      updateLiveTransform({ id: g.id, x: g.initialX, y, scale: nextScale });
+      return;
+    }
 
     let nextX = g.initialX;
     if (side.includes("w")) {
@@ -896,7 +929,13 @@ export function PosterEditorCanvas({
         const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
         const x = round4(clamp(item.layer.x + dx, -0.1, 0.98));
         const y = round4(clamp(item.layer.y + dy, -0.1, 0.98));
-        onChange(updateObjectPlacement(settings, selectedId, { x, y }));
+        onChange(
+          updateObjectPlacement(
+            settings,
+            selectedId,
+            wide && selectedId === "logo" ? (dx ? { x } : { y }) : { x, y },
+          ),
+        );
       }
     };
 

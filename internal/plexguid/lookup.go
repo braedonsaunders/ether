@@ -3,7 +3,6 @@ package plexguid
 import (
 	"context"
 	"errors"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -111,7 +110,7 @@ func (s *Service) Lookup(ctx context.Context, guid string) (core.RatingKey, erro
 	if s.o.Token == nil || s.o.Token() == "" {
 		return 0, core.ErrNotFound
 	}
-	items, err := s.getItems(ctx, "/library/metadata/"+guidHex(guid, kind), url.Values{"includeGuids": {"1"}})
+	items, _, err := s.getRecord(ctx, guidHex(guid, kind))
 	if err != nil {
 		return 0, err
 	}

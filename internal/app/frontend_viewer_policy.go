@@ -288,6 +288,10 @@ func (s surfaceViewerPolicy) ReleaseDownloadReservation(ctx context.Context, u *
 	}
 }
 
+func (s surfaceViewerPolicy) VideoPoolEmpty() bool {
+	return s.app != nil && s.app.videoPoolEmpty() && !s.app.cfg.Read().Transcode.VideoTranscodingOff()
+}
+
 func (s surfaceViewerPolicy) VideoTranscodingDisabled(u *core.User) bool {
 	return s.app != nil && s.app.safety != nil && s.app.safety.VideoTranscodingDisabled(u)
 }

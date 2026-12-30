@@ -237,3 +237,24 @@ func TestLogLevelEnvironmentLockSurvivesConfigEdit(t *testing.T) {
 		t.Fatalf("saved level = %q, environment lock = %q", level, lock)
 	}
 }
+
+func TestSeekPreviewsAheadEnvironmentLock(t *testing.T) {
+	for _, row := range []struct {
+		value string
+		want  bool
+	}{{"off", false}, {"on", true}} {
+		t.Run(row.value, func(t *testing.T) {
+			t.Setenv("ETHER_SEEK_PREVIEWS_AHEAD", row.value)
+			store, err := Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := store.Read().Transcode.SeekPreviewsAhead; got != row.want {
+				t.Errorf("seek previews ahead = %v, want %v", got, row.want)
+			}
+			if got := store.EnvironmentLock("transcode.seekPreviewsAhead"); got != "ETHER_SEEK_PREVIEWS_AHEAD" {
+				t.Errorf("wrong environment lock %q", got)
+			}
+		})
+	}
+}

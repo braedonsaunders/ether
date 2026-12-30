@@ -15,6 +15,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 )
 
 // instance is a mounted adapter: the proxy handler plus the per-mount
@@ -272,6 +273,10 @@ func (f *Frontend) relayAnonymous(w http.ResponseWriter, r *http.Request, inst *
 	if stream != nil {
 		defer stream.Close()
 	}
+	if errors.Is(err, wasm.ErrRequestTooDeep) {
+		writePluginError(w, err)
+		return
+	}
 	if err != nil || resp.Blob != nil || resp.Media != nil || resp.Art != nil || resp.Status == http.StatusNotFound {
 		writeAuthError(w, errUnauthenticated)
 		return
@@ -502,6 +507,8 @@ func writePluginError(w http.ResponseWriter, err error) {
 		http.Error(w, "adapter busy", http.StatusServiceUnavailable)
 	case errors.Is(err, plugins.ErrDisabled):
 		http.Error(w, "adapter disabled", http.StatusServiceUnavailable)
+	case errors.Is(err, wasm.ErrRequestTooDeep):
+		http.Error(w, "request body nested too deeply", http.StatusBadRequest)
 	case errors.Is(err, plugins.ErrUnsupportedBody):
 		http.Error(w, "unsupported request body", http.StatusUnsupportedMediaType)
 	default:

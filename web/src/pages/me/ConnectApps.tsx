@@ -45,6 +45,9 @@ const names: Record<string, string> = {
 const isRare = (id: string, protocolHint?: string) =>
   ["webdav", "m3u", "xtream"].includes(id) || protocolHint === "subsonic";
 
+/** The apps a viewer can also sign in to with their own username and password. */
+const takesOwnPassword = (id: string) => id === "jellyfin" || id === "emby";
+
 function isSafeLogo(logo?: string): logo is string {
   return typeof logo === "string" && /^(https?:|data:image\/|\/)/.test(logo);
 }
@@ -163,7 +166,16 @@ function ConnectAppsSession({
     );
   return (
     <>
-      <SettingsSection title={t("Connect apps")}>
+      <SettingsSection
+        title={t("Connect apps")}
+        description={
+          !manageLogins && visibleApps.some(takesOwnPassword)
+            ? t(
+                "Use your own username and password in Jellyfin and Emby, or create a connection: a separate password for one device that you can revoke under Devices.",
+              )
+            : undefined
+        }
+      >
         {visibleApps.length > 0 || vela ? (
           <ul className="divide-y divide-border">
             {vela ? <VelaRow address={vela} token={token} /> : null}
@@ -275,6 +287,13 @@ function ConnectAppsSession({
         ) : connection ? (
           <div className="min-w-0 space-y-5">
             <p className="text-sm text-fg-muted">{t("This secret is shown only once.")}</p>
+            {!manageLogins && connection.password && takesOwnPassword(connection.surface) ? (
+              <p className="text-sm text-fg-muted">
+                {t(
+                  "This password works only on the device you set up. Your own password keeps working.",
+                )}
+              </p>
+            ) : null}
             <ConnectionField label={t("Server URL")} value={connection.url} />
             {connection.username && (
               <ConnectionField label={t("Username")} value={connection.username} />

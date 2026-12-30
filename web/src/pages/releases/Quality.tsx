@@ -809,7 +809,8 @@ function ProfileList({
                     </p>
                   ) : (
                     <p className="text-xs text-fg-muted">
-                      {t("Lowest and highest MB per minute for a film. 0 means no limit.")}
+                      {t("Lowest and highest MB per minute for a film. 0 means no limit.")}{" "}
+                      {t("Below the profile's highest resolution, Ether lowers the minimum.")}
                     </p>
                   )}
                   <span className="flex flex-wrap items-center gap-2">

@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // sourceSettings are the settings of a source that need nothing from its
@@ -153,6 +155,16 @@ func sameSourceInput(a, b Source) bool {
 	return bytes.Equal(input(a), input(b))
 }
 
+// errSourceDeleted ends the refresh of a source that was deleted meanwhile. Storing what
+// it read would bring the source back.
+var errSourceDeleted = fmt.Errorf("the source was deleted while it was read: %w", core.ErrNotFound)
+
+// overtaken reports a refresh that ended because its source is no longer its own. That
+// says nothing about the provider.
+func overtaken(err error) bool {
+	return errors.Is(err, errSourceBusy) || errors.Is(err, errSourceDeleted)
+}
+
 // keepNewerSettings gives src the settings that were saved while it was read
 // from its provider (src.read is what they were when the reading began).
 func (s *Service) keepNewerSettings(ctx context.Context, tx *sql.Tx, src *Source) error {
@@ -161,7 +173,7 @@ func (s *Service) keepNewerSettings(ctx context.Context, tx *sql.Tx, src *Source
 	}
 	stored, err := s.sourceTx(ctx, tx, src.ID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return errSourceDeleted
 	}
 	if err != nil {
 		return err

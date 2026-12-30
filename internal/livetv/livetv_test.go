@@ -42,6 +42,7 @@ func testService(t *testing.T, o Options) *Service {
 	t.Cleanup(func() { s.Close() })
 	// Most fixtures exercise an already-running service. Startup admission is
 	// tested separately with New and cold guide reads.
+	s.inputRelay.taps.noteBoot(time.Time{})
 	if err := s.refreshVirtualGuide(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -588,13 +589,27 @@ func TestOwnerAPIAndXMLTVEscaping(t *testing.T) {
 func TestPlaybackPermissionRevokedAndRawIPTVRemux(t *testing.T) {
 	allowed := true
 	tc := &fakeTranscoder{}
+	var old sync.WaitGroup // what still reads the first address
+	moved := make(chan struct{}, 100)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/stream" {
+			old.Add(1)
+			defer old.Done()
+		} else {
+			moved <- struct{}{}
+		}
 		w.Header().Set("Content-Type", "video/mp2t")
-		fmt.Fprint(w, "G00000000000000000000000")
+		for g := (&tsGen{cc: map[int]byte{}, dts: 90000, gop: 25}); r.Context().Err() == nil; time.Sleep(5 * time.Millisecond) {
+			if _, err := w.Write(g.next()); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+		}
 	}))
 	defer up.Close()
 	s := testService(t, Options{HTTPClient: up.Client(), Transcoder: tc, CanPlay: func(*core.User, bool, time.Time) bool { return allowed }})
-	c := Channel{ID: "raw", Name: "Owner transport stream", Number: "4", Kind: "iptv", Enabled: true, StreamURL: up.URL + "/stream"}
+	c := Channel{ID: "raw", Name: "Owner transport stream", Number: "4", Kind: "iptv", Enabled: true,
+		StreamSources: []StreamSource{{ID: "own", URL: up.URL + "/stream", Enabled: true, Headers: map[string]string{"User-Agent": "Owner"}}}}
 	if _, e := s.SaveChannel(context.Background(), c); e != nil {
 		t.Fatal(e)
 	}
@@ -615,16 +630,32 @@ func TestPlaybackPermissionRevokedAndRawIPTVRemux(t *testing.T) {
 	if _, e = s.Tune(context.Background(), u, c.ID, core.ClientCaps{}); e != core.ErrUnauthorized {
 		t.Fatal("revoked user tuned")
 	}
+	// A new name is no reason to ask the provider again. A new address is opened at
+	// once, and the old one closed: whoever watches stays.
 	allowed = true
-	c.StreamURL = up.URL + "/other"
-	if _, e = s.SaveChannel(context.Background(), c); e != nil {
+	input, before := onlyGrant(t, s)
+	stored, e := s.Channel(context.Background(), c.ID)
+	if e != nil {
 		t.Fatal(e)
 	}
-	if _, e = s.Session(context.Background(), info.ID, u); e != core.ErrNotFound {
-		t.Fatal("source edit retained stale live session")
+	stored.Name = "Another name"
+	if _, e = s.SaveChannel(context.Background(), stored); e != nil {
+		t.Fatal(e)
 	}
-	if !tc.hls[0].closed {
-		t.Fatal("source edit left transcoder running")
+	if before.ctx.Err() != nil || before.needsStreamRenewal(s.clockNow()) || s.sessionGrant(input) != before {
+		t.Fatal("a new name moved the input")
+	}
+	stored.StreamSources[0].URL = up.URL + "/other"
+	if _, e = s.SaveChannel(context.Background(), stored); e != nil {
+		t.Fatal(e)
+	}
+	<-moved
+	if before.ctx.Err() == nil {
+		t.Fatal("the old address runs on")
+	}
+	old.Wait()
+	if _, e = s.Session(context.Background(), info.ID, u); e != nil {
+		t.Fatalf("a save took the picture away: %v", e)
 	}
 }
 

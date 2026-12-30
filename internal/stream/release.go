@@ -896,7 +896,7 @@ func (b *builder) planFor(ctx context.Context, c candidate) (*plan, error) {
 		if movie, ok := b.rel.doc.MovieHint(); ok && len(movie.Titles) > 0 && hasMultipleMovieCandidates(b.candidates(b.rel.files)) && !releaseparse.MovieFileMatches(c.files[0].Name(), movie.Titles, movie.Year) && b.flatBluRayStreams[c.files[0]] == "" && !b.isPostedDiscStream(c.files[0]) {
 			return nil, ErrNoPlayableFile
 		}
-		if h, ok := b.rel.doc.EpisodeHint(); ok && !memberMatchesHint(h, c.files[0].Name()) && len(b.candidates(b.rel.files)) > 1 {
+		if h, ok := b.rel.doc.EpisodeHint(); ok && !memberMatchesHint(h, c.files[0].Name()) && (h.ThroughNumbered || len(b.candidates(b.rel.files)) > 1) {
 			return nil, ErrNoPlayableFile
 		}
 		return b.planPlain(ctx, c.files[0])

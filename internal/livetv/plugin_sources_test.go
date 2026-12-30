@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -550,6 +552,94 @@ func TestPluginLiveTVDisabledPluginSource(t *testing.T) {
 	}
 	if _, _, _, _, err := s.resolveLiveTVRef(ctx, pluginCh, iptvSrc.ID, "ch:"+chs[0].ID); !errors.Is(err, core.ErrNotAvailable) {
 		t.Fatalf("expected resolveLiveTVRef to refuse disabled plugin source, got %v", err)
+	}
+}
+
+func TestPluginLiveTVRefRedirectUsesTheOwnersProviderPolicy(t *testing.T) {
+	const start = "https://provider.example/live.m3u8"
+	const edge = "https://edge.example/live.m3u8"
+	var edgeRequests, pluginChecks atomic.Int64
+	client := &http.Client{Transport: lifecycleTransport(func(req *http.Request) (*http.Response, error) {
+		res := &http.Response{Request: req, Header: make(http.Header), Body: http.NoBody, StatusCode: http.StatusOK}
+		switch req.URL.String() {
+		case start:
+			res.StatusCode = http.StatusFound
+			res.Header.Set("Location", edge)
+		case edge:
+			edgeRequests.Add(1)
+			res.Body = io.NopCloser(strings.NewReader("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\npart.ts\n#EXT-X-ENDLIST\n"))
+		case "https://edge.example/part.ts":
+			res.Body = io.NopCloser(strings.NewReader("provider media"))
+		default:
+			t.Errorf("unexpected upstream request to %s", req.URL.Hostname())
+			return nil, errors.New("unexpected upstream request")
+		}
+		return res, nil
+	})}
+	s := testService(t, Options{HTTPClient: client})
+	s.pluginStreamClient = client
+	ctx := t.Context()
+	src, err := s.ImportSource(ctx, Source{ID: "provider-ref", Name: "Provider", Playlist: "#EXTM3U\n#EXTINF:-1,News\n" + start + "\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	channels, err := s.SourceChannels(ctx, src.ID)
+	if err != nil || len(channels) != 1 {
+		t.Fatalf("provider channels: count=%d err=%v", len(channels), err)
+	}
+	plugin := insertPluginOwnedSource(t, s, "plugin-redirect-ref", false)
+	s.SetPluginLiveTVAuthorizer(func(_ context.Context, pluginID, sourceID string) (bool, bool) {
+		return pluginID == "community.live-events" && sourceID == src.ID, false
+	})
+	s.SetPluginStreamURLAuthorizer(func(ctx context.Context, pluginID string, u, start *url.URL, _ func(string) bool) (context.Context, bool, bool, error) {
+		pluginChecks.Add(1)
+		if pluginID == "community.live-events" && u.Hostname() == "provider.example" && start == nil {
+			return ctx, true, false, nil // manifest declaration only
+		}
+		return ctx, false, false, errStreamDestination
+	})
+	ref := FormatLiveTVRefURL(src.ID, "ch:"+channels[0].ID)
+	ch := savePluginTestChannel(t, s, Channel{
+		ID: "plugin-redirect", SourceID: plugin.ID, Name: "Plugin channel", Number: "1001", Kind: "iptv", Enabled: true,
+		StreamSources: []StreamSource{
+			{ID: "ref", URL: ref, AuthSourceID: src.ID, Enabled: true},
+			{ID: "direct", URL: start, Enabled: true, Priority: 1},
+		},
+	})
+	for _, candidate := range ch.StreamSources {
+		t.Run(candidate.ID, func(t *testing.T) {
+			beforeEdge, beforeChecks := edgeRequests.Load(), pluginChecks.Load()
+			input := candidate
+			raw, headers, err := s.resolveStreamSource(ctx, ch, &input)
+			if err != nil || raw != start {
+				t.Fatalf("resolve provider input: %v", err)
+			}
+			input.URL = raw
+			ss := &session{info: SessionInfo{Channel: ch}, ctx: ctx, archiveInput: true}
+			if err := s.grantInputForContext(ctx, ss, input, headers, false, 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { s.revokeInput(ss) })
+			root, err := s.relayInput(ss)
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, _, body := relayGet(t, root, nil)
+			if candidate.ID == "direct" {
+				if code != http.StatusBadGateway || edgeRequests.Load() != beforeEdge || pluginChecks.Load() <= beforeChecks {
+					t.Fatalf("plugin HTTP input escaped its manifest grant: status=%d", code)
+				}
+				return
+			}
+			refs := playlistURIs(body)
+			if code != http.StatusOK || len(refs) != 1 {
+				t.Fatalf("referenced provider playlist: status=%d resources=%d", code, len(refs))
+			}
+			code, _, body = relayGet(t, refs[0], nil)
+			if code != http.StatusOK || body != "provider media" || edgeRequests.Load() != beforeEdge+1 || pluginChecks.Load() != beforeChecks {
+				t.Fatalf("reference did not play with the owner's provider policy: status=%d", code)
+			}
+		})
 	}
 }
 

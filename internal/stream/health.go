@@ -70,7 +70,7 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 		// Preserve early-warmed open/probe across a health-check timeout so a
 		// lastResort promotion can reuse it instead of re-opening from scratch;
 		// selectInitialSource's defer closes any unused warm handle on return.
-		if !errors.Is(err, context.DeadlineExceeded) {
+		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(context.Cause(ctx), core.ErrPlaybackSourceTimeout) {
 			planVerdict(false, time.Since(checkStarted))
 		}
 	}()

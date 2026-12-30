@@ -47,6 +47,7 @@ type ownedTimeline struct {
 	// Relay recovery must finish within a tune budget after media runs out.
 	stopRecovery   context.CancelFunc
 	recoverySince  time.Time
+	lastRetry      time.Time  // start of the latest reopen since the last picture
 	recoveryFailed *TuneError // retained after the producer shuts down
 
 	passthroughOutputDeadline bool
@@ -74,6 +75,20 @@ type ownedTimeline struct {
 	startPair time.Duration
 	// startPairEnd, when set, is when that wait ends for the app's sake.
 	startPairEnd time.Time
+	// startHold, when set, is how much media the first playlist holds, unless
+	// startWait or startHoldEnd comes first.
+	startHold    time.Duration
+	startHoldEnd time.Time
+	// look is how often the app of an Apple player asks for the list (the target when
+	// 0), looked when it last did, foundNew whether that look showed it anything new, and
+	// crowded when two looks last came too close together to be one app's.
+	look                   time.Duration
+	looked, crowded        time.Time
+	foundNew               bool
+	steadySince, lastBytes time.Time
+	fetchedDur             time.Duration
+	fetchedUntil           time.Duration // media end of the newest cut fetched by an HLS reader
+	fetchedAt              time.Time
 	// startMinMedia, when set, requires the first playlist to hold both
 	// startSegs segments and at least max(startMinMedia, ~2*target) of
 	// media (within startWait) so a player does not stall on a single short
@@ -101,10 +116,12 @@ type ownedTimeline struct {
 	// published fMP4 segment's decode times so its media time is its place
 	// on the session clock (seg.start, the plan's windowStartSeconds): a
 	// relay whose opening cut was dropped, or a producer or slate spliced
-	// in later, starts its media where the playlist says. Provider bytes
-	// (a passthrough) and transport streams are never rewritten.
+	// in later, starts its media where the playlist says. Passthrough
+	// keeps the first clear span intact and carries its clock across
+	// later joins. Encrypted media and source buffers stay untouched.
 	rebaseMedia  bool
 	spanShift    map[uint32]int64 // the current span's per-track tfdt delta
+	passOrigin   *float64         // first clear passthrough decode time relative to the session
 	spanMeasured bool             // spanShift was measured for the current span
 
 	firstAt      time.Time // first ingest, bounds the startup wait
@@ -124,8 +141,11 @@ type ownedTimeline struct {
 	mapRes       string      // newest published media init section
 	hint         slateProfile
 	needDisc     bool // the next media segment starts a new span
+	heldPicture  *slateClip
+	holdChecked  bool // attempt extraction only once for each published source cut
 	slating      int  // consecutive slate segments in the current run
-	slateCC      map[uint16]byte
+	tsCC         map[uint16]byte
+	tsTicks      int64 // TS offset for the current span
 	notify       chan struct{}
 	inflight     bool // a producer is fetching a segment it has seen listed
 	closed       bool
@@ -422,6 +442,14 @@ func (t *ownedTimeline) tsOnly() bool {
 	return t.mapRes == "" || strings.HasPrefix(t.mapRes, "slate-")
 }
 
+// The probe cache only holds video. For radio use the program map
+// already read from the published transport stream.
+func (t *ownedTimeline) audioOnly() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.format.known && t.format.video == "" && !t.format.unparsedVideo && len(t.format.audio) > 0
+}
+
 // onSlate reports that the reconnect screen stands, for want of media.
 func (t *ownedTimeline) onSlate() bool {
 	t.mu.Lock()
@@ -547,6 +575,14 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 	if t.closed || t.recoveryFailed != nil {
 		return
 	}
+	var health UpstreamHealth
+	var haveHealth bool
+	if t.inputHealth != nil && t.slates != nil {
+		health, haveHealth = t.inputHealth()
+		if haveHealth && t.copyOutputDeadline && health.Kind == "ts" {
+			t.observeBytesLocked(now.Add(-health.DataAge))
+		}
+	}
 	changed := false
 	if len(t.window) == 0 {
 		if len(t.pending) == 0 {
@@ -579,6 +615,9 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 			// played this one. The next is then only just there, or not.
 			enough = false
 		}
+		if depth < t.startHold && (t.startHoldEnd.IsZero() || now.Before(t.startHoldEnd)) {
+			enough = false
+		}
 		if len(t.pending) < min(t.startPieces, browserOpeningSegments) && now.Sub(t.firstAt) < startPiecesWait {
 			// An app asks again only after the target. What is there already
 			// belongs in the first list, or it has nothing to play until then.
@@ -607,14 +646,27 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 		for _, s := range t.pending[:n] {
 			burst += s.dur
 		}
-		if minMedia > 0 {
-			need := minMedia * 19 / 20
+		if need := max(minMedia*19/20, t.startHold); need > 0 {
 			for n < len(t.pending) && burst < need {
 				burst += t.pending[n].dur
 				n++
 			}
 		}
+		// Apple holds us to the first target. Allow one missed keyframe
+		// only when the reader and the first list already cover that reload.
+		// Never wait for extra cuts or raise a published target.
+		if t.leavesStill.Load() && t.copyOutputDeadline && t.startPieces >= 2 && n >= 3 {
+			piece := min(t.pending[0].dur, t.pending[1].dur, t.pending[2].dur)
+			doubled := segmentHLSTarget(2 * piece)
+			if doubled <= relayCopyTargetLimit && burst >= doubled+lookMargin {
+				t.target = max(t.target, doubled)
+			}
+		}
 		t.lastPDT = now.Add(-burst)
+		if t.startHold > 0 && t.startBehind > 0 {
+			// An app that begins where the list says is to play all that was waited for.
+			t.startBehind = max(t.startBehind, burst)
+		}
 		for i := 0; i < n; i++ {
 			t.publishLocked(t.pending[0], now)
 			t.pending = t.pending[1:]
@@ -631,7 +683,10 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 		due := t.lastAt.Add(t.nextDueLocked())
 		excess := t.depthLocked()-head.dur >= t.reserve+t.target
 		short := t.inHandLocked(now) < t.handOver
-		if t.nextSeq >= t.openingDemand && t.reserve > 0 && now.Before(due) && !excess && !short {
+		// Publish the returning key picture immediately. Its media clock
+		// still follows the full hold already sent to the player.
+		resuming := t.slating > 0 && t.heldPicture != nil
+		if !resuming && t.nextSeq >= t.openingDemand && t.reserve > 0 && now.Before(due) && !excess && !short {
 			break
 		}
 		at := due
@@ -648,7 +703,7 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 			t.recoverySince = time.Time{}
 		case t.recoverySince.IsZero() && !now.Before(t.lastAt.Add(t.nextDueLocked())):
 			t.recoverySince = now
-		case !t.recoverySince.IsZero() && now.Sub(t.recoverySince) >= silentChannelEnd:
+		case !t.recoverySince.IsZero() && t.silenceExpiredLocked(now):
 			t.endSilentLocked()
 			return
 		}
@@ -658,13 +713,11 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 		// media received unless the producer has transport health.
 		quiet := now.Sub(t.lastIngestAt) >= 2*t.target
 		sending, encoderOnly := !quiet, false
-		if t.inputHealth != nil {
-			if health, ok := t.inputHealth(); ok {
-				quiet = liveInputOutage(health, t.target)
-				sending = !quiet && !health.Stalled
-				// The producer also ends when Ether's own encoder stops.
-				encoderOnly = sending
-			}
+		if haveHealth {
+			quiet = liveInputOutage(health, t.target)
+			sending = !quiet && !health.Stalled
+			// The producer also ends when Ether's own encoder stops.
+			encoderOnly = sending
 		}
 		elapsed := now.Sub(t.lastAt)
 		inputFailed := t.inputFailed
@@ -679,6 +732,9 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 		await := max(lateSegmentTargets*t.target, t.lastDur+t.target)
 		if t.leavesStill.Load() {
 			await = 5 * t.target / 4 // the longest segment it takes is in by then
+			if sending && t.lookCanWaitLocked(now) {
+				await = max(await, elapsed+1)
+			}
 		}
 		if sending && t.slating == 0 && t.copyOutputDeadline && !t.leavesStill.Load() && elapsed < copyCutWait {
 			// A copy is cut where the provider has a full picture, so this segment may
@@ -705,7 +761,12 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 			// provider may well be back before they are through.
 			quiet, inputFailed, outputLate = false, false, false
 		}
-		if t.slating == 0 && !t.leavesStill.Load() && t.listsHEVCLocked() {
+		veto := t.slating == 0 && !t.leavesStill.Load() && t.listsHEVCLocked()
+		if veto && t.copyOutputDeadline && !t.holdChecked && len(t.window) > 0 &&
+			(quiet || inputFailed || outputLate) && elapsed >= t.nextDueLocked() {
+			t.prepareHoldLocked()
+		}
+		if veto && t.heldPicture == nil {
 			// A weak box's HEVC decoder stands still for good after the reconnect
 			// screen, while its player goes on fetching. So the last picture stays as
 			// long as the playlist can still move. After that the channel ends, and
@@ -737,6 +798,25 @@ func (t *ownedTimeline) tickLocked(now time.Time) {
 	if changed {
 		t.wakeLocked()
 	}
+}
+
+// lookMargin is how long before an app's look the list is made ready for it.
+const lookMargin = 500 * time.Millisecond
+
+// lookCanWaitLocked says that a reconnect screen listed now would be too early: the app
+// looks again only later, or will find something new and has picture until the look after.
+// It leaves a list in which it finds nothing new.
+func (t *ownedTimeline) lookCanWaitLocked(now time.Time) bool {
+	every := max(t.look, t.target)
+	// An app that found nothing new gives up soon, and looks again before its time.
+	if !t.foundNew || !t.crowded.IsZero() && now.Sub(t.crowded) < 2*every {
+		return false
+	}
+	next := t.looked.Add(every - lookMargin)
+	if now.Before(next) {
+		return true
+	}
+	return t.lastAt.After(t.looked) && t.inHandLocked(now) > every+lookMargin
 }
 
 // startPiecesWait bounds the wait for pieces that only have to be cut, in case the
@@ -776,6 +856,45 @@ func (t *ownedTimeline) expectedTarget() time.Duration {
 // silentChannelEnd is how long a channel that had a picture may go without one.
 // The reconnect screen stands meanwhile and the inputs are asked again and again.
 const silentChannelEnd = 5 * time.Minute
+
+// Give the last reopen the same time to produce a complete piece as a
+// tune. Never keep a producer that sends bytes but no pictures indefinitely.
+func (t *ownedTimeline) silenceExpiredLocked(now time.Time) bool {
+	silence := now.Sub(t.recoverySince)
+	if silence < silentChannelEnd {
+		return false
+	}
+	if !t.lastRetry.IsZero() {
+		deadline := t.recoverySince.Add(silentChannelEnd)
+		if t.lastRetry.Before(deadline) {
+			return silence >= silentChannelEnd+openingRest+iptvStartMax
+		}
+		return now.Sub(t.lastRetry) >= iptvStartMax || silence >= silentChannelEnd+openingRest+iptvStartMax
+	}
+	if silence >= silentChannelEnd+iptvStartMax {
+		return true
+	}
+	if t.inputHealth != nil {
+		if h, ok := t.inputHealth(); ok && h.Reconnects > 0 && h.Connected && !liveInputOutage(h, t.target) {
+			return false
+		}
+	}
+	return true
+}
+
+func (t *ownedTimeline) lastRetryDue() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.lastRetry.IsZero() || t.recoverySince.IsZero() || t.now().Sub(t.recoverySince) < silentChannelEnd || !t.lastRetry.Before(t.recoverySince.Add(silentChannelEnd)) {
+		return false
+	}
+	if t.inputHealth != nil {
+		if h, ok := t.inputHealth(); ok && !liveInputOutage(h, t.target) {
+			return false
+		}
+	}
+	return true
+}
 
 func (t *ownedTimeline) endSilentLocked() {
 	t.recoveryFailed = ownedStartError("timeout", context.DeadlineExceeded, nil)
@@ -826,8 +945,28 @@ func (t *ownedTimeline) relayFailure() *TuneError {
 	return t.recoveryFailed
 }
 
+// A player may demux TS continuously across HLS discontinuities. A new
+// encoder clock can look like a reset or a 33-bit wrap. Keep the tags for
+// decoder changes, but join clear cuts to the last published clock.
+func (t *ownedTimeline) tsJoinLocked(seg *ownedSegment) (int64, map[uint16]byte) {
+	if seg.ext != "ts" || seg.key.method != "" || len(t.window) == 0 || len(seg.data)%tsPacket != 0 {
+		return 0, nil
+	}
+	last := t.window[len(t.window)-1]
+	if last.ext != "ts" || last.key.method != "" {
+		return 0, nil
+	}
+	_, previous := dvrTransportPiece(last.data, last.dur, nil, false)
+	timing, ok := dvrTSTiming(seg.data, seg.dur)
+	if !ok || previous == nil || previous.Video != timing.video {
+		return 0, nil
+	}
+	return timing.shiftAfter(previous, seg.data), previous.Counters
+}
+
 func (t *ownedTimeline) publishLocked(seg *ownedSegment, at time.Time) {
 	if !seg.slate {
+		t.lastRetry = time.Time{}
 		t.recoverySince = time.Time{}
 	}
 	if len(t.window) == 0 && len(t.history) == 0 {
@@ -850,10 +989,32 @@ func (t *ownedTimeline) publishLocked(seg *ownedSegment, at time.Time) {
 	}
 	t.needDisc = false
 	if t.slating > 0 {
+		t.resumeCRALocked(seg)
 		t.log.Info("owned live timeline rejoined media", "slate_segments", t.slating, "origin", seg.origin)
 	}
+	if seg.disc {
+		cc := t.tsCC
+		t.tsTicks, t.tsCC = 0, nil
+		if t.heldPicture != nil && t.heldPicture.ext == "ts" && seg.ext == "ts" && seg.key.method == "" {
+			last := t.window[len(t.window)-1]
+			prev, havePrev := tsSegmentFirstPTS(last.data)
+			here, ok := tsSegmentFirstPTS(seg.data)
+			if ok && havePrev {
+				t.tsCC = cc
+				t.tsTicks = ptsDiff(prev, here) + int64(last.dur.Seconds()*90000+0.5)
+			}
+		} else {
+			t.tsTicks, t.tsCC = t.tsJoinLocked(seg)
+		}
+	}
+	if seg.ext != "ts" || seg.key.method != "" {
+		// Never carry a shift across an interval we cannot measure.
+		t.tsTicks, t.tsCC = 0, nil
+	} else if t.tsCC != nil {
+		seg.data = shiftTS(seg.data, t.tsTicks, t.tsCC)
+	}
+	t.heldPicture, t.holdChecked = nil, false
 	t.slating = 0
-	t.slateCC = nil
 	t.format = mergeFormat(t.format, seg.format)
 	seg.format = t.format
 	t.mapRes = seg.mapRes
@@ -866,7 +1027,9 @@ func (t *ownedTimeline) appendLocked(seg *ownedSegment, at time.Time) {
 	t.elapsed += seg.dur
 	seg.seq = t.nextSeq
 	t.nextSeq++
-	t.rebaseLocked(seg)
+	if t.heldPicture == nil {
+		t.rebaseLocked(seg)
+	}
 	pdt := t.lastPDT
 	if len(t.window) > 0 {
 		last := t.window[len(t.window)-1]
@@ -904,21 +1067,29 @@ func (t *ownedTimeline) liveSegmentCountLocked() int {
 
 func (t *ownedTimeline) trimWindowLocked() {
 	keep := t.liveSegmentCountLocked()
-	if t.dvr != nil && len(t.window) > keep {
-		aged := t.window[len(t.window)-keep-1]
-		if aged.data != nil {
-			if span := t.dashSpanLocked(aged); span != nil {
-				for _, tr := range span.tracks {
-					if start, dur, ok := aged.trackTime(tr); ok {
-						aged.trackTimes = append(aged.trackTimes, ownedTrackTime{tr.ID, start, dur})
-					}
+	// Longer cuts can push several segments into disk history at once.
+	// Stop at the first segment already released by a previous trim.
+	for i := len(t.window) - keep - 1; t.dvr != nil && i >= 0; i-- {
+		aged := t.window[i]
+		if aged.data == nil {
+			break
+		}
+		// Even a ready file can be evicted before a player fetches the
+		// previous playlist. Share one grace allowance with unlisted history.
+		if !aged.disk.Ready() {
+			t.dvr.DiscardThrough(aged.seq)
+		}
+		if i >= len(t.window)-keep-ownedHistory {
+			continue
+		}
+		if span := t.dashSpanLocked(aged); span != nil {
+			for _, tr := range span.tracks {
+				if start, dur, ok := aged.trackTime(tr); ok {
+					aged.trackTimes = append(aged.trackTimes, ownedTrackTime{tr.ID, start, dur})
 				}
 			}
-			aged.data = nil
-			if !aged.disk.Ready() {
-				t.dvr.DiscardThrough(aged.seq)
-			}
 		}
+		aged.data = nil
 	}
 	for len(t.window) > 1 {
 		first := t.window[0]
@@ -928,6 +1099,13 @@ func (t *ownedTimeline) trimWindowLocked() {
 			break
 		}
 		t.unlistOldestLocked()
+	}
+	if t.dvr != nil {
+		// Some of the four recent pieces may still be listed for rewind.
+		listed := max(0, len(t.window)-keep)
+		for i := 0; i < len(t.history) && len(t.history)-i+listed > ownedHistory; i++ {
+			t.history[i].data = nil
+		}
 	}
 }
 
@@ -963,36 +1141,44 @@ func (seg ownedSegment) bytes() ([]byte, error) {
 	return io.ReadAll(file)
 }
 
-// rebaseLocked puts a segment's media on the session clock (rebaseMedia).
-// A span's first segment sets the shift: its earliest decode time moves to
-// seg.start, every track by the same time, so A/V offsets are kept. The rest
-// of the span moves with it, keeping its media continuous. A span that
-// cannot be measured, or a segment that cannot be moved, goes out as cut.
+// rebaseLocked moves each clear fMP4 span by one offset, preserving the
+// tracks' relative timing. Relays use the session clock. A passthrough
+// keeps its opening clock. Anchor later spans to it, since individual
+// cuts may start with audio earlier than the corresponding video.
 func (t *ownedTimeline) rebaseLocked(seg *ownedSegment) {
-	if !t.rebaseMedia && !seg.rebase {
-		return
-	}
 	if seg.disc || len(t.window) == 0 && len(t.history) == 0 {
 		t.spanShift, t.spanMeasured = nil, false
 	}
 	if seg.ext != "m4s" || seg.mapRes == "" || seg.key.method != "" {
-		t.spanMeasured = true
+		t.spanShift, t.spanMeasured, t.passOrigin = nil, true, nil
 		return
 	}
 	if !t.spanMeasured {
 		t.spanMeasured = true
 		init, ok := t.resources[seg.mapRes]
 		if !ok {
+			t.passOrigin = nil
 			return
 		}
 		scales := mp4Timescales(init.data)
 		origin, ok := mp4SegmentStartSeconds(init.data, seg.data)
 		if !ok || len(scales) == 0 {
+			t.passOrigin = nil
+			return
+		}
+		target := seg.start.Seconds()
+		// A passthrough can hand off to a relay for overlong cuts.
+		// That relay must follow the same origin as the opening media.
+		if t.passOrigin != nil {
+			target += *t.passOrigin
+		} else if !t.rebaseMedia && !seg.rebase {
+			offset := origin - target
+			t.passOrigin = &offset
 			return
 		}
 		shift := map[uint32]int64{}
 		for id, scale := range scales {
-			if d := int64(math.Round(origin*float64(scale))) - int64(math.Round(float64(seg.start)*float64(scale)/float64(time.Second))); d != 0 {
+			if d := int64(math.Round(origin*float64(scale))) - int64(math.Round(target*float64(scale))); d != 0 {
 				shift[id] = d
 			}
 		}
@@ -1000,7 +1186,7 @@ func (t *ownedTimeline) rebaseLocked(seg *ownedSegment) {
 			return
 		}
 		t.spanShift = shift
-		t.log.Info("owned live timeline moved a span's media onto the session clock", "seq", seg.seq, "media_start", time.Duration(origin*float64(time.Second)).Round(time.Millisecond), "session_start", seg.start, "origin", seg.origin)
+		t.log.Info("owned live timeline aligned a media span", "seq", seg.seq, "media_start", time.Duration(origin*float64(time.Second)).Round(time.Millisecond), "target_start", time.Duration(target*float64(time.Second)), "origin", seg.origin)
 	}
 	if t.spanShift == nil {
 		return
@@ -1131,6 +1317,12 @@ func (t *ownedTimeline) dashSnapshot(now time.Time) (origin time.Time, target ti
 				}
 			}
 		}
+		// The first DASH request may deliberately follow publication by
+		// one refresh. Dating the cut at request time would put its
+		// successor in the future and consume that entire head start.
+		if t.copyOutputDeadline && t.lastDur >= historyKeyframeGap && !t.lastAt.IsZero() && t.lastAt.Before(now) {
+			now = t.lastAt
+		}
 		t.dashOrigin = now.Add(-maxEnd)
 	}
 	return t.dashOrigin, t.target, periods, true
@@ -1232,15 +1424,33 @@ func (t *ownedTimeline) slateProfileLocked() slateProfile {
 		case "aac", "ac3", "eac3":
 			p.audio = a.codec
 		}
-		if a.codec == "aac" && a.rate > 0 {
+		if p.audio == a.codec && a.rate > 0 {
 			p.sampleRate = a.rate
 		}
-		if a.codec == "aac" && a.channels > 0 {
+		if p.audio == a.codec && a.channels > 0 {
 			p.channels = a.channels
 		}
 	}
 	if t.mapRes != "" && !strings.HasPrefix(t.mapRes, "slate-") {
 		p.container = "fmp4"
+		// The opening probe can belong to an earlier producer. Use the
+		// decoder configuration the viewer actually received.
+		tracks, _ := transcode.ParseDASHInit(t.resources[t.mapRes].data)
+		for _, tr := range tracks {
+			codec, _, _ := strings.Cut(tr.Codec, ".")
+			switch codec {
+			case "hvc1", "hev1", "dvh1", "dvhe":
+				p.video, p.width, p.height = "hevc", tr.Width, tr.Height
+			case "avc1", "avc3":
+				p.video, p.width, p.height = "h264", tr.Width, tr.Height
+			case "mp4a", "ac-3", "ec-3":
+				p.audio = map[string]string{"mp4a": "aac", "ac-3": "ac3", "ec-3": "eac3"}[codec]
+				p.sampleRate, p.channels = tr.SampleRate, tr.Channels
+				if a, ok := transcode.HoldAudio(t.resources[t.mapRes].data); ok {
+					p.sampleRate, p.channels = a.SampleRate, a.Channels
+				}
+			}
+		}
 	} else if p.container == "" {
 		p.container = "ts"
 	}
@@ -1258,34 +1468,58 @@ func (t *ownedTimeline) warmSlate() {
 	}
 	t.mu.Lock()
 	p := t.slateProfileLocked()
+	skip := t.copyOutputDeadline && !t.leavesStill.Load() && (t.listsHEVCLocked() || t.format.video == "" && t.mapRes == "" && p.video == "hevc")
 	t.mu.Unlock()
-	t.slates(p)
+	if !skip {
+		t.slates(p)
+	}
 }
 
 func (t *ownedTimeline) publishSlateLocked() bool {
-	clip := t.slates(t.slateProfileLocked())
+	clip := t.heldPicture
+	if clip == nil {
+		clip = t.slates(t.slateProfileLocked())
+	}
 	if clip == nil || clip.dur <= 0 || segmentHLSTarget(clip.dur) > t.target {
 		return false
 	}
 	seg := &ownedSegment{dur: clip.dur, ext: clip.ext, slate: true, origin: "slate"}
 	k := t.slating
+	data := clip.data
+	if clip.repeat != nil {
+		data = clip.repeat(int(k) + 1)
+	}
 	if clip.ext == "m4s" {
-		t.resources[clip.initRes] = ownedResource{data: clip.init, ctype: "video/mp4"}
-		seg.mapRes = clip.initRes
-		seg.data = shiftFMP4(clip.data, clip.scales, float64(k)*clip.dur.Seconds(), uint32(k+1))
-	} else {
-		if t.slateCC == nil {
-			t.slateCC = map[uint16]byte{}
+		if t.heldPicture == nil {
+			t.resources[clip.initRes] = ownedResource{data: clip.init, ctype: "video/mp4"}
 		}
-		seg.data = shiftTS(clip.data, int64(k)*int64(clip.dur.Seconds()*90000+0.5), t.slateCC)
+		seg.mapRes = clip.initRes
+		seg.data = shiftFMP4(data, clip.scales, float64(k)*clip.dur.Seconds(), uint32(k+1))
+	} else {
+		if k == 0 {
+			t.tsTicks, t.tsCC = 0, nil
+			if t.heldPicture == nil {
+				seg.data = data
+				t.tsTicks, t.tsCC = t.tsJoinLocked(seg)
+			}
+			if t.tsCC == nil {
+				t.tsCC = map[uint16]byte{}
+			}
+		}
+		seg.data = shiftTS(data, t.tsTicks+int64(k)*int64(clip.dur.Seconds()*90000+0.5), t.tsCC)
 	}
 	if k == 0 {
-		seg.disc = true
-		t.spans++
+		if t.heldPicture == nil {
+			seg.disc = true
+			t.spans++
+		}
 		t.slateRuns++
 		t.needDisc = true
 		t.log.Warn("owned live timeline publishing slate", "since_last_segment", t.now().Sub(t.lastAt), "target", t.target, "reserve_depth", t.depthLocked(),
 			"producing", t.producing != nil && t.producing(), "input_failed", t.inputFailed, "fetch_in_flight", t.inflight)
+	}
+	if t.heldPicture != nil {
+		seg.span = t.spans
 	}
 	t.slating++
 	t.slateSegments++
@@ -1346,6 +1580,14 @@ func (t *ownedTimeline) segment(ctx context.Context, seq int64) (*ownedSegment, 
 		t.mu.Lock()
 		t.trimWindowLocked()
 		if seg := t.segmentLocked(seq); seg != nil {
+			if end := seg.start + seg.dur; t.copyOutputDeadline && end > t.fetchedUntil {
+				now := t.now()
+				remaining := max(0, t.fetchedDur-now.Sub(t.fetchedAt))
+				if seg.start != t.fetchedUntil {
+					remaining = 0
+				}
+				t.fetchedUntil, t.fetchedAt, t.fetchedDur = end, now, remaining+seg.dur
+			}
 			snapshot := *seg
 			t.mu.Unlock()
 			data, err := snapshot.bytes()
@@ -1403,6 +1645,19 @@ func (t *ownedTimeline) render(seg func(seq int64, ext string) string, res func(
 func (t *ownedTimeline) renderSnapshot(seg func(int64, string) string, res func(string) string, exact bool) ([]byte, frontend.LiveWindow) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if !t.leavesStill.Load() && t.copyOutputDeadline && len(t.window) > 0 && t.listsHEVCLocked() {
+		now := t.now()
+		t.holdAtLookLocked(now)
+		t.looked = now
+	}
+	if t.leavesStill.Load() && len(t.window) > 0 {
+		now := t.now()
+		if !t.looked.IsZero() && now.Sub(t.looked) < max(t.look, t.target)/2 {
+			t.crowded = now
+		}
+		t.foundNew = t.looked.IsZero() || t.lastAt.After(t.looked)
+		t.looked = now
+	}
 	window, _ := t.liveWindowLocked()
 	var b bytes.Buffer
 	version := 3

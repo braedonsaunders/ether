@@ -431,7 +431,9 @@ func (i *instance) reopenAnonymous(r *http.Request, peer netip.Addr, key fronten
 	// listed, only once its stream has started.
 	access := frontend.SessionAccess{Viewer: &viewer, Device: entry.device, Protocol: i.protocol}
 	if _, err := i.host.Sessions.StartStream(r.Context(), access, session.ID, frontend.StreamRequest{Format: frontend.StreamDirect, Position: request.Intent.Position}); err != nil {
-		_ = i.host.Sessions.Stop(r.Context(), access, session.ID)
+		_ = frontend.StopAfterRequest(r.Context(), func(ctx context.Context) error {
+			return i.host.Sessions.Stop(ctx, access, session.ID)
+		})
 		return anonEntry{}, frontend.SessionAccess{}, nil, false
 	}
 	if i.host.Log != nil {

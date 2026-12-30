@@ -10,6 +10,24 @@ import (
 
 type requestMemoKey struct{}
 
+type liveTuneLookupKey struct{}
+
+type providerAiringsKey struct{}
+
+// WithProviderAirings requests actual airings, including those outside a slot's display window.
+func WithProviderAirings(ctx context.Context) context.Context {
+	return context.WithValue(ctx, providerAiringsKey{}, true)
+}
+func ProviderAirings(ctx context.Context) bool { return ctx.Value(providerAiringsKey{}) == true }
+
+// WithLiveTuneLookup marks a permission check that consumes only the channel
+// ID. All visibility and programme restrictions still apply.
+func WithLiveTuneLookup(ctx context.Context) context.Context {
+	return context.WithValue(ctx, liveTuneLookupKey{}, true)
+}
+
+func LiveTuneLookup(ctx context.Context) bool { return ctx.Value(liveTuneLookupKey{}) == true }
+
 // AiredMemo is one show's capped local episode page. Season rows on the same
 // request share it instead of reading the show again for every season.
 type AiredMemo struct {

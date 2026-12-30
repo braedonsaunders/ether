@@ -46,8 +46,8 @@ type homeShows struct {
 // unknownCollection is no collection's name, so nothing of this one passes a check.
 const unknownCollection = "\x00"
 
-// homeAiring is a Live TV card: a channel, and from when to when what it shows is on
-// (0 when it has no guide).
+// homeAiring records the channel, programme start (zero without a guide)
+// and expiry of the programme or placeholder.
 type homeAiring struct {
 	channel    string
 	start, end int64

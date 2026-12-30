@@ -24,7 +24,6 @@ type hangingPick struct {
 func (p *hangingPick) CopySilent(*core.User, core.RatingKey, core.ClientCaps) bool {
 	return p.silent || p.noted
 }
-func (p *hangingPick) ReleaseSilent(core.RatingKey, string) bool { return p.noted }
 func (p *hangingPick) NoteReleaseSilent(_ *core.User, _ core.RatingKey, _ core.ClientCaps, r core.Release) {
 	p.noted = r.ID == "picked"
 }
@@ -96,7 +95,7 @@ func TestAPickedVersionHasItsTimeAndThenGivesWay(t *testing.T) {
 					ProjectVersionSlots: func(context.Context, core.ResolveRequest, int, bool) ([]core.ReleaseVariant, error) {
 						return []core.ReleaseVariant{slot}, nil
 					},
-					LookupVersionRelease: func(core.RatingKey, string) (core.Release, bool) {
+					LookupVersionRelease: func(context.Context, core.RatingKey, string) (core.Release, bool) {
 						return core.Release{ID: "picked", Info: core.ReleaseInfo{Height: 2160}}, true
 					},
 					VersionSourceUnavailable: func(_ core.RatingKey, r core.Release) bool {

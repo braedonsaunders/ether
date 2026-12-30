@@ -95,6 +95,16 @@ func (s *Store) LibraryTitles(ctx context.Context) (map[core.MediaType]LibraryTi
 	return out, nil
 }
 
+// liveReasonSQL reads the keeps that somebody or a list wants, here or not.
+const liveReasonSQL = ` JOIN keep_reasons r ON r.keep_id=k.id AND r.reason<>'monitor' `
+
+// TitleKeptSQL is whether the film or show of catalog_titles AS alias is kept,
+// for itself or for one of its episodes: the catalogue hides no such title.
+func TitleKeptSQL(alias string) string {
+	return "(EXISTS (SELECT 1 FROM keep_titles k" + liveReasonSQL + "WHERE k.title_key=" + alias + ".key)" +
+		" OR EXISTS (SELECT 1 FROM catalog_titles e JOIN keep_titles k ON k.title_key=e.key" + liveReasonSQL + "WHERE e.show_key=" + alias + ".key))"
+}
+
 // listedHere is whether a row of the list says that there is a copy (TitleRow.Plays), for
 // a show one of any episode.
 func listedHere(scope Scope, status ListStatus, state string) bool {

@@ -692,7 +692,22 @@ func (s *Server) liveGuideMetadataCapture(r *http.Request, captured *[]frontend.
 	gridKey := strings.Join(q["channelGridKey"], ",")
 	programmeID := s.movedProgrammeID(chi.URLParam(r, "programme"))
 	detailID, noGuideDetail := strings.CutPrefix(programmeID, noGuideProgrammePrefix)
-	if id := detailID; id != "" {
+	// Display labels have a separate ID space. Re-read the scoped guide
+	// so a newly arrived airing or a closed event invalidates an old card.
+	gapID, gapDetail := strings.CutPrefix(programmeID, "gap:")
+	if gapDetail {
+		split := strings.LastIndexByte(gapID, ':')
+		if split <= 0 {
+			return nil, frontend.ErrNotFound
+		}
+		ms, err := strconv.ParseInt(gapID[split+1:], 10, 64)
+		if err != nil {
+			return nil, frontend.ErrNotFound
+		}
+		gridKey = gapID[:split]
+		from = time.UnixMilli(ms)
+		until = from.Add(24 * time.Hour)
+	} else if id := detailID; id != "" {
 		dash := strings.LastIndexByte(id, '-')
 		if dash <= 0 {
 			return nil, frontend.ErrNotFound
@@ -707,10 +722,11 @@ func (s *Server) liveGuideMetadataCapture(r *http.Request, captured *[]frontend.
 		from = time.UnixMilli(ms)
 		until = from.Add(time.Second)
 		if noGuideDetail {
-			if !from.Equal(from.UTC().Truncate(24 * time.Hour)) {
+			start, end := liveNoGuideWindow(from)
+			if !from.Equal(start) {
 				return nil, frontend.ErrNotFound
 			}
-			until = from.Add(24 * time.Hour)
+			until = end
 		}
 	}
 	if !until.After(from) || until.Sub(from) > 7*24*time.Hour {
@@ -746,7 +762,7 @@ func (s *Server) liveGuideMetadataCapture(r *http.Request, captured *[]frontend.
 			byID[c.ID] = c
 		}
 	} else {
-		cs, err := s.svc().liveTV.AllChannels(r.Context())
+		cs, err := s.svc().liveTV.AllChannels(r.Context(), FromContext(r.Context()).User)
 		if err != nil {
 			return nil, err
 		}
@@ -780,7 +796,7 @@ func (s *Server) liveGuideMetadataCapture(r *http.Request, captured *[]frontend.
 		c := byID[p.ChannelID]
 		md := s.liveProgrammeMetadata(c, p, liveProgrammeOnAir(p, now), s.liveGuideLogo(r, c))
 		out = append(out, md)
-		if captured != nil && !strings.HasPrefix(p.ID, noGuideProgrammePrefix) {
+		if captured != nil && !p.GuideGap && !strings.HasPrefix(p.ID, noGuideProgrammePrefix) {
 			*captured = append(*captured, p)
 		}
 	}
@@ -798,6 +814,12 @@ func (s *Server) movedProgrammeID(id string) string {
 
 const noGuideProgrammePrefix = "no-guide-"
 
+// The grid and On Now show the same placeholder for the whole UTC day.
+func liveNoGuideWindow(at time.Time) (start, end time.Time) {
+	start = at.UTC().Truncate(24 * time.Hour)
+	return start, start.Add(24 * time.Hour)
+}
+
 func (s *Server) liveNoGuideProgrammes(r *http.Request, programmes []frontend.LiveTVProgramme, channels map[string]frontend.LiveTVChannel, from, until time.Time) ([]frontend.LiveTVProgramme, error) {
 	withGuide := make(map[string]bool, len(channels))
 	for _, programme := range programmes {
@@ -805,7 +827,7 @@ func (s *Server) liveNoGuideProgrammes(r *http.Request, programmes []frontend.Li
 	}
 	ids := make([]string, 0, len(channels))
 	for id, channel := range channels {
-		if channel.Kind == "iptv" && channel.Enabled && !withGuide[id] {
+		if channel.Kind == "iptv" && channel.Enabled && !channel.EventSlot && !withGuide[id] {
 			ids = append(ids, id)
 		}
 	}
@@ -818,19 +840,20 @@ func (s *Server) liveNoGuideProgrammes(r *http.Request, programmes []frontend.Li
 		return nil, err
 	}
 	slices.Sort(ids)
-	label := frontend.LiveTVNoGuideMessage(pr.Language)
 	out := make([]frontend.LiveTVProgramme, 0, len(permitted))
 	for _, id := range ids {
 		channel, ok := permitted[id]
 		if !ok {
 			continue
 		}
-		for day := from.UTC().Truncate(24 * time.Hour); day.Before(until); day = day.Add(24 * time.Hour) {
+		for at := from; at.Before(until); {
+			start, end := liveNoGuideWindow(at)
 			out = append(out, frontend.LiveTVProgramme{
-				ID:        fmt.Sprintf("%s%s-%d", noGuideProgrammePrefix, id, day.UnixMilli()),
-				ChannelID: id, Start: day, End: day.Add(24 * time.Hour),
-				Item: frontend.LiveTVItem{Title: label, ShowTitle: channel.Name},
+				GuideGap: true, ID: fmt.Sprintf("%s%s-%d", noGuideProgrammePrefix, id, start.UnixMilli()),
+				ChannelID: id, Start: start, End: end,
+				Item: frontend.LiveTVItem{Title: frontend.LiveTVNoGuideMessage(pr.Language), ShowTitle: channel.Name},
 			})
+			at = end
 		}
 	}
 	return out, nil
@@ -1002,7 +1025,12 @@ func (s *Server) liveOnNowProjection(r *http.Request) (*model.Hub, frontend.Row)
 	return h, row
 }
 func (s *Server) liveChannelMetadata(r *http.Request, c frontend.LiveTVChannel) model.Metadata {
+	// A channel search hit or detail can have listings. Keep its rolling tune window.
 	now := s.now().Unix()
+	return s.liveChannelCard(r, c, now-1800, now+5400)
+}
+
+func (s *Server) liveChannelCard(r *http.Request, c frontend.LiveTVChannel, beginsAt, endsAt int64) model.Metadata {
 	logo := s.liveGuideLogo(r, c)
 	return model.Metadata{
 		RatingKey:     "channel-" + c.ID,
@@ -1027,8 +1055,8 @@ func (s *Server) liveChannelMetadata(r *http.Request, c frontend.LiveTVChannel) 
 			Protocol: "livetv",
 			Extra: []model.Attr{
 				model.A("origin", "livetv"),
-				model.A("beginsAt", now-1800),
-				model.A("endsAt", now+5400),
+				model.A("beginsAt", beginsAt),
+				model.A("endsAt", endsAt),
 				model.A("channelIdentifier", c.ID),
 				model.A("channelID", tagID("live-channel", c.ID)),
 				model.A("gridKey", c.ID),
@@ -1162,7 +1190,7 @@ func (s *Server) handleLiveTune(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pr := FromContext(r.Context())
-	c, err := s.svc().liveTV.AllowedChannel(r.Context(), pr.User, chi.URLParam(r, "channel"))
+	c, err := s.svc().liveTV.AllowedChannel(frontend.WithLiveTuneLookup(r.Context()), pr.User, chi.URLParam(r, "channel"))
 	if errors.Is(err, frontend.ErrNotFound) {
 		writeHTTPError(w, 404)
 		return
@@ -1553,13 +1581,14 @@ func liveTuneCaps(caps frontend.ClientCaps) frontend.ClientCaps {
 	if len(caps.HLSContainers) == 0 && strings.EqualFold(caps.Product, "Plex Web") {
 		caps.HLSContainers = []string{"fmp4"}
 	}
-	// Plex for Android and Plex for LG (webOS) Live TV players expect MPEG-TS
-	// HLS segments matching the mpegts container advertised in
-	// liveSessionMetadata. Without an explicit TS target, HEVC channels fall
-	// into Apple's fMP4 default and stall without starting playback.
+	// Live TV advertises MPEG-TS in both Media and Part. On Apple TV the
+	// film profile can already name Matroska. Override it for live tunes
+	// or copied HEVC falls back to fMP4 and playback stops after piece 0.
+	player := &Request{Product: caps.Product, Platform: caps.Platform}
 	productLower := strings.ToLower(strings.TrimSpace(caps.Product))
 	platformLower := strings.ToLower(strings.TrimSpace(caps.Platform))
-	if len(caps.HLSContainers) == 0 && (strings.HasPrefix(productLower, "plex for android") || productLower == "plex for lg" || platformLower == "webos") {
+	defaultTS := strings.HasPrefix(productLower, "plex for android") || productLower == "plex for lg" || platformLower == "webos"
+	if plexAppleTVClient(player) || (len(caps.HLSContainers) == 0 && defaultTS) {
 		caps.HLSContainers = []string{"mpegts"}
 	}
 	return caps

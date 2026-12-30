@@ -35,7 +35,10 @@ func TestTranscodePlacementScoresVerifiedHardwareAndCapacity(t *testing.T) {
 		full, incapable, ineligible, local bool
 		cpuSlots                           int64
 		want                               string
+		poolError                          error
 	}{
+		{name: "pool gone", cpuSlots: 1, poolError: ErrNoEligibleTarget},
+		{name: "pool full", cpuSlots: 1, poolError: placement.ErrCapacity},
 		{name: "hardware beats spare CPU and lexical order", hardware: "h264_nvenc", cpuSlots: 8, want: "z-gpu"},
 		{name: "full GPU falls back to CPU", hardware: "h264_nvenc", full: true, cpuSlots: 8, want: "a-cpu"},
 		{name: "incapable GPU falls back to CPU", hardware: "h264_nvenc", incapable: true, cpuSlots: 8, want: "a-cpu"},
@@ -59,7 +62,7 @@ func TestTranscodePlacementScoresVerifiedHardwareAndCapacity(t *testing.T) {
 			guards := fixtureGuards(t, frontID, cpuID, gpuID)
 			endpoints := map[nodewire.Identity]string{}
 			eligible := func(_ context.Context, id nodewire.Identity, _ config.NodeRole) error {
-				if tc.ineligible && id == gpuID {
+				if tc.poolError == ErrNoEligibleTarget || tc.ineligible && id == gpuID {
 					return ErrDenied
 				}
 				return nil
@@ -107,8 +110,8 @@ func TestTranscodePlacementScoresVerifiedHardwareAndCapacity(t *testing.T) {
 				if err = ledger.SetTarget(ctx, target, config.NodeRoles{config.RoleTranscode}, map[config.NodeRole][]string{config.RoleTranscode: {scope}}); err != nil {
 					t.Fatal(err)
 				}
-				if i == 2 && tc.full {
-					_, err = ledger.Reserve(ctx, placement.Request{Session: "occupied", Operation: "occupy", Controller: placement.Controller{ID: frontID.NodeID, Boot: frontID.Boot}, Target: target, Role: config.RoleTranscode, Claims: []placement.Claim{{Scope: scope, Units: 1}}, Lease: time.Minute})
+				if tc.poolError == placement.ErrCapacity || i == 2 && tc.full {
+					_, err = ledger.Reserve(ctx, placement.Request{Session: "occupied-" + id.NodeID, Operation: "occupy-" + id.NodeID, Controller: placement.Controller{ID: frontID.NodeID, Boot: frontID.Boot}, Target: target, Role: config.RoleTranscode, Claims: []placement.Claim{{Scope: scope, Units: 1}}, Lease: time.Minute})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -128,6 +131,12 @@ func TestTranscodePlacementScoresVerifiedHardwareAndCapacity(t *testing.T) {
 				source = gpuID
 			}
 			target, claims, _, _, err := front.selectTarget(ctx, req, source)
+			if tc.poolError != nil {
+				if !errors.Is(err, tc.poolError) {
+					t.Fatalf("selection error = %v, want %v", err, tc.poolError)
+				}
+				return
+			}
 			if err != nil || target.NodeID != tc.want || len(claims) != 1 || claims[0].Scope != tc.want+"/streams" {
 				t.Fatalf("target=%+v claims=%+v err=%v; want %s", target, claims, err, tc.want)
 			}

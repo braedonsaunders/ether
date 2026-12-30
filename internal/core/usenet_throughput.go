@@ -5,16 +5,13 @@ import (
 	"errors"
 )
 
-// UsenetThroughputRoute describes how a playback fetch may borrow capacity. An account
-// that is paid by the gigabyte never lends any.
-// The provider router still chooses a pool and admits the request normally.
+// UsenetThroughputRoute lets a playback fetch for which the first provider has
+// no free connection use every free one of the others. An account that is paid
+// by the gigabyte never lends any.
 type UsenetThroughputRoute struct {
-	PreferBackup  bool
-	Starting      bool // the router can start with the first available tier
+	Borrow        bool
 	AllowBackfill bool
-	UseBackup     func(primary, backup string, tier UsenetAssistTier) bool
-	// Consult on dispatch, including hedges started after the original route.
-	PrimaryOnly func() bool
+	Borrowed      func(primary, backup string, tier UsenetAssistTier)
 }
 
 type UsenetAssistTier uint8
@@ -37,11 +34,9 @@ func UsenetThroughputRouteFrom(ctx context.Context) UsenetThroughputRoute {
 
 // UsenetThroughputEvent is a change in backup usage for the current play.
 type UsenetThroughputEvent struct {
-	Recovered       bool
-	Ineffective     bool
-	DeliveredBefore float64 // bytes per second
-	Delivered       float64 // bytes per second
-	Needed          float64 // bytes per second
+	Recovered bool
+	Delivered float64 // bytes per second
+	Needed    float64 // bytes per second
 }
 
 // UsenetPlaybackDemand is attached to playback reads. EncoderSpeed is the
@@ -49,6 +44,11 @@ type UsenetThroughputEvent struct {
 type UsenetPlaybackDemand struct {
 	EncoderSpeed func() float64
 	Report       func(UsenetThroughputEvent)
+	// Elsewhere reports whether a copy that needs no news server can take over.
+	Elsewhere func() bool
+	// Recovery reports the refusal only while a shared BODY waits to retry.
+	// A nil error ends that wait before another request is made.
+	Recovery func(error)
 }
 
 type usenetPlaybackDemandKey struct{}

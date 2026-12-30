@@ -1,10 +1,13 @@
 package livetv
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // ServeContinuous writes a live session as one continuous MPEG-TS response,
@@ -52,19 +55,27 @@ func (s *Service) ServeContinuous(w http.ResponseWriter, r *http.Request, id str
 	w.Header().Set("Content-Type", "video/mp2t")
 	w.Header().Set("Cache-Control", "no-store")
 	observed := s.observeContinuousMedia(w, ss)
+	observed.inParts = true
 	releaseOnDisconnect := false
 	defer func() {
 		if releaseOnDisconnect {
-			s.releaseDisconnectedContinuous(ss)
+			s.leave(ss)
 		}
 	}()
 	defer observed.done()
-	observed.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
+		observed.WriteHeader(http.StatusOK)
 		return true
 	}
-	ss.activeReads.Add(1)
+	if !s.back(r.Context(), ss) {
+		writeStreamError(observed, core.ErrNotFound)
+		return true
+	}
+	observed.WriteHeader(http.StatusOK)
+	defer context.AfterFunc(ss.ctx, observed.stopWriting)()
 	defer func() {
+		heard := s.clockNow()
+		ss.heard.Store(&heard)
 		if ss.activeReads.Add(-1) == 0 && (r.Context().Err() != nil || observed.writeFailed) {
 			releaseOnDisconnect = true
 		}
@@ -91,7 +102,6 @@ func (s *Service) ServeContinuous(w http.ResponseWriter, r *http.Request, id str
 			return true
 		}
 		s.touchMedia(ss)
-		armWriteDeadline(w)
 		if _, err := observed.Write(seg.data); err != nil {
 			return true
 		}
@@ -108,38 +118,50 @@ func (s *Service) serveBroadcastContinuous(w http.ResponseWriter, r *http.Reques
 		writeStreamError(w, err)
 		return
 	}
-	after := int64(-1)
-	if latest, ok := index.Latest(); ok {
-		after = latest.Seq - 1
-	}
+	after := beforeLatest(index)
 	core.SetMediaPaced(w, true)
 	w.Header().Set("Content-Type", "video/mp2t")
 	w.Header().Set("Cache-Control", "no-store")
 	observed := s.observeContinuousMedia(w, ss)
+	observed.inParts = true
 	releaseOnDisconnect := false
 	defer func() {
 		if releaseOnDisconnect {
-			s.releaseDisconnectedContinuous(ss)
+			s.leave(ss)
 		}
 	}()
 	defer observed.done()
-	observed.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
+		observed.WriteHeader(http.StatusOK)
 		return
 	}
-	ss.activeReads.Add(1)
+	if !s.back(r.Context(), ss) {
+		writeStreamError(observed, core.ErrNotFound)
+		return
+	}
+	observed.WriteHeader(http.StatusOK)
+	defer context.AfterFunc(ss.ctx, observed.stopWriting)()
 	defer func() {
+		heard := s.clockNow()
+		ss.heard.Store(&heard)
 		if ss.activeReads.Add(-1) == 0 && (r.Context().Err() != nil || observed.writeFailed) {
 			releaseOnDisconnect = true
 		}
 	}()
 	for {
 		seg, err := index.Wait(r.Context(), after)
+		if err != nil && r.Context().Err() == nil {
+			// Its converter has ended, or the app fell behind. The answer goes on.
+			if index = s.nextOutput(r.Context(), ss, index, err); index != nil {
+				after = beforeLatest(index)
+				continue
+			}
+			return
+		}
 		if err != nil || !s.broadcastSegmentAllowed(r.Context(), ss, seg) || ss.isClosed() {
 			return
 		}
 		s.touchMedia(ss)
-		armWriteDeadline(w)
 		part := r.Clone(r.Context())
 		part.Header = r.Header.Clone()
 		part.Header.Del("Range")
@@ -155,26 +177,30 @@ func (s *Service) serveBroadcastContinuous(w http.ResponseWriter, r *http.Reques
 	}
 }
 
-// releaseDisconnectedContinuous closes a live session immediately once its last
-// continuous ".ts" reader disconnects, freeing single-connection IPTV provider
-// slots for fast channel switches instead of waiting for idle expiration.
-func (s *Service) releaseDisconnectedContinuous(ss *session) {
-	if ss == nil {
-		return
+// beforeLatest is the piece before the newest one of an output.
+func beforeLatest(index transcode.SegmentIndex) int64 {
+	if latest, ok := index.Latest(); ok {
+		return latest.Seq - 1
 	}
-	s.mu.Lock()
-	if s.sessions[ss.info.ID] != ss || ss.activeReads.Load() > 0 {
-		s.mu.Unlock()
-		return
+	return -1
+}
+
+// outputWait is how long an answer waits for its converter to be started again.
+const outputWait = 30 * time.Second
+
+// nextOutput is what a long answer goes on with after why ended its output: the one that
+// takes its place, or the same one when the app only fell behind. nil ends the answer.
+func (s *Service) nextOutput(ctx context.Context, ss *session, old transcode.SegmentIndex, why error) transcode.SegmentIndex {
+	ctx, cancel := context.WithTimeout(ctx, outputWait)
+	defer cancel()
+	for ctx.Err() == nil && !ss.isClosed() {
+		index, err := s.broadcastSegments(ctx, ss)
+		if err == nil && (index != old || errors.Is(why, core.ErrNotFound)) {
+			return index
+		}
+		sleepCtx(ctx, 250*time.Millisecond)
 	}
-	delete(s.sessions, ss.info.ID)
-	s.mu.Unlock()
-	s.sessionLog(ss).Info("live continuous reader disconnected")
-	ss.close(s)
-	if s.o.SessionExpired != nil {
-		s.o.SessionExpired(ss.info.ID)
-	}
-	s.notifySessionsChanged()
+	return nil
 }
 
 func (ss *session) isClosed() bool {

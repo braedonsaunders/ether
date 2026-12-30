@@ -441,6 +441,12 @@ type usenetObservedSource struct {
 	record func(error)
 }
 
+func (s *usenetObservedSource) StopFetching() {
+	if src, ok := s.MediaSource.(core.ProviderFetchStopper); ok {
+		src.StopFetching()
+	}
+}
+
 func (s *usenetObservedSource) ReadAt(p []byte, off int64) (int, error) {
 	n, err := s.MediaSource.ReadAt(p, off)
 	if err != nil {
@@ -524,6 +530,29 @@ func (s *usenetObservedSource) ReadAtAnalysisContext(ctx context.Context, p []by
 		s.record(err)
 	}
 	return n, err
+}
+
+func (s *usenetObservedSource) HeldParts() int {
+	if hr, ok := s.MediaSource.(core.HeldReaderAt); ok {
+		return hr.HeldParts()
+	}
+	return 0
+}
+
+func (s *usenetObservedSource) HeldFrom(off, limit int64) int64 {
+	if hr, ok := s.MediaSource.(core.HeldReaderAt); ok {
+		return hr.HeldFrom(off, limit)
+	}
+	return 0
+}
+
+// ReadHeldAtContext records nothing: bytes that are not here say nothing
+// about the release.
+func (s *usenetObservedSource) ReadHeldAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if hr, ok := s.MediaSource.(core.HeldReaderAt); ok {
+		return hr.ReadHeldAtContext(ctx, p, off)
+	}
+	return 0, core.ErrNotAvailable
 }
 
 func (s *usenetObservedSource) BufferedAhead() int64 {

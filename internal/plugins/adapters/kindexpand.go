@@ -60,8 +60,7 @@ type expandTarget struct {
 // expansion exists within ttlHours it launches one in the viewer expansion pool.
 // The first page of the slice then waits (at most firstOpenWait) for the
 // fill's first stored page, so the first open shows the newest titles. It
-// reports whether the fill is pending. MediaBrowser reads the stored page
-// immediately and later pages never wait.
+// reports whether the fill is pending. Later pages never wait.
 func (c *KindCatalog) MaybeExpand(ctx context.Context, lib core.Library, q frontend.ItemQuery) bool {
 	if f := q.PluginTitleFilter; f != nil {
 		// Expansion uses the plugin's facet names, while the browse
@@ -252,7 +251,7 @@ func (c *KindCatalog) MaybeExpand(ctx context.Context, lib core.Library, q front
 	// The first page waits at most once per running fill (remaining time from
 	// startedAt up to firstOpenWait) for the first stored page; callers arriving
 	// after that initial window and later pages never block.
-	if q.MediaBrowserTypes || q.Offset != 0 || q.StartAt != 0 || q.AdjacentTo != 0 || len(waits) == 0 || firstOpenWait <= 0 {
+	if q.Offset != 0 || q.StartAt != 0 || q.AdjacentTo != 0 || len(waits) == 0 || firstOpenWait <= 0 {
 		return true
 	}
 	var wait time.Duration

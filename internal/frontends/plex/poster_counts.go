@@ -42,8 +42,15 @@ func requiresEpisodeCounts(product string) bool {
 }
 
 func marshalResponse(v any, pr *Request, fields, elements map[string]bool) ([]byte, error) {
-	if mc, ok := v.(*model.MediaContainer); ok && pr.hideUnwatchedEpisodeCounts {
-		v = withoutUnwatchedEpisodeCounts(mc)
+	if mc, ok := v.(*model.MediaContainer); ok {
+		// Web and desktop keep a zero total for Mark as Watched.
+		if !requiresEpisodeCounts(pr.Product) && hasZeroTotal(mc) {
+			mc = mapContainerItems(mc, withoutZeroTotal)
+		}
+		if pr.hideUnwatchedEpisodeCounts {
+			mc = mapContainerItems(mc, posterCountItem)
+		}
+		v = mc
 	}
 	if len(fields) > 0 || len(elements) > 0 {
 		return model.MarshalWithExclusions(v, pr.Format, fields, elements)
@@ -52,35 +59,84 @@ func marshalResponse(v any, pr *Request, fields, elements map[string]bool) ([]by
 }
 
 // Only copy the response's item tree. Home and other cached data can also
-// be read by clients with counts enabled.
-func withoutUnwatchedEpisodeCounts(mc *model.MediaContainer) *model.MediaContainer {
+// be read by clients that see the counts differently.
+func mapContainerItems(mc *model.MediaContainer, change func(model.Metadata) model.Metadata) *model.MediaContainer {
 	out := *mc
-	out.Metadata = posterCountItems(mc.Metadata)
-	out.Hub = posterCountHubs(mc.Hub)
+	out.Metadata = mapItems(mc.Metadata, change)
+	out.Hub = mapHubItems(mc.Hub, change)
 	out.SearchResult = slices.Clone(mc.SearchResult)
 	for i := range out.SearchResult {
 		if item := out.SearchResult[i].Metadata; item != nil {
-			copy := posterCountItem(*item)
+			copy := mapItem(*item, change)
 			out.SearchResult[i].Metadata = &copy
 		}
 	}
 	return &out
 }
 
-func posterCountItems(items []model.Metadata) []model.Metadata {
+func mapItems(items []model.Metadata, change func(model.Metadata) model.Metadata) []model.Metadata {
 	out := slices.Clone(items)
 	for i := range out {
-		out[i] = posterCountItem(out[i])
+		out[i] = mapItem(out[i], change)
 	}
 	return out
 }
 
-func posterCountHubs(hubs []model.Hub) []model.Hub {
+func mapHubItems(hubs []model.Hub, change func(model.Metadata) model.Metadata) []model.Hub {
 	out := slices.Clone(hubs)
 	for i := range out {
-		out[i].Metadata = posterCountItems(out[i].Metadata)
+		out[i].Metadata = mapItems(out[i].Metadata, change)
 	}
 	return out
+}
+
+func mapItem(item model.Metadata, change func(model.Metadata) model.Metadata) model.Metadata {
+	item = change(item)
+	if item.Children != nil {
+		children := *item.Children
+		children.Metadata = mapItems(children.Metadata, change)
+		item.Children = &children
+	}
+	if item.Related != nil {
+		related := *item.Related
+		related.Hub = mapHubItems(related.Hub, change)
+		item.Related = &related
+	}
+	return item
+}
+
+// zeroTotal is a show or season whose episodes are not known (or none has
+// aired). Plex for Apple TV draws 0 watched of 0 as watched.
+func zeroTotal(item *model.Metadata) bool {
+	return (item.Type == "show" || item.Type == "season") && item.LeafCount != nil && *item.LeafCount == 0
+}
+
+func withoutZeroTotal(item model.Metadata) model.Metadata {
+	if zeroTotal(&item) {
+		item.LeafCount, item.ViewedLeafCount = nil, nil
+	}
+	return item
+}
+
+// hasZeroTotal keeps the usual response, which has none, from being copied.
+func hasZeroTotal(mc *model.MediaContainer) bool {
+	var item func(*model.Metadata) bool
+	items := func(list []model.Metadata) bool {
+		for i := range list {
+			if item(&list[i]) {
+				return true
+			}
+		}
+		return false
+	}
+	hubs := func(list []model.Hub) bool {
+		return slices.ContainsFunc(list, func(h model.Hub) bool { return items(h.Metadata) })
+	}
+	item = func(m *model.Metadata) bool {
+		return zeroTotal(m) || m.Children != nil && items(m.Children.Metadata) || m.Related != nil && hubs(m.Related.Hub)
+	}
+	return items(mc.Metadata) || hubs(mc.Hub) ||
+		slices.ContainsFunc(mc.SearchResult, func(r model.SearchResult) bool { return r.Metadata != nil && item(r.Metadata) })
 }
 
 func posterCountItem(item model.Metadata) model.Metadata {
@@ -92,16 +148,6 @@ func posterCountItem(item model.Metadata) model.Metadata {
 		if item.ViewedLeafCount == nil || *item.ViewedLeafCount < *item.LeafCount {
 			item.LeafCount = nil
 		}
-	}
-	if item.Children != nil {
-		children := *item.Children
-		children.Metadata = posterCountItems(children.Metadata)
-		item.Children = &children
-	}
-	if item.Related != nil {
-		related := *item.Related
-		related.Hub = posterCountHubs(related.Hub)
-		item.Related = &related
 	}
 	return item
 }

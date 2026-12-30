@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -76,6 +77,37 @@ func (h *host) noteDenied(ctx context.Context, key string) {
 		hh.Status = "attention"
 		hh.Reason = "A permission it needs was taken back: " + key
 		_ = h.m.store.putHealth(ctx, h.plugin, hh)
+	}
+}
+
+// copyReleasesQuestion is the health reason while the owner has not answered.
+const copyReleasesQuestion = "Waiting for your answer about copying files from other source plugins"
+
+// askToCopyReleases puts the question to the owner: once per plugin, on its
+// first try.
+func (h *host) askToCopyReleases(ctx context.Context) error {
+	// Held across both writes, so an answer given meanwhile clears what this sets.
+	h.m.healthMu.Lock()
+	defer h.m.healthMu.Unlock()
+	asked, err := h.m.store.askToCopyReleases(ctx, h.plugin)
+	if err != nil || !asked {
+		return err
+	}
+	if hh, err := h.m.store.health(ctx, h.plugin); err == nil && hh.Status == "ok" {
+		hh.Status, hh.Reason = "attention", copyReleasesQuestion
+		_ = h.m.store.putHealth(ctx, h.plugin, hh)
+	}
+	h.m.broadcast(ctx, h.plugin)
+	return nil
+}
+
+// copyReleasesAnswered takes the open question off the plugin's health.
+func (m *Manager) copyReleasesAnswered(ctx context.Context, id string) {
+	m.healthMu.Lock()
+	defer m.healthMu.Unlock()
+	if hh, err := m.store.health(ctx, id); err == nil && hh.Reason == copyReleasesQuestion {
+		hh.Status, hh.Reason = "ok", ""
+		_ = m.store.putHealth(ctx, id, hh)
 	}
 }
 
@@ -308,7 +340,7 @@ func (h *host) SecretDelete(ctx context.Context, name string) error {
 	return h.m.store.deleteDerivedSecret(ctx, h.plugin, name)
 }
 
-var errIndexerNetwork = fmt.Errorf("%w: configured indexers must use the indexer host API (sources.resolve with kind nzb_request)", ErrPermissionDenied)
+var errIndexerNetwork = fmt.Errorf("%w: address belongs to a configured indexer or Prowlarr. Use the indexer host API (sources.resolve with kind nzb_request)", ErrPermissionDenied)
 
 // CheckIndexerURL rejects a plugin network request to a configured indexer.
 func (m *Manager) CheckIndexerURL(u *url.URL) error {
@@ -327,35 +359,41 @@ func (m *Manager) checkIndexerNetwork(hostName, port string) error {
 // AllowNetworkHost reports whether pluginID is enabled, still holds its
 // network grant, and declared hostName in permissions.network.
 func (m *Manager) AllowNetworkHost(ctx context.Context, pluginID, hostName string) bool {
-	if m.checkIndexerNetwork(hostName, "") != nil {
-		return false
+	return m.CheckNetworkHost(ctx, pluginID, hostName, "") == nil
+}
+
+// CheckNetworkHost checks the network grant and reserves indexer endpoints.
+// Pass an empty port only for a host-wide rule such as keepHeadersOnRedirect.
+func (m *Manager) CheckNetworkHost(ctx context.Context, pluginID, hostName, port string) error {
+	if err := m.checkIndexerNetwork(hostName, port); err != nil {
+		return err
 	}
 	h := &host{m: m, plugin: pluginID}
 	r, g, err := h.record(ctx)
 	if err != nil || r.Manifest.Ether == nil {
-		return false
+		return ErrPermissionDenied
 	}
 	if g.revoked("network") {
 		h.noteDenied(ctx, "network")
-		return false
+		return ErrPermissionDenied
 	}
 	network := r.Manifest.Ether.Permissions.Network
 	local := IsLocalNetworkHost(hostName)
 	if (!local && (hostAllowed(network, hostName) || localListCoversHost(network, hostName))) ||
 		g.allowsLocalHostName(hostName) ||
 		(DeclaresOperatorHosts(r.Manifest) && g.allowsOperatorHostName(hostName)) {
-		return true
+		return nil
 	}
 	if DeclaresOperatorHosts(r.Manifest) {
 		m.noteBlockedOperatorHost(ctx, pluginID, hostName)
-		return false
+		return ErrPermissionDenied
 	}
 	if local {
 		m.noteBlockedLocalHost(ctx, pluginID, hostName)
-		return false
+		return ErrPermissionDenied
 	}
 	h.noteDenied(ctx, "network")
-	return false
+	return ErrPermissionDenied
 }
 
 // ArtworkNetworkPolicy authorizes artwork fetches and their redirects for a
@@ -386,8 +424,11 @@ func (m *Manager) ArtworkNetworkPolicy(ctx context.Context, pluginID, artworkURL
 	}
 	signed := HasQuerySecret(artworkURL)
 	return string(scope), func(ctx context.Context, u *url.URL) (context.Context, error) {
-		if u == nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || m.CheckIndexerURL(u) != nil {
+		if u == nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
 			return ctx, ErrPermissionDenied
+		}
+		if err := m.CheckIndexerURL(u); err != nil {
+			return ctx, err
 		}
 		ctx = safefetch.WithoutMediaURLPolicy(ctx)
 		ctx = safefetch.WithTrustedOriginFor(ctx, "", u.String())
@@ -437,6 +478,25 @@ func (m *Manager) AuthorizeLiveStreamURL(ctx context.Context, pluginID string, u
 // trusted: the public-only transport still refuses private, LAN and loopback
 // addresses at DNS and dial time.
 func (m *Manager) AuthorizeLivePlaybackURL(ctx context.Context, pluginID string, u *url.URL, allowCDN func() bool) (context.Context, bool, error) {
+	var allowHost func(string) bool
+	if allowCDN != nil {
+		allowHost = func(string) bool { return allowCDN() }
+	}
+	ctx, _, err := m.authorizeLivePlayback(ctx, pluginID, u, nil, allowHost)
+	return ctx, err == nil, err
+}
+
+// AuthorizeLivePlaybackRequest checks a Live TV request and reports whether
+// its destination has an owner grant. Live TV passes the start of this stream
+// only when following redirects or playlist references from an owner-approved start.
+func (m *Manager) AuthorizeLivePlaybackRequest(ctx context.Context, pluginID string, u, start *url.URL, allowCDN func(string) bool) (context.Context, bool, bool, error) {
+	// Owner-approved local playback still excludes cloud and link-local IPs.
+	ctx = safefetch.WithLinkLocalBlocked(ctx)
+	ctx, approved, err := m.authorizeLivePlayback(ctx, pluginID, u, start, allowCDN)
+	return ctx, err == nil, approved, err
+}
+
+func (m *Manager) authorizeLivePlayback(ctx context.Context, pluginID string, u, start *url.URL, allowCDN func(string) bool) (context.Context, bool, error) {
 	h := &host{m: m, plugin: pluginID}
 	r, g, err := h.record(ctx)
 	if err != nil {
@@ -464,24 +524,54 @@ func (m *Manager) AuthorizeLivePlaybackURL(ctx context.Context, pluginID string,
 	}
 	ctx = safefetch.WithoutMediaURLPolicy(ctx)
 	ctx = safefetch.WithTrustedOriginFor(ctx, "", u.String())
-	if r.Manifest.IsStremioOnly() {
-		if r.SourceKind != "url" || r.SourceURL == "" {
-			return ctx, false, ErrPermissionDenied
+	ctx = safefetch.WithTrustedHosts(ctx, nil)
+	stremio := r.Manifest.IsStremioOnly()
+	if stremio && (r.SourceKind != "url" || r.SourceURL == "") {
+		return ctx, false, ErrPermissionDenied
+	}
+	operator := DeclaresOperatorHosts(r.Manifest)
+	ownerAddress := func(u *url.URL) bool {
+		if stremio && g.LAN && safefetch.SameOrigin(r.SourceURL, u.String()) {
+			return true
 		}
-		ctx = safefetch.WithTrustedHosts(ctx, nil)
+		// The legacy migration also stored manifest-declared public IP literals
+		// in LocalHosts. Those entries do not prove separate owner approval.
+		local := g.allowsLocalURL(u)
+		if ip, err := netip.ParseAddr(u.Hostname()); local && err == nil && safefetch.IsPublicIP(ip) {
+			local = !safefetch.TrustedHostMatchesURL(DeclaredLocalHosts(r.Manifest), u)
+		}
+		return local || operator && g.allowsOperatorURL(u)
+	}
+	sourceGrant := func(u *url.URL) bool {
+		return allowCDN != nil && !IsLocalNetworkHost(u.Hostname()) && allowCDN(u.Hostname())
+	}
+	approved := ownerAddress(u) || sourceGrant(u)
+	declared := !stremio && networkAllowedURL(r.Manifest.Ether.Permissions.Network, &declaredURL)
+	trustedHosts := trustedFetchHosts(r.Manifest, g)
+	if start != nil {
+		if m.checkIndexerNetwork(strings.TrimSuffix(start.Hostname(), "."), safefetch.URLPort(start)) != nil ||
+			(!ownerAddress(start) && !sourceGrant(start)) ||
+			(start.Scheme == "https" && u.Scheme != "https" && !approved && !declared) {
+			return ctx, false, blocked
+		}
+		if !safefetch.SameOrigin(start.String(), u.String()) &&
+			(!ownerAddress(start) || !safefetch.TrustedHostMatchesURL(trustedHosts, start) || !ownerAddress(u)) {
+			return ctx, approved, nil
+		}
+	}
+	if stremio {
 		if g.LAN {
 			ctx = safefetch.WithTrustedOriginFor(ctx, r.SourceURL, u.String())
 		}
-		return ctx, true, nil
+		return ctx, approved, nil
 	}
-	operator := DeclaresOperatorHosts(r.Manifest)
-	if networkAllowedURL(r.Manifest.Ether.Permissions.Network, &declaredURL) || g.allowsLocalURL(u) ||
+	if declared || g.allowsLocalURL(u) ||
 		(operator && g.allowsOperatorURL(u)) {
-		return safefetch.WithTrustedHosts(ctx, trustedFetchHosts(r.Manifest, g)), true, nil
+		return safefetch.WithTrustedHosts(ctx, trustedHosts), approved, nil
 	}
-	if (u.Scheme == "https" || u.Scheme == "http") && !IsLocalNetworkHost(u.Hostname()) && allowCDN != nil {
-		if allowCDN() {
-			return safefetch.WithTrustedHosts(ctx, nil), true, nil
+	if !IsLocalNetworkHost(u.Hostname()) && allowCDN != nil {
+		if sourceGrant(u) {
+			return ctx, true, nil
 		}
 		// A public playback host belongs in the source's Playback CDN
 		// domains, so it is not offered as an approved address for the

@@ -161,21 +161,20 @@ func TestDirectFailoverFallbackRegressions(t *testing.T) {
 	})
 }
 
-func TestSlotRecoveryCooldownAcrossPlays(t *testing.T) {
+func TestSlotRecoverySkipsTheSourceForOnePlay(t *testing.T) {
 	for _, recovery := range []struct {
 		name       string
 		opts       failoverOpts
 		sourceErrs []error
-		short      bool
 	}{
-		{"downshift", failoverOpts{reason: "source slower than playback", down: true}, nil, true},
-		{"stall recovery", failoverOpts{reason: "source stalled", stallRecovery: true}, nil, true},
-		{"timed out encoder input", failoverOpts{reason: "encoder input failed", stopOnFailure: true}, []error{context.DeadlineExceeded}, true},
-		{"truncated encoder input", failoverOpts{reason: "encoder input failed", stopOnFailure: true}, []error{io.ErrUnexpectedEOF}, false},
-		{"encoder input truncated after timeout", failoverOpts{reason: "encoder input failed", stopOnFailure: true}, []error{context.DeadlineExceeded, io.ErrUnexpectedEOF}, false},
-		{"downshift after truncation", failoverOpts{reason: "source slower than playback", down: true}, []error{context.DeadlineExceeded, io.ErrUnexpectedEOF}, false},
-		{"stall recovery after truncation", failoverOpts{reason: "source stalled", stallRecovery: true}, []error{context.DeadlineExceeded, io.ErrUnexpectedEOF}, false},
-		{"unclassified encoder exit", failoverOpts{reason: "encoder input failed", stopOnFailure: true}, nil, false},
+		{"downshift", failoverOpts{reason: "source slower than playback", down: true}, nil},
+		{"stall recovery", failoverOpts{reason: "source stalled", stallRecovery: true}, nil},
+		{"timed out encoder input", failoverOpts{reason: "encoder input failed", stopOnFailure: true}, []error{context.DeadlineExceeded}},
+		{"truncated encoder input", failoverOpts{reason: "encoder input failed", stopOnFailure: true}, []error{io.ErrUnexpectedEOF}},
+		{"encoder input truncated after timeout", failoverOpts{reason: "encoder input failed", stopOnFailure: true}, []error{context.DeadlineExceeded, io.ErrUnexpectedEOF}},
+		{"downshift after truncation", failoverOpts{reason: "source slower than playback", down: true}, []error{context.DeadlineExceeded, io.ErrUnexpectedEOF}},
+		{"stall recovery after truncation", failoverOpts{reason: "source stalled", stallRecovery: true}, []error{context.DeadlineExceeded, io.ErrUnexpectedEOF}},
+		{"unclassified encoder exit", failoverOpts{reason: "encoder input failed", stopOnFailure: true}, nil},
 	} {
 		t.Run(recovery.name, func(t *testing.T) {
 			h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Minute)}, []string{"A"}, withPlaybackDB)
@@ -202,34 +201,12 @@ func TestSlotRecoveryCooldownAcrossPlays(t *testing.T) {
 				t.Fatal("recovery tried to replace the source with itself")
 			}
 
-			wantTTL := 10 * time.Minute
-			if recovery.short {
-				wantTTL = 2 * time.Minute
-			}
-			h.m.mu.Lock()
-			note := h.m.stalePrefers[stalePreferKey{s.ident.key, "A"}]
-			h.m.mu.Unlock()
-			if note.ttl != wantTTL {
-				t.Fatalf("cooldown = %s, want %s", note.ttl, wantTTL)
+			h.m.Stop(ps.ID)
+			retry, err := h.m.PrepareVariant(t.Context(), owner, movieKey, caps, slot)
+			if err != nil || retry.ID == ps.ID || !retry.Resolution.MatchesVersion(slot) || retry.Resolution.Release.ID != "A" {
+				t.Fatalf("fresh slot play = %+v, %v, want A", retry, err)
 			}
 
-			h.m.Stop(ps.ID)
-			prepare := func(wantSource bool) {
-				t.Helper()
-				retry, err := h.m.PrepareVariant(t.Context(), owner, movieKey, caps, slot)
-				if !wantSource {
-					if retry != nil || !errors.Is(err, core.ErrNotAvailable) {
-						t.Fatalf("fresh slot play = %+v, %v, want A cooling down", retry, err)
-					}
-					return
-				}
-				if err != nil || retry.ID == ps.ID || !retry.Resolution.MatchesVersion(slot) || retry.Resolution.Release.ID != "A" {
-					t.Fatalf("fresh slot play = %+v, %v, want A", retry, err)
-				}
-			}
-			prepare(false)
-			h.clock.Advance(2 * time.Minute)
-			prepare(recovery.short)
 		})
 	}
 }

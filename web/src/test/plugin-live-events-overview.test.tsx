@@ -1,7 +1,6 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { InstalledPluginDrawer } from "../pages/plugins/InstalledPluginDrawer";
+import { renderPluginDrawer } from "./renderPluginDrawer";
 import {
   buildPlacements,
   type PluginDetail,
@@ -229,16 +228,7 @@ describe("Plugin Overview for live events and screens", () => {
     const overview = makeOverviewResponse();
     stubDrawerApi(detail, overview);
 
-    render(
-      <MemoryRouter>
-        <InstalledPluginDrawer
-          pluginId={detail.id}
-          onClose={() => {}}
-          onChanged={() => {}}
-          onRemoved={() => {}}
-        />
-      </MemoryRouter>,
-    );
+    renderPluginDrawer(detail.id);
 
     expect(await screen.findByText("2 live")).toBeInTheDocument();
     expect(screen.getByText("Live now")).toBeInTheDocument();
@@ -299,16 +289,7 @@ describe("Plugin Overview for live events and screens", () => {
       makeOverviewResponse({ events, totalEvents: 22, liveCount: 22, upcomingCount: 0 }),
     );
 
-    render(
-      <MemoryRouter>
-        <InstalledPluginDrawer
-          pluginId={detail.id}
-          onClose={() => {}}
-          onChanged={() => {}}
-          onRemoved={() => {}}
-        />
-      </MemoryRouter>,
-    );
+    renderPluginDrawer(detail.id);
 
     expect(await screen.findByText("22 live")).toBeInTheDocument();
     const lastGame = screen.getByText("Live game 22").closest("li")!;
@@ -363,16 +344,7 @@ describe("Plugin Overview for live events and screens", () => {
     });
     const api = stubDrawerApi(detail, overview);
 
-    render(
-      <MemoryRouter>
-        <InstalledPluginDrawer
-          pluginId={detail.id}
-          onClose={() => {}}
-          onChanged={() => {}}
-          onRemoved={() => {}}
-        />
-      </MemoryRouter>,
-    );
+    renderPluginDrawer(detail.id);
 
     const titleEl = await screen.findByText("Live event feed “Main feed” is failing");
     const statusCard = titleEl.closest('[role="status"]') as HTMLElement;
@@ -452,16 +424,7 @@ describe("Plugin Overview for live events and screens", () => {
     });
     stubDrawerApi(detail, overview);
 
-    render(
-      <MemoryRouter>
-        <InstalledPluginDrawer
-          pluginId={detail.id}
-          onClose={() => {}}
-          onChanged={() => {}}
-          onRemoved={() => {}}
-        />
-      </MemoryRouter>,
-    );
+    renderPluginDrawer(detail.id);
 
     expect(await screen.findByText("· CBS / Paramount+")).toBeInTheDocument();
     expect(screen.getByText("Q2 · 5:00 · FOX")).toBeInTheDocument();

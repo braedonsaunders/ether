@@ -1,13 +1,16 @@
 package livetv
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -135,6 +138,13 @@ func (a *SourceAuth) header() http.Header {
 		h.Set("Authorization", "Bearer "+a.Token)
 	}
 	return h
+}
+
+// sameLogin reports whether both sign in as the same account and send the same headers. A
+// name or a token that only an address holds is part of the address.
+func (a *SourceAuth) sameLogin(b *SourceAuth) bool {
+	x, y := cmp.Or(a, &SourceAuth{}), cmp.Or(b, &SourceAuth{})
+	return x.Username == y.Username && x.Password == y.Password && x.Token == y.Token && maps.EqualFunc(x.header(), y.header(), slices.Equal[[]string])
 }
 
 // xtreamURLs derives an Xtream Codes panel's lineup (its JSON API, see
@@ -757,8 +767,27 @@ func (s *Service) SetBus(bus clusterbus.Bus) {
 	var lineup *clusterbus.Invalidator
 	if bus != nil {
 		// Another node's channel commit can turn Live TV on or off here.
-		lineup = clusterbus.NewInvalidator(bus, "livetv-lineup", s.o.Logger, func(ctx context.Context, _ []string, _ bool) {
-			s.LineupWritten(ctx)
+		lineup = clusterbus.NewInvalidator(bus, "livetv-lineup", s.o.Logger, func(ctx context.Context, hints []string, all bool) {
+			if all {
+				s.resetReminders(ctx)
+				s.wakeReminders(0)
+			}
+			lineup := all
+			for _, hint := range hints {
+				if raw, ok := strings.CutPrefix(hint, "reminder:"); ok {
+					id, _ := strconv.ParseInt(raw, 10, 64)
+					s.hasReminders.Store(true)
+					s.wakeReminders(id)
+				} else {
+					lineup = true
+				}
+			}
+			if lineup {
+				s.LineupWritten(ctx)
+				if !all && s.hasReminders.Load() {
+					s.wakeReminders(0)
+				}
+			}
 		})
 	}
 	s.lineupBus.Swap(lineup).Close()
@@ -842,9 +871,11 @@ func (s *Service) sourcePaused(ctx context.Context, c Channel) bool {
 	return true
 }
 
-// defaultTuneGap spaces new streams on a connection-limited account: a
-// viewer flicking through channels must not look like a scan.
-const defaultTuneGap = 2 * time.Second
+// defaultTuneGap is how long after the end of a stream a connection-limited account
+// with no free line is asked for the next one. Providers normally stop counting a
+// closed stream at once, some a few seconds later; those are asked again
+// (askAfterClose).
+const defaultTuneGap = time.Second
 
 func (s *Service) sourceEntry(ctx context.Context, id string) (authEntry, error) {
 	if id == "" {
@@ -974,4 +1005,20 @@ func (s *Service) upstreamHeaders(ctx context.Context, c Channel, input StreamSo
 		h.Set(k, v)
 	}
 	return h, nil
+}
+
+func (s *Service) resetReminders(ctx context.Context) {
+	var exists bool
+	err := s.o.DB.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM livetv_reminders WHERE expires_ms>0)").Scan(&exists)
+	s.hasReminders.Store(err != nil || exists)
+}
+func (s *Service) wakeReminders(viewer int64) {
+	if s.o.RemindersChanged != nil {
+		s.o.RemindersChanged(viewer)
+	}
+}
+func (s *Service) changedReminders(viewer int64) {
+	s.hasReminders.Store(true)
+	s.wakeReminders(viewer)
+	s.lineupBus.Load().Notify("reminder:" + strconv.FormatInt(viewer, 10))
 }

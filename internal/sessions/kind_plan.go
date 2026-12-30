@@ -250,7 +250,7 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 	if err := b.selectKindTracks(ctx, &req, v, in.Title, ps.Info); err != nil {
 		return frontend.PlayPlan{}, err
 	}
-	dec, originalChoice, err := b.admitWithClientCap(ps, &req, clientCap, b.startupAdmission(ctx, nil))
+	dec, originalChoice, err := b.admitWithClientCap(ps, &req, clientCap, b.startupAdmission(nil))
 	if err != nil {
 		if req.Protocol == "vela" && req.Intent.ExactVersion {
 			if refusal := versionIneligibility(err); refusal != nil {
@@ -303,7 +303,7 @@ func (b *Broker) withKindAudioDecision(ctx context.Context, req frontend.PlanReq
 				return core.Decision{}
 			}
 			ps := &core.PlaySession{Info: info, Resolution: res}
-			dec, _, err := b.admitWithClientCap(ps, &candidate, clientCap, b.startupAdmission(ctx, nil))
+			dec, _, err := b.admitWithClientCap(ps, &candidate, clientCap, b.startupAdmission(nil))
 			if err != nil || (dec.Reason == "original_runtime" &&
 				!candidate.Intent.OriginalPlayback.SupportsAudio(info.Streams[0].Codec)) {
 				return core.Decision{}

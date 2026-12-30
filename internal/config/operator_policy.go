@@ -138,6 +138,20 @@ func loadOperatorPolicy(dataDir string) (operatorpolicy.Policy, []settingLock, e
 		}
 		locks = append(locks, lock)
 	}
+	// A lock on the server's delivery holds for every debrid service too,
+	// unless the services were locked themselves: a saved choice for one of
+	// them would otherwise count over it.
+	locked := func(path string) int {
+		return slices.IndexFunc(locks, func(lock settingLock) bool { return lock.path == path })
+	}
+	if i := locked("server.mediaDelivery"); i >= 0 && locked("server.mediaDeliveryProviders") < 0 {
+		lock, err := compileSettingLock("server.mediaDeliveryProviders", json.RawMessage("{}"))
+		if err != nil {
+			return policy, nil, err
+		}
+		lock.environment = locks[i].environment
+		locks = append(locks, lock)
+	}
 	return policy, locks, nil
 }
 
@@ -263,7 +277,7 @@ func compileSettingLock(path string, raw json.RawMessage) (settingLock, error) {
 			return lock, fmt.Errorf("unknown setting")
 		}
 	}
-	if parts[0] == "sharedCache" || len(parts) < 2 || t.Kind() == reflect.Struct || t.Kind() == reflect.Map || (t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Struct) {
+	if parts[0] == "sharedCache" || len(parts) < 2 || t.Kind() == reflect.Struct || (t.Kind() == reflect.Map && t != reflect.TypeFor[map[string]string]()) || (t.Kind() == reflect.Pointer && t.Elem().Kind() == reflect.Struct) {
 		return lock, fmt.Errorf("expected a leaf setting")
 	}
 	value := reflect.New(t)
@@ -306,6 +320,12 @@ func compileSettingLock(path string, raw json.RawMessage) (settingLock, error) {
 	case "server.mediaDelivery":
 		if !slices.Contains([]string{DeliveryRelay, DeliveryAuto, DeliveryRedirect}, lock.value.(string)) {
 			return lock, fmt.Errorf("expected relay, auto or redirect")
+		}
+	case "server.mediaDeliveryProviders":
+		for kind, mode := range lock.value.(map[string]string) {
+			if !slices.Contains(DebridKinds, kind) || !validDeliveryMode(mode) {
+				return lock, fmt.Errorf("expected debrid services set to relay, auto or redirect")
+			}
 		}
 	case "transcode.videoTranscoding":
 		if !slices.Contains([]string{"on", "off"}, lock.value.(string)) {

@@ -131,7 +131,7 @@ func (p *offcloud) do(ctx context.Context, r apiRequest, body any) (_ json.RawMe
 	logProviderResponse(ctx, p.key, status, "", msg)
 	err = ocClassify(status, e)
 	if errors.Is(err, ErrRateLimited) {
-		p.api.pauseRead(ctx, retryDelay)
+		err = p.api.limited(ctx, r, retryDelay, err)
 	}
 	return nil, err
 }
@@ -142,18 +142,30 @@ func ocClassify(status int, e ocError) error {
 	if e.NotAvailable != "" {
 		// The account must buy the named addon (premium, links, proxy,
 		// video, cloud): a plan problem, not a release failure.
-		return fmt.Errorf("offcloud: not available on this plan (%s): %w", e.NotAvailable, ErrAuth)
+		return fmt.Errorf("offcloud: not available on this plan (%s): %w", e.NotAvailable, errPlan)
 	}
 	msg := e.Error
 	lower := strings.ToLower(msg)
 	switch {
-	case strings.EqualFold(msg, "NOAUTH") || strings.Contains(lower, "not authorized") || strings.Contains(lower, "unauthorized") ||
+	case status == http.StatusUnauthorized || strings.EqualFold(msg, "NOAUTH") ||
 		strings.Contains(lower, "log in") || strings.Contains(lower, "logged in") || strings.Contains(lower, "api key") ||
-		strings.Contains(lower, "apikey") || strings.Contains(lower, "premium"):
+		strings.Contains(lower, "apikey"):
 		return fmt.Errorf("offcloud: %s: %w", msg, ErrAuth)
-	case strings.Contains(lower, "too many") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "slow down"):
+	case strings.Contains(lower, "premium"):
+		return fmt.Errorf("offcloud: %s: %w", msg, errPlan)
+	case (status == http.StatusOK || status == http.StatusForbidden) && unauthorizedWording(msg):
+		// Offcloud also sends file refusals inside HTTP 200 responses.
+		return statusError("offcloud", http.StatusForbidden, msg)
+	case strings.Contains(lower, "too many") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "slow down") ||
+		strings.Contains(lower, "ip address") || strings.Contains(lower, "ip blocked") || strings.Contains(lower, "temporarily blocked") ||
+		strings.Contains(lower, "temporary block") || strings.Contains(lower, "address blocked"):
+		// An IP or temporary block says nothing about this release: the
+		// account pauses briefly, and no verdict is stored against the hash.
 		return fmt.Errorf("offcloud: %s: %w", msg, ErrRateLimited)
-	case strings.Contains(lower, "dmca") || strings.Contains(lower, "copyright") || strings.Contains(lower, "infring") || strings.Contains(lower, "blocked"):
+	case strings.Contains(lower, "dmca") || strings.Contains(lower, "copyright") || strings.Contains(lower, "infring"):
+		// Only an explicit rights decision condemns the release. A bare
+		// "blocked" is ambiguous (it is also how IP blocks are worded), so
+		// it falls through to a non-answer below instead of ErrBlocked.
 		return fmt.Errorf("offcloud: %s: %w", msg, ErrBlocked)
 	case strings.Contains(lower, "not found") || strings.Contains(lower, "does not exist") || strings.Contains(lower, "no such") ||
 		strings.Contains(lower, "invalid request id") || strings.Contains(lower, "invalid requestid"):
@@ -328,6 +340,7 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired
 			return nil, errors.New("offcloud: cloud add returned no request id")
 		}
 		id, added, state = out.RequestID, true, out.Status
+		p.api.notePlanAccess()
 		if keepSent(ctx) {
 			state = keepCloudState(out.Status)
 		}
@@ -377,6 +390,7 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired
 		return nil, err
 	}
 	p.list.remember(req.InfoHash, id)
+	p.api.notePlanLink(p.key, chosen.Link)
 	p.recent.put(id, chosen.ID, chosen.Link, p.opts.Now())
 	return &Acquired{TorrentID: id, File: chosen, Added: added}, nil
 }
@@ -412,6 +426,7 @@ func (p *offcloud) Link(ctx context.Context, h Handle) (DirectLink, error) {
 	if size <= 0 {
 		size = h.Size
 	}
+	p.api.notePlanLink(p.key, f.Link)
 	return DirectLink{URL: f.Link, Size: size, Expires: now.Add(offcloudLinkTTL)}, nil
 }
 

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/url"
 	"sort"
 	"strconv"
@@ -568,7 +569,8 @@ func (s *Service) CachedCreditsMany(ctx context.Context, keys []core.RatingKey, 
 // immediately, or waits at most wait for one deduplicated, concurrency-bounded
 // fetch from metadata.provider.plex.tv. If wait expires first (or wait <= 0),
 // the fetch completes in the background within the service lifecycle so the
-// next open hits the durable cache.
+// next open hits the durable cache. Until then the credits stored before the
+// catalogue's last refresh of the title are returned, if they are of guid.
 func (s *Service) ResolveCreditsBounded(ctx context.Context, k core.RatingKey, guid string, wait time.Duration) (TitleCredits, bool) {
 	if s == nil || s.db == nil || s.ctx.Err() != nil {
 		return TitleCredits{}, false
@@ -580,22 +582,23 @@ func (s *Service) ResolveCreditsBounded(ctx context.Context, k core.RatingKey, g
 	if tc, hit := s.CachedCredits(ctx, k, guid); hit {
 		return tc, true
 	}
+	earlier, have := s.storedCredits(ctx, k, guid)
 	revision, err := currentCreditRevision(ctx, s.db, k, guid)
 	if err != nil {
 		return TitleCredits{}, false
 	}
 	if s.o.Token == nil || s.o.Token() == "" {
-		return TitleCredits{}, false
+		return earlier, have
 	}
 	s.mu.Lock()
 	if s.ctx.Err() != nil {
 		s.mu.Unlock()
-		return TitleCredits{}, false
+		return earlier, have
 	}
 	if failure, failed := s.creditFails[k]; failed {
 		if failure.revision == revision && time.Now().Before(failure.until) {
 			s.mu.Unlock()
-			return TitleCredits{}, false
+			return earlier, have
 		}
 		delete(s.creditFails, k)
 	}
@@ -618,9 +621,12 @@ func (s *Service) ResolveCreditsBounded(ctx context.Context, k core.RatingKey, g
 		go func() {
 			defer s.wg.Done()
 			defer cancel()
-			tc, fetched := s.fetchTitleCredits(bg, kind, hex, guid)
+			item, fetched := s.fetchTitleCredits(bg, kind, hex, guid)
 			if fetched {
-				f.ok, _ = s.storeCreditsAtRevision(bg, revision, tc)
+				f.ok, _ = s.storeCreditsAtRevision(bg, revision, creditsFromProviderItem(item))
+				if f.ok && s.o.Record != nil {
+					s.o.Record(bg, k, guid, item.raw)
+				}
 			}
 			shouldCoolDown := false
 			if !fetched && !errors.Is(bg.Err(), context.Canceled) {
@@ -645,34 +651,108 @@ func (s *Service) ResolveCreditsBounded(ctx context.Context, k core.RatingKey, g
 	}
 	s.mu.Unlock()
 	if f == nil || wait <= 0 {
-		return TitleCredits{}, false
+		return earlier, have
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	select {
 	case <-f.done:
 		if !f.ok {
-			return TitleCredits{}, false
+			return earlier, have
 		}
 		if latest, err := currentCreditRevision(waitCtx, s.db, k, guid); err == nil && latest == revision {
 			return s.CachedCredits(waitCtx, k, guid)
 		}
-		return TitleCredits{}, false
+		return earlier, have
 	case <-waitCtx.Done():
-		return TitleCredits{}, false
+		return earlier, have
 	}
 }
 
-func (s *Service) fetchTitleCredits(ctx context.Context, kind, hex, guid string) (TitleCredits, bool) {
-	items, total, err := s.getPage(ctx, "/library/metadata/"+hex, url.Values{"includeGuids": {"1"}})
+func (s *Service) fetchTitleCredits(ctx context.Context, kind, hex, guid string) (providerItem, bool) {
+	items, total, err := s.getRecord(ctx, hex)
 	if err != nil {
-		return TitleCredits{}, false
+		return providerItem{}, false
 	}
 	item, selection := plexprovider.SelectTitle(items, total, guid, kind)
 	if selection != plexprovider.TitleExact && selection != plexprovider.TitleFallback {
-		return TitleCredits{}, false
+		return providerItem{}, false
 	}
-	return creditsFromProviderItem(item), true
+	return item, true
+}
+
+// keepRecord stores the credits of the record that proved k's identity and
+// hands the rest on. What fails here is fetched by the next opening.
+func (s *Service) keepRecord(ctx context.Context, k core.RatingKey, guid string, item providerItem) {
+	if item.raw == nil {
+		return
+	}
+	if err := s.StoreCredits(ctx, k, guid, creditsFromProviderItem(item)); err != nil {
+		slog.Default().Debug("plexguid: credits not stored", "rating_key", int64(k), "err", err)
+	}
+	if s.o.Record != nil {
+		s.o.Record(ctx, k, guid, item.raw)
+	}
+}
+
+// storedCredits returns k's credits of the same guid, also those from before
+// the catalogue's last refresh of the title.
+func (s *Service) storedCredits(ctx context.Context, k core.RatingKey, guid string) (tc TitleCredits, ok bool) {
+	var payload string
+	err := s.db.QueryRowContext(ctx, `SELECT payload FROM plexguid_title_credits WHERE rating_key=? AND guid=?`, int64(k), guid).Scan(&payload)
+	return tc, err == nil && json.Unmarshal([]byte(payload), &tc) == nil
+}
+
+const maxOpenings = 8
+
+// BeginOpen starts, once for everybody who opens k, what its own page needs
+// from Plex and doesn't have: the identity and the record with cast and
+// ratings. The channel closes when all of it is stored or can't be had. It is
+// nil when there is nothing to wait for.
+func (s *Service) BeginOpen(ctx context.Context, k core.RatingKey) <-chan struct{} {
+	if s == nil || s.db == nil || !resolvableKey(k) || s.o.Token == nil || s.o.Token() == "" {
+		return nil
+	}
+	s.mu.Lock()
+	running := s.openings[k]
+	s.mu.Unlock()
+	if running != nil {
+		return running
+	}
+	if guid := s.Cached(ctx, k); guid != "" {
+		if _, _, ok := validCreditsGUID(guid); !ok {
+			return nil
+		}
+		if _, ok := s.storedCredits(ctx, k, guid); ok {
+			return nil
+		}
+	} else if s.undated(ctx, k) || !s.unprovenMapping(ctx, k) && s.answered(ctx, k) {
+		return nil // rendering has it looked up behind the page
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if running = s.openings[k]; running != nil {
+		return running
+	}
+	if s.ctx.Err() != nil || len(s.openings) >= maxOpenings {
+		return nil
+	}
+	done := make(chan struct{})
+	s.openings[k] = done
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		if guid, err := s.Resolve(s.ctx, k); err == nil && guid != "" {
+			if _, ok := s.storedCredits(s.ctx, k, guid); !ok {
+				s.ResolveCreditsBounded(s.ctx, k, guid, bgLookupTimeout)
+			}
+		}
+		s.mu.Lock()
+		delete(s.openings, k)
+		s.mu.Unlock()
+		close(done)
+	}()
+	return done
 }
 
 func (it providerItem) ProviderIdentity() (string, string) {

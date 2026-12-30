@@ -66,11 +66,14 @@ func TestAppMediaEventsRegistryCompletedAndTerminated(t *testing.T) {
 	if s, ok := reg.Get(events.EventCachePrefetchScheduled); !ok || s.Domain != "cache" {
 		t.Error("prefetch scheduling schema is missing from the cache domain")
 	}
+	if s, ok := reg.Get(events.EventIndexerEndpointChanged); !ok || s.Domain != "indexer" {
+		t.Error("endpoint change schema is missing from the indexer domain")
+	}
 	wantCounts := map[string]int{
 		"playback": 18,
 		"livetv":   12,
 		"resolver": 8,
-		"indexer":  6,
+		"indexer":  9,
 		"provider": 9,
 		"vault":    5,
 		"cache":    6,

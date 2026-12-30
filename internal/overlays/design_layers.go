@@ -116,7 +116,7 @@ type ShadeBand struct {
 const logoDefaultCapHeight = 170.0 / 750.0
 
 // designLayersRendererVersion changes whenever an exact layer's pixels do.
-const designLayersRendererVersion = 7
+const designLayersRendererVersion = 8
 
 func (l *DesignLayers) hasFraming() bool {
 	return l != nil && (l.Frame.active() || l.Border != nil && l.Border.Width > 0)

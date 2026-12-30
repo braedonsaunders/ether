@@ -65,7 +65,7 @@ func TestBroadcastFrameQueuePreservesPCMDuringDip(t *testing.T) {
 }
 
 // Deep backlog does not retain each incoming raw picture. Up to queueWaits, audio and the exact
-// picture on an element cut survive after regular picture retention stops.
+// picture on an element cut survive and motion continues while the pictures fit.
 func TestBroadcastDeepDipBoundsPictures(t *testing.T) {
 	q := newBroadcastFrameQueue(30)
 	for tick := 0; tick < queueWaits*30; tick++ {
@@ -74,17 +74,24 @@ func TestBroadcastDeepDipBoundsPictures(t *testing.T) {
 		q.push(transcode.RawFrame{Video: append([]byte(nil), pcm...), PCM: pcm}, tick == 200, false)
 	}
 	pictures := map[*byte]bool{}
+	longest := 0
 	for tick := 0; tick < queueWaits*30; tick++ {
 		frame, ok := q.pop(context.Background())
 		if !ok || int(binary.LittleEndian.Uint32(frame.PCM)) != tick {
 			t.Fatal("audio lost in deep backlog", tick)
 		}
 		pictures[&frame.Video[0]] = true
+		longest = max(longest, tick-int(binary.LittleEndian.Uint32(frame.Video)))
 		if tick == 200 && binary.LittleEndian.Uint32(frame.Video) != 200 {
 			t.Fatal("element cut lost in deep backlog")
 		}
 	}
-	if len(pictures) > 90 {
+	t.Logf("%d queued pictures, longest repeat %d ticks", len(pictures), longest)
+	if longest >= 9 {
+		t.Errorf("old picture repeated for %d ticks", longest)
+	}
+	// 30 at full rate, 50 at one in three, 20 at one in nine, plus the cut.
+	if len(pictures) > 101 {
 		t.Fatalf("deep backlog retained %d distinct pictures", len(pictures))
 	}
 }
@@ -457,4 +464,60 @@ func publishMore(i *stagedIndex, at time.Time, seq int64) {
 	last := i.segments[len(i.segments)-1]
 	last.Seq, last.Start = seq, at
 	i.segments = append(i.segments, last)
+}
+
+func TestBroadcastFiveSecondsBehind(t *testing.T) {
+	q := newBroadcastFrameQueue(30)
+	defer q.close()
+	for tick := range 450 {
+		b := binary.LittleEndian.AppendUint32(nil, uint32(tick))
+		q.push(transcode.RawFrame{Video: b, PCM: b}, false, false)
+		if tick >= 150 {
+			f, _ := q.pop(t.Context())
+			f.ReleaseVideo()
+		}
+	}
+	for tick := 300; tick < 450; tick++ {
+		f, _ := q.pop(t.Context())
+		if got := int(binary.LittleEndian.Uint32(f.Video)); got != tick-tick%3 || int(binary.LittleEndian.Uint32(f.PCM)) != tick {
+			t.Fatalf("tick %d got picture %d, want %d", tick, got, tick-tick%3)
+		}
+		f.ReleaseVideo()
+	}
+}
+
+func TestBroadcastDeepDipWithoutRoom(t *testing.T) {
+	const size, ticks = 1920 * 1080 * 3 / 2, queueWaits * 30
+	previous := debug.SetMemoryLimit(4 << 30)
+	defer debug.SetMemoryLimit(previous)
+	q := newBroadcastFrameQueue(30)
+	q.guarantee(broadcastGuaranteedPictures, size)
+	defer q.close()
+	// Offset the slices so each tick has a distinct picture identity.
+	data := make([]byte, size+ticks)
+	for tick := range ticks {
+		q.push(transcode.RawFrame{Video: data[tick : tick+size], PCM: binary.LittleEndian.AppendUint32(nil, uint32(tick))}, tick == 350, false)
+	}
+	charged := int64(broadcastGuaranteedPictures * size)
+	for _, f := range q.frames {
+		charged += f.charge
+	}
+	if charged > 512<<20 {
+		t.Fatalf("charged %d above shared ceiling", charged)
+	}
+	refused := 0
+	for tick := range ticks {
+		f, _ := q.pop(t.Context())
+		if int(binary.LittleEndian.Uint32(f.PCM)) != tick || tick == 350 && &f.Video[0] != &data[tick] {
+			t.Fatalf("lost sound or cut at %d", tick)
+		}
+		if tick >= 180 && tick%9 == 0 && f.RepeatVideo {
+			refused++
+		}
+		f.ReleaseVideo()
+	}
+	t.Logf("charged %d bytes, %d fresh pictures refused in the last six seconds", charged, refused)
+	if refused == 0 {
+		t.Fatal("did not exercise a full queue budget")
+	}
 }

@@ -16,9 +16,6 @@ const (
 	predictiveRunway   = 4 * time.Second
 	throughputRecovery = 40 * time.Second
 	criticalRunway     = 2 * time.Second
-	assistEvaluation   = 6 * time.Second
-	assistCooldown     = time.Minute
-	assistMinimumGain  = 1.15
 )
 
 type playbackThroughput struct {
@@ -40,16 +37,11 @@ type playbackThroughput struct {
 	trialSince time.Time
 
 	active  bool
-	request uint64
 	first   time.Time
 	primary string
 	backups map[string]struct{}
 
-	before        float64
-	tier          core.UsenetAssistTier
-	evaluateSince time.Time
-	evaluateFrom  core.SourceDelivery
-	cooldownUntil time.Time
+	tier core.UsenetAssistTier
 }
 
 func (s *source) observeThroughputRead(ctx context.Context, c *cursor, jump bool) {
@@ -67,8 +59,11 @@ func (s *source) observeThroughputRead(ctx context.Context, c *cursor, jump bool
 		t.active = false
 		t.borrowing.Store(false)
 		t.first, t.trialSince = time.Time{}, time.Time{}
-		t.evaluateSince = time.Time{}
 		t.backups = nil
+	}
+	if !c.waited || jump {
+		c.waited = true
+		s.waitsUntil.Store(time.Now().Add(letOpenAtMost).UnixNano())
 	}
 	t.demand = demand
 	s.sampleThroughput(t, time.Now())
@@ -79,64 +74,38 @@ func (s *source) throughputRoute(c *cursor) core.UsenetThroughputRoute {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := time.Now()
-	route := core.UsenetThroughputRoute{
-		PrimaryOnly: func() bool {
-			t.mu.Lock()
-			defer t.mu.Unlock()
-			return time.Now().Before(t.cooldownUntil)
-		},
-	}
+	var route core.UsenetThroughputRoute
 	if t.cursor != c || s.ctx.Err() != nil || !s.sampleThroughput(t, now) || !t.active || !t.trialSince.IsZero() {
 		return route
 	}
-	t.request++
-	// Leave alternating requests on ordinary primary-first routing. Requests
-	// on both lanes can still spill normally when their first pool is busy.
-	if t.request%2 == 0 {
-		return route
-	}
 	epoch := t.epoch
-	// After a tier starts, give it time to prove its effect before escalating.
+	// After a tier starts, give it time to take effect before escalating.
 	lowWindow := !t.lowSince.IsZero() && now.Sub(t.lowSince) >= throughputLow
 	starting := t.first.IsZero()
-	escalate := !starting && lowWindow && now.Sub(t.first) >= throughputLow
-	route.PreferBackup = true
-	route.Starting = starting
-	route.AllowBackfill = (!starting && t.tier >= core.UsenetAssistBackfill) ||
-		(escalate && t.evaluateSince.IsZero())
-	route.UseBackup = func(primary, backup string, tier core.UsenetAssistTier) bool {
+	route.Borrow = true
+	route.AllowBackfill = starting || t.tier >= core.UsenetAssistBackfill || lowWindow && now.Sub(t.first) >= throughputLow
+	route.Borrowed = func(primary, backup string, tier core.UsenetAssistTier) {
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		if t.epoch != epoch || !t.active || !t.trialSince.IsZero() || s.ctx.Err() != nil ||
-			(tier > t.tier && !t.first.IsZero() && (starting || !t.evaluateSince.IsZero())) {
-			return false
+		if t.epoch != epoch || !t.active || !t.trialSince.IsZero() {
+			return
 		}
-		if t.first.IsZero() || tier > t.tier {
-			at := time.Now()
-			if t.first.IsZero() {
-				t.first = at
-				t.demand.Report(core.UsenetThroughputEvent{Delivered: t.rate, Needed: t.need})
-			} else {
-				t.before = t.rate
-			}
-			t.tier = tier
-			t.evaluateSince, t.evaluateFrom = at, s.meter.snapshot()
+		if t.first.IsZero() {
+			t.first = time.Now()
+			t.demand.Report(core.UsenetThroughputEvent{Delivered: t.rate, Needed: t.need})
 		}
+		t.tier = max(t.tier, tier)
 		if t.backups == nil {
 			t.backups = make(map[string]struct{})
 		}
-		if _, seen := t.backups[backup]; seen {
-			return true
-		}
 		// Bound names even across provider configuration reloads.
-		if len(t.backups) >= maxAdaptiveParallel {
-			return true
+		if _, seen := t.backups[backup]; seen || len(t.backups) >= maxAdaptiveParallel {
+			return
 		}
 		t.backups[backup] = struct{}{}
 		t.primary = primary
 		s.e.log.Info("Usenet playback added a backup provider", "primary", primary, "backup", backup,
 			"delivered_bytes_per_second", t.rate, "needed_bytes_per_second", t.need)
-		return true
 	}
 	return route
 }
@@ -173,11 +142,7 @@ func (s *source) sampleThroughput(t *playbackThroughput, now time.Time) bool {
 	if busy > 0 {
 		rate = float64(delivered.Bytes-t.delivery.Bytes) / busy.Seconds()
 	}
-	s.evaluateThroughputAssist(t, now, delivered, need,
-		elapsed <= 3*throughputSample && busy >= elapsed/2 && off+window < s.plan.size)
 	switch {
-	case now.Before(t.cooldownUntil):
-		t.lowSince, t.goodSince, t.trialSince = time.Time{}, time.Time{}, time.Time{}
 	case t.at.IsZero() || elapsed > 3*throughputSample || off+window >= s.plan.size || busy <= 0:
 		t.lowSince, t.goodSince, t.trialSince = time.Time{}, time.Time{}, time.Time{}
 	case rate < need && busy >= elapsed/2:
@@ -191,7 +156,6 @@ func (s *source) sampleThroughput(t *playbackThroughput, now time.Time) bool {
 		runningOut := drain > 0 && float64(buffer)/drain < max(remaining, predictiveRunway).Seconds()
 		if !t.active && buffer < t.lowBuffer && buffer <= t.buffer && (remaining <= 0 || runningOut) {
 			t.active = true
-			t.before = rate
 			t.tier = core.UsenetAssistRegular
 		}
 	case rate >= need:
@@ -199,13 +163,13 @@ func (s *source) sampleThroughput(t *playbackThroughput, now time.Time) bool {
 		if t.goodSince.IsZero() {
 			t.goodSince = t.at
 		}
-		// Try ordinary priority during the second half of the cooldown.
+		// Try ordinary priority during the second half of the recovery.
 		// Otherwise the combined rate of two providers can falsely declare
 		// that a still-slow primary recovered and cause a repeating stall.
 		runway := min(float64(window)/2, need/adaptiveHeadroom*criticalRunway.Seconds())
 		if t.active && float64(buffer) < runway {
 			t.goodSince, t.trialSince = now, time.Time{}
-		} else if t.active && t.evaluateSince.IsZero() && t.trialSince.IsZero() && now.Sub(t.goodSince) >= throughputRecovery/2 {
+		} else if t.active && t.trialSince.IsZero() && now.Sub(t.goodSince) >= throughputRecovery/2 {
 			t.trialSince = now
 			t.epoch++
 		}
@@ -230,40 +194,10 @@ func (s *source) sampleThroughput(t *playbackThroughput, now time.Time) bool {
 	}
 	t.borrowing.Store(t.active && t.trialSince.IsZero())
 	t.at, t.delivery, t.buffer, t.rate, t.need = now, delivered, buffer, rate, need
+	if float64(buffer) >= min(float64(s.playRate.Load())*predictiveRunway.Seconds(), float64(s.plan.size-off)) {
+		s.waitsUntil.Store(0)
+	}
 	return true
-}
-
-func (s *source) evaluateThroughputAssist(t *playbackThroughput, now time.Time, delivered core.SourceDelivery, need float64, busy bool) {
-	if t.evaluateSince.IsZero() {
-		return
-	}
-	if !busy {
-		t.evaluateSince, t.evaluateFrom = now, delivered
-		return
-	}
-	if now.Sub(t.evaluateSince) < assistEvaluation {
-		return
-	}
-	busyTime := delivered.Busy - t.evaluateFrom.Busy
-	if busyTime < now.Sub(t.evaluateSince)/2 {
-		t.evaluateSince, t.evaluateFrom = now, delivered
-		return
-	}
-	after := float64(delivered.Bytes-t.evaluateFrom.Bytes) / busyTime.Seconds()
-	t.evaluateSince = time.Time{}
-	if after > 0 && after >= t.before*assistMinimumGain {
-		return
-	}
-	t.active = false
-	t.cooldownUntil = now.Add(assistCooldown)
-	t.epoch++
-	t.first, t.backups = time.Time{}, nil
-	t.borrowing.Store(false)
-	s.e.log.Info("Usenet playback backup providers did not improve delivery", "primary", t.primary,
-		"before_bytes_per_second", t.before, "after_bytes_per_second", after)
-	t.demand.Report(core.UsenetThroughputEvent{
-		Ineffective: true, DeliveredBefore: t.before, Delivered: after, Needed: need,
-	})
 }
 
 // Count actual completed contiguous bytes. The scheduler's frontier also

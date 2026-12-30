@@ -387,6 +387,9 @@ func (s *Service) SyncKind(ctx context.Context, pluginID, kindKey string, opts S
 		return SyncResult{}, nil
 	}
 
+	if own, err := s.own(ctx, rec.LibraryID); own || err != nil {
+		return SyncResult{}, err
+	}
 	caller := opts.Caller
 	if caller == nil {
 		s.workersMu.Lock()

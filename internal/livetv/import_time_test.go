@@ -58,7 +58,7 @@ func TestLongImportKeepsItsLease(t *testing.T) {
 		}
 	}
 	clock.Set(guideTestNow.Add(3 * time.Hour))
-	other, err := s.acquireRefresh(t.Context(), "large")
+	other, err := (&Service{o: s.o}).acquireRefresh(t.Context(), "large")
 	if err != nil {
 		t.Fatalf("a lease nobody keeps: %v", err)
 	}

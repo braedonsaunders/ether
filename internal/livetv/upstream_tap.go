@@ -175,19 +175,24 @@ var (
 )
 
 type tapRegistry struct {
-	retiringInputs map[providerInputRef]bool
+	kept           map[string]map[string]bool // lines of recordings whose stream has ended before them
 	waitingViewers map[string]int
 	external       map[string]int
+	spares         map[string][]*spareLine
 	inputs         map[string]map[string]int
 	mu             sync.Mutex
 	byKey          map[string]*upstreamTap
 	bySource       map[string]map[*upstreamTap]struct{}
 	pace           map[string]*sourcePace
+	delivered      map[providerInputRef]bool
+	booted         time.Time            // when Live TV started
+	fromBefore     map[string]time.Time // when streams from before that count as ended (oldStreams)
+	asking         map[string]*turnAsk
 }
 
-// sourcePace spaces a source's new provider streams.
+// sourcePace is what a source's next provider stream has to wait for.
 type sourcePace struct {
-	next      time.Time   // earliest start of the next stream
+	ends      []time.Time // when streams the provider delivered ended, for as long as a wait can be
 	opens     []time.Time // starts in the last hour
 	closedAt  time.Time   // last streaming response closed
 	refusedAt time.Time   // last connection-limit response
@@ -209,12 +214,20 @@ func (r *tapRegistry) noteProviderRelease(account string, refused bool, now time
 	}
 }
 
-func (r *tapRegistry) providerReleaseAt(account string, limit int, now time.Time) time.Time {
+// A start that asks again by itself waits only until the end can have been noticed, and
+// only where no other line is free.
+func (r *tapRegistry) providerReleaseAt(account string, limit int, now time.Time, starting bool) time.Time {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p := r.pace[account]
 	if p == nil {
 		return time.Time{}
+	}
+	if starting {
+		if p.closedAt.IsZero() || !r.noSpareLocked(account, limit) {
+			return time.Time{}
+		}
+		return p.closedAt.Add(lineNoticed)
 	}
 	last := p.refusedAt
 	if limit == 1 || limit == 0 && last.Add(providerLimitMemory).After(now) {
@@ -226,12 +239,12 @@ func (r *tapRegistry) providerReleaseAt(account string, limit int, now time.Time
 	return last.Add(providerReleaseGrace)
 }
 
-func (r *tapRegistry) waitForProviderRelease(ctx context.Context, account string, limit int) error {
+func (r *tapRegistry) waitForProviderRelease(ctx context.Context, account string, limit int, starting bool) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		at := r.providerReleaseAt(account, limit, time.Now())
+		at := r.providerReleaseAt(account, limit, time.Now(), starting)
 		wait := time.Until(at)
 		if wait <= 0 {
 			return nil
@@ -272,64 +285,35 @@ func (r *tapRegistry) sourcePaceLocked(source string) *sourcePace {
 	return p
 }
 
-// reserveOpen books the source's next stream start and returns how long the
-// caller waits for it, and the booked time for giveBack. A spent hourly
-// allowance refuses the stream.
-func (r *tapRegistry) reserveOpen(source string, gap time.Duration, perHour int, now time.Time) (time.Duration, time.Time, error) {
+// reserveOpen books a stream start at a time in the source's hourly allowance. The hour
+// counts back from now, so a booking given back forgets nothing. A spent allowance refuses
+// the stream.
+func (r *tapRegistry) reserveOpen(source string, perHour int, now, at time.Time) error {
 	if source == "" {
-		return 0, now, nil
+		return nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p := r.sourcePaceLocked(source)
-	kept := p.opens[:0]
-	for _, at := range p.opens {
-		if now.Sub(at) < time.Hour {
-			kept = append(kept, at)
-		}
-	}
-	p.opens = kept
+	p.opens = slices.DeleteFunc(p.opens, func(start time.Time) bool { return now.Sub(start) >= time.Hour })
 	if perHour > 0 && len(p.opens) >= perHour {
-		return 0, time.Time{}, ErrProviderPaced
+		return ErrProviderPaced
 	}
-	start := now
-	if p.next.After(start) {
-		start = p.next
-	}
-	p.next = start.Add(gap)
-	p.opens = append(p.opens, start)
-	return start.Sub(now), start, nil
+	p.opens = append(p.opens, at)
+	return nil
 }
 
-// giveBack returns a booked start whose caller left before its time came. The
-// next start keeps the gap to the latest one left, used or still waited for.
-// Those already waiting keep their time.
-func (r *tapRegistry) giveBack(source string, gap time.Duration, booked, now time.Time) {
+// giveBack returns a booked start whose caller left before its time came.
+func (r *tapRegistry) giveBack(source string, booked, now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p := r.pace[source]
 	if p == nil || !booked.After(now) {
 		return
 	}
-	i := slices.IndexFunc(p.opens, booked.Equal)
-	if i < 0 {
-		return
+	if i := slices.IndexFunc(p.opens, booked.Equal); i >= 0 {
+		p.opens = slices.Delete(p.opens, i, i+1)
 	}
-	p.opens = slices.Delete(p.opens, i, i+1)
-	p.next = time.Time{}
-	for _, at := range p.opens {
-		p.next = maxTime(p.next, at.Add(gap))
-	}
-}
-
-// queued is how long an opening of source would wait now. It books nothing.
-func (r *tapRegistry) queued(source string, now time.Time) time.Duration {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if p := r.pace[source]; p != nil {
-		return max(p.next.Sub(now), 0)
-	}
-	return 0
 }
 
 // tapReader is one reader's position, for health and for resuming a
@@ -405,6 +389,11 @@ type upstreamTap struct {
 	ready      chan struct{} // closed once the first response is known
 	closedDone chan struct{} // closed after the upstream body and registry entry are gone
 	opening    chan struct{} // set under mu while opening the first response
+	reopening  chan struct{} // failed input recovery through the first packet
+	wake       chan struct{} // one early wake per outage
+	woke       bool          // reset with failures after sustained media
+	advanced   time.Duration // retry delay owed if the early response ends too soon
+	freshFrom  int64         // after a failed stretch new grants must not play the old reserve
 	// Set before ready closes and immutable after.
 	status     int
 	header     http.Header
@@ -440,6 +429,7 @@ type upstreamTap struct {
 	raceWinner io.Reader
 	raceDone   chan struct{}
 	lastRaceAt time.Time
+	backAt     time.Time // when it first sent again after the race began
 
 	// Reserve state; ts is nil for an input that is not a transport stream.
 	ts               *tsSplicer
@@ -492,6 +482,10 @@ type upstreamTap struct {
 
 func (g *inputGrant) rootTapKey(raw string, headers, mediaHeaders http.Header) string {
 	key := tapKey(g.source+"\x00"+g.policy.pluginID+"\x00"+raw+"\x00"+tapKey("", mediaHeaders), headers)
+	if g.policy.pluginID != "" {
+		// The grants follow the owning source, even if it has no account slot.
+		key += "\x00" + g.policy.sourceID + "\x00" + strconv.FormatBool(g.policy.ownerApproved)
+	}
 	if g.login != nil {
 		key += "\x00" + g.login.login
 	}
@@ -534,10 +528,21 @@ func (r *tapRegistry) acquire(key, source string, limit int, g *inputGrant) (t *
 const retiringTapWait = 3 * time.Second
 
 func (r *tapRegistry) acquireOrManifest(key, source string, limit int, g *inputGrant, cached func() *cachedManifest) (t *upstreamTap, cm *cachedManifest, created bool, err error) {
-	deadline := time.Now().Add(retiringTapWait)
+	return r.acquireFor(context.Background(), false, key, source, limit, g, cached)
+}
+
+var errTapRecovering = errors.New("live input has stopped sending")
+
+func (r *tapRegistry) acquireFor(ctx context.Context, only bool, key, source string, limit int, g *inputGrant, cached func() *cachedManifest) (t *upstreamTap, cm *cachedManifest, created bool, err error) {
+	started := time.Now()
 	for {
 		var retiring <-chan struct{}
 		t, cm, created, retiring, err = r.tryAcquireOrManifest(key, source, limit, g, cached)
+		wait := retiringTapWait
+		if err == errTapRecovering && only {
+			wait = iptvStartMax
+		}
+		deadline := started.Add(wait)
 		if retiring == nil || !time.Now().Before(deadline) {
 			return t, cm, created, err
 		}
@@ -549,10 +554,25 @@ func (r *tapRegistry) acquireOrManifest(key, source string, limit int, g *inputG
 		select {
 		case <-retiring:
 		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			if err == errTapRecovering && ctx.Err() == context.DeadlineExceeded {
+				return nil, nil, false, err
+			}
+			return nil, nil, false, ctx.Err()
 		case <-ctxDone:
 		}
 		timer.Stop()
 	}
+}
+
+// A new viewer has no earlier pictures to replay. Only use a failed
+// input if the ring still contains a keyframe in the current format.
+func (t *upstreamTap) firstReserveLocked(g *inputGrant) (int64, bool) {
+	if !t.failed || g == nil || !g.firstStart.Load() || t.ts == nil {
+		return 0, false
+	}
+	return t.formatEntryLocked()
 }
 
 // tryAcquireOrManifest is one acquisition attempt. When a retiring tap holds
@@ -568,9 +588,23 @@ func (r *tapRegistry) tryAcquireOrManifest(key, source string, limit int, g *inp
 	}
 	if t = r.byKey[key]; t != nil {
 		t.mu.Lock()
-		available := !t.closed && len(t.refs) != 0
+		_, first := t.firstReserveLocked(g)
+		available := !t.closed && len(t.refs) != 0 && (!t.failed || first)
 		if available {
 			t.refs[g] = struct{}{}
+		} else if t.failed && !t.closed {
+			// Keep the line for existing readers. Only the local retry
+			// sleep can be shortened, never an open or provider pacing.
+			if t.wake != nil {
+				close(t.wake)
+				t.wake = nil
+			}
+			done := t.reopening
+			if done == nil {
+				done = t.closedDone
+			}
+			t.mu.Unlock()
+			return nil, nil, false, done, errTapRecovering
 		}
 		t.mu.Unlock()
 		if available {
@@ -609,7 +643,7 @@ func (r *tapRegistry) canJoinOrOpen(key, source string, limit int) (joined bool,
 	defer r.mu.Unlock()
 	if t := r.byKey[key]; t != nil {
 		t.mu.Lock()
-		available := !t.closed && len(t.refs) != 0
+		available := !t.closed && !t.failed && len(t.refs) != 0
 		t.mu.Unlock()
 		return available, nil
 	}
@@ -669,6 +703,14 @@ func (r *tapRegistry) fullPause(t *upstreamTap, now time.Time) time.Duration {
 	defer r.mu.Unlock()
 	if t.source == "" {
 		return 0
+	}
+	if p := r.pace[t.source]; p != nil {
+		if at := nextAsk(p.closedAt, now); !at.IsZero() {
+			return at.Sub(now) // a start asks again then
+		}
+	}
+	if now.Before(r.booted.Add(afterBoot)) {
+		return endedLoginPause // by the streams from before Ether's own start
 	}
 	for other := range r.bySource[t.source] {
 		if other != t && other.headersReceived.Load() && (other.status == http.StatusOK || other.status == http.StatusPartialContent) {
@@ -762,8 +804,9 @@ func (t *upstreamTap) freeRingLocked() {
 	}
 }
 
-// fill copies a non-TS upstream body into the ring until it ends.
+// fill copies a body that could not be indexed into the ring until it ends.
 func (t *upstreamTap) fill(body io.Reader) {
+	body = relayPackets(body)
 	buf := make([]byte, 64<<10)
 	for {
 		n, err := body.Read(buf)
@@ -787,6 +830,7 @@ func (t *upstreamTap) fill(body io.Reader) {
 }
 
 func (t *upstreamTap) fillArchive(body io.Reader, idle *time.Timer) {
+	body = relayPackets(body)
 	buf := make([]byte, 64<<10)
 	for {
 		t.mu.Lock()
@@ -865,7 +909,20 @@ func (t *upstreamTap) joinOffsetLocked() int64 {
 // HTTP live readers start cleanly without skipping forward; "format" is the
 // first keyframe of the current program format (after the latest PMT change),
 // so a decoder reopened for a codec change reads the new format's backlog at once.
-func (t *upstreamTap) joinLocked(g *inputGrant, join string) int64 {
+func (t *upstreamTap) joinLocked(g *inputGrant, join string) (off int64) {
+	// The sniff and probe need the same start as the first muxer.
+	// Consume the exception at its first open, even on a healthy tap.
+	floor, first := t.firstReserveLocked(g)
+	if g != nil && g.ownedRelay.Load() {
+		g.firstStart.Store(false)
+	}
+	if first {
+		defer func() { off = max(off, floor) }()
+	} else if t.freshFrom > 0 && join == "" {
+		// The ring is still readable by the old readers. A new reader
+		// starts no earlier than the bytes that ended the failure.
+		defer func() { off = max(off, t.freshFrom) }()
+	}
 	if join == "format" && t.ts != nil {
 		if off, ok := t.formatEntryLocked(); ok {
 			return off
@@ -1202,9 +1259,11 @@ func (g *inputGrant) paceLead() time.Duration {
 	return max(tapPaceLead, time.Duration(g.handOver.Load()))
 }
 
-// leadPictures bounds a lead beyond tapPaceLead: the list the pieces are taken from
-// names only the newest ten, and a piece that it no longer names is lost.
-const leadPictures = 8
+// leadPictures bounds a lead beyond tapPaceLead: the lists the pieces are taken from
+// name the newest transcode.LiveOpeningList, and a piece they no longer name is lost.
+// About half of that covers plexAppleOpening with one every quarter second, and leaves
+// room for a look that comes late.
+const leadPictures = 32
 
 // leadEndLocked is the clock up to which a reader due at the given one may have media:
 // lead beyond it, but beyond tapPaceLead no more than leadPictures full pictures.
@@ -1599,12 +1658,16 @@ func (s *Service) serveTapped(w http.ResponseWriter, r *http.Request, g *inputGr
 		var cm *cachedManifest
 		var created bool
 		var err error
-		t, cm, created, err = s.inputRelay.taps.acquireOrManifest(g.rootTapKey(raw, headers, mediaHeaders), source, limit, g, func() *cachedManifest {
+		t, cm, created, err = s.inputRelay.taps.acquireFor(r.Context(), false, g.rootTapKey(raw, headers, mediaHeaders), source, limit, g, func() *cachedManifest {
 			return g.consumeManifest(raw)
 		})
 		if err != nil {
 			if errors.Is(err, ErrProviderBusy) && limit > 0 {
 				s.emitProviderLimitReached(source, limit, limit, g.histChannel)
+			}
+			if err == errTapRecovering {
+				http.Error(w, "channel is not sending", http.StatusServiceUnavailable)
+				return true
 			}
 			w.Header().Set(tapBusyHeader, "1")
 			http.Error(w, "provider connections in use", http.StatusServiceUnavailable)
@@ -1776,9 +1839,11 @@ type openContext struct {
 
 func (c openContext) Deadline() (time.Time, bool) { return c.deadline, true }
 
+type sharedOpeningKey struct{}
+
 // openTap makes the tap's one upstream request and starts filling the ring.
-// opener is the first reader's context: its deadline bounds the connect,
-// and the open is abandoned if it ends first.
+// The first reader bounds admission and dialing. Its cancellation stops
+// an outstanding request only if no other reader still needs it.
 func (s *Service) openTap(t *upstreamTap, g *inputGrant, raw string, hdr http.Header, opener context.Context) {
 	started := time.Now()
 	var openingBody io.Closer
@@ -1830,10 +1895,10 @@ func (s *Service) openTap(t *upstreamTap, g *inputGrant, raw string, hdr http.He
 	})
 	defer stop() // initial body inspection is part of opening the stream
 	wait, err := s.paceGrant(ctx, g)
-	connCtx, connCancel := context.WithCancel(ctx)
+	connCtx, connCancel := context.WithCancel(g.opensStart(ctx))
 	var reqCtx context.Context = connCtx
 	if dl, ok := opener.Deadline(); ok {
-		reqCtx = openContext{Context: connCtx, deadline: dl.Add(wait)}
+		reqCtx = openContext{Context: context.WithValue(connCtx, sharedOpeningKey{}, true), deadline: dl.Add(wait)}
 	}
 	var res *http.Response
 	if err == nil {
@@ -1856,7 +1921,7 @@ func (s *Service) openTap(t *upstreamTap, g *inputGrant, raw string, hdr http.He
 	}
 	closer := closeFunc(func() error { connCancel(); return res.Body.Close() })
 	openingBody = closer
-	t.status, t.header, t.base = res.StatusCode, res.Header.Clone(), res.Request.URL
+	t.status, t.header, t.base = res.StatusCode, res.Header.Clone(), streamPlaylistBase(res)
 	t.ctype = res.Header.Get("Content-Type")
 	t.headersReceived.Store(true)
 	if g.log != nil {
@@ -1864,28 +1929,13 @@ func (s *Service) openTap(t *upstreamTap, g *inputGrant, raw string, hdr http.He
 	}
 	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusPartialContent {
 		closer.Close()
-		refused := res.StatusCode == 401 || res.StatusCode == 403
-		if pause := s.inputRelay.taps.fullPause(t, time.Now()); refused && pause > 0 {
-			// The provider is full, whatever it calls it: the sign-in works.
-			s.setLoginAside(g.login, pause, true)
-		} else if refused {
-			s.failedLogin(g.login)
-			providerID := g.source
-			accountID := ""
-			if g.login != nil {
-				if providerID == "" {
-					providerID = g.login.source
-				}
-				accountID = g.login.accountID
-			}
-			if providerID == "" {
-				providerID = g.histSrc.AuthSourceID
-			}
-			s.emitProviderAuthFailed(providerID, "", accountID, res.StatusCode, providerResponseError(res.StatusCode))
+		if refusedStatus(res.StatusCode) {
+			s.loginRefused(g.login, g.refusingSource(), res.StatusCode, s.inputRelay.taps.fullPause(t, time.Now()))
 		}
 		t.close(nil)
 		return
 	}
+	s.loginServed(g.login, g.refusingSource())
 	idle := time.AfterFunc(relayIOTimeout, connCancel)
 	body := bufio.NewReaderSize(&idleReader{r: res.Body, t: idle}, 32<<10)
 	if magic, _ := body.Peek(2); len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
@@ -1938,7 +1988,7 @@ func (s *Service) openTap(t *upstreamTap, g *inputGrant, raw string, hdr http.He
 	// reserve can index and splice; anything else is relayed as before.
 	ts := !g.finite && tsPrefixWithType(body, ctype)
 	if b, _ := body.Peek(min(body.Buffered(), 512)); !ts && !g.finite {
-		if t.openErr = textAnswer(b, raw); t.openErr != nil {
+		if t.openErr = textAnswer(b, g.policy.openingAddress(raw)); t.openErr != nil {
 			idle.Stop()
 			closer.Close()
 			t.close(nil)
@@ -2169,6 +2219,9 @@ func (t *upstreamTap) fillTS(body io.Reader) error {
 					}
 					t.lastData = now
 					t.dataAt.Store(now.UnixNano())
+					if t.raceActive && t.backAt.Before(t.lastRaceAt) {
+						t.backAt = now
+					}
 					recovered = t.stalled && t.body != nil
 					if recovered {
 						t.stalled = false
@@ -2185,6 +2238,7 @@ func (t *upstreamTap) fillTS(body io.Reader) error {
 				if time.Duration(t.ts.clock-t.epochClock)*time.Second/tsClockHz >= tapHealthy {
 					t.burstProbeUsed = false
 					t.failures, t.refusals, t.failed = 0, 0, false
+					t.woke, t.advanced = false, 0
 				}
 				if sent && t.raceCancel != nil {
 					abortRace, doneRace = t.raceCancel, t.raceDone
@@ -2619,7 +2673,18 @@ func (s *Service) reserveParallelTapSlot(account string, limit int) (func(), err
 	if account == "" {
 		return func() {}, nil
 	}
-	return s.inputRelay.taps.reserve(account, limit, false)
+	return s.inputRelay.taps.reserveSpare(account, limit, true)
+}
+
+// recorded reports a running recording of any channel that this connection feeds.
+func (t *upstreamTap) recorded(s *Service) bool {
+	t.mu.Lock()
+	var channels []string
+	for ref := range t.refs {
+		channels = append(channels, ref.histChannel)
+	}
+	t.mu.Unlock()
+	return slices.ContainsFunc(channels, s.recorder.records)
 }
 
 // startTapRace launches a parallel replacement connection on t if the source's
@@ -2642,11 +2707,12 @@ func (s *Service) startTapRace(t *upstreamTap, decision tapStallDecision) bool {
 		t.mu.Unlock()
 		return false
 	}
+	waiting := false
 	var g *inputGrant
 	for ref := range t.refs {
 		if ref.ctx.Err() == nil && ref.copyInput == nil {
 			g = ref
-			break
+			waiting = waiting || ref.backupWaiting.Load()
 		}
 	}
 	raw := t.rawURL
@@ -2658,6 +2724,14 @@ func (s *Service) startTapRace(t *upstreamTap, decision tapStallDecision) bool {
 	}
 
 	source, limit := s.tapSource(g.ctx, g)
+	// Keep the last place for the standby. An unknown limit gives
+	// no assurance that a second replacement connection fits too.
+	if waiting {
+		if limit <= 1 {
+			return false
+		}
+		limit--
+	}
 	release, err := s.reserveParallelTapSlot(source, limit)
 	if err != nil {
 		return false
@@ -2669,6 +2743,17 @@ func (s *Service) startTapRace(t *upstreamTap, decision tapStallDecision) bool {
 		release()
 		return false
 	}
+	// Admission or a new decoder can have joined while we looked up
+	// the account. Give the place back before making a request.
+	if !waiting {
+		for ref := range t.refs {
+			if ref.backupWaiting.Load() {
+				t.mu.Unlock()
+				release()
+				return false
+			}
+		}
+	}
 	candCtx, candCancel := context.WithCancel(t.ctx)
 	done := make(chan struct{})
 	t.raceActive = true
@@ -2678,7 +2763,41 @@ func (s *Service) startTapRace(t *upstreamTap, decision tapStallDecision) bool {
 	t.attempts = append(t.attempts, t.lastRaceAt)
 	t.mu.Unlock()
 
-	go s.runTapRace(candCtx, candCancel, done, t, g, raw, release, decision)
+	released := make(chan struct{})
+	silentLocked := func() bool {
+		return t.stalled || t.backAt.Before(t.lastRaceAt) || time.Since(t.backAt) < time.Second
+	}
+	forget := t.reg.holdSpareFor(source, func() bool {
+		records := t.recorded(s)
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		return records && silentLocked()
+	}, func() <-chan struct{} {
+		records := t.recorded(s)
+		t.mu.Lock()
+		if records && silentLocked() {
+			t.mu.Unlock()
+			return nil
+		}
+		lost := t.raceDone == done
+		if lost {
+			t.raceCancel, t.raceDone, t.raceActive = nil, nil, false
+		}
+		t.mu.Unlock()
+		if lost {
+			candCancel()
+			close(done)
+		}
+		return aside(func() {
+			<-released
+			t.reg.streamEnded(source) // in use until now, for whoever takes it (freeAt)
+		})
+	})
+	go func() {
+		defer close(released)
+		defer forget()
+		s.runTapRace(candCtx, candCancel, done, t, g, raw, release, decision)
+	}()
 	return true
 }
 
@@ -2718,19 +2837,9 @@ func (s *Service) runTapRace(candCtx context.Context, candCancel context.CancelF
 
 	if g.source != "" {
 		e, _ := s.sourceEntry(candCtx, g.source)
-		wait, booked, err := t.reg.reserveOpen(g.source, e.gap, e.perHour, time.Now())
-		if err != nil {
+		if err := t.reg.reserveOpen(g.source, e.perHour, time.Now(), time.Now()); err != nil {
 			finishLose(err)
 			return
-		}
-		if wait > 0 {
-			select {
-			case <-time.After(wait):
-			case <-candCtx.Done():
-				t.reg.giveBack(g.source, e.gap, booked, time.Now())
-				finishLose(nil)
-				return
-			}
 		}
 	}
 
@@ -2801,6 +2910,14 @@ func (s *Service) runTapRace(candCtx context.Context, candCancel context.CancelF
 // pacing, the grant's refusal accounting in relayFetch, and the live
 // restart ceilings (seven consecutive failures, 28 attempts in 30 s).
 func (s *Service) reconnectTap(t *upstreamTap, raw string, cause error, decision tapStallDecision) (io.Reader, error) {
+	defer func() {
+		t.mu.Lock()
+		if t.reopening != nil {
+			close(t.reopening)
+			t.reopening, t.wake = nil, nil
+		}
+		t.mu.Unlock()
+	}()
 	t.mu.Lock()
 	raiseStall := !t.stalled
 	if raiseStall {
@@ -2817,6 +2934,8 @@ func (s *Service) reconnectTap(t *upstreamTap, raw string, cause error, decision
 	if raiseStall {
 		t.emit(InputStalled, cause)
 	}
+	// Advance one local retry. If it fails, carry the skipped portion
+	// into the following delay so repeated joins cannot raise the rate.
 	for {
 		t.mu.Lock()
 		if t.closed {
@@ -2853,6 +2972,20 @@ func (s *Service) reconnectTap(t *upstreamTap, raw string, cause error, decision
 				break
 			}
 		}
+		var wake chan struct{}
+		if t.failed {
+			if t.reopening == nil {
+				t.reopening = make(chan struct{})
+				t.freshFrom = t.written
+			}
+			if delay > 0 && !t.woke {
+				wake = make(chan struct{})
+			} else if delay > 0 && t.advanced > 0 {
+				delay += t.advanced
+				t.advanced = 0
+			}
+			t.wake = wake
+		}
 		t.attempts = append(t.attempts, now)
 		ctx := t.ctx
 		t.mu.Unlock()
@@ -2862,14 +2995,24 @@ func (s *Service) reconnectTap(t *upstreamTap, raw string, cause error, decision
 		if g == nil {
 			return nil, io.EOF
 		}
+		early := false
 		if delay > 0 {
 			select {
+			case <-wake:
+				early = true
 			case <-time.After(delay):
 			case <-ctx.Done():
 				return nil, io.EOF
 			}
 		}
 		body, err := s.reopenTap(ctx, t, g, raw)
+		if early {
+			t.mu.Lock()
+			t.woke = true
+			// Provider pacing may already have consumed part of the rest.
+			t.advanced = max(0, delay-time.Since(now))
+			t.mu.Unlock()
+		}
 		if err == nil {
 			if g.log != nil {
 				g.log.Info("live provider reconnected", "reconnects", t.reconnectCount(), "cause", cause,
@@ -2911,17 +3054,8 @@ func (t *upstreamTap) reconnectCount() int {
 func (s *Service) reopenTap(ctx context.Context, t *upstreamTap, g *inputGrant, raw string) (io.Reader, error) {
 	if g.source != "" {
 		e, _ := s.sourceEntry(ctx, g.source)
-		wait, booked, err := t.reg.reserveOpen(g.source, e.gap, e.perHour, time.Now())
-		if err != nil {
+		if err := t.reg.reserveOpen(g.source, e.perHour, time.Now(), time.Now()); err != nil {
 			return nil, err
-		}
-		if wait > 0 {
-			select {
-			case <-time.After(wait):
-			case <-ctx.Done():
-				t.reg.giveBack(g.source, e.gap, booked, time.Now())
-				return nil, ctx.Err()
-			}
 		}
 	}
 	actx, cancel := context.WithCancel(ctx)
@@ -3043,9 +3177,11 @@ func (t *upstreamTap) healthForLocked(g *inputGrant, now time.Time, decision tap
 		h.Kind = "ts"
 		h.StallAfter = decision.threshold
 		h.pictureStallAfter = decision.pictureThreshold
+		h.normalCadence = t.stallAfter <= tapStallAfter && decision.pictureThreshold == tapStallAfter+tapWatchInterval
 		h.bufferedEOFReconnect = !t.closed && !liveSocket && t.eofReconnect && decision.minDepth >= standbyReserveFloor
 		h.EdgePTS = t.ts.maxPTS
 		h.copyCadence = t.ts.cadence()
+		h.torn = t.ts.torn
 	}
 	h.Connected = liveSocket && !t.stalled
 	if !t.lastData.IsZero() {
@@ -3144,7 +3280,7 @@ func (s *Service) sniffInputAttempt(ctx context.Context, ss *session, n int, ref
 	}
 	source, limit := s.tapSource(ctx, g)
 	_, headers, mediaHeaders := g.requestScope()
-	t, cm, created, err := r.taps.acquireOrManifest(g.rootTapKey(raw, headers, mediaHeaders), source, limit, g, func() *cachedManifest {
+	t, cm, created, err := r.taps.acquireFor(ctx, len(ss.info.Channel.StreamSources) <= 1, g.rootTapKey(raw, headers, mediaHeaders), source, limit, g, func() *cachedManifest {
 		return g.peekManifest(raw)
 	})
 	if err != nil {
@@ -3161,7 +3297,11 @@ func (s *Service) sniffInputAttempt(ctx context.Context, ss *session, n int, ref
 		return []byte("<?xml"), "application/dash+xml", nil
 	}
 	if created {
-		s.openTap(t, g, raw, http.Header{"User-Agent": {defaultUserAgent()}}, ctx)
+		hdr := http.Header{"User-Agent": {defaultUserAgent()}}
+		// Even the first tune can be joined by a different viewer.
+		// Each reader waits below on its own clock. The last grant
+		// closes the shared request, including a pending header read.
+		go s.openTap(t, g, raw, hdr, ctx)
 	}
 	select {
 	case <-t.ready:
@@ -3174,11 +3314,15 @@ func (s *Service) sniffInputAttempt(ctx context.Context, ss *session, n int, ref
 		return nil, "", err
 	}
 	if t.openErr != nil || t.status != http.StatusOK && t.status != http.StatusPartialContent {
-		if refusals < loginTries-1 && !g.finite && g.login != nil && (t.status == 401 || t.status == 403) {
+		if refusals < loginTries-1 && !g.finite && g.login != nil && refusedStatus(t.status) {
+			ctx = s.loginPool.afterRefusal(ctx, g.login)
 			src := ss.inputSource
 			src.URL = ss.inputURL
 			s.revokeInput(ss)
 			if err := s.grantInputForContext(ctx, ss, src, ss.inputHeaders, g.steady, g.lead); err != nil {
+				if errors.Is(err, errLoginsRefused) {
+					err = s.refusalAnswer(ctx, g.login.source, refusedLogins(ctx), t.status)
+				}
 				return nil, "", err
 			}
 			return s.sniffInputAttempt(ctx, ss, n, refreshed, refusals+1)
@@ -3189,6 +3333,9 @@ func (s *Service) sniffInputAttempt(ctx context.Context, ss *session, n int, ref
 		}
 		if t.openErr != nil {
 			return nil, "", Diagnose("upstream_headers", t.openErr)
+		}
+		if g.login == nil && refusedStatus(t.status) {
+			return nil, "", s.refusalAnswer(ctx, g.refusingSource(), []string{"primary"}, t.status)
 		}
 		return nil, "", providerResponseError(t.status)
 	}
@@ -3208,6 +3355,11 @@ func (s *Service) sniffInputAttempt(ctx context.Context, ss *session, n int, ref
 	defer t.detach()
 	out := make([]byte, 0, n)
 	var off int64
+	if g.firstStart.Load() {
+		t.mu.Lock()
+		off, _ = t.firstReserveLocked(g)
+		t.mu.Unlock()
+	}
 	for len(out) < n {
 		buf := make([]byte, n-len(out))
 		got, next, err := t.read(ctx, off, buf)
@@ -3302,5 +3454,8 @@ func (t *upstreamTap) report() {
 	}
 	for _, g := range grants {
 		g.noteEvidence(ev)
+		if ev.Media >= time.Second {
+			g.offerSample(t, nil)
+		}
 	}
 }

@@ -41,6 +41,7 @@ func artistWatchAncestors(libraryID core.LibraryID, viewerID int64) (string, []a
 
 // BrowseMusicArtists orders stored artist rows before projecting a page.
 func (s *Service) BrowseMusicArtists(ctx context.Context, q BrowseQuery, search string, sortBy core.SortOrder, desc bool, albumLevel string, offset int) (BrowsePage, error) {
+	q.opened = len(tokenizeSearchQuery(search)) > 0
 	limit := min(max(q.Limit, 1), MaxBrowseLimit)
 	tally, err := s.browseTallyProbe(ctx, q, "", q.Level)
 	if err != nil {

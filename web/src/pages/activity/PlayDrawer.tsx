@@ -9,7 +9,7 @@ import {
   Info,
   XCircle,
 } from "lucide-react";
-import { Suspense, useEffect, useRef, useState, type ComponentProps } from "react";
+import { Children, Suspense, useEffect, useRef, useState, type ComponentProps } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useAppOptional } from "../../app-context";
 import { ActionMenu } from "../../components/ActionMenu";
@@ -61,6 +61,15 @@ import {
   startTone,
 } from "./experience-format";
 import { LiveProvider } from "./LiveProvider";
+import {
+  activityCompleted,
+  activityMedium,
+  activityNow,
+  hasPlaybackFigures,
+  historyDevice,
+  showsDelivery,
+  showsFigure,
+} from "./activity-media";
 import { BadRelease, useCanBlockRelease } from "./BadRelease";
 import { PlayerMessageDrawer, sendPlayerMessage } from "./PlayerMessage";
 import type { PlayDetail, PlayTimeline, TimelineEntry, TimelineLevel } from "./types";
@@ -250,7 +259,7 @@ function conversionReason(kind: PlayDetail["reasonKind"] | undefined, detail = "
   return why ? t("Converted because of {reason}", { reason: why }) : "";
 }
 
-function timelineDetail(entry: TimelineEntry) {
+function timelineDetail(entry: TimelineEntry, video: boolean) {
   if (entry.kind === "usenet_check_missing" || entry.kind === "local_disk_wait") {
     return "";
   }
@@ -319,9 +328,10 @@ function timelineDetail(entry: TimelineEntry) {
     }
     return qualityFallback(releaseReasonLabel(entry.detail));
   }
-  return entry.kind === "read_ahead_gap"
-    ? t("Around {position} in the video", { position: entry.detail })
-    : qualityFallback(entry.detail);
+  if (entry.kind === "read_ahead_gap") {
+    return video ? t("Around {position} in the video", { position: entry.detail }) : entry.detail;
+  }
+  return qualityFallback(entry.detail);
 }
 
 function formatTimelineCopy(
@@ -329,6 +339,7 @@ function formatTimelineCopy(
   startedAt: Date | null,
   failureCause: string,
   timeline: PlayTimeline,
+  video: boolean,
 ): string {
   const lines: string[] = [title];
   if (startedAt) {
@@ -340,7 +351,7 @@ function formatTimelineCopy(
   lines.push("");
   for (const e of timeline.entries ?? []) {
     const kind = e.type === "log" ? " (log)" : "";
-    const detail = timelineDetail(e);
+    const detail = timelineDetail(e, video);
     lines.push(
       `${formatTimelineOffset(e.offsetMs)} [${levelTag(e.level)}]${kind} ${timelineMessage(e)}${detail ? ` — ${detail}` : ""}`,
     );
@@ -349,7 +360,15 @@ function formatTimelineCopy(
 }
 
 /** Watched share, plus the read-ahead buffer when it runs past the playhead. */
-export function progressLabel(progress: number, buffered: number) {
+export function progressLabel(progress: number, buffered: number, audio = false) {
+  if (audio) {
+    return buffered > progress
+      ? t("{listened} listened · {buffered} buffered", {
+          listened: formatPercent(progress),
+          buffered: formatPercent(buffered),
+        })
+      : formatPercent(progress);
+  }
   return buffered > progress
     ? t("{watched} watched · {buffered} buffered", {
         watched: formatPercent(progress),
@@ -397,6 +416,19 @@ function Detail({ label, children }: { label: string; children: React.ReactNode 
   );
 }
 
+/** A titled list of details; without a single one the title goes too. */
+function Details({ title, children }: { title: string; children: React.ReactNode }) {
+  if (!Children.toArray(children).length) return null;
+  return (
+    <section aria-label={title}>
+      <h3 className="mb-1 text-xs font-semibold uppercase tracking-wider text-fg-subtle">
+        {title}
+      </h3>
+      <dl className="divide-y divide-border">{children}</dl>
+    </section>
+  );
+}
+
 const isStreamConverting = (s: Stream) =>
   s.decision === "transcode" || (s.decision === "copy" && !s.audioCopy);
 
@@ -407,6 +439,7 @@ function TimelinePanel({
   hasFailure,
   failureRaw,
   failureCause,
+  video,
 }: {
   timeline: ReturnType<typeof useAsync<PlayTimeline | null>>;
   tl: PlayTimeline | null;
@@ -414,6 +447,7 @@ function TimelinePanel({
   hasFailure: boolean;
   failureRaw: string;
   failureCause: string;
+  video: boolean;
 }) {
   if (timeline.error && !tl) {
     return <ErrorPanel error={timeline.error} onRetry={() => void timeline.reload()} />;
@@ -479,7 +513,7 @@ function TimelinePanel({
                 {visibleEntries.map((entry) => {
                   const isLog = entry.type === "log";
                   const message = timelineMessage(entry);
-                  const detail = timelineDetail(entry);
+                  const detail = timelineDetail(entry, video);
                   const why = conversionReason(entry.reasonKind, entry.reasonDetail);
                   return (
                     <li key={entry.seq} className="relative text-sm">
@@ -664,6 +698,14 @@ export function PlayDrawer({
       ? channelLabel({ channelName: p.channelName ?? "", channelNumber: p.channelNumber ?? "" })
       : "";
 
+  const medium = activityMedium(
+    {
+      mediaClass: live?.mediaClass || p?.mediaClass,
+      pluginItem: live?.pluginItem || p?.pluginItem,
+    },
+    isLivePlay,
+  );
+  const figures = hasPlaybackFigures(medium);
   const converting = live ? isStreamConverting(live) : p?.decision === "transcode";
   const decision = live ? liveDecisionLabel(live) : p ? historyDecisionLabel(p.decision) : "";
   const why =
@@ -671,7 +713,8 @@ export function PlayDrawer({
 
   const viewer = live?.user || p?.username || t("Unknown viewer");
   const userId = live?.userId || p?.userId || 0;
-  const device = live?.device || p?.device || p?.platform || t("Unknown");
+  const device = live?.device || (p && historyDevice(p)) || t("Unknown");
+  const app = live?.pluginName || p?.pluginName || live?.protocol;
   const platform = live?.platform || p?.platform || "";
   const product = live?.product && live.product !== device ? live.product : "";
   const secondaryDevice = [
@@ -684,6 +727,7 @@ export function PlayDrawer({
   const ip = live?.ip || p?.ip || "";
   const networkReason = networkReasonLabel(live?.networkReason || p?.networkReason);
   const origin = live?.origin ?? p?.origin ?? "";
+  const source = playbackSourceLabel(origin, live?.sourceServedBytes, live?.sourceCachedBytes);
   const release = live?.release ?? p?.release ?? "";
   const fallback = live?.qualityFallback || p?.qualityFallback;
   const bytes = Math.max(live?.bytesServed ?? 0, p?.bytes ?? 0);
@@ -716,7 +760,7 @@ export function PlayDrawer({
       ? t("Started {time}", { time: relativeTime(live.startedAt) })
       : startedAt
         ? startedAt.toLocaleString(getLocale())
-        : t("Streaming now")
+        : activityNow(medium)
     : p
       ? new Date(p.started * 1000).toLocaleString(getLocale())
       : undefined;
@@ -789,6 +833,7 @@ export function PlayDrawer({
                     startedAt,
                     failureRaw || failureCause,
                     tl,
+                    medium === "video",
                   )}
                   label={t("Copy timeline")}
                 />
@@ -854,6 +899,7 @@ export function PlayDrawer({
           hasFailure={hasFailure}
           failureRaw={failureRaw}
           failureCause={failureCause}
+          video={medium === "video"}
         />
       ) : !live && play.error && !p ? (
         <ErrorPanel error={play.error} onRetry={() => void play.reload()} />
@@ -882,30 +928,37 @@ export function PlayDrawer({
                   alt={displayTitle}
                   title={displayTitle}
                   className="aspect-[2/3] w-14 shrink-0 rounded-md"
+                  mediaClass={p?.mediaClass || (p?.pluginItem ? "unknown" : undefined)}
                 />
               )}
             </TitleLink>
             <div className="min-w-0 flex-1 space-y-1.5">
               <div className="flex flex-wrap gap-1">
                 {live ? (
-                  <Badge variant="info">{live.isLive ? t("Live") : t("Streaming now")}</Badge>
+                  <Badge variant="info">{live.isLive ? t("Live") : activityNow(medium)}</Badge>
                 ) : (
                   <>
                     {isLivePlay ? <Badge variant="info">{t("Live TV")}</Badge> : null}
                     <Badge variant={p!.completed ? "success" : "secondary"}>
-                      {p!.completed ? t("Completed") : p!.ended ? t("Ended") : t("Last observed")}
+                      {p!.completed
+                        ? !hasFailure && !p!.failedStart && p!.attemptOutcome?.state !== "failed"
+                          ? activityCompleted(medium)
+                          : t("Completed")
+                        : p!.ended
+                          ? t("Ended")
+                          : t("Last observed")}
                     </Badge>
                   </>
                 )}
                 {!live && p?.failed ? (
                   <Badge variant="destructive">{t("Never started")}</Badge>
                 ) : null}
-                {decision ? (
+                {decision && showsDelivery(medium, converting) ? (
                   <Badge variant={live ? (converting ? "warning" : "success") : "secondary"}>
                     {decision}
                   </Badge>
                 ) : null}
-                {live?.bitrateCapSource === "upload_budget" ? (
+                {figures && live?.bitrateCapSource === "upload_budget" ? (
                   <Badge variant="info">{t("Upload budget")}</Badge>
                 ) : null}
                 {uhd ? <Badge variant="secondary">4K</Badge> : null}
@@ -943,7 +996,7 @@ export function PlayDrawer({
             </div>
           </div>
 
-          {live ? (
+          {live && figures ? (
             live.isLive ? (
               <p className="text-xs text-fg-muted">{t("Live")}</p>
             ) : live.progress !== null ? (
@@ -958,34 +1011,38 @@ export function PlayDrawer({
                       })
                     : undefined
                 }
-                valueLabel={progressLabel(live.progress, live.buffered)}
+                valueLabel={progressLabel(live.progress, live.buffered, medium === "audio")}
               />
-            ) : (
+            ) : medium !== "unknown" ? (
               <p className="text-xs text-fg-muted">{t("Waiting for playback position")}</p>
-            )
+            ) : null
           ) : null}
 
           {fallback ? <p className="text-sm text-fg-muted">{qualityFallback(fallback)}</p> : null}
 
-          {live ? (
+          {!figures ? (
+            <Kpi label={t("Transferred")} value={bytes ? formatBytes(bytes) : DASH} />
+          ) : live ? (
             <div className="grid grid-cols-2 gap-3">
-              <Kpi
-                label={t("Bitrate")}
-                value={
-                  live.bitrateKbps
-                    ? formatBitrate(live.bitrateKbps * 1000)
-                    : p?.avgBitrateKbps
-                      ? t("{rate} Mbps", { rate: fixed(p.avgBitrateKbps / 1000, 1) })
-                      : DASH
-                }
-                detail={
-                  live.bitrateCapSource === "upload_budget" && live.bitrateCapKbps
-                    ? configuredUploadBudgetLabel(live.bitrateCapKbps)
-                    : sourceKbps
-                      ? t("Source {rate} Mbps", { rate: fixed(sourceKbps / 1000, 1) })
-                      : undefined
-                }
-              />
+              {showsFigure(medium, live.bitrateKbps || p?.avgBitrateKbps) ? (
+                <Kpi
+                  label={t("Bitrate")}
+                  value={
+                    live.bitrateKbps
+                      ? formatBitrate(live.bitrateKbps * 1000)
+                      : p?.avgBitrateKbps
+                        ? t("{rate} Mbps", { rate: fixed(p.avgBitrateKbps / 1000, 1) })
+                        : DASH
+                  }
+                  detail={
+                    live.bitrateCapSource === "upload_budget" && live.bitrateCapKbps
+                      ? configuredUploadBudgetLabel(live.bitrateCapKbps)
+                      : sourceKbps
+                        ? t("Source {rate} Mbps", { rate: fixed(sourceKbps / 1000, 1) })
+                        : undefined
+                  }
+                />
+              ) : null}
               <Kpi
                 label={t("Throughput")}
                 value={formatBitrate((live.speedBps || 0) * 8)}
@@ -996,21 +1053,23 @@ export function PlayDrawer({
                 value={bytes ? formatBytes(bytes) : DASH}
                 detail={p?.watchedMs ? formatViewingTime(p.watchedMs) : undefined}
               />
-              <Kpi
-                label={t("Start time")}
-                value={
-                  startMs != null ? (
-                    <ToneValue value={formatSeconds(startMs)} tone={startTone(startMs)} />
-                  ) : (
-                    DASH
-                  )
-                }
-              />
+              {showsFigure(medium, startMs != null) ? (
+                <Kpi
+                  label={t("Start time")}
+                  value={
+                    startMs != null ? (
+                      <ToneValue value={formatSeconds(startMs)} tone={startTone(startMs)} />
+                    ) : (
+                      DASH
+                    )
+                  }
+                />
+              ) : null}
             </div>
           ) : p ? (
             <div className="grid grid-cols-2 gap-3">
               <Kpi
-                label={t("Watched")}
+                label={medium === "video" ? t("Watched") : t("Viewing time")}
                 value={formatViewingTime(p.watchedMs)}
                 detail={
                   !isLivePlay && p.durationMs
@@ -1022,38 +1081,42 @@ export function PlayDrawer({
                 }
               />
               <Kpi label={t("Transferred")} value={p.bytes ? formatBytes(p.bytes) : DASH} />
-              <Kpi
-                label={t("Average bitrate")}
-                value={
-                  p.avgBitrateKbps
-                    ? t("{rate} Mbps", { rate: fixed(p.avgBitrateKbps / 1000, 1) })
-                    : DASH
-                }
-                detail={
-                  p.sourceKbps
-                    ? t("Source {rate} Mbps", { rate: fixed(p.sourceKbps / 1000, 1) })
-                    : undefined
-                }
-              />
-              <Kpi
-                label={t("Start time")}
-                value={
-                  p.failed ? (
-                    <span className="text-danger">{t("Failed")}</span>
-                  ) : p.measured ? (
-                    <ToneValue value={formatSeconds(p.startMs)} tone={startTone(p.startMs)} />
-                  ) : (
-                    DASH
-                  )
-                }
-                detail={
-                  p.failed ? (
-                    <span title={p.error || undefined}>
-                      {failedReason(p.error, p.attemptOutcome)}
-                    </span>
-                  ) : undefined
-                }
-              />
+              {showsFigure(medium, p.avgBitrateKbps) ? (
+                <Kpi
+                  label={t("Average bitrate")}
+                  value={
+                    p.avgBitrateKbps
+                      ? t("{rate} Mbps", { rate: fixed(p.avgBitrateKbps / 1000, 1) })
+                      : DASH
+                  }
+                  detail={
+                    p.sourceKbps
+                      ? t("Source {rate} Mbps", { rate: fixed(p.sourceKbps / 1000, 1) })
+                      : undefined
+                  }
+                />
+              ) : null}
+              {showsFigure(medium, p.failed || p.measured) ? (
+                <Kpi
+                  label={t("Start time")}
+                  value={
+                    p.failed ? (
+                      <span className="text-danger">{t("Failed")}</span>
+                    ) : p.measured ? (
+                      <ToneValue value={formatSeconds(p.startMs)} tone={startTone(p.startMs)} />
+                    ) : (
+                      DASH
+                    )
+                  }
+                  detail={
+                    p.failed ? (
+                      <span title={p.error || undefined}>
+                        {failedReason(p.error, p.attemptOutcome)}
+                      </span>
+                    ) : undefined
+                  }
+                />
+              ) : null}
             </div>
           ) : null}
 
@@ -1080,7 +1143,7 @@ export function PlayDrawer({
                   <span className="block text-xs text-fg-muted">{secondaryDevice}</span>
                 ) : null}
               </Detail>
-              {live?.protocol ? <Detail label={t("App")}>{live.protocol}</Detail> : null}
+              {app ? <Detail label={t("App")}>{app}</Detail> : null}
               <Detail label={t("Network")}>
                 {remote ? t("Away from home") : t("At home")}
                 {ip ? <span className="block font-mono text-xs text-fg-muted">{ip}</span> : null}
@@ -1091,11 +1154,8 @@ export function PlayDrawer({
             </dl>
           </section>
 
-          <section aria-label={t("Playback")}>
-            <h3 className="mb-1 text-xs font-semibold uppercase tracking-wider text-fg-subtle">
-              {t("Playback")}
-            </h3>
-            <dl className="divide-y divide-border">
+          <Details title={figures ? t("Playback") : t("Delivery")}>
+            {showsDelivery(medium, converting) ? (
               <Detail label={t("Delivered as")}>
                 {decision || DASH}
                 {why ? <span className="block text-xs text-fg-muted">{why}</span> : null}
@@ -1105,36 +1165,38 @@ export function PlayDrawer({
                   </span>
                 ) : null}
               </Detail>
-              {(!live || !live.cluster) && (p?.transcodeNodeName || p?.transcodeNodeId) ? (
-                <Detail label={t("Transcoding node")}>
-                  {p.transcodeNodeName || p.transcodeNodeId}
-                </Detail>
-              ) : null}
-              {live?.bitrateCapSource === "upload_budget" && live.bitrateCapKbps ? (
-                <Detail label={t("Bitrate cap")}>
-                  <span>{configuredUploadBudgetLabel(live.bitrateCapKbps)}</span>
-                  <span className="block text-xs text-fg-muted">
-                    {t("Capped to {rate} to share remote upload capacity", {
-                      rate: formatBitrate(live.bitrateCapKbps * 1000),
-                    })}
-                  </span>
-                </Detail>
-              ) : null}
-              {live && (live.sourceVideo || live.outputVideo) ? (
-                <Detail label={t("Video")}>
-                  <Flow from={live.sourceVideo} to={live.outputVideo} />
-                </Detail>
-              ) : null}
-              {live && (live.sourceAudio || live.outputAudio) ? (
-                <Detail label={t("Audio")}>
-                  <Flow from={live.sourceAudio} to={live.outputAudio} />
-                </Detail>
-              ) : null}
-              {live?.container ? <Detail label={t("Container")}>{live.container}</Detail> : null}
-              {live?.subtitle ? <Detail label={t("Subtitles")}>{live.subtitle}</Detail> : null}
-              {p?.chapterCount != null ? (
-                <Detail label={t("Detected chapters")}>{p.chapterCount}</Detail>
-              ) : null}
+            ) : null}
+            {(!live || !live.cluster) && (p?.transcodeNodeName || p?.transcodeNodeId) ? (
+              <Detail label={t("Transcoding node")}>
+                {p.transcodeNodeName || p.transcodeNodeId}
+              </Detail>
+            ) : null}
+            {figures && live?.bitrateCapSource === "upload_budget" && live.bitrateCapKbps ? (
+              <Detail label={t("Bitrate cap")}>
+                <span>{configuredUploadBudgetLabel(live.bitrateCapKbps)}</span>
+                <span className="block text-xs text-fg-muted">
+                  {t("Capped to {rate} to share remote upload capacity", {
+                    rate: formatBitrate(live.bitrateCapKbps * 1000),
+                  })}
+                </span>
+              </Detail>
+            ) : null}
+            {live && (live.sourceVideo || live.outputVideo) ? (
+              <Detail label={t("Video")}>
+                <Flow from={live.sourceVideo} to={live.outputVideo} />
+              </Detail>
+            ) : null}
+            {live && (live.sourceAudio || live.outputAudio) ? (
+              <Detail label={t("Audio")}>
+                <Flow from={live.sourceAudio} to={live.outputAudio} />
+              </Detail>
+            ) : null}
+            {live?.container ? <Detail label={t("Container")}>{live.container}</Detail> : null}
+            {live?.subtitle ? <Detail label={t("Subtitles")}>{live.subtitle}</Detail> : null}
+            {p?.chapterCount != null ? (
+              <Detail label={t("Detected chapters")}>{p.chapterCount}</Detail>
+            ) : null}
+            {showsFigure(medium, measured) ? (
               <Detail label={t("Buffering")}>
                 {measured && bufferEvents != null
                   ? bufferEvents
@@ -1144,10 +1206,13 @@ export function PlayDrawer({
                     : t("none")
                   : DASH}
               </Detail>
+            ) : null}
+            {switches || showsFigure(medium, false) ? (
               <Detail label={t("Source switches")}>{String(switches)}</Detail>
+            ) : null}
+            {source || release || showsFigure(medium, false) ? (
               <Detail label={t("Source")}>
-                {playbackSourceLabel(origin, live?.sourceServedBytes, live?.sourceCachedBytes) ||
-                  DASH}
+                {source || (showsFigure(medium, false) ? DASH : null)}
                 {release ? (
                   <span
                     className="block font-mono text-xs text-fg-muted [overflow-wrap:anywhere]"
@@ -1157,8 +1222,8 @@ export function PlayDrawer({
                   </span>
                 ) : null}
               </Detail>
-            </dl>
-          </section>
+            ) : null}
+          </Details>
 
           {live?.cluster ? (
             <section aria-label={t("Cluster")}>
@@ -1202,7 +1267,7 @@ export function PlayDrawer({
               ) : null}
             </dl>
           </section>
-          {!live && p && !p.measured ? (
+          {showsFigure(medium, false) && !live && p && !p.measured ? (
             <p className="text-xs text-fg-muted">
               {t("This play was recorded before start time and buffering were measured.")}
             </p>

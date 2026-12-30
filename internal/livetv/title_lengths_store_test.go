@@ -387,13 +387,14 @@ func TestCancelledRecordingStaysCancelledWhenThePlanMoves(t *testing.T) {
 	}
 }
 
-// Files that can't be measured are left alone after three in a row, each for a
-// day and then a week, and a look reads only what is new or has changed.
+// Three timeouts end a round. Completed checks without a duration leave each
+// title alone for a day and then a week. Only new or changed files are read.
 func TestFilesThatCannotBeMeasuredRest(t *testing.T) {
 	now := time.Date(2026, 12, 24, 20, 10, 0, 0, time.UTC)
 	clock := &testClock{now: now}
 	var mu sync.Mutex // the service looks by itself, too
-	tried, looked, away := map[core.RatingKey]int{}, []int{}, true
+	tried, looked := map[core.RatingKey]int{}, []int{}
+	away, noDuration := true, true
 	s := testService(t, Options{Now: clock.Now,
 		FileLengths: func(_ context.Context, keys []core.RatingKey, since time.Time) (map[core.RatingKey][]time.Duration, []core.RatingKey, error) {
 			mu.Lock()
@@ -411,6 +412,9 @@ func TestFilesThatCannotBeMeasuredRest(t *testing.T) {
 			tried[key]++
 			if away {
 				return nil, context.DeadlineExceeded
+			}
+			if noDuration {
+				return nil, nil
 			}
 			return []time.Duration{100 * time.Minute}, nil
 		}})
@@ -448,6 +452,7 @@ func TestFilesThatCannotBeMeasuredRest(t *testing.T) {
 		t.Fatalf("%d files tried within minutes, want 3", n)
 	}
 	mu.Lock()
+	away = false
 	whole := 0
 	for _, titles := range looked {
 		if whole += titles; titles != 0 && titles != films {
@@ -469,7 +474,7 @@ func TestFilesThatCannotBeMeasuredRest(t *testing.T) {
 		}
 	}
 	mu.Lock()
-	away = false
+	noDuration = false
 	mu.Unlock()
 	collect(8*24, time.Hour)
 	if n := collect(24*30, time.Hour); n != 0 {

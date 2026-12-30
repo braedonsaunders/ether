@@ -56,7 +56,7 @@ func (p *passthroughProducer) waitingForSteady() bool {
 
 // wantSteady starts a hand-off of the whole channel in the background.
 func (p *passthroughProducer) wantSteady(ctx context.Context, class string) {
-	if p.viewer == nil || !p.tl.tsOnly() {
+	if p.viewer == nil || !p.tl.tsOnly() || p.tl.audioOnly() {
 		return
 	}
 	p.steadyMu.Lock()
@@ -95,7 +95,7 @@ func (p *passthroughProducer) wantSteady(ctx context.Context, class string) {
 	// The hand-off runs under a viewer's session, with the producer's own
 	// current source (it may have failed over since that viewer tuned).
 	viewer.mu.Lock()
-	rep := &session{info: viewer.info, user: viewer.user, caps: viewer.caps, ctx: viewer.ctx, steadyRefused: viewer.steadyRefused,
+	rep := &session{info: viewer.info, user: viewer.user, channelPIN: viewer.channelPIN, caps: viewer.caps, ctx: viewer.ctx, steadyRefused: viewer.steadyRefused,
 		ephemeral: viewer.ephemeral, direct: p.direct, sniffedManifest: p.manifestFor(p.raw),
 		inputURL: p.raw, inputSource: p.src, inputHeaders: p.headers.Clone()}
 	viewer.mu.Unlock()

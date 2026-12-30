@@ -235,6 +235,7 @@ type libraryDTO struct {
 	Kind              *plugins.MediaKindMeta      `json:"kind,omitempty"`
 	Logo              string                      `json:"logo,omitempty"`
 	HasVideo          bool                        `json:"hasVideo"`
+	OwnFiles          bool                        `json:"ownFiles,omitempty"` // nothing of it is ever cached
 	PluginName        string                      `json:"pluginName,omitempty"`
 }
 
@@ -423,7 +424,7 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 				if page != nil {
 					tally = page.levels[lib.ID]
 				} else {
-					tally, tallyErr = items.LibraryTally(ctx, lib.ID)
+					tally, tallyErr = items.StoredTally(ctx, lib.ID)
 				}
 				if tallyErr == nil {
 					stored := 0
@@ -431,6 +432,10 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 						stored += v
 					}
 					dto.StoredItems = &stored
+					tally, tallyErr = items.ListedTally(ctx, lib.ID, tally)
+					if tallyErr != nil {
+						return dto
+					}
 					n, containers := kindLibraryCounts(decl, tally, stored)
 					dto.ItemCount, dto.ContainerCount = &n, containers
 					var unlisted, pending bool
@@ -442,7 +447,7 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 						dto.ItemCount, dto.ContainerCount = nil, nil
 					}
 					switch {
-					case n == 0 || emptyByPolicy:
+					case (n == 0 && (containers == nil || *containers == 0)) || emptyByPolicy:
 						dto.NoVisibleTitles = true
 					case pending:
 						dto.VisibilityPending = true
@@ -517,6 +522,7 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 	}
 	resolved := c.resolveLibraryPresentations(ctx, lib, dto.Kind)
 	dto.Presentations = &resolved
+	dto.OwnFiles = c.app.ownFilesOnly(lib)
 	dto.HasVideo = !lib.IsPluginBacked() || (resolved.MediaClass == core.MediaClassVideo && !resolved.MetadataOnly)
 	if kind := dto.Kind; kind != nil {
 		for _, level := range kind.Levels {
@@ -1347,6 +1353,7 @@ func (c *librariesConsole) handler() http.Handler {
 		if lib.ArrBacked() {
 			c.app.catalog.QueueLibraryMembershipRefresh(lib.Sources[0])
 		}
+		c.app.catalog.CatalogueSourcesChanged() // what only it held is no longer kept
 		c.app.cleanupLibraryQualityRules(lib.ID)
 		if lib.Source == core.LibraryPlugin && c.app.pluginsRT != nil && c.app.pluginsRT.pluginitems != nil {
 			c.app.pluginsRT.pluginitems.StopKindSync(lib.PluginID, lib.KindKey)
@@ -1385,6 +1392,7 @@ func (c *librariesConsole) handler() http.Handler {
 	mux.HandleFunc("GET /{id}/item/{ref}/art/{role}", c.handleItemArtwork)
 	mux.HandleFunc("GET /{id}/chapter/{key}", c.handleChapter)
 	mux.HandleFunc("POST /{id}/sync", c.handleSync)
+	mux.HandleFunc("GET /cache", c.handleCacheUse)
 	mux.HandleFunc("GET /{id}/cache", c.handleCacheGet)
 	mux.HandleFunc("PUT /{id}/cache", c.handleCachePut)
 	mux.HandleFunc("POST /{id}/cache/sweep", c.handleCacheSweep)
@@ -1767,7 +1775,7 @@ func (c *librariesConsole) handleFacets(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if limit <= 0 {
-			limit = 500 // the store's ceiling; the response says when a field has more
+			limit = pluginitems.MaxFacetValues // the store's ceiling; the response says when a field has more
 		}
 		page, err := items.Facets(r.Context(), lib.ID, p.Get("level"), field, limit)
 		if err != nil {

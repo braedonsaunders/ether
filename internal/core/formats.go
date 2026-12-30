@@ -156,3 +156,21 @@ var TVOnlyFormats = []string{FormatSeriesYearDiffers}
 func CountsTowardMinimum(id string) bool {
 	return !strings.HasPrefix(id, BuiltinFormatPrefix) && !strings.HasPrefix(id, RuleFormatPrefix) && !IsPluginRankingStep(id)
 }
+
+// FormatBlocksRelease reports whether a matching format vetoes a release.
+func FormatBlocksRelease(id string, score int) bool {
+	if score > -10000 {
+		return false
+	}
+	if CountsTowardMinimum(id) {
+		return true
+	}
+	if strings.HasPrefix(id, BuiltinFormatPrefix) {
+		for _, f := range BuiltinFormats() {
+			if f.ID == id {
+				return f.Kind == FormatKindRelease
+			}
+		}
+	}
+	return false
+}

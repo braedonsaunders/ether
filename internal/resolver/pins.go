@@ -350,6 +350,16 @@ func (s *Service) PinFor(key core.RatingKey) (Pin, bool) {
 	return p, ok
 }
 
+// A pin remains stored while its account is absent. It must not prevent
+// Auto from opening another copy in the meantime.
+func (s *Service) playbackPin(ctx context.Context, key core.RatingKey) (Pin, bool) {
+	p, ok := s.PinFor(key)
+	if ok {
+		core.NotePrivate(ctx, []core.Release{p.Release})
+	}
+	return p, ok && s.PlaybackAccountAvailable(p.Release)
+}
+
 // pinColumns are the resolver_pins columns scanPin reads.
 type storedPinRelease struct {
 	*core.Release
@@ -849,11 +859,11 @@ type skipPreferenceKey struct{}
 
 // pinForResolve returns the title's pin when it applies to req, else nil
 // and, when there is a pin, why it does not apply.
-func (s *Service) pinForResolve(req core.ResolveRequest) (*Pin, string) {
+func (s *Service) pinForResolve(ctx context.Context, req core.ResolveRequest) (*Pin, string) {
 	if req.Title == nil {
 		return nil, ""
 	}
-	p, ok := s.PinFor(req.Title.Key)
+	p, ok := s.playbackPin(ctx, req.Title.Key)
 	if !ok {
 		return nil, ""
 	}
@@ -895,7 +905,7 @@ func (s *Service) notePinSkippedByRouting(ctx context.Context, req core.ResolveR
 // paths that can otherwise reuse a release without calling Resolve. See
 // PreferredRelease for a pin with fallback.
 func (s *Service) PinnedReleaseID(req core.ResolveRequest) string {
-	if pin, _ := s.pinForResolve(req); pin != nil && !pin.Fallback {
+	if pin, _ := s.pinForResolve(context.Background(), req); pin != nil && !pin.Fallback {
 		return pin.Release.ID
 	}
 	return ""
@@ -904,13 +914,13 @@ func (s *Service) PinnedReleaseID(req core.ResolveRequest) string {
 // HasPlaybackPin reports whether a title has an owner pin. Callers apply
 // viewer access rules independently.
 func (s *Service) HasPlaybackPin(key core.RatingKey) bool {
-	pin, ok := s.PinFor(key)
+	pin, ok := s.playbackPin(context.Background(), key)
 	return ok && !s.titleReleaseBlocked(key, pin.Release)
 }
 
 // PreferredRelease returns the applicable pin with fallback.
 func (s *Service) PreferredRelease(req core.ResolveRequest) (string, bool) {
-	pin, _ := s.pinForResolve(req)
+	pin, _ := s.pinForResolve(context.Background(), req)
 	if pin == nil || !pin.Fallback {
 		return "", false
 	}
@@ -956,7 +966,7 @@ func pinPlaybackTarget(rel core.Release, req core.SearchRequest) core.Release {
 // matches no candidate leaves the pin in charge, so it keeps the pin here, as
 // does a viewer title choice the request excludes.
 func (s *Service) pinFlightKey(req core.ResolveRequest) string {
-	pin, _ := s.pinForResolve(req)
+	pin, _ := s.pinForResolve(context.Background(), req)
 	switch {
 	case pin == nil:
 		return ""

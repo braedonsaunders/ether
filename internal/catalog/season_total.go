@@ -85,8 +85,8 @@ func seasonsFromSeries(show string) string {
 		" CROSS JOIN LATERAL (SELECT * FROM catalog_titles WHERE show_key=series.key AND show_key<>0 AND type='season' AND adult=0 OFFSET 0) s"
 }
 
-// fewChildren is how many seasons or episodes are best found from their series.
-const fewChildren = 5000
+// fewSeasons is how many seasons are best found from their series.
+const fewSeasons = 5000
 
 // foundByWalking reports whether a walk along an index, that asks each season or episode
 // for its series, soon gets as far as to position in the total a viewer may see. It passes

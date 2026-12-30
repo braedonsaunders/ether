@@ -412,6 +412,7 @@ func (m *Manager) fail(w http.ResponseWriter, err error) {
 	var runtimeError *wasm.Error
 	var input *CollectionInputError
 	var versionErr *EtherVersionError
+	var downgrade *pluginDowngradeError
 	switch {
 	case errors.Is(err, operatorpolicy.ErrDisabled):
 		operatorpolicy.DenyHTTP(w, err.Error())
@@ -437,6 +438,8 @@ func (m *Manager) fail(w http.ResponseWriter, err error) {
 			"code": "permission_increase", "message": "This update asks for more access. Review it, then confirm.",
 			"fields": fields, "confirmation": pie.confirmation,
 		}})
+	case errors.As(err, &downgrade):
+		writeErr(w, http.StatusConflict, "plugin_downgrade", downgrade.Error(), nil)
 	case errors.As(err, &versionErr):
 		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]any{
 			"code": "plugin_needs_newer_ether", "message": versionErr.Error(), "minEther": versionErr.Minimum,
@@ -660,6 +663,7 @@ func (m *Manager) handleInstall(w http.ResponseWriter, r *http.Request) {
 		// Command-line clients submit the exact package bytes without a preview.
 		src = Source{Kind: "pkg", Pkg: b}
 		requireReview = false
+		opts.unreviewed = true
 	} else {
 		if err := decode(r, &req); err != nil {
 			writeErr(w, http.StatusBadRequest, "invalid", "The request was not understood.", nil)

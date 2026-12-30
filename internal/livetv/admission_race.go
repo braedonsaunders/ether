@@ -30,6 +30,7 @@ const (
 // from the probe's measured latency. Provider tune-gap waits happen before a
 // candidate's probe timer starts so provider pacing never eats startup time.
 func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidates []StreamSource, direct *directStreamState, manifest *cachedManifest) (*steadyAdmission, []TuneInputFailure, bool, bool, error) {
+	ctx = withStartRefusals(ctx)
 	type result struct {
 		src         StreamSource
 		account     string
@@ -85,6 +86,7 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 	waited, faulty := false, false
 	var unseen *StreamSource // the first that gave way
 	lastTried := false
+	asks := &lineAsks{}
 	for len(pending) > 0 || running > 0 || (len(full) > 0 && !waited || unseen != nil && !lastTried) && winner == nil && ctx.Err() == nil {
 		if len(pending) == 0 && running == 0 && (len(full) == 0 || waited) {
 			// The others don't work, so it is the last one after all.
@@ -117,7 +119,8 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 					account = c.SourceID
 				}
 				entry, err := s.sourceEntry(life, account)
-				if err == nil && entry.limit > 0 && active[account] > 0 {
+				// Those of an account that was full wait for the same line, one after another.
+				if _, waits := asks.turn(account, src.ID); (waits || err == nil && entry.limit > 0) && active[account] > 0 {
 					continue
 				}
 				if err == nil {
@@ -147,7 +150,23 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 			active[account]++
 			running++
 			admission := context.WithValue(life, providerWaitKey{}, waitUntil)
+			turn, waits := asks.turn(account, src.ID)
+			_, again := asks.next[account]
 			go func(src StreamSource, account string, serial bool) {
+				turnCtx := life
+				if waits {
+					var err error
+					turnCtx, err = s.awaitTurn(life, c, src, turn)
+					if err == nil {
+						restoreProbe(steadyProbeBudget)
+					} else if !errors.Is(err, ErrProviderBusy) {
+						results <- result{src: src, account: account, err: err}
+						return
+					}
+				}
+				ask := turnOf(turnCtx)
+				var err error
+				defer func() { ask.end(fullFor(err)) }()
 				started := time.Now()
 				var link *steadyLink
 				var sourceOpenElapsed, probeElapsed, pictureElapsed, startBudget time.Duration
@@ -159,7 +178,7 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 						results <- result{src: src, account: account, err: core.ErrNotAvailable}
 					}
 				}()
-				err := func() error {
+				err = func() error {
 					beforeOpen := remainingProbe()
 					openBudget := beforeOpen
 					// Up to three inputs keep the full probe window. Larger
@@ -169,6 +188,9 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 					}
 					openCtx, stopOpen := context.WithTimeout(life, openBudget)
 					opened := time.Now()
+					if ask != nil {
+						openCtx = context.WithValue(openCtx, lineTurnKey{}, ask)
+					}
 					var err error
 					link, err = s.linkSteadySourceWithState(openCtx, c, src, "broadcast-"+c.ID+"-admit-"+randomID(), s.latencyPolicy().TargetLatency()+s.latencyPolicy().SegmentDuration(), direct, manifest, admission)
 					sourceOpenElapsed += time.Since(opened)
@@ -178,6 +200,7 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 					}
 					restoreProbe(min(beforeOpen, remainingProbe()+link.admissionWait))
 					s.setInputAdmission(link.ss, true)
+					s.markStart(turnCtx, link.ss, again)
 					rem := remainingProbe()
 					paceStarted := time.Now()
 					paceWait, err := s.paceSessionInput(life, link.ss)
@@ -226,6 +249,7 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 					stopStart()
 					return err
 				}()
+				ask.end(fullFor(err))
 				s.logger().Debug("live admission input finished", "channel", c.ID, "input", src.ID, "elapsed", time.Since(started), "source_open_elapsed", sourceOpenElapsed, "probe_elapsed", probeElapsed, "first_picture_elapsed", pictureElapsed, "success", err == nil)
 				results <- result{src: src, account: account, link: link, info: info, startBudget: startBudget, err: err, gaveWay: gaveWay, last: last,
 					sourceOpenElapsed: sourceOpenElapsed, probeElapsed: probeElapsed, pictureElapsed: pictureElapsed}
@@ -254,8 +278,18 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 			pending = nil
 			continue
 		}
+		if len(candidates) == 1 && r.err == nil && r.info != nil && len(r.info.Streams) > 0 {
+			// Without sound or without a picture it plays the direct way, and goes on
+			// with this connection.
+			s.setInputAdmission(r.link.ss, false)
+			winner = &steadyAdmission{link: r.link, info: r.info}
+			cancel()
+			continue
+		}
 		ours := false
+		var grant *inputGrant
 		if r.link != nil && r.err != nil {
+			grant = s.sessionGrant(r.link.ss)
 			h, known := s.inputHealth(r.link.ss)
 			ours = known && h.sending() && endedByOurLimit(Diagnose("source_start", r.err), len(candidates) == 1)
 		}
@@ -263,6 +297,29 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 		lastTried = lastTried || r.last
 		if r.gaveWay && !r.last && unseen == nil {
 			unseen = &r.src
+		}
+		if unseen == nil && !r.gaveWay && r.err != nil {
+			if again, soon := s.askLineAgain(ctx, asks, c, r.src, r.err); again {
+				s.logger().Info("live admission refused while a line is closing; asking again", append(Diagnose("source_start", r.err).LogAttrs(), "channel", c.ID, "input", r.src.ID, "in", time.Until(asks.next[r.account].at))...)
+				restoreProbe(steadyProbeBudget)
+				if soon {
+					pending = append([]StreamSource{r.src}, pending...)
+				} else {
+					pending = append(pending, r.src)
+				}
+				continue
+			}
+			if _, over := asks.over[r.account]; over {
+				// The others of this account that had an answer wait for the same line.
+				pending = slices.DeleteFunc(pending, func(src StreamSource) bool {
+					same := cmp.Or(src.AuthSourceID, c.SourceID) == r.account && asks.skips(r.account, src.ID)
+					if same {
+						left.Add(-1)
+						failures = append(failures, inputFailure(src.ID, r.err))
+					}
+					return same
+				})
+			}
 		}
 		if !r.gaveWay && (r.err == nil || !errors.Is(r.err, ErrProviderBusy) || waited) {
 			left.Add(-1)
@@ -296,11 +353,16 @@ func (s *Service) raceSteadyInputsSeed(ctx context.Context, c Channel, candidate
 				return same
 			})
 		}
+		r.err = s.lineInUse(ctx, c, r.src, r.err)
 		// A fault says more of the channel than an input that is only full.
 		if busy := errors.Is(r.err, ErrProviderBusy); !busy || !faulty {
 			last, faulty = r.err, !busy
 		}
-		failures = append(failures, inputFailure(r.src.ID, r.err))
+		failure := inputFailure(r.src.ID, r.err)
+		if grant != nil {
+			grant.early.record(&failure, Diagnose("source_start", r.err))
+		}
+		failures = append(failures, failure)
 		if !ours && !errors.Is(r.err, ErrProviderBusy) && !errors.Is(r.err, ErrProviderPaced) && !errors.Is(r.err, ErrProviderAccountInactive) && life.Err() == nil {
 			s.recordSourceHealth(c.ID, r.src, r.err, false)
 		}
@@ -369,7 +431,18 @@ func (s *Service) setInputAdmission(ss *session, admitting bool) {
 	g := s.inputRelay.bySess[ss]
 	s.inputRelay.mu.Unlock()
 	if g != nil {
+		if admitting {
+			// Both the probe and the retained steady link can join a
+			// stalled tap before the planner installs its decoder.
+			ss.mu.Lock()
+			g.backupWaiting.Store(hasAccountBackup(ss.info.Channel, g.histSrc))
+			ss.mu.Unlock()
+		}
 		g.admitting.Store(admitting)
+		if !admitting { // the start is over
+			g.starting.Store(false)
+			g.lineBusy.Store(false)
+		}
 	}
 }
 

@@ -146,17 +146,10 @@ type exportPass struct {
 	moved   int // promoted to browsable
 }
 
-func exportKinds(tv bool, cfg config.Catalog) []tmdb.ExportKind {
+func exportKinds(tv bool) []tmdb.ExportKind {
 	kinds := []tmdb.ExportKind{tmdb.ExportMovies}
 	if tv {
 		kinds = []tmdb.ExportKind{tmdb.ExportTV}
-	}
-	if cfg.IncludeAdult {
-		if tv {
-			kinds = append(kinds, tmdb.ExportAdultTV)
-		} else {
-			kinds = append(kinds, tmdb.ExportAdultMovies)
-		}
 	}
 	return kinds
 }
@@ -191,7 +184,7 @@ func (c *Catalog) runExportPass(ctx context.Context, tv bool) (*exportPass, erro
 	pw := &popWriter{c: c}
 	var crossed []core.RatingKey
 	const progressRows = 4096
-	for i, kind := range exportKinds(tv, cfg) {
+	for i, kind := range exportKinds(tv) {
 		info, err := c.exports.Each(ctx, kind, func(row tmdb.ExportRow) error {
 			res.rows++
 			if res.rows%progressRows == 0 {
@@ -200,11 +193,14 @@ func (c *Catalog) runExportPass(ctx context.Context, tv bool) (*exportPass, erro
 					p.ExportRows += progressRows
 				})
 			}
-			if row.Video && !includeVideoReleases {
-				res.video++
+			if row.Adult {
+				if stored.find(row.ID) >= 0 {
+					c.TMDBHidden(ctx, titleKey(tv, row.ID), true, nil)
+				}
 				return nil
 			}
-			if (row.Adult || kind == tmdb.ExportAdultMovies || kind == tmdb.ExportAdultTV) && !cfg.IncludeAdult {
+			if row.Video && !includeVideoReleases {
+				res.video++
 				return nil
 			}
 			if j := stored.find(row.ID); j >= 0 {
@@ -229,11 +225,6 @@ func (c *Catalog) runExportPass(ctx context.Context, tv bool) (*exportPass, erro
 			if i == 0 && errors.Is(err, tmdb.ErrExportUnavailable) {
 				c.log.Warn("catalog: TMDB daily export unavailable; walking /discover", "kind", kind, "err", err)
 				return nil, errNoExport
-			}
-			if errors.Is(err, tmdb.ErrExportUnavailable) {
-				// The adult list is optional for a day: its titles wait.
-				c.log.Warn("catalog: TMDB daily export unavailable", "kind", kind, "err", err)
-				continue
 			}
 			return nil, fmt.Errorf("catalog: read %s export: %w", kind, err)
 		}

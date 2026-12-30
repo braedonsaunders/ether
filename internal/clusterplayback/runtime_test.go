@@ -189,6 +189,15 @@ func (s *fixtureSession) EncoderErr() error {
 }
 func (s *fixtureSession) EncoderRetirement() core.EncoderRetirement { return s }
 
+type conversionFixtureResolver struct{ fixtureResolver }
+
+func (r conversionFixtureResolver) Resolve(ctx context.Context, q core.ResolveRequest) (*core.Resolution, error) {
+	if q.Client.ClientID == "no-converter" {
+		return nil, core.ErrVideoTranscodingDisabled
+	}
+	return r.fixtureResolver.Resolve(ctx, q)
+}
+
 func TestSourceWorkerDeliveryAndExactRetirement(t *testing.T) {
 	fixtureStarted := time.Now()
 	db := openFixtureDB(t)
@@ -200,7 +209,7 @@ func TestSourceWorkerDeliveryAndExactRetirement(t *testing.T) {
 		t.Fatal(e)
 	}
 	encoder := &fixtureEncoder{}
-	manager, e := playback.New(playback.Deps{Catalog: fixtureCatalog{}, Resolver: fixtureResolver{}, Engine: fixtureEngine{}, Transcoder: encoder, SelectProfile: func(core.ClientCaps, *core.User, string) core.QualityProfile { return core.QualityProfile{} }}, config.Defaults(t.TempDir()), playback.Options{SessionSurface: func(surface string) string {
+	manager, e := playback.New(playback.Deps{Catalog: fixtureCatalog{}, Resolver: conversionFixtureResolver{}, Engine: fixtureEngine{}, Transcoder: encoder, SelectProfile: func(core.ClientCaps, *core.User, string) core.QualityProfile { return core.QualityProfile{} }}, config.Defaults(t.TempDir()), playback.Options{SessionSurface: func(surface string) string {
 		if surface == "plex" {
 			return ""
 		}
@@ -928,8 +937,11 @@ func testPreparationFailures(t *testing.T, ctx context.Context, front, source *R
 		viewer int64
 		exact  bool
 		client string
-	}{{"denied-before-acquire", 777, false, "denied-client"}, {"invalid-exact-before-acquire", 9, true, "invalid-client"}, {"error-with-life", 9, false, "owned-error-client"}} {
+	}{{"no-converter", 9, false, "no-converter"}, {"denied-before-acquire", 777, false, "denied-client"}, {"invalid-exact-before-acquire", 9, true, "invalid-client"}, {"error-with-life", 9, false, "owned-error-client"}} {
 		_, life, err := remote.PrepareSurfaceSource(ctx, &core.User{ID: test.viewer}, core.MovieKey(1), core.ClientCaps{ClientID: test.client}, "", test.exact)
+		if test.client == "no-converter" && !errors.Is(err, core.ErrVideoTranscodingDisabled) {
+			t.Errorf("conversion reason lost in transit: %v", err)
+		}
 		if err == nil || life == nil {
 			t.Fatalf("%s did not retain error lifetime: %v", test.name, err)
 		}

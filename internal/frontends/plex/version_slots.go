@@ -288,6 +288,7 @@ func (s *Server) slotMedia(ctx context.Context, pr *Request, t *frontend.Title, 
 		(savedMedia == 0 || savedMedia == int64(t.Key)) &&
 		len(versions) > 0 && versions[0].Release.ID != resumedRel.ID &&
 		detailTrackRank(versions[0].Info) == detailTracksVerified {
+		pr.detailShowsAnother = pr.detailShowsAnother || pr.versionItemKey == t.Key
 		hasResumed = false
 		info = frontend.MediaInfo{Estimated: true}
 		slotInfo = info

@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/retryafter"
 )
 
 type ProviderErrorCode string
@@ -118,7 +120,7 @@ func providerResponseError(provider string, resp *http.Response, data []byte, no
 
 func dailyLimitRetryAt(header http.Header, now time.Time) time.Time {
 	reset, _ := strconv.ParseInt(header.Get("X-RateLimit-Reset"), 10, 64)
-	if end := time.Unix(reset, 0); end.After(now) {
+	if end := retryafter.Epoch(reset); end.After(now) {
 		return end
 	}
 	if end := retryAfter(header, now); end.After(now) {

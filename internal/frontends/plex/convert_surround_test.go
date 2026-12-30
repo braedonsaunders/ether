@@ -1,11 +1,15 @@
 package plex
 
 import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 func TestConvertSurroundAudioPlexAndroidMobile(t *testing.T) {
@@ -170,7 +174,7 @@ func TestAndroidMDEDecisionSurroundAudio(t *testing.T) {
 			f.srv.setTranscoder(&realDecider{f.trans})
 			f.playback.resolution = tc.source
 			if tc.stalled {
-				f.srv.starts.Remember(surroundHintKey(&Request{User: &ownerUser, ClientID: "android-client"}), f.srv.now())
+				f.srv.starts.Remember(frontend.StartHintKey{UserID: ownerUser.ID, ClientID: "android-client", Key: fightClub.Key}, frontend.StartStereo, f.srv.now())
 			}
 			channels := tc.channels
 			if channels == 0 {
@@ -229,6 +233,81 @@ func TestAndroidMDEDecisionSurroundAudio(t *testing.T) {
 			}
 			if tc.uhd && tc.wantAudio == "eac3" && audio["channels"] != float64(6) {
 				t.Fatalf("want E-AC-3 5.1, got %v", audio)
+			}
+		})
+	}
+}
+
+func TestStereoReplayCoversBothPlans(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	f.srv.starts.Remember(frontend.StartHintKey{UserID: ownerUser.ID, ClientID: "app", Key: fightClub.Key}, frontend.StartStereo, f.srv.now())
+	for _, want := range []bool{true, false} {
+		pr := &Request{User: &ownerUser, ClientID: "app"}
+		r := httptest.NewRequest("GET", "/video/:/transcode/universal/decision?path=/library/metadata/"+fightClub.Key.String(), nil)
+		r = r.WithContext(withRequest(t.Context(), pr))
+		first, err := f.srv.parseStartRequest(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second, err := f.srv.parsePlayRequest(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first.sourceSelectionCaps().SegmentedSurroundOff != want || second.caps.SegmentedSurroundOff != want {
+			t.Fatalf("stereo fallback before and after admission = %v, %v, want %v", first.sourceSelectionCaps().SegmentedSurroundOff, second.caps.SegmentedSurroundOff, want)
+		}
+	}
+}
+
+// An app that sends no playback id keeps the promised sound for the one play,
+// seeks included. Its next play begins anew.
+func TestStereoReplayEndsWithItsPlay(t *testing.T) {
+	const query = "path=/library/metadata/%s&protocol=hls&directPlay=0&directStream=1"
+	for _, next := range []string{"seeks", "stops and starts again", "asks for a decision again"} {
+		t.Run(next, func(t *testing.T) {
+			f := newFixture()
+			defer f.srv.Close()
+			q := fmt.Sprintf(query, fightClub.Key)
+			headers := []string{"X-Plex-Client-Identifier", "app"}
+			ask := func(what string) {
+				t.Helper()
+				if rec := f.get(t, "/video/:/transcode/universal/"+what+"?"+q, headers...); rec.Code != http.StatusOK {
+					t.Fatalf("%s: %d %s", what, rec.Code, rec.Body)
+				}
+			}
+			promised := func() bool {
+				t.Helper()
+				entry, ok := f.srv.transcodes.get(sanitizeSessionID("app-" + fightClub.Key.String()))
+				if !ok {
+					t.Fatal("no play")
+				}
+				return entry.requested.startFallback != 0 && entry.caps.SegmentedSurroundOff
+			}
+			f.srv.starts.Remember(frontend.StartHintKey{UserID: ownerUser.ID, ClientID: "app", Key: fightClub.Key}, frontend.StartStereo, f.srv.now())
+			ask("decision")
+			ask("start.m3u8")
+			if !promised() {
+				t.Fatal("the replay did not get what it was promised")
+			}
+			switch next {
+			case "seeks":
+				q += "&offset=600"
+				ask("start.m3u8")
+			case "stops and starts again":
+				f.get(t, "/:/timeline?state=stopped&time=1000&duration=60000&key=/library/metadata/"+fightClub.Key.String()+"&ratingKey="+fightClub.Key.String(), headers...)
+				ask("start.m3u8") // a late one, which gets an ended playlist
+				if left := f.srv.transcodes.ids(); len(left) != 0 {
+					t.Errorf("the stop left %q", left)
+				}
+				ask("decision")
+				ask("start.m3u8")
+			default:
+				ask("decision")
+				ask("start.m3u8")
+			}
+			if got := promised(); got != (next == "seeks") {
+				t.Errorf("the promise still holds: %v", got)
 			}
 		})
 	}

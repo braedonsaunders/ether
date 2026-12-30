@@ -90,6 +90,26 @@ func TestASaveWaitsForTheDatabase(t *testing.T) {
 	}
 }
 
+func TestSaveStillWaitsAtHeldGateWithMedia(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		outage := NewDatabaseOutage()
+		outage.SetMedia(func(http.Handler, http.ResponseWriter, *http.Request) bool { return false })
+		gate := &Gate{Tracker: NewTracker("", nil), DatabaseOutage: func() *DatabaseOutage { return outage }}
+		gate.Open(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }))
+		gate.Hold()
+		outage.SetReachable(false)
+		time.AfterFunc(saveWait+time.Second, func() {
+			outage.SetReachable(true)
+			gate.Release()
+		})
+		w := httptest.NewRecorder()
+		gate.ServeHTTP(w, httptest.NewRequest("POST", "/ether/api/settings", nil))
+		if w.Code != 204 {
+			t.Fatalf("held save got %d", w.Code)
+		}
+	})
+}
+
 // No more than so many saves wait at a time, and one whose app has gone makes room at once.
 func TestSavesThatWaitAreCounted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

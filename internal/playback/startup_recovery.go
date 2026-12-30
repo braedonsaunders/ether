@@ -21,7 +21,7 @@ const (
 func (s *session) resetStartupDeliveryLocked() {
 	s.startupDeliveryEpoch++
 	s.startupDeliveryInterrupted = false
-	s.outputViewing = outputViewingClock{}
+	s.outputViewing = viewingClock{}
 }
 
 func (s *session) startupDeliveryActiveLocked() bool {

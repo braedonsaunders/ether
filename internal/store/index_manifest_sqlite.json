@@ -431,6 +431,7 @@
 {"name":"livetv_guide_generations_source","table":"livetv_guide_generations","def":"ON livetv_guide_generations(source_id, active)"},
 {"name":"livetv_numbers_seen","table":"livetv_numbers","def":"ON livetv_numbers(seen_ms)"},
 {"name":"livetv_personal_latest","table":"livetv_personal","def":"ON livetv_personal(viewer_id,channel_id,built_at DESC)"},
+{"name":"livetv_reminder_channels","table":"livetv_reminders","def":"ON livetv_reminders(expires_ms,channel_id,viewer_id)"},
 {"name":"livetv_home_virtual_time","table":"livetv_search_virtual","def":"ON livetv_search_virtual(viewer_id,start_ms,channel_id,end_ms)"},
 {"name":"livetv_search_virtual_channel","table":"livetv_search_virtual","def":"ON livetv_search_virtual(channel_id,viewer_id,start_ms,end_ms)"},
 {"name":"livetv_source_history_updated_key","table":"livetv_source_history","def":"ON livetv_source_history(updated_ms, key)"},

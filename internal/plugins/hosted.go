@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"path"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -1055,7 +1056,39 @@ func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessa
 	}
 }
 
+var addressRe = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"<>]+`)
+
+// RedactAddresses cuts every address in an error's text to its scheme and
+// host. A link's path and query can carry a signature or a key, sometimes
+// another plugin's, so no plugin is told them.
+func RedactAddresses(text string) string {
+	return addressRe.ReplaceAllStringFunc(text, func(address string) string {
+		scheme, rest, _ := strings.Cut(address, "://")
+		end := strings.IndexAny(rest, "/?#")
+		if end < 0 {
+			end = len(rest)
+		}
+		host := rest[:end]
+		if at := strings.LastIndex(host, "@"); at >= 0 {
+			host = host[at+1:]
+		}
+		if end < len(rest) {
+			host += "/…"
+		}
+		return scheme + "://" + host
+	})
+}
+
+// redactedError is an error as a plugin may read it; errors.Is still works.
+type redactedError struct{ error }
+
+func (e redactedError) Error() string { return RedactAddresses(e.error.Error()) }
+func (e redactedError) Unwrap() error { return e.error }
+
 func mapHostError(err error) error {
+	if err != nil && RedactAddresses(err.Error()) != err.Error() {
+		err = redactedError{err}
+	}
 	var fault *wasm.Fault
 	var input *CollectionInputError
 	var valid *ValidationError
@@ -1096,6 +1129,8 @@ func mapHostError(err error) error {
 			}
 		}
 		return f
+	case errors.Is(err, ErrJobsBusy):
+		return &wasm.Fault{Code: "jobs_busy", Message: core.JobsBusyMessage(err), RetryAfterSec: int64(core.JobsBusyRetrySeconds(err, 5))}
 	case errors.Is(err, context.DeadlineExceeded):
 		return &wasm.Fault{Code: string(wasm.StatusTimeout), Message: "host call timed out"}
 	default:

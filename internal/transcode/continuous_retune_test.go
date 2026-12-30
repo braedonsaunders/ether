@@ -91,27 +91,28 @@ func TestRetuneRequestsAreAlwaysAnswered(t *testing.T) {
 }
 
 // A real encoder lowers its bitrate, and raises it again, without losing a
-// segment, a picture or its slot, or changing size. Each run decodes alone with its own init section.
+// segment, a picture or its slot. Each run decodes alone with its own init section.
 func TestContinuousRetuneRealFFmpeg(t *testing.T) {
-	t.Run("finishes in time", func(t *testing.T) { retuneRealFFmpeg(t, 30, false) })
-	t.Run("half of 50 pictures", func(t *testing.T) { retuneRealFFmpeg(t, 50, false) })
+	t.Run("finishes in time", func(t *testing.T) { retuneRealFFmpeg(t, 30, false, 360) })
+	t.Run("half of 50 pictures", func(t *testing.T) { retuneRealFFmpeg(t, 50, false, 360) })
+	t.Run("smaller picture", func(t *testing.T) { retuneRealFFmpeg(t, 50, false, 240) })
 	t.Run("too busy to finish", func(t *testing.T) {
 		defer func(d time.Duration) { continuousDrain = d }(continuousDrain)
 		continuousDrain = time.Nanosecond
-		retuneRealFFmpeg(t, 30, true)
+		retuneRealFFmpeg(t, 30, true, 360)
 	})
 }
 
 // An encoder cut off early goes on from its first missing segment. When the lower
 // step has not finished one yet, the next change takes its place: both name the
 // same segment, and viewers never see the lower step.
-func retuneRealFFmpeg(t *testing.T, fps int, cutOff bool) {
+func retuneRealFFmpeg(t *testing.T, fps int, cutOff bool, lower int) {
 	e := newRealEnv(t, WithoutHWDetection())
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	format := RawFormat{Width: 640, Height: 360, FPSNum: fps, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
-	high := RetuneStep{BitrateKbps: 1200}
-	low := RetuneStep{BitrateKbps: 500, Faster: true}
+	high := RetuneStep{BitrateKbps: 1200, Work: ChannelWork{Height: 360}}
+	low := RetuneStep{BitrateKbps: 500, Faster: true, Work: ChannelWork{Height: lower}}
 	encoder, err := e.m.StartEncoder(ctx, EncoderRequest{Source: format, SegmentDuration: time.Second, DVRWindow: time.Minute, Decision: core.Decision{VideoCodec: "h264", AudioCodec: "aac", MaxHeight: 360, BitrateKbps: high.BitrateKbps}})
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +182,11 @@ func retuneRealFFmpeg(t *testing.T, fps int, cutOff bool) {
 	}
 	for n, id := range order {
 		f, ok := enc.index.Generation(id)
-		if !ok || f.Height != 360 || f.Bandwidth != bandwidths[n] || !f.Start.Equal(runs[id][0].Start) {
+		height := 360
+		if n == 1 && len(order) == 3 {
+			height = lower
+		}
+		if !ok || f.Height != height || f.Bandwidth != bandwidths[n] || !f.Start.Equal(runs[id][0].Start) {
 			t.Fatalf("run %d: %+v", n, f)
 		}
 		w := httptest.NewRecorder()
@@ -268,6 +273,13 @@ func TestALighterStepHalvesThePicturesOnACardToo(t *testing.T) {
 				Decision: core.Decision{VideoCodec: "h264", AudioCodec: "aac", MaxHeight: 1080, BitrateKbps: 6000}, SegmentDuration: 2 * time.Second, LiveSource: true}
 			filters := func() []string {
 				args := m.continuousEncodeArgsAt(r, socks, "http://127.0.0.1:9999/seg", 0, 0, accel)
+				rate := fps
+				if r.faster && fps > 30 {
+					rate /= 2
+				}
+				if argValue(args, "-g") != strconv.Itoa(rate*2) || argValue(args, "-ar") != "48000" || argValue(args, "-force_key_frames") == "" {
+					t.Fatalf("cut or audio clock changed for %d fps: %v", rate, args)
+				}
 				return strings.Split(args[slices.Index(args, "-vf")+1], ",")
 			}
 			full := filters()

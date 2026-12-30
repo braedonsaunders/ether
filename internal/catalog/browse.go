@@ -549,18 +549,22 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 	// A title-sorted page probes a positive studio filter per row instead of
 	// enumerating every matching title; the total (above) keeps the
 	// studio-index-driven IN-list form.
+	fewOfStudio := false
 	if resolvedStudios == nil {
-		pageWhere = c.studioProbe(ctx, pageWhere, q.Filter)
+		pageWhere, fewOfStudio = c.studioProbe(ctx, pageWhere, q.Filter)
 	}
 	keysetHint := c.browseIndexHint(q.Filter)
 	withoutLast := false
-	if keysetHint == "" && q.Filter.IncludeKeys == nil && (indexedClientPage || manyWithout(q) && wholeType(q.Filter)) {
+	// The few titles of a small studio are found by the studio and sorted. An index
+	// named here would lead through the whole library, up to its end when the studio
+	// has less than a page.
+	if keysetHint == "" && !fewOfStudio && q.Filter.IncludeKeys == nil && (indexedClientPage || manyWithout(q) && wholeType(q.Filter)) {
 		if index := plexClientCoverIndex(q); index != "" {
 			keysetHint = c.indexedBy(index)
 			withoutLast = manyWithout(q) && c.readsInOrder(index)
 		}
 	}
-	if keysetHint == "" && q.Sort == core.SortTitle && !q.SortLastViewed && len(q.SecondarySorts) == 0 && q.Filter.IncludeKeys == nil &&
+	if keysetHint == "" && !fewOfStudio && q.Sort == core.SortTitle && !q.SortLastViewed && len(q.SecondarySorts) == 0 && q.Filter.IncludeKeys == nil &&
 		slices.Contains(conditions, "t.adult=0") && (titleUnionScopes{scopes: []titleUnionCountScope{{filter: q.Filter}}}).walkable() {
 		// By name: without it a title that somebody plays, or a library with sources, had
 		// SQLite find every title through other indexes and sort them.
@@ -721,7 +725,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		}
 		latestWhere := strings.Join(latestConds, " AND ")
 		if resolvedStudios == nil {
-			latestWhere = c.studioProbe(ctx, latestWhere, q.Filter)
+			latestWhere, _ = c.studioProbe(ctx, latestWhere, q.Filter)
 		}
 		// A known date added excludes titles released after now. A
 		// series' date added is its latest aired episode, or its premiere,
@@ -1938,8 +1942,9 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 	}
 	if f.MaxContentRating != "" {
 		if level := contentrating.EnforceLevelOf(f.MaxContentRating); level != contentrating.Unrated {
-			conds = append(conds, "t.content_rating_rank>0 AND t.content_rating_rank<=?")
-			args = append(args, int(level))
+			sql, vals := store.RatingRankSQL(store.DialectOf(c.db), "<=", int(level))
+			conds = append(conds, sql)
+			args = append(args, vals...)
 			if f.SaferPlexRating && c.saferRating != nil {
 				overlaySQL, overlayArgs := c.saferRating.HideExceeding("t.key", int(level))
 				conds = append(conds, overlaySQL)
@@ -1951,8 +1956,9 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 	}
 	if f.MinContentRating != "" {
 		if level := contentrating.EnforceLevelOf(f.MinContentRating); level != contentrating.Unrated {
-			conds = append(conds, "t.content_rating_rank>0 AND t.content_rating_rank>=?")
-			args = append(args, int(level))
+			sql, vals := store.RatingRankSQL(store.DialectOf(c.db), ">=", int(level))
+			conds = append(conds, sql)
+			args = append(args, vals...)
 		} else {
 			conds = append(conds, "0=1")
 		}

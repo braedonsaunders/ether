@@ -27,7 +27,7 @@ func (c *Catalog) AllowsLocalTitleRanks(ctx context.Context, f core.Filter, view
 // membership and policy. A matched file supplies release admission; cached
 // titles still go through the adult and season checks.
 func (c *Catalog) CachedAdmittedLocalTitles(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
-	return c.cachedProjectedTitles(ctx, keys, c.visibleLocalTitle)
+	return c.cachedProjectedTitles(ctx, keys, func(t *core.Title) bool { return c.visibleLocalTitle(ctx, t) })
 }
 
 // LocalLibraryTitles checks local membership and browse policy for a set of

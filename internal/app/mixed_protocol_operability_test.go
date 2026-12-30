@@ -150,7 +150,7 @@ func (t *operabilityTranscoder) StartHLS(_ context.Context, req core.HLSRequest)
 	if id == "" {
 		id = "hls"
 	}
-	s := &operabilityHLS{id: id, lease: req.InputLease}
+	s := &operabilityHLS{id: id, source: req.ActivitySourceID, lease: req.InputLease}
 	if req.Protocol == core.ProtocolHTTP {
 		t.live[id] = &operabilityHTTP{operabilityHLS: s}
 	} else {
@@ -187,9 +187,15 @@ func (t *operabilityTranscoder) starts() int {
 	return t.start
 }
 
+func (t *operabilityTranscoder) OwnsPlexExecution(id, playID string) bool {
+	hs, _ := t.Session(id)
+	s, ok := hs.(*operabilityHLS)
+	return ok && playID != "" && s.source == playID
+}
+
 type operabilityHLS struct {
-	id    string
-	lease core.EncoderInputLease
+	id, source string
+	lease      core.EncoderInputLease
 }
 
 func (s *operabilityHLS) ID() string { return s.id }
@@ -262,12 +268,13 @@ func TestMixedProtocolOperability(t *testing.T) {
 	}
 	var logs strings.Builder
 	a, err := New(ctx, Options{
-		DataDir:           dir,
-		Logger:            slog.New(slog.NewTextHandler(&logs, nil)),
-		FixtureMedia:      media,
-		FixtureTranscoder: budget,
-		plextvHTTP:        &http.Client{Transport: fakePlexTVTransport{}},
-		diskUsage:         func() (int64, int64, error) { return 1 << 40, 1 << 39, nil },
+		fixtureEphemeralFrontendPorts: true,
+		DataDir:                       dir,
+		Logger:                        slog.New(slog.NewTextHandler(&logs, nil)),
+		FixtureMedia:                  media,
+		FixtureTranscoder:             budget,
+		plextvHTTP:                    &http.Client{Transport: fakePlexTVTransport{}},
+		diskUsage:                     func() (int64, int64, error) { return 1 << 40, 1 << 39, nil },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -642,8 +649,10 @@ func TestMixedProtocolOperability(t *testing.T) {
 		if budget.starts() != 2 {
 			t.Fatalf("emby started another transcode: %d", budget.starts())
 		}
-		if got := media.opensOf(media.relID); got != opensBefore+1 {
-			t.Fatalf("source opens = %d, want %d (%v)", got, opensBefore+1, media.opens)
+		// The Emby page of the title just watched prepares it, and the plays can go on
+		// with what that opened. They never open it more than once between them.
+		if got := media.opensOf(media.relID); got == 0 || got > opensBefore+1 {
+			t.Fatalf("source opens = %d, want at most %d (%v)", got, opensBefore+1, media.opens)
 		}
 		pins := a.cache.Pins()
 		if len(pins) != 1 || pins[media.relID] == nil {

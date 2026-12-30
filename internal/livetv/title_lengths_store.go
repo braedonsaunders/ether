@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -337,8 +338,13 @@ func (s *Service) titleFacts(ctx context.Context) (map[core.RatingKey]titleFact,
 		}
 		fact := out[core.RatingKey(key)]
 		if d := time.Duration(length) * time.Millisecond; what == factRests {
+			// Older numeric notes also counted database errors and timeouts.
+			count, ok := strings.CutPrefix(note, "checked:")
+			if !ok {
+				continue
+			}
 			fact.rests = time.UnixMilli(length)
-			fact.failed, _ = strconv.Atoi(note)
+			fact.failed, _ = strconv.Atoi(count)
 		} else if what == factVoice {
 			fact.voice, fact.copy = d, note
 		} else {
@@ -398,7 +404,7 @@ func (s *Service) restTitle(ctx context.Context, known map[core.RatingKey]titleF
 	known[key] = fact
 	_, err := s.o.DB.ExecContext(ctx, `INSERT INTO livetv_title_lengths(channel_id,title_key,from_ms,length_ms,note) VALUES('',?,?,?,?)
 		ON CONFLICT(channel_id,title_key,from_ms) DO UPDATE SET length_ms=excluded.length_ms,note=excluded.note`,
-		int64(key), factRests, fact.rests.UnixMilli(), strconv.Itoa(fact.failed))
+		int64(key), factRests, fact.rests.UnixMilli(), "checked:"+strconv.Itoa(fact.failed))
 	return err
 }
 

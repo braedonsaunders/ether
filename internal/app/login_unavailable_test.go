@@ -9,12 +9,63 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/plugins/signinwire"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestAppLoginAdmissionReportsTheActualFailure(t *testing.T) {
+	f := newAppSignIn(t)
+	sub := f.a.EventBus().Subscribe(events.SubscriptionOptions{Patterns: []string{events.EventAuthLoginFailed}})
+	t.Cleanup(sub.Unsubscribe)
+	now := func() time.Time { return time.Unix(1800000000, 0) }
+	closed := store.OpenTest(t)
+	away, _ := identity.NewLoginLimiter(closed, time.Minute, 1, 1, now)
+	_ = closed.Close()
+	limited, _ := identity.NewLoginLimiter(f.a.db, time.Minute, 1, 1, now)
+	ip := netip.MustParseAddr("198.51.100.44")
+	if ok, err := limited.Allow(t.Context(), "alice", ip); err != nil || !ok {
+		t.Fatalf("prime the limiter: %v %v", ok, err)
+	}
+	known := frontend.WithClientIP(t.Context(), ip)
+	for _, method := range []string{"password", "plex"} {
+		for _, row := range []struct {
+			reason string
+			ctx    context.Context
+			limit  *identity.LoginLimiter
+			want   error
+		}{
+			{"client_address_unknown", t.Context(), limited, core.ErrUnauthorized},
+			{"unavailable", known, away, frontend.ErrIdentityUnavailable},
+			{"rate_limited", known, limited, frontend.ErrRateLimited},
+		} {
+			t.Run(method+"/"+row.reason, func(t *testing.T) {
+				s := surfaceIdentity{app: f.a, surface: "jellyfin", users: f.a.users, local: f.local, grants: f.here, login: row.limit}
+				var err error
+				if method == "password" {
+					_, err = s.SignIn(row.ctx, "alice", "correct-password-12", core.Device{})
+				} else {
+					_, err = s.SignInWithPlex(row.ctx, "unused-token", core.Device{})
+				}
+				if !errors.Is(err, row.want) {
+					t.Errorf("sign-in returned %v, want %v", err, row.want)
+				}
+				select {
+				case event := <-sub.C():
+					p := decodePayload[events.AuthLoginFailedPayload](t, event)
+					if p.Reason != row.reason || p.Method != method {
+						t.Fatalf("reported %s/%s, want %s/%s", p.Method, p.Reason, method, row.reason)
+					}
+				default:
+					t.Fatal("sign-in failure was not reported")
+				}
+			})
+		}
+	}
+}
 
 // appSignIn signs alice in to an app. The sign-ins are stored in a database of
 // their own while away is set, and that one is closed.

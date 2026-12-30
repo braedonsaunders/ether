@@ -191,6 +191,9 @@ func (s *Service) DVRCreateSeriesForAiring(ctx context.Context, u *core.User, pr
 	}
 
 	d := s.recorder
+	if !d.renewOfflineClaims(ctx) {
+		return dvr.Rule{}, dvr.Job{}, "", core.ErrNotAvailable
+	}
 	if err := d.planner.RunViewer(ctx, u.ID); err != nil {
 		return dvr.Rule{}, dvr.Job{}, "", err
 	}

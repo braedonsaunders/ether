@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
@@ -211,7 +212,34 @@ func TestSeasonPageNeverSubstitutesAnotherSeason(t *testing.T) {
 	if wrong.Code != 200 || !strings.Contains(wrong.Body.String(), `"items":[]`) || strings.Contains(wrong.Body.String(), "Later") {
 		t.Fatalf("foreign season %d %s", wrong.Code, wrong.Body.String())
 	}
-	failed := mount(frontendtest.Experience{ChildrenFunc: func(context.Context, *frontend.Viewer, frontend.Device, frontend.RatingKey, frontend.ItemQuery) (core.Page, error) {
+	for _, tc := range []struct {
+		name  string
+		delay time.Duration
+	}{
+		{"stored season on slow database", 7 * time.Second},
+		{"rows still being written", 8 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := mount(frontendtest.Experience{ChildrenFunc: func(ctx context.Context, _ *frontend.Viewer, _ frontend.Device, _ frontend.RatingKey, _ frontend.ItemQuery) (core.Page, error) {
+					select {
+					case <-ctx.Done():
+						return core.Page{}, ctx.Err()
+					case <-time.After(tc.delay):
+					}
+					return core.Page{Items: []core.Title{{Key: core.EpisodeKey(91759, 1, 1), Type: core.TypeEpisode, Season: 1, Episode: 1, Title: "Ready"}}, Total: 1}, nil
+				}})
+				w := call(h, "/api/v2/catalog/series/"+id+"/seasons/1/episodes")
+				if w.Code != 200 || !strings.Contains(w.Body.String(), "Ready") {
+					t.Fatalf("slow season %d %s", w.Code, w.Body.String())
+				}
+			})
+		})
+	}
+	failed := mount(frontendtest.Experience{ChildrenFunc: func(ctx context.Context, _ *frontend.Viewer, _ frontend.Device, _ frontend.RatingKey, _ frontend.ItemQuery) (core.Page, error) {
+		if core.ColdPublicationWait(ctx) != 6*time.Second {
+			t.Error("missing bounded season wait")
+		}
 		return core.Page{}, errors.New("season unavailable")
 	}})
 	down := call(failed, "/api/v2/catalog/series/"+id+"/seasons/1/episodes")

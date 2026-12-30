@@ -21,8 +21,10 @@ import (
 )
 
 type decoderBuffer struct {
-	data  []byte
-	video *rawVideoBuffer
+	arrived time.Time
+	held    bool
+	data    []byte
+	video   *rawVideoBuffer
 }
 
 type continuousDecoder struct {
@@ -45,13 +47,24 @@ type continuousDecoder struct {
 	decodeUnsupported atomic.Bool
 	decodeDeviceFault atomic.Bool
 	videoStarved      atomic.Bool
+	newestVideo       atomic.Int64 // latest decoded picture, even if its stamp queue filled
+	firstVideo        time.Duration
+	pendingSound      []byte
+	trimmedSound      int64
+	stampDeadline     time.Time
+	lastSound         time.Time
+	catchUntil        time.Time
+	silentOpening     bool         // assembler only, until the first PCM tick
+	audioStart        atomic.Int64 // first audio frame's source PTS (ns), -1 until seen
 	// waitingSince is when the assembler began waiting for one stream (unix
 	// ns, 0 while not waiting); other is the queue of the stream it is not
 	// waiting for. Together they tell a starving stream from a quiet input.
-	audioStart   atomic.Int64 // first audio frame's source PTS (ns), -1 until seen
 	waitingSince atomic.Int64
-	awaySince    atomic.Int64       // since when sound has come without a picture going in
-	flowing      atomic.Int64       // how long the other stream has gone on arriving, 0 while it stands still
+	awaySince    atomic.Int64 // since when sound has come without a picture going in
+	flowing      atomic.Int64 // how long the other stream has gone on arriving, 0 while it stands still
+	liveInput    bool
+	interleave   []func()
+	sincePicture int                // distance to the previous retained picture during thinning
 	kept         [2][]decoderBuffer // taken out of a full queue to see whether more arrives
 	alone        *soundAlone        // goes on with the sound while the picture is away; assembler only
 	picturesIn   func() (PictureCount, bool)
@@ -66,7 +79,7 @@ type continuousDecoder struct {
 	lastPTS     atomic.Int64
 	// Queue depths for live diagnostics: picture timestamps parsed from
 	// stderr, raw pictures and raw sound read from ffmpeg's sockets.
-	ptsQ      chan time.Duration
+	ptsQ      chan livePictureStamp
 	vq, aq    chan decoderBuffer
 	ptsLines  atomic.Int64
 	assembled atomic.Int64
@@ -188,8 +201,9 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 	// One stamp per picture, parsed from showinfo. ffmpeg's filter thread runs
 	// ahead of the sockets by its own queues, so stamps may lead pictures by
 	// dozens; the queue holds far more than that.
-	pts := make(chan time.Duration, 4096)
-	d := &continuousDecoder{videoRoute: core.HWAccel{Name: AccelNone}, args: args, picturesIn: r.PicturesIn}
+	pts := make(chan livePictureStamp, 4096)
+	var gap time.Duration
+	d := &continuousDecoder{liveInput: r.Live, videoRoute: core.HWAccel{Name: AccelNone}, args: args, picturesIn: r.PicturesIn}
 	if library != nil {
 		d.libraryRoute = library.route
 	}
@@ -233,6 +247,9 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 		if !strings.Contains(line, "showinfo") && (strings.Contains(line, "rror") || strings.Contains(line, "Invalid data")) {
 			d.errorLines.Add(1)
 		}
+		if missing := liveVideoGap(line); missing > 0 {
+			gap = missing
+		}
 		for _, stamp := range liveLogStamps(line) {
 			if stamp.sound {
 				if at := stamp.at(1, 48000); at >= 0 {
@@ -245,10 +262,13 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 			// stalls ffmpeg itself (it cannot write its next line), and with it
 			// the pictures the assembler is waiting for: a deadlock that froze
 			// live channels every 25-45 s whenever stamps ran 16 ahead of pictures.
+			at := stamp.at(f.FPSDen, f.FPSNum)
+			d.newestVideo.Store(int64(at))
 			select {
-			case pts <- stamp.at(f.FPSDen, f.FPSNum):
+			case pts <- livePictureStamp{at, gap}:
 			default:
 			}
+			gap = 0
 		}
 	})
 	if e != nil {
@@ -300,6 +320,9 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 					frame.ReleaseVideo()
 					return
 				}
+				if video && r.Live {
+					b.arrived = time.Now()
+				}
 				d.reads[i].Add(1)
 				select {
 				case ch <- b:
@@ -325,17 +348,19 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 		defer frame.ReleaseVideo()
 		for {
 			d.stage.Store(1)
-			v, err := d.receive(p, vq, aq, watch && paired, liveVideoStarved)
+			v, err := d.receive(p, vq, aq, watch && (paired || d.silentOpening), liveVideoStarved)
 			if err != nil {
 				d.readErr = err
 				return
 			}
-			frame = RawFrame{Video: v.data, videoBuffer: v.video}
+			frame = RawFrame{Video: v.data, videoBuffer: v.video, HeldPicture: v.held}
 			stamp := time.Duration(0)
 			if r.Live {
 				d.stage.Store(2)
 				select {
-				case stamp = <-pts:
+				case picture := <-pts:
+					stamp = picture.at
+					fill.gap = picture.gap
 				case <-p.ctx.Done():
 					d.readErr = p.result()
 					return
@@ -372,11 +397,15 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 			}
 			a := alone.take()
 			alone.at = stamp
-			paired = true
+			paired = !d.silentOpening
 			frame.PCM, frame.SourcePTS, frame.SourcePTSValid = a, stamp, r.Live && stamp >= 0
 			out := []RawFrame{frame}
 			if r.Live {
-				out = fill.next(frame, time.Now())
+				at := time.Now()
+				if fill.synthetic && !v.arrived.IsZero() {
+					at = v.arrived
+				}
+				out = fill.next(frame, at)
 				d.fillSkipped.Store(int64(fill.skipped))
 				d.lastPTS.Store(int64(stamp))
 			}
@@ -422,7 +451,7 @@ func (m *Manager) continuousDecoderArgsFor(st *hardwareState, r DecoderRequest, 
 	// memory for the compositor; unsupported source codecs retain software decode.
 	if r.Live {
 		args = append(args, hardware.input...)
-	} else if st.hw.Name == AccelVideoToolbox && library == nil {
+	} else if st.hw.Name == AccelVideoToolbox && library == nil && !needsSoftwareFields(r.InputVideo) {
 		args = append(args, "-hwaccel", "videotoolbox")
 	}
 	if r.Live {
@@ -446,7 +475,9 @@ func (m *Manager) continuousDecoderArgsFor(st *hardwareState, r DecoderRequest, 
 		args = append(args, input...)
 	}
 	if r.Live {
-		videoFilter = liveVideoJumps(f, liveForwardJump(r, u)) + liveDecoderVideoFilter(f, hardware) + ","
+		videoFilter = liveVideoJumps(f, liveForwardJump(r, u)) + liveDecoderVideoFilter(f, hardware, r.InputVideo) + ","
+	} else if needsSoftwareFields(r.InputVideo) {
+		videoFilter = hevcFieldFilter + "," + videoFilter
 	}
 	audioFilter := "aresample=48000:async=1:first_pts=0"
 	if r.Seeked && r.Offset > 0 {
@@ -488,17 +519,18 @@ func (m *Manager) continuousDecoderArgsFor(st *hardwareState, r DecoderRequest, 
 // the other stream goes on arriving. What was queued before says nothing: when
 // everything stops, the wait is the provider's.
 const (
-	liveStarvedAfter = 600 * time.Millisecond
-	liveStarvedPoll  = liveStarvedAfter / 6
-	liveQuietAfter   = 300 * time.Millisecond // without a new buffer the other stream has stopped too
-	liveFullOut      = 2 * liveStarvedAfter   // a full picture that went in has come out by then
-	livePicturesIn   = 3                      // pictures that go in and don't come out; fewer can be on their way
-	liveKeptMax      = 16                     // buffers, and
-	liveKeptBytes    = 32 << 20               // bytes taken out of a full queue
-	liveKeptSound    = 60 * 48000 * 4         // bytes of sound kept for a picture that is away
-	liveSoundAlone   = 3 * time.Second        // the picture may only be late: until then the reserve covers it
-	liveVideoStarved = 16                     // audio ticks queued while no picture arrives (~0.5 s)
-	liveAudioStarved = 6                      // pictures queued while no audio arrives
+	liveStarvedAfter    = 600 * time.Millisecond
+	liveStarvedPoll     = liveStarvedAfter / 6
+	liveQuietAfter      = 300 * time.Millisecond // without a new buffer the other stream has stopped too
+	liveFullOut         = 2 * liveStarvedAfter   // a full picture that went in has come out by then
+	livePicturesIn      = 3                      // pictures that go in and don't come out; fewer can be on their way
+	liveInterleaveTicks = 5 * 60                 // five seconds at 60 pictures/s, including repeats
+	liveKeptMax         = 16                     // buffers, and
+	liveKeptBytes       = 32 << 20               // bytes taken out of a full queue
+	liveKeptSound       = 60 * 48000 * 4         // bytes of sound kept for a picture that is away
+	liveSoundAlone      = 3 * time.Second        // the picture may only be late: until then the reserve covers it
+	liveVideoStarved    = 16                     // audio ticks queued while no picture arrives (~0.5 s)
+	liveAudioStarved    = 6                      // pictures queued while no audio arrives
 )
 
 // receive takes the next buffer from ch. With watch set it reports
@@ -518,6 +550,27 @@ func (d *continuousDecoder) receive(p *continuousProcess, ch, other chan decoder
 	}
 	if kept := d.kept[self]; len(kept) > 0 {
 		b := kept[0]
+		if self == 0 {
+			if b.data == nil {
+				d.sincePicture++
+				for i, next := range kept[1:] {
+					if next.data == nil {
+						continue
+					}
+					b = next
+					if d.sincePicture <= i+1 && d.alone.fill != nil && d.alone.fill.prev.Video != nil {
+						prev := d.alone.fill.prev
+						b = decoderBuffer{data: prev.Video, video: prev.videoBuffer}
+					}
+					b.held = true
+					RawFrame{videoBuffer: b.video}.RetainVideo()
+					break
+				}
+			} else {
+				d.sincePicture = 0
+			}
+			d.releaseInterleave(len(kept)-1, len(b.data))
+		}
 		kept[0] = decoderBuffer{}
 		d.kept[self] = kept[1:]
 		return b, nil
@@ -529,6 +582,10 @@ func (d *continuousDecoder) receive(p *continuousProcess, ch, other chan decoder
 		}
 		return b, nil
 	default:
+	}
+	var pictures chan decoderBuffer
+	if self == 1 && d.liveInput && len(d.kept[0]) < liveInterleaveTicks {
+		pictures = other
 	}
 	var poll <-chan time.Time
 	var wait starvation
@@ -545,12 +602,18 @@ func (d *continuousDecoder) receive(p *continuousProcess, ch, other chan decoder
 	for {
 		var out chan RawFrame
 		var next RawFrame
-		if self == 0 && wait.away && wait.flow >= liveSoundAlone && d.alone != nil {
+		// Until the first pair, kept audio still belongs behind any
+		// partial tick in pendingSound. Only joinOpeningSound may take it.
+		if self == 0 && wait.away && wait.flow >= liveSoundAlone && d.alone != nil && !d.silentOpening {
 			if next, d.kept[1] = d.alone.next(d.kept[1]); next.Video != nil {
 				out = d.frames
 			}
 		}
 		select {
+		case picture, open := <-pictures:
+			if !open || !d.keepAhead(picture) {
+				pictures = nil
+			}
 		case out <- next:
 			d.alone.sent()
 			continue
@@ -673,7 +736,7 @@ func (d *continuousDecoder) arriving(w *starvation, stream int, other chan decod
 // it first.
 func (d *continuousDecoder) keep(stream int, queue chan decoderBuffer) bool {
 	kept := d.kept[stream]
-	if len(kept) >= liveKeptMax || len(kept) > 0 && (len(kept)+1)*len(kept[0].data) > liveKeptBytes {
+	if len(kept) >= liveKeptMax || len(kept) > 0 && (kept[0].data == nil || (len(kept)+1)*len(kept[0].data) > liveKeptBytes) {
 		return false
 	}
 	select {
@@ -684,6 +747,56 @@ func (d *continuousDecoder) keep(stream int, queue chan decoderBuffer) bool {
 	default:
 	}
 	return true
+}
+
+// FFmpeg writes both sockets from the same transport. A picture queue
+// left full while waiting for sound stops it reading the next audio PES.
+// Charge extra slots to the common raw budget, at most 128 MiB here.
+// If a large picture cannot fit, repeat a neighbour for that tick only.
+func (d *continuousDecoder) keepAhead(b decoderBuffer) bool {
+	kept := d.kept[0]
+	size := len(b.data)
+	slots := liveKeptBytes / max(1, size)
+	if len(kept) >= slots+len(d.interleave) && (len(kept)+1)*size <= 128<<20 {
+		if n, release := ReserveRawLookahead(d.alone.format, 0, 1); n != 0 {
+			d.interleave = append(d.interleave, release)
+		}
+	}
+	if len(kept) > 0 && len(kept) >= max(1, slots+len(d.interleave)) {
+		// Preserve both endpoints. Removing the middle of the
+		// shortest span spreads retained pictures across the wait.
+		count, span, at := 0, len(kept)+2, 0
+		prev, mid := -1, -1
+		for i := 0; i <= len(kept); i++ {
+			if i < len(kept) {
+				if kept[i].data == nil {
+					continue
+				}
+				count++
+			}
+			if prev >= 0 && i-prev < span {
+				span, at = i-prev, mid
+			}
+			prev, mid = mid, i
+		}
+		if count >= max(1, slots+len(d.interleave)) {
+			old := RawFrame{videoBuffer: kept[at].video}
+			old.ReleaseVideo()
+			kept[at] = decoderBuffer{}
+		}
+	}
+	d.kept[0] = append(kept, b)
+	return len(d.kept[0]) < liveInterleaveTicks
+}
+
+func (d *continuousDecoder) releaseInterleave(left, size int) {
+	need := max(0, left-liveKeptBytes/max(1, size))
+	for len(d.interleave) > need {
+		last := len(d.interleave) - 1
+		d.interleave[last]()
+		d.interleave[last] = nil
+		d.interleave = d.interleave[:last]
+	}
 }
 
 // keepSound takes all waiting sound out of its queue and keeps it for the picture. After
@@ -741,6 +854,7 @@ func (s *soundAlone) next(kept []decoderBuffer) (RawFrame, []decoderBuffer) {
 		return RawFrame{}, kept
 	}
 	frame := s.fill.prev.RetainVideo()
+	frame.HeldPicture = true
 	frame.PCM = append([]byte(nil), s.pcm[:s.need()]...)
 	frame.SourcePTS, frame.SourcePTSValid = s.at+frameDuration(s.format), true
 	return frame, kept
@@ -763,7 +877,10 @@ func (s *soundAlone) sent() {
 // reach fps or aresample on that clock: they would fill a +5000 s jump with
 // hours of repeated pictures and silence, and drop everything after a reset.
 // Each stream continues its own timeline across a backwards step or a forward
-// step over 10 s (ffmpeg's dts_delta_threshold); shorter forward gaps are
+// gap over 10 s (ffmpeg's dts_delta_threshold). Compare missing media,
+// excluding the normal picture or audio packet interval. Otherwise a
+// shared loss near 10 s can close only in video and leave sound 10 s late.
+// Shorter forward gaps are
 // packet loss and stay, so fps and aresample keep pictures and sound in sync.
 //
 // A forward step that only one stream takes (pictures lost, sound intact)
@@ -771,11 +888,38 @@ func (s *soundAlone) sent() {
 // against picture for the rest of the session. A lost playlist segment
 // gaps both streams and is skipped whole by the assembler (liveFill).
 func liveAudioJumps(forward float64) string {
-	return fmt.Sprintf("asetpts='if(eq(N,0),PTS,if(gt((PTS-PREV_INPTS)*TB,%g)+lt((PTS-PREV_INPTS)*TB,-0.5),PREV_OUTPTS+NB_SAMPLES/(SR*TB),PREV_OUTPTS+PTS-PREV_INPTS))',", forward)
+	return fmt.Sprintf("asetpts='if(eq(N,0),PTS,if(gt((PTS-PREV_INPTS)*TB-NB_SAMPLES/SR,%g)+lt((PTS-PREV_INPTS)*TB,-0.5),PREV_OUTPTS+NB_SAMPLES/(SR*TB),PREV_OUTPTS+PTS-PREV_INPTS))',", forward)
+}
+
+type livePictureStamp struct {
+	at, gap time.Duration
+}
+
+// The fps filter gives inserted copies regular timestamps, just like
+// genuine still pictures. Report only holes before fps, where setpts
+// already measures them. AVExpr print emits a decimal on stderr.
+// Use negative seconds to distinguish the report from progress. Missing
+// or interleaved reports safely keep the pictures.
+func liveVideoGap(line string) time.Duration {
+	if strings.HasPrefix(line, "[Eval @ ") {
+		_, line, _ = strings.Cut(line, "] ")
+	}
+	if !strings.HasPrefix(line, "-") {
+		return 0
+	}
+	seconds, err := strconv.ParseFloat(line, 64)
+	if err != nil || seconds >= -5 || seconds < -10 {
+		return 0
+	}
+	return time.Duration(-seconds * float64(time.Second))
 }
 
 func liveVideoJumps(f RawFormat, forward float64) string {
-	return fmt.Sprintf("setpts='if(eq(N,0),PTS,if(gt((PTS-PREV_INPTS)*TB,%g)+lt((PTS-PREV_INPTS)*TB,-0.5),PREV_OUTPTS+%d/(%d*TB),PREV_OUTPTS+PTS-PREV_INPTS))',", forward, f.FPSDen, f.FPSNum)
+	// setpts runs before deinterlacing and output rate conversion. FRAME_RATE
+	// belongs to the decoded source, including when the probe had no rate.
+	// Keep the output interval as a fallback for inputs with no declared rate.
+	period := fmt.Sprintf("if(gt(FRAME_RATE,0),1/FRAME_RATE,%d/%d)", f.FPSDen, f.FPSNum)
+	return fmt.Sprintf("setpts='if(eq(N,0),PTS,st(0,(PTS-PREV_INPTS)*TB-%[2]s);if(gt(PTS-PREV_INPTS,round((%[1]g+%[2]s)/TB))+lt((PTS-PREV_INPTS)*TB,-0.5),PREV_OUTPTS+%[2]s/TB,if(gt(ld(0),5),print(-ld(0)));PREV_OUTPTS+PTS-PREV_INPTS))',", forward, period)
 }
 
 // liveForwardJump is the forward timestamp step a live input closes rather
@@ -868,6 +1012,7 @@ func (d *continuousDecoder) Close() error {
 		for frame := range d.frames {
 			frame.ReleaseVideo()
 		}
+		d.releaseInterleave(0, 0)
 		d.releaseLookahead()
 	})
 	return nil
@@ -939,23 +1084,57 @@ func (s logStamp) at(num, den int) time.Duration {
 // than real time; a genuinely still and silent programme arrives at real
 // time and is kept.
 type liveFill struct {
-	fps      int
-	prev     RawFrame
-	pending  []RawFrame
-	since    time.Time
-	skipping bool
-	skipped  int
+	fps       int
+	prev      RawFrame
+	pending   []RawFrame
+	since     time.Time
+	skipping  bool
+	last      time.Time
+	afterGap  int
+	gap       time.Duration
+	missing   int
+	synthetic bool // opening silence supplied here, not by the decoder
+	skipped   int
 }
 
 func (l *liveFill) next(frame RawFrame, now time.Time) []RawFrame {
-	filler := l.prev.Video != nil && silentPCM(frame.PCM) && bytes.Equal(frame.Video, l.prev.Video)
+	// Silence we made while waiting for the first samples says nothing
+	// about missing source media. That wait also bunches genuine pictures.
+	paced := now.Sub(l.last) >= 4*time.Second/(5*time.Duration(max(1, l.fps)))
+	// With no source audio, require a decoder pause longer than even
+	// our five-second sound catch-up budget. Decoder reordering and
+	// filter queues may release several distinct pre-gap frames first.
+	// Keep them all. Look for one run of duplicates in the first
+	// second of pictures, and stop on a change or normal pacing.
+	if l.synthetic && !l.last.IsZero() && now.Sub(l.last) > 5*time.Second {
+		l.afterGap = l.fps
+		l.missing = 0
+	} else if !l.synthetic || paced {
+		l.afterGap = 0
+	}
+	l.last = now
+	if l.gap > 0 && l.afterGap > 0 {
+		l.missing = int(math.Round(l.gap.Seconds() * float64(l.fps)))
+	}
+	l.gap = 0
+	filler := (!l.synthetic || l.afterGap > 0 && l.missing > 0) && l.prev.Video != nil && silentPCM(frame.PCM) && bytes.Equal(frame.Video, l.prev.Video)
+	if l.synthetic && filler {
+		l.missing--
+	}
+	if l.afterGap > 0 && !filler {
+		if l.skipping || len(l.pending) > 0 {
+			l.afterGap = 0
+		} else {
+			l.afterGap--
+		}
+	}
 	if filler {
 		// Identical silent ticks still carry their own audio and timestamps.
 		frame.SetVideoFrom(l.prev)
 	} else {
 		l.prev.SetVideoFrom(frame)
 	}
-	if !filler {
+	if !filler || l.skipping && paced {
 		l.skipping = false
 		out := append(l.pending, frame)
 		l.pending = nil
@@ -1013,12 +1192,34 @@ const liveAlignLimit = 2 * time.Second
 // alignAudio trims or pads the opening sound so its first sample plays with
 // the first picture: the source's own A/V offset, kept to the sample.
 func (d *continuousDecoder) alignAudio(p *continuousProcess, aq, vq chan decoderBuffer, pcm *[]byte, video, frame time.Duration) (bool, error) {
+	// A declared track can stay empty forever. The picture queue can
+	// fill before FFmpeg reaches sound, so release it after one normal
+	// starvation interval. Keep trying for a real first tick on every
+	// picture, and align that tick to the picture now being shown.
+	if !d.silentOpening && len(*pcm) == 0 {
+		d.firstVideo = video
+	}
 	for len(*pcm) == 0 {
-		b, err := d.receive(p, aq, vq, false, 0)
-		if err != nil {
-			return false, err
+		if d.silentOpening {
+			d.joinOpeningSound(p.ctx, aq, pcm, video)
+			if d.alone.fill != nil {
+				d.alone.fill.synthetic = d.silentOpening
+			}
+			return false, nil
 		}
-		*pcm = append(*pcm, b.data...)
+		select {
+		case b, ok := <-aq:
+			if !ok {
+				return false, p.result()
+			}
+			*pcm = append(*pcm, b.data...)
+		case <-p.ctx.Done():
+			return false, p.result()
+		case <-time.After(liveStarvedAfter):
+			// The assembler already holds a picture. Let it air even
+			// if nothing follows. The next read watches the input.
+			d.silentOpening = true
+		}
 	}
 	for wait := time.Now().Add(250 * time.Millisecond); d.audioStart.Load() < 0 && time.Now().Before(wait); {
 		time.Sleep(5 * time.Millisecond)
@@ -1037,7 +1238,6 @@ func (d *continuousDecoder) alignAudio(p *continuousProcess, aq, vq chan decoder
 	const bytesPerSample = 4 // s16le stereo
 	samples := int(math.Round(offset.Seconds()*48000)) * bytesPerSample
 	if samples > 0 {
-		// Sound starts within this picture: lead with that much silence.
 		*pcm = append(make([]byte, samples), *pcm...)
 		return false, nil
 	}
@@ -1053,6 +1253,110 @@ func (d *continuousDecoder) alignAudio(p *continuousProcess, aq, vq chan decoder
 		*pcm, drop = (*pcm)[n:], drop-n
 	}
 	return false, nil
+}
+
+// joinOpeningSound runs only after pictures have gone on air in silence.
+// Test the clocks against the whole decoded interval. A burst may have
+// put either stream seconds ahead of the picture currently in hand.
+func (d *continuousDecoder) joinOpeningSound(ctx context.Context, aq chan decoderBuffer, pcm *[]byte, video time.Duration) {
+	need := d.alone.need()
+	audio := time.Duration(d.audioStart.Load())
+	if audio < 0 && len(aq)+len(d.kept[1]) != 0 {
+		// PCM and its log line arrive independently. Give the latter
+		// the ordinary opening allowance without holding any picture.
+		if d.stampDeadline.IsZero() {
+			d.stampDeadline = time.Now().Add(250 * time.Millisecond)
+		}
+		if time.Now().Before(d.stampDeadline) {
+			*pcm = make([]byte, need)
+			return
+		}
+	}
+	newest := max(video, time.Duration(d.newestVideo.Load()))
+	var offset int64
+	if audio >= 0 && video >= 0 && audio >= d.firstVideo-liveAlignLimit && audio <= newest+liveAlignLimit {
+		offset = int64(math.Round((audio-video).Seconds()*48000))*4 + d.trimmedSound
+	}
+	// A steady stream trailing video cannot catch a moving target.
+	// Hold one picture only after two buffers prove sound is flowing.
+	// Never discard flowing sound forever. After the one catch-up
+	// allowance, join the next complete tick even on a broken clock.
+	for offset < int64(need) {
+		if offset >= 0 && int64(len(d.pendingSound))+offset >= int64(need) {
+			*pcm = append(make([]byte, offset), d.pendingSound...)
+			d.pendingSound = nil
+			d.silentOpening = false
+			return
+		}
+		if len(d.pendingSound) == 0 || offset >= 0 {
+			b, ok := d.openingBuffer(ctx, aq)
+			if !ok {
+				break
+			}
+			d.pendingSound = append(d.pendingSound, b.data...)
+		}
+		if offset < 0 && !d.catchUntil.IsZero() && !time.Now().Before(d.catchUntil) {
+			offset = 0
+		}
+		if offset < 0 {
+			n := min(-offset, int64(len(d.pendingSound)))
+			d.pendingSound = d.pendingSound[n:]
+			d.trimmedSound += n
+			offset += n
+		}
+	}
+	*pcm = make([]byte, need)
+}
+
+func (d *continuousDecoder) openingBuffer(ctx context.Context, aq chan decoderBuffer) (decoderBuffer, bool) {
+	now := time.Now()
+	if now.Sub(d.lastSound) >= liveStarvedAfter {
+		d.catchUntil = time.Time{}
+		d.lastSound = time.Time{}
+	}
+	var b decoderBuffer
+	if len(d.kept[1]) > 0 {
+		b = d.kept[1][0]
+		d.kept[1][0] = decoderBuffer{}
+		d.kept[1] = d.kept[1][1:]
+	} else {
+		var wait <-chan time.Time
+		if len(aq) == 0 {
+			left := min(d.catchUntil.Sub(now), liveStarvedAfter-now.Sub(d.lastSound))
+			if left <= 0 {
+				return b, false
+			}
+			wait = time.After(left)
+		}
+		var pictures chan decoderBuffer
+		if wait != nil && len(d.kept[0]) < liveInterleaveTicks {
+			pictures = d.vq
+		}
+		for {
+			select {
+			case next, open := <-aq:
+				if !open {
+					return b, false
+				}
+				b = next
+			case picture, open := <-pictures:
+				if !open || !d.keepAhead(picture) {
+					pictures = nil
+				}
+				continue
+			case <-ctx.Done():
+				return b, false
+			case <-wait:
+				return b, false
+			}
+			break
+		}
+	}
+	if !d.lastSound.IsZero() && d.catchUntil.IsZero() {
+		d.catchUntil = time.Now().Add(5 * time.Second) // flowing sound can arrive later than the clock tolerance
+	}
+	d.lastSound = time.Now()
+	return b, true
 }
 
 func (d *continuousDecoder) processExited() bool {

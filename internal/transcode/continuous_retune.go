@@ -12,8 +12,8 @@ import (
 // was applied.
 var ErrRetuneSuperseded = errors.New("transcode: a newer picture change replaced this one")
 
-// RetuneStep is how hard an encoder works on its picture. The picture itself,
-// its size and codec, and the sound stay as the encoder started.
+// RetuneStep is how hard an encoder works on its picture. Work.Height can lower the
+// picture size. The codec and the sound stay as the encoder started.
 type RetuneStep struct {
 	BitrateKbps int
 	Faster      bool // trade quality for speed when the processor encodes, and send at most 30 pictures a second
@@ -37,7 +37,7 @@ type continuousRetunes struct {
 	ended   error
 }
 
-// Retune changes a running encoder's bitrate and speed at its next segment boundary,
+// Retune changes a running encoder's picture at its next segment boundary,
 // under the reservation it already holds. The old ffmpeg exits before the
 // reservation is re-priced, so no moment needs a second encoder. When the new
 // step is refused or cannot start, the encoder goes on at from; when that fails
@@ -79,6 +79,9 @@ func (q *continuousRetunes) end() {
 func (e *continuousEncoder) applyStep(s RetuneStep) {
 	// Field by field: other goroutines read the decision's audio settings.
 	e.req.Decision.BitrateKbps = s.BitrateKbps
+	if s.Work.Height > 0 {
+		e.req.Decision.MaxHeight = s.Work.Height
+	}
 	e.req.faster = s.Faster
 	e.speed.Store(0)
 }

@@ -254,6 +254,11 @@ func (m *Manager) beginChannel(u *core.User, caps core.ClientCaps, group, output
 		m.mu.Unlock()
 		return core.ErrStreamLimit
 	}
+	appN := m.appStreamsLocked(u.ID, caps, group)
+	if caps.AppLimit > 0 && appN >= caps.AppLimit {
+		m.mu.Unlock()
+		return core.ErrStreamLimit
+	}
 	if n := serverLimit; n > 0 && total >= n {
 		m.mu.Unlock()
 		return &core.ServerStreamLimitError{Limit: n}
@@ -275,7 +280,8 @@ func (m *Manager) beginChannel(u *core.User, caps core.ClientCaps, group, output
 		claimGroup = "multiview-" + caps.MultiviewGroup
 	}
 	claim := unitRow{id: groupID(group), user: u.ID, client: caps.ClientID, grp: claimGroup, kind: unitGroup,
-		data: sharedSnapshot((externalGroup{user: *u, caps: caps, started: m.now()}).snapshot(group)), started: m.now().UnixMilli()}
+		data: sharedSnapshot((externalGroup{user: *u, caps: caps, started: m.now()}).snapshot(group)), started: m.now().UnixMilli(),
+		app: caps.App, appHere: appN, appLimit: caps.AppLimit}
 	if err := m.reg.admit(ctx, u, id, claim, userN, total, userLimit, serverLimit); err != nil {
 		m.mu.Lock()
 		delete(m.externalGroups, group)

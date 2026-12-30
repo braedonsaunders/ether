@@ -515,6 +515,9 @@ type ItemRequest struct {
 	// VersionsOnly refreshes the authorized title's version menu after a
 	// release search completes during an open detail request.
 	VersionsOnly bool
+	// VersionCaps carries the host's device and viewer limits for an opened
+	// item's version menu, including a refresh during the same request.
+	VersionCaps *core.ClientCaps
 }
 
 // DateFilter is the date predicate accepted by the shared catalogue boundary.
@@ -2009,15 +2012,18 @@ type Event struct {
 // Width and Height are one thumbnail in pixels. Columns and Rows are the
 // grid inside each sheet. Interval is the time between thumbnails.
 type TrickplayOffer struct {
-	Width, Height  int
-	Columns, Rows  int
-	Count          int
-	Interval       time.Duration
-	Bandwidth      int
-	CoverageUntil  time.Duration
-	Revision       uint64
-	Generating     bool
-	SourceRevision string // internal identity of the offered playback source
+	Width, Height    int
+	Columns, Rows    int
+	Count            int
+	Interval         time.Duration
+	Bandwidth        int
+	CoverageUntil    time.Duration
+	Slots            []byte // see core.TrickplayState
+	OnDemand         bool   // reading a sheet has its missing thumbnails made
+	Revision         uint64
+	Generating       bool
+	SourceRevision   string // internal identity of the offered playback source
+	SheetFingerprint string // internal validator for one sheet’s cells
 	// Failed suppresses a speculative pre-play offer for an active source.
 	// It is only set on an absent offer.
 	Failed bool
@@ -2053,10 +2059,13 @@ type TrickplayTiles interface {
 }
 
 // SessionTrickplay serves read-only trickplay metadata and JPEG sheets bound
-// strictly to one owning playback session without starting generation.
+// strictly to one owning playback session. Reading a sheet asks for the
+// thumbnails it lacks when the offer says OnDemand, unless made is set: then it
+// has only what is there and costs the title's source nothing. slot is the
+// place somebody points at, which is made first, or -1.
 type SessionTrickplay interface {
 	SessionTrickplayOffer(ctx context.Context, access SessionAccess, sessionID string) (TrickplayOffer, error)
-	SessionTrickplaySheet(ctx context.Context, access SessionAccess, sessionID string, width, index int, unchanged func(TrickplayOffer) bool) (TrickplaySheetResult, error)
+	SessionTrickplaySheet(ctx context.Context, access SessionAccess, sessionID string, width, index int, made bool, slot int, unchanged func(TrickplayOffer) bool) (TrickplaySheetResult, error)
 }
 
 // SessionAccess binds client operations to an authenticated viewer and surface.
@@ -2206,6 +2215,15 @@ type TitleSetFilterReader interface {
 // StreamDecisionReader returns the admitted decision after an authorized restart.
 type StreamDecisionReader interface {
 	StreamDecision(context.Context, SessionAccess, string) (core.Decision, error)
+}
+
+// RunningPartReader lets an app go on reading an original file by the answers its play
+// keeps, without a look for its title and its session at every range.
+type RunningPartReader interface {
+	RunningPart(id, source string) *KeptAnswers
+	// KeepPart gives a play that keeps nothing yet the answers of its first read.
+	KeepPart(id, source string, kept *KeptAnswers)
+	PartRefusal(ctx context.Context, viewer *Viewer, id, source string, remote bool) error
 }
 
 // OriginalRangeReader associates a direct byte-range read with its broker session.

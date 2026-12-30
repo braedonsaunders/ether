@@ -267,6 +267,9 @@ func runPostgresMigrationChunk(ctx context.Context, conn *sql.Conn, m migration,
 		return false, err
 	}
 	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, postgresMigrationReadMode); err != nil {
+		return false, err
+	}
 	var cursor string
 	err = tx.QueryRowContext(ctx, "SELECT cursor FROM schema_migration_progress WHERE component=? AND version=?", m.component, m.version).Scan(&cursor)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {

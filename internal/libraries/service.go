@@ -599,6 +599,10 @@ func validateLibraryReferences(rules []core.LibraryExclusion, id core.LibraryID)
 	check = func(conditions []core.CollectionRule) error {
 		for _, condition := range conditions {
 			switch condition.Field {
+			case core.RuleFieldOwnFolders:
+				if id != core.LibraryMovies && id != core.LibraryShows {
+					return fmt.Errorf("%w: own folders require Movies or TV Shows", ErrInvalid)
+				}
 			case core.RuleFieldLibrary:
 				var target core.LibraryID
 				if json.Unmarshal(condition.Value, &target) == nil && target == id {

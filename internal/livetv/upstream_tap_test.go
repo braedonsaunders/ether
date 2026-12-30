@@ -143,23 +143,39 @@ func TestOneProviderConnectionPerChannel(t *testing.T) {
 	}
 }
 
-// New provider streams are spaced by the gap and capped per hour.
-func TestTapPacesNewProviderStreams(t *testing.T) {
+// New provider streams are capped per hour.
+func TestTapCapsNewProviderStreamsPerHour(t *testing.T) {
 	var r tapRegistry
 	now := time.Unix(1_000_000, 0)
-	for i, want := range []time.Duration{0, 2 * time.Second, 4 * time.Second} {
-		if wait, _, err := r.reserveOpen("p", 2*time.Second, 3, now); err != nil || wait != want {
-			t.Fatalf("open %d: wait %v err %v", i, wait, err)
+	for i := range 3 {
+		if err := r.reserveOpen("p", 3, now, now); err != nil {
+			t.Fatalf("open %d: %v", i, err)
 		}
 	}
-	if _, _, err := r.reserveOpen("p", 2*time.Second, 3, now.Add(time.Minute)); !errors.Is(err, ErrProviderPaced) {
+	if err := r.reserveOpen("p", 3, now.Add(time.Minute), now.Add(time.Minute)); !errors.Is(err, ErrProviderPaced) {
 		t.Fatalf("fourth open in the hour: %v", err)
 	}
-	if wait, _, err := r.reserveOpen("p", 2*time.Second, 3, now.Add(time.Hour+5*time.Second)); err != nil || wait != 0 {
-		t.Fatalf("after the hour: %v %v", wait, err)
+	if err := r.reserveOpen("p", 3, now.Add(time.Hour+5*time.Second), now.Add(time.Hour+5*time.Second)); err != nil {
+		t.Fatalf("after the hour: %v", err)
 	}
-	if wait, _, err := r.reserveOpen("other", 0, 0, now); err != nil || wait != 0 {
-		t.Fatalf("unpaced source: %v %v", wait, err)
+}
+
+// A booking that is given back leaves the hour as it was: the start of almost an hour ago
+// still counts until its hour is over.
+func TestABookingGivenBackForgetsNoEarlierStart(t *testing.T) {
+	var r tapRegistry
+	now := time.Now()
+	for _, ago := range []time.Duration{time.Hour - 5*time.Second, time.Minute} {
+		if err := r.reserveOpen("p", 2, now.Add(-ago), now.Add(-ago)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	later := now.Add(10 * time.Second)
+	if err := r.reserveOpen("p", 2, now, later); err == nil {
+		r.giveBack("p", later, now)
+	}
+	if err := r.reserveOpen("p", 2, now, now); !errors.Is(err, ErrProviderPaced) {
+		t.Fatalf("a third start within the hour: %v", err)
 	}
 }
 

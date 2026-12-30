@@ -362,6 +362,7 @@ type App struct {
 	draining    atomic.Bool
 	carried     carriedSessions
 	drainOwners atomic.Uint32
+	newRoles    atomic.Pointer[config.NodeRoles] // wait for the next restart
 	// serving is set once the public listener serves requests and cleared
 	// when Run returns. A full server without a deployment file reports
 	// cluster readiness from it (see fullServerDiagnostics).
@@ -416,6 +417,9 @@ type App struct {
 	diskRoom            *diskroom.Room // what waits for the cache disk, of both engines
 	mediaFiles          *blobcache.Cache
 	cacheConfig         atomic.Pointer[config.Cache]
+	cacheBudgetMu       sync.Mutex
+	previewDisk         *transcode.PreviewDisk
+	previewThumbnails   *transcode.Thumbnails
 	cacheStartupIssue   *cacheStartupIssue
 	engine              *stream.Engine
 	vault               vault.Store
@@ -445,6 +449,7 @@ type App struct {
 	qualitySync   *resolver.QualitySyncer
 	transcoder    *transcode.Manager
 	sourceProber  *transcode.SourceProber
+	clusterVideo  atomic.Bool
 	trickplay     *trickplay.Owner
 	load          *sysload.Sampler // machine load for the Overview
 	playback      *playback.Manager
@@ -488,6 +493,11 @@ type App struct {
 	liveTVStandIn      atomic.Bool
 	liveTVAlone        atomic.Bool // no other live node could serve Live TV, as last seen
 	liveTVLockWait     atomic.Bool
+	placeServers       atomic.Pointer[[]cluster.Node] // who else could use the providers' connections
+	placeRound         atomic.Pointer[placeRound]
+	members            atomic.Pointer[keptMembers] // as last read
+	placesAnswered     usedOnce
+	relayedPlays       relayedPlays
 	liveTVActivityAt   atomic.Int64
 	liveTVRequests     atomic.Pointer[lifecycle.Group]
 	liveTVOwnerHandler http.Handler
@@ -747,6 +757,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if a.cfg, err = openConfig(opts.DataDir); err != nil {
 		return nil, startFail(startup.FailConfig, fmt.Errorf("config: %w", err))
 	}
+	a.takeWaitingRoles()
 	a.applyOutbound(a.cfg.Read())
 	config.SetDebridKindAllowedFunc(a.cfg.OperatorPolicy().AllowsDebridKind)
 	a.startTelemetry(ctx)
@@ -1135,6 +1146,9 @@ func (a *App) build(ctx context.Context, cfg config.Config) error {
 	// Identity precedes model construction: background builders receive a fully
 	// initialized auth service. Scorer consumers are built inside the model's
 	// dependency phase before its workers start.
+	if cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) {
+		a.previewDisk = newSeekPreviewDisk(a.opts.DataDir, cfg)
+	}
 	names := []string{"catalogue", "policy", "identity", "session events", "personalization", "sources", "playback", "cluster playback", "prefetch", "integrations"}
 	for phase, build := range []func(context.Context, config.Config) error{
 		a.buildCatalogue, func(context.Context, config.Config) error {

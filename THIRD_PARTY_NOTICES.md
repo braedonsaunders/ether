@@ -530,3 +530,16 @@ The supplied SVG artwork was rasterized to PNG and is used as monochrome masks i
 
 - Dolby Vision and Dolby Atmos, Dolby Laboratories. The [Dolby Vision SVG](https://commons.wikimedia.org/wiki/File:Dolby_Vision_%28logo%29.svg) and [Dolby Atmos SVG](https://commons.wikimedia.org/wiki/File:Dolby_Atmos_%28logo%29.svg) are marked public domain as text and simple shapes (PD-textlogo).
 - HDR10+ logo, Samsung Group. The [original SVG](https://commons.wikimedia.org/wiki/File:HDR10%2B_Logo.svg) and its monochrome rendering are available under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
+
+## Live TV event labels
+
+Portions copyright (C) 2026 Kakasanti (drondeseries) and Sports & Live Events contributors. [Sports & Live Events v0.11.0, src/plugin.ts
+at 151d3b8](https://github.com/braedonsaunders/ether-plugin-sports/blob/151d3b8fc76097550141d15232a434a1e88abde5/src/plugin.ts)
+is licensed under [GPL-3.0-only](LICENSE), without warranty.
+
+On 2026-12-28 Ether adapted the placeholder checks and first-seen expiry
+to Go in internal/livetv/event_label.go. Ether limits numbered slots to
+recognised event forms, accepts localised markers and tracks the original
+label per channel independently of stream URLs. The viewer window opens
+one hour early and closes 15 minutes after the end. Group selection,
+access and backup matching remain with Ether.

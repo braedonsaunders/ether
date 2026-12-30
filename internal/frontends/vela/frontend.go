@@ -284,6 +284,7 @@ type replay struct {
 	expires time.Time
 }
 type instance struct {
+	listeners        liveListeners
 	detailBursts     frontend.DetailBurstTracker
 	searchTurns      frontend.SearchTurnTable
 	typeAhead        typeAheadState
@@ -331,6 +332,7 @@ type instance struct {
 	replayMu          sync.Mutex
 	replaySwept       atomic.Int64
 	replays           map[string]*replay
+	livePresses       map[string][]*livePress // starts under way, by device; replayMu
 	publicReplays     map[string]*replay
 	localReplays      *writequeue.Queue[string, localReplayWrite]
 	plexSelMu         sync.Mutex
@@ -569,7 +571,7 @@ func failWithPolicy(w http.ResponseWriter, policy any, viewer *frontend.Viewer, 
 	}
 	var capErr *frontend.ProviderConnectionCapError
 	if errors.As(err, &capErr) {
-		sendProviderConnectionCap(w, acceptLanguage)
+		sendProviderConnectionCap(w, err, acceptLanguage)
 		return
 	}
 	var bedtime *frontend.ErrBedtime
@@ -654,6 +656,9 @@ func failWithPolicy(w http.ResponseWriter, policy any, viewer *frontend.Viewer, 
 		problem(w, 409, "playback", "seek_unavailable")
 	case errors.Is(err, frontend.ErrRowViewStale), errors.Is(err, frontend.ErrLiveGuideStale):
 		problem(w, 409, "conflict", "cursor_expired")
+	case errors.As(err, new(*frontend.ViewerStreamLimitError)):
+		w.Header().Set("X-Ether-Media-Error", frontend.PlaybackCapacityCode)
+		problemMessage(w, http.StatusServiceUnavailable, "capacity", frontend.PlaybackCapacityCode, frontend.PlaybackStreamLimitMessage(acceptLanguage))
 	case errors.Is(err, frontend.ErrTooManyTranscodes), errors.Is(err, frontend.ErrTranscodeCapacity), errors.Is(err, frontend.ErrStreamLimit), errors.Is(err, frontend.ErrSessionBusy):
 		var delay time.Duration
 		var busy *frontend.SessionBusyError
@@ -929,7 +934,10 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.Pattern {
-	case "DELETE /vela/v0/downloads/{job}", "POST /vela/v0/diagnostics":
+	// Reminder mutations always check current rights and revision. A replayed
+	// Watch receipt could authorize a second device after the mark was cleared.
+	case "DELETE /vela/v0/live/reminders/{programmeId}", "PATCH /vela/v0/live/reminders", "POST /vela/v0/live/reminders/{id}/answer",
+		"DELETE /vela/v0/downloads/{job}", "POST /vela/v0/diagnostics":
 		i.mux.ServeHTTP(w, r)
 		return
 	}
@@ -1015,6 +1023,7 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 		i.mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), bodyKey{}, raw)))
 		return
 	}
+	r = r.WithContext(frontend.WithPressed(r.Context(), time.Now())) // before anything waits
 	if h := strings.TrimSpace(r.Header.Get("Idempotency-Key")); h != "" {
 		// The header wins over body.idempotencyKey when a client sends both.
 		envelope.IdempotencyKey = &h
@@ -1123,6 +1132,7 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 	entries[key] = entry
 	i.replayMu.Unlock()
 	var mutationBound time.Duration
+	var pressed *livePressTarget
 	switch {
 	case authRoute:
 		// Finish short identity mutations after a transport disconnect.
@@ -1130,15 +1140,13 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 	case recordingDelete || r.Pattern == "POST /vela/v0/live/recording-rules":
 		mutationBound = liveRecordingMutationBound
 	case r.Pattern == "POST /vela/v0/playback":
-		var target struct {
-			ChannelID string
-			catchUpTarget
-		}
+		var target livePressTarget
 		if json.Unmarshal(raw, &target) == nil && target.ChannelID != "" && !target.catchUpTarget.specified() {
 			// A disconnect between tune and stream projection would release the
 			// claim and let the same Play tune again. Finish the receipt so a
 			// reconnect with the same key gets the original session.
 			mutationBound = livePlaybackMutationBound
+			pressed = &target
 		}
 	}
 	if mutationBound > 0 {
@@ -1151,6 +1159,17 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	r = r.WithContext(ctx)
+	// run is for a request that has no answer yet. One that only fetches the answer to
+	// an earlier press is no new press. ended tells that it was cut short.
+	run := func(w http.ResponseWriter, r *http.Request) (ended bool) {
+		ctx, done := r.Context(), func() {}
+		if pressed != nil {
+			ctx, done = i.pressLive(ctx, scope, *pressed)
+		}
+		defer done()
+		i.mux.ServeHTTP(w, r.WithContext(ctx))
+		return ctx.Err() != nil
+	}
 	out := httptest.NewRecorder()
 	claimed := false
 	defer func() {
@@ -1175,11 +1194,11 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	if !durable {
-		i.mux.ServeHTTP(out, r)
+		run(out, r)
 	} else if i.localReplays != nil {
-		i.serveLocalMutation(out, r, replayDevice, key, digest)
+		i.serveLocalMutation(out, r, replayDevice, key, digest, run)
 	} else {
-		i.serveDurableMutation(out, r, replayDevice, key, digest, &claimed)
+		i.serveDurableMutation(out, r, replayDevice, key, digest, run, &claimed)
 	}
 
 	entry.status = out.Code
@@ -1202,7 +1221,7 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (i *instance) serveDurableMutation(out *httptest.ResponseRecorder, r *http.Request, replayDevice device, key, digest string, claimed *bool) {
+func (i *instance) serveDurableMutation(out *httptest.ResponseRecorder, r *http.Request, replayDevice device, key, digest string, run func(http.ResponseWriter, *http.Request) bool, claimed *bool) {
 	pctx, pcancel := persistContext(r)
 	persisted, conflict, claimErr := i.claim(pctx, key, digest)
 	pcancel()
@@ -1218,14 +1237,14 @@ func (i *instance) serveDurableMutation(out *httptest.ResponseRecorder, r *http.
 		i.writeMutationReplay(out, r, replayDevice, *persisted)
 	} else {
 		*claimed = true
-		i.mux.ServeHTTP(out, r)
+		ended := run(out, r)
 		// The claim's 5 s bound covers the claim only: a slow handler (a
 		// release still being prepared) outlives it, and releasing or saving
 		// with that expired context left the key pending for the whole lease,
 		// so the protocol retry got 409 mutation_outcome_unknown.
 		sctx, scancel := persistContext(r)
 		defer scancel()
-		if releasable(r, out, r.Context().Err() != nil) {
+		if releasable(r, out, ended) {
 			if err := i.release(sctx, key); err != nil {
 				slog.Warn("vela replay claim not released", "route", r.Pattern, "status", out.Code, "err", err)
 			}
@@ -1386,6 +1405,11 @@ func (i *instance) routes() {
 	i.route("GET", "/live/guide", i.guide)
 	i.route("POST", "/live/guide/window", i.guideWindow)
 	i.route("GET", "/live/stream", i.liveEventsStream)
+	i.route("GET", "/live/reminders", i.liveReminders)
+	i.route("PATCH", "/live/reminders", i.liveReminders)
+	i.route("PUT", "/live/reminders/{programmeId}", i.liveReminders)
+	i.route("DELETE", "/live/reminders/{programmeId}", i.liveReminders)
+	i.route("POST", "/live/reminders/{id}/answer", i.liveReminders)
 	i.route("GET", "/live/recordings", i.liveRecordings)
 	i.route("POST", "/live/recordings", i.recordLive)
 	i.route("POST", "/live/recording-rules", i.createLiveRecordingRule)
@@ -1409,6 +1433,10 @@ func (i *instance) routes() {
 	i.route("POST", "/playlists/import/{id}/save", i.savePlaylistImport)
 	i.route("POST", "/playlists/import/{id}/retry", i.retryPlaylistImport)
 	i.route("GET", "/recent", i.recentPlayContexts)
+	if i.host.AppSettings != nil {
+		i.route("GET", "/app-settings", i.appSettings)
+		i.route("PUT", "/app-settings", i.appSettings)
+	}
 	if i.host.ViewerReports != nil {
 		i.route("GET", "/reports", i.releaseReports)
 		i.route("POST", "/reports", i.releaseReports)
@@ -1533,6 +1561,7 @@ func (i *instance) capabilitiesForLive(live bool) object {
 	caps["features"].(object)["discMenus"] = discFeature
 	caps["features"].(object)["adaptiveHLS"] = object{"available": adaptive, "serverHandoff": adaptive}
 	caps["features"].(object)["releaseReports"] = f(i.host.ViewerReports != nil)
+	caps["features"].(object)["appSettings"] = f(i.host.AppSettings != nil)
 	caps["features"].(object)["notInterested"] = object{"available": preferencesAvailable, "thumbsUp": preferencesAvailable}
 	if plexAvail {
 		caps["plexAccountSignIn"] = true
@@ -1544,6 +1573,9 @@ func (i *instance) capabilitiesForLive(live bool) object {
 		}
 	}
 	if live {
+		if _, ok := i.host.LiveTV.(frontend.LiveReminderService); ok {
+			caps["features"].(object)["liveReminders"] = f(true)
+		}
 		caps["features"].(object)["liveLineupBatch"] = object{"available": true, "maxLimit": maxCompactLiveChannels}
 	}
 	if _, ok := i.liveGuideWindowReader(); ok {

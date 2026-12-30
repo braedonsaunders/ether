@@ -66,6 +66,24 @@ func channelsChosen(ctx context.Context, db store.Querier, viewerID int64) (chos
 	return chosen, err
 }
 
+// EveryChannel is every channel that some viewer has in their list, read at once.
+func EveryChannel(ctx context.Context, db *sql.DB) ([]string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT DISTINCT subject_id FROM favorites_items WHERE kind='channel'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // ChannelList is a viewer's list of channels, with what they changed and what isn't stored
 // yet. Until they have changed it themselves it has the owner's marks. A star that came from
 // their Plex account is no change of theirs, and stands beside the marks.

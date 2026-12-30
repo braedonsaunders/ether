@@ -260,8 +260,9 @@ var rules = map[string]rule{
 	}},
 	events.EventProviderAuthRejected: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
 		s := providerSubject(p)
-		o := Occurrence{Type: TypeProviderAuth, Subject: s, Detail: p.detail("kind", "statusCode", "error"), Facts: map[string]string{"kind": p.str("kind")}, Correlate: []string{s.Name, s.ID}}
-		o.Text = fmt.Sprintf("%s rejected Ether's sign-in", s.Name)
+		o := Occurrence{Type: TypeProviderAuth, Subject: s, Detail: p.detail("kind", "statusCode", "error"),
+			Facts: map[string]string{"kind": p.str("kind"), "authReason": cmp.Or(p.str("reason"), "credentials")}, Correlate: []string{s.Name, s.ID}}
+		o.Text = problemHeadline(&record{Type: o.Type, Subject: s, Facts: o.Facts}).english
 		return o, true
 	}},
 	events.EventProviderServiceOutage: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
@@ -273,7 +274,26 @@ var rules = map[string]rule{
 	events.EventIndexerRateLimited: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
 		s := indexerSubject(p)
 		until := ev.OccurredAt.Add(time.Duration(p.num("retryAfterMs")) * time.Millisecond)
-		return rateLimitOccurrence(TypeIndexerRateLimited, s, until), true
+		o := rateLimitOccurrence(TypeIndexerRateLimited, s, until)
+		// Document 500/501 says a request/download limit is reached,
+		// not that requests came too fast; the words follow the code.
+		o.Facts["documentCode"] = strconv.FormatInt(int64(p.num("documentCode")), 10)
+		o.Detail = p.detail("documentCode", "statusCode")
+		if code := p.num("documentCode"); code == 500 || code == 501 {
+			o.Text = s.Name + " ran out of its allowance"
+		}
+		return o, true
+	}},
+	events.EventIndexerAccountRefused: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
+		s := indexerSubject(p)
+		words := p.str("message")
+		o := Occurrence{Type: TypeIndexerAccount, Subject: s, Detail: p.detail("code", "since", "retryAt"),
+			Facts: map[string]string{"words": words}, Correlate: []string{s.Name, s.ID}}
+		o.Text = s.Name + " refused Ether's account"
+		if words != "" {
+			o.Text += ": “" + words + "”"
+		}
+		return o, true
 	}},
 	events.EventProviderQuotaExhausted: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
 		s := providerSubject(p)
@@ -496,10 +516,19 @@ var recoveries = map[string]func(p payload) []Recovery{
 		}
 		return []Recovery{{kind, subject.ID, throttleRecoveredText}}
 	},
+	events.EventIndexerEndpointChanged: func(p payload) []Recovery {
+		s := indexerSubject(p)
+		text := s.Name + " connection settings changed"
+		return []Recovery{{TypeIndexerOutage, s.ID, text}, {TypeIndexerFailing, s.ID, text}}
+	},
 	events.EventIndexerServiceRecovered: func(p payload) []Recovery {
 		id := indexerSubject(p).ID
 		text := indexerSubject(p).Name + " is answering again"
 		return []Recovery{{TypeIndexerOutage, id, text}, {TypeIndexerFailing, id, text}}
+	},
+	events.EventIndexerAccountAccepted: func(p payload) []Recovery {
+		s := indexerSubject(p)
+		return []Recovery{{TypeIndexerAccount, s.ID, s.Name + " no longer refuses Ether's account"}}
 	},
 	events.EventProviderServiceRecovered: func(p payload) []Recovery {
 		id := providerSubject(p).ID

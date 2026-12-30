@@ -98,13 +98,14 @@ func TestViewerPushIsolationClaimsAndRevocation(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM notify_queue`).Scan(&ownerQueue); err != nil || ownerQueue != 0 {
 		t.Fatalf("owner queue used: %d %v", ownerQueue, err)
 	}
+	// A local viewer is still enabled in the database despite a stale refusal.
 	active[1] = false
 	if err := push.Drain(ctx); err != nil {
 		t.Fatal(err)
 	}
 	active[1] = true
-	if ok, err := push.Registered(ctx, a, one.Endpoint); err != nil || ok {
-		t.Fatal("inactive destination retained", ok, err)
+	if ok, err := push.Registered(ctx, a, one.Endpoint); err != nil || !ok {
+		t.Fatal("local device lost after a stale refusal", ok, err)
 	}
 }
 
@@ -316,5 +317,30 @@ func TestViewerPushMergeKeepsReadableSubscriptions(t *testing.T) {
 	}
 	if len(sent) != 1 || sent[0] != good.Endpoint {
 		t.Fatalf("expected delivery to the re-sealed subscription, got %v", sent)
+	}
+}
+
+func TestPlexShareLossParksPushDevice(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	testPushGrants(t, db)
+	prefs := &ViewerAlerts{DB: db, Active: func(_ context.Context, id int64) (*core.User, error) { return &core.User{ID: id}, nil }}
+	push := &ViewerPush{Notifications: New(db, Options{}), Preferences: prefs}
+	u := &core.User{ID: 1}
+	device := testViewerPushSubscription(t, "https://push.test/plex")
+	if err := push.Register(ctx, u, device, testGrant(1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("UPDATE auth_users SET plex_id=100,active=0,plex_shared=0 WHERE id=1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := push.PurgeViewer(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("UPDATE auth_users SET active=1,plex_shared=1 WHERE id=1"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := push.Registered(ctx, u, device.Endpoint); err != nil || !ok {
+		t.Fatalf("device lost: %v", err)
 	}
 }

@@ -156,12 +156,12 @@ func (s scorecardSessionWrapper) SessionTrickplayOffer(ctx context.Context, a fr
 	}
 	return tp.SessionTrickplayOffer(ctx, a, sessionID)
 }
-func (s scorecardSessionWrapper) SessionTrickplaySheet(ctx context.Context, a frontend.SessionAccess, sessionID string, width, index int, unchanged func(frontend.TrickplayOffer) bool) (frontend.TrickplaySheetResult, error) {
+func (s scorecardSessionWrapper) SessionTrickplaySheet(ctx context.Context, a frontend.SessionAccess, sessionID string, width, index int, made bool, slot int, unchanged func(frontend.TrickplayOffer) bool) (frontend.TrickplaySheetResult, error) {
 	tp, ok := s.embeddedScorecardSessions.(frontend.SessionTrickplay)
 	if !ok {
 		return frontend.TrickplaySheetResult{}, core.ErrNotFound
 	}
-	return tp.SessionTrickplaySheet(ctx, a, sessionID, width, index, unchanged)
+	return tp.SessionTrickplaySheet(ctx, a, sessionID, width, index, made, slot, unchanged)
 }
 func (s scorecardSessionWrapper) TrickplayAvailable(id string) bool {
 	if tp, ok := s.embeddedScorecardSessions.(interface{ TrickplayAvailable(string) bool }); ok {

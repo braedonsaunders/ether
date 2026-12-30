@@ -138,10 +138,11 @@ func (b *broadcast) steps() pictureLadder {
 
 // reduce ends a 4K channel's 4K encoder for good and leaves its slot to the
 // 1080p one that replaces it. The channel runs on; viewers go over at one marked
-// break in their playlist. startMu is held.
-func (b *broadcast) reduce(limit core.ChannelPictureLimit, reason string) bool {
+// break in their playlist. That one waits until the other has ended (attachRendition).
+// startMu is held. A press that was given up meanwhile ends nobody's 4K.
+func (b *broadcast) reduce(ctx context.Context, limit core.ChannelPictureLimit, reason string) bool {
 	b.mu.Lock()
-	if b.closed || b.ctx.Err() != nil || b.picture.height <= 1080 || b.reduced.Load() != nil {
+	if ctx.Err() != nil || b.closed || b.ctx.Err() != nil || b.picture.height <= 1080 || b.reduced.Load() != nil {
 		b.mu.Unlock()
 		return false
 	}
@@ -165,18 +166,20 @@ func (b *broadcast) reduce(limit core.ChannelPictureLimit, reason string) bool {
 		r.cancel()
 	}
 	b.lastViewer = time.Now()
+	b.endLocked(func() {
+		for _, r := range ended {
+			_ = r.encoder.Close()
+		}
+		b.mu.Lock()
+		if b.pictureGrant == nil && len(grants) > 0 && !b.closed && b.ctx.Err() == nil {
+			b.pictureGrant, grants = grants[0], grants[1:]
+		}
+		b.mu.Unlock()
+		for _, g := range grants {
+			g.Release()
+		}
+	})
 	b.mu.Unlock()
-	for _, r := range ended {
-		_ = r.encoder.Close()
-	}
-	b.mu.Lock()
-	if b.pictureGrant == nil && len(grants) > 0 && !b.closed && b.ctx.Err() == nil {
-		b.pictureGrant, grants = grants[0], grants[1:]
-	}
-	b.mu.Unlock()
-	for _, g := range grants {
-		g.Release()
-	}
 	b.logger.Info("4K channel goes on at 1080p", "reason", reason)
 	return true
 }
@@ -187,8 +190,26 @@ func (b *broadcast) attachReduced(ctx context.Context, decision core.Decision, c
 	if caps.MaxHeight > 0 && caps.MaxHeight < 1080 || caps.MaxBitrateKbps > 0 && caps.MaxBitrateKbps < lastShareKbps || b.renditionID == nil {
 		return nil, refused
 	}
-	b.startMu.Lock()
-	defer b.startMu.Unlock()
+	if err := b.lockStart(ctx); err != nil {
+		return nil, err
+	}
+	may := b.reduceFor(ctx, decision)
+	b.startMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !may {
+		return nil, refused
+	}
+	// Someone else may have done it since this viewer was refused.
+	full := b.steps().full
+	decision.MaxHeight, decision.BitrateKbps, decision.VideoCodec = full.height, full.kbps, pictureCodec(full.height)
+	r, _, err := b.attachRendition(ctx, b.renditionID(full.height, full.kbps, decision.AppliedAudioEffects()), decision, caps)
+	return r, err
+}
+
+// reduceFor reports whether the channel is at 1080p now for such a viewer. startMu is held.
+func (b *broadcast) reduceFor(ctx context.Context, decision core.Decision) bool {
 	if b.reduced.Load() == nil {
 		b.mu.Lock()
 		uhd := false
@@ -196,17 +217,9 @@ func (b *broadcast) attachReduced(ctx context.Context, decision core.Decision, c
 			uhd = uhd || r.own.height > 1080 && r.audioEffects == decision.AppliedAudioEffects()
 		}
 		b.mu.Unlock()
-		if !uhd || !b.reduce(core.ChannelPictureViewer, pictureUHDShared) {
-			return nil, refused
-		}
-	} else if b.picture.height <= 1080 {
-		return nil, refused
+		return uhd && b.reduce(ctx, core.ChannelPictureViewer, pictureUHDShared)
 	}
-	// Someone else may have done it since this viewer was refused.
-	full := b.steps().full
-	decision.MaxHeight, decision.BitrateKbps, decision.VideoCodec = full.height, full.kbps, pictureCodec(full.height)
-	r, _, err := b.attachLocked(ctx, b.renditionID(full.height, full.kbps, decision.AppliedAudioEffects()), decision, caps)
-	return r, err
+	return b.picture.height > 1080
 }
 
 // reducedStep is what a viewer who was to get 4K shares instead.
@@ -220,12 +233,13 @@ func (b *broadcast) reducedStep(decision core.Decision, caps core.ClientCaps) (s
 // viewers to ask: every second counts against what their players hold.
 func (b *broadcast) continueReduced(decision core.Decision) {
 	b.startMu.Lock()
-	defer b.startMu.Unlock()
-	if !b.reduce(core.ChannelPictureGraphics, pictureUHDStopped) || b.renditionID == nil {
+	reduced := b.reduce(b.ctx, core.ChannelPictureGraphics, pictureUHDStopped)
+	b.startMu.Unlock()
+	if !reduced || b.renditionID == nil {
 		return
 	}
 	id, decision := b.reducedStep(decision, core.ClientCaps{})
-	r, err := b.startRendition(b.ctx, id, decision, core.ClientCaps{})
+	r, _, err := b.attachRendition(b.ctx, id, decision)
 	if err != nil {
 		b.logger.Warn("1080p encoder did not start yet", "reason", err) // the next request tries again
 		return
@@ -243,6 +257,7 @@ func (b *broadcast) wantLocked(r *broadcastRendition, busy bool) pictureStep {
 	case !busy:
 	case !b.shared():
 		want.kbps = min(want.kbps, max(2000, want.kbps*5/8))
+		want.height = r.now.height
 	case b.isFull(r):
 		want = b.steps().busy
 	}
@@ -270,7 +285,10 @@ func (r *broadcastRendition) headingLocked() (step pictureStep, busy bool) {
 // settleLocked asks r's encoder for the bitrate its viewers and load now want,
 // from its next segment. It returns the change under way, or nil.
 func (b *broadcast) settleLocked(r *broadcastRendition, busy bool) *stepChange {
-	want := b.wantLocked(r, busy)
+	return b.retuneLocked(r, b.wantLocked(r, busy), busy)
+}
+
+func (b *broadcast) retuneLocked(r *broadcastRendition, want pictureStep, busy bool) *stepChange {
 	if heading, was := r.headingLocked(); heading.same(want) && was == busy {
 		return r.change
 	}
@@ -287,7 +305,15 @@ func (b *broadcast) settleLocked(r *broadcastRendition, busy bool) *stepChange {
 	}
 	change := &stepChange{target: want, busy: busy, done: make(chan struct{})}
 	r.change = change
-	result := encoder.Retune(step(want), step(r.now))
+	// Zero meant "source size" when the encoder opened. A rollback
+	// must explicitly undo the failed height, not retain it.
+	from := r.now
+	from.height = cmp.Or(from.height, b.format.Height)
+	to := step(want)
+	if !b.shared() && want.height == 0 && r.now.height > 0 {
+		to.Work.Height = b.format.Height
+	}
+	result := encoder.Retune(to, step(from))
 	b.wg.Add(1)
 	go func() {
 		defer b.wg.Done()
@@ -409,6 +435,12 @@ const (
 
 // pictureHealth turns samples into step-down and return decisions.
 type pictureHealth struct {
+	source                                   *providerBroadcastDecoder
+	epoch                                    uint64
+	speed                                    transcode.LiveEncodeSpeed
+	beforeResize                             float64
+	providerReturnTried                      bool
+	providerRoomSince                        time.Time
 	slowSince, healthySince, settled, raised time.Time
 	wait                                     time.Duration
 	backlog, late                            int
@@ -444,7 +476,7 @@ func (h *pictureHealth) observe(now time.Time, s pictureSample) (down, up bool) 
 	}
 	h.repeats = h.repeats[max(0, len(h.repeats)-pictureRepeatLooks):]
 	often := s.repeats-h.repeats[0] > s.fps
-	if s.repeating || s.speed > 0 && s.speed < 0.98 && growing {
+	if s.repeating || s.speed > 0 && s.speed < 1 && growing {
 		if h.slowSince.IsZero() {
 			h.slowSince = now
 		}
@@ -474,6 +506,8 @@ func (h *pictureHealth) lowered(now time.Time) {
 }
 
 func (h *pictureHealth) returned(now time.Time) {
+	h.speed = transcode.LiveEncodeSpeed{}
+	h.beforeResize = 0
 	h.raised = now
 	h.settle(now)
 }
@@ -482,6 +516,7 @@ func (h *pictureHealth) returned(now time.Time) {
 func (h *pictureHealth) refused(now time.Time) { h.healthySince = now }
 
 func (h *pictureHealth) settle(now time.Time) {
+	h.providerRoomSince = time.Time{}
 	h.settled, h.slowSince, h.late, h.healthySince, h.repeats = now.Add(pictureSettle), time.Time{}, 0, now, nil
 }
 
@@ -541,7 +576,8 @@ func (b *broadcast) watchPicture(ctx context.Context, r *broadcastRendition) {
 		case <-yielded:
 			yielding = true
 		}
-		change, was := b.stepPicture(time.Now(), r, b.samplePicture(r), yielding)
+		sample := b.samplePicture(r)
+		change, was := b.stepPicture(time.Now(), r, sample, yielding)
 		if change == nil {
 			if yielding {
 				// Nothing to give up yet. Ask again in a second.
@@ -569,6 +605,9 @@ func (b *broadcast) watchPicture(ctx context.Context, r *broadcastRendition) {
 		case was && !busy:
 			r.health.returned(now)
 		default:
+			if busy && !b.shared() {
+				r.health.beforeResize = sample.speed
+			}
 			r.health.settle(now)
 		}
 	}
@@ -577,6 +616,20 @@ func (b *broadcast) watchPicture(ctx context.Context, r *broadcastRendition) {
 // stepPicture applies one sample and reports the change it asked for, and whether
 // r was lowered for load before it.
 func (b *broadcast) stepPicture(now time.Time, r *broadcastRendition, sample pictureSample, yielding bool) (change *stepChange, was bool) {
+	source := b.qualitySource.Load()
+	var epoch uint64
+	if source != nil {
+		epoch = source.decodeEpoch.Load()
+	}
+	if source != r.health.source || epoch != r.health.epoch {
+		r.health.source, r.health.epoch = source, epoch
+		r.health.beforeResize = 0
+		r.health.providerRoomSince = time.Time{}
+		r.health.speed = transcode.LiveEncodeSpeed{}
+		r.health.repeats = nil
+	}
+	growing := sample.backlog > r.health.backlog && sample.backlog > sample.fps/4
+	repeated := len(r.health.repeats) > 0 && sample.repeats > r.health.repeats[len(r.health.repeats)-1]
 	down, up := r.health.observe(now, sample)
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -584,14 +637,47 @@ func (b *broadcast) stepPicture(now time.Time, r *broadcastRendition, sample pic
 		return nil, r.busy
 	}
 	busy := r.busy
+	returnReady := false
+	if !b.shared() && busy {
+		// A live feed caps measured speed at about 1x. Only a trial
+		// can show whether the original size will now hold.
+		late := sample.segment > 0 && sample.lag > sample.segment/2
+		if yielding || down || late || growing || repeated || sample.repeating || sample.speed > 0 && sample.speed < .98 {
+			r.health.providerRoomSince = time.Time{}
+		} else if r.health.providerRoomSince.IsZero() {
+			r.health.providerRoomSince = now
+		} else {
+			healthy := min(now.Sub(r.health.providerRoomSince), now.Sub(r.health.healthySince))
+			// Once the smaller size has held, a later overload belongs
+			// to a new episode, even after our one return attempt.
+			if healthy >= pictureReturn {
+				r.health.beforeResize = 0
+			}
+			returnReady = !r.health.providerReturnTried && healthy >= 5*time.Minute
+		}
+	}
 	switch {
 	case down || yielding:
 		busy = true
 	case up && b.shared():
-		// A provider's channel stays lighter for as long as it runs.
+		busy = false
+	case up && returnReady:
+		r.health.providerReturnTried = true
 		busy = false
 	}
 	want := b.wantLocked(r, busy)
+	if !b.shared() && r.busy && busy {
+		// Only the encoder queue repeats pictures under pressure. Neither
+		// the provider's held picture nor a player's downloads are counted.
+		current := min(cmp.Or(r.now.height, b.format.Height), b.format.Height)
+		// LowerHeight has its own six-second confirmation window. Do
+		// not wait another five seconds for the bitrate alarm as well.
+		pressure := !now.Before(r.health.settled) && (sample.repeating || repeated || growing)
+		if height := r.health.speed.LowerHeight(now, current, sample.speed, pressure); height > 0 && transcode.LiveStepHelped(r.health.beforeResize, sample.speed) {
+			want.height = height
+			return b.retuneLocked(r, want, true), r.busy
+		}
+	}
 	if want.kbps > r.now.kbps && !up && !r.health.steady(now) {
 		return nil, r.busy
 	}

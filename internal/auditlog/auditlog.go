@@ -156,6 +156,10 @@ func (s *Store) addBatch(ctx context.Context, batch []Entry, now time.Time) (fai
 		return batchError(err, false), err
 	}
 	cutoff := now.Add(-s.retention).UnixMilli()
+	// All lines go in one statement: a server that answers slowly is asked once, however
+	// many there are.
+	var rows []string
+	var args []any
 	for _, e := range batch {
 		if e.At.IsZero() {
 			e.At = now
@@ -167,11 +171,13 @@ func (s *Store) addBatch(ctx context.Context, batch []Entry, now time.Time) (fai
 		if len(e.Details) > 0 && len(e.Details) <= MaxDetailsBytes && json.Valid(e.Details) {
 			details = string(e.Details)
 		}
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO audit_log(at_ms, category, action, label, actor, actor_id, target, status, details)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			e.At.UnixMilli(), clip(e.Category, 40), clip(e.Action, maxText), clip(e.Label, maxText),
-			clip(e.Actor, 80), e.ActorID, clip(e.Target, maxText), e.Status, details); err != nil {
+		rows = append(rows, "(?, ?, ?, ?, ?, ?, ?, ?, ?)")
+		args = append(args, e.At.UnixMilli(), clip(e.Category, 40), clip(e.Action, maxText), clip(e.Label, maxText),
+			clip(e.Actor, 80), e.ActorID, clip(e.Target, maxText), e.Status, details)
+	}
+	if len(rows) > 0 {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO audit_log(at_ms, category, action, label, actor, actor_id, target, status, details)
+			 VALUES `+strings.Join(rows, ","), args...); err != nil {
 			return batchError(err, true), err
 		}
 	}
@@ -213,7 +219,14 @@ func batchError(err error, inserting bool) batchFailure {
 func (s *Store) writeBatch(ctx context.Context, batch []Entry, now time.Time) {
 	var failure batchFailure
 	var err error
-	retryErr := store.RetryWrite(ctx, time.Second, func(attempt context.Context) error {
+	// A commit that runs out of its time isn't tried again: the lines may be written. So
+	// the first attempt gets the time that a slow server takes for all of it. SQLite has
+	// one writer, and others wait for that.
+	limit := time.Second
+	if store.DialectOf(s.db) == store.Postgres {
+		limit = 4 * time.Second
+	}
+	retryErr := store.RetryWrite(ctx, limit, func(attempt context.Context) error {
 		failure, err = s.addBatch(attempt, batch, now)
 		if failure == batchRetry {
 			// addBatch reached no commit and returned its connection.

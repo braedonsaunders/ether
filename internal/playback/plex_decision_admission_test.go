@@ -130,7 +130,7 @@ func TestPlexDecisionPreparationWritesOnlyForNewEnforcedAdmission(t *testing.T) 
 				// opens, while this same request is still in flight.
 				id := a.m.prepareIdentity(owner.ID, movieKey, caps, "", false, true)
 				waitForSnapshot(pendingID(a.m.reg.self, id), unitPending, a.clock.Now().UnixMilli())
-				checkDecisionSQL(t, freshTrace, 3, 1)
+				checkDecisionSQL(t, freshTrace, 2, 1)
 			} else if tc.limit == 0 {
 				// Reserve has queued its wake before Open. Make sure the
 				// worker takes it so the later registration queues its own.
@@ -147,12 +147,12 @@ func TestPlexDecisionPreparationWritesOnlyForNewEnforcedAdmission(t *testing.T) 
 				release()
 			}
 			waitForPreparedDecisionOnPeer(t, ctx, b.m, fresh.ID)
-			// Each nonempty reconciliation performs an upsert and two
-			// deletes. Disabled admission wakes twice, while enforced
+			// Each nonempty reconciliation performs an upsert and one
+			// delete. Disabled admission wakes twice, while enforced
 			// admission inserts its pending claim in its own transaction.
-			wantRefreshes, wantWrites := int64(2), int64(6)
+			wantRefreshes, wantWrites := int64(2), int64(4)
 			if tc.limit > 0 {
-				wantRefreshes, wantWrites = 1, 4
+				wantRefreshes, wantWrites = 1, 3
 			}
 			eventually(t, "request trace records each registry sweep", func() bool {
 				return decisionStatementCount(freshTrace, "DELETE FROM playback_live_sessions WHERE updated_at<") >= wantRefreshes
@@ -174,7 +174,7 @@ func TestPlexDecisionPreparationWritesOnlyForNewEnforcedAdmission(t *testing.T) 
 			checkDecisionSQL(t, repeatTrace, 0, 0)
 			releaseRepeat()
 			waitForSnapshot(reused.ID, unitSession, a.clock.Now().UnixMilli())
-			checkDecisionSQL(t, repeatTrace, 3, 1)
+			checkDecisionSQL(t, repeatTrace, 2, 1)
 		})
 	}
 }
@@ -388,9 +388,9 @@ func TestPlexDecisionPreparationReservesOneClusterSlotAtomically(t *testing.T) {
 			Scan(&count, &kind) == nil && count == 1 && kind == unitSession
 	})
 	waitForPreparedDecisionOnPeer(t, ctx, denied.manager, winner.session.ID)
-	checkDecisionSQL(t, winner.trace, 4, 2)
+	checkDecisionSQL(t, winner.trace, 3, 2)
 	eventually(t, "denied request records its empty registry check", func() bool {
-		return decisionStatementCount(denied.trace, "SELECT EXISTS(SELECT 1 FROM playback_live_sessions WHERE node_id=?)") == 1
+		return decisionStatementCount(denied.trace, "SELECT id, node_id, updated_at FROM playback_live_sessions") == 1
 	})
 	checkDecisionSQL(t, denied.trace, 0, 1)
 	winner.manager.Stop(winner.session.ID)

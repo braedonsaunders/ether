@@ -99,7 +99,7 @@ func (b *Broker) Prune(ctx context.Context) (int64, error) {
 		del  string
 		args []any
 	}{
-		{`DELETE FROM sessions_xtream_connections WHERE (grant_reference,target) IN (SELECT grant_reference,target FROM sessions_xtream_connections WHERE expires<=? ORDER BY expires LIMIT ?)`, []any{nowMS}},
+		{`DELETE FROM sessions_xtream_connections WHERE (grant_reference,target) IN (SELECT grant_reference,target FROM sessions_xtream_connections WHERE expires<=? ORDER BY expires LIMIT ?)`, []any{now.Add(-xtreamLeaseKeep).UnixMilli()}},
 		{`DELETE FROM sessions_lazy_streams WHERE hash IN (SELECT s.hash FROM sessions_lazy_streams s WHERE s.expires<=? AND NOT EXISTS (SELECT 1 FROM capability_headers h WHERE h.namespace='lazy-stream' AND h.digest=s.hash) ORDER BY s.expires LIMIT ?)`, []any{nowMS}},
 		{`DELETE FROM capability_headers WHERE namespace=? AND digest IN (SELECT digest FROM capability_headers WHERE namespace=? AND shard=0 AND expires<=? ORDER BY expires LIMIT ?)`, []any{sourceOfferRevocationNamespace, sourceOfferRevocationNamespace, nowMS}},
 		{`DELETE FROM sessions_version_revocations WHERE (surface,handle) IN (SELECT surface,handle FROM sessions_version_revocations WHERE expires<=? ORDER BY expires LIMIT ?)`, []any{now.Unix()}},

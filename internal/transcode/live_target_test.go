@@ -29,7 +29,8 @@ func TestLiveTargetStableAcrossWindowAndGOPs(t *testing.T) {
 				t.Fatal("committed target before startup observation")
 			}
 			target := max(8*time.Second, initial)
-			for n := 0; n < 25; n++ {
+			pieces := liveWindow + 15 // the first ones slide out of the list
+			for n := range pieces {
 				d := 4 * time.Second
 				if n == 0 {
 					d = initial
@@ -53,10 +54,10 @@ func TestLiveTargetStableAcrossWindowAndGOPs(t *testing.T) {
 					t.Fatal("duration changed", b)
 				}
 			}
-			if err := s.validateLiveDurationLocked(25, target+499*time.Millisecond); err != nil {
+			if err := s.validateLiveDurationLocked(pieces, target+499*time.Millisecond); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.validateLiveDurationLocked(25, target+500*time.Millisecond); err == nil {
+			if err := s.validateLiveDurationLocked(pieces, target+500*time.Millisecond); err == nil {
 				t.Fatal("accepted oversized unsplittable GOP")
 			}
 			if s.liveTarget != target {

@@ -636,8 +636,9 @@ func decideProfile(q config.Quality, caps core.ClientCaps, user *core.User, targ
 	}
 	if eff.limits.stereo && len(caps.AudioCodecs) > 0 {
 		for _, a := range core.FormatAudioCodecs {
-			if !caps.SupportsAudio(a) {
-				delete(prof.CustomFormatScores, core.AudioFormat(a))
+			id := core.AudioFormat(a)
+			if !caps.SupportsAudio(a) && !core.FormatBlocksRelease(id, prof.CustomFormatScores[id]) {
+				delete(prof.CustomFormatScores, id)
 			}
 		}
 	}
@@ -709,6 +710,14 @@ func downloadProfile(prof core.QualityProfile, caps core.ClientCaps) core.Qualit
 // scores, highest first; the family's other formats get its lowest. A
 // family the profile does not score gets step points a place.
 func reorderFormats(scores map[string]int, family, order []string, step int) {
+	// Both lists belong to this download. A veto stays on its format
+	// and does not supply or consume a preference score.
+	blocked := func(id string) bool { return core.FormatBlocksRelease(id, scores[id]) }
+	family = slices.DeleteFunc(family, blocked)
+	order = slices.DeleteFunc(order, blocked)
+	if len(family) == 0 {
+		return
+	}
 	vals := make([]int, len(family))
 	for i, id := range family {
 		vals[i] = scores[id]

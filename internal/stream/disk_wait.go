@@ -70,6 +70,14 @@ func (d *diskWait) rests() bool {
 	return time.Now().Before(d.until)
 }
 
+// unused reports whether players do without the disk, from when it is left alone until
+// it has answered one of them again. It asks the disk nothing.
+func (d *diskWait) unused() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return !d.until.IsZero() || d.hanging >= diskHanging
+}
+
 // noteWait counts what a player waited, and leaves the disk alone when it was too
 // much. A player reads many pieces at once: the time counts once, however many of them
 // waited in it. It reports whether it did so now.

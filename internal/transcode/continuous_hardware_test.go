@@ -56,7 +56,7 @@ func TestContinuousHardwareRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			args = strings.Join(runner.args[1], " ")
-			for _, want := range []string{"-c:v libx264", "start_number=1", "hls_init_time=0.233333", "-output_ts_offset 0.233333", "-force_key_frames expr:if(lt(n,113),eq(n,0)+eq(n,8)+eq(n,15)+eq(n,23)+eq(n,53)+eq(n,83),gte(n,(n_forced+1-5)*60-7))"} {
+			for _, want := range []string{"-c:v libx264", "start_number=1", "hls_init_time=0.233333", "-output_ts_offset 0.233333", "-force_key_frames expr:if(lt(n,173),eq(n,0)+eq(n,8)+eq(n,15)+eq(n,23)+eq(n,53)+eq(n,83)+eq(n,113)+eq(n,143),gte(n,(n_forced+1-6)*60-7))"} {
 				if !strings.Contains(args, want) {
 					t.Fatalf("missing %s in %s", want, args)
 				}

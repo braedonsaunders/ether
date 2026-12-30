@@ -9,6 +9,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -35,8 +36,8 @@ var errPreviewLayout = errors.New("unsupported seek preview layout")
 type singleReadKey struct{}
 
 type previewSpans struct {
-	headMu sync.Mutex // held while the head is read
-	head   *previewHead
+	headMu sync.Mutex // serializes foreground header reads and publication
+	head   atomic.Pointer[previewHead]
 
 	mu    sync.Mutex
 	sizes []int64 // the latest reads that would have covered a frame
@@ -99,31 +100,50 @@ func (p *previewSpans) isOdd() bool {
 	return p.odd >= previewSpanTries
 }
 
+// previewIndex is where the keyframes of a title are.
+type previewIndex struct {
+	source core.KeyframeIndexSource
+	points []IndexPoint
+	start  time.Duration // index times count from the container's zero
+	size   int64
+}
+
+func (g *generation) previewIndex() previewIndex {
+	info := g.infoSnapshot()
+	index := previewIndex{source: info.KeyframesSource, points: g.timeMapSnapshot().Points, size: g.src.Size()}
+	if info.FormatStartTime != nil {
+		index.start = *info.FormatStartTime
+	}
+	return index
+}
+
+// at returns the keyframe at or before at (title time) and the offset of the
+// next one. A stored index that does not fit the file has neither.
+func (x previewIndex) at(at time.Duration) (point IndexPoint, end int64, ok bool) {
+	i := previewPointAt(x.points, at+x.start)
+	if i < 0 || x.points[i].Offset <= 0 {
+		return point, 0, false
+	}
+	point, end = x.points[i], x.size
+	if i+1 < len(x.points) {
+		end = min(end, x.points[i+1].Offset)
+	}
+	return point, end, end > point.Offset
+}
+
 // previewClip returns a file holding only the indexed keyframe at or before
 // at (title time). It reads the source once, or twice when the frame turns
 // out to be longer than expected.
 func (m *Manager) previewClip(ctx context.Context, g *generation, at time.Duration) ([]byte, error) {
-	info := g.infoSnapshot()
-	mp4 := info.KeyframesSource == core.KeyframeIndexMP4SIDX
-	if !mp4 && info.KeyframesSource != core.KeyframeIndexMKVCues || g.preview.isOdd() {
+	index := g.previewIndex()
+	if index.source != core.KeyframeIndexMP4SIDX && index.source != core.KeyframeIndexMKVCues || g.preview.isOdd() {
 		return nil, core.ErrNotAvailable
 	}
-	if info.FormatStartTime != nil {
-		at += *info.FormatStartTime // index times count from the container's zero
-	}
-	tm := g.timeMapSnapshot()
-	index := previewPointAt(tm.Points, at)
-	if index < 0 || tm.Points[index].Offset <= 0 {
+	point, end, ok := index.at(at)
+	if !ok {
 		return nil, core.ErrNotAvailable
 	}
-	point, end := tm.Points[index], g.src.Size()
-	if index+1 < len(tm.Points) {
-		end = min(end, tm.Points[index+1].Offset)
-	}
-	if end <= point.Offset {
-		return nil, core.ErrNotAvailable // a stored index that does not fit the file
-	}
-	clip, err := m.readPreviewClip(ctx, g, point, end, tm.Points[0].Offset, mp4)
+	clip, err := m.readPreviewClip(ctx, g, point, end, index.points[0].Offset, index.source == core.KeyframeIndexMP4SIDX)
 	if errors.Is(err, errPreviewLayout) {
 		g.preview.noteOdd()
 		m.log.Debug("seek preview frame left to a container seek", "session", g.sess.id, "at", at, "offset", point.Offset)
@@ -211,9 +231,17 @@ func (m *Manager) readPreviewSpan(ctx context.Context, g *generation, off, lengt
 func (m *Manager) readPreviewHead(ctx context.Context, g *generation, first int64, mp4 bool) (*previewHead, error) {
 	g.preview.headMu.Lock()
 	defer g.preview.headMu.Unlock()
-	if g.preview.head != nil {
-		return g.preview.head, nil
+	if head := g.preview.head.Load(); head != nil {
+		return head, nil
 	}
+	head, err := g.readPreviewSetup(ctx, first, mp4, m.readPreviewSpan)
+	if err == nil {
+		g.preview.head.Store(head)
+	}
+	return head, err
+}
+
+func (g *generation) readPreviewSetup(ctx context.Context, first int64, mp4 bool, read func(ctx context.Context, g *generation, off, length int64) ([]byte, error)) (*previewHead, error) {
 	limit := min(first, indexedHeaderLimit)
 	parse, data := parseMatroskaPreviewHead, []byte(nil)
 	if mp4 {
@@ -228,7 +256,6 @@ func (m *Manager) readPreviewHead(ctx context.Context, g *generation, first int6
 		if len(data) > 0 {
 			head, err := parse(data, limit)
 			if head != nil {
-				g.preview.head = head
 				return head, nil
 			}
 			if readErr == nil && err != nil {
@@ -247,7 +274,7 @@ func (m *Manager) readPreviewHead(ctx context.Context, g *generation, first int6
 			want = min(limit, previewSpanFirst)
 		}
 		var more []byte
-		more, readErr = m.readPreviewSpan(ctx, g, have, want-have)
+		more, readErr = read(ctx, g, have, want-have)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}

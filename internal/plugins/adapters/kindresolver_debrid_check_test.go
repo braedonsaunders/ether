@@ -21,10 +21,13 @@ type stubDebridProvider struct {
 func (p *stubDebridProvider) Kind() string { return p.kind }
 
 func (p *stubDebridProvider) CheckCached(_ context.Context, hashes []string) (map[string]bool, error) {
+	if p.cached == nil {
+		return nil, debrid.ErrUnsupported
+	}
 	out := make(map[string]bool, len(hashes))
 	for _, h := range hashes {
-		if p.cached[strings.ToLower(h)] {
-			out[strings.ToLower(h)] = true
+		if cached, ok := p.cached[strings.ToLower(h)]; ok {
+			out[strings.ToLower(h)] = cached
 		}
 	}
 	return out, nil
@@ -86,12 +89,12 @@ func TestKindResolverDebridCachedBy(t *testing.T) {
 	provs := map[string]*stubDebridProvider{
 		"pm-main": {
 			kind:   "premiumize",
-			cached: map[string]bool{hashBoth: true},
+			cached: map[string]bool{hashBoth: true, hashTorBox: false, hashMiss: false},
 			files:  []debrid.File{{ID: "f1", Path: "Movie.mkv", Size: 1024}},
 		},
 		"tb-alt": {
 			kind:   "torbox",
-			cached: map[string]bool{hashBoth: true, hashTorBox: true},
+			cached: map[string]bool{hashBoth: true, hashTorBox: true, hashMiss: false},
 			files:  []debrid.File{{ID: "f2", Path: "Movie.mkv", Size: 1024}},
 		},
 	}
@@ -137,7 +140,7 @@ func TestKindResolverDebridCachedBy(t *testing.T) {
 	if !got[1].Cached || len(got[1].CachedBy) != 1 || got[1].CachedBy[0] != (core.DebridServiceRef{ID: "tb-alt", Name: "TorBox"}) {
 		t.Fatalf("hashTorBox = %+v", got[1])
 	}
-	if got[2].Cached || len(got[2].CachedBy) != 0 {
+	if got[2].Cached || got[2].Unknown || len(got[2].CachedBy) != 0 {
 		t.Fatalf("hashMiss = %+v, want uncached with empty cachedBy", got[2])
 	}
 	rawMiss, _ := json.Marshal(got[2])
@@ -180,5 +183,60 @@ func TestKindResolverDebridCachedBy(t *testing.T) {
 	}
 	if len(acq) != 1 || !acq[0].Cached || len(acq[0].CachedBy) != 1 || acq[0].CachedBy[0] != (core.DebridServiceRef{ID: "pm-main", Name: "Primary PM"}) {
 		t.Fatalf("debrid_acquire = %+v, want served by pm-main", acq)
+	}
+}
+
+func TestKindResolverDebridCheckUnknownByHash(t *testing.T) {
+	a, b := strings.Repeat("aa", 20), strings.Repeat("bb", 20)
+	miss := map[string]bool{a: false}
+	hit := map[string]bool{a: true}
+	for _, tc := range []struct {
+		name    string
+		answers []map[string]bool
+		hashes  []string
+		want    []string
+		handoff bool
+	}{
+		{"unsupported", []map[string]bool{nil}, []string{a}, []string{"unknown"}, false},
+		{"miss and unsupported", []map[string]bool{miss, nil}, []string{a}, []string{"unknown"}, false},
+		{"hit and unsupported", []map[string]bool{hit, nil}, []string{a}, []string{"cached"}, false},
+		{"both miss", []map[string]bool{miss, miss}, []string{a}, []string{""}, false},
+		{"miss and unanswered hash", []map[string]bool{miss, miss}, []string{b, a}, []string{"unknown", ""}, false},
+		{"partial handoff", []map[string]bool{nil}, []string{b, a}, []string{"unknown", ""}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			providers := []config.DebridProvider{
+				{ID: "pm", Kind: "premiumize", Priority: 10, Enabled: true, APIKey: "secret-pm"},
+				{ID: "tb", Kind: "torbox", Priority: 20, Enabled: true, APIKey: "secret-tb"},
+			}[:len(tc.answers)]
+			answers := make(map[string]map[string]bool, len(providers))
+			for i, pc := range providers {
+				answers[pc.ID] = tc.answers[i]
+			}
+			svc := debrid.NewService(config.Debrid{Providers: providers}, debrid.Options{
+				NewProvider: func(pc config.DebridProvider, _ debrid.ProviderOptions) (debrid.Provider, error) {
+					return &stubDebridProvider{kind: pc.Kind, cached: answers[pc.ID]}, nil
+				},
+			})
+			t.Cleanup(func() { svc.Close() })
+			kr := NewKindResolver(KindResolverDeps{Debrid: svc})
+			t.Cleanup(kr.Close)
+			if tc.handoff {
+				kr.storeSourceHandoff("debrid_check:"+a+","+b, []core.SourceCandidate{{InfoHash: a}})
+			}
+			got, err := kr.ResolveSources(t.Context(), "plug.test", core.SourceQuery{Kind: "debrid_check", InfoHashes: tc.hashes})
+			if err != nil || len(got) != len(tc.want) {
+				t.Fatalf("candidates = %+v, err = %v", got, err)
+			}
+			for i, c := range got {
+				if c.InfoHash != tc.hashes[i] || c.Cached != (tc.want[i] == "cached") || c.Unknown != (tc.want[i] == "unknown") {
+					t.Fatalf("candidate %d = %+v, want %q for %s", i, c, tc.want[i], tc.hashes[i])
+				}
+				raw, err := json.Marshal(c)
+				if err != nil || strings.Contains(string(raw), `"cached":`) != c.Cached || strings.Contains(string(raw), `"unknown":`) != c.Unknown {
+					t.Fatalf("wire candidate = %s, err = %v", raw, err)
+				}
+			}
+		})
 	}
 }

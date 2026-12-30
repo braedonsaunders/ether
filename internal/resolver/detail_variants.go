@@ -27,7 +27,15 @@ type detailVariantSnapshot struct {
 	variants      []core.ReleaseVariant
 	until         time.Time
 	pending       bool
+	outdated      bool // a refresh arrived while pending: the worker may have read older facts
 	searchExpires time.Time
+}
+
+// expire makes the next read rebuild the menu, including one that a worker
+// is still building. The caller holds bgMu.
+func (v *detailVariantSnapshot) expire() {
+	v.until = time.Time{}
+	v.outdated = v.pending
 }
 
 type detailVariantTitleKey struct {
@@ -60,7 +68,6 @@ type detailVariantCacheKey struct {
 	PresentedAudioLanguages []string
 	Prefer                  string
 	Exclude                 []string
-	SetAsideSlow            []string
 	Limit                   int
 	Slots                   bool
 
@@ -86,7 +93,6 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 		PresentedAudioLanguages: req.PresentedAudioLanguages,
 		Prefer:                  req.Prefer,
 		Exclude:                 req.Exclude,
-		SetAsideSlow:            req.SetAsideSlow,
 		Limit:                   limit,
 		Slots:                   slots,
 	}
@@ -122,7 +128,7 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 		}
 	}
 	videoOff, remoteCap := s.transcodeSettingsFor(req.Client)
-	encoded, err := json.Marshal([]any{keyBuf.Bytes(), decoderMaps, s.qualityCfg(), s.resolverCfg(), videoOff, remoteCap})
+	encoded, err := json.Marshal([]any{keyBuf.Bytes(), decoderMaps, s.qualityCfg(), s.resolverCfg(), s.playbackAccounts(), videoOff, remoteCap})
 	if err != nil {
 		return [32]byte{}, err
 	}
@@ -140,7 +146,7 @@ type versionRanking struct {
 func (s *Service) versionRankingKey(req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, pinID string) ([32]byte, bool) {
 	videoOff, _ := s.transcodeSettingsFor(req.Client)
 	if videoOff || req.Client.Protocol != "vela" || req.Client.Download || !core.IsAutoVersionSelector(req.Prefer) ||
-		req.PreferredOnly || pinID != "" || len(req.Exclude)+len(req.ExcludeReleases)+len(req.SetAsideSlow) != 0 {
+		req.PreferredOnly || pinID != "" || len(req.Exclude)+len(req.ExcludeReleases) != 0 {
 		return [32]byte{}, false
 	}
 	req.Prefer, req.PlayedRelease, req.PlayedSelector, req.PresentedAudioLanguages = "", "", "", nil
@@ -512,6 +518,9 @@ func (s *Service) detailVariantRead(requestCtx context.Context, req core.Resolve
 		} else if len(entry.variants) == 0 && s.detailVariants[key] == entry {
 			delete(s.detailVariants, key)
 		}
+		if entry.outdated {
+			entry.expire()
+		}
 		s.bgMu.Unlock()
 	}()
 	return stale, false, current, nil
@@ -555,7 +564,7 @@ func cloneDetailVariants(in []core.ReleaseVariant) []core.ReleaseVariant {
 	return out
 }
 
-// RefreshDetailVariants marks completed detail-variant snapshots stale so the
+// RefreshDetailVariants marks detail-variant snapshots stale so the
 // next read keeps concrete releases immediately (allowing callers to overlay
 // freshly stored probes) while scheduling a background refresh.
 func (s *Service) RefreshDetailVariants() {
@@ -565,9 +574,7 @@ func (s *Service) RefreshDetailVariants() {
 	s.bgMu.Lock()
 	clear(s.versionRankings)
 	for _, v := range s.detailVariants {
-		if !v.pending {
-			v.until = time.Time{}
-		}
+		v.expire()
 	}
 	s.bgMu.Unlock()
 }
@@ -583,9 +590,15 @@ func (s *Service) InvalidateDetailVariants() {
 	s.bgMu.Lock()
 	clear(s.versionRankings)
 	for k, v := range s.detailVariants {
-		if !v.pending {
+		if v.pending {
+			v.expire()
+		} else {
 			delete(s.detailVariants, k)
 		}
 	}
 	s.bgMu.Unlock()
 }
+
+// SourceGeneration changes when a local scan or source change invalidates
+// the available versions, even when no search has ranked the new files yet.
+func (s *Service) SourceGeneration() uint64 { return s.detailGeneration.Load() }

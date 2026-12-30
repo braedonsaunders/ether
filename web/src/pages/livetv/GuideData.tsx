@@ -390,7 +390,7 @@ export function GuideWorkbench({
     [scopeKey, scopedChannels],
   );
   const iptv = useMemo(() => scopedChannels.filter((c) => c.kind === "iptv"), [scopedChannels]);
-  const live = useMemo(() => iptv.filter((c) => c.enabled), [iptv]);
+  const live = useMemo(() => iptv.filter((c) => c.enabled && !c.tidy?.event), [iptv]);
   const missing = useMemo(
     () => live.filter((c) => !hasListings(coverage?.get(c.id))),
     [live, coverage],

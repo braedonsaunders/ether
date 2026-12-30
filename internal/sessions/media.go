@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/streamgrant"
@@ -69,6 +70,25 @@ func androidMediaBrowser(c core.ClientCaps) bool {
 type hlsSeekHandover struct {
 	session *brokerSession
 	output  *transcode.Session
+}
+
+// Workers mux selected Matroska text but cannot serve separate cue streams.
+func (b *Broker) workerSubtitles(q *core.HLSRequest) error {
+	if b.deps.DistributedHLS == nil || b.canFallbackLocally() {
+		return nil
+	}
+	q.TextSubtitleStreams = nil
+	selected := q.Decision.SubtitleStream
+	if i := cmp.Or(q.SelectedSubtitle, q.SoftSubtitleStream); i != nil && *i >= 0 {
+		selected = *i
+	}
+	if st, ok := subtitleStream(q.Info, selected); ok && !st.External && transcode.IsTextSubtitle(st.Codec) {
+		if selected != q.Decision.SubtitleStream || !transcode.MuxedSourceSubtitle(q.Info, q.Decision, q.Protocol) {
+			return frontend.ErrWorkerSubtitle
+		}
+		q.SoftSubtitleStream = nil
+	}
+	return nil
 }
 
 func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id string, req frontend.StreamRequest) (_ string, streamErr error) {
@@ -337,11 +357,13 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	if !req.PrepareOnly && (req.StartupRetry || req.ReencodeVideo || (s.format != "" && req.Format != s.format)) {
 		if req.StartupRetry {
 			if s.public.Protocol == "vela" {
-				startupRetry = b.notePlayerStartupVideoFailure(ctx, s, true)
+				startupRetry = b.startupVideoFailure(s, true)
+			} else {
+				startupRetry = b.ownStartupVideoFailure(s)
 			}
-			if local := b.noteStartupVideoFailure(ctx, s); local != nil {
-				startupRetry = local
-			}
+		}
+		if startupRetry == nil {
+			startupRetry = b.keptStartupFailure(s) // from before the player asked again
 		}
 		if ps, ok := b.deps.Playback.Session(s.playID); ok && ps != nil {
 			d := s.decision
@@ -349,7 +371,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 				d = *ps.DeliveryDecision
 			}
 			retry := frontend.PlanRequest{Viewer: viewer, Device: s.public.Device, Protocol: s.public.Protocol, Item: s.public.Item, Caps: s.caps, Intent: frontend.PlayIntent{Options: s.opts, AllowTranscoding: s.allowTranscoding}}
-			if b.applyStartupRecovery(ctx, &retry, ps, ps.Info, d, startupRetry) {
+			if b.applyStartupRecovery(&retry, ps, ps.Info, d, startupRetry) {
 				s.caps, s.opts = retry.Caps, retry.Intent.Options
 				recovering, reencode = true, true
 			}
@@ -676,11 +698,11 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		// client seeks to its resume point, so encode from there first.
 		startAt = 0
 		if req.Position > 0 {
-			firstSegmentAt = ps.SourcePosition(req.Position)
+			firstSegmentAt = ps.SourceResumePosition(req.Position)
 		}
 	}
 	if proto != core.ProtocolDASH && !s.live {
-		startAt = ps.SourcePosition(startAt)
+		startAt = ps.SourceResumePosition(startAt)
 		if ps.ReplacementRestartHeight > 0 && req.Position == 0 {
 			if req.FullTimeline {
 				firstSegmentAt = ps.DirectRestartAt
@@ -698,6 +720,14 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	unpinnedDecision := dec
 	request := core.HLSRequest{WaitForEncoder: !req.PrepareOnly && !req.NoEncoderWait, EncoderViewer: viewer.Username, FirstSegmentAt: firstSegmentAt, LazyStart: req.LazyStart, Diagnostics: req.Continuous, Continuous: req.Continuous, RequireIndependentProof: b.policy(s.public.Protocol).DistributedBindings, SessionID: id, ReleaseID: ps.SourceReleaseID(), InputURL: b.deps.Playback.InputURL(s.playID), NoVideoTranscode: !s.live && b.videoOff(s.caps), Info: ps.Info, Decision: dec, StartOffset: startAt, SegmentDuration: req.SegmentDuration, Protocol: proto}
 	request.QualityPinned = s.opts.QualityPinned
+	// Jellyfin Web reports a bitrate even on Auto. Preserve the planning
+	// and copy admission rules above, but let an already necessary encode
+	// shrink within that budget. Device dimensions are ceilings too.
+	// Preserve Infuse presets and explicit switches during playback.
+	if mediaBrowser && s.caps.ExplicitMaxBitrate && dec.EncodesVideo(ps.Info) &&
+		!s.opts.UserSelectedQuality && !qualityChanged && !s.opts.AllowStreamSizeLimit {
+		request.QualityPinned = false
+	}
 	request.CopyRecovery = req.CopyRecovery
 	request.VelaRungSwitch = s.public.Protocol == "vela" && (adaptive || proto == core.ProtocolDASH)
 	// MediaBrowser profiles describe supported formats, but do not declare
@@ -809,6 +839,25 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			b.addSDRFallback(&request, ps.Info, request.Decision, s, request.AdaptiveMaxKbps)
 		}
 	}
+	// The remote worker serves one output. Keep the selected quality,
+	// including explicit choices, without requesting a local ladder.
+	if request.QualityRungs && b.deps.DistributedHLS != nil && !b.canFallbackLocally() {
+		if request.AdaptiveHLS {
+			var ok bool
+			request.Decision, ok = transcode.SingleOpeningDecision(request)
+			if !ok {
+				return "", &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{{Path: "hls", Reasons: []string{"bitrate_limit"}}}}
+			}
+		}
+		dec = request.Decision
+		adaptive, request.AdaptiveHLS = false, false
+		request.AdaptiveEncodeTop, request.VelaRungSwitch = false, false
+		request.QualityRungs = false
+		request.QualityVariants = nil
+		request.QualityRungIDs = nil
+		request.SDRFallbackRungID = ""
+		request.VelaOpening = nil
+	}
 	if request.AdaptiveHLS && request.AdaptiveMaxKbps > 0 && request.Decision.VideoCopy && len(request.QualityVariants) == 0 {
 		if peak := transcode.HLSCopyPeakKbps(ps.Info, req.SegmentDuration); peak == 0 || peak > request.AdaptiveMaxKbps {
 			return "", &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{{Path: "hls", Reasons: []string{"bitrate_limit"}}}}
@@ -847,6 +896,10 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	}
 	protocol := string(s.public.Protocol)
 	request.TextSubtitleStreams = textSubtitleStreams(protocol, s.caps, ps.Info)
+	request.SelectedSubtitle = cmp.Or(req.SubtitleStream, &s.opts.SubtitleStream)
+	if err := b.workerSubtitles(&request); err != nil {
+		return "", err
+	}
 	remote := b.deps.DistributedHLS
 	distributed := remote != nil && !request.QualityRungs && len(request.TextSubtitleStreams) == 0 && remote.Supports(request)
 	if !distributed {
@@ -1690,6 +1743,9 @@ func (b *Broker) currentItemPolicy(ctx context.Context, viewer *core.Viewer, s *
 }
 
 func (b *Broker) itemRefusal(ctx context.Context, viewer *core.Viewer, s *brokerSession) error {
+	return mediacheck.Check(ctx, "item"+s.playID, func(ctx context.Context) error { return b.readItem(ctx, viewer, s) })
+}
+func (b *Broker) readItem(ctx context.Context, viewer *core.Viewer, s *brokerSession) error {
 	if s.live {
 		if b.deps.Live == nil {
 			return core.ErrUnauthorized

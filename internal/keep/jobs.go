@@ -39,6 +39,9 @@ type Attempt struct {
 	// Spends says that an add was used up for good: its end leaves the release open
 	// for no other account (CountAnew).
 	Spends bool `json:"spends,omitempty"`
+	// Final, on a NZBRefused attempt, says that the indexer's answer counts for good. One
+	// without it is of 0.4.3-beta.1 and spends nothing (refusedForGood).
+	Final bool `json:"final,omitempty"`
 }
 
 // about reports whether a is an attempt on the release id of content hash:

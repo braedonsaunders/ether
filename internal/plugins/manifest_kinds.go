@@ -1034,6 +1034,16 @@ func (k MediaKindMeta) HasLibrary() bool {
 	return strings.TrimSpace(k.Library.Name) != ""
 }
 
+// CacheKey names this kind's cache. A kind with a library shares its library's
+// key. Without one the key is its own: neither a plugin id nor a kind key can
+// hold "_", so no two kinds and no library ever get the same one.
+func (k MediaKindMeta) CacheKey(pluginID string) string {
+	if k.HasLibrary() {
+		return core.PluginLibraryKey(pluginID, k.Key)
+	}
+	return "pc_" + pluginID + "_" + k.Key
+}
+
 // Level returns the declared level with this key and its position.
 func (k MediaKindMeta) Level(key string) (KindLevel, int, bool) {
 	for i, lv := range k.Levels {

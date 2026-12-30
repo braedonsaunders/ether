@@ -255,7 +255,11 @@ func (in *hlsIngest) step(ctx context.Context) (progress bool, err error) {
 			case segs[0].msn > in.lastMSN:
 				// Lost media between reloads.
 				from = 0
-				in.gapNext = true
+				lost := segs[0].msn - in.lastMSN - 1
+				if in.live && lost > 0 {
+					in.log.Warn("owned live relay lost pieces of its own copy or encoder", "pieces", lost, "after", in.lastMSN)
+				}
+				in.gapNext = in.gapNext || lost > 0 || !in.live
 			case segs[len(segs)-1].msn >= in.lastMSN:
 				// Same numbering, rotated URIs (signed segment URLs).
 				from = int(in.lastMSN + 1 - segs[0].msn)
@@ -345,6 +349,12 @@ func (in *hlsIngest) step(ctx context.Context) (progress bool, err error) {
 			part.disc = part.disc || in.gapNext || disc
 			part.rebase = in.rebaseMedia
 			in.gapNext, disc = false, false
+			// Renewal matches the original source. Publication may replace
+			// seg.data with a copy on the viewer's clock.
+			if in.passthrough {
+				in.position = sourcePosition{segment: s, valid: true, hasMSN: m.hasSequence, digest: sha256.Sum256(seg.data)}
+				in.renewing = false
+			}
 			if batchOpening {
 				opening = append(opening, part)
 				if len(opening) == browserOpeningSegments {
@@ -356,10 +366,6 @@ func (in *hlsIngest) step(ctx context.Context) (progress bool, err error) {
 				in.tl.ingest(part)
 			}
 			in.media += part.dur
-			if in.passthrough {
-				in.position = sourcePosition{segment: s, valid: true, hasMSN: m.hasSequence, digest: sha256.Sum256(seg.data)}
-				in.renewing = false
-			}
 			progress = true
 		}
 	}

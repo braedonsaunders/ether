@@ -23,3 +23,10 @@ func (m *Manager) ContinuousBudget() (cores float64, hardware bool) {
 // ConvertsOnProcessor reports whether anything converts video on the processor
 // now, a film, a channel or a download.
 func (m *Manager) ConvertsOnProcessor() bool { return m.processorWork.Load() > 0 }
+
+// TrackSoftwareEncode includes a caller-owned software encoder in processor
+// admission until its process has been reaped.
+func (m *Manager) TrackSoftwareEncode() func() {
+	m.processorWork.Add(1)
+	return func() { m.processorWork.Add(-1) }
+}

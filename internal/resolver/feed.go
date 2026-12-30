@@ -221,8 +221,6 @@ func (e *feedEvaluation) evaluate(ctx context.Context, t *core.Title, rs []core.
 			pool = append(pool, r, withTarget(r, sreq))
 		}
 		ctx = e.s.withReleaseFactsPage(ctx, pool)
-		history := e.s.slowPlaybackHistory(ctx, t.Key, pool, e.s.now())
-		env.slowPlayback = &history
 	}
 	for i, r := range rs {
 		if err := ctx.Err(); err != nil {
@@ -424,7 +422,7 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 		ok, err := core.CheckReleaseHealth(ctx, s.health, r.ID, payload)
 		if err != nil {
 			if permanentFailure(err) {
-				s.recordUsenetVerdict(r, payload, false, err.Error())
+				s.recordUsenetRejection(r, payload, err)
 				if ckeys := s.releaseContentKeys(r, extraKeys...); len(ckeys) > 0 {
 					s.noteFailedGrab(ctx, ckeys, err.Error())
 				}

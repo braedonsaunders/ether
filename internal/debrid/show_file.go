@@ -104,6 +104,9 @@ func ownShowFile(pick File, videos []File, target *core.ReleaseTarget, ep core.E
 
 // fitsEpisode reports whether f's own numbering, in any form, is the target's.
 func fitsEpisode(f File, target *core.ReleaseTarget) bool {
+	if target.ThroughNumbered {
+		return releaseparse.ThroughNumberedFile(f.Path, target.Season, target.Episode, target.AbsoluteEpisode)
+	}
 	for _, cand := range targetEpisodeCandidates(target) {
 		if classicPackEpisodeMatches(f.Path, cand.Season, cand.Episode) {
 			return true

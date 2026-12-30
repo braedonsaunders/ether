@@ -270,6 +270,8 @@ export interface SiteUpdateReport {
 export type DebridKind = string;
 
 /** One registered debrid service, as GET /status/debrid reports it. */
+export type MediaDelivery = "relay" | "auto" | "redirect";
+
 export interface DebridKindInfo {
   defaultBaseUrl?: string;
   kind: string;
@@ -281,6 +283,8 @@ export interface DebridKindInfo {
     torrentList?: boolean;
     cacheVerdicts?: boolean;
     cachedPlaybackOnly?: boolean;
+    /** Its download link may go to a player, so delivery can be chosen. */
+    deliveryChoice?: boolean;
   };
   /** The service runs against an owner-chosen endpoint (see baseUrl). */
   needsBaseUrl?: boolean;
@@ -389,6 +393,7 @@ export interface DebridProviderStatus {
   enabled: boolean;
   priority: number;
   state: "ok" | "backoff" | "auth_failed" | "disabled" | string;
+  authReason?: string;
   lastError?: string;
   backoffUntil?: string;
   rateLimitedUntil?: string;
@@ -500,7 +505,9 @@ export interface EtherConfig {
   posters?: PosterProviderConfig;
   availability?: AvailabilityConfig;
   server: {
-    mediaDelivery?: "relay" | "auto" | "redirect";
+    mediaDelivery?: MediaDelivery;
+    /** Counts over mediaDelivery for the debrid services it names. */
+    mediaDeliveryProviders?: Record<string, MediaDelivery>;
     startupAnimation?: boolean;
     port: number;
     consolePort?: number;
@@ -707,6 +714,9 @@ export interface EtherConfig {
     migrationNote?: { at: string; dismissed: boolean } | null;
   };
   transcode: {
+    seekPreviews?: boolean;
+    /** Make thumbnails before anyone seeks. */
+    seekPreviewsAhead?: boolean;
     pauseReleaseMinutes?: number;
     videoTranscoding?: "on" | "off";
     ffmpegPath: string;

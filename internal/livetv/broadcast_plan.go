@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -145,10 +146,42 @@ type scheduleBroadcastPlanner struct {
 	caps         core.ClientCaps
 	s            *Service
 	channel      Channel
+	saved        atomic.Pointer[Channel] // as it was saved since
+	held         *heldAiring             // what was on then
 	user         core.User
 	format       transcode.RawFormat
 	runner       transcode.ContinuousRunner
 	mu           sync.Mutex
+}
+
+// air is the channel as the owner saved it last.
+func (p *scheduleBroadcastPlanner) air() Channel {
+	if c := p.saved.Load(); c != nil {
+		return *c
+	}
+	return p.channel
+}
+
+// follow takes a saved channel over. The title that is on runs to its end with the
+// pictures it was opened with; what comes after it is as saved.
+func (p *scheduleBroadcastPlanner) follow(c Channel) {
+	if c.Personal == nil {
+		now := p.s.o.Now()
+		p.mu.Lock()
+		held := p.held
+		p.mu.Unlock()
+		if held == nil || !now.Before(held.end()) {
+			held = p.holdAiring(now)
+			p.mu.Lock()
+			p.held = held
+			p.mu.Unlock()
+		}
+	}
+	p.saved.Store(&c)
+	p.overlayMu.Lock()
+	p.overlayBug = nil
+	clear(p.overlayCards)
+	p.overlayMu.Unlock()
 }
 
 func (p *scheduleBroadcastPlanner) segmentDuration() time.Duration {
@@ -186,7 +219,7 @@ func (p *scheduleBroadcastPlanner) startPlanner(parent context.Context) {
 	// Seed audience/rating identity and the bounded opening broadcast pod
 	// before the encoder can publish its first frame.
 	now := time.Now()
-	c := p.s.personalChannel(p.workerCtx, p.channel, &p.user)
+	c := p.s.personalChannel(p.workerCtx, p.air(), &p.user)
 	if c.Personal != nil {
 		p.window, _ = p.s.programmes(p.workerCtx, c, now, now.Add(12*time.Minute))
 	} else {
@@ -204,7 +237,7 @@ func (p *scheduleBroadcastPlanner) planWorker() {
 		case <-p.workerCtx.Done():
 			return
 		case now := <-p.requests:
-			c := p.s.personalChannel(p.workerCtx, p.channel, &p.user)
+			c := p.s.personalChannel(p.workerCtx, p.air(), &p.user)
 			var ps []Programme
 			var err error
 			if c.Personal != nil {
@@ -216,7 +249,8 @@ func (p *scheduleBroadcastPlanner) planWorker() {
 					ps = append([]Programme{welcome}, ps...)
 				}
 			} else {
-				ps = p.s.snapshotBroadcastSchedule(p.workerCtx, c, now, now.Add(12*time.Minute), true)
+				until := now.Add(12 * time.Minute)
+				ps = p.afterHeld(p.workerCtx, p.s.snapshotBroadcastSchedule(p.workerCtx, c, now, until, true), now, until)
 			}
 			if err == nil {
 				err = p.s.tagProgrammes(p.workerCtx, ps)
@@ -360,7 +394,7 @@ func (p *scheduleBroadcastPlanner) programme(programme Programme, plannedAt ...t
 	}
 	if isInterstitial {
 		plan.failed = func(err error) time.Time {
-			p.s.recordGraphicsSkip(p.channel, programme, err)
+			p.s.recordGraphicsSkip(p.air(), programme, err)
 			// Refresh the input decision without changing any schedule boundary.
 			select {
 			case p.requests <- p.s.o.Now():
@@ -370,7 +404,7 @@ func (p *scheduleBroadcastPlanner) programme(programme Programme, plannedAt ...t
 		}
 	}
 	plan.open = func(ctx context.Context) (transcode.Decoder, func(), error) {
-		c := p.s.graphicsChannel(p.s.personalChannel(ctx, p.channel, &p.user))
+		c := p.s.graphicsChannel(p.s.personalChannel(ctx, p.air(), &p.user))
 		if p.s.o.Playback == nil && programme.Item.Slate == "" {
 			return nil, nil, core.ErrNotAvailable
 		}
@@ -439,7 +473,7 @@ func (p *scheduleBroadcastPlanner) clipOffset(clip Programme) time.Duration {
 // of this one. One that played and stopped is opened again instead. Where fixed times follow, or the owner chose substitutes, one of
 // those takes its place instead.
 func (p *scheduleBroadcastPlanner) movesUpLocked(programme Programme) bool {
-	return !programme.standIn && p.maySkip(programme, false) && givesWay(p.channel)
+	return !programme.standIn && p.maySkip(programme, false) && givesWay(p.air())
 }
 
 // givesWay reports a channel whose next programme can start early.

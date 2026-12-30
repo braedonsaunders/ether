@@ -64,6 +64,9 @@ export type Play = {
   userId: number;
   ratingKey?: number;
   pluginItem?: boolean;
+  mediaClass?: string;
+  pluginName?: string;
+  clientProtocol?: string;
   username: string;
   title: string;
   channelId?: string;

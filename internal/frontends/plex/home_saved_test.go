@@ -95,17 +95,19 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 	}
 	franchise := core.CollectionKey(8092)
 	for _, tc := range []struct {
-		name   string
-		off    func(*server) // what happens while the server is off
-		shown  bool          // the page of before is shown
-		gone   string        // what is not on it any more
-		short  bool          // the page of before lacked rows
-		only   string        // "kid" or "owner", if it is about one of them
-		update bool          // the app is another version
-		other  bool          // the page is from a release that wrote it in another way
-		same   bool          // nothing has changed that could take a title from the viewer
-		during bool          // it happens while the page is built, after its titles were read
-		held   bool          // Plex has a rating that doesn't count yet
+		name    string
+		off     func(*server) // what happens while the server is off
+		shown   bool          // the page of before is shown
+		gone    string        // what is not on it any more
+		short   bool          // the page of before lacked rows
+		only    string        // "kid" or "owner", if it is about one of them
+		update  bool          // the app is another version
+		other   bool          // the page is from a release that wrote it in another way
+		oldTV   bool          // a no-guide live card saved without a time window
+		oldLogo string        // a saved channel with a window but an invalid Image type
+		same    bool          // nothing has changed that could take a title from the viewer
+		during  bool          // it happens while the page is built, after its titles were read
+		held    bool          // Plex has a rating that doesn't count yet
 	}{
 		{name: "nothing changed", off: func(*server) {}, shown: true, same: true},
 		{name: "another order of the rows", off: func(s *server) { s.rev.Ranking = "b"; s.rev.Recommendations++ }, shown: true, same: true},
@@ -145,6 +147,9 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 		{name: "it lacked rows", off: func(*server) {}, short: true},
 		{name: "another version of the app", off: func(*server) {}, update: true},
 		{name: "a page of another release", off: func(*server) {}, other: true},
+		{name: "a channel saved without a guide window", off: func(*server) {}, oldTV: true},
+		{name: "old JSON channel logo", off: func(*server) {}, oldLogo: `{"Image":[{"type":"logo"}]}`},
+		{name: "old XML channel logo", off: func(*server) {}, oldLogo: `<Image type="logo"/>`},
 	} {
 		for _, name := range []string{"kid", "owner", "kid counted", "owner counted"} {
 			who, counted := strings.CutSuffix(name, " counted")
@@ -251,7 +256,7 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 				if !tc.during {
 					tc.off(state)
 				}
-				if state.age > 0 || tc.other {
+				if state.age > 0 || tc.other || tc.oldTV || tc.oldLogo != "" {
 					for key, page := range kept.pages {
 						doc, err := unpackHome(page)
 						if err != nil {
@@ -264,6 +269,13 @@ func TestFirstHomeAfterAStart(t *testing.T) {
 						saved.BuiltAt = saved.BuiltAt.Add(-state.age)
 						if tc.other {
 							saved.Version++
+						}
+						if tc.oldTV {
+							saved.Shows.Live = []savedAiring{{Channel: "one", Card: "channel-one", Row: "live"}}
+						}
+						if tc.oldLogo != "" {
+							saved.Shows.Live = []savedAiring{{Channel: "one", Card: "channel-one", Row: "live", End: time.Now().Add(time.Hour).Unix()}}
+							saved.Body += tc.oldLogo
 						}
 						kept.pages[key] = packHome(t, saved)
 					}

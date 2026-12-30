@@ -14,6 +14,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/safety"
 )
 
+// Only server specialists use the decision-only broker transcoder.
+func (a *App) videoPoolEmpty() bool {
+	return a.brokerTranscoder != nil && !a.clusterVideo.Load()
+}
+
 // buildServerRole constructs the real browse/control graph and remote playback
 // broker. Provider transports, caches and local encoders are absent. This graph
 // remains guarded until protocol and deployment acceptance proves its routes.

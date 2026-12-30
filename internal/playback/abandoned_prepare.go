@@ -61,8 +61,8 @@ func canReuseAfterPrepareFailure(err error) bool {
 func (m *Manager) claimAbandonedPrepare(ctx context.Context, f *flight, id identity, user *core.User, caps core.ClientCaps, prefer string, exact, deferred bool, arrived time.Time) bool {
 	s := f.sess
 	g := s.current()
-	if ctx.Err() != nil || g == nil || permanentSourceFailure(g.sourceFailure()) || m.titleReleaseRejected(ctx, id.key, g.res.Release) ||
-		!m.sourceAllowedByAlwaysUsenet(g.res.Release) ||
+	if ctx.Err() != nil || g == nil || permanentSourceFailure(g.sourceFailure()) || m.releaseRejected(ctx, s, g.res.Release) ||
+		!m.cachedSourceAllowed(g.res.Release) ||
 		!m.ownerPinAllowsRequest(core.ResolveRequest{Title: s.title, Client: caps, User: user, Prefer: prefer}, g.releaseID()) {
 		return false
 	}
@@ -81,7 +81,7 @@ func (m *Manager) claimAbandonedPrepare(ctx context.Context, f *flight, id ident
 
 	m.mu.Lock()
 	if ctx.Err() != nil || m.closed || m.draining || m.sessions[s.id] != s ||
-		(s.claimed && m.byIdent[id] != s) || (m.byIdent[id] != nil && m.byIdent[id] != s) || s.current() != g || m.openFailures[id.key][g.releaseID()] ||
+		(s.claimed && m.byIdent[id] != s) || (m.byIdent[id] != nil && m.byIdent[id] != s) || s.current() != g || s.openFailed(g.releaseID()) ||
 		!m.sessionFitsSelection(ctx, s, caps, prefer, exact) {
 		m.mu.Unlock()
 		return false

@@ -120,8 +120,16 @@ func (c *Cache) floorCap(used func() (int64, error), force bool) (int64, bool) {
 	if !force && c.floor.ok && now.Sub(c.floor.at) < floorStatEvery && !now.Before(c.floor.at) {
 		return c.floor.cap, true
 	}
-	u, uerr := used()
+	var sample previewSample
+	var u int64
+	var uerr error
+	if used == nil {
+		u, sample = c.localUsed()
+	} else {
+		u, uerr = used()
+	}
 	total, free, err := c.diskFn()
+	u += c.stillWritten(sample)
 	if err == nil {
 		err = uerr
 	}
@@ -166,16 +174,16 @@ func (c *Cache) trimFloor() error {
 	}
 	c.evictMu.Lock()
 	defer c.evictMu.Unlock()
-	_, err := c.evictLocalTarget(false, true, -1, time.Time{}, nil)
+	_, err := c.evictLocalTarget(false, true, -1, 0, time.Time{}, nil)
 	return err
 }
 
 // localUsed is the local index's usage plus any dropped bytes still awaiting
 // unlink on disk, for floorCap.
-func (c *Cache) localUsed() (int64, error) {
+func (c *Cache) localUsed() (int64, previewSample) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.used + c.pendingUnlinkBytes, nil
+	return c.used + c.pendingUnlinkBytes, c.writtenPreviewsLocked()
 }
 
 // sharedUsed is the shared pool's usage plus the bytes any node has evicted
@@ -218,6 +226,9 @@ func (c *Cache) SegmentDiskSpace(remote bool) (space SegmentSpace, err error) {
 	for id, r := range c.rels {
 		if c.pinnedLocked(id) || prot[id] {
 			space.Protected += r.bytes
+			if r.previewBytes > 0 && !c.previewPinnedLocked(id) {
+				space.Protected -= r.previewBytes
+			}
 		}
 	}
 	return space, nil

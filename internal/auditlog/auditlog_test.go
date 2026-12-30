@@ -3,6 +3,7 @@ package auditlog
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -312,5 +313,52 @@ func TestFirstCleaningWaitsForTheStartToSettle(t *testing.T) {
 	later.StartSettling(settled)
 	for entries() != 0 {
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// The lines of a batch go in with one question, however many they are: a server that
+// answers slowly else runs out of time over them, and they are lost.
+func TestABatchIsOneQuestion(t *testing.T) {
+	s := NewStore(store.OpenTest(t))
+	now := time.Now()
+	asked := func(n int) (questions int64) {
+		batch := make([]Entry, n)
+		for i := range batch {
+			batch[i] = Entry{Category: "test", Label: fmt.Sprintf("%d-%d", n, i)}
+		}
+		ctx, seen := store.WithQueryStats(t.Context())
+		if _, err := s.addBatch(ctx, batch, now); err != nil {
+			t.Fatal(err)
+		}
+		for _, statement := range seen.Statements() {
+			questions += statement.Count
+		}
+		return questions
+	}
+	if two, all := asked(2), asked(64); two != all {
+		t.Errorf("%d questions for 2 lines, %d for 64", two, all)
+	}
+	page, err := s.List(t.Context(), Query{Limit: MaxLimit})
+	if err != nil || len(page.Entries) != 66 {
+		t.Fatalf("%d lines, %v", len(page.Entries), err)
+	}
+	for i, e := range page.Entries[:64] {
+		if want := fmt.Sprintf("64-%d", 63-i); e.Label != want {
+			t.Fatalf("line %d is %s, want %s", i, e.Label, want)
+		}
+	}
+}
+
+// A line that the database refuses takes none of the others with it.
+func TestARefusedLineIsLostAlone(t *testing.T) {
+	db := store.OpenTest(t)
+	if _, err := db.ExecContext(t.Context(), `CREATE UNIQUE INDEX one_of_each ON audit_log(label)`); err != nil {
+		t.Fatal(err)
+	}
+	s := NewStore(db)
+	s.writeBatch(t.Context(), []Entry{{Label: "one"}, {Label: "two"}, {Label: "one"}, {Label: "four"}, {Label: "five"}}, time.Now())
+	page, err := s.List(t.Context(), Query{})
+	if err != nil || len(page.Entries) != 4 {
+		t.Fatalf("%d lines, %v", len(page.Entries), err)
 	}
 }

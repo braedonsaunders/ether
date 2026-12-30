@@ -32,6 +32,15 @@ func Parse(v string, now time.Time, limit time.Duration) (time.Duration, bool) {
 	return d, true
 }
 
+// Epoch reads a reset header's point in time, which services send as Unix
+// seconds or milliseconds. Only their size tells them apart.
+func Epoch(n int64) time.Time {
+	if n >= 1_000_000_000_000 {
+		return time.UnixMilli(n)
+	}
+	return time.Unix(n, 0)
+}
+
 // delaySeconds saturates at the largest whole-second duration and checks
 // the entire token, including any characters after saturation.
 func delaySeconds(v string) (int64, bool) {

@@ -166,7 +166,6 @@ type Deps struct {
 
 // Options tune the manager. Zero values take the defaults noted.
 type Options struct {
-	EtherVersion string // deterministic media failures are specific to this build
 	// SessionSurface maps adapter identities to their session namespace.
 	SessionSurface func(string) string
 	// DataDir is where NZBs of resumable releases are kept (DataDir/playback/nzb).
@@ -328,9 +327,6 @@ type Manager struct {
 	deliveryHosts     map[string]redirectHost
 	identityLogs      identityRejectionLogs
 	identityFailures  playbackIdentityFailures
-	fileFailures      map[string]string
-	openFailures      map[core.RatingKey]map[string]bool
-	brokenAt          map[core.RatingKey]time.Time // when copies in openFailures began to fail
 	stalledMu         sync.Mutex
 	stalledRanges     map[stalledReleaseKey]map[stalledFileRange]uint64
 	stalledVersion    uint64
@@ -402,18 +398,20 @@ type Manager struct {
 	pageHold       time.Duration                     // tests; 0 is onDemandWarmHold
 	warmPlayProbes map[identity]int
 	warmMisses     map[identity]time.Time // warm-ups that ended without a source (warmMissTTL)
+	pageWeighs     map[identity]*pageWeigh
 
 	cancelAvailabilityVerify context.CancelFunc // guarded by mu
 	pendingVersionSwitches   int                // guarded by mu
+	previewAheadWatch        *previewAheadWatch // guarded by mu
+	previewAheadReading      atomic.Bool        // bounds stalled held reads to one per server
 
 	abandonedPrepares map[*flight]flightKey
-	cooldownFailures  *lru.Cache[flightKey, *core.PlaybackCooldownError]
+	prepareFailures   *lru.Cache[flightKey, prepareFailure]
 
 	// onDemandWarmAt / onDemandWarmByAddon budget add-on streams opened
 	// by warm-ups (onDemandWarmAdmit); lazily created under mu.
 	onDemandWarmAt      map[int64]time.Time
 	onDemandWarmByAddon map[string][]time.Time
-	stalePrefers        map[stalePreferKey]stalePreference                  // picked releases that fell back (stalePreferTTL)
 	audioFallbacks      map[audioFallbackKey]time.Time                      // releases accepted as audio fallback after exhausting candidates (audioFallbackTTL)
 	namesake            *lru.Cache[core.RatingKey, namesakeAnswer]          // cached namesake lookups (namesake.go)
 	namesakeEpisodes    *lru.Cache[core.RatingKey, namesakeEpisodeAnswer]   // cached same-name episode runtimes (namesake.go)
@@ -522,6 +520,9 @@ func (m *Manager) hasFlightLocked(id identity) bool {
 
 // flight is one in-progress Prepare shared by concurrent callers.
 type flight struct {
+	revision    prepareRevision
+	invalidated bool // title changed while this flight ran, guarded by Manager.mu
+
 	sources   *sourceLifetime
 	addonPlay *core.OnDemandPlay
 	done      chan struct{}
@@ -791,8 +792,8 @@ func (m *Manager) Close() error {
 		}
 	}
 	clear(m.abandonedPrepares)
-	if m.cooldownFailures != nil {
-		m.cooldownFailures.Clear()
+	if m.prepareFailures != nil {
+		m.prepareFailures.Clear()
 	}
 	ids := make([]string, 0, len(m.sessions))
 	for id := range m.sessions {
@@ -1051,6 +1052,48 @@ func UserStreamLimit(cfg config.Config, u *core.User) int {
 	return 0
 }
 
+// placesNow is a limit as it counts for this start: one that makes its place once it is
+// open may be one above it until then.
+func placesNow(ctx context.Context, limit int) int {
+	if limit > 0 && core.PlaceLater(ctx) {
+		limit++
+	}
+	return limit
+}
+
+func viewerLimit(ctx context.Context, cfg config.Config, u *core.User) int {
+	return placesNow(ctx, UserStreamLimit(cfg, u))
+}
+
+// appStreamsLocked counts the players of caps.App beside this one and the channel group.
+// Caller holds m.mu.
+func (m *Manager) appStreamsLocked(userID int64, caps core.ClientCaps, group string) int {
+	if caps.App == "" || caps.AppLimit <= 0 {
+		return 0
+	}
+	players := map[string]bool{}
+	add := func(user int64, other core.ClientCaps) {
+		if user == userID && other.App == caps.App && other.ClientID != caps.ClientID {
+			players[other.ClientID] = true
+		}
+	}
+	for g, slot := range m.externalGroups {
+		if g != group {
+			add(slot.user.ID, slot.caps)
+		}
+	}
+	now := m.now()
+	for _, s := range m.sessions {
+		if m.sessionCountsForLimit(s, now) {
+			add(s.user.ID, s.caps)
+		}
+	}
+	for _, r := range m.reservations {
+		add(r.UserID, r.Client)
+	}
+	return len(players)
+}
+
 // Article fetches borrow shared pool connections. Eight is a planning
 // estimate for parallel reads, not a minimum number of sockets per stream.
 const defaultConnectionsPerStream = 8
@@ -1094,7 +1137,8 @@ type viewingReservation struct {
 // checks the same limits against the whole cluster (see registry.admit).
 func (m *Manager) reserve(ctx context.Context, user *core.User, caps core.ClientCaps, id identity) error {
 	cfg := m.config()
-	userLimit := UserStreamLimit(cfg, user)
+	userLimit := viewerLimit(ctx, cfg, user)
+	caps.AppLimit = placesNow(ctx, caps.AppLimit)
 	serverLimit := cfg.Server.MaxStreams
 	m.mu.Lock()
 	if m.closed {
@@ -1119,6 +1163,12 @@ func (m *Manager) reserve(ctx context.Context, user *core.User, caps core.Client
 		m.emitConcurrencyExceeded(user, caps, id.key, userLimit, userN)
 		return &core.ViewerStreamLimitError{Viewer: userLabel(user), InUse: userN, Limit: userLimit}
 	}
+	appN := m.appStreamsLocked(user.ID, caps, "")
+	if caps.AppLimit > 0 && appN >= caps.AppLimit {
+		m.mu.Unlock()
+		m.emitConcurrencyExceeded(user, caps, id.key, caps.AppLimit, appN)
+		return &core.ViewerStreamLimitError{Viewer: userLabel(user), InUse: appN, Limit: caps.AppLimit}
+	}
 	if serverLimit > 0 && total >= serverLimit {
 		m.mu.Unlock()
 		m.emitConcurrencyExceeded(user, caps, id.key, serverLimit, total)
@@ -1141,6 +1191,7 @@ func (m *Manager) reserve(ctx context.Context, user *core.User, caps core.Client
 	m.reservations[id] = viewingReservation{PlaySession: pending, localOnly: localOnly}
 	m.pending[user.ID]++
 	m.pendingN++
+	m.cancelPreviewAheadLocked()
 	if m.cancelAvailabilityVerify != nil {
 		m.cancelAvailabilityVerify()
 	}
@@ -1161,7 +1212,8 @@ func (m *Manager) reserve(ctx context.Context, user *core.User, caps core.Client
 		}
 		return nil
 	}
-	claim := unitRow{id: pending.ID, user: id.userID, client: clusterClientID(id), grp: group, kind: unitPending, data: sharedSnapshot(&pending), started: pending.StartedAt.UnixMilli()}
+	claim := unitRow{id: pending.ID, user: id.userID, client: clusterClientID(id), grp: group, kind: unitPending, data: sharedSnapshot(&pending), started: pending.StartedAt.UnixMilli(),
+		app: caps.App, appHere: appN, appLimit: caps.AppLimit}
 	if err := m.reg.admit(ctx, user, id, claim, userN, total, userLimit, serverLimit); err != nil {
 		m.mu.Lock()
 		m.unreserveLocked(id)
@@ -1280,7 +1332,8 @@ func (m *Manager) playStarts(ctx context.Context) (opened func()) {
 	return starts.PlayStarts()
 }
 
-func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, user *core.User, key core.RatingKey, caps core.ClientCaps, prefer string, exact, deferSupersession, playRequested bool, reuseID string) (prepared *core.PlaySession, retired core.SourceRetirement, prepareErr error) {
+func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, user *core.User, key core.RatingKey, caps core.ClientCaps, prefer string, exact, deferSupersession, playRequested bool, reuseID string) (*core.PlaySession, core.SourceRetirement, error) {
+	ctx = core.WithPress(ctx)
 	prepareStarted := time.Now()
 	preroll := core.PrerollPreparation(ctx)
 	if user == nil {
@@ -1329,7 +1382,7 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 			return false
 		}
 		g := s.current()
-		if refusedSources[g] {
+		if refusedSources[g] || g != nil && slices.Contains(core.TriedVersions(ctx), g.releaseID()) {
 			return false
 		}
 		if g != nil && g.filePlaybackFailure.Load() != nil && !caps.Download && !caps.StaticRead && !core.DiscNavigation(ctx) {
@@ -1364,33 +1417,9 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 			variantID := id
 			variantID.variant, variantID.exact = picked, exact
 			if prep := m.byIdent[variantID]; prep != nil && matchesOffer(prep) {
-				stale := !exact && m.pickedPreferenceStaleLocked(ctx, key, picked, m.now())
-				if fits(prep, picked) || (stale && prep.prefer == picked && fits(prep, "")) {
+				if fits(prep, picked) {
 					promotedReplaced = m.promotePreparedLocked(id, variantID, prep, caps.Protocol != "plex")
 				}
-			}
-		}
-		if prefer != "" && !exact && m.pickedPreferenceStaleLocked(ctx, key, prefer, m.now()) {
-			entry := m.stalePrefers[stalePreferKey{key, prefer}]
-			latchedPick := prefer
-			retry := entry.ttl - m.now().Sub(entry.at)
-			// Record after admission, outside m.mu, including when Auto reused
-			// an existing session and never called Resolve.
-			defer func() {
-				entry.played = ""
-				if prepared != nil && prepared.Resolution != nil {
-					entry.played = prepared.Resolution.Release.ID
-				}
-				if prepareErr != nil {
-					entry.reason += "; automatic preparation: " + prepareErr.Error()
-				}
-				m.recordPreferenceFallback(ctx, key, latchedPick, entry, retry, true)
-			}()
-			// The picked version fell back moments ago: this open is the
-			// automatic choice (stale_prefer.go).
-			prefer = ""
-			if deferSupersession {
-				id.variant = ""
 			}
 		}
 		m.lastCaps[user.ID] = caps
@@ -1431,9 +1460,14 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 				now := m.now()
 				if reuseID == "" && !m.sessionCountsForLimit(s, now) {
 					cfg := m.config()
-					userLimit := UserStreamLimit(cfg, user)
+					userLimit := viewerLimit(ctx, cfg, user)
 					serverLimit := cfg.Server.MaxStreams
 					userN, total, _ := m.reservationCountsLocked(id)
+					if limit := placesNow(ctx, caps.AppLimit); limit > 0 {
+						if n := m.appStreamsLocked(user.ID, caps, ""); n >= limit {
+							userN, userLimit = n, limit
+						}
+					}
 					automaticUsenet := serverLimit == 0 && s.current().usesUsenet()
 					if automaticUsenet {
 						serverLimit = ServerStreamLimit(cfg, m.opts.ConnectionsPerStream)
@@ -1486,8 +1520,7 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 					}
 					if restarting && !away {
 						// This is a new play, not another step in the old
-						// recovery chain. Proven permanent failures remain
-						// in openFailures and the resolver's bad-source store.
+						// recovery chain.
 						s.invalidateDirectRetryLocked()
 						s.resetTriedForNewPlayLocked()
 						if s.viewerState != "paused" || s.stoppedBySurface {
@@ -1615,14 +1648,10 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 			}
 		}
 	}
-	if f == nil && m.cooldownFailures != nil {
-		cacheKey := cooldownFlightKey(fk)
-		if failure, ok := m.cooldownFailures.Get(cacheKey); ok {
-			if m.now().Before(failure.Until) {
-				m.mu.Unlock()
-				return nil, nil, failure
-			}
-			m.cooldownFailures.Remove(cacheKey)
+	if f == nil {
+		if err := m.rememberedFailureLocked(ctx, fk, user, caps, recordRefusal && !preroll); err != nil {
+			m.mu.Unlock()
+			return nil, nil, err
 		}
 	}
 	warmForeground := recordRefusal && !detail && !unattended && !preroll
@@ -1806,6 +1835,8 @@ func (m *Manager) expireAbandonedFlight(fk flightKey, f *flight, gen int) {
 		m.mu.Unlock()
 		return
 	}
+	// Keep the request time even when another title is open. Only
+	// History knows whether this title actually played and when it ended.
 	g := m.detachSessionLocked(s)
 	s.mu.Lock()
 	s.appLeftAt = f.canceledAt
@@ -1819,7 +1850,132 @@ func (m *Manager) expireAbandonedFlight(fk flightKey, f *flight, gen int) {
 // Keep the result long enough for a feature to follow its trailers.
 const prerollHandoffWindow = 10 * time.Minute
 
-func cooldownFlightKey(fk flightKey) flightKey {
+// A Plex app may issue a new decision, start or file request immediately
+// after a terminal refusal, even with a new session ID. Use the same bounded
+// store and selection key as source cooldowns. A retry never extends the window.
+type prepareFailure struct {
+	err             error
+	until           time.Time
+	final, decision bool
+	settings        prepareSettings
+}
+
+type prepareRevision struct{ config, sources uint64 }
+
+func (m *Manager) prepareRevision() prepareRevision {
+	rev := prepareRevision{config: m.reserveConfigVersion.Load()}
+	if r, ok := m.deps.Resolver.(interface{ SourceGeneration() uint64 }); ok {
+		rev.sources = r.SourceGeneration()
+	}
+	return rev
+}
+
+type prepareSettings struct {
+	revision                 prepareRevision
+	pool, eligibility        string
+	viewer                   time.Time
+	options                  frontend.PlayOptions
+	negotiated               bool
+	quality                  core.ClientQualityCap
+	preferredHeight, bitrate int
+}
+
+func (m *Manager) prepareSettings(ctx context.Context, key core.RatingKey, user *core.User, caps core.ClientCaps) prepareSettings {
+	settings := prepareSettings{revision: m.prepareRevision(), viewer: user.UpdatedAt}
+	settings.quality = core.ClientQualityCapFrom(ctx)
+	settings.preferredHeight, settings.bitrate = caps.PreferredSourceHeight, caps.MaxBitrateKbps
+	caps.PreferredSourceHeight, caps.MaxBitrateKbps = 0, 0
+	settings.eligibility, _ = clientEligibility(caps)
+	settings.options, settings.negotiated = frontend.PlayOptionsFrom(ctx)
+	if rv, ok := m.deps.Resolver.(candidateRevisioner); ok {
+		settings.pool, _ = rv.CandidateRevision(&core.Title{Key: key})
+	}
+	return settings
+}
+
+func (m *Manager) rememberedFailureLocked(ctx context.Context, fk flightKey, user *core.User, caps core.ClientCaps, play bool) error {
+	if m.prepareFailures == nil {
+		return nil
+	}
+	key := failureFlightKey(fk)
+	failure, ok := m.prepareFailures.Get(key)
+	if !ok {
+		return nil
+	}
+	if !m.now().Before(failure.until) {
+		m.prepareFailures.Remove(key)
+		return nil
+	}
+	if !failure.final {
+		return failure.err
+	}
+	if !play || caps.Protocol != "plex" || caps.Download || core.IsPlaybackProbe(ctx) {
+		return nil
+	}
+	settings := m.prepareSettings(ctx, fk.id.key, user, caps)
+	// A direct file request has no negotiation of its own.
+	if !settings.negotiated {
+		settings.negotiated, settings.options = failure.settings.negotiated, failure.settings.options
+	}
+	// A native loader can omit the quality limits from the decision.
+	// A new decision, including one that removes a limit, stands on its own.
+	if failure.decision && !core.PlexDecision(ctx) {
+		if settings.quality.Height == 0 && settings.preferredHeight == 0 {
+			settings.quality.Height, settings.preferredHeight = failure.settings.quality.Height, failure.settings.preferredHeight
+		}
+		if settings.quality.BitrateKbps == 0 && settings.bitrate == 0 {
+			settings.quality.BitrateKbps, settings.bitrate = failure.settings.quality.BitrateKbps, failure.settings.bitrate
+		}
+	}
+	if settings != failure.settings || settings.eligibility == "" {
+		m.prepareFailures.Remove(key)
+		return nil
+	}
+	return &frontend.RememberedPrepareError{Cause: failure.err, Repeated: true}
+}
+
+func finalPrepareFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	if code, _, _ := frontend.PlaybackPending(err); code != "" || !core.SourceRetryAt(err).IsZero() {
+		return false
+	}
+	for _, transient := range []error{context.Canceled, context.DeadlineExceeded, core.ErrJobsBusy,
+		core.ErrPlaybackSourceTimeout, core.ErrSourceUnavailable, core.ErrIndexerHostBusy,
+		core.ErrBudgetExhausted, core.ErrDebridAuth, core.ErrDebridThrottled, core.ErrLocalRootOffline,
+		core.ErrSourceAuth, core.ErrNotCached, core.ErrStreamLimit} {
+		if errors.Is(err, transient) {
+			return false
+		}
+	}
+	var open *failedOpenError
+	if errors.As(err, &open) && open.cause != nil && !finalPrepareFailure(open.cause) {
+		return false
+	}
+	var pick *core.PickedVersionError
+	if errors.As(err, &pick) {
+		return !pick.Uncached && finalPrepareFailure(pick.Cause)
+	}
+	var pin *core.PinnedReleaseError
+	if errors.As(err, &pin) {
+		return finalPrepareFailure(pin.Cause)
+	}
+	var incompatible *frontend.NoCompatiblePathError
+	return errors.Is(err, core.ErrNotAvailable) || errors.Is(err, core.ErrNotFound) ||
+		errors.Is(err, core.ErrCopyGone) || errors.Is(err, vault.ErrPayloadMissing) ||
+		errors.Is(err, core.ErrNoUsableFile) || errors.Is(err, core.ErrArchiveUnstreamable) ||
+		errors.Is(err, core.ErrClientConversionRefused) || errors.As(err, &incompatible) || settledOpenFailure(err)
+}
+
+func (m *Manager) rememberFailureLocked(fk flightKey, failure prepareFailure) {
+	if m.prepareFailures == nil {
+		m.prepareFailures = lru.New(lru.Options[flightKey, prepareFailure]{MaxEntries: 512})
+	}
+	m.prepareFailures.Add(failureFlightKey(fk), failure)
+}
+
+func failureFlightKey(fk flightKey) flightKey {
 	fk.deferSupersession = false
 	fk.id.replacement = false
 	fk.id.exact = false // fk.exact preserves explicit version selection.
@@ -1828,6 +1984,7 @@ func cooldownFlightKey(fk flightKey) flightKey {
 }
 
 func (m *Manager) startFlight(ctx context.Context, f *flight, fk flightKey, user *core.User, caps core.ClientCaps) {
+	f.revision = m.prepareRevision()
 	done := perftrace.BeginBackgroundWork(ctx)
 	go func() {
 		defer done()
@@ -1873,12 +2030,16 @@ func (m *Manager) runFlight(ctx context.Context, f *flight, fk flightKey, user *
 			// A source that names no time lets a viewer ask again soon. The long
 			// wait is what background work was told, and must not hold a Play.
 			(!cooldown.Assumed || cooldown.Until.Sub(m.now()) <= time.Minute) {
-			if m.cooldownFailures == nil {
-				m.cooldownFailures = lru.New(lru.Options[flightKey, *core.PlaybackCooldownError]{MaxEntries: 512})
+			m.rememberFailureLocked(fk, prepareFailure{err: cooldown, until: cooldown.Until})
+		} else if caps.Protocol == "plex" && fk.id.clientID != "" && !fk.id.decisionHead &&
+			f.playRequest && !fk.discPrewarm && !f.preroll && !caps.Download && f.canceledAt.IsZero() &&
+			ctx.Err() == nil && !core.IsPlaybackProbe(ctx) && !f.invalidated && finalPrepareFailure(err) {
+			settings := m.prepareSettings(ctx, fk.id.key, user, caps)
+			if f.revision == settings.revision && settings.eligibility != "" {
+				m.rememberFailureLocked(fk, prepareFailure{err: err, until: m.now().Add(5 * time.Second), final: true, decision: core.PlexDecision(ctx), settings: settings})
+				err = &frontend.RememberedPrepareError{Cause: err}
 			}
-			m.cooldownFailures.Add(cooldownFlightKey(fk), cooldown)
 		}
-
 	}
 	if err != nil && m.byIdent[fk.id] == nil {
 		delete(m.channelGroups, fk.id)
@@ -1998,6 +2159,7 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 			return nil, err
 		}
 		m.pendingVersionSwitches++
+		m.cancelPreviewAheadLocked()
 		if m.cancelAvailabilityVerify != nil {
 			m.cancelAvailabilityVerify()
 		}
@@ -2513,6 +2675,7 @@ func (m *Manager) TrackEncodedDeliveryContext(ctx context.Context, id string) (r
 	s.encodedOutput = true
 	s.mu.Unlock()
 	active := false
+	answered := s.asked.begin(ctx, core.OneFile(ctx), m.now)
 	return func(n int) {
 			if !active {
 				active = true
@@ -2524,6 +2687,7 @@ func (m *Manager) TrackEncodedDeliveryContext(ctx context.Context, id string) (r
 				m.noteFirstBytes(ctx, s)
 			}
 		}, func() {
+			answered(nil)
 			if active {
 				now := m.now()
 				m.recordEncodedOutput(s, now)
@@ -3200,6 +3364,9 @@ func (m *Manager) detachSessionLocked(s *session) *generation {
 }
 
 func (m *Manager) finishSessionStop(ctx context.Context, s *session, g *generation) {
+	if g != nil {
+		g.stopFetching()
+	}
 	id := s.id
 	s.mu.Lock()
 	delivered := s.startupMediaDeliveredLocked()
@@ -3362,7 +3529,7 @@ func (m *Manager) SetVelaOpeningDecisionContext(ctx context.Context, id string, 
 			prev.VideoCodec != d.VideoCodec || prev.MaxHeight != d.MaxHeight || prev.BitrateKbps != d.BitrateKbps ||
 			prev.Container != d.Container {
 			s.reserveRevision++
-			s.outputViewing = outputViewingClock{}
+			s.outputViewing = viewingClock{}
 		}
 		s.deliveryDecision = &d
 		s.decisionReason = d.Reason
@@ -3551,9 +3718,9 @@ func (m *Manager) expire() {
 	ctx := perftrace.WithOrigin(context.Background(), "playback session expiry")
 	now := m.now()
 	m.mu.Lock()
-	if m.cooldownFailures != nil {
-		m.cooldownFailures.RemoveFunc(func(_ flightKey, failure *core.PlaybackCooldownError) bool {
-			return !now.Before(failure.Until)
+	if m.prepareFailures != nil {
+		m.prepareFailures.RemoveFunc(func(_ flightKey, failure prepareFailure) bool {
+			return !now.Before(failure.until)
 		})
 	}
 	list := make([]*session, 0, len(m.sessions))

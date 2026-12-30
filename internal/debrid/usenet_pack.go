@@ -97,10 +97,11 @@ func coreTrackToNZB(t *core.TrackHint) *nzb.TrackHint {
 
 func episodeHintForTarget(t *core.ReleaseTarget, singleOK bool) nzb.EpisodeHint {
 	hint := nzb.EpisodeHint{
-		Season:   t.Season,
-		Episode:  t.Episode,
-		Absolute: t.AbsoluteEpisode,
-		SingleOK: singleOK,
+		Season:          t.Season,
+		Episode:         t.Episode,
+		Absolute:        t.AbsoluteEpisode,
+		ThroughNumbered: t.ThroughNumbered,
+		SingleOK:        singleOK,
 	}
 	for _, n := range t.Aliases {
 		if n.Season > 0 && n.Episode > 0 {
@@ -254,8 +255,8 @@ func episodeNZBDoc(doc *nzb.NZB, t *core.ReleaseTarget) ([]byte, error) {
 		// (for example, S01E59-E64.rar inside a larger pack) may hold each
 		// episode as a separate member or as one combined obfuscated file.
 		for _, u := range chosen {
-			if u.archive && len(releaseparse.Parse(u.name).Episodes) > 1 {
-				hint := episodeHintForTarget(t, true)
+			if u.archive && (t.ThroughNumbered || len(releaseparse.Parse(u.name).Episodes) > 1) {
+				hint := episodeHintForTarget(t, !t.ThroughNumbered)
 				extra = map[string]string{nzb.MetaEpisode: hint.String()}
 				break
 			}
@@ -488,7 +489,9 @@ func opaqueArchives(units []packUnit, t *core.ReleaseTarget) []packUnit {
 	var out []packUnit
 	for _, u := range units {
 		info := releaseparse.Parse(u.name)
-		if !u.archive || len(info.Episodes) > 0 || len(info.AbsoluteEpisodes) > 0 {
+		// A series-wide range describes the archive, not a single member.
+		rangePack := t.ThroughNumbered && info.FullSeason && len(info.Seasons) > 1
+		if !u.archive || len(info.Episodes) > 0 || (len(info.AbsoluteEpisodes) > 0 && !rangePack) {
 			continue
 		}
 		if len(info.Seasons) > 0 && !targetAllowsSeason(t, info.Seasons) || !fileCourMatchesTarget(u.name+".mkv", t) {
@@ -548,6 +551,12 @@ func pickPackUnits(units []packUnit, t *core.ReleaseTarget) []packUnit {
 	var best, seasonCounted []packUnit
 	for _, u := range units {
 		if !fileCourMatchesTarget(u.name+".mkv", t) || !sizeGate.Accept(u.name+".mkv", u.bytes) {
+			continue
+		}
+		if t.ThroughNumbered {
+			if releaseparse.ThroughNumberedFile(u.name+".mkv", t.Season, t.Episode, t.AbsoluteEpisode) {
+				best = append(best, u)
+			}
 			continue
 		}
 		info := releaseparse.Parse(u.name)

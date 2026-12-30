@@ -301,6 +301,24 @@ func (l *libraryProfiles) withVideoPage(ctx context.Context, titles []core.Title
 	if len(refs) == 0 {
 		return ctx
 	}
+	videos, err := l.videoTitles(ctx, titles)
+	if err != nil || len(videos) == 0 {
+		return ctx
+	}
+	page := make(map[core.LibraryID]map[core.RatingKey]bool)
+	for id := range refs {
+		lib, err := l.app.libraries.Get(ctx, id)
+		if err != nil {
+			continue
+		}
+		// InLibrary can retry unknown answers individually.
+		page[id], _ = l.videoMembers(ctx, lib, videos)
+	}
+	return context.WithValue(ctx, libraryProfilePageKey{}, page)
+}
+
+// videoTitles resolves the shows of allocated episodes once for all libraries.
+func (l *libraryProfiles) videoTitles(ctx context.Context, titles []core.Title) ([]core.Title, error) {
 	var videos []core.Title
 	var needParents []core.RatingKey
 	for _, title := range titles {
@@ -311,13 +329,10 @@ func (l *libraryProfiles) withVideoPage(ctx context.Context, titles []core.Title
 			}
 		}
 	}
-	if len(videos) == 0 {
-		return ctx
-	}
 	if len(needParents) > 0 {
 		parents, err := l.app.catalog.ChildAncestry(ctx, needParents)
 		if err != nil {
-			return ctx
+			return nil, err
 		}
 		for i := range videos {
 			if parent, ok := parents[videos[i].Key]; ok {
@@ -325,50 +340,49 @@ func (l *libraryProfiles) withVideoPage(ctx context.Context, titles []core.Title
 			}
 		}
 	}
-	page := make(map[core.LibraryID]map[core.RatingKey]bool)
-	for id := range refs {
-		lib, err := l.app.libraries.Get(ctx, id)
-		if err != nil {
+	return videos, nil
+}
+
+// videoMembers checks all candidates for one library in a batch per media type.
+func (l *libraryProfiles) videoMembers(ctx context.Context, lib core.Library, videos []core.Title) (map[core.RatingKey]bool, error) {
+	var readErr error
+	answers := make(map[core.RatingKey]bool, len(videos))
+	type lookup struct {
+		filter core.Filter
+		keys   []core.RatingKey
+		items  []core.RatingKey
+	}
+	groups := make(map[core.MediaType]*lookup)
+	for i := range videos {
+		title := &videos[i]
+		key := libraryMembershipKey(lib, title.Key, libraryProfileKey(title))
+		filter, query, member := libraryProfileFilter(lib, title, key)
+		if !query {
+			answers[title.Key] = member
 			continue
 		}
-		answers := make(map[core.RatingKey]bool, len(videos))
-		type lookup struct {
-			filter core.Filter
-			keys   []core.RatingKey
-			items  []core.RatingKey
+		if key == 0 {
+			continue
 		}
-		groups := make(map[core.MediaType]*lookup)
-		for i := range videos {
-			title := &videos[i]
-			key := libraryMembershipKey(lib, title.Key, libraryProfileKey(title))
-			filter, query, member := libraryProfileFilter(lib, title, key)
-			if !query {
-				answers[title.Key] = member
-				continue
-			}
-			if key == 0 {
-				continue
-			}
-			group := groups[filter.Type]
-			if group == nil {
-				group = &lookup{filter: filter}
-				groups[filter.Type] = group
-			}
-			group.keys = append(group.keys, key)
-			group.items = append(group.items, title.Key)
+		group := groups[filter.Type]
+		if group == nil {
+			group = &lookup{filter: filter}
+			groups[filter.Type] = group
 		}
-		for _, group := range groups {
-			members, err := l.app.catalog.TitlesInFilter(ctx, group.filter, group.keys)
-			if err != nil {
-				continue
-			}
-			for i, key := range group.keys {
-				answers[group.items[i]] = members[key]
-			}
-		}
-		page[id] = answers
+		group.keys = append(group.keys, key)
+		group.items = append(group.items, title.Key)
 	}
-	return context.WithValue(ctx, libraryProfilePageKey{}, page)
+	for _, group := range groups {
+		members, err := l.app.catalog.TitlesInFilter(ctx, group.filter, group.keys)
+		if err != nil {
+			readErr = err
+			continue
+		}
+		for i, key := range group.keys {
+			answers[group.items[i]] = members[key]
+		}
+	}
+	return answers, readErr
 }
 
 // titleMedia classifies a title as a movie or a show for library matching.

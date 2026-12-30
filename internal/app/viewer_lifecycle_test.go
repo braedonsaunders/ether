@@ -73,6 +73,9 @@ VALUES('source-recording',?,'source-job','source-match','','recording',100,'{}',
       ('target-recording',?,'target-job','target-match','','recording',200,'{}',1,1)`, src, dst)
 	exec(`INSERT INTO notify_playback_failure(viewer_id,title_key,reason_key,expires_at) VALUES(?,'10','failed',1),(?,'11','failed',1)`, src, dst)
 
+	for _, id := range []int64{src, dst} {
+		exec("INSERT INTO livetv_reminders VALUES(?,'',1,'',0,'{}'),(?, 'mark',1,'c',10,'{}')", id, id)
+	}
 	if err := users.MergeViewers(ctx, src, dst); err != nil {
 		t.Fatal(err)
 	}
@@ -87,6 +90,9 @@ VALUES('source-recording',?,'source-job','source-match','','recording',100,'{}',
 	var offset int64
 	if err := db.QueryRowContext(ctx, `SELECT view_offset_ns FROM state_watch WHERE user_id=? AND rating_key=10`, dst).Scan(&offset); err != nil || offset != 200 {
 		t.Fatalf("target watch offset=%d err=%v, want 200", offset, err)
+	}
+	if count("SELECT count(*) FROM livetv_reminders WHERE viewer_id=?", src) != 0 || count("SELECT count(*) FROM livetv_reminders WHERE viewer_id=?", dst) != 2 {
+		t.Fatal("reminder merge")
 	}
 	if n := count(`SELECT COUNT(*) FROM state_watch WHERE user_id=?`, dst); n != 2 {
 		t.Fatalf("target watch rows=%d, want 2", n)
@@ -170,6 +176,9 @@ VALUES('source-recording',?,'source-job','source-match','','recording',100,'{}',
 	// deleting) the shared collection.
 	if err := users.RemoveViewer(ctx, dst); err != nil {
 		t.Fatal(err)
+	}
+	if count("SELECT count(*) FROM livetv_reminders WHERE viewer_id=?", dst) != 0 {
+		t.Fatal("reminder purge")
 	}
 	checkCollections(0, 5, 6, 7)
 	for table, col := range left {

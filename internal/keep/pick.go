@@ -171,6 +171,7 @@ type targetKey struct {
 	Season, Episode                   int
 	CanonicalSeason, CanonicalEpisode int
 	AbsoluteEpisode                   int
+	ThroughNumbered                   bool `json:",omitempty"`
 	Cour, CourEpisode                 int
 	SeasonSplit, Anime                bool
 	EpisodeOrder                      core.EpisodeOrder
@@ -194,7 +195,8 @@ func TargetKeyOf(t *core.ReleaseTarget) string {
 	}
 	b, _ := json.Marshal(targetKey{
 		Season: t.Season, Episode: t.Episode, CanonicalSeason: t.CanonicalSeason, CanonicalEpisode: t.CanonicalEpisode,
-		AbsoluteEpisode: t.AbsoluteEpisode, Cour: t.Cour, CourEpisode: t.CourEpisode, SeasonSplit: t.SeasonSplit, Anime: t.Anime,
+		AbsoluteEpisode: t.AbsoluteEpisode, ThroughNumbered: t.ThroughNumbered,
+		Cour: t.Cour, CourEpisode: t.CourEpisode, SeasonSplit: t.SeasonSplit, Anime: t.Anime,
 		EpisodeOrder: t.EpisodeOrder, Crosswalk: t.CrosswalkPack != nil, PackID: t.PackID, BroadcastDate: t.BroadcastDate,
 		FileIndex: t.FileIndex, MemberIndex: t.MemberIndex, ExactFile: t.ExactFile, Member: t.Member, FileName: t.FileName,
 		FileSelector: t.FileSelector, Track: t.Track, AllowNonVideo: t.AllowNonVideo, MIME: t.MIME,

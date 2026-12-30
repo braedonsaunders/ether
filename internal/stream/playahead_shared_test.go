@@ -132,6 +132,7 @@ func forBothModes(t *testing.T, name string, test func(*testing.T, *sharedRun)) 
 					engine, r.run = rollingEngine, (*source).playAheadRun
 				}
 				r.src = goalSource(t, f.fakeFetcher, engine(t, f, cache), "range.mkv")
+				synctest.Wait() // the read above may still look at its reader, which the tests change
 				r.a = goalCursor(t, r.src)
 				r.a.consumed = playMinConsumed
 				r.a.tally.Store(r.src.sessions.of("a"))
@@ -546,6 +547,7 @@ type sharedPlay struct {
 	length     time.Duration
 	hang, back time.Duration
 	refuse     func(id string) bool
+	near       int64 // the most a near window holds, if not 1 MiB
 }
 
 // sharedSample is what each viewer has ready past its reader.
@@ -580,7 +582,7 @@ func (p sharedPlay) play(t *testing.T) (r sharedResult) {
 		cache := &roomCache{}
 		cache.room.Store(1 << 30)
 		e := newTestEngine(t, f, cache, Options{
-			HotBufferBytes: 8 << 20, ReadAheadMin: 1 << 20, ReadAheadMax: 1 << 20, PlaybackReadAhead: sharedDepth,
+			HotBufferBytes: 8 * max(p.near, 1<<20), ReadAheadMin: 1 << 20, ReadAheadMax: max(p.near, 1<<20), PlaybackReadAhead: sharedDepth,
 			PrefetchParallel: p.parallel,
 		})
 		doc := post(t, f.fakeFetcher, filmPart, postFile{name: sharedName, data: mkvBytes(7, int(sharedFilm.Seconds())*sharedRate)})
@@ -779,6 +781,47 @@ func TestAThinLineFillsTheReserve(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The near reading fills two viewers of one film evenly on a line that carries
+// both. One of them reads all the time and the other waits for long reads: that
+// must not give the first one every free place.
+func TestNearReadingIsSharedByTwoViewers(t *testing.T) {
+	const often = 500 * time.Millisecond
+	for _, every := range []time.Duration{often, 3 * time.Second} {
+		t.Run(every.String(), func(t *testing.T) {
+			r := sharedPlay{
+				viewers: []sharedViewer{{every: often}, {at: sharedFilm / 2, start: 10 * time.Second, every: every}},
+				speed:   2.4, parallel: defaultPrefetchParallel, length: 125 * time.Second, near: 10 << 20,
+			}.play(t)
+			for _, at := range []time.Duration{60 * time.Second, 90 * time.Second, 120 * time.Second} {
+				if a, b := r.ready(0, at), r.ready(1, at); min(a, b) < 5*time.Second || max(a, b) > min(a, b)+10*time.Second {
+					t.Errorf("ready after %v: %v and %v", at, a, b)
+				}
+			}
+			if t.Failed() {
+				t.Log(r)
+			}
+		})
+	}
+}
+
+// A line that just carries two viewers of one film. Neither has much in hand, so
+// each article takes long: the players' own reads must not order again what is
+// about to arrive.
+func TestALineThatJustCarriesTwoViewers(t *testing.T) {
+	const often = 500 * time.Millisecond
+	for _, near := range []int64{1 << 20, 10 << 20} {
+		t.Run(fmt.Sprintf("%d MiB", near>>20), func(t *testing.T) {
+			r := sharedPlay{
+				viewers: []sharedViewer{{every: often}, {at: sharedFilm / 2, every: often}},
+				speed:   2.1, parallel: defaultPrefetchParallel, length: 200 * time.Second, near: near,
+			}.play(t)
+			if stood := max(r.dry[0], r.dry[1]); stood > 3*time.Second {
+				t.Errorf("a picture stood still for %v\n%v", stood, r)
+			}
+		})
 	}
 }
 

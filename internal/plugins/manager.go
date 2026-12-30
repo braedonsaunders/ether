@@ -74,6 +74,8 @@ type Backends struct {
 	KindLiveSearch       func(ctx context.Context, pluginID string, viewerID int64, kindKey, query string, limit int) (found int, err error)
 	ResolveSources       func(ctx context.Context, pluginID string, q core.SourceQuery) ([]core.SourceCandidate, error)
 	ResolveSourcesResult func(ctx context.Context, pluginID string, q core.SourceQuery) (core.SourceResolveResult, error)
+	// OpenRelease opens one file of a source plugin's release for http.fetchToCache.
+	OpenRelease func(ctx context.Context, pluginID string, ref core.PluginReleaseRef, file string) (core.MediaSource, error)
 
 	NormalizeStoredReleaseLinks func(context.Context, []byte) ([]byte, error)
 
@@ -559,9 +561,21 @@ func (m *Manager) SetGrants(ctx context.Context, id string, g Grants) error {
 	if g.LiveTVSources != nil {
 		g.LiveTVSources = normalizeGrantIDs(g.LiveTVSources)
 	}
+	switch g.CopyReleases {
+	case CopyReleasesWanted:
+		// Only the plugin's own try opens the question: a page that still shows
+		// it must not undo an answer given since.
+		g.CopyReleases = ""
+	case "", CopyReleasesAllowed, CopyReleasesDeclined:
+	default:
+		return &ValidationError{Fields: []FieldError{{Field: "copyReleases", Message: "The request was not understood."}}}
+	}
 	dropped, err := m.store.saveGrants(ctx, r, &g, r.Manifest, false, nil)
 	if err != nil {
 		return err
+	}
+	if g.CopyReleases == CopyReleasesAllowed || g.CopyReleases == CopyReleasesDeclined {
+		m.copyReleasesAnswered(ctx, id)
 	}
 	m.noteOutboxDrops(ctx, r, dropped)
 	m.pruneBlockedLocalHosts(id, g.LocalHosts)

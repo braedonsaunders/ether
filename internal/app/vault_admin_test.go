@@ -17,6 +17,17 @@ import (
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
+func TestVaultReleasesUnavailable(t *testing.T) {
+	mux := http.NewServeMux()
+	(&App{}).registerVaultAdmin(mux)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/vault/releases", nil))
+	var body struct{ Code string }
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || w.Code != http.StatusServiceUnavailable || body.Code != "saved_releases_unavailable" {
+		t.Fatal(w.Code, w.Body, err)
+	}
+}
+
 func TestVaultReleasesResolvesIndexerNamesAndSortsServerSide(t *testing.T) {
 	ctx := t.Context()
 	db := store.OpenTest(t)

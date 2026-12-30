@@ -53,3 +53,71 @@ func TestACopied4KHEVCChannelIsReadFourSecondsAhead(t *testing.T) {
 		}
 	}
 }
+
+// Plex on Apple's devices waits for a first list of 6.5 s. The reader of a 4K HEVC copy
+// runs that far ahead until the list is out, and 4 s from then on.
+func TestThe4KReaderCoversTheWaitOfPlexOnApple(t *testing.T) {
+	for name, tc := range map[string]struct {
+		caps core.ClientCaps
+		lead time.Duration
+	}{
+		"Plex on Apple TV": {plexTV, plexAppleOpening + 2*time.Second},
+		"Plex tvOS":        {core.ClientCaps{Protocol: "plex", Product: "Plex", Platform: "tvOS"}, plexAppleOpening + 2*time.Second},
+		"iPhone":           {core.ClientCaps{Protocol: "plex", Product: "Plex for iOS", Platform: "iOS"}, 0},
+		"iPad":             {core.ClientCaps{Protocol: "plex", Product: "Plex", Platform: "iPadOS"}, 0},
+		"Mac":              {core.ClientCaps{Protocol: "plex", Product: "Plex HTPC", Platform: "macOS"}, 0},
+		"Plezy":            {core.ClientCaps{Protocol: "plex", Product: "Plezy", Platform: "tvOS"}, 0},
+		"Plex on Android":  {core.ClientCaps{Protocol: "plex", Platform: "Android"}, 0},
+	} {
+		s, ss, g := &Service{}, &session{}, &inputGrant{ctx: t.Context(), steady: true}
+		s.inputRelay.bySess = map[*session]*inputGrant{ss: g}
+		p := &relayProducer{s: s, cut: 2 * time.Second, caps: tc.caps, dec: core.Decision{VideoCopy: true, Container: transcode.ContainerMPEGTS},
+			info: core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", Width: 3840, Height: 2160}}},
+			tl:   newOwnedTimeline("4k", slog.New(slog.DiscardHandler), nil, 12*time.Second, nil)}
+		p.bind(ss)
+		p.tl.expectStart(1, 11*time.Second)
+		lead := func(want time.Duration) {
+			t.Helper()
+			p.mu.Lock()
+			p.setHandOverLocked(p.cut)
+			p.mu.Unlock()
+			if got := time.Duration(g.handOver.Load()); got != want || p.tl.handOver != 0 || p.tl.startPieces != 0 {
+				t.Errorf("%s: the reader runs %v ahead, want %v; the playlist %v, %d pieces", name, got, want, p.tl.handOver, p.tl.startPieces)
+			}
+		}
+		lead(tc.lead)
+		p.tl.ingest(&ownedSegment{ext: "ts", dur: 2 * time.Second})
+		if !p.tl.started() {
+			t.Fatal("no list")
+		}
+		lead(0)
+	}
+}
+
+// The lead for the first list ends by itself with the first piece behind it, also on a
+// channel whose pieces are all of one length.
+func TestThe4KReaderComesBackOnceTheListIsOut(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	p := plexAppleProducer(t, "mpegts", plexTV, &now, core.Decision{VideoCopy: true, Container: transcode.ContainerMPEGTS}, 0)
+	p.info = core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", Width: 3840, Height: 2160}}}
+	p.cut, p.copyFirst, p.openedMedia = 2*time.Second, true, true
+	ss, g := &session{}, &inputGrant{ctx: t.Context(), steady: true}
+	p.s.inputRelay.bySess = map[*session]*inputGrant{ss: g}
+	p.bind(ss)
+	p.tl.expectStart(1, 11*time.Second)
+	for i := range 8 {
+		out := p.tl.started()
+		seg := &ownedSegment{ext: "ts", dur: 2 * time.Second, data: []byte("piece"), format: mediaFormat{video: "hevc"}}
+		if !p.accept(seg) {
+			t.Fatalf("piece %d is left out", i)
+		}
+		if lead := time.Duration(g.handOver.Load()); (lead == 0) != out {
+			t.Fatalf("piece %d: list out %t, the reader runs %v ahead", i, out, lead)
+		}
+		p.tl.ingest(seg)
+		now = now.Add(100 * time.Millisecond)
+	}
+	if !p.tl.started() {
+		t.Fatal("no list")
+	}
+}

@@ -15,6 +15,8 @@ import (
 type IndexersPausedError = core.IndexersPausedError
 type NoProfileReleaseError = core.NoProfileReleaseError
 
+var ErrWorkerSubtitle = errors.New("This server can't play this title with the selected subtitles. Turn subtitles off and try again.")
+
 const PlaybackCapacityCode = "playback_capacity"
 
 var playbackErrorLocaleMatcher = language.NewMatcher([]language.Tag{
@@ -112,7 +114,14 @@ var playbackRetryText = [...]string{
 
 // PlaybackSourceProblem maps internal causes to viewer messages and media response status.
 func PlaybackSourceProblem(err error, languages ...string) (code string, status int, message string) {
-	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
+	tag, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
+	if errors.Is(err, ErrWorkerSubtitle) {
+		msg := ErrWorkerSubtitle.Error()
+		if base, _ := tag.Base(); base.String() == "fr" {
+			msg = "Ce serveur ne peut pas lire ce titre avec les sous-titres sélectionnés. Désactive les sous-titres et réessaie."
+		}
+		return "subtitle_unavailable", http.StatusUnprocessableEntity, msg
+	}
 	text := viewerPlaybackText[locale]
 	if delay := time.Until(core.SourceRetryAt(err)); delay > 0 {
 		if core.SourceRetryAssumed(err) {
@@ -129,8 +138,16 @@ func PlaybackSourceProblem(err error, languages ...string) (code string, status 
 	var limit *core.ServerStreamLimitError
 	var uncached *core.UncachedError
 	var recording *core.RecordingNodeOfflineError
+	var lines *core.ProviderConnectionCapError
 	var sources *core.SourcesError
+	var plugin *core.PluginNotAvailableError
 	switch {
+	case errors.As(err, new(*core.RecordingHoldsError)):
+		return ProviderBusyCode, http.StatusServiceUnavailable, RecordingHoldsMessage(err, languages...)
+	case errors.As(err, &lines):
+		return ProviderBusyCode, http.StatusServiceUnavailable, ProviderBusyMessage(err, languages...)
+	case errors.As(err, &plugin) && plugin.Message != "":
+		return "not_available", http.StatusNotFound, plugin.Message
 	case errors.As(err, &recording):
 		message := core.RecordingNodeOfflineMessage
 		fallback := strings.ReplaceAll(message, "{node}", recording.Node)
@@ -186,6 +203,9 @@ func WritePlaybackSourceProblem(w http.ResponseWriter, err error, languages ...s
 	}
 	w.Header().Set("X-Ether-Media-Error", code)
 	w.Header().Set("Cache-Control", "no-store")
+	if code == ProviderBusyCode {
+		SetPlaybackRetry(w, code, 5)
+	}
 	http.Error(w, msg, status)
 	return true
 }
@@ -193,6 +213,12 @@ func WritePlaybackSourceProblem(w http.ResponseWriter, err error, languages ...s
 // WriteAppConnectionError reports admission failures before media headers are sent.
 func WriteAppConnectionError(w http.ResponseWriter, r *http.Request, err error) {
 	if WritePlaybackPending(w, err, r.Header.Get("Accept-Language")) || WritePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {
+		return
+	}
+	if errors.As(err, new(*core.ViewerStreamLimitError)) {
+		w.Header().Set("X-Ether-Media-Error", PlaybackCapacityCode)
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, PlaybackStreamLimitMessage(r.Header.Get("Accept-Language")), http.StatusTooManyRequests)
 		return
 	}
 	var reqLang *RequiredAudioLanguageError

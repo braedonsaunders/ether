@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/logredact"
@@ -83,7 +84,10 @@ type cooldownAccount struct {
 type cooldownAccountKey struct{}
 
 func (c *Client) cooldownAccount() cooldownAccount {
-	cfg := c.Config()
+	return cooldownAccountFor(c.Config())
+}
+
+func cooldownAccountFor(cfg config.Indexer) cooldownAccount {
 	id := cfg.ID
 	if id == "" {
 		id = indexerName(cfg)
@@ -92,15 +96,15 @@ func (c *Client) cooldownAccount() cooldownAccount {
 }
 
 func (c *Client) withCooldownAccount(ctx context.Context) context.Context {
-	if _, ok := ctx.Value(cooldownAccountKey{}).(cooldownAccount); ok {
+	if _, ok := ctx.Value(cooldownAccountKey{}).(requestAccounts); ok {
 		return ctx
 	}
-	return context.WithValue(ctx, cooldownAccountKey{}, c.cooldownAccount())
+	return context.WithValue(ctx, cooldownAccountKey{}, c.requestAccounts())
 }
 
 func (c *Client) requestCooldownAccount(ctx context.Context) cooldownAccount {
-	if account, ok := ctx.Value(cooldownAccountKey{}).(cooldownAccount); ok {
-		return account
+	if account, ok := ctx.Value(cooldownAccountKey{}).(requestAccounts); ok {
+		return account.cooldown
 	}
 	return c.cooldownAccount()
 }
@@ -337,10 +341,10 @@ func (c *Client) responseRateHeaders(ctx context.Context, resp *http.Response) (
 }
 
 func rateHeaderReset(raw string, now time.Time) time.Duration {
-	// Some servers send Unix seconds, others send seconds until reset.
+	// Some servers send Unix time, others send seconds until reset.
 	n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 	if err == nil && n >= 1_000_000_000 {
-		d := time.Unix(n, 0).Sub(now)
+		d := retryafter.Epoch(n).Sub(now)
 		return min(max(0, d), maxRateLimitPause)
 	}
 	d, _ := retryafter.Parse(raw, now, maxRateLimitPause)

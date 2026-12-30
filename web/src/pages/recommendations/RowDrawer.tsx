@@ -2604,6 +2604,14 @@ export function RowDrawer({
     ctx.library?.id ?? row?.scope.libraries?.[0] ?? source?.libraries?.[0] ?? null;
   const libraryTitle = ctx.library === null && source?.split;
   const supportsLibraryTag = Boolean(row?.scope.perLibrary || singleLibrary);
+  const rowNameTag =
+    source?.kind === "because-you-watched"
+      ? "{title}"
+      : source?.kind === "more-from-person"
+        ? "{name}"
+        : source?.kind === "top-rated" && row?.source.params?.genre
+          ? "{genre}"
+          : undefined;
   const hasLibraryTag = (row?.name ?? "").includes("{library}");
   const insertLibraryTag = () => {
     if (!row) return;
@@ -3091,6 +3099,9 @@ export function RowDrawer({
                               ? t("A combined row leaves the library name out of the title.")
                               : t("Leave it empty to use the source's name.")}
                       </span>
+                      {rowNameTag ? (
+                        <span>{t("Use {tag} in the row name.", { tag: rowNameTag })}</span>
+                      ) : null}
                       {supportsLibraryTag && !viewerOnly && !hasLibraryTag ? (
                         <button
                           type="button"

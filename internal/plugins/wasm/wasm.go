@@ -1,7 +1,9 @@
 package wasm
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,6 +62,40 @@ var ErrMalformedResponse = errors.New("malformed plugin response")
 // request for the guest (e.g. a body that is not valid JSON). The guest
 // never ran, so it is not a plugin crash.
 var ErrRequestEncode = errors.New("host could not encode the plugin request")
+
+// ErrRequestTooDeep is wrapped, with ErrRequestEncode, when a request body
+// nests further than maxBodyDepth.
+var ErrRequestTooDeep = errors.New("request body nested too deeply")
+
+// maxBodyDepth bounds how far a JSON request body may nest. The guest's parser
+// recurses: a few thousand levels end the instance with a trap nothing in the
+// guest can catch. Real requests stay below a few dozen.
+const maxBodyDepth = 512
+
+// tooDeep reports whether a body that starts as JSON nests past maxBodyDepth.
+func tooDeep(raw []byte) bool {
+	raw = bytes.TrimLeft(bytes.TrimPrefix(raw, []byte("\ufeff")), " \t\r\n")
+	if len(raw) == 0 || raw[0] != '[' && raw[0] != '{' {
+		return false
+	}
+	depth, quoted := 0, false
+	for i := 0; i < len(raw); i++ {
+		switch c := raw[i]; {
+		case quoted && c == '\\':
+			i++
+		case c == '"':
+			quoted = !quoted
+		case quoted:
+		case c == '[' || c == '{':
+			if depth++; depth > maxBodyDepth {
+				return true
+			}
+		case c == ']' || c == '}':
+			depth--
+		}
+	}
+	return false
+}
 
 // Error is the error type returned by Plugin calls. It carries the Outcome so
 // WS7's health loop can read the status, trap flag and cost from one value.
@@ -1803,6 +1839,13 @@ func (p *Plugin) acquireLane(ctx context.Context, lane chan struct{}, noWait boo
 	}
 }
 
+// logTrap says once, where an owner looks for errors, that a guest instance
+// crashed. The request's path and body stay out: they can carry credentials.
+func (p *Plugin) logTrap(message string) {
+	message, _, _ = strings.Cut(message, "\n")
+	p.eng.logger.Error("wasm: plugin instance crashed", "plugin", p.id, "err", message)
+}
+
 // CallDetailed is Call plus the Outcome (units, duration, trap flag).
 func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, out Outcome, callRetErr error) {
 	keep := core.KeepWork(ctx)
@@ -1834,6 +1877,16 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 	if !p.caps.Handle {
 		out.Status = StatusError
 		return Response{}, out, &Error{Status: StatusError, Message: "plugin does not export handle"}
+	}
+	body := []byte(req.Body)
+	if len(body) == 0 {
+		// Body is left out when Go does not read the bytes as JSON, which is
+		// also so past its own depth limit. The guest still gets them.
+		body, _ = base64.StdEncoding.DecodeString(req.BodyBase64)
+	}
+	if tooDeep(body) {
+		out.Status = StatusError
+		return Response{}, out, &Error{Status: StatusError, Message: ErrRequestTooDeep.Error(), Err: fmt.Errorf("%w: %w", ErrRequestEncode, ErrRequestTooDeep)}
 	}
 	reqJSON, err := json.Marshal(req)
 	if err != nil {
@@ -1973,6 +2026,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 			out.Status = StatusError
 			out.Trap = true
 			callRetErr = &Error{Status: StatusError, Message: fmt.Sprintf("plugin call panic: %v", r), Trap: true}
+			p.logTrap(callRetErr.Error())
 		}
 		svc.putLease(in, leaseID, healthy)
 	}()
@@ -2000,6 +2054,10 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 	}
 	if callErr != nil {
 		out.Status, out.Trap = callErr.Status, callErr.Trap
+		// A deadline or a caller who left also end an instance; those are not crashes.
+		if callErr.Trap && callErr.Status == StatusError && callCtx.Err() == nil {
+			p.logTrap(callErr.Message)
+		}
 		return Response{}, out, callErr
 	}
 	cs.mu.Lock()

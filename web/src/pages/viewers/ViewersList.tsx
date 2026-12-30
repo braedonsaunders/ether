@@ -1,3 +1,4 @@
+import { PhoneFilters, PhoneSort } from "../../components/PhoneFilters";
 import { ConsoleAvatar } from "../../components/ConsoleImage";
 import {
   Button,
@@ -10,19 +11,9 @@ import {
   toast,
 } from "@braedonsaunders/appkit-ui";
 import { useEffect, useState } from "react";
-import {
-  ArrowDown,
-  ArrowUp,
-  MonitorSmartphone,
-  Plus,
-  RefreshCw,
-  Search,
-  SlidersHorizontal,
-  Users,
-} from "lucide-react";
+import { MonitorSmartphone, Plus, RefreshCw, Search, SlidersHorizontal, Users } from "lucide-react";
 import { Navigate, useNavigate } from "react-router-dom";
 import { useAppOptional } from "../../app-context";
-import { Drawer } from "../../components/Drawer";
 import { ErrorPanel } from "../../components/feedback";
 import { DomainPage } from "../../components/layout";
 import { PagedTable, type PagedTableSort } from "../../components/PagedTable";
@@ -329,32 +320,14 @@ function People({ onSelection }: { onSelection: (selection: Selection | null) =>
               {t("Filter")}
             </Button>
           </div>
-          <Drawer
+          <PhoneFilters
             open={filterOpen}
             onClose={() => setFilterOpen(false)}
-            size="sm"
-            title={t("Filters")}
-            footer={
-              <div className="flex items-center justify-between gap-2">
-                {phoneFilterActive ? (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => {
-                      setStatus("active");
-                      setSort(DEFAULT_PEOPLE_SORT);
-                    }}
-                  >
-                    {t("Reset")}
-                  </Button>
-                ) : (
-                  <span />
-                )}
-                <Button size="sm" onClick={() => setFilterOpen(false)}>
-                  {t("Done")}
-                </Button>
-              </div>
-            }
+            active={phoneFilterActive}
+            onReset={() => {
+              setStatus("active");
+              setSort(DEFAULT_PEOPLE_SORT);
+            }}
           >
             <div className="space-y-4">
               <label className="block space-y-1.5">
@@ -372,48 +345,14 @@ function People({ onSelection }: { onSelection: (selection: Selection | null) =>
                   ))}
                 </Select>
               </label>
-              <div className="space-y-1.5">
-                <span className="text-xs font-medium text-fg-muted">{t("Sort by")}</span>
-                <div className="flex items-center gap-2">
-                  <Select
-                    aria-label={t("Sort by")}
-                    className="h-10 min-w-0 flex-1 text-sm"
-                    value={sort?.key ?? DEFAULT_PEOPLE_SORT.key}
-                    onChange={(e) =>
-                      setSort({
-                        key: e.target.value,
-                        dir: sort?.dir ?? DEFAULT_PEOPLE_SORT.dir,
-                      })
-                    }
-                  >
-                    <option value="name">{t("Viewer")}</option>
-                    <option value="active">{t("Last active")}</option>
-                    <option value="plays">{t("Plays · 30d")}</option>
-                    <option value="hours">{t("Hours · 30d")}</option>
-                  </Select>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="icon"
-                    className="size-10 shrink-0"
-                    aria-label={t("Sort direction")}
-                    onClick={() =>
-                      setSort((current) => ({
-                        key: current?.key ?? DEFAULT_PEOPLE_SORT.key,
-                        dir: (current?.dir ?? DEFAULT_PEOPLE_SORT.dir) === "asc" ? "desc" : "asc",
-                      }))
-                    }
-                  >
-                    {(sort?.dir ?? DEFAULT_PEOPLE_SORT.dir) === "asc" ? (
-                      <ArrowUp size={15} />
-                    ) : (
-                      <ArrowDown size={15} />
-                    )}
-                  </Button>
-                </div>
-              </div>
+              <PhoneSort sort={sort} setSort={setSort} fallback={DEFAULT_PEOPLE_SORT}>
+                <option value="name">{t("Viewer")}</option>
+                <option value="active">{t("Last active")}</option>
+                <option value="plays">{t("Plays · 30d")}</option>
+                <option value="hours">{t("Hours · 30d")}</option>
+              </PhoneSort>
             </div>
-          </Drawer>
+          </PhoneFilters>
         </>
       ) : (
         <div

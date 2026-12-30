@@ -134,10 +134,10 @@ func graceHedge(ctx context.Context, lead, backup candidate, margin float64) boo
 	if equivalentHedge(lead, backup, margin) {
 		return true
 	}
-	if !coldPlay(ctx) || backup.bandwidth < lead.bandwidth || backup.playbackSlowness > lead.playbackSlowness {
+	if !coldPlay(ctx) || backup.bandwidth < lead.bandwidth {
 		return false
 	}
-	backup.bandwidth, backup.playbackSlowness = lead.bandwidth, lead.playbackSlowness
+	backup.bandwidth = lead.bandwidth
 	backup.cf, backup.keys.revision, backup.hybridDV = lead.cf, lead.keys.revision, lead.hybridDV
 	return equivalentHedge(lead, backup, margin)
 }
@@ -183,7 +183,7 @@ func onlyWorsePicture(lead, backup candidate) bool {
 		lead.keys.sourceBand == backup.keys.sourceBand && lead.localFirst == backup.localFirst &&
 		lead.fallback == backup.fallback && lead.belowScore == backup.belowScore &&
 		lead.preferredStereo == backup.preferredStereo && backup.autoVideo <= lead.autoVideo &&
-		backup.playbackSlowness <= lead.playbackSlowness && backup.bandwidth >= lead.bandwidth &&
+		backup.bandwidth >= lead.bandwidth &&
 		(lead.starved || !backup.starved) &&
 		releasepolicy.Equivalent(lead.policy, backup.policy) && pluginKeysEqual(lead, backup)
 }

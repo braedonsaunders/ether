@@ -56,7 +56,7 @@ func (h *Handler) ownerAccess(r *http.Request, token string) (bool, int64) {
 		resolve = h.deps.ResolveHistoryOwnerToken
 	}
 	if resolve != nil {
-		u, err := resolve(r.Context(), token)
+		u, err := resolve(h.withCaller(r), token)
 		if err != nil || u == nil {
 			return false, 0
 		}
@@ -358,6 +358,12 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		payload["hasSeasons"] = true
 	}
 	writeJSON(w, http.StatusOK, payload)
+}
+
+// withCaller names the request's address for the check of the token it brought.
+func (h *Handler) withCaller(r *http.Request) context.Context {
+	ip, _ := identity.ClientNet(r, h.proxyPrefixes()...)
+	return clientnet.WithCaller(r.Context(), ip)
 }
 
 func (h *Handler) proxyPrefixes() []netip.Prefix {

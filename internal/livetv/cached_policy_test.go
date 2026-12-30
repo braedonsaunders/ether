@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -26,6 +29,25 @@ func (c *policyCatalog) Get(_ context.Context, key core.RatingKey) (*core.Title,
 		return nil, core.ErrNotFound
 	}
 	return t, nil
+}
+
+func TestHiddenChannelPieceSkipsPolicyRead(t *testing.T) {
+	clock := func() time.Time { return time.Unix(100, 0) }
+	s := testService(t, Options{Now: clock})
+	c := testChannel()
+	c.HiddenApps = []string{"xtream"}
+	if _, err := s.SaveChannel(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	keeper := mediacheck.Keeper{Down: func() bool { return false }, Now: clock}
+	keeper.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		before := s.policyReads.Load()
+		err := s.AllowedChannelCached(core.WithLiveApp(r.Context(), "xtream"), &core.User{ID: 2}, c.ID, nil)
+		if !errors.Is(err, core.ErrNotFound) || s.policyReads.Load() != before {
+			t.Fatalf("hidden channel reached viewer policy: %v", err)
+		}
+		w.WriteHeader(404)
+	}), httptest.NewRecorder(), httptest.NewRequest("GET", "/piece", nil), new(mediacheck.Play), "grant", false)
 }
 
 func TestCachedChannelPolicyIsScopedAndLocal(t *testing.T) {

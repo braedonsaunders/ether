@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -18,15 +18,16 @@ type broadcastKey struct {
 	channelID  string
 	viewerID   int64
 	recoveryID string
+	audience   string // viewers who may not see the same backups don't share
 }
 type broadcastRegistry struct {
-	mu             sync.Mutex
-	outputs        map[broadcastKey]*broadcast
-	retiring       map[*broadcast]broadcastKey
-	closed         bool
-	yielding       atomic.Int32
+	mu       sync.Mutex
+	outputs  map[broadcastKey]*broadcast
+	retiring map[*broadcast]broadcastKey
+	closed   bool
+
 	onAcquire      func()
-	reclaimViewers func(string) bool
+	reclaimViewers func(context.Context, string) bool
 }
 type broadcastLease struct {
 	mu                sync.Mutex
@@ -157,11 +158,15 @@ func (r *broadcastRegistry) acquireOutput(ctx context.Context, key broadcastKey,
 	}
 	rendition, reused, err := b.attachRendition(ctx, id, decision, caps...)
 	if errors.Is(err, transcode.ErrTooManyTranscodes) && ctx.Err() == nil {
-		if r.makeRoom(ctx, b) {
+		for errors.Is(err, transcode.ErrTooManyTranscodes) && r.makeRoom(ctx, b) {
 			rendition, reused, err = b.attachRendition(ctx, id, decision, caps...)
 		}
-		if errors.Is(err, transcode.ErrTooManyTranscodes) && ctx.Err() == nil && len(caps) > 0 {
-			rendition, err = b.attachReduced(ctx, decision, caps[0], err)
+		if errors.Is(err, transcode.ErrTooManyTranscodes) {
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			} else if len(caps) > 0 {
+				rendition, err = b.attachReduced(ctx, decision, caps[0], err)
+			}
 		}
 	}
 	b.mu.Lock()
@@ -171,7 +176,7 @@ func (r *broadcastRegistry) acquireOutput(ctx context.Context, key broadcastKey,
 	b.mu.Unlock()
 	if err != nil {
 		if !running || b.providerBacked {
-			r.discardCold(b)
+			r.discardColdFor(ctx, b)
 		}
 		if running && errors.Is(err, core.ErrNotFound) {
 			return nil, errBroadcastRetired
@@ -453,6 +458,13 @@ func (r *broadcastRegistry) yieldIdle(except *broadcast) bool {
 	now := time.Now()
 	r.mu.Lock()
 	var idle []*broadcast
+	waiting := false
+	for b, key := range r.retiring {
+		if r.retireLocked(b, key).left() > 0 {
+			waiting = true
+			break
+		}
+	}
 	for key, b := range r.outputs {
 		b.mu.Lock()
 		// Claim the idle output under the same lock used to attach viewers.
@@ -460,34 +472,53 @@ func (r *broadcastRegistry) yieldIdle(except *broadcast) bool {
 			b.closed = true
 			b.cancel()
 			delete(r.outputs, key)
-			if r.retiring == nil {
-				r.retiring = map[*broadcast]broadcastKey{}
-			}
-			r.retiring[b] = key
+			r.retireLocked(b, key)
 			idle = append(idle, b)
 		}
 		b.mu.Unlock()
 	}
 	r.mu.Unlock()
 	for _, b := range idle {
-		r.yielding.Add(1)
 		b.logger.Debug("broadcast yielded its stream to a tuned channel")
-		// close waits for the output's goroutines; never block the caller's
-		// frame clock on it.
-		go func() {
-			defer r.yielding.Add(-1)
-			b.close()
-			r.mu.Lock()
-			delete(r.retiring, b)
-			r.mu.Unlock()
-		}()
 	}
-	return len(idle) > 0 || r.yielding.Load() > 0
+	return len(idle) > 0 || waiting
+}
+
+// retireLocked closes an output that is off the list. That waits for the output's
+// goroutines, and nobody's frame clock may wait for them. Caller holds r.mu
+// and b.mu when removing an output.
+func (r *broadcastRegistry) retireLocked(b *broadcast, key broadcastKey) *closing {
+	if b.retiring != nil {
+		return b.retiring
+	}
+	if r.retiring == nil {
+		r.retiring = map[*broadcast]broadcastKey{}
+	}
+	b.retiring = closes(func() {
+		b.close()
+		r.mu.Lock()
+		delete(r.retiring, b)
+		r.mu.Unlock()
+	})
+	// The whole output owns the provider line. Each encoder, however,
+	// releases its own slot, even if another writer never exits.
+	b.leaving = pendingClosings(b.leaving)
+	b.retiringSlots = append(b.retiringSlots, b.leaving...)
+	for _, rendition := range b.renditions {
+		if rendition.writerDone != nil {
+			b.retiringSlots = append(b.retiringSlots, &closing{since: b.retiring.since, ended: rendition.writerDone})
+		}
+	}
+	if len(b.retiringSlots) == 0 {
+		b.retiringSlots = []*closing{b.retiring}
+	}
+	r.retiring[b] = key
+	return b.retiring
 }
 
 // makeRoom ends what holds an encoder for nobody, and reports whether it found any.
 func (r *broadcastRegistry) makeRoom(ctx context.Context, except *broadcast) bool {
-	reclaimed := r.reclaimViewers != nil && r.reclaimViewers("")
+	reclaimed := r.reclaimViewers != nil && r.reclaimViewers(ctx, "")
 	return r.yieldIdleForCapacity(ctx, except) || reclaimed
 }
 
@@ -495,63 +526,44 @@ func (r *broadcastRegistry) makeRoom(ctx context.Context, except *broadcast) boo
 // 2 s warmup floor) and idle renditions on active broadcasts so their
 // transcode slots are freed immediately before retrying a capacity-limited tune.
 func (r *broadcastRegistry) yieldIdleForCapacity(ctx context.Context, except *broadcast) bool {
+	var ending []*closing
 	r.mu.Lock()
-	var idle []*broadcast
-	var active []*broadcast
+	for b, key := range r.retiring {
+		r.retireLocked(b, key)
+		b.retiringSlots = pendingClosings(b.retiringSlots)
+		ending = append(ending, b.retiringSlots...)
+	}
 	for key, b := range r.outputs {
-		if b == except {
-			continue
-		}
 		b.mu.Lock()
-		if b.viewers == 0 && b.attaching == 0 && b.hadViewer && !b.closed {
+		if b == except || b.attaching > 0 {
+			// Never stop an output being joined. A writer may have left
+			// during StartEncoder. Include its release alongside all others
+			// before pruning, so even a just-completed close gets one retry.
+			ending = append(ending, b.leaving...)
+			b.leaving = pendingClosings(b.leaving)
+		} else if b.viewers == 0 && b.hadViewer && !b.closed {
 			b.closed = true
 			b.cancel()
 			delete(r.outputs, key)
-			idle = append(idle, b)
-		} else if !b.closed && b.attaching == 0 && b.hasIdleRenditionLocked() {
-			active = append(active, b)
+			r.retireLocked(b, key)
+			ending = append(ending, b.retiringSlots...)
+			b.logger.Debug("broadcast yielded its encoder slot for capacity")
+		} else if !b.closed {
+			b.endIdleLocked("")
+			ending = append(ending, b.leaving...)
 		}
 		b.mu.Unlock()
 	}
-	if len(idle) > 0 {
-		r.yielding.Add(int32(len(idle)))
-	}
 	r.mu.Unlock()
-	reclaimed := len(idle) > 0
-	for _, b := range idle {
-		b.logger.Debug("broadcast synchronously yielded its encoder slot for capacity")
-		b.wg.Wait()
-		r.yielding.Add(-1)
-	}
-	for _, b := range active {
-		if b.dropIdleRenditions() {
-			reclaimed = true
-		}
-	}
-	if reclaimed {
-		return true
-	}
-	if r.yielding.Load() <= 0 {
-		return false
-	}
-	deadline := time.NewTimer(2 * time.Second)
-	tick := time.NewTicker(25 * time.Millisecond)
-	defer deadline.Stop()
-	defer tick.Stop()
-	for r.yielding.Load() > 0 {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-deadline.C:
-			return true
-		case <-tick.C:
-		}
-	}
-	return true
+	return awaitClosing(ctx, ending)
 }
 
 // A failed cold tune keeps no grace-period encoder running for an absent viewer.
 func (r *broadcastRegistry) discardCold(b *broadcast) {
+	r.discardColdFor(context.Background(), b)
+}
+
+func (r *broadcastRegistry) discardColdFor(ctx context.Context, b *broadcast) {
 	r.mu.Lock()
 	// An encoder start holds startMu and may wait for a graphics card. Someone
 	// is attaching then, and every other channel needs r.mu meanwhile. If they
@@ -561,22 +573,21 @@ func (r *broadcastRegistry) discardCold(b *broadcast) {
 		return
 	}
 	b.mu.Lock()
-	unused := b.viewers == 0 && b.attaching == 0
-	if unused {
+	var ending []*closing
+	if b.viewers == 0 && b.attaching == 0 {
 		b.closed = true
 		b.cancel()
-	}
-	b.mu.Unlock()
-	if unused {
 		for key, output := range r.outputs {
 			if output == b {
 				delete(r.outputs, key)
+				r.retireLocked(b, key)
+				ending = append(ending, b.retiringSlots...)
+				break
 			}
 		}
 	}
+	b.mu.Unlock()
 	b.startMu.Unlock()
 	r.mu.Unlock()
-	if unused {
-		b.wg.Wait()
-	}
+	awaitClosing(ctx, ending)
 }

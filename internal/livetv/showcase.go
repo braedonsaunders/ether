@@ -523,7 +523,7 @@ func (s *Service) refreshShowcaseNext(ctx context.Context) time.Duration {
 func (s *Service) channelBusy(id string) bool {
 	s.mu.Lock()
 	for _, ss := range s.sessions {
-		if ss.info.Channel.ID == id {
+		if ss.info.Channel.ID == id && !ss.parked() {
 			s.mu.Unlock()
 			return true
 		}
@@ -644,8 +644,9 @@ func (s *Service) refreshShowcaseChannel(ctx context.Context, row showcaseRow, r
 	if err != nil {
 		return err
 	}
-	if row.state != showcasePending && s.channelBusy(row.channelID) {
-		// Never move a programme under a viewer; the next pass retries.
+	if s.channelBusy(row.channelID) {
+		// Never move a programme under a viewer, also while the channel still fills
+		// up; the next pass retries.
 		return core.ErrNotAvailable
 	}
 	lease, err := s.acquireRefresh(ctx, "showcase:"+row.id)
@@ -779,7 +780,7 @@ func (s *Service) writeShowcase(ctx context.Context, row showcaseRow, raw string
 		if err := tx.Commit(); err != nil {
 			return err
 		}
-		s.invalidate(c.ID, "")
+		s.channelsSaved([]string{c.ID}, true)
 		if err := s.refreshVirtualGuideIfWarm(ctx); err != nil {
 			return err
 		}

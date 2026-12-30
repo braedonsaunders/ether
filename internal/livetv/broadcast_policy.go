@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
@@ -78,6 +79,10 @@ type broadcastViewerPolicy struct {
 	decisions map[*broadcastPolicyTag]bool
 }
 type broadcastPolicyContextKey struct{}
+
+// rulesQuestion is what a piece of a converted channel asks; the text is the session.
+type rulesQuestion string
+
 type broadcastPolicyRequest struct {
 	session *session
 	policy  broadcastViewerPolicy
@@ -105,6 +110,23 @@ func (s *Service) readBroadcastPolicy(ctx context.Context, ss *session, u *core.
 	ss.mu.Unlock()
 	if !watching {
 		return s.loadBroadcastPolicy(ctx, ctx, ss, u, opening)
+	}
+	if mediacheck.Marked(ctx) {
+		rules, err := mediacheck.Ask(ctx, rulesQuestion(ss.info.ID), func(ctx context.Context) (broadcastViewerPolicy, error) {
+			next, err := s.loadBroadcastPolicy(ctx, ctx, ss, u, opening)
+			if err != nil {
+				return broadcastViewerPolicy{}, err
+			}
+			return next.Value(broadcastPolicyContextKey{}).(broadcastPolicyRequest).policy, nil
+		})
+		switch {
+		case ctx.Err() != nil || err != nil && !store.IsTemporary(err):
+			return ctx, err
+		case err != nil || mediacheck.Silent(ctx):
+			return s.lastBroadcastPolicy(ctx, ss, u), nil
+		}
+		_, groups := s.getOwnerGroupCacheState()
+		return broadcastPolicyFor(contextWithOwnerGroupIndex(ctx, groups), ss, u, rules), nil
 	}
 	asked, cancel := s.whileReachable(ctx)
 	next, err := s.loadBroadcastPolicy(ctx, asked, ss, u, opening)
@@ -236,6 +258,8 @@ func (s *Service) loadBroadcastPolicy(ctx, asked context.Context, ss *session, u
 		} else if !exists {
 			return ctx, core.ErrNotFound
 		}
+		// Who watches a channel that was merged into another one stays on it.
+		c.MergedInto = ""
 
 		var pol Policy
 		if err = json.Unmarshal([]byte(raw), &pol); err != nil {
@@ -267,11 +291,14 @@ func (s *Service) broadcastTagsAllowed(ctx context.Context, ss *session, tags []
 	defer cancel()
 	user = cache.user
 	c := cache.channel
+	if c.Tidy != nil && c.Tidy.Heading && ss.ctx != nil && !ss.isClosed() {
+		ctx = context.WithValue(ctx, playingChannelKey{}, c.ID)
+	}
 	ctx = context.WithValue(ctx, channelPINKey{}, ss.channelPIN)
 	if !channelPINAllows(ctx, c, nil) || s.sourcePaused(ctx, c) {
 		return false
 	}
-	if !c.Enabled || c.MergedInto != "" || (!user.IsOwner && !cache.policy.Permits(c.ID, c.Private)) || (c.Personal != nil && (s.o.Picker == nil || (cache.policy.Personal != nil && cache.policy.Personal.Enabled != nil && !*cache.policy.Personal.Enabled))) {
+	if !c.Enabled || (!user.IsOwner && !cache.policy.Permits(c.ID, c.Private)) || (c.Personal != nil && (s.o.Picker == nil || (cache.policy.Personal != nil && cache.policy.Personal.Enabled != nil && !*cache.policy.Personal.Enabled))) {
 		return false
 	}
 	for _, identity := range tags {
@@ -330,5 +357,15 @@ func (s *Service) audienceAllowed(ctx context.Context, u *core.User, c Channel) 
 	if c.Personal != nil && (s.o.Picker == nil || (pol.Personal != nil && pol.Personal.Enabled != nil && !*pol.Personal.Enabled)) {
 		return false
 	}
-	return u.IsOwner || pol.Permits(c.ID, c.Private)
+	if !u.IsOwner && !pol.Permits(c.ID, c.Private) {
+		return false
+	}
+	first, under := s.shownUnder(ctx, c)
+	if !under || !s.eventListed(ctx, first) || !s.audienceAllowed(ctx, u, first) {
+		return true
+	}
+	// Left out only where the first one surely is in this viewer's list: an app
+	// may hide it, and a limit on programmes is decided for each channel apart.
+	_, pol, listed := s.channelPolicy(ctx, u, first)
+	return !listed || pol.needsProgramme(u) || len(first.PINLockedTitles) > 0
 }

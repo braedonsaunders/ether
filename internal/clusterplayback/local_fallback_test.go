@@ -302,6 +302,7 @@ func newSingleWorkerHarness(t *testing.T, withLocalRecovery bool) *singleWorkerH
 
 	caps := remotetranscode.Supported()
 	caps.AuthoredRamp = true
+	caps.MuxedSubtitles = true
 	base := Options{
 		SurfacePolicy:       testSessionPolicy,
 		WorkerCapabilities:  caps,

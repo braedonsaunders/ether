@@ -2,8 +2,11 @@ package sessions
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -11,24 +14,31 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type linkGrants struct {
 	surface string
 	revoked atomic.Bool
+	viewer  atomic.Int64 // who signs in; the first viewer if 0
 }
 
 func (g *linkGrants) GrantReference(_ context.Context, surface, _ string) (string, *core.Viewer, error) {
 	if surface != g.surface || g.revoked.Load() {
 		return "", nil, core.ErrUnauthorized
 	}
+	if id := g.viewer.Load(); id > 1 {
+		return fmt.Sprint("grant-reference-", id), &core.Viewer{ID: id}, nil
+	}
 	return "grant-reference", &core.Viewer{ID: 1}, nil
 }
 
 func (g *linkGrants) ValidateGrantReference(ctx context.Context, surface, _ string, _ int64) error {
-	_, _, err := g.GrantReference(ctx, surface, "")
-	return err
+	return mediacheck.Check(ctx, "grant", func(ctx context.Context) error {
+		_, _, err := g.GrantReference(ctx, surface, "")
+		return err
+	})
 }
 
 // linkServer is one Ether server with stateless links. Two of them share the
@@ -107,13 +117,13 @@ func (s *linkServer) want(what, path string, code int) {
 func (s *linkServer) forget() {
 	s.t.Helper()
 	s.broker.mu.Lock()
-	var ids []string
+	devices := map[string]core.Device{}
 	for _, entry := range s.broker.lazySessions {
-		ids = append(ids, entry.id)
+		devices[entry.id] = s.broker.sessions[entry.id].public.Device
 	}
 	s.broker.mu.Unlock()
-	access := frontend.SessionAccess{Viewer: &core.Viewer{ID: 1}, Device: core.Device{ID: "device"}, Protocol: s.lazy.protocol}
-	for _, id := range ids {
+	for id, device := range devices {
+		access := frontend.SessionAccess{Viewer: &core.Viewer{ID: 1}, Device: device, Protocol: s.lazy.protocol}
 		if err := s.broker.Stop(context.Background(), access, id); err != nil {
 			s.t.Fatal(err)
 		}
@@ -122,7 +132,16 @@ func (s *linkServer) forget() {
 
 func (w *linkWorld) link(t *testing.T, kind string, ttl time.Duration) string {
 	t.Helper()
+	return w.linkAt(t, kind, ttl, netip.Addr{})
+}
+
+// linkAt issues a link to a viewer at the address ip.
+func (w *linkWorld) linkAt(t *testing.T, kind string, ttl time.Duration, ip netip.Addr) string {
+	t.Helper()
 	ctx, lazy := context.Background(), w.servers[0].lazy
+	if ip.IsValid() {
+		ctx = frontend.WithClientIP(ctx, ip)
+	}
 	if ttl > 0 {
 		defer func(was time.Duration) { lazy.ttl = was }(lazy.ttl)
 		lazy.ttl = ttl
@@ -227,5 +246,185 @@ func TestAStremioLinkEndsForStartingOnly(t *testing.T) {
 			here.forget()
 			here.want("next day, a new start", entry, 404)
 		})
+	}
+}
+
+// A phone leaves the house in the middle of a channel or an HLS film. What runs goes on
+// from the other network, and the lease of its login goes with it.
+func TestAStreamGoesWithItsViewerToAnotherNetwork(t *testing.T) {
+	const home, street = "192.0.2.1", "203.0.113.7"
+	for _, tc := range []struct {
+		surface     frontend.Protocol
+		kind, piece string
+	}{{"m3u", "list", "relay/0.ts"}, {"xtream", "channel", "relay/0.ts"}, {"stremio", "channel", "relay/0.ts"}, {"stremio", "film", "base/00000.ts"}} {
+		t.Run(string(tc.surface)+", "+tc.kind, func(t *testing.T) {
+			world := newLinkWorld(t, tc.surface)
+			s := world.servers[0]
+			s.lazy.remote = func(r *http.Request) bool { return !strings.HasPrefix(r.RemoteAddr, home) }
+			away := false
+			keeper := mediacheck.Keeper{Down: func() bool { return away }, Alone: func() bool { return true }, Now: func() time.Time { return world.now }, Window: 45 * time.Second}
+			from := func(what, ip, path string, code int) {
+				t.Helper()
+				w, r := httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, nil)
+				r.RemoteAddr = ip + ":1234"
+				if play, key := s.broker.Piece(r); !keeper.Serve(s.lazy, w, r, play, key, s.lazy.remote(r)) {
+					s.lazy.ServeHTTP(w, r)
+				}
+				if w.Code != code {
+					t.Errorf("%s: status %d, want %d", what, w.Code, code)
+				}
+			}
+			ip := netip.MustParseAddr(home)
+			entry := world.linkAt(t, tc.kind, 0, ip)
+			segment := entry[:strings.LastIndex(entry, "/")+1] + tc.piece
+			from("start", home, entry, 200)
+			from("piece at home", home, segment, 200)
+			away = true
+			from("first piece on the street, the database away", street, segment, 200)
+			from("second piece there", street, segment, 200)
+			away = false
+			from("piece on the street", street, segment, 200)
+			from("playlist on the street", street, entry, 200)
+			from("next piece", street, segment, 200)
+			from("back home", home, segment, 200)
+			from("on the street again", street, segment, 200)
+			away = true
+			from("home while the database is away", home, segment, 200)
+			away = false
+			from("on the street once more", street, segment, 200)
+			if n := s.live.tunes.Load() + s.live.stops.Load(); tc.kind != "film" && n != 1 {
+				t.Errorf("the channel was opened and ended %d times", n)
+			}
+			if tc.surface != "xtream" {
+				return
+			}
+			var peer string
+			var leases int
+			if err := s.lazy.db.QueryRow(`SELECT COUNT(*),MAX(peer) FROM sessions_xtream_connections`).Scan(&leases, &peer); err != nil || leases != 1 || peer != lazyHash(street) {
+				t.Errorf("%d leases, on the street %v, %v", leases, peer == lazyHash(street), err)
+			}
+		})
+	}
+}
+
+type answeringLive struct {
+	LiveBackend
+	answer func() error
+}
+
+func (l answeringLive) Allowed(context.Context, *core.Viewer, string) error { return l.answer() }
+
+// The database answers who is asking and then stops, before it says whether the
+// film or channel is still allowed. Some checks pass its error on, some only say no.
+// What plays goes on with the kept yes; without one the app is told to ask again.
+func TestALinkGoesOnWhenALaterQuestionIsNotAnswered(t *testing.T) {
+	away := func(context.Context) error { return sql.ErrConnDone }
+	there := func(context.Context) error { return nil }
+	for kind, piece := range map[string]string{"channel": "relay/0.ts", "film": "base/00000.ts"} {
+		for name, fault := range map[string]error{"error": sql.ErrConnDone, "only a no": core.ErrNotFound} {
+			t.Run(kind+", "+name, func(t *testing.T) {
+				world := newLinkWorld(t, "stremio")
+				server, other := world.servers[0], world.servers[1]
+				var err error
+				no := 0 // this many times, or always if below zero
+				answer := func() error {
+					if no == 0 {
+						return nil
+					}
+					no--
+					return err
+				}
+				for _, s := range world.servers {
+					deps := &s.broker.deps
+					deps.Live = answeringLive{deps.Live, answer}
+					title := deps.MediaLookup
+					deps.MediaLookup = func(ctx context.Context, v *core.Viewer, d core.Device, key core.RatingKey) (*core.Title, error) {
+						if err := answer(); err != nil {
+							return nil, err
+						}
+						return title(ctx, v, d, key)
+					}
+				}
+				keeper := mediacheck.Keeper{Down: func() bool { return false }, Alone: func() bool { return false }, Now: func() time.Time { return world.now }, Window: 45 * time.Second, Reach: there}
+				read := func(what string, s *linkServer, path string, code int) {
+					t.Helper()
+					w, r := httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, path, nil)
+					if play, key := s.broker.Piece(r); !keeper.Serve(s.lazy, w, r, play, key, false) {
+						s.lazy.ServeHTTP(w, r)
+					}
+					if w.Code != code || (code == 503) != (w.Header().Get("Retry-After") != "") {
+						t.Fatalf("%s: status %d, want %d, Retry-After %q", what, w.Code, code, w.Header().Get("Retry-After"))
+					}
+				}
+				entry := world.link(t, kind, 0)
+				segment := entry[:strings.LastIndex(entry, "/")+1] + piece
+				read("start", server, entry, 200)
+				read("first piece", server, segment, 200)
+
+				err, no, keeper.Reach = fault, -1, away
+				read("piece without an answer", server, segment, 200)
+				read("playlist without an answer", server, entry, 200)
+				world.now = world.now.Add(45 * time.Second)
+				read("piece, the kept yes is too old", server, segment, 503)
+				if fault == sql.ErrConnDone {
+					read("start without an answer", other, entry, 503)
+				}
+				no, keeper.Reach = 0, there
+				read("the database is back", server, segment, 200)
+				no = 1
+				read("one read failed", server, segment, 200)
+				read("the next piece", server, segment, 200)
+
+				err, no = core.ErrNotFound, -1
+				read("a real no", server, segment, 404)
+				err, keeper.Reach = fault, away
+				read("without an answer after a real no", server, segment, 503)
+			})
+		}
+	}
+}
+
+// A player that hangs up while the database hangs leaves its question behind. What that
+// one still finds out is no longer looked at (run with -race).
+func TestAPlayerHangsUpWhileTheDatabaseHangs(t *testing.T) {
+	world := newLinkWorld(t, "stremio")
+	server := world.servers[0]
+	deps := &server.broker.deps
+	title := deps.MediaLookup
+	hangs, asked, answer := false, make(chan struct{}, 1), make(chan struct{})
+	deps.MediaLookup = func(ctx context.Context, v *core.Viewer, d core.Device, key core.RatingKey) (*core.Title, error) {
+		if hangs {
+			asked <- struct{}{}
+			<-answer
+		}
+		return title(ctx, v, d, key)
+	}
+	keeper := mediacheck.Keeper{Down: func() bool { return false }, Alone: func() bool { return false }, Now: func() time.Time { return world.now },
+		Window: 45 * time.Second, Patience: time.Hour, Reach: func(context.Context) error { return nil }}
+	read := func(ctx context.Context, path string) *httptest.ResponseRecorder {
+		w, r := httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil)
+		if play, key := server.broker.Piece(r); !keeper.Serve(server.lazy, w, r, play, key, false) {
+			server.lazy.ServeHTTP(w, r)
+		}
+		return w
+	}
+	entry := world.link(t, "film", 0)
+	segment := entry[:strings.LastIndex(entry, "/")+1] + "base/00000.ts"
+	for _, path := range []string{entry, segment} {
+		if w := read(t.Context(), path); w.Code != http.StatusOK {
+			t.Fatalf("got %d: %s", w.Code, w.Body)
+		}
+	}
+	hangs = true
+	ctx, hangUp := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); read(ctx, segment) }()
+	<-asked
+	hangUp()
+	close(answer)
+	<-done
+	hangs = false
+	if w := read(t.Context(), segment); w.Code != http.StatusOK {
+		t.Fatalf("the next piece got %d", w.Code)
 	}
 }

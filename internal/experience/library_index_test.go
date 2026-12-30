@@ -80,6 +80,12 @@ func TestIndexedLibraryPagePushesRecursiveSortNameIntoSQL(t *testing.T) {
 	if err != nil || calls != 2 || got.Filter.Type != core.TypeShow || got.Limit != 50 || page.Items[0].Type != core.TypeShow {
 		t.Fatalf("series calls=%d query=%+v page=%+v err=%v", calls, got, page, err)
 	}
+	// WatchState counts films and episodes together in each library.
+	count := frontend.ItemQuery{Recursive: true, IndexedOnly: true, MediaBrowserTypes: true, Limit: 1, Sort: core.SortAdded, Types: []core.MediaType{core.TypeMovie, core.TypeEpisode}}
+	page, err = s.LibraryItems(t.Context(), viewer, core.Device{}, "1", count)
+	if err != nil || calls != 3 || got.Filter.Type != core.TypeMovie || got.Limit != 1 || page.Total != 40 {
+		t.Fatalf("movie count calls=%d type=%s limit=%d total=%d err=%v", calls, got.Filter.Type, got.Limit, page.Total, err)
+	}
 	q.Types = []core.MediaType{core.TypeEpisode}
 	expanded := 0
 	s.d.Grandchildren = func(context.Context, *core.User, core.RatingKey) ([]core.Title, error) {

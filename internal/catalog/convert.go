@@ -220,7 +220,7 @@ func (c *Catalog) movieToTitle(ctx context.Context, m tmdb.Movie) core.Title {
 		Summary: m.Overview, Released: rel, Language: m.OriginalLanguage,
 		Rating: m.VoteAverage, VoteCount: m.VoteCount, Popularity: m.Popularity,
 		PosterPath: m.PosterPath, BackdropPath: m.BackdropPath,
-		Genres: c.genreNames(ctx, "movie", m.GenreIDs, m.Genres), Adult: m.Adult,
+		Genres: c.genreNames(ctx, "movie", m.GenreIDs, m.Genres), Adult: c.TMDBHidden(ctx, core.MovieKey(m.ID), m.Adult, m.Softcore),
 		VideoRelease: m.Video,
 	}
 	if m.Adult {
@@ -335,7 +335,7 @@ func (c *Catalog) movieDetailsToTitle(ctx context.Context, d *tmdb.MovieDetails)
 	sel := contentrating.Select(certs, region)
 	t.ContentRating, t.ContentRatingSource = sel.Value, sel.Source
 	t.ContentRatings = contentrating.ByCountry(certs)
-	t.EnforcementRating = contentrating.EffectiveEnforcement(contentrating.EnforceCertifications(certs, region), sel.Value, t.Adult, t.Keywords)
+	t.EnforcementRating = contentrating.EffectiveEnforcement(contentrating.EnforceCertifications(certs, region), sel.Value, d.Adult, t.Keywords)
 	return t
 }
 
@@ -347,7 +347,7 @@ func (c *Catalog) tvToTitle(ctx context.Context, s tmdb.TVShow) core.Title {
 		Summary: s.Overview, Released: rel, Language: s.OriginalLanguage,
 		Rating: s.VoteAverage, VoteCount: s.VoteCount, Popularity: s.Popularity,
 		PosterPath: s.PosterPath, BackdropPath: s.BackdropPath,
-		Genres: c.genreNames(ctx, "tv", s.GenreIDs, s.Genres), Countries: s.OriginCountry, Adult: s.Adult,
+		Genres: c.genreNames(ctx, "tv", s.GenreIDs, s.Genres), Countries: s.OriginCountry, Adult: c.TMDBHidden(ctx, core.ShowKey(s.ID), s.Adult, s.Softcore),
 	}
 	if s.Adult {
 		t.EnforcementRating = contentrating.UncertifiedAdult
@@ -432,7 +432,7 @@ func (c *Catalog) tvDetailsToTitle(ctx context.Context, d *tmdb.TVDetails) core.
 	sel := contentrating.Select(certs, region)
 	t.ContentRating, t.ContentRatingSource = sel.Value, sel.Source
 	t.ContentRatings = contentrating.ByCountry(certs)
-	t.EnforcementRating = contentrating.EffectiveEnforcement(contentrating.EnforceCertifications(certs, region), sel.Value, t.Adult, t.Keywords)
+	t.EnforcementRating = contentrating.EffectiveEnforcement(contentrating.EnforceCertifications(certs, region), sel.Value, d.Adult, t.Keywords)
 	return t
 }
 

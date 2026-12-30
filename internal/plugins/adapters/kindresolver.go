@@ -64,8 +64,8 @@ type DebridSourceBackend interface {
 	ListReleaseFiles(ctx context.Context, rel core.Release) ([]core.ReleaseFile, error)
 }
 
-type debridCachedByBackend interface {
-	CheckCachedBy(ctx context.Context, hashes []string) (map[string][]core.DebridServiceRef, bool)
+type debridCachedByHashBackend interface {
+	CheckCachedByHash(ctx context.Context, hashes []string) (map[string][]core.DebridServiceRef, map[string]bool)
 }
 
 type debridKnownCachedByBackend interface {
@@ -294,6 +294,14 @@ func (r *KindResolver) rangeBasicAuth(pluginID string, playback bool) func(conte
 	}
 	return func(ctx context.Context, rawURL string, auth core.HTTPBasicAuth, connections int) (func(http.RoundTripper) http.RoundTripper, int, error) {
 		return r.mgr.RangeBasicAuth(ctx, pluginID, rawURL, auth, connections, playback)
+	}
+}
+
+func (r *KindResolver) sourceHostCheck(ctx context.Context, pluginID string) kindstream.HostCheck {
+	return func(host, port string) error {
+		hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return r.mgr.CheckNetworkHost(hctx, pluginID, host, port)
 	}
 }
 
@@ -2735,7 +2743,7 @@ func (r *KindResolver) ResolveSources(ctx context.Context, pluginID string, q co
 				if c, ok := byHash[h]; ok {
 					out[i] = c
 				} else {
-					out[i] = core.SourceCandidate{InfoHash: h}
+					out[i] = core.SourceCandidate{InfoHash: h, Unknown: true}
 				}
 			}
 			return out
@@ -2748,23 +2756,26 @@ func (r *KindResolver) ResolveSources(ctx context.Context, pluginID string, q co
 		defer endWork()
 		raw, _, err := r.runDetachedSourceFlight(ctx, workKey, sourceDebridCheckTimeout, func(workCtx context.Context) (any, error) {
 			out := make([]core.SourceCandidate, len(sortedHashes))
-			if byBackend, ok := r.debrid.(debridCachedByBackend); ok {
-				by, _ := byBackend.CheckCachedBy(workCtx, sortedHashes)
+			if byBackend, ok := r.debrid.(debridCachedByHashBackend); ok {
+				by, unknown := byBackend.CheckCachedByHash(workCtx, sortedHashes)
 				for i, h := range sortedHashes {
 					services := by[h]
 					out[i] = core.SourceCandidate{
 						InfoHash: h,
 						Cached:   len(services) > 0,
 						CachedBy: services,
+						Unknown:  len(services) == 0 && unknown[h],
 					}
 				}
 				return out, nil
 			}
-			cached, _ := r.debrid.CheckCached(workCtx, sortedHashes)
+			cached, definitive := r.debrid.CheckCached(workCtx, sortedHashes)
 			for i, h := range sortedHashes {
+				c, answered := cached[h]
 				out[i] = core.SourceCandidate{
 					InfoHash: h,
-					Cached:   cached[h],
+					Cached:   c,
+					Unknown:  !c && (!answered || !definitive),
 				}
 			}
 			return out, nil
@@ -3243,18 +3254,13 @@ func (r *KindResolver) kindstreamDeps(ctx context.Context, rec pluginitems.KindR
 		r.blobs.BindPluginLibrary(rec.PluginID, lib.Key)
 		ns = r.blobs.Namespace(lib.Key, quota)
 	}
-	var allowHost func(string) bool
+	var allowHost kindstream.HostCheck
 	var secretFn func(context.Context, string) (string, error)
 	if r.mgr != nil {
 		// The byte source outlives the prepare request (the client fetches
 		// the media later), so the allowlist check must not use the
 		// request's cancellable context.
-		allowCtx := context.WithoutCancel(ctx)
-		allowHost = func(host string) bool {
-			hctx, cancel := context.WithTimeout(allowCtx, 5*time.Second)
-			defer cancel()
-			return r.mgr.AllowNetworkHost(hctx, rec.PluginID, host)
-		}
+		allowHost = r.sourceHostCheck(context.WithoutCancel(ctx), rec.PluginID)
 		host := r.mgr.HostFor(rec.PluginID)
 		secretFn = func(sctx context.Context, name string) (string, error) {
 			return host.SecretGet(sctx, name)
@@ -3294,6 +3300,9 @@ func (r *KindResolver) kindstreamDeps(ctx context.Context, rec pluginitems.KindR
 				file, err := openHostFile(hk, src)
 				if err != nil && hk.OpenPlacedFile != nil {
 					return hk.OpenPlacedFile(ctx, src)
+				}
+				if err == nil && hk.WrapLocalFile != nil && src.URL != "" {
+					return hk.WrapLocalFile(ctx, src, file, file.fileInfo), nil
 				}
 				return file, err
 			}
@@ -4998,23 +5007,18 @@ func playableSourceRelease(src core.PlayableSource, defaultTitle string) core.Re
 	if filename == "" && src.Container != nil {
 		filename = src.Container.Member
 	}
-	var host string
-	if src.URL != "" {
+	if filename == "" && src.URL != "" {
 		if u, err := url.Parse(src.URL); err == nil {
-			host = u.Host
-			if filename == "" {
-				filename = u.Path
-			}
+			filename = u.Path
 		}
 	}
 	rel := core.Release{
-		FileName:         filename,
-		PlaybackHTTPHost: host,
-		ID:               "kind:src:" + hex.EncodeToString(sum[:8]),
-		Name:             name,
-		Protocol:         core.ProtocolHTTP,
-		Size:             src.Size,
-		Info:             releaseparse.Parse(parseName),
+		FileName: filename,
+		ID:       "kind:src:" + hex.EncodeToString(sum[:8]),
+		Name:     name,
+		Protocol: core.ProtocolHTTP,
+		Size:     src.Size,
+		Info:     releaseparse.Parse(parseName),
 	}
 	if synthetic {
 		rel.DisplayName = new("")
@@ -5563,6 +5567,7 @@ func extractItemSizeAndMIME(item core.KindItem, decl plugins.MediaKindMeta) (int
 type kindLocalFile struct {
 	*os.File
 	size         int64
+	fileInfo     os.FileInfo
 	mime         string
 	resolvedPath string
 }

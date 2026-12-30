@@ -1077,7 +1077,7 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 				walked = found
 			}
 			if err == nil && order != "" && !walked {
-				items, found, err = c.episodePageBySeries(ctx, q.Filter, order, offset, limit, total, total <= fewChildren)
+				items, found, err = c.episodePageBySeries(ctx, q.Filter, order, offset, limit, total)
 			}
 		}
 		if err != nil {
@@ -1228,8 +1228,16 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 		if werr != nil {
 			return core.Page{}, werr
 		}
-		where += " AND e.key>? AND e.key<?"
-		args = append(args, episodeKeyStart, c.storedEpisodeKeyEnd())
+		// The cursor supplies one bound. Giving SQLite both that and the
+		// start of the range lets it walk the entire skipped prefix.
+		if afterKey == 0 || q.Desc {
+			where += " AND e.key>?"
+			args = append(args, episodeKeyStart)
+		}
+		if afterKey == 0 || !q.Desc {
+			where += " AND e.key<?"
+			args = append(args, c.storedEpisodeKeyEnd())
+		}
 		items, err = c.storedRatingKeyPage(ctx, "e", where, args, q.Desc, afterKey, offset, limit)
 	case resumable:
 		where, args, werr := c.storedEpisodesWhere(ctx, q.Filter)
@@ -1889,7 +1897,7 @@ func (c *Catalog) BrowseStoredSeasons(ctx context.Context, q core.BrowseQuery) (
 		if back && order != "" {
 			items, found, err = c.lastSeasons(ctx, q.Filter, index, order, offset, limit, total)
 		} else if order != "" && !(front && (afterKey != 0 || foundByWalking(offset+limit, total))) {
-			items, found, err = c.seasonPageBySeries(ctx, q.Filter, order, offset, limit, total, total <= fewChildren)
+			items, found, err = c.seasonPageBySeries(ctx, q.Filter, order, offset, limit, total, total <= fewSeasons)
 		}
 		if err != nil {
 			return core.Page{}, err

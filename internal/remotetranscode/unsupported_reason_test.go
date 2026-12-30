@@ -60,3 +60,39 @@ func TestLongIndexOnlyBlocksCopiedVideo(t *testing.T) {
 		t.Errorf("copied video: reason %q", reason)
 	}
 }
+
+func TestSourceSubtitleInMatroskaNeedsACapableWorker(t *testing.T) {
+	_, _, start := fixture(t)
+	base := core.HLSRequest{Decision: start.Decision}
+	base.Info.Container = "mp4"
+	base.Info.Streams = []core.StreamInfo{{Index: 0, Type: "video", Codec: "hevc"}, {Index: 2, Type: "subtitle", Codec: "mov_text"}}
+	base.Decision.Kind, base.Decision.VideoCopy = core.DecisionTranscode, false
+	base.Decision.Container, base.Decision.SubtitleStream = "mkv", 2
+	capable := Supported()
+	capable.MuxedSubtitles = true
+	if reason := UnsupportedReason(base, capable); reason != "" {
+		t.Fatalf("capable worker: reason %q", reason)
+	}
+	if reason := UnsupportedReason(base, Supported()); reason != "subtitle selection" {
+		t.Errorf("older worker: reason %q", reason)
+	}
+	for name, edit := range map[string]func(*core.HLSRequest){
+		"burned":         func(r *core.HLSRequest) { r.Decision.BurnSubtitles = true },
+		"not Matroska":   func(r *core.HLSRequest) { r.Decision.Container = "mpegts" },
+		"DASH":           func(r *core.HLSRequest) { r.Protocol = core.ProtocolDASH },
+		"not a subtitle": func(r *core.HLSRequest) { r.Decision.SubtitleStream = 0 },
+		"missing track":  func(r *core.HLSRequest) { r.Decision.SubtitleStream = 9 },
+		"picture subtitle": func(r *core.HLSRequest) {
+			r.Info.Streams = []core.StreamInfo{r.Info.Streams[0], {Index: 2, Type: "subtitle", Codec: "hdmv_pgs_subtitle"}}
+		},
+		"external subtitle": func(r *core.HLSRequest) {
+			r.Info.Streams = []core.StreamInfo{r.Info.Streams[0], {Index: 2, Type: "subtitle", Codec: "subrip", External: true}}
+		},
+	} {
+		r := base
+		edit(&r)
+		if UnsupportedReason(r, capable) == "" {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

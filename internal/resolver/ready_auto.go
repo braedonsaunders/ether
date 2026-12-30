@@ -474,13 +474,10 @@ func (s *Service) canReuseAutoWinner(key core.RatingKey, ranked []candidate, ind
 			s.recentlyFailedForTitle(key, lead.rel) || s.recentlyUncachedTorrent(lead.rel) {
 			continue
 		}
-		if i > index && lead.playbackSlowness > pick.playbackSlowness {
-			continue
-		}
 		if i < index && s.preferredIPTV(lead.rel) && !pick.rel.IsIPTVVOD() {
 			return false
 		}
-		if i < index && (lead.playbackSlowness < pick.playbackSlowness || lead.autoVideo < pick.autoVideo) {
+		if i < index && lead.autoVideo < pick.autoVideo {
 			return false
 		}
 		if cachedUsenetPrecedes(pick, lead) && i > index {

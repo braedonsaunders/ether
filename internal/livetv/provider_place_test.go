@@ -40,6 +40,7 @@ func TestLiveStreamOutlivesABusyDatabase(t *testing.T) {
 		name   string
 		held   time.Duration
 		others bool // another server could use the connection
+		kept   bool // and has promised its place
 		taken  bool // another holder has the place afterwards
 		lives  bool
 		failed int // a run of failed renewals is told once
@@ -47,6 +48,7 @@ func TestLiveStreamOutlivesABusyDatabase(t *testing.T) {
 		{name: "six seconds", held: 16 * time.Second, lives: true}, // the first renewal is due after ten
 		{name: "forty seconds", held: 40 * time.Second, lives: true, failed: 1},
 		{name: "until the place has run out", held: 46 * time.Second, others: true, failed: 1},
+		{name: "an hour in which other servers promise the place", held: time.Hour, others: true, kept: true, lives: true, failed: 1},
 		{name: "an hour on a server that is alone", held: time.Hour, lives: true, failed: 1},
 		{name: "somebody else has the place", held: time.Second, taken: true},
 	} {
@@ -68,7 +70,11 @@ func TestLiveStreamOutlivesABusyDatabase(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				time.Sleep(tc.held)
+				for end := time.Now().Add(tc.held); time.Now().Before(end); time.Sleep(min(5*time.Second, time.Until(end))) {
+					if tc.kept {
+						s.PlacesPromised(time.Now(), s.HeldPlaces())
+					}
+				}
 				if tc.taken {
 					if _, err := conn.ExecContext(context.Background(), `UPDATE livetv_login_slots SET holder='another node'`); err != nil {
 						t.Fatal(err)

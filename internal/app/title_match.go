@@ -35,6 +35,7 @@ func init() {
 var _ frontend.TitleMatcher = (*App)(nil)
 
 func (a *App) SearchTitleMatches(ctx context.Context, typ core.MediaType, query string, year int, refs []core.ProviderRef) ([]frontend.TitleMatchCandidate, error) {
+	ctx = catalog.Keeping(ctx)
 	if a.metadataSources == nil {
 		return nil, core.ErrNotAvailable
 	}
@@ -75,6 +76,7 @@ func (a *App) SearchTitleMatches(ctx context.Context, typ core.MediaType, query 
 
 // SearchMetadataMatches searches the source selected in the owner console.
 func (a *App) SearchMetadataMatches(ctx context.Context, id core.MetadataSourceID, query core.MetadataSearch) ([]frontend.TitleMatchCandidate, error) {
+	ctx = catalog.Keeping(ctx)
 	source, err := a.matchSource(id, query.Type)
 	if err != nil {
 		return nil, err
@@ -148,7 +150,7 @@ func (a *App) lookupMetadataMatches(ctx context.Context, source core.MetadataSou
 		if err != nil {
 			return nil, err
 		}
-		if title == nil || title.Adult || title.Type != typ {
+		if title == nil || a.catalog.Refused(ctx, title) || title.Type != typ {
 			continue
 		}
 		candidate, err := a.metadataMatchCandidate(ctx, ref, *title)
@@ -209,6 +211,7 @@ func (a *App) RefreshCatalogTitle(ctx context.Context, key core.RatingKey) error
 }
 
 func (a *App) ApplyTitleMatch(ctx context.Context, from core.RatingKey, ref core.ProviderRef) (core.RatingKey, error) {
+	ctx = catalog.Keeping(ctx)
 	if a.catalog == nil {
 		return 0, core.ErrNotAvailable
 	}
@@ -230,7 +233,7 @@ func (a *App) ApplyTitleMatch(ctx context.Context, from core.RatingKey, ref core
 	if err != nil {
 		return 0, err
 	}
-	if next == nil || next.Key == 0 || next.Type != old.Type || next.Adult {
+	if next == nil || next.Key == 0 || next.Type != old.Type || a.catalog.Refused(ctx, next) {
 		return 0, core.ErrNotFound
 	}
 	if from == next.Key {
@@ -254,6 +257,13 @@ func (a *App) ApplyTitleMatch(ctx context.Context, from core.RatingKey, ref core
 	if err := a.moveTitleBindings(ctx, old, next, ranges); err != nil {
 		return 0, err
 	}
+	if old.ManualType != "" {
+		if err := a.catalog.OwnerChose(ctx, next.Key); err != nil {
+			a.log.Warn("could not read the owner's accepted match", "error", err)
+		}
+	}
+	// The files moved with it: the title is now one somebody keeps.
+	a.catalog.CatalogueSourcesChanged()
 	return next.Key, nil
 }
 

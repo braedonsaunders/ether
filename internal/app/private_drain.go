@@ -13,6 +13,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/sessions"
 )
 
+var (
+	_ sessions.FullDistributedHLS = (*autoDistributedHLS)(nil)
+	_ sessions.FullDistributedHLS = (*clusterplayback.Runtime)(nil)
+)
+
 // autoDistributedHLS delegates broker calls dynamically to the active
 // auto-managed clusterplayback.Runtime so offload can activate and tear down
 // without restarting the broker. When dormant (p.getPlayback() == nil), all
@@ -84,6 +89,11 @@ func (d *autoDistributedHLS) AbandonForLocalFallback(id string) {
 func (d *autoDistributedHLS) OwnsPublicSession(id string) bool {
 	rt, ok := d.active().(interface{ OwnsPublicSession(string) bool })
 	return ok && rt.OwnsPublicSession(id)
+}
+
+func (d *autoDistributedHLS) OwnsPlexExecution(id, playID string) bool {
+	rt, ok := d.active().(sessions.PlexExecutionOwner)
+	return ok && rt.OwnsPlexExecution(id, playID)
 }
 
 func (d *autoDistributedHLS) CheckDistributedHLSSource(viewerID int64, playID, rev string, q core.HLSRequest) error {

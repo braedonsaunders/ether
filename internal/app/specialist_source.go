@@ -96,7 +96,8 @@ func (a *App) buildSourceRole(ctx context.Context, cfg config.Config) error {
 	probeCloser := len(a.closers)
 	a.closers = append(a.closers, func() { _ = a.sourceProber.Close() })
 	a.trackprefs = trackprefs.New(a.db)
-	var tc core.Transcoder = sourceProbeOnly{prober: a.sourceProber}
+	tc := sourceProbeOnly{app: a}
+	a.resolver.SetVideoUnavailable(tc.VideoTranscodingOff)
 	a.playback, err = playback.New(playback.Deps{
 		OpenResolution:         a.openVaultResolution,
 		CheckResolution:        a.checkReleaseResolution,
@@ -125,7 +126,7 @@ func (a *App) buildSourceRole(ctx context.Context, cfg config.Config) error {
 		SelectProfile: func(caps core.ClientCaps, u *core.User, media string) core.QualityProfile {
 			return resolver.SelectProfileForMedia(a.cfg.Read().Quality, caps, u, media)
 		},
-	}, cfg, playback.Options{EtherVersion: a.opts.Version, SessionSurface: sessionSurface, IdleTimeout: specialistPlaybackIdleTimeout, DataDir: a.opts.DataDir, PayloadReplayGrace: 5 * time.Second})
+	}, cfg, playback.Options{SessionSurface: sessionSurface, IdleTimeout: specialistPlaybackIdleTimeout, DataDir: a.opts.DataDir, PayloadReplayGrace: 5 * time.Second})
 	if err != nil {
 		return err
 	}
@@ -180,9 +181,15 @@ func (a *App) applySourceConfig(c config.Config) {
 // encoder, worker inventory, session manager or public listener.
 type sourceProbeOnly struct {
 	directOnly
-	prober *transcode.SourceProber
+	app *App
 }
 
 func (s sourceProbeOnly) Probe(ctx context.Context, input string) (*core.MediaInfo, error) {
-	return s.prober.Probe(ctx, input)
+	return s.app.sourceProber.Probe(ctx, input)
+}
+
+// The source node probes the file. Placement reserves the actual encoder
+// later and reports capacity separately from the owner's video policy.
+func (s sourceProbeOnly) VideoTranscodingOff() bool {
+	return !s.app.clusterVideo.Load()
 }

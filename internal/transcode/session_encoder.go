@@ -924,6 +924,9 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	if d, ok := s.capacityDecisions[s.wantTrack]; ok && rp.decision.EncodesVideo(s.info) {
 		rp.decision.MaxHeight = minPositive(rp.decision.MaxHeight, d.MaxHeight)
 		rp.decision.BitrateKbps = minPositive(rp.decision.BitrateKbps, d.BitrateKbps)
+		if s.liveInput && d.H264FrameRate > 0 && (rp.decision.H264FrameRate == 0 || d.H264FrameRate < rp.decision.H264FrameRate) {
+			rp.decision.H264FrameRate = d.H264FrameRate
+		}
 		rp.decision.Reason, rp.rate = d.Reason, rateControl{}
 	}
 	if s.container == ContainerFMP4 && !s.isDASH() {
@@ -1766,6 +1769,9 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	s.preparationLocked("encoder-start", r.track)
 	r.proc = proc
 	r.trackEncodeSpeed(Command{Args: args, hardwareDevice: spec.Accel.Device, hardwareLoad: spec.hardwareLoad(), hardwareOwner: spec.hardwareOwner, hardwareReservation: spec.hardwareReservation})
+	if s.encoder != nil {
+		s.encoder.speedKnown.Store(false)
+	}
 	if spec.AdaptiveHLS && !spec.FastStart && !s.liveInput && !s.archiveInput &&
 		!s.speculative && s.plan != nil {
 		r.openingSpeedKey = s.hdrBurnInOpeningSpeedKey(r.spec, runHW, s.plan.Dur(seg))
@@ -1927,6 +1933,9 @@ func (s *Session) stopCurrentRunLocked() {
 		s.log.Info("ffmpeg run", "event", "stop", "reason", reason, "run", r.seq, "segment", r.startSeg, "maxDone", r.maxDone, "playhead", s.lastReq, "oldest", s.oldestFetchLocked())
 	}
 	s.cur = nil
+	if s.encoder != nil {
+		s.encoder.speedKnown.Store(false)
+	}
 	if r.rtx && enhancementSelected(s.decision) {
 		s.decision.Enhancement.State = "stopped"
 		s.decision.Enhancement.Reason = "enhancement run stopped"

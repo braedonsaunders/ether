@@ -197,7 +197,7 @@ func (p Policy) ToolProxy(cap Capability, targetURL string) (*url.URL, bool, err
 	if !p.Enabled || !p.routes(cap) {
 		return nil, p.Enabled, nil
 	}
-	if targetURL != "" && target != nil && (bypass(target.Hostname(), p.Bypass) || envNoProxyMatches(target)) {
+	if targetURL != "" && target != nil && (bypass(target.Hostname(), p.Bypass) || NoProxyMatches(target)) {
 		return nil, true, nil
 	}
 	if p.Proxy == nil || p.Proxy.Hostname() == "" {
@@ -303,7 +303,7 @@ func operatorProxy(target *url.URL) (*url.URL, error) {
 	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5" && u.Scheme != "socks5h") {
 		return nil, errors.New("invalid ETHER_OPERATOR_PROXY")
 	}
-	if envNoProxyMatches(target) {
+	if NoProxyMatches(target) {
 		return nil, nil
 	}
 	return u, nil
@@ -338,7 +338,7 @@ func (p Policy) selectProxy(req *http.Request, cap Capability) (*url.URL, error)
 	if !routed {
 		return nil, nil
 	}
-	if req != nil && (bypass(requestHost(req), p.Bypass) || envNoProxyMatches(req.URL)) {
+	if req != nil && (bypass(requestHost(req), p.Bypass) || NoProxyMatches(req.URL)) {
 		return nil, nil
 	}
 	if p.Proxy == nil || p.Proxy.Hostname() == "" {
@@ -349,7 +349,8 @@ func (p Policy) selectProxy(req *http.Request, cap Capability) (*url.URL, error)
 	return p.Proxy, nil
 }
 
-func envNoProxyMatches(u *url.URL) bool {
+// NoProxyMatches reports whether the environment exempts a URL from proxy use.
+func NoProxyMatches(u *url.URL) bool {
 	if u == nil {
 		return false
 	}

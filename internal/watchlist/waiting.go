@@ -307,10 +307,31 @@ func (s *Service) pushChange(ctx context.Context, change changedTitle) {
 }
 
 // traktBehind reports a viewer for whom Trakt has refused a change that is still to be made.
+// Writes whose automatic resend already stopped for not_found are not still to be made.
+// Its caller (Mutate) only reports TraktPending, so erring on behind is safe: it has the
+// client show that Ether will try Trakt again.
 func (s *Service) traktBehind(ctx context.Context, viewerID int64) bool {
-	var behind bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM watchlist_trakt_writes WHERE user_id=? AND source=? AND last_attempt>0 AND lease='')`, viewerID, manualWrite).Scan(&behind)
-	return err == nil && behind
+	rows, err := s.db.QueryContext(ctx, `SELECT item_key,revision,title FROM watchlist_trakt_writes
+		WHERE user_id=? AND source=? AND last_attempt>0 AND lease=''`, viewerID, manualWrite)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		var revision, title string
+		if err := rows.Scan(&key, &revision, &title); err != nil {
+			// Rows matched and the read broke off: writes not seen may still wait.
+			return true
+		}
+		id := traktWriteID{userID: viewerID, key: key, revision: revision}
+		if !s.traktNotFoundStopped(id, title) {
+			return true
+		}
+	}
+	// A read that breaks off halfway only saw some of the rows: report behind,
+	// because nothing shows the writes after that row all stopped.
+	return rows.Err() != nil
 }
 
 // exportedKeys puts what waits on the stored keys of a list.

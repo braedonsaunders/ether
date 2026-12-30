@@ -50,6 +50,21 @@ func writeOwnerGroups(ctx context.Context, tx *sql.Tx, groups []OwnerGroup) erro
 	if err != nil {
 		return err
 	}
+	previous, err := readOwnerGroups(tx.QueryRowContext(ctx, "SELECT data FROM livetv_owner_groups WHERE id=1"))
+	if err != nil {
+		return err
+	}
+	kept := map[string]bool{}
+	for _, g := range normalized {
+		kept[g.ID] = true
+	}
+	for _, g := range previous {
+		if !kept[g.ID] && g.ID != "" {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM livetv_source_order WHERE owner_group=?", g.ID); err != nil {
+				return err
+			}
+		}
+	}
 	raw, err := json.Marshal(normalized)
 	if err != nil {
 		return err

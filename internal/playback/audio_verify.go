@@ -146,7 +146,7 @@ func plexAudioEvidence(rel core.Release, info core.MediaInfo, wanted []string, o
 		}
 		if !preferOriginal && slices.ContainsFunc(info.Streams, func(s core.StreamInfo) bool {
 			return s.Type == "audio" && slices.ContainsFunc(wanted, func(want string) bool {
-				return langtag.BestStreamMatchRank(want, s.Language, s.Title) > 0
+				return langtag.BestStreamMatchRank(want, s.Language, langtag.AudioTitle(s.Title)) > 0
 			})
 		}) {
 			return core.AudioConfirmed
@@ -248,7 +248,11 @@ func matchingFallbackTrack(info core.MediaInfo, kind string, wanted []string) in
 			if stream.Type != kind || (stream.Commentary != nil && *stream.Commentary) {
 				continue
 			}
-			match := langtag.BestStreamMatchRank(lang, stream.Language, stream.Title)
+			title := stream.Title
+			if kind == "audio" {
+				title = langtag.AudioTitle(title)
+			}
+			match := langtag.BestStreamMatchRank(lang, stream.Language, title)
 			if match == 0 {
 				continue
 			}

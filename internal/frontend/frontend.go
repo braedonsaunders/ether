@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/appprefs"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
@@ -504,6 +506,22 @@ type ViewerReports interface {
 	ReportPlay(context.Context, *Viewer, string, string, string) error
 }
 
+// AppSettings reads and changes a viewer's app settings (package
+// appprefs): what Vela shows under Settings, and what Jellyfin and Emby
+// clients read from the user's configuration where they support it.
+type AppSettings interface {
+	AppSettings(ctx context.Context, viewerID int64) (appprefs.Reply, error)
+	// AppSettingsMany reads the settings of a page's viewers at once, with
+	// the defaults for a viewer who never saved any.
+	AppSettingsMany(ctx context.Context, viewerIDs []int64) (map[int64]appprefs.Document, error)
+	// SaveAppSettings applies a change to any subset of the fields. A
+	// change that breaks a rule is an appprefs.Invalid.
+	SaveAppSettings(ctx context.Context, viewerID int64, change json.RawMessage) (appprefs.Reply, error)
+	// SaveFirstAppSettings is SaveAppSettings while nothing is stored for
+	// the viewer. Otherwise it changes nothing and answers what is stored.
+	SaveFirstAppSettings(ctx context.Context, viewerID int64, settings json.RawMessage) (appprefs.Reply, error)
+}
+
 // VelaPlayback joins a public Vela session and device to its current play.
 type VelaPlayback struct {
 	SessionID string
@@ -517,6 +535,7 @@ type Host struct {
 	HomePlaylists           HomePlaylistReader
 	ReportHomeSourceFailure func(HomeSourceIssue)
 	ViewerReports           ViewerReports
+	AppSettings             AppSettings
 	// AwaitingDigitalRelease reads local evidence for release-date messaging.
 	AwaitingDigitalRelease  func(context.Context, Title) bool
 	AwaitingDigitalReleases func(context.Context, []Title) (map[RatingKey]bool, error)

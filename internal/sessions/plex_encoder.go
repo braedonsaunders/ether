@@ -45,6 +45,9 @@ func (b *Broker) StartSegmentedHLS(ctx context.Context, viewer *core.User, playI
 			return nil, err
 		}
 	}
+	if err := b.workerSubtitles(&q); err != nil {
+		return nil, err
+	}
 	if plexAppleTVClient(string(copy.public.Protocol), copy.caps) {
 		unlock, err := b.gates.Acquire(ctx, ownerGateKey(v.ID, copy.clientID))
 		if err != nil {

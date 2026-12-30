@@ -363,7 +363,7 @@ func (i *instance) initLocalReplays() {
 // key. A completed receipt is replayable immediately and persisted by the outbox: neither a
 // Play nor a mark waits for it, and a playlist or a sign-in waits for the database once and not
 // three times, with five seconds for each.
-func (i *instance) serveLocalMutation(out *httptest.ResponseRecorder, r *http.Request, device device, key, digest string) {
+func (i *instance) serveLocalMutation(out *httptest.ResponseRecorder, r *http.Request, device device, key, digest string, run func(http.ResponseWriter, *http.Request) bool) {
 	ctx, cancel := persistContext(r)
 	now := time.Now()
 	i.sweepReplays(now.UnixMilli())
@@ -395,8 +395,7 @@ func (i *instance) serveLocalMutation(out *httptest.ResponseRecorder, r *http.Re
 		}
 		return
 	}
-	i.mux.ServeHTTP(out, r)
-	if releasable(r, out, r.Context().Err() != nil) {
+	if ended := run(out, r); releasable(r, out, ended) {
 		return
 	}
 	data, err = i.sealReplay(key, savedResponse{Status: out.Code, Header: out.Header(), Body: out.Body.Bytes()})

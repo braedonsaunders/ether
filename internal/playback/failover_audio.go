@@ -14,7 +14,7 @@ func failoverAudioLanguages(info core.MediaInfo, decision *core.Decision, prefer
 			continue
 		}
 		if decision != nil && track.Index == decision.AudioStream {
-			return append(langtag.EffectiveLanguages(track.Language, track.Title), preferences...)
+			return append(langtag.EffectiveLanguages(track.Language, langtag.AudioTitle(track.Title)), preferences...)
 		}
 		if first == nil {
 			first = track
@@ -30,7 +30,7 @@ func failoverAudioLanguages(info core.MediaInfo, decision *core.Decision, prefer
 		defaultAudio = first
 	}
 	if defaultAudio != nil {
-		return append(langtag.EffectiveLanguages(defaultAudio.Language, defaultAudio.Title), preferences...)
+		return append(langtag.EffectiveLanguages(defaultAudio.Language, langtag.AudioTitle(defaultAudio.Title)), preferences...)
 	}
 	return preferences
 }

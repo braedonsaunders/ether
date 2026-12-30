@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -13,6 +14,45 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 )
+
+// A new request can re-enable keep-alive after a full host's first
+// sweep. Returning a response to the other transport then makes a
+// socket idle without releasing its dial slot. Only ask again when
+// that host has finished a response and a dial is still blocked.
+type capTransport struct {
+	http.RoundTripper
+	cap *connCap
+}
+
+func (tr capTransport) CloseIdleConnections() {
+	if t, ok := tr.RoundTripper.(interface{ CloseIdleConnections() }); ok {
+		t.CloseIdleConnections()
+	}
+}
+
+func (tr capTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := tr.RoundTripper.RoundTrip(req)
+	if err != nil {
+		return resp, err
+	}
+	addr := dialAddr(req.URL.Scheme + "://" + req.URL.Host)
+	if resp.Body == http.NoBody {
+		tr.cap.responseDone(addr)
+	} else {
+		resp.Body = &providerBody{ReadCloser: resp.Body, release: func() { tr.cap.responseDone(addr) }}
+	}
+	return resp, nil
+}
+
+func (c *connCap) responseDone(addr string) {
+	c.mu.Lock()
+	lim, _ := c.limitLocked(addr)
+	sweep := len(c.waiters[addr]) > 0 && c.open[addr] >= lim && c.closeIdle != nil
+	c.mu.Unlock()
+	if sweep {
+		c.closeIdle()
+	}
+}
 
 // Keep a conservative shared ceiling across primary and hedge pools. TorBox
 // recommends at most four connections, while other providers may impose
@@ -100,7 +140,7 @@ type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 func (c *connCap) wrap(next dialFunc) dialFunc {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		key := safefetch.OriginalDialAddress(ctx, addr)
+		key := strings.ToLower(safefetch.OriginalDialAddress(ctx, addr))
 		if err := c.acquire(ctx, key); err != nil {
 			return nil, err
 		}
@@ -139,6 +179,15 @@ type dialWaiter struct {
 	granted bool
 }
 
+func (c *connCap) removeWaiterLocked(addr string, i int) {
+	q := c.waiters[addr]
+	if len(q) == 1 {
+		delete(c.waiters, addr)
+	} else {
+		c.waiters[addr] = append(q[:i:i], q[i+1:]...)
+	}
+}
+
 // Equal-priority dials with the same spacing policy keep FIFO order. Background
 // dials resume after the foreground queue drains; open connections stay put.
 func (c *connCap) acquire(ctx context.Context, addr string) error {
@@ -150,23 +199,6 @@ func (c *connCap) acquire(ctx context.Context, addr string) error {
 	c.waiters[addr] = append(c.waiters[addr], w)
 	c.signalLocked()
 	c.mu.Unlock()
-	defer func() {
-		c.mu.Lock()
-		q := c.waiters[addr]
-		for i, other := range q {
-			if other == w {
-				q = append(q[:i], q[i+1:]...)
-				break
-			}
-		}
-		if len(q) == 0 {
-			delete(c.waiters, addr)
-		} else {
-			c.waiters[addr] = q
-		}
-		c.signalLocked()
-		c.mu.Unlock()
-	}()
 	asked := false
 	began := time.Now()
 	waited := false
@@ -188,6 +220,15 @@ func (c *connCap) acquire(ctx context.Context, addr string) error {
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
+			// After deciding to return an error this dial must no longer
+			// be eligible for a grant from another waiter.
+			for i, other := range c.waiters[addr] {
+				if other == w {
+					c.removeWaiterLocked(addr, i)
+					c.signalLocked()
+					break
+				}
+			}
 			c.mu.Unlock()
 			return err
 		}
@@ -222,7 +263,7 @@ func (c *connCap) acquire(ctx context.Context, addr string) error {
 			// even an exempt dial pushes the next background dial back one gap.
 			foreground := chosen.urgent() && !chosen.hedge && until.IsZero()
 			if foreground || !c.now().Before(c.nextDial[addr]) {
-				c.waiters[addr] = append(q[:pick:pick], q[pick+1:]...)
+				c.removeWaiterLocked(addr, pick)
 				chosen.granted = true
 				c.open[addr]++
 				if c.dialGap > 0 {
@@ -233,6 +274,10 @@ func (c *connCap) acquire(ctx context.Context, addr string) error {
 					c.mu.Unlock()
 					return nil
 				}
+				// Another slot may already be free. The grant replaced
+				// freed, so waiting on it now could miss that wakeup.
+				c.mu.Unlock()
+				continue
 			}
 		}
 		// A spare slot gets a timer even when another waiter is currently

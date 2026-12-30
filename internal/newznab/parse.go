@@ -81,6 +81,7 @@ type rawItem struct {
 	// Torznab
 	infoHash, magnet      string
 	seeders, peers, files int
+	year, season          int
 	// debridCached holds the debrid kinds a cachedon attribute named.
 	debridCached []string
 	ids          core.IDs
@@ -189,6 +190,14 @@ func (r rawItem) toRelease(indexer string) core.Release {
 	rel.ID = releaseID(indexer, r.guid, idURL+name)
 	if name != "" {
 		rel.Info = releaseparse.Parse(name)
+		if (r.year != 0 || r.season != 0) && releaseparse.RussianSeries(name, &rel.Info) {
+			if rel.Info.Year == 0 {
+				rel.IndexerYear = r.year
+			}
+			if len(rel.Info.Seasons) == 0 && r.season != 0 {
+				rel.Info.Seasons = []int{r.season}
+			}
+		}
 	}
 	// The indexer's stated audio languages rank alongside languages the
 	// title names; probed tracks still replace both during selection.
@@ -416,6 +425,14 @@ func attrLanguages(val string) []string {
 func applyAttr(r *rawItem, name, val string) {
 	// Some indexers pad attribute names ("subs ").
 	switch name = strings.TrimSpace(name); name {
+	case "year":
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n >= 1900 && n <= 2099 {
+			r.year = n
+		}
+	case "season":
+		if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil && n > 0 && n <= 50 {
+			r.season = n
+		}
 	case "hydraindexername":
 		r.hydraLabel = val
 	case "indexer":

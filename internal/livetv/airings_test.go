@@ -318,7 +318,7 @@ func TestLeanGuideAnswersLikeTheOldForm(t *testing.T) {
 				}
 				plan := planProgrammes(g.Programmes)
 				src := Source{ID: "varied", Name: "Varied", PlaylistURL: "https://example.invalid/list.m3u"}
-				if _, err := s.saveSourceImport(t.Context(), src, Fetched{Channels: cs, Guide: g}, form, plan, nil, func() {}); err != nil {
+				if _, err := s.saveSourceImport(t.Context(), src, Fetched{Channels: cs, Guide: g}, form, plan, nil, nil, func() {}); err != nil {
 					t.Fatal(err)
 				}
 				owner := &core.User{ID: 1, IsOwner: true}
@@ -658,7 +658,7 @@ func TestGuideStaysSmall(t *testing.T) {
 	refresh := func() {
 		t.Helper()
 		plan := planProgrammes(slices.Clone(g.Programmes))
-		if _, err := s.saveSourceImport(t.Context(), Source{ID: "provider", Name: "Provider"}, Fetched{Channels: cs, Guide: g}, guideForm{lean: true}, plan, nil, func() {}); err != nil {
+		if _, err := s.saveSourceImport(t.Context(), Source{ID: "provider", Name: "Provider"}, Fetched{Channels: cs, Guide: g}, guideForm{lean: true}, plan, nil, nil, func() {}); err != nil {
 			t.Fatal(err)
 		}
 	}

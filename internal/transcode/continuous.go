@@ -36,6 +36,7 @@ type RawFrame struct {
 	// ignore this metadata. It detects stale media across provider reconnects.
 	SourcePTS      time.Duration
 	SourcePTSValid bool
+	HeldPicture    bool   // a substitute for missing decoder output
 	RepeatVideo    bool   // encoder may repeat this picture at a lower input cadence
 	LeftOut        int64  // ticks the caller left out before this one; see continuousEncoder.PieceAt
 	Video          []byte // len = W*H*3/2

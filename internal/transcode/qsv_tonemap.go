@@ -33,6 +33,7 @@ type qsvToneMapper interface {
 }
 
 type qsvToneMapKey struct {
+	peak    bool
 	device  string
 	encoder string
 	vpp     bool
@@ -44,7 +45,7 @@ type qsvToneMapKey struct {
 
 // qsvToneMapGraph builds the QSV hardware HDR-to-SDR input and filter arguments
 // shared by runtime playback and synthetic per-device validation.
-func qsvToneMapGraph(method qsvToneMapMethod, device string, w, h int) (input, filters []string, ok bool) {
+func qsvToneMapGraph(peak bool, method qsvToneMapMethod, device string, w, h int) (input, filters []string, ok bool) {
 	if w <= 0 || h <= 0 {
 		return nil, nil, false
 	}
@@ -59,7 +60,7 @@ func qsvToneMapGraph(method qsvToneMapMethod, device string, w, h int) (input, f
 		// the Intel GPU; QSV consumes the downloaded, mapped NV12 frames.
 		return []string{"-init_hw_device", "opencl=ocl:,device_type=gpu,device_vendor=Intel", "-filter_hw_device", "ocl"},
 			[]string{fmt.Sprintf("scale=%d:%d", w, h), "format=p010le", "hwupload",
-				"tonemap_opencl=tonemap=hable:desat=0:format=nv12:t=bt709:m=bt709:p=bt709",
+				openCLTone(peak, true),
 				"hwdownload", "format=nv12"}, true
 	case qsvToneMapD3D11:
 		// Select Intel's D3D11 adapter even on a machine with a discrete GPU.
@@ -85,7 +86,7 @@ func qsvToneMapGraph(method qsvToneMapMethod, device string, w, h int) (input, f
 			[]string{
 				fmt.Sprintf("vpp_qsv=w=%d:h=%d:format=p010le", w, h),
 				"hwmap=derive_device=opencl",
-				"tonemap_opencl=tonemap=hable:desat=0:format=nv12:t=bt709:m=bt709:p=bt709",
+				openCLTone(peak, true),
 				"hwmap=derive_device=qsv:reverse=1:extra_hw_frames=16",
 			},
 			true
@@ -163,6 +164,7 @@ func sourceQSVToneMapKey(hw core.HWAccel, f features) (qsvToneMapKey, bool) {
 		return qsvToneMapKey{}, false
 	}
 	return qsvToneMapKey{
+		peak:    f.openCLPeak,
 		device:  hw.Device,
 		encoder: enc,
 		vpp:     vpp,
@@ -180,6 +182,9 @@ type qsvToneMapCache struct {
 func (k qsvToneMapKey) capabilityKey() decodeKey {
 	key := decodeKey{operation: "hdr-to-sdr", accel: AccelQSV, device: k.device,
 		codec: k.encoder, variant: fmt.Sprintf("vpp=%t,opencl=%t,d3d11=%t,upload=%t", k.vpp, k.opencl, k.d3d11, k.upload)}
+	if k.opencl || k.upload {
+		key.variant += openCLToneVariant(k.peak)
+	}
 	if k.vpp && len(k.candidates()) > 1 {
 		key.variant += ",vpp last" // earlier versions tried it first, and stopped there
 	}
@@ -203,8 +208,8 @@ func (c *qsvToneMapCache) status(hw core.HWAccel, f features) (bool, bool) {
 			return supported, true
 		}
 	}
-	supported, known := c.results[legacy]
-	return supported, known
+	prior, known := c.priorVerdictLocked(k.capabilityKey(), legacy)
+	return c.results[prior], known
 }
 
 func (c *qsvToneMapCache) method(hw core.HWAccel, f features, wait bool) qsvToneMapMethod {
@@ -366,7 +371,7 @@ func (c *qsvToneMapCache) probe(ctx context.Context, k qsvToneMapKey) (qsvToneMa
 
 	var failures []string
 	for _, candidate := range k.candidates() {
-		input, filters, ok := qsvToneMapGraph(candidate, k.device, width, height)
+		input, filters, ok := qsvToneMapGraph(k.peak, candidate, k.device, width, height)
 		if !ok {
 			continue
 		}

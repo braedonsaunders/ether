@@ -82,7 +82,7 @@ func gpuPipeline(s runSpec, accel string, w, h int, toneMap, tenBit, burn bool) 
 					return nil, nil, false
 				}
 			}
-			qsvInput, qsvFilters, qsvOK := qsvToneMapGraph(method, s.Accel.Device, w, h)
+			qsvInput, qsvFilters, qsvOK := qsvToneMapGraph(s.Features.openCLPeak, method, s.Accel.Device, w, h)
 			return qsvInput, append(filters, qsvFilters...), qsvOK
 		}
 		if v := s.Info.Video(); v != nil && s.gpuDecodeRoute(v) != "qsv" {

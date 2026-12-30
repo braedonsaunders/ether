@@ -358,6 +358,7 @@ func (s *Server) mediaForVariants(ctx context.Context, pr *Request, t *frontend.
 	if !live && !pin.frozen && frontend.IsAutoVersionSelector(playedSelector) &&
 		probedRelease != "" && vs[0].Release.ID != probedRelease &&
 		detailTrackRank(vs[0].Info) == detailTracksVerified {
+		pr.detailShowsAnother = pr.detailShowsAnother || pr.versionItemKey == t.Key
 		probed, probedRelease = frontend.MediaInfo{Estimated: true}, ""
 	}
 	alignRelease := probedRelease
@@ -1125,6 +1126,7 @@ func partKeepsAdmittedRelease(download, pluginMusic bool) bool {
 }
 
 func (s *Server) prepareIssuedVersion(ctx context.Context, pr *Request, key frontend.RatingKey, caps frontend.ClientCaps, selector string, allowSlotDiscovery, allowVersionCopy bool) (*frontend.PlaySession, error) {
+	ctx = frontend.WithPress(ctx)
 	if isReleaseChoice(selector) {
 		allowFallback := allowSlotDiscovery && (allowVersionCopy || frontend.PrerollPreparation(ctx))
 		return s.prepareReleaseChoice(ctx, pr, key, caps, selector, allowFallback)

@@ -157,6 +157,7 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 	// A long wait keeps bytes flowing to the player (segment_padding.go).
 	var pw *paddedSegmentWriter
 	var padC <-chan time.Time
+	var lastInputWait time.Duration
 	padLimit := s.m.opts.segmentPadLimit
 	if s.adaptiveHLS && padLimit == segmentPadMax {
 		padLimit = max(padLimit, wait)
@@ -629,6 +630,22 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 				// Padding is not progress: keep waiting for the same change.
 				waited := time.Since(waitStart)
 				if pw.committed && waited >= padLimit {
+					// A run waiting for its input cannot publish yet. Give it the
+					// ordinary encoder budget after the last such tick, always
+					// within the original publication deadline (waitCtx).
+					s.mu.Lock()
+					producer := s.cur
+					if s.handoff != nil && s.handoff.track == t {
+						producer = s.handoff
+					}
+					if producer != nil && producer.track == t && !producer.stopped && !producer.finished &&
+						dependency >= producer.next() && dependency-producer.next() <= s.restartLimit() &&
+						producer.inputWait != nil && producer.inputWait.EncoderInputWaitingForData() {
+						lastInputWait = waited
+					}
+					s.mu.Unlock()
+				}
+				if pw.committed && waited-lastInputWait >= padLimit {
 					stopTimer(dwell)
 					s.log.Warn("segment still not ready after padding; aborting the request", "segment", n, "waited", waited)
 					s.reportSilentCopy()

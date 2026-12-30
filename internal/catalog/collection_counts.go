@@ -71,18 +71,23 @@ func (c *Catalog) CollectionMemberPresence(ctx context.Context, f core.Filter, i
 // current members, look each title up by key, and stop at the first match.
 // SQLite uses the same indexed lookups.
 func collectionMemberPresenceSQL(db *sql.DB, sharedOnly bool, titleCondition string) string {
+	return `WITH requested(spec_id) AS (` + jsonIntegerRows(db) + `)
+	SELECT r.spec_id, CASE WHEN ` + collectionMemberExistsSQL("r.spec_id", sharedOnly, titleCondition) + `
+	THEN 1 ELSE 0 END FROM requested r`
+}
+
+func collectionMemberExistsSQL(specID string, sharedOnly bool, titleCondition string) string {
 	memberCondition := ""
 	if sharedOnly {
 		memberCondition = " AND cm.shared=1"
 	}
-	return `WITH requested(spec_id) AS (` + jsonIntegerRows(db) + `)
-	SELECT r.spec_id, CASE WHEN EXISTS (
+	return `EXISTS (
 		SELECT 1 FROM collections_members cm
-		WHERE cm.spec_id=r.spec_id` + memberCondition + `
+		WHERE cm.spec_id=` + specID + memberCondition + `
 		AND EXISTS (SELECT 1 FROM catalog_titles t
 			WHERE t.key=cm.key AND (` + titleCondition + `) LIMIT 1 OFFSET 0)
 		LIMIT 1 OFFSET 0
-	) THEN 1 ELSE 0 END FROM requested r`
+	)`
 }
 
 func scanCollectionMemberValues(rows *sql.Rows, err error, size int) (map[int64]int, error) {

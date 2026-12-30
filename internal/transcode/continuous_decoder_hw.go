@@ -24,6 +24,7 @@ const liveCPUDeinterlace = "bwdif=mode=send_field:deint=interlaced"
 // processor, so that recovery can't keep retrying it. Another source gets its
 // own state.
 type LiveDecodeState struct {
+	halfRate      atomic.Bool // one source on this grant, never a device verdict
 	fallback      atomic.Pointer[string]
 	misses        int  // times in a row that the card failed this source
 	leftCard      bool // a decoder on the processor has followed the failure
@@ -70,9 +71,11 @@ func liveFit(f RawFormat) (string, string) {
 		fmt.Sprintf("'if(gte(dar,%[1]d/%[2]d),max(2,2*trunc(%[1]d/dar/2)),%[2]d)'", f.Width, f.Height)
 }
 
-func liveDecoderVideoFilter(f RawFormat, hw liveDecodeGraph) string {
+func liveDecoderVideoFilter(f RawFormat, hw liveDecodeGraph, v *core.StreamInfo) string {
 	chain := append([]string(nil), hw.filters...)
-	if len(hw.input) == 0 || hw.cpuDeinterlace {
+	if v != nil && v.HEVCFieldSequence {
+		chain = append(chain, hevcFieldFilter)
+	} else if len(hw.input) == 0 || hw.cpuDeinterlace {
 		chain = append(chain, liveCPUDeinterlace)
 	}
 	if len(hw.input) == 0 || hw.cpuScale {
@@ -187,12 +190,32 @@ func liveHardwareGraph(hw core.HWAccel, feat features, r DecoderRequest, route s
 		return liveDecodeGraph{}
 	}
 	graph.input = append(graph.input, "-hwaccel", route, "-hwaccel_output_format", surface)
+	half := r.LiveDecode != nil && r.LiveDecode.halfRate.Load()
+	if half {
+		if !interlaced && v != nil && v.FrameRate > 30 {
+			graph.input = append(graph.input, "-skip_frame", "noref")
+		}
+		// Keep both fields together. Emit one picture per frame
+		// instead of one per field on the lighter reader.
+		deinterlacer = strings.ReplaceAll(deinterlacer, "rate=field", "rate=frame")
+		deinterlacer = strings.ReplaceAll(deinterlacer, "send_field", "send_frame")
+		scaler = strings.ReplaceAll(scaler, "rate=field", "rate=frame")
+	}
 	if interlaced && deinterlacer != "" {
 		graph.filters = append(graph.filters, deinterlacer)
 	}
 	graph.cpuDeinterlace = interlaced && deinterlacer == "" && (route != AccelQSV || scaler == "")
 	// Resizing interlaced pictures before a CPU deinterlacer would mix fields.
 	graph.cpuScale = scaler == "" || graph.cpuDeinterlace
+	if half {
+		// Drop excess surfaces before scaling and downloading. The
+		// assembler still pairs PCM on the original broadcast clock.
+		den := f.FPSDen
+		if f.FPSNum > 30*den {
+			den *= 2
+		}
+		graph.filters = append(graph.filters, fmt.Sprintf("fps=%d/%d", f.FPSNum, den))
+	}
 	if !graph.cpuScale {
 		graph.filters = append(graph.filters, scaler)
 		if pad != "" && feat.hasFilter(pad) {
@@ -503,10 +526,14 @@ func (d *liveHardwareDecoder) Diagnostics() string {
 	return d.current.Load().Diagnostics()
 }
 
-// RetrySlowLiveVideo asks for nothing: a slow stretch takes no stream off the
-// card, and what runs on the processor is there because the card can't have it.
+// The broadcast asks only after a sustained deficit with upstream media
+// available and a thin decoded queue. Reopen on the card at most once.
 func (d *liveHardwareDecoder) RetrySlowLiveVideo() bool {
-	return false
+	r := d.request
+	v := r.InputVideo
+	return v != nil && r.LiveDecode != nil && r.Format.FPSDen > 0 &&
+		(v.FrameRate > 30 || liveScan(v) == "interlaced" && r.Format.FPSNum > 30*r.Format.FPSDen) &&
+		r.LiveDecode.halfRate.CompareAndSwap(false, true)
 }
 
 // ConfirmLiveVideoRate ends a row of failures: the card decodes this source.

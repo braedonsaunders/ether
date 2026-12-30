@@ -38,7 +38,8 @@ func TestPlexWebGuideLogoUsesServerOriginAndViewer(t *testing.T) {
 	}
 	channelArt := channels[0].(map[string]any)
 	images, _ := channelArt["Image"].([]any)
-	if channelArt["art"] != logo.String() || len(images) != 1 || images[0].(map[string]any)["url"] != logo.String() {
+	if channelArt["art"] != logo.String() || len(images) != 1 || images[0].(map[string]any)["url"] != logo.String() ||
+		images[0].(map[string]any)["type"] != "clearLogo" {
 		t.Fatal("lineup did not publish channel artwork")
 	}
 	for _, path := range []string{"/grid?date=2026-10-18", "/watchnow/all", "/hubs?promoted=1"} {

@@ -598,6 +598,8 @@ func buildCodecArgs(s runSpec) []string {
 			input = u.String()
 		}
 	}
+	hevcConfigInput := input != s.Input
+	input = keepTracksInput(s, input)
 	a := findStream(s.Info, d.AudioStream, "audio")
 	if s.SilenceAudio && a != nil {
 		if d.AudioCopy {
@@ -768,6 +770,9 @@ func buildCodecArgs(s runSpec) []string {
 		args = append(args, "-qsv_device", s.Accel.Device)
 	}
 	args = append(args, vp.inputArgs...)
+	if lighterLiveRate(s) && !v.Interlaced && liveScan(v) != "interlaced" {
+		args = append(args, "-skip_frame", "noref")
+	}
 	args = append(args, inputTimestampArgs(s)...)
 	if s.LoopInput {
 		args = append(args, "-stream_loop", "-1")
@@ -939,7 +944,6 @@ func buildCodecArgs(s runSpec) []string {
 		if d.VideoCopy {
 			args = append(args, "-c:v", "copy")
 			inBandTS := d.Container == ContainerMPEGTS && s.copyInBandHEVC()
-			hevcConfigInput := input != s.Input
 			if container == ContainerMPEGTS && (s.copiesMP4DV8ToHLS() || inBandTS) {
 				// Let TS select its HEVC stream type without inheriting
 				// a MOV sample entry such as dvh1 or dvhe.
@@ -1634,13 +1638,12 @@ func hlsMuxArgs(s runSpec) []string {
 	}
 	if s.LiveKeyframeOpening && start == 0 && segDur >= time.Second {
 		// The private muxer uses an initial time only with a finite list.
-		// Keep enough entries for the collector to see a connect burst.
 		// FFmpeg still cuts exclusively at video keyframes.
 		openingCut := 250 * time.Millisecond
 		if !s.Decision.VideoCopy {
 			openingCut = min(125*time.Millisecond, segDur/16)
 		}
-		args = append(args, "-hls_list_size", "12", "-hls_init_time", secs(openingCut))
+		args = append(args, "-hls_list_size", strconv.Itoa(LiveOpeningList), "-hls_init_time", secs(openingCut))
 	} else {
 		args = append(args, "-hls_list_size", "0", "-hls_playlist_type", "event")
 	}
@@ -1697,6 +1700,12 @@ func hlsMuxArgs(s runSpec) []string {
 	)
 	return args
 }
+
+// LiveOpeningList is how many segments the first producer's private playlist names. A
+// provider that sends ahead has ffmpeg write many before the collector looks again, and
+// one it never saw ends the run. This is 30 s with a keyframe every half second. FFmpeg
+// also keeps to the short opening cut until the list is full, so it is no larger.
+const LiveOpeningList = 60
 
 // liveCopyCut is the muxer length of a copied channel. FFmpeg does not count
 // from the last cut: segment n ends at the first keyframe past n times this
@@ -1838,10 +1847,10 @@ func cpuToneMap(f features) (string, bool) {
 		return "libplacebo=tonemapping=hable:color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv", true
 	}
 	if f.hasFilter("tonemapx") {
-		return "tonemapx=tonemap=hable:desat=0:t=bt709:m=bt709:p=bt709:format=yuv420p", true
+		return processorTone, true
 	}
 	if f.canOpenCLToneMap() {
-		return "format=p010le,hwupload,tonemap_opencl=tonemap=hable:desat=0:format=nv12,hwdownload,format=nv12", true
+		return "format=p010le,hwupload," + openCLTone(f.openCLPeak, false) + ",hwdownload,format=nv12", true
 	}
 	return "", false
 }
@@ -1932,6 +1941,17 @@ func matroskaSubtitle(s runSpec) *core.StreamInfo {
 		return nil
 	}
 	return sub
+}
+
+// MuxedSourceSubtitle reports a decision whose selected subtitle is a text track
+// of the source file, written into the Matroska segments. Any node that reads the
+// source can write it: nothing is fetched, staged or burned.
+func MuxedSourceSubtitle(info core.MediaInfo, d core.Decision, protocol string) bool {
+	if d.SubtitleStream < 0 || d.BurnSubtitles || protocol != "" && protocol != core.ProtocolHLS {
+		return false
+	}
+	sub := matroskaSubtitle(runSpec{Info: info, Decision: d, Protocol: core.ProtocolHLS})
+	return sub != nil && IsTextSubtitle(sub.Codec) && !sub.External && sub.ExternalURL == ""
 }
 
 // matroskaSubtitleTrackArgs describes the one subtitle track the segments
@@ -2047,6 +2067,18 @@ func planPicture(s runSpec, v *core.StreamInfo, codec string) picturePlan {
 	return pic
 }
 
+// One picture per field, including an unpaired field after a seek. Duplicate
+// the rows so bwdif keeps the decoded parity and interpolates the other rows.
+// Undo scale's automatic SAR change. No pairing delay or frame rate doubling.
+const hevcFieldFilter = "scale=iw:ih*2:flags=neighbor,setsar=sar/2,bwdif=mode=send_frame:parity=auto:deint=all"
+
+func frameFilter(v *core.StreamInfo) string {
+	if v.HEVCFieldSequence {
+		return hevcFieldFilter
+	}
+	return "yadif=mode=send_frame:parity=auto:deint=all"
+}
+
 // planFilterChain chooses the GPU or software filter chain: hardware
 // decode/scale/tone-map when a pipeline applies, else the software
 // convert/tone-map plus finish. size/format size, pad and format software frames.
@@ -2069,7 +2101,7 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 
 	hardwareDeinterlace := (accel == AccelAMF && s.Accel.AMFDeinterlace != "" && s.gpuDecodeRoute(v) == "d3d11va") ||
 		(accel == AccelQSV && s.Accel.QSVDeinterlace)
-	gpuOff := (v.Interlaced && !hardwareDeinterlace) || s.PictureCrop != nil || pic.pad || pic.convert != "" || (pic.tonemap && pic.tenBit && !p010CUDA)
+	gpuOff := v.HEVCFieldSequence || (v.Interlaced && !hardwareDeinterlace) || s.PictureCrop != nil || pic.pad || pic.convert != "" || (pic.tonemap && pic.tenBit && !p010CUDA)
 	dv5 := pic.tonemap && v.DolbyVision && v.DolbyVisionProfile == 5
 	preScaled := false
 	gpuInput, gpuFilters, gpuOK := gpuPipeline(s, accel, pic.w, pic.h, pic.tonemap, pic.tenBit, burn)
@@ -2084,12 +2116,12 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 				w, h = v.Width, v.Height
 			}
 			if w > 0 && h > 0 {
-				input, filters, upload := vaapiToneGraph(method, vaapiDevice(s.Accel), w, h, decodeOK && !v.Interlaced, pic.tenBit, softwareOut)
+				input, filters, upload := vaapiToneGraph(s.Features.openCLPeak, method, vaapiDevice(s.Accel), w, h, decodeOK && !v.Interlaced, pic.tenBit, softwareOut)
 				if v.Interlaced {
 					if decodeOK {
 						input = append(input, "-hwaccel", "vaapi", "-hwaccel_device", vaapiDeviceName)
 					}
-					filters = append([]string{"yadif=mode=send_frame:parity=auto:deint=all"}, filters...)
+					filters = append([]string{frameFilter(v)}, filters...)
 				}
 				if burn {
 					return input, filters, false
@@ -2197,7 +2229,7 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 		// in the software graph until device deinterlacers are probed too;
 		// selecting a GPU scaler alone would preserve combed fields.
 		if v.Interlaced {
-			chain = append(chain, "yadif=mode=send_frame:parity=auto:deint=all")
+			chain = append(chain, frameFilter(v))
 		}
 		switch {
 		case pic.convert != "":
@@ -2206,7 +2238,7 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 			if dv5 && s.Features.hasFilter("tonemapx") {
 				// Jellyfin's DV-aware mapper consumes 10-bit 4:2:0 and uses
 				// the decoder's RPU side data for IPT reshaping.
-				chain = append(chain, "format=yuv420p10le", "tonemapx=tonemap=hable:desat=0:t=bt709:m=bt709:p=bt709:format=yuv420p:apply_dovi=1")
+				chain = append(chain, "format=yuv420p10le", processorTone+":apply_dovi=1")
 			} else if !dv5 && !pic.tenBit && s.Features.hasFilter("tonemapx") {
 				// Jellyfin's SIMD 10-bit YUV tone-mapper avoids single-threaded
 				// float32 RGB conversion on CPU filter paths (such as Windows QSV
@@ -2215,7 +2247,7 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 					chain = size(chain)
 					preScaled = true
 				}
-				chain = append(chain, "format=yuv420p10le", "tonemapx=tonemap=hable:desat=0:t=bt709:m=bt709:p=bt709:format=yuv420p")
+				chain = append(chain, "format=yuv420p10le", processorTone)
 			} else if !dv5 {
 				if filt, ok := cpuToneMap(s.Features); ok {
 					if strings.Contains(filt, "tonemap_opencl") {
@@ -2517,9 +2549,9 @@ func planEncodeArgs(s runSpec, pic picturePlan, enc, codec string, hwFrames bool
 		} else {
 			e = append(e, "-refs", "3", "-bf", "2")
 		}
-		if s.Decision.H264FrameRate > 0 {
-			e = append(e, "-r", strconv.FormatFloat(s.Decision.H264FrameRate, 'f', -1, 64))
-		}
+	}
+	if codec == "h264" && s.Decision.H264Level > 0 && s.Decision.H264FrameRate > 0 || lighterLiveRate(s) {
+		e = append(e, "-r", strconv.FormatFloat(s.Decision.H264FrameRate, 'f', -1, 64))
 	}
 	if codec == "hevc" {
 		e = append(e, "-tag:v", "hvc1")

@@ -58,8 +58,8 @@ func Locale(preferences ...string) string {
 	return "en"
 }
 
-// Message is attached only to titles owned by Ether. English and custom text
-// travel in the row's Title field. A nil message preserves that title verbatim.
+// Message carries a built-in title and its values. An empty source preserves
+// the row's custom title while keeping the values for clients that need them.
 type Message struct {
 	Source string            `json:"source"`
 	Args   map[string]string `json:"args,omitempty"`
@@ -81,7 +81,7 @@ func Template(source string, args ...string) *Message {
 }
 
 func (m *Message) Render(locale, fallback string) string {
-	if m == nil || locale == "en" || locale == "" {
+	if m == nil || m.Source == "" || locale == "en" || locale == "" {
 		return fallback
 	}
 	translation := lookup(locale, m.Source)

@@ -476,7 +476,13 @@ func (i *instance) childItems(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 		return
 	}
-	page, err := i.host.Experience.Children(r.Context(), v, device(r), key, query)
+	// Silo cannot refresh an unfinished season. Give the existing shared
+	// publication a longer wait, still bounded by this request.
+	ctx := r.Context()
+	if query.Season != nil && key.Kind() == frontend.KindShow && !key.IsPluginKey() {
+		ctx = frontend.WithColdPublicationWait(ctx, 6*time.Second)
+	}
+	page, err := i.host.Experience.Children(ctx, v, device(r), key, query)
 	if err != nil {
 		http.Error(w, "Unavailable", 503)
 		return

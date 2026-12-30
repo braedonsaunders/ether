@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/mediaproc"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // A copied channel's app gets the pieces that are there until it has enough in hand
@@ -132,6 +133,40 @@ func TestTheReaderOfACopyRunsAheadByWholePieces(t *testing.T) {
 	g.handOver.Store(0)
 	if n := tap.wholePieces(g, time.Second); n > 1 {
 		t.Fatalf("%d whole pieces within 4 s", n)
+	}
+}
+
+// The reader of a copied 4K channel lets ffmpeg have more than 11 s at once. With a full
+// picture every half second that is more pieces than its list of twelve named, and a
+// piece the list no longer names ends the run and gives the player two breaks.
+func TestFFmpegsListNamesAllThatTheReaderLetsItHave(t *testing.T) {
+	s, ss := &Service{}, &session{}
+	hd := core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Width: 1920, Height: 1080}}}
+	uhd := core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", Width: 3840, Height: 2160}}}
+	for _, tc := range []struct {
+		name string
+		info core.MediaInfo
+		gop  int
+	}{{"HD, 0.52 s", hd, 13}, {"4K, 1 s", uhd, 25}, {"4K, 0.52 s", uhd, 13}, {"4K, 0.24 s", uhd, 6}} {
+		gen := &tsGen{cc: map[int]byte{}, gop: tc.gop, dts: 900000}
+		tap, feed := keyStartTap()
+		feed(gen.psi())
+		for gen.frame < 750 { // 30 s sent at once
+			feed(gen.next())
+		}
+		target := s.relayCopyTarget(ss, tc.info, 2*time.Second)
+		g := &inputGrant{steady: true, reserve: 12 * time.Second}
+		g.handOver.Store(int64(handOver(target, time.Duration(tc.gop)*40*time.Millisecond)))
+		end, pieces := tap.paceLocked(&tapReader{g: g, pace: &tapPace{}}, 0), 0
+		for _, m := range tap.marks {
+			if m.key && m.off < end {
+				pieces++
+			}
+		}
+		t.Logf("%s: target %v, %d pieces at once", tc.name, target, pieces)
+		if pieces > transcode.LiveOpeningList {
+			t.Errorf("%s: ffmpeg gets %d pieces at once, its list names %d", tc.name, pieces, transcode.LiveOpeningList)
+		}
 	}
 }
 

@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -85,7 +86,7 @@ func TestEpisodePagesBySeriesAreTheWholeList(t *testing.T) {
 				}
 				got = nil
 				for offset := 0; offset < len(want); offset += 7 {
-					page, ok, err := c.episodePageBySeries(plain, viewer, by, offset, 7, len(want), false)
+					page, ok, err := c.episodePageBySeries(plain, viewer, by, offset, 7, len(want))
 					if err != nil || !ok {
 						t.Fatalf("%s by %s from %d: %t %v", name, order, offset, ok, err)
 					}
@@ -138,6 +139,42 @@ func checkEpisodesByDate(t *testing.T, c *Catalog, ctx context.Context, name str
 	}
 }
 
+// Compare a cold jump across series boundaries with the complete filtered
+// list. Only the series containing page items should supply episodes.
+func TestEpisodePagesSkipWholeSeries(t *testing.T) {
+	c, ctx := childLibrary(t)
+	ctx = core.WithPublishedAvailability(core.WithExactListingTotal(ctx))
+	for name, viewer := range childViewers() {
+		policy := viewer
+		policy.ExtraRules, policy.ExtraFallback = nil, ""
+		viewer.Type, viewer.ChildVisibility = core.TypeEpisode, &policy
+		viewer.ExtraRules = childViewers()["a library"].ExtraRules
+		where, args, err := c.storedEpisodesWhere(ctx, viewer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := listedKeys(t, c, "SELECT e.key FROM catalog_titles e JOIN catalog_titles t ON t.key=e.show_key WHERE "+where+" ORDER BY t.key, e.key", args)
+		if len(want) == 0 {
+			continue
+		}
+		const size = 9
+		offset := len(want) / 2
+		measured, stats := store.WithQueryStats(ctx)
+		page, err := c.BrowseStoredEpisodes(measured, core.BrowseQuery{Filter: viewer, Offset: offset, Limit: size})
+		if err != nil || !page.TotalExact || page.Total != len(want) || !slices.Equal(titleKeys(page.Items), want[offset:min(offset+size, len(want))]) {
+			t.Fatalf("%s: page %v of %d, want %v of %d, err %v", name, titleKeys(page.Items), page.Total, want[offset:min(offset+size, len(want))], len(want), err)
+		}
+		if stats.Queries() > 20 || stats.Rows() > 100 {
+			t.Fatalf("%s: deep page read %d rows in %d queries", name, stats.Rows(), stats.Queries())
+		}
+		if name == "no limits" && !slices.ContainsFunc(stats.Statements(), func(st store.StatementStat) bool {
+			return strings.Contains(st.SQL, "catalog_show_episodes") && strings.Contains(st.SQL, "LIMIT ? OFFSET")
+		}) {
+			t.Fatal("deep page did not skip whole series using their counts")
+		}
+	}
+}
+
 // Neither a share by ratings nor a very narrow one makes a page ask episode by episode.
 func TestEpisodePagesDoNotAskEachEpisode(t *testing.T) {
 	c, ctx := childLibrary(t)
@@ -176,6 +213,66 @@ func TestEpisodePagesDoNotAskEachEpisode(t *testing.T) {
 		for _, stmt := range seen.Statements() {
 			if strings.Contains(stmt.SQL, "catalog_show_episode_ratings") || strings.Contains(stmt.SQL, "WHERE cv.key>") {
 				t.Errorf("%s asks the whole library: %s", name, stmt.SQL)
+			}
+		}
+	}
+}
+
+// A sort across shows still has to compare their episodes, but must not
+// read every episode in other libraries when the total passes 5,000.
+func TestEpisodePagesAreScopedBySeries(t *testing.T) {
+	if os.Getenv(store.TestPostgresEnv) != "" {
+		t.Skip("SQLite query plan")
+	}
+	c := newChunkTestCatalog(t)
+	defer c.Close()
+	ctx := core.WithPublishedAvailability(core.WithExactListingTotal(t.Context()))
+	for id := int64(1); id <= 3; id++ {
+		if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_titles(key,type,title,year,browsable,released_ts)
+			VALUES(?,'show','Series',?,1,1500000000)`, core.ShowKey(id), 1998+id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.db.ExecContext(ctx, `WITH RECURSIVE parts(i) AS (
+			SELECT 1 UNION ALL SELECT i+1 FROM parts WHERE i<2700
+		) INSERT INTO catalog_titles(key,type,show_key,title,season,episode,released_ts)
+			SELECT ?+i,'episode',?,'Part',1,i,1600000000+i FROM parts`, core.EpisodeKey(id, 1, 0), core.ShowKey(id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := core.Filter{Type: core.TypeEpisode, ExtraRules: []core.LibraryExclusion{{
+		Action: "hide", MediaType: "show", Match: "all", Rules: []core.CollectionRule{{Field: "year", Op: "lte", Value: []byte("1999")}},
+	}}}
+	store.CaptureStatementArgs(true)
+	defer store.CaptureStatementArgs(false)
+	for _, sort := range []core.SortOrder{"", core.SortKey, core.SortAdded} {
+		measured, stats := store.WithQueryStats(ctx)
+		page, err := c.BrowseStoredEpisodes(measured, core.BrowseQuery{Filter: f, Sort: sort, Desc: sort == core.SortAdded, Offset: 2690, Limit: 60})
+		want := core.EpisodeKey(2, 1, 2691)
+		if sort == core.SortAdded {
+			want = core.EpisodeKey(2, 1, 1355)
+		}
+		if err != nil || page.Total != 5400 || !page.TotalExact || len(page.Items) != 60 || page.Items[0].Key != want {
+			t.Fatalf("%q: got %v of %d, want 60 starting at %v of 5400: %v", sort, titleKeys(page.Items), page.Total, want, err)
+		}
+		var plan string
+		for _, st := range stats.Statements() {
+			if strings.Contains(st.SQL, "page AS MATERIALIZED") {
+				plan = explainPlanLines(t, ctx, c, st.SQL, st.Args[0]...)
+			}
+		}
+		if !strings.Contains(plan, titleChildrenIndex+" (show_key=?)") {
+			t.Errorf("%q: expected episode lookups by show, got %s", sort, plan)
+		}
+		if sort == core.SortKey {
+			next, seen := store.WithQueryStats(ctx)
+			page, err = c.BrowseStoredEpisodes(next, core.BrowseQuery{Filter: f, Sort: sort, Offset: 2750, Limit: 60})
+			if err != nil || len(page.Items) != 60 || page.Items[0].Key != core.EpisodeKey(3, 1, 51) {
+				t.Fatalf("key continuation: %v, %v", titleKeys(page.Items), err)
+			}
+			for _, st := range seen.Statements() {
+				if strings.Count(st.SQL, "e.key>?") > 1 {
+					t.Errorf("cursor competes with start of range: %s", st.SQL)
+				}
 			}
 		}
 	}

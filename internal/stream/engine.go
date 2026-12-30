@@ -281,6 +281,7 @@ type Engine struct {
 	playAhead   atomic.Int64 // time.Duration of playback read-ahead; 0 = off
 	prefixOn    atomic.Bool  // Options.ArticlePrefix, changeable while running
 	playSources sync.Map     // *source -> struct{}: sources running a playback read-ahead loop
+	openings    atomic.Int32 // articles on their way that a title needs to open
 	sources     sync.Map     // *source -> struct{}: open sources (fair share of connections)
 
 	// Live fetch parallelism (Options.ReadAheadParallel, ReadParallel,

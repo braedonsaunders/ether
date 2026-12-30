@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontends/mediabrowser"
 	"github.com/braedonsaunders/ether/internal/frontends/silo"
+	"github.com/braedonsaunders/ether/internal/frontends/stremio"
 	"github.com/braedonsaunders/ether/internal/frontends/vela"
 	"github.com/braedonsaunders/ether/internal/plextv"
 )
@@ -29,8 +30,7 @@ func (i begunIdentity) GrantScopeCurrent(ctx context.Context, _ string, _ core.D
 	return i.ResolveFunc(ctx, "")
 }
 
-// mountApps serves every app to viewer. What it returns asks one of them.
-func mountApps(t *testing.T, a *App, viewer *core.User) func(app, method, path, body string) (int, string) {
+func episodeApps(t *testing.T, a *App, viewer *core.User) map[string]http.Handler {
 	t.Helper()
 	ctx := t.Context()
 	signedIn := begunIdentity{frontendtest.Identity{
@@ -42,7 +42,8 @@ func mountApps(t *testing.T, a *App, viewer *core.User) func(app, method, path, 
 	apps := map[string]http.Handler{"plex": a.Handler()}
 	for app, f := range map[core.Protocol]frontend.Frontend{
 		"jellyfin": mediabrowser.Jellyfin{MachineID: "begun"}, "emby": mediabrowser.Emby{MachineID: "begun"},
-		"silo": silo.Frontend{MachineID: "begun"}, "vela": vela.Frontend{DB: a.db, ReplayKey: make([]byte, 32)},
+		"stremio": stremio.Frontend{},
+		"silo":    silo.Frontend{MachineID: "begun"}, "vela": vela.Frontend{DB: a.db, ReplayKey: make([]byte, 32)},
 	} {
 		exp, err := a.newSurfaceExperience(app)
 		if err != nil {
@@ -55,6 +56,14 @@ func mountApps(t *testing.T, a *App, viewer *core.User) func(app, method, path, 
 		t.Cleanup(func() { _ = inst.Close(context.Background()) })
 		apps[string(app)] = inst.Handler()
 	}
+	return apps
+}
+
+// mountApps serves every app to viewer. What it returns asks one of them.
+func mountApps(t *testing.T, a *App, viewer *core.User) func(app, method, path, body string) (int, string) {
+	t.Helper()
+	ctx := t.Context()
+	apps := episodeApps(t, a, viewer)
 	return func(app, method, path, body string) (int, string) {
 		t.Helper()
 		r := httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(ctx)

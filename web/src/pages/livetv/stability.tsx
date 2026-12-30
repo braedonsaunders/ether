@@ -37,10 +37,6 @@ export const STABILITY: {
   },
 ];
 
-export function stabilityTitle(value: Stability): string {
-  return (STABILITY.find((s) => s.value === value) ?? STABILITY[1]!).title();
-}
-
 /** The server-wide stability choice; each channel can override it. */
 export function StabilityPanel({
   value,

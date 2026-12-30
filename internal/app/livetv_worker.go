@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -20,8 +21,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/livetv/dvr"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 	"github.com/braedonsaunders/ether/internal/nodewire"
 	"github.com/braedonsaunders/ether/internal/nodewire/outbound"
+	"github.com/braedonsaunders/ether/internal/sessions"
 )
 
 const liveTVWorkerPath = "/private/live-tv/"
@@ -126,28 +129,47 @@ func (a *App) liveTVTransport(ctx context.Context, existing bool) (*url.URL, *ou
 	if guard == nil {
 		return nil, nil, core.ErrNotAvailable
 	}
-	nodes, err := a.cluster.Nodes(ctx)
-	if err != nil {
-		return nil, nil, core.ErrNotAvailable
+	piece := existing && mediacheck.Marked(ctx)
+	if piece {
+		ctx = forRunningLiveTV(ctx)
 	}
 	cfg := a.cfg.Get()
-	node, ok := findLiveTVWorker(nodes, cfg.LiveTV.NodeID, existing)
+	node, ok := findLiveTVWorker(a.membersForLiveTV(ctx).nodes, cfg.LiveTV.NodeID, existing)
 	if !ok {
-		return nil, nil, core.ErrNotAvailable
+		nodes, err := a.cluster.Nodes(ctx)
+		if err != nil {
+			return nil, nil, core.ErrNotAvailable
+		}
+		if node, ok = findLiveTVWorker(nodes, cfg.LiveTV.NodeID, existing); !ok {
+			return nil, nil, core.ErrNotAvailable
+		}
 	}
+	return a.privateTransport(ctx, guard, node, piece)
+}
+
+// privateTransport goes to another server over the private line. For a running channel
+// (forRunningLiveTV) that server may be a member from before an outage.
+func (a *App) privateTransport(ctx context.Context, guard *nodewire.Guard, node cluster.Node, running bool) (*url.URL, *outbound.Transport, error) {
 	endpoint, err := url.Parse(node.InternalAddress)
 	if err != nil {
 		return nil, nil, core.ErrNotAvailable
 	}
-	peer := nodewire.Identity{Cluster: cfg.Server.MachineIdentifier, NodeID: node.ID, Boot: node.Incarnation}
+	peer := nodewire.Identity{Cluster: a.cfg.Get().Server.MachineIdentifier, NodeID: node.ID, Boot: node.Incarnation}
 	hostname := endpoint.Hostname()
 	tc, err := guard.ClientTLS(peer, hostname)
 	if err != nil {
 		return nil, nil, core.ErrNotAvailable
 	}
-	tr, err := outbound.New(node.InternalAddress, tc, 5*time.Second, func(ctx context.Context, state tls.ConnectionState) error {
+	check := func(ctx context.Context, state tls.ConnectionState) error {
+		if running {
+			ctx = forRunningLiveTV(ctx)
+		}
 		return guard.RecheckServer(ctx, state, peer, hostname)
-	})
+	}
+	if running {
+		tc.VerifyConnection = func(state tls.ConnectionState) error { return check(ctx, state) }
+	}
+	tr, err := outbound.New(node.InternalAddress, tc, 5*time.Second, check)
 	if err != nil {
 		return nil, nil, core.ErrNotAvailable
 	}
@@ -184,11 +206,16 @@ type liveTVWorkFailure struct {
 	Retry       time.Duration
 	Archive     *frontend.CatchUpError
 	Message     string
+	Lines       *core.ProviderConnectionCapError // without its cause
 }
 
 func liveTVFailure(err error) *liveTVWorkFailure {
 	if err == nil {
 		return nil
+	}
+	var recording *core.RecordingHoldsError
+	if errors.As(err, &recording) {
+		return &liveTVWorkFailure{Code: "recording-holds", Stage: string(recording.Holds)}
 	}
 	var dash *livetv.VirtualDASHError
 	if errors.As(err, &dash) {
@@ -201,6 +228,12 @@ func liveTVFailure(err error) *liveTVWorkFailure {
 	var tune *livetv.TuneError
 	if errors.As(err, &tune) && (tune.UpstreamStatus != 0 || tune.Code == "no_current_programme" || tune.Code == "programme_could_not_start") {
 		return &liveTVWorkFailure{Code: tune.Code, Stage: tune.Stage, Status: tune.UpstreamStatus, Retry: tune.RetryAfter}
+	}
+	var lines *core.ProviderConnectionCapError
+	if errors.As(err, &lines) {
+		said := *lines
+		said.Cause = nil
+		return &liveTVWorkFailure{Code: "provider-busy", Lines: &said}
 	}
 	for code, sentinel := range liveTVWorkErrors {
 		if errors.Is(err, sentinel) {
@@ -225,9 +258,16 @@ func (f *liveTVWorkFailure) err() error {
 	if f.Archive != nil {
 		return f.Archive
 	}
+	if f.Lines != nil {
+		said := *f.Lines
+		said.Cause = livetv.ErrProviderBusy
+		return &said
+	}
 	switch f.Code {
 	case "live_tv_worker_unavailable":
 		return livetv.WorkerUnavailable()
+	case "recording-holds":
+		return &core.RecordingHoldsError{Holds: core.RecordingPlace(f.Stage), Cause: livetv.ErrProviderBusy}
 	case "virtual-dash":
 		return &livetv.VirtualDASHError{Err: core.ErrNotAvailable, Message: f.Message}
 	case "preparing":
@@ -456,6 +496,8 @@ func (a *App) liveTVControl(ctx context.Context, method string, in liveTVWorkReq
 		return l.LiveWindow(ctx, in.ID)
 	case "encoded":
 		return l.LiveVideoEncoded(in.ID)
+	case "running":
+		return l.Running(in.ID), nil
 	case "owner-stop":
 		return nil, h.Stop(ctx, in.ID, &core.User{IsOwner: true})
 	case "activity":
@@ -552,6 +594,18 @@ type liveTVMediaRequest struct {
 	Init           bool
 }
 
+type relayedViewerQuestion struct {
+	id        int64
+	delegated bool
+}
+
+// relayedViewer is liveTVViewer for a piece of a running play.
+func (a *App) relayedViewer(ctx context.Context, id int64, delegated bool) (*core.User, error) {
+	return mediacheck.Ask(ctx, relayedViewerQuestion{id, delegated}, func(ctx context.Context) (*core.User, error) {
+		return a.liveTVViewer(ctx, id, delegated)
+	})
+}
+
 func (a *App) receiveLiveTVMedia(w http.ResponseWriter, r *http.Request, action string) {
 	raw, err := base64.RawURLEncoding.DecodeString(r.Header.Get(liveTVRequestHeader))
 	var in liveTVMediaRequest
@@ -561,9 +615,18 @@ func (a *App) receiveLiveTVMedia(w http.ResponseWriter, r *http.Request, action 
 	}
 	r = r.WithContext(core.WithLiveApp(r.Context(), in.Surface))
 	r.URL.Path, r.URL.RawPath = in.Path, in.RawPath
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { a.serveRelayedLiveTV(w, r, action, in) })
+	// The other server vouches for the viewer; this one keeps its own answers.
+	play, remote := a.livetv.RelayedPiece(r.URL.Path, in.ID, in.ViewerID, action == "grant")
+	if !a.pieceKeeper().Serve(next, w, r, play, fmt.Sprintf("relayed %d %t %s", in.ViewerID, in.Delegated, in.Surface), remote) {
+		next.ServeHTTP(w, r)
+	}
+}
+
+func (a *App) serveRelayedLiveTV(w http.ResponseWriter, r *http.Request, action string, in liveTVMediaRequest) {
 	if action == "grant" {
 		viewer, ok := a.livetv.AuthenticateMediaGrant(r, func(ctx context.Context, id int64) *core.User {
-			u, _ := a.liveTVViewer(ctx, id, false)
+			u, _ := a.relayedViewer(ctx, id, false)
 			return u
 		})
 		if !ok {
@@ -573,7 +636,7 @@ func (a *App) receiveLiveTVMedia(w http.ResponseWriter, r *http.Request, action 
 		_ = json.NewEncoder(w).Encode(viewer.ID)
 		return
 	}
-	u, err := a.liveTVViewer(r.Context(), in.ViewerID, in.Delegated)
+	u, err := a.relayedViewer(r.Context(), in.ViewerID, in.Delegated)
 	if err != nil {
 		http.Error(w, "Access denied", http.StatusForbidden)
 		return
@@ -814,12 +877,34 @@ func (a *App) liveTVSessionExpired(id string) {
 	})
 }
 
+// awayStreams asks the broker, which is made after Live TV.
+type awayStreams struct{ a *App }
+
+func (s awayStreams) broker() *sessions.Broker {
+	if s.a.frontends == nil {
+		return nil
+	}
+	return s.a.frontends.broker
+}
+
+func (s awayStreams) LeftAway(ctx context.Context, viewer int64, caps core.ClientCaps) []core.FilmLeaver {
+	if b := s.broker(); b != nil {
+		return b.LeftAway(ctx, viewer, caps)
+	}
+	return nil
+}
+
+func (s awayStreams) EndLeftAway(ctx context.Context, viewer int64, caps core.ClientCaps, id string) bool {
+	b := s.broker()
+	return b != nil && b.EndLeftAway(ctx, viewer, caps, id)
+}
+
 func (a *App) placedViewingSessions() []*core.PlaySession {
 	if a.livetv == nil {
 		return nil
 	}
 	if !a.liveTVRemote() {
-		return a.livetv.ViewingSessions()
+		return a.livetv.DisplayedSessions()
 	}
 	rows, _ := callLiveTVWorker[[]*core.PlaySession](context.Background(), a, "viewing", liveTVWorkRequest{})
 	return rows

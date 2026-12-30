@@ -477,34 +477,55 @@ func (a *App) startDatabaseMonitor(ctx context.Context, rawURL string) error {
 	go func() {
 		defer close(done)
 		defer db.Close()
-		tick := time.NewTicker(time.Second)
-		defer tick.Stop()
-		const failuresBeforeOutage = 3
-		failures := 0
-		for monitorCtx.Err() == nil {
-			check, cancel := context.WithTimeout(monitorCtx, time.Second)
-			err := db.PingContext(check)
-			cancel()
-			if monitorCtx.Err() != nil {
-				return
-			}
+		watchDatabase(monitorCtx, db.PingContext, func(err error) {
+			outage.SetReachable(err == nil)
 			if err == nil {
-				failures = 0
-				outage.SetReachable(true)
 				availability.OK()
 			} else {
-				failures++
-				if failures >= failuresBeforeOutage {
-					outage.SetReachable(false)
-					availability.Fail(err)
-				}
+				availability.Fail(err)
 			}
-			select {
-			case <-monitorCtx.Done():
-				return
-			case <-tick.C:
-			}
-		}
+		})
 	}()
 	return nil
+}
+
+// watchDatabase asks the database every second and tells whether it can be reached.
+// Three seconds without an answer are an outage.
+//
+// A question that ran out of time gives the next one longer. The connection is lost with
+// it, and a server that takes a quarter of a second for each answer needs more than a
+// second to open another: asked for one second at a time, it stayed out of reach for good
+// after a single halt.
+func watchDatabase(ctx context.Context, ping func(context.Context) error, tell func(error)) {
+	const failuresBeforeOutage = 3
+	failures, seconds := 0, 1
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for ctx.Err() == nil {
+		check, cancel := context.WithTimeout(ctx, time.Duration(seconds)*time.Second)
+		err := ping(check)
+		late := check.Err() != nil
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		switch {
+		case err == nil:
+			failures, seconds = 0, 1
+			tell(nil)
+		case late:
+			failures += seconds
+			seconds = min(2*seconds, 4)
+		default:
+			failures++
+		}
+		if failures >= failuresBeforeOutage {
+			tell(err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }

@@ -159,9 +159,7 @@ func (c *brokerCluster) reconcileExternal(ctx context.Context, s *brokerSession)
 	}
 	retireEncoder := true
 	localExecution := false
-	if runtime, ok := b.deps.DistributedHLS.(interface {
-		OwnsPlexExecution(id, playID string) bool
-	}); ok {
+	if runtime, ok := b.deps.DistributedHLS.(PlexExecutionOwner); ok {
 		localExecution = runtime.OwnsPlexExecution(s.public.ID, s.playID)
 		retireEncoder = localExecution || (b.canFallbackLocally() && !ownsDistributed(b.deps.DistributedHLS, s.public.ID))
 	}
@@ -169,6 +167,13 @@ func (c *brokerCluster) reconcileExternal(ctx context.Context, s *brokerSession)
 	var err error
 	if ps, exists := b.deps.Playback.Session(s.playID); exists && ps != nil && ps.Liveness != core.SessionLivenessStopped {
 		owned, err = c.store.touchExternal(ctx, s.public.ID, b.deps.Now())
+		// A full server may have declined offload or taken the conversion
+		// back. Only its own encoder can vouch for that exact input.
+		if err == nil && !owned && !localExecution && b.canFallbackLocally() {
+			if local, ok := b.deps.Transcoder.(PlexExecutionOwner); ok {
+				localExecution = local.OwnsPlexExecution(s.public.ID, s.playID)
+			}
+		}
 		// Another frontend can publish a decision under the same public ID.
 		// Keep the preparation feeding this frontend's live execution.
 		if err == nil && localExecution {
@@ -324,6 +329,11 @@ func (c *brokerCluster) forwardReport(ctx context.Context, a frontend.SessionAcc
 		}
 		if a.Item != 0 && a.Item != r.session.Item {
 			return nil
+		}
+		// Forwarding is asynchronous. Check the owner's last accepted sequence
+		// here too, before acknowledging the report to the player.
+		if r.session.Protocol == "silo" && r.session.Channel != "" && timeline.Sequence != 0 && r.sequence >= fmt.Sprintf("%020d", timeline.Sequence) {
+			return frontend.ErrStaleLiveReport
 		}
 		payload, err := json.Marshal(remoteReport{Node: r.node, ID: id, ActorID: v.ID, DeviceID: a.Device.ID, Protocol: a.Protocol, Owner: owner, Timeline: timeline, Item: a.Item})
 		if err != nil {

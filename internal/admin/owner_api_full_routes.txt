@@ -64,6 +64,7 @@ GET /api/image
 GET /api/image/generated
 POST /api/image/remote
 GET /api/libraries/child-setup
+GET /api/libraries/cache
 GET /api/libraries/catalogue-sources
 POST /api/libraries/catalogue-sources/{source}/sync
 POST /api/libraries/collection-sources
@@ -182,6 +183,8 @@ POST /api/users/{id}/resume
 POST /api/users/{id}/signout
 GET /api/viewers
 GET /api/viewers/{id}
+GET /api/viewers/{id}/app-settings
+PUT /api/viewers/{id}/app-settings
 GET /api/viewers/{id}/catalog-rules
 PUT /api/viewers/{id}/catalog-rules
 GET /api/viewers/{id}/contact-info

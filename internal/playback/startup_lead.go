@@ -97,7 +97,7 @@ func (m *Manager) openLead(ctx context.Context, s *session, res *core.Resolution
 	}
 	opened := make(chan result, 1)
 	go func() { opened <- open() }()
-	if m.copySilent(s.ident.key) || res.SilentFor > 0 {
+	if core.HasSilentCopy(ctx) || res.SilentFor > 0 {
 		go lead.watchSilence(leadCtx, raceSilentWait)
 	}
 	select {

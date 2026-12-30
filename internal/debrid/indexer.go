@@ -262,14 +262,15 @@ func (x *Indexer) filterControlledSearch(ctx context.Context, res core.IndexerSe
 // filterFinishedSearch is filterControlledSearch with finish, when set,
 // asking about the kept releases before they are ranked.
 func (x *Indexer) filterFinishedSearch(ctx context.Context, res core.IndexerSearchResult, bounded bool, finish func([]core.Release)) core.IndexerSearchResult {
-	enabled := x.svc != nil && x.svc.Enabled()
+	accounts := x.PlaybackAccounts()
+	enabled := accounts.Debrid
 	if enabled {
 		x.svc.ApplyHints(ctx, res.Releases)
 	}
 	var torrents []string
 	out := res.Releases[:0:0]
 	for _, r := range res.Releases {
-		r, ok := x.playable(r)
+		r, ok := accounts.Playable(ctx, r)
 		if !ok {
 			continue
 		}
@@ -378,19 +379,20 @@ func (x *Indexer) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 	}
 	var results []core.Release
 	var err error
-	playable := func(r core.Release) (core.Release, bool) {
+	playable := func(r core.Release, accounts PlaybackAccounts) (core.Release, bool) {
 		if req.UsenetOnly {
-			return r, r.Protocol == core.ProtocolUsenet && (x.usenetReady == nil || x.usenetReady())
+			return r, r.Protocol == core.ProtocolUsenet && accounts.Usenet
 		}
-		return x.playable(r)
+		return accounts.Playable(ctx, r)
 	}
 	emit := func(batch []core.Release) {
 		if !req.UsenetOnly {
 			x.svc.ApplyHints(ctx, batch)
 		}
+		accounts := x.PlaybackAccounts()
 		var eligible []core.Release
 		for _, r := range batch {
-			if r, ok := playable(r); ok {
+			if r, ok := playable(r, accounts); ok {
 				eligible = append(eligible, r)
 			}
 		}
@@ -418,14 +420,15 @@ func (x *Indexer) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 		return results, err
 	}
 	core.NotePrivate(ctx, results)
-	enabled := !req.UsenetOnly && x.svc.Enabled()
+	accounts := x.PlaybackAccounts()
+	enabled := !req.UsenetOnly && accounts.Debrid
 	if enabled {
 		x.svc.ApplyHints(ctx, results)
 	}
 	var torrents []string
 	out := results[:0:0]
 	for _, r := range results {
-		r, ok := playable(r)
+		r, ok := playable(r, accounts)
 		if !ok {
 			continue
 		}
@@ -648,42 +651,57 @@ func (x *Indexer) QueueDownload(ctx context.Context, r core.Release) ([]byte, er
 // can say what Usenet contributed.
 func (x *Indexer) UsenetReady() bool { return x.usenetReady == nil || x.usenetReady() }
 
-// playable adapts a search result to what this server can stream, or
-// reports false: torrents need an enabled debrid provider (or else play
-// through the addon link they came with), Usenet needs a Usenet provider
-// (or likewise its addon link),
-// and with cached-only on an HTTP link the addon labels only as uncached
-// is left out.
-func (x *Indexer) playable(r core.Release) (core.Release, bool) {
-	switch r.Protocol {
-	case core.ProtocolTorrent:
-		if x.svc.Enabled() {
-			return r, true
+// PlaybackAccounts is the set of accounts available for one batch of
+// search results or stored releases. Other protocols supply their own link.
+type PlaybackAccounts struct {
+	Debrid, Usenet bool
+	cachedOnly     bool
+	retryAt        time.Time
+}
+
+func (x *Indexer) PlaybackAccounts() PlaybackAccounts {
+	accounts := PlaybackAccounts{Usenet: x.UsenetReady()}
+	if x.svc != nil {
+		accounts.cachedOnly = x.svc.Config().CachedOnly
+		now := x.svc.now()
+		for _, e := range x.svc.active() {
+			// A refused login cannot serve a copy. Once the pause ends,
+			// a real open must be allowed to establish recovery.
+			e.mu.Lock()
+			until := e.until
+			refused := e.state == "auth_failed" && now.Before(until)
+			e.mu.Unlock()
+			if !refused {
+				accounts.Debrid = true
+				break
+			}
+			if accounts.retryAt.IsZero() || until.Before(accounts.retryAt) {
+				accounts.retryAt = until
+			}
+		}
+	}
+	return accounts
+}
+
+func (a PlaybackAccounts) Allows(protocol string) bool {
+	return (protocol != core.ProtocolTorrent || a.Debrid) && (protocol != core.ProtocolUsenet || a.Usenet)
+}
+
+// Playable also accepts an add-on's own link when the underlying torrent
+// or NZB cannot be opened. Leave the stored release unchanged.
+func (a PlaybackAccounts) Playable(ctx context.Context, r core.Release) (core.Release, bool) {
+	if !a.Allows(r.Protocol) {
+		if r.Protocol == core.ProtocolTorrent && !a.retryAt.IsZero() {
+			// An answer missing refused torrents lasts only to the first retry.
+			core.NoteSearchGap(ctx, a.retryAt)
 		}
 		if r.StreamURL == "" {
 			return r, false
 		}
 		r.Protocol = core.ProtocolHTTP
-		fallthrough
-	case core.ProtocolHTTP:
-		if r.StreamURL == "" {
-			return r, false
-		}
-		if x.svc.Config().CachedOnly && r.AddonMarkedUncached() {
-			return r, false
-		}
-		return r, true
-	case core.ProtocolUsenet:
-		if x.usenetReady == nil || x.usenetReady() {
-			return r, true
-		}
-		// An add-on Usenet stream that also gave its own play link plays
-		// through it, as a torrent does without a debrid provider.
-		if r.StreamURL == "" {
-			return r, false
-		}
-		r.Protocol = core.ProtocolHTTP
-		return r, !x.svc.Config().CachedOnly || !r.AddonMarkedUncached()
+	}
+	if r.Protocol == core.ProtocolHTTP {
+		return r, r.StreamURL != "" && (!a.cachedOnly || !r.AddonMarkedUncached())
 	}
 	return r, true
 }
@@ -766,14 +784,15 @@ func (x *Indexer) SearchRescue(ctx context.Context, req core.SearchRequest) ([]c
 		return results, err
 	}
 	core.NotePrivate(ctx, results)
-	enabled := x.svc.Enabled()
+	accounts := x.PlaybackAccounts()
+	enabled := accounts.Debrid
 	if enabled {
 		x.svc.ApplyHints(ctx, results)
 	}
 	var torrents []string
 	out := results[:0:0]
 	for _, r := range results {
-		r, ok := x.playable(r)
+		r, ok := accounts.Playable(ctx, r)
 		if !ok {
 			continue
 		}
@@ -843,6 +862,10 @@ func searchHintKey(req core.SearchRequest) string {
 	return key
 }
 
+// ErrNoUsenetProvider distinguishes a server removed during a search from
+// a failure of the NZB itself.
+var ErrNoUsenetProvider = fmt.Errorf("no Usenet server: %w", core.ErrNotAvailable)
+
 type originalUsenetCheckKey struct{}
 
 // WithOriginalUsenetCheck adds request-scoped playback policy for the
@@ -863,7 +886,7 @@ func (x *Indexer) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) 
 	}
 	if r.Protocol != core.ProtocolTorrent {
 		if r.Protocol == core.ProtocolUsenet && x.usenetReady != nil && !x.usenetReady() {
-			return nil, fmt.Errorf("usenet release %q: %w", r.Name, core.ErrNotAvailable)
+			return nil, fmt.Errorf("usenet release %q: %w", r.Name, ErrNoUsenetProvider)
 		}
 		data, err := x.inner.FetchNZB(ctx, r)
 		if err != nil || r.Target == nil {

@@ -146,7 +146,7 @@ func authEntryFromSource(src Source, now time.Time) authEntry {
 	if src.LoginPool || len(src.Logins) > 0 {
 		e.limit = loginLimit(src.Account)
 		for _, l := range src.Logins {
-			if l.Error == "" {
+			if accountUsableAt(l.Account, now) {
 				e.limit += loginLimit(l.Account)
 			}
 		}
@@ -302,6 +302,9 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 		}
 	}
 
+	if err := s.wakeSlots(ctx, u, present); err != nil {
+		return GuideWindow{}, err
+	}
 	sources, err := s.loadGuideWindowSources(ctx, present, now)
 	if err != nil {
 		return GuideWindow{}, err
@@ -320,7 +323,7 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 	var iptvChannels []Channel
 	var iptvPositions []int
 	for k, c := range present {
-		if !s.audienceAllowed(ctx, u, c) {
+		if !s.eventListed(ctx, c) || !s.audienceAllowed(ctx, u, c) {
 			continue
 		}
 		reqIdx := presentIdx[k]
@@ -522,6 +525,11 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 		noteNext(window.nextChange)
 	}
 
+	// Track raw coverage independently of which airings a viewer may see.
+	type interval struct{ start, end time.Time }
+	coverage := make(map[guideKey][]interval)
+	labels := s.tidyIndex.Load()
+	scheduled := labels != nil && labels.scheduled
 	type channelSlot struct {
 		reqIdx int
 		ch     Channel
@@ -656,10 +664,14 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 					return GuideWindow{}, err
 				}
 				for _, entry := range scanned {
+					if scheduled {
+						coverage[entry.key] = append(coverage[entry.key], interval{entry.p.Start, entry.p.End})
+					}
 					for _, slot := range byKey[entry.key] {
 						q := entry.p
 						q.ChannelID = slot.ch.ID
 						q.ID = fmt.Sprintf("%s-%d", slot.ch.ID, q.Start.UnixMilli())
+
 						if s.allowedProgrammeWithLookup(ctx, u, slot.ch, &q, policy.lookup(slot.ch)) {
 							perChannel[slot.reqIdx] = append(perChannel[slot.reqIdx], q)
 							rawDelivered++
@@ -686,6 +698,41 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 		}
 	}
 
+	if scheduled {
+		for _, spans := range coverage {
+			sort.Slice(spans, func(i, j int) bool { return spans[i].start.Before(spans[j].start) })
+		}
+		for i, c := range iptvChannels {
+			idx := iptvPositions[i]
+			row := &out.Channels[idx]
+			if sources[guideSource(c)].failed {
+				continue
+			}
+			cursor := from
+			add := func(end time.Time) {
+				if p, ok := s.gapLabel(c, cursor, end); ok && s.allowedProgramme(ctx, u, c, &p) {
+					row.Programmes = append(row.Programmes, p)
+					row.State = GuideWindowReady
+					totalProgrammes++
+				}
+			}
+			for _, p := range coverage[guideKey{guideSource(c), c.GuideID}] {
+				add(minTime(until, p.start))
+				if totalProgrammes > MaxGuideWindowProgrammes {
+					return GuideWindow{}, newTooDenseError(len(ids), dur, totalProgrammes)
+				}
+				cursor = maxTime(cursor, p.end)
+			}
+			add(until)
+			if totalProgrammes > MaxGuideWindowProgrammes {
+				return GuideWindow{}, newTooDenseError(len(ids), dur, totalProgrammes)
+			}
+			row.Programmes = normalizeWindowProgrammes(row.Programmes)
+		}
+		if totalProgrammes > MaxGuideWindowProgrammes {
+			return GuideWindow{}, newTooDenseError(len(ids), dur, totalProgrammes)
+		}
+	}
 	hasUnavailable := false
 	for _, ch := range out.Channels {
 		if ch.State != GuideWindowReady {

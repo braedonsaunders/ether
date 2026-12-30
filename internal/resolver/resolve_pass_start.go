@@ -40,6 +40,7 @@ func (pass *resolvePass) openContext() passAnswer {
 		pass.ctx = context.WithValue(pass.ctx, streamingVersionKey{}, true)
 	}
 	if s.vault != nil {
+		pass.ctx = core.WithFetchSources(pass.ctx, pass.req.Title, s.playSources(pass.profile))
 		pass.fingerprint = ProfileFingerprint(pass.profile, wantedAudio(pass.profile, pass.req.User, s.catalogLanguage()))
 		pass.choiceFingerprint = pass.fingerprint
 		if pass.req.Prefer != "" && !autoVersion(pass.req.Prefer) {
@@ -61,7 +62,7 @@ func (pass *resolvePass) openContext() passAnswer {
 		pass.ctx = context.WithValue(pass.ctx, exactVersionCheckKey{}, pass.title.Key)
 	}
 	pass.exclusions = pass.req.ReleaseExclusions()
-	pass.hasFailoverExclude, pass.hasExclude = pass.exclusions.IsFailover(), !pass.exclusions.Empty()
+	pass.hasExclude = !pass.exclusions.Empty()
 	if pass.hasExclude {
 		pass.ctx = context.WithValue(pass.ctx, releaseExclusionsKey{}, pass.exclusions)
 	}
@@ -85,7 +86,7 @@ func (pass *resolvePass) startTrace() passAnswer {
 	pass.ctx = debuggate.WithScope(pass.ctx, "title:"+pass.title.Key.String())
 	pass.trace = Trace{TitleKey: pass.title.Key, ShowKey: pass.title.EpisodeShowKey(), TitleName: consoleTitleName(pass.title), Profile: pass.profile.Name,
 		ProfileSource: profSource, ProfileRuleID: profRuleID, LimitRuleIDs: limitRuleIDs,
-		preferredRelease: pass.req.Prefer, At: s.now(), Failover: pass.hasFailoverExclude,
+		preferredRelease: pass.req.Prefer, At: s.now(), Failover: pass.hasExclude,
 		ClientID: pass.req.Client.ClientID, Speculative: pass.warming || core.SpeculativeIndexerWork(pass.ctx) || core.UnattendedIndexerSearch(pass.ctx)}
 	if pass.req.User != nil {
 		pass.trace.UserID = pass.req.User.ID
@@ -122,9 +123,8 @@ func (pass *resolvePass) startTrace() passAnswer {
 		s.logger().Debug("resolver: resolve start",
 			"title_key", pass.title.Key,
 			"speculative", pass.trace.Speculative,
-			"failover", pass.hasFailoverExclude,
+			"failover", pass.hasExclude,
 			"excluded_ids", len(pass.req.Exclude),
-			"set_aside_slow_ids", len(pass.req.SetAsideSlow),
 			"excluded_content", len(pass.req.ExcludeReleases),
 			"has_preference", pass.req.Prefer != "",
 			"preferred_only", pass.req.PreferredOnly,
@@ -146,21 +146,11 @@ func (pass *resolvePass) choosePin() passAnswer {
 		pass.exclude[pass.route.failedPreference] = true
 		pass.failedPreference = pass.route.failedPreference
 	}
-	pass.skipIDs = pass.exclude
-	if len(pass.req.SetAsideSlow) > 0 {
-		pass.skipIDs = make(map[string]bool, len(pass.exclude)+len(pass.req.SetAsideSlow))
-		for id := range pass.exclude {
-			pass.skipIDs[id] = true
-		}
-		for _, id := range pass.req.SetAsideSlow {
-			pass.skipIDs[id] = true
-		}
-	}
 
 	// A preferred pin leads Auto unless it already failed. A strict pin
 	// retains its existing precedence relative to saved viewer choices.
 	var pinNote string
-	pass.pin, pinNote = s.pinForResolve(pass.req)
+	pass.pin, pinNote = s.pinForResolve(pass.ctx, pass.req)
 	if pass.pin != nil && !pass.route.allowsExplicit(pass.pin.Release) {
 		pass.pin, pinNote = nil, ""
 	}
@@ -169,9 +159,6 @@ func (pass *resolvePass) choosePin() passAnswer {
 	}
 	if pass.route != nil && pass.route.fallback && pass.route.pinStatus != "" && pinNote == "" {
 		pinNote = pass.route.pinStatus
-	}
-	if pass.pin != nil {
-		core.NotePrivate(pass.ctx, []core.Release{pass.pin.Release}) // a stored pin's privacy counts after a restart
 	}
 	pass.allowScreenEncodeLimit = pass.allowScreenEncodeLimit && (pass.pin == nil || pass.pin.Fallback)
 	pass.trace.PinStatus = pinNote
@@ -189,17 +176,13 @@ func (pass *resolvePass) choosePin() passAnswer {
 func (pass *resolvePass) tryPin() passAnswer {
 	// The owner's pin leads Auto, including preferred pins before local files.
 	// Saved viewer choices remain fallbacks.
-	if pass.pin != nil && !pass.pin.Fallback {
-		return answered(pass.resolveOwnerPin())
-	}
 	if pass.pin != nil {
-		if res, err, done := pass.preferOwnerPin(); done {
+		if res, err, done := pass.playOwnerPin(); done {
 			return answered(res, err)
 		}
 	}
 	if pass.failedPreference != "" {
 		pass.exclude[pass.failedPreference] = true
-		pass.skipIDs[pass.failedPreference] = true
 	}
 	return nextStage
 }
@@ -208,7 +191,7 @@ func (pass *resolvePass) tryPin() passAnswer {
 func (pass *resolvePass) tryCachedCopy() passAnswer {
 	s := pass.s
 	if autoFastStart(pass.ctx, pass.req, &pass.trace, savedChoices{pin: pass.pin != nil,
-		title: func() bool { return s.viewerTitleChoiceForResolve(pass.ctx, pass.req, pass.skipIDs) != nil },
+		title: func() bool { return s.viewerTitleChoiceForResolve(pass.ctx, pass.req, pass.exclude) != nil },
 		show:  func() bool { return s.viewerShowChoiceForResolve(pass.req) != nil }}) && knownCopyOnly(pass.ctx, pass.req, pass.profile) {
 		search := s.cachedSearchRequest(pass.title)
 		search.Sources = s.playSources(pass.profile)
@@ -269,12 +252,11 @@ func (pass *resolvePass) tryLocalFile() passAnswer {
 			for _, id := range failedLocal {
 				if !pass.exclude[id] {
 					pass.exclude[id] = true
-					pass.skipIDs[id] = true
 					pass.req.Exclude = append(pass.req.Exclude, id)
 				}
 			}
 			pass.localFiles = slices.DeleteFunc(pass.localFiles, func(rel core.Release) bool {
-				return pass.skipIDs[rel.ID] || pass.exclusions.MatchesContent(rel)
+				return pass.exclude[rel.ID] || pass.exclusions.MatchesContent(rel)
 			})
 		}
 	}
@@ -286,7 +268,7 @@ func (pass *resolvePass) tryLocalFile() passAnswer {
 func (pass *resolvePass) tryTitleChoice() passAnswer {
 	s := pass.s
 	pass.threeD = releaseparse.EffectiveThreeDMode(pass.profile.ThreeDMode, pass.req.Client)
-	pass.titleChoice = s.viewerTitleChoiceForResolve(pass.ctx, pass.req, pass.skipIDs)
+	pass.titleChoice = s.viewerTitleChoiceForResolve(pass.ctx, pass.req, pass.exclude)
 	if pass.titleChoice != nil && (pass.streamOnly || !pass.route.allowsExplicit(pass.titleChoice.Release) || pass.threeD == core.ThreeDRequire ||
 		pass.exclusions.MatchesContent(pass.titleChoice.Release)) {
 		pass.titleChoice = nil
@@ -363,6 +345,9 @@ func (pass *resolvePass) loadPrepared() passAnswer {
 	if playbackSearch(pass.ctx) {
 		if key, ok := playPickKey(pass.req); ok {
 			pass.playPick = s.peekWarmPick(key)
+			if len(pass.playPick.nzb) > 0 && !s.PlaybackAccountAvailable(pass.playPick.release) {
+				pass.playPick = recentWarmPick{}
+			}
 		}
 	}
 	// Preserve a verified play's exact payload as ranking input even when
@@ -374,14 +359,14 @@ func (pass *resolvePass) loadPrepared() passAnswer {
 			HealthVerified: true, ProfileIdentity: pass.playPick.profile, ResolvedAt: pass.playPick.resolvedAt}
 		pass.ctx = context.WithValue(pass.ctx, preparedAutoKey{}, pass.prepared)
 	}
-	if pass.prepared != nil && !pass.route.allows(pass.prepared.Release) {
-		pass.preparedAlternates = routedReleases(pass.ctx, pass.prepared.Alternates)
-		pass.ctx = context.WithValue(pass.ctx, preparedAutoKey{}, (*core.Resolution)(nil))
-		pass.prepared = nil
-	}
 	if pass.prepared != nil {
 		core.NotePrivate(pass.ctx, []core.Release{pass.prepared.Release})
 		core.NotePrivate(pass.ctx, pass.prepared.Alternates)
+		if !s.PlaybackAccountAvailable(pass.prepared.Release) || !pass.route.allows(pass.prepared.Release) {
+			pass.preparedAlternates = s.routedReleases(pass.ctx, pass.prepared.Alternates)
+			pass.ctx = context.WithValue(pass.ctx, preparedAutoKey{}, (*core.Resolution)(nil))
+			pass.prepared = nil
+		}
 	}
 	return nextStage
 }
@@ -447,7 +432,7 @@ func (pass *resolvePass) resolveOwnerPin() (*core.Resolution, error) {
 	}
 	out, err := s.resolvePreferred(pinCtx, pass.req, pass.pin, cands, &pass.trace, 1)
 	if err != nil || out.resolution == nil {
-		if pass.ctx.Err() != nil || errors.Is(err, core.ErrForegroundOnly) || errors.Is(err, core.ErrPreparing) {
+		if pass.ctx.Err() != nil || accountUnavailable(err) || errors.Is(err, core.ErrForegroundOnly) || errors.Is(err, core.ErrPreparing) {
 			return nil, err
 		}
 		reason := candidateReason(&pass.trace, pass.pinID)
@@ -467,15 +452,12 @@ func (pass *resolvePass) resolveOwnerPin() (*core.Resolution, error) {
 	return out.resolution, nil
 }
 
-// preferOwnerPin tries a preferred release exactly as resolveOwnerPin
-// tries a strict one. done reports an answer: the preference played,
-// the request was cancelled, or a warm-up stopped at a source only a
-// Play may open. Otherwise the outcome is on the pin and the request
-// continues, unchanged, as ordinary Auto that skips the preference.
-func (pass *resolvePass) preferOwnerPin() (res *core.Resolution, err error, done bool) {
+// A strict pin only yields when its account disappeared during the open.
+// An ordinary failure remains final for a strict pin.
+func (pass *resolvePass) playOwnerPin() (res *core.Resolution, err error, done bool) {
 	origReq, origSelector, origSlot := pass.req, pass.selector, pass.slotRelease
 	res, err = pass.resolveOwnerPin()
-	if err == nil || pass.ctx.Err() != nil || errors.Is(err, core.ErrForegroundOnly) {
+	if err == nil || pass.ctx.Err() != nil || errors.Is(err, core.ErrForegroundOnly) || (!pass.pin.Fallback && !accountUnavailable(err)) {
 		return res, err, true
 	}
 	errors.As(err, &pass.pinFailure)

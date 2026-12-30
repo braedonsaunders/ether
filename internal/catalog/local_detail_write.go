@@ -27,6 +27,7 @@ func (c *Catalog) writeLocalPage(ctx context.Context, items []upsertItem, warmSn
 		}
 		defer leave()
 		var aliasLocks sourceAliasLocks
+		defer c.writingRows()(itemMarkKeys(chunk)...)
 		return c.retryCatalogWrite(ctx, func(ctx context.Context) error {
 			return c.tryWriteLocalPage(ctx, chunk, warmSnapshots, &aliasLocks)
 		})
@@ -150,6 +151,7 @@ func (c *Catalog) tryWriteLocalPage(ctx context.Context, items []upsertItem, war
 	region := c.config().Region
 	for _, item := range items {
 		o := item.o
+		c.applyMark(&item.t, &o)
 		o.region = region
 		o.postgres = postgres
 		row, e := prepareTitleUpsert(item.t, o, now)
@@ -290,6 +292,10 @@ func (c *Catalog) tryWriteLocalPage(ctx context.Context, items []upsertItem, war
 			}
 		}
 	}
+	marked, err := c.storeMarks(ctx, tx, itemMarkKeys(items))
+	if err != nil {
+		return err
+	}
 	aliases, err := c.reconcilePackedWrites(ctx, tx, packedWriteKeys(titles), aliasLocks)
 	if err != nil {
 		return err
@@ -300,6 +306,7 @@ func (c *Catalog) tryWriteLocalPage(ctx context.Context, items []upsertItem, war
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	marked()
 	gen := c.writeGen.Add(1)
 	if !warmSnapshots {
 		// A season mirror contains only season and episode rows. The
@@ -329,6 +336,9 @@ func (c *Catalog) tryWriteLocalPage(ctx context.Context, items []upsertItem, war
 			}
 			detailAt := time.Unix(now, 0)
 			delete(c.titleCache, item.t.Key)
+			if _, marked := c.marks.Load(markKey(&item.t)); marked {
+				continue // what the switch hides is read from the settled row
+			}
 			c.putSnapshotLocked(item.t.Key, gen, c.minuteBucket(), storedTitle{t: cloneTitle(titles[i]), detail: item.o.detail, detailAt: detailAt, fetchedAt: time.Unix(now, 0), browsable: item.o.browsable || !released[item.t.Key].IsZero(), metaKnown: true})
 		}
 		c.cacheMu.Unlock()

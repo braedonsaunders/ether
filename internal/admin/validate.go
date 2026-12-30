@@ -877,6 +877,11 @@ func (v *validator) checkStreamRetention(cfg config.Config) {
 	if cfg.Server.MediaDelivery != "" {
 		v.oneOf("server.mediaDelivery", cfg.Server.MediaDelivery, config.DeliveryRelay, config.DeliveryAuto, config.DeliveryRedirect)
 	}
+	for kind, mode := range cfg.Server.MediaDeliveryProviders {
+		field := "server.mediaDeliveryProviders." + kind
+		v.oneOf(field, kind, config.DebridKinds...)
+		v.oneOf(field, mode, config.DeliveryRelay, config.DeliveryAuto, config.DeliveryRedirect)
+	}
 	if n := cfg.Server.PausedStreamMinutes; n != 0 && (n < 2 || n > 1440) {
 		v.add("server.pausedStreamMinutes", "must be 0 (default) or between 2 and 1440")
 	}

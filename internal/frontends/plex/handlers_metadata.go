@@ -1,6 +1,7 @@
 package plex
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -211,6 +212,7 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 		s.handleHubItems(w, r)
 		return
 	}
+	detailStarted := time.Now()
 	startDetailPageWait(pr)
 	// Validate before any catalogue lookup or playback warm-up: these flags
 	// have a boolean integer grammar even when their work is asynchronous.
@@ -421,6 +423,11 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			pr.episodeBrowse = t.Type == frontend.TypeEpisode
+			includeRelated, includeExtras := metadataOptionOn(q.Get("includeRelated")), metadataOptionOn(q.Get("includeExtras"))
+			var first firstOpening
+			if r.Method == http.MethodGet && (includeRelated || includeExtras) && !s.isExpKindKey(t.Key) {
+				first = s.beginFirstOpening(ctx, t)
+			}
 			if pageOpen {
 				titlePage = t
 			}
@@ -496,7 +503,6 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 			if metadataOptionOn(q.Get("checkFiles")) || metadataOptionOn(q.Get("asyncCheckFiles")) || metadataOptionOn(q.Get("checkFileAvailability")) {
 				pr.versionFlowKey = t.Key
 			}
-			includeRelated := metadataOptionOn(q.Get("includeRelated"))
 			if includeRelated {
 				// Start from a separate request copy before rendering can change pr.
 				// The shelves share the request's memo: a fresh one here read the
@@ -514,7 +520,23 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodGet && !pr.playbackMetadata && pr.playIntentVersionKey != t.Key {
 				detailCtx = frontend.WithTitleTrackDetail(ctx, t.Key)
 			}
-			md = s.detail(detailCtx, pr, t, metadataOptionOn(q.Get("includeChildren")), metadataOptionOn(q.Get("includeOnDeck")), includeRelated, metadataOptionOn(q.Get("includeExtras")), q.Get("extraTypes"))
+			if first.ready != nil && !pr.playbackMetadata {
+				first.wait(ctx)
+				// The record brings Plex's own rating with it.
+				if !s.plexMetaRatingAllowed(ctx, pr.User, t) {
+					s.writeErr(w, r, frontend.ErrNotFound)
+					return
+				}
+				detailCtx = frontend.WithColdDetailUntil(detailCtx, first.until)
+			}
+			// Some third-party players choose direct play from this response
+			// alone. Join the metadata probe before projecting a single title.
+			if warmDetail && r.Method == http.MethodGet && !pr.HasPage && !pr.excludeMedia && pr.playIntentVersionKey != t.Key &&
+				thirdPartyDetailClient(pr) && !s.detailBurst(pr, t.Key) && s.playableTitle(ctx, pr.User, t) {
+				pr.detailWaitUntil = detailStarted.Add(detailProbeBudget)
+				_ = s.probeDetailTracks(reqCtx, pr, t)
+			}
+			md = s.detail(detailCtx, pr, t, metadataOptionOn(q.Get("includeChildren")), metadataOptionOn(q.Get("includeOnDeck")), includeRelated, includeExtras, q.Get("extraTypes"))
 			if pageHandled && !pr.playbackMetadata && !s.isExpKindKey(t.Key) &&
 				(t.Type == frontend.TypeMovie || t.Type == frontend.TypeEpisode) && s.playableTitle(ctx, pr.User, t) {
 				// A live invalidation can cause a lean re-fetch of the open item.
@@ -533,6 +555,8 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 			s.projectMetadataLocks(ctx, pr, t.Key, &md)
 			if warmDetail && (!pr.detailTracksKnown || pr.detailTracksExternal) {
 				s.scheduleSingleDetailWarm(ctx, pr, t)
+				detailProbeTitle = t
+			} else if warmDetail && s.weighPlayed(ctx, pr, t) {
 				detailProbeTitle = t
 			}
 			if url := s.themeURL(*t, true); url != "" {
@@ -897,27 +921,59 @@ func (s *Server) detail(ctx context.Context, pr *Request, t *frontend.Title, chi
 	s.decorateDetail(ctx, pr, t, &md)
 	s.projectDetailBlocks(ctx, ctx, pr, t, &md, memo, children, onDeck, false, extras, extraTypes)
 	if extras || related {
-		s.refreshDetailGUID(ctx, t, &md, extras)
+		s.refreshDetailGUID(ctx, t, &md)
 	}
 	return md
 }
 
-type boundedGUIDResolver interface {
-	ResolveBounded(context.Context, frontend.RatingKey, time.Duration) string
+// firstOpeningWait is how long a title's own page waits, once, for all it needs
+// from outside: identity, cast, ratings and trailers together.
+const firstOpeningWait = 900 * time.Millisecond
+
+type titleOpener interface {
+	BeginOpen(context.Context, frontend.RatingKey) <-chan struct{}
+}
+
+// firstOpening is what a page still waits for. Its zero value is nothing.
+type firstOpening struct {
+	ready <-chan struct{}
+	until time.Time
+}
+
+// beginFirstOpening asks Plex for what t's page doesn't have yet. It goes on
+// behind the page if the wait runs out, so the next opening has it.
+func (s *Server) beginFirstOpening(ctx context.Context, t *frontend.Title) firstOpening {
+	opener, ok := s.libraryGUIDs().(titleOpener)
+	if !ok || virtualPlexSeason(t) {
+		return firstOpening{}
+	}
+	return firstOpening{ready: opener.BeginOpen(ctx, t.Key), until: time.Now().Add(cmp.Or(s.openingWait, firstOpeningWait))}
+}
+
+func (f firstOpening) wait(ctx context.Context) {
+	_ = frontend.DuringPublicationWait(ctx, func() error {
+		timer := time.NewTimer(time.Until(f.until))
+		defer timer.Stop()
+		select {
+		case <-f.ready:
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+		return nil
+	})
 }
 
 // refreshDetailGUID updates a detail response's primary guid (and hierarchy
 // guids) and provider credits (real 24-hex person tagKeys, fallback thumbs,
 // slug and age rating) when a verified plex:// identity became available
-// during the request or within a short first-open allowance. Only called
+// while the page was rendered. Only called
 // for detail page opens (includeExtras=1 or includeRelated=1), never for bare
 // metadata/Play requests or batches.
-func (s *Server) refreshDetailGUID(ctx context.Context, t *frontend.Title, md *model.Metadata, extras bool) {
+func (s *Server) refreshDetailGUID(ctx context.Context, t *frontend.Title, md *model.Metadata) {
 	guidSrc := s.libraryGUIDs()
 	if guidSrc == nil || t == nil || md == nil {
 		return
 	}
-	cold := frontend.ColdDetail(ctx, t.Key)
 	ctx, cancel := frontend.WithDetailEnrichment(ctx)
 	defer cancel()
 	var keys []frontend.RatingKey
@@ -943,12 +999,6 @@ func (s *Server) refreshDetailGUID(ctx context.Context, t *frontend.Title, md *m
 	if !strings.HasPrefix(md.GUID, "plex://") && !virtualPlexSeason(t) {
 		if g := guids[t.Key]; g != "" {
 			md.GUID = g
-		} else if extras && cold && (t.Type == frontend.TypeMovie || t.Type == frontend.TypeShow) {
-			if resolver, ok := guidSrc.(boundedGUIDResolver); ok {
-				if g := resolver.ResolveBounded(ctx, t.Key, 0); g != "" {
-					md.GUID = g
-				}
-			}
 		}
 	}
 	if strings.HasPrefix(md.GUID, "plex://") && t.Type != frontend.TypeSeason {
@@ -1174,6 +1224,22 @@ const detailWarmWaitBudget = 1500 * time.Millisecond
 // the same total bound.
 const detailVariantReserve = 500 * time.Millisecond
 
+const detailProbeBudget = 4 * time.Second
+
+func thirdPartyDetailClient(pr *Request) bool {
+	// Plezy repeatedly opens detail while browsing. Its separate Play
+	// request already waits for the selected source (#618).
+	if pr == nil || pr.User == nil || pr.Capability || libraryToolClient(pr) || plezyClient(pr) {
+		return false
+	}
+	product := strings.TrimSpace(pr.wireIdentity().Product)
+	switch strings.ToLower(product) {
+	case "", "plex", "plexamp", "plex media player":
+		return false
+	}
+	return !officialPlexProduct(product)
+}
+
 // Apple TV can refresh detail metadata and obtains the admitted source's
 // tracks again on Play. Keep speculative preparation behind its browse
 // pages; share a short allowance across the probe and version discovery.
@@ -1184,7 +1250,7 @@ func startDetailPageWait(pr *Request) {
 		// Android builds its subtitle picker from this response; a cold
 		// probe needs the measured four-second allowance. Persisted probes
 		// return before any wait in warmDetail.
-		pr.detailWaitUntil = time.Now().Add(4 * time.Second)
+		pr.detailWaitUntil = time.Now().Add(detailProbeBudget)
 	} else if webTrackPickerClient(pr) {
 		pr.detailWaitUntil = time.Now().Add(detailWarmWaitBudget + detailVariantReserve)
 	} else if pr != nil && (strings.EqualFold(pr.Platform, "tvOS") || strings.EqualFold(pr.Product, "Plex for Apple TV")) {
@@ -2925,6 +2991,16 @@ func (s *Server) scheduleSingleDetailWarm(ctx context.Context, pr *Request, t *f
 			Reason: frontend.PrewarmDetail, PlayIntent: true, MetadataOnly: true,
 		})
 	}
+}
+
+// weighPlayed asks whether Auto still takes the copy whose tracks an opened page
+// shows. The page does not wait for it.
+func (s *Server) weighPlayed(ctx context.Context, pr *Request, t *frontend.Title) bool {
+	weigher, ok := s.playback().(frontend.PlayedWeigher)
+	return ok && pr.User != nil && !libraryToolClient(pr) && s.playableTitle(ctx, pr.User, t) &&
+		weigher.WeighPlayed(pr.User, s.clientCapsForKey(pr, t.Key), t.Key, frontend.PlayedPage{
+			Refilled: pr.detailRefill, ShowsAnother: pr.detailShowsAnother,
+		})
 }
 
 // Detail-family GETs schedule preparation. Flagged Plex clients retain their

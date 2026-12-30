@@ -91,9 +91,6 @@ func TestOtherProfileCopyIsNotReusedOnceUnusable(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
-		"failed": func(_ *testing.T, h *harness, _ map[string]*core.QualityProfile) {
-			h.m.noteStaleRelease(movieKey, "A", nil, "B", "failed to open")
-		},
 		"stalled": func(_ *testing.T, h *harness, _ map[string]*core.QualityProfile) {
 			h.m.stalledMu.Lock()
 			defer h.m.stalledMu.Unlock()

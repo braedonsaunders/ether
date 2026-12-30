@@ -12,6 +12,38 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+func TestLivePauseHistoryDoesNotCountIdleGap(t *testing.T) {
+	db := store.OpenTest(t)
+	now := time.Unix(1000, 0)
+	svc := New(db, Options{Now: func() time.Time { return now }})
+	defer svc.Close(context.WithoutCancel(t.Context()))
+	part := &core.PlaySession{ID: "same-live-url", UserID: 1, ClientID: "tv",
+		LiveChannel: &core.LiveChannel{ID: "channel", Name: "Channel"}, StartedAt: now,
+		ViewerState: "playing", BytesServed: 100 << 20}
+	save := func(ended bool) {
+		t.Helper()
+		if err := svc.Record(t.Context(), part, ended, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save(false)
+	part.LastActive = now.Add(10 * time.Second)
+	now = now.Add(41 * time.Second)
+	save(true)
+	now = part.StartedAt.Add(5 * time.Minute)
+	part.StartedAt, part.LiveHistoryPart = now, "resumed-live-part"
+	save(false)
+	now = now.Add(12 * time.Second)
+	part.LastActive = now
+	save(true)
+
+	var count, watchedMS int64
+	err := db.QueryRowContext(t.Context(), "SELECT COUNT(*), COALESCE(SUM(watched_ms),0) FROM stats_plays WHERE channel_id=?", "channel").Scan(&count, &watchedMS)
+	if err != nil || count != 1 || watchedMS != 22_000 {
+		t.Fatalf("history = %d rows, %d ms, error %v", count, watchedMS, err)
+	}
+}
+
 func TestPausedOpenHistoryDoesNotInferAStartFailure(t *testing.T) {
 	db := store.OpenTest(t)
 	now := time.Unix(1000, 0)

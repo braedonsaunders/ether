@@ -269,10 +269,18 @@ func mustPayloadURL(f *remoteFile) string {
 
 // The fourth review round's lifecycle findings, red first.
 
-// Close ends the hunt ACTIVELY: the parked probe dies with the exploration
+// Ending provider work cancels the hunt: the parked probe dies with the exploration
 // context and the wave never reaches the candidate behind it — proven while
 // the gate stays closed, so only cancellation can end the wave early.
 func TestDiscoveryCancelIsProactive(t *testing.T) {
+	for _, action := range []string{"close", "stop without closing"} {
+		t.Run(action, func(t *testing.T) {
+			testDiscoveryCancelIsProactive(t, action == "close")
+		})
+	}
+}
+
+func testDiscoveryCancelIsProactive(t *testing.T, closeSource bool) {
 	e, f, raw, failed, usable, src := rerouteWaveFixture(t, "cancel-proactive")
 	const off = int64(1 << 20)
 	d0 := newMediaServer(t, 4<<20)
@@ -296,13 +304,18 @@ func TestDiscoveryCancelIsProactive(t *testing.T) {
 	if parked.requests.Load() == 0 {
 		t.Fatal("the hunt never probed the freshest candidate")
 	}
-	src.Close() // gate still closed: only a cancelled exploration ends this wave before its next probe
+	// The gate is still closed. Only cancellation ends the wave here.
+	if closeSource {
+		_ = src.Close()
+	} else if stoppable, ok := src.(interface{ StopFetching() }); ok {
+		stoppable.StopFetching()
+	}
 	if !waitUntil(1*time.Second, func() bool { return parked.clientCancels.Load() >= 1 }) {
-		t.Fatal("stream close left the parked request alive: close must cancel it at once, not merely block adoption")
+		t.Fatal("the parked request stayed alive after provider work was stopped")
 	}
 	time.Sleep(4 * time.Second) // a full probe round: the wave must also reach no further candidate
 	if got := next.requests.Load(); got != 0 {
-		t.Fatalf("the candidate behind the parked probe was probed after stream close: requests=%d, want 0 — close must cancel the exploration, not merely refuse adoption", got)
+		t.Fatalf("the candidate behind the parked probe received %d requests after provider work stopped", got)
 	}
 }
 
@@ -372,7 +385,7 @@ func TestDiscoverySurvivesConcurrentReleaseAcquire(t *testing.T) {
 					t.Errorf("concurrent open: %v", err)
 					return
 				}
-				done := s.(*httpSource).f.kickDiscovery()
+				done := s.(*httpSource).f.kickDiscovery(s.(*httpSource).ctx)
 				s.Close()
 				if done != nil {
 					t.Error("contended kick started a discovery wave")
@@ -403,7 +416,7 @@ func TestDiscoverySurvivesConcurrentReleaseAcquire(t *testing.T) {
 	healthy := newMediaServer(t, 4<<20)
 	healthy.issue(payloadToken(t, raw))
 	e.recent.recordDelivery("torbox-0", strings.TrimPrefix(healthy.URL, "http://"), e.now(), true)
-	done := f.kickDiscovery()
+	done := f.kickDiscovery(s.(*httpSource).ctx)
 	if done == nil {
 		t.Fatal("first kick after contention did not start discovery")
 	}

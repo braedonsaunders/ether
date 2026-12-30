@@ -211,3 +211,23 @@ func TestPlexDecisionPerViewerNoVideoTranscode(t *testing.T) {
 		t.Fatal("liveTuneCaps must clear NoVideoTranscode")
 	}
 }
+
+type emptyPoolPolicy struct{ viewerVideoOffPolicy }
+
+func (emptyPoolPolicy) VideoPoolEmpty() bool { return true }
+
+func TestPlexWorkerRefusals(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	f.srv.setTestPolicy(emptyPoolPolicy{})
+	pr := &Request{User: &core.User{ID: 2}}
+	if got := f.srv.logReason(pr, frontend.ErrVideoTranscodingDisabled); got != f.srv.playbackMessageFor(pr, frontend.ErrVideoTranscodingDisabled) || !strings.Contains(got, "No video converter") {
+		t.Fatal(got)
+	}
+	for lang, want := range map[string]string{"en": "This server can't play this title with the selected subtitles. Turn subtitles off and try again.", "fr-CA": "Ce serveur ne peut pas lire ce titre avec les sous-titres sélectionnés. Désactive les sous-titres et réessaie."} {
+		pr.Language = lang
+		if got := f.srv.playbackMessageFor(pr, frontend.ErrWorkerSubtitle); got != want {
+			t.Fatal(got)
+		}
+	}
+}

@@ -208,6 +208,71 @@ func queueTraktWrite(ctx context.Context, tx *sql.Tx, uid int64, key core.Rating
 	return revision, err
 }
 
+// traktNotFoundMaxAttempts is how many not_found answers Trakt may give for
+// the same unchanged change before Ether stops resending it on its own.
+const traktNotFoundMaxAttempts = 3
+
+// traktWriteID names one queued change: a new edit gets a new revision.
+type traktWriteID struct {
+	userID   int64
+	key      core.RatingKey
+	revision string
+}
+
+// traktNotFoundRecord is what Ether remembers in memory about a change Trakt
+// does not know. There is no schema for it, so a restart starts the count over.
+type traktNotFoundRecord struct {
+	title    string // the stored title JSON the count belongs to
+	attempts int
+}
+
+// traktWatchlistNotFound reports whether Trakt said it does not know the
+// title. The trakt client reports this without being imported here.
+func traktWatchlistNotFound(err error) bool {
+	var notFound interface{ WatchlistNotFound() bool }
+	return errors.As(err, &notFound) && notFound.WatchlistNotFound()
+}
+
+// traktNotFoundStopped reports whether Ether already stopped resending this
+// unchanged change. A new revision or a changed stored title starts over.
+func (s *Service) traktNotFoundStopped(id traktWriteID, title string) bool {
+	s.traktMu.Lock()
+	defer s.traktMu.Unlock()
+	rec := s.traktNotFound[id]
+	return rec != nil && rec.title == title && rec.attempts >= traktNotFoundMaxAttempts
+}
+
+// noteTraktNotFound counts one not_found answer for this change and returns
+// the new count. A changed stored title (a corrected id) starts the count
+// over.
+func (s *Service) noteTraktNotFound(id traktWriteID, title string) int {
+	s.traktMu.Lock()
+	defer s.traktMu.Unlock()
+	if s.traktNotFound == nil {
+		s.traktNotFound = make(map[traktWriteID]*traktNotFoundRecord)
+	}
+	for old := range s.traktNotFound {
+		if old.userID == id.userID && old.key == id.key && old.revision != id.revision {
+			delete(s.traktNotFound, old)
+		}
+	}
+	rec := s.traktNotFound[id]
+	if rec == nil || rec.title != title {
+		rec = &traktNotFoundRecord{title: title}
+		s.traktNotFound[id] = rec
+	}
+	if rec.attempts < traktNotFoundMaxAttempts {
+		rec.attempts++
+	}
+	return rec.attempts
+}
+
+func (s *Service) forgetTraktNotFound(id traktWriteID) {
+	s.traktMu.Lock()
+	delete(s.traktNotFound, id)
+	s.traktMu.Unlock()
+}
+
 // Claim a single delivery before making the network call. A newer edit
 // replaces the desired state while the lease keeps the two writes in order.
 //
@@ -218,6 +283,11 @@ func queueTraktWrite(ctx context.Context, tx *sql.Tx, uid int64, key core.Rating
 // that add, clears the mark and sends what waits (flushTraktWritesLater). An
 // add Trakt refuses waits, and the next one is due a day later. Nothing is sent while Trakt watchlists are
 // off for the household.
+//
+// A change Trakt answers not_found for is resent a few times; then Ether
+// stops sending it on its own. It stays saved and queued, a new edit or a
+// corrected title id makes it eligible again, and other failures keep waiting
+// as above.
 func (s *Service) deliverTraktWrite(ctx context.Context, writer traktWriter, uid int64, key core.RatingKey, revision string) (linked, pending bool, err error) {
 	if on, err := s.traktWritesOn(ctx, s.db); err != nil || !on {
 		if err == nil {
@@ -233,6 +303,7 @@ func (s *Service) deliverTraktWrite(ctx context.Context, writer traktWriter, uid
 		WHERE user_id=? AND item_key=? AND revision=? AND lease_until<=? RETURNING title,add_title`,
 		lease, now.Add(time.Minute).Unix(), now.Unix(), uid, key, revision, now.Unix()).Scan(&raw, &add)
 	if errors.Is(err, sql.ErrNoRows) {
+		s.forgetTraktNotFound(traktWriteID{userID: uid, key: key, revision: revision})
 		err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM watchlist_trakt_writes WHERE user_id=? AND item_key=?)`, uid, key).Scan(&pending)
 		return false, pending || err != nil, err
 	}
@@ -240,16 +311,35 @@ func (s *Service) deliverTraktWrite(ctx context.Context, writer traktWriter, uid
 		return false, true, err
 	}
 
+	id := traktWriteID{userID: uid, key: key, revision: revision}
+	stopped := s.traktNotFoundStopped(id, raw)
+	attempted := !stopped
 	var title core.Title
-	err = json.Unmarshal([]byte(raw), &title)
-	if err == nil {
-		pushCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		linked, err = writer.SetWatchlist(pushCtx, uid, title, add)
-		cancel()
+	if attempted {
+		err = json.Unmarshal([]byte(raw), &title)
+		if err == nil {
+			pushCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			linked, err = writer.SetWatchlist(pushCtx, uid, title, add)
+			cancel()
+			if err != nil && traktWatchlistNotFound(err) {
+				attempts := s.noteTraktNotFound(id, raw)
+				if attempts >= traktNotFoundMaxAttempts {
+					stopped = true
+					if attempts == traktNotFoundMaxAttempts {
+						s.o.Logger.Warn("watchlist Trakt write stopped: Trakt does not know this title",
+							"user", uid, "item", key, "attempts", attempts)
+					}
+				}
+			}
+		}
 	}
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err == nil {
+	switch {
+	case !attempted:
+		// Already stopped for this unchanged save: keep it saved and queued
+		// without sending it again.
+	case err == nil:
 		var done bool
 		done, err = s.finishTraktWrite(finishCtx, uid, key, revision, lease, linked && add)
 		// Trakt took the write: the list is no longer full. The waiting
@@ -258,12 +348,20 @@ func (s *Service) deliverTraktWrite(ctx context.Context, writer traktWriter, uid
 			defer s.flushTraktWritesLater(writer, uid)
 		}
 		if done {
+			s.forgetTraktNotFound(id)
 			return linked, false, nil
 		}
-	} else if ctx.Err() != nil {
+		if err == nil {
+			s.forgetTraktNotFound(id)
+		}
+	case ctx.Err() != nil:
 		// The server is closing: Trakt did not refuse the change. It is
 		// released below and waits for the next sync.
-	} else {
+	case stopped:
+		// This attempt answered not_found and the automatic resend stops here.
+		// Record the refusal once; later passes stay quiet.
+		s.recordTraktWrite(finishCtx, uid, err)
+	default:
 		s.recordTraktWrite(finishCtx, uid, err)
 		if add && errors.Is(err, core.ErrTraktWatchlistFull) {
 			dropped, dropErr := s.dropTraktAddPastBound(finishCtx, uid, key, revision, lease)
@@ -275,6 +373,11 @@ func (s *Service) deliverTraktWrite(ctx context.Context, writer traktWriter, uid
 	}
 	_, releaseErr := s.db.ExecContext(finishCtx, `UPDATE watchlist_trakt_writes SET lease='',lease_until=0 WHERE user_id=? AND item_key=? AND lease=?`,
 		uid, key, lease)
+	if stopped && releaseErr == nil {
+		// The automatic resend stopped for this unchanged save; the stop was
+		// logged once above. Callers stay quiet on later passes.
+		return linked, true, nil
+	}
 	return linked, true, errors.Join(err, releaseErr)
 }
 

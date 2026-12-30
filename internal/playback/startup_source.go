@@ -270,6 +270,7 @@ func startupAttemptContext(parent context.Context, waited time.Duration) (contex
 	})
 	a.mu.Unlock()
 	progress := &core.SourceProgress{
+		Answered: func() { a.advance(attempt, 0, 0) },
 		Received: func(n int) { a.advance(attempt, n, 0) },
 		Read:     func(n int) { a.advance(attempt, 0, n) },
 	}

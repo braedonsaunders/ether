@@ -320,6 +320,12 @@ func parseWithTail(name string) (info core.ReleaseInfo, tail string) {
 		info.Subbed = true
 	}
 	title, titleEnd := extractTitle(spaced, yearAt, markerAt, airAt, metaAt, floor, &info)
+	// A parenthesized Russian pack description may precede the original title.
+	if len(info.Seasons) > 1 && strings.Contains(upper, "СЕЗОНЫ") && !strings.Contains(title, " / ") {
+		if m := reRussianPackAlias.FindStringSubmatch(raw); m != nil {
+			title += " / " + m[1]
+		}
+	}
 	info.Title = title
 	info.Edition = resolveEdition(explicitEdition, spaced[titleEnd:], true)
 	if layout, title := stereoName(normStem, spaced, yearAt, markerAt, airAt, metaAt); layout != "" {
@@ -447,6 +453,7 @@ var theatreCopyTags = []string{
 	"MD", "LD", "LINE", "MIC",
 	"HD-CAM", "HQ-CAM", "NEWCAM",
 	"TS-RIP", "TCRIP", "TC-RIP",
+	"CAM2DVD", "TS2DVD", "TC2DVD",
 	"PDVD", "PREDVD", "PRE-DVD", "PREDVDRIP", "HDPRE",
 }
 
@@ -847,7 +854,8 @@ func parseEpisodesWithRaw(raw, spaced, upper string, info *core.ReleaseInfo) int
 }
 
 func parseStandardEpisodes(raw, spaced, upper string, info *core.ReleaseInfo) int {
-	if containsAny(upper, "СЕЗОН", "СЕРИ") {
+	russian := containsAny(upper, "СЕЗОН", "СЕРИ")
+	if russian {
 		if at := parseRussianEpisodes(spaced, info); at >= 0 {
 			return at
 		}
@@ -973,6 +981,12 @@ func parseStandardEpisodes(raw, spaced, upper string, info *core.ReleaseInfo) in
 		if episode, at, ok := parseDashEpisode(spaced); ok {
 			info.Episodes = []int{episode}
 			return at
+		}
+	}
+	if russian {
+		if count := reRussianCount.FindStringIndex(spaced); count != nil {
+			info.FullSeason = true
+			return count[0]
 		}
 	}
 	return -1

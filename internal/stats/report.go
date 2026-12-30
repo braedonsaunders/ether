@@ -77,7 +77,7 @@ func (s *Service) Report(ctx context.Context, since, until time.Time, user int64
 }
 
 type reportReader interface {
-	historyReader
+	HistoryReader
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
@@ -160,7 +160,7 @@ func reportTitleID(channel, key, label string) [3]string {
 	return [3]string{channel, key, label}
 }
 
-func (s *Service) titleBuckets(ctx context.Context, db historyReader, ready bool, since, until time.Time, user int64) ([]Bucket, error) {
+func (s *Service) titleBuckets(ctx context.Context, db HistoryReader, ready bool, since, until time.Time, user int64) ([]Bucket, error) {
 	period, args := reportTitles.period(ready, since, until, user, 3600)
 	window, windowArgs := reportPredicate(since, until, user, "p.")
 	rows, err := db.QueryContext(ctx, `WITH totals AS (

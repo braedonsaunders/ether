@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -280,7 +281,7 @@ func TestRecentAutoPreviewDoesNotReplacePlayedRelease(t *testing.T) {
 	dec := decideProfile(svc.qualityCfg(), req.Client, nil, titleTarget(req.Title, svc.membershipFor(ctx, req.Title)))
 	older := withParsed(rel("older", "The.Signal.1999.1080p.WEB-DL.H.264.DDP5.1-GRP", 8000))
 	playing := withParsed(rel("playing", "The.Signal.1999.2160p.WEB-DL.HEVC.DDP5.1-GRP", 20000))
-	svc.RecordDeliveredAuto(ctx, req, &core.Resolution{Release: older})
+	svc.PrepareDeliveredAutoNote(ctx, req, &core.Resolution{Release: older})()
 	versions := []core.ReleaseVariant{{Auto: true, ID: core.KindAutoVersionID, Label: autoLabel(playing), Release: playing}}
 	ranked := []candidate{{rel: playing}, {rel: older}}
 	rankedReq := req
@@ -497,6 +498,61 @@ func TestDetailVariantRefreshSignalsCompletion(t *testing.T) {
 			svc.bgMu.Unlock()
 			if active != 0 {
 				t.Fatalf("completion signaled with %d active workers", active)
+			}
+		})
+	}
+}
+
+// A copy's real tracks can arrive while a worker still builds the menu from
+// the older facts. The next page must not keep that worker's menu.
+func TestDetailVariantRefreshReachesMenuBeingBuilt(t *testing.T) {
+	for name, refresh := range map[string]func(*Service){
+		"refresh": (*Service).RefreshDetailVariants, "invalidate": (*Service).InvalidateDetailVariants,
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc := New(&fakeIndexer{releases: variantReleases()}, fakeHealth{}, nil, testCfg(), Options{})
+			defer svc.Close()
+			req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()}
+			req.Client.Protocol = "jellyfin"
+			primeSearchCache(t, svc, req.Client)
+			var probed atomic.Bool
+			started, release := make(chan struct{}, 1), make(chan struct{})
+			svc.SetProbedMediaPage(func(ctx context.Context, _ core.Release) (core.MediaInfo, bool) {
+				info := core.MediaInfo{Streams: []core.StreamInfo{
+					{Index: 0, Type: "video", Codec: "h264"}, {Index: 1, Type: "audio", Codec: "aac", Language: "eng"},
+				}}
+				if probed.Load() && core.LocalResponse(ctx) { // the worker keeps what it read
+					info.Streams = append(info.Streams, core.StreamInfo{Index: 2, Type: "audio", Codec: "aac", Language: "fra"})
+				}
+				if !core.LocalResponse(ctx) {
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					<-release
+				}
+				return info, true
+			}, nil)
+			var work lifecycle.Activity
+			ctx := perftrace.WithBackgroundWork(core.WithColdDetail(core.WithLocalResponse(t.Context()), req.Title.Key), &work)
+			read := func() int {
+				t.Helper()
+				menu, err := svc.VersionSlots(ctx, req, core.MaxVariants, true)
+				if err != nil || len(menu) == 0 {
+					t.Fatalf("menu %v, %v", menu, err)
+				}
+				return len(menu[0].Info.Streams)
+			}
+			first := read()
+			<-started
+			probed.Store(true)
+			refresh(svc)
+			close(release)
+			if idle := work.Idle(); idle != nil {
+				<-idle
+			}
+			if second := read(); first != 2 || second != 3 {
+				t.Fatalf("Auto listed %d then %d streams, want 2 then 3", first, second)
 			}
 		})
 	}
@@ -900,5 +956,41 @@ func TestDetailAutoKeepsAnOfferedCopyUntilReplacementIsPlayable(t *testing.T) {
 	svc.presentResumeAuto(t.Context(), req, resumeMenu)
 	if resumeMenu[0].Release.ID != played.ID || resumeMenu[0].AutoSelectionReason != core.AutoResumeSource {
 		t.Fatalf("an in-progress viewer was shown a different release: %+v", resumeMenu[0])
+	}
+}
+
+func TestEqualCopiesKeepDeliveredAuto(t *testing.T) {
+	news := rel("news", "The.Signal.1999.1080p.WEB-DL.H.264.DDP5.1-GRP", 8000)
+	torrent := news
+	torrent.ID, torrent.GUID = "torrent", "torrent"
+	torrent.Protocol, torrent.InfoHash = core.ProtocolTorrent, strings.Repeat("a", 40)
+	for _, protocol := range []core.Protocol{"plex", "jellyfin", "vela", "ether", "silo"} {
+		t.Run(string(protocol), func(t *testing.T) {
+			idx := &fakeIndexer{releases: []core.Release{news, torrent}}
+			cfg := testCfg()
+			cfg.Resolver.SourcePreference = "usenet"
+			svc := New(idx, fakeHealth{}, nil, cfg, Options{UsenetServing: func() bool { return false }})
+			defer svc.Close()
+			req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()}
+			req.Client.Protocol = protocol
+			ctx := t.Context()
+			res := &core.Resolution{Release: withParsed(torrent)}
+			if done := svc.RefillSearchCache(req.Title); done != nil {
+				<-done
+			}
+			svc.PrepareDeliveredAutoNote(ctx, req, res)()
+			for _, saved := range []bool{false, true} {
+				if saved {
+					req.PlayedRelease, req.PlayedReleaseRecord = torrent.ID, &res.Release
+				}
+				menu, err := svc.Variants(core.WithColdDetail(core.WithLocalResponse(ctx), req.Title.Key), req, core.MaxVariants)
+				if err != nil || len(menu) == 0 {
+					t.Fatalf("menu: %v", err)
+				}
+				if menu[0].Release.ID != torrent.ID {
+					t.Errorf("saved=%v: Auto = %q, want delivered torrent", saved, menu[0].Release.ID)
+				}
+			}
+		})
 	}
 }

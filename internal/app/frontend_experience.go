@@ -277,6 +277,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	libraryDeps := a.experienceLibraryDeps(protocol)
 	libraryDeps.Visibility = vis
 	vis = experience.BindLibraryTitleScope(vis, libraryDeps)
+	vis.PluginParents = a.pluginParentsFor(protocol)
 	rowVis := vis
 	rowVis.LocalMovies = func(ctx context.Context, u *core.User, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
 		return a.viewerLocalMovies(titleContext(ctx), u, keys)
@@ -641,7 +642,16 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 				core.RebindDetailPending(ctx, req.Key, title.Key)
 				ctx = core.WithTitleTrackDetail(ctx, title.Key)
 			}
-			versions, err := scorecardVariants(ctx, a, u, title, caps)
+			menuCaps := caps
+			if req.VersionCaps != nil && (protocol == "jellyfin" || protocol == "emby") {
+				menuCaps = *req.VersionCaps
+			}
+			if protocol == "silo" {
+				// Silo binds a listed file to a concrete release. Look up the
+				// last Auto winner under the same client key as playback.
+				menuCaps.ClientID = frontend.PlaybackClientID(protocol, device.ID)
+			}
+			versions, err := scorecardVariants(ctx, a, u, title, menuCaps)
 			if err != nil {
 				return frontend.ItemDetail{}, err
 			}

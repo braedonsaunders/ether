@@ -15,6 +15,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/conformance"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/lru"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/support"
@@ -129,6 +130,7 @@ type instance struct {
 	planOperations [64]sync.Mutex
 	plansMu        sync.Mutex
 	plans          map[string]playbackPlan
+	liveStops      *lru.Cache[liveStop, time.Time]
 
 	probeMu        sync.Mutex
 	activeProbes   int

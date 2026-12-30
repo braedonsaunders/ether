@@ -326,8 +326,26 @@ func (a *App) onPlaybackMarkerEvent(ev playback.Event) {
 	if ev.Session.Info.Estimated || ev.Session.Info.Duration <= 0 {
 		return
 	}
-	a.markers.Warm(ev.Session.Key, ev.Session.Info)
+	done := a.markers.Warm(ev.Session.Key, ev.Session.Info)
 	a.recordPlaybackCredits(ev.Session)
+	sessionID, userID, item := ev.Session.ID, ev.Session.UserID, ev.Session.Key
+	if done == nil || sessionID == "" || userID == 0 {
+		return
+	}
+	a.background.Start(func(ctx context.Context) {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return
+		}
+		if a.sessionEvents == nil {
+			return
+		}
+		event := frontend.Event{Type: "SessionMarkersWarmed", ViewerID: userID, Item: item, SessionID: sessionID}
+		if err := a.sessionEvents.Publish(ctx, event); err != nil && a.log != nil {
+			a.log.DebugContext(ctx, "marker warm notification failed", "err", err)
+		}
+	})
 }
 
 func (a *App) onPlaybackSubtitleEvent(ev playback.Event) {

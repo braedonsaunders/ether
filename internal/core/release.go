@@ -226,10 +226,6 @@ type Release struct {
 	// content plugin. It is separate from release discovery and indexer data.
 	PlaybackPluginName string `json:"-"`
 	KindAllowStereo    bool   `json:"-"` // This selected plugin source opted into compatible automatic 3D playback.
-	// PlaybackProvider is the actual debrid account, when known at playback.
-	PlaybackProvider string `json:"-"`
-	// PlaybackHTTPHost is the link authority for plugin sources that keep the URL separately.
-	PlaybackHTTPHost string `json:"-"`
 
 	// HTTP stream releases (ProtocolHTTP, additive). StreamURL is the URL
 	// the addon answered with; it and StreamHeaders (request headers the
@@ -251,6 +247,8 @@ type Release struct {
 	StreamUncached bool `json:"streamUncached,omitempty"`
 	// AddonSubtitles contains sealed references for sidecars offered with this file.
 	AddonSubtitles []AddonSubtitle `json:"addonSubtitles,omitempty"`
+	// IndexerYear may confirm a series but can also describe its season.
+	IndexerYear int `json:"indexerYear,omitempty"`
 	// IndexerSubtitles are the subtitle languages the indexer lists for the
 	// release (the Newznab "subs" attribute), as release language names.
 	// Empty means the indexer said nothing, not that there are none (additive).

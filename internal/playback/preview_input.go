@@ -25,6 +25,7 @@ type previewInput struct {
 	ctx               context.Context
 	path              string
 	clip              []byte // a whole file in memory instead of a view of the source
+	clipAt            int64  // when set, clip is only the part of the title's file from here on
 	subtitle          bool
 	local             bool
 	transportSubtitle bool
@@ -36,10 +37,22 @@ type previewInput struct {
 // PreviewInput issues a bounded, expiring reader for a current loopback URL.
 func (m *Manager) PreviewInput(ctx context.Context, input string) (string, func(), error) {
 	if m.LocalPreviewLifetime(input) != nil {
-		url, _, release, err := m.scopedBackgroundInput(ctx, input, nil, localPreviewReadBudget, true, false, false)
+		url, _, release, err := m.scopedBackgroundInput(ctx, input, nil, 0, localPreviewReadBudget, true, false, false)
 		return url, release, err
 	}
 	return m.newPreviewInput(ctx, input, nil)
+}
+
+// PreviewSourceVersion identifies the current source and index without
+// copying the playback snapshot. The URL changes with the source generation,
+// and the counter changes when a late probe or index replaces media info.
+func (m *Manager) PreviewSourceVersion(id string) (string, uint64) {
+	if s := m.lookup(id); s != nil {
+		if g := s.current(); g != nil {
+			return m.urlFor(g), g.previewMediaVersion.Load()
+		}
+	}
+	return "", 0
 }
 
 // LocalPreviewLifetime ties independent file seeks to the open generation.
@@ -89,7 +102,7 @@ func (m *Manager) ImageSubtitleInput(ctx context.Context, input string) (string,
 		// Blu-ray transport stream can spend most of a GiB on that span.
 		budget = 1152 << 20
 	}
-	url, job, release, err := m.scopedBackgroundInput(ctx, input, nil, budget, false, true, transport)
+	url, job, release, err := m.scopedBackgroundInput(ctx, input, nil, 0, budget, false, true, transport)
 	if err != nil {
 		return "", nil, err
 	}
@@ -100,18 +113,18 @@ func (m *Manager) ImageSubtitleInput(ctx context.Context, input string) (string,
 }
 
 func (m *Manager) newPreviewInput(ctx context.Context, input string, clip []byte) (string, func(), error) {
-	url, _, release, err := m.scopedBackgroundInput(ctx, input, clip, previewReadBudget, false, false, false)
+	url, _, release, err := m.scopedBackgroundInput(ctx, input, clip, 0, previewReadBudget, false, false, false)
 	return url, release, err
 }
 
-func (m *Manager) scopedBackgroundInput(ctx context.Context, input string, clip []byte, budget int64, local, subtitle, transportSubtitle bool) (string, *previewInput, func(), error) {
+func (m *Manager) scopedBackgroundInput(ctx context.Context, input string, clip []byte, clipAt, budget int64, local, subtitle, transportSubtitle bool) (string, *previewInput, func(), error) {
 	path, ok := strings.CutPrefix(input, m.baseURL)
 	if !ok || !strings.HasPrefix(path, "/src/") || strings.ContainsAny(path, "?#") {
 		return "", nil, nil, core.ErrNotAvailable
 	}
 	token := rand.Text()
 	ctx, cancel := context.WithCancel(ctx)
-	job := &previewInput{ctx: ctx, path: path, clip: clip, local: local, subtitle: subtitle, transportSubtitle: transportSubtitle}
+	job := &previewInput{ctx: ctx, path: path, clip: clip, clipAt: clipAt, local: local, subtitle: subtitle, transportSubtitle: transportSubtitle}
 	job.remaining.Store(budget)
 	m.previewInputs.Store(token, job)
 	return input + "?background=1&preview=" + token, job, func() {
@@ -188,4 +201,62 @@ func (m *Manager) PreviewPlaybackBusy() bool {
 		}
 	}
 	return false
+}
+
+// PreviewAheadPlaybackBusy is stricter than the admission for previews a
+// viewer requests. Speculative work waits for the first delivered picture
+// and yields again while a play refills its buffer.
+func (m *Manager) PreviewAheadPlaybackBusy() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.previewAheadPlaybackBusyLocked()
+}
+
+func (m *Manager) previewAheadPlaybackBusyLocked() bool {
+	if m.pendingN != 0 || m.pendingVersionSwitches != 0 || m.closed || m.draining {
+		return true
+	}
+	now := m.now()
+	for _, s := range m.sessions {
+		s.mu.Lock()
+		active := !s.closed && !s.preparedOnly && !s.stoppedBySurface && s.stopAt.IsZero() &&
+			s.viewerState != "paused" && s.viewerState != "stopped"
+		busy := active && (!s.startupMediaDeliveredLocked() || s.viewerState == "buffering" ||
+			s.exp.stalled || s.exp.loading(now, s.viewerPosition) || now.Before(s.directFillUntil))
+		s.mu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	return false
+}
+
+type previewAheadWatch struct{ cancel context.CancelFunc }
+
+// WatchPreviewAhead ends speculative preview work as soon as a play reserves
+// its opening. It does not participate in admission for requested previews.
+func (m *Manager) WatchPreviewAhead(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	watch := &previewAheadWatch{cancel: cancel}
+	m.mu.Lock()
+	m.cancelPreviewAheadLocked()
+	m.previewAheadWatch = watch
+	if m.previewAheadPlaybackBusyLocked() {
+		cancel()
+	}
+	m.mu.Unlock()
+	return ctx, func() {
+		cancel()
+		m.mu.Lock()
+		if m.previewAheadWatch == watch {
+			m.previewAheadWatch = nil
+		}
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) cancelPreviewAheadLocked() {
+	if watch := m.previewAheadWatch; watch != nil {
+		watch.cancel()
+	}
 }

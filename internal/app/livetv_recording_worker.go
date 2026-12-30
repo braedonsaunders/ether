@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,11 +12,13 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/kindstream"
+	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/livetv/dvr"
 )
 
 func (a *App) openPlacedRecording(ctx context.Context, source core.PlayableSource) (kindstream.ByteSource, error) {
-	if !a.liveTVRemote() || source.URL == "" || strings.ContainsAny(source.URL, "/\\") {
+	id, checkClock := strings.CutSuffix(source.URL, recordingClockProbe)
+	if !a.liveTVRemote() || id == "" || strings.ContainsAny(id, "/\\?") {
 		return nil, core.ErrSourceUnavailable
 	}
 	endpoint, tr, err := a.liveTVTransport(ctx, true)
@@ -24,15 +28,51 @@ func (a *App) openPlacedRecording(ctx context.Context, source core.PlayableSourc
 		}
 		return nil, err
 	}
-	endpoint.Path = liveTVWorkerPath + "recording/" + source.URL
+	endpoint.Path = liveTVWorkerPath + "recording/" + id
+	client := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	return openPlacedRecordingBytes(ctx, source, endpoint, client, checkClock)
+}
+
+func openPlacedRecordingBytes(ctx context.Context, source core.PlayableSource, endpoint *url.URL, client *http.Client, checkClock bool) (kindstream.ByteSource, error) {
+	var clock string
+	if checkClock {
+		// Pin the first playback's choice for all its later byte ranges.
+		// If the probe needs longer, this playback uses the original file.
+		read, cancel := context.WithTimeout(ctx, time.Second)
+		probe := *endpoint
+		probe.RawQuery = "clock=auto"
+		if req, err := http.NewRequestWithContext(read, http.MethodHead, probe.String(), nil); err == nil {
+			if resp, err := client.Do(req); err == nil {
+				resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					clock = resp.Header.Get(recordingClockHeader)
+				}
+			}
+		}
+		cancel()
+		if clock != "" {
+			pinned := *endpoint
+			pinned.RawQuery = "clock=" + url.QueryEscape(clock)
+			endpoint = &pinned
+		}
+	}
 	rangeSource := source
 	rangeSource.Pattern, rangeSource.URL = kindstream.PatternRange, endpoint.String()
-	return kindstream.Open(ctx, rangeSource, kindstream.Deps{
-		HTTP: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}},
-		AllowHost: func(host string) bool { return host == endpoint.Hostname() },
+	file, err := kindstream.Open(ctx, rangeSource, kindstream.Deps{
+		HTTP: client,
+		AllowHost: func(host, _ string) error {
+			if host != endpoint.Hostname() {
+				return core.ErrUnauthorized
+			}
+			return nil
+		},
 	})
+	if err == nil && clock != "" {
+		file = &dvrClockByteSource{ByteSource: file, repaired: file, resumeLimit: time.Duration(source.DurationSec * float64(time.Second))}
+	}
+	return file, err
 }
 
 func (a *App) servePlacedRecording(w http.ResponseWriter, r *http.Request, id string) {
@@ -45,32 +85,52 @@ func (a *App) servePlacedRecording(w http.ResponseWriter, r *http.Request, id st
 		http.NotFound(w, r)
 		return
 	}
-	rootPath := a.liveTVDVRSettings().Dir
-	rel, err := filepath.Rel(rootPath, rec.Path)
-	if err != nil || !filepath.IsLocal(rel) || rel == "." {
-		http.NotFound(w, r)
-		return
-	}
-	root, err := os.OpenRoot(rootPath)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	defer root.Close()
-	file, err := root.Open(rel)
+	file, info, err := openDVRPlaybackFile(a.liveTVDVRSettings().Dir, rec.Path)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
 	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		http.NotFound(w, r)
-		return
+	var media io.ReadSeeker = file
+	if rec.Gaps > 0 {
+		clock := r.URL.Query().Get("clock")
+		if clock == "auto" && r.Method == http.MethodHead {
+			read, cancel := context.WithTimeout(r.Context(), time.Second)
+			if plan := a.liveDVRLibrary.playbackClock(read, rec, info); plan != nil && len(plan.Spans) != 0 {
+				w.Header().Set(recordingClockHeader, recordingClockVersion(info))
+			}
+			cancel()
+		} else if clock == recordingClockVersion(info) {
+			if plan := knownRecordingClock(rec, info); plan != nil && len(plan.Spans) != 0 {
+				media = io.NewSectionReader(livetv.DVRClockReader(file, info.Size(), plan.Spans), 0, info.Size())
+			}
+		}
 	}
 	w.Header().Set("Content-Type", "video/mp2t")
 	w.Header().Set("Cache-Control", "no-store")
-	http.ServeContent(w, r, info.Name(), info.ModTime(), file)
+	http.ServeContent(w, r, info.Name(), info.ModTime(), media)
+}
+
+func openDVRPlaybackFile(rootPath, path string) (*os.File, os.FileInfo, error) {
+	rel, err := filepath.Rel(rootPath, path)
+	if err != nil || !filepath.IsLocal(rel) || rel == "." {
+		return nil, nil, core.ErrSourceUnavailable
+	}
+	root, err := os.OpenRoot(rootPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer root.Close()
+	file, err := root.Open(rel)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		file.Close()
+		return nil, nil, core.ErrSourceUnavailable
+	}
+	return file, info, nil
 }
 
 // offlineLiveTVNodeName names the dedicated Live TV node when it is not a live

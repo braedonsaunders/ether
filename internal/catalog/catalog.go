@@ -5,6 +5,7 @@ package catalog
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"log/slog"
 	"reflect"
 	"sync"
@@ -248,6 +249,19 @@ type tmdbRef struct{ client TMDB }
 
 // Catalog implements core.Catalog.
 type Catalog struct {
+	markMu                sync.Mutex // one flush or reload of the marks at a time
+	settlesBegun          atomic.Uint64
+	settlesEnded          atomic.Uint64
+	settlingMarks         atomic.Bool
+	markSeq               uint64 // under unwrittenMu, as asking is
+	asking                map[core.RatingKey]inquiry
+	keptMu                sync.Mutex // keptDue and keptLooked
+	keptDue               bool       // a look at the marks after Keep's changes is to come
+	keptLooked            time.Time
+	marks                 sync.Map   // core.RatingKey -> tmdbMark
+	unwrittenMu           sync.Mutex // held for map access only
+	unwritten             map[core.RatingKey]unwrittenMark
+	markWrites            *store.Outbox[struct{}, struct{}]
 	startedAt             int64            // unix time of New
 	datesAsked            sync.Map         // movie key -> whether TMDB has answered for its dates since then
 	dashboardTallies      dashboardTallies // guarded by cacheMu
@@ -781,7 +795,7 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 	if err := c.reloadViewerRules(ctx); err != nil {
 		return nil, err
 	}
-	if err := c.reloadOwnerIncludes(ctx); err != nil {
+	if err := errors.Join(c.reloadOwnerIncludes(ctx), c.reloadMarks(ctx)); err != nil {
 		return nil, err
 	}
 	if err := c.rankRatings(ctx); err != nil {
@@ -827,6 +841,7 @@ func (c *Catalog) UpdateConfig(cfg config.Catalog) {
 	c.configUpdateMu.Lock()
 	defer c.configUpdateMu.Unlock()
 	c.cfgMu.Lock()
+	switchChanged := c.cfg.IncludeAdult != cfg.IncludeAdult
 	unchanged := reflect.DeepEqual(c.cfg, cfg)
 	c.cfg = cfg
 	if !unchanged {
@@ -837,6 +852,16 @@ func (c *Catalog) UpdateConfig(cfg config.Catalog) {
 	if unchanged {
 		return
 	}
+	if switchChanged {
+		c.refreshMarks()
+	}
+	c.clearTitleLists()
+}
+func (c *Catalog) clearTitleLists() {
+	c.remoteSearches.reset()
+	c.listSummaryMu.Lock()
+	c.listSummaries = nil
+	c.listSummaryMu.Unlock()
 	c.listMu.Lock()
 	c.listCache = map[string]listEntry{}
 	c.similarCache = nil

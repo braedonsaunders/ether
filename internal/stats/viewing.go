@@ -2,6 +2,7 @@ package stats
 
 import (
 	"cmp"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -303,6 +304,12 @@ func failedBeforePlayback(p core.PlaySession, ended bool, problem string) bool {
 			(ended && p.PlaybackInfoRead && !p.MediaDelivered() && (p.Experience == nil || !p.Experience.PausedOpen)))
 }
 
+// A different explicit Plex version is a new play even if another
+// title is still playing on the device.
+func (v *viewing) changedVersion(pick string) bool {
+	return pick != "" && pick != v.latest.p.VersionPick
+}
+
 func continuesViewing(cur, burst *viewing, p core.PlaySession, begin time.Time, ended bool, problem string) bool {
 	if cur == nil || begin.Before(cur.started.Add(-viewingWindow)) || begin.After(cur.last.Add(viewingWindow)) {
 		return false
@@ -311,7 +318,7 @@ func continuesViewing(cur, burst *viewing, p core.PlaySession, begin time.Time, 
 		// A new explicit pick after the previous source ended is a new play
 		// even if Apple TV didn't send a stop before closing that source.
 		newPick := cur.latest.ended && cur.written && begin.After(cur.last) &&
-			p.VersionPick != "" && p.VersionPick != cur.latest.p.VersionPick
+			cur.changedVersion(p.VersionPick)
 		if newPick || (!cur.plexStoppedAt.IsZero() && begin.After(cur.plexStoppedAt)) {
 			return false
 		}
@@ -377,6 +384,40 @@ func cancellationMatchesRetry(request, canceledAt time.Time) bool {
 // drop the question. That belongs to the play that was watched.
 func (v *viewing) endedAround(request time.Time) bool {
 	return v.advancedPlayback() && !request.Before(v.started) && request.Unix() <= v.last.Unix()
+}
+
+// Plex can make one last short read of the previous episode after the
+// next one starts. Compare the request time, not the end of prepare grace.
+func (vs *viewings) droppedAfterSwitch(prev *viewing, open failedOpen, pick string) bool {
+	k := prev.k
+	if k.protocol != "plex" || k.user <= 0 || !k.key.Valid() || !prev.advancedPlayback() || !prev.latest.ended || prev.changedVersion(pick) {
+		return false
+	}
+	since, waited := open.begin.Sub(prev.last), open.end.Sub(open.begin)
+	if since <= 0 || since > 30*time.Second || waited < 0 || waited >= 2*time.Second {
+		return false
+	}
+	// Neither a native player's synthetic token/peer ID nor the diagnostic
+	// IP fallback establishes that the two requests came from one device.
+	if k.client == "" || strings.HasPrefix(k.client, "native-") {
+		return false
+	}
+	if _, err := netip.ParseAddr(k.client); err == nil {
+		return false
+	}
+	for _, next := range vs.bySession {
+		other := next.k
+		if other.key == k.key || !other.key.Valid() || other.user != k.user || other.client != k.client || other.protocol != k.protocol {
+			continue
+		}
+		if next.started.After(open.begin) || next.latest.ended || next.latest.p.ViewerState != "playing" {
+			continue
+		}
+		if !next.start.picturedAt.IsZero() && !next.start.picturedAt.After(open.begin) {
+			return true
+		}
+	}
+	return false
 }
 
 func (v *viewing) endedPart(id string) bool {
@@ -548,7 +589,7 @@ func (vs *viewings) observe(p core.PlaySession, now time.Time, ended bool, probl
 		}
 		vs.detachCanceledProbe(sessionID)
 		retry := vs.byKey[k]
-		if retry != nil && retry.endedAround(open.begin) {
+		if retry != nil && (retry.endedAround(open.begin) || vs.droppedAfterSwitch(retry, open, p.VersionPick)) {
 			return playSnapshot{}, "", nil, false
 		}
 		retryMatches := retry != nil && cancellationMatchesRetry(cmp.Or(retry.start.requestedAt, retry.started), at)
@@ -835,11 +876,12 @@ func (vs *viewings) observe(p core.PlaySession, now time.Time, ended bool, probl
 		(row.Client.Protocol == "stremio" || row.Client.Protocol == "xtream") {
 		r.delivery = &viewingDelivery{id: row.ID, viewer: row.UserID, key: row.Key, protocol: row.Client.Protocol, started: row.StartedAt}
 	}
-	// Keep only the session fields the SQL writer reads. Media and live
-	// provider facts above are captured before their source can change.
+	// Keep the version choice for later opens and the fields the SQL writer
+	// reads. Capture media and provider facts before their source can change.
 	r.p = core.PlaySession{
 		ID: row.ID, UserID: row.UserID, Key: row.Key, ClientID: row.ClientID,
 		Username: row.Username, TitleName: row.TitleName, StartedAt: row.StartedAt,
+		VersionPick:     row.VersionPick,
 		ViewerState:     row.ViewerState,
 		AttemptOutcome:  row.AttemptOutcome,
 		DeliveredOutput: row.DeliveredOutput,
@@ -850,7 +892,7 @@ func (vs *viewings) observe(p core.PlaySession, now time.Time, ended bool, probl
 		BytesServed:      row.BytesServed, Failovers: row.Failovers, DownFailovers: row.DownFailovers,
 		Info: core.MediaInfo{Duration: row.Info.Duration}, Origin: row.Origin, SourceIndexer: row.SourceIndexer,
 		Client: core.ClientCaps{
-			ClientID: row.Client.ClientID, Device: row.Client.Device, DeviceName: row.Client.DeviceName,
+			ClientID: row.Client.ClientID, App: row.Client.App, Device: row.Client.Device, DeviceName: row.Client.DeviceName,
 			Product: row.Client.Product, Platform: row.Client.Platform, Protocol: row.Client.Protocol,
 			Model: row.Client.Model, ClientIP: row.Client.ClientIP,
 		},

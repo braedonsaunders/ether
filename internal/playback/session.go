@@ -54,7 +54,6 @@ type generation struct {
 	probeRangeReads      atomic.Pointer[probeRangeReads]
 	filePlaybackFailure  atomic.Pointer[string]
 	loopbackFailure      atomic.Pointer[string]
-	fileFailureKey       string
 	restartAudioStream   *int // selected on an unpublished down-failover generation
 	usenetUsed           atomic.Bool
 	usenetReadUntil      atomic.Int64
@@ -74,6 +73,7 @@ type generation struct {
 	preview              previewSpans
 	hevcCopyMu           sync.Mutex
 	hevcCopy             *hevcCopyView
+	keepTracks           map[string]*hevcCopyView // by kept track list; nil serves the file as it is
 	zeroSeekCluster      int64
 	observation          core.PlaybackSourceObservation
 	reads                pendingSourceReads
@@ -91,7 +91,8 @@ type generation struct {
 	finishSource         func(error)
 	res                  *core.Resolution
 	info                 core.MediaInfo
-	pluginAudioHeader    bool // prepared from verified audio headers for original-file delivery
+	previewMediaVersion  atomic.Uint64 // changes when an ahead preview’s media snapshot changes
+	pluginAudioHeader    bool          // prepared from verified audio headers for original-file delivery
 	audioFallback        *core.AudioFallbackTracks
 	tmap                 TimeMap
 
@@ -106,12 +107,14 @@ type generation struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
 
-	deliveryVerdict playbackDeliveryVerdict
-	downloadFailure sync.Once // marks the release unhealthy once per generation
-	deferredHealth  sync.Once
+	reportedRecovery atomic.Bool
+	downloadFailure  sync.Once // marks the release unhealthy once per generation
+	deferredHealth   sync.Once
 	// articleMissing records that a read hit core.ErrArticleMissing.
 	articleMissing         atomic.Bool
 	deadRead               atomic.Pointer[sourceRead] // most recent hard stall
+	awayRead               atomic.Pointer[sourceRead] // most recent read that waits for a news server that is away
+	awayAt                 atomic.Int64               // when one last did
 	deadReadAttempt        atomic.Pointer[sourceRead] // most recent attempted recovery
 	backgroundFailover     atomic.Bool                // at most one recovery worker for this source
 	refusalLooked          atomic.Int64               // when another copy was looked for because of a refusal
@@ -165,11 +168,22 @@ func (g *generation) release() {
 	}
 }
 
-// retire stops new reads and closes the source when the last read ends.
-func (g *generation) retire() {
+// stopFetching leaves file ownership with in-flight reads. A cache call
+// that cannot be canceled must not keep an idle provider fetching.
+func (g *generation) stopFetching() {
 	if g.cancel != nil {
 		g.cancel()
 	}
+	if shared, ok := g.share.(*sharedSource); ok {
+		shared.stopFetching()
+		return
+	}
+	stopMediaSourceFetching(g.src)
+}
+
+// retire stops new reads and closes the source when the last read ends.
+func (g *generation) retire() {
+	g.stopFetching()
 	g.mu.Lock()
 	if g.retired {
 		g.mu.Unlock()
@@ -226,6 +240,7 @@ func (g *generation) setIndex(points []IndexPoint, source core.KeyframeIndexSour
 	} else {
 		g.info.KeyframesSource = ""
 	}
+	g.previewMediaVersion.Add(1)
 	g.mu.Unlock()
 }
 
@@ -258,6 +273,7 @@ func (g *generation) publishInfo(info core.MediaInfo, observation core.PlaybackS
 	g.info = info
 	g.observation = observation
 	g.tmap = tmap
+	g.previewMediaVersion.Add(1)
 	g.mu.Unlock()
 }
 
@@ -278,6 +294,7 @@ func (s *session) resetTriedForNewPlayLocked() {
 		s.preferenceFailed = true
 	}
 	s.tried, s.downTried, s.slowSourceTried = nil, nil, nil
+	s.openFailures, s.brokenAt = nil, time.Time{}
 	s.downMisses, s.stallDownAttempts = 0, 0
 	s.clientLinkStalls = 0
 	if s.cur != nil {
@@ -332,7 +349,7 @@ type session struct {
 	viewerAt              time.Time
 	viewerState           string
 	viewing               viewingClock          // guarded by mu
-	outputViewing         outputViewingClock    // guarded by mu
+	outputViewing         viewingClock          // guarded by mu
 	choiceStartSet        bool                  // guarded by mu; tracks real-play duration on an explicit version
 	choiceLastPos         time.Duration         // guarded by mu
 	choicePlayed          time.Duration         // guarded by mu
@@ -417,6 +434,7 @@ type session struct {
 	mediaBytes     atomic.Int64 // client-facing media bytes delivered (excludes ffmpeg loopback / background probes)
 	directRangeEnd atomic.Int64 // highest delivered byte offset on direct-play media ranges (-1 = none yet)
 	activeReads    atomic.Int32
+	asked          filmRequests // what the app has asked for
 	startupRanges  atomic.Uint32
 	rate           rateMeter
 
@@ -443,6 +461,8 @@ type session struct {
 	cur                  *generation
 	virtualGen           *generation // generation whose layout virtual mirrors
 	gens                 int
+	openFailures         map[string]bool // failed opens in this play, guarded by mu
+	brokenAt             time.Time       // first failure in the current group
 	tried                []string
 	preference           string // owner's preferred release when the session opened
 	preferenceFailed     bool   // the session tried the preference and fell back; survives unpause
@@ -837,9 +857,8 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 	}
 	caps.NoVideoTranscode = s.noVideoTranscodeActive()
 	ps := &core.PlaySession{
-		ObservedAudioEffects:       s.observedAudioEffects,
-		StartupMediaServed:         s.startupMediaServedLocked(),
-		StartupDeliveryInterrupted: s.startupDeliveryInterrupted,
+		ObservedAudioEffects: s.observedAudioEffects,
+		StartupMediaServed:   s.startupMediaServedLocked(),
 
 		PreparedOnly:      s.preparedOnly,
 		IndependentRead:   s.ident.staticRead || s.ident.discNavigation,
@@ -879,6 +898,10 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 		SourceRedirectAbandoned: s.redirect.host != "" && !s.redirect.confirmed && s.redirect.relay,
 	}
 	ps.RestartBitrateKbps = s.directRestartBitrate
+	ps.PluginName = caps.PluginName
+	if s.title != nil {
+		ps.MediaClass = s.title.MediaClass
+	}
 	ps.ReplacementRestartHeight = s.replacementRestartHeight
 	if s.requiresRemux && s.cur != nil {
 		ps.RestartAudioStream = s.cur.restartAudioStream
@@ -895,7 +918,6 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 	}
 	ps.Watched, ps.PlayedTo = s.viewing.watched, s.viewing.reached
 	ps.OutputWatched = s.outputViewing.watched
-	ps.OutputConfirmedAt = s.outputViewing.confirmedAt
 	ps.PlaybackInfoRead = s.playbackInfoRead
 	if !caps.NoPlaybackTelemetry {
 		ps.Experience = s.exp.snapshot(now)

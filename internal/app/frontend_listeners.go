@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/mediacheck"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/startup"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/textclip"
@@ -57,7 +59,8 @@ type frontendListeners struct {
 	ephemeralPorts       bool
 	// listen, when set, opens dedicated listeners in place of net.Listen
 	// (Options.fixtureListen).
-	listen func(network, address string) (net.Listener, error)
+	listen   func(network, address string) (net.Listener, error)
+	waitPort func(context.Context, time.Duration) bool
 	// keep, when set, keeps the ports bound across an in-place App swap.
 	keep *listenerKeeper
 }
@@ -74,10 +77,19 @@ type runningFrontend struct {
 	sharedPrefixes          []string
 	dedicatedSharedPrefixes []string
 	sharedDiscovery         bool
+	bindError               string
+	cancelPortRetry         context.CancelFunc
+	portRetryDone           chan struct{}
+}
+
+type frontendPort struct {
+	address, prefix string
+	server          *http.Server
+	bindErr         error
 }
 
 func newFrontendListeners(r *frontend.Registry) *frontendListeners {
-	return &frontendListeners{registry: r, running: make(map[frontend.Protocol]*runningFrontend), failures: make(map[frontend.Protocol]string), observed: newObservedAddresses()}
+	return &frontendListeners{registry: r, running: make(map[frontend.Protocol]*runningFrontend), failures: make(map[frontend.Protocol]string), observed: newObservedAddresses(), waitPort: waitForFrontendPort}
 }
 func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) error {
 	m.opMu.Lock()
@@ -109,6 +121,7 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 		}
 		_ = m.registry.Unmount(context.Background(), id)
 	}
+	var ports []frontendPort
 	for _, spec := range inst.Listeners() {
 		if strings.HasPrefix(string(id), "plugin:") {
 			if err = builtinfrontends.ValidateAdapterPrefix(spec.PathPrefix); err != nil {
@@ -159,33 +172,6 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 		if m.ephemeralPorts {
 			spec.Address = "127.0.0.1:0"
 		}
-		var ln net.Listener
-		bind := net.Listen
-		if m.listen != nil {
-			bind = m.listen
-		}
-		if m.keep != nil {
-			address := spec.Address
-			ln, err = m.keep.listen(id, address, func() (net.Listener, error) { return listenFrontendWith(id, address, bind) })
-		} else {
-			ln, err = listenFrontendWith(id, spec.Address, bind)
-		}
-		if err != nil {
-			break
-		}
-		run.listeners = append(run.listeners, ln)
-		run.prefixes = append(run.prefixes, spec.PathPrefix)
-		_, requestedPort, requestedErr := net.SplitHostPort(spec.Address)
-		_, actualPort, actualErr := net.SplitHostPort(ln.Addr().String())
-		if requestedErr == nil && actualErr == nil && requestedPort != "0" && requestedPort != actualPort {
-			reqNum, reqParseErr := strconv.Atoi(requestedPort)
-			actNum, actParseErr := strconv.Atoi(actualPort)
-			if reqParseErr == nil && actParseErr == nil {
-				run.busyPort = reqNum
-				run.actualPort = actNum
-				run.busyPortHolder = lookupPortHolder(reqNum)
-			}
-		}
 		mountPrefix := strings.TrimSuffix(spec.PathPrefix, "/")
 		if mountPrefix == "/" {
 			mountPrefix = ""
@@ -235,7 +221,23 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 				m.databaseOutage.Serve(next, w, r)
 			})
 		}
-		run.servers = append(run.servers, &http.Server{Handler: readClosingPOSTBody(handler), ConnContext: sockerr.WithConn, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second})
+		ports = append(ports, frontendPort{address: spec.Address, prefix: spec.PathPrefix,
+			server: &http.Server{Handler: readClosingPOSTBody(handler), ConnContext: sockerr.WithConn, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second}})
+	}
+	var pending []frontendPort
+	if err == nil {
+		for _, port := range ports {
+			ln, bindErr := m.bindPort(ctx, id, port.address)
+			if bindErr == nil {
+				m.addBoundPort(run, port, ln)
+			} else if len(run.sharedPrefixes) == 0 || ctx.Err() != nil {
+				err = bindErr
+				break
+			} else {
+				port.bindErr = bindErr
+				pending = append(pending, port)
+			}
+		}
 	}
 	if err == nil {
 		for _, a := range inst.Discovery() {
@@ -259,25 +261,136 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 	}
 	responder, hasDiscovery := inst.(frontend.DiscoveryResponder)
 	run.sharedDiscovery = hasDiscovery && m.discovery != nil && m.discoveryEndpoint != nil
+	entry := discoveryEntry{responder: responder, endpoint: m.discoveryEndpoint}
+	var retryCtx context.Context
+	if len(pending) > 0 {
+		run.bindError = portBindError(pending)
+		retryCtx, run.cancelPortRetry = context.WithCancel(ctx)
+		run.portRetryDone = make(chan struct{})
+		if m.log != nil {
+			m.log.Warn("App's dedicated port is unavailable; main port still serves the app", "frontend", id, "error", run.bindError)
+		}
+	}
 	m.mu.Lock()
 	delete(m.failures, id)
 	m.running[id] = run
 	m.mu.Unlock()
-	if run.sharedDiscovery {
-		_ = m.discovery.add(id, discoveryEntry{responder: responder, endpoint: m.discoveryEndpoint})
-	}
 	for i, srv := range run.servers {
-		ln := run.listeners[i]
-		go func() {
-			err := srv.Serve(ln)
-			if err != nil && !errors.Is(err, http.ErrServerClosed) {
-				m.mu.Lock()
-				m.failures[id] = err.Error()
-				m.mu.Unlock()
-			}
-		}()
+		m.servePort(id, run, srv, run.listeners[i])
+	}
+	if len(pending) > 0 {
+		go m.retryPorts(retryCtx, id, run, pending, entry)
+	} else if run.sharedDiscovery {
+		_ = m.discovery.add(id, entry)
 	}
 	return nil
+}
+
+func (m *frontendListeners) bindPort(ctx context.Context, id frontend.Protocol, address string) (net.Listener, error) {
+	var lc net.ListenConfig
+	bind := func(network, address string) (net.Listener, error) { return lc.Listen(ctx, network, address) }
+	if m.listen != nil {
+		bind = m.listen
+	}
+	open := func() (net.Listener, error) {
+		return listenFrontendWith(id, address, bind)
+	}
+	if m.keep != nil {
+		return m.keep.listen(id, address, open)
+	}
+	return open()
+}
+
+func (m *frontendListeners) addBoundPort(run *runningFrontend, port frontendPort, ln net.Listener) {
+	var requested, actual int
+	var holder string
+	_, requestedPort, requestedErr := net.SplitHostPort(port.address)
+	_, actualPort, actualErr := net.SplitHostPort(ln.Addr().String())
+	if requestedErr == nil && actualErr == nil && requestedPort != "0" && requestedPort != actualPort {
+		requested, _ = strconv.Atoi(requestedPort)
+		actual, _ = strconv.Atoi(actualPort)
+		if requested > 0 && actual > 0 {
+			holder = lookupPortHolder(requested)
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	run.servers = append(run.servers, port.server)
+	run.listeners = append(run.listeners, ln)
+	run.prefixes = append(run.prefixes, port.prefix)
+	if requested > 0 && actual > 0 {
+		run.busyPort, run.actualPort, run.busyPortHolder = requested, actual, holder
+	}
+}
+
+func (m *frontendListeners) servePort(id frontend.Protocol, run *runningFrontend, srv *http.Server, ln net.Listener) {
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			m.mu.Lock()
+			if m.running[id] == run {
+				m.failures[id] = err.Error()
+			}
+			m.mu.Unlock()
+		}
+	}()
+}
+
+func portBindError(ports []frontendPort) string {
+	var errs []error
+	for _, port := range ports {
+		errs = append(errs, fmt.Errorf("dedicated port %s: %w", port.address, port.bindErr))
+	}
+	if err := errors.Join(errs...); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+func waitForFrontendPort(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (m *frontendListeners) retryPorts(ctx context.Context, id frontend.Protocol, run *runningFrontend, pending []frontendPort, entry discoveryEntry) {
+	defer close(run.portRetryDone)
+	for delay := 15 * time.Second; m.waitPort(ctx, delay); delay = min(2*delay, time.Minute) {
+		next := pending[:0]
+		for _, port := range pending {
+			ln, err := m.bindPort(ctx, id, port.address)
+			if ctx.Err() != nil {
+				if ln != nil {
+					_ = ln.Close()
+				}
+				return
+			}
+			if err != nil {
+				port.bindErr = err
+				next = append(next, port)
+				continue
+			}
+			m.addBoundPort(run, port, ln)
+			m.servePort(id, run, port.server, ln)
+		}
+		pending = next
+		if len(pending) == 0 && run.sharedDiscovery {
+			_ = m.discovery.add(id, entry)
+		}
+		m.mu.Lock()
+		run.bindError = portBindError(pending)
+		m.mu.Unlock()
+		if len(pending) == 0 {
+			if m.log != nil {
+				m.log.Info("App's dedicated port is available", "frontend", id)
+			}
+			return
+		}
+	}
 }
 
 // sharedHandler chooses the longest mounted path, leaving the owner console
@@ -385,6 +498,10 @@ func (m *frontendListeners) stop(ctx context.Context, id frontend.Protocol) erro
 	if !ok {
 		return nil
 	}
+	if run.cancelPortRetry != nil {
+		run.cancelPortRetry()
+		<-run.portRetryDone
+	}
 	run.unauthorized.Close()
 	if run.sharedDiscovery && m.discovery != nil {
 		m.discovery.remove(id)
@@ -399,6 +516,9 @@ func (m *frontendListeners) stop(ctx context.Context, id frontend.Protocol) erro
 			errs = append(errs, err)
 			_ = srv.Close()
 		}
+	}
+	for _, ln := range run.listeners {
+		_ = ln.Close()
 	}
 	for _, a := range run.announcers {
 		if err := a.Close(); err != nil {
@@ -418,6 +538,13 @@ func (m *frontendListeners) status(ctx context.Context, id frontend.Protocol) fr
 	m.mu.Lock()
 	run := m.running[id]
 	failure := m.failures[id]
+	if run != nil {
+		snapshot := *run
+		run = &snapshot
+		if run.bindError != "" {
+			failure = run.bindError
+		}
+	}
 	m.mu.Unlock()
 	var st frontend.Status
 	if inst, ok := m.registry.Instance(id); ok {
@@ -616,6 +743,8 @@ func connectionURLs(address, prefix string, interfaces []net.Addr) []string {
 	return out
 }
 
+type catalogueRevisionQuestion struct{}
+
 func withCatalogueRevision(next http.Handler, prepare func(context.Context) (context.Context, error)) http.Handler {
 	if prepare == nil {
 		return next
@@ -625,7 +754,20 @@ func withCatalogueRevision(next http.Handler, prepare func(context.Context) (con
 			next.ServeHTTP(w, r)
 			return
 		}
-		ctx, err := prepare(r.Context())
+		ctx := r.Context()
+		var err error
+		if mediacheck.Marked(ctx) {
+			// A piece of a running play doesn't stand still for this one either.
+			if !reqmemo.Active(ctx) {
+				ctx = reqmemo.With(ctx)
+			}
+			err = mediacheck.Check(ctx, catalogueRevisionQuestion{}, func(ctx context.Context) error {
+				_, err := prepare(ctx)
+				return err
+			})
+		} else {
+			ctx, err = prepare(ctx)
+		}
 		if err != nil {
 			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 			return
@@ -801,9 +943,12 @@ func (m *frontendListeners) observeTraffic(id frontend.Protocol, mountPrefix str
 // buffering successful media responses.
 type statusReasonWriter struct {
 	http.ResponseWriter
-	code int
-	body []byte
+	code         int
+	body         []byte
+	playbackMiss string
 }
+
+func (w *statusReasonWriter) SetPlaybackMiss(reason string) { w.playbackMiss = reason }
 
 func (w *statusReasonWriter) WriteHeader(code int) {
 	w.code = code
@@ -843,6 +988,9 @@ func (w *statusReasonWriter) Flush() {
 }
 
 func (w *statusReasonWriter) reason() string {
+	if w.code == http.StatusNotFound && w.playbackMiss != "" {
+		return w.playbackMiss
+	}
 	s := strings.TrimSpace(string(w.body))
 	if i := strings.IndexByte(s, '\n'); i >= 0 {
 		s = s[:i]

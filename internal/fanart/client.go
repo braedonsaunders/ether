@@ -9,13 +9,13 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/httpclient"
+	"github.com/braedonsaunders/ether/internal/keypause"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/retryafter"
 )
@@ -62,7 +62,8 @@ type transport struct {
 	inFlight chan struct{}
 	dispatch chan struct{}
 	next     time.Time // guarded by dispatch
-	cooldown atomic.Int64
+
+	pauses keypause.Pauses
 }
 
 var upstream = newTransport()
@@ -73,15 +74,15 @@ func newTransport() *transport {
 	return &transport{http: c, inFlight: make(chan struct{}, 4), dispatch: make(chan struct{}, 1)}
 }
 
-func (t *transport) pace(ctx context.Context) error {
+func (t *transport) pace(ctx context.Context, fp keypause.Key) error {
 	select {
 	case t.dispatch <- struct{}{}:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 	defer func() { <-t.dispatch }()
-	if t.cooldown.Load() > time.Now().Unix() {
-		return ErrRateLimited
+	if err := t.pauses.Check(ctx, fp); err != nil {
+		return err
 	}
 	if delay := time.Until(t.next); delay > 0 {
 		timer := time.NewTimer(delay)
@@ -92,8 +93,8 @@ func (t *transport) pace(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-	if t.cooldown.Load() > time.Now().Unix() {
-		return ErrRateLimited
+	if err := t.pauses.Check(ctx, fp); err != nil {
+		return err
 	}
 	t.next = time.Now().Add(100 * time.Millisecond)
 	return nil
@@ -118,15 +119,21 @@ func (t *transport) get(ctx context.Context, path, key string, project bool) ([]
 	} else {
 		req.Header.Set("client-key", key)
 	}
+	fp := keypause.For(key)
+	if err := t.pauses.Check(ctx, fp); err != nil {
+		return nil, err
+	}
 	select {
 	case t.inFlight <- struct{}{}:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 	defer func() { <-t.inFlight }()
-	if err := t.pace(ctx); err != nil {
+
+	if err := t.pace(ctx, fp); err != nil {
 		return nil, err
 	}
+	sent := time.Now()
 	res, err := t.http.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -138,21 +145,22 @@ func (t *transport) get(ctx context.Context, path, key string, project bool) ([]
 	switch res.StatusCode {
 	case http.StatusOK:
 	case http.StatusUnauthorized, http.StatusForbidden:
+		if res.StatusCode == http.StatusUnauthorized {
+			t.pauses.Refused(fp, sent, ErrUnauthorized)
+		}
 		return nil, ErrUnauthorized
 	case http.StatusNotFound:
+		t.pauses.Accepted(fp, sent)
 		return nil, core.ErrNotFound
 	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
 		if res.StatusCode == http.StatusServiceUnavailable && res.Header.Get("Retry-After") == "" {
 			return nil, ErrUnavailable
 		}
-		now := time.Now()
-		delay, ok := retryafter.Parse(res.Header.Get("Retry-After"), now, 0)
+		delay, ok := retryafter.Parse(res.Header.Get("Retry-After"), time.Now(), 0)
 		if !ok {
 			delay = time.Minute
 		}
-		until := now.Add(max(time.Second, delay)).Unix() + 1
-		for old := t.cooldown.Load(); until > old && !t.cooldown.CompareAndSwap(old, until); old = t.cooldown.Load() {
-		}
+		t.pauses.Wait(fp, delay, ErrRateLimited)
 		return nil, ErrRateLimited
 	default:
 		return nil, ErrUnavailable
@@ -161,6 +169,7 @@ func (t *transport) get(ctx context.Context, path, key string, project bool) ([]
 	if err != nil || len(raw) > maxResponse || !json.Valid(raw) {
 		return nil, ErrInvalidResponse
 	}
+	t.pauses.Accepted(fp, sent)
 	return raw, nil
 }
 
@@ -221,7 +230,7 @@ func testWith(ctx context.Context, t *transport, key string, project bool) error
 	if key == "" {
 		return ErrKeyRequired
 	}
-	raw, err := t.get(ctx, "/movies/603", key, project)
+	raw, err := t.get(keypause.Testing(ctx), "/movies/603", key, project)
 	if err != nil {
 		if errors.Is(err, core.ErrNotFound) {
 			return ErrUnavailable

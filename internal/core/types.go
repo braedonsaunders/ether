@@ -618,10 +618,26 @@ func (e *RequiredAudioLanguageError) Unwrap() error { return ErrNotAvailable }
 // concurrent connection limit has been reached.
 type ProviderConnectionCapError struct {
 	Provider string
-	Max      int
+	Max      int // for LinesProvider the provider's own figures, where it gave them
 	InUse    int
 	Cause    error
+	// Taken says who says that no connection is free. The verdict is the same for
+	// all of them; what people are told is not.
+	Taken LinesTaken
+	// Watching names who watches what on every connection, as far as the viewer
+	// who is told may know it; empty otherwise.
+	Watching []string
 }
+
+// LinesTaken is who says that a live provider has no connection free.
+type LinesTaken int
+
+const (
+	LinesUnsaid   LinesTaken = iota // nothing more is known
+	LinesHere                       // this server's own streams take them all
+	LinesProvider                   // the provider says so
+	LinesRefused                    // it refused while another stream ran or had just ended: perhaps a limit
+)
 
 func (e *ProviderConnectionCapError) Error() string {
 	if e == nil {
@@ -630,6 +646,12 @@ func (e *ProviderConnectionCapError) Error() string {
 	name := strings.TrimSpace(e.Provider)
 	if name == "" {
 		name = "Your provider"
+	}
+	switch e.Taken {
+	case LinesProvider:
+		return fmt.Sprintf("%s says all its connections are in use", name)
+	case LinesRefused:
+		return fmt.Sprintf("%s refused the channel while another stream was running or had just ended", name)
 	}
 	if e.Max == 1 {
 		return fmt.Sprintf("%s allows 1 connection", name)
@@ -857,6 +879,8 @@ func embeddedImageSubtitleFormat(codec string) string {
 }
 
 type ClientCaps struct {
+	// PluginName is the installed app's display name for owner Activity.
+	PluginName string `json:"-"`
 	// RestartSourceID carries an authenticated delivery binding's previous
 	// source ID into local playback accounting.
 	RestartSourceID string `json:"-"`
@@ -958,8 +982,14 @@ type ClientCaps struct {
 	Model           string                    `json:"model,omitempty"` // X-Plex-Model, e.g. "AppleTV5,3"; recorded for display
 	ClientID        string                    `json:"clientId"`        // X-Plex-Client-Identifier
 	Version         string                    `json:"version"`
-	MultiviewGroup  string                    `json:"multiviewGroup,omitempty"`
-	MultiviewTile   int                       `json:"multiviewTile,omitempty"`
+	// App names the list or sign-in of an app that doesn't say which device it is. ClientID
+	// then tells the players of that list apart; the device list and the history show
+	// App. AppLimit is how many streams the list itself may have at once; 0 is no limit
+	// beyond its viewer's.
+	App            string `json:"app,omitempty"`
+	AppLimit       int    `json:"appLimit,omitempty"`
+	MultiviewGroup string `json:"multiviewGroup,omitempty"`
+	MultiviewTile  int    `json:"multiviewTile,omitempty"`
 
 	// PreferredSourceHeight softly favors a known HD source for a new quality
 	// request. It never constrains eligibility or replaces an active source.
@@ -1084,7 +1114,7 @@ func IsSurroundAudioCodec(c string) bool {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(c)) {
-	case "ac3", "dts", "dtshd", "dts-hd", "dtshd_ma", "dca", "dca-ma", "truehd", "mlp":
+	case "ac3", "dts", "dtshd", "dts-hd", "dts_hd", "dtshd_ma", "dca", "dca-ma", "truehd", "mlp":
 		return true
 	}
 	return false
@@ -1145,6 +1175,14 @@ func (c ClientCaps) DeliveryVideoCodecs() []string {
 func (c ClientCaps) SupportsVideo(codec string) bool {
 	if codec == "av1" || codec == "av01" {
 		return contains(c.VideoCodecs, "av1") || contains(c.VideoCodecs, "av01")
+	}
+	// Release names say "mpeg2" and "xvid"; players and probes say "mpeg2video"
+	// and "mpeg4". XviD is one MPEG-4 Part 2 encoder, so only that way round.
+	switch codec {
+	case "mpeg2", "mpeg2video":
+		return contains(c.VideoCodecs, "mpeg2") || contains(c.VideoCodecs, "mpeg2video")
+	case "xvid":
+		return contains(c.VideoCodecs, "xvid") || contains(c.VideoCodecs, "mpeg4")
 	}
 	return contains(c.VideoCodecs, codec)
 }
@@ -1209,13 +1247,13 @@ func canonicalAudioCodec(codec string) string {
 	switch s {
 	case "mp4a":
 		return "aac"
-	case "eac3", "ec3", "ec-3", "e-ac3", "e-ac-3", "eac3-joc":
+	case "eac3", "ec3", "ec-3", "e-ac3", "e-ac-3", "eac3-joc", "eac3_joc":
 		return "eac3"
 	case "ac-3":
 		return "ac3"
 	case "dca":
 		return "dts"
-	case "dts-hd", "dtshd_ma", "dca-ma":
+	case "dts-hd", "dts_hd", "dtshd_ma", "dca-ma":
 		return "dtshd"
 	case "mlp":
 		return "truehd"
@@ -1267,6 +1305,27 @@ func (e *ViewerStreamLimitError) Error() string {
 }
 
 func (e *ViewerStreamLimitError) Unwrap() error { return ErrStreamLimit }
+
+// RecordingHoldsError is a refusal whose reason is a recording that runs. It isn't ended
+// for somebody who presses.
+type RecordingHoldsError struct {
+	Holds RecordingPlace
+	Cause error
+}
+
+// RecordingPlace is what a recording has that somebody else would need.
+type RecordingPlace string
+
+const (
+	RecordingLine    RecordingPlace = "line"    // a connection of the TV source
+	RecordingEncoder RecordingPlace = "encoder" // a place for converting video
+	RecordingStream  RecordingPlace = "stream"  // one of its viewer's streams
+)
+
+func (e *RecordingHoldsError) Error() string {
+	return "a running recording has the " + string(e.Holds) + ": " + e.Cause.Error()
+}
+func (e *RecordingHoldsError) Unwrap() error { return e.Cause }
 
 // ServerStreamLimitError identifies a refusal by the server's concurrent
 // stream cap. It also matches ErrStreamLimit for generic admission handling.

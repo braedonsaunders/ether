@@ -57,6 +57,8 @@ describe("resolveRouteTitle", () => {
     expect(titleFor("/sources/statistics")).toBe("Sources · Statistics — Home");
     expect(titleFor("/releases/rules")).toBe("Releases · Rules — Home");
     expect(titleFor("/cache")).toBe("Cache — Home");
+    expect(titleFor("/cache/libraries")).toBe("Cache · Libraries — Home");
+    expect(titleFor("/cache/releases")).toBe("Cache · Releases — Home");
     expect(titleFor("/cache/explorer")).toBe("Cache · Explorer — Home");
     expect(titleFor("/playback/devices/seen")).toBe(
       "Playback · App compatibility · Seen devices — Home",
@@ -87,7 +89,9 @@ describe("resolveRouteTitle", () => {
     expect(titleFor("/p/dev.example/wrapped")).toBe("Ether Wrapped — Home");
     expect(titleFor("/p/other.plugin/custom")).toBe("custom — Home");
     expect(titleFor("/setup")).toBe("Setup — Home");
-    expect(titleFor("/me")).toBe("Viewer portal — Home");
+    expect(titleFor("/me")).toBe("Sign in — Home");
+    expect(titleFor("/me", "?code=ABC123")).toBe("Approve a TV — Home");
+    expect(titleFor("/me/activity")).toBe("Viewer portal — Home");
     expect(titleFor("/mcp/authorize")).toBe("Connect an AI app — Home");
     expect(titleFor("/does-not-exist")).toBe("Not found — Home");
     expect(titleFor("/does-not-exist", "", true)).toBe("Home");

@@ -56,7 +56,7 @@ func (t *Thumbnails) extractSeekSheet(ctx context.Context, src core.TrickplaySou
 	ctx, cancel := context.WithTimeout(ctx, min(t.frameTimeout, t.seekSheetTimeout))
 	defer cancel()
 	if t.waitForPlayback != nil {
-		ready, release, err := t.waitForPlayback(ctx)
+		ready, release, err := t.waitForPreviewPlayback(ctx, src)
 		if err != nil {
 			return 0
 		}

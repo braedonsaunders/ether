@@ -76,6 +76,9 @@ func (m *Manager) resumedVersion(ctx context.Context, user *core.User, key core.
 	if err != nil || rp == nil || rp.Release.ID == "" || rp.payloadHash() == "" || m.releaseNeedsStallVerification(key, rp.Release.ID) {
 		return core.MediaInfo{}, core.Release{}, "", false
 	}
+	if m.autoMovedOn(ctx, user, key, caps, rp) {
+		return core.MediaInfo{}, core.Release{}, "", false
+	}
 	facts := m.persistedProbeInfoHash(ctx, user.ID, key, rp.Release.ID, rp.payloadHash())
 	if facts == nil || facts.releaseID != rp.Release.ID || facts.info.Estimated || !facts.info.HasPlayableMedia() || len(facts.info.Streams) == 0 {
 		// Check active/prepared sessions for this viewer + title + release as well.

@@ -515,6 +515,7 @@ func openVolumeRef(ctx context.Context, v core.VolumeRef, deps Deps) (ByteSource
 		MIME:                  "application/octet-stream",
 		Client:                deps.HTTP,
 		AllowHost:             deps.AllowHost,
+		AuthorizeURL:          deps.AuthorizeURL,
 		Backoff:               deps.Backoff,
 	})
 	if err == nil {

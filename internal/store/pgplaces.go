@@ -184,10 +184,11 @@ func (l *pgPlace) closeConn(conn *stdlib.Conn) error {
 // stay taken. Behind a pooler such as PgBouncer the number of a process is the pooler's
 // own; PostgreSQL doesn't know it, and the place is free after the time that pgx takes.
 type pgWatch struct {
-	log  *slog.Logger
-	wake chan struct{}
-	stop chan struct{}
-	end  sync.Once
+	log      *slog.Logger
+	readMode *pgReadMode
+	wake     chan struct{}
+	stop     chan struct{}
+	end      sync.Once
 	// connect opens a connection to ask on; asks is run's own.
 	connect func(context.Context) (pgAsker, error)
 	asks    pgAsker
@@ -227,7 +228,7 @@ func newPGWatch(cfg *pgx.ConnConfig, log *slog.Logger) *pgWatch {
 		log = slog.Default()
 	}
 	var few atomic.Bool
-	return &pgWatch{log: log, lost: map[pgProc]bool{}, said: map[string]time.Time{}, wake: make(chan struct{}, 1), stop: make(chan struct{}), held: map[*pgPlace]pgHeld{},
+	return &pgWatch{log: log, readMode: &pgReadMode{log: log}, lost: map[pgProc]bool{}, said: map[string]time.Time{}, wake: make(chan struct{}, 1), stop: make(chan struct{}), held: map[*pgPlace]pgHeld{},
 		connect: func(ctx context.Context) (pgAsker, error) {
 			conn, err := pgx.ConnectConfig(ctx, cfg)
 			if err != nil {

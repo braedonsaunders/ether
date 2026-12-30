@@ -353,7 +353,9 @@ func openTestPostgres(ctx context.Context, cfg *pgx.ConnConfig, dropped func() e
 		}
 		return err
 	}
-	db = sql.OpenDB(newPGConnector(conf, drop, stdlib.OptionBeforeConnect(commits.configure)))
+	connector := newPGConnector(conf, drop, stdlib.OptionBeforeConnect(commits.configure))
+	commits.readMode = connector.readMode
+	db = sql.OpenDB(connector)
 	// Keep the footprint small: tests that never Close their DB must not
 	// exhaust the server's connections, so idle ones are reaped quickly.
 	db.SetMaxOpenConns(4)

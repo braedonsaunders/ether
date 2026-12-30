@@ -745,3 +745,36 @@ func clearIdentityVariants(cands []candidate) []candidate {
 	}
 	return out
 }
+
+// maxTargetEpisodeTitles bounds the sibling names carried on a release target.
+const maxTargetEpisodeTitles = 512
+
+// otherEpisodeTitles lists stored names of the series' other episodes,
+// without names shared with t, for open-time file checks.
+func (f localIdentity) otherEpisodeTitles(t *core.Title) []string {
+	if t == nil || f.StoredTitles == nil {
+		return nil
+	}
+	own := f.StoredTitles[t.Key]
+	out := []string{}
+	add := func(title string) {
+		if title != "" && len(out) <= maxTargetEpisodeTitles && title != t.Title && !slices.Contains(own, title) && !slices.Contains(out, title) {
+			out = append(out, title)
+		}
+	}
+	for _, n := range slices.Sorted(maps.Keys(f.Episodes)) {
+		add(f.Episodes[n])
+	}
+	for _, key := range slices.Sorted(maps.Keys(f.StoredTitles)) {
+		if key != t.Key {
+			for _, title := range f.StoredTitles[key] {
+				add(title)
+			}
+		}
+	}
+	// Never relax the check with a truncated list of sibling titles.
+	if len(out) > maxTargetEpisodeTitles {
+		return nil
+	}
+	return out
+}

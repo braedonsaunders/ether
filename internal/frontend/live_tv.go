@@ -65,8 +65,11 @@ type LiveChannel struct {
 	Favorite                             bool
 	LastPlayed                           time.Time
 	Images                               []Image
+	// Failing is "recently" or "for_a_day" while no input of the channel works, else "".
+	Failing string
 }
 type LiveProgramme struct {
+	GuideGap                        bool `json:"guideGap,omitempty"`
 	ArchiveDays                     int
 	Genres                          []string
 	MediaType                       string
@@ -286,6 +289,7 @@ type LiveTVItem struct {
 
 // LiveTVChannel is the frontend boundary representation of a Live TV channel.
 type LiveTVChannel struct {
+	EventSlot     bool `json:"-"`
 	Health        string
 	ID            string
 	Number        string
@@ -304,6 +308,7 @@ type LiveTVChannel struct {
 
 // LiveTVProgramme is the frontend boundary representation of a guide airing.
 type LiveTVProgramme struct {
+	GuideGap  bool `json:"guideGap,omitempty"`
 	ID        string
 	ChannelID string
 	Start     time.Time
@@ -362,7 +367,7 @@ type LiveTV interface {
 	AllowedChannel(ctx context.Context, u *User, id string) (LiveTVChannel, error)
 	Channel(ctx context.Context, id string) (LiveTVChannel, error)
 	ChannelForViewer(ctx context.Context, u *User, id string) (LiveTVChannel, error)
-	AllChannels(ctx context.Context) ([]LiveTVChannel, error)
+	AllChannels(ctx context.Context, viewer *User) ([]LiveTVChannel, error)
 	ChannelPermitted(ctx context.Context, u *User, id string) (bool, error)
 	PermittedChannels(ctx context.Context, u *User, ids []string) (map[string]LiveTVChannel, error)
 	LineupChangedFor(u *User) time.Time
@@ -421,6 +426,9 @@ func DiagnoseLiveTV(stage string, err error, languages ...string) LiveTVTuneDiag
 	if errors.As(err, &archive) {
 		return LiveTVTuneDiagnosis{Code: archive.Code, Stage: stage, Message: archive.Error()}
 	}
+	if message := RecordingHoldsMessage(err, languages...); message != "" {
+		return LiveTVTuneDiagnosis{Code: ProviderBusyCode, Stage: stage, Message: message}
+	}
 	if code, _, message := PlaybackSourceProblem(err, languages...); code == PlaybackCapacityCode {
 		return LiveTVTuneDiagnosis{Code: code, Stage: stage, Message: message}
 	}
@@ -428,6 +436,8 @@ func DiagnoseLiveTV(stage string, err error, languages ...string) LiveTVTuneDiag
 		detail := diagnoseLiveTVFunc(stage, err)
 		if detail.Code == "plugin_network_denied" {
 			detail.Message = LiveTVNetworkDeniedMessage(detail.BlockedHost, languages...)
+		} else if detail.Code == ProviderBusyCode {
+			detail.Message = ProviderBusyMessage(err, languages...)
 		} else if message := LiveTVPlaybackMessage(detail.Code, detail.Stage, languages...); message != "" {
 			detail.Message = message
 		}

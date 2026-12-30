@@ -94,7 +94,7 @@ func parseSegName(name string) (int, bool) {
 // its path. The caller renames it into place.
 func (c *Cache) writeTemp(dir string, seg int, head, data []byte) (string, error) {
 	began := time.Now()
-	f, err := os.CreateTemp(dir, segName(seg)+".*"+tmpExt)
+	f, err := os.CreateTemp(dir, segName(seg)+c.temps.name+".*"+tmpExt)
 	c.noteDisk(diskCreate, began)
 	if err != nil {
 		return "", err

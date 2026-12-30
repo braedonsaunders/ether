@@ -1197,9 +1197,12 @@ func (a *App) startAutoSpecialistPrivate(ctx context.Context) (func(), error) {
 	}
 
 	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		peer, err := guard.Request(r)
+		r, peer, err := privateRequest(guard, r)
 		if err != nil {
 			http.Error(w, "denied", 403)
+			return
+		}
+		if a.answerPlaces(w, r) {
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, liveTVWorkerPath) {

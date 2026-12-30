@@ -65,6 +65,9 @@ var ErrStreamLimit = core.ErrStreamLimit
 // ServerStreamLimitError identifies the server-wide concurrency policy.
 type ServerStreamLimitError = core.ServerStreamLimitError
 
+// ViewerStreamLimitError identifies a viewer's own concurrency limit.
+type ViewerStreamLimitError = core.ViewerStreamLimitError
+
 // ProviderConnectionCapError reports that a live media provider's concurrent
 // connection limit has been reached.
 type ProviderConnectionCapError = core.ProviderConnectionCapError
@@ -140,6 +143,9 @@ func VideoTranscodingOffMessage(policy any, viewer *core.User) string {
 		VideoTranscodingDisabled(*core.User) bool
 	}); ok && viewer != nil && p.VideoTranscodingDisabled(viewer) {
 		return MsgViewerVideoTranscodingOff
+	}
+	if p, ok := policy.(interface{ VideoPoolEmpty() bool }); ok && p.VideoPoolEmpty() {
+		return "No video converter is available right now. Please try again later."
 	}
 	return MsgVideoTranscodingOff
 }

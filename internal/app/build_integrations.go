@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -112,8 +111,8 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 		}
 		previews := transcode.NewThumbnails(transcode.ThumbOptions{
 			FFmpeg: a.transcoder.FFmpegPath(), Logger: a.log,
-			CacheDir: filepath.Join(a.opts.DataDir, "seek-previews-v1"),
-			OnDemand: true, Disabled: !cfg.Transcode.SeekPreviews,
+			PreviewDisk: a.previewDisk,
+			OnDemand:    true, Disabled: !cfg.Transcode.SeekPreviews,
 			WaitForPlayback: a.waitForPreviewCapacity,
 			Converting:      a.transcoder.ConvertsOnProcessor,
 			PreviewInput:    a.previewInput,
@@ -122,11 +121,23 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 				return a.playback.IndexedPreviewInput(ctx, input, at)
 			},
 			Hardware: a.transcoder.PreviewHardware,
+			Ahead:    a.previewsAhead(cfg),
 		})
 		a.transcoder.SetSeekPreviewTap(previews)
-		a.cfg.Subscribe(func(c config.Config) { previews.SetPreviewEnabled(c.Transcode.SeekPreviews) })
+		a.cacheBudgetMu.Lock()
+		a.previewThumbnails = previews
+		current := a.cfg.Read()
+		current.Cache = a.runningCacheConfig()
+		previews.SetPreviewEnabled(current.Transcode.SeekPreviews)
+		previews.SetPreviewAhead(a.previewSpacing(current))
+		a.cacheBudgetMu.Unlock()
 		a.trickplay = trickplay.New(previews)
 		a.closers = append(a.closers, func() { _ = a.trickplay.Close() })
+	} else if a.previewDisk != nil {
+		a.cacheBudgetMu.Lock()
+		a.previewDisk = nil
+		a.cache.SetBudget(a.runningCacheConfig().BudgetBytes)
+		a.cacheBudgetMu.Unlock()
 	}
 	a.frontendClients = newFrontendClients(a.db, a.log.With("component", "frontend-clients"), nil)
 	a.closers = append(a.closers, a.frontendClients.Close)

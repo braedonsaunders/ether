@@ -174,7 +174,7 @@ func (s *Service) readinessWatched(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, ss := range s.sessions {
-		if ss.info.Channel.ID == id {
+		if ss.info.Channel.ID == id && !ss.parked() {
 			return true
 		}
 	}
@@ -319,7 +319,7 @@ func (s *Service) latchProgramme(p Programme) {
 		s.programmeSubs = map[string]Programme{}
 	}
 	s.programmeSubs[programmeReadinessKey(p)] = p
-	s.lineupUnix = s.o.Now().Unix()
+	s.advanceLineupLocked(0, s.o.Now().Unix())
 	for k, v := range s.programmeSubs {
 		if v.End.Before(s.o.Now()) {
 			delete(s.programmeSubs, k)
