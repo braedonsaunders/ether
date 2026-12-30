@@ -116,6 +116,14 @@ func (p *borrowed) TrickplayAheadFollowing(key, input string, at time.Duration) 
 	return ok && ahead.TrickplayAheadFollowing(key, input, at)
 }
 
+func (p *borrowed) TrickplayAheadOwn(input string) string {
+	ahead, ok := p.TrickplayProvider.(interface{ TrickplayAheadOwn(input string) string })
+	if !ok {
+		return ""
+	}
+	return ahead.TrickplayAheadOwn(input)
+}
+
 func (p *borrowed) TrickplayFailed(id string, request *core.TrickplayRequest) bool {
 	failures, ok := p.TrickplayProvider.(core.TrickplayFailures)
 	return ok && failures.TrickplayFailed(id, request)

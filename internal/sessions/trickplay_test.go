@@ -689,3 +689,108 @@ func TestRepeatedPreviewProgressDoesNotCopyTheIndex(t *testing.T) {
 	raw.ensured = nil // the provider forgot the follow, e.g. after a settings change
 	report(1, 1)
 }
+
+type ownPreviewPlayback struct {
+	*previewProgressPlayback
+	local context.Context
+}
+
+func (p ownPreviewPlayback) LocalPreviewLifetime(string) context.Context { return p.local }
+
+type ownTrickplay struct {
+	aheadTrickplay
+	key string
+}
+
+func (m *ownTrickplay) TrickplayAheadOwn(string) string { return m.key }
+
+// unreachableFile is a local file on a mount that hangs.
+type unreachableFile struct {
+	core.MediaSource
+	t *testing.T
+}
+
+func (s unreachableFile) LocalFile() *os.File {
+	s.t.Error("a report of the play looked at the file")
+	return nil
+}
+func (unreachableFile) ReleaseID() string { return "first" }
+
+// A local file is followed with the key that the provider gives, and no report
+// touches the file or its path: they would hang with the mount, and the next
+// episode with them.
+func TestPreviewsAheadFollowOwnFiles(t *testing.T) {
+	p := ownPreviewPlayback{&previewProgressPlayback{input: "fixture/first",
+		fakePlayback: &fakePlayback{sessions: map[string]*core.PlaySession{"play": {ID: "play", Source: unreachableFile{t: t},
+			Resolution: &core.Resolution{Release: core.Release{ID: "first"}}, Info: core.MediaInfo{Duration: time.Hour}}}}}, t.Context()}
+	raw := &ownTrickplay{aheadTrickplay: aheadTrickplay{on: true}}
+	owner := trickplay.New(raw)
+	defer owner.Close()
+	s := &brokerSession{public: frontend.Session{ID: "s"}, playID: "play", sourcePinned: true, sourceETag: "pinned"}
+	b := &Broker{deps: BrokerDeps{Playback: p, Trickplay: owner.Borrow()}, sessions: map[string]*brokerSession{"s": s}}
+	b.followTrickplay(t.Context(), s, time.Minute)
+	if len(raw.ensured) != 0 {
+		t.Fatalf("followed without a key: %+v", raw.ensured)
+	}
+	raw.key = core.LocalTrickplayCachePrefix + "film"
+	for range 2 {
+		b.followTrickplay(t.Context(), s, time.Minute)
+	}
+	if len(raw.ensured) != 1 || raw.ensured[0].ReleaseID != raw.key || raw.ensured[0].LocalLifetime == nil || raw.ensured[0].AvailableUntil != time.Minute || !raw.ensured[0].Current() {
+		t.Fatalf("reports: %+v", raw.ensured)
+	}
+	p.input = "fixture/second"
+	if raw.ensured[0].Current() {
+		t.Error("the file of an earlier source still counts")
+	}
+}
+
+type roughSheet struct {
+	pendingSheetTrickplay
+	drawn bool
+}
+
+func (p *roughSheet) TrickplaySheetSnapshot(_ string, _ time.Duration, _, count int) (core.TrickplaySheetSnapshot, bool) {
+	cells := make([][]byte, count)
+	cells[6] = p.jpeg
+	return core.TrickplaySheetSnapshot{State: core.TrickplayState{SampleJPEG: p.jpeg}, Cells: cells, Fallback: true, Drawn: p.drawn}, true
+}
+
+// A sheet with only pictures made ahead from a local file answers whoever
+// points at one of them or asks for what is there. Anybody else waits for the
+// sheet to be made.
+func TestSheetOfRoughPictures(t *testing.T) {
+	viewer := &core.Viewer{ID: 7}
+	device := core.Device{ID: "phone"}
+	raw := &roughSheet{pendingSheetTrickplay: pendingSheetTrickplay{jpeg: tinyJPEG(t)}}
+	play := &core.PlaySession{ID: "play", Resolution: &core.Resolution{Release: core.Release{ID: "film"}}, Info: core.MediaInfo{Duration: time.Hour}}
+	b := &Broker{
+		deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Trickplay: raw, Now: time.Now,
+			Playback:     &fakePlayback{sessions: map[string]*core.PlaySession{"play": play}},
+			ActiveViewer: func(context.Context, int64) (*core.Viewer, error) { return viewer, nil },
+			Lookup: func(context.Context, *core.Viewer, core.Device, core.RatingKey) (*core.Title, error) {
+				return &core.Title{Key: 5}, nil
+			}},
+		sessions: map[string]*brokerSession{"s": {grant: "grant", playID: "play",
+			public: frontend.Session{ID: "s", ViewerID: 7, Item: 5, Protocol: "vela", Device: device}}},
+	}
+	for _, tc := range []struct {
+		name  string
+		made  bool
+		slot  int
+		drawn bool
+		want  error
+	}{
+		{"nobody points", false, -1, false, core.ErrNotAvailable},
+		{"at another mark", false, 7, false, core.ErrNotAvailable},
+		{"at this mark", false, 6, false, nil},
+		{"what is there", true, -1, false, nil},
+		{"drawn", false, -1, true, nil},
+	} {
+		raw.drawn = tc.drawn
+		_, err := b.SessionTrickplaySheet(t.Context(), frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "vela"}, "s", 0, 0, tc.made, tc.slot, nil)
+		if !errors.Is(err, tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, err, tc.want)
+		}
+	}
+}

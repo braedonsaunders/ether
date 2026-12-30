@@ -160,6 +160,7 @@ type previewFollow struct {
 	input, releaseKey, exactRelease, sourceETag, versionHandle string
 	version                                                    uint64
 	position                                                   time.Duration
+	own                                                        string // the preview key of a local file
 	sourcePinned                                               bool
 }
 
@@ -171,10 +172,18 @@ func (b *Broker) ensureTrickplaySource(ctx context.Context, s *brokerSession, un
 	if !ok || ps == nil || ps.Resolution == nil || ps.Resolution.Release.ID == "" || (len(ps.Info.Streams) > 0 && ps.Info.Video() == nil) {
 		return
 	}
-	if !b.trickplayBindingCurrent(s, ps) {
+	// A report of the play must not wait for a local file's path. Playback has
+	// looked at it, and looks again before each picture.
+	own := follow != nil && follow.own != ""
+	if !b.trickplayBindingCurrent(s, ps, !own) {
 		return
 	}
-	cacheKey := core.TrickplayCacheKey(ps)
+	var cacheKey string
+	if own {
+		cacheKey = follow.own
+	} else {
+		cacheKey = core.TrickplayCacheKey(ps)
+	}
 	input := b.deps.Playback.InputURL(s.playID)
 	currentSource := func() bool {
 		latest, exists := b.deps.Playback.Session(s.playID)
@@ -189,8 +198,8 @@ func (b *Broker) ensureTrickplaySource(ctx context.Context, s *brokerSession, un
 		if latest != input || latest != follow.input || version != follow.version {
 			return
 		}
-		// This URL names the exact, non-local generation. Its cache identity
-		// does not require a new index snapshot for each validity check.
+		// This URL names the exact generation. Its cache identity does not
+		// require a new index snapshot for each validity check.
 		currentSource = func() bool {
 			latest, _ := tracked.PreviewSourceVersion(s.playID)
 			return latest == input
@@ -253,7 +262,7 @@ func (b *Broker) ensureTrickplaySource(ctx context.Context, s *brokerSession, un
 }
 
 // followTrickplay tells a provider that makes previews ahead of time where the
-// viewer is. A local file needs none: it answers each seek at once.
+// viewer is. For a local file the provider says whether it wants to know.
 func (b *Broker) followTrickplay(ctx context.Context, s *brokerSession, position time.Duration) {
 	ahead, ok := b.deps.Trickplay.(core.TrickplayAhead)
 	if !ok || !ahead.TrickplayAhead() || s.live || s.playID == "" || b.deps.Playback == nil {
@@ -270,8 +279,17 @@ func (b *Broker) followTrickplay(ctx context.Context, s *brokerSession, position
 		return
 	}
 	input, version := versioner.PreviewSourceVersion(s.playID)
-	if input == "" || b.localPreviewLifetime(input) != nil {
+	if input == "" {
 		return
+	}
+	var key string
+	if b.localPreviewLifetime(input) != nil {
+		if own, ok := b.deps.Trickplay.(interface{ TrickplayAheadOwn(input string) string }); ok {
+			key = own.TrickplayAheadOwn(input)
+		}
+		if key == "" {
+			return
+		}
 	}
 	b.mu.Lock()
 	current := b.sessions[s.public.ID]
@@ -281,7 +299,7 @@ func (b *Broker) followTrickplay(ctx context.Context, s *brokerSession, position
 	}
 	last := current.previewFollow
 	b.mu.Unlock()
-	next := previewFollow{input: input, version: version, position: position, releaseKey: last.releaseKey,
+	next := previewFollow{input: input, version: version, position: position, own: key, releaseKey: last.releaseKey,
 		exactRelease: s.exactRelease, sourceETag: s.sourceETag, sourcePinned: s.sourcePinned, versionHandle: s.versionHandle}
 	if last == next && follower.TrickplayAheadFollowing(last.releaseKey, input, position) {
 		return
@@ -289,14 +307,14 @@ func (b *Broker) followTrickplay(ctx context.Context, s *brokerSession, position
 	b.ensureTrickplaySource(ctx, s, position, &next)
 }
 
-func (b *Broker) trickplayBindingCurrent(s *brokerSession, ps *core.PlaySession) bool {
+func (b *Broker) trickplayBindingCurrent(s *brokerSession, ps *core.PlaySession, checkFile bool) bool {
 	if s.versionHandle != "" && s.exactRelease == "" {
 		return false
 	}
 	if s.exactRelease != "" && (ps.Resolution == nil || ps.Resolution.Release.ID != s.exactRelease) {
 		return false
 	}
-	if s.sourcePinned && (s.sourceETag == "" || sourceRevision(ps) != s.sourceETag) {
+	if checkFile && s.sourcePinned && (s.sourceETag == "" || sourceRevision(ps) != s.sourceETag) {
 		return false
 	}
 	return true
@@ -334,7 +352,7 @@ func (b *Broker) trickplayReady(ctx context.Context, a frontend.SessionAccess, i
 			continue
 		}
 		ps, ok := b.deps.Playback.Session(s.playID)
-		if !ok || ps == nil || ps.Resolution == nil || ps.Resolution.Release.ID == "" || (len(ps.Info.Streams) > 0 && ps.Info.Video() == nil) || !b.trickplayBindingCurrent(s, ps) {
+		if !ok || ps == nil || ps.Resolution == nil || ps.Resolution.Release.ID == "" || (len(ps.Info.Streams) > 0 && ps.Info.Video() == nil) || !b.trickplayBindingCurrent(s, ps, true) {
 			continue
 		}
 		if best != nil && !s.public.StartedAt.After(best.public.StartedAt) {
@@ -396,7 +414,7 @@ func (b *Broker) sessionTrickplayReady(ctx context.Context, a frontend.SessionAc
 		return "", core.MediaInfo{}, 0, 0, core.ErrNotFound
 	}
 	ps, ok := b.deps.Playback.Session(s.playID)
-	if !ok || ps == nil || ps.Resolution == nil || ps.Resolution.Release.ID == "" || (len(ps.Info.Streams) > 0 && ps.Info.Video() == nil) || !b.trickplayBindingCurrent(&s, ps) {
+	if !ok || ps == nil || ps.Resolution == nil || ps.Resolution.Release.ID == "" || (len(ps.Info.Streams) > 0 && ps.Info.Video() == nil) || !b.trickplayBindingCurrent(&s, ps, true) {
 		return "", core.MediaInfo{}, 0, 0, core.ErrNotFound
 	}
 	release := core.TrickplayCacheKey(ps)
@@ -522,7 +540,9 @@ func renderTrickplaySheet(offer frontend.TrickplayOffer, cells [][]byte) ([]byte
 	return buf.Bytes(), nil
 }
 
-func (b *Broker) composeTrickplaySheet(release string, info core.MediaInfo, interval time.Duration, providerWidth, requestedWidth, index int, unchanged func(frontend.TrickplayOffer) bool) (frontend.TrickplaySheetResult, error) {
+// composeTrickplaySheet draws a sheet that the provider calls drawn, or whose
+// cells are enough for this request.
+func (b *Broker) composeTrickplaySheet(release string, info core.MediaInfo, interval time.Duration, providerWidth, requestedWidth, index int, enough func([][]byte) bool, unchanged func(frontend.TrickplayOffer) bool) (frontend.TrickplaySheetResult, error) {
 	count := core.TrickplayCellCount(info.Duration, interval)
 	grid := core.NewTrickplayGrid(count, trickplayColumns, trickplayRows)
 	startSlot, slotCount := grid.Window(index)
@@ -531,7 +551,7 @@ func (b *Broker) composeTrickplaySheet(release string, info core.MediaInfo, inte
 	}
 	if ins, ok := b.deps.Trickplay.(core.TrickplayInspector); ok {
 		snap, ok := ins.TrickplaySheetSnapshot(release, info.Duration, startSlot, slotCount)
-		if !ok || !snap.Drawn {
+		if !ok || !snap.Drawn && (enough == nil || !enough(snap.Cells)) {
 			request := core.TrickplayRequest{Start: time.Duration(startSlot) * interval, Slots: slotCount}
 			if previewDemandEnabled(b.deps.Trickplay) && !b.trickplayFailed(release, &request) && (requestedWidth == 0 || requestedWidth == providerWidth) {
 				return frontend.TrickplaySheetResult{}, core.ErrNotAvailable
@@ -653,7 +673,14 @@ func (b *Broker) SessionTrickplaySheet(ctx context.Context, a frontend.SessionAc
 	if err != nil {
 		return frontend.TrickplaySheetResult{}, err
 	}
-	res, err := b.composeTrickplaySheet(release, info, interval, providerWidth, width, index, unchanged)
+	enough := func(cells [][]byte) bool {
+		if made {
+			return slices.ContainsFunc(cells, func(cell []byte) bool { return len(cell) != 0 })
+		}
+		at := slot - index*trickplayColumns*trickplayRows
+		return slot >= 0 && at >= 0 && at < len(cells) && len(cells[at]) != 0
+	}
+	res, err := b.composeTrickplaySheet(release, info, interval, providerWidth, width, index, enough, unchanged)
 	if made && errors.Is(err, core.ErrNotAvailable) {
 		err = core.ErrNotFound // nothing is on its way
 	}
@@ -688,7 +715,7 @@ func (b *Broker) TrickplaySheet(ctx context.Context, a frontend.SessionAccess, i
 			return b.findroidSheet(ctx, a, item, release, info, index, interval, width, ins)
 		}
 	}
-	res, err := b.composeTrickplaySheet(release, info, interval, width, 0, index, nil)
+	res, err := b.composeTrickplaySheet(release, info, interval, width, 0, index, nil, nil)
 	if err != nil {
 		return nil, err
 	}

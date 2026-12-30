@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
@@ -12,11 +13,13 @@ import (
 
 const plexHashBlock = 64 << 10
 
+var errNoPlexBundle = errors.New("file is too small for a preview bundle")
+
 // plexMediaHash is the name Plex gives a media file's bundle: the file size
 // and the SHA-1 of its first and last 64 KiB, hashed together.
 func plexMediaHash(r io.ReaderAt, size int64) (string, error) {
 	if size < plexHashBlock {
-		return "", errors.New("file is too small for a preview bundle")
+		return "", errNoPlexBundle
 	}
 	signature := strconv.FormatInt(size, 10)
 	block := make([]byte, plexHashBlock)
@@ -40,16 +43,43 @@ func (a *App) storedPreview(input string) string {
 	}
 	var path string
 	a.playback.WithLocalFile(input, func(file *os.File) {
-		info, err := file.Stat()
-		if err != nil {
-			return
-		}
-		hash, err := plexMediaHash(file, info.Size())
-		if err != nil {
+		var err error
+		if path, err = plexPreviewPath(root, file); err != nil {
 			a.log.Debug("stored seek previews unavailable", "err", err)
-			return
 		}
-		path = filepath.Join(root, "localhost", hash[:1], hash[1:]+".bundle", "Contents", "Indexes", "index-sd.bif")
 	})
 	return path
+}
+
+// storedPreviewAhead asks the same for a preview that nobody waits for.
+func (a *App) storedPreviewAhead(ctx context.Context, input string) (string, error) {
+	root := a.cfg.Read().Transcode.PlexMediaDir
+	if root == "" {
+		return "", nil
+	}
+	found := make(chan string, 1) // the work can go on after the caller has left
+	err := a.playback.WithOwnPreviewFile(ctx, input, func(file *os.File) error {
+		path, err := plexPreviewPath(root, file)
+		if errors.Is(err, errNoPlexBundle) {
+			err = nil
+		}
+		found <- path
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	return <-found, nil
+}
+
+func plexPreviewPath(root string, file *os.File) (string, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	hash, err := plexMediaHash(file, info.Size())
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(root, "localhost", hash[:1], hash[1:]+".bundle", "Contents", "Indexes", "index-sd.bif"), nil
 }

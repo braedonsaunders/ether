@@ -1123,7 +1123,8 @@ func (t *Thumbnails) restorePreviewFrom(ctx context.Context, key string, toneMap
 			if ctx.Err() != nil {
 				return false
 			}
-			t.mergePreviewJPEG(key, bif.Time(i), bif.Frame(i))
+			// The saved file doesn't say how a frame of a whole minute was made.
+			t.mergePreviewJPEG(key, bif.Time(i), bif.Frame(i), t.ahead.Own != nil && entry.local && bif.Time(i)%core.TrickplayCoarseInterval == 0)
 		}
 	}
 	t.mu.Lock()
@@ -1135,14 +1136,29 @@ func (t *Thumbnails) restorePreviewFrom(ctx context.Context, key string, toneMap
 	return true
 }
 
-func (t *Thumbnails) mergePreviewJPEG(key string, at time.Duration, raw []byte) bool {
+// mergePreviewJPEG keeps a frame that is there, unless that one is rough and
+// this one isn't.
+func (t *Thumbnails) mergePreviewJPEG(key string, at time.Duration, raw []byte, rough bool) bool {
 	if len(raw) > core.TrickplayMaxJPEGBytes || decodePreviewJPEG(raw) == nil {
 		return false
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	entry := t.entries[key]
+	if !rough && entry.ahead.rough[at] {
+		entry.bytes -= int64(len(entry.frames[at]))
+		delete(entry.frames, at)
+		delete(entry.ahead.rough, at)
+		delete(entry.ahead.pending, at)
+	}
 	// Copy each retained cell so it does not pin the file buffer.
-	return t.mergePreviewFrameLocked(key, at, bytes.Clone(raw))
+	if !t.mergePreviewFrameLocked(key, at, bytes.Clone(raw)) {
+		return false
+	}
+	if rough {
+		entry.ahead.markRough(at)
+	}
+	return true
 }
 
 // storedPath is where another program would keep the preview of the file that
@@ -1150,14 +1166,34 @@ func (t *Thumbnails) mergePreviewJPEG(key string, at time.Duration, raw []byte) 
 type storedPath struct {
 	life context.Context // ends with that playback
 	once sync.Once
-	path string
+	path string // with done guarded by mu
+	done bool
 }
 
 // storedPreviewPath asks for that place once per playback: the answer reads the
 // beginning and the end of the film. Whether a preview is there by now is looked
-// at each time, since it can still be made while the film plays.
+// at each time, since it can still be made while the film plays. This never
+// waits for the worker's question about the same playback.
 func (t *Thumbnails) storedPreviewPath(src core.TrickplaySource) string {
 	t.mu.Lock()
+	known := t.storedPathLocked(src)
+	done := known.done
+	t.mu.Unlock()
+	if !done {
+		known.once.Do(func() { t.knowStoredPath(known, t.storedPreview(src.InputURL)) })
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return known.path
+}
+
+func (t *Thumbnails) knowStoredPath(known *storedPath, path string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	known.path, known.done = path, true
+}
+
+func (t *Thumbnails) storedPathLocked(src core.TrickplaySource) *storedPath {
 	known := t.storedPaths[src.InputURL]
 	if known == nil || known.life != src.LocalLifetime {
 		maps.DeleteFunc(t.storedPaths, func(_ string, p *storedPath) bool { return p.life.Err() != nil })
@@ -1167,9 +1203,7 @@ func (t *Thumbnails) storedPreviewPath(src core.TrickplaySource) string {
 		known = &storedPath{life: src.LocalLifetime}
 		t.storedPaths[src.InputURL] = known
 	}
-	t.mu.Unlock()
-	known.once.Do(func() { known.path = t.storedPreview(src.InputURL) })
-	return known.path
+	return known
 }
 
 // readStoredPreview returns the preview another program made for src. Only a
@@ -1207,6 +1241,10 @@ func (t *Thumbnails) loadStoredPreview(src core.TrickplaySource) {
 	if bif == nil {
 		return // It can still be made while this file plays.
 	}
+	t.useStoredPreview(src, bif)
+}
+
+func (t *Thumbnails) useStoredPreview(src core.TrickplaySource, bif *BIF) {
 	frames := t.mergeStoredPreview(src.ReleaseID, src.Info.Duration, bif)
 	t.mu.Lock()
 	if entry := t.entries[src.ReleaseID]; entry != nil {
@@ -1228,7 +1266,7 @@ func (t *Thumbnails) mergeStoredPreview(key string, duration time.Duration, bif 
 		if next == 0 || slot-bif.Time(next-1) >= t.interval {
 			continue
 		}
-		if t.mergePreviewJPEG(key, slot, bif.Frame(next-1)) {
+		if t.mergePreviewJPEG(key, slot, bif.Frame(next-1), false) {
 			used++
 		}
 	}
