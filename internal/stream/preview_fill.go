@@ -116,7 +116,7 @@ func (s *source) PreviewReserve(from, end int64) bool {
 // DeliveredToPlay implements core.PreviewDelivery.
 func (s *source) DeliveredToPlay(off, length int64) {
 	cache, ok := s.e.cache.(core.SegmentPreviewCache)
-	if !ok || !s.e.previews.stored.Load() || off < 0 || off >= s.plan.size || length <= 0 || !s.plan.asPosted() {
+	if !ok || !s.e.previews.stored.Load() || off < 0 || off >= s.plan.size || length <= 0 || !s.plan.ofArticles() {
 		return
 	}
 	for _, pc := range s.plan.heldPieces(off, off+min(length, s.plan.size-off)) {
@@ -173,7 +173,8 @@ func (e *Engine) mayAskPreview(ctx context.Context) error {
 }
 
 // FillPreview implements core.PreviewFiller for videos that lie in the posted articles
-// as they are, also inside an archive.
+// as they are, also inside an archive, or encrypted there. What is stored is what was
+// posted.
 func (s *source) FillPreview(ctx context.Context, off, length int64) (cost core.PreviewCost, err error) {
 	e := s.e
 	fetcher, canFetch := e.fetcher.(previewFetcher)
@@ -184,7 +185,7 @@ func (s *source) FillPreview(ctx context.Context, off, length int64) (cost core.
 	if !canFetch || !canStore || s.PreviewService() == "" || s.releaseID == "" || off < 0 || off >= s.plan.size || length <= 0 {
 		return cost, core.ErrNotAvailable
 	}
-	if !s.plan.asPosted() {
+	if !s.plan.ofArticles() {
 		return cost, errors.ErrUnsupported
 	}
 	ctx, done := s.beginPreview(ctx)

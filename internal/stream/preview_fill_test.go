@@ -3,10 +3,13 @@ package stream
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -339,7 +342,7 @@ func TestPreviewFillEndsAMark(t *testing.T) {
 			}
 		}, false},
 		{"a joined timeline", func(r *fillRig) { r.src.plan.spans = []clipSpan{{}} }, false},
-		{"encrypted", func(r *fillRig) { r.src.plan.encrypted = new(archive.Member) }, false},
+		{"a disc in an encrypted archive", func(r *fillRig) { r.src.plan.sub = []subRange{{}} }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fillTest(t, func(r *fillRig) {
@@ -856,8 +859,16 @@ func TestPreviewReserve(t *testing.T) {
 // first two volumes and of the last one.
 func newArchiveRig(t *testing.T, film []byte, partSize int, vols [][]byte, name func(int) string) *fillRig {
 	t.Helper()
+	return newEncryptedRig(t, film, partSize, vols, name, "")
+}
+
+func newEncryptedRig(t *testing.T, film []byte, partSize int, vols [][]byte, name func(int) string, password string) *fillRig {
+	t.Helper()
 	r := &fillRig{t: t, f: &fillFetcher{fakeFetcher: newFakeFetcher()}, data: film}
 	r.doc = postVolumes(t, r.f.fakeFetcher, partSize, vols, name)
+	if password != "" {
+		r.doc = passwordNZB(r.doc, password)
+	}
 	r.open(t.TempDir())
 	r.play(0, 1)
 	return r
@@ -1675,6 +1686,300 @@ func TestPreviewFillOfAHeaderHoldsUpNobody(t *testing.T) {
 			t.Error(err) // the play has found it out itself by now
 		}
 		r.play(0, int64(len(r.data)))
+	})
+}
+
+type encryptedCase struct {
+	name, password string
+	film           []byte
+	vols           [][]byte
+	part           int
+	style          func(int) string
+}
+
+// encryptedCases have articles and volumes that end in the middle of a cipher block, and
+// films that begin and end there.
+func encryptedCases(t *testing.T) []encryptedCase {
+	small := make([]byte, 8197)
+	for i := range small {
+		small[i] = byte(i*31 + i/13)
+	}
+	copy(small, []byte{0x1a, 0x45, 0xdf, 0xa3})
+	film := mkvBytes(31, 200_003)
+	split := func(i int) string { return fmt.Sprintf("Film.7z.%03d", i+1) }
+	second := []archivetest.SevenZipFile{{Name: "Film.nfo", Data: []byte("a few letters")}, {Name: "Film.mkv", Data: film}}
+	cases := []encryptedCase{
+		{"7z in volumes", "Secret", readFixture(t, "7z-crypto/video.mkv"), cut(readFixture(t, "7z-crypto/content.7z"), 17_003), 1009, split},
+		{"7z in volumes of one article", "Secret", readFixture(t, "7z-crypto/video.mkv"), cut(readFixture(t, "7z-crypto/content.7z"), 3003), 4000, split},
+		{"7z, headers too", "Secret", readFixture(t, "7z-crypto/video.mkv"), [][]byte{readFixture(t, "7z-crypto/header.7z")}, 1009, split},
+		{"7z, the film behind another file", "Secret", film, cut(buildSyntheticEncrypted7z(t, "Secret", second), 60_001), 7001, split},
+		{"RAR 5", "Secret", film, [][]byte{buildSyntheticEncryptedRAR5(t, "Secret", "Film.mkv", film)}, 7001, newStyle("Film")},
+	}
+	for _, version := range []int{4, 5} {
+		prefix := fmt.Sprintf("rar-encrypted/rar%d-headerstrue-multitrue", version)
+		cases = append(cases, encryptedCase{fmt.Sprintf("RAR %d in volumes, headers too", version), "p\u0101ss\U0001F510word", small,
+			[][]byte{readFixture(t, prefix+".part1.rar"), readFixture(t, prefix+".part2.rar")}, 997, newStyle("Film")})
+	}
+	return cases
+}
+
+// Whatever articles are on the disk, a held read gives the film as far as they go. What
+// a cipher block depends on counts too.
+func TestHeldReadInEncryptedArchives(t *testing.T) {
+	for _, tc := range encryptedCases(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newEncryptedRig(t, tc.film, tc.part, tc.vols, tc.style, tc.password)
+				c := heldCheck{t, r.disk.Cache, r.f.fakeFetcher, r.src, tc.film}
+				size := r.src.Size()
+				rng := rand.New(rand.NewPCG(1, uint64(tc.part)))
+				p := r.src.plan
+				// here is the brute force: a byte is here if its block and the one
+				// before it are.
+				here := func(off int64) bool {
+					at := p.encrypted.Encryption.Offset + off
+					from := max(0, at-at%16-16)
+					for _, pc := range p.cipherLayout.pieces(from, at-at%16+16-from) {
+						for i := range pc.n {
+							pf := p.vols[pc.vol]
+							if !r.disk.HasIndexedSegment("film", pf.cacheSlot(pf.locate(pc.off+i))) {
+								return false
+							}
+						}
+					}
+					return true
+				}
+				partial := 0
+				for round := range 60 {
+					if round%4 == 0 && round > 0 {
+						r.play(rng.Int64N(size-20), 20)
+					}
+					off := rng.Int64N(size)
+					n := min(size-off, 1+rng.Int64N(int64(3*tc.part)))
+					want := int64(0)
+					for want < n && here(off+want) {
+						want++
+					}
+					if want > 0 && want < n {
+						partial++
+					}
+					c.held(fmt.Sprintf("round %d", round), off, n, want)
+				}
+				// With one article for each volume, the opening has read them all.
+				if partial == 0 && len(tc.vols[0]) > tc.part {
+					t.Error("no read ended in the middle")
+				}
+				// The last block goes on behind the film.
+				r.play(0, size)
+				buf := make([]byte, 100)
+				n, err := r.src.ReadHeldAtContext(t.Context(), buf, size-5)
+				if held := r.src.HeldFrom(size-5, 100); held != 5 || n != 5 || err != io.EOF || !bytes.Equal(buf[:5], tc.film[size-5:]) {
+					t.Errorf("%d bytes at the end, %d read, %v", held, n, err)
+				}
+			})
+		})
+	}
+}
+
+func TestPreviewFillInEncryptedArchives(t *testing.T) {
+	for _, tc := range encryptedCases(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newEncryptedRig(t, tc.film, tc.part, tc.vols, tc.style, tc.password)
+				calls, size := r.f.totalCalls(), r.src.Size()
+				rng := rand.New(rand.NewPCG(2, uint64(tc.part)))
+				for range 25 {
+					off := rng.Int64N(size)
+					n := min(size-off, 1+rng.Int64N(int64(tc.part)))
+					if _, err := r.fill(off, n); err != nil {
+						t.Fatal(err)
+					}
+					r.wantHeld(off, n)
+					if !r.src.PreviewReserve(off, off+n) {
+						t.Error("no reserve for a play, which knows all volumes")
+					}
+				}
+				if _, err := r.fill(0, size); err != nil {
+					t.Error(err)
+				}
+				r.wantHeld(0, size)
+				if r.f.totalCalls() != calls {
+					t.Error("articles went through ordinary reads")
+				}
+				if ids := slices.Sorted(slices.Values(r.f.asked)); len(slices.Compact(ids)) != len(r.f.asked) {
+					t.Error("an article was loaded twice")
+				}
+				// The disk has what was posted, not the film.
+				posted := bytes.Join(tc.vols, nil)
+				for _, offer := range r.disk.offers {
+					middle := []byte(offer[len(offer)/2:][:32])
+					if !bytes.Contains(posted, middle) || bytes.Contains(tc.film, middle) {
+						t.Fatal("something else than the posted bytes was stored")
+					}
+				}
+				r.play(0, size)
+				if r.f.totalCalls() != calls {
+					t.Error("the play loaded them again")
+				}
+				r.disk.promoted = nil
+				r.src.DeliveredToPlay(0, size)
+				if len(r.disk.promoted) != len(r.disk.offers) {
+					t.Errorf("%d given back of %d", len(r.disk.promoted), len(r.disk.offers))
+				}
+			})
+		})
+	}
+}
+
+// Two blocks of the cipher can lie in two articles.
+func TestPreviewFillBringsTheBlockBefore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc := encryptedCases(t)[4]
+		r := newEncryptedRig(t, tc.film, tc.part, tc.vols, tc.style, tc.password)
+		p := r.src.plan
+		// The first block that begins in the article after next.
+		first := p.cipherLayout.ext[0].off
+		at := (int64(10*tc.part) - first + 15) / 16 * 16
+		if _, err := r.fill(at, 16); err != nil {
+			t.Fatal(err)
+		}
+		r.wantIDs(tc.style, [2]int{1, 10}, [2]int{1, 11})
+		r.wantHeld(at, 16)
+		if r.disk.HasIndexedSegment("film", p.vols[0].cacheSlot(8)) {
+			t.Error("more than was asked for")
+		}
+	})
+}
+
+// Neither the key nor the password is in anything that a preview leaves behind.
+func TestPreviewKeepsTheKeyToItself(t *testing.T) {
+	for _, tc := range encryptedCases(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newEncryptedRig(t, tc.film, tc.part, tc.vols, tc.style, tc.password)
+				r.e.log = slog.New(slog.NewTextHandler(&r.log, &slog.HandlerOptions{Level: slog.LevelDebug}))
+				size := r.src.Size()
+				var said strings.Builder
+				say := func(v ...any) { fmt.Fprintf(&said, "%v %+v\n", v, v) }
+				_, err := r.fill(size/2, 100)
+				say(err)
+				for _, answer := range []error{core.ErrArticleMissing, core.ErrArticleCorrupt, errors.New("other")} {
+					r.f.mu.Lock()
+					r.f.answer = func(context.Context, string) error { return answer }
+					r.f.mu.Unlock()
+					_, err := r.fill(size-200, 100)
+					say(err)
+				}
+				_, err = r.src.ReadHeldAtContext(t.Context(), make([]byte, size), 0)
+				say(err, r.src.PreviewService(), r.src.Name())
+				enc := *r.src.plan.encrypted.Encryption
+				key := append([]byte(nil), enc.Key...)
+				r.src.plan.encrypted.Encryption.Key = key[:5] // no key at all for the cipher
+				n, err := r.src.ReadHeldAtContext(t.Context(), make([]byte, 100), size/2)
+				if n != 0 || err == nil {
+					t.Errorf("%d bytes, %v", n, err)
+				}
+				say(err)
+				all := said.String() + r.log.String() + strings.Join(r.disk.offers, "")
+				for _, secret := range []string{tc.password, string(key), hex.EncodeToString(key), base64.StdEncoding.EncodeToString(key), fmt.Sprint(key)} {
+					if strings.Contains(all, secret) {
+						t.Error("the key or the password got out")
+					}
+				}
+			})
+		})
+	}
+}
+
+// Nothing is here before the film, behind it or in no bytes at all.
+func TestHeldReadOutsideTheFilm(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc := encryptedCases(t)[4]
+		for _, r := range []*fillRig{
+			newArchiveRig(t, tc.film, tc.part, [][]byte{tc.film}, func(int) string { return "Film.mkv" }),
+			newEncryptedRig(t, tc.film, tc.part, tc.vols, tc.style, tc.password),
+		} {
+			size := r.src.Size()
+			r.play(0, size)
+			for _, c := range [][2]int64{{-10, 5}, {-10, 20}, {-1, size}, {0, 0}, {0, -5}, {100, -1}, {size, 5}, {size + 10, 5}} {
+				if n := r.src.HeldFrom(c[0], c[1]); n != 0 {
+					t.Errorf("%d bytes of %d from %d on", n, c[1], c[0])
+				}
+			}
+			if n, err := r.src.ReadHeldAtContext(t.Context(), make([]byte, 20), -10); n != 0 || err == nil {
+				t.Errorf("%d bytes from before the film, %v", n, err)
+			}
+			r.src.Close()
+			r.e.Close()
+			r.disk.Close()
+		}
+	})
+}
+
+// A record of another article is not decrypted either.
+func TestHeldReadDecryptsTheSlotsOwnArticles(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc := encryptedCases(t)[4]
+		r := newEncryptedRig(t, tc.film, tc.part, tc.vols, tc.style, tc.password)
+		size, pf := r.src.Size(), r.src.plan.vols[0]
+		r.play(0, size)
+		begin, end, _ := pf.rangeOf(15)
+		seg := &segData{begin: begin, data: tc.vols[0][end:][:end-begin], fileSize: pf.Size(), total: pf.numSlots(), name: pf.Name(), rangeExact: true}
+		seg.tag(postID(tc.style(0), 17))
+		if err := r.disk.Put("film", pf.cacheSlot(15), encodeSegment(seg)); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, size)
+		n, err := r.src.ReadHeldAtContext(t.Context(), buf, 0)
+		if n == 0 || int64(n) >= end || !errors.Is(err, core.ErrNotAvailable) || !bytes.Equal(buf[:n], tc.film[:n]) {
+			t.Errorf("%d bytes up to an article from %d on, %v", n, begin, err)
+		}
+	})
+}
+
+// What is wrong with the archive isn't told as an article that isn't here.
+func TestHeldReadTellsWhyItCannotDecrypt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc := encryptedCases(t)[4]
+		r := newEncryptedRig(t, tc.film, tc.part, tc.vols, tc.style, tc.password)
+		r.play(0, r.src.Size())
+		bad, enc := *r.src.plan.encrypted, *r.src.plan.encrypted.Encryption
+		enc.Key = []byte("short key")
+		bad.Encryption = &enc
+		r.src.plan.encrypted = &bad
+		n, err := r.src.ReadHeldAtContext(t.Context(), make([]byte, 100), 0)
+		if n != 0 || !errors.Is(err, ErrCorrupt) || errors.Is(err, core.ErrNotAvailable) || strings.Contains(err.Error(), "short key") {
+			t.Errorf("%d bytes, %v", n, err)
+		}
+	})
+}
+
+// A held read of an encrypted film ends where the disk begins to rest, and with its
+// caller.
+func TestHeldReadStopsWhileDecrypting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc := encryptedCases(t)[4]
+		r := newEncryptedRig(t, tc.film, tc.part, tc.vols, tc.style, tc.password)
+		size := r.src.Size()
+		r.play(0, size)
+		reads := &diskReads{Cache: r.disk.Cache}
+		r.e.cache = reads
+		rest := func(until time.Time) {
+			r.e.disk.mu.Lock()
+			defer r.e.disk.mu.Unlock()
+			r.e.disk.until = until
+		}
+		reads.before = func() { rest(time.Now().Add(time.Hour)) }
+		if n, err := r.src.ReadHeldAtContext(t.Context(), make([]byte, size), 0); int64(n) == size || !errors.Is(err, core.ErrNotAvailable) || reads.reads.Load() != 1 {
+			t.Errorf("%d bytes, %v, %d reads", n, err, reads.reads.Load())
+		}
+		rest(time.Time{})
+		ctx, stop := context.WithCancel(t.Context())
+		reads.reads.Store(0)
+		reads.before = stop
+		if n, err := r.src.ReadHeldAtContext(ctx, make([]byte, size), 0); int64(n) == size || !errors.Is(err, context.Canceled) || reads.reads.Load() != 1 {
+			t.Errorf("%d bytes, %v, %d reads", n, err, reads.reads.Load())
+		}
 	})
 }
 
