@@ -20,11 +20,12 @@ const (
 )
 
 // beginPreview admits just one fill. Only that fill reads or writes the
-// send times. Plays can report a refusal without waiting for it.
+// connection and send times. Plays can report a refusal without waiting for it.
 type previewPace struct {
 	active atomic.Pointer[previewRequest]
 	next   time.Time
-	recent [time.Minute / previewGap]struct {
+	// Redirects count too. Keep enough sends for the full host limit.
+	recent [previewTorBoxLimit]struct {
 		host string
 		at   time.Time
 	}
@@ -78,34 +79,33 @@ func mediaRefused(resp *http.Response) bool {
 	return resp != nil && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable)
 }
 
-// Check before dialing and at handoff. Redirects share one fetch but
-// each needs a place in the host's minute.
-func (f *remoteFile) admitPreview(ctx context.Context, key, host string, first bool) (*previewHold, error) {
+// Only the admitted fill checks the gap. Each redirect still checks
+// for a fresh refusal, a play in flight and room in the host's minute.
+func (p *previewPace) nextFor(key string) time.Time {
+	if value, ok := p.services.Load(key); ok {
+		if next := value.(*previewHold).nextFetch; next.After(p.next) {
+			return next
+		}
+	}
+	return p.next
+}
+
+// Check before dialing and at handoff.
+func (f *remoteFile) admitPreview(ctx context.Context, key, host string) error {
 	e := f.e
-	// A new range interrupts a preview. A range already running
-	// needs the same priority, including the play's read-ahead.
 	now := e.now()
 	if f.delivery.snapshot(now).InFlight > 0 {
-		return nil, core.ErrNotAvailable
+		return core.PreviewLoading(now)
 	}
-	p := &e.previewPace
-	var slow *previewHold
-	if value, ok := p.services.Load(key); ok {
-		h := value.(*previewHold)
-		if until := h.until.Load(); until != nil && now.Before(*until) {
-			return nil, core.ErrNotAvailable
-		}
-		if first && h.slow.Load() {
-			if now.Before(h.nextFetch) {
-				return nil, core.ErrNotAvailable
-			}
-			slow = h
+	if value, ok := e.previewPace.services.Load(key); ok {
+		if until := value.(*previewHold).until.Load(); until != nil && now.Before(*until) {
+			return core.ErrNotAvailable
 		}
 	}
 	if key == config.DebridTorBox && !e.previewTorBoxQuiet(host, now) {
-		return nil, core.ErrNotAvailable
+		return core.ErrNotAvailable
 	}
-	return slow, ctx.Err()
+	return ctx.Err()
 }
 
 // Count plays and previews together here only. A preview never pushes
@@ -132,11 +132,14 @@ func (e *Engine) previewTorBoxQuiet(host string, now time.Time) bool {
 	return n < previewTorBoxLimit
 }
 
-func (p *previewPace) sent(at time.Time, key, host string, slow *previewHold) {
+func (p *previewPace) start(at time.Time, key string) {
 	p.next = at.Add(previewGap)
-	if slow != nil {
-		slow.nextFetch = at.Add(previewSlowGap)
+	if value, ok := p.services.Load(key); ok && value.(*previewHold).slow.Load() {
+		value.(*previewHold).nextFetch = at.Add(previewSlowGap)
 	}
+}
+
+func (p *previewPace) sent(at time.Time, key, host string) {
 	if key == config.DebridTorBox {
 		r := &p.recent[p.index]
 		r.host, r.at = host, at

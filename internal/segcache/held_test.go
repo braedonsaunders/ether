@@ -1,11 +1,14 @@
 package segcache
 
 import (
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Reading for something nobody has asked for keeps nothing here longer.
@@ -112,5 +115,67 @@ func TestPreviewTagFromHead(t *testing.T) {
 		if c.HasTaggedSegment("film", seg, key, size) || c.HasTaggedSegment("film", seg, head, size) != (len(prefix) == len(head)) {
 			t.Errorf("wrong tag for %d-byte prefix", len(prefix))
 		}
+	}
+}
+
+func TestCheckPreviewSegment(t *testing.T) {
+	tag := [8]byte{1}
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"peek", nil}, {"wrong tag", errors.ErrUnsupported},
+		{"replaced", core.ErrPreviewBusy}, {"replaced wrong tag", core.ErrPreviewBusy}, {"replaced damaged", core.ErrPreviewBusy},
+		{"closed", core.ErrPreviewFull}, {"pass through", core.ErrPreviewFull},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := openT(t, t.TempDir(), 1<<20)
+			if err := c.Put("film", 0, tag[:]); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			c = openT(t, c.dir, 1<<20)
+			if err := c.Account(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			want := tag
+			switch tc.name {
+			case "peek":
+				if _, _, ok := c.Peek("film", 0, 1); !ok {
+					t.Fatal("not on disk")
+				}
+			case "wrong tag", "replaced wrong tag":
+				want[0]++
+			case "closed":
+				if err := c.Close(); err != nil {
+					t.Fatal(err)
+				}
+			case "pass through":
+				c.passThrough = true
+			}
+			read := func(path string, n int64) ([]byte, error) {
+				if tc.want == core.ErrPreviewFull {
+					t.Error("read while cache unavailable")
+				}
+				data, err := readSegment(path, n)
+				if tc.want == core.ErrPreviewBusy {
+					if err := c.Put("film", 0, want[:]); err != nil {
+						t.Error(err)
+					}
+					if tc.name == "replaced damaged" {
+						return nil, errCorrupt
+					}
+				}
+				return data, err
+			}
+			if err := c.checkPreviewSegment("film", 0, want, 8, read); !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			if (tc.want == nil || tc.want == errors.ErrUnsupported) && !c.HasTaggedSegment("film", 0, tag, 8) {
+				t.Error("verified tag missing")
+			}
+		})
 	}
 }

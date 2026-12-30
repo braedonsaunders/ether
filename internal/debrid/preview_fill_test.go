@@ -14,6 +14,8 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -455,7 +457,8 @@ func TestPreviewFillChangesNothingForThePlay(t *testing.T) {
 				t.Parallel()
 				r := newPreviewRig(t, provider)
 				now := time.Now()
-				r.eng.now = func() time.Time { return now }
+				var advance atomic.Int64
+				r.eng.now = func() time.Time { return now.Add(time.Duration(advance.Load())) }
 				r.watch(t, 1)
 				r.rest(t)
 				link, _ := r.src.f.payload()
@@ -498,6 +501,7 @@ func TestPreviewFillChangesNothingForThePlay(t *testing.T) {
 				}
 				sent := len(r.requests())
 				paused := c.tooMany || strings.HasPrefix(c.name, "unavailable")
+				advance.Store(int64(previewGap))
 				if _, err := r.fill(50, 51); (c.refused || paused) && !errors.Is(err, core.ErrNotAvailable) || len(r.requests()) == sent != (c.refused || paused || c.host != "") {
 					t.Errorf("%s: %v; the next preview: %v, %d requests before and %d now", bad, c.refused, err, sent, len(r.requests()))
 				}
@@ -512,7 +516,8 @@ func TestPreviewFillChangesNothingForThePlay(t *testing.T) {
 				if !c.refused {
 					return
 				}
-				// The play has a new link: previews may ask again.
+				// Wait for the play's range to finish before testing the new link.
+				r.rest(t)
 				link.URL, link.Expires = r.media.issue("new"), link.Expires.Add(time.Hour)
 				if provider == config.DebridDebrider {
 					link.URL, r.link = r.src.f.pl.URL, link.URL
@@ -550,8 +555,8 @@ func TestPreviewFillAsksForWhatIsMissing(t *testing.T) {
 		{layout: "ff.f..........", off: 0, length: 6 * testBlock, first: 2, end: 3},
 		{layout: "mwdpf.........", off: 0, length: 5 * testBlock},
 		{layout: "x.............", off: testBlock, length: testBlock, first: 1, end: 2},
-		{layout: "..x...........", off: 0, length: 4 * testBlock, first: 0, end: 2},
-		{layout: ".............x", off: 12 * testBlock, length: 2 * testBlock, first: 12, end: 13},
+		{layout: "..x...........", off: 0, length: 4 * testBlock},
+		{layout: ".............x", off: 12 * testBlock, length: 2 * testBlock},
 	} {
 		for _, kept := range []bool{false, true} { // a kept file has places of its own in the cache
 			t.Run(fmt.Sprintf("%s from %d for %d, kept %v", c.layout, c.off, c.length, kept), func(t *testing.T) {
@@ -603,7 +608,11 @@ func TestPreviewFillAsksForWhatIsMissing(t *testing.T) {
 					t.Error("what the play is loading counts as here")
 				}
 
-				if err != nil {
+				if strings.Contains(c.layout, "x") && c.end == 0 {
+					if !errors.Is(err, errors.ErrUnsupported) {
+						t.Fatalf("another file: %v", err)
+					}
+				} else if err != nil {
 					t.Fatalf("fill: %v", err)
 				}
 				var ranges []string
@@ -1031,6 +1040,8 @@ func TestPreviewFillFollowsRedirects(t *testing.T) {
 					http.ServeContent(w, req, "f.mkv", time.Time{}, bytes.NewReader(r.media.data))
 				}))
 				defer other.Close()
+				var advance atomic.Int64
+				r.eng.now = func() time.Time { return time.Now().Add(time.Duration(advance.Load())) }
 				r.other = other.URL
 				raw := "https://" + previewOtherHost + "/film"
 				r.answer = answerWith(302, "", "Location", raw)
@@ -1039,6 +1050,7 @@ func TestPreviewFillFollowsRedirects(t *testing.T) {
 				}
 				for range 2 {
 					before := len(r.requests()) + int(there.Load())
+					advance.Add(int64(previewGap))
 					cost, err := r.fill(40, 42)
 					sent := len(r.requests()) + int(there.Load()) - before
 					if cost.Requests != sent || cost.Asked != int64(sent)*2*testBlock {
@@ -1402,7 +1414,8 @@ func TestPreviewTLS(t *testing.T) {
 	tr := base.(*http.Transport).Clone()
 	tr.TLSClientConfig.RootCAs = roots
 	http.DefaultTransport = tr
-	e := NewEngine(r.svc, EngineOptions{Cache: r.disk, BlockSize: testBlock})
+	var advance atomic.Int64
+	e := NewEngine(r.svc, EngineOptions{Cache: r.disk, BlockSize: testBlock, Now: func() time.Time { return time.Now().Add(time.Duration(advance.Load())) }})
 	http.DefaultTransport = base
 	defer e.Close()
 	defer e.hc.CloseIdleConnections()
@@ -1413,6 +1426,7 @@ func TestPreviewTLS(t *testing.T) {
 			p.URL = srv.URL + path
 			f := e.newFile(r.rel.ID, p)
 			src := &httpSource{f: f, ctx: f.ctx}
+			advance.Add(int64(previewGap))
 			cost, err := src.FillPreview(ctx, int64(40+2*i+j)*testBlock, testBlock)
 			f.cancel()
 			if err != nil || cost.Requests != j+1 || cost.Received != testBlock {
@@ -1432,7 +1446,7 @@ func TestPreviewTLS(t *testing.T) {
 }
 
 // A canceled fill ends a dial or a silent handshake without waiting for
-// the peer. The next fill is free to start as soon as this one returns.
+// the peer. Even an interrupted connection sets the pace for the next fill.
 func TestPreviewCancelsDial(t *testing.T) {
 	for _, stage := range []string{"dial", "socks5", "tls"} {
 		t.Run(stage, func(t *testing.T) {
@@ -1476,6 +1490,7 @@ func TestPreviewCancelsDial(t *testing.T) {
 					}()
 				}
 				e.previewClient = &http.Client{Transport: tr}
+				start := time.Now()
 				done := make(chan error, 1)
 				go func() {
 					cost, err := s.FillPreview(t.Context(), 40*testBlock, testBlock)
@@ -1499,12 +1514,17 @@ func TestPreviewCancelsDial(t *testing.T) {
 				default:
 					t.Error("connection setup outlived the request")
 				}
-				// A second request reaches its transport immediately.
+				// No charge for setup, but the gap still runs from the first dial.
 				sent := false
 				e.previewClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 					sent = true
 					return nil, io.ErrUnexpectedEOF
 				})
+				next := start.Add(previewGap)
+				if cost, err := s.FillPreview(t.Context(), 41*testBlock, testBlock); sent || cost != (core.PreviewCost{}) || core.SourceRetryAt(err) != next {
+					t.Fatalf("after interrupted setup: %+v, %v", cost, err)
+				}
+				time.Sleep(time.Until(next))
 				if _, err := s.FillPreview(t.Context(), 41*testBlock, testBlock); !sent {
 					t.Errorf("next fill blocked: %v", err)
 				}
@@ -1635,4 +1655,79 @@ func TestPreviewLeavesIdlePlayConnectionsAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
+}
+
+// A gap before a piece from a previous play must not hide a bad piece.
+func TestPreviewRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		gap, other, broken bool
+	}{
+		{"present", false, false, false}, {"gap", true, false, false}, {"another file", true, true, false}, {"damaged", true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			open := func() *segcache.Cache {
+				disk, err := segcache.Open(dir, 1<<30, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = disk.Account(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				return disk
+			}
+			disk := open()
+			s := previewTestFile(t, config.DebridRealDebrid, EngineOptions{Cache: disk})
+			f := s.f
+			tag := f.tag
+			if tc.other {
+				tag[0]++
+			}
+			for _, i := range []int64{41, 42} {
+				if err := disk.PutParts(f.id, f.segment(i), tag[:], make([]byte, testBlock)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := disk.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.broken {
+				files, _ := filepath.Glob(filepath.Join(dir, "data", "*", "*", "42.seg"))
+				if len(files) != 1 {
+					t.Fatalf("segment files %v", files)
+				}
+				if err := os.WriteFile(files[0], make([]byte, 16+8+testBlock), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			disk = open()
+			defer disk.Close()
+			if err := disk.Pin(f.id, "playback:live"); err != nil {
+				t.Fatal(err)
+			}
+			s = previewTestFile(t, config.DebridRealDebrid, EngineOptions{Cache: disk})
+			s.f.e.previewClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if got := req.Header.Get("Range"); got != fmt.Sprintf("bytes=%d-%d", 40*testBlock, 41*testBlock-1) {
+					t.Errorf("asked for %s", got)
+				}
+				return previewAnswer(req, 500, ""), nil
+			})}
+			start := int64(41 * testBlock)
+			if tc.gap {
+				start -= testBlock
+			}
+			cost, err := s.FillPreview(t.Context(), start, 43*testBlock-start)
+			switch {
+			case tc.other || tc.broken:
+				if !errors.Is(err, errors.ErrUnsupported) || cost.Requests != 0 {
+					t.Fatalf("unusable piece: %+v %v", cost, err)
+				}
+			default:
+				if !s.PreviewReserve(41*testBlock, 43*testBlock) || tc.gap != (cost.Requests == 1) || !tc.gap && err != nil {
+					t.Fatalf("verified pieces: %+v %v", cost, err)
+				}
+			}
+		})
+	}
 }

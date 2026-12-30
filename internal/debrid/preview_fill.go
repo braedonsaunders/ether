@@ -80,6 +80,7 @@ func (s *httpSource) beginPreview(ctx context.Context) (_ context.Context, done 
 type previewCache interface {
 	core.SegmentPreviewCache
 	core.HeldSegments
+	CheckPreviewSegment(id string, segment int, tag [8]byte, size int64) error
 }
 
 // FillPreview implements core.PreviewFiller.
@@ -94,7 +95,22 @@ func (s *httpSource) FillPreview(ctx context.Context, off, length int64) (cost c
 		return cost, core.ErrNotAvailable
 	}
 	defer done()
-	first, end, err := f.missingRun(ctx, share, off, min(length, f.size-off))
+	// The first connection attempt sets the pace for the next fill. Leave the
+	// worker free to decode held frames during the gap.
+	if next := e.previewPace.nextFor(s.PreviewService()); e.now().Before(next) {
+		return cost, core.PreviewGapUntil(next)
+	}
+	length = min(length, f.size-off)
+	// Check the entire mark before sending even the first missing run.
+	for i := off / e.block; i*e.block < off+length; i++ {
+		if err := ctx.Err(); err != nil {
+			return cost, err
+		}
+		if err := share.CheckPreviewSegment(f.id, f.segment(i), f.tag, int64(len(f.tag))+f.blockLen(i)); err != nil {
+			return cost, err
+		}
+	}
+	first, end, err := f.missingRun(ctx, share, off, length)
 	if err != nil || first == end {
 		return cost, err
 	}
@@ -240,21 +256,13 @@ func (t *previewTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	f := t.file
 	host := torBoxMediaHostKey(req.URL)
 	first := t.cost.Requests == 0
-	wait := f.e.previewPace.next.Sub(f.e.now())
-	if wait > 0 {
-		if err := sleep(ctx, wait); err != nil {
-			return nil, err
-		}
-	}
-	slow, err := f.admitPreview(ctx, route.key, host, first)
-	if err != nil {
+	if err := f.admitPreview(ctx, route.key, host); err != nil {
 		return nil, err
 	}
 	share := f.e.cache.(previewCache)
 	blocks := (t.bytes-1)/f.e.block + 1
-	// Only a wait or a redirect separates us from the initial checks.
 	// A play may have taken some pieces. Never alter a checked Range.
-	if !first || wait > 0 {
+	if !first {
 		link, gen, ok := f.previewLink()
 		if !ok || gen != t.gen || !f.e.previewHost(link.Provider, req.URL.String()) || !f.e.previewPlace(link.Provider, req.URL.String()) {
 			return nil, core.ErrNotAvailable
@@ -275,11 +283,11 @@ func (t *previewTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		return nil, err
 	}
 	var sent atomic.Pointer[time.Time]
-	var denied atomic.Bool
+	var denied atomic.Pointer[error]
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
-			if _, err := f.admitPreview(req.Context(), route.key, host, first); err != nil {
-				denied.Store(true)
+			if err := f.admitPreview(req.Context(), route.key, host); err != nil {
+				denied.Store(&err)
 				if info.Conn != nil {
 					info.Conn.Close()
 				}
@@ -289,20 +297,23 @@ func (t *previewTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			sent.Store(&now)
 		},
 	})
+	if first {
+		f.e.previewPace.start(f.e.now(), route.key)
+	}
 	resp, err := t.next.RoundTrip(req.WithContext(ctx))
 	if at := sent.Load(); at != nil {
-		f.e.previewPace.sent(*at, route.key, host, slow)
+		f.e.previewPace.sent(*at, route.key, host)
 		f.e.noteMediaRequest(req)
 		t.cost.Requests++
 		t.cost.Asked += t.bytes
 		settle(t.bytes)
 	} else {
 		settle(0)
-		if denied.Load() {
+		if refusal := denied.Load(); refusal != nil {
 			if resp != nil {
 				resp.Body.Close()
 			}
-			return nil, core.ErrNotAvailable
+			return nil, *refusal
 		}
 	}
 	return resp, err
@@ -336,6 +347,9 @@ func (f *remoteFile) askForPreview(ctx context.Context, link Payload, gen int, f
 		stop()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		if retry, ok := errors.AsType[core.PreviewGapUntil](err); ok {
+			return nil, retry
 		}
 		for _, refusal := range []error{core.ErrNotAvailable, core.ErrPreviewBusy, core.ErrPreviewFull, core.ErrBudgetExhausted} {
 			if errors.Is(err, refusal) {
@@ -383,7 +397,7 @@ func (e *Engine) previewThrottle(provider string, resp *http.Response) error {
 		}
 		return fmt.Errorf("debrid: HTTP 429: %w: %w", core.ErrSourceUnavailable, refusal)
 	}
-	err := fmt.Errorf("debrid: HTTP %d: %w", resp.StatusCode, core.ErrSourceUnavailable)
+	err := fmt.Errorf("debrid: HTTP %d: %w: %w", resp.StatusCode, core.ErrSourceUnavailable, core.ErrPreviewRefused)
 	if named {
 		return &core.SourceCooldownError{Account: route.name, Until: until, Cause: err}
 	}

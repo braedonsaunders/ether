@@ -21,6 +21,9 @@ type previewTestCache struct {
 	core.SegmentPreviewCache
 }
 
+// This in-memory cache has no pieces from an earlier server run.
+func (*previewTestCache) CheckPreviewSegment(string, int, [8]byte, int64) error { return nil }
+
 func (c *previewTestCache) PreviewRoom(string, [8]byte, int64) error {
 	if c.busy.Load() {
 		return core.ErrPreviewBusy

@@ -213,6 +213,7 @@ var keepPreSendSentinels = []struct {
 	{"core.ErrPreparing", core.ErrPreparing, KeepPreSendAbort},
 	{"core.ErrPreviewBusy", core.ErrPreviewBusy, KeepPreSendAbort},
 	{"core.ErrPreviewFull", core.ErrPreviewFull, KeepPreSendAbort},
+	{"core.ErrPreviewRefused", core.ErrPreviewRefused, KeepPreSendAbort},
 	{"core.ErrPreviewTaken", core.ErrPreviewTaken, KeepPreSendAbort},
 	{"core.ErrScopedQueueBusy", core.ErrScopedQueueBusy, KeepPreSendAbort},
 	{"core.ErrSourceUnavailable", core.ErrSourceUnavailable, KeepPreSendAbort},

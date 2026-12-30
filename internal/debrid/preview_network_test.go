@@ -67,7 +67,7 @@ func TestPreviewPaceTLS(t *testing.T) {
 		budget := core.WithQuotaBudget(ctx, func(_ context.Context, _, _ string, n int64) error { charged += n; return nil })
 		start := time.Now()
 		cost, err := s.FillPreview(budget, 2*testBlock+1, 1)
-		if cost.Requests != 2 || charged != 2*testBlock || hops.Load() != 2 || time.Since(start) != 5*time.Second {
+		if cost.Requests != 2 || charged != 2*testBlock || hops.Load() != 2 || time.Since(start) != 0 {
 			t.Fatalf("hops %d, charged %d, cost %+v, elapsed %v: %v", hops.Load(), charged, cost, time.Since(start), err)
 		}
 		raw := "https://127.0.0.1/play"

@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptrace"
@@ -115,62 +116,135 @@ func TestPreviewRefusals(t *testing.T) {
 }
 
 func TestPreviewSendGap(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := pacedFile(t, config.DebridRealDebrid)
-		e := s.f.e
-		var times []time.Time
-		e.previewClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			times = append(times, time.Now())
-			if len(times) == 1 {
-				resp := previewAnswer(req, 302, "")
-				resp.Header.Set("Location", "https://other.example/file")
-				return resp, nil
-			}
-			return previewAnswer(req, 500, ""), nil
-		})}
-		s.FillPreview(t.Context(), 0, testBlock)
-		a := e.svc.entries[0]
-		cfg := a.config()
-		cfg.Kind = config.DebridAllDebrid
-		a.cfg.Store(&cfg)
-		s.FillPreview(t.Context(), 0, testBlock)
-		if len(times) != 3 || times[1].Sub(times[0]) != 5*time.Second || times[2].Sub(times[1]) != 5*time.Second {
-			t.Fatalf("sends %v", times)
-		}
-	})
+	for _, tc := range []struct {
+		name    string
+		gap     time.Duration
+		connect time.Duration
+	}{
+		{"server", 5 * time.Second, 0}, {"after 429", 2 * time.Minute, 0},
+		{"slow dial", 5 * time.Second, 1500 * time.Millisecond}, {"cut off", 5 * time.Second, 1500 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := pacedFile(t, config.DebridRealDebrid)
+				e := s.f.e
+				start := time.Now()
+				if tc.name == "after 429" {
+					e.previewPace.refused(config.DebridRealDebrid, &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"60"}}}, start.Add(-time.Minute))
+				}
+				var times []time.Time
+				e.previewClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					times = append(times, time.Now())
+					if len(times) == 1 {
+						time.Sleep(tc.connect)
+						if tc.name == "cut off" {
+							e.previewGivesWay()
+							return nil, req.Context().Err()
+						}
+					}
+					if tc.name == "cut off" {
+						return previewAnswer(req, 500, ""), nil
+					}
+					if (len(times) == 2) != (req.URL.Host == "other.example") {
+						t.Errorf("wrong destination on send %d", len(times))
+					}
+					if len(times) == 1 {
+						resp := previewAnswer(req, 302, "")
+						// Time spent getting the redirect counts towards the gap.
+						time.Sleep(time.Second)
+						resp.Header.Set("Location", "https://other.example/file")
+						return resp, nil
+					}
+					return previewAnswer(req, 500, ""), nil
+				})}
+				cost, err := s.FillPreview(t.Context(), 0, testBlock)
+				if tc.name == "cut off" {
+					if cost.Requests != 0 || len(times) != 1 || !errors.Is(err, context.Canceled) {
+						t.Fatalf("interrupted dial: %+v %v", cost, err)
+					}
+				} else if cost.Requests != 2 || len(times) != 2 || times[1].Sub(start) != tc.connect+time.Second || time.Since(start) != tc.connect+time.Second {
+					t.Fatalf("redirect: %+v %v, sends %v", cost, err, times)
+				}
+				if tc.name == "server" {
+					a := e.svc.entries[0]
+					cfg := a.config()
+					cfg.Kind = config.DebridAllDebrid
+					a.cfg.Store(&cfg)
+				}
+				for _, at := range []time.Duration{2 * time.Second, 4 * time.Second} {
+					time.Sleep(time.Until(start.Add(at)))
+					e.previewGivesWay()
+					now := time.Now()
+					c, err := s.FillPreview(t.Context(), 0, testBlock)
+					if c.Requests != 0 || !time.Now().Equal(now) || core.SourceRetryAt(err) != start.Add(tc.gap) {
+						t.Fatalf("during gap: %+v %v", c, err)
+					}
+				}
+				before := len(times)
+				time.Sleep(time.Until(start.Add(tc.gap)))
+				s.FillPreview(t.Context(), 0, testBlock)
+				if len(times) != before+1 || times[len(times)-1].Sub(start) != tc.gap {
+					t.Fatalf("sends %v", times)
+				}
+			})
+		})
+	}
 }
 
 func TestPreviewTorBoxMinute(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := pacedFile(t, config.DebridTorBox)
-		e := s.f.e
-		now := time.Now()
-		e.now = func() time.Time { return now }
-		h := &torBoxMediaHost{changed: make(chan struct{})}
-		e.torBoxMedia.hosts = map[string]*torBoxMediaHost{"media.example": h}
-		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, s.f.pl.URL, nil)
-		for range 119 {
-			h.noteSent(req, now)
-		}
-		e.previewClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) { return previewAnswer(req, 500, ""), nil })}
-		for _, tc := range []struct {
-			wait time.Duration
-			want int
-		}{{0, 1}, {5 * time.Second, 0}, {55 * time.Second, 1}} {
-			now = now.Add(tc.wait)
-			cost, err := s.FillPreview(t.Context(), 0, testBlock)
-			if cost.Requests != tc.want {
-				t.Fatalf("after %v got %+v: %v", tc.wait, cost, err)
-			}
-			if len(h.sent) != 119 || !h.next.IsZero() {
-				t.Fatal("preview paced a play")
-			}
-		}
-	})
+	for _, tc := range []struct {
+		name        string
+		plays, hops int
+		want        []int
+	}{
+		{"one request", 119, 1, []int{1, 0}},
+		{"three redirects", 106, 4, []int{4, 4, 4, 2, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := pacedFile(t, config.DebridTorBox)
+				e := s.f.e
+				start := time.Now()
+				h := &torBoxMediaHost{changed: make(chan struct{})}
+				e.torBoxMedia.hosts = map[string]*torBoxMediaHost{"media.example": h}
+				req, _ := http.NewRequestWithContext(t.Context(), "GET", s.f.pl.URL, nil)
+				for range tc.plays {
+					h.noteSent(req, start)
+				}
+				hops := 0
+				e.previewClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					hops++
+					if hops < tc.hops {
+						resp := previewAnswer(req, 302, "")
+						resp.Header.Set("Location", "/hop")
+						return resp, nil
+					}
+					return previewAnswer(req, 500, ""), nil
+				})}
+				check := func(want int) {
+					t.Helper()
+					hops = 0
+					cost, err := s.FillPreview(t.Context(), 0, testBlock)
+					if cost.Requests != want || hops != want {
+						t.Fatalf("after %v got %+v: %v, want %d", time.Since(start), cost, err, want)
+					}
+					if len(h.sent) != tc.plays || !h.next.IsZero() {
+						t.Fatal("preview paced a play")
+					}
+				}
+				for _, want := range tc.want {
+					check(want)
+					time.Sleep(previewGap)
+				}
+				time.Sleep(time.Until(start.Add(time.Minute)))
+				check(tc.hops)
+			})
+		})
+	}
 }
 
-// During a redirect gap the play can take the bytes or the room, or start
-// its own request. None of these cases may spend another request.
+// A play can take the pieces or room, or start a request while the
+// redirect is on its way. Check again before following it.
 func TestPreviewRecheckHop(t *testing.T) {
 	for _, why := range []string{"request", "piece", "room", "link"} {
 		t.Run(why, func(t *testing.T) {
@@ -185,29 +259,24 @@ func TestPreviewRecheckHop(t *testing.T) {
 					}
 					resp := previewAnswer(req, 302, "")
 					resp.Header.Set("Location", "https://other.example/hop")
+					switch why {
+					case "request":
+						e.previewGivesWay()
+					case "piece":
+						s.f.bmu.Lock()
+						s.f.mem.Add(0, make([]byte, testBlock))
+						s.f.bmu.Unlock()
+					case "room":
+						e.cache.(*previewTestCache).busy.Store(true)
+					case "link":
+						s.f.markLinkExpired(s.f.gen)
+					}
 					return resp, nil
 				})}
-				done := make(chan int, 1)
-				go func() { cost, _ := s.FillPreview(t.Context(), 0, testBlock); done <- cost.Requests }()
-				synctest.Wait()
 				start := time.Now()
-				switch why {
-				case "request":
-					e.previewGivesWay()
-				case "piece":
-					s.f.bmu.Lock()
-					s.f.mem.Add(0, make([]byte, testBlock))
-					s.f.bmu.Unlock()
-				case "room":
-					e.cache.(*previewTestCache).busy.Store(true)
-				case "link":
-					s.f.markLinkExpired(s.f.gen)
-				}
-				if got := <-done; got != 1 || asked != 1 || e.rangeTraffic[fetchPreview].requests.Load() != 1 {
-					t.Fatalf("%d charged, %d sent, %d logged", got, asked, e.rangeTraffic[fetchPreview].requests.Load())
-				}
-				if why == "request" && time.Since(start) != 0 {
-					t.Fatal("play waited out the gap")
+				cost, err := s.FillPreview(t.Context(), 0, testBlock)
+				if !time.Now().Equal(start) || cost.Requests != 1 || asked != 1 || e.rangeTraffic[fetchPreview].requests.Load() != 1 || !core.SourceRetryAt(err).IsZero() {
+					t.Fatalf("charged %+v, sent %d, logged %d: %v", cost, asked, e.rangeTraffic[fetchPreview].requests.Load(), err)
 				}
 			})
 		})
@@ -316,7 +385,10 @@ func TestPreviewInFlight(t *testing.T) {
 					}
 					return nil, io.ErrUnexpectedEOF
 				})}
-				cost, _ := s.FillPreview(t.Context(), 0, testBlock)
+				cost, err := s.FillPreview(t.Context(), 0, testBlock)
+				if tc.status < 0 && core.SourceRetryAt(err) != time.Now().Add(time.Second) {
+					t.Errorf("lost retry time at handoff: %v", err)
+				}
 				if (cost.Requests == 1) != tc.sent {
 					t.Fatalf("cost %+v", cost)
 				}
@@ -338,7 +410,9 @@ func TestPreviewPlayAlreadyFetching(t *testing.T) {
 				t.Error("dispatched beside an active range")
 				return previewAnswer(req, 500, ""), nil
 			})}
-			if cost, err := s.FillPreview(t.Context(), 0, testBlock); err != core.ErrNotAvailable || cost.Requests != 0 {
+			now := time.Now()
+			f.e.now = func() time.Time { return now }
+			if cost, err := s.FillPreview(t.Context(), 0, testBlock); !errors.Is(err, core.ErrNotAvailable) || core.SourceRetryAt(err) != now.Add(time.Second) || cost.Requests != 0 {
 				t.Fatalf("cost %+v, err %v", cost, err)
 			}
 		})
@@ -346,7 +420,7 @@ func TestPreviewPlayAlreadyFetching(t *testing.T) {
 }
 
 // Move the engine clock without moving the wall clock. Both the gap
-// between sends and the slower pace after a refusal follow the engine.
+// between fetches and the slower pace after a refusal follow the engine.
 func TestPreviewPaceClock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := pacedFile(t, config.DebridTorBox)
@@ -365,6 +439,7 @@ func TestPreviewPaceClock(t *testing.T) {
 			}
 		}
 		check(1)
+		check(0) // the worker can do held work during the gap
 		now = now.Add(previewGap)
 		check(1)
 		e.previewPace.refused(config.DebridTorBox, &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"60"}}}, now)

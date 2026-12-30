@@ -160,6 +160,19 @@ type HeldReaderAt interface {
 	HeldParts() int
 }
 
+// ErrPreviewRefused marks a service-wide pause after HTTP 503.
+var ErrPreviewRefused = errors.New("service paused preview requests")
+
+// PreviewLoading lets a play finish its current range before the next look.
+func PreviewLoading(now time.Time) error { return PreviewGapUntil(now.Add(time.Second)) }
+
+// PreviewGapUntil gives the worker time to use pieces already here.
+type PreviewGapUntil time.Time
+
+func (e PreviewGapUntil) RetryAt() time.Time { return time.Time(e) }
+func (PreviewGapUntil) Error() string        { return "waiting for the next preview request" }
+func (PreviewGapUntil) Unwrap() error        { return ErrNotAvailable }
+
 // PreviewFiller brings parts of a title that no play has loaded into the previews'
 // share of the disk cache (SegmentPreviewCache), and gives them back to ordinary
 // use once a play had them. Plays go first: the next request of one ends a fill,
@@ -168,12 +181,17 @@ type PreviewFiller interface {
 	PreviewDelivery
 	// FillPreview stores what is missing of the length bytes from off on, in whole
 	// pieces as the source cuts the title. What is here, or on its way to a play,
-	// is left out. One call asks for the first missing pieces in a row and may
-	// follow redirects. Check HeldFrom afterwards. If a play is loading all
+	// is left out. One call asks for the first missing run and follows up
+	// to three checked redirects immediately. Each request counts towards
+	// the allowance. The first connection attempt sets the pace even if cut off.
+	// Check HeldFrom afterwards. If a play is loading all
 	// that is missing, the cost is zero and the error nil while HeldFrom is
 	// still short. A request being written when the fill is cancelled still counts.
 	// The errors a caller tells apart:
 	//   - ErrNotAvailable: the source can't be asked now, or has nothing for this.
+	//     SourceRetryAt gives the next look during the gap or an active play read.
+	//   - errors.ErrUnsupported: a damaged or unrelated piece blocks this mark.
+	//   - ErrPreviewRefused: the service is unavailable (503).
 	//   - ErrPreviewBusy, ErrPreviewFull: of the cache, see there.
 	//   - context.Canceled: a play went first, or the title's source was closed.
 	//   - ErrDebridThrottled: too many requests, until SourceRetryAt if that is known.

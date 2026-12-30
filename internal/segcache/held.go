@@ -1,6 +1,11 @@
 package segcache
 
-import "path/filepath"
+import (
+	"errors"
+	"path/filepath"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
 
 // localIndex is the cache whose index is in this server's memory, or nil.
 func (c *Cache) localIndex() *Cache {
@@ -65,4 +70,51 @@ func (c *Cache) HasTaggedSegment(id string, seg int, tag [8]byte, size int64) bo
 		return e != nil && !e.unverified && e.tagged && e.tag == tag && e.size == size
 	}
 	return false
+}
+
+// CheckPreviewSegment lets a fill use an earlier play's pieces after a
+// restart. Absence is fine. A different file or a damaged piece occupies
+// the slot and cannot be replaced by a preview.
+func (c *Cache) CheckPreviewSegment(id string, seg int, tag [8]byte, size int64) error {
+	return c.checkPreviewSegment(id, seg, tag, size, readSegment)
+}
+
+func (c *Cache) checkPreviewSegment(id string, seg int, tag [8]byte, size int64, read func(string, int64) ([]byte, error)) error {
+	if c = c.localIndex(); c == nil {
+		return core.ErrPreviewFull
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.passThrough {
+		return core.ErrPreviewFull
+	}
+	r := c.rels[id]
+	if r == nil || r.segs[seg] == nil {
+		return nil
+	}
+	e := r.segs[seg]
+	if e.size != size || size < int64(len(tag)) {
+		return errors.ErrUnsupported
+	}
+	if e.unverified || !e.tagged {
+		// As in ReadIndexedSegment, hold neither the segment lock nor the
+		// index during the verified read. A replacement, which can reuse the
+		// entry, invalidates even a failed read. Leave the new piece for the
+		// next look.
+		path, touched := filepath.Join(r.dir, segName(seg)), e.touched
+		c.mu.Unlock()
+		data, err := read(path, size)
+		c.mu.Lock()
+		if c.closed || c.passThrough || c.rels[id] != r || r.segs[seg] != e || e.touched != touched || e.size != size {
+			return core.ErrPreviewBusy
+		}
+		if err != nil {
+			return errors.ErrUnsupported
+		}
+		e.tag, e.tagged, e.unverified = [8]byte(data), true, false
+	}
+	if e.tag != tag {
+		return errors.ErrUnsupported
+	}
+	return nil
 }
