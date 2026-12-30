@@ -46,7 +46,7 @@ func (s *Server) projectPreparedPlexTracks(ctx context.Context, pr *Request, tit
 	access.Device.ID, access.Item = pr.ClientID, title.Key
 	// The provider track remains an external text file. Only dialects with
 	// known sidecar support may receive an automatic selection.
-	selectSidecar := subtitles != "burn" && (subtitles == "sidecar" || browserClient(pr) || plexMobileOrTVBedrockClient(pr) || plexFireTV(pr))
+	selectSidecar := subtitles != "burn" && (subtitles == "sidecar" || browserClient(pr) || plexMobileOrTVBedrockClient(pr) || plexFireTV(pr) || plexAppleTVClient(pr))
 	info := frontend.ProjectSourceTracks(ctx, s.svc().subtitles, frontend.SourceTrackRequest{
 		Access: access, Title: title, Media: media, ReleaseID: release.ID, ReleaseName: release.Name, SourceRevision: revision, PlayID: playID,
 		RequestedAt: requested, SourceOpenedAt: opened, ManualSubtitle: manual, SuppressAutomaticSelection: !selectSidecar,
