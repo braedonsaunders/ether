@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/diskroom"
+	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/safefetch"
 	"github.com/braedonsaunders/ether/internal/segcache"
 )
@@ -101,6 +103,10 @@ type previewRig struct {
 	viewer atomic.Int64
 }
 
+// previewRefusedHost refuses every connection to a rig's film. The port that a closed
+// listener leaves can belong to the server of another test a moment later.
+const previewRefusedHost = "127.0.0.1:1"
+
 func newPreviewRig(t *testing.T, provider string) *previewRig {
 	t.Helper()
 	h := newHarness(t, previewFilmSize, provider)
@@ -139,7 +145,14 @@ func newPreviewRig(t *testing.T, provider string) *previewRig {
 		t.Fatal(err)
 	}
 	r.disk = &previewShare{Cache: disk}
+	dial := egress.TCPDialer(mediaDialTimeout, 30*time.Second)
 	eng := newFixtureEngine(r.svc, EngineOptions{Inner: r.inner, Cache: r.disk, HedgeDelay: -1, BlockSize: testBlock, Logger: r.svc.log,
+		dialMedia: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == previewRefusedHost {
+				return nil, &net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED}
+			}
+			return dial(ctx, network, addr)
+		},
 		WrapMediaTransport: func(next http.RoundTripper) http.RoundTripper {
 			return roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				mode, _ := req.Context().Value(fetchModeKey{}).(fetchMode)
@@ -408,12 +421,6 @@ var previewProviders = []string{config.DebridRealDebrid, config.DebridTorBox, co
 // pause, no mark, nothing in its memory or its measured speed. A link that gives a
 // preview nothing is not asked by another one.
 func TestPreviewFillChangesNothingForThePlay(t *testing.T) {
-	closed, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	nobody := closed.Addr().String()
-	closed.Close()
 	const first, end = 40, 43
 	const bad = "the link gives nothing"
 	for _, provider := range previewProviders {
@@ -451,7 +458,7 @@ func TestPreviewFillChangesNothingForThePlay(t *testing.T) {
 				panic(http.ErrAbortHandler)
 			}},
 			{name: "connection reset", answer: resetAnswer},
-			{name: "connection refused", host: nobody},
+			{name: "connection refused", host: previewRefusedHost},
 		} {
 			t.Run(provider+"/"+c.name, func(t *testing.T) {
 				t.Parallel()
