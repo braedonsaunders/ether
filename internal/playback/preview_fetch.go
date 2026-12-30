@@ -1,6 +1,8 @@
 package playback
 
 import (
+	"context"
+	"errors"
 	"maps"
 	"slices"
 	"sort"
@@ -166,4 +168,91 @@ func previewDirectReserve(src core.PreviewSource, info core.MediaInfo, pos time.
 		return false
 	}
 	return src.PreviewReserve(pts[i].Offset, pts[j].Offset)
+}
+
+// PreviewPlaying reports whether this viewer still has a current play.
+func (m *Manager) PreviewPlaying(input string) bool {
+	g := m.generationFor(input)
+	if g == nil {
+		return false
+	}
+	now := m.now()
+	s := g.sess
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cur == g && s.readAheadHolderLocked() && s.viewerState == "playing" && now.Sub(s.viewerAt) <= viewerReportGap
+}
+
+// FetchPreview asks for one missing run. The worker checks again whether
+// the whole frame is here before giving it to the decoder.
+func (m *Manager) FetchPreview(ctx context.Context, input string, at time.Duration) (int, error) {
+	g := m.generationFor(input)
+	if g == nil || !g.acquire() {
+		return 0, core.ErrNotAvailable
+	}
+	defer g.release()
+	src, ok := g.src.(interface {
+		core.PreviewSource
+		core.HeldReaderAt
+	})
+	if !ok {
+		return 0, core.ErrNotAvailable
+	}
+	index := g.previewIndex()
+	off, length, ok := g.heldSpan(index, at)
+	if !ok {
+		return 0, errors.ErrUnsupported
+	}
+	if here, _ := g.heldPreviewHead(src, index); !here {
+		return 0, core.ErrNotAvailable
+	}
+	// PreviewBudget checks PreviewFetchReason now and for each request.
+	budget, err := m.PreviewBudget(ctx, input, at)
+	if err != nil {
+		return 0, err
+	}
+	job, cancel := context.WithCancel(budget)
+	defer cancel()
+	if g.ctx != nil {
+		defer context.AfterFunc(g.ctx, cancel)()
+	}
+	s := g.sess
+	s.mu.Lock()
+	if s.cur != g || s.closed || s.viewerState != "playing" || s.previewCancel != nil {
+		s.mu.Unlock()
+		return 0, core.ErrNotAvailable
+	}
+	s.previewCancel = cancel
+	s.mu.Unlock()
+	cost, err := src.FillPreview(job, off, length)
+	s.mu.Lock()
+	s.previewCancel = nil
+	s.previewCost.Requests += cost.Requests
+	s.previewCost.Asked += cost.Asked
+	s.previewCost.Received += cost.Received
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		m.logPreviewCost(s)
+	}
+	if err == nil && cost.Requests == 0 && src.HeldFrom(off, length) < length {
+		// A play is loading the missing pieces. Spend no try.
+		err = core.PreviewLoading(m.now())
+	}
+	m.log.Debug("seek preview fetch", "session", s.id, "slot", at, "bytes", cost.Received, "requests", cost.Requests, "err", err)
+	return cost.Requests, err
+}
+
+// If a request is still ending, let it report the final totals. Stopping
+// a play never waits for a preview.
+func (m *Manager) logPreviewCost(s *session) {
+	s.mu.Lock()
+	if s.previewCancel != nil || s.previewCost.Requests == 0 {
+		s.mu.Unlock()
+		return
+	}
+	cost := s.previewCost
+	s.previewCost = core.PreviewCost{}
+	s.mu.Unlock()
+	m.log.Info("seek previews for playback", "session", s.id, "requests", cost.Requests, "asked", cost.Asked, "bytes", cost.Received)
 }

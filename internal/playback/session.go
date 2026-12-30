@@ -353,6 +353,8 @@ type session struct {
 	previewMotion         time.Time // last advance, even with repeated reports
 	previewStall          time.Time // most recent stall, including client and encoder stalls
 	previewStalls         int
+	previewCancel         context.CancelFunc
+	previewCost           core.PreviewCost
 	previewSpent          int64                 // rounded bytes requested, across source changes
 	viewing               viewingClock          // guarded by mu
 	outputViewing         viewingClock          // guarded by mu
@@ -737,6 +739,9 @@ func (s *session) releaseSourcePausedBuffersLocked() {
 }
 
 func (s *session) setViewerStateLocked(state string, now time.Time) {
+	if state != "playing" && s.previewCancel != nil {
+		s.previewCancel()
+	}
 	s.reserveRevision++
 	if state == "paused" || state == "stopped" {
 		s.cancelReadAheadPreparationLocked()

@@ -3350,6 +3350,9 @@ func (m *Manager) detachSessionLocked(s *session) *generation {
 	m.noteVelaReplaySurfaceLocked(s, true)
 	s.mu.Lock()
 	s.closed = true
+	if s.previewCancel != nil {
+		s.previewCancel()
+	}
 	s.addonPlay.Cancel()
 	if s.stopCancel != nil {
 		s.stopCancel()
@@ -3401,6 +3404,7 @@ func (m *Manager) finishSessionStop(ctx context.Context, s *session, g *generati
 	if hls, ok := m.deps.HLSLookup(id); ok && hls != nil {
 		m.deps.Transcoder.Stop(hls.ID())
 	}
+	m.logPreviewCost(s)
 	m.finishPlayTrials(s, g)
 	m.kickPins()
 	if !s.discPrewarm {
