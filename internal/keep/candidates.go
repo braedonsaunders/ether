@@ -549,8 +549,7 @@ func candidateList(found core.KeepReview, held holdings) (candidateRows, []candi
 		if r.IndexerID != "" {
 			choice = &candidateChoice{Token: rand.Text(), Row: len(rows.Eligible), Choice: Choice{Version: 1, Protocol: c.Protocol, Source: r.IndexerID, Release: r.ID, Content: r.InfoHash, Private: r.Private}}
 			if r.Target != nil {
-				b, _ := json.Marshal(r.Target)
-				choice.Choice.Target = string(b)
+				choice.Choice.Target = StoredTarget(r.Target)
 			}
 		}
 		if i >= maxEligible {

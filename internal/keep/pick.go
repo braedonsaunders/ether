@@ -203,6 +203,21 @@ func TargetKeyOf(t *core.ReleaseTarget) string {
 	return string(b)
 }
 
+// StoredTarget is t as a candidate choice stores it: JSON without the
+// bounded sibling episode-title list. A dubbed target keeps TitleLanguages as
+// its marker, and the list is rebuilt from the current catalogue when the
+// choice is used; storing it with every dubbed row on a long series would
+// spend the list's 256 KiB budget and cut the candidate rows short.
+func StoredTarget(t *core.ReleaseTarget) string {
+	if t == nil {
+		return ""
+	}
+	stored := *t
+	stored.OtherEpisodeTitles = nil
+	b, _ := json.Marshal(&stored)
+	return string(b)
+}
+
 // TargetKey is TargetKeyOf of a stored target ("" for none); false when
 // the stored target does not decode.
 func TargetKey(raw string) (string, bool) {

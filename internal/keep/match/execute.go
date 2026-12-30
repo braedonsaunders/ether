@@ -594,6 +594,7 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 	if t == nil || t.IsFutureRelease(now) {
 		return decision{}, false // Run reports it
 	}
+	rel.Target = p.episodeTitles(ctx, t, rel.Target)
 	a, files, ok := p.ownFiles(ctx, o, rel, now)
 	if !ok {
 		return decision{}, false
@@ -881,6 +882,7 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 	if t == nil {
 		return untitled
 	}
+	rel.Target = p.episodeTitles(ctx, t, rel.Target)
 	content := func(ctx context.Context) (debrid.KeepContent, error) {
 		_, c, err := p.known(ctx, d.ContentKey, d.ReleaseID)
 		return c, err

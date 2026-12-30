@@ -2833,7 +2833,7 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		}
 		if sreq.Type == core.TypeEpisode && rel.Target != nil && otherEpisodeTitles != nil &&
 			localizedEpisodeTitle(rel.Info, t, env.lang) {
-			if siblings := otherEpisodeTitles.get(); siblings != nil {
+			if siblings := otherEpisodeTitles.get(); len(siblings) > 0 {
 				target := *rel.Target
 				target.TitleLanguages, target.OtherEpisodeTitles = episodeLangs, siblings
 				rel.Target = &target

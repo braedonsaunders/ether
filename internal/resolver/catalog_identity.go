@@ -747,9 +747,6 @@ func clearIdentityVariants(cands []candidate) []candidate {
 	return out
 }
 
-// maxTargetEpisodeTitles bounds the sibling names carried on a release target.
-const maxTargetEpisodeTitles = 512
-
 // lazyEpisodeTitles builds the series' other episode titles at most once per
 // ranking, when the first release dubbed into another language needs them.
 // sync.Once keeps that safe if candidates are ever ranked concurrently.
@@ -770,29 +767,24 @@ func (l *lazyEpisodeTitles) get() []string {
 // otherEpisodeTitles lists stored names of the series' other episodes,
 // without names shared with t, for open-time file checks.
 func (f localIdentity) otherEpisodeTitles(t *core.Title) []string {
-	if t == nil || f.StoredTitles == nil {
+	if t == nil {
 		return nil
 	}
-	own := f.StoredTitles[t.Key]
-	out := []string{}
-	add := func(title string) {
-		if title != "" && len(out) <= maxTargetEpisodeTitles && title != t.Title && !slices.Contains(own, title) && !slices.Contains(out, title) {
-			out = append(out, title)
-		}
-	}
-	for _, n := range slices.Sorted(maps.Keys(f.Episodes)) {
-		add(f.Episodes[n])
-	}
-	for _, key := range slices.Sorted(maps.Keys(f.StoredTitles)) {
-		if key != t.Key {
-			for _, title := range f.StoredTitles[key] {
-				add(title)
-			}
-		}
-	}
-	// Never relax the check with a truncated list of sibling titles.
-	if len(out) > maxTargetEpisodeTitles {
+	return core.OtherEpisodeTitles(f.EpisodeIdentity, t.Key, t.Title)
+}
+
+// EpisodeTitlesForKeep rebuilds the bounded list of the series' other
+// episode titles for a stored dubbed target (a choice keeps only
+// TitleLanguages), from the current catalogue. Nil when the list cannot be
+// rebuilt completely, so the strict file check applies.
+func (s *Service) EpisodeTitlesForKeep(ctx context.Context, t *core.Title) []string {
+	if t == nil {
 		return nil
 	}
-	return out
+	identity := s.localEpisodeIdentity(ctx, t, searchRequestFor(t), nil)
+	titles := identity.otherEpisodeTitles(t)
+	if len(titles) == 0 {
+		return nil
+	}
+	return titles
 }

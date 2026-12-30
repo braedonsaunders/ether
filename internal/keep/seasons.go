@@ -548,8 +548,7 @@ func (s Service) seasonLists(ctx context.Context, episodes []seasonEpisode, foun
 			row.Step = steps[n]
 		}
 		if r.Target != nil {
-			b, _ := json.Marshal(r.Target)
-			choice.Target = string(b)
+			choice.Target = StoredTarget(r.Target)
 		}
 		if !ok || !rooms[i].fits(row) || !rooms[i].fits(choice) {
 			return false

@@ -34,6 +34,8 @@ func TestTargetKeyFields(t *testing.T) {
 		"SpecialTitles":       "check",
 		"ExpectedIDs":         "check",
 		"ReportedIDs":         "check",
+		"TitleLanguages":      "check", // evidence for the open-time file check; cannot name another file
+		"OtherEpisodeTitles":  "check", // evidence for the open-time file check, rebuilt from the catalogue; cannot name another file
 	}
 	typ := reflect.TypeFor[core.ReleaseTarget]()
 	for i := range typ.NumField() {
