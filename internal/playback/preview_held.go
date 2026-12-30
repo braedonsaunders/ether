@@ -79,6 +79,9 @@ func (g *generation) heldSpan(x previewIndex, at time.Duration) (off, length int
 	if x.source == core.KeyframeIndexMP4STSS {
 		return point.Offset, int64(point.SampleSize), point.SampleSize > 0 && int64(point.SampleSize) <= previewSpanLimit
 	}
+	if kept := g.own.passing.span(point.Offset); kept != nil {
+		return point.Offset, int64(len(kept)), true
+	}
 	g.preview.mu.Lock()
 	length = max(previewSpanFirst, g.preview.held[point.Offset])
 	g.preview.mu.Unlock()

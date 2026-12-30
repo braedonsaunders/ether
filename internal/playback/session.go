@@ -196,12 +196,14 @@ func (g *generation) retire() {
 		g.closed = true
 	}
 	g.mu.Unlock()
+	g.own.passing.end() // also while a read that hangs keeps the source
 	if closeNow {
 		g.closeSource()
 	}
 }
 
 func (g *generation) closeSource() {
+	g.own.passing.end()
 	if g.src == nil && g.sharedClose == nil {
 		return
 	}

@@ -219,8 +219,8 @@ func (g *generation) lacksMP4Setup() bool {
 
 // addMP4Setup takes the setup from the beginning of a moov into the play's
 // facts. Others can be reading a snapshot of them, so the streams are replaced
-// and not changed.
-func (g *generation) addMP4Setup(moov []byte) {
+// and not changed. It reports whether there was one.
+func (g *generation) addMP4Setup(moov []byte) (found bool) {
 	var facts core.StreamInfo
 	g.mu.Lock()
 	if video := g.info.Video(); video != nil {
@@ -229,7 +229,7 @@ func (g *generation) addMP4Setup(moov []byte) {
 	g.mu.Unlock()
 	config := mp4VideoSetup(moov, &facts)
 	if config == "" {
-		return
+		return false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -237,9 +237,10 @@ func (g *generation) addMP4Setup(moov []byte) {
 	info.Streams = slices.Clone(info.Streams)
 	video := info.Video()
 	if video == nil || video.Codec != facts.Codec || video.StreamIdentifier != facts.StreamIdentifier || video.PreviewDecoderConfig != "" {
-		return
+		return false
 	}
 	video.PreviewDecoderConfig = config
 	g.info = info
 	g.previewMediaVersion.Add(1) // the next report brings the new facts
+	return true
 }

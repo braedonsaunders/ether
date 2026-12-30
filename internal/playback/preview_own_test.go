@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/datafs"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
@@ -87,6 +88,8 @@ func ownTestPlay(t *testing.T, content []byte) (*Manager, *session, *localPrevie
 	g.info.Keyframes = []core.KeyframePoint{{Time: 40 * time.Second, Offset: 1}, {Time: last.Time, Offset: src.size}}
 	g.tmap.Points = []IndexPoint{{Time: 0, Offset: 1}}
 	m.log = slog.New(slog.DiscardHandler)
+	disk := datafs.Disk
+	g.own.backing.Store(&disk)
 	return m, s, src
 }
 

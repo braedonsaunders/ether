@@ -3,6 +3,7 @@ package transcode
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -432,4 +433,39 @@ func TestOwnAheadRestsAlone(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The owner of the bytes hears which minutes still need a picture, also after a
+// restart, and a file that can't be asked for a stored preview gets its own.
+func TestOwnAheadTellsWhatIsMissing(t *testing.T) {
+	var told [][]time.Duration
+	here := time.Minute
+	inOwnBubble(t, false, func(o *ThumbOptions) {
+		o.StoredPreview = func(string) string { return "" }
+		o.Ahead.Stored = func(context.Context, string) (string, error) { return "", errors.ErrUnsupported }
+		o.Ahead.Missing = func(_ string, minutes []time.Duration) { told = append(told, slices.Sorted(slices.Values(minutes))) }
+		o.Ahead.Held = func(string) (func(time.Duration) bool, bool) {
+			return func(at time.Duration) bool { return at == here }, false
+		}
+	}, func(t *testing.T, r *ownRig) {
+		src := r.film(t, 3*time.Minute)
+		expect := func(when string, want ...time.Duration) {
+			t.Helper()
+			if len(told) == 0 || !slices.Equal(told[len(told)-1], want) {
+				t.Errorf("%s: %v, want %v", when, told, want)
+			}
+		}
+		r.report(src, 0)
+		r.through()
+		r.made("what is here", 60)
+		expect("after a picture", 0, 2*time.Minute)
+		r.thumbs.LeaveTrickplayAhead(ownKey)
+		r.working()
+		r.pushOut()
+		told, here = nil, 2*time.Minute
+		r.report(src, 0)
+		r.through()
+		r.made("after a restart", 120)
+		expect("after a restart", 0)
+	})
 }

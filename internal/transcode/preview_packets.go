@@ -53,6 +53,18 @@ func LacksPreviewSetup(info core.MediaInfo) bool {
 	return false
 }
 
+// MayPreviewFromIndex reports whether a title could have pictures from its
+// index. For an MP4 the decoder's setup can still be missing. It copies nothing.
+func MayPreviewFromIndex(info core.MediaInfo) bool {
+	switch info.KeyframesSource {
+	case core.KeyframeIndexMKVCues, core.KeyframeIndexMP4SIDX:
+		return true
+	case core.KeyframeIndexMP4STSS:
+		return indexedPreviewVideo(info) != nil || LacksPreviewSetup(info)
+	}
+	return false
+}
+
 func indexedPreviewVideo(info core.MediaInfo) *core.StreamInfo {
 	if video := previewIndexVideo(info); video != nil && video.PreviewDecoderConfig != "" {
 		return video

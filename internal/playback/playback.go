@@ -35,6 +35,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/datafs"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/events"
@@ -406,6 +407,10 @@ type Manager struct {
 	previewAheadReading      atomic.Bool        // bounds stalled held reads to one per server
 	ownPreviewReading        atomic.Bool        // the same for reads of local files, which can hang with a mount
 	ownPreviewRest           atomic.Pointer[time.Time]
+	ownPreviewsOn            atomic.Pointer[func(*core.StreamInfo) bool]
+	ownPassing               atomic.Int64                  // bytes kept in preview_passing.go
+	ownAsking                atomic.Bool                   // one question what a file is on at a time
+	ownBacking               func(*os.File) datafs.Backing // tests; nil is datafs.BackingOf
 
 	abandonedPrepares map[*flight]flightKey
 	prepareFailures   *lru.Cache[flightKey, prepareFailure]

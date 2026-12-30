@@ -1245,6 +1245,8 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 	if ctx.Value(playBytesKey{}) != nil {
 		previews, _ = g.src.(core.PreviewDelivery)
 	}
+	m.feedPassing(ctx, g)
+	toPlay := ctx.Value(playBytesKey{}) != nil
 	flushFirst := !background
 	// Scoped background reads share the input's lifetime. Only primary input
 	// responses contribute to the encoder watchdog's view of source delivery.
@@ -1306,6 +1308,11 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			}
 			if k > 0 && previews != nil {
 				previews.DeliveredToPlay(off+written, int64(k))
+			}
+			if k > 0 && toPlay && c.buf != nil {
+				if feed := g.own.passing.feed.Load(); feed != nil {
+					feed.give(off+written, (*c.buf)[:k])
+				}
 			}
 			written += int64(k)
 			if onWrite != nil {

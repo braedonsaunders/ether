@@ -65,7 +65,10 @@ type PreviewAhead struct {
 	// the local files still rest. It must not wait for the file. Without Own no
 	// local file has any.
 	Own func(input string) (key string, now bool, rest time.Duration)
+	// Missing hears for which of these minutes no frame is there yet.
+	Missing func(input string, minutes []time.Duration)
 	// Stored is ThumbOptions.StoredPreview within the limits of such a file.
+	// errors.ErrUnsupported: this file can't be asked ahead of time.
 	Stored func(ctx context.Context, input string) (string, error)
 	// Playing breaks ties between viewers of the same copy.
 	Playing func(input string) bool
@@ -540,6 +543,9 @@ func (t *Thumbnails) aheadFrame(key string, pass aheadPass) (took time.Duration,
 	}
 	pick := func() (time.Duration, bool) {
 		missing := t.aheadMissing(key, title, src, pass)
+		if own && t.ahead.Missing != nil {
+			t.ahead.Missing(src.InputURL, missing)
+		}
 		for _, at := range missing {
 			if held(at) != fetch {
 				return at, true
@@ -771,7 +777,11 @@ func (t *Thumbnails) loadStoredAhead(ctx context.Context, src core.TrickplaySour
 	}
 	if !done {
 		var err error
-		if path, err = t.ahead.Stored(ctx, src.InputURL); err != nil {
+		path, err = t.ahead.Stored(ctx, src.InputURL)
+		if errors.Is(err, errors.ErrUnsupported) {
+			return true // whoever points asks for it
+		}
+		if err != nil {
 			return false
 		}
 		t.knowStoredPath(known, path)

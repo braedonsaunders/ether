@@ -11,12 +11,14 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/datafs"
 )
 
-// Previews ahead of time from a local file, whatever it's on: a disk, a network
-// share or a mounted cloud service. Nothing asks which. What protects the plays
-// is how the file behaves: everything that touches it or its path for these
-// previews goes through ownWork, one at a time for the whole server.
+// Previews ahead of time from a local file. On disks and shares the whole file
+// counts as here, and what protects the plays is how the file behaves:
+// everything that touches it or its path for these previews goes through
+// ownWork, one at a time for the whole server. On a mounted cloud service
+// nothing is read at all, see preview_passing.go.
 
 const (
 	// ownReadLimit covers opening the file too. A mounted service answers in a
@@ -47,6 +49,9 @@ type ownPreview struct {
 	// Only the one worker uses these.
 	runs    []ownRun
 	runsFor int64 // the picture's place in the file, or ownRunsStored
+
+	backing atomic.Pointer[datafs.Backing]
+	passing passing
 }
 
 type ownRun struct {
@@ -92,7 +97,7 @@ func (m *Manager) OwnPreviews(input string) (key string, now bool, rest time.Dur
 		if index := g.previewIndex(); index.source != "" && len(index.points) != 0 {
 			go func() {
 				ctx := m.ownContext(g)
-				if m.ownWork(ctx, g, nil) == nil && g.wantsMP4Setup() {
+				if m.askBacking(g) && m.ownWork(ctx, g, nil) == nil && g.wantsMP4Setup() {
 					m.findMP4Setup(ctx, g)
 				}
 			}()
@@ -101,10 +106,11 @@ func (m *Manager) OwnPreviews(input string) (key string, now bool, rest time.Dur
 	return "", false, rest
 }
 
-// wantsMP4Setup reports whether pictures of the play wait for the setup.
+// wantsMP4Setup reports whether pictures of the play wait for the setup. On a
+// mounted service it comes from passing bytes.
 func (g *generation) wantsMP4Setup() bool {
 	s := &g.preview.setup
-	return !s.over.Load() && !s.busy.Load() && g.lacksMP4Setup()
+	return !s.over.Load() && !s.busy.Load() && !g.onService() && g.lacksMP4Setup()
 }
 
 // findMP4Setup looks for the setup in the file, and a rest can end that for
@@ -158,6 +164,11 @@ func (m *Manager) ownWork(ctx context.Context, g *generation, work func(*os.File
 		}
 		return ctx.Err() // last, because the other questions take their time
 	}
+	backing := g.own.backing.Load()
+	if backing == nil {
+		return core.ErrPreviewBusy // OwnPreviews asks
+	}
+	service := *backing == datafs.Service
 	if rest := m.ownResting(); rest > ownShortRest {
 		return core.ErrPreviewBusy
 	} else if rest > 0 {
@@ -192,7 +203,7 @@ func (m *Manager) ownWork(ctx context.Context, g *generation, work func(*os.File
 			// The system's calls don't know of ctx, so an error is a real one
 			// also when nobody waits for it any more.
 			if err != nil || took >= ownReadLimit {
-				g.sess.ownPreviewsOver.Store(true)
+				g.endOwnPreviews()
 			}
 			rest := ownRestTimes * took
 			if took > ownFetched {
@@ -207,7 +218,7 @@ func (m *Manager) ownWork(ctx context.Context, g *generation, work func(*os.File
 		if err, left = nil, ctx.Err(); left != nil {
 			return
 		}
-		if err = g.openOwn(); err != nil || work == nil {
+		if err = g.openOwn(service); err != nil || work == nil {
 			return
 		}
 		if left = may(); left == nil && time.Since(started) >= ownReadLimit {
@@ -215,7 +226,7 @@ func (m *Manager) ownWork(ctx context.Context, g *generation, work func(*os.File
 		}
 		if left == nil {
 			if err = work(g.own.file); err == nil {
-				err = g.openOwn() // what was read may be of a newer revision
+				err = g.openOwn(service) // what was read may be of a newer revision
 			}
 		}
 	}()
@@ -227,13 +238,19 @@ func (m *Manager) ownWork(ctx context.Context, g *generation, work func(*os.File
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-limit.C:
-		g.sess.ownPreviewsOver.Store(true)
+		g.endOwnPreviews()
 		return core.ErrNotAvailable
 	}
 }
 
-// openOwn runs inside ownWork.
-func (g *generation) openOwn() error {
+func (g *generation) endOwnPreviews() {
+	g.sess.ownPreviewsOver.Store(true)
+	g.own.passing.end()
+}
+
+// openOwn runs inside ownWork. From a mounted service the play's own handle does,
+// because only the file's attributes are asked for.
+func (g *generation) openOwn(service bool) error {
 	src := g.src.(core.LocalPreviewSource)
 	same := func(a, b os.FileInfo) bool {
 		return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
@@ -249,7 +266,11 @@ func (g *generation) openOwn() error {
 		}
 		return err
 	}
-	file, err := src.LocalPreviewFile()
+	open := src.LocalPreviewFile
+	if service {
+		open = func() (*os.File, error) { return src.LocalFile(), nil }
+	}
+	file, err := open()
 	if err != nil {
 		return err
 	}
@@ -268,6 +289,15 @@ func (g *generation) openOwn() error {
 	if err != nil {
 		return err
 	}
+	if service {
+		// Bytes have been copied since the play opened the file.
+		g.mu.Lock()
+		opened := g.observation.Revision
+		g.mu.Unlock()
+		if opened == "" || opened != core.SourceRevision(&core.PlaySession{Key: g.sess.ident.key, Source: g.src}) {
+			return errOwnFileChanged
+		}
+	}
 	if key == "" || info.Size() != g.src.Size() || !same(info, played) || !same(info, after) {
 		return errOwnFileChanged
 	}
@@ -278,11 +308,15 @@ func (g *generation) openOwn() error {
 
 // ReadOwnPreviewFile is WithLocalFile for reads ahead of time, with all the
 // limits of previews. Each read is work of its own. After core.ErrPreviewBusy
-// the next call finds what this one has read.
+// the next call finds what this one has read. On a mounted service it's
+// errors.ErrUnsupported: nothing is read there.
 func (m *Manager) ReadOwnPreviewFile(ctx context.Context, input string, use func(r io.ReaderAt, size int64) error) error {
 	g := m.generationFor(input)
 	if g == nil || !g.ownPreviewable() {
 		return core.ErrNotAvailable
+	}
+	if g.onService() {
+		return errors.ErrUnsupported
 	}
 	src := ownFile{m, g, g.src.Size()}
 	g.ownReadFor(ownRunsStored)
@@ -300,7 +334,8 @@ func (r ownReader) ReadAt(p []byte, off int64) (int, error) {
 	return r.ReadHeldAtContext(r.ctx, p, off)
 }
 
-// ownFile is a local file as a source of previews. All of it counts as here.
+// ownFile is a local file as a source of previews. All of it counts as here,
+// but on a mounted service only what has passed on its way to the play.
 type ownFile struct {
 	m    *Manager
 	g    *generation
@@ -314,8 +349,20 @@ func (f ownFile) Size() int64          { return f.size }
 func (f ownFile) PreviewReserve(from, end int64) bool {
 	return from >= 0 && from < end && end <= f.size
 }
-func (f ownFile) HeldParts() int                  { return 1 }
-func (f ownFile) HeldFrom(off, limit int64) int64 { return max(0, min(limit, f.size-off)) }
+
+func (f ownFile) HeldParts() int {
+	if f.g.onService() {
+		return f.g.own.passing.wholeSpans()
+	}
+	return 1
+}
+
+func (f ownFile) HeldFrom(off, limit int64) int64 {
+	if f.g.onService() {
+		return max(0, min(limit, int64(len(f.g.own.passing.span(off)))))
+	}
+	return max(0, min(limit, f.size-off))
+}
 
 func (f ownFile) ReadHeldAtContext(ctx context.Context, p []byte, off int64) (int, error) {
 	data, err := f.read(ctx, off, int64(len(p)))
@@ -325,6 +372,9 @@ func (f ownFile) ReadHeldAtContext(ctx context.Context, p []byte, off int64) (in
 // read keeps what it has read until ownReadDone. So whoever needs a longer rest
 // in the middle doesn't read the beginning again.
 func (f ownFile) read(ctx context.Context, off, length int64) ([]byte, error) {
+	if f.g.onService() {
+		return f.readPassing(ctx, off, length)
+	}
 	o := &f.g.own
 	i := slices.IndexFunc(o.runs, func(r ownRun) bool { return off >= r.at && off <= r.at+int64(len(r.data)) })
 	if i < 0 {
