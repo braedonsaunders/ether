@@ -167,6 +167,7 @@ func (m *Manager) serveDownloadRange(w http.ResponseWriter, r *http.Request, s *
 		return
 	}
 	defer g.release()
+	defer core.CountDownload(g.src)() // a play's session can serve one too
 	w, ctx, endRange := newSessionRangeWriter(w, r.Context(), s.stopCtx, m.opts.WriteStallTimeout)
 	defer endRange()
 	r = r.WithContext(ctx)

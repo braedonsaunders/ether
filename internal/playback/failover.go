@@ -2391,6 +2391,9 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 		g.usenetUsed.Store(used.Load())
 	}
 
+	if s.caps.Download {
+		g.endDownload = core.CountDownload(src)
+	}
 	g.ctx, g.cancel = context.WithCancel(m.ctx)
 	if core.IsBackgroundAnalysis(ctx) {
 		g.ctx = core.WithBackgroundAnalysis(g.ctx)

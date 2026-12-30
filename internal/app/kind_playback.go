@@ -438,6 +438,12 @@ func (k *kindMediaSource) PreviewService() string {
 	}
 	return ""
 }
+func (k *kindMediaSource) CountDownload() (done func()) {
+	if c, ok := k.inner.(core.DownloadCounter); ok {
+		return c.CountDownload()
+	}
+	return func() {}
+}
 func (k *kindMediaSource) DeliveredToPlay(off, length int64) {
 	if pf, ok := k.inner.(core.PreviewDelivery); ok {
 		pf.DeliveredToPlay(off, length)

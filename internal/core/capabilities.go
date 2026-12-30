@@ -206,6 +206,19 @@ type PreviewDelivery interface {
 	DeliveredToPlay(off, length int64)
 }
 
+// DownloadCounter is told of downloads that use a source, for as long as they do.
+// Previews from the same service wait until they are over.
+type DownloadCounter interface{ CountDownload() (done func()) }
+
+// CountDownload tells a source of a download, until done. Whoever downloads calls it
+// once around everything, with its pauses.
+func CountDownload(src MediaSource) (done func()) {
+	if c, ok := src.(DownloadCounter); ok {
+		return c.CountDownload()
+	}
+	return func() {}
+}
+
 // PreviewServiceReporter identifies other plays on the same service.
 type PreviewServiceReporter interface{ PreviewService() string }
 

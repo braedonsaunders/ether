@@ -53,6 +53,7 @@ type generation struct {
 	startupProbeProgress atomic.Pointer[core.SourceProgress]
 	probeRangeReads      atomic.Pointer[probeRangeReads]
 	filePlaybackFailure  atomic.Pointer[string]
+	endDownload          func() // of core.DownloadCounter; nil unless this is a download
 	loopbackFailure      atomic.Pointer[string]
 	restartAudioStream   *int // selected on an unpublished down-failover generation
 	usenetUsed           atomic.Bool
@@ -204,6 +205,9 @@ func (g *generation) retire() {
 
 func (g *generation) closeSource() {
 	g.own.passing.end()
+	if g.endDownload != nil {
+		g.endDownload()
+	}
 	if g.src == nil && g.sharedClose == nil {
 		return
 	}

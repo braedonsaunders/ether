@@ -1098,6 +1098,7 @@ func (m *Manager) fill(ctx context.Context, owner *core.User, title *core.Title,
 		return sourceFailure{"service", err}
 	}
 	defer src.Close()
+	defer core.CountDownload(src)()
 	sourceBytes := src.Size()
 	size := coverageBytes(sourceBytes, wantsPrefix(shelf.ReasonCodes))
 	if size <= 0 {
