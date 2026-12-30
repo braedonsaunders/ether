@@ -1,7 +1,7 @@
 {
   "id": "ether.ldap",
   "name": "LDAP and Active Directory",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "description": "Let viewers sign in with their directory accounts.",
   "types": [],
   "resources": [],
@@ -10,24 +10,106 @@
   "ether": {
     "protocol": 1,
     "kind": "integration",
-    "capabilities": ["sign_in"],
+    "capabilities": [
+      "sign_in"
+    ],
     "summary": "$t:summary",
-    "author": { "name": "Ether", "url": "https://github.com/braedonsaunders/ether" },
-    "runtime": { "kind": "hosted", "entry": "src/index.ts" },
-    "permissions": { "tcp": {
-        "destinations": ["operator"],
+    "author": {
+      "name": "Ether",
+      "url": "https://github.com/braedonsaunders/ether"
+    },
+    "runtime": {
+      "kind": "hosted",
+      "entry": "src/index.ts"
+    },
+    "permissions": {
+      "tcp": {
+        "destinations": [
+          "operator"
+        ],
         "caSetting": "certificateAuthority",
         "insecureSetting": "skipVerify"
       },
-      "secrets": ["bindPassword"] },
-    "settings": { "$ref": "settings.schema.json" },
-    "strings": { "en": "i18n/en.json", "fr": "i18n/fr.json" },
+      "secrets": [
+        "bindPassword"
+      ]
+    },
+    "settings": {
+      "$ref": "settings.schema.json"
+    },
+    "strings": {
+      "en": "i18n/en.json",
+      "fr": "i18n/fr.json",
+      "de": "i18n/de.json"
+    },
     "contributes": {
       "integration": {
         "category": "sign-in",
-        "adds": ["$t:adds"],
+        "adds": [
+          "$t:adds"
+        ],
         "connect": "fields"
+      },
+      "setup": {
+        "steps": [
+          {
+            "key": "connection",
+            "label": "$t:section_connection",
+            "hint": "$t:step_connection",
+            "fields": [
+              "preset",
+              "directoryAddress",
+              "ldapEncryption",
+              "certificateAuthority",
+              "skipVerify",
+              "bindDN",
+              "bindPassword",
+              "requestTimeout"
+            ],
+            "test": "/ether/v1/setup/connection",
+            "required": false
+          },
+          {
+            "key": "accounts",
+            "label": "$t:section_accounts",
+            "hint": "$t:step_accounts",
+            "fields": [
+              "userBase",
+              "adUserFilter",
+              "openLDAPUserFilter",
+              "userFilter",
+              "loginAttribute",
+              "nameAttribute",
+              "emailAttribute",
+              "idAttribute"
+            ],
+            "test": "/ether/v1/setup/accounts",
+            "required": false
+          },
+          {
+            "key": "groups",
+            "label": "$t:section_groups",
+            "hint": "$t:step_groups",
+            "fields": [
+              "groupSource",
+              "membershipAttribute",
+              "groupBase",
+              "adGroupFilter",
+              "openLDAPGroupFilter",
+              "groupFilter",
+              "groupNameAttribute",
+              "nestedGroups",
+              "allowedGroups",
+              "adminGroups",
+              "testUsername"
+            ],
+            "test": "/ether/v1/setup/groups",
+            "required": false
+          }
+        ]
       }
-    }
+    },
+    "license": "AGPL-3.0-or-later",
+    "icon": "assets/icon.svg"
   }
 }

@@ -1,0 +1,12 @@
+LDAP and Active Directory sign-in for Ether
+This folder is licensed under AGPL-3.0-or-later (see LICENSE), unlike the rest
+of the Ether repository.
+
+The sign-in, re-check, group and connection-test logic, the directory presets
+and assets/icon.svg are ported or copied from silo-plugin-auth-ldap,
+AGPL-3.0-or-later: https://github.com/Silo-Server/silo-plugin-auth-ldap
+(commit eb6f9f283fd95ab3e4e1ef9fff26361133945c53).
+
+src/tcp.ts, src/ber.ts, src/filter.ts and parts of src/dn.ts, src/session.ts and
+src/connection.ts come from version 1.1.0 of this package, GPL-3.0. Section 13
+of both licenses allows combining them. Those parts stay under the GPL-3.0.
