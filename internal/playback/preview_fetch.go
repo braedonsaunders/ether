@@ -25,8 +25,36 @@ func (m *Manager) PreviewFetchReason(input string) string {
 	if g == nil {
 		return "source"
 	}
-	src, ok := g.src.(core.PreviewSource)
-	if !ok {
+	return m.previewFetchReason(g)
+}
+
+// previewReader is what a play is judged by. Local files have no fetches, but
+// the rest of the rules is the same.
+type previewReader interface {
+	core.PreviewServiceReporter
+	Size() int64
+	PreviewReserve(from, end int64) bool
+}
+
+// previewService names what a play shares with others. All local files count as
+// one, because nothing says which of them are on the same disk.
+func (g *generation) previewService() string {
+	if _, local := g.src.(core.LocalFileSource); local || g.ownFile() {
+		return ownPreviewService
+	}
+	if src, ok := g.src.(core.PreviewServiceReporter); ok {
+		return src.PreviewService()
+	}
+	return ""
+}
+
+func (m *Manager) previewFetchReason(g *generation) string {
+	var src previewReader
+	if _, local := g.src.(core.LocalFileSource); local {
+		src = ownFile{m, g, g.src.Size()}
+	} else if remote, ok := g.src.(core.PreviewSource); ok {
+		src = remote
+	} else {
 		return "source"
 	}
 	service := src.PreviewService()
@@ -49,8 +77,7 @@ func (m *Manager) PreviewFetchReason(input string) string {
 		if other == nil {
 			continue
 		}
-		peer, ok := other.src.(core.PreviewServiceReporter)
-		if ok && peer.PreviewService() == service && m.previewPlay(other, nil, now) != "" {
+		if other.previewService() == service && m.previewPlay(other, nil, now) != "" {
 			return "another play"
 		}
 	}
@@ -59,7 +86,7 @@ func (m *Manager) PreviewFetchReason(input string) string {
 
 // src is nil for a fellow play. Only the requesting play must prove
 // its own throughput and reserve.
-func (m *Manager) previewPlay(g *generation, src core.PreviewSource, now time.Time) string {
+func (m *Manager) previewPlay(g *generation, src previewReader, now time.Time) string {
 	s := g.sess
 	s.mu.Lock()
 	if s.cur != g {
@@ -154,7 +181,7 @@ func (m *Manager) previewPlay(g *generation, src core.PreviewSource, now time.Ti
 
 // Require the entire stretch between the keyframes enclosing the lead.
 // Interpolation inside a long gap cannot prove the viewer's next bytes.
-func previewDirectReserve(src core.PreviewSource, info core.MediaInfo, pos time.Duration) bool {
+func previewDirectReserve(src previewReader, info core.MediaInfo, pos time.Duration) bool {
 	if pos < 0 || info.Duration-pos < previewLead {
 		return false
 	}

@@ -71,6 +71,7 @@ type generation struct {
 	indexedMu            sync.Mutex
 	indexedHeader        []byte
 	preview              previewSpans
+	own                  ownPreview
 	hevcCopyMu           sync.Mutex
 	hevcCopy             *hevcCopyView
 	keepTracks           map[string]*hevcCopyView // by kept track list; nil serves the file as it is
@@ -209,6 +210,9 @@ func (g *generation) closeSource() {
 		err = g.sharedClose()
 	} else if g.src != nil {
 		err = g.src.Close()
+	}
+	if g.own.file != nil {
+		_ = g.own.file.Close()
 	}
 	if err == nil && g.replacement != nil && g.res != nil && g.sess.trials != nil {
 		trials := g.sess.trials
@@ -354,6 +358,7 @@ type session struct {
 	previewStall          time.Time // most recent stall, including client and encoder stalls
 	previewStalls         int
 	previewCancel         context.CancelFunc
+	ownPreviewsOver       atomic.Bool // a read of the local file for previews failed or was slow
 	previewCost           core.PreviewCost
 	previewSpent          int64                 // rounded bytes requested, across source changes
 	viewing               viewingClock          // guarded by mu

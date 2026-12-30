@@ -404,6 +404,8 @@ type Manager struct {
 	pendingVersionSwitches   int                // guarded by mu
 	previewAheadWatch        *previewAheadWatch // guarded by mu
 	previewAheadReading      atomic.Bool        // bounds stalled held reads to one per server
+	ownPreviewReading        atomic.Bool        // the same for reads of local files, which can hang with a mount
+	ownPreviewRest           atomic.Pointer[time.Time]
 
 	abandonedPrepares map[*flight]flightKey
 	prepareFailures   *lru.Cache[flightKey, prepareFailure]

@@ -2,15 +2,28 @@ package playback
 
 import (
 	"context"
+	"errors"
 	"runtime/debug"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// Previews from bytes that playback has already brought here. Nothing in this
-// file can reach the title's service: every read goes through
-// core.HeldReaderAt.
+// Previews from bytes that playback has already brought here, or from a local
+// file (preview_own.go). Nothing in this file can reach the title's service:
+// every read goes through core.HeldReaderAt.
+
+// heldSource is where held reads of this generation go, or nil.
+func (m *Manager) heldSource(g *generation) core.HeldReaderAt {
+	if _, local := g.src.(core.LocalFileSource); local {
+		if g.own.key.Load() == nil || !g.ownPreviewable() {
+			return nil
+		}
+		return ownFile{m, g, g.src.Size()}
+	}
+	src, _ := g.src.(core.HeldReaderAt)
+	return src
+}
 
 // HeldParts is a number that changes when more of a title gets here.
 func (m *Manager) HeldParts(input string) int {
@@ -19,7 +32,7 @@ func (m *Manager) HeldParts(input string) int {
 		return 0
 	}
 	defer g.release()
-	if src, ok := g.src.(core.HeldReaderAt); ok {
+	if src := m.heldSource(g); src != nil {
 		return src.HeldParts()
 	}
 	return 0
@@ -28,19 +41,19 @@ func (m *Manager) HeldParts(input string) int {
 // HeldPreviews returns the question whether the frame for a time (title time)
 // can be made from what is here, or nil when no frame of the title can be. It
 // asks indexes only and reads nothing. busy: a preview somebody asked for is
-// reading the title's setup, so nil says nothing about the title.
+// reading the title's setup, or local files rest, so nil says nothing about
+// the title.
 func (m *Manager) HeldPreviews(input string) (has func(at time.Duration) bool, busy bool) {
-	if m.previewAheadReading.Load() {
-		return nil, true
-	}
 	g := m.generationFor(input)
 	if g == nil || !g.acquire() {
 		return nil, false
 	}
 	defer g.release()
-	src, ok := g.src.(core.HeldReaderAt)
-	index := g.previewIndex()
-	if !ok || len(index.points) == 0 {
+	src, index := m.heldSource(g), g.previewIndex()
+	if _, own := src.(ownFile); own && (m.ownPreviewReading.Load() || m.ownResting() > ownShortRest) || !own && m.previewAheadReading.Load() {
+		return nil, true
+	}
+	if src == nil || len(index.points) == 0 {
 		return nil, false
 	}
 	if here, busy := g.heldPreviewHead(src, index); !here {
@@ -98,7 +111,7 @@ func (g *generation) heldPreviewHead(src core.HeldReaderAt, index previewIndex) 
 // from what is here. For an MP4 with a sync sample table that is the title's
 // file with only this sample in it, for the others a file of its own, as from
 // IndexedPreviewInput. It returns core.ErrNotAvailable when a part is missing.
-func (m *Manager) HeldPreviewInput(ctx context.Context, input string, at time.Duration) (string, func(), error) {
+func (m *Manager) HeldPreviewInput(ctx context.Context, input string, at time.Duration) (url string, release func(), err error) {
 	g := m.generationFor(input)
 	if g == nil || !g.acquire() {
 		return "", nil, core.ErrNotAvailable
@@ -114,6 +127,11 @@ func (m *Manager) HeldPreviewInput(ctx context.Context, input string, at time.Du
 	if !ok {
 		return "", nil, core.ErrNotAvailable
 	}
+	defer func() {
+		if !errors.Is(err, core.ErrPreviewBusy) {
+			g.own.part = nil // only a picture that comes back needs it
+		}
+	}()
 	if index.source == core.KeyframeIndexMP4STSS {
 		sample, err := m.readHeldSpan(reading, g, off, length)
 		if err != nil {
@@ -176,8 +194,8 @@ func (m *Manager) heldPreviewClip(ctx context.Context, g *generation, index prev
 		g.preview.held[off] = limit
 	}
 	g.preview.mu.Unlock()
-	src, ok := g.src.(core.HeldReaderAt)
-	if !ok || src.HeldFrom(off+length, limit-length) < limit-length {
+	src := m.heldSource(g)
+	if src == nil || src.HeldFrom(off+length, limit-length) < limit-length {
 		return nil, core.ErrNotAvailable
 	}
 	more, err := m.readHeldSpan(ctx, g, off+length, limit-length)
@@ -215,8 +233,11 @@ func (m *Manager) readHeldSpan(ctx context.Context, g *generation, off, length i
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	src, ok := g.src.(core.HeldReaderAt)
-	if !ok || !m.previewAheadReading.CompareAndSwap(false, true) {
+	src := m.heldSource(g)
+	if own, ok := src.(ownFile); ok {
+		return own.read(ctx, off, length)
+	}
+	if src == nil || !m.previewAheadReading.CompareAndSwap(false, true) {
 		return nil, core.ErrNotAvailable
 	}
 	if !g.acquire() {
