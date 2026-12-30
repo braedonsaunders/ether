@@ -57,4 +57,11 @@ export const bookSetupSteps: SetupStepSpec[] = [
     test: "/ether/v1/setup/sources/test",
     optional: true,
   },
+  {
+    key: "companion",
+    title: "Add the subtitles plugin",
+    body: "It finds text to follow along with an audiobook.",
+    plugin: { id: "community.subdl.subtitles" },
+    optional: true,
+  },
 ];

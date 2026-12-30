@@ -4521,6 +4521,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
             ].map((step) => ({
               status: "pending",
               ...step,
+              ...("plugin" in step ? { pluginOffer: { marketplaceId: "official" } } : {}),
               ...bookSetupStatus.get(step.key),
             }))
           : [];

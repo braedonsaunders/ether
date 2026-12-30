@@ -1968,6 +1968,49 @@ characters for inline copy. Separate paragraphs with a blank line. Use a
 `$t:setup_intro` or `$t:setup_closing` reference to resolve copy using the
 console's language and the plugin's English fallback.
 
+A step can offer another plugin that works with this one, by its id in the
+official Marketplace:
+
+```json
+{
+  "key": "companion",
+  "title": "Add the companion plugin",
+  "body": "It adds more places to look.",
+  "optional": true,
+  "plugin": { "id": "community.example.companion" }
+}
+```
+
+The step shows what the Marketplace shows before an install: the plugin's name,
+summary and permissions. **Install** (or the step's `actionLabel`) installs the
+package the signed index names, checked against its digest. Only the official
+Marketplace answers, not another marketplace that lists the same id.
+
+There is no install button when the Marketplace can't offer the plugin: it is
+not listed, needs a newer Ether, or this server doesn't use or can't reach the
+official Marketplace. The step then shows a card that says why. Describe a
+plugin that is not listed for that card with `name`, `summary` and `page`:
+
+```json
+"plugin": {
+  "id": "community.example.companion",
+  "name": "Companion",
+  "summary": "Finds more places to look",
+  "page": "https://example.com/companion"
+}
+```
+
+`page` is an HTTPS address the owner can open from the card. Ether never fetches
+or installs anything from it. A plugin the Marketplace offers keeps the name and
+summary of its listing.
+
+The step passes while the other plugin is installed and turned on, wherever it
+came from, and that plugin's own setup steps then follow it in the same list.
+They keep their own settings, tests and permissions; only one level is shown, so
+a step of the added plugin that offers a third one does not add its steps. Such
+a step cannot be required, or combined with fields, a test, `waitFor`, an
+action, a grant, an app sign-in, pairing or a link.
+
 ## SDKs
 
 Same contract in all three, pinned by the shared fixtures in

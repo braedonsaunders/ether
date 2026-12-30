@@ -91,3 +91,71 @@ func TestMarketplacesSelectSourceBeforeFiltering(t *testing.T) {
 		t.Fatalf("removed marketplace must not redirect updates: %v", err)
 	}
 }
+
+func TestOfferOfficialAnswersFromTheOfficialMarketplaceOnly(t *testing.T) {
+	ctx := t.Context()
+	cfg, err := config.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	official := config.OfficialMarketplace()
+	other := config.Marketplace{
+		IndexURL:  "https://example.invalid/index.json",
+		PublicKey: base64.StdEncoding.EncodeToString(make([]byte, 32)),
+	}
+	use := func(markets ...config.Marketplace) {
+		t.Helper()
+		if err := cfg.Update(func(c *config.Config) error {
+			c.Plugins.Marketplaces = markets
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	use(other, official)
+	entry := func(id, minEther string) Entry {
+		return Entry{ID: id, Kind: "content", Repo: "https://example.invalid/" + id, Versions: []Version{{
+			Version: "1.0.0", MinEther: minEther, URL: "https://example.invalid/" + id + ".etherpkg", SHA256: strings.Repeat("a", 64),
+		}}}
+	}
+	revoked := entry("example.revoked", "")
+	revoked.Revoked = true
+	service := NewMarketplaces(cfg, Options{}, nil)
+	service.services[marketplaceID(official)] = &Service{
+		marketplaceID: marketplaceID(official), fetchedAt: time.Now(),
+		idx: Index{Entries: []Entry{entry("example.listed", ""), entry("example.newer", "999.0.0"), revoked}},
+	}
+	service.services[marketplaceID(other)] = &Service{
+		marketplaceID: marketplaceID(other), fetchedAt: time.Now(),
+		idx: Index{Entries: []Entry{entry("example.listed", ""), entry("example.elsewhere", "")}},
+	}
+	if got, err := service.OfferOfficial(ctx, "example.listed"); err != nil || got != marketplaceID(official) {
+		t.Fatalf("listed = %q, %v; want the official marketplace", got, err)
+	}
+	if _, err := service.OfferOfficial(ctx, "example.elsewhere"); !errors.Is(err, plugins.ErrNotFound) {
+		t.Fatalf("another marketplace answered: %v", err)
+	}
+	if _, err := service.OfferOfficial(ctx, "https://example.invalid/example.listed"); !errors.Is(err, plugins.ErrNotFound) {
+		t.Fatalf("a repository answered for an id: %v", err)
+	}
+	var version *plugins.EtherVersionError
+	if _, err := service.OfferOfficial(ctx, "example.newer"); !errors.As(err, &version) || version.Minimum != "999.0.0" {
+		t.Fatalf("newer Ether = %v", err)
+	}
+	if _, err := service.OfferOfficial(ctx, "example.revoked"); !errors.Is(err, plugins.ErrRevoked) {
+		t.Fatalf("revoked = %v", err)
+	}
+
+	// An index that was never fetched is not the same as a plugin that isn't listed.
+	stopped, cancel := context.WithCancel(ctx)
+	cancel()
+	never := service.services[marketplaceID(official)]
+	never.lifetime, never.idx, never.fetchedAt = service.lifetime, Index{}, time.Time{}
+	if _, err := service.OfferOfficial(stopped, "example.listed"); !errors.Is(err, ErrOfficialUnreachable) {
+		t.Fatalf("never fetched = %v", err)
+	}
+	use(other)
+	if _, err := service.OfferOfficial(ctx, "example.listed"); !errors.Is(err, ErrOfficialOff) {
+		t.Fatalf("without the official marketplace = %v", err)
+	}
+}

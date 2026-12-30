@@ -1199,6 +1199,19 @@ export interface SetupStep {
   pairing?: SetupPairing | AdapterSetupPairing;
   link?: string;
   linkLabel?: string;
+  plugin?: SetupPlugin;
+}
+
+/**
+ * Another plugin a step offers to install, by its id in the official Marketplace.
+ * The step passes while it is installed and turned on.
+ */
+export interface SetupPlugin {
+  id: string;
+  /** Name, summary and an HTTPS page to read, shown when the Marketplace can't offer it. */
+  name?: string;
+  summary?: string;
+  page?: string;
 }
 
 /** Two distinct plugin routes under /ether/v1/setup/<step>/. */

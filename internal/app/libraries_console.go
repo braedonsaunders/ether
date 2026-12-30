@@ -30,6 +30,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/plugins/catalogue"
 	"github.com/braedonsaunders/ether/internal/plugins/frontendadapter"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -2539,6 +2540,38 @@ type setupStepDTO struct {
 	plugins.SetupStep
 	Status string `json:"status"`
 	Detail string `json:"detail,omitempty"`
+	// PluginName is set once the plugin this step offers is installed.
+	PluginName string `json:"pluginName,omitempty"`
+	// PluginOffer is set until then.
+	PluginOffer *setupPluginOffer `json:"pluginOffer,omitempty"`
+}
+
+// setupPluginOffer says whether the official Marketplace can install the plugin
+// a step names: the marketplace to install it from, or why it cannot.
+type setupPluginOffer struct {
+	MarketplaceID string `json:"marketplaceId,omitempty"`
+	Unavailable   string `json:"unavailable,omitempty"` // off, unreachable, version or unlisted
+	MinEther      string `json:"minEther,omitempty"`    // for version
+}
+
+func (c *librariesConsole) setupPluginOffer(ctx context.Context, id string) *setupPluginOffer {
+	// The setup must open without waiting for a marketplace that does not answer.
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	market, err := c.app.pluginsRT.cat.OfferOfficial(ctx, id)
+	var version *plugins.EtherVersionError
+	switch {
+	case err == nil:
+		return &setupPluginOffer{MarketplaceID: market}
+	case errors.Is(err, catalogue.ErrOfficialOff):
+		return &setupPluginOffer{Unavailable: "off"}
+	case errors.Is(err, catalogue.ErrOfficialUnreachable):
+		return &setupPluginOffer{Unavailable: "unreachable"}
+	case errors.As(err, &version):
+		return &setupPluginOffer{Unavailable: "version", MinEther: version.Minimum}
+	default:
+		return &setupPluginOffer{Unavailable: "unlisted"}
+	}
 }
 
 func (c *librariesConsole) setupFor(ctx context.Context, pluginID, locale string) (map[string]any, error) {
@@ -2590,7 +2623,22 @@ func (c *librariesConsole) setupFor(ctx context.Context, pluginID, locale string
 				}
 				s.FieldHelp = help
 			}
-			steps = append(steps, setupStepDTO{SetupStep: s, Status: status, Detail: st.Detail})
+			if s.Plugin != nil {
+				described := *s.Plugin
+				described.Summary = resolveText(described.Summary)
+				s.Plugin = &described
+			}
+			step := setupStepDTO{SetupStep: s, Status: status, Detail: st.Detail}
+			if s.Plugin != nil {
+				if other, err := mgr.Get(ctx, s.Plugin.ID); err == nil {
+					step.PluginName = other.Name
+				} else if errors.Is(err, plugins.ErrNotFound) {
+					step.PluginOffer = c.setupPluginOffer(ctx, s.Plugin.ID)
+				} else {
+					return nil, err
+				}
+			}
+			steps = append(steps, step)
 			if s.Required && !s.Optional && status != plugins.SetupOK && status != plugins.SetupSkipped {
 				blockers = append(blockers, s.Key)
 			}

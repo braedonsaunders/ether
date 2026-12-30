@@ -110,6 +110,19 @@ class AdapterSetupPairing(TypedDict):
     adapter: str
 
 
+class _SetupPluginRequired(TypedDict):
+    id: str
+
+
+class SetupPlugin(_SetupPluginRequired, total=False):
+    """Another plugin a step offers to install, by its id in the official Marketplace."""
+
+    # Shown when the Marketplace can't offer it.
+    name: str
+    summary: str
+    page: str  # HTTPS address of a page to read.
+
+
 class SetupStep(_SetupStepRequired, total=False):
     label: str
     hint: str
@@ -131,6 +144,7 @@ class SetupStep(_SetupStepRequired, total=False):
     pairing: Union[SetupPairing, AdapterSetupPairing]
     link: str
     linkLabel: str
+    plugin: SetupPlugin
 
 
 class _SetupMetaRequired(TypedDict):

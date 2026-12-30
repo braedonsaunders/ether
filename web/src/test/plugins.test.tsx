@@ -693,6 +693,142 @@ describe("Server › Plugins (WS10a)", () => {
     expect(saved).toHaveBeenLastCalledWith("region", { region: "CA" });
   });
 
+  it("installs a plugin a setup step offers and adds its steps to the setup", async () => {
+    const offered = {
+      id: "community.subdl.subtitles",
+      name: "Companion",
+      summary: "Finds more places to look",
+      page: "https://example.com/companion",
+    };
+    const listed = { kind: "catalogue", id: offered.id, marketplaceId: "official" };
+    let pluginOffer: object = { unavailable: "unlisted" };
+    let installed = false;
+    let connected = false;
+    const bodies: unknown[] = [];
+    const onStep = vi.fn();
+    customIntercept = async (url, init) => {
+      switch (url.pathname) {
+        case "/ether/api/plugins/install/preview": {
+          bodies.push(JSON.parse(String(init?.body)));
+          return null;
+        }
+        case "/ether/api/plugins/install":
+          bodies.push(JSON.parse(String(init?.body)));
+          installed = true;
+          return Response.json({ id: offered.id, name: "Companion" });
+        case "/ether/api/plugins-setup/example.setup":
+          return Response.json({
+            pluginId: "example.setup",
+            pluginName: "Main plugin",
+            settings: {},
+            blockers: [],
+            steps: [
+              {
+                key: "companion",
+                title: "Add the companion",
+                optional: true,
+                plugin: offered,
+                status: installed ? "ok" : "pending",
+                pluginName: installed ? "Companion" : undefined,
+                pluginOffer: installed ? undefined : pluginOffer,
+              },
+              { key: "finish", title: "Finish up", optional: true, status: "pending" },
+            ],
+          });
+        case `/ether/api/plugins-setup/${offered.id}`:
+          return Response.json({
+            pluginId: offered.id,
+            pluginName: "Companion",
+            settings: {},
+            blockers: [],
+            steps: [
+              {
+                key: "connect",
+                title: "Connect the companion",
+                test: "/ether/v1/setup/connect/test",
+                status: connected ? "ok" : "pending",
+              },
+            ],
+          });
+        case `/ether/api/plugins-setup/${offered.id}/connect/test`:
+          connected = true;
+          return Response.json({ ok: true });
+        default:
+          return null;
+      }
+    };
+    render(
+      <MemoryRouter>
+        <SetupWizard pluginId="example.setup" onStep={onStep} onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    // Nothing to install while the Marketplace can't offer it.
+    expect(await screen.findByText("The marketplace doesn't offer this plugin.")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Companion" })).toBeVisible();
+    expect(screen.getByText("Finds more places to look")).toBeVisible();
+    expect(screen.getByRole("link", { name: "Get it from example.com" })).toHaveAttribute(
+      "href",
+      offered.page,
+    );
+    for (const [offer, reason] of [
+      [{ unavailable: "off" }, "This server doesn't use the official marketplace."],
+      [{ unavailable: "unreachable" }, "Could not reach the marketplace"],
+      [
+        { unavailable: "version", minEther: "9.0.0" },
+        "This plugin needs Ether 9.0.0 or later. Update Ether and try again.",
+      ],
+    ] as const) {
+      pluginOffer = offer;
+      fireEvent.click(screen.getByRole("button", { name: "Check again" }));
+      expect(await screen.findByText(reason)).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Install" })).toBeNull();
+    }
+    expect(bodies).toEqual([]);
+
+    // Once it can, the step shows what the plugin is and may do before it is installed.
+    pluginOffer = { marketplaceId: "official" };
+    fireEvent(window, new Event("focus"));
+    const sheet = await screen.findByTestId("permission-sheet");
+    expect(within(sheet).getByRole("list", { name: "Requested permissions" })).toBeVisible();
+    expect(screen.queryByText("Limits")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "More options" }));
+    expect(screen.getByRole("switch", { name: "Shadow mode" })).toBeVisible();
+    expect(installed).toBe(false);
+    expect(bodies).toEqual([listed]);
+    fireEvent.click(screen.getByRole("button", { name: "Install" }));
+    await waitFor(() => expect(bodies[1]).toMatchObject(listed));
+
+    // Its steps join the list, after the one that added it.
+    expect(await screen.findByRole("region", { name: "Connect the companion" })).toBeVisible();
+    const progress = screen.getByRole("list", { name: "Setup progress" });
+    expect(
+      within(progress)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual(["Add the companionOptional", "Connect the companion", "Finish upOptional"]);
+    expect(onStep).toHaveBeenLastCalledWith(`${offered.id}/connect`);
+    fireEvent.click(screen.getByRole("button", { name: "Save and test" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
+    expect(await screen.findByRole("region", { name: "Finish up" })).toBeVisible();
+    expect(connected).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: /Add the companion/ }));
+    expect(await screen.findByText("Installed Companion")).toBeVisible();
+
+    // A reload comes back to a step of the added plugin.
+    cleanup();
+    render(
+      <MemoryRouter>
+        <SetupWizard
+          pluginId="example.setup"
+          initialStep={`${offered.id}/connect`}
+          onClose={() => {}}
+        />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByRole("region", { name: "Connect the companion" })).toBeVisible();
+  });
+
   it("uses integration presence in Settings without including it in saved values", async () => {
     const saved = vi.fn();
     customIntercept = (url, init) => {

@@ -417,6 +417,40 @@ func (m *Marketplaces) ResolveMarketplace(ctx context.Context, idOrURL, version,
 	return selected.artifact(choice, chosenVersion)
 }
 
+var (
+	// ErrOfficialOff means this server does not use the official Marketplace.
+	ErrOfficialOff = errors.New("This server doesn't use the official marketplace.")
+	// ErrOfficialUnreachable means its index was never fetched.
+	ErrOfficialUnreachable = errors.New("Could not reach the marketplace.")
+)
+
+// OfferOfficial reports whether the official Marketplace can install a plugin
+// now, and returns the marketplace id to install it with. Another marketplace
+// that lists the same id never answers.
+func (m *Marketplaces) OfferOfficial(ctx context.Context, id string) (string, error) {
+	markets := m.snapshot()
+	at := slices.IndexFunc(markets, func(market marketplace) bool { return market.Official })
+	if at < 0 || markets[at].service == nil || markets[at].service.policy.Require(operatorpolicy.Marketplace) != nil {
+		return "", ErrOfficialOff
+	}
+	official := markets[at]
+	art, err := m.ResolveMarketplace(ctx, id, "", official.ID, false)
+	if errors.Is(err, plugins.ErrNotFound) {
+		official.service.mu.RLock()
+		defer official.service.mu.RUnlock()
+		if official.service.fetchedAt.IsZero() {
+			return "", ErrOfficialUnreachable
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	if art.ID != id {
+		return "", plugins.ErrNotFound
+	}
+	return official.ID, nil
+}
+
 func (m *Marketplaces) EnforceCachedRevocations(ctx context.Context) error {
 	if m.options.Manager == nil {
 		return nil

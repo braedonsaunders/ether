@@ -498,11 +498,20 @@ export interface SetupStepSpec {
   pairing?: { adapter: string } | { start: string; poll: string };
   link?: string;
   linkLabel?: string;
+  plugin?: { id: string; name?: string; summary?: string; page?: string };
 }
 
 export interface SetupStep extends SetupStepSpec {
   status: "pending" | "ok" | "failed" | "skipped";
   detail?: string;
+  /** Set once the plugin this step offers is installed. */
+  pluginName?: string;
+  /** Set until then: the marketplace to install it from, or why that isn't possible. */
+  pluginOffer?: {
+    marketplaceId?: string;
+    unavailable?: "off" | "unreachable" | "version" | "unlisted";
+    minEther?: string;
+  };
 }
 
 export interface SetupCopy {

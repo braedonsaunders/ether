@@ -3,6 +3,7 @@ package plugins
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -134,6 +135,26 @@ func validateSetup(e *EtherBlock, add func(string, string), label func(string, s
 		}) {
 			add(base+".appToken", "must name a frontend adapter that uses an app sign-in")
 		}
+		if s.Plugin != nil {
+			if !idRe.MatchString(s.Plugin.ID) {
+				add(base+".plugin.id", "must be the other plugin's id")
+			}
+			if len([]rune(s.Plugin.Name)) > 60 || strings.ContainsAny(s.Plugin.Name, "\r\n") {
+				add(base+".plugin.name", "must be one line of 60 characters or fewer")
+			}
+			if s.Plugin.Summary != "" {
+				label(base+".plugin.summary", s.Plugin.Summary, 80)
+			}
+			if s.Plugin.Page != "" {
+				page, err := url.Parse(s.Plugin.Page)
+				if err != nil || page.Scheme != "https" || page.Hostname() == "" || page.User != nil || len(s.Plugin.Page) > 1024 {
+					add(base+".plugin.page", "must be an HTTPS address without credentials")
+				}
+			}
+			if s.Required || len(s.Fields) > 0 || s.Test != "" || s.WaitFor || s.Action != "" || s.Grant != "" || s.AppToken != "" || s.Pairing != nil || s.Link != "" {
+				add(base+".plugin", "cannot be required, or combined with fields, a test, waitFor, action, grant, appToken, pairing, or link")
+			}
+		}
 		if s.Pairing != nil {
 			if s.Pairing.Adapter != "" {
 				if s.Pairing.Start != "" || s.Pairing.Poll != "" {
@@ -226,7 +247,8 @@ ON CONFLICT(plugin,step) DO UPDATE SET status=excluded.status,detail=excluded.de
 }
 
 // SetupState returns every recorded setup step result for a plugin,
-// with unrecorded steps reported as pending, in manifest order.
+// with unrecorded steps reported as pending, in manifest order. A step that
+// offers another plugin passes while that plugin is installed and turned on.
 func (m *Manager) SetupState(ctx context.Context, pluginID string) ([]SetupStepState, error) {
 	r, err := m.Get(ctx, pluginID)
 	if err != nil {
@@ -243,11 +265,20 @@ func (m *Manager) SetupState(ctx context.Context, pluginID string) ([]SetupStepS
 	var out []SetupStepState
 	if e := r.Manifest.EffectiveEther(); e != nil && e.Contributes.Setup != nil {
 		for _, step := range e.Contributes.Setup.Steps {
-			if st, ok := byStep[step.Key]; ok {
-				out = append(out, st)
-			} else {
-				out = append(out, SetupStepState{Step: step.Key, Status: SetupPending})
+			st, ok := byStep[step.Key]
+			if !ok {
+				st = SetupStepState{Step: step.Key, Status: SetupPending}
 			}
+			if step.Plugin != nil {
+				other, err := m.Get(ctx, step.Plugin.ID)
+				if err != nil && !errors.Is(err, ErrNotFound) {
+					return nil, err
+				}
+				if err == nil && other.Enabled {
+					st.Status = SetupOK
+				}
+			}
+			out = append(out, st)
 		}
 	}
 	return out, nil
@@ -425,6 +456,9 @@ func (m *Manager) TestSetupStep(ctx context.Context, pluginID, stepKey string) (
 	}
 	if step.Pairing != nil {
 		return SetupTestResult{}, fmt.Errorf("%w: this step completes when the device pairs", ErrUnavailable)
+	}
+	if step.Plugin != nil {
+		return SetupTestResult{}, fmt.Errorf("%w: this step completes when the plugin is installed", ErrUnavailable)
 	}
 	if step.Test == "" {
 		res := SetupTestResult{OK: true}
