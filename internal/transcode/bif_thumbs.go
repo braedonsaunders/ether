@@ -635,13 +635,17 @@ func (t *Thumbnails) TrickplaySheetSnapshot(releaseID string, duration time.Dura
 	t.touchLocked(e)
 	cells := make([][]byte, slotCount)
 	fallback, drawn := false, false
-	rough, waiting := false, false
+	waiting := false
+	var rough []bool
 	for i := 0; i < slotCount; i++ {
 		at := time.Duration(startSlot+i) * t.interval
 		if raw := e.realFrameLocked(startSlot + i); len(raw) > 0 {
 			cells[i] = raw
 			if e.ahead.rough[at] {
-				rough = true
+				if rough == nil {
+					rough = make([]bool, slotCount)
+				}
+				rough[i] = true
 			} else {
 				drawn = true
 			}
@@ -663,7 +667,7 @@ func (t *Thumbnails) TrickplaySheetSnapshot(releaseID string, duration time.Dura
 		}
 	}
 	// Rough frames alone make a sheet only when nothing else is to come.
-	drawn = drawn || rough && !waiting
+	drawn = drawn || rough != nil && !waiting
 	var nearest []byte
 	if t.demand && !drawn {
 		middle := time.Duration(startSlot+slotCount/2) * t.interval
@@ -685,6 +689,7 @@ func (t *Thumbnails) TrickplaySheetSnapshot(releaseID string, duration time.Dura
 		},
 		NearestJPEG: nearest,
 		Cells:       cells,
+		Rough:       rough,
 		Fallback:    fallback,
 		Drawn:       drawn,
 	}, true

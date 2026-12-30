@@ -233,7 +233,7 @@ func (b *Broker) ensureTrickplaySource(ctx context.Context, s *brokerSession, un
 	}
 	hold := current.trickplay
 	b.mu.Unlock()
-	err := hold.UpdateIf(ctx, b.deps.Trickplay, src, func() bool {
+	valid := func() bool {
 		b.mu.Lock()
 		active := !b.closed && b.sessions[s.public.ID] != nil && b.sessions[s.public.ID].trickplay == hold
 		b.mu.Unlock()
@@ -245,7 +245,16 @@ func (b *Broker) ensureTrickplaySource(ctx context.Context, s *brokerSession, un
 		}
 		latest, ok := b.deps.Playback.Session(s.playID)
 		return ok && latest != nil && latest.Resolution != nil && core.TrickplayCacheKey(latest) == cacheKey && latest.Failovers == ps.Failovers && latest.DownFailovers == ps.DownFailovers && b.deps.Playback.InputURL(s.playID) == input
-	})
+	}
+	var err error
+	if own {
+		tried := false
+		if tried, err = hold.TryUpdateIf(ctx, b.deps.Trickplay, src, valid); !tried {
+			return // the next report comes soon
+		}
+	} else {
+		err = hold.UpdateIf(ctx, b.deps.Trickplay, src, valid)
+	}
 	if err == nil {
 		if follow != nil {
 			b.mu.Lock()
@@ -763,11 +772,12 @@ func (b *Broker) findroidSheet(ctx context.Context, a frontend.SessionAccess, it
 		var closest []byte
 		distance := len(cells)
 		for j, cell := range snapshot.Cells {
-			if d := max(i-j, j-i); len(cell) > 0 && d < distance {
+			rough := j < len(snapshot.Rough) && snapshot.Rough[j]
+			if d := max(i-j, j-i); len(cell) > 0 && d < distance && (d == 0 || !rough) {
 				closest, distance = cell, d
 			}
 		}
-		if len(closest) == 0 {
+		if len(closest) == 0 && !slices.Contains(snapshot.Rough, true) {
 			closest = snapshot.State.SampleJPEG
 		}
 		cells[i] = closest

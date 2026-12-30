@@ -37,6 +37,7 @@ type ownRig struct {
 	runner        *ownRunner
 	own, playing  atomic.Bool // the file may be used at all, and now
 	fetched, asks atomic.Int32
+	rested        atomic.Int64 // when the files have rested, in Unix nanoseconds
 }
 
 func inOwnBubble(t *testing.T, fetch bool, change func(*ThumbOptions), test func(*testing.T, *ownRig)) {
@@ -49,12 +50,12 @@ func inOwnBubble(t *testing.T, fetch bool, change func(*ThumbOptions), test func
 		r.runner.aheadRig = r.aheadRig
 		o.Runner = r.runner
 		o.PreviewInput = func(_ context.Context, input string) (string, func(), error) { return input, func() {}, nil }
-		o.Ahead.Own = func(string) (string, bool) {
+		o.Ahead.Own = func(string) (string, bool, time.Duration) {
 			r.asks.Add(1)
 			if !r.own.Load() {
-				return "", false
+				return "", false, 0
 			}
-			return ownKey, r.playing.Load()
+			return ownKey, r.playing.Load(), max(0, time.Duration(r.rested.Load()-time.Now().UnixNano()))
 		}
 		o.Ahead.Held = func(string) (func(time.Duration) bool, bool) {
 			return func(time.Duration) bool { return true }, false
@@ -372,4 +373,63 @@ func TestPointingPassesAHangingLookup(t *testing.T) {
 		}
 		r.through()
 	})
+}
+
+// While local files rest, streamed titles go on. A read of the file delays them
+// only while it lasts, and the next one comes as soon as the rest is over.
+func TestOwnAheadRestsAlone(t *testing.T) {
+	const read, rest = 2 * time.Second, 18 * time.Second
+	type picture struct {
+		at  time.Time
+		own bool
+	}
+	for _, both := range []bool{false, true} {
+		var made []picture
+		var r *ownRig
+		inOwnBubble(t, true, func(o *ThumbOptions) {
+			open := o.Ahead.HeldInput
+			o.Ahead.HeldInput = func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
+				own := input == "http://127.0.0.1/"+ownKey
+				made = append(made, picture{time.Now(), own})
+				if own {
+					time.Sleep(read)
+					r.rested.Store(time.Now().Add(rest).UnixNano())
+				}
+				return open(ctx, input, at)
+			}
+		}, func(t *testing.T, rig *ownRig) {
+			r = rig
+			r.report(r.film(t, 5*time.Minute), 0)
+			if both {
+				r.report(r.source("streamed", 30*time.Minute), 0)
+			}
+			time.Sleep(5 * (read + rest + 10*time.Second))
+			synctest.Wait()
+			var last time.Time
+			files, between := 0, 0
+			for _, p := range made {
+				if !p.own {
+					between++
+					continue
+				}
+				if files++; files > 1 {
+					// A streamed picture in work and the decoder's rest may come first.
+					gap, late := p.at.Sub(last), time.Duration(0)
+					if both {
+						late = (1 + aheadRest) * time.Second
+					}
+					if gap < read+rest || gap > read+rest+late {
+						t.Errorf("both %v: %v between two pictures, want %v", both, gap, read+rest)
+					}
+					if both && between < 2 {
+						t.Errorf("%d streamed pictures while the file rested", between)
+					}
+				}
+				last, between = p.at, 0
+			}
+			if files != 5 {
+				t.Errorf("both %v: %d pictures of the file, want 5", both, files)
+			}
+		})
+	}
 }
