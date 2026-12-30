@@ -43,8 +43,11 @@ func (a *App) storedPreview(input string) string {
 	}
 	var path string
 	a.playback.WithLocalFile(input, func(file *os.File) {
-		var err error
-		if path, err = plexPreviewPath(root, file); err != nil {
+		info, err := file.Stat()
+		if err != nil {
+			return
+		}
+		if path, err = plexPreviewPath(root, file, info.Size()); err != nil {
 			a.log.Debug("stored seek previews unavailable", "err", err)
 		}
 	})
@@ -57,27 +60,18 @@ func (a *App) storedPreviewAhead(ctx context.Context, input string) (string, err
 	if root == "" {
 		return "", nil
 	}
-	found := make(chan string, 1) // the work can go on after the caller has left
-	err := a.playback.WithOwnPreviewFile(ctx, input, func(file *os.File) error {
-		path, err := plexPreviewPath(root, file)
-		if errors.Is(err, errNoPlexBundle) {
+	var path string
+	err := a.playback.ReadOwnPreviewFile(ctx, input, func(film io.ReaderAt, size int64) (err error) {
+		if path, err = plexPreviewPath(root, film, size); errors.Is(err, errNoPlexBundle) {
 			err = nil
 		}
-		found <- path
 		return err
 	})
-	if err != nil {
-		return "", err
-	}
-	return <-found, nil
+	return path, err
 }
 
-func plexPreviewPath(root string, file *os.File) (string, error) {
-	info, err := file.Stat()
-	if err != nil {
-		return "", err
-	}
-	hash, err := plexMediaHash(file, info.Size())
+func plexPreviewPath(root string, film io.ReaderAt, size int64) (string, error) {
+	hash, err := plexMediaHash(film, size)
 	if err != nil {
 		return "", err
 	}

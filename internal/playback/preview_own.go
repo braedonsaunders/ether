@@ -1,8 +1,10 @@
 package playback
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"slices"
 	"sync/atomic"
@@ -37,37 +39,47 @@ var errOwnFileChanged = errors.New("the local file has changed")
 type ownPreview struct {
 	key atomic.Pointer[string] // set once the file is open
 
-	// Only the work in the one place uses these, and closeSource after it.
-	// The play's own handle is left alone: a read elsewhere spoils the
-	// system's read-ahead for it, and in a mounted service moves its stream.
+	// Only the work in the one place uses these. The source closes the file.
 	file *os.File
 	info os.FileInfo
 
-	// The last run read, for a picture that has to wait for its rest. Only the
-	// one worker reads these.
-	partAt int64
-	part   []byte
+	// What has been read for something that needs another read after a rest.
+	// Only the one worker uses these.
+	runs []ownRun
+}
+
+type ownRun struct {
+	at   int64
+	data []byte
+}
+
+// ownReadDone forgets the runs, unless the reader comes back for the rest.
+func (g *generation) ownReadDone(err error) {
+	if !errors.Is(err, core.ErrPreviewBusy) {
+		g.own.runs = nil
+	}
 }
 
 // OwnPreviews returns the preview key of the local file behind input once
-// previews may be made from it ahead of time, and whether they may be made
-// now. It never touches the file or its path. The first call while the play
-// is well has the file opened, and a later one knows the answer.
-func (m *Manager) OwnPreviews(input string) (key string, now bool) {
+// previews may be made from it ahead of time, whether they may be made now, and
+// how long local files still rest. It never touches the file or its path. The
+// first call while the play is well has the file opened, and a later one knows
+// the answer.
+func (m *Manager) OwnPreviews(input string) (key string, now bool, rest time.Duration) {
 	g := m.generationFor(input)
 	if g == nil || !g.ownPreviewable() {
-		return "", false
+		return "", false, 0
 	}
-	now = m.previewFetchReason(g) == ""
+	now, rest = m.previewFetchReason(g) == "", m.ownResting()
 	if known := g.own.key.Load(); known != nil {
-		return *known, now
+		return *known, now, rest
 	}
-	if now && m.ownResting() == 0 && !m.ownPreviewReading.Load() {
+	if now && rest == 0 && !m.ownPreviewReading.Load() {
 		if index := g.previewIndex(); index.source != "" && len(index.points) != 0 {
 			go func() { _ = m.ownWork(m.ownContext(g), g, nil) }()
 		}
 	}
-	return "", false
+	return "", false, rest
 }
 
 func (m *Manager) ownContext(g *generation) context.Context {
@@ -78,7 +90,7 @@ func (m *Manager) ownContext(g *generation) context.Context {
 }
 
 func (g *generation) ownPreviewable() bool {
-	_, local := g.src.(core.LocalFileSource)
+	_, local := g.src.(core.LocalPreviewSource)
 	return local && !g.sess.ownPreviewsOver.Load()
 }
 
@@ -96,6 +108,20 @@ func (m *Manager) ownResting() time.Duration {
 // a slow file ends it for the play. Work that hangs keeps the only place and
 // its references, but the caller goes on.
 func (m *Manager) ownWork(ctx context.Context, g *generation, work func(*os.File) error) error {
+	// Everything here can change while somebody else has the place, or while the
+	// file is opened or looked at.
+	may := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !g.ownPreviewable() {
+			return core.ErrNotAvailable
+		}
+		if m.previewFetchReason(g) != "" {
+			return core.ErrPreviewBusy
+		}
+		return nil
+	}
 	if rest := m.ownResting(); rest > ownShortRest {
 		return core.ErrPreviewBusy
 	} else if rest > 0 {
@@ -107,22 +133,23 @@ func (m *Manager) ownWork(ctx context.Context, g *generation, work func(*os.File
 			return ctx.Err()
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if !g.ownPreviewable() {
-		return core.ErrNotAvailable
-	}
-	if m.previewFetchReason(g) != "" || !m.ownPreviewReading.CompareAndSwap(false, true) {
+	if !m.ownPreviewReading.CompareAndSwap(false, true) {
 		return core.ErrPreviewBusy
 	}
-	if !g.acquire() {
+	err := may()
+	if err == nil && m.ownResting() > 0 {
+		err = core.ErrPreviewBusy
+	}
+	if err == nil && !g.acquire() {
+		err = core.ErrNotAvailable
+	}
+	if err != nil {
 		m.ownPreviewReading.Store(false)
-		return core.ErrNotAvailable
+		return err
 	}
 	started, done := time.Now(), make(chan error, 1)
 	go func() {
-		err := errPreviewLayout // if it panics
+		err, left := errPreviewLayout, error(nil) // the first if it panics
 		defer func() {
 			_ = recover()
 			took := time.Since(started)
@@ -139,9 +166,15 @@ func (m *Manager) ownWork(ctx context.Context, g *generation, work func(*os.File
 			m.ownPreviewRest.Store(&until)
 			g.release()
 			m.ownPreviewReading.Store(false)
-			done <- err
+			done <- cmp.Or(err, left)
 		}()
-		if err = g.openOwn(); err == nil && work != nil {
+		if err = g.openOwn(); err != nil || work == nil {
+			return
+		}
+		if left = may(); left == nil && time.Since(started) >= ownReadLimit {
+			left = core.ErrNotAvailable
+		}
+		if left == nil {
 			err = work(g.own.file)
 		}
 	}()
@@ -160,57 +193,69 @@ func (m *Manager) ownWork(ctx context.Context, g *generation, work func(*os.File
 
 // openOwn runs inside ownWork.
 func (g *generation) openOwn() error {
-	local := g.src.(core.LocalFileSource).LocalFile()
-	if local == nil {
-		return core.ErrNotAvailable
-	}
-	path := local.Name()
-	if named, ok := g.src.(interface{ LocalFilePath() string }); ok {
-		path = named.LocalFilePath()
-	}
+	src := g.src.(core.LocalPreviewSource)
 	same := func(a, b os.FileInfo) bool {
 		return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 	}
 	if g.own.file != nil {
+		path := g.own.file.Name()
+		if named, ok := g.src.(interface{ LocalFilePath() string }); ok {
+			path = named.LocalFilePath()
+		}
 		now, err := os.Stat(path)
 		if err == nil && !same(g.own.info, now) {
 			err = errOwnFileChanged
 		}
 		return err
 	}
-	key := core.TrickplayCacheKey(&core.PlaySession{Key: g.sess.ident.key, Resolution: g.res, Source: g.src})
-	if key == "" {
-		return errOwnFileChanged
-	}
-	played, err := local.Stat()
-	if err != nil {
-		return err
-	}
-	file, err := os.Open(path)
+	file, err := src.LocalPreviewFile()
 	if err != nil {
 		return err
 	}
 	info, err := file.Stat()
-	if err == nil && !same(played, info) {
-		err = errOwnFileChanged
-	}
 	if err != nil {
-		_ = file.Close()
 		return err
+	}
+	played, err := src.LocalFile().Stat()
+	if err != nil {
+		return err
+	}
+	// The key is made from what the file is now. An edit in the meantime must
+	// not leave pictures of one revision under the key of another.
+	key := core.TrickplayCacheKey(&core.PlaySession{Key: g.sess.ident.key, Resolution: g.res, Source: g.src})
+	after, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if key == "" || info.Size() != g.src.Size() || !same(info, played) || !same(info, after) {
+		return errOwnFileChanged
 	}
 	g.own.file, g.own.info = file, info
 	g.own.key.Store(&key)
 	return nil
 }
 
-// WithOwnPreviewFile is WithLocalFile for work ahead of time, with a handle of
-// its own and all the limits of such work.
-func (m *Manager) WithOwnPreviewFile(ctx context.Context, input string, use func(*os.File) error) error {
+// ReadOwnPreviewFile is WithLocalFile for reads ahead of time, with all the
+// limits of previews. Each read is work of its own. After core.ErrPreviewBusy
+// the next call finds what this one has read.
+func (m *Manager) ReadOwnPreviewFile(ctx context.Context, input string, use func(r io.ReaderAt, size int64) error) error {
 	g := m.generationFor(input)
-	if g == nil {
+	if g == nil || !g.ownPreviewable() {
 		return core.ErrNotAvailable
 	}
-	return m.ownWork(ctx, g, use)
+	src := ownFile{m, g, g.src.Size()}
+	err := use(ownReader{ctx, src}, src.size)
+	g.ownReadDone(err)
+	return err
+}
+
+type ownReader struct {
+	ctx context.Context
+	ownFile
+}
+
+func (r ownReader) ReadAt(p []byte, off int64) (int, error) {
+	return r.ReadHeldAtContext(r.ctx, p, off)
 }
 
 // ownFile is a local file as a source of previews. All of it counts as here.
@@ -235,15 +280,16 @@ func (f ownFile) ReadHeldAtContext(ctx context.Context, p []byte, off int64) (in
 	return copy(p, data), err
 }
 
-// read keeps what it has read until a run begins elsewhere. So a picture that
-// needs a longer rest in the middle doesn't read its beginning again.
+// read keeps what it has read until ownReadDone. So whoever needs a longer rest
+// in the middle doesn't read the beginning again.
 func (f ownFile) read(ctx context.Context, off, length int64) ([]byte, error) {
 	o := &f.g.own
-	have := o.partAt + int64(len(o.part)) - off
-	if off < o.partAt || have < 0 {
-		o.partAt, o.part, have = off, nil, 0
+	i := slices.IndexFunc(o.runs, func(r ownRun) bool { return off >= r.at && off <= r.at+int64(len(r.data)) })
+	if i < 0 {
+		o.runs, i = append(o.runs, ownRun{at: off}), len(o.runs)
 	}
-	if have < length {
+	run := &o.runs[i]
+	if have := run.at + int64(len(run.data)) - off; have < length {
 		more := make([]byte, length-have)
 		err := f.m.ownWork(ctx, f.g, func(file *os.File) error {
 			_, err := file.ReadAt(more, off+have)
@@ -252,7 +298,7 @@ func (f ownFile) read(ctx context.Context, off, length int64) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		o.part = append(o.part, more...)
+		run.data = append(run.data, more...)
 	}
-	return slices.Clone(o.part[off-o.partAt:][:length]), nil
+	return slices.Clone(run.data[off-run.at:][:length]), nil
 }

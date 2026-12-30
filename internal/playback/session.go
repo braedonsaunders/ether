@@ -211,9 +211,6 @@ func (g *generation) closeSource() {
 	} else if g.src != nil {
 		err = g.src.Close()
 	}
-	if g.own.file != nil {
-		_ = g.own.file.Close()
-	}
 	if err == nil && g.replacement != nil && g.res != nil && g.sess.trials != nil {
 		trials := g.sess.trials
 		go trials.Reject(g.res.NZB, g.replacement.NZB, g.src)

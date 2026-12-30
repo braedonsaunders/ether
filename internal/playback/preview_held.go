@@ -2,7 +2,6 @@ package playback
 
 import (
 	"context"
-	"errors"
 	"runtime/debug"
 	"time"
 
@@ -127,11 +126,7 @@ func (m *Manager) HeldPreviewInput(ctx context.Context, input string, at time.Du
 	if !ok {
 		return "", nil, core.ErrNotAvailable
 	}
-	defer func() {
-		if !errors.Is(err, core.ErrPreviewBusy) {
-			g.own.part = nil // only a picture that comes back needs it
-		}
-	}()
+	defer func() { g.ownReadDone(err) }()
 	if index.source == core.KeyframeIndexMP4STSS {
 		sample, err := m.readHeldSpan(reading, g, off, length)
 		if err != nil {

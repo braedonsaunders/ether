@@ -23,16 +23,36 @@ import (
 // is the play's own handle.
 type localPreviewSource struct {
 	core.MediaSource
-	file *os.File
-	size int64
-	t    *testing.T
+	file    *os.File
+	size    int64
+	t       *testing.T
+	preview *os.File
+	opening func() error // before the second handle is there
+	keying  func()       // while the key is made
+}
+
+func (s *localPreviewSource) LocalPreviewFile() (file *os.File, err error) {
+	if s.opening != nil {
+		if err := s.opening(); err != nil {
+			return nil, err
+		}
+	}
+	if s.preview == nil {
+		s.preview, err = os.Open(s.file.Name())
+	}
+	return s.preview, err
+}
+func (s *localPreviewSource) LocalFilePath() string {
+	if s.keying != nil {
+		s.keying()
+	}
+	return s.file.Name()
 }
 
 func (s *localPreviewSource) LocalFile() *os.File { return s.file }
 func (s *localPreviewSource) Size() int64         { return s.size }
 func (s *localPreviewSource) Name() string        { return "film" }
 func (s *localPreviewSource) ReleaseID() string   { return "A" }
-func (s *localPreviewSource) Close() error        { return s.file.Close() }
 func (s *localPreviewSource) ReadAt([]byte, int64) (int, error) {
 	s.t.Error("a preview read through the play's source")
 	return 0, io.EOF
@@ -50,9 +70,14 @@ func ownTestPlay(t *testing.T, content []byte) (*Manager, *session, *localPrevie
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = file.Close() })
 	m, s, _ := previewTestPlay(time.Now())
 	src := &localPreviewSource{file: file, size: int64(len(content)), t: t}
+	t.Cleanup(func() {
+		_ = file.Close()
+		if src.preview != nil {
+			_ = src.preview.Close()
+		}
+	})
 	g := s.cur
 	g.src, g.res, g.info.KeyframesSource = src, &core.Resolution{Release: core.Release{ID: "A"}}, core.KeyframeIndexMKVCues
 	last := g.info.Keyframes[1]
@@ -65,11 +90,11 @@ func ownTestPlay(t *testing.T, content []byte) (*Manager, *session, *localPrevie
 // opened asks as reports of the play do, until the file is known.
 func openedOwn(t *testing.T, m *Manager) string {
 	t.Helper()
-	if key, now := m.OwnPreviews(previewTestInput); key != "" || now {
+	if key, now, _ := m.OwnPreviews(previewTestInput); key != "" || now {
 		t.Error("an answer before the file was opened")
 	}
 	synctest.Wait()
-	key, now := m.OwnPreviews(previewTestInput)
+	key, now, _ := m.OwnPreviews(previewTestInput)
 	if key == "" || !now {
 		t.Fatalf("no previews: key %q, now %v", key, now)
 	}
@@ -95,7 +120,7 @@ func TestOwnPreviewsUseAHandleOfTheirOwn(t *testing.T) {
 		if want := core.TrickplayCacheKey(&core.PlaySession{Resolution: g.res, Source: src}); key != want {
 			t.Errorf("key %q, want %q", key, want)
 		}
-		if g.own.file == src.file || m.HeldParts(previewTestInput) != 1 {
+		if g.own.file != src.preview || m.HeldParts(previewTestInput) != 1 {
 			t.Error("the play's own handle is used")
 		}
 		data, err := m.readHeldSpan(t.Context(), g, 2, 3)
@@ -110,13 +135,8 @@ func TestOwnPreviewsUseAHandleOfTheirOwn(t *testing.T) {
 		if _, err := m.readHeldSpan(t.Context(), g, 6, 1); !errors.Is(err, errOwnFileChanged) {
 			t.Errorf("read a replaced file: %v", err)
 		}
-		if key, _ := m.OwnPreviews(previewTestInput); key != "" || m.HeldParts(previewTestInput) != 0 {
+		if key, _, _ := m.OwnPreviews(previewTestInput); key != "" || m.HeldParts(previewTestInput) != 0 {
 			t.Error("a replaced file still counts")
-		}
-		file := g.own.file
-		g.closeSource()
-		if _, err := file.Stat(); !errors.Is(err, os.ErrClosed) {
-			t.Errorf("the handle stays open after the play: %v", err)
 		}
 	})
 }
@@ -169,7 +189,7 @@ func TestOwnPreviewWorkEnds(t *testing.T) {
 				if m.ownPreviewReading.Load() || s.cur.refs != 0 {
 					t.Error("the place was not given back")
 				}
-				if key, _ := m.OwnPreviews(previewTestInput); (key == "") != tc.over {
+				if key, _, _ := m.OwnPreviews(previewTestInput); (key == "") != tc.over {
 					t.Errorf("over for this play: %v, want %v", key == "", tc.over)
 				}
 			})
@@ -243,6 +263,120 @@ func TestOwnPreviewReadGoesOn(t *testing.T) {
 	})
 }
 
+// Two reads far apart rest in between, and the second try starts with the
+// second.
+func TestOwnPreviewFileIsReadInSteps(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, s, _ := ownTestPlay(t, []byte("0123456789abcdefghij"))
+		openedOwn(t, m)
+		steps := 0
+		read := func() (string, error) {
+			first, last := make([]byte, 3), make([]byte, 3)
+			err := m.ReadOwnPreviewFile(t.Context(), previewTestInput, func(film io.ReaderAt, size int64) error {
+				if _, err := film.ReadAt(first, 0); err != nil {
+					return err
+				}
+				if steps++; steps == 1 { // the first read was a slow one
+					until := time.Now().Add(18 * time.Second)
+					m.ownPreviewRest.Store(&until)
+				}
+				_, err := film.ReadAt(last, size-3)
+				return err
+			})
+			return string(first) + string(last), err
+		}
+		if _, err := read(); !errors.Is(err, core.ErrPreviewBusy) || len(s.cur.own.runs) == 0 {
+			t.Fatalf("no rest between the reads: %v", err)
+		}
+		if _, err := read(); !errors.Is(err, core.ErrPreviewBusy) || steps != 2 {
+			t.Errorf("the first result was lost: %v", err)
+		}
+		time.Sleep(18 * time.Second)
+		if got, err := read(); err != nil || got != "012hij" || s.cur.own.runs != nil {
+			t.Errorf("read %q, %v, %d runs kept", got, err, len(s.cur.own.runs))
+		}
+	})
+}
+
+// Opening the file can take long. Nothing is read when it's too late for it.
+func TestOwnPreviewStopsBetweenTheSteps(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		takes time.Duration
+		after func(m *Manager, s *session, cancel func())
+		over  bool
+	}{
+		{"the caller has gone", time.Second, func(_ *Manager, _ *session, cancel func()) { cancel() }, false},
+		{"a play is in trouble", time.Second, func(m *Manager, s *session, _ func()) { s.previewStall = m.now() }, false},
+		{"over the limit", ownReadLimit, func(*Manager, *session, func()) {}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, s, src := ownTestPlay(t, make([]byte, 100))
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				src.opening = func() error { time.Sleep(tc.takes); tc.after(m, s, cancel); return nil }
+				err := m.ownWork(ctx, s.cur, func(*os.File) error { t.Error("read all the same"); return nil })
+				if err == nil {
+					t.Error("no error for work that wasn't done")
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if over := s.ownPreviewsOver.Load(); over != tc.over {
+					t.Errorf("over for this play: %v, want %v", over, tc.over)
+				}
+			})
+		})
+	}
+}
+
+// Whoever gets the place just after a long read still lets the file rest.
+func TestOwnPreviewRestIsCheckedInThePlace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, s, _ := ownTestPlay(t, make([]byte, 100))
+		openedOwn(t, m)
+		soon := time.Now().Add(100 * time.Millisecond)
+		m.ownPreviewRest.Store(&soon)
+		time.AfterFunc(50*time.Millisecond, func() { // another read ends while this one waits
+			until := time.Now().Add(18 * time.Second)
+			m.ownPreviewRest.Store(&until)
+		})
+		if err := m.ownWork(t.Context(), s.cur, func(*os.File) error { t.Error("read during the rest"); return nil }); !errors.Is(err, core.ErrPreviewBusy) {
+			t.Errorf("got %v", err)
+		}
+		if m.ownPreviewReading.Load() {
+			t.Error("the place was not given back")
+		}
+	})
+}
+
+// An edit while the file is opened leaves no key: pictures of one revision
+// would go under the key of another.
+func TestOwnPreviewKeyIsOfTheOpenedFile(t *testing.T) {
+	for name, edit := range map[string]func(path string, src *localPreviewSource) error{
+		"while the key is made": func(path string, src *localPreviewSource) error {
+			var err error
+			src.keying = func() { err = os.Chtimes(path, time.Time{}, time.Unix(1000, 0)) }
+			return err
+		},
+		"longer than the play's source": func(path string, _ *localPreviewSource) error {
+			return os.WriteFile(path, make([]byte, 200), 0o600)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, s, src := ownTestPlay(t, make([]byte, 100))
+				if err := edit(src.file.Name(), src); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.ownWork(t.Context(), s.cur, nil); !errors.Is(err, errOwnFileChanged) || s.cur.own.key.Load() != nil {
+					t.Errorf("opened with a key: %v", err)
+				}
+			})
+		})
+	}
+}
+
 // A jump, a start or a stall of any local file stops previews from all of them.
 func TestOwnPreviewsWatchAllLocalPlays(t *testing.T) {
 	for _, tc := range []struct {
@@ -275,7 +409,7 @@ func TestOwnPreviewsWatchAllLocalPlays(t *testing.T) {
 				m.sessions[other.id] = other
 				key := openedOwn(t, m)
 				tc.change(m, s, other)
-				if again, now := m.OwnPreviews(previewTestInput); now != tc.now || again != key {
+				if again, now, _ := m.OwnPreviews(previewTestInput); now != tc.now || again != key {
 					t.Errorf("now %v, want %v; key %q", now, tc.now, again)
 				}
 				err := m.ownWork(t.Context(), s.cur, nil)
@@ -325,7 +459,7 @@ func TestOwnPreviewWorker(t *testing.T) {
 			input := m.urlFor(g)
 			var key string
 			for key == "" {
-				if key, _ = m.OwnPreviews(input); key == "" {
+				if key, _, _ = m.OwnPreviews(input); key == "" {
 					time.Sleep(time.Millisecond)
 				}
 			}
@@ -361,7 +495,7 @@ func TestOwnPreviewWorker(t *testing.T) {
 				<-idle
 			}
 			_ = thumbs.Close()
-			if g.own.part != nil {
+			if g.own.runs != nil {
 				t.Error("the last picture's bytes stay in memory")
 			}
 		})

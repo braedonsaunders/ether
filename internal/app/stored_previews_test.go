@@ -41,13 +41,10 @@ func TestPlexPreviewPath(t *testing.T) {
 	defer file.Close()
 	hash, _ := plexMediaHash(file, 3*plexHashBlock)
 	want := filepath.Join("plex", "localhost", hash[:1], hash[1:]+".bundle", "Contents", "Indexes", "index-sd.bif")
-	if got, err := plexPreviewPath("plex", file); err != nil || got != want {
+	if got, err := plexPreviewPath("plex", file, 3*plexHashBlock); err != nil || got != want {
 		t.Errorf("%q, %v", got, err)
 	}
-	if err := os.Truncate(path, 100); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := plexPreviewPath("plex", file); !errors.Is(err, errNoPlexBundle) {
+	if _, err := plexPreviewPath("plex", file, 100); !errors.Is(err, errNoPlexBundle) {
 		t.Errorf("a small file: %v", err)
 	}
 }

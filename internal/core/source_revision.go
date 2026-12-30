@@ -22,6 +22,16 @@ func (e *PlaybackFileError) Unwrap() error { return e.Cause }
 // inode must still identify the same regular file when a revision is checked.
 type LocalFileSource interface{ LocalFile() *os.File }
 
+// LocalPreviewSource has a second handle on its file for previews that nobody
+// waits for. A read elsewhere through the play's own handle would spoil the
+// system's read-ahead, and in a mounted service move the stream. The first call
+// opens it, which can hang with a mount. One call at a time, and none after
+// Close, which closes this handle too.
+type LocalPreviewSource interface {
+	LocalFileSource
+	LocalPreviewFile() (*os.File, error)
+}
+
 // localFileIdentity is change detection, not a content hash or a claim that
 // a file cannot be modified. Missing platform file IDs fail closed.
 func localFileIdentity(f *os.File, path string) (any, bool) {

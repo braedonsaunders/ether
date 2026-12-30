@@ -3,6 +3,7 @@ package localmedia
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -106,6 +107,35 @@ func TestFilesBehindAnAllowedLinkFolderOpen(t *testing.T) {
 				src, err := s.OpenSourceGUID(ctx, rel.GUID, rel.ID)
 				return src, src, err
 			})
+		},
+		"previews": func() error {
+			// The request that opened the film is over when previews begin.
+			request, over := context.WithCancel(ctx)
+			defer over()
+			src, err := s.OpenSourceGUID(request, rel.GUID, rel.ID)
+			if err != nil {
+				return err
+			}
+			defer src.Close()
+			over()
+			local, ok := src.(core.LocalPreviewSource)
+			if !ok {
+				t.Fatalf("%T has no handle for previews", src)
+			}
+			var file *os.File
+			if err := read(func() (io.ReaderAt, io.Closer, error) {
+				file, err = local.LocalPreviewFile()
+				return file, src, err // closing the film closes this one too
+			}); err != nil {
+				return err
+			}
+			if file == local.LocalFile() {
+				t.Error("previews share the play's handle")
+			}
+			if _, err := file.Stat(); !errors.Is(err, os.ErrClosed) {
+				t.Errorf("the handle stays open after the play: %v", err)
+			}
+			return nil
 		},
 		"indexed release": func() error { return s.CheckIndexedRelease(ctx, rel.GUID, rel.ID) },
 		"file": func() error {
