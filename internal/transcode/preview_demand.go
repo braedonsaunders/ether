@@ -1244,6 +1244,9 @@ func (t *Thumbnails) loadStoredPreview(src core.TrickplaySource) {
 	if bif == nil {
 		return // It can still be made while this file plays.
 	}
+	if src.Current != nil && !src.Current() {
+		return // The file has changed, and this preview can be the new one's.
+	}
 	t.useStoredPreview(src, bif)
 }
 
