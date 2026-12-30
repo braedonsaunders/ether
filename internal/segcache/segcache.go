@@ -11,8 +11,8 @@
 // eviction never deletes a newer file put concurrently and a reader never
 // observes a file being replaced underneath it.
 //
-// A single background worker starts evicting segments at
-// the 95% high watermark and evicts down to the 90% low watermark. If writers
+// A background worker sweeps from 95% to 90% of budget, allowing for
+// whole files in the local cache (sweepGoalLocked). If writers
 // outrun the worker past 110% of budget, Put drops the oldest unprotected
 // entries from the in-memory index and queues their files for the background
 // worker to unlink.
@@ -1790,13 +1790,25 @@ func (c *Cache) evictWorkerPass() {
 	c.evictLocal(true)
 }
 
+// Whole files count towards both marks. Above 85% in files, leave segments
+// half the space below the high mark. A sweep already going can continue
+// below that mark, but stops if the files alone have reached it.
+func (c *Cache) sweepGoalLocked(going bool) (active bool, goal int64) {
+	var files int64
+	if c.files != nil && c.filesKnown {
+		files = c.fileAccounted
+	}
+	high := highWatermark(c.budget)
+	if c.budget <= 0 || files > 0 && files >= high {
+		return false, c.used
+	}
+	goal = max(lowWatermark(c.budget)-files, (high-files)/2)
+	return (going || c.used >= high-files) && c.used > goal && (c.segCount > 1 || c.used > c.budget), goal
+}
+
 func (c *Cache) shouldWakeEvictLocked(nowNs int64) bool {
-	if c.budget > 0 {
-		high := highWatermark(c.budget)
-		low := lowWatermark(c.budget)
-		if c.used >= high && c.used > low && !(c.used <= c.budget && c.segCount <= 1) {
-			return true
-		}
+	if start, _ := c.sweepGoalLocked(false); start {
+		return true
 	}
 	if c.floorEnabled && c.files == nil {
 		if !c.floorOKSnap || nowNs-c.floorAtNs >= int64(floorStatEvery) {
@@ -1889,14 +1901,8 @@ func (c *Cache) evictThresholdsLocked(floorCap int64, floorOK bool, watermarked 
 	}
 	target = limit
 	if c.budget > 0 {
-		high := highWatermark(c.budget)
-		low := lowWatermark(c.budget)
-		if low < target {
-			target = low
-		}
-		if c.used >= high && !(c.used <= limit && c.segCount <= 1) {
-			trigger = true
-		}
+		start, goal := c.sweepGoalLocked(false)
+		trigger, target = start, min(target, goal)
 	}
 	if floorOK && c.used > floorCap {
 		trigger = true
@@ -1966,9 +1972,17 @@ func (c *Cache) evictLocalTarget(watermarked, forceFloor bool, need, soft int64,
 	}
 	trigger, target, limit := c.evictThresholdsLocked(floorCap, floorOK, watermarked)
 	liveTarget := limit
+	lastLimit := int64(-1)
 	if need >= 0 {
 		target = max(c.used-need, 0)
 		liveTarget = max(c.used-max(need-soft, 0), 0)
+		if soft > 0 {
+			// A replacement may have shrunk the index since the pool
+			// measured it. Only a real shortage can take the last piece.
+			_, goal := c.sweepGoalLocked(true)
+			target = min(liveTarget, max(target, goal))
+			lastLimit = liveTarget
+		}
 	} else if !trigger {
 		target, liveTarget = c.used, c.used
 	}
@@ -1980,7 +1994,6 @@ func (c *Cache) evictLocalTarget(watermarked, forceFloor bool, need, soft int64,
 		excess = min(excess, need)
 	}
 	before := c.used
-	lastLimit := int64(-1)
 	if watermarked {
 		lastLimit = limit
 	}
@@ -2041,7 +2054,11 @@ func (c *Cache) dropOrdinaryLocked(target, lastLimit int64, cutoff time.Time, pr
 		c.parkDirty = false
 	}
 	rank := c.policy.ranking(c.now())
-	for c.used > target && !(c.used <= lastLimit && c.segCount <= 1) {
+	for c.used > target {
+		optional := c.used <= lastLimit
+		if optional && c.segCount <= 1 {
+			break
+		}
 		e, score := c.victimLocked(prot, rank)
 		if e == nil {
 			break
@@ -2052,7 +2069,8 @@ func (c *Cache) dropOrdinaryLocked(target, lastLimit int64, cutoff time.Time, pr
 			c.parked.pushFront(e)
 			continue
 		}
-		if !cutoff.IsZero() && score > cutoff.UnixNano() {
+		// Only a hard shortage can take a piece tied with the file.
+		if !cutoff.IsZero() && (score > cutoff.UnixNano() || optional && score == cutoff.UnixNano()) {
 			break
 		}
 		c.metrics.EvictedBytes += e.size

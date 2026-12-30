@@ -38,7 +38,6 @@ func blockUnlink(t *testing.T, path string) func() {
 }
 
 func TestSweepAfterFailedUnlink(t *testing.T) {
-	t.Skip("counts whole files in the sweep, which comes with the rest of #2154")
 	for _, mode := range []string{"lru", "adaptive"} {
 		for _, kind := range []string{"blob", "partial"} {
 			actions := []string{"retry", "next file", "reopen", "one minute", "another minute"}
@@ -255,8 +254,7 @@ func TestSweepFiveHoursWithStuckFile(t *testing.T) {
 	for _, mode := range []string{"lru", "adaptive"} {
 		for _, kind := range []string{"blob", "partial"} {
 			for _, other := range []string{"alone", "newer"} {
-				// Above 5 % needs the rest of #2154, which isn't here.
-				for _, size := range []int{300} {
+				for _, size := range []int{300, 800} {
 					t.Run(fmt.Sprintf("%s/%s/%s/%d", mode, kind, other, size), func(t *testing.T) {
 						synctest.Test(t, func(t *testing.T) {
 							checkFilmWrites(t, mode, kind, other == "newer", size)
@@ -279,19 +277,29 @@ func checkFilmWrites(t *testing.T, mode, kind string, newer bool, size int) {
 			t.Fatal(err)
 		}
 	}
-	failed := 0
-	for i := range 3000 {
+	// Once the retry delay expires the oldest file stops the sweep.
+	// At 1% per write, room can be zero from 95% through 100%. The
+	// next write must pass the stuck file and make room again. Finish
+	// in that retry delay even if the five hours end in the meantime.
+	failed, noRoom, next := 0, 0, 0
+	for next < 3000 || noRoom > 0 {
 		time.Sleep(6 * time.Second)
-		if err := seg.Put("film", i, make([]byte, 100)); err != nil {
+		if err := seg.Put("film", next, make([]byte, 100)); err != nil {
 			failed++
 		}
+		next++
 		synctest.Wait()
-		if (i+1)%600 == 0 && seg.AdmissibleRoom() == 0 {
-			t.Errorf("no room after %d writes", i+1)
+		if seg.AdmissibleRoom() > 0 {
+			noRoom = 0
+			continue
+		}
+		noRoom++
+		if noRoom > 6 {
+			t.Fatalf("no room for %d consecutive writes at write %d", noRoom, next)
 		}
 	}
 	if failed != 0 {
-		t.Errorf("%d of 3000 writes failed", failed)
+		t.Errorf("%d of %d writes failed", failed, next)
 	}
 	if used, _, err := files.FileUsage(); err != nil || used != int64(size) {
 		t.Errorf("before recovery: %d file bytes, want only the stuck %d: %v", used, size, err)
@@ -309,7 +317,7 @@ func checkFilmWrites(t *testing.T, mode, kind string, newer bool, size int) {
 	restore()
 	time.Sleep(time.Minute)
 	for i := range 20 {
-		if err := seg.Put("film", i+3000, make([]byte, 100)); err != nil {
+		if err := seg.Put("film", next+i, make([]byte, 100)); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()

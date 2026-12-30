@@ -133,7 +133,7 @@ func (c *Cache) trimInSteps(ctx context.Context, files FilePool, policy roomPoli
 		if err != nil || !policy.sweep.more && !policy.sweep.previews || ctx.Err() != nil {
 			return err
 		}
-		policy.sweep.going = policy.sweep.more // a step for the previews' share alone begins nothing
+		policy.sweep.going = policy.sweep.going && policy.sweep.more // trimming previews alone begins nothing
 	}
 }
 
@@ -234,8 +234,14 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 	_, separate := c.fileVolume()
 	var low int64
 	begun := policy.sweep != nil && policy.sweep.going
-	if policy.watermarked && !separate && cap < math.MaxInt64 && (begun || used >= highWatermark(cap)) {
-		if accounted != 0 || used > cap || c.hasMultipleSegments() {
+	if policy.watermarked && !separate && cap < math.MaxInt64 {
+		if c.shared == nil {
+			c.mu.Lock()
+			if active, goal := c.sweepGoalLocked(begun); active {
+				low = c.used - goal
+			}
+			c.mu.Unlock()
+		} else if (begun || used >= highWatermark(cap)) && (accounted != 0 || used > cap || c.hasMultipleSegments()) {
 			low = total - lowWatermark(cap)
 		}
 	}
@@ -259,7 +265,8 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 	hard := shortage
 	shortage = max(hard, low)
 	if policy.sweep != nil {
-		policy.sweep.going, policy.sweep.more = true, shortage > trimStep
+		policy.sweep.going = c.shared != nil || low > 0
+		policy.sweep.more = shortage > trimStep
 		shortage = min(shortage, trimStep)
 	}
 	soft := max(shortage-hard, 0)
@@ -298,13 +305,20 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 		if shortage <= 0 {
 			return nil
 		}
+		if c.shared == nil && shortage <= soft {
+			// Leave the oldest eligible file for a write that needs it.
+			// Taking newer segments could keep that file here forever.
+			policy.sweep.more = false
+			return nil
+		}
 		reclaimed, err := file.Evict()
 		selected = selected || file.Deferred && reclaimed > 0
 		if err != nil {
 			return err
 		}
 		shortage -= reclaimed
-		if shortage <= 0 {
+		if shortage <= 0 || c.shared == nil && selected && shortage <= soft {
+			// Recheck the marks after the file pool finishes the unlink.
 			return nil
 		}
 	}
