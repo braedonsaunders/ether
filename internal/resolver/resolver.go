@@ -586,15 +586,18 @@ type Service struct {
 	onPinRecovery func(titles []core.RatingKey, all bool)
 	// afterPinRead, when set by a test, runs between a pin reload's read
 	// and its update of the cache.
-	afterPinRead    func()
-	usenetServing   func() bool
-	beginNZBOpening func(context.Context, string) (context.Context, func())
-	indexer         core.Indexer
-	health          core.HealthChecker
-	releaseHealth   *releasehealth.Service
-	db              *sql.DB
-	log             *slog.Logger
-	now             func() time.Time
+	afterPinRead func()
+	// otherEpisodeTitlesBuilt, when set by a test, runs when a ranking
+	// builds the series' other episode titles for a target.
+	otherEpisodeTitlesBuilt func()
+	usenetServing           func() bool
+	beginNZBOpening         func(context.Context, string) (context.Context, func())
+	indexer                 core.Indexer
+	health                  core.HealthChecker
+	releaseHealth           *releasehealth.Service
+	db                      *sql.DB
+	log                     *slog.Logger
+	now                     func() time.Time
 
 	cfgMu                sync.RWMutex
 	rcfg                 config.Resolver
@@ -2773,9 +2776,18 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	if sreq.Type == core.TypeMovie {
 		movieLangs, movieOrig = movieTargetLanguages(profile, wanted, t)
 	}
-	var episodeLangs, otherEpisodeTitles []string
+	var episodeLangs []string
+	var otherEpisodeTitles *lazyEpisodeTitles
 	if sreq.Type == core.TypeEpisode && sreq.Season > 0 {
-		episodeLangs, otherEpisodeTitles = episodeTitleLanguages(env.lang, t), identity.otherEpisodeTitles(t)
+		episodeLangs = episodeTitleLanguages(env.lang, t)
+		if len(episodeLangs) > 0 {
+			otherEpisodeTitles = &lazyEpisodeTitles{build: func() []string {
+				if s.otherEpisodeTitlesBuilt != nil {
+					s.otherEpisodeTitlesBuilt()
+				}
+				return identity.otherEpisodeTitles(t)
+			}}
+		}
 	}
 
 	if sreq.Type == core.TypeEpisode && len(t.Countries) == 0 && slices.ContainsFunc(results, func(r core.Release) bool {
@@ -2819,11 +2831,13 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 			rel.Target.WantedLanguages = movieLangs
 			rel.Target.OriginalLanguage = movieOrig
 		}
-		if sreq.Type == core.TypeEpisode && rel.Target != nil && len(episodeLangs) > 0 && otherEpisodeTitles != nil &&
+		if sreq.Type == core.TypeEpisode && rel.Target != nil && otherEpisodeTitles != nil &&
 			localizedEpisodeTitle(rel.Info, t, env.lang) {
-			target := *rel.Target
-			target.TitleLanguages, target.OtherEpisodeTitles = episodeLangs, otherEpisodeTitles
-			rel.Target = &target
+			if siblings := otherEpisodeTitles.get(); siblings != nil {
+				target := *rel.Target
+				target.TitleLanguages, target.OtherEpisodeTitles = episodeLangs, siblings
+				rel.Target = &target
+			}
 		}
 		in := rankInput{rel: rel, request: candReq, seasonEvidence: season != proofNone}
 		if s.ExecutableRelease(rel) {

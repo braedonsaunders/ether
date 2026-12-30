@@ -137,3 +137,72 @@ func TestDubbedSeasonPackTargetCarriesTitleLists(t *testing.T) {
 		}
 	}
 }
+
+func titleListRelease(id, name string, title *core.Title) core.Release {
+	return core.Release{ID: id, Name: name, Protocol: core.ProtocolTorrent, Size: 1 << 30,
+		Info: releaseparse.Parse(name), PubDate: title.Released.Add(time.Hour)}
+}
+
+func rankTitleListReleases(t *testing.T, svc *Service, title *core.Title, releases []core.Release) []candidate {
+	t.Helper()
+	var trace Trace
+	cands, _, err := svc.rankCandidates(context.Background(), core.ResolveRequest{Title: title, Client: webCaps()},
+		searchRequestFor(title), SelectProfile(svc.qualityCfg(), webCaps(), nil), releases, &trace, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cands
+}
+
+// The sibling title list is catalogue work: a ranking whose releases are all
+// in the catalogue's language must not build it at all.
+func TestEpisodeRankingWithoutDubbedReleaseNeverBuildsOtherEpisodeTitles(t *testing.T) {
+	svc := titleListService(t)
+	built := 0
+	svc.otherEpisodeTitlesBuilt = func() { built++ }
+	title := titleListTitle()
+	releases := []core.Release{
+		titleListRelease("plain", "The.Terminal.List.S01E01.The.Engram.1080p.AMZN.WEB-DL.DDP5.1.H.264-MeM.GP.mkv", title),
+		titleListRelease("no-subtitle", "The.Terminal.List.S01E01.1080p.WEB-DL.H.264-NTb.mkv", title),
+		titleListRelease("english-tag", "The.Terminal.List.S01E01.The.Engram.ENG.1080p.WEB-DL.H.264-GRP.mkv", title),
+	}
+	rankTitleListReleases(t, svc, title, releases)
+	if built != 0 {
+		t.Fatalf("other episode titles built %d times for a ranking with no dubbed release, want 0", built)
+	}
+}
+
+// Several dubbed releases in one ranking build the sibling list once, and
+// each of their targets carries it; a release in the catalogue's language
+// still has none.
+func TestEpisodeRankingBuildsOtherEpisodeTitlesOnceForDubbedReleases(t *testing.T) {
+	svc := titleListService(t)
+	built := 0
+	svc.otherEpisodeTitlesBuilt = func() { built++ }
+	title := titleListTitle()
+	releases := []core.Release{
+		titleListRelease("dub-1", "The.Terminal.List.S01E01.L.engramma.iTALiAN.MULTi.1080p.AMZN.WEB-DL.DDP5.1.H.264-MeM.GP.mkv", title),
+		titleListRelease("dub-2", "The.Terminal.List.S01E01.L.engramma.iTALiAN.1080p.WEB-DL.H.264-NTb.mkv", title),
+		titleListRelease("dub-3", "The.Terminal.List.S01E01.L.Engramma.ITA.ENG.1080p.AMZN.WEBRip.AAC.x265-Pir8.mkv", title),
+		titleListRelease("plain", "The.Terminal.List.S01E01.The.Engram.1080p.AMZN.WEB-DL.DDP5.1.H.264-MeM.GP.mkv", title),
+	}
+	cands := rankTitleListReleases(t, svc, title, releases)
+	if built != 1 {
+		t.Fatalf("other episode titles built %d times for a ranking with several dubbed releases, want 1", built)
+	}
+	seen := map[string]bool{}
+	for _, c := range cands {
+		seen[c.rel.ID] = true
+		if c.rel.Target == nil {
+			t.Fatalf("candidate %s has no target", c.rel.ID)
+		}
+		dubbed := c.rel.ID != "plain"
+		if got := len(c.rel.Target.TitleLanguages) > 0 || len(c.rel.Target.OtherEpisodeTitles) > 0; got != dubbed {
+			t.Errorf("candidate %s: target carries title lists=%v (languages=%v, siblings=%v), want %v",
+				c.rel.ID, got, c.rel.Target.TitleLanguages, c.rel.Target.OtherEpisodeTitles, dubbed)
+		}
+	}
+	if !seen["dub-1"] {
+		t.Error("no dubbed release survived the ranking; the test did not exercise the target lists")
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
@@ -748,6 +749,23 @@ func clearIdentityVariants(cands []candidate) []candidate {
 
 // maxTargetEpisodeTitles bounds the sibling names carried on a release target.
 const maxTargetEpisodeTitles = 512
+
+// lazyEpisodeTitles builds the series' other episode titles at most once per
+// ranking, when the first release dubbed into another language needs them.
+// sync.Once keeps that safe if candidates are ever ranked concurrently.
+type lazyEpisodeTitles struct {
+	once  sync.Once
+	build func() []string
+	list  []string
+}
+
+func (l *lazyEpisodeTitles) get() []string {
+	if l == nil {
+		return nil
+	}
+	l.once.Do(func() { l.list = l.build() })
+	return l.list
+}
 
 // otherEpisodeTitles lists stored names of the series' other episodes,
 // without names shared with t, for open-time file checks.
