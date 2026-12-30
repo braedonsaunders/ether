@@ -29,39 +29,43 @@ func (f *logoFetcher) GetUntrustedURL(_ context.Context, u string) ([]byte, stri
 }
 
 func TestPlexWebGuideLogoUsesServerOriginAndViewer(t *testing.T) {
-	f, service, channel := liveFixture(t)
-	response := f.get(t, liveProviderPath+"/lineups/dvr/channels", "Accept", "application/json", "X-Plex-Product", "Plex Web")
-	channels := decodeJSON(t, response)["Channel"].([]any)
-	logo, err := url.Parse(channels[0].(map[string]any)["thumb"].(string))
-	if err != nil || logo.Scheme != "http" || logo.Host != "example.com" || logo.Path != liveLogo(livetv.ToFrontendChannel(channel)) || logo.Query().Get("X-Plex-Token") != ownerToken {
-		t.Fatal("Plex Web logo does not point to the authenticated server")
-	}
-	channelArt := channels[0].(map[string]any)
-	images, _ := channelArt["Image"].([]any)
-	if channelArt["art"] != logo.String() || len(images) != 1 || images[0].(map[string]any)["url"] != logo.String() {
-		t.Fatal("lineup did not publish channel artwork")
-	}
-	for _, path := range []string{"/grid?date=2026-10-18", "/watchnow/all", "/hubs?promoted=1"} {
-		guide := decodeJSON(t, f.get(t, liveProviderPath+path, "Accept", "application/json", "X-Plex-Product", "Plex Web"))
-		if hubs, ok := guide["Hub"].([]any); ok {
-			guide = hubs[0].(map[string]any)
-		}
-		item := guide["Metadata"].([]any)[0].(map[string]any)
-		media := item["Media"].([]any)[0].(map[string]any)
-		if media["channelThumb"] != logo.String() || media["channelArt"] != logo.String() {
-			t.Fatalf("%s did not use the lineup logo: %v", path, media)
-		}
-	}
+	for _, product := range []string{"Plex Web", "Plex for Windows"} {
+		t.Run(product, func(t *testing.T) {
+			f, service, channel := liveFixture(t)
+			response := f.get(t, liveProviderPath+"/lineups/dvr/channels", "Accept", "application/json", "X-Plex-Product", product)
+			channels := decodeJSON(t, response)["Channel"].([]any)
+			logo, err := url.Parse(channels[0].(map[string]any)["thumb"].(string))
+			if err != nil || logo.Scheme != "http" || logo.Host != "example.com" || logo.Path != liveLogo(livetv.ToFrontendChannel(channel)) || logo.Query().Get("X-Plex-Token") != ownerToken {
+				t.Fatalf("%s logo does not point to the authenticated server: %v", product, channels[0].(map[string]any)["thumb"])
+			}
+			channelArt := channels[0].(map[string]any)
+			images, _ := channelArt["Image"].([]any)
+			if channelArt["art"] != logo.String() || len(images) != 1 || images[0].(map[string]any)["url"] != logo.String() {
+				t.Fatal("lineup did not publish channel artwork")
+			}
+			for _, path := range []string{"/grid?date=2026-10-18", "/watchnow/all", "/hubs?promoted=1"} {
+				guide := decodeJSON(t, f.get(t, liveProviderPath+path, "Accept", "application/json", "X-Plex-Product", product))
+				if hubs, ok := guide["Hub"].([]any); ok {
+					guide = hubs[0].(map[string]any)
+				}
+				item := guide["Metadata"].([]any)[0].(map[string]any)
+				media := item["Media"].([]any)[0].(map[string]any)
+				if media["channelThumb"] != logo.String() || media["channelArt"] != logo.String() {
+					t.Fatalf("%s did not use the lineup logo: %v", path, media)
+				}
+			}
 
-	if rec := f.get(t, logo.RequestURI()); rec.Code != http.StatusOK {
-		t.Fatalf("logo status: %d", rec.Code)
-	}
-	if err := service.SetChannelViewers(context.Background(), channel.ID, livetv.ChannelViewers{Deny: []int64{friendUser.ID}}); err != nil {
-		t.Fatal(err)
-	}
-	logo.RawQuery = url.Values{"X-Plex-Token": {friendToken}}.Encode()
-	if rec := f.get(t, logo.RequestURI()); rec.Code != http.StatusNotFound {
-		t.Fatalf("restricted logo status: %d", rec.Code)
+			if rec := f.get(t, logo.RequestURI()); rec.Code != http.StatusOK {
+				t.Fatalf("logo status: %d", rec.Code)
+			}
+			if err := service.SetChannelViewers(context.Background(), channel.ID, livetv.ChannelViewers{Deny: []int64{friendUser.ID}}); err != nil {
+				t.Fatal(err)
+			}
+			logo.RawQuery = url.Values{"X-Plex-Token": {friendToken}}.Encode()
+			if rec := f.get(t, logo.RequestURI()); rec.Code != http.StatusNotFound {
+				t.Fatalf("restricted logo status: %d", rec.Code)
+			}
+		})
 	}
 }
 

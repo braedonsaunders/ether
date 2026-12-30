@@ -386,7 +386,7 @@ func liveLogo(c frontend.LiveTVChannel) string {
 }
 
 func isStandaloneGuideLogoClient(pr *Request) bool {
-	return pr != nil && (cloudGuideLogoClient(pr) || strings.EqualFold(pr.Product, "Plex Web"))
+	return pr != nil && (cloudGuideLogoClient(pr) || strings.EqualFold(pr.Product, "Plex Web") || strings.EqualFold(pr.Product, "Plex for Windows"))
 }
 
 func (s *Server) liveGuideLogo(r *http.Request, c frontend.LiveTVChannel) string {
