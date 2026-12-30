@@ -233,7 +233,9 @@ func (b *Broker) ensureTrickplaySource(ctx context.Context, s *brokerSession, un
 	}
 	hold := current.trickplay
 	b.mu.Unlock()
-	valid := func() bool {
+	// This looks only at what is in memory. The file has been looked at above,
+	// and Current looks again before the previews are used.
+	err := hold.UpdateIf(ctx, b.deps.Trickplay, src, func() bool {
 		b.mu.Lock()
 		active := !b.closed && b.sessions[s.public.ID] != nil && b.sessions[s.public.ID].trickplay == hold
 		b.mu.Unlock()
@@ -244,17 +246,8 @@ func (b *Broker) ensureTrickplaySource(ctx context.Context, s *brokerSession, un
 			return currentSource()
 		}
 		latest, ok := b.deps.Playback.Session(s.playID)
-		return ok && latest != nil && latest.Resolution != nil && core.TrickplayCacheKey(latest) == cacheKey && latest.Failovers == ps.Failovers && latest.DownFailovers == ps.DownFailovers && b.deps.Playback.InputURL(s.playID) == input
-	}
-	var err error
-	if own {
-		tried := false
-		if tried, err = hold.TryUpdateIf(ctx, b.deps.Trickplay, src, valid); !tried {
-			return // the next report comes soon
-		}
-	} else {
-		err = hold.UpdateIf(ctx, b.deps.Trickplay, src, valid)
-	}
+		return ok && latest != nil && latest.Resolution != nil && latest.Resolution.Release.ID == ps.Resolution.Release.ID && latest.Failovers == ps.Failovers && latest.DownFailovers == ps.DownFailovers && b.deps.Playback.InputURL(s.playID) == input
+	})
 	if err == nil {
 		if follow != nil {
 			b.mu.Lock()
@@ -767,17 +760,21 @@ func (b *Broker) findroidSheet(ctx context.Context, a frontend.SessionAccess, it
 	}
 	// Findroid uses the geometry advertised before playback when it crops
 	// each bitmap, including every padding cell on the last sheet.
+	// A rough picture stands in for no other moment, only for the padding.
 	cells := make([][]byte, offer.Columns*offer.Rows)
 	for i := range cells {
 		var closest []byte
 		distance := len(cells)
 		for j, cell := range snapshot.Cells {
 			rough := j < len(snapshot.Rough) && snapshot.Rough[j]
-			if d := max(i-j, j-i); len(cell) > 0 && d < distance && (d == 0 || !rough) {
+			if d := max(i-j, j-i); len(cell) > 0 && d < distance && (!rough || d == 0 || i >= len(snapshot.Cells)) {
 				closest, distance = cell, d
 			}
 		}
-		if len(closest) == 0 && !slices.Contains(snapshot.Rough, true) {
+		if len(closest) == 0 {
+			if slices.Contains(snapshot.Rough, true) {
+				return nil, frontend.ErrSeekPreviewFailed
+			}
 			closest = snapshot.State.SampleJPEG
 		}
 		cells[i] = closest

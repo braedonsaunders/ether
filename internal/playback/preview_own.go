@@ -45,12 +45,23 @@ type ownPreview struct {
 
 	// What has been read for something that needs another read after a rest.
 	// Only the one worker uses these.
-	runs []ownRun
+	runs    []ownRun
+	runsFor int64 // the picture's place in the file, or ownRunsStored
 }
 
 type ownRun struct {
 	at   int64
 	data []byte
+}
+
+const ownRunsStored = -1 // for what finds a stored preview
+
+// ownReadFor keeps the runs only for whoever comes back. The viewer can have
+// moved on during a rest.
+func (g *generation) ownReadFor(what int64) {
+	if g.own.runsFor != what {
+		g.own.runs, g.own.runsFor = nil, what
+	}
 }
 
 // ownReadDone forgets the runs, unless the reader comes back for the rest.
@@ -111,16 +122,13 @@ func (m *Manager) ownWork(ctx context.Context, g *generation, work func(*os.File
 	// Everything here can change while somebody else has the place, or while the
 	// file is opened or looked at.
 	may := func() error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		if !g.ownPreviewable() {
 			return core.ErrNotAvailable
 		}
 		if m.previewFetchReason(g) != "" {
 			return core.ErrPreviewBusy
 		}
-		return nil
+		return ctx.Err() // last, because the other questions take their time
 	}
 	if rest := m.ownResting(); rest > ownShortRest {
 		return core.ErrPreviewBusy
@@ -168,6 +176,9 @@ func (m *Manager) ownWork(ctx context.Context, g *generation, work func(*os.File
 			m.ownPreviewReading.Store(false)
 			done <- cmp.Or(err, left)
 		}()
+		if err, left = nil, ctx.Err(); left != nil {
+			return
+		}
 		if err = g.openOwn(); err != nil || work == nil {
 			return
 		}
@@ -175,7 +186,9 @@ func (m *Manager) ownWork(ctx context.Context, g *generation, work func(*os.File
 			left = core.ErrNotAvailable
 		}
 		if left == nil {
-			err = work(g.own.file)
+			if err = work(g.own.file); err == nil {
+				err = g.openOwn() // what was read may be of a newer revision
+			}
 		}
 	}()
 	limit := time.NewTimer(ownReadLimit)
@@ -244,6 +257,7 @@ func (m *Manager) ReadOwnPreviewFile(ctx context.Context, input string, use func
 		return core.ErrNotAvailable
 	}
 	src := ownFile{m, g, g.src.Size()}
+	g.ownReadFor(ownRunsStored)
 	err := use(ownReader{ctx, src}, src.size)
 	g.ownReadDone(err)
 	return err

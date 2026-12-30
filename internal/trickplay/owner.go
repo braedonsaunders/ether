@@ -229,24 +229,11 @@ func (h *Holder) Update(ctx context.Context, p core.TrickplayProvider, src core.
 	return h.UpdateIf(ctx, p, src, nil)
 }
 
-// UpdateIf revalidates the live source after taking the holder barrier.
+// UpdateIf revalidates the live source after taking the holder barrier. valid
+// must not wait for a disk: whoever ends the session waits for the barrier.
 func (h *Holder) UpdateIf(ctx context.Context, p core.TrickplayProvider, src core.TrickplaySource, valid func() bool) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.updateLocked(ctx, p, src, valid)
-}
-
-// TryUpdateIf is UpdateIf for a caller that must not wait. Whoever has the
-// holder can be looking at a file on a mount that hangs.
-func (h *Holder) TryUpdateIf(ctx context.Context, p core.TrickplayProvider, src core.TrickplaySource, valid func() bool) (tried bool, err error) {
-	if !h.mu.TryLock() {
-		return false, nil
-	}
-	defer h.mu.Unlock()
-	return true, h.updateLocked(ctx, p, src, valid)
-}
-
-func (h *Holder) updateLocked(ctx context.Context, p core.TrickplayProvider, src core.TrickplaySource, valid func() bool) error {
 	if h.closed || (valid != nil && !valid()) {
 		return nil
 	}

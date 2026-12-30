@@ -307,6 +307,10 @@ func TestOwnPreviewStopsBetweenTheSteps(t *testing.T) {
 		over  bool
 	}{
 		{"the caller has gone", time.Second, func(_ *Manager, _ *session, cancel func()) { cancel() }, false},
+		{"the caller goes during the last question", time.Second, func(m *Manager, _ *session, cancel func()) {
+			now := m.now
+			m.now = func() time.Time { cancel(); return now() }
+		}, false},
 		{"a play is in trouble", time.Second, func(m *Manager, s *session, _ func()) { s.previewStall = m.now() }, false},
 		{"over the limit", ownReadLimit, func(*Manager, *session, func()) {}, true},
 	} {
@@ -328,6 +332,39 @@ func TestOwnPreviewStopsBetweenTheSteps(t *testing.T) {
 			})
 		})
 	}
+}
+
+// An edit during a read leaves no bytes behind.
+func TestOwnPreviewReadChecksTheFileAfterwards(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, s, src := ownTestPlay(t, make([]byte, 100))
+		openedOwn(t, m)
+		err := m.ownWork(t.Context(), s.cur, func(*os.File) error {
+			return os.Chtimes(src.file.Name(), time.Time{}, time.Unix(1000, 0))
+		})
+		if !errors.Is(err, errOwnFileChanged) || !s.ownPreviewsOver.Load() {
+			t.Errorf("read during an edit: %v", err)
+		}
+	})
+}
+
+// The viewer moves on during the rests. Only the picture in work keeps bytes.
+func TestOwnPreviewKeepsRunsOfOnePicture(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, s, _ := ownTestPlay(t, make([]byte, 100))
+		openedOwn(t, m)
+		g := s.cur
+		for _, picture := range []int64{10, 40, 70} {
+			g.ownReadFor(picture)
+			if _, err := m.readHeldSpan(t.Context(), g, picture, 5); err != nil {
+				t.Fatal(err)
+			}
+			g.ownReadDone(core.ErrPreviewBusy)
+			if len(g.own.runs) != 1 || g.own.runs[0].at != picture {
+				t.Errorf("%d runs kept for the picture at %d", len(g.own.runs), picture)
+			}
+		}
+	})
 }
 
 // Whoever gets the place just after a long read still lets the file rest.

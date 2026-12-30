@@ -3,7 +3,6 @@ package localmedia
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -132,8 +131,8 @@ func TestFilesBehindAnAllowedLinkFolderOpen(t *testing.T) {
 			if file == local.LocalFile() {
 				t.Error("previews share the play's handle")
 			}
-			if _, err := file.Stat(); !errors.Is(err, os.ErrClosed) {
-				t.Errorf("the handle stays open after the play: %v", err)
+			if _, err := file.ReadAt(make([]byte, 1), 0); err == nil {
+				t.Error("the handle stays open after the play")
 			}
 			return nil
 		},

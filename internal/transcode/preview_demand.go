@@ -1119,12 +1119,15 @@ func (t *Thumbnails) restorePreviewFrom(ctx context.Context, key string, toneMap
 		return false
 	}
 	if bif != nil {
+		t.mu.Lock()
+		local := entry.local
+		t.mu.Unlock()
 		for i := range bif.Len() {
 			if ctx.Err() != nil {
 				return false
 			}
 			// The saved file doesn't say how a frame of a whole minute was made.
-			t.mergePreviewJPEG(key, bif.Time(i), bif.Frame(i), t.ahead.Own != nil && entry.local && bif.Time(i)%core.TrickplayCoarseInterval == 0)
+			t.mergePreviewJPEG(key, bif.Time(i), bif.Frame(i), t.ahead.Own != nil && local && bif.Time(i)%core.TrickplayCoarseInterval == 0)
 		}
 	}
 	t.mu.Lock()

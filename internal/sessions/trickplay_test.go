@@ -795,8 +795,7 @@ func TestSheetOfRoughPictures(t *testing.T) {
 	}
 }
 
-// pointedAtFile hangs in the look at the file that somebody's pointing makes
-// while it has the session's holder.
+// pointedAtFile hangs in the second look at the file.
 type pointedAtFile struct {
 	core.MediaSource
 	file             *os.File
@@ -813,9 +812,10 @@ func (s *pointedAtFile) LocalFile() *os.File {
 	return s.file
 }
 
-// The timeline worker serves every viewer. It doesn't wait for a pointing that
-// hangs with a mount, and follows the play with a later report.
-func TestFollowPassesAHangingPointing(t *testing.T) {
+// Whoever points looks at the file before the session's holder is taken, never
+// with it: a mount that hangs would keep the session from ending, and the
+// timeline worker, which serves every viewer, from following it.
+func TestPointingLooksAtTheFileWithoutTheHolder(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "film")
 	if err := os.WriteFile(path, []byte("film"), 0o600); err != nil {
 		t.Fatal(err)
@@ -834,32 +834,27 @@ func TestFollowPassesAHangingPointing(t *testing.T) {
 	defer owner.Close()
 	s := &brokerSession{public: frontend.Session{ID: "s"}, playID: "play"}
 	b := &Broker{deps: BrokerDeps{Playback: p, Trickplay: owner.Borrow()}, sessions: map[string]*brokerSession{"s": s}}
-	pointed, followed := make(chan struct{}), make(chan struct{})
+	pointed := make(chan struct{})
 	go func() {
 		defer close(pointed)
 		b.ensureTrickplay(t.Context(), s, 0, core.TrickplayRequest{Coarse: true})
 	}()
-	<-src.entered
-	go func() {
-		defer close(followed)
-		b.followTrickplay(t.Context(), s, time.Minute)
-	}()
 	select {
-	case <-followed:
-	case <-time.After(mustCome):
-		t.Error("a report waited for the pointing")
+	case <-src.entered:
+		t.Error("looked at the file with the holder taken")
+	case <-pointed:
 	}
 	close(src.release)
 	<-pointed
-	<-followed
-	before := len(raw.ensured)
 	b.followTrickplay(t.Context(), s, time.Minute)
-	if len(raw.ensured) != before+1 || raw.ensured[before].Request != nil {
-		t.Errorf("the next report didn't follow: %+v", raw.ensured)
+	if len(raw.ensured) != 2 || raw.ensured[0].Request == nil || raw.ensured[1].Request != nil {
+		t.Errorf("a pointing and a report: %+v", raw.ensured)
 	}
 }
 
-// Findroid gets a picture in every cell, but a rough one only in its own.
+// Findroid gets a picture in every cell, never a black one. A rough picture
+// stands only in its own cell and in the padding. Without any other the sheet
+// has failed, and the app shows artwork.
 func TestFindroidSheetKeepsRoughPicturesInPlace(t *testing.T) {
 	picture := func(shade uint8) []byte {
 		img := image.NewGray(image.Rect(0, 0, core.TrickplayDefaultWidth, core.TrickplayPreviewHeight))
@@ -887,20 +882,38 @@ func TestFindroidSheetKeepsRoughPicturesInPlace(t *testing.T) {
 		sessions: map[string]*brokerSession{"s": {playID: "play",
 			public: frontend.Session{ID: "s", ViewerID: 7, Item: 5, Protocol: "jellyfin", Device: device}}},
 	}
-	body, err := b.TrickplaySheet(t.Context(), frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "jellyfin"}, 5, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sheet, err := jpeg.Decode(bytes.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
 	offer := frontend.FindroidSheetOffer(frontend.TrickplayOffer{Width: core.TrickplayDefaultWidth})
-	for cell := range offer.Columns * offer.Rows {
-		width, height := sheet.Bounds().Dx()/offer.Columns, sheet.Bounds().Dy()/offer.Rows
-		shade, _, _, _ := sheet.At(cell%offer.Columns*width+width/2, cell/offer.Columns*height+height/2).RGBA()
-		if bright := shade>>8 > 200; bright != (cell == 0) || shade>>8 < 60 {
-			t.Errorf("cell %d has shade %d", cell, shade>>8)
+	for _, tc := range []struct {
+		name     string
+		duration time.Duration
+		exact    int // the cell of an exact picture
+		bright   func(cell int) bool
+	}{
+		{"one exact picture", time.Hour, 5, func(cell int) bool { return cell == 0 }},
+		{"only the padding is missing", 5 * time.Second, -1, func(int) bool { return true }},
+		{"nothing for the other moments", time.Hour, -1, nil},
+	} {
+		play.Info.Duration, raw.at = tc.duration, tc.exact
+		body, err := b.TrickplaySheet(t.Context(), frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "jellyfin"}, 5, 0)
+		if tc.bright == nil {
+			if !errors.Is(err, frontend.ErrSeekPreviewFailed) {
+				t.Errorf("%s: %v", tc.name, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		sheet, err := jpeg.Decode(bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for cell := range offer.Columns * offer.Rows {
+			width, height := sheet.Bounds().Dx()/offer.Columns, sheet.Bounds().Dy()/offer.Rows
+			shade, _, _, _ := sheet.At(cell%offer.Columns*width+width/2, cell/offer.Columns*height+height/2).RGBA()
+			if bright := shade>>8 > 200; bright != tc.bright(cell) || shade>>8 < 60 {
+				t.Errorf("%s: cell %d has shade %d", tc.name, cell, shade>>8)
+			}
 		}
 	}
 }
@@ -908,11 +921,14 @@ func TestFindroidSheetKeepsRoughPicturesInPlace(t *testing.T) {
 type findroidRough struct {
 	pendingSheetTrickplay
 	exact []byte
+	at    int
 }
 
 func (p *findroidRough) TrickplaySheetSnapshot(_ string, _ time.Duration, _, count int) (core.TrickplaySheetSnapshot, bool) {
 	cells, rough := make([][]byte, count), make([]bool, count)
 	cells[0], rough[0] = p.jpeg, true
-	cells[count-1] = p.exact
+	if p.at >= 0 {
+		cells[p.at] = p.exact
+	}
 	return core.TrickplaySheetSnapshot{State: core.TrickplayState{SampleJPEG: p.jpeg}, Cells: cells, Rough: rough, Fallback: true, Drawn: true}, true
 }

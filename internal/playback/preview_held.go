@@ -126,6 +126,7 @@ func (m *Manager) HeldPreviewInput(ctx context.Context, input string, at time.Du
 	if !ok {
 		return "", nil, core.ErrNotAvailable
 	}
+	g.ownReadFor(off)
 	defer func() { g.ownReadDone(err) }()
 	if index.source == core.KeyframeIndexMP4STSS {
 		sample, err := m.readHeldSpan(reading, g, off, length)
