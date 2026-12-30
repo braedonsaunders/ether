@@ -350,6 +350,10 @@ func (c *Client) postJSON(ctx context.Context, url string, h http.Header, body, 
 	if err != nil {
 		return 0, err
 	}
+	// completionContext bounds the call; the owner's limit may be longer than
+	// the HTTP timeout.
+	completion := *c.http
+	completion.Timeout = 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return 0, err
@@ -360,7 +364,7 @@ func (c *Client) postJSON(ctx context.Context, url string, h http.Header, body, 
 		}
 		req.Header = h.Clone()
 		req.Header.Set("Content-Type", "application/json")
-		status, header, err := c.do(req, out)
+		status, header, err := doJSON(&completion, req, out)
 		if ctx.Err() != nil {
 			return status, ctx.Err()
 		}
@@ -387,7 +391,11 @@ func (c *Client) postJSON(ctx context.Context, url string, h http.Header, body, 
 }
 
 func (c *Client) do(req *http.Request, out any) (int, http.Header, error) {
-	resp, err := c.http.Do(req)
+	return doJSON(c.http, req, out)
+}
+
+func doJSON(client *http.Client, req *http.Request, out any) (int, http.Header, error) {
+	resp, err := client.Do(req)
 	if err != nil {
 		if resp != nil {
 			return resp.StatusCode, resp.Header, err

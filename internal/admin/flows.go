@@ -70,8 +70,8 @@ type FlowsDeps struct {
 	// Nil or disabled answers 409 ai_unavailable.
 	LLM FlowLLM
 	// DescribeTimeout bounds POST /api/flows/describe (including any single
-	// validation repair pass). Zero defaults to 45 seconds.
-	DescribeTimeout time.Duration
+	// validation repair pass). Nil or zero defaults to 45 seconds.
+	DescribeTimeout func() time.Duration
 	// WebhookHMACSecret optionally resolves a per-flow HMAC secret for
 	// incoming webhook signature checks. Nil keys HMAC by the token.
 	WebhookHMACSecret func(ctx context.Context, flowID string) (string, bool)

@@ -49,9 +49,11 @@ func (a *FlowsAPI) handleDescribeFlow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	timeout := a.deps.DescribeTimeout
-	if timeout <= 0 {
-		timeout = defaultDescribeTimeout
+	timeout := defaultDescribeTimeout
+	if a.deps.DescribeTimeout != nil {
+		if limit := a.deps.DescribeTimeout(); limit > 0 {
+			timeout = limit
+		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()

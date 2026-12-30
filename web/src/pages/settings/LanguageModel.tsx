@@ -166,8 +166,22 @@ export function LanguageModelSettings({
           {provider || usingBuiltIn ? (
             <MoreOptions
               label={t("More options: {title}", { title: t("Language model") })}
-              hasError={Boolean(errors["llm.answerTokens"])}
+              hasError={Boolean(errors["llm.answerTokens"] || errors["llm.timeoutSeconds"])}
             >
+              <SchemaField
+                def={{
+                  key: "llm-timeout",
+                  label: t("Request timeout (seconds)"),
+                  kind: "number",
+                  emptyLabel: t("Default"),
+                  min: 10,
+                  max: 3600,
+                }}
+                value={value.timeoutSeconds}
+                path="llm.timeoutSeconds"
+                error={errors["llm.timeoutSeconds"]}
+                onChange={(n) => set({ timeoutSeconds: Number(n) })}
+              />
               <SchemaField
                 def={{
                   key: "answerTokens",

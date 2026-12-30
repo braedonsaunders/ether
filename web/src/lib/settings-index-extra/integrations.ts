@@ -17,6 +17,7 @@ export function rows(): SettingHit[] {
     hit("llm-provider", t("Provider"), llm, "/services/llm"),
     hit("llm-endpoint-url", t("Endpoint URL"), llm, "/services/llm"),
     hit("llm-model", t("Model"), llm, "/services/llm"),
+    hit("llm-timeout", t("Request timeout (seconds)"), llm, "/services/llm"),
     hit("answerTokens", t("Token limit per answer"), llm, "/services/llm"),
     hit("llm-speech-endpoint", t("Speech-to-text endpoint"), llm, "/services/llm"),
     hit("llm-speech-model", t("Speech-to-text model"), llm, "/services/llm"),

@@ -1359,6 +1359,9 @@ type LLM struct {
 	// AnswerTokens is the most one answer may take, thinking included. Zero is
 	// no limit but the model's own.
 	AnswerTokens int `json:"answerTokens,omitempty"`
+	// TimeoutSeconds is how long to wait for one answer. Zero keeps the limit
+	// of each feature (ReplyTimeout).
+	TimeoutSeconds int `json:"timeoutSeconds,omitempty"`
 	// OwnerConfigured records that the owner explicitly changed, disabled or
 	// cleared the language-model settings. Once true, environment defaults
 	// (ETHER_AI_BASE_URL, ETHER_AI_API_KEY, ETHER_AI_MODEL) are not applied,

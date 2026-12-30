@@ -22,6 +22,8 @@ import (
 type GuideAIClient interface {
 	Enabled() bool
 	ChatGuide(context.Context, string, string) (string, error)
+	// ReplyTimeout is the owner's limit for one answer, or own without one.
+	ReplyTimeout(own time.Duration) time.Duration
 }
 
 func init() {
@@ -339,7 +341,12 @@ func (s *Service) aiGuideMatches(ctx context.Context, req GuideMatchRequest, cha
 		return nil, fmt.Errorf("guide AI matching already running")
 	}
 	defer s.guideAIMu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	callLimit, runLimit := 20*time.Second, 90*time.Second
+	if st.Configured {
+		callLimit = s.o.GuideAI.ReplyTimeout(callLimit)
+		runLimit = max(runLimit, callLimit*9/2) // room for as many slow answers as before
+	}
+	ctx, cancel := context.WithTimeout(ctx, runLimit)
 	defer cancel()
 	titles := map[guideKey][]string{}
 	form, e := s.guideForm(ctx)
@@ -486,7 +493,7 @@ func (s *Service) aiGuideMatches(ctx context.Context, req GuideMatchRequest, cha
 		if req.AI != "propose" || !st.Configured {
 			continue
 		}
-		callCtx, callCancel := context.WithTimeout(ctx, 20*time.Second)
+		callCtx, callCancel := context.WithTimeout(ctx, callLimit)
 		raw, err := s.o.GuideAI.ChatGuide(callCtx, aiGuidePrompt, string(b))
 		callCancel()
 		st.Calls++

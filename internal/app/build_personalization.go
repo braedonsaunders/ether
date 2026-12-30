@@ -327,7 +327,8 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		AppPageRows:     a.recommendationAppRows,
 		TVDiscoveryRows: a.tvDiscoveryRows,
 		UserPolicy:      a.safety.UserPolicy, Allowed: a.safety.ScheduledAllowedInContext, PreparePolicy: a.safety.PrepareVisibilityEvidence,
-		LLM: a.llm, Trakt: a.trakt, Playlists: a.playlists, Favorites: a.favoriteSignals, FavoriteShowsFor: a.favoriteShowsFor, NotInterested: a.notInterestedSignals, NotInterestedSnapshot: a.notInterestedSnapshot,
+		LLMTimeout: func() time.Duration { return a.llm.ReplyTimeout(personalize.DefaultLLMTimeout) },
+		LLM:        a.llm, Trakt: a.trakt, Playlists: a.playlists, Favorites: a.favoriteSignals, FavoriteShowsFor: a.favoriteShowsFor, NotInterested: a.notInterestedSignals, NotInterestedSnapshot: a.notInterestedSnapshot,
 		ExtraHomeRows: a.extraHomeRows,
 		Dependencies: func(scorer core.PersonalScorer) (core.Recommender, core.CollectionLayoutSource, error) {
 			exclusions := newLibraryPageExclusionsFor(a, nil, "")

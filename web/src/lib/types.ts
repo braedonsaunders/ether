@@ -808,6 +808,8 @@ export interface EtherConfig {
     builtIn?: boolean;
     /** The most tokens one answer may take; 0 or missing is no limit. */
     answerTokens?: number;
+    /** Seconds to wait for one answer; 0 or missing keeps each feature's own limit. */
+    timeoutSeconds?: number;
     speechBaseUrl?: string;
     speechApiKey?: string;
     speechModel?: string;

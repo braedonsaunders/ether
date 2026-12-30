@@ -891,14 +891,15 @@ func (h *Handler) handleTestLLM(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	h.runTestWithin(w, r, llmTestTimeout, func(ctx context.Context) error { return h.deps.TestLLM(ctx, cfg) })
+	h.runTestWithin(w, r, cfg.ReplyTimeout(llmTestTimeout), func(ctx context.Context) error { return h.deps.TestLLM(ctx, cfg) })
 }
 
 // llmTestTimeout bounds the language-model test. Thinking models (Gemini,
 // o-series, DeepSeek R1) reason before answering even "reply ok", and the
 // OpenAI-compatible endpoint returns nothing until they finish, so the
 // 20-second budget other testers use failed them with "context deadline
-// exceeded". It matches the model client's own request limit.
+// exceeded". It matches the model client's own request limit. The owner's
+// limit replaces both.
 const llmTestTimeout = 2 * time.Minute
 
 // LLMModel is one model a language-model provider offers.

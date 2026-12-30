@@ -73,6 +73,23 @@ it("switches from Built in to an owner-chosen provider and saves it", async () =
   await waitFor(() => expect(screen.queryByText("Built in")).toBeNull());
 });
 
+it("sets how long to wait for an answer, for the built-in model too", async () => {
+  const { fake } = renderApp("/services/llm", { envBuiltInAI: true });
+
+  fireEvent.click(await screen.findByRole("button", { name: "More options: Language model" }));
+  const field = await screen.findByLabelText("Request timeout (seconds)");
+  expect(field).toHaveValue(null);
+  expect(field).toHaveAttribute("placeholder", "Default");
+  fireEvent.change(field, { target: { value: "300" } });
+  fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
+  await waitFor(() => expect(fake.state.config.llm.timeoutSeconds).toBe(300));
+  expect(fake.state.config.llm.builtIn).toBe(true);
+
+  fireEvent.change(field, { target: { value: "" } });
+  fireEvent.click(await screen.findByRole("button", { name: /Save changes/ }));
+  await waitFor(() => expect(fake.state.config.llm.timeoutSeconds).toBe(0));
+});
+
 it("limits the tokens of one answer, for the built-in model too", async () => {
   const { fake } = renderApp("/services/llm", { envBuiltInAI: true });
 

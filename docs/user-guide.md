@@ -2026,6 +2026,12 @@ Answers are as long as the model allows. To keep the answers of a paid model
 short, set **Token limit per answer** under **More options**. The model's
 thinking counts towards it.
 
+A model on your own hardware can need longer than Ether waits. If its calls
+fail with a timeout, set **Request timeout (seconds)** under **More options**,
+from 10 to 3600. Waiting behind other requests counts too. Left empty, Ether
+waits between 20 seconds and 2 minutes, depending on the feature. Ask Ether has
+no limit, and live search and plugins keep their own.
+
 ## Add a title by hand
 
 In a movie or show library, open **Browse** and choose **Add title**. Pick **Movie**,

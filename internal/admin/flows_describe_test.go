@@ -593,7 +593,7 @@ func TestFlowsDescribeBoundedTimeoutAndUpstreamError(t *testing.T) {
 		d.Events = evReg
 		d.Actions = actReg
 		d.LLM = slowLLM
-		d.DescribeTimeout = 40 * time.Millisecond
+		d.DescribeTimeout = func() time.Duration { return 40 * time.Millisecond }
 	})
 	start := time.Now()
 	rec := envSlow.do(t, http.MethodPost, "/describe", map[string]any{"prompt": "Alert me"})

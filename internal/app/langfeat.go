@@ -48,6 +48,10 @@ func (a *App) languageChat(ctx context.Context, system, user string) (string, er
 	return a.llm.Chat(ctx, system, user)
 }
 
+func (a *App) overviewTimeout() time.Duration {
+	return a.llm.ReplyTimeout(langfeat.DefaultOverviewTimeout)
+}
+
 func (a *App) languageTranscribe(ctx context.Context, wavPath, language string) (string, error) {
 	if a.cfg == nil {
 		return "", errors.New("speech-to-text is not set up")
@@ -147,7 +151,7 @@ func (a *App) translateOverview(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unknown title", http.StatusBadRequest)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(r.Context(), a.overviewTimeout())
 	defer cancel()
 	title, err := a.catalog.Get(ctx, key)
 	if err != nil || title == nil {

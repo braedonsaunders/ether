@@ -922,6 +922,9 @@ func (v *validator) checkLLM(cfg config.Config) {
 	if n := cfg.LLM.AnswerTokens; n != 0 && n < config.MinAnswerTokens {
 		v.add("llm.answerTokens", "must be empty for no limit, or at least %d", config.MinAnswerTokens)
 	}
+	if n := cfg.LLM.TimeoutSeconds; n != 0 && (n < config.MinLLMTimeoutSeconds || n > config.MaxLLMTimeoutSeconds) {
+		v.add("llm.timeoutSeconds", "must be empty for the default, or between %d and %d", config.MinLLMTimeoutSeconds, config.MaxLLMTimeoutSeconds)
+	}
 	if p, ok := config.LookupLLMProvider(cfg.LLM.Provider); !ok {
 		v.add("llm.provider", "is not a supported provider")
 	} else {

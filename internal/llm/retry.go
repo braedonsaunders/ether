@@ -10,11 +10,17 @@ import (
 )
 
 func (c *Client) completionContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	// Keep the original HTTP timeout as a ceiling across all attempts.
-	if c.http.Timeout > 0 {
-		return context.WithTimeout(ctx, c.http.Timeout)
+	// One limit holds across all attempts: the owner's, or the HTTP timeout.
+	if limit := c.ReplyTimeout(c.http.Timeout); limit > 0 {
+		return context.WithTimeout(ctx, limit)
 	}
 	return context.WithCancel(ctx)
+}
+
+// ReplyTimeout is how long the owner lets one answer take, or the caller's own
+// limit when the owner set none.
+func (c *Client) ReplyTimeout(own time.Duration) time.Duration {
+	return c.config().ReplyTimeout(own)
 }
 
 func transientCompletionStatus(status int) bool {

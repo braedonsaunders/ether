@@ -162,6 +162,7 @@
   "llm.speechApiKey",
   "llm.speechBaseUrl",
   "llm.speechModel",
+  "llm.timeoutSeconds",
   "markers",
   "markers.apiKey",
   "markers.skipCredits",

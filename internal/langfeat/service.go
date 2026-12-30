@@ -60,6 +60,9 @@ type Options struct {
 	Gates func() Gates
 	// Translate is one language-model call. system and user are the prompt.
 	Translate func(ctx context.Context, system, user string) (string, error)
+	// OverviewTimeout bounds the translation of one description. Nil is
+	// DefaultOverviewTimeout.
+	OverviewTimeout func() time.Duration
 	// Transcribe reads a 16 kHz mono wav and returns timed subtitle text.
 	Transcribe func(ctx context.Context, wavPath, language string) (string, error)
 	Subtitles  *subtitles.Service
@@ -75,6 +78,10 @@ type Options struct {
 	SourceText func(ctx context.Context, user *core.User, title *core.Title, exceptLang, clientID string) (lang, text string, err error)
 	Now        func() time.Time
 }
+
+// DefaultOverviewTimeout bounds the translation of one description when the
+// owner set no limit for the language model.
+const DefaultOverviewTimeout = 2 * time.Minute
 
 // Service caches translations and transcripts under Dir.
 type Service struct {
@@ -314,7 +321,11 @@ func (s *Service) startOverview(src overviewSource) {
 			delete(j.overviews, src.path)
 			j.mu.Unlock()
 		}()
-		ctx, cancel := context.WithTimeout(j.ctx, 2*time.Minute)
+		timeout := DefaultOverviewTimeout
+		if s.o.OverviewTimeout != nil {
+			timeout = s.o.OverviewTimeout()
+		}
+		ctx, cancel := context.WithTimeout(j.ctx, timeout)
 		defer cancel()
 		if _, hit := src.cached(); !hit {
 			_, _ = s.writeOverview(ctx, src)

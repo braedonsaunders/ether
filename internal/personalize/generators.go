@@ -1197,7 +1197,7 @@ func (b *builder) genLLM() []*candRow {
 		}
 	}
 	sort.Strings(vetoGenres)
-	ctx, cancel := context.WithTimeout(b.ctx, b.e.opts.LLMTimeout)
+	ctx, cancel := context.WithTimeout(b.ctx, b.e.opts.LLMTimeout())
 	defer cancel()
 	var hubs []core.Hub
 	var err error

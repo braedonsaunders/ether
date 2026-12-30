@@ -75,6 +75,52 @@ func (f *fakeLLMSync) ThemedRowsSync(ctx context.Context, u *core.User, seeds []
 	return f.ThemedRows(ctx, u, seeds, limit)
 }
 
+// waitingLLM records how long each build would wait for the model.
+type waitingLLM struct {
+	fakeLLM
+	waits chan time.Duration
+}
+
+func (f *waitingLLM) ThemedRowsSync(ctx context.Context, _ *core.User, _ []core.Title, _ int) ([]core.Hub, error) {
+	deadline, _ := ctx.Deadline()
+	f.waits <- time.Until(deadline)
+	return nil, nil
+}
+
+// The owner's limit may be longer than a build stage. The first rows of a
+// viewer don't wait for the model at all.
+func TestBuildWaitsAsLongAsTheOwnerAllows(t *testing.T) {
+	llm := &waitingLLM{waits: make(chan time.Duration, 8)}
+	h := newHarness(t, func(o *Options) {
+		o.LLM = llm
+		o.LLMTimeout = func() time.Duration { return 20 * time.Minute }
+	})
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if err := waitGenericReady(h.e, waitCtx); err != nil {
+		t.Fatal(err)
+	}
+	alice := core.User{ID: 1, Username: "alice"}
+	sciFiFan(h, alice.ID)
+	if _, err := h.e.buildModelOf(t.Context(), alice, false, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	if len(llm.waits) != 0 {
+		t.Fatal("the first rows waited for the model")
+	}
+	if _, err := h.e.buildModelOf(t.Context(), alice, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case wait := <-llm.waits:
+		if wait < 19*time.Minute || wait > 20*time.Minute {
+			t.Errorf("the build waits %v", wait)
+		}
+	default:
+		t.Error("the build did not ask the model")
+	}
+}
+
 func rowsOfKind(m *userModel, kind string) []*candRow {
 	var out []*candRow
 	for _, r := range m.rows {

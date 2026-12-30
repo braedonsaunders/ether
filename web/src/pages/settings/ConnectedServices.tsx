@@ -501,6 +501,10 @@ function mergeSection(
             typeof section.answerTokens === "number"
               ? section.answerTokens
               : (base.llm.answerTokens ?? 0),
+          timeoutSeconds:
+            typeof section.timeoutSeconds === "number"
+              ? section.timeoutSeconds
+              : (base.llm.timeoutSeconds ?? 0),
           ...(builtIn ? { builtIn: true } : {}),
           speechBaseUrl: textField(section, "speechBaseUrl", base.llm.speechBaseUrl ?? ""),
           speechApiKey: textField(section, "speechApiKey", base.llm.speechApiKey ?? ""),
