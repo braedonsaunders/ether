@@ -791,7 +791,7 @@ func TestPreviewRemoveBeforeTheRelease(t *testing.T) {
 // Only a film that is played gets pictures. Those of films that nobody plays or keeps
 // don't count for it, for every sweep takes them first. The last viewer's end trims them.
 func TestPreviewIdleFilms(t *testing.T) {
-	previewModes(t, func(t *testing.T, pooled bool) {
+	writeModes(t, func(t *testing.T, pooled bool) {
 		c := previewCacheT(t, pooled, 1000)
 		p, tag := previews(c), [8]byte{1}
 		pin(t, c, "idle", "playback:inprogress")
@@ -814,6 +814,7 @@ func TestPreviewIdleFilms(t *testing.T) {
 		}
 		err := c.Unpin("idle", "owner")
 		c.waitEvict()
+		synctest.Wait() // for the count of the pool's room
 		if err != nil || c.previewUsed.Load() != 20 {
 			t.Fatalf("%d bytes after the last pin: %v", c.previewUsed.Load(), err)
 		}
@@ -824,6 +825,7 @@ func TestPreviewIdleFilms(t *testing.T) {
 		}
 		err = c.Unpin("film", livePlaybackPin)
 		c.waitEvict()
+		synctest.Wait() // for the count of the pool's room
 		if err != nil || c.previewUsed.Load() != 20 {
 			t.Fatalf("%d bytes after the last viewer: %v", c.previewUsed.Load(), err)
 		}
