@@ -1961,6 +1961,11 @@ steps in a drawer; a content plugin's libraries stay hidden and sync
 waits until required steps pass (the owner may skip, and sees a
 setup banner instead).
 
+A plugin with `operator` in `permissions.network` can let the owner enter
+and approve an address in one step: give the step the address setting and
+a `test`. After saving, the step lists each address that still needs
+approval. Approving one runs the test again.
+
 Set optional `ether.contributes.setup.intro` and `ether.contributes.setup.closing`
 to show copy above the steps and after every step has passed or been skipped,
 respectively. Each accepts short Markdown paragraphs and links, with up to 300
