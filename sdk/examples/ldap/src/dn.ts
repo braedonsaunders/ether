@@ -1,14 +1,28 @@
-import { decode, encode, invalid, join } from "./ber";
+// Distinguished names (RFC 4514), compared the way Silo's plugin does: ASCII
+// letters without regard to case, every other character exactly, and the parts
+// of a multi-valued RDN in any order. Unicode case folding would let
+// look-alikes such as "ſilo-admins" match "silo-admins".
+import { decode, encode, join } from "./ber";
 
-type RDN = [attribute: string, value: string][];
+interface Part {
+  type: string;
+  value: string;
+  /** Raw "#hex" BER values stay distinct from ordinary strings. */
+  hex: boolean;
+}
+export type DN = Part[][];
 
-function split(raw: string, delimiter: string): string[] {
+export const asciiLower = (s: string) =>
+  s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+export const asciiEqualFold = (a: string, b: string) =>
+  asciiLower(a) === asciiLower(b);
+
+function split(raw: string, delimiters: string): string[] {
   const pieces: string[] = [];
   let start = 0;
   for (let i = 0; i < raw.length; i++) {
-    if (raw[i] === "\\") {
-      if (++i === raw.length) invalid();
-    } else if (raw[i] === delimiter) {
+    if (raw[i] === "\\") i++;
+    else if (delimiters.includes(raw[i]!)) {
       pieces.push(raw.slice(start, i));
       start = i + 1;
     }
@@ -16,19 +30,18 @@ function split(raw: string, delimiter: string): string[] {
   return [...pieces, raw.slice(start)];
 }
 
-function value(raw: string): string {
-  // Strip separator whitespace while preserving trailing escaped spaces.
-  raw = raw.trimStart();
+function parseValue(raw: string): Omit<Part, "type"> {
+  raw = raw.replace(/^ +/, "");
   while (raw.endsWith(" ")) {
+    // Keep a trailing space that is escaped.
     let escapes = 0;
     for (let i = raw.length - 2; i >= 0 && raw[i] === "\\"; i--) escapes++;
     if (escapes % 2) break;
     raw = raw.slice(0, -1);
   }
   if (raw.startsWith("#")) {
-    if (!/^#(?:[\da-f]{2})+$/i.test(raw)) invalid();
-    // Keep hex BER values distinct from ordinary strings.
-    return "#" + raw.slice(1).toLowerCase();
+    if (!/^#(?:[\da-f]{2})+$/i.test(raw)) throw new Error("bad hex value");
+    return { value: raw.toLowerCase(), hex: true };
   }
   const bytes: Uint8Array[] = [];
   let start = 0;
@@ -41,42 +54,72 @@ function value(raw: string): string {
       i += 2;
     } else {
       const escaped = raw[++i];
-      if (!escaped || !' "#+,;<=>\\'.includes(escaped)) invalid();
+      if (!escaped || !' "#+,;<=>\\'.includes(escaped))
+        throw new Error("bad escape");
       bytes.push(encode(escaped));
     }
     start = i + 1;
   }
-  return ":" + decode(join([...bytes, encode(raw.slice(start))]));
+  return {
+    value: decode(join([...bytes, encode(raw.slice(start))])),
+    hex: false,
+  };
 }
 
-export function parseDN(raw: string): RDN[] {
-  if (!raw || raw.length > 16_384) invalid();
-  return split(raw, ",").map((rdn) =>
-    split(rdn, "+").map((part): RDN[number] => {
-      const eq = part.indexOf("=");
-      const attr = part.slice(0, eq).trim().toLowerCase();
-      if (eq < 1 || !/^(?:[a-z][a-z0-9-]*|[0-9]+(?:\.[0-9]+)+)$/.test(attr))
-        invalid();
-      return [attr, value(part.slice(eq + 1))];
-    }),
-  );
+/** Parses a DN, or returns null when the text is not one. */
+export function parseDN(raw: string): DN | null {
+  if (!raw.trim() || raw.length > 16_384) return null;
+  try {
+    return split(raw, ",;").map((rdn) =>
+      split(rdn, "+").map((part) => {
+        const eq = part.indexOf("=");
+        const type = part.slice(0, Math.max(eq, 0)).trim();
+        if (!/^(?:[a-z][a-z0-9_-]*|[0-9]+(?:\.[0-9]+)+)$/i.test(type))
+          throw new Error("bad attribute type");
+        return { type, ...parseValue(part.slice(eq + 1)) };
+      }),
+    );
+  } catch {
+    return null;
+  }
 }
 
-export function dnKey(dn: RDN[], foldValues = false): string {
-  return JSON.stringify(
-    dn.map((rdn) =>
+function escapeValue(value: string): string {
+  const escaped = value
+    .replace(/[\\"+,;<=>]/g, "\\$&")
+    .replace(
+      /[\0-\x1f]/g,
+      (c) => "\\" + c.charCodeAt(0).toString(16).padStart(2, "0"),
+    );
+  if (escaped === " ") return "\\ ";
+  return escaped.replace(/^[ #]/, "\\$&").replace(/ $/, "\\ ");
+}
+
+/** One spelling for every DN that names the same entry. */
+export function canonicalDN(dn: DN): string {
+  return dn
+    .map((rdn) =>
       rdn
-        .map(([key, val]) =>
-          JSON.stringify([key, foldValues ? val.toLowerCase() : val]),
-        )
-        .sort(),
-    ),
-  );
+        .map(({ type, value, hex }) => {
+          const lower = asciiLower(value);
+          return asciiLower(type) + "=" + (hex ? lower : escapeValue(lower));
+        })
+        .sort()
+        .join("+"),
+    )
+    .join(",");
 }
 
-export function withinBase(dn: RDN[], base: RDN[]): boolean {
+export function sameDN(a: string, b: string): boolean {
+  if (asciiEqualFold(a, b)) return true;
+  const da = parseDN(a);
+  const db = parseDN(b);
+  return !!da && !!db && canonicalDN(da) === canonicalDN(db);
+}
+
+export function withinBase(dn: DN, base: DN): boolean {
   return (
     dn.length >= base.length &&
-    dnKey(dn.slice(-base.length), true) === dnKey(base, true)
+    canonicalDN(dn.slice(dn.length - base.length)) === canonicalDN(base)
   );
 }

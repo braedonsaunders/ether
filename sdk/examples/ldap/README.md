@@ -1,94 +1,133 @@
 # LDAP and Active Directory sign-in
 
-Requires Ether 0.4.2 or later. Install the package from Plugins when it becomes
-available, or upload an Ether package built from this folder. Ether connects to
-the directory directly on Linux, Docker, Windows and macOS. The package supplies
-the settings form and implements the private sign-in routes in its hosted handler.
+Viewers sign in with the password from your directory. The package supports
+Active Directory, Samba, OpenLDAP, lldap, the authentik LDAP outpost, FreeIPA,
+Kanidm, GLAuth and generic LDAP. It needs Ether 0.4.2 or later and no companion
+service.
 
 ## Set up the directory connection
 
-1. Choose Active Directory or OpenLDAP. The account and group filters start
-   with values for the selected directory. Edit them only if your directory
-   uses different account or group types.
-2. Enter the directory address. Use `ldap://directory.example` for StartTLS
-   (port 389) or `ldaps://directory.example` for TLS from the start (port 636).
-   Include a port if yours is different. Approve the exact server name and port under **Approved addresses** in the
-   plugin settings, for example `directory.example.com:636`. If a fully qualified
-   name points to a private IP, enter the private IP with the same port as well. If Ether runs in Docker, the
-   address needs to be reachable from inside the container.
-3. If the server certificate comes from your own certificate authority, paste
+1. Choose the directory type. It fills in filters and field names; anything you
+   enter yourself wins.
+2. Enter one server address per line. Ether tries them in order until one
+   answers. Use `ldaps://directory.example` for TLS from the start (port 636) or
+   `ldap://directory.example` for StartTLS (port 389). Include a port if yours
+   is different.
+3. Approve each server name and port under **Approved addresses** in the plugin
+   settings, for example `directory.example.com:636`. If a fully qualified name
+   points to a private IP, enter the private IP with the same port as well. If
+   Ether runs in Docker, the address needs to be reachable from inside the
+   container.
+4. If the server certificate comes from your own certificate authority, paste
    its PEM certificate into **Trusted certificate**. **Skip certificate checks
-   (insecure)** allows a connection with an unverified certificate. Both
-   connection modes require encryption before Ether sends credentials.
-4. Enter the full directory name (DN) and password of a read-only directory
-   search account. It needs to read users, groups and their membership
-   attributes. Ether saves the search account password as a secret.
-5. Enter the account and group search bases, for example
-   `ou=People,dc=example,dc=org` and `ou=Groups,dc=example,dc=org`. An empty
-   group base uses the account base. Use a base that covers the groups you want
-   Ether to use for access.
-6. Under **Viewers → Access**, add this provider and set the order of your
-   group-to-access mappings. Use group names or UUIDs. A UUID keeps the
-   mapping valid after a rename. If more than one group shares a name, use its
-   UUID. An owner can link an existing viewer from **Viewers → People →
-   Actions → Link to directory account**.
+   (insecure)** allows a connection with an unverified certificate.
+5. Enter a read-only search account and its password. It needs to read users,
+   groups and their membership attributes. Active Directory also accepts a name
+   such as `svc-ether@corp.example`. Leave the account blank to search
+   anonymously. Ether saves the password as a secret.
+6. Enter where to look for accounts, for example `ou=People,dc=example,dc=org`,
+   and for groups if they are elsewhere.
+7. Enter a **Test sign-in name**, save, and press **Test**. The result names the
+   step that fails, or shows the person's groups and whether they may sign in.
+8. Under **Viewers > Access**, add this provider and map at least one group.
+   Without a mapping nobody can sign in through the directory.
 
-## Directory attributes
+An owner can link an existing viewer from **Viewers > People > Actions > Link to
+directory account**.
 
-| | Active Directory | OpenLDAP |
-| --- | --- | --- |
-| Sign-in name | `sAMAccountName` | `uid` |
-| Permanent account ID | `objectGUID` | `entryUUID` |
-| Display name | `displayName` | `cn` |
-| Email | `mail` | `mail` |
+## Groups and access
 
-Use the fields in the table unless your directory uses different names. Keep the
-permanent account ID setting the same after linking viewers. When entering a
-custom account filter, use `{username}` to insert the sign-in name as an escaped
-LDAP value. Ether also requires an exact match on the sign-in name field.
+Ether grants access by the first matching group. The package reports the
+account's directory groups and two of its own:
 
-Active Directory uses its transitive group matching rule and reads the primary
-group when it is within the group search base. OpenLDAP follows `memberOf` and
-searches for groups with matching `member` or `uniqueMember` values. OpenLDAP
-traversal is limited to 12 levels. Both presets return up to 256 effective
-groups. A directory failure or exceeded limit makes sign-in temporarily
-unavailable. Existing sessions follow Ether's sign-in refresh policy.
+| Group | Who has it |
+| --- | --- |
+| `ldap:admin` | Members of a group under **Admin groups** |
+| `ldap:member` | Everyone who may sign in |
 
-The Active Directory disabled flag is checked after a successful password bind.
-Active Directory usually rejects a disabled account at bind time. In that case,
-sign-in receives the same response as a bad password, while refresh checks the
-flag using the search account and removes access.
+For a simple setup, map `ldap:admin` with a console role first and then
+`ldap:member` without one.
 
-## Central lab proof
+**Allowed groups** and **Admin groups** take one group per line, as a name or a
+full directory name (DN). An empty allowed list lets every account in; admins
+always pass. With Active Directory, OpenLDAP and generic LDAP, admin groups must
+be full DNs, because anyone who can create a group elsewhere could reuse the
+name.
 
-Use disposable OpenLDAP and Samba AD directories and an isolated Ether instance
-in the lab. Build and install the same package artifact on Linux/Docker, Windows
-and macOS. Confirm it installs and enables without a companion service.
+In **Viewers > Access**, a directory group matches by its name, by its full DN
+(in lower case, without spaces after the commas) or, when the package searches
+for groups, by its UUID. A UUID keeps the mapping valid after a rename.
 
-- Capture the install permission and address approval. Attempt to sign in before
-  approving the directory, after approving it, and after revoking approval.
-  With the generic host harness, request a different port and the metadata
-  address `169.254.169.254:80` without an exact owner grant. Both must be refused
-  before opening a socket.
-- Connect to OpenLDAP using StartTLS and to Samba AD using LDAPS. Exercise a
-  trusted private CA, an untrusted certificate, and the explicit insecure
-  setting. Verify that missing or revoked network permission prevents a
-  connection and that an unavailable server times out. Confirm neither password
-  appears in plugin diagnostics.
-- For each preset, sign in with a valid account. Try a wrong password, an empty
-  password, a filter metacharacter payload and an ambiguous login. Confirm an
-  exact owner lookup succeeds and an ambiguous or absent lookup yields no match.
-- Map both a direct group and a parent group to viewer access. Verify effective
-  group order and membership changes on refresh. Cover a reverse membership
-  search without `memberOf` on OpenLDAP, and the matching rule and primary
-  group on Samba AD. Try a domain-root search base as well as an OU base.
-- Link an existing viewer and verify its history and devices remain attached
-  after a rename and sign-in under the new login. Remove access by disabling the
-  Samba account and by deleting the OpenLDAP account. Confirm a directory outage
-  is reported separately from a disabled or missing account. Unlink and check
-  that local sign-in is restored.
-- Exercise the existing remote sign-in provider path and the normal local owner
-  sign-in on the integrated branch.
+**Read groups from: No groups** skips groups entirely. Map `ldap:member` then.
 
-The hosted package fixture covers the handler. Fake-directory tests live in
-`tests/directory.test.ts`.
+## Directory types
+
+| Type | Sign-in name | Permanent ID | Groups |
+| --- | --- | --- | --- |
+| Active Directory, Samba | `sAMAccountName` | `objectGUID` | group search |
+| OpenLDAP | `uid` | `entryUUID` | group search |
+| Generic | `uid` | `entryUUID` | `memberOf` |
+| lldap | `uid` | `entryUUID` | `memberOf` |
+| authentik | `cn` | `uid` | `memberOf` |
+| FreeIPA | `uid` | `ipaUniqueID` | `memberOf` |
+| Kanidm | `name` | `uuid` | `memberof` |
+| GLAuth | `uid` | `uidNumber` | `memberOf` |
+
+Keep the permanent ID setting the same after people have signed in.
+
+With Active Directory and OpenLDAP, the sign-in name field always has to match
+exactly, and the account filter narrows that down. With the other types, a
+filter that contains `{username}` replaces this rule. A group filter may contain
+`{dn}` or `{username}`; without them, the package adds the membership test.
+
+- **lldap** and **authentik** don't support StartTLS. Use `ldaps://`, or
+  `ldap://` with encryption set to **None** on a trusted network, such as a
+  private Docker network.
+- **Active Directory** follows nested groups with its transitive matching rule
+  and includes the primary group if it is under the group search base.
+- **OpenLDAP** finds groups by `member`, `uniqueMember`, `memberUid` and
+  `memberOf`, and follows nested groups up to 12 levels and 256 groups.
+- **Kanidm** needs `ldaps://`. Bind as `dn=token` with the API token of a
+  service account in `idm_people_pii_read`. People need a POSIX password, and
+  the domain needs `ldap_allow_unix_pw_bind`.
+- **GLAuth**: never give a deleted person's `uidNumber` to someone else. They
+  would get the old viewer.
+
+## When access ends
+
+Ether re-checks accounts when it issues or refreshes a session. A deleted or
+disabled account, or one that left the allowed groups, loses access then, not
+at the moment the directory changes. If the directory is unreachable, or the
+search account can no longer see accounts or groups, the plugin answers
+"unavailable" and nobody is signed out for it. Ether then lets existing
+sessions continue for up to five minutes after their last successful check.
+
+## Updating from version 1
+
+Version 2 keeps the package ID and the version 1 settings, viewer links and group
+mappings. Allowed and admin groups start empty, so access doesn't change.
+
+## Limits
+
+Ether shows people one message for every refused sign-in and discards what a
+package logs during sign-in. Use **Test** to see the reason. It covers
+everything except the password itself.
+
+Ether allows 5 seconds to connect and 15 seconds for a sign-in. That leaves room
+to skip one server that hangs. Servers that refuse the connection right away
+cost no time.
+
+## Development
+
+Run from this folder:
+
+```sh
+ether plugin test .
+npx tsx --test tests/ldap.test.ts
+```
+
+## License
+
+AGPL-3.0-or-later, because the logic is ported from
+[silo-plugin-auth-ldap](https://github.com/Silo-Server/silo-plugin-auth-ldap).
+See `NOTICE`.

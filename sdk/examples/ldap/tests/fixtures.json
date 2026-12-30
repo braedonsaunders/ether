@@ -1,19 +1,49 @@
 {
   "cases": [
     {
-      "name": "Package health is available without a directory",
+      "name": "Health works without a directory",
       "method": "GET",
       "path": "/ether/health",
       "wantStatus": 200,
-      "wantFields": { "status": "ok" }
+      "wantFields": {
+        "status": "ok"
+      }
     },
     {
-      "name": "Empty passwords are rejected without opening a connection",
+      "name": "An empty password is refused without a connection",
       "method": "POST",
       "path": "/ether/sign-in/verify",
-      "body": { "username": "fixture", "password": "" },
+      "body": {
+        "username": "fixture",
+        "password": ""
+      },
       "wantStatus": 200,
-      "wantFields": { "active": false }
+      "wantFields": {
+        "active": false
+      }
+    },
+    {
+      "name": "Missing settings make sign-in unavailable, not refused",
+      "method": "POST",
+      "path": "/ether/sign-in/verify",
+      "body": {
+        "username": "fixture",
+        "password": "x"
+      },
+      "wantStatus": 503
+    },
+    {
+      "name": "The connection test names what is missing",
+      "method": "POST",
+      "path": "/ether/v1/setup/connection",
+      "body": {
+        "step": "connection",
+        "fields": {}
+      },
+      "wantStatus": 200,
+      "wantFields": {
+        "ok": false
+      }
     }
   ]
 }

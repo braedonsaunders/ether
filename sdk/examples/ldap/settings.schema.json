@@ -1,148 +1,315 @@
 {
-  "fields": [
+  "groups": [
     {
-      "key": "preset",
-      "kind": "select",
-      "label": "$t:presetLabel",
-      "default": "ad",
-      "options": [
+      "label": "$t:section_connection",
+      "fields": [
         {
-          "value": "ad",
-          "label": "$t:option_ad"
+          "key": "preset",
+          "kind": "select",
+          "label": "$t:preset_label",
+          "hint": "$t:preset_hint",
+          "default": "ad",
+          "options": [
+            {
+              "value": "generic",
+              "label": "$t:option_generic"
+            },
+            {
+              "value": "lldap",
+              "label": "$t:option_lldap"
+            },
+            {
+              "value": "authentik",
+              "label": "$t:option_authentik"
+            },
+            {
+              "value": "ad",
+              "label": "$t:option_ad"
+            },
+            {
+              "value": "freeipa",
+              "label": "$t:option_freeipa"
+            },
+            {
+              "value": "openldap",
+              "label": "$t:option_openldap"
+            },
+            {
+              "value": "kanidm",
+              "label": "$t:option_kanidm"
+            },
+            {
+              "value": "glauth",
+              "label": "$t:option_glauth"
+            }
+          ]
         },
         {
-          "value": "openldap",
-          "label": "$t:option_openldap"
+          "key": "directoryAddress",
+          "kind": "textarea",
+          "label": "$t:directoryAddress_label",
+          "hint": "$t:directoryAddress_hint"
+        },
+        {
+          "key": "ldapEncryption",
+          "kind": "select",
+          "label": "$t:ldapEncryption_label",
+          "hint": "$t:ldapEncryption_hint",
+          "default": "starttls",
+          "options": [
+            {
+              "value": "starttls",
+              "label": "$t:option_starttls"
+            },
+            {
+              "value": "none",
+              "label": "$t:option_none"
+            }
+          ]
+        },
+        {
+          "key": "certificateAuthority",
+          "kind": "textarea",
+          "label": "$t:certificateAuthority_label",
+          "hint": "$t:certificateAuthority_hint"
+        },
+        {
+          "key": "skipVerify",
+          "kind": "bool",
+          "label": "$t:skipVerify_label",
+          "hint": "$t:skipVerify_hint",
+          "default": false
+        },
+        {
+          "key": "bindDN",
+          "kind": "text",
+          "label": "$t:bindDN_label",
+          "hint": "$t:bindDN_hint"
+        },
+        {
+          "key": "bindPassword",
+          "kind": "secret",
+          "label": "$t:bindPassword_label"
+        },
+        {
+          "key": "requestTimeout",
+          "kind": "number",
+          "label": "$t:requestTimeout_label",
+          "hint": "$t:requestTimeout_hint",
+          "default": 5,
+          "min": 1,
+          "max": 5
         }
       ]
     },
     {
-      "key": "directoryAddress",
-      "kind": "text",
-      "label": "$t:directoryAddressLabel",
-      "hint": "$t:directoryAddressHint",
-      "required": true
-    },
-    {
-      "key": "certificateAuthority",
-      "kind": "textarea",
-      "label": "$t:certificateAuthorityLabel",
-      "hint": "$t:certificateAuthorityHint"
-    },
-    {
-      "key": "skipVerify",
-      "kind": "bool",
-      "label": "$t:skipVerifyLabel",
-      "hint": "$t:skipVerifyHint",
-      "default": false
-    },
-    {
-      "key": "bindDN",
-      "kind": "text",
-      "label": "$t:bindDNLabel",
-      "hint": "$t:bindDNHint",
-      "required": true
-    },
-    {
-      "key": "bindPassword",
-      "kind": "secret",
-      "label": "$t:bindPasswordLabel",
-      "required": true
-    },
-    {
-      "key": "userBase",
-      "kind": "text",
-      "label": "$t:userBaseLabel",
-      "hint": "$t:userBaseHint",
-      "required": true
-    },
-    {
-      "key": "loginAttribute",
-      "kind": "text",
-      "label": "$t:loginAttributeLabel",
-      "hint": "$t:loginAttributeHint"
-    },
-    {
-      "key": "adUserFilter",
-      "kind": "text",
-      "label": "$t:userFilterLabel",
-      "hint": "$t:userFilterHint",
-      "default": "(&(objectCategory=person)(objectClass=user))",
-      "visibleWhen": {
-        "key": "preset",
-        "equals": "ad"
-      }
-    },
-    {
-      "key": "openLDAPUserFilter",
-      "kind": "text",
-      "label": "$t:userFilterLabel",
-      "hint": "$t:userFilterHint",
-      "default": "(objectClass=inetOrgPerson)",
-      "visibleWhen": {
-        "key": "preset",
-        "equals": "openldap"
-      }
-    },
-    {
-      "key": "groupBase",
-      "kind": "text",
-      "label": "$t:groupBaseLabel",
-      "hint": "$t:groupBaseHint"
-    },
-    {
-      "key": "adGroupFilter",
-      "kind": "text",
-      "label": "$t:groupFilterLabel",
-      "hint": "$t:groupFilterHint",
-      "default": "(objectClass=group)",
-      "visibleWhen": {
-        "key": "preset",
-        "equals": "ad"
-      }
-    },
-    {
-      "key": "openLDAPGroupFilter",
-      "kind": "text",
-      "label": "$t:groupFilterLabel",
-      "hint": "$t:groupFilterHint",
-      "default": "(|(objectClass=groupOfNames)(objectClass=groupOfUniqueNames))",
-      "visibleWhen": {
-        "key": "preset",
-        "equals": "openldap"
-      }
-    },
-    {
-      "key": "idAttribute",
-      "kind": "select",
-      "label": "$t:idAttributeLabel",
-      "default": "auto",
-      "options": [
+      "label": "$t:section_accounts",
+      "fields": [
         {
-          "value": "auto",
-          "label": "$t:option_auto"
+          "key": "userBase",
+          "kind": "text",
+          "label": "$t:userBase_label",
+          "hint": "$t:userBase_hint"
         },
         {
-          "value": "objectGUID",
-          "label": "$t:option_objectGUID"
+          "key": "adUserFilter",
+          "kind": "text",
+          "label": "$t:userFilter_label",
+          "hint": "$t:userFilter_hint",
+          "visibleWhen": {
+            "key": "preset",
+            "equals": "ad"
+          }
         },
         {
-          "value": "entryUUID",
-          "label": "$t:option_entryUUID"
+          "key": "openLDAPUserFilter",
+          "kind": "text",
+          "label": "$t:userFilter_label",
+          "hint": "$t:userFilter_hint",
+          "visibleWhen": {
+            "key": "preset",
+            "equals": "openldap"
+          }
+        },
+        {
+          "key": "userFilter",
+          "kind": "text",
+          "label": "$t:userFilter_label",
+          "hint": "$t:userFilter_hint",
+          "visibleWhen": {
+            "key": "preset",
+            "in": [
+              "generic",
+              "lldap",
+              "authentik",
+              "freeipa",
+              "kanidm",
+              "glauth"
+            ]
+          }
+        },
+        {
+          "key": "loginAttribute",
+          "kind": "text",
+          "label": "$t:loginAttribute_label",
+          "hint": "$t:loginAttribute_hint"
+        },
+        {
+          "key": "nameAttribute",
+          "kind": "text",
+          "label": "$t:nameAttribute_label",
+          "hint": "$t:nameAttribute_hint"
+        },
+        {
+          "key": "emailAttribute",
+          "kind": "text",
+          "label": "$t:emailAttribute_label",
+          "hint": "$t:emailAttribute_hint"
+        },
+        {
+          "key": "idAttribute",
+          "kind": "text",
+          "label": "$t:idAttribute_label",
+          "hint": "$t:idAttribute_hint"
         }
       ]
     },
     {
-      "key": "nameAttribute",
-      "kind": "text",
-      "label": "$t:nameAttributeLabel",
-      "hint": "$t:nameAttributeHint"
-    },
-    {
-      "key": "emailAttribute",
-      "kind": "text",
-      "label": "$t:emailAttributeLabel",
-      "hint": "$t:emailAttributeHint"
+      "label": "$t:section_groups",
+      "fields": [
+        {
+          "key": "groupSource",
+          "kind": "select",
+          "label": "$t:groupSource_label",
+          "default": "default",
+          "options": [
+            {
+              "value": "default",
+              "label": "$t:option_default"
+            },
+            {
+              "value": "memberof",
+              "label": "$t:option_memberof"
+            },
+            {
+              "value": "search",
+              "label": "$t:option_search"
+            },
+            {
+              "value": "none",
+              "label": "$t:option_none_groups"
+            }
+          ]
+        },
+        {
+          "key": "membershipAttribute",
+          "kind": "text",
+          "label": "$t:membershipAttribute_label",
+          "hint": "$t:membershipAttribute_hint",
+          "visibleWhen": {
+            "key": "groupSource",
+            "in": [
+              "default",
+              "memberof"
+            ]
+          }
+        },
+        {
+          "key": "groupBase",
+          "kind": "text",
+          "label": "$t:groupBase_label",
+          "hint": "$t:groupBase_hint",
+          "visibleWhen": {
+            "key": "groupSource",
+            "in": [
+              "default",
+              "search"
+            ]
+          }
+        },
+        {
+          "key": "adGroupFilter",
+          "kind": "text",
+          "label": "$t:groupFilter_label",
+          "hint": "$t:groupFilter_hint",
+          "visibleWhen": {
+            "key": "preset",
+            "equals": "ad"
+          }
+        },
+        {
+          "key": "openLDAPGroupFilter",
+          "kind": "text",
+          "label": "$t:groupFilter_label",
+          "hint": "$t:groupFilter_hint",
+          "visibleWhen": {
+            "key": "preset",
+            "equals": "openldap"
+          }
+        },
+        {
+          "key": "groupFilter",
+          "kind": "text",
+          "label": "$t:groupFilter_label",
+          "hint": "$t:groupFilter_hint",
+          "visibleWhen": {
+            "key": "preset",
+            "in": [
+              "generic",
+              "lldap",
+              "authentik",
+              "freeipa",
+              "kanidm",
+              "glauth"
+            ]
+          }
+        },
+        {
+          "key": "groupNameAttribute",
+          "kind": "text",
+          "label": "$t:groupNameAttribute_label",
+          "hint": "$t:groupNameAttribute_hint",
+          "visibleWhen": {
+            "key": "groupSource",
+            "in": [
+              "default",
+              "search"
+            ]
+          }
+        },
+        {
+          "key": "nestedGroups",
+          "kind": "bool",
+          "label": "$t:nestedGroups_label",
+          "hint": "$t:nestedGroups_hint",
+          "default": true,
+          "visibleWhen": {
+            "key": "groupSource",
+            "in": [
+              "default",
+              "search"
+            ]
+          }
+        },
+        {
+          "key": "allowedGroups",
+          "kind": "textarea",
+          "label": "$t:allowedGroups_label",
+          "hint": "$t:allowedGroups_hint"
+        },
+        {
+          "key": "adminGroups",
+          "kind": "textarea",
+          "label": "$t:adminGroups_label",
+          "hint": "$t:adminGroups_hint"
+        },
+        {
+          "key": "testUsername",
+          "kind": "text",
+          "label": "$t:testUsername_label",
+          "hint": "$t:testUsername_hint"
+        }
+      ]
     }
   ]
 }
