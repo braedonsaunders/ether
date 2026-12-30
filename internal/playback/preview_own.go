@@ -83,14 +83,42 @@ func (m *Manager) OwnPreviews(input string) (key string, now bool, rest time.Dur
 	}
 	now, rest = m.previewFetchReason(g) == "", m.ownResting()
 	if known := g.own.key.Load(); known != nil {
+		if now && rest == 0 && g.wantsMP4Setup() {
+			go m.findMP4Setup(m.ownContext(g), g)
+		}
 		return *known, now, rest
 	}
 	if now && rest == 0 && !m.ownPreviewReading.Load() {
 		if index := g.previewIndex(); index.source != "" && len(index.points) != 0 {
-			go func() { _ = m.ownWork(m.ownContext(g), g, nil) }()
+			go func() {
+				ctx := m.ownContext(g)
+				if m.ownWork(ctx, g, nil) == nil && g.wantsMP4Setup() {
+					m.findMP4Setup(ctx, g)
+				}
+			}()
 		}
 	}
 	return "", false, rest
+}
+
+// wantsMP4Setup reports whether pictures of the play wait for the setup.
+func (g *generation) wantsMP4Setup() bool {
+	s := &g.preview.setup
+	return !s.over.Load() && !s.busy.Load() && g.lacksMP4Setup()
+}
+
+// findMP4Setup looks for the setup in the file, and a rest can end that for
+// now. The facts of a library scan don't have it.
+func (m *Manager) findMP4Setup(ctx context.Context, g *generation) {
+	s := &g.preview.setup
+	if !s.busy.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.busy.Store(false)
+	_ = g.searchMP4Setup(g.src.Size(), func(off, length int64) ([]byte, error) {
+		data := make([]byte, length)
+		return data, m.ownWork(ctx, g, func(file *os.File) error { _, err := file.ReadAt(data, off); return err })
+	})
 }
 
 func (m *Manager) ownContext(g *generation) context.Context {

@@ -3,7 +3,9 @@ package playback
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -465,10 +468,12 @@ func TestOwnPreviewWorker(t *testing.T) {
 		t.Skip(err)
 	}
 	for _, tc := range []struct {
-		name  string
-		index core.KeyframeIndexSource
-	}{{"film.mkv", core.KeyframeIndexMKVCues}, {"film.mp4", core.KeyframeIndexMP4STSS}} {
-		t.Run(tc.name, func(t *testing.T) {
+		name   string
+		index  core.KeyframeIndexSource
+		stored bool // the facts come from a library scan
+	}{{"film.mkv", core.KeyframeIndexMKVCues, false}, {"film.mp4", core.KeyframeIndexMP4STSS, false},
+		{"film.mkv", core.KeyframeIndexMKVCues, true}, {"film.mp4", core.KeyframeIndexMP4STSS, true}} {
+		t.Run(fmt.Sprintf("%s stored %v", tc.name, tc.stored), func(t *testing.T) {
 			t.Setenv("GORACE", "atexit_sleep_ms=0")
 			const minutes = 4
 			content := previewFixture(t, ffmpeg, tc.name, "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=1:duration=240", "-c:v", "libx264", "-preset", "ultrafast", "-g", "5", "-sc_threshold", "0")
@@ -480,6 +485,9 @@ func TestOwnPreviewWorker(t *testing.T) {
 			points, index := containerIndexWithSource(t.Context(), bytes.NewReader(content), size)
 			if index != tc.index {
 				t.Fatalf("index %s", index)
+			}
+			if tc.stored {
+				info = scannedFacts(t, tc.name, content)
 			}
 			info.Keyframes, info.KeyframesSource = keyframesOf(points), index
 			m, s, _ := ownTestPlay(t, content)
@@ -500,6 +508,11 @@ func TestOwnPreviewWorker(t *testing.T) {
 					time.Sleep(time.Millisecond)
 				}
 			}
+			for tries := 0; tries < 2000 && tc.index == core.KeyframeIndexMP4STSS && g.infoSnapshot().Video().PreviewDecoderConfig == ""; tries++ {
+				m.OwnPreviews(input)
+				time.Sleep(time.Millisecond)
+			}
+			*info = g.infoSnapshot() // as the next report brings it
 			idle := make(chan struct{}, 1)
 			thumbs := transcode.NewThumbnails(transcode.ThumbOptions{FFmpeg: ffmpeg, CacheDir: t.TempDir(), OnDemand: true, Logger: m.log, Ahead: transcode.PreviewAhead{
 				Spacing: 10 * time.Second, Held: m.HeldPreviews, HeldParts: m.HeldParts, HeldInput: m.HeldPreviewInput, Own: m.OwnPreviews, Playing: m.PreviewPlaying,
@@ -530,11 +543,74 @@ func TestOwnPreviewWorker(t *testing.T) {
 			}
 			for made() != minutes { // a slow test machine makes the file rest
 				<-idle
+				if made() == 0 && tc.index == core.KeyframeIndexMP4STSS && info.Video().PreviewDecoderConfig == "" {
+					t.Fatal("no pictures")
+				}
 			}
 			_ = thumbs.Close()
 			if g.own.runs != nil {
 				t.Error("the last picture's bytes stay in memory")
 			}
+		})
+	}
+}
+
+// scannedFacts are what a library scan stores about a film.
+func scannedFacts(t *testing.T, name string, content []byte) *core.MediaInfo {
+	t.Helper()
+	ffprobe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip(err)
+	}
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	probed, err := transcode.ProbeFile(t.Context(), ffprobe, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(probed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := new(core.MediaInfo)
+	if err := json.Unmarshal(raw, info); err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
+
+// The search reads the file within the limits for local files, and a broken
+// one doesn't end the play's previews by an error.
+func TestOwnMP4Setup(t *testing.T) {
+	ftyp, moov := setupBox("ftyp", make([]byte, 16)), setupBox("moov", setupTrack("vide", setupStsd()))
+	for _, tc := range []struct {
+		name  string
+		film  []byte
+		found bool
+	}{
+		{"at the end", slices.Concat(ftyp, setupBox("mdat", make([]byte, 300<<10)), moov), true},
+		{"a moov beyond the end", slices.Concat(ftyp, longBox("moov", 1<<40, moov...)), false},
+		{"none", slices.Concat(ftyp, setupBox("mdat", make([]byte, 300<<10))), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m, s, _ := ownTestPlay(t, tc.film)
+				g := s.cur
+				g.info.KeyframesSource = core.KeyframeIndexMP4STSS
+				g.info.Keyframes[0].SampleSize = 100
+				g.info.Streams = []core.StreamInfo{{Type: "video", Codec: "h264", StreamIdentifier: "1", Width: 320, Height: 180, PixelFormat: "yuv420p"}}
+				openedOwn(t, m)
+				for range 20 { // reports; a slow test machine makes the file rest
+					time.Sleep(10 * time.Second)
+					m.OwnPreviews(previewTestInput)
+				}
+				synctest.Wait()
+				if got := g.infoSnapshot().Video().PreviewDecoderConfig != ""; got != tc.found || !tc.found && !g.preview.setup.over.Load() || s.ownPreviewsOver.Load() {
+					t.Errorf("found %v, search over %v, previews over %v", got, g.preview.setup.over.Load(), s.ownPreviewsOver.Load())
+				}
+			})
 		})
 	}
 }
