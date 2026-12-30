@@ -108,6 +108,7 @@ type linkRig struct {
 func newLinkRig(t *testing.T, link string, start func(*httptest.Server)) *linkRig {
 	t.Helper()
 	r := &linkRig{data: make([]byte, previewFilmSize)}
+	began := time.Now() // time goes on by advance alone
 	for i := range r.data {
 		r.data[i] = byte(i % 251)
 	}
@@ -155,7 +156,7 @@ func newLinkRig(t *testing.T, link string, start func(*httptest.Server)) *linkRi
 	}
 	r.disk = disk
 	r.e = NewEngine(svc, EngineOptions{Cache: disk, HedgeDelay: -1, BlockSize: testBlock, PreviewLinks: true, Logger: svc.log,
-		Now: func() time.Time { return time.Now().Add(time.Duration(r.advance.Load())) }})
+		Now: func() time.Time { return began.Add(time.Duration(r.advance.Load())) }})
 	t.Cleanup(func() { r.e.Close() })
 	r.e.limit.now = r.e.now
 	svc.direct.init()
@@ -291,6 +292,12 @@ func TestPreviewLinkAnswers(t *testing.T) {
 		{"broken", status(500), previewGap, previewGap},
 		{"another size", other(`"one"`, previewFilmSize+1), day, previewGap},
 		{"another version", other(`"two"`, previewFilmSize), day, previewGap},
+		{"unknown size", func(w http.ResponseWriter, _ *http.Request) bool {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/*", testBlock-1))
+			w.WriteHeader(206)
+			w.Write(make([]byte, testBlock))
+			return true
+		}, day, previewGap},
 		{"same version", other(`"one"`, previewFilmSize), previewGap, previewGap},
 		{"too many requests", status(429, "Retry-After", "600"), 10 * time.Minute, 10 * time.Minute},
 		{"too many, no time", status(429), previewPause, previewPause},
@@ -301,7 +308,7 @@ func TestPreviewLinkAnswers(t *testing.T) {
 			r := newLinkRig(t, link, plainServer)
 			p := linkPayload(link, link)
 			p.LinkVersion = linkVersion(http.Header{"Etag": {`"one"`}})
-			if tc.name == "fine" {
+			if tc.name == "fine" || tc.name == "unknown size" {
 				p.LinkVersion = ""
 			}
 			first, second := r.title(t, "one", p), r.title(t, "two", linkPayload("http://link.example/two", "http://link.example/two"))
@@ -486,7 +493,7 @@ func TestPreviewLinkRedirectToAService(t *testing.T) {
 			if cost.Requests != tc.want || len(r.requests()) != tc.want || (err == nil) != (tc.want == 2) || err != nil && !errors.Is(err, core.ErrNotAvailable) {
 				t.Errorf("%+v, %d requests, %v", cost, len(r.requests()), err)
 			}
-			// The first read of a play finds out where the link leads.
+			// Where the link leads is known once a request of the play has gone there.
 			if tc.want == 2 {
 				if err := r.play(r.s, 1); err != nil || r.s.PreviewService() != config.DebridRealDebrid {
 					t.Errorf("after the play's read: %q, %v", r.s.PreviewService(), err)
@@ -662,7 +669,7 @@ func TestPreviewSendsOnce(t *testing.T) {
 		}
 		return nil, io.ErrUnexpectedEOF
 	})}
-	if cost, err := s.FillPreview(t.Context(), 0, testBlock); cost.Requests != 1 || err == nil {
+	if cost, err := s.FillPreview(t.Context(), 0, testBlock); cost.Requests != 1 || !errors.Is(err, core.ErrNotAvailable) || errors.Is(err, core.ErrSourceUnavailable) {
 		t.Errorf("%+v, %v", cost, err)
 	}
 }
@@ -679,6 +686,17 @@ func TestPreviewLinkHoldsAreBounded(t *testing.T) {
 	}
 	n := 0
 	p.services.Range(func(any, any) bool { n++; return true })
+	for i := range 3 { // several at once
+		hold := &previewHold{link: true}
+		hold.until.Store(&now)
+		p.services.Store(fmt.Sprintf("late%d.example:443", i), hold)
+	}
+	p.forgetLinks()
+	late := 0
+	p.services.Range(func(any, any) bool { late++; return true })
+	if late != maxLinkHolds+2 {
+		t.Errorf("%d kept after several at once", late)
+	}
 	_, first := p.services.Load("host9.example:443")
 	_, kept := p.services.Load("host10.example:443")
 	_, service := p.services.Load(config.DebridRealDebrid)
@@ -731,5 +749,228 @@ func TestLinkRevision(t *testing.T) {
 	}
 	if got := with(func(p *Payload) { p.MediaLink = false }); got != "" {
 		t.Errorf("an add-on's stream has revision %q", got)
+	}
+}
+
+// A title opened again within minutes goes by what its link leads to now, without
+// touching the play that is still open, or what is on the disk.
+func TestReopenedLinkIsTheFileOfToday(t *testing.T) {
+	const link = "http://link.example/film"
+	version := func(tag string) string { return linkVersion(http.Header{"Etag": {tag}}) }
+	for _, tc := range []struct {
+		name   string
+		change func(*Payload)
+		same   bool
+	}{
+		{"nothing", func(*Payload) {}, true},
+		{"another version", func(p *Payload) { p.LinkVersion = version(`"two"`) }, false},
+		{"another link", func(p *Payload) { p.Link, p.URL = link+"2", link+"2" }, false},
+	} {
+		for _, playing := range []bool{true, false} {
+			t.Run(fmt.Sprint(tc.name, " while playing ", playing), func(t *testing.T) {
+				r := newLinkRig(t, link, plainServer)
+				p := linkPayload(link, link)
+				p.LinkVersion = version(`"one"`)
+				open := func(p Payload) *httpSource {
+					t.Helper()
+					src, err := r.e.Open(t.Context(), "reopened", p.Encode())
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { src.Close() })
+					return src.(*httpSource)
+				}
+				first := open(p)
+				if err := r.play(first, 1); err != nil {
+					t.Fatal(err)
+				}
+				was := first.LinkRevision()
+				if !playing {
+					first.Close()
+				}
+				asked := len(r.requests())
+				tc.change(&p)
+				second := open(p)
+				if got := second.LinkRevision(); (got == was) != tc.same || got != r.title(t, "other", p).LinkRevision() {
+					t.Errorf("revision %q after %q", got, was)
+				}
+				if (second.f == first.f) != tc.same || playing && (first.LinkRevision() != was || first.f.ctx.Err() != nil) {
+					t.Error("the first play lost its file")
+				}
+				if err := r.play(second, 1); err != nil || len(r.requests()) != asked {
+					t.Errorf("a piece on the disk was loaded again: %v", err)
+				}
+				if playing {
+					if err := r.play(first, 3); err != nil {
+						t.Errorf("the first play: %v", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// A fill ends in time, whatever its server sends, and lets go of the only place.
+func TestPreviewFillHasATimeLimit(t *testing.T) {
+	hang := func(w http.ResponseWriter, r *http.Request) bool {
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		return true
+	}
+	for name, answer := range map[string]func(http.ResponseWriter, *http.Request) bool{
+		"no answer": func(_ http.ResponseWriter, r *http.Request) bool { <-r.Context().Done(); return true },
+		"redirect without an end": func(w http.ResponseWriter, r *http.Request) bool {
+			w.Header().Set("Location", "/other")
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(302)
+			return hang(w, r)
+		},
+		"a byte now and then": func(w http.ResponseWriter, r *http.Request) bool {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", testBlock-1, previewFilmSize))
+			w.WriteHeader(206)
+			for r.Context().Err() == nil {
+				w.Write([]byte{0})
+				w.(http.Flusher).Flush()
+				time.Sleep(10 * time.Millisecond)
+			}
+			return true
+		},
+	} {
+		for _, account := range []bool{false, true} {
+			t.Run(fmt.Sprint(name, " account ", account), func(t *testing.T) {
+				r := newLinkRig(t, "http://link.example/film", plainServer)
+				r.answer = answer
+				s := r.s
+				if account {
+					s = r.account(t)
+				}
+				r.e.previewLimit = 200 * time.Millisecond
+				if cost, err := s.FillPreview(t.Context(), 0, testBlock); cost.Requests != 1 || !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("%+v, %v", cost, err)
+				}
+				r.answer, r.e.previewLimit = nil, previewFillLimit
+				r.advance.Store(int64(previewGap))
+				next := r.title(t, "next", linkPayload("http://link.example/next", "http://link.example/next"))
+				if cost, err := next.FillPreview(t.Context(), 0, testBlock); cost.Requests != 1 || err != nil {
+					t.Errorf("the next title's: %+v, %v", cost, err)
+				}
+			})
+		}
+	}
+}
+
+// account is a title of a debrid account whose requests come to the rig's server too.
+func (r *linkRig) account(t *testing.T) *httpSource {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy, tr.DisableKeepAlives = nil, true
+	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return r.e.svc.direct.guard.Dial(ctx, network, "")
+	}
+	r.e.previewClient = &http.Client{Transport: tr}
+	return r.title(t, "account", Payload{Kind: config.DebridRealDebrid, Provider: "rd", InfoHash: testHash, Size: previewFilmSize, Path: "film.mkv", URL: "http://1.download.real-debrid.com/d/film?token=secret"})
+}
+
+// What goes wrong is told, and logged, without any address.
+func TestPreviewErrorsTellNoAddress(t *testing.T) {
+	for name, answer := range map[string]func(http.ResponseWriter, *http.Request) bool{
+		"redirect to nowhere": func(w http.ResponseWriter, _ *http.Request) bool {
+			w.Header().Set("Location", "http://other.example/%zz?token=secret")
+			w.WriteHeader(302)
+			return true
+		},
+		"cut off before the answer": func(w http.ResponseWriter, _ *http.Request) bool {
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			conn.Close()
+			return true
+		},
+		"cut off in the answer": func(w http.ResponseWriter, _ *http.Request) bool {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", testBlock-1, previewFilmSize))
+			w.WriteHeader(206)
+			w.Write([]byte("few"))
+			return true
+		},
+		"refused": func(w http.ResponseWriter, _ *http.Request) bool { w.WriteHeader(429); return true },
+	} {
+		for _, account := range []bool{false, true} {
+			t.Run(fmt.Sprint(name, " account ", account), func(t *testing.T) {
+				const link = "http://link.example/film?token=secret"
+				r := newLinkRig(t, link, plainServer)
+				r.answer = answer
+				s := r.s
+				if account {
+					s = r.account(t)
+				}
+				_, err := s.FillPreview(t.Context(), 0, testBlock)
+				if !errors.Is(err, core.ErrSourceUnavailable) {
+					t.Fatalf("class of %v", err)
+				}
+				for _, part := range []string{"secret", ".example", ".com", "http:", "127.0.0.1", "film"} {
+					if strings.Contains(err.Error(), part) {
+						t.Errorf("%q has %q", err, part)
+					}
+				}
+			})
+		}
+	}
+}
+
+// The first look at a link can be refused as well. That pauses the thumbnails like a
+// refusal in the play.
+func TestPreviewPausesAfterARefusedFirstLook(t *testing.T) {
+	const link = "http://link.example/film"
+	for _, status := range []int{429, 503} {
+		for _, after := range []string{"", "60"} {
+			for _, target := range []string{"", "http://1.download.real-debrid.com/d/film"} {
+				t.Run(fmt.Sprint(status, " after ", after, " at ", target), func(t *testing.T) {
+					r := newLinkRig(t, link, plainServer)
+					r.answer = func(w http.ResponseWriter, req *http.Request) bool {
+						if target != "" && req.Host == "link.example" {
+							w.Header().Set("Location", target)
+							w.WriteHeader(302)
+							return true
+						}
+						if after != "" {
+							w.Header().Set("Retry-After", after)
+						}
+						w.WriteHeader(status)
+						return true
+					}
+					if _, err := r.e.svc.MediaLinkPayload(t.Context(), core.Release{ID: "local:one", Name: "Film", StreamURL: link}); err == nil {
+						t.Fatal("not refused")
+					}
+					r.answer = nil
+					titles := []string{link + "2"}
+					if target != "" {
+						titles = append(titles, target+"2")
+					}
+					for i, raw := range titles {
+						if cost, _ := r.title(t, fmt.Sprint(i), linkPayload(raw, raw)).FillPreview(t.Context(), 0, testBlock); cost.Requests != 0 {
+							t.Errorf("a picture was asked for at %s", raw)
+						}
+					}
+					r.advance.Store(int64(previewPause))
+					if cost, err := r.title(t, "later", linkPayload(titles[0], titles[0])).FillPreview(t.Context(), 0, testBlock); cost.Requests != 1 || err != nil {
+						t.Errorf("after the pause: %+v, %v", cost, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+// An account that is paused gets no request by way of a link either.
+func TestPreviewLinkLeadsToAPausedAccount(t *testing.T) {
+	r := newLinkRig(t, "http://link.example/film", plainServer)
+	r.answer = func(w http.ResponseWriter, _ *http.Request) bool {
+		w.Header().Set("Location", "http://1.download.real-debrid.com/d/film")
+		w.WriteHeader(302)
+		return true
+	}
+	account := r.e.svc.entryByID("rd")
+	account.mu.Lock()
+	account.until = r.e.now().Add(time.Hour)
+	account.mu.Unlock()
+	if cost, err := r.s.FillPreview(t.Context(), 0, testBlock); cost.Requests != 1 || !errors.Is(err, core.ErrNotAvailable) {
+		t.Errorf("%+v, %v", cost, err)
 	}
 }

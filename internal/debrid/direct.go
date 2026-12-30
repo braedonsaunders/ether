@@ -311,6 +311,9 @@ func (s *Service) directPayload(ctx context.Context, rel core.Release, mediaLink
 			}
 			continue
 		}
+		if mediaLink {
+			s.linkRefused(base, resp)
+		}
 		if err := s.pauseDirectMedia(base.URL, resp); err != nil {
 			resp.Body.Close()
 			return nil, err

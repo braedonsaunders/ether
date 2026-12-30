@@ -70,7 +70,7 @@ func (e *Engine) previewRoute(p Payload) previewRoute {
 	}
 	// The address in the owner's file stays when the server names a new one.
 	server := dialAddr(p.Link)
-	return previewRoute{mediaRoute{server, server}, nil, true}
+	return previewRoute{mediaRoute{server, "media link"}, nil, true}
 }
 
 // debridRoute is the debrid service that a link's address belongs to.
@@ -117,7 +117,8 @@ func (r previewRoute) at(e *Engine, raw string) previewRoute {
 
 // mayAsk reports that nothing speaks against the host of raw.
 func (r previewRoute) mayAsk(e *Engine, raw string) bool {
-	return (r.account == nil || e.previewHost(r.account.config().ID, raw)) && (!r.link || e.previewHost("", raw))
+	return (r.account == nil || r.account.blocked(e.now()) == nil && e.previewHost(r.account.config().ID, raw)) &&
+		(!r.link || e.previewHost("", raw))
 }
 
 // linkHops lets a preview follow a redirect as the link's plays do, three times at most.
@@ -231,24 +232,34 @@ func isLinkKey(key string) bool { return strings.Contains(key, ":") && !strings.
 
 const maxLinkHolds = 256
 
-// forgetLinks bounds the servers that are remembered for a refusal. The one whose
-// pause ended first goes.
+// forgetLinks bounds the servers that are remembered for a refusal. Those whose
+// pause ended first go.
 func (p *previewPace) forgetLinks() {
-	var first any
-	var until time.Time
-	n := 0
-	p.services.Range(func(key, value any) bool {
-		hold := value.(*previewHold)
-		if at := hold.until.Load(); hold.link && at != nil {
-			if n++; first == nil || at.Before(until) {
-				first, until = key, *at
+	for {
+		var first any
+		var until time.Time
+		n := 0
+		p.services.Range(func(key, value any) bool {
+			hold := value.(*previewHold)
+			if at := hold.until.Load(); hold.link && at != nil {
+				if n++; first == nil || at.Before(until) {
+					first, until = key, *at
+				}
 			}
+			return true
+		})
+		if n <= maxLinkHolds {
+			return
 		}
-		return true
-	})
-	if n > maxLinkHolds {
 		p.services.Delete(first)
 	}
+}
+
+// otherLink reports that p leads to another link, or to another version of the file
+// behind it. The opened file goes on for its play. What is in the caches stays.
+func (f *remoteFile) otherLink(p Payload) bool {
+	now, _ := f.payload()
+	return p.MediaLink && (now.Link != p.Link || now.LinkVersion != p.LinkVersion)
 }
 
 // linkVersion tells versions of the file behind a link apart, as far as its server

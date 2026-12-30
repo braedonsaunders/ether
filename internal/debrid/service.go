@@ -3404,6 +3404,16 @@ func (s *Service) setMediaPauseHooks(e *Engine) {
 	s.mediaPausedMu.Unlock()
 }
 
+// linkRefused tells the thumbnails that the first look at a plain media link was refused.
+func (s *Service) linkRefused(p Payload, resp *http.Response) {
+	s.mediaPausedMu.RLock()
+	e := s.mediaEngine
+	s.mediaPausedMu.RUnlock()
+	if e != nil {
+		e.linkRefused(p, resp)
+	}
+}
+
 func (s *Service) checkMediaPaused(provider, rawURL string) error {
 	s.mediaPausedMu.RLock()
 	fn := s.mediaPaused

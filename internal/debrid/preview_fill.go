@@ -41,6 +41,32 @@ func (e *Engine) previewGivesWay() {
 
 type previewRequestKey struct{}
 
+// previewFillLimit ends a whole fill, from the dial to the last byte, with all its
+// redirects. A server that keeps sending a little would hold up the thumbnails of every
+// title. The longest piece is 8 MiB, so 1.2 Mbit/s are enough.
+const previewFillLimit = time.Minute
+
+// previewError keeps the cause for errors.Is and errors.As, but not its text: that can
+// have the address of the file.
+type previewError struct {
+	text  string
+	cause error
+}
+
+func (e *previewError) Error() string   { return e.text }
+func (e *previewError) Unwrap() []error { return []error{core.ErrSourceUnavailable, e.cause} }
+
+func previewFailed(err error) error {
+	var timeout net.Error
+	switch {
+	case errors.Is(err, errBodyStalled), errors.As(err, &timeout) && timeout.Timeout():
+		return &previewError{"debrid: a preview's request got no answer in time", err}
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return &previewError{"debrid: the answer to a preview's request ended early", err}
+	}
+	return &previewError{"debrid: a preview's request failed", err}
+}
+
 // net/http detaches the dial from cancellation for connection reuse.
 // A preview never reuses it. End even a proxy or TLS handshake with the request.
 func wrapPreviewDial(next dialFunc) dialFunc {
@@ -61,7 +87,7 @@ func (s *httpSource) beginPreview(ctx context.Context) (_ context.Context, done 
 	key := s.PreviewService()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	ctx, stop := context.WithCancel(ctx)
+	ctx, stop := context.WithTimeout(ctx, e.previewLimit)
 	if e.closed || s.ctx.Err() != nil || !e.previewPace.active.CompareAndSwap(nil, &previewRequest{key, stop}) {
 		stop()
 		return nil, nil
@@ -149,7 +175,7 @@ func (s *httpSource) FillPreview(ctx context.Context, off, length int64) (cost c
 		if err == nil {
 			err = f.storePreview(ctx, share, idx, data)
 		} else {
-			err = fmt.Errorf("debrid: preview of %s: %w: %w", f.name(), core.ErrSourceUnavailable, sanitize(err))
+			err = previewFailed(err)
 		}
 		if err == nil {
 			traffic.delivered.Add(int64(n))
@@ -218,8 +244,7 @@ func (f *remoteFile) previewLink() (p Payload, route previewRoute, gen int, ok b
 	if expired || refused || svc.expired(p) || !f.currentTorBoxLink(p) || !svc.safeProviderPayloadLinks(p) {
 		return p, route, gen, false
 	}
-	return p, route, gen, (route.account == nil || route.account.blocked(f.e.now()) == nil) &&
-		f.checkMediaPause(p.Provider, p.URL) == nil && route.mayAsk(f.e, p.URL)
+	return p, route, gen, f.checkMediaPause(p.Provider, p.URL) == nil && route.mayAsk(f.e, p.URL)
 }
 
 // previewHost reports that nothing speaks against the host of raw: no pause of any kind,
@@ -325,12 +350,12 @@ func (t *previewTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		settle(t.bytes)
 	} else {
 		settle(0)
-		if refusal := denied.Load(); refusal != nil {
-			if resp != nil {
-				resp.Body.Close()
-			}
-			return nil, *refusal
+	}
+	if refusal := denied.Load(); refusal != nil {
+		if resp != nil {
+			resp.Body.Close()
 		}
+		return nil, *refusal
 	}
 	return resp, err
 }
@@ -374,7 +399,6 @@ func (f *remoteFile) askForPreview(ctx context.Context, link Payload, gen int, f
 	var resp *http.Response
 	if req = req.WithContext(request); route.link {
 		resp, err = e.svc.directRequest(client, req, link)
-		err = sanitize(err)
 	} else {
 		resp, err = e.doMediaRequest(client, req)
 	}
@@ -391,11 +415,14 @@ func (f *remoteFile) askForPreview(ctx context.Context, link Payload, gen int, f
 				return nil, refusal
 			}
 		}
-		return nil, fmt.Errorf("debrid: media request: %w: %w", core.ErrSourceUnavailable, err)
+		return nil, previewFailed(err)
 	}
 	status := resp.StatusCode
 	if status == http.StatusPartialContent {
 		err = checkPartialResponse(resp, start, end, size)
+		if total, ok := parseContentRange(resp.Header.Get("Content-Range")); err == nil && route.link && (!ok || total.total != size) {
+			err = fmt.Errorf("debrid: the link does not tell the size of its file: %w", core.ErrSourceUnavailable)
+		}
 		if err == nil && link.LinkVersion != "" && link.LinkVersion != linkVersion(resp.Header) {
 			err = fmt.Errorf("debrid: the file behind the link has changed: %w", core.ErrSourceUnavailable)
 		}
