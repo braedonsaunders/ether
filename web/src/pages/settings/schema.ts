@@ -570,7 +570,7 @@ export const TRANSCODE: FieldGroup[] = localized(() => {
     label: t("Thumbnails ahead of time"),
     kind: "bool" as const,
     help: t(
-      "Makes thumbnails before anyone seeks. Each one takes some processor time, and playing always goes first.",
+      "Makes thumbnails before anyone seeks, from video that has already loaded. Each one takes some processor time, and playing always goes first.",
     ),
   };
 
