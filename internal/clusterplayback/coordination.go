@@ -130,8 +130,8 @@ func (r *Runtime) maintainCoordinators(ctx context.Context) error {
 			x := r.executions[id]
 			needs := x == nil || x.epoch != candidate.epoch
 			r.mu.Unlock()
-			if needs {
-				_ = r.attachExecution(ctx, candidate)
+			if needs && r.attachExecution(ctx, candidate) != nil && x == nil {
+				_ = r.takeOverExpired(ctx, candidate)
 			}
 			r.attachmentCursor = candidate.key()
 		}
