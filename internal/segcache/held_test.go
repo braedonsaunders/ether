@@ -179,3 +179,80 @@ func TestCheckPreviewSegment(t *testing.T) {
 		})
 	}
 }
+
+// A fill whose records name themselves gets a piece from before a restart, and from
+// then on the index vouches for it. What it can't have keeps its place.
+func TestReadPreviewSegment(t *testing.T) {
+	c := openT(t, t.TempDir(), 1<<20)
+	for seg, data := range []string{"a good record", "a damaged one", "short"} {
+		if err := c.Put("film", seg, []byte(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(c.rels["film"].dir, segName(1))
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[len(b)-1]++
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c = openT(t, c.dir, 1<<20)
+	if err := c.Account(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for seg, want := range []struct {
+		data string
+		err  error
+	}{{"a good record", nil}, {"", errors.ErrUnsupported}, {"", errors.ErrUnsupported}, {"", nil}} {
+		if c.HasIndexedSegment("film", seg) {
+			t.Errorf("piece %d is known already", seg)
+		}
+		data, err := c.ReadPreviewSegment("film", seg)
+		if string(data) != want.data || err != want.err {
+			t.Errorf("piece %d: %q, %v", seg, data, err)
+		}
+		if known := c.HasIndexedSegment("film", seg); known != (want.data != "") {
+			t.Errorf("piece %d is known: %v", seg, known)
+		}
+	}
+	if n := c.IndexedSegments("film"); n != 3 {
+		t.Errorf("%d pieces, want 3", n)
+	}
+	// The disk does not give it at the moment.
+	good := filepath.Join(c.rels["film"].dir, segName(0))
+	if err := os.Rename(good, good+".away"); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := c.ReadPreviewSegment("film", 0); data != nil || err != core.ErrPreviewBusy {
+		t.Errorf("not readable: %q, %v", data, err)
+	}
+	if err := os.Rename(good+".away", good); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := c.ReadPreviewSegment("film", 0); string(data) != "a good record" || err != nil {
+		t.Errorf("readable again: %q, %v", data, err)
+	}
+	c.mu.Lock()
+	r := c.rels["film"]
+	_, err = c.verifyLocked(r, r.segs[0], func(path string, n int64) ([]byte, error) {
+		if err := c.Put("film", 0, []byte("the play's own")); err != nil { // it holds nothing up
+			t.Error(err)
+		}
+		return nil, errors.New("gone")
+	})
+	c.mu.Unlock()
+	if err != core.ErrPreviewBusy {
+		t.Errorf("replaced meanwhile: %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ReadPreviewSegment("film", 0); err != core.ErrPreviewFull {
+		t.Errorf("closed: %v", err)
+	}
+}

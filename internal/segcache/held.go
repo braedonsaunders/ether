@@ -97,24 +97,61 @@ func (c *Cache) checkPreviewSegment(id string, seg int, tag [8]byte, size int64,
 		return errors.ErrUnsupported
 	}
 	if e.unverified || !e.tagged {
-		// As in ReadIndexedSegment, hold neither the segment lock nor the
-		// index during the verified read. A replacement, which can reuse the
-		// entry, invalidates even a failed read. Leave the new piece for the
-		// next look.
-		path, touched := filepath.Join(r.dir, segName(seg)), e.touched
-		c.mu.Unlock()
-		data, err := read(path, size)
-		c.mu.Lock()
-		if c.closed || c.passThrough || c.rels[id] != r || r.segs[seg] != e || e.touched != touched || e.size != size {
-			return core.ErrPreviewBusy
+		if _, err := c.verifyLocked(r, e, read); err != nil {
+			return err
 		}
-		if err != nil {
-			return errors.ErrUnsupported
-		}
-		e.tag, e.tagged, e.unverified = [8]byte(data), true, false
 	}
 	if e.tag != tag {
 		return errors.ErrUnsupported
 	}
 	return nil
+}
+
+// ReadPreviewSegment returns the checked record in a place, for a fill whose
+// records say themselves what they hold. Without one it returns nothing and no
+// error. The other errors are those of CheckPreviewSegment, but a disk that fails to read
+// says nothing about the record: ErrPreviewBusy.
+func (c *Cache) ReadPreviewSegment(id string, seg int) ([]byte, error) {
+	if c = c.localIndex(); c == nil {
+		return nil, core.ErrPreviewFull
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.passThrough {
+		return nil, core.ErrPreviewFull
+	}
+	r := c.rels[id]
+	if r == nil || r.segs[seg] == nil {
+		return nil, nil
+	}
+	failed := false
+	data, err := c.verifyLocked(r, r.segs[seg], func(path string, size int64) ([]byte, error) {
+		data, err := readSegment(path, size)
+		failed = err != nil && !errors.Is(err, errCorrupt)
+		return data, err
+	})
+	if failed {
+		return nil, core.ErrPreviewBusy
+	}
+	return data, err
+}
+
+// verifyLocked reads a piece and vouches for it from then on. As in
+// ReadIndexedSegment, hold neither the segment lock nor the index during the
+// read. A replacement, which can reuse the entry, invalidates even a failed
+// read. Leave the new piece for the next look.
+func (c *Cache) verifyLocked(r *release, e *entry, read func(string, int64) ([]byte, error)) ([]byte, error) {
+	seg, size, touched := e.seg, e.size, e.touched
+	path := filepath.Join(r.dir, segName(seg))
+	c.mu.Unlock()
+	data, err := read(path, size)
+	c.mu.Lock()
+	if c.closed || c.passThrough || c.rels[r.id] != r || r.segs[seg] != e || e.touched != touched || e.size != size {
+		return nil, core.ErrPreviewBusy
+	}
+	if err != nil || len(data) < len(e.tag) {
+		return nil, errors.ErrUnsupported
+	}
+	e.tag, e.tagged, e.unverified = [8]byte(data), true, false
+	return data, nil
 }
