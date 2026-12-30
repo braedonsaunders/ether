@@ -255,11 +255,11 @@ func (p *previewPace) forgetLinks() {
 	}
 }
 
-// otherLink reports that p leads to another link, or to another version of the file
-// behind it. The opened file goes on for its play. What is in the caches stays.
+// otherLink reports that p leads to another link, to another version of the file behind
+// it, or that only one of the two is a plain link. The opened file goes on for its play. What is in the caches stays.
 func (f *remoteFile) otherLink(p Payload) bool {
 	now, _ := f.payload()
-	return p.MediaLink && (now.Link != p.Link || now.LinkVersion != p.LinkVersion)
+	return now.MediaLink != p.MediaLink || p.MediaLink && (now.Link != p.Link || now.LinkVersion != p.LinkVersion)
 }
 
 // linkVersion tells versions of the file behind a link apart, as far as its server

@@ -87,7 +87,7 @@ func (s *httpSource) beginPreview(ctx context.Context) (_ context.Context, done 
 	key := s.PreviewService()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	ctx, stop := context.WithTimeout(ctx, e.previewLimit)
+	ctx, stop := context.WithTimeout(ctx, previewFillLimit)
 	if e.closed || s.ctx.Err() != nil || !e.previewPace.active.CompareAndSwap(nil, &previewRequest{key, stop}) {
 		stop()
 		return nil, nil

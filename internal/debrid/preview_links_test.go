@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -103,6 +104,8 @@ type linkRig struct {
 	mu      sync.Mutex
 	seen    []*http.Request
 	answer  func(w http.ResponseWriter, r *http.Request) bool // true: answered
+	handler http.HandlerFunc
+	dial    dialFunc // instead of the server's own port
 }
 
 func newLinkRig(t *testing.T, link string, start func(*httptest.Server)) *linkRig {
@@ -112,7 +115,7 @@ func newLinkRig(t *testing.T, link string, start func(*httptest.Server)) *linkRi
 	for i := range r.data {
 		r.data[i] = byte(i % 251)
 	}
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	r.handler = func(w http.ResponseWriter, req *http.Request) {
 		r.mu.Lock()
 		r.seen = append(r.seen, req)
 		r.mu.Unlock()
@@ -120,7 +123,8 @@ func newLinkRig(t *testing.T, link string, start func(*httptest.Server)) *linkRi
 			return
 		}
 		http.ServeContent(w, req, "film.mkv", time.Time{}, bytes.NewReader(r.data))
-	}))
+	}
+	srv := httptest.NewUnstartedServer(r.handler)
 	start(srv)
 	t.Cleanup(srv.Close)
 	previous, base := egress.Current(), http.DefaultTransport
@@ -141,7 +145,10 @@ func newLinkRig(t *testing.T, link string, start func(*httptest.Server)) *linkRi
 				}
 				return []netip.Addr{netip.MustParseAddr(publicIP)}, nil
 			},
-			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if r.dial != nil {
+					return r.dial(ctx, network, addr)
+				}
 				return new(net.Dialer).DialContext(ctx, network, srv.Listener.Addr().String())
 			},
 		}})
@@ -765,12 +772,17 @@ func TestReopenedLinkIsTheFileOfToday(t *testing.T) {
 		{"nothing", func(*Payload) {}, true},
 		{"another version", func(p *Payload) { p.LinkVersion = version(`"two"`) }, false},
 		{"another link", func(p *Payload) { p.Link, p.URL = link+"2", link+"2" }, false},
+		{"no plain link any more", func(p *Payload) { p.MediaLink, p.LinkVersion = false, "" }, false},
+		{"a plain link now", func(p *Payload) { p.MediaLink = true }, false},
 	} {
 		for _, playing := range []bool{true, false} {
 			t.Run(fmt.Sprint(tc.name, " while playing ", playing), func(t *testing.T) {
 				r := newLinkRig(t, link, plainServer)
 				p := linkPayload(link, link)
 				p.LinkVersion = version(`"one"`)
+				if tc.name == "a plain link now" {
+					p.MediaLink, p.LinkVersion = false, ""
+				}
 				open := func(p Payload) *httpSource {
 					t.Helper()
 					src, err := r.e.Open(t.Context(), "reopened", p.Encode())
@@ -784,6 +796,7 @@ func TestReopenedLinkIsTheFileOfToday(t *testing.T) {
 				if err := r.play(first, 1); err != nil {
 					t.Fatal(err)
 				}
+				awaitDisk(t, first.f) // a read does not wait for its piece to be stored
 				was := first.LinkRevision()
 				if !playing {
 					first.Close()
@@ -812,48 +825,54 @@ func TestReopenedLinkIsTheFileOfToday(t *testing.T) {
 
 // A fill ends in time, whatever its server sends, and lets go of the only place.
 func TestPreviewFillHasATimeLimit(t *testing.T) {
-	hang := func(w http.ResponseWriter, r *http.Request) bool {
-		w.(http.Flusher).Flush()
-		<-r.Context().Done()
-		return true
-	}
-	for name, answer := range map[string]func(http.ResponseWriter, *http.Request) bool{
-		"no answer": func(_ http.ResponseWriter, r *http.Request) bool { <-r.Context().Done(); return true },
-		"redirect without an end": func(w http.ResponseWriter, r *http.Request) bool {
+	for _, tc := range []struct {
+		name   string
+		answer func(http.ResponseWriter, *http.Request) bool
+		after  time.Duration
+	}{
+		{"no answer", func(_ http.ResponseWriter, r *http.Request) bool { <-r.Context().Done(); return true }, 15 * time.Second}, // as for a play
+		{"redirect without an end", func(w http.ResponseWriter, r *http.Request) bool {
 			w.Header().Set("Location", "/other")
 			w.Header().Set("Content-Length", "100")
 			w.WriteHeader(302)
-			return hang(w, r)
-		},
-		"a byte now and then": func(w http.ResponseWriter, r *http.Request) bool {
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return true
+		}, previewFillLimit},
+		{"a byte now and then", func(w http.ResponseWriter, r *http.Request) bool {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", testBlock-1, previewFilmSize))
 			w.WriteHeader(206)
 			for r.Context().Err() == nil {
 				w.Write([]byte{0})
 				w.(http.Flusher).Flush()
-				time.Sleep(10 * time.Millisecond)
+				time.Sleep(7 * time.Second)
 			}
 			return true
-		},
+		}, previewFillLimit},
 	} {
 		for _, account := range []bool{false, true} {
-			t.Run(fmt.Sprint(name, " account ", account), func(t *testing.T) {
-				r := newLinkRig(t, "http://link.example/film", plainServer)
-				r.answer = answer
-				s := r.s
-				if account {
-					s = r.account(t)
-				}
-				r.e.previewLimit = 200 * time.Millisecond
-				if cost, err := s.FillPreview(t.Context(), 0, testBlock); cost.Requests != 1 || !errors.Is(err, context.DeadlineExceeded) {
-					t.Errorf("%+v, %v", cost, err)
-				}
-				r.answer, r.e.previewLimit = nil, previewFillLimit
-				r.advance.Store(int64(previewGap))
-				next := r.title(t, "next", linkPayload("http://link.example/next", "http://link.example/next"))
-				if cost, err := next.FillPreview(t.Context(), 0, testBlock); cost.Requests != 1 || err != nil {
-					t.Errorf("the next title's: %+v, %v", cost, err)
-				}
+			t.Run(fmt.Sprint(tc.name, " account ", account), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					r := newLinkRig(t, "http://link.example/film", func(*httptest.Server) {}) // no real port, which would hold the clock
+					r.dial = httptest.NewTestServer(t, r.handler).Client().Transport.(*http.Transport).DialContext
+					r.answer = func(w http.ResponseWriter, req *http.Request) bool {
+						return req.URL.Path != "/next" && tc.answer(w, req)
+					}
+					s := r.s
+					if account {
+						s = r.account(t)
+					}
+					began := time.Now()
+					cost, err := s.FillPreview(t.Context(), 0, testBlock)
+					if took := time.Since(began); cost.Requests != 1 || took != tc.after || !errors.Is(err, context.DeadlineExceeded) {
+						t.Errorf("after %v: %+v, %v", took, cost, err)
+					}
+					r.advance.Store(int64(previewGap))
+					next := r.title(t, "next", linkPayload("http://link.example/next", "http://link.example/next"))
+					if cost, err := next.FillPreview(t.Context(), 0, testBlock); cost.Requests != 1 || err != nil {
+						t.Errorf("the next title's: %+v, %v", cost, err)
+					}
+				})
 			})
 		}
 	}
@@ -862,7 +881,7 @@ func TestPreviewFillHasATimeLimit(t *testing.T) {
 // account is a title of a debrid account whose requests come to the rig's server too.
 func (r *linkRig) account(t *testing.T) *httpSource {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.Proxy, tr.DisableKeepAlives = nil, true
+	tr.Proxy, tr.DisableKeepAlives, tr.ResponseHeaderTimeout = nil, true, 15*time.Second // as configureStreamingTransport
 	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return r.e.svc.direct.guard.Dial(ctx, network, "")
 	}

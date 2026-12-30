@@ -160,7 +160,6 @@ type Engine struct {
 	linkPlays     linkPlays
 	previewPace   previewPace
 	previewWait   time.Duration // previewStoreWait; tests shorten it
-	previewLimit  time.Duration // previewFillLimit; tests shorten it
 
 	// recent records edges that served completed media blocks, per provider
 	// account, so a file whose provider-pinned edge died can replay its
@@ -280,7 +279,7 @@ func configureStreamingTransport(tr *http.Transport, limit *connCap, wrap ...fun
 // NewEngine wraps inner with debrid streaming.
 func NewEngine(svc *Service, opts EngineOptions) *Engine {
 	e := &Engine{svc: svc, inner: opts.Inner, inHC: opts.Health, cache: opts.Cache, memoryCache: opts.MemoryCache, diskRoom: opts.DiskRoom, hc: opts.HTTPClient, hedge: opts.HedgeClient,
-		log: opts.Logger, now: opts.Now, delay: opts.HedgeDelay, previewLinks: opts.PreviewLinks, block: opts.BlockSize, stall: bodyStallTimeout, previewWait: previewStoreWait, previewLimit: previewFillLimit, files: map[string]*remoteFile{}, openFiles: map[string]int{}, clearingDisk: map[string]chan struct{}{}}
+		log: opts.Logger, now: opts.Now, delay: opts.HedgeDelay, previewLinks: opts.PreviewLinks, block: opts.BlockSize, stall: bodyStallTimeout, previewWait: previewStoreWait, files: map[string]*remoteFile{}, openFiles: map[string]int{}, clearingDisk: map[string]chan struct{}{}}
 	if e.inHC == nil {
 		e.inHC, _ = opts.Inner.(core.HealthChecker)
 	}
