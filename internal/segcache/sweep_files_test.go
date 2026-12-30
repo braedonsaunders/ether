@@ -135,3 +135,25 @@ func TestSweepEndsAtOldestFile(t *testing.T) {
 		t.Errorf("%d passes, %d files evicted, %d MiB of segments left", pool.passes, pool.evicted, used>>20)
 	}
 }
+
+func TestLongestFailedFile(t *testing.T) {
+	for _, tc := range []struct {
+		failed []int64 // seconds, 0 for an ordinary file
+		want   int
+	}{
+		{nil, -1}, {[]int64{0, 3}, -1}, {[]int64{5}, 0}, {[]int64{5, 3, 4}, 1},
+		{[]int64{5, 0, 3}, 0}, {[]int64{5, 4, 0, 3}, 1},
+	} {
+		var files []FileCandidate
+		for _, at := range tc.failed {
+			file := FileCandidate{}
+			if at != 0 {
+				file.FailedAt = time.Unix(at, 0)
+			}
+			files = append(files, file)
+		}
+		if got := longestFailed(files); got != tc.want {
+			t.Errorf("%v: file %d, want %d", tc.failed, got, tc.want)
+		}
+	}
+}

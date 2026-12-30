@@ -117,14 +117,14 @@ func (p *evictionPass) fileCandidatesExcept(protect *Namespace, digest string) (
 				(n == protect && (digest == "" || h == digest)) || fileDisposition(e, busy[h]) != fileIdle || e.Size == 0 {
 				continue
 			}
-			candidates = append(candidates, p.candidate(key, e.LastOpen))
+			candidates = append(candidates, p.candidate(key, e.LastOpen, e.unlinkFailedAt))
 		}
 		for id, pe := range n.partials {
 			key := evictionKey{ns: n, id: id, partial: true}
 			if p.skip[key] || recentFailure(pe.unlinkFailedAt) || pe.Size == 0 || n.partialDispositionLocked(id) != fileIdle {
 				continue
 			}
-			candidates = append(candidates, p.candidate(key, pe.UpdatedAt))
+			candidates = append(candidates, p.candidate(key, pe.UpdatedAt, pe.unlinkFailedAt))
 		}
 		n.mu.Unlock()
 	}
@@ -132,10 +132,11 @@ func (p *evictionPass) fileCandidatesExcept(protect *Namespace, digest string) (
 	return candidates, nil
 }
 
-func (p *evictionPass) candidate(key evictionKey, lastUsed int64) segcache.FileCandidate {
+func (p *evictionPass) candidate(key evictionKey, lastUsed int64, failedAt time.Time) segcache.FileCandidate {
 	return segcache.FileCandidate{
 		LastUsed: time.Unix(0, lastUsed),
 		Deferred: true,
+		FailedAt: failedAt,
 		Evict: func() (int64, error) {
 			n := key.ns
 			n.mu.Lock()
@@ -145,14 +146,14 @@ func (p *evictionPass) candidate(key evictionKey, lastUsed int64) segcache.FileC
 			var size int64
 			if key.partial {
 				entry := n.partials[key.id]
-				if entry == nil || n.partialLocks[key.id] != nil {
+				if entry == nil || n.partialLocks[key.id] != nil || !entry.unlinkFailedAt.Equal(failedAt) {
 					return 0, nil
 				}
 				kind, size = "write", entry.Size
 				unlink.unlinkFailedAt = &entry.unlinkFailedAt
 			} else {
 				entry := n.blobs[key.id]
-				if entry == nil || entry.Retained || n.pendingBlobs[key.id] || n.openCounts[key.id] > 0 {
+				if entry == nil || entry.Retained || n.pendingBlobs[key.id] || n.openCounts[key.id] > 0 || !entry.unlinkFailedAt.Equal(failedAt) {
 					return 0, nil
 				}
 				kind, size = "read", entry.Size
