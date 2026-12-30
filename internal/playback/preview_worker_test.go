@@ -102,6 +102,7 @@ func TestPreviewWorker(t *testing.T) {
 			log := slog.New(slog.DiscardHandler)
 			dir := t.TempDir()
 			var closeSource func()
+			var waitForDisk func(off, n int64) error
 			open := func() core.MediaSource {
 				disk, err := segcache.Open(dir, 4<<30, log)
 				if err != nil {
@@ -123,6 +124,7 @@ func TestPreviewWorker(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				waitForDisk = func(off, n int64) error { return eng.DurablePrefetch(t.Context(), "A", payload.Encode(), off, n) }
 				closeSource = sync.OnceFunc(func() { src.Close(); eng.Close(); disk.Close() })
 				t.Cleanup(closeSource)
 
@@ -141,6 +143,11 @@ func TestPreviewWorker(t *testing.T) {
 			// Seed just the setup and the viewer's reserve, without read-ahead.
 			for _, span := range [][2]int64{{0, points[1].Offset}, {points[60].Offset, points[62].Offset}} {
 				if _, err := src.(core.MetadataReaderAt).ReadMetadataAtContext(t.Context(), make([]byte, span[1]-span[0]), span[0]); err != nil {
+					t.Fatal(err)
+				}
+				// The read doesn't wait for its pieces to be stored, and until the
+				// first one is, the cache has no place for a preview.
+				if err := waitForDisk(span[0], span[1]-span[0]); err != nil {
 					t.Fatal(err)
 				}
 			}
