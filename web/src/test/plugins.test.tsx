@@ -693,6 +693,145 @@ describe("Server › Plugins (WS10a)", () => {
     expect(saved).toHaveBeenLastCalledWith("region", { region: "CA" });
   });
 
+  it("connects a plugin's apps from one setup step", async () => {
+    const shown: Record<string, boolean> = {};
+    const on: Record<string, boolean> = {};
+    let ownPage = false;
+    let viewerId: number | undefined;
+    const patched = vi.fn();
+    const savedFields = vi.fn();
+    const library = () => ({
+      id: 9,
+      name: "Books",
+      kindKey: "book",
+      presentations: {
+        adapterOnly: shown.vela === undefined,
+        apps: ["vela", "plex", "silo"].map((app) => ({
+          app,
+          available: app !== "silo",
+          enabled: !!shown[app],
+        })),
+      },
+    });
+    const adapter = (key: string, name: string, auth: string) => ({
+      descriptor: { id: `plugin:example.setup:${key}`, name, auth },
+      enabled: !!on[key],
+      status: on[key] ? { connectUrls: [`http://192.168.1.5:32400/${key}`] } : {},
+    });
+    customIntercept = (url, init) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      const path = url.pathname.replace("/ether/api", "");
+      const toggled = /^\/frontends\/plugin:example\.setup:(\w+)\/enabled$/.exec(path);
+      if (toggled) {
+        on[toggled[1]!] = body.enabled;
+        return new Response(null, { status: 204 });
+      }
+      switch (path) {
+        case "/plugins-setup/example.setup":
+          return Response.json({
+            pluginId: "example.setup",
+            settings: {},
+            schema: { fields: [{ key: "readerName", kind: "text", label: "Reader name" }] },
+            blockers: [],
+            libraries: [library()],
+            steps: [
+              {
+                key: "apps",
+                title: "Connect your apps",
+                fields: ["readerName"],
+                apps: [
+                  { app: "vela" },
+                  { adapter: "opds", body: "Add this server in your reading app." },
+                  { adapter: "reader", fields: ["readerName"] },
+                ],
+                status: "pending",
+              },
+            ],
+          });
+        case "/plugins-setup/example.setup/settings":
+          savedFields(body);
+          return Response.json({});
+        case "/plugins/example.setup/live-events":
+          return Response.json({
+            screens: [
+              {
+                id: "books",
+                title: "Books",
+                frontends: [{ id: "vela", name: "Vela", enabled: ownPage, published: ownPage }],
+              },
+            ],
+          });
+        case "/plugins/example.setup/screen-publish":
+          ownPage = body.enabled;
+          return new Response(null, { status: 204 });
+        case "/libraries/9":
+          patched(body);
+          Object.assign(shown, body.presentApps);
+          return Response.json(library());
+        case "/frontends":
+          return Response.json([
+            { descriptor: { id: "vela", name: "Vela" }, enabled: false, status: {} },
+            adapter("opds", "Reading apps", "ether_token"),
+            adapter("reader", "E-readers", "none_lan"),
+          ]);
+        case "/viewers":
+          return Response.json({ viewers: [{ id: 4, username: "kids", title: "Kids" }] });
+        case "/frontends/plugin:example.setup:reader/settings":
+          if (init?.method === "PUT") viewerId = body.viewerId;
+          return Response.json({ viewerId });
+      }
+      return null;
+    };
+    render(
+      <MemoryRouter>
+        <SetupWizard pluginId="example.setup" onClose={() => {}} />
+      </MemoryRouter>,
+    );
+    const vela = await screen.findByRole("switch", { name: "Vela" });
+    const opds = screen.getByRole("switch", { name: "Reading apps" });
+    const reader = screen.getByRole("switch", { name: "E-readers" });
+    for (const app of [vela, opds, reader]) expect(app).not.toBeChecked();
+    expect(screen.queryByText("Add this server in your reading app.")).toBeNull();
+    expect(screen.queryByLabelText("Reader name")).toBeNull();
+
+    // An app without a sign-in needs a viewer, and shows its address and fields.
+    fireEvent.click(reader);
+    fireEvent.click(await screen.findByLabelText("Browse as"));
+    fireEvent.click(await screen.findByRole("option", { name: "Kids" }));
+    await waitFor(() => expect(viewerId).toBe(4));
+    expect(await screen.findByText("http://192.168.1.5:32400/reader")).toBeVisible();
+    fireEvent.change(screen.getByLabelText("Reader name"), { target: { value: "Kitchen" } });
+
+    fireEvent.click(opds);
+    expect(await screen.findByText("Add this server in your reading app.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Create app sign-in" })).toBeVisible();
+
+    fireEvent.click(vela);
+    await waitFor(() => expect(vela).toBeChecked());
+    expect(ownPage).toBe(true);
+    // Letting the library out of the plugin's own app would show it everywhere else too.
+    expect(patched).toHaveBeenLastCalledWith({
+      presentApps: { adapterOnly: false, vela: true, plex: false },
+    });
+    expect(await screen.findByText(/Vela is off for the whole server/)).toBeVisible();
+
+    // Another app's switch keeps what was typed.
+    expect(screen.getByLabelText("Reader name")).toHaveValue("Kitchen");
+    fireEvent.click(screen.getByRole("button", { name: "Save and continue" }));
+    await waitFor(() =>
+      expect(savedFields).toHaveBeenCalledWith(expect.objectContaining({ readerName: "Kitchen" })),
+    );
+
+    fireEvent.click(vela);
+    await waitFor(() => expect(vela).not.toBeChecked());
+    expect(patched).toHaveBeenLastCalledWith({ presentApps: { vela: false } });
+    expect(ownPage).toBe(false);
+    fireEvent.click(opds);
+    await waitFor(() =>
+      expect(screen.queryByText("Add this server in your reading app.")).toBeNull(),
+    );
+  });
+
   it("uses integration presence in Settings without including it in saved values", async () => {
     const saved = vi.fn();
     customIntercept = (url, init) => {

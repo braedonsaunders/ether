@@ -42,6 +42,10 @@ type SetupTestResult struct {
 	Fields map[string]string `json:"fields,omitempty"` // settings key -> problem
 }
 
+// setupApps are Ether's own apps a setup step can offer, by their keys in a
+// kind's present block.
+var setupApps = []string{"vela", "plex", "mediaBrowser", "stremio", "xtream", "silo"}
+
 func validateSetup(e *EtherBlock, add func(string, string), label func(string, string, int)) {
 	setup := e.Contributes.Setup
 	if setup == nil {
@@ -134,6 +138,7 @@ func validateSetup(e *EtherBlock, add func(string, string), label func(string, s
 		}) {
 			add(base+".appToken", "must name a frontend adapter that uses an app sign-in")
 		}
+		validateSetupApps(e, base, s, add, label)
 		if s.Pairing != nil {
 			if s.Pairing.Adapter != "" {
 				if s.Pairing.Start != "" || s.Pairing.Poll != "" {
@@ -159,6 +164,47 @@ func validateSetup(e *EtherBlock, add func(string, string), label func(string, s
 				add(base+".pairing", "requires a plugin runtime that handles requests")
 			}
 		}
+	}
+}
+
+func validateSetupApps(e *EtherBlock, base string, s SetupStep, add func(string, string), label func(string, string, int)) {
+	seen, claimed := map[string]bool{}, map[string]bool{}
+	for i, app := range s.Apps {
+		at := fmt.Sprintf("%s.apps[%d]", base, i)
+		switch {
+		case (app.App == "") == (app.Adapter == ""):
+			add(at, "must name either an app or an adapter")
+		case app.Adapter != "":
+			if !slices.ContainsFunc(e.Contributes.FrontendAdapters, func(adapter FrontendAdapterMeta) bool {
+				return adapter.Key == app.Adapter
+			}) {
+				add(at+".adapter", "must name this plugin's frontend adapter")
+			}
+		case !slices.Contains(setupApps, app.App):
+			add(at+".app", "must be one of "+strings.Join(setupApps, ", "))
+		case len(e.Contributes.MediaKinds) == 0 && len(e.Contributes.Screens) == 0:
+			add(at+".app", "needs a media kind or a screen to show")
+		}
+		key := app.App + "/" + app.Adapter
+		if seen[key] {
+			add(at, "is listed twice")
+		}
+		seen[key] = true
+		if app.Body != "" {
+			label(at+".body", app.Body, 300)
+			if strings.ContainsAny(app.Body, "\r\n") {
+				add(at+".body", "must be one short paragraph")
+			}
+		}
+		for j, field := range app.Fields {
+			if !slices.Contains(s.Fields, field) || claimed[field] {
+				add(fmt.Sprintf("%s.fields[%d]", at, j), "must name a field collected by this step, for one app only")
+			}
+			claimed[field] = true
+		}
+	}
+	if len(s.Apps) > 0 && s.Pairing != nil {
+		add(base+".apps", "cannot be combined with pairing")
 	}
 }
 

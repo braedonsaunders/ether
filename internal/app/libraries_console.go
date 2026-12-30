@@ -2590,6 +2590,10 @@ func (c *librariesConsole) setupFor(ctx context.Context, pluginID, locale string
 				}
 				s.FieldHelp = help
 			}
+			s.Apps = slices.Clone(s.Apps)
+			for i := range s.Apps {
+				s.Apps[i].Body = strings.Join(strings.Fields(resolveText(s.Apps[i].Body)), " ")
+			}
 			steps = append(steps, setupStepDTO{SetupStep: s, Status: status, Detail: st.Detail})
 			if s.Required && !s.Optional && status != plugins.SetupOK && status != plugins.SetupSkipped {
 				blockers = append(blockers, s.Key)

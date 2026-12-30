@@ -1199,7 +1199,20 @@ export interface SetupStep {
   pairing?: SetupPairing | AdapterSetupPairing;
   link?: string;
   linkLabel?: string;
+  /** Apps this step offers, each behind a switch. */
+  apps?: SetupApp[];
 }
+
+/** One app a setup step offers: Ether's own, or a frontend adapter of this plugin. */
+export type SetupApp = (
+  | { app: "vela" | "plex" | "mediaBrowser" | "stremio" | "xtream" | "silo" }
+  | { adapter: string }
+) & {
+  /** How to connect. It shows only while the app is on. */
+  body?: string;
+  /** The step's fields that belong to this app. They show only while it is on. */
+  fields?: string[];
+};
 
 /** Two distinct plugin routes under /ether/v1/setup/<step>/. */
 export interface SetupPairing {

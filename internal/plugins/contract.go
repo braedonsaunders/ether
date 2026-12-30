@@ -1428,6 +1428,17 @@ type SetupStep struct {
 	Pairing       *SetupPairing     `json:"pairing,omitempty"`
 	Link          string            `json:"link,omitempty"`
 	LinkLabel     string            `json:"linkLabel,omitempty"`
+	Apps          []SetupApp        `json:"apps,omitempty"` // apps this step offers, each behind a switch
+}
+
+// SetupApp is one app a setup step offers: one of Ether's own by its key in
+// present, or a frontend adapter of this plugin. Its switch turns the plugin
+// on in that app; what the app needs to connect shows only while it is on.
+type SetupApp struct {
+	App     string   `json:"app,omitempty"` // vela|plex|mediaBrowser|stremio|xtream|silo
+	Adapter string   `json:"adapter,omitempty"`
+	Body    string   `json:"body,omitempty"`   // how to connect; supports Markdown links and $t: strings
+	Fields  []string `json:"fields,omitempty"` // the step's fields that belong to this app
 }
 
 // SetupPairing selects an Ether adapter or two distinct plugin-issued routes.

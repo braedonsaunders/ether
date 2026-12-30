@@ -110,6 +110,15 @@ class AdapterSetupPairing(TypedDict):
     adapter: str
 
 
+class SetupApp(TypedDict, total=False):
+    """One app a setup step offers: Ether's own as app, or this plugin's adapter."""
+
+    app: Literal["vela", "plex", "mediaBrowser", "stremio", "xtream", "silo"]
+    adapter: str
+    body: str  # How to connect. It shows only while the app is on.
+    fields: List[str]  # The step's fields that belong to this app.
+
+
 class SetupStep(_SetupStepRequired, total=False):
     label: str
     hint: str
@@ -131,6 +140,8 @@ class SetupStep(_SetupStepRequired, total=False):
     pairing: Union[SetupPairing, AdapterSetupPairing]
     link: str
     linkLabel: str
+    # Apps this step offers, each behind a switch.
+    apps: List[SetupApp]
 
 
 class _SetupMetaRequired(TypedDict):

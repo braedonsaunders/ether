@@ -25,9 +25,14 @@ export const bookSetupSteps: SetupStepSpec[] = [
   },
   {
     key: "app",
-    title: "Connect a reading app",
-    body: "Use the address and access token to sign in to your reading app.",
-    appToken: "opds",
+    title: "Connect your apps",
+    body: "Turn on each app you want to read in.",
+    apps: [
+      { app: "vela" },
+      { app: "mediaBrowser" },
+      { adapter: "opds", body: "Add this server in your reading app, then sign in to it." },
+      { adapter: "reader", body: "Open this address on your e-reader." },
+    ],
     optional: true,
   },
   {

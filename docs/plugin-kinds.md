@@ -1961,6 +1961,28 @@ steps in a drawer; a content plugin's libraries stay hidden and sync
 waits until required steps pass (the owner may skip, and sees a
 setup banner instead).
 
+One step can offer every app the plugin works in. List them in `apps`:
+
+```json
+{
+  "key": "apps",
+  "title": "Connect your apps",
+  "optional": true,
+  "fields": ["readerName"],
+  "apps": [
+    { "app": "vela" },
+    { "adapter": "opds", "body": "Add this server in your reading app." },
+    { "adapter": "reader", "fields": ["readerName"] }
+  ]
+}
+```
+
+Each app has a switch. `app` names one of Ether's own by its key in `present`,
+and shows the plugin's libraries and screens there. `adapter` names a frontend
+adapter of the plugin and turns it on; Ether then offers an app sign-in, or for a
+`none_lan` adapter the viewer to browse as and the address to open. `body` and
+the step's fields named in `fields` show only while the switch is on.
+
 Set optional `ether.contributes.setup.intro` and `ether.contributes.setup.closing`
 to show copy above the steps and after every step has passed or been skipped,
 respectively. Each accepts short Markdown paragraphs and links, with up to 300

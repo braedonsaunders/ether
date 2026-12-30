@@ -766,6 +766,17 @@ type SetupStep struct {
 	Pairing       *SetupPairing     `json:"pairing,omitempty"`
 	Link          string            `json:"link,omitempty"`
 	LinkLabel     string            `json:"linkLabel,omitempty"`
+	Apps          []SetupApp        `json:"apps,omitempty"` // apps this step offers, each behind a switch
+}
+
+// SetupApp is one app a setup step offers: one of Ether's own by its key in
+// present, or a frontend adapter of this plugin. What the app needs to connect
+// shows only while its switch is on.
+type SetupApp struct {
+	App     string   `json:"app,omitempty"`
+	Adapter string   `json:"adapter,omitempty"`
+	Body    string   `json:"body,omitempty"`
+	Fields  []string `json:"fields,omitempty"` // the step's fields that belong to this app
 }
 
 // SetupPairing selects an Ether adapter or two distinct plugin-issued routes.

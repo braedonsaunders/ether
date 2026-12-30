@@ -18,6 +18,7 @@ import { ActionJobs } from "../plugins/drawer/ActionJobs";
 import { loadPluginStaticOptions, usePluginOptions } from "../plugins/options";
 import { schemaToFieldGroups, type PluginDetail } from "../plugins/types";
 import { SchemaField, type FieldDef } from "../settings/SchemaForm";
+import { SetupApps } from "./SetupApps";
 import { SetupPairingPanel, useSetupPairing } from "./SetupPairing";
 import { librariesApi, type PluginSetup, type SetupStep } from "./api";
 
@@ -345,6 +346,41 @@ function SetupSteps({
       if (active < data.steps.length - 1) select(active + 1);
     });
 
+  // An app's own fields show under its switch.
+  const appFields = step?.apps?.flatMap((app) => app.fields ?? []) ?? [];
+  const sharedFields = stepFields.filter((key) => !appFields.includes(key));
+  const fieldset = (keys: string[]) => (
+    <fieldset
+      disabled={!!step?.pairing && (busy || pairingActive || complete)}
+      className="divide-y divide-border rounded-xl border border-border bg-surface"
+    >
+      {keys.map((key) => {
+        const field: FieldDef = fields.get(key) ?? { key, label: key, kind: "text" };
+        return (
+          <SchemaField
+            key={key}
+            def={{
+              ...field,
+              help: step?.fieldHelp?.[key] ?? field.help,
+              environmentLock: data.settingLocks?.[key],
+            }}
+            path={`settings.${key}`}
+            errors={fieldErrors}
+            loadOptions={searchOptions}
+            searchOptions={searchOptions}
+            formValues={conditionValues}
+            value={values[key]}
+            error={fieldErrors[key]}
+            onChange={(v) => {
+              setValues((prev) => ({ ...prev, [key]: v }));
+              setArmed((prev) => ({ ...prev, [step!.key]: false }));
+            }}
+          />
+        );
+      })}
+    </fieldset>
+  );
+
   const continueStep = () => (active < data.steps.length - 1 ? select(active + 1) : onClose());
   const skipButton = (
     <Button variant="ghost" disabled={busy} onClick={() => void skip()}>
@@ -399,37 +435,7 @@ function SetupSteps({
           ) : step.hint ? (
             <p className="text-sm text-fg-muted">{step.hint}</p>
           ) : null}
-          {stepFields.length ? (
-            <fieldset
-              disabled={!!step.pairing && (busy || pairingActive || complete)}
-              className="divide-y divide-border rounded-xl border border-border bg-surface"
-            >
-              {stepFields.map((key) => {
-                const field: FieldDef = fields.get(key) ?? { key, label: key, kind: "text" };
-                return (
-                  <SchemaField
-                    key={key}
-                    def={{
-                      ...field,
-                      help: step.fieldHelp?.[key] ?? field.help,
-                      environmentLock: data.settingLocks?.[key],
-                    }}
-                    path={`settings.${key}`}
-                    errors={fieldErrors}
-                    loadOptions={searchOptions}
-                    searchOptions={searchOptions}
-                    formValues={conditionValues}
-                    value={values[key]}
-                    error={fieldErrors[key]}
-                    onChange={(v) => {
-                      setValues((prev) => ({ ...prev, [key]: v }));
-                      setArmed((prev) => ({ ...prev, [step.key]: false }));
-                    }}
-                  />
-                );
-              })}
-            </fieldset>
-          ) : null}
+          {sharedFields.length ? fieldset(sharedFields) : null}
           {step.grant === "folders" ? (
             <SetupFolders key={step.key} plugin={data.pluginId} onReady={setFoldersReady} />
           ) : null}
@@ -440,6 +446,24 @@ function SetupSteps({
               adapter={step.appToken}
               viewers={viewers}
               onCreated={() => setTokenSaved((prev) => ({ ...prev, [step.key]: true }))}
+            />
+          ) : null}
+          {step.apps?.length ? (
+            <SetupApps
+              key={step.key}
+              plugin={data.pluginId}
+              apps={step.apps}
+              copy={(body) => <SetupCopy copy={body} onLeave={leave} />}
+              fields={fieldset}
+              onLeave={leave}
+              signIn={(app) => (
+                <SetupAppToken
+                  plugin={data.pluginId}
+                  adapter={app}
+                  viewers={viewers}
+                  onCreated={() => {}}
+                />
+              )}
             />
           ) : null}
           {adapter ? (
@@ -583,7 +607,11 @@ function SetupSteps({
                   {step.test
                     ? step.testLabel ||
                       (step.waitFor || step.link ? t("Check again") : t("Save and test"))
-                    : step.continueLabel || t("Save and continue")}
+                    : step.continueLabel ||
+                      // The switches save as they are changed.
+                      (step.apps?.length && !stepFields.length
+                        ? t("Continue")
+                        : t("Save and continue"))}
                 </Button>
               ) : null}
               {skipButton}

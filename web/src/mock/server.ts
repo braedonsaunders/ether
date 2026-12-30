@@ -4539,7 +4539,9 @@ export function createFakeServer(opts: FakeOptions = {}) {
             .filter((l) => l.pluginId === seg[1])
             .map((l) => l.kind)
             .filter(Boolean),
-          libraries: mockLibs.filter((l) => l.pluginId === seg[1]),
+          libraries: mockLibs
+            .filter((l) => l.pluginId === seg[1])
+            .map((l) => ({ ...l, presentations: mockResolvePresentations(l) })),
         });
       if (seg[2] === "settings") return json({ fieldErrors: null });
       if (seg[1] === "demo" && seg[2] && method === "POST") {
@@ -6934,6 +6936,9 @@ export function createFakeServer(opts: FakeOptions = {}) {
           `http://192.168.1.20:${state.config.server.port}/${id}`,
         ];
       }
+      if (id.startsWith("plugin:demo:")) {
+        return [`http://192.168.1.20:${state.config.server.port}/${id.split(":")[2]}`];
+      }
       if (id === "vela") {
         if (opts.velaInstalled !== true) return [];
         const serveMain = state.config.frontends?.vela?.settings?.serveOnMainPort !== false;
@@ -7067,6 +7072,20 @@ export function createFakeServer(opts: FakeOptions = {}) {
               auth: "query_credentials",
               protocolHint: "subsonic",
               pathPrefix: "/subsonic",
+            },
+            {
+              id: "plugin:demo:opds",
+              name: "Reading apps",
+              auth: "ether_token",
+              protocolHint: "opds",
+              pathPrefix: "/opds",
+            },
+            {
+              id: "plugin:demo:reader",
+              name: "E-readers",
+              auth: "none_lan",
+              protocolHint: "custom",
+              pathPrefix: "/reader",
             },
           ]
         : []),

@@ -498,6 +498,15 @@ export interface SetupStepSpec {
   pairing?: { adapter: string } | { start: string; poll: string };
   link?: string;
   linkLabel?: string;
+  apps?: SetupApp[];
+}
+
+/** An app a step offers: one of Ether's own, or an adapter of the plugin. */
+export interface SetupApp {
+  app?: PresentationAppKey;
+  adapter?: string;
+  body?: string;
+  fields?: string[];
 }
 
 export interface SetupStep extends SetupStepSpec {
