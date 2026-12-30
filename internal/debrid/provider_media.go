@@ -368,7 +368,7 @@ func (e *Engine) admitProviderRequest(ctx context.Context) (func(), error) {
 	e.previewGivesWay()
 	route, _ := ctx.Value(providerMediaKey{}).(mediaRoute)
 	if route.key == "" {
-		return func() {}, nil
+		return e.beginLinkRequest(ctx), nil
 	}
 	if providerPlayback(ctx) && ctx.Value(hedgeDialKey{}) == nil {
 		if err := ctx.Err(); err != nil {

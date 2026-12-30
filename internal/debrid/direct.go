@@ -64,6 +64,7 @@ type directClients struct {
 	primary *http.Client
 	hedge   *http.Client
 	open    *http.Client
+	preview *http.Client // see preview_links.go
 }
 
 func (d *directClients) init() {
@@ -72,10 +73,11 @@ func (d *directClients) init() {
 		if g == nil {
 			g = &safefetch.Guard{}
 		}
-		mk := func(acquisition bool) *http.Client {
+		mk := func(g *safefetch.Guard, acquisition bool, dials ...func(dialFunc) dialFunc) *http.Client {
 			base := egress.Client(egress.CapStremio, 0)
 			tr := base.Transport.(*http.Transport)
-			configureStreamingTransport(tr, nil)
+			configureStreamingTransport(tr, nil, dials...)
+			tr.DisableKeepAlives = len(dials) > 0
 			if acquisition {
 				// The request deadline bounds the add-on's preparation.
 				// A fresh connection also avoids HTTP retries on stale pooled connections.
@@ -98,7 +100,15 @@ func (d *directClients) init() {
 			base.CheckRedirect = dropHeadersAcrossOrigins
 			return g.Client(base)
 		}
-		d.primary, d.hedge, d.open = mk(false), mk(false), mk(true)
+		d.primary, d.hedge, d.open = mk(g, false), mk(g, false), mk(g, true)
+		// The guard dials the link's server, the transport only a proxy.
+		// Both end with the preview's request.
+		preview := *g
+		if preview.Dial == nil {
+			preview.Dial = new(net.Dialer).DialContext
+		}
+		preview.Dial = wrapPreviewDial(preview.Dial)
+		d.preview = mk(&preview, false, wrapPreviewDial)
 	})
 }
 
@@ -328,6 +338,9 @@ func (s *Service) directPayload(ctx context.Context, rel core.Release, mediaLink
 		base.OnDemand = true
 	}
 	base.Path = directFileName(rel.Name, resp, ctype)
+	if mediaLink {
+		base.LinkVersion = linkVersion(resp.Header)
+	}
 	// If the HTTP server supplies no filename, directFileName uses our
 	// catalogue-renumbered release label, rather than an IMDb filename.
 	if base.Target != nil && base.Target.Season == 0 && base.Path == rel.Name+videoTypes[ctype] {

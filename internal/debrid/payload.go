@@ -97,7 +97,8 @@ type Payload struct {
 	// owner-configured addon origin. Link and Headers can carry the
 	// addon's credentials.
 	AddonStream    *core.AddonStreamRef `json:"addonStream,omitempty"`
-	MediaLink      bool                 `json:"mediaLink,omitempty"` // owner-managed HTTP file link
+	MediaLink      bool                 `json:"mediaLink,omitempty"`   // owner-managed HTTP file link
+	LinkVersion    string               `json:"linkVersion,omitempty"` // of the file behind a MediaLink (linkVersion)
 	OnDemand       bool                 `json:"onDemand,omitempty"`
 	PluginStream   bool                 `json:"pluginStream,omitempty"`
 	StreamProvider string               `json:"streamProvider,omitempty"`

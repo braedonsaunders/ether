@@ -448,6 +448,12 @@ func (k *kindMediaSource) CountDownload() (done func()) {
 	}
 	return func() {}
 }
+func (k *kindMediaSource) LinkRevision() string {
+	if src, ok := k.inner.(core.LinkedSource); ok {
+		return src.LinkRevision()
+	}
+	return ""
+}
 func (k *kindMediaSource) DeliveredToPlay(off, length int64) {
 	if pf, ok := k.inner.(core.PreviewDelivery); ok {
 		pf.DeliveredToPlay(off, length)

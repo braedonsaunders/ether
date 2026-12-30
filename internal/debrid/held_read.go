@@ -115,12 +115,9 @@ func (s *httpSource) ReadHeldAtContext(ctx context.Context, p []byte, off int64)
 }
 
 // PreviewService groups accounts by service, just as the connection budget does.
+// A plain media link counts as the service it leads to, else as its server.
 func (s *httpSource) PreviewService() string {
-	p, _ := s.f.payload()
-	if account := s.f.e.svc.previewAccount(p); account != nil {
-		return configuredMediaRoute(account.config()).key
-	}
-	return ""
+	return s.f.previewRoute().key
 }
 
 // PreviewReserve accepts a complete piece of this file regardless of

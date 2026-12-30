@@ -997,7 +997,7 @@ func TestPreviewLeavesPlaysTheirPlaces(t *testing.T) {
 					c.open[addr], e.gate.busy[addr] = busy+idle, busy
 				}
 				want := busy+idle+1 <= limit-1 && busy+1 <= limit-2
-				if got := e.previewPlace("", "https://host.example/film"); got != want {
+				if got := e.previewPlace(mediaRoute{}, "https://host.example/film"); got != want {
 					t.Errorf("limit %d, %d busy and %d idle: %v, want %v", limit, busy, idle, got, want)
 				}
 			}
@@ -1463,7 +1463,7 @@ func TestPreviewCancelsDial(t *testing.T) {
 				started, closed := make(chan struct{}), make(chan struct{})
 				peerDone := make(chan struct{})
 				defer close(peerDone)
-				tr := &http.Transport{DialContext: e.wrapPreviewDial(func(ctx context.Context, _, _ string) (net.Conn, error) {
+				tr := &http.Transport{DialContext: wrapPreviewDial(func(ctx context.Context, _, _ string) (net.Conn, error) {
 					if stage == "dial" {
 						close(started)
 						select {

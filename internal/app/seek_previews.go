@@ -81,6 +81,10 @@ func (a *App) previewsAhead(c config.Config) transcode.PreviewAhead {
 	}
 }
 
+// previewLinksAhead lets thumbnails load missing pieces of plain media links, such
+// as those in .strm files. It stays off until that has been measured.
+const previewLinksAhead = false
+
 // Below this size even a few full sheets would compete for the whole share.
 const minPreviewDiskBytes = 1 << 20
 

@@ -731,12 +731,13 @@ func (g *hostGate) trySpeedTest(addr string, stop context.CancelFunc, reserve in
 }
 
 // leavesRoom reports whether previewRoom places stay free for requests of plays beside
-// a preview's. An idle connection is such a place.
-func (g *hostGate) leavesRoom(addr string) bool {
+// a preview's. An idle connection is such a place. links are the requests of plain media
+// links to this host, which the gate does not see.
+func (g *hostGate) leavesRoom(addr string, links int) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	limit, _ := g.limit(addr)
-	return g.busy[addr]+1 <= limit-previewRoom && len(g.waiters[addr]) == 0 && g.foreground[addr] == 0
+	return g.busy[addr]+links+1 <= limit-previewRoom && len(g.waiters[addr]) == 0 && g.foreground[addr] == 0
 }
 
 func (g *hostGate) releaser(addr string) func() {

@@ -43,7 +43,7 @@ type previewRequestKey struct{}
 
 // net/http detaches the dial from cancellation for connection reuse.
 // A preview never reuses it. End even a proxy or TLS handshake with the request.
-func (e *Engine) wrapPreviewDial(next dialFunc) dialFunc {
+func wrapPreviewDial(next dialFunc) dialFunc {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		request := ctx.Value(previewRequestKey{}).(context.Context)
 		conn, err := next(request, network, addr)
@@ -114,8 +114,8 @@ func (s *httpSource) FillPreview(ctx context.Context, off, length int64) (cost c
 	if err != nil || first == end {
 		return cost, err
 	}
-	link, gen, ok := f.previewLink()
-	if !ok || !e.previewPlace(link.Provider, link.URL) {
+	link, route, gen, ok := f.previewLink()
+	if !ok || !e.previewPlace(route.mediaRoute, link.URL) {
 		return cost, core.ErrNotAvailable
 	}
 	from, to := first*e.block, min(end*e.block, f.size)
@@ -140,7 +140,7 @@ func (s *httpSource) FillPreview(ctx context.Context, off, length int64) (cost c
 		if err := ctx.Err(); err != nil {
 			return cost, err
 		}
-		if _, now, ok := f.previewLink(); !ok || now != gen {
+		if _, _, now, ok := f.previewLink(); !ok || now != gen {
 			return cost, core.ErrNotAvailable
 		}
 		data := buf[:f.blockLen(idx)]
@@ -205,21 +205,21 @@ func (svc *Service) previewAccount(p Payload) *entry {
 // previewLink is the link of the file if a preview may use it now. It asks nobody and
 // changes nothing: a link that has to be renewed is left to a play. In a cluster the
 // plays on the other servers are out of sight.
-func (f *remoteFile) previewLink() (p Payload, gen int, ok bool) {
+func (f *remoteFile) previewLink() (p Payload, route previewRoute, gen int, ok bool) {
 	svc := f.e.svc
 	p, gen, expired := f.linkSnapshot()
-	account := svc.previewAccount(p)
-	if account == nil || p.URL == "" {
-		return p, gen, false
+	route = f.previewRoute()
+	if route.key == "" || p.URL == "" || p.directUnresolved {
+		return p, route, gen, false
 	}
 	f.mu.Lock()
 	refused := f.previewRefused == gen
 	f.mu.Unlock()
 	if expired || refused || svc.expired(p) || !f.currentTorBoxLink(p) || !svc.safeProviderPayloadLinks(p) {
-		return p, gen, false
+		return p, route, gen, false
 	}
-	return p, gen, account.blocked(f.e.now()) == nil &&
-		f.checkMediaPause(p.Provider, p.URL) == nil && f.e.previewHost(p.Provider, p.URL)
+	return p, route, gen, (route.account == nil || route.account.blocked(f.e.now()) == nil) &&
+		f.checkMediaPause(p.Provider, p.URL) == nil && route.mayAsk(f.e, p.URL)
 }
 
 // previewHost reports that nothing speaks against the host of raw: no pause of any kind,
@@ -231,10 +231,10 @@ func (e *Engine) previewHost(provider, raw string) bool {
 
 // previewPlace reports that the plays keep their places beside one more request to the
 // host of raw.
-func (e *Engine) previewPlace(provider, raw string) bool {
+func (e *Engine) previewPlace(route mediaRoute, raw string) bool {
 	addr := dialAddr(raw)
-	return addr != "" && e.gate.leavesRoom(addr) && e.mediaGate.leavesRoom(mediaBudget) &&
-		e.limit.leavesRoom(addr) && e.providerMedia.leavesRoom(e.mediaRoute(provider))
+	return addr != "" && e.gate.leavesRoom(addr, e.linkPlays.running(addr)) && e.mediaGate.leavesRoom(mediaBudget, 0) &&
+		e.limit.leavesRoom(addr) && e.providerMedia.leavesRoom(route)
 }
 
 // previewTransport sees each checked hop, including the first one. Each
@@ -243,6 +243,7 @@ func (e *Engine) previewPlace(provider, raw string) bool {
 // in progress when a play cuts in counts, even if it later fails.
 type previewTransport struct {
 	file  *remoteFile
+	route previewRoute
 	from  int64
 	gen   int
 	next  http.RoundTripper
@@ -252,19 +253,30 @@ type previewTransport struct {
 
 func (t *previewTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
-	route, _ := ctx.Value(providerMediaKey{}).(mediaRoute)
 	f := t.file
+	// A redirect of a link can lead to a debrid service. Its pauses count as well.
+	film := t.route.key
+	route := t.route.at(f.e, req.URL.String())
 	host := torBoxMediaHostKey(req.URL)
 	first := t.cost.Requests == 0
-	if err := f.admitPreview(ctx, route.key, host); err != nil {
+	admit := func(ctx context.Context) error {
+		if err := f.admitPreview(ctx, route.key, host); err != nil || route.key == film {
+			return err
+		}
+		return f.admitPreview(ctx, film, host)
+	}
+	if err := admit(ctx); err != nil {
 		return nil, err
+	}
+	if next := f.e.previewPace.slowUntil(route.key); route.key != film && f.e.now().Before(next) {
+		return nil, core.PreviewGapUntil(next)
 	}
 	share := f.e.cache.(previewCache)
 	blocks := (t.bytes-1)/f.e.block + 1
 	// A play may have taken some pieces. Never alter a checked Range.
 	if !first {
-		link, gen, ok := f.previewLink()
-		if !ok || gen != t.gen || !f.e.previewHost(link.Provider, req.URL.String()) || !f.e.previewPlace(link.Provider, req.URL.String()) {
+		_, _, gen, ok := f.previewLink()
+		if !ok || gen != t.gen || !route.mayAsk(f.e, req.URL.String()) || !f.e.previewPlace(route.mediaRoute, req.URL.String()) {
 			return nil, core.ErrNotAvailable
 		}
 		start, end, err := f.missingRun(ctx, share, t.from, t.bytes)
@@ -278,7 +290,7 @@ func (t *previewTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	if err := share.PreviewRoom(f.id, f.tag, t.bytes+blocks*int64(len(f.tag))); err != nil {
 		return nil, err
 	}
-	settle, err := core.ReserveBackground(ctx, "bytes", route.key, t.bytes)
+	settle, err := core.ReserveBackground(ctx, "bytes", film, t.bytes)
 	if err != nil {
 		return nil, err
 	}
@@ -286,7 +298,11 @@ func (t *previewTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	var denied atomic.Pointer[error]
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
-			if err := f.admitPreview(req.Context(), route.key, host); err != nil {
+			err := admit(req.Context())
+			if sent.Load() != nil {
+				err = core.ErrNotAvailable // HTTP/2 would send it again, uncounted
+			}
+			if err != nil {
 				denied.Store(&err)
 				if info.Conn != nil {
 					info.Conn.Close()
@@ -297,7 +313,7 @@ func (t *previewTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			sent.Store(&now)
 		},
 	})
-	if first {
+	if first || route.key != film {
 		f.e.previewPace.start(f.e.now(), route.key)
 	}
 	resp, err := t.next.RoundTrip(req.WithContext(ctx))
@@ -324,8 +340,11 @@ func (t *previewTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 // says about its load is told to the caller. No play hears of either.
 func (f *remoteFile) askForPreview(ctx context.Context, link Payload, gen int, first, last int64, cost *core.PreviewCost) (io.ReadCloser, error) {
 	e := f.e
+	route := e.previewRoute(link)
 	ctx = core.WithReadOrigin(ctx, "preview.fill", "thumbnails ahead of time")
-	ctx = e.svc.withProviderLinkDNS(e.providerMediaContext(ctx, link.Provider, link.URL), link, link.URL)
+	if !route.link {
+		ctx = e.svc.withProviderLinkDNS(e.providerMediaContext(ctx, link.Provider, link.URL), link, link.URL)
+	}
 	ctx = context.WithValue(ctx, videoRangeKey{}, true) // a page instead of the film is an error
 	start, end, size := link.wireRange(first, last)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link.URL, nil)
@@ -335,14 +354,30 @@ func (f *remoteFile) askForPreview(ctx context.Context, link Payload, gen int, f
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 	req.Header.Set("User-Agent", httpclient.UserAgent())
 	notNow := false // the link leads to a host that has no place at the moment
-	client := checkedHops(e.previewClient, link.OnReplayEdge, func(raw string) bool {
-		notNow = !e.previewHost(link.Provider, raw) || !e.previewPlace(link.Provider, raw)
+	admit := func(raw string) bool {
+		to := route.at(e, raw)
+		notNow = !to.mayAsk(e, raw) || !e.previewPlace(to.mediaRoute, raw)
 		return !notNow
-	})
-	client.Transport = &previewTransport{file: f, from: first, gen: gen, next: client.Transport, cost: cost, bytes: last - first + 1}
-	request, stop := context.WithCancel(ctx)
+	}
+	var client *http.Client
+	if route.link {
+		// The address guard, headers and redirects of the link's own plays.
+		e.svc.direct.init()
+		client = linkHops(e.svc.direct.preview, admit)
+		req = prepareDirect(req, link)
+	} else {
+		client = checkedHops(e.previewClient, link.OnReplayEdge, admit)
+	}
+	client.Transport = &previewTransport{file: f, route: route, from: first, gen: gen, next: client.Transport, cost: cost, bytes: last - first + 1}
+	request, stop := context.WithCancel(req.Context())
 	request = context.WithValue(request, previewRequestKey{}, request)
-	resp, err := e.doMediaRequest(client, req.WithContext(request))
+	var resp *http.Response
+	if req = req.WithContext(request); route.link {
+		resp, err = e.svc.directRequest(client, req, link)
+		err = sanitize(err)
+	} else {
+		resp, err = e.doMediaRequest(client, req)
+	}
 	if err != nil {
 		stop()
 		if ctx.Err() != nil {
@@ -360,7 +395,11 @@ func (f *remoteFile) askForPreview(ctx context.Context, link Payload, gen int, f
 	}
 	status := resp.StatusCode
 	if status == http.StatusPartialContent {
-		if err = checkPartialResponse(resp, start, end, size); err == nil {
+		err = checkPartialResponse(resp, start, end, size)
+		if err == nil && link.LinkVersion != "" && link.LinkVersion != linkVersion(resp.Header) {
+			err = fmt.Errorf("debrid: the file behind the link has changed: %w", core.ErrSourceUnavailable)
+		}
+		if err == nil {
 			return newStallBody(resp.Body, e.stall, stop, func() {}), nil
 		}
 	}
@@ -370,7 +409,7 @@ func (f *remoteFile) askForPreview(ctx context.Context, link Payload, gen int, f
 	case status/100 == 3 && notNow:
 		return nil, core.ErrNotAvailable
 	case mediaRefused(resp):
-		return nil, e.previewThrottle(link.Provider, resp)
+		return nil, e.previewThrottle(route, resp)
 	case status >= 500 || status == http.StatusNoContent:
 		return nil, fmt.Errorf("debrid: HTTP %d: %w", status, core.ErrSourceUnavailable)
 	}
@@ -385,9 +424,8 @@ func (f *remoteFile) askForPreview(ctx context.Context, link Payload, gen int, f
 
 // previewThrottle is the error for a service that wants to be left alone, with its time
 // if there is one.
-func (e *Engine) previewThrottle(provider string, resp *http.Response) error {
-	route := e.mediaRoute(provider)
-	until, named := e.previewPace.refused(route.key, resp, e.now())
+func (e *Engine) previewThrottle(film previewRoute, resp *http.Response) error {
+	route, until, named := e.previewRefusal(film, resp)
 	if resp.StatusCode == http.StatusTooManyRequests {
 		refusal := &core.DebridThrottleError{Provider: route.name}
 		if named {

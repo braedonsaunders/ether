@@ -1074,6 +1074,9 @@ progresses. There are two ways:
   **Playback > Streams & transcoding**; your choice stays when you update.
   Without **Seek previews** it does nothing.
 
+Films and episodes from a `.strm` file get both kinds too. For those, thumbnails
+ahead of time are made only from the parts that have already loaded.
+
 Thumbnails are kept in the data folder, so the next play finds them.
 
 If a Plex Media Server that uses the same local files has already made

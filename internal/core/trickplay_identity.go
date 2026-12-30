@@ -4,9 +4,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"strconv"
+	"strings"
 )
 
 const LocalTrickplayCachePrefix = "preview-local-"
+
+// LinkedSource is a title of the owner's folder whose bytes come from elsewhere, as
+// a .strm file's do. LinkRevision names what the link leads to, or nothing. It is
+// good enough for thumbnails. SourceRevision stays empty for such a title.
+type LinkedSource interface{ LinkRevision() string }
 
 // TrickplayCacheKey binds preview work to the selected item, release and
 // opened source member. An expired local revision is not safe to serve.
@@ -26,6 +32,8 @@ func TrickplayCacheKey(s *PlaySession) string {
 		revision = SourceRevision(s)
 		if _, local := s.Source.(LocalFileSource); local {
 			prefix = LocalTrickplayCachePrefix
+		} else if linked, ok := s.Source.(LinkedSource); ok && strings.HasPrefix(s.Source.ReleaseID(), "local:") {
+			revision = linked.LinkRevision()
 		}
 		if remote, ok := s.Source.(interface{ SourceRevision() string }); ok {
 			revision = remote.SourceRevision()

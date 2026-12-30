@@ -37,6 +37,7 @@ type previewHold struct {
 	until     atomic.Pointer[time.Time]
 	slow      atomic.Bool // remains set until restart
 	nextFetch time.Time   // only the fill touches this
+	link      bool        // a server of plain media links, no debrid service
 }
 
 type previewRequest struct {
@@ -59,8 +60,11 @@ func (p *previewPace) refused(key string, resp *http.Response, now time.Time) (t
 	if p == nil || key == "" {
 		return until, named
 	}
-	value, _ := p.services.LoadOrStore(key, &previewHold{})
+	value, known := p.services.LoadOrStore(key, &previewHold{link: isLinkKey(key)})
 	hold := value.(*previewHold)
+	if !known && hold.link {
+		defer p.forgetLinks()
+	}
 	if slow {
 		hold.slow.Store(true)
 	}
@@ -82,12 +86,18 @@ func mediaRefused(resp *http.Response) bool {
 // Only the admitted fill checks the gap. Each redirect still checks
 // for a fresh refusal, a play in flight and room in the host's minute.
 func (p *previewPace) nextFor(key string) time.Time {
-	if value, ok := p.services.Load(key); ok {
-		if next := value.(*previewHold).nextFetch; next.After(p.next) {
-			return next
-		}
+	if next := p.slowUntil(key); next.After(p.next) {
+		return next
 	}
 	return p.next
+}
+
+// slowUntil is when a service that has refused may be asked for the next preview.
+func (p *previewPace) slowUntil(key string) time.Time {
+	if value, ok := p.services.Load(key); ok {
+		return value.(*previewHold).nextFetch
+	}
+	return time.Time{}
 }
 
 // Check before dialing and at handoff.
@@ -111,7 +121,7 @@ func (f *remoteFile) admitPreview(ctx context.Context, key, host string) error {
 // Count plays and previews together here only. A preview never pushes
 // a play over the free-request threshold or joins the host queue.
 func (e *Engine) previewTorBoxQuiet(host string, now time.Time) bool {
-	n := 0
+	n := e.linkPlays.recent(host, now)
 	for _, r := range e.previewPace.recent {
 		if r.host == host && now.Sub(r.at) < torBoxRequestWindow {
 			n++

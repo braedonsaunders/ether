@@ -112,7 +112,9 @@ type EngineOptions struct {
 	Now                func() time.Time
 	HedgeDelay         time.Duration // 0 = 400ms; negative disables hedging
 	BlockSize          int64         // tests; 0 = 512 KiB
-	dialMedia          dialFunc      // tests with the engine's transports on an in-memory network
+	// PreviewLinks lets thumbnails load missing pieces of plain media links too.
+	PreviewLinks bool
+	dialMedia    dialFunc // tests with the engine's transports on an in-memory network
 }
 
 // Engine implements core.Engine and core.HealthChecker: debrid payloads
@@ -154,6 +156,8 @@ type Engine struct {
 	hcReplay, hedgeReplay *http.Client
 
 	previewClient *http.Client // see preview_fill.go
+	previewLinks  bool
+	linkPlays     linkPlays
 	previewPace   previewPace
 	previewWait   time.Duration // previewStoreWait; tests shorten it
 
@@ -275,7 +279,7 @@ func configureStreamingTransport(tr *http.Transport, limit *connCap, wrap ...fun
 // NewEngine wraps inner with debrid streaming.
 func NewEngine(svc *Service, opts EngineOptions) *Engine {
 	e := &Engine{svc: svc, inner: opts.Inner, inHC: opts.Health, cache: opts.Cache, memoryCache: opts.MemoryCache, diskRoom: opts.DiskRoom, hc: opts.HTTPClient, hedge: opts.HedgeClient,
-		log: opts.Logger, now: opts.Now, delay: opts.HedgeDelay, block: opts.BlockSize, stall: bodyStallTimeout, previewWait: previewStoreWait, files: map[string]*remoteFile{}, openFiles: map[string]int{}, clearingDisk: map[string]chan struct{}{}}
+		log: opts.Logger, now: opts.Now, delay: opts.HedgeDelay, previewLinks: opts.PreviewLinks, block: opts.BlockSize, stall: bodyStallTimeout, previewWait: previewStoreWait, files: map[string]*remoteFile{}, openFiles: map[string]int{}, clearingDisk: map[string]chan struct{}{}}
 	if e.inHC == nil {
 		e.inHC, _ = opts.Inner.(core.HealthChecker)
 	}
@@ -325,7 +329,7 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 		e.hedge = client(limit, e.wrapProviderDial)
 		e.ownedHedge = opts.WrapMediaTransport == nil
 	}
-	e.previewClient = client(nil, e.wrapPreviewDial)
+	e.previewClient = client(nil, wrapPreviewDial)
 	e.hcReplay = noRedirect(e.hc)
 	e.hedgeReplay = noRedirect(e.hedge)
 	limit.closeIdle = func() {
@@ -1194,6 +1198,7 @@ type remoteFile struct {
 	hasMedia        atomic.Bool
 	linkFails       int                  // link generations that failed in a row
 	failedGen       int                  // last generation counted in linkFails (-1 = none)
+	linkRoute       previewRoute         // of a link's last target, see previewRoute
 	previewRefused  int                  // the generation that gave a preview nothing (-1 = none)
 	replayAt        time.Time            // replay probes have their own pacing, independent of API backoff
 	edgeProbeAfter  map[string]time.Time // failed probes are specific to this file and signed URL
@@ -4809,6 +4814,9 @@ func (e *Engine) send(ctx context.Context, hc *http.Client, u string, start, end
 	if p, ok := ctx.Value(directKey{}).(Payload); ok {
 		silence.asked(began, true)
 		resp, err = e.svc.directRequest(hc, req, p)
+		if err == nil {
+			e.linkRefused(p, resp)
+		}
 	} else {
 		silence.asked(began, false)
 		resp, err = e.doMediaRequest(hc, req)

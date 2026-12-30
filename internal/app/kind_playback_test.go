@@ -715,6 +715,9 @@ func TestKindSourceKeepsPreviewGate(t *testing.T) {
 	if !ok || gate.PreviewService() != config.DebridRealDebrid {
 		t.Fatalf("lost preview capability on %T", wrapped)
 	}
+	if link, ok := wrapped.(core.LinkedSource); !ok || link.LinkRevision() == "" || link.LinkRevision() != src.(core.LinkedSource).LinkRevision() {
+		t.Fatalf("lost the link's revision on %T", wrapped)
+	}
 	if _, ok := wrapped.(core.PreviewSource); ok {
 		t.Fatal("plugin can fetch")
 	}
