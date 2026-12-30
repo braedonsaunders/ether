@@ -191,10 +191,7 @@ func (m *Manager) FetchPreview(ctx context.Context, input string, at time.Durati
 		return 0, core.ErrNotAvailable
 	}
 	defer g.release()
-	src, ok := g.src.(interface {
-		core.PreviewSource
-		core.HeldReaderAt
-	})
+	src, ok := g.src.(previewFiller)
 	if !ok {
 		return 0, core.ErrNotAvailable
 	}
@@ -206,6 +203,17 @@ func (m *Manager) FetchPreview(ctx context.Context, input string, at time.Durati
 	if here, _ := g.heldPreviewHead(src, index); !here {
 		return 0, core.ErrNotAvailable
 	}
+	return m.fillPreview(ctx, input, g, src, at, off, length)
+}
+
+type previewFiller interface {
+	core.PreviewSource
+	core.HeldReaderAt
+}
+
+// fillPreview asks for one missing run of what the frame at at needs, if this
+// play can spare a request and has some allowance left.
+func (m *Manager) fillPreview(ctx context.Context, input string, g *generation, src previewFiller, at time.Duration, off, length int64) (int, error) {
 	// PreviewBudget checks PreviewFetchReason now and for each request.
 	budget, err := m.PreviewBudget(ctx, input, at)
 	if err != nil {

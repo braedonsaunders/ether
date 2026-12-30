@@ -36,6 +36,7 @@ var errPreviewLayout = errors.New("unsupported seek preview layout")
 type singleReadKey struct{}
 
 type previewSpans struct {
+	setup  mp4Setup
 	headMu sync.Mutex // serializes foreground header reads and publication
 	head   atomic.Pointer[previewHead]
 

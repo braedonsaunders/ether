@@ -69,6 +69,7 @@ func (a *App) previewsAhead(c config.Config) transcode.PreviewAhead {
 		Held:          func(input string) (func(time.Duration) bool, bool) { return a.playback.HeldPreviews(input) },
 		Playing:       a.playback.PreviewPlaying,
 		Fetch:         a.playback.FetchPreview,
+		Setup:         a.playback.FindPreviewSetup,
 		HeldInput: func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
 			return a.playback.HeldPreviewInput(ctx, input, at)
 		},

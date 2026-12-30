@@ -33,6 +33,7 @@ func TestPreviewWorker(t *testing.T) {
 	}{
 		{"restart.mkv", core.KeyframeIndexMKVCues, 0, false},
 		{"film.mp4", core.KeyframeIndexMP4STSS, 0, false},
+		{"saved.mp4", core.KeyframeIndexMP4STSS, 0, false}, // facts from the store, moov at the end
 		{"refused.mkv", core.KeyframeIndexMKVCues, 429, false},
 		{"busy.mkv", core.KeyframeIndexMKVCues, 503, false},
 		{"bad.mp4", core.KeyframeIndexMP4STSS, 500, false},
@@ -54,6 +55,10 @@ func TestPreviewWorker(t *testing.T) {
 				t.Fatalf("index %s, %d points", index, len(points))
 			}
 			info.Keyframes, info.KeyframesSource = keyframesOf(points), index
+			saved := tc.name == "saved.mp4"
+			if saved {
+				info.Video().PreviewDecoderConfig = ""
+			}
 
 			clock := &fakeClock{t: time.Now()}
 			var mu sync.Mutex
@@ -194,9 +199,23 @@ func TestPreviewWorker(t *testing.T) {
 				}
 			}
 			ahead.Fetch = fetch
+			setups := 0
+			ahead.Setup = func(ctx context.Context, input string, may bool) (int, error) {
+				sent, err := m.FindPreviewSetup(ctx, input, may)
+				setups += sent
+				return sent, err
+			}
 			thumbs := transcode.NewThumbnails(transcode.ThumbOptions{FFmpeg: ffmpeg, CacheDir: t.TempDir(), OnDemand: true, Interval: time.Minute, Logger: log, Ahead: ahead})
 			thumbs.EnsureTrickplay(t.Context(), core.TrickplaySource{ReleaseID: "A", InputURL: input, Info: *info, AvailableUntil: 5 * time.Minute})
 			<-idle
+			if saved {
+				if facts := g.infoSnapshot(); setups != 1 || facts.Video().PreviewDecoderConfig == "" {
+					t.Fatalf("%d requests for the setup, found %v", setups, facts.Video().PreviewDecoderConfig != "")
+				}
+				thumbs.EnsureTrickplay(t.Context(), core.TrickplaySource{ReleaseID: "A", InputURL: input, Info: g.infoSnapshot(), AvailableUntil: 5*time.Minute + time.Second})
+				<-idle
+				<-idle // the first can be of the pass before the report
+			}
 			_ = thumbs.Close()
 			sheet, ok := thumbs.TrickplaySheetSnapshot("A", info.Duration, 0, minutes)
 			if !ok || len(sheet.Cells[0]) == 0 || len(sheet.Cells[5]) == 0 {
