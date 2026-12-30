@@ -21,13 +21,21 @@ type heldSlot struct {
 // to look at the archive, or gives other bytes than the articles hold:
 // encrypted and nested archives, unchecked volumes, clips joined in one
 // timeline. Nothing counts as here while playback leaves a slow disk alone.
-// walk returns whether to go on.
-func (s *source) heldSlots(off, n int64, walk func(heldSlot) bool) {
+// walk returns whether to go on. The pieces are a preview's or, for a play, only what
+// that would read without a look at a volume.
+func (s *source) heldSlots(off, n int64, play bool, walk func(heldSlot) bool) {
 	cache, ok := s.e.cache.(core.HeldSegments)
 	if !ok || s.releaseID == "" || s.ctx.Err() != nil || off < 0 || off >= s.plan.size || n <= 0 || !s.plan.asPosted() {
 		return
 	}
-	for _, pc := range s.plan.heldPieces(off, off+min(n, s.plan.size-off)) {
+	end := off + min(n, s.plan.size-off)
+	var pieces []piece
+	if play {
+		pieces = s.plan.heldPieces(off, end)
+	} else {
+		pieces, _, _ = s.plan.previewPieces(off, end)
+	}
+	for _, pc := range pieces {
 		file := s.plan.vols[pc.vol]
 		next, stop := pc.off, pc.off+pc.n
 		for _, slot := range file.slotsFor(pc.off, pc.n) {
@@ -50,8 +58,10 @@ func (s *source) heldSlots(off, n int64, walk func(heldSlot) bool) {
 }
 
 // HeldFrom implements core.HeldReaderAt from the index of the disk cache.
-func (s *source) HeldFrom(off, limit int64) (n int64) {
-	s.heldSlots(off, limit, func(h heldSlot) bool {
+func (s *source) HeldFrom(off, limit int64) int64 { return s.heldFrom(off, limit, false) }
+
+func (s *source) heldFrom(off, limit int64, play bool) (n int64) {
+	s.heldSlots(off, limit, play, func(h heldSlot) bool {
 		n = h.bufOff + h.end - h.begin
 		return true
 	})
@@ -82,7 +92,7 @@ func (s *source) ReadHeldAtContext(ctx context.Context, p []byte, off int64) (n 
 		return 0, err
 	}
 	defer done()
-	s.heldSlots(off, int64(len(p)), func(h heldSlot) bool {
+	s.heldSlots(off, int64(len(p)), false, func(h heldSlot) bool {
 		if ctx.Err() != nil {
 			return false
 		}

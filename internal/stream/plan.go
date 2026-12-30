@@ -2,7 +2,9 @@ package stream
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"sort"
 	"sync"
@@ -140,6 +142,8 @@ type plan struct {
 	rarHead    int  // exclusive verified prefix, under mu
 	rarTail    int  // inclusive verified suffix, under mu
 	rarGap     bool // the initial layout contains an unresolved middle
+
+	previews previewVolumes // under mu
 
 	// clips, for a Blu-ray main feature of several clips, is where each clip's
 	// bytes end and how far its timestamps are from a continuous timeline.
@@ -282,6 +286,103 @@ func (p *plan) heldPieces(from, to int64) []piece {
 		}
 	}
 	return pieces
+}
+
+// previewVolumes is what previews found out about volumes that no play has looked at: the
+// first article if its header says what the layout has, or nil. A volume whose header
+// can't be had doesn't fit either. It is worth nothing for another layout than its own,
+// and only previews look at it. What a play knows about an archive comes from plays alone.
+type previewVolumes struct {
+	lay   *layout
+	first map[int]*volumeStart
+}
+
+// volumeStart is what the first article of a file says about the file.
+type volumeStart struct {
+	end, fileSize int64
+	total         int
+}
+
+// previewVolume is a volume whose header a preview has to read first.
+type previewVolume struct {
+	lay *layout // that has it
+	vol int
+	at  int64 // the wanted place in it
+}
+
+// previewPieces is heldPieces for a preview. A play goes by the headers of all volumes
+// between its place and an end of the film, a preview by that of its own volume. Where
+// that is still to be read, the pieces end and unread names it. Where they end for
+// another reason, the error says whether to come back.
+func (p *plan) previewPieces(from, to int64) (pieces []piece, unread *previewVolume, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	end := errors.ErrUnsupported
+	if p.exact != nil {
+		end = core.PreviewLoading(time.Now()) // a play is reading all headers
+	}
+	if p.lay == nil || p.exactErr != nil {
+		return nil, nil, end
+	}
+	reach := p.beforeRARGapLocked(from, to)
+	pieces = p.lay.pieces(from, reach-from)
+	for i, pc := range pieces {
+		if p.isVerifiedLocked(pc.vol) || p.verified[pc.vol] && p.exact == nil {
+			continue
+		}
+		if p.exact != nil {
+			return pieces[:i], nil, end
+		}
+		first, known := p.previewFirstLocked(pc.vol)
+		if !known {
+			return pieces[:i], &previewVolume{p.lay, pc.vol, pc.off}, nil
+		}
+		if first == nil {
+			return pieces[:i], nil, end
+		}
+	}
+	if reach < to {
+		return pieces, nil, end
+	}
+	return pieces, nil, nil
+}
+
+func (p *plan) previewFirstLocked(vol int) (first *volumeStart, known bool) {
+	if p.previews.lay == p.lay {
+		first, known = p.previews.first[vol]
+	}
+	return first, known
+}
+
+// previewIndex is the index of volume vol for a preview, with what only previews know.
+func (p *plan) previewIndex(vol int) *postedFile {
+	pf := p.vols[vol]
+	p.mu.Lock()
+	first, _ := p.previewFirstLocked(vol)
+	p.mu.Unlock()
+	if first == nil || pf.SizeKnown() && pf.slotKnown(0) {
+		return pf
+	}
+	return pf.withFirst(*first)
+}
+
+// rememberPreview keeps that the header of a volume is no good, or its first article if
+// the header fits, and says whether it does. If the layout is another one by now, it
+// does not count.
+func (p *plan) rememberPreview(v previewVolume, actual volInfo, first *volumeStart) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.lay != v.lay || p.exactErr != nil {
+		return false
+	}
+	if p.previews.lay != p.lay {
+		p.previews = previewVolumes{p.lay, map[int]*volumeStart{}}
+	}
+	if actual != p.info[v.vol] {
+		first = nil
+	}
+	p.previews.first[v.vol] = first
+	return first != nil
 }
 
 func (p *plan) buildLocked(version int) (*layout, error) {
@@ -493,10 +594,16 @@ func (p *plan) inspect(ctx context.Context, v verifier, k int) (volInfo, error) 
 	if _, err := v.e.segment(ctx, p.rel, pf, 0, v.prio, v.fo); err != nil {
 		return volInfo{}, err
 	}
+	return p.inspectFrom(b.reader(ctx, pf), b.rarOptionsFor(ctx, pf, 1), k)
+}
+
+// inspectFrom is inspect with the volume's bytes from r. It changes nothing in the plan.
+func (p *plan) inspectFrom(r io.ReaderAt, opts *archive.RAROptions, k int) (volInfo, error) {
+	pf := p.vols[k]
 	size := pf.Size()
 	switch p.kind {
 	case kindRAR:
-		vol, err := archive.ReadRARVolume(b.reader(ctx, pf), size, b.rarOptionsFor(ctx, pf, 1))
+		vol, err := archive.ReadRARVolume(r, size, opts)
 		if err != nil {
 			return volInfo{}, fmt.Errorf("stream: rar volume %d (%s): %w", k+1, pf.Name(), err)
 		}

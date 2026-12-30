@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -850,31 +852,829 @@ func TestPreviewReserve(t *testing.T) {
 	})
 }
 
-// Only the volumes that a play has looked at have a place that is known for sure.
+// newArchiveRig opens a film in posted volumes. The opening reads the headers of the
+// first two volumes and of the last one.
+func newArchiveRig(t *testing.T, film []byte, partSize int, vols [][]byte, name func(int) string) *fillRig {
+	t.Helper()
+	r := &fillRig{t: t, f: &fillFetcher{fakeFetcher: newFakeFetcher()}, data: film}
+	r.doc = postVolumes(t, r.f.fakeFetcher, partSize, vols, name)
+	r.open(t.TempDir())
+	r.play(0, 1)
+	return r
+}
+
+func (r *fillRig) play(off, n int64) {
+	r.t.Helper()
+	buf := make([]byte, n)
+	if got, err := r.src.ReadAtPrefetchContext(r.t.Context(), buf, off); int64(got) != n || err != nil || !bytes.Equal(buf, r.data[off:off+n]) {
+		r.t.Fatalf("a play from %d on: %d bytes, %v", off, got, err)
+	}
+	synctest.Wait()
+}
+
+// wantIDs compares what previews asked for, given as volume and part from 1 on.
+func (r *fillRig) wantIDs(name func(int) string, want ...[2]int) {
+	r.t.Helper()
+	var ids []string
+	for _, w := range want {
+		ids = append(ids, postID(name(w[0]-1), w[1]))
+	}
+	r.f.mu.Lock()
+	defer r.f.mu.Unlock()
+	if !slices.Equal(r.f.asked, ids) {
+		r.t.Errorf("asked for %v, want %v", r.f.asked, ids)
+	}
+	r.f.asked = nil
+}
+
+const (
+	volumeSize = 400_000
+	volumePart = 70_001 // six articles
+)
+
+func filmInRAR5(t *testing.T) *fillRig {
+	film := mkvBytes(21, 3_000_000)
+	vols := buildRAR(t, []archivetest.RARFile{{Name: "Film/Film.mkv", Data: film}}, archivetest.RAROptions{Version: 5, VolumeSize: volumeSize, NewNumbering: true})
+	return newArchiveRig(t, film, volumePart, vols, newStyle("Film"))
+}
+
+// Far ahead in an archive nobody has read the header of the volume yet. It costs one
+// more article, and that only once.
 func TestPreviewFillInArchives(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		r := &fillRig{t: t, f: &fillFetcher{fakeFetcher: newFakeFetcher()}, data: mkvBytes(21, 3_000_000)}
-		vols := buildRAR(t, []archivetest.RARFile{{Name: "Film/Film.mkv", Data: r.data}}, archivetest.RAROptions{Version: 5, VolumeSize: 400_000, NewNumbering: true})
-		r.doc = postVolumes(t, r.f.fakeFetcher, 70_001, vols, newStyle("Film"))
-		r.open(t.TempDir())
-		for _, off := range []int64{0, 390_000, 780_000} { // the beginning of three volumes
-			if _, err := r.src.ReadAtPrefetchContext(t.Context(), make([]byte, 20_000), off); err != nil {
-				t.Fatal(err)
+	film := mkvBytes(21, 3_000_000)
+	rar := func(version int) [][]byte {
+		return buildRAR(t, []archivetest.RARFile{{Name: "Film/Film.mkv", Data: film}}, archivetest.RAROptions{Version: version, VolumeSize: volumeSize, NewNumbering: true})
+	}
+	split := func(i int) string { return fmt.Sprintf("Film.7z.%03d", i+1) }
+	small := mkvBytes(22, 150*1500)
+	for _, tc := range []struct {
+		name  string
+		film  []byte
+		vols  [][]byte
+		part  int
+		style func(int) string
+		off   int64
+		first [][2]int // asked for by the first mark
+	}{
+		{"RAR 5", film, rar(5), volumePart, newStyle("Film"), 1_700_000, [][2]int{{5, 1}, {5, 2}, {5, 3}}},
+		{"RAR 4", film, rar(4), volumePart, newStyle("Film"), 1_700_000, [][2]int{{5, 1}, {5, 2}, {5, 3}}},
+		{"RAR 4, old names", film, rar(4), volumePart, oldStyle("Film"), 1_700_000, [][2]int{{5, 1}, {5, 2}, {5, 3}}},
+		{"7z", film, cut(archivetest.Build7zCopy([]archivetest.SevenZipFile{{Name: "Film.mkv", Data: film}}, false), volumeSize), volumePart, split, 1_700_000, [][2]int{{5, 1}, {5, 2}, {5, 3}}},
+		{"RAR 5 with longer headers from volume 129 on", small, buildRAR(t, []archivetest.RARFile{{Name: "Film.mkv", Data: small}}, archivetest.RAROptions{Version: 5, VolumeSize: 1600}), 700, newStyle("Film"), 200_000, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newArchiveRig(t, tc.film, tc.part, tc.vols, tc.style)
+				calls := r.f.totalCalls()
+				n := int64(tc.part)
+				if _, err := r.fill(tc.off, n); err != nil {
+					t.Fatal(err)
+				}
+				r.wantHeld(tc.off, n)
+				if r.f.totalCalls() != calls {
+					t.Error("articles went through ordinary reads")
+				}
+				if tc.first == nil {
+					return
+				}
+				r.wantIDs(tc.style, tc.first...)
+				if r.disk.HasIndexedSegment("film", r.src.plan.vols[4].cacheSlot(0)) {
+					t.Error("the header's article takes room in the previews' share")
+				}
+				// The same volume again, and one mark across two volumes.
+				if _, err := r.fill(tc.off+2*n, 10); err != nil {
+					t.Error(err)
+				}
+				r.wantIDs(tc.style, [2]int{5, 4})
+				edge := r.src.plan.layout().ext[2].inner
+				if _, err := r.fill(edge-10, 20); err != nil {
+					t.Error(err)
+				}
+				// The first article of volume 3 has bytes of the film too. Opening a 7z
+				// reads no header of the second volume.
+				if tc.name == "7z" {
+					r.wantIDs(tc.style, [2]int{2, 1}, [2]int{3, 1}, [2]int{2, 6})
+				} else {
+					r.wantIDs(tc.style, [2]int{3, 1}, [2]int{2, 6})
+				}
+				r.wantHeld(edge-10, 20)
+				r.play(0, int64(len(tc.film)))
+			})
+		})
+	}
+}
+
+// playState is all that a play goes by in an archive.
+type playState struct {
+	lay       *layout
+	info      []volInfo
+	verified  []bool
+	head      int
+	tail      int
+	gap       bool
+	rebuilds  bool
+	inspected int
+	pending   int
+	err       error
+	uniform   bool
+	sizes     []int64
+	names     []string
+	slots     []int
+	chains    [][3]any
+	pieces    []piece
+	reserve   []bool
+}
+
+func (r *fillRig) playState() playState {
+	p := r.src.plan
+	st := playState{pieces: p.heldPieces(0, p.size)}
+	for k, pf := range p.vols {
+		from, to, gap := p.unconfirmed(k)
+		st.chains = append(st.chains, [3]any{from, to, gap})
+		st.sizes, st.names, st.slots = append(st.sizes, pf.Size()), append(st.names, pf.Name()), append(st.slots, pf.numSlots())
+	}
+	for off := int64(0); off < p.size; off += 1000 {
+		st.reserve = append(st.reserve, r.src.PreviewReserve(off, min(off+1000, p.size)))
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st.lay, st.info, st.verified, st.head, st.tail = p.lay, slices.Clone(p.info), slices.Clone(p.verified), p.rarHead, p.rarTail
+	st.gap, st.rebuilds, st.inspected, st.pending, st.err, st.uniform = p.rarGap, p.exact != nil, len(p.exactInspected), len(p.pending), p.exactErr, p.uniformRAR
+	return st
+}
+
+// indexed is what the index of a play knows of a volume's articles.
+func (r *fillRig) indexed(vol int) (size bool, slots []int) {
+	pf := r.src.plan.vols[vol]
+	for i := range pf.numSlots() {
+		if pf.slotKnown(i) {
+			slots = append(slots, i)
+		}
+	}
+	return pf.SizeKnown(), slots
+}
+
+// What previews find out about an archive changes nothing for a play, whether it fits or
+// not: neither what it would read nor what counts as its reserve.
+func TestPreviewFillLeavesAPlaysStateAlone(t *testing.T) {
+	film := mkvBytes(23, 63_000)
+	even := []int{10_000, 10_000, 10_000, 10_000, 10_000, 10_000, 3_000}
+	odd := []int{10_000, 10_000, 5_000, 15_000, 10_000, 10_000, 3_000}
+	split := func(i int) string { return fmt.Sprintf("film.7z.%03d", i+1) }
+	seven := cut(archivetest.Build7zCopy([]archivetest.SevenZipFile{{Name: "film.mkv", Data: film}}, false), 10_000)
+	for _, tc := range []struct {
+		name   string
+		vols   [][]byte
+		style  func(int) string
+		change func(*core.ArticlePart)
+		fits   int // of the volumes 3 to 6
+	}{
+		{"RAR", buildIrregularRAR5("film.mkv", film, even), newStyle("film"), nil, 4},
+		{"RAR with other volumes", buildIrregularRAR5("film.mkv", film, odd), newStyle("film"), nil, 2},
+		{"7z", seven, split, nil, 4},
+		{"7z with other volumes", seven, split, func(p *core.ArticlePart) { p.FileSize++ }, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newArchiveRig(t, film, 3000, tc.vols, tc.style)
+				r.f.change = tc.change
+				before, fits := r.playState(), 0
+				if tc.change != nil {
+					r.f.change = func(p *core.ArticlePart) {
+						if p.Part == 1 {
+							tc.change(p)
+						}
+					}
+				}
+				for _, vol := range []int{5, 2, 4, 3} { // also from the end on, where a play's chain could grow
+					at := before.lay.ext[vol].inner + 4000
+					_, err := r.fill(at, 100)
+					if err == nil {
+						fits++
+						r.wantHeld(at, 100)
+						if r.src.PreviewReserve(at, at+100) {
+							t.Errorf("a play's reserve in volume %d", vol+1)
+						}
+					} else if !errors.Is(err, errors.ErrUnsupported) {
+						t.Error(err)
+					}
+				}
+				if fits != tc.fits {
+					t.Errorf("%d volumes fit, want %d", fits, tc.fits)
+				}
+				if after := r.playState(); !reflect.DeepEqual(after, before) {
+					t.Errorf("a play finds\n%+v\nnot\n%+v", after, before)
+				}
+			})
+		})
+	}
+}
+
+// A volume that is no good is read once. Only a play's own look or another layout makes
+// it worth a new one.
+func TestPreviewFillRemembersAVolume(t *testing.T) {
+	t.Run("until a play has read it", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r, name := filmInRAR5(t), newStyle("Film")
+			r.f.answer = func(context.Context, string) error { return core.ErrArticleMissing }
+			for range 3 {
+				if _, err := r.fill(1_700_000, 1000); !errors.Is(err, errors.ErrUnsupported) {
+					t.Error(err)
+				}
 			}
+			r.wantIDs(name, [2]int{5, 1})
+			r.f.answer = nil
+			r.play(1_700_000, 1000)
+			if _, err := r.fill(1_800_000, 1000); err != nil {
+				t.Error(err)
+			}
+			r.wantIDs(name, [2]int{5, 3})
+		})
+	})
+	t.Run("not when it was only for now", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r, name := filmInRAR5(t), newStyle("Film")
+			r.f.answer = func(context.Context, string) error { return core.ErrPreviewBusy }
+			if _, err := r.fill(1_700_000, 1000); !errors.Is(err, core.ErrPreviewBusy) {
+				t.Error(err)
+			}
+			r.f.answer = nil
+			if _, err := r.fill(1_700_000, 1000); err != nil {
+				t.Error(err)
+			}
+			r.wantIDs(name, [2]int{5, 1}, [2]int{5, 1}, [2]int{5, 2})
+		})
+	})
+	t.Run("not for another layout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			film, name := mkvBytes(23, 63_000), newStyle("film")
+			r := newArchiveRig(t, film, 3000, buildIrregularRAR5("film.mkv", film, []int{10_000, 10_000, 5_000, 15_000, 10_000, 10_000, 3_000}), name)
+			if _, err := r.fill(21_000, 100); !errors.Is(err, errors.ErrUnsupported) {
+				t.Error(err)
+			}
+			r.play(21_000, 100) // finds the same and reads all headers
+			if _, err := r.fill(30_000, 100); err != nil {
+				t.Error(err)
+			}
+			r.wantHeld(30_000, 100)
+			r.wantIDs(name, [2]int{3, 1}, [2]int{4, 2})
+		})
+	})
+}
+
+// The index of the plays learns only from articles that are on the disk. What the header
+// says stays with previews, whose later articles prove their place by it.
+func TestPreviewFillTeachesPlaysOnlyWhatIsHere(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, name := filmInRAR5(t), newStyle("Film")
+		at := r.src.plan.layout().ext[4].inner
+		lost := postID(name(4), 4)
+		r.f.answer = func(_ context.Context, id string) error {
+			if id == lost {
+				return core.ErrArticleMissing
+			}
+			return nil
+		}
+		if _, err := r.fill(at+3*volumePart, 1000); !errors.Is(err, errors.ErrUnsupported) {
+			t.Error(err)
+		}
+		r.wantIDs(name, [2]int{5, 1}, [2]int{5, 4})
+		if size, slots := r.indexed(4); size || len(slots) != 0 {
+			t.Errorf("size %v, articles %v known without one here", size, slots)
+		}
+		if _, err := r.fill(at+2*volumePart, 1000); err != nil {
+			t.Error(err)
+		}
+		r.wantIDs(name, [2]int{5, 3})
+		r.wantHeld(at+2*volumePart, 1000)
+		if size, slots := r.indexed(4); !size || !slices.Equal(slots, []int{2}) {
+			t.Errorf("size %v, articles %v known, want the one that is here", size, slots)
+		}
+		if _, err := r.fill(at, 1000); err != nil {
+			t.Error(err)
+		}
+		r.wantIDs(name, [2]int{5, 1}) // now its bytes are wanted
+		r.wantHeld(at, 1000)
+	})
+}
+
+// A header that only a preview has read rules out no repost of its article, whose range
+// can be another one.
+func TestPreviewFillRulesOutNoRepost(t *testing.T) {
+	for _, previews := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			film, name := mkvBytes(21, 3_000_000), newStyle("Film")
+			vols := buildRAR(t, []archivetest.RARFile{{Name: "Film/Film.mkv", Data: film}}, archivetest.RAROptions{Version: 5, VolumeSize: volumeSize, NewNumbering: true})
+			r, s := fromNews(t, film, volumePart, vols, name, func(f *fakeFetcher, doc []byte) []byte {
+				doc = withRepost(t, f, doc, name(4), 1, samePart)
+				a := f.articles[altID(name(4), 1)]
+				a.data, a.part.End = vols[4][:volumePart+1], volumePart+1 // split one byte later
+				f.articles[altID(name(4), 1)] = a
+				return doc
+			})
+			at := r.src.plan.layout().ext[4].inner + 4*volumePart
+			if previews {
+				s.SetMissing(true, postID(name(4), 5)) // nothing of the volume gets stored
+				if _, err := r.src.FillPreview(t.Context(), at, 1000); !errors.Is(err, errors.ErrUnsupported) {
+					t.Error(err)
+				}
+				s.SetMissing(false, postID(name(4), 5))
+				if s.BodyRequests(postID(name(4), 1)) != 1 {
+					t.Error("the preview has not read the header")
+				}
+			}
+			s.SetMissing(true, postID(name(4), 1))
+			r.play(at, 100_000)
+		})
+	}
+}
+
+// Previews know no password: a set that needs one for its headers gets nothing, and the
+// keys of the plays are left alone.
+func TestPreviewFillMakesNoKeys(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, name := filmInRAR5(t), newStyle("Film")
+		r.doc = passwordNZB(r.doc, "p\u0101ss\U0001F510word")
+		r.src.Close()
+		r.e.Close()
+		r.open(t.TempDir())
+		r.play(0, 1)
+		r.e.log = slog.New(slog.NewTextHandler(&r.log, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		a := r.f.articles[postID(name(4), 1)]
+		a.data = bytes.Clone(a.data)
+		copy(a.data, readFixture(t, "rar-encrypted/rar5-headerstrue-multitrue.part2.rar"))
+		r.f.articles[postID(name(4), 1)] = a
+		if _, err := r.fill(1_700_000, 1000); !errors.Is(err, errors.ErrUnsupported) {
+			t.Error(err)
+		}
+		r.wantIDs(name, [2]int{5, 1})
+		if !strings.Contains(r.log.String(), archive.ErrPasswordRequired.Error()) {
+			t.Errorf("it ended for another reason: %s", &r.log)
+		}
+		if n := reflect.ValueOf(&r.src.rel.rarPasswords).Elem().FieldByName("derivations").Uint(); n != 0 {
+			t.Errorf("%d keys were made", n)
+		}
+	})
+}
+
+// What a preview read counts for the layout it began with, and for no other.
+func TestPreviewVolumesBelongToALayout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := filmInRAR5(t).src.plan
+		look := func() *previewVolume {
+			_, unread, _ := p.previewPieces(1_700_000, 1_700_100)
+			return unread
+		}
+		v, first, bad := *look(), p.lay, p.info[4]
+		bad.dataOff++
+		again := *first
+		p.lay = &again
+		if p.rememberPreview(v, p.info[4], new(volumeStart)) || look() == nil {
+			t.Error("a header compared with the layout before")
+		}
+		p.lay, p.exactErr = first, ErrCorrupt
+		if p.rememberPreview(v, p.info[4], new(volumeStart)) {
+			t.Error("a header of an archive that is no good")
+		}
+		if pieces, unread, err := p.previewPieces(0, 100); len(pieces) != 0 || unread != nil || !errors.Is(err, errors.ErrUnsupported) {
+			t.Errorf("places in an archive that is no good: %v, %v, %v", pieces, unread, err)
+		}
+		p.exactErr = nil
+		if look() == nil {
+			t.Error("one of the two was kept")
+		}
+		for _, fits := range []bool{true, false} {
+			info := p.info[4]
+			if !fits {
+				info = bad
+			}
+			if p.rememberPreview(v, info, new(volumeStart)) != fits || look() != nil {
+				t.Errorf("fits: not %v, or not kept", fits)
+			}
+			p.lay = &again
+			if look() == nil {
+				t.Error("kept for another layout")
+			}
+			p.lay = first
+		}
+
+		// While a play reads all headers, only what is proven for plays has a place. Its
+		// own look at one volume is as good as a preview's otherwise.
+		for _, own := range []bool{false, true} {
+			p.previews, p.verified[4] = previewVolumes{}, own
+			if !own {
+				p.rememberPreview(v, p.info[4], new(volumeStart))
+			}
+			if pieces, unread, err := p.previewPieces(1_700_000, 1_700_100); len(pieces) != 1 || unread != nil || err != nil {
+				t.Errorf("own look %v: %v, %v, %v", own, pieces, unread, err)
+			}
+			p.exact = make(chan struct{})
+			if pieces, unread, err := p.previewPieces(1_700_000, 1_700_100); len(pieces) != 0 || unread != nil || core.SourceRetryAt(err).IsZero() {
+				t.Errorf("own look %v, meanwhile: %v, %v, %v", own, pieces, unread, err)
+			}
+			if pieces, _, err := p.previewPieces(0, 100); len(pieces) != 1 || err != nil {
+				t.Errorf("a proven place meanwhile: %v, %v", pieces, err)
+			}
+			p.exact = nil
+		}
+	})
+}
+
+// While a play reads all headers, a preview comes back later.
+func TestPreviewFillWaitsForAPlaysHeaders(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		film, name := mkvBytes(23, 63_000), newStyle("film")
+		r := newArchiveRig(t, film, 3000, buildIrregularRAR5("film.mkv", film, []int{10_000, 10_000, 14_000, 14_000, 12_000, 3_000}), name)
+		if _, err := r.fill(44_000, 100); !errors.Is(err, errors.ErrUnsupported) {
+			t.Error(err)
+		}
+		r.f.fakeFetcher.mu.Lock()
+		r.f.latency = 10 * time.Second
+		r.f.fakeFetcher.mu.Unlock()
+		done := make(chan error, 1)
+		go func() {
+			_, err := r.src.ReadAtContext(t.Context(), make([]byte, 100), 44_000)
+			done <- err
+		}()
+		synctest.Wait()
+		if _, err := r.fill(44_000, 100); core.SourceRetryAt(err).IsZero() {
+			t.Error(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
 		}
 		synctest.Wait()
-		calls := r.f.totalCalls()
-		if cost, err := r.fill(550_000, 100_000); err != nil || cost.Requests < 2 {
-			t.Errorf("a volume that is known: %+v, %v", cost, err)
+		if _, err := r.fill(55_000, 100); err != nil {
+			t.Error(err)
 		}
-		r.wantHeld(550_000, 100_000)
-		n := len(r.f.asked)
-		if _, err := r.fill(2_000_000, 100_000); !errors.Is(err, errors.ErrUnsupported) {
-			t.Errorf("one that is not: %v", err)
+		r.wantHeld(55_000, 100)
+		r.wantIDs(name, [2]int{5, 3})
+	})
+}
+
+// fromNews opens the posted volumes with the real fetcher.
+func fromNews(t *testing.T, film []byte, partSize int, vols [][]byte, name func(int) string, change func(*fakeFetcher, []byte) []byte) (*fillRig, *nntptest.Server) {
+	t.Helper()
+	s := nntptest.Start(t, nntptest.Options{Pipe: true, Latency: 20 * time.Millisecond})
+	r := &fillRig{t: t, f: &fillFetcher{fakeFetcher: newFakeFetcher()}, data: film}
+	r.doc = postVolumes(t, r.f.fakeFetcher, partSize, vols, name)
+	if change != nil {
+		r.doc = change(r.f.fakeFetcher, r.doc)
+	}
+	for id, a := range r.f.articles {
+		if _, err := s.AddYenc(id, a.data, yenc.EncodeOptions{Name: a.part.Name, FileSize: a.part.FileSize, Part: a.part.Part, Total: a.part.Total, Begin: a.part.Begin}); err != nil {
+			t.Fatal(err)
 		}
-		if len(r.f.asked) != n || r.f.totalCalls() != calls {
-			t.Error("something was asked for")
+	}
+	news := usenet.New([]config.UsenetProvider{s.Provider("p", 8)}, usenet.Options{DialContext: s.Dial, Logger: slog.New(slog.DiscardHandler)})
+	t.Cleanup(func() { news.Close() })
+	r.e = newTestEngine(t, news, openDisk(t, t.TempDir()), Options{HotBufferBytes: 1 << 20, ReadAheadMin: 1, ReadAheadMax: 1, FillPreviews: true})
+	r.src = openSource(t, r.e, "film", r.doc).(*source)
+	r.play(0, 1)
+	return r, s
+}
+
+// A preview reads a header while a play finds out that the archive does not add up. What
+// the preview brings back must not make the old places good.
+func TestPreviewFillDuringAPlaysBadArchive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		film, name := mkvBytes(23, 63_000), newStyle("film")
+		extra := archivetest.RAR5Block(9, 4, nil, nil, false, 0) // a block that readers skip
+		more := len(extra)
+		vols := buildIrregularRAR5("film.mkv", film, []int{10_000, 10_000, 10_000, 10_000, 10_000, 10_000, 3_000})
+		other := buildIrregularRAR5("film.mkv", film, []int{10_000, 10_000, 10_000 - more, 10_000 + more, 10_000, 10_000, 3_000})
+		vols[2] = slices.Insert(other[2], len(archivetest.RAR5Signature)+len(archivetest.RAR5MainHeader(true, 2, false)), extra...)
+		r, s := fromNews(t, film, 3000, vols, name, nil)
+		var first atomic.Bool
+		s.SetFault(func(cmd, arg string) (f nntptest.Fault) {
+			if cmd == "BODY" && arg == postID(name(2), 1) && first.CompareAndSwap(false, true) {
+				f.Delay = 400 * time.Millisecond
+			}
+			return f
+		})
+		done := make(chan error, 1)
+		go func() {
+			_, err := r.src.FillPreview(t.Context(), 21_000, 100)
+			done <- err
+		}()
+		time.Sleep(100 * time.Millisecond)
+		if !first.Load() {
+			t.Fatal("the preview asks for nothing")
 		}
+		buf := make([]byte, 100)
+		if n, err := r.src.ReadAtContext(t.Context(), buf, 21_000); err == nil {
+			t.Fatalf("%d bytes from an archive that does not add up", n)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("the preview was faster: %v", err)
+		default:
+		}
+		if err := <-done; !errors.Is(err, errors.ErrUnsupported) {
+			t.Errorf("the preview: %v", err)
+		}
+		for _, off := range []int64{21_000, 31_000, 51_000} {
+			if n, err := r.src.ReadAtContext(t.Context(), buf, off); err == nil {
+				t.Errorf("%d bytes at %d, right: %v", n, off, bytes.Equal(buf, film[off:off+100]))
+			}
+			if n := r.src.HeldFrom(off, 100); n != 0 {
+				t.Errorf("%d bytes for previews at %d", n, off)
+			}
+		}
+	})
+}
+
+// A jump reads the headers from the nearer end. A preview near the other end must not
+// turn it round, to a volume that is not to be had.
+func TestPreviewFillLeavesAJumpItsWay(t *testing.T) {
+	for _, previews := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			film, name := mkvBytes(21, 3_000_000), newStyle("Film")
+			vols := buildRAR(t, []archivetest.RARFile{{Name: "Film/Film.mkv", Data: film}}, archivetest.RAROptions{Version: 5, VolumeSize: volumeSize, NewNumbering: true})
+			if len(vols) != 8 {
+				t.Fatalf("%d volumes", len(vols))
+			}
+			r, s := fromNews(t, film, volumePart, vols, name, nil)
+			lay := r.src.plan.layout()
+			if previews {
+				if _, err := r.src.FillPreview(t.Context(), lay.ext[6].inner+100_000, 1000); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.SetMissing(true, postID(name(5), 1))
+			r.play(lay.ext[4].inner+100_000, 1000)
+			for k, want := range []int{2: 1, 1, 1, 0} {
+				if k >= 2 && s.BodyRequests(postID(name(k), 1)) != want {
+					t.Errorf("previews %v: the header of volume %d was read %d times", previews, k+1, s.BodyRequests(postID(name(k), 1)))
+				}
+			}
+		})
+	}
+}
+
+// What a header says goes before what was calculated. A preview ends there, and a play
+// finds everything as without one.
+func TestPreviewFillWithVolumesOfOtherSizes(t *testing.T) {
+	film := mkvBytes(23, 63_000)
+	extra := archivetest.RAR5Block(9, 4, nil, nil, false, 0) // a block that readers skip
+	more := len(extra)
+	for _, tc := range []struct {
+		name  string
+		packs []int
+		off   int64
+		asked [][2]int
+		reads bool
+	}{
+		{"the volume is shorter", []int{10_000, 10_000, 5_000, 15_000, 10_000, 10_000, 3_000}, 21_000, [][2]int{{3, 1}}, false},
+		{"the volume is longer", []int{10_000, 10_000, 5_000, 15_000, 10_000, 10_000, 3_000}, 31_000, [][2]int{{4, 1}}, false},
+		{"others before it are, and it evens out", []int{10_000, 10_000, 5_000, 15_000, 10_000, 10_000, 3_000}, 44_000, [][2]int{{5, 1}, {5, 2}}, true},
+		{"as long, but its header is longer", []int{10_000, 10_000, 10_000 - more, 10_000 + more, 10_000, 10_000, 3_000}, 21_000, [][2]int{{3, 1}}, false},
+		{"the sum is another one", []int{10_000, 10_000, 14_000, 14_000, 12_000, 3_000}, 44_000, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				vols := buildIrregularRAR5("film.mkv", film, tc.packs)
+				if tc.packs[2] == 10_000-more {
+					vols[2] = slices.Insert(vols[2], len(archivetest.RAR5Signature)+len(archivetest.RAR5MainHeader(true, 2, false)), extra...)
+				}
+				r := newArchiveRig(t, film, 3000, vols, newStyle("film"))
+				p := r.src.plan
+				lay := p.layout()
+				if _, err := r.fill(tc.off, 100); (err == nil) != tc.reads || err != nil && !errors.Is(err, errors.ErrUnsupported) {
+					t.Errorf("%v", err)
+				}
+				r.wantIDs(newStyle("film"), tc.asked...)
+				if !tc.reads && len(r.disk.offers) != 0 {
+					t.Error("something was stored")
+				}
+				if p.layout() != lay || p.exactErr != nil || len(p.exactInspected) != 0 {
+					t.Error("the preview changed the layout")
+				}
+				if !tc.reads && tc.asked != nil && p.verified[tc.asked[0][0]-1] {
+					t.Error("the volume counts as checked")
+				}
+				buf := make([]byte, len(film))
+				if n, err := r.src.ReadAtContext(t.Context(), buf, 0); n != len(buf) || err != nil && err != io.EOF || !bytes.Equal(buf, film) {
+					t.Errorf("a play: %d bytes, %v", n, err)
+				}
+			})
+		})
+	}
+}
+
+// Nothing is taken from a volume whose first article is no good.
+func TestPreviewFillNeedsAGoodHeader(t *testing.T) {
+	change := func(change func(*core.ArticlePart)) func(*fillRig) {
+		return func(r *fillRig) { r.f.change = change }
+	}
+	id := postID(newStyle("Film")(4), 1)
+	for _, tc := range []struct {
+		name   string
+		before func(*fillRig)
+	}{
+		{"missing", func(r *fillRig) {
+			r.f.answer = func(context.Context, string) error { return core.ErrArticleMissing }
+		}},
+		{"of another part", change(func(p *core.ArticlePart) { p.Part = 2 })},
+		{"of a longer file", change(func(p *core.ArticlePart) { p.FileSize++ })},
+		{"of a post with more parts", change(func(p *core.ArticlePart) { p.Total++ })},
+		{"with another name", change(func(p *core.ArticlePart) { p.Name = "other.rar" })},
+		{"without a checksum", change(func(p *core.ArticlePart) { p.CRCChecked = false })},
+		{"from further on", change(func(p *core.ArticlePart) { p.Begin++; p.End++ })},
+		{"a damaged header", func(r *fillRig) { r.f.articles[id].data[30] ^= 1 }},
+		{"another volume", func(r *fillRig) {
+			a := r.f.articles[id]
+			a.data = r.f.articles[postID(newStyle("Film")(3), 1)].data
+			r.f.articles[id] = a
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := filmInRAR5(t)
+				tc.before(r)
+				if _, err := r.fill(1_700_000, 1000); !errors.Is(err, errors.ErrUnsupported) {
+					t.Errorf("%v", err)
+				}
+				r.wantIDs(newStyle("Film"), [2]int{5, 1})
+				if r.src.plan.vols[4].SizeKnown() || len(r.disk.offers) != 0 || r.src.plan.verified[4] || r.src.plan.exactErr != nil {
+					t.Error("it left something behind")
+				}
+			})
+		})
+	}
+}
+
+// The header's article is read once: not at all if it is here, and not a second time if
+// the film's bytes in it are wanted.
+func TestPreviewFillReadsAHeaderOnce(t *testing.T) {
+	name := newStyle("Film")
+	at := func(r *fillRig, vol int) int64 { return r.src.plan.layout().ext[vol-1].inner }
+	t.Run("its bytes are wanted", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := filmInRAR5(t)
+			if cost, err := r.fill(at(r, 5), 1000); err != nil || cost.Requests != 1 {
+				t.Errorf("%+v, %v", cost, err)
+			}
+			r.wantIDs(name, [2]int{5, 1})
+			r.wantHeld(at(r, 5), 1000)
+		})
+	})
+	t.Run("the share is full", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := filmInRAR5(t)
+			r.disk.Unpin("film", "playback:live")
+			if _, err := r.fill(at(r, 5), 1000); !errors.Is(err, core.ErrPreviewBusy) {
+				t.Errorf("%v", err)
+			}
+			r.wantIDs(name)
+		})
+	})
+	put := func(r *fillRig, change func(*segData)) {
+		first := r.src.plan.vols[4]
+		a := r.f.articles[postID(name(4), 1)]
+		seg, err := r.e.normalize(first, 0, a.data, a.part)
+		if err != nil {
+			t.Fatal(err)
+		}
+		change(seg)
+		if err := r.disk.Put("film", first.cacheSlot(0), encodeSegment(seg)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("it is on the disk", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := filmInRAR5(t)
+			put(r, func(*segData) {})
+			if _, err := r.fill(1_700_000, 1000); err != nil {
+				t.Error(err)
+			}
+			r.wantIDs(name, [2]int{5, 2})
+			r.wantHeld(1_700_000, 1000)
+		})
+	})
+	t.Run("it is on the disk, which fails for a moment", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := filmInRAR5(t)
+			put(r, func(*segData) {})
+			r.disk.unread = core.ErrPreviewBusy
+			if _, err := r.fill(1_700_000, 1000); !errors.Is(err, core.ErrPreviewBusy) {
+				t.Errorf("%v", err)
+			}
+			r.disk.unread = nil
+			if _, err := r.fill(1_700_000, 1000); err != nil {
+				t.Error(err)
+			}
+			r.wantIDs(name, [2]int{5, 2})
+		})
+	})
+	t.Run("it is on the disk, which never gives it", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := filmInRAR5(t)
+			put(r, func(*segData) {})
+			r.disk.unread = core.ErrPreviewBusy
+			for range previewReadTries {
+				if _, err := r.fill(1_700_000, 1000); !errors.Is(err, core.ErrPreviewBusy) {
+					t.Errorf("%v", err)
+				}
+			}
+			looks := r.disk.looks.Load()
+			for _, off := range []int64{1_700_000, 1_800_000} {
+				if _, err := r.fill(off, 1000); !errors.Is(err, errors.ErrUnsupported) {
+					t.Errorf("given up: %v", err)
+				}
+			}
+			if n := r.disk.looks.Load() - looks; n != 0 {
+				t.Errorf("%d more reads", n)
+			}
+			r.disk.unread = nil
+			if _, err := r.fill(1_300_000, 1000); err != nil {
+				t.Errorf("another volume: %v", err)
+			}
+			// It was only this play.
+			r.src.Close()
+			r.src = openSource(t, r.e, "film", r.doc).(*source)
+			if _, err := r.fill(1_700_000, 1000); err != nil {
+				t.Errorf("the next play: %v", err)
+			}
+			r.wantIDs(name, [2]int{4, 1}, [2]int{4, 2}, [2]int{5, 2})
+		})
+	})
+	t.Run("it is on the disk and the share is full", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := filmInRAR5(t)
+			put(r, func(*segData) {})
+			r.disk.Unpin("film", "playback:live")
+			if _, err := r.fill(at(r, 5), 1000); err != nil {
+				t.Error(err)
+			}
+			if r.wantIDs(name); len(r.disk.offers) != 0 {
+				t.Error("it was stored again")
+			}
+			r.wantHeld(at(r, 5), 1000)
+		})
+	})
+	for what, change := range map[string]func(*segData){
+		"another name":    func(seg *segData) { seg.name = "other.rar" },
+		"no name":         func(seg *segData) { seg.name = "" },
+		"another size":    func(seg *segData) { seg.fileSize++ },
+		"other parts":     func(seg *segData) { seg.total++ },
+		"a guessed place": func(seg *segData) { seg.rangeExact = false },
+	} {
+		t.Run("on the disk with "+what, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := filmInRAR5(t)
+				put(r, change)
+				if _, err := r.fill(1_700_000, 1000); !errors.Is(err, errors.ErrUnsupported) {
+					t.Errorf("%v", err)
+				}
+				r.wantIDs(name)
+			})
+		})
+	}
+	t.Run("a play is loading it", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r := filmInRAR5(t)
+			r.f.fakeFetcher.mu.Lock()
+			r.f.latency = time.Minute
+			r.f.fakeFetcher.mu.Unlock()
+			go func() { _, _ = r.src.ReadAtPrefetchContext(t.Context(), make([]byte, 10), at(r, 5)) }()
+			synctest.Wait()
+			if _, err := r.fill(1_700_000, 1000); core.SourceRetryAt(err).IsZero() {
+				t.Errorf("%v", err)
+			}
+			r.wantIDs(name)
+			time.Sleep(2 * time.Minute)
+			if _, err := r.fill(1_700_000, 1000); err != nil {
+				t.Error(err)
+			}
+			r.wantIDs(name, [2]int{5, 2})
+		})
+	})
+}
+
+// A play neither waits for a preview's header nor hears how it ended.
+func TestPreviewFillOfAHeaderHoldsUpNobody(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := filmInRAR5(t)
+		let := make(chan struct{})
+		r.f.answer = func(context.Context, string) error { <-let; return core.ErrArticleMissing }
+		done := make(chan error, 1)
+		go func() {
+			_, err := r.fill(1_700_000, 1000)
+			done <- err
+		}()
+		time.Sleep(previewGap)
+		synctest.Wait()
+		started := time.Now()
+		r.play(1_700_000, 1000)
+		if took := time.Since(started); took != 0 {
+			t.Errorf("the play took %v", took)
+		}
+		close(let)
+		if err := <-done; err != nil {
+			t.Error(err) // the play has found it out itself by now
+		}
+		r.play(0, int64(len(r.data)))
 	})
 }
 

@@ -1,6 +1,8 @@
 package stream
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -33,6 +36,10 @@ const (
 	// not give, as often as an article that does not come.
 	previewReadTries = 5
 )
+
+// errPreviewUnread says that the disk failed too often. It ends a mark, but says nothing
+// about the file.
+var errPreviewUnread = fmt.Errorf("the disk does not give the article: %w", errors.ErrUnsupported)
 
 var _ interface {
 	core.PreviewSource
@@ -101,9 +108,9 @@ func (a *archiveVolumesSource) PreviewService() string {
 	return a.vols[0].PreviewService()
 }
 
-// PreviewReserve implements core.PreviewSource.
+// PreviewReserve implements core.PreviewSource. It is about what the play will read.
 func (s *source) PreviewReserve(from, end int64) bool {
-	return from >= 0 && end > from && s.HeldFrom(from, end-from) == end-from
+	return from >= 0 && end > from && s.heldFrom(from, end-from, true) == end-from
 }
 
 // DeliveredToPlay implements core.PreviewDelivery.
@@ -166,7 +173,7 @@ func (e *Engine) mayAskPreview(ctx context.Context) error {
 }
 
 // FillPreview implements core.PreviewFiller for videos that lie in the posted articles
-// as they are, and for the parts of an archive whose place is known for sure.
+// as they are, also inside an archive.
 func (s *source) FillPreview(ctx context.Context, off, length int64) (cost core.PreviewCost, err error) {
 	e := s.e
 	fetcher, canFetch := e.fetcher.(previewFetcher)
@@ -189,18 +196,19 @@ func (s *source) FillPreview(ctx context.Context, off, length int64) (cost core.
 		return cost, core.PreviewGapUntil(next)
 	}
 	length = min(length, s.plan.size-off)
-	pieces, known := s.plan.heldPieces(off, off+length), int64(0)
-	for _, pc := range pieces {
-		known += pc.n
-	}
-	if known < length {
-		// Its place shows only when a play has looked at the volumes before it.
-		return cost, errors.ErrUnsupported
-	}
 	ctx = core.WithReadOrigin(ctx, "preview.fill", "thumbnails ahead of time")
 	fill := previewFill{s, fetcher, cache, &cost}
+	pieces, unread, err := s.plan.previewPieces(off, off+length)
+	for ; unread != nil; pieces, unread, err = s.plan.previewPieces(off, off+length) {
+		if err := fill.volume(ctx, *unread); err != nil {
+			return cost, err
+		}
+	}
+	if err != nil {
+		return cost, err
+	}
 	for _, pc := range pieces {
-		if err := fill.piece(ctx, s.plan.vols[pc.vol], pc.off, pc.off+pc.n); err != nil {
+		if err := fill.piece(ctx, previewFile{s.plan.vols[pc.vol], s.plan.previewIndex(pc.vol)}, pc.off, pc.off+pc.n); err != nil {
 			return cost, err
 		}
 	}
@@ -214,17 +222,88 @@ type previewFill struct {
 	cost    *core.PreviewCost
 }
 
+// previewFile is a posted file with the index of the plays and the one that places a
+// preview's articles, mostly the same. The plays' learns only what is on the disk.
+type previewFile struct {
+	*postedFile
+	view *postedFile
+}
+
+// learn teaches the index an article that is on the disk. What a play has found out stays:
+// its article can be another one of the same place.
+func (f previewFill) learn(pf previewFile, slot int, seg *segData) {
+	pf.learnNew(slot, seg)
+	f.rel.notePartSize(pf.postedFile)
+	if pf.view != pf.postedFile {
+		begin, end, _ := pf.rangeOf(slot)
+		pf.view.learn(slot, begin, end, seg.fileSize, seg.total)
+	}
+}
+
+// volume reads the header of an archive volume by a play's check and keeps for other
+// previews what it says about the layout. An error is only for now. It has no password:
+// a set with encrypted headers needs a key, and plays share theirs.
+func (f previewFill) volume(ctx context.Context, v previewVolume) error {
+	pf := f.plan.vols[v.vol]
+	seg, stored, err := f.first(ctx, pf, v.at)
+	var actual volInfo
+	if err == nil {
+		opts := &archive.RAROptions{Context: ctx, MaxFiles: 1, SizeEstimated: !pf.SizeKnown()}
+		if actual, err = f.plan.inspectFrom(bytes.NewReader(seg.data), opts, v.vol); err != nil {
+			err = cmp.Or(ctx.Err(), fmt.Errorf("%w: %w", errors.ErrUnsupported, err))
+		}
+	}
+	switch {
+	case errors.Is(err, errors.ErrUnsupported) && !errors.Is(err, errPreviewUnread):
+		f.e.log.Debug("no thumbnails from an archive volume", "volume", v.vol, "err", err)
+		f.plan.rememberPreview(v, volInfo{}, nil)
+		return nil
+	case err != nil:
+		return err
+	case !f.plan.rememberPreview(v, actual, &volumeStart{seg.end(), seg.fileSize, seg.total}), stored, v.at >= seg.end():
+		return nil // no good, here, or not worth its room in the previews' share
+	}
+	return f.keep(ctx, previewFile{pf, pf}, 0, seg)
+}
+
+// first returns the first article of a volume, of which at is wanted, and whether it was
+// on the disk. Wherever it comes from, it has to prove its place.
+func (f previewFill) first(ctx context.Context, pf *postedFile, at int64) (seg *segData, stored bool, err error) {
+	seg, err = f.record(ctx, pf, 0)
+	if err != nil {
+		return nil, false, err
+	}
+	if stored = seg != nil; !stored {
+		if f.e.onItsWay(f.rel, pf, 0, f.releaseID) {
+			return nil, false, core.PreviewLoading(time.Now())
+		}
+		if pf.locate(at) == 0 {
+			if err := f.room(pf, 0); err != nil {
+				return nil, false, err
+			}
+		}
+		if seg, err = f.load(ctx, previewFile{pf, pf}, 0, pf.provesStart); err != nil {
+			return nil, false, err
+		}
+	}
+	if !seg.rangeExact ||
+		!pf.provesStart(core.ArticlePart{Part: 1, Total: seg.total, FileSize: seg.fileSize, Begin: seg.begin + 1, End: seg.end(), Name: seg.name}) {
+		return nil, false, errors.ErrUnsupported
+	}
+	return seg, stored, nil
+}
+
 // piece brings [from, end) of a posted file to the disk, one article after the other.
-func (f previewFill) piece(ctx context.Context, pf *postedFile, from, end int64) error {
+func (f previewFill) piece(ctx context.Context, pf previewFile, from, end int64) error {
 	for looks := 0; from < end; {
-		slot := pf.locate(from)
+		slot := pf.view.locate(from)
 		here, err := f.look(ctx, pf, slot)
 		if err != nil {
 			return err
 		}
-		if !here && f.e.onItsWay(f.rel, pf, slot, f.releaseID) {
+		if !here && f.e.onItsWay(f.rel, pf.postedFile, slot, f.releaseID) {
 			// Its range may be an estimate. The caller looks again anyway.
-			if _, until, _ := pf.rangeOf(slot); until > from {
+			if _, until, _ := pf.view.rangeOf(slot); until > from {
 				from = until
 				continue
 			}
@@ -236,7 +315,7 @@ func (f previewFill) piece(ctx context.Context, pf *postedFile, from, end int64)
 			}
 		}
 		// Now the range is known, and with it where the next article begins.
-		if begin, until, exact := pf.rangeOf(slot); exact && begin <= from && until > from {
+		if begin, until, exact := pf.view.rangeOf(slot); exact && begin <= from && until > from {
 			from = until
 		} else if looks++; looks > previewLooks {
 			return errors.ErrUnsupported
@@ -246,27 +325,38 @@ func (f previewFill) piece(ctx context.Context, pf *postedFile, from, end int64)
 }
 
 // look reports whether the article of a slot is on the disk, with its range known. After
-// a restart both have to be read from its record first. A record that is no good keeps
-// its slot: no picture can be made here.
-func (f previewFill) look(ctx context.Context, pf *postedFile, slot int) (here bool, err error) {
+// a restart both have to be read from its record first.
+func (f previewFill) look(ctx context.Context, pf previewFile, slot int) (here bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	key := pf.cacheSlot(slot)
-	if pf.slotKnown(slot) && f.cache.HasIndexedSegment(f.releaseID, key) {
+	if pf.slotKnown(slot) && pf.view.slotKnown(slot) && f.cache.HasIndexedSegment(f.releaseID, pf.cacheSlot(slot)) {
 		return true, nil
 	}
+	seg, err := f.record(ctx, pf.view, slot)
+	if seg == nil {
+		return false, err
+	}
+	f.learn(pf, slot, seg)
+	return true, nil
+}
+
+// record reads the article of a slot from the disk, nil if it isn't there. A record that
+// is no good keeps its slot: no picture can be made here.
+func (f previewFill) record(ctx context.Context, pf *postedFile, slot int) (*segData, error) {
 	done, err := f.e.diskTurns.take(ctx, diskOther)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer done()
 	if f.e.disk.unused() {
-		return false, core.ErrNotAvailable
+		return nil, core.ErrNotAvailable
 	}
+	key := pf.cacheSlot(slot)
 	if f.unreadPreviews[key] >= previewReadTries {
-		return false, errors.ErrUnsupported
+		return nil, errPreviewUnread
 	}
+	here := false
 	seg, ok := decodeHeldSegment(func(slot int) ([]byte, bool) {
 		var b []byte
 		b, err = f.cache.ReadPreviewSegment(f.releaseID, slot)
@@ -279,27 +369,15 @@ func (f previewFill) look(ctx context.Context, pf *postedFile, slot int) (here b
 		}
 		f.unreadPreviews[key]++
 	}
-	if err != nil {
-		return false, err
+	switch {
+	case err != nil:
+		return nil, err
+	case !ok && !here:
+		return nil, nil
+	case !ok, seg.repairedSpan, seg.untrustedMeta: // the index can't learn a place from it
+		return nil, errors.ErrUnsupported
 	}
-	if !ok {
-		if here {
-			err = errors.ErrUnsupported
-		}
-		return false, err
-	}
-	if seg.repairedSpan || seg.untrustedMeta {
-		return false, errors.ErrUnsupported // the index can't learn a place from it
-	}
-	f.learn(pf, slot, seg)
-	return true, nil
-}
-
-// learn teaches the index an article that is on the disk. What a play has found out stays:
-// its article can be another one of the same place.
-func (f previewFill) learn(pf *postedFile, slot int, seg *segData) {
-	pf.learnNew(slot, seg)
-	f.rel.notePartSize(pf)
+	return seg, nil
 }
 
 // onItsWay reports whether somebody else fetches the article of a slot, writes it or has
@@ -337,32 +415,46 @@ func (f previewFill) elsewhere(ctx context.Context, pf *postedFile, slot int) *s
 
 // fetch brings one article to the previews' share, in the format of any other one. The
 // index learns its range only from a header that fits the slot.
-func (f previewFill) fetch(ctx context.Context, pf *postedFile, slot int) error {
+func (f previewFill) fetch(ctx context.Context, pf previewFile, slot int) error {
+	if err := f.room(pf.view, slot); err != nil {
+		return err
+	}
+	seg, err := f.load(ctx, pf, slot, func(part core.ArticlePart) bool { return pf.view.provesPlace(slot, part) })
+	if err != nil {
+		return err
+	}
+	return f.keep(ctx, pf, slot, seg)
+}
+
+func (f previewFill) room(pf *postedFile, slot int) error {
+	begin, end, _ := pf.rangeOf(slot)
+	return f.cache.PreviewRoom(f.releaseID, previewTag, end-begin+1<<10)
+}
+
+// load returns one article whose header proves its place in the file. From a news server
+// it comes by PreviewArticle.
+func (f previewFill) load(ctx context.Context, pf previewFile, slot int, proves func(core.ArticlePart) bool) (*segData, error) {
 	e := f.e
 	id := pf.msgID(slot)
 	if id == "" {
-		return errors.ErrUnsupported
+		return nil, errors.ErrUnsupported
 	}
 	if err := e.mayAskPreview(ctx); err != nil {
-		return err
+		return nil, err
 	}
-	begin, end, _ := pf.rangeOf(slot)
-	if err := f.cache.PreviewRoom(f.releaseID, previewTag, end-begin+1<<10); err != nil {
-		return err
-	}
-	if seg := f.elsewhere(ctx, pf, slot); seg != nil {
-		return f.keep(ctx, pf, slot, seg)
+	if seg := f.elsewhere(ctx, pf.postedFile, slot); seg != nil {
+		return seg, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	data, part, cost, err := f.fetcher.PreviewArticle(core.WithArticlePartValidator(ctx, func(_ []byte, part core.ArticlePart) error {
-		if !pf.provesPlace(slot, part) {
+		if !proves(part) {
 			return errors.New("stream: the article does not prove its place in the file")
 		}
 		return nil
 	}), id, pf.groups, func() error {
-		if f.cache.HasIndexedSegment(f.releaseID, pf.cacheSlot(slot)) || e.onItsWay(f.rel, pf, slot, f.releaseID) {
+		if f.cache.HasIndexedSegment(f.releaseID, pf.cacheSlot(slot)) || e.onItsWay(f.rel, pf.postedFile, slot, f.releaseID) {
 			return core.PreviewLoading(time.Now()) // a play was faster
 		}
 		return e.mayAskPreview(ctx)
@@ -376,21 +468,21 @@ func (f previewFill) fetch(ctx context.Context, pf *postedFile, slot int) error 
 	}
 	switch {
 	case ctx.Err() != nil && err != nil:
-		return ctx.Err()
+		return nil, ctx.Err()
 	case errors.Is(err, core.ErrArticleMissing), errors.Is(err, core.ErrArticleCorrupt):
-		return fmt.Errorf("%w: %w", errors.ErrUnsupported, err)
+		return nil, fmt.Errorf("%w: %w", errors.ErrUnsupported, err)
 	case err != nil:
-		return err
+		return nil, err
 	}
-	seg, err := e.normalize(pf, slot, data, part)
+	seg, err := e.normalize(pf.view, slot, data, part)
 	if err != nil || !seg.rangeExact || !seg.crcChecked {
-		return errors.ErrUnsupported
+		return nil, errors.ErrUnsupported
 	}
 	seg.tag(id)
-	return f.keep(ctx, pf, slot, seg)
+	return seg, nil
 }
 
-func (f previewFill) keep(ctx context.Context, pf *postedFile, slot int, seg *segData) error {
+func (f previewFill) keep(ctx context.Context, pf previewFile, slot int, seg *segData) error {
 	err := f.store(ctx, pf.cacheSlot(slot), seg)
 	if errors.Is(err, core.ErrPreviewTaken) {
 		// A play has stored one meanwhile, maybe a repost with another range.

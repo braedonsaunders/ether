@@ -374,5 +374,8 @@ func TestHeldReadWhileAnArchiveIsResolved(t *testing.T) {
 		if got := p.heldPieces(1_200_000, 1_300_000); len(got) != 0 && !slices.Equal(got, want) {
 			t.Fatalf("a guess or a marker was taken for the video: %+v, want %+v", got, want)
 		}
+		if got, _, _ := p.previewPieces(1_200_000, 1_300_000); len(got) != 0 && !slices.Equal(got, want) {
+			t.Fatalf("for a preview: %+v, want %+v", got, want)
+		}
 	}
 }

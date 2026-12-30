@@ -2,6 +2,7 @@ package stream
 
 import (
 	"math/bits"
+	"slices"
 	"sort"
 	"sync"
 
@@ -426,6 +427,19 @@ func (pf *postedFile) learnLocked(i int, begin, end, fileSize int64, total int) 
 		pf.partSize = end - begin
 	}
 	return changed
+}
+
+// withFirst is a copy of the index for a preview that has read the first article. pf does
+// not learn of it.
+func (pf *postedFile) withFirst(first volumeStart) *postedFile {
+	pf.mu.RLock()
+	c := &postedFile{file: pf.file, groups: pf.groups, segBase: pf.segBase, defPart: pf.defPart,
+		slots: slices.Clone(pf.slots), anchors: slices.Clone(pf.anchors), partSize: pf.partSize, maxEnd: pf.maxEnd,
+		size: pf.size, known: pf.known, distrustSize: pf.distrustSize, fixedSlots: pf.fixedSlots, assumed: pf.assumed,
+		name: pf.name, discName: pf.discName}
+	pf.mu.RUnlock()
+	c.learn(0, 0, first.end, first.fileSize, first.total)
+	return c
 }
 
 // slotKnown reports whether slot i's exact range has been learned.
