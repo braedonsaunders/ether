@@ -111,6 +111,9 @@ type Options struct {
 	// head article of a live read before its CRC is checked (prefix.go;
 	// config Usenet.ServeArticlePrefix). Off by default.
 	ArticlePrefix bool
+	// FillPreviews lets thumbnails ahead of time load articles that no play has
+	// loaded (preview_fill.go).
+	FillPreviews bool
 }
 
 // Fetch parallelism defaults (Options.ReadAheadParallel, ReadParallel,
@@ -247,7 +250,8 @@ type Engine struct {
 	homes      *fileHomes // cache namespaces holding each posted file (shared_homes.go)
 	diskRoom   *diskroom.Room
 	diskTurns  *diskTurns
-	disk       *diskWait     // how long players wait for the cache disk
+	disk       *diskWait // how long players wait for the cache disk
+	previews   previewFills
 	hedgeDelay time.Duration // bounded live wait on an existing speculative flight
 
 	// testHook, set only by tests, runs at the points named by hookPoint.
@@ -391,6 +395,7 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 		clearingDisk:  map[string]chan struct{}{},
 		discLayouts:   disccache.New(opts.DiscLayoutCacheDir, 256<<20),
 	}
+	e.previews.limit = previewDayLimit
 	e.disk = newDiskWait(func() {
 		e.playSources.Range(func(k, _ any) bool {
 			k.(*source).kickPlayAhead()

@@ -24,8 +24,7 @@ type heldSlot struct {
 // walk returns whether to go on.
 func (s *source) heldSlots(off, n int64, walk func(heldSlot) bool) {
 	cache, ok := s.e.cache.(core.HeldSegments)
-	if !ok || s.releaseID == "" || s.ctx.Err() != nil || off < 0 || off >= s.plan.size || n <= 0 ||
-		s.plan.encrypted != nil || len(s.plan.sub) > 0 || len(s.plan.spans) > 0 {
+	if !ok || s.releaseID == "" || s.ctx.Err() != nil || off < 0 || off >= s.plan.size || n <= 0 || !s.plan.asPosted() {
 		return
 	}
 	for _, pc := range s.plan.heldPieces(off, off+min(n, s.plan.size-off)) {
@@ -87,9 +86,9 @@ func (s *source) ReadHeldAtContext(ctx context.Context, p []byte, off int64) (n 
 		if ctx.Err() != nil {
 			return false
 		}
-		seg, ok := decodeCachedSegment(func(slot int) ([]byte, bool) {
+		seg, ok := decodeHeldSegment(func(slot int) ([]byte, bool) {
 			return cache.ReadIndexedSegment(s.releaseID, slot)
-		}, h.file.cacheSlot(h.slot), h.file, h.slot)
+		}, h.file, h.slot)
 		if !ok || h.begin < seg.begin || h.end > seg.end() {
 			return false
 		}
@@ -105,4 +104,11 @@ func (s *source) ReadHeldAtContext(ctx context.Context, p []byte, off int64) (n 
 		return n, io.EOF
 	}
 	return n, core.ErrNotAvailable
+}
+
+// decodeHeldSegment is decodeCachedSegment for a picture. A record that names its article
+// has to name one of the slot's. Repaired and old records name none.
+func decodeHeldSegment(get func(slot int) ([]byte, bool), pf *postedFile, slot int) (*segData, bool) {
+	seg, ok := decodeCachedSegment(get, pf.cacheSlot(slot), pf, slot)
+	return seg, ok && (seg.article == 0 || pf.listsArticle(slot, seg.article))
 }

@@ -261,6 +261,11 @@ func (p *plan) beforeRARGapLocked(from, to int64) int64 {
 	return min(to, max(from, gap.inner))
 }
 
+// asPosted reports whether the video's bytes are in the posted files as they are.
+func (p *plan) asPosted() bool {
+	return p.encrypted == nil && len(p.sub) == 0 && len(p.spans) == 0
+}
+
 // heldPieces maps [from, to) as far as the layout knows it for sure, up to the
 // first volume that a read would have to look at. All in one step: resolving
 // an archive replaces the layout, takes the gap away and makes volumes checked.

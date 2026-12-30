@@ -662,6 +662,43 @@ func TestKindSourceKeepsPreviewDelivery(t *testing.T) {
 	}
 }
 
+type usenetKindSource struct {
+	*fakeUsenetKindSource
+	core.PreviewFiller
+	service string
+}
+
+func (s usenetKindSource) PreviewService() string              { return s.service }
+func (s usenetKindSource) PreviewReserve(from, end int64) bool { return from == 5 && end == 6 }
+
+// Only a wrapped title from Usenet can have pieces loaded for its previews, whatever else
+// the source of another one can do.
+func TestKindSourceFillsPreviewsFromUsenetOnly(t *testing.T) {
+	var delivered [2]int64
+	for service, want := range map[string]bool{core.PlaybackSourceUsenet: true, config.DebridRealDebrid: false, "": false} {
+		inner := &fakeUsenetKindSource{data: []byte("0123456789"), releaseID: "r", delivery: core.SourceDelivery{Bytes: 7}}
+		src := usenetKindSource{inner, fillingKindSource{delivered: &delivered}, service}
+		wrapped := wrapKindMediaSource(&frontend.KindMedia{ReaderAt: inner, MediaSource: src, Size: 10}, "other")
+		if wrapped.(core.PreviewServiceReporter).PreviewService() != service || wrapped.(core.SourceDeliveryReporter).SourceDelivery().Bytes != 7 {
+			t.Errorf("%q: lost something on %T", service, wrapped)
+		}
+		_, fills := wrapped.(core.PreviewFiller)
+		previews, ok := wrapped.(core.PreviewSource)
+		if ok != want || fills != want {
+			t.Errorf("%q: %T is a source of previews: %v, can fetch: %v", service, wrapped, ok, fills)
+		}
+		if !ok {
+			continue
+		}
+		if cost, err := previews.FillPreview(t.Context(), 3, 4); cost != (core.PreviewCost{Requests: 1, Asked: 4, Received: 3}) || !errors.Is(err, core.ErrPreviewBusy) {
+			t.Errorf("%+v, %v", cost, err)
+		}
+		if !previews.PreviewReserve(5, 6) || previews.PreviewReserve(5, 7) {
+			t.Error("the reserve is another one")
+		}
+	}
+}
+
 func TestKindSourceKeepsPreviewGate(t *testing.T) {
 	svc := debrid.NewService(config.Debrid{Providers: []config.DebridProvider{{ID: "account", Kind: config.DebridRealDebrid, Enabled: true, APIKey: "fixture"}}}, debrid.Options{})
 	eng := debrid.NewEngine(svc, debrid.EngineOptions{})

@@ -362,6 +362,19 @@ func (pf *postedFile) validFileMetaLocked(i int, begin, end, fileSize int64, par
 func (pf *postedFile) learn(i int, begin, end, fileSize int64, total int) (changed bool) {
 	pf.mu.Lock()
 	defer pf.mu.Unlock()
+	return pf.learnLocked(i, begin, end, fileSize, total)
+}
+
+// learnNew is learn for a slot whose range nobody knows. A known one stays as it is.
+func (pf *postedFile) learnNew(i int, seg *segData) {
+	pf.mu.Lock()
+	defer pf.mu.Unlock()
+	if i >= 0 && i < len(pf.slots) && !pf.slots[i].known {
+		pf.learnLocked(i, seg.begin, seg.end(), seg.fileSize, seg.total)
+	}
+}
+
+func (pf *postedFile) learnLocked(i int, begin, end, fileSize int64, total int) (changed bool) {
 	if end > pf.maxEnd {
 		pf.maxEnd = end
 	}

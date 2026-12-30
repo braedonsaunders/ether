@@ -175,22 +175,25 @@ func (PreviewGapUntil) Unwrap() error        { return ErrNotAvailable }
 
 // PreviewFiller brings parts of a title that no play has loaded into the previews'
 // share of the disk cache (SegmentPreviewCache), and gives them back to ordinary
-// use once a play had them. Plays go first: the next request of one ends a fill,
-// and what has arrived complete by then stays.
+// use once a play had them. Plays go first: the next request of one ends a fill
+// from a debrid service, and Usenet lends a fill only a connection to spare. What
+// has arrived complete by then stays.
 type PreviewFiller interface {
 	PreviewDelivery
 	// FillPreview stores what is missing of the length bytes from off on, in whole
 	// pieces as the source cuts the title. What is here, or on its way to a play,
-	// is left out. One call asks for the first missing run and follows up
-	// to three checked redirects immediately. Each request counts towards
-	// the allowance. The first connection attempt sets the pace even if cut off.
+	// is left out. A debrid source asks for the first missing run and follows up
+	// to three checked redirects immediately, Usenet for one article after the
+	// other. Each request counts towards the allowance. The first connection
+	// attempt sets the pace even if cut off.
 	// Check HeldFrom afterwards. If a play is loading all
 	// that is missing, the cost is zero and the error nil while HeldFrom is
 	// still short. A request being written when the fill is cancelled still counts.
 	// The errors a caller tells apart:
 	//   - ErrNotAvailable: the source can't be asked now, or has nothing for this.
 	//     SourceRetryAt gives the next look during the gap or an active play read.
-	//   - errors.ErrUnsupported: a damaged or unrelated piece blocks this mark.
+	//   - errors.ErrUnsupported: a damaged or unrelated piece blocks this mark, an
+	//     article is missing, or the title's bytes can't be told apart from here.
 	//   - ErrPreviewRefused: the service is unavailable (503).
 	//   - ErrPreviewBusy, ErrPreviewFull: of the cache, see there.
 	//   - context.Canceled: a play went first, or the title's source was closed.

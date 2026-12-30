@@ -183,11 +183,16 @@ func (pf *postedFile) sharesSlot(i int, seg *segData) bool {
 	if seg == nil || seg.article == 0 || seg.repairedSpan || !seg.rangeExact || seg.untrustedMeta {
 		return false
 	}
-	match := seg.article == articleTag(pf.msgID(i))
+	return pf.listsArticle(i, seg.article) && pf.fitsSlot(i, seg) && pf.acceptCachedSegment(i, seg)
+}
+
+// listsArticle reports whether an article tag is that of slot i's message or of a repost.
+func (pf *postedFile) listsArticle(i int, tag uint64) bool {
+	match := tag == articleTag(pf.msgID(i))
 	for _, alt := range pf.alternates(i) {
-		match = match || seg.article == articleTag(alt)
+		match = match || tag == articleTag(alt)
 	}
-	return match && pf.fitsSlot(i, seg) && pf.acceptCachedSegment(i, seg)
+	return match
 }
 
 // registerHomes records where a playback open of rel reads and writes its

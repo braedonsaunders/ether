@@ -97,6 +97,8 @@ type source struct {
 
 	damage damageRecovery
 
+	unreadPreviews map[int]int // failed reads by cache slot; only the fill that has previewFills.busy
+
 	raSem     chan struct{}
 	raWG      sync.WaitGroup
 	raPumping bool // protected by mu; one source-local scheduling pump
