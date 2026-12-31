@@ -225,7 +225,7 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool, expect
 		wait := retryAfter(resp.Header.Get("Retry-After"))
 		if resp.StatusCode == http.StatusTooManyRequests {
 			r.Refused = 1
-			e.reduceHostCap(resp.Request.URL.String())
+			e.reduceHostCap(Payload{}, resp.Request.URL.String())
 		}
 		if wait > 0 || resp.StatusCode == http.StatusTooManyRequests {
 			e.recordMediaPause(id, resp.Request.URL.String(), resp.StatusCode, wait)

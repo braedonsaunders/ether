@@ -45,7 +45,7 @@ func (s *httpSource) WithDirectRange(ctx context.Context, offset, length int64) 
 func (f *remoteFile) directCapacity() (limit int, perConnection float64, bitrate int64) {
 	_, configured, _ := f.e.tuning()
 	p, _ := f.payload()
-	hostCap, _ := f.e.limit.current(dialAddr(p.URL))
+	hostCap, _ := f.e.limit.current(p.limitKey(dialAddr(p.URL)))
 	f.bmu.Lock()
 	perConnection = f.speedNowLocked()
 	f.bmu.Unlock()

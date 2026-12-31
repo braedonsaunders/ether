@@ -16,6 +16,19 @@ import (
 // mount. They are plain media links whose service the owner named, so it may be
 // in the home network or on this machine. A redirect elsewhere must be public.
 
+// folderPauses keeps the pauses of such services apart from those of the owner's
+// links and debrid titles, which may be on the same host.
+const folderPauses = "folder"
+
+// limitKey is the name that limits, pauses and counts of a server go by. The service
+// behind a folder has its own, also where debrid titles or links use the same server.
+func (p Payload) limitKey(server string) string {
+	if server == "" || p.folder == nil {
+		return server
+	}
+	return folderPauses + ":" + server
+}
+
 // folderPayload is the media link of the file rel below the address.
 func folderPayload(a webfolder.Grant, rel string) (Payload, bool) {
 	link, ok := a.File(rel)

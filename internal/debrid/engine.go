@@ -3154,7 +3154,7 @@ func (f *remoteFile) fetchRun(ctx context.Context, first int64, fls []*blockFlig
 			bodyRetries++
 			if isConnReset(err) {
 				p, _ := f.payload()
-				f.e.reduceHostCap(p.URL)
+				f.e.reduceHostCap(p, p.URL)
 			}
 			f.e.log.Warn("debrid body interrupted; retrying same file", "release", f.id,
 				"offset", idx*f.e.block, "attempt", bodyRetries, "err", sanitize(err))
@@ -3834,9 +3834,11 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 		}
 		if payload.folder != nil && folderBusy(resp) {
 			after, _ := retryafter.Parse(resp.Header.Get("Retry-After"), f.e.now(), maxAccountPause)
+			refused := resp.Request.URL.String() // may be another server than the one asked first
 			resp.Body.Close()
 			f.folderRest.refused(f.e.now(), after)
 			f.e.log.Warn("the service behind a folder is busy", "release", f.id, "offset", start, "mode", mode.String(), "status", resp.StatusCode)
+			f.e.pauseMedia(folderPauses, refused, http.StatusServiceUnavailable, after) // for thumbnails
 			if attempt == 0 && demandRead() {
 				if err := sleep(ctx, folderAgain); err != nil {
 					return nil, tm, servedBy{}, err
@@ -3933,6 +3935,9 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 				f.torBoxRenewals, f.torBoxEdgeTried = 0, false
 			}
 			f.mediaHealthyKey = mediaPauseKey(payload.Provider, u)
+			if payload.folder != nil {
+				f.mediaHealthyKey = mediaPauseKey(folderPauses, f.pl.URL) // where the next request goes
+			}
 			f.mu.Unlock()
 			f.e.mediaThrottleRecovered(payload.Provider, began)
 			return resp.Body, tm, served, nil
@@ -4275,7 +4280,8 @@ func (e *Engine) get(ctx context.Context, u string, start, end, size int64, urge
 			if resp.StatusCode == http.StatusTooManyRequests && !core.IsUnattendedMedia(c) {
 				// The host counts our connections: open fewer for a while,
 				// also when this answer loses a hedge race.
-				e.reduceHostCap(resp.Request.URL.String())
+				p, _ := c.Value(directKey{}).(Payload)
+				e.reduceHostCap(p, resp.Request.URL.String())
 			}
 			body := newStallBody(resp.Body, e.stall, stop, release)
 			if p := core.SourceProgressFrom(c); p != nil && p.Received != nil {
@@ -4801,9 +4807,9 @@ func (w *connWatch) connecting() bool {
 
 // reduceHostCap lowers the connection cap for raw's host for a cooldown
 // after it reset a connection or answered 429.
-func (e *Engine) reduceHostCap(raw string) {
+func (e *Engine) reduceHostCap(p Payload, raw string) {
 	if e.limit != nil {
-		e.limit.reduce(dialAddr(raw))
+		e.limit.reduce(p.limitKey(dialAddr(raw)))
 	}
 }
 
@@ -4937,7 +4943,8 @@ func (e *Engine) send(ctx context.Context, hc *http.Client, u string, start, end
 		// (hedge losers and seeks cancel theirs).
 		e.backoff.failure(host, began)
 		if isConnReset(err) || isConnRefused(err) {
-			e.reduceHostCap(u)
+			p, _ := ctx.Value(directKey{}).(Payload)
+			e.reduceHostCap(p, u)
 		}
 	}
 	tm := timing{connect: time.Duration(connect.Load()), ttfb: time.Duration(ttfb.Load())}
@@ -5716,7 +5723,7 @@ func (s *httpSource) readAhead(caller, epoch context.Context, from int64) {
 	if f.e.limit != nil {
 		p, _ := f.payload()
 		f.e.limit.mu.Lock()
-		hostCap, _ := f.e.limit.limitLocked(dialAddr(p.URL))
+		hostCap, _ := f.e.limit.limitLocked(p.limitKey(dialAddr(p.URL)))
 		f.e.limit.mu.Unlock()
 		capRuns = min(capRuns, hostCap)
 	}

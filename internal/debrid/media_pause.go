@@ -170,10 +170,19 @@ func (e *Engine) pauseMediaIn(pauses *map[string]mediaPause, provider, raw strin
 	return mediaPausedError(p, now)
 }
 
+// pauses is the name that the pauses of this file's service go by.
+func (f *remoteFile) pauses(provider string) string {
+	if f.folder {
+		return folderPauses
+	}
+	return provider
+}
+
 // Shared pauses gate discovery of new files; they do not break a healthy
 // viewer's established source because another file hit a CDN limit.
 // A file that receives its own rate limit always honors its own pause.
 func (f *remoteFile) checkMediaPause(provider, raw string) error {
+	provider = f.pauses(provider)
 	key, now := mediaPauseKey(provider, raw), f.e.now()
 	f.mu.Lock()
 	p, own, healthy := f.mediaPause, f.mediaPauseKey == key, f.mediaHealthyKey == key
@@ -188,6 +197,7 @@ func (f *remoteFile) checkMediaPause(provider, raw string) error {
 }
 
 func (f *remoteFile) pauseMedia(provider, raw string, status int, after time.Duration) error {
+	provider = f.pauses(provider)
 	delay := mediaPauseDelay(after)
 	if after > 0 && (status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable) {
 		delay = min(after, maxAccountPause)
@@ -224,6 +234,7 @@ func (e *Engine) recordMediaPause(provider, raw string, status int, after time.D
 // A subtitle scan respects shared cooldowns even on an established link.
 // Video reads may keep using that link unless it has its own media pause.
 func (f *remoteFile) checkRangePause(ctx context.Context, provider, raw string) error {
+	provider = f.pauses(provider)
 	if core.IsUnattendedMedia(ctx) {
 		if err := f.e.checkBackgroundMediaPause(provider, raw); err != nil {
 			return err

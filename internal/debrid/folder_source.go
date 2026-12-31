@@ -77,6 +77,9 @@ func (e *Engine) OpenFolder(ctx context.Context, file webfolder.File) (*FolderSo
 	if err != nil {
 		return nil, webfolder.Broken
 	}
+	f.mu.Lock()
+	f.mediaHealthyKey = mediaPauseKey(folderPauses, f.pl.URL) // it has just answered
+	f.mu.Unlock()
 	s := &FolderSource{web: newSource(context.WithoutCancel(ctx), f), file: file}
 	s.web.folder.start, s.web.folder.tail = file.Start, file.Tail
 	s.way.stop, s.way.finish = s.web.StopFetching, sync.OnceValue(s.web.Close)

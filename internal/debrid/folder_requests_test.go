@@ -345,6 +345,17 @@ func TestFolderFilmAsksASlowServiceOnce(t *testing.T) {
 	})
 }
 
+// A service that refused another play's request a moment ago has answered since,
+// so the next play may come from it.
+func TestFolderFilmOpensAfterARefusal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newFarService(t, newMemCache())
+		link, _ := r.file.Grant.File(r.file.Rel)
+		_ = r.engine.pauseMedia(folderPauses, link, http.StatusTooManyRequests, time.Minute)
+		r.plays(r.play(), 100, 1)
+	})
+}
+
 // A service that is busy says so in different ways, itself or the server that it
 // sends Ether to. The player's read asks once more, what is read ahead waits, and
 // nobody goes back to the folder for it.
@@ -444,6 +455,93 @@ func TestFolderFilmOfABusyService(t *testing.T) {
 					t.Errorf("%s: a busy service was asked %v in %v", tc.name, asked, time.Since(began))
 				}
 			}
+		})
+	}
+}
+
+// The service behind a folder shares nothing with links and debrid titles on the same
+// server: no pause, no limit after a refusal and no pace of the thumbnails.
+func TestFolderSharesNothingWithItsServer(t *testing.T) {
+	const cdn = "http://cdn.example/far.mkv"
+	for name, tc := range map[string]struct{ address, host string }{
+		"itself":                     {"http://nas/dav", "http://nas/dav/far.mkv"},
+		"after a redirect":           {"http://nas/dav", cdn},
+		"a debrid service":           {"http://1.real-debrid.com/dav", "http://1.real-debrid.com/dav/far.mkv"},
+		"a redirect to such a one":   {"http://nas/dav", "http://1.download.real-debrid.com/far.mkv"},
+		"a debrid service redirects": {"http://1.real-debrid.com/dav", cdn},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newFarService(t, &farCache{held: map[int]farBlock{}})
+				r.engine.previewLinks = true
+				address, err := webfolder.Parse(tc.address, "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.file.Grant.Address = address
+				if own, _ := address.File("far.mkv"); own != tc.host {
+					r.redirect = tc.host
+				}
+				src := r.play()
+				f, server := src.web.f, dialAddr(tc.host)
+				link := Payload{Kind: KindHTTP, MediaLink: true, Link: tc.host, URL: tc.host}
+				shared := []string{r.engine.previewRoute(link).key, config.DebridRealDebrid}
+				others := func() error {
+					err := errors.Join(r.engine.checkMediaPause("", tc.host), r.engine.checkBackgroundMediaPause("", tc.host),
+						r.engine.checkMediaPause("account", tc.host), r.engine.checkBackgroundMediaPause("account", tc.host))
+					if n, _ := r.engine.limit.current(server); n != defaultHostConnections {
+						err = errors.Join(err, fmt.Errorf("%d connections", n))
+					}
+					if n := r.engine.linkPlays.running(server); n != 0 {
+						err = errors.Join(err, fmt.Errorf("%d requests count for it", n))
+					}
+					for _, key := range shared {
+						if _, held := r.engine.previewPace.services.Load(key); held {
+							err = errors.Join(err, fmt.Errorf("thumbnails of %s are held", key))
+						}
+					}
+					return err
+				}
+				r.refuse = func(int64) int { return http.StatusTooManyRequests }
+				_, _ = src.ReadAtPrefetchContext(t.Context(), make([]byte, 100), 100<<20)
+				if err := others(); err != nil {
+					t.Errorf("after a refused read: %v", err)
+				}
+				if n, _ := f.e.limit.current(f.pl.limitKey(server)); n != 1 {
+					t.Errorf("the folder's own service has %d connections", n)
+				}
+				time.Sleep(6 * time.Minute)
+				cost, _ := src.FillPreview(t.Context(), 300<<20, 1<<20)
+				if err := others(); err != nil || cost.Requests == 0 {
+					t.Errorf("after a refused thumbnail (%d requests): %v", cost.Requests, err)
+				}
+				if r.engine.previewRoute(f.pl).mayAsk(r.engine, tc.host) && r.engine.previewPace.nextFor(src.PreviewService()).IsZero() {
+					t.Error("the folder's own service has no pause")
+				}
+				time.Sleep(10 * time.Minute)
+				r.refuse = nil
+				f.mu.Lock()
+				f.mediaHealthyKey = ""
+				f.mu.Unlock()
+				for _, provider := range []string{"", "account"} {
+					_ = r.engine.pauseMedia(provider, tc.host, http.StatusTooManyRequests, time.Minute)
+					_ = r.engine.pauseBackgroundMedia(provider, tc.host, http.StatusTooManyRequests, time.Minute)
+				}
+				r.engine.reduceHostCap(link, tc.host)
+				for _, key := range shared {
+					r.engine.previewPace.refused(key, &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"60"}}}, time.Now())
+				}
+				if cost, err := src.FillPreview(t.Context(), 400<<20, 1<<20); err != nil || cost.Received == 0 {
+					t.Errorf("a thumbnail waits for others: %d bytes, %v", cost.Received, err)
+				}
+				if n, _ := f.e.limit.current(f.pl.limitKey(server)); n < folderRequests {
+					t.Errorf("a refusal of others leaves %d connections", n)
+				}
+				r.plays(src, 200, 1)
+				if src.way.left.Load() {
+					t.Error("the play left the address")
+				}
+			})
 		})
 	}
 }

@@ -51,12 +51,29 @@ type previewRoute struct {
 	mediaRoute
 	account *entry // whose pauses count, nil for a link to no configured service
 	link    bool
+	pauses  string // of the link's host, by this name
+	film    Payload
 }
 
 func (e *Engine) previewRoute(p Payload) previewRoute {
+	return e.previewRouteOf(p).of(p)
+}
+
+// of is the route for p. The service behind a folder shares nothing with the debrid
+// service or the links on the same server.
+func (r previewRoute) of(p Payload) previewRoute {
+	if p.folder != nil && r.key != "" {
+		key := p.limitKey(r.key)
+		return previewRoute{mediaRoute{key, "media link"}, nil, true, folderPauses, p}
+	}
+	r.film = p
+	return r
+}
+
+func (e *Engine) previewRouteOf(p Payload) previewRoute {
 	if !p.MediaLink {
 		if account := e.svc.previewAccount(p); account != nil {
-			return previewRoute{configuredMediaRoute(account.config()), account, false}
+			return previewRoute{mediaRoute: configuredMediaRoute(account.config()), account: account}
 		}
 		return previewRoute{}
 	}
@@ -70,7 +87,7 @@ func (e *Engine) previewRoute(p Payload) previewRoute {
 	}
 	// The address in the owner's file stays when the server names a new one.
 	server := dialAddr(p.Link)
-	return previewRoute{mediaRoute{server, "media link"}, nil, true}
+	return previewRoute{mediaRoute: mediaRoute{server, "media link"}, link: true}
 }
 
 // debridRoute is the debrid service that a link's address belongs to.
@@ -83,11 +100,11 @@ func (e *Engine) debridRoute(raw string) (previewRoute, bool) {
 	for _, account := range e.svc.active() {
 		cfg := account.config()
 		if cfg.Kind == kind || cfg.Kind == config.DebridDebridge && dialAddr(cfg.BaseURL) == dialAddr(raw) {
-			return previewRoute{configuredMediaRoute(cfg), account, true}, true
+			return previewRoute{mediaRoute: configuredMediaRoute(cfg), account: account, link: true}, true
 		}
 	}
 	name, _ := kindLabel(kind)
-	return previewRoute{mediaRoute{kind, name}, nil, true}, kind != ""
+	return previewRoute{mediaRoute: mediaRoute{kind, name}, link: true}, kind != ""
 }
 
 // previewRoute keeps its answer while a play looks for the link's new target.
@@ -109,7 +126,7 @@ func (f *remoteFile) previewRoute() previewRoute {
 func (r previewRoute) at(e *Engine, raw string) previewRoute {
 	if r.link {
 		if route, ok := e.debridRoute(raw); ok {
-			return route
+			return route.of(r.film)
 		}
 	}
 	return r
@@ -118,7 +135,7 @@ func (r previewRoute) at(e *Engine, raw string) previewRoute {
 // mayAsk reports that nothing speaks against the host of raw.
 func (r previewRoute) mayAsk(e *Engine, raw string) bool {
 	return (r.account == nil || r.account.blocked(e.now()) == nil && e.previewHost(r.account.config().ID, raw)) &&
-		(!r.link || e.previewHost("", raw))
+		(!r.link || e.previewHost(r.pauses, raw))
 }
 
 // linkHops lets a preview follow a redirect as the link's plays do, three times at most.
@@ -159,7 +176,7 @@ func (e *Engine) beginLinkRequest(ctx context.Context) func() {
 	if !route.link {
 		return func() {}
 	}
-	l, addr, now := &e.linkPlays, dialAddr(p.URL), e.now()
+	l, addr, now := &e.linkPlays, p.limitKey(dialAddr(p.URL)), e.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.open == nil {

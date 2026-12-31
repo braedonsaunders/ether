@@ -141,7 +141,7 @@ func (s *httpSource) FillPreview(ctx context.Context, off, length int64) (cost c
 		return cost, err
 	}
 	link, route, gen, ok := f.previewLink()
-	if !ok || !e.previewPlace(route.mediaRoute, link.URL) {
+	if !ok || !e.previewPlace(route, link.URL) {
 		return cost, core.ErrNotAvailable
 	}
 	ctx, leave, ok := s.folderPlace(ctx)
@@ -261,10 +261,10 @@ func (e *Engine) previewHost(provider, raw string) bool {
 
 // previewPlace reports that the plays keep their places beside one more request to the
 // host of raw.
-func (e *Engine) previewPlace(route mediaRoute, raw string) bool {
-	addr := dialAddr(raw)
+func (e *Engine) previewPlace(route previewRoute, raw string) bool {
+	addr := route.film.limitKey(dialAddr(raw))
 	return addr != "" && e.gate.leavesRoom(addr, e.linkPlays.running(addr)) && e.mediaGate.leavesRoom(mediaBudget, 0) &&
-		e.limit.leavesRoom(addr) && e.providerMedia.leavesRoom(route)
+		e.limit.leavesRoom(addr) && e.providerMedia.leavesRoom(route.mediaRoute)
 }
 
 // previewTransport sees each checked hop, including the first one. Each
@@ -306,7 +306,7 @@ func (t *previewTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	// A play may have taken some pieces. Never alter a checked Range.
 	if !first {
 		_, _, gen, ok := f.previewLink()
-		if !ok || gen != t.gen || !route.mayAsk(f.e, req.URL.String()) || !f.e.previewPlace(route.mediaRoute, req.URL.String()) {
+		if !ok || gen != t.gen || !route.mayAsk(f.e, req.URL.String()) || !f.e.previewPlace(route, req.URL.String()) {
 			return nil, core.ErrNotAvailable
 		}
 		start, end, err := f.missingRun(ctx, share, t.from, t.bytes)
@@ -386,7 +386,7 @@ func (f *remoteFile) askForPreview(ctx context.Context, link Payload, gen int, f
 	notNow := false // the link leads to a host that has no place at the moment
 	admit := func(raw string) bool {
 		to := route.at(e, raw)
-		notNow = !to.mayAsk(e, raw) || !e.previewPlace(to.mediaRoute, raw)
+		notNow = !to.mayAsk(e, raw) || !e.previewPlace(to, raw)
 		return !notNow
 	}
 	var client *http.Client

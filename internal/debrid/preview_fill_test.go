@@ -942,7 +942,7 @@ func TestPreviewFillStaysAway(t *testing.T) {
 				r.eng.backoff.failure(urlHost(p.URL), time.Now())
 			}
 		},
-		"fewer connections":   func(r *previewRig, p Payload) { r.eng.reduceHostCap(p.URL) },
+		"fewer connections":   func(r *previewRig, p Payload) { r.eng.reduceHostCap(p, p.URL) },
 		"a refused link":      func(r *previewRig, p Payload) { r.src.f.markLinkExpired(r.src.f.gen) },
 		"an expired link":     func(r *previewRig, p Payload) { r.src.f.pl.Expires = r.eng.now().Add(-time.Second) },
 		"no link":             func(r *previewRig, p Payload) { r.src.f.pl.URL = "" },
@@ -1004,7 +1004,7 @@ func TestPreviewLeavesPlaysTheirPlaces(t *testing.T) {
 					c.open[addr], e.gate.busy[addr] = busy+idle, busy
 				}
 				want := busy+idle+1 <= limit-1 && busy+1 <= limit-2
-				if got := e.previewPlace(mediaRoute{}, "https://host.example/film"); got != want {
+				if got := e.previewPlace(previewRoute{}, "https://host.example/film"); got != want {
 					t.Errorf("limit %d, %d busy and %d idle: %v, want %v", limit, busy, idle, got, want)
 				}
 			}
