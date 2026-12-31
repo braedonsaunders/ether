@@ -1458,6 +1458,9 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 	if preview != nil && preview.subtitle {
 		readCtx = core.WithAwaitedText(readCtx)
 	}
+	if preview != nil && core.IsPointedPreview(preview.ctx) {
+		readCtx = core.WithPointedPreview(readCtx)
+	}
 	if awaitedText {
 		readCtx = core.WithAwaitedTextRun(readCtx)
 	}

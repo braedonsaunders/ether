@@ -14,6 +14,9 @@ import (
 // somebody points at only waits for a play that is starting: it takes no place among
 // the conversions, which a film can keep for hours.
 func (a *App) waitForPreviewCapacity(ctx context.Context, pointed bool) (context.Context, func(), error) {
+	if pointed {
+		ctx = core.WithPointedPreview(ctx)
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err

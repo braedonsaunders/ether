@@ -2,10 +2,12 @@ package playback
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -165,6 +167,46 @@ func TestPlayJoinsNoEndedAddress(t *testing.T) {
 	}
 	if !opened[0].closed.Load() || !opened[1].closed.Load() || len(h.m.shared) != 0 {
 		t.Error("a film stays open")
+	}
+}
+
+// pointedFilm tells whether its last read in the background was for a picture that
+// somebody points at.
+type pointedFilm struct {
+	*fakeSource
+	pointed atomic.Bool
+}
+
+func (f *pointedFilm) ReadAtPrefetchContext(ctx context.Context, p []byte, off int64) (int, error) {
+	f.pointed.Store(core.IsPointedPreview(ctx))
+	return f.ReadAt(p, off)
+}
+
+func TestPointedPreviewsSayTheyAre(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("local:1", 4096, time.Minute)}, []string{"local:1"})
+	ps := h.prepare(owner, movieKey, "pointed-preview")
+	g, input := h.m.lookup(ps.ID).current(), h.m.InputURL(ps.ID)
+	film := &pointedFilm{fakeSource: g.src.(*fakeSource)}
+	g.src = film
+	for _, want := range []bool{true, false} {
+		ctx := t.Context()
+		if want {
+			ctx = core.WithPointedPreview(ctx)
+		}
+		link, done, err := h.m.PreviewInput(ctx, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.Get(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		done()
+		if err != nil || resp.StatusCode/100 != 2 || film.pointed.Load() != want {
+			t.Errorf("pointed at %v: status %d, %v, read as %v", want, resp.StatusCode, err, film.pointed.Load())
+		}
 	}
 }
 

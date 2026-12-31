@@ -144,6 +144,11 @@ func (s *httpSource) FillPreview(ctx context.Context, off, length int64) (cost c
 	if !ok || !e.previewPlace(route.mediaRoute, link.URL) {
 		return cost, core.ErrNotAvailable
 	}
+	ctx, leave, ok := s.folderPlace(ctx)
+	if !ok {
+		return cost, core.ErrNotAvailable
+	}
+	defer leave()
 	from, to := first*e.block, min(end*e.block, f.size)
 	if err := ctx.Err(); err != nil {
 		return cost, err

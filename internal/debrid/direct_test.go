@@ -25,13 +25,21 @@ import (
 // patterned is a seekable file of size bytes whose byte i is i%251.
 type patterned struct{ size, off int64 }
 
+var thePattern = func() []byte {
+	p := make([]byte, 251<<10)
+	for i := range p {
+		p[i] = byte(i % 251)
+	}
+	return p
+}()
+
 func (p *patterned) Read(b []byte) (int, error) {
 	if p.off >= p.size {
 		return 0, io.EOF
 	}
 	n := int(min(int64(len(b)), p.size-p.off))
-	for i := 0; i < n; i++ {
-		b[i] = byte((p.off + int64(i)) % 251)
+	for at := 0; at < n; {
+		at += copy(b[at:n], thePattern[(p.off+int64(at))%251:])
 	}
 	p.off += int64(n)
 	return n, nil

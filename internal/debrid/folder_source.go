@@ -94,6 +94,10 @@ func (s *FolderSource) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (s *FolderSource) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	// It doesn't end when another reader jumps. Its request ends with it, although its
+	// caller may go on.
+	ctx, stop := context.WithCancel(context.WithValue(ctx, ordinaryReadKey{}, true))
+	defer stop()
 	return s.ReadAtConcurrentContext(ctx, p, off)
 }
 
@@ -149,7 +153,13 @@ func (s *FolderSource) door(read folderRead, player bool) folderRead {
 			}
 			piece, end := s.held(at, off+int64(len(p)))
 			if piece != nil {
+				if player {
+					s.web.jumpToHeld(ctx, at, end)
+				}
 				n += s.readPiece(ctx, piece, p[n:end-off], at)
+				if player && piece == s.file.Start {
+					s.loadNext(off + int64(n))
+				}
 				continue
 			}
 			more, err := read(ctx, p[n:end-off], at)
@@ -237,6 +247,8 @@ func (s *FolderSource) ReleasePausedBuffers() { s.web.ReleasePausedBuffers() }
 func (s *FolderSource) PrefetchPlaybackRange(ctx context.Context, window *core.WarmReadWindow, offset, length int64) (start, next int64, err error) {
 	ctx, stop := context.WithCancel(context.WithValue(ctx, runSourceKey{}, s.web.ctx))
 	defer stop()
+	s.web.folder.reserves.Add(1)
+	defer s.web.folder.reserves.Add(-1)
 	defer context.AfterFunc(s.web.ctx, stop)()
 	defer func() {
 		if err != nil && s.web.ctx.Err() != nil {

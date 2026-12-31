@@ -198,6 +198,7 @@ var keepPreSendSentinels = []struct {
 	{"errStoredRows", errStoredRows, KeepPreSendAbort},
 	{"errServerAsked", errServerAsked, KeepPreSendAbort},
 	{"errServerStillFails", errServerStillFails, KeepPreSendAbort},
+	{"errFolderBusy", errFolderBusy, KeepPreSendAbort},
 	{"errSpeedDialBusy", errSpeedDialBusy, KeepPreSendAbort},
 	{"core.ErrArticleCorrupt", core.ErrArticleCorrupt, KeepPreSendAbort},
 	{"core.ErrArticleMissing", core.ErrArticleMissing, KeepPreSendAbort},

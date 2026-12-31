@@ -98,25 +98,40 @@ func (s *hostSpans) span(host string, now time.Time, base int64) int64 {
 	return max(base, span)
 }
 
-func (f *remoteFile) readAheadSpan(maxRun int64) int64 {
-	base := min(maxRun, freshRunBlocks)
+// spanKey is what the samples of a host go by. The films behind the web address of
+// a folder can come from services that differ much, so each has its own.
+func (f *remoteFile) spanKey(host string) string {
+	if f.folder {
+		return f.key
+	}
+	return host
+}
+
+func (f *remoteFile) spanHostNow() string {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	host := urlHost(f.pl.URL)
 	if f.spanHost != "" && f.spanGen == f.gen {
 		host = f.spanHost
 	}
-	f.mu.Unlock()
-	return min(f.e.spanLimit(maxRun), f.e.spans.span(host, f.e.now(), base*f.e.block)/f.e.block)
+	return f.spanKey(host)
+}
+
+func (f *remoteFile) readAheadSpan(maxRun int64) int64 {
+	base := min(maxRun, freshRunBlocks)
+	if f.folder {
+		base = max(base, folderSpan/f.e.block)
+	}
+	span := min(f.e.spanLimit(maxRun), f.e.spans.span(f.spanHostNow(), f.e.now(), base*f.e.block)/f.e.block)
+	if f.folder {
+		span = f.limitLargeRun(span)
+	}
+	return span
 }
 
 // limitLargeRun applies a learned short-range limit even on a fast host.
 func (f *remoteFile) limitLargeRun(blocks int64) int64 {
-	f.mu.Lock()
-	host := urlHost(f.pl.URL)
-	if f.spanHost != "" && f.spanGen == f.gen {
-		host = f.spanHost
-	}
-	f.mu.Unlock()
+	host := f.spanHostNow()
 	spans := &f.e.spans
 	spans.mu.Lock()
 	defer spans.mu.Unlock()

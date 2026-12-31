@@ -1973,7 +1973,7 @@ func TestRestoreUnsent(t *testing.T) {
 		errMalformedProviderLink errMissingContentRange errNoUsableNonVideo errNoVideo errOtherItem errRDGoneListed
 		errRDNoLink errRemovalKept errRemovalQuery errRestoreChoice errRestoreConverting errRestoreFailed
 		errRestoreNotOurs errRestoreUnfinished errRunCancelled errSelectionMismatch errSpeedDialBusy
-		errKeepDead errKeepInHistory errKeepLeftover errKeepReadSlow ErrKeepRequestsSpent errServerAsked errServerStillFails
+		errKeepDead errKeepInHistory errKeepLeftover errKeepReadSlow ErrKeepRequestsSpent errServerAsked errServerStillFails errFolderBusy
 		ErrNoUsenetProvider
 	`)
 	eachRestoreKind(t, func(t *testing.T, r *restoreRig) {

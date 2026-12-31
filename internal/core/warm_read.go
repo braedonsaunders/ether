@@ -85,6 +85,16 @@ func HasWarmReadWindow(ctx context.Context) bool {
 	return w != nil
 }
 
+type pointedPreviewKey struct{}
+
+// WithPointedPreview marks the reads for a picture that somebody points at.
+func WithPointedPreview(ctx context.Context) context.Context {
+	return context.WithValue(ctx, pointedPreviewKey{}, true)
+}
+
+// IsPointedPreview reports a read for a picture that somebody points at.
+func IsPointedPreview(ctx context.Context) bool { return ctx.Value(pointedPreviewKey{}) == true }
+
 type playbackReserveKey struct{}
 
 // WithPlaybackReserve lets a reserve yield between articles without
