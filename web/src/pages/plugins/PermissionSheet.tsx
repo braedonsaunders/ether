@@ -30,6 +30,7 @@ import {
   type RuntimeLimits,
 } from "./types";
 import { getLocale, t } from "../../i18n";
+import { formatNumber } from "../../lib/format";
 import { useMediaQuery } from "../../lib/hooks";
 
 export function ViewerGrantsPicker({
@@ -454,8 +455,13 @@ export function PermissionSheet({
 
       <div className="rounded-xl border border-border bg-surface p-4">
         <div className="mb-2.5 flex items-center justify-between gap-2">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-fg-muted">
+          <h3 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-fg-muted">
             {t("Permissions")}
+            {permissions.length > 0 ? (
+              <span className="rounded-full bg-bg-subtle px-1.5 py-0.5 font-mono text-[10px] font-medium tracking-normal text-fg-subtle">
+                {formatNumber(permissions.length, 0)}
+              </span>
+            ) : null}
           </h3>
           {verified ? (
             <Badge variant="success">
@@ -463,18 +469,26 @@ export function PermissionSheet({
             </Badge>
           ) : null}
         </div>
-        <ul className="space-y-2" aria-label={t("Requested permissions")}>
-          {lines.map((line, i) => (
-            <li key={`${i}-${line}`} className="flex items-start gap-2.5 text-sm text-fg">
-              {noAccess ? (
-                <ShieldCheck size={16} className="mt-0.5 shrink-0 text-success" aria-hidden />
-              ) : (
-                <Shield size={16} className="mt-0.5 shrink-0 text-fg-muted" aria-hidden />
-              )}
-              <span>{showLine(line)}</span>
-            </li>
-          ))}
-        </ul>
+        <div
+          role="region"
+          aria-label={t("Requested permissions")}
+          tabIndex={0}
+          data-testid="permission-list-scroll"
+          className="max-h-[min(44dvh,24rem)] overflow-y-auto overscroll-contain rounded-lg border border-border bg-bg-subtle p-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+        >
+          <ul className="space-y-2">
+            {lines.map((line, i) => (
+              <li key={`${i}-${line}`} className="flex items-start gap-2.5 text-sm text-fg">
+                {noAccess ? (
+                  <ShieldCheck size={16} className="mt-0.5 shrink-0 text-success" aria-hidden />
+                ) : (
+                  <Shield size={16} className="mt-0.5 shrink-0 text-fg-muted" aria-hidden />
+                )}
+                <span>{showLine(line)}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
       </div>
 
       {addedPermissions && addedPermissions.length > 0 ? (

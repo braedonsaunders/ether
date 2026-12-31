@@ -236,6 +236,55 @@ describe("Server › Plugins (WS10a)", () => {
     expect(screen.getAllByText("Preview plugin").length).toBeGreaterThanOrEqual(1);
   });
 
+  it("keeps long permission lists in a bounded scroll box inside the install drawer", async () => {
+    const hosts = Array.from({ length: 40 }, (_, i) => `stream-${i + 1}.example.test`);
+    customIntercept = (url, init) => {
+      if (url.pathname === "/ether/api/plugins/install/preview" && init?.method === "POST") {
+        return Response.json({
+          manifest: {
+            id: "community.example.long",
+            version: "1.0.0",
+            name: "Long permissions",
+            ether: {
+              protocol: 1,
+              kind: "extension",
+              summary: "A plugin with many hosts",
+              permissions: { network: hosts },
+            },
+          },
+          permissions: hosts.map((host) => `Connects to ${host}`),
+          needsViewers: false,
+          needsFolders: false,
+          verified: false,
+          stremioOnly: false,
+        });
+      }
+      return null;
+    };
+
+    renderPlugins("/plugins");
+    await screen.findByText("Pluto TV");
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /From a link/i }));
+    fireEvent.change(await screen.findByLabelText("Plugin address"), {
+      target: { value: "https://plugins.example.test/long/manifest.json" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Review permissions/i }));
+
+    const sheet = await screen.findByTestId("permission-sheet");
+    const scroll = within(sheet).getByTestId("permission-list-scroll");
+    expect(scroll).toHaveAttribute("role", "region");
+    expect(scroll).toHaveAttribute("aria-label", "Requested permissions");
+    expect(scroll.className).toContain("max-h-[min(44dvh,24rem)]");
+    expect(scroll.className).toContain("overflow-y-auto");
+    expect(within(scroll).getByText("Connects to stream-40.example.test")).toBeTruthy();
+    expect(within(sheet).getByText("40")).toBeTruthy();
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.className).toContain("max-h-[min(92dvh,56rem)]");
+    expect(dialog.querySelector(".app-scroll")?.className).toContain("overscroll-contain");
+  });
+
   it("allows explicit LAN confirmation for a Docker hostname and scopes it to the address", async () => {
     const bodies: Record<string, unknown>[] = [];
     customIntercept = async (url, init) => {

@@ -173,6 +173,8 @@ export function InstallDrawer({
       onClose={handleClose}
       title={mode === "file" ? t("Upload a plugin") : t("Install from a link")}
       size="lg"
+      panelClassName="max-h-[min(92dvh,56rem)]"
+      bodyClassName="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4 sm:px-6 sm:py-5"
       footer={
         <div className="flex w-full items-center justify-between gap-2">
           <div>
