@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/admins"
 )
 
@@ -37,6 +39,45 @@ func TestMediUXConsoleRoutesAreOwnerOnly(t *testing.T) {
 	if !found {
 		t.Fatal("no MediUX console routes registered")
 	}
+}
+
+// The web address of a folder has a login in it, and testing it reaches into the
+// home network.
+func TestFolderAddressIsOwnerOnly(t *testing.T) {
+	for _, tc := range []struct {
+		access admin.Access
+		want   bool
+	}{
+		{admin.Access{}, false},
+		{admin.Access{Owner: true, OwnerID: 42, SetupComplete: true}, true},
+		{admin.Access{Owner: true, OwnerID: 42, OwnerAPIScope: "full", SetupComplete: true}, false},
+		{admin.Access{Admins: true, AdministratorID: 3, AdminsRole: admins.Role{FullAccess: true}, SetupComplete: true}, false},
+	} {
+		if got := ownerSignedIn(tc.access); got != tc.want {
+			t.Errorf("%+v: %v, want %v", tc.access, got, tc.want)
+		}
+	}
+	a := setupTestAppOwner(t)
+	for _, path := range []string{"/address", "/address/test"} {
+		w := doAdminAPI(t, a, http.MethodPost, "/api/local-folders/roots/12345"+path, `{"url":"http://nas/dav"}`)
+		if w.Code == http.StatusForbidden || w.Code == http.StatusUnauthorized {
+			t.Errorf("%s by the owner: %d %s", path, w.Code, w.Body)
+		}
+		for route := range strings.SplitSeq(ownerAPIRoutesFile(t), "\n") {
+			if strings.HasSuffix(route, "/local-folders/roots/{id}"+path) {
+				t.Errorf("an API token may use %s", route)
+			}
+		}
+	}
+}
+
+func ownerAPIRoutesFile(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile("../admin/owner_api_full_routes.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }
 
 func TestOverlayFontsConsoleRead(t *testing.T) {

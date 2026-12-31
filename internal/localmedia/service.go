@@ -20,8 +20,10 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/datafs"
 	"github.com/braedonsaunders/ether/internal/localmedia/scan"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/webfolder"
 )
 
 // BatchSize bounds one write transaction in ApplyChanges/ApplyProposals, so
@@ -56,6 +58,13 @@ type Options struct {
 	DataDir string
 	// LinkPaths supplies the mount permissions for a local root.
 	LinkPaths func(context.Context, string) scan.LinkPaths
+	// Seal and Unseal guard the web addresses of folders. Without them no
+	// folder has one.
+	Seal   func(name string, plain []byte) (string, error)
+	Unseal func(name, sealed string) ([]byte, error)
+	// ReadAddress asks the web address for n bytes at off of a file. Its error is
+	// a webfolder.Failure.
+	ReadAddress func(ctx context.Context, a webfolder.Grant, rel string, off, n int64) (webfolder.Range, error)
 }
 
 // Service is the local-files store. db must already be migrated.
@@ -73,6 +82,12 @@ type Service struct {
 	onMembershipChanged    func(core.LibraryID)
 	dataDir                string
 	linkPaths              func(context.Context, string) scan.LinkPaths
+	seal                   func(name string, plain []byte) (string, error)
+	unseal                 func(name, sealed string) ([]byte, error)
+	mountOf                func(string) datafs.Mount
+	readAddress            func(ctx context.Context, a webfolder.Grant, rel string, off, n int64) (webfolder.Range, error)
+	addressTests           sync.Map // root id of a running test
+	addresses              addressUses
 
 	// countMu guards appliedSinceCount, the per-root count of bulk
 	// rows applied since the root's health counts were last recounted
@@ -127,6 +142,10 @@ func New(db *sql.DB, o Options) (*Service, error) {
 		onMembershipChanged:    o.OnMembershipChanged,
 		dataDir:                o.DataDir,
 		linkPaths:              o.LinkPaths,
+		seal:                   o.Seal,
+		unseal:                 o.Unseal,
+		readAddress:            o.ReadAddress,
+		mountOf:                datafs.MountOf,
 		appliedSinceCount:      map[int64]int64{},
 	}, nil
 }
@@ -247,7 +266,7 @@ const rootCols = `r.id, r.library_id, r.path, r.link_mount, r.skipped_link_count
 	r.device_id, COALESCE(nr.network, r.network), ` + RootOnlineSQL + `,
 	COALESCE(nr.offline_reason, r.offline_reason), COALESCE(nr.dir_times_unreliable, r.dir_times_unreliable),
 	COALESCE(nr.last_scan_started, r.last_scan_started), COALESCE(nr.last_scan_finished, r.last_scan_finished),
-	r.file_count, r.needs_look_count, r.unreadable_count, r.created_at, r.updated_at, r.binding_generation`
+	r.file_count, r.needs_look_count, r.unreadable_count, r.created_at, r.updated_at, r.binding_generation, r.address`
 
 func scanRoot(row interface{ Scan(...any) error }) (Root, error) {
 	var r Root
@@ -255,7 +274,7 @@ func scanRoot(row interface{ Scan(...any) error }) (Root, error) {
 	var started, finished, created, updated int64
 	var libID int64
 	err := row.Scan(&r.ID, &libID, &r.Path, &r.LinkMount, &r.SkippedLinks.Count, &r.SkippedLinks.Target, &r.SkippedLinks.TargetCount, &r.SkippedLinks.BrokenCount, &r.DeviceID, &network, &online, &r.OfflineReason,
-		&dirUnrel, &started, &finished, &r.FileCount, &r.NeedsLookCount, &r.UnreadableCount, &created, &updated, &r.generation)
+		&dirUnrel, &started, &finished, &r.FileCount, &r.NeedsLookCount, &r.UnreadableCount, &created, &updated, &r.generation, &r.address)
 	if err != nil {
 		return Root{}, err
 	}
@@ -427,6 +446,7 @@ func (s *Service) getRoot(ctx context.Context, id int64, activeOnly bool) (Root,
 	if errors.Is(err, sql.ErrNoRows) {
 		return Root{}, ErrNotFound
 	}
+	s.showAddress(&r)
 	return r, err
 }
 
@@ -450,6 +470,7 @@ func (s *Service) ListRoots(ctx context.Context, libraryID core.LibraryID) ([]Ro
 		if err != nil {
 			return nil, err
 		}
+		s.showAddress(&r)
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -630,6 +651,7 @@ func (s *Service) RemoveRoot(ctx context.Context, id int64, confirm bool) error 
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.endAddress(id)
 	s.notifyAvailabilityChanged(root.LibraryID)
 	s.notifyMembershipChanged(root.LibraryID)
 	return nil

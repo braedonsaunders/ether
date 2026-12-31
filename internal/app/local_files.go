@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/localmedia"
@@ -17,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
 	"github.com/braedonsaunders/ether/internal/subtitles"
 	"github.com/braedonsaunders/ether/internal/trackmatch"
+	"github.com/braedonsaunders/ether/internal/webfolder"
 )
 
 // Native local files (0.4): the localmedia service is built lazily over
@@ -46,6 +48,9 @@ func (a *App) localMediaService() *localmedia.Service {
 		},
 		ExpandAllowedLibraries: a.expandLocalAllowedLibraries,
 		LinkPaths:              a.localLinkPaths,
+		Seal:                   a.cfg.Seal,
+		Unseal:                 a.cfg.Unseal,
+		ReadAddress:            a.readFolderAddress,
 		OnMembershipChanged: func(id core.LibraryID) {
 			if a.libraries != nil {
 				a.libraries.ContentsChanged()
@@ -420,6 +425,15 @@ func (a *App) warmLocalMarkers(ctx context.Context, file localmedia.File, episod
 	}
 }
 
+// readFolderAddress asks the web address of a folder for a part of a file, the way
+// a play from it does.
+func (a *App) readFolderAddress(ctx context.Context, address webfolder.Grant, rel string, off, n int64) (webfolder.Range, error) {
+	if a.debrid == nil {
+		return webfolder.Range{}, webfolder.NoAnswer
+	}
+	return a.debrid.OpenFolderAddress(ctx, address, rel, off, n)
+}
+
 func localMarkerKey(file localmedia.File, episode core.EpisodeNumber) core.RatingKey {
 	if file.MatchKind != "episode" {
 		return file.TitleKey
@@ -444,7 +458,17 @@ func (a *App) localFoldersHandler() http.Handler {
 		Identifier:     lazy,
 		FolderLibrary:  a.validateFolderLibrary,
 		FolderManagers: a.localFolderManagers,
+		Owner: func(ctx context.Context) bool {
+			access, _ := admin.RequestAccess(ctx)
+			return ownerSignedIn(access)
+		},
 	})
+}
+
+// ownerSignedIn leaves out administrators and API tokens, also one with full
+// access.
+func ownerSignedIn(access admin.Access) bool {
+	return access.Owner && access.OwnerAPIScope == ""
 }
 
 // lazyLocalRunner forwards to the app's Runner, created on first use, so

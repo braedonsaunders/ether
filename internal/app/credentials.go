@@ -41,6 +41,7 @@ var sealedTables = []struct{ table, column string }{
 	{"notify_channels", "config"},
 	{"notify_push_keys", "private_key"},
 	{"livetv_sources", "data"},
+	{"local_roots", "address"},
 	{"cardigann_sessions", "cookies"},
 	{"ratings_settings", "value"},
 	{"watchlist_settings", "value"},

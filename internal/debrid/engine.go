@@ -4029,6 +4029,12 @@ func rangeErrorDocument(resp *http.Response) bool {
 		(strings.HasPrefix(ctype, "text/") || strings.Contains(ctype, "json") || strings.Contains(ctype, "xml"))
 }
 
+// emptyRange is a server with too many requests, as far as is known: it says
+// that all is well and sends nothing. The link is still good.
+func emptyRange(resp *http.Response) bool {
+	return resp.StatusCode == http.StatusOK && resp.ContentLength == 0
+}
+
 func expiredRangeResponse(resp *http.Response, start, size int64) bool {
 	switch resp.StatusCode {
 	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone:

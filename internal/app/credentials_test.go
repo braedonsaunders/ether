@@ -100,6 +100,19 @@ func TestCheckCredentialKeyDetectsLostKey(t *testing.T) {
 	if err := a.checkCredentialKey(ctx); err != nil {
 		t.Fatalf("plaintext rows with a new key: %v", err)
 	}
+	// A folder's web address alone is enough to tell.
+	if _, err := db.Exec(`INSERT INTO local_roots(library_id,path,address,created_at,updated_at) VALUES(1,'/films','ether-sealed:v2:AAAA',1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.checkCredentialKey(ctx); err == nil {
+		t.Fatal("a folder's address sealed with another key accepted")
+	}
+	if _, err := db.Exec(`DELETE FROM local_roots`); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, credentialKeyRejectedFile)); err != nil {
+		t.Fatal(err)
+	}
 	// The database holds a value sealed with a key this directory lost:
 	// Open generated (and wrote) a new key.
 	if _, err := db.Exec(`UPDATE trakt_tokens SET access_token='ether-sealed:v2:AAAA' WHERE user_id=1`); err != nil {

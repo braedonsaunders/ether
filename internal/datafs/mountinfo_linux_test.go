@@ -38,12 +38,30 @@ func TestMountTypeAndClass(t *testing.T) {
 			t.Errorf("%s: type %q, want %q", dir, got, want)
 		}
 	}
-	want := Mount{Type: "cifs", Source: "//nas/library one", Root: "/Movies HD"}
+	want := Mount{Type: "cifs", Source: "//nas/library one", Root: "/Movies HD", Point: "/movies"}
 	if got := mountAt("/movies", 303); got != want {
 		t.Errorf("open mount: %+v, want %+v", got, want)
 	}
 	if got := mountAt("/movies", 0); got.Source != "//nas/library-two" {
 		t.Errorf("visible mount: %+v", got)
+	}
+	for path, service := range map[string]string{
+		"/movies/a/b.mkv":     "/movies",
+		"/media files/x.mkv":  "/media files",
+		"/config/playback":    "",
+		"/config/local/x.mkv": "",
+		"/elsewhere/x.mkv":    "",
+	} {
+		if m := MountOf(path); m.Service() != (service != "") || service != "" && m.Point != service {
+			t.Errorf("%s: mount %+v, want the service's at %q", path, m, service)
+		}
+	}
+	for kind, service := range map[string]bool{
+		"fuse.rclone": true, "fuse": true, "nfs4": true, "fuse.mergerfs": false, "fuse.grpcfuse": false, "fuse.osxfs": false, "ext4": false,
+	} {
+		if got := (Mount{Type: kind, Point: "/films"}).Service(); got != service {
+			t.Errorf("%s: a service's mount %v, want %v", kind, got, service)
+		}
 	}
 	const fuse = 0x65735546
 	for _, tc := range []struct {

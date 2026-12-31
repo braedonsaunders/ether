@@ -777,6 +777,33 @@ func TestLinkLocalPolicyForTrustedOrigin(t *testing.T) {
 	}
 }
 
+func TestHomeOnlyRefusesPublicAnswersOfTheTrustedOrigin(t *testing.T) {
+	for answer, home := range map[string]bool{
+		"192.168.1.50": true, "10.1.2.3": true, "100.64.0.9": true, "fd00::1": true, "127.0.0.1": true, "::ffff:10.0.0.1": true,
+		"93.184.216.34": false, "2606:2800:220:1::1": false,
+	} {
+		guard := Guard{LookupIP: func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr(answer)}, nil
+		}}
+		_, err := guard.resolveValidatedIPs(WithHomeOnly(t.Context()), "drive.example", true, true)
+		if home && err != nil || !home && !errors.Is(err, ErrNotHome) {
+			t.Errorf("%s: %v", answer, err)
+		}
+	}
+	mixed := Guard{LookupIP: func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("192.168.1.50"), netip.MustParseAddr("93.184.216.34")}, nil
+	}}
+	if _, err := mixed.resolveValidatedIPs(WithHomeOnly(t.Context()), "drive.example", true, true); !errors.Is(err, ErrBlocked) {
+		t.Errorf("a home and a public answer together: %v", err)
+	}
+	public := Guard{LookupIP: func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	}}
+	if _, err := public.resolveValidatedIPs(WithHomeOnly(t.Context()), "cdn.example", false, false); err != nil {
+		t.Errorf("a redirect to a public host, which gets no login: %v", err)
+	}
+}
+
 func TestTrustedHostNamesRejectNonCanonicalNumbers(t *testing.T) {
 	for _, name := range []string{"010", "123456789", "0x1234", "192.0.2.010", "192.0.0x1"} {
 		if _, ok := NormalizeTrustedHost(name + ":636"); ok {

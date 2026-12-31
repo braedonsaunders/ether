@@ -27,6 +27,7 @@ type Mount struct {
 	Source string
 	Root   string
 	Server string // for NFS the address that the kernel talks to
+	Point  string // where it is mounted
 }
 
 // InspectMount uses the open directory to identify the visible mount even
@@ -53,6 +54,9 @@ func InspectMount(dir *os.File) (Info, Mount, error) {
 		Kind: "0x" + strconv.FormatUint(magic, 16)}
 	return info, mount, nil
 }
+
+// MountOf is the mount that a path without links is on.
+func MountOf(path string) Mount { return mountAt(path, 0) }
 
 func mountAt(dir string, id uint64) Mount {
 	var abs string
@@ -106,7 +110,7 @@ func mountAt(dir string, id uint64) Mount {
 }
 
 func mountOf(fields, after []string) Mount {
-	mount := Mount{Type: after[0], Source: unescapeMountinfo(after[1]), Root: unescapeMountinfo(fields[3])}
+	mount := Mount{Type: after[0], Source: unescapeMountinfo(after[1]), Root: unescapeMountinfo(fields[3]), Point: unescapeMountinfo(fields[4])}
 	if len(after) > 2 && strings.HasPrefix(mount.Type, "nfs") {
 		for option := range strings.SplitSeq(after[2], ",") {
 			if addr, ok := strings.CutPrefix(option, "addr="); ok {

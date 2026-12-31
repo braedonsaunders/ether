@@ -99,6 +99,7 @@ type Payload struct {
 	AddonStream    *core.AddonStreamRef `json:"addonStream,omitempty"`
 	MediaLink      bool                 `json:"mediaLink,omitempty"`   // owner-managed HTTP file link
 	LinkVersion    string               `json:"linkVersion,omitempty"` // of the file behind a MediaLink (linkVersion)
+	folder         *folderLink          // of a film that is read from the address of its library folder; never stored
 	OnDemand       bool                 `json:"onDemand,omitempty"`
 	PluginStream   bool                 `json:"pluginStream,omitempty"`
 	StreamProvider string               `json:"streamProvider,omitempty"`

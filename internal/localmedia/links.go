@@ -32,6 +32,21 @@ func (s *Service) linkResolver(ctx context.Context, root Root) scan.LinkResolver
 	return scan.NewLinkResolver(folders, s.RootLinkPaths(ctx, root))
 }
 
+// ownResolver returns where a file of root really is, without a look at any other
+// library folder: one on a mount that hangs would hold everything up. It names a
+// file only, and opens none.
+func (s *Service) ownResolver(ctx context.Context, root Root) func(string) (string, error) {
+	links := sync.OnceValue(func() scan.LinkResolver {
+		return scan.NewLinkResolver([]string{root.Path}, s.RootLinkPaths(ctx, root))
+	})
+	return func(full string) (string, error) {
+		if real, err := filepath.EvalSymlinks(full); err == nil {
+			return real, nil
+		}
+		return links().Resolve(full) // of a link that only makes sense elsewhere
+	}
+}
+
 // fileOpener keeps ordinary reads rooted in their library and loads mount
 // permissions only when a link needs them. Parts of a stacked or disc source
 // reuse the same resolver.

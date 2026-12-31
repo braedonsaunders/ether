@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/safefetch"
+	"github.com/braedonsaunders/ether/internal/webfolder"
 )
 
 // Direct HTTP streams (core.ProtocolHTTP): a link a Stremio addon resolved
@@ -131,12 +133,23 @@ func dropHeadersAcrossOrigins(req *http.Request, via []*http.Request) error {
 			st.unsafe = true
 		}
 	}
-	if len(via) > 0 && !safefetch.SameOrigin(via[0].URL.String(), req.URL.String()) {
+	if len(via) == 0 {
+		return nil
+	}
+	if p.folder != nil && p.folder.grant.Ended() {
+		return webfolder.Changed
+	}
+	away := func(r *http.Request) bool { return !safefetch.SameOrigin(via[0].URL.String(), r.URL.String()) }
+	if away(req) {
 		for k := range req.Header {
 			if k != "Range" && k != "User-Agent" {
 				req.Header.Del(k)
 			}
 		}
+	} else if p.folder != nil && slices.ContainsFunc(via, away) {
+		// Another host must not send Ether into the home network, where the
+		// folder's service may be, and not with the login either.
+		return fmt.Errorf("%w: a redirect came back to a folder's address", safefetch.ErrBlocked)
 	}
 	return nil
 }
@@ -159,6 +172,9 @@ func withDirect(ctx context.Context, p Payload) context.Context {
 func prepareDirect(req *http.Request, p Payload) *http.Request {
 	st := &directHopState{unsafe: req.URL.Scheme != "https"}
 	ctx := context.WithValue(req.Context(), directHopStateKey{}, st)
+	if p.folder != nil {
+		return prepareFolder(req.WithContext(withDirect(ctx, p)), p.folder.grant.Address)
+	}
 	ctx = withMediaOrigin(withDirect(ctx, p), p.Origin, req.URL.String())
 	if p.MediaLink {
 		ctx = safefetch.WithMediaURLPolicy(ctx)
@@ -285,7 +301,7 @@ func (s *Service) directPayload(ctx context.Context, rel core.Release, mediaLink
 			return nil, fmt.Errorf("debrid: stream from %s: %w: %v", link.Host, core.ErrSourceUnavailable, sanitize(err))
 		}
 		ctype, _, _ = mime.ParseMediaType(resp.Header.Get("Content-Type"))
-		r, validRange := parseContentRange(resp.Header.Get("Content-Range"))
+		r, validRange := startRange(resp)
 		size = r.total
 		short := !mediaLink && size > 0 && (size < minDirectBytes || rel.Size > 0 && size < rel.Size/2)
 		text := strings.HasPrefix(ctype, "text/") || strings.Contains(ctype, "json") || strings.Contains(ctype, "xml")
@@ -318,10 +334,8 @@ func (s *Service) directPayload(ctx context.Context, rel core.Release, mediaLink
 			resp.Body.Close()
 			return nil, err
 		}
-		// A host may return a larger prefix than the single byte requested.
-		// It must still start at zero and describe a consistent interval.
 		if resp.StatusCode != http.StatusPartialContent || text || size <= 0 || short ||
-			!validRange || r.first != 0 || r.last >= size || (resp.ContentLength > 0 && resp.ContentLength-1 != r.last) {
+			!validRange {
 			if pending {
 				resp.Body.Close()
 				return nil, fmt.Errorf("debrid: stream from %s: %w", link.Host, core.ErrPreparing)
@@ -522,6 +536,10 @@ func (s *Service) directRequest(hc *http.Client, req *http.Request, p Payload) (
 			return nil, err
 		}
 		release = func() { slot(); cancel() }
+	}
+	if p.folder != nil && p.folder.grant.Ended() {
+		release()
+		return nil, fmt.Errorf("%w: %w", webfolder.Changed, core.ErrSourceUnavailable)
 	}
 	resp, err := hc.Do(req)
 	if err != nil {

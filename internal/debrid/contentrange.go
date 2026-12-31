@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"net/http"
 	"strconv"
 	"strings"
 )
@@ -43,4 +44,18 @@ func parseContentRange(v string) (contentRange, bool) {
 
 func (r contentRange) satisfies(start, end, size int64) bool {
 	return r.first == start && r.last == end && r.total == size
+}
+
+// startRange is the interval of an answer to a request for a file's first
+// bytes. A host may return more than was asked for, but it must start at zero
+// and be consistent.
+func startRange(resp *http.Response) (contentRange, bool) {
+	r, ok := givenRange(resp)
+	return r, ok && r.first == 0
+}
+
+// givenRange is a range of a film of known size, as long as the answer says.
+func givenRange(resp *http.Response) (contentRange, bool) {
+	r, ok := parseContentRange(resp.Header.Get("Content-Range"))
+	return r, ok && r.first >= 0 && r.total > 0 && r.last < r.total && (resp.ContentLength <= 0 || resp.ContentLength-1 == r.last-r.first)
 }

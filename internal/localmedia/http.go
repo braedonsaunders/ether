@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/webfolder"
 )
 
 // HandlerDeps wires the owner API. Identifier and Scanner are wave 2's to
@@ -25,6 +26,9 @@ type HandlerDeps struct {
 	FolderManagers func(context.Context, []Root) map[int64]string
 	Identifier     Identifier
 	Scanner        Scanner
+	// Owner reports a request by the signed-in owner. Without it nobody may
+	// set or test the web address of a folder.
+	Owner func(context.Context) bool
 }
 
 // Handler is the owner console API for Local folders. The app mounts it as
@@ -36,6 +40,8 @@ type HandlerDeps struct {
 //	POST /roots                {libraryId, path}           add a root
 //	GET  /roots?libraryId=                                 list roots
 //	POST /roots/{id}/edit      {path}                      change the folder
+//	POST /roots/{id}/address       {url, user, password}   web address of the service behind it; "" removes it
+//	POST /roots/{id}/address/test  {url, user, password}   compare one film with it, saves nothing
 //	POST /roots/{id}/remove?confirm=1                      remove Ether's rows only
 //	POST /roots/{id}/rescan                                ask the scanner to run the root
 //	POST /preview              {path}                      what's in this folder?
@@ -52,6 +58,8 @@ func Handler(deps HandlerDeps) *http.ServeMux {
 	mux.HandleFunc("GET /roots", h.listRoots)
 	mux.HandleFunc("POST /roots/{id}/edit", h.editRoot)
 	mux.HandleFunc("POST /roots/{id}/link-mount", h.setLinkMount)
+	mux.HandleFunc("POST /roots/{id}/address", h.setAddress)
+	mux.HandleFunc("POST /roots/{id}/address/test", h.testAddress)
 	mux.HandleFunc("POST /roots/{id}/remove", h.removeRoot)
 	mux.HandleFunc("POST /roots/{id}/rescan", h.rescanRoot)
 	mux.HandleFunc("POST /preview", h.preview)
@@ -97,6 +105,21 @@ func writeErr(w http.ResponseWriter, err error) {
 		return
 	case errors.Is(err, ErrUnsafeLinkMount):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": ErrUnsafeLinkMount.Error(), "code": "unsafe_link_folder"})
+		return
+	case errors.Is(err, webfolder.ErrInvalid):
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "That is not a web address of a folder", "code": "folder_address_invalid"})
+		return
+	case errors.Is(err, webfolder.ErrLoginInAddress):
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Enter the login in the username and password fields, not in the address. An @ in the address is written %40", "code": "folder_address_login"})
+		return
+	case errors.Is(err, errAddressBusy):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "This folder's web address is still being tested", "code": "folder_address_busy"})
+		return
+	case errors.Is(err, errAddressChanged):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "This folder's web address has changed in the meantime", "code": "folder_address_changed"})
+		return
+	case errors.Is(err, webfolder.ErrOpenLogin):
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "A login needs https outside the home network", "code": "folder_address_open_login"})
 		return
 	case errors.Is(err, ErrInvalid):
 		status, msg = http.StatusBadRequest, err.Error()
@@ -268,6 +291,99 @@ func (h *handler) setLinkMount(w http.ResponseWriter, r *http.Request) {
 	}
 	h.kickScan(r, id)
 	writeJSON(w, http.StatusOK, map[string]bool{"saved": true})
+}
+
+// typedAddress is an address that the owner has typed.
+type typedAddress struct {
+	webfolder.Grant
+	stored *string // what the login was taken from
+}
+
+// readAddress reads an address and its login from the request. Without a login the
+// stored one stays, but only for the same service.
+func (h *handler) readAddress(w http.ResponseWriter, r *http.Request) (svc *Service, id int64, a typedAddress, ok bool) {
+	if h.deps.Owner == nil || !h.deps.Owner(r.Context()) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Owner access required"})
+		return nil, 0, a, false
+	}
+	if svc = h.service(w); svc == nil {
+		return nil, 0, a, false
+	}
+	id, ok = pathID(r, "id")
+	if !ok {
+		writeErr(w, ErrNotFound)
+		return nil, 0, a, false
+	}
+	var body struct {
+		URL      *string `json:"url"`
+		User     *string `json:"user"`
+		Password *string `json:"password"`
+	}
+	if !decode(w, r, &body) {
+		return nil, 0, a, false
+	}
+	if body.URL == nil {
+		writeErr(w, webfolder.ErrInvalid)
+		return nil, 0, a, false
+	}
+	if strings.TrimSpace(*body.URL) == "" {
+		return svc, id, a, true
+	}
+	var user, password string
+	if body.User != nil {
+		user = *body.User
+	}
+	if body.Password != nil {
+		password = *body.Password
+	}
+	a.Grant = svc.addressGrant(id) // before a look at what is stored
+	var err error
+	a.Address, err = webfolder.Parse(*body.URL, user, password)
+	if err == nil && body.User == nil && body.Password == nil && !a.HasLogin() {
+		var root Root
+		if root, err = svc.GetRoot(r.Context(), id); err == nil {
+			a.Address, a.stored = a.KeepLogin(svc.address(root)), &root.address
+		}
+	}
+	if err != nil {
+		writeErr(w, err)
+		return nil, 0, typedAddress{}, false
+	}
+	return svc, id, a, true
+}
+
+func (h *handler) setAddress(w http.ResponseWriter, r *http.Request) {
+	svc, id, a, ok := h.readAddress(w, r)
+	if !ok {
+		return
+	}
+	if err := svc.replaceAddress(r.Context(), id, a.Address, a.stored); err != nil {
+		writeErr(w, err)
+		return
+	}
+	root, err := svc.GetRoot(r.Context(), id)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"root": root})
+}
+
+func (h *handler) testAddress(w http.ResponseWriter, r *http.Request) {
+	svc, id, a, ok := h.readAddress(w, r)
+	if !ok {
+		return
+	}
+	if !a.Set() {
+		writeErr(w, webfolder.ErrInvalid)
+		return
+	}
+	result, err := svc.TestAddress(r.Context(), id, a.Grant)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (h *handler) removeRoot(w http.ResponseWriter, r *http.Request) {

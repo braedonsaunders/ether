@@ -41,6 +41,10 @@ DROP INDEX IF EXISTS local_files_arr_dirs;
 CREATE INDEX local_files_arr_dirs ON local_files(root_id, dir COLLATE "C") WHERE arr_revision <> '';
 CREATE INDEX IF NOT EXISTS local_files_root_dir_rel_c ON local_files(root_id, dir, relpath COLLATE "C");
 `)
+	// The web address of the service behind the folder with its login, sealed.
+	const rootAddress = `ALTER TABLE local_roots ADD COLUMN address TEXT NOT NULL DEFAULT '';`
+	store.Register("localmedia", 37, rootAddress)
+	store.RegisterDialect("localmedia", 37, store.Postgres, rootAddress)
 	store.RegisterAfter("localmedia", "libraries", "state", "favorites")
 	store.Register("localmedia", 1, schemaSQLite)
 	store.RegisterDialect("localmedia", 1, store.Postgres, schemaPostgres)

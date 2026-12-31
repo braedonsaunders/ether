@@ -288,6 +288,17 @@ func WithLinkLocalBlocked(ctx context.Context) context.Context {
 	return context.WithValue(ctx, blockLinkLocalKey{}, true)
 }
 
+type homeOnlyKey struct{}
+
+// WithHomeOnly refuses every public address for the trusted origin, so that a
+// login sent to it without encryption stays in the owner's own network.
+func WithHomeOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, homeOnlyKey{}, true)
+}
+
+// ErrNotHome is a public address refused by WithHomeOnly.
+var ErrNotHome = fmt.Errorf("%w: not in the home network", ErrBlocked)
+
 // resolveValidatedIPs resolves host and returns the validated addresses.
 // Unless trusted (an owner-configured origin or explicitly granted local
 // host), EVERY candidate must be public: a mixed answer is refused rather
@@ -315,6 +326,9 @@ func (g *Guard) resolveValidatedIPs(ctx context.Context, host string, trusted, a
 		}
 		if !allowedTrustedIP(ip, host, allowLoopback) {
 			return nil, &BlockedAddressError{Host: host, Addr: ip}
+		}
+		if ctx.Value(homeOnlyKey{}) == true && !IsPrivateLANIP(ip) && !ip.Unmap().IsLoopback() {
+			return nil, ErrNotHome
 		}
 	}
 	return ips, nil
