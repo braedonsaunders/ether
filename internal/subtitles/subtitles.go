@@ -651,8 +651,22 @@ func (s *Service) setHeaders(req *http.Request, withToken bool) {
 }
 
 // login exchanges the optional account credentials for a download token
-// (logged-in users get a larger daily download quota).
+// (logged-in users get a larger daily download quota). Downloads that need a
+// token at the same time share one login.
 func (s *Service) login(ctx context.Context) error {
+	s.mu.Lock()
+	needed, generation := s.token == "" && s.cfg.Username != "", s.configGeneration
+	s.mu.Unlock()
+	if !needed {
+		return nil
+	}
+	_, err := s.flights.Do(ctx, "opensubtitles-login:"+strconv.FormatUint(generation, 10), func(ctx context.Context) (string, error) {
+		return "", s.fetchToken(ctx)
+	})
+	return err
+}
+
+func (s *Service) fetchToken(ctx context.Context) error {
 	s.mu.Lock()
 	cfg, tok, generation := s.cfg, s.token, s.configGeneration
 	s.mu.Unlock()
@@ -676,7 +690,7 @@ func (s *Service) login(ctx context.Context) error {
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("opensubtitles login: %s", resp.Status)
+		return refusedResponse(fmt.Errorf("opensubtitles login: %s", resp.Status), resp, s.now())
 	}
 	var lr struct {
 		Token string `json:"token"`
@@ -692,8 +706,10 @@ func (s *Service) login(ctx context.Context) error {
 	return nil
 }
 
-// requestLink asks /download for a temporary file link. A 401 with a cached
-// login token drops the token and retries once (tokens expire).
+// requestLink asks /download for a temporary file link. A 401 to a login token
+// drops that token and retries once (tokens expire). Automatic work does so
+// too: a 401 is a clear answer that counted no file, so the second request
+// stays within the same reservation. It needs a new login and no pause.
 func (s *Service) requestLink(ctx context.Context, c Candidate) (string, error) {
 	s.mu.Lock()
 	quota := s.quotaTill
@@ -703,16 +719,21 @@ func (s *Service) requestLink(ctx context.Context, c Candidate) (string, error) 
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := s.login(ctx); err != nil {
+			if attempt > 0 && automaticBudget(ctx) != nil {
+				return "", err
+			}
 			// Anonymous downloads may still work within the IP quota.
 			s.log.Debug("opensubtitles login failed", "err", err)
 		}
 		body, _ := json.Marshal(map[string]any{"file_id": c.FileID, "sub_format": "srt"})
+		var sent string // the token of the last request
 		resp, err := s.send(ctx, func() (*http.Request, error) {
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.base+"/download", bytes.NewReader(body))
 			if err != nil {
 				return nil, err
 			}
 			s.setHeaders(req, true)
+			sent = strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
 			req.Header.Set("Content-Type", "application/json")
 			return req, nil
 		})
@@ -727,10 +748,12 @@ func (s *Service) requestLink(ctx context.Context, c Candidate) (string, error) 
 		switch {
 		case resp.StatusCode == http.StatusUnauthorized && attempt == 0:
 			s.mu.Lock()
-			had := s.token != ""
-			s.token = ""
+			if s.token == sent { // else another download has replaced it already
+				s.token = ""
+			}
 			s.mu.Unlock()
-			if had && automaticBudget(ctx) == nil {
+			budget := automaticBudget(ctx)
+			if sent != "" && (budget == nil || !budget.fallbackPaused(ctx, c, s.now())) {
 				continue
 			}
 			return "", fmt.Errorf("opensubtitles download: %s", resp.Status)
