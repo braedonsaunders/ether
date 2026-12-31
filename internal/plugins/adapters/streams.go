@@ -142,10 +142,10 @@ type StreamSources struct {
 	localHasFile func(context.Context, core.SearchRequest) bool
 	localOpen    func(context.Context, string) (*os.File, error)
 	localPrepare func(context.Context, core.Release) ([]byte, error)
-	// localSourceOpen opens a native local file as a full media
-	// source (stacked parts, disc folders); see SetLocalSourceOpen.
-	localSourceOpen func(context.Context, string, string) (core.MediaSource, error)
-	manualSource    func(context.Context, core.RatingKey) (core.ManualTitleSource, error)
+	// localSourceCheck and localSourcePlay open a native local file as a
+	// full media source (stacked parts, disc folders); see SetLocalSourceOpen.
+	localSourceCheck, localSourcePlay func(context.Context, string, string) (core.MediaSource, error)
+	manualSource                      func(context.Context, core.RatingKey) (core.ManualTitleSource, error)
 }
 
 var (
@@ -1302,7 +1302,8 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, payload []b
 			return false, plugins.ErrUnavailable
 		}
 		if lp.LocalRef != "" {
-			if src, ok, err := e.sources.openLocalSource(ctx, lp.LocalRef, releaseID); ok {
+			if check := e.sources.localSourceCheck; check != nil {
+				src, err := check(ctx, lp.LocalRef, releaseID)
 				if err != nil {
 					return false, err
 				}
@@ -1343,8 +1344,8 @@ func (e *Engine) Open(ctx context.Context, releaseID string, payload []byte) (co
 			return nil, plugins.ErrUnavailable
 		}
 		if lp.LocalRef != "" {
-			if src, ok, err := e.sources.openLocalSource(ctx, lp.LocalRef, releaseID); ok {
-				return src, err
+			if play := e.sources.localSourcePlay; play != nil {
+				return play(ctx, lp.LocalRef, releaseID)
 			}
 		}
 		if lp.LocalRef != "" {

@@ -26,8 +26,14 @@ func (s *Service) EnrichWithLocal(ctx context.Context, title *core.Title, user *
 	release := res.Release.Name
 	hash := ""
 	if s != nil && s.Enabled() && src != nil && strings.HasPrefix(res.Release.ID, "local:") {
-		var err error
-		hash, err = MovieHash(src, src.Size())
+		napi := ""
+		err := core.InFolder(ctx, src, func(file core.MediaSource) (err error) {
+			if hash, err = MovieHash(file, file.Size()); title != nil && s.NapiProjektEnabled() {
+				// NapiProjekt needs the first 10 MiB, read only from local files.
+				napi, _ = NapiHash(file, file.Size())
+			}
+			return err
+		})
 		if err != nil {
 			s.log.Debug("local subtitle hash unavailable", "error", err)
 		} else if title != nil {
@@ -36,13 +42,10 @@ func (s *Service) EnrichWithLocal(ctx context.Context, title *core.Title, user *
 				s.RememberVideoHash(title.Key, revision, hash, src.Size())
 			}
 		}
-		// NapiProjekt needs the first 10 MiB, read only from local files.
-		if title != nil && s.NapiProjektEnabled() {
-			if napi, err := NapiHash(src, src.Size()); err == nil {
-				s.RememberNapiHash(title.Key, release, napi)
-				if revision := core.SourceRevision(&core.PlaySession{Key: title.Key, Source: src}); revision != "" {
-					s.RememberNapiHash(title.Key, revision, napi)
-				}
+		if napi != "" {
+			s.RememberNapiHash(title.Key, release, napi)
+			if revision := core.SourceRevision(&core.PlaySession{Key: title.Key, Source: src}); revision != "" {
+				s.RememberNapiHash(title.Key, revision, napi)
 			}
 		}
 	}

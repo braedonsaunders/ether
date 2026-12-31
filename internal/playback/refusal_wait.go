@@ -81,7 +81,7 @@ func (g *generation) refused(at int64, now time.Time, encoder bool) time.Time {
 // refuses reports that g's server refuses now, or did when it was last asked.
 // A source asks its server again by itself for some seconds before a read fails.
 func (g *generation) refuses(now time.Time) bool {
-	if src, ok := g.src.(core.RefusingSource); ok && src.Refuses() {
+	if src, ok := g.from().(core.RefusingSource); ok && src.Refuses() {
 		return true
 	}
 	g.mu.Lock()
@@ -270,7 +270,7 @@ func (m *Manager) noteRefusalWait(s *session, g *generation, err error, wait tim
 // outage reports an error of the source's server that names no time and is worth asking
 // again: the copy itself is well.
 func (g *generation) outage(err error) bool {
-	retry, ok := g.src.(core.DirectPlayRetrier)
+	retry, ok := g.from().(core.DirectPlayRetrier)
 	return ok && retry.RetryDirectPlay() && core.SourceRetryAt(err).IsZero() && errors.Is(err, core.ErrSourceUnavailable) &&
 		!permanentSourceFailure(err) && !errors.Is(err, debrid.ErrProviderMediaRefused)
 }

@@ -599,8 +599,12 @@ listed under **Unmatched files** in the **Sources** tab.
 catalogue. A folder library for movies or shows also has a **Home videos** tab:
 choose **It's a home video** on an unmatched file to move it there.
 
-File names, Docker and network paths, discs and shared drives are covered in
-[Add local files](local-files.md).
+If a folder is a mounted cloud drive, Ether can read its films straight from the
+service behind it. Choose **More actions › Web address…** on the folder in the
+**Sources** tab.
+
+File names, Docker and network paths, discs, shared drives and web addresses are
+covered in [Add local files](local-files.md).
 
 ### Radarr and Sonarr libraries
 Under **Integrations**, open the **Radarr** or **Sonarr** subtab and manage a
@@ -1074,8 +1078,9 @@ progresses. There are two ways:
   **Playback > Streams & transcoding**; your choice stays when you update.
   Without **Seek previews** it does nothing.
 
-Films and episodes from a `.strm` file get both kinds too. For those, thumbnails
-ahead of time are made only from the parts that have already loaded.
+Films and episodes from a `.strm` file, or read from the web address of their
+folder, get both kinds too. For those, thumbnails ahead of time are made only
+from the parts that have already loaded.
 
 Thumbnails are kept in the data folder, so the next play finds them.
 

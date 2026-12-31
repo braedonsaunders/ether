@@ -723,11 +723,11 @@ func (s *session) setSourcePausedLocked(paused bool) {
 		return
 	}
 	type pausableSource interface{ SetPlaybackPaused(bool) }
-	if p, ok := s.cur.src.(pausableSource); ok {
+	if p, ok := s.cur.from().(pausableSource); ok {
 		p.SetPlaybackPaused(paused)
 		return
 	}
-	if p, ok := sharedInner(s.cur.src).(pausableSource); ok {
+	if p, ok := sharedInner(s.cur.from()).(pausableSource); ok {
 		p.SetPlaybackPaused(paused)
 	}
 }
@@ -737,11 +737,11 @@ func (s *session) releaseSourcePausedBuffersLocked() {
 		return
 	}
 	type bufferReleaser interface{ ReleasePausedBuffers() }
-	if r, ok := s.cur.src.(bufferReleaser); ok {
+	if r, ok := s.cur.from().(bufferReleaser); ok {
 		r.ReleasePausedBuffers()
 		return
 	}
-	if r, ok := sharedInner(s.cur.src).(bufferReleaser); ok {
+	if r, ok := sharedInner(s.cur.from()).(bufferReleaser); ok {
 		r.ReleasePausedBuffers()
 	}
 }

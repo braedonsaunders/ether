@@ -180,7 +180,10 @@ func (m *Manager) openShared(ctx context.Context, res *core.Resolution) (core.Me
 		if m.shared == nil {
 			m.shared = map[string]*sharedHold{}
 		}
-		if winner != nil && winner.key == key && winner.hold.active > 0 && !winner.hold.draining {
+		if h := m.shared[key]; h != nil && h.ready && !core.JoinsSource(ctx, h.src) {
+			key += "\x00folder" // the play keeps its own
+		}
+		if winner != nil && winner.key == key && core.JoinsSource(ctx, winner.inner) && winner.hold.active > 0 && !winner.hold.draining && !core.AddressEnded(winner.inner) {
 			if !debrid.ReusePlaySource(ctx, winner.inner) {
 				m.sharedMu.Unlock()
 				return nil, debrid.ErrGone
@@ -193,7 +196,7 @@ func (m *Manager) openShared(ctx context.Context, res *core.Resolution) (core.Me
 		h := m.shared[key]
 		// A detached holder has not closed yet. Joining it would keep the
 		// previous bytes after the backend release changed.
-		if h != nil && h.draining {
+		if h != nil && (h.draining || h.ready && core.AddressEnded(h.src)) {
 			h = nil
 		}
 		if h != nil && h.ready && h.err == nil && h.src != nil {

@@ -191,7 +191,7 @@ func (m *Manager) maintainReserve(s *session, q reserveRequest) {
 		report = m.publishReadAheadLead(s, q, version, info.Duration, cfg.PlaybackReadAhead())
 	}
 	r := &s.reserve
-	if _, ok := g.src.(core.ReadAheadLeadSetter); ok {
+	if _, ok := g.from().(core.ReadAheadLeadSetter); ok {
 		// Even a remux can switch to direct play in this generation.
 		// An empty report keeps the worker eligible. Only handover stores nil.
 		if report == nil {
@@ -227,12 +227,12 @@ func (m *Manager) maintainReserve(s *session, q reserveRequest) {
 	}
 	reserve := min(m.swapLatency.target(), cfg.PlaybackReadAhead())
 	tm := g.timeMapSnapshot()
-	source, playbackPrefetch := g.src.(interface {
+	source, playbackPrefetch := g.from().(interface {
 		PrefetchPlaybackRange(context.Context, *core.WarmReadWindow, int64, int64) (start, next int64, err error)
 	})
 	deadline := 45 * time.Second
 	media := replacementBps(g, 0)
-	_, reportsDelivery := g.src.(core.SourceDeliveryReporter)
+	_, reportsDelivery := g.from().(core.SourceDeliveryReporter)
 	adaptiveReserve := playbackPrefetch && reportsDelivery
 	if adaptiveReserve {
 		evidence, active := m.speedEvidence(s, g, m.now())
@@ -412,7 +412,7 @@ func (m *Manager) maintainReserve(s *session, q reserveRequest) {
 // is withdrawn and the reserve applies as before.
 func (m *Manager) publishReadAheadLead(s *session, q reserveRequest, version uint64, duration, readAhead time.Duration) *readAheadReport {
 	g := q.generation
-	setter, ok := g.src.(core.ReadAheadLeadSetter)
+	setter, ok := g.from().(core.ReadAheadLeadSetter)
 	if !ok {
 		return nil
 	}
@@ -469,7 +469,7 @@ func (m *Manager) releaseReadAheadLead(s *session) {
 	m.readAheadLeadMu.Lock()
 	defer m.readAheadLeadMu.Unlock()
 	if g := s.current(); g != nil {
-		if _, ok := g.src.(core.ReadAheadLeadSetter); ok {
+		if _, ok := g.from().(core.ReadAheadLeadSetter); ok {
 			if playing, _ := m.backendUse(s, g.src); !playing {
 				s.mu.Lock()
 				if s.cur == g && (s.closed || s.viewerState == "paused" || s.viewerState == "stopped") {
@@ -519,7 +519,7 @@ func (m *Manager) withdrawSessionReadAheadLead(s *session, g *generation) {
 	if g == nil {
 		return
 	}
-	setter, ok := g.src.(core.ReadAheadLeadSetter)
+	setter, ok := g.from().(core.ReadAheadLeadSetter)
 	if !ok {
 		return
 	}

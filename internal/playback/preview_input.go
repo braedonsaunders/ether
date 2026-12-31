@@ -59,11 +59,21 @@ func (m *Manager) PreviewSourceVersion(id string) (string, uint64) {
 func (m *Manager) LocalPreviewLifetime(input string) context.Context {
 	g := m.generationFor(input)
 	if g != nil {
-		if _, ok := g.src.(core.LocalFileSource); ok {
+		if _, ok := g.from().(core.LocalFileSource); ok {
 			return g.ctx
 		}
 	}
 	return nil
+}
+
+// StoredPreviewLifetime ends with a play of a film in the owner's folders, also
+// one that is read from the web address of its folder. Another program may have
+// stored previews for it.
+func (m *Manager) StoredPreviewLifetime(input string) context.Context {
+	if g := m.generationFor(input); g != nil && core.ReadsAddress(g.src) {
+		return g.ctx
+	}
+	return m.LocalPreviewLifetime(input)
 }
 
 // IndexedPreviewInput reads the indexed keyframe at or before at (title time)

@@ -63,6 +63,13 @@ func (b *Broker) localPreviewLifetime(input string) context.Context {
 	return nil
 }
 
+func (b *Broker) storedPreviewLifetime(input string) context.Context {
+	if p, ok := b.deps.Playback.(interface{ StoredPreviewLifetime(string) context.Context }); ok {
+		return p.StoredPreviewLifetime(input)
+	}
+	return nil
+}
+
 // Give an interactive local seek time to return the requested frame in the
 // same response. The queued extraction can still finish for a client retry.
 func (b *Broker) waitForLocalPreview(ctx context.Context, src core.TrickplaySource) {
@@ -208,7 +215,7 @@ func (b *Broker) ensureTrickplaySource(ctx context.Context, s *brokerSession, un
 	if ps.Info.Duration > core.TrickplayMaxDuration {
 		return
 	}
-	src := core.TrickplaySource{Current: currentSource, ReleaseID: cacheKey, InputURL: input, Info: ps.Info, AvailableUntil: until, LocalLifetime: b.localPreviewLifetime(input)}
+	src := core.TrickplaySource{Current: currentSource, ReleaseID: cacheKey, InputURL: input, Info: ps.Info, AvailableUntil: until, LocalLifetime: b.localPreviewLifetime(input), StoredLifetime: b.storedPreviewLifetime(input)}
 	if len(requests) > 0 {
 		interval, _ := trickplayShape(b.deps.Trickplay)
 		request, ok := core.BoundTrickplayRequest(ps.Info.Duration, interval, requests[0])
@@ -875,7 +882,7 @@ func (b *Broker) SourceTrickplay(ctx context.Context, ps *core.PlaySession, requ
 	}
 	demand := b.deps.Trickplay.(core.TrickplayDemand)
 	src := core.TrickplaySource{
-		ReleaseID: key, InputURL: input, Info: ps.Info, Request: &req, LocalLifetime: life,
+		ReleaseID: key, InputURL: input, Info: ps.Info, Request: &req, LocalLifetime: life, StoredLifetime: b.storedPreviewLifetime(input),
 		Current: func() bool {
 			current, ok := b.deps.Playback.Session(ps.ID)
 			return ok && core.TrickplayCacheKey(current) == key && b.deps.Playback.InputURL(ps.ID) == input
@@ -921,7 +928,7 @@ func (b *Broker) SourceStoredTrickplay(ps *core.PlaySession) (*os.File, error) {
 		if input == "" {
 			return nil, nil
 		}
-		if path := provider.StoredTrickplayIndex(core.TrickplaySource{InputURL: input, LocalLifetime: b.localPreviewLifetime(input)}); path != "" {
+		if path := provider.StoredTrickplayIndex(core.TrickplaySource{InputURL: input, LocalLifetime: b.localPreviewLifetime(input), StoredLifetime: b.storedPreviewLifetime(input)}); path != "" {
 			if info, err := os.Stat(path); err == nil {
 				index = storedIndex{path: path, size: info.Size(), modified: info.ModTime()}
 			}

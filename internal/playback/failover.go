@@ -2155,10 +2155,10 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 	noteStartupPhase(ctx, "open")
 	ctx = observeUsenetOpen(ctx)
 	openStarted := time.Now()
-	openCtx := ctx
+	openCtx := s.folderContext(ctx)
 	if !pinned && !s.exact && res.Release.GrantedLocalFile() && bytes.HasPrefix(res.NZB, []byte("ETHER-LOCAL/1\n")) {
 		var cancel context.CancelFunc
-		openCtx, cancel = core.WithLocalStartupTimeout(ctx, core.LocalFileProbeTimeout(ctx), nil)
+		openCtx, cancel = core.WithLocalStartupTimeout(openCtx, core.LocalFileProbeTimeout(ctx), nil)
 		defer cancel()
 	}
 	if debrid.IsPayload(res.NZB) && m.deps.NativeProbe != nil {
@@ -2926,7 +2926,7 @@ func (m *Manager) startGenerationFills(ctx context.Context, g *generation) {
 			g.deferredHealth.Do(func() { checker.CheckDeferredPlaybackHealth(g.res) })
 		}
 	}
-	if src, ok := g.src.(interface{ StartDeferredTailPrefetch() }); ok {
+	if src, ok := g.from().(interface{ StartDeferredTailPrefetch() }); ok {
 		src.StartDeferredTailPrefetch()
 	}
 	if needIndex {
@@ -3639,7 +3639,7 @@ func (s *session) takeStallContinue(cur *generation) bool {
 	if permanentSourceFailure(cur.sourceFailure()) {
 		return false
 	}
-	if retry, ok := cur.src.(core.DirectPlayRetrier); ok && !retry.RetryDirectPlay() {
+	if retry, ok := cur.from().(core.DirectPlayRetrier); ok && !retry.RetryDirectPlay() {
 		return false
 	}
 	s.mu.Lock()
@@ -5057,9 +5057,9 @@ func (m *Manager) rollbackHLS(s *session, hls core.HLSSession, old, replacement 
 	p := make([]byte, min(int64(32<<10), old.src.Size()-off))
 	var n int
 	var err error
-	if reader, ok := old.src.(core.PrefetchReaderAt); ok {
+	if reader, ok := old.from().(core.PrefetchReaderAt); ok {
 		n, err = reader.ReadAtPrefetchContext(ctx, p, off)
-	} else if reader, ok := old.src.(core.ContextReaderAt); ok {
+	} else if reader, ok := old.from().(core.ContextReaderAt); ok {
 		n, err = reader.ReadAtContext(ctx, p, off)
 	} else {
 		return false

@@ -456,6 +456,7 @@ func (a *App) liveReleaseAccess(sess *core.PlaySession) subtitles.ReleaseAccess 
 		Release:      release,
 		Source:       src,
 		EmbeddedCues: a.cachedEmbeddedCues(src, &info),
+		Remote:       core.ReadsAddress(sess.Source),
 		Hold: func() (io.ReaderAt, int64, func(), bool) {
 			return a.playback.SourceReader(id)
 		},

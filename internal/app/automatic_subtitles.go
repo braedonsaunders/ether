@@ -346,6 +346,7 @@ func (a *App) subtitleLeaseAccess(lease *playback.SubtitleSource, release string
 	access := subtitles.ReleaseAccess{
 		URL: lease.InputURL, Duration: info.Duration, Info: &info, Release: release,
 		Source: source, EmbeddedCues: a.cachedEmbeddedCues(source, &info), Hold: lease.Hold,
+		Remote: core.ReadsAddress(lease.Session.Source),
 	}
 	if a.transcoder != nil {
 		access.FFmpeg = a.transcoder.FFmpegPath()

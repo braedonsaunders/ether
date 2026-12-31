@@ -44,6 +44,7 @@ type ReleaseAccess struct {
 	Source       string
 	FFmpeg       string
 	CheapSpeech  bool
+	Remote       bool // a film of a folder that is read from the folder's web address
 	EmbeddedCues func() [][]Cue
 	Done         func()
 	Hold         func() (io.ReaderAt, int64, func(), bool)
@@ -640,7 +641,7 @@ func isCheapSpeechSource(access ReleaseAccess) bool {
 	if access.CheapSpeech {
 		return true
 	}
-	if strings.HasPrefix(strings.TrimSpace(access.Source), "local:") {
+	if strings.HasPrefix(strings.TrimSpace(access.Source), "local:") && !access.Remote {
 		return true
 	}
 	if localInputPath(access) != "" {

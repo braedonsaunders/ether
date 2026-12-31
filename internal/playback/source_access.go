@@ -92,7 +92,7 @@ func (a *SourceAccess) Capture(ctx context.Context, viewer int64, id string, exp
 	if lifetime.sealed || g.retired || g.closed || g.src == nil || g.observation.Revision != revision || g.tmap.Size <= 0 {
 		return nil, core.ErrNotAvailable
 	}
-	if _, ok := g.src.(core.ContextReaderAt); !ok {
+	if _, ok := g.from().(core.ContextReaderAt); !ok {
 		return nil, core.ErrNotAvailable
 	}
 	if len(a.handles) >= a.maxHandles {
@@ -300,7 +300,7 @@ func (r *sourceAccessReader) ReadAtContext(ctx context.Context, b []byte, off in
 	}
 	g := h.generation
 	ctx = h.access.manager.withUsenetRead(ctx, g)
-	n, err := g.src.(core.ContextReaderAt).ReadAtContext(core.WithReadRetirement(ctx, p.tracker), b, off)
+	n, err := g.from().(core.ContextReaderAt).ReadAtContext(core.WithReadRetirement(ctx, p.tracker), b, off)
 	if n < requested && err == nil {
 		err = io.EOF
 	}

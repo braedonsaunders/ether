@@ -213,6 +213,12 @@ func (s *Service) OpenSource(ctx context.Context, fileID int64, releaseID string
 }
 
 func (s *Service) openSource(ctx context.Context, fileID int64, guid, releaseID string) (core.MediaSource, error) {
+	return s.openFor(ctx, fileID, guid, releaseID, false)
+}
+
+// openFor opens the source for a play, which may use the folder's web address,
+// or for anything else.
+func (s *Service) openFor(ctx context.Context, fileID int64, guid, releaseID string, play bool) (core.MediaSource, error) {
 	full, root, f, err := s.playbackFilePath(ctx, fileID)
 	if err != nil {
 		return nil, err
@@ -244,20 +250,40 @@ func (s *Service) openSource(ctx context.Context, fileID int64, guid, releaseID 
 		}
 		return nil
 	}
-	return core.RunLocalStartupIO(ctx, func() error { return checkRoot(ctx) }, func(src core.MediaSource) {
-		_ = src.Close()
-	}, func() (core.MediaSource, error) {
-		src, err := s.openPlaybackFiles(ctx, full, root, f, stack, releaseID)
-		switch src := src.(type) {
-		case *multiFileSource:
-			if src != nil {
+	open := func(try *addressTry) (core.MediaSource, error) {
+		done := addressTry{}
+		if try != nil {
+			done = *try // a call that hangs keeps its own
+		}
+		src, err := core.RunLocalStartupIO(ctx, func() error { return checkRoot(ctx) }, func(src core.MediaSource) {
+			_ = src.Close()
+		}, func() (core.MediaSource, error) {
+			if try != nil {
+				done.before(ctx, full)
+			}
+			src, err := s.openPlaybackFiles(ctx, full, root, f, stack, releaseID)
+			switch src := src.(type) {
+			case *multiFileSource:
+				if src != nil {
+					src.startupRootCheck = checkRoot
+				}
+			case *singleFileSource:
 				src.startupRootCheck = checkRoot
 			}
-		case *singleFileSource:
-			src.startupRootCheck = checkRoot
+			if err == nil && try != nil {
+				done.after(ctx, src)
+			}
+			return src, err
+		})
+		if err == nil && try != nil {
+			*try = done
 		}
 		return src, err
-	})
+	}
+	if play && root.address != "" && addressable(f, stack) {
+		return s.openPlay(ctx, root, f, releaseID, open)
+	}
+	return open(nil)
 }
 
 func (s *multiFileSource) ReadLocalStartup(ctx context.Context) error {
@@ -361,6 +387,7 @@ type singleFileSource struct {
 	path    string
 	reopen  func() (*os.File, error)
 	preview *os.File // see core.LocalPreviewSource
+	closed  func()   // told once; nil if nobody counts
 }
 
 var (
@@ -383,6 +410,9 @@ func (s *singleFileSource) LocalPreviewFile() (*os.File, error) {
 }
 
 func (s *singleFileSource) Close() error {
+	if s.closed != nil {
+		s.closed()
+	}
 	files := s.files
 	if s.preview != nil {
 		files = append(slices.Clone(files), s.preview)

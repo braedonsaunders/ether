@@ -39,10 +39,11 @@ type previewReader interface {
 // previewService names what a play shares with others. All local files count as
 // one, because nothing says which of them are on the same disk.
 func (g *generation) previewService() string {
-	if _, local := g.src.(core.LocalFileSource); local || g.ownFile() {
+	film := g.from()
+	if _, local := film.(core.LocalFileSource); local || g.ownFile() {
 		return ownPreviewService
 	}
-	if src, ok := g.src.(core.PreviewServiceReporter); ok {
+	if src, ok := film.(core.PreviewServiceReporter); ok {
 		return src.PreviewService()
 	}
 	return ""
@@ -50,9 +51,10 @@ func (g *generation) previewService() string {
 
 func (m *Manager) previewFetchReason(g *generation) string {
 	var src previewReader
-	if _, local := g.src.(core.LocalFileSource); local {
+	film := g.from()
+	if _, local := film.(core.LocalFileSource); local {
 		src = ownFile{m, g, g.src.Size()}
-	} else if remote, ok := g.src.(core.PreviewSource); ok {
+	} else if remote, ok := film.(core.PreviewSource); ok && !g.ownFile() {
 		src = remote
 	} else {
 		return "source"
@@ -218,7 +220,7 @@ func (m *Manager) FetchPreview(ctx context.Context, input string, at time.Durati
 		return 0, core.ErrNotAvailable
 	}
 	defer g.release()
-	src, ok := g.src.(previewFiller)
+	src, ok := g.from().(previewFiller)
 	if !ok {
 		return 0, core.ErrNotAvailable
 	}

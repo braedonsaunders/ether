@@ -888,7 +888,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		request.ReplaySource = sourceRevision(ps)
 	}
 	if !req.PrepareOnly {
-		if _, local := ps.Source.(core.LocalFileSource); local {
+		if _, local := core.SourceNow(ps.Source).(core.LocalFileSource); local {
 			request.OpeningSourceBufferedUntil = ps.Info.Duration
 		} else if ps.Decision == core.DecisionDirectPlay {
 			request.OpeningSourceBufferedUntil = ps.BufferedUntil

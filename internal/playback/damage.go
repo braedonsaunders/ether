@@ -33,13 +33,13 @@ func (m *Manager) installDamageHandler(g *generation) {
 		return
 	}
 	g.damage.once.Do(func() {
-		if src, ok := g.src.(core.RepairReporter); ok {
+		if src, ok := g.from().(core.RepairReporter); ok {
 			src.SetRepairHandler(func(event core.RepairEvent) core.RepairWindow { return m.noteRepair(g, event) })
 		}
-		if src, ok := g.src.(core.DamageReporter); ok {
+		if src, ok := g.from().(core.DamageReporter); ok {
 			src.SetDamageHandler(func(offset, length int64) bool { return m.noteDamage(g, offset, length) })
 		}
-		if src, ok := g.src.(core.ReadAheadGapReporter); ok && !g.sess.isKind() {
+		if src, ok := g.from().(core.ReadAheadGapReporter); ok && !g.sess.isKind() {
 			src.SetReadAheadGapHandler(func(offset int64) bool { return m.prepareReadAheadAlternate(g, offset) })
 		}
 	})

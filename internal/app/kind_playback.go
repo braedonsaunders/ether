@@ -179,7 +179,7 @@ func (a *App) kindSourceFunc() func(context.Context, *core.Viewer, core.RatingKe
 						return nil, core.Release{}, core.ErrVersionUnavailable
 					}
 				}
-				src, err := svc.OpenSourceGUID(core.WithCatalogViewer(octx, viewer), rel.GUID, rel.ID)
+				src, err := svc.OpenPlayGUID(core.WithCatalogViewer(octx, viewer), rel.GUID, rel.ID)
 				if err != nil {
 					return nil, core.Release{}, err
 				}

@@ -31,11 +31,13 @@ func TestStoredPreviewReplacesExtraction(t *testing.T) {
 		file   []byte
 		remote bool
 		stored bool
+		folder bool // read from somewhere else, but a file of the owner's
 	}{
-		"complete":      {file: full, stored: true},
-		"missing":       {},
-		"damaged":       {file: full[:80]},
-		"remote source": {file: full, remote: true},
+		"complete":        {file: full, stored: true},
+		"from an address": {file: full, remote: true, folder: true, stored: true},
+		"missing":         {},
+		"damaged":         {file: full[:80]},
+		"remote source":   {file: full, remote: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "index-sd.bif")
@@ -54,6 +56,9 @@ func TestStoredPreviewReplacesExtraction(t *testing.T) {
 				Info: core.MediaInfo{Duration: 2 * time.Minute}, LocalLifetime: context.Background()}
 			if tc.remote {
 				src.LocalLifetime = nil
+			}
+			if tc.folder {
+				src.StoredLifetime = context.Background()
 			}
 			if got := store.StoredTrickplayIndex(src); (got == path) != tc.stored || !tc.stored && got != "" {
 				t.Fatalf("stored index = %q", got)

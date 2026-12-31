@@ -78,17 +78,9 @@ func (s *StreamSources) SetLocalFilePresence(fn func(context.Context, core.Searc
 // SetLocalSourceOpen wires the native local-files source opener:
 // stacked parts and disc folders open as one media source, not one
 // file. It takes precedence over the SetLocalFiles file opener for
-// engine opens and health checks.
-func (s *StreamSources) SetLocalSourceOpen(fn func(context.Context, string, string) (core.MediaSource, error)) {
-	s.localSourceOpen = fn
-}
-
-func (s *StreamSources) openLocalSource(ctx context.Context, ref, releaseID string) (core.MediaSource, bool, error) {
-	if s.localSourceOpen == nil {
-		return nil, false, nil
-	}
-	src, err := s.localSourceOpen(ctx, ref, releaseID)
-	return src, true, err
+// health checks, and play for engine opens.
+func (s *StreamSources) SetLocalSourceOpen(check, play func(context.Context, string, string) (core.MediaSource, error)) {
+	s.localSourceCheck, s.localSourcePlay = check, play
 }
 
 func (s *StreamSources) openLocalFile(ctx context.Context, ref string) (*os.File, error) {

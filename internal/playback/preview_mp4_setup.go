@@ -67,7 +67,7 @@ func (m *Manager) FindPreviewSetup(ctx context.Context, input string, fetch bool
 		return 0, core.ErrNotAvailable
 	}
 	defer g.release()
-	src, ok := g.src.(core.HeldReaderAt)
+	src, ok := g.from().(core.HeldReaderAt)
 	if !ok {
 		return 0, errors.ErrUnsupported
 	}

@@ -238,7 +238,7 @@ func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID s
 	}
 	if measurement := core.MediaCapWaitFrom(r.Context()); measurement != nil {
 		if g := s.current(); g != nil {
-			if source, ok := g.src.(core.MediaCapWaitSource); ok && source.MediaCapWaitKnown() {
+			if source, ok := g.from().(core.MediaCapWaitSource); ok && source.MediaCapWaitKnown() {
 				measurement.MarkKnown()
 			}
 		}
@@ -633,7 +633,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 			again := func() (time.Duration, bool) { return refusals.allows(m.now(), rerr) }
 			wait, waits := again()
 			boundedDirect := false
-			if retry, ok := g.src.(core.DirectPlayRetrier); ok && errors.Is(rerr, core.ErrSourceUnavailable) && !permanentSourceFailure(rerr) {
+			if retry, ok := g.from().(core.DirectPlayRetrier); ok && errors.Is(rerr, core.ErrSourceUnavailable) && !permanentSourceFailure(rerr) {
 				if retries := retry.RetryDirectPlay(); retries && waits && wait <= refusalRest && refusals.tries == 0 {
 					// The refusal is over by the time it is read here. One that comes
 					// again goes the way of the others, with the look for another copy.
@@ -1019,7 +1019,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 				cancelRead(cause)
 			}
 		}
-	} else if _, news := g.src.(core.ConnectionWaiter); meter && encoderRange && news && g.ctx != nil {
+	} else if _, news := g.from().(core.ConnectionWaiter); meter && encoderRange && news && g.ctx != nil {
 		// A live encoder can drain the previous copy after a switch.
 		// The server can go away at retirement or during that drain.
 		rangeCtx := ctx
@@ -1037,7 +1037,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 		defer stop()
 	}
 	if meter && core.DirectSeekReadFrom(ctx).Length > 0 {
-		if source, ok := g.src.(interface {
+		if source, ok := g.from().(interface {
 			WithDirectRange(context.Context, int64, int64) (context.Context, func())
 		}); ok {
 			var releaseRange func()
@@ -1074,6 +1074,9 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 		pool = &m.analysisBufs
 		depth = min(max(depth, 1), 2)
 	}
+	if !background && core.ReadsAddress(g.src) {
+		ctx = core.WithAddressPatience(ctx, func() time.Duration { return m.addressPatience(g) })
+	}
 	ch := make(chan chunk, depth)
 	go func() {
 		defer func() {
@@ -1087,8 +1090,8 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 		first := !background
 		if grant != nil && first && grant.gen == g &&
 			!(encoderRange && g.encoderWarmPending(pos)) && grant.CompareAndSwap(true, false) {
-			if _, concurrent := g.src.(core.ConcurrentRangeReaderAt); !concurrent {
-				if src, ok := g.src.(core.ProvisionalReaderAt); ok {
+			if _, concurrent := g.from().(core.ConcurrentRangeReaderAt); !concurrent {
+				if src, ok := g.from().(core.ProvisionalReaderAt); ok {
 					prefixCtx, done := demandAt(pos)
 					n, proceed := m.copyArticlePrefix(prefixCtx, g, src, ch, pool, pos, rem, meter, encoderRange, interrupt)
 					if done != nil {
@@ -1136,7 +1139,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			cancelRead := func() {}
 			var warmed int
 			if !background {
-				if retry, ok := g.src.(core.DirectPlayRetrier); ok && retry.RetryDirectPlay() {
+				if retry, ok := g.from().(core.DirectPlayRetrier); ok && retry.RetryDirectPlay() {
 					if budget, ok := ctx.Value(directReadBudgetKey{}).(time.Duration); ok && budget > 0 {
 						readCtx, cancelRead = context.WithTimeout(sourceCtx, budget)
 					}
@@ -1148,11 +1151,11 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			if background {
 				if core.IsWarmExtras(ctx) {
 					n, err = warmMetadataSource{MediaSource: g.src, ctx: ctx, gen: g}.ReadMetadataAtContext(ctx, (*bp)[:want], pos)
-				} else if cr, ok := g.src.(core.AnalysisReaderAt); ok && analysis {
+				} else if cr, ok := g.from().(core.AnalysisReaderAt); ok && analysis {
 					n, err = cr.ReadAtAnalysisContext(ctx, (*bp)[:want], pos)
-				} else if cr, ok := g.src.(core.PrefetchReaderAt); ok {
+				} else if cr, ok := g.from().(core.PrefetchReaderAt); ok {
 					n, err = cr.ReadAtPrefetchContext(ctx, (*bp)[:want], pos)
-				} else if cr, ok := g.src.(core.ContextReaderAt); ok {
+				} else if cr, ok := g.from().(core.ContextReaderAt); ok {
 					n, err = cr.ReadAtContext(ctx, (*bp)[:want], pos)
 				} else {
 					n, err = g.src.ReadAt((*bp)[:want], pos)
@@ -1161,13 +1164,13 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 				// Waiting for a warmed part uses the same deadline as demand.
 			} else if warmed > 0 {
 				n = warmed
-			} else if cr, ok := g.src.(core.ConcurrentRangeReaderAt); ok {
+			} else if cr, ok := g.from().(core.ConcurrentRangeReaderAt); ok {
 				// Each HTTP response owns its producer, including overlapping
 				// direct-play Cues and mid-file seeks. The backend bounds stalls.
 				// Do not retire its remaining blocks with a per-chunk context.
 				n, err = cr.ReadAtConcurrentContext(sourceCtx, (*bp)[:want], pos)
-			} else if cr, ok := g.src.(core.ContextReaderAt); ok {
-				if vr, ok := g.src.(core.ViewReaderAt); ok && !copyOnlyViews {
+			} else if cr, ok := g.from().(core.ContextReaderAt); ok {
+				if vr, ok := g.from().(core.ViewReaderAt); ok && !copyOnlyViews {
 					n, views, err = vr.ReadViewsAtContext(readCtx, (*bp)[:want], pos)
 				} else {
 					n, err = cr.ReadAtContext(readCtx, (*bp)[:want], pos)
@@ -1202,7 +1205,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 				if encoderRange || !g.sess.noteReadPos(pos, n, now, m.opts.SpeedGrace) {
 					g.sess.noteFetch(n, time.Since(readAt), now)
 				}
-				if rep, ok := g.src.(core.SourceDeliveryReporter); ok {
+				if rep, ok := g.from().(core.SourceDeliveryReporter); ok {
 					g.sess.recordDelivery(rep.SourceDelivery(), now)
 				}
 			}
@@ -1243,9 +1246,10 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 	}()
 	var previews core.PreviewDelivery // hears what goes out, if this is a play
 	if ctx.Value(playBytesKey{}) != nil {
-		previews, _ = g.src.(core.PreviewDelivery)
+		previews, _ = g.from().(core.PreviewDelivery)
 	}
 	m.feedPassing(ctx, g)
+	_, canGoBack := g.src.(core.AddressSource)
 	toPlay := ctx.Value(playBytesKey{}) != nil
 	flushFirst := !background
 	// Scoped background reads share the input's lifetime. Only primary input
@@ -1310,6 +1314,9 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 				previews.DeliveredToPlay(off+written, int64(k))
 			}
 			if k > 0 && toPlay && c.buf != nil {
+				if canGoBack {
+					m.feedPassing(ctx, g) // once the film comes from its folder
+				}
 				if feed := g.own.passing.feed.Load(); feed != nil {
 					feed.give(off+written, (*c.buf)[:k])
 				}

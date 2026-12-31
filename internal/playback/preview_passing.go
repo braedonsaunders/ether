@@ -120,7 +120,7 @@ func (m *Manager) feedPassing(ctx context.Context, g *generation) {
 	if on == nil || p.over.Load() || p.started.Load() || ctx.Value(playBytesKey{}) == nil {
 		return
 	}
-	if _, ok := g.src.(core.LocalPreviewSource); !ok || g.own.backing.Load() != nil && !g.onService() {
+	if _, ok := g.from().(core.LocalPreviewSource); !ok || g.own.backing.Load() != nil && !g.onService() {
 		return
 	}
 	var video core.StreamInfo
@@ -626,7 +626,10 @@ func (m *Manager) askBacking(g *generation) bool {
 	if m.ownBacking != nil {
 		ask = m.ownBacking
 	}
-	answer := ask(g.src.(core.LocalPreviewSource).LocalFile())
+	answer := datafs.Service // what a web address stands for
+	if _, address := g.src.(core.AddressSource); !address {
+		answer = ask(g.src.(core.LocalPreviewSource).LocalFile())
+	}
 	g.own.backing.Store(&answer)
 	if answer != datafs.Service {
 		g.own.passing.end()

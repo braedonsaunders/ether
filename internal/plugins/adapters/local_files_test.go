@@ -270,3 +270,31 @@ func TestForgedLocalFileGUIDInFallbacksRejected(t *testing.T) {
 		t.Fatalf("input Fallbacks slice mutated: len=%d", len(winner.Fallbacks))
 	}
 }
+
+type localFilm struct{ core.MediaSource }
+
+func (localFilm) Close() error { return nil }
+
+// A check reads the folder itself. Only a play may take another way.
+func TestLocalSourceOpensForAPlayOrACheck(t *testing.T) {
+	sources := adapters.NewStreamSources(nil)
+	var opened []string
+	open := func(what string) func(context.Context, string, string) (core.MediaSource, error) {
+		return func(_ context.Context, ref, id string) (core.MediaSource, error) {
+			opened = append(opened, what+" "+ref+" "+id)
+			return localFilm{}, nil
+		}
+	}
+	sources.SetLocalSourceOpen(open("check"), open("play"))
+	engine := sources.WrapEngine(nil)
+	payload := (adapters.LocalPayload{LocalRef: "local-file:7", ReleaseID: "local:1"}).Encode()
+	if ok, err := engine.CheckRelease(t.Context(), "local:1", payload); err != nil || !ok {
+		t.Fatalf("check: %v, %v", ok, err)
+	}
+	if _, err := engine.Open(t.Context(), "local:1", payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(opened) != 2 || opened[0] != "check local-file:7 local:1" || opened[1] != "play local-file:7 local:1" {
+		t.Errorf("opened %q", opened)
+	}
+}

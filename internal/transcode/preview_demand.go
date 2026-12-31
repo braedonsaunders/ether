@@ -1173,6 +1173,14 @@ type storedPath struct {
 	done bool
 }
 
+// storedLife is how long src can have such a preview, or nil.
+func storedLife(src core.TrickplaySource) context.Context {
+	if src.StoredLifetime != nil {
+		return src.StoredLifetime
+	}
+	return src.LocalLifetime
+}
+
 // storedPreviewPath asks for that place once per playback: the answer reads the
 // beginning and the end of the film. Whether a preview is there by now is looked
 // at each time, since it can still be made while the film plays. This never
@@ -1197,22 +1205,23 @@ func (t *Thumbnails) knowStoredPath(known *storedPath, path string) {
 }
 
 func (t *Thumbnails) storedPathLocked(src core.TrickplaySource) *storedPath {
-	known := t.storedPaths[src.InputURL]
-	if known == nil || known.life != src.LocalLifetime {
+	known, life := t.storedPaths[src.InputURL], storedLife(src)
+	if known == nil || known.life != life {
 		maps.DeleteFunc(t.storedPaths, func(_ string, p *storedPath) bool { return p.life.Err() != nil })
 		if t.storedPaths == nil {
 			t.storedPaths = make(map[string]*storedPath)
 		}
-		known = &storedPath{life: src.LocalLifetime}
+		known = &storedPath{life: life}
 		t.storedPaths[src.InputURL] = known
 	}
 	return known
 }
 
 // readStoredPreview returns the preview another program made for src. Only a
-// local file has one; a missing or damaged file means Ether makes its own.
+// file of the owner's folders has one; a missing or damaged file means Ether makes its own.
 func (t *Thumbnails) readStoredPreview(src core.TrickplaySource) (string, *BIF) {
-	if t.storedPreview == nil || src.LocalLifetime == nil || src.LocalLifetime.Err() != nil {
+	life := storedLife(src)
+	if t.storedPreview == nil || life == nil || life.Err() != nil {
 		return "", nil
 	}
 	path := t.storedPreviewPath(src)

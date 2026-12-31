@@ -15,6 +15,10 @@ type TrickplaySource struct {
 	Current func() bool `json:"-"`
 	// LocalLifetime permits independent seeks through an open local source.
 	LocalLifetime context.Context `json:"-"`
+	// StoredLifetime permits previews that another program stored for a file of
+	// the owner's folders, also if the film is read from a web address. Without
+	// it LocalLifetime counts.
+	StoredLifetime context.Context `json:"-"`
 	// Viewer ends when the app gives up on this one frame, as the Plex apps do
 	// on every move along the seek bar. Nil means nobody is waiting for it.
 	Viewer    context.Context `json:"-"`

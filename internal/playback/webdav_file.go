@@ -35,7 +35,10 @@ func (g *generation) webDAVFileMetadata() (int64, string, bool) {
 	revision := core.SourceRevision(&core.PlaySession{Key: g.sess.ident.key, Source: g.src})
 	// A provider URL or logical ID alone need not identify immutable
 	// bytes. Require a local file revision or a concrete source descriptor.
-	_, local := g.src.(core.LocalFileSource)
+	_, local := g.from().(core.LocalFileSource)
+	if !local {
+		_, local = g.from().(core.AddressSource)
+	}
 	if revision == "" || (!local && release.SourceHash == "" && release.InfoHash == "") {
 		return size, "", true
 	}

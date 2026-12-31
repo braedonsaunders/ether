@@ -28,7 +28,7 @@ func (g *generation) waitsForConnection() bool {
 	if g == nil {
 		return false
 	}
-	src, ok := g.src.(core.ConnectionWaiter)
+	src, ok := g.from().(core.ConnectionWaiter)
 	return ok && src.WaitsForConnection()
 }
 
@@ -107,7 +107,7 @@ const silentServerSwitch = 17 * time.Second
 // silence lasts. Without another copy the read waits on. A converted film has its own
 // watch, and so has a source that doesn't tell when it is silent.
 func (m *Manager) watchSilentServer(s *session, g *generation, direct bool, read *sourceRead, blocked time.Duration) {
-	src, ok := g.src.(core.SilentSource)
+	src, ok := g.from().(core.SilentSource)
 	if !ok || read == nil || blocked < deadSourceReadTime || src.SilentFor() < deadSourceReadTime {
 		return
 	}
@@ -278,7 +278,7 @@ func (m *Manager) verifyStalledRanges(parent context.Context, g *generation) err
 
 // noteLeftOut notes that this start does without the copy because its server is silent.
 func (g *generation) noteLeftOut() {
-	if _, ok := g.src.(core.SilentSource); ok {
+	if _, ok := g.from().(core.SilentSource); ok {
 		g.sess.mu.Lock()
 		g.sess.silentCopies = append(g.sess.silentCopies, g.releaseID())
 		g.sess.mu.Unlock()

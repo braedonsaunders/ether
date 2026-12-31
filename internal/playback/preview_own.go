@@ -135,7 +135,7 @@ func (m *Manager) ownContext(g *generation) context.Context {
 }
 
 func (g *generation) ownPreviewable() bool {
-	_, local := g.src.(core.LocalPreviewSource)
+	_, local := g.from().(core.LocalPreviewSource)
 	return local && !g.sess.ownPreviewsOver.Load()
 }
 
@@ -251,13 +251,13 @@ func (g *generation) endOwnPreviews() {
 // openOwn runs inside ownWork. From a mounted service the play's own handle does,
 // because only the file's attributes are asked for.
 func (g *generation) openOwn(service bool) error {
-	src := g.src.(core.LocalPreviewSource)
+	src := g.from().(core.LocalPreviewSource)
 	same := func(a, b os.FileInfo) bool {
 		return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 	}
 	if g.own.file != nil {
 		path := g.own.file.Name()
-		if named, ok := g.src.(interface{ LocalFilePath() string }); ok {
+		if named, ok := src.(interface{ LocalFilePath() string }); ok {
 			path = named.LocalFilePath()
 		}
 		now, err := os.Stat(path)
@@ -295,6 +295,12 @@ func (g *generation) openOwn(service bool) error {
 		opened := g.observation.Revision
 		g.mu.Unlock()
 		if opened == "" || opened != core.SourceRevision(&core.PlaySession{Key: g.sess.ident.key, Source: g.src}) {
+			return errOwnFileChanged
+		}
+	}
+	if film, ok := g.src.(core.AddressSource); ok {
+		// Its revision is that of the beginning, when the address had the film.
+		if began := film.FileIdentity(); info.Size() != began.Size || info.ModTime().UnixNano() != began.MtimeNS {
 			return errOwnFileChanged
 		}
 	}

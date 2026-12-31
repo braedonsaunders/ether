@@ -168,6 +168,9 @@ func prefersMP4InterleaveRemux(ps *core.PlaySession, opts core.DecideOptions) bo
 
 // ownFile reports a source whose bytes come from the owner's own disk.
 func ownFile(ps *core.PlaySession) bool {
+	if core.ReadsAddress(ps.Source) {
+		return false
+	}
 	if _, local := ps.Source.(core.LocalFileSource); local {
 		return true
 	}

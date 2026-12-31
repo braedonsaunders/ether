@@ -642,13 +642,13 @@ func (m *Manager) generationFor(inputURL string) *generation {
 func readMetadata(ctx context.Context, g *generation, p []byte, off int64) (int, error) {
 	// Providers can join overlapping demand with this prefetch while
 	// preserving their own admission limits and seek tracking.
-	if pr, ok := g.src.(core.PrefetchReaderAt); ok {
+	if pr, ok := g.from().(core.PrefetchReaderAt); ok {
 		return pr.ReadAtPrefetchContext(ctx, p, off)
 	}
-	if mr, ok := g.src.(core.MetadataReaderAt); ok {
+	if mr, ok := g.from().(core.MetadataReaderAt); ok {
 		return mr.ReadMetadataAtContext(ctx, p, off)
 	}
-	if cr, ok := g.src.(core.ContextReaderAt); ok {
+	if cr, ok := g.from().(core.ContextReaderAt); ok {
 		return cr.ReadAtContext(ctx, p, off)
 	}
 	return g.src.ReadAt(p, off)

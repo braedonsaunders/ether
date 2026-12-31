@@ -27,6 +27,7 @@ type startupStallEngine struct {
 	core.Engine
 	entered chan struct{}
 	resume  chan struct{}
+	address bool // the film comes from the web address of its folder
 }
 
 func (e *startupStallEngine) Open(ctx context.Context, id string, nzb []byte) (core.MediaSource, error) {
@@ -34,7 +35,21 @@ func (e *startupStallEngine) Open(ctx context.Context, id string, nzb []byte) (c
 	if err != nil || id != "primary" {
 		return src, err
 	}
-	return &startupStallSource{MediaSource: src, engine: e}, nil
+	stall := &startupStallSource{MediaSource: src, engine: e}
+	if e.address {
+		return awayStall{&awayFilm{MediaSource: src}, stall}, nil
+	}
+	return stall, nil
+}
+
+// awayStall is a film from the web address of its folder that stalls.
+type awayStall struct {
+	*awayFilm
+	stall *startupStallSource
+}
+
+func (s awayStall) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	return s.stall.ReadAtContext(ctx, p, off)
 }
 
 type startupStallSource struct {
@@ -227,11 +242,13 @@ func TestASilentPickGivesWayBeforeThePicture(t *testing.T) {
 		name     string
 		other    bool
 		delivers bool
+		address  bool // the picked film is read from the web address of its folder
 		plays    string
 	}{
-		{"another copy delivers", true, false, "next"},
-		{"there is no other copy", false, false, ""},
-		{"it delivers after all", true, true, "primary"},
+		{"another copy delivers", true, false, false, "next"},
+		{"there is no other copy", false, false, false, ""},
+		{"it delivers after all", true, true, false, "primary"},
+		{"it still has its folder", true, false, true, "primary"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			primary, next := mkv("primary", 12<<20, time.Minute), mkv("next", 64<<20, time.Minute)
@@ -244,7 +261,7 @@ func TestASilentPickGivesWayBeforeThePicture(t *testing.T) {
 			var lookup *synchronizedHLSLookup
 			h := newHarness(t, []*fakeRelease{primary, next}, ids, func(h *harness, o *Options) {
 				o.SpeedCheckInterval = time.Hour
-				e = &startupStallEngine{Engine: h.engine, entered: make(chan struct{}), resume: make(chan struct{})}
+				e = &startupStallEngine{Engine: h.engine, entered: make(chan struct{}), resume: make(chan struct{}), address: tc.address}
 				h.testEngine = e
 				lookup = &synchronizedHLSLookup{Transcoder: h.tr}
 				h.testTranscode = lookup
@@ -303,6 +320,9 @@ func TestASilentPickGivesWayBeforeThePicture(t *testing.T) {
 					t.Fatalf("event = %+v", ev)
 				}
 				return
+			}
+			if s.pickSearched != (tc.plays == "next") && !tc.delivers {
+				t.Errorf("looked for another copy: %v", s.pickSearched)
 			}
 			if got := s.current().releaseID(); got != tc.plays || h.m.lookup(ps.ID) == nil {
 				t.Fatalf("plays %s, want %s", got, tc.plays)

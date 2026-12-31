@@ -51,7 +51,7 @@ func (m *Manager) copyArticlePrefix(ctx context.Context, g *generation, src core
 			if encoderRange || !g.sess.noteReadPos(at, n, now, m.opts.SpeedGrace) {
 				g.sess.noteFetch(n, time.Since(start), now)
 			}
-			if rep, ok := g.src.(core.SourceDeliveryReporter); ok {
+			if rep, ok := g.from().(core.SourceDeliveryReporter); ok {
 				g.sess.recordDelivery(rep.SourceDelivery(), now)
 			}
 		}

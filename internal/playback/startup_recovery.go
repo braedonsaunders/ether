@@ -68,7 +68,8 @@ func (m *Manager) checkStartupStarvation(s *session, g *generation, b core.Recov
 	if blocked >= startupStallEvidence && s.startupDeliveryEpoch == epoch && s.tracksStartupDeliveryLocked(g) {
 		s.startupDeliveryInterrupted = true
 	}
-	if !s.pickSearched && blocked >= pickSilentTime && now.Sub(lastByte) >= pickSilentTime && s.pickCanGiveWayLocked() {
+	// A film from the web address of its folder still has the folder.
+	if !s.pickSearched && !core.ReadsAddress(g.src) && blocked >= pickSilentTime && now.Sub(lastByte) >= pickSilentTime && s.pickCanGiveWayLocked() {
 		s.pickSearched = true
 		s.mu.Unlock()
 		m.noteUnansweredRead(g, read) // the next start asks for it before it takes this copy
@@ -172,7 +173,7 @@ func (m *Manager) trialSourceRange(ctx context.Context, g *generation, off, samp
 	ctx, cancel := context.WithTimeout(ctx, trialLimit)
 	defer cancel()
 	ctx = core.WithReadOrigin(ctx, "playback.failover", "replacement throughput trial")
-	reader, contextual := g.src.(core.ContextReaderAt)
+	reader, contextual := g.from().(core.ContextReaderAt)
 	if !g.acquire() {
 		return 0, errRetired
 	}

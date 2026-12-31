@@ -34,7 +34,7 @@ func (m *Manager) PreviewBudget(ctx context.Context, input string, at time.Durat
 			if m.PreviewFetchReason(input) != "" {
 				return core.ErrNotAvailable
 			}
-			if n > 0 && (resource != "bytes" || g.src.(core.PreviewSource).PreviewService() != service) {
+			if src, ok := g.from().(core.PreviewSource); n > 0 && (resource != "bytes" || !ok || src.PreviewService() != service) {
 				return core.ErrNotAvailable
 			}
 		}

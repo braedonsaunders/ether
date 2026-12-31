@@ -501,6 +501,9 @@ func TestCheapSpeechGateAndSpeechEnergyDefaults(t *testing.T) {
 	if !isCheapSpeechSource(ReleaseAccess{URL: "/volumes/movies/film.mkv", Source: "rel-1"}) {
 		t.Fatal("local path should be cheap speech")
 	}
+	if isCheapSpeechSource(ReleaseAccess{Source: "local:film-1", Remote: true}) {
+		t.Error("a film that is read from its folder's web address is not cheap to listen to")
+	}
 	if !isCheapSpeechSource(ReleaseAccess{Source: "local:film-1"}) {
 		t.Fatal("local: source should be cheap speech")
 	}

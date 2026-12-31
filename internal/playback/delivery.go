@@ -80,7 +80,7 @@ func (m *Manager) MediaRedirect(ctx context.Context, id string, remote, preview 
 	if !ok {
 		return core.DirectSourceLink{}, false
 	}
-	src, ok := g.src.(core.DirectURLSource)
+	src, ok := g.from().(core.DirectURLSource)
 	if !ok {
 		m.NoteMediaRelay(id, "no direct link for this file")
 		return core.DirectSourceLink{}, false
@@ -88,7 +88,7 @@ func (m *Manager) MediaRedirect(ctx context.Context, id string, remote, preview 
 	link, ok := src.DirectURL()
 	if !ok || link.URL == "" {
 		reason := ""
-		if relay, ok := g.src.(interface{ MediaRelayReason() string }); ok {
+		if relay, ok := g.from().(interface{ MediaRelayReason() string }); ok {
 			reason = relay.MediaRelayReason()
 		}
 		m.NoteMediaRelay(id, cmp.Or(reason, "no direct link for this file"))

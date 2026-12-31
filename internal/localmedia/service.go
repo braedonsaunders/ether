@@ -65,6 +65,11 @@ type Options struct {
 	// ReadAddress asks the web address for n bytes at off of a file. Its error is
 	// a webfolder.Failure.
 	ReadAddress func(ctx context.Context, a webfolder.Grant, rel string, off, n int64) (webfolder.Range, error)
+	// AddressUsable reports that a play may use an address now. Nil is always.
+	AddressUsable func() bool
+	// OpenAddress opens a film that ReadAddress has shown to be the folder's.
+	// Without it films are only read from their folder.
+	OpenAddress func(context.Context, webfolder.File) (core.MediaSource, error)
 }
 
 // Service is the local-files store. db must already be migrated.
@@ -86,7 +91,10 @@ type Service struct {
 	unseal                 func(name, sealed string) ([]byte, error)
 	mountOf                func(string) datafs.Mount
 	readAddress            func(ctx context.Context, a webfolder.Grant, rel string, off, n int64) (webfolder.Range, error)
+	addressUsable          func() bool
 	addressTests           sync.Map // root id of a running test
+	openAddress            func(context.Context, webfolder.File) (core.MediaSource, error)
+	addressLate            func() <-chan time.Time // called when an address is asked
 	addresses              addressUses
 
 	// countMu guards appliedSinceCount, the per-root count of bulk
@@ -145,6 +153,9 @@ func New(db *sql.DB, o Options) (*Service, error) {
 		seal:                   o.Seal,
 		unseal:                 o.Unseal,
 		readAddress:            o.ReadAddress,
+		addressUsable:          o.AddressUsable,
+		openAddress:            o.OpenAddress,
+		addressLate:            func() <-chan time.Time { return time.After(addressWait) },
 		mountOf:                datafs.MountOf,
 		appliedSinceCount:      map[int64]int64{},
 	}, nil

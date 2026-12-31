@@ -51,6 +51,8 @@ func (a *App) localMediaService() *localmedia.Service {
 		Seal:                   a.cfg.Seal,
 		Unseal:                 a.cfg.Unseal,
 		ReadAddress:            a.readFolderAddress,
+		AddressUsable:          func() bool { return a.media != nil && a.media.KeepsFilms() },
+		OpenAddress:            a.openFolderAddress,
 		OnMembershipChanged: func(id core.LibraryID) {
 			if a.libraries != nil {
 				a.libraries.ContentsChanged()
@@ -432,6 +434,17 @@ func (a *App) readFolderAddress(ctx context.Context, address webfolder.Grant, re
 		return webfolder.Range{}, webfolder.NoAnswer
 	}
 	return a.debrid.OpenFolderAddress(ctx, address, rel, off, n)
+}
+
+func (a *App) openFolderAddress(ctx context.Context, file webfolder.File) (core.MediaSource, error) {
+	if a.media == nil {
+		return nil, webfolder.NoAnswer
+	}
+	film, err := a.media.OpenFolder(ctx, file)
+	if err != nil {
+		return nil, err
+	}
+	return film, nil
 }
 
 func localMarkerKey(file localmedia.File, episode core.EpisodeNumber) core.RatingKey {

@@ -263,7 +263,7 @@ func (m *Manager) openKindCandidateWatched(ctx context.Context, s *session, excl
 		rel core.Release
 	)
 	if s.kindOpenCandidate != nil {
-		src, rel, err = s.kindOpenCandidate(core.WithSearchClient(ctx, s.ident.clientID), exclude)
+		src, rel, err = s.kindOpenCandidate(core.WithSearchClient(s.folderContext(ctx), s.ident.clientID), exclude)
 	} else {
 		defaultID := kindIdentity(core.KindInput{SourceID: s.kindSourceID, Title: s.title})
 		if slices.Contains(exclude, defaultID) {

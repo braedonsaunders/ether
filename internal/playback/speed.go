@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -192,7 +191,7 @@ func (m *Manager) speedEvidence(s *session, g *generation, now time.Time) (e pla
 	if e.pending != nil {
 		e.blocked = now.Sub(e.pending.start)
 	}
-	if rep, ok := g.src.(core.SourceDeliveryReporter); ok {
+	if rep, ok := g.from().(core.SourceDeliveryReporter); ok {
 		e.delivery, e.hasDelivery = rep.SourceDelivery(), true
 	}
 	s.mu.Lock()
@@ -217,8 +216,10 @@ func (m *Manager) speedEvidence(s *session, g *generation, now time.Time) (e pla
 const downFailoverHeadroom = 0.7
 const deadSourceReadTime = 8 * time.Second
 
-// ownFile reports a file from the owner's folders.
-func (g *generation) ownFile() bool { return strings.HasPrefix(g.releaseID(), "local:") }
+// ownFile reports a file that is read from the owner's folders.
+func (g *generation) ownFile() bool {
+	return g != nil && core.ReadsOwnFile(g.releaseID(), sharedInner(g.src))
+}
 
 // waitsSilently reports a source whose reads can hang without an error.
 func (g *generation) waitsSilently() bool {
@@ -508,7 +509,7 @@ func (m *Manager) observeTimelineStall(s *session, now time.Time, sampled *gener
 		}
 	}
 	observer, yes := m.deps.Resolver.(core.SourceDeliveryObserver)
-	if !yes {
+	if !yes || core.ReadsAddress(g.src) {
 		return
 	}
 	if _, buffer, bufferKnown := m.repairHorizon(g, core.RepairEvent{Offset: -1}); bufferKnown && buffer >= 12*time.Second {
@@ -597,7 +598,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 		return
 	}
 	media := mediaBps(g.infoSnapshot(), g.src.Size())
-	if media > 0 && g.res != nil {
+	if media > 0 && g.res != nil && !core.ReadsAddress(g.src) {
 		protocol, release := g.res.Release.Protocol, g.releaseID()
 		rate, measuredAt := evidence.sourceRate(), evidence.read.last
 		if evidence.hasDelivery {
@@ -607,7 +608,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 			release = ""
 		}
 		if !hasHLS && decision == core.DecisionDirectPlay && (protocol == core.ProtocolTorrent || protocol == core.ProtocolHTTP) {
-			if source, ok := g.src.(interface{ DirectPlaybackCapacity() float64 }); ok {
+			if source, ok := g.from().(interface{ DirectPlaybackCapacity() float64 }); ok {
 				if capacity := source.DirectPlaybackCapacity(); capacity > 0 && capacity < media && (rate <= 0 || capacity < rate) {
 					rate, measuredAt = capacity, now
 				}
@@ -677,10 +678,14 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	if hasHLS && m.checkEncoderSpeed(s, g, hls, time.Now()) {
 		return // encoder-bound output is not evidence against the provider
 	}
-	retry, canRetry := g.src.(core.DirectPlayRetrier)
+	retry, canRetry := g.from().(core.DirectPlayRetrier)
 	retryableDirect := !hasHLS && decision == core.DecisionDirectPlay && canRetry && retry.RetryDirectPlay()
 	sourceRate := evidence.sourceRate()
 	linkLimit := directLinkLimit(media, sourceRate, evidence.clientBps)
+	if !firstStall.IsZero() && now.Sub(firstStall) <= 2*time.Minute && linkLimit == 0 &&
+		(recovery.SeekAt.IsZero() || firstStall.After(recovery.SeekAt)) && m.leaveAddress(s, g) {
+		return
+	}
 	if repeated && ((hasHLS && replacementAllowed) ||
 		(!hasHLS && decision == core.DecisionDirectPlay && s.canRestartDirectPlay() && ((replacementAllowed && !retryableDirect) || linkLimit > 0))) {
 		if linkLimit == 0 && realPlay && media > 0 && evidence.stallBps(media) > 0 && (sourceRate <= 0 || sourceRate < media) {
@@ -785,7 +790,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	verdictFresh, verdictSlow := advanceSlowSpeedChecks(&s.deliverySlowChecks, eligible && waitingOnSource, ratio, blocked, now, evidence.read, clearlySourceLimited)
 	lastSrcPos := s.lastSrcPos
 	s.speedMu.Unlock()
-	if sampleOK {
+	if sampleOK && !core.ReadsAddress(g.src) {
 		if observer, yes := m.deps.Resolver.(core.SourceDeliveryObserver); yes {
 			observer.ObserveSourceDelivery(g.res.Release, sampleBps)
 		}
@@ -800,7 +805,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	// A replacement can look slow while building its first buffer. Only
 	// prepare another release once the current one shows sustained trouble.
 	replacementAtRisk := eligible && slow >= 2 && bufferKnown && bufferRunway(buffer, ratio) <= 5*time.Second
-	prepareAlternate := !g.historyFailover || replacementAtRisk
+	prepareAlternate := (!g.historyFailover || replacementAtRisk) && !core.ReadsAddress(g.src)
 	if canAdapt && prepareAlternate && hasHLS && ok && ratio < 1 {
 		m.prepareSpeedAlternate(g)
 	}
@@ -828,7 +833,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	}
 	adaptTriggered := canAdapt && triggered(freshSlow, slow)
 	verdictTriggered := waitingOnSource && triggered(verdictFresh, verdictSlow)
-	if !adaptTriggered && !verdictTriggered {
+	if !adaptTriggered && !verdictTriggered || m.leaveAddress(s, g) {
 		return
 	}
 	var at time.Duration
@@ -859,7 +864,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 		return
 	}
 	if observer, yes := m.deps.Resolver.(core.SourceDeliveryObserver); yes {
-		if stallBps := evidence.stallBps(media); stallBps > 0 {
+		if stallBps := evidence.stallBps(media); stallBps > 0 && !core.ReadsAddress(g.src) {
 			observer.ObserveSourceStall(g.res.Release, stallBps)
 		}
 	}

@@ -388,3 +388,27 @@ func TestDirectRestartDecisionUsesBudgetAndReplacementAudio(t *testing.T) {
 		t.Fatalf("copy-only restart decision = %+v, %v", d, err)
 	}
 }
+
+type addressFilm struct {
+	core.MediaSource
+	core.AddressSource
+	file core.MediaSource
+}
+
+func (f addressFilm) FolderFile() core.MediaSource { return f.file }
+func (f addressFilm) ReadsAddress() bool           { return f.file == nil }
+
+// A badly mixed film needs reads at two places at once. That is fine on a disk
+// and slow from a web address.
+func TestOwnFileGoesByTheSource(t *testing.T) {
+	ps := &core.PlaySession{Resolution: &core.Resolution{Release: core.Release{ID: "local:1", Name: "Film.mkv"}}}
+	for _, there := range []bool{false, true} {
+		ps.Source = addressFilm{}
+		if !there {
+			ps.Source = addressFilm{file: &struct{ core.MediaSource }{}}
+		}
+		if got := ownFile(ps); got == there {
+			t.Errorf("read from the address %v: own file %v", there, got)
+		}
+	}
+}

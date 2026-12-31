@@ -72,11 +72,11 @@ func (m *Manager) noteDelivery(g *generation, n int, waited, wrote time.Duration
 		return
 	}
 	var ready int64
-	if src, ok := g.src.(core.BufferedSource); ok {
+	if src, ok := g.from().(core.BufferedSource); ok {
 		ready = src.BufferedAhead()
 	}
 	asking := 0
-	if src, ok := g.src.(core.SourceDeliveryReporter); ok {
+	if src, ok := g.from().(core.SourceDeliveryReporter); ok {
 		asking = src.SourceDelivery().InFlight
 	}
 	m.log.Log(context.Background(), level, "direct play delivery times", "session", s.id, "release", g.releaseID(),

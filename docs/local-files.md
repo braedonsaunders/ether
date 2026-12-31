@@ -132,6 +132,44 @@ allows only 10 seconds for stopping. Allow more with `docker stop -t 60`, or
 with `stop_grace_period: 60s` under the service in your compose file. If it
 stayed off, start it again once the mount answers.
 
+### Read films straight from the service behind a mount
+
+If the service behind a mount also offers its files over WebDAV or HTTP, Ether
+can read films straight from there. Films then don't pass through the mount,
+and dragging the seek bar can show thumbnails for the whole film. Thumbnails
+ahead of time are made only from the parts that have already loaded.
+
+Sign in as the owner, open the library's **Sources** tab and choose
+**More actions → Web address…** on the folder. Enter:
+
+- **Web address.** The address of the service's folder that is mounted, not of
+  your library folder inside it. For example, if `/mnt/cloud` is the mount
+  and `http://nas:9999/dav` shows the same folders as `/mnt/cloud`, enter
+  `http://nas:9999/dav`, also when your library folder is
+  `/mnt/cloud/movies`. If the library folder only has links, it is the address
+  of the mount the links lead to. If a container has only a part of the mount,
+  the address is still that of the whole mount.
+- **Username and password**, if the service asks for them. An address with a
+  login in it is refused. An `@` in the address is written `%40`. Outside your
+  home network a login needs `https`.
+
+**Test** compares one film at the address with the same film in the folder, and
+shows the full address that it asked for. If they don't match, it says why and
+which folder the address must lead to.
+
+The folder stays the source of the library. Ether still scans it, and before
+each play it checks that the file at the address has the same size and the same
+beginning as the file in the folder. If the address is slow, doesn't answer or
+has another file, Ether plays from the folder. If the address fails during a
+play, Ether goes on from the folder at the same place, to the end of that play.
+
+- The service must send parts of a file when asked (byte ranges).
+- Downloads always read from the folder.
+- Without a disk cache (**No disk cache** in the cache settings), everything is
+  read from the folder.
+- A cache that the mount keeps itself, such as rclone's, isn't used for films
+  read from the address.
+
 ## Put folders and catalogue sources in one library
 
 A movie or TV library can combine folders and catalogue sources. Open the library's **Sources** tab and select **Add

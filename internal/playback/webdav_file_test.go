@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -84,6 +86,173 @@ func TestWebDAVETagRequiresConcreteFileRevision(t *testing.T) {
 	_, newSize, _ := file(101, "descriptor-a").webDAVFileMetadata()
 	if original == "" || newRevision == "" || newSize == "" || original == newRevision || original == newSize {
 		t.Fatalf("validators for original, revised, resized file = %q, %q, %q", original, newRevision, newSize)
+	}
+}
+
+// addressFilm is a film of a folder that is read from the folder's address.
+type addressFilm struct {
+	fakeSource
+	ended bool
+	file  core.MediaSource
+	back  bool // the film is read from file
+}
+
+func (f *addressFilm) AddressEnded() bool { return f.ended }
+func (f *addressFilm) LeaveAddress()      {}
+func (f *addressFilm) ReadsAddress() bool { return !f.back }
+func (f *addressFilm) FolderFile() core.MediaSource {
+	if f.back {
+		return f.file
+	}
+	return nil
+}
+func (f *addressFilm) OpenFile(context.Context) (core.MediaSource, error) {
+	return f.file, nil
+}
+func (f *addressFilm) FileIdentity() core.FileIdentity {
+	return core.FileIdentity{Device: 1, Inode: 2, Size: f.Size(), MtimeNS: 3}
+}
+
+// Rules for files on a disk or mount go by where the film is read, and its
+// version by the folder's file.
+func TestFilmFromAFolderAddress(t *testing.T) {
+	src := &addressFilm{fakeSource: fakeSource{rel: mkv("local:1", 100, time.Minute)}}
+	g := &generation{
+		sess: &session{ident: identity{key: movieKey}}, src: src,
+		res: &core.Resolution{Release: core.Release{ID: "local:1", GUID: "local-file:1", Protocol: "direct"}},
+	}
+	if g.ownFile() || g.waitsSilently() || !needsWarmBuffer(g.src) {
+		t.Error("a film from the address is treated as a file on a disk")
+	}
+	if _, tag, ok := g.webDAVFileMetadata(); !ok || tag == "" {
+		t.Errorf("no validator for the film: %q, %v", tag, ok)
+	}
+	src.file, src.back = &fakeSource{rel: src.rel}, true
+	if !g.ownFile() || !g.waitsSilently() {
+		t.Error("a film on the mount isn't treated as a file there")
+	}
+}
+
+// A play joins a film that is open from an address only as long as the owner
+// leaves the address as it is.
+func TestPlayJoinsNoEndedAddress(t *testing.T) {
+	var opened []*addressFilm
+	h := newHarness(t, []*fakeRelease{mkv("local:1", 100, time.Minute)}, []string{"local:1"})
+	h.m.deps.OpenResolution = func(context.Context, *core.Resolution) (core.MediaSource, error) {
+		opened = append(opened, &addressFilm{fakeSource: fakeSource{rel: mkv("local:1", 100, time.Minute)}})
+		return opened[len(opened)-1], nil
+	}
+	res := &core.Resolution{Release: core.Release{ID: "local:1"}, NZB: []byte("local-file:1")}
+	open := func() core.MediaSource {
+		t.Helper()
+		src, err := h.m.openShared(t.Context(), res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return src
+	}
+	first, second := open(), open()
+	if len(opened) != 1 {
+		t.Fatalf("two plays opened the film %d times", len(opened))
+	}
+	opened[0].ended = true
+	third, fourth := open(), open()
+	if len(opened) != 2 || sharedInner(third) != core.MediaSource(opened[1]) || sharedInner(fourth) != sharedInner(third) {
+		t.Errorf("after a change of the address the film was opened %d times", len(opened))
+	}
+	for _, src := range []core.MediaSource{first, second, third, fourth} {
+		_ = src.Close()
+	}
+	if !opened[0].closed.Load() || !opened[1].closed.Load() || len(h.m.shared) != 0 {
+		t.Error("a film stays open")
+	}
+}
+
+// A download that asked for the folder doesn't read a play's film from the address, and
+// the play keeps its own. Two such downloads share the folder's file.
+func TestDownloadLeavesThePlayItsAddress(t *testing.T) {
+	var opened []bool // from the folder
+	h := newHarness(t, []*fakeRelease{mkv("local:1", 100, time.Minute)}, []string{"local:1"})
+	h.m.deps.OpenResolution = func(ctx context.Context, _ *core.Resolution) (core.MediaSource, error) {
+		opened = append(opened, core.FolderOnly(ctx))
+		if core.FolderOnly(ctx) {
+			return &fakeSource{rel: mkv("local:1", 100, time.Minute)}, nil
+		}
+		return &addressFilm{fakeSource: fakeSource{rel: mkv("local:1", 100, time.Minute)}}, nil
+	}
+	res := &core.Resolution{Release: core.Release{ID: "local:1"}, NZB: []byte("local-file:1")}
+	open := func(ctx context.Context) core.MediaSource {
+		t.Helper()
+		src, err := h.m.openShared(ctx, res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return src
+	}
+	play := open(t.Context())
+	download := core.WithFolderOnly(t.Context())
+	first := open(download)
+	second := open(context.WithValue(download, warmOpenWinnerKey{}, play))
+	again, look := open(t.Context()), open(core.WithUnattendedMedia(t.Context()))
+	if !slices.Equal(opened, []bool{false, true}) || core.ReadsAddress(sharedInner(first)) || sharedInner(first) != sharedInner(second) {
+		t.Errorf("opened from the folder: %v", opened)
+	}
+	if sharedInner(again) != sharedInner(play) || sharedInner(look) != sharedInner(play) {
+		t.Error("another play or a look at the film doesn't share the play's source")
+	}
+	for _, src := range []core.MediaSource{play, first, second, again, look} {
+		_ = src.Close()
+	}
+	if len(h.m.shared) != 0 {
+		t.Error("a film stays open")
+	}
+}
+
+// Previews that another program stored go by the folder's file.
+func TestStoredPreviewOfAFilmFromAnAddress(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("local:1", 100, time.Minute)}, []string{"local:1"})
+	ps := h.prepare(owner, movieKey, "stored-preview")
+	g, input := h.m.lookup(ps.ID).current(), h.m.InputURL(ps.ID)
+	looks := func() (found bool) {
+		return h.m.WithLocalFile(input, func(f *os.File) { found = f == os.Stdin }) && found
+	}
+	if h.m.StoredPreviewLifetime(input) != nil || looks() {
+		t.Error("a film from elsewhere has stored previews")
+	}
+	g.src = &addressFilm{fakeSource: fakeSource{rel: g.src.(*fakeSource).rel}, file: openFile{&fakeSource{rel: mkv("local:1", 100, time.Minute)}}}
+	if life := h.m.StoredPreviewLifetime(input); life == nil || life != g.ctx || h.m.LocalPreviewLifetime(input) != nil {
+		t.Error("the film's stored previews are not looked for, or it is read like a file on a disk")
+	}
+	if !looks() {
+		t.Error("the folder's file wasn't looked at")
+	}
+}
+
+type openFile struct{ core.MediaSource }
+
+func (openFile) LocalFile() *os.File { return os.Stdin }
+
+// A look whether a title is there reads the folder itself.
+func TestFileCheckReadsTheFolder(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("local:1", 100, time.Minute)}, []string{"local:1"})
+	engine, folder := h.m.deps.Engine, false
+	h.m.deps.OpenResolution = func(ctx context.Context, res *core.Resolution) (core.MediaSource, error) {
+		folder = core.FolderOnly(ctx)
+		return engine.Open(ctx, res.Release.ID, res.NZB)
+	}
+	if live, err := h.m.CheckFileAvailability(t.Context(), owner, movieKey, defaultCaps("check"), "local:1"); err != nil || !live || !folder {
+		t.Errorf("there %v, %v, the folder only %v", live, err, folder)
+	}
+}
+
+func TestDownloadsReadTheFolder(t *testing.T) {
+	for _, tc := range []struct {
+		caps core.ClientCaps
+		want bool
+	}{{core.ClientCaps{}, false}, {core.ClientCaps{Download: true}, true}, {core.ClientCaps{OriginalDownload: true}, true}} {
+		if got := core.FolderOnly((&session{caps: tc.caps}).folderContext(t.Context())); got != tc.want {
+			t.Errorf("download %v: only the folder %v", tc.caps.Download || tc.caps.OriginalDownload, got)
+		}
 	}
 }
 

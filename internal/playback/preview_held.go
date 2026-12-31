@@ -14,13 +14,14 @@ import (
 
 // heldSource is where held reads of this generation go, or nil.
 func (m *Manager) heldSource(g *generation) core.HeldReaderAt {
-	if _, local := g.src.(core.LocalFileSource); local {
+	film := g.from()
+	if _, local := film.(core.LocalFileSource); local {
 		if g.own.key.Load() == nil || !g.ownPreviewable() {
 			return nil
 		}
 		return ownFile{m, g, g.src.Size()}
 	}
-	src, _ := g.src.(core.HeldReaderAt)
+	src, _ := film.(core.HeldReaderAt)
 	return src
 }
 

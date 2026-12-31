@@ -21,6 +21,10 @@ func (e *Engine) passThrough() bool {
 	return e.cache == nil
 }
 
+// KeepsFilms reports a disk cache that keeps what is streamed. Without one a play
+// can't read ahead as far as a slow service needs.
+func (e *Engine) KeepsFilms() bool { return !e.passThrough() }
+
 type historyKey struct {
 	file  *remoteFile
 	block int64

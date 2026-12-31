@@ -179,6 +179,36 @@ func TestEnrichRemembersNapiHashForLocalFiles(t *testing.T) {
 	}
 }
 
+// The hashes of a film that is read from its folder's web address come from the
+// folder's file.
+func TestEnrichHashesTheFolderFile(t *testing.T) {
+	svc := New(Options{NapiProjekt: config.NapiProjekt{Enabled: true}, CacheDir: t.TempDir()})
+	video := bytes.Repeat([]byte("film"), 1<<19)
+	want, _ := NapiHash(bytes.NewReader(video), int64(len(video)))
+	title := &core.Title{Key: core.MovieKey(42), Type: core.TypeMovie}
+	res := &core.Resolution{Release: core.Release{ID: "local:1", Name: "Film.mkv"}}
+	src := &addressSource{file: bytesSource{bytes.NewReader(video)}}
+	svc.EnrichWithLocal(t.Context(), title, nil, res, src, &core.MediaInfo{}, nil, Preferences{})
+	if got := svc.lookupNapiHash(title, "Film.mkv"); got != want {
+		t.Errorf("hash %q, want %q", got, want)
+	}
+}
+
+// addressSource fails on every read of its own.
+type addressSource struct {
+	core.MediaSource
+	file core.MediaSource
+}
+
+func (s *addressSource) FileIdentity() core.FileIdentity                    { return core.FileIdentity{} }
+func (s *addressSource) AddressEnded() bool                                 { return false }
+func (s *addressSource) Size() int64                                        { return s.file.Size() }
+func (s *addressSource) ReleaseID() string                                  { return "local:1" }
+func (s *addressSource) FolderFile() core.MediaSource                       { return nil }
+func (s *addressSource) LeaveAddress()                                      {}
+func (s *addressSource) ReadsAddress() bool                                 { return true }
+func (s *addressSource) OpenFile(context.Context) (core.MediaSource, error) { return s.file, nil }
+
 type bytesSource struct{ *bytes.Reader }
 
 func (b bytesSource) Name() string      { return "Film.mkv" }

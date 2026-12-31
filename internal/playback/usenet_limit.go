@@ -22,7 +22,7 @@ func (g *generation) usesUsenet() bool {
 }
 
 func (g *generation) tracksUsenetReads() bool {
-	src, ok := g.src.(core.UsenetArticleSource)
+	src, ok := g.from().(core.UsenetArticleSource)
 	return ok && src.UsesUsenetReadCallback()
 }
 

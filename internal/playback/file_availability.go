@@ -95,7 +95,7 @@ func (m *Manager) CheckFileAvailability(ctx context.Context, user *core.User, ke
 			if err != nil || title == nil {
 				return result{err: errFileCheckInconclusive}
 			}
-			sctx, _ := core.WithSpeculative(ctx)
+			sctx, _ := core.WithSpeculative(core.WithFolderOnly(ctx))
 			wctx := core.WithIndexerPurpose(sctx, core.IndexerPurposeWarmup)
 			res, err := m.deps.Resolver.Resolve(wctx, core.ResolveRequest{Title: title, Client: caps, User: &u, Prefer: release, PreferredOnly: release != ""})
 			// An on-demand release is inconclusive when the owner has not let
