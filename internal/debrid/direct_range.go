@@ -349,6 +349,9 @@ func (r *directRange) fill(f *remoteFile, ctx context.Context, first, maxRun int
 // Nor may it be large when nobody knows how fast the film is.
 func (f *remoteFile) reserveRequest() int64 {
 	maxRun, _, _ := f.e.tuning()
+	if f.folder && f.slowConnections() {
+		return f.readAheadSpan(maxRun) // slow to answer
+	}
 	if f.bitrateFloor.Load() <= 0 || f.slowConnections() {
 		return maxRun
 	}

@@ -66,6 +66,14 @@ func (s *httpSource) aheadBudget() int64 {
 // Startup remains urgent until the first consumption measurement.
 // The scan never exceeds the existing bounded read-ahead horizon.
 func (s *httpSource) readAheadDialUrgent(epoch context.Context) bool {
+	return s.holdsLess(epoch, lowReserve, math.MaxInt64)
+}
+
+// lowReserve is the seconds of film below which read-ahead is urgent.
+const lowReserve = 2.5
+
+// holdsLess reports less than seconds of film ahead of the player, and less than most bytes.
+func (s *httpSource) holdsLess(epoch context.Context, seconds float64, most int64) bool {
 	s.mu.Lock()
 	active := !s.closed && epoch == s.raCtx && epoch.Err() == nil
 	measured, rate, playhead := s.sustain.measured, s.sustain.rate, s.sustain.playhead
@@ -79,11 +87,11 @@ func (s *httpSource) readAheadDialUrgent(epoch context.Context) bool {
 	}
 	f := s.f
 	rate = max(rate, float64(f.bitrateFloor.Load()))
-	lowWater := int64(min(float64(maxReadAheadBytes*defaultHostConnections), rate*2.5))
+	lowWater := int64(min(float64(maxReadAheadBytes*defaultHostConnections), rate*seconds))
 	if rate <= 0 {
 		lowWater = minReadAheadBytes
 	}
-	end := min(f.size, playhead+lowWater)
+	end := min(f.size, playhead+min(lowWater, most))
 	for idx := playhead / f.e.block; idx*f.e.block < end; idx++ {
 		f.bmu.Lock()
 		held := f.edges[idx] != nil || f.mem.Contains(idx)

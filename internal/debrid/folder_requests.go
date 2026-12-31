@@ -26,7 +26,9 @@ const (
 	// Reading ahead rests longer after each refusal in a row.
 	folderRestFirst = 2 * time.Second
 	folderRestMost  = 8 * time.Second
-	folderPoll      = 200 * time.Millisecond
+	// folderIdle is when a player that doesn't read has no claim to a place.
+	folderIdle = time.Second
+	folderPoll = 200 * time.Millisecond
 )
 
 // errFolderBusy is a service that has too much to do. The film is well.
@@ -93,6 +95,8 @@ type folderPlay struct {
 	source   *httpSource
 	side     int64        // bytes that were read in a row from what is held; both guarded by source.mu
 	sideEnd  int64        // where that was
+	reading  atomic.Int32 // reads of the player
+	readAt   atomic.Int64 // when the last one ended
 	reserves atomic.Int32 // loading the playback reserve
 	pointed  atomic.Int32 // pictures that somebody points at and that wait
 
@@ -244,9 +248,50 @@ func (s *httpSource) folderFreeLocked() bool {
 // Everything else has at most one place, and only while nothing of that is short of
 // one: first the picture that somebody points at, then all that nobody waits for.
 
+// folderReserve is how many seconds of film have to be here so that reading ahead
+// isn't short. The next request has to be answered before they are over.
+func (f *remoteFile) folderReserve() float64 {
+	return lowReserve + f.e.spans.startup(f.spanHostNow(), f.e.now())
+}
+
+// reads notes a read of the player until done is called.
+func (p *folderPlay) reads(now func() time.Time) (done func()) {
+	p.reading.Add(1)
+	return func() {
+		p.readAt.Store(now().UnixNano())
+		p.reading.Add(-1)
+	}
+}
+
+// folderShort reports a player that reads and has too little of the film ahead.
+func (s *httpSource) folderShort() bool {
+	s.mu.Lock()
+	epoch, paused := s.raCtx, s.paused
+	s.mu.Unlock()
+	reads := s.folder.reading.Load() > 0
+	if _, _, ahead := s.f.e.tuning(); ahead < 0 { // the owner has turned reading ahead off
+		return reads
+	}
+	idle := !reads && s.f.e.now().Sub(time.Unix(0, s.folder.readAt.Load())) >= folderIdle
+	return !paused && !idle && s.holdsLess(epoch, s.f.folderReserve(), s.folderReach()/2)
+}
+
+// folderReach is how much reading ahead may hold.
+func (s *httpSource) folderReach() int64 {
+	f, budget := s.f, s.aheadBudget()
+	maxRun, _, fixed := f.e.tuning()
+	if fixed > 0 {
+		return min(budget, fixed)
+	}
+	s.mu.Lock()
+	rate := max(s.sustain.rate, float64(f.bitrateFloor.Load()))
+	s.mu.Unlock()
+	return min(budget, int64(rate*f.folderReserve())+f.readAheadSpan(maxRun)*f.e.block)
+}
+
 // takeBeside takes the place for a request that isn't for the player.
 func (p *folderPlay) takeBeside(pointed bool) (leave func(), ok bool) {
-	if !pointed && (p.reserves.Load() > 0 || p.pointed.Load() > 0) {
+	if !pointed && (p.reserves.Load() > 0 || p.pointed.Load() > 0) || p.source.folderShort() {
 		return nil, false
 	}
 	p.mu.Lock()

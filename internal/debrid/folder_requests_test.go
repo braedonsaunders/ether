@@ -559,6 +559,50 @@ func (w breaksOff) Read([]byte) (int, error) {
 	return 0, io.ErrUnexpectedEOF
 }
 
+// A place goes to the player first, then to reading ahead and the reserve, then to the
+// picture that somebody points at and last to what nobody waits for.
+func TestFolderPlacesGoInOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newFarService(t, newMemCache())
+		src := r.play()
+		src.SetPlaybackRate(1 << 20)
+		p := src.web.folder
+		background, pointed := t.Context(), core.WithPointedPreview(t.Context())
+		may := func(when string, back, point bool) {
+			t.Helper()
+			for ctx, want := range map[context.Context]bool{background: back, pointed: point} {
+				leave, ok := p.takeBeside(core.IsPointedPreview(ctx))
+				if ok {
+					leave()
+				}
+				if ok != want {
+					t.Errorf("%s: pointed at %v, has a place %v", when, core.IsPointedPreview(ctx), ok)
+				}
+			}
+		}
+		may("nobody plays", true, true)
+		done := p.reads(time.Now)
+		may("the player waits", false, false)
+		done()
+		may("the player has read", false, false)
+		time.Sleep(folderIdle)
+		may("the player doesn't read", true, true)
+		p.reserves.Add(1)
+		may("the reserve loads", false, true)
+		p.reserves.Add(-1)
+		p.pointed.Add(1)
+		may("a picture waits", false, true)
+		p.pointed.Add(-1)
+		leave, _ := p.takeBeside(false)
+		may("another one loads", false, false)
+		leave()
+		r.plays(src, 100, 1)
+		time.Sleep(2 * time.Second)
+		r.plays(src, 101, 1)
+		may("enough is here", true, true)
+	})
+}
+
 func TestFolderRestGetsLonger(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var r folderRest

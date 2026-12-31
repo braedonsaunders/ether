@@ -98,6 +98,19 @@ func (s *hostSpans) span(host string, now time.Time, base int64) int64 {
 	return max(base, span)
 }
 
+// startup is how long host lately took for the first byte, in seconds, or 0.
+func (s *hostSpans) startup(host string, now time.Time) float64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.hosts == nil {
+		return 0
+	}
+	if sample, ok := s.hosts.Get(strings.ToLower(host)); ok && now.Sub(sample.at) < spanSampleTTL {
+		return sample.startup
+	}
+	return 0
+}
+
 // spanKey is what the samples of a host go by. The films behind the web address of
 // a folder can come from services that differ much, so each has its own.
 func (f *remoteFile) spanKey(host string) string {

@@ -5368,6 +5368,9 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 			s.noteSlowFilm()
 		}
 		s.beginConsumption(f.e.now())
+		if s.folder != nil {
+			defer s.folder.reads(f.e.now)()
+		}
 		defer func() {
 			s.recordConsumption(n, off, meterEpoch)
 			if n > 0 && s.speedAccount != nil && !core.IsSpeculative(ctx) {
@@ -5727,6 +5730,12 @@ func (s *httpSource) readAhead(caller, epoch context.Context, from int64) {
 	span := f.readAheadSpan(maxRun)
 	if fixed == 0 && span > baseRun {
 		window = max(window, min(budget, (span+maxRun)*f.e.block))
+	}
+	if f.folder && fixed == 0 {
+		// The next request goes out before the film needs it, however long the
+		// service takes to answer.
+		parallel = max(1, capRuns)
+		window = max(window, s.folderReach())
 	}
 	span = min(span, window/f.e.block)
 	adaptive := span > baseRun

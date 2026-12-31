@@ -6,6 +6,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // The request of an ordinary read ends with it, although its caller goes on, and the one
@@ -79,6 +81,38 @@ func TestFolderReadsPastABrokenCache(t *testing.T) {
 			t.Errorf("%d tries on the disk, asked %v: %v", cache.tries, asked, err)
 		}
 	})
+}
+
+// Somebody who points at a picture gets it also when little is read ahead.
+func TestFolderPictureBesideAShortReadAhead(t *testing.T) {
+	const rate = 6 << 20
+	for name, chunks := range map[string]int{"as Ether does": 0, "8 MiB": 1} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newFarService(t, newMemCache())
+				cfg := r.engine.svc.Config()
+				cfg.ReadAheadChunks = chunks
+				r.engine.svc.UpdateConfig(cfg)
+				src := r.play()
+				src.SetPlaybackRate(rate)
+				var after time.Duration
+				began := time.Now()
+				go func() {
+					time.Sleep(3 * time.Second)
+					if _, err := src.ReadAtPrefetchContext(core.WithPointedPreview(t.Context()), make([]byte, 1000), 900<<20); err == nil {
+						after = time.Since(began) - 3*time.Second
+					}
+				}()
+				for i := range int64(60) { // ten seconds
+					r.plays(src, 100+i, 1)
+					time.Sleep(time.Until(began.Add(time.Duration(i+1) * time.Second / 6)))
+				}
+				if after == 0 || after > 3*time.Second {
+					t.Errorf("the picture came after %v", after)
+				}
+			})
+		})
+	}
 }
 
 // A play can end between the two steps of a thumbnail's request.
