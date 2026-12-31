@@ -29,6 +29,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/ramcache"
 	"github.com/braedonsaunders/ether/internal/retryafter"
 	"github.com/braedonsaunders/ether/internal/safefetch"
+	"github.com/braedonsaunders/ether/internal/webfolder"
 )
 
 // Streaming parameters. The segment cache stores fixed blocks; HTTP range
@@ -499,11 +500,6 @@ func (e *Engine) Open(ctx context.Context, releaseID string, payload []byte) (co
 	if err != nil {
 		return nil, err
 	}
-	s := &httpSource{
-		f: f, last: -2,
-		priority: func() bool { return callerUrgent(ctx) },
-		addFrom:  ctx,
-	}
 	p, _ := f.payload()
 	if err := e.checkMediaPause(p.Provider, p.URL); err != nil && !e.isStored(f.id, p) {
 		e.releaseFile(f)
@@ -515,13 +511,10 @@ func (e *Engine) Open(ctx context.Context, releaseID string, payload []byte) (co
 			return nil, err
 		}
 	}
+	s := newSource(ctx, f)
 	if !p.IsDirect() && !p.IsPluginProvider() {
 		s.speedAccount = e.svc.entryByID(p.Provider)
 	}
-	s.own = new(ownBlocks)
-	lifetime, stop := context.WithCancel(context.WithValue(f.ctx, ownBlocksKey{}, s.own))
-	s.ctx, s.cancel = context.WithValue(lifetime, runSourceKey{}, lifetime), stop
-	s.raCtx, s.raCancel = newSeekEpoch(s.ctx)
 	if p.isCompressedZip() {
 		return &zipCompressedSource{
 			httpSource: s,
@@ -538,6 +531,24 @@ func (e *Engine) Open(ctx context.Context, releaseID string, payload []byte) (co
 		}
 	}
 	return s, nil
+}
+
+// newSource is a handle on f for the reader that ctx belongs to.
+func newSource(ctx context.Context, f *remoteFile) *httpSource {
+	s := &httpSource{
+		f: f, last: -2,
+		priority: func() bool { return callerUrgent(ctx) },
+		addFrom:  ctx,
+		own:      new(ownBlocks),
+	}
+	base := context.WithValue(f.ctx, ownBlocksKey{}, s.own)
+	if f.folder {
+		s.folder = &folderPlay{source: s}
+	}
+	lifetime, stop := context.WithCancel(base)
+	s.ctx, s.cancel = context.WithValue(lifetime, runSourceKey{}, lifetime), stop
+	s.raCtx, s.raCancel = newSeekEpoch(s.ctx)
+	return s
 }
 
 // zipCompressedSource wraps an httpSource streaming the compressed byte extent of
@@ -856,6 +867,10 @@ func (e *Engine) acquireFile(ctx context.Context, releaseID string, payload []by
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", core.ErrReleaseRejected, err)
 	}
+	return e.acquire(ctx, releaseID, p)
+}
+
+func (e *Engine) acquire(ctx context.Context, releaseID string, p Payload) (*remoteFile, error) {
 	if !p.IsDirect() && !p.IsPluginProvider() && !config.DebridKindAllowed(p.Kind) {
 		return nil, fmt.Errorf("debrid: provider kind %q is disabled by operator policy: %w", p.Kind, core.ErrSourceUnavailable)
 	}
@@ -1193,6 +1208,7 @@ type remoteFile struct {
 	expiryRetryAt   time.Time    // suppresses renewal after failure, guarded by linkGate
 	torBoxHoldUntil time.Time    // retryable renewal failure only, guarded by linkGate
 	serverErrors    serverErrors
+	folder          bool // of a library folder, read from its address
 	torBoxRenewals  int  // since the last working media response, guarded by mu
 	torBoxEdgeTried bool // one alternate-edge probe per recovery, guarded by mu
 	hasMedia        atomic.Bool
@@ -1259,7 +1275,7 @@ type remoteFile struct {
 func (e *Engine) newFile(id string, p Payload) *remoteFile {
 	_, conns, _ := e.tuning()
 	size := p.streamSize()
-	f := &remoteFile{e: e, id: id, key: p.engineKey(id), tag: p.fileTag(), part: p.cachePart(), size: size, pl: p,
+	f := &remoteFile{folder: p.folder != nil, e: e, id: id, key: p.engineKey(id), tag: p.fileTag(), part: p.cachePart(), size: size, pl: p,
 		flights: map[int64]*blockFlight{}, mem: lru.New(lru.Options[int64, []byte]{MaxEntries: memBlocksPerFile, Cost: blockMemoryCost}), stored: map[int64]bool{}, failedGen: -1, expiredGen: -1, previewRefused: -1,
 		conns: make(chan struct{}, conns), raSlots: make(chan struct{}, max(1, conns-1)),
 		sustainSlot: make(chan struct{}, 1), yieldSig: make(chan struct{}), rerouteSem: make(chan struct{}, 1)}
@@ -3699,7 +3715,7 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 			rerouted = true
 			continue
 		}
-		if relinkFailed || errors.Is(err, errLinkMoved) || errors.Is(err, ErrProviderMediaRefused) {
+		if relinkFailed || errors.Is(err, errLinkMoved) || errors.Is(err, ErrProviderMediaRefused) || errors.Is(err, webfolder.Changed) {
 			return nil, tm, servedBy{}, err // as a failed link above
 		}
 		if errors.Is(err, errLinkExpired) {
@@ -3851,7 +3867,7 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 			f.mu.Unlock()
 			f.e.mediaThrottleRecovered(payload.Provider, began)
 			return resp.Body, tm, served, nil
-		case resp.StatusCode == http.StatusOK && wireStart == 0 && resp.ContentLength == wireSize && !rangeErrorDocument(resp):
+		case resp.StatusCode == http.StatusOK && wireStart == 0 && resp.ContentLength == wireSize && !rangeErrorDocument(resp) && payload.folder == nil:
 			// A server that ignores Range but serves exactly this file.
 			f.mu.Lock()
 			f.mediaHealthyKey = mediaPauseKey(payload.Provider, u)
@@ -4837,7 +4853,7 @@ func (e *Engine) send(ctx context.Context, hc *http.Client, u string, start, end
 	if errors.As(err, &hostThrottle) {
 		return nil, timing{}, hostThrottle
 	}
-	if errors.Is(err, errSpeedDialBusy) || errors.Is(err, ErrProviderMediaRefused) || errors.Is(err, errLinkExpired) {
+	if errors.Is(err, errSpeedDialBusy) || errors.Is(err, ErrProviderMediaRefused) || errors.Is(err, errLinkExpired) || errors.Is(err, webfolder.Changed) {
 		return nil, timing{}, err
 	}
 	switch {
@@ -4901,6 +4917,7 @@ type httpSource struct {
 	playing   bool          // counted in f.playback until Close
 	sustain   sourceSustain // guarded by mu; metered only by foreground reads
 	own       *ownBlocks
+	folder    *folderPlay // of a film of a folder, else nil
 }
 
 // SetPlaybackDuration implements core.PlaybackDurationSetter using the duration
@@ -5092,6 +5109,7 @@ func (s *httpSource) stopFetchingLocked() {
 	if s.cancel != nil {
 		s.cancel()
 	}
+	s.folder.stop()
 	if s.playing {
 		s.playing = false
 		s.f.playback.Add(-1)
@@ -5112,6 +5130,7 @@ func (s *httpSource) Close() error {
 	s.stopFetchingLocked()
 	s.mu.Unlock()
 	runs.wait()
+	s.folder.wait()
 	s.f.e.releaseFile(s.f)
 	return nil
 }

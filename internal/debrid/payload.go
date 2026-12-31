@@ -245,6 +245,9 @@ func (p Payload) handle() Handle {
 // with payloads of the same recorded file. Cached blocks are shared by
 // release, cachePart and fileTag.
 func (p Payload) engineKey(id string) string {
+	if p.folder != nil {
+		return p.folder.engineKey(id, p.Link)
+	}
 	if !p.Held {
 		return id
 	}
@@ -258,7 +261,7 @@ func (p Payload) engineKey(id string) string {
 // been. Two kept files could share a part, once in a million: the tags still tell
 // their blocks apart.
 func (p Payload) cachePart() int {
-	if !p.Held {
+	if !p.Held && p.folder == nil {
 		return 0
 	}
 	tag := p.fileTag()
@@ -276,6 +279,9 @@ func (p Payload) fileTag() [8]byte {
 	}
 	if p.Held {
 		key += "|held|" + strings.ToLower(p.InfoHash) + "|" + keepPath(p.Path)
+	}
+	if p.folder != nil {
+		key += "|folder|" + p.Link + "|" + p.folder.version
 	}
 	sum := sha1.Sum([]byte(key))
 	var t [8]byte

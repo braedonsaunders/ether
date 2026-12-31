@@ -30,9 +30,9 @@ func TrickplayCacheKey(s *PlaySession) string {
 	prefix := "preview-"
 	if s.Source != nil {
 		revision = SourceRevision(s)
-		if _, local := s.Source.(LocalFileSource); local {
+		if _, local := SourceNow(s.Source).(LocalFileSource); local {
 			prefix = LocalTrickplayCachePrefix
-		} else if linked, ok := s.Source.(LinkedSource); ok && strings.HasPrefix(s.Source.ReleaseID(), "local:") {
+		} else if linked, ok := s.Source.(LinkedSource); ok && revision == "" && strings.HasPrefix(s.Source.ReleaseID(), "local:") {
 			revision = linked.LinkRevision()
 		}
 		if remote, ok := s.Source.(interface{ SourceRevision() string }); ok {

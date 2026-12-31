@@ -13,12 +13,25 @@ type SourceProgress struct {
 	Read     func(int)
 	Answered func() // a provider answered without sending a part of the file; may be nil
 	Asked    func() // a provider was asked
+	outer    *SourceProgress
 }
 
 type sourceProgressKey struct{}
 
 func WithSourceProgress(ctx context.Context, progress *SourceProgress) context.Context {
 	return context.WithValue(ctx, sourceProgressKey{}, progress)
+}
+
+// WithReceived also tells received of the bytes that a read with this context waits
+// for. Whoever was told before still is.
+func WithReceived(ctx context.Context, received func(int)) context.Context {
+	p := SourceProgress{}
+	if outer := SourceProgressFrom(ctx); outer != nil {
+		p = *outer
+		p.outer = outer
+	}
+	p.Received = received
+	return WithSourceProgress(ctx, &p)
 }
 
 func SourceProgressFrom(ctx context.Context) *SourceProgress {
@@ -56,21 +69,33 @@ type SourceTransfer struct {
 }
 
 func (t *SourceTransfer) Watch(ctx context.Context) func() {
-	p := SourceProgressFrom(ctx)
-	if t == nil || p == nil || p.Received == nil {
+	first := SourceProgressFrom(ctx)
+	for first != nil && first.Received == nil {
+		first = first.outer
+	}
+	if t == nil || first == nil {
 		return func() {}
 	}
 	t.mu.Lock()
 	if t.observers == nil {
 		t.observers = make(map[*SourceProgress]int)
 	}
-	t.observers[p]++
+	for p := first; p != nil; p = p.outer {
+		if p.Received != nil {
+			t.observers[p]++
+		}
+	}
 	t.active.Store(true)
 	t.mu.Unlock()
 	return func() {
 		t.mu.Lock()
-		if t.observers[p]--; t.observers[p] == 0 {
-			delete(t.observers, p)
+		for p := first; p != nil; p = p.outer {
+			if p.Received == nil {
+				continue
+			}
+			if t.observers[p]--; t.observers[p] == 0 {
+				delete(t.observers, p)
+			}
 		}
 		t.active.Store(len(t.observers) > 0)
 		t.mu.Unlock()
