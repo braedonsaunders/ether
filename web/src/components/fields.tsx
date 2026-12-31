@@ -273,7 +273,7 @@ export function TestButton({
       ) : null}
       {(state.status === "ok" && (state.message || state.detail)) ||
       (state.status === "fail" && state.detail) ? (
-        <span className="basis-full text-xs text-fg-muted" role="status">
+        <span className="basis-full text-xs break-words text-fg-muted" role="status">
           {[state.status === "ok" ? state.message : undefined, state.detail]
             .filter(Boolean)
             .join(" · ")}

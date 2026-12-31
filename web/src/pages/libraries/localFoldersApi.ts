@@ -3,6 +3,9 @@ import { apiFetch } from "../../lib/api";
 
 export interface LocalFolderRoot {
   linkMount?: string;
+  /** Web address of the service behind the folder's mount, without its login. */
+  address?: string;
+  addressLogin?: boolean;
   skippedLinks?: { count: number; target: string; targetCount?: number; brokenCount?: number };
   id: number;
   libraryId: number;
@@ -25,6 +28,25 @@ export interface LocalFolderRoot {
   unreadableCount: number;
   createdAt?: string;
   updatedAt?: string;
+}
+
+/** Without user and password the saved login stays, for the same service only. */
+export interface FolderAddressInput {
+  url: string;
+  user?: string;
+  password?: string;
+}
+
+export interface FolderAddressTest {
+  ok: boolean;
+  ms?: number;
+  reason?: string;
+  /** Where the drive is on this server. The address must lead to its top folder. */
+  folder?: string;
+  /** The folder of the drive that is there, if it isn't the top one. */
+  inside?: string;
+  /** What the service was asked for, without the login. */
+  url?: string;
 }
 
 export interface LocalPreviewCounts {
@@ -108,6 +130,18 @@ export const localFoldersApi = {
     apiFetch(`/local-folders/roots/${id}/link-mount`, {
       method: "POST",
       body: JSON.stringify({ path }),
+    }),
+
+  setAddress: (id: number, address: FolderAddressInput) =>
+    apiFetch<{ root: LocalFolderRoot }>(`/local-folders/roots/${id}/address`, {
+      method: "POST",
+      body: JSON.stringify(address),
+    }).then((r) => r.root),
+
+  testAddress: (id: number, address: FolderAddressInput) =>
+    apiFetch<FolderAddressTest>(`/local-folders/roots/${id}/address/test`, {
+      method: "POST",
+      body: JSON.stringify(address),
     }),
 
   removeRoot: (id: number) =>

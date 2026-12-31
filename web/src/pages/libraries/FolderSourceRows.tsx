@@ -1,8 +1,9 @@
 import { Button, Popover, confirmDialog, toast } from "@braedonsaunders/appkit-ui";
-import { Ellipsis, Folder, FolderOpen, Link2, RefreshCw, Trash2 } from "lucide-react";
+import { Ellipsis, Folder, FolderOpen, Globe, Link2, RefreshCw, Trash2 } from "lucide-react";
 import { createContext, useContext, useState, type ReactNode } from "react";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel } from "../../components/feedback";
+import { useAppOptional } from "../../app-context";
 import { MenuItem } from "../plugins/MenuItem";
 import { t, tn } from "../../i18n";
 import { errorMessage } from "../../lib/api";
@@ -14,6 +15,7 @@ import {
   FolderSourceBrowserFooter,
   useFolderSourceBrowser,
 } from "./FolderSourceBrowser";
+import { FolderAddressDrawer } from "./FolderAddressDrawer";
 import { LocalNeedsLookDrawer } from "./LocalFoldersLibrary";
 import { LibrarySourceRow } from "./LibrarySourceRow";
 import { localFoldersApi, plainOfflineReason, type LocalFolderRoot } from "./localFoldersApi";
@@ -126,8 +128,10 @@ export function FolderSourceRows({
   );
   const [drawer, setDrawer] = useState<{
     root: LocalFolderRoot;
-    mode: "change" | "links" | "unmatched";
+    mode: "change" | "links" | "address" | "unmatched";
   } | null>(null);
+  // An administrator with a role gets a refusal from the server.
+  const isOwner = !useAppOptional()?.boot.admins;
   const [menuRoot, setMenuRoot] = useState<number | null>(null);
   const [busy, setBusy] = useState<number | null>(null);
   const scanning = (root: LocalFolderRoot) =>
@@ -226,6 +230,9 @@ export function FolderSourceRows({
           );
           const linkMount = root.linkMount ? (
             <BreakablePath path={t("Links can point to {path}", { path: root.linkMount })} />
+          ) : null;
+          const address = root.address ? (
+            <BreakablePath path={t("Web address: {address}", { address: root.address })} />
           ) : null;
           const skipped = root.skippedLinks;
           const target = skipped?.target;
@@ -334,6 +341,16 @@ export function FolderSourceRows({
                     setDrawer({ root, mode: "links" });
                   }}
                 />
+                {isOwner ? (
+                  <MenuItem
+                    icon={<Globe size={14} />}
+                    label={t("Web address…")}
+                    onClick={() => {
+                      setMenuRoot(null);
+                      setDrawer({ root, mode: "address" });
+                    }}
+                  />
+                ) : null}
                 {target ? (
                   <MenuItem
                     icon={<Link2 size={14} />}
@@ -364,6 +381,7 @@ export function FolderSourceRows({
                   <>
                     {status}
                     {linkMount}
+                    {address ? <span className="block">{address}</span> : null}
                     {skippedLine}
                   </>
                 }
@@ -383,6 +401,7 @@ export function FolderSourceRows({
                   </p>
                   <div className="text-sm text-fg-muted">{status}</div>
                   {linkMount ? <p className="text-sm text-fg-muted">{linkMount}</p> : null}
+                  {address ? <p className="text-sm text-fg-muted">{address}</p> : null}
                   {skippedLine}
                 </div>
               </div>
@@ -401,6 +420,12 @@ export function FolderSourceRows({
             onResolved={async () => {
               await roots.reload();
             }}
+          />
+        ) : drawer.mode === "address" ? (
+          <FolderAddressDrawer
+            root={drawer.root}
+            onClose={() => setDrawer(null)}
+            onSaved={roots.reload}
           />
         ) : (
           <FolderRootEditDrawer

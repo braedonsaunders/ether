@@ -429,6 +429,36 @@ export function createLocalFoldersMock(deps: LocalFoldersMockDeps) {
           root.linkMount = String(body.path ?? "");
           return json({ saved: true });
         }
+        if (seg[3] === "address") {
+          const address = String(body.url ?? "").trim();
+          const test = seg[4] === "test";
+          if ((address || test) && !/^https?:\/\/[^/]/i.test(address)) {
+            return json(
+              { error: "That is not a web address of a folder", code: "folder_address_invalid" },
+              400,
+            );
+          }
+          if (address.includes("@")) {
+            return json(
+              { error: "Enter the login in its own fields", code: "folder_address_login" },
+              400,
+            );
+          }
+          const login =
+            body.user === undefined && body.password === undefined
+              ? Boolean(root.addressLogin)
+              : Boolean(body.user || body.password);
+          if (test) {
+            if (!login) return json({ ok: false, reason: "login" });
+            const url = `${address.replace(/\/+$/, "")}/movies/Solaris%20%281972%29.mkv`;
+            return address.endsWith("/dav")
+              ? json({ ok: true, ms: 42, folder: "/mnt/cloud", url })
+              : json({ ok: false, reason: "not_found", folder: "/mnt/cloud", url });
+          }
+          root.address = address.replace(/\/+$/, "") || undefined;
+          root.addressLogin = address !== "" && login;
+          return json({ root });
+        }
         if (seg[3] === "edit") {
           const path = String(body.path ?? "").trim();
           if (!path) return errJson(400, "Folder path is required");

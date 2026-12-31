@@ -267,6 +267,101 @@ describe("Local folders console UI", () => {
     });
   });
 
+  it("tests, saves and removes the web address behind a folder without showing its login", async () => {
+    const user = userEvent.setup();
+    const { fake } = renderApp("/libraries/1/sources");
+    const list = await screen.findByRole("list", { name: "Library sources" }, wait);
+    await within(list).findByText("/srv/media/Movies", {}, wait);
+    const open = async () => {
+      const row = within(list).getAllByRole("listitem")[1]!;
+      fireEvent.click(within(row).getByRole("button", { name: "More actions" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Web address…" }));
+      return within(await screen.findByRole("dialog", { name: "Web address" }));
+    };
+    const sent = (path: string) => calls(fake, "POST", `/local-folders/roots/101/${path}`);
+
+    let drawer = await open();
+    expect(drawer.getByRole("button", { name: "Test" })).toBeDisabled();
+    expect(drawer.queryByRole("button", { name: "Remove web address" })).not.toBeInTheDocument();
+    const address = drawer.getByRole("textbox", { name: "Web address (optional)" });
+    await user.type(address, "nas/dav");
+    fireEvent.click(drawer.getByRole("button", { name: "Save" }));
+    expect(await drawer.findByRole("alert")).toHaveTextContent("Enter a web address that starts");
+
+    // A login has its own fields, in the test as well.
+    fireEvent.change(address, { target: { value: "http://me:secret@nas:9999/dav" } });
+    fireEvent.click(drawer.getByRole("button", { name: "Test" }));
+    expect(await drawer.findByText(/in the Username and Password fields/)).toBeVisible();
+    fireEvent.click(drawer.getByRole("button", { name: "Save" }));
+    expect(await drawer.findByRole("alert")).toHaveTextContent("in the Username and Password");
+
+    fireEvent.change(address, { target: { value: "http://nas:9999" } });
+    expect(drawer.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(drawer.getByRole("button", { name: "Test" }));
+    expect(await drawer.findByText("The service refused the login.")).toBeVisible();
+    fireEvent.change(drawer.getByRole("textbox", { name: "Username" }), {
+      target: { value: "me" },
+    });
+    expect(drawer.queryByText("The service refused the login.")).not.toBeInTheDocument();
+    fireEvent.change(drawer.getByLabelText("Password"), { target: { value: "secret" } });
+    fireEvent.click(drawer.getByRole("button", { name: "Test" }));
+    expect(
+      await drawer.findByText(
+        /top folder of the drive\. On this server that is \/mnt\/cloud\. Asked for: http:\/\/nas:9999\/movies\/Solaris/,
+      ),
+    ).toBeVisible();
+    fireEvent.change(address, { target: { value: "http://nas:9999/dav" } });
+    fireEvent.click(drawer.getByRole("button", { name: "Test" }));
+    expect(await drawer.findByText(/The same file as in the folder\. Asked for: /)).toBeVisible();
+    expect(drawer.getByText("OK · 42 ms")).toBeVisible();
+    expect(sent("address/test").at(-1)?.body).toEqual({
+      url: "http://nas:9999/dav",
+      user: "me",
+      password: "secret",
+    });
+    fireEvent.click(drawer.getByRole("button", { name: "Save" }));
+    await settleUi(() => {
+      expect(list).toHaveTextContent("Web address: http://nas:9999/dav");
+      expect(screen.queryByRole("dialog", { name: "Web address" })).not.toBeInTheDocument();
+    });
+
+    // The saved login stays unless somebody changes it.
+    drawer = await open();
+    expect(drawer.queryByLabelText("Password")).not.toBeInTheDocument();
+    fireEvent.click(drawer.getByRole("button", { name: "Test" }));
+    await drawer.findByText(/The same file as in the folder\./);
+    expect(sent("address/test").at(-1)?.body).toEqual({ url: "http://nas:9999/dav" });
+    fireEvent.click(drawer.getByRole("button", { name: "Change login" }));
+    expect(drawer.getByLabelText("Password")).toHaveValue("");
+    fireEvent.click(drawer.getByRole("button", { name: "Save" }));
+    await settleUi(() => {
+      expect(sent("address").at(-1)?.body).toEqual({
+        url: "http://nas:9999/dav",
+        user: "",
+        password: "",
+      });
+      expect(screen.queryByRole("dialog", { name: "Web address" })).not.toBeInTheDocument();
+    });
+
+    drawer = await open();
+    fireEvent.click(drawer.getByRole("button", { name: "Remove web address" }));
+    await settleUi(() => {
+      expect(sent("address").at(-1)?.body).toEqual({ url: "" });
+      expect(list).not.toHaveTextContent("Web address");
+    });
+  });
+
+  it("offers the web address to the owner alone", async () => {
+    const role = { id: 1, name: "Helper", members: 1, permissions: [], fullAccess: true };
+    renderApp("/libraries/1/sources", { bootstrap: { admins: { id: 2, name: "Sam", role } } });
+    const list = await screen.findByRole("list", { name: "Library sources" }, wait);
+    await within(list).findByText("/srv/media/Movies", {}, wait);
+    const row = within(list).getAllByRole("listitem")[1]!;
+    fireEvent.click(within(row).getByRole("button", { name: "More actions" }));
+    expect(screen.getByRole("menuitem", { name: "Link folder…" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Web address…" })).not.toBeInTheDocument();
+  });
+
   it("resolves Needs a look files via click-to-match view with footer actions, immediate episode fields, and inline validation", async () => {
     const { fake } = renderApp("/libraries/1/sources");
     fireEvent.click(await screen.findByRole("button", { name: "3 files not matched" }, wait));
