@@ -1905,7 +1905,7 @@ func (c *KindCatalog) SkipChildren(ctx context.Context, parent core.RatingKey, q
 		return "", 0, false, err
 	}
 	return c.items.SkipBrowse(ctx, pluginitems.BrowseQuery{
-		LibraryID: lib.ID, ParentRef: item.Ref, Levels: levels, Cursor: cursor, Policy: policy, Sort: childBrowseSort(rec, lib, q), ViewerID: core.CatalogViewerID(ctx),
+		LibraryID: lib.ID, ParentRef: item.Ref, Levels: levels, Cursor: cursor, Policy: policy, Sort: childBrowseSort(rec, lib, q, role), ViewerID: core.CatalogViewerID(ctx),
 	}, n)
 }
 
@@ -2095,7 +2095,7 @@ func (c *KindCatalog) ChildrenQuery(ctx context.Context, parent core.RatingKey, 
 	query := pluginitems.BrowseQuery{
 		LibraryID: lib.ID, ParentRef: parentItem.Ref, Levels: targetLevels, Cursor: cursor,
 		Limit: limit, Policy: policy, ViewerID: core.CatalogViewerID(ctx),
-		NoTotal: q.ChildScanLimit > 0, Sort: childBrowseSort(rec, lib, q),
+		NoTotal: q.ChildScanLimit > 0, Sort: childBrowseSort(rec, lib, q, parentRole),
 	}
 	if exact {
 		listing.ParentRef, listing.Levels, listing.Limit = parentItem.Ref, targetLevels, limit
@@ -2141,15 +2141,35 @@ func (c *KindCatalog) ChildrenQuery(ctx context.Context, parent core.RatingKey, 
 	return c.projectChildPage(ctx, rec, lib, page), nil
 }
 
-func childBrowseSort(rec pluginitems.KindRecord, lib core.Library, q frontend.ItemQuery) string {
+func childBrowseSort(rec pluginitems.KindRecord, lib core.Library, q frontend.ItemQuery, parentRole core.MediaRole) string {
 	switch {
 	case q.Sort.IsLastViewed():
 		return mapBrowseSort(core.SortLastViewed, q.Desc)
 	case q.Sort == core.SortUpdated:
 		return mapBrowseSort(q.Sort, q.Desc)
+	case q.Sort == "" && customChildRole(parentRole) && prefersTitleSort(rec.Decl):
+		// A custom container level (a radio country, a game studio) follows the
+		// kind's default title order unless the viewer asks for another sort.
+		// Structural video/music containers keep their authored index order.
+		return mapBrowseSort(core.SortTitle, false)
 	default:
 		return kindBrowseSort(rec, lib, core.SortIndex, q.Sort == core.SortIndex && q.Desc)
 	}
+}
+
+func customChildRole(role core.MediaRole) bool {
+	switch role {
+	case "", core.MediaRoleItem, core.MediaRoleArtist, core.MediaRoleAlbum, core.MediaRoleTrack,
+		core.MediaRoleSeries, core.MediaRoleBook, core.MediaRoleAudiobook, core.MediaRolePart,
+		core.MediaRoleShow, core.MediaRoleEpisode, core.MediaRoleCollection, core.MediaRolePlaylist:
+		return false
+	default:
+		return true
+	}
+}
+
+func prefersTitleSort(decl plugins.MediaKindMeta) bool {
+	return len(decl.Browse.Sorts) > 0 && decl.Browse.Sorts[0] == "title"
 }
 
 func kindBrowseSort(rec pluginitems.KindRecord, lib core.Library, sort core.SortOrder, desc bool) string {

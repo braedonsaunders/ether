@@ -203,8 +203,15 @@ func isSquarePosterTitle(t *core.Title, kind string) bool {
 }
 
 // mediaPosterKind labels a generated poster for non-video media by what the
-// title is, never FILM: a book with no cover reads BOOK.
+// title is, never FILM: a book with no cover reads BOOK. A plugin title with a
+// declared level label (Country, Station, Concert) uses that label instead of
+// the structural FILM/SERIES fallback.
 func mediaPosterKind(t *core.Title) string {
+	if t != nil && t.Key.IsPluginKey() {
+		if label := strings.ToUpper(strings.TrimSpace(t.KindLabel)); label != "" {
+			return label
+		}
+	}
 	switch t.MediaRole {
 	case core.MediaRoleAlbum:
 		return "ALBUM"
