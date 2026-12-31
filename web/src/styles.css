@@ -181,22 +181,6 @@ body {
   }
 }
 
-/* Global alternative to the localized InstallDrawer/CatalogueTab overrides:
- * uncomment this block and remove the matching panelClassName/bodyClassName
- * props from those drawers to cap every drawer to a viewport-proportional box. */
-/*
-.ether-drawer-panel {
-  max-height: min(92dvh, 56rem);
-}
-
-.ether-drawer-panel > div.app-scroll {
-  min-height: 0;
-  flex: 1 1 0%;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-*/
-
 /* Phones (portrait < 768px and landscape <= 512px tall):
  * - content drawers go full-screen with reachable wrapped header/footer actions;
  * - small buttons, icon controls, tabs and menu items reach >= 40px touch targets.
