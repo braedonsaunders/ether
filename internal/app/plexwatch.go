@@ -175,13 +175,23 @@ func (a *App) buildPlexServers() error {
 			}
 			id := a.plextv.Identity()
 			id.ClientIdentifier = machineID
-			friends, err := a.plextv.WithIdentity(id).SharedServers(ctx, ownerToken)
+			friends, err := a.plextv.WithIdentity(id).Friends(ctx, ownerToken)
 			if err != nil {
 				return nil, err
 			}
 			out := make([]plexwatch.PMSSharedToken, 0, len(friends))
+			var pending, incomplete, owned int
 			for _, f := range friends {
-				if f.Pending || f.Incomplete() || f.Owned || f.Token == "" || f.PlexID <= 0 {
+				if f.Owned {
+					owned++
+					continue
+				}
+				if f.Pending {
+					pending++
+					continue
+				}
+				if f.Incomplete() || f.Token == "" || f.PlexID <= 0 {
+					incomplete++
 					continue
 				}
 				out = append(out, plexwatch.PMSSharedToken{
@@ -191,6 +201,7 @@ func (a *App) buildPlexServers() error {
 					Token:    f.Token,
 				})
 			}
+			a.log.Info("plex shared token lookup", "total", len(friends), "usable", len(out), "pending", pending, "incomplete", incomplete, "owned", owned)
 			return out, nil
 		}
 	}
