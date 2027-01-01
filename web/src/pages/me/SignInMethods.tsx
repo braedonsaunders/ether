@@ -22,7 +22,9 @@ export const MIN_LOCAL_PASSWORD = 12;
 
 type Method = { id: number; provider: string; display: string };
 type Device = {
+  /** Empty for a device that signs in through Plex: Ether cannot sign it out. */
   hash: string;
+  deviceId?: string;
   surface: string;
   client: string;
   product: string;
@@ -41,6 +43,10 @@ function providerLabel(provider: string): string {
     default:
       return provider;
   }
+}
+
+function surfaceLabel(surface: string): string {
+  return surface === "plex" ? t("Plex") : surface;
 }
 
 function deviceName(device: Device): string {
@@ -396,12 +402,11 @@ export function SignedInDevices({ signIn }: { signIn: SignIn }) {
           devices.map((device) => {
             const name = deviceName(device);
             const used = lastUsedLabel(device.lastUsed);
-            const detail = [device.surface && device.surface !== name ? device.surface : "", used]
-              .filter(Boolean)
-              .join(" · ");
+            const app = surfaceLabel(device.surface);
+            const detail = [app && app !== name ? app : "", used].filter(Boolean).join(" · ");
             return (
               <button
-                key={device.hash}
+                key={device.hash || `${device.surface}:${device.deviceId}`}
                 type="button"
                 className="flex w-full min-w-0 items-center justify-between gap-4 px-5 py-4 text-left transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
                 onClick={() => {
@@ -442,14 +447,16 @@ export function SignedInDevices({ signIn }: { signIn: SignIn }) {
               >
                 {t("Cancel")}
               </Button>
-              <Button
-                variant="destructive"
-                type="button"
-                disabled={busy}
-                onClick={() => void revoke(selected.hash)}
-              >
-                {t("Revoke")}
-              </Button>
+              {selected.hash ? (
+                <Button
+                  variant="destructive"
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void revoke(selected.hash)}
+                >
+                  {t("Revoke")}
+                </Button>
+              ) : null}
             </>
           ) : undefined
         }
@@ -460,7 +467,7 @@ export function SignedInDevices({ signIn }: { signIn: SignIn }) {
               {selected.surface ? (
                 <div className="flex items-baseline justify-between gap-4">
                   <dt className="text-fg-muted">{t("App")}</dt>
-                  <dd className="font-medium text-fg">{selected.surface}</dd>
+                  <dd className="font-medium text-fg">{surfaceLabel(selected.surface)}</dd>
                 </div>
               ) : null}
               {selected.product &&
@@ -485,7 +492,11 @@ export function SignedInDevices({ signIn }: { signIn: SignIn }) {
               ) : null}
             </dl>
             <p className="text-sm text-fg-muted">
-              {t("Revoking this device signs it out. It will need to sign in again.")}
+              {selected.hash
+                ? t("Revoking this device signs it out. It will need to sign in again.")
+                : t(
+                    "This device signs in through Plex. To sign it out, remove it from the authorized devices of the Plex account.",
+                  )}
             </p>
             {error ? (
               <Alert variant="destructive" role="alert">

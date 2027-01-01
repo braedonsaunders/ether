@@ -687,6 +687,12 @@ type Host struct {
 	LANViewer func(context.Context, *http.Request) (*Viewer, error)
 	// ClientSeen reports an authenticated client's protocol-specific device ID.
 	ClientSeen func(deviceID string)
+	// ViewerDeviceSeen reports the device of an authenticated request whose
+	// sign-in Ether did not issue, so that the viewer's devices can list it.
+	ViewerDeviceSeen func(viewerID int64, device Device, credential string)
+	// ViewerDeviceRefused reports that the credential a device sent was turned
+	// down, so that a device which used it is no longer listed.
+	ViewerDeviceRefused func(deviceID, credential string)
 	// RemoteClientSeen records authenticated inbound remote connectivity.
 	RemoteClientSeen func(address string)
 	// ClientIP resolves the transport peer using the configured trusted proxies.

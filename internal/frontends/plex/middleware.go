@@ -1,6 +1,7 @@
 package plex
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -385,6 +386,9 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			writePolicyUnanswered(w)
 			return
 		}
+		if refused := s.svc().viewerDeviceRefused; refused != nil {
+			refused(pr.ClientID, pr.Token)
+		}
 		refusePlexSignIn(w, r)
 	})
 }
@@ -399,6 +403,9 @@ func writePolicyUnanswered(w http.ResponseWriter) {
 func (s *Server) noteAuthenticatedClient(r *http.Request, pr *Request) {
 	if s.svc().clientSeen != nil {
 		s.svc().clientSeen(pr.ClientID)
+	}
+	if seen := s.svc().viewerDeviceSeen; seen != nil && pr.User != nil {
+		seen(pr.User.ID, frontend.Device{ID: pr.ClientID, DeviceName: cmp.Or(pr.DeviceName, pr.Device), Product: pr.Product, Version: pr.Version, Platform: pr.Platform}, pr.Token)
 	}
 	if s.svc().liveTV != nil {
 		s.svc().liveTV.NoteClientActivity()

@@ -111,19 +111,21 @@ type expHolder struct {
 }
 
 type hostServices struct {
-	support          frontend.DiagnosticRecorder
-	liveTV           frontend.LiveTV
-	clientSeen       func(string)
-	remoteClientSeen func(string)
-	images           frontend.ArtworkImageCache
-	ultra            frontend.ArtworkPaletteCache
-	generatedPosters frontend.TitlePosterRenderer
-	imageURL         frontend.ImageURLFunc
-	trackPrefs       frontend.PlaybackTrackPreferences
-	extras           frontend.ExtraStreams
-	prerolls         frontend.Prerolls
-	subtitles        frontend.SubtitleCatalog
-	variants         frontend.Editions
+	support             frontend.DiagnosticRecorder
+	liveTV              frontend.LiveTV
+	clientSeen          func(string)
+	viewerDeviceSeen    func(int64, frontend.Device, string)
+	viewerDeviceRefused func(string, string)
+	remoteClientSeen    func(string)
+	images              frontend.ArtworkImageCache
+	ultra               frontend.ArtworkPaletteCache
+	generatedPosters    frontend.TitlePosterRenderer
+	imageURL            frontend.ImageURLFunc
+	trackPrefs          frontend.PlaybackTrackPreferences
+	extras              frontend.ExtraStreams
+	prerolls            frontend.Prerolls
+	subtitles           frontend.SubtitleCatalog
+	variants            frontend.Editions
 }
 
 // Server is the PMS API handler. It is an http.Handler; call Close on
@@ -590,6 +592,14 @@ func (s *Server) bindHost(h frontend.Host) {
 	if h.ClientSeen != nil {
 		curHost.ClientSeen = h.ClientSeen
 		curSvc.clientSeen = h.ClientSeen
+	}
+	if h.ViewerDeviceSeen != nil {
+		curHost.ViewerDeviceSeen = h.ViewerDeviceSeen
+		curSvc.viewerDeviceSeen = h.ViewerDeviceSeen
+	}
+	if h.ViewerDeviceRefused != nil {
+		curHost.ViewerDeviceRefused = h.ViewerDeviceRefused
+		curSvc.viewerDeviceRefused = h.ViewerDeviceRefused
 	}
 	if h.RemoteClientSeen != nil {
 		curHost.RemoteClientSeen = h.RemoteClientSeen

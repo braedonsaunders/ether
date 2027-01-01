@@ -142,6 +142,8 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 	}
 	a.frontendClients = newFrontendClients(a.db, a.log.With("component", "frontend-clients"), nil)
 	a.closers = append(a.closers, a.frontendClients.Close)
+	a.viewerDevices = newViewerDevices(a.db, a.log.With("component", "viewer-devices"), a.users.NamedPlexTokens, nil)
+	a.closers = append(a.closers, a.viewerDevices.Close)
 	// The test files are the whole library while they are served. A list that was left
 	// there with the switch off must not take its place; one from the environment has no
 	// switch, and counts for itself.

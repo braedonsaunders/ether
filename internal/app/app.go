@@ -536,6 +536,7 @@ type App struct {
 	velaSkins          *vela.SkinStore
 	velaSkinHTTP       *http.Client
 	frontendClients    *frontendClients
+	viewerDevices      *viewerDevices
 	artwork            *artworkservice.Source
 	mediuxOnce         sync.Once
 	mediuxService      *ownerMediUX

@@ -1,11 +1,13 @@
 package admin
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -468,13 +470,31 @@ func (h *Handler) handleMePassword(w http.ResponseWriter, r *http.Request) {
 	h.ownerCredentialChanged(r)
 	writeJSON(w, 200, map[string]bool{"ok": true})
 }
+
+// viewerDevices lists a viewer's sign-ins together with their Plex devices,
+// most recently used first.
+func (h *Handler) viewerDevices(ctx context.Context, viewerID int64) ([]identity.GrantInfo, error) {
+	items, err := h.deps.IdentityGrants.List(ctx, viewerID)
+	if err != nil || h.deps.ConnectedDevices == nil {
+		return items, err
+	}
+	connected, err := h.deps.ConnectedDevices(ctx, viewerID)
+	if err != nil {
+		h.log.WarnContext(ctx, "viewer's Plex devices unavailable", "err", err)
+		return items, nil
+	}
+	items = append(items, connected...)
+	slices.SortStableFunc(items, func(a, b identity.GrantInfo) int { return cmp.Compare(b.LastUsed, a.LastUsed) })
+	return items, nil
+}
+
 func (h *Handler) handleMeDevices(w http.ResponseWriter, r *http.Request) {
 	u, err := h.portalViewer(r)
 	if err != nil {
 		writeError(w, 401, "unauthorized", "sign in required")
 		return
 	}
-	items, err := h.deps.IdentityGrants.List(r.Context(), u.ID)
+	items, err := h.viewerDevices(r.Context(), u.ID)
 	if err != nil {
 		writeError(w, 500, "unavailable", "unavailable")
 		return
@@ -608,7 +628,7 @@ func (h *Handler) ownerIdentityManagement(w http.ResponseWriter, r *http.Request
 		}
 		writeJSON(w, 200, map[string]any{"identities": items})
 	case read && strings.HasSuffix(r.URL.Path, "/devices"):
-		items, e := h.deps.IdentityGrants.List(r.Context(), id)
+		items, e := h.viewerDevices(r.Context(), id)
 		if e != nil {
 			writeError(w, 500, "unavailable", "unavailable")
 			return

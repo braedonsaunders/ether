@@ -197,6 +197,9 @@ type Deps struct {
 	IdentityGrants      *identity.Grants
 	OwnerAPIReady       func(context.Context) error
 	IdentityLimiter     *identity.LoginLimiter
+	// ConnectedDevices lists a viewer's devices that connect with a plex.tv
+	// sign-in, for which Ether holds no grant. Nil lists none.
+	ConnectedDevices func(context.Context, int64) ([]identity.GrantInfo, error)
 	// OwnerCredentialChanged runs after an owner local sign-in, setup and
 	// any local password change (the app refreshes the owner's recovery
 	// sign-in from it). Nil does nothing.

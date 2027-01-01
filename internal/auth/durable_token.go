@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // DurableTokenCurrent checks that an enrolled raw credential still belongs to
@@ -22,4 +23,24 @@ func (s *Service) DurableTokenCurrent(ctx context.Context, token string, viewerI
 		return core.ErrUnauthorized
 	}
 	return nil
+}
+
+// NamedPlexTokens returns which of the given token hashes (HashToken) belong to
+// credentials plex.tv names for this server, as last read from it.
+func (s *Service) NamedPlexTokens(ctx context.Context, hashes []string) (map[string]bool, error) {
+	keys, arg := store.TextKeyRows(store.DialectOf(s.db), hashes)
+	rows, err := s.db.QueryContext(ctx, `SELECT token_hash FROM auth_tokens WHERE token_hash IN (`+keys+`)`, arg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	named := make(map[string]bool, len(hashes))
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			return nil, err
+		}
+		named[hash] = true
+	}
+	return named, rows.Err()
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
@@ -110,6 +111,37 @@ func TestClientSeenOnlyAfterAuthentication(t *testing.T) {
 	f.request(t, http.MethodGet, "/library/sections", map[string]string{"X-Plex-Token": friendToken, "X-Plex-Client-Identifier": "device"})
 	if len(seen) != 1 || seen[0] != "device" {
 		t.Fatalf("seen = %v", seen)
+	}
+}
+
+func TestViewerDeviceSeenNamesTheViewerAndTheDevice(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	type sighting struct {
+		viewer     int64
+		device     frontend.Device
+		credential string
+	}
+	var seen []sighting
+	var refused []string
+	f.srv.mutateServices(func(svc *hostServices) {
+		svc.viewerDeviceSeen = func(viewer int64, device frontend.Device, credential string) {
+			seen = append(seen, sighting{viewer, device, credential})
+		}
+		svc.viewerDeviceRefused = func(device, credential string) { refused = append(refused, device+" "+credential) }
+	})
+	f.request(t, http.MethodGet, "/library/sections", map[string]string{"X-Plex-Token": "bad", "X-Plex-Client-Identifier": "unauthorized"})
+	if len(seen) != 0 {
+		t.Fatalf("observed unauthenticated devices: %v", seen)
+	}
+	if len(refused) != 1 || refused[0] != "unauthorized bad" {
+		t.Fatalf("refused = %q", refused)
+	}
+	f.request(t, http.MethodGet, "/library/sections", map[string]string{
+		"X-Plex-Token": friendToken, "X-Plex-Client-Identifier": "tv", "X-Plex-Device-Name": "Projector TV", "X-Plex-Product": "Plex for Android (TV)", "X-Plex-Version": "10.1",
+	})
+	if len(seen) != 1 || seen[0].viewer <= 0 || seen[0].device.ID != "tv" || seen[0].device.DeviceName != "Projector TV" || seen[0].device.Product != "Plex for Android (TV)" || seen[0].device.Version != "10.1" || seen[0].credential != friendToken || len(refused) != 1 {
+		t.Fatalf("seen = %+v", seen)
 	}
 }
 

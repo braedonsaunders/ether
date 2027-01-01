@@ -304,6 +304,8 @@
 {"name":"flows_waiters_timeout","table":"flows_waiters","def":"ON flows_waiters USING btree (status, timeout_at_ms) WHERE (status = 'waiting'::text)"},
 {"name":"frontend_clients_seen_retention","table":"frontend_clients_seen","def":"ON frontend_clients_seen USING btree (last_seen)"},
 {"name":"frontend_clients_seen_time","table":"frontend_clients_seen","def":"ON frontend_clients_seen USING btree (surface, last_seen)"},
+{"name":"frontend_viewer_devices_device","table":"frontend_viewer_devices","def":"ON frontend_viewer_devices USING btree (surface, device_id)"},
+{"name":"frontend_viewer_devices_seen","table":"frontend_viewer_devices","def":"ON frontend_viewer_devices USING btree (last_seen)"},
 {"name":"home_published_pending","table":"home_published","def":"ON home_published USING btree (revision) WHERE (revision = 0)"},
 {"name":"home_published_viewer","table":"home_published","def":"ON home_published USING btree (viewer_id) WHERE (viewer_id \u003e 0)"},
 {"name":"identity_api_keys_surface_active","table":"identity_api_keys","def":"ON identity_api_keys USING btree (surface, revoked_at, created_at, id)"},

@@ -29,6 +29,37 @@ it("shows identities and revokes only the selected device", async () => {
   );
 });
 
+it("lists a Plex device without offering to sign it out", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) =>
+      url.endsWith("/identities")
+        ? new Response(JSON.stringify({ identities: [] }))
+        : new Response(
+            JSON.stringify({
+              devices: [
+                {
+                  hash: "",
+                  deviceId: "tv",
+                  surface: "plex",
+                  client: "Projector TV",
+                  product: "Plex for Android (TV)",
+                  version: "10.1",
+                  lastUsed: 1000,
+                },
+              ],
+            }),
+          ),
+    ),
+  );
+  render(<SignInMethods base="/users/2" token="owner" />);
+  fireEvent.click(await screen.findByRole("button", { name: /Projector TV/ }));
+  const dialog = await screen.findByRole("dialog", { name: "Projector TV" });
+  expect(within(dialog).getByText("Plex for Android (TV)")).toBeInTheDocument();
+  expect(within(dialog).getByText(/signs in through Plex/)).toBeInTheDocument();
+  expect(within(dialog).queryByRole("button", { name: "Revoke" })).not.toBeInTheDocument();
+});
+
 function ViewerLinks() {
   return <ConnectedSignIns signIn={useSignIn("/me", "viewer")} />;
 }

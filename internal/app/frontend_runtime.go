@@ -518,7 +518,9 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 				return a.baseLog.Enabled(ctx, level)
 			}
 			return a.log.Enabled(ctx, level)
-		}, ClientSeen: func(deviceID string) { a.frontendClients.observe(id, deviceID) }, RemoteClientSeen: func(address string) {
+		}, ClientSeen: func(deviceID string) { a.frontendClients.observe(id, deviceID) }, ViewerDeviceSeen: func(viewerID int64, device frontend.Device, credential string) {
+			a.viewerDevices.observe(viewerID, id, device, credential)
+		}, ViewerDeviceRefused: func(deviceID, credential string) { a.viewerDevices.refuse(id, deviceID, credential) }, RemoteClientSeen: func(address string) {
 			if a.registrar != nil {
 				a.registrar.ObserveRemoteClient(address)
 			}

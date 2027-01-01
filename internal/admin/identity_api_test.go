@@ -30,7 +30,10 @@ func TestLocalOwnerAndPortalIsolation(t *testing.T) {
 	limiter, _ := identity.NewLoginLimiter(db, time.Minute, 100, 20, nil)
 	invites, _ := identity.NewInvite(db, time.Hour, time.Hour, nil)
 	cfg := newStore(t, nil)
-	h := admin.NewHandler(admin.Deps{Config: cfg, LocalIdentity: local, IdentityGrants: grants, IdentityLimiter: limiter, Invites: invites, RefreshViewers: users.RefreshViewers, LocalOwnerConfigured: func(ctx context.Context) bool { x, err := users.Owner(ctx); return err == nil && x.PlexID == 0 }})
+	connected := func(context.Context, int64) ([]identity.GrantInfo, error) {
+		return []identity.GrantInfo{{Surface: "plex", DeviceID: "tv", Client: "Projector TV", LastUsed: 1000}}, nil
+	}
+	h := admin.NewHandler(admin.Deps{Config: cfg, LocalIdentity: local, IdentityGrants: grants, ConnectedDevices: connected, IdentityLimiter: limiter, Invites: invites, RefreshViewers: users.RefreshViewers, LocalOwnerConfigured: func(ctx context.Context) bool { x, err := users.Owner(ctx); return err == nil && x.PlexID == 0 }})
 	setup := serve(h, req("POST", "/ether/api/setup/local", `{"username":"alice","password":"secret-pass1"}`))
 	if setup.Code != 200 {
 		t.Fatalf("setup: %d %s", setup.Code, setup.Body)
@@ -119,8 +122,17 @@ func TestLocalOwnerAndPortalIsolation(t *testing.T) {
 	}
 	r = req("GET", "/ether/api/me/devices", "")
 	r.Header.Set("Authorization", "Bearer "+v.Token)
-	if res := serve(h, r); res.Code != 200 {
-		t.Fatalf("devices: %d", res.Code)
+	var signedIn struct {
+		Devices []identity.GrantInfo `json:"devices"`
+	}
+	listed := serve(h, r)
+	if listed.Code != 200 {
+		t.Fatalf("devices: %d", listed.Code)
+	}
+	decode(t, listed, &signedIn)
+	// The browser's own sign-in was used last; the Plex device has none to revoke.
+	if n := len(signedIn.Devices); n < 2 || signedIn.Devices[0].Hash == "" || signedIn.Devices[n-1].Client != "Projector TV" || signedIn.Devices[n-1].Hash != "" {
+		t.Fatalf("devices: %+v", signedIn.Devices)
 	}
 	r = req("GET", "/ether/api/me/identities", "")
 	r.Header.Set("Authorization", "Bearer "+v.Token)

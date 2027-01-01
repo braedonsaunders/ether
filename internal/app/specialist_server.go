@@ -75,6 +75,8 @@ func (a *App) buildServerRole(ctx context.Context, _ config.Config) error {
 	a.buildExtras()
 	a.frontendClients = newFrontendClients(a.db, a.log.With("component", "frontend-clients"), nil)
 	a.closers = append(a.closers, a.frontendClients.Close)
+	a.viewerDevices = newViewerDevices(a.db, a.log.With("component", "viewer-devices"), a.users.NamedPlexTokens, nil)
+	a.closers = append(a.closers, a.viewerDevices.Close)
 	a.frontends, err = newFrontendRuntime(a, cfg)
 	if err != nil {
 		return err

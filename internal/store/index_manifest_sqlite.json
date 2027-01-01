@@ -300,6 +300,8 @@
 {"name":"flows_waiters_timeout","table":"flows_waiters","def":"ON flows_waiters(status, timeout_at_ms) WHERE status = 'waiting'"},
 {"name":"frontend_clients_seen_retention","table":"frontend_clients_seen","def":"ON frontend_clients_seen(last_seen)"},
 {"name":"frontend_clients_seen_time","table":"frontend_clients_seen","def":"ON frontend_clients_seen(surface,last_seen)"},
+{"name":"frontend_viewer_devices_device","table":"frontend_viewer_devices","def":"ON frontend_viewer_devices(surface,device_id)"},
+{"name":"frontend_viewer_devices_seen","table":"frontend_viewer_devices","def":"ON frontend_viewer_devices(last_seen)"},
 {"name":"home_published_pending","table":"home_published","def":"ON home_published(revision) WHERE revision = 0"},
 {"name":"home_published_viewer","table":"home_published","def":"ON home_published(viewer_id) WHERE viewer_id \u003e 0"},
 {"name":"identity_api_keys_surface_active","table":"identity_api_keys","def":"ON identity_api_keys(surface, revoked_at, created_at, id)"},
