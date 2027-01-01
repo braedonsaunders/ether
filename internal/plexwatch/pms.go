@@ -303,11 +303,12 @@ type PMSSharedToken struct {
 
 // PMSFetchTokensResult summarizes one shared-server token sync pass.
 type PMSFetchTokensResult struct {
-	Server  PMSServer `json:"server"`
-	Updated int       `json:"updated"`
-	Already int       `json:"already"`
-	Missing int       `json:"missing"`
-	Failed  int       `json:"failed"`
+	Server      PMSServer `json:"server"`
+	Updated     int       `json:"updated"`
+	Already     int       `json:"already"`
+	Missing     int       `json:"missing"`
+	Failed      int       `json:"failed"`
+	Unreachable int       `json:"unreachable"`
 }
 
 type pmsServerRow struct {
@@ -1028,10 +1029,12 @@ func (s *Servers) FetchTokensEnableBoth(ctx context.Context, id int64) (PMSFetch
 
 	res := PMSFetchTokensResult{}
 	for _, v := range mapped {
-		if v.owner != 0 || v.userID <= 0 {
+		if v.owner != 0 || v.userID <= 0 || v.direction == 0 {
 			continue
 		}
-		if v.token != "" && v.direction == (pmsSend|pmsReceive) && v.problem != "account_token" {
+		// Keep explicit one-way send-only mappings send-only; upgrade receive-only to Both.
+		nextDir := v.direction | pmsSend
+		if v.token != "" && v.direction&pmsSend != 0 && v.problem != "account_token" {
 			res.Already++
 			continue
 		}
@@ -1063,7 +1066,7 @@ func (s *Servers) FetchTokensEnableBoth(ctx context.Context, id int64) (PMSFetch
 				if txErr != nil {
 					return PMSFetchTokensResult{}, txErr
 				}
-				if _, txErr = tx.ExecContext(ctx, `UPDATE plexwatch_pms_viewer SET next_allowed=CASE WHEN next_allowed<? THEN ? ELSE next_allowed END, problem='rate_limited' WHERE server_id=?`, retryAt, retryAt, id); txErr != nil {
+				if _, txErr = tx.ExecContext(ctx, `UPDATE plexwatch_pms_viewer SET next_allowed=CASE WHEN next_allowed<? THEN ? ELSE next_allowed END, problem=CASE WHEN problem='account_token' THEN problem ELSE 'rate_limited' END WHERE server_id=?`, retryAt, retryAt, id); txErr != nil {
 					_ = tx.Rollback()
 					return PMSFetchTokensResult{}, txErr
 				}
@@ -1079,7 +1082,13 @@ func (s *Servers) FetchTokensEnableBoth(ctx context.Context, id int64) (PMSFetch
 				res.Failed++
 				continue
 			}
-			s.log.Warn("plex shared token rejected by server", "serverId", id, "accountId", v.accountID, "err", mapPMSError(err))
+			mappedErr := mapPMSError(err)
+			if errors.Is(mappedErr, ErrPMSUnreachable) {
+				s.log.Warn("plex server unreachable during shared token validation", "serverId", id, "err", mappedErr)
+				res.Unreachable++
+				break
+			}
+			s.log.Warn("plex shared token rejected by server", "serverId", id, "accountId", v.accountID, "err", mappedErr)
 			res.Failed++
 			continue
 		}
@@ -1089,8 +1098,7 @@ func (s *Servers) FetchTokensEnableBoth(ctx context.Context, id int64) (PMSFetch
 			continue
 		}
 		gainSend := v.direction&pmsSend == 0
-		gainRecv := v.direction&pmsReceive == 0
-		nextDir := pmsSend | pmsReceive
+		gainRecv := false
 		updRes, err := s.db.ExecContext(ctx, `UPDATE plexwatch_pms_viewer SET token=?, direction=?,
 			out_seq=CASE WHEN ?<>0 THEN (SELECT seq FROM plexwatch_pms_export_clock WHERE id=1) ELSE out_seq END,
 			out_cursor=CASE WHEN ?<>0 THEN ? ELSE out_cursor END,

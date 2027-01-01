@@ -175,9 +175,18 @@ func (a *App) buildPlexServers() error {
 			}
 			id := a.plextv.Identity()
 			id.ClientIdentifier = machineID
-			friends, err := a.plextv.WithIdentity(id).Friends(ctx, ownerToken)
+			pmsClient := a.plextv.WithIdentity(id)
+			// Friends() prefers v2 access_tokens (needed on servers where legacy
+			// shared_servers omits acceptedAt). Fall back to SharedServers() when
+			// Friends() returns an error such as Plex error 1080 on account tokens.
+			friends, err := pmsClient.Friends(ctx, ownerToken)
 			if err != nil {
-				return nil, err
+				fallback, err2 := pmsClient.SharedServers(ctx, ownerToken)
+				if err2 != nil {
+					return nil, errors.Join(err, err2)
+				}
+				a.log.Warn("plextv Friends() failed, used SharedServers fallback", "err", err)
+				friends = fallback
 			}
 			out := make([]plexwatch.PMSSharedToken, 0, len(friends))
 			var pending, incomplete, owned int

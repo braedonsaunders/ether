@@ -42,6 +42,19 @@ func TestFetchTokensEnableBoth(t *testing.T) {
 		}
 	}
 
+	// Map an Off viewer (direction = 0) and confirm FetchTokensEnableBoth leaves it Off.
+	pms.mu.Lock()
+	pms.names[6] = "off-user"
+	pms.tokens["tok-off"] = 6
+	pms.mu.Unlock()
+	if _, err := h.svc.MapAccount(h.ctx, srv.ID, 6, PMSMappingInput{
+		UserID:    60,
+		Direction: 0,
+		Interval:  10,
+	}); err != nil {
+		t.Fatalf("map off account: %v", err)
+	}
+
 	var gotMachine, gotOwnerToken string
 	h.svc.sharedTokens = func(_ context.Context, machineID, ownerToken string) ([]PMSSharedToken, error) {
 		gotMachine, gotOwnerToken = machineID, ownerToken
@@ -49,6 +62,7 @@ func TestFetchTokensEnableBoth(t *testing.T) {
 			{PlexID: 2, Username: "other-name", Token: "tok-kid"},
 			{PlexID: 999, Username: "ALICE-DISPLAY", Token: "tok-alice"},
 			{PlexID: 5, Username: "bad-token-user", Token: "tok-rejected"},
+			{PlexID: 6, Username: "off-user", Token: "tok-off"},
 		}, nil
 	}
 
@@ -77,6 +91,9 @@ func TestFetchTokensEnableBoth(t *testing.T) {
 	}
 	if m := byAcct[5]; m.Direction != pmsReceive || m.CanSend {
 		t.Fatalf("account 5 expected Plex->Ether after rejected token, got dir=%d canSend=%v", m.Direction, m.CanSend)
+	}
+	if m := byAcct[6]; m.Direction != 0 || m.CanSend {
+		t.Fatalf("account 6 expected Off untouched, got dir=%d canSend=%v", m.Direction, m.CanSend)
 	}
 
 	// Second run counts account 2 as Already.

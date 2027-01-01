@@ -400,7 +400,15 @@ export function PlexServersManager({
       if (res.already > 0) parts.push(`${res.already} already set`);
       if (res.missing > 0) parts.push(`${res.missing} not found on plex.tv`);
       if (res.failed > 0) parts.push(`${res.failed} rejected`);
-      toast.success("Shared Plex tokens checked", { description: parts.join(" · ") });
+      if (res.unreachable > 0) parts.push(`${res.unreachable} unreachable`);
+      const description = parts.join(" · ");
+      if (res.updated > 0) {
+        toast.success("Shared Plex tokens checked", { description });
+      } else if (res.failed > 0 || res.unreachable > 0) {
+        toast.error("Shared Plex tokens checked", { description });
+      } else {
+        toast.info("Shared Plex tokens checked", { description });
+      }
     } catch (e) {
       toast.error("Could not fetch shared Plex tokens", { description: errorText(e) });
     } finally {

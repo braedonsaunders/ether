@@ -202,6 +202,7 @@ export interface PMSFetchTokensResult {
   already: number;
   missing: number;
   failed: number;
+  unreachable: number;
 }
 
 export const fetchPlexServerTokens = (serverId: number) =>
