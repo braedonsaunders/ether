@@ -1365,11 +1365,15 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 				if !c.Current.Start.IsZero() && !c.Current.End.IsZero() {
 					current["start"] = c.Current.Start.UTC().Format(time.RFC3339)
 					current["end"] = c.Current.End.UTC().Format(time.RFC3339)
+					noteBootstrapDeadline(r, c.Current.End)
 				}
 				if summary := strings.TrimSpace(c.Current.Summary); summary != "" {
 					current["summary"] = summary
 				}
 				channel["current"] = current
+			}
+			if c.Next != nil && !c.Next.Start.IsZero() {
+				noteBootstrapDeadline(r, c.Next.Start)
 			}
 			var art []object
 			if c.Current != nil {
