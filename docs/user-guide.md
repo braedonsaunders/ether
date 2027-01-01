@@ -1085,7 +1085,9 @@ greeting, that plays before a movie or an episode. Add them in the owner
 console's **Pre-rolls** page: upload a video, or give the full path of a video
 file on the server (Ether only reads it). Ether converts each clip in the
 background to an MP4 that every app can play directly (H.264 and stereo AAC, at
-most 1080p) and makes a thumbnail. Clips longer than 3 minutes are refused.
+most 1080p) and makes a thumbnail. A clip already in that format, at most 30
+frames a second and 12 Mbps, keeps its original picture, so it also works on a
+server whose host has turned video conversion off. Clips longer than 3 minutes are refused.
 One file can be up to 500 MB, and converted pre-rolls share a 5 GB folder,
 `prerolls` in the data folder.
 

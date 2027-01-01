@@ -1,6 +1,7 @@
 {
   "m_001c2f97c2bbca": "Dans vos propres dossiers",
   "m_01705388f5ae21": "Premier choix",
+  "m_01f1ab754cd515": "Ce serveur ne convertit pas les vidéos. Utilisez un MP4 H.264 d’au plus 1080p, 30 images par seconde et 12 Mbit/s.",
   "m_03600156a6d6ab": "Aucun son entendu dans l’extrait",
   "m_0657e9aa89151f": "Cet enregistrement se trouve sur un serveur hors ligne. Il pourra être lu de nouveau quand le serveur sera de retour.",
   "m_06eff0d4e5207e": "L’image la plus nette en premier.",
@@ -16473,6 +16474,7 @@
   "m_1fc4c3c04db03e": "Envoyé « Serveur planté » aux destinations qui le souhaitent",
   "m_1fc4e389424406": "Démarrage des services",
   "m_1fc4e8bc8ec2d3": "Bleu",
+  "m_1fc549416d24da": "3 minutes maximum. Ce serveur ne convertit pas les vidéos : utilisez un MP4 H.264 d’au plus 1080p, 30 images par seconde et 12 Mbit/s.",
   "m_1fc56de9c5d6b5": "Acteurs",
   "m_1fc690e392a7fe": "Synchronisation Plex Media Server",
   "m_1fc75716c9004b": "Les titres masqués restent accessibles via la recherche. Abaisser le seuil enrichit la bibliothèque progressivement.",

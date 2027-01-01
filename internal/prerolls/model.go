@@ -28,6 +28,7 @@ const (
 	ProblemUnreadable           = "unreadable"
 	ProblemTooLong              = "too_long"
 	ProblemConvertFailed        = "convert_failed"
+	ProblemNeedsConversion      = "needs_conversion" // not in the target format, and the host disabled video encoding
 	ProblemStorageFull          = "storage_full"
 	ProblemConverterUnavailable = "converter_unavailable"
 
