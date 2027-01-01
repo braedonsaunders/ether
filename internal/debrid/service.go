@@ -3938,7 +3938,7 @@ func (s *Service) observeTest(e *entry, account Account, err error) {
 // SetVault is called during service construction.
 func (s *Service) SetVault(v vault.Store) { s.vault = v }
 func (s *Service) recordTorrentFiles(ctx context.Context, r core.Release, files []File) {
-	if s.vault == nil || len(files) == 0 {
+	if s.vault == nil || len(files) == 0 || files[0].partialList {
 		return
 	}
 	list := make([]vault.TorrentFile, len(files))

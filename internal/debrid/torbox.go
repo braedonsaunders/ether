@@ -168,6 +168,21 @@ type tbTorrent struct {
 	Files            []tbFile    `json:"files"`
 }
 
+// Expiry wins even when the files still appear present. Otherwise
+// presence is enough, and an unfinished item can still change state.
+func (t tbTorrent) playState() ObservedState {
+	if strings.EqualFold(strings.TrimSpace(t.DownloadState), "expired") {
+		return ObservedFailed
+	}
+	if t.DownloadPresent {
+		return ObservedFinished
+	}
+	if t.DownloadFinished && keepTorBoxState(t) == ObservedFailed {
+		return ObservedFailed
+	}
+	return ObservedTransfer
+}
+
 type tbQueued struct {
 	ID   json.Number `json:"id"`
 	Hash string      `json:"hash"`
@@ -387,7 +402,7 @@ func (p *torBox) loadList(ctx context.Context) (map[string]string, error) {
 	held := make([]string, 0, len(items))
 	for _, it := range items {
 		held = append(held, it.Hash)
-		if id := tbID(it.ID); id != "" && it.Hash != "" && (it.DownloadPresent || it.DownloadFinished) {
+		if id := tbID(it.ID); id != "" && it.Hash != "" && it.playState() == ObservedFinished {
 			m[strings.ToLower(it.Hash)] = id
 		}
 	}
@@ -502,13 +517,31 @@ func (p *torBox) followQueuedTorrent(ctx context.Context, hash, queuedHash, queu
 	return queuedTorrentStatus{}, nil
 }
 
+// A successful Play answer can wrap one object in a list. Keep and
+// removal still require the object itself.
+func decodeTorBoxOne(data json.RawMessage, out any, play bool) bool {
+	data = bytes.TrimSpace(data)
+	if play && len(data) > 0 && data[0] == '[' {
+		var rows []json.RawMessage
+		if json.Unmarshal(data, &rows) != nil || len(rows) != 1 {
+			return false
+		}
+		data = rows[0]
+	}
+	return len(data) > 0 && data[0] == '{' && json.Unmarshal(data, out) == nil
+}
+
 func (p *torBox) torrent(ctx context.Context, id string) (*tbTorrent, error) {
+	return p.readTorrent(ctx, id, false)
+}
+
+func (p *torBox) readTorrent(ctx context.Context, id string, play bool) (*tbTorrent, error) {
 	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/mylist", query: url.Values{"id": {id}, "bypass_cache": {"true"}}})
 	if err != nil {
 		return nil, err
 	}
 	var t tbTorrent
-	if err := json.Unmarshal(data, &t); err != nil || tbID(t.ID) == "" {
+	if !decodeTorBoxOne(data, &t, play) || tbID(t.ID) == "" {
 		return nil, fmt.Errorf("torbox: torrent %s not listed: %w", id, ErrGone)
 	}
 	return &t, nil
@@ -654,16 +687,13 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 				CurrentActiveDownloads json.Number `json:"current_active_downloads"`
 				ActiveLimit            json.Number `json:"active_limit"`
 			}
-			if err := json.Unmarshal(data, &out); err != nil {
+			if !decodeTorBoxOne(data, &out, !keepSent(ctx)) || keepSent(ctx) && out.Hash != "" && !strings.EqualFold(out.Hash, req.InfoHash) {
 				att.ack(claimAnswer{})
 				return nil, fmt.Errorf("torbox: unreadable create answer: %w", ErrTransport)
 			}
 			tid, qid := tbID(out.TorrentID), tbID(out.QueuedID)
 			if keepSent(ctx) {
 				tid, qid = keepTBID(out.TorrentID), keepTBID(out.QueuedID)
-				if out.Hash != "" && !strings.EqualFold(out.Hash, req.InfoHash) {
-					tid, qid = "", "" // another torrent's
-				}
 			}
 			if (tid == "") == (qid == "") {
 				att.ack(claimAnswer{})
@@ -698,15 +728,21 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 	cleanup := func(reason claimReason) bool { return req.cleanupAdded(ctx, reason, created, id, p.Remove) }
 	var t *tbTorrent
 	defer func() {
-		ready := t != nil && (t.DownloadPresent || t.DownloadFinished)
+		ready := t != nil && t.playState() == ObservedFinished
 		err = req.finishCancelledTrial(ctx, err, id, added && !ready, cleanup)
 	}()
 	proved := !added
 	var unread error // the last answer of a Keep add that decided nothing
+poll:
 	for polls := 0; polls < p.opts.ReadyPolls; polls++ {
 		var failed bool
 		unread = nil
-		if t, failed, err = p.addedTorrent(ctx, id, req.InfoHash); err != nil {
+		if keepSent(ctx) {
+			t, failed, err = p.addedTorrent(ctx, id, req.InfoHash)
+		} else {
+			t, err = p.readTorrent(ctx, id, true)
+		}
+		if err != nil {
 			if errors.Is(err, ErrGone) {
 				p.forgetKnown(id)
 			}
@@ -729,8 +765,16 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 				cleanup(reasonFailedTrial)
 				return nil, fmt.Errorf("torbox: torrent is %s: %w", t.DownloadState, errKeepItemFailed)
 			}
-			if t.DownloadPresent || t.DownloadFinished {
-				break
+			switch t.playState() {
+			case ObservedFailed:
+				p.forgetKnown(id)
+				if !added {
+					return nil, ErrGone
+				}
+				// An add can answer with the expired item, which may
+				// take a moment to change. Poll on.
+			case ObservedFinished:
+				break poll
 			}
 		}
 		if err = sleep(ctx, p.opts.PollInterval); err != nil {
@@ -740,7 +784,7 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 	if unread != nil {
 		return nil, unread
 	}
-	if t == nil || !(t.DownloadPresent || t.DownloadFinished) {
+	if t == nil || t.playState() != ObservedFinished {
 		err := fmt.Errorf("torbox: torrent is not ready: %w", core.ErrNotCached)
 		if req.CachedOnly && cleanup(reasonUncachedTrial) {
 			return nil, err

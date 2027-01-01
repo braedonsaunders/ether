@@ -89,7 +89,10 @@ func (p *torBox) findInMyList(ctx context.Context, hashes ...string) (string, in
 		if id == "" || !matchesQueuedHash(it.Hash, hashes...) {
 			continue
 		}
-		if it.DownloadPresent || it.DownloadFinished {
+		switch it.playState() {
+		case ObservedFailed:
+			continue
+		case ObservedFinished:
 			return id, active, nil
 		}
 		if foundID == "" {

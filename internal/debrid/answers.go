@@ -769,6 +769,9 @@ func (p *accountPacer) acquireLocked(ctx context.Context, req AcquireRequest, no
 	_, queued := pendingQueue(err)
 	switch {
 	case err == nil:
+		if got.File.partialList {
+			break // Do not replace a whole pack with a partial list.
+		}
 		// Keep freshly confirmed identical maps without taking a write
 		// lock on every episode; revalidation extends them near expiry.
 		at := now()

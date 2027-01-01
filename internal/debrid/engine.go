@@ -3893,6 +3893,21 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 				return nil, tm, servedBy{}, f.e.recordMediaPause(payload.Provider, u, resp.StatusCode, after)
 			}
 			return nil, tm, servedBy{}, f.pauseMedia(payload.Provider, u, resp.StatusCode, after)
+		case mediaTrafficExhausted(rctx, resp):
+			resp.Body.Close()
+			after, _ := retryafter.Parse(resp.Header.Get("Retry-After"), f.e.now(), maxAccountPause)
+			if after <= 0 {
+				after = mediaPauseLimit
+			}
+			pauseErr := fmt.Errorf("real-debrid: traffic limit reached: %w", f.pauseMedia(payload.Provider, u, resp.StatusCode, after))
+			if demandRead() && !background && !core.IsSubtitleRead(ctx) {
+				f.e.mediaThrottleImpact(ctx, payload.Provider, pauseErr)
+				if attempt+1 < maxRangeAttempts && f.moveFromHost(ctx, gen) {
+					rerouted = true
+					continue
+				}
+			}
+			return nil, tm, servedBy{}, pauseErr
 		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
 			ra, _ := retryafter.Parse(resp.Header.Get("Retry-After"), f.e.now(), maxAccountPause)
 			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
@@ -4354,6 +4369,8 @@ fileAdmission:
 	// redirect among them).
 	rank := func(resp *http.Response) int {
 		switch s := resp.StatusCode; {
+		case mediaTrafficExhausted(ctx, resp):
+			return 3
 		case s == http.StatusTooManyRequests || s >= 500 && retryAfter(resp.Header.Get("Retry-After")) > 0:
 			return 2
 		case expiredRangeResponse(resp, start, size), s/100 == 3 && onReplayEdge(ctx):
