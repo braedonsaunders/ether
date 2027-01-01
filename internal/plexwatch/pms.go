@@ -51,6 +51,8 @@ type Servers struct {
 	enabled func() bool
 	// viewerExists confirms a mapping target is a real Ether viewer.
 	viewerExists func(context.Context, int64) (bool, error)
+	// sharedTokens fetches per-user server access tokens from plex.tv.
+	sharedTokens func(ctx context.Context, machineID, ownerToken string) ([]PMSSharedToken, error)
 	wake         chan struct{}
 	closed       chan struct{}
 	closeMu      sync.Mutex
@@ -82,6 +84,9 @@ type ServersOptions struct {
 	Now      func() time.Time
 	// ViewerExists reports whether an Ether viewer id is real. Nil skips the check.
 	ViewerExists func(context.Context, int64) (bool, error)
+	// SharedTokens fetches per-user access tokens for one PMS machineID from plex.tv.
+	// Nil disables automatic token fetching.
+	SharedTokens func(ctx context.Context, machineID, ownerToken string) ([]PMSSharedToken, error)
 }
 
 const (
@@ -125,8 +130,8 @@ func NewServers(o ServersOptions) (*Servers, error) {
 	}
 	s := &Servers{db: o.DB, state: o.State, sealer: o.Sealer, guid: o.GUID, catalog: o.Catalog,
 		http: &clone, client: o.ClientID, log: o.Logger, now: o.Now, viewerExists: o.ViewerExists,
-		enabled: o.Enabled, wake: make(chan struct{}, 1), closed: make(chan struct{}),
-		warmedShows: map[core.RatingKey]struct{}{}}
+		sharedTokens: o.SharedTokens, enabled: o.Enabled, wake: make(chan struct{}, 1),
+		closed: make(chan struct{}), warmedShows: map[core.RatingKey]struct{}{}}
 	_ = s.reloadHeldSnapshot(context.Background())
 	return s, nil
 }
@@ -283,7 +288,28 @@ var (
 	ErrPMSAddressNeedsToken = errors.New("plexwatch: re-enter the Plex token when changing the server address")
 	// ErrPMSInvalid means the request is malformed.
 	ErrPMSInvalid = errors.New("plexwatch: invalid server settings")
+	// ErrPMSSharedTokensUnavailable means plex.tv shared-server token lookup is not wired.
+	ErrPMSSharedTokensUnavailable = errors.New("plexwatch: automatic shared-server token lookup is unavailable")
 )
+
+// PMSSharedToken is one shared friend's per-server Plex access token returned
+// by plex.tv for a server the owner controls.
+type PMSSharedToken struct {
+	PlexID   int64
+	Username string
+	Title    string
+	Token    string
+}
+
+// PMSFetchTokensResult summarizes one shared-server token sync pass.
+type PMSFetchTokensResult struct {
+	Server      PMSServer `json:"server"`
+	Updated     int       `json:"updated"`
+	Already     int       `json:"already"`
+	Missing     int       `json:"missing"`
+	Failed      int       `json:"failed"`
+	Unreachable int       `json:"unreachable"`
+}
 
 type pmsServerRow struct {
 	id        int64
@@ -913,6 +939,207 @@ func (s *Servers) MapAccount(ctx context.Context, id, accountID int64, in PMSMap
 		return PMSServer{}, err
 	}
 	return s.Server(ctx, id)
+}
+
+// FetchTokensEnableBoth pulls per-user shared-server access tokens from plex.tv
+// using the server owner's saved token, validates each against the Plex Media
+// Server, seals it in plexwatch_pms_viewer, and enables Both (send + receive)
+// for every matched non-owner mapping.
+func (s *Servers) FetchTokensEnableBoth(ctx context.Context, id int64) (PMSFetchTokensResult, error) {
+	if s.sharedTokens == nil {
+		return PMSFetchTokensResult{}, ErrPMSSharedTokensUnavailable
+	}
+	row, err := s.loadServer(ctx, id)
+	if err != nil {
+		return PMSFetchTokensResult{}, err
+	}
+	if row.machineID == "" {
+		return PMSFetchTokensResult{}, ErrPMSSharedTokensUnavailable
+	}
+	ownerToken, err := s.open(row.token, row.machineID)
+	if err != nil {
+		return PMSFetchTokensResult{}, err
+	}
+	shared, err := s.sharedTokens(ctx, row.machineID, ownerToken)
+	if err != nil {
+		return PMSFetchTokensResult{}, err
+	}
+	byPlexID := make(map[int64]string, len(shared))
+	ambiguous := make(map[int64]bool)
+	for _, f := range shared {
+		tok := strings.TrimSpace(f.Token)
+		if tok == "" || len(tok) > 512 || f.PlexID <= 0 {
+			continue
+		}
+		if prev, exists := byPlexID[f.PlexID]; exists && prev != tok {
+			ambiguous[f.PlexID] = true
+			delete(byPlexID, f.PlexID)
+			continue
+		}
+		if !ambiguous[f.PlexID] {
+			byPlexID[f.PlexID] = tok
+		}
+	}
+
+	type viewerRow struct {
+		accountID int64
+		owner     int
+		userID    int64
+		direction int
+		token     string
+		problem   string
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT account_id, owner, user_id, direction, token, problem FROM plexwatch_pms_viewer WHERE server_id=? ORDER BY account_id`,
+		id)
+	if err != nil {
+		return PMSFetchTokensResult{}, err
+	}
+	var mapped []viewerRow
+	for rows.Next() {
+		var v viewerRow
+		if err := rows.Scan(&v.accountID, &v.owner, &v.userID, &v.direction, &v.token, &v.problem); err != nil {
+			_ = rows.Close()
+			return PMSFetchTokensResult{}, err
+		}
+		mapped = append(mapped, v)
+	}
+	if err := rows.Close(); err != nil {
+		return PMSFetchTokensResult{}, err
+	}
+	if err := rows.Err(); err != nil {
+		return PMSFetchTokensResult{}, err
+	}
+
+	c, err := s.clientFor(row.baseURL)
+	if err != nil {
+		return PMSFetchTokensResult{}, err
+	}
+
+	now := s.now()
+	nowNS := now.UnixNano()
+	var cooldown int64
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(next_allowed), 0) FROM plexwatch_pms_viewer WHERE server_id=? AND problem='rate_limited'`, id).Scan(&cooldown)
+	var heldCooldown int64
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(held_next_allowed, 0) FROM plexwatch_pms WHERE id=? AND problem='rate_limited'`, id).Scan(&heldCooldown)
+	if heldCooldown > cooldown {
+		cooldown = heldCooldown
+	}
+	rateLimited := cooldown > nowNS
+
+	res := PMSFetchTokensResult{}
+	for _, v := range mapped {
+		if v.owner != 0 || v.userID <= 0 || v.direction == 0 {
+			continue
+		}
+		// Keep explicit one-way send-only mappings send-only; upgrade receive-only to Both.
+		nextDir := v.direction | pmsSend
+		if v.token != "" && v.direction&pmsSend != 0 && v.problem != "account_token" {
+			res.Already++
+			continue
+		}
+		if ambiguous[v.accountID] {
+			res.Missing++
+			continue
+		}
+		plain := byPlexID[v.accountID]
+		if plain == "" {
+			res.Missing++
+			continue
+		}
+		if rateLimited {
+			res.Failed++
+			continue
+		}
+		if _, err := c.sections(ctx, plain); err != nil {
+			var statusErr *StatusError
+			if errors.As(err, &statusErr) && statusErr.Status == http.StatusTooManyRequests {
+				delay := statusErr.RetryAfter
+				if delay < 30*time.Second {
+					delay = 30 * time.Second
+				}
+				if delay > 24*time.Hour {
+					delay = 24 * time.Hour
+				}
+				retryAt := s.now().Add(delay).UnixNano()
+				tx, txErr := s.db.BeginTx(ctx, nil)
+				if txErr != nil {
+					return PMSFetchTokensResult{}, txErr
+				}
+				if _, txErr = tx.ExecContext(ctx, `UPDATE plexwatch_pms_viewer SET next_allowed=CASE WHEN next_allowed<? THEN ? ELSE next_allowed END, problem=CASE WHEN problem='account_token' THEN problem ELSE 'rate_limited' END WHERE server_id=? AND direction<>0`, retryAt, retryAt, id); txErr != nil {
+					_ = tx.Rollback()
+					return PMSFetchTokensResult{}, txErr
+				}
+				if _, txErr = tx.ExecContext(ctx, `UPDATE plexwatch_pms SET held_next_allowed=CASE WHEN held_next_allowed<? THEN ? ELSE held_next_allowed END, problem='rate_limited' WHERE id=?`, retryAt, retryAt, id); txErr != nil {
+					_ = tx.Rollback()
+					return PMSFetchTokensResult{}, txErr
+				}
+				if txErr = tx.Commit(); txErr != nil {
+					return PMSFetchTokensResult{}, txErr
+				}
+				s.log.Warn("plex shared token validation rate limited", "serverId", id, "retryAfter", delay)
+				rateLimited = true
+				res.Failed++
+				continue
+			}
+			mappedErr := mapPMSError(err)
+			if errors.Is(mappedErr, ErrPMSUnreachable) {
+				s.log.Warn("plex server unreachable during shared token validation", "serverId", id, "err", mappedErr)
+				res.Unreachable++
+				break
+			}
+			s.log.Warn("plex shared token rejected by server", "serverId", id, "accountId", v.accountID, "err", mappedErr)
+			res.Failed++
+			continue
+		}
+		sealed, err := s.seal(plain, row.machineID, "account", strconv.FormatInt(v.accountID, 10))
+		if err != nil {
+			res.Failed++
+			continue
+		}
+		gainSend := v.direction&pmsSend == 0
+		gainRecv := false
+		updRes, err := s.db.ExecContext(ctx, `UPDATE plexwatch_pms_viewer SET token=?, direction=?,
+			out_seq=CASE WHEN ?<>0 THEN (SELECT seq FROM plexwatch_pms_export_clock WHERE id=1) ELSE out_seq END,
+			out_cursor=CASE WHEN ?<>0 THEN ? ELSE out_cursor END,
+			out_key=CASE WHEN ?<>0 THEN 0 ELSE out_key END,
+			out_baseline=CASE WHEN ?<>0 THEN ? ELSE out_baseline END,
+			in_cursor=CASE WHEN ?<>0 THEN ? ELSE in_cursor END,
+			in_skip=CASE WHEN ?<>0 THEN 0 ELSE in_skip END,
+			in_boundary=CASE WHEN ?<>0 THEN '' ELSE in_boundary END,
+			next_run=?,
+			next_allowed=0,
+			failures=0,
+			problem=''
+			WHERE server_id=? AND account_id=? AND user_id=? AND direction=? AND token=?`,
+			sealed, nextDir,
+			store.BoolInt(gainSend),
+			store.BoolInt(gainSend), nowNS,
+			store.BoolInt(gainSend),
+			store.BoolInt(gainSend), nowNS,
+			store.BoolInt(gainRecv), now.Add(-5*time.Minute).Unix(),
+			store.BoolInt(gainRecv),
+			store.BoolInt(gainRecv),
+			nowNS,
+			id, v.accountID, v.userID, v.direction, v.token)
+		if err != nil {
+			res.Failed++
+			continue
+		}
+		if n, _ := updRes.RowsAffected(); n == 0 {
+			continue
+		}
+		res.Updated++
+	}
+	if res.Updated > 0 {
+		s.signal()
+	}
+	srv, err := s.Server(ctx, id)
+	if err != nil {
+		return PMSFetchTokensResult{}, err
+	}
+	res.Server = srv
+	return res, nil
 }
 
 // BackfillPreview returns cheap counts for the full-history confirm drawer:
