@@ -8,7 +8,7 @@ import (
 
 func TestFetchTokensEnableBoth(t *testing.T) {
 	h := newPMSHarness(t)
-	srv, pms := h.server("m1", 1, pmsSend|pmsReceive)
+	pms, srv := h.server("m1", 1, pmsSend|pmsReceive)
 	pms.mu.Lock()
 	pms.names[2] = "Kid"
 	pms.names[3] = "alice-display"

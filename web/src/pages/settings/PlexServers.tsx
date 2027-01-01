@@ -395,14 +395,14 @@ export function PlexServersManager({
       const res = await fetchPlexServerTokens(srv.id);
       replace(res.server);
       const parts = [
-        tn(res.updated, "{count} switched to Both", "{count} switched to Both"),
+        `${res.updated} switched to Both`,
       ];
-      if (res.already > 0) parts.push(t("{count} already set", { count: res.already }));
-      if (res.missing > 0) parts.push(t("{count} not found on plex.tv", { count: res.missing }));
-      if (res.failed > 0) parts.push(t("{count} rejected", { count: res.failed }));
-      toast.success(t("Shared Plex tokens checked"), { description: parts.join(" · ") });
+      if (res.already > 0) parts.push(`${res.already} already set`);
+      if (res.missing > 0) parts.push(`${res.missing} not found on plex.tv`);
+      if (res.failed > 0) parts.push(`${res.failed} rejected`);
+      toast.success("Shared Plex tokens checked", { description: parts.join(" · ") });
     } catch (e) {
-      toast.error(t("Could not fetch shared Plex tokens"), { description: errorText(e) });
+      toast.error("Could not fetch shared Plex tokens", { description: errorText(e) });
     } finally {
       setBusy(false);
     }
@@ -718,7 +718,7 @@ export function PlexServersManager({
                   disabled={busy || !enabled}
                   onClick={() => void fetchTokens(srv)}
                 >
-                  {t("Fetch tokens & enable Both")}
+                  Fetch tokens &amp; enable Both
                 </Button>
                 <Button
                   size="sm"
