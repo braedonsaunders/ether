@@ -421,7 +421,7 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 	if !reusedVerdict {
 		ok, err := core.CheckReleaseHealth(ctx, s.health, r.ID, payload)
 		if err != nil {
-			if permanentFailure(err) {
+			if permanentFailure(err) && core.ConclusiveDamage(err) {
 				s.recordUsenetRejection(r, payload, err)
 				if ckeys := s.releaseContentKeys(r, extraKeys...); len(ckeys) > 0 {
 					s.noteFailedGrab(ctx, ckeys, err.Error())

@@ -1206,7 +1206,7 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 		case verr == nil:
 			res.Reason, definitive = "health: missing articles", true
 		default:
-			res.Reason, definitive = verr.Error(), permanentFailure(verr)
+			res.Reason, definitive = verr.Error(), permanentFailure(verr) && core.ConclusiveDamage(verr)
 		}
 	case s.health == nil:
 		res.Healthy = true
@@ -1242,7 +1242,7 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 		case herr == nil:
 			res.Reason, definitive = "health: unhealthy", true
 		default:
-			res.Reason, definitive = herr.Error(), permanentFailure(herr)
+			res.Reason, definitive = herr.Error(), permanentFailure(herr) && core.ConclusiveDamage(herr)
 		}
 	}
 	if ctx.Err() != nil {

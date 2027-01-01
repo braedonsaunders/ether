@@ -365,7 +365,7 @@ func TestKindResolverUsenetCheckPlaybackFailureRecording(t *testing.T) {
 	// 5. Transient playback errors (cancel, EOF, provider outage) never taint the cache.
 	eng.openErr = nil
 	idx.nzbs["https://idx1.example/transient.nzb"] = sampleTestNZB("transient")
-	for _, transient := range []error{context.Canceled, io.EOF, stream.ErrClosed, core.ErrSourceUnavailable} {
+	for _, transient := range []error{context.Canceled, io.EOF, stream.ErrClosed, core.ErrSourceUnavailable, core.WithUnansweredProvider(core.ErrArticleCorrupt)} {
 		eng.openSource = &failingReadMediaSource{id: "rel-transient", readErr: transient}
 		src, err := kr.openRelease(ctx, core.ReleaseHint{NZBURL: "https://idx1.example/transient.nzb"})
 		if err != nil {

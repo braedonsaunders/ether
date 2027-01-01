@@ -594,7 +594,7 @@ func (p *plan) rebuildExact(ctx context.Context, v verifier) error {
 			p.mu.Unlock()
 		}
 		if err != nil {
-			if IsRejection(err) && ctx.Err() == nil {
+			if IsRejection(err) && ctx.Err() == nil && core.ConclusiveDamage(err) {
 				p.exactErr = err
 				p.exactInspected = nil
 			} else {

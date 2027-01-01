@@ -78,6 +78,9 @@ func (s *Service) currentRescuePool(req core.SearchRequest) bool {
 // source check before returning another release.
 func settledCandidateChecks(candidates []CandidateTrace) bool {
 	for _, candidate := range candidates {
+		if !core.ConclusiveDamage(candidate.err) {
+			return false
+		}
 		if candidate.Attempted && candidate.Rejected &&
 			!errors.Is(candidate.err, core.ErrReleaseIdentity) && !permanentFailure(candidate.err) && (candidate.HealthChecked || !permanentGrabFailure(candidate.err)) {
 			return false

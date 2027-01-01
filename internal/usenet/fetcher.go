@@ -1610,8 +1610,8 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 	directMisses := 0
 	var cooldown core.EarliestSourceCooldown
 	var (
-		answered, missing int
-		lastErr, corrupt  error
+		answered, missing, damaged int
+		lastErr, corrupt           error
 		// lastMissing is the last provider's "no such article" reply, kept
 		// so the final missing error preserves the original NNTP code
 		// (430 vs the 451 takedown some providers answer): both map to
@@ -1831,6 +1831,7 @@ providers:
 			case errors.Is(err, ErrInvalidMessageID):
 				return err
 			case errors.Is(err, ErrCorrupt):
+				damaged++
 				corrupt = fmt.Errorf("%s: %w", providerLabel(p.cfg), err)
 				if debug {
 					prevReason = "corrupt"
@@ -1887,6 +1888,12 @@ providers:
 				}
 			}
 		}
+	}
+	// A retry can settle a dropped connection. Count only final replies
+	// from eligible providers and keep the same errors for recovery,
+	// repair and failover.
+	if corrupt != nil && (answered > missing+damaged || cooldown.Failure() != nil || blockExcluded) {
+		corrupt = core.WithUnansweredProvider(corrupt)
 	}
 	if paused := cooldown.Failure(); paused != nil && answered == missing && corrupt == nil {
 		return paused

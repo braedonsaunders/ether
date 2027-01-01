@@ -423,3 +423,25 @@ func TestOperatorReleaseHealthURLsKeepTheirOwnRoute(t *testing.T) {
 		t.Fatalf("expected four requests, got %d", calls)
 	}
 }
+
+func TestUnansweredDiscReadDoesNotReportADefect(t *testing.T) {
+	s := &Service{
+		config: func() (config.EffectiveReleaseHealth, []config.UsenetProvider) {
+			return config.EffectiveReleaseHealth{ReleaseHealthDefaults: config.ReleaseHealthDefaults{PlayEvents: true}},
+				[]config.UsenetProvider{{Host: "news.example.net", Enabled: true}}
+		},
+		queue: make(chan result, 2),
+	}
+	ctx, evidence := core.WithReleaseEvidence(t.Context())
+	evidence.NoteHost("news.example.net")
+	for _, conclusive := range []bool{false, true} {
+		err := stream.ErrNoPlayableFile
+		if !conclusive {
+			err = core.WithUnansweredProvider(err)
+		}
+		s.ObserveOpen(ctx, vectorRelease(), []byte(vectorNZB), evidence, err, false, false, nil)
+		if (len(s.queue) != 0) != conclusive {
+			t.Fatalf("conclusive=%t, queued %d outcomes", conclusive, len(s.queue))
+		}
+	}
+}

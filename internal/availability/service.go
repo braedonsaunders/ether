@@ -1493,6 +1493,9 @@ func (s *Service) verifyPass(parent context.Context, freeOnly bool) (bool, error
 				retryWithoutGate = true
 			default:
 				state = "unknown"
+				if !core.ConclusiveDamage(e) {
+					e = core.ErrSourceUnavailable
+				}
 				reason = safeReason(e)
 				gone := errors.Is(e, core.ErrCopyGone)
 				if gone || errors.Is(e, core.ErrArticleMissing) || errors.Is(e, core.ErrReleaseRejected) || errors.Is(e, core.ErrNotCached) {

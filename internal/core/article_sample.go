@@ -36,3 +36,15 @@ func (e everyAccountDenied) Unwrap() error { return e.error }
 func WithEveryAccountDenied(err error) error { return everyAccountDenied{err} }
 
 func EveryAccountDenied(err error) bool { return errors.As(err, new(everyAccountDenied)) }
+
+type unansweredProvider struct{ error }
+
+func (e unansweredProvider) Unwrap() error { return e.error }
+
+// WithUnansweredProvider leaves the read failure intact but records that
+// another provider might still have a good article.
+func WithUnansweredProvider(err error) error { return unansweredProvider{err} }
+
+// ConclusiveDamage reports whether a failure can count against the copy.
+// It does not decide whether to retry, repair or switch copies.
+func ConclusiveDamage(err error) bool { return !errors.As(err, new(unansweredProvider)) }

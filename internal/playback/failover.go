@@ -2212,7 +2212,7 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 			return nil, preparingOpen(err)
 		}
 		m.rememberOpenFailure(ctx, s, res.Release, err)
-		if ctx.Err() == nil && !pinned && permanentSourceFailure(err) {
+		if ctx.Err() == nil && !pinned && permanentSourceFailure(err) && core.ConclusiveDamage(err) {
 			m.markBad(res.Release, res.NZB, "invalid source on open")
 		}
 		openErr := fmt.Errorf("open %s: %w", res.Release.Name, err)
@@ -2525,7 +2525,7 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 			failure = errSourceBroken
 		}
 		m.dropGeneration(g)
-		if ctx.Err() == nil && !pinned && permanentSourceFailure(failure) {
+		if ctx.Err() == nil && !pinned && permanentSourceFailure(failure) && core.ConclusiveDamage(failure) {
 			m.markBad(res.Release, res.NZB, "invalid source while probing")
 		}
 		return nil, failure
@@ -2545,7 +2545,7 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 		if probeErr != nil {
 			return nil, probeErr
 		}
-		if ctx.Err() == nil && !pinned && permanentSourceFailure(perr) {
+		if ctx.Err() == nil && !pinned && permanentSourceFailure(perr) && core.ConclusiveDamage(perr) {
 			m.markBad(res.Release, res.NZB, "invalid source while probing")
 		}
 		return nil, perr
@@ -3441,6 +3441,11 @@ func (m *Manager) forgetUnreadable(s *session, g *generation, reason string) {
 		return
 	}
 	cause := g.sourceFailure()
+	if !core.ConclusiveDamage(cause) {
+		// This play still moves on and checks its next copy afresh.
+		m.rememberOpenFailure(m.ctx, s, g.res.Release, cause)
+		return
+	}
 	if cause == nil {
 		cause = core.ErrReleaseRejected
 	}

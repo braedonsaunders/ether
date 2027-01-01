@@ -154,7 +154,7 @@ func (c *stagedCheck) done(r core.StagedHealthResult) {
 	case r.Err == nil:
 		s.markVerifiedSnapshot(ctx, c.verifyKeys, c.snapshot)
 		s.recordUsenetVerdict(c.rel, c.nzb, true, "")
-	case r.Damaged():
+	case r.Damaged() && core.ConclusiveDamage(r.Err):
 		s.unverify(ctx, c.verifyKeys)
 		s.recordUsenetRejection(c.rel, c.nzb, r.Err)
 		s.recordFailedValidation(ctx, c.rel, validation{rel: c.rel, nzb: c.nzb, healthChecked: true, err: r.Err, extraContentKeys: c.extraKeys})

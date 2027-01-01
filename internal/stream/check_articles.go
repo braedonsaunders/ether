@@ -230,7 +230,7 @@ func (e *Engine) checkArchiveHeaders(ctx context.Context, rel *release, releaseI
 				case errors.Is(err, archive.ErrCompressed), errors.Is(err, archive.ErrSolid):
 					v := core.UsenetCheckResult{Available: false, Checked: max(headerCalls, 1), Missing: 0, Reason: "archive_compressed"}
 					return headerCalls, nil, &v, nil
-				case isMissing(err):
+				case isMissing(err) && core.ConclusiveDamage(err):
 					v := core.UsenetCheckResult{Available: false, Checked: max(headerCalls, 1), Missing: 1, Reason: "articles_missing"}
 					var miss *rarArticleMiss
 					if errors.As(err, &miss) {
@@ -277,7 +277,7 @@ func (e *Engine) checkArchiveHeaders(ctx context.Context, rel *release, releaseI
 	}
 	seg, err := e.segment(ctx, rel, largestUnknown, 0, b.prio, b.fo)
 	if err != nil {
-		if isMissing(err) {
+		if isMissing(err) && core.ConclusiveDamage(err) {
 			v := core.UsenetCheckResult{Available: false, Checked: 1, Missing: 1, Reason: "articles_missing", MissingFiles: []core.UsenetMissingFile{rel.missingArticleFile(largestUnknown, 1)}}
 			return 1, nil, &v, nil
 		}

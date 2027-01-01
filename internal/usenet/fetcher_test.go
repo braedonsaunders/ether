@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -492,6 +493,151 @@ func TestPrefetchYieldsToLive(t *testing.T) {
 	}
 	if s.Stats().MaxActive > 2 {
 		t.Fatal("connection limit exceeded")
+	}
+}
+
+func TestDamagedArticleProviderAnswers(t *testing.T) {
+	now := time.Unix(2_000_000_000, 0)
+	rest := &backoffError{now: now, until: now.Add(time.Second), cause: io.EOF}
+	cooling := &core.SourceCooldownError{Until: now.Add(time.Minute), Cause: ErrProviderBackoff}
+	for _, tc := range []struct {
+		name       string
+		answers    []error
+		joined     error
+		conclusive bool
+	}{
+		{"drop", []error{io.ErrUnexpectedEOF}, io.ErrUnexpectedEOF, false},
+		{"timeout", []error{context.DeadlineExceeded}, context.DeadlineExceeded, false},
+		{"resting", []error{rest}, rest, false},
+		{"cooling", []error{cooling}, nil, false},
+		{"drop then disabled", []error{io.EOF, ErrProviderDisabled}, ErrProviderDisabled, false},
+		{"disabled", []error{ErrProviderDisabled}, ErrProviderDisabled, true},
+		{"damaged", []error{ErrCorrupt}, nil, true},
+		{"absent", []error{ErrNoSuchArticle}, nil, true},
+		{"good", []error{nil}, nil, true},
+	} {
+		for _, order := range []string{"first", "last"} {
+			t.Run(tc.name+"/"+order, func(t *testing.T) {
+				answers := slices.Clone(tc.answers)
+				if order == "first" {
+					answers = append([]error{ErrCorrupt}, answers...)
+				} else {
+					answers = append(answers, ErrCorrupt)
+				}
+				f := articleAnswerFetcher(t, len(answers))
+				calls := 0
+				err := f.each(t.Context(), "part@x", "body", routeReq{}, func(_ context.Context, p *pool) error {
+					if p.cfg.Priority != calls {
+						t.Fatalf("asked provider %d, want %d", p.cfg.Priority, calls)
+					}
+					calls++
+					return answers[p.cfg.Priority]
+				})
+				want := len(answers)
+				if i := slices.Index(answers, nil); i >= 0 {
+					want = i + 1
+				}
+				if calls != want || (err == nil) != (answers[want-1] == nil) {
+					t.Fatalf("%d requests, want %d: %v", calls, want, err)
+				}
+				if err == nil {
+					return
+				}
+				beta := error(ErrCorrupt)
+				if tc.joined != nil {
+					beta = errors.Join(beta, tc.joined)
+				}
+				for _, target := range []error{ErrCorrupt, core.ErrArticleMissing, core.ErrSourceUnavailable, ErrProviderBackoff, ErrProviderDisabled, io.EOF, io.ErrUnexpectedEOF, context.DeadlineExceeded} {
+					if errors.Is(err, target) != errors.Is(beta, target) {
+						t.Errorf("changed match for %v: %v", target, err)
+					}
+				}
+				if !core.SourceRetryAt(err).IsZero() || !core.SourcePausedUntil(err).Equal(core.SourcePausedUntil(beta)) {
+					t.Errorf("changed retry or rest: %v", err)
+				}
+				if core.ConclusiveDamage(err) != tc.conclusive {
+					t.Errorf("want conclusive=%t: %v", tc.conclusive, err)
+				}
+			})
+		}
+	}
+}
+
+func articleAnswerFetcher(t *testing.T, count int) *Fetcher {
+	t.Helper()
+	var providers []config.UsenetProvider
+	for i := range count {
+		id := fmt.Sprintf("news%d", i)
+		providers = append(providers, config.UsenetProvider{
+			ID: id, Host: id + ".invalid", Enabled: true, Priority: i, Connections: 1,
+		})
+	}
+	return newFetcher(t, providers, Options{Retries: -1, KeepAlive: -1})
+}
+
+// Only a rest still visible in the final error starts BODY recovery.
+// A cooldown did not hide it, but a later transport or login failure did.
+func TestDamagedArticleRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		last error
+		wait bool
+	}{
+		{"disabled", ErrProviderDisabled, false},
+		{"drop", io.ErrUnexpectedEOF, false},
+		{"cooldown", &core.SourceCooldownError{Until: time.Unix(2_000_000_000, 0), Cause: ErrProviderBackoff}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := articleAnswerFetcher(t, 3)
+			var calls []int
+			waits := 0
+			ctx := core.WithUsenetPlaybackDemand(t.Context(), core.UsenetPlaybackDemand{Recovery: func(err error) {
+				if err != nil {
+					waits++
+				}
+			}})
+			err := f.each(ctx, "part@x", "fetch-body", routeReq{}, func(_ context.Context, p *pool) error {
+				calls = append(calls, p.cfg.Priority)
+				switch p.cfg.Priority {
+				case 0:
+					return ErrCorrupt
+				case 1:
+					if len(calls) > 3 {
+						return nil
+					}
+					return ErrProviderBackoff
+				}
+				return tc.last
+			})
+			if tc.wait {
+				if err != nil || waits != 1 || !slices.Equal(calls, []int{0, 1, 2, 0, 1}) {
+					t.Fatalf("recovery: %v, waits %d, err %v", calls, waits, err)
+				}
+			} else if !errors.Is(err, tc.last) || !errors.Is(err, ErrCorrupt) || waits != 0 || !slices.Equal(calls, []int{0, 1, 2}) {
+				t.Fatalf("extra request or changed failure: %v, waits %d, err %v", calls, waits, err)
+			}
+		})
+	}
+}
+
+func TestDamagedArticleAfterRetry(t *testing.T) {
+	f := newFetcher(t, []config.UsenetProvider{
+		{ID: "a", Host: "a.invalid", Enabled: true, Connections: 1},
+		{ID: "b", Host: "b.invalid", Enabled: true, Connections: 1, Priority: 1},
+	}, Options{Retries: 1, KeepAlive: -1})
+	var retried bool
+	err := f.each(t.Context(), "part@x", "fetch-body", routeReq{}, func(_ context.Context, p *pool) error {
+		if p.cfg.ID == "a" {
+			return ErrCorrupt
+		}
+		if !retried {
+			retried = true
+			return io.ErrUnexpectedEOF
+		}
+		return ErrNoSuchArticle
+	})
+	if !errors.Is(err, ErrCorrupt) || !errors.Is(err, io.ErrUnexpectedEOF) || !core.ConclusiveDamage(err) {
+		t.Fatalf("all providers answered after retry: %v", err)
 	}
 }
 
@@ -1568,5 +1714,24 @@ func TestStatManyOmitsUnknownIDsWhenSequentialRetryFails(t *testing.T) {
 	}
 	if n := attempts.Load(); n != 2 {
 		t.Fatalf("unchecked article queried %d times, want one pipeline attempt and one sequential retry", n)
+	}
+}
+
+func TestDamagedArticleVerification(t *testing.T) {
+	a := nntptest.Start(t, nntptest.Options{Pipe: true})
+	b := nntptest.Start(t, nntptest.Options{Pipe: true})
+	a.AddArticle("part@x", []byte("no yEnc header"))
+	b.SetFault(func(cmd, _ string) nntptest.Fault { return nntptest.Fault{Drop: cmd == "BODY"} })
+	backup := b.Provider("backup", 1)
+	backup.Priority = 1
+	f := newFetcher(t, []config.UsenetProvider{a.Provider("primary", 1), backup}, Options{
+		DialContext: nntptest.Dialer(a, b), Retries: -1, KeepAlive: -1,
+	})
+	if ok, err := f.VerifyArticles(t.Context(), []string{"part@x"}, nil); ok || err == nil || core.ConclusiveDamage(err) {
+		t.Fatalf("verification while backup is down: %t, %v", ok, err)
+	}
+	b.SetFault(nil)
+	if ok, err := f.VerifyArticles(t.Context(), []string{"part@x"}, nil); ok || err != nil {
+		t.Fatalf("verification when backup confirms absence: %t, %v", ok, err)
 	}
 }

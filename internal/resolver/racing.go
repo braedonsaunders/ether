@@ -151,7 +151,7 @@ func (s *Service) optimisticCheck(r core.Release, nzb []byte) {
 		if ctx.Err() != nil {
 			return
 		}
-		if (!ok && err == nil) || permanentFailure(err) {
+		if (!ok && err == nil) || permanentFailure(err) && core.ConclusiveDamage(err) {
 			_ = s.MarkUnreadable(ctx, r, nzb, "optimistic background health check failed")
 		}
 	}()
@@ -433,7 +433,7 @@ func (s *Service) applyFallbackValidations(ctx context.Context, tr *Trace, fbs [
 		}
 		if fv.val.err != nil && !permanentFailure(fv.val.err) {
 			transient = errors.Join(transient, fv.val.err)
-		} else {
+		} else if core.ConclusiveDamage(fv.val.err) {
 			s.recordFailedValidation(ctx, fv.rel, fv.val)
 			s.recordReputation(ctx, fv.rel.Indexer, false)
 		}
@@ -708,7 +708,7 @@ func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr 
 				if !errors.Is(v.err, errHealthBudget) {
 					transient = errors.Join(transient, v.err)
 				}
-			} else {
+			} else if core.ConclusiveDamage(v.err) {
 				s.recordFailedValidation(ctx, origLeader.rel, v)
 				s.recordReputation(ctx, origLeader.rel.Indexer, false)
 			}

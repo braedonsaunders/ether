@@ -125,6 +125,11 @@ func TestPreferredOpenFailureNotesPin(t *testing.T) {
 
 // A missing pack file can fail, while a runtime mismatch is only a heuristic.
 func TestPreferredOpenRejectionNotesPin(t *testing.T) {
+	t.Run("unanswered provider", func(t *testing.T) {
+		h, pins := openFailureHarness(t, core.WithUnansweredProvider(core.ErrReleaseRejected))
+		playsB(t, h, "outage")
+		onlyNote(t, pins, false)
+	})
 	t.Run("wrong content", func(t *testing.T) {
 		h, pins := openFailureHarness(t, fmt.Errorf("open A: %w", core.ErrWrongContent))
 		playsB(t, h, "wrong")

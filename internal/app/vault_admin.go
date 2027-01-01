@@ -554,7 +554,7 @@ func (a *App) checkKeptCopy(ctx context.Context, rec *vault.Record, v vault.Veri
 		return alive, err
 	}
 	alive, err = a.engine.Check(ctx, rec.XML)
-	if errors.Is(err, core.ErrArticleMissing) || errors.Is(err, core.ErrReleaseRejected) {
+	if core.ConclusiveDamage(err) && (errors.Is(err, core.ErrArticleMissing) || errors.Is(err, core.ErrReleaseRejected)) {
 		return false, nil
 	}
 	return alive, err

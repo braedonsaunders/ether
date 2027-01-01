@@ -259,7 +259,7 @@ func (r *release) buildPlan(ctx context.Context, prio core.Priority, cacheID str
 		err = fmt.Errorf("stream: another file than the one asked for: %w", ErrNoPlayableFile)
 	}
 	if err != nil {
-		if IsRejection(err) && !isMissing(err) && !probeOnly {
+		if IsRejection(err) && !isMissing(err) && !probeOnly && core.ConclusiveDamage(err) {
 			r.planErr = err
 		}
 		return nil, err
@@ -268,11 +268,26 @@ func (r *release) buildPlan(ctx context.Context, prio core.Priority, cacheID str
 	return p, nil
 }
 
+// Parallel volume probes and disc directory readers can continue after a
+// failed read. Remember it here even if a parser loses the original error.
+type buildReadsKey struct{}
+
+func noteBuildReadFailure(ctx context.Context, err error) {
+	unanswered, _ := ctx.Value(buildReadsKey{}).(*atomic.Bool)
+	if unanswered == nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	if !core.ConclusiveDamage(err) || !IsRejection(err) && !errors.Is(err, core.ErrArticleCorrupt) {
+		unanswered.Store(true)
+	}
+}
+
 // runBuild builds a plan. Some steps go on without what they can't read. A
 // build that was ended, or that failed for now, may so have named and numbered
 // the files from a part of what they say. The next one must not start from that.
 func (r *release) runBuild(ctx context.Context, b *builder) (*plan, error) {
-	p, err := b.build(ctx)
+	var unanswered atomic.Bool
+	p, err := b.build(context.WithValue(ctx, buildReadsKey{}, &unanswered))
 	if ended := ctx.Err(); ended != nil && (err == nil || IsRejection(err)) {
 		err = ended // it hasn't seen enough for either
 	}
@@ -284,7 +299,10 @@ func (r *release) runBuild(ctx context.Context, b *builder) (*plan, error) {
 		}
 	}
 	if err != nil {
-		if !IsRejection(err) || isMissing(err) {
+		if unanswered.Load() && (IsRejection(err) || errors.Is(err, core.ErrArticleCorrupt)) && core.ConclusiveDamage(err) {
+			err = core.WithUnansweredProvider(err)
+		}
+		if !IsRejection(err) || isMissing(err) || !core.ConclusiveDamage(err) {
 			b.takeBack()
 		}
 		return nil, err

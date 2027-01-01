@@ -881,3 +881,72 @@ func TestBadUploadDoesNotShutOutItsNeighbours(t *testing.T) {
 		})
 	}
 }
+
+func TestUnansweredProviderDoesNotBlockThePost(t *testing.T) {
+	s := &Service{now: time.Now, usenetVerdicts: NewUsenetVerdictCache()}
+	rel := core.Release{ID: "one", Protocol: core.ProtocolUsenet, ContentID: "nzb:one"}
+	doc := sampleNZBXML("poster@example.invalid", 1700000000, "part@example.invalid")
+	key, hash, content := s.usenetVerdictKeys(rel, doc)
+	for _, conclusive := range []bool{false, true} {
+		err := core.ErrArticleCorrupt
+		if !conclusive {
+			err = core.WithUnansweredProvider(err)
+		}
+		s.recordFailedValidation(t.Context(), rel, validation{nzb: doc, err: err, healthChecked: true})
+		s.recordUsenetRejection(rel, doc, err)
+		_, cached := s.usenetVerdicts.Lookup(s.now(), key, hash, content)
+		if cached != conclusive || s.recentlyFailedHealth(rel.ID) != conclusive || s.recentlyFailedGrabKey(rel.ContentID) != conclusive {
+			t.Fatalf("conclusive=%t: cached=%t, failed check=%t, failed grab=%t", conclusive, cached, s.recentlyFailedHealth(rel.ID), s.recentlyFailedGrabKey(rel.ContentID))
+		}
+	}
+}
+
+func TestUnansweredProviderLeavesTitleAvailableForRetry(t *testing.T) {
+	only := rel("one", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP", 8000)
+	idx := &fakeIndexer{releases: []core.Release{only}}
+	check := &identityTestHealth{verdict: map[string]error{only.ID: core.WithUnansweredProvider(core.ErrArticleCorrupt)}}
+	s := New(idx, check, nil, testCfg(), Options{})
+	defer s.Close()
+	req := core.ResolveRequest{Title: matrixTitle(), Client: webCaps()}
+	if _, err := s.Resolve(t.Context(), req); err == nil {
+		t.Fatal("selected a damaged article")
+	}
+	if known, available := s.Available(t.Context(), req.Title.Key); known && !available {
+		t.Error("remembered the title as unavailable")
+	}
+	s.mu.RLock()
+	failures := s.reps[only.Indexer].failures
+	s.mu.RUnlock()
+	if failures != 0 {
+		t.Errorf("charged %d failures to the indexer", failures)
+	}
+	check.mu.Lock()
+	delete(check.verdict, only.ID)
+	check.mu.Unlock()
+	if res, err := s.Resolve(t.Context(), req); err != nil || res.Release.ID != only.ID {
+		t.Fatalf("resolve after recovery: %v, %v", res, err)
+	}
+}
+
+func TestUnansweredLayoutDoesNotConfirmAMiss(t *testing.T) {
+	only := rel("one", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP", 8000)
+	only.Protocol = core.ProtocolUsenet
+	idx := &fakeIndexer{releases: []core.Release{only}}
+	failure := core.WithUnansweredProvider(core.ErrArticleMissing)
+	check := &identityTestHealth{verdict: map[string]error{only.ID: failure}}
+	s := New(idx, check, nil, testCfg(), Options{})
+	defer s.Close()
+	ctx := t.Context()
+	if _, err := s.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()}); err == nil {
+		t.Fatal("selected the unreadable layout")
+	}
+	if s.recentlyFailedHealth(only.ID) {
+		t.Error("remembered a missing article")
+	}
+	s.markVerified(ctx, only.ID)
+	staged := s.newStagedCheck(ctx, only, nil, []string{only.ID}, nil, nil, nil)
+	staged.done(core.StagedHealthResult{Err: failure})
+	if !s.recentlyVerified(ctx, only.ID) {
+		t.Error("revoked verification after an inconclusive check")
+	}
+}

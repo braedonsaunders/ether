@@ -137,6 +137,7 @@ func TestCandidateSearchResultAccountsForEarlierSourceValidation(t *testing.T) {
 		want     core.CandidateSearchResult
 	}{
 		{name: "temporary source failure", firstErr: errors.New("connection reset"), want: core.CandidateSearchIncomplete},
+		{name: "unanswered provider", firstErr: core.WithUnansweredProvider(core.ErrArticleCorrupt), want: core.CandidateSearchIncomplete},
 		{name: "permanently missing article", firstErr: core.ErrArticleMissing, want: core.CandidateSearchFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

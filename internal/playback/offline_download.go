@@ -138,7 +138,7 @@ func (m *Manager) downloadReadFailure(g *generation, offset int64, cause error) 
 	m.log.Warn("download source read failed", "key", g.sess.ident.key, "release", g.releaseID(), "offset", offset, "cause", OwnerError(cause))
 	g.downloadFailure.Do(func() {
 		g.noteReadFailure(cause)
-		if g.releaseID() != "" {
+		if g.releaseID() != "" && core.ConclusiveDamage(cause) {
 			m.markBad(g.res.Release, g.res.NZB, "download source read failed")
 		}
 	})

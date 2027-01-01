@@ -16,8 +16,11 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/archive/archivetest"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/iso/isotest"
+	"github.com/braedonsaunders/ether/internal/par2/par2test"
 	"github.com/braedonsaunders/ether/internal/stream"
 	"github.com/braedonsaunders/ether/internal/transcode"
 	"github.com/braedonsaunders/ether/internal/usenet"
@@ -39,6 +42,155 @@ func (e newsEngine) Open(ctx context.Context, id string, doc []byte) (core.Media
 }
 
 func (e newsEngine) Prefetch(context.Context, string, []byte, int64, int64) error { return nil }
+
+func damagedNewsPost(t *testing.T, layout, fault string) (newsEngine, func(), []byte) {
+	t.Helper()
+	const name = "Example.1999.mkv"
+	film := decoyMKV(time.Minute, 1_100_000)
+	files := make(map[string][]byte)
+	part, file, slot := 256<<10, 0, 0
+	switch layout {
+	case "PAR2":
+		// An index without recovery blocks lets repair start but cannot fill the gap.
+		files[name] = film
+		files["Example.1999.par2"], _ = par2test.Index(64<<10, []par2test.File{{Name: name, Data: film}})
+	case "RAR4":
+		volumes, err := archivetest.BuildRAR([]archivetest.RARFile{{Name: name, Data: film}},
+			archivetest.RAROptions{Version: 4, VolumeSize: 150_000})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, vol := range volumes {
+			files[fmt.Sprintf("f%02dq9Xk3Pq9LmZr7Tb2Wc8Hn4", i)] = vol
+		}
+		part, file = 50_000, len(volumes)/2
+	case "ISO", "ISO subdirectory":
+		path := name
+		part, slot = 18*2048, 1 // the root directory starts at sector 18
+		if layout == "ISO subdirectory" {
+			// The disc walker skips an unreadable subdirectory.
+			path, part = "Movies/"+name, 19*2048
+		}
+		files["disc.iso"] = isotest.Build("DISC", []isotest.File{{Path: path, Data: film}})
+	}
+	a := nntptest.Start(t, nntptest.Options{Pipe: true})
+	b := nntptest.Start(t, nntptest.Options{Pipe: true})
+	post, err := a.Post(files, part, nntptest.PostOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Post(files, part, nntptest.PostOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	id := post.Files[file].Segments[slot].MessageID
+	drop := func(cmd, arg string) nntptest.Fault {
+		return nntptest.Fault{Drop: cmd == "BODY" && arg == id}
+	}
+	if fault == "both drop" {
+		a.SetFault(drop)
+	} else if fault == "absent and drop" {
+		a.SetMissing(true, id)
+	} else if err := a.Corrupt(id); err != nil {
+		t.Fatal(err)
+	}
+	if fault == "confirmed" {
+		b.SetMissing(true, id)
+	} else {
+		b.SetFault(drop)
+	}
+	restore := func() {
+		a.SetFault(nil)
+		b.SetFault(nil)
+	}
+	second := b.Provider("backup", 4)
+	second.Priority = 1
+	silent := slog.New(slog.NewTextHandler(io.Discard, nil))
+	fetcher := usenet.New([]config.UsenetProvider{a.Provider("primary", 4), second}, usenet.Options{
+		Logger: silent, MinIdle: -1, KeepAlive: -1, Retries: -1, FailThreshold: 100, DialContext: nntptest.Dialer(a, b),
+	})
+	t.Cleanup(func() { fetcher.Close() })
+	engine := stream.New(fetcher, nil, stream.Options{Repair: config.Repair{Enabled: layout == "PAR2"}}, silent)
+	t.Cleanup(func() { engine.Close() })
+	return newsEngine{news: engine, doc: post.NZB}, restore, film
+}
+
+func TestNewsLayoutDuringOutage(t *testing.T) {
+	for _, layout := range []string{"RAR4", "ISO", "ISO subdirectory"} {
+		for _, fault := range []string{"damaged and drop", "both drop", "absent and drop", "confirmed"} {
+			t.Run(layout+"/"+fault, func(t *testing.T) {
+				e, restore, film := damagedNewsPost(t, layout, fault)
+				src, err := e.Open(t.Context(), "news", nil)
+				if err == nil {
+					src.Close()
+					t.Fatal("opened despite unreadable layout")
+				}
+				if !permanentSourceFailure(err) || core.ConclusiveDamage(err) != (fault == "confirmed") {
+					t.Errorf("layout verdict: %v, conclusive=%t", err, core.ConclusiveDamage(err))
+				}
+				if fault == "confirmed" {
+					return
+				}
+				restore()
+				src, err = e.Open(t.Context(), "news", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer src.Close()
+				got := make([]byte, len(film))
+				if n, err := src.ReadAt(got, 0); err != nil || n != len(film) || !bytes.Equal(got, film) {
+					t.Fatalf("read after recovery: %d bytes, %v, exact bytes: %v", n, err, bytes.Equal(got, film))
+				}
+			})
+		}
+	}
+}
+
+func TestDamagedArticleDuringNewsOutage(t *testing.T) {
+	for _, layout := range []string{"PAR2", "RAR4", "ISO"} {
+		for _, fault := range []string{"damaged and drop", "both drop", "confirmed"} {
+			if layout == "PAR2" && fault == "both drop" {
+				continue
+			}
+			t.Run(layout+"/"+fault, func(t *testing.T) {
+				e, restore, film := damagedNewsPost(t, layout, fault)
+				size := int64(len(film))
+				h := newHarness(t, []*fakeRelease{mkv("news", size, time.Minute)}, []string{"news"}, func(h *harness, _ *Options) {
+					e.Engine = h.engine
+					h.testEngine = e
+					h.nativeProbe = func(ctx context.Context, src core.MediaSource) (*core.MediaInfo, error) {
+						return transcode.ProbeSource(ctx, src, src.Size())
+					}
+				})
+				h.resolver.candidates[0].Protocol = core.ProtocolUsenet
+				if _, err := h.m.Prepare(t.Context(), owner, movieKey, defaultCaps("tv")); err == nil {
+					t.Fatal("opened despite unreadable article")
+				}
+				if layout == "PAR2" && e.news.Stats().RepairAttempts == 0 {
+					t.Error("no PAR2 repair attempt")
+				}
+				confirmed := fault == "confirmed"
+				if bad := h.resolver.isBad("news"); bad != confirmed {
+					t.Errorf("bad mark = %t, want %t", bad, confirmed)
+				}
+				if confirmed {
+					return
+				}
+
+				restore()
+				h.clock.Advance(6 * time.Second) // past the ordinary five-second prepare failure
+				ps := h.prepare(owner, movieKey, "tv")
+				h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionDirectPlay})
+				var got bytes.Buffer
+				if err := h.m.streamClient(t.Context(), &got, h.m.lookup(ps.ID), 0, size); err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(got.Bytes(), film) {
+					t.Fatalf("wrong film after provider recovery (%d bytes)", got.Len())
+				}
+			})
+		}
+	}
+}
 
 // lineConn is a connection that is cut, or goes silent, while the line is out.
 type lineConn struct {

@@ -8,6 +8,8 @@ import (
 	"math"
 	"sort"
 	"sync"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // span is one piece of a logical byte stream backed by a ReaderAt.
@@ -72,6 +74,9 @@ func classifyReadAt(n, want int, err error) error {
 		return err
 	}
 	if n < want {
+		if !core.ConclusiveDamage(err) {
+			return core.WithUnansweredProvider(io.ErrUnexpectedEOF)
+		}
 		return io.ErrUnexpectedEOF
 	}
 	return nil

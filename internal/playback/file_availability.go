@@ -111,7 +111,7 @@ func (m *Manager) CheckFileAvailability(ctx context.Context, user *core.User, ke
 			defer lifetime.seal()
 			src, finish, err := m.openSource(wctx, lifetime, res)
 			if err != nil {
-				if release != "" && permanentSourceFailure(err) {
+				if release != "" && permanentSourceFailure(err) && core.ConclusiveDamage(err) {
 					return result{}
 				}
 				return result{err: errFileCheckInconclusive}

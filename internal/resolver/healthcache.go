@@ -309,6 +309,9 @@ func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolu
 		return core.ErrPlaybackSourceTimeout
 	}
 	if err != nil {
+		if !core.ConclusiveDamage(err) {
+			return err
+		}
 		missing := errors.Is(err, core.ErrArticleMissing)
 		confirmedAbsent := errors.Is(err, core.ErrSampledArticlesAbsent)
 		if !cached && usenet && missing {

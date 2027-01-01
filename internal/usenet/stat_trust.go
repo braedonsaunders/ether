@@ -420,6 +420,8 @@ func (f *Fetcher) VerifyArticles(ctx context.Context, ids []string, groups []str
 		}
 		switch {
 		case verr == nil:
+		case !core.ConclusiveDamage(verr):
+			return false, verr
 		case errors.Is(verr, core.ErrArticleMissing), errors.Is(verr, ErrCorrupt):
 			return false, nil
 		default:
