@@ -55,8 +55,11 @@ func (a *App) waitForPreviewCapacity(ctx context.Context, pointed bool) (context
 	}
 }
 
-// previewsAhead has the worker for previews nobody has asked for make them from
-// what playback has brought here, while nothing else needs the processor.
+// previewsAhead uses held bytes first. Playback decides whether the source
+// can spare a request for a missing frame. Own stays unset until thumbnails
+// for people's own files have been measured. It will be
+// a.playback.OwnPreviewsWhile with a check of the setting and of
+// a.transcoder.FitsPreviewAhead.
 func (a *App) previewsAhead(c config.Config) transcode.PreviewAhead {
 	return transcode.PreviewAhead{
 		Spacing: a.previewSpacing(c),
@@ -67,6 +70,11 @@ func (a *App) previewsAhead(c config.Config) transcode.PreviewAhead {
 		WatchPlayback: a.playback.WatchPreviewAhead,
 		HeldParts:     func(input string) int { return a.playback.HeldParts(input) },
 		Held:          func(input string) (func(time.Duration) bool, bool) { return a.playback.HeldPreviews(input) },
+		Playing:       a.playback.PreviewPlaying,
+		Missing:       a.playback.PreviewsMissing,
+		Stored:        a.storedPreviewAhead,
+		Fetch:         a.playback.FetchPreview,
+		Setup:         a.playback.FindPreviewSetup,
 		HeldInput: func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
 			return a.playback.HeldPreviewInput(ctx, input, at)
 		},

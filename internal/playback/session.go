@@ -71,6 +71,7 @@ type generation struct {
 	indexedMu            sync.Mutex
 	indexedHeader        []byte
 	preview              previewSpans
+	own                  ownPreview
 	hevcCopyMu           sync.Mutex
 	hevcCopy             *hevcCopyView
 	keepTracks           map[string]*hevcCopyView // by kept track list; nil serves the file as it is
@@ -195,12 +196,14 @@ func (g *generation) retire() {
 		g.closed = true
 	}
 	g.mu.Unlock()
+	g.own.passing.end() // also while a read that hangs keeps the source
 	if closeNow {
 		g.closeSource()
 	}
 }
 
 func (g *generation) closeSource() {
+	g.own.passing.end()
 	if g.src == nil && g.sharedClose == nil {
 		return
 	}
@@ -351,6 +354,15 @@ type session struct {
 	viewerPosition        time.Duration // guarded by mu, from authenticated Plex timeline
 	viewerAt              time.Time
 	viewerState           string
+	previewSince          time.Time // first report of this stretch of smooth play
+	previewPosition       time.Duration
+	previewMotion         time.Time // last advance, even with repeated reports
+	previewStall          time.Time // most recent stall, including client and encoder stalls
+	previewStalls         int
+	previewCancel         context.CancelFunc
+	ownPreviewsOver       atomic.Bool // a read of the local file for previews failed or was slow
+	previewCost           core.PreviewCost
+	previewSpent          int64                 // rounded bytes requested, across source changes
 	viewing               viewingClock          // guarded by mu
 	outputViewing         viewingClock          // guarded by mu
 	choiceStartSet        bool                  // guarded by mu; tracks real-play duration on an explicit version
@@ -740,6 +752,9 @@ func (s *session) releaseSourcePausedBuffersLocked() {
 }
 
 func (s *session) setViewerStateLocked(state string, now time.Time) {
+	if state != "playing" && s.previewCancel != nil {
+		s.previewCancel()
+	}
 	s.reserveRevision++
 	if state == "paused" || state == "stopped" {
 		s.cancelReadAheadPreparationLocked()

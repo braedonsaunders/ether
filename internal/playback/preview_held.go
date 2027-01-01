@@ -8,9 +8,21 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// Previews from bytes that playback has already brought here. Nothing in this
-// file can reach the title's service: every read goes through
-// core.HeldReaderAt.
+// Previews from bytes that playback has already brought here, or from a local
+// file (preview_own.go). Nothing in this file can reach the title's service:
+// every read goes through core.HeldReaderAt.
+
+// heldSource is where held reads of this generation go, or nil.
+func (m *Manager) heldSource(g *generation) core.HeldReaderAt {
+	if _, local := g.src.(core.LocalFileSource); local {
+		if g.own.key.Load() == nil || !g.ownPreviewable() {
+			return nil
+		}
+		return ownFile{m, g, g.src.Size()}
+	}
+	src, _ := g.src.(core.HeldReaderAt)
+	return src
+}
 
 // HeldParts is a number that changes when more of a title gets here.
 func (m *Manager) HeldParts(input string) int {
@@ -19,7 +31,7 @@ func (m *Manager) HeldParts(input string) int {
 		return 0
 	}
 	defer g.release()
-	if src, ok := g.src.(core.HeldReaderAt); ok {
+	if src := m.heldSource(g); src != nil {
 		return src.HeldParts()
 	}
 	return 0
@@ -28,26 +40,26 @@ func (m *Manager) HeldParts(input string) int {
 // HeldPreviews returns the question whether the frame for a time (title time)
 // can be made from what is here, or nil when no frame of the title can be. It
 // asks indexes only and reads nothing. busy: a preview somebody asked for is
-// reading the title's setup, so nil says nothing about the title.
+// reading the title's setup, or local files rest, so nil says nothing about
+// the title.
 func (m *Manager) HeldPreviews(input string) (has func(at time.Duration) bool, busy bool) {
-	if m.previewAheadReading.Load() {
-		return nil, true
-	}
 	g := m.generationFor(input)
 	if g == nil || !g.acquire() {
 		return nil, false
 	}
 	defer g.release()
-	src, ok := g.src.(core.HeldReaderAt)
-	index := g.previewIndex()
-	if !ok || len(index.points) == 0 {
+	src, index := m.heldSource(g), g.previewIndex()
+	if _, own := src.(ownFile); own && (m.ownPreviewReading.Load() || m.ownResting() > ownShortRest) || !own && m.previewAheadReading.Load() {
+		return nil, true
+	}
+	if src == nil || len(index.points) == 0 {
 		return nil, false
 	}
 	if here, busy := g.heldPreviewHead(src, index); !here {
 		return nil, busy
 	}
 	return func(at time.Duration) bool {
-		off, length, ok := index.heldSpan(at)
+		off, length, ok := g.heldSpan(index, at)
 		if !ok || !g.acquire() {
 			return false
 		}
@@ -57,9 +69,9 @@ func (m *Manager) HeldPreviews(input string) (has func(at time.Duration) bool, b
 }
 
 // heldSpan is what a frame ahead of time is made from. An MP4 with a sync
-// sample table says how long the frame is. The others get everything up to
-// the next keyframe, as much as one preview may read.
-func (x previewIndex) heldSpan(at time.Duration) (off, length int64, ok bool) {
+// sample table says how long the frame is. Otherwise try the first MiB
+// until the container tells us this particular frame needs more.
+func (g *generation) heldSpan(x previewIndex, at time.Duration) (off, length int64, ok bool) {
 	point, end, ok := x.at(at)
 	if !ok {
 		return 0, 0, false
@@ -67,7 +79,13 @@ func (x previewIndex) heldSpan(at time.Duration) (off, length int64, ok bool) {
 	if x.source == core.KeyframeIndexMP4STSS {
 		return point.Offset, int64(point.SampleSize), point.SampleSize > 0 && int64(point.SampleSize) <= previewSpanLimit
 	}
-	return point.Offset, min(end-point.Offset, previewReadBudget), true
+	if kept := g.own.passing.span(point.Offset); kept != nil {
+		return point.Offset, int64(len(kept)), true
+	}
+	g.preview.mu.Lock()
+	length = max(previewSpanFirst, g.preview.held[point.Offset])
+	g.preview.mu.Unlock()
+	return point.Offset, min(end-point.Offset, previewReadBudget, length), true
 }
 
 // heldPreviewHead reports whether the decoder setup is known, or all here. It
@@ -95,7 +113,7 @@ func (g *generation) heldPreviewHead(src core.HeldReaderAt, index previewIndex) 
 // from what is here. For an MP4 with a sync sample table that is the title's
 // file with only this sample in it, for the others a file of its own, as from
 // IndexedPreviewInput. It returns core.ErrNotAvailable when a part is missing.
-func (m *Manager) HeldPreviewInput(ctx context.Context, input string, at time.Duration) (string, func(), error) {
+func (m *Manager) HeldPreviewInput(ctx context.Context, input string, at time.Duration) (url string, release func(), err error) {
 	g := m.generationFor(input)
 	if g == nil || !g.acquire() {
 		return "", nil, core.ErrNotAvailable
@@ -107,10 +125,12 @@ func (m *Manager) HeldPreviewInput(ctx context.Context, input string, at time.Du
 		defer context.AfterFunc(g.ctx, cancel)()
 	}
 	index := g.previewIndex()
-	off, length, ok := index.heldSpan(at)
+	off, length, ok := g.heldSpan(index, at)
 	if !ok {
 		return "", nil, core.ErrNotAvailable
 	}
+	g.ownReadFor(off)
+	defer func() { g.ownReadDone(err) }()
 	if index.source == core.KeyframeIndexMP4STSS {
 		sample, err := m.readHeldSpan(reading, g, off, length)
 		if err != nil {
@@ -130,8 +150,8 @@ func (m *Manager) HeldPreviewInput(ctx context.Context, input string, at time.Du
 // finds out stays with it: these frames come from around the viewer, and an
 // estimate made from them would be wrong for the rest of the title.
 func (m *Manager) heldPreviewClip(ctx context.Context, g *generation, index previewIndex, at time.Duration) (clip []byte, err error) {
-	point, _, _ := index.at(at)
-	off, length, ok := index.heldSpan(at)
+	point, end, _ := index.at(at)
+	off, length, ok := g.heldSpan(index, at)
 	if !ok || g.preview.isOdd() {
 		return nil, core.ErrNotAvailable
 	}
@@ -150,8 +170,40 @@ func (m *Manager) heldPreviewClip(ctx context.Context, g *generation, index prev
 	if err != nil {
 		return nil, err
 	}
-	if clip, _, err = head.clip(data, point.Time); clip == nil && err == nil {
-		err = core.ErrNotAvailable // longer than a preview may read
+	clip, need, err := head.clip(data, point.Time)
+	if clip != nil || err != nil {
+		return clip, err
+	}
+	limit := min(end-off, previewReadBudget)
+	if length >= limit || need.end > limit {
+		return nil, core.ErrNotAvailable
+	}
+	// An incomplete element header may not yet identify the end. In
+	// that case use the rest of the bounded span on the second read.
+	if need.exact {
+		limit = need.end
+	}
+	// Remember only the length, never the bytes. A missing tail now
+	// makes HeldPreviews say no, so the mark stays eligible for later.
+	g.preview.mu.Lock()
+	if g.preview.held == nil {
+		g.preview.held = make(map[int64]int64)
+	}
+	if len(g.preview.held) < core.TrickplayMaxCells {
+		g.preview.held[off] = limit
+	}
+	g.preview.mu.Unlock()
+	src := m.heldSource(g)
+	if src == nil || src.HeldFrom(off+length, limit-length) < limit-length {
+		return nil, core.ErrNotAvailable
+	}
+	more, err := m.readHeldSpan(ctx, g, off+length, limit-length)
+	if err != nil {
+		return nil, err
+	}
+	clip, _, err = head.clip(append(data, more...), point.Time)
+	if clip == nil && err == nil {
+		err = core.ErrNotAvailable
 	}
 	return clip, err
 }
@@ -180,8 +232,11 @@ func (m *Manager) readHeldSpan(ctx context.Context, g *generation, off, length i
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	src, ok := g.src.(core.HeldReaderAt)
-	if !ok || !m.previewAheadReading.CompareAndSwap(false, true) {
+	src := m.heldSource(g)
+	if own, ok := src.(ownFile); ok {
+		return own.read(ctx, off, length)
+	}
+	if src == nil || !m.previewAheadReading.CompareAndSwap(false, true) {
 		return nil, core.ErrNotAvailable
 	}
 	if !g.acquire() {

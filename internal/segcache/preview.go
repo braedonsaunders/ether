@@ -61,13 +61,23 @@ type previewWrite struct {
 }
 
 // PreviewRoom goes by the last measurement. It reserves no bytes.
-func (c *Cache) PreviewRoom(id string, tag [8]byte, size int64) bool {
+func (c *Cache) PreviewRoom(id string, tag [8]byte, size int64) error {
 	if id == "" || c.blocked(id) {
-		return false
+		return core.ErrPreviewFull
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.previewRoomLocked(&previewWrite{key: previewKey{id, tag}, size: size}, c.previewMargin) == nil
+	p := &previewWrite{key: previewKey{id, tag}, size: size}
+	if err := c.previewOpenLocked(p); err != nil {
+		return err
+	}
+	if err := c.previewRoomLocked(p, c.previewMargin); err != nil {
+		return err
+	}
+	if len(c.previewWrites) == maxPreviewWriters {
+		return core.ErrPreviewBusy
+	}
+	return nil
 }
 
 // previewRoomLocked looks for room for p beside the pictures under way, if its film is
@@ -99,7 +109,9 @@ func (c *Cache) previewRoomLocked(p *previewWrite, margin int64) error {
 	}
 	// While an admission works out its room (poolUsage), it may have counted already.
 	_, live := c.pins[p.key.id][livePlaybackPin]
-	if !live || c.poolUsage.Load() != nil || held+pending > share || pending+margin > c.roomForLocked(limit, c.used) {
+	// Only a play makes the folder of a release.
+	r := c.rels[p.key.id]
+	if !live || r == nil || !r.metaOK || c.poolUsage.Load() != nil || held+pending > share || pending+margin > c.roomForLocked(limit, c.used) {
 		return core.ErrPreviewBusy
 	}
 	return nil
@@ -128,8 +140,7 @@ func (c *Cache) checkPreviewLocked(p *previewWrite, margin int64) error {
 	if err := c.previewRoomLocked(p, margin); err != nil {
 		return err
 	}
-	// Only a play makes the folder of a release.
-	if r == nil || !r.metaOK || r.deleting[p.seg] > 0 || c.files != p.files {
+	if r.deleting[p.seg] > 0 || c.files != p.files {
 		return core.ErrPreviewBusy
 	}
 	return nil
@@ -162,7 +173,7 @@ func (c *Cache) PutPreviewParts(ctx context.Context, id string, seg int, tag [8]
 		c.removePreviewTemp(p, tmp)
 		return err
 	}
-	return c.placePreview(p, tmp)
+	return c.placePreview(p, tmp, head)
 }
 
 func (c *Cache) removePreviewTemp(p *previewWrite, tmp string) {
@@ -233,7 +244,7 @@ func (c *Cache) stillWritten(sample previewSample) (bytes int64) {
 
 // A play can replace a linked picture even before we take the piece lock
 // again. In that case its index entry and file both belong to the play.
-func (c *Cache) placePreview(p *previewWrite, tmp string) error {
+func (c *Cache) placePreview(p *previewWrite, tmp string, head []byte) error {
 	defer c.removePreviewTemp(p, tmp)
 	id := p.key.id
 	c.mu.Lock()
@@ -315,7 +326,9 @@ func (c *Cache) placePreview(p *previewWrite, tmp string) error {
 		return errors.Join(err, c.discardPicture(st, p, path, false))
 	}
 	now := c.now().UnixNano()
-	c.markPreviewLocked(c.indexEntryLocked(p.rel, p.seg, p.size, now), p.key)
+	e := c.indexEntryLocked(p.rel, p.seg, p.size, now)
+	e.tagFromHead(head)
+	c.markPreviewLocked(e, p.key)
 	c.previewPending -= p.size
 	p.size = 0
 	wake = c.shouldWakeEvictLocked(now)
@@ -445,31 +458,23 @@ func (c *Cache) unmarkPreviewLocked(e *entry) {
 	}
 }
 
-// PromotePreview records successful playback of the matching file.
+// PromotePreview records successful playback of the matching file. It is called on the
+// way to the viewer, so it leaves the disk alone: until the piece is read from there
+// again, its file keeps the time of its download, as a piece of the read-ahead does.
 func (c *Cache) PromotePreview(id string, seg int, tag [8]byte) bool {
 	if c.previewUsed.Load() == 0 {
 		return false
 	}
-	st := c.segmentLock(id, seg)
-	st.RLock()
-	defer st.RUnlock()
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	r := c.rels[id]
 	if c.closed || r == nil || r.previews[seg] == nil || r.previews[seg].key.tag != tag {
-		c.mu.Unlock()
 		return false
 	}
 	e := r.segs[seg]
-	now := c.now()
 	c.unmarkPreviewLocked(e)
 	c.publishRoomLocked()
-	c.useEntryLocked(e, now.UnixNano())
-	e.touched = now.UnixNano()
-	c.mu.Unlock()
-	path := filepath.Join(r.dir, segName(seg))
-	if err := os.Chtimes(path, now, now); err != nil && !errors.Is(err, os.ErrNotExist) {
-		c.logger.Debug("touch segment", "path", path, "err", err)
-	}
+	c.useEntryLocked(e, c.now().UnixNano())
 	return true
 }
 

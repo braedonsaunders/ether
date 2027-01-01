@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -300,7 +301,10 @@ func (s *Service) openPlaybackFiles(ctx context.Context, full string, root Root,
 	return &singleFileSource{multiFileSource: multiFileSource{
 		files: []*os.File{file}, ends: []int64{fi.Size()}, size: fi.Size(),
 		name: path.Base(f.RelPath), releaseID: releaseID, onFail: hook,
-	}, file: file, path: full}, nil
+	}, file: file, path: full, reopen: func() (*os.File, error) {
+		// The request that opened the film can be over by now.
+		return s.fileOpener(context.WithoutCancel(ctx), root)(full)
+	}}, nil
 }
 
 // openError is a library file that did not open. Its text stays the plain
@@ -353,17 +357,38 @@ func (m stackManifest) open(rootPath, name, releaseID string, hook func(), open 
 // session layer uses for change detection and direct file inputs.
 type singleFileSource struct {
 	multiFileSource
-	file *os.File
-	path string
+	file    *os.File
+	path    string
+	reopen  func() (*os.File, error)
+	preview *os.File // see core.LocalPreviewSource
 }
 
 var (
-	_ core.LocalFileSource = (*singleFileSource)(nil)
-	_ core.ContextReaderAt = (*singleFileSource)(nil)
+	_ core.LocalPreviewSource = (*singleFileSource)(nil)
+	_ core.ContextReaderAt    = (*singleFileSource)(nil)
 )
 
 func (s *singleFileSource) LocalFile() *os.File   { return s.file }
 func (s *singleFileSource) LocalFilePath() string { return s.path }
+
+func (s *singleFileSource) LocalPreviewFile() (*os.File, error) {
+	if s.preview == nil {
+		file, err := s.reopen()
+		if err != nil {
+			return nil, err
+		}
+		s.preview = file
+	}
+	return s.preview, nil
+}
+
+func (s *singleFileSource) Close() error {
+	files := s.files
+	if s.preview != nil {
+		files = append(slices.Clone(files), s.preview)
+	}
+	return closeFiles(files)
+}
 
 // OpenSourceGUID opens a current local-file playback selection.
 func (s *Service) OpenSourceGUID(ctx context.Context, guid, releaseID string) (core.MediaSource, error) {

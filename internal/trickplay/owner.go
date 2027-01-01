@@ -116,6 +116,14 @@ func (p *borrowed) TrickplayAheadFollowing(key, input string, at time.Duration) 
 	return ok && ahead.TrickplayAheadFollowing(key, input, at)
 }
 
+func (p *borrowed) TrickplayAheadOwn(input string) string {
+	ahead, ok := p.TrickplayProvider.(interface{ TrickplayAheadOwn(input string) string })
+	if !ok {
+		return ""
+	}
+	return ahead.TrickplayAheadOwn(input)
+}
+
 func (p *borrowed) TrickplayFailed(id string, request *core.TrickplayRequest) bool {
 	failures, ok := p.TrickplayProvider.(core.TrickplayFailures)
 	return ok && failures.TrickplayFailed(id, request)
@@ -221,7 +229,8 @@ func (h *Holder) Update(ctx context.Context, p core.TrickplayProvider, src core.
 	return h.UpdateIf(ctx, p, src, nil)
 }
 
-// UpdateIf revalidates the live source after taking the holder barrier.
+// UpdateIf revalidates the live source after taking the holder barrier. valid
+// must not wait for a disk: whoever ends the session waits for the barrier.
 func (h *Holder) UpdateIf(ctx context.Context, p core.TrickplayProvider, src core.TrickplaySource, valid func() bool) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()

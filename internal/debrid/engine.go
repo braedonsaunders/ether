@@ -112,6 +112,7 @@ type EngineOptions struct {
 	Now                func() time.Time
 	HedgeDelay         time.Duration // 0 = 400ms; negative disables hedging
 	BlockSize          int64         // tests; 0 = 512 KiB
+	dialMedia          dialFunc      // tests with the engine's transports on an in-memory network
 }
 
 // Engine implements core.Engine and core.HealthChecker: debrid payloads
@@ -126,7 +127,7 @@ type Engine struct {
 	hc                       *http.Client
 	hedge                    *http.Client
 	ownedPrimary, ownedHedge bool
-	rangeTraffic             [fetchSpeedProbe + 1]mediaRangeTraffic
+	rangeTraffic             [fetchPreview + 1]mediaRangeTraffic
 	log                      *slog.Logger
 	now                      func() time.Time
 	delay                    time.Duration
@@ -151,6 +152,10 @@ type Engine struct {
 	// rides a remembered edge run through them, so a signed URL (and its
 	// token, as Go's Referer) never hops to an unvetted host.
 	hcReplay, hedgeReplay *http.Client
+
+	previewClient *http.Client // see preview_fill.go
+	previewPace   previewPace
+	previewWait   time.Duration // previewStoreWait; tests shorten it
 
 	// recent records edges that served completed media blocks, per provider
 	// account, so a file whose provider-pinned edge died can replay its
@@ -270,7 +275,7 @@ func configureStreamingTransport(tr *http.Transport, limit *connCap, wrap ...fun
 // NewEngine wraps inner with debrid streaming.
 func NewEngine(svc *Service, opts EngineOptions) *Engine {
 	e := &Engine{svc: svc, inner: opts.Inner, inHC: opts.Health, cache: opts.Cache, memoryCache: opts.MemoryCache, diskRoom: opts.DiskRoom, hc: opts.HTTPClient, hedge: opts.HedgeClient,
-		log: opts.Logger, now: opts.Now, delay: opts.HedgeDelay, block: opts.BlockSize, stall: bodyStallTimeout, files: map[string]*remoteFile{}, openFiles: map[string]int{}, clearingDisk: map[string]chan struct{}{}}
+		log: opts.Logger, now: opts.Now, delay: opts.HedgeDelay, block: opts.BlockSize, stall: bodyStallTimeout, previewWait: previewStoreWait, files: map[string]*remoteFile{}, openFiles: map[string]int{}, clearingDisk: map[string]chan struct{}{}}
 	if e.inHC == nil {
 		e.inHC, _ = opts.Inner.(core.HealthChecker)
 	}
@@ -278,18 +283,33 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 	// CDN counts every open connection from this server.
 	e.providerMedia = newProviderMediaBudget()
 	e.torBoxMedia.log = e.log
+	e.torBoxMedia.previews = &e.previewPace
 	e.backgroundRange = make(chan struct{}, 1)
 	limit := newConnCap(defaultHostConnections)
 	limit.dialGap = 250 * time.Millisecond
+	dial := func(next dialFunc) dialFunc {
+		if opts.dialMedia != nil {
+			return opts.dialMedia
+		}
+		return next
+	}
 	var owned []*http.Client
-	client := func() *http.Client {
+	client := func(pool *connCap, wrap func(dialFunc) dialFunc) *http.Client {
 		base := newDebridClient(0)
 		t := base.Transport.(*http.Transport)
-		configureStreamingTransport(t, limit, e.wrapProviderDial)
+		configureStreamingTransport(t, pool, dial, wrap)
+		if pool == nil {
+			t.DisableKeepAlives, t.ForceAttemptHTTP2 = true, false // one request, one connection
+			// The guard also uses this template for its own TLS handshake.
+			t.TLSClientConfig = cmp.Or(t.TLSClientConfig, &tls.Config{}).Clone()
+			t.TLSClientConfig.NextProtos = []string{"http/1.1"}
+		}
 		guard := &safefetch.Guard{Dial: t.DialContext, RequireProxyDNSOrigin: true}
 		guarded := guard.Client(base)
-		guarded.Transport = capTransport{guarded.Transport, limit}
-		owned = append(owned, guarded)
+		if pool != nil {
+			guarded.Transport = capTransport{guarded.Transport, pool}
+			owned = append(owned, guarded)
+		}
 		if opts.WrapMediaTransport != nil {
 			wrapped := *guarded
 			wrapped.Transport = opts.WrapMediaTransport(guarded.Transport)
@@ -298,13 +318,14 @@ func NewEngine(svc *Service, opts EngineOptions) *Engine {
 		return guarded
 	}
 	if e.hc == nil {
-		e.hc = client()
+		e.hc = client(limit, e.wrapProviderDial)
 		e.ownedPrimary = opts.WrapMediaTransport == nil
 	}
 	if e.hedge == nil {
-		e.hedge = client()
+		e.hedge = client(limit, e.wrapProviderDial)
 		e.ownedHedge = opts.WrapMediaTransport == nil
 	}
+	e.previewClient = client(nil, e.wrapPreviewDial)
 	e.hcReplay = noRedirect(e.hc)
 	e.hedgeReplay = noRedirect(e.hedge)
 	limit.closeIdle = func() {
@@ -1039,6 +1060,7 @@ const (
 	fetchMetadata                   // container index/metadata reads: single-conn, no hedge
 	fetchEdgeProbe
 	fetchSpeedProbe
+	fetchPreview // for thumbnails, beside the plays (preview_fill.go)
 )
 
 func (m fetchMode) String() string {
@@ -1057,6 +1079,8 @@ func (m fetchMode) String() string {
 		return "edge-probe"
 	case fetchSpeedProbe:
 		return "speed-probe"
+	case fetchPreview:
+		return "preview"
 	}
 	return "unknown"
 }
@@ -1183,6 +1207,7 @@ type remoteFile struct {
 	hasMedia        atomic.Bool
 	linkFails       int                  // link generations that failed in a row
 	failedGen       int                  // last generation counted in linkFails (-1 = none)
+	previewRefused  int                  // the generation that gave a preview nothing (-1 = none)
 	replayAt        time.Time            // replay probes have their own pacing, independent of API backoff
 	edgeProbeAfter  map[string]time.Time // failed probes are specific to this file and signed URL
 	// Degraded-route state: a replay adopted on degraded evidence rides
@@ -1243,7 +1268,7 @@ func (e *Engine) newFile(id string, p Payload) *remoteFile {
 	_, conns, _ := e.tuning()
 	size := p.streamSize()
 	f := &remoteFile{e: e, id: id, key: p.engineKey(id), tag: p.fileTag(), part: p.cachePart(), size: size, pl: p,
-		flights: map[int64]*blockFlight{}, mem: lru.New(lru.Options[int64, []byte]{MaxEntries: memBlocksPerFile, Cost: blockMemoryCost}), stored: map[int64]bool{}, failedGen: -1, expiredGen: -1,
+		flights: map[int64]*blockFlight{}, mem: lru.New(lru.Options[int64, []byte]{MaxEntries: memBlocksPerFile, Cost: blockMemoryCost}), stored: map[int64]bool{}, failedGen: -1, expiredGen: -1, previewRefused: -1,
 		conns: make(chan struct{}, conns), raSlots: make(chan struct{}, max(1, conns-1)),
 		sustainSlot: make(chan struct{}, 1), yieldSig: make(chan struct{}), rerouteSem: make(chan struct{}, 1)}
 	f.nblocks = (size + e.block - 1) / e.block
@@ -3516,6 +3541,7 @@ func (f *remoteFile) rangeGet(ctx context.Context, start, end int64, urgent bool
 	var lastErr error
 	rerouted := false // the previous attempt failed over to another node: no pause
 	for attempt := 0; attempt < maxRangeAttempts; attempt++ {
+		f.e.previewGivesWay()
 		if background {
 			payload, _ := f.payload()
 			if err := f.checkRangePause(ctx, payload.Provider, payload.URL); err != nil {

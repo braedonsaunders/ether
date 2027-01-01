@@ -376,6 +376,15 @@ func (c *connCap) signalLocked() {
 	c.freed = make(chan struct{})
 }
 
+// leavesRoom reports whether a play could still open one more connection to the host
+// beside a preview's. Idle connections count: they are open.
+func (c *connCap) leavesRoom(addr string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	limit, _ := c.limitLocked(addr)
+	return c.open[addr]+1 < limit && len(c.waiters[addr]) == 0
+}
+
 // Reserve headroom for real reads, including connections in both pools.
 func (c *connCap) hedgeAllowed(addr string) bool {
 	c.mu.Lock()
@@ -719,6 +728,15 @@ func (g *hostGate) trySpeedTest(addr string, stop context.CancelFunc, reserve in
 	g.busy[addr]++
 	g.trackLocked(addr, w)
 	return g.trackedReleaser(addr, w), busy > 0 || reserve > 0
+}
+
+// leavesRoom reports whether previewRoom places stay free for requests of plays beside
+// a preview's. An idle connection is such a place.
+func (g *hostGate) leavesRoom(addr string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	limit, _ := g.limit(addr)
+	return g.busy[addr]+1 <= limit-previewRoom && len(g.waiters[addr]) == 0 && g.foreground[addr] == 0
 }
 
 func (g *hostGate) releaser(addr string) func() {

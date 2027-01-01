@@ -871,6 +871,15 @@ func ebmlChildren(b []byte) ([]struct {
 	id uint64
 	b  []byte
 }, error) {
+	return ebmlChildrenUpTo(b, maxIndexEntries)
+}
+
+// ebmlChildrenUpTo is for strangers' files too: a child takes two bytes there
+// and many more here.
+func ebmlChildrenUpTo(b []byte, most int) ([]struct {
+	id uint64
+	b  []byte
+}, error) {
 	var out []struct {
 		id uint64
 		b  []byte
@@ -889,7 +898,7 @@ func ebmlChildren(b []byte) ([]struct {
 			b  []byte
 		}{id, b[ni+ns : ni+ns+int(size)]})
 		b = b[ni+ns+int(size):]
-		if len(out) > maxIndexEntries {
+		if len(out) > most {
 			return nil, errIndex
 		}
 	}

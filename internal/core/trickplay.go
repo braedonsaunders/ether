@@ -89,6 +89,7 @@ type TrickplaySheetSnapshot struct {
 	State       TrickplayState
 	NearestJPEG []byte // closest published frame when this sheet has no frames
 	Cells       [][]byte
+	Rough       []bool // cells that must not stand in for others; nil: none
 	Fallback    bool
 	Drawn       bool
 }

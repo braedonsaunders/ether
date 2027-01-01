@@ -35,6 +35,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/datafs"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/events"
@@ -412,6 +413,12 @@ type Manager struct {
 	pendingVersionSwitches   int                // guarded by mu
 	previewAheadWatch        *previewAheadWatch // guarded by mu
 	previewAheadReading      atomic.Bool        // bounds stalled held reads to one per server
+	ownPreviewReading        atomic.Bool        // the same for reads of local files, which can hang with a mount
+	ownPreviewRest           atomic.Pointer[time.Time]
+	ownPreviewsOn            atomic.Pointer[func(*core.StreamInfo) bool]
+	ownPassing               atomic.Int64                  // bytes kept in preview_passing.go
+	ownAsking                atomic.Bool                   // one question what a file is on at a time
+	ownBacking               func(*os.File) datafs.Backing // tests; nil is datafs.BackingOf
 
 	abandonedPrepares map[*flight]flightKey
 	prepareFailures   *lru.Cache[flightKey, prepareFailure]
@@ -3382,6 +3389,9 @@ func (m *Manager) detachSessionLocked(s *session) *generation {
 	m.noteVelaReplaySurfaceLocked(s, true)
 	s.mu.Lock()
 	s.closed = true
+	if s.previewCancel != nil {
+		s.previewCancel()
+	}
 	s.addonPlay.Cancel()
 	if s.stopCancel != nil {
 		s.stopCancel()
@@ -3434,6 +3444,7 @@ func (m *Manager) finishSessionStop(ctx context.Context, s *session, g *generati
 	if hls, ok := m.deps.HLSLookup(id); ok && hls != nil {
 		m.deps.Transcoder.Stop(hls.ID())
 	}
+	m.logPreviewCost(s)
 	m.finishPlayTrials(s, g)
 	m.kickPins()
 	if !s.discPrewarm {
