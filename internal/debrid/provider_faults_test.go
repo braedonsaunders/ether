@@ -2,12 +2,15 @@ package debrid
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/config"
 )
 
 func scriptedOptions(t *testing.T, replies ...string) ProviderOptions {
@@ -91,5 +94,82 @@ func TestTorBoxDelayedListing(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func scriptedService(kind string, p Provider) *Service {
+	cfg := config.Debrid{CachedOnly: true, RemoveUncached: true, Providers: []config.DebridProvider{{ID: "account", Kind: kind, APIKey: testKey, Enabled: true}}}
+	return NewService(cfg, Options{NewProvider: func(config.DebridProvider, ProviderOptions) (Provider, error) { return p, nil }})
+}
+
+func TestTorBoxPlayState(t *testing.T) {
+	for _, tc := range []struct {
+		name, state               string
+		failed, present, finished bool
+	}{
+		{"expired", "expired", true, false, true},
+		{"expired present", "expired", true, true, true},
+		{"error", "error", false, true, true},
+		{"error before finish", "error", false, true, false},
+		{"missing", "missingFiles", false, true, true},
+		{"reported", "reported missing", false, true, true},
+		{"failed", "failed (downloading)", true, false, true},
+		{"finishing", "completed", false, false, true},
+		{"ready", "cached", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := fmt.Sprintf(`{"id":76,"hash":"%s","download_present":%t,"download_finished":%t,"download_state":%q,"files":[]}`, testHash, tc.present, tc.finished, tc.state)
+			if tc.present && !tc.failed {
+				row = strings.Replace(row, "[]", `[{"id":0,"name":"Movie.mkv","size":1500000000}]`, 1)
+			}
+			replies := []string{tbReply("mylist", "["+row+"]"), tbReply("mylist", row)}
+			want := "76"
+			if tc.failed {
+				replies = append(replies, tbReply("createtorrent", `{"torrent_id":77}`))
+				want = "77"
+			}
+			if tc.failed || !tc.present {
+				replies = append(replies, tbReply("mylist", strings.Replace(readyTBRow, "77", want, 1)))
+			}
+			replies = append(replies, tbReply("requestdl", `"https://cdn.example/video"`))
+			p := newTorBox(testKey, scriptedOptions(t, replies...))
+			if id, err := p.Find(t.Context(), testHash); err != nil || (id != "") != (tc.present && !tc.failed) {
+				t.Errorf("listed %q, %v", id, err)
+			}
+			s := scriptedService(config.DebridTorBox, p)
+			e := s.entryByID("account")
+			req := acquireReq(true)
+			got, err := s.acquireOn(t.Context(), e, Payload{InfoHash: testHash, Magnet: req.Magnet, TorrentID: "76"}, req.Choose, false, false)
+			if err != nil || got.TorrentID != want || p.findKnown(testHash) != want {
+				t.Fatalf("got %q, %v, want %s", got.TorrentID, err, want)
+			}
+		})
+	}
+}
+
+// Adding an expired torrent can answer with its old item, which takes a
+// moment to change. Play waits for it like for any other new item.
+func TestTorBoxExpiredAfterAdd(t *testing.T) {
+	expired := tbReply("mylist", `{"id":77,"download_state":"expired","download_finished":true,"files":[]}`)
+	create := tbReply("createtorrent", `{"torrent_id":77}`)
+	t.Run("returns", func(t *testing.T) {
+		p := newTorBox(testKey, scriptedOptions(t, create, expired, expired, tbReply("mylist", readyTBRow)))
+		if got, err := p.Acquire(t.Context(), acquireReq(true)); err != nil || got.TorrentID != "77" {
+			t.Fatalf("got %v, %v", got, err)
+		}
+	})
+	t.Run("stays", func(t *testing.T) {
+		p := newTorBox(testKey, scriptedOptions(t, create, expired, expired, expired))
+		if _, err := p.Acquire(t.Context(), acquireReq(true)); pendingTorrent(err) != "77" {
+			t.Fatalf("expired item: %v", err)
+		}
+	})
+}
+
+func TestTorBoxFailedBeforeFinish(t *testing.T) {
+	row := tbReply("mylist", `{"id":77,"download_state":"failed","download_present":false,"files":[{"id":1,"name":"Film.mkv","size":2000000000}]}`)
+	p := newTorBox(testKey, scriptedOptions(t, tbReply("createtorrent", `{"torrent_id":77}`), row, row, row))
+	if _, err := p.Acquire(t.Context(), acquireReq(true)); pendingTorrent(err) != "77" {
+		t.Fatalf("terminal item: %v", err)
 	}
 }
