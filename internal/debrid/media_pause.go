@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -113,6 +114,11 @@ func (e *Engine) checkMediaPauses(pauses *map[string]mediaPause, provider, raw s
 	return nil
 }
 
+func mediaTrafficExhausted(ctx context.Context, resp *http.Response) bool {
+	route, _ := ctx.Value(providerMediaKey{}).(mediaRoute)
+	return route.key == config.DebridRealDebrid && (resp.StatusCode == 509 || resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get("X-Error") == "bytes_limit_reached")
+}
+
 const mediaPauseLimit = 5 * time.Minute
 
 func mediaPauseDelay(after time.Duration) time.Duration {
@@ -207,7 +213,7 @@ func (f *remoteFile) pauseMedia(provider, raw string, status int, after time.Dur
 func (e *Engine) recordMediaPause(provider, raw string, status int, after time.Duration) error {
 	if e.svc != nil {
 		if account := e.svc.entryByID(provider); account != nil {
-			if account.api != nil && (status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable && after > 0) {
+			if account.api != nil && (status == http.StatusTooManyRequests || (status == http.StatusServiceUnavailable || status == 509 && account.config().Kind == config.DebridRealDebrid) && after > 0) {
 				delay := mediaPauseDelay(after)
 				if after > 0 {
 					delay = min(after, maxAccountPause)
