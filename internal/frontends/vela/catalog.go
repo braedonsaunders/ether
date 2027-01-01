@@ -1360,12 +1360,14 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 			base["id"] = c.ID
 			base["kind"] = "channel"
 			channel := object{"id": c.ID, "number": c.Number, "name": c.Name, "kind": "", "favorite": false, "artwork": []object{}}
+			if c.Current != nil && !c.Current.End.IsZero() {
+				noteBootstrapDeadline(r, c.Current.End)
+			}
 			if c.Current != nil && c.Current.Title != "" {
 				current := object{"title": c.Current.Title}
 				if !c.Current.Start.IsZero() && !c.Current.End.IsZero() {
 					current["start"] = c.Current.Start.UTC().Format(time.RFC3339)
 					current["end"] = c.Current.End.UTC().Format(time.RFC3339)
-					noteBootstrapDeadline(r, c.Current.End)
 				}
 				if summary := strings.TrimSpace(c.Current.Summary); summary != "" {
 					current["summary"] = summary
