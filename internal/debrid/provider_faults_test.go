@@ -1,0 +1,95 @@
+package debrid
+
+import (
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func scriptedOptions(t *testing.T, replies ...string) ProviderOptions {
+	t.Helper()
+	opts := fastOpts("https://api.example")
+	opts.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if len(replies) == 0 {
+			t.Fatalf("unexpected %s", r.URL.Path)
+		}
+		path, body, _ := strings.Cut(replies[0], " ")
+		replies = replies[1:]
+		if path != r.URL.Path {
+			t.Fatalf("got %s, want %s", r.URL.Path, path)
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})}
+	t.Cleanup(func() {
+		if len(replies) != 0 {
+			t.Errorf("%d missing requests", len(replies))
+		}
+	})
+	return opts
+}
+
+func tbReply(path, data string) string {
+	return "/torrents/" + path + " " + `{"success":true,"error":null,"detail":"ok","data":` + data + "}"
+}
+
+const readyTBRow = `{"id":77,"download_present":true,"files":[{"id":0,"name":"Movie.mkv","size":1500000000}]}`
+
+func TestTorBoxPlayAnswers(t *testing.T) {
+	const receipt = `{"torrent_id":77}`
+	for _, tc := range []struct {
+		name, create, detail string
+		bad                  bool
+	}{
+		{"objects", receipt, readyTBRow, false},
+		{"create list", "[" + receipt + "]", readyTBRow, false},
+		{"detail list", receipt, "[" + readyTBRow + "]", false},
+
+		{"wrong id", receipt, strings.Replace(readyTBRow, "77", "78", 1), false},
+		{"wrong hash", receipt, strings.Replace(readyTBRow, `"id"`, `"hash":"other","id"`, 1), false},
+		{"wrong receipt", `{"torrent_id":77,"hash":"other"}`, readyTBRow, false},
+		{"ambiguous receipt", `[{"torrent_id":77,"queued_id":2}]`, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				replies := []string{tbReply("createtorrent", tc.create)}
+				if tc.detail != "" {
+					replies = append(replies, tbReply("mylist", tc.detail))
+				}
+				p := newTorBox(testKey, scriptedOptions(t, replies...))
+				start := time.Now()
+				acq, err := p.Acquire(t.Context(), acquireReq(true))
+				if tc.bad {
+					if !errors.Is(err, ErrTransport) || errors.Is(err, ErrGone) {
+						t.Fatalf("want inconclusive, got %v", err)
+					}
+				} else if err != nil || acq.TorrentID != "77" || time.Since(start) != 0 {
+					t.Fatalf("acquired %v, %v after %v", acq, err, time.Since(start))
+				}
+			})
+		})
+	}
+}
+
+func TestTorBoxDelayedListing(t *testing.T) {
+	for _, empty := range []string{"null", "{}", "[]", "[" + readyTBRow + "," + readyTBRow + "]"} {
+		t.Run(empty, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := newTorBox(testKey, scriptedOptions(t, tbReply("mylist", empty), tbReply("createtorrent", `{"torrent_id":77}`), tbReply("mylist", empty), tbReply("mylist", readyTBRow)))
+				req := acquireReq(true)
+				req.TorrentID = "77"
+				if _, err := p.Acquire(t.Context(), req); !errors.Is(err, ErrGone) {
+					t.Errorf("remembered: %v", err)
+				}
+				start := time.Now()
+				got, err := p.Acquire(t.Context(), acquireReq(true))
+				if err != nil || got.TorrentID != "77" || time.Since(start) != time.Millisecond {
+					t.Fatalf("after add: %v, %v after %v", got, err, time.Since(start))
+				}
+			})
+		})
+	}
+}

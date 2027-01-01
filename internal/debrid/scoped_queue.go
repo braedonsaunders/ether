@@ -51,7 +51,7 @@ func (s *Service) refreshScopedQueue(ctx context.Context, rel core.Release, entr
 			}
 		}
 		if id != "" {
-			item, err := p.torrent(ctx, id)
+			item, err := p.readTorrent(ctx, id, true)
 			if errors.Is(err, ErrGone) || err == nil && (item.DownloadPresent || item.DownloadFinished) {
 				s.forgetQueuedKey(key, current)
 			}

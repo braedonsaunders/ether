@@ -502,13 +502,31 @@ func (p *torBox) followQueuedTorrent(ctx context.Context, hash, queuedHash, queu
 	return queuedTorrentStatus{}, nil
 }
 
+// A successful Play answer can wrap one object in a list. Keep and
+// removal still require the object itself.
+func decodeTorBoxOne(data json.RawMessage, out any, play bool) bool {
+	data = bytes.TrimSpace(data)
+	if play && len(data) > 0 && data[0] == '[' {
+		var rows []json.RawMessage
+		if json.Unmarshal(data, &rows) != nil || len(rows) != 1 {
+			return false
+		}
+		data = rows[0]
+	}
+	return len(data) > 0 && data[0] == '{' && json.Unmarshal(data, out) == nil
+}
+
 func (p *torBox) torrent(ctx context.Context, id string) (*tbTorrent, error) {
+	return p.readTorrent(ctx, id, false)
+}
+
+func (p *torBox) readTorrent(ctx context.Context, id string, play bool) (*tbTorrent, error) {
 	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/mylist", query: url.Values{"id": {id}, "bypass_cache": {"true"}}})
 	if err != nil {
 		return nil, err
 	}
 	var t tbTorrent
-	if err := json.Unmarshal(data, &t); err != nil || tbID(t.ID) == "" {
+	if !decodeTorBoxOne(data, &t, play) || tbID(t.ID) == "" {
 		return nil, fmt.Errorf("torbox: torrent %s not listed: %w", id, ErrGone)
 	}
 	return &t, nil
@@ -654,16 +672,13 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 				CurrentActiveDownloads json.Number `json:"current_active_downloads"`
 				ActiveLimit            json.Number `json:"active_limit"`
 			}
-			if err := json.Unmarshal(data, &out); err != nil {
+			if !decodeTorBoxOne(data, &out, !keepSent(ctx)) || keepSent(ctx) && out.Hash != "" && !strings.EqualFold(out.Hash, req.InfoHash) {
 				att.ack(claimAnswer{})
 				return nil, fmt.Errorf("torbox: unreadable create answer: %w", ErrTransport)
 			}
 			tid, qid := tbID(out.TorrentID), tbID(out.QueuedID)
 			if keepSent(ctx) {
 				tid, qid = keepTBID(out.TorrentID), keepTBID(out.QueuedID)
-				if out.Hash != "" && !strings.EqualFold(out.Hash, req.InfoHash) {
-					tid, qid = "", "" // another torrent's
-				}
 			}
 			if (tid == "") == (qid == "") {
 				att.ack(claimAnswer{})
@@ -706,7 +721,12 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 	for polls := 0; polls < p.opts.ReadyPolls; polls++ {
 		var failed bool
 		unread = nil
-		if t, failed, err = p.addedTorrent(ctx, id, req.InfoHash); err != nil {
+		if keepSent(ctx) {
+			t, failed, err = p.addedTorrent(ctx, id, req.InfoHash)
+		} else {
+			t, err = p.readTorrent(ctx, id, true)
+		}
+		if err != nil {
 			if errors.Is(err, ErrGone) {
 				p.forgetKnown(id)
 			}
