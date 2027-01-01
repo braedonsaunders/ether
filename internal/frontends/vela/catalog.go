@@ -1368,13 +1368,22 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 					}
 				}
 			}
-			if len(art) == 0 {
-				art, _ = i.liveArtworkCached(r, token, 0, c.ID, c.Images, nil)
-				for _, image := range art {
-					// Keep the backdrop slot for older clients and identify
-					// the logo so shelves can fit it without cropping.
-					image["kind"] = "backdrop"
-					image["fit"] = "contain"
+			if chArt, err := i.liveArtworkCached(r, token, 0, c.ID, c.Images, nil); err == nil && len(chArt) > 0 {
+				if len(art) == 0 {
+					for _, image := range chArt {
+						// Keep the backdrop slot for older clients and identify
+						// the logo so shelves can fit it without cropping.
+						image["kind"] = "backdrop"
+						image["fit"] = "contain"
+						art = append(art, image)
+					}
+				}
+				for _, image := range chArt {
+					logo := object{}
+					maps.Copy(logo, image)
+					logo["kind"] = "logo"
+					logo["fit"] = "contain"
+					art = append(art, logo)
 				}
 			}
 			if len(art) > 0 {
