@@ -168,6 +168,32 @@ func (a *App) buildPlexServers() error {
 	if a.catalog != nil {
 		opts.Catalog = a.catalog
 	}
+	if a.plextv != nil {
+		opts.SharedTokens = func(ctx context.Context, machineID, ownerToken string) ([]plexwatch.PMSSharedToken, error) {
+			if machineID == "" || ownerToken == "" {
+				return nil, plexwatch.ErrPMSSharedTokensUnavailable
+			}
+			id := a.plextv.Identity()
+			id.ClientIdentifier = machineID
+			friends, err := a.plextv.WithIdentity(id).SharedServers(ctx, ownerToken)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]plexwatch.PMSSharedToken, 0, len(friends))
+			for _, f := range friends {
+				if f.Token == "" || f.Owned {
+					continue
+				}
+				out = append(out, plexwatch.PMSSharedToken{
+					PlexID:   f.PlexID,
+					Username: f.Username,
+					Title:    f.Title,
+					Token:    f.Token,
+				})
+			}
+			return out, nil
+		}
+	}
 	svc, err := plexwatch.NewServers(opts)
 	if err != nil {
 		return err
@@ -245,6 +271,9 @@ func (p plexServersAdmin) MapAccount(ctx context.Context, id, accountID int64, i
 }
 func (p plexServersAdmin) SyncNow(ctx context.Context, id int64) (plexwatch.PMSServer, error) {
 	return p.svc.SyncNow(ctx, id)
+}
+func (p plexServersAdmin) FetchTokensEnableBoth(ctx context.Context, id int64) (plexwatch.PMSFetchTokensResult, error) {
+	return p.svc.FetchTokensEnableBoth(ctx, id)
 }
 func (p plexServersAdmin) BackfillPreview(ctx context.Context, id, accountID int64) (plexwatch.PMSBackfillPreview, error) {
 	return p.svc.BackfillPreview(ctx, id, accountID)

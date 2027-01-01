@@ -196,6 +196,17 @@ export const startPlexServerBackfill = (serverId: number, accountId: number, kin
     { method: "POST" },
   );
 
+export interface PMSFetchTokensResult {
+  server: PMSServer;
+  updated: number;
+  already: number;
+  missing: number;
+  failed: number;
+}
+
+export const fetchPlexServerTokens = (serverId: number) =>
+  apiFetch<PMSFetchTokensResult>(`/plex-servers/${serverId}/fetch-tokens`, { method: "POST" });
+
 export interface PMSStepAsideExplanation {
   key: number;
   kind: string;

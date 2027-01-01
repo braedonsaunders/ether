@@ -26,6 +26,7 @@ import { useAsync } from "../../lib/hooks";
 import {
   getPlexServerBackfillPreview,
   explainPlexServerStepAside,
+  fetchPlexServerTokens,
   listPlexServers,
   pmsBackfillLines,
   pmsDirectionText,
@@ -388,6 +389,25 @@ export function PlexServersManager({
     }
   };
 
+  const fetchTokens = async (srv: PMSServer) => {
+    setBusy(true);
+    try {
+      const res = await fetchPlexServerTokens(srv.id);
+      replace(res.server);
+      const parts = [
+        tn(res.updated, "{count} switched to Both", "{count} switched to Both"),
+      ];
+      if (res.already > 0) parts.push(t("{count} already set", { count: res.already }));
+      if (res.missing > 0) parts.push(t("{count} not found on plex.tv", { count: res.missing }));
+      if (res.failed > 0) parts.push(t("{count} rejected", { count: res.failed }));
+      toast.success(t("Shared Plex tokens checked"), { description: parts.join(" · ") });
+    } catch (e) {
+      toast.error(t("Could not fetch shared Plex tokens"), { description: errorText(e) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const closeBackfill = () => {
     previewAbort.current?.abort();
     previewAbort.current = null;
@@ -692,6 +712,14 @@ export function PlexServersManager({
                 {srv.version ? ` · ${srv.version}` : ""}
               </span>
               <span className="ms-auto flex gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || !enabled}
+                  onClick={() => void fetchTokens(srv)}
+                >
+                  {t("Fetch tokens & enable Both")}
+                </Button>
                 <Button
                   size="sm"
                   variant="outline"

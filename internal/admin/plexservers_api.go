@@ -24,6 +24,7 @@ type PlexServers interface {
 	Accounts(ctx context.Context, id int64) ([]plexwatch.PMSAccount, error)
 	MapAccount(ctx context.Context, id, accountID int64, in plexwatch.PMSMappingInput) (plexwatch.PMSServer, error)
 	SyncNow(ctx context.Context, id int64) (plexwatch.PMSServer, error)
+	FetchTokensEnableBoth(ctx context.Context, id int64) (plexwatch.PMSFetchTokensResult, error)
 	BackfillPreview(ctx context.Context, id, accountID int64) (plexwatch.PMSBackfillPreview, error)
 	BackfillIn(ctx context.Context, id, accountID int64) (plexwatch.PMSServer, error)
 	BackfillOut(ctx context.Context, id, accountID int64) (plexwatch.PMSServer, error)
@@ -50,6 +51,7 @@ func (h *Handler) plexServerRoutes(api func(string, http.HandlerFunc)) {
 	api("POST /api/plex-servers/{id}/accounts/{account}/backfill-in", h.handlePlexServerBackfillIn)
 	api("POST /api/plex-servers/{id}/accounts/{account}/backfill-out", h.handlePlexServerBackfillOut)
 	api("POST /api/plex-servers/{id}/sync", h.handlePlexServerSync)
+	api("POST /api/plex-servers/{id}/fetch-tokens", h.handlePlexServerFetchTokens)
 	api("GET /api/plex-servers/{id}/unmatched", h.handlePlexServerUnmatched)
 }
 
@@ -98,6 +100,8 @@ func (h *Handler) plexServerError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "address_needs_token", "enter the Plex token again when changing the server address")
 	case errors.Is(err, plexwatch.ErrPMSAddress):
 		writeError(w, http.StatusBadRequest, "address", "enter the server address, like http://192.168.1.10:32400")
+	case errors.Is(err, plexwatch.ErrPMSSharedTokensUnavailable):
+		writeError(w, http.StatusNotImplemented, "tokens_unavailable", "automatic shared-server token sync is not available")
 	default:
 		h.log.Warn("plex media server request", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal", "the request failed")
@@ -330,6 +334,20 @@ func (h *Handler) handlePlexServerSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, srv)
+}
+
+func (h *Handler) handlePlexServerFetchTokens(w http.ResponseWriter, r *http.Request) {
+	id, ok := pmsPathID(r, "id")
+	if !ok {
+		h.plexServerError(w, core.ErrNotFound)
+		return
+	}
+	res, err := h.deps.PlexServers.FetchTokensEnableBoth(r.Context(), id)
+	if err != nil {
+		h.plexServerError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (h *Handler) handlePlexServerUnmatched(w http.ResponseWriter, r *http.Request) {
