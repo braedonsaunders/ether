@@ -160,6 +160,89 @@ type HeldReaderAt interface {
 	HeldParts() int
 }
 
+// ErrPreviewRefused marks a service-wide pause after HTTP 503.
+var ErrPreviewRefused = errors.New("service paused preview requests")
+
+// PreviewLoading lets a play finish its current range before the next look.
+func PreviewLoading(now time.Time) error { return PreviewGapUntil(now.Add(time.Second)) }
+
+// PreviewGapUntil gives the worker time to use pieces already here.
+type PreviewGapUntil time.Time
+
+func (e PreviewGapUntil) RetryAt() time.Time { return time.Time(e) }
+func (PreviewGapUntil) Error() string        { return "waiting for the next preview request" }
+func (PreviewGapUntil) Unwrap() error        { return ErrNotAvailable }
+
+// PreviewFiller brings parts of a title that no play has loaded into the previews'
+// share of the disk cache (SegmentPreviewCache), and gives them back to ordinary
+// use once a play had them. Plays go first: the next request of one ends a fill
+// from a debrid service, and Usenet lends a fill only a connection to spare. What
+// has arrived complete by then stays.
+type PreviewFiller interface {
+	PreviewDelivery
+	// FillPreview stores what is missing of the length bytes from off on, in whole
+	// pieces as the source cuts the title. What is here, or on its way to a play,
+	// is left out. A debrid source asks for the first missing run and follows up
+	// to three checked redirects immediately, Usenet for one article after the
+	// other. Each request counts towards the allowance. The first connection
+	// attempt sets the pace even if cut off.
+	// Check HeldFrom afterwards. If a play is loading all
+	// that is missing, the cost is zero and the error nil while HeldFrom is
+	// still short. A request being written when the fill is cancelled still counts.
+	// The errors a caller tells apart:
+	//   - ErrNotAvailable: the source can't be asked now, or has nothing for this.
+	//     SourceRetryAt gives the next look during the gap or an active play read.
+	//   - errors.ErrUnsupported: a damaged or unrelated piece blocks this mark, an
+	//     article is missing, or the title's bytes can't be told apart from here.
+	//   - ErrPreviewRefused: the service is unavailable (503).
+	//   - ErrPreviewBusy, ErrPreviewFull: of the cache, see there.
+	//   - context.Canceled: a play went first, or the title's source was closed.
+	//   - ErrDebridThrottled: too many requests, until SourceRetryAt if that is known.
+	FillPreview(ctx context.Context, off, length int64) (PreviewCost, error)
+}
+
+// PreviewDelivery returns pieces to ordinary use, even for a reader
+// that cannot fetch missing pieces itself.
+type PreviewDelivery interface {
+	// DeliveredToPlay tells of bytes that went out to a play. It is called on the
+	// way to the viewer and asks the source's service nothing.
+	DeliveredToPlay(off, length int64)
+}
+
+// DownloadCounter is told of downloads that use a source, for as long as they do.
+// Previews from the same service wait until they are over.
+type DownloadCounter interface{ CountDownload() (done func()) }
+
+// CountDownload tells a source of a download, until done. Whoever downloads calls it
+// once around everything, with its pauses.
+func CountDownload(src MediaSource) (done func()) {
+	if c, ok := src.(DownloadCounter); ok {
+		return c.CountDownload()
+	}
+	return func() {}
+}
+
+// PreviewServiceReporter identifies other plays on the same service.
+type PreviewServiceReporter interface{ PreviewService() string }
+
+// PreviewSource can identify the service shared by several plays and prove
+// that every byte in [from, end) belongs to this file and is here. Neither
+// operation may read the disk, change the cache or ask the service.
+type PreviewSource interface {
+	MediaSource
+	PreviewFiller
+	PreviewServiceReporter
+	SourceDeliveryReporter
+	PreviewReserve(from, end int64) bool
+}
+
+// PreviewCost is what FillPreview used of the title's source.
+type PreviewCost struct {
+	Requests int   // each request, including each redirect followed
+	Asked    int64 // whole pieces requested, counted again at each hop
+	Received int64
+}
+
 // HeldSegments is what a source needs of the disk cache to say what is here.
 // All three keep to an index in this server's memory, and none counts as use.
 type HeldSegments interface {
@@ -327,7 +410,8 @@ var (
 // Room counts head and payload together and reserves nothing. Only after
 // delivering bytes for the matching file should playback promote a piece.
 type SegmentPreviewCache interface {
-	PreviewRoom(releaseID string, tag [8]byte, bytes int64) bool
+	// PreviewRoom returns nil, ErrPreviewBusy or ErrPreviewFull.
+	PreviewRoom(releaseID string, tag [8]byte, bytes int64) error
 	PutPreviewParts(ctx context.Context, releaseID string, segment int, tag [8]byte, head, payload []byte) error
 	PromotePreview(releaseID string, segment int, tag [8]byte) bool
 }

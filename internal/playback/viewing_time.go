@@ -31,11 +31,31 @@ type viewingClock struct {
 // start. Once its timeline confirms motion, the interval that showed the
 // first picture can count toward History.
 func (s *session) observeViewing(now time.Time, pos time.Duration, state string, credit bool) {
+	if s.exp.events != s.previewStalls || s.exp.stalled {
+		s.previewStalls, s.previewStall = s.exp.events, now
+	}
 	if (!s.caps.NoPlaybackTelemetry || s.adapterReported) && s.exp.pictureAt.IsZero() {
+		s.previewSince = time.Time{}
 		s.viewing.observe(now, pos, state, false)
 		s.outputViewing.observe(now, pos, state, false)
 		s.viewing.reached = 0
 		return
+	}
+	// Compare the timeline over the whole stretch. A player reporting
+	// whole seconds several times a second still advances at normal speed.
+	dt, dp := now.Sub(s.viewing.from), pos-s.viewing.pos
+	switch {
+	case !credit || state != "playing":
+		s.previewSince = time.Time{}
+	case s.previewSince.IsZero() || dt < 0 || dt > viewerReportGap || dp < 0 || dp > dt+viewingSeekSlack:
+		s.previewSince, s.previewPosition, s.previewMotion = now, pos, now
+	case dp == 0 && now.Sub(s.previewMotion) >= stallMinimum:
+		s.previewStall = now
+	case dp > 0:
+		s.previewMotion = now
+		if (pos - s.previewPosition - now.Sub(s.previewSince)).Abs() > viewingSeekSlack {
+			s.previewSince, s.previewPosition = now, pos
+		}
 	}
 	s.viewing.observe(now, pos, state, credit)
 	s.outputViewing.observe(now, pos, state, credit)

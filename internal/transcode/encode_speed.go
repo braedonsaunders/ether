@@ -171,6 +171,11 @@ func (m *Manager) MayPreviewAhead(video *core.StreamInfo) bool {
 	return previewAheadFits(hoststat.SmallMemoryHost(), video) && m.roomForPreviewAhead(m.workingHardwareEncoder())
 }
 
+// FitsPreviewAhead is whether MayPreviewAhead can ever say yes to a video.
+func (m *Manager) FitsPreviewAhead(video *core.StreamInfo) bool {
+	return previewAheadFits(hoststat.SmallMemoryHost(), video)
+}
+
 // previewAheadFits keeps the decoder of a large video, a few hundred MB, off a
 // server with little memory.
 func previewAheadFits(smallHost bool, video *core.StreamInfo) bool {

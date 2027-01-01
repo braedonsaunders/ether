@@ -343,3 +343,59 @@ func TestStoredPreviewWithAGap(t *testing.T) {
 		}
 	}
 }
+
+type storedPreviewFilm struct {
+	core.MediaSource
+	*os.File
+}
+
+func (f storedPreviewFilm) LocalFile() *os.File { return f.File }
+func (storedPreviewFilm) Name() string          { return "film" }
+func (storedPreviewFilm) ReleaseID() string     { return "film" }
+func (storedPreviewFilm) Close() error          { return nil }
+func (f storedPreviewFilm) ReadAt(p []byte, off int64) (int, error) {
+	return f.File.ReadAt(p, off)
+}
+
+// A film can be replaced just after its key was made. The stored preview of the
+// new one must not get under that key.
+func TestStoredPreviewOfAReplacedFilm(t *testing.T) {
+	for name, replace := range map[string]func(film string) error{
+		"not at all": func(string) error { return nil },
+		"in place":   func(film string) error { return os.WriteFile(film, []byte("another film"), 0o600) },
+		"renamed": func(film string) error {
+			return errors.Join(os.WriteFile(film+".new", []byte("another film"), 0o600), os.Rename(film+".new", film))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			film, index := filepath.Join(t.TempDir(), "film"), filepath.Join(t.TempDir(), "index-sd.bif")
+			if err := errors.Join(os.WriteFile(film, []byte("film"), 0o600), os.WriteFile(index, storedIndex(t, 2*time.Minute), 0o600)); err != nil {
+				t.Fatal(err)
+			}
+			file, err := os.Open(film)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			play := &core.PlaySession{Resolution: &core.Resolution{Release: core.Release{ID: "film"}}, Source: storedPreviewFilm{File: file}}
+			key := core.TrickplayCacheKey(play)
+			if key == "" {
+				t.Fatal("no key")
+			}
+			store := NewThumbnails(ThumbOptions{Runner: &previewBatchRunner{}, FFmpeg: "ffmpeg", CacheDir: t.TempDir(), OnDemand: true,
+				PreviewInput:  func(_ context.Context, input string) (string, func(), error) { return input, func() {}, nil },
+				StoredPreview: func(string) string { return index }})
+			defer store.Close()
+			if err := replace(film); err != nil {
+				t.Skip(err) // an open file can't be replaced here
+			}
+			store.RequestTrickplay(t.Context(), core.TrickplaySource{ReleaseID: key, InputURL: "http://example.test/video", LocalLifetime: t.Context(),
+				Info: core.MediaInfo{Duration: 2 * time.Minute}, Current: func() bool { return core.TrickplayCacheKey(play) == key },
+				Request: &core.TrickplayRequest{Slots: 1, Pointed: true}})
+			store.wg.Wait()
+			if frame, _ := store.TrickplayFrame(key, 0); (len(frame) != 0) != (name == "not at all") {
+				t.Errorf("a picture of %d bytes under the first film's key", len(frame))
+			}
+		})
+	}
+}

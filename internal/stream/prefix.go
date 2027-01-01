@@ -120,6 +120,16 @@ func (pf *postedFile) provesPlace(i int, part core.ArticlePart) bool {
 		part.Name != "" && part.Name == pf.Name()
 }
 
+// provesStart is provesPlace for the first article of a file that nobody has read yet:
+// the size is the one that the archive's layout has for it, and any length will do.
+func (pf *postedFile) provesStart(part core.ArticlePart) bool {
+	listed := pf.file.SegmentCount()
+	return !pf.untrustedMeta() && pf.numSlots() == listed &&
+		part.Part == 1 && part.Total == listed && part.FileSize == pf.Size() &&
+		part.Begin == 1 && part.End >= 1 && part.End <= part.FileSize &&
+		part.Name != "" && part.Name == pf.Name()
+}
+
 // prefixFetch is a live fetch of one slot that may hand out its decoded
 // prefix before the article completes.
 type prefixFetch struct {

@@ -636,3 +636,89 @@ func TestStopEndsWrappedDebridFetchingWhileCacheReadIsStalled(t *testing.T) {
 		t.Errorf("%d requests reached the CDN after the viewer stopped", got)
 	}
 }
+
+type fillingKindSource struct {
+	*fakeDebridKindSource
+	delivered *[2]int64
+}
+
+func (s fillingKindSource) FillPreview(_ context.Context, off, length int64) (core.PreviewCost, error) {
+	return core.PreviewCost{Requests: 1, Asked: length, Received: off}, core.ErrPreviewBusy
+}
+func (s fillingKindSource) DeliveredToPlay(off, length int64) { *s.delivered = [2]int64{off, length} }
+
+// A wrapped play still returns delivered pieces to the ordinary cache.
+func TestKindSourceKeepsPreviewDelivery(t *testing.T) {
+	inner := &fakeDebridKindSource{data: []byte("0123456789"), releaseID: "r"}
+	var delivered [2]int64
+	media := &frontend.KindMedia{ReaderAt: inner, MediaSource: fillingKindSource{inner, &delivered}, Size: 10}
+	wrapped := wrapKindMediaSource(media, "other")
+	wrapped.(core.PreviewDelivery).DeliveredToPlay(5, 6)
+	if delivered != [2]int64{5, 6} {
+		t.Fatal(delivered)
+	}
+	if _, ok := wrapped.(core.PreviewFiller); ok {
+		t.Fatal("wrapper can fetch")
+	}
+}
+
+type usenetKindSource struct {
+	*fakeUsenetKindSource
+	core.PreviewFiller
+	service string
+}
+
+func (s usenetKindSource) PreviewService() string              { return s.service }
+func (s usenetKindSource) PreviewReserve(from, end int64) bool { return from == 5 && end == 6 }
+
+// Only a wrapped title from Usenet can have pieces loaded for its previews, whatever else
+// the source of another one can do.
+func TestKindSourceFillsPreviewsFromUsenetOnly(t *testing.T) {
+	var delivered [2]int64
+	for service, want := range map[string]bool{core.PlaybackSourceUsenet: true, config.DebridRealDebrid: false, "": false} {
+		inner := &fakeUsenetKindSource{data: []byte("0123456789"), releaseID: "r", delivery: core.SourceDelivery{Bytes: 7}}
+		src := usenetKindSource{inner, fillingKindSource{delivered: &delivered}, service}
+		wrapped := wrapKindMediaSource(&frontend.KindMedia{ReaderAt: inner, MediaSource: src, Size: 10}, "other")
+		if wrapped.(core.PreviewServiceReporter).PreviewService() != service || wrapped.(core.SourceDeliveryReporter).SourceDelivery().Bytes != 7 {
+			t.Errorf("%q: lost something on %T", service, wrapped)
+		}
+		_, fills := wrapped.(core.PreviewFiller)
+		previews, ok := wrapped.(core.PreviewSource)
+		if ok != want || fills != want {
+			t.Errorf("%q: %T is a source of previews: %v, can fetch: %v", service, wrapped, ok, fills)
+		}
+		if !ok {
+			continue
+		}
+		if cost, err := previews.FillPreview(t.Context(), 3, 4); cost != (core.PreviewCost{Requests: 1, Asked: 4, Received: 3}) || !errors.Is(err, core.ErrPreviewBusy) {
+			t.Errorf("%+v, %v", cost, err)
+		}
+		if !previews.PreviewReserve(5, 6) || previews.PreviewReserve(5, 7) {
+			t.Error("the reserve is another one")
+		}
+	}
+}
+
+func TestKindSourceKeepsPreviewGate(t *testing.T) {
+	svc := debrid.NewService(config.Debrid{Providers: []config.DebridProvider{{ID: "account", Kind: config.DebridRealDebrid, Enabled: true, APIKey: "fixture"}}}, debrid.Options{})
+	eng := debrid.NewEngine(svc, debrid.EngineOptions{})
+	defer eng.Close()
+	payload := debrid.Payload{Provider: "account", Kind: config.DebridRealDebrid, InfoHash: "0123456789012345678901234567890123456789", Path: "film.mkv", Size: 100, URL: "https://media.example/film", Expires: time.Now().Add(time.Hour)}
+	src, err := eng.Open(t.Context(), "film", payload.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	media := &frontend.KindMedia{ReaderAt: src, MediaSource: src, Size: src.Size()}
+	wrapped := wrapKindMediaSource(media, "other")
+	gate, ok := wrapped.(core.PreviewServiceReporter)
+	if !ok || gate.PreviewService() != config.DebridRealDebrid {
+		t.Fatalf("lost preview capability on %T", wrapped)
+	}
+	if _, ok := wrapped.(core.PreviewSource); ok {
+		t.Fatal("plugin can fetch")
+	}
+	if _, ok := wrapped.(core.SourceDeliveryReporter); ok {
+		t.Fatal("changed ordinary playback speed tracking")
+	}
+}

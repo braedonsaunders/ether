@@ -33,6 +33,7 @@ type prioSem struct {
 	inUse          int
 	prefetching    int
 	nonLive        int
+	preview        bool                     // a preview has a place
 	reserveLive    bool                     // connection pools reserve one slot against all speculative work
 	waiters        [numPriorities]list.List // of *semWaiter
 	closed         bool
@@ -200,6 +201,33 @@ func (s *prioSem) tryAcquireSpare(blocksWindow bool) bool {
 	}
 	s.takeLocked(core.PriorityLive)
 	return true
+}
+
+// tryAcquirePreview takes a live slot for an article that nobody waits for, only
+// if no play or read-ahead waits and two more slots stay free: the one reserved
+// for a viewer, and one for anybody else.
+func (s *prioSem) tryAcquirePreview() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.mustQueueLocked(core.PriorityReadahead) || s.size-s.inUse < 3 {
+		return false
+	}
+	s.takeLocked(core.PriorityLive)
+	s.preview = true
+	return true
+}
+
+func (s *prioSem) releasePreview() {
+	s.mu.Lock()
+	s.preview = false
+	s.mu.Unlock()
+	s.Release(core.PriorityLive)
+}
+
+func (s *prioSem) previewOut() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.preview
 }
 
 // trySpeedTest borrows only unclaimed capacity. If a live read queues, the

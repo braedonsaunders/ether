@@ -56,6 +56,8 @@ type engineFake struct {
 	calls  int
 	opens  int
 	size   int // source size; 0 means 32 bytes
+	begun  int // downloads counted
+	ended  int
 	during func(context.Context)
 	opened func(context.Context)
 }
@@ -65,7 +67,7 @@ func (e *engineFake) Open(ctx context.Context, id string, _ []byte) (core.MediaS
 	if e.opened != nil {
 		e.opened(ctx)
 	}
-	return &sourceFake{Reader: bytes.NewReader(make([]byte, max(e.size, 32))), id: id}, nil
+	return &sourceFake{Reader: bytes.NewReader(make([]byte, max(e.size, 32))), id: id, e: e}, nil
 }
 func (e *engineFake) Prefetch(context.Context, string, []byte, int64, int64) error {
 	panic("managed fill must use durable prefetch")
@@ -87,8 +89,13 @@ func (e *engineFake) DurablePrefetch(ctx context.Context, id string, _ []byte, o
 type sourceFake struct {
 	*bytes.Reader
 	id string
+	e  *engineFake
 }
 
+func (s *sourceFake) CountDownload() (done func()) {
+	s.e.begun++
+	return func() { s.e.ended++ }
+}
 func (s *sourceFake) Name() string      { return "movie.mkv" }
 func (s *sourceFake) ReleaseID() string { return s.id }
 func (s *sourceFake) Close() error      { return nil }
@@ -153,6 +160,25 @@ func TestFillsPersistsAndReusesCompletedShelf(t *testing.T) {
 	}
 	if res.calls.Load() != 2 || reopened.Status().Ready != 2 {
 		t.Fatal("completed sources fetched again")
+	}
+}
+
+// A fill is one download, also between the pieces it loads.
+func TestFillIsOneDownload(t *testing.T) {
+	m, _, eng, _ := harness(t)
+	eng.size = int(2*chunkBytes) + 1
+	pieces := 0
+	eng.during = func(context.Context) {
+		pieces++
+		if eng.begun != eng.opens || eng.ended != eng.opens-1 {
+			t.Errorf("piece %d: %d downloads begun and %d ended for %d sources", pieces, eng.begun, eng.ended, eng.opens)
+		}
+	}
+	if err := m.pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if pieces < 3 || eng.ended != eng.opens {
+		t.Errorf("%d pieces of %d sources, %d downloads ended", pieces, eng.opens, eng.ended)
 	}
 }
 

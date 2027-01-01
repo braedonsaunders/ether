@@ -35,10 +35,57 @@ type previewPacket struct {
 	slot int
 }
 
+// LacksPreviewSetup reports whether an MP4 could have pictures from its index,
+// and only the decoder's setup is missing for them. It copies nothing.
+func LacksPreviewSetup(info core.MediaInfo) bool {
+	video := previewIndexVideo(info)
+	if video == nil || video.PreviewDecoderConfig != "" {
+		return false
+	}
+	// Other kinds of samples bring their setup in the pictures, or have none
+	// that PreviewDecoderConfig takes.
+	switch video.Codec {
+	case "h264":
+		return video.CodecTag == "" || video.CodecTag == "avc1"
+	case "hevc":
+		return video.CodecTag == "" || video.CodecTag == "hvc1"
+	}
+	return false
+}
+
+// MayPreviewFromIndex reports whether a title could have pictures from its
+// index. For an MP4 the decoder's setup can still be missing. It copies nothing.
+func MayPreviewFromIndex(info core.MediaInfo) bool {
+	switch info.KeyframesSource {
+	case core.KeyframeIndexMKVCues, core.KeyframeIndexMP4SIDX:
+		return true
+	case core.KeyframeIndexMP4STSS:
+		return indexedPreviewVideo(info) != nil || LacksPreviewSetup(info)
+	}
+	return false
+}
+
 func indexedPreviewVideo(info core.MediaInfo) *core.StreamInfo {
-	video := info.Video()
+	if video := previewIndexVideo(info); video != nil && video.PreviewDecoderConfig != "" {
+		return video
+	}
+	return nil
+}
+
+// previewIndexVideo returns the video if its frames could be made from the
+// index of an MP4. With several videos nobody knows whose the index is.
+func previewIndexVideo(info core.MediaInfo) (video *core.StreamInfo) {
+	for i := range info.Streams {
+		if info.Streams[i].Type != "video" {
+			continue
+		}
+		if video != nil {
+			return nil
+		}
+		video = &info.Streams[i]
+	}
 	if info.KeyframesSource != core.KeyframeIndexMP4STSS || len(info.Keyframes) == 0 ||
-		info.Keyframes[0].SampleSize == 0 || video == nil || video.PreviewDecoderConfig == "" ||
+		info.Keyframes[0].SampleSize == 0 || video == nil ||
 		video.Rotation != nil && *video.Rotation != 0 ||
 		video.SampleAspectRatio != "" && video.SampleAspectRatio != "1:1" ||
 		video.Width <= 0 || video.Height <= 0 || video.Width > 4096 || video.Height > 2160 ||

@@ -64,6 +64,8 @@ func (a *App) vaultPinnedReleases(shared bool) func(context.Context, *sql.Tx) ([
 func (a *App) vaultStreamOptions(cfg config.Config) stream.Options {
 	o := stream.OptionsFromConfig(cfg)
 	o.MemoryCache, o.DiskRoom = a.memoryCache, a.diskRoom
+	// FillPreviews is not set yet: thumbnails ahead of time ask Usenet for nothing
+	// until it is measured what that does to plays.
 	cacheDir := filepath.Join(a.opts.DataDir, "cache")
 	if a.cache != nil {
 		cacheDir = a.cache.Directory()

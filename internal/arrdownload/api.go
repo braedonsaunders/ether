@@ -118,6 +118,7 @@ func (h Handler) stream(w http.ResponseWriter, r *http.Request, c Connection, pa
 		return
 	}
 	defer src.Close()
+	defer core.CountDownload(src)()
 	content := io.NewSectionReader(reading.ContextReaderAt(r.Context(), src), 0, src.Size())
 	if prefix, ok := src.(core.ProvisionalReaderAt); ok && articleprefix.Allowed(r) &&
 		h.ArticlePrefixEnabled != nil && h.ArticlePrefixEnabled() {

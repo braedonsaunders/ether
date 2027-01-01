@@ -555,6 +555,39 @@ func (s *usenetObservedSource) ReadHeldAtContext(ctx context.Context, p []byte, 
 	return 0, core.ErrNotAvailable
 }
 
+func (s *usenetObservedSource) PreviewService() string {
+	if src, ok := s.MediaSource.(core.PreviewServiceReporter); ok {
+		return src.PreviewService()
+	}
+	return ""
+}
+
+// FillPreview records nothing: what a picture meets says nothing about the release.
+func (s *usenetObservedSource) FillPreview(ctx context.Context, off, length int64) (core.PreviewCost, error) {
+	if src, ok := s.MediaSource.(core.PreviewSource); ok {
+		return src.FillPreview(ctx, off, length)
+	}
+	return core.PreviewCost{}, core.ErrNotAvailable
+}
+
+func (s *usenetObservedSource) PreviewReserve(from, end int64) bool {
+	src, ok := s.MediaSource.(core.PreviewSource)
+	return ok && src.PreviewReserve(from, end)
+}
+
+func (s *usenetObservedSource) DeliveredToPlay(off, length int64) {
+	if src, ok := s.MediaSource.(core.PreviewDelivery); ok {
+		src.DeliveredToPlay(off, length)
+	}
+}
+
+func (s *usenetObservedSource) CountDownload() (done func()) {
+	if src, ok := s.MediaSource.(core.DownloadCounter); ok {
+		return src.CountDownload()
+	}
+	return func() {}
+}
+
 func (s *usenetObservedSource) BufferedAhead() int64 {
 	if bs, ok := s.MediaSource.(core.BufferedSource); ok {
 		return bs.BufferedAhead()

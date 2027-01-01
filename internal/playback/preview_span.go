@@ -36,12 +36,14 @@ var errPreviewLayout = errors.New("unsupported seek preview layout")
 type singleReadKey struct{}
 
 type previewSpans struct {
+	setup  mp4Setup
 	headMu sync.Mutex // serializes foreground header reads and publication
 	head   atomic.Pointer[previewHead]
 
 	mu    sync.Mutex
-	sizes []int64 // the latest reads that would have covered a frame
-	odd   int     // frames that could not be taken out, until one can
+	held  map[int64]int64 // longer reads by keyframe offset, for held previews alone
+	sizes []int64         // the latest reads that would have covered a frame
+	odd   int             // frames that could not be taken out, until one can
 }
 
 // previewHead is what a decoder needs before any frame of the title.
@@ -106,13 +108,22 @@ type previewIndex struct {
 	points []IndexPoint
 	start  time.Duration // index times count from the container's zero
 	size   int64
+	length time.Duration
 }
 
 func (g *generation) previewIndex() previewIndex {
-	info := g.infoSnapshot()
-	index := previewIndex{source: info.KeyframesSource, points: g.timeMapSnapshot().Points, size: g.src.Size()}
-	if info.FormatStartTime != nil {
-		index.start = *info.FormatStartTime
+	// The generation replaces the whole index. Keep a read-only view so
+	// even repeated checks for missing frames never copy it.
+	size := g.src.Size()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.previewIndexLocked(size)
+}
+
+func (g *generation) previewIndexLocked(size int64) previewIndex {
+	index := previewIndex{source: g.info.KeyframesSource, points: g.tmap.Points, size: size, length: g.info.Duration}
+	if g.info.FormatStartTime != nil {
+		index.start = *g.info.FormatStartTime
 	}
 	return index
 }
@@ -285,10 +296,35 @@ func (g *generation) readPreviewSetup(ctx context.Context, first int64, mp4 bool
 // clip returns the frame at the start of data as a file of its own. Without
 // the whole frame it returns no clip and says how much more is needed.
 func (h *previewHead) clip(data []byte, at time.Duration) ([]byte, previewNeed, error) {
-	if h.mp4 {
-		return h.mp4Clip(data)
+	frame, need, err := h.frame(data, at)
+	if err != nil || frame.end == 0 {
+		return nil, need, err
 	}
-	return h.matroskaClip(data, at)
+	if h.mp4 {
+		return slices.Concat(h.raw, data[frame.start:frame.end]), need, nil
+	}
+	// The clip's only frame stands at time zero.
+	body := int64(3) + frame.end - frame.start
+	clip := make([]byte, 0, int64(len(h.raw))+12+body)
+	clip = append(clip, h.raw...)
+	clip = binary.BigEndian.AppendUint32(clip, ebmlIDCluster)
+	clip = binary.BigEndian.AppendUint64(clip, 1<<56|uint64(body))
+	clip = append(clip, 0xe7, 0x81, 0)
+	stamp := frame.stamp + int64(len(clip)) - frame.start
+	clip = append(clip, data[frame.start:frame.end]...)
+	clip[stamp], clip[stamp+1] = 0, 0
+	return clip, need, nil
+}
+
+// previewFrame is where a frame stands in the data, for Matroska with its
+// time. It is empty while a part is missing.
+type previewFrame struct{ start, end, stamp int64 }
+
+func (h *previewHead) frame(data []byte, at time.Duration) (previewFrame, previewNeed, error) {
+	if h.mp4 {
+		return h.mp4Frame(data)
+	}
+	return h.matroskaFrame(data, at)
 }
 
 // previewElementAt reads an element header. ok is false when data ends first.
@@ -305,6 +341,9 @@ func previewElementAt(data []byte, pos, end int64) (e ebmlElement, ok bool, err 
 	}
 	return e, true, nil
 }
+
+// previewHeadChildren is far more than an element of a real header has.
+const previewHeadChildren = 10000
 
 // parseMatroskaPreviewHead keeps the decoder setup and leaves out what lies
 // around it, such as attached fonts. A nil head means data is too short. What
@@ -331,7 +370,7 @@ func parseMatroskaPreviewHead(data []byte, limit int64) (*previewHead, error) {
 			if e.end > int64(len(data)) {
 				return nil, nil
 			}
-			children, err := ebmlChildren(data[e.start:e.end])
+			children, err := ebmlChildrenUpTo(data[e.start:e.end], previewHeadChildren)
 			if err != nil {
 				return nil, errPreviewLayout
 			}
@@ -366,7 +405,7 @@ func parseMatroskaPreviewHead(data []byte, limit int64) (*previewHead, error) {
 
 // matroskaVideoTrack returns the number of a video track, or zero.
 func matroskaVideoTrack(entry []byte) uint64 {
-	fields, _ := ebmlChildren(entry)
+	fields, _ := ebmlChildrenUpTo(entry, previewHeadChildren)
 	var number, kind uint64
 	for _, f := range fields {
 		switch f.id {
@@ -382,31 +421,31 @@ func matroskaVideoTrack(entry []byte) uint64 {
 	return number
 }
 
-// matroskaClip looks through the cluster at the start of data for the cue's
+// matroskaFrame looks through the cluster at the start of data for the cue's
 // keyframe. Audio and other pictures of the cluster can stand before it.
-func (h *previewHead) matroskaClip(data []byte, at time.Duration) ([]byte, previewNeed, error) {
+func (h *previewHead) matroskaFrame(data []byte, at time.Duration) (previewFrame, previewNeed, error) {
 	cluster, ok, err := previewElementAt(data, 0, math.MaxInt64)
 	if err != nil || ok && cluster.id != ebmlIDCluster {
-		return nil, previewNeed{}, errPreviewLayout
+		return previewFrame{}, previewNeed{}, errPreviewLayout
 	}
 	if !ok {
-		return nil, previewNeed{}, nil
+		return previewFrame{}, previewNeed{}, nil
 	}
 	have := int64(len(data))
 	var base uint64
 	for pos := cluster.start; pos < cluster.end; {
 		e, ok, err := previewElementAt(data, pos, cluster.end)
 		if !ok {
-			return nil, previewNeed{end: pos}, err
+			return previewFrame{}, previewNeed{end: pos}, err
 		}
 		block := e
 		reference := false
 		switch e.id {
 		case ebmlIDCluster, ebmlIDCues:
-			return nil, previewNeed{}, errPreviewLayout // the end of a cluster without a size
+			return previewFrame{}, previewNeed{}, errPreviewLayout // the end of a cluster without a size
 		case 0xe7: // Timestamp
 			if e.end > have {
-				return nil, previewNeed{end: e.end}, nil
+				return previewFrame{}, previewNeed{end: e.end}, nil
 			}
 			base = ebmlUint(data[e.start:e.end])
 			pos = e.end
@@ -414,7 +453,7 @@ func (h *previewHead) matroskaClip(data []byte, at time.Duration) ([]byte, previ
 		case 0xa3: // SimpleBlock
 		case 0xa0: // BlockGroup
 			if block, reference, ok, err = matroskaGroupBlock(data, e); !ok {
-				return nil, previewNeed{end: pos}, err
+				return previewFrame{}, previewNeed{end: pos}, err
 			}
 		default:
 			pos = e.end
@@ -422,11 +461,11 @@ func (h *previewHead) matroskaClip(data []byte, at time.Duration) ([]byte, previ
 		}
 		// A block starts with its track number, time and flags.
 		if have < min(block.start+11, block.end) {
-			return nil, previewNeed{end: pos}, nil
+			return previewFrame{}, previewNeed{end: pos}, nil
 		}
 		track, n, err := vint(data[block.start:], false)
 		if err != nil || block.end-block.start < int64(n)+4 {
-			return nil, previewNeed{}, errPreviewLayout
+			return previewFrame{}, previewNeed{}, errPreviewLayout
 		}
 		stamp := block.start + int64(n)
 		ticks := int64(base) + int64(int16(binary.BigEndian.Uint16(data[stamp:])))
@@ -439,21 +478,11 @@ func (h *previewHead) matroskaClip(data []byte, at time.Duration) ([]byte, previ
 			continue
 		}
 		if e.end > have {
-			return nil, previewNeed{end: e.end, exact: true}, nil
+			return previewFrame{}, previewNeed{end: e.end, exact: true}, nil
 		}
-		// The clip's only frame stands at time zero.
-		body := int64(3) + e.end - pos
-		clip := make([]byte, 0, int64(len(h.raw))+12+body)
-		clip = append(clip, h.raw...)
-		clip = binary.BigEndian.AppendUint32(clip, ebmlIDCluster)
-		clip = binary.BigEndian.AppendUint64(clip, 1<<56|uint64(body))
-		clip = append(clip, 0xe7, 0x81, 0)
-		stamp += int64(len(clip)) - pos
-		clip = append(clip, data[pos:e.end]...)
-		clip[stamp], clip[stamp+1] = 0, 0
-		return clip, previewNeed{end: e.end, exact: true}, nil
+		return previewFrame{pos, e.end, stamp}, previewNeed{end: e.end, exact: true}, nil
 	}
-	return nil, previewNeed{}, errPreviewLayout
+	return previewFrame{}, previewNeed{}, errPreviewLayout
 }
 
 // matroskaGroupBlock finds the block of a group and whether it refers to
@@ -558,34 +587,34 @@ func (h *previewHead) readMoov(moov []byte) error {
 	return nil
 }
 
-// mp4Clip takes the first video sample out of the fragment at the start of
+// mp4Frame finds the first video sample in the fragment at the start of
 // data. Sample positions count from the fragment, so it can follow the head
 // as it is.
-func (h *previewHead) mp4Clip(data []byte) ([]byte, previewNeed, error) {
+func (h *previewHead) mp4Frame(data []byte) (previewFrame, previewNeed, error) {
 	pos := int64(0)
 	kind, start, end, ok, err := previewBoxAt(data, pos)
 	for ok && kind != "moof" {
 		if kind == "mdat" {
-			return nil, previewNeed{}, errPreviewLayout
+			return previewFrame{}, previewNeed{}, errPreviewLayout
 		}
 		pos = end
 		kind, start, end, ok, err = previewBoxAt(data, pos)
 	}
 	if !ok {
-		return nil, previewNeed{end: pos}, err
+		return previewFrame{}, previewNeed{end: pos}, err
 	}
 	if end > int64(len(data)) {
-		return nil, previewNeed{end: end}, nil
+		return previewFrame{}, previewNeed{end: end}, nil
 	}
 	offset, size, ok := h.firstSample(data[start:end])
 	if !ok || pos+offset < end {
-		return nil, previewNeed{}, errPreviewLayout
+		return previewFrame{}, previewNeed{}, errPreviewLayout
 	}
 	need := previewNeed{end: pos + offset + int64(size), exact: true}
 	if need.end > int64(len(data)) {
-		return nil, need, nil
+		return previewFrame{}, need, nil
 	}
-	return slices.Concat(h.raw, data[pos:need.end]), need, nil
+	return previewFrame{start: pos, end: need.end}, need, nil
 }
 
 // firstSample returns where the video track's first sample stands, from the

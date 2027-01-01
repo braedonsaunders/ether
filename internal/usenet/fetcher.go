@@ -198,14 +198,16 @@ type Fetcher struct {
 
 	bodyLogSeq atomic.Uint64
 
-	mu      sync.RWMutex
-	pools   []*pool // every enabled provider, in config order
-	scope   string  // ProviderScope of pools
-	sockets socketBudget
-	retired []*pool   // removed pools with article windows still finishing
-	tiers   [][]*pool // try order
-	changed chan struct{}
-	closed  bool
+	mu    sync.RWMutex
+	pools []*pool // every enabled provider, in config order
+	// configured is every provider, also those that are switched off.
+	configured []config.UsenetProvider
+	scope      string // ProviderScope of pools
+	sockets    socketBudget
+	retired    []*pool   // removed pools with article windows still finishing
+	tiers      [][]*pool // try order
+	changed    chan struct{}
+	closed     bool
 	// share maps a provider's configured connections to this node's part
 	// of them (clustered); nil uses every configured connection.
 	share   func(configured int) int
@@ -260,13 +262,10 @@ func (f *Fetcher) Redial() {
 		return
 	}
 	f.dialGen++
-	cfgs := make([]config.UsenetProvider, len(f.pools))
-	for i, p := range f.pools {
-		cfgs[i] = p.saved
-	}
-	retired := f.replacePoolsLocked(cfgs)
+	retired := f.replacePoolsLocked(f.configured)
+	enabled := len(f.pools)
 	f.mu.Unlock()
-	f.finishUpdate(retired, len(cfgs))
+	f.finishUpdate(retired, enabled)
 }
 
 // UpdateConfig applies an edited Usenet config: the provider list (see
@@ -333,6 +332,7 @@ func (f *Fetcher) Update(providers []config.UsenetProvider) {
 // mode. Retired pools are closed after releasing mu.
 func (f *Fetcher) replacePoolsLocked(providers []config.UsenetProvider) []*pool {
 	old := f.pools
+	f.configured = slices.Clone(providers)
 	var next, created []*pool
 	reused := make(map[*pool]bool)
 	others := slices.ContainsFunc(providers, func(cfg config.UsenetProvider) bool {

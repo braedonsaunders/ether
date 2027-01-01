@@ -432,3 +432,76 @@ func TestHeldSampleHasNoWayToTheSource(t *testing.T) {
 		t.Errorf("asked the source for %v", asked)
 	}
 }
+
+func TestHeldPreviewFrameLength(t *testing.T) {
+	for _, size := range []int{3 * (1 << 20) / 10, 3 << 19, 5 << 20} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			frame := testCluster(0, testSimpleBlock(testVideo, 0, testKey, size))
+			file := make([]byte, 8<<20)
+			const off = 4096
+			copy(file[off:], frame)
+			src := &heldReadSource{previewReadSource: &previewReadSource{Reader: bytes.NewReader(file)}}
+			m, s, _ := previewTestPlay(time.Unix(10000, 0))
+			g := s.cur
+			g.src = src
+			g.setIndex([]IndexPoint{{Offset: off}}, core.KeyframeIndexMKVCues)
+			head, err := parseMatroskaPreviewHead(testPreviewHead(), indexedHeaderLimit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			g.preview.head.Store(head)
+			// With the whole span here, read only the prefix and any
+			// necessary tail. Then start over with just the prefix.
+			src.set([]mp4Range{{0, int64(len(file))}}, nil)
+			if _, done, err := m.HeldPreviewInput(t.Context(), previewTestInput, 0); err != nil {
+				t.Fatal(err)
+			} else {
+				done()
+			}
+			want := []mp4Range{{off, off + previewSpanFirst}}
+			if size > previewSpanFirst {
+				want = append(want, mp4Range{off + previewSpanFirst, off + int64(len(frame))})
+			}
+			if !slices.Equal(src.fromHere, want) {
+				t.Fatalf("read %v, want %v", src.fromHere, want)
+			}
+			g.preview.held = nil
+			src.set([]mp4Range{{0, off + previewSpanFirst}}, nil)
+			held, _ := m.HeldPreviews(previewTestInput)
+			if held == nil || !held(0) {
+				t.Fatal("first MiB did not admit a look")
+			}
+			read := func() error {
+				_, closeInput, err := m.HeldPreviewInput(t.Context(), previewTestInput, 0)
+				if err == nil {
+					closeInput()
+				}
+				return err
+			}
+			err = read()
+			if size > previewSpanFirst {
+				if !errors.Is(err, core.ErrNotAvailable) || held(0) {
+					t.Fatalf("short frame: %v, still held %t", err, held(0))
+				}
+				src.set([]mp4Range{{0, off + int64(len(frame))}}, nil)
+				if !held(0) {
+					t.Fatal("the rest of the frame is here")
+				}
+				err = read()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			end := int64(off)
+			for _, r := range src.fromHere {
+				if r.start != end {
+					t.Fatalf("read overlap or gap %v", src.fromHere)
+				}
+				end = r.end
+			}
+			if end != off+int64(max(len(frame), previewSpanFirst)) || len(src.asked) > 0 {
+				t.Errorf("held %v, asked %v", src.fromHere, src.asked)
+			}
+		})
+	}
+}

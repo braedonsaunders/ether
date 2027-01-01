@@ -376,6 +376,7 @@ func (t *Thumbnails) updatePreviewDurationLocked(key string, entry *thumbEntry, 
 		if at >= duration {
 			delete(entry.frames, at)
 			delete(entry.ahead.pending, at)
+			delete(entry.ahead.rough, at)
 			entry.bytes -= int64(len(frame))
 		}
 	}
@@ -535,7 +536,7 @@ func (t *Thumbnails) TrickplayFrame(releaseID string, at time.Duration) ([]byte,
 	if e.local {
 		slot := at - at%t.interval
 		frame := e.frames[slot]
-		if len(frame) == 0 && e.storedLoaded && slot+t.interval >= e.duration {
+		if len(frame) == 0 && e.storedLoaded && slot+t.interval >= e.duration && !e.ahead.rough[slot-t.interval] {
 			// A stored index can end one frame short of the video. A gap in the
 			// middle is extracted instead.
 			frame = e.frames[slot-t.interval]
@@ -634,16 +635,27 @@ func (t *Thumbnails) TrickplaySheetSnapshot(releaseID string, duration time.Dura
 	t.touchLocked(e)
 	cells := make([][]byte, slotCount)
 	fallback, drawn := false, false
+	waiting := false
+	var rough []bool
 	for i := 0; i < slotCount; i++ {
+		at := time.Duration(startSlot+i) * t.interval
 		if raw := e.realFrameLocked(startSlot + i); len(raw) > 0 {
 			cells[i] = raw
-			drawn = true
+			if e.ahead.rough[at] {
+				if rough == nil {
+					rough = make([]bool, slotCount)
+				}
+				rough[i] = true
+			} else {
+				drawn = true
+			}
 			continue
 		}
 		fallback = true
+		waiting = waiting || at < e.duration && !e.failedSlots[at]
 		if t.demand {
-			at := time.Duration(startSlot+i) * t.interval
-			if raw := e.frames[at-at%core.TrickplayCoarseInterval]; len(raw) > 0 {
+			minute := at - at%core.TrickplayCoarseInterval
+			if raw := e.frames[minute]; len(raw) > 0 && !e.ahead.rough[minute] {
 				cells[i] = raw
 				drawn = true
 				continue
@@ -654,6 +666,8 @@ func (t *Thumbnails) TrickplaySheetSnapshot(releaseID string, duration time.Dura
 			drawn = true
 		}
 	}
+	// Rough frames alone make a sheet only when nothing else is to come.
+	drawn = drawn || rough != nil && !waiting
 	var nearest []byte
 	if t.demand && !drawn {
 		middle := time.Duration(startSlot+slotCount/2) * t.interval
@@ -675,6 +689,7 @@ func (t *Thumbnails) TrickplaySheetSnapshot(releaseID string, duration time.Dura
 		},
 		NearestJPEG: nearest,
 		Cells:       cells,
+		Rough:       rough,
 		Fallback:    fallback,
 		Drawn:       drawn,
 	}, true

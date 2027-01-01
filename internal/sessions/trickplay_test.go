@@ -689,3 +689,246 @@ func TestRepeatedPreviewProgressDoesNotCopyTheIndex(t *testing.T) {
 	raw.ensured = nil // the provider forgot the follow, e.g. after a settings change
 	report(1, 1)
 }
+
+type ownPreviewPlayback struct {
+	*previewProgressPlayback
+	local context.Context
+}
+
+func (p ownPreviewPlayback) LocalPreviewLifetime(string) context.Context { return p.local }
+
+type ownTrickplay struct {
+	aheadTrickplay
+	key string
+}
+
+func (m *ownTrickplay) TrickplayAheadOwn(string) string { return m.key }
+
+// unreachableFile is a local file on a mount that hangs.
+type unreachableFile struct {
+	core.MediaSource
+	t *testing.T
+}
+
+func (s unreachableFile) LocalFile() *os.File {
+	s.t.Error("a report of the play looked at the file")
+	return nil
+}
+func (unreachableFile) ReleaseID() string { return "first" }
+
+// A local file is followed with the key that the provider gives, and no report
+// touches the file or its path: they would hang with the mount, and the next
+// episode with them.
+func TestPreviewsAheadFollowOwnFiles(t *testing.T) {
+	p := ownPreviewPlayback{&previewProgressPlayback{input: "fixture/first",
+		fakePlayback: &fakePlayback{sessions: map[string]*core.PlaySession{"play": {ID: "play", Source: unreachableFile{t: t},
+			Resolution: &core.Resolution{Release: core.Release{ID: "first"}}, Info: core.MediaInfo{Duration: time.Hour}}}}}, t.Context()}
+	raw := &ownTrickplay{aheadTrickplay: aheadTrickplay{on: true}}
+	owner := trickplay.New(raw)
+	defer owner.Close()
+	s := &brokerSession{public: frontend.Session{ID: "s"}, playID: "play", sourcePinned: true, sourceETag: "pinned"}
+	b := &Broker{deps: BrokerDeps{Playback: p, Trickplay: owner.Borrow()}, sessions: map[string]*brokerSession{"s": s}}
+	b.followTrickplay(t.Context(), s, time.Minute)
+	if len(raw.ensured) != 0 {
+		t.Fatalf("followed without a key: %+v", raw.ensured)
+	}
+	raw.key = core.LocalTrickplayCachePrefix + "film"
+	for range 2 {
+		b.followTrickplay(t.Context(), s, time.Minute)
+	}
+	if len(raw.ensured) != 1 || raw.ensured[0].ReleaseID != raw.key || raw.ensured[0].LocalLifetime == nil || raw.ensured[0].AvailableUntil != time.Minute || !raw.ensured[0].Current() {
+		t.Fatalf("reports: %+v", raw.ensured)
+	}
+	p.input = "fixture/second"
+	if raw.ensured[0].Current() {
+		t.Error("the file of an earlier source still counts")
+	}
+}
+
+type roughSheet struct {
+	pendingSheetTrickplay
+	drawn bool
+}
+
+func (p *roughSheet) TrickplaySheetSnapshot(_ string, _ time.Duration, _, count int) (core.TrickplaySheetSnapshot, bool) {
+	cells := make([][]byte, count)
+	cells[6] = p.jpeg
+	return core.TrickplaySheetSnapshot{State: core.TrickplayState{SampleJPEG: p.jpeg}, Cells: cells, Fallback: true, Drawn: p.drawn}, true
+}
+
+// A sheet with only pictures made ahead from a local file answers whoever
+// points at one of them or asks for what is there. Anybody else waits for the
+// sheet to be made.
+func TestSheetOfRoughPictures(t *testing.T) {
+	viewer := &core.Viewer{ID: 7}
+	device := core.Device{ID: "phone"}
+	raw := &roughSheet{pendingSheetTrickplay: pendingSheetTrickplay{jpeg: tinyJPEG(t)}}
+	play := &core.PlaySession{ID: "play", Resolution: &core.Resolution{Release: core.Release{ID: "film"}}, Info: core.MediaInfo{Duration: time.Hour}}
+	b := &Broker{
+		deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Trickplay: raw, Now: time.Now,
+			Playback:     &fakePlayback{sessions: map[string]*core.PlaySession{"play": play}},
+			ActiveViewer: func(context.Context, int64) (*core.Viewer, error) { return viewer, nil },
+			Lookup: func(context.Context, *core.Viewer, core.Device, core.RatingKey) (*core.Title, error) {
+				return &core.Title{Key: 5}, nil
+			}},
+		sessions: map[string]*brokerSession{"s": {grant: "grant", playID: "play",
+			public: frontend.Session{ID: "s", ViewerID: 7, Item: 5, Protocol: "vela", Device: device}}},
+	}
+	for _, tc := range []struct {
+		name  string
+		made  bool
+		slot  int
+		drawn bool
+		want  error
+	}{
+		{"nobody points", false, -1, false, core.ErrNotAvailable},
+		{"at another mark", false, 7, false, core.ErrNotAvailable},
+		{"at this mark", false, 6, false, nil},
+		{"what is there", true, -1, false, nil},
+		{"drawn", false, -1, true, nil},
+	} {
+		raw.drawn = tc.drawn
+		_, err := b.SessionTrickplaySheet(t.Context(), frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "vela"}, "s", 0, 0, tc.made, tc.slot, nil)
+		if !errors.Is(err, tc.want) {
+			t.Errorf("%s: %v, want %v", tc.name, err, tc.want)
+		}
+	}
+}
+
+// pointedAtFile hangs in the second look at the file.
+type pointedAtFile struct {
+	core.MediaSource
+	file             *os.File
+	looks            atomic.Int32
+	entered, release chan struct{}
+}
+
+func (*pointedAtFile) ReleaseID() string { return "first" }
+func (s *pointedAtFile) LocalFile() *os.File {
+	if s.looks.Add(1) == 2 {
+		close(s.entered)
+		<-s.release
+	}
+	return s.file
+}
+
+// Whoever points looks at the file before the session's holder is taken, never
+// with it: a mount that hangs would keep the session from ending, and the
+// timeline worker, which serves every viewer, from following it.
+func TestPointingLooksAtTheFileWithoutTheHolder(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "film")
+	if err := os.WriteFile(path, []byte("film"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	src := &pointedAtFile{file: file, entered: make(chan struct{}), release: make(chan struct{})}
+	p := ownPreviewPlayback{&previewProgressPlayback{input: "fixture/first",
+		fakePlayback: &fakePlayback{sessions: map[string]*core.PlaySession{"play": {ID: "play", Source: src,
+			Resolution: &core.Resolution{Release: core.Release{ID: "first"}}, Info: core.MediaInfo{Duration: time.Hour}}}}}, t.Context()}
+	raw := &ownTrickplay{aheadTrickplay: aheadTrickplay{on: true}, key: core.LocalTrickplayCachePrefix + "film"}
+	owner := trickplay.New(raw)
+	defer owner.Close()
+	s := &brokerSession{public: frontend.Session{ID: "s"}, playID: "play"}
+	b := &Broker{deps: BrokerDeps{Playback: p, Trickplay: owner.Borrow()}, sessions: map[string]*brokerSession{"s": s}}
+	pointed := make(chan struct{})
+	go func() {
+		defer close(pointed)
+		b.ensureTrickplay(t.Context(), s, 0, core.TrickplayRequest{Coarse: true})
+	}()
+	select {
+	case <-src.entered:
+		t.Error("looked at the file with the holder taken")
+	case <-pointed:
+	}
+	close(src.release)
+	<-pointed
+	b.followTrickplay(t.Context(), s, time.Minute)
+	if len(raw.ensured) != 2 || raw.ensured[0].Request == nil || raw.ensured[1].Request != nil {
+		t.Errorf("a pointing and a report: %+v", raw.ensured)
+	}
+}
+
+// Findroid gets a picture in every cell, never a black one. A rough picture
+// stands only in its own cell and in the padding. Without any other the sheet
+// has failed, and the app shows artwork.
+func TestFindroidSheetKeepsRoughPicturesInPlace(t *testing.T) {
+	picture := func(shade uint8) []byte {
+		img := image.NewGray(image.Rect(0, 0, core.TrickplayDefaultWidth, core.TrickplayPreviewHeight))
+		for i := range img.Pix {
+			img.Pix[i] = shade
+		}
+		var out bytes.Buffer
+		if err := jpeg.Encode(&out, img, nil); err != nil {
+			t.Fatal(err)
+		}
+		return out.Bytes()
+	}
+	rough, exact := picture(250), picture(120)
+	viewer := &core.Viewer{ID: 7}
+	device := core.Device{ID: "phone", Client: "Findroid"}
+	play := &core.PlaySession{ID: "play", Resolution: &core.Resolution{Release: core.Release{ID: "film"}}, Info: core.MediaInfo{Duration: time.Hour}}
+	raw := &findroidRough{pendingSheetTrickplay: pendingSheetTrickplay{jpeg: rough}, exact: exact}
+	b := &Broker{
+		deps: BrokerDeps{SurfacePolicy: testSessionPolicy, Trickplay: raw, Now: time.Now,
+			Playback:     &fakePlayback{sessions: map[string]*core.PlaySession{"play": play}},
+			ActiveViewer: func(context.Context, int64) (*core.Viewer, error) { return viewer, nil },
+			Lookup: func(context.Context, *core.Viewer, core.Device, core.RatingKey) (*core.Title, error) {
+				return &core.Title{Key: 5}, nil
+			}},
+		sessions: map[string]*brokerSession{"s": {playID: "play",
+			public: frontend.Session{ID: "s", ViewerID: 7, Item: 5, Protocol: "jellyfin", Device: device}}},
+	}
+	offer := frontend.FindroidSheetOffer(frontend.TrickplayOffer{Width: core.TrickplayDefaultWidth})
+	for _, tc := range []struct {
+		name     string
+		duration time.Duration
+		exact    int // the cell of an exact picture
+		bright   func(cell int) bool
+	}{
+		{"one exact picture", time.Hour, 5, func(cell int) bool { return cell == 0 }},
+		{"only the padding is missing", 5 * time.Second, -1, func(int) bool { return true }},
+		{"nothing for the other moments", time.Hour, -1, nil},
+	} {
+		play.Info.Duration, raw.at = tc.duration, tc.exact
+		body, err := b.TrickplaySheet(t.Context(), frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "jellyfin"}, 5, 0)
+		if tc.bright == nil {
+			if !errors.Is(err, frontend.ErrSeekPreviewFailed) {
+				t.Errorf("%s: %v", tc.name, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		sheet, err := jpeg.Decode(bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for cell := range offer.Columns * offer.Rows {
+			width, height := sheet.Bounds().Dx()/offer.Columns, sheet.Bounds().Dy()/offer.Rows
+			shade, _, _, _ := sheet.At(cell%offer.Columns*width+width/2, cell/offer.Columns*height+height/2).RGBA()
+			if bright := shade>>8 > 200; bright != tc.bright(cell) || shade>>8 < 60 {
+				t.Errorf("%s: cell %d has shade %d", tc.name, cell, shade>>8)
+			}
+		}
+	}
+}
+
+type findroidRough struct {
+	pendingSheetTrickplay
+	exact []byte
+	at    int
+}
+
+func (p *findroidRough) TrickplaySheetSnapshot(_ string, _ time.Duration, _, count int) (core.TrickplaySheetSnapshot, bool) {
+	cells, rough := make([][]byte, count), make([]bool, count)
+	cells[0], rough[0] = p.jpeg, true
+	if p.at >= 0 {
+		cells[p.at] = p.exact
+	}
+	return core.TrickplaySheetSnapshot{State: core.TrickplayState{SampleJPEG: p.jpeg}, Cells: cells, Rough: rough, Fallback: true, Drawn: true}, true
+}

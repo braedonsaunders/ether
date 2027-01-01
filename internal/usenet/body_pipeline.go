@@ -1049,7 +1049,7 @@ func (p *pool) startBodyWorkersLocked() {
 func (p *pool) hasBodyWork() bool {
 	p.bodyMu.Lock()
 	defer p.bodyMu.Unlock()
-	return len(p.bodyFlights) > 0 || p.bodyWorkers[0]+p.bodyWorkers[1]+p.bodyWorkers[2] > 0
+	return len(p.bodyFlights) > 0 || p.bodyWorkers[0]+p.bodyWorkers[1]+p.bodyWorkers[2] > 0 || p.sem.previewOut()
 }
 
 func (p *pool) cancelBodies() {

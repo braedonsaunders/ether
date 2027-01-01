@@ -45,6 +45,8 @@ type socketBudget struct {
 
 	bodyMu   sync.Mutex
 	bodyWake chan struct{}
+
+	previews previewReads
 }
 
 func (b *socketBudget) bodyCapacityWake() <-chan struct{} {

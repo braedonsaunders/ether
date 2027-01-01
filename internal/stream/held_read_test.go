@@ -314,7 +314,8 @@ func TestHeldReadInArchives(t *testing.T) {
 		disk := openCache(t, 1<<30)
 		c := heldCheck{t, disk, f, openSource(t, quietEngine(t, f, disk), "7z", doc).(*source), readFixture(t, "7z-crypto/video.mkv")}
 		c.fetch(0, 5000)
-		c.held("an encrypted archive", 0, 5000, 0)
+		waitFor(t, "articles on disk", func() bool { return c.src.HeldFrom(0, 5000) == 5000 }) // written after the read
+		c.held("an encrypted archive", 0, 5000, 5000)
 	})
 }
 
@@ -373,6 +374,9 @@ func TestHeldReadWhileAnArchiveIsResolved(t *testing.T) {
 	for range 50_000 {
 		if got := p.heldPieces(1_200_000, 1_300_000); len(got) != 0 && !slices.Equal(got, want) {
 			t.Fatalf("a guess or a marker was taken for the video: %+v, want %+v", got, want)
+		}
+		if got, _, _ := p.previewPieces(1_200_000, 1_300_000); len(got) != 0 && !slices.Equal(got, want) {
+			t.Fatalf("for a preview: %+v, want %+v", got, want)
 		}
 	}
 }

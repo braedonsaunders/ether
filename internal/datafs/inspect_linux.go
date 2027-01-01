@@ -47,14 +47,6 @@ var networkMagic = map[uint64]string{
 	0x564c:     "ncpfs",
 }
 
-// Local mount type names. Names win over the magic: FUSE shares one magic
-// for local (fuseblk) and remote (sshfs) filesystems.
-var localName = map[string]bool{
-	"ext2": true, "ext3": true, "ext4": true, "xfs": true, "btrfs": true, "tmpfs": true, "ramfs": true,
-	"overlay": true, "zfs": true, "f2fs": true, "bcachefs": true, "ntfs3": true, "jfs": true,
-	"reiserfs": true, "nilfs2": true,
-}
-
 func statMagic(dir string) (uint64, error) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(dir, &st); err != nil {

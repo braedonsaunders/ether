@@ -109,6 +109,31 @@ func TestArrStreamArticlePrefix(t *testing.T) {
 	}
 }
 
+type arrCountedMedia struct {
+	media
+	now, reads, wrong int
+}
+
+func (m *arrCountedMedia) CountDownload() (done func()) { m.now++; return func() { m.now-- } }
+func (m *arrCountedMedia) ReadAt(p []byte, off int64) (int, error) {
+	m.reads++
+	if m.now != 1 {
+		m.wrong++
+	}
+	return m.media.ReadAt(p, off)
+}
+
+// The source knows of the download for as long as it lasts.
+func TestArrStreamIsADownload(t *testing.T) {
+	src := &arrCountedMedia{media: media{strings.NewReader("0123456789abcdef")}}
+	h := Handler{Backend: arrPrefixBackend{src: src}}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, Prefix+"home/stream/grab/0?token="+StreamToken("stream-secret", "grab", "0"), nil))
+	if rec.Code != http.StatusOK || src.reads == 0 || src.wrong != 0 || src.now != 0 {
+		t.Errorf("status %d, %d of %d reads not counted, %d downloads left", rec.Code, src.wrong, src.reads, src.now)
+	}
+}
+
 func TestArrStreamCorruptPrefixAbortsHTTPBody(t *testing.T) {
 	src := &arrPrefixMedia{
 		media:   media{strings.NewReader("0123456789abcdef")},

@@ -107,6 +107,35 @@ func TestFilesBehindAnAllowedLinkFolderOpen(t *testing.T) {
 				return src, src, err
 			})
 		},
+		"previews": func() error {
+			// The request that opened the film is over when previews begin.
+			request, over := context.WithCancel(ctx)
+			defer over()
+			src, err := s.OpenSourceGUID(request, rel.GUID, rel.ID)
+			if err != nil {
+				return err
+			}
+			defer src.Close()
+			over()
+			local, ok := src.(core.LocalPreviewSource)
+			if !ok {
+				t.Fatalf("%T has no handle for previews", src)
+			}
+			var file *os.File
+			if err := read(func() (io.ReaderAt, io.Closer, error) {
+				file, err = local.LocalPreviewFile()
+				return file, src, err // closing the film closes this one too
+			}); err != nil {
+				return err
+			}
+			if file == local.LocalFile() {
+				t.Error("previews share the play's handle")
+			}
+			if _, err := file.ReadAt(make([]byte, 1), 0); err == nil {
+				t.Error("the handle stays open after the play")
+			}
+			return nil
+		},
 		"indexed release": func() error { return s.CheckIndexedRelease(ctx, rel.GUID, rel.ID) },
 		"file": func() error {
 			return read(func() (io.ReaderAt, io.Closer, error) {

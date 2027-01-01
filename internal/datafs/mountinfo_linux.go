@@ -26,19 +26,26 @@ type Mount struct {
 	Type   string
 	Source string
 	Root   string
+	Server string // for NFS the address that the kernel talks to
 }
 
 // InspectMount uses the open directory to identify the visible mount even
 // when several mounts are stacked at the same path.
 func InspectMount(dir *os.File) (Info, Mount, error) {
 	var st unix.Statfs_t
-	if err := unix.Fstatfs(int(dir.Fd()), &st); err != nil {
-		return Info{}, Mount{}, err
-	}
 	var mountID uint64
-	var sx unix.Statx_t
-	if err := unix.Statx(int(dir.Fd()), "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID, &sx); err == nil && sx.Mask&unix.STATX_MNT_ID != 0 {
-		mountID = sx.Mnt_id
+	err := withHandle(dir, func(fd uintptr) error {
+		if err := unix.Fstatfs(int(fd), &st); err != nil {
+			return err
+		}
+		var sx unix.Statx_t
+		if err := unix.Statx(int(fd), "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID, &sx); err == nil && sx.Mask&unix.STATX_MNT_ID != 0 {
+			mountID = sx.Mnt_id
+		}
+		return nil
+	})
+	if err != nil {
+		return Info{}, Mount{}, err
 	}
 	mount := mountAt(dir.Name(), mountID)
 	magic := uint64(st.Type) & 0xffffffff
@@ -82,7 +89,7 @@ func mountAt(dir string, id uint64) Mount {
 		}
 		if mountID != "" {
 			if fields[0] == mountID {
-				return Mount{after[0], unescapeMountinfo(after[1]), unescapeMountinfo(fields[3])}
+				return mountOf(fields, after)
 			}
 			continue
 		}
@@ -92,7 +99,19 @@ func mountAt(dir string, id uint64) Mount {
 		}
 		if len(mnt) >= best {
 			best = len(mnt)
-			mount = Mount{after[0], unescapeMountinfo(after[1]), unescapeMountinfo(fields[3])}
+			mount = mountOf(fields, after)
+		}
+	}
+	return mount
+}
+
+func mountOf(fields, after []string) Mount {
+	mount := Mount{Type: after[0], Source: unescapeMountinfo(after[1]), Root: unescapeMountinfo(fields[3])}
+	if len(after) > 2 && strings.HasPrefix(mount.Type, "nfs") {
+		for option := range strings.SplitSeq(after[2], ",") {
+			if addr, ok := strings.CutPrefix(option, "addr="); ok {
+				mount.Server = addr
+			}
 		}
 	}
 	return mount

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
@@ -12,11 +13,13 @@ import (
 
 const plexHashBlock = 64 << 10
 
+var errNoPlexBundle = errors.New("file is too small for a preview bundle")
+
 // plexMediaHash is the name Plex gives a media file's bundle: the file size
 // and the SHA-1 of its first and last 64 KiB, hashed together.
 func plexMediaHash(r io.ReaderAt, size int64) (string, error) {
 	if size < plexHashBlock {
-		return "", errors.New("file is too small for a preview bundle")
+		return "", errNoPlexBundle
 	}
 	signature := strconv.FormatInt(size, 10)
 	block := make([]byte, plexHashBlock)
@@ -44,12 +47,33 @@ func (a *App) storedPreview(input string) string {
 		if err != nil {
 			return
 		}
-		hash, err := plexMediaHash(file, info.Size())
-		if err != nil {
+		if path, err = plexPreviewPath(root, file, info.Size()); err != nil {
 			a.log.Debug("stored seek previews unavailable", "err", err)
-			return
 		}
-		path = filepath.Join(root, "localhost", hash[:1], hash[1:]+".bundle", "Contents", "Indexes", "index-sd.bif")
 	})
 	return path
+}
+
+// storedPreviewAhead asks the same for a preview that nobody waits for.
+func (a *App) storedPreviewAhead(ctx context.Context, input string) (string, error) {
+	root := a.cfg.Read().Transcode.PlexMediaDir
+	if root == "" {
+		return "", nil
+	}
+	var path string
+	err := a.playback.ReadOwnPreviewFile(ctx, input, func(film io.ReaderAt, size int64) (err error) {
+		if path, err = plexPreviewPath(root, film, size); errors.Is(err, errNoPlexBundle) {
+			err = nil
+		}
+		return err
+	})
+	return path, err
+}
+
+func plexPreviewPath(root string, film io.ReaderAt, size int64) (string, error) {
+	hash, err := plexMediaHash(film, size)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(root, "localhost", hash[:1], hash[1:]+".bundle", "Contents", "Indexes", "index-sd.bif"), nil
 }

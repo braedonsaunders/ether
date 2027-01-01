@@ -315,7 +315,11 @@ func wrapKindMediaSource(media *frontend.KindMedia, releaseID string) core.Media
 	case hasDR:
 		return &kindMediaSourceRetrier{kindMediaSource: base, dr: dr}
 	case hasSD:
-		return &kindMediaSourceDelivery{kindMediaSource: base, sd: sd}
+		delivery := &kindMediaSourceDelivery{kindMediaSource: base, sd: sd}
+		if src, ok := inner.(core.PreviewSource); ok && src.PreviewService() == core.PlaybackSourceUsenet {
+			return &kindMediaSourceUsenet{kindMediaSourceDelivery: delivery, src: src}
+		}
+		return delivery
 	case hasDU:
 		return &kindMediaSourceDirect{kindMediaSource: base, du: du}
 	default:
@@ -431,6 +435,23 @@ func (k *kindMediaSource) ReadHeldAtContext(ctx context.Context, p []byte, off i
 		return hr.ReadHeldAtContext(ctx, p, off)
 	}
 	return 0, core.ErrNotAvailable
+}
+func (k *kindMediaSource) PreviewService() string {
+	if src, ok := k.inner.(core.PreviewServiceReporter); ok {
+		return src.PreviewService()
+	}
+	return ""
+}
+func (k *kindMediaSource) CountDownload() (done func()) {
+	if c, ok := k.inner.(core.DownloadCounter); ok {
+		return c.CountDownload()
+	}
+	return func() {}
+}
+func (k *kindMediaSource) DeliveredToPlay(off, length int64) {
+	if pf, ok := k.inner.(core.PreviewDelivery); ok {
+		pf.DeliveredToPlay(off, length)
+	}
 }
 func (k *kindMediaSource) BufferedAhead() int64 {
 	if bs, ok := k.inner.(core.BufferedSource); ok {
@@ -566,6 +587,20 @@ type kindMediaSourceDelivery struct {
 
 func (k *kindMediaSourceDelivery) SourceDelivery() core.SourceDelivery {
 	return k.sd.SourceDelivery()
+}
+
+// kindMediaSourceUsenet is a core.PreviewSource. Loading ahead for thumbnails is not
+// offered for the debrid titles of plugins, so no other wrapper is one.
+type kindMediaSourceUsenet struct {
+	*kindMediaSourceDelivery
+	src core.PreviewSource
+}
+
+func (k *kindMediaSourceUsenet) FillPreview(ctx context.Context, off, length int64) (core.PreviewCost, error) {
+	return k.src.FillPreview(ctx, off, length)
+}
+func (k *kindMediaSourceUsenet) PreviewReserve(from, end int64) bool {
+	return k.src.PreviewReserve(from, end)
 }
 
 type kindMediaSourceDirect struct {

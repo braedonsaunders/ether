@@ -2,6 +2,9 @@ package app
 
 import (
 	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -21,5 +24,27 @@ func TestPlexMediaHash(t *testing.T) {
 	}
 	if _, err := plexMediaHash(bytes.NewReader(data[:100]), 100); err == nil {
 		t.Fatal("a file smaller than one block was hashed")
+	}
+}
+
+// A film too small for a bundle is told apart from one that can't be read:
+// only the second ends thumbnails ahead of time for the play.
+func TestPlexPreviewPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "film")
+	if err := os.WriteFile(path, make([]byte, 3*plexHashBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	hash, _ := plexMediaHash(file, 3*plexHashBlock)
+	want := filepath.Join("plex", "localhost", hash[:1], hash[1:]+".bundle", "Contents", "Indexes", "index-sd.bif")
+	if got, err := plexPreviewPath("plex", file, 3*plexHashBlock); err != nil || got != want {
+		t.Errorf("%q, %v", got, err)
+	}
+	if _, err := plexPreviewPath("plex", file, 100); !errors.Is(err, errNoPlexBundle) {
+		t.Errorf("a small file: %v", err)
 	}
 }

@@ -1063,10 +1063,14 @@ progresses. There are two ways:
 
 - When someone drags the seek bar, Ether makes the ones they look at.
 - **Thumbnails ahead of time** makes one for every 10 seconds before anyone
-  seeks, for the parts of the video that have already loaded. It never downloads
-  anything for them. For a 4K film on a server without a graphics chip that
-  takes about 3 % of one processor core. Playing, converting and thumbnails that
-  someone waits for always go first. It is on unless you switch it off under
+  seeks, for the parts of the video that have already loaded. For titles from a
+  debrid service it also loads small pieces of the rest while the title plays
+  smoothly, so that in time every minute has one. It starts after two minutes
+  watched, with a thumbnail every ten minutes. The pieces take up to 2 % of the
+  disk cache and 400 MiB per title, and playing uses them later. For a 4K film
+  on a server without a graphics chip, thumbnails take about 3 % of one
+  processor core. Playing, converting and thumbnails that someone waits for
+  always go first. It is on unless you switch it off under
   **Playback > Streams & transcoding**; your choice stays when you update.
   Without **Seek previews** it does nothing.
 

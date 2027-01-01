@@ -1415,6 +1415,7 @@
     "other": "Rotates {count} titles daily"
   },
   "m_02bdfbab4723d1": "Plex does not have a book library type.",
+  "m_02be7723a27227": "While something plays, Ether makes thumbnails for the parts of the video that are already on the server, one at a time. For titles from a debrid service it also loads small pieces of the rest, up to 2% of the disk cache and 400 MiB per title. With seek previews off, this does nothing.",
   "m_02bf83e654ef07": "New encoder",
   "m_02c035ce6a2e38": "{name} refuses Ether's account",
   "m_02c2c942a812f6": "Hidden now",
@@ -5326,7 +5327,6 @@
   "m_0a67fd5c0cf752": "Discard unsaved changes?",
   "m_0a687bb424d0a1": "Stop paused streams",
   "m_0a68c0c4b1285f": "Find a viewer…",
-  "m_0a6ab9ade4c190": "While something plays, Ether makes thumbnails for the parts of the video that are already on the server, one at a time. It never downloads anything for them. With seek previews off, this does nothing.",
   "m_0a6b3703078971": "Not yet published to plex.tv",
   "m_0a6bc7c9b727a1": {
     "one": "{count} item",
@@ -5880,7 +5880,6 @@
   "m_0b82fc2701ca30": "Scheduled restore cancelled",
   "m_0b831217357531": "Turn on only if the Collections tab feels cluttered.",
   "m_0b83273417a27a": "Seek audio",
-  "m_0b83a366ce8fed": "Makes thumbnails before anyone seeks, from video that has already loaded.",
   "m_0b842b664b4f3b": "Search people…",
   "m_0b84d68827cfa1": "This release is no longer available in these results. Search again.",
   "m_0b85cf5e85f9d2": "Lightness",
@@ -9442,6 +9441,7 @@
   "m_126f8bfab0668c": "Mon",
   "m_126f8d98ceee44": "S{season} E{episode}",
   "m_126ff604bebc83": "Chrome type, a synthwave sun and a neon grid: Saturday-night 1984.",
+  "m_12703cf3d245a1": "Makes thumbnails before anyone seeks. Each one takes some processor time, and playing always goes first.",
   "m_12713157ff4ed0": "Zoom in",
   "m_1271d73df5188f": {
     "one": "{count} can't be imported",
@@ -9734,6 +9734,7 @@
   "m_1307b9a52b9adb": "Torrent site",
   "m_13082be79111d3": "Delivered as",
   "m_13090137816c39": "Playlist source",
+  "m_1309c762902629": "Makes thumbnails before anyone seeks.",
   "m_130a1952990068": "TV shows you keep with at least one episode here",
   "m_130a1f4bce3481": "A restore is scheduled",
   "m_130c21125d6822": "Any of",
@@ -16235,7 +16236,6 @@
   "m_1fd0812db6fb6b": "Prefer releases that reach this custom-format score.",
   "m_1fd096cf51959e": "One small web request to plex.tv per event. Anything listening on those webhooks (automations, trackers) receives the events.",
   "m_1fd1e16177a836": "Last checked {time}",
-  "m_1fd2355a04f39c": "Makes thumbnails before anyone seeks, from video that has already loaded. Each one takes some processor time, and playing always goes first.",
   "m_1fd33ad7ba25b4": "{name} ({address}) is forwarding visitor addresses, but Ether does not trust it. Trust it only if it is your own reverse proxy.",
   "m_1fd36807d2b808": "{free} free of {total} on this disk.",
   "m_1fd3a6961a540b": "Off by default. When on, the file check behind a detail page may open an on-demand add-on link within its existing timeouts and limits. Opening a link can make the add-on fetch, import or download the release. Warm-ups, prefetch and other background work never open links.",

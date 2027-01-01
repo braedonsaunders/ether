@@ -20,16 +20,20 @@ import (
 // is no worker.
 
 const (
-	aheadRest     = 4                      // times as long as the frame took
-	aheadIdle     = 10 * time.Second       // until the next look when there was nothing to do
-	aheadWatch    = 100 * time.Millisecond // between two questions whether the frame in work may go on
-	aheadSave     = 5 * time.Minute        // a save writes all frames of the title
-	aheadAnnounce = time.Minute            // each new revision makes apps load their sheets again
-	aheadGiveUp   = 4                      // failed frames of a title that gave none
+	aheadRest       = 4                      // times as long as the frame took
+	aheadIdle       = 10 * time.Second       // until the next look when there was nothing to do
+	aheadWatch      = 100 * time.Millisecond // between two questions whether the frame in work may go on
+	aheadSave       = 5 * time.Minute        // a save writes all frames of the title
+	aheadAnnounce   = time.Minute            // each new revision makes apps load their sheets again
+	aheadFetchTries = 5                      // fetches that sent anything for one mark in a play
+	aheadGiveUp     = 4                      // failed frames of a title that gave none
+	aheadStored     = 10 * time.Second       // for reading another program's preview
+
+	aheadSetup time.Duration = -1 // stands for the setup among the marks of a fetch
 )
 
 // PreviewAhead is where frames ahead of time come from. A store that has Held
-// needs the other functions too, except Idle.
+// needs the other functions too, except Fetch, Setup, Own, Stored, Playing and Idle.
 type PreviewAhead struct {
 	Spacing time.Duration // between two frames, a multiple of the store's grid; 0 is off
 	// MayWork says whether a frame may be made beside what the server does
@@ -48,6 +52,26 @@ type PreviewAhead struct {
 	Held func(input string) (has func(at time.Duration) bool, busy bool)
 	// HeldInput offers the keyframe for a time from what is already here.
 	HeldInput func(ctx context.Context, input string, at time.Duration) (string, func(), error)
+	// Fetch asks for missing pieces. It returns the number of requests
+	// sent, including redirects, even on error. Each fetch that sent anything uses one try.
+	Fetch func(ctx context.Context, input string, at time.Duration) (int, error)
+	// Setup looks for the decoder's setup of an MP4 whose facts lack it, in
+	// what is here. With fetch it may ask for one missing piece like Fetch,
+	// once in a play. The next report brings what was found.
+	// errors.ErrUnsupported: there is none.
+	Setup func(ctx context.Context, input string, fetch bool) (int, error)
+	// Own returns the key of a local file that may have frames made ahead of
+	// time, for whole minutes only, whether that may happen now, and how long
+	// the local files still rest. It must not wait for the file. Without Own no
+	// local file has any.
+	Own func(input string) (key string, now bool, rest time.Duration)
+	// Missing hears for which of these minutes no frame is there yet.
+	Missing func(input string, minutes []time.Duration)
+	// Stored is ThumbOptions.StoredPreview within the limits of such a file.
+	// errors.ErrUnsupported: this file can't be asked ahead of time.
+	Stored func(ctx context.Context, input string) (string, error)
+	// Playing breaks ties between viewers of the same copy.
+	Playing func(input string) bool
 	// Idle hears each time that the worker found nothing to do.
 	Idle func()
 }
@@ -64,19 +88,35 @@ type previewAhead struct {
 	cancel  context.CancelFunc // ends the frame in work
 	wake    chan struct{}      // something ended or began
 	restore chan struct{}      // at most one speculative disk read, even after cancellation
+	stored  chan struct{}      // the same in another program's folder
 }
 
 // aheadTitle is something that plays now.
 type aheadTitle struct {
-	src      core.TrickplaySource
-	position time.Duration
-	looked   aheadLook              // the last look, which found nothing to do
-	tried    map[time.Duration]bool // marks that failed get no other try in this play
-	failed   int                    // frames in a row, until one works
-	worked   bool
-	turn     uint64
-	left     bool
+	src        core.TrickplaySource
+	position   time.Duration
+	looked     [2]aheadLook           // last empty looks for minutes and finer frames
+	tried      map[time.Duration]bool // marks that failed get no other try in this play
+	fetches    map[time.Duration]int  // held frames remain eligible after the last fetch
+	setbacks   map[time.Duration]int  // fetches that left the asked range incomplete
+	setups     map[string]aheadSearch // for the setup, by the play's input
+	fetchAfter time.Time              // or the end of a local file's rest
+	full       bool
+	failed     int // frames in a row, until one works
+	worked     bool
+	turn       uint64
+	left       bool
 }
+
+// aheadSearch is how far the search for a play's setup is. Viewers of one title
+// share its pictures, but each play has its own try.
+type aheadSearch int
+
+const (
+	setupMayFetch aheadSearch = iota
+	setupHeldOnly
+	setupOver
+)
 
 // aheadLook is what decides about a look. Without a change there is no other.
 type aheadLook struct {
@@ -91,9 +131,19 @@ type aheadLook struct {
 type aheadFrames struct {
 	unsaved    time.Time              // since when some are not on disk
 	pending    map[time.Duration]bool // generated ahead, unrequested and not yet stored
+	rough      map[time.Duration]bool // of a local file: the keyframe before the mark, not the mark itself
 	toneMapped bool
 	told       *aheadTold // while some are held back, what apps were told before
 	announced  time.Time
+}
+
+// markRough: whoever points at a local file gets each mark exactly. So a rough
+// frame answers for its own mark only, and a better one replaces it.
+func (a *aheadFrames) markRough(at time.Duration) {
+	if a.rough == nil {
+		a.rough = make(map[time.Duration]bool)
+	}
+	a.rough[at] = true
 }
 
 type aheadTold struct {
@@ -103,7 +153,7 @@ type aheadTold struct {
 }
 
 func newPreviewAhead(o PreviewAhead) previewAhead {
-	return previewAhead{PreviewAhead: o, titles: map[string]*aheadTitle{}, parting: map[string]*thumbEntry{}, wake: make(chan struct{}, 1), restore: make(chan struct{}, 1)}
+	return previewAhead{PreviewAhead: o, titles: map[string]*aheadTitle{}, parting: map[string]*thumbEntry{}, wake: make(chan struct{}, 1), restore: make(chan struct{}, 1), stored: make(chan struct{}, 1)}
 }
 
 func (a *previewAhead) wakeLocked() {
@@ -155,6 +205,16 @@ func (t *Thumbnails) TrickplayAheadFollowing(key, input string, at time.Duration
 	return t.aheadOnLocked() && title != nil && !title.left && title.src.InputURL == input && title.position == at
 }
 
+// TrickplayAheadOwn returns the key to follow a play of this local file with,
+// or "" to leave it alone.
+func (t *Thumbnails) TrickplayAheadOwn(input string) string {
+	if t.ahead.Own == nil || !t.TrickplayAhead() {
+		return ""
+	}
+	key, _, _ := t.ahead.Own(input)
+	return key
+}
+
 func (t *Thumbnails) aheadOnLocked() bool {
 	return t.previewDisk != nil && t.demand && !t.disabled && !t.closed && t.ahead.Held != nil && t.ahead.Spacing > 0 && t.ahead.Spacing%t.interval == 0
 }
@@ -164,6 +224,9 @@ func (t *Thumbnails) aheadOnLocked() bool {
 func (t *Thumbnails) SetPreviewAhead(spacing time.Duration) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if spacing != t.ahead.Spacing && t.ahead.Fetch != nil {
+		t.ahead.yieldLocked()
+	}
 	t.ahead.Spacing = spacing
 	if !t.aheadOnLocked() {
 		t.ahead.leaveAllLocked()
@@ -179,16 +242,30 @@ func (t *Thumbnails) LeaveTrickplayAhead(releaseID string) {
 }
 
 // followPlay notes where a viewer is and starts the worker if there is none.
-// Two viewers of the same copy share its frames; the last report counts.
+// Two viewers share frames. Prefer a playing viewer, then the last report.
 func (t *Thumbnails) followPlay(src core.TrickplaySource) {
+	if src.LocalLifetime != nil && t.TrickplayAheadOwn(src.InputURL) != src.ReleaseID {
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if !t.aheadOnLocked() || src.LocalLifetime != nil {
+	if !t.aheadOnLocked() {
 		return
 	}
 	title := t.ahead.titles[src.ReleaseID]
+	if playing := t.ahead.Playing; playing != nil && title != nil && !title.left && title.src.InputURL != src.InputURL {
+		// Never call playback under the thumbnail lock. A newer report
+		// or a settings change can arrive while we ask.
+		previous := title.src.InputURL
+		t.mu.Unlock()
+		keep := !playing(src.InputURL) && playing(previous)
+		t.mu.Lock()
+		if keep || !t.aheadOnLocked() || title.left || t.ahead.titles[src.ReleaseID] != title || title.src.InputURL != previous {
+			return
+		}
+	}
 	if title == nil || title.left {
-		title = &aheadTitle{tried: map[time.Duration]bool{}}
+		title = &aheadTitle{tried: map[time.Duration]bool{}, fetches: map[time.Duration]int{}, setbacks: map[time.Duration]int{}, setups: map[string]aheadSearch{}}
 		t.ahead.titles[src.ReleaseID] = title
 		t.ahead.wakeLocked()
 	}
@@ -215,9 +292,17 @@ func (t *Thumbnails) makeAhead() {
 			continue
 		}
 		took, made := time.Duration(0), false
-		for _, key := range keys {
-			if took, made = t.aheadFrame(key); made {
-				break
+		// Whole minutes across all titles take priority over finer
+		// steps. Without fetching, keep the original single pass.
+		first := heldMinutes
+		if t.ahead.Fetch == nil {
+			first = heldFrames
+		}
+		for pass := first; pass <= heldFrames && !made; pass++ {
+			for _, key := range keys {
+				if took, made = t.aheadFrame(key, pass); made {
+					break
+				}
 			}
 		}
 		if made {
@@ -227,7 +312,15 @@ func (t *Thumbnails) makeAhead() {
 		if t.ahead.Idle != nil {
 			t.ahead.Idle()
 		}
-		t.restAhead(aheadIdle)
+		delay := aheadIdle
+		t.mu.Lock()
+		for _, title := range t.ahead.titles {
+			if !title.fetchAfter.IsZero() {
+				delay = min(delay, time.Until(title.fetchAfter))
+			}
+		}
+		t.mu.Unlock()
+		t.restAhead(delay)
 	}
 }
 
@@ -307,8 +400,15 @@ func (t *Thumbnails) saveAheadLocked(key string, entry *thumbEntry) {
 // first, so that a slow server has something everywhere, then the ones
 // between, each time the nearest to the viewer first.
 func aheadOrder(missing []time.Duration, position time.Duration) {
+	aheadOrderBy(missing, position, core.TrickplayCoarseInterval, nil)
+}
+
+func aheadOrderBy(missing []time.Duration, position, first time.Duration, setbacks map[time.Duration]int) {
 	slices.SortFunc(missing, func(a, b time.Duration) int {
-		if ca, cb := a%core.TrickplayCoarseInterval != 0, b%core.TrickplayCoarseInterval != 0; ca != cb {
+		if n := cmp.Compare(setbacks[a], setbacks[b]); n != 0 {
+			return n
+		}
+		if ca, cb := a%first != 0, b%first != 0; ca != cb {
 			if ca {
 				return 1
 			}
@@ -318,12 +418,21 @@ func aheadOrder(missing []time.Duration, position time.Duration) {
 	})
 }
 
-func (t *Thumbnails) aheadMissing(key string, title *aheadTitle, src core.TrickplaySource) []time.Duration {
+type aheadPass int
+
+const (
+	heldMinutes aheadPass = iota
+	fetchMinutes
+	heldFrames
+)
+
+func (t *Thumbnails) aheadMissing(key string, title *aheadTitle, src core.TrickplaySource, pass aheadPass) []time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	own := src.LocalLifetime != nil
 	var frames map[time.Duration][]byte
 	if entry := t.entries[key]; entry != nil {
-		if entry.dead || entry.local {
+		if entry.dead || entry.local && !own {
 			return nil
 		}
 		frames = entry.frames
@@ -332,56 +441,122 @@ func (t *Thumbnails) aheadMissing(key string, title *aheadTitle, src core.Trickp
 		return nil
 	}
 	var missing []time.Duration
-	for _, at := range intervalSlots(src.Info.Duration, t.ahead.Spacing) {
+	spacing := t.ahead.Spacing
+	if own || pass != heldFrames {
+		spacing = core.TrickplayCoarseInterval
+	}
+	for _, at := range intervalSlots(src.Info.Duration, spacing) {
+		if at%t.ahead.Spacing != 0 || pass == fetchMinutes && title.fetches[at] >= aheadFetchTries {
+			continue
+		}
+		if pass == heldFrames && t.ahead.Fetch != nil && at%core.TrickplayCoarseInterval == 0 {
+			continue
+		}
 		if len(frames[at]) == 0 && !title.tried[at] {
 			missing = append(missing, at)
 		}
 	}
-	aheadOrder(missing, title.position)
+	if pass == fetchMinutes {
+		aheadOrderBy(missing, title.position, 10*time.Minute, title.setbacks)
+	} else {
+		aheadOrder(missing, title.position)
+	}
 	return missing
 }
 
 // aheadFrame makes one frame of a title. ok is false when there was nothing
 // to do, or no leave to do it.
-func (t *Thumbnails) aheadFrame(key string) (took time.Duration, ok bool) {
+func (t *Thumbnails) aheadFrame(key string, pass aheadPass) (took time.Duration, ok bool) {
+	fetch := pass == fetchMinutes
+	slot := 0
+	if pass == heldFrames {
+		slot = 1
+	}
 	t.mu.Lock()
 	title, asked := t.ahead.titles[key], len(t.running) > 0
-	if title == nil || title.left {
+	own := title != nil && title.src.LocalLifetime != nil
+	if own && (fetch || pass == heldFrames && t.ahead.Fetch != nil) {
+		t.mu.Unlock()
+		return 0, false // all in the first pass
+	}
+	if title == nil || title.left || fetch && (title.full || time.Now().Before(title.fetchAfter)) {
 		t.mu.Unlock()
 		return 0, false
 	}
-	src, last, gaveUp := title.src, title.looked, title.failed >= aheadGiveUp && !title.worked
+	if fetch || own {
+		title.fetchAfter = time.Time{}
+	}
+	src, last, gaveUp := title.src, title.looked[slot], title.failed >= aheadGiveUp && !title.worked
 	look := aheadLook{input: src.InputURL, position: title.position, spacing: t.ahead.Spacing}
 	t.mu.Unlock()
 	if !t.aheadCurrent(key, title, src) || asked || gaveUp || src.Info.KeyframesSource == "" {
 		return 0, false
 	}
 	if src.Info.KeyframesSource == core.KeyframeIndexMP4STSS && indexedPreviewVideo(src.Info) == nil {
-		return 0, false // only a seek in the container could make these
+		if src.LocalLifetime != nil || t.ahead.Setup == nil || pass == heldFrames && t.ahead.Fetch != nil || !LacksPreviewSetup(src.Info) {
+			return 0, false // only a seek in the container could make these
+		}
+		return 0, t.findAheadSetup(key, title, src, look, fetch)
 	}
 	video := src.Info.Video()
-	if look.parts = t.ahead.HeldParts(src.InputURL); look == last || !t.ahead.MayWork(video) {
+	if !fetch {
+		look.parts = t.ahead.HeldParts(src.InputURL)
+		if look == last {
+			return 0, false
+		}
+	}
+	resting := func() bool {
+		if !own {
+			return false
+		}
+		_, _, rest := t.ahead.Own(src.InputURL)
+		if rest <= 0 {
+			return false
+		}
+		// The other titles go on meanwhile.
+		t.mu.Lock()
+		title.fetchAfter = time.Now().Add(rest)
+		t.mu.Unlock()
+		return true
+	}
+	mayWork := func() bool {
+		if !t.ahead.MayWork(video) {
+			return false
+		}
+		if !own {
+			return true
+		}
+		_, now, _ := t.ahead.Own(src.InputURL)
+		return now
+	}
+	if !mayWork() || resting() {
 		return 0, false
 	}
 	held, busy := t.ahead.Held(src.InputURL)
 	if held == nil {
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		if !busy {
-			title.looked = look
+		if !fetch && !busy {
+			title.looked[slot] = look
 		}
 		return 0, false
 	}
 	pick := func() (time.Duration, bool) {
-		missing := t.aheadMissing(key, title, src)
-		index := slices.IndexFunc(missing, held)
-		if index < 0 {
-			t.mu.Lock()
-			title.looked = look
-			t.mu.Unlock()
-			return 0, false
+		missing := t.aheadMissing(key, title, src, pass)
+		if own && t.ahead.Missing != nil {
+			t.ahead.Missing(src.InputURL, missing)
 		}
-		return missing[index], true
+		for _, at := range missing {
+			if held(at) != fetch {
+				return at, true
+			}
+		}
+		if !fetch {
+			t.mu.Lock()
+			title.looked[slot] = look
+			t.mu.Unlock()
+		}
+		return 0, false
 	}
 	if _, ok := pick(); !ok {
 		return 0, false
@@ -392,9 +567,13 @@ func (t *Thumbnails) aheadFrame(key string) (took time.Duration, ok bool) {
 		return 0, false
 	}
 	defer done()
-	ctx, stop := t.watchAhead(ctx, video)
+	ctx, stop := t.watchAhead(ctx, mayWork)
 	defer stop()
 	toneMapped := keepsHDR(video)
+	if own && !t.loadStoredAhead(ctx, src) {
+		resting()
+		return 0, false
+	}
 	t.mu.Lock()
 	restored := t.entries[key].previewRestored
 	t.mu.Unlock()
@@ -407,15 +586,26 @@ func (t *Thumbnails) aheadFrame(key string) (took time.Duration, ok bool) {
 		return 0, false
 	}
 	at, ok := pick() // some may have been on disk
-	if !ok || !t.ahead.MayWork(video) {
+	if !ok || !mayWork() {
 		return 0, false
 	}
 	if ctx.Err() != nil {
 		return 0, false
 	}
+	if fetch {
+		ready := t.fetchAhead(ctx, title, look, at, func(ctx context.Context) (int, error) {
+			return t.ahead.Fetch(ctx, look.input, at)
+		}, held)
+		if !ready || !mayWork() || !t.aheadCurrent(key, title, src) {
+			return 0, true
+		}
+	}
 	started := time.Now()
-	frame, err := t.extractHeldPreview(ctx, src, at)
+	frame, opening, err := t.extractHeldPreview(ctx, src, at)
 	took = time.Since(started)
+	if own {
+		took -= opening // the file has its own rest, and streamed titles wait for the decoder's alone
+	}
 	if left, ok := errors.AsType[*leftBehind](err); ok {
 		// This worker stays occupied until the old decoder is really gone.
 		// Closing the store does not have to wait for an unresponsive driver.
@@ -429,14 +619,116 @@ func (t *Thumbnails) aheadFrame(key string) (took time.Duration, ok bool) {
 	if ctx.Err() != nil || !t.aheadCurrent(key, title, src) {
 		return 0, false // it gave way, and may try again
 	}
-	if len(frame) == 0 {
+	if own && errors.Is(err, core.ErrPreviewBusy) {
+		resting() // with the picture half read
+		return 0, false
+	}
+	if len(frame) == 0 && !own {
 		// What is no longer here says nothing about the frame.
 		if held, _ = t.ahead.Held(src.InputURL); held == nil || !held(at) {
 			return took, true
 		}
 	}
-	t.publishAhead(key, title, src.Info, at, frame, toneMapped)
+	t.publishAhead(key, title, src.Info, at, frame, toneMapped, fetch)
 	return took, true
+}
+
+// findAheadSetup looks for what the title's facts lack. It returns true when it
+// has spent the title's turn on a fetch.
+func (t *Thumbnails) findAheadSetup(key string, title *aheadTitle, src core.TrickplaySource, look aheadLook, fetch bool) bool {
+	video := src.Info.Video()
+	if !t.ahead.MayWork(video) {
+		return false
+	}
+	if !fetch {
+		look.parts = t.ahead.HeldParts(src.InputURL)
+	}
+	t.mu.Lock()
+	search := title.setups[src.InputURL]
+	skip := search == setupOver || fetch && search != setupMayFetch
+	if !fetch {
+		skip = skip || look == title.looked[0]
+		title.looked[0] = look
+	}
+	t.mu.Unlock()
+	if skip {
+		return false
+	}
+	ctx, done, ok := t.claimAhead(key, src.Info.Duration)
+	if !ok {
+		return false
+	}
+	defer done()
+	ctx, stop := t.watchAhead(ctx, func() bool { return t.ahead.MayWork(video) })
+	defer stop()
+	ask := func(ctx context.Context) (int, error) {
+		return t.ahead.Setup(ctx, src.InputURL, fetch)
+	}
+	if fetch {
+		found := t.fetchAhead(ctx, title, look, aheadSetup, ask, func(time.Duration) bool { return true })
+		t.mu.Lock()
+		if found {
+			search = setupOver // the next report brings it
+		} else if title.fetches[aheadSetup] > 0 {
+			search = setupHeldOnly
+		}
+		delete(title.fetches, aheadSetup)
+		delete(title.setbacks, aheadSetup)
+		t.mu.Unlock()
+	} else {
+		if _, err := ask(ctx); errors.Is(err, errors.ErrUnsupported) {
+			search = setupOver
+		}
+	}
+	t.mu.Lock()
+	title.setups[src.InputURL] = search
+	t.mu.Unlock()
+	return fetch
+}
+
+// fetchAhead spends the turn before giving the source a chance to yield.
+// The source sets the pace. Leave its gap free for held frames and
+// count only the decoder's time towards the rest.
+func (t *Thumbnails) fetchAhead(ctx context.Context, title *aheadTitle, look aheadLook, at time.Duration, ask func(context.Context) (int, error), held func(time.Duration) bool) bool {
+	t.mu.Lock()
+	if title.left || title.src.InputURL != look.input || look.spacing != t.ahead.Spacing {
+		t.mu.Unlock()
+		return false
+	}
+	t.ahead.turnLocked(title)
+	t.mu.Unlock()
+
+	sent, err := ask(ctx)
+	ready := err == nil && ctx.Err() == nil && held(at)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if sent > 0 {
+		title.fetches[at]++
+		if !ready {
+			// A silent or interrupted place falls behind. A keyframe that
+			// turned out to be longer keeps its turn for the rest.
+			title.setbacks[at]++
+		}
+	}
+	switch next := core.SourceRetryAt(err); {
+	case errors.Is(err, core.ErrPreviewFull):
+		title.full = true
+	case errors.Is(err, errors.ErrUnsupported):
+		title.fetches[at] = aheadFetchTries
+	case !next.IsZero():
+		title.fetchAfter = next
+		if !title.fetchAfter.After(time.Now()) {
+			title.fetchAfter = time.Now().Add(aheadWatch)
+		}
+	case sent == 0 && errors.Is(err, context.Canceled):
+		// A play cut in before anything was sent. The pace covers the dial.
+		title.fetchAfter = time.Now().Add(time.Second)
+	case errors.Is(err, core.ErrDebridThrottled), errors.Is(err, core.ErrPreviewRefused), sent == 0 && !ready:
+		title.fetchAfter = time.Now().Add(aheadIdle)
+	default:
+		title.looked = [2]aheadLook{}
+	}
+	return ready
 }
 
 // A filesystem call can outlive cancellation. Only the optional reader
@@ -468,10 +760,69 @@ func (t *Thumbnails) readAheadPreview(ctx context.Context, path string) (*BIF, e
 	}
 }
 
-// aheadCurrent ends the work for a title whose source is gone, unless another
-// viewer has come with another one.
+// loadStoredAhead is loadStoredPreview for the worker. Where another program's
+// preview covers the title, nothing is left to make. It returns false when the
+// frame in work has to wait, but never waits for a folder that hangs.
+func (t *Thumbnails) loadStoredAhead(ctx context.Context, src core.TrickplaySource) bool {
+	if t.storedPreview == nil || t.ahead.Stored == nil {
+		return true
+	}
+	t.mu.Lock()
+	loaded := t.entries[src.ReleaseID].storedLoaded
+	known := t.storedPathLocked(src)
+	path, done := known.path, known.done
+	t.mu.Unlock()
+	if loaded {
+		return true
+	}
+	if !done {
+		var err error
+		path, err = t.ahead.Stored(ctx, src.InputURL)
+		if errors.Is(err, errors.ErrUnsupported) {
+			return true // whoever points asks for it
+		}
+		if err != nil {
+			return false
+		}
+		t.knowStoredPath(known, path)
+	}
+	if path == "" {
+		return true
+	}
+	select {
+	case t.ahead.stored <- struct{}{}:
+	default:
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, aheadStored)
+	defer cancel()
+	finished := make(chan *BIF, 1)
+	go func() {
+		defer func() { <-t.ahead.stored }()
+		bif, err := t.readPreviewContext(ctx, path)
+		if err != nil {
+			t.log.Debug("read stored seek previews", "err", err)
+		}
+		finished <- bif
+	}()
+	select {
+	case <-ctx.Done():
+		return false
+	case bif := <-finished:
+		if ctx.Err() != nil {
+			return false
+		}
+		if bif != nil && bif.Len() != 0 {
+			t.useStoredPreview(src, bif)
+		}
+		return true
+	}
+}
+
+// aheadCurrent ends the work for a title whose source is gone or whose local
+// file is to be left alone, unless another viewer has come with another one.
 func (t *Thumbnails) aheadCurrent(key string, title *aheadTitle, src core.TrickplaySource) bool {
-	if previewSourceCurrent(t.ctx, src) {
+	if previewSourceCurrent(t.ctx, src) && (src.LocalLifetime == nil || t.TrickplayAheadOwn(src.InputURL) == key) {
 		return true
 	}
 	t.mu.Lock()
@@ -505,7 +856,7 @@ func (t *Thumbnails) claimAhead(key string, duration time.Duration) (ctx context
 }
 
 // watchAhead ends the frame in work when something else needs the server.
-func (t *Thumbnails) watchAhead(ctx context.Context, video *core.StreamInfo) (context.Context, context.CancelFunc) {
+func (t *Thumbnails) watchAhead(ctx context.Context, mayWork func() bool) (context.Context, context.CancelFunc) {
 	endPlaybackWatch := func() {}
 	if watch := t.ahead.WatchPlayback; watch != nil {
 		ctx, endPlaybackWatch = watch(ctx)
@@ -519,7 +870,7 @@ func (t *Thumbnails) watchAhead(ctx context.Context, video *core.StreamInfo) (co
 			case <-ctx.Done():
 				return
 			case <-tick.C:
-				if !t.ahead.MayWork(video) {
+				if !mayWork() {
 					cancel()
 					return
 				}
@@ -532,13 +883,19 @@ func (t *Thumbnails) watchAhead(ctx context.Context, video *core.StreamInfo) (co
 	}
 }
 
+func (a *previewAhead) turnLocked(title *aheadTitle) {
+	a.turns++
+	title.turn = a.turns
+}
+
 // publishAhead stores a frame for every mark that shows its keyframe, or notes
 // that it failed. A frame that is there already stays.
-func (t *Thumbnails) publishAhead(key string, title *aheadTitle, info core.MediaInfo, at time.Duration, frame []byte, toneMapped bool) {
+func (t *Thumbnails) publishAhead(key string, title *aheadTitle, info core.MediaInfo, at time.Duration, frame []byte, toneMapped, fetched bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.ahead.turns++
-	title.turn = t.ahead.turns
+	if !fetched {
+		t.ahead.turnLocked(title)
+	}
 	if !t.aheadOnLocked() || title.left {
 		return
 	}
@@ -555,7 +912,11 @@ func (t *Thumbnails) publishAhead(key string, title *aheadTitle, info core.Media
 		told = &aheadTold{coverage: entry.coverageUntilLocked(0), slots: entry.slotsLocked(0), revision: entry.revision}
 	}
 	keyframe, stored := previewKeyframeIndex(info.Keyframes, at+start), false
-	for _, mark := range intervalSlots(info.Duration, t.ahead.Spacing) {
+	spacing := t.ahead.Spacing
+	if entry.local {
+		spacing = core.TrickplayCoarseInterval // the marks between stay exact
+	}
+	for _, mark := range intervalSlots(info.Duration, spacing) {
 		if mark != at && (keyframe < 0 || previewKeyframeIndex(info.Keyframes, mark+start) != keyframe) {
 			continue
 		}
@@ -564,6 +925,9 @@ func (t *Thumbnails) publishAhead(key string, title *aheadTitle, info core.Media
 				entry.ahead.pending = make(map[time.Duration]bool)
 			}
 			entry.ahead.pending[mark] = true
+			if entry.local {
+				entry.ahead.markRough(mark)
+			}
 			stored = true
 		} else if len(entry.frames[mark]) == 0 {
 			title.tried[mark] = true
@@ -585,14 +949,21 @@ func (t *Thumbnails) publishAhead(key string, title *aheadTitle, info core.Media
 // extractHeldPreview makes the frame for a time from bytes that are already
 // here, as extractPreviews does for frames somebody asked for. It has no
 // container seek to fall back to: that would ask the title's source.
-func (t *Thumbnails) extractHeldPreview(ctx context.Context, src core.TrickplaySource, at time.Duration) ([]byte, error) {
+func (t *Thumbnails) extractHeldPreview(ctx context.Context, src core.TrickplaySource, at time.Duration) (frame []byte, opening time.Duration, err error) {
 	ctx, cancel := context.WithTimeout(ctx, t.frameTimeout)
 	defer cancel()
+	started := time.Now()
 	input, closeInput, err := t.ahead.HeldInput(ctx, src.InputURL, at)
+	opening = time.Since(started)
 	if err != nil {
-		return nil, err
+		return nil, opening, err
 	}
 	defer closeInput()
+	frame, err = t.decodeHeldPreview(ctx, src, at, input)
+	return frame, opening, err
+}
+
+func (t *Thumbnails) decodeHeldPreview(ctx context.Context, src core.TrickplaySource, at time.Duration, input string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -623,7 +994,8 @@ func (t *Thumbnails) extractHeldPreview(ctx context.Context, src core.TrickplayS
 		return t.runner.Run(ctx, Command{Path: t.ffmpegPath(), PreviewPriority: true,
 			Args: previewCopyArgs(src.Info, []previewSource{{at: at, url: input, clip: true}}, dir, prefix, true, headers)})
 	}
-	if err = run(); err != nil && headers && ctx.Err() == nil {
+	err := run()
+	if err != nil && headers && ctx.Err() == nil {
 		headers = false // unusual headers need the ordinary probe
 		err = run()
 	}

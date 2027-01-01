@@ -333,9 +333,14 @@ func (p *plan) encryptedReader(ctx context.Context, e *Engine, rel *release, pri
 		return nil, err
 	}
 	b := &builder{e: e, rel: rel, prio: prio, fo: fo}
+	return p.decrypter(func(pf *postedFile) io.ReaderAt { return b.reader(ctx, pf) })
+}
+
+// decrypter reads the video from encrypted volumes.
+func (p *plan) decrypter(open func(*postedFile) io.ReaderAt) (io.ReaderAt, error) {
 	vols := make([]archive.Volume, len(p.vols))
 	for i, pf := range p.vols {
-		vols[i] = archive.Volume{R: b.reader(ctx, pf), Size: p.info[i].size}
+		vols[i] = archive.Volume{R: open(pf), Size: p.info[i].size}
 	}
 	return archive.NewMemberReader(*p.encrypted, vols)
 }
@@ -372,6 +377,16 @@ func (p *plan) fetchPiecesAt(off, n int64) ([]piece, int64) {
 		end += 16 - rem
 	}
 	return p.cipherLayout.pieces(start, end-start), start - p.encrypted.Encryption.Offset
+}
+
+// decrypted is how much of the video from off on the first held bytes of what
+// fetchPiecesAt names for it are enough for.
+func (p *plan) decrypted(off, held int64) int64 {
+	if p.encrypted == nil {
+		return held
+	}
+	_, base := p.fetchPiecesAt(off, 1)
+	return max(0, held-held%16-(off-base))
 }
 
 // readEncryptedPlan preserves demand-read parallelism across articles. The CBC
