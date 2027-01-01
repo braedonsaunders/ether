@@ -3,6 +3,9 @@ package plexwatch
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -123,4 +126,47 @@ func TestFetchTokensEnableBoth(t *testing.T) {
 			t.Fatalf("expected account 2 problem cleared, got %q", m.Problem)
 		}
 	}
+
+	// HTTP 429 sets rate_limited on active rows, preserves account_token, and leaves Off rows untouched.
+	origTransport := h.svc.http.Transport
+	h.svc.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/library/sections" {
+			return &http.Response{
+				StatusCode: http.StatusTooManyRequests,
+				Header:     http.Header{"Retry-After": []string{"120"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    req,
+			}, nil
+		}
+		if origTransport != nil {
+			return origTransport.RoundTrip(req)
+		}
+		return http.DefaultTransport.RoundTrip(req)
+	})
+	defer func() { h.svc.http.Transport = origTransport }()
+	if _, err := h.svc.db.ExecContext(h.ctx, `UPDATE plexwatch_pms_viewer SET problem='account_token' WHERE server_id=? AND account_id=2`, srv.ID); err != nil {
+		t.Fatalf("mark account_token for 429 test: %v", err)
+	}
+	res4, err := h.svc.FetchTokensEnableBoth(h.ctx, srv.ID)
+	if err != nil {
+		t.Fatalf("429 FetchTokensEnableBoth: %v", err)
+	}
+	if res4.Failed == 0 {
+		t.Fatalf("expected at least one failed validation on 429, got %+v", res4)
+	}
+	for _, m := range res4.Server.Viewers {
+		if m.AccountID == 2 && m.Problem != "account_token" {
+			t.Fatalf("expected account 2 to preserve account_token on 429, got %q", m.Problem)
+		}
+		if m.AccountID == 6 && m.Problem != "" {
+			t.Fatalf("expected Off account 6 to stay clean on 429, got %q", m.Problem)
+		}
+		if m.AccountID == 5 && m.Problem != "rate_limited" {
+			t.Fatalf("expected active account 5 marked rate_limited on 429, got %q", m.Problem)
+		}
+	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

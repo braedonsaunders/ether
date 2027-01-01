@@ -1066,7 +1066,7 @@ func (s *Servers) FetchTokensEnableBoth(ctx context.Context, id int64) (PMSFetch
 				if txErr != nil {
 					return PMSFetchTokensResult{}, txErr
 				}
-				if _, txErr = tx.ExecContext(ctx, `UPDATE plexwatch_pms_viewer SET next_allowed=CASE WHEN next_allowed<? THEN ? ELSE next_allowed END, problem=CASE WHEN problem='account_token' THEN problem ELSE 'rate_limited' END WHERE server_id=?`, retryAt, retryAt, id); txErr != nil {
+				if _, txErr = tx.ExecContext(ctx, `UPDATE plexwatch_pms_viewer SET next_allowed=CASE WHEN next_allowed<? THEN ? ELSE next_allowed END, problem=CASE WHEN problem='account_token' THEN problem ELSE 'rate_limited' END WHERE server_id=? AND direction<>0`, retryAt, retryAt, id); txErr != nil {
 					_ = tx.Rollback()
 					return PMSFetchTokensResult{}, txErr
 				}
