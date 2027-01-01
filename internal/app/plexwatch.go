@@ -181,7 +181,7 @@ func (a *App) buildPlexServers() error {
 			}
 			out := make([]plexwatch.PMSSharedToken, 0, len(friends))
 			for _, f := range friends {
-				if f.Token == "" || f.Owned {
+				if f.Pending || f.Incomplete() || f.Owned || f.Token == "" || f.PlexID <= 0 {
 					continue
 				}
 				out = append(out, plexwatch.PMSSharedToken{

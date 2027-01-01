@@ -964,34 +964,32 @@ func (s *Servers) FetchTokensEnableBoth(ctx context.Context, id int64) (PMSFetch
 		return PMSFetchTokensResult{}, err
 	}
 	byPlexID := make(map[int64]string, len(shared))
-	byUsername := make(map[string]string, len(shared))
-	byTitle := make(map[string]string, len(shared))
+	ambiguous := make(map[int64]bool)
 	for _, f := range shared {
 		tok := strings.TrimSpace(f.Token)
-		if tok == "" || len(tok) > 512 {
+		if tok == "" || len(tok) > 512 || f.PlexID <= 0 {
 			continue
 		}
-		if f.PlexID > 0 {
+		if prev, exists := byPlexID[f.PlexID]; exists && prev != tok {
+			ambiguous[f.PlexID] = true
+			delete(byPlexID, f.PlexID)
+			continue
+		}
+		if !ambiguous[f.PlexID] {
 			byPlexID[f.PlexID] = tok
-		}
-		if u := strings.ToLower(strings.TrimSpace(f.Username)); u != "" {
-			byUsername[u] = tok
-		}
-		if t := strings.ToLower(strings.TrimSpace(f.Title)); t != "" {
-			byTitle[t] = tok
 		}
 	}
 
 	type viewerRow struct {
-		accountID   int64
-		accountName string
-		owner       int
-		userID      int64
-		direction   int
-		token       string
+		accountID int64
+		owner     int
+		userID    int64
+		direction int
+		token     string
+		problem   string
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT account_id, account_name, owner, user_id, direction, token FROM plexwatch_pms_viewer WHERE server_id=? ORDER BY account_id`,
+		`SELECT account_id, owner, user_id, direction, token, problem FROM plexwatch_pms_viewer WHERE server_id=? ORDER BY account_id`,
 		id)
 	if err != nil {
 		return PMSFetchTokensResult{}, err
@@ -999,7 +997,7 @@ func (s *Servers) FetchTokensEnableBoth(ctx context.Context, id int64) (PMSFetch
 	var mapped []viewerRow
 	for rows.Next() {
 		var v viewerRow
-		if err := rows.Scan(&v.accountID, &v.accountName, &v.owner, &v.userID, &v.direction, &v.token); err != nil {
+		if err := rows.Scan(&v.accountID, &v.owner, &v.userID, &v.direction, &v.token, &v.problem); err != nil {
 			_ = rows.Close()
 			return PMSFetchTokensResult{}, err
 		}
@@ -1019,28 +1017,52 @@ func (s *Servers) FetchTokensEnableBoth(ctx context.Context, id int64) (PMSFetch
 
 	now := s.now()
 	nowNS := now.UnixNano()
+	var cooldown int64
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(next_allowed), 0) FROM plexwatch_pms_viewer WHERE server_id=?`, id).Scan(&cooldown)
+	var heldCooldown int64
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(held_next_allowed, 0) FROM plexwatch_pms WHERE id=?`, id).Scan(&heldCooldown)
+	if heldCooldown > cooldown {
+		cooldown = heldCooldown
+	}
+	rateLimited := cooldown > nowNS
+
 	res := PMSFetchTokensResult{}
 	for _, v := range mapped {
 		if v.owner != 0 || v.userID <= 0 {
 			continue
 		}
-		if v.token != "" && v.direction == (pmsSend|pmsReceive) {
+		if v.token != "" && v.direction == (pmsSend|pmsReceive) && v.problem != "account_token" {
 			res.Already++
 			continue
 		}
-		nameKey := strings.ToLower(strings.TrimSpace(v.accountName))
+		if ambiguous[v.accountID] {
+			res.Missing++
+			continue
+		}
 		plain := byPlexID[v.accountID]
-		if plain == "" && nameKey != "" {
-			plain = byUsername[nameKey]
-		}
-		if plain == "" && nameKey != "" {
-			plain = byTitle[nameKey]
-		}
 		if plain == "" {
 			res.Missing++
 			continue
 		}
+		if rateLimited {
+			res.Failed++
+			continue
+		}
 		if _, err := c.sections(ctx, plain); err != nil {
+			var statusErr *StatusError
+			if errors.As(err, &statusErr) && statusErr.Status == http.StatusTooManyRequests {
+				delay := statusErr.RetryAfter
+				if delay < 30*time.Second {
+					delay = 30 * time.Second
+				}
+				retryAt := s.now().Add(delay).UnixNano()
+				_, _ = s.db.ExecContext(ctx, `UPDATE plexwatch_pms_viewer SET next_allowed=CASE WHEN next_allowed<? THEN ? ELSE next_allowed END WHERE server_id=?`, retryAt, retryAt, id)
+				_, _ = s.db.ExecContext(ctx, `UPDATE plexwatch_pms SET held_next_allowed=CASE WHEN held_next_allowed<? THEN ? ELSE held_next_allowed END WHERE id=?`, retryAt, retryAt, id)
+				s.log.Warn("plex shared token validation rate limited", "serverId", id, "retryAfter", delay)
+				rateLimited = true
+				res.Failed++
+				continue
+			}
 			s.log.Warn("plex shared token rejected by server", "serverId", id, "accountId", v.accountID, "err", mapPMSError(err))
 			res.Failed++
 			continue
@@ -1053,7 +1075,7 @@ func (s *Servers) FetchTokensEnableBoth(ctx context.Context, id int64) (PMSFetch
 		gainSend := v.direction&pmsSend == 0
 		gainRecv := v.direction&pmsReceive == 0
 		nextDir := pmsSend | pmsReceive
-		_, err = s.db.ExecContext(ctx, `UPDATE plexwatch_pms_viewer SET token=?, direction=?,
+		updRes, err := s.db.ExecContext(ctx, `UPDATE plexwatch_pms_viewer SET token=?, direction=?,
 			out_seq=CASE WHEN ?<>0 THEN (SELECT seq FROM plexwatch_pms_export_clock WHERE id=1) ELSE out_seq END,
 			out_cursor=CASE WHEN ?<>0 THEN ? ELSE out_cursor END,
 			out_key=CASE WHEN ?<>0 THEN 0 ELSE out_key END,
@@ -1063,7 +1085,7 @@ func (s *Servers) FetchTokensEnableBoth(ctx context.Context, id int64) (PMSFetch
 			in_boundary=CASE WHEN ?<>0 THEN '' ELSE in_boundary END,
 			next_run=?,
 			problem=''
-			WHERE server_id=? AND account_id=?`,
+			WHERE server_id=? AND account_id=? AND user_id=? AND direction=? AND token=?`,
 			sealed, nextDir,
 			store.BoolInt(gainSend),
 			store.BoolInt(gainSend), nowNS,
@@ -1073,9 +1095,12 @@ func (s *Servers) FetchTokensEnableBoth(ctx context.Context, id int64) (PMSFetch
 			store.BoolInt(gainRecv),
 			store.BoolInt(gainRecv),
 			nowNS,
-			id, v.accountID)
+			id, v.accountID, v.userID, v.direction, v.token)
 		if err != nil {
 			res.Failed++
+			continue
+		}
+		if n, _ := updRes.RowsAffected(); n == 0 {
 			continue
 		}
 		res.Updated++

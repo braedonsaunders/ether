@@ -28,8 +28,8 @@ func TestFetchTokensEnableBoth(t *testing.T) {
 		acct int64
 		user int64
 	}{
-		{2, 20}, // matched by PlexID
-		{3, 30}, // matched by Username (case-insensitive)
+		{2, 20}, // matched by exact PlexID
+		{3, 30}, // name matches alice-display, but PlexID 999 conflicts -> must NOT match
 		{4, 40}, // missing from plex.tv response
 		{5, 50}, // present on plex.tv, rejected by PMS /library/sections
 	} {
@@ -42,7 +42,6 @@ func TestFetchTokensEnableBoth(t *testing.T) {
 		}
 	}
 
-	// Also map account 2's token manually first to verify Already is counted if already Both.
 	var gotMachine, gotOwnerToken string
 	h.svc.sharedTokens = func(_ context.Context, machineID, ownerToken string) ([]PMSSharedToken, error) {
 		gotMachine, gotOwnerToken = machineID, ownerToken
@@ -60,7 +59,7 @@ func TestFetchTokensEnableBoth(t *testing.T) {
 	if gotMachine != "m1" || gotOwnerToken != "owner-m1" {
 		t.Fatalf("unexpected lookup args: machine=%q token=%q", gotMachine, gotOwnerToken)
 	}
-	if res.Updated != 2 || res.Already != 0 || res.Missing != 1 || res.Failed != 1 {
+	if res.Updated != 1 || res.Already != 0 || res.Missing != 2 || res.Failed != 1 {
 		t.Fatalf("unexpected summary: %+v", res)
 	}
 
@@ -68,25 +67,41 @@ func TestFetchTokensEnableBoth(t *testing.T) {
 	for _, m := range res.Server.Viewers {
 		byAcct[m.AccountID] = m
 	}
-	for _, id := range []int64{2, 3} {
-		m := byAcct[id]
-		if m.Direction != (pmsSend|pmsReceive) || !m.CanSend {
-			t.Fatalf("account %d expected Both+CanSend, got dir=%d canSend=%v", id, m.Direction, m.CanSend)
-		}
+	if m := byAcct[2]; m.Direction != (pmsSend|pmsReceive) || !m.CanSend {
+		t.Fatalf("account 2 expected Both+CanSend, got dir=%d canSend=%v", m.Direction, m.CanSend)
 	}
-	if m := byAcct[4]; m.Direction != pmsReceive || m.CanSend {
-		t.Fatalf("account 4 expected Plex->Ether without send, got dir=%d canSend=%v", m.Direction, m.CanSend)
+	for _, id := range []int64{3, 4} {
+		if m := byAcct[id]; m.Direction != pmsReceive || m.CanSend {
+			t.Fatalf("account %d expected Plex->Ether without send, got dir=%d canSend=%v", id, m.Direction, m.CanSend)
+		}
 	}
 	if m := byAcct[5]; m.Direction != pmsReceive || m.CanSend {
 		t.Fatalf("account 5 expected Plex->Ether after rejected token, got dir=%d canSend=%v", m.Direction, m.CanSend)
 	}
 
-	// Second run counts the two updated accounts as Already.
+	// Second run counts account 2 as Already.
 	res2, err := h.svc.FetchTokensEnableBoth(h.ctx, srv.ID)
 	if err != nil {
 		t.Fatalf("second FetchTokensEnableBoth: %v", err)
 	}
-	if res2.Updated != 0 || res2.Already != 2 || res2.Missing != 1 || res2.Failed != 1 {
+	if res2.Updated != 0 || res2.Already != 1 || res2.Missing != 2 || res2.Failed != 1 {
 		t.Fatalf("unexpected second summary: %+v", res2)
+	}
+
+	// If account 2 is marked account_token, re-running refreshes its token and clears the problem.
+	if _, err := h.svc.db.ExecContext(h.ctx, `UPDATE plexwatch_pms_viewer SET problem='account_token' WHERE server_id=? AND account_id=2`, srv.ID); err != nil {
+		t.Fatalf("mark account_token: %v", err)
+	}
+	res3, err := h.svc.FetchTokensEnableBoth(h.ctx, srv.ID)
+	if err != nil {
+		t.Fatalf("third FetchTokensEnableBoth: %v", err)
+	}
+	if res3.Updated != 1 || res3.Already != 0 {
+		t.Fatalf("expected account 2 refreshed, got %+v", res3)
+	}
+	for _, m := range res3.Server.Viewers {
+		if m.AccountID == 2 && m.Problem != "" {
+			t.Fatalf("expected account 2 problem cleared, got %q", m.Problem)
+		}
 	}
 }
