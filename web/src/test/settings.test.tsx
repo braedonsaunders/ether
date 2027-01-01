@@ -783,41 +783,69 @@ describe("Settings", () => {
     }, WAIT);
   });
 
-  it("saves the custom address while keeping a rejected Home networks edit for correction", async () => {
+  it("explains away overrides and saves only the edited network list", async () => {
     const { fake } = renderApp("/apps/overview");
-    vi.mocked(fetch).mockImplementation((input, init) => {
-      if (init?.method === "PUT" && String(input).endsWith("/config/server")) {
-        return Promise.resolve(
-          Response.json(
-            {
-              error: {
-                code: "validation",
-                fields: [
-                  {
-                    field: "server.homeNetworks",
-                    message:
-                      "Enter a specific address, such as 192.168.7.129, 192.168.7.0/24, or home.example.com.",
-                  },
-                ],
-              },
-            },
-            { status: 400 },
-          ),
-        );
-      }
-      return fake.fetch(input, init);
-    });
-    const home = await screen.findByLabelText("Home networks", {}, WAIT);
-    const custom = await screen.findByLabelText("Custom server URLs", {}, WAIT);
-    fireEvent.change(home, { target: { value: "::/0" } });
-    fireEvent.change(custom, { target: { value: "http://192.168.7.129:3400/" } });
+    const input = await screen.findByLabelText("Away networks", {}, WAIT);
+    fireEvent.click(screen.getByRole("button", { name: "About Away networks" }));
+    const help = await screen.findByRole("dialog", { name: "Away networks" });
+    expect(help).toHaveTextContent("Away networks take priority over Home networks.");
+    expect(help).toHaveTextContent("Viewers without remote access cannot play.");
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    const entries = ["192.168.178.201-254", "10.8.0.*", "fd00::/64"];
+    fireEvent.change(input, { target: { value: entries.join(", ") } });
     fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
     await waitFor(() => {
-      expect(fake.state.config.plex.customUrls).toEqual(["http://192.168.7.129:3400/"]);
-      expect(home).toHaveValue("::/0");
-      expect(home).toHaveAttribute("aria-invalid", "true");
+      expect(calls(fake, "PUT", "/config/server")[0]?.body).toEqual({ awayNetworks: entries });
+      expect(fake.state.config.server.awayNetworks).toEqual(entries);
     }, WAIT);
   });
+
+  it.each([
+    [
+      "Home networks",
+      "server.homeNetworks",
+      "::/0",
+      "Enter a specific address, such as 192.168.7.129, 192.168.7.0/24, or home.example.com.",
+    ],
+    [
+      "Away networks",
+      "server.awayNetworks",
+      "192.168.178.254-201",
+      "Enter an IP address, subnet, trailing IPv4 wildcard or ordered address range.",
+    ],
+  ])(
+    "saves the custom address while keeping a rejected %s edit for correction",
+    async (label, field, invalid, message) => {
+      const { fake } = renderApp("/apps/overview");
+      vi.mocked(fetch).mockImplementation((input, init) => {
+        if (init?.method === "PUT" && String(input).endsWith("/config/server")) {
+          return Promise.resolve(
+            Response.json(
+              {
+                error: {
+                  code: "validation",
+                  fields: [{ field, message }],
+                },
+              },
+              { status: 400 },
+            ),
+          );
+        }
+        return fake.fetch(input, init);
+      });
+      const networks = await screen.findByLabelText(label, {}, WAIT);
+      const custom = await screen.findByLabelText("Custom server URLs", {}, WAIT);
+      fireEvent.change(networks, { target: { value: invalid } });
+      fireEvent.change(custom, { target: { value: "http://192.168.7.129:3400/" } });
+      fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
+      await waitFor(() => {
+        expect(fake.state.config.plex.customUrls).toEqual(["http://192.168.7.129:3400/"]);
+        expect(networks).toHaveValue(invalid);
+        expect(networks).toHaveAttribute("aria-invalid", "true");
+      }, WAIT);
+    },
+  );
 
   it("rejects non-URL junk in Custom server URLs with a translated message while accepting Tailscale CGNAT URLs", async () => {
     const { fake } = renderApp("/apps/overview");

@@ -118,6 +118,15 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 placeholder: "203.0.113.10, 2001:db8:1::/56, home.example.com",
               },
               {
+                key: "awayNetworks",
+                label: { source: "Away networks" },
+                kind: "list",
+                help: {
+                  source: "Treat these addresses as away for playback, even on a private network.",
+                },
+                placeholder: "192.168.178.201-192.168.178.254, 10.8.0.0/24",
+              },
+              {
                 key: "trustedProxyCIDRs",
                 label: {
                   source: "Trusted reverse proxies",
@@ -2196,6 +2205,15 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                     "Enter your home’s public IP address, exact subnet, or dynamic DNS name. After an address change, playback may count as away until DNS updates.",
                 },
                 placeholder: "203.0.113.10, 2001:db8:1::/56, home.example.com",
+              },
+              {
+                key: "awayNetworks",
+                label: { source: "Away networks" },
+                kind: "list",
+                help: {
+                  source: "Treat these addresses as away for playback, even on a private network.",
+                },
+                placeholder: "192.168.178.201-192.168.178.254, 10.8.0.0/24",
               },
               {
                 key: "trustedProxyCIDRs",

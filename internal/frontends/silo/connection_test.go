@@ -32,6 +32,11 @@ func TestConnectionAndAccountDiscovery(t *testing.T) {
 	}
 	values := map[string]json.RawMessage{}
 	host := frontend.Host{
+		HostConfig: func() frontend.HostConfig {
+			var cfg frontend.HostConfig
+			cfg.Server.AwayNetworks = []string{"192.168.178.*"}
+			return cfg
+		},
 		Identity:     identity,
 		Sessions:     testScopedMedia{frontendtest.Sessions{}},
 		Capabilities: frontendtest.Capabilities{},
@@ -110,6 +115,10 @@ func TestConnectionAndAccountDiscovery(t *testing.T) {
 		if w.Code != 200 || !strings.Contains(w.Body.String(), match) {
 			t.Fatalf("connection readback: %d %s", w.Code, w.Body)
 		}
+	}
+	w = call("GET", "/api/v2/playback/connection", "", "grant", "192.168.178.201", "tv")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"connection":"remote"`) {
+		t.Fatalf("VPN connection: %d %s", w.Code, w.Body)
 	}
 	w = call("GET", "/api/v2/playback/connection", "", "grant", "192.168.2.10", "tv")
 	if w.Code != 200 || strings.Contains(w.Body.String(), `"probe":`) {

@@ -603,6 +603,33 @@ Matches use home quality and skip the remote bitrate cap and upload budget.
 The setting is per server in a cluster. The owner console, MCP, and
 LAN-only discovery continue to use the server’s own LAN rules.
 
+### Count VPN clients as away from home
+
+If a VPN assigns private addresses, Ether normally treats those clients as
+local. Under **Apps › Overview › Away from home › Away networks**, enter
+the addresses Ether sees for the VPN clients. Check **Activity › Network**
+during playback. Behind a proxy, verify that Ether sees the client address
+before adding an entry. Listing the proxy itself can affect every client.
+
+For example, if a FRITZ!Box assigns WireGuard clients addresses from
+`192.168.178.201` through `192.168.178.254`, enter
+`192.168.178.201-192.168.178.254` or `192.168.178.201-254`. Both ends
+are included. Check the addresses in your own VPN profiles first. If other
+devices share the range, list the individual VPN addresses instead.
+
+Separate entries with commas. Ether accepts individual IPv4 and IPv6
+addresses, CIDR subnets such as `10.8.0.0/24`, ranges such as
+`fd00::200-fd00::254`, and whole trailing IPv4 octets written as `*`.
+For example, `192.168.178.*` matches the entire `192.168.178.0/24`,
+including devices at home. In `config.json`, use an array such as
+`"awayNetworks": ["192.168.178.201-254", "10.8.0.0/24"]` under `server`.
+
+**Away networks** takes priority over **Home networks** and automatic
+local detection. Away quality rules, remote bitrate limits, the upload
+budget and remote playback restrictions apply. Clear the list to restore
+normal detection. Each server has its own list. These settings leave
+console access, proxy trust and LAN discovery unchanged.
+
 ### The TV is at home but the stream says Remote
 
 Open **Activity**, select the stream and look under **Network**. Compare

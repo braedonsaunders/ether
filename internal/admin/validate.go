@@ -434,6 +434,12 @@ func (v *validator) checkServer(cfg config.Config) {
 			break
 		}
 	}
+	for _, raw := range cfg.Server.AwayNetworks {
+		if err := clientnet.ValidateAwayEntry(raw); err != nil {
+			v.add("server.awayNetworks", "%s", err)
+			break
+		}
+	}
 	for _, raw := range cfg.Server.HomeNetworks {
 		if strings.TrimSpace(raw) == "" {
 			continue

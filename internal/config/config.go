@@ -255,6 +255,8 @@ type Server struct {
 	TrustedProxyCIDRs []string `json:"trustedProxyCIDRs,omitempty"`
 	// HomeNetworks marks additional client networks as local for playback.
 	HomeNetworks []string `json:"homeNetworks,omitempty"`
+	// AwayNetworks overrides both private and configured home networks for playback.
+	AwayNetworks []string `json:"awayNetworks,omitempty"`
 	// AllowRemoteConsole lets the owner console (/ether/) answer clients
 	// outside the home network (through a domain or reverse proxy). Off by
 	// default; sign-in still admits only the owner's Plex account.

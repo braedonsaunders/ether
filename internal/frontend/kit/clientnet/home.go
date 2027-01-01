@@ -74,6 +74,6 @@ func ClassifyHome(ip netip.Addr, entries []string) Locality {
 }
 
 // PlaybackLAN classifies a verified source for playback quality and policy.
-func PlaybackLAN(ip netip.Addr, entries []string) bool {
-	return ClassifyHome(ip, entries).Local
+func PlaybackLAN(ip netip.Addr, home, away []string) bool {
+	return !matchesAway(ip, away) && ClassifyHome(ip, home).Local
 }

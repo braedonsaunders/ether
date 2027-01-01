@@ -201,6 +201,11 @@ func LAN(ip netip.Addr) bool {
 // LocalityReason returns a human-readable explanation for a session's computed
 // local-vs-remote classification from its resolved source IP and remote flag.
 func LocalityReason(ipStr string, remote bool, home ...string) string {
+	return PlaybackReason(ipStr, remote, home, nil)
+}
+
+// PlaybackReason explains the recorded decision using the current network lists.
+func PlaybackReason(ipStr string, remote bool, home, away []string) string {
 	ip, err := netip.ParseAddr(strings.TrimSpace(ipStr))
 	if err != nil || !ip.IsValid() {
 		if remote {
@@ -210,6 +215,9 @@ func LocalityReason(ipStr string, remote bool, home ...string) string {
 	}
 	ip = ip.Unmap().WithZone("")
 	if remote {
+		if matchesAway(ip, away) {
+			return fmt.Sprintf("Remote network (source %s, listed in Away networks)", ip)
+		}
 		return fmt.Sprintf("Remote network (source %s)", ip)
 	}
 	if c := ClassifyHome(ip, home); c.Local {

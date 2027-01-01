@@ -18,7 +18,7 @@ func (c *Config) HomeSettings() (look, limits uint64) {
 		return 0, 0
 	}
 	rest := *c
-	rest.Server = Server{HomeNetworks: c.Server.HomeNetworks}
+	rest.Server = Server{HomeNetworks: c.Server.HomeNetworks, AwayNetworks: c.Server.AwayNetworks}
 	rest.FrontendPorts, rest.Cache, rest.SharedCache, rest.Database, rest.Outbound = nil, Cache{}, nil, Database{}, Outbound{}
 	rest.Transcode, rest.DiscMenus, rest.Downloads, rest.Markers = Transcode{}, DiscMenus{}, Downloads{}, Markers{}
 	rest.OpenSubtitles, rest.SubDL, rest.SubSource, rest.Napisy24, rest.NapiProjekt, rest.Subtitles = OpenSubtitles{}, SubDL{}, SubSource{}, Napisy24{}, NapiProjekt{}, Subtitles{}
