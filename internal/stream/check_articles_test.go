@@ -174,6 +174,22 @@ func TestCheckArticlesBoundsAndBackgroundPriority(t *testing.T) {
 	}
 }
 
+func TestUnansweredRepostInArchiveCheck(t *testing.T) {
+	for _, name := range []string{"film.rar", "a41b02c32de647fd"} {
+		t.Run(name, func(t *testing.T) {
+			f := newPriorityRecordingFetcher()
+			doc := post(t, f.fakeFetcher, 50_000, postFile{name: name, data: mkvBytes(23, 100_000)})
+			doc = withRepost(t, f.fakeFetcher, doc, name, 1, samePart)
+			f.setMissing(postID(name, 1))
+			f.bodyErr[altID(name, 1)] = core.WithUnansweredProvider(core.ErrArticleCorrupt)
+			e := newTestEngine(t, f, nil, Options{})
+			if verdict, err := e.CheckArticles(t.Context(), "post", doc); err == nil || core.ConclusiveDamage(err) {
+				t.Fatalf("check returned %+v, %v", verdict, err)
+			}
+		})
+	}
+}
+
 func TestCheckArticlesMissingAndErrors(t *testing.T) {
 	t.Run("missing article on STAT", func(t *testing.T) {
 		ff := newPriorityRecordingFetcher()

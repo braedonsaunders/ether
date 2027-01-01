@@ -2381,7 +2381,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 						return m.ReplaceWarmSource(ctx, &u, key, caps, res.Release, resumeOffset, title.Runtime, err)
 					})
 					cancel()
-				} else {
+				} else if core.ConclusiveDamage(err) {
 					m.markBad(res.Release, res.NZB, "opening prefetch: "+err.Error())
 				}
 				m.log.Warn("prepared opening rejected", "key", key, "release", res.Release.ID, "err", err)

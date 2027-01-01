@@ -207,6 +207,8 @@ func spendingResult(err error) string {
 		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
+	case !core.ConclusiveDamage(err):
+		return "unknown"
 	case errors.Is(err, core.ErrArticleMissing), errors.Is(err, core.ErrNotCached), errors.Is(err, core.ErrReleaseRejected):
 		return "unavailable"
 	default:

@@ -22,7 +22,7 @@ func (m *Manager) ReplaceWarmSource(ctx context.Context, user *core.User, key co
 	ctx = core.WithUnattendedSearch(ctx)
 	id := identity{userID: user.ID, key: key, clientID: caps.ClientID}
 	var mismatch *runtimeMismatchError
-	if !errors.As(failure, &mismatch) {
+	if !errors.As(failure, &mismatch) && core.ConclusiveDamage(failure) {
 		if err := m.markUnreadable(ctx, old, nil, failure.Error()); err != nil {
 			return err
 		}
@@ -77,7 +77,7 @@ func (m *Manager) ReplaceWarmSource(ctx context.Context, user *core.User, key co
 	}
 	if err := m.deps.Engine.Prefetch(ctx, res.Release.ID, res.NZB, start, length); err != nil {
 		m.rememberOpenFailure(ctx, s, res.Release, err)
-		if permanentSourceFailure(err) {
+		if permanentSourceFailure(err) && core.ConclusiveDamage(err) {
 			m.markBad(res.Release, res.NZB, err.Error())
 		}
 		return err

@@ -270,6 +270,7 @@ func TestLayoutSays(t *testing.T) {
 		{stream.ErrNoSavedLayout, false, keep.NZBNotMedia},
 		{stream.ErrNoPlayableFile, false, keep.NZBNotMedia},
 		{stream.ErrNoPlayableFile, true, keep.NZBWrongFile},
+		{core.WithUnansweredProvider(archive.ErrCorrupt), false, ""},
 		{core.ErrNotAvailable, true, keep.NZBWrongFile},
 		{core.ErrWrongContent, false, keep.NZBWrongFile},
 		{errors.New("connection reset"), false, ""},

@@ -18,7 +18,7 @@ import (
 // when no other copy plays.
 func TestUnreadableStartFailsOver(t *testing.T) {
 	corrupt := fmt.Errorf("%w: stream: offset 2150400 not found in part 4: archive: corrupt or truncated header", core.ErrReleaseRejected)
-	start := func(t *testing.T, binding core.SourceBinding, others ...string) (*harness, string, error) {
+	start := func(t *testing.T, binding core.SourceBinding, cause error, others ...string) (*harness, string, error) {
 		copies := []*fakeRelease{mkv("A", 100_000, time.Minute)}
 		for _, id := range others {
 			copies = append(copies, mkv(id, 100_000, time.Minute))
@@ -32,12 +32,12 @@ func TestUnreadableStartFailsOver(t *testing.T) {
 		}
 		h.m.BindSource(ps.ID, binding)
 		h.tr.addHLS(ps.ID)
-		h.m.lookup(ps.ID).current().noteReadFailure(corrupt)
+		h.m.lookup(ps.ID).current().noteReadFailure(cause)
 		return h, ps.ID, h.m.FailoverInput(t.Context(), ps.ID, h.m.InputURL(ps.ID), 0)
 	}
 	for name, binding := range map[string]core.SourceBinding{"auto offer": core.SourceBindingAuto, "explicit pick": core.SourceBindingExplicit} {
 		t.Run(name+" fails over", func(t *testing.T) {
-			h, id, err := start(t, binding, "B")
+			h, id, err := start(t, binding, corrupt, "B")
 			if err != nil {
 				t.Fatalf("it did not fail over: %v", err)
 			}
@@ -50,8 +50,19 @@ func TestUnreadableStartFailsOver(t *testing.T) {
 			}
 		})
 	}
+	for name, binding := range map[string]core.SourceBinding{"resumed": core.SourceBindingRemembered, "picked": core.SourceBindingExplicit} {
+		t.Run(name+" during outage", func(t *testing.T) {
+			h, id, err := start(t, binding, core.WithUnansweredProvider(core.ErrArticleCorrupt), "B")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if current, ok := h.m.Session(id); !ok || current.Resolution.Release.ID != "B" || h.resolver.isBad("A") {
+				t.Fatalf("expected B without blocking A: %+v, bad=%t", current, h.resolver.isBad("A"))
+			}
+		})
+	}
 	t.Run("explicit pick without another copy ends with a clear reason", func(t *testing.T) {
-		h, id, err := start(t, core.SourceBindingExplicit)
+		h, id, err := start(t, core.SourceBindingExplicit, corrupt)
 		if !errors.Is(err, core.ErrVersionUnreadable) || !errors.Is(err, core.ErrReleaseRejected) {
 			t.Fatalf("explicit pick: %v", err)
 		}

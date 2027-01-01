@@ -466,7 +466,7 @@ func (s *Service) observe(ctx context.Context, rel core.Release, keys []string, 
 	if evidence == nil || !eligibleObservation(ctx) {
 		return
 	}
-	if transientResult(err) {
+	if !core.ConclusiveDamage(err) || transientResult(err) {
 		return
 	}
 	cfg, providers := s.config()

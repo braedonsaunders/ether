@@ -46,6 +46,9 @@ func (e *Engine) segment(ctx context.Context, r *release, pf *postedFile, i int,
 		prio = core.PriorityPrefetch
 	}
 	seg, err := e.segmentRaw(ctx, r, pf, i, prio, fo)
+	if err != nil {
+		noteBuildReadFailure(ctx, err)
+	}
 	if fo.onMissing != nil && isMissing(err) && ctx.Err() == nil && fo.onMissing() && fo.repairProgress != nil {
 		report := fo.repairProgress
 		fo.repairProgress = func(pf *postedFile, slot int, event core.RepairEvent) core.RepairWindow {
@@ -77,6 +80,8 @@ func (e *Engine) repairFailedSegment(ctx context.Context, r *release, pf *posted
 	}
 	// Dependency fetches are not the article the foreground reader awaits.
 	fo.windowRead = windowRead{}
+	// What a repair can't read for itself says nothing of the release.
+	ctx = context.WithValue(ctx, buildReadsKey{}, nil)
 	if fixed, ok := e.repairArticle(ctx, r, pf, i, prio, fo); ok {
 		return fixed, nil
 	}

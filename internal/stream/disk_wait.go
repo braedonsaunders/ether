@@ -308,7 +308,7 @@ func (e *Engine) loadFlight(ctx context.Context, fl *flight, pf *postedFile, i i
 		seg = e.readStored(ctx, pf, i, global, fo)
 	}
 	if seg == nil {
-		if errors.Is(err, core.ErrArticleMissing) {
+		if errors.Is(err, core.ErrArticleMissing) && core.ConclusiveDamage(err) {
 			e.noteMissing(pf, id, fo)
 		}
 		return nil, false, err

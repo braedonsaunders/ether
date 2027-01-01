@@ -236,6 +236,8 @@ func (a *App) keepLayout(ctx context.Context, rec *vault.Record, r core.Release,
 // for, "" when the error says nothing of the posting.
 func layoutSays(err error, pack bool) string {
 	switch {
+	case !core.ConclusiveDamage(err):
+		return ""
 	case errors.Is(err, core.ErrArticleMissing), errors.Is(err, stream.ErrIncomplete), errors.Is(err, archive.ErrMissingVolume):
 		return keep.NZBIncomplete
 	case errors.Is(err, core.ErrWrongContent), errors.Is(err, core.ErrNotAvailable), pack && errors.Is(err, stream.ErrNoPlayableFile):

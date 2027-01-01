@@ -368,7 +368,7 @@ func (r *KindResolver) recordUsenetPlaybackFailure(releaseKey, nzbHash, contentI
 }
 
 func classifyUsenetPlaybackFailure(err error) (reason string, articleMissing bool, ok bool) {
-	if err == nil ||
+	if err == nil || !core.ConclusiveDamage(err) ||
 		errors.Is(err, io.EOF) ||
 		errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded) ||

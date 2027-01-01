@@ -572,16 +572,20 @@ func (pass *resolvePass) settleFailure() passAnswer {
 	}
 	// An occupied provider is temporary; keep the title available and expose
 	// the actionable busy outcome instead of remembering a failed title.
+	unanswered := false
 	for _, c := range all {
 		ct := &pass.trace.Candidates[c.trace]
+		if !core.ConclusiveDamage(ct.err) {
+			unanswered = true
+		}
 		if c.rel.StreamProvider != "" && errors.Is(ct.err, core.ErrStreamLimit) {
 			pass.trace.Err = "provider busy"
 			return answered(nil, fmt.Errorf("provider busy: %w", ct.err))
 		}
 	}
-	// A capped warm-up did not check every candidate, so it proves nothing.
+	// Neither a capped warm-up nor an unanswered provider rules out the title.
 	totalMembers := countGroupedMembers(pass.candidates)
-	if !pass.clientRejected && !pass.rescueSkipped && !pass.hasExclude && totalMembers <= maxHealthAttempts && !(core.IsSpeculative(pass.ctx) && totalMembers > speculativeHealthAttempts) && !pass.coverage.Incomplete() {
+	if !unanswered && !pass.clientRejected && !pass.rescueSkipped && !pass.hasExclude && totalMembers <= maxHealthAttempts && !(core.IsSpeculative(pass.ctx) && totalMembers > speculativeHealthAttempts) && !pass.coverage.Incomplete() {
 		s.setUnavailableFor(pass.ctx, int64(pass.title.Key), pass.search.Sources, min(s.cooloff(), failedHealthTTL))
 	}
 	pass.trace.Err = "no healthy candidates"

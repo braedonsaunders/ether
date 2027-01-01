@@ -542,7 +542,7 @@ func (m *Manager) notePinnedFailure(ctx context.Context, s *session, rel core.Re
 	pins, ok := m.deps.Resolver.(interface {
 		NotePinnedOpenFailure(context.Context, core.ResolveRequest, string, string)
 	})
-	if ok && ctx.Err() == nil && !core.IsBackgroundAnalysis(ctx) && core.IndexerPurpose(ctx) != core.IndexerPurposeDetail {
+	if ok && ctx.Err() == nil && !core.IsBackgroundAnalysis(ctx) && core.IndexerPurpose(ctx) != core.IndexerPurposeDetail && core.ConclusiveDamage(err) {
 		pins.NotePinnedOpenFailure(ctx, core.ResolveRequest{Title: s.title, Client: s.caps}, rel.ID, OwnerError(err))
 	}
 	return ok
@@ -580,8 +580,9 @@ func (m *Manager) notePreferredOpenFailure(ctx context.Context, s *session, pref
 		errors.Is(err, context.Canceled) || errors.Is(err, errRuntimeMismatchDeferred) || errors.Is(err, frontend.ErrTrackSourceUnavailable) {
 		return
 	}
-	rejected := errors.Is(err, core.ErrWrongContent)
-	if permanentSourceFailure(err) {
+	conclusive := core.ConclusiveDamage(err)
+	rejected := conclusive && errors.Is(err, core.ErrWrongContent)
+	if conclusive && permanentSourceFailure(err) {
 		if !errors.Is(err, core.ErrReleaseRejected) || m.releaseBlockedLocally(releaseID) {
 			return
 		}

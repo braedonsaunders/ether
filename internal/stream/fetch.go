@@ -1311,10 +1311,15 @@ func (e *Engine) fetchFlight(ctx context.Context, fl *flight, pf *postedFile, i 
 		}
 		if errors.Is(err, core.ErrArticleMissing) || errors.Is(err, core.ErrUnmeteredArticleUnavailable) {
 			// A repost of the part is tried before PAR2 repair or failover.
-			if seg, aerr := e.loadAlternate(ctx, pf, i, prio, fo); seg != nil || aerr != nil {
+			seg, unanswered, aerr := e.loadAlternate(ctx, pf, i, prio, fo)
+			if seg != nil || aerr != nil {
 				return seg, false, aerr
 			}
-			if errors.Is(err, core.ErrArticleMissing) && !fo.maybeStored {
+			if unanswered {
+				// Keep the primary miss for repair and failover. The repost
+				// may still serve this slot, so do not report it missing.
+				err = core.WithUnansweredProvider(err)
+			} else if errors.Is(err, core.ErrArticleMissing) && !fo.maybeStored {
 				e.noteMissing(pf, id, fo)
 			}
 			return nil, false, fmt.Errorf("stream: %s part %d <%s>: %w", pf.Name(), i+1, id, err)
@@ -1463,19 +1468,21 @@ func (e alternateUnavailable) Unwrap() error { return e.error }
 // loadAlternate fetches slot i from its repost message-IDs, in NZB order,
 // after the primary article is missing on every provider. A repost is used
 // only when its yEnc header places it exactly on the slot (fitsSlot). It
-// returns (nil, nil) when no repost served and all reposts could be ruled
-// out. A transient provider error leaves the slot's availability unknown.
-func (e *Engine) loadAlternate(ctx context.Context, pf *postedFile, i int, prio core.Priority, fo fetchOpts) (*segData, error) {
+// returns a transient error if one prevented a decision. When the primary
+// miss stands, the bool says whether a provider left a repost undecided.
+func (e *Engine) loadAlternate(ctx context.Context, pf *postedFile, i int, prio core.Priority, fo fetchOpts) (*segData, bool, error) {
+	var unanswered bool
 	var undecided error
 	for _, alt := range pf.alternates(i) {
 		data, part, err := e.bodyPart(ctx, pf, i, alt, prio, fo)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, false, ctx.Err()
 			}
 			if errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, errRepairAllowance) {
-				return nil, err
+				return nil, false, err
 			}
+			unanswered = unanswered || !core.ConclusiveDamage(err)
 			if !isMissing(err) && !errors.Is(err, core.ErrArticleCorrupt) && !errors.Is(err, ErrCorrupt) {
 				undecided = err
 			}
@@ -1493,12 +1500,15 @@ func (e *Engine) loadAlternate(ctx context.Context, pf *postedFile, i int, prio 
 		if debuggate.Enabled(ctx, e.log) {
 			e.log.Debug("served part from repost", "part", i+1)
 		}
-		return seg, nil
+		return seg, false, nil
 	}
 	if undecided != nil {
-		return nil, alternateUnavailable{undecided}
+		if unanswered {
+			undecided = core.WithUnansweredProvider(undecided)
+		}
+		return nil, false, alternateUnavailable{undecided}
 	}
-	return nil, nil
+	return nil, unanswered, nil
 }
 
 // maxArticleBytes bounds plausible decoded article ranges.

@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"io"
 	"iter"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Sentinel errors. Errors returned by this package wrap one of these (via
@@ -168,7 +170,11 @@ func readAt(r io.ReaderAt, buf []byte, off, limit int64) error {
 		return nil
 	}
 	if n < len(buf) && errors.Is(err, io.ErrUnexpectedEOF) {
-		return fmt.Errorf("archive: short read at offset %d (%d of %d bytes): %w", off, n, len(buf), ErrCorrupt)
+		cause := ErrCorrupt
+		if !core.ConclusiveDamage(err) {
+			cause = core.WithUnansweredProvider(cause)
+		}
+		return fmt.Errorf("archive: short read at offset %d (%d of %d bytes): %w", off, n, len(buf), cause)
 	}
 	return fmt.Errorf("archive: read at offset %d: %w", off, err)
 }

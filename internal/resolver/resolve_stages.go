@@ -381,6 +381,9 @@ func (s *Service) resolvePreferred(ctx context.Context, req core.ResolveRequest,
 			out.resolution.PreferenceUsed = pinID
 		}
 		return out, nil
+	case !core.ConclusiveDamage(trace.Candidates[cand.trace].err):
+		reason := candidateReason(trace, pinID)
+		note(PinUnavailable, reason, "unavailable: "+reason)
 	default:
 		reason := candidateReason(trace, pinID)
 		note(PinUnhealthy, reason, "unhealthy: "+reason)

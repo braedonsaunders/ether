@@ -2,6 +2,7 @@ package playback
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -95,6 +96,15 @@ func (s *spySpeculativeResolver) Resolve(ctx context.Context, req core.ResolveRe
 		s.remaining = time.Until(deadline)
 	}
 	return s.Resolver.Resolve(ctx, req)
+}
+
+func TestCheckFileAvailabilityWithUnansweredProvider(t *testing.T) {
+	r := mkv("one", 1<<20, time.Minute)
+	r.OpenErr = core.WithUnansweredProvider(core.ErrReleaseRejected)
+	h := newHarness(t, []*fakeRelease{r}, []string{r.ID})
+	if live, err := h.m.CheckFileAvailability(t.Context(), owner, movieKey, defaultCaps("tv"), r.ID); live || !errors.Is(err, errFileCheckInconclusive) {
+		t.Fatalf("file check = %t, %v", live, err)
+	}
 }
 
 func TestCheckFileAvailabilityUsesUpdatedTimeout(t *testing.T) {

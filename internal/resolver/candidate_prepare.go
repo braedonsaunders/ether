@@ -532,7 +532,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 			// ranked validation. Remember confirmed health failures there too.
 			if ctx.Err() == nil && result.healthChecked && !result.healthCached && result.stagedHealth == nil &&
 				!core.IsOwnerPinnedRelease(ctx, rel.ID) &&
-				(result.err == nil && !result.healthy || permanentFailure(result.err)) {
+				(result.err == nil && !result.healthy || permanentFailure(result.err) && core.ConclusiveDamage(result.err)) {
 				s.recordCheckFailed(ctx, rel, result.nzb)
 			}
 		}()
@@ -793,7 +793,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 						v.err = fmt.Errorf("%w: %w", core.ErrSourceLayoutUnknown, v.err)
 					}
 				}
-				if protocolOf(rel) == core.ProtocolUsenet && !v.healthCached && errors.Is(v.err, core.ErrArticleMissing) {
+				if protocolOf(rel) == core.ProtocolUsenet && !v.healthCached && errors.Is(v.err, core.ErrArticleMissing) && core.ConclusiveDamage(v.err) {
 					core.ReportMissingUsenetCheck(ctx, rel.ID, time.Since(at))
 					if !pinned {
 						// A conclusive negative applies to the same NZB even

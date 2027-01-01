@@ -887,7 +887,7 @@ func (s *Service) validateRankedFrom(ctx context.Context, cands []candidate, fro
 				if !errors.Is(v.err, errHealthBudget) {
 					transient = errors.Join(transient, v.err)
 				}
-			} else {
+			} else if core.ConclusiveDamage(v.err) {
 				s.recordFailedValidation(ctx, origLeader.rel, v)
 				s.recordReputation(ctx, origLeader.rel.Indexer, false)
 			}

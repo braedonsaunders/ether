@@ -505,7 +505,7 @@ func holdsOthers(rel core.Release, contentKeys ...string) bool {
 // only that a pack lacks the episode or file that was asked for: it holds the others, and
 // recordFailedValidation remembers it for that one.
 func (s *Service) recordUsenetRejection(rel core.Release, payload []byte, err error) {
-	if holdsOthers(rel) && (errors.Is(err, stream.ErrNoPlayableFile) || errors.Is(err, core.ErrWrongContent)) {
+	if !core.ConclusiveDamage(err) || holdsOthers(rel) && (errors.Is(err, stream.ErrNoPlayableFile) || errors.Is(err, core.ErrWrongContent)) {
 		return
 	}
 	s.recordUsenetVerdict(rel, payload, false, err.Error())

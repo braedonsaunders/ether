@@ -379,6 +379,22 @@ func TestPolicyAndSourceChangesInvalidateEvidence(t *testing.T) {
 		t.Fatal("reconfiguration retained evidence", at, e)
 	}
 }
+func TestUnansweredProviderLeavesFeedCheckUnknown(t *testing.T) {
+	x := setup(t)
+	x.v.failure = core.WithUnansweredProvider(core.ErrReleaseRejected)
+	x.f.pages = [][]core.Release{{x.release("unread")}}
+	if err := x.s.Cycle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	st, err := x.s.Status(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Counts["unknown"] != 1 || st.Counts["unavailable"] != 0 || spendingResult(x.v.failure) != "unknown" {
+		t.Fatalf("states %v, spending %s", st.Counts, spendingResult(x.v.failure))
+	}
+}
+
 func TestFailureIsSourceScopedAndSyncIsBounded(t *testing.T) {
 	x := setup(t)
 	x.v.failure = core.ErrArticleMissing
