@@ -88,8 +88,10 @@ func TestFetchTokensEnableBoth(t *testing.T) {
 		t.Fatalf("unexpected second summary: %+v", res2)
 	}
 
-	// If account 2 is marked account_token, re-running refreshes its token and clears the problem.
-	if _, err := h.svc.db.ExecContext(h.ctx, `UPDATE plexwatch_pms_viewer SET problem='account_token' WHERE server_id=? AND account_id=2`, srv.ID); err != nil {
+	// If account 2 is marked account_token with a future per-viewer backoff (next_allowed),
+	// re-running still refreshes its token and clears the problem and backoff.
+	futureNS := h.clock.Now().Add(3600 * 1e9).UnixNano()
+	if _, err := h.svc.db.ExecContext(h.ctx, `UPDATE plexwatch_pms_viewer SET problem='account_token', next_allowed=?, failures=2 WHERE server_id=? AND account_id=2`, futureNS, srv.ID); err != nil {
 		t.Fatalf("mark account_token: %v", err)
 	}
 	res3, err := h.svc.FetchTokensEnableBoth(h.ctx, srv.ID)

@@ -1018,9 +1018,9 @@ func (s *Servers) FetchTokensEnableBoth(ctx context.Context, id int64) (PMSFetch
 	now := s.now()
 	nowNS := now.UnixNano()
 	var cooldown int64
-	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(next_allowed), 0) FROM plexwatch_pms_viewer WHERE server_id=?`, id).Scan(&cooldown)
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(next_allowed), 0) FROM plexwatch_pms_viewer WHERE server_id=? AND problem='rate_limited'`, id).Scan(&cooldown)
 	var heldCooldown int64
-	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(held_next_allowed, 0) FROM plexwatch_pms WHERE id=?`, id).Scan(&heldCooldown)
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(held_next_allowed, 0) FROM plexwatch_pms WHERE id=? AND problem='rate_limited'`, id).Scan(&heldCooldown)
 	if heldCooldown > cooldown {
 		cooldown = heldCooldown
 	}
@@ -1055,9 +1055,25 @@ func (s *Servers) FetchTokensEnableBoth(ctx context.Context, id int64) (PMSFetch
 				if delay < 30*time.Second {
 					delay = 30 * time.Second
 				}
+				if delay > 24*time.Hour {
+					delay = 24 * time.Hour
+				}
 				retryAt := s.now().Add(delay).UnixNano()
-				_, _ = s.db.ExecContext(ctx, `UPDATE plexwatch_pms_viewer SET next_allowed=CASE WHEN next_allowed<? THEN ? ELSE next_allowed END WHERE server_id=?`, retryAt, retryAt, id)
-				_, _ = s.db.ExecContext(ctx, `UPDATE plexwatch_pms SET held_next_allowed=CASE WHEN held_next_allowed<? THEN ? ELSE held_next_allowed END WHERE id=?`, retryAt, retryAt, id)
+				tx, txErr := s.db.BeginTx(ctx, nil)
+				if txErr != nil {
+					return PMSFetchTokensResult{}, txErr
+				}
+				if _, txErr = tx.ExecContext(ctx, `UPDATE plexwatch_pms_viewer SET next_allowed=CASE WHEN next_allowed<? THEN ? ELSE next_allowed END, problem='rate_limited' WHERE server_id=?`, retryAt, retryAt, id); txErr != nil {
+					_ = tx.Rollback()
+					return PMSFetchTokensResult{}, txErr
+				}
+				if _, txErr = tx.ExecContext(ctx, `UPDATE plexwatch_pms SET held_next_allowed=CASE WHEN held_next_allowed<? THEN ? ELSE held_next_allowed END, problem='rate_limited' WHERE id=?`, retryAt, retryAt, id); txErr != nil {
+					_ = tx.Rollback()
+					return PMSFetchTokensResult{}, txErr
+				}
+				if txErr = tx.Commit(); txErr != nil {
+					return PMSFetchTokensResult{}, txErr
+				}
 				s.log.Warn("plex shared token validation rate limited", "serverId", id, "retryAfter", delay)
 				rateLimited = true
 				res.Failed++
@@ -1084,6 +1100,8 @@ func (s *Servers) FetchTokensEnableBoth(ctx context.Context, id int64) (PMSFetch
 			in_skip=CASE WHEN ?<>0 THEN 0 ELSE in_skip END,
 			in_boundary=CASE WHEN ?<>0 THEN '' ELSE in_boundary END,
 			next_run=?,
+			next_allowed=0,
+			failures=0,
 			problem=''
 			WHERE server_id=? AND account_id=? AND user_id=? AND direction=? AND token=?`,
 			sealed, nextDir,
