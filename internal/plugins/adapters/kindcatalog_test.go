@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1466,5 +1467,117 @@ func TestKindCatalogManifestViewHistoryTab(t *testing.T) {
 	}
 	if len(v2Page.Items) != 1 || v2Page.Items[0].Title != "Beta" {
 		t.Fatalf("viewer 2 history = %+v, want [Beta]", v2Page.Items)
+	}
+}
+
+func TestKindCatalogPluginJumpCountsFollowListing(t *testing.T) {
+	h := newKindTestHarness(t, 250*time.Millisecond, nil)
+	ctx := context.Background()
+	const pluginID = "community.example.radio"
+	installStudioManifest(t, h.mgr, map[string]any{
+		"id":      pluginID,
+		"version": "1.0.0",
+		"name":    "Radio",
+		"ether": map[string]any{
+			"protocol":     1,
+			"kind":         "content",
+			"summary":      "Internet radio",
+			"runtime":      map[string]any{"kind": "hosted", "entry": "dist/plugin.js"},
+			"capabilities": []string{"catalog_provider", "kind_resolver"},
+			"contributes": map[string]any{
+				"mediaKinds": []map[string]any{{
+					"key":   "radio",
+					"label": "Radio",
+					"media": "video",
+					"library": map[string]any{
+						"name": "Radio",
+						"card": "square",
+						"tabs": []map[string]any{
+							{"key": "stations", "label": "Stations", "kind": "view", "level": "station", "sort": "title", "direction": "asc"},
+							{"key": "library", "label": "Browse", "kind": "library"},
+						},
+					},
+					"levels": []map[string]any{
+						{"key": "country", "label": "Country", "role": "country", "container": true},
+						{"key": "station", "label": "Station", "role": "station", "playable": true, "media": "video"},
+					},
+					"fields": []map[string]any{
+						{"key": "country", "type": "string", "label": "Country", "indexed": true},
+						{"key": "genres", "type": "strings", "label": "Genres", "indexed": true},
+					},
+					"browse": map[string]any{"sorts": []string{"title", "rating"}, "facets": []string{"genres", "country"}, "search": true},
+					"sync":   map[string]any{"mode": "push"},
+				}},
+			},
+		},
+	}, nil)
+	var radioLib core.Library
+	for _, lib := range mustListLibs(t, h.libs) {
+		if lib.PluginID == pluginID {
+			radioLib = lib
+		}
+	}
+	if radioLib.ID == 0 {
+		t.Fatal("expected radio plugin library")
+	}
+	if _, err := h.items.KindUpsert(ctx, pluginID, "radio", []core.KindItem{
+		{ID: "c1", Level: "country", Title: "Brazil", Playable: false},
+		{ID: "c2", Level: "country", Title: "Canada"},
+		{ID: "s1", Level: "station", ParentID: "c1", Title: "12 FM", Playable: true},
+		{ID: "s2", Level: "station", ParentID: "c1", Title: "Alpha FM", Playable: true},
+		{ID: "s3", Level: "station", ParentID: "c1", Title: "Ångström Radio", Playable: true},
+		{ID: "s4", Level: "station", ParentID: "c1", Title: "Beta Radio", Playable: true},
+		{ID: "s5", Level: "station", ParentID: "c1", Title: "Zed FM", Playable: true},
+		{ID: "s6", Level: "station", ParentID: "c1", Title: "東京 Radio", Playable: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	exp := h.experienceFor(t, "vela")
+	viewer := &core.Viewer{ID: 1, IsOwner: true}
+	id := strconv.Itoa(int(radioLib.ID))
+	stationQuery := frontend.ItemQuery{Level: "station", Sort: core.SortTitle}
+	counts, ok, err := exp.PluginLibraryJumpCounts(ctx, viewer, id, stationQuery)
+	if err != nil || !ok {
+		t.Fatalf("PluginLibraryJumpCounts = (%v, %v, %v)", counts, ok, err)
+	}
+	got := map[string]int{}
+	for _, count := range counts {
+		got[count.Key] = count.Count
+	}
+	want := map[string]int{"#": 1, "A": 2, "B": 1, "Z": 1, "~": 1}
+	if !maps.Equal(got, want) {
+		t.Fatalf("station buckets = %v, want %v", got, want)
+	}
+	rootCounts, ok, err := exp.PluginLibraryJumpCounts(ctx, viewer, id, frontend.ItemQuery{Sort: core.SortTitle})
+	if err != nil || !ok {
+		t.Fatalf("root PluginLibraryJumpCounts = (%v, %v, %v)", rootCounts, ok, err)
+	}
+	rootGot := map[string]int{}
+	for _, count := range rootCounts {
+		rootGot[count.Key] = count.Count
+	}
+	if !maps.Equal(rootGot, map[string]int{"B": 1, "C": 1}) {
+		t.Fatalf("root buckets = %v, want only the two countries", rootGot)
+	}
+	if scoped, err := exp.PluginLibraryJumpScope(ctx, viewer, id, stationQuery); err != nil || !scoped {
+		t.Fatalf("PluginLibraryJumpScope = (%v, %v), want true", scoped, err)
+	}
+	h.users[2] = &core.User{ID: 2, Username: "child", MaxContentRating: "PG"}
+	if scoped, err := exp.PluginLibraryJumpScope(ctx, &core.Viewer{ID: 2}, id, stationQuery); err != nil || scoped {
+		t.Fatalf("rating-limited PluginLibraryJumpScope = (%v, %v), want false", scoped, err)
+	}
+	page, err := exp.LibraryItems(ctx, viewer, core.Device{}, id, frontend.ItemQuery{
+		Level: "station", Sort: core.SortTitle, NoTotal: true, CheapTotal: true, Limit: 50,
+		Filter: core.Filter{NameStartsWithOrGreater: "b"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, item := range page.Items {
+		names = append(names, item.Title)
+	}
+	if !slices.Equal(names, []string{"Beta Radio", "Zed FM", "東京 Radio"}) {
+		t.Fatalf("from=B listing = %q", names)
 	}
 }

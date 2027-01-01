@@ -1228,6 +1228,11 @@ func (s *Service) sanitizePluginLibraryQuery(ctx context.Context, lib core.Libra
 		Person:      q.Filter.Person,
 		TabRules:    q.Filter.TabRules,
 		TabFallback: q.Filter.TabFallback,
+		// Name bounds filter projected titles and start a jump-bucket window.
+		FirstCharacter:          q.Filter.FirstCharacter,
+		NameStartsWith:          q.Filter.NameStartsWith,
+		NameStartsWithOrGreater: q.Filter.NameStartsWithOrGreater,
+		NameLessThan:            q.Filter.NameLessThan,
 		// Owner tags apply to every library, declared or not: dropping them
 		// would answer a tag link with the plugin's whole catalogue.
 		Tags:     q.Filter.Tags,
@@ -1651,6 +1656,11 @@ func (s *Service) readPluginLibraryIndexedItems(ctx context.Context, v *core.Use
 	exactTotal := core.ExactListingTotal(ctx)
 	if lib.IsPluginBacked() && s.pluginTitlesHidden(v) {
 		return core.Page{Items: []core.Title{}, TotalExact: true}, nil
+	}
+	if q.PluginTitleFilter == nil {
+		// Projected-title predicates (including a jump bucket's name bound) are
+		// applied by the item store, so they must not gate SQL readiness.
+		q.PluginTitleFilter, q.Filter = core.SplitPluginTitleFilter(q.Filter)
 	}
 	if v != nil && core.CatalogViewerID(ctx) == 0 {
 		ctx = core.WithCatalogViewer(ctx, v)
