@@ -221,9 +221,10 @@ type File struct {
 	// Link is the provider-side link for the file (Real-Debrid hoster
 	// link, AllDebrid file link, Premiumize, Debrid-Link and Offcloud
 	// direct link).
-	Link     string
-	Zip      *ZipMember // non-nil when Path/Size name a member inside a provider server-side ZIP
-	selected bool       // Real-Debrid: already selected in a reused torrent
+	Link        string
+	Zip         *ZipMember // non-nil when Path/Size name a member inside a provider server-side ZIP
+	partialList bool       // AllDebrid supplied only some video links
+	selected    bool       // Real-Debrid: already selected in a reused torrent
 }
 
 // AcquireRequest asks a provider to make a torrent available.

@@ -173,3 +173,87 @@ func TestTorBoxFailedBeforeFinish(t *testing.T) {
 		t.Fatalf("terminal item: %v", err)
 	}
 }
+
+func TestAllDebridPlayLinks(t *testing.T) {
+	const status = `/v4.1/magnet/status {"status":"success","data":{"magnets":{"id":7,"statusCode":4}}}`
+	const full = `[{"n":"Film.mkv","s":1500000000,"l":"https://ad.example/1"}]`
+	const sidecar = `[{"n":"Film.mkv","s":1500000000,"l":"https://ad.example/1"},{"n":"info.nfo","s":13},{"n":"folder","e":null},{"n":"empty.mkv","s":0}]`
+	const partial = `[{"n":"Pack","e":[{"n":"Film.mkv","s":1500000000,"l":"https://ad.example/1"},{"n":"Other.mkv","s":1600000000}]}]`
+	for _, tc := range []struct {
+		name, first, last, want string
+		polls                   int
+		added                   bool
+	}{
+		{"sidecar", sidecar, sidecar, "Film.mkv", 1, false},
+		{"ready", full, full, "Film.mkv", 1, false},
+		{"empty then ready", "[]", full, "Film.mkv", 2, false},
+		{"missing then ready", partial, full, "Film.mkv", 2, true},
+		{"empty", "[]", "[]", "", 3, false},
+		{"still changing", "[]", partial, "Pack/Film.mkv", 3, true},
+		{"no link", `[{"n":"Film.mkv","s":12000}]`, `[{"n":"Film.mkv","s":12000}]`, "", 3, false},
+		{"linked choice", partial, partial, "Pack/Film.mkv", 1, false},
+		{"largest unlinked", partial, partial, "Pack/Film.mkv", 1, false},
+		{"new stable pack", partial, partial, "Pack/Film.mkv", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				replies := []string{status}
+				if tc.added {
+					replies = []string{
+						`/v4.1/magnet/status {"status":"success","data":{"magnets":[]}}`,
+						`/v4/magnet/upload {"status":"success","data":{"magnets":[{"id":7,"ready":true}]}}`,
+					}
+				}
+				for i := range tc.polls {
+					files := tc.last
+					if i == 0 {
+						files = tc.first
+					}
+					replies = append(replies, `/v4/magnet/files {"status":"success","data":{"magnets":[{"id":7,"files":`+files+`}]}}`)
+				}
+				p := newAllDebrid(testKey, scriptedOptions(t, replies...))
+				req := acquireReq(true)
+				if !tc.added {
+					req.TorrentID = "7"
+				}
+				if tc.name == "linked choice" {
+					req.Choose = sameFile(Payload{Path: tc.want, Size: 1500000000})
+				}
+				start := time.Now()
+				got, err := p.Acquire(t.Context(), req)
+				if tc.want == "" {
+					if pendingTorrent(err) != "7" {
+						t.Fatalf("want pending, got %v, %v", got, err)
+					}
+				} else if err != nil || got.File.Path != tc.want || got.File.Link == "" {
+					t.Fatalf("got %v, %v", got, err)
+				}
+				a := p.pace.answer(t.Context(), answerKey{hash: testHash}, time.Now())
+				if (a.verdict == answerCached) != (tc.last == full || tc.last == sidecar) || len(a.files) > 1 || tc.last == partial && len(a.files) != 0 {
+					t.Fatalf("remembered %+v", a)
+				}
+				if elapsed := time.Since(start); elapsed != time.Duration(tc.polls-1)*time.Millisecond {
+					t.Fatalf("waited %v", elapsed)
+				}
+			})
+		})
+	}
+}
+
+func TestAllDebridPartialVault(t *testing.T) {
+	const files = `/v4/magnet/files {"status":"success","data":{"magnets":[{"id":7,"files":[{"n":"Film.mkv","s":1500000000,"l":"https://ad.example/1"},{"n":"Other.mkv","s":1400000000}]}]}}`
+	opts := scriptedOptions(t, `/v4.1/magnet/status {"status":"success","data":{"magnets":{"id":7,"statusCode":4}}}`, files, `/v4/link/unlock {"status":"success","data":{"link":"https://cdn.example/movie","filesize":1500000000}}`)
+	opts.ReadyPolls = 2
+	p := newAllDebrid(testKey, opts)
+	svc := scriptedService(p.Kind(), p)
+	svc.SetVault(&slowVault{})
+	trials := NewPlaybackTrials(nil)
+	ctx := trials.Context(t.Context())
+	p.pace.writeAnswer(ctx, answerKey{hash: testHash}, learnedAnswer{verdict: answerPending, torrentID: "7"}, time.Now())
+	if _, err := svc.Acquire(ctx, torrentRelease("partial")); err != nil {
+		t.Fatal(err)
+	}
+	if trials.writes[testHash]["files"] != nil {
+		t.Fatal("partial inventory staged for vault")
+	}
+}

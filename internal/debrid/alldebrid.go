@@ -535,9 +535,12 @@ func (p *allDebrid) magnetFiles(ctx context.Context, id, expectedHash string) ([
 				walk(p, n.E, depth+1)
 				continue
 			}
-			if n.L != "" {
-				out = append(out, File{ID: n.L, Path: p, Size: n.S, Link: n.L})
+			// Ignore unlinked sidecars and empty files. Keep missing
+			// video links until the readiness polls have finished.
+			if n.L == "" && (!isVideo(p) || n.S <= 0) {
+				continue
 			}
+			out = append(out, File{ID: n.L, Path: p, Size: n.S, Link: n.L})
 		}
 	}
 	walk("", wrap.Magnets[0].Files, 0)
@@ -652,7 +655,8 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 	defer func() {
 		err = req.finishCancelledTrial(ctx, err, id, added && !ready, cleanup)
 	}()
-	for polls := 0; !ready && polls < p.opts.ReadyPolls; polls++ {
+	polls := 0
+	for ; !ready && polls < p.opts.ReadyPolls; polls++ {
 		st, err := p.addedStatus(ctx, id, req.InfoHash)
 		if err != nil {
 			if errors.Is(err, ErrGone) {
@@ -698,12 +702,41 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 		}
 		return nil, pending(id, err)
 	}
-	files, err := p.addedFiles(ctx, id, req.InfoHash)
-	if err != nil {
-		if errors.Is(err, ErrGone) {
-			p.list.forget(id)
+	// Once the status says ready, spend the remaining polls on the
+	// links themselves. A partial tree can answer a particular choice,
+	// but says nothing conclusive about a missing file.
+	var files, previous []File
+	for {
+		files, err = p.addedFiles(ctx, id, req.InfoHash)
+		if err != nil {
+			if errors.Is(err, ErrGone) {
+				p.list.forget(id)
+			}
+			return nil, err
 		}
-		return nil, err
+		if keepSent(ctx) {
+			break
+		}
+		polls++
+		missing := len(files) == 0 || slices.ContainsFunc(files, adMissingLink)
+		if !missing {
+			break
+		}
+		linked := slices.ContainsFunc(files, func(f File) bool { return f.Link != "" && mediaVideo(f) })
+		if polls >= p.opts.ReadyPolls || linked && (!added || slices.Equal(previous, files)) {
+			files = slices.DeleteFunc(files, adMissingLink)
+			if len(files) == 0 {
+				return nil, pending(id, core.ErrNotCached)
+			}
+			for i := range files {
+				files[i].partialList = true
+			}
+			break
+		}
+		previous = files
+		if err := sleep(ctx, p.opts.PollInterval); err != nil {
+			return nil, err
+		}
 	}
 	chosen, err := req.Choose(files)
 	if err != nil {
@@ -715,6 +748,8 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 	p.list.remember(req.InfoHash, id)
 	return &Acquired{TorrentID: id, File: chosen, Added: added}, nil
 }
+
+func adMissingLink(f File) bool { return f.Link == "" }
 
 func (p *allDebrid) Link(ctx context.Context, h Handle) (DirectLink, error) {
 	return p.pace.linkRemembered(ctx, h, p.opts.Now, p.link)
@@ -733,6 +768,7 @@ func (p *allDebrid) link(ctx context.Context, h Handle) (DirectLink, error) {
 			}
 			return DirectLink{}, err
 		}
+		files = slices.DeleteFunc(files, adMissingLink)
 		f, err := sameFile(Payload{Path: h.Path, Size: h.Size})(files)
 		if err != nil {
 			return DirectLink{}, err
