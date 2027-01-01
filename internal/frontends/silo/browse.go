@@ -190,7 +190,7 @@ func (i *instance) paintLiveCardArtwork(r *http.Request, credential string, row 
 				continue
 			}
 			path := prefix + "/api/v2/images/" + grant
-			card["backdrop_url"], card["poster_url"], card["logo_url"] = path, path, path
+			card["backdrop_url"], card["poster_url"] = path, path
 			break
 		}
 	}
@@ -236,16 +236,12 @@ func (i *instance) buildLiveChannelCards(row frontend.Row, zone *time.Location) 
 		// The card names the channel once. The programme on air, its times and
 		// the guide synopsis go in the overview, which the hero shows.
 		onAir := ""
-		nowLine := ""
 		if ch.Current != nil && ch.Current.Title != "" {
 			onAir = ch.Current.Title
-			nowLine = ch.Current.Title
 			// Airtimes only in a zone the viewer named: the server's zone
 			// would show a viewer elsewhere the wrong hour.
 			if zone != nil && ch.Current.End.After(ch.Current.Start) {
-				span := " · " + ch.Current.Start.In(zone).Format("15:04") + "–" + ch.Current.End.In(zone).Format("15:04")
-				onAir += span
-				nowLine += span
+				onAir += " · " + ch.Current.Start.In(zone).Format("15:04") + "–" + ch.Current.End.In(zone).Format("15:04")
 			}
 			if summary := strings.TrimSpace(ch.Current.Summary); summary != "" {
 				onAir += "\n" + summary
@@ -255,7 +251,7 @@ func (i *instance) buildLiveChannelCards(row frontend.Row, zone *time.Location) 
 			"content_id": id, "play_content_id": id, "title": ch.Name, "type": "movie",
 			"overview": onAir, "year": 0, "runtime": runtime,
 			"genres": []string{}, "keywords": []string{}, "studios": []string{},
-			"rating_tmdb": float64(0), "status": "matched", "series_title": nowLine,
+			"rating_tmdb": float64(0), "status": "matched", "series_title": "",
 			"item_source": "live",
 			"user_state":  map[string]any{"played": false, "is_favorite": false, "in_watchlist": false, "not_interested": false},
 		})
