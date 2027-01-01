@@ -31,7 +31,13 @@ export type PrerollInput = {
   order: PrerollOrder;
 };
 export type VideoProblem =
-  "" | "unreadable" | "too_long" | "convert_failed" | "storage_full" | "converter_unavailable";
+  | ""
+  | "unreadable"
+  | "too_long"
+  | "convert_failed"
+  | "needs_conversion"
+  | "storage_full"
+  | "converter_unavailable";
 export type Preroll = PrerollInput & {
   id: string;
   video: {

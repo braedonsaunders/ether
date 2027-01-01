@@ -18,7 +18,6 @@ import { useViewers, viewerName } from "../../components/pickers";
 import { t, tn } from "../../i18n";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 import { useLocale } from "../../i18n/react";
-import { useAppOptional } from "../../app-context";
 import { api } from "../../lib/api";
 import type { CollectionSpec } from "../../lib/contract";
 import { useAsync } from "../../lib/hooks";
@@ -47,7 +46,6 @@ type DrawerState = { open: boolean; id?: string; n: number };
  * simulator, and the drawers that add, edit and import them.
  */
 export function Prerolls({ part }: { part: "settings" | "list" }) {
-  const videoEncode = useAppOptional()?.boot.capabilities?.["video-encode"] !== false;
   const { locale } = useLocale();
   const [items, setItems] = useState<Preroll[] | null>(null);
   const [selection, setSelection] = useState<Selection>("priority");
@@ -237,21 +235,12 @@ export function Prerolls({ part }: { part: "settings" | "list" }) {
         <section aria-label={t("Pre-roll list")}>
           <div className="paged-table-toolbar grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-3">
             <div className="paged-table-actions flex flex-wrap items-center justify-end gap-2">
-              {videoEncode ? (
-                <>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setImporting(true)}
-                  >
-                    <Download size={14} aria-hidden /> {t("Import pre-roll paths")}
-                  </Button>
-                  <Button type="button" size="sm" onClick={() => open()}>
-                    <Plus size={14} aria-hidden /> {t("Add pre-roll")}
-                  </Button>
-                </>
-              ) : null}
+              <Button type="button" variant="outline" size="sm" onClick={() => setImporting(true)}>
+                <Download size={14} aria-hidden /> {t("Import pre-roll paths")}
+              </Button>
+              <Button type="button" size="sm" onClick={() => open()}>
+                <Plus size={14} aria-hidden /> {t("Add pre-roll")}
+              </Button>
             </div>
             {loadError && !items ? (
               <div className="col-span-full">

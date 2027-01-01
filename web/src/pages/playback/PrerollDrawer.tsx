@@ -469,15 +469,19 @@ function VideoSection({
   const state = entry ? videoState(entry) : "none";
   const [replacing, setReplacing] = useState(false);
   const [usePath, setUsePath] = useState(false);
-  const showDrop = videoEncode && !file && !serverPath.trim() && (state === "none" || replacing);
+  const showDrop = !file && !serverPath.trim() && (state === "none" || replacing);
   return (
     <Section
       title={t("Video")}
       description={
-        videoEncode ? t("Up to 3 minutes. Ether converts it so every app can play it.") : undefined
+        videoEncode
+          ? t("Up to 3 minutes. Ether converts it so every app can play it.")
+          : t(
+              "Up to 3 minutes. This server doesn't convert video, so use an H.264 MP4 of at most 1080p, 30 frames a second and 12 Mbps.",
+            )
       }
       actions={
-        videoEncode && state !== "none" && !showDrop && !file ? (
+        state !== "none" && !showDrop && !file ? (
           <Button type="button" variant="outline" size="sm" onClick={() => setReplacing(true)}>
             <UploadCloud size={14} aria-hidden /> {t("Replace video")}
           </Button>
@@ -556,7 +560,7 @@ function VideoSection({
         />
       ) : null}
 
-      {videoEncode && !file ? (
+      {!file ? (
         usePath || serverPath ? (
           <Field
             label={t("Use a file on the server")}

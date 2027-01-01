@@ -175,6 +175,9 @@ func (s *Service) convert(ctx context.Context, p Preroll, part, thumb string) vi
 		if ctx.Err() == nil {
 			s.log.Warn("convert pre-roll", "preroll", p.seq, "err", err)
 		}
+		if errors.Is(err, operatorpolicy.ErrDisabled) {
+			return failed(ProblemNeedsConversion)
+		}
 		return failed(ProblemConvertFailed)
 	}
 	v := s.outputMetadata(ctx, part)
@@ -240,7 +243,8 @@ func (f FFmpeg) bin() (string, error) {
 }
 
 // convertArgs builds the conversion command. A clip without audio gets a
-// silent stereo track so every client sees the same stream layout.
+// silent stereo track so every client sees the same stream layout. A
+// picture or sound that is already in the target format is copied.
 func convertArgs(in, out string, info *core.MediaInfo) []string {
 	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", in}
 	hasAudio := false
@@ -259,20 +263,32 @@ func convertArgs(in, out string, info *core.MediaInfo) []string {
 	} else {
 		args = append(args, "-map", "1:a:0", "-shortest")
 	}
+	args = append(args, "-t", strconv.Itoa(int(MaxDuration/time.Second)))
+	if videoReady(info) {
+		args = append(args, "-c:v", "copy", "-tag:v", "avc1")
+	} else {
+		args = append(args,
+			"-vf", "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p",
+			"-c:v", "libx264", "-profile:v", "high", "-level:v", "4.1", "-preset", "medium", "-crf", "20",
+			"-maxrate", "12M", "-bufsize", "24M")
+	}
+	if audioReady(info) {
+		args = append(args, "-c:a", "copy")
+	} else {
+		args = append(args, "-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "192k")
+	}
 	return append(args,
-		"-t", strconv.Itoa(int(MaxDuration/time.Second)),
-		"-vf", "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p",
-		"-c:v", "libx264", "-profile:v", "high", "-level:v", "4.1", "-preset", "medium", "-crf", "20",
-		"-maxrate", "12M", "-bufsize", "24M",
-		"-c:a", "aac", "-ac", "2", "-ar", "48000", "-b:a", "192k",
 		"-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1",
 		"-movflags", "+faststart", "-f", "mp4", out)
 }
 
-// Convert implements Converter.
+// Convert implements Converter. Copying a ready picture is a remux, which
+// a server that disables video encoding still does.
 func (f FFmpeg) Convert(ctx context.Context, in, out string, info *core.MediaInfo) error {
-	if err := f.OperatorPolicy.Require(operatorpolicy.VideoEncode); err != nil {
-		return err
+	if info == nil || !videoReady(info) {
+		if err := f.OperatorPolicy.Require(operatorpolicy.VideoEncode); err != nil {
+			return err
+		}
 	}
 	bin, err := f.bin()
 	if err != nil {

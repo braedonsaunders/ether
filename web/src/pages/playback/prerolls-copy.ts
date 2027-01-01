@@ -213,6 +213,10 @@ export function problemSentence(problem: VideoProblem): string {
       return t("This server can't prepare pre-roll videos right now. Try again later.");
     case "convert_failed":
       return t("Ether couldn't convert this video. Try another file, or export it again as MP4.");
+    case "needs_conversion":
+      return t(
+        "This server doesn't convert video. Use an H.264 MP4 of at most 1080p, 30 frames a second and 12 Mbps.",
+      );
     default:
       return t("Ether couldn't read this video. Check that it's a working video file.");
   }
