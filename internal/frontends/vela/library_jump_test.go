@@ -405,3 +405,56 @@ func TestVelaLibraryJumpCapability(t *testing.T) {
 		t.Fatalf("features.libraryJump = %v, want available", feature)
 	}
 }
+
+type pluginJumpExperience struct {
+	frontendtest.Experience
+	scope     bool
+	lastQuery frontend.ItemQuery
+	reads     int
+}
+
+func (e *pluginJumpExperience) PluginLibraryJumpCounts(_ context.Context, _ *frontend.Viewer, _ string, _ frontend.ItemQuery) ([]core.FacetValue, bool, error) {
+	return []core.FacetValue{{Key: "B", Count: 2}}, true, nil
+}
+
+func (e *pluginJumpExperience) PluginLibraryJumpScope(_ context.Context, _ *frontend.Viewer, _ string, q frontend.ItemQuery) (bool, error) {
+	e.lastQuery = q
+	return e.scope, nil
+}
+
+func TestVelaPluginLibraryJumpIndexAndFrom(t *testing.T) {
+	views := []frontend.View{{
+		ID: "38", Name: "Radio", Type: frontend.TypeMovie, PluginID: "radio", KindKey: "radio",
+		Sorts: []string{"title"},
+		Tabs: []frontend.ViewTab{{
+			ID: "stations", Label: "Stations", Kind: "view", Level: "station", Sort: "title", Direction: "asc",
+		}},
+	}}
+	exp := &pluginJumpExperience{scope: true}
+	exp.ViewsFunc = func(context.Context, *frontend.Viewer) ([]frontend.View, error) { return views, nil }
+	exp.LibraryItemsFunc = func(_ context.Context, _ *frontend.Viewer, _ frontend.Device, id string, q frontend.ItemQuery) (frontend.Page, error) {
+		exp.reads++
+		if id != "38" || q.Level != "station" || q.Filter.NameStartsWithOrGreater != "b" {
+			t.Fatalf("library %s from read q = %+v, want station level starting at b", id, q)
+		}
+		return frontend.Page{Items: []frontend.Title{}}, nil
+	}
+	f := mountJumpFixture(t, jumpIdentity{viewer: core.User{ID: 1, Username: "viewer", IsOwner: true}}, exp)
+	status, jump := f.get(t, "/vela/v0/libraries/38/jump?sort=title&direction=asc&tab=stations")
+	if status != http.StatusOK || jump["total"] != float64(2) || len(jump["buckets"].([]any)) != 1 {
+		t.Fatalf("plugin jump = %d %v", status, jump)
+	}
+	bucket := jump["buckets"].([]any)[0].(map[string]any)
+	if bucket["key"] != "B" || bucket["count"] != float64(2) {
+		t.Fatalf("plugin jump bucket = %v", bucket)
+	}
+	status, out := f.get(t, "/vela/v0/libraries/38/items?sort=title&direction=asc&tab=stations&from=B")
+	if status != http.StatusOK || exp.reads != 1 || exp.lastQuery.Level != "station" {
+		t.Fatalf("plugin from = %d %v, reads %d, scope q %+v", status, out, exp.reads, exp.lastQuery)
+	}
+	exp.scope = false
+	status, out = f.get(t, "/vela/v0/libraries/38/items?sort=title&direction=asc&tab=stations&from=B")
+	if status != http.StatusBadRequest || problemCode(out) != "unsupported_library_query" || exp.reads != 1 {
+		t.Fatalf("plugin from without scope = %d %v, reads %d", status, out, exp.reads)
+	}
+}

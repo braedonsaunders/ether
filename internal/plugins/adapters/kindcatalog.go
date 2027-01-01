@@ -4111,6 +4111,51 @@ func fillPluginTabDefaults(vt *frontend.ViewTab, sorts []string) {
 	}
 }
 
+// PluginJumpCounts returns first-character counts for a plugin library view.
+// It follows the same resolved level, discovery policy and projected viewer
+// predicate as browseQuery.
+func (c *KindCatalog) PluginJumpCounts(ctx context.Context, lib core.Library, q frontend.ItemQuery) ([]core.FacetValue, bool, error) {
+	if c == nil || c.items == nil {
+		return nil, false, nil
+	}
+	if lib.Source != core.LibraryPlugin {
+		return nil, false, nil
+	}
+	rec, err := c.kindForLibrary(ctx, lib)
+	if err != nil {
+		return nil, false, err
+	}
+	level, levels, anyLevel, matched := browseLevelsForLibrary(rec.Decl, lib, q)
+	if !matched {
+		return nil, true, nil
+	}
+	policy, err := c.items.DiscoveryPolicy(ctx, lib)
+	if err != nil {
+		return nil, false, err
+	}
+	rule := experience.PluginProjectedPredicate(ctx, lib.ID)
+	bq := pluginitems.BrowseQuery{
+		LibraryID:                rec.LibraryID,
+		Level:                    level,
+		Levels:                   levels,
+		AnyLevel:                 anyLevel,
+		Policy:                   policy,
+		ViewerID:                 core.CatalogViewerID(ctx),
+		ProjectedVisibility:      rule.Where,
+		ProjectedVisibilityArgs:  rule.Args,
+		ProjectedReleaseOldest:   rule.Oldest,
+		ProjectedReleaseUpcoming: rule.Upcoming,
+	}
+	if strings.TrimSpace(bq.ProjectedVisibility) == "1=1" {
+		bq.ProjectedVisibility = ""
+	}
+	counts, err := c.items.JumpCounts(ctx, bq)
+	if err != nil {
+		return nil, false, err
+	}
+	return counts, true, nil
+}
+
 // Presentation implements experience.PluginPresentationLibraries.
 func (c *KindCatalog) Presentation(ctx context.Context, lib core.Library) (experience.PluginPresentation, bool) {
 	if c == nil || c.items == nil || !lib.IsPluginBacked() {

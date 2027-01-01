@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
@@ -561,11 +562,13 @@ func libraryQuery(r *http.Request, view frontend.View, library object) (frontend
 		// Only a whole title-ascending listing starts at a bucket, and only
 		// from indexes: a filter could leave the read walking the library.
 		bound, ok := jumpBucketStart(values.Get("from"))
-		if !ok || isPlugin || q.Sort != frontend.SortTitle || q.Desc || q.Level != "" || q.CollectionKey != 0 || !unfilteredListing(values, q) {
+		if !ok || q.Sort != frontend.SortTitle || q.Desc || q.CollectionKey != 0 || !unfilteredListing(values, q) || (!isPlugin && q.Level != "") {
 			return q, sort, direction, 400
 		}
 		q.Filter.NameStartsWithOrGreater = bound
-		q.IndexedOnly = true
+		if !isPlugin {
+			q.IndexedOnly = true
+		}
 	}
 	return q, sort, direction, 0
 }
@@ -713,13 +716,21 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 	if startsAtBucket {
 		// A listing starts at a bucket exactly where the jump index counts:
 		// elsewhere its total would count the library's members.
-		counter, ok := i.host.Experience.(frontend.LibraryJumpCounter)
-		if ok {
-			ok, err = counter.LibraryJumpScope(r.Context(), v, id)
-			if err != nil {
-				fail(w, err, r)
-				return
+		var ok bool
+		if view.PluginID != "" || view.KindKey != "" {
+			counter, supported := i.host.Experience.(frontend.PluginLibraryJumpCounter)
+			if supported {
+				ok, err = counter.PluginLibraryJumpScope(r.Context(), v, id, q)
 			}
+		} else {
+			counter, supported := i.host.Experience.(frontend.LibraryJumpCounter)
+			if supported {
+				ok, err = counter.LibraryJumpScope(r.Context(), v, id)
+			}
+		}
+		if err != nil {
+			fail(w, err, r)
+			return
 		}
 		if !ok {
 			problem(w, 400, "request", "unsupported_library_query")
@@ -926,12 +937,25 @@ func (i *instance) libraryJump(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, "request", "unsupported_library_query")
 		return
 	}
-	counter, ok := i.host.Experience.(frontend.LibraryJumpCounter)
-	if !ok || view.PluginID != "" || view.KindKey != "" || q.Level != "" || q.Filter.TabRules != nil || q.Filter.TabFallback != "" {
-		cache(w, r, empty)
-		return
+	var (
+		counts []core.FacetValue
+		ok     bool
+	)
+	if view.PluginID != "" || view.KindKey != "" {
+		counter, supported := i.host.Experience.(frontend.PluginLibraryJumpCounter)
+		if !supported || q.Filter.TabRules != nil || q.Filter.TabFallback != "" {
+			cache(w, r, empty)
+			return
+		}
+		counts, ok, err = counter.PluginLibraryJumpCounts(r.Context(), v, id, q)
+	} else {
+		counter, supported := i.host.Experience.(frontend.LibraryJumpCounter)
+		if !supported || q.Level != "" || q.Filter.TabRules != nil || q.Filter.TabFallback != "" {
+			cache(w, r, empty)
+			return
+		}
+		counts, ok, err = counter.LibraryJumpCounts(r.Context(), v, id)
 	}
-	counts, ok, err := counter.LibraryJumpCounts(r.Context(), v, id)
 	if err != nil {
 		fail(w, err, r)
 		return

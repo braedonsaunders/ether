@@ -253,6 +253,14 @@ type LibraryJumpCounter interface {
 	LibraryJumpScope(ctx context.Context, viewer *core.Viewer, viewID string) (ok bool, err error)
 }
 
+// PluginLibraryJumpCounter is the plugin-library counterpart of
+// LibraryJumpCounter. q carries the active tab's level and filters so the
+// counts match the listing the jump will open.
+type PluginLibraryJumpCounter interface {
+	PluginLibraryJumpCounts(ctx context.Context, viewer *core.Viewer, viewID string, q ItemQuery) (counts []core.FacetValue, ok bool, err error)
+	PluginLibraryJumpScope(ctx context.Context, viewer *core.Viewer, viewID string, q ItemQuery) (ok bool, err error)
+}
+
 // WithLibraryJumpRead keeps a jump count or listing on bounded local indexes.
 func WithLibraryJumpRead(ctx context.Context) context.Context {
 	return core.WithSearchLocalOnly(core.WithTallyOnlyFacetReads(ctx))
