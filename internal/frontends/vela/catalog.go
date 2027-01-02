@@ -1365,6 +1365,9 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 			}
 			if c.Current != nil && c.Current.Title != "" {
 				current := object{"title": c.Current.Title}
+				if episodeTitle := strings.TrimSpace(c.Current.EpisodeTitle); episodeTitle != "" && !strings.EqualFold(episodeTitle, strings.TrimSpace(c.Current.Title)) {
+					current["episodeTitle"] = episodeTitle
+				}
 				if !c.Current.Start.IsZero() && !c.Current.End.IsZero() {
 					current["start"] = c.Current.Start.UTC().Format(time.RFC3339)
 					current["end"] = c.Current.End.UTC().Format(time.RFC3339)
