@@ -16,7 +16,8 @@ type guideFake struct {
 	labels  map[string]string
 }
 
-func (f *guideFake) Enabled() bool { return true }
+func (f *guideFake) Enabled() bool                                { return true }
+func (f *guideFake) ReplyTimeout(own time.Duration) time.Duration { return own }
 func (f *guideFake) ChatGuide(ctx context.Context, system, input string) (string, error) {
 	f.calls++
 	if strings.Contains(input, "owner.invalid") || strings.Contains(input, "password") {

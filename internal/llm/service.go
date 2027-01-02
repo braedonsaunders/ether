@@ -85,6 +85,7 @@ type ServiceOptions struct {
 	// ErrorBackoff caps the delay after consecutive failures (default 5m).
 	ErrorBackoff time.Duration
 	// CallTimeout bounds one background model call + resolution (default 3m).
+	// An owner's longer limit for the call extends it.
 	CallTimeout time.Duration
 	// MaxEntries bounds the cache (default 1024); the least recently
 	// computed entries are evicted.
@@ -130,6 +131,14 @@ func New(opts ServiceOptions) *Service {
 // Client returns the underlying chat client (shared with Ask Ether so
 // config updates propagate to both).
 func (s *Service) Client() *Client { return s.client }
+
+// ReplyTimeout is Client.ReplyTimeout of the shared client.
+func (s *Service) ReplyTimeout(own time.Duration) time.Duration {
+	if s == nil || s.client == nil {
+		return own
+	}
+	return s.client.ReplyTimeout(own)
+}
 
 func (s *Service) Enabled() bool {
 	return s != nil && s.client != nil && s.client.Enabled() && s.catalog != nil
@@ -301,9 +310,13 @@ func (s *Service) refreshLocked(key, sig string, compute func(context.Context) (
 	}
 	ch := make(chan struct{})
 	s.flights[key] = ch
+	timeout := s.timeout
+	if limit := s.ReplyTimeout(0); limit > 0 {
+		timeout = max(timeout, limit+time.Minute) // the titles are looked up after the answer
+	}
 	go func() {
 		defer close(ch)
-		ctx, cancel := context.WithTimeout(context.Background(), s.timeout)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		hubs, titles, err := compute(ctx)
 		now := s.now()

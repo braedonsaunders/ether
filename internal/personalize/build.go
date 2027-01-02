@@ -1155,7 +1155,11 @@ func (e *Engine) buildModelOf(ctx context.Context, user core.User, generic bool,
 				continue
 			}
 			e.pause(ctx)
-			stage, cancel := context.WithTimeout(ctx, e.opts.BuildTimeout)
+			limit := e.opts.BuildTimeout
+			if g.kind == KindLLM {
+				limit += e.opts.LLMTimeout()
+			}
+			stage, cancel := context.WithTimeout(ctx, limit)
 			b.ctx = stage
 			made := e.runGenerator(g, b)
 			rows = append(rows, made...)
@@ -1245,8 +1249,9 @@ func (e *Engine) buildModelOf(ctx context.Context, user core.User, generic bool,
 }
 
 // slowGenerators read the most: together they are more than half of a shared
-// model's build. A first model does without their rows.
-var slowGenerators = []string{KindShowcase, KindTopGenre, KindStandalone}
+// model's build. The language model may take as long as the owner allows. A
+// first model does without their rows.
+var slowGenerators = []string{KindShowcase, KindTopGenre, KindStandalone, KindLLM}
 
 // lacksFirstModel reports that there is no shared model, stored or in memory.
 func (e *Engine) lacksFirstModel() bool {

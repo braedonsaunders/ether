@@ -99,7 +99,7 @@ func (h *Handler) handleCatalogInterpret(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	encoded, _ := json.Marshal(vocabulary)
-	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), client.ReplyTimeout(35*time.Second))
 	defer cancel()
 	out, err := client.Chat(ctx, []llm.Message{{Role: "system", Content: catalogInterpretGuide + "\nAvailable catalogue vocabulary (canonical values): " + string(encoded)}, {Role: "user", Content: input.Text}}, true)
 	if err != nil {

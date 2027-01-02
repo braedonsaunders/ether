@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 )
 
 // Environment variables supplying a default OpenAI-compatible language model
@@ -25,6 +26,13 @@ const AIAnswerTokensEnv = "ETHER_AI_ANSWER_TOKENS"
 
 // MinAnswerTokens is the smallest limit an answer still fits in.
 const MinAnswerTokens = 256
+
+// The range of llm.timeoutSeconds. The maximum also keeps a mistyped value
+// from holding a background worker for days.
+const (
+	MinLLMTimeoutSeconds = 10
+	MaxLLMTimeoutSeconds = 3600
+)
 
 const maxEnvSecretFileBytes = 64 << 10
 
@@ -117,6 +125,15 @@ func (l LLM) HasOwnerChatSettings() bool {
 		strings.TrimSpace(l.Model) != ""
 }
 
+// ReplyTimeout is how long to wait for one answer: the owner's limit, or the
+// feature's own when the owner set none.
+func (l LLM) ReplyTimeout(own time.Duration) time.Duration {
+	if l.TimeoutSeconds > 0 {
+		return time.Duration(min(l.TimeoutSeconds, MaxLLMTimeoutSeconds)) * time.Second
+	}
+	return own
+}
+
 // LockedOff reports whether operator policy fixes llm.enabled to false in
 // these live settings.
 func (l LLM) LockedOff() bool { return l.lockedOff }
@@ -139,16 +156,17 @@ func (l LLM) Effective() LLM {
 	if !l.lockedOff && !l.OwnerConfigured && !l.HasOwnerChatSettings() {
 		if env, err := EnvAIDefault(); err == nil && env.Valid() {
 			return LLM{
-				Enabled:       true,
-				Provider:      LLMProviderCustom,
-				BaseURL:       env.BaseURL,
-				APIKey:        env.APIKey,
-				Model:         env.Model,
-				AnswerTokens:  l.AnswerTokens,
-				BuiltIn:       true,
-				SpeechBaseURL: l.SpeechBaseURL,
-				SpeechAPIKey:  l.SpeechAPIKey,
-				SpeechModel:   l.SpeechModel,
+				Enabled:        true,
+				Provider:       LLMProviderCustom,
+				BaseURL:        env.BaseURL,
+				APIKey:         env.APIKey,
+				Model:          env.Model,
+				AnswerTokens:   l.AnswerTokens,
+				TimeoutSeconds: l.TimeoutSeconds,
+				BuiltIn:        true,
+				SpeechBaseURL:  l.SpeechBaseURL,
+				SpeechAPIKey:   l.SpeechAPIKey,
+				SpeechModel:    l.SpeechModel,
 			}
 		}
 	}

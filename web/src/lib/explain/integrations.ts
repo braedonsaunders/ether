@@ -229,6 +229,34 @@ export const entries: Record<string, Explain> = {
     default: msg("Empty."),
     related: ["llm-provider"],
   },
+  "llm-timeout": {
+    get label() {
+      return t("Request timeout (seconds)");
+    },
+    config: "llm.timeoutSeconds",
+    get summary() {
+      return t("How long Ether waits for one answer of the language model.");
+    },
+    tier: "more",
+    aliases: ["ai timeout", "slow model", "local model", "time limit"],
+    get what() {
+      return t(
+        "The longest Ether waits for one answer, including the time the model thinks or is busy with other requests. Empty keeps Ether's own limits, between 20 seconds and 2 minutes. Ask Ether has no limit, and live search and plugins keep their own.",
+      );
+    },
+    get impact() {
+      return t(
+        "A higher limit gives a slow model time to finish, but Ether notices later when the model hangs.",
+      );
+    },
+    get bestFor() {
+      return t("A model on your own hardware that needs longer to answer.");
+    },
+    get default() {
+      return t("Empty, Ether's own limits.");
+    },
+    related: ["llm-model"],
+  },
   answerTokens: {
     label: msg("Token limit per answer"),
     config: "llm.answerTokens",

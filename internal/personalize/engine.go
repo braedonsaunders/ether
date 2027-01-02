@@ -209,8 +209,10 @@ type Options struct {
 	// an update from a release that stored none. 0 does not wait.
 	FirstModelWait time.Duration
 	SourceTimeout  time.Duration // Trakt and owner collection calls (default 16s)
-	LLMTimeout     time.Duration // LLM themed rows during a build (default 60s)
 	BuildTimeout   time.Duration // per model build stage (default 3m)
+	// LLMTimeout is how long a build waits for the LLM themed rows, read for
+	// each build (default 60s). It comes on top of the stage's BuildTimeout.
+	LLMTimeout func() time.Duration
 	// MinRowItems is the fewest titles an engine row may show (default 12;
 	// negative disables the floor). Continue Watching, Up Next and owner
 	// collections are exempt; Top 10 and smaller requested pages use their cap.
@@ -226,6 +228,10 @@ type Options struct {
 	// one are there. It must return quickly and must not build another model.
 	OnBuilt func(userID int64)
 }
+
+// DefaultLLMTimeout is how long a build waits for the LLM themed rows when the
+// owner set no limit.
+const DefaultLLMTimeout = 60 * time.Second
 
 func (o *Options) defaults() {
 	if o.Logger == nil {
@@ -259,7 +265,9 @@ func (o *Options) defaults() {
 	def(&o.Retention, 60*24*time.Hour)
 	def(&o.ColdWait, 1500*time.Millisecond)
 	def(&o.SourceTimeout, 10*time.Second)
-	def(&o.LLMTimeout, 60*time.Second)
+	if o.LLMTimeout == nil {
+		o.LLMTimeout = func() time.Duration { return DefaultLLMTimeout }
+	}
 	def(&o.BuildTimeout, 3*time.Minute)
 	def(&o.HalfLife, defaultHalfLife)
 	def(&o.FlushEvery, 2*time.Second)

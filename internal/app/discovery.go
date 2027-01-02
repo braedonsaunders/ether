@@ -216,14 +216,15 @@ func (a *App) buildDiscovery() {
 	a.wideArt = newWideArt(a)
 	a.discoveryFeatures = &discovery.Features{WideArt: a.wideArt.version, Watchlist: a.watchlist, Ratings: a.ratings, Overlays: a.overlays, Personal: a.discoveryPersonal, LLM: a.llm, Localize: a.localizedMetadata}
 	a.lang = langfeat.New(langfeat.Options{
-		Dir:           filepath.Join(a.localCacheRoot(), "langfeat"),
-		Gates:         a.languageGates,
-		Translate:     a.languageChat,
-		Transcribe:    a.languageTranscribe,
-		Subtitles:     a.subtitles,
-		AudioSource:   a.languageAudioSource,
-		SourceRelease: a.languageSourceRelease,
-		SourceText:    a.languageSourceText,
+		Dir:             filepath.Join(a.localCacheRoot(), "langfeat"),
+		Gates:           a.languageGates,
+		Translate:       a.languageChat,
+		OverviewTimeout: a.overviewTimeout,
+		Transcribe:      a.languageTranscribe,
+		Subtitles:       a.subtitles,
+		AudioSource:     a.languageAudioSource,
+		SourceRelease:   a.languageSourceRelease,
+		SourceText:      a.languageSourceText,
 	})
 	a.closers = append(a.closers, a.lang.Close)
 	a.discoveryFeatures.OverviewTranslate = a.lang.Overview

@@ -174,7 +174,7 @@ func completeTitleLink(ctx context.Context, client *llm.Client, doc *goquery.Doc
 	if err != nil {
 		return titleLinkFields{}, "", false
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, client.ReplyTimeout(30*time.Second))
 	defer cancel()
 	raw, err := client.Complete(ctx, llm.CompleteOptions{
 		Messages: []llm.Message{{Role: "system", Content: titleLinkGuide}, {Role: "user", Content: string(data)}},

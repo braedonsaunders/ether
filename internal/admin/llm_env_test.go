@@ -82,8 +82,8 @@ func TestAdminDefaultAIProviderFlowAndStickiness(t *testing.T) {
 		t.Fatalf("test/llm did not use effective built-in config: %+v", tested)
 	}
 
-	// 3. Editing speech-to-text and the answer limit alone preserves the built-in default.
-	rec = serve(h, ownerReq(http.MethodPut, "/ether/api/config/llm", `{"enabled":true,"builtIn":true,"provider":"","baseUrl":"","apiKey":"","model":"","speechBaseUrl":"http://whisper.lan:1234/v1","speechModel":"whisper-1","answerTokens":4000}`))
+	// 3. Editing speech-to-text and the limits alone preserves the built-in default.
+	rec = serve(h, ownerReq(http.MethodPut, "/ether/api/config/llm", `{"enabled":true,"builtIn":true,"provider":"","baseUrl":"","apiKey":"","model":"","speechBaseUrl":"http://whisper.lan:1234/v1","speechModel":"whisper-1","answerTokens":4000,"timeoutSeconds":300}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT llm speech-only: %d %s", rec.Code, rec.Body)
 	}
@@ -91,6 +91,16 @@ func TestAdminDefaultAIProviderFlowAndStickiness(t *testing.T) {
 	decode(t, rec, &sec)
 	if !sec.Value.Enabled || !sec.Value.BuiltIn || sec.Value.SpeechModel != "whisper-1" || sec.Value.AnswerTokens != 4000 {
 		t.Fatalf("speech-only edit broke built-in: %+v", sec.Value)
+	}
+	rec = serve(h, ownerReq(http.MethodPut, "/ether/api/config/llm", `{"timeoutSeconds":600}`))
+	if got := store.Get().LLM; rec.Code != http.StatusOK || !got.UsingBuiltIn() || got.Effective().TimeoutSeconds != 600 {
+		t.Fatalf("timeout-only edit: %d %s, %+v", rec.Code, rec.Body, got)
+	}
+	for _, bad := range []string{"-1", "9", "3601"} {
+		rec = serve(h, ownerReq(http.MethodPut, "/ether/api/config/llm", `{"timeoutSeconds":`+bad+`}`))
+		if rec.Code == http.StatusOK || !strings.Contains(rec.Body.String(), "llm.timeoutSeconds") {
+			t.Fatalf("timeout %s: %d %s", bad, rec.Code, rec.Body)
+		}
 	}
 	if !store.Get().LLM.UsingBuiltIn() {
 		t.Fatal("speech-only edit unexpectedly cleared built-in state")

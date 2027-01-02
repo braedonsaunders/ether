@@ -206,10 +206,12 @@ func (a *App) flowsAdminDeps() *admin.FlowsDeps {
 	if a.llm != nil && a.llm.Client() != nil {
 		// Share the personalization client so applyConfig updates reach Flows.
 		d.LLM = a.llm.Client()
+		d.DescribeTimeout = func() time.Duration { return a.llm.ReplyTimeout(0) }
 	} else if a.cfg != nil {
 		chat := llm.NewClient(llm.ClientOptions{Health: &a.llmHealth, Config: a.cfg.Read().LLM, Logger: logger})
 		a.cfg.Subscribe(func(c config.Config) { chat.UpdateConfig(c.LLM) })
 		d.LLM = chat
+		d.DescribeTimeout = func() time.Duration { return chat.ReplyTimeout(0) }
 	}
 	return d
 }
