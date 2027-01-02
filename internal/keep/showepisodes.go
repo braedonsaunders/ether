@@ -43,7 +43,7 @@ type saying struct {
 	at     int64
 }
 
-const saidAtStep = 63
+const saidAtStep = 10
 
 func init() {
 	store.Register("keep", saidAtStep, `ALTER TABLE keep_show_choices ADD COLUMN said_at BIGINT NOT NULL DEFAULT 0;`)
