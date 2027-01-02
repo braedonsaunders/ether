@@ -376,7 +376,10 @@ message. The hosted ABI uses the same JSON as the response's `body`.
 HTTP 429, HTTP 503, `error.code` of `rate_limited` or `upstream_unavailable`,
 or `error.retryable: true` marks a temporary upstream failure. The JSON flag
 can also be set at the top level. Ether marks plugin health as degraded with
-the redacted message and applies a retry delay capped at five minutes.
+the redacted message and applies a retry delay capped at five minutes. A
+`rate_limited` wait is announced as `plugin.health.degraded` only once it has
+lasted five minutes without a successful call, so pacing a sync is not
+reported as a fault.
 `Retry-After` takes precedence over `error.retryAfterSeconds`. Temporary
 upstream responses do not count toward auto-disable.
 

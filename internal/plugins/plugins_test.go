@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/agent/tools"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -390,6 +392,87 @@ func TestRetryableFailuresKeepPluginEnabled(t *testing.T) {
 				env.m.runOnce(ctx, lastHealth)
 				if h, _ := env.m.HealthOf(ctx, rec.ID); h.Status != "ok" {
 					t.Fatalf("health probe did not resume after backoff: %+v", h)
+				}
+			}
+		})
+	}
+}
+
+// A plugin that paces its sync asks for a short rate limit wait every minute.
+// The wait shows on its health but is announced only when it lasts.
+func TestShortRateLimitWaitIsNotAnnounced(t *testing.T) {
+	const (
+		degraded  = events.EventPluginHealthDegraded
+		recovered = events.EventPluginHealthRecovered
+	)
+	limited := Response{Status: 429, Body: json.RawMessage(`{"error":{"code":"rate_limited","message":"Pacing the sync","retryAfterSeconds":60}}`)}
+	outage := Response{Status: 503, Body: json.RawMessage(`{"message":"Upstream is down"}`)}
+	ok := Response{Status: 200, Body: json.RawMessage(`{}`)}
+	timeout := Response{}           // the call runs past its deadline
+	restart := Response{Status: -1} // Ether restarts
+	type step struct {
+		after time.Duration
+		resp  Response
+		want  []string
+	}
+	for _, tc := range []struct {
+		name  string
+		steps []step
+	}{
+		{"short waits stay quiet", []step{{0, limited, nil}, {time.Minute, ok, nil}, {time.Second, limited, nil}, {time.Minute, ok, nil}}},
+		{"a lasting wait is announced", []step{
+			{0, limited, nil}, {4 * time.Minute, limited, nil}, {time.Minute, limited, []string{degraded}}, {time.Minute, ok, []string{recovered}},
+			{time.Second, limited, nil}, {time.Minute, ok, nil},
+		}},
+		{"an outage is announced at once", []step{{0, outage, []string{degraded}}, {time.Second, ok, []string{recovered}}}},
+		{"an outage during a wait is announced", []step{{0, limited, nil}, {time.Minute, outage, []string{degraded}}, {time.Second, ok, []string{recovered}}}},
+		{"a timeout during a wait is announced once", []step{
+			{0, limited, nil}, {time.Minute, timeout, []string{degraded}}, {time.Minute, timeout, nil}, {time.Minute, limited, []string{degraded}}, {time.Minute, ok, []string{recovered}},
+		}},
+		{"a restart during a wait keeps it quiet", []step{{0, limited, nil}, {time.Second, restart, nil}, {time.Minute, ok, nil}}},
+		{"a wait lasting across a restart is announced", []step{
+			{0, limited, nil}, {time.Second, restart, nil}, {5 * time.Minute, limited, []string{degraded}}, {time.Second, restart, nil}, {time.Minute, ok, []string{recovered}},
+		}},
+		// It asked for each wait and came back by itself: nothing to do for the owner.
+		{"waits that end by themselves stay quiet", []step{{0, limited, nil}, {2 * time.Minute, limited, nil}, {2 * time.Minute, limited, nil}, {2 * time.Minute, ok, nil}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			env.m.now = func() time.Time { return now }
+			ctx := context.Background()
+			rec := env.installHello(t, "1.0.0")
+			bus := events.NewBus(events.BusOptions{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			t.Cleanup(func() { bus.Close() })
+			sub := bus.Subscribe(events.SubscriptionOptions{Name: "health", Patterns: []string{degraded, recovered}, Buffer: 16})
+			t.Cleanup(sub.Unsubscribe)
+			env.m.deps.EventBus = bus
+			for i, s := range tc.steps {
+				now = now.Add(s.after)
+				switch s.resp.Status {
+				case restart.Status:
+					env.m.failing, env.m.degradedSince = nil, nil
+				case timeout.Status:
+					env.m.recordTimeout(ctx, rec.ID, "The call timed out.")
+				default:
+					env.fake.routes["/ether/v1/sync"] = func(Request) (Response, error) { return s.resp, nil }
+					if _, err := env.m.Call(ctx, rec.ID, Request{Method: "POST", Path: "/ether/v1/sync"}); err != nil {
+						t.Fatalf("step %d: %v", i, err)
+					}
+				}
+				var got []string
+				for len(sub.C()) > 0 {
+					got = append(got, (<-sub.C()).Type)
+				}
+				if !slices.Equal(got, s.want) {
+					t.Fatalf("step %d announced %v, want %v", i, got, s.want)
+				}
+				wantStatus := "error"
+				if s.resp.Status == 200 {
+					wantStatus = "ok"
+				}
+				if h, err := env.m.HealthOf(ctx, rec.ID); err != nil || h.Status != wantStatus {
+					t.Fatalf("step %d: health = %+v, err = %v, want status %s", i, h, err, wantStatus)
 				}
 			}
 		})

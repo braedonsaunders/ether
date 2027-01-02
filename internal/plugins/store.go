@@ -27,6 +27,9 @@ import (
 )
 
 func init() {
+	// v20: when a rate limit wait began that has not been announced, so a
+	// restart during the wait keeps its recovery quiet too.
+	store.Register("plugins", 20, `ALTER TABLE plugins_health ADD COLUMN quiet_since INTEGER NOT NULL DEFAULT 0;`)
 	store.Register("plugins", 19, "")
 	store.RegisterDialect("plugins", 19, store.Postgres, store.PostgresCacheInvalidationSQL("plugins_settings", pluginSettingsStoreInvalidation))
 	store.Register("plugins", 18, `ALTER TABLE plugins_installed ADD COLUMN source_scope TEXT NOT NULL DEFAULT '';`)
@@ -288,6 +291,9 @@ type Health struct {
 	// budget; zero once a ranking finishes in time again.
 	RankingSkipped   int64     `json:"rankingSkipped"`
 	RankingSkippedAt time.Time `json:"rankingSkippedAt,omitempty"`
+	// QuietSince is when a rate limit wait began that its owner has not been
+	// told about; zero once it is announced or over.
+	QuietSince time.Time `json:"-"`
 	// Sidecar is "waiting" while a plugin that runs as its own program
 	// (a remote plugin with no URL endpoint) has no sidecar connected.
 	// It is computed live for the console, never stored.
@@ -1404,9 +1410,9 @@ func (s *storage) kvList(ctx context.Context, plugin, prefix string) ([]string, 
 func (s *storage) health(ctx context.Context, plugin string) (Health, error) {
 	var h Health
 	var failures, observed string
-	var lastOK, nextRetry, skippedAt int64
-	err := s.db.QueryRowContext(ctx, `SELECT status,reason,failures,restarts,slow,drops,last_error,last_ok,next_retry,observed,egress_bytes,ranking_skipped,ranking_skipped_at FROM plugins_health WHERE plugin=?`, plugin).
-		Scan(&h.Status, &h.Reason, &failures, &h.Restarts, &h.Slow, &h.Drops, &h.LastError, &lastOK, &nextRetry, &observed, &h.EgressBytes, &h.RankingSkipped, &skippedAt)
+	var lastOK, nextRetry, skippedAt, quietSince int64
+	err := s.db.QueryRowContext(ctx, `SELECT status,reason,failures,restarts,slow,drops,last_error,last_ok,next_retry,observed,egress_bytes,ranking_skipped,ranking_skipped_at,quiet_since FROM plugins_health WHERE plugin=?`, plugin).
+		Scan(&h.Status, &h.Reason, &failures, &h.Restarts, &h.Slow, &h.Drops, &h.LastError, &lastOK, &nextRetry, &observed, &h.EgressBytes, &h.RankingSkipped, &skippedAt, &quietSince)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Health{Status: "ok", Observed: map[string]int{}}, nil
 	}
@@ -1427,6 +1433,9 @@ func (s *storage) health(ctx context.Context, plugin string) (Health, error) {
 	if skippedAt > 0 {
 		h.RankingSkippedAt = time.Unix(skippedAt, 0).UTC()
 	}
+	if quietSince > 0 {
+		h.QuietSince = time.Unix(quietSince, 0).UTC()
+	}
 	return h, nil
 }
 
@@ -1442,8 +1451,8 @@ func (s *storage) putHealth(ctx context.Context, plugin string, h Health) error 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	_, err := s.db.ExecContext(ctx, `INSERT INTO plugins_health(plugin,status,reason,failures,restarts,slow,drops,last_error,last_ok,next_retry,ranking_skipped,ranking_skipped_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(plugin) DO UPDATE SET status=excluded.status,reason=excluded.reason,failures=excluded.failures,restarts=excluded.restarts,slow=excluded.slow,drops=excluded.drops,last_error=excluded.last_error,last_ok=excluded.last_ok,next_retry=excluded.next_retry,ranking_skipped=excluded.ranking_skipped,ranking_skipped_at=excluded.ranking_skipped_at`,
-		plugin, h.Status, h.Reason, string(failures), h.Restarts, h.Slow, h.Drops, h.LastError, unixOr0(h.LastOK), unixOr0(nextRetry), h.RankingSkipped, unixOr0(h.RankingSkippedAt))
+	_, err := s.db.ExecContext(ctx, `INSERT INTO plugins_health(plugin,status,reason,failures,restarts,slow,drops,last_error,last_ok,next_retry,ranking_skipped,ranking_skipped_at,quiet_since) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(plugin) DO UPDATE SET status=excluded.status,reason=excluded.reason,failures=excluded.failures,restarts=excluded.restarts,slow=excluded.slow,drops=excluded.drops,last_error=excluded.last_error,last_ok=excluded.last_ok,next_retry=excluded.next_retry,ranking_skipped=excluded.ranking_skipped,ranking_skipped_at=excluded.ranking_skipped_at,quiet_since=excluded.quiet_since`,
+		plugin, h.Status, h.Reason, string(failures), h.Restarts, h.Slow, h.Drops, h.LastError, unixOr0(h.LastOK), unixOr0(nextRetry), h.RankingSkipped, unixOr0(h.RankingSkippedAt), unixOr0(h.QuietSince))
 	return err
 }
 
