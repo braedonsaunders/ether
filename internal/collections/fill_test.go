@@ -3,9 +3,11 @@ package collections
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -235,5 +237,66 @@ func TestListThatStoodStillIsFilledByItself(t *testing.T) {
 	defer told.Unlock()
 	if len(told.events) != 0 {
 		t.Errorf("the owner is told after one failure: %+v", told.events)
+	}
+}
+
+type fillTMDB struct{ discovers int }
+
+func (f *fillTMDB) GetJSON(_ context.Context, path string, _ url.Values, out any) error {
+	switch path {
+	case "/list/7":
+		return json.Unmarshal([]byte(`{"items":[{"media_type":"movie","id":1}],"total_pages":1,"total_results":1}`), out)
+	case "/discover/movie":
+		f.discovers++
+	}
+	return errors.New("discover unavailable")
+}
+
+func TestPressedDiscoverKeepsItsFillRest(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(1800000000, 0)
+	s, db, _ := newFillService(t, &fillCatalog{}, func() time.Time { return now })
+	tmdb := &fillTMDB{}
+	s.api.c = tmdb
+	row, err := s.insertRow(ctx, core.CollectionSpec{Name: "Discover", MediaType: MediaMovie, Match: "all", Refresh: RefreshDaily, Sort: "source", Sources: []core.CollectionSource{{Kind: "tmdbDiscover", Params: map[string]string{"with_genres": "28"}}}}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.ExecContext(ctx, "UPDATE collections_specs SET last_built_at=? WHERE id=?", now.Unix(), row.id); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.BulkAction(ctx, []string{row.publicID()}, "rebuild")[0]; err != nil {
+		t.Fatal(err)
+	}
+	for range 120 {
+		s.runDue(ctx, false, 0)
+		now = now.Add(time.Minute)
+	}
+	// At minutes 0, 1, 6, 21 and 81, as for any failed fill.
+	if tmdb.discovers != 5 {
+		t.Errorf("%d builds in two hours, want 5", tmdb.discovers)
+	}
+}
+
+func TestPressedRebuildDuringFillRest(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(1800000000, 0)
+	s, _, _ := newFillService(t, &fillCatalog{}, func() time.Time { return now })
+	s.api.c = &fillTMDB{}
+	row, err := s.insertRow(ctx, core.CollectionSpec{Name: "List", MediaType: MediaMovie, Match: "all", Refresh: RefreshDaily, Sort: "source", Sources: []core.CollectionSource{{Kind: "tmdbUserList", URL: "7"}}}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.noteFill(row, errors.New("list unavailable"))
+	if _, waiting := s.fillWaiting(row); !waiting {
+		t.Fatal("the fill did not rest")
+	}
+	if err := s.BulkAction(ctx, []string{row.publicID()}, "rebuild")[0]; err != nil {
+		t.Fatal(err)
+	}
+	s.runDue(ctx, false, 0)
+	got, err := s.rowByID(ctx, row.publicID())
+	if err != nil || got.lastBuilt.IsZero() {
+		t.Fatalf("pressed rebuild is still waiting: %v", err)
 	}
 }

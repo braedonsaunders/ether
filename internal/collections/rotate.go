@@ -379,7 +379,9 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 			noteDue(row.id, retry.next)
 			continue
 		}
-		if next, waiting := s.fillWaiting(row); waiting {
+		// Only lists leave the queue on failure. Other queued builds
+		// still need the fill rest between attempts.
+		if next, waiting := s.fillWaiting(row); waiting && !(forced && lists) {
 			noteDue(row.id, next)
 			continue
 		}
