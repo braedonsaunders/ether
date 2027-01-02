@@ -1360,6 +1360,26 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 			base["id"] = c.ID
 			base["kind"] = "channel"
 			channel := object{"id": c.ID, "number": c.Number, "name": c.Name, "kind": "", "favorite": false, "artwork": []object{}}
+			if c.Current != nil && !c.Current.End.IsZero() {
+				noteBootstrapDeadline(r, c.Current.End)
+			}
+			if c.Current != nil && c.Current.Title != "" {
+				current := object{"title": c.Current.Title}
+				if episodeTitle := strings.TrimSpace(c.Current.EpisodeTitle); episodeTitle != "" && !strings.EqualFold(episodeTitle, strings.TrimSpace(c.Current.Title)) {
+					current["episodeTitle"] = episodeTitle
+				}
+				if !c.Current.Start.IsZero() && !c.Current.End.IsZero() {
+					current["start"] = c.Current.Start.UTC().Format(time.RFC3339)
+					current["end"] = c.Current.End.UTC().Format(time.RFC3339)
+				}
+				if summary := strings.TrimSpace(c.Current.Summary); summary != "" {
+					current["summary"] = summary
+				}
+				channel["current"] = current
+			}
+			if c.Next != nil && !c.Next.Start.IsZero() {
+				noteBootstrapDeadline(r, c.Next.Start)
+			}
 			var art []object
 			if c.Current != nil {
 				for _, img := range c.Current.Images {
@@ -1368,13 +1388,22 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 					}
 				}
 			}
-			if len(art) == 0 {
-				art, _ = i.liveArtworkCached(r, token, 0, c.ID, c.Images, nil)
-				for _, image := range art {
-					// Keep the backdrop slot for older clients and identify
-					// the logo so shelves can fit it without cropping.
-					image["kind"] = "backdrop"
-					image["fit"] = "contain"
+			if chArt, err := i.liveArtworkCached(r, token, 0, c.ID, c.Images, nil); err == nil && len(chArt) > 0 {
+				if len(art) == 0 {
+					for _, image := range chArt {
+						// Keep the backdrop slot for older clients and identify
+						// the logo so shelves can fit it without cropping.
+						image["kind"] = "backdrop"
+						image["fit"] = "contain"
+						art = append(art, image)
+					}
+				}
+				for _, image := range chArt {
+					logo := object{}
+					maps.Copy(logo, image)
+					logo["kind"] = "logo"
+					logo["fit"] = "contain"
+					art = append(art, logo)
 				}
 			}
 			if len(art) > 0 {
