@@ -1858,6 +1858,12 @@ func (s *Server) prepare(ctx context.Context, pr *Request, p *playRequest) (resu
 			(p.opts.MaxHeight == 0 || ps.Info.Video() == nil || ps.Info.Video().Height <= p.opts.MaxHeight) {
 			p.opts.DirectStream = true
 		}
+		// Plex for iOS resumes, and Plex Web retries after a decision it gave up
+		// on, with directStream=0. With video conversion off a copy is all there
+		// is, and it plays. Decide still checks the codec, size and bitrate.
+		if !p.opts.DirectStream && ps.Info.Video() != nil && s.videoCopyOnly(pr, p.caps) {
+			p.opts.DirectStream = true
+		}
 		if s.svc().support != nil && s.svc().support.Recording() {
 			ev := s.supportEvent(pr, frontend.DiagnosticKindClientCapabilities)
 			ev.Client = s.supportClientFacts(pr, p.caps, "output")
@@ -1956,6 +1962,18 @@ func (s *Server) prepare(ctx context.Context, pr *Request, p *playRequest) (resu
 
 func onDemandSession(ps *frontend.PlaySession) bool {
 	return ps.Resolution != nil && !strings.HasPrefix(ps.Resolution.Release.ID, "local:")
+}
+
+// videoCopyOnly reports whether this request's video can only be copied: the
+// server, the viewer or the client's caps rule out conversion.
+func (s *Server) videoCopyOnly(pr *Request, caps frontend.ClientCaps) bool {
+	if caps.NoVideoTranscode || s.cfg().Transcode.VideoTranscodingOff() {
+		return true
+	}
+	p, ok := s.policy().(interface {
+		VideoTranscodingDisabled(*frontend.User) bool
+	})
+	return ok && pr != nil && pr.User != nil && p.VideoTranscodingDisabled(pr.User)
 }
 
 // handleDecision is /video/:/transcode/universal/decision.
