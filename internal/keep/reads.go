@@ -83,7 +83,7 @@ func (s *Store) writeRoute(ctx context.Context, r Route, claimID *string, told .
 			return err
 		}
 		if r.ProviderID == UsenetProvider {
-			if known, err := s.WithTx(tx).applied(ctx, "keep", nzbCheckStep); err != nil {
+			if known, err := s.WithTx(tx).applied(ctx, "keep", SchemaStep); err != nil {
 				return err
 			} else if known {
 				return s.WithTx(tx).boundNZB(ctx, r, string(selection), now, told...)
