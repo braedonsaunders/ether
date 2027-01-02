@@ -29,6 +29,9 @@ const (
 	outageRetry       = time.Second // most errors of a server are over by then
 	// A look for another copy opens all that failed before once more.
 	refusalLookAgain = 30 * time.Second
+	// A film that is under way has pictures in store for longer than this. The first
+	// refusal this short is waited for: another copy would cut the picture for nothing.
+	briefRefusal = 5 * time.Second
 )
 
 // refusalWait bounds the waits of one response, from the first refusal on.
@@ -333,7 +336,8 @@ func (m *Manager) copyEncoderInput(ctx context.Context, w writerTo, g *generatio
 			return written, rerr, nil
 		}
 		m.noteRefusalWait(s, g, rerr, wait)
-		if g.looksForAnother(m.now()) {
+		brief := refusal != nil && !outage && refusals.tries == 0 && wait <= briefRefusal
+		if !brief && g.looksForAnother(m.now()) {
 			g.noteReadFailure(rerr)
 			m.backgroundLook(s, g, g.timeMapSnapshot().TimeAt(at), true)
 		}

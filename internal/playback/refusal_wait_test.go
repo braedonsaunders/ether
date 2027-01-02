@@ -421,6 +421,49 @@ func TestEncoderInputOutlastsRefusal(t *testing.T) {
 	}
 }
 
+// A film that is under way has pictures in store. One refusal of a moment is waited for,
+// even when there is another copy: changing copies would cut the picture. A server that
+// refuses again, or for long, is replaced.
+func TestEncoderInputKeepsItsCopyThroughABriefRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		times int32
+		wait  time.Duration
+		looks bool
+	}{{"once", 1, 50 * time.Millisecond, false}, {"again", 2, 50 * time.Millisecond, true}, {"long", 1, briefRefusal + time.Second, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newRefusal(t, 2, tc.times, tc.wait)
+			c.h.m.SetDecision(c.s.id, core.Decision{Kind: core.DecisionTranscode})
+			c.h.m.encoderSilence = time.Second
+			c.s.mediaBytes.Store(1)
+			c.s.sources = newSourceLifetime(1, "plex", "refused")
+			scope := inputLease(t, c.h.m, c.s.id, c.s.sources)
+			if err := scope.ClaimInput(func(error) {}); err != nil {
+				t.Fatal(err)
+			}
+			input := c.h.m.urlFor(c.g)
+			headers, err := scope.HeadersForInput(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest(http.MethodGet, input, nil)
+			r.SetPathValue("session", c.s.id)
+			r.SetPathValue("token", c.g.token)
+			for name, value := range headers {
+				r.Header.Set(name, value)
+			}
+			w := httptest.NewRecorder()
+			c.h.m.serveLoopback(w, r)
+			if looked := c.g.refusalLooked.Load() != 0; looked != tc.looks {
+				t.Fatalf("looked for another copy = %v, want %v", looked, tc.looks)
+			}
+			if !tc.looks && (c.s.current() != c.g || !bytes.Equal(w.Body.Bytes(), expected("A", 0, 200_000))) {
+				t.Fatalf("the film left its copy, or got only %d bytes", w.Body.Len())
+			}
+		})
+	}
+}
+
 // FFmpeg gives up after 30 seconds of silence and asks again for the rest, twice. A
 // refusal of nearly a minute spans three of its requests, and meanwhile its watchers know
 // why nothing comes. A server that goes on refusing ends the film.
