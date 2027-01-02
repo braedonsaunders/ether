@@ -300,3 +300,36 @@ func TestPressedRebuildDuringFillRest(t *testing.T) {
 		t.Fatalf("pressed rebuild is still waiting: %v", err)
 	}
 }
+
+func TestEditedSpecLosesTheQueuedPress(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(1800000000, 0)
+	var edit func()
+	s, db, _ := newFillService(t, &fillCatalog{}, func() time.Time {
+		if f := edit; f != nil {
+			edit = nil
+			f()
+		}
+		return now
+	})
+	row, _ := fillList(t, s, 2, 1)
+	if err := s.BulkAction(ctx, []string{row.publicID()}, "rebuild")[0]; err != nil {
+		t.Fatal(err)
+	}
+	// runDue reads the queue, takes the time and then reads the specifications.
+	edit = func() {
+		sp := row.spec
+		sp.Sort = "title"
+		if err := s.writeSpecUpdate(ctx, row.id, sp, false, nil, false, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.runDue(ctx, false, 0)
+	var queued, pressed int
+	if err := db.QueryRowContext(ctx, "SELECT rebuild_queued,rebuild_pressed FROM collections_specs WHERE id=?", row.id).Scan(&queued, &pressed); err != nil {
+		t.Fatal(err)
+	}
+	if edit != nil || pressed != 0 || queued != 0 {
+		t.Errorf("build did not use the edited row's press: queued %d pressed %d", queued, pressed)
+	}
+}

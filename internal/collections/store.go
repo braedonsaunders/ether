@@ -124,6 +124,7 @@ type specRow struct {
 	changedAt    time.Time // last build whose members differed from the one before
 	membersPlain int       // members_plain: 1 yes, 0 no, -1 not yet recorded
 	listsRead    string    // lists_read (storedListsRead)
+	pressed      bool      // rebuild_pressed belongs to this specification alone
 }
 
 func (r *specRow) key() core.RatingKey { return core.SmartKey(r.id) }
@@ -170,7 +171,7 @@ func (r *specRow) view() core.CollectionSpec {
 
 const specColsBeforePartialBuild = `id,slug,builtin,owner_user_id,spec_json,created_at,updated_at,last_built_at,item_count,warnings_json,build_hash,changed_at`
 const specColsBeforeMembersPlain = specColsBeforePartialBuild + `,partial_build`
-const specCols = specColsBeforeMembersPlain + `,members_plain,lists_read`
+const specCols = specColsBeforeMembersPlain + `,members_plain,lists_read,rebuild_pressed`
 
 func scanSpecRow(sc interface{ Scan(...any) error }, extra ...any) (*specRow, error) {
 	var r specRow
@@ -178,7 +179,7 @@ func scanSpecRow(sc interface{ Scan(...any) error }, extra ...any) (*specRow, er
 	var specJSON, warnJSON string
 	var created, updated, built, changed int64
 	dest := []any{&r.id, &r.slug, &builtin, &r.owner, &specJSON, &created, &updated, &built,
-		&r.itemCount, &warnJSON, &r.buildHash, &changed, &partial, &r.membersPlain, &r.listsRead}
+		&r.itemCount, &warnJSON, &r.buildHash, &changed, &partial, &r.membersPlain, &r.listsRead, &r.pressed}
 	if err := sc.Scan(append(dest, extra...)...); err != nil {
 		return nil, err
 	}

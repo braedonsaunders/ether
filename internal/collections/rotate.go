@@ -293,7 +293,7 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 		s.repairMemberTiers(ctx)
 		s.recordMembersPlain(ctx)
 	}
-	queued, pressed, err := s.queuedRebuilds(ctx)
+	queued, err := s.queuedRebuilds(ctx)
 	if err != nil {
 		s.log.Warn("collections: read rebuild queue", "err", err)
 	}
@@ -363,6 +363,7 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 			continue
 		}
 		forced := queued[row.id]
+		pressed := forced && row.pressed
 		if !forced && (row.seasonal() || !s.due(row)) {
 			if at, ok := s.dueAt(row); ok && !row.seasonal() {
 				noteDue(row.id, at)
@@ -398,7 +399,7 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 		if forced {
 			bctx = context.WithValue(bctx, freshListContextKey{}, true)
 		}
-		if pressed[row.id] {
+		if pressed {
 			bctx = WithPress(bctx)
 		}
 		ms, err := s.build(bctx, row)
@@ -407,7 +408,7 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 		}
 		if err != nil {
 			if forced && lists && ctx.Err() == nil && !errors.Is(err, errBuildSuperseded) {
-				s.leaveQueue(ctx, row, pressed[row.id]) // it was tried, and waits now as any other
+				s.leaveQueue(ctx, row, pressed) // it was tried, and waits now as any other
 			} else if forced {
 				s.noteAsked(row.id)
 			}
@@ -422,7 +423,7 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 			continue
 		}
 		if forced {
-			s.leaveQueue(ctx, row, pressed[row.id])
+			s.leaveQueue(ctx, row, pressed)
 		}
 		if ms == nil {
 			noteDue(row.id, time.Time{})
