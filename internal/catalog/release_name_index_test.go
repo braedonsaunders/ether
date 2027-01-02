@@ -128,3 +128,34 @@ func TestReleaseNameMigrationBackfillsBothNames(t *testing.T) {
 		}
 	}
 }
+
+func TestOtherShowNamed(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx, show := t.Context(), core.ShowKey(1)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if found, err := c.OtherShowNamed(cancelled, show, " ... "); found || err != nil {
+		t.Fatalf("empty normalized name: %v, %v", found, err)
+	}
+	seedNamesakeTitle(t, c, show, core.TypeShow, "Signal", 2020)
+	seedNamesakeTitle(t, c, core.MovieKey(2), core.TypeMovie, "Fog", 2019)
+	other := core.Title{Key: core.ShowKey(3), Type: core.TypeShow, Title: "The Harbour Lights",
+		OriginalTitle: "Port", EnglishTitle: "Haven", Year: 1999}
+	if err := c.upsert(ctx, other, upsertOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	for title, want := range map[string]bool{
+		"Harbour.Lights": true, "Port": true, "Haven": true, "Signal": false, "Fog": false, "Unknown": false,
+	} {
+		if got, err := c.OtherShowNamed(ctx, show, title); err != nil || got != want {
+			t.Errorf("%q: got %v, %v, want %v", title, got, err, want)
+		}
+	}
+	if store.DialectOf(c.db) == store.SQLite {
+		plan := explainPlanLines(t, ctx, c, otherShowNamed, "port", string(core.TypeShow), show)
+		t.Log(plan)
+		if !strings.Contains(plan, "SEARCH rn USING") || !strings.Contains(plan, "(name=?)") {
+			t.Errorf("expected an indexed release name lookup, got %s", plan)
+		}
+	}
+}

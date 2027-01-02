@@ -567,7 +567,7 @@ func sooner(a, b time.Time) time.Time {
 // any cached decision or search: a finished item is read by its id on the
 // account the add went to, listed or not, and its files are judged against
 // the title and the release and target the add recorded. Files adoption can
-// bind give the decision Run adopts through o. Files it never can (unusable),
+// bind give the decision Run adopts through o. Files it can never bind,
 // or content whose record is dead, end the add: closed as failed, charged,
 // its release spent, the item left on the account, as an answer with such
 // files does (the removal gate keeps a failed trial). Anything else is not
@@ -601,13 +601,14 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 	}
 	d := decision{uncached: true}
 	dead := false
-	why, err := p.unfit(t, rel, files)
+	choice := choose(t, rel, files, p.folders(ctx))
+	why, err := p.unfit(t, rel, files, choice)
 	if err != nil {
 		return decision{uncached: true, result: runner.Result{Err: err, Coverage: j.Coverage}}, true
 	}
 	season := j.Kind == keep.JobSeason || p.repairs
 	barred := season && p.barred(j.TitleKey, j.ResumeRelease) || p.barsUpgrade(j.TitleKey, rel)
-	if why == "" && !barred && d.addItem(t, rel, a, o.ItemID, files, now, p.marked) {
+	if why == "" && !barred && d.addItem(t, rel, a, o.ItemID, choice, now, p.marked) {
 		d.binding.Story = chosenBy(d.binding.Story, rel.Target)
 		err := p.describe(ctx, &d, rel, files, now)
 		if dead = errors.Is(err, vault.ErrDead); err != nil && !dead {
@@ -623,7 +624,8 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 			Attempts: []keep.Attempt{{ReleaseID: rel.ID, Outcome: "matched", Content: o.ContentKey}}}
 		return d, true
 	}
-	if !dead && why == "" && !barred && !unusable(t, rel, files, p.marked) {
+	// A non-empty list that addItem could not bind cannot be adopted either.
+	if !dead && why == "" && !barred && len(files) == 0 {
 		return decision{}, false
 	}
 	d.result = p.failOwn(ctx, j, o)
@@ -785,6 +787,7 @@ func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.Kee
 		})
 		return err
 	}
+	q.OtherShow = p.folders(ctx)
 	q.AuthorizeSelect = func(ctx context.Context, sel debrid.KeepSelection) error {
 		return p.bindSelection(ctx, j, row.ID, sel)
 	}
@@ -910,7 +913,7 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 	var sent bool
 	r.Err = p.ResumeSelection(ctx, d.ProviderID, debrid.KeepResume{Sent: &sent,
 		Restore: d.Purpose == debrid.KeepPurposeRestore,
-		ClaimID: d.ClaimID, CredentialFP: d.CredentialFP, ItemID: d.ItemID, SelectCount: d.SelectCount, Release: rel, Title: t,
+		ClaimID: d.ClaimID, CredentialFP: d.CredentialFP, ItemID: d.ItemID, SelectCount: d.SelectCount, Release: rel, Title: t, OtherShow: p.folders(ctx),
 		AllowDownload: p.Download, Content: content,
 		AuthorizeSelect: func(ctx context.Context, sel debrid.KeepSelection) error {
 			err := p.bindSelection(ctx, j, d.ID, sel)
@@ -991,10 +994,12 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 		}
 		var d decision
 		why := ""
+		var choice fileChoice
 		if err == nil {
-			why, err = p.unfit(t, rel, files)
+			choice = choose(t, rel, files, p.folders(ctx))
+			why, err = p.unfit(t, rel, files, choice)
 		}
-		if err != nil || why != "" || !d.addItem(t, rel, a, rc.ItemID, files, now, p.marked) {
+		if err != nil || why != "" || !d.addItem(t, rel, a, rc.ItemID, choice, now, p.marked) {
 			if err == nil && p.up != nil && why != "" {
 				in.Unusable = keep.AttemptUnfit // proven: the add is over
 			}

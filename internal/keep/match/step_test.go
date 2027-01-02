@@ -71,9 +71,9 @@ func TestFileFit(t *testing.T) {
 			if tc.title.Type == core.TypeEpisode {
 				release = pack
 			}
-			f, _, ok := choose(&tc.title, release, tc.files)
-			if ok != (tc.want != "") || ok && f.Path != tc.want {
-				t.Fatal(f, ok)
+			f := choose(&tc.title, release, tc.files, nil)
+			if f.ok != (tc.want != "") || f.ok && f.Path != tc.want {
+				t.Fatal(f)
 			}
 		})
 	}
@@ -86,7 +86,7 @@ func TestMultiSeasonPack(t *testing.T) {
 		title := episode
 		title.Season = season
 		r.Target = &core.ReleaseTarget{Season: season, Episode: 2, PackID: "parent"}
-		if _, _, ok := choose(&title, r, []debrid.KeepFile{file("Signal.E02.mkv")}); ok {
+		if choose(&title, r, []debrid.KeepFile{file("Signal.E02.mkv")}, nil).ok {
 			t.Errorf("ambiguous E02 matched season %d", season)
 		}
 	}

@@ -161,9 +161,11 @@ func (p *pass) numberedOtherwise(ctx context.Context, episodes []core.RatingKey)
 func (p *pass) heldCopy(ctx context.Context, t *core.Title, r core.Release, now time.Time) (decision, bool, error) {
 	var d decision
 	var files []debrid.KeepFile
+	other := p.folders(ctx)
 	_, unread := p.heldItems(ctx, r, func(it heldItem) func() bool {
 		var found decision
-		if !found.addItem(t, r, it.on, it.id, it.files, now, p.marked) || !namesEpisode(found.binding.FilePath, r.Name, t.Season, t.Episode) {
+		choice := choose(t, r, it.files, other)
+		if !found.addItem(t, r, it.on, it.id, choice, now, p.marked) || !namesEpisode(found.binding.FilePath, r.Name, t.Season, t.Episode) {
 			return nil
 		}
 		return func() bool {

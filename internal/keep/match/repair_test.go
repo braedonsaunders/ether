@@ -17,10 +17,13 @@ import (
 // lost is a show of six episodes of which the second and the third are bound to
 // one torrent that is gone from the account. A person keeps the second.
 func lost(t *testing.T, before func(w *seasonShow, two keep.Binding)) (w *seasonShow, two, three keep.Binding) {
-	w = newSeasonShow(t, 6, 6)
-	ctx := t.Context()
-	two = w.binding(w.run(w.NewPass(), w.give(2, fixtureHash)))
-	three = w.binding(w.run(w.NewPass(), w.give(3, fixtureHash)))
+	return losePack(newSeasonShow(t, 6, 6), before)
+}
+
+func losePack(w *seasonShow, before func(w *seasonShow, two keep.Binding)) (*seasonShow, keep.Binding, keep.Binding) {
+	t, ctx := w.T, w.Context()
+	two := w.binding(w.run(w.NewPass(), w.give(2, fixtureHash)))
+	three := w.binding(w.run(w.NewPass(), w.give(3, fixtureHash)))
 	if two.HoldID == 0 || three.HoldID != two.HoldID {
 		t.Fatalf("bound %+v and %+v", two, three)
 	}
@@ -505,5 +508,31 @@ func TestLostCopyWithASourceMissing(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A copy bound before the folder check can be put back by its recorded
+// path and size. The size alone would identify none of these files.
+func TestRepairInAnotherShowsFolder(t *testing.T) {
+	const path = "Harbour Lights/S01E02.mkv"
+	w := newSeasonShow(t, 6, 6)
+	w.files[0], w.files[1] = file("Signal/S01E01.mkv"), file(path)
+	_, two, _ := losePack(w, nil)
+	w.Title, w.OtherShow = signalTitle, folderCatalogue(t)
+	add := w.answersAs(debrid.KeepPending)
+	w.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+		list, _ := fileList(w.files)
+		if f, err := debrid.KeepChoose(list, q.Release, q.Title, q.OtherShow); err != nil || f.Path != path {
+			t.Errorf("selection: %q, %v", f.Path, err)
+		}
+		return add(ctx, id, q)
+	}
+	start, ok := w.repair()
+	if !ok || start.KeepID != two.KeepID {
+		t.Fatalf("began %+v", start)
+	}
+	j := w.run(w.NewPass(), w.arrives(w.run(w.NewPass(), start), fixtureHash))
+	if b := w.binding(j); j.Status != keep.JobDone || j.Adds != 1 || b.FilePath != path || b.FileSize != two.FileSize || b.BoundBy != keep.BoundByMatch {
+		t.Fatalf("job %s/%s, %d adds, attempts %+v, binding %+v", j.Status, j.Outcome, j.Adds, j.Attempts, b)
 	}
 }

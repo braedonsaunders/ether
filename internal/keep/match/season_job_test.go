@@ -349,7 +349,7 @@ func TestSeasonFileNames(t *testing.T) {
 	const release = "Signal.S01.1080p.WEB-DL-GRP"
 	title := epTitle(core.EpisodeKey(2, 1, 4))
 	title.AbsoluteEpisode = 17
-	target := &core.ReleaseTarget{Season: 1, Episode: 4, Aliases: []core.EpisodeNumber{{Season: 5, Episode: 2}}}
+	target := &core.ReleaseTarget{Season: 1, Episode: 4, PackTitles: []string{"Harbour Lights"}, Aliases: []core.EpisodeNumber{{Season: 5, Episode: 2}}}
 	title.ShowTitle, title.ShowAlternativeTitles = "Signal", []string{"Das Zeichen"}
 	for _, tc := range []struct {
 		file    string
@@ -362,6 +362,8 @@ func TestSeasonFileNames(t *testing.T) {
 		{"[Grp] Signal - 04 [1080p].mkv", []string{"[Grp] Signal - 03 [1080p].mkv"}, false},
 		{"Das.Zeichen.S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
 		{"04.mkv", []string{"Signal.S01E03.mkv"}, false},
+		{"1883.S01E04.mkv", []string{"Signal.S01E03.mkv"}, false},
+		{"1080p.S01E04.mkv", []string{"Signal.S01E03.mkv"}, true},
 		{"04.S02E09.mkv", []string{"Signal.S01E03.mkv"}, true},
 		{"Signal.S02E04.mkv", []string{"Signal.S01E03.mkv"}, true},
 		{"Signal.S01E03E04.mkv", []string{"Signal.S01E05.mkv"}, false},

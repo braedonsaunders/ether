@@ -143,7 +143,7 @@ func TestPackEpisodes(t *testing.T) {
 			}
 			rows, titles = append(rows, r), append(titles, epTitle(core.EpisodeKey(2, 1, i+1)))
 		}
-		has, known, err := PackEpisodes(s.Vault)(ctx, rows, titles)
+		has, known, err := PackEpisodes(s.Vault, s.OtherShow)(ctx, rows, titles)
 		if err != nil || known != tc.known || !slices.Equal(has, tc.want) {
 			t.Errorf("%s: %v %v %v", tc.name, has, known, err)
 		}

@@ -887,9 +887,9 @@ func ChooseKeepFile(files []File, target *core.ReleaseTarget) (File, error) {
 var errKeepNotChosen = fmt.Errorf("debrid: Keep's chooser does not take the file for this title: %w", core.ErrWrongContent)
 
 // KeepChoose is Keep's file choice on an item's complete file list: the
-// one rule a Keep add and its file selection choose by, Keep binds a file
-// with and a kept Play checks the binding by, so no add downloads what the
-// binding then refuses. It chooses from the checked, normalized list
+// one rule a Keep add and its file selection choose by and Keep binds a file
+// with, so no add downloads what the binding then refuses. With other set it refuses
+// episodes in another show's folder (ofAnotherShow). It chooses from the checked, normalized list
 // (keepList) and returns the file as given. A disc release's one image, as Play takes it
 // (chooseReleaseFileWith), else ChooseKeepFile's numbering rules (no
 // unnumbered single-video fallback) under the release's target, filled from
@@ -900,16 +900,20 @@ var errKeepNotChosen = fmt.Errorf("debrid: Keep's chooser does not take the file
 // Of rel it reads only the name and the target, which an add records: a
 // later pass that rebuilds the release from them chooses the same. t may be
 // nil.
-func KeepChoose(files []File, rel core.Release, t *core.Title) (File, error) {
-	return keepChoose(files, rel, t, nil)
+func KeepChoose(files []File, rel core.Release, t *core.Title, other OtherShow) (File, error) {
+	f, err := keepChoose(files, rel, t, nil)
+	if err == nil && other != nil && t != nil && t.Type == core.TypeEpisode && ofAnotherShow(f.Path, files, rel, t, other) {
+		return f, errKeepOtherShow
+	}
+	return f, err
 }
 
 // KeepChooseNZB is KeepChoose on the files of an NZB. A post often hides its
 // file's name, so of a release that is one episode it also takes the only
 // video there is, when neither its name nor a folder says a season or an
 // episode, and playback takes it too (ChooseFile).
-func KeepChooseNZB(files []File, rel core.Release, t *core.Title) (File, error) {
-	f, err := KeepChoose(files, rel, t)
+func KeepChooseNZB(files []File, rel core.Release, t *core.Title, other OtherShow) (File, error) {
+	f, err := KeepChoose(files, rel, t, other)
 	if err == nil || t == nil || t.Type != core.TypeEpisode || rel.UsenetEpisodePack() || rel.Target != nil && rel.Target.PackID != "" {
 		return f, err
 	}
@@ -937,7 +941,7 @@ func KeepChooseNZB(files []File, rel core.Release, t *core.Title) (File, error) 
 	return files[only], nil
 }
 
-// keepChoose is KeepChoose. seasons, when set, count before the seasons of
+// keepChoose is KeepChoose before checking folders. seasons, when set, count before the seasons of
 // the release name (HeldChoice.Seasons).
 func keepChoose(files []File, rel core.Release, t *core.Title, seasons []int) (File, error) {
 	target := core.ReleaseTarget{}

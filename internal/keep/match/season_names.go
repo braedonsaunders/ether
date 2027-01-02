@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
@@ -24,60 +23,39 @@ import (
 // another reports whether the file choice for t takes a file that the torrent's name
 // does not tell of: from the torrent of a season's job, or of one that tries what the
 // feeds brought of an episode, one named as something else, and for a film of the
-// feeds one named as a cinema's. Every other job goes by the choice alone.
+// feeds one named as a cinema's. Every other job goes by the choice alone, which for
+// all but a pick refuses the file in another show's folder: that is one of these too.
 // A repair takes the file that was lost, which its record names, or none. An import takes
 // the one that a server knows: that of its size, if there is one, and if only a name leads
 // to it no other (Finder).
-func (p *pass) another(t *core.Title, r core.Release, files []debrid.KeepFile) bool {
+func (p *pass) another(t *core.Title, r core.Release, files []debrid.KeepFile, f fileChoice) bool {
+	if !f.ok {
+		return f.otherShow
+	}
 	_, fed := p.job.Fed()
 	if p.job.Kind != keep.JobSeason && !p.repairs && !fed && !p.imports && !p.job.Automatic() {
 		return false
 	}
-	f, _, ok := choose(t, r, files)
 	if p.repairs {
-		return ok && p.repair.FileSize > 0 && f.Size != p.repair.FileSize
+		return p.repair.FileSize > 0 && f.Size != p.repair.FileSize
 	}
-	if ok && p.size > 0 && f.Size != p.size && (p.named || slices.ContainsFunc(files, func(f debrid.KeepFile) bool { return f.Size == p.size })) {
+	if p.size > 0 && f.Size != p.size && (p.named || slices.ContainsFunc(files, func(f debrid.KeepFile) bool { return f.Size == p.size })) {
 		return true
 	}
-	if ok && t.Type == core.TypeMovie {
+	if t.Type == core.TypeMovie {
 		if p.imports {
 			return false
 		}
 		name := path.Base(f.Path)
 		return fromCinema(t, core.Release{Name: strings.TrimSuffix(name, path.Ext(name))})
 	}
-	return ok && namedOtherwise(f.Path, t, r, files)
+	return namedOtherwise(f.Path, t, r, files)
 }
 
 var (
-	reGroupName = regexp.MustCompile(`^(?:\s*[\[(][^\])]*[\])])+`)
-	// The first word of a season or an episode, or a number after a dash.
-	// "Part 4" is one only if nothing else is.
-	rePartName = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:Part|Pt)[ ._-]*\d`)
 	// S01E03, S01E03-E05, S01E03E04 or 1x03, wherever it stands.
-	reOwnNumber  = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:S(\d{1,4})[ ._-]*E(\d{1,4})(?:-?E(\d{1,4}))?|(\d{1,2})x(\d{1,3}))(?:$|[^\pL\pN])`)
-	reNumberName = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:S\d+[ ._-]*E\d|\d{1,2}x\d{1,3}(?:$|[^\pL\pN])|(?:S|E|EP|Seasons?|Episodes?)[ ._-]*\d)|\s-\s*\d{1,4}(?:v\d)?(?:$|[^\pL\pN])`)
+	reOwnNumber = regexp.MustCompile(`(?i)(?:^|[^\pL\pN])(?:S(\d{1,4})[ ._-]*E(\d{1,4})(?:-?E(\d{1,4}))?|(\d{1,2})x(\d{1,3}))(?:$|[^\pL\pN])`)
 )
-
-// showNamed is the show a file's own name says before its number, "" when it
-// says none.
-func showNamed(file string) string {
-	name := path.Base(strings.ReplaceAll(file, "\\", "/"))
-	name = name[len(reGroupName.FindString(name)):]
-	at := reNumberName.FindStringIndex(name)
-	if at == nil && strings.IndexFunc(name, unicode.IsNumber) != 0 {
-		at = rePartName.FindStringIndex(name)
-	}
-	if at == nil || strings.IndexFunc(name[:at[0]], unicode.IsLetter) < 0 {
-		return ""
-	}
-	words := strings.FieldsFunc(name[:at[0]], func(r rune) bool { return strings.ContainsRune(" ._-()[]", r) })
-	if last := len(words) - 1; last > 0 && reYear.MatchString(words[last]) {
-		words = words[:last]
-	}
-	return strings.Join(words, " ")
-}
 
 // namedOtherwise reports whether file, which the choice for t took, is named as
 // another episode or as another show's.
@@ -114,13 +92,14 @@ func anotherNumber(file string, t *core.Title, target *core.ReleaseTarget) bool 
 // anotherShow reports whether file is named as another show's: by a name that is
 // neither the release's nor one the catalogue knows, while another file of the
 // torrent has a different one. A torrent whose files all have one unknown name
-// has the show's under a name nobody listed.
+// has the show's under a name nobody listed. What the folders say of one whose name
+// says no show is the file choice's to judge (debrid.KeepChoose).
 func anotherShow(file string, t *core.Title, r core.Release, files []debrid.KeepFile) bool {
-	name := showNamed(file)
+	name := debrid.KeepFileShow(file)
 	if name == "" {
 		return false
 	}
-	known := []string{releaseparse.Parse(r.Name).Title, showNamed(r.Name), t.ShowTitle, t.ShowOriginalTitle, t.ShowEnglishTitle, t.SeasonTitle}
+	known := []string{releaseparse.Parse(r.Name).Title, debrid.KeepFileShow(r.Name), t.ShowTitle, t.ShowOriginalTitle, t.ShowEnglishTitle, t.SeasonTitle}
 	known = append(known, t.ShowAlternativeTitles...)
 	if r.Target != nil {
 		known = append(known, r.Target.ShowTitles...)
@@ -129,7 +108,7 @@ func anotherShow(file string, t *core.Title, r core.Release, files []debrid.Keep
 		return func(title string) bool { return title != "" && releaseparse.TitlesMatch(name, title) }
 	}
 	return !slices.ContainsFunc(known, is(name)) && slices.ContainsFunc(files, func(f debrid.KeepFile) bool {
-		other := showNamed(f.Path)
+		other := debrid.KeepFileShow(f.Path)
 		return other != "" && !is(name)(other)
 	})
 }

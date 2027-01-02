@@ -249,7 +249,7 @@ func TestKeepEpisodeChooser(t *testing.T) {
 	if f, err := chooseReleaseFile(files, keepEpisode()); err != nil || f.ID != "1" {
 		t.Fatalf("Play's chooser changed: %+v %v", f, err)
 	}
-	if _, err := KeepChoose(files, keepEpisode(), nil); !errors.Is(err, core.ErrWrongContent) {
+	if _, err := KeepChoose(files, keepEpisode(), nil, nil); !errors.Is(err, core.ErrWrongContent) {
 		t.Fatalf("Keep's chooser took the unnumbered file: %v", err)
 	}
 	a := newRDSelect(t, false, false, files[0].Path)

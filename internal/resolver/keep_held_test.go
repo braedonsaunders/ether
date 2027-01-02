@@ -340,7 +340,7 @@ func TestHeldHintsStayWithTheirEpisode(t *testing.T) {
 				t.Fatalf("ranked %+v, %v", rows, err)
 			}
 			r := rows[0]
-			if f, err := debrid.KeepChoose(files, r, heldEpisode(4)); err != nil || f.Path != files[0].Path {
+			if f, err := debrid.KeepChoose(files, r, heldEpisode(4), nil); err != nil || f.Path != files[0].Path {
 				t.Errorf("episode 4 got %q, %v", f.Path, err)
 			}
 			if r.Target.FileName != "" || r.Target.PackID == "" || r.Target.PackID == "one episode's row" || r.StreamURL != "" {
@@ -349,7 +349,7 @@ func TestHeldHintsStayWithTheirEpisode(t *testing.T) {
 			if rows, err = s.RankHeldForKeep(t.Context(), heldEpisode(3), "1080p", lead); err != nil || len(rows) != 1 {
 				t.Fatalf("ranked %+v, %v", rows, err)
 			}
-			if f, err := debrid.KeepChoose(files, rows[0], heldEpisode(3)); err == nil {
+			if f, err := debrid.KeepChoose(files, rows[0], heldEpisode(3), nil); err == nil {
 				t.Errorf("episode 3 is not in the pack and got %q", f.Path)
 			}
 		})

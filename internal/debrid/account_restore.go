@@ -976,7 +976,7 @@ func inPart(files []File, hash, name string) bool {
 		return false
 	}
 	wanted := rdEveryFile(files)
-	if chosen, err := KeepChoose(files, core.Release{Protocol: core.ProtocolTorrent, InfoHash: hash, Name: name}, nil); err == nil {
+	if chosen, err := KeepChoose(files, core.Release{Protocol: core.ProtocolTorrent, InfoHash: hash, Name: name}, nil, nil); err == nil {
 		wanted = rdSelection(files, chosen)
 	}
 	ids := strings.Split(wanted, ",")

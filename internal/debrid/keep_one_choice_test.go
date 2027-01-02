@@ -69,11 +69,12 @@ func TestKeepAddChoosesAsBinding(t *testing.T) {
 		{"unqualified episode in a multi-season pack", episode, show, []File{{Path: "Show/E01.mkv", Size: size}, {Path: "Show/E02.mkv", Size: size}}, ""},
 		{"second copy of the episode", episode, show, []File{{Path: "A/Show.S01E02.mkv", Size: size}, {Path: "B/Show.S01E02.mkv", Size: size}}, ""},
 		{"one episode", episode, show, []File{{Path: "Show/Show.S01E01.mkv", Size: size}, {Path: "Show/Show.S01E02.mkv", Size: size}}, "Show/Show.S01E02.mkv"},
+		{"the episode in another show's folder", episode, show, []File{{Path: "Show/S01E01.mkv", Size: size}, {Path: "Harbour Lights/S01E02.mkv", Size: size}}, ""},
 		{"disc image", film, disc, []File{{Path: "The.Signal.iso", Size: size}, {Path: "info.txt", Size: 100}}, "The.Signal.iso"},
 		{"two disc images", film, disc, []File{{Path: "Disc1.iso", Size: size}, {Path: "Disc2.iso", Size: size}}, ""},
 		{"disc folder", film, disc, []File{{Path: "BDMV/STREAM/00001.m2ts", Size: size}}, ""},
 	} {
-		if f, err := KeepChoose(tc.files, tc.rel, tc.title); (err == nil) != (tc.want != "") || err == nil && f.Path != tc.want {
+		if f, err := KeepChoose(tc.files, tc.rel, tc.title, harbourLights); (err == nil) != (tc.want != "") || err == nil && f.Path != tc.want {
 			t.Errorf("%s: the binding takes %q, %v, want %q", tc.name, f.Path, err, tc.want)
 		}
 		for _, kind := range []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridTorBox, config.DebridOffcloud} {
@@ -81,7 +82,7 @@ func TestKeepAddChoosesAsBinding(t *testing.T) {
 				f, rd := serveFiles(t, kind, tc.files)
 				f.cached.Store(true)
 				s := keepAll(f.service(nil, nil))
-				r, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: tc.rel, Title: tc.title, Download: kind != config.DebridTorBox}))
+				r, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: tc.rel, Title: tc.title, OtherShow: harbourLights, Download: kind != config.DebridTorBox}))
 				if tc.want != "" {
 					if err != nil || r.Outcome != KeepReady || r.Chosen.Path != tc.want {
 						t.Fatalf("receipt %+v, %v, want %q", r, err, tc.want)
@@ -128,7 +129,7 @@ func TestKeepChooseReadsRecordedFields(t *testing.T) {
 		tc.rel.Protocol, tc.rel.InfoHash = core.ProtocolTorrent, testHash
 		recorded := core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: tc.rel.Name, Target: tc.rel.Target}
 		for from, rel := range map[string]core.Release{"search row": tc.rel, "recorded add": recorded} {
-			got, err := KeepChoose(tc.files, rel, tc.title)
+			got, err := KeepChoose(tc.files, rel, tc.title, nil)
 			if (err == nil) != (tc.want != "") || err == nil && got.Path != tc.want {
 				t.Errorf("%s, %s: %q, %v, want %q", tc.name, from, got.Path, err, tc.want)
 			}

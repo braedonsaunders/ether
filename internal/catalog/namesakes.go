@@ -387,3 +387,17 @@ func (c *Catalog) SeriesReleaseYearConflict(ctx context.Context, show core.Ratin
 	err := c.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM catalog_release_names rn JOIN catalog_titles t ON t.key=rn.key WHERE rn.name=? AND t.type=? AND t.year=? AND t.key<>?)`, releaseparse.NormalizeTitle(title), string(core.TypeShow), year, show).Scan(&found)
 	return found, err
 }
+
+// Keep the name lookup first. SQLite may otherwise visit every show of this type.
+const otherShowNamed = `SELECT EXISTS (SELECT 1 FROM catalog_release_names rn CROSS JOIN catalog_titles t WHERE rn.name=? AND t.key=rn.key AND t.type=? AND t.key<>?)`
+
+// OtherShowNamed reports whether another show has this release name, in any year.
+func (c *Catalog) OtherShowNamed(ctx context.Context, show core.RatingKey, title string) (bool, error) {
+	name := releaseparse.NormalizeTitle(title)
+	if name == "" {
+		return false, nil
+	}
+	var found bool
+	err := c.db.QueryRowContext(ctx, otherShowNamed, name, string(core.TypeShow), show).Scan(&found)
+	return found, err
+}

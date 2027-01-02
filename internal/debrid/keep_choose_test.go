@@ -46,7 +46,7 @@ func TestKeepChoose(t *testing.T) {
 		if pack == "" {
 			pack = "Show.S01"
 		}
-		got, err := KeepChoose(row.files, core.Release{Name: pack, Target: &row.target}, row.title)
+		got, err := KeepChoose(row.files, core.Release{Name: pack, Target: &row.target}, row.title, nil)
 		switch {
 		case row.want == "" && err == nil:
 			t.Errorf("%s: chose %q, want none", row.name, got.Path)

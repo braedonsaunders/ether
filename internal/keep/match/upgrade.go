@@ -90,18 +90,14 @@ func (p *pass) better(t *core.Title, r core.Release, file debrid.File) (bool, er
 // unfit is what keeps the file that the choice for t takes of a torrent from the
 // title, as the record of an attempt: it is another one than the torrent's name says
 // (another), or no better than the copy of an upgrade.
-func (p *pass) unfit(t *core.Title, r core.Release, files []debrid.KeepFile) (string, error) {
-	if p.another(t, r, files) {
+func (p *pass) unfit(t *core.Title, r core.Release, files []debrid.KeepFile, choice fileChoice) (string, error) {
+	if p.another(t, r, files, choice) {
 		return keep.WrongFile, nil
 	}
-	if p.up == nil {
+	if p.up == nil || !choice.ok {
 		return "", nil
 	}
-	f, _, ok := choose(t, r, files)
-	if !ok {
-		return "", nil
-	}
-	if ok, err := p.better(t, r, f); err != nil || ok {
+	if ok, err := p.better(t, r, choice.File); err != nil || ok {
 		return "", err
 	}
 	return keep.AttemptUnfit, nil
