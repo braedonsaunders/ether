@@ -12,8 +12,8 @@ func TestMissCacheExpiryWithInjectedClock(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	m := newMissCache(time.Minute, 10, func() time.Time { return now })
 
-	m.add("a@x", "p1")
-	m.add("a@x", "p2")
+	m.add("a@x", "p1", true)
+	m.add("a@x", "p2", true)
 	if got := m.get("a@x"); !slices.Equal(got, []string{"p1", "p2"}) {
 		t.Fatalf("get before expiry = %v", got)
 	}
@@ -29,7 +29,7 @@ func TestMissCacheExpiryWithInjectedClock(t *testing.T) {
 		t.Fatalf("expired entry not evicted, len = %d", m.len())
 	}
 	// Re-adding after expiry starts a fresh TTL window.
-	m.add("a@x", "p3")
+	m.add("a@x", "p3", true)
 	if got := m.get("a@x"); !slices.Equal(got, []string{"p3"}) {
 		t.Fatalf("get after re-add = %v", got)
 	}
@@ -41,7 +41,7 @@ func TestMissCacheExpiryWithInjectedClock(t *testing.T) {
 
 func TestMissCacheNilClockDefaultsToWallClock(t *testing.T) {
 	m := newMissCache(time.Minute, 10, nil)
-	m.add("b@x", "p1")
+	m.add("b@x", "p1", true)
 	if got := m.get("b@x"); len(got) != 1 {
 		t.Fatalf("get = %v", got)
 	}

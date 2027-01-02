@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/sessions"
 )
 
 type grantQuota struct{ frontend.ViewerPolicy }
@@ -280,6 +281,18 @@ func (listedHandles) ResolveListed(context.Context, frontend.VersionScope, front
 	return frontend.VersionTarget{}, frontend.ErrNotFound
 }
 
+func (h listedHandles) OfflineReceiptSelector(_ context.Context, _ frontend.VersionScope, _ frontend.RatingKey, handle string) (string, error) {
+	for release, id := range h.uuids {
+		if sameVersionHandle(handle, id) {
+			return release, nil
+		}
+	}
+	if release, ok := strings.CutPrefix(handle, "listed-"); ok {
+		return release, nil
+	}
+	return "", frontend.ErrNotFound
+}
+
 func (h listedHandles) ResolveOfflineVersion(_ context.Context, _ frontend.VersionScope, item frontend.RatingKey, handle string) (frontend.VersionTarget, error) {
 	if h.resolveErr != nil {
 		return frontend.VersionTarget{}, h.resolveErr
@@ -299,6 +312,7 @@ func (h listedHandles) ResolveOfflineVersion(_ context.Context, _ frontend.Versi
 // open asked for. Auto ("" or the Auto slot) opens auto.
 type retryOpener struct {
 	auto     string
+	revision string
 	openErr  error
 	blocked  map[string]bool
 	blockErr error
@@ -313,7 +327,7 @@ func (o *retryOpener) OpenOfflineDownload(_ context.Context, _ *frontend.Viewer,
 	if frontend.IsAutoVersionSelector(release) {
 		release = o.auto
 	}
-	return &frontend.OfflineDownloadSource{ReaderAt: strings.NewReader("video"), Release: release, Name: "movie.mkv", Size: 5, ETag: `"` + release + `"`}, nil
+	return &frontend.OfflineDownloadSource{ReaderAt: strings.NewReader("video"), Release: release, Name: "movie.mkv", Size: 5, ETag: `"` + release + o.revision + `"`}, nil
 }
 
 func (o *retryOpener) ReleaseBlocked(_ context.Context, release string) (bool, error) {
@@ -633,9 +647,14 @@ func TestDownloadGrantRetryRebindsUnpinnedBlockedRelease(t *testing.T) {
 // opener and listed handles (no Auto slot), on the clock *now.
 func retryGrants(t *testing.T, quota *receiptQuota, opener frontend.OfflineDownloadSources, offers []string, now *time.Time) (*instance, func(version string) *httptest.ResponseRecorder) {
 	t.Helper()
+	return retryTitleGrants(t, core.MovieKey(7), quota, opener, listedHandles{offers: offers}, now)
+}
+
+func retryTitleGrants(t *testing.T, key core.RatingKey, quota *receiptQuota, opener frontend.OfflineDownloadSources, handles frontend.VersionHandles, now *time.Time) (*instance, func(version string) *httptest.ResponseRecorder) {
+	t.Helper()
 	i := &instance{mux: http.NewServeMux(), host: frontend.Host{
 		Identity: identityFake{}, ViewerPolicy: quota, OfflineDownloads: opener,
-		Capabilities: frontendtest.Capabilities{}, VersionHandles: listedHandles{offers: offers},
+		Capabilities: frontendtest.Capabilities{}, VersionHandles: handles,
 		Now: func() time.Time { return *now },
 		HostConfig: func() frontend.HostConfig {
 			var cfg frontend.HostConfig
@@ -659,7 +678,7 @@ func retryGrants(t *testing.T, quota *receiptQuota, opener frontend.OfflineDownl
 			body["versionId"] = version
 		}
 		raw, _ := json.Marshal(body)
-		r := httptest.NewRequest("POST", "/vela/v0/titles/"+ids.RatingKeyGUID(core.MovieKey(7))+"/download", bytes.NewReader(raw))
+		r := httptest.NewRequest("POST", "/vela/v0/titles/"+ids.RatingKeyGUID(key)+"/download", bytes.NewReader(raw))
 		r.Header.Set("Authorization", "Bearer access")
 		r.Header.Set("X-Vela-Device-Id", "download-device")
 		w := httptest.NewRecorder()
@@ -669,6 +688,139 @@ func retryGrants(t *testing.T, quota *receiptQuota, opener frontend.OfflineDownl
 }
 
 func retryReceipt() string { return hashJSON([]string{core.MovieKey(7).String(), "movie-download"}) }
+
+func downloadMenuHandles(t *testing.T, editions *versionsEditionsFake, now *time.Time) frontend.VersionHandles {
+	t.Helper()
+	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
+	events := sessions.NewEventBus(nil, active)
+	t.Cleanup(events.Close)
+	broker, err := sessions.NewBroker(sessions.BrokerDeps{
+		Events: events, ActiveViewer: active, Now: func() time.Time { return *now },
+		Playback: &mvBrokerPlaybackFake{}, Progress: mvBrokerProgressFake{},
+		CanPlay:      func(*core.Viewer, bool, time.Time) bool { return true },
+		BitrateLimit: func(*core.Viewer) int { return 0 },
+		OnTimeline:   func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {},
+		Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
+			return &core.Title{Key: key, Type: core.TypeMovie}, nil
+		},
+		Variants: func(context.Context, *core.Viewer, *core.Title, core.ClientCaps) ([]core.ReleaseVariant, error) {
+			return editions.slots, nil
+		},
+		IsKindKey: func(k core.RatingKey) bool { return k.IsPluginKey() || k.IsLocalFileKey() },
+		KindVersions: func(context.Context, *core.Viewer, core.RatingKey) ([]core.ReleaseVariant, error) {
+			return editions.slots, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { broker.Close(context.Background()) })
+	handles, err := sessions.NewVersionHandles(nil, broker, "vela", make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return handles
+}
+
+// Use the session broker's real menu and download handles. Vela keeps the
+// versionId it sent, even when the grant answers with a different handle.
+func TestDownloadGrantResumeFromVersionMenu(t *testing.T) {
+	for _, file := range []struct {
+		key     core.RatingKey
+		release string
+	}{
+		{core.MovieKey(7), "usenet:rar"},
+		{core.MovieKey(7), "debrid:movie"},
+		{core.MovieKey(7), "local:movie"},
+		{core.LocalKey(7), "local:7"},
+		{core.PluginKey(7), "plugin:7"},
+	} {
+		for _, mode := range []string{"auto", "named"} {
+			t.Run(file.release+"/"+mode, func(t *testing.T) {
+				now := time.Date(2026, 12, 30, 23, 55, 0, 0, time.UTC)
+				release := core.Release{ID: file.release}
+				editions := &versionsEditionsFake{slots: []core.ReleaseVariant{
+					{ID: core.KindAutoVersionID, Auto: true, Release: release},
+					{ID: release.ID, Release: release},
+					{ID: "other", Release: core.Release{ID: "other"}},
+				}}
+				handles := downloadMenuHandles(t, editions, &now)
+				quota := &receiptQuota{receipts: map[string]frontend.OfflineDownloadBinding{}}
+				opener := &retryOpener{auto: release.ID}
+				i, post := retryTitleGrants(t, file.key, quota, opener, handles, &now)
+				i.host.Editions = editions
+				w := httptest.NewRecorder()
+				r := velaReq("GET", "/vela/v0/titles/"+ids.RatingKeyGUID(file.key)+"/versions", "")
+				r.Header.Set("X-Vela-Device-Id", "download-device")
+				i.Handler().ServeHTTP(w, r)
+				var menu struct {
+					SelectedVersionID string
+					Versions          []struct{ ID string }
+				}
+				if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &menu) != nil || len(menu.Versions) != 3 || menu.SelectedVersionID != menu.Versions[0].ID {
+					t.Fatalf("versions: %d %s", w.Code, w.Body)
+				}
+				version := menu.SelectedVersionID
+				if mode == "named" {
+					version = menu.Versions[1].ID
+				}
+				grant := func(version string) downloadGrant {
+					t.Helper()
+					w := post(version)
+					var g downloadGrant
+					if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &g) != nil || g.VersionID == "" {
+						t.Fatalf("grant: %d %s, opens %q", w.Code, w.Body, opener.opens)
+					}
+					return g
+				}
+				read := func(g downloadGrant, span, want string) {
+					t.Helper()
+					r := httptest.NewRequest("GET", g.URL, nil)
+					r.Header.Set("Range", span)
+					r.Header.Set("If-Range", g.ETag)
+					w := httptest.NewRecorder()
+					i.Handler().ServeHTTP(w, r)
+					if w.Code != http.StatusPartialContent || w.Body.String() != want {
+						t.Fatalf("read %s: %d %s", span, w.Code, w.Body)
+					}
+				}
+				first := grant(version)
+				if mode == "auto" && !file.key.IsLocalPersonalKey() && !file.key.IsPluginKey() {
+					b := quota.receipts[retryReceipt()]
+					if first.VersionID == version || b.VersionID != "" || b.HandleIssued || b.Release != file.release {
+						t.Fatalf("expected distinct menu and grant handles for an Auto receipt, got %+v", b)
+					}
+				} else if first.VersionID != version {
+					t.Fatal("grant did not retain the requested version")
+				}
+				read(first, "bytes=0-1", "vi")
+				editions.slots = nil
+				opener.auto = "other"
+				resumed := grant(version)
+				read(resumed, "bytes=2-", "deo")
+				if resumed.URL == first.URL || resumed.ETag != first.ETag || resumed.SourceID != first.SourceID || resumed.ByteLength != first.ByteLength {
+					t.Fatal("resume did not issue a fresh ticket for the same file")
+				}
+				// Both IDs must still work across a weekly handle rotation.
+				now = now.Add(10 * time.Minute)
+				grant(first.VersionID)
+				grant(version)
+				refused := func(id string, opens int) {
+					t.Helper()
+					w := post(id)
+					if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "version_changed") || len(opener.opens) != opens || quota.charges != 1 {
+						t.Fatalf("different version: %d %s, opens %q, charges %d", w.Code, w.Body, opener.opens, quota.charges)
+					}
+				}
+				refused(menu.Versions[2].ID, 4)
+				otherTitle := handles.(frontend.ListedVersionHandles).ListedHandle(frontend.VersionScope{Protocol: "vela"}, core.MovieKey(8), core.KindAutoVersionID)
+				refused(otherTitle, 4)
+				opener.revision = "-changed"
+				refused(version, 5)
+			})
+		}
+	}
+}
 
 // candidateOpener opens an automatic request the way the playback manager
 // fails over: it walks its candidates in order, passes over blocked ones and

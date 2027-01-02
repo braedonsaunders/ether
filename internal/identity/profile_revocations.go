@@ -29,13 +29,12 @@ func (g *Grants) WatchProfileRevocation(scope string) (<-chan struct{}, func()) 
 	}
 }
 
-func (g *Grants) notifyProfileRevocations(scopes []string) {
+func (g *Grants) notifyProfileRevocation(scope string, viewer int64) {
+	forgetAfter(nil, viewer, g.OnForget)
 	g.profileWatchMu.Lock()
 	defer g.profileWatchMu.Unlock()
-	for _, scope := range scopes {
-		if watch := g.profileWatch[scope]; watch != nil {
-			delete(g.profileWatch, scope)
-			close(watch.done)
-		}
+	if watch := g.profileWatch[scope]; watch != nil {
+		delete(g.profileWatch, scope)
+		close(watch.done)
 	}
 }

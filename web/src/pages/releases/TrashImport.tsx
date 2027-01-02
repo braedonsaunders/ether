@@ -52,6 +52,7 @@ import {
   type TrashProfileList,
 } from "../../lib/releases";
 import type { EtherConfig, ProfileDatabase, QualityItem, QualityProfile } from "../../lib/types";
+import { keepShown } from "../../lib/keepShown";
 import { RecordDrawer, TextRow } from "../sources/form";
 import { ArrProfilePicker, useArrImport } from "./arrImport";
 import { PickList } from "./PickList";
@@ -709,7 +710,7 @@ export function TrashImport({
                 setStep("profilarr");
               }}
             />
-            {owner ? (
+            {owner && keepShown() ? (
               <StartCard
                 icon={<Server />}
                 title={t("From Sonarr or Radarr")}

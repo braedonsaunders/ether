@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/url"
 	"testing"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
@@ -25,19 +24,7 @@ func TestRokuSearchGetsChannelAsMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	search := service.Frontend().(frontend.LiveTVSearch)
-	for deadline := time.Now().Add(2 * time.Second); ; {
-		hits, e := search.SearchLiveTV(ctx, &ownerUser, "harbor", 10)
-		if e != nil {
-			t.Fatal(e)
-		}
-		if !hits.Partial {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("search index did not become ready")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForLiveSearch(t, search, &ownerUser, "harbor")
 	wantSource := "server://" + f.srv.identity().MachineIdentifier + liveProviderPath
 	wantChannelKey := liveProviderPath + "/channels/" + url.PathEscape(ch.ID)
 	roku := map[string]string{
@@ -52,10 +39,6 @@ func TestRokuSearchGetsChannelAsMetadata(t *testing.T) {
 	get := func(target string, headers map[string]string) []any {
 		t.Helper()
 		rec := f.request(t, http.MethodGet, target, headers)
-		for deadline := time.Now().Add(2 * time.Second); rec.Code == http.StatusServiceUnavailable && time.Now().Before(deadline); {
-			time.Sleep(10 * time.Millisecond)
-			rec = f.request(t, http.MethodGet, target, headers)
-		}
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s: %d %s", target, rec.Code, rec.Body.String())
 		}

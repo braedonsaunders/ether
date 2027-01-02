@@ -38,6 +38,9 @@ type cacheEntry struct {
 	BackupRetryAt int64          `json:"backupRetryAt,omitempty"`
 	Certification *certification `json:"certification,omitempty"`
 	Pending       bool           `json:"pending,omitempty"`
+	// Award is the title's leading award, one of the Award constants.
+	Award         string `json:"award,omitempty"`
+	AwardsChecked bool   `json:"awardsChecked,omitempty"`
 }
 
 type certification struct {
@@ -103,6 +106,10 @@ func (r cacheRow) within(cfg Settings, now time.Time) bool {
 // anything that is not fresh, which is also how legacy rows are converted.
 func (r cacheRow) fresh(cfg Settings, source sourceFingerprint, now time.Time) bool {
 	return r.entry.Source != nil && *r.entry.Source == source && r.within(cfg, now)
+}
+
+func (r cacheRow) awardsChecked(source sourceFingerprint) bool {
+	return r.entry.Source != nil && *r.entry.Source == source && r.entry.AwardsChecked
 }
 
 // servable reports whether the row's badges may be shown. A legacy row has

@@ -244,7 +244,7 @@ func TestObfuscatedRAR5ContradictoryYBeginExtentsNNTP(t *testing.T) {
 	t.Cleanup(func() { _ = fetcher.Close() })
 
 	e := newTestEngine(t, fetcher, nil, Options{HealthSamples: 5, ReadAheadMin: 1, ReadAheadMax: 1})
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	if ok, err := e.Check(ctx, nzbDoc); err != nil || !ok {
 		t.Fatalf("Check = %v, %v; want true, nil", ok, err)

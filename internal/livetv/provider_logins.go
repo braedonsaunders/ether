@@ -1,13 +1,16 @@
 package livetv
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,10 +61,11 @@ func (s *Service) prepareLogins(ctx context.Context, src *Source) error {
 			return fmt.Errorf("logins need unique IDs")
 		}
 		seen[l.ID] = true
+		l.Account, l.Error = nil, ""
 		for _, prev := range old.Logins {
 			if prev.ID == l.ID {
 				if l.Password == redactedSecret {
-					if sourceDestination(src) != sourceDestination(&old) {
+					if sourceMoved(src, old) {
 						return errSourceSecretMoved
 					}
 					l.Password = prev.Password
@@ -69,9 +73,11 @@ func (s *Service) prepareLogins(ctx context.Context, src *Source) error {
 				if l.PlaylistURL == redactedSecret {
 					l.PlaylistURL = prev.PlaylistURL
 				}
+				if l.Username == prev.Username && l.Password == prev.Password && l.PlaylistURL == prev.PlaylistURL && !sourceMoved(src, old) {
+					l.Account = prev.Account
+				}
 			}
 		}
-		l.Account, l.Error = nil, ""
 		if src.Auth != nil && src.Auth.Type == "xtream" {
 			l.Username = strings.TrimSpace(l.Username)
 			if l.Username == "" || l.Password == "" || l.Password == redactedSecret {
@@ -105,7 +111,7 @@ func (s *Service) prepareLogins(ctx context.Context, src *Source) error {
 	return nil
 }
 
-func (s *Service) refreshLogins(ctx context.Context, src *Source, primary []Channel) error {
+func (s *Service) refreshLogins(ctx context.Context, src *Source, primary []Channel, refreshing bool) error {
 	if !src.LoginPool && len(src.Logins) == 0 {
 		return nil
 	}
@@ -120,30 +126,46 @@ func (s *Service) refreshLogins(ctx context.Context, src *Source, primary []Chan
 			a.Username = l.Username
 			a.Password = l.Password
 			acct, _, err := newXtreamAPI(s, &a).account(ctx, s.o.Now())
-			l.Account = acct
-			if err != nil && l.Account == nil {
-				l.Error = "login unavailable"
-				l.Account = &ProviderAccount{Status: "Disabled", Inferred: true, CheckedAt: s.o.Now()}
+			switch {
+			case acct != nil:
+				l.Account = acct
+			case errors.Is(err, errPanelRefused):
+				l.Error = loginRefusedNote
+				l.Account = &ProviderAccount{Status: "Disabled", CheckedAt: s.o.Now().UTC()}
+			default:
+				l.Error = "login unavailable" // what it said before still counts
 			}
 			continue
 		}
 		// M3U tokens belong to the URL; primary HTTP credentials are never sent
 		// to the additional account's host.
+		// prepareLogins carries the account over only for the same login.
+		// Until its playlist is fully matched, keep its previous addresses.
+		if l.Account != nil {
+			src.loginStreams[l.ID] = nil
+		}
 		text, _, err := s.readURLWith(ctx, l.PlaylistURL, maxPlaylistBytes, nil, "playlist")
 		if err != nil {
 			l.Error = "could not fetch this login's playlist"
-			l.Account = &ProviderAccount{Status: "Disabled", Inferred: true, CheckedAt: s.o.Now()}
 			continue
 		}
 		cs, err := ParseM3U(strings.NewReader(text), src.ID)
 		if err != nil {
 			l.Error = "could not read this login's playlist"
-			l.Account = &ProviderAccount{Status: "Disabled", Inferred: true, CheckedAt: s.o.Now()}
 			continue
 		}
 		mapped, err := matchLoginLineup(primary, cs)
 		if err != nil {
-			return fmt.Errorf("login %d: %w", i+2, err)
+			// A login saved during an outage must match once before use.
+			// Only an owner save rejects the whole source for that mismatch.
+			if l.Account == nil && !refreshing {
+				return fmt.Errorf("login %d: %w", i+2, err)
+			}
+			if l.Account == nil || len(mapped) == 0 {
+				l.Error = "could not read this login's playlist"
+				continue
+			}
+			s.logger().Warn("Live TV login playlist is incomplete", "source", src.ID, "login", i+2, "unmatched", len(primary)-len(mapped))
 		}
 		src.loginStreams[l.ID] = mapped
 		l.Account = &ProviderAccount{Status: "Active", MaxConnections: 1, CheckedAt: s.o.Now().UTC()}
@@ -152,7 +174,8 @@ func (s *Service) refreshLogins(ctx context.Context, src *Source, primary []Chan
 }
 
 // Match on stable provider IDs first, then a credential-independent URL path.
-// Ambiguous IDs are rejected rather than silently tuning the wrong station.
+// Return the unambiguous matches even on error so an existing login can
+// still serve those channels. A new login must match the whole lineup.
 func matchLoginLineup(primary, extra []Channel) (map[string]string, error) {
 	indexes := []map[string][]Channel{{}, {}, {}}
 	keys := func(c Channel) []string {
@@ -171,7 +194,8 @@ func matchLoginLineup(primary, extra []Channel) (map[string]string, error) {
 		}
 	}
 	out := map[string]string{}
-	used := map[string]bool{}
+	used := map[string]string{}
+	var mismatch error
 	for _, c := range primary {
 		var match *Channel
 		for i, k := range keys(c) {
@@ -181,13 +205,22 @@ func matchLoginLineup(primary, extra []Channel) (map[string]string, error) {
 				break
 			}
 		}
-		if match == nil || used[match.ID] {
-			return nil, fmt.Errorf("playlist does not match channel %q", c.Name)
+		if match != nil {
+			previous, taken := used[match.ID]
+			if !taken {
+				key := tapKey(c.StreamURL, nil)
+				used[match.ID] = key
+				out[key] = match.StreamURL
+				continue
+			}
+			// Neither channel can safely claim the same alternate.
+			delete(out, previous)
 		}
-		used[match.ID] = true
-		out[tapKey(c.StreamURL, nil)] = match.StreamURL
+		if mismatch == nil {
+			mismatch = fmt.Errorf("playlist does not match channel %q", c.Name)
+		}
 	}
-	return out, nil
+	return out, mismatch
 }
 
 // writeLoginStreams makes the stored stream addresses of a source's further
@@ -207,7 +240,11 @@ func (s *Service) writeLoginStreams(ctx context.Context, write guideImportWriter
 		if err := rows.Scan(&r.login, &r.key, &r.sealed); err != nil {
 			return false, err
 		}
-		raw, wanted := src.loginStreams[r.login][r.key]
+		streams, present := src.loginStreams[r.login]
+		if present && streams == nil {
+			continue // unread, unlike a removed login or a complete empty list
+		}
+		raw, wanted := streams[r.key]
 		if !wanted {
 			gone = append(gone, r)
 			continue
@@ -255,22 +292,166 @@ func (s *Service) writeLoginStreams(ctx context.Context, write guideImportWriter
 }
 
 type loginPool struct {
+	running  bool // the loop that renews the places
 	mu       sync.Mutex
 	live     map[string]*loginLease
 	failed   map[string]time.Time
 	full     map[string]time.Duration // the rest of a full one, which ends with a stream on it
 	claiming map[string]chan struct{}
+	accounts map[string]*ProviderAccount // read since the last import (recheckLogin)
+	silent   map[string]time.Time        // when a source's panel last didn't answer that
+	refused  map[string]loginRefusal
+	asked    map[string]*loginAnswer
+	ended    map[string]time.Time   // when a stream last ended on a sign-in
+	before   map[string][]time.Time // and the ends before that one, for a sign-in with more than one line
+	who      map[string]string      // whose sign-in all this is about (know)
+	promised map[string]time.Time   // places of other servers, until when
 }
+
+// initLocked makes the maps. Caller holds mu.
+func (p *loginPool) initLocked() {
+	if p.live == nil {
+		p.live = map[string]*loginLease{}
+		p.failed = map[string]time.Time{}
+		p.full = map[string]time.Duration{}
+		p.claiming = map[string]chan struct{}{}
+	}
+}
+
+// newest is what the provider last said of a sign-in.
+func (p *loginPool) newest(login string, imported *ProviderAccount) *ProviderAccount {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.newestLocked(login, imported)
+}
+
+func (p *loginPool) newestLocked(login string, imported *ProviderAccount) *ProviderAccount {
+	if a := p.accounts[login]; a != nil && (imported == nil || a.CheckedAt.After(imported.CheckedAt)) {
+		return a
+	}
+	return imported
+}
+
+// loginRecheckAfter is how old a provider's count of open connections may be before it
+// refuses somebody, and loginRecheckWait how long they wait for a new one.
+const (
+	loginRecheckAfter = 10 * time.Second
+	loginRecheckWait  = 4 * time.Second
+	loginRecheckLeast = time.Second // less than this is no question
+)
+
+// recheckLogin asks an Xtream panel once more how many connections a sign-in has open,
+// when its last count is all that keeps a stream from it. That count comes with an
+// import, hours ago. A stream that ran then, one of Ether's own above all, stood in it
+// until the next one, and a sign-in for one stream stayed full all that time. It is nil
+// when there is nothing newer. A panel that doesn't answer keeps nobody out: the
+// stream itself then tells.
+func (s *Service) recheckLogin(ctx context.Context, src *Source, source string, login ProviderLogin, known *ProviderAccount) *ProviderAccount {
+	if src.Auth == nil || src.Auth.Type != "xtream" || known == nil || s.o.Now().Sub(known.CheckedAt) < loginRecheckAfter {
+		return nil
+	}
+	auth := *src.Auth
+	if login.ID != "primary" {
+		auth.Username, auth.Password = login.Username, login.Password
+	}
+	// One wait for the whole tune, and one for a panel, however many sign-ins it has.
+	p := &s.loginPool
+	p.mu.Lock()
+	at, quiet := p.silent[source]
+	p.mu.Unlock()
+	left := loginRecheckWait
+	tx, _ := ctx.Value(deviceSwitchKey{}).(*deviceSwitch)
+	if tx != nil {
+		left -= time.Duration(tx.asked.Load())
+	}
+	var now *ProviderAccount
+	var err error
+	quiet = quiet && s.o.Now().Sub(at) < loginRecheckAfter
+	if !quiet && left < loginRecheckLeast {
+		// This tune has waited enough for other providers. It goes on as if this one
+		// were silent, but nothing is known of it and nothing is kept.
+		again := *known
+		again.ActiveConnections, again.CheckedAt = 0, s.o.Now().UTC()
+		return &again
+	}
+	if !quiet {
+		began := time.Now()
+		ask, cancel := context.WithTimeout(ctx, left)
+		now, _, err = newXtreamAPI(s, &auth).account(ask, s.o.Now())
+		cancel()
+		if tx != nil {
+			tx.asked.Add(int64(time.Since(began)))
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		p.mu.Lock()
+		if now != nil || errors.Is(err, errPanelRefused) {
+			delete(p.silent, source)
+		} else {
+			if p.silent == nil {
+				p.silent = map[string]time.Time{}
+			}
+			p.silent[source] = s.o.Now()
+		}
+		p.mu.Unlock()
+	}
+	if errors.Is(err, errPanelRefused) || now != nil && err != nil {
+		s.noteLoginAnswer(source, login.ID, auth, now, 0, err)
+		return nil // the sign-in has ended meanwhile
+	}
+	if now == nil {
+		s.o.Logger.Debug("livetv: provider did not say how many connections are open", "source", source)
+		again := *known
+		again.ActiveConnections, again.CheckedAt = 0, s.o.Now().UTC()
+		now = &again
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.accounts == nil {
+		p.accounts = map[string]*ProviderAccount{}
+	}
+	if p.who[source+"\x00"+login.ID] == loginWho(&auth, "") {
+		p.accounts[source+"\x00"+login.ID] = now
+	}
+	return now
+}
+
 type loginLease struct {
 	source, login, accountID, key, holder, raw string
 	slot, limit, refs, number                  int
 	headers                                    http.Header
-	cancel                                     context.CancelFunc
 	lost                                       atomic.Bool
+	served                                     atomic.Bool // the provider has delivered on it
 	label                                      string
 	grants                                     map[*inputGrant]struct{}
 	onLost                                     context.CancelFunc
+	sole                                       bool // the source's only sign-in (claimSole)
+
+	// The hold on the line (line_lease.go).
+	s         *Service
+	ctx       context.Context // ends with the right to the line
+	cancel    context.CancelFunc
+	unhook    func() bool
+	timer     *time.Timer
+	guard     atomic.Pointer[lineGuard]
+	ends      time.Time // the place counts until then at least, by the last saved write
+	promise   time.Time // the other servers keep it until then (keepPromised)
+	due       time.Time // the next renewal
+	recorders int       // recordings that keep it between two starts
+	failing   bool      // a run of failed renewals is told once
+	job       *jobHold  // set for the place of a recording job, not of a line (job_place.go)
 }
+
+// pooled reports the place of one of several sign-ins, whose refusals, pacing and
+// names a stream follows. The place of a source's only sign-in is just the proof
+// of who reads it.
+func (l *loginLease) pooled() bool { return l != nil && !l.sole }
+
+// LoginPlaceFor is how long a stream's place at its provider is kept without
+// being renewed, while no other server is there to take the stream over soon.
+// No other server uses the connection before that.
+const LoginPlaceFor = 45 * time.Second
 
 // One local shared input holds one database slot, however many viewers join.
 // Different nodes atomically compete for the same bounded set of slots.
@@ -286,20 +467,20 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if e.pool == nil || (!e.pool.LoginPool && len(e.pool.Logins) == 0) {
+	pooled := e.pool != nil && (e.pool.LoginPool || len(e.pool.Logins) > 0)
+	// A single sign-in takes a place too where there are other servers, which must
+	// know that this one still reads before they read its channel.
+	if !pooled && (s.o.Node == "" || !e.exists) {
 		return nil, nil
 	}
-	src := e.pool
 	p := &s.loginPool
 	key := source + "\x00" + inputKey
+	if pooled {
+		p.know(source, e)
+	}
 	for {
 		p.mu.Lock()
-		if p.live == nil {
-			p.live = map[string]*loginLease{}
-			p.failed = map[string]time.Time{}
-			p.full = map[string]time.Duration{}
-			p.claiming = map[string]chan struct{}{}
-		}
+		p.initLocked()
 		if l := p.live[key]; l != nil && !l.lost.Load() {
 			l.refs++
 			p.mu.Unlock()
@@ -325,6 +506,79 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 		}()
 		break
 	}
+	if !pooled {
+		return s.claimSole(ctx, e, source, key, raw, headers)
+	}
+	src := e.pool
+	l, ended, err := s.claimLogin(ctx, src, source, raw, headers, key, e.gap)
+	if len(ended) > 0 && err != nil && s.loginRenewed(ctx, source, ended) {
+		// A renewal can share a clock tick with the refusal. On a tie
+		// newestLocked keeps the source snapshot, so read the one the
+		// panel answer just updated before retrying the claim.
+		fresh, readErr := s.sourceEntry(ctx, source)
+		if readErr != nil {
+			return nil, readErr
+		}
+		if fresh.pool == nil {
+			return nil, err
+		}
+		p.know(source, fresh)
+		l, _, err = s.claimLogin(ctx, fresh.pool, source, raw, headers, key, fresh.gap)
+	}
+	return l, err
+}
+
+// claimSole takes the place of a source's only sign-in. No other server takes the
+// stream over while it holds. It counts against the source's own limit and limits
+// nothing where that is unknown; what the panel counts is left to the provider.
+func (s *Service) claimSole(ctx context.Context, e authEntry, source, key, raw string, headers http.Header) (*loginLease, error) {
+	identity := "primary"
+	if e.auth != nil && e.auth.Type == "xtream" {
+		identity = e.auth.Username
+	}
+	login, limit := tapKey(identity, nil), cmp.Or(e.limit, math.MaxInt32)
+	if l := recorderOf(ctx).moveLogin(source, login, key, raw, headers); l != nil {
+		return l, nil
+	}
+	if err := s.askHolders(ctx, source, login, map[string]bool{}); err != nil {
+		return nil, err
+	}
+	holder, span := s.newHolder(), s.placeSpan(ctx)
+	slot, _, claimed, err := s.claimLoginSlot(ctx, source, login, holder, nil, limit, 0, span)
+	if err != nil {
+		return nil, err
+	}
+	if slot < 0 {
+		return nil, ErrProviderBusy
+	}
+	claimed, held, err := s.freshPlace(ctx, holder, claimed, span)
+	if err != nil {
+		return nil, err
+	}
+	if !held {
+		return nil, ErrProviderBusy
+	}
+	l := &loginLease{source: source, login: login, accountID: "primary", key: key, holder: holder, slot: slot, limit: limit, sole: true, refs: 1, raw: raw, headers: headers.Clone(), grants: map[*inputGrant]struct{}{}}
+	s.holdPlace(l, claimed, span)
+	return l, nil
+}
+
+// freshPlace writes a place again before anything is read on it, when a slow
+// database answered its claim with much of the guard gone. held is false when
+// somebody else has it by then.
+func (s *Service) freshPlace(ctx context.Context, holder string, claimed time.Time, span time.Duration) (_ time.Time, held bool, _ error) {
+	if time.Since(claimed) <= (span-placeGuardMargin)/2 {
+		return claimed, true, nil
+	}
+	claimed = time.Now()
+	written, err := s.extendPlaces(ctx, s.o.DB, []string{holder}, span)
+	return claimed, slices.Contains(written, holder), err
+}
+
+// claimLogin takes a place at the first sign-in that has one. ended names those the
+// provider reports disabled or expired.
+func (s *Service) claimLogin(ctx context.Context, src *Source, source, raw string, headers http.Header, key string, gap time.Duration) (_ *loginLease, ended []string, _ error) {
+	p := &s.loginPool
 	candidates := append([]ProviderLogin{{ID: "primary", Account: src.Account}}, src.Logins...)
 	now := time.Now()
 	p.mu.Lock()
@@ -335,34 +589,38 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 		}
 	}
 	p.mu.Unlock()
-	// inactive counts logins the provider itself reports disabled or
-	// expired; other counts every other login considered (cooling off,
-	// playlist unreachable, or tried). Only when every login is inactive is
-	// the account the reason, and the tune says so instead of "all
-	// connections in use". A playlist that could not be fetched says
-	// nothing about the account.
-	inactive, other := 0, 0
-	for index, candidate := range candidates {
+	// refused counts the logins that refused this very stream, and other the
+	// rest that haven't ended. Only when every login has is the account the
+	// reason, and the tune says so instead of "all connections in use".
+	refused, other := 0, 0
+	asked := map[string]bool{} // the servers asked for their places (askHolders)
+	recording, order := recorderOf(ctx), p.loginOrder(source, candidates, now, gap)
+	slices.SortStableFunc(order, func(a, b int) int {
+		return recording.keptLast(source, candidates[a].ID) - recording.keptLast(source, candidates[b].ID)
+	})
+	for _, index := range order {
+		candidate := candidates[index]
 		if strings.HasPrefix(raw, "vod:") && candidate.ID != "primary" {
 			continue
 		}
-		p.mu.Lock()
-		cooling := now.Before(p.failed[source+"\x00"+candidate.ID])
-		p.mu.Unlock()
-		if candidate.Error != "" || cooling {
+		account := source + "\x00" + candidate.ID
+		a := p.newest(account, candidate.Account)
+		if !accountUsableAt(a, now) {
+			ended = append(ended, candidate.ID)
+			continue
+		}
+		if slices.Contains(refusedLogins(ctx), candidate.ID) {
+			refused++
+			continue
+		}
+		if ctx.Value(lineTurnKey{}) == nil && p.resting(account, key, now) { // at its turn a full one is asked
 			other++
 			continue
 		}
-		a := candidate.Account
-		if a != nil && ((a.Status != "" && !strings.EqualFold(a.Status, "active")) || (a.ExpiresAt != nil && !now.Before(*a.ExpiresAt))) {
-			if a.Inferred {
-				other++
-			} else {
-				inactive++
-			}
+		other++
+		if p.refusedStart(ctx, account, key) {
 			continue
 		}
-		other++
 		target := raw
 		h := headers.Clone()
 		if candidate.ID != "primary" {
@@ -383,12 +641,12 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 					if errors.Is(err, sql.ErrNoRows) {
 						continue
 					}
-					return nil, err
+					return nil, nil, err
 				}
 				var er error
 				target, _, er = config.OpenWith(s.o.Sealer, sealed, "livetv_login_streams", source, candidate.ID, streamKey)
 				if er != nil {
-					return nil, er
+					return nil, nil, er
 				}
 				h = http.Header{}
 			}
@@ -406,6 +664,9 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 			}
 		}
 		slotLogin := tapKey(identity, nil)
+		if l := recording.moveLogin(source, slotLogin, key, target, h); l != nil {
+			return l, nil, nil
+		}
 		limit := loginLimit(a)
 		unmanaged := 0
 		if candidate.ID == "primary" {
@@ -414,13 +675,29 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 			unmanaged = r.unmanagedInUseLocked(source) + r.external[source]
 			r.mu.Unlock()
 		}
-		holder := randomID()
-		slot, err := s.claimLoginSlot(ctx, source, slotLogin, holder, a, limit, unmanaged)
+		if err := s.askHolders(ctx, source, slotLogin, asked); err != nil {
+			return nil, nil, err
+		}
+		holder, span := s.newHolder(), s.placeSpan(ctx)
+		slot, reported, claimed, err := s.claimLoginSlot(ctx, source, slotLogin, holder, a, limit, unmanaged, span)
+		if err == nil && slot < 0 && reported {
+			if a = s.recheckLogin(ctx, src, source, candidate, a); a != nil {
+				slot, _, claimed, err = s.claimLoginSlot(ctx, source, slotLogin, holder, a, limit, unmanaged, span)
+			} else if !accountUsableAt(p.newest(account, nil), now) {
+				ended, other = append(ended, candidate.ID), other-1
+			}
+		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if slot >= 0 {
-			run, cancel := context.WithCancel(s.serviceContext())
+			claimed, held, err := s.freshPlace(ctx, holder, claimed, span)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !held {
+				continue
+			}
 			label := providerLoginLabel(src, candidate)
 			// Several accounts can share the same host or masked prefix.
 			number := 0
@@ -430,32 +707,57 @@ func (s *Service) leaseLoginFor(ctx context.Context, e authEntry, source, raw st
 					break
 				}
 			}
-			l := &loginLease{number: number, source: source, login: slotLogin, accountID: candidate.ID, key: key, holder: holder, slot: slot, limit: limit, label: label, refs: 1, raw: target, headers: h, cancel: cancel, grants: map[*inputGrant]struct{}{}}
-			p.mu.Lock()
-			p.live[key] = l
-			p.mu.Unlock()
-			go s.renewLogin(run, l)
-			return l, nil
+			l := &loginLease{number: number, source: source, login: slotLogin, accountID: candidate.ID, key: key, holder: holder, slot: slot, limit: limit, label: label, refs: 1, raw: target, headers: h, grants: map[*inputGrant]struct{}{}}
+			s.holdPlace(l, claimed, span)
+			return l, nil, nil
 		}
 	}
-	if inactive > 0 && other == 0 {
-		return nil, ErrProviderAccountInactive
+	if refused > 0 && other == 0 {
+		return nil, ended, errLoginsRefused
 	}
-	return nil, ErrProviderBusy
+	if len(ended) > 0 && other == 0 {
+		return nil, ended, ErrProviderAccountInactive
+	}
+	return nil, ended, ErrProviderBusy
 }
 
 // Count and claim in the same transaction so different inputs and nodes
 // cannot both consume the last slot when some capacity is reserved.
-func (s *Service) claimLoginSlot(ctx context.Context, source, login, holder string, account *ProviderAccount, limit, unmanaged int) (int, error) {
+//
+// full tells that only the provider's own count left no slot. The place is
+// written for span and counts from claimed: after the wait for the lock, and no
+// later than the row.
+func (s *Service) claimLoginSlot(ctx context.Context, source, login, holder string, account *ProviderAccount, limit, unmanaged int, span time.Duration) (slot int, full bool, claimed time.Time, err error) {
 	tx, err := s.o.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return -1, err
+		return -1, false, claimed, err
 	}
 	defer tx.Rollback()
 	if err := store.LockKey(ctx, store.DialectOf(s.o.DB), tx, "livetv-login:"+source+":"+login); err != nil {
-		return -1, err
+		return -1, false, claimed, err
 	}
 	now := time.Now()
+	if s.o.Node != "" && store.DialectOf(s.o.DB) == store.Postgres {
+		ms, err := store.ClockMillis(ctx, store.Postgres, tx)
+		if err != nil {
+			return -1, false, claimed, err
+		}
+		now = time.UnixMilli(ms)
+	}
+	renewed, err := s.renewRunOut(ctx, tx, source, login, now)
+	if err != nil {
+		return -1, false, claimed, err
+	}
+	if err := s.renewPromised(ctx, tx, source, login); err != nil {
+		return -1, false, claimed, err
+	}
+	commit := func() error {
+		err := tx.Commit()
+		if err == nil {
+			renewed()
+		}
+		return err
+	}
 	var ours, reportedOurs int
 	var reported int
 	var checkedAt int64
@@ -464,70 +766,67 @@ func (s *Service) claimLoginSlot(ctx context.Context, source, login, holder stri
 		checkedAt = account.CheckedAt.UnixMilli()
 	}
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(CASE WHEN claimed_ms>0 AND claimed_ms<? THEN 1 END) FROM livetv_login_slots WHERE source_id=? AND login_id=? AND until_ms>?`, checkedAt, source, login, now.UnixMilli()).Scan(&ours, &reportedOurs); err != nil {
-		return -1, err
+		return -1, false, claimed, err
 	}
 	// A claim made after the panel check cannot be part of its count.
 	if ours+max(unmanaged, reported-reportedOurs) >= limit {
-		return -1, nil
+		return -1, ours+unmanaged < limit, claimed, commit()
 	}
-	for slot := 0; slot < limit; slot++ {
-		result, err := tx.ExecContext(ctx, `INSERT INTO livetv_login_slots(source_id,login_id,slot,holder,until_ms,claimed_ms) VALUES(?,?,?,?,?,?) ON CONFLICT(source_id,login_id,slot) DO UPDATE SET holder=excluded.holder,until_ms=excluded.until_ms,claimed_ms=excluded.claimed_ms WHERE livetv_login_slots.until_ms<=?`, source, login, slot, holder, now.Add(45*time.Second).UnixMilli(), now.UnixMilli(), now.UnixMilli())
+	claimed = time.Now()
+	end, until := "?", claimed.Add(span).UnixMilli()
+	if s.o.Node != "" && store.DialectOf(s.o.DB) == store.Postgres {
+		end, until = store.ClockMillisSQL(store.Postgres)+"+?", span.Milliseconds()
+	}
+	for slot = 0; slot < limit; slot++ {
+		result, err := tx.ExecContext(ctx, `INSERT INTO livetv_login_slots(source_id,login_id,slot,holder,until_ms,claimed_ms) VALUES(?,?,?,?,`+end+`,?) ON CONFLICT(source_id,login_id,slot) DO UPDATE SET holder=excluded.holder,until_ms=excluded.until_ms,claimed_ms=excluded.claimed_ms WHERE livetv_login_slots.until_ms<=?`, source, login, slot, holder, until, now.UnixMilli(), now.UnixMilli())
 		if err != nil {
-			return -1, err
+			return -1, false, claimed, err
 		}
 		n, err := result.RowsAffected()
 		if err != nil {
-			return -1, err
+			return -1, false, claimed, err
 		}
 		if n != 0 {
-			return slot, tx.Commit()
+			return slot, false, claimed, commit()
 		}
 	}
-	return -1, nil
+	return -1, false, claimed, commit()
 }
 
-func (s *Service) renewLogin(ctx context.Context, l *loginLease) {
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			s.loginPool.mu.Lock()
-			if l.onLost != nil {
-				l.onLost()
-			}
-			s.loginPool.mu.Unlock()
-			return
-		case <-ticker.C:
-			check, cancel := context.WithTimeout(ctx, 5*time.Second)
-			result, err := s.o.DB.ExecContext(check, `UPDATE livetv_login_slots SET until_ms=? WHERE source_id=? AND login_id=? AND slot=? AND holder=? AND until_ms>?`, time.Now().Add(45*time.Second).UnixMilli(), l.source, l.login, l.slot, l.holder, time.Now().UnixMilli())
-			cancel()
-			n := int64(0)
-			if err == nil {
-				n, err = result.RowsAffected()
-			}
-			if err != nil || n != 1 {
-				s.loginPool.mu.Lock()
-				l.lost.Store(true)
-				if l.onLost != nil {
-					l.onLost()
-				}
-				for g := range l.grants {
-					g.cancel()
-				}
-				grants := make([]*inputGrant, 0, len(l.grants))
-				for g := range l.grants {
-					grants = append(grants, g)
-				}
-				s.loginPool.mu.Unlock()
-				for _, g := range grants {
-					s.inputRelay.taps.release(g)
-				}
-				return
-			}
+func (s *Service) alone() bool { return s.o.Alone == nil || s.o.Alone() }
+
+// renewRunOut takes back the places of the streams that run here in the
+// transaction of a new claim, which would count them as free: they run out while
+// the database is away from a server that nobody else could take them from, or
+// that was promised them. renewed is for after the commit.
+func (s *Service) renewRunOut(ctx context.Context, tx *sql.Tx, source, login string, now time.Time) (renewed func(), err error) {
+	open := s.unshared()
+	var out []*loginLease
+	var holders []string
+	s.loginPool.mu.Lock()
+	for _, l := range s.loginPool.live {
+		if l.source == source && l.login == login && !l.lost.Load() && !now.Before(l.ends) && (open || l.guard.Load().valid(time.Now())) {
+			out, holders = append(out, l), append(holders, l.holder)
 		}
 	}
+	s.loginPool.mu.Unlock()
+	start := time.Now()
+	held, err := s.extendPlaces(ctx, tx, holders, LoginPlaceFor)
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		s.loginPool.mu.Lock()
+		defer s.loginPool.mu.Unlock()
+		for _, l := range out {
+			if end := start.Add(LoginPlaceFor); slices.Contains(held, l.holder) && !l.lost.Load() && l.ends.Before(end) {
+				l.ends = end
+				s.guardLocked(l)
+			}
+		}
+	}, nil
 }
+
 func (s *Service) releaseLogin(l *loginLease) {
 	if l == nil {
 		return
@@ -543,10 +842,17 @@ func (s *Service) releaseLogin(l *loginLease) {
 		delete(p.live, l.key)
 	}
 	account := l.source + "\x00" + l.accountID
-	room := p.full[account] > 0 && !l.lost.Load()
+	if l.served.Load() {
+		p.noteEndLocked(account, time.Now())
+	}
+	r := p.refused[account]
+	room := (p.full[account] > 0 || !r.full.IsZero()) && !l.lost.Load()
 	if room {
 		delete(p.failed, account)
 		delete(p.full, account)
+		if r.full = (time.Time{}); r.key != "" {
+			p.refused[account] = r
+		}
 	}
 	p.mu.Unlock()
 	if room {
@@ -586,79 +892,6 @@ func (s *Service) setLoginAside(l *loginLease, pause time.Duration, full bool) {
 	s.noteHealthExpiry(until)
 }
 
-// roomSoon reports a sign-in of the source on which a stream has just ended,
-// and which the provider still called full.
-func (s *Service) roomSoon(source string) bool {
-	p := &s.loginPool
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for account, pause := range p.full {
-		if pause == endedLoginPause && strings.HasPrefix(account, source+"\x00") && time.Now().Before(p.failed[account]) {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Service) failedLogin(l *loginLease) {
-	if l == nil {
-		return
-	}
-	s.setLoginAside(l, time.Minute, false)
-	// Persist a safe status for the source card. Compare-and-swap preserves a
-	// simultaneous owner edit or refresh on another node.
-	ctx, cancel := context.WithTimeout(s.serviceContext(), 2*time.Second)
-	defer cancel()
-	tx, err := s.o.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return
-	}
-	defer tx.Rollback()
-	if err := s.lockChannelWriter(ctx, tx); err != nil {
-		return
-	}
-	if err := s.lockSourceEdits(ctx, tx, []string{l.source}); err != nil {
-		return
-	}
-	var before []byte
-	if err := tx.QueryRowContext(ctx, `SELECT data FROM livetv_sources WHERE id=?`, l.source).Scan(&before); err != nil {
-		return
-	}
-	src, _, err := s.decodeSource(before)
-	if err != nil {
-		return
-	}
-	if l.accountID == "primary" {
-		if src.Account == nil {
-			src.Account = &ProviderAccount{}
-		}
-		src.Account.Status = "Disabled"
-		src.Account.Inferred = true
-	} else {
-		for i := range src.Logins {
-			if src.Logins[i].ID == l.accountID {
-				src.Logins[i].Error = "login refused"
-				if src.Logins[i].Account == nil {
-					src.Logins[i].Account = &ProviderAccount{}
-				}
-				src.Logins[i].Account.Status = "Disabled"
-				src.Logins[i].Account.Inferred = true
-			}
-		}
-	}
-	after, err := s.encodeSource(src)
-	if err != nil {
-		return
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE livetv_sources SET data=? WHERE id=? AND CAST(data AS TEXT)=?`, after, l.source, string(before)); err != nil {
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		return
-	}
-	s.forgetSourceAuth(l.source)
-}
-
 // An expired primary must not disable healthy additional accounts. Keep its
 // last successful lineup and guide; never import another login's channels.
 func (s *Service) cachedPrimaryLineup(ctx context.Context, src *Source, cause error) (Fetched, error) {
@@ -671,6 +904,9 @@ func (s *Service) cachedPrimaryLineup(ctx context.Context, src *Source, cause er
 		return Fetched{}, cause
 	}
 	src.ArchiveTimezone = old.ArchiveTimezone
+	if src.Account == nil {
+		src.Account = old.Account // nothing new is known of the sign-in
+	}
 	rows, err := s.o.DB.QueryContext(ctx, `SELECT data FROM livetv_channels WHERE `+store.JSONText(store.DialectOf(s.o.DB), "data", "sourceId")+`=?`, src.ID)
 	if err != nil {
 		return Fetched{}, err

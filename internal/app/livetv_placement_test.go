@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/clusterconfig"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // newLiveTVPair starts a full server and a joined Live TV-only node on one
@@ -207,7 +209,7 @@ func TestLiveTVFailsOverToServerAndBackWithOneOwner(t *testing.T) {
 	}
 	server.cluster = &stubMembership{Cluster: server.cluster, nodes: nodes}
 	worker.cluster = &stubMembership{Cluster: worker.cluster, nodes: nodes}
-	serverPlacer, workerPlacer := &liveTVPlacer{a: server}, &liveTVPlacer{a: worker}
+	serverPlacer, workerPlacer := newLiveTVPlacer(server), newLiveTVPlacer(worker)
 	t.Cleanup(serverPlacer.release)
 	t.Cleanup(workerPlacer.release)
 
@@ -292,7 +294,7 @@ func TestDrainingLiveTVNodeHandsOverOnceIdle(t *testing.T) {
 	}
 	server.cluster = &stubMembership{Cluster: server.cluster, nodes: nodes}
 	worker.cluster = &stubMembership{Cluster: worker.cluster, nodes: nodes}
-	serverPlacer, workerPlacer := &liveTVPlacer{a: server}, &liveTVPlacer{a: worker}
+	serverPlacer, workerPlacer := newLiveTVPlacer(server), newLiveTVPlacer(worker)
 	t.Cleanup(serverPlacer.release)
 	t.Cleanup(workerPlacer.release)
 
@@ -364,6 +366,21 @@ func TestLiveTVNodeIdleByPlacementIsInactiveNotUnready(t *testing.T) {
 				t.Fatalf("inactive = %t %q, want %q", d.Inactive, d.InactiveReason, test.inactive)
 			}
 		})
+	}
+}
+
+// The node an app asks knows which player shows the channel, the worker only
+// what its request says.
+func TestALiveTVWorkerIsToldOfApplesPlayer(t *testing.T) {
+	for _, want := range []bool{false, true} {
+		data, err := json.Marshal(liveTVWorkRequest{Caps: liveTVClientCaps(core.ClientCaps{Protocol: "vela", Platform: "web", AppleBrowserHLS: want})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got liveTVWorkRequest
+		if err := json.Unmarshal(data, &got); err != nil || got.Caps.AppleBrowserHLS != want {
+			t.Errorf("Apple's player %t reached the worker as %t (%v)", want, got.Caps.AppleBrowserHLS, err)
+		}
 	}
 }
 

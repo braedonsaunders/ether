@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -130,9 +131,10 @@ func (s *Service) homeItems(ctx context.Context, viewer *core.User, limit int, r
 		// items as v0.4.1 did.
 		return s.itemsForUser(ctx, viewer.ID, viewer, 0, true)
 	}
+	waiting := s.waiting(viewer.ID)
 	media, _ := ctx.Value(homeMediaKey{}).(core.MediaType)
-	var predicates []string
-	var filters []any
+	var predicates, inLibraries []string
+	var filters, libraryArgs []any
 	switch media {
 	case core.TypeMovie:
 		predicates = append(predicates, "media=?")
@@ -159,13 +161,17 @@ func (s *Service) homeItems(ctx context.Context, viewer *core.User, limit int, r
 					predicate = "1=1"
 				}
 				matching = append(matching, "("+predicate+")")
-				filters = append(filters, args...)
+				libraryArgs = append(libraryArgs, args...)
 			}
 			if len(matching) > 0 {
-				predicates = append(predicates, "EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=watchlist_home_items.item_key AND ("+strings.Join(matching, " OR ")+"))")
+				inLibraries = append(inLibraries, "("+strings.Join(matching, " OR ")+")")
 			}
 		}
 	}
+	for _, matching := range inLibraries {
+		predicates = append(predicates, "EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=watchlist_home_items.item_key AND "+matching+")")
+	}
+	filters = append(filters, libraryArgs...)
 	where := ""
 	if len(predicates) > 0 {
 		where = " AND " + strings.Join(predicates, " AND ")
@@ -174,7 +180,7 @@ func (s *Service) homeItems(ctx context.Context, viewer *core.User, limit int, r
 	lane := func(ready int) string {
 		args = append(args, viewer.ID, ready)
 		args = append(args, filters...)
-		args = append(args, limit)
+		args = append(args, limit+len(waiting)) // so many can be gone
 		return `SELECT title,added,available,source_order,ordinal,item_key FROM watchlist_home_items
  WHERE user_id=? AND ready=?` + where + ` ORDER BY added DESC,source_order,ordinal,item_key LIMIT ?`
 	}
@@ -206,6 +212,44 @@ func (s *Service) homeItems(ctx context.Context, viewer *core.User, limit int, r
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if len(waiting) > 0 {
+		if read, err = s.withWaitingHome(ctx, viewer.ID, waiting, read, media, inLibraries, libraryArgs, limit); err != nil {
+			return nil, err
+		}
+	}
 	// The page's titles are checked against one read of policy evidence.
 	return s.allowedItems(ctx, viewer, read), nil
+}
+
+// withWaitingHome puts what waits on the leading titles of a row, as homeItems reads them:
+// so many of each lane.
+func (s *Service) withWaitingHome(ctx context.Context, viewerID int64, waiting map[string]core.ListChange, read []Item, media core.MediaType, inLibraries []string, libraryArgs []any, limit int) ([]Item, error) {
+	added, gone, err := s.waitingItems(ctx, viewerID, waiting, 0)
+	if err != nil {
+		return nil, err
+	}
+	fits := added[:0]
+	for _, item := range added {
+		isMovie := item.Title.Type == core.TypeMovie
+		if media == core.TypeMovie && !isMovie || media == core.TypeShow && isMovie {
+			continue
+		}
+		if len(inLibraries) > 0 {
+			var in bool
+			if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_titles t WHERE t.key=? AND `+strings.Join(inLibraries, " AND ")+`)`,
+				append([]any{item.Title.Key}, libraryArgs...)...).Scan(&in); err != nil {
+				return nil, err
+			}
+			if !in {
+				continue
+			}
+		}
+		fits = append(fits, item)
+	}
+	lanes := map[bool]int{}
+	return slices.DeleteFunc(append(fits, slices.DeleteFunc(read, func(item Item) bool { return gone[item.Title.Key] })...), func(item Item) bool {
+		ready := !item.AvailableAt.IsZero()
+		lanes[ready]++
+		return lanes[ready] > limit
+	}), nil
 }

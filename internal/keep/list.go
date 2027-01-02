@@ -146,7 +146,7 @@ func (s Service) Query(ctx context.Context, p Principal, q ListQuery, page, limi
 }
 
 func (s *Store) readList(ctx context.Context, out *KeptList, q ListQuery, page, limit int, e Evidence) error {
-	ok, err := s.applied(ctx, "keep", 18, 25, everHeldStep, versionStep)
+	ok, err := s.applied(ctx, "keep", SchemaStep)
 	if ok {
 		var done int64
 		_, done, err = s.listReads(ctx)
@@ -202,7 +202,7 @@ func (s *Store) frozenAccounts(ctx context.Context, configured map[string]string
 	if err != nil || len(frozen) == 0 {
 		return nil, err
 	}
-	failures, err := s.applied(ctx, "keep", failedAtStep)
+	failures, err := s.applied(ctx, "keep", SchemaStep)
 	if err != nil {
 		return nil, err
 	}
@@ -248,7 +248,7 @@ func (s *Store) readKeeps(ctx context.Context, p *Page, ids []int64, e Evidence)
 		if accounts, err = s.accountsNow(ctx, e, ``); err != nil {
 			return err
 		}
-		if ok, err := s.applied(ctx, "keep", showPassStep, seasonTurnStep); err != nil || !ok {
+		if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 			return cmp.Or(err, ErrPending)
 		}
 	}

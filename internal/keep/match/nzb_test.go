@@ -3,6 +3,7 @@ package match
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -555,6 +556,44 @@ func TestNZBLeavesOnceMore(t *testing.T) {
 	}
 	if k := follow(t, s, sibling(t, &s)); len(n.fetched) != 2 || tried(k) != "a no-nzb" {
 		t.Fatal(n.fetched, tried(k))
+	}
+}
+
+// 0.4.3-beta.1 crossed a release off for good after one answer without an NZB, also when
+// the indexer only had a bad moment. Such a release, the only one of its title, leaves
+// once more. A second refusal counts for good, here and for every other title.
+func TestCrossedOffNZBLeavesOnceMore(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		up    upload
+		bound string
+		tried string
+	}{
+		{"no such item", upload{refuse: fetchError{sent: true, end: core.KeepFetchRefused}}, "", "a no-nzb"},
+		{"not now", upload{refuse: fetchError{sent: true, end: core.KeepFetchOnceMore, until: executionTime.Add(time.Hour)}}, "", "a no-nzb"},
+		{"it is there", upload{}, "a", "a matched"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, j := execution(t)
+			db, at := dbOf(s.Store), executionTime.Add(-time.Hour).UnixMilli()
+			must(db.ExecContext(t.Context(), `INSERT INTO keep_grabs(indexer_id,release_id,grab_id,outcome,sent_at,settled_at) VALUES('news',?,'old','refused',?,?)`,
+				fmt.Sprintf("%x", sha256.Sum256([]byte("a"))), at, at))
+			j.Attempts = []keep.Attempt{{ReleaseID: "a", Outcome: keep.NZBRefused}}
+			j = must(s.Store.UpdateJob(t.Context(), j))
+			n := usenet(t, &s, map[string]upload{"a": tc.up})
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				return []core.Release{nzbRow("a", 1080)}, nil
+			}
+			j, _ = rounds(t, s, j, 4)
+			if len(n.fetched) != 1 || bound(t, s, j) != tc.bound || !strings.HasSuffix(tried(j), tc.tried) {
+				t.Fatalf("asked %v, bound %q, %s", n.fetched, bound(t, s, j), tried(j))
+			}
+			if tc.bound == "" {
+				if k, _ := rounds(t, s, sibling(t, &s), 2); len(n.fetched) != 1 || tried(k) != tc.tried {
+					t.Fatalf("another title asks %v, %s", n.fetched, tried(k))
+				}
+			}
+		})
 	}
 }
 

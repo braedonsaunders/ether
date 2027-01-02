@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 
@@ -37,8 +38,8 @@ func TestTapRedirectReuseAndStaleFallback(t *testing.T) {
 	defer up.Close()
 	s := testService(t, Options{HTTPClient: up.Client()})
 	s.tapRedirects = lru.New(lru.Options[string, tapRedirect]{MaxEntries: 8})
-	for _, wantPanel := range []int32{1, 1, 2, 2} {
-		g := &inputGrant{origin: up.URL, headers: http.Header{"Authorization": {"Bearer panel-only"}}}
+	for i, wantPanel := range []int32{1, 1, 2, 2} {
+		g := &inputGrant{histChannel: strconv.Itoa(i), origin: up.URL, headers: http.Header{"Authorization": {"Bearer panel-only"}}}
 		ctx, cancel := context.WithCancel(t.Context())
 		res, err := s.fetchTap(ctx, cancel, g, up.URL+"/stream", &http.Request{})
 		if err != nil || res.StatusCode != http.StatusOK {

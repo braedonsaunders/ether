@@ -65,21 +65,28 @@ func TestABRRungHandoff(t *testing.T) {
 			if s.isDASH() {
 				target = 2
 			}
+			gate := make(chan struct{})
+			fr.mu.Lock()
+			fr.segGate = gate // the replacement writes nothing before we have looked
+			fr.mu.Unlock()
 			done := make(chan *httptest.ResponseRecorder, 1)
 			go func() { done <- fetch(target, 1) }()
-			deadline := time.Now().Add(time.Second)
-			for fr.startCount() == before && time.Now().Before(deadline) {
-				time.Sleep(time.Millisecond)
-			}
+			waitFor(t, "the replacement", func() bool { return fr.startCount() != before })
 			if fr.startCount() != before+1 {
 				t.Fatalf("switch start count %d -> %d", before, fr.startCount())
 			}
+			// The old encoder ends by itself after five seconds. Here only the
+			// replacement's first piece may end it.
+			s.mu.Lock()
+			s.handoffAt = time.Now().Add(time.Hour)
+			s.mu.Unlock()
 			if tc.accel == AccelNone && old.wasKilled() {
 				t.Fatal("software rendition killed before replacement produced requested segment")
 			}
 			if tc.accel != AccelNone && !old.wasKilled() {
 				t.Fatal("replacement hardware encoder started before the previous rendition was killed")
 			}
+			close(gate)
 			w := <-done
 			if w.Code != 200 {
 				t.Fatalf("handoff status=%d", w.Code)
@@ -99,13 +106,7 @@ func TestABRRungHandoff(t *testing.T) {
 					mustContain(t, args, "-ss 2.000")
 				}
 			}
-			deadline = time.Now().Add(time.Second)
-			for !old.wasKilled() && time.Now().Before(deadline) {
-				time.Sleep(time.Millisecond)
-			}
-			if !old.wasKilled() {
-				t.Fatal("previous encoder retained after replacement publication")
-			}
+			waitFor(t, "the previous encoder to be stopped", old.wasKilled)
 		})
 	}
 }

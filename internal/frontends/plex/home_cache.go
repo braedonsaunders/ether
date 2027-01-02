@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -53,7 +54,7 @@ const (
 	homeRefreshQueue = 64
 	// homeFailedRowRetry is how long a screen is kept without a row that could
 	// not be read.
-	homeFailedRowRetry = 15 * time.Second
+	homeFailedRowRetry = frontend.FailedSourceRetry
 )
 
 type homeOutcome uint8
@@ -80,7 +81,10 @@ type homeBuild struct {
 	// partial is set when an input was still pending (frontend.ReportHomeWorkPending).
 	// The screen is stored and served until that work finishes.
 	partial       bool
-	awaited       bool // such an input was one of Ether's own, which will be ready soon
+	awaited       bool     // such an input was one of Ether's own, which will be ready soon
+	lacks         []string // what these are, for the log
+	continueLost  bool     // with something unread: it is Continue Watching
+	cardsUnread   bool     // likewise: it is cards of a row
 	deferredShelf bool
 
 	posterRatings *posterRatingPage
@@ -103,6 +107,7 @@ type homeEntry struct {
 	usedAt      time.Time
 	outcome     homeOutcome
 	partial     bool
+	awaited     bool // it lacks a row that is on its way
 	generation  uint64
 	pluginItems bool
 	rows        []string // the names of its rows, for the log
@@ -116,7 +121,18 @@ type homeEntry struct {
 	tmpl        *http.Request // the latest request of this shape, detached
 	pr          Request
 	queued      bool
-	flight      *homeWork // the build behind a response
+	flight      *homeWork   // the build behind a response
+	untold      bool        // titles may be on it that are gone (homeCut)
+	saved       bool        // it is from before the start (home_saved.go)
+	told        homeTold    // of a saved one, guarded by homeCache.mu
+	opened      *homeOpened // of a saved one: how it was shown since the start
+	savedRights string      // the settings, libraries and limits it was built with
+	savedTitles string      // for a viewer with limits: what the database counted then (savedHomeTitles)
+	savedSince  time.Time   // since when that holds
+	savedLayout string
+	layoutRows  map[string]string // what the layout had for each row (frontend.Host.ShownRows)
+
+	posterAwards *posterAwardBatch
 }
 
 type homeCache struct {
@@ -131,7 +147,12 @@ type homeCache struct {
 	building       map[*homeWork]bool   // those that have a place
 	line           []*homeWork          // those that wait for one, in order
 	short          map[string]shortHome // the screens that lack rows, by key
+	renewing       map[string]bool      // renewHomeOnceReady is at work
+	own            map[int64]time.Time  // when the suggestions of a viewer were ready last (ownHomeReady)
 	refreshRunning bool
+	saved          map[string]time.Time     // when the screens were saved last, by key
+	unsaved        map[string]bool          // those that are newer than what is saved
+	restored       map[string]chan struct{} // those that were asked for since the start
 }
 
 func newHomeCache() *homeCache {
@@ -141,23 +162,29 @@ func newHomeCache() *homeCache {
 		builds:   make(map[string]*homeWork),
 		building: make(map[*homeWork]bool),
 		short:    make(map[string]shortHome),
+		renewing: make(map[string]bool),
+		own:      make(map[int64]time.Time),
+		saved:    make(map[string]time.Time),
+		unsaved:  make(map[string]bool),
+		restored: make(map[string]chan struct{}),
 	}
 }
 
-// shortHome is since when, and when last, a screen came out with rows missing.
-type shortHome struct{ since, last time.Time }
+// shortHome is until when the rows are waited for that a screen lacks, and when last one
+// came out without them.
+type shortHome struct{ until, last time.Time }
 
 // homeShortKept is how long that is remembered.
 const homeShortKept = 10 * time.Minute
 
-// noteShort remembers whether a screen came out with rows missing, and reports
-// whether they may still come in time.
-func (c *homeCache) noteShort(key string, short bool) bool {
+// noteShort remembers whether a screen came out with rows missing, and returns until when
+// they are waited for: until then at first, and never longer for whoever asks later.
+func (c *homeCache) noteShort(key string, short bool, until time.Time) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !short {
 		delete(c.short, key)
-		return false
+		return time.Time{}
 	}
 	now := time.Now()
 	for key, seen := range c.short {
@@ -166,14 +193,14 @@ func (c *homeCache) noteShort(key string, short bool) bool {
 		}
 	}
 	seen, ok := c.short[key]
-	if !ok {
-		seen.since = now
+	if !ok || until.Before(seen.until) {
+		seen.until = until
 	}
 	seen.last = now
 	if ok || len(c.short) < homeCacheMaxEntries {
 		c.short[key] = seen
 	}
-	return now.Sub(seen.since) < homeCutAfter
+	return seen.until
 }
 
 // homeUse is how a request may use a stored screen. The apps never complete one that
@@ -186,8 +213,8 @@ func (s *Server) homeUse(ctx context.Context, e *homeEntry, now homeStamp) (home
 	c := s.homeCache()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if seen, ok := c.short[e.key]; ok && time.Since(seen.since) < homeCutAfter {
-		use.asIs, use.wait = false, max(use.wait, homeCutAfter)
+	if seen, ok := c.short[e.key]; ok && time.Now().Before(seen.until) {
+		use.asIs, use.wait = false, max(use.wait, time.Until(seen.until))
 	}
 	return use, no
 }
@@ -244,7 +271,11 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 	c.mu.Lock()
 	e := c.entries[key]
 	c.mu.Unlock()
-	shape := homeShape{key: key, route: route, build: build, last: e}
+	shape := homeShape{key: key, route: route, build: build}
+	if e == nil && !head {
+		e = s.savedHomeEntry(r, pr, shape, hard)
+	}
+	shape.last = e
 	if e != nil {
 		use, no := s.homeUse(ctx, e, hard)
 		if no == "" {
@@ -262,14 +293,24 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 			shown = e
 		case !head:
 			shape.checked = s.checkHome(r, e, hard)
-			late := time.NewTimer(homeCheckPatience)
-			defer late.Stop()
+			var late <-chan time.Time
+			if !e.saved || !e.hard.moved(hard) {
+				patience := homeCheckPatience
+				if e.saved {
+					// Right after a start a build takes many times longer than the check, and
+					// would only slow it down.
+					patience = homeStoredTime
+				}
+				timer := time.NewTimer(patience)
+				defer timer.Stop()
+				late = timer.C
+			} // else every title is asked for, and what is told in time is shown (checkedHomeTitles)
 			select {
 			case shown = <-shape.checked:
 				if shown == nil {
 					shape.last, no = nil, "nothing of it is left"
 				}
-			case <-late.C:
+			case <-late:
 				no = "the check takes long"
 			case <-ctx.Done():
 				return
@@ -280,10 +321,18 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 			s.writeBody(w, r, http.StatusOK, e.body, e.gz, e.offset, e.total)
 			return
 		case shown != nil:
-			if use.renew {
+			switch {
+			case e.oldLayout():
+				// The next opening must have the new layout. It isn't built behind those of
+				// everybody else.
+				if work := s.homeWork(r, shape, rev, hard); work != nil {
+					s.leaveHomeWork(work)
+				}
+			case use.renew || shown.untold:
 				s.queueHomeRefresh(key, e)
 			}
 			perftrace.CacheHit(ctx)
+			e.opened.show()
 			s.writeStoredHome(w, r, shown)
 			return
 		case !head:
@@ -311,6 +360,7 @@ func (s *Server) prepareHomeEntry(r *http.Request, b homeBuild, e homeEntry) (*h
 		return nil, err
 	}
 	e.body, e.gz = body, gzipBody(body)
+	e.posterAwards = b.posterRatings.awardBatch(b.mc.Hub)
 	e.offset, e.total = b.mc.Offset, b.mc.TotalSize
 	e.builtAt = time.Now()
 	e.usedAt = e.builtAt
@@ -325,9 +375,13 @@ func (s *Server) prepareHomeEntry(r *http.Request, b homeBuild, e homeEntry) (*h
 	return &e, nil
 }
 
-func (s *Server) collectHomeEntryFacts(r *http.Request, b homeBuild, e *homeEntry) {
+// collectHomeEntryFacts notes what is on a screen: for its cards that are played or seen,
+// and if it is kept, for the checks before it is shown again.
+func (s *Server) collectHomeEntryFacts(r *http.Request, b homeBuild, e *homeEntry, kept bool) {
 	e.impressions = s.impressionHubs(FromContext(r.Context()), b.mc.Hub, b.served)
-	e.shows = s.collectHomeShows(reqmemo.Detach(r.Context()), FromContext(r.Context()).User, b.mc, b.served, e.hard.titles != "")
+	if kept {
+		e.shows = s.collectHomeShows(reqmemo.Detach(r.Context()), FromContext(r.Context()).User, b.mc, b.served, e.hard.titles != "")
+	}
 	e.warm, _ = firstBrowseWarmKey(b.mc.Hub)
 }
 
@@ -429,7 +483,15 @@ func (s *Server) buildHomeScreen(r *http.Request, build homeBuildFunc) homeBuild
 		s.logHomePending(r.Context(), 0)
 	})
 	ctx, posterRatings := s.withPosterRatingPage(ctx)
+	pr := FromContext(ctx)
+	if pr != nil {
+		pr.continueLost, pr.cardsUnread = new(atomic.Bool), new(atomic.Bool)
+	}
 	b := build(ctx, r.WithContext(ctx))
+	b.lacks = work.Lacks()
+	if pr != nil {
+		b.continueLost, b.cardsUnread = pr.continueLost.Load(), pr.cardsUnread.Load()
+	}
 	if b.awaited = work.Awaited(); work.Pending() {
 		// Stored like any screen, under a check that holds until pending
 		// work finishes (responseexpiry, core.HomeWorkSettled). Rebuilding
@@ -478,6 +540,9 @@ func (s *Server) writeHomeBuild(w http.ResponseWriter, r *http.Request, b homeBu
 	pr := FromContext(r.Context())
 	if s.writeStatus(w, r, http.StatusOK, b.mc) {
 		b.submitPosterRatings()
+		if r.Method == http.MethodGet {
+			b.posterRatings.awardBatch(b.mc.Hub).submit()
+		}
 	}
 	if pr.versionErr == nil {
 		s.recordCompactImpressions(pr, s.hubContext(pr, b.section), s.impressionHubs(pr, b.mc.Hub, b.served))
@@ -560,14 +625,32 @@ func (s *Server) homeRecommendationRevision(viewerID int64) uint64 {
 	return 0
 }
 
+// screenViewer is what a stored screen and the addresses of its rows depend on of a viewer.
+// Both are compared with it, so a screen that is still shown has rows that still open.
+// Nothing on them shows the viewer's picture, and Plex gives that a new address at times.
+func screenViewer(viewer *frontend.User) *frontend.User {
+	if viewer == nil {
+		return nil
+	}
+	of := *viewer
+	of.Thumb = ""
+	return &of
+}
+
 type homeStamp struct {
 	authorization    string
+	own              string // the part of rights that is the viewer's own, and not counted
 	rights           string // the part of it that says what the viewer may or wants to see
+	access           string // counts what may say that too, and is mostly about somebody or something else
 	titles           string // for a viewer with limits: moves with every change to a title anywhere
 	recommendations  uint64
 	sectionCatalogue uint64
 	kindSync         uint64
 }
+
+// moved reports that titles on a screen with s may not be this viewer's any more. Each of
+// them is asked for again then, with what holds now.
+func (s homeStamp) moved(now homeStamp) bool { return s.titles != now.titles || s.access != now.access }
 
 func (s homeStamp) matches(other homeStamp, pluginItems bool) bool {
 	return s.authorization == other.authorization && s.recommendations == other.recommendations && s.sectionCatalogue == other.sectionCatalogue && (!pluginItems || s.kindSync == other.kindSync)
@@ -577,19 +660,19 @@ func (s homeStamp) matches(other homeStamp, pluginItems bool) bool {
 // and the soft one (a mismatch refreshes behind the response).
 func (s *Server) homeStamps(ctx context.Context, pr *Request, rev frontend.HomeRevision, route string) (homeStamp, string) {
 	restricted := s.viewerRestricted(pr.User)
-	viewerJSON := *pr.User
-	viewerJSON.Thumb = "" // Home doesn't show it
-	userJSON, _ := json.Marshal(viewerJSON)
-	var layout, rows, config, catalog, libs, contents, kindSync, availability, pins, grants, accounts, safety, episodeOrder uint64
+	userJSON, _ := json.Marshal(screenViewer(pr.User))
+	var layout, rows, look, limits, catalog, libs, contents, kindSync, availability, stepAside, pins, grants, accounts, safety, episodeOrder uint64
 	if fn := s.getHost().PageFreshness; fn != nil {
 		f := fn()
-		layout, config, catalog, libs, contents, kindSync, availability = f.Layout, f.Config, f.Catalog, f.LibraryRights, f.Libraries, f.KindSync, f.Availability
+		look, limits = f.HomeSettings()
+		layout, catalog, libs, contents, kindSync, availability = f.Layout, f.Catalog, f.LibraryRights, f.Libraries, f.KindSync, f.Availability
 		// Somebody saved the layout. The rows of collections on it are read again
 		// every few minutes, and nobody looks for what is new on them.
 		rows = layout
 		if f.LayoutSettings != 0 {
 			layout = f.LayoutSettings
 		}
+		stepAside = f.StepAside
 		pins, grants, accounts, safety = f.PlaybackPins, f.Grants, f.AccountAccess, f.Safety
 		episodeOrder = f.EpisodeOrder
 	}
@@ -623,17 +706,20 @@ func (s *Server) homeStamps(ctx context.Context, pr *Request, rev frontend.HomeR
 			soft += fmt.Sprintf("|%d|%d", revisions.Generation, revisions.Admissions)
 		}
 	}
-	hard := homeStampPart("viewer", viewer) + homeStampPart("availability", availability) + homeStampPart("layout", layout) + homeStampPart("collection rows", rows) +
-		homeStampPart("settings", config) + homeStampPart("libraries", libs) + homeStampPart("library contents", contents) + homeStampPart("restricted", restricted) +
+	hard := homeStampPart("viewer", viewer) + homeStampPart("availability", availability) + homeStampPart("step aside", stepAside) + homeStampPart("layout", layout) + homeStampPart("collection rows", rows) +
+		homeStampPart("settings", look) + homeStampPart("setting limits", limits) + homeStampPart("libraries", libs) + homeStampPart("library contents", contents) + homeStampPart("restricted", restricted) +
 		homeStampPart("delegated", pr.User.Delegated) + homeStampPart("account", string(userJSON)) + homeStampPart("sections", gateHard) + homeStampPart("withdrawn", withdrawn) + own +
 		homeStampPart("grants", grants) + homeStampPart("accounts", accounts) + homeStampPart("safety", safety) + homeStampPart("episode order", episodeOrder)
-	rights := fmt.Sprintf("%t|%t|%s|%q|%q|%q|%d|%d|%d|%d|%d", restricted, pr.User.Delegated, userJSON, rev.ViewerVisibility, rev.ViewerHidden,
-		rev.SectionGatePolicy, grants, accounts, safety, libs, config)
+	ownRights := fmt.Sprintf("%t|%t|%s|%q|%q|%q", restricted, pr.User.Delegated, userJSON, rev.ViewerVisibility, rev.ViewerHidden, rev.SectionGatePolicy)
+	access := fmt.Sprintf("%d|%d|%d|%d", accounts, safety, libs, limits)
+	// Somebody was signed out or locked. What waits for an answer just now gets none that
+	// was made before that.
+	rights := fmt.Sprintf("%s|%d", ownRights, grants)
 	var titles string
 	if strict := s.getHost().StrictViewer; restricted || strict != nil && strict(pr.User) {
 		// A title that changed anywhere may be one they must no longer see, and
 		// one that left a library may have been in no other they may see.
-		titles = strconv.FormatInt(rev.Policy, 36) + "|" + gateHard + "|" + withdrawn + "|" + strconv.FormatUint(contents, 36)
+		titles = strconv.FormatInt(rev.Policy, 36) + "|" + gateHard + "|" + withdrawn + "|" + strconv.FormatUint(contents, 36) + "|" + strconv.FormatUint(stepAside, 36)
 	}
 	if !section {
 		// Changes to the evidence behind Newly Available rows need a new
@@ -648,6 +734,9 @@ func (s *Server) homeStamps(ctx context.Context, pr *Request, rev frontend.HomeR
 	if live, ok := s.svc().liveTV.(frontend.LiveHomeShelves); ok && s.liveTVEnabled() {
 		soft += "|" + live.LiveHomeRevision(ctx, pr.User)
 	}
+	if schedule, ok := s.liveEventSchedule(); ok {
+		soft += "|" + strconv.FormatUint(schedule.ScheduleRevision(), 36)
+	}
 	if route == continueHomeRoute {
 		// Its cards say how far the viewer has got, also in what they had begun before.
 		hard += homeStampPart("playhead", rev.Viewer)
@@ -659,7 +748,7 @@ func (s *Server) homeStamps(ctx context.Context, pr *Request, rev frontend.HomeR
 	if recommendations == 0 {
 		recommendations = s.homeRecommendationRevision(pr.User.ID)
 	}
-	stamp := homeStamp{authorization: hard, rights: rights, titles: titles, kindSync: kindSync, recommendations: recommendations}
+	stamp := homeStamp{authorization: hard, own: ownRights, rights: rights, access: access, titles: titles, kindSync: kindSync, recommendations: recommendations}
 	if section && !rev.ScopedSectionHubs {
 		stamp.sectionCatalogue = catalog
 	}
@@ -709,6 +798,9 @@ func (s *Server) storeHome(ctx context.Context, e *homeEntry) bool {
 	c.mu.Unlock()
 	behind := e.flight != nil
 	no := s.keepHome(ctx, e) // others may change it from now on
+	if no == "" {
+		s.wg.Go(func() { s.saveHome(e) })
+	}
 	if s.log.Enabled(ctx, slog.LevelDebug) {
 		args := []any{"route", e.route, "rows", len(e.rows), "bytes", len(e.body), "unfinished", e.partial, "behind", behind}
 		if last != nil {
@@ -735,12 +827,17 @@ func (s *Server) keepHome(ctx context.Context, e *homeEntry) (no string) {
 		return "check"
 	}
 	e.size = int64(len(e.body)+len(e.gz)) + 2048 + e.shows.size()
+	if e.posterAwards != nil {
+		e.size += e.posterAwards.bytes
+	}
 	for _, r := range e.impressions {
 		e.size += int64(len(r.id)+len(r.title)) + 8*int64(len(r.keys)) + 64
 	}
 	c := s.homeCache()
 	// An unfinished screen never takes the place of a whole one that can still
-	// be shown.
+	// be shown. After a change to a setting, an account or a library it does: the whole
+	// one would be checked, and a new one built, at every opening until one is whole
+	// again, and during an upgrade that takes hours.
 	var whole *homeEntry
 	if e.partial {
 		c.mu.Lock()
@@ -748,7 +845,8 @@ func (s *Server) keepHome(ctx context.Context, e *homeEntry) (no string) {
 		c.mu.Unlock()
 		if whole != nil {
 			use, no := whole.use(ctx, e.hard, s.now())
-			if no != "" || use.wait > homeBriefPatience || whole.partial || whole.outcome != homeComplete || time.Since(whole.builtAt) > homeUnchecked {
+			changed := whole.hard.access != e.hard.access || slices.Contains(changedHomeInputs(whole.hard, e.hard, false), "settings")
+			if no != "" || (changed || use.wait > homeBriefPatience) && !whole.saved || whole.oldLayout() || whole.opened.longAgo() || whole.partial || whole.outcome != homeComplete || time.Since(whole.builtAt) > homeUnchecked {
 				whole = nil
 			}
 		}
@@ -858,10 +956,13 @@ func (s *Server) refreshHome(key string) {
 	entry := homeEntry{key: key, route: e.route, generation: c.generation, scope: e.scope, build: e.build, flight: flight, tmpl: e.tmpl, pr: e.pr, smallHost: e.smallHost}
 	prc := e.pr
 	c.mu.Unlock()
+	begun := frontend.HomeWorkEpoch()
 	defer func() {
 		c.mu.Lock()
 		if cur := c.entries[key]; cur != nil && cur.flight == flight {
-			cur.flight = nil
+			if cur.flight = nil; cur == e && e.opened != nil {
+				e.opened.short.Store(begun + 1)
+			}
 		}
 		c.mu.Unlock()
 	}()
@@ -875,14 +976,24 @@ func (s *Server) refreshHome(key string) {
 	defer c.leave(flight)
 	clock := newHomeClock(cancel)
 	defer clock.stop()
+	var work homeResult
+	defer func() {
+		if v := recover(); v != nil { // it would end the server
+			work.err = fmt.Errorf("panic: %v", v)
+			s.log.Error("Plex Home build panicked", "route", entry.route, "panic", v, "stack", string(debug.Stack()))
+		}
+		s.tellHomeFailed(key, &work, clock)
+	}()
 	ctx = context.WithValue(ctx, homeStepsKey{}, &homeSteps{c: c, work: flight, clock: clock})
 	pr := FromContext(ctx)
 	rev, ok, err := s.homePageRevision(ctx, pr.User)
 	if !ok || err != nil {
+		work.err = err
 		return
 	}
 	entry.hard = s.homeResponseStamps(ctx, pr, rev, entry.route)
-	s.homePass(ctx, entry, rev).submitRatings()
+	work = s.homePass(ctx, entry, rev)
+	work.submitRatings()
 }
 
 // storedHomeContext is ctx as a request for this screen by pr has it.

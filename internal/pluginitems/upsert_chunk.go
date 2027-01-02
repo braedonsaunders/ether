@@ -35,14 +35,28 @@ const (
 	writeChunkBudget  = 200 * time.Millisecond
 )
 
-// nextUpsertChunkSize scales the chunk that held the writer for held toward
-// upsertChunkTarget, at most doubling per step.
-func nextUpsertChunkSize(n int, held time.Duration) int {
-	if held <= 0 {
-		return min(2*n, upsertChunkSize)
+type chunkSizer struct {
+	size      int
+	lastSize  int
+	lastHeld  time.Duration
+	floor     int
+	floorHeld time.Duration
+}
+
+// next aims for upsertChunkTarget, at most doubling per step.
+func (s *chunkSizer) next(n int, held time.Duration) {
+	size := 2 * n
+	if held > 0 {
+		size = min(size, int(float64(n)*float64(upsertChunkTarget)/float64(held)))
 	}
-	next := int(float64(n) * float64(upsertChunkTarget) / float64(held))
-	return max(1, min(next, 2*n, upsertChunkSize))
+	// A transaction's fixed cost can make very small chunks just as slow.
+	if n < s.lastSize && s.lastSize <= upsertChunkFirst && held > s.lastHeld*3/4 {
+		s.floor, s.floorHeld = s.lastSize, s.lastHeld
+	} else if held > 2*s.floorHeld {
+		s.floor = 0
+	}
+	s.lastSize, s.lastHeld = n, held
+	s.size = max(1, s.floor, min(size, upsertChunkSize))
 }
 
 type upsertChunkResult struct {
@@ -434,19 +448,20 @@ func (s *Service) betweenWriteChunks(ctx context.Context) error {
 // writeChunks retries multi-item transactions that rolled back on the local
 // budget. A single item runs under the caller's context.
 func (s *Service) writeChunks(ctx context.Context, count int, write func(start, end int) (time.Duration, error)) error {
-	size := upsertChunkFirst
+	chunk := chunkSizer{size: upsertChunkFirst}
 	for start := 0; start < count; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		end := min(start+size, count)
+		end := min(start+chunk.size, count)
 		held, err := write(start, end)
 		if errors.Is(err, errWriteChunkBudget) && end-start > 1 {
-			size = (end - start) / 2
+			// A hard timeout invalidates the timings behind the floor.
+			chunk = chunkSizer{size: (end - start) / 2}
 		} else if err != nil {
 			return err
 		} else {
-			size = nextUpsertChunkSize(end-start, held)
+			chunk.next(end-start, held)
 			start = end
 		}
 		if start < count {

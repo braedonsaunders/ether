@@ -30,10 +30,17 @@ func reachesVaultCutoff(c candidate, p core.QualityProfile) bool {
 	return vaultCutoffEligible(c) && vaultCutoffQuality(c, p)
 }
 
+// startsUnsearched reports whether a held copy may start before any indexer
+// has answered: only at the cutoff the library's own exit requires, so that
+// a poorer copy never starts while a better one may be listed.
+func startsUnsearched(c candidate, req core.ResolveRequest, p core.QualityProfile) bool {
+	return reachesVaultCutoff(c, p) && viewerCutoffWishes(req, p)(c)
+}
+
 // vaultCutoffEligible is the cutoff's ranking flags: a release that ranked
 // as a fallback, below the score floor or with weak evidence never counts.
 func vaultCutoffEligible(c candidate) bool {
-	return !c.belowScore && !c.fallback && !c.audioUnverified && !c.identityWeak && c.policy.Fallback == 0 && c.langOK && c.bandwidth >= 0
+	return !c.belowScore && !c.fallback && !c.audioUnverified && !c.identityWeak && c.policy.Fallback == 0 && c.langOK && c.bandwidth >= 0 && !c.overPreferred
 }
 
 // vaultCutoffQuality is the cutoff's quality line.
@@ -60,7 +67,7 @@ func viewerCutoffWishes(req core.ResolveRequest, p core.QualityProfile) func(can
 func skipLibrarySearch(ctx context.Context, req core.ResolveRequest) bool {
 	copyRetry := core.PlaybackVersionOfferDetails(ctx, req.Prefer).SameTier
 	return channelAvailabilityCheck(ctx) || core.SpeculativeIndexerWork(ctx) || core.IsSpeculative(ctx) ||
-		(!copyRetry && len(req.Exclude)+len(req.ExcludeReleases)+len(req.SetAsideSlow) > 0)
+		(!copyRetry && len(req.Exclude)+len(req.ExcludeReleases) > 0)
 }
 
 // libraryReleases are the library's releases for search as it holds them, and
@@ -76,19 +83,19 @@ func (s *Service) libraryReleases(ctx context.Context, req core.ResolveRequest, 
 	}
 	var releases []core.Release
 	fingerprints := map[vault.Key]string{}
+	accounts := s.playbackAccounts()
 	for _, e := range entries {
-		if e.Health == vault.HealthDead {
-			// A dead private copy still marks its hash after a restart, so
-			// Keep cannot bind a public twin of it as public.
-			if e.Private && core.KeepWork(ctx) {
-				core.NotePrivate(ctx, []core.Release{vaultSearchRelease(e)})
-			}
+		rel := vaultSearchRelease(e)
+		// Even a skipped copy rules out treating its twin as public.
+		if rel.Private {
+			core.NotePrivate(ctx, []core.Release{rel})
+		}
+		if e.Health == vault.HealthDead || !accounts.Allows(rel.Protocol) {
 			continue
 		}
-		releases = append(releases, vaultSearchRelease(e))
+		releases = append(releases, rel)
 		fingerprints[e.Key] = e.ProfileFP
 	}
-	core.NotePrivate(ctx, releases) // the library's private copies count after a restart
 	return releases, fingerprints
 }
 
@@ -136,10 +143,35 @@ func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest
 	}
 	play, cancel := context.WithTimeout(ctx, playStartDeadline)
 	defer cancel()
-	i, payload, err := s.validateCandidates(play, ranked[pickIdx:pickIdx+1], &local, 1)
+	i := -1
+	var payload []byte
+	if s.deferFixedUsenetHealth(ctx, req, nil, ranked[pickIdx].rel) {
+		// Saved a moment ago and never judged: it opens as fast as one that is not saved.
+		start := s.fetchOptimisticUsenet(play, req.Title.Key, ranked[pickIdx], &local, true)
+		if start.outcome == attemptReady {
+			ranked[pickIdx].rel = start.rel
+			tr.Candidates, tr.Winner, tr.Unverified = local.Candidates, local.Winner, true
+			tr.Discovery = append(tr.Discovery, DiscoveryTrace{Path: "vault", Count: len(releases)})
+			res := s.resolution(req.Title.Key, ranked[pickIdx:pickIdx+1], 0, start.nzb, tr)
+			res.DeferredPlaybackHealth = true
+			return nil, res, false, nil
+		}
+		// The fetch already failed. Validating the same copy would repeat
+		// the download in this press.
+		err = start.err
+	} else {
+		i, payload, err = s.validateCandidates(play, ranked[pickIdx:pickIdx+1], &local, 1)
+	}
 	if i < 0 || err != nil {
 		if ctx.Err() != nil {
 			return nil, nil, false, ctx.Err()
+		}
+		if pool, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool); req.Prefer != "" && pool != nil && pool.hasSilent() {
+			if res := s.lastResort(ctx, pool, req.Title.Key, ranked[pickIdx:pickIdx+1], &local); res != nil {
+				tr.Candidates, tr.Winner, tr.Unverified = local.Candidates, local.Winner, true
+				tr.Discovery = append(tr.Discovery, DiscoveryTrace{Path: "vault", Count: len(releases)})
+				return nil, res, false, nil
+			}
 		}
 		// An exact version pick that matched a vault entry does not need a
 		// forced live search when it is dead or transiently unreachable,
@@ -252,9 +284,15 @@ func (s *Service) withVaultVersionSources(ctx context.Context, title *core.Title
 		return results
 	}
 	var stored []core.Release
+	scope, _ := s.checkScope()
 	for _, e := range entries {
-		if e.Kind == vault.KindUsenet && e.Health == vault.HealthOK {
+		switch {
+		case e.Kind != vault.KindUsenet:
+		case e.Health == vault.HealthOK:
 			stored = append(stored, vaultSearchRelease(e))
+		case e.DeadOn(scope):
+			// Every listing of this NZB is the same broken copy.
+			s.noteFailedHealth(string(e.Key))
 		}
 	}
 	if len(stored) == 0 {

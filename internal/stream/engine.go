@@ -34,6 +34,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	disccache "github.com/braedonsaunders/ether/internal/disc/cache"
+	"github.com/braedonsaunders/ether/internal/diskroom"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/ramcache"
@@ -65,6 +66,8 @@ type Options struct {
 	// HotBufferBytes bounds decoded segments kept in memory across all
 	// sources (default 256 MiB).
 	HotBufferBytes int64
+	// DiskRoom bounds what waits for the cache disk. nil is a room of its own.
+	DiskRoom *diskroom.Room
 	// ReadAheadMin is the initial read-ahead window of a sequential reader
 	// (default 4 MiB). It grows with delivery up to ReadAheadMax
 	// (default 128 MiB), subject to the decoded cache budget.
@@ -241,7 +244,10 @@ type Engine struct {
 	opts       Options
 	log        *slog.Logger
 	hot        *hotBuffer
-	homes      *fileHomes    // cache namespaces holding each posted file (shared_homes.go)
+	homes      *fileHomes // cache namespaces holding each posted file (shared_homes.go)
+	diskRoom   *diskroom.Room
+	diskTurns  *diskTurns
+	disk       *diskWait     // how long players wait for the cache disk
 	hedgeDelay time.Duration // bounded live wait on an existing speculative flight
 
 	// testHook, set only by tests, runs at the points named by hookPoint.
@@ -261,8 +267,6 @@ type Engine struct {
 	articleFlights map[articleRef][]articleFlight
 	persisting     map[persistKey]*persisting
 	cacheWriters   map[string]int
-	persistBytes   int64         // decoded bytes charged to active disk writes, guarded by mu
-	persistRoom    chan struct{} // closed when a writer releases its charge, guarded by mu
 	clearingDisk   map[string]chan struct{}
 	wg             sync.WaitGroup // fetch and persistence work
 	memoryDone     chan struct{}  // lifetime of the cache trim loop
@@ -277,6 +281,7 @@ type Engine struct {
 	playAhead   atomic.Int64 // time.Duration of playback read-ahead; 0 = off
 	prefixOn    atomic.Bool  // Options.ArticlePrefix, changeable while running
 	playSources sync.Map     // *source -> struct{}: sources running a playback read-ahead loop
+	openings    atomic.Int32 // articles on their way that a title needs to open
 	sources     sync.Map     // *source -> struct{}: open sources (fair share of connections)
 
 	// Live fetch parallelism (Options.ReadAheadParallel, ReadParallel,
@@ -358,6 +363,10 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 	}
 	opts = opts.withDefaults()
 	ctx, cancel := context.WithCancel(context.Background())
+	room := opts.DiskRoom
+	if room == nil {
+		room = diskroom.New(logger)
+	}
 	e := &Engine{
 		repairGate:    make(chan struct{}, 1),
 		repairPersist: make(chan struct{}, 1),
@@ -370,6 +379,7 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 		hot:           newHotBuffer(opts.HotBufferBytes),
 		homes:         newFileHomes(opts.FileHomesDir, releaseCachedFunc(cache), logger.With("component", "stream")),
 		hedgeDelay:    liveHedgeDelay,
+		diskRoom:      room,
 		ctx:           ctx,
 		cancel:        cancel,
 		releases:      map[string]*list.Element{},
@@ -377,10 +387,16 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 		flights:       map[flightKey]*flight{},
 		persisting:    map[persistKey]*persisting{},
 		cacheWriters:  map[string]int{},
-		persistRoom:   make(chan struct{}),
+		diskTurns:     newDiskTurns(),
 		clearingDisk:  map[string]chan struct{}{},
 		discLayouts:   disccache.New(opts.DiscLayoutCacheDir, 256<<20),
 	}
+	e.disk = newDiskWait(func() {
+		e.playSources.Range(func(k, _ any) bool {
+			k.(*source).kickPlayAhead()
+			return true
+		})
+	})
 	e.hot.extended = opts.MemoryCache
 	e.playAhead.Store(int64(max(opts.PlaybackReadAhead, 0)))
 	e.UpdateArticlePrefix(opts.ArticlePrefix)

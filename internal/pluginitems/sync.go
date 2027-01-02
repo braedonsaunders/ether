@@ -16,6 +16,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -387,6 +388,9 @@ func (s *Service) SyncKind(ctx context.Context, pluginID, kindKey string, opts S
 		return SyncResult{}, nil
 	}
 
+	if own, err := s.own(ctx, rec.LibraryID); own || err != nil {
+		return SyncResult{}, err
+	}
 	caller := opts.Caller
 	if caller == nil {
 		s.workersMu.Lock()
@@ -1206,23 +1210,10 @@ func (s *Service) writeMissedWalks(ctx context.Context, pluginID, kindKey string
 }
 
 func (s *Service) missedWalkIDs(ctx context.Context, pluginID, kindKey, after string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	return rowset.Values[string](s.db.QueryContext(ctx, `
 SELECT external_id FROM plugin_items
 WHERE plugin_id = ? AND kind_key = ? AND external_id > ? AND missed_walks <> 0
-ORDER BY external_id LIMIT ?`, pluginID, kindKey, after, upsertChunkSize)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+ORDER BY external_id LIMIT ?`, pluginID, kindKey, after, upsertChunkSize))
 }
 
 // walkBrowseTreeStream walks /ether/v1/kinds/{kind}/browse starting at the root level

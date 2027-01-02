@@ -2,6 +2,7 @@ package plex
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"strconv"
 	"sync"
@@ -66,7 +67,8 @@ type transcodeEntry struct {
 	caps        frontend.ClientCaps
 	opts        frontend.DecideOptions
 	offset      time.Duration
-	started     bool // StartHLS ran
+	started     bool      // StartHLS ran
+	openedAt    time.Time // when a player opened this session, zero if unknown
 	updatedAt   time.Time
 	// manifestIP/manifestAt: the client address and time an authenticated
 	// start.mpd last received this session's manifest (see
@@ -118,10 +120,10 @@ func newTranscodeTable() *transcodeTable {
 	return &transcodeTable{table: frontend.NewBindingTable[playRequest](), stopped: map[string]stoppedTranscode{}}
 }
 func (e *transcodeEntry) binding() *frontend.Binding[playRequest] {
-	return &frontend.Binding[playRequest]{ID: e.id, LocalOnly: e.localOnly, StreamToken: e.streamToken, PlayID: e.playID, PlaybackID: e.playbackID, UserID: e.userID, ClientID: e.clientID, Key: e.key, Requested: e.requested, Decision: e.decision, Info: e.info, Subtitle: e.subtitle, Caps: e.caps, Opts: e.opts, Offset: e.offset, Started: e.started, UpdatedAt: e.updatedAt, FailKey: e.failKey, FailErr: e.failErr, FailedAt: e.failedAt, ManifestIP: e.manifestIP, ManifestAt: e.manifestAt}
+	return &frontend.Binding[playRequest]{ID: e.id, LocalOnly: e.localOnly, StreamToken: e.streamToken, PlayID: e.playID, PlaybackID: e.playbackID, UserID: e.userID, ClientID: e.clientID, Key: e.key, Requested: e.requested, Decision: e.decision, Info: e.info, Subtitle: e.subtitle, Caps: e.caps, Opts: e.opts, Offset: e.offset, Started: e.started, OpenedAt: e.openedAt, UpdatedAt: e.updatedAt, FailKey: e.failKey, FailErr: e.failErr, FailedAt: e.failedAt, ManifestIP: e.manifestIP, ManifestAt: e.manifestAt}
 }
 func plexBinding(b *frontend.Binding[playRequest]) *transcodeEntry {
-	return &transcodeEntry{id: b.ID, localOnly: b.LocalOnly, streamToken: b.StreamToken, playID: b.PlayID, playbackID: b.PlaybackID, userID: b.UserID, clientID: b.ClientID, key: b.Key, requested: b.Requested, decision: b.Decision, info: b.Info, subtitle: b.Subtitle, caps: b.Caps, opts: b.Opts, offset: b.Offset, started: b.Started, updatedAt: b.UpdatedAt, failKey: b.FailKey, failErr: b.FailErr, failedAt: b.FailedAt, manifestIP: b.ManifestIP, manifestAt: b.ManifestAt}
+	return &transcodeEntry{id: b.ID, localOnly: b.LocalOnly, streamToken: b.StreamToken, playID: b.PlayID, playbackID: b.PlaybackID, userID: b.UserID, clientID: b.ClientID, key: b.Key, requested: b.Requested, decision: b.Decision, info: b.Info, subtitle: b.Subtitle, caps: b.Caps, opts: b.Opts, offset: b.Offset, started: b.Started, openedAt: b.OpenedAt, updatedAt: b.UpdatedAt, failKey: b.FailKey, failErr: b.FailErr, failedAt: b.FailedAt, manifestIP: b.ManifestIP, manifestAt: b.ManifestAt}
 }
 func (t *transcodeTable) put(e *transcodeEntry) {
 	b := e.binding()
@@ -174,6 +176,30 @@ func (t *transcodeTable) takeFailure(id string, userID int64, key frontend.Ratin
 		return nil, false
 	}
 	return e.FailErr, true
+}
+
+// refusedAttempt is the remembered refusal for a file that is asked for without the
+// attempt's name. A later press that was accepted is what the app asks for then.
+func (t *transcodeTable) refusedAttempt(ids []string, userID int64, key frontend.RatingKey, now time.Time) error {
+	var refused error
+	var refusedAt, acceptedAt time.Time
+	for _, id := range ids {
+		e, ok := t.table.Get(id)
+		if !ok || e.UserID != userID {
+			continue
+		}
+		if err, failed := t.takeFailure(id, userID, key, now); failed {
+			if !e.FailedAt.Before(refusedAt) {
+				refused, refusedAt = err, e.FailedAt
+			}
+		} else if e.Key == key && e.FailErr == nil && e.UpdatedAt.After(acceptedAt) {
+			acceptedAt = e.UpdatedAt
+		}
+	}
+	if acceptedAt.After(refusedAt) || errors.Is(refused, frontend.ErrPrepareSlow) || errors.Is(refused, frontend.ErrPreparing) || errors.Is(refused, frontend.ErrJobsBusy) {
+		return nil
+	}
+	return refused
 }
 func (t *transcodeTable) touch(id string, now time.Time) { t.table.Touch(id, now) }
 func (t *transcodeTable) remove(id string)               { t.table.Remove(id) }

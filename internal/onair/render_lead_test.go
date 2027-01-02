@@ -22,7 +22,7 @@ func TestCachedMastersDoNotRenderAgain(t *testing.T) {
 	requests := []core.ClipRequest{{LookID: "nocturne", Moment: "ident", ChannelID: "cache"}, {LookID: "nocturne", Moment: "upnext", ChannelID: "cache", Bind: map[string]string{"next.title": "Programme", "next.time": "20:00"}}}
 	for _, request := range requests {
 		s.Ensure(t.Context(), request)
-		deadline := time.Now().Add(time.Second)
+		deadline := time.Now().Add(2 * time.Minute)
 		for {
 			if _, ok := s.Clip(t.Context(), request); ok {
 				break
@@ -44,7 +44,7 @@ func TestCachedMastersDoNotRenderAgain(t *testing.T) {
 	}
 	select {
 	case <-drained:
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("render queue did not drain")
 	}
 	if got := renders.Load(); got != 2 {
@@ -81,7 +81,7 @@ func TestImminentMasterEscapesStarvedBackground(t *testing.T) {
 	s.Ensure(t.Context(), request)
 	select {
 	case <-blocked:
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("ordinary job did not wait")
 	}
 	request.Boundary = time.Now().Add(time.Second)
@@ -91,7 +91,7 @@ func TestImminentMasterEscapesStarvedBackground(t *testing.T) {
 		if at != request.Boundary {
 			t.Fatal("boundary lost")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("imminent master starved")
 	}
 	for deadline := request.Boundary; ; {

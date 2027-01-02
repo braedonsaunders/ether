@@ -103,15 +103,15 @@ func TestPickTitledLandscape(t *testing.T) {
 		}
 	})
 
-	t.Run("accepts untagged provider thumb when no language-tagged candidate exists", func(t *testing.T) {
+	t.Run("leaves an untagged provider thumb, which carries no title", func(t *testing.T) {
 		images := &core.ArtworkImages{
 			Thumbs: []core.ArtworkImageFile{
 				{FilePath: "https://assets.fanart.tv/fanart/movies/1/moviethumb/universal.jpg", Width: 1000, Height: 562, ISO639: ""},
 			},
 		}
 		path, lang := PickTitledLandscape("fr-FR", images, nil)
-		if path != "https://assets.fanart.tv/fanart/movies/1/moviethumb/universal.jpg" || lang != "" {
-			t.Fatalf("got (%q, %q), want universal thumb", path, lang)
+		if path != "" || lang != "" {
+			t.Fatalf("got (%q, %q), want empty", path, lang)
 		}
 	})
 }

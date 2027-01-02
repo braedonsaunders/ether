@@ -227,7 +227,7 @@ func TestMediaRequiresBoundLiveDeviceGrant(t *testing.T) {
 	r.Header.Set("X-Silo-Device-Id", "tv")
 	w := httptest.NewRecorder()
 	inst.Handler().ServeHTTP(w, r)
-	if w.Code != http.StatusUnauthorized {
+	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("missing device resolver: %d", w.Code)
 	}
 	inst, err = (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: identity, Sessions: sessions})
@@ -452,6 +452,20 @@ func TestPlaybackUsesScopedBroker(t *testing.T) {
 	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "2" || !strings.Contains(w.Body.String(), "transcode_capacity") {
 		t.Fatalf("open capacity: %d %v %s", w.Code, w.Header(), w.Body.String())
 	}
+	for _, stage := range []string{"plan", "open"} {
+		planErr, openErr = nil, nil
+		if stage == "plan" {
+			planErr = &core.ViewerStreamLimitError{Viewer: "fixture", Limit: 1, InUse: 1}
+		} else {
+			openErr = &core.ViewerStreamLimitError{Viewer: "fixture", Limit: 1, InUse: 1}
+		}
+		w := call("POST", "/api/v2/playback/start", `{"protocol_version":3,"file_id":"101","profile_id":"7","installation_id":"install","playback_attempt_id":"limit-`+stage+`"}`)
+		if w.Code != http.StatusTooManyRequests || w.Header().Get("Content-Type") != "application/problem+json" ||
+			w.Header().Get("X-Ether-Media-Error") != frontend.PlaybackCapacityCode ||
+			!strings.Contains(w.Body.String(), "Too many streams are playing right now. Stop one to watch this.") {
+			t.Errorf("Silo %s viewer limit: %d %v %s", stage, w.Code, w.Header(), w.Body.String())
+		}
+	}
 	openErr = nil
 	planErr = errors.New("exact release unavailable")
 	w = call("POST", "/api/v2/playback/start", `{"protocol_version":3,"file_id":"101","profile_id":"7","installation_id":"install","playback_attempt_id":"another"}`)
@@ -516,6 +530,18 @@ func TestOnNowChannelStartsLivePlayback(t *testing.T) {
 }
 
 func TestOnNowLiveCardFullAppleTVSequence(t *testing.T) {
+	testAppleTVLiveStop(t, false, false)
+}
+
+func TestAppleTVLiveStopWithFinalSample(t *testing.T) {
+	testAppleTVLiveStop(t, true, false)
+}
+
+func TestAppleTVLiveProgressWithoutPlan(t *testing.T) {
+	testAppleTVLiveStop(t, true, true)
+}
+
+func testAppleTVLiveStop(t *testing.T, finalSample, missingPlan bool) {
 	viewer := &frontend.Viewer{ID: 7}
 	channelID, err := ids.StringGUID(ids.Channel, "news")
 	if err != nil {
@@ -533,6 +559,7 @@ func TestOnNowLiveCardFullAppleTVSequence(t *testing.T) {
 	var format frontend.StreamFormat
 	var stopped string
 	var reported frontend.Timeline
+	var active bool
 
 	exp := frontendtest.Experience{
 		RowsFunc: func(context.Context, frontend.RowRequest) ([]frontend.Row, error) {
@@ -577,6 +604,12 @@ func TestOnNowLiveCardFullAppleTVSequence(t *testing.T) {
 		},
 	}
 	sessions := testScopedMedia{frontendtest.Sessions{
+		SessionsFunc: func(context.Context, frontend.SessionAccess) ([]frontend.Session, error) {
+			if !active || stopped != "" {
+				return nil, nil
+			}
+			return []frontend.Session{{ID: sessionID, Protocol: "silo", ViewerID: viewer.ID, Device: frontend.Device{ID: "tv"}, Channel: "news"}}, nil
+		},
 		PlanFunc: func(_ context.Context, r frontend.PlanRequest) (frontend.PlayPlan, error) {
 			if r.Item != 0 || r.Channel != "news" || r.Protocol != "silo" || r.Intent.AllowTranscoding == nil || !*r.Intent.AllowTranscoding {
 				t.Fatalf("unexpected live plan request: %+v", r)
@@ -596,7 +629,17 @@ func TestOnNowLiveCardFullAppleTVSequence(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-VERSION:3\n"))
 		},
+		// The broker has no progress receipts for a live channel.
+		ReportSampleFunc: func(context.Context, frontend.SessionAccess, string, frontend.ProgressSample) (frontend.ReportOutcome, error) {
+			if stopped == sessionID {
+				return "", frontend.ErrNotFound
+			}
+			return "", frontend.ErrNotAvailable
+		},
 		ReportFunc: func(_ context.Context, _ frontend.SessionAccess, _ string, tl frontend.Timeline) error {
+			if tl.Sequence < reported.Sequence {
+				return frontend.ErrStaleLiveReport
+			}
 			reported = tl
 			return nil
 		},
@@ -626,6 +669,7 @@ func TestOnNowLiveCardFullAppleTVSequence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	deviceID := "tv"
 	call := func(method, path, body string) *httptest.ResponseRecorder {
 		var reader *strings.Reader
 		if body != "" {
@@ -635,7 +679,7 @@ func TestOnNowLiveCardFullAppleTVSequence(t *testing.T) {
 		}
 		r := httptest.NewRequest(method, path, reader)
 		r.Header.Set("Authorization", "Bearer grant")
-		r.Header.Set("X-Silo-Device-Id", "tv")
+		r.Header.Set("X-Silo-Device-Id", deviceID)
 		w := httptest.NewRecorder()
 		inst.Handler().ServeHTTP(w, r)
 		return w
@@ -811,13 +855,51 @@ func TestOnNowLiveCardFullAppleTVSequence(t *testing.T) {
 	if hlsRes.Code != http.StatusOK || !strings.Contains(hlsRes.Body.String(), "#EXTM3U") {
 		t.Fatalf("hls master: %d %s", hlsRes.Code, hlsRes.Body.String())
 	}
+	active = true
+	if missingPlan {
+		inst.(*instance).forgetPlaybackPlan(sessionID, frontend.SessionAccess{Viewer: viewer, Device: frontend.Device{ID: "tv"}})
+		deviceID = "other"
+		wrong := call("DELETE", "/api/v2/playback/"+sessionID, `{"installation_id":"`+capDoc.InstallationID+`","stop_id":"other","sequence":1,"position":5,"is_paused":false}`)
+		if wrong.Code == 200 || stopped != "" {
+			t.Fatal("another device stopped the channel")
+		}
+		deviceID = "tv"
+	}
 	progRes := call("POST", "/api/v2/playback/"+sessionID+"/progress", `{"installation_id":"`+capDoc.InstallationID+`","sequence":1,"position":5,"is_paused":false}`)
 	if progRes.Code != http.StatusOK || reported.Sequence != 1 {
-		t.Fatalf("live progress: %d %s", progRes.Code, progRes.Body.String())
+		t.Errorf("live progress: %d %s", progRes.Code, progRes.Body.String())
 	}
-	stopRes := call("DELETE", "/api/v2/playback/"+sessionID, `{"installation_id":"`+capDoc.InstallationID+`","stop_id":"stop-live-1"}`)
+	progress := "/api/v2/playback/" + sessionID + "/progress"
+	second := call("POST", progress, `{"installation_id":"`+capDoc.InstallationID+`","sequence":2,"position":6,"is_paused":false}`)
+	if second.Code != 200 || reported.Sequence != 2 {
+		t.Errorf("second live progress: %d %s", second.Code, second.Body)
+	}
+	late := call("POST", progress, `{"installation_id":"`+capDoc.InstallationID+`","sequence":1,"position":5,"is_paused":false}`)
+	if late.Code != 200 || !strings.Contains(late.Body.String(), `"outcome":"stale_sample"`) || strings.Contains(late.Body.String(), "accepted") {
+		t.Errorf("late live progress: %d %s", late.Code, late.Body)
+	}
+	body := `{"installation_id":"` + capDoc.InstallationID + `","stop_id":"stop-live-1"`
+	if finalSample {
+		body += `,"sequence":3,"position":6,"is_paused":true`
+	}
+	stopRes := call("DELETE", "/api/v2/playback/"+sessionID, body+"}")
 	if stopRes.Code != http.StatusOK || stopped != sessionID {
 		t.Fatalf("live stop: %d %s", stopRes.Code, stopRes.Body.String())
+	}
+
+	if finalSample {
+		retry := call("DELETE", "/api/v2/playback/"+sessionID, body+"}")
+		if retry.Code != 200 || retry.Body.String() != stopRes.Body.String() {
+			t.Fatalf("repeat live stop: %d %s", retry.Code, retry.Body.String())
+		}
+		if changed := call("DELETE", "/api/v2/playback/"+sessionID, strings.Replace(body, "stop-live-1", "different", 1)+"}"); changed.Code == 200 {
+			t.Fatal("another command reused the receipt")
+		}
+		deviceID = "other"
+		if other := call("DELETE", "/api/v2/playback/"+sessionID, body+"}"); other.Code == 200 {
+			t.Fatal("another device reused the receipt")
+		}
+		deviceID = "tv"
 	}
 
 	// 10. Restricted/unknown channel returns v2 problem+json 404 (never Go's raw "404 page not found\n").

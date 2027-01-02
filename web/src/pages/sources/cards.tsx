@@ -5,7 +5,7 @@ import { DragHandle, type DragHandleProps } from "../../components/Sortable";
 import { Drawer } from "../../components/Drawer";
 import { t } from "../../i18n";
 import { usenetProblem } from "../../lib/health";
-import type { DebridKind, DebridKindInfo } from "../../lib/types";
+import type { DebridKind, DebridKindInfo, DebridProviderStatus } from "../../lib/types";
 import { addableKinds, debridBlurb, useDebridKinds } from "./debrid-kinds";
 import { StremioMark, debridMark } from "./marks";
 
@@ -50,10 +50,17 @@ function SourceMark({
 }
 
 /** Plain-language reason a debrid account will not be used, or null when it is fine. */
-export function debridFix(enabled: boolean, state: string | undefined): string | null {
+export function debridFix(
+  enabled: boolean,
+  account?: Pick<DebridProviderStatus, "state" | "authReason" | "name">,
+): string | null {
   if (!enabled) return t("This account is off, so Ether skips it. Turn it on to use it.");
-  switch (state) {
+  switch (account?.state) {
     case "auth_failed":
+      if (account.authReason === "plan")
+        return t("Renew or upgrade your plan with {name}. Nothing needs changing in Ether.", {
+          name: account.name,
+        });
       return t("The API key was rejected. Open this account and paste a new key from the service.");
     case "backoff":
       return t(

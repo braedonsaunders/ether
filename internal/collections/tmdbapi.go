@@ -44,6 +44,7 @@ type tmdbItem struct {
 	VoteAverage      float64  `json:"vote_average"`
 	VoteCount        int      `json:"vote_count"`
 	Adult            bool     `json:"adult"`
+	Softcore         *bool    `json:"softcore"`
 	// Person credits.
 	Character  string `json:"character"`
 	Job        string `json:"job"`
@@ -60,6 +61,10 @@ type tmdbPage struct {
 // tmdbAPI wraps TMDB with typed helpers, a genre map and conversion to
 // catalogue titles.
 type tmdbAPI struct {
+	policy interface {
+		IncludeErotic() bool
+		TMDBHidden(context.Context, core.RatingKey, bool, *bool) bool
+	}
 	c   TMDB
 	now func() time.Time
 
@@ -87,7 +92,22 @@ func (a *tmdbAPI) get(ctx context.Context, path string, q url.Values, out any) e
 	if !a.configured() {
 		return errNoTMDB
 	}
+	if strings.HasPrefix(path, "/discover/") || path == "/search/movie" || path == "/search/tv" {
+		q.Set("include_adult", "false")
+		q.Set("include_softcore", strconv.FormatBool(a.policy != nil && a.policy.IncludeErotic()))
+	}
 	return a.c.GetJSON(ctx, path, q, out)
+}
+
+func (a *tmdbAPI) hidden(ctx context.Context, it tmdbItem, kind string) bool {
+	if a.policy == nil {
+		return it.Adult || it.Softcore != nil && *it.Softcore
+	}
+	key := core.MovieKey(it.ID)
+	if kind == "tv" {
+		key = core.ShowKey(it.ID)
+	}
+	return a.policy.TMDBHidden(ctx, key, it.Adult, it.Softcore)
 }
 
 func (a *tmdbAPI) genreMap(ctx context.Context, kind string) map[int]string {
@@ -141,7 +161,7 @@ func (a *tmdbAPI) toTitle(ctx context.Context, it tmdbItem, kind string) (core.T
 	if mt == "" {
 		mt = kind
 	}
-	if it.ID <= 0 || it.Adult {
+	if it.ID <= 0 || a.hidden(ctx, it, mt) {
 		return core.Title{}, false
 	}
 	var t core.Title
@@ -250,9 +270,6 @@ func (a *tmdbAPI) discoverPages(ctx context.Context, kind string, params url.Val
 		for k, v := range params {
 			q[k] = append([]string(nil), v...)
 		}
-		if q.Get("include_adult") == "" {
-			q.Set("include_adult", "false")
-		}
 		q.Set("page", strconv.Itoa(page))
 		var res tmdbPage
 		if err := a.get(ctx, "/discover/"+kind, q, &res); err != nil {
@@ -267,7 +284,11 @@ func (a *tmdbAPI) discoverPages(ctx context.Context, kind string, params url.Val
 				out = append(out, t)
 			}
 		}
-		if page >= res.TotalPages || (want > 0 && len(out) >= want) {
+		if page >= res.TotalPages {
+			total = len(out)
+			break
+		}
+		if want > 0 && len(out) >= want {
 			break
 		}
 	}
@@ -387,6 +408,9 @@ func (a *tmdbAPI) search(ctx context.Context, kind, q string) ([]core.LookupResu
 			lr.ImagePath = r.ProfilePath
 			var known []string
 			for _, k := range r.KnownFor {
+				if a.hidden(ctx, k, k.MediaType) {
+					continue
+				}
 				if n := firstNonEmpty(k.Title, k.Name); n != "" && len(known) < 3 {
 					known = append(known, n)
 				}

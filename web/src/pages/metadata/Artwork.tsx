@@ -81,6 +81,7 @@ import {
   type Overlays,
   type StudioPreset,
   type StyleRule,
+  wideCardSettings,
 } from "./model";
 import { PosterCanvas, type PreviewMode } from "./PosterCanvas";
 import { PosterFolder } from "./PosterFolder";
@@ -649,10 +650,7 @@ export function ArtworkSettings() {
       ? explanationURL(preview, subject.key, previewUser, lang, nonce, {
           library: activeScope.library || undefined,
           client: activeScope.client || undefined,
-          aspect:
-            landscapeFormat || (format === "poster" && preview.canvas?.landscapeLook)
-              ? "landscape"
-              : undefined,
+          aspect: landscapeFormat ? "landscape" : undefined,
         })
       : null;
 
@@ -793,7 +791,9 @@ export function ArtworkSettings() {
     title ? 1 + alternatives.length : (samples.data ?? []).length || 1,
   );
 
-  const layers = listPosterLayers(draft);
+  // The backdrop of a design with a wide card is that card, and is edited as one.
+  const wideCard = format === "backdrop" && Boolean(draft.canvas?.landscapeLook);
+  const layers = listPosterLayers(draft, wideCard);
   const effectiveSelectedId =
     selectedId && layers.some((layer) => layer.id === selectedId) ? selectedId : null;
 
@@ -876,7 +876,7 @@ export function ArtworkSettings() {
   };
 
   const handleDeleteLayer = (id: string) => {
-    commitDraft(removePosterElement(draft, id));
+    commitDraft(removePosterElement(draft, id, wideCard));
     if (effectiveSelectedId === id) setSelectedId(null);
   };
 
@@ -1612,7 +1612,7 @@ export function ArtworkSettings() {
                 {leftTab === "add" ? (
                   <div className="app-scroll min-h-0 flex-1 overflow-y-auto p-3">
                     <ElementPalette
-                      settings={draft}
+                      settings={wideCard ? wideCardSettings(draft) : draft}
                       disabled={saving}
                       onAddElement={handleAddElement}
                       onSelectElement={(id) => {
@@ -1702,7 +1702,7 @@ export function ArtworkSettings() {
                       )}
                     </div>
                   ) : title && subject ? (
-                    mode === "single" && !landscapeFormat ? (
+                    mode === "single" && (!landscapeFormat || wideCard) ? (
                       <PosterEditorCanvas
                         key={subject.key}
                         title={subject}
@@ -1722,6 +1722,7 @@ export function ArtworkSettings() {
                         zoom={zoom}
                         onZoomChange={setZoom}
                         safeGuides={safeGuides}
+                        wide={wideCard}
                         disabled={saving}
                         onLayersMeasured={(layers, previews) => {
                           setMeasuredLayers(layers);
@@ -1872,8 +1873,13 @@ export function ArtworkSettings() {
                   explanation={explanationData}
                   explanationLoading={explanation.loading}
                   pluginBadgeSets={pluginBadgeSets}
+                  wide={wideCard}
                   disabled={saving}
-                  onChange={commitDraft}
+                  onChange={(next) => {
+                    if (next.canvas?.landscapeLook && !draft.canvas?.landscapeLook)
+                      chooseFormat("backdrop");
+                    commitDraft(next);
+                  }}
                   onSelect={(id) => {
                     setSelectedId(id);
                     if (id) setMode("single");
@@ -1910,6 +1916,7 @@ export function ArtworkSettings() {
             }
             setSelectedId(null);
             setImportFormat(null);
+            if (result.shape === "landscape") chooseFormat("backdrop");
           }}
         />
       ) : null}

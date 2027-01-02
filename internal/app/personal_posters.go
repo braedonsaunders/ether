@@ -119,6 +119,9 @@ func (a *App) personalStoredTitle(ctx context.Context, key core.RatingKey) (*cor
 	if !a.isPersonalLocalKey(key) {
 		return nil, core.ErrNotFound
 	}
+	if key.IsEventKey() {
+		return a.storedEventTitle(ctx, key)
+	}
 	svc := a.localMediaService()
 	if svc == nil {
 		return nil, core.ErrNotFound
@@ -212,6 +215,9 @@ func (a *App) authorizePersonalLibrary(ctx context.Context, viewer *core.User, l
 func (a *App) sharedPersonalArtworkItem(ctx context.Context, viewer *core.User, _ core.Device, key core.RatingKey) (*core.Title, error) {
 	if a == nil || viewer == nil || !a.isPersonalLocalKey(key) {
 		return nil, core.ErrUnauthorized
+	}
+	if key.IsEventKey() {
+		return a.eventTitle(ctx, viewer, key)
 	}
 	svc := a.localMediaService()
 	if svc == nil {

@@ -22,7 +22,7 @@ import (
 // Offline downloads (PMS Download Queue API). Each queue belongs to one
 // (user, client); items move deciding -> waiting -> processing ->
 // available as the title is resolved with caps.Download set and its
-// streams are copied to a temporary faststart MP4 by SessionRuntime.Downloads().
+// streams are copied to a temporary MP4 by SessionRuntime.Downloads().
 // Queue state is persisted asynchronously when a database is wired. Completed
 // files remain subject to the configured retention and disk budget.
 
@@ -674,7 +674,7 @@ func (s *Server) handleDownloadItemDecision(w http.ResponseWriter, r *http.Reque
 		if status != downloadDeciding && status != downloadError {
 			chosen.Container = "mp4"
 			chosen.Protocol = "http"
-			chosen.OptimizedForStreaming = model.Ptr(1)
+			chosen.OptimizedForStreaming = nil
 			if dur > 0 {
 				chosen.Duration = ms(dur)
 				md.Duration = chosen.Duration
@@ -699,7 +699,7 @@ func (s *Server) handleDownloadItemDecision(w http.ResponseWriter, r *http.Reque
 				part.Container = "mp4"
 				part.Key = ""
 				part.File = ""
-				part.OptimizedForStreaming = model.Ptr(true)
+				part.OptimizedForStreaming = nil
 				if size > 0 {
 					part.Size = size
 				} else {

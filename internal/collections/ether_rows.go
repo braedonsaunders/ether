@@ -531,9 +531,9 @@ func (s *Service) FilterEtherRow(ctx context.Context, sp core.CollectionSpec, vi
 				ec.titleMatches[r.text] = matches
 			}
 		case r.field == "watchProvider":
-			set, complete := s.publishedProviderSet(ctx, sp, index, r, index < len(rules), rules)
-			if !complete {
-				return nil, errIncompleteBuild
+			set, err := s.publishedProviderSet(ctx, sp, index, r, index < len(rules), rules)
+			if err != nil {
+				return nil, err
 			}
 			ec.providers[r] = set
 		case r.airDateRule():

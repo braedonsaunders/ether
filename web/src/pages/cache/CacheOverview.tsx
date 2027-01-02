@@ -125,7 +125,7 @@ export function CacheOverview({
             t("Released by cache retention"),
           ],
           [
-            t("Release library"),
+            t("Releases"),
             vault ? tn(vault.titles ?? vault.releases, "{count} title", "{count} titles") : "—",
             !vault
               ? "—"

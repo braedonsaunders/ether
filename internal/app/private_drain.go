@@ -13,6 +13,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/sessions"
 )
 
+var (
+	_ sessions.FullDistributedHLS = (*autoDistributedHLS)(nil)
+	_ sessions.FullDistributedHLS = (*clusterplayback.Runtime)(nil)
+)
+
 // autoDistributedHLS delegates broker calls dynamically to the active
 // auto-managed clusterplayback.Runtime so offload can activate and tear down
 // without restarting the broker. When dormant (p.getPlayback() == nil), all
@@ -61,6 +66,12 @@ func (d *autoDistributedHLS) StartDistributedHLS(ctx context.Context, viewerID i
 	return rt.StartDistributedHLS(ctx, viewerID, playID, rev, q)
 }
 
+func (d *autoDistributedHLS) EndContinuousStream(ctx context.Context, id string) {
+	if rt, ok := d.active().(frontend.ContinuousStreamEnder); ok {
+		rt.EndContinuousStream(ctx, id)
+	}
+}
+
 func (d *autoDistributedHLS) Session(id string) (core.HLSSession, bool) {
 	rt, ok := d.active().(sessions.DistributedHLS)
 	if !ok {
@@ -84,6 +95,11 @@ func (d *autoDistributedHLS) AbandonForLocalFallback(id string) {
 func (d *autoDistributedHLS) OwnsPublicSession(id string) bool {
 	rt, ok := d.active().(interface{ OwnsPublicSession(string) bool })
 	return ok && rt.OwnsPublicSession(id)
+}
+
+func (d *autoDistributedHLS) OwnsPlexExecution(id, playID string) bool {
+	rt, ok := d.active().(sessions.PlexExecutionOwner)
+	return ok && rt.OwnsPlexExecution(id, playID)
 }
 
 func (d *autoDistributedHLS) CheckDistributedHLSSource(viewerID int64, playID, rev string, q core.HLSRequest) error {
@@ -287,6 +303,11 @@ func (d *autoDistributedHLS) NeutralSessionCurrent(ctx context.Context, id strin
 	return ok && rt.NeutralSessionCurrent(ctx, id)
 }
 
+func (d *autoDistributedHLS) DistributedEnded(id string) bool {
+	rt, ok := d.active().(interface{ DistributedEnded(string) bool })
+	return ok && rt.DistributedEnded(id)
+}
+
 func (d *autoDistributedHLS) NeutralMediaCurrent(ctx context.Context, id string) bool {
 	rt, ok := d.active().(interface {
 		NeutralMediaCurrent(context.Context, string) bool
@@ -405,6 +426,7 @@ func (a *App) drainPrivate() {
 	}
 	a.draining.Store(true)
 	a.emitClusterNodeDraining("shutdown")
+	a.beginDoorDrain()
 	if remote, ok := a.brokerPlayback.(interface{ SetDraining(bool) }); ok {
 		remote.SetDraining(true)
 	}
@@ -412,6 +434,22 @@ func (a *App) drainPrivate() {
 		a.playback.SetDraining(true)
 	}
 	a.stepDownForShutdown()
+	handsOver := a.deployment.autoManaged && a.plays != nil && a.doorDrain.target != ""
+	if handsOver {
+		// Run and the private supervisor can both enter here. Share one
+		// deadline so the second call cannot add another drain interval.
+		if left := time.Until(a.doorDrain.until); left > 0 {
+			time.Sleep(left)
+		}
+	}
+	// The server that takes over watches through this one until the address
+	// has moved. Then Live TV ends here, and that server reads the channel.
+	if a.endLiveTV != nil {
+		a.endLiveTV()
+	}
+	if handsOver {
+		return
+	}
 	drainSeconds := a.deployment.settings.DrainSeconds
 	if a.deployment.autoManaged && drainSeconds <= 0 {
 		drainSeconds = 5
@@ -443,4 +481,17 @@ func (a *App) drainPrivate() {
 		case <-tick.C:
 		}
 	}
+}
+
+func (d *autoDistributedHLS) FilmOutput(ctx context.Context, id, playID string) (core.HLSRequest, int64, error) {
+	if rt, ok := d.active().(*clusterplayback.Runtime); ok {
+		return rt.FilmOutput(ctx, id, playID)
+	}
+	return core.HLSRequest{}, 0, core.ErrNotAvailable
+}
+func (d *autoDistributedHLS) SupersedeFilm(ctx context.Context, id, playID string, generation int64) error {
+	if rt, ok := d.active().(*clusterplayback.Runtime); ok {
+		return rt.SupersedeFilm(ctx, id, playID, generation)
+	}
+	return core.ErrNotAvailable
 }

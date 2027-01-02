@@ -11,7 +11,7 @@ import (
 func (i *instance) notInterestedCapability(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	allowed := i.host.Experience != nil
@@ -25,7 +25,7 @@ func (i *instance) notInterestedCapability(w http.ResponseWriter, r *http.Reques
 func (i *instance) notInterestedItem(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	if i.host.Experience == nil {

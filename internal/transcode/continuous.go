@@ -36,7 +36,9 @@ type RawFrame struct {
 	// ignore this metadata. It detects stale media across provider reconnects.
 	SourcePTS      time.Duration
 	SourcePTSValid bool
+	HeldPicture    bool   // a substitute for missing decoder output
 	RepeatVideo    bool   // encoder may repeat this picture at a lower input cadence
+	LeftOut        int64  // ticks the caller left out before this one; see continuousEncoder.PieceAt
 	Video          []byte // len = W*H*3/2
 	PCM            []byte // len = samples*Channels*2
 	videoBuffer    *rawVideoBuffer
@@ -44,6 +46,7 @@ type RawFrame struct {
 
 type DecoderRequest struct {
 	SessionID    string
+	Channel      string // as in EncoderRequest
 	InputURL     string // playback input or loopback-granted provider URL; never put on a command line raw
 	InputHeaders http.Header
 	Format       RawFormat // decoder scales, frame-rate converts and resamples to this
@@ -79,7 +82,11 @@ type DecoderRequest struct {
 	// LiveInputKey identifies the same channel input across grants and URL
 	// renewals. It scopes speed decisions when the probe lacks scan type.
 	LiveInputKey string
-	Loop         bool // repeat a local cached master seamlessly; incompatible with Live and URLs
+	// PicturesIn counts the starts of pictures this decoder's input has been given so far, false
+	// if nobody counts them. A picture that stays away while none goes in is the
+	// provider's.
+	PicturesIn func() (PictureCount, bool)
+	Loop       bool // repeat a local cached master seamlessly; incompatible with Live and URLs
 	// AudioIndex is the input's audio track to decode, counted among its
 	// audio streams (0 = first). Callers pick it by language.
 	AudioIndex int
@@ -91,6 +98,17 @@ type DecoderRequest struct {
 // The caller splices a replacement decoder into its existing output timeline.
 // PMT version bumps and unrelated elementary streams alone are not changes.
 var ErrInputChanged = errors.New("transcode: live input changed its streams")
+
+// PictureBackError is the ErrInputChanged of an input that sent sound without a
+// picture for a while and sends pictures again.
+type PictureBackError struct{ At int64 } // PictureCount.Anew
+
+func (PictureBackError) Error() string { return ErrInputChanged.Error() + ": the picture was away" }
+func (PictureBackError) Unwrap() error { return ErrInputChanged }
+
+// PictureCount is what an input has been given: pictures and the full ones among
+// them; and where it was stopped because its picture's time began anew, 0 if it was not.
+type PictureCount struct{ All, Full, Anew int64 }
 
 // Decoder yields frames already in Format, one per call, paced by the caller.
 // Next blocks until a frame is ready; it returns io.EOF at end of input, and
@@ -106,6 +124,7 @@ type Decoder interface {
 
 type EncoderRequest struct {
 	SessionID       string
+	Channel         string          // the channel, the same in all its encoders and decoders
 	Source          RawFormat       // what Write receives
 	Decision        core.Decision   // output codec, size, bitrate, audio; fixed for life; HW from HWAccel
 	ClientCaps      core.ClientCaps // viewer limits used for optional RTX VSR upscale headroom

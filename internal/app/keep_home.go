@@ -34,7 +34,7 @@ func keptTitle(ctx context.Context, key core.RatingKey, shown, cached func(conte
 
 // homeRules is what decides, besides its dates, when Keep searches for a film.
 func (a *App) homeRules(ctx context.Context, t *core.Title) (match.HomeRules, error) {
-	out := a.homeSettings()
+	out := a.homeRuleSettings()
 	pin, pinned := a.resolver.PinFor(t.Key)
 	out.Pinned = pinned && !pin.Fallback
 	var err error
@@ -57,7 +57,7 @@ func (a *App) fedNow(ctx context.Context, t *core.Title) (since time.Time, takes
 	return since, takes, nil
 }
 
-func (a *App) homeSettings() match.HomeRules {
+func (a *App) homeRuleSettings() match.HomeRules {
 	c := a.cfg.Read().Availability
 	return match.HomeRules{Mode: c.ModeFor("movie"), OffsetDays: c.HomeReleaseOffsetDays}
 }
@@ -80,7 +80,7 @@ func (a *App) homeWaitsAt(ctx context.Context, films []core.Title, now time.Time
 	if err != nil {
 		return nil, err
 	}
-	out, rules := map[core.RatingKey]keep.HomeWait{}, a.homeSettings()
+	out, rules := map[core.RatingKey]keep.HomeWait{}, a.homeRuleSettings()
 	for _, t := range films {
 		t.HomeReleased, t.HomeVideoReleased, t.HomeReleaseChecked = home[t.Key], video[t.Key], true
 		if f := match.SearchFrom(&t, rules, now); f.Out && !f.Search {

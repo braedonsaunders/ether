@@ -1091,7 +1091,7 @@ export function UsenetProviders({
             <SettingsRow
               title={t("Metered (block) account")}
               description={t(
-                "Ether only uses this account for throughput help when playback is about to stop.",
+                "Ether only uses this account for articles that the other accounts don't have.",
               )}
               control={
                 <Checkbox

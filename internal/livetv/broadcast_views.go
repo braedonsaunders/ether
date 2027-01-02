@@ -18,22 +18,29 @@ import (
 var errBroadcastFirstMediaPending = fmt.Errorf("broadcast still waiting for first media: %w", core.ErrNotAvailable)
 
 // awaitBroadcastCushion waits for playable media before returning a tune URL.
-// Handovers can gather a larger buffer while the previous rendition plays.
-func awaitBroadcastCushion(ctx context.Context, lease *broadcastLease, firstPlayable bool, minSegments int) error {
+// Handovers can gather a larger buffer while the previous rendition plays. An
+// Apple player gets a whole target: on a quarter second it starts late or not at all.
+func awaitBroadcastCushion(ctx context.Context, lease *broadcastLease, firstPlayable, apple bool, minSegments int) error {
 	index, err := lease.renditionOutput(false)
 	if err != nil {
 		return err
 	}
 	segment := broadcastSegment(lease)
 	targets := 0
+	cushion := time.Duration(0)
 	if !firstPlayable || core.LiveHandover(ctx) {
 		targets = 3
 		if lease.broadcast.pictureNow().quickStart {
 			targets = 2
 		}
+	} else if apple {
+		targets = 1
+	} else if minSegments > 1 {
+		cushion = openingLead(segment)
 	}
+	cushion = max(cushion, segment*time.Duration(targets))
 	firstLimit := max(12*time.Second, segment*4)
-	cushionLimit := max(3*time.Second, segment*time.Duration(targets)+2*time.Second)
+	cushionLimit := max(3*time.Second, cushion+2*time.Second)
 	if deadline, ok := ctx.Deadline(); ok {
 		avail := time.Until(deadline) - 500*time.Millisecond
 		firstLimit = min(firstLimit, avail)
@@ -61,10 +68,14 @@ func awaitBroadcastCushion(ctx context.Context, lease *broadcastLease, firstPlay
 			return core.ErrNotAvailable
 		}
 	}
-	if targets > 0 && cushionLimit > 0 {
+	if cushion > 0 && cushionLimit > 0 {
+		if deadline, ok := ctx.Deadline(); ok {
+			// A late first piece leaves less. A start is never given up over its cushion.
+			cushionLimit = min(cushionLimit, time.Until(deadline)-time.Second)
+		}
 		wait, cancel := context.WithTimeout(ctx, cushionLimit)
 		first := index.Since(-1, 1)
-		for len(first) > 0 && latest.Start.Add(latest.Duration).Sub(first[0].Start) < segment*time.Duration(targets) {
+		for len(first) > 0 && latest.Start.Add(latest.Duration).Sub(first[0].Start) < cushion {
 			next, err := index.Wait(wait, latest.Seq)
 			if err != nil {
 				break
@@ -90,6 +101,12 @@ func awaitBroadcastCushion(ctx context.Context, lease *broadcastLease, firstPlay
 	return err
 }
 
+// openingLead is what a player on a web page needs in hand to never run dry: it
+// spends a whole piece until the next one is finished and up to a second until it
+// looks for it, and two seconds are left for a slow answer. A provider's channel
+// comes in as fast as it is played, so what is missing at the start stays missing.
+func openingLead(segment time.Duration) time.Duration { return segment + 3*time.Second }
+
 // broadcastSegment is the target duration of the output a lease reads.
 func broadcastSegment(l *broadcastLease) time.Duration {
 	if l == nil || l.broadcast == nil || l.broadcast.segment <= 0 {
@@ -101,8 +118,9 @@ func broadcastSegment(l *broadcastLease) time.Duration {
 func (s *Service) broadcastSegments(ctx context.Context, ss *session) (transcode.SegmentIndex, error) {
 	ss.mu.Lock()
 	lease := ss.broadcast
+	parked := ss.parked()
 	ss.mu.Unlock()
-	if lease == nil {
+	if parked || lease == nil {
 		return nil, core.ErrNotAvailable
 	}
 	index, err := lease.output()
@@ -158,7 +176,7 @@ func (s *Service) broadcastSegments(ctx context.Context, ss *session) (transcode
 
 func (s *Service) ensureBroadcastRejoin(ss *session, stale *broadcastLease) <-chan struct{} {
 	ss.mu.Lock()
-	if ss.closed {
+	if ss.closed || ss.parked() {
 		ss.mu.Unlock()
 		return nil
 	}
@@ -169,7 +187,7 @@ func (s *Service) ensureBroadcastRejoin(ss *session, stale *broadcastLease) <-ch
 			return nil
 		}
 		ss.mu.Lock()
-		if ss.closed {
+		if ss.closed || ss.parked() {
 			ss.mu.Unlock()
 			return nil
 		}
@@ -256,7 +274,7 @@ func (s *Service) broadcastWindow(ctx context.Context, ss *session, r *http.Requ
 	var err error
 	if hls {
 		index, err = lease.output()
-		if err != nil {
+		if err != nil && ss.paused.parked.Load() == nil {
 			// What the viewer already has stays listed while the channel restarts.
 			s.ensureBroadcastRejoin(ss, lease)
 			index = nil
@@ -468,7 +486,13 @@ func (s *Service) serveBroadcastPlaylist(w http.ResponseWriter, r *http.Request,
 		fmt.Fprintf(&b, "#EXT-X-START:TIME-OFFSET=-%.3f,PRECISE=NO\n", offset)
 	}
 	if len(segments) > 0 && segments[0].span.number > 1 {
-		fmt.Fprintf(&b, "#EXT-X-DISCONTINUITY-SEQUENCE:%d\n", segments[0].span.number-1)
+		discontinuities := segments[0].span.number - 1
+		if ss.resumeDiscontinuity(sequence) {
+			discontinuities--
+			fmt.Fprintf(&b, "#EXT-X-DISCONTINUITY-SEQUENCE:%d\n#EXT-X-DISCONTINUITY\n", discontinuities)
+		} else {
+			fmt.Fprintf(&b, "#EXT-X-DISCONTINUITY-SEQUENCE:%d\n", discontinuities)
+		}
 	}
 	var span *deliverySpan
 	for _, seg := range segments {
@@ -506,6 +530,19 @@ func (s *Service) serveBroadcastInit(w http.ResponseWriter, r *http.Request, ss 
 		number = 1
 	}
 	span, err := s.deliveredSpan(r.Context(), ss, number)
+	ss.mu.Lock()
+	resumed := ss.paused.resumeCut != 0
+	ss.mu.Unlock()
+	if err != nil && resumed {
+		ss.delivery.mu.Lock()
+		current := ss.delivery.currentLocked()
+		ss.delivery.mu.Unlock()
+		if current != nil && number < current.number {
+			w.Header().Set("Cache-Control", "no-store")
+			current.serveInit(w, r)
+			return
+		}
+	}
 	if err != nil {
 		writeStreamError(w, err)
 		return
@@ -553,8 +590,12 @@ func (s *Service) serveBroadcastDASH(w http.ResponseWriter, r *http.Request, ss 
 		listed[i] = segment.Segment
 	}
 	minBufSec, windowSec, delaySec := s.broadcastDASHWindow(ss, lease, listed...)
+	early := ss.delivery.ahead(s.o.Now())
+	// Whoever joins a running channel starts this far behind the clock, and keeps in
+	// hand what was made ahead of it. The first viewer is held by the list's beginning.
+	delaySec += int(math.Ceil(early.Seconds()))
 	var b strings.Builder
-	fmt.Fprintf(&b, `<?xml version="1.0" encoding="utf-8"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" availabilityStartTime="%s" publishTime="%s" minimumUpdatePeriod="PT2S" minBufferTime="PT%dS" timeShiftBufferDepth="PT%dS" suggestedPresentationDelay="PT%dS">`, origin.UTC().Format(time.RFC3339Nano), s.o.Now().UTC().Format(time.RFC3339Nano), minBufSec, windowSec, delaySec)
+	fmt.Fprintf(&b, `<?xml version="1.0" encoding="utf-8"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011" availabilityStartTime="%s" publishTime="%s" minimumUpdatePeriod="PT1S" minBufferTime="PT%dS" timeShiftBufferDepth="PT%dS" suggestedPresentationDelay="PT%dS">`, origin.Add(-early).UTC().Format(time.RFC3339Nano), s.o.Now().UTC().Format(time.RFC3339Nano), minBufSec, windowSec, delaySec)
 	for len(segments) > 0 {
 		n := 1
 		for n < len(segments) && segments[n].span == segments[0].span {

@@ -15,7 +15,7 @@ func TestWarmFailureReplacement(t *testing.T) {
 	if err := h.m.ReplaceWarmSource(t.Context(), owner, movieKey, s.caps, old, 30*time.Second, time.Minute, core.ErrArticleMissing); err != nil {
 		t.Fatal(err)
 	}
-	if !h.resolver.isBad("A") || !h.m.titleReleaseRejected(t.Context(), movieKey, old) {
+	if !h.resolver.isBad("A") {
 		t.Fatal("failed source not rejected")
 	}
 	rp, err := h.m.ResumePoint(t.Context(), owner.ID, movieKey)

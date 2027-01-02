@@ -27,18 +27,6 @@ type viewingClock struct {
 	pending time.Duration // a small startup advance awaiting further motion
 }
 
-type outputViewingClock struct {
-	viewingClock
-	confirmedAt time.Time
-}
-
-func (v *outputViewingClock) observe(now time.Time, pos time.Duration, state string, credit bool) {
-	v.viewingClock.observe(now, pos, state, credit)
-	if v.confirmedAt.IsZero() && v.watched >= core.StartupSuccessProgress {
-		v.confirmedAt = now
-	}
-}
-
 // observeViewing keeps a playhead baseline while a player is trying to
 // start. Once its timeline confirms motion, the interval that showed the
 // first picture can count toward History.

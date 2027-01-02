@@ -1,5 +1,5 @@
-import { Badge, SettingsSection, buttonVariants } from "@braedonsaunders/appkit-ui";
-import { SettingsRow } from "../../components/SettingsRow";
+import { Badge, buttonVariants } from "@braedonsaunders/appkit-ui";
+import { Users } from "lucide-react";
 import { t } from "../../i18n";
 import { useAsync } from "../../lib/hooks";
 
@@ -67,50 +67,46 @@ export function WatchTogether({ token }: { token: string }) {
   const { data: info, error } = useAsync((signal) => load(token, signal), [], token);
   if (error || !info) return null;
   return (
-    <SettingsSection title={t("Watch together")}>
-      <SettingsRow
-        title={t("Jellyfin Web")}
-        description={t(
-          "Sign in with your Jellyfin details from Connect apps. Use SyncPlay to start or join a room, or open Watch Party in Silo.",
-        )}
-        control={
-          <a
-            className={buttonVariants({ variant: "default", size: "sm" })}
-            href={info.webUrl}
-            target="_blank"
-            rel="noreferrer"
-          >
-            {t("Open Jellyfin Web")}
-          </a>
-        }
-      />
-      <div className="space-y-2 px-5 py-4">
-        <h3 className="text-sm font-medium text-fg">{t("Open rooms")}</h3>
-        {info.rooms.length === 0 ? (
-          <p className="text-sm text-fg-muted">{t("No rooms are open right now.")}</p>
-        ) : (
-          <ul className="space-y-2">
-            {info.rooms.map((room, i) => (
-              <li
-                key={`${room.name}-${i}`}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border px-3 py-2 text-sm text-fg"
-              >
-                <span className="min-w-0 [overflow-wrap:anywhere] font-medium">
-                  {room.name || t("Watch party")}
-                </span>
-                <span className="flex items-center gap-2">
-                  <Badge variant={room.state === "playing" ? "success" : "secondary"}>
-                    {stateLabel(room.state)}
-                  </Badge>
-                  <span className="text-fg-muted">
-                    {t("{count} in the room", { count: Number(room.members) || 0 })}
-                  </span>
-                </span>
-              </li>
-            ))}
-          </ul>
-        )}
+    <section className="overflow-hidden rounded-xl border border-border bg-surface">
+      <div className="flex flex-wrap items-center gap-3 px-5 py-3.5">
+        <span aria-hidden className="grid size-7 shrink-0 place-items-center text-fg-muted">
+          <Users size={20} />
+        </span>
+        <div className="min-w-0 flex-[1_1_7rem]">
+          <h2 className="text-sm font-semibold text-fg">{t("Watch together")}</h2>
+          {info.rooms.length === 0 ? (
+            <p className="text-sm text-fg-muted">{t("No rooms open")}</p>
+          ) : null}
+        </div>
+        <a
+          className={buttonVariants({ variant: "outline", size: "sm" })}
+          href={info.webUrl}
+          target="_blank"
+          rel="noreferrer"
+        >
+          {t("Open Jellyfin Web")}
+        </a>
       </div>
-    </SettingsSection>
+      {info.rooms.length > 0 ? (
+        <ul className="divide-y divide-border border-t border-border">
+          {info.rooms.map((room, i) => (
+            <li
+              key={`${room.name}-${i}`}
+              className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-sm"
+            >
+              <span className="min-w-0 [overflow-wrap:anywhere]">
+                <span className="block font-medium text-fg">{room.name || t("Watch party")}</span>
+                <span className="block text-fg-muted">
+                  {t("{count} in the room", { count: Number(room.members) || 0 })}
+                </span>
+              </span>
+              <Badge variant={room.state === "playing" ? "success" : "secondary"}>
+                {stateLabel(room.state)}
+              </Badge>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </section>
   );
 }

@@ -13,7 +13,7 @@ func audioLanguageFit(stream core.StreamInfo, lang string) int {
 	if stream.Type != "audio" || stream.External || stream.ExternalURL != "" || stream.Index < 0 {
 		return 0
 	}
-	fit := langtag.BestStreamMatchRank(lang, stream.Language, stream.Title)
+	fit := langtag.BestStreamMatchRank(lang, stream.Language, langtag.AudioTitle(stream.Title))
 	if fit > langtag.RankNoMatch && langtag.TrackRole(stream.Title, stream.Commentary, stream.VisualImpaired) == langtag.RoleMain {
 		fit += langtag.RankExact
 	}

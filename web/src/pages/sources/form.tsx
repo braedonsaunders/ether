@@ -307,6 +307,7 @@ export function RecordDrawer({
   subtabs,
   tools,
   error,
+  errorContext,
   children,
 }: {
   summary?: ReactNode;
@@ -333,6 +334,7 @@ export function RecordDrawer({
   /** Extra footer controls on the left, e.g. a connection test. */
   tools?: ReactNode;
   error?: unknown;
+  errorContext?: string;
   children: ReactNode;
 }) {
   return (
@@ -378,7 +380,7 @@ export function RecordDrawer({
     >
       <div className="space-y-4">
         {summary}
-        {error ? <MutationError error={error} /> : null}
+        {error ? <MutationError error={error} context={errorContext} /> : null}
         {fileLocked ? (
           <p role="status" className="rounded-md border border-border px-3 py-2 text-sm">
             {lockNote ?? t("Set by the sources file")}

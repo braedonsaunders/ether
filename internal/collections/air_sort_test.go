@@ -40,7 +40,7 @@ func TestAirDateSorts(t *testing.T) {
 		{"latestSeasonPremiere", true, []core.RatingKey{2, 1, 3}}, {"latestSeasonPremiere", false, []core.RatingKey{1, 2, 3}},
 	} {
 		cs := []*cand{{e: &entry{key: 3, typ: core.TypeShow}}, {e: &entry{key: 2, typ: core.TypeShow}}, {e: &entry{key: 1, typ: core.TypeShow}}}
-		if err := s.loadAirDates(context.Background(), cs, tc.mode, now); err != nil {
+		if err := s.loadAirDates(context.Background(), airShows(cs), tc.mode, now); err != nil {
 			t.Fatal(err)
 		}
 		sortCands(cs, tc.mode, tc.desc, 0)

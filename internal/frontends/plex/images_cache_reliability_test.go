@@ -5,15 +5,97 @@ import (
 	"context"
 	"errors"
 	"image"
+	"image/color"
 	"image/png"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
+	"github.com/braedonsaunders/ether/internal/overlays"
+	"github.com/braedonsaunders/ether/internal/store"
 )
+
+type studioPosterSource func(context.Context, string, int) ([]byte, string, error)
+
+func (s studioPosterSource) Get(ctx context.Context, path string, width int) ([]byte, string, error) {
+	return s(ctx, path, width)
+}
+
+func TestDiscoveryPosterKeepsTheDrawingDuringProviderOutage(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	const textless = "/textless.jpg"
+	base := solidWideCardJPEG(t, 80, 120, color.RGBA{R: 160, A: 255})
+	plain := solidWideCardJPEG(t, 80, 120, color.RGBA{G: 160, A: 255})
+	private := solidWideCardJPEG(t, 80, 120, color.RGBA{B: 160, A: 255})
+	recovered, forbid := false, false
+	studio := overlays.New(store.OpenTest(t), overlays.Options{
+		MemoryCacheBytes: 8 << 20,
+		Images: studioPosterSource(func(ctx context.Context, path string, _ int) ([]byte, string, error) {
+			if forbid {
+				kitimages.MarkNoStore(ctx)
+				return private, "image/jpeg", nil
+			}
+			if path == textless {
+				return plain, "image/jpeg", nil
+			}
+			return base, "image/jpeg", nil
+		}),
+		Variants: func(context.Context, *core.Title, string) (overlays.Artwork, error) {
+			if !recovered {
+				return overlays.Artwork{}, errors.New("metadata service unavailable")
+			}
+			return overlays.Artwork{Posters: []overlays.Variant{{Path: textless}}}, nil
+		},
+	})
+	defer studio.Close()
+	if err := studio.SaveSettings(t.Context(), overlays.Settings{
+		Enabled: true, ArtworkMode: overlays.ArtworkModeTextlessOnly,
+		Layers: &overlays.DesignLayers{Border: &overlays.BorderLayer{Width: 12, Color: "#ffffff"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.srv.setDiscovery(&frontend.DiscoveryFeatures{
+		Overlays: studio,
+		PrepareArtworkFn: func(_ context.Context, _ *core.User, title *core.Title, _ string) (*core.Title, string, error) {
+			return title, "v1", nil
+		},
+		RenderArtworkFn: func(ctx context.Context, viewer *core.User, title *core.Title, _, lang string, width int) ([]byte, string, error) {
+			return studio.PosterSized(ctx, viewer, title, lang, width)
+		},
+	})
+	path := "/library/metadata/" + fightClub.Key.String() + "/discoveryPoster/v1?kind=poster"
+	first := f.get(t, path)
+	again := f.get(t, path, "If-None-Match", kitimages.ETag(first.Body.Bytes(), first.Header().Get("Content-Type")))
+	for _, w := range []*httptest.ResponseRecorder{first, again} {
+		if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "private, no-store" || w.Header().Get("ETag") != "" {
+			t.Fatalf("fallback response: %d %v", w.Code, w.Header())
+		}
+	}
+	if stats := studio.CacheStats(); stats.Renders != 1 || stats.MemoryHits != 1 || !bytes.Equal(first.Body.Bytes(), again.Body.Bytes()) {
+		t.Errorf("outage should reuse one drawing: %+v", stats)
+	}
+	recovered = true
+	current := f.get(t, path)
+	if current.Code != http.StatusOK || current.Header().Get("Cache-Control") != kitimages.Revalidate ||
+		bytes.Equal(current.Body.Bytes(), first.Body.Bytes()) || studio.CacheStats().Renders != 2 {
+		t.Errorf("recovery should draw new artwork: %d %v %+v", current.Code, current.Header(), studio.CacheStats())
+	}
+	recovered, forbid = false, true
+	before := studio.CacheStats()
+	privateResponse := f.get(t, path)
+	after := studio.CacheStats()
+	if privateResponse.Code != http.StatusOK || privateResponse.Header().Get("Cache-Control") != "private, no-store" ||
+		bytes.Equal(privateResponse.Body.Bytes(), current.Body.Bytes()) || after.Renders != before.Renders || after.MemoryEntries != before.MemoryEntries {
+		t.Errorf("source forbids caching: %d %v, before %+v, after %+v", privateResponse.Code, privateResponse.Header(), before, after)
+	}
+}
 
 type stubStoredArtworkCatalog struct {
 	frontend.Catalog

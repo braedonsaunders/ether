@@ -40,8 +40,6 @@ import (
 var ErrNoSeason = errors.New("keep: the title has no season to search")
 
 const (
-	// seasonStep is the keep version that adds the two tables.
-	seasonStep = 31
 	// seasonRest is how long a season is not searched again.
 	seasonRest = 10 * time.Minute
 	// seasonDeadline covers the search (its own 30 s), the account reading,
@@ -195,7 +193,7 @@ func (s Service) SeasonCandidates(ctx context.Context, p Principal, key core.Rat
 	}
 	var out SeasonCandidates
 	err := s.Store.snapshot(ctx, func(st *Store) error {
-		if ok, err := st.applied(ctx, "keep", seasonStep); err != nil || !ok {
+		if ok, err := st.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 			return cmp.Or(err, ErrPending)
 		}
 		k, err := st.Find(ctx, key, ScopeTitle, AutoSlot)
@@ -221,7 +219,7 @@ func (s Service) SearchSeason(ctx context.Context, p Principal, key core.RatingK
 	}
 	var k Keep
 	err := s.Store.snapshot(ctx, func(st *Store) error {
-		if ok, err := st.applied(ctx, "keep", 22, seasonStep); err != nil || !ok {
+		if ok, err := st.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 			return cmp.Or(err, ErrPending)
 		}
 		var err error
@@ -550,8 +548,7 @@ func (s Service) seasonLists(ctx context.Context, episodes []seasonEpisode, foun
 			row.Step = steps[n]
 		}
 		if r.Target != nil {
-			b, _ := json.Marshal(r.Target)
-			choice.Target = string(b)
+			choice.Target = StoredTarget(r.Target)
 		}
 		if !ok || !rooms[i].fits(row) || !rooms[i].fits(choice) {
 			return false
@@ -754,7 +751,7 @@ func (s *Store) startSeason(ctx context.Context, season seasonKey, id string, pr
 				return err
 			}
 		}
-		counts, err := st.applied(ctx, "keep", seasonAutoStep)
+		counts, err := st.applied(ctx, "keep", SchemaStep)
 		if err != nil {
 			return err
 		}
@@ -806,8 +803,7 @@ func (s *Store) startSeason(ctx context.Context, season seasonKey, id string, pr
 		}
 		set, args := `search_id=?,started_at=?,state=?`, []any{id, ms(start), SeasonSearching}
 		if counts {
-			// Nobody reads unasked_until of the season any more but an older server.
-			set, args = set+`,automatic=?,unasked_until=0`, append(args, store.BoolInt(auto != nil))
+			set, args = set+`,automatic=?`, append(args, store.BoolInt(auto != nil))
 			if auto != nil {
 				set, args = set+`,auto_started_at=?`, append(args, ms(start))
 			}
@@ -857,7 +853,7 @@ func (s *Store) startSeason(ctx context.Context, season seasonKey, id string, pr
 // read again once it is locked, so a search that starts meanwhile keeps it. The
 // caller checks the leadership after it, in the same transaction.
 func (s *Store) pruneSeasons(ctx context.Context, now time.Time) error {
-	if ok, err := s.applied(ctx, "keep", seasonStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	before := ms(now.Add(-candidateWindow))
@@ -971,7 +967,7 @@ func (s *Store) finishSeason(ctx context.Context, season seasonKey, id string, e
 		if err != nil {
 			return err
 		}
-		counts, err := st.applied(ctx, "keep", seasonAutoStep)
+		counts, err := st.applied(ctx, "keep", SchemaStep)
 		if err != nil {
 			return err
 		}
@@ -1116,7 +1112,7 @@ type seasonRecord struct {
 // ErrNotFound when it was never part of one.
 func (s *Store) seasonRecord(ctx context.Context, k Keep, key core.RatingKey) (seasonRecord, error) {
 	r := seasonRecord{storedList: storedList{keep: k}}
-	ok, err := s.applied(ctx, "keep", seasonAutoStep)
+	ok, err := s.applied(ctx, "keep", SchemaStep)
 	if err != nil {
 		return r, err
 	}
@@ -1191,7 +1187,7 @@ func (r *seasonRecord) list() (l storedList, withheld, ok bool, err error) {
 
 // seasonList is titleList for the episode's list from its season.
 func (s *Store) seasonList(ctx context.Context, k Keep, key core.RatingKey) (storedList, error) {
-	if ok, err := s.applied(ctx, "keep", seasonStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return storedList{}, err
 	}
 	r, err := s.seasonRecord(ctx, k, key)

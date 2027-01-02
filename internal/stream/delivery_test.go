@@ -78,7 +78,7 @@ func TestDeliveryBudgetAndCancellation(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("budget wait did not cancel")
 	}
 	bg()

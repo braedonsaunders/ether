@@ -21,7 +21,7 @@ func TestStepAsideExplainPartialShowNamesMissingEpisodes(t *testing.T) {
 			core.EpisodeKey(1399, 2, 2),
 		},
 	}
-	if _, err := h.svc.SetStepAside(h.ctx, srv.ID, true); err != nil {
+	if _, err := h.stepAsideOn(srv.ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -57,7 +57,7 @@ func TestStepAsideExplainPartialShowNamesMissingEpisodes(t *testing.T) {
 func TestStepAsideExplainMovieHeldAndNotHeld(t *testing.T) {
 	h := newPMSHarness(t)
 	_, srv := h.server("step-aside", 100, 0)
-	if _, err := h.svc.SetStepAside(h.ctx, srv.ID, true); err != nil {
+	if _, err := h.stepAsideOn(srv.ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -92,7 +92,7 @@ func TestStepAsideExplainNoEpisodeList(t *testing.T) {
 	_, srv := h.server("step-aside", 100, 0)
 	// No aired list seeded: the server holds an episode but Ether cannot judge
 	// completeness.
-	if _, err := h.svc.SetStepAside(h.ctx, srv.ID, true); err != nil {
+	if _, err := h.stepAsideOn(srv.ID); err != nil {
 		t.Fatal(err)
 	}
 	exp, err := h.svc.ExplainStepAside(h.ctx, showS)

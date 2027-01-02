@@ -24,6 +24,11 @@ func (r *Runtime) watchAuthority(session string, invalidate func()) func() {
 	return func() { a(); b() }
 }
 func (r *Runtime) routeChanged(ctx context.Context, session string) {
+	// What was read of the play before is about the execution it had. A
+	// database that goes silent now must not leave this server judging the
+	// new one by it.
+	r.kept.Delete("route/" + session)
+	r.kept.Delete("record/" + session)
 	if r.o.Bus == nil {
 		return
 	}

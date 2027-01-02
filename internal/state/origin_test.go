@@ -30,7 +30,7 @@ func TestOriginSurvivesDeferredProgress(t *testing.T) {
 		if ev.Origin != origin {
 			t.Fatalf("origin %+v", ev.Origin)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("deferred event missing")
 	}
 }

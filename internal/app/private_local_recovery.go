@@ -62,7 +62,6 @@ func (l *appLocalRecovery) StartLocalRecovery(ctx context.Context, playID string
 		}
 	}
 	q.InputLease = lease
-	q.WaitForEncoder = true
 	hs, _, err := l.a.transcoder.StartHLSOwned(ctx, q)
 	if (err != nil || hs == nil) && lease != nil {
 		lease.SealInput()

@@ -269,3 +269,40 @@ describe("ProgrammeInspector", () => {
     }
   });
 });
+
+it("keeps labels out of On now and shows the schedule instead of guide mapping", () => {
+  const now = at(7, 13);
+  const start = new Date(now).toISOString();
+  const end = new Date(now + HOUR).toISOString();
+  const gap: Programme = {
+    guideGap: true,
+    id: "gap",
+    channelId: channel.id,
+    start,
+    end,
+    item: { title: channel.name, durationMs: HOUR, key: 0 },
+  };
+  render(
+    <GuideGrid
+      channels={[
+        channel,
+        { ...channel, id: "blank", tidy: { event: { empty: true } } },
+        { ...channel, id: "later", tidy: { event: { start: end } } },
+      ]}
+      guide={new Map([[channel.id, [gap]]])}
+      from={new Date(now)}
+      until={new Date(now + HOUR)}
+      now={now}
+      selected={null}
+      onSelect={vi.fn()}
+      onShift={vi.fn()}
+      onNow={vi.fn()}
+      onMapGuide={vi.fn()}
+      loading={false}
+    />,
+  );
+  expect(screen.getByText("Hidden")).toBeVisible();
+  expect(screen.getAllByText("Map guide")).toHaveLength(1);
+  expect(screen.queryByText("On now")).toBeNull();
+  expect(screen.getByRole("gridcell", { name: /News Channel/ })).toHaveTextContent(channel.name);
+});

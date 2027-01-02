@@ -43,7 +43,7 @@ func (s *Service) TitlePageCopies(ctx context.Context, req core.ResolveRequest, 
 		rows = withRelease(rows, r)
 	}
 	pinID := ""
-	if pin, ok := s.PinFor(title.Key); ok {
+	if pin, ok := s.playbackPin(ctx, title.Key); ok {
 		rows = withRelease(rows, pin.Release)
 		pinID = pin.Release.ID
 	}
@@ -58,10 +58,10 @@ func (s *Service) TitlePageCopies(ctx context.Context, req core.ResolveRequest, 
 	}
 	ranked = s.autoVersionCandidates(req.Client, dec.profile, clearIdentityVariants(ranked))
 	ranked = s.routeSources(ranked, title, &Trace{})
-	if len(ranked) == 0 {
-		return nil
+	auto := s.newStartFile(ctx, req, dec.profile, rows)
+	if auto.ID == "" && len(ranked) > 0 {
+		auto, _ = s.slotAutoWithSource(ctx, req, ranked, choice, s.viewerShowChoiceForResolve(req))
 	}
-	auto, _ := s.slotAutoWithSource(ctx, req, ranked, choice, s.viewerShowChoiceForResolve(req))
 	if auto.ID == "" {
 		return nil
 	}

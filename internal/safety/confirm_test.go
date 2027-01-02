@@ -3,15 +3,48 @@ package safety
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/auth"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestAdmittedPieceMayFinishAfterBedtime(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	if _, err := db.ExecContext(ctx, `INSERT INTO auth_users(id,username,title,active,created_at,updated_at) VALUES(2,'viewer','Viewer',1,0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(ctx, 2, Policy{KidProfile: true, Timezone: "UTC", AllowedHours: []int{8}}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 1, 1, 9, 0, 0, 0, time.UTC)
+	u := &core.User{ID: 2}
+	if _, err := s.ConfirmAdmission(ctx, u, false, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ConfirmAdmission(ctx, u, false, now); err == nil {
+		t.Fatal("new play admitted after bedtime")
+	}
+	k := mediacheck.Keeper{Down: func() bool { return false }, Now: func() time.Time { return now }}
+	k.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := s.ConfirmPlayback(r.Context(), u, false, now); err != nil {
+			t.Fatal(err)
+		}
+		w.WriteHeader(200)
+	}), httptest.NewRecorder(), httptest.NewRequest("GET", "/piece", nil), new(mediacheck.Play), "grant", false)
+}
 
 func TestConfirmPlaybackSeesDurableRestrictionBeforeCacheReload(t *testing.T) {
 	ctx := context.Background()
@@ -57,7 +90,7 @@ func TestConfirmPlaybackSeesDurableRestrictionBeforeCacheReload(t *testing.T) {
 	}
 	// Bound a regression that waits on the writer, which cannot commit
 	// until this call returns. Uncommitted policy must stay invisible.
-	playCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	playCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	if _, err := policy.ConfirmAdmission(playCtx, friend, false, time.Now()); err != nil {
 		t.Fatalf("restricted admission while writer holds a pending deactivation: %v", err)
@@ -72,6 +105,40 @@ func TestConfirmPlaybackSeesDurableRestrictionBeforeCacheReload(t *testing.T) {
 	}
 	if _, err := users.Authenticate(ctx, "friend-token"); !errors.Is(err, core.ErrUnauthorized) {
 		t.Fatalf("deactivated viewer credential: %v", err)
+	}
+}
+
+// Playback reads the viewer's libraries itself, so it must agree with the
+// viewer record when the owner opens every library over a plex.tv share.
+func TestConfirmPlaybackOpensAllLibrariesOverPlexShare(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	users, err := auth.New(ctx, db, auth.Options{Now: time.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := users.SyncFriends(ctx, []plextv.Friend{{PlexID: 9, Username: "friend", Token: "friend-token", Sections: []string{"1"}}}); err != nil {
+		t.Fatal(err)
+	}
+	friend, err := users.Authenticate(ctx, "friend-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := New(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := *friend
+	all.AllowedLibraries = nil
+	if err := users.UpdateUser(ctx, all); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := policy.ConfirmPlayback(ctx, friend, false, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fresh.AllowedLibraries) != 0 {
+		t.Fatalf("playback still limited to %v", fresh.AllowedLibraries)
 	}
 }
 
@@ -114,7 +181,7 @@ func TestUnrestrictedConfirmSkipsStartupWrite(t *testing.T) {
 	// the epoch read, which opens a fresh SQLite connection (hold has the
 	// idle one) and takes hundreds of milliseconds under -race on a loaded
 	// runner.
-	playCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	playCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	started := time.Now()
 	fresh, err := policy.ConfirmPlayback(playCtx, owner, false, time.Now())

@@ -412,6 +412,10 @@ func speedOpts(o *Options) {
 	o.SpeedThreshold = 0.8
 }
 
+// ownSource is for a test that puts a source of its own into a running session: the speed
+// checks read it beside the test.
+func ownSource(_ *harness, o *Options) { o.SpeedCheckInterval = time.Hour }
+
 func feedFetches(s *session, chunks, chunkBytes int, each time.Duration, now time.Time) {
 	for i := 0; i < chunks; i++ {
 		s.noteFetch(chunkBytes, each, now)
@@ -422,7 +426,6 @@ type adaptiveDownFailoverHLS struct {
 	*fakeHLS
 	cappedInput string
 	capKbps     int
-	failed      bool
 }
 
 func (h *adaptiveDownFailoverHLS) CapAdaptiveBitrate(input string, kbps int) (core.Decision, error) {
@@ -431,7 +434,6 @@ func (h *adaptiveDownFailoverHLS) CapAdaptiveBitrate(input string, kbps int) (co
 }
 
 func (h *adaptiveDownFailoverHLS) RecoveryBuffer() core.RecoveryBuffer { return core.RecoveryBuffer{} }
-func (h *adaptiveDownFailoverHLS) FailPlaybackStart()                  { h.failed = true }
 
 func TestDownFailoverTriggersOnSlowSource(t *testing.T) {
 	t.Run("automatic", func(t *testing.T) { testDownFailoverSlowStart(t, core.SourceBindingAuto) })
@@ -455,13 +457,6 @@ func testDownFailoverSlowStart(t *testing.T, binding core.SourceBinding) {
 		s.exact, s.prefer, s.binding = true, "A", binding
 		s.mu.Unlock()
 	}
-	stopped := make(chan struct{}, 1)
-	defer h.m.Subscribe(func(event Event) {
-		if event.Kind == "stop" {
-			stopped <- struct{}{}
-		}
-	})()
-
 	h.clock.Advance(2 * time.Second) // past the grace period
 	// ~327 KB/s of fetch against an 800 KB/s media rate.
 	feedFetches(s, 10, 64<<10, 200*time.Millisecond, h.clock.Now())
@@ -475,19 +470,6 @@ func testDownFailoverSlowStart(t *testing.T, binding core.SourceBinding) {
 	h.clock.Advance(time.Second)
 	feedFetches(s, 1, 64<<10, 200*time.Millisecond, h.clock.Now())
 	h.m.checkSpeeds()
-	if binding == core.SourceBindingExplicit {
-		select {
-		case <-stopped:
-		case <-hls.swapC:
-			t.Fatal("swapped the version the viewer chose")
-		case <-time.After(3 * time.Second):
-			t.Fatal("playback did not stop")
-		}
-		if !hls.failed {
-			t.Fatal("the chosen source must receive a playback error without a swap")
-		}
-		return
-	}
 	select {
 	case <-hls.swapC:
 	case <-time.After(3 * time.Second):

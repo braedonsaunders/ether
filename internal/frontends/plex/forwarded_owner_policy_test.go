@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 type forwardedPolicy struct {
@@ -110,5 +111,56 @@ func TestForwardedMarkerOnlyAddsRestrictions(t *testing.T) {
 	local.srv.setTestPolicy(&forwardedPolicy{denyTitle: true})
 	if got := local.request(t, "GET", path, map[string]string{"X-Plex-Token": ownerToken, "X-Ether-Delivery-Hop": "1"}); got.Code != 200 {
 		t.Fatal("nil seam changed legacy local behavior", got.Code)
+	}
+}
+
+// ownLibrary has a film that the catalogue doesn't know.
+type ownLibrary struct {
+	frontend.Experience
+	film   core.Title
+	closed bool // to this viewer
+}
+
+func (l *ownLibrary) Item(ctx context.Context, req frontend.ItemRequest) (frontend.ItemDetail, error) {
+	if req.Key != l.film.Key {
+		return l.Experience.Item(ctx, req)
+	}
+	if l.closed {
+		return frontend.ItemDetail{}, core.ErrNotFound
+	}
+	return frontend.ItemDetail{Title: l.film}, nil
+}
+
+// A film that is not in the catalogue, such as a home video or one of a plugin,
+// plays through another server as well, and only for who may see its library.
+func TestForwardedOwnerKnowsFilmsOfALibraryOfTheirOwn(t *testing.T) {
+	remote := &recordedPlexEncoder{sessions: map[string]core.HLSSession{}}
+	owner := newFixture(withTestEncoder(remote))
+	defer owner.srv.Close()
+	owner.trans.decision = core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, Container: "mpegts"}
+	const query = "?path=%2Flibrary%2Fmetadata%2F1000000000000550&session=own-library"
+	owner.get(t, decisionPath("/video/:/transcode/universal/start.m3u8"+query))
+	if start := owner.get(t, "/video/:/transcode/universal/start.m3u8"+query); start.Code != http.StatusOK {
+		t.Fatal(start.Code, start.Body.String())
+	}
+	// The fixture's playback starts catalogue films only. So the play is made one
+	// of the other film.
+	entry, _ := owner.srv.transcodes.get("own-library")
+	ps, _ := owner.playback.Session(entry.playID)
+	film := core.PluginKey(109)
+	ps.Key, entry.key = film, film
+	owner.srv.transcodes.put(entry)
+	library := &ownLibrary{Experience: owner.srv.exp(), film: core.Title{Key: film, Type: core.TypeMovie, Title: "Summer at the lake", MediaClass: core.MediaClassVideo}}
+	owner.srv.expState.Store(&expHolder{exp: library})
+	delegate := &recordedPlexEncoder{sessions: map[string]core.HLSSession{}, forwardHandler: owner.srv, forwardID: "own-library"}
+	sender := newFixture(withTestEncoder(delegate))
+	defer sender.srv.Close()
+	path := "/video/:/transcode/universal/session/own-library/base/00042.ts"
+	if got := sender.get(t, path); got.Code != http.StatusOK {
+		t.Fatalf("a film of its own library: %d", got.Code)
+	}
+	library.closed = true
+	if got := sender.get(t, path); got.Code != http.StatusForbidden {
+		t.Fatalf("a film of a library the viewer doesn't have: %d", got.Code)
 	}
 }

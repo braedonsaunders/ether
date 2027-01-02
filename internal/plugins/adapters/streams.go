@@ -85,6 +85,9 @@ type openResponse struct {
 	Headers   map[string]string `json:"headers,omitempty"`
 	ExpiresAt string            `json:"expiresAt,omitempty"`
 	File      string            `json:"file,omitempty"`
+	// BlobRef is a file in the plugin's own library cache (category search
+	// releases only).
+	BlobRef string `json:"blobRef,omitempty"`
 }
 
 type sourceLimits struct {
@@ -537,6 +540,9 @@ func (s *StreamSources) SearchRescueWith(ctx context.Context, req core.SearchReq
 // streams are opened here at play time (their GUID names the plugin and
 // the stream); everything else is the inner indexer's.
 func (s *StreamSources) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) {
+	if _, _, _, direct := directStream(r.GUID); core.KeptNZBOnly(ctx) && (direct || strings.HasPrefix(r.GUID, "local-file:")) {
+		return nil, fmt.Errorf("release %q has no NZB to keep: %w", r.Name, core.ErrNotAvailable)
+	}
 	if strings.HasPrefix(r.GUID, "arr-file:") {
 		return nil, fmt.Errorf("release %q: %w", r.Name, core.ErrNotAvailable)
 	}
@@ -932,6 +938,9 @@ func validateGrantedFile(ctx context.Context, pluginID, rawPath string, folders 
 func runGrantedFileIO[T any](ctx context.Context, cleanup func(T), fn func() (T, error)) (T, error) {
 	if ctx != nil && core.LocalStartupIOAllowed(ctx) {
 		return core.RunLocalStartupIO(ctx, nil, cleanup, fn)
+	}
+	if ctx != nil {
+		defer core.WatchLocalFile(ctx)()
 	}
 	return runFSWithContext(ctx, cleanup, fn)
 }

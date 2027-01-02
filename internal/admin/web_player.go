@@ -15,11 +15,8 @@ import (
 
 func (h *Handler) webPlayer(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	unavailable := func() {
-		writeJSON(w, http.StatusOK, map[string]any{"available": false, "players": []webPlayerOption{}})
-	}
 	if h.deps.IdentityGrants == nil {
-		unavailable()
+		webPlayerUnavailable(w)
 		return
 	}
 	var viewer *core.Viewer
@@ -48,6 +45,29 @@ func (h *Handler) webPlayer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 401, "unauthorized", "Sign in required")
 		return
 	}
+	h.serveWebPlayer(w, r, viewer)
+}
+
+// portalWebPlayer answers a viewer on /ether/me with the same players. It
+// takes only the viewer's own sign-in: the portal stays reachable where the
+// console needs its reverse proxy, so an owner credential must not work here.
+func (h *Handler) portalWebPlayer(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	viewer, err := h.portalViewer(r)
+	if err != nil || viewer == nil {
+		writeError(w, 401, "unauthorized", "sign in required")
+		return
+	}
+	h.serveWebPlayer(w, r, viewer)
+}
+
+func webPlayerUnavailable(w http.ResponseWriter) {
+	writeJSON(w, http.StatusOK, map[string]any{"available": false, "players": []webPlayerOption{}})
+}
+
+// serveWebPlayer lists the web players this server really serves (GET) or
+// issues a one-time sign-in code for them (POST).
+func (h *Handler) serveWebPlayer(w http.ResponseWriter, r *http.Request, viewer *core.Viewer) {
 	target := r.URL.Query().Get("app")
 	if target == "" {
 		target = "jellyfin"
@@ -76,7 +96,7 @@ func (h *Handler) webPlayer(w http.ResponseWriter, r *http.Request) {
 		target = "vela"
 	}
 	if origins[target] == "" {
-		unavailable()
+		webPlayerUnavailable(w)
 		return
 	}
 	players := func(code string) []webPlayerOption {

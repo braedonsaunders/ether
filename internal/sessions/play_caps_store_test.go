@@ -63,7 +63,6 @@ func TestDeclaredPlayCapsSurviveRestart(t *testing.T) {
 
 	log := &syncLog{}
 	restarted, pb2, close2 := newBroker(log)
-	defer close2()
 	if !restarted.WarmDetail(ctx, detail) || len(pb2.warmed) != 1 {
 		t.Fatal("first detail page after a restart warmed nothing")
 	}
@@ -72,6 +71,19 @@ func TestDeclaredPlayCapsSurviveRestart(t *testing.T) {
 	}
 	if !strings.Contains(log.String(), "play caps loaded from database") || strings.Contains(log.String(), "emby-tv") {
 		t.Fatalf("load not logged, or logged the device: %s", log.String())
+	}
+
+	// A declaration from before the update doesn't say that Apple's player
+	// shows the channel. The next one does, and it stays.
+	declared.AppleBrowserHLS = true
+	if _, err := restarted.Plan(ctx, frontend.PlanRequest{Viewer: viewer, Device: dev, Protocol: "emby", Item: core.MovieKey(1), Caps: declared, Intent: frontend.PlayIntent{DeclaredCaps: true, Options: core.DecideOptions{DirectPlay: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	close2()
+	again, pb4, close4 := newBroker(nil)
+	defer close4()
+	if !again.WarmDetail(ctx, detail) || len(pb4.warmed) != 1 || pb2.warmed[0].AppleBrowserHLS || !pb4.warmed[0].AppleBrowserHLS {
+		t.Fatal("Apple's player was not stored with the next declaration")
 	}
 
 	nowMS.Add((playCapsTTL + time.Hour).Milliseconds())

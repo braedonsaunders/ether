@@ -250,7 +250,7 @@ func repairSQLiteRatingQueueBatch(ctx context.Context, tx *sql.Tx) (bool, error)
 	if !ready {
 		return false, errors.New("catalog: rating copies are not installed on this SQLite connection")
 	}
-	result, err := tx.ExecContext(ctx, sqliteRatingQueueTake, storedLexiconBatch)
+	result, err := tx.ExecContext(ctx, sqliteRatingQueueTake, commitWorkBatch)
 	if err != nil {
 		return false, err
 	}
@@ -258,5 +258,5 @@ func repairSQLiteRatingQueueBatch(ctx context.Context, tx *sql.Tx) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	return taken < storedLexiconBatch, drainSQLiteRatingQueue(ctx, sqliteTxWork{tx})
+	return taken < commitWorkBatch, drainSQLiteRatingQueue(ctx, sqliteTxWork{tx})
 }

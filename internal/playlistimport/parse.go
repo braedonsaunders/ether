@@ -151,14 +151,18 @@ func splitArtistTitle(s string) core.ImportTrack {
 // trackNumber is a leading "03 - " or "03. " on a file name.
 var trackNumber = regexp.MustCompile(`^\d{1,3}(?:\s*-\s+|\.\s+)`)
 
-func parseCSV(text string) (Source, error) {
+func parseCSV(text string, headers ...string) (Source, error) {
 	r := csv.NewReader(strings.NewReader(text))
 	r.FieldsPerRecord = -1
 	r.LazyQuotes = true
 	r.ReuseRecord = true
-	headers, err := r.Read()
-	if err != nil {
-		return Source{}, ErrUnreadable
+	export := len(headers) > 0
+	if !export {
+		var err error
+		headers, err = r.Read()
+		if err != nil {
+			return Source{}, ErrUnreadable
+		}
 	}
 	col := map[string]int{}
 	durationMS, artistList := false, false
@@ -166,14 +170,16 @@ func parseCSV(text string) (Source, error) {
 	for i, h := range headers {
 		key := strings.ToLower(strings.TrimSpace(h))
 		switch {
-		case key == "title" || key == "track" || key == "track name" || key == "name" || key == "song":
+		case key == "video id":
+			col["id"] = i
+		case key == "song title" || key == "video title" || key == "title" || key == "track" || key == "track name" || key == "name" || key == "song":
 			setOnce(col, "title", i)
 		case strings.HasPrefix(key, "artist"):
 			rank, list := artistColumn(key)
 			if rank > artistRank {
 				col["artist"], artistRank, artistList = i, rank, list
 			}
-		case key == "album" || key == "album name":
+		case key == "album title" || key == "album" || key == "album name":
 			setOnce(col, "album", i)
 		case key == "isrc":
 			setOnce(col, "isrc", i)
@@ -183,7 +189,7 @@ func parseCSV(text string) (Source, error) {
 			}
 		}
 	}
-	if _, ok := col["title"]; !ok {
+	if _, ok := col["title"]; !ok && !export {
 		return Source{}, ErrUnreadable
 	}
 	cell := func(row []string, k string) string {
@@ -203,6 +209,11 @@ func parseCSV(text string) (Source, error) {
 			return Source{}, ErrUnreadable
 		}
 		title := cell(row, "title")
+		if export {
+			t := song(title, cell(row, "artist"), cell(row, "album"), cell(row, "id"), cell(row, "isrc"))
+			out.Tracks = append(out.Tracks, t)
+			continue
+		}
 		if title == "" {
 			continue
 		}

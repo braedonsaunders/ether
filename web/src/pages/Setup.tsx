@@ -1258,7 +1258,11 @@ export default function Setup() {
               await apiFetch<Partial<StreamRules>>("/stream-preferences/0", {
                 method: "PUT",
                 body: JSON.stringify(
-                  projectHouseholdRules(rules, languageChoice, { audio, subtitle }),
+                  projectHouseholdRules(rules, languageChoice, {
+                    audio,
+                    subtitle,
+                    firstSetup: !base.setupComplete,
+                  }),
                 ),
               }),
             );
@@ -1997,7 +2001,7 @@ export default function Setup() {
                         {t("Metered (block) account")}
                         <span className="block text-fg-subtle">
                           {t(
-                            "Ether only uses this account for throughput help when playback is about to stop.",
+                            "Ether only uses this account for articles that the other accounts don't have.",
                           )}
                         </span>
                       </span>

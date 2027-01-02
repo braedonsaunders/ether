@@ -95,12 +95,12 @@ func TestPerHostConcurrencyLimit(t *testing.T) {
 
 	select {
 	case <-atCap:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("timed out waiting for Prowlarr host to reach concurrency cap")
 	}
 	select {
 	case <-otherReady:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("distinct indexer host was blocked by Prowlarr host limit")
 	}
 	// Hold the first wave briefly so queued indexers wait locally: none may

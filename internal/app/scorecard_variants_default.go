@@ -17,13 +17,7 @@ func scorecardVariants(ctx context.Context, a *App, v *core.Viewer, t *core.Titl
 	// resume opens), as Plex shows it — unless the viewer explicitly picked a
 	// non-Auto version, which stays behind its own entry.
 	if a.playback != nil && v != nil && v.ID > 0 {
-		if _, played, sel, ok := a.playback.ResumedVersionForTitle(ctx, v, t, caps); ok {
-			req.PlayedRelease = played.ID
-			req.PlayedSelector = sel
-			relCopy := played
-			req.PlayedReleaseRecord = &relCopy
-			req.ResumePlayback = a.playback.ResumeInProgress(ctx, v.ID, t.Key)
-		}
+		a.playback.AddResume(ctx, &req)
 	}
 	variants, err := a.resolver.Variants(ctx, req, core.MaxVariants)
 	if err == nil && a.playback != nil {

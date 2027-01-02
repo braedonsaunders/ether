@@ -18,8 +18,11 @@ import (
 // Request is the parsed Plex request context: every X-Plex-* header (or its
 // query-string equivalent), paging, the output format and the remote address.
 type Request struct {
+	film             *frontend.Film // authentication facts for this media request only
+	startFallback    frontend.StartFallback
 	RowLocale        string
 	Token            string
+	policyUnanswered bool   // the viewer's rules could not be read
 	ClientID         string // X-Plex-Client-Identifier
 	Product          string // X-Plex-Product
 	AppName          string // X-Plex-App-Name
@@ -67,6 +70,7 @@ type Request struct {
 	detailRefill          <-chan struct{}
 	detailTracksKnown     bool
 	detailTracksExternal  bool
+	detailShowsAnother    bool      // Auto is described by another copy than the one played last
 	detailWaitUntil       time.Time // shared Android TV detail probe/version wait budget
 
 	versionDiscoveryOnPlay bool
@@ -96,6 +100,8 @@ type Request struct {
 	versionFlowKey       frontend.RatingKey // selected pre-play/queue item only
 	configuredSlots      bool               // configured identities, independent of discovery
 	versionErr           error
+	continueLost         *atomic.Bool // Continue Watching could not be read for this screen
+	cardsUnread          *atomic.Bool // cards of it could not be read
 	episodeBrowse        bool
 	episodeBrowsePartial bool
 	path                 string

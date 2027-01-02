@@ -95,6 +95,59 @@ func TestOfflineClientBrowsesWithoutOpening(t *testing.T) {
 	}
 }
 
+func TestSignInTakesTheViewersNameOrNumberAndLogsARefusal(t *testing.T) {
+	var logs bytes.Buffer
+	host := frontend.Host{
+		Identity: frontendtest.Identity{ResolveFunc: func(_ context.Context, token string) (*frontend.Viewer, error) {
+			if token != "grant" {
+				return nil, errors.New("bad grant")
+			}
+			return &frontend.Viewer{ID: 7, Username: "Robin", Title: "Robin Example"}, nil
+		}},
+		Experience: frontendtest.Experience{}, Sessions: frontendtest.Sessions{}, Capabilities: frontendtest.Capabilities{},
+		Log: slog.New(slog.NewTextHandler(&logs, nil)),
+	}
+	inst, err := (Frontend{}).Mount(t.Context(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		user, password string
+		status         int
+		reason         string
+	}{
+		{"7", "grant", http.StatusNoContent, ""},
+		{"Robin", "grant", http.StatusNoContent, ""},
+		{"robin ", "grant", http.StatusNoContent, ""},
+		{"Robin Example", "grant", http.StatusNoContent, ""},
+		{" ", "grant", http.StatusUnauthorized, errOtherViewer.Error()},
+		{"Somebody", "grant", http.StatusUnauthorized, errOtherViewer.Error()},
+		{"8", "grant", http.StatusUnauthorized, errOtherViewer.Error()},
+		{"Robin", "account-password", http.StatusUnauthorized, errUnknownPassword.Error()},
+		{"", "", http.StatusUnauthorized, ""},
+	} {
+		logs.Reset()
+		req := httptest.NewRequest(http.MethodOptions, "/webdav/", nil)
+		if tc.user != "" {
+			req.SetBasicAuth(tc.user, tc.password)
+		}
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, req)
+		if w.Code != tc.status {
+			t.Errorf("%q: status %d, want %d", tc.user, w.Code, tc.status)
+		}
+		line := logs.String()
+		if tc.reason == "" && line != "" || !strings.Contains(line, tc.reason) {
+			t.Errorf("%q: logged %q, want %q", tc.user, line, tc.reason)
+		}
+		for _, private := range []string{"Somebody", "Robin", "grant", "account-password"} {
+			if strings.Contains(line, private) {
+				t.Errorf("%q written down in %q", private, line)
+			}
+		}
+	}
+}
+
 func TestFileLookupReusesTheAuthorizedDirectory(t *testing.T) {
 	var epoch atomic.Uint64
 	var allowBrowse atomic.Bool

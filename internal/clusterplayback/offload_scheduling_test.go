@@ -3,7 +3,9 @@ package clusterplayback
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -191,19 +193,30 @@ func TestFullServerOffloadSchedulingAndSelfExclusion(t *testing.T) {
 		FullServerOffload: true,
 	}
 
+	encoders := map[int]*scoredFixtureEncoder{}
+	// meet, while set, holds each card's answer until both have been asked.
+	var meet atomic.Pointer[meeting]
 	startWorker := func(idx int, id nodewire.Identity, hw string, accepting, busy func() bool) *Runtime {
 		opts := base
 		opts.Self = id
 		opts.Guard = guards[idx]
 		opts.LocalAccepting = accepting
 		opts.LocalBusy = busy
-		opts.Encoder = &scoredFixtureEncoder{fixtureEncoder: &fixtureEncoder{}, hardware: hw}
+		encoder := &scoredFixtureEncoder{fixtureEncoder: &fixtureEncoder{}, hardware: hw}
+		encoders[idx] = encoder
+		opts.Encoder = encoder
+		opts.LocalConverting = encoder.DistributedConverting
 		rt, err := NewRuntime(opts)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = rt.Close() })
-		srv := httptest.NewUnstartedServer(rt.Handler())
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if m := meet.Load(); m != nil && !m.arrive(r.Context(), idx) {
+				return
+			}
+			rt.Handler().ServeHTTP(w, r)
+		}))
 		srv.TLS = guards[idx].ServerTLS()
 		srv.StartTLS()
 		t.Cleanup(srv.Close)
@@ -274,6 +287,68 @@ func TestFullServerOffloadSchedulingAndSelfExclusion(t *testing.T) {
 	if target.NodeID != nodeCID.NodeID || enc != "h264_videotoolbox" {
 		t.Fatalf("busy node B overflow picked target=%+v enc=%q; want node-c / h264_videotoolbox", target, enc)
 	}
+
+	// The servers are asked at the same time, so two that answer only once both
+	// have been asked both answer, and the first of two free cards is taken.
+	meet.Store(&meeting{here: map[int]chan struct{}{1: make(chan struct{}), 2: make(chan struct{})}})
+	if target, _, _, _, err = nodeA.selectTarget(ctx, req, nodeAID); err != nil || target.NodeID != nodeBID.NodeID {
+		t.Fatalf("two cards asked together: %+v %v", target, err)
+	}
+	meet.Store(nil)
+	var calls atomic.Int32
+	counted := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{ConnectStart: func(_, _ string) { calls.Add(1) }})
+
+	// A server with no card takes the card that converts fewest.
+	encoders[1].converting.Store(2)
+	encoders[2].converting.Store(1)
+	if target, _, _, _, err = nodeA.selectTarget(ctx, req, nodeAID); err != nil || target.NodeID != nodeCID.NodeID {
+		t.Fatalf("the less busy card: %+v %v", target, err)
+	}
+	// A server with room on its own card keeps the film while no other card
+	// converts fewer, a tie included, and gives it away once one does.
+	nodeBBusy.Store(false)
+	for _, other := range []int32{2, 3} {
+		encoders[1].converting.Store(2)
+		encoders[2].converting.Store(other)
+		if _, _, _, _, err = nodeB.selectTarget(ctx, req, nodeBID); !errors.Is(err, ErrKeptHere) {
+			t.Fatalf("own card 2, other %d: %v", other, err)
+		}
+	}
+	encoders[2].converting.Store(1)
+	if target, _, _, _, err = nodeB.selectTarget(ctx, req, nodeBID); err != nil || target.NodeID != nodeCID.NodeID {
+		t.Fatalf("own card 2, other 1: %+v %v", target, err)
+	}
+	// With nothing to convert itself there is nobody to ask.
+	encoders[1].converting.Store(0)
+	calls.Store(0)
+	if _, _, _, _, err = nodeB.selectTarget(counted, req, nodeBID); !errors.Is(err, ErrKeptHere) || calls.Load() != 0 {
+		t.Fatalf("own card free: %d connections, %v", calls.Load(), err)
+	}
+
+	// A seek, or a change of quality, asks again while the play's own earlier
+	// encoder still runs. It is not a load: alone on this server the film stays.
+	encoders[1].mine.Store(req.SessionID)
+	encoders[1].converting.Store(1)
+	encoders[2].converting.Store(0)
+	calls.Store(0)
+	if _, _, _, _, err = nodeB.selectTarget(counted, req, nodeBID); !errors.Is(err, ErrKeptHere) || calls.Load() != 0 {
+		t.Fatalf("seek of the only film: %d connections, %v", calls.Load(), err)
+	}
+	// A film the other card converts stays there, beside one film here.
+	encoders[1].mine.Store("")
+	encoders[2].mine.Store(req.SessionID)
+	encoders[2].converting.Store(1)
+	if target, _, _, _, err = nodeB.selectTarget(ctx, req, nodeBID); err != nil || target.NodeID != nodeCID.NodeID {
+		t.Fatalf("seek of a film the other card converts: %+v %v", target, err)
+	}
+	// A takeover never goes back to the converter that was lost, however little
+	// it says it converts.
+	encoders[2].mine.Store("")
+	encoders[2].converting.Store(0)
+	if target, _, _, _, err = nodeB.selectTargetExcept(ctx, req, nodeCID.NodeID, nodeBID); !errors.Is(err, ErrKeptHere) {
+		t.Fatalf("takeover from the lost card: %+v %v", target, err)
+	}
+	encoders[1].converting.Store(0)
 
 	// 5. Node B drops out immediately when Eligible returns denied (e.g. switch
 	// turned off or hardware encoder stopped working): node A shifts to node C.
@@ -363,6 +438,30 @@ func TestSpecialistSchedulingUnaffectedByFullServerPolicy(t *testing.T) {
 	}
 }
 
+// meeting is where two servers wait until each of them has been asked.
+type meeting struct {
+	mu   sync.Mutex
+	here map[int]chan struct{} // closed once that server has been asked
+}
+
+func (m *meeting) arrive(ctx context.Context, server int) bool {
+	m.mu.Lock()
+	select {
+	case <-m.here[server]:
+	default:
+		close(m.here[server])
+	}
+	m.mu.Unlock()
+	for _, other := range m.here {
+		select {
+		case <-other:
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return true
+}
+
 type hwRampAwareEncoder struct {
 	*fixtureEncoder
 	hardware string
@@ -402,7 +501,9 @@ func TestFullServerFastStartOffloadsToHardwareWorker(t *testing.T) {
 		t.Fatal("expected default Transcode.FastStart == true")
 	}
 
-	runCase := func(t *testing.T, sessionID string, fullServerOffload bool, workerHW string, wantRamp bool) {
+	// web is Plex Web's request (DASH with the selected text), asked of a server
+	// that offers neither, as an older one does.
+	runCase := func(t *testing.T, sessionID string, fullServerOffload bool, workerHW string, wantRamp bool, web bool) {
 		t.Helper()
 		started := time.Now()
 		db := openFixtureDB(t)
@@ -463,6 +564,9 @@ func TestFullServerFastStartOffloadsToHardwareWorker(t *testing.T) {
 		workerOpts.Self = workerID
 		workerOpts.Guard = guards[1]
 		workerOpts.Encoder = workerEnc
+		if web {
+			base.RemoteCapabilities.DASH, base.RemoteCapabilities.SoftSubtitles = true, true
+		}
 		workerRT, err := NewRuntime(workerOpts)
 		if err != nil {
 			t.Fatal(err)
@@ -531,7 +635,21 @@ func TestFullServerFastStartOffloadsToHardwareWorker(t *testing.T) {
 			t.Fatalf("expected AuthorDistributedRamp to author segments under default FastStart, got %+v", probe.Ramp)
 		}
 
+		if web {
+			selected := 2
+			q.Protocol, q.SoftSubtitleStream = core.ProtocolDASH, &selected
+			q.Info.Streams = append(q.Info.Streams, core.StreamInfo{Index: selected, Type: "subtitle", Codec: "subrip"})
+		}
 		sess, err := frontRT.StartPreparedHLS(ctx, 9, prepared, q)
+		if web {
+			workerEnc.mu.Lock()
+			asked := workerEnc.lastReq.SessionID
+			workerEnc.mu.Unlock()
+			if !errors.Is(err, remotetranscode.ErrUnsupported) || asked != "" {
+				t.Fatalf("a server that offers no DASH was given the film: err=%v started=%q", err, asked)
+			}
+			return
+		}
 		if err != nil || sess == nil {
 			t.Fatalf("StartPreparedHLS failed: sess=%v err=%v", sess, err)
 		}
@@ -556,9 +674,12 @@ func TestFullServerFastStartOffloadsToHardwareWorker(t *testing.T) {
 	}
 
 	t.Run("full-server-hw-worker-default-faststart", func(t *testing.T) {
-		runCase(t, "fs-hw-offload", true, "h264_videotoolbox", false)
+		runCase(t, "fs-hw-offload", true, "h264_videotoolbox", false, false)
 	})
 	t.Run("specialist-libx264-worker-keeps-ramp", func(t *testing.T) {
-		runCase(t, "fs-spec-ramp", false, "", true)
+		runCase(t, "fs-spec-ramp", false, "", true, false)
+	})
+	t.Run("plex-web-not-to-an-older-server", func(t *testing.T) {
+		runCase(t, "fs-web-old", true, "h264_videotoolbox", false, true)
 	})
 }

@@ -93,6 +93,7 @@ func RedactConfig(cfg config.Config) config.Config {
 		shared := RedactCache(*out.SharedCache)
 		out.SharedCache = &shared
 	}
+	out.Posters.Accounts.PostersPlus = out.Posters.Accounts.PostersPlus.WithPostersPlusLink()
 	for _, a := range out.Posters.Accounts.Entries() {
 		a.APIKey = redact(a.APIKey)
 		a.URLTemplate = redact(a.URLTemplate)
@@ -343,8 +344,12 @@ func UnredactConfig(next, prev config.Config) (config.Config, []FieldError) {
 		out.SharedCache = &shared
 	}
 
+	old := prev.Posters.Normalize().Accounts
+	out.Posters.Accounts.PostersPlus = errs.unredactPostersPlus(next.Posters.Accounts.PostersPlus, old.PostersPlus)
 	for id, a := range out.Posters.Accounts.Entries() {
-		old := prev.Posters.Normalize().Accounts
+		if id == "postersplus" {
+			continue
+		}
 		prior := old.Entries()[id]
 		same := a.BaseURL == prior.BaseURL
 		a.URLTemplate = errs.restore("posters.accounts."+id+".urlTemplate", a.URLTemplate, prior.URLTemplate, same)
@@ -604,4 +609,26 @@ func (e *placeholderErrors) unredactDebrid(field string, p config.DebridProvider
 func UnredactIndexer(ix config.Indexer, prev config.Config) config.Indexer {
 	var errs placeholderErrors
 	return errs.unredactIndexer("indexer", ix, prev.IndexerSites.FlareSolverrURL, prev)
+}
+
+// unredactPostersPlus keeps the saved keys while the server stays the same, also
+// when a new link changes the style. A share link brings a style and no server. The
+// keys from a link have no field of their own, so another server starts without them.
+func (e *placeholderErrors) unredactPostersPlus(next, prev config.PosterAccount) config.PosterAccount {
+	shared := next.PostersPlusShared()
+	next, prev = next.WithPostersPlusLink(), prev.WithPostersPlusLink()
+	if shared && prev.BaseURL != "" {
+		server, _, _ := strings.Cut(prev.BaseURL, "?")
+		_, style, _ := strings.Cut(next.BaseURL, "?")
+		next.BaseURL = strings.TrimSuffix(server+"?"+style, "?")
+	}
+	same := next.PostersPlusServer() == prev.PostersPlusServer()
+	next.APIKey = e.restore("posters.accounts.postersplus.apiKey", next.APIKey, prev.APIKey, same)
+	if isRedacted(next.URLTemplate) {
+		next.URLTemplate = ""
+		if same {
+			next.URLTemplate = prev.URLTemplate
+		}
+	}
+	return next
 }

@@ -168,3 +168,39 @@ func TestTimelineOffWithoutSubtitleListIsNotRemembered(t *testing.T) {
 		t.Fatal("None after a subtitle list was issued was not saved")
 	}
 }
+
+func TestPartOffRequiresSubtitleMenu(t *testing.T) {
+	for _, listed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("listed=%v", listed), func(t *testing.T) {
+			f := newFixture()
+			defer f.srv.Close()
+			prefs := trackprefs.New(store.OpenTest(t))
+			f.srv.setTrackPreferences(prefs)
+			key := fightClub.Key
+			pr := &Request{User: &ownerUser, ClientID: "client-1"}
+			info := core.MediaInfo{Streams: []core.StreamInfo{
+				{Index: 0, Type: "video", Codec: "hevc"},
+				{Index: 1, Type: "audio", Codec: "aac", Language: "en"},
+				{Index: 2, Type: "audio", Codec: "ac3", Language: "fr"},
+			}}
+			ik := f.srv.playIdentityFor(pr, key)
+			streams := f.srv.issuedStreams(key, ik, int64(key), info, selection{}, pr.User)
+			if listed {
+				info.Streams = append(info.Streams, core.StreamInfo{Index: 3, Type: "subtitle", Codec: "subrip", Language: "en"})
+			}
+			f.srv.issuedStreams(key, ik, int64(key)+1, info, selection{}, pr.User)
+			path := fmt.Sprintf("/library/parts/%s?allParts=1&subtitleStreamID=0&audioStreamID=%d", key, streams[2].ID)
+			if w := f.request(t, http.MethodPut, path, nil); w.Code != 200 {
+				t.Fatalf("part selection: %d", w.Code)
+			}
+			sel := f.srv.selections.get(ownerUser.ID, int64(key))
+			if !sel.audioSet || sel.audioStream == nil || sel.audioStream.Language != "fr" {
+				t.Fatalf("lost audio choice: %+v", sel)
+			}
+			_, _, saved, err := prefs.AutomaticSubtitleRules(t.Context(), ownerUser.ID, key, "en", trackprefs.Scope{})
+			if err != nil || (saved != nil) != listed || sel.subtitleSet != listed || listed && sel.subtitle != -1 {
+				t.Fatalf("empty menu must leave automatic subtitles available: selection=%+v saved=%+v err=%v", sel, saved, err)
+			}
+		})
+	}
+}

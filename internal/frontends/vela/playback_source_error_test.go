@@ -30,7 +30,7 @@ func TestVelaSourceProblemSeparatesLocalizedMessageAndPluginDetail(t *testing.T)
 		t.Fatal(decodeErr)
 	}
 	if w.Code != http.StatusUnprocessableEntity || body.Error.Code != "playback_unavailable" ||
-		body.Error.Message != "This title can't play right now. Try again in a few minutes." || body.Error.Detail != "" {
+		body.Error.Message != "This title can't play right now." || body.Error.Detail != "" {
 		t.Fatalf("Vela rejection = %d %+v", w.Code, body.Error)
 	}
 }

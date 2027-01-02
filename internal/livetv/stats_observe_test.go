@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -175,6 +176,39 @@ func TestLiveTVObserveSessionTuneFailureAndCancel(t *testing.T) {
 	for _, secret := range []string{"SECRET_USER", "SECRET_PASS", "SECRET_BODY", up.URL} {
 		if strings.Contains(got.problem, secret) {
 			t.Fatalf("tune failure observation leaked %q: %s", secret, got.problem)
+		}
+	}
+}
+
+// The server that lost a channel ends its part of it without an end in the
+// history.
+func TestLiveStopOfAMovedPlayIsQuiet(t *testing.T) {
+	var ended atomic.Int32
+	s := testService(t, Options{ObserveSession: func(_ *core.PlaySession, done bool, _ string) {
+		if done {
+			ended.Add(1)
+		}
+	}})
+	now := time.Now()
+	for i, ctx := range []context.Context{core.WithLiveMoved(t.Context()), t.Context()} {
+		id := []string{"moved", "stopped"}[i]
+		ss := &session{
+			info: SessionInfo{ID: id, UserID: 7, Channel: Channel{ID: "ch", Name: "News"}, StartedAt: now},
+			last: now,
+			view: core.PlaySession{ID: id, UserID: 7, ClientID: "tv", TitleName: "News", StartedAt: now, Origin: "Live TV", LiveChannel: &core.LiveChannel{ID: "ch", Name: "News"}},
+		}
+		s.mu.Lock()
+		s.sessions[id] = ss
+		s.mu.Unlock()
+		w := s.observeMedia(httptest.NewRecorder(), ss)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("piece"))
+		w.done()
+		if err := s.Stop(ctx, id, &core.User{ID: 7}); err != nil {
+			t.Fatal(err)
+		}
+		if got := ended.Load(); got != int32(i) {
+			t.Fatalf("%s: %d ends recorded", id, got)
 		}
 	}
 }

@@ -94,13 +94,6 @@ func TestSlowCopyThatArrivesStillPlays(t *testing.T) {
 				if took < tc.from || took > tc.to {
 					t.Errorf("it took %s, want %s to %s", took, tc.from, tc.to)
 				}
-				h.m.mu.Lock()
-				defer h.m.mu.Unlock()
-				for k := range h.m.stalePrefers {
-					if how := tc.copies[k.release]; !how.silent {
-						t.Errorf("%s is marked although it only came slowly", k.release)
-					}
-				}
 			})
 		})
 	}

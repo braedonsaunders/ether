@@ -2,7 +2,9 @@ package plex
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
@@ -287,5 +289,39 @@ func TestLiveDVRMovieAndGUIDHints(t *testing.T) {
 	create := "/media/subscriptions?targetLibrarySectionID=28&type=1&" + sub["parameters"].(string)
 	if resp := f.request(t, http.MethodPost, create, headers); resp.Code != http.StatusOK || !strings.Contains(resp.Body.String(), `"type":1`) {
 		t.Fatalf("movie create: %d %s", resp.Code, resp.Body)
+	}
+}
+
+func TestPlexSavedSlotAiring(t *testing.T) {
+	f, s, c := namedLiveFixture(t, "PPV 01: Otters @ Comets 19:00-21:00")
+	ctx := frontend.WithLiveApp(t.Context(), "plex")
+	u := &frontend.User{ID: 1, IsOwner: true}
+	live := s.Frontend()
+	ps, err := live.GuideForChannels(ctx, u, fixedNow, fixedNow.Add(time.Minute), []string{c.ID})
+	if err != nil || len(ps) != 1 {
+		t.Fatal(err, len(ps))
+	}
+	w := httptest.NewRecorder()
+	body := fmt.Sprintf(`{"schedule":[{"sourceId":%q,"group":%q}]}`, c.SourceID, c.Group)
+	s.Handler().ServeHTTP(w, httptest.NewRequest("POST", "/tidy/apply", strings.NewReader(body)))
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if cs, err := live.AllowedChannels(ctx, u); err != nil || len(cs) != 0 {
+		t.Fatal("listing", len(cs), err)
+	}
+	if err := s.WaitForAppAvailability(ctx, u); err != nil {
+		t.Fatal(err)
+	}
+	d := &dvrWireFixture{LiveTV: live, programme: ps[0]}
+	f.srv.setLiveTV(d)
+	headers := map[string]string{"Accept": "application/json"}
+	resp := f.request(t, "POST", "/media/subscriptions?targetLibrarySectionID=27&type=4&ratingKey="+url.QueryEscape(ps[0].ID), headers)
+	if resp.Code >= 300 || d.job.ProgrammeID != ps[0].ID {
+		t.Fatal(resp.Code, resp.Body.String())
+	}
+	tune := f.request(t, "POST", "/livetv/dvrs/1/channels/"+c.ID+"/tune", map[string]string{"X-Plex-Client-Identifier": "client-1"})
+	if tune.Code != 200 {
+		t.Fatal(tune.Code, tune.Body.String())
 	}
 }

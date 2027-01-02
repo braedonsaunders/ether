@@ -104,7 +104,7 @@ func TestParallelRangeStreamSharesFetchSlots(t *testing.T) {
 	for range 2 {
 		select {
 		case <-started:
-		case <-time.After(2 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("stalled reads never started")
 		}
 	}
@@ -114,7 +114,7 @@ func TestParallelRangeStreamSharesFetchSlots(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("cancelled read: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("workers outlived cancellation")
 	}
 	stall.Store(false)

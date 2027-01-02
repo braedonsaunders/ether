@@ -423,7 +423,7 @@ func TestFilmThatIsNotKeptAnyMore(t *testing.T) {
 	f, k, _ := keptFixture(t)
 	allowed := f.svc.o.Allowed
 	f.svc.o.Allowed = func(ctx context.Context, u *core.User, title *core.Title) bool {
-		return allowed(ctx, u, title) && (title.Key != core.MovieKey(1) || core.DetailCollectionPolicy(ctx))
+		return allowed(ctx, u, title) && (title.Key != core.MovieKey(1) || core.Unreleased(ctx))
 	}
 	for _, key := range []core.RatingKey{core.MovieKey(1), core.MovieKey(3)} {
 		k.titles.Films[key], k.words[key] = KeptDate{day(20), ReleaseDigital}, "unreleased"

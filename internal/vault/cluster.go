@@ -15,6 +15,14 @@ import (
 // FramePeer exchanges sealed frames with a specific live member.
 type FramePeer func(context.Context, string, Key, []byte) ([]byte, error)
 
+// ErrPeerSilent: a member that counts as live gave no answer in time. A refusal, or a
+// frame it doesn't have, is an answer.
+var ErrPeerSilent = errors.New("vault: the other server gave no answer")
+
+// peerRest is how long a silent member is asked for no frame: every Play of a release
+// whose file it has would wait for it, more than once.
+const peerRest = time.Minute
+
 type clusteredStore struct {
 	ReplicaStore
 	node    clusterbus.Node
@@ -22,11 +30,13 @@ type clusteredStore struct {
 	iv      *clusterbus.Invalidator
 	mu      sync.Mutex
 	pending map[Key]struct{}
+	silent  map[string]time.Time // members asked for no frame until then
 	wake    chan struct{}
 }
 
 var (
 	_ Capper         = (*clusteredStore)(nil)
+	_ Copier         = (*clusteredStore)(nil)
 	_ SearchCounter  = (*clusteredStore)(nil)
 	_ PageLister     = (*clusteredStore)(nil)
 	_ RejectedForget = (*clusteredStore)(nil)
@@ -36,7 +46,7 @@ var (
 
 func WithCluster(ctx context.Context, local ReplicaStore, node clusterbus.Node, peer FramePeer, log *slog.Logger) (Store, func()) {
 	ctx, cancel := context.WithCancel(ctx)
-	s := &clusteredStore{ReplicaStore: local, node: node, peer: peer, pending: make(map[Key]struct{}), wake: make(chan struct{}, 1)}
+	s := &clusteredStore{ReplicaStore: local, node: node, peer: peer, pending: make(map[Key]struct{}), silent: make(map[string]time.Time), wake: make(chan struct{}, 1)}
 	s.iv = clusterbus.NewInvalidator(node, "vault", log, func(context.Context, []string, bool) { local.DropCache() })
 	if peer == nil || node == nil {
 		return s, func() { cancel(); s.iv.Close() }
@@ -121,6 +131,9 @@ func (s *clusteredStore) SetLayout(ctx context.Context, k Key, layout Layout) er
 	return err
 }
 
+// CopyToSecond queues a copy of k to another living server, unless one has it.
+func (s *clusteredStore) CopyToSecond(k Key) { s.queuePush(k) }
+
 func (s *clusteredStore) queuePush(k Key) {
 	if s.peer == nil || s.node == nil {
 		return
@@ -145,6 +158,32 @@ func (s *clusteredStore) StaleDead(ctx context.Context, after Key, limit int) ([
 		return l.StaleDead(ctx, after, limit)
 	}
 	return nil, nil
+}
+
+func (s *clusteredStore) DueDead(ctx context.Context, after Key, limit int) ([]Entry, error) {
+	if l, ok := s.ReplicaStore.(DueHealth); ok {
+		return l.DueDead(ctx, after, limit)
+	}
+	return nil, nil
+}
+
+func (s *clusteredStore) NextLook(ctx context.Context) (time.Time, bool, error) {
+	if l, ok := s.ReplicaStore.(DueHealth); ok {
+		return l.NextLook(ctx)
+	}
+	return time.Time{}, false, nil
+}
+
+func (s *clusteredStore) MarkLook(ctx context.Context, observed Entry, h Health, scope string) error {
+	l, ok := s.ReplicaStore.(DueHealth)
+	if !ok {
+		return nil
+	}
+	err := l.MarkLook(ctx, observed, h, scope)
+	if err == nil {
+		s.iv.Notify(string(observed.Key))
+	}
+	return err
 }
 
 func (s *clusteredStore) SetProviderScope(scope string) {
@@ -224,22 +263,40 @@ func (s *clusteredStore) Get(ctx context.Context, k Key) (*Record, error) {
 	if !errors.Is(err, ErrPayloadMissing) || s.peer == nil || s.node == nil {
 		return r, err
 	}
+	asked := ctx
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	holders, e := s.Holders(ctx, k)
 	if e != nil {
 		return nil, e
 	}
+	// A server that is gone isn't asked, so a dead holder costs no wait. When
+	// membership can't be read, every holder is asked.
+	live, liveErr := s.node.LiveNodes(ctx)
 	for _, id := range holders {
-		if id == s.node.NodeID() {
+		if id == s.node.NodeID() || liveErr == nil && !live[id] || s.rests(id) {
 			continue
 		}
 		frame, e := s.peer(ctx, id, k, nil)
+		if asked.Err() == nil && (errors.Is(e, ErrPeerSilent) || errors.Is(e, context.DeadlineExceeded)) {
+			s.mu.Lock()
+			s.silent[id] = time.Now().Add(peerRest)
+			s.mu.Unlock()
+		}
 		if e == nil && s.InstallFrame(ctx, k, frame) == nil {
 			return s.ReplicaStore.Get(ctx, k)
 		}
 	}
+	if own, ok := s.ReplicaStore.(*library); ok {
+		return own.ownCopy(ctx, k)
+	}
 	return nil, ErrPayloadMissing
+}
+
+func (s *clusteredStore) rests(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return time.Now().Before(s.silent[id])
 }
 
 func (s *clusteredStore) MarkHealth(ctx context.Context, k Key, h Health) error {

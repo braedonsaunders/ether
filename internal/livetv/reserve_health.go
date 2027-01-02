@@ -1,8 +1,12 @@
 package livetv
 
 import (
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // UpstreamHealth is the state of one session's provider input: what Steady's
@@ -34,6 +38,8 @@ type UpstreamHealth struct {
 	// Stalled reports that the provider stopped delivering and Ether is
 	// reconnecting the same source while the reserve plays.
 	Stalled bool
+	// Stalls counts those stops (TS only), also the ones already over.
+	Stalls int64
 	// Failed reports that the transport is gone and reconnecting the same
 	// source has failed repeatedly: fail over now. The reserve still plays
 	// out before the reader sees EOF.
@@ -63,9 +69,13 @@ type UpstreamHealth struct {
 	// TS picture recovery uses the ring-only threshold because pace-ahead
 	// measures media handed off, even if the decoder cannot turn it into pictures.
 	pictureStallAfter time.Duration
+	// normalCadence is known only for a tap with no raised stall limit.
+	normalCadence bool
 	// copyCadence is the steady recent video keyframe gap (TS sliding window)
 	// or longest segment in the current provider window (HLS).
 	copyCadence time.Duration
+	// torn counts the places where packets of the picture were missing (TS).
+	torn int64
 	// copyTypicalCadence is the median segment duration in the current HLS
 	// provider window, used to distinguish single-GOP segments from multi-GOP
 	// provider segments that copy-relay subdivides at inner keyframes.
@@ -140,6 +150,15 @@ func (s *Service) inputHealth(ss *session) (UpstreamHealth, bool) {
 		return UpstreamHealth{}, false
 	}
 	return snap.read(), true
+}
+
+// silent reports a transport stream that has sent nothing for a second: it is stopping, and
+// says nothing about its keyframes. Soon it counts as stalled or it goes on.
+func (h UpstreamHealth) silent() bool { return h.Kind == "ts" && h.DataAge >= time.Second }
+
+// sending reports a transport stream that arrives.
+func (h UpstreamHealth) sending() bool {
+	return h.Kind == "ts" && !h.Stalled && !h.Failed && h.Reconnects == 0
 }
 
 // healthSnap is one published, immutable view of a grant's input.
@@ -230,6 +249,57 @@ func (s *Service) relayInputFormat(ss *session) (string, error) {
 
 // relayJoinQuery is the relay URL query naming a reader's join point.
 const relayJoinQuery = "join"
+
+// relayPairQuery names one decoder's input in the relay URL.
+const relayPairQuery = "pair"
+
+// pairedReader is what one decoder's input was given.
+type pairedReader struct {
+	pictures, fullOnes atomic.Int64
+	stopped            atomic.Int64 // where its picture's time began anew, 0 while it goes on
+	open               atomic.Int64 // connections reading it
+}
+
+// pairedInput makes input a decoder's own: its pictures are counted, and the full ones
+// among them, and it stops where the picture's time began anew while it was away. Only
+// the tap of a transport stream knows them.
+func (s *Service) pairedInput(ss *session, input string) (string, func() (transcode.PictureCount, bool)) {
+	g := s.sessionGrant(ss)
+	if g == nil {
+		return input, nil
+	}
+	rd := &pairedReader{}
+	g.mu.Lock()
+	if g.paired == nil {
+		g.paired = map[int]*pairedReader{}
+	}
+	g.pairs++
+	n := g.pairs
+	g.paired[n] = rd
+	for old, reader := range g.paired {
+		if old <= n-8 && reader.open.Load() == 0 {
+			delete(g.paired, old)
+		}
+	}
+	g.mu.Unlock()
+	mark := "?"
+	if strings.Contains(input, "?") {
+		mark = "&"
+	}
+	return input + mark + relayPairQuery + "=" + strconv.Itoa(n), func() (transcode.PictureCount, bool) {
+		g.mu.Lock()
+		t := g.tap
+		g.mu.Unlock()
+		return transcode.PictureCount{All: rd.pictures.Load(), Full: rd.fullOnes.Load(), Anew: rd.stopped.Load()}, t != nil && t.ts != nil
+	}
+}
+
+func (g *inputGrant) pairedReader(name string) *pairedReader {
+	n, _ := strconv.Atoi(name)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.paired[n]
+}
 
 func (s *Service) sessionGrant(ss *session) *inputGrant {
 	if ss == nil {

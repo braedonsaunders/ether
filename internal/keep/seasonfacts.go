@@ -228,7 +228,7 @@ func (s *Store) strictPins(ctx context.Context, show core.RatingKey) (keys []cor
 // keep, because the show was stopped and kept again, was part of the season's
 // last search all the same if it was out by then.
 func (s *Store) readSearches(ctx context.Context, st *seasonState, f *seasonFacts) error {
-	if ok, err := s.applied(ctx, "keep", seasonStep, seasonAutoStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	waits, err := s.SeasonWaits(ctx, st.show, st.season)
@@ -299,7 +299,7 @@ func (p *Pack) lacks(n int) bool {
 // season's last search that can still be got (listFor). A list made for another
 // state of its keep, or for another episode, is none.
 func (s *Store) readOffers(ctx context.Context, season seasonKey, f *seasonFacts) error {
-	if ok, err := s.applied(ctx, "keep", seasonStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	var raw string

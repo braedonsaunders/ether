@@ -4,13 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"slices"
+
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func updateSQLiteTitleProjections(ctx context.Context, tx *sql.Tx, order, genres, keywords, facts []int64) error {
 	if err := execSQLiteKeys(ctx, tx, order, "UPDATE network_index_members AS m SET (score,popularity,released_ts)="+
 		"(SELECT t.rating,t.popularity,t.released_ts FROM catalog_titles t WHERE t.key=m.key)"+
 		" WHERE m.key IN (SELECT q.key FROM keys q) AND EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=m.key"+
-		" AND (m.score IS NOT t.rating OR m.popularity IS NOT t.popularity OR m.released_ts IS NOT t.released_ts))"); err != nil {
+		" AND (m.score IS NOT t.rating OR m.released_ts IS NOT t.released_ts OR "+copyMoved(store.SQLite, "m.popularity", "t.popularity", "m.key")+"))"); err != nil {
 		return err
 	}
 	if err := execSQLiteKeys(ctx, tx, order, "UPDATE network_index_keyword_members AS m SET (score,released_ts)="+
@@ -41,7 +43,7 @@ func updateSQLiteTitleProjections(ctx context.Context, tx *sql.Tx, order, genres
 		return err
 	}
 	return reconcileSQLiteProjection(ctx, tx, facts, "network_index_rule_facts", ruleFactColumns, ruleFactColumns,
-		ruleFactRows(ruleFacts, rowsByKeys, "1=1"), " ON CONFLICT DO NOTHING")
+		ruleFactRows(keptFacts, rowsByKeys, "1=1"), " ON CONFLICT DO NOTHING")
 }
 
 func reconcileSQLiteProjection(ctx context.Context, tx *sql.Tx, keys []int64, table, columns, identity, desired, conflict string) error {

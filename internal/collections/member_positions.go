@@ -59,9 +59,21 @@ type memberRow struct {
 // delete, then the rows to insert or rewrite.
 type memberPlan struct {
 	deletes []int64
+	// moving are those of deletes whose member gets another position.
+	moving  map[int64]bool
 	upserts []memberRow
 	// positions holds each new member's position, in the new order.
 	positions []int64
+}
+
+func (p *memberPlan) leave(pos int64, moving bool) {
+	p.deletes = append(p.deletes, pos)
+	if moving {
+		if p.moving == nil {
+			p.moving = map[int64]bool{}
+		}
+		p.moving[pos] = true
+	}
 }
 
 func (p *memberPlan) empty() bool { return len(p.deletes) == 0 && len(p.upserts) == 0 }
@@ -97,7 +109,7 @@ func planMembers(old []memberRow, keys []core.RatingKey, unshared map[core.Ratin
 	}
 	for j, r := range old {
 		if !kept[j] {
-			plan.deletes = append(plan.deletes, r.pos)
+			plan.leave(r.pos, seen[r.key])
 		}
 	}
 	fixed := make([]bool, len(keys))
@@ -109,7 +121,7 @@ func planMembers(old []memberRow, keys []core.RatingKey, unshared map[core.Ratin
 	}
 	placeRuns(plan.positions, fixed, -1, memberPosMax, func(i int) {
 		// An anchor spread to make room leaves its old position.
-		plan.deletes = append(plan.deletes, old[seq[i]].pos)
+		plan.leave(old[seq[i]].pos, true)
 	})
 	for i, k := range keys {
 		row := memberRow{pos: plan.positions[i], key: k, shared: !unshared[k], sortKey: sortKeys[k]}
@@ -247,16 +259,44 @@ func longestIncreasing(seq []int) []bool {
 // memberWriteChunk bounds the rows one member upsert binds.
 const memberWriteChunk = 200
 
-// applyMemberPlan writes plan in tx: the deletes, then the rows.
+// leavingPos is where a row waits whose member gets another one, out of the way of every
+// position in use.
+func leavingPos(pos int64) int64 { return -1 - pos }
+
+// applyMemberPlan writes plan in tx: the rows, then the deletes. A member that moves is
+// at its new position before it leaves the old one. What Ether derives from membership
+// (the networks of a series, for one) takes a title that is in no list out with all its
+// rows, and would write them again a moment later.
 func (s *Service) applyMemberPlan(ctx context.Context, tx *sql.Tx, id int64, plan *memberPlan) error {
-	// PostgreSQL can scan every position of this collection for a batch
-	// of deletes. Bind the whole set once so a rebuild never repeats
+	written := make(map[int64]bool, len(plan.upserts))
+	for _, r := range plan.upserts {
+		written[r.pos] = true
+	}
+	// A position that is left can be another member's new one. The row of one that leaves
+	// the list becomes the other's, and that of one that moves makes room first.
+	// No position in use is negative. PostgreSQL can scan every position of this
+	// collection for a batch of them. Bind the whole set once so a rebuild never repeats
 	// that scan per chunk. Positions can use all 62 bits.
-	if len(plan.deletes) != 0 {
-		positions, arg := store.IntegerKeyRows(store.DialectOf(s.db), plan.deletes)
-		if _, err := tx.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id=? AND pos IN (`+positions+`)`, id, arg); err != nil {
-			return err
+	var taken []int64
+	left := make([]int64, 0, len(plan.deletes))
+	for _, pos := range plan.deletes {
+		switch {
+		case !written[pos]:
+			left = append(left, pos)
+		case plan.moving[pos]:
+			taken, left = append(taken, pos), append(left, leavingPos(pos))
 		}
+	}
+	atPositions := func(query string, at []int64) error {
+		if len(at) == 0 {
+			return nil
+		}
+		positions, arg := store.IntegerKeyRows(store.DialectOf(s.db), at)
+		_, err := tx.ExecContext(ctx, query+` WHERE spec_id=? AND pos IN (`+positions+`)`, id, arg)
+		return err
+	}
+	if err := atPositions(`UPDATE collections_members SET pos=-1-pos`, taken); err != nil {
+		return err
 	}
 	for start := 0; start < len(plan.upserts); start += memberWriteChunk {
 		part := plan.upserts[start:min(start+memberWriteChunk, len(plan.upserts))]
@@ -271,11 +311,13 @@ func (s *Service) applyMemberPlan(ctx context.Context, tx *sql.Tx, id int64, pla
 			return err
 		}
 	}
-	return nil
+	return atPositions(`DELETE FROM collections_members`, left)
 }
 
 // readMemberRows reads a collection's stored members in position order.
-func readMemberRows(ctx context.Context, tx *sql.Tx, id int64) ([]memberRow, error) {
+func readMemberRows(ctx context.Context, tx interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, id int64) ([]memberRow, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT pos,key,shared,sort_key FROM collections_members WHERE spec_id=? ORDER BY pos`, id)
 	if err != nil {
 		return nil, err

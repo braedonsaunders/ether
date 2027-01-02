@@ -59,8 +59,11 @@ var (
 
 type inputRelay struct {
 	taps       tapRegistry // shared provider connections (upstream_tap.go)
+	door       openingDoor // how often each input is opened (opening_door.go)
 	mu         sync.Mutex
 	host       string // 127.0.0.1:port; "" until first use
+	srv        *http.Server
+	closing    chan struct{} // closed once the current/last srv.Close() returns
 	grants     map[[sha256.Size]byte]*inputGrant
 	bySess     map[*session]*inputGrant
 	copyInputs map[copyInputKey]*sharedCopyInput
@@ -80,7 +83,34 @@ type cachedManifest struct {
 	isMaster bool
 }
 
+// Only a backup probe can reuse an empty live window. Each opening
+// gets a new grant, and the player must always see fresh reloads.
+type emptyProbeWindow struct {
+	list  *cachedManifest
+	until time.Time
+}
+
+func (g *inputGrant) beginBackupProbe(cm *cachedManifest) {
+	if cm == nil || !cm.hls || cm.isMaster || bytes.Contains(cm.body, []byte("#EXTINF:")) {
+		return
+	}
+	m := parseHLSMedia(cm.body, cm.base)
+	if m.ended || m.master || len(m.segs) != 0 || m.target <= 0 {
+		return
+	}
+	g.emptyProbe.Store(&emptyProbeWindow{list: cm, until: time.Now().Add(m.target)})
+}
+
+func (g *inputGrant) probeWindow(raw string) *cachedManifest {
+	if window := g.emptyProbe.Load(); window != nil && window.list.raw == raw && time.Now().Before(window.until) {
+		return window.list
+	}
+	return nil
+}
+
 type inputGrant struct {
+	firstStart          atomic.Bool
+	emptyProbe          atomic.Pointer[emptyProbeWindow]
 	policy              streamURLPolicy
 	finite              bool
 	copyInput           *sharedCopyInput
@@ -114,21 +144,35 @@ type inputGrant struct {
 	splitPrograms  atomic.Bool
 	ownedRelay     atomic.Bool
 	renewalBacklog atomic.Bool
-	copyFallback   atomic.Pointer[relayCopyInput]
+	joinAt         atomic.Pointer[pieceStart] // where the next reader begins, once
 	refreshable    bool
 	streamRenewAt  time.Time
 	streamDenied   atomic.Bool
+	moved          atomic.Bool // the owner changed the input
 	// histChannel/histSrc name the source in its history (the session's
 	// original source entry, not the resolved URL); immutable.
-	histChannel string
-	histSrc     StreamSource
-	admitting   atomic.Bool // cold admission tries another input after one refusal
-	paced       atomic.Bool // initial provider tune-gap slot booked once per grant
-	reported    atomic.Bool // the grant's session has been counted in history
-	service     *Service
-	direct      *directStreamState // shared reuse/re-resolve state for direct live streams
+	radio         bool
+	grantedAt     time.Time
+	sampleAfter   atomic.Int64
+	histChannel   string
+	histSrc       StreamSource
+	early         openingTurn             // the opening it had before its turn
+	turn          atomic.Pointer[turnAsk] // the turn it was opened at (awaitTurn)
+	starting      atomic.Bool             // a viewer's start, which asks again after a refusal (askLineAgain)
+	lineBusy      atomic.Bool             // that viewer's own old stream has a line of this account, or it was refused before
+	retryAfter    atomic.Int32            // one extra opening after normal startup retries
+	lineRetry     atomic.Int32            // active fetches waiting for a provider line after HTTP 509
+	backupWaiting atomic.Bool             // a converted channel still needs a place for its standby
+	admitting     atomic.Bool             // cold admission tries another input after one refusal
+	paced         atomic.Bool             // initial provider tune-gap slot booked once per grant
+	reported      atomic.Bool             // the grant's session has been counted in history
+	handOver      atomic.Int64            // how far its reader runs ahead when it copies whole pieces (time.Duration); see relayProducer.handOver
+	service       *Service
+	direct        *directStreamState // shared reuse/re-resolve state for direct live streams
 
 	mu               sync.Mutex
+	paired           map[int]*pairedReader // the inputs of its last decoders; see pairedInput
+	pairs            int
 	directGen        uint64
 	tap              *upstreamTap    // the shared connection the root input reads through
 	manifest         *cachedManifest // cached root manifest (master kept for grant lifetime; media consumed once)
@@ -146,8 +190,8 @@ type inputGrant struct {
 }
 
 func (g *inputGrant) needsStreamRenewal(now time.Time) bool {
-	return g != nil && g.refreshable &&
-		(g.streamDenied.Load() || !g.streamRenewAt.IsZero() && !now.Before(g.streamRenewAt))
+	return g != nil && (g.moved.Load() || g.refreshable &&
+		(g.streamDenied.Load() || !g.streamRenewAt.IsZero() && !now.Before(g.streamRenewAt)))
 }
 
 func streamAccessExpired(status int) bool {
@@ -309,7 +353,7 @@ func (s *Service) grantInputForContext(ctx context.Context, ss *session, src Str
 	if err != nil {
 		return err
 	}
-	if _, _, err := policy.authorizeURL(ctx, u); err != nil {
+	if err := policy.bindStart(ctx, src.URL); err != nil {
 		return err
 	}
 	var b [32]byte
@@ -328,7 +372,18 @@ func (s *Service) grantInputForContext(ctx context.Context, ss *session, src Str
 	if ss.inputSource.ID != "" {
 		histSrc = ss.inputSource
 	}
+	if src.ID != "" && src.ID != histSrc.ID {
+		// The session changes its input and still names the one it leaves. The
+		// new one goes by its own entry: its address here may be a resolved one.
+		histSrc = src
+		for _, entry := range c.StreamSources {
+			if entry.ID == src.ID {
+				histSrc = entry
+			}
+		}
+	}
 	g := &inputGrant{policy: policy, finite: ss.archiveInput, variantCaps: core.ClientCaps{MaxHeight: ss.caps.MaxHeight, MaxBitrateKbps: ss.caps.MaxBitrateKbps}, login: lease, provider: providerForInput(entry, src, lease), reserve: reserve, lead: lead, steady: steady, service: s, direct: direct, directGen: directGen, histChannel: c.ID, histSrc: histSrc,
+		grantedAt: s.clockNow(), radio: readChannelLabel(c.sourceName(), time.Time{}, time.UTC).Radio,
 		log:   s.sessionLog(ss).With("input", src.ID),
 		token: base64.RawURLEncoding.EncodeToString(b[:]), origin: relayOrigin(u), headers: headers.Clone(), mediaHeaders: redirectMediaHeaders(src.Headers),
 		ctx: grantCtx, cancel: cancel, releaseSlot: release, inputRef: providerInputRef{source, inputKey}, slots: make(chan struct{}, relayConcurrency), source: source,
@@ -390,6 +445,7 @@ func (s *Service) transferInput(from, to *session) *inputGrant {
 		r.mu.Unlock()
 		return nil
 	}
+	g.retryAfter.Store(0)
 	delete(r.bySess, from)
 	old := r.bySess[to]
 	if old != nil && old != g {
@@ -471,12 +527,17 @@ func (s *Service) paceNewSessionInput(ctx context.Context, g *inputGrant) (time.
 		g.paced.Store(true)
 		return 0, nil
 	}
+	if g.starting.Load() && g.turn.Load() == nil {
+		if err := r.taps.knownFull(g.source, time.Now()); err != nil {
+			return 0, err
+		}
+	}
 	wait, err := s.paceGrant(ctx, g)
 	now := time.Now()
-	if err == nil && !g.finite && r.taps.providerReleaseAt(source, limit, now).After(now) {
+	if err == nil && !g.finite && r.taps.providerReleaseAt(source, limit, now, g.starting.Load()).After(now) {
 		// Like the tune gap, an existing cooldown belongs to provider
 		// admission. Keep it outside the candidate's probe window.
-		err = r.taps.waitForProviderRelease(ctx, source, limit)
+		err = r.taps.waitForProviderRelease(ctx, source, limit, g.starting.Load())
 		wait += time.Since(now)
 	}
 	return wait, err
@@ -486,27 +547,48 @@ func (s *Service) paceNewSessionInput(ctx context.Context, g *inputGrant) (time.
 // Subsequent HLS manifest reloads on the same grant reuse that initial open
 // instead of pacing the stream against itself.
 func (s *Service) paceGrant(ctx context.Context, g *inputGrant) (time.Duration, error) {
-	if g == nil || g.source == "" || !g.paced.CompareAndSwap(false, true) {
+	if g == nil || g.source == "" || g.paced.Load() {
+		return 0, nil
+	}
+	if err := s.earlyForDoor(g); err != nil {
+		return 0, err // before it takes a place in the provider's queue
+	}
+	if !g.paced.CompareAndSwap(false, true) {
 		return 0, nil
 	}
 	e, _ := s.sourceEntry(ctx, g.source)
-	wait, err := s.inputRelay.taps.reserveOpen(g.source, e.gap, e.perHour, time.Now())
+	now := time.Now()
+	booked := s.newStreamAt(g, e, now)
+	wait := booked.Sub(now)
+	err := s.inputRelay.taps.reserveOpen(g.source, e.perHour, now, booked)
 	if err != nil || wait <= 0 {
 		return 0, err
+	}
+	if g.retryAfter.Load() != 0 {
+		// A stream of the line ended between the check and admission.
+		s.inputRelay.taps.giveBack(g.source, booked, time.Now())
+		g.paced.Store(false)
+		return 0, ErrProviderPaced
 	}
 	if g.log != nil {
 		g.log.Info("live provider tune gap", "wait", wait)
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
+	turn := g.turn.Load()
+	turn.waitsInLine(true)
+	defer turn.waitsInLine(false)
 	select {
 	case <-timer.C:
 		return wait, nil
 	case <-ctx.Done():
-		return 0, context.Cause(ctx)
+		err = context.Cause(ctx)
 	case <-g.ctx.Done():
-		return 0, context.Cause(g.ctx)
+		err = context.Cause(g.ctx)
 	}
+	s.inputRelay.taps.giveBack(g.source, booked, time.Now())
+	g.paced.Store(false)
+	return 0, err
 }
 
 func (r *inputRelay) dropLocked(ss *session, g *inputGrant) {
@@ -548,14 +630,21 @@ func (s *Service) prepareLiveOutputInput(ctx context.Context, ss *session) (bool
 	}
 	ss.mu.Lock()
 	c, src, headers := ss.info.Channel, ss.inputSource, ss.inputHeaders
-	serving := ss.servingProviderLocked()
+	serving, ephemeral := ss.servingProviderLocked(), ss.ephemeral
 	ss.mu.Unlock()
 	if err := ss.live(ctx); err != nil {
 		return false, err
 	}
-	if serving != nil && serving.active.sourceID != src.ID {
+	if !ephemeral {
+		c = s.withStoredInputs(ctx, c)
+	}
+	want := src.ID
+	if serving != nil {
+		want = serving.active.sourceID
+	}
+	if want != src.ID || !ephemeral && inputMoved(c, src) {
 		for _, candidate := range c.StreamSources {
-			if candidate.ID == serving.active.sourceID {
+			if candidate.ID == want {
 				raw, resolveHeaders, err := s.resolveStreamSource(ctx, c, &candidate)
 				if err != nil {
 					return false, err
@@ -591,7 +680,8 @@ func (s *Service) relayInput(ss *session) (string, error) {
 
 func (s *Service) startRelayLocked() error {
 	r := &s.inputRelay
-	if s.serviceContext().Err() != nil {
+	ctx := s.serviceContext()
+	if ctx.Err() != nil {
 		return core.ErrNotAvailable
 	}
 	if r.host != "" {
@@ -610,13 +700,58 @@ func (s *Service) startRelayLocked() error {
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
 	r.host = ln.Addr().String()
-	r.grants, r.bySess = map[[sha256.Size]byte]*inputGrant{}, map[*session]*inputGrant{}
+	r.srv = srv
+	r.closing = make(chan struct{})
+	if r.grants == nil {
+		r.grants = map[[sha256.Size]byte]*inputGrant{}
+	}
+	if r.bySess == nil {
+		r.bySess = map[*session]*inputGrant{}
+	}
 	go srv.Serve(ln)
 	go func() {
-		<-s.serviceContext().Done()
-		srv.Close()
+		<-ctx.Done()
+		s.stopRelayServer(srv)
 	}()
 	return nil
+}
+
+func (s *Service) stopRelayServer(srv *http.Server) {
+	r := &s.inputRelay
+	r.mu.Lock()
+	var done chan struct{}
+	if r.srv == srv {
+		r.host = ""
+		r.srv = nil
+		done = r.closing
+	}
+	r.mu.Unlock()
+	if done != nil {
+		_ = srv.Close()
+		close(done)
+	}
+}
+
+func (s *Service) closeInputRelay() {
+	r := &s.inputRelay
+	r.mu.Lock()
+	srv := r.srv
+	done := r.closing
+	if srv != nil {
+		r.host = ""
+		r.srv = nil
+	}
+	r.mu.Unlock()
+	if srv != nil {
+		_ = srv.Close()
+		if done != nil {
+			close(done)
+		}
+		return
+	}
+	if done != nil {
+		<-done
+	}
 }
 
 func (g *inputGrant) requestScope() (origin string, headers, mediaHeaders http.Header) {
@@ -632,6 +767,22 @@ func (g *inputGrant) rootURL() string {
 		return res.url
 	}
 	return ""
+}
+
+func (g *inputGrant) requestPolicy(raw string) (streamURLPolicy, bool) {
+	policy := g.policy
+	if policy.start == nil {
+		return policy, false
+	}
+	start := policy.start.String()
+	root := g.rootURL()
+	if root != "" && root != start {
+		// A direct-stream refresh can replace the root. Its replacement does
+		// not inherit the previous address's permission to follow references.
+		policy.ownerApproved = false
+		start = root
+	}
+	return policy, raw != start
 }
 
 // syncDirect aligns this grant with the latest resolved direct-stream URL and
@@ -802,19 +953,6 @@ func (s *Service) serveInputRelay(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	if token, name, ok := strings.Cut(strings.TrimPrefix(r.URL.EscapedPath(), relayPathPrefix), "/copy-fallback/"); ok && strings.HasPrefix(r.URL.EscapedPath(), relayPathPrefix) {
-		s.inputRelay.mu.Lock()
-		grant := s.inputRelay.grants[tokenKey(token)]
-		s.inputRelay.mu.Unlock()
-		if grant != nil && grant.ctx.Err() == nil {
-			if input := grant.copyFallback.Load(); input != nil {
-				input.serve(w, r, name)
-				return
-			}
-		}
-		http.NotFound(w, r)
-		return
-	}
 	g, raw, root, ok := s.inputRelay.lookup(r.URL.EscapedPath())
 	if !ok {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -836,6 +974,12 @@ func (s *Service) serveInputRelay(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// The input itself is read through its shared provider connection.
+	if root {
+		if cm := g.probeWindow(raw); cm != nil {
+			s.serveRelayManifest(w, g, raw, cm.base, bytes.NewReader(cm.body), true)
+			return
+		}
+	}
 	if root && s.serveTapped(w, r, g, raw) {
 		return
 	}
@@ -917,7 +1061,7 @@ func (s *Service) serveInputRelay(w http.ResponseWriter, r *http.Request) {
 				zr.Close()
 				if err == nil && len(plain) <= relayManifestLimit {
 					if t := trimManifestHead(plain); bytes.HasPrefix(t, []byte("#EXTM3U")) {
-						s.serveRelayManifest(w, g, raw, res.Request.URL, bytes.NewReader(plain), true)
+						s.serveRelayManifest(w, g, raw, streamPlaylistBase(res), bytes.NewReader(plain), true)
 						return
 					}
 				}
@@ -932,7 +1076,11 @@ func (s *Service) serveInputRelay(w http.ResponseWriter, r *http.Request) {
 	mpd := bytes.HasPrefix(head, []byte("<?xml")) || bytes.HasPrefix(head, []byte("<MPD")) ||
 		(bytes.HasPrefix(head, []byte("<")) && strings.Contains(ctype, "xml"))
 	if hls || mpd {
-		s.serveRelayManifest(w, g, raw, res.Request.URL, body, hls)
+		s.serveRelayManifest(w, g, raw, streamPlaylistBase(res), body, hls)
+		return
+	}
+	if b, _ := body.Peek(min(body.Buffered(), 512)); root && !g.finite && textAnswer(b, g.policy.openingAddress(raw)) != nil {
+		http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		return
 	}
 	if h := g.hlsIfAny(); h != nil {
@@ -965,18 +1113,23 @@ func (s *Service) serveInputRelay(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	var media io.Reader = body
+	if fingerprint != nil {
+		media = io.TeeReader(body, fingerprint)
+	}
+	media = relayPackets(media)
 	for {
-		n, err := body.Read(buf)
+		n, err := media.Read(buf)
 		if n > 0 {
 			if _, werr := w.Write(buf[:n]); werr != nil {
 				return
 			}
-			if fingerprint != nil {
-				_, _ = fingerprint.Write(buf[:n])
-			}
 			_ = rc.Flush()
 		}
 		if err != nil {
+			if h := g.hlsIfAny(); err == io.EOF && h != nil {
+				h.gave(raw)
+			}
 			if err == io.EOF && fingerprint != nil {
 				var digest [sha256.Size]byte
 				fingerprint.Sum(digest[:0])
@@ -1045,11 +1198,8 @@ func (s *Service) writeRelayManifest(w http.ResponseWriter, g *inputGrant, base 
 	host := s.inputRelay.host
 	s.inputRelay.mu.Unlock()
 	exact := func(raw string) (string, error) {
-		// A playlist fetched over TLS may name plain-HTTP segment hosts (an
-		// https origin serving http://<ip>:80 segments). The provider chose
-		// them, and every IPTV player fetches them, exactly as with an http
-		// redirect hop (scopeInputRedirects). The source's credentials stay
-		// on its own origin: relayFetchAs sends them only there.
+		// Each registered URL is authorized at fetch time, including every
+		// redirect, so late grant changes also apply to cached playlists.
 		if _, err := url.Parse(raw); err != nil || !validHTTP(raw) {
 			return "", errRelayUnsupported
 		}
@@ -1130,7 +1280,7 @@ func (s *Service) fetchRelayPlaylist(ctx context.Context, g *inputGrant, raw str
 			zr.Close()
 			if perr == nil && len(plain) <= relayManifestLimit {
 				if t := trimManifestHead(plain); bytes.HasPrefix(t, []byte("#EXTM3U")) {
-					return relayPlaylistFetch{body: plain, base: res.Request.URL, status: res.StatusCode, ctype: res.Header.Get("Content-Type"), hls: true}
+					return relayPlaylistFetch{body: plain, base: streamPlaylistBase(res), status: res.StatusCode, ctype: res.Header.Get("Content-Type"), hls: true}
 				}
 			}
 		}
@@ -1147,7 +1297,7 @@ func (s *Service) fetchRelayPlaylist(ctx context.Context, g *inputGrant, raw str
 	head := trimManifestHead(b)
 	return relayPlaylistFetch{
 		body:   b,
-		base:   res.Request.URL,
+		base:   streamPlaylistBase(res),
 		status: res.StatusCode,
 		ctype:  res.Header.Get("Content-Type"),
 		hls:    bytes.HasPrefix(head, []byte("#EXTM3U")),
@@ -1494,7 +1644,7 @@ func scopeInputRedirects(client *http.Client, origin string, headers http.Header
 // relayIOTimeout; the body is then bounded by the caller's idle reader.
 // Errors never carry the upstream URL to the caller's response.
 func (s *Service) relayFetch(ctx context.Context, cancel context.CancelFunc, g *inputGrant, raw string, in *http.Request) (*http.Response, error) {
-	return s.relayFetchAs(ctx, cancel, g, raw, in, false)
+	return s.relayFetchAs(g.opensStart(ctx), cancel, g, raw, in, false)
 }
 
 // relayFetchAs fetches one upstream object. segment marks a media segment
@@ -1505,7 +1655,8 @@ func (s *Service) relayFetch(ctx context.Context, cancel context.CancelFunc, g *
 // the reserve plays on; a slow answer would stall the decoder instead.
 func (s *Service) relayFetchAs(ctx context.Context, cancel context.CancelFunc, g *inputGrant, raw string, in *http.Request, segment bool) (*http.Response, error) {
 	if input := g.copyInput; input != nil && input.hasManifest() {
-		if err := g.policy.checkRaw(ctx, raw); err != nil {
+		policy, resource := g.requestPolicy(raw)
+		if err := policy.checkRaw(ctx, raw, resource); err != nil {
 			return nil, err
 		}
 		key := copyObjectKey{url: raw, byteRange: in.Header.Get("Range"), ifRange: in.Header.Get("If-Range")}
@@ -1521,7 +1672,8 @@ func (s *Service) relayFetchAs(ctx context.Context, cancel context.CancelFunc, g
 		})
 		if !errors.Is(err, errCopyObjectTooLarge) {
 			if err == nil && g.policy.pluginID != "" {
-				if err = g.policy.checkRaw(ctx, res.Request.URL.String()); err != nil {
+				req := res.Request
+				if _, _, _, err = policy.authorizeURL(ctx, req.URL, resource || req.Response != nil); err != nil {
 					res.Body.Close()
 					return nil, err
 				}
@@ -1571,11 +1723,9 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 			return nil
 		}
 	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil, errRelayUnsupported
-	}
-	s.applyStreamURLPolicy(&client, g.policy)
+	forward := relayRequestHeaders(in, "Range", "If-Range")
+	policy, resource := g.requestPolicy(raw)
+	s.applyStreamURLPolicy(&client, policy, resource, forward, mediaHeaders)
 	var account string
 	var limit int
 	if !segment && !g.finite {
@@ -1585,16 +1735,27 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 	// A provider that sells connections counts every attempt; it gets one,
 	// apart from paced retries for a connection-limit refusal.
 	attempts := 3
-	if cached || g.admitting.Load() && !segment {
+	// Only the first root request belongs to the retry. Once the input
+	// becomes HLS the same grant may load that playlist again.
+	previous := 0
+	if !segment && g.retryAfter.Load() != 0 && g.opens(raw) {
+		previous = int(g.retryAfter.Swap(0))
+	}
+	once := previous > 0
+	if cached || once || g.admitting.Load() && !segment {
 		attempts = 1
 	} else if segment {
 		attempts = 2
 	} else if g.source != "" && s.sourceConnectionLimit(ctx, g.source) > 0 {
 		attempts = 1
 	}
-	// Headers wait at most relayIOTimeout, and never past the opener's
-	// startup deadline.
+	// openTap handles the first reader's deadline by checking for other
+	// readers. A second, unconditional timer would cut them off too.
+	// Cached redirect attempts still have their own shorter limit.
 	budget := func() time.Duration {
+		if !cached && ctx.Value(sharedOpeningKey{}) != nil {
+			return relayIOTimeout
+		}
 		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < relayIOTimeout {
 			return max(time.Until(dl), 0)
 		}
@@ -1602,11 +1763,20 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 	}
 	var last error
 	var limitRetries int
+	// A 509 has its own paced retries. Publish a refusal only where
+	// the fetch actually gives up, whichever budget ends it.
+	var refusedKey string
+	finish := func() (*http.Response, error) {
+		if refusedKey != "" {
+			s.inputRelay.door.failed(refusedKey, last)
+		}
+		return nil, last
+	}
 	for attempt := 1; ; {
 		if account != "" {
-			if err := s.inputRelay.taps.waitForProviderRelease(ctx, account, limit); err != nil {
+			if err := s.inputRelay.taps.waitForProviderRelease(ctx, account, limit, isStart(ctx)); err != nil {
 				if limitRetries > 0 && ctx.Err() == nil {
-					return nil, last
+					return finish()
 				}
 				return nil, err
 			}
@@ -1615,19 +1785,30 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 		if err != nil {
 			return nil, errRelayUnsupported
 		}
-		if relayOrigin(u) == origin {
-			req.Header = headers.Clone()
-		}
-		applyMediaHeaders(req, mediaHeaders)
+		policy.requestHeaders(req, origin, headers, mediaHeaders)
 		if req.Header.Get("User-Agent") == "" && ua != "" {
 			req.Header.Set("User-Agent", ua)
 		}
-		for _, name := range []string{"Range", "If-Range"} {
-			if v := in.Header.Get(name); v != "" {
-				req.Header.Set(name, v)
+		applyMediaHeaders(req, forward)
+		door, opening := &s.inputRelay.door, ""
+		if !segment && g.opens(raw) {
+			opening = g.openingKey(raw)
+			if err := door.enterMarked(ctx, opening, previous, &g.early); err != nil {
+				// The opening burst can end a retry before another
+				// request goes out. Keep the provider's last answer.
+				if refusedKey != "" && ctx.Err() == nil {
+					door.failed(refusedKey, last)
+					// enter already copied the previous answer. Keep its
+					// pacing deadline but report this fetch's refusal.
+					var early *earlyOpeningError
+					if errors.As(err, &early) {
+						return nil, &earlyOpeningError{until: early.until, why: last}
+					}
+				}
+				return nil, err
 			}
 		}
-		if !segment && !g.reserveUpstreamAttempt(ctx) {
+		if opening == "" && !segment && !g.reserveUpstreamAttempt(ctx) {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -1635,13 +1816,21 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 		}
 		// Backoff consumes the caller's startup deadline, not the per-I/O
 		// response-header timeout for the request that follows it.
+		if !g.login.mayRead() {
+			return nil, ErrProviderBusy
+		}
 		var timedOut atomic.Bool
 		t := time.AfterFunc(budget(), func() { timedOut.Store(true); cancel() })
-		res, err := client.Do(req)
+		g.turn.Load().asks()
+		res, err := g.login.send(&client, req)
+		if err == nil {
+			err = policy.checkMedia(res)
+		}
+		err = policy.requestError(err)
 		if err == nil && g.refreshable && streamAccessExpired(res.StatusCode) {
 			g.streamDenied.Store(true)
 		}
-		if !segment {
+		if opening == "" && !segment {
 			g.finishUpstreamAttempt(err != nil || res.StatusCode >= 400)
 		}
 		t.Stop()
@@ -1660,7 +1849,22 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 			}
 			return nil, context.DeadlineExceeded
 		}
+		if refusedInText(err) && res != nil {
+			if opening != "" {
+				door.failed(opening, err)
+			}
+			res.Body.Close()
+			return nil, err
+		}
+		if opening != "" && err == nil && res.StatusCode < 400 {
+			res.Body = &openingBody{ReadCloser: res.Body, door: door, key: opening, input: policy.openingAddress(raw), opened: time.Now(), turn: g.turn.Load()}
+		}
 		if err == nil && res.StatusCode < 500 && res.StatusCode != 429 {
+			if res.StatusCode < 400 {
+				s.inputRelay.taps.noteDelivered(g.inputRef)
+			} else if opening != "" {
+				door.failed(opening, providerResponseError(res.StatusCode))
+			}
 			return res, nil
 		}
 		if res != nil {
@@ -1670,20 +1874,33 @@ func (s *Service) fetchRelayUpstream(ctx context.Context, cancel context.CancelF
 			return nil, Diagnose("upstream_headers", ctx.Err())
 		}
 		if err != nil {
+			refusedKey = ""
 			last = Diagnose("upstream_headers", err)
 		} else {
+			refusedKey = opening
 			last = providerResponseError(res.StatusCode)
+			if isStart(ctx) && account != "" && noPlace(last) {
+				if at, _ := s.inputRelay.taps.nextTurn(g.source, time.Now()); saysFull(last) || g.lineBusy.Load() || !at.IsZero() {
+					return finish() // the line is what it needs, and the start sees to that
+				}
+			}
 			if res.StatusCode == 509 && account != "" {
 				s.inputRelay.taps.noteProviderRelease(account, true, time.Now())
-				if cached || limitRetries >= 2 {
-					return nil, last
+				if cached || once || limitRetries >= 2 {
+					return finish()
+				}
+				if limitRetries == 0 && opening != "" {
+					// A sole standby can use the line of a drained
+					// primary for the very next paced request.
+					g.lineRetry.Add(1)
+					defer g.lineRetry.Add(-1)
 				}
 				limitRetries++
 				continue
 			}
 		}
 		if attempt >= attempts {
-			return nil, last
+			return finish()
 		}
 		select {
 		case <-ctx.Done():
@@ -1734,11 +1951,13 @@ func (r *idleReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Bound a refusal episode across relay and media-tool retries. Successful
-// responses replenish it; concurrent requests reserve before touching the panel.
+// reserveUpstreamAttempt paces the playlists an input names, across relay and
+// media-tool retries: a second apart after a failure, and after openingBurst of
+// them one in openingRest. One that would wait longer than a player's request
+// lives is refused. A good answer ends it. The input itself has its own door.
 func (g *inputGrant) reserveUpstreamAttempt(ctx context.Context) bool {
 	g.mu.Lock()
-	if g.upstreamFailures+g.upstreamPending >= 28 {
+	if g.upstreamFailures >= openingBurst && (g.upstreamPending > 0 || time.Until(g.upstreamRetryAt) > openingWait) {
 		g.mu.Unlock()
 		return false
 	}
@@ -1771,7 +1990,11 @@ func (g *inputGrant) finishUpstreamAttempt(failed bool) {
 	g.upstreamPending--
 	if failed {
 		g.upstreamFailures++
-		if at := time.Now().Add(time.Second); g.upstreamRetryAt.Before(at) {
+		rest := time.Second
+		if g.upstreamFailures >= openingBurst {
+			rest = openingRest
+		}
+		if at := time.Now().Add(rest); g.upstreamRetryAt.Before(at) {
 			g.upstreamRetryAt = at
 		}
 	} else {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -63,19 +64,9 @@ type BadReleaseCleanup struct {
 func (s *Service) DueBadReleaseCleanups(ctx context.Context, node string, now time.Time, limit int) ([]BadReleaseCleanup, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT release_id,generation,attempts,switch_attempted FROM resolver_bad_release_cleanup
 		WHERE node_id=? AND due_at<=? ORDER BY due_at,release_id LIMIT ?`, node, now.UnixMilli(), limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var jobs []BadReleaseCleanup
-	for rows.Next() {
-		var job BadReleaseCleanup
-		if err := rows.Scan(&job.ReleaseID, &job.generation, &job.Attempts, &job.SwitchAttempted); err != nil {
-			return nil, err
-		}
-		jobs = append(jobs, job)
-	}
-	return jobs, rows.Err()
+	return rowset.Collect(rows, err, func(job *BadReleaseCleanup) error {
+		return rows.Scan(&job.ReleaseID, &job.generation, &job.Attempts, &job.SwitchAttempted)
+	})
 }
 
 func (s *Service) NextBadReleaseCleanup(ctx context.Context, node string) (time.Time, error) {

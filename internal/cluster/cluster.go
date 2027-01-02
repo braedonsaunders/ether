@@ -62,10 +62,21 @@ var (
 
 // Caps are a node's capabilities.
 type Caps struct {
-	LiveTVPlacement  bool `json:"liveTVPlacement,omitempty"`
-	LiveTVRecordings int  `json:"liveTVRecordings,omitempty"`
-	LiveTVWorker     bool `json:"liveTVWorker,omitempty"`
-	LiveTVSessions   int  `json:"liveTVSessions,omitempty"`
+	PlayTakeover bool `json:"playTakeover,omitempty"`
+	// ShortRecordings means a server keeps a recording job by the short lease: it
+	// renews it every second, and protects a running one whose server is gone.
+	ShortRecordings bool `json:"shortRecordings,omitempty"`
+	// LiveTVRelay means a full server accepts private viewer requests. Old
+	// full servers also report LiveTVWorker but cannot receive those requests.
+	LiveTVRecorder    string   `json:"liveTVRecorder,omitempty"`
+	LiveTVInputs      []string `json:"liveTVInputs,omitempty"`
+	LiveTVRelay       bool     `json:"liveTVRelay,omitempty"`
+	LiveTVRouted      bool     `json:"liveTVRouted,omitempty"`
+	LiveTVEncoderBusy bool     `json:"liveTVEncoderBusy,omitempty"`
+	LiveTVPlacement   bool     `json:"liveTVPlacement,omitempty"`
+	LiveTVRecordings  int      `json:"liveTVRecordings,omitempty"`
+	LiveTVWorker      bool     `json:"liveTVWorker,omitempty"`
+	LiveTVSessions    int      `json:"liveTVSessions,omitempty"`
 	// LiveTVWaiting reports a node that should serve Live TV but cannot yet
 	// take the placement lock because another node still holds it.
 	LiveTVWaiting bool         `json:"liveTVWaiting,omitempty"`
@@ -92,8 +103,15 @@ type Caps struct {
 	// Usenet connections (config server.clusterWeight; 0 means 1).
 	Weight int `json:"weight,omitempty"`
 	// EgressIP is the public address the node reaches the internet from,
-	// when known (providers may flag one account used from several).
+	// when known (providers may flag one account used from several). Kept for
+	// rolling upgrades with nodes that still publish one unclassified address.
 	EgressIP string `json:"egressIp,omitempty"`
+	// EgressDirectIP is the default outbound address, independent of managed
+	// service proxy routes. Empty means the probe is unavailable.
+	EgressDirectIP string `json:"egressDirectIp"`
+	// EgressRoutes maps active managed proxy routes to their measured public
+	// addresses. An empty value means a configured route could not be measured.
+	EgressRoutes map[string]string `json:"egressRoutes"`
 	// OnAirAssets is the On Air asset file format the node supports
 	// (onair.AssetFilesVersion); 0 means it reads asset bytes from the
 	// database only.

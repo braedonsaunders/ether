@@ -68,9 +68,14 @@ func (a *App) localRunner() *localmedia.Runner {
 		Gate:                      &localPlaybackGate{app: a},
 		ProbeFile:                 a.probeLocalFile,
 		ExpectedRuntime:           search.ExpectedRuntime,
-		OnScanFinished:            a.maybeMigrateArrFileReleases,
-		OnPlayed:                  a.warmLocalMarkers,
-		Logger:                    a.log,
+		AfterProbe: func(_ context.Context, _ localmedia.Root, file localmedia.File, _ localmedia.Probe) {
+			if a.resolver != nil {
+				a.resolver.OwnFileMeasured(file.TitleKey)
+			}
+		},
+		OnScanFinished: a.maybeMigrateArrFileReleases,
+		OnPlayed:       a.warmLocalMarkers,
+		Logger:         a.log,
 	})
 	a.localFilesRunner = r
 	return r
@@ -189,6 +194,7 @@ type localEpisodeLookup struct {
 }
 
 func (a *App) resolveLocalEpisodeCoordinates(ctx context.Context, ids identify.IDs, absolute []int, date string) []localmedia.EpisodeRef {
+	ctx = catalog.Keeping(ctx)
 	if a.catalog == nil {
 		return nil
 	}
@@ -228,6 +234,7 @@ func (a *App) resolveLocalEpisodeCoordinates(ctx context.Context, ids identify.I
 }
 
 func (a *App) loadLocalEpisodeLookup(ctx context.Context, id int64) localEpisodeLookup {
+	ctx = catalog.Keeping(ctx)
 	lookup := localEpisodeLookup{id: id}
 	show, err := a.catalog.Get(ctx, core.ShowKey(id))
 	if err != nil {
@@ -267,6 +274,7 @@ func (a *App) loadLocalEpisodeLookup(ctx context.Context, id int64) localEpisode
 // resolveLocalNFO uses the same type-specific provider lookup as the old
 // plugin when an NFO has an IMDb or TVDB ID but no TMDB ID for browsing.
 func (a *App) resolveLocalNFO(ctx context.Context, ids identify.IDs, kind string) int64 {
+	ctx = catalog.Keeping(ctx)
 	if a.catalog == nil {
 		return 0
 	}
@@ -283,7 +291,7 @@ func (a *App) resolveLocalNFO(ctx context.Context, ids identify.IDs, kind string
 			continue
 		}
 		if title, err := a.catalog.ByExternalIDForType(ctx, id.provider, id.id, typ); err == nil &&
-			title != nil && title.IDs.TMDB > 0 && !title.Adult && title.ManualType == "" {
+			title != nil && title.IDs.TMDB > 0 && !a.catalog.Refused(ctx, title) && title.ManualType == "" {
 			return title.IDs.TMDB
 		}
 	}

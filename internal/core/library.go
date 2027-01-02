@@ -244,7 +244,7 @@ type TabFilter struct {
 	Exclude           []CollectionRule   `json:"exclude,omitempty"` // negative conditions (any match hides)
 	Groups            []LibraryExclusion `json:"groups,omitempty"`  // ordered show/hide groups (custom-library style)
 	VisibilityDefault string             `json:"visibilityDefault,omitempty"`
-	ShowSpecials      bool               `json:"showSpecials"`
+	ShowSpecials      bool               `json:"showSpecials,omitempty"`
 }
 
 // UnmarshalJSON accepts either a TabFilter object or a bare []LibraryExclusion
@@ -271,6 +271,7 @@ func (f *TabFilter) UnmarshalJSON(data []byte) error {
 	if err := dec.Decode(&p); err != nil {
 		return err
 	}
+	p.ShowSpecials = false // no tab asks for it, and v0.4.1 refuses one that names it
 	*f = TabFilter(p)
 	return nil
 }

@@ -14,6 +14,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 )
 
+func TestCatchUpRecursiveQueryCase(t *testing.T) {
+	if !isCatchUpRecursive(httptest.NewRequest("GET", "/Items?includeitemtypes=Episode", nil)) {
+		t.Fatal("missed lowercase episode filter")
+	}
+}
+
 func TestCatchUpViewPlayback(t *testing.T) {
 	for _, protocol := range []frontend.Protocol{"jellyfin", "emby"} {
 		t.Run(string(protocol), func(t *testing.T) {

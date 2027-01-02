@@ -222,20 +222,14 @@ func (s *Service) UpdateChannels(ctx context.Context, change ChannelBatch) (int,
 	if err = tx.Commit(); err != nil {
 		return 0, err
 	}
-	// Taking a channel off air or changing its resolved feeds ends its
-	// active sessions. Metadata edits alone leave playback running.
+	// Taking a channel off air ends its active sessions. Everybody else watches on.
 	if change.Enabled != nil && !*change.Enabled {
 		invalidated = append(invalidated, ids...)
 	}
 	slices.Sort(invalidated)
-	for _, id := range slices.Compact(invalidated) {
-		s.invalidate(id, "")
-	}
-	if err = s.refreshVirtualGuideIfWarm(ctx); err != nil {
-		return 0, err
-	}
+	s.channelsSaved(slices.Compact(invalidated), true)
+	s.refreshGuideAfterSave(ctx)
 	s.wakeSourceRefresh()
-	s.wakeBreakLoop()
 	s.wakePersonalLoop()
 	s.bumpLineup()
 	return len(ids), nil

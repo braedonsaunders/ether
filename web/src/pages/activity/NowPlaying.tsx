@@ -40,6 +40,14 @@ import { useTitle } from "../../lib/titles";
 import { audioEffectsLabel, decisionReasonLabel, networkReasonLabel } from "./types";
 import { LiveProvider } from "./LiveProvider";
 import { activityMediaSubtitle } from "./experience-format";
+import {
+  activityMedium,
+  activityNow,
+  activityNowAll,
+  hasPlaybackFigures,
+  showsDelivery,
+  showsFigure,
+} from "./activity-media";
 import { clockOf, Flow, PlayDrawer, progressLabel, usePlayParam } from "./PlayDrawer";
 
 /** Mbps, the unit Activity uses everywhere. */
@@ -127,6 +135,8 @@ function StreamCard({
   const elapsed = s.progress !== null && s.durationMs ? s.progress * s.durationMs : null;
   const displayTitle = title?.title || s.title;
   const subtitle = activityMediaSubtitle(title);
+  const medium = activityMedium(s, s.isLive);
+  const figures = hasPlaybackFigures(medium);
   const rate = mbpsOf((s.bitrateKbps ?? 0) * 1000);
   return (
     <article
@@ -161,10 +171,13 @@ function StreamCard({
                   {s.resourcesReleased ? t("Paused (resources released)") : t("Paused")}
                 </Badge>
               ) : null}
-              <Badge variant={converting ? "warning" : "success"}>
-                {reservationLabel(s) || decisionLabel(s)}
-              </Badge>
-              {s.bitrateCapSource === "upload_budget" ? (
+              {medium !== "video" ? <Badge variant="info">{activityNow(medium)}</Badge> : null}
+              {showsDelivery(medium, converting || reservationLabel(s)) ? (
+                <Badge variant={converting ? "warning" : "success"}>
+                  {reservationLabel(s) || decisionLabel(s)}
+                </Badge>
+              ) : null}
+              {figures && s.bitrateCapSource === "upload_budget" ? (
                 <Badge variant="info">{t("Upload budget")}</Badge>
               ) : null}
               {s.failovers ? (
@@ -200,17 +213,17 @@ function StreamCard({
             <LiveProvider provider={s.liveProvider} previous={s.previousLiveProvider} onScrim />
             {s.isLive ? (
               <p className="text-xs text-on-scrim/75">{t("Live")}</p>
-            ) : s.progress !== null ? (
+            ) : figures && s.progress !== null ? (
               <Meter
                 onScrim
                 value={s.progress}
                 buffered={s.buffered}
                 label={streamTimeLabel(elapsed, s.durationMs)}
-                valueLabel={progressLabel(s.progress, s.buffered)}
+                valueLabel={progressLabel(s.progress, s.buffered, medium === "audio")}
               />
-            ) : (
+            ) : figures && medium !== "unknown" ? (
               <p className="text-xs text-on-scrim/75">{t("Waiting for playback position")}</p>
-            )}
+            ) : null}
           </div>
           <div className="col-span-full flex flex-wrap justify-end gap-2 border-t border-white/15 pt-2.5">
             <Button
@@ -266,25 +279,31 @@ function StreamCard({
               </span>
             ) : null}
           </Fact>
-          <Fact label={t("Video")}>
-            <Flow from={s.sourceVideo} to={s.outputVideo} />
-          </Fact>
-          <Fact label={t("Audio")}>
-            <Flow from={s.sourceAudio} to={s.outputAudio} />
-          </Fact>
-          <Fact label={t("Bitrate")}>
-            <span className="tabular-nums">{rate}</span>
-            {s.bitrateCapSource === "upload_budget" && s.bitrateCapKbps ? (
-              <span className="block text-xs text-info">
-                {configuredUploadBudgetLabel(s.bitrateCapKbps)}
-              </span>
-            ) : null}
-          </Fact>
+          {s.sourceVideo || s.outputVideo ? (
+            <Fact label={t("Video")}>
+              <Flow from={s.sourceVideo} to={s.outputVideo} />
+            </Fact>
+          ) : null}
+          {s.sourceAudio || s.outputAudio ? (
+            <Fact label={t("Audio")}>
+              <Flow from={s.sourceAudio} to={s.outputAudio} />
+            </Fact>
+          ) : null}
+          {showsFigure(medium, s.bitrateKbps) ? (
+            <Fact label={t("Bitrate")}>
+              <span className="tabular-nums">{rate}</span>
+              {s.bitrateCapSource === "upload_budget" && s.bitrateCapKbps ? (
+                <span className="block text-xs text-info">
+                  {configuredUploadBudgetLabel(s.bitrateCapKbps)}
+                </span>
+              ) : null}
+            </Fact>
+          ) : null}
           <Fact label={t("Subtitles")}>{s.subtitle || null}</Fact>
           <Fact label={t("Source")}>
             {playbackSourceLabel(s.origin, s.sourceServedBytes, s.sourceCachedBytes) || null}
           </Fact>
-          <Fact label={t("App")}>{s.protocol}</Fact>
+          <Fact label={t("App")}>{s.pluginName || s.protocol}</Fact>
         </dl>
         <ClusterDetails s={s} />
         {s.release ? (
@@ -362,6 +381,9 @@ function StreamRow({
     );
   }
   const subtitle = activityMediaSubtitle(title);
+  const medium = activityMedium(s, s.isLive);
+  const figures = hasPlaybackFigures(medium);
+  const showRate = showsFigure(medium, s.bitrateKbps);
   return (
     <li
       onClick={(e) => {
@@ -407,10 +429,13 @@ function StreamRow({
                 {s.resourcesReleased ? t("Paused (resources released)") : t("Paused")}
               </Badge>
             ) : null}
-            <Badge variant={converting ? "warning" : "success"} className="max-w-full">
-              {reservationLabel(s) || decisionLabel(s)}
-            </Badge>
-            {s.bitrateCapSource === "upload_budget" ? (
+            {medium !== "video" ? <Badge variant="info">{activityNow(medium)}</Badge> : null}
+            {showsDelivery(medium, converting || reservationLabel(s)) ? (
+              <Badge variant={converting ? "warning" : "success"} className="max-w-full">
+                {reservationLabel(s) || decisionLabel(s)}
+              </Badge>
+            ) : null}
+            {figures && s.bitrateCapSource === "upload_budget" ? (
               <Badge variant="info" className="max-w-full">
                 {t("Upload budget")}
               </Badge>
@@ -439,18 +464,22 @@ function StreamRow({
           ) : null}
         </div>
         <dl className="hidden min-w-0 space-y-1 text-xs lg:block">
-          <div className="flex min-w-0 gap-2">
-            <dt className="w-14 shrink-0 text-fg-subtle">{t("Video")}</dt>
-            <dd className="min-w-0 flex-1 truncate text-fg">
-              <Flow from={s.sourceVideo} to={s.outputVideo} />
-            </dd>
-          </div>
-          <div className="flex min-w-0 gap-2">
-            <dt className="w-14 shrink-0 text-fg-subtle">{t("Audio")}</dt>
-            <dd className="min-w-0 flex-1 truncate text-fg">
-              <Flow from={s.sourceAudio} to={s.outputAudio} />
-            </dd>
-          </div>
+          {s.sourceVideo || s.outputVideo ? (
+            <div className="flex min-w-0 gap-2">
+              <dt className="w-14 shrink-0 text-fg-subtle">{t("Video")}</dt>
+              <dd className="min-w-0 flex-1 truncate text-fg">
+                <Flow from={s.sourceVideo} to={s.outputVideo} />
+              </dd>
+            </div>
+          ) : null}
+          {s.sourceAudio || s.outputAudio ? (
+            <div className="flex min-w-0 gap-2">
+              <dt className="w-14 shrink-0 text-fg-subtle">{t("Audio")}</dt>
+              <dd className="min-w-0 flex-1 truncate text-fg">
+                <Flow from={s.sourceAudio} to={s.outputAudio} />
+              </dd>
+            </div>
+          ) : null}
           {s.subtitle ? (
             <div className="flex min-w-0 gap-2">
               <dt className="w-14 shrink-0 text-fg-subtle">{t("Subtitles")}</dt>
@@ -477,30 +506,32 @@ function StreamRow({
             </p>
           ) : null}
           <p className="truncate text-fg-muted">
-            <span className="font-medium tabular-nums text-fg">
-              {mbpsOf((s.bitrateKbps ?? 0) * 1000)}
-            </span>
+            {showRate ? (
+              <span className="font-medium tabular-nums text-fg">
+                {mbpsOf((s.bitrateKbps ?? 0) * 1000)}
+              </span>
+            ) : null}
             {s.origin
-              ? ` · ${playbackSourceLabel(s.origin, s.sourceServedBytes, s.sourceCachedBytes)}`
+              ? `${showRate ? " · " : ""}${playbackSourceLabel(s.origin, s.sourceServedBytes, s.sourceCachedBytes)}`
               : ""}
           </p>
-          {s.bitrateCapSource === "upload_budget" && s.bitrateCapKbps ? (
+          {figures && s.bitrateCapSource === "upload_budget" && s.bitrateCapKbps ? (
             <p className="truncate text-info">{configuredUploadBudgetLabel(s.bitrateCapKbps)}</p>
           ) : null}
         </div>
         <div className="col-span-full min-w-0 lg:col-span-1">
           {s.isLive ? (
             <p className="text-xs text-fg-muted">{t("Live")}</p>
-          ) : s.progress !== null ? (
+          ) : figures && s.progress !== null ? (
             <Meter
               value={s.progress}
               buffered={s.buffered}
               label={streamTimeLabel(elapsed, s.durationMs)}
-              valueLabel={progressLabel(s.progress, s.buffered)}
+              valueLabel={progressLabel(s.progress, s.buffered, medium === "audio")}
             />
-          ) : (
+          ) : figures && medium !== "unknown" ? (
             <p className="text-xs text-fg-muted">{t("Waiting for playback position")}</p>
-          )}
+          ) : null}
         </div>
         <div className="col-span-full flex flex-wrap justify-end gap-2 border-t border-border/60 pt-3 sm:col-span-1 sm:col-start-3 sm:row-start-1 sm:border-t-0 sm:pt-0 lg:col-auto lg:row-auto">
           <Button
@@ -618,7 +649,11 @@ export function NowPlaying({
   const away = filtered.filter(isAwaySession);
   const active = visible.filter(isPlayingSession);
   const pausedCount = visible.filter(isPausedSession).length;
+  const mediums = active.map((stream) => activityMedium(stream, stream.isLive));
   const converting = active.filter(isTranscoding).length;
+  const direct = active.filter(
+    (stream, i) => !isTranscoding(stream) && showsDelivery(mediums[i]!, false),
+  ).length;
   const throughput = active.reduce((sum, s) => sum + (s.speedBps || 0), 0);
   const activeStream = playId ? (streams.find((s) => streamIdOf(s) === playId) ?? null) : null;
   const drawer = <PlayDrawer id={playId} session={activeStream} onClose={() => openPlay(null)} />;
@@ -651,14 +686,14 @@ export function NowPlaying({
     <>
       <KpiRow>
         <Kpi
-          label={t("Streaming now")}
+          label={activityNowAll(mediums)}
           value={ready ? formatNumber(active.length, 0) : "—"}
           detail={pausedCount ? t("{count} paused", { count: pausedCount }) : undefined}
           icon={<Radio size={18} />}
         />
         <Kpi
           label={t("Direct")}
-          value={ready ? formatNumber(active.length - converting, 0) : "—"}
+          value={ready ? formatNumber(direct, 0) : "—"}
           detail={t("Played or streamed as-is")}
           icon={<PlayCircle size={18} />}
           tone="success"

@@ -199,14 +199,15 @@ func (r *KindResolver) itemFileProbeKey(ctx context.Context, ref core.ItemRef, p
 	var stat os.FileInfo
 	var err error
 	if hk := r.catalog.lookupHostKind(pluginID, kind); hk != nil {
-		bs, openErr := openHostFile(hk, src)
+		if hk.WrapLocalFile != nil && src.URL != "" {
+			return ""
+		}
+		file, openErr := openHostFile(hk, src)
 		if openErr != nil {
 			return ""
 		}
-		defer bs.Close()
-		file := bs.(*kindLocalFile)
-		path = file.resolvedPath
-		stat, err = file.Stat()
+		defer file.Close()
+		path, stat = file.resolvedPath, file.fileInfo
 	} else {
 		path, stat, err = validate(ctx, pluginID, src.Path)
 	}

@@ -49,6 +49,17 @@ func (s *Service) labelText(l *DesignLayers, size float64) (*labelText, error) {
 	return t, nil
 }
 
+// labelTextFrom lays out text in f, a font without a hinted advance table.
+func labelTextFrom(f *opentype.Font, size float64) (*labelText, error) {
+	options := opentype.FaceOptions{Size: size, DPI: 72, Hinting: font.HintingNone}
+	face, err := opentype.NewFace(f, &options)
+	if err != nil {
+		return nil, err
+	}
+	pf := posterFace{Face: face, source: f, options: options}
+	return &labelText{face: pf, font: f, ppem: fixed.Int26_6(math.Round(size * 64)), ascent: int((pf.Metrics().Ascent + 63) / 64)}, nil
+}
+
 type advanceTable struct {
 	min, max int
 	chars    []rune

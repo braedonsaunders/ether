@@ -158,6 +158,13 @@ SELECT 'plex',key FROM catalog_titles WHERE type='movie' AND tmdb_id%9=0`)
 	restrictedRows, restrictedArgs = reference(restricted, q)
 	q.Offset = 407
 	read(restricted, q, restrictedRows, false, append(restrictedArgs, 1, 407))
+
+	// A list for a viewer with limits reads one title more than its page, and
+	// many apps ask for a hundred or more at once.
+	for _, limit := range []int{51, 100, 201} {
+		q.Offset, q.Limit = 0, limit
+		read(restricted, q, restrictedRows, false, append(restrictedArgs, limit, 0))
+	}
 }
 
 func assertSmallSectionTitlePlan(t *testing.T, db *sql.DB, query string, args []any) {

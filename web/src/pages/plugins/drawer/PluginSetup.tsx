@@ -12,6 +12,7 @@ import { ApiError, apiFetch, errorMessage } from "../../../lib/api";
 import { SchemaGroups } from "../../settings/SchemaForm";
 import {
   FolderGrantsPicker,
+  LiveTVSourceGrantsPicker,
   LocalHostGrantsPicker,
   OperatorHostGrantsPicker,
   ViewerGrantsPicker,
@@ -38,8 +39,11 @@ export function PluginSetup({
   onDetail,
   onChanged,
   onError,
+  saveGrants,
 }: {
   detail: PluginDetail;
+  /** Apply one change to the plugin's current access and save it. */
+  saveGrants: (change: (grants: PluginGrants) => PluginGrants) => Promise<void>;
   drawerFooter?: DrawerSaveFooter;
   /** Reload the plugin after a change made here. */
   onDetail: () => Promise<void>;
@@ -125,6 +129,9 @@ export function PluginSetup({
           ? { status: "ok", durationMs: Date.now() - started, message: res.message }
           : { status: "fail", message: res.message || t("Test failed") },
       );
+      if (res.ok) {
+        setOptions(await loadPluginStaticOptions(id, schema, locale));
+      }
       await onDetail();
     } catch (e) {
       setTest({ status: "fail", message: errorMessage(e) });
@@ -132,18 +139,21 @@ export function PluginSetup({
     }
   };
 
-  const updateGrants = async (next: PluginGrants) => {
+  // A control stays off until the page shows what its last save left.
+  const [savingAccess, setSavingAccess] = useState(false);
+  const updateGrants = async (change: (grants: PluginGrants) => PluginGrants) => {
     onError(null);
+    setSavingAccess(true);
     try {
-      await apiFetch(`/plugins/${encodeURIComponent(id)}/grants`, {
-        method: "PUT",
-        body: JSON.stringify(next),
-      });
+      await saveGrants(change);
+      setOptions(await loadPluginStaticOptions(id, schema, locale));
       await onDetail();
       toast.success(t("Access updated"));
       onChanged();
     } catch (e) {
       onError(e);
+    } finally {
+      setSavingAccess(false);
     }
   };
 
@@ -168,10 +178,13 @@ export function PluginSetup({
       {saving ? t("Saving…") : t("Save settings")}
     </Button>
   );
-  const grants = detail.permissions.grants ?? {};
+  const { copyReleases, ...grants } = detail.permissions.grants ?? {};
   const revoked = new Set(grants.revoked ?? []);
   const grantItems = buildGrantItems(detail).filter((g) => g.revocable);
-  const access = detail.permissions.needsViewers || detail.permissions.needsFolders;
+  const access =
+    detail.permissions.needsViewers ||
+    detail.permissions.needsFolders ||
+    detail.permissions.needsLiveTVSources;
   const showOperatorHosts =
     detail.permissions.needsOperatorHosts || (grants.operatorHosts?.length ?? 0) > 0;
   const canReachLocalHosts = detail.manifest.ether?.runtime?.kind !== "data";
@@ -246,9 +259,14 @@ export function PluginSetup({
       ) : (
         <Section
           title={t("Settings")}
+          bodyClassName={detail.permissions.needsLiveTVSources ? "-mt-px" : undefined}
           footer={<TestButton state={test} onTest={() => void runTest()} />}
         >
-          <p className="text-sm text-fg-muted">{t("Nothing to set up. It works as installed.")}</p>
+          {detail.permissions.needsLiveTVSources ? null : (
+            <p className="text-sm text-fg-muted">
+              {t("Nothing to set up. It works as installed.")}
+            </p>
+          )}
         </Section>
       )}
 
@@ -257,13 +275,23 @@ export function PluginSetup({
           {detail.permissions.needsViewers ? (
             <ViewerGrantsPicker
               value={grants.viewers ?? []}
-              onChange={(v) => void updateGrants({ ...grants, viewers: v })}
+              onChange={(v) => void updateGrants((cur) => ({ ...cur, viewers: v }))}
             />
           ) : null}
           {detail.permissions.needsFolders ? (
             <FolderGrantsPicker
               value={grants.folders ?? []}
-              onChange={(f) => void updateGrants({ ...grants, folders: f })}
+              onChange={(f) => void updateGrants((cur) => ({ ...cur, folders: f }))}
+            />
+          ) : null}
+          {detail.permissions.needsLiveTVSources ? (
+            <LiveTVSourceGrantsPicker
+              value={grants.livetvSources ?? []}
+              onChange={(livetvSources) => void updateGrants((cur) => ({ ...cur, livetvSources }))}
+              includeAdult={Boolean(grants.livetvIncludeAdult)}
+              onChangeIncludeAdult={(livetvIncludeAdult) =>
+                void updateGrants((cur) => ({ ...cur, livetvIncludeAdult }))
+              }
             />
           ) : null}
           {showOperatorHosts ? (
@@ -275,14 +303,14 @@ export function PluginSetup({
               value={grants.operatorHosts ?? []}
               pending={detail.pendingOperatorHosts ?? []}
               revokeOnly={!detail.permissions.needsOperatorHosts}
-              onChange={(operatorHosts) => void updateGrants({ ...grants, operatorHosts })}
+              onChange={(operatorHosts) => void updateGrants((cur) => ({ ...cur, operatorHosts }))}
             />
           ) : null}
           {canReachLocalHosts ? (
             <LocalHostGrantsPicker
               value={grants.localHosts ?? []}
               blocked={detail.blockedLocalHosts ?? []}
-              onChange={(localHosts) => void updateGrants({ ...grants, localHosts })}
+              onChange={(localHosts) => void updateGrants((cur) => ({ ...cur, localHosts }))}
             />
           ) : null}
         </div>
@@ -321,7 +349,9 @@ export function PluginSetup({
                 />
               ) : null}
               {grantItems.map((g) => {
-                const allowed = !revoked.has(g.key);
+                // Copying releases is its own answer: off until the owner allowed it.
+                const copy = g.key === "sources.copy";
+                const allowed = copy ? copyReleases === "allowed" : !revoked.has(g.key);
                 return (
                   <SettingsRow
                     key={g.key}
@@ -331,12 +361,21 @@ export function PluginSetup({
                     control={
                       <Switch
                         checked={allowed}
+                        disabled={savingAccess}
                         aria-label={t("Allow: {permission}", { permission: g.label })}
                         onChange={(e) => {
-                          const next = new Set(revoked);
-                          if (e.currentTarget.checked) next.delete(g.key);
-                          else next.add(g.key);
-                          void updateGrants({ ...grants, revoked: [...next] });
+                          if (copy) {
+                            const answer = e.currentTarget.checked ? "allowed" : "declined";
+                            void updateGrants((cur) => ({ ...cur, copyReleases: answer }));
+                            return;
+                          }
+                          const on = e.currentTarget.checked;
+                          void updateGrants((cur) => {
+                            const next = new Set(cur.revoked ?? []);
+                            if (on) next.delete(g.key);
+                            else next.add(g.key);
+                            return { ...cur, revoked: [...next] };
+                          });
                         }}
                       />
                     }

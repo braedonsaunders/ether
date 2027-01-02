@@ -8,12 +8,18 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
 var playbackDomainLabel = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+
+const (
+	playbackSourceReadLimit = 2 * time.Second
+	playbackSourceReadRetry = 5 * time.Second
+)
 
 func normalizePlaybackDomains(domains []string) ([]string, error) {
 	normalized := make([]string, 0, len(domains))
@@ -46,11 +52,7 @@ func sourcePluginID(src Source) string {
 	return livePluginID(src.PlaylistURL)
 }
 
-func (s *Service) sourceAllowsPlaybackHost(ctx context.Context, sourceID, pluginID, host string) bool {
-	src, err := s.storedSourceByID(ctx, sourceID)
-	if err != nil || src.Disabled || sourcePluginID(src) != pluginID {
-		return false
-	}
+func sourceAllowsPlaybackHost(src Source, host string) bool {
 	host = strings.TrimSuffix(strings.ToLower(host), ".")
 	for _, pattern := range src.PlaybackCDNDomains {
 		if suffix, wildcard := strings.CutPrefix(pattern, "*"); wildcard {
@@ -62,6 +64,55 @@ func (s *Service) sourceAllowsPlaybackHost(ctx context.Context, sourceID, plugin
 		}
 	}
 	return false
+}
+
+// Keep a running stream's last observed source configuration when the store
+// cannot answer. A successful revocation or removal replaces that answer.
+// Plugin grants are still checked independently on each request.
+func runningPlaybackSource(read func(context.Context) (Source, error)) func(context.Context) (Source, error) {
+	access := make(chan struct{}, 1)
+	var last Source
+	var lastErr error
+	var observed bool
+	var retryAt time.Time
+	return func(ctx context.Context) (Source, error) {
+		// Serialize reads so a stale answer can't replace a revocation.
+		select {
+		case access <- struct{}{}:
+		case <-ctx.Done():
+			return Source{}, ctx.Err()
+		}
+		defer func() { <-access }()
+		if ctx.Err() != nil {
+			return Source{}, ctx.Err()
+		}
+		if time.Now().Before(retryAt) {
+			return last, lastErr
+		}
+		readCtx, cancel := context.WithTimeout(ctx, playbackSourceReadLimit)
+		src, err := read(readCtx)
+		timedOut := errors.Is(readCtx.Err(), context.DeadlineExceeded)
+		cancel()
+		if ctx.Err() != nil {
+			return Source{}, ctx.Err()
+		}
+		var unreadable *sourceUnreadable
+		if err != nil && !errors.As(err, &unreadable) && (timedOut || store.IsTemporary(err)) {
+			if observed {
+				retryAt = time.Now().Add(playbackSourceReadRetry)
+				return last, lastErr
+			}
+			return Source{}, err
+		}
+		retryAt = time.Time{}
+		// Only the playback authorization fields need to live with the stream.
+		last = Source{Disabled: src.Disabled, PlaybackCDNDomains: src.PlaybackCDNDomains}
+		if plugin := sourcePluginID(src); plugin != "" {
+			last.Kind = "plugin:" + plugin
+		}
+		lastErr, observed = err, true
+		return last, lastErr
+	}
 }
 
 // setPlaybackDomains edits the grant independently of source imports. It also

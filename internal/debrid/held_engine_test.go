@@ -256,6 +256,15 @@ func TestHeldBlocksAreItsOwn(t *testing.T) {
 						}
 					}
 					second.URL = other.issue("second")
+					// The provider knows one file, the first server's. A server that cannot be
+					// reached has to be an error, not that file by a new link.
+					provider := r.provs[first.Provider]
+					provider.mu.Lock()
+					clear(provider.cached)
+					provider.mu.Unlock()
+					if err := provider.Remove(t.Context(), first.TorrentID); err != nil {
+						t.Fatal(err)
+					}
 					type stream struct {
 						p Payload
 						m *mediaServer
@@ -280,6 +289,13 @@ func TestHeldBlocksAreItsOwn(t *testing.T) {
 						got := readAll(t, src)
 						if !bytes.Equal(got, s.m.data) {
 							t.Fatalf("stream %d has another file's bytes", i+1)
+						}
+						if f := src.(*httpSource).f; store == "disk" { // the last blocks are written beside the reading
+							for idx := range int64(size/testBlock + 1) {
+								if err := f.awaitWrite(t.Context(), idx); err != nil {
+									t.Fatal(err)
+								}
+							}
 						}
 						// Both stay on the disk, each in a part of its own.
 						if i > 0 && s.m.requests.Load() > asked && (tc.same || i == 2) && store == "disk" {
@@ -321,7 +337,7 @@ func TestHeldFilmStoredAsAnotherFile(t *testing.T) {
 				p, at = second, blocks-4
 			}
 			f := e.newFile(id, p)
-			f.diskPut(int64(at), make([]byte, f.blockLen(int64(at))))
+			f.diskPut(t.Context(), int64(at), make([]byte, f.blockLen(int64(at))))
 			if one, other := e.isStored(id, first), e.isStored(id, second); one != (blocks >= 3) || other != (blocks == 6) {
 				t.Errorf("%s, %d blocks: whole %t, and the other file %t", id, blocks, one, other)
 			}

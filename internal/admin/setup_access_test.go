@@ -83,6 +83,13 @@ func TestCodeFreeSetupRequiresClientAddressFromConfiguredProxy(t *testing.T) {
 	if !admin.SetupOpen(false, r, trusted) {
 		t.Fatal("the trusted proxy's LAN client can complete local setup")
 	}
+	// The proxy names the visitor in X-Real-IP and passes on what the visitor
+	// wrote into X-Forwarded-For.
+	r.Header.Set("X-Forwarded-For", "192.168.1.5")
+	r.Header.Set("X-Real-IP", "203.0.113.7")
+	if admin.SetupOpen(false, r, trusted) {
+		t.Fatal("a visitor's own header opened setup")
+	}
 }
 
 func TestProxyConsoleAdmission(t *testing.T) {
@@ -96,9 +103,10 @@ func TestProxyConsoleAdmission(t *testing.T) {
 	t.Setenv("ETHER_PROXY_AUTH_SECRET_FILE", file)
 	store := newStore(t, nil)
 	ui := fstest.MapFS{
-		"index.html":    &fstest.MapFile{Data: []byte("console shell")},
-		"assets/app.js": &fstest.MapFile{Data: []byte("app bundle")},
-		"favicon.svg":   &fstest.MapFile{Data: []byte("<svg/>")},
+		"index.html":           &fstest.MapFile{Data: []byte("console shell")},
+		"assets/app.js":        &fstest.MapFile{Data: []byte("app bundle")},
+		"favicon.svg":          &fstest.MapFile{Data: []byte("<svg/>")},
+		"apple-touch-icon.png": &fstest.MapFile{Data: []byte("png")},
 	}
 	h := admin.NewHandler(admin.Deps{Config: store, ProxyAuth: admin.LoadProxyAuth(quietLog()), UI: ui,
 		IsOwnerToken: func(_ context.Context, token string) bool { return token == "owner" }})
@@ -117,11 +125,16 @@ func TestProxyConsoleAdmission(t *testing.T) {
 		{"portal apps tab", "/ether/me/apps", "10.12.0.10:80", "", 200},
 		{"portal account tab", "/ether/me/account", "10.12.0.10:80", "", 200},
 		{"portal help tab", "/ether/me/help", "10.12.0.10:80", "", 200},
+		{"portal account screen", "/ether/me/account/password", "10.12.0.10:80", "", 200},
+		{"beside the account tab", "/ether/me/accounts", "10.12.0.10:80", "", 403},
+		{"out of the account tab", "/ether/me/account/../../api/config", "10.12.0.10:80", "", 403},
+		{"out of the account tab, encoded", "/ether/me/account/%2e%2e/%2e%2e/api/config", "10.12.0.10:80", "", 403},
 		{"unknown portal tab", "/ether/me/unknown", "10.12.0.10:80", "", 403},
 		{"portal API", "/ether/api/me", "10.12.0.10:80", "", 401},
 		{"portal API subtree", "/ether/api/me/devices", "10.12.0.10:80", "", 401},
 		{"portal asset", "/ether/assets/app.js", "10.12.0.10:80", "", 200},
 		{"portal favicon", "/ether/favicon.svg", "10.12.0.10:80", "", 200},
+		{"portal home screen icon", "/ether/apple-touch-icon.png", "10.12.0.10:80", "", 200},
 		{"bootstrap", "/ether/api/bootstrap", "10.12.0.10:80", "", 200},
 		{"metadata isn't portal", "/ether/api/metadata/sources", "10.12.0.10:80", "", 403},
 		{"doubled console prefix", "/ether/ether/me", "10.12.0.10:80", "", 403},

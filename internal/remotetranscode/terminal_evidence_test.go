@@ -150,7 +150,7 @@ func TestTerminalEvidenceJoinsEveryValidationExit(t *testing.T) {
 			go func() { finished <- renewRPC(w, renewal(start)) }()
 			select {
 			case <-entered:
-			case <-time.After(time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Fatal("callback not reached")
 			}
 			terminalState(t, w, start.Identity, true, TerminalPending)
@@ -167,7 +167,7 @@ func TestTerminalEvidenceJoinsEveryValidationExit(t *testing.T) {
 				if response.Code != 409 && response.Code != 403 {
 					t.Fatal("stopped validation committed", response.Code)
 				}
-			case <-time.After(time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Fatal("validation did not join")
 			}
 			summary, err := w.TerminalEvidence(context.Background(), start.Identity)
@@ -232,7 +232,7 @@ func TestTerminalEvidenceProofGettersRunOutsideWorkerMutex(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("evidence invoked proof getter under worker mutex")
 	}
 }

@@ -37,10 +37,10 @@ func newWatchWorld(t *testing.T) *watchWorld {
 		if w.failed != nil {
 			return ListReading{}, w.failed
 		}
-		read := w.reads.Add(1)
+		n := w.reads.Add(1)
 		mark := w.marks
 		if mark == "" {
-			mark = fmt.Sprint(read)
+			mark = fmt.Sprint(n)
 		}
 		stamp := ListStamp{"account": mark}
 		if w.linked {
@@ -565,8 +565,8 @@ func TestWatchlistRestsWithItsViewer(t *testing.T) {
 	}
 	w.wantAsked("switched off, with room for one", child, ten[1:]...)
 	l := must(w.svc.Asking(t.Context(), keeper, ""))
-	if w.reads.Load() != reads || len(l) != 1 || l[0].Trouble != ListRests {
-		t.Errorf("read %d times, %+v", w.reads.Load()-reads, l)
+	if delta := w.reads.Load() - reads; delta != 0 || len(l) != 1 || l[0].Trouble != ListRests {
+		t.Errorf("read %d times, %+v", delta, l)
 	}
 	if did, wait, err := w.leader.Next(t.Context()); did || err != nil || wait <= 0 || wait > listLookEvery {
 		t.Errorf("did %v, looks again in %v, %v", did, wait, err)

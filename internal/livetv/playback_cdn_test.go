@@ -64,11 +64,11 @@ func TestPlaybackCDNSourceGrants(t *testing.T) {
 	transport.TLSClientConfig.ServerName = "example.com"
 	tlsClient.Transport = transport
 	s.pluginStreamClient = guard.Client(&tlsClient)
-	s.SetPluginStreamURLAuthorizer(func(ctx context.Context, id string, u *url.URL, allowCDN func() bool) (context.Context, bool, error) {
-		if id == pluginID && (u.Hostname() == "origin.example.com" || allowCDN()) {
-			return ctx, true, nil
+	s.SetPluginStreamURLAuthorizer(func(ctx context.Context, id string, u *url.URL, _ *url.URL, allowCDN func(string) bool) (context.Context, bool, bool, error) {
+		if id == pluginID && (u.Hostname() == "origin.example.com" || (allowCDN != nil && allowCDN(u.Hostname()))) {
+			return ctx, true, false, nil
 		}
-		return ctx, false, errStreamDestination
+		return ctx, false, false, errStreamDestination
 	})
 	const edge = "https://edge.cdn.example.com/segment"
 	input := StreamSource{AuthSourceID: "a", URL: edge}
@@ -84,21 +84,21 @@ func TestPlaybackCDNSourceGrants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := other.checkRaw(t.Context(), edge); !errors.Is(err, errStreamDestination) {
+	if err := other.checkRaw(t.Context(), edge, false); !errors.Is(err, errStreamDestination) {
 		t.Fatalf("another source for the same plugin inherited the grant: %v", err)
 	}
-	if err := policy.checkRaw(t.Context(), "http://edge.cdn.example.com/segment"); err != nil {
+	if err := policy.checkRaw(t.Context(), "http://edge.cdn.example.com/segment", true); err != nil {
 		t.Errorf("source grant refused an http:// redirect: %v", err)
 	}
 	for _, raw := range []string{"http://192.168.1.20/segment", "https://cdn.example.com", "https://edge.cdn.example.com.other.net", "https://sub.exact.example.com"} {
-		if err := policy.checkRaw(t.Context(), raw); !errors.Is(err, errStreamDestination) {
+		if err := policy.checkRaw(t.Context(), raw, true); !errors.Is(err, errStreamDestination) {
 			t.Errorf("unexpected grant for %s: %v", raw, err)
 		}
 	}
 	checkFetch := func(raw string, wantAllowed bool) {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
-		res, err := s.upstreamWithHeaders(t.Context(), raw, req, nil, "https://origin.example.com", policy)
+		res, err := s.upstreamWithHeaders(t.Context(), raw, req, nil, "https://origin.example.com", policy, true)
 		if res != nil {
 			res.Body.Close()
 		}

@@ -7,6 +7,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -139,6 +140,34 @@ type DurablePrefetcher interface {
 	DurablePrefetch(context.Context, string, []byte, int64, int64) error
 }
 
+// ProviderFetchStopper ends upstream work when playback retires a source.
+// It returns without waiting for local readers or closing their files.
+type ProviderFetchStopper interface{ StopFetching() }
+
+// HeldReaderAt reads what is already on this server, in memory or in the disk
+// cache. Neither method ever sends a request to the source's service, and
+// bytes that are still on their way do not count. A read leaves no trace in the
+// caches: it keeps nothing there longer.
+type HeldReaderAt interface {
+	// HeldFrom returns how many of the limit bytes from off on are here in a
+	// row. It asks indexes only, no disk.
+	HeldFrom(off, limit int64) int64
+	// ReadHeldAtContext fills p as far as its bytes are here. With fewer
+	// bytes it returns an error, ErrNotAvailable where one is missing.
+	ReadHeldAtContext(ctx context.Context, p []byte, off int64) (int, error)
+	// HeldParts is a number that changes when more of the title gets here, or
+	// can be read again.
+	HeldParts() int
+}
+
+// HeldSegments is what a source needs of the disk cache to say what is here.
+// All three keep to an index in this server's memory, and none counts as use.
+type HeldSegments interface {
+	HasIndexedSegment(releaseID string, segment int) bool
+	ReadIndexedSegment(releaseID string, segment int) ([]byte, bool)
+	IndexedSegments(releaseID string) int
+}
+
 // HomeCandidateSource exposes the optional HomeCandidatesFor capability.
 type HomeCandidateSource interface {
 	HomeCandidatesFor(context.Context, *User, HubContext, int) ([]Hub, error)
@@ -202,6 +231,14 @@ type PlaybackPosition interface{ RequestedPosition() time.Duration }
 // BufferedSource reports contiguous bytes downloaded ahead of the reader.
 type BufferedSource interface{ BufferedAhead() int64 }
 
+// PlayheadBufferSource reports, for one playback session whose playhead is at
+// byte from, the contiguous bytes from there that are on disk and servable. It
+// answers from its last check and does not wait for the cache. ok is false
+// when the source cannot tell, or not yet.
+type PlayheadBufferSource interface {
+	BufferedFrom(playID string, from int64) (n int64, ok bool)
+}
+
 // SourceDelivery accounts decoded article-fetch completions owned by this source,
 // including demand, near read-ahead and disk play-ahead. Engine cache hits and
 // joined engine flights do not count. Fetcher-level coalescing can share wire work;
@@ -221,6 +258,18 @@ type SourceDelivery struct {
 
 // SourceDeliveryReporter exposes the optional SourceDelivery capability.
 type SourceDeliveryReporter interface{ SourceDelivery() SourceDelivery }
+
+// SilentSource tells how long the source's server has been asked without sending a byte.
+// Zero while nothing is awaited, and while the source itself waits before it asks again.
+type SilentSource interface{ SilentFor() time.Duration }
+
+// ConnectionWaiter tells whether what the source is asked for only waits for a
+// connection to a server. An open connection that brings nothing is not that.
+type ConnectionWaiter interface{ WaitsForConnection() bool }
+
+// RefusingSource tells whether the source's server gave an error as its last answer, a
+// short while ago. The source asks again by itself before a read says so.
+type RefusingSource interface{ Refuses() bool }
 
 // PlaybackPreparer warms a title without reserving playback or changing history.
 type PlaybackPreparer interface {
@@ -265,6 +314,23 @@ type SegmentCacheLimit interface{ UsageLimit() int64 }
 // within the measured free space. The read takes no lock. Zero means full
 // or unknown. Writes still go through the cache's own admission.
 type SegmentCacheRoom interface{ AdmissibleRoom() int64 }
+
+// PutPreviewParts reports how the preview caller should proceed.
+var (
+	ErrPreviewFull  = errors.New("no room for a preview")  // Stop this round.
+	ErrPreviewTaken = errors.New("segment already cached") // Continue with the next piece.
+	ErrPreviewBusy  = errors.New("preview cache busy")     // Retry with the same bytes.
+)
+
+// SegmentPreviewCache keeps unused seek preview pieces in a share of the
+// disk cache. The opaque file tag distinguishes files of one release.
+// Room counts head and payload together and reserves nothing. Only after
+// delivering bytes for the matching file should playback promote a piece.
+type SegmentPreviewCache interface {
+	PreviewRoom(releaseID string, tag [8]byte, bytes int64) bool
+	PutPreviewParts(ctx context.Context, releaseID string, segment int, tag [8]byte, head, payload []byte) error
+	PromotePreview(releaseID string, segment int, tag [8]byte) bool
+}
 
 // SegmentPresence exposes the optional Has capability.
 type SegmentPresence interface{ Has(string, int) bool }
@@ -413,11 +479,9 @@ type SourceDeliveryObserver interface {
 	ObserveSourceStall(Release, float64)
 }
 
-// PlaybackSourceSpeedObserver tracks delivery evidence for a release during
-// a real play, scoped to the selected title so episode rates stay separate.
+// PlaybackSourceSpeedObserver clears a live stall when delivery recovers.
 type PlaybackSourceSpeedObserver interface {
-	ObserveSlowPlaybackSource(RatingKey, Release)
-	ObserveRecoveredPlaybackSource(RatingKey, Release)
+	ObserveRecoveredPlaybackSource(Release)
 }
 
 // ConcurrentRangeReaderAt keeps active demuxer range requests independent.

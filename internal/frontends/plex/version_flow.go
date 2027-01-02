@@ -99,6 +99,32 @@ func (s *Server) liveOtherVersion(pr *Request, p *playRequest) string {
 	return playID
 }
 
+// autoAgainSource is playback that can choose anew while a hand pick plays.
+type autoAgainSource interface {
+	ChooseAutoAgain(context.Context, string) context.Context
+}
+
+// autoChosenInPlayer marks a Play on Auto from the player that is playing a
+// hand pick: the viewer is asking Ether to choose. The questions an app asks
+// about other rows while it starts a pick are not that.
+func (s *Server) autoChosenInPlayer(ctx context.Context, pr *Request, p *playRequest) context.Context {
+	source, ok := s.playback().(autoAgainSource)
+	if !ok || p.mediaIndex != 0 || p.requestedPart != 0 || p.partReleaseID != "" || frontend.IsPlaybackNegotiationProbe(ctx) {
+		return ctx
+	}
+	playID := s.liveOtherVersion(pr, p)
+	if playID == "" {
+		return ctx
+	}
+	ps, ok := s.playback().Session(playID)
+	at, session := s.playIDs.admittedDecision(s.playIdentityFor(pr, p.key))
+	if !ok || ps == nil || session == "" || session != pr.SessionID ||
+		!ps.StartupMediaDelivered() && !ps.MediaDelivered() && s.now().Sub(at) < startQuestionsTime {
+		return ctx
+	}
+	return source.ChooseAutoAgain(ctx, playID)
+}
+
 // startQuestionsTime is how long after a version was admitted a decision for
 // another one can belong to the same press of Play.
 const startQuestionsTime = 5 * time.Second

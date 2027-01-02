@@ -57,6 +57,12 @@ func TestHostKindLibraryPlaysFilesInsideItsRoot(t *testing.T) {
 	if lib.Source != core.LibraryPlugin || !h.catalog.IsPluginLibraryActive(ctx, lib) {
 		t.Fatalf("library = %+v, active=%v", lib, h.catalog.IsPluginLibraryActive(ctx, lib))
 	}
+	if !h.catalog.PluginInGlobalSearch(ctx, "ether.test-dvr") {
+		t.Error("the search of every app leaves out a library of Ether's own")
+	}
+	if h.catalog.PluginInGlobalSearch(ctx, "org.example.missing") {
+		t.Error("a plugin that isn't installed takes part in the search")
+	}
 	hint := func(p string) json.RawMessage {
 		b, _ := json.Marshal(map[string]string{"path": p})
 		return b

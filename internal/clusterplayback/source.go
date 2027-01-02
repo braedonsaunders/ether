@@ -24,15 +24,18 @@ import (
 func viewerString(id int64) string { return strconv.FormatInt(id, 10) }
 
 type ownedSource struct {
-	size                     int64
-	operations               int
-	sealed                   bool
-	route                    Route
-	handle                   nodeauthority.Handle
-	life                     core.SourceRetirement
-	playID                   string
-	grant                    nodesource.Grant
-	retiring                 bool
+	size       int64
+	operations int
+	sealed     bool
+	route      Route
+	handle     nodeauthority.Handle
+	life       core.SourceRetirement
+	playID     string
+	grant      nodesource.Grant
+	retiring   bool
+	// released ends this conversion's reading of a play that goes on: the
+	// play keeps its source.
+	released                 bool
 	binding, issuing, issued bool
 	forgetAt                 time.Time // forgetTerminal grace deadline
 }
@@ -83,6 +86,9 @@ func (r *Runtime) sourceHTTP(w http.ResponseWriter, q *http.Request) {
 	}
 	reply, e := r.sourceOperation(q.Context(), peer, m)
 	if e != nil {
+		if m.Op == "prepare" && e == core.ErrVideoTranscodingDisabled {
+			w.Header().Set("X-Ether-Source-Error", "video-transcoding-disabled")
+		}
 		http.Error(w, "source unavailable", 409)
 		return
 	}
@@ -269,7 +275,10 @@ func (r *Runtime) sourceOperation(ctx context.Context, peer nodewire.Identity, m
 		return sourceResponse{}, ErrPending
 	}
 	if m.Op == "retire" || m.Op == "status" {
-		if s.life == nil {
+		r.mu.Lock()
+		released := s.released
+		r.mu.Unlock()
+		if s.life == nil && !released {
 			return sourceResponse{}, ErrPending
 		}
 		if m.Op == "retire" {
@@ -281,12 +290,16 @@ func (r *Runtime) sourceOperation(ctx context.Context, peer nodewire.Identity, m
 					return sourceResponse{}, ErrPending
 				}
 			}
-			if r.o.Playback.RetireSource(s.playID, s.life) != nil {
+			released = released || r.releaseHeld(s, f.Session)
+			if !released && r.o.Playback.RetireSource(s.playID, s.life) != nil {
 				return sourceResponse{}, ErrPending
 			}
 			r.mu.Lock()
 			s.sealed = true
 			r.mu.Unlock()
+		}
+		if released {
+			return sourceResponse{Retired: r.sourceJoined(s) && r.bytes.Pending(scopeForRoute(rt)) == 0}, nil
 		}
 		retired := false
 		select {
@@ -404,6 +417,9 @@ func (r *Runtime) sourceCall(ctx context.Context, rt Route, m sourceRequest) (so
 		return sourceResponse{}, ErrPending
 	}
 	defer resp.Body.Close()
+	if m.Op == "prepare" && resp.StatusCode == http.StatusConflict && resp.Header.Get("X-Ether-Source-Error") == "video-transcoding-disabled" {
+		return sourceResponse{}, core.ErrVideoTranscodingDisabled
+	}
 	if resp.StatusCode == http.StatusConflict || resp.StatusCode == http.StatusServiceUnavailable {
 		return sourceResponse{}, ErrPending
 	}

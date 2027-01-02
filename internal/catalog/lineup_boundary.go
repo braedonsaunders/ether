@@ -64,13 +64,13 @@ func (c *Catalog) lineupBoundaries(ctx context.Context, now time.Time, availabil
 			ORDER BY t.released_ts LIMIT 1`
 		switch {
 		case b.releaseIndex == "":
-			seek(fallbackFrom+" WHERE "+fallbackRange, homeReleaseAge+time.Second)
+			seek(fallbackFrom+" WHERE "+fallbackRange, HomeReleaseAge+time.Second)
 		case core.SmallHostHomeRead(ctx):
 			// Any release in the range is a conservative expiry. Avoid
 			// walking all candidates with a home-release record.
-			b.releases(string(core.TypeMovie), now.Unix(), int64(homeReleaseAge/time.Second)+1)
+			b.releases(string(core.TypeMovie), now.Unix(), int64(HomeReleaseAge/time.Second)+1)
 		default:
-			seek(fallbackFrom+b.releaseIndex+"WHERE "+fallbackRange, homeReleaseAge+time.Second)
+			seek(fallbackFrom+b.releaseIndex+"WHERE "+fallbackRange, HomeReleaseAge+time.Second)
 		}
 	}
 	if c.config().ReleaseMode == config.ModeDigital && c.config().HomeReleaseOffsetDays != availability.HomeReleaseOffsetDays {
@@ -140,7 +140,7 @@ func (c *Catalog) readNextBrowseBoundary(ctx context.Context, now time.Time, ava
 		const kinds = " FROM plugin_kinds k WHERE k.library_id>0"
 		b.add(releases+" AS boundary"+kinds, ts)
 		if c.config().ReleaseMode == config.ModeDigital {
-			lag := int64(homeReleaseAge/time.Second) + 1
+			lag := int64(HomeReleaseAge/time.Second) + 1
 			b.add(releases+"+? AS boundary"+kinds, ts-lag, lag)
 		}
 	}

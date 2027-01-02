@@ -224,8 +224,10 @@ func TestEncoderInputExactGenerationAndLegacyWire(t *testing.T) {
 			t.Fatalf("foreign/redirect/generation input accepted: %q", bad)
 		}
 	}
-	if _, err := scope.HeadersForInput(input + "?background=1"); err != nil {
-		t.Fatal(err)
+	for _, background := range []string{"?background=1", "?background=text"} {
+		if _, err := scope.HeadersForInput(input + background); err != nil {
+			t.Fatalf("%s: %v", background, err)
+		}
 	}
 	if w := fetch(map[string]string{core.EncoderInputScopeHeader: "forged"}); w.Code != http.StatusForbidden {
 		t.Fatalf("forged scope fell back: %d", w.Code)
@@ -296,6 +298,14 @@ func TestScopedSubtitleRangePreservesCooldownAfterPartialRead(t *testing.T) {
 	if err := readCooldown(); err != nil {
 		t.Fatalf("cooldown after the index read = %v", err)
 	}
+	// The small reads of a run that somebody waits for do say it.
+	if refused := fetch("?subtitle=1&probe=1", "9004"); refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("refused read of a line = %d", refused.Code)
+	}
+	if err := readCooldown(); !errors.Is(err, debrid.ErrRateLimited) || !core.SourceRetryAt(err).Equal(until) {
+		t.Fatalf("cooldown after a refused line = %v", err)
+	}
+	g.subtitleCooldown.Store(nil)
 	if partial := fetch("?subtitle=1", "9000"); partial.Code != http.StatusPartialContent || partial.Body.Len() != 4 {
 		t.Fatalf("partial read = %d with %d bytes", partial.Code, partial.Body.Len())
 	}
@@ -338,8 +348,11 @@ func TestScopedSubtitleInputDoesNotCountAsEncoderProgress(t *testing.T) {
 	if got := fetch(subtitleInput, g); got != http.StatusPartialContent {
 		t.Fatalf("subtitle read status=%d", got)
 	}
+	if got := fetch(input+"?subtitle=1&probe=1", g); got != http.StatusPartialContent {
+		t.Fatalf("read of a line status=%d", got)
+	}
 	if scope.EncoderInputWroteSince(since) || scope.EncoderInputFlowingSince(since) || scope.EncoderInputWritten() != 0 {
-		t.Fatal("background subtitle read counted as encoder progress")
+		t.Fatal("subtitle read counted as encoder progress")
 	}
 	if got := fetch(input, g); got != http.StatusPartialContent || !scope.EncoderInputWroteSince(since) {
 		t.Fatalf("primary input status=%d, completed write=%v", got, scope.EncoderInputWroteSince(since))

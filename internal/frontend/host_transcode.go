@@ -108,6 +108,10 @@ func ResolveSubtitleDelivery(track StreamInfo, caps ClientCaps, target SubtitleT
 	return transcode.ResolveSubtitleDelivery(track, caps, target)
 }
 
+func TextSubtitleForClient(info MediaInfo, pos int, caps ClientCaps) int {
+	return transcode.TextSubtitleForClient(info, pos, caps)
+}
+
 func BurnsSubtitle(sub StreamInfo, caps ClientCaps, opts DecideOptions) bool {
 	return transcode.BurnsSubtitle(sub, caps, opts)
 }

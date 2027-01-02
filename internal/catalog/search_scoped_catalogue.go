@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -191,20 +192,7 @@ func scopedNamePrefix(d store.Dialect, fold, needle string) (string, []any) {
 
 func (c *Catalog) readScopedCatalogueKeys(ctx context.Context, streams []string, args []any, limit int) ([]core.RatingKey, error) {
 	query := "SELECT ranked.key FROM (" + strings.Join(streams, " UNION ") + ") AS ranked ORDER BY " + scopedRankColumns + " LIMIT ?"
-	rows, err := c.db.QueryContext(ctx, query, append(args, limit)...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var keys []core.RatingKey
-	for rows.Next() {
-		var key core.RatingKey
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
-		}
-		keys = append(keys, key)
-	}
-	return keys, rows.Err()
+	return rowset.Values[core.RatingKey](c.db.QueryContext(ctx, query, append(args, limit)...))
 }
 
 func (c *Catalog) scopedSearchHasTrigrams(query string) bool {

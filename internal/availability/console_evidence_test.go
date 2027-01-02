@@ -2,8 +2,9 @@ package availability
 
 import (
 	"context"
-	"github.com/braedonsaunders/ether/internal/core"
 	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 type projectionCatalog struct {

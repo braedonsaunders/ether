@@ -34,7 +34,7 @@ type SeasonProgress struct {
 // for a show nobody keeps, with the accounts in use by provider. It is read from what
 // is there, so it is never behind.
 func (s *Store) seasonProgress(ctx context.Context, show core.RatingKey, accounts map[string]string) (map[int]SeasonProgress, error) {
-	if ok, err := s.applied(ctx, "keep", showPassStep, seasonTurnStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return nil, err
 	}
 	k, err := s.Find(ctx, show, ScopeShow, AutoSlot)

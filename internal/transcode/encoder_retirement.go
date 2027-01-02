@@ -28,6 +28,7 @@ var encoderCleanup = struct {
 type encoderLifetime struct {
 	m               *Manager
 	id              string
+	sourceID        string // immutable once the encoder ID is claimed
 	mu              sync.Mutex
 	session         *Session
 	work            int
@@ -48,6 +49,7 @@ type encoderLifetime struct {
 	encoding        atomic.Bool
 	everEncoded     bool
 	runs            atomic.Int32
+	speedKnown      atomic.Bool // the speed of the current run has been measured
 	multiviewGroup  string
 	viewer          string
 }

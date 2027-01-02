@@ -721,7 +721,7 @@ func (c *Catalog) MaterializeSourceTitle(ctx context.Context, ref core.ProviderR
 	if err != nil {
 		return nil, err
 	}
-	if t == nil || t.Adult || t.Type != ref.Type {
+	if t == nil || t.Adult && c.hiddenFrom(ctx, t) || t.Type != ref.Type {
 		return nil, core.ErrNotFound
 	}
 	t.IDs, err = sourceReferenceIDs(ref, t.IDs)
@@ -745,6 +745,8 @@ func (c *Catalog) MaterializeSourceTitle(ctx context.Context, ref core.ProviderR
 
 func (c *Catalog) storeSourceDetails(ctx context.Context, t *core.Title, source core.MetadataSourceID, replace bool) error {
 	var aliasLocks sourceAliasLocks
+	wrote := c.writingRows()
+	defer func() { wrote(markKey(t)) }()
 	return c.retryCatalogWrite(ctx, func(ctx context.Context) error {
 		candidate := *t
 		if err := c.tryStoreSourceDetails(ctx, &candidate, source, replace, &aliasLocks); err != nil {
@@ -816,7 +818,9 @@ func (c *Catalog) tryStoreSourceDetails(ctx context.Context, t *core.Title, sour
 	}
 	t.IDs = mergeSourceIDs(t.IDs, ids)
 	preserveCounts := replace && source != core.MetadataTMDB && t.ChildCount == 0 && t.LeafCount == 0
-	if err := upsertOne(ctx, tx, *t, upsertOpts{browsable: t.IsReleased(c.now()), detail: true, replaceMetadata: replace, preserveCounts: preserveCounts, postgres: dialect == store.Postgres}, now); err != nil {
+	row, o := *t, upsertOpts{browsable: t.IsReleased(c.now()), detail: true, replaceMetadata: replace, preserveCounts: preserveCounts, postgres: dialect == store.Postgres}
+	c.applyMark(&row, &o)
+	if err := upsertOne(ctx, tx, row, o, now); err != nil {
 		return err
 	}
 	if t.Key.Allocated() && t.IDs.TMDB > 0 {

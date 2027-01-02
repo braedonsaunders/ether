@@ -42,12 +42,15 @@ func reportPredicate(since, until time.Time, user int64, prefix string) (string,
 func (s *Service) Report(ctx context.Context, since, until time.Time, user int64) (ViewingReport, error) {
 	out := ViewingReport{Since: since.Truncate(time.Second), Until: until.Truncate(time.Second)}
 	predicate, args := reportPredicate(since, until, user, "")
-	period, periodArgs := reportViewers.period(since, until, user, 3600)
+	ready, err := s.reportReady(ctx) // before the snapshot, which may take the last connection
+	if err != nil {
+		return out, err
+	}
+	period, periodArgs := reportViewers.period(ready, since, until, user, 3600)
 	pending := s.pendingPlays()
 	var db reportReader = s.db
 	var tx *sql.Tx
 	if len(pending) != 0 {
-		var err error
 		opts := &sql.TxOptions{ReadOnly: true}
 		if store.DialectOf(s.db) == store.Postgres {
 			opts.Isolation = sql.LevelRepeatableRead
@@ -59,13 +62,13 @@ func (s *Service) Report(ctx context.Context, since, until time.Time, user int64
 		defer tx.Rollback()
 		db = tx
 	}
-	err := db.QueryRowContext(ctx, `SELECT CAST(COALESCE(SUM(plays),0) AS BIGINT),CAST(COALESCE(SUM(completed),0) AS BIGINT),
+	err = db.QueryRowContext(ctx, `SELECT CAST(COALESCE(SUM(plays),0) AS BIGINT),CAST(COALESCE(SUM(completed),0) AS BIGINT),
 		COUNT(DISTINCT user_id),CAST(COALESCE(SUM(watched_ms),0) AS BIGINT),CAST(COALESCE(SUM(bytes),0) AS BIGINT)`+` FROM `+period, periodArgs...).Scan(
 		&out.Plays, &out.Completed, &out.UniqueViewers, &out.WatchedMS, &out.Bytes)
 	if err != nil {
 		return out, err
 	}
-	out.Titles, err = s.titleBuckets(ctx, db, since, until, user)
+	out.Titles, err = s.titleBuckets(ctx, db, ready, since, until, user)
 	if err != nil || tx == nil {
 		return out, err
 	}
@@ -74,7 +77,7 @@ func (s *Service) Report(ctx context.Context, since, until time.Time, user int64
 }
 
 type reportReader interface {
-	historyReader
+	HistoryReader
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
@@ -157,8 +160,8 @@ func reportTitleID(channel, key, label string) [3]string {
 	return [3]string{channel, key, label}
 }
 
-func (s *Service) titleBuckets(ctx context.Context, db historyReader, since, until time.Time, user int64) ([]Bucket, error) {
-	period, args := reportTitles.period(since, until, user, 3600)
+func (s *Service) titleBuckets(ctx context.Context, db HistoryReader, ready bool, since, until time.Time, user int64) ([]Bucket, error) {
+	period, args := reportTitles.period(ready, since, until, user, 3600)
 	window, windowArgs := reportPredicate(since, until, user, "p.")
 	rows, err := db.QueryContext(ctx, `WITH totals AS (
 		SELECT channel_id,title_key,fallback,MIN(NULLIF(label,'')) AS first_label,MAX(NULLIF(label,'')) AS last_label,
@@ -191,7 +194,11 @@ func (s *Service) titleBuckets(ctx context.Context, db historyReader, since, unt
 }
 
 func (s *Service) viewerBuckets(ctx context.Context, since, until time.Time, user int64) ([]Bucket, error) {
-	period, args := reportViewers.period(since, until, user, 3600)
+	ready, err := s.reportReady(ctx)
+	if err != nil {
+		return nil, err
+	}
+	period, args := reportViewers.period(ready, since, until, user, 3600)
 	window, windowArgs := reportPredicate(since, until, user, "p.")
 	rows, err := s.db.QueryContext(ctx, `WITH totals AS (
 		SELECT user_id,MIN(NULLIF(username,'')) AS first_name,MAX(NULLIF(username,'')) AS last_name,
@@ -228,6 +235,11 @@ func (s *Service) peakStreams(ctx context.Context, out *Summary, user int64) err
 		return nil
 	}
 	openEnd := min(s.opts.Now().Unix(), until)
+	if ready, err := s.reportReady(ctx); err != nil {
+		return err
+	} else if !ready {
+		return s.peakStreamsOfPlays(ctx, out, since, until, openEnd, user)
+	}
 	floor := floorReportBucket(since, 3600)
 	viewer := ""
 	var viewerArgs []any
@@ -256,6 +268,39 @@ func (s *Service) peakStreams(ctx context.Context, out *Summary, user int64) err
 		SELECT open_end,-(COALESCE((SELECT SUM(delta) FROM opening WHERE is_open=1),0)+
 			COALESCE((SELECT SUM(delta) FROM window_edges WHERE is_open=1),0))
 		FROM bounds WHERE open_end>first_at AND open_end<last_at
+	), counts AS (
+		SELECT SUM(SUM(delta)) OVER (ORDER BY at) AS active FROM edges GROUP BY at
+	)
+	SELECT CAST(COALESCE(MAX(active),0) AS BIGINT) FROM counts`, args...).Scan(&out.PeakStreams)
+}
+
+// peakStreamsOfPlays is peakStreams from the plays themselves, until the totals are ready.
+// The three disjoint ranges use the start, end, and open-play indexes.
+func (s *Service) peakStreamsOfPlays(ctx context.Context, out *Summary, since, until, openEnd, user int64) error {
+	viewer := ""
+	args := []any{since, until, since, since, since, store.BoolInt(openEnd > since), since, until, openEnd}
+	if user != 0 {
+		viewer = ` AND user_id=?`
+		args = append(args, user)
+	}
+	// Group simultaneous edges before taking the running sum so adjacent
+	// streams do not overlap.
+	return s.db.QueryRowContext(ctx, `WITH candidates AS (
+		SELECT * FROM stats_plays WHERE started>=? AND started<?
+		UNION ALL
+		SELECT * FROM stats_plays WHERE ended<>0 AND ended>? AND started<?
+		UNION ALL
+		SELECT * FROM stats_plays WHERE ended=0 AND started<? AND ?=1
+	), bounds AS (
+		SELECT CAST(? AS BIGINT) AS window_start, CAST(? AS BIGINT) AS window_end, CAST(? AS BIGINT) AS open_end
+	), period AS (
+		SELECT CASE WHEN started<window_start THEN window_start ELSE started END AS begin_at,
+			CASE WHEN ended=0 THEN open_end WHEN ended>window_end THEN window_end ELSE ended END AS finish
+		FROM candidates CROSS JOIN bounds WHERE `+summaryPlayFilter+viewer+`
+	), edges AS (
+		SELECT begin_at AS at,1 AS delta FROM period WHERE finish>begin_at
+		UNION ALL
+		SELECT finish AS at,-1 AS delta FROM period WHERE finish>begin_at
 	), counts AS (
 		SELECT SUM(SUM(delta)) OVER (ORDER BY at) AS active FROM edges GROUP BY at
 	)

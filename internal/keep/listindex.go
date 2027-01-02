@@ -36,8 +36,7 @@ import (
 //
 // There is no foreign key: it would lock the title after the rows a writer
 // already holds (locks.go).
-func init() {
-	store.Register("keep", 25, `
+const listIndexTables = `
 CREATE TABLE keep_list(
  keep_id INTEGER NOT NULL PRIMARY KEY,
  state TEXT NOT NULL DEFAULT '',
@@ -56,7 +55,9 @@ CREATE TABLE keep_list_reads(
  done INTEGER NOT NULL
 );
 INSERT INTO keep_list_reads(id,asked,done) VALUES(1,1,0);
-`)
+`
+
+func init() {
 	// A dump's rows can be older than the rule, or than what they index:
 	// the list is built anew.
 	store.RegisterRestore("keep_list", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
@@ -293,7 +294,7 @@ func (s *Store) listFlush(ctx context.Context, m *listMarks, evidence []string) 
 	if len(m.keeps)+len(m.holds)+len(m.seasons) == 0 && !everything {
 		return nil
 	}
-	if ok, err := s.applied(ctx, "keep", 18, 25); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	for part := range slices.Chunk(slices.Sorted(maps.Keys(m.seasons)), 256) {

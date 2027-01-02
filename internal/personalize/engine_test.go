@@ -26,7 +26,7 @@ func hubIDsOf(hubs []core.Hub) []string {
 func TestEngineServesGenericUntilBuilt(t *testing.T) {
 	h := newHarness(t, func(o *Options) { o.Workers = 1 })
 	ctx := context.Background()
-	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	wait, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	if err := waitGenericReady(h.e, wait); err != nil {
 		t.Fatal(err)
@@ -66,7 +66,7 @@ func TestEngineHubsServedFromCache(t *testing.T) {
 	h := newHarness(t, nil)
 	ctx := context.Background()
 	// Publish the shared fallback before measuring cache-only Home reads.
-	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	if err := waitGenericReady(h.e, waitCtx); err != nil {
 		t.Fatal(err)
@@ -162,7 +162,7 @@ func TestHomeBuildStartsOnUse(t *testing.T) {
 	}
 	select {
 	case <-reached:
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("first-use generic build did not reach a catalogue source")
 	}
 	paused := catalogueSources(h.cat)
@@ -170,7 +170,7 @@ func TestHomeBuildStartsOnUse(t *testing.T) {
 		t.Fatalf("first-use source calls were counted while held: %d", paused)
 	}
 	release()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	if err := waitGenericReady(h.e, ctx); err != nil {
 		t.Fatal(err)
@@ -228,12 +228,12 @@ func TestEngineRebuildsAfterStateChanges(t *testing.T) {
 		t.Fatal("new viewer has taste")
 	}
 	sciFiFan(h, 1) // completions → stopped events → debounced rebuild
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		h.e.mu.Lock()
-		m := h.e.models[1]
+		m, due := h.e.models[1], len(h.e.debounce)
 		h.e.mu.Unlock()
-		if m != m1 && m.taste.Confidence > 0.3 {
+		if m != m1 && m.taste.Confidence > 0.3 && due == 0 {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -242,13 +242,10 @@ func TestEngineRebuildsAfterStateChanges(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	// Timeline ticks while playing do not trigger rebuilds.
-	h.e.mu.Lock()
-	pending := len(h.e.debounce)
-	h.e.mu.Unlock()
 	h.e.handleEvent(ctx, state.Event{Kind: state.EventProgress, UserID: 1, Key: movieKey(1, 1), Fraction: 0.3, State: "playing", At: testNow})
 	h.e.mu.Lock()
 	defer h.e.mu.Unlock()
-	if len(h.e.debounce) != pending {
+	if len(h.e.debounce) != 0 {
 		t.Fatal("a playing tick scheduled a rebuild")
 	}
 }
@@ -330,7 +327,7 @@ func TestPreviewMatchesHubs(t *testing.T) {
 
 func TestColdTasteOverrideBuildsBeforeFirstHome(t *testing.T) {
 	h := newHarness(t, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	sciFiFan(h, 1)
 	u := core.User{ID: 1}

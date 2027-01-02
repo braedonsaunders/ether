@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -39,6 +40,9 @@ type Attempt struct {
 	// Spends says that an add was used up for good: its end leaves the release open
 	// for no other account (CountAnew).
 	Spends bool `json:"spends,omitempty"`
+	// Final, on a NZBRefused attempt, says that the indexer's answer counts for good. One
+	// without it is of 0.4.3-beta.1 and spends nothing (refusedForGood).
+	Final bool `json:"final,omitempty"`
 }
 
 // about reports whether a is an attempt on the release id of content hash:
@@ -289,10 +293,6 @@ func (j Job) active() bool {
 	return j.Status == JobQueued || j.Status == JobRunning || j.Status == JobParked
 }
 
-// jobColumnsStep is the newest keep version jobColumns reads a column of; a
-// read that can run before it waits for it.
-const jobColumnsStep = 21
-
 const jobColumns = `id,keep_id,title_key,keep_revision,binding_revision,batch,kind,status,outcome,reason,adds,tried,attempts,retry_at,owner_node,lease_until,resume_release,wait_until,waiting_since,park,coverage,revision,created_at,updated_at,wait_provider_id,wait_account_fp,COALESCE(flag_at,0),selection_stop,found`
 
 func scanJob(row interface{ Scan(...any) error }) (Job, error) {
@@ -375,7 +375,7 @@ func (s *Store) addJob(ctx context.Context, j Job) (Job, error) {
 		rank, value := ``, ``
 		behind := lists // else it has the column's default, if that is there yet
 		if j.Kind == JobPutBack {
-			if behind, err = s.WithTx(tx).applied(ctx, "keep", listStep); err != nil {
+			if behind, err = s.WithTx(tx).applied(ctx, "keep", SchemaStep); err != nil {
 				return err
 			}
 		} else if j.Kind == JobUpgrade { // a person's press, whoever wants the title, or nobody's
@@ -727,7 +727,7 @@ func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) (
 	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(id),0) FROM keep_jobs`).Scan(&last); err != nil {
 		return now, err
 	}
-	if ok, err := s.applied(ctx, "keep", listStep, listRankStep); err != nil {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil {
 		return now, err
 	} else if !ok {
 		return now, s.walkDue(ctx, "", now, last, pageSize, func(j Job) error { _, err := visit(j); return err })
@@ -1233,20 +1233,7 @@ func (s *Store) lockTitlePark(ctx context.Context, keepID int64, title core.Rati
 // and they are locked in ascending ID order (locks.go).
 func (s *Store) lockIDs(ctx context.Context, query string, args ...any) ([]int64, error) {
 	q := query + ` ORDER BY id` + store.ForUpdate(store.DialectOf(s.pool))
-	rows, err := s.db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+	return rowset.Values[int64](s.db.QueryContext(ctx, q, args...))
 }
 
 // releaseParked releases the parks a rekey's lockParked returned, with the

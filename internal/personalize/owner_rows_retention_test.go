@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/homepublish"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 type scriptedCollections struct {
@@ -375,11 +377,44 @@ func TestOwnerRowsReadAgainMoveTheVersionOnlyWhenTheyDiffer(t *testing.T) {
 		}
 		return h.e.LayoutVersion()
 	}
-	open()
-	version := open()
-	if got := open(); got != version {
-		t.Errorf("version %d after the same rows, want %d", got, version)
+	published := func() uint64 {
+		t.Helper()
+		revision, err := homepublish.Revision(t.Context(), h.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return revision
 	}
+	open()
+	version, revision := open(), published()
+	if got := open(); got != version || published() != revision {
+		t.Errorf("version %d after the same rows, want %d; revision %d, want %d", got, version, published(), revision)
+	}
+	// After a start another viewer's rows come from the store. They are on none of the
+	// screens that others have been shown since.
+	owner := u
+	u = core.User{ID: 2}
+	open()
+	u = owner
+	version = open()
+	h.e.mu.Lock()
+	for key := range h.e.owner {
+		if ownerViewer(key) == "2" {
+			delete(h.e.owner, key)
+		}
+	}
+	for key := range h.e.ownerGood {
+		if ownerViewer(key) == "2" {
+			delete(h.e.ownerGood, key)
+		}
+	}
+	delete(h.e.ownerServed, "2")
+	h.e.mu.Unlock()
+	u = core.User{ID: 2}
+	if got := open(); got != version {
+		t.Errorf("version %d after another viewer's stored rows were read, want %d", got, version)
+	}
+	u, revision = owner, published()
 	cols.mu.Lock()
 	row := cols.rows["mine"]
 	row.Hub.Items = second
@@ -387,5 +422,41 @@ func TestOwnerRowsReadAgainMoveTheVersionOnlyWhenTheyDiffer(t *testing.T) {
 	cols.mu.Unlock()
 	if got := open(); got == version {
 		t.Error("the version stands although the row has other titles")
+	}
+	if published() == revision {
+		t.Error("the revision stands although the row has other titles")
+	}
+	// Another server reads the same rows of the store, also those that were only renewed.
+	var stored outputOwnerRows
+	var at0 int64
+	var scope string
+	if err := h.db.QueryRowContext(t.Context(), `SELECT scope,fetched_at FROM home_published WHERE kind=? AND viewer_id=1 ORDER BY fetched_at DESC`, ownerOutputKind).Scan(&scope, &at0); err != nil {
+		t.Fatal(err)
+	}
+	if stamp, err := homepublish.Read(t.Context(), h.db, ownerOutputKind, scope, 0, &stored); err != nil || stamp.Invalid || len(stored.Rows) != 1 || stamp.At.UnixNano() != at0 {
+		t.Errorf("stored: %d rows, %+v, %v", len(stored.Rows), stamp, err)
+	}
+}
+
+// The stored recommendations are read before the page asks which it is made with. They are
+// no change that came while it was built.
+func TestStoredModelsAreReadBeforeThePageIsStamped(t *testing.T) {
+	h := newHarness(t, nil)
+	u := core.User{ID: 1, IsOwner: true}
+	h.rebuild(u)
+	h.rebuild(core.User{ID: genericID})
+	opts := h.e.opts
+	h.e.Close()
+	e, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.Close)
+	cold := e.PageListingRevision(u.ID, testNow)
+	e.ReadMissingModels(reqmemo.With(t.Context()), u.ID)
+	stamp := e.PageListingRevision(u.ID, testNow)
+	e.loadPageModels(reqmemo.With(t.Context()), u.ID)
+	if after := e.PageListingRevision(u.ID, testNow); after != stamp || stamp == cold {
+		t.Errorf("before the read %q, after it %q, after the page %q", cold, stamp, after)
 	}
 }

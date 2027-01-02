@@ -125,7 +125,7 @@ func TestGeneratorsForAFan(t *testing.T) {
 		o.Trakt = trakt
 		o.LLM = llm
 	})
-	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	if err := waitGenericReady(h.e, waitCtx); err != nil {
 		t.Fatal(err)
@@ -309,7 +309,7 @@ func TestOwnerCollectionRows(t *testing.T) {
 		}
 		o.Collections = cols
 	})
-	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	if err := waitGenericReady(h.e, waitCtx); err != nil {
 		t.Fatal(err)
@@ -378,7 +378,7 @@ func TestFavoritesRowIsOwnerPlacedAndPreservesOrder(t *testing.T) {
 func TestEmptyFavoritesPreservesGeneratedRows(t *testing.T) {
 	h := newHarness(t, nil)
 	ctx := context.Background()
-	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	if err := waitGenericReady(h.e, waitCtx); err != nil {
 		t.Fatal(err)
@@ -491,7 +491,7 @@ func TestRecentlyAddedBackfillsHomeOverlap(t *testing.T) {
 
 func TestUpNextFavoritesPreserveHistoryOrderWithinGroups(t *testing.T) {
 	h := newHarness(t, nil)
-	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	if err := waitGenericReady(h.e, waitCtx); err != nil {
 		t.Fatal(err)

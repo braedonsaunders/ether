@@ -5,7 +5,6 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/trackprefs"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
@@ -78,38 +77,6 @@ func (p TrackPreferences) AudioFilters(ctx context.Context, viewer *core.User, i
 	return rules.AudioFilters(channels), err
 }
 
-// TextForImageSubtitle is a text track that can stand in for the image
-// subtitle at pos: same language, forced flag and hearing-impaired style,
-// embedded before external. An image track is burned into the video for
-// most clients, a full transcode; a text track rides beside a remux. -1
-// when there is none.
-func TextForImageSubtitle(info core.MediaInfo, pos int) int {
-	if pos < 0 || pos >= len(info.Streams) {
-		return -1
-	}
-	img := info.Streams[pos]
-	if img.Type != "subtitle" || !transcode.IsImageSubtitle(img.Codec) || img.Language == "" {
-		return -1
-	}
-	best := -1
-	for i, st := range info.Streams {
-		if st.Type != "subtitle" || !transcode.IsTextSubtitle(st.Codec) || trackprefs.Forced(st) != trackprefs.Forced(img) ||
-			trackprefs.SDH(st) != trackprefs.SDH(img) || langtag.Normalize(st.Language) != langtag.Normalize(img.Language) {
-			continue
-		}
-		if st.External && st.ExternalURL == "" {
-			continue
-		}
-		if !st.External {
-			return i
-		}
-		if best < 0 {
-			best = i
-		}
-	}
-	return best
-}
-
 // SelectScoped applies scoped rules before unscoped preferences. A failed
 // scoped lookup falls back; explicit client choices always retain priority.
 // Plex automatically substitutes a matching text subtitle for an image track.
@@ -145,7 +112,7 @@ func (p TrackPreferences) SelectScoped(ctx context.Context, viewer *core.User, k
 	}
 	if !selected.SubtitleSet {
 		subtitle := preferred.Subtitle
-		if text := TextForImageSubtitle(info, subtitle); text >= 0 {
+		if text := transcode.TextForImageSubtitle(info, subtitle); text >= 0 {
 			subtitle = text
 		}
 		selected.Subtitle, selected.SubtitleSet = subtitle, true

@@ -967,6 +967,14 @@ func sessionSoftSubtitle(entry *transcodeEntry, pr *Request, dec frontend.Decisi
 	return &st.Index
 }
 
+// hasPosition reports that the play's position was reported in this session. A
+// film opened again before its earlier session ended keeps that one's play, and
+// its position until the new player reports: text read from there would leave
+// out the lines before it.
+func (e *transcodeEntry) hasPosition(ps *frontend.PlaySession) bool {
+	return ps != nil && ps.ViewOffset != nil && (ps.ViewOffsetAt.IsZero() || !ps.ViewOffsetAt.Before(e.openedAt))
+}
+
 func (s *Server) serveSessionASS(w http.ResponseWriter, r *http.Request, sessionID string, index int) {
 	if s.transcoder() == nil {
 		writeHTTPError(w, http.StatusServiceUnavailable)
@@ -989,7 +997,7 @@ func (s *Server) serveSessionASS(w http.ResponseWriter, r *http.Request, session
 				if entry, ok := s.transcodes.get(sessionID); ok {
 					from = entry.offset
 					playID = entry.playID
-					if ps, ok := s.playback().Session(entry.playID); ok && ps != nil && ps.ViewOffset != nil {
+					if ps, ok := s.playback().Session(entry.playID); ok && entry.hasPosition(ps) {
 						from = time.Duration(*ps.ViewOffset) * time.Millisecond
 					}
 				}
@@ -1002,7 +1010,7 @@ func (s *Server) serveSessionASS(w http.ResponseWriter, r *http.Request, session
 				for _, track := range entry.info.Streams {
 					if track.Type == "subtitle" && !track.External && track.Index == index && frontend.IsTextSubtitle(track.Codec) {
 						from := entry.offset
-						if ps, ok := s.playback().Session(entry.playID); ok && ps != nil && ps.ViewOffset != nil {
+						if ps, ok := s.playback().Session(entry.playID); ok && entry.hasPosition(ps) {
 							from = time.Duration(*ps.ViewOffset) * time.Millisecond
 						}
 						if s.writeEmbeddedASS(w, r, entry.playID, track, from) {
@@ -1090,7 +1098,7 @@ func (s *Server) transcodeSubtitleFrom(entry *transcodeEntry, p playRequest, per
 	if perr == nil && q.Get("offset") != "" {
 		from = p.offset
 	} else if s.playback() != nil {
-		if ps, ok := s.playback().SessionFor(entry.userID, entry.clientID, entry.key); ok && ps != nil && ps.ID == entry.playID && ps.ViewOffset != nil {
+		if ps, ok := s.playback().SessionFor(entry.userID, entry.clientID, entry.key); ok && entry.hasPosition(ps) && ps.ID == entry.playID {
 			// A conversion's player reopens the stream after a seek without
 			// naming its position; its timeline has.
 			from = time.Duration(*ps.ViewOffset) * time.Millisecond
@@ -1519,7 +1527,7 @@ func (s *Server) writeEmbeddedSubtitle(w http.ResponseWriter, r *http.Request, p
 			continue
 		}
 		from := entry.offset
-		if ps, ok := s.playback().Session(playID); ok && ps != nil && ps.ViewOffset != nil {
+		if ps, ok := s.playback().Session(playID); ok && entry.hasPosition(ps) {
 			from = time.Duration(*ps.ViewOffset) * time.Millisecond
 		}
 		s.log.Debug("Plex embedded subtitle served from playback cues", "playID", playID, "streamIndex", st.Index,

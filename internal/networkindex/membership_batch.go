@@ -209,7 +209,7 @@ func addSQLiteProjection(ctx context.Context, tx *sql.Tx, scope string, keys []i
 	if restrict != "" {
 		members = "(SELECT m.* FROM keys q CROSS JOIN " + sqliteKeyedMembers + " WHERE m.key=q.key AND m.scope=(SELECT s.scope FROM batch_scope s)) m"
 	}
-	for _, query := range []string{facetMembers(members, "LOWER"), insertRuleFacts(ruleFacts, members, "1=1")} {
+	for _, query := range []string{facetMembers(members, "LOWER"), insertRuleFacts(keptFacts, members, "1=1")} {
 		if restrict != "" {
 			// The keys CTE is already present in execSQLiteKeys.
 			query = ", batch_scope(scope) AS (VALUES (?)) " + query

@@ -210,7 +210,8 @@ export function AddNzbDrawer({
       <form id="add-nzb-form" onSubmit={(e) => void submit(e)} className="grid gap-4">
         <p className="m-0 text-sm text-fg-muted">
           {t(
-            "Upload an NZB file you already have. Ether saves it in its NZB library and considers it when picking a release to play.",
+            "Upload an NZB file you already have. Ether saves it under {path} and considers it when picking a release to play.",
+            { path: `${t("Cache")} › ${t("Releases")}` },
           )}
         </p>
 

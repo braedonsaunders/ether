@@ -516,15 +516,13 @@ func (s *Server) handle(c net.Conn) {
 	defer s.wg.Done()
 	defer func() {
 		c.Close()
+		if s.gone(c) {
+			return
+		}
 		s.mu.Lock()
 		delete(s.conns, c)
 		teardown := s.opts.TeardownDelay
 		gate := s.opts.TeardownGate
-		if (teardown <= 0 && gate == nil) || s.closed {
-			s.stats.Active--
-			s.mu.Unlock()
-			return
-		}
 		s.mu.Unlock()
 		s.waitTeardown(teardown, gate)
 	}()
@@ -552,6 +550,9 @@ func (s *Server) handle(c net.Conn) {
 		verb = strings.ToUpper(verb)
 		arg = strings.TrimSpace(arg)
 		if !s.command(w, r, c, &sess, verb, arg) {
+			if verb == "QUIT" {
+				s.gone(c) // whoever has read the answer may connect again at once
+			}
 			_ = w.Flush()
 			return
 		}
@@ -559,6 +560,22 @@ func (s *Server) handle(c net.Conn) {
 			return
 		}
 	}
+}
+
+// gone stops counting c against MaxConns, unless its teardown takes time, and
+// reports whether it is counted no more.
+func (s *Server) gone(c net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, counted := s.conns[c]; !counted {
+		return true
+	}
+	if (s.opts.TeardownDelay > 0 || s.opts.TeardownGate != nil) && !s.closed {
+		return false
+	}
+	delete(s.conns, c)
+	s.stats.Active--
+	return true
 }
 
 func (s *Server) waitTeardown(delay time.Duration, gate chan<- func()) {

@@ -44,7 +44,7 @@ func (m *Manager) replaceGeneration(ctx context.Context, s *session, old, next *
 		s.startupDeliveryInterrupted = true
 	}
 	s.cur = next
-	s.outputViewing = outputViewingClock{}
+	s.outputViewing = viewingClock{}
 	s.failovers++
 	s.mu.Unlock()
 	m.reg.poke()

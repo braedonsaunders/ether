@@ -52,7 +52,7 @@ func TestRecheckResumesWhenTheCredentialsAreFixed(t *testing.T) {
 		if !parked {
 			t.Fatal("the walk ended instead of parking")
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the walk did not park")
 	}
 	run.expect("while locked out", run.state("a"), deadOn("S1"))
@@ -72,7 +72,7 @@ func TestRecheckResumesWhenTheCredentialsAreFixed(t *testing.T) {
 		}
 	case <-idle:
 		t.Fatal("idle before checking")
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the walk was not woken")
 	}
 	run.expect("after the fix", run.state("a"), wholeNow)

@@ -3,6 +3,7 @@ package transcode
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -19,10 +20,16 @@ func legacyCapabilityKey(t *testing.T, cache *decodeProbeCache, key decodeKey, h
 	return string(raw)
 }
 
+// versionFourKey is a key as a check of version 4 stored it, which is what the rekeying
+// makes of an older row. Later checks don't read it.
+func versionFourKey(key string) string {
+	return strings.Replace(key, fmt.Sprintf(`["hardware",%d,`, decodeProbeVersion), `["hardware",4,`, 1)
+}
+
 func TestCapabilityKeySurvivesHostReleaseAndBootChange(t *testing.T) {
 	cache := decodeProbeCache{node: "encoder-a", deviceIdentity: "0x8086:0x4680:i915:abc:Intel iHD 25.1"}
 	key := sourceDecodeKey(core.HWAccel{Name: AccelVAAPI, Device: DefaultVAAPIDevice}, &main10DecodeSample)
-	want := cache.storeKey(key)
+	want := versionFourKey(cache.storeKey(key))
 	for i, boot := range []string{"428a1c54-8189-43cb-aff3-84d05829072f", "d15ada19-2231-494f-9db3-0c47e73a1f04", ""} {
 		old := legacyCapabilityKey(t, &cache, key, fmt.Sprint(i), fmt.Sprintf("0.4.%d", i), boot)
 		if got, ok := stableLegacyCapabilityKey(old); !ok || got != want {
@@ -30,12 +37,12 @@ func TestCapabilityKeySurvivesHostReleaseAndBootChange(t *testing.T) {
 		}
 	}
 	cache.deviceIdentity = "0x8086:0x4680:i915:abc:Intel iHD 25.2"
-	if cache.storeKey(key) == want {
+	if versionFourKey(cache.storeKey(key)) == want {
 		t.Fatal("changed driver reused the old key")
 	}
 }
 
-func TestCapabilityUpgradeAdoptsNewestDecodeAndToneSpeedRows(t *testing.T) {
+func TestCapabilityUpgradeAdoptsNewestDecodeRows(t *testing.T) {
 	db := store.OpenTest(t)
 	ctx := t.Context()
 	if _, err := db.ExecContext(ctx, "DELETE FROM schema_migrations WHERE (component='transcode' AND version=6) OR component='"+capabilityKeysBackfill+"'"); err != nil {
@@ -45,7 +52,6 @@ func TestCapabilityUpgradeAdoptsNewestDecodeAndToneSpeedRows(t *testing.T) {
 	cache := decodeProbeCache{ctx: ctx, db: db, build: "ffmpeg-a", node: "encoder-a",
 		deviceIdentity: "0x8086:0x4680:i915:abc:Intel iHD 25.1"}
 	sourceKey := sourceDecodeKey(hw, &main10DecodeSample)
-	toneKey := decodeKey{operation: "tone-speed", variant: "v2", accel: hw.Name, device: hw.Device}
 	boot := "428a1c54-8189-43cb-aff3-84d05829072f"
 	// More than one migration batch. Release order deliberately disagrees
 	// with insertion order, as can happen when switching between local builds.
@@ -57,34 +63,33 @@ func TestCapabilityUpgradeAdoptsNewestDecodeAndToneSpeedRows(t *testing.T) {
 			VALUES (?, ?, 1, ?)`, cache.build, decodeScope, host); err != nil {
 			t.Fatal(err)
 		}
-		toneScope := legacyCapabilityKey(t, &cache, toneKey, host, release, boot)
-		if _, err := db.ExecContext(ctx, `INSERT INTO transcode_tone_speed (
-			build, device_scope, source_range, encoder, ten_bit, full_range, input_height, output_height, fps,
-			gpu_method, cpu_factor, gpu_factor, software_decode, hardware_scale)
-			VALUES (?, ?, 'hdr10', 'hevc_vaapi', false, false, 2160, 1080, 0, 'vaapi', 1.3, ?, false, false)`,
-			cache.build, toneScope, float64(i)); err != nil {
-			t.Fatal(err)
-		}
 	}
 	if err := store.Migrate(ctx, db); err != nil {
 		t.Fatal(err)
 	}
-	if _, reason, _, ok := cache.loadResult(sourceKey); !ok || reason != "stored: container-129" {
-		t.Fatalf("latest decode result missing: %t %q", ok, reason)
+	var reason string
+	if err := db.QueryRowContext(ctx, "SELECT reason FROM transcode_decode_caps WHERE build=? AND source=?",
+		cache.build, versionFourKey(cache.storeKey(sourceKey))).Scan(&reason); err != nil || reason != "container-129" {
+		t.Fatalf("latest decode result missing: %q %v", reason, err)
 	}
-	cache.build = "ffmpeg-b"
 	if _, _, _, ok := cache.loadResult(sourceKey); ok {
-		t.Fatal("changed FFmpeg build reused a stored result")
+		t.Fatal("a result of an earlier check is still believed")
 	}
 	var rows int
-	var gpu float64
-	if err := db.QueryRowContext(ctx, `SELECT count(*), max(gpu_factor) FROM transcode_tone_speed
-		WHERE device_scope=?`, toneSpeedScope(&cache, hw, features{})).Scan(&rows, &gpu); err != nil || rows != 1 || gpu != 129 {
-		t.Fatalf("latest tone-map measurement missing: rows=%d factor=%v err=%v", rows, gpu, err)
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM transcode_decode_caps").Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("duplicates remain, rows=%d err=%v", rows, err)
 	}
-	for _, table := range []string{"transcode_decode_caps", "transcode_tone_speed"} {
-		if err := db.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&rows); err != nil || rows != 1 {
-			t.Fatalf("%s: duplicates remain, rows=%d err=%v", table, rows, err)
-		}
+}
+
+func TestCapabilityUpgradeEndsWhereAnEarlierVersionStopped(t *testing.T) {
+	db := store.OpenTest(t)
+	tx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	step := capabilityKeysChunk("-rowid", "CAST(rowid AS TEXT)", "rowid=CAST(? AS BIGINT)", false)
+	if _, done, err := step(t.Context(), tx, `{"t":1,"r":5,"l":"7","k":0}`); err != nil || !done {
+		t.Fatalf("done %t, %v", done, err)
 	}
 }

@@ -4,15 +4,17 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/arrdownload"
 	"github.com/braedonsaunders/ether/internal/cachefill"
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/episodeorder"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/spike"
 	"github.com/braedonsaunders/ether/internal/transcode"
@@ -65,6 +67,21 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 	a.episodeorder = episodeorder.New(a.db, a.tmdb, a.catalog)
 	a.closers = append(a.closers, a.episodeorder.StartGroupWrites(a.log))
 	a.catalog.SetMetadataEpisodeGroupMapping(a.episodeorder.MetadataGroupMapping)
+	a.catalog.SetSeasonParts(catalog.SeasonParts{
+		// An owner who chose a release numbering keeps exactly that one.
+		Automatic: func(ctx context.Context, show core.RatingKey) (bool, error) {
+			pref, err := a.episodeorder.ReleasePreference(ctx, show)
+			return pref.Mode == "automatic", err
+		},
+		Fetch: func(ctx context.Context, tmdbID int64) ([]core.SeasonSplit, error) {
+			show := core.ShowKey(tmdbID)
+			layout, err := a.catalog.ReleaseEpisodeLayout(ctx, show)
+			if err != nil {
+				return nil, err
+			}
+			return a.episodeorder.SeasonSplits(ctx, show, layout)
+		},
+	})
 	a.buildUploadBudget()
 	step()
 	step = a.startupStep("live TV and calendar")
@@ -95,28 +112,44 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 		}
 		previews := transcode.NewThumbnails(transcode.ThumbOptions{
 			FFmpeg: a.transcoder.FFmpegPath(), Logger: a.log,
-			CacheDir: filepath.Join(a.opts.DataDir, "seek-previews-v1"),
-			OnDemand: true, Disabled: !cfg.Transcode.SeekPreviews,
+			PreviewDisk: a.previewDisk,
+			OnDemand:    true, Disabled: !cfg.Transcode.SeekPreviews,
 			WaitForPlayback: a.waitForPreviewCapacity,
+			Converting:      a.transcoder.ConvertsOnProcessor,
 			PreviewInput:    a.previewInput,
 			StoredPreview:   a.storedPreview,
 			IndexedPreviewInput: func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
 				return a.playback.IndexedPreviewInput(ctx, input, at)
 			},
 			Hardware: a.transcoder.PreviewHardware,
+			Ahead:    a.previewsAhead(cfg),
 		})
 		a.transcoder.SetSeekPreviewTap(previews)
-		a.cfg.Subscribe(func(c config.Config) { previews.SetPreviewEnabled(c.Transcode.SeekPreviews) })
+		a.cacheBudgetMu.Lock()
+		a.previewThumbnails = previews
+		current := a.cfg.Read()
+		current.Cache = a.runningCacheConfig()
+		previews.SetPreviewEnabled(current.Transcode.SeekPreviews)
+		previews.SetPreviewAhead(a.previewSpacing(current))
+		a.cacheBudgetMu.Unlock()
 		a.trickplay = trickplay.New(previews)
 		a.closers = append(a.closers, func() { _ = a.trickplay.Close() })
+	} else if a.previewDisk != nil {
+		a.cacheBudgetMu.Lock()
+		a.previewDisk = nil
+		a.cache.SetBudget(a.runningCacheConfig().BudgetBytes)
+		a.cacheBudgetMu.Unlock()
 	}
 	a.frontendClients = newFrontendClients(a.db, a.log.With("component", "frontend-clients"), nil)
 	a.closers = append(a.closers, a.frontendClients.Close)
+	// The test files are the whole library while they are served. A list that was left
+	// there with the switch off must not take its place; one from the environment has no
+	// switch, and counts for itself.
 	_, envFilesSet, testFilesErr := config.EnvSpikeLocalFiles()
 	if len(cfg.Spike.LocalFiles) == 0 && cfg.Spike.Enabled && !envFilesSet {
 		a.log.Warn("No test files were added. Ether will start with its usual library.")
 	}
-	if len(cfg.Spike.LocalFiles) > 0 {
+	if len(cfg.Spike.LocalFiles) > 0 && (cfg.Spike.Enabled || envFilesSet) {
 		a.spikeLibrary, testFilesErr = spike.New(ctx, a.cfg.Read, spike.Options{Logger: a.log.With("component", "spike")})
 	}
 	a.optionalStartup(ctx, "test-files", "Test files", testFilesErr)
@@ -162,7 +195,7 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 		}
 		http.NotFound(w, r)
 	}))
-	a.consoleHandler = consoleMux
+	a.consoleHandler = viewerRequests(consoleMux)
 
 	a.arrDownloads = &arrdownload.Service{DB: a.db, Lookup: a.downloadConnection, Source: arrDownloadSource{a}}
 	mux := http.NewServeMux()
@@ -189,7 +222,7 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 	mux.Handle("/.well-known/oauth-authorization-server", gateConsole(consoleMux))
 	frontendHandler := a.frontends.plexHandler()
 	mux.Handle("/", browserRootRedirectWhen(a.consoleOnMain, frontendHandler))
-	a.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	a.handler = viewerRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Roku sends an empty show ID with an explicit episode anchor. Let the
 		// MediaBrowser router handle that registered path before ServeMux cleans it.
 		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "//") &&
@@ -200,9 +233,17 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 			}
 		}
 		mux.ServeHTTP(w, r)
-	})
+	}))
 	step()
 	return nil
+}
+
+// viewerRequests marks what a request does as its viewer's, or the owner's: only
+// that ends a play another server has.
+func viewerRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(frontend.ByViewer(r.Context())))
+	})
 }
 
 // consoleOnMain reports whether /ether and its console APIs are currently

@@ -2,7 +2,9 @@ package sessions
 
 import (
 	"context"
+	"errors"
 	"slices"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -89,30 +91,27 @@ func remapOfferedAudio(intent *frontend.PlayIntent, offered, opened core.MediaIn
 	}
 }
 
-// listedVersionOffer fills a concrete handle from the title-scoped index
-// when the original menu is no longer in memory.
-func (b *Broker) listedVersionOffer(item core.RatingKey, release string, offer core.ReleaseVariant) core.ReleaseVariant {
-	if offer.Release.ID == "" && b.deps.LookupVersionRelease != nil {
-		if current, ok := b.deps.LookupVersionRelease(item, release); ok {
-			offer.Release = current
-		}
-	}
-	return offer
-}
-
 // exactVersionContext reuses the advertised release if it carries enough
 // metadata to resolve. A display-only active row can use the local index.
-func (b *Broker) exactVersionContext(ctx context.Context, item core.RatingKey, release string, offer core.ReleaseVariant) context.Context {
+func (b *Broker) exactVersionContext(ctx context.Context, item core.RatingKey, release string, offer core.ReleaseVariant) (context.Context, core.ReleaseVariant) {
 	candidate := offer.Release
 	if b.deps.LookupVersionRelease != nil {
-		if current, ok := b.deps.LookupVersionRelease(item, release); ok {
+		lookup := ctx
+		if candidate.ID == release && (candidate.GUID != "" || candidate.NZBRef != "" || candidate.InfoHash != "") {
+			// Refresh from memory only when the offer already carries its source.
+			lookup = core.WithoutExplicitPlay(ctx)
+		}
+		if current, ok := b.deps.LookupVersionRelease(lookup, item, release); ok {
 			candidate = current
+			if offer.Release.ID == "" {
+				offer.Release = current
+			}
 		}
 	}
 	if candidate.ID == release && (candidate.Protocol != "" || candidate.NZBURL != "" || candidate.NZBRef != "" || candidate.GUID != "") {
-		return core.WithExactReleaseChoice(ctx, candidate)
+		return core.WithExactReleaseChoice(ctx, candidate), offer
 	}
-	return ctx
+	return ctx, offer
 }
 
 // pickedSlotFor is the explicit version slot whose listed release a handle
@@ -124,4 +123,79 @@ func pickedSlotFor(release string, chosen *core.ReleaseVariant, offered core.Rel
 		}
 	}
 	return ""
+}
+
+// withPickPatience ends the returned context when the copies of the picked version have
+// had their time: all of it while nothing else is known to be ready, else only until none
+// of them delivers.
+func (b *Broker) withPickPatience(ctx context.Context, v *core.User, title *core.Title, req frontend.PlanRequest, picked core.Release) (context.Context, context.CancelFunc) {
+	pressed := frontend.NewPickedPress(time.Now())
+	source, ok := b.deps.Playback.(sourceArrival)
+	var silent time.Duration
+	silence, knows := b.deps.Playback.(frontend.SilentCopies)
+	switch {
+	case !ok:
+	case knows && silence.CopySilent(v, req.Item, req.Caps):
+		silent = frontend.SilentTitleWait
+	case b.otherVersionReady(ctx, v, title, req, picked):
+		silent = frontend.PickedSilentWait
+	}
+	return pressed.Limit(ctx, silent, frontend.PickedVersionWait, func() (arriving, disk bool) {
+		if !ok {
+			return false, false
+		}
+		return source.SourceArriving(v, req.Item, req.Caps)
+	})
+}
+
+// titleSilent reports that a copy of the title sends nothing.
+func (b *Broker) titleSilent(v *core.User, req frontend.PlanRequest) bool {
+	silence, ok := b.deps.Playback.(frontend.SilentCopies)
+	return ok && silence.CopySilent(v, req.Item, req.Caps)
+}
+
+// noteSilentPick notes a picked copy that was given up because it sent nothing. Auto does
+// not wait as long for each of the others then.
+func (b *Broker) noteSilentPick(v *core.User, req frontend.PlanRequest, picked core.Release, err error) bool {
+	silence, ok := b.deps.Playback.(frontend.SilentCopies)
+	source, looks := b.deps.Playback.(sourceArrival)
+	if !ok || !looks || !errors.Is(err, context.Canceled) {
+		return false
+	}
+	if arriving, disk := source.SourceArriving(v, req.Item, req.Caps); !arriving && !disk {
+		silence.NoteReleaseSilent(v, req.Item, req.Caps, picked)
+		return true
+	}
+	return false
+}
+
+type sourceArrival interface {
+	SourceArriving(*core.User, core.RatingKey, core.ClientCaps) (arriving, disk bool)
+}
+
+// otherVersionReady reports a listed version that can take over for the picked one at once.
+// It asks nobody but the local list.
+func (b *Broker) otherVersionReady(ctx context.Context, v *core.User, title *core.Title, req frontend.PlanRequest, picked core.Release) bool {
+	if b.deps.ProjectVersionSlots == nil {
+		return false
+	}
+	local := core.WithLocalResponse(core.WithColdDetail(ctx, title.Key))
+	slots, _ := b.deps.ProjectVersionSlots(local, core.ResolveRequest{Title: title, Client: req.Caps, User: v}, core.MaxVariants, true)
+	var broken func(core.Release) bool
+	if b.deps.VersionSourceUnavailable != nil {
+		broken = func(r core.Release) bool { return b.deps.VersionSourceUnavailable(title.Key, r) }
+	}
+	return slices.ContainsFunc(slots, func(slot core.ReleaseVariant) bool {
+		return frontend.ReadyInstead(slot, req.Version, picked, broken)
+	})
+}
+
+// forgetPickedSubtitle drops a subtitle track that was chosen by its number in another file.
+func forgetPickedSubtitle(intent *frontend.PlayIntent) {
+	if intent.SubtitleSet && intent.Options.SubtitleStream >= 0 {
+		intent.SubtitleSet, intent.Options.SubtitleStream = false, -1
+	}
+	if intent.SubtitleOrdinal != nil && *intent.SubtitleOrdinal >= 0 {
+		intent.SubtitleOrdinal = nil
+	}
 }

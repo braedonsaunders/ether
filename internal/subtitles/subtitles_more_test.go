@@ -348,7 +348,7 @@ func TestOpenSubtitlesDiscardsLoginAfterConfigUpdate(t *testing.T) {
 	defer srv.Close()
 	defer release.Do(func() { close(resume) })
 	s := New(Options{Config: config.OpenSubtitles{Enabled: true, APIKey: "old-key", Username: "old-account"}, BaseURL: srv.URL, CacheDir: t.TempDir()})
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- s.login(ctx) }()

@@ -226,10 +226,6 @@ type Release struct {
 	// content plugin. It is separate from release discovery and indexer data.
 	PlaybackPluginName string `json:"-"`
 	KindAllowStereo    bool   `json:"-"` // This selected plugin source opted into compatible automatic 3D playback.
-	// PlaybackProvider is the actual debrid account, when known at playback.
-	PlaybackProvider string `json:"-"`
-	// PlaybackHTTPHost is the link authority for plugin sources that keep the URL separately.
-	PlaybackHTTPHost string `json:"-"`
 
 	// HTTP stream releases (ProtocolHTTP, additive). StreamURL is the URL
 	// the addon answered with; it and StreamHeaders (request headers the
@@ -251,6 +247,8 @@ type Release struct {
 	StreamUncached bool `json:"streamUncached,omitempty"`
 	// AddonSubtitles contains sealed references for sidecars offered with this file.
 	AddonSubtitles []AddonSubtitle `json:"addonSubtitles,omitempty"`
+	// IndexerYear may confirm a series but can also describe its season.
+	IndexerYear int `json:"indexerYear,omitempty"`
 	// IndexerSubtitles are the subtitle languages the indexer lists for the
 	// release (the Newznab "subs" attribute), as release language names.
 	// Empty means the indexer said nothing, not that there are none (additive).
@@ -694,6 +692,9 @@ type Resolution struct {
 	AutoSelectionReason    AutoSelectionReason `json:"autoSelectionReason,omitempty"`
 	SelectionDetail        string              `json:"-"`
 	ProfileIdentity        string              `json:"-"`
+	// PreparedAhead: chosen before anybody pressed Play, by a preparation that may
+	// have known less than Play can find.
+	PreparedAhead bool `json:"-"`
 	// VersionSelector is the configured slot that this concrete release fulfilled.
 	VersionSelector string `json:"versionSelector,omitempty"`
 	// AudioFallbackVersion is the cold language slot admitted with an Auto release.
@@ -730,6 +731,9 @@ type Resolution struct {
 	DeferredPlaybackHealth bool `json:"-"`
 	// UnverifiedPlaybackFallback identifies a lead used after ranked health checks timed out.
 	UnverifiedPlaybackFallback bool `json:"-"`
+	// SilentFor is how long the provider answered nothing to the check of this copy when
+	// Play stopped waiting for it. The opening does not wait that long once more.
+	SilentFor time.Duration `json:"-"`
 	// CacheTier is the cache tier the decision gave the chosen copy: 2 =
 	// complete in the segment cache, 1 = the last-played copy, partly cached,
 	// 0 = neither.
@@ -771,16 +775,6 @@ func FindProfile(profiles []QualityProfile, name string) (QualityProfile, bool) 
 		}
 	}
 	return QualityProfile{}, false
-}
-
-// MediaApplies reports whether a rule's media scope applies when choosing
-// for media. An empty media means the caller has no title context and
-// accepts any scope.
-func MediaApplies(scope, media string) bool {
-	if media == MediaAny {
-		return true
-	}
-	return scope == MediaAny || scope == media
 }
 
 // ProfileImport records where a synced quality profile came from. Manual

@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"strings"
 	"sync"
@@ -34,6 +36,10 @@ type fakeLocalFallbackSession struct {
 	playbackStates []string
 	delivered      bool
 	lastAccess     time.Time
+}
+
+func (s *fakeLocalFallbackSession) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	_, _ = io.WriteString(w, "local-stream")
 }
 
 func newFakeLocalFallbackSession(id string) *fakeLocalFallbackSession {
@@ -223,6 +229,11 @@ type singleWorkerHarness struct {
 	workerEncoder *recoveryTestEncoder
 	workerToggle  *goneToggleEncoder
 	workerServer  *httptest.Server
+	dropProbe     atomic.Bool
+	silent        atomic.Bool
+	slowStatus    atomic.Bool
+	delayed       atomic.Int32
+	stops         atomic.Int32
 	manager       *playback.Manager
 	localRecovery *fakeLocalRecovery
 	selfID        nodewire.Identity
@@ -302,6 +313,7 @@ func newSingleWorkerHarness(t *testing.T, withLocalRecovery bool) *singleWorkerH
 
 	caps := remotetranscode.Supported()
 	caps.AuthoredRamp = true
+	caps.MuxedSubtitles = true
 	base := Options{
 		SurfacePolicy:       testSessionPolicy,
 		WorkerCapabilities:  caps,
@@ -331,7 +343,39 @@ func newSingleWorkerHarness(t *testing.T, withLocalRecovery bool) *singleWorkerH
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = workerRT.Close() })
-	workerSrv := httptest.NewUnstartedServer(workerRT.Handler())
+	handler := workerRT.Handler()
+	workerSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h.silent.Load() {
+			io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+			return
+		}
+		if h.dropProbe.Swap(false) {
+			panic(http.ErrAbortHandler)
+		}
+		if h.slowStatus.Load() {
+			b, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(b))
+			if bytes.Contains(b, []byte(`"status"`)) {
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, r)
+				h.delayed.Add(1)
+				<-time.After(1500 * time.Millisecond)
+				for k, v := range rec.Header() {
+					w.Header()[k] = v
+				}
+				w.WriteHeader(rec.Code)
+				_, _ = w.Write(rec.Body.Bytes())
+				return
+			}
+		}
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if bytes.Contains(body, []byte(`"stop"`)) {
+			h.stops.Add(1)
+		}
+		handler.ServeHTTP(w, r)
+	}))
 	workerSrv.TLS = guards[1].ServerTLS()
 	workerSrv.Config.SetKeepAlivesEnabled(false)
 	workerSrv.StartTLS()
@@ -404,6 +448,162 @@ func (h *singleWorkerHarness) snapshotNodeChanges() []nodeChangeRecord {
 	h.nodeChangedMu.Lock()
 	defer h.nodeChangedMu.Unlock()
 	return append([]nodeChangeRecord(nil), h.nodeChanges...)
+}
+
+func TestFilmsSilentWorker(t *testing.T) {
+	for _, count := range []int{1, 2, 3} {
+		t.Run(fmt.Sprintf("films-%d", count), func(t *testing.T) {
+			t.Parallel()
+			h := newSingleWorkerHarness(t, true)
+			ctx := t.Context()
+			cfg := config.Defaults(t.TempDir())
+			cfg.Server.DefaultStreamLimit = 5
+			h.manager.SetConfig(cfg)
+			if err := h.db.SetPool(ctx, h.workerID.NodeID+"/streams", config.RoleTranscode, 4); err != nil {
+				t.Fatal(err)
+			}
+			for i := range count {
+				id := fmt.Sprintf("film-%d", i)
+				prepared, err := h.front.PrepareSource(ctx, h.selfID, PrepareRequest{
+					Operation: id, Viewer: 9, Key: core.MovieKey(int64(i + 1)), Caps: core.ClientCaps{ClientID: id}, Protocol: "hls",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				q := core.HLSRequest{
+					SessionID: id, SegmentDuration: 4 * time.Second,
+					Info:     core.MediaInfo{Duration: 10 * time.Minute, Container: "mkv", Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Height: 720}}},
+					Decision: core.Decision{Kind: core.DecisionTranscode, AudioCopy: true, Container: "mpegts", SubtitleStream: -1},
+				}
+				if _, err := h.front.StartPreparedHLS(ctx, 9, prepared, q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.front.o.FullServerOffload = true
+			h.front.o.EncoderRPCDeadline = 3 * time.Second
+			h.front.o.EncoderFailureGrace = 3 * time.Second
+			h.silent.Store(true)
+			defer h.silent.Store(false)
+			// As in the full server, maintain the two-second coordinator
+			// lease independently while each three-second RPC is pending.
+			run, stop := context.WithCancel(ctx)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				ticker := time.NewTicker(250 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-run.Done():
+						return
+					case <-ticker.C:
+						_ = h.front.MaintainCoordination(run)
+					}
+				}
+			}()
+			defer func() { stop(); <-done }()
+			for tick := 1; tick <= 4; tick++ {
+				op, cancel := context.WithTimeout(ctx, 4*time.Second)
+				_ = h.front.Tick(op)
+				if op.Err() != nil {
+					t.Errorf("tick %d exhausted its budget", tick)
+				}
+				cancel()
+				h.front.mu.Lock()
+				for id, x := range h.front.executions {
+					if tick < 3 && x.failedProbes != tick {
+						t.Errorf("%s tick %d: %d failed probes", id, tick, x.failedProbes)
+					}
+					if (x.localFallback != nil) != (tick >= 3) {
+						t.Errorf("%s tick %d: local=%t", id, tick, x.localFallback != nil)
+					}
+				}
+				h.front.mu.Unlock()
+			}
+			if got := len(h.localRecovery.snapshotCalls()); got != count {
+				t.Errorf("got %d starts for %d films", got, count)
+			}
+		})
+	}
+}
+
+func TestFilmSlowStatus(t *testing.T) {
+	h := newSingleWorkerHarness(t, true)
+	ctx := t.Context()
+	q := core.HLSRequest{
+		SessionID:       "slow-status",
+		Info:            core.MediaInfo{Duration: time.Minute, Container: "mkv", Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Height: 720}}},
+		SegmentDuration: 4 * time.Second,
+		Decision:        core.Decision{Kind: core.DecisionTranscode, AudioCopy: true, Container: "mpegts", SubtitleStream: -1},
+	}
+	if _, err := h.front.StartPreparedHLS(ctx, 9, h.prepareLocalSource(t, ctx), q); err != nil {
+		t.Fatal(err)
+	}
+	h.front.o.EncoderRPCDeadline = 2 * time.Second
+	h.front.o.EncoderFailureGrace = 3 * time.Second
+	h.front.o.FullServerOffload = true
+	h.dropProbe.Store(true)
+	_ = h.front.Tick(ctx)
+	h.slowStatus.Store(true)
+	for range 5 {
+		_ = h.front.MaintainCoordination(ctx)
+		op, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_ = h.front.Tick(op)
+		cancel()
+		if len(h.localRecovery.snapshotCalls()) != 0 {
+			t.Fatal("slow status displaced an active encoder")
+		}
+		h.front.mu.Lock()
+		failed := h.front.executions[q.SessionID].failedProbes
+		h.front.mu.Unlock()
+		if failed != 0 {
+			t.Errorf("successful status left %d failed probes", failed)
+		}
+	}
+	if h.delayed.Load() != 5 {
+		t.Fatalf("got %d slow status checks", h.delayed.Load())
+	}
+}
+
+func TestFilmConfirmsWorkerLoss(t *testing.T) {
+	h := newSingleWorkerHarness(t, true)
+	ctx := t.Context()
+	prepared := h.prepareLocalSource(t, ctx)
+	q := core.HLSRequest{
+		SessionID:       "check-worker",
+		Info:            core.MediaInfo{Duration: time.Minute, Container: "mkv", Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Height: 720}}},
+		SegmentDuration: 4 * time.Second,
+		Decision:        core.Decision{Kind: core.DecisionTranscode, AudioCopy: true, Container: "mpegts", SubtitleStream: -1},
+	}
+	if _, err := h.front.StartPreparedHLS(ctx, 9, prepared, q); err != nil {
+		t.Fatal(err)
+	}
+	h.front.o.EncoderRPCDeadline = 3 * time.Second
+	h.front.o.EncoderFailureGrace = 3 * time.Second
+	h.front.o.FullServerOffload = true
+	h.dropProbe.Store(true)
+	_ = h.front.Tick(ctx)
+	if len(h.localRecovery.snapshotCalls()) != 0 {
+		t.Fatal("one lost reply displaced a running encoder")
+	}
+	_ = h.front.Tick(ctx)
+	h.front.mu.Lock()
+	x := *h.front.executions[q.SessionID]
+	h.front.mu.Unlock()
+	if x.failedProbes != 0 || !x.failedSince.IsZero() {
+		t.Fatal("a good status did not clear suspicion")
+	}
+	h.workerServer.Close()
+	var connects atomic.Int32
+	trace := &httptrace.ClientTrace{ConnectStart: func(string, string) { connects.Add(1) }}
+	detector, err := h.front.probeEncoder(httptrace.WithClientTrace(ctx, trace), &x)
+	if err == nil || detector != "status-unreachable" || connects.Load() != 2 {
+		t.Fatalf("refusal needs confirmation on a fresh connection: %s %v attempts %d", detector, err, connects.Load())
+	}
+	_ = h.front.Tick(ctx)
+	if len(h.localRecovery.snapshotCalls()) != 1 {
+		t.Error("confirmed loss did not start local recovery")
+	}
 }
 
 func TestBufferedWorkerLossFallsBackLocally(t *testing.T) {
@@ -907,6 +1107,139 @@ func TestAbandonForLocalFallbackRelinquishesOwnershipAndRetiresFence(t *testing.
 	t.Fatalf("expected abandoned placement fence to retire cleanly via Tick, got rec=%+v err=%v", rec, err)
 }
 
+// A server that takes a film over seals the old conversion and encodes it
+// itself, often before maintenance has adopted the old one. Adopting it to
+// retire it must not take the public play back: the next piece was refused.
+func TestAdoptedSupersededConversionNeverOwnsThePlay(t *testing.T) {
+	started := time.Now()
+	h := newSingleWorkerHarness(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), fixtureExecutionBudget(started, 10*time.Second))
+	defer cancel()
+
+	prepared := h.prepareLocalSource(t, ctx)
+	q := core.HLSRequest{
+		SessionID:       "superseded-1",
+		Info:            core.MediaInfo{Duration: time.Minute, Container: "mkv", Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Height: 720}}},
+		SegmentDuration: 4 * time.Second,
+		Decision:        core.Decision{Kind: core.DecisionTranscode, VideoCopy: false, AudioCopy: true, Container: "mpegts", SubtitleStream: -1},
+	}
+	if _, err := h.front.StartPreparedHLS(ctx, 9, prepared, q); err != nil {
+		t.Fatalf("StartPreparedHLS: %v", err)
+	}
+	route, err := h.front.route(ctx, q.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The server taking over has never held this conversion.
+	h.front.mu.Lock()
+	delete(h.front.executions, q.SessionID)
+	h.front.mu.Unlock()
+	if err := h.front.SupersedeFilm(ctx, q.SessionID, route.PlayID, route.Fence.Generation); err != nil {
+		t.Fatalf("SupersedeFilm: %v", err)
+	}
+
+	adopted := false
+	for {
+		_ = h.front.Tick(ctx)
+		h.worker.Cleanup()
+		h.front.Cleanup()
+		if h.front.OwnsPublicSession(q.SessionID) {
+			t.Fatal("the old conversion owns the play again")
+		}
+		h.front.mu.Lock()
+		adopted = adopted || h.front.executions[q.SessionID] != nil
+		h.front.mu.Unlock()
+		rec, err := h.db.Lookup(ctx, q.SessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.Retired {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("the old conversion was never retired: %+v", rec)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !adopted {
+		t.Fatal("maintenance never adopted the old conversion; the test proves nothing")
+	}
+}
+
+// The worker answers once that its encoder stopped. The source can stay pending
+// for good (its server is gone), and that must not send the stop again on every
+// tick.
+func TestStopIsNotRepeatedWhileTheSourceIsPending(t *testing.T) {
+	started := time.Now()
+	h := newSingleWorkerHarness(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), fixtureExecutionBudget(started, 10*time.Second))
+	defer cancel()
+
+	prepared := h.prepareLocalSource(t, ctx)
+	q := core.HLSRequest{
+		SessionID:       "stop-once-1",
+		Info:            core.MediaInfo{Duration: time.Minute, Container: "mkv", Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Height: 720}}},
+		SegmentDuration: 4 * time.Second,
+		Decision:        core.Decision{Kind: core.DecisionTranscode, VideoCopy: false, AudioCopy: true, Container: "mpegts", SubtitleStream: -1},
+	}
+	if _, err := h.front.StartPreparedHLS(ctx, 9, prepared, q); err != nil {
+		t.Fatalf("StartPreparedHLS: %v", err)
+	}
+	life, ok := h.manager.SourceRetirement(prepared.PlayID)
+	if !ok {
+		t.Fatal("no source lifetime")
+	}
+	// Someone still reads the source, so it cannot be retired yet.
+	reader, err := h.manager.ReserveEncoderInput(ctx, prepared.PlayID, life)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.front.Stop(q.SessionID)
+	tick := func() placement.Record {
+		_ = h.front.Tick(ctx)
+		h.worker.Cleanup()
+		h.front.Cleanup()
+		rec, err := h.db.Lookup(ctx, q.SessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("out of time: %+v", rec)
+		}
+		time.Sleep(10 * time.Millisecond)
+		return rec
+	}
+	answered := func() bool {
+		h.front.mu.Lock()
+		defer h.front.mu.Unlock()
+		x := h.front.executions[q.SessionID]
+		if x == nil || x.session == nil {
+			return false
+		}
+		select {
+		case <-x.session.EncoderDone():
+			return true
+		default:
+			return false
+		}
+	}
+	for !answered() {
+		tick()
+	}
+	sent := h.stops.Load()
+	for range 10 {
+		if rec := tick(); rec.Retired {
+			t.Fatal("retired while the source was still read; the test proves nothing")
+		}
+	}
+	if now := h.stops.Load(); now != sent {
+		t.Fatalf("the stop was sent %d more times after the worker answered", now-sent)
+	}
+	reader.SealInput()
+	for !tick().Retired {
+	}
+}
+
 func TestSpecialistWorkerLossDoesNotRecoverLocally(t *testing.T) {
 	started := time.Now()
 	h := newSingleWorkerHarness(t, false)
@@ -960,5 +1293,232 @@ func TestSpecialistWorkerLossDoesNotRecoverLocally(t *testing.T) {
 		if ev.SessionID == q.SessionID && ev.ReplacementNodeID == h.selfID.NodeID {
 			t.Fatalf("specialist node must not record self local recovery event: %+v", ev)
 		}
+	}
+}
+
+// The only conversion server is lost, and this server has no free converter, or
+// none at all. The app is told to come back for a while, and then that the stream
+// has ended. It must not wait for ever.
+func TestWorkerLossWithNobodyToTakeOverEndsTheStream(t *testing.T) {
+	for _, converter := range []bool{true, false} {
+		t.Run(fmt.Sprintf("converter here %t", converter), func(t *testing.T) {
+			started := time.Now()
+			h := newSingleWorkerHarness(t, converter)
+			if converter {
+				h.localRecovery.startErr = errors.New("no free converter")
+			}
+			h.front.o.EncoderSegmentWait = 50 * time.Millisecond
+			ctx, cancel := context.WithTimeout(context.Background(), fixtureExecutionBudget(started, time.Minute))
+			defer cancel()
+			q := core.HLSRequest{
+				SessionID:       "nobody-left",
+				Info:            core.MediaInfo{Duration: time.Minute, Container: "mkv", Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Height: 720}}},
+				SegmentDuration: 4 * time.Second,
+				Decision:        core.Decision{Kind: core.DecisionTranscode, VideoCopy: false, AudioCopy: true, Container: "mpegts", SubtitleStream: -1},
+			}
+			session, err := h.front.StartPreparedHLS(ctx, 9, h.prepareLocalSource(t, ctx), q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			segment := func(n int) int {
+				w := httptest.NewRecorder()
+				session.ServeSegment(w, httptest.NewRequest(http.MethodGet, "https://public/seg", nil).WithContext(ctx), n)
+				return w.Code
+			}
+			// On a busy machine the first piece can take longer than the short
+			// wait above. The app is told to ask again then, and so does this.
+			code := segment(0)
+			for code == http.StatusServiceUnavailable && ctx.Err() == nil {
+				code = segment(0)
+			}
+			if code != http.StatusOK {
+				t.Fatalf("before the loss: %d", code)
+			}
+			h.workerServer.Close()
+			lost := func() *execution {
+				h.front.mu.Lock()
+				defer h.front.mu.Unlock()
+				return h.front.executions[q.SessionID]
+			}
+			for lost().failedSince.IsZero() {
+				_ = h.front.Tick(ctx)
+				if ctx.Err() != nil {
+					t.Fatal("the loss was never noticed")
+				}
+			}
+			for range 5 {
+				_ = h.front.Tick(ctx)
+			}
+			if code := segment(1); code != http.StatusServiceUnavailable {
+				t.Fatalf("while it still looks for another server: %d", code)
+			}
+			h.front.mu.Lock()
+			h.front.executions[q.SessionID].failedSince = time.Now().Add(-h.front.o.EncoderRecoveryLimit)
+			h.front.mu.Unlock()
+			for !lost().stopping {
+				_ = h.front.Tick(ctx)
+				if ctx.Err() != nil {
+					t.Fatal("the stream never ends")
+				}
+			}
+			if code := segment(1); code != http.StatusGone {
+				t.Fatalf("after the time for it: %d", code)
+			}
+			// Not only once: an app that asks again must not start to wait again.
+			h.front.mu.Lock()
+			delete(h.front.executions, q.SessionID)
+			h.front.mu.Unlock()
+			if !h.front.DistributedEnded(q.SessionID) || h.front.DistributedEnded("another") {
+				t.Fatal("the end is forgotten with the conversion")
+			}
+		})
+	}
+}
+
+// slowLocalRecovery has a converter, and takes its time to start it.
+type slowLocalRecovery struct {
+	*fakeLocalRecovery
+	begun, start chan struct{}
+}
+
+func (s slowLocalRecovery) StartLocalRecovery(ctx context.Context, id string, q core.HLSRequest) (core.HLSSession, error) {
+	s.begun <- struct{}{}
+	<-s.start
+	return s.fakeLocalRecovery.StartLocalRecovery(ctx, id, q)
+}
+
+// A request has found a converter for the film, and it is being started when the
+// time for it is over. The film goes on when the start works, and ends when not.
+func TestTakeoverThatHasBegunIsNotCutOff(t *testing.T) {
+	for _, works := range []bool{true, false} {
+		for _, audioCopy := range []bool{true, false} {
+			t.Run(fmt.Sprintf("works %t, audio copied %t", works, audioCopy), func(t *testing.T) {
+				h := newSingleWorkerHarness(t, true)
+				slow := slowLocalRecovery{h.localRecovery, make(chan struct{}, 4), make(chan struct{})}
+				if !works {
+					h.localRecovery.startErr = errors.New("no converter")
+				}
+				h.front.o.LocalRecovery = slow
+				h.front.o.EncoderSegmentWait = 50 * time.Millisecond
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				q := core.HLSRequest{
+					SessionID:       "begun",
+					Info:            core.MediaInfo{Duration: time.Minute, Container: "mkv", Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Height: 720}}},
+					SegmentDuration: 4 * time.Second,
+					Decision:        core.Decision{Kind: core.DecisionTranscode, AudioCopy: audioCopy, Container: "mpegts", SubtitleStream: -1},
+				}
+				session, err := h.front.StartPreparedHLS(ctx, 9, h.prepareLocalSource(t, ctx), q)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.workerServer.Close()
+				execution := func() (x execution) {
+					h.front.mu.Lock()
+					defer h.front.mu.Unlock()
+					return *h.front.executions[q.SessionID]
+				}
+				h.front.mu.Lock()
+				h.front.executions[q.SessionID].failedSince = time.Now().Add(-h.front.o.EncoderRecoveryLimit)
+				h.front.mu.Unlock()
+				done := make(chan error, 1)
+				go func() { done <- h.front.recoverSessionNow(ctx, q.SessionID, true) }()
+				<-slow.begun
+				for !execution().givenUp {
+					_ = h.front.Tick(ctx) // doesn't wait for that start
+					if ctx.Err() != nil {
+						t.Fatal("the end of its time was never noticed")
+					}
+				}
+				if execution().stopping || h.front.DistributedEnded(q.SessionID) {
+					t.Fatal("ended while it is being taken over")
+				}
+				close(slow.start)
+				if err := <-done; (err == nil) != works {
+					t.Fatalf("takeover: %v", err)
+				}
+				for !works && !h.front.DistributedEnded(q.SessionID) {
+					_ = h.front.Tick(ctx)
+					if ctx.Err() != nil {
+						t.Fatal("the stream never ends")
+					}
+				}
+				want := http.StatusGone
+				if works {
+					want = http.StatusOK
+				}
+				w := httptest.NewRecorder()
+				session.ServeSegment(w, httptest.NewRequest(http.MethodGet, "https://public/seg", nil).WithContext(ctx), 1)
+				if w.Code != want {
+					t.Fatalf("the next segment: %d, want %d", w.Code, want)
+				}
+			})
+		}
+	}
+}
+
+// Only a film nobody could go on with has ended. One that changes its version is
+// on its way, and a new start of the same name begins anew.
+func TestOnlyGivenUpConversionsAreCalledEnded(t *testing.T) {
+	h := newSingleWorkerHarness(t, true)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	q := core.HLSRequest{
+		SessionID:       "again",
+		Info:            core.MediaInfo{Duration: time.Minute, Container: "mkv", Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Height: 720}}},
+		SegmentDuration: 4 * time.Second,
+		Decision:        core.Decision{Kind: core.DecisionTranscode, AudioCopy: true, Container: "mpegts", SubtitleStream: -1},
+	}
+	h.front.mu.Lock()
+	h.front.ended = map[string]time.Time{q.SessionID: time.Now()}
+	h.front.mu.Unlock()
+	if _, err := h.front.StartPreparedHLS(ctx, 9, h.prepareLocalSource(t, ctx), q); err != nil {
+		t.Fatal(err)
+	}
+	if h.front.DistributedEnded(q.SessionID) {
+		t.Fatal("a new start is called ended")
+	}
+	done, cut := context.WithCancel(ctx)
+	cut()
+	_ = h.front.RetireForVersionSwitch(done, q.SessionID)
+	if h.front.DistributedEnded(q.SessionID) {
+		t.Fatal("a change of version is called ended")
+	}
+	for _, reason := range []error{ErrDenied, ErrPending, errTryRunning, ErrNoEligibleTarget} {
+		h.front.mu.Lock()
+		h.front.executions["led"] = &execution{failedSince: time.Now().Add(-h.front.o.EncoderRecoveryLimit)}
+		h.front.mu.Unlock()
+		h.front.endUnrecoverable("led", reason)
+		if ended, want := h.front.DistributedEnded("led"), reason != ErrDenied && reason != ErrPending; ended != want {
+			t.Errorf("%v: ended %t", reason, ended)
+		}
+		h.front.mu.Lock()
+		delete(h.front.executions, "led")
+		delete(h.front.ended, "led")
+		h.front.mu.Unlock()
+	}
+}
+
+// A recovery that fails while the database does not answer counts for nothing:
+// neither the attempt nor the time before it.
+func TestRecoveryFailingOnASilentDatabaseIsNotGivenUp(t *testing.T) {
+	silent := true
+	r := &Runtime{o: Options{DB: openFixtureDB(t), EncoderRecoveryLimit: time.Hour, DatabaseSilent: func() bool { return silent }}, executions: map[string]*execution{}}
+	// A running takeover ends the stream only after it, so nothing is stopped here.
+	x := &execution{failedSince: time.Now().Add(-2 * time.Hour), encoderRecoverDone: make(chan struct{})}
+	r.executions["s"] = x
+	r.endUnrecoverable("s", context.DeadlineExceeded)
+	if x.givenUp {
+		t.Fatal("given up on a silent database")
+	}
+	silent = false
+	r.endUnrecoverable("s", ErrNoEligibleTarget)
+	if x.givenUp {
+		t.Fatal("the time the database was silent counts")
+	}
+	x.unansweredAt = time.Now().Add(-2 * time.Hour)
+	r.endUnrecoverable("s", ErrNoEligibleTarget)
+	if !x.givenUp {
+		t.Fatal("never given up, with a database that has answered all along")
 	}
 }

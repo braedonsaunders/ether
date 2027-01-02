@@ -606,8 +606,22 @@ func RowPlacementHub(id string) string {
 // becomes the library's name. A row over several libraries (or none) drops
 // the placeholder and the space before it, as the designer shows it.
 func FillRowLibraryName(name, library string) string {
-	if library == "" {
-		name = strings.ReplaceAll(name, " {library}", "")
+	return fillRowName(name, []string{"library", library})
+}
+
+// FillRowName fills an owner's name from the values used to title the row.
+func FillRowName(name, library string, args map[string]string) string {
+	return fillRowName(name, []string{"library", library, "title", args["title"], "name", args["name"], "genre", args["genre"]})
+}
+
+func fillRowName(name string, values []string) string {
+	replacements := make([]string, 0, 2*len(values))
+	for i := 0; i < len(values); i += 2 {
+		tag, value := "{"+values[i]+"}", values[i+1]
+		if value == "" {
+			replacements = append(replacements, " "+tag, "")
+		}
+		replacements = append(replacements, tag, value)
 	}
-	return strings.TrimSpace(strings.ReplaceAll(name, "{library}", library))
+	return strings.TrimSpace(strings.NewReplacer(replacements...).Replace(name))
 }

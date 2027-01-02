@@ -66,6 +66,9 @@ func TestViewerLimitsApplyToRecordings(t *testing.T) {
 	if err := a.catalog.UpsertDetailedTitle(ctx, core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "Plain Film", Year: 2020, Genres: []string{"Horror", "Comedy"}, Released: time.Unix(1577836800, 0)}); err != nil {
 		t.Fatal(err)
 	}
+	if err := a.catalog.UpsertDetailedTitle(ctx, core.Title{Key: core.MovieKey(3), Type: core.TypeMovie, Title: "Other Film", Year: 2020, Genres: []string{"Comedy"}, Released: time.Unix(1577836800, 0)}); err != nil {
+		t.Fatal(err)
+	}
 	record("a-film", dvr.Programme{Title: "Evil Film", MediaType: "movie", Genres: []string{"Movie", "HORROR"}})
 	record("b-film", dvr.Programme{Title: "Calm Film", MediaType: "movie", Genres: []string{"Movie"}})
 	record("c-first", episode("Evil First", 1, "Horror"))

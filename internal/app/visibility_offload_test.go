@@ -139,9 +139,13 @@ func (f *fakeBrokerPlayback) Sessions() []*core.PlaySession {
 
 func TestClusterConsoleEnrichesNonPlexRemoteAssignments(t *testing.T) {
 	ctx := context.Background()
+	// Only a server without a converter of its own has a remote backend. One
+	// with its own would ask that backend who is playing before it checks the
+	// graphics card, while this test sets it.
 	a, err := New(ctx, Options{
-		DataDir: t.TempDir(),
-		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+		DataDir:           t.TempDir(),
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		FixtureTranscoder: &operabilityTranscoder{max: 1},
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -106,7 +106,7 @@ strip any client-supplied console header.
 
 - Viewer portal and shared assets: exact `/ether/me`, `/ether/api/me`,
   `/ether/api/bootstrap` and `/ether/favicon.svg`, plus prefixes
-  `/ether/api/me/` and `/ether/assets/`.
+  `/ether/me/`, `/ether/api/me/` and `/ether/assets/`.
 - MCP and OAuth: exact `/ether/mcp`, `/ether/oauth/register`,
   `/ether/oauth/token`, `/.well-known/oauth-protected-resource`,
   `/.well-known/oauth-protected-resource/ether/mcp` and
@@ -183,7 +183,7 @@ spec:
   routes:
     - match: >-
         Host(`ether.example.com`) &&
-        (Path(`/ether/me`) || Path(`/ether/api/me`) || PathPrefix(`/ether/api/me/`) ||
+        (Path(`/ether/me`) || PathPrefix(`/ether/me/`) || Path(`/ether/api/me`) || PathPrefix(`/ether/api/me/`) ||
         Path(`/ether/api/bootstrap`) || Path(`/ether/favicon.svg`) || PathPrefix(`/ether/assets/`) ||
         PathPrefix(`/ether/v1/kind-media/`) ||
         Path(`/ether/mcp`) || Path(`/ether/oauth/register`) || Path(`/ether/oauth/token`) ||
@@ -375,8 +375,6 @@ its credentials in environment variables or separate read-only secret mounts.
 
 An indexer row may set `timeoutSeconds` (0 or omitted = automatic, otherwise 1 to 300),
 the same range as the console. A value from the file shows read-only in the drawer.
-`"onlyWhereChosen": true` keeps an indexer to the quality profiles, and to the kept
-titles, that name it.
 Use `protocol: "torrent"` for Torznab. Newznab and Torznab both use
 `kind: "newznab"` when a kind is specified. Use `passwordFile` for a Usenet
 password or `apiKeyFile` for a debrid or indexer API key. Supply each secret
@@ -396,6 +394,49 @@ reads the file at startup and keeps its rows and credentials out of
 `config.json`. Remove a declaration or unset `ETHER_SOURCES_FILE` and restart
 to restore the saved row, or remove the row from the list if it existed only
 in the file.
+
+## Delivery per debrid service
+
+`ETHER_MEDIA_DELIVERY_PROVIDERS` chooses how one debrid service's files reach
+players. It takes `service=mode` pairs separated by commas:
+
+```
+ETHER_MEDIA_DELIVERY_PROVIDERS=premiumize=redirect,realdebrid=relay
+```
+
+The services are named `realdebrid`, `torbox`, `torrin`, `alldebrid`,
+`premiumize`, `debridlink`, `offcloud`, `debridge`, `easydebrid` and
+`debrider`. The modes mean what they mean for `ETHER_MEDIA_DELIVERY`: `relay`,
+`auto` or `redirect`. A listed service counts over `ETHER_MEDIA_DELIVERY`. A
+service that is not listed behaves as it did without the variable: the server's
+setting covers Debridge, and the other services' files play through Ether. An
+unknown name is ignored with a warning; an unknown mode stops the start.
+
+Only Real-Debrid, AllDebrid, Premiumize and Debridge files can go to a player
+from the console's choices. TorBox files play through Ether, as do those of the
+other services: TorBox's links contain the account's key today, and only
+`torbox=redirect` in the variable sends a TorBox link without one to the player.
+A link that carries the account's key never goes to a player. Outside Debridge,
+neither does one with a user name or a token, key or password parameter.
+Debrider puts the key in the link, an Offcloud link also opens the other files
+of the same download, and Ether cannot yet tell that a Torrin, Debrid-Link or
+EasyDebrid link opens only one file.
+
+With `auto` or `redirect`, the debrid service sees the viewer's address.
+`redirect` chosen for a service also counts over an outbound proxy rule for its
+files; Ether's own reads keep using the proxy. Ether still plays through itself
+anything it converts or remuxes, anything under a bandwidth limit, and a retry
+after the service refused a player. Debridge must still mark a link
+redirectable. Real-Debrid can block an account used from several addresses at
+once.
+
+A locked `ETHER_MEDIA_DELIVERY`, or an operator policy lock on
+`server.mediaDelivery`, also holds for every service unless the services are
+set or locked themselves.
+
+The variable locks the choice for every service in the console. Without it, the
+choice is on each Real-Debrid, AllDebrid, Premiumize and Debridge account under
+**Media delivery**. TorBox accounts show none.
 
 ### Provider declarations in the environment
 
@@ -418,8 +459,8 @@ The console displays the environment variable that locks each row.
 
 Under **Sources › Usenet**, **Debrid**, and **Indexers**, mounted rows are
 labelled **From the sources file**. Open **View** to see their settings and
-masked credentials. Lower priority values run first. Mounted indexers share
-one search order with console indexers and plugin sources, and the file fixes
+masked credentials. Lower priority values come first. Mounted indexers share
+one order with console indexers and plugin sources, and the file fixes
 the priority of its rows. Leave gaps between file priorities if you want to
 move other rows between them in the console. Prowlarr continues to sync its
 own indexers. Set its connection in the console or with `ETHER_PROWLARR_URL`

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -51,18 +52,24 @@ func (a *App) keptImports(sources func() match.Sources) *runner.Imports {
 			Resolve: func(ctx context.Context, show bool, ids core.IDs) (core.RatingKey, error) {
 				return a.collections.ResolveArrTitle(behind(ctx), show, ids)
 			},
-			Episodes: a.catalog.StoredEpisodeList, Load: a.loadImported, Profile: a.keepProfile, AddsOn: a.debrid.KeepAddsAvailable, Known: a.keptImportsKnown}
+			Episodes: a.importedEpisodes, Load: a.loadImported, Profile: a.keepProfile, AddsOn: a.debrid.KeepAddsAvailable, Known: a.keptImportsKnown}
 	}}
 }
 
 // keptImportsKnown reports whether every live server knows imports.
 func (a *App) keptImportsKnown(ctx context.Context) (bool, error) {
-	return a.keepKnown(ctx, keep.ImportStep)
+	return a.keepKnown(ctx, keep.SchemaStep)
+}
+
+// An import brings in titles the owner keeps, so the erotic films switch hides
+// none of them from it.
+func (a *App) importedEpisodes(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
+	return a.catalog.StoredEpisodeList(catalog.Keeping(ctx), show)
 }
 
 // loadImported has the catalogue load these seasons of a show, behind what people ask.
 func (a *App) loadImported(ctx context.Context, show core.RatingKey, seasons []int) error {
-	ctx = behind(ctx)
+	ctx = catalog.Keeping(behind(ctx))
 	if _, err := a.catalog.Get(ctx, show); err != nil {
 		return err
 	}

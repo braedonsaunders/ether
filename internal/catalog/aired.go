@@ -39,12 +39,16 @@ type airedShowSnapshot struct {
 	total    showAired
 	found    bool
 	bySeason map[int]seasonAired
+	// seasonRows says that bySeason knows mirrorComplete. Only a season's card needs it,
+	// and it alone reads the row of every season.
+	seasonRows bool
 }
 
 type airedMemo struct {
 	now     time.Time
 	mu      sync.Mutex
 	loaded  map[core.RatingKey]bool
+	late    map[core.RatingKey]bool // not read in time, and not asked for again
 	seasons map[airedSeasonID]seasonAired
 	shows   map[core.RatingKey]showAired
 }
@@ -67,6 +71,7 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 		return nil
 	}
 	var showKeys []core.RatingKey
+	seasonRows := false
 	seen := map[core.RatingKey]bool{}
 	for _, t := range items {
 		var show core.RatingKey
@@ -74,6 +79,7 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 		case core.TypeShow:
 			show = t.Key
 		case core.TypeSeason:
+			seasonRows = true
 			show = t.ShowKey
 			if show == 0 && !t.Key.Allocated() {
 				show = core.ShowKey(t.Key.TMDB())
@@ -90,21 +96,36 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 		return nil
 	}
 	sort.Slice(showKeys, func(i, j int) bool { return showKeys[i] < showKeys[j] })
-	load := func(now time.Time, keys []core.RatingKey) (airedResult, error) {
+	load := func(now time.Time, keys []core.RatingKey) (airedResult, []core.RatingKey, error) {
 		if c == nil {
-			return queryAiredCounts(ctx, db, store.CatalogueReader(ctx, db), now, keys, nil)
+			res, err := queryAiredCounts(ctx, db, store.CatalogueReader(ctx, db), now, keys, seasonRows, nil)
+			return res, nil, err
 		}
-		return c.loadAiredCounts(ctx, now, keys)
+		if until, ok := core.CardCountsUntil(ctx); ok && !seasonRows {
+			return c.loadCardCounts(ctx, until, now, keys)
+		}
+		res, err := c.loadAiredCounts(ctx, now, keys, seasonRows)
+		return res, nil, err
+	}
+
+	// Only a show whose newest episode is as new as that can have one that waits.
+	leaveOut := func(now time.Time, seasons map[airedSeasonID]seasonAired) error {
+		if c == nil {
+			return nil
+		}
+		fresh := c.showsAiredAfterGate(showKeys, seasons)
+		return c.leaveOutWaiting(ctx, items, fresh, seasons, now.Unix())
 	}
 
 	// The same show is hydrated through several rows on home, queue and postplay
 	// requests with overlapping subsets of shows. Share tallies per show for
 	// this short-lived request read so subsets never repeat the season/episode scans.
 	if reqmemo.Active(ctx) {
-		memo, err := reqmemo.Snapshot(ctx, fmt.Sprintf("catalog:aired-memo:%p:%v", db, generation), func() (*airedMemo, error) {
+		memo, err := reqmemo.Snapshot(ctx, fmt.Sprintf("catalog:aired-memo:%p:%v:%t", db, generation, seasonRows), func() (*airedMemo, error) {
 			return &airedMemo{
 				now:     now,
 				loaded:  map[core.RatingKey]bool{},
+				late:    map[core.RatingKey]bool{},
 				seasons: map[airedSeasonID]seasonAired{},
 				shows:   map[core.RatingKey]showAired{},
 			}, nil
@@ -122,9 +143,13 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 		}
 		var res airedResult
 		if len(missing) > 0 {
-			res, err = load(memo.now, missing)
+			var late []core.RatingKey
+			res, late, err = load(memo.now, missing)
 			if err != nil {
 				return err
+			}
+			for _, k := range late {
+				memo.late[k] = true
 			}
 		}
 		for _, k := range missing {
@@ -137,26 +162,32 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 			memo.shows[k] = sh
 		}
 		applyAiredResult(items, memo.seasons, memo.shows)
-		return nil
+		if err := c.leaveCountsOut(ctx, memo.now, items, memo.late); err != nil {
+			return err
+		}
+		return leaveOut(memo.now, memo.seasons)
 	}
 
-	res, err := load(now, showKeys)
+	res, late, err := load(now, showKeys)
 	if err != nil {
 		return err
 	}
 	applyAiredResult(items, res.seasons, res.shows)
-	return nil
+	if err := c.leaveCountsOut(ctx, now, items, lateSet(late)); err != nil {
+		return err
+	}
+	return leaveOut(now, res.seasons)
 }
 
 // loadAiredCounts shares the counts of a show among pages and viewers
 // (showEpisodeFacts).
-func (c *Catalog) loadAiredCounts(ctx context.Context, now time.Time, keys []core.RatingKey) (airedResult, error) {
-	facts, err := c.showEpisodeFacts(ctx, now, keys)
+func (c *Catalog) loadAiredCounts(ctx context.Context, now time.Time, keys []core.RatingKey, seasonRows bool) (airedResult, error) {
+	facts, err := c.showEpisodeFacts(ctx, now, keys, seasonRows)
 	if err != nil {
 		return airedResult{}, err
 	}
 	if facts == nil {
-		return c.queryAiredCounts(ctx, c.metadataReader(ctx), now, keys)
+		return c.queryAiredCounts(ctx, c.metadataReader(ctx), now, keys, seasonRows)
 	}
 	res := airedResult{seasons: make(map[airedSeasonID]seasonAired), shows: make(map[core.RatingKey]showAired)}
 	for show, e := range facts {
@@ -173,22 +204,23 @@ func (c *Catalog) loadAiredCounts(ctx context.Context, now time.Time, keys []cor
 // queryAiredCounts names an index for each part even while an upgrade is still
 // building the ones of this release: without statistics SQLite would otherwise
 // read every season of the catalogue for a few shows, and each Home waits for it.
-func (c *Catalog) queryAiredCounts(ctx context.Context, reader *sql.DB, now time.Time, showKeys []core.RatingKey) (airedResult, error) {
-	return c.queryAiredCountsBy(ctx, reader, now, showKeys, c.oldIndexedBy)
+func (c *Catalog) queryAiredCounts(ctx context.Context, reader *sql.DB, now time.Time, showKeys []core.RatingKey, seasonRows bool) (airedResult, error) {
+	return c.queryAiredCountsBy(ctx, reader, now, showKeys, seasonRows, c.oldIndexedBy)
 }
 
 // queryAiredCountsBy asks once more without hints when one cannot be used: the
 // upgrade can drop an index at any time after its name was chosen, and nothing
 // but the error says so.
-func (c *Catalog) queryAiredCountsBy(ctx context.Context, reader *sql.DB, now time.Time, showKeys []core.RatingKey, indexedBy func(string) string) (airedResult, error) {
-	result, err := queryAiredCounts(ctx, c.db, reader, now, showKeys, indexedBy)
+func (c *Catalog) queryAiredCountsBy(ctx context.Context, reader *sql.DB, now time.Time, showKeys []core.RatingKey, seasonRows bool, indexedBy func(string) string) (airedResult, error) {
+	result, err := queryAiredCounts(ctx, c.db, reader, now, showKeys, seasonRows, indexedBy)
 	if store.DialectOf(c.db) == store.SQLite && hintUnusable(err) {
-		return queryAiredCounts(ctx, c.db, reader, now, showKeys, nil)
+		return queryAiredCounts(ctx, c.db, reader, now, showKeys, seasonRows, nil)
 	}
 	return result, err
 }
 
-func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, showKeys []core.RatingKey, indexedBy func(string) string) (airedResult, error) {
+// queryAiredCounts leaves mirrorComplete out unless seasonRows is set.
+func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, showKeys []core.RatingKey, seasonRows bool, indexedBy func(string) string) (airedResult, error) {
 	showFilter := "s.show_key IN (" + jsonIntegerRows(db) + ")"
 	showArgs := []any{ratingKeyJSON(showKeys)}
 	var seasonHint, episodeHint, airedHint string
@@ -215,6 +247,10 @@ func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, sh
 	// ones, so a provider summary cannot override that season's aired count.
 	mirrorComplete := "CASE WHEN s.detail=0 AND s.child_count>0 THEN CASE WHEN (SELECT COUNT(*)" +
 		seasonEpisodeRows("s", episodeHint) + " AND air_ep.key<5000000000000000)>=s.child_count THEN 1 ELSE 0 END ELSE 0 END"
+	if !seasonRows {
+		// Everything else is in the index, except for a season without episodes.
+		mirrorComplete = "0"
+	}
 	seasonSQL := "SELECT s.show_key,s.season," + dates.premiere + " AS premiere," + dates.added + " AS added," + dates.eligible + " AS eligible" +
 		"," + mirrorComplete + " AS mirror_complete" +
 		" FROM catalog_titles s" + seasonHint + " WHERE " + seasonType + "='season' AND " + header + " AND " + showFilter

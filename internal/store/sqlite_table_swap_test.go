@@ -915,8 +915,13 @@ func TestIndexSwapGoesOnAfterARestartWhenItIsNeeded(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			path := swapSteadyRegistry(t)
+			retireForTest(t, "swapsteady_grp", true)
+			retireForTest(t, "swapsteady_low", false)
 			killed, err := openOnline(path)
 			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := killed.ExecContext(ctx, `CREATE INDEX swapsteady_low ON swapsteady(score)`); err != nil {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { killed.Close() })
@@ -954,6 +959,15 @@ func TestIndexSwapGoesOnAfterARestartWhenItIsNeeded(t *testing.T) {
 			}
 			wantApplied(t, db, "swapsteady", 2, true)
 			wantNoSwapLeft(t, db, "swapsteady")
+			// The previous release names one of the two retired indexes.
+			for name, want := range map[string]int{"swapsteady_grp": 1, "swapsteady_low": 1} {
+				if tc.goesOn && name == "swapsteady_low" {
+					want = 0 // it went with the old table
+				}
+				if got := onlineCount(t, db, `SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND tbl_name='swapsteady' AND name=?`, name); got != want {
+					t.Errorf("%d of %s in the end, want %d", got, name, want)
+				}
+			}
 			wantIntegrity(t, db)
 		})
 	}
@@ -1167,33 +1181,108 @@ func TestSwapOnlyWhenABuildWouldHoldTheWriter(t *testing.T) {
 	}
 }
 
-// A long build waits while somebody is watching, but not for ever, and a short
-// one does not.
-func TestLongIndexBuildsWaitForViewers(t *testing.T) {
+// A build that holds the writer for some seconds waits until nobody has saved
+// anything for a while, each index for some minutes only. A quick one doesn't.
+func TestIndexBuildsWaitForAQuietMoment(t *testing.T) {
 	g := &writeGate{}
-	start := time.Now()
-	if g.putOffForViewers("", "titles", "an_index", 4_000_000, start) {
-		t.Fatal("waits although nobody can tell who is watching")
+	now := time.Now()
+	last, waiting := now, 0
+	if g.putOffForSaves("titles", "first", 4_000_000, now) {
+		t.Fatal("waits although nobody can tell who saves")
 	}
-	watching := true
-	hook := func() bool { return watching }
-	g.watching.Store(&hook)
-	if g.putOffForViewers("", "titles", "an_index", 100_000, start) {
-		t.Error("a short build waits")
+	saves := func() (time.Time, int) { return last, waiting }
+	g.saves.Store(&saves)
+	g.noteIndexHold("titles", 1_000_000, time.Second)
+	if g.putOffForSaves("titles", "first", 1_900_000, now) {
+		t.Error("a quick build waits")
 	}
-	g.noteIndexHold("titles", 1_000_000, 2*time.Second)
-	for after, want := range map[time.Duration]bool{0: true, viewersWait - time.Minute: true, viewersWait: false, 2 * viewersWait: false} {
-		if after == 0 && !g.putOffForViewers("", "titles", "an_index", 4_000_000, start) {
-			t.Error("a long build does not wait for viewers")
+	if !g.putOffForSaves("titles", "first", 4_000_000, now) {
+		t.Error("doesn't wait although somebody just saved something")
+	}
+	if g.putOffForSaves("titles", "first", 4_000_000, now.Add(savesQuiet)) {
+		t.Error("waits although it is quiet")
+	}
+	waiting = 1
+	if !g.putOffForSaves("titles", "first", 4_000_000, now.Add(savesQuiet)) {
+		t.Error("doesn't wait for what is saved in memory only")
+	}
+	waiting = 0
+	last = time.Time{}
+	watching := func() bool { return true }
+	g.watching.Store(&watching)
+	if !g.putOffForSaves("titles", "first", 4_000_000, now) {
+		t.Error("doesn't wait although somebody watches")
+	}
+	// The console says so, and until when at the latest.
+	if index, until := g.waitingForViewers(now); index != "first" || !until.Equal(now.Add(savesWait)) {
+		t.Errorf("%q waits until %s", index, until)
+	}
+	if index, _ := g.waitingForViewers(now.Add(savesWait)); index != "" {
+		t.Errorf("%q still waits", index)
+	}
+}
+
+// Where people do something all the time, sixteen long builds take minutes, not ten
+// minutes each: all of them share one wait, and then each leaves people a rest.
+func TestLongIndexBuildsShareTheirWait(t *testing.T) {
+	g := &writeGate{}
+	busy := func() bool { return true }
+	g.watching.Store(&busy)
+	const hold, builds = 15 * time.Second, 16
+	now := time.Now()
+	began := now
+	var rests []time.Duration
+	for i := range builds {
+		asked := now
+		for g.putOffForSaves("titles", fmt.Sprint("index ", i), 4_000_000, now) {
+			now = now.Add(time.Second)
 		}
-		g.swaps.putOff = start
-		if got := g.putOffForViewers("", "titles", "an_index", 4_000_000, start.Add(after)); got != want {
-			t.Errorf("after %s: waits %t", after, got)
+		rests = append(rests, now.Sub(asked))
+		now = now.Add(hold)
+		g.noteIndexHold("titles", 4_000_000, hold)
+		g.swaps.longBuilt = now
+	}
+	if rests[0] != savesWait {
+		t.Errorf("the first waits %s", rests[0])
+	}
+	for i, rest := range rests[1:] {
+		if rest != savesShare*hold {
+			t.Errorf("build %d begins %s after a build of %s", i+2, rest, hold)
 		}
 	}
-	watching = false
-	if g.putOffForViewers("", "titles", "an_index", 4_000_000, start) {
-		t.Error("waits although nobody is watching")
+	if took := now.Sub(began); took > time.Hour {
+		t.Errorf("%d builds take %s", builds, took)
+	}
+	// A short one leaves a minute.
+	g.swaps.longHeld = 3 * time.Second
+	if !g.putOffForSaves("titles", "last", 4_000_000, now.Add(savesRest-time.Second)) || g.putOffForSaves("titles", "last", 4_000_000, now.Add(savesRest)) {
+		t.Error("the rest after a short build is not a minute")
+	}
+	// The builds of weeks later have a wait of their own.
+	later := now.Add(savesRest + 21*24*time.Hour)
+	if !g.putOffForSaves("titles", "weeks later", 4_000_000, later) || !g.putOffForSaves("titles", "weeks later", 4_000_000, later.Add(savesWait-time.Second)) ||
+		g.putOffForSaves("titles", "weeks later", 4_000_000, later.Add(savesWait)) {
+		t.Error("a build weeks later doesn't wait ten minutes for a quiet moment")
+	}
+}
+
+// What people saved is written before the next build begins.
+func TestBuildsLetSavesGoFirst(t *testing.T) {
+	g := &writeGate{}
+	asked := 0
+	saves := func() (time.Time, int) {
+		asked++
+		return time.Time{}, max(0, 3-asked)
+	}
+	g.saves.Store(&saves)
+	if err := g.awaitSaves(t.Context()); err != nil || asked != 3 {
+		t.Errorf("asked %d times, %v", asked, err)
+	}
+	left, leave := context.WithCancel(t.Context())
+	leave()
+	asked = -10
+	if err := g.awaitSaves(left); err == nil {
+		t.Error("goes on after the server stops")
 	}
 }
 
@@ -1258,4 +1347,24 @@ func swapRows(t *testing.T, db *sql.DB, table string) (n int) {
 		t.Fatal(err)
 	}
 	return n
+}
+
+// retireForTest retires an index that stays, for the test.
+func retireForTest(t *testing.T, name string, named bool) {
+	t.Helper()
+	set := func(retired, named bool) {
+		retiredIndexMu.Lock()
+		defer retiredIndexMu.Unlock()
+		retiredScripts.Clear()
+		delete(retiredIndexes[SQLite], name)
+		delete(namedIndexes, name)
+		if retired {
+			retiredIndexes[SQLite][name] = true
+		}
+		if named {
+			namedIndexes[name] = true
+		}
+	}
+	set(true, named)
+	t.Cleanup(func() { set(false, false) })
 }

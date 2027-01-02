@@ -220,8 +220,9 @@ func TestPluginShelfRestartAcrossClientRoutes(t *testing.T) {
 		t.Helper()
 		status, body, headers := call(a, c)
 		partial := headers.Get("X-Ether-Home-Partial")
-		if c.name == "Plex" && stage == "first request after restart" && (partial != "1" || headers.Get("Cache-Control") != "no-store") {
-			t.Errorf("first Plex Home lost refresh headers: %v", headers)
+		// It is the whole Home of before the restart. The new film is on the next one.
+		if c.name == "Plex" && stage == "first request after restart" && partial != "" {
+			t.Errorf("the saved Plex Home has refresh headers: %v", headers)
 		}
 		if c.name == "Plex" && stage == "after ordinary Home work" && partial != "" {
 			t.Errorf("finished Plex Home still has refresh headers: %v", headers)
@@ -295,12 +296,25 @@ func TestPluginShelfRestartAcrossClientRoutes(t *testing.T) {
 	if core.HomeWorkEpoch() == epoch {
 		t.Fatal("admission completion did not wake pending pages")
 	}
+	// Plex shows the saved Home once more while the new one behind the first answer is still
+	// being built (TestSavedHomeIsShownAtOnceAndThenTheNewOne), and again when that one had to
+	// do without the row, which on a slow machine takes longer than a Home waits for it. So it
+	// is opened until it has the new film. The test ends with its package if it never has.
+	idle := func() {
+		t.Helper()
+		if err := a.waitForIdle(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for opened := false; !opened; {
+		idle()
+		_, body, _ := call(a, checks[0])
+		opened = strings.Contains(body, "New Shelf Film")
+	}
 	for _, c := range checks {
 		assert("after ready event", c, a, true)
 	}
-	if !a.quiesce(ctx, 4*time.Second) {
-		t.Fatal("ordinary Home work did not finish")
-	}
+	idle()
 	assert("after ordinary Home work", checks[0], a, true)
 	if t.Failed() {
 		return

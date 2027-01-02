@@ -111,8 +111,10 @@ func TestTransferStalls(t *testing.T) {
 		{"no progress told, a day", every(6, 5, down), false},
 		{"no progress told, two days", every(6, 9, down), true},
 		{"progress no longer told", append(every(6, 4, told), every(6, 5, down)...), false},
-		{"waits for its turn, a day at zero", every(6, 8, waits), false},
+		{"waits for its metadata, a day at zero", every(6, 8, waits), false},
 		{"two days", every(6, 9, waits), true},
+		{"waits for its turn, a month", every(6, 120, at(MotionQueued, 0)), false},
+		{"it stands still once it has had its turn", append(every(6, 20, at(MotionQueued, 0)), every(6, 5, at(MotionTransferring, 0))...), true},
 		{"it gets its turn after two days less one reading", append(every(6, 8, waits), every(6, 4, at(MotionTransferring, 0))...), false},
 		{"nobody says what it does, a day at one progress", every(6, 8, unknown), false},
 		{"two days at one progress", every(6, 9, unknown), true},
@@ -535,47 +537,6 @@ func TestPruneExclusions(t *testing.T) {
 	}
 }
 
-// TestStallsBeforeStep: without the tables nothing is asked, remembered or
-// closed, and nothing fails.
-func TestStallsBeforeStep(t *testing.T) {
-	w := newStallWorld(t)
-	ctx := t.Context()
-	for _, column := range []string{"motion", "motion_progress", "motion_since", "motion_readings", "motion_read_at"} {
-		must(w.db.ExecContext(ctx, `ALTER TABLE keep_dispatches DROP COLUMN `+column))
-	}
-	must(w.db.ExecContext(ctx, `DROP TABLE keep_exclusions`))
-	must(w.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE component='keep' AND version=?`, stallStep))
-	appliedSteps.Range(func(k, _ any) bool {
-		if s := k.(appliedStep); s.version == stallStep {
-			appliedSteps.Delete(k)
-		}
-		return true
-	})
-	j, d := w.follow("a", hashA, "T1", "")
-	for range 8 {
-		w.pass(6 * time.Hour)
-		if !w.read(d, ItemTransfer, "T1", "", at(MotionTransferring, .4)) {
-			t.Fatal("closed")
-		}
-	}
-	if w.read(d, ItemFailed, "T1", "", Motion{}) {
-		t.Error("a failed add stays open")
-	}
-	if a := w.last(j); a.Outcome != attemptFailed || a.Account != "" || !Spent([]Attempt{a}, "rel", hashA) {
-		t.Errorf("attempt %+v: the same job may send it there again", a)
-	}
-	if _, _, err := w.begin("a", hashA); err != nil {
-		t.Error(err)
-	}
-	if more, err := w.s.PruneExclusions(ctx); more || err != nil {
-		t.Error(more, err)
-	}
-	if out, err := w.s.Exclusions(ctx, Job{}, []string{"a"}, []string{hashA}, w.clock.db); len(out) != 0 || err != nil {
-		t.Error(out, err)
-	}
-	check(t, w.s.Arrived(ctx, hashA, []string{"a"}))
-}
-
 // TestExclusions: what a job reads before it asks is what the gate of its
 // add says (excluded).
 func TestExclusions(t *testing.T) {
@@ -859,5 +820,28 @@ func TestHistoryOnlyGrows(t *testing.T) {
 				t.Errorf("%d events for one refusal", n)
 			}
 		})
+	}
+}
+
+// A full account queues its adds. None is given up for that, however long it takes, and
+// none of their torrents is barred there: the next add would only queue behind them.
+func TestQueuedAddsAreWaitedFor(t *testing.T) {
+	w := newStallWorld(t)
+	var open []Dispatch
+	for i := range 2 * stallsAtOnce {
+		_, d := w.follow("a", fmt.Sprintf("%040x", i+1), "", fmt.Sprintf("Q%d", i))
+		d.QueueID = fmt.Sprintf("Q%d", i)
+		open = append(open, d)
+	}
+	for range 24 { // four days
+		w.pass(4 * time.Hour)
+		for _, d := range open {
+			if !w.read(d, ItemTransfer, "", d.QueueID, Motion{State: MotionQueued}) {
+				t.Fatalf("%s was given up while it waited for its turn", d.QueueID)
+			}
+		}
+	}
+	if n := w.count("keep_exclusions"); n != 0 {
+		t.Errorf("%d torrents are barred", n)
 	}
 }

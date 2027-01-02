@@ -1,6 +1,7 @@
 package livetv
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -475,6 +476,105 @@ func TestBusyPictureIsLoweredAndBacksOff(t *testing.T) {
 	})
 }
 
+// Repeating goes on and off several times a second while an encoder is too slow. A
+// provider channel gets a lighter picture too, then tries full quality once
+// after five healthy minutes. A short dip changes nothing.
+func TestAnEncoderThatRepeatsOftenGetsLessWork(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		live    bool
+		seconds int // that repeat
+		each    int // pictures a second
+		lighter string
+	}{
+		{"a provider's channel, one in five", true, 60, 10, "7500"},
+		{"a provider's channel, every one", true, 60, 50, "7500"},
+		{"a provider's channel that starts slowly", true, 5, 50, ""},
+		{"a provider's channel, a dip", true, 1, 45, ""},
+		{"a provider's channel, one in twenty-five", true, 60, 2, ""},
+		{"an own channel, one in five", false, 60, 10, "5000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newStepChannel(t, 1)
+				defer h.stop()
+				h.b.format.FPSNum = 50
+				full := "8000"
+				if tc.live {
+					h.b.ladder, h.b.picture, full = pictureLadder{}, libraryPicture{}, "12000"
+					r, _, err := h.b.attachRendition(t.Context(), "live", core.Decision{VideoCodec: "h264", MaxHeight: 1080, BitrateKbps: 12000}, core.ClientCaps{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer h.b.releaseRendition("live", r, 0)
+				} else {
+					ss, err := h.tune(t.Context(), "full", 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer ss.broadcast.close()
+				}
+				h.b.mu.Lock()
+				var r *broadcastRendition
+				for _, r = range h.b.renditions {
+				}
+				h.b.mu.Unlock()
+				if tc.each == 45 {
+					time.Sleep(20 * time.Second)
+				}
+				lowered := time.Duration(0)
+				start := time.Now()
+				for range tc.seconds {
+					r.queue.mu.Lock()
+					r.queue.repeats += tc.each // and it isn't repeating when looked at
+					r.queue.mu.Unlock()
+					time.Sleep(time.Second)
+					if h.running() != full && lowered == 0 {
+						lowered = time.Since(start)
+					}
+				}
+				if want := cmp.Or(tc.lighter, full); h.running() != want {
+					t.Fatalf("running %s, want %s", h.running(), want)
+				}
+				if tc.lighter != "" && lowered > 22*time.Second {
+					t.Fatalf("lowered only after %s", lowered)
+				}
+				h.b.mu.Lock()
+				work := h.b.channelWork(r.now)
+				h.b.mu.Unlock()
+				if half := work.FPSNum/work.FPSDen == 25; half != (tc.lighter != "") {
+					t.Fatalf("reserved for %d/%d pictures a second", work.FPSNum, work.FPSDen)
+				}
+				time.Sleep(4 * time.Minute)
+				if tc.live && tc.lighter != "" && h.running() != tc.lighter {
+					t.Fatalf("returned too early to %s", h.running())
+				}
+				time.Sleep(16 * time.Minute)
+				if tc.live && h.running() != full {
+					t.Fatalf("after recovery running %s, want %s", h.running(), full)
+				}
+				if tc.live && tc.lighter != "" {
+					again := newStepChannel(t, 1) // the same channel, started again
+					defer again.stop()
+					again.b.format.FPSNum, again.b.ladder, again.b.picture = 50, pictureLadder{}, libraryPicture{}
+					r, _, err := again.b.attachRendition(t.Context(), "live", core.Decision{VideoCodec: "h264", MaxHeight: 1080, BitrateKbps: 12000}, core.ClientCaps{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer again.b.releaseRendition("live", r, 0)
+					time.Sleep(time.Minute)
+					again.b.mu.Lock()
+					work := again.b.channelWork(r.now)
+					again.b.mu.Unlock()
+					if again.running() != full || work.FPSNum/work.FPSDen != 50 {
+						t.Fatalf("the next start runs %s at %d/%d pictures a second", again.running(), work.FPSNum, work.FPSDen)
+					}
+				}
+			})
+		})
+	}
+}
+
 // The bitrate reported and encoded stay the same thing when a change fails, and a
 // failure is not repeated every second.
 func TestFailedLoweringLeavesTheBitrateAsItIs(t *testing.T) {
@@ -829,5 +929,131 @@ func (r *stepRunner) release() {
 	r.mu.Unlock()
 	for _, apply := range held {
 		apply()
+	}
+}
+
+// A provider that pauses makes segments late as a slow encoder does. Its channel would
+// stay lighter for something the encoder had nothing to do with.
+func TestAProvidersPauseSaysNothingAboutTheEncoder(t *testing.T) {
+	for _, provider := range []bool{false, true} {
+		h, now, down := &pictureHealth{}, time.Now(), false
+		for i := range 20 {
+			s := pictureSample{provider: provider, speed: 1, fps: 50, segment: 4 * time.Second, seq: int64(i / 5)}
+			if i/5 == 1 || i/5 == 2 {
+				s.lag = 5 * time.Second
+			}
+			d, _ := h.observe(now.Add(time.Duration(i)*time.Second), s)
+			down = down || d
+		}
+		if down == provider {
+			t.Errorf("a provider's channel: %v, asked for less work: %v", provider, down)
+		}
+	}
+}
+
+func TestLivePictureStillBehindAfterHalving(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		height, repeats int
+		speed           float64
+		shrink          bool
+	}{
+		{"card", 2160, 10, .8, true}, {"processor", 1080, 30, .4, true}, {"provider", 2160, 0, .4, false}, {"caught up", 1080, 0, 1, false},
+		{"slight", 2160, 10, .99, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				h := newStepOutput(&stagedChannel{c: Channel{ID: "live"}, now: time.Now(), b: &broadcast{ctx: ctx, cancel: cancel, segment: 2 * time.Second, renditions: map[string]*broadcastRendition{}}}, 1)
+				defer h.stop()
+				b := h.b
+				b.format.FPSNum, b.format.Height, b.ladder, b.picture = 50, tc.height, pictureLadder{}, libraryPicture{}
+				r, _, err := b.attachRendition(t.Context(), "live", core.Decision{VideoCodec: "h264", MaxHeight: tc.height, BitrateKbps: 12000}, core.ClientCaps{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer b.releaseRendition("live", r, 0)
+				first, lighter, smaller := time.Now(), time.Time{}, time.Time{}
+				firstHeight := 0
+				for sec := range 60 {
+					h.runner.mu.Lock()
+					r.encoder.(*stepEncoder).speed = tc.speed
+					h.runner.mu.Unlock()
+					r.queue.mu.Lock()
+					if sec < 20 {
+						r.queue.repeats += 10
+					} else {
+						r.queue.repeats += tc.repeats
+					}
+					r.queue.mu.Unlock()
+					time.Sleep(time.Second)
+					synctest.Wait()
+					b.mu.Lock()
+					if lighter.IsZero() && r.now.faster {
+						lighter = time.Now()
+					}
+					if smaller.IsZero() && r.now.height < tc.height {
+						smaller = time.Now()
+						firstHeight = r.now.height
+					}
+					b.mu.Unlock()
+				}
+				synctest.Wait()
+				b.mu.Lock()
+				got := r.now
+				b.mu.Unlock()
+				if !smaller.IsZero() {
+					if firstHeight != got.height {
+						t.Errorf("no speed improvement at %d, but stepped again to %d", firstHeight, got.height)
+					}
+					t.Logf("lighter after %s, smaller after %s (%s later)", lighter.Sub(first), smaller.Sub(first), smaller.Sub(lighter))
+				}
+				if !got.faster || (got.height < tc.height) != tc.shrink {
+					t.Fatalf("after a minute with %d repeated frames/s at %.2fx: %+v", tc.repeats, tc.speed, got)
+				}
+			})
+		})
+	}
+}
+
+func TestLiveGrowingQueueJustBelowRealtime(t *testing.T) {
+	var h pictureHealth
+	for sec := range 15 {
+		if down, _ := h.observe(time.Unix(int64(sec+1), 0), pictureSample{fps: 50, speed: .99, backlog: 20 + sec, provider: true}); down {
+			return
+		}
+	}
+	t.Fatal("the picture falls further behind on every sample")
+}
+
+func TestLiveStepAfterReturn(t *testing.T) {
+	h := pictureHealth{beforeResize: .9}
+	h.returned(time.Unix(1, 0))
+	if h.beforeResize != 0 {
+		t.Fatal("old speed held across a return")
+	}
+}
+
+type refusedResize struct {
+	costEncoder
+	from transcode.RetuneStep
+}
+
+func (e *refusedResize) Retune(to, from transcode.RetuneStep) <-chan transcode.RetuneResult {
+	e.from = from
+	ch := make(chan transcode.RetuneResult, 1)
+	ch <- transcode.RetuneResult{Err: transcode.ErrNoChannelCapacity}
+	return ch
+}
+func TestLiveRollbackFromSourceHeight(t *testing.T) {
+	e := &refusedResize{}
+	b := &broadcast{logger: slog.New(slog.DiscardHandler), format: transcode.RawFormat{Height: 1080, FPSNum: 50, FPSDen: 1}}
+	r := &broadcastRendition{encoder: e, now: pictureStep{kbps: 8000}}
+	b.mu.Lock()
+	change := b.retuneLocked(r, pictureStep{height: 720, kbps: 5000}, true)
+	b.mu.Unlock()
+	<-change.done
+	if change.err == nil || e.from.Work.Height != 1080 || r.now.height != 0 {
+		t.Fatalf("refused resize restarted at %dp", e.from.Work.Height)
 	}
 }

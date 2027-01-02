@@ -58,7 +58,7 @@ func (s *Service) ScanGuide(ctx context.Context, u *core.User, channels []Channe
 			continue
 		}
 		if c.Kind == "virtual" {
-			if partialVirtual && !ready[c.ID] {
+			if partialVirtual && !ready[c.ID] && c.Personal == nil {
 				continue
 			}
 			next, err := s.virtualGuideScan(ctx, c, u, from, until, partialVirtual)
@@ -298,11 +298,20 @@ func (s *Service) scanProviderGuide(ctx context.Context, channels []Channel, key
 func (s *Service) virtualGuideScan(ctx context.Context, c Channel, u *core.User, from, until time.Time, partial bool) (func() (Programme, bool), error) {
 	if c.Personal != nil {
 		s.demandPersonalReadiness(c, u)
-		var batch []Programme
+		preparing, now := s.personalBeingPlanned(ctx, c, u), s.o.Now()
+		var batch, last []Programme
 		return func() (Programme, bool) {
 			if len(batch) == 0 && from.Before(until) {
 				batch, _ = s.personalProgrammesLimit(ctx, c, u, from, until, 32)
 				batch = s.readyProgrammes(c, batch)
+				if len(batch) > 0 {
+					last = batch[len(batch)-1:]
+				}
+				if len(batch) < 32 && preparing {
+					if p := personalPreparing(s.personalChannel(ctx, c, u), now, last); p.Start.Before(until) && p.End.After(from) {
+						batch = append(batch, p)
+					}
+				}
 				if len(batch) < 32 {
 					from = until
 				} else {

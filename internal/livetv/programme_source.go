@@ -160,6 +160,7 @@ func (p *scheduleBroadcastPlanner) openProgrammeSources(parent context.Context, 
 		ChannelReadyRelease(context.Context, *core.User, core.RatingKey, core.ClientCaps) (string, bool)
 	})
 	recovering := recoveryTried != nil
+	none := p.s.knownUnavailable(ctx, programme.Item.Key)
 	p.sourceMu.Lock()
 	first := caps
 	if !recovering && !state.smallFirst && len(state.excluded[programme.Item.Key]) == 0 {
@@ -169,7 +170,7 @@ func (p *scheduleBroadcastPlanner) openProgrammeSources(parent context.Context, 
 	skip := missing(programme.Item.Key)
 	// gone is that there is no copy of the title: no substitute takes its place.
 	movesUp := !recovering && !state.played && !outputNow().Before(programme.Start) && p.movesUpLocked(programme)
-	gone := skip && movesUp
+	gone := (skip || none) && movesUp
 	// ends is that a file of unknown length can end at this place. Before it, or
 	// while nothing says so, one that ran out only broke off: it goes on when it can,
 	// and no other title takes its place.
@@ -197,7 +198,7 @@ func (p *scheduleBroadcastPlanner) openProgrammeSources(parent context.Context, 
 		}()
 	}
 	pinned := programme.Item.BreakReleaseID != "" && len(programme.Item.BreakPointsMS) > 0
-	if !recovering && !skip && !p.s.knownUnavailable(ctx, programme.Item.Key) && p.s.allowed(ctx, &p.user, c, &programme) {
+	if !recovering && !skip && !none && p.s.allowed(ctx, &p.user, c, &programme) {
 		id := ""
 		if hasReady && !pinned {
 			p.sourceMu.Lock()
@@ -215,7 +216,7 @@ func (p *scheduleBroadcastPlanner) openProgrammeSources(parent context.Context, 
 	// Readiness is queried only from bounded local evidence. A concurrently
 	// finishing active-viewer validation may make a substitute eligible here.
 	launchReady := func() bool {
-		if broken || (pinned && !recovering) || !hasReady {
+		if broken || gone || (pinned && !recovering) || !hasReady {
 			return false
 		}
 		pending := false
@@ -530,12 +531,13 @@ func (p *scheduleBroadcastPlanner) readyUHDCopy(ctx context.Context, c Channel, 
 	return ready.ChannelReadyRelease(ctx, &p.user, programme.Item.Key, caps)
 }
 
-// openBestCopy opens an upcoming programme's best copy, chosen as for a movie
-// and without the ordinary channel limit on its size. nil means that there is
-// no time for it, or that it did not open: the ordinary copy is used.
+// openBestCopy opens an upcoming programme's best copy for a 4K channel, chosen
+// as for a movie and without the ordinary channel limit on its size. nil means
+// that there is no time for it, or that it did not open: the ordinary copy is
+// used, as on every smaller channel, whose picture gains little from 30 Mbps.
 func (p *scheduleBroadcastPlanner) openBestCopy(parent context.Context, c Channel, programme Programme, plan broadcastPlan, plannedAt []time.Time) *programmeSourceResult {
 	spare := min(bestCopyMost, programme.Start.Sub(p.s.o.Now())-bestCopyReserve)
-	if spare < bestCopyLeast || programme.Item.Key == 0 || programme.Item.BreakReleaseID != "" ||
+	if p.format.Height <= 1080 || spare < bestCopyLeast || programme.Item.Key == 0 || programme.Item.BreakReleaseID != "" ||
 		p.s.knownUnavailable(parent, programme.Item.Key) || !p.s.allowed(parent, &p.user, c, &programme) {
 		return nil
 	}
@@ -613,7 +615,7 @@ func (p *scheduleBroadcastPlanner) airProgrammeSource(parent context.Context, c 
 	if winner.candidate.Item.Key != programme.Item.Key {
 		p.s.latchProgramme(winner.candidate)
 	} else if !winner.info.Estimated && !winner.info.DurationEstimated {
-		p.s.programmeOpened(p.s.forViewer(p.channel, &p.user), programme, winner.info.Duration, winner.releaseID)
+		p.s.programmeOpened(p.s.forViewer(p.air(), &p.user), programme, winner.info.Duration, winner.releaseID)
 	}
 	duration := winner.info.Duration
 	if winner.info.Estimated {
@@ -824,9 +826,9 @@ func (p *scheduleBroadcastPlanner) openProgrammeCandidate(ctx, parent context.Co
 		return
 	}
 	result.decoder = &primedProgrammeDecoder{Decoder: result.decoder, first: &first}
-	if programme.naturalBreaks && p.s.o.BreakAnalyzer != nil && candidate.Item.Key.Kind() == core.KindEpisode {
+	if programme.naturalBreaks && p.s.o.BreakPoints != nil && candidate.Item.Key.Kind() == core.KindEpisode {
 		input := markers.PlaybackBreakInput(ps)
-		input.Info = core.MediaInfo{Duration: info.Duration, Size: info.Size, Estimated: info.Estimated}
+		input.Info = core.MediaInfo{Duration: info.Duration, Size: info.Size, Estimated: info.Estimated, Chapters: info.Chapters}
 		if input.Revision != "" {
 			result.decoder = &breakTapDecoder{Decoder: result.decoder, tap: markers.NewBreakTap(info.Duration), input: input, format: p.format, at: offset, output: p.s.breakObserved}
 		}

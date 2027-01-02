@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 var joinedTitleSeparator = regexp.MustCompile(`(?i)[&+,/]|\s+and\s+`)
@@ -133,52 +132,36 @@ func (c *Catalog) searchJoinedRanks(ctx context.Context, query string, types []c
 	if show {
 		rootTypes = append(rootTypes, core.TypeShow)
 	}
-	policy, values, err := c.searchRootAdmission(ctx, filters, "t.key")
-	if err != nil {
-		return nil, nil, false, err
-	}
 	_, local := localSearchScope(ctx)
-	var lexiconErr error
+	var matchErr error
 	probe := func(text string) []core.RatingKey {
-		if lexiconErr != nil {
+		if matchErr != nil {
 			return nil
 		}
-		arms, err := c.storedPostingArms(ctx, parseSearchQuery(text), rootTypes, core.ScopedSearch(ctx), true)
+		m, err := c.matchTitles(ctx, parseSearchQuery(text), rootTypes, true, false)
 		if err != nil {
-			lexiconErr = err
+			matchErr = err
 			return nil
 		}
-		source := c.renderStoredPostingRanks(ctx, arms, policy, values, 0, false)
-		if source.sql == "" {
-			return nil
-		}
-		sql := "SELECT key FROM (" + source.sql + ") exact_matches"
-		if text == query {
-			// A visible literal title wins over the joined reading.
-			sql += " LIMIT 1"
-		}
-		db := c.metadataReader(ctx)
-		rows, err := store.QueryRead(ctx, db, store.PlanOnce(db, sql), source.args...)
+		viewer, err := c.admissionOf(ctx, m, filters)
 		if err != nil {
-			lexiconErr = err
+			matchErr = err
 			return nil
 		}
-		defer rows.Close()
-		var keys []core.RatingKey
-		for rows.Next() {
-			var key core.RatingKey
-			if err := rows.Scan(&key); err != nil {
-				lexiconErr = err
-				return nil
-			}
-			keys = append(keys, key)
+		hits, err := c.allMatches(ctx, m, viewer)
+		if err != nil {
+			matchErr = err
+			return nil
 		}
-		lexiconErr = rows.Err()
+		keys := make([]core.RatingKey, len(hits))
+		for i, hit := range hits {
+			keys[i] = m.key(hit)
+		}
 		return keys
 	}
 	keys, scores, tail, groups := c.resolveJoinedRootTitles(ctx, query, movie, show, local, false, 20, probe)
-	if lexiconErr != nil {
-		return nil, nil, false, lexiconErr
+	if matchErr != nil {
+		return nil, nil, false, matchErr
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, false, err

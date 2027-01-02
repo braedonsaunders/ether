@@ -286,22 +286,79 @@ func ReplaceKind(ctx context.Context, db *sql.DB, kind string, at time.Time, art
 	return publish(ctx, db, kind, at, artifacts)
 }
 
+// readReplaced reads the documents that publish is about to replace. SQLite walks through
+// each to free its pages. On a slow disk with little of the database in memory that took
+// half a minute, and everybody who saved something waited. What it does not read here the
+// write reads itself.
+func readReplaced(ctx context.Context, db *sql.DB, replaceKind string, artifacts []Artifact) {
+	if store.DialectOf(db) != store.SQLite {
+		return
+	}
+	read := func(where string, args ...any) {
+		var letters sql.NullInt64 // to count them all of it is read
+		_ = store.WorkDB(ctx, db).QueryRowContext(ctx, "SELECT SUM(length(document)) FROM home_published WHERE "+where, args...).Scan(&letters)
+	}
+	if replaceKind != "" {
+		read("kind = ?", replaceKind)
+	}
+	for _, artifact := range artifacts {
+		if artifact.Kind != replaceKind {
+			read("kind = ? AND scope = ?", artifact.Kind, artifact.Scope)
+		}
+	}
+}
+
+func encode(db *sql.DB, artifact Artifact) (string, error) {
+	pack := store.PackRepeatedJSONText
+	if store.DialectOf(db) == store.Postgres {
+		// During an update a server of the release before stands beside this one,
+		// and would drop a document that it cannot read.
+		pack = store.PackJSONText
+	}
+	payload, err := json.Marshal(artifact.Value)
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(envelope{Version: documentVersion, Payload: payload})
+	if err != nil {
+		return "", err
+	}
+	document := pack(raw, storedLimit, decodedLimit)
+	if document == "" {
+		return "", fmt.Errorf("Home output %s exceeds storage limit", artifact.Kind)
+	}
+	return document, nil
+}
+
+// Renew saves again what was published with revision, when only its age and what goes with
+// that are new. Pages made with it stay as they are. It reports false when something else
+// has been published since.
+func Renew(ctx context.Context, db *sql.DB, revision uint64, at time.Time, artifact Artifact) (bool, error) {
+	document, err := encode(db, artifact)
+	if err != nil {
+		return false, err
+	}
+	readReplaced(ctx, db, "", []Artifact{artifact})
+	result, err := store.WorkDB(ctx, db).ExecContext(ctx, `
+UPDATE home_published SET fetched_at = ?, document = ? WHERE kind = ? AND scope = ? AND revision = ?`,
+		at.UnixNano(), document, artifact.Kind, artifact.Scope, revision)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count > 0, err
+}
+
 func publish(ctx context.Context, db *sql.DB, replaceKind string, at time.Time, artifacts []Artifact) (uint64, error) {
 	documents := make([]string, len(artifacts))
 	for i, artifact := range artifacts {
-		payload, err := json.Marshal(artifact.Value)
+		document, err := encode(db, artifact)
 		if err != nil {
 			return 0, err
 		}
-		raw, err := json.Marshal(envelope{Version: documentVersion, Payload: payload})
-		if err != nil {
-			return 0, err
-		}
-		documents[i] = store.PackJSONText(raw, storedLimit, decodedLimit)
-		if documents[i] == "" {
-			return 0, fmt.Errorf("Home output %s exceeds storage limit", artifact.Kind)
-		}
+		documents[i] = document
 	}
+	readReplaced(ctx, db, replaceKind, artifacts)
 	tx, err := store.WorkDB(ctx, db).BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err

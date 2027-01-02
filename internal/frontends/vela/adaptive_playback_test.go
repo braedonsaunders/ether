@@ -55,7 +55,7 @@ func TestAdaptivePlanReportsPreferredRendition(t *testing.T) {
 
 func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 	const reportedTitle = "000000000000000100038d7ea4cf6b8a"
-	for _, route := range []string{"fresh", "resume_source", "source_below_4k", "remembered_choice", "original", "original_switch", "original_version", "original_no_hls", "original_hdr", "original_local_copy", "original_no_transcoding", "original_gate_error", "original_gate_recovers", "original_auto", "original_stall", "original_waits", "original_windows", "original_windows_slow", "original_windows_kept", "original_windows_start", "original_windows_hiccup", "original_windows_failed", "original_windows_failed_no_hls"} {
+	for _, route := range []string{"fresh", "resume_source", "source_below_4k", "remembered_choice", "original", "original_switch", "original_version", "original_no_hls", "original_hdr", "original_local_copy", "original_no_transcoding", "original_gate_error", "original_gate_recovers", "original_auto", "original_stall", "original_waits", "original_windows", "original_windows_slow", "original_windows_slow_source", "original_windows_kept", "original_windows_start", "original_windows_hiccup", "original_windows_failed", "original_windows_failed_no_hls"} {
 		t.Run(route, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -266,13 +266,22 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 				var log bytes.Buffer
 				defer slog.SetDefault(slog.Default())
 				slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+				if route == "original_windows_slow_source" {
+					// What the player measures is the source, which is late all through this test.
+					s.mu.Lock()
+					clock := s.directClock()
+					s.mu.Unlock()
+					clock.mu.Lock()
+					clock.total.late = time.Now().Add(time.Hour)
+					clock.mu.Unlock()
+				}
 				for n, state := range []string{"buffering", "playing", "buffering", "playing", "buffering", "playing", "buffering"} {
 					if s.source != 1 {
 						break
 					}
 					observation := object{"sourceGeneration": 1, "seekGeneration": 1, "sequence": n + 1,
 						"positionSeconds": 257 + n, "state": state, "selectedPathId": "primary"}
-					if route == "original_windows_slow" {
+					if strings.HasPrefix(route, "original_windows_slow") {
 						// A player that waits for bytes measures next to nothing.
 						observation["throughputBps"] = 400000
 					}
@@ -439,6 +448,9 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 				// Ether waits 20 s for the server that refused a read. The player
 				// has nothing to play in that time and loses its patience.
 				s.sourceWaits(true)
+				// The plan follows in the background. Shown here as well, it is done
+				// before the test reads the plan, whichever of the two comes first.
+				s.showSourceWait()
 				for n := range 5 {
 					s.mu.Lock()
 					s.directDelivery.observed = time.Now().Add(-5 * time.Second)

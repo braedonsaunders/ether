@@ -221,6 +221,12 @@ func (i *instance) warmSourceTracks(r *http.Request, scope frontend.VersionScope
 	return streams
 }
 
+func applySourceRuntime(item, source map[string]any) {
+	if ticks, _ := source["RunTimeTicks"].(int64); ticks > 0 && source["SupportsProbing"] == true {
+		item["RunTimeTicks"] = ticks
+	}
+}
+
 // completeDetailSources keeps the item-level tracks aligned with its default
 // source. Other versions keep their own estimates and probed metadata.
 func (i *instance) completeDetailSources(r *http.Request, dto map[string]any, detail frontend.ItemDetail, sources []any) {
@@ -238,11 +244,7 @@ func (i *instance) completeDetailSources(r *http.Request, dto map[string]any, de
 		if n == 0 {
 			dto["MediaStreams"] = source["MediaStreams"]
 			dto["Container"] = source["Container"]
-			if source["SupportsProbing"] == true {
-				if ticks, _ := source["RunTimeTicks"].(int64); ticks > 0 {
-					dto["RunTimeTicks"] = ticks
-				}
-			}
+			applySourceRuntime(dto, source)
 			setMissing(dto, "Path", source["Path"])
 		}
 	}

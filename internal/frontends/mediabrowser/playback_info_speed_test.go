@@ -298,3 +298,28 @@ func TestPlaybackInfoPlayListsVariantsWithPrefetch(t *testing.T) {
 		t.Fatalf("sources %v batches %d", sources, handles.batches.Load())
 	}
 }
+
+type playbackMissRecorder struct {
+	*httptest.ResponseRecorder
+	reason string
+}
+
+func (r *playbackMissRecorder) SetPlaybackMiss(reason string) { r.reason = reason }
+
+func TestPlaybackInfoMissReason(t *testing.T) {
+	for _, allowed := range []bool{false, true} {
+		handles := &storedVariantHandles{variantHandles: newVariantHandles(5, "rel-2160")}
+		inst := mountStoredVariants(t, handles, frontendtest.Sessions{}, allowed)
+		r := httptest.NewRequest("POST", "/Items/"+ids.RatingKeyGUID(5)+"/PlaybackInfo", strings.NewReader(`{"MediaSourceId":"deadbeef","IsPlayback":true}`))
+		r.Header.Set("X-Emby-Token", "grant")
+		w := &playbackMissRecorder{ResponseRecorder: httptest.NewRecorder()}
+		inst.Handler().ServeHTTP(w, r)
+		want := "item"
+		if allowed {
+			want = "source length=8"
+		}
+		if w.Code != 404 || w.Body.String() != "404 page not found\n" || w.reason != want {
+			t.Fatalf("allowed=%v status=%d reason=%q", allowed, w.Code, w.reason)
+		}
+	}
+}

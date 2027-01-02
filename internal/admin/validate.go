@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"path/filepath"
@@ -343,6 +344,10 @@ func (v *validator) checkLiveTV(cfg config.Config) {
 
 func (v *validator) checkPosters(cfg config.Config) {
 	if err := cfg.Posters.Validate(); err != nil {
+		if field := (*config.PosterFieldError)(nil); errors.As(err, &field) {
+			v.add("posters."+field.Field, "%s", field.Message)
+			return
+		}
 		v.add("posters", "%s", err.Error())
 	}
 }
@@ -871,6 +876,11 @@ func (v *validator) checkDownloads(cfg config.Config) {
 func (v *validator) checkStreamRetention(cfg config.Config) {
 	if cfg.Server.MediaDelivery != "" {
 		v.oneOf("server.mediaDelivery", cfg.Server.MediaDelivery, config.DeliveryRelay, config.DeliveryAuto, config.DeliveryRedirect)
+	}
+	for kind, mode := range cfg.Server.MediaDeliveryProviders {
+		field := "server.mediaDeliveryProviders." + kind
+		v.oneOf(field, kind, config.DebridKinds...)
+		v.oneOf(field, mode, config.DeliveryRelay, config.DeliveryAuto, config.DeliveryRedirect)
 	}
 	if n := cfg.Server.PausedStreamMinutes; n != 0 && (n < 2 || n > 1440) {
 		v.add("server.pausedStreamMinutes", "must be 0 (default) or between 2 and 1440")

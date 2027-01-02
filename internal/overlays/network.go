@@ -114,7 +114,7 @@ func (e *PosterElements) loadNetwork(ctx context.Context, s *Service, t *core.Ti
 		raw, _, err = s.metadataImage(ctx, t, path, 500)
 	}
 	if err != nil {
-		kitimages.MarkNoStore(ctx)
+		kitimages.MarkProvisional(ctx)
 		return
 	}
 	if !validClearlogo(raw) {

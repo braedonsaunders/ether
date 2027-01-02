@@ -2,17 +2,36 @@ package safefetch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/egress"
 	"golang.org/x/net/idna"
 )
 
 type proxyDNSOriginKey struct{}
+type playbackProxyDNSKey struct{}
+type localPlaybackResponseKey struct{}
+
+// LocalPlaybackResponse reports that the playback response used a direct,
+// trusted route whose validated addresses were all local.
+func LocalPlaybackResponse(res *http.Response) bool {
+	return res != nil && res.Request != nil && res.Request.Context().Value(localPlaybackResponseKey{}) == true
+}
+
+// WithPlaybackProxyDNS lets an explicitly configured outbound proxy resolve
+// an owner-approved public start, or a public playback hostname that the
+// system resolver could not look up. Local answers on the latter path still
+// go through validation and IP pinning.
+func WithPlaybackProxyDNS(ctx context.Context, approvedStart bool) context.Context {
+	return context.WithValue(ctx, playbackProxyDNSKey{}, approvedStart)
+}
 
 // WithProxyDNSOrigin grants proxy resolution at the origin of a URL issued
 // by a trusted provider. It does not make that origin trusted for direct dials.
@@ -55,7 +74,50 @@ func privateIPLiteral(host string) bool {
 func isLocalDNSName(host string) bool {
 	return host == "localhost" || strings.HasSuffix(host, ".localhost") ||
 		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".lan") || strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".home") || strings.HasSuffix(host, ".localdomain") ||
 		host == "home.arpa" || strings.HasSuffix(host, ".home.arpa")
+}
+
+// ownerLookupLimit bounds the lookup of an owner's address before the proxy
+// gets its name.
+const ownerLookupLimit = 2 * time.Second
+
+// lookupOwnerAddress resolves a host the owner entered. final reports that the
+// answer stands: the proxy may not be asked by name, or the name is one only
+// the owner's own network can know.
+func (g *Guard) lookupOwnerAddress(ctx context.Context, host string, allowLoopback, byName bool) (ips []netip.Addr, final bool, err error) {
+	final = !byName
+	name := strings.TrimSuffix(strings.ToLower(host), ".")
+	if _, notIP := netip.ParseAddr(name); notIP != nil {
+		final = final || !strings.Contains(name, ".") || isLocalDNSName(name)
+	}
+	if !final {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, ownerLookupLimit)
+		defer cancel()
+	}
+	ips, err = g.resolveValidatedIPs(ctx, host, true, allowLoopback)
+	var refused *BlockedAddressError
+	if !final && (slices.ContainsFunc(ips, sinkholeIP) || errors.As(err, &refused) && sinkholeIP(refused.Addr)) {
+		return nil, false, fmt.Errorf("%s is blocked by the local DNS", host)
+	}
+	return ips, final, err
+}
+
+// sinkholeIP reports what a DNS blocker answers for a name it hides.
+func sinkholeIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsUnspecified() || ip.IsLoopback()
+}
+
+func publicOnly(ips []netip.Addr) []netip.Addr {
+	var public []netip.Addr
+	for _, ip := range ips {
+		if IsPublicIP(ip) {
+			public = append(public, ip)
+		}
+	}
+	return public
 }
 
 func validateProxyDestination(u *url.URL) error {
@@ -68,8 +130,7 @@ func validateProxyDestination(u *url.URL) error {
 	}
 	ascii, err := idna.Lookup.ToASCII(host)
 	ascii = strings.TrimSuffix(strings.ToLower(ascii), ".")
-	_, suffix, dotted := strings.Cut(ascii, ".")
-	if err == nil && dotted && suffix != "" && !isLocalDNSName(ascii) {
+	if err == nil && strings.Contains(ascii, ".") && validDNSName(ascii) && !isLocalDNSName(ascii) {
 		// Prevent alternate IP spellings such as abbreviated IPv4.
 		tld := ascii[strings.LastIndexByte(ascii, '.')+1:]
 		if tld != "" && tld[0] >= 'a' && tld[0] <= 'z' {
@@ -86,7 +147,7 @@ func (p policyTransport) roundTripWithProxyDNS(req *http.Request, proxy *url.URL
 		}
 		return nil, err
 	}
-	dec := &routeDecision{trusted: p.trusted, proxy: proxy, host: req.URL.Hostname()}
+	dec := &routeDecision{trusted: p.trusted, proxy: proxy, host: req.URL.Hostname(), port: urlDefaultPort(req.URL)}
 	bound := req.Clone(context.WithValue(req.Context(), routeDecisionKey{}, dec))
 	// net/http uses Request.Host for the HTTP proxy request URI. Bind that
 	// field to the same hostname checked above so it cannot select a second

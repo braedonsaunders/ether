@@ -89,7 +89,7 @@ type DiscoverParams struct {
 	ReleaseDateLTE       string
 	FirstAirGTE          string
 	FirstAirLTE          string
-	IncludeAdult         bool
+	IncludeSoftcore      bool // porn (include_adult) is never asked for
 	WithOriginalLanguage string
 	Region               string
 	Extra                url.Values // merged last
@@ -108,11 +108,6 @@ func (p DiscoverParams) values(tv bool) url.Values {
 	}
 	if p.WithGenres != "" {
 		q.Set("with_genres", p.WithGenres)
-	}
-	if p.IncludeAdult {
-		q.Set("include_adult", "true")
-	} else {
-		q.Set("include_adult", "false")
 	}
 	if p.WithOriginalLanguage != "" {
 		q.Set("with_original_language", p.WithOriginalLanguage)
@@ -153,6 +148,8 @@ func (p DiscoverParams) values(tv bool) url.Values {
 			q.Add(k, v)
 		}
 	}
+	q.Set("include_adult", "false")
+	q.Set("include_softcore", strconv.FormatBool(p.IncludeSoftcore))
 	return pageQ(q, p.Page)
 }
 
@@ -173,14 +170,25 @@ func (c *Client) DiscoverTV(ctx context.Context, p DiscoverParams) (*Paged[TVSho
 // MovieDetails fetches full movie details.
 func (c *Client) MovieDetails(ctx context.Context, id int64) (*MovieDetails, error) {
 	includeLang := c.defaultImageLanguages()
-	q := values("append_to_response", "credits,release_dates,external_ids,images,keywords,alternative_titles,translations,similar,recommendations", "include_image_language", includeLang)
+	q := values("append_to_response", movieDetailParts, "include_image_language", includeLang)
 	var out MovieDetails
 	path := fmt.Sprintf("/movie/%d", id)
 	err := c.getJSON(ctx, path, q, &out)
+	out.noteProviders()
 	if err == nil && out.Images != nil {
 		c.seedArtworkVariants(ctx, path, includeLang, out.Images)
 	}
 	return &out, err
+}
+
+// movieDetailParts are the parts of a movie's details that come in one answer.
+const movieDetailParts = "credits,release_dates,external_ids,images,keywords,alternative_titles,translations,similar,recommendations,watch/providers"
+
+func (d *MovieDetails) noteProviders() {
+	if d.ReleaseDates != nil {
+		d.ReleaseDates.Listed = d.WatchProviders.listed()
+	}
+	d.WatchProviders = nil
 }
 
 // MovieReleaseDates fetches only a movie's release dates and certifications
@@ -301,7 +309,7 @@ func (c *Client) SearchMoviesByYear(ctx context.Context, query string, page, yea
 
 func (c *Client) SearchMoviesInLanguage(ctx context.Context, query string, page, year int, lang string) (*Paged[Movie], error) {
 
-	q := pageQ(values("query", query, "include_adult", "false"), page)
+	q := pageQ(values("query", query, "include_adult", "false", "include_softcore", "true"), page)
 	if lang != "" {
 		q.Set("language", lang)
 	}
@@ -323,7 +331,7 @@ func (c *Client) SearchTVByYear(ctx context.Context, query string, page, year in
 
 func (c *Client) SearchTVInLanguage(ctx context.Context, query string, page, year int, lang string) (*Paged[TVShow], error) {
 
-	q := pageQ(values("query", query, "include_adult", "false"), page)
+	q := pageQ(values("query", query, "include_adult", "false", "include_softcore", "true"), page)
 	if lang != "" {
 		q.Set("language", lang)
 	}
@@ -335,7 +343,7 @@ func (c *Client) SearchTVInLanguage(ctx context.Context, query string, page, yea
 	return &out, err
 }
 func (c *Client) SearchMulti(ctx context.Context, query string, page int) (*Paged[MultiResult], error) {
-	q := pageQ(values("query", query, "include_adult", "false"), page)
+	q := pageQ(values("query", query, "include_adult", "false", "include_softcore", "true"), page)
 	var out Paged[MultiResult]
 	err := c.getJSON(ctx, "/search/multi", q, &out)
 	return &out, err
@@ -425,10 +433,11 @@ func cloneValues(q url.Values) url.Values {
 // that must verify current release dates. They never serve a stale response.
 func (c *Client) MovieDetailsFresh(ctx context.Context, id int64) (*MovieDetails, error) {
 	includeLang := c.defaultImageLanguages()
-	q := values("append_to_response", "credits,release_dates,external_ids,images,keywords,alternative_titles,translations,similar,recommendations", "include_image_language", includeLang)
+	q := values("append_to_response", movieDetailParts, "include_image_language", includeLang)
 	var out MovieDetails
 	path := fmt.Sprintf("/movie/%d", id)
 	err := c.getFreshJSON(ctx, path, q, &out)
+	out.noteProviders()
 	if err == nil && out.Images != nil {
 		c.seedArtworkVariants(ctx, path, includeLang, out.Images)
 	}

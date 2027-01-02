@@ -68,7 +68,8 @@ func (s *Service) tuneSourceGOP(ss *session) time.Duration {
 	if tap.ts == nil {
 		return 0
 	}
-	return tap.ts.maxGap
+	// maxGap starts over with every report to the source's history.
+	return max(tap.ts.maxGap, tap.ts.cadence())
 }
 
 func sameTuneStreams(cached, fresh *core.MediaInfo) bool {
@@ -90,7 +91,7 @@ func sameTuneStreams(cached, fresh *core.MediaInfo) bool {
 func (s *Service) startFromTuneFacts(ctx, probeCtx context.Context, ss *session, facts *tuneFacts, deferSilent bool) (bool, error) {
 	g := s.sessionGrant(ss)
 	dec, _, steady := s.relayPlan(ss, facts.Info)
-	if g == nil || g.login != nil || g.policy.pluginID != "" || steady {
+	if g == nil || g.login.pooled() || g.policy.pluginID != "" || steady {
 		return false, nil
 	}
 	check := &session{

@@ -1,3 +1,4 @@
+import { ChannelExceptions } from "./ChannelTidy";
 import { ConsoleAvatar } from "../../components/ConsoleImage";
 import { ProgrammingEditor } from "./ProgrammingEditor";
 import { programmeArtwork } from "./model";
@@ -185,6 +186,7 @@ function useChannelPicture(channelId: string): ChannelUsage | undefined {
 }
 
 export function ChannelStudio({
+  onTidySaved,
   draft,
   onChange,
   isNew,
@@ -199,6 +201,7 @@ export function ChannelStudio({
   onDelete,
   onMapGuide,
 }: {
+  onTidySaved?: () => void;
   draft: StudioDraft;
   onChange: (d: StudioDraft) => void;
   isNew: boolean;
@@ -219,6 +222,7 @@ export function ChannelStudio({
   const virtual = c.kind === "virtual";
   const picture = useChannelPicture(!isNew && virtual && c.enabled ? c.id : "");
   const [tab, setTab] = useState(virtual ? "programming" : "stream");
+  const previewStop = useRef<(() => Promise<void>) | null>(null);
   const [watching, setWatching] = useState(false);
   const [selectedElement, setSelectedElement] = useState<
     (TimelineElement & { timezone: string }) | null
@@ -342,6 +346,7 @@ export function ChannelStudio({
     <div className="@container min-w-0 pb-10">
       {watching && c.id ? (
         <LivePreview
+          previewStop={previewStop}
           channel={c}
           viewer={c.personal ? viewer : undefined}
           onClose={() => setWatching(false)}
@@ -442,6 +447,9 @@ export function ChannelStudio({
                       : t("No listings for this channel yet. Map a guide channel on the Guide tab.")
                     : t("Live stream")}
               </p>
+            )}
+            {!virtual && !isNew && onTidySaved && (
+              <ChannelExceptions key={c.id} channel={c} dirty={dirty} onSaved={onTidySaved} />
             )}
             {picture?.pictureHeight ? (
               <p className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-sm text-fg-muted">
@@ -1080,7 +1088,7 @@ function StreamSources({
                   menuClassName="w-64"
                 />
               ) : null}
-              <div className="flex w-full min-w-0 flex-1 items-center gap-2 sm:w-auto sm:min-w-[18rem]">
+              <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto sm:min-w-[18rem] sm:flex-1">
                 <Input
                   value={x.url}
                   onChange={(e) => update(i, { url: e.currentTarget.value })}
@@ -1121,11 +1129,50 @@ function StreamSources({
                   </>
                 ) : null}
               </div>
+              <PlaybackSample sample={status.get(x.id)?.sample} />
             </div>
           );
         }}
       />
     </section>
+  );
+}
+
+function PlaybackSample({ sample: m }: { sample?: SourceStatus["sample"] }) {
+  if (!m) return <span className="w-full text-xs text-fg-muted">{t("Not measured")}</span>;
+  const when = new Date(m.at);
+  const audio = m.audio
+    ? [m.audio.toUpperCase(), m.channels && tn(m.channels, "{count} channel", "{count} channels")]
+        .filter(Boolean)
+        .join(" · ")
+    : t("Sound: not heard in the sample");
+  return (
+    <div className="w-full min-w-0 space-y-2 border-t border-border pt-2 text-xs text-fg-muted">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <span className="font-medium text-fg">
+          {m.width} × {m.height} · {t("{rate} fps", { rate: String(m.rate) })} ·{" "}
+          {m.video.toUpperCase()}
+        </span>
+        <span>{audio}</span>
+        <time className="ml-auto" dateTime={m.at} title={when.toLocaleString(getLocale())}>
+          {t("played {when}", { when: relativeTime(m.at) })}
+        </time>
+      </div>
+      {m.previous && m.station && m.changed && (
+        <div className="break-words rounded-lg bg-warning/10 px-3 py-2 text-warning">
+          {t("Station name changed: {previous} → {station}, {date}", {
+            previous: m.previous,
+            station: m.station,
+            date: new Date(m.changed)
+              .toLocaleDateString(getLocale() === "en" ? "en-GB" : getLocale(), {
+                day: "numeric",
+                month: "short",
+              })
+              .replaceAll(" ", "\u00a0"),
+          })}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1165,7 +1212,6 @@ function SourceHealth({ status }: { status?: SourceStatus }) {
     learned?.formatChanges
       ? tn(learned.formatChanges, "{count} format change", "{count} format changes")
       : "",
-    learned?.startsConverted ? t("starts converted for a clean picture") : "",
   ]
     .filter(Boolean)
     .join(" · ");
@@ -1177,6 +1223,7 @@ function SourceHealth({ status }: { status?: SourceStatus }) {
         h.className,
       )}
     >
+      {status.first ? t("First choice") + " · " : ""}
       {h.label}
     </span>
   );

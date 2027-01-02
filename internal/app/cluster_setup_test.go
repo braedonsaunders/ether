@@ -72,6 +72,7 @@ func setupTestAppConfigured(t *testing.T, complete bool, opts Options, configure
 // setupTestAppIn opens the data directory dir, which may already hold a
 // database, as setupTestAppConfigured opens a new one.
 func setupTestAppIn(t *testing.T, dir string, complete bool, opts Options, configure func(*config.Config)) *App {
+	opts.searchInMemory = true // a search finds what the line before wrote
 	t.Helper()
 	cfg, err := config.Open(dir)
 	if err != nil {

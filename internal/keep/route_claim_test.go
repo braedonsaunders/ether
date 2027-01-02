@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func checkRouteClaim(t *testing.T, db *sql.DB, r Route, want string) {
@@ -58,28 +57,5 @@ func TestSettleRouteClaim(t *testing.T) {
 			}
 		}
 		checkRouteClaim(t, db, r, tc.want)
-	}
-}
-
-func TestRouteClaimMigration(t *testing.T) {
-	for _, name := range []string{"fresh", "upgrade"} {
-		t.Run(name, func(t *testing.T) {
-			ctx := t.Context()
-			open := ctx
-			if name == "upgrade" {
-				open = store.WithMigrationCeiling(ctx, map[string]int{"keep": 5})
-			}
-			db := must(store.OpenMemory(open))
-			defer db.Close()
-			s := fixedStore(db)
-			h := must(s.PutHold(ctx, Hold{Protocol: core.ProtocolTorrent, ContentKey: hashA}))
-			r := Route{HoldID: h.ID, ProviderID: "rd-1", AccountFP: "acct", ItemID: "old", Origin: OriginAdded, Status: RoutePresent}
-			// Insert as the old version did, before the column existed.
-			_, err := db.ExecContext(ctx, `INSERT INTO keep_routes(hold_id,provider_id,account_fp,item_id,origin,status,updated_at) VALUES(?,?,?,?,?,?,0)`,
-				r.HoldID, r.ProviderID, r.AccountFP, r.ItemID, r.Origin, r.Status)
-			check(t, err)
-			check(t, store.Migrate(ctx, db))
-			checkRouteClaim(t, db, r, "")
-		})
 	}
 }

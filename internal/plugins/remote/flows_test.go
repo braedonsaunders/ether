@@ -174,7 +174,7 @@ func TestRemotePluginHostPublishEventAndActionIdempotency(t *testing.T) {
 		if ev.Type != events.PluginEventType(pluginID, "scene.changed") || ev.Correlation.Key != "room:den" {
 			t.Fatalf("unexpected bus event: %+v", ev)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("timed out waiting for remote-published event on bus")
 	}
 

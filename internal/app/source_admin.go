@@ -144,7 +144,7 @@ func sourceState(state string) sourceadmin.Status {
 		return sourceadmin.Healthy
 	case "backoff":
 		return sourceadmin.Backoff
-	case "auth_failed", "failed":
+	case "auth_failed", "failed", "refused":
 		return sourceadmin.Failed
 	default:
 		return sourceadmin.Unknown

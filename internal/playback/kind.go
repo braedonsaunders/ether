@@ -126,10 +126,14 @@ checkExisting:
 			return nil, errors.New("playback: shutting down")
 		}
 	}
-	fk := flightKey{id: id, reuseID: reuseID, prefer: prefer, exact: exact, deferSupersession: deferSupersession, noVideoTranscode: caps.NoVideoTranscode, clientCopyOnly: core.ClientConversionDisabled(ctx), fullKindProbe: fullProbe, kindAllowStereo: in.Title.KindAllowStereo, kindStereoMode: stereoMode}
+	fk := flightKey{id: id, reuseID: reuseID, offerID: in.SourceID, prefer: prefer, exact: exact, deferSupersession: deferSupersession, noVideoTranscode: caps.NoVideoTranscode, clientCopyOnly: core.ClientConversionDisabled(ctx), fullKindProbe: fullProbe, kindAllowStereo: in.Title.KindAllowStereo, kindStereoMode: stereoMode}
 	m.admitForegroundWarmLocked(id)
 	f := m.flights[fk]
 	if f == nil {
+		if err := m.rememberedFailureLocked(ctx, fk, user, caps, true); err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
 		parent := context.WithoutCancel(ctx)
 		wctx, cancel := m.startupContext(parent, caps, true)
 		wctx, markPlay := core.WithExplicitPlayLatch(wctx)
@@ -323,7 +327,7 @@ func (m *Manager) openKindCandidateWatched(ctx context.Context, s *session, excl
 		g, err = m.kindSourceGeneration(ctx, s, res, src, fallback)
 		return g, res, false, err
 	}
-	attempt, progress, cancel := startupAttemptContext(ctx)
+	attempt, progress, cancel := startupAttemptContext(ctx, 0)
 	defer cancel()
 	g, err = m.kindSourceGeneration(attempt, s, res, src, fallback)
 	timeout, expired := progress.timeout(attempt)
@@ -346,7 +350,7 @@ func (m *Manager) kindSourceGeneration(ctx context.Context, s *session, res *cor
 		_ = src.Close()
 		return nil, err
 	}
-	if m.titleReleaseRejected(ctx, s.ident.key, rel) {
+	if m.releaseRejected(ctx, s, rel) {
 		_ = src.Close()
 		return nil, core.ErrReleaseRejected
 	}

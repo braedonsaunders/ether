@@ -54,9 +54,6 @@ func TestFailedLiveRedetectionPreservesLiveCaches(t *testing.T) {
 	if !ok || decode0 == nil {
 		t.Fatalf("initial state missing decodeProbeCache: %T", st0.feat.decode)
 	}
-	if st0.vaapiSpeed == nil {
-		t.Fatal("initial VA-API state missing vaapiSpeedCache")
-	}
 
 	// Idle path: failed live detection keeps previous caches alive.
 	badFFmpeg := filepath.Join(t.TempDir(), "does-not-exist-ffmpeg")
@@ -73,9 +70,6 @@ func TestFailedLiveRedetectionPreservesLiveCaches(t *testing.T) {
 	})
 
 	st1 := m.hardware()
-	if st1.vaapiSpeed == nil || st1.vaapiSpeed.ctx.Err() != nil {
-		t.Fatalf("live vaapiSpeed cache closed after failed re-detection: err=%v", st1.vaapiSpeed.ctx.Err())
-	}
 	decode1, _ := st1.feat.decode.(*decodeProbeCache)
 	if decode1 == nil || decode1.ctx.Err() != nil {
 		t.Fatalf("live decodeProbeCache closed after failed re-detection: err=%v", decode1.ctx.Err())
@@ -116,9 +110,6 @@ func TestFailedLiveRedetectionPreservesLiveCaches(t *testing.T) {
 	})
 
 	st2 := m.hardware()
-	if st2.vaapiSpeed == nil || st2.vaapiSpeed.ctx.Err() != nil {
-		t.Fatalf("live vaapiSpeed cache closed after retired drain: err=%v", st2.vaapiSpeed.ctx.Err())
-	}
 	decode2, _ := st2.feat.decode.(*decodeProbeCache)
 	if decode2 == nil || decode2.ctx.Err() != nil {
 		t.Fatalf("live decodeProbeCache closed after retired drain: err=%v", decode2.ctx.Err())
@@ -323,8 +314,8 @@ func TestLiveHardwareSwapDoesNotCloseOldCachesDuringInFlightSessionStart(t *test
 
 	st0 := m.hardware()
 	decode0, _ := st0.feat.decode.(*decodeProbeCache)
-	if st0.vaapiSpeed == nil || decode0 == nil {
-		t.Fatal("expected initial vaapiSpeed and decodeProbeCache")
+	if decode0 == nil {
+		t.Fatal("expected an initial decodeProbeCache")
 	}
 
 	// Simulate StartHLS reserving an encoderLifetime before m.sessions[id] is
@@ -353,9 +344,6 @@ func TestLiveHardwareSwapDoesNotCloseOldCachesDuringInFlightSessionStart(t *test
 		return !m.Capability().Testing && m.HWAccel().Device == dev2
 	})
 
-	if st0.vaapiSpeed.ctx.Err() != nil {
-		t.Fatalf("old vaapiSpeed closed while encoderLifetime is in flight: %v", st0.vaapiSpeed.ctx.Err())
-	}
 	if decode0.ctx.Err() != nil {
 		t.Fatalf("old decodeProbeCache closed while encoderLifetime is in flight: %v", decode0.ctx.Err())
 	}
@@ -368,7 +356,7 @@ func TestLiveHardwareSwapDoesNotCloseOldCachesDuringInFlightSessionStart(t *test
 		t.Fatal("timed out waiting for encoderLifetime retirement")
 	}
 	waitFor(t, "old hardware caches closed after encoderLifetime retires", func() bool {
-		return st0.vaapiSpeed.ctx.Err() != nil && decode0.ctx.Err() != nil
+		return decode0.ctx.Err() != nil
 	})
 }
 

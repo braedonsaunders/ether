@@ -154,6 +154,40 @@ func adultKeywordsExistsSQL(keyExpr string) string {
 		` OR (SELECT COUNT(DISTINCT LOWER(ak.keyword)) FROM catalog_keywords ak WHERE ak.key=` + keyExpr + ` AND LOWER(ak.keyword) IN (` + leaningAdultSQLList + `))>=2)`
 }
 
+const adultKeywordsProbe = "(EXISTS (SELECT 1 FROM catalog_keywords ak WHERE ak.key="
+
+// adultKeySetSQL finds the titles of adultKeywordsExistsSQL from the index of the
+// lowered keywords, once for the whole question.
+func adultKeySetSQL(keyExpr string) string {
+	return `(` + keyExpr + ` IN (SELECT ak.key FROM catalog_keywords ak WHERE LOWER(ak.keyword) IN (` + strongAdultSQLList + `)` +
+		` UNION ALL SELECT ak.key FROM catalog_keywords ak WHERE LOWER(ak.keyword) IN (` + leaningAdultSQLList + `)` +
+		` GROUP BY ak.key HAVING COUNT(DISTINCT LOWER(ak.keyword))>=2))`
+}
+
+// forManyTitles is where for a question that reads very many titles, as a total
+// or a facet does. The keywords of an adult title are probed twice for every
+// title without a rating, which is most of what a total costs a viewer with
+// limits. There they are collected once: a few thousand keys.
+func forManyTitles(where string) string {
+	var out strings.Builder
+	for {
+		before, rest, found := strings.Cut(where, adultKeywordsProbe)
+		out.WriteString(before)
+		if !found {
+			return out.String()
+		}
+		key, _, _ := strings.Cut(rest, " AND ")
+		probe := strings.TrimPrefix(adultKeywordsExistsSQL(key), adultKeywordsProbe)
+		if after, same := strings.CutPrefix(rest, probe); same {
+			out.WriteString(adultKeySetSQL(key))
+			where = after
+		} else {
+			out.WriteString(adultKeywordsProbe)
+			where = rest
+		}
+	}
+}
+
 // sqlBlockUncertifiedAdult excludes uncertified adult/soft-core titles
 // (persisted 'XXX' or pre-refresh uncertified adult-keyword rows) whenever a
 // viewer has any content-rating filter active.
@@ -161,55 +195,6 @@ func sqlBlockUncertifiedAdult(titleAlias string) string {
 	return titleAlias + `.enforcement_rating<>'` + contentrating.UncertifiedAdult + `' AND ` +
 		titleAlias + `.content_rating_rank<>` + strconv.Itoa(uncertifiedAdultRank) + ` AND NOT (` +
 		titleAlias + `.content_rating_rank=0 AND ` + titleAlias + `.enforcement_rating='' AND ` + adultKeywordsExistsSQL(titleAlias+`.key`) + `)`
-}
-
-// sqlMatchRatings builds a SQL predicate matching values (PlexShare or browse
-// ContentRatings / ExcludeContentRatings) against ratingExpr (normalized
-// lowercase trimmed content_rating) and rankExpr (content_rating_rank).
-// Foreign certifications and display-unrated enforcement overrides match their
-// mapped US enforcement band without conflating US MPAA ("PG") and US TV ("TV-PG").
-func sqlMatchRatings(ratingExpr, rankExpr string, values []string) (string, []any) {
-	unratedExpr := `(` + ratingExpr + `='' OR REPLACE(REPLACE(REPLACE(REPLACE(` + ratingExpr + `,' ',''),'-',''),'_',''),'.','') IN ('nr','notrated','unrated'))`
-	var parts []string
-	var vals []any
-	for _, value := range values {
-		v := strings.TrimSpace(value)
-		if strings.EqualFold(v, "NR") || strings.EqualFold(v, "None") {
-			parts = append(parts, `(`+unratedExpr+` AND `+rankExpr+`=0)`)
-			continue
-		}
-		low := strings.ToLower(v)
-		clause := ratingExpr + `=?`
-		vals = append(vals, low)
-		if contentrating.Parse(v).Country == "US" {
-			if lvl := contentrating.EnforceLevelOf(v); lvl != contentrating.Unrated {
-				if strings.EqualFold(v, "TV-MA") {
-					// US TV Parental Guidelines top out at TV-MA (no NC-17 tier),
-					// so foreign 18+/19 TV certifications also match TV-MA.
-					clause = `(` + clause + ` OR ((` + ratingExpr + ` LIKE '%/%' OR ` + unratedExpr + `) AND ` + rankExpr + ` IN (?,?))`
-					vals = append(vals, int(contentrating.Mature), int(contentrating.Adult))
-					overrides := append([]string(nil), contentrating.OverrideLabelsForLevel(contentrating.Mature)...)
-					overrides = append(overrides, contentrating.OverrideLabelsForLevel(contentrating.Adult)...)
-					if len(overrides) > 0 {
-						clause += ` OR ` + ratingExpr + ` IN (` + sqlQuotedStrings(overrides) + `)`
-					}
-					clause += `)`
-				} else {
-					clause = `(` + clause + ` OR ((` + ratingExpr + ` LIKE '%/%' OR ` + unratedExpr + `) AND ` + rankExpr + `=?)`
-					vals = append(vals, int(lvl))
-					if overrides := contentrating.OverrideLabelsForLevel(lvl); len(overrides) > 0 {
-						clause += ` OR ` + ratingExpr + ` IN (` + sqlQuotedStrings(overrides) + `)`
-					}
-					clause += `)`
-				}
-			}
-		}
-		parts = append(parts, clause)
-	}
-	if len(parts) == 0 {
-		return "1=0", nil
-	}
-	return "(" + strings.Join(parts, " OR ") + ")", vals
 }
 
 // Changing the numbering requires a new scale migration that converts the
@@ -497,7 +482,12 @@ func (c *Catalog) storeRating(ctx context.Context, key core.RatingKey, show bool
 	certsJSON := encodeCertifications(certs)
 	enfExpr := `?`
 	if enf == "" {
-		enfExpr = `CASE WHEN catalog_titles.enforcement_rating='` + contentrating.UncertifiedAdult + `' OR catalog_titles.adult<>0 OR (` + adultKeywordsExistsSQL("catalog_titles.key") + `) THEN '` + contentrating.UncertifiedAdult + `' ELSE '' END`
+		// A softcore classification affects visibility only.
+		hard := " OR catalog_titles.adult<>0"
+		if c.mark(key).raw == "softcore" {
+			hard = ""
+		}
+		enfExpr = `CASE WHEN catalog_titles.enforcement_rating='` + contentrating.UncertifiedAdult + `'` + hard + ` OR (` + adultKeywordsExistsSQL("catalog_titles.key") + `) THEN '` + contentrating.UncertifiedAdult + `' ELSE '' END`
 	}
 	rankExpr := `?`
 	if enf == "" {

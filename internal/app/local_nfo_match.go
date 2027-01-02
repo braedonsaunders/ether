@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/tmdb"
@@ -71,13 +72,13 @@ func (a *App) localNFOMatch(ctx context.Context, r io.Reader, kind string, showI
 	if kind != string(typ) && !(kind == "file" && (typ == core.TypeMovie || typ == core.TypeEpisode)) {
 		return nil, nil
 	}
-	ctx = tmdb.Background(ctx)
+	ctx = catalog.Keeping(tmdb.Background(ctx))
 	for _, id := range localNFOIDs(nfo) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		title := a.localNFOTitle(ctx, id, typ, nfo, showID)
-		if title == nil || title.Type != typ || title.Adult || title.ManualType != "" {
+		if title == nil || title.Type != typ || a.catalog.Refused(ctx, title) || title.ManualType != "" {
 			continue
 		}
 		switch typ {

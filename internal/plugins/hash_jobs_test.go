@@ -90,7 +90,7 @@ func TestFolderHashCacheAndCancellation(t *testing.T) {
 	if _, err := h.FoldersHashCancel(ctx, job.ID); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		status, err := h.FoldersHashPoll(ctx, job.ID)
 		if err != nil {

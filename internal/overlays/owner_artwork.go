@@ -136,7 +136,7 @@ func (s *Service) orderedStudioPoster(ctx context.Context, source studioPosterSo
 		textless = func(ctx context.Context) string {
 			art := s.resolveArtwork(ctx, u, t, cfg, lang, true, artworkTargetPoster)
 			if art.PosterTextless {
-				logo = s.loadClearlogo(ctx, t)
+				logo = s.loadClearlogo(ctx, t, art.Logos, lang, width)
 				if len(logo) != 0 || cfg.wantsStudioTitle(t) {
 					return art.Poster
 				}
@@ -199,9 +199,8 @@ func studioTitleTreatment(cfg Settings, t *core.Title, textless bool, hasLogo bo
 	}
 	if cfg.usesLandscapeLook() && !keepShade {
 		canvas := *cfg.Canvas
-		look := *canvas.LandscapeLook
-		look.Shade = "off"
-		canvas.LandscapeLook = &look
+		canvas.LandscapeLook = canvas.LandscapeLook.Clone()
+		canvas.LandscapeLook.Shade, canvas.LandscapeLook.TopShade = "off", ""
 		cfg.Canvas = &canvas
 	}
 	return cfg, ""

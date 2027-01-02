@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -192,20 +193,7 @@ func (f follows) earliest(ctx context.Context) (next time.Time, ok bool, err err
 
 // due lists up to limit shows whose check is due at now, oldest first.
 func (f follows) due(ctx context.Context, now time.Time, limit int) ([]core.RatingKey, error) {
-	rows, err := f.db.QueryContext(ctx, `SELECT show_key FROM calendar_follow WHERE next_check<=? ORDER BY next_check,show_key LIMIT ?`, now.Unix(), limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []core.RatingKey
-	for rows.Next() {
-		var k core.RatingKey
-		if err := rows.Scan(&k); err != nil {
-			return nil, err
-		}
-		out = append(out, k)
-	}
-	return out, rows.Err()
+	return rowset.Values[core.RatingKey](f.db.QueryContext(ctx, `SELECT show_key FROM calendar_follow WHERE next_check<=? ORDER BY next_check,show_key LIMIT ?`, now.Unix(), limit))
 }
 
 // followedSQL is true while someone follows show ?: watch activity on one of

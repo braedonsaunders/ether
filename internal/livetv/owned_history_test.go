@@ -114,50 +114,45 @@ func TestRelayHandOffToSteadySplicesOneStream(t *testing.T) {
 	}
 }
 
-// A source whose history shows damage or keyframe gaps starts its Direct
-// relay re-encoded, and the owner sees why; a clean source stays copy.
-func TestHistoryStartsDamagedSourceReencoded(t *testing.T) {
-	tc := &decisionTranscoder{}
-	s := testService(t, Options{Transcoder: tc})
-	if _, err := s.SaveChannel(t.Context(), testChannel()); err != nil {
-		t.Fatal(err)
-	}
-	s.ReconcileEnabled()
-	src := StreamSource{ID: "src", URL: "http://127.0.0.1:1/live.ts", Enabled: true}
-	ss := &session{info: SessionInfo{ID: "h", Channel: Channel{ID: "c", Kind: "iptv"}}, inputSource: src}
+// What went wrong in an earlier start converts no later one. The owner still sees it.
+func TestHistoryConvertsNoStart(t *testing.T) {
 	info := core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Index: 0, Type: "video", Codec: "h264", Width: 1280, Height: 720}, {Index: 1, Type: "audio", Codec: "aac", Channels: 2, Default: true}}}
-	copyDec := core.Decision{Kind: core.DecisionRemux, Container: "mpegts", VideoCopy: true, AudioCopy: true}
-	if dec, ev := s.historyDecision(ss, info, copyDec, relaySegment); ev != "" || !dec.VideoCopy || s.learnedHealth("c", src) != nil {
-		t.Fatalf("clean source left copy: %q %+v", ev, dec)
-	}
-	s.noteSourceEvidence("c", src, SourceEvidence{Media: time.Minute, DamageEvents: 1})
-	dec, ev := s.historyDecision(ss, info, copyDec, relaySegment)
-	if ev != "damage" || dec.VideoCopy {
-		t.Fatalf("damaged source: evidence %q, video copy %v", ev, dec.VideoCopy)
-	}
-	if l := s.learnedHealth("c", src); l == nil || !l.Damage || !l.StartsConverted {
-		t.Fatalf("owner status lacks the learned damage: %+v", l)
-	}
-	if !s.steadyAllowed(ss) {
-		t.Fatal("Automatic relay cannot hand off to Steady")
-	}
-	ss.copyFirst = true
-	if dec, evidence := s.historyDecision(ss, info, copyDec, relaySegment); evidence != "" || !dec.VideoCopy {
-		t.Fatalf("learned damage overrode Copy-first: %q %+v", evidence, dec)
-	}
-	if s.steadyAllowed(ss) {
-		t.Fatal("Copy-first relay can hand off to Steady")
-	}
-	ss.copyFirst = false
-
-	gop := StreamSource{ID: "gop", URL: "http://127.0.0.1:1/gop.ts", Enabled: true}
-	ss.inputSource = gop
-	s.noteSourceEvidence("c", gop, SourceEvidence{Media: time.Minute, KeyframeGap: 10 * time.Second})
-	if _, ev := s.historyDecision(ss, info, copyDec, relaySegment); ev != "keyframe" {
-		t.Fatalf("long-GOP source: evidence %q", ev)
-	}
-	if l := s.learnedHealth("c", gop); l == nil || !l.LongGOP || l.Damage {
-		t.Fatalf("owner status for the long-GOP source: %+v", l)
+	for _, tc := range []struct {
+		name     string
+		evidence SourceEvidence
+		product  string
+		converts bool
+	}{
+		{name: "clean"},
+		{name: "one lost packet", evidence: SourceEvidence{DamageEvents: 1}},
+		{name: "torn all the time", evidence: SourceEvidence{DamageEvents: 5000}},
+		{name: "stalls and reconnects", evidence: SourceEvidence{Stalls: 9, Reconnects: 9}},
+		{name: "another format", evidence: SourceEvidence{FormatChanges: 3}},
+		{name: "a full picture every 6 s", evidence: SourceEvidence{KeyframeGap: 6 * time.Second}},
+		{name: "a full picture every 11.5 s", evidence: SourceEvidence{KeyframeGap: 11500 * time.Millisecond}},
+		{name: "Plex Web can't open such pieces", evidence: SourceEvidence{KeyframeGap: 6 * time.Second}, product: "Plex Web", converts: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testService(t, Options{Transcoder: &decisionTranscoder{}})
+			c := testChannel()
+			c.Kind = "iptv"
+			src := StreamSource{ID: "src", URL: "http://127.0.0.1:1/live.ts", Enabled: true}
+			c.StreamSources = []StreamSource{src}
+			tc.evidence.Media = time.Minute
+			s.noteSourceEvidence(c.ID, src, tc.evidence)
+			ss := &session{info: SessionInfo{ID: "h", Channel: c}, caps: core.ClientCaps{Product: tc.product}, inputSource: src}
+			dec, _, _ := s.relayPlan(ss, info)
+			if dec.VideoCopy == tc.converts || s.preferSteadyAtTune(c, broadcastKey{channelID: c.ID}) {
+				t.Fatalf("copied %t, sent to the shared encoder %t", dec.VideoCopy, s.preferSteadyAtTune(c, broadcastKey{channelID: c.ID}))
+			}
+			ss.copyFirst = true
+			if dec, _, _ := s.relayPlan(ss, info); !dec.VideoCopy {
+				t.Fatal("copy first is converted")
+			}
+			if l := s.learnedHealth(c.ID, src); tc.evidence.DamageEvents > 0 && (l == nil || !l.Damage) {
+				t.Fatalf("the owner sees nothing of the damage: %+v", l)
+			}
+		})
 	}
 }
 
@@ -169,15 +164,10 @@ func TestVelaKeepsCopyForHealthyGOPAboveSegmentTarget(t *testing.T) {
 		caps: core.ClientCaps{Protocol: "vela"}, inputURL: src.URL, inputSource: src,
 	}
 	info := core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", Width: 3840, Height: 2160}}}
-	decision := core.Decision{Container: "fmp4", VideoCopy: true}
 	s.history.update("c", src, func(h *SourceHistory) {
 		h.TuneFacts = &tuneFacts{Key: tuneFactsKey(ss), Info: info, GOP: 2940 * time.Millisecond, At: s.o.Now()}
 	})
-	got, reason := s.historyDecision(ss, info, decision, relaySegment)
-	if !got.VideoCopy || got.Container != decision.Container || reason != "" {
-		t.Fatalf("healthy 2.94s GOP should stay in fMP4 copy: %+v (%q)", got, reason)
-	}
-	p := s.newRelayProducer(ss, info, ss.caps, got, relaySegment)
+	p := s.newRelayProducer(ss, info, ss.caps, core.Decision{Container: "fmp4", VideoCopy: true}, relaySegment)
 	if p.tl.targetFloor != 11*time.Second {
 		t.Fatalf("opening target = %v, want 11s", p.tl.targetFloor)
 	}

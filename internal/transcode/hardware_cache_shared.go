@@ -19,7 +19,6 @@ func (m *Manager) copyHardwareFacts(source *hardwareState) *hardwareState {
 		detector := hwDetector{runner: m.runner, ffmpeg: device.ffmpeg, goos: device.feat.goos, log: m.log}
 		st := m.makeHardwareState(context.Background(), detector, device.ffprobe, device.version, facts.Features.restore(), device.hw, nil, false, false, &facts)
 		st.doviTool = device.doviTool
-		copySharedToneSpeeds(st.vaapiSpeed, device.vaapiSpeed)
 		copies = append(copies, st)
 	}
 	st := copies[0]
@@ -35,7 +34,7 @@ func (m *Manager) watchHardwareSource(parent *Manager, current *hardwareState) {
 		defer close(m.hardwareSourceDone)
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
-		var verdicts, speeds uint64
+		var verdicts uint64
 		for {
 			select {
 			case <-m.stop:
@@ -43,12 +42,12 @@ func (m *Manager) watchHardwareSource(parent *Manager, current *hardwareState) {
 			case <-ticker.C:
 			}
 			source := parent.currentHardware()
-			nextVerdicts, nextSpeeds := parent.hardwareVerdictRevision.Load(), parent.hardwareSpeedRevision.Load()
+			nextVerdicts := parent.hardwareVerdictRevision.Load()
 			if source == current {
 				relaySharedObservations(m.currentHardware(), source)
-				if verdicts != nextVerdicts || speeds != nextSpeeds {
+				if verdicts != nextVerdicts {
 					copySharedMeasurements(m.currentHardware(), source)
-					verdicts, speeds = nextVerdicts, nextSpeeds
+					verdicts = nextVerdicts
 				}
 				continue
 			}
@@ -63,7 +62,7 @@ func (m *Manager) watchHardwareSource(parent *Manager, current *hardwareState) {
 			m.retired = append(m.retired, old)
 			m.mu.Unlock()
 			current = source
-			verdicts, speeds = nextVerdicts, nextSpeeds
+			verdicts = nextVerdicts
 			m.closeRetiredHardwareIfIdle()
 		}
 	}()
@@ -98,19 +97,6 @@ func relaySharedObservations(private, parent *hardwareState) {
 				toDecode.mu.Unlock()
 			}
 		}
-		if fromSpeed, toSpeed := device.vaapiSpeed, owner.vaapiSpeed; fromSpeed != nil && toSpeed != nil {
-			fromSpeed.mu.Lock()
-			observed := fromSpeed.observed
-			fromSpeed.observed = nil
-			fromSpeed.mu.Unlock()
-			if len(observed) != 0 {
-				toSpeed.mu.Lock()
-				for key := range observed {
-					toSpeed.observeLocked(key)
-				}
-				toSpeed.mu.Unlock()
-			}
-		}
 	}
 }
 
@@ -131,33 +117,5 @@ func copySharedMeasurements(target, source *hardwareState) {
 		to.mu.Lock()
 		to.restoreHardwareCache(cachedHardwareDevice{Decode: facts})
 		to.mu.Unlock()
-		copySharedToneSpeeds(dst[i].vaapiSpeed, src[i].vaapiSpeed)
 	}
-}
-
-func copySharedToneSpeeds(target, source *vaapiSpeedCache) {
-	if target == nil || source == nil {
-		return
-	}
-	source.mu.Lock()
-	results := make(map[vaapiSpeedKey]vaapiSpeedResult, len(source.runs))
-	for key, entry := range source.runs {
-		select {
-		case <-entry.done:
-			if result := entry.result; !result.incomplete && result.current(source.state()) {
-				result.restored = true
-				results[key] = result
-			}
-		default:
-		}
-	}
-	source.mu.Unlock()
-	target.mu.Lock()
-	clear(target.runs)
-	for key, result := range results {
-		done := make(chan struct{})
-		close(done)
-		target.runs[key] = &vaapiSpeedEntry{done: done, result: result}
-	}
-	target.mu.Unlock()
 }

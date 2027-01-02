@@ -19,7 +19,6 @@ import (
 // for each, which only the leader writes, by comparing what warns now with what
 // was there (DueAlerts, alertRow.after). A server that changes a warning wakes
 // the leader (needsMoved); nothing else has to know of alerts.
-const alertStep = 35
 
 const (
 	// alertEvery is how long a warning has to stand at least. All that is to be
@@ -35,12 +34,11 @@ const (
 	alertPage = 256
 )
 
-func init() {
-	// told 0: due_at is when to tell. told 1: due_at is when to forget a thing
-	// that went, null while it is there. ref is the title (titleRef), whose
-	// keep can end and come again meanwhile, the account, or the question of a list
-	// (listAsks) or of people (requestsAsk).
-	store.Register("keep", alertStep, `
+// told 0: due_at is when to tell. told 1: due_at is when to forget a thing
+// that went, null while it is there. ref is the title (titleRef), whose
+// keep can end and come again meanwhile, the account, or the question of a list
+// (listAsks) or of people (requestsAsk).
+const alertTables = `
 CREATE TABLE keep_alerts(
  kind TEXT NOT NULL,
  ref TEXT NOT NULL,
@@ -49,16 +47,14 @@ CREATE TABLE keep_alerts(
  PRIMARY KEY(kind,ref)
 );
 CREATE INDEX keep_alerts_due ON keep_alerts(due_at) WHERE due_at IS NOT NULL;
-ALTER TABLE keep_account_freezes ADD COLUMN again_at BIGINT;
-`)
-}
+`
 
 // frozenAgain notes, once a reading was tried, that nothing has ended a freeze of
 // its account that began at least one interval ago (again_at, the first such time),
 // whether the provider answered or not. The owner is told only then: a provider
 // that is away for an hour is no news.
 func (s *Store) frozenAgain(ctx context.Context, account string, now time.Time) error {
-	if ok, err := s.applied(ctx, "keep", alertStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	err := changed(s.db.ExecContext(ctx, `UPDATE keep_account_freezes SET again_at=? WHERE account_fp=? AND again_at IS NULL AND frozen_at<=?`, ms(now), account, ms(now.Add(-accountInterval))))
@@ -400,7 +396,7 @@ func (s *Store) listsAsk(ctx context.Context) (map[alertThing]*alertNow, error) 
 // NextAlert is when DueAlerts has something to do; zero for never. ErrPending
 // until an upgrade has built the table.
 func (s *Store) NextAlert(ctx context.Context) (time.Time, error) {
-	if ok, err := s.applied(ctx, "keep", alertStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return time.Time{}, cmp.Or(err, ErrPending)
 	}
 	var at sql.NullInt64

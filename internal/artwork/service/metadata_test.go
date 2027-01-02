@@ -239,6 +239,17 @@ func waitMetadata(t *testing.T, q *MetadataQueue) {
 	}
 }
 
+func TestArtworkMetadataRetriesProvisionalImage(t *testing.T) {
+	data := encodeSolidPNG(t, 8, 6, color.NRGBA{R: 255, A: 255})
+	q := MetadataQueue{read: func(ctx context.Context, _ frontend.ArtworkRequest, _ frontend.Image, _ frontend.ArtworkTransform) ([]byte, string, error) {
+		kitimages.MarkProvisional(ctx)
+		return data, "image/png", nil
+	}}
+	if _, err := q.hashImage(t.Context(), artworkMetadataJob{}); !errors.Is(err, errTemporaryArtwork) {
+		t.Errorf("hashImage error = %v, want a retry", err)
+	}
+}
+
 func TestArtworkMetadataPersistsBackoffAfterEvictionAndRestart(t *testing.T) {
 	db := store.OpenTest(t)
 	statsCtx, stats := store.WithQueryStats(context.Background())

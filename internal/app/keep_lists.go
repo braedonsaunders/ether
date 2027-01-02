@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
@@ -113,8 +114,19 @@ func (a *App) storedCollection(ctx context.Context, id int64) (keep.ListReading,
 	return keep.ListReading{Name: l.Name, Titles: l.Titles, Stamp: keep.ListStamp{l.Origin: mark}, Settled: !l.Partial, Longer: l.Longer, InOrder: l.InOrder, Gaps: l.Gaps, Here: l.ByHand}, nil
 }
 
-// markOfNow is the mark of what is each time as it is now.
-func markOfNow() string { return strconv.FormatInt(time.Now().UnixNano(), 10) }
+var lastMarkOfNow atomic.Int64
+
+// markOfNow is the mark of what is each time as it is now: the time, or one more than
+// the last mark if the clock has not moved on since.
+func markOfNow() string {
+	for {
+		last := lastMarkOfNow.Load()
+		mark := max(time.Now().UnixNano(), last+1)
+		if lastMarkOfNow.CompareAndSwap(last, mark) {
+			return strconv.FormatInt(mark, 10)
+		}
+	}
+}
 
 func (a *App) storedWatchlist(ctx context.Context, viewer int64) (keep.ListReading, error) {
 	l, err := a.watchlist.ReadStoredList(ctx, viewer)
@@ -135,7 +147,7 @@ func (a *App) storedWatchlist(ctx context.Context, viewer int64) (keep.ListReadi
 }
 
 // keptListNeeds is what is missing before a list can be switched on. A server that
-// knows keep.ShowStep knows lists, and takes what the feeds bring for seasons and for
+// knows keep.SchemaStep knows lists, and takes what the feeds bring for seasons and for
 // films. Without feeds a list would be searched for once and then forgotten.
 func (a *App) keptListNeeds(ctx context.Context) ([]keep.ListNeed, error) {
 	nodes, err := a.cluster.Nodes(ctx)
@@ -154,7 +166,7 @@ func listNeeds(nodes []cluster.Node, keepOn, monitor bool, feeds int, addsOn boo
 		missing = append(missing, keep.ListNeedKeep)
 	}
 	if !slices.ContainsFunc(nodes, func(n cluster.Node) bool { return n.Live }) ||
-		!nodesKnow(nodes, keep.ShowStep) {
+		!nodesKnow(nodes, keep.SchemaStep) {
 		missing = append(missing, keep.ListNeedServers)
 	}
 	if !monitor {
@@ -266,7 +278,7 @@ type keptLooks struct {
 // waits for nothing: without it the list is read by the hour. However much happens,
 // one goroutine tells of it, and once of a source that changes again meanwhile.
 func (a *App) lookAtKeptList(source string) {
-	if a.keepRunner.Store == nil {
+	if a.keepRunner.Store == nil || !a.keepOn() {
 		return
 	}
 	looks := &a.keepLooks

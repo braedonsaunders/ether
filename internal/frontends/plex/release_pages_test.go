@@ -81,3 +81,28 @@ func TestPlayQueueBatchesDetailedReleasePage(t *testing.T) {
 		t.Fatalf("detailed releases = %v, hub release sets = %v, want one detailed batch %v", pages.detailed, pages.hubs, want)
 	}
 }
+
+// A page of a library or a playlist asks for its films' stored releases once.
+func TestListPagesReadTheirReleaseSetsAtOnce(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	pages := &recordingReleasePages{testEditions: testEditions{src: &fakeVariantResolver{}}}
+	f.srv.setVariants(pages)
+	res := f.get(t, "/library/sections/1/all?type=1", "Accept", "application/json")
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), fightClub.Title) {
+		t.Fatalf("section: %d %s", res.Code, res.Body)
+	}
+	if len(pages.hubs) != 1 || len(pages.hubs[0]) < 2 || !slices.Contains(pages.hubs[0], fightClub.Key) || len(pages.detailed) != 0 {
+		t.Fatalf("release sets = %v, detailed = %v, want one batch with the page's films", pages.hubs, pages.detailed)
+	}
+
+	pl, err := f.pls.Create(t.Context(), ownerUser.ID, "Mine", []frontend.RatingKey{alien.Key, fightClub.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pages.hubs = nil
+	res = f.get(t, "/playlists/"+pl.Key.String()+"/items", "Accept", "application/json")
+	if want := []frontend.RatingKey{alien.Key, fightClub.Key}; res.Code != http.StatusOK || len(pages.hubs) != 1 || !slices.Equal(pages.hubs[0], want) {
+		t.Fatalf("playlist: %d, release sets = %v, want one batch %v", res.Code, pages.hubs, want)
+	}
+}

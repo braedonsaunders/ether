@@ -64,8 +64,8 @@ type DebridSourceBackend interface {
 	ListReleaseFiles(ctx context.Context, rel core.Release) ([]core.ReleaseFile, error)
 }
 
-type debridCachedByBackend interface {
-	CheckCachedBy(ctx context.Context, hashes []string) (map[string][]core.DebridServiceRef, bool)
+type debridCachedByHashBackend interface {
+	CheckCachedByHash(ctx context.Context, hashes []string) (map[string][]core.DebridServiceRef, map[string]bool)
 }
 
 type debridKnownCachedByBackend interface {
@@ -297,6 +297,14 @@ func (r *KindResolver) rangeBasicAuth(pluginID string, playback bool) func(conte
 	}
 }
 
+func (r *KindResolver) sourceHostCheck(ctx context.Context, pluginID string) kindstream.HostCheck {
+	return func(host, port string) error {
+		hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return r.mgr.CheckNetworkHost(hctx, pluginID, host, port)
+	}
+}
+
 func (r *KindResolver) sourceURLAuthorizer(pluginID string) func(context.Context, *url.URL) (context.Context, error) {
 	if r.mgr == nil {
 		return nil
@@ -449,7 +457,7 @@ func (r *KindResolver) OpenKind(ctx context.Context, viewer *core.Viewer, key co
 // items reach the resolver and indexer search just like playback/reading does.
 func (r *KindResolver) ResolveForMatch(ctx context.Context, lib core.Library, rec pluginitems.KindRecord, item core.KindItem, accept []string) ([]core.PlayableSource, error) {
 	if r == nil || r.mgr == nil {
-		return nil, core.ErrSourceUnavailable
+		return nil, core.SourceUnavailable("plugins are not running")
 	}
 	if rec.Decl.MetadataOnly || item.Unavailable != nil {
 		return nil, core.ErrNotAvailable
@@ -1349,6 +1357,12 @@ func kindContainerFromMIME(mime, name string) string {
 		return "mpegts"
 	case "video/quicktime":
 		return "mov"
+	case "image/jpeg", "image/jpg", "image/pjpeg":
+		return "jpeg"
+	case "image/png", "image/webp", "image/gif", "image/heic", "image/avif", "image/bmp", "image/tiff":
+		return strings.TrimPrefix(m, "image/")
+	case "image/heif":
+		return "heic"
 	}
 	switch strings.ToLower(filepath.Ext(strings.TrimSpace(name))) {
 	case ".mkv":
@@ -1361,6 +1375,14 @@ func kindContainerFromMIME(mime, name string) string {
 		return "mpegts"
 	case ".mov":
 		return "mov"
+	case ".jpg", ".jpeg":
+		return "jpeg"
+	case ".png", ".webp", ".gif", ".avif", ".bmp", ".tiff":
+		return strings.ToLower(filepath.Ext(strings.TrimSpace(name)))[1:]
+	case ".tif":
+		return "tiff"
+	case ".heic", ".heif":
+		return "heic"
 	}
 	return ""
 }
@@ -2721,7 +2743,7 @@ func (r *KindResolver) ResolveSources(ctx context.Context, pluginID string, q co
 				if c, ok := byHash[h]; ok {
 					out[i] = c
 				} else {
-					out[i] = core.SourceCandidate{InfoHash: h}
+					out[i] = core.SourceCandidate{InfoHash: h, Unknown: true}
 				}
 			}
 			return out
@@ -2734,23 +2756,26 @@ func (r *KindResolver) ResolveSources(ctx context.Context, pluginID string, q co
 		defer endWork()
 		raw, _, err := r.runDetachedSourceFlight(ctx, workKey, sourceDebridCheckTimeout, func(workCtx context.Context) (any, error) {
 			out := make([]core.SourceCandidate, len(sortedHashes))
-			if byBackend, ok := r.debrid.(debridCachedByBackend); ok {
-				by, _ := byBackend.CheckCachedBy(workCtx, sortedHashes)
+			if byBackend, ok := r.debrid.(debridCachedByHashBackend); ok {
+				by, unknown := byBackend.CheckCachedByHash(workCtx, sortedHashes)
 				for i, h := range sortedHashes {
 					services := by[h]
 					out[i] = core.SourceCandidate{
 						InfoHash: h,
 						Cached:   len(services) > 0,
 						CachedBy: services,
+						Unknown:  len(services) == 0 && unknown[h],
 					}
 				}
 				return out, nil
 			}
-			cached, _ := r.debrid.CheckCached(workCtx, sortedHashes)
+			cached, definitive := r.debrid.CheckCached(workCtx, sortedHashes)
 			for i, h := range sortedHashes {
+				c, answered := cached[h]
 				out[i] = core.SourceCandidate{
 					InfoHash: h,
-					Cached:   cached[h],
+					Cached:   c,
+					Unknown:  !c && (!answered || !definitive),
 				}
 			}
 			return out, nil
@@ -2770,7 +2795,7 @@ func (r *KindResolver) ResolveSources(ctx context.Context, pluginID string, q co
 
 	case "release_files":
 		if len(q.ArchiveFile) > 1024 {
-			return nil, core.ErrSourceUnavailable
+			return nil, core.SourceUnavailable("the archive file name is too long")
 		}
 		cand := core.SourceCandidate{
 			InfoHash:   strings.ToLower(strings.TrimSpace(q.InfoHash)),
@@ -3229,18 +3254,13 @@ func (r *KindResolver) kindstreamDeps(ctx context.Context, rec pluginitems.KindR
 		r.blobs.BindPluginLibrary(rec.PluginID, lib.Key)
 		ns = r.blobs.Namespace(lib.Key, quota)
 	}
-	var allowHost func(string) bool
+	var allowHost kindstream.HostCheck
 	var secretFn func(context.Context, string) (string, error)
 	if r.mgr != nil {
 		// The byte source outlives the prepare request (the client fetches
 		// the media later), so the allowlist check must not use the
 		// request's cancellable context.
-		allowCtx := context.WithoutCancel(ctx)
-		allowHost = func(host string) bool {
-			hctx, cancel := context.WithTimeout(allowCtx, 5*time.Second)
-			defer cancel()
-			return r.mgr.AllowNetworkHost(hctx, rec.PluginID, host)
-		}
+		allowHost = r.sourceHostCheck(context.WithoutCancel(ctx), rec.PluginID)
 		host := r.mgr.HostFor(rec.PluginID)
 		secretFn = func(sctx context.Context, name string) (string, error) {
 			return host.SecretGet(sctx, name)
@@ -3277,9 +3297,23 @@ func (r *KindResolver) kindstreamDeps(ctx context.Context, rec pluginitems.KindR
 		},
 		OpenFile: func(ctx context.Context, src core.PlayableSource) (kindstream.ByteSource, error) {
 			if hk := r.catalog.lookupHostKind(rec.PluginID, rec.KindKey); hk != nil {
+				if hk.ResolveFileAtOpen && src.Path != "" {
+					// A saved path may belong to the server that resolved it.
+					local, err := hk.Resolve(ctx, item)
+					if err != nil {
+						return nil, err
+					}
+					if len(local) != 1 {
+						return nil, core.ErrSourceUnavailable
+					}
+					src = local[0]
+				}
 				file, err := openHostFile(hk, src)
 				if err != nil && hk.OpenPlacedFile != nil {
 					return hk.OpenPlacedFile(ctx, src)
+				}
+				if err == nil && hk.WrapLocalFile != nil && src.URL != "" {
+					return hk.WrapLocalFile(ctx, src, file, file.fileInfo), nil
 				}
 				return file, err
 			}
@@ -3302,7 +3336,7 @@ func (r *KindResolver) kindstreamDeps(ctx context.Context, rec pluginitems.KindR
 			}
 			if !info.Mode().IsRegular() {
 				f.Close()
-				return nil, core.ErrSourceUnavailable
+				return nil, core.SourceUnavailable("the plugin's file is not a regular file")
 			}
 			return &kindLocalFile{File: f, size: info.Size(), mime: src.MIME, resolvedPath: resolved}, nil
 		},
@@ -4364,7 +4398,7 @@ func (r *KindResolver) callPluginResolve(ctx context.Context, rec pluginitems.Ki
 	}
 	pr, err := r.mgr.Get(ctx, rec.PluginID)
 	if err != nil || !pr.Enabled || !pr.Manifest.HasCapability(plugins.CapKindResolver) {
-		return kindResolveResult{}, core.ErrSourceUnavailable
+		return kindResolveResult{}, core.SourceUnavailable("the plugin is off or no longer installed")
 	}
 	var clientMap map[string]any
 	hostRefused, _ := ctx.Value(hostRefusedKey{}).([]string)
@@ -4461,7 +4495,7 @@ func (r *KindResolver) callPluginResolve(ctx context.Context, rec pluginitems.Ki
 	fallback := resp.PendingFallback()
 	if resp.Status == http.StatusAccepted && fallback == nil {
 		if searchState.indexerLookupLimitHit() {
-			return kindResolveResult{}, core.ErrSourceUnavailable
+			return kindResolveResult{}, core.SourceUnavailable("the plugin reached its indexer search limit")
 		}
 		if searchState.shouldReportBudgetSkip() && !searchState.hasPending() {
 			r.clearResolveProgress(fk)
@@ -4485,7 +4519,7 @@ func (r *KindResolver) callPluginResolve(ctx context.Context, rec pluginitems.Ki
 	}
 	if resolved.Pending && fallback == nil {
 		if searchState.indexerLookupLimitHit() {
-			return kindResolveResult{}, core.ErrSourceUnavailable
+			return kindResolveResult{}, core.SourceUnavailable("the plugin reached its indexer search limit")
 		}
 		return kindResolveResult{}, core.PreparingFromPending(resolved.RetryInMS)
 	}
@@ -4799,7 +4833,7 @@ func kindDefaultMIME(decl plugins.MediaKindMeta) string {
 func releaseFromSource(src core.PlayableSource, defaultTitle, fallbackMIME string) (core.Release, error) {
 	src = kindstream.NormalizeNZBSource(src)
 	if src.Release == nil {
-		return core.Release{}, core.ErrSourceUnavailable
+		return core.Release{}, core.SourceUnavailable("the plugin sent no release")
 	}
 	rel, err := releaseFromHint(*src.Release, defaultTitle)
 	if err != nil {
@@ -4984,23 +5018,18 @@ func playableSourceRelease(src core.PlayableSource, defaultTitle string) core.Re
 	if filename == "" && src.Container != nil {
 		filename = src.Container.Member
 	}
-	var host string
-	if src.URL != "" {
+	if filename == "" && src.URL != "" {
 		if u, err := url.Parse(src.URL); err == nil {
-			host = u.Host
-			if filename == "" {
-				filename = u.Path
-			}
+			filename = u.Path
 		}
 	}
 	rel := core.Release{
-		FileName:         filename,
-		PlaybackHTTPHost: host,
-		ID:               "kind:src:" + hex.EncodeToString(sum[:8]),
-		Name:             name,
-		Protocol:         core.ProtocolHTTP,
-		Size:             src.Size,
-		Info:             releaseparse.Parse(parseName),
+		FileName: filename,
+		ID:       "kind:src:" + hex.EncodeToString(sum[:8]),
+		Name:     name,
+		Protocol: core.ProtocolHTTP,
+		Size:     src.Size,
+		Info:     releaseparse.Parse(parseName),
 	}
 	if synthetic {
 		rel.DisplayName = new("")
@@ -5014,7 +5043,7 @@ func (r *KindResolver) openRelease(ctx context.Context, hint core.ReleaseHint) (
 
 func (r *KindResolver) openReleaseWithCategory(ctx context.Context, hint core.ReleaseHint, fallbackCategory int) (core.MediaSource, error) {
 	if r.engine == nil {
-		return nil, core.ErrSourceUnavailable
+		return nil, core.SourceUnavailable("no Usenet engine is set up")
 	}
 	if hint.CachedOnly && isReleaseQueueMode(ctx) {
 		ctx = withoutReleaseQueueMode(ctx)
@@ -5042,7 +5071,7 @@ func (r *KindResolver) openReleaseForSourceWithCategory(ctx context.Context, src
 
 func (r *KindResolver) openReleaseForSourcePart(ctx context.Context, src core.PlayableSource, fallbackMIME string, fallbackCategory int, partIdx *int, secretFn func(context.Context, string) (string, error)) (core.MediaSource, error) {
 	if r.engine == nil {
-		return nil, core.ErrSourceUnavailable
+		return nil, core.SourceUnavailable("no Usenet engine is set up")
 	}
 	if src.Release != nil && src.Release.CachedOnly && isReleaseQueueMode(ctx) {
 		ctx = withoutReleaseQueueMode(ctx)
@@ -5261,7 +5290,7 @@ func (r *KindResolver) openPreparedRelease(ctx context.Context, rel core.Release
 	rel = r.stripReleaseAuth(rel)
 	if rel.Protocol == core.ProtocolTorrent || rel.InfoHash != "" || rel.MagnetURL != "" {
 		if r.debrid == nil {
-			return nil, core.ErrSourceUnavailable
+			return nil, core.SourceUnavailable("no debrid service is set up")
 		}
 		rel.Protocol = core.ProtocolTorrent
 		queueMode := isReleaseQueueMode(ctx)
@@ -5331,7 +5360,7 @@ func (r *KindResolver) openPreparedRelease(ctx context.Context, rel core.Release
 	}
 	if rel.NZBURL != "" || rel.NZBRef != "" {
 		if r.indexer == nil && r.pluginNZBs == nil {
-			return nil, core.ErrSourceUnavailable
+			return nil, core.SourceUnavailable("no indexer is set up")
 		}
 		rel.Protocol = core.ProtocolUsenet
 		releaseKey := candidateNZBKey(core.SourceCandidate{NZBURL: rel.NZBURL, NZBRef: rel.NZBRef})
@@ -5440,7 +5469,7 @@ func (r *KindResolver) openPreparedRelease(ctx context.Context, rel core.Release
 		}
 		return r.wrapUsenetPlaybackSource(ms, releaseKey, nzbHash, contentID), nil
 	}
-	return nil, core.ErrSourceUnavailable
+	return nil, core.SourceUnavailable("the release has no download link")
 }
 
 // ensureNonVideoNZB attaches ether-nonvideo metadata (and narrows explicit file
@@ -5549,6 +5578,7 @@ func extractItemSizeAndMIME(item core.KindItem, decl plugins.MediaKindMeta) (int
 type kindLocalFile struct {
 	*os.File
 	size         int64
+	fileInfo     os.FileInfo
 	mime         string
 	resolvedPath string
 }

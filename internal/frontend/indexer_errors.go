@@ -15,6 +15,8 @@ import (
 type IndexersPausedError = core.IndexersPausedError
 type NoProfileReleaseError = core.NoProfileReleaseError
 
+var ErrWorkerSubtitle = errors.New("This server can't play this title with the selected subtitles. Turn subtitles off and try again.")
+
 const PlaybackCapacityCode = "playback_capacity"
 
 var playbackErrorLocaleMatcher = language.NewMatcher([]language.Tag{
@@ -25,28 +27,29 @@ var playbackErrorLocaleMatcher = language.NewMatcher([]language.Tag{
 	language.Danish, language.Finnish, language.Czech,
 })
 
-// The order matches playbackErrorLocaleMatcher.
+// The order matches playbackErrorLocaleMatcher. No text promises that waiting helps: a
+// known time has its own words, in playbackRetryText.
 var viewerPlaybackText = [...]struct{ unavailable, version, streamLimit string }{
-	{"This title can't play right now. Try again in a few minutes.", "This version can't play right now. Pick another version.", "Too many streams are playing right now. Stop one to watch this."},
-	{"Dieser Titel kann gerade nicht abgespielt werden. Versuche es in ein paar Minuten erneut.", "Diese Version kann gerade nicht abgespielt werden. Wähle eine andere Version.", "Gerade laufen zu viele Streams. Beende einen, um diesen Titel anzusehen."},
-	{"Este título no se puede reproducir ahora. Inténtalo de nuevo en unos minutos.", "Esta versión no se puede reproducir ahora. Elige otra versión.", "Hay demasiadas reproducciones a la vez. Detén una para ver este título."},
-	{"Ce titre ne peut pas être lu pour le moment. Réessaie dans quelques minutes.", "Cette version ne peut pas être lue pour le moment. Choisis une autre version.", "Trop de lectures sont en cours. Arrête-en une pour regarder ce titre."},
-	{"Non è possibile riprodurre questo titolo al momento. Riprova tra qualche minuto.", "Non è possibile riprodurre questa versione al momento. Scegline un’altra.", "Ci sono troppe riproduzioni in corso. Interrompine una per guardare questo titolo."},
-	{"現在このタイトルを再生できません。数分後にもう一度お試しください。", "現在このバージョンを再生できません。別のバージョンを選んでください。", "同時に再生している番組が多すぎます。このタイトルを見るには、別の再生を停止してください。"},
-	{"지금은 이 제목을 재생할 수 없습니다. 잠시 후 다시 시도하세요.", "지금은 이 버전을 재생할 수 없습니다. 다른 버전을 선택하세요.", "동시에 재생 중인 영상이 너무 많습니다. 이 영상을 보려면 다른 재생을 하나 중지하세요."},
-	{"Deze titel kan nu niet worden afgespeeld. Probeer het over een paar minuten opnieuw.", "Deze versie kan nu niet worden afgespeeld. Kies een andere versie.", "Er worden te veel streams tegelijk afgespeeld. Stop er een om dit te bekijken."},
-	{"Denne tittelen kan ikke spilles av akkurat nå. Prøv igjen om noen minutter.", "Denne versjonen kan ikke spilles av akkurat nå. Velg en annen versjon.", "For mange strømmer spilles av samtidig. Stopp én for å se denne tittelen."},
-	{"Nie można teraz odtworzyć tego tytułu. Spróbuj ponownie za kilka minut.", "Nie można teraz odtworzyć tej wersji. Wybierz inną wersję.", "Za dużo materiałów jest odtwarzanych jednocześnie. Zatrzymaj jeden z nich, aby obejrzeć ten tytuł."},
-	{"Não é possível reproduzir este título agora. Tente novamente em alguns minutos.", "Não é possível reproduzir esta versão agora. Escolha outra versão.", "Há muitas reproduções ao mesmo tempo. Pare uma para assistir a este título."},
-	{"Сейчас это видео нельзя воспроизвести. Повторите попытку через несколько минут.", "Сейчас эту версию нельзя воспроизвести. Выберите другую версию.", "Сейчас одновременно воспроизводится слишком много видео. Остановите одно, чтобы посмотреть это."},
-	{"Den här titeln kan inte spelas just nu. Försök igen om några minuter.", "Den här versionen kan inte spelas just nu. Välj en annan version.", "För många strömmar spelas samtidigt. Stoppa en för att titta på den här titeln."},
-	{"Bu içerik şu anda oynatılamıyor. Birkaç dakika sonra tekrar deneyin.", "Bu sürüm şu anda oynatılamıyor. Başka bir sürüm seçin.", "Aynı anda çok fazla yayın oynatılıyor. Bunu izlemek için birini durdurun."},
-	{"Зараз цей матеріал не можна відтворити. Спробуйте ще раз за кілька хвилин.", "Зараз цю версію не можна відтворити. Виберіть іншу версію.", "Одночасно відтворюється забагато відео. Зупиніть одне, щоб переглянути це."},
-	{"此内容暂时无法播放。请几分钟后重试。", "此版本暂时无法播放。请选择其他版本。", "同时播放的内容太多。请停止其中一个，再观看此内容。"},
-	{"此內容暫時無法播放。請幾分鐘後再試。", "此版本暫時無法播放。請選擇其他版本。", "同時播放的內容太多。請停止其中一個，再觀看此內容。"},
-	{"Denne titel kan ikke afspilles lige nu. Prøv igen om et par minutter.", "Denne version kan ikke afspilles lige nu. Vælg en anden version.", "Der afspilles for mange streams samtidig. Stop én for at se denne titel."},
-	{"Tätä nimikettä ei voi toistaa juuri nyt. Yritä uudelleen muutaman minuutin kuluttua.", "Tätä versiota ei voi toistaa juuri nyt. Valitse toinen versio.", "Liian monta videota toistetaan samaan aikaan. Lopeta yksi toisto, niin voit katsoa tämän."},
-	{"Tento titul teď nelze přehrát. Zkuste to znovu za několik minut.", "Tuto verzi teď nelze přehrát. Vyberte jinou verzi.", "Přehrává se příliš mnoho videí najednou. Jedno zastavte, abyste mohli sledovat tento titul."},
+	{"This title can't play right now.", "This version can't play right now. Pick another version.", "Too many streams are playing right now. Stop one to watch this."},
+	{"Dieser Titel kann gerade nicht abgespielt werden.", "Diese Version kann gerade nicht abgespielt werden. Wähle eine andere Version.", "Gerade laufen zu viele Streams. Beende einen, um diesen Titel anzusehen."},
+	{"Este título no se puede reproducir ahora.", "Esta versión no se puede reproducir ahora. Elige otra versión.", "Hay demasiadas reproducciones a la vez. Detén una para ver este título."},
+	{"Ce titre ne peut pas être lu pour le moment.", "Cette version ne peut pas être lue pour le moment. Choisis une autre version.", "Trop de lectures sont en cours. Arrête-en une pour regarder ce titre."},
+	{"Non è possibile riprodurre questo titolo al momento.", "Non è possibile riprodurre questa versione al momento. Scegline un’altra.", "Ci sono troppe riproduzioni in corso. Interrompine una per guardare questo titolo."},
+	{"現在このタイトルを再生できません。", "現在このバージョンを再生できません。別のバージョンを選んでください。", "同時に再生している番組が多すぎます。このタイトルを見るには、別の再生を停止してください。"},
+	{"지금은 이 제목을 재생할 수 없습니다.", "지금은 이 버전을 재생할 수 없습니다. 다른 버전을 선택하세요.", "동시에 재생 중인 영상이 너무 많습니다. 이 영상을 보려면 다른 재생을 하나 중지하세요."},
+	{"Deze titel kan nu niet worden afgespeeld.", "Deze versie kan nu niet worden afgespeeld. Kies een andere versie.", "Er worden te veel streams tegelijk afgespeeld. Stop er een om dit te bekijken."},
+	{"Denne tittelen kan ikke spilles av akkurat nå.", "Denne versjonen kan ikke spilles av akkurat nå. Velg en annen versjon.", "For mange strømmer spilles av samtidig. Stopp én for å se denne tittelen."},
+	{"Nie można teraz odtworzyć tego tytułu.", "Nie można teraz odtworzyć tej wersji. Wybierz inną wersję.", "Za dużo materiałów jest odtwarzanych jednocześnie. Zatrzymaj jeden z nich, aby obejrzeć ten tytuł."},
+	{"Não é possível reproduzir este título agora.", "Não é possível reproduzir esta versão agora. Escolha outra versão.", "Há muitas reproduções ao mesmo tempo. Pare uma para assistir a este título."},
+	{"Сейчас это видео нельзя воспроизвести.", "Сейчас эту версию нельзя воспроизвести. Выберите другую версию.", "Сейчас одновременно воспроизводится слишком много видео. Остановите одно, чтобы посмотреть это."},
+	{"Den här titeln kan inte spelas just nu.", "Den här versionen kan inte spelas just nu. Välj en annan version.", "För många strömmar spelas samtidigt. Stoppa en för att titta på den här titeln."},
+	{"Bu içerik şu anda oynatılamıyor.", "Bu sürüm şu anda oynatılamıyor. Başka bir sürüm seçin.", "Aynı anda çok fazla yayın oynatılıyor. Bunu izlemek için birini durdurun."},
+	{"Зараз цей матеріал не можна відтворити.", "Зараз цю версію не можна відтворити. Виберіть іншу версію.", "Одночасно відтворюється забагато відео. Зупиніть одне, щоб переглянути це."},
+	{"此内容暂时无法播放。", "此版本暂时无法播放。请选择其他版本。", "同时播放的内容太多。请停止其中一个，再观看此内容。"},
+	{"此內容暫時無法播放。", "此版本暫時無法播放。請選擇其他版本。", "同時播放的內容太多。請停止其中一個，再觀看此內容。"},
+	{"Denne titel kan ikke afspilles lige nu.", "Denne version kan ikke afspilles lige nu. Vælg en anden version.", "Der afspilles for mange streams samtidig. Stop én for at se denne titel."},
+	{"Tätä nimikettä ei voi toistaa juuri nyt.", "Tätä versiota ei voi toistaa juuri nyt. Valitse toinen versio.", "Liian monta videota toistetaan samaan aikaan. Lopeta yksi toisto, niin voit katsoa tämän."},
+	{"Tento titul teď nelze přehrát.", "Tuto verzi teď nelze přehrát. Vyberte jinou verzi.", "Přehrává se příliš mnoho videí najednou. Jedno zastavte, abyste mohli sledovat tento titul."},
 }
 
 func PlaybackUnavailableMessage(languages ...string) string {
@@ -111,7 +114,14 @@ var playbackRetryText = [...]string{
 
 // PlaybackSourceProblem maps internal causes to viewer messages and media response status.
 func PlaybackSourceProblem(err error, languages ...string) (code string, status int, message string) {
-	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
+	tag, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
+	if errors.Is(err, ErrWorkerSubtitle) {
+		msg := ErrWorkerSubtitle.Error()
+		if base, _ := tag.Base(); base.String() == "fr" {
+			msg = "Ce serveur ne peut pas lire ce titre avec les sous-titres sélectionnés. Désactive les sous-titres et réessaie."
+		}
+		return "subtitle_unavailable", http.StatusUnprocessableEntity, msg
+	}
 	text := viewerPlaybackText[locale]
 	if delay := time.Until(core.SourceRetryAt(err)); delay > 0 {
 		if core.SourceRetryAssumed(err) {
@@ -128,9 +138,21 @@ func PlaybackSourceProblem(err error, languages ...string) (code string, status 
 	var limit *core.ServerStreamLimitError
 	var uncached *core.UncachedError
 	var recording *core.RecordingNodeOfflineError
+	var lines *core.ProviderConnectionCapError
 	var sources *core.SourcesError
+	var plugin *core.PluginNotAvailableError
 	switch {
+	case errors.As(err, new(*core.RecordingHoldsError)):
+		return ProviderBusyCode, http.StatusServiceUnavailable, RecordingHoldsMessage(err, languages...)
+	case errors.As(err, &lines):
+		return ProviderBusyCode, http.StatusServiceUnavailable, ProviderBusyMessage(err, languages...)
+	case errors.As(err, &plugin) && plugin.Message != "":
+		return "not_available", http.StatusNotFound, plugin.Message
 	case errors.As(err, &recording):
+		if recording.Node == "" {
+			message := core.RecordingNodeUnknownMessage
+			return "recording_unavailable", http.StatusServiceUnavailable, rowtext.Label(message).Render(rowtext.Locale(languages...), message)
+		}
 		message := core.RecordingNodeOfflineMessage
 		fallback := strings.ReplaceAll(message, "{node}", recording.Node)
 		return "recording_unavailable", http.StatusServiceUnavailable, rowtext.Template(message, "node", recording.Node).Render(rowtext.Locale(languages...), fallback)
@@ -185,6 +207,9 @@ func WritePlaybackSourceProblem(w http.ResponseWriter, err error, languages ...s
 	}
 	w.Header().Set("X-Ether-Media-Error", code)
 	w.Header().Set("Cache-Control", "no-store")
+	if code == ProviderBusyCode {
+		SetPlaybackRetry(w, code, 5)
+	}
 	http.Error(w, msg, status)
 	return true
 }
@@ -192,6 +217,12 @@ func WritePlaybackSourceProblem(w http.ResponseWriter, err error, languages ...s
 // WriteAppConnectionError reports admission failures before media headers are sent.
 func WriteAppConnectionError(w http.ResponseWriter, r *http.Request, err error) {
 	if WritePlaybackPending(w, err, r.Header.Get("Accept-Language")) || WritePlaybackSourceProblem(w, err, r.Header.Get("Accept-Language")) {
+		return
+	}
+	if errors.As(err, new(*core.ViewerStreamLimitError)) {
+		w.Header().Set("X-Ether-Media-Error", PlaybackCapacityCode)
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, PlaybackStreamLimitMessage(r.Header.Get("Accept-Language")), http.StatusTooManyRequests)
 		return
 	}
 	var reqLang *RequiredAudioLanguageError

@@ -39,15 +39,15 @@ func testLowerLimitLearnedUnderSocketChurn(t *testing.T) {
 		// A seek's article takes longer than abandonedBodyStatusWait to
 		// answer, so the canceled request drops its socket.
 		seekDelay = abandonedBodyStatusWait + 100*time.Millisecond
-		// A streak of refusals is teardownRounds rounds excused, at
-		// pauses of 0.5, 1, 2 and 4 s plus jitter, then a limit. Right
+		// A streak of refusals is excused for teardownFor, in rounds that
+		// are defaultRefusalPause apart, then it is a limit. Right
 		// after the server lowers its limit the pool still holds more
 		// sockets than it now allows, so the first caps it learns can lie
 		// between 5 and 8: up to three streaks. A round refuses about the
-		// dials beyond the limit, so the refused handshakes are bounded
-		// by that many per round.
+		// dials beyond the limit, a viewer's and the read-ahead's each at
+		// their own pace, so the refused handshakes are bounded by that.
 		maxLearn   = 40 * time.Second
-		maxRefused = 3 * (teardownRounds + 1) * (size - limit)
+		maxRefused = 3 * 2 * int(teardownFor/defaultRefusalPause+1) * (size - limit)
 	)
 	s := nntptest.Start(t, nntptest.Options{Pipe: true, MaxConns: size, Latency: latency})
 	for n := range ids {
@@ -354,7 +354,8 @@ func testConnectionCapUnderSlowTeardownChurn(t *testing.T, teardown time.Duratio
 	}
 	// Refusal rounds are at least a refusal pause apart, and each refuses
 	// the dials in flight, at most the pool's size.
-	if bound := int(churnFor/refusalPause) * size; refused > bound {
+	// Viewers' dials and the others wait on their own.
+	if bound := 2 * int(churnFor/refusalPause) * size; refused > bound {
 		t.Fatalf("%d handshakes refused in %v, want at most %d", refused, churnFor, bound)
 	}
 	if err, _ := readErr.Load().(error); err != nil {

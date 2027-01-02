@@ -1,19 +1,15 @@
-import {
-  Alert,
-  AlertDescription,
-  Button,
-  SettingsSection,
-  Spinner,
-} from "@braedonsaunders/appkit-ui";
+import { Alert, AlertDescription, Button, Spinner } from "@braedonsaunders/appkit-ui";
+import { AlertTriangle } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { CopyButton } from "../../components/CopyButton";
-import { SettingsRow } from "../../components/SettingsRow";
+import { TraktMark } from "../../components/integration-brands";
 import { t, tx } from "../../i18n";
 import {
   safeActivateUrl,
   type TraktDevice,
   type TraktStatus,
 } from "../viewers/sections/ViewerTrakt";
+import { AccountRow } from "./AccountRow";
 
 export function PortalTrakt({ token }: { token: string }) {
   return <PortalTraktSession key={token} token={token} />;
@@ -151,21 +147,19 @@ function PortalTraktSession({ token }: { token: string }) {
   const activateUrl = safeActivateUrl(device?.verificationUrl);
 
   return (
-    <SettingsSection>
-      <SettingsRow
-        setting="me-trakt"
-        className="max-sm:flex-row max-sm:items-center"
-        title={<h2 className="inline font-semibold">Trakt</h2>}
-        description={
-          status.connected
-            ? status.username
-              ? t("Connected as {username}", { username: status.username })
-              : t("Connected")
-            : t("Not connected")
-        }
-        control={
+    <div className="divide-y divide-border">
+      <AccountRow
+        mark={<TraktMark />}
+        name="Trakt"
+        detail={status.connected ? status.username || t("Connected") : t("Not connected")}
+        action={
           status.connected ? (
-            <Button variant="outline" disabled={busy} onClick={() => void disconnect()}>
+            <Button
+              variant="outline"
+              aria-label={t("Disconnect {app}", { app: "Trakt" })}
+              disabled={busy}
+              onClick={() => void disconnect()}
+            >
               {t("Disconnect")}
             </Button>
           ) : device ? (
@@ -173,12 +167,24 @@ function PortalTraktSession({ token }: { token: string }) {
               {t("Cancel")}
             </Button>
           ) : (
-            <Button disabled={busy} onClick={() => void start()}>
+            <Button
+              variant="outline"
+              aria-label={t("Connect {app}", { app: "Trakt" })}
+              disabled={busy}
+              onClick={() => void start()}
+            >
               {t("Connect")}
             </Button>
           )
         }
       />
+
+      {status.connected && status.watchlistFull ? (
+        <p role="status" className="flex items-center gap-1.5 px-5 py-3 text-sm text-warning">
+          <AlertTriangle size={14} aria-hidden />
+          {t("Your Trakt watchlist is full. Changes are kept in Ether.")}
+        </p>
+      ) : null}
 
       {error ? (
         <div className="px-5 py-3">
@@ -231,6 +237,6 @@ function PortalTraktSession({ token }: { token: string }) {
           </div>
         </div>
       ) : null}
-    </SettingsSection>
+    </div>
   );
 }

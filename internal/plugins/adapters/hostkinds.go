@@ -28,8 +28,12 @@ type HostKind struct {
 	Root func() string
 	// Resolve returns an item's playable sources.
 	Resolve func(context.Context, core.KindItem) ([]core.PlayableSource, error)
+	// ResolveFileAtOpen checks a shared resolution against this server's disk.
+	ResolveFileAtOpen bool
 	// OpenPlacedFile can open a file held by another node after local open fails.
 	OpenPlacedFile func(context.Context, core.PlayableSource) (kindstream.ByteSource, error)
+	// WrapLocalFile can supply a different byte view of an opened host file.
+	WrapLocalFile func(context.Context, core.PlayableSource, kindstream.ByteSource, os.FileInfo) kindstream.ByteSource
 }
 
 func hostKindKey(pluginID, kindKey string) string { return pluginID + "\x00" + kindKey }
@@ -42,6 +46,12 @@ func (c *KindCatalog) lookupHostKind(pluginID, kindKey string) *HostKind {
 	c.hostKindsMu.RLock()
 	defer c.hostKindsMu.RUnlock()
 	return c.hostKinds[hostKindKey(pluginID, kindKey)]
+}
+
+// OpensOwnFiles reports a library whose files Ether opens where they are, such
+// as recordings. None of them is ever cached.
+func (c *KindCatalog) OpensOwnFiles(lib core.Library) bool {
+	return lib.Source == core.LibraryPlugin && c.lookupHostKind(lib.PluginID, lib.KindKey) != nil
 }
 
 // RegisterHostKind creates (or reconciles) the kind's library and record
@@ -96,33 +106,45 @@ func (c *KindCatalog) RegisterHostKind(ctx context.Context, hk HostKind) (core.L
 	return lib, nil
 }
 
+// ownsHostKind reports whether pluginID owns a kind that Ether registered itself.
+func (c *KindCatalog) ownsHostKind(pluginID string) bool {
+	c.hostKindsMu.RLock()
+	defer c.hostKindsMu.RUnlock()
+	for _, hk := range c.hostKinds {
+		if hk.PluginID == pluginID {
+			return true
+		}
+	}
+	return false
+}
+
 // openHostFile opens a file source of a host kind, confined to its root.
-func openHostFile(hk *HostKind, src core.PlayableSource) (kindstream.ByteSource, error) {
+func openHostFile(hk *HostKind, src core.PlayableSource) (*kindLocalFile, error) {
 	root := hk.Root()
 	if root == "" || !filepath.IsAbs(root) || src.Path == "" {
-		return nil, core.ErrSourceUnavailable
+		return nil, core.SourceUnavailable("the library folder is not set up")
 	}
 	rel, err := filepath.Rel(root, src.Path)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return nil, core.ErrSourceUnavailable
+		return nil, core.SourceUnavailable("the file is outside the library folder")
 	}
 	r, err := os.OpenRoot(root)
 	if err != nil {
-		return nil, core.ErrSourceUnavailable
+		return nil, core.SourceUnavailable("the library folder can't be opened")
 	}
 	defer r.Close()
 	f, err := encguard.KeepOpen(r.Open(rel))
 	if err != nil {
-		return nil, core.ErrSourceUnavailable
+		return nil, core.SourceUnavailable("the file can't be opened")
 	}
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		f.Close()
-		return nil, core.ErrSourceUnavailable
+		return nil, core.SourceUnavailable("the file is not a regular file")
 	}
 	mime := src.MIME
 	if mime == "" {
 		mime = "video/mp2t"
 	}
-	return &kindLocalFile{File: f, size: info.Size(), mime: mime, resolvedPath: src.Path}, nil
+	return &kindLocalFile{File: f, size: info.Size(), fileInfo: info, mime: mime, resolvedPath: src.Path}, nil
 }

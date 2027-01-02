@@ -202,3 +202,65 @@ func TestSiloSync(t *testing.T) {
 		})
 	}
 }
+
+// A page keeps the revision of the index it was made with. With a new one it must not have
+// been made with what the servers held before.
+func TestAnIndexWaitsForWhatTheServersHold(t *testing.T) {
+	for name, tc := range map[string]struct {
+		during func(run func(string), index func()) func(context.Context)
+		after  func(run func(string))
+	}{
+		"a newer snapshot": {
+			// Each question finds another revision than the one before.
+			during: func(run func(string), index func()) func(context.Context) {
+				run(`ALTER TABLE media_servers RENAME TO media_servers_kept`)
+				run(`CREATE VIEW media_servers AS SELECT id,protocol,step_aside,unreachable_since,snapshot,abs(random()/2)+1 AS snapshot_rev FROM media_servers_kept`)
+				index()
+				return nil
+			},
+			after: func(run func(string)) {
+				run(`DROP VIEW media_servers`)
+				run(`ALTER TABLE media_servers_kept RENAME TO media_servers`)
+			},
+		},
+		"a newer index": {
+			during: func(_ func(string), index func()) func(context.Context) {
+				return func(context.Context) { index() }
+			},
+			after: func(func(string)) {},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, s := t.Context(), testService(t, nil)
+			run := func(query string) {
+				t.Helper()
+				if _, err := s.db.ExecContext(ctx, query); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run(`INSERT INTO media_servers(id,protocol,name,url,secret,step_aside,snapshot,snapshot_rev) VALUES(1,'emby','own','http://own.invalid','x',1,'{"1":{"Keys":[` + fmt.Sprint(int64(core.MovieKey(10))) + `]}}',1)`)
+			leader := New(s.db, s.sealer, fakeCatalog{}, slog.Default())
+			index := func() {
+				t.Helper()
+				if err := leader.updateIndex(ctx, nil, map[core.Protocol]map[core.RatingKey]struct{}{"emby": {core.MovieKey(10): {}}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := s.IndexRevision()
+			first := tc.during(run, index)
+			if err := s.reload(ctx, first); err != nil {
+				t.Fatal(err)
+			}
+			if s.IndexRevision() != before {
+				t.Error("the new index was taken in the turn it came")
+			}
+			tc.after(run)
+			if err := s.Reload(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if s.IndexRevision() == before || len(s.Held("emby").Movies) != 1 {
+				t.Errorf("the next look: revision %d as before, held %+v", s.IndexRevision(), s.Held("emby"))
+			}
+		})
+	}
+}

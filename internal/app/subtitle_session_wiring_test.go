@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/markers"
 	"github.com/braedonsaunders/ether/internal/playback"
+	"github.com/braedonsaunders/ether/internal/sessions"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -98,6 +100,48 @@ func TestOnPlaybackMarkerEventWarmsNonPreparedPlaybackStartsOnly(t *testing.T) {
 	<-svc.Warm(epKey, info)
 	if calls.Load() != 1 {
 		t.Fatalf("expected 1 single-flight warm fetch, got %d", calls.Load())
+	}
+	cached, err := svc.CachedMarkers(ctx, epKey, info)
+	if err != nil || len(cached) != 1 || cached[0].StartMS != 13000 || cached[0].EndMS != 97000 {
+		t.Fatalf("cached after warm = %+v err=%v", cached, err)
+	}
+}
+
+func TestOnPlaybackMarkerEventNotifiesWarmCompletion(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"intro":[{"start_ms":13000,"end_ms":97000}]}`)
+	}))
+	defer srv.Close()
+	svc := markers.New(markers.Options{DB: db, Enabled: true, BaseURL: srv.URL})
+	defer svc.Close()
+	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
+	bus := sessions.NewEventBus(nil, active)
+	defer bus.Close()
+	a := &App{markers: svc, sessionEvents: bus}
+
+	subCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	events, err := bus.Subscribe(subCtx, frontend.EventScope{Viewer: &core.Viewer{ID: 7}, Protocol: "vela", SessionID: "sess-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	epKey := core.EpisodeKey(247718, 2, 1)
+	info := core.MediaInfo{Duration: 52 * time.Minute}
+	a.onPlaybackMarkerEvent(playback.Event{Kind: "start", Session: &core.PlaySession{ID: "sess-1", UserID: 7, Key: epKey, Info: info}})
+
+	select {
+	case ev := <-events:
+		if ev.Type != "SessionMarkersWarmed" || ev.SessionID != "sess-1" || ev.ViewerID != 7 || ev.Item != epKey {
+			t.Fatalf("unexpected warm event %+v", ev)
+		}
+	case <-subCtx.Done():
+		t.Fatal("no SessionMarkersWarmed event after the warm completed")
 	}
 	cached, err := svc.CachedMarkers(ctx, epKey, info)
 	if err != nil || len(cached) != 1 || cached[0].StartMS != 13000 || cached[0].EndMS != 97000 {

@@ -1343,7 +1343,7 @@ export default function CollectionEditor() {
         saving={saving}
         onSave={save}
         onDiscard={discardLocal}
-        saveLabel={returnSaveLabel}
+        saveLabel={returnSaveLabel ?? t("Save changes")}
         reserveSpace
       />
       {selectedItem ? (

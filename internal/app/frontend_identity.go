@@ -14,7 +14,9 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 )
 
 type surfaceIdentity struct {
@@ -53,7 +55,8 @@ func (s surfaceIdentity) ResolveAPIKey(ctx context.Context, key string) (*core.V
 	if s.apiKeys == nil || (s.surface != "jellyfin" && s.surface != "emby") {
 		return nil, frontend.APIKeyInfo{}, core.ErrUnauthorized
 	}
-	return s.apiKeys.Resolve(ctx, string(s.surface), key)
+	viewer, info, err := s.apiKeys.Resolve(ctx, string(s.surface), key)
+	return viewer, info, identityLookupErr(err)
 }
 
 func (s surfaceIdentity) ListAPIKeys(ctx context.Context) ([]frontend.APIKeyInfo, error) {
@@ -95,7 +98,14 @@ func (s surfaceIdentity) ReceiptCurrent(ctx context.Context, r frontend.Credenti
 		return core.ErrUnauthorized
 	}
 	if acc, ok := s.users.(frontend.CredentialAcceptor); ok {
-		return acc.ReceiptCurrent(ctx, r)
+		err := acc.ReceiptCurrent(ctx, r)
+		if err == nil && mediacheck.Silent(ctx) && s.app != nil && s.app.safety != nil {
+			u, err := s.ActiveUser(ctx, r.ViewerID())
+			if err != nil || !s.app.safety.RunningAllowed(ctx, u, s.app.safety.Get(r.ViewerID()), time.Now()) {
+				return core.ErrUnauthorized
+			}
+		}
+		return err
 	}
 	return core.ErrUnauthorized
 }
@@ -255,6 +265,17 @@ func (s surfaceIdentity) allow(ctx context.Context, limiter *identity.LoginLimit
 	return s.allowApp(ctx, limiter, key, "")
 }
 
+func loginAdmissionReason(err error) string {
+	switch {
+	case errors.Is(err, frontend.ErrRateLimited):
+		return "rate_limited"
+	case errors.Is(err, core.ErrUnauthorized):
+		return "client_address_unknown"
+	default:
+		return "unavailable"
+	}
+}
+
 func (s surfaceIdentity) resetIdentity(ctx context.Context, key string) {
 	if s.login == nil || key == "" {
 		return
@@ -301,7 +322,7 @@ func (s surfaceIdentity) SignIn(ctx context.Context, username, password string, 
 		return allowed, retry, err
 	}
 	if err := s.allowAttempt(ctx, admit, origUsername, appName); err != nil {
-		s.app.emitLoginFailed(username, "password", "rate_limited", clientName, string(s.surface), remoteIP)
+		s.app.emitLoginFailed(username, "password", loginAdmissionReason(err), clientName, string(s.surface), remoteIP)
 		return "", identityLookupErr(err) // a locked database could not count it, and nobody looked at the password
 	}
 	failed := func(err error, method, reason string) error {
@@ -353,11 +374,6 @@ func (s surfaceIdentity) SignInWithPlex(ctx context.Context, plexToken string, d
 	if s.policy.ExternalIdentity || s.grants == nil || s.login == nil || s.users == nil {
 		return "", core.ErrUnauthorized
 	}
-	ip, ok := frontend.ClientIP(ctx)
-	if !ok || ip.IsUnspecified() || ip.IsMulticast() {
-		return "", core.ErrUnauthorized
-	}
-	remoteIP := ip.String()
 	clientName := device.Product
 	if clientName == "" {
 		clientName = device.Client
@@ -365,20 +381,32 @@ func (s surfaceIdentity) SignInWithPlex(ctx context.Context, plexToken string, d
 			clientName = device.DeviceName
 		}
 	}
+	ip, ok := frontend.ClientIP(ctx)
+	if !ok || ip.IsUnspecified() || ip.IsMulticast() {
+		s.app.emitLoginFailed("", "plex", "client_address_unknown", clientName, string(s.surface), "")
+		return "", core.ErrUnauthorized
+	}
+	remoteIP := ip.String()
+	admissionFailed := func(err error) error {
+		s.app.emitLoginFailed("", "plex", loginAdmissionReason(err), clientName, string(s.surface), remoteIP)
+		return identityLookupErr(err)
+	}
 	appName := s.surfaceAppName(device)
 	exceeded, err := s.login.IPExceeded(ctx, ip)
 	if err != nil {
-		return "", err
+		return "", admissionFailed(err)
 	}
 	if exceeded {
-		s.app.emitLoginFailed("", "plex", "rate_limited", clientName, string(s.surface), remoteIP)
-		return "", s.allowApp(ctx, s.login, ip.String(), appName)
+		err := s.allowApp(ctx, s.login, ip.String(), appName)
+		if err == nil {
+			err = &frontend.IdentityRateLimitError{}
+		}
+		return "", admissionFailed(err)
 	}
 	if s.hostConfig != nil {
 		if cfgTok := strings.TrimSpace(s.hostConfig().Plex.Token); cfgTok != "" && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(plexToken)), []byte(cfgTok)) == 1 {
 			if err := s.allowApp(ctx, s.login, ip.String(), appName); err != nil {
-				s.app.emitLoginFailed("", "plex", "rate_limited", clientName, string(s.surface), remoteIP)
-				return "", err
+				return "", admissionFailed(err)
 			}
 			s.app.emitLoginFailed("", "plex", "invalid_credentials", clientName, string(s.surface), remoteIP)
 			return "", core.ErrUnauthorized
@@ -387,19 +415,18 @@ func (s surfaceIdentity) SignInWithPlex(ctx context.Context, plexToken string, d
 	plexAuth, ok := s.users.(plexAccountAuthenticator)
 	if !ok {
 		if err := s.allowApp(ctx, s.login, ip.String(), appName); err != nil {
-			return "", err
+			return "", admissionFailed(err)
 		}
 		s.app.emitLoginFailed("", "plex", "unavailable", clientName, string(s.surface), remoteIP)
 		return "", core.ErrUnauthorized
 	}
-	user, plexID, authErr := plexAuth.AuthenticatePlexAccount(ctx, plexToken)
+	user, plexID, authErr := plexAuth.AuthenticatePlexAccount(clientnet.WithCaller(ctx, ip), plexToken)
 	key := ip.String()
 	if plexID != 0 {
 		key = "plex:" + strconv.FormatInt(plexID, 10)
 	}
 	if err := s.allowApp(ctx, s.login, key, appName); err != nil {
-		s.app.emitLoginFailed("", "plex", "rate_limited", clientName, string(s.surface), remoteIP)
-		return "", err
+		return "", admissionFailed(err)
 	}
 	if authErr != nil {
 		if errors.Is(authErr, frontend.ErrPlexNotShared) {
@@ -478,7 +505,7 @@ func (s surfaceIdentity) QuickConnectPoll(ctx context.Context, secret string) (s
 	if errors.Is(err, identity.ErrQuickConnectPending) {
 		return "", frontend.ErrQuickConnectPending
 	}
-	return grant, err
+	return grant, identityLookupErr(err)
 }
 
 // QuickConnectPollDevice redeems or replays a secret for one device.
@@ -523,7 +550,7 @@ func (s surfaceIdentity) QuickConnectDetails(ctx context.Context, secret string)
 	}
 	details, err := s.quick.DetailsSurface(ctx, string(s.surface), secret)
 	if err != nil {
-		return frontend.QuickConnectDetails{}, err
+		return frontend.QuickConnectDetails{}, identityLookupErr(err)
 	}
 	return frontend.QuickConnectDetails{Approved: details.Approved, Code: details.Code, Secret: secret, Device: details.Device, CreatedAt: details.CreatedAt, ExpiresAt: details.ExpiresAt}, nil
 }
@@ -578,7 +605,7 @@ func (s surfaceIdentity) checkAppLogin(ctx context.Context) error {
 	}
 	retry, err := s.appLogin.RetryAfter(ctx, string(s.surface), ip)
 	if err != nil {
-		return err
+		return identityLookupErr(err)
 	}
 	if retry > 0 {
 		return &frontend.IdentityRateLimitError{RetryAfter: retry}
@@ -602,6 +629,9 @@ func (s surfaceIdentity) AuthenticateAppPassword(ctx context.Context, username, 
 		if err == nil && viewer != nil {
 			return viewer, nil
 		}
+		if errors.Is(err, frontend.ErrIdentityUnavailable) {
+			return nil, err // nobody looked at the password, so it is no failed attempt
+		}
 	}
 	if err := s.allow(ctx, s.appLogin, string(s.surface)); err != nil {
 		return nil, err
@@ -619,10 +649,17 @@ func (s surfaceIdentity) AuthenticateAppToken(ctx context.Context, username, tok
 	if err := s.checkAppLogin(ctx); err != nil {
 		return nil, err
 	}
-	if credential, ok := s.grants.AppLoginTokenCredential(ctx, string(s.surface), username, token, salt); ok {
+	credential, ok, err := s.grants.AppLoginTokenCredential(ctx, string(s.surface), username, token, salt)
+	if err = identityLookupErr(err); errors.Is(err, frontend.ErrIdentityUnavailable) {
+		return nil, err
+	}
+	if ok {
 		viewer, err := s.Resolve(ctx, credential)
 		if err == nil && viewer != nil {
 			return viewer, nil
+		}
+		if errors.Is(err, frontend.ErrIdentityUnavailable) {
+			return nil, err // nobody looked at the password, so it is no failed attempt
 		}
 	}
 	if err := s.allow(ctx, s.appLogin, string(s.surface)); err != nil {
@@ -667,7 +704,8 @@ func (s surfaceIdentity) GrantScopeCurrent(ctx context.Context, scope string, de
 	if s.grants == nil || s.policy.ExternalIdentity {
 		return nil, core.ErrUnauthorized
 	}
-	return s.grants.GrantScopeCurrent(ctx, string(s.surface), scope, device)
+	viewer, err := s.grants.GrantScopeCurrent(ctx, string(s.surface), scope, device)
+	return viewer, identityLookupErr(err)
 }
 func (s surfaceIdentity) plexConfigured() bool {
 	if s.users == nil {

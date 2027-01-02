@@ -199,7 +199,14 @@ func (m *Manager) registerReleaseProbeCache() {
 // per-track bitrates) already stored for the same content key so an async
 // pre-trailer resume save cannot clobber a completed trailer fill.
 func mergeKnownTrailerFacts(dst *core.MediaInfo, prev core.MediaInfo) {
-	if prev.Size != dst.Size || prev.Duration != dst.Duration {
+	if prev.Size != dst.Size {
+		return
+	}
+	// Keep a shorter Matroska track end over a late header-only save.
+	// Other containers and bitrate estimates are not track durations.
+	if dst.Container == "mkv" && prev.Container == "mkv" && !prev.DurationEstimated && prev.Duration > 0 && prev.Duration < dst.Duration {
+		dst.Duration = prev.Duration
+	} else if prev.Duration != dst.Duration {
 		return
 	}
 	if prev.ChaptersProbed && !dst.ChaptersProbed {
@@ -1525,13 +1532,7 @@ func (m *Manager) versionProbeRequest(ctx context.Context, user *core.User, titl
 		User:   user,
 		Client: caps,
 	}
-	if _, rel, sel, ok := m.ResumedVersionForTitle(ctx, user, title, caps); ok {
-		req.PlayedRelease = rel.ID
-		req.PlayedSelector = sel
-		relCopy := rel
-		req.PlayedReleaseRecord = &relCopy
-		req.ResumePlayback = m.ResumeInProgress(ctx, user.ID, title.Key)
-	}
+	m.AddResume(ctx, &req)
 	return req
 }
 

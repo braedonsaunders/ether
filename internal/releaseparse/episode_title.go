@@ -219,46 +219,82 @@ var reAudioChannelTag = regexp.MustCompile(`^(?:AAC|AC3|EAC3|DD\+|DDP?|DTS(?:-?H
 // that such a word was found.
 func splitEpisodeTail(tailWords []string) (words, rest []string, boundary bool) {
 	for i, w := range tailWords {
-		u := strings.ToUpper(strings.Trim(w, "-"))
-		base := strings.SplitN(u, "-", 2)[0]
-		technical := false
-		for _, kw := range boundaryKeywords {
-			if u == kw || base == kw {
-				technical = true
-				break
-			}
-		}
-		for _, l := range languages {
-			if u == l.token {
-				technical = true
-				break
-			}
-		}
-		if shortLanguageName(u) != "" && reAudioAfterLanguage.MatchString(" "+strings.Join(tailWords[i+1:], " ")) {
-			technical = true
-		}
-		switch u {
-		case "AAC", "AC3", "EAC3", "DDP", "DDP5", "DTS", "TRUEHD", "MP3", "FLAC", "OPUS",
-			"READNFO", "UNCENSORED", "EXTENDED", "WS", "FS", "NTSC", "PAL",
-			// Release tags that can precede the resolution; they are not
-			// episode title words ("Show.S01E01.DV.2160p.WEB").
-			"DV", "DOVI", "HDR10PLUS", "SDR", "HYBRID", "RERIP", "REAL", "10BIT", "DUAL", "DL",
-			"SUBT", "SUBTITULADO", "VOSE", "VOS",
-			"UNCUT", "REMASTERED", "IMAX",
-			"BW", "FINAL", "REPACK2", "REPACK3", "PROPER2",
-			"ALL4", "IP", "ITVX", "MY5", "NORDIC", "DSNP", "AMZN", "ATVP", "NF", "HMAX", "MAX",
-			"PCOK", "HULU", "STAN", "CRAV", "APTV", "APTV+", "CR", "PMTP", "PPLUS", "SHO", "RKTN", "VIKI":
-			technical = true
-		}
-		if reAudioChannelTag.MatchString(u) {
-			technical = true
-		}
-		if technical {
+		if technicalEpisodeWord(tailWords, i) || marksBeforeMetadata(tailWords, i) {
 			return words, tailWords[i:], true
 		}
 		words = append(words, w)
 	}
 	return words, nil, false
+}
+
+// Languages and picture marks that can also be a word of a title. They are a mark
+// where nothing but other marks and the release metadata follow.
+var episodeTailMarks = map[string]bool{
+	"FLEMISH": true, "BASQUE": true, "WELSH": true, "CATALAN": true, "GALICIAN": true, "IRISH": true, "GAELIC": true, "SAMI": true, "FAROESE": true,
+	"LUXEMBOURGISH": true, "VOSTFR": true, "VOSTA": true, "VOSTEN": true, "VOST": true, "VOF": true, "VFF": true, "VFQ": true, "VFI": true, "VF2": true,
+	"SUBFRENCH": true, "TRUEFRENCH": true, "SUBITA": true, "SUBBED": true, "DUBBED": true, "HLG": true, "HDR": true, "HDR10": true, "HFR": true, "50FPS": true, "60FPS": true,
+}
+
+func marksBeforeMetadata(tailWords []string, i int) bool {
+	start := i
+	for i < len(tailWords) && episodeTailMarks[strings.ToUpper(strings.Trim(tailWords[i], "-"))] {
+		i++
+	}
+	return i > start && i < len(tailWords) && technicalEpisodeWord(tailWords, i)
+}
+
+// languagePairTag reports a hyphen-joined list of audio language tags
+// ("SPA-ENG", "ITA-ENG"): release metadata, not an episode subtitle.
+func languagePairTag(u string) bool {
+	parts := strings.Split(u, "-")
+	if len(parts) < 2 {
+		return false
+	}
+	for _, p := range parts {
+		if !slices.ContainsFunc(languages, func(l struct{ token, name string }) bool { return l.token == p }) {
+			return false
+		}
+	}
+	return true
+}
+
+// technicalEpisodeWord reports a word that begins the release metadata.
+func technicalEpisodeWord(tailWords []string, i int) bool {
+	u := strings.ToUpper(strings.Trim(tailWords[i], "-"))
+	base := strings.SplitN(u, "-", 2)[0]
+	technical := languagePairTag(u)
+	for _, kw := range boundaryKeywords {
+		if u == kw || base == kw {
+			technical = true
+			break
+		}
+	}
+	for _, l := range languages {
+		if u == l.token {
+			technical = true
+			break
+		}
+	}
+	if shortLanguageName(u) != "" && reAudioAfterLanguage.MatchString(" "+strings.Join(tailWords[i+1:], " ")) {
+		technical = true
+	}
+	switch u {
+	case "AAC", "AC3", "EAC3", "DDP", "DDP5", "DTS", "TRUEHD", "MP3", "FLAC", "OPUS",
+		"READNFO", "UNCENSORED", "EXTENDED", "WS", "FS", "NTSC", "PAL",
+		// Release tags that can precede the resolution; they are not
+		// episode title words ("Show.S01E01.DV.2160p.WEB").
+		"DV", "DOVI", "HDR10PLUS", "SDR", "HYBRID", "RERIP", "REAL", "10BIT", "DUAL", "DL", "DUAL-AUDIO", "DUALAUDIO",
+		"SUBT", "SUBTITULADO", "VOSE", "VOS",
+		"UNCUT", "REMASTERED", "IMAX",
+		"BW", "FINAL", "REPACK2", "REPACK3", "PROPER2",
+		"ALL4", "IP", "ITVX", "MY5", "NORDIC", "DSNP", "AMZN", "ATVP", "NF", "HMAX", "MAX",
+		"PCOK", "HULU", "STAN", "CRAV", "APTV", "APTV+", "CR", "PMTP", "PPLUS", "SHO", "RKTN", "VIKI":
+		technical = true
+	}
+	if reAudioChannelTag.MatchString(u) {
+		technical = true
+	}
+	return technical
 }
 
 func episodeTail(spaced string, marker []int) (words, rest []string, boundary bool) {
@@ -367,6 +403,17 @@ func trimExplicitPart(words []string) ([]string, bool) {
 		}
 	}
 	return words, false
+}
+
+// EpisodeSubtitleNamesAny uses the same full and split-part evidence as
+// EpisodeSubtitleConflict for the sibling titles on a file target.
+func EpisodeSubtitleNamesAny(name string, titles []string) bool {
+	matches := func(match func(string) bool, ok bool) bool {
+		return ok && slices.ContainsFunc(titles, func(title string) bool {
+			return strings.TrimSpace(title) != "" && matchesCatalogEpisodeTitle(title, match)
+		})
+	}
+	return matches(extractEpisodeTitleMatcher(name, true)) || matches(extractEpisodeTitleMatcherPart(name, true, true))
 }
 
 // EpisodeSubtitleConflict requires a known title of another episode. Titles
@@ -551,10 +598,13 @@ func episodeSeriesYear(name string) seriesYear {
 	consider(reSeasonWord.FindStringIndex(spaced))
 	consider(reOrdinalSeasonWord.FindStringIndex(spaced))
 	consider(reMiniseriesPart.FindStringIndex(spaced))
-	consider(reRussianSeason.FindStringIndex(spaced))
-	consider(reRussianSeasonSuffix.FindStringIndex(spaced))
-	consider(reRussianEpisode.FindStringIndex(spaced))
-	consider(reRussianEpisodeSuffix.FindStringIndex(spaced))
+	if strings.IndexByte(spaced, 0xd0) >= 0 || strings.IndexByte(spaced, 0xd1) >= 0 {
+		consider(reRussianSeason.FindStringIndex(spaced))
+		consider(reRussianSeasonSuffix.FindStringIndex(spaced))
+		consider(reRussianEpisode.FindStringIndex(spaced))
+		consider(reRussianEpisodeSuffix.FindStringIndex(spaced))
+		consider(reRussianCount.FindStringIndex(spaced))
+	}
 	if cut < 0 {
 		return seriesYear{}
 	}

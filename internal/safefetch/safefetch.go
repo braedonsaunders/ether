@@ -9,9 +9,11 @@
 //
 // A configured outbound source proxy resolves its own destinations. For
 // those requests the guard rejects local hostnames and non-public address
-// literals before forwarding the hostname. The proxy is responsible for
-// restricting the addresses it can reach after resolution. Ambient proxies
-// and caller-supplied proxy selectors retain the IP-pinned behavior.
+// literals before forwarding the hostname. An address the owner entered is
+// looked up first and stays direct when it is in their own network. The
+// proxy is responsible for restricting the addresses it can reach after
+// resolution. Ambient proxies and caller-supplied proxy selectors retain
+// the IP-pinned behavior.
 //
 // Route selection and validation apply on each redirect hop. A failed proxy
 // request is never retried directly.
@@ -47,6 +49,7 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -154,7 +157,7 @@ func (g *Guard) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
 		return g.LookupIP(ctx, host)
 	}
 	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
+	if err != nil && len(addrs) == 0 {
 		return nil, err
 	}
 	out := make([]netip.Addr, 0, len(addrs))
@@ -168,7 +171,7 @@ func (g *Guard) lookup(ctx context.Context, host string) ([]netip.Addr, error) {
 		seen[ip] = true
 		out = append(out, ip)
 	}
-	return out, nil
+	return out, err
 }
 
 func (g *Guard) dial(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -186,13 +189,14 @@ func (g *Guard) resolve(ctx context.Context, host string) ([]netip.Addr, error) 
 		return []netip.Addr{ip.Unmap()}, nil
 	}
 	ips, err := g.lookup(ctx, host)
+	// Validate any partial answer before treating the lookup as a failure.
+	if len(ips) != 0 {
+		return ips, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("%w: %s does not resolve", ErrBlocked, host)
-	}
-	return ips, nil
+	return nil, fmt.Errorf("%w: %s does not resolve", ErrBlocked, host)
 }
 
 // ValidatePublicURL checks that rawURL is an http(s) URL whose host
@@ -278,7 +282,8 @@ func allowedTrustedIP(ip netip.Addr, host string, allowLoopback bool) bool {
 type blockLinkLocalKey struct{}
 
 // WithLinkLocalBlocked disallows link-local and special cloud service
-// addresses, even for an explicitly trusted local origin.
+// addresses, even for an explicitly trusted local origin. It defaults to
+// locally validated, pinned IPs when using an outbound proxy.
 func WithLinkLocalBlocked(ctx context.Context) context.Context {
 	return context.WithValue(ctx, blockLinkLocalKey{}, true)
 }
@@ -327,6 +332,7 @@ type routeDecision struct {
 	ip            netip.Addr
 	ips           []netip.Addr
 	host          string // original hostname (no port)
+	port          string
 	targetAddr    string // validated IP:port
 	poolAddr      string // direct pool key, including hostname and address set
 }
@@ -344,12 +350,12 @@ func UsesProxy(ctx context.Context) bool {
 	return ok && dec.proxy != nil
 }
 
-// OriginalDialAddress returns the hostname and port for a direct guarded
-// dial. Connection accounting can use this key while dialing the pinned IP.
+// OriginalDialAddress returns the hostname and port that a guarded dial is for.
+// Connection accounting can use this key while the pinned IP is dialed, or a proxy:
+// it is the host behind the proxy that counts its connections, not the proxy.
 func OriginalDialAddress(ctx context.Context, addr string) string {
-	if dec, ok := decisionFromContext(ctx); ok && dec.proxy == nil {
-		_, port, _ := net.SplitHostPort(dec.targetAddr)
-		return net.JoinHostPort(dec.host, port)
+	if dec, ok := decisionFromContext(ctx); ok {
+		return net.JoinHostPort(dec.host, dec.port)
 	}
 	return addr
 }
@@ -978,19 +984,52 @@ func (p policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if p.selector != nil {
 		proxyURL, category, proxyErr = egress.SelectGuardedProxy(req, p.selector)
 	}
-	// An explicit LAN grant preserves the direct route for local names.
 	directShare, _ := ctx.Value(privateHTTPDirectKey{}).(bool)
-	directShare = directShare && req.URL.Scheme == "http" && privateIPLiteral(req.URL.Hostname())
-	if category != egress.CapDirect && reqTrusted && !hasMediaURLPolicy(ctx) &&
-		(isLocalDNSName(strings.TrimSuffix(strings.ToLower(req.URL.Hostname()), ".")) || directShare) {
+	if category != egress.CapDirect && reqTrusted && !hasMediaURLPolicy(ctx) && directShare &&
+		req.URL.Scheme == "http" && privateIPLiteral(req.URL.Hostname()) {
 		proxyURL, category, proxyErr = nil, egress.CapDirect, nil
+	}
+	approvedStart, playbackDNS := ctx.Value(playbackProxyDNSKey{}).(bool)
+	byName := !playbackDNS && ctx.Value(blockLinkLocalKey{}) != true && (!p.guard.RequireProxyDNSOrigin || hasProxyDNSOrigin(req))
+	var ips []netip.Addr
+	if category != egress.CapDirect && reqTrusted && !hasMediaURLPolicy(ctx) {
+		// The owner entered this address. It may be in their own network,
+		// which the proxy cannot reach, so its answer decides the route.
+		found, final, err := p.guard.lookupOwnerAddress(ctx, req.URL.Hostname(), allowLoopback, byName)
+		var refused *BlockedAddressError
+		switch public := publicOnly(found); {
+		case err != nil && (final || errors.As(err, &refused) || ctx.Err() != nil):
+			return nil, err
+		case err != nil:
+			// No answer here: the proxy may know the name.
+		case len(public) == 0:
+			ips = found
+			proxyURL, category, proxyErr = nil, egress.CapDirect, nil
+		case final:
+			// A public answer never leaves past the proxy.
+			ips, byName = public, false
+		}
 	}
 	if category != egress.CapDirect && proxyErr != nil {
 		return nil, proxyErr
 	}
-	if proxyURL != nil && category != egress.CapDirect &&
-		ctx.Value(blockLinkLocalKey{}) != true &&
-		(!p.guard.RequireProxyDNSOrigin || hasProxyDNSOrigin(req)) {
+	if playbackDNS && proxyURL != nil && category != egress.CapDirect && !reqTrusted {
+		noProxy := egress.NoProxyMatches(req.URL)
+		byName = approvedStart && !noProxy
+		if !byName {
+			var err error
+			ips, err = p.guard.resolveValidatedIPs(ctx, req.URL.Hostname(), false, false)
+			if err != nil {
+				if errors.Is(err, ErrBlocked) || ctx.Err() != nil || noProxy {
+					return nil, err
+				}
+				// Only a lookup failure permits proxy-side DNS. Answers
+				// rejected by the public-address policy are final.
+				byName = true
+			}
+		}
+	}
+	if proxyURL != nil && category != egress.CapDirect && byName {
 		if err := supportedProxy(proxyURL); err != nil {
 			return nil, err
 		}
@@ -999,9 +1038,11 @@ func (p policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	// Direct connections and generic proxies keep address validation and
 	// pinning. Configured LAN origins stay direct when this check permits them.
-	ips, err := p.guard.resolveValidatedIPs(ctx, req.URL.Hostname(), p.trusted, allowLoopback)
-	if err != nil {
-		return nil, err
+	var err error
+	if ips == nil {
+		if ips, err = p.guard.resolveValidatedIPs(ctx, req.URL.Hostname(), p.trusted, allowLoopback); err != nil {
+			return nil, err
+		}
 	}
 	ip := ips[0]
 	if !IsPublicIP(ip) {
@@ -1021,6 +1062,7 @@ func (p policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		ip:            ip,
 		ips:           ips,
 		host:          req.URL.Hostname(),
+		port:          port,
 		targetAddr:    net.JoinHostPort(ip.String(), port),
 	}
 	bound := req.Clone(context.WithValue(ctx, routeDecisionKey{}, dec))
@@ -1071,6 +1113,11 @@ func (p policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if resp != nil {
 		resp.Request = req
+		if playbackDNS && reqTrusted && proxyURL == nil && !slices.ContainsFunc(ips, func(ip netip.Addr) bool {
+			return !IsPrivateLANIP(ip) && !ip.Unmap().IsLoopback()
+		}) {
+			resp.Request = req.WithContext(context.WithValue(ctx, localPlaybackResponseKey{}, true))
+		}
 	}
 	return resp, err
 }

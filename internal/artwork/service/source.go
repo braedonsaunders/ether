@@ -36,6 +36,7 @@ type Source struct {
 	AssetFolder          func() string
 	Assets               *artwork.LocalAssets
 	LandscapeThumb       bool
+	UntimedEventPosters  bool // see core.FrontendHostPolicy
 	Catalog              core.StoredTitleLookup
 	GuideArtwork         func(context.Context, string, int, core.MediaType) (string, string, error)
 	CollectionDevice     string
@@ -46,14 +47,18 @@ type Source struct {
 	LiveTV               interface {
 		PermittedChannels(context.Context, *core.User, []string) (map[string]livetv.Channel, error)
 	}
-	Discovery          *frontend.DiscoveryFeatures
-	Images             frontend.ArtworkImageCache
-	ImageURL           core.ImageURLFunc
-	Palettes           *PaletteCache
-	Now                func() time.Time
-	DefaultLanguage    func() string
-	Variants           func(*core.Title, string) (*frontend.ArtworkImages, bool)
-	CachedVariants     func(*core.Title, string) (*frontend.ArtworkImages, bool)
+	Discovery       *frontend.DiscoveryFeatures
+	Images          frontend.ArtworkImageCache
+	ImageURL        core.ImageURLFunc
+	Palettes        *PaletteCache
+	Now             func() time.Time
+	DefaultLanguage func() string
+	Variants        func(*core.Title, string) (*frontend.ArtworkImages, bool)
+	CachedVariants  func(*core.Title, string) (*frontend.ArtworkImages, bool)
+	// WideArt, when set, is the wide pictures with the title on them that are
+	// asked for only when a card is drawn: what has been answered, and whether
+	// an answer is still to come.
+	WideArt            func(context.Context, *core.Title) ([]core.ArtworkImageFile, bool)
 	PrepareTitlePolicy func(context.Context, *core.User, []core.Title) context.Context
 	Metadata           func(context.Context, frontend.ArtworkRequest, frontend.Image) frontend.Image
 	meta               *MetadataQueue
@@ -407,6 +412,7 @@ func (a Source) entriesForPageViewer(ctx context.Context, req frontend.ArtworkRe
 	if primaryOnly {
 		haveKind = map[string]bool{}
 	}
+	var selected frontend.DiscoveryArtworkSelection
 	add := func(kind, source string, entry frontendArtworkEntry) {
 		if !frontend.ArtworkKindWanted(ctx, kind) {
 			return
@@ -434,10 +440,13 @@ func (a Source) entriesForPageViewer(ctx context.Context, req frontend.ArtworkRe
 			Kind: kind, Path: ref, Tag: ref, Subject: entry.subject,
 			Width: entry.image.Width, Height: entry.image.Height,
 		}
+		if kind == frontend.ImageBackdrop {
+			entry.image.WideVersion = selected.WideCardVersion
+			entry.image.ArtVersion = selected.WideArtVersion
+		}
 		entry.virtualSeason = virtualSeason
 		entries = append(entries, entry)
 	}
-	var selected frontend.DiscoveryArtworkSelection
 	if title != nil && virtualSeason == nil && s.Discovery != nil {
 		allowed := false
 		if frontend.CalendarArtwork(ctx) || pageViewer != nil && s.PrepareTitlePolicy != nil {
@@ -1335,6 +1344,12 @@ func (a Source) generatedPoster(ctx context.Context, t, virtualSeason *core.Titl
 		title.PosterPath = ""
 		t = &title
 	}
+	if a.UntimedEventPosters && t != nil && t.Event != nil {
+		title, event := *t, *t.Event
+		event.Label = event.Short
+		title.Event = &event
+		t = &title
+	}
 	return artwork.ForTitle(t)
 }
 
@@ -1385,9 +1400,9 @@ func (a Source) fallbackParents(ctx context.Context, titles []core.Title) []core
 	return out
 }
 
-// WithLandscapeThumb returns a scoped copy with the adapter-selected thumb shape.
-func (a Source) WithLandscapeThumb(landscape bool) frontend.Artwork {
-	a.LandscapeThumb = landscape
+// WithHostPolicy returns a scoped copy with what the adapter chose for pictures.
+func (a Source) WithHostPolicy(policy core.FrontendHostPolicy) frontend.Artwork {
+	a.LandscapeThumb, a.UntimedEventPosters = policy.LandscapeThumb, policy.UntimedEventPosters
 	return &a
 }
 

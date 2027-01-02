@@ -300,8 +300,8 @@ func TestSeasonLeadWithoutItsFile(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newSeasonShow(t, 6, 6)
 			ctx := t.Context()
-			tc.setup(w)
 			j := w.sendTo(4, hash)
+			tc.setup(w)
 			j = w.run(w.NewPass(), j)
 			last, _ := j.LastAttempt()
 			if end, _ := j.SeasonEnd(); end != keep.EndEpisode || last.Outcome != tc.last || j.Adds != 1 || w.binding(j).HoldID != 0 {

@@ -16,6 +16,10 @@ type MusicParentScope struct {
 }
 
 func (s *Service) BrowseMusicParents(ctx context.Context, q BrowseQuery, scopes []MusicParentScope, search string, offset int, countOnly bool) (BrowsePage, error) {
+	q.opened = len(tokenizeSearchQuery(search)) > 0
+	for _, scope := range scopes {
+		q.opened = q.opened || len(scope.Refs) > 0 && len(scope.PersonIDs) == 0
+	}
 	limit := q.Limit
 	col, kind, desc, defaultDesc := parseBrowseSort(q)
 	plan, err := s.buildBrowsePlan(ctx, q, "", q.Level, col, kind, desc, defaultDesc, limit, browseTallyInfo{})

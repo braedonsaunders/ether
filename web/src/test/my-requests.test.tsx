@@ -1,16 +1,21 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { MyRequests } from "../pages/me/MyRequests";
+import { MyRequests, useMyRequests } from "../pages/me/MyRequests";
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
 
+function Own() {
+  const requests = useMyRequests("grant");
+  return requests.length ? <MyRequests requests={requests} /> : null;
+}
+
 const show = (answer: () => Response) => {
   const fetch = vi.fn(async () => answer());
   vi.stubGlobal("fetch", fetch);
-  const view = render(<MyRequests token="grant" />);
+  const view = render(<Own />);
   return { ...view, fetch };
 };
 const row = (over: object) => ({ key: "1", title: "Film", state: "open", ...over });

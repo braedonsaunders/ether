@@ -192,19 +192,12 @@ func TestManualPickIdentityRejectionDoesNotPoisonRetry(t *testing.T) {
 	if len(h.resolver.excludes) != callsBeforeRetry {
 		t.Fatalf("RetryVersionCopy ran SameTier retry after identity rejection (resolves=%d, want %d)", len(h.resolver.excludes), callsBeforeRetry)
 	}
-	if h.m.isReleaseStale(t.Context(), epKey, "remux-pick") {
-		t.Fatal("exact manual pick identity rejection marked release stale")
-	}
 
-	// Non-exact slot failover must also skip noteStaleRelease on open-boundary identity rejection.
 	fallbackPS, err := h.m.PrepareVariant(t.Context(), owner, epKey, caps, slot)
 	if err != nil || fallbackPS == nil || fallbackPS.Resolution.Release.ID != "web-alt" {
 		t.Fatalf("non-exact slot fallback: ps=%+v err=%v", fallbackPS, err)
 	}
 	h.m.Stop(fallbackPS.ID)
-	if h.m.isReleaseStale(t.Context(), epKey, "remux-pick") {
-		t.Fatal("non-exact slot identity rejection marked release stale (poisoning later tries)")
-	}
 
 	// Once the target mapping matches the episode, retrying the slot plays remux-pick without excluding it.
 	h.resolver.mu.Lock()

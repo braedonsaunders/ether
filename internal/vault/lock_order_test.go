@@ -61,7 +61,7 @@ func TestRecordAndHealthLockInOneOrder(t *testing.T) {
 				// both end when it does not, for they must not outlive the database.
 				waits := func(pid int, second <-chan error, free func()) {
 					t.Helper()
-					deadline := time.Now().Add(30 * time.Second)
+					deadline := time.Now().Add(2 * time.Minute)
 					for waiting := 0; waiting == 0; time.Sleep(time.Millisecond) {
 						select {
 						case err := <-second:

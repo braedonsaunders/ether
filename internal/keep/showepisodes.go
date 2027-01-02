@@ -373,7 +373,7 @@ func (s *Store) renameKept(ctx context.Context, sh showRow, renamed map[string]s
 
 // shownBy reports whether a show keeps the title and has the ids of by.
 func (s *Store) shownBy(ctx context.Context, keep int64, by core.MetadataSourceID) (yes bool, err error) {
-	if ok, err := s.applied(ctx, "keep", showPassStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return false, err
 	}
 	return yes, s.each(ctx, `SELECT COALESCE((SELECT order_by FROM keep_titles WHERE id=CAST(r.source AS BIGINT)),'') FROM keep_reasons r WHERE r.keep_id=`+titleSQL(`?`)+` AND r.reason='monitor'`, func(rows *sql.Rows) error {
@@ -423,7 +423,7 @@ func (s *Store) wanted(ctx context.Context, id int64) (bool, error) {
 
 // unwanted are those of ids that are not wanted, in order.
 func (s *Store) unwanted(ctx context.Context, ids []int64) ([]int64, error) {
-	if ok, err := s.applied(ctx, "keep", renumberStep, showPassStep); err != nil || !ok || len(ids) == 0 {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok || len(ids) == 0 {
 		return nil, err
 	}
 	for range 3 {

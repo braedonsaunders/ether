@@ -42,12 +42,12 @@ func newWireServer(t *testing.T) *wireServer {
 		case "caps":
 			fmt.Fprint(w, strings.Replace(loadFixture(t, "caps.xml", ws.srv.URL), "</categories>", `<category id="3000"/><category id="7000"/></categories>`, 1))
 		case "get":
-			fmt.Fprint(w, `<?xml version="1.0"?><nzb><file/></nzb>`)
+			fmt.Fprint(w, fakeNZB)
 		case "tvsearch", "movie":
 			fmt.Fprint(w, loadFixture(t, "tv.xml", ws.srv.URL))
 		default:
 			if r.URL.Path == "/dl/file.nzb" {
-				fmt.Fprint(w, `<?xml version="1.0"?><nzb><file/></nzb>`)
+				fmt.Fprint(w, fakeNZB)
 				return
 			}
 			fmt.Fprint(w, loadFixture(t, "movie.xml", ws.srv.URL))

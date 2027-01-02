@@ -161,7 +161,7 @@ func TestHeldSeasonOfAnOldShow(t *testing.T) {
 // A season that comes out at once is posted whole on that day, while the catalogue can
 // have a date a week later for each episode.
 func TestSeasonThatComesOutAtOnce(t *testing.T) {
-	for season, out := range map[int]time.Time{1: time.Date(2024, 11, 20, 0, 0, 0, 0, time.UTC), 2: time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)} {
+	for season, out := range map[int]time.Time{1: time.Date(2024, 11, 20, 0, 0, 0, 0, time.UTC), 2: time.Date(2025, 11, 20, 0, 0, 0, 0, time.UTC)} {
 		for _, number := range []int{1, 8} {
 			title := lanternEpisode(season, number)
 			title.ShowKey, title.ShowYear, title.Released = core.ShowKey(77), 2024, out.AddDate(0, 0, 7*(number-1))

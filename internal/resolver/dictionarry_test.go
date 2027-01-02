@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -354,10 +355,16 @@ func TestDictionarryCompilesOrderedOpsAndResolvesProfiles(t *testing.T) {
 }
 
 func TestDictionarryRejectsUnsafeSQLAndDuplicateOps(t *testing.T) {
-	badSQL := dictionarryTestFiles()
-	badSQL["ops/2.evil.sql"] = `ATTACH DATABASE ':memory:' AS evil;`
-	if _, err := compileDictionarryArchive(context.Background(), buildDictionarryTarGz(t, badSQL)); !errors.Is(err, ErrDictionarryUnavailable) {
-		t.Fatalf("expected unsafe SQL rejection, got %v", err)
+	for _, query := range []string{
+		`ATTACH DATABASE ':memory:' AS private_statement;`,
+		`INSERT INTO tags (name) SELECT name FROM tags ORDER BY 'private_statement';`,
+	} {
+		badSQL := dictionarryTestFiles()
+		badSQL["ops/2.evil.sql"] = query
+		if _, err := compileDictionarryArchive(t.Context(), buildDictionarryTarGz(t, badSQL)); !errors.Is(err, ErrDictionarryUnavailable) ||
+			!strings.Contains(err.Error(), "ops/2.evil.sql") || strings.Contains(err.Error(), "private_statement") {
+			t.Fatalf("expected the rejected file name without its SQL, got %v", err)
+		}
 	}
 
 	dupSeq := dictionarryTestFiles()
@@ -408,26 +415,18 @@ func TestDictionarrySkipsProfilesWithoutPlayableQualities(t *testing.T) {
 }
 
 func TestDictionarryCompilesBaseSQLDataset(t *testing.T) {
-	// Dictionarry-Hub/database, ops/0.rosettarr.sql at
-	// 857e0b9a46ca2f387e3ac2aae75875ef017ea96d (the issue #128 snapshot).
+	// Dictionarry-Hub/database v2 at 7f8638abd (issue #2112).
 	basePath := os.Getenv("ETHER_TEST_DICTIONARRY_BASE_SQL")
 	if basePath == "" {
-		t.Skip("set ETHER_TEST_DICTIONARRY_BASE_SQL to the issue #128 snapshot")
+		t.Skip("set ETHER_TEST_DICTIONARRY_BASE_SQL to the v2 archive, ops directory, or its 0.rosettarr.sql")
 	}
-	baseBytes, err := os.ReadFile(basePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	files := map[string]string{
-		"pcd.json":            `{"dependencies":{"https://github.com/Dictionarry-Hub/schema":"1.1.0"}}`,
-		"ops/0.rosettarr.sql": string(baseBytes),
-	}
-	cat, err := compileDictionarryArchive(context.Background(), buildDictionarryTarGz(t, files))
+	archive := readDictionarryTestDataset(t, basePath)
+	cat, err := compileDictionarryArchive(t.Context(), archive)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(cat.profiles[AppRadarr]) != 11 || len(cat.profiles[AppSonarr]) != 11 {
-		t.Fatalf("expected 11 radarr and 11 sonarr profiles from base.sql, got %d / %d", len(cat.profiles[AppRadarr]), len(cat.profiles[AppSonarr]))
+		t.Fatalf("expected 11 radarr and 11 sonarr profiles from the dataset, got %d / %d", len(cat.profiles[AppRadarr]), len(cat.profiles[AppSonarr]))
 	}
 	for _, app := range []string{AppRadarr, AppSonarr} {
 		for _, want := range []string{"2160p-remux", "1080p-efficient"} {
@@ -445,4 +444,41 @@ func TestDictionarryCompilesBaseSQLDataset(t *testing.T) {
 			}
 		}
 	}
+}
+
+func readDictionarryTestDataset(t *testing.T, path string) []byte {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.IsDir() {
+		if !strings.HasSuffix(path, ".sql") {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return data
+		}
+		path = filepath.Dir(path)
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(path, entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		files["ops/"+entry.Name()] = string(data)
+	}
+	if len(files) <= 1 {
+		t.Fatalf("expected the full ops directory at %q", path)
+	}
+	return buildDictionarryTarGz(t, files)
 }

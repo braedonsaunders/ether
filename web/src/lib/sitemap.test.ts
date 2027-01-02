@@ -9,6 +9,28 @@ import type { Descriptor } from "./extend";
 const pages = descriptors.filter((d) => d.kind === "page") as Descriptor<PageMeta>[];
 
 describe("sitemap", () => {
+  it("finds cache libraries and stored releases separately", () => {
+    for (const index of [destinations(), destinationsFrom(pages)]) {
+      const tabs = index.filter((d) => d.page === "Cache");
+      expect(tabs.map((d) => d.title)).toEqual([
+        "Overview",
+        "Libraries",
+        "Releases",
+        "Explorer",
+        "Preloading",
+        "Artwork",
+      ]);
+      expect(tabs.find((d) => d.title === "Releases")?.href).toBe("/cache/releases");
+    }
+    expect(settingsIndex()).toContainEqual(
+      expect.objectContaining({
+        title: "Search releases",
+        where: "Cache › Releases",
+        href: "/cache/releases",
+      }),
+    );
+  });
+
   it("indexes per-library Rules and Settings without global library settings", () => {
     const hrefs = destinations().map((d) => d.href);
     expect(hrefs.filter((h) => h.startsWith("/libraries/"))).toEqual([

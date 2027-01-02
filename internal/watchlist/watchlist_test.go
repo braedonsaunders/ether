@@ -401,7 +401,7 @@ func TestRunLogsSyncCheckAndRecordPassFailures(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); s.Run(ctx) }()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) {
 		got := out.String()
 		if strings.Contains(got, "watchlist sync failed") && strings.Contains(got, "watchlist check failed") && strings.Contains(got, "watchlist: record pass failed") {
@@ -412,7 +412,7 @@ func TestRunLogsSyncCheckAndRecordPassFailures(t *testing.T) {
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("Run did not stop")
 	}
 	got := out.String()

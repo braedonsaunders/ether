@@ -14,6 +14,9 @@ type WatchlistSnapshot struct {
 	Unsaid bool
 	// Capped marks a valid prefix that can refresh observed titles.
 	Capped bool
+	// Unidentified holds the entries Titles leaves out because the source
+	// gave no TMDB ID: their type and whatever IDs it did give.
+	Unidentified []Title
 }
 
 // Finish says of a list that was read to where it ends whether that is all of it
@@ -31,3 +34,7 @@ func (s *WatchlistSnapshot) Finish(name string, count *ListCount) error {
 	s.Complete = !s.Capped
 	return nil
 }
+
+// ErrTraktWatchlistFull is a Trakt watchlist write refused because the
+// account is at its list limit (HTTP 420, Account Limit Exceeded).
+var ErrTraktWatchlistFull = errors.New("trakt watchlist: account limit exceeded")

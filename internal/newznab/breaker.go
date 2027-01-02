@@ -49,20 +49,53 @@ type breakerTicket struct {
 }
 
 type breaker struct {
-	mu        sync.Mutex
-	threshold int // consecutive failures before opening; 0 = breakerThreshold
-	failures  int // consecutive transient failures
-	trips     int // consecutive trips, for the pause back-off
-	openUntil time.Time
-	outageAt  time.Time
-	probing   bool // the one half-open trial request is in flight
-	rampLimit int  // >0 while ramping after a probe: max concurrent in-flight requests
-	rampOK    int  // consecutive successes completed in the current rampLimit tier
-	inFlight  int  // admitted requests currently running
-	epoch     uint64
+	mu         sync.Mutex
+	threshold  int // consecutive failures before opening; 0 = breakerThreshold
+	failures   int // consecutive transient failures
+	trips      int // consecutive trips, for the pause back-off
+	openUntil  time.Time
+	outageAt   time.Time
+	probing    bool // the one half-open trial request is in flight
+	rampLimit  int  // >0 while ramping after a probe: max concurrent in-flight requests
+	rampOK     int  // consecutive successes completed in the current rampLimit tier
+	inFlight   int  // admitted requests currently running
+	epoch      uint64
+	resetEpoch uint64 // tickets from earlier endpoints no longer own slots
 
 	samples [latencySamples]time.Duration
 	n, next int
+}
+
+// reset forgets an endpoint's outage: a new address or key has not
+// failed yet, so the old endpoint's pause, ramp and latency samples do
+// not describe it. Tickets already admitted settle as no-ops (epoch).
+func (b *breaker) reset() (wasOutage bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	wasOutage = !b.outageAt.IsZero()
+	b.failures, b.trips = 0, 0
+	b.openUntil, b.outageAt = time.Time{}, time.Time{}
+	b.probing, b.rampLimit, b.rampOK, b.inFlight = false, 0, 0, 0
+	b.samples, b.n, b.next = [latencySamples]time.Duration{}, 0, 0
+	b.epoch++
+	b.resetEpoch = b.epoch
+	return wasOutage
+}
+
+func (c *Client) resetBreakers() bool {
+	was := c.br.reset()
+	c.backgroundBR.reset()
+	return was
+}
+
+func (c *Client) reportRecovery(outage time.Duration) {
+	c.logger().Info("indexer is answering again")
+	c.publishDomainEvent(events.EventIndexerServiceRecovered, events.IndexerServiceRecoveredPayload{
+		IndexerID:        c.indexerID(),
+		IndexerName:      c.Name(),
+		Kind:             c.indexerKind(),
+		OutageDurationMS: outage.Milliseconds(),
+	})
 }
 
 // pausedUntil returns the Unix timestamp until which the breaker skips the
@@ -151,6 +184,9 @@ func (b *breaker) timeout(ceiling, floor time.Duration) time.Duration {
 func (b *breaker) done(now time.Time, tk breakerTicket, failed bool, sample time.Duration) (opened time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if tk.admitted && tk.epoch < b.resetEpoch {
+		return 0
+	}
 	if tk.admitted && b.inFlight > 0 {
 		b.inFlight--
 	}
@@ -215,15 +251,15 @@ func (b *breaker) outageSnapshot(now time.Time) (failures int, started time.Time
 	return b.failures, b.outageAt
 }
 
-func (b *breaker) clearOutage(now time.Time) time.Duration {
+func (b *breaker) clearOutage(now time.Time, tk breakerTicket) (time.Duration, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.outageAt.IsZero() {
-		return 0
+	if tk.epoch != b.epoch || b.outageAt.IsZero() {
+		return 0, false
 	}
 	d := max(time.Duration(0), now.Sub(b.outageAt))
 	b.outageAt = time.Time{}
-	return d
+	return d, true
 }
 
 // neutral releases an admitted slot whose request ended without a verdict (the
@@ -233,7 +269,7 @@ func (b *breaker) neutral(tk breakerTicket) {
 		return
 	}
 	b.mu.Lock()
-	if b.inFlight > 0 {
+	if tk.epoch >= b.resetEpoch && b.inFlight > 0 {
 		b.inFlight--
 	}
 	if tk.probe && tk.epoch == b.epoch {
@@ -370,7 +406,8 @@ func (c *Client) guardSearch(ctx context.Context, hostURL string, adaptive bool,
 		return res, nil
 	}
 	var releaseRefusal *GrabRefusal
-	if err != nil && (errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrIndexerHostBusy) || errors.As(err, &releaseRefusal) || callerLeft(ctx)) {
+	var rest *accountRestError
+	if err != nil && (errors.As(err, &rest) || errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrIndexerHostBusy) || errors.As(err, &releaseRefusal) || callerLeft(ctx)) {
 		// The caller went away, or a budget or rate-limit pause (which
 		// has its own back-off) refused the request: no verdict.
 		settled = true
@@ -423,14 +460,9 @@ func (c *Client) settleBreaker(ctx context.Context, br *breaker, tk breakerTicke
 			Error:               classifyIndexerError(err),
 		})
 	} else if tk.probe && !failed {
-		c.log.Info("indexer is answering again")
-		outageDur := c.br.clearOutage(now)
-		c.publishDomainEvent(events.EventIndexerServiceRecovered, events.IndexerServiceRecoveredPayload{
-			IndexerID:        c.indexerID(),
-			IndexerName:      c.Name(),
-			Kind:             c.indexerKind(),
-			OutageDurationMS: outageDur.Milliseconds(),
-		})
+		if d, ok := br.clearOutage(now, tk); ok {
+			c.reportRecovery(d)
+		}
 	}
 }
 
@@ -455,6 +487,10 @@ func (c *Client) noteCapsTimeout(ctx context.Context, br *breaker, err error, st
 // every caller until a known time is a gap (searchGapError). For Keep it is none, for the
 // failures say nothing of when the indexer answers again.
 func (c *Client) searchPaused(ctx context.Context) error {
+	if err := c.accountRest(ctx, false); err != nil {
+		noteSearchMiss(ctx, err)
+		return err
+	}
 	now := c.now()
 	if c.br.blocked(now) || (backgroundFlight(ctx) && c.backgroundBR.blocked(now)) {
 		err := fmt.Errorf("indexer %q: %w", c.Name(), ErrIndexerPaused)

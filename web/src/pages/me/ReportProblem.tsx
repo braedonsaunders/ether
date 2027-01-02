@@ -1,7 +1,14 @@
-import { Badge, Button, Label, Select, Textarea, toast } from "@braedonsaunders/appkit-ui";
+import {
+  Badge,
+  Button,
+  Label,
+  Select,
+  SettingsSection,
+  Textarea,
+  toast,
+} from "@braedonsaunders/appkit-ui";
 import { Drawer } from "../../components/Drawer";
-import { ChevronRight, Flag } from "lucide-react";
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { t } from "../../i18n";
 import { formatDateTime, isPlainObject } from "../../lib/format";
 import { reportReasonLabel, reportReasons } from "../../lib/report-reasons";
@@ -27,23 +34,22 @@ function isReportablePlay(value: unknown): value is Play {
   );
 }
 
-export function ReportProblem({ token, asRow = false }: { token: string; asRow?: boolean }) {
-  const [open, setOpen] = useState(false);
+const REPORTS = "/ether/api/me/reports";
+
+/** The last plays are on the page itself; one of them opens to say what was wrong. */
+export function ReportProblem({ token }: { token: string }) {
   const [plays, setPlays] = useState<Play[] | null>(null);
-  const [error, setError] = useState("");
+  const [loadFailed, setLoadFailed] = useState(false);
   const [play, setPlay] = useState<Play | null>(null);
+  const [error, setError] = useState("");
   const [reason, setReason] = useState("");
   const [note, setNote] = useState("");
   const [sending, setSending] = useState(false);
-  const url = "/ether/api/me/reports";
-  const auth = { Authorization: `Bearer ${token}` };
 
-  async function load() {
-    setOpen(true);
-    setPlays(null);
-    setError("");
+  const load = useCallback(async () => {
+    setLoadFailed(false);
     try {
-      const response = await fetch(url, { headers: auth });
+      const response = await fetch(REPORTS, { headers: { Authorization: `Bearer ${token}` } });
       if (!response.ok) throw new Error();
       const data: unknown = await response.json();
       if (
@@ -55,18 +61,25 @@ export function ReportProblem({ token, asRow = false }: { token: string; asRow?:
       }
       setPlays(data.plays);
     } catch {
-      setError(t("Couldn't load your recent plays."));
+      setLoadFailed(true);
     }
-  }
+  }, [token]);
+  useEffect(() => {
+    void load();
+  }, [load]);
 
   async function send() {
     if (!play || !reason || sending) return;
     setSending(true);
     setError("");
     try {
-      const response = await fetch(url, {
+      const response = await fetch(REPORTS, {
         method: "POST",
-        headers: { ...auth, "Content-Type": "application/json", "X-Ether-Request": "1" },
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          "X-Ether-Request": "1",
+        },
         body: JSON.stringify({ playId: play.playId, reason, note }),
       });
       if (!response.ok) {
@@ -78,7 +91,8 @@ export function ReportProblem({ token, asRow = false }: { token: string; asRow?:
         return;
       }
       toast.success(t("Report sent"));
-      setOpen(false);
+      setPlay(null);
+      void load();
     } catch {
       setError(t("Your report couldn't be sent. Try again."));
     } finally {
@@ -86,138 +100,117 @@ export function ReportProblem({ token, asRow = false }: { token: string; asRow?:
     }
   }
 
-  function openReport() {
-    setPlay(null);
-    void load();
-  }
-
   return (
     <>
-      {asRow ? (
-        <button
-          type="button"
-          aria-label={t("Report a problem")}
-          className="flex w-full min-w-0 items-center justify-between gap-4 px-5 py-4 text-left transition-colors hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
-          onClick={openReport}
-        >
-          <span className="flex min-w-0 items-center gap-3">
-            <Flag size={16} aria-hidden="true" className="shrink-0 text-fg-muted" />
-            <span className="min-w-0">
-              <span className="block text-sm font-medium text-fg">{t("Report a problem")}</span>
-              <span className="block text-sm text-fg-muted">
-                {t("Let the server owner know about a playback problem.")}
-              </span>
-            </span>
-          </span>
-          <ChevronRight size={16} aria-hidden="true" className="shrink-0 text-fg-subtle" />
-        </button>
-      ) : (
-        <Button variant="outline" onClick={openReport}>
-          <Flag size={16} /> {t("Report a problem")}
-        </Button>
-      )}
+      <SettingsSection title={t("Report a problem")}>
+        {loadFailed ? (
+          <div className="space-y-3 px-5 py-4">
+            <p role="alert" className="text-sm text-danger">
+              {t("Couldn't load your recent plays.")}
+            </p>
+            <Button variant="outline" size="sm" onClick={() => void load()}>
+              {t("Try again")}
+            </Button>
+          </div>
+        ) : plays?.length ? (
+          <ul className="divide-y divide-border">
+            {plays.map((recent) => (
+              <li
+                key={recent.playId}
+                className="flex flex-wrap items-center justify-between gap-3 px-5 py-3"
+              >
+                <div className="min-w-0 flex-[1_1_9rem] [overflow-wrap:anywhere]">
+                  <p className="text-sm font-medium text-fg">{recent.title}</p>
+                  <p className="text-sm text-fg-muted">
+                    {formatDateTime(new Date(recent.started * 1000))}
+                  </p>
+                </div>
+                {recent.reported ? (
+                  <Badge variant="secondary">{t("Reported")}</Badge>
+                ) : (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    aria-label={t("Report {title}", { title: recent.title })}
+                    onClick={() => {
+                      setPlay(recent);
+                      setReason("");
+                      setNote("");
+                      setError("");
+                    }}
+                  >
+                    {t("Report")}
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p role="status" className="px-5 py-4 text-sm text-fg-muted">
+            {plays ? t("No recent plays") : t("Loading…")}
+          </p>
+        )}
+      </SettingsSection>
       <Drawer
-        open={open}
+        open={Boolean(play)}
         size="md"
         title={t("Report a problem")}
         onClose={() => {
-          if (!sending) setOpen(false);
+          if (!sending) setPlay(null);
         }}
         footer={
-          play ? (
-            <>
-              <Button
-                variant="outline"
-                disabled={sending}
-                onClick={() => {
-                  setPlay(null);
-                  setError("");
-                }}
-              >
-                {t("Back")}
-              </Button>
-              <Button disabled={sending || !reason} onClick={() => void send()}>
-                {t("Send report")}
-              </Button>
-            </>
-          ) : undefined
+          <>
+            <Button variant="outline" disabled={sending} onClick={() => setPlay(null)}>
+              {t("Cancel")}
+            </Button>
+            <Button disabled={sending || !reason} onClick={() => void send()}>
+              {t("Send report")}
+            </Button>
+          </>
         }
       >
-        <div className="space-y-4">
-          {play ? (
-            <>
-              <div>
-                <h3 className="font-semibold">{play.title}</h3>
-                {play.releaseName ? (
-                  <p className="break-words text-sm text-fg-muted">{play.releaseName}</p>
-                ) : null}
-              </div>
-              <div className="space-y-1">
-                <Label htmlFor="release-report-reason">{t("Reason")}</Label>
-                <Select
-                  id="release-report-reason"
-                  value={reason}
-                  onChange={(event) => setReason(event.target.value)}
-                >
-                  <option value="" disabled>
-                    {t("Choose a reason")}
+        {play ? (
+          <div className="space-y-4">
+            <div>
+              <h3 className="font-semibold">{play.title}</h3>
+              {play.releaseName ? (
+                <p className="break-words text-sm text-fg-muted">{play.releaseName}</p>
+              ) : null}
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="release-report-reason">{t("Reason")}</Label>
+              <Select
+                id="release-report-reason"
+                value={reason}
+                onChange={(event) => setReason(event.target.value)}
+              >
+                <option value="" disabled>
+                  {t("Choose a reason")}
+                </option>
+                {reportReasons.map((option) => (
+                  <option key={option} value={option}>
+                    {reportReasonLabel(option)}
                   </option>
-                  {reportReasons.map((option) => (
-                    <option key={option} value={option}>
-                      {reportReasonLabel(option)}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-              <div className="space-y-1">
-                <Label htmlFor="release-report-note">{t("Note (optional)")}</Label>
-                <Textarea
-                  id="release-report-note"
-                  value={note}
-                  maxLength={280}
-                  rows={3}
-                  onChange={(event) => setNote(event.target.value)}
-                />
-              </div>
-            </>
-          ) : plays?.length ? (
-            <ul className="divide-y divide-border">
-              {plays.map((recent) => (
-                <li key={recent.playId} className="flex items-center justify-between gap-3 py-3">
-                  <div className="min-w-0">
-                    <p className="font-medium">{recent.title}</p>
-                    <p className="break-words text-xs text-fg-muted">
-                      {formatDateTime(new Date(recent.started * 1000))}
-                      {recent.releaseName ? ` · ${recent.releaseName}` : ""}
-                    </p>
-                  </div>
-                  {recent.reported ? (
-                    <Badge variant="secondary">{t("Reported")}</Badge>
-                  ) : (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => {
-                        setPlay(recent);
-                        setReason("");
-                        setNote("");
-                      }}
-                    >
-                      {t("Report")}
-                    </Button>
-                  )}
-                </li>
-              ))}
-            </ul>
-          ) : !error ? (
-            <p className="text-sm text-fg-muted">{plays ? t("No recent plays") : t("Loading…")}</p>
-          ) : null}
-          {error ? (
-            <p role="alert" className="text-sm text-destructive">
-              {error}
-            </p>
-          ) : null}
-        </div>
+                ))}
+              </Select>
+            </div>
+            <div className="space-y-1">
+              <Label htmlFor="release-report-note">{t("Note (optional)")}</Label>
+              <Textarea
+                id="release-report-note"
+                value={note}
+                maxLength={280}
+                rows={3}
+                onChange={(event) => setNote(event.target.value)}
+              />
+            </div>
+            {error ? (
+              <p role="alert" className="text-sm text-destructive">
+                {error}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
       </Drawer>
     </>
   );

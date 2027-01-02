@@ -424,9 +424,13 @@ export function HeaderTabs({
 
 // ---- the header ------------------------------------------------------------------------
 
-/** Beside tabs, a phone shows an action's icon; its text stays its accessible name. */
-const ICON_ONLY_ON_PHONES =
-  "max-sm:[&_button:has(>svg)]:w-10 max-sm:[&_button:has(>svg)]:gap-0 max-sm:[&_button:has(>svg)]:px-0 max-sm:[&_button:has(>svg)]:text-[0px]";
+/** A phone can show just an action's icon. Pickers decide how to show their own value. */
+const ICON_ONLY_ON_PHONES = [
+  "max-sm:[&_button:has(>svg):not([data-toolbar-picker])]:w-10",
+  "max-sm:[&_button:has(>svg):not([data-toolbar-picker])]:gap-0",
+  "max-sm:[&_button:has(>svg):not([data-toolbar-picker])]:px-0",
+  "max-sm:[&_button:has(>svg):not([data-toolbar-picker])]:text-[0px]",
+];
 
 /** Every console page's header: one row with the title, its tabs and its actions. */
 export function PageHeader({

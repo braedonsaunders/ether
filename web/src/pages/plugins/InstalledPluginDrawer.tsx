@@ -12,6 +12,7 @@ import {
 import {
   ArrowUpCircle,
   Code2,
+  Copy,
   ExternalLink,
   FlaskConical,
   Globe,
@@ -57,6 +58,7 @@ import {
   translatePermissionLine,
   type JournalEntry,
   type PluginDetail,
+  type PluginGrants,
   type PluginFeedOverview,
   type PluginSummary,
 } from "./types";
@@ -107,6 +109,7 @@ export function InstalledPluginDrawer({
   const [undoFirst, setUndoFirst] = useState(true);
   const [liveFeeds, setLiveFeeds] = useState<PluginFeedOverview[] | undefined>(undefined);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const grantSaves = useRef(Promise.resolve());
   const { calls, reload: reloadCalls } = usePluginCalls(pluginId, logRevision);
   const hasSetup =
     detail?.id === pluginId && Boolean(detail?.manifest.ether?.contributes?.setup?.steps?.length);
@@ -241,14 +244,26 @@ export function InstalledPluginDrawer({
       }
     });
 
+  // Every change to a plugin's access goes through here, one after the other,
+  // each applied to what the server has then. A save replaces all of it, so a
+  // copy kept by the page could bring back access that was just taken away.
+  const saveGrants = (change: (grants: PluginGrants) => PluginGrants) => {
+    const path = `/plugins/${encodeURIComponent(detail!.id)}`;
+    const save = grantSaves.current.then(async () => {
+      const current = await apiFetch<PluginDetail>(path);
+      // The copy answer is sent only when it is the change.
+      const { copyReleases: _, ...grants } = current.permissions.grants ?? {};
+      await apiFetch(`${path}/grants`, { method: "PUT", body: JSON.stringify(change(grants)) });
+    });
+    grantSaves.current = save.catch(() => {});
+    return save;
+  };
+
   const allowLocalHost = (host: string) =>
     run(`allow:${host}`, async () => {
-      const cur = detail!.permissions.grants ?? {};
-      const existing = cur.localHosts ?? [];
-      const localHosts = existing.includes(host) ? existing : [...existing, host];
-      await apiFetch(`/plugins/${encodeURIComponent(detail!.id)}/grants`, {
-        method: "PUT",
-        body: JSON.stringify({ ...cur, localHosts }),
+      await saveGrants((cur) => {
+        const existing = cur.localHosts ?? [];
+        return { ...cur, localHosts: existing.includes(host) ? existing : [...existing, host] };
       });
       await reload();
       toast.success(t("Access updated"));
@@ -256,13 +271,17 @@ export function InstalledPluginDrawer({
 
   const approveOperatorHost = (host: string) =>
     run(`approve-host:${host}`, async () => {
-      const cur = detail!.permissions.grants ?? {};
-      const existing = cur.operatorHosts ?? [];
-      const operatorHosts = existing.includes(host) ? existing : [...existing, host];
-      await apiFetch(`/plugins/${encodeURIComponent(detail!.id)}/grants`, {
-        method: "PUT",
-        body: JSON.stringify({ ...cur, operatorHosts }),
+      await saveGrants((cur) => {
+        const existing = cur.operatorHosts ?? [];
+        return { ...cur, operatorHosts: existing.includes(host) ? existing : [...existing, host] };
       });
+      await reload();
+      toast.success(t("Access updated"));
+    });
+
+  const answerCopyReleases = (copyReleases: "allowed" | "declined") =>
+    run("copy-releases", async () => {
+      await saveGrants((cur) => ({ ...cur, copyReleases }));
       await reload();
       toast.success(t("Access updated"));
     });
@@ -433,6 +452,10 @@ export function InstalledPluginDrawer({
 
   const applied = journal.filter((j) => !j.undone).length;
   const primary = detail ? primaryContribution(detail) : undefined;
+  // A kind may be declared without a library; the server then leaves the field out.
+  const libraryNames = (detail?.manifest.ether?.contributes?.mediaKinds ?? []).flatMap((k) =>
+    k.library ? [k.library.name] : [],
+  );
   const tabs: { key: DrawerTab; label: string }[] = [
     { key: "overview", label: t("Overview") },
     ...(primary ? [{ key: "adds" as const, label: contributionTab(primary) }] : []),
@@ -659,6 +682,33 @@ export function InstalledPluginDrawer({
                 />
               ))
             : null}
+          {detail.permissions.grants?.copyReleases === "wanted" ? (
+            <Banner
+              icon={<Copy size={16} className="text-warning" />}
+              text={t(
+                "Allow this plugin to copy files offered by other source plugins into its library cache?",
+              )}
+              action={
+                <span className="flex gap-2">
+                  <Button
+                    size="sm"
+                    disabled={busy === "copy-releases"}
+                    onClick={() => void answerCopyReleases("allowed")}
+                  >
+                    {t("Allow")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy === "copy-releases"}
+                    onClick={() => void answerCopyReleases("declined")}
+                  >
+                    {t("Keep current access")}
+                  </Button>
+                </span>
+              }
+            />
+          ) : null}
           {detail.updateVersion ? (
             <Banner
               icon={<ArrowUpCircle size={16} className="text-primary" />}
@@ -676,13 +726,11 @@ export function InstalledPluginDrawer({
               }
             />
           ) : null}
-          {detail.manifest.ether?.contributes?.mediaKinds?.length ? (
+          {libraryNames.length ? (
             <Banner
               icon={<Info size={16} className="text-primary" />}
               text={t("Adds libraries: {names}", {
-                names: detail.manifest.ether.contributes.mediaKinds
-                  .map((k) => k.library.name)
-                  .join(", "),
+                names: libraryNames.join(", "),
               })}
               action={
                 <span className="flex gap-2">
@@ -790,6 +838,7 @@ export function InstalledPluginDrawer({
               )}
               <PluginSetup
                 detail={detail}
+                saveGrants={saveGrants}
                 drawerFooter={inline ? undefined : { target: setupFooter, onClose }}
                 onDetail={() => loadDetail(detail.id, true)}
                 onChanged={onChanged}
@@ -933,7 +982,7 @@ function Banner({ icon, text, action }: { icon: ReactNode; text: string; action:
   return (
     <div className="flex flex-wrap items-center gap-3 rounded-xl border border-border bg-bg-subtle px-4 py-3">
       {icon}
-      <p className="min-w-0 flex-1 text-sm text-fg">{text}</p>
+      <p className="min-w-0 flex-1 basis-60 text-sm text-fg">{text}</p>
       {action}
     </div>
   );

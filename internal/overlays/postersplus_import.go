@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/extend"
-	"github.com/braedonsaunders/ether/internal/overlays/landscapelook"
 )
 
 // PostersPlus (github.com/UmbraProjects/PostersPlus) carries a whole poster
@@ -615,48 +614,39 @@ func mapPostersPlusDesign(params map[string]string) postersPlusImport {
 		}
 		return d.Layers
 	}
-	d.Canvas = &CanvasDesign{Objects: map[string]ObjectPlacement{}}
-	d.Enabled = boolPtr(true)
+	// {shape} in a link stands for either shape: it carries both designs.
+	shape := m.get("shape", "")
+	m.out.Shape = "portrait"
+	d.Canvas = &CanvasDesign{}
+	font := m.get("label_font", "inter")
+	if labelFontKnown(font) {
+		m.row("Label font: "+font, "ready", "")
+	} else {
+		reason := "font"
+		if strings.HasPrefix(font, "custom-") {
+			reason = "instance"
+		}
+		m.row("Label font: "+font, "adjusted", reason)
+		font = "inter"
+	}
+	wide := shape == "landscape" || strings.Contains(shape, "{")
+	for name := range params {
+		wide = wide || strings.HasPrefix(name, "landscape_")
+	}
+	if wide {
+		d.Canvas.LandscapeLook, d.Canvas.WideInfo = m.mapWide(font)
+	}
+	if shape == "landscape" {
+		// The link holds nothing of the poster's own design, so that stays.
+		m.out.Shape = "landscape"
+		m.reportRest(params, true)
+		return m.out
+	}
+	d.Canvas.Objects = map[string]ObjectPlacement{}
 	d.RatingSourceFormat = RatingSourceIcon
 	d.AgeRatingFormat = AgeRatingBadge
 	d.StatusFrame = &StatusFrame{}
-	m.out.Shape = "portrait"
-	if m.get("shape", "") == "landscape" {
-		m.out.Shape = "landscape"
-		m.row("Landscape layout", "adjusted", "landscape")
-		d.Landscape = boolPtr(true)
-		// A landscape render reads landscape_<name> before <name>.
-		view := make(map[string]string, len(params))
-		for k, v := range params {
-			view[k] = v
-		}
-		for k, v := range params {
-			if rest, ok := strings.CutPrefix(k, "landscape_"); ok {
-				view[rest] = v
-				m.used[k] = true
-			}
-		}
-		if view["art"] == "original" {
-			view["use_original_art"] = "true"
-		}
-		delete(view, "art")
-		params, m.params = view, view
-		badge := strings.ReplaceAll(m.get("badge_pos", "top-left"), "_", "-")
-		if !slices.Contains([]string{"top-left", "top-right", "bottom-left", "bottom-right"}, badge) {
-			badge = "top-left"
-		}
-		look := &landscapelook.Settings{
-			Shade:       "black",
-			BadgeScale:  m.num("badge_scale", 1, .25, 3),
-			BadgeAnchor: badge,
-		}
-		if m.flag("vignette_poster_color_bottom", "true") {
-			look.Shade = "colored"
-			saturation := m.num("vignette_color_saturation", 1, 0, 4)
-			look.TintChroma = .90 + .10*saturation
-		}
-		d.Canvas.LandscapeLook = look
-	}
+	layers().Font = font
 
 	// Artwork: original one-sheet, or textless art with the title logo.
 	original := m.flag("use_original_art", "false")
@@ -668,11 +658,12 @@ func mapPostersPlusDesign(params map[string]string) postersPlusImport {
 	default:
 		d.ArtworkMode = ArtworkModeTextless
 		if textless {
-			d.Canvas.Objects["logo"] = ObjectPlacement{Hidden: true}
+			d.ArtworkMode = ArtworkModeTextlessOnly
 			m.row("Textless artwork without a logo", "ready", "")
 		} else {
 			d.LogoSize = "medium"
 			m.row("Textless artwork with title logo", "ready", "")
+			m.row("The typed title where there is no logo", "adjusted", "font")
 			anchor := "center"
 			if m.flag("logo_bottom_anchor", "false") {
 				anchor = "bottom"
@@ -684,6 +675,8 @@ func mapPostersPlusDesign(params map[string]string) postersPlusImport {
 				Anchor:    anchor,
 			}
 			style := defaultTitleTextStyle()
+			style.GenreFont = true
+			style.Height, style.Bottom = logoDefaultCapHeight, layers().Logo.Bottom
 			layers().TitleText = &style
 			m.row("Logo size and position", "ready", "")
 			if kind := m.get("logo_shadow", "off"); logoShadows[kind][0] > 0 {
@@ -726,6 +719,12 @@ func mapPostersPlusDesign(params map[string]string) postersPlusImport {
 
 	if (tinted && layers().BottomShade != nil) || (topTinted && layers().TopShade != nil) {
 		layers().Tint = m.tint()
+		for _, name := range []string{"vignette_poster_color_bottom", "vignette_poster_color", "vignette_poster_color_top"} {
+			if c := hexSetting(m.get(name, "")); c != "" {
+				layers().Tint.Source = c
+				break
+			}
+		}
 	}
 	if g := m.num("art_gain", 1, .5, 1); g < 1 {
 		layers().ArtGain = g
@@ -795,7 +794,6 @@ func mapPostersPlusDesign(params map[string]string) postersPlusImport {
 		d.RibbonTrigger, d.RibbonContent = RibbonTriggerAutomatic, RibbonContentText
 		layers().Notch = m.notch(tinted)
 		m.row("Notch", "ready", "")
-		m.row("Notch labels", "adjusted", "data_source")
 	default:
 		d.Status, d.RibbonShape, d.RibbonFinish = boolPtr(true), RibbonShapeSash, RibbonFinishFilled
 		d.RibbonTrigger, d.RibbonContent = RibbonTriggerAutomatic, RibbonContentText
@@ -820,7 +818,15 @@ func mapPostersPlusDesign(params map[string]string) postersPlusImport {
 		} else {
 			m.row("Diagonal sash", "ready", "")
 		}
-		m.row("Sash labels", "adjusted", "data_source")
+	}
+
+	if *d.Status {
+		l := layers()
+		l.Labels = m.facts(m, "Poster badge labels")
+		l.Facts = downgradeSashFacts(l.Labels)
+		if len(l.Labels) == 0 {
+			d.Status, d.RibbonShape = boolPtr(false), RibbonShapeOff
+		}
 	}
 
 	// Quality and age badges.
@@ -841,11 +847,7 @@ func mapPostersPlusDesign(params map[string]string) postersPlusImport {
 		}
 		layers().Marks = v
 	}
-	defaultBadgeMode := "4"
-	if m.out.Shape == "landscape" {
-		defaultBadgeMode = "0"
-	}
-	switch mode := m.get("badge_display_mode", defaultBadgeMode); mode {
+	switch mode := m.get("badge_display_mode", "4"); mode {
 	case "0":
 		d.Quality, d.QualityStyle, d.AgeRating = boolPtr(false), QualityStyleOff, boolPtr(false)
 		m.row("No quality badges", "ready", "")
@@ -885,20 +887,16 @@ func mapPostersPlusDesign(params map[string]string) postersPlusImport {
 		m.row(name, "ready", "")
 	}
 
-	switch font := m.get("label_font", "inter"); {
-	case labelFontKnown(font):
-		layers().Font = font
-		m.row("Label font: "+font, "ready", "")
-	case strings.HasPrefix(font, "custom-"):
-		m.row("Label font: "+font, "skipped", "instance")
-	default:
-		m.row("Label font: "+font, "skipped", "font")
+	if !original && !textless && d.Vignette == VignetteDark {
+		m.row("Shade", "adjusted", "printed_title")
 	}
-	if !original && !textless && (d.Vignette == VignetteDark || d.Canvas.LandscapeLook != nil && d.Canvas.LandscapeLook.Shade != "off") {
-		m.row("Vignette", "adjusted", "printed_title")
-	}
+	m.reportRest(params, false)
+	return m.out
+}
 
-	// Everything else the link sets is listed so nothing is silently lost.
+// reportRest lists everything else the link sets, so nothing is lost in
+// silence.
+func (m *postersPlusMapper) reportRest(params map[string]string, wide bool) {
 	var rest []string
 	for name := range params {
 		if !m.used[name] {
@@ -910,7 +908,7 @@ func mapPostersPlusDesign(params map[string]string) postersPlusImport {
 	// none in the design they change nothing.
 	param := func(name string) string { return strings.ToLower(strings.TrimSpace(m.params[name])) }
 	sashMode, rating := param("sash_mode"), param("rating_display_mode")
-	frosted := m.out.Shape == "landscape" ||
+	frosted := wide ||
 		(sashMode == "notch" && !slices.Contains([]string{"black", "silver", "gold"}, param("sash_badge_style"))) ||
 		(sashMode != "notch" && sashMode != "hidden" && postersPlusTrue(m.params["sash_poster_color"])) ||
 		(rating == "4" && (param("bar_style") == "" || strings.Contains(param("bar_style"), "frosted"))) ||
@@ -919,19 +917,18 @@ func mapPostersPlusDesign(params map[string]string) postersPlusImport {
 		switch {
 		case !frosted && strings.Contains(name, "frost"):
 			m.row(name, "skipped", "unused")
-		case m.out.Shape != "landscape" && (name == "badge_pos" || name == "badge_scale"):
-			m.row(name, "skipped", "unused") // landscape's own badge
+		case !wide && (name == "badge_pos" || name == "badge_scale"):
+			m.row(name, "skipped", "unused") // a wide poster's own badge
 		case name == "fallback_bg_style":
 			// Upstream's genre backgrounds draw only for a title with no art.
 			m.row(name, "skipped", "no_art")
 		case postersPlusClientParams[name]:
 		case postersPlusDataParam(name):
 			m.row(name, "skipped", "data_source")
-		case strings.HasPrefix(name, "landscape_"):
-			m.row(name, "skipped", "landscape")
+		case postersPlusDataParam(strings.TrimPrefix(name, "landscape_")):
+			m.row(name, "skipped", "data_source")
 		default:
 			m.row(name, "skipped", "no_match")
 		}
 	}
-	return m.out
 }

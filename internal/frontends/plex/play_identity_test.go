@@ -254,11 +254,12 @@ func TestPlayIdentityStableAcrossRefillProbeFailover(t *testing.T) {
 	}
 	setSession("rel-failover", failover)
 	check("after failover")
-	// The manufactured failover dropped Dolby Vision. It cannot satisfy a
-	// fresh decision for the original Dolby Vision version.
+	// The manufactured failover dropped Dolby Vision, and no copy of the Dolby Vision
+	// version opens any more. A fresh decision plays the nearest version, under the
+	// Media the client asked for.
 	reopened := f.get(t, decisionPath, web...)
-	if media := decodeWireMedia(t, "reopen after failover", reopened.Body); len(media) != 0 {
-		t.Fatalf("explicit reopen crossed the selected HDR tier: %+v", media)
+	if media := decodeWireMedia(t, "reopen after failover", reopened.Body); len(media) != 1 || media[0].ID != played.ID {
+		t.Fatalf("reopen after failover: %+v, the client asked for Media %d", media, played.ID)
 	}
 }
 
@@ -322,5 +323,34 @@ func TestProbedSubtitleIDsKeepFullAndPartialTracksDistinct(t *testing.T) {
 	afterProbe := f.srv.issuedStreams(key, identity, int64(key), core.MediaInfo{Streams: []core.StreamInfo{partial}}, selection{}, &ownerUser)
 	if afterProbe[0].ID != after[0].ID {
 		t.Fatal("the signs and songs ID changed when the forced flag was confirmed")
+	}
+}
+
+// Issue #2137: the page listed another copy's tracks. A choice made there may move
+// only to a track that says the same.
+func TestCommentaryIDsDoNotMoveToTheMainTrack(t *testing.T) {
+	f, _ := newSubtitleFixture(t)
+	key := fightClub.Key
+	audio := func(index int, title string) core.StreamInfo {
+		return core.StreamInfo{Index: index, Type: "audio", Codec: "aac", Channels: 2, Language: "eng", Title: title}
+	}
+	ids := func(client string, info core.MediaInfo) (out []int64) {
+		identity := playIdentityKey{userID: ownerUser.ID, clientID: client, key: key}
+		for _, st := range f.srv.issuedStreams(key, identity, int64(key), info, selection{}, &ownerUser) {
+			out = append(out, st.ID)
+		}
+		return out
+	}
+	both := core.MediaInfo{Streams: []core.StreamInfo{audio(1, ""), audio(2, "Director's Commentary")}}
+	main := core.MediaInfo{Streams: []core.StreamInfo{audio(5, "Stereo")}}
+	shown := ids("tv", both)
+	if opened := ids("tv", main); opened[0] == shown[1] {
+		t.Fatal("the commentary's ID names the main track of the other copy")
+	} else if opened[0] != shown[0] {
+		t.Fatalf("the main track's ID became %d, want %d", opened[0], shown[0])
+	}
+	only := ids("phone", core.MediaInfo{Streams: both.Streams[1:]})
+	if opened := ids("phone", main); opened[0] == only[0] {
+		t.Fatal("the commentary's ID names the main track of a copy without commentary")
 	}
 }

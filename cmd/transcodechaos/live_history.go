@@ -23,13 +23,12 @@ import (
 //     sessions and reopens the same store.
 //   - capacity-* (B, D): two Steady channels, a Steady budget of exactly one
 //     output. Flaky (F, a reset in its prime) and clean (H, a prime of 60 s+
-//     without events) sources: flaky or unknown sources get Steady when they
-//     fit, a clean one yields the last slot, and a running viewer is never
-//     pre-empted.
+//     without events) sources. The first tune gets the output regardless of history.
+//     A second tune must leave the running viewer alone.
 
 const (
 	historyPrime       = 45 * time.Second
-	historyCleanPrime  = 65 * time.Second // B: clean needs >= 60 s of observed media
+	historyCleanPrime  = 65 * time.Second // Give the clean channel a minute of history.
 	historyMeasure     = 40 * time.Second
 	historySteadyCores = 0.85 // one 576p30 Steady output (0.57 cores) fits, two do not
 )
@@ -169,19 +168,14 @@ func runHistoryRow(parent context.Context, o liveOptions, row liveRow, fixtures 
 		}
 		lines := ether.pathLines(mark)
 		fl, hl := firstPath(lines, chs[0].ID), firstPath(lines, chs[1].ID)
-		switch sc.WS3 {
-		case "capacity-flaky-first":
-			check(fl["path"] == "steady" && fl["allocation"] == "flaky", "flaky channel tuned first gets Steady (allocation=flaky): got %s", describePath(fl))
-			check(hl["path"] == "direct" && hl["reason"] == "capacity", "clean channel tuned second plays Direct for capacity: got %s", describePath(hl))
-		case "capacity-clean-first":
-			check(hl["path"] == "direct" && hl["reason"] == "clean-yields-last-slot", "clean channel tuned first yields the last slot: got %s", describePath(hl))
-			check(fl["path"] == "steady" && fl["allocation"] == "flaky", "flaky channel tuned second gets Steady: got %s", describePath(fl))
-		case "capacity-unknown-first":
-			check(hl["path"] == "steady" && hl["allocation"] == "unknown", "channel without history tuned first gets Steady (allocation=unknown): got %s", describePath(hl))
-			check(fl["path"] == "direct" && fl["reason"] == "capacity", "flaky channel is not given a running viewer's slot (direct, capacity): got %s", describePath(fl))
+		firstPathLine, laterPathLine := fl, hl
+		if first.ID == chs[1].ID {
+			firstPathLine, laterPathLine = hl, fl
 		}
+		check(firstPathLine["path"] == "steady", "first channel gets Steady, got %s", describePath(firstPathLine))
+		check(laterPathLine["path"] == "direct" && laterPathLine["reason"] == "capacity", "second channel plays Direct for capacity, got %s", describePath(laterPathLine))
 		res.Path = fmt.Sprintf("F=%s H=%s", fl["path"], hl["path"])
-		other.Path = hl["path"]
+		other.Path = laterPathLine["path"]
 		res.Others = []liveResult{other}
 		if other.Verdict == "INVALID" && res.Verdict != "FAIL" {
 			res.Verdict = "INVALID"
@@ -215,7 +209,7 @@ func describePath(l pathLine) string {
 		return "no path decision logged"
 	}
 	var parts []string
-	for _, k := range []string{"path", "reason", "evidence", "allocation", "detail"} {
+	for _, k := range []string{"path", "reason", "evidence", "detail"} {
 		if v := l[k]; v != "" {
 			parts = append(parts, k+"="+v)
 		}

@@ -62,8 +62,8 @@ func (a *App) initKeep(installID string) {
 			Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep,
 			ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.storedPrivate, StoredPrivates: storedPrivates,
 			Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
-			InstallID: installID, Download: func() bool { return !a.cfg.Read().Debrid.CachedOnly },
-			RankHeld: a.resolver.RankHeldForKeep, Episodes: a.showEpisodes, Stories: kept.Stories, SearchSeason: a.resolver.SearchSeasonForKeep, Offered: a.resolver.OfferedForKeep, Version: a.resolver.ReviewVersionForKeep, Bars: a.resolver.KeepBars, Better: a.betterForKeep,
+			InstallID: installID, On: a.keepOn, Download: func() bool { return !a.cfg.Read().Debrid.CachedOnly },
+			RankHeld: a.resolver.RankHeldForKeep, Episodes: a.showEpisodes, EpisodeTitles: a.resolver.EpisodeTitlesForKeep, Stories: kept.Stories, SearchSeason: a.resolver.SearchSeasonForKeep, Offered: a.resolver.OfferedForKeep, Version: a.resolver.ReviewVersionForKeep, Bars: a.resolver.KeepBars, Better: a.betterForKeep,
 		}
 	}
 	addsOn := func() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() }
@@ -234,27 +234,27 @@ func torrentsForKeep(c config.Config, m *newznab.Manager) map[string][]string {
 // keptShowsKnown reports whether every live server of the household knows kept
 // shows, by the schema versions each one's binary reports.
 func (a *App) keptShowsKnown(ctx context.Context) (bool, error) {
-	return a.keepKnown(ctx, keep.ShowStep)
+	return a.keepKnown(ctx, keep.SchemaStep)
 }
 
 // keptLossesKnown is that for lost copies.
 func (a *App) keptLossesKnown(ctx context.Context) (bool, error) {
-	return a.keepKnown(ctx, keep.RepairStep)
+	return a.keepKnown(ctx, keep.SchemaStep)
 }
 
 // keptNZBsKnown is that for kept NZBs.
 func (a *App) keptNZBsKnown(ctx context.Context) (bool, error) {
-	return a.keepKnown(ctx, keep.NZBCheckStep)
+	return a.keepKnown(ctx, keep.SchemaStep)
 }
 
 // keptUpgradesKnown is that for upgrades.
 func (a *App) keptUpgradesKnown(ctx context.Context) (bool, error) {
-	return a.keepKnown(ctx, keep.UpgradeStep)
+	return a.keepKnown(ctx, keep.SchemaStep)
 }
 
 // keptVersionsKnown is that for titles kept in several versions.
 func (a *App) keptVersionsKnown(ctx context.Context) (bool, error) {
-	return a.keepKnown(ctx, keep.VersionStep)
+	return a.keepKnown(ctx, keep.SchemaStep)
 }
 
 // betterForKeep compares a release with the copy a title is kept with. While Keep is
@@ -460,6 +460,7 @@ func (a *App) keptEvents() func(context.Context) {
 				_ = a.streamRT.Publish(ctx, admin.StreamKeptChanged, nil)
 			}
 			a.wakeKept(ctx)
+			a.catalog.KeptChanged()
 		})
 	}
 }
@@ -631,16 +632,12 @@ func (a *App) keepProtected(ctx context.Context, item debrid.KeepRemoval) (bool,
 // keepProtectedItems is keepProtected for many items (CleanupSources.Held),
 // in their order.
 func (a *App) keepProtectedItems(ctx context.Context, items []debrid.KeepRemoval) ([]bool, error) {
-	// A negative lookup must not scan all routes or running adoptions
-	// during an online upgrade. Successful migration checks are cached.
-	for _, version := range []int{5, 8} {
-		ready, err := store.Applied(ctx, a.db, "keep", version)
-		if err != nil {
-			return nil, err
-		}
-		if !ready {
-			return nil, errors.New("keep: protection index pending")
-		}
+	ready, err := store.Applied(ctx, a.db, "keep", keep.SchemaStep)
+	if err != nil {
+		return nil, err
+	}
+	if !ready {
+		return nil, errors.New("keep: tables pending")
 	}
 	refs := make([]keep.ItemRef, len(items))
 	for i, item := range items {
@@ -761,13 +758,12 @@ func (a *App) importsInTheWay(under []keep.ImportUnderWay) error {
 // keepNames is what Keep's records say of torrents without an item
 // (CleanupSources.Kept). They are written whether Keep is on or off.
 func (a *App) keepNames(ctx context.Context, looked *keep.LookedFor, reading uint64, items []debrid.KeptItem) (out debrid.KeptNames, err error) {
-	for _, version := range []int{18, keep.ImportStep, keep.CleanupStep} { // 18: keep_jobs_latest
-		if ready, err := store.Applied(ctx, a.db, "keep", version); err != nil {
-			return out, err
-		} else if !ready {
-			return out, debrid.ErrCleanupNotReady
-		}
+	if ready, err := store.Applied(ctx, a.db, "keep", keep.SchemaStep); err != nil {
+		return out, err
+	} else if !ready {
+		return out, debrid.ErrCleanupNotReady
 	}
+
 	s := a.keepRunner.Store
 	if under, err := s.Importing(ctx); err != nil {
 		return out, err

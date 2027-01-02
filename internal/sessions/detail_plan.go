@@ -233,11 +233,7 @@ func (b *Broker) detailDecision(ctx context.Context, req frontend.PlanRequest, v
 	req.Caps.Protocol = req.Protocol
 	req.Caps.ClientID = clientKey(req.Protocol, req.Device)
 	var err error
-	if b.deps.SelectScopedTracks != nil {
-		req.Intent.Options, err = b.deps.SelectScopedTracks(ctx, viewer, req.Device, title, source.Info, req.Intent.Options, req.Intent.AudioSet, req.Intent.SubtitleSet)
-	} else if b.deps.SelectTracks != nil {
-		req.Intent.Options, err = b.deps.SelectTracks(ctx, viewer, title, source.Info, req.Intent.Options, req.Intent.AudioSet, req.Intent.SubtitleSet)
-	}
+	req.Intent.Options, err = b.selectTracks(ctx, viewer, req.Device, req.Caps, title, source.Info, req.Intent.Options, req.Intent.AudioSet, req.Intent.SubtitleSet)
 	if err != nil {
 		return frontend.PlayPlan{}, err
 	}

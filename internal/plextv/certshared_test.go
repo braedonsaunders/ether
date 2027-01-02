@@ -140,7 +140,7 @@ func TestCertManagerSharedAcrossNodes(t *testing.T) {
 	if err != nil || renewed.Fingerprint == info.Fingerprint {
 		t.Fatalf("leader renewal: %+v %v", renewed, err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for follower.Info().Fingerprint != renewed.Fingerprint {
 		if time.Now().After(deadline) {
 			t.Fatal("follower did not pick up the renewal")

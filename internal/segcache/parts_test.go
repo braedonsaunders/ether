@@ -18,9 +18,18 @@ func TestFilesInPartsOfARelease(t *testing.T) {
 	if far := core.PartSegment(1<<20-1, 1<<32-1); far <= last || float64(far) >= 1<<53 || core.SegmentPart(far) != 1<<20-1 {
 		t.Fatalf("segment %d is not exact everywhere", far)
 	}
+	// openCounted has looked at its folder. Until then a state is read from the disk, where
+	// what a play says is written a moment later.
+	openCounted := func(dir string) *Cache {
+		c := openT(t, dir, 0)
+		if err := c.indexDisk(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
 	shared, _ := openSharedT(t, t.TempDir(), 0, "node")
 	dir := t.TempDir()
-	local := openT(t, dir, 0)
+	local := openCounted(dir)
 	fill := func(c *Cache) {
 		c.RecordPlay("film", "Film", 5*size)
 		for i := range 3 {
@@ -80,7 +89,7 @@ func TestFilesInPartsOfARelease(t *testing.T) {
 		c.SetBudget(math.MaxInt64)
 	}
 	// A block that is replaced is counted once, and dropping the release drops all.
-	for name, c := range map[string]*Cache{"local": openT(t, t.TempDir(), 0), "shared": shared} {
+	for name, c := range map[string]*Cache{"local": openCounted(t.TempDir()), "shared": shared} {
 		fill(c)
 		fill(c)
 		check(name+", stored twice", c)

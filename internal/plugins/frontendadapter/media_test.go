@@ -535,7 +535,11 @@ func TestRawTicketCountsOnlyDeliveredBodyBytes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			open := func(context.Context, *core.Viewer, string, []string) (*frontend.KindMedia, error) {
+			open := func(ctx context.Context, _ *core.Viewer, _ string, _ []string) (*frontend.KindMedia, error) {
+				wantWaiting := tc.method == http.MethodGet && tc.wait == 0
+				if got := core.ViewerWaitingForAdapterMedia(ctx); got != wantWaiting || core.ExplicitPlay(ctx) {
+					t.Errorf("viewer waiting = %v, want %v; explicit Play = %v", got, wantWaiting, core.ExplicitPlay(ctx))
+				}
 				return &frontend.KindMedia{ReaderAt: strings.NewReader("media"), Closer: io.NopCloser(strings.NewReader("")), Size: 5}, nil
 			}
 			var bytes, closes int

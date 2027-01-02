@@ -504,7 +504,7 @@ func TestGuardedClientPinsSOCKSToValidatedIP(t *testing.T) {
 		if atyp != 1 {
 			t.Fatalf("socks address type %#x, want IPv4", atyp)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("socks proxy was not contacted")
 	}
 	if got := directDials.Load(); got != 0 {

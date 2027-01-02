@@ -50,6 +50,9 @@ func TestSearchDoesNotWaitOutTheSync(t *testing.T) {
 				if err := c.UpsertTitle(t.Context(), core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "Something Else"}, true); err != nil {
 					t.Fatal(err)
 				}
+				if _, err := c.StoredSearchReady(t.Context()); err != nil { // the names are read when the server starts
+					t.Fatal(err)
+				}
 				done := make(chan struct{})
 				if busy == "the database is busy" {
 					tx, err := db.BeginTx(t.Context(), nil)

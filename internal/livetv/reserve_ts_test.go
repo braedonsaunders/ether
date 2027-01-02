@@ -432,3 +432,40 @@ func TestTSProgramMapChangesOnlyAfterCompleteSection(t *testing.T) {
 		t.Fatal("invalid descriptors changed the program map")
 	}
 }
+
+// A counter on a packet without payload that is off is no gap, and ffmpeg must
+// not see one. A real gap and an announced break stay as they are.
+func TestTSSpliceRepeatsTheCounterWithoutPayload(t *testing.T) {
+	const bare, data, broken = 0, 1, 2 // no payload, payload, announced break without payload
+	sp := newTSSplicer()
+	send := func(kind int, cc byte) byte {
+		pkt := make([]byte, tsPacket)
+		pkt[0], pkt[1], pkt[2], pkt[3] = 0x47, 0x01, 0x00, 0x10|cc
+		if kind != data {
+			pkt[3], pkt[4] = 0x20|cc, tsPacket-5
+		}
+		if kind == broken {
+			pkt[5] = 0x80
+		}
+		sp.continuity(pkt)
+		return pkt[3] & 0x0f
+	}
+	step := func(name string, kind int, in, want byte) {
+		t.Helper()
+		if got := send(kind, in); got != want {
+			t.Fatalf("%s: counter %d, want %d", name, got, want)
+		}
+	}
+	step("first", data, 12, 12)
+	step("wrong without payload", bare, 7, 12)
+	step("next", data, 13, 13)
+	step("a real gap", data, 15, 15)
+	step("after the gap", bare, 2, 15)
+	step("announced break", broken, 4, 4)
+	step("from the announced counter", data, 5, 5)
+	sp.reconnect(false)
+	step("a new connection starts without payload", bare, 9, 5)
+	step("its first payload goes on", data, 2, 6)
+	step("and the next without payload", bare, 11, 6)
+	step("then payload", data, 3, 7)
+}

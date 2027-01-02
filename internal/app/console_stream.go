@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -43,32 +44,52 @@ type consoleStreamRuntime struct {
 	bus             clusterbus.Bus
 	origin          string
 	linked          bool
-	dashboard       func(context.Context) map[string]any
-	lastDash        time.Time
-	dashTimer       *time.Timer
-	dashClosed      bool
-	dashRunning     bool
-	dashPending     bool
-	dashRelay       bool
-	dashWork        sync.WaitGroup
 	lastSessionsSig string
 	sessionsPrimed  bool
+
+	// What other nodes still have to be told, and whether a goroutine tells them.
+	signals    []string
+	signalling bool
+
+	dashboard   func(context.Context) map[string]any
+	lastDash    time.Time
+	dashTimer   *time.Timer
+	dashRunning bool
+	dashPending bool // consoles here don't show the newest yet
+	dashRelay   bool // other nodes don't know yet
+
+	closed bool
+	stop   context.CancelFunc // of what runs
+	base   context.Context
+	work   sync.WaitGroup
 }
 
+// dashboardLimit ends the building of a dashboard that hangs. It is tried again.
+const dashboardLimit = time.Minute
+
 func (a *App) buildConsoleStream(ctx context.Context, cfg config.Config) (*consoleStreamRuntime, error) {
-	return &consoleStreamRuntime{
-		hub:            admin.NewStreamHub(),
-		log:            a.log.With("component", "console-stream"),
-		origin:         clusterbus.NewOrigin(),
-		sessionsPrimed: true,
-	}, nil
+	r := newConsoleStream(nil, a.log.With("component", "console-stream"))
+	r.sessionsPrimed = true
+	return r, nil
+}
+
+func newConsoleStream(bus clusterbus.Bus, log *slog.Logger) *consoleStreamRuntime {
+	r := &consoleStreamRuntime{hub: admin.NewStreamHub(), log: log, bus: bus, origin: clusterbus.NewOrigin()}
+	r.base, r.stop = context.WithCancel(perftrace.WithOrigin(context.Background(), "console dashboard"))
+	// A console that connects gets the changes nobody was there to see.
+	r.hub.OnSubscribe(func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.startDashboardLocked()
+	})
+	return r
 }
 
 func (a *App) publishDashboard() {
 	if a == nil || a.streamRT == nil {
 		return
 	}
-	a.streamRT.PublishDashboard(perftrace.WithOrigin(context.Background(), "console dashboard"))
+	a.streamRT.PublishDashboard()
 }
 
 func (a *App) notifySessionsChanged() {
@@ -82,8 +103,8 @@ func (a *App) notifySessionsChanged() {
 		return
 	}
 	owner := ownerPlayback{Playback: a.playback, app: a}
-	if a.streamRT.PublishSessions(context.Background(), owner.localConsoleSessions()) {
-		a.streamRT.PublishDashboard(perftrace.WithOrigin(context.Background(), "console dashboard"))
+	if a.streamRT.PublishSessions(owner.localConsoleSessions()) {
+		a.streamRT.PublishDashboard()
 	}
 }
 
@@ -115,19 +136,18 @@ func (r *consoleStreamRuntime) Publish(ctx context.Context, typ string, data any
 	if _, err := r.hub.Publish(typ, raw); err != nil {
 		return err
 	}
+	return r.forward(ctx, typ, raw)
+}
+
+// forward raises an event of this node on every other node. It writes to the database.
+func (r *consoleStreamRuntime) forward(ctx context.Context, typ string, data json.RawMessage) error {
 	r.mu.Lock()
 	bus, origin := r.bus, r.origin
 	r.mu.Unlock()
 	if bus == nil {
 		return nil
 	}
-	// Dashboard sections can be node-local. Peers receive an invalidation
-	// and build their own snapshot instead of forwarding this node's data.
-	wireEvent := consoleWireEvent{Type: typ, Data: raw}
-	if typ == admin.StreamDashboard {
-		wireEvent.Data = nil
-	}
-	wire, err := json.Marshal(wireEvent)
+	wire, err := json.Marshal(consoleWireEvent{Type: typ, Data: data})
 	if err != nil {
 		return err
 	}
@@ -140,82 +160,120 @@ func (r *consoleStreamRuntime) Publish(ctx context.Context, typ string, data any
 	return bus.Publish(fwd, consoleStreamTopic, clusterbus.Tag(origin, wire))
 }
 
-// PublishDashboard schedules a local snapshot and a peer invalidation.
-func (r *consoleStreamRuntime) PublishDashboard(ctx context.Context) {
-	r.queueDashboard(ctx, true)
-}
-
-func (r *consoleStreamRuntime) queueDashboard(ctx context.Context, relay bool) {
-	r.mu.Lock()
-	if !r.dashClosed && r.dashboard != nil {
-		r.dashPending = true
-		r.dashRelay = r.dashRelay || relay
+// signalPeersLocked tells the other nodes that something changed, without its data, and
+// doesn't keep its caller waiting. Caller must hold r.mu.
+func (r *consoleStreamRuntime) signalPeersLocked(typ string) {
+	if r.bus == nil || r.closed || slices.Contains(r.signals, typ) {
+		return
 	}
-	r.runDashboardLocked(ctx)
+	r.signals = append(r.signals, typ)
+	if r.signalling {
+		return
+	}
+	r.signalling = true
+	r.work.Go(func() {
+		for {
+			r.mu.Lock()
+			if len(r.signals) == 0 || r.closed {
+				r.signalling = false
+				r.mu.Unlock()
+				return
+			}
+			typ := r.signals[0]
+			r.signals = r.signals[1:]
+			r.mu.Unlock()
+			if err := r.forward(r.base, typ, nil); err != nil && r.base.Err() == nil {
+				r.log.Debug("could not tell the other servers about a change", "type", typ, "error", err)
+			}
+		}
+	})
 }
 
-// runDashboardLocked consumes the lock. Local and peer changes share one
-// builder and one trailing timer, so publications follow build start order.
-func (r *consoleStreamRuntime) runDashboardLocked(ctx context.Context) {
-	for {
-		if r.dashClosed || !r.dashPending || r.dashRunning || r.dashTimer != nil {
-			r.mu.Unlock()
-			return
-		}
-		if wait := time.Second - time.Since(r.lastDash); wait > 0 {
-			r.dashTimer = time.AfterFunc(wait, func() {
-				r.mu.Lock()
-				r.dashTimer = nil
-				r.runDashboardLocked(perftrace.WithOrigin(context.Background(), "console dashboard"))
-			})
-			r.mu.Unlock()
-			return
-		}
-		build, relay := r.dashboard, r.dashRelay
-		r.dashPending, r.dashRelay = false, false
-		r.dashRunning = true
-		r.lastDash = time.Now()
-		r.dashWork.Add(1)
-		r.mu.Unlock()
+// PublishDashboard says that the dashboard changed, here and to the other nodes. It only
+// marks it: whoever changed something, often a player, waits for no snapshot.
+func (r *consoleStreamRuntime) PublishDashboard() {
+	r.queueDashboard(true)
+}
 
-		data := build(ctx)
-		if relay {
-			_ = r.Publish(ctx, admin.StreamDashboard, data)
-		} else if raw, err := json.Marshal(data); err == nil {
+func (r *consoleStreamRuntime) queueDashboard(relay bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.dashPending = true
+	r.dashRelay = r.dashRelay || relay && r.bus != nil
+	r.startDashboardLocked()
+}
+
+// startDashboardLocked begins what is left to do for the dashboard, once a second at most.
+// Local and peer changes share one builder and one timer, so publications follow build
+// start order. Without a console here nothing is built, and the change stays marked for
+// the first one that connects. Caller must hold r.mu.
+func (r *consoleStreamRuntime) startDashboardLocked() {
+	build := r.dashPending && !r.dashRunning && r.dashboard != nil && r.hub.Subscribers() > 0
+	if r.closed || r.dashTimer != nil || !build && !r.dashRelay {
+		return
+	}
+	if wait := time.Second - time.Since(r.lastDash); wait > 0 {
+		r.dashTimer = time.AfterFunc(wait, func() {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			r.dashTimer = nil
+			r.startDashboardLocked()
+		})
+		return
+	}
+	r.lastDash = time.Now()
+	if r.dashRelay {
+		// Dashboard sections can be node-local: a peer builds its own.
+		r.dashRelay = false
+		r.signalPeersLocked(admin.StreamDashboard)
+	}
+	if !build {
+		return
+	}
+	r.dashPending, r.dashRunning = false, true
+	snapshot := r.dashboard
+	r.work.Go(func() {
+		ctx, cancel := context.WithTimeout(r.base, dashboardLimit)
+		data := snapshot(ctx)
+		whole := ctx.Err() == nil
+		cancel()
+		if raw, err := json.Marshal(data); err == nil && whole {
 			_, _ = r.hub.Publish(admin.StreamDashboard, raw)
 		}
-
 		r.mu.Lock()
+		defer r.mu.Unlock()
 		r.dashRunning = false
-		r.dashWork.Done()
-		ctx = perftrace.WithOrigin(context.Background(), "console dashboard")
-	}
+		r.dashPending = r.dashPending || !whole
+		r.startDashboardLocked()
+	})
 }
 
-// closeDashboard prevents new snapshots and waits for builders that already
-// have access to the App's services and database.
+// closeDashboard prevents new snapshots, ends the one that is being built and waits for
+// it: it has access to the App's services and database.
 func (r *consoleStreamRuntime) closeDashboard() {
 	r.mu.Lock()
-	r.dashClosed = true
+	r.closed = true
 	if r.dashTimer != nil {
 		r.dashTimer.Stop()
 		r.dashTimer = nil
 	}
 	r.mu.Unlock()
-	r.dashWork.Wait()
+	r.stop()
+	r.work.Wait()
 }
 
 // PublishSessions announces live-stream changes immediately when the active
 // session signature differs from the last observed snapshot.
-func (r *consoleStreamRuntime) PublishSessions(ctx context.Context, sessions []*core.PlaySession) bool {
+func (r *consoleStreamRuntime) PublishSessions(sessions []*core.PlaySession) bool {
 	sig := consoleSessionsSignature(sessions)
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	changed := !r.sessionsPrimed || sig != r.lastSessionsSig
 	r.lastSessionsSig = sig
 	r.sessionsPrimed = true
-	r.mu.Unlock()
 	if changed {
-		_ = r.Publish(ctx, admin.StreamSessions, nil)
+		_, _ = r.hub.Publish(admin.StreamSessions, nil)
+		r.signalPeersLocked(admin.StreamSessions)
 	}
 	return changed
 }
@@ -233,7 +291,7 @@ func (r *consoleStreamRuntime) onClusterEvent(payload []byte) {
 		return
 	}
 	if wire.Type == admin.StreamDashboard {
-		r.queueDashboard(context.Background(), false)
+		r.queueDashboard(false)
 		return
 	}
 	_, _ = r.hub.Publish(wire.Type, wire.Data)
@@ -306,8 +364,8 @@ func (r *consoleStreamRuntime) watchSessions(ctx context.Context, every time.Dur
 		if r.hub.Subscribers() == 0 {
 			continue
 		}
-		if r.PublishSessions(ctx, list()) {
-			r.PublishDashboard(ctx)
+		if r.PublishSessions(list()) {
+			r.PublishDashboard()
 		}
 	}
 }

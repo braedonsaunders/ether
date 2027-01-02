@@ -35,9 +35,11 @@ func twoNodes(t *testing.T, tweak func(h *harness, o *Options)) (*harness, *harn
 	return mk("a"), mk("b"), hub
 }
 
+// eventually waits for something that must come. The minute only ends a test
+// that hangs.
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out: %s", what)
@@ -174,6 +176,61 @@ func TestClusterServerLimitAndLiveTVUnits(t *testing.T) {
 	}
 }
 
+// A claim admitted while a heartbeat is under way is not among the rows that
+// heartbeat may delete, so no other node admits past the limit.
+func TestClusterHeartbeatKeepsAClaimAdmittedMeanwhile(t *testing.T) {
+	a, b, _ := twoNodes(t, func(h *harness, o *Options) {
+		h.cfg.Server.MaxStreams = 4
+		o.SessionHeartbeat = time.Hour
+	})
+	ctx := context.Background()
+	begin := func(u *core.User, client, group string) {
+		t.Helper()
+		if err := b.m.BeginChannel(u, defaultCaps(client), group); err != nil {
+			t.Fatal(err)
+		}
+	}
+	begin(friend, "iptv", "0123456789abcdef0123456789abcdef")
+	var once sync.Once
+	b.m.deps.DescribeGroup = func(string) *core.PlaySession {
+		// The heartbeat is listing what this node holds and has written
+		// nothing yet.
+		once.Do(func() {
+			begin(owner, "iptv2", "fedcba9876543210fedcba9876543210")
+			for _, kind := range []string{unitPending, unitUsenetClaim} {
+				claim := unitRow{id: "starting-" + kind, user: friend.ID, client: kind, kind: kind}
+				id := identity{userID: friend.ID, clientID: kind, key: movie2}
+				if err := b.m.reg.admit(ctx, friend, id, claim, 0, 0, 0, 4); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+		return nil
+	}
+	if err := b.m.reg.sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{
+		groupID("0123456789abcdef0123456789abcdef"), groupID("fedcba9876543210fedcba9876543210"),
+		"starting-" + unitPending, "starting-" + unitUsenetClaim,
+	} {
+		var n int
+		if err := b.m.reg.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM playback_live_sessions WHERE id=?`, id).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Errorf("claim %s was deleted by the heartbeat it was admitted during", id)
+		}
+	}
+	// Two channels and one starting Play, and one more fills the server.
+	if err := a.m.BeginChannel(owner, defaultCaps("tv"), "11111111111111111111111111111111"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.m.Prepare(ctx, friend, movie3, defaultCaps("other")); !errors.Is(err, core.ErrStreamLimit) {
+		t.Fatalf("server limit exceeded across nodes: %v", err)
+	}
+}
+
 func TestClusterAdmissionIsAtomic(t *testing.T) {
 	a, b, _ := twoNodes(t, func(h *harness, o *Options) { h.cfg.Server.MaxStreams = 1 })
 	groups := []string{
@@ -211,7 +268,8 @@ func TestClusterRemoteSessionsAndDeadNodes(t *testing.T) {
 	var remote []*core.PlaySession
 	eventually(t, "B sees A's session", func() bool {
 		remote = b.m.RemoteSessions(context.Background())
-		return len(remote) == 1
+		// Before that B sees the place A holds while it prepares the film.
+		return len(remote) == 1 && remote[0].ID == ps.ID
 	})
 	if r := remote[0]; r.ID != ps.ID || r.Node != "a" || r.TitleName != "The Signal (1999)" || r.Username != "friend" || r.Source != nil {
 		t.Fatalf("remote session %+v", r)
@@ -467,5 +525,38 @@ func TestVelaPlaybackClusterShowsPausedWithoutHoldingCapacity(t *testing.T) {
 	}
 	if _, err := b.m.Prepare(ctx, owner, movie2, defaultCaps("other")); err != nil {
 		t.Fatalf("pause occupied the cluster stream slot: %v", err)
+	}
+}
+
+func TestClusterLiveUnitFollowsRecovery(t *testing.T) {
+	a, b, _ := twoNodes(t, func(h *harness, o *Options) {
+		h.cfg.Server.MaxStreams = 1
+		h.cfg.Server.DefaultStreamLimit = 1
+		o.SessionHeartbeat = time.Hour
+	})
+	const first, second = "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
+	caps := defaultCaps("iptv")
+	if err := a.m.BeginChannel(friend, caps, first); err != nil {
+		t.Fatal(err)
+	}
+	caps.LiveAdmissionID = first
+	wrong := caps
+	wrong.ClientID = "other"
+	if err := b.m.BeginChannel(friend, wrong, second); !errors.Is(err, core.ErrStreamLimit) {
+		t.Fatalf("another device displaced the viewer: %v", err)
+	}
+	if err := b.m.BeginChannel(friend, caps, second); err != nil {
+		t.Fatal("same viewer could not continue", err)
+	}
+	// A final heartbeat on the former worker cannot move the unit back.
+	for _, h := range []*harness{b, a} {
+		if err := h.m.reg.sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var count int
+	var node string
+	if err := b.db.QueryRowContext(t.Context(), "SELECT count(*),max(node_id) FROM playback_live_sessions WHERE kind=?", unitGroup).Scan(&count, &node); err != nil || count != 1 || node != "b" {
+		t.Fatalf("after recovery: count %d node %s err %v", count, node, err)
 	}
 }

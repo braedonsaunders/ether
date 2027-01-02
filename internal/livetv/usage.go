@@ -45,6 +45,9 @@ func (s *Service) LiveUsage(_ context.Context) (Usage, error) {
 	byChannel := map[string]map[int64]bool{}
 	s.mu.Lock()
 	for _, ss := range s.sessions {
+		if ss.parked() {
+			continue
+		}
 		u.Sessions++
 		viewers[ss.info.UserID] = true
 		id := ss.info.Channel.ID
@@ -102,10 +105,30 @@ func (s *Service) LiveUsage(_ context.Context) (Usage, error) {
 	return u, nil
 }
 
+// RecordingsSoon counts the recordings that begin within d.
+func (s *Service) RecordingsSoon(d time.Duration) int {
+	if s.recorder == nil {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(s.serviceContext(), time.Second)
+	defer cancel()
+	now, n := s.o.Now(), 0
+	jobs, err := s.recorder.store.DueJobs(ctx, now.Add(d), 256)
+	if err != nil {
+		return 0
+	}
+	for _, j := range jobs {
+		if start, _ := j.Window(); start.After(now) {
+			n++
+		}
+	}
+	return n
+}
+
 // ActiveWork reports the worker counts advertised to cluster members.
 func (s *Service) ActiveWork() (sessions, recordings int) {
 	s.mu.Lock()
-	sessions = len(s.sessions)
+	sessions = s.activeSessionCountLocked()
 	s.mu.Unlock()
 	if s.recorder != nil {
 		s.recorder.mu.Lock()

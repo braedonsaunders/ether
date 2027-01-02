@@ -40,9 +40,12 @@ func (c *Catalog) LibraryFacetCollections(ctx context.Context, q core.CatalogFac
 	if limit <= 0 {
 		limit = 50
 	}
-	if limit > 200 {
-		limit = 200
+	most := 200
+	if q.NamesOnly {
+		// No sample title is read per value.
+		most = 1000
 	}
+	limit = min(limit, most)
 	offset := max(q.Offset, 0)
 	orderByName := strings.EqualFold(strings.TrimSpace(q.Order), "name")
 	rawQuery := strings.TrimSpace(q.Query)
@@ -186,6 +189,7 @@ func (c *Catalog) libraryFacetCollectionsSQL(
 	where string,
 	args []any,
 ) ([]core.CatalogFacetCollection, bool, error) {
+	where = forManyTitles(where)
 	d := store.DialectOf(c.db)
 	isPG := d == store.Postgres
 	lowerQuery := strings.ToLower(rawQuery)
@@ -977,6 +981,7 @@ func (c *Catalog) hydrateLibraryFacetPeopleSamples(
 	where string,
 	whereArgs []any,
 ) error {
+	where = forManyTitles(where)
 	if len(items) == 0 {
 		return nil
 	}

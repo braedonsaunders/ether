@@ -60,6 +60,20 @@ func UsenetWindowHead(ctx context.Context) func() bool {
 	return ready
 }
 
+type usenetLateKey struct{}
+
+// WithUsenetLate supplies a predicate for an article of the near read-ahead:
+// it won't arrive before the player reads it.
+func WithUsenetLate(ctx context.Context, late func() bool) context.Context {
+	return context.WithValue(ctx, usenetLateKey{}, late)
+}
+
+// UsenetLate returns the predicate, nil if this fetch has none.
+func UsenetLate(ctx context.Context) func() bool {
+	late, _ := ctx.Value(usenetLateKey{}).(func() bool)
+	return late
+}
+
 type independentUsenetLiveKey struct{}
 
 // WithIndependentUsenetLive gives a demand hedge its own live BODY instead

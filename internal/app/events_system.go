@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"net/netip"
 	"slices"
 	"sort"
@@ -68,8 +69,7 @@ type systemEventHooks struct {
 
 	clusterObserveMu sync.Mutex
 	clusterMu        sync.Mutex
-	clusterSeeded    bool
-	clusterMembers   map[string]cluster.Node
+	clusterMembers   map[string]cluster.Node // nil until the first successful poll
 	lastLeaderID     string
 	lastLeaderEp     int64
 	clusterKick      atomic.Bool
@@ -86,15 +86,14 @@ func (a *App) ensureSystemEvents() *systemEventHooks {
 		return a.systemEvents
 	}
 	h := &systemEventHooks{
-		bootAt:         time.Now(),
-		health:         newComponentHealthTracker(a.emitSystemHealthChanged),
-		ips:            newViewerIPTracker(),
-		seenDevices:    make(map[string]struct{}),
-		reachStates:    make(map[string]string),
-		diskLow:        make(map[string]bool),
-		diskProtected:  make(map[string]bool),
-		diskFunc:       datafs.Usage,
-		clusterMembers: make(map[string]cluster.Node),
+		bootAt:        time.Now(),
+		health:        newComponentHealthTracker(a.emitSystemHealthChanged),
+		ips:           newViewerIPTracker(),
+		seenDevices:   make(map[string]struct{}),
+		reachStates:   make(map[string]string),
+		diskLow:       make(map[string]bool),
+		diskProtected: make(map[string]bool),
+		diskFunc:      datafs.Usage,
 	}
 	h.batcher = newLibraryBatcher(defaultLibraryBatchWindow, func(p events.LibraryBatchAddedPayload) {
 		a.publishEvent(events.EventLibraryBatchAdded, p, events.WithSource("catalog"))
@@ -111,7 +110,7 @@ func (a *App) wireSystemEvents() {
 		return
 	}
 	if a.catalog != nil {
-		a.catalog.SetOnViewerRulesWrite(a.publishViewerPluginShelfAdmission)
+		a.catalog.SetOnViewerRulesWrite(func(ctx context.Context, id int64) { a.forgetPieces(id); a.publishViewerPluginShelfAdmission(ctx, id) })
 	}
 	if a.users != nil {
 		a.users.SetOnViewerEvent(a.onAuthViewerEvent)
@@ -138,6 +137,9 @@ func (a *App) wireSystemEvents() {
 	}
 	if a.state != nil {
 		a.closers = append(a.closers, a.state.SubscribeWithReadContext(context.Background(), a.onStateEvent))
+		if a.resolver != nil {
+			a.closers = append(a.closers, a.state.Subscribe(a.endViewerChoice))
+		}
 	}
 	if a.playback != nil {
 		a.closers = append(a.closers, a.playback.Subscribe(a.onPlaybackEventForAuth))
@@ -160,7 +162,7 @@ func (a *App) runSystemEvents(ctx context.Context) {
 		return
 	}
 	a.ensureSystemEvents()
-	a.seedClusterMembership(ctx)
+	a.observeClusterMembership(ctx)
 	a.observeReachabilityChange()
 	a.checkDiskSpace(ctx)
 
@@ -603,10 +605,21 @@ func (a *App) onFavoriteEpisodeAired(eps []notify.DetectedEpisode) {
 
 // --- Viewer & Auth domain emitters ---
 
+func (a *App) forgetPieces(id int64) {
+	if a.frontends != nil && a.frontends.broker != nil {
+		a.frontends.broker.ForgetPieces(id)
+		a.frontends.plex.ForgetPieces(id)
+	}
+	if a.livetv != nil {
+		a.livetv.ForgetPieces(id)
+	}
+	a.relayedPlays.forget()
+}
 func (a *App) onAuthViewerEvent(ev auth.ViewerEvent) {
 	if a == nil {
 		return
 	}
+	a.forgetPieces(ev.ViewerID)
 	switch ev.Kind {
 	case "joined", "access_changed", "share_rules_changed":
 		a.publishViewerPluginShelfAdmission(context.Background(), ev.ViewerID)
@@ -683,6 +696,7 @@ func (a *App) onSafetyPolicyUpdated(userID int64, p safety.Policy) {
 	if a == nil {
 		return
 	}
+	a.forgetPieces(userID)
 	a.publishViewerPluginShelfAdmission(context.Background(), userID)
 	if a.eventBus == nil {
 		return
@@ -699,6 +713,20 @@ func (a *App) onSafetyPolicyUpdated(userID int64, p safety.Policy) {
 		BlockedGenresCount: len(p.BlockedGenres),
 		Actor:              "owner",
 	}, events.WithSource("safety"))
+}
+
+// endViewerChoice ends a title's hand pick with its viewing.
+func (a *App) endViewerChoice(ev state.Event) {
+	switch ev.Kind {
+	case state.EventCompleted, state.EventScrobble, state.EventUnscrobble:
+	default:
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := a.resolver.EndViewerChoice(ctx, ev.UserID, ev.Key, ev.At); err != nil {
+		a.log.Warn("a finished title kept its version pick", "title", ev.Key, "err", err)
+	}
 }
 
 func (a *App) onStateEvent(ctx context.Context, ev state.Event) {
@@ -731,6 +759,7 @@ func (a *App) wireIdentityLocal(local *identity.Local) {
 	if a == nil || local == nil {
 		return
 	}
+	local.OnPassword = a.forgetPieces
 	local.SetOnViewerCreated(func(viewerID int64, username, role, source string, settings identity.ViewerSettings) {
 		if a.eventBus == nil {
 			return
@@ -778,6 +807,7 @@ func (a *App) wireIdentityGrants(grants *identity.Grants) {
 	if a == nil || grants == nil {
 		return
 	}
+	grants.OnForget = a.forgetPieces
 	grants.SetOnRevoked(func(viewerID int64, grantKind, reason string) {
 		if a.eventBus == nil {
 			return
@@ -1177,35 +1207,6 @@ func (a *App) triggerClusterMembershipObserve() {
 	}
 }
 
-func (a *App) seedClusterMembership(ctx context.Context) {
-	if a == nil || a.cluster == nil {
-		return
-	}
-	h := a.ensureSystemEvents()
-	if h == nil {
-		return
-	}
-	h.clusterObserveMu.Lock()
-	defer h.clusterObserveMu.Unlock()
-	nodes, err := a.cluster.Nodes(ctx)
-	if err != nil {
-		return
-	}
-	h.clusterMu.Lock()
-	defer h.clusterMu.Unlock()
-	if h.clusterSeeded {
-		return
-	}
-	for _, n := range nodes {
-		h.clusterMembers[n.ID] = n
-		if n.Leader {
-			h.lastLeaderID = n.ID
-		}
-	}
-	h.lastLeaderEp = a.cluster.Epoch()
-	h.clusterSeeded = true
-}
-
 func (a *App) observeClusterMembership(ctx context.Context) {
 	if a == nil || a.cluster == nil || a.eventBus == nil {
 		return
@@ -1218,6 +1219,7 @@ func (a *App) observeClusterMembership(ctx context.Context) {
 	defer h.clusterObserveMu.Unlock()
 	qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
+	observed := time.Now()
 	live, err := a.cluster.Nodes(qctx)
 	if err != nil {
 		return
@@ -1228,7 +1230,7 @@ func (a *App) observeClusterMembership(ctx context.Context) {
 	}
 
 	h.clusterMu.Lock()
-	if !h.clusterSeeded {
+	if h.clusterMembers == nil {
 		h.clusterMembers = liveMap
 		for _, n := range live {
 			if n.Leader {
@@ -1236,8 +1238,16 @@ func (a *App) observeClusterMembership(ctx context.Context) {
 			}
 		}
 		h.lastLeaderEp = a.cluster.Epoch()
-		h.clusterSeeded = true
 		h.clusterMu.Unlock()
+		a.checkPostgresRoom(qctx, len(live))
+		// The baseline is not a join, but it can clear losses recorded
+		// before every server stopped. Use the sample time so a newer
+		// loss reported by another node stays open.
+		if svc := a.problemsService(); svc != nil {
+			for _, n := range live {
+				svc.RecoverLiveNode(ctx, n.ID, n.Name, observed)
+			}
+		}
 		return
 	}
 	var joined []cluster.Node
@@ -1256,6 +1266,9 @@ func (a *App) observeClusterMembership(ctx context.Context) {
 	h.clusterMu.Unlock()
 
 	memberCount := len(liveMap)
+	if len(joined) > 0 {
+		a.checkPostgresRoom(qctx, memberCount)
+	}
 	for _, n := range joined {
 		a.publishEvent(events.EventClusterNodeJoined, events.ClusterNodeJoinedPayload{
 			NodeID:      n.ID,
@@ -1282,13 +1295,16 @@ func (a *App) observeClusterMembership(ctx context.Context) {
 			if lastSeenMS < 0 {
 				lastSeenMS = 0
 			}
+			// Every server still there says this of the same loss. The lost
+			// one's last check-in, which they all read in one place, names it.
+			loss := fmt.Sprintf("node-lost:%s:%s:%d", cur.ID, cur.Incarnation, cur.LastSeen.UnixMilli())
 			a.publishEvent(events.EventClusterNodeLost, events.ClusterNodeLostPayload{
 				NodeID:      cur.ID,
 				NodeName:    cur.Name,
 				LastSeenMS:  lastSeenMS,
 				Roles:       clusterNodeRoles(cur),
 				MemberCount: memberCount,
-			}, events.WithSource("cluster"))
+			}, events.WithSource("cluster"), events.WithMeta(events.EnvelopeMeta{Incident: loss}))
 		}
 	}
 }

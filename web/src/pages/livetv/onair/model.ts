@@ -163,12 +163,9 @@ const write = <T>(path: string, method: string, body?: unknown) =>
   apiFetch<T>(path, { method, body: body instanceof FormData ? body : JSON.stringify(body) });
 export const onair = {
   looks: () => apiFetch<Look[]>("/onair/looks"),
-  look: (id: string) => apiFetch<Look>(`/onair/looks/${enc(id)}`),
   saveLook: (look: Look) =>
     write<Look>(`/onair/looks${look.id ? `/${enc(look.id)}` : ""}`, look.id ? "PUT" : "POST", look),
   deleteLook: (id: string) => write<void>(`/onair/looks/${enc(id)}`, "DELETE"),
-  duplicateLook: (id: string) => write<Look>(`/onair/looks/${enc(id)}/duplicate`, "POST"),
-  detachLook: (id: string) => write<Look>(`/onair/looks/${enc(id)}/detach`, "POST"),
 
   bindings: (
     q: { channel?: string; at?: string; viewer?: string; moment?: string },
@@ -185,15 +182,12 @@ export const onair = {
       ...reel,
       clips: reel.clips.map(({ id }) => ({ id, name: names.get(id) })),
     }),
-  deleteReel: (id: string) => write<void>(`/onair/reels/${enc(id)}`, "DELETE"),
   uploadClip: (id: string, file: File, replacing?: string | null) => {
     const data = new FormData();
     data.append("file", file);
     if (replacing) data.append("replace", replacing);
     return write<ReelClip>(`/onair/reels/${enc(id)}/clips`, "POST", data);
   },
-  updateClip: (id: string, clip: ReelClip) =>
-    write<ReelClip>(`/onair/reels/${enc(id)}/clips/${enc(clip.id)}`, "PUT", clip),
   deleteClip: (id: string, clip: string) =>
     write<void>(`/onair/reels/${enc(id)}/clips/${enc(clip)}`, "DELETE"),
   resolveClip: (id: string, clip: string) =>
@@ -212,9 +206,4 @@ export const onair = {
   downloaderStatus: () => apiFetch<DownloaderStatus>("/onair/downloader"),
   installDownloader: (update = false) =>
     write<DownloaderStatus>("/onair/downloader/install", "POST", { update }),
-  rundown: (id: string, viewer?: string) =>
-    apiFetch<{ id: string; title: string; start: string; end: string; reason: string }[]>(
-      `/livetv/channels/${enc(id)}/rundown?viewer=${enc(viewer ?? "")}`,
-      { method: "POST" },
-    ),
 };

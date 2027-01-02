@@ -14,7 +14,9 @@ Read can block: the package creates no goroutines and cannot cancel arbitrary
 `io.Reader` implementations. Checks occur between reads and before commit.
 
 Retained entries are staged. `Publish` atomically advances an exact state CAS and
-makes a contiguous batch available to `Acquire`. Snapshots copy metadata and
+makes a batch above the floor available to `Acquire`; a sequence it passes over,
+because the viewer skipped it, is never retained. A generation transition
+(`PublishTransition`) stays contiguous. Snapshots copy metadata and
 facts; leases expose copy-out `ReadAt`, never a writable slice. Published bytes
 cannot be deleted, and session close fails while a reader or reservation is
 active. Capacity exhaustion refuses new work; it never silently evicts old bytes.

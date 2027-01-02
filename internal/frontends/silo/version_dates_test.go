@@ -52,8 +52,14 @@ func TestSyntheticVersionDateUsesCanonicalTitleDate(t *testing.T) {
 			t.Fatalf("catalogue time used: %v", version)
 		}
 		if !known {
-			if _, ok := version["added_at"]; ok {
-				t.Fatalf("unknown/future date invented: %v", version)
+			// Silo's Apple app decodes a file version's added_at as a
+			// required Date in every release (v1.1.0-beta.73 through
+			// v1.3.0-beta.102 and main: APIv2CatalogReadModels
+			// FileVersion.addedAt), so an absent key fails the whole
+			// title page. Unknown is the epoch, as file_size uses 0:
+			// never a date the title does not have.
+			if got, ok := version["added_at"]; !ok || got != "1970-01-01T00:00:00.000Z" {
+				t.Fatalf("unknown/future date: added_at=%v present=%v, want the epoch sentinel", got, ok)
 			}
 		}
 	}

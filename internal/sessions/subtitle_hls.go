@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/text/language"
 
+	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
@@ -151,8 +152,13 @@ func hlsTextCodec(codec string) bool {
 // hlsStreamTextTracks selects renditions after HLS is chosen. A MediaBrowser
 // profile that prefers an External file can still receive WebVTT in the HLS
 // master; the profile's preferences for original-file playback stay intact.
+// Jellyfin Web's player is the exception: it reads a track from its
+// DeliveryUrl alone, so one listed as part of the stream has no words for it.
 func hlsStreamTextTracks(protocol string, caps core.ClientCaps, info core.MediaInfo) []int {
 	if protocol != "jellyfin" && protocol != "emby" {
+		return hlsTextTracks(protocol, caps, info)
+	}
+	if clientreg.JellyfinWebPlayer(caps.Product) {
 		return hlsTextTracks(protocol, caps, info)
 	}
 	if caps.Profiles != nil {

@@ -1,12 +1,15 @@
 // certification-gate checks the published client matrix before a release tag.
 //
 // Minor and patch tags at or after matrix.enforce_from fail unless that minor
-// is listed in recertified_for and every client row has been reviewed.
+// is listed in recertified_for and every client row has been reviewed. A
+// pre-release of such a minor passes with a warning on the release run: its betas
+// are there to find out, and the stable release still needs the review.
 // Earlier tags only check that the user-guide tables match the matrix.
 package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -23,6 +26,11 @@ type gateFailure struct {
 }
 
 func (g gateFailure) Error() string { return g.msg }
+
+// notRecertified says what a stable release of this minor still needs.
+type notRecertified string
+
+func (n notRecertified) Error() string { return string(n) }
 
 type clientRow struct {
 	Name    string            `json:"name"`
@@ -111,11 +119,27 @@ func run(args []string) error {
 	if err != nil {
 		return gateFailure{msg: err.Error(), code: 2}
 	}
-	if err := evaluate(*tag, doc, string(guide)); err != nil {
+	line, err := verdict(*tag, doc, string(guide))
+	if err != nil {
 		return gateFailure{msg: err.Error(), code: 1}
 	}
-	fmt.Printf("certification gate passed for %s\n", *tag)
+	fmt.Println(line)
 	return nil
+}
+
+// verdict evaluates tag and returns the line to print. A pre-release that only
+// lacks the review gets a workflow warning, which GitHub shows on the run.
+func verdict(tag string, doc matrixDoc, guide string) (string, error) {
+	err := evaluate(tag, doc, guide)
+	var missing notRecertified
+	if prerelease := strings.Contains(tag, "-"); prerelease && errors.As(err, &missing) {
+		stable, _, _ := strings.Cut(tag, "-")
+		return fmt.Sprintf("::warning title=Client matrix::%s is not recertified yet, required for stable %s: %s", tag, stable, missing), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("certification gate passed for %s", tag), nil
 }
 
 func loadMatrix(path string) (matrixDoc, error) {
@@ -149,12 +173,12 @@ func evaluate(tag string, doc matrixDoc, guide string) error {
 		return nil
 	}
 	if !contains(doc.RecertifiedFor, minor) {
-		return fmt.Errorf("minor %s is not in recertified_for; recertify the client matrix before this release", minor)
+		return notRecertified(fmt.Sprintf("minor %s is not in recertified_for; recertify the client matrix before this release", minor))
 	}
 	for _, protocol := range doc.Protocols {
 		for _, client := range protocol.Clients {
 			if err := rowReviewed(protocol.ID, client, protocol.Features); err != nil {
-				return err
+				return notRecertified(err.Error())
 			}
 		}
 	}

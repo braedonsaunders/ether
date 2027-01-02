@@ -53,19 +53,26 @@ const (
 // SourceHistory is the learned evidence for one stream source. Counters
 // cover roughly the last historyWindow of media received.
 type SourceHistory struct {
-	TuneFacts *tuneFacts `json:"tuneFacts,omitempty"`
-	Key       string     `json:"key"`
-	ChannelID string     `json:"channelId"`
-	SourceID  string     `json:"sourceId"`
-	Updated   time.Time  `json:"updated"`
+	Played    *playedMedia `json:"played,omitempty"`
+	TuneFacts *tuneFacts   `json:"tuneFacts,omitempty"`
+	Key       string       `json:"key"`
+	ChannelID string       `json:"channelId"`
+	SourceID  string       `json:"sourceId"`
+	Updated   time.Time    `json:"updated"`
 
 	// Availability, from every open of the source.
 	Failures     int       `json:"failures,omitempty"`     // consecutive failed opens
 	OpenFailures int64     `json:"openFailures,omitempty"` // failed opens in the window
 	RetryAfter   time.Time `json:"retryAfter,omitempty"`   // cooldown end
-	LastError    string    `json:"lastError,omitempty"`    // unavailable, timeout, refused, auth, missing, rate_limited
+	LastError    string    `json:"lastError,omitempty"`    // unavailable, upstream, timeout, refused, auth, missing, rate_limited
 	LastErrorAt  time.Time `json:"lastErrorAt,omitempty"`
 	LastPlayed   time.Time `json:"lastPlayed,omitempty"`
+
+	// For the channel check and its marks (channel_marks.go).
+	Tried     time.Time `json:"tried,omitzero"`     // a viewer asked for the channel
+	Answered  time.Time `json:"answered,omitzero"`  // the last open that worked
+	DownSince time.Time `json:"downSince,omitzero"` // the first failure since one worked
+	DownAt    time.Time `json:"downAt,omitzero"`    // the latest
 
 	// Height is the largest picture seen here. A viewer's limits can choose a
 	// smaller variant, which says nothing about the source.
@@ -139,6 +146,7 @@ type SourceEvidence struct {
 func (e SourceEvidence) empty() bool { return e == SourceEvidence{} }
 
 type sourceHistoryStore struct {
+	samples chan channelSample
 	s       *Service
 	entries sync.Map // key -> *SourceHistory, immutable once stored
 	count   atomic.Int64
@@ -164,7 +172,18 @@ func (s *Service) sourceHistory(channelID string, src StreamSource) (SourceHisto
 	if !ok {
 		return SourceHistory{}, false
 	}
-	return *v.(*SourceHistory), true
+	return v.(*SourceHistory).forInput(src), true
+}
+
+// Older versions counted grant denials as "unavailable". Only for a plugin
+// reference, disregard that ambiguous open history. Keep measured stream
+// quality, successful plays and any more specific failure.
+func (h SourceHistory) forInput(src StreamSource) SourceHistory {
+	if h.LastError == "unavailable" && src.liveTVRef() {
+		h.Failures, h.OpenFailures = 0, 0
+		h.LastError, h.LastErrorAt, h.RetryAfter = "", time.Time{}, time.Time{}
+	}
+	return h
 }
 
 // SourceHistories is every entry, newest first (status and the harness).
@@ -230,13 +249,26 @@ func (s *Service) noteSourceOpen(channelID string, src StreamSource, err error, 
 		return
 	}
 	now := s.o.Now()
+	var silent bool
+	var since time.Time
+	if err != nil {
+		silent, since = s.slotNow(channelID)
+	}
 	s.history.update(channelID, src, func(h *SourceHistory) {
 		if err != nil {
 			h.Failures++
 			h.OpenFailures++
 			h.LastError, h.LastErrorAt, h.RetryAfter = historyErrorClass(err), now, retryAfter
+			if h.LastError == "unavailable" && src.liveTVRef() {
+				h.LastError = "upstream"
+			}
+			if !silent {
+				h.forgetBefore(since)
+				h.noteAnswer(now, h.LastError)
+			}
 			return
 		}
+		h.noteAnswer(now, "")
 		h.Failures, h.RetryAfter = 0, time.Time{}
 		if played {
 			h.LastPlayed = now
@@ -299,7 +331,7 @@ func (h *sourceHistoryStore) update(channelID string, src StreamSource, fn func(
 	var prev, next SourceHistory
 	if v, ok := h.entries.Load(key); ok {
 		prev = *v.(*SourceHistory)
-		next = prev
+		next = prev.forInput(src)
 	} else {
 		next = SourceHistory{Key: key, ChannelID: channelID, SourceID: src.ID}
 		h.count.Add(1)
@@ -486,6 +518,10 @@ func (h *sourceHistoryStore) seedHealth() {
 		}
 		st := StreamSourceStatus{ID: e.SourceID, Failures: e.Failures, LastPlayed: e.LastPlayed, LastChecked: e.Updated}
 		if e.Failures > 0 {
+			// An unrelated history update must not renew an old refusal.
+			if !e.LastErrorAt.IsZero() {
+				st.LastChecked = e.LastErrorAt
+			}
 			st.LastError = "source unavailable"
 			if e.LastError == "timeout" {
 				st.LastError = "source timed out"
@@ -494,7 +530,7 @@ func (h *sourceHistoryStore) seedHealth() {
 				st.RetryAfter = e.RetryAfter
 			}
 		}
-		s.sourceHealth[e.Key] = streamSourceHealth{StreamSourceStatus: st}
+		s.sourceHealth[e.Key] = streamSourceHealth{StreamSourceStatus: st, unclassified: e.LastError == "unavailable"}
 		return true
 	})
 }
@@ -524,6 +560,8 @@ func (h *sourceHistoryStore) loop(db *sql.DB) {
 		select {
 		case <-h.s.serviceContext().Done():
 			return
+		case sample := <-h.samples:
+			h.checkSample(sample)
 		case <-h.wake:
 			if !armed {
 				flush.Reset(historyFlushEvery)

@@ -8,6 +8,7 @@ const COMPACT_QUERY = {
   sm: "(max-width: 639px)",
   md: "(max-width: 767px)",
   lg: "(max-width: 1023px)",
+  "2xl": "(max-width: 1535px)",
 } as const;
 
 /**
@@ -29,7 +30,7 @@ export function ResponsiveActions({
   /** Secondary actions collapsed into a ⋯ menu on phones. */
   menuItems: ContextMenuEntry[];
   menuLabel?: string;
-  breakpoint?: "sm" | "md" | "lg";
+  breakpoint?: keyof typeof COMPACT_QUERY;
 }) {
   const isCompact = useMediaQuery(COMPACT_QUERY[breakpoint]);
   return (
@@ -41,7 +42,7 @@ export function ResponsiveActions({
             size="icon"
             label={menuLabel}
             items={menuItems}
-            className="size-10"
+            className="size-10 md:size-8"
           />
         ) : null
       ) : (

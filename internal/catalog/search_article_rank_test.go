@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 // People leave the article out. What they mean is the famous film, not one that
@@ -53,15 +52,6 @@ func TestSearchArticleDoesNotHideTheFamousTitle(t *testing.T) {
 		"die hard":      "Die Hard",
 	}
 	for query, want := range wants {
-		// The list is the same before and after an update has given every
-		// name its stored rank.
-		early := reqmemo.With(t.Context())
-		_, _ = reqmemo.Do(early, storedRankReadyKey, func() (bool, error) { return false, nil })
-		before, handled, err := c.StoredRootSearchPage(core.WithSearchLocalOnly(early), query, []core.MediaType{core.TypeMovie},
-			[]core.Filter{{Type: core.TypeMovie}}, core.SearchPageOrder{}, 0, 10, nil, nil, nil, nil)
-		if err != nil || !handled || c.storedRankReady(early) || !c.storedRankReady(t.Context()) {
-			t.Fatal(query, handled, err)
-		}
 		page, handled, err := c.StoredRootSearchPage(core.WithSearchLocalOnly(t.Context()), query, []core.MediaType{core.TypeMovie},
 			[]core.Filter{{Type: core.TypeMovie}}, core.SearchPageOrder{}, 0, 10, nil, nil, nil, nil)
 		if err != nil || !handled {
@@ -71,9 +61,6 @@ func TestSearchArticleDoesNotHideTheFamousTitle(t *testing.T) {
 		titles := strings.Split(want, ", ")
 		if got := names[:min(len(names), len(titles))]; !slices.Equal(got, titles) {
 			t.Errorf("%q finds %q, want %q", query, got, titles)
-		}
-		if got := pageTitles(before); !slices.Equal(got, names) {
-			t.Errorf("%q during the update %q, after it %q", query, got, names)
 		}
 		// The list that a door sorts once more stays the same.
 		again := slices.Clone(page.Items)
@@ -97,10 +84,7 @@ func TestSearchArticleDoesNotHideTheFamousTitle(t *testing.T) {
 
 	// Until an update has finished the stored search, and in the console, the
 	// titles kept in memory answer. They say the same.
-	if _, err := c.db.ExecContext(t.Context(), "UPDATE catalog_search_lexicon_progress SET pending=1 WHERE id=1"); err != nil {
-		t.Fatal(err)
-	}
-	c.storedSearchReady.Store(false)
+	c.HoldSearchFile()
 	for query, want := range wants {
 		// Vela reads only what its cards show.
 		cards, err := c.Search(core.WithSearchSummaryFacts(core.WithSearchLocalOnly(core.WithExplicitSearch(t.Context()))), query, []core.MediaType{core.TypeMovie}, 10)

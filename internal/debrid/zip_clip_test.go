@@ -57,7 +57,7 @@ func TestSeekSpanClipInZipMember(t *testing.T) {
 	for _, clip := range []int64{2 << 20, 6 << 20} {
 		t.Run(fmt.Sprintf("clip %d MiB", clip>>20), func(t *testing.T) {
 			r, ranges, mu := zipMemberRig(t, off, size, clip, true)
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), hangs)
 			defer cancel()
 			src, err := r.eng.Open(ctx, r.rel.ID, r.pl)
 			if err != nil {
@@ -85,7 +85,7 @@ func TestReadAheadSpanClipInZipMember(t *testing.T) {
 	// recorded once the opening runs end.
 	r, ranges, mu := zipMemberRig(t, off, size, clip, false)
 	p, _ := DecodePayload(r.pl)
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), hangs)
 	defer cancel()
 	src, err := r.eng.Open(ctx, r.rel.ID, r.pl)
 	if err != nil {

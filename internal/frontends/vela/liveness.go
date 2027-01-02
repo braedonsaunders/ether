@@ -149,8 +149,12 @@ func (i *instance) checkDisconnectedSession(id string, s *playSession) {
 		baseCtx = context.Background()
 	}
 	stopCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
-	err := i.stopPlayback(stopCtx, frontend.SessionAccess{Viewer: viewer, Device: dev, Protocol: "vela"}, id, s)
+	err := i.stopPlayback(frontend.AppQuiet(stopCtx), frontend.SessionAccess{Viewer: viewer, Device: dev, Protocol: "vela"}, id, s)
 	cancel()
+	if errors.Is(err, frontend.ErrPlayMoved) {
+		i.forgetMovedSession(id, s)
+		return
+	}
 
 	s.mu.Lock()
 	s.stopping = false
@@ -162,7 +166,24 @@ func (i *instance) checkDisconnectedSession(id string, s *playSession) {
 		if s.signal != nil {
 			s.publish("ended")
 		}
+	} else if s.ended.IsZero() && !s.streamOpen {
+		// It didn't stop in time. The app is still gone, so it is tried again.
+		s.armDisconnectTimerLocked(grace, retry)
 	}
+	s.mu.Unlock()
+}
+
+// forgetMovedSession drops what this server kept of a play that another one has
+// now, so that a later request for it is handed to that one.
+func (i *instance) forgetMovedSession(id string, s *playSession) {
+	i.mu.Lock()
+	if i.sessions[id] == s {
+		delete(i.sessions, id)
+	}
+	i.mu.Unlock()
+	s.mu.Lock()
+	s.stopping = false
+	s.ended = time.Now() // ends its watcher; nothing is told to the app
 	s.mu.Unlock()
 }
 

@@ -2,6 +2,8 @@ package vela
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"sort"
 	"time"
 
@@ -58,6 +60,52 @@ func skipMarkerWire(ranges []frontend.MarkerRange, duration time.Duration, recap
 		out = append(out, m)
 	}
 	return out
+}
+
+// refreshSessionSkipMarkers re-reads locally cached markers after the app
+// warmed them for a playing title. The warm event carries the playback
+// session id, not the Vela session id, so it matches the viewer and title.
+// The plan is republished only when the marker list changed, and never changes
+// the source or seek generation: the player keys its loaded item on those, so
+// bumping them would reload the video.
+func (i *instance) refreshSessionSkipMarkers(ctx context.Context, s *playSession, viewerID int64, item frontend.RatingKey) {
+	if i.host.SkipMarkers == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.skipMarkersRefreshBlockedLocked() || s.viewer != viewerID || s.item != item {
+		s.mu.Unlock()
+		return
+	}
+	media, source, seek := s.media, s.source, s.seek
+	recapPreview := s.client.Features.RecapPreviewMarkers
+	s.mu.Unlock()
+
+	ranges, err := i.host.SkipMarkers.CachedMarkers(ctx, item, media)
+	if err != nil {
+		return
+	}
+	markers := skipMarkerWire(ranges, media.Duration, recapPreview)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.skipMarkersRefreshBlockedLocked() || s.viewer != viewerID || s.item != item || s.source != source || s.seek != seek || s.media.Duration != media.Duration {
+		return
+	}
+	current, _ := s.plan["markers"].([]object)
+	if slices.EqualFunc(current, markers, maps.Equal[object, object]) {
+		return
+	}
+	setSkipMarkers(s.plan, markers)
+	s.publish("plan")
+}
+
+// skipMarkersRefreshBlockedLocked excludes sessions that are ending, live,
+// previews or mid-command from a marker refresh.
+func (s *playSession) skipMarkersRefreshBlockedLocked() bool {
+	return !s.ended.IsZero() || s.stopping || s.goingLive || s.commandActive ||
+		s.channelID != "" || s.archive != nil || s.plan["purpose"] == "preview" || s.plan["media"] == "audio" ||
+		s.item == 0 || s.media.Estimated || s.media.Duration <= 0
 }
 
 // setSkipMarkers writes or clears PlaybackPlan.markers.

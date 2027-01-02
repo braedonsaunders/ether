@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -48,7 +49,7 @@ func localArrFile(connection, url string, file collections.ArrFile, minutes int)
 		// it chooses a decoder.
 		video.Codec = arrCodec(media.VideoCodec)
 		video.BitDepth = media.VideoBitDepth
-		setArrHDR(&video, media.VideoDynamicRangeType+" "+media.VideoDynamicRange)
+		setArrHDR(&video, cmp.Or(strings.TrimSpace(media.VideoDynamicRangeType), media.VideoDynamicRange))
 		info.Duration = arrFileRuntime(media.RunTime)
 	}
 	if info.Duration == 0 && minutes > 0 {
@@ -115,6 +116,9 @@ func setArrMediaCompleteness(info *core.MediaInfo) {
 		info.Container == "" || info.Container == "strm"
 }
 
+// setArrHDR reads the range type of Radarr and Sonarr, or for a server without one its
+// plain range. That says "HDR" for Dolby Vision too, so it must not be read beside the
+// type: "DV" alone is a picture with no HDR10, HLG or SDR beneath it.
 func setArrHDR(video *core.StreamInfo, value string) {
 	value = strings.ToLower(value)
 	video.DolbyVision = strings.Contains(value, "dolby vision") || strings.Contains(value, "dolbyvision") ||
@@ -124,6 +128,8 @@ func setArrHDR(video *core.StreamInfo, value string) {
 		video.ColorTransfer = "arib-std-b67"
 	case strings.Contains(value, "hdr") || strings.Contains(value, "pq"):
 		video.ColorTransfer = "smpte2084"
+	case video.DolbyVision && slices.Contains(strings.Fields(value), "sdr"):
+		video.ColorTransfer = "bt709"
 	}
 	if strings.Contains(value, "hdr10+") || strings.Contains(value, "hdr10plus") {
 		yes := true

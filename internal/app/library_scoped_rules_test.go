@@ -61,10 +61,11 @@ func checkLibraryScopedHideRules(t *testing.T, membership bool) {
 		t.Fatal(err)
 	}
 	a, err := New(ctx, Options{
-		DataDir:    dir,
-		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
-		plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}},
-		diskUsage:  func() (int64, int64, error) { return 1 << 40, 1 << 39, nil },
+		DataDir:        dir,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		plextvHTTP:     &http.Client{Transport: fakePlexTVTransport{}},
+		diskUsage:      func() (int64, int64, error) { return 1 << 40, 1 << 39, nil },
+		searchInMemory: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -199,7 +200,7 @@ func checkLibraryScopedHideRules(t *testing.T, membership bool) {
 					}
 
 					title, err := a.catalog.Get(ctx, narutoKey)
-					if err != nil || title == nil || !a.catalog.VisibleForViewer(owner, title) {
+					if err != nil || title == nil || !a.catalog.VisibleForViewer(owner, title) || !a.catalog.RulesAllow(ctx, owner, title) {
 						t.Errorf("direct lookup: %v, %v", title, err)
 					}
 					if title != nil && a.catalog.DiscoveryVisibleForViewer(owner, title) == canonical {

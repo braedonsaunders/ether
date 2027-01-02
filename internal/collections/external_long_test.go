@@ -219,7 +219,9 @@ func (f *longListFixture) run(ctx context.Context, id string, forced bool) error
 	}
 	f.lists.asked = nil
 	f.now = f.now.Add(time.Minute)
-	_, err = f.svc.buildNow(ctx, row, false)
+	list, ended := f.svc.startList(ctx, row.buildKey())
+	ms, err := f.svc.buildNow(ctx, row, list, false)
+	ended(ms, err)
 	return err
 }
 

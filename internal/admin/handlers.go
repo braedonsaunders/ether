@@ -1114,9 +1114,24 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	// Languages belong to the viewer's Audio & subtitles rules, which mirror
 	// them onto the user record; this endpoint does not write them.
 	subtitles, audio := slices.Clone(u.SubtitleLanguages), slices.Clone(u.AudioLanguages)
-	if err := decodeJSONLenient(r, u); err != nil {
+	// Only a request that names the libraries may change them: the list read
+	// above can be out of date by the time the other settings are saved.
+	body := struct {
+		*core.User
+		AllowedLibraries json.RawMessage `json:"allowedLibraries"`
+	}{User: u}
+	if err := decodeJSONLenient(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
+	}
+	save := h.deps.Users.UpdateUserLimits
+	if body.AllowedLibraries != nil {
+		save = h.deps.Users.UpdateUser
+		u.AllowedLibraries = nil
+		if err := json.Unmarshal(body.AllowedLibraries, &u.AllowedLibraries); err != nil {
+			writeError(w, http.StatusBadRequest, "bad_json", "allowedLibraries must be a list of library ids")
+			return
+		}
 	}
 	u.ID = id // path wins over body
 	u.SubtitleLanguages, u.AudioLanguages = subtitles, audio
@@ -1138,7 +1153,7 @@ func (h *Handler) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		writeValidationError(w, invalid)
 		return
 	}
-	if err := h.deps.Users.UpdateUser(r.Context(), *u); err != nil {
+	if err := save(r.Context(), *u); err != nil {
 		writeError(w, http.StatusBadGateway, "users_failed", err.Error())
 		return
 	}

@@ -546,7 +546,6 @@ type fmp4Init struct {
 	seq         int
 	height      int
 	reset       bool // a replacement required a new clock
-	toneMapLift bool
 }
 
 func (s *Session) canChangeClockLocked(r *run, c clockScope) bool {
@@ -566,7 +565,7 @@ func (s *Session) canChangeClockLocked(r *run, c clockScope) bool {
 
 func (s *Session) capacityClockChangeLocked(r *run, c clockScope) bool {
 	init := s.fmp4Inits[c]
-	return init.path != "" && init.height > 0 && (autoQualityChanged(r.spec.Decision.Reason) || r.spec.toneMapQualityLift || init.toneMapLift) &&
+	return init.path != "" && init.height > 0 && autoQualityChanged(r.spec.Decision.Reason) &&
 		init.height != r.spec.hardwareLoad().height
 }
 
@@ -755,7 +754,7 @@ func (s *Session) holdInitEditsLocked(r *run, t int, rel string) error {
 		s.fmp4Inits = map[clockScope]fmp4Init{}
 	}
 	if s.fmp4Inits[c].path == "" || newClock {
-		s.fmp4Inits[c] = fmp4Init{path: rel, input: r.spec.Input, seq: r.seq, height: r.spec.hardwareLoad().height, reset: newClock, toneMapLift: r.spec.toneMapQualityLift}
+		s.fmp4Inits[c] = fmp4Init{path: rel, input: r.spec.Input, seq: r.seq, height: r.spec.hardwareLoad().height, reset: newClock}
 		if s.fmp4InitVersions == nil {
 			s.fmp4InitVersions = map[clockScope]string{}
 		}

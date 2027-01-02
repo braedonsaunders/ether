@@ -97,6 +97,7 @@ export function SeasonLayer({ portalToken }: { portalToken?: string }) {
     window.addEventListener("resize", measure);
     const onMedia = () =>
       setPlaying(Array.from(document.querySelectorAll("video")).some((v) => !v.paused && !v.ended));
+    onMedia(); // one can play already when the season arrives
     for (const type of ["play", "playing", "pause", "ended", "emptied"]) {
       document.addEventListener(type, onMedia, true);
     }

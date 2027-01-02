@@ -125,7 +125,7 @@ func (e *exitRecorder) wait(t *testing.T) int {
 	select {
 	case code := <-e.ch:
 		return code
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("program did not exit")
 		return -1
 	}

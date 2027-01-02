@@ -8,6 +8,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -110,6 +111,9 @@ func (r *Runtime) LoadNeutralBinding(ctx context.Context, id string) ([]byte, er
 		return nil, ErrDenied
 	}
 	rec, err := r.o.Placement.Lookup(ctx, id)
+	if store.IsTemporary(err) {
+		return nil, err
+	}
 	if err != nil || rec.Retired || !rec.Authority {
 		return nil, ErrDenied
 	}
@@ -121,6 +125,9 @@ func (r *Runtime) LoadNeutralBinding(ctx context.Context, id string) ([]byte, er
 		return nil, err
 	}
 	route, err := r.route(ctx, id)
+	if store.IsTemporary(err) {
+		return nil, err
+	}
 	if err != nil || route.Viewer != viewer || len(sealed) > 2*maxAdmissionBytes {
 		return nil, ErrDenied
 	}
@@ -137,20 +144,7 @@ func (r *Runtime) NeutralBindingIDs(ctx context.Context, protocol string, viewer
 	if !r.clockReady() || viewer <= 0 || device == "" || !r.policy(core.Protocol(protocol)).DistributedBindings || r.o.MemberRole(ctx, r.o.Self, config.RoleServer) != nil {
 		return nil, ErrDenied
 	}
-	rows, err := r.o.DB.QueryContext(ctx, `SELECT b.session FROM clusterplayback_neutral_bindings b JOIN placement_sessions p ON p.session=b.session AND p.generation>=b.generation WHERE b.protocol=? AND b.viewer=? AND b.device=? AND b.expires>? AND p.retired=0 ORDER BY b.session LIMIT 4096`, protocol, viewer, device, time.Now().UnixMilli())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+	return rowset.Values[string](r.o.DB.QueryContext(ctx, `SELECT b.session FROM clusterplayback_neutral_bindings b JOIN placement_sessions p ON p.session=b.session AND p.generation>=b.generation WHERE b.protocol=? AND b.viewer=? AND b.device=? AND b.expires>? AND p.retired=0 ORDER BY b.session LIMIT 4096`, protocol, viewer, device, time.Now().UnixMilli()))
 }
 
 // Claim only the existing public registry row; never create a new admission or

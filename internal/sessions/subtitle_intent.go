@@ -130,7 +130,25 @@ func (b *Broker) RecordAuthorizedSubtitleIntent(ctx context.Context, viewer int6
 	if b == nil || b.deps.DB == nil {
 		return nil
 	}
-	return NewSubtitleIntents(b.deps.DB).Record(ctx, viewer, key, manual)
+	intents := NewSubtitleIntents(b.deps.DB)
+	if b.deliveryWrites == nil {
+		return intents.Record(ctx, viewer, key, manual)
+	}
+	// The film goes on with the chosen subtitles. While something else holds the database's
+	// only writer the choice waits in memory, where it keeps automatic ones away as well
+	// (WithSubtitlePublication).
+	b.subtitleIntentMu.Lock()
+	defer b.subtitleIntentMu.Unlock()
+	name := subtitleIntentKey(viewer, key)
+	if _, waits := b.deliveryWrites.Pending(name); !waits {
+		if err := intents.Record(store.WithoutSQLiteWriterWait(ctx), viewer, key, manual); !store.IsDatabaseWriteContention(err) {
+			return err
+		}
+	}
+	if !b.deliveryWrites.Enqueue(name, func(ctx context.Context) error { return intents.Record(ctx, viewer, key, manual) }) {
+		return core.ErrNotAvailable
+	}
+	return nil
 }
 
 func (b *Broker) recordStartSubtitleIntent(ctx context.Context, viewer int64, key core.RatingKey) error {

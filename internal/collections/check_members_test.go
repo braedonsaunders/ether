@@ -305,3 +305,48 @@ func TestCollectionReadsShareMemberTitlesWithinRequest(t *testing.T) {
 		}
 	}
 }
+
+// Whoever shows a list from before is told which of its titles are not in the collection any
+// more, and has the others proven: of a collection of the owner and of a franchise alike.
+func TestMissingMembersAreNamed(t *testing.T) {
+	e := newEnv(t)
+	owner, gone := &core.User{ID: 1, IsOwner: true}, core.MovieKey(999999)
+	created, err := e.svc.CreateSpec(e.ctx, spec("By hand", "movie", []core.CollectionSource{{Kind: "titles", Keys: []string{core.MovieKey(101).String(), core.MovieKey(102).String()}}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []core.RatingKey{core.SmartKey(mustInt(t, created.ID)), core.CollectionKey(10)} {
+		page, err := e.svc.Items(e.ctx, owner, key, 0, 10)
+		if err != nil || len(page.Items) < 2 {
+			t.Fatalf("%s has %d titles: %v", key, len(page.Items), err)
+		}
+		in := []core.RatingKey{page.Items[0].Key, page.Items[1].Key}
+		for _, tc := range []struct {
+			name    string
+			want    []core.RatingKey
+			named   bool // the missing ones are asked for
+			missing []core.RatingKey
+			matched bool
+		}{
+			{"all are in it", in, true, nil, true},
+			{"one is gone", append(slices.Clone(in), gone), true, []core.RatingKey{gone}, true},
+			{"one is gone, as ever", append(slices.Clone(in), gone), false, nil, false},
+			{"none is left", []core.RatingKey{gone}, true, []core.RatingKey{gone}, false},
+		} {
+			ctx := e.ctx
+			var missing []core.RatingKey
+			if tc.named {
+				ctx = core.WithMissingMembers(ctx, func(collection, title core.RatingKey) {
+					if collection != key {
+						t.Errorf("%s: a title of %s is missing", key, collection)
+					}
+					missing = append(missing, title)
+				})
+			}
+			_, matched, err := e.svc.CheckMembersBatch(ctx, owner, []core.RatingKey{key}, map[core.RatingKey][]core.RatingKey{key: tc.want}, 100)
+			if err != nil || matched[key] != tc.matched || !slices.Equal(missing, tc.missing) {
+				t.Errorf("%s, %s: matched %t, missing %v, %v", key, tc.name, matched[key], missing, err)
+			}
+		}
+	}
+}

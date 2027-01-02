@@ -100,9 +100,12 @@ func TestKindstreamRedirectHostAndCredentialPolicy(t *testing.T) {
 		return fn(r), nil
 	})}
 
-	allowHost := func(host string) bool {
+	allowHost := func(host, _ string) error {
 		host = strings.ToLower(host)
-		return host == "example.org" || strings.HasSuffix(host, ".example.org") || host == "cdn.partner.net"
+		if host == "example.org" || strings.HasSuffix(host, ".example.org") || host == "cdn.partner.net" {
+			return nil
+		}
+		return errors.New("undeclared host")
 	}
 	secrets := func(_ context.Context, name string) (string, error) {
 		switch name {

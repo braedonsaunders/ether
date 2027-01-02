@@ -72,6 +72,11 @@ type ReleaseTarget struct {
 	OriginalLanguage string   `json:"originalLanguage,omitempty"`
 	// FileIndex is a zero-based index in the complete torrent/NZB file list; the selected file must be a video unless AllowNonVideo is set.
 	FileIndex *int `json:"fileIndex,omitempty"`
+	// AddonFile is set when FileIndex is an add-on's, to the file name the
+	// add-on sent with it ("" without one). The number counts the torrent's
+	// own order, which a provider need not list, so the name and then the
+	// ordinary choice of a film's file stand beside it.
+	AddonFile *string `json:"addonFile,omitempty"`
 	// ExactFile selects a plugin-requested path or unambiguous basename.
 	ExactFile string `json:"exactFile,omitempty"`
 	// FileSelector resolves an exact file after a provider reveals the list.
@@ -97,8 +102,16 @@ type ReleaseTarget struct {
 	ArchivePassword string `json:"-"`
 	// FileName is the source-matched file hint, never proof of episode identity.
 	FileName string `json:"fileName,omitempty"`
-	// AbsoluteEpisode is the verified anime episode number across seasons.
+	// ThroughNumbered marks a multi-season pack whose bare numbers
+	// count from the start of the series.
+	ThroughNumbered bool `json:"throughNumbered,omitempty"`
+	// AbsoluteEpisode is the verified episode number across seasons.
 	AbsoluteEpisode int `json:"absoluteEpisode,omitempty"`
+	// SeasonLocal marks Season/Episode as a verified season-local number from
+	// a release title that names this season, not the series-wide absolute
+	// count. Open-time checks compare its number with Episode instead of
+	// conflicting with AbsoluteEpisode (additive).
+	SeasonLocal bool `json:"seasonLocal,omitempty"`
 	// Cour and CourEpisode identify the cour (part) and relative episode
 	// within a multi-cour anime season pack (0 when unmapped).
 	Cour          int      `json:"cour,omitempty"`
@@ -110,9 +123,16 @@ type ReleaseTarget struct {
 	EpisodeTitle  string   `json:"episodeTitle,omitempty"`
 	ShowTitles    []string `json:"showTitles,omitempty"`
 	SpecialTitles []string `json:"specialTitles,omitempty"`
-	// PackTitles are the show's known titles. They only order the files of a
-	// pack that fit the episode, and are never evidence that a file or release
-	// belongs to the show, so they stay out of stored targets and digests.
+	// TitleLanguages are the languages EpisodeTitle is known in (the
+	// catalogue's and the series' original), and OtherEpisodeTitles the
+	// series' other stored episode names. Together they let open-time file
+	// checks accept a dubbed file whose subtitle is a translation unless it
+	// names another episode (additive; empty keeps the strict check).
+	TitleLanguages     []string `json:"titleLanguages,omitempty"`
+	OtherEpisodeTitles []string `json:"otherEpisodeTitles,omitempty"`
+	// PackTitles are the show's known titles. They tell the files of a pack with
+	// several shows apart, and are never evidence that a file or release belongs
+	// to the show, so they stay out of stored targets and digests.
 	PackTitles []string `json:"-"`
 	// AddonSpecialEpisode is the verified IMDb number before catalogue renumbering.
 	AddonSpecialEpisode int `json:"addonSpecialEpisode,omitempty"`
@@ -128,14 +148,17 @@ type ReleaseTarget struct {
 	Anime bool `json:"anime,omitempty"`
 }
 
-// SameFile reports whether t and o ask for the same file. PackTitles are left
-// out: they can become known between a title's preparation and its Play.
+// SameFile reports whether t and o ask for the same file. PackTitles and the
+// episode title lists are left out: they can become known between a title's
+// preparation and its Play, and they never change which file a target names.
 func (t *ReleaseTarget) SameFile(o *ReleaseTarget) bool {
 	if t == nil || o == nil {
 		return t == o
 	}
 	a, b := *t, *o
 	a.PackTitles, b.PackTitles = nil, nil
+	a.TitleLanguages, b.TitleLanguages = nil, nil
+	a.OtherEpisodeTitles, b.OtherEpisodeTitles = nil, nil
 	return reflect.DeepEqual(a, b)
 }
 
@@ -463,17 +486,6 @@ func DebridPlaybackDeadline(ctx context.Context) (time.Time, bool) {
 		return target, true
 	}
 	return deadline, ok
-}
-
-type debridFailoverKey struct{}
-
-// WithDebridFailover lets recovery skip paused accounts and try another source.
-func WithDebridFailover(ctx context.Context) context.Context {
-	return context.WithValue(ctx, debridFailoverKey{}, true)
-}
-
-func IsDebridFailover(ctx context.Context) bool {
-	return ctx.Value(debridFailoverKey{}) == true
 }
 
 type debridActiveRecoveryKey struct{}

@@ -2,22 +2,22 @@ package state
 
 import (
 	"context"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// SetLikes maps a tri-state like onto the shared 0–10 viewer rating atomically.
+// SetLikes maps a tri-state like onto the shared 0–10 viewer rating. It is a rating like any
+// other, so it waits like one while the writer is held.
 func (s *State) SetLikes(ctx context.Context, userID int64, key core.RatingKey, likes *bool) error {
-	return s.update(ctx, userID, []core.RatingKey{key}, func(cur *row, now time.Time) (bool, bool, []Event) {
-		rating := core.RatingWithLikes(cur.ws.UserRating, likes)
-		if rating == cur.ws.UserRating {
-			return false, false, nil
-		}
-		cur.ws.UserRating = rating
-		cur.ws.UpdatedAt = now
-		return false, false, []Event{{Kind: EventRated, UserID: userID, Key: cur.ws.Key, Rating: rating, At: now}}
-	})
+	status, err := s.GetMany(ctx, userID, []core.RatingKey{key})
+	if err != nil {
+		return err
+	}
+	rating := core.RatingWithLikes(status[key].UserRating, likes)
+	if rating == status[key].UserRating {
+		return nil
+	}
+	return s.Rate(ctx, userID, key, rating)
 }
 
 var _ core.LikesState = (*State)(nil)

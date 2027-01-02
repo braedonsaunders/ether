@@ -1,5 +1,6 @@
 import { t } from "../../../i18n";
 import {
+  wideCardSettings,
   inferOverlaysEnabled,
   normalizeOverlays,
   type BuiltinLayerId,
@@ -110,9 +111,8 @@ function shapeLabel(shape: CanvasShapeKind | undefined): string {
 function isBuiltinActive(settings: Overlays, id: BuiltinLayerId): boolean {
   switch (id) {
     case "landscape-shade":
-      return (
-        settings.canvas?.landscapeLook?.shade === "black" ||
-        settings.canvas?.landscapeLook?.shade === "colored"
+      return [settings.canvas?.landscapeLook?.shade, settings.canvas?.landscapeLook?.topShade].some(
+        (tone) => tone === "black" || tone === "colored",
       );
     case "vignette":
       return (
@@ -157,6 +157,7 @@ function cloneCanvas(canvas: CanvasDesign | undefined): CanvasDesign {
   }
   return {
     ...(canvas?.landscapeLook ? { landscapeLook: { ...canvas.landscapeLook } } : {}),
+    ...(canvas?.wideInfo ? { wideInfo: canvas.wideInfo } : {}),
     ...(canvas?.creditsIcon !== undefined ? { creditsIcon: canvas.creditsIcon } : {}),
     ...(canvas?.creditsBackdrop !== undefined ? { creditsBackdrop: canvas.creditsBackdrop } : {}),
     ...(canvas?.networkColor !== undefined ? { networkColor: canvas.networkColor } : {}),
@@ -188,6 +189,7 @@ function compactCanvas(canvas: CanvasDesign): CanvasDesign | undefined {
   }
   const out: CanvasDesign = {};
   if (canvas.landscapeLook) out.landscapeLook = canvas.landscapeLook;
+  if (canvas.wideInfo) out.wideInfo = canvas.wideInfo;
   if (hasObjects) out.objects = objects;
   if (hasElements) out.elements = elements;
   if (hasOrder) out.order = order;
@@ -214,13 +216,15 @@ function elementPlacement(el: CanvasElement): ObjectPlacement {
 /**
  * Returns all currently active layers on the poster in bottom-to-top paint order
  * (so a layer panel can reverse it to display top-to-bottom).
+ * — of the poster, or of its wide card.
  */
-export function listPosterLayers(settings: Overlays): PosterLayerEntry[] {
+export function listPosterLayers(design: Overlays, wide = false): PosterLayerEntry[] {
+  const settings = wide ? wideCardSettings(design) : design;
   const objects = settings.canvas?.objects ?? {};
   const entries = new Map<string, PosterLayerEntry>();
 
   for (const id of BUILTIN_IDS) {
-    if (!isBuiltinActive(settings, id)) continue;
+    if (!isBuiltinActive(settings, id) || id === (wide ? "vignette" : "landscape-shade")) continue;
     const placement = objects[id] ? { ...objects[id] } : {};
     entries.set(id, {
       id,
@@ -459,7 +463,21 @@ export function addPosterElement(
   return { next: candidate, addedId };
 }
 
-export function removePosterElement(settings: Overlays, id: string): Overlays {
+export function removePosterElement(settings: Overlays, id: string, wide = false): Overlays {
+  const look = settings.canvas?.landscapeLook;
+  if (wide && look && (id === "ribbon" || id === "ratings" || id === "logo")) {
+    // The wide card gives the part up; the poster keeps it.
+    const without: Partial<typeof look> =
+      id === "ribbon"
+        ? { badge: "off" }
+        : id === "ratings"
+          ? { details: [] }
+          : { artwork: "original" };
+    return normalizeOverlays({
+      ...settings,
+      canvas: { ...settings.canvas, landscapeLook: { ...look, ...without } },
+    });
+  }
   const canvas = cloneCanvas(settings.canvas);
   const objects = canvas.objects!;
   const elements = canvas.elements!;
@@ -497,7 +515,10 @@ export function removePosterElement(settings: Overlays, id: string): Overlays {
         patch.artworkMode = "original";
         break;
       case "landscape-shade":
-        if (canvas.landscapeLook) canvas.landscapeLook.shade = "off";
+        if (canvas.landscapeLook) {
+          canvas.landscapeLook.shade = "off";
+          delete canvas.landscapeLook.topShade;
+        }
         break;
       case "vignette":
         patch.vignette = "none";

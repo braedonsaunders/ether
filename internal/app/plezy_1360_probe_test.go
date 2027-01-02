@@ -64,6 +64,10 @@ func TestPlezyMixedSearch(t *testing.T) {
 			}
 			a.catalog.SetTMDB(searchDown{})
 			seedMixedSearch(t, a, ctx, shows)
+			// A server has read the names before it says that its search is ready.
+			if ready, err := a.catalog.StoredSearchReady(ctx); err != nil || !ready {
+				t.Fatal(ready, err)
+			}
 
 			for _, surface := range []string{"jellyfin", "emby", "plex", "vela"} {
 				instance, mounted := a.frontends.registry.Instance(core.Protocol(surface))

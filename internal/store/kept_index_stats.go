@@ -15,7 +15,7 @@ import (
 
 // The statistics of indexes still to be built are kept beside the database: on a
 // large library they take minutes and gigabytes to make (indexStats), and the
-// builds may wait for hours until nobody is watching. A restart goes on with them.
+// builds wait for one another. A restart goes on with them.
 const (
 	keptIndexStatsSuffix = ".index-statistics"
 	// keptIndexStatsAge is how old they may be. The planner needs the order of
@@ -26,8 +26,6 @@ const (
 type keptIndexStats struct {
 	Taken   time.Time                   `json:"taken"`
 	Indexes map[string]keptIndexStatRow `json:"indexes"` // by name in lower case
-	// PutOff is when a build first waited for viewers.
-	PutOff time.Time `json:"putOff,omitzero"`
 }
 
 type keptIndexStatRow struct {
@@ -98,7 +96,7 @@ func readKeptIndexStats(path string) keptIndexStats {
 			return keptIndexStats{}
 		}
 		if time.Since(kept.Taken) > keptIndexStatsAge {
-			kept.Indexes = nil // PutOff counts without them
+			kept.Indexes = nil
 		}
 	}
 	return kept
@@ -109,7 +107,7 @@ func writeKeptIndexStats(path string, kept keptIndexStats) {
 		return
 	}
 	var err error
-	if len(kept.Indexes) == 0 && kept.PutOff.IsZero() {
+	if len(kept.Indexes) == 0 {
 		if err = os.Remove(path + keptIndexStatsSuffix); errors.Is(err, fs.ErrNotExist) {
 			err = nil
 		}

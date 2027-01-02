@@ -23,6 +23,12 @@ type CollectionShareLabels interface {
 	CollectionsExcludedByShareLabels(ctx context.Context, viewer *core.User, typ core.MediaType, ids []int64) (map[int64]bool, error)
 }
 
+// CollectionNamer reads collections by name and type, without the titles in them. One whose
+// type only they tell is not in the result, nor one the viewer may not see.
+type CollectionNamer interface {
+	CollectionNames(ctx context.Context, viewer *core.User, keys []core.RatingKey) (map[core.RatingKey]core.Collection, error)
+}
+
 // LocalMovieReader resolves titles admitted through current local-library membership.
 type LocalMovieReader interface {
 	ReadLocalMovieTitles(context.Context, *core.Viewer, []core.RatingKey) (map[core.RatingKey]core.Title, error)
@@ -223,6 +229,7 @@ func (v Visibility) PrepareTitles(ctx context.Context, viewer *core.User, titles
 		return ctx
 	}
 	ctx = v.PrepareLocalMovies(ctx, viewer, titles)
+	ctx = v.PreparePluginParents(ctx, viewer, titles)
 	if v.PrepareTitleScope != nil {
 		ctx = v.PrepareTitleScope(ctx, viewer, titles)
 	}
@@ -253,6 +260,36 @@ func (v Visibility) VisibleTitles(ctx context.Context, viewer *core.User, titles
 func (v Visibility) VisibleTitleMask(ctx context.Context, viewer *core.User, titles []core.Title) []bool {
 	ctx = v.PrepareTitles(core.WithCatalogViewer(ctx, viewer), viewer, titles)
 	return v.PreparedVisibleTitleMask(ctx, viewer, titles)
+}
+
+type pluginParentsKey struct{}
+type pluginParents struct {
+	viewer    *core.User
+	requested map[core.RatingKey]bool
+	titles    map[core.RatingKey]core.Title
+}
+
+// PreparePluginParents reads the roots once for this pass, including for owners.
+func (v Visibility) PreparePluginParents(ctx context.Context, viewer *core.User, titles []core.Title) context.Context {
+	if v.PluginParents == nil {
+		return ctx
+	}
+	requested := make(map[core.RatingKey]bool)
+	var keys []core.RatingKey
+	for i := range titles {
+		if key := titles[i].ShowKey; key.IsPluginKey() && !requested[key] {
+			requested[key] = true
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		return ctx
+	}
+	parents, err := v.PluginParents(ctx, viewer, keys)
+	if err != nil {
+		parents = nil
+	}
+	return context.WithValue(ctx, pluginParentsKey{}, pluginParents{viewer, requested, parents})
 }
 
 // PreparedVisibleTitleMask applies visibility to titles whose evidence was

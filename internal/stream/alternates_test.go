@@ -172,7 +172,7 @@ func TestCheckHealthyWhenSampledPrimaryHasRepost(t *testing.T) {
 			f.setMissing(altID("h.mkv", 100))
 		}
 		e := newTestEngine(t, f, nil, Options{HealthSamples: 5})
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		ok, err := e.Check(ctx, doc)
 		cancel()
 		if repostPresent && (!ok || err != nil) {

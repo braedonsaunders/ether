@@ -84,10 +84,26 @@ func titleWireForShow(t frontend.Title, regions []string, showKey frontend.Ratin
 		out["year"] = t.Year
 	}
 	if date := cmp.Or(t.EpisodeAirDate, t.Released); !date.IsZero() {
-		out["airDate"] = date.UTC().Format("2006-01-02")
+		if !t.Key.IsEventKey() {
+			// An event has a start time. Its day is the one the summary names.
+			date = date.UTC()
+		}
+		out["airDate"] = date.Format("2006-01-02")
 	}
 	if t.DateDisplay == "date" {
 		out["dateDisplay"] = "date"
+	}
+	if event := t.Event; event != nil {
+		// The app says when it starts, in the zone of the device, where a film has its year.
+		wire := object{"label": event.Kind}
+		if event.LeagueName != "" {
+			wire["league"] = event.LeagueName
+		}
+		if event.StartsAt != "" {
+			wire["startsAt"] = event.StartsAt
+		}
+		out["event"] = wire
+		delete(out, "year")
 	}
 	if t.Runtime > 0 {
 		out["durationSeconds"] = t.Runtime.Seconds()
@@ -214,8 +230,10 @@ func isWideCardArtwork(r *http.Request) bool {
 	return on
 }
 
+// isWideCardRow reports a row whose cards carry the title in the picture.
+// Numbered rows count too: Vela draws the number beside the card, not into it.
 func isWideCardRow(row frontend.Row) bool {
-	return row.Layout.Present.Layout == frontend.RowStyleWide && !row.Layout.Present.CleanBackdrop && !row.RankedTop10
+	return row.Layout.Present.Layout == frontend.RowStyleWide && !row.Layout.Present.CleanBackdrop
 }
 
 func (i *instance) titles(r *http.Request, v *frontend.Viewer, token string, ts []frontend.Title) ([]object, error) {
@@ -412,6 +430,10 @@ func (i *instance) titlesWithUserData(r *http.Request, v *frontend.Viewer, token
 			}
 		}
 		item := i.titleWithRelease(r, t, regions, showKey)
+		if t.Event != nil && !detail {
+			// The card has the time of the device beside this text.
+			item["summary"] = t.Event.About
+		}
 		if resume, ok := resumes[t.Key]; ok {
 			i.projectClientResume(r, token, t.Key, item, resume)
 		}
@@ -901,6 +923,7 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 			if row.Layout.Present.Surface != nil {
 				wireID = surfaceRowWire(row)["id"].(string)
 			}
+			noteBootstrapPlainRow(r, wireID, view)
 			rowLeases[wireID] = rowLease{id: view.ID, expires: expiry, limit: pageRequest(view).Limit}
 			rows = append(rows, row)
 		}
@@ -1301,10 +1324,7 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 			}
 			base["id"] = id
 			base["kind"] = "title"
-			rowTitle := rowTitleWire(row.Layout.Present, title, *e.Title)
-			if art := wideArt[e.Title.Key]; len(art) > 0 {
-				rowTitle["artwork"] = art
-			}
+			rowTitle := rowTitleWire(row.Layout.Present, title, *e.Title, wideArt[e.Title.Key])
 			base["title"] = rowTitle
 			if e.Badge != "" {
 				base["badge"] = e.Badge
@@ -1371,10 +1391,7 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 			if rowTitleExcluded(t) {
 				continue
 			}
-			rowTitle := rowTitleWire(row.Layout.Present, t, ts[n])
-			if art := wideArt[ts[n].Key]; len(art) > 0 {
-				rowTitle["artwork"] = art
-			}
+			rowTitle := rowTitleWire(row.Layout.Present, t, ts[n], wideArt[ts[n].Key])
 			entries = append(entries, object{"id": t["id"], "kind": "title", "title": rowTitle, "receiptToken": ""})
 		}
 	}
@@ -1436,9 +1453,12 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 }
 
 // Row occurrences share fetched card data but own their presentation.
-func rowTitleWire(presentation frontend.RowPresentation, card object, title frontend.Title) object {
+func rowTitleWire(presentation frontend.RowPresentation, card object, title frontend.Title, wideArt []object) object {
 	wire := maps.Clone(card)
 	wire["name"] = title.Title
+	if len(wideArt) > 0 {
+		wire["artwork"] = wideArt
+	}
 	if presentation.Numbered {
 		versionRankedCardArtwork(wire)
 	}
@@ -1490,6 +1510,9 @@ func (i *instance) buildBootstrap(r *http.Request, v *frontend.Viewer, t string,
 	rows, _, e := i.homeVisit(r, v, t, refresh, sources)
 	if e != nil {
 		return nil, e
+	}
+	if lease, ok := r.Context().Value(bootstrapDeadlineKey{}).(*bootstrapDeadline); ok {
+		lease.heroes = sources
 	}
 	var heroes []object
 	settings, _ := i.velaSettings()
@@ -1593,6 +1616,9 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx, pending := frontend.WithDetailPending(frontend.WithColdDetail(reqmemo.WithPageSnapshot(r.Context()), k), k)
+	if k.IsEventKey() {
+		ctx = frontend.WithViewerZone(ctx, r.URL.Query().Get("timezone"))
+	}
 	r = r.WithContext(ctx)
 	extrasOnly := strings.HasSuffix(r.URL.Path, "/extras")
 	if !extrasOnly {
@@ -1726,7 +1752,9 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	if d.CanPlay == nil || *d.CanPlay {
 		frontend.RefillDetailSearch(i.host.Editions, i.host.DetailBursts(&i.detailBursts), v.ID, requestDevice(r).ID, d.Title)
 	}
-	i.warmDetail(r, v, d)
+	if i.warmDetail(r, v, d) && out["mediaSummary"] == nil {
+		frontend.ReportDetailPending(r.Context(), d.Title.Key, "media")
+	}
 	varyLanguage(w)
 	cacheDetail(w, r, out, pending)
 }
@@ -1749,13 +1777,14 @@ func (i *instance) detailRelatedRows(r *http.Request, v *frontend.Viewer, token 
 	const detailLimit = 50
 	rows, err := snapshots.SnapshotRows(ctx, frontend.RowRequest{Viewer: v, Device: requestDevice(r), Placement: frontend.PlacementDetail, Item: key, Limit: detailLimit})
 	// Sources admit their own background fills during this snapshot read.
-	// The client can poll for the complete set when a source is pending.
+	// Finished rows go out at once. The client shows them and polls for the
+	// rest while a source is pending.
 	defer func() {
 		if incomplete() {
 			frontend.ReportDetailPending(ctx, key, "related")
 		}
 	}()
-	if err != nil || ctx.Err() != nil || incomplete() || len(rows) == 0 {
+	if err != nil || ctx.Err() != nil || len(rows) == 0 {
 		return nil
 	}
 	assignRowKeys(rows)
@@ -1763,7 +1792,7 @@ func (i *instance) detailRelatedRows(r *http.Request, v *frontend.Viewer, token 
 	rowRequest := r.Clone(ctx)
 	rowRequest.SetPathValue("id", "")
 	wires, err := i.rowsToWire(rowRequest, v, token, rows, nil, nil, false, detailLimit)
-	if err != nil || ctx.Err() != nil || incomplete() || len(wires) != len(rows) {
+	if err != nil || ctx.Err() != nil {
 		return nil
 	}
 	return slices.DeleteFunc(wires, func(row object) bool {
@@ -1817,7 +1846,7 @@ func (i *instance) children(w http.ResponseWriter, r *http.Request) {
 		query.After = cur.PersonalAfter
 		query.Offset = 0
 	}
-	p, e := i.host.Experience.Children(r.Context(), v, requestDevice(r), k, query)
+	p, e := i.titleChildren(r, v, k, query)
 	if e != nil {
 		fail(w, e, r)
 		return

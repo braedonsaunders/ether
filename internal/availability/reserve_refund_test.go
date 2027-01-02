@@ -58,6 +58,14 @@ func sameRows(t *testing.T, what string, before, after map[string]budgetRow) {
 	}
 }
 
+const fixtureNZB = `<?xml version="1.0"?>
+<nzb>
+  <file subject="fixture.mkv">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="1024" number="1">fixture@example.invalid</segment></segments>
+  </file>
+</nzb>`
+
 // indexerServer counts requests and answers each with a minimal NZB (or
 // status when it is not 200).
 func indexerServer(t *testing.T, status int) (*httptest.Server, *atomic.Int32) {
@@ -69,7 +77,7 @@ func indexerServer(t *testing.T, status int) (*httptest.Server, *atomic.Int32) {
 			w.WriteHeader(status)
 			return
 		}
-		fmt.Fprint(w, `<?xml version="1.0"?><nzb><file/></nzb>`)
+		fmt.Fprint(w, fixtureNZB)
 	}))
 	t.Cleanup(srv.Close)
 	return srv, &n

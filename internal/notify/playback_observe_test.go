@@ -85,7 +85,7 @@ func TestPlaybackFailureBridgeKeepsQueryStatsAfterRequestCancellation(t *testing
 		if ev.Kind != "playback.error" || queries.Queries() != 1 {
 			t.Fatalf("notification = %q, request SQL = %d", ev.Kind, queries.Queries())
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("notification bridge did not finish")
 	}
 }

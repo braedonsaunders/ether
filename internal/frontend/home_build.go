@@ -3,10 +3,13 @@ package frontend
 import (
 	"context"
 	"errors"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 )
 
 type homeBuildKey struct{}
@@ -102,10 +105,33 @@ func FullHomeBuild(ctx context.Context) bool {
 }
 
 // HomeWork observes the unfinished inputs of a page.
-type HomeWork struct{ pending, later atomic.Int32 }
+type HomeWork struct {
+	pending, later atomic.Int32
+	mu             sync.Mutex
+	lacks          []string
+}
+
+// homeLacksNamed is how many missing parts of a page are named in the log.
+const homeLacksNamed = 8
 
 func (w *HomeWork) Observe(ctx context.Context) context.Context {
-	return core.WithHomeWorkLater(WithFullHomeWorkPending(ctx, func() { w.pending.Add(1) }), func() { w.later.Add(1) })
+	return core.WithHomeWorkLater(WithFullHomeWorkPending(ctx, func() {
+		w.pending.Add(1)
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if len(w.lacks) < homeLacksNamed {
+			if source, later := responseexpiry.Source(); !later && !slices.Contains(w.lacks, source) {
+				w.lacks = append(w.lacks, source)
+			}
+		}
+	}), func() { w.later.Add(1) })
+}
+
+// Lacks names, for the log, what the page waits for.
+func (w *HomeWork) Lacks() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.lacks)
 }
 
 // Pending reports whether anything is unfinished.

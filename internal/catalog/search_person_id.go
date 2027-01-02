@@ -160,7 +160,7 @@ func (c *Catalog) selectPersonWorks(ctx context.Context, credits *tmdb.PersonCom
 	var movies, shows []work
 	now, cfg := c.now(), c.config()
 	add := func(credit tmdb.PersonCredit, crew bool) {
-		if ctx.Err() != nil || credit.ID <= 0 || credit.ID >= core.AllocatedTitleBase || credit.Adult {
+		if ctx.Err() != nil || credit.ID <= 0 || credit.ID >= core.AllocatedTitleBase {
 			return
 		}
 		var queue *[]work
@@ -174,6 +174,9 @@ func (c *Catalog) selectPersonWorks(ctx context.Context, credits *tmdb.PersonCom
 			queue = &shows
 			title.Key, title.Type, title.Released = core.ShowKey(credit.ID), core.TypeShow, tmdb.ParseDate(credit.FirstAirDate)
 		default:
+			return
+		}
+		if c.TMDBHidden(ctx, title.Key, credit.Adult, credit.Softcore) {
 			return
 		}
 		page := *queue

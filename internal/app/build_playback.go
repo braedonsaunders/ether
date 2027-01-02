@@ -50,18 +50,16 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 	a.buildPlaybackPresentation()
 	// Playback and prefetch.
 	a.playback, err = playback.New(playback.Deps{
+		ClosedFiles:            a.closedLocalFiles,
 		AwaitingDigitalRelease: a.awaitingDigitalRelease,
-		QueueVideoLoudness: func(input core.VideoLoudnessInput) {
-			if a.loudness != nil {
-				a.loudness.VideoCompleted(input)
-			}
-		},
-		OpenResolution:  a.openVaultResolution,
-		CheckResolution: a.checkReleaseResolution,
-		AddonSecrets:    a.deliveryProtectedAddonData,
-		AugmentMedia:    a.enrichSubtitles,
-		OnDetailTracks:  a.prepareDetailTracks,
-		OnPlayTracks:    a.beginPlayTracks,
+		OpenResolution:         a.openVaultResolution,
+		CheckResolution:        a.checkReleaseResolution,
+		AddonSecrets:           a.deliveryProtectedAddonData,
+		AugmentMedia:           a.enrichSubtitles,
+		OnDetailTracks:         a.prepareDetailTracks,
+		OnUpNext:               a.fetchNextMarkers,
+		OnPlayTracks:           a.beginPlayTracks,
+		OnPageMeasured:         a.notifyPageMeasured,
 		NativeProbe: func(ctx context.Context, src core.MediaSource) (*core.MediaInfo, error) {
 			return transcode.ProbeSource(ctx, src, src.Size())
 		},
@@ -70,6 +68,7 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 		},
 		ReadMatroskaTracks:        transcode.ReadMatroskaTracks,
 		Resolver:                  a.resolver,
+		WaitSourceRest:            a.fetcher.WaitRest,
 		Engine:                    playbackEngine(a),
 		Transcoder:                tc,
 		Catalog:                   a.catalog,
@@ -82,6 +81,8 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 			return resolver.SelectProfileForMedia(a.cfg.Read().Quality, caps, u, media)
 		},
 		FetchNZB:           playbackFetchNZB(a, dataDir),
+		KeptNZB:            playbackKeptNZB(a, dataDir),
+		PlayedNZB:          a.copyPlayedNZB,
 		UnreachableRelease: a.debrid.UnreachableRelease,
 		Aligner: func() core.TimelineAligner {
 			if a.subtitles == nil {
@@ -159,7 +160,7 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 		Events:             a.eventBus,
 		EnrichEventContext: a.enrichPlaybackEventContext,
 		CachedMarkers:      a.cachedPlaybackMarkers,
-	}, cfg, playback.Options{EtherVersion: a.opts.Version, SessionSurface: sessionSurface, Now: parityClock(), DataDir: dataDir, PayloadReplayGrace: 5 * time.Second, VerifyNativeProbe: os.Getenv("ETHER_VERIFY_NATIVE_PROBE") == "1", TracePlayback: tracePlayback, Listen: a.opts.fixtureListen})
+	}, cfg, playback.Options{SessionSurface: sessionSurface, Now: parityClock(), DataDir: dataDir, PayloadReplayGrace: 5 * time.Second, VerifyNativeProbe: os.Getenv("ETHER_VERIFY_NATIVE_PROBE") == "1", TracePlayback: tracePlayback, Listen: a.opts.fixtureListen})
 	if err != nil {
 		return fmt.Errorf("playback: %w", err)
 	}
@@ -201,6 +202,10 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 				defer cancel()
 				broker.CleanupStoppedPlayback(ctx, playID)
 			})
+		}
+		if ev.Kind == "stop" && ev.Session != nil && !ev.Session.PreparedOnly {
+			key := ev.Session.Key
+			a.background.Start(func(context.Context) { a.cachefill.PlaybackEnded(key) })
 		}
 		a.notifySessionsChanged()
 	})
@@ -273,6 +278,9 @@ func (a *App) buildPlaybackPresentation() {
 			}, true
 		},
 	})
+	if a.state != nil {
+		a.trackprefs.KeepWaiting(a.state)
+	}
 	a.markers = markers.New(markers.Options{DB: a.db, Logger: log.With("component", "markers"), Config: func() markers.Lookup {
 		c := a.cfg.Read().Markers
 		return markers.Lookup{Enabled: c.TheIntroDB, APIKey: c.APIKey, IntroOff: !c.OfferIntro(), CreditsOff: !c.OfferCredits(), SourceOrder: append([]string(nil), c.SourceOrder...), SkipDB: c.SkipDB, SkipDBAPIKey: c.SkipDBAPIKey}
@@ -301,7 +309,7 @@ func (a *App) buildEncoder(ctx context.Context, cfg config.Config) error {
 	if a.opts.FixtureTranscoder == nil {
 		var tcPtr atomic.Pointer[transcode.Manager]
 		var tc *transcode.Manager
-		tc, err = transcode.New(cfg.Transcode, log, transcode.WithMemoryCache(a.memoryCache), transcode.WithPauseRetention(cfg.Server.PausedStreamRetention()), transcode.WithEvents(a.eventBus), transcode.WithDecodeStore(a.db), transcode.WithCapabilityIdentity(a.clusterNodeID(), a.opts.Version), transcode.WithHardwareCapabilityCache(transcode.CapabilityCachePath(dataDir, "hardware.json")), transcode.WithRuntimeDir(filepath.Join(dataDir, "tools")), transcode.WithTracePlayback(tracePlayback), transcode.WithCPULoad(a.transcodeCPUPercent), transcode.WithDeferredDetection(), transcode.WithOnChange(func() {
+		tc, err = transcode.New(cfg.Transcode, log, transcode.WithHeardFrom(a.dbAvail.HeardFrom), transcode.WithMemoryCache(a.memoryCache), transcode.WithPauseRetention(cfg.Server.PausedStreamRetention()), transcode.WithEvents(a.eventBus), transcode.WithDecodeStore(a.db), transcode.WithCapabilityIdentity(a.clusterNodeID(), a.opts.Version), transcode.WithHardwareCapabilityCache(transcode.CapabilityCachePath(dataDir, "hardware.json")), transcode.WithRuntimeDir(filepath.Join(dataDir, "tools")), transcode.WithTracePlayback(tracePlayback), transcode.WithCPULoad(a.transcodeCPUPercent), transcode.WithDeferredDetection(), transcode.WithOnChange(func() {
 			if cur := tcPtr.Load(); cur != nil && a.subtitles != nil {
 				a.subtitles.SetFFmpeg(cur.FFmpegPath())
 			}
@@ -314,7 +322,7 @@ func (a *App) buildEncoder(ctx context.Context, cfg config.Config) error {
 			// that no longer moves does not, and must not hold the check back forever.
 			upgrade := store.OnlineUpgrade(context.Background(), a.db)
 			return !upgrade.Pending() || upgrade.Stalled > 0
-		}), transcode.WithFirstSync(a.firstSyncRuns.Load), transcode.WithSubtitleOpener(a.openTranscodeSubtitle), transcode.WithEncoderObserver(func(sessionID string, started bool, excerpt string) {
+		}), transcode.WithSubtitleOpener(a.openTranscodeSubtitle), transcode.WithEncoderObserver(func(sessionID string, started bool, excerpt string) {
 			if !started && excerpt != "" {
 				a.observePlayTimeline(playback.TimelineEvent{
 					SessionID: a.resolvePlayLogSession(sessionID),
@@ -416,6 +424,18 @@ func playbackEngine(a *App) core.Engine {
 		return a.opts.FixtureMedia
 	}
 	return parityEngine(a.media, a.opts.DataDir)
+}
+
+// playbackKeptNZB reads an NZB from the vault through the sources, which
+// prepare it for the release as they do a fetched one.
+func playbackKeptNZB(a *App, dataDir string) func(context.Context, core.Release) ([]byte, error) {
+	if a.opts.FixtureMedia != nil {
+		return nil
+	}
+	fetch := parityIndexer(a.sources, dataDir).FetchNZB
+	return func(ctx context.Context, release core.Release) ([]byte, error) {
+		return fetch(core.WithKeptNZBOnly(ctx), release)
+	}
 }
 
 func playbackFetchNZB(a *App, dataDir string) func(context.Context, core.Release) ([]byte, error) {

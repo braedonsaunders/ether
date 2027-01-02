@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -334,4 +335,127 @@ func TestAddrPlanPrefersIPv4HeadStart(t *testing.T) {
 	if got := ap3.preferredIP(); got != v6 {
 		t.Fatalf("preferredIP = %v, want %v", got, v6)
 	}
+}
+
+// A name server that never answers must not hold up a login to a provider whose address
+// is known: after a quiet hour it is dialed at once, and the name is asked beside it.
+func TestAddrPlanDialsAKnownAddressWithoutTheNameServer(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		network   string
+		addresses []string
+	}{
+		{"one address", "tcp", []string{"192.0.2.1"}},
+		{"both families", "tcp", []string{"192.0.2.1", "2001:db8::1"}},
+		{"IPv4 asked for", "tcp4", []string{"192.0.2.1", "2001:db8::1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var silent atomic.Bool
+				var asked atomic.Int32
+				ap := newAddrPlan("news.example.com", 563, true)
+				ap.lookup = func(ctx context.Context, _ string) (addrs []netip.Addr, err error) {
+					asked.Add(1)
+					if silent.Load() {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					for _, a := range tc.addresses {
+						addrs = append(addrs, netip.MustParseAddr(a))
+					}
+					return addrs, nil
+				}
+				ap.dial = func(context.Context, string, string) (net.Conn, error) {
+					time.Sleep(20 * time.Millisecond)
+					c, _ := net.Pipe()
+					return c, nil
+				}
+				for hour := range 3 {
+					began := time.Now()
+					for range 4 { // logins together ask once
+						if _, err := ap.dialContext(t.Context(), tc.network, ""); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if took := time.Since(began); took > 80*time.Millisecond {
+						t.Errorf("four logins in hour %d took %v", hour, took)
+					}
+					time.Sleep(time.Hour)
+					if n := int(asked.Load()); n != hour+1 {
+						t.Errorf("asked for the name %d times up to hour %d", n, hour)
+					}
+					silent.Store(true)
+				}
+			})
+		})
+	}
+}
+
+// A provider that has moved is still found at once: the new address is dialed as soon as
+// the name server tells it, whether the old one is silent or refuses, even before the
+// name server answers.
+func TestAddrPlanFollowsAMovedProvider(t *testing.T) {
+	was, is := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
+	for _, refuses := range []time.Duration{0, time.Millisecond, 20 * time.Millisecond} { // 0: it is silent
+		synctest.Test(t, func(t *testing.T) {
+			now := was
+			ap := newAddrPlan("news.example.com", 563, true)
+			ap.lookup = func(context.Context, string) ([]netip.Addr, error) {
+				time.Sleep(10 * time.Millisecond)
+				return []netip.Addr{now}, nil
+			}
+			var got string
+			ap.dial = func(ctx context.Context, _, addr string) (net.Conn, error) {
+				if got, _, _ = net.SplitHostPort(addr); got != now.String() {
+					if refuses == 0 {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					time.Sleep(refuses)
+					return nil, errors.New("connection refused")
+				}
+				c, _ := net.Pipe()
+				return c, nil
+			}
+			dial := func() error {
+				_, err := ap.dialContext(t.Context(), "tcp", "")
+				return err
+			}
+			if err := dial(); err != nil {
+				t.Fatal(err)
+			}
+			now = is
+			time.Sleep(time.Hour)
+			began := time.Now()
+			if err := dial(); err != nil || got != is.String() {
+				t.Fatalf("the old address refuses after %v: dialed %s: %v", refuses, got, err)
+			}
+			if took := time.Since(began); took > 20*time.Millisecond {
+				t.Errorf("the old address refuses after %v: the new one took %v", refuses, took)
+			}
+		})
+	}
+}
+
+// A provider that refuses is given up soon, also when the name server never answers: a
+// backup may wait for its turn.
+func TestAddrPlanGivesUpWithoutTheNameServer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ap := newAddrPlan("news.example.com", 563, true)
+		ap.addrs = []netip.Addr{netip.MustParseAddr("192.0.2.1")}
+		ap.lookup = func(ctx context.Context, _ string) ([]netip.Addr, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		refused := errors.New("connection refused")
+		ap.dial = func(context.Context, string, string) (net.Conn, error) { return nil, refused }
+		began := time.Now()
+		if _, err := ap.dialContext(t.Context(), "tcp", ""); !errors.Is(err, refused) {
+			t.Error(err)
+		}
+		if took := time.Since(began); took > addrMovedWait {
+			t.Errorf("given up after %v", took)
+		}
+		time.Sleep(addrRefreshTimeout) // the lookup ends
+	})
 }

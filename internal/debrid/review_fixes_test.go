@@ -76,8 +76,9 @@ func TestRealDebridErrorCodes(t *testing.T) {
 		25: nil,        // service unavailable: transient
 		35: ErrBlocked, // infringing_file: not cached on this account
 		24: ErrGone,
-		22: ErrAuth,
-		36: ErrAuth,
+		22: ErrRateLimited, // IP address not allowed: never the key (H7)
+		23: ErrRateLimited, // traffic exhausted: never the key (H7)
+		36: ErrRateLimited, // fair-usage limit: never the key (H7)
 		5:  ErrRateLimited,
 		30: core.ErrReleaseRejected,
 	} {

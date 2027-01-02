@@ -132,8 +132,9 @@ When a title has more than one release, the Jellyfin and Emby apps' version
 picker lists Ether's top ranked releases: an **Auto** entry, which is the
 release Ether picks for the device, followed by each ranked release named by
 its resolution, source, codec/HDR, audio and size, such as
-`2160p WEB-DL HEVC DV · TrueHD 7.1 · 18.4 GB`. Picking a version plays exactly
-that release. **Auto** avoids a video transcode when another release can play
+`2160p WEB-DL HEVC DV · TrueHD 7.1 · 18.4 GB`. Picking a version plays that
+release. If it does not open, or breaks while it plays, Ether goes on with the
+copy nearest to it. **Auto** avoids a video transcode when another release can play
 directly or remux for the device. **Playback › Streams & transcoding › Automatic playback**
 controls how much weight that device fit receives: **Prefer** is the default,
 **Strongly prefer** gives it more weight, and **Only when possible** excludes
@@ -239,8 +240,10 @@ Ether supplies no media, provider accounts or indexer access.
 
 Add and edit Usenet providers, debrid accounts, and Newznab or Torznab indexers
 under **Sources › Usenet**, **Debrid**, and **Indexers**. Each editor shows its
-stable **Source ID** and **Priority**. Lower priorities are tried first, and
-indexers and plugin sources share the same search order. On Usenet providers,
+stable **Source ID** and **Priority**. Providers and accounts with lower
+priorities are tried first. Indexers are all searched together: their priority
+decides between equally good releases, and which indexer a post comes from when
+several list it. Plugin sources share that order. On Usenet providers,
 **Warm connections** uses the Usenet default at zero and disables the warm
 floor for that provider with a negative value. On debrid accounts,
 **Account capacity** uses automatic measurement at zero. On indexers and
@@ -519,6 +522,10 @@ under **Viewers › People** after signing in. A viewer's page has the tabs
 content and playback limits. To cap one viewer's quality, add a rule under
 **Releases › Rules**. Each viewer keeps their own history and recommendations.
 
+If you limit a share to a label in Plex, that person sees only titles that carry
+the label in Ether. When no title has it, the share is empty: give the titles the
+label, or take the limit off.
+
 Use **Viewers › Security** to review or clear active sign-in lockouts.
 
 ## Libraries, catalogue and Home
@@ -542,6 +549,21 @@ changing a Home row does not delete a library or remove a title from the
 catalogue. Plex's own Watchlist and other Plex-provided navigation remain
 client features.
 
+Under **Integrations › TMDB**, **Include erotic films and shows** is off by
+default. Off, Ether hides titles TMDB marks as erotic from everyone, including
+a show’s seasons and episodes. Titles you keep stay visible: your own files,
+Radarr and Sonarr downloads, and titles you added by hand. Turn it on to
+include the rest under your usual age limits, PIN and sharing rules. Ether
+always excludes titles TMDB marks as pornographic from its catalogue.
+
+The switch keeps your previous **Include adult titles** setting. Hiding a
+title preserves watch history and playback progress. After an update, titles
+already in the catalogue get TMDB's mark when Ether next reads them. With
+**Hide obscure titles** at **Some** or **Most**, the titles above its vote bar
+(100 or 500 votes) are read within a week. The others are read only when TMDB
+changes them or someone opens them. TMDB can also miss a title. To hide one yourself, open **Libraries**, choose the library and
+go to **Rules**.
+
 In a library's **Browse** tab, use **Add to Watchlist** on a title card or in its
 details drawer. The watchlist viewer picker starts with your owner profile;
 select up to ten household viewers to update them together. A card shows the
@@ -551,7 +573,8 @@ remove action removes it for all. These titles use Ether's watchlist monitoring,
 including the Watchlist and Now available rows and availability alerts when
 those features are enabled under **Viewers › Watchlists**.
 
-Ether also sends the change to an enabled, linked Trakt account. If that write
+Ether also sends the change to an enabled, linked Trakt account while
+**Trakt watchlists** is on in **Viewers › Watchlists › Sources**. If that write
 fails, the console reports it and the change remains in Ether; update Trakt
 separately. Plex watchlist changes stay in Ether: Ether does not write to
 plex.tv, and a subsequent Plex watchlist sync can restore an item removed in
@@ -630,32 +653,6 @@ and works across every app you turn on for the library. Entries without a
 matching TMDB title are left out of the library and counted inline beside the
 source's status, where you can also sync again or jump to the provider in
 **Sources › IPTV**.
-
-### Libraries of kept titles
-
-While Keep is switched on, a library can show what Ether keeps, in every app you
-turn on for it. Open **Libraries › New library** and choose one or more of these
-under **Kept titles**:
-
-- **Kept movies that are here** and **Kept TV shows that are here** show what
-  has a copy, in whichever version. A show is in it with its first episode. A title
-  that a list no longer keeps stays until its copy is gone, and a title whose copy is
-  gone leaves until there is a new one. While an account can't be reached, or a new
-  Usenet provider hasn't been asked yet, everything stays.
-- **Kept movies** and **Kept TV shows** show everything you keep, also what is
-  still looked for.
-
-A show has all its episodes in the library, and what isn't kept of it is streamed
-as usual. The library's rules make a part of it, for example only animation, and
-its name and who may open it are set as for any library.
-
-Such a library follows **New releases** and the limits of each viewer like every
-other: what they hide in Movies and TV Shows is hidden here too. Changes show within
-a minute or so.
-
-Making or deleting such a library keeps nothing and removes nothing. It can't be
-chosen as a list to keep, and a quality rule that names it is used for playing its
-titles, but not for choosing the profile a title is kept with.
 
 ## Console settings supplied by your host
 
@@ -783,6 +780,26 @@ their own rows in Vela. Their row settings show what those rows contain.
 
 More ready-made rows for films and shows are under **Collections › Templates**.
 
+### Show upcoming sports and events on Home
+
+The **Upcoming events** row lists games, fights and other events that have not
+started, soonest first. It shows in Plex, Jellyfin, Emby, Vela and Silo apps.
+Live TV does not have to be on.
+
+1. In **Plugins**, install one that lists live events, such as **Sports**, and
+   turn on the leagues you follow in its settings.
+2. In **Home Screens**, add **Upcoming events** and choose **Days ahead** (up
+   to 14). To shorten the row, enter **Leagues** by name or short name (for
+   example `NFL, UFC`), or turn on **Favourite teams only**.
+3. Choose **Save** and reload your app.
+
+Each card opens a details page with the start time, venue and broadcasters. It
+cannot be played. In Plex the card's name starts with the time, and in
+Jellyfin, Emby and Silo the poster shows it, both in the server's time zone.
+Vela shows it in the time zone of your device. Ether reads the schedule in the background, so the row can take a
+minute to appear the first time. It is hidden when nothing is coming up, and
+from viewers with a content rating limit, because events carry no rating.
+
 ### Put your watchlist on Home
 
 1. Add wanted titles to your Plex Watchlist.
@@ -812,6 +829,51 @@ Sharing a server with a friend does not grant access to that friend's Plex
 Watchlist. Trakt watchlist monitoring is a separate option and requires that
 viewer's linked account.
 
+With **Trakt watchlists** off in **Viewers › Watchlists › Sources**, Ether
+neither imports Trakt watchlists nor writes to them, and the owner's Plex
+watchlist feed is not copied to Trakt. When Trakt refuses a write, Ether keeps
+the change, tries again on the next sync and shows the error on the viewer's
+profile under **Lists › Watchlist**. When Trakt refuses because the viewer's account is at
+its list limit, that tab says **{name}'s Trakt watchlist is full. Changes are
+kept in Ether.**, and the viewer reads **Your Trakt watchlist is full. Changes
+are kept in Ether.** at **/ether/me** under **Account › Connected accounts**. Ether then stops retrying that viewer's changes: a new add waits
+without being sent, except one add a day, and a removal is sent once and,
+if Trakt refuses it, waits. Up to 1,000 adds wait; a
+removal of a title on Trakt always waits, since it can only free room, and
+removing a title that is only in Ether sends nothing. A later change to the
+same title replaces the waiting one, so removing a title cancels its waiting
+add, and re-adding a title past the 1,000 adds cancels its waiting removal and
+leaves it as it is on Trakt. A removal that waits keeps the next import from
+bringing the title back. A complete import drops waiting removals of titles
+no longer on Trakt and waiting adds of titles already there. When Trakt lists
+a title without a TMDB ID that could be the removed one, the removal keeps
+waiting. The first removal
+Trakt accepts clears the message at once, and so does the one add a day
+that Ether still sends: after room was made on Trakt itself, an add made a
+day or more after the last one sent clears it, with nothing taken off. If
+Trakt refuses that add, it waits and the next is due a day later. Once the
+message clears, Ether
+sends every waiting change in order, with no restart or setting needed. If
+Trakt refuses one of those again, the message returns and the rest keep
+waiting. A change that fails for another reason waits for the next sync and
+does not hold back the others. Turning **Trakt watchlists** off stops the
+sending after the change in progress. While it is off, a change to a title
+replaces one that already waits, and no other change is kept for Trakt.
+
+### Hearts as the watchlist in Jellyfin and Emby apps
+
+**My heart is my watchlist** is a per-viewer switch, off by default. Viewers
+turn it on at **/ether/me** under **Account**; the owner sets it on the viewer's profile under
+**Lists › Watchlist**, where it reads **The heart is the watchlist**. On both
+pages it is on the **Heart in Jellyfin and Emby** card. While it is on, in Infuse, Jellyfin Web, Jellyfin for
+Android TV and other Jellyfin or Emby apps, the heart on a film or series adds
+it to or removes it from that viewer's Ether watchlist, and the heart on a
+season or episode does the same for its series. Hearts and favourites lists in
+those apps show the watchlist; a season or episode shows its series' state.
+People, music, plugin items and collections keep real favourites, and Plex,
+Vela and Silo are unchanged. Turning the switch on or off deletes neither
+favourites nor watchlist items.
+
 When **Watchlist monitoring** is on, Ether also syncs MDBList watchlists for
 linked viewers. Turn on MDBList in **Integrations**, then link each viewer's
 key under their **Connected accounts**. If the owner hasn't linked a
@@ -823,48 +885,6 @@ empty, its titles stay until somebody syncs it by hand.
 
 For a hand-picked list, create a collection and add it to Home from
 **Where it shows** in the collection editor.
-
-### Kept titles on the calendar
-
-With Keep on, **Calendar** also shows what you keep: the episodes a kept show wants, announced
-seasons and kept movies, for every viewer whose limits allow them. Each says how it stands, beside
-whether it can be played:
-
-- **Here**: an account holds its copy.
-- **On its way**: Ether is looking for it, downloads it or waits, or it just aired.
-- **Missing**: nothing was found, or it needs you.
-- **Not out yet**: not released or not aired.
-
-A kept movie stands at its digital release, or at its cinema date while no other is known.
-Press **Kept** (on a phone under **Filter**) to see nothing else.
-
-### Let people ask for titles
-
-A person asks for a film or a show by adding it to their own watchlist, in whatever app
-they use. You choose for each person what happens then: open the person under **Viewers**,
-then **Lists & alerts**, and look for **What is added to this watchlist**.
-
-- **Do nothing** is what it is at first.
-- **Ask me before it is kept** brings you a request for each title that is added from then
-  on. What was on the watchlist before is not asked for.
-- **Keep it** keeps every title without a question.
-
-Requests wait under **Releases › Pinned**, and **Notifications** can tell you of new ones.
-Nothing is searched for before you say yes. With a yes you can choose another quality
-profile, or only a part of a show. With a no you can leave a word, and the title is not asked
-for again by that person until you choose **Allow again**. If you ended the asking for a
-person and began it again since, what is on their watchlist counts as there before: then
-**Allow again** brings no new request until they take the title off and add it again later.
-
-A person has at most ten open requests; the rest of their watchlist waits its turn. If they
-take a title off the watchlist before you answer, the request goes too, but only after three
-days, when Ether has read the watchlist several times without it. If you change your
-choice for a person, what they asked by then still waits for your answer, unless their
-watchlist now keeps it. While a person is switched off, nothing more is asked for. A name
-marked **cannot see it now** is of somebody who is switched off or whose restrictions leave
-the title out: you can still say yes, but they are not told. People see what became
-of their requests on their own page under **Account**, and hear once that a title is there or
-was refused if they have alerts switched on.
 
 ## Edit settings
 
@@ -1042,7 +1062,18 @@ file under these names:
   environment, use `ETHER_USENET_STAGED_HEALTH=true` or `false`.
 
 Preview thumbnails appear while a title plays and fill in as playback
-progresses.
+progresses. There are two ways:
+
+- When someone drags the seek bar, Ether makes the ones they look at.
+- **Thumbnails ahead of time** makes one for every 10 seconds before anyone
+  seeks, for the parts of the video that have already loaded. It never downloads
+  anything for them. For a 4K film on a server without a graphics chip that
+  takes about 3 % of one processor core. Playing, converting and thumbnails that
+  someone waits for always go first. It is on unless you switch it off under
+  **Playback > Streams & transcoding**; your choice stays when you update.
+  Without **Seek previews** it does nothing.
+
+Thumbnails are kept in the data folder, so the next play finds them.
 
 If a Plex Media Server that uses the same local files has already made
 thumbnails, Ether can show those instead. Give Ether read-only access to the
@@ -1111,7 +1142,11 @@ Manual subtitle choices and subtitles-off settings take precedence.
   Choosing a result downloads it, adds it to the title for every viewer and
   selects it for you.
 - OpenSubtitles downloads count toward its daily quota. Ether limits automatic
-  downloads to one per viewer, title and language.
+  downloads to one per viewer, release and language, and only for a release that
+  is played. A fitting file that is already stored costs no download. When a
+  service refuses a download, for example because its daily limit is used up,
+  Ether tries again the next time you play that release, at least six hours
+  later.
 - Napisy24 and NapiProjekt supply Polish subtitles. Both are off by default
   and work without an account. Napisy24 searches by title and lists the
   available releases. NapiProjekt searches by file fingerprint. For a stream,
@@ -1166,34 +1201,6 @@ with the same name become one when they rank alike. When you made them different
 both are kept and the show one gets "(TV)" after its name. Your defaults and
 rules move to **Releases › Rules**.
 
-### Choose where releases come from
-
-Edit a profile and open **Limits**. **May come from** takes **Debrid and Usenet**,
-**Only debrid** or **Only Usenet**, and **Indexers** takes all of them or **Only
-these**. It counts for everything that uses the profile, playing included. What is
-left out is not asked at all, so it costs none of an indexer's daily requests. Copies
-that are there already still play.
-
-Turn on **Only where it is chosen** for an indexer under **Sources › Indexers** (**More
-options**) to use it only for the profiles that name it, and for kept titles if you
-choose it there.
-
-With **Only Usenet**, an add-on is asked only if it says that it lists Usenet releases,
-or if you choose it under **Only these**. If nobody is left to ask, the page says so
-beside the setting.
-
-### Keep titles
-
-**Releases › Profiles › Kept titles** has the owner's switch for Keep, off at first.
-While it is on, the titles you keep get a copy before anybody plays them: Ether looks
-for one, adds it to your debrid account or saves it from Usenet, and gets it again if
-it is lost. Switching it off deletes nothing. Ether stops looking for copies and adding
-them, and plays these titles like any other.
-
-**Keep takes copies from** narrows, for kept titles only, what their quality profile
-allows. With one 4K profile you can keep debrid copies alone and still play from Usenet
-on demand.
-
 ### Let Ether handle Radarr and Sonarr downloads
 
 Open **Integrations › Radarr** or **Sonarr** and manage the connection. Existing
@@ -1211,19 +1218,6 @@ see the titles as available. Watch them through Ether with your Plex client, or
 open the imported links in a player that supports `.strm`.
 [Connection and Docker settings](hosting.md#let-ether-handle-downloads)
 
-### Rename or remove a profile
-
-Rules, defaults and the titles you keep follow a new name. If you remove a profile that
-something uses, Ether asks which one is used instead and says how many kept titles have
-it. They keep their copies, and no search for something better starts: from then on the
-other profile says what is better. Titles still without a copy may be searched for
-with it.
-
-If a profile disappears in another way, for example because older settings were restored,
-**Releases › Profiles** names it at the top, and Ether sends you a notification. Its
-kept titles keep their copies, but nothing is looked for until you choose another
-profile for them there.
-
 ## Import a quality profile
 
 Coming from Radarr, Sonarr, or another guide? Open **Releases › Profiles** and
@@ -1239,9 +1233,8 @@ add before saving:
   TRaSH score set: **Added** formats join the profile's **Custom formats**,
   **Already saved** ones are reused unchanged, and any Ether can't evaluate
   (indexer flags, for example) are listed but left out;
-- what doesn't carry over. Upgrade and cutoff settings are imported, but only
-  count for titles you keep, because Ether picks the best release each time
-  something plays. Qualities with no
+- what doesn't carry over. Upgrade and cutoff settings don't apply, because
+  Ether picks the best release each time something plays. Qualities with no
   streaming equivalent, such as Raw-HD or SDTV, are skipped. Radarr's
   "Original" language rule isn't a hard filter in Ether.
 
@@ -1258,31 +1251,6 @@ import the profile again. The preview refuses a profile whose minimum format sco
 higher than the formats it could import, because no release could ever satisfy
 it.
 
-### Import from Sonarr or Radarr
-
-If Sonarr or Radarr is connected under **Integrations**, choose **Add profile ›
-From Sonarr or Radarr**. Pick the connection and one or more of its quality
-profiles, choose **Preview**, and check each one before you choose **Add
-profile**. One that can't be added says why and is left out.
-
-Ether reads the qualities with their order, groups and cutoff, the upgrade
-settings, the scores, the custom formats that score something in the profile
-and Radarr's profile language. It changes nothing in Sonarr or Radarr.
-
-A custom format is only taken over if Ether can match every condition in it.
-Otherwise it is listed with the reason and left out, because it would match
-other releases than it does there. That applies to indexer flags, Sonarr's
-release type, Radarr's release year, Radarr's quality modifiers other than
-remux, and languages Ether doesn't recognise. The profile is added without
-those formats. Only a profile with no quality Ether can play can't be added.
-
-These profiles aren't kept in sync. If you import one again, you get a second
-profile under another name, and the first stays as you left it. Only the server
-owner can import from a connection.
-
-A profile copied out of Sonarr's or Radarr's API can't be pasted: it names its
-custom formats only by a number of that server.
-
 ### Keep imported profiles in sync
 
 **Releases › Profiles › Keep imported profiles in sync** updates profiles
@@ -1295,36 +1263,10 @@ quality definition and custom format scores exactly, so formats the guide adds
 are added and formats it removes are removed. The shared custom format
 definitions for that profile are updated too; definitions the sync owns and no
 profile uses are removed, while formats you created by hand are left alone.
-The sync also sets the profile's **Better copies for kept titles** again, except
-that off stays off: a profile that replaces no kept copies keeps all four settings.
 Profiles that are not imported, or that could not be fetched completely, are
 not changed. **Sync now** runs the same update immediately, even while the
 automatic sync is off, for owners who prefer to take guide changes when they
 choose.
-
-## Better copies for kept titles
-
-Open a profile under **Releases › Profiles** and look for **Better copies for
-kept titles**. It says when Ether replaces the copy of a title that you keep with
-this profile. Playing doesn't use it.
-
-- **Replace kept copies with better ones** is on unless you switch it off.
-- **Stop at quality**: from this quality on, no higher one is wanted. By default
-  that is the best one in the profile's list.
-- **Go on until score**: Ether keeps looking for a better score until this one is
-  reached. Left empty, it does so only while a better quality is wanted. The score
-  is the one that the profile's **Minimum score** goes by, under **Scoring**.
-- **Smallest gain** is by how much a score has to be higher.
-
-If the quality to stop at is not in the list, for example after an import, the
-profile shows a warning, and nothing is replaced until you choose another one.
-For an imported profile a sync sets all of this again, except that off stays off.
-
-The page of a kept film or episode shows its copy under **Kept copy**, and what
-the profile still wants. **Look for a better copy** searches once. The title
-keeps its copy until a better one is there, and says afterwards whether there was
-one. If Ether may not replace the copy, it says why: you picked it yourself, for
-example. This needs permission to manage Sources.
 
 ## How releases are ranked
 
@@ -1361,8 +1303,8 @@ log says what changed.
 **Releases** explains and overrides which release plays for each title.
 
 - **Finding a release** starts from the title: open it in **Libraries** and use its
-  **Releases** tab to list every release the indexers return. For a show, open the
-  episode first. Each one
+  **Availability** tab to list every release the indexers return. For a show, pick
+  the episode there. Each one
   shows its score, custom formats, size, age, indexer and Ether's verdict for
   the chosen quality profile, ranked exactly as playback ranks them, with the
   release that would play first marked. Choose **No profile limits** to see
@@ -1414,8 +1356,8 @@ log says what changed.
   pin first.
 
   Choose **Play Version** to play a different release once, or remove the pin to
-  restore automatic selection. A viewer's own remembered version choice comes
-  before either mode. Offline downloads use their own profile.
+  restore automatic selection. An applicable owner pin takes precedence over
+  the viewer's remembered version choice. Offline downloads use their own profile.
   The [owner release pins API](protocols/owner-release-pins.md) documents the
   pin modes for console integrations.
 - **Blocklist** lists releases Ether will not pick: ones that failed health
@@ -1557,6 +1499,43 @@ for On Air channels). To change many channels at once, select them and choose
 Disabling a channel still removes it everywhere, and viewer access restrictions
 apply in every app. M3U and Xtream exports retain the imported channel groups.
 
+### Channels from your own library
+
+A channel you make from your own library or collections uses the real length of
+each film or episode, so the next programme follows without a long gap. Channels
+with blocks or fixed times keep the listed lengths. Commercials you have added
+play between the programmes.
+
+When a film on the channel stops, its last picture stays for ten seconds, and
+then the screen says **Reconnecting…** until it goes on.
+
+**How good the picture is.** There is nothing to set. When Ether is installed or
+updated, it measures once, in the background, how fast the server can make
+channel video, and keeps the result. It measures again when the server gets more
+processor cores. A channel picks its picture when it starts.
+
+| Your server | What the channel is sent in |
+| --- | --- |
+| No graphics hardware | 720p, or 1080p when the processor is fast enough and there is still room to convert films |
+| Graphics hardware that can encode video | 1080p |
+| A server that also passes the 4K check | 4K for viewers whose app can play it, 1080p for everyone else |
+
+For 4K, the first person to tune in needs an app that plays it, at least four
+videos must be allowed to convert at once, and there must be enough free memory:
+about 16 GB in the server, or a container with at least 10 GB. If the server is
+busy, or 4K fails while the channel is on, the channel goes on at 1080p. The next
+channel starts in 4K again.
+
+**Playback › Streams & transcoding › Simultaneous transcodes** limits how many
+videos are converted at once. **Automatic** sets no limit for a graphics card, and
+one for a processor by the number of its cores. When a card has no room for one more
+video, the processor converts that one.
+
+If Ether keeps its files on a slow hard disk and channels sometimes fail to
+start, put the **Temporary folder** in the same settings on a faster disk.
+
+IPTV channels keep the provider's picture. See **Stream stability** above.
+
 ### Your groups and matching rules
 
 In **Live TV › Channels**, choose **Import provider groups…** from **+ New**
@@ -1599,6 +1578,62 @@ The drawer previews the matching channel count and sample channels live as you
 type and flags invalid patterns before you save. Matched channels inherit the
 group's **Show in apps** and unrated content-rating settings automatically,
 including channels a provider adds on a later refresh.
+
+### Clean up channel names
+
+In **Live TV › Channels**, select one or more groups under **Providers** or
+**Your groups**. **All groups** selects the groups you have now. New channels
+in those groups follow the rule. New groups wait for you to select them.
+
+Choose **Clean up** to preview changes. **UK| Willow 1 HD** can become
+**Willow 1**. If two channels in the same provider group would have the
+same name, both keep their full names. Your own names and channel numbers
+stay as you set them. Playlist headings stay editable in the console and
+disappear from viewer apps.
+
+Uncheck a channel to keep its provider name in every group. Choose
+**Original** to check it again. **Apply** uses the latest channel list.
+You can still search for the provider name.
+
+**Restore** on a channel keeps its original name. **Restore** on a group
+removes that group from cleanup. Other groups and your individual choices
+stay in effect. **All groups › Restore** clears both.
+
+### Event schedule
+
+In **Live TV › Channels**, select groups under **Providers** or **Your groups**.
+Choose **Event schedule**, check the names and start times, then choose **Apply**.
+**All groups** includes the groups you have now. New channels in those groups
+follow the schedule. The channels keep their numbers and stay in their groups.
+
+A slot such as **PPV 01: Otters @ Comets 13:00–15:00 UTC** appears as
+**Otters at Comets** from noon until 16:00 UTC. Apps see the change when they
+refresh. Ether reads UTC, GMT, offsets like -05:00, and ET, CT, MT, PT, UK,
+BST, WET, CET and EET with their summer forms, written in capitals. Dates can
+be written 29 Dec, Dec 29, or 12/29 with an American zone. Where both numbers
+in 02/01 could be the month, Ether takes the weekday's word for it, or else the
+date nearer to today. A title with another
+zone, or a day Ether can't be sure of, stays on the list. Ether uses the channel
+time zone or UTC when the title has no zone.
+Check the preview carefully for times without a date. Ether uses the nearest
+start to the time it first saw the title. An end time can be an estimate.
+
+Empty slots stay editable in the console. Titles without a clear start time
+stay on the list. While a schedule is on, a channel name fills empty guide
+space. These labels cannot be recorded. Real programmes keep their listings.
+
+The preview has two times for all event channels. **Show before the start** is
+1 hour unless you change it (up to 24). **Keep after the end** is 1 hour (up to
+12) and applies to the guide and to M3U and Xtream lists. Those lists for other
+apps always show the next 24 hours. Anyone already watching stays on.
+
+When two providers list the same game with the same start, the guide shows the
+first channel once and the other one backs it up. The list says **Backup for**
+with the first channel's number. A viewer only gets a backup they are allowed
+to watch as a channel of its own.
+
+Select the groups and choose **Turn off schedule** to preview and apply the
+change. Other selected groups and **Clean up** keep working.
 
 ### Channel logos from your own network
 
@@ -1711,7 +1746,7 @@ What syncs:
 
 - Movies and episodes, watched and unwatched, and ratings. Ether's ratings map
   to Plex's stars (half stars included); clearing a rating clears it in Plex.
-  Resume positions are not synced.
+  Resume positions for movies and episodes sync in the direction you choose.
 - **Ether → Plex:** each change is sent within seconds. Turning sending on
   starts from that moment; **Send watched titles to Plex** queues the viewer's
   existing watched and rated titles once.
@@ -1827,6 +1862,10 @@ limit, Ether stays just below it. Otherwise Ether adds connections back one at a
 time while requests succeed. A refusal right after Ether closed a connection is
 not treated as a limit: the server is still releasing the old connection. There
 is nothing to configure.
+
+When a debrid service asks Ether to slow down and there is no other copy, the
+film waits for up to about 25 seconds and then goes on. If the service refuses
+for longer, the film stops.
 
 Ether tries other providers before changing a release. Copy-only HLS or DASH
 can restart on another release at the current media time. Direct-play MKV and MP4
@@ -1977,7 +2016,11 @@ connections.
 ## Cache management
 
 **Cache** controls media retention, opening and resume warming, and an
-optional managed shelf of preloaded movies and TV episodes. Playback segments and verified files downloaded by plugin libraries, including disc images, share the configured media volume and its budget. Open **Cache › Explorer** to see a file’s library and size or clear it. Files being read or written stay protected. **Cache › Libraries** can set a smaller limit for a particular library. Plugin save data lives outside the evictable media cache.
+optional managed shelf of preloaded movies and TV episodes. Playback segments and verified files downloaded by plugin libraries, including disc images, share the configured media volume and its budget. Plugin save data lives outside the evictable media cache.
+
+- **Cache › Libraries** shows the space each library uses. A title in two libraries counts once in the total. Open **Limits** to change how much a plugin library can keep and for how long. Libraries that only contain local files or recordings use no cache space and are omitted.
+- **Cache › Releases** lists saved NZBs and torrent records, grouped by title. Search for a title to see each release’s source, size, health, and last use. You can also import releases from an existing setup.
+- **Cache › Explorer** shows the media currently on disk. Check a file’s library and size or clear it. Files being read or written stay protected.
 
 Selecting a preset
 only updates the draft until you review and save.
@@ -1991,7 +2034,9 @@ only updates the draft until you review and save.
 - **Retention & warming:** Demand mode evicts the oldest unprotected segments;
   adaptive mode gives repeat watches extra retention credit. Detail-page opening
   windows, resume windows and next-episode warming are independently
-  configurable and always yield priority to active streams.
+  configurable and always yield priority to active streams. For the opening
+  window, **Automatic** fetches about 25 seconds of each title; a fixed size is
+  used as you set it, which can be less than that for a large film.
 - **Free-space floor:** Whatever the budget, the cache keeps at least 10 GiB or
   5% of its volume free (whichever is smaller), evicting the oldest unprotected
   segments when other files fill the disk. Segments of active streams and
@@ -2038,7 +2083,8 @@ new releases and upcoming titles. Settings apply without a restart.
 off by default. When enabled, a season that has already started can list unaired
 episodes with known air dates.
 They show an **Unaired** label and the scheduled date in their description, with
-no playable media. Unknown dates and wholly future seasons stay hidden. Autoplay,
+no playable media. Aired episodes that no playable copy has been found for are
+listed in the same way then; with the option off they stay hidden until there is one. Unknown dates and wholly future seasons stay hidden. Autoplay,
 Continue Watching and alternate episode-order lists keep their released episodes.
 Turning the option off removes access to these placeholders and their artwork.
 **Show upcoming movies**, also off by default, lists movies before their release date.
@@ -2218,6 +2264,11 @@ exports your design.
 **Poster sources** picks TMDB (the default) or a poster provider you have set
 up under **Integrations**.
 
+**Use your PostersPlus style:** paste the settings link you copied in PostersPlus into
+**Server URL** on the **PostersPlus** card. The copied link of any app works. Ether
+keeps the style and fills in each title itself. Keys in the link are stored sealed and
+not shown again. A share link changes the style and keeps the server you have set up.
+
 Cinema combines scores and title details in glass badges. Spotlight uses the
 accent colour for prominent badges and adds recent-release signals when they
 exist. Essential keeps a small, unboxed score. Finishes, placement, size, colour
@@ -2301,9 +2352,23 @@ gap is read in later cycles from what the day's allowance has left. **Catch-up**
 (off by default) additionally walks the recent feed history once, ending at the
 feed's available history or a page entirely older than 61 days. Unfinished gaps
 retain their boundaries and page progress across restarts, and a mismatched
-boundary triggers a rescan. Provider retention, rate limits and exhausted daily
-allowances can still leave gaps; these stay visible instead of being reported as
-a successful sync. Feed discovery is not equivalent to an Arr-completed download.
+boundary triggers a rescan. All pages of a feed, polls and gaps together, take at
+most a twentieth of the indexer's daily limit, but at least 48 and at most 150 a
+day, or 500 at an indexer set to Unlimited. A gap that isn't closed after two
+days is given up, and so is one whose indexer has no older pages; the feed's
+status says so. Many trackers, also through Prowlarr or Jackett, only give their
+newest releases. When one of them posts more than that between two syncs, Ether
+reads its feed more often from then on, with the same number of requests a day
+at most and at most every ten minutes. While a gap has been open for six hours,
+and for four days after one was given up, Ether searches for the episodes of the
+last four days that are still hidden: once when the day is over, once more six
+hours later, for a series somebody watches also once on the day itself, and once
+a day after a gap was given up. After the episodes it also searches for hidden
+films that came home since two weeks before the gap: once when their home
+release day is over and again after a gap was given up, at most 40 films a day.
+What a search finds passes the same checks as a feed's releases; a film without
+a known home release date isn't searched for. Feed discovery is not equivalent
+to an Arr-completed download.
 These are normal API hits, not free RSS traffic.
 
 Ether searches a recent movie by ID only on events, never on a timer: once when
@@ -2408,9 +2473,11 @@ A library's **Rules** tab controls which titles Ether exposes to your apps.
 Add ordered rules that show or hide titles, choose movies, TV, or both, and
 combine conditions with **All** or **Any**. The first matching rule wins, and
 **Everything else** sets what no rule matches. A hidden title leaves browsing,
-search, recommendations and collections. To keep titles out of
-browsing without hiding them from search, set a hide rule to **Hide from
-browsing only**: matching titles leave library browsing, Home and hub rows,
+search, recommendations and collections, and no app can start it. What Vela is
+playing when you add the rule plays on, and so does a stream link that is open;
+an app that asks Ether again for each part of a file can stop there. To keep
+titles out of browsing without hiding them from search, set a hide rule to
+**Hide from browsing only**: matching titles leave library browsing, Home and hub rows,
 recommendations, New Releases, Trending and catalogue collections, but anyone
 can still search for them, open them and play them. For example, **Hide ·
 Country is not United States · Browsing only** keeps discovery to US titles

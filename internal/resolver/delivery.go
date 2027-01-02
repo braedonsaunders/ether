@@ -22,28 +22,10 @@ type deliverySample struct {
 type deliveryState struct {
 	mu      sync.Mutex
 	samples map[string]deliverySample
-	slow    map[playbackSourceKey]int64
 }
 
-func (s *Service) ObserveSlowPlaybackSource(title core.RatingKey, r core.Release) {
-	path := s.playbackPaths(r).observedPath()
-	if r.ID == "" || path == "" {
-		return
-	}
-	s.rememberSlowPlayback(playbackSourceKey{title, slowPlaybackPath{r.ID, path}}, s.now())
-}
-
-func (s *Service) ObserveRecoveredPlaybackSource(title core.RatingKey, r core.Release) {
-	path := s.playbackPaths(r).observedPath()
-	if r.ID == "" || path == "" {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := s.clearSlowPlayback(ctx, playbackSourceKey{title, slowPlaybackPath{r.ID, path}}); err != nil {
-		s.logger().Warn("could not clear slow playback", "error", err)
-	}
-	if r.Protocol == core.ProtocolTorrent || r.Protocol == core.ProtocolHTTP {
+func (s *Service) ObserveRecoveredPlaybackSource(r core.Release) {
+	if r.ID != "" && (r.Protocol == core.ProtocolTorrent || r.Protocol == core.ProtocolHTTP) {
 		s.delivery.mu.Lock()
 		s.clearReleaseStallLocked(deliveryKey(r))
 		s.delivery.mu.Unlock()
@@ -57,23 +39,13 @@ func (s *Service) clearReleaseStallLocked(key string) {
 	}
 }
 
-func (s *Service) forgetSlowPlaybackSources(ctx context.Context, title core.RatingKey, releases map[string]core.Release) error {
+func (s *Service) clearReleaseStalls(releases map[string]core.Release) {
 	s.delivery.mu.Lock()
 	for id := range releases {
 		s.clearReleaseStallLocked(core.ProtocolTorrent + ":" + id)
 		s.clearReleaseStallLocked(core.ProtocolHTTP + ":" + id)
 	}
-	for k := range s.delivery.slow {
-		if k.title == title {
-			delete(s.delivery.slow, k)
-		}
-	}
 	s.delivery.mu.Unlock()
-	if s.db == nil {
-		return nil
-	}
-	_, err := s.db.ExecContext(ctx, `DELETE FROM resolver_slow_playback WHERE rating_key=?`, int64(title))
-	return err
 }
 
 // Measured delivery is a short-lived routing hint, never a permanent rejection.

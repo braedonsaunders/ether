@@ -97,6 +97,14 @@ func (i *instance) newDiscSession(w http.ResponseWriter, r *http.Request) {
 			declared.Client.MaxHeightSource = "disc viewport"
 		}
 	}
+	if policy, ok := i.discSources.(interface {
+		AuthorizeDiscStart(context.Context, frontend.PlanRequest) error
+	}); ok {
+		if err := policy.AuthorizeDiscStart(r.Context(), frontend.PlanRequest{Viewer: v, Device: dev, Item: item, Caps: declared.Client, Protocol: "vela"}); err != nil {
+			i.discProblem(w, r, v, err)
+			return
+		}
+	}
 	req.FormatHint = i.discSessionFormatHint(r.Context(), v, dev, item, req.VersionID, declared.Client)
 	s, err := i.discs.Create(r.Context(), owner, req, func(ctx, lifetime context.Context) (frontend.DiscBinding, error) {
 		if !slices.Contains(i.discs.Feature().Formats, frontend.DiscBDJ) {
@@ -710,6 +718,9 @@ func (i *instance) serveDiscMedia(w http.ResponseWriter, r *http.Request, id, gr
 		return "", false
 	}
 	h, clientID, err := i.discs.Stream(r.Context(), id, grant)
+	if frontend.SignInUnanswered(w, err) {
+		return "", false
+	}
 	if err != nil {
 		http.NotFound(w, r)
 		return "", false

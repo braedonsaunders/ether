@@ -166,7 +166,7 @@ func TestHistorySourceKindFollowsPlaybackFailover(t *testing.T) {
 			opts.AsyncObservations = true
 			svc := New(db, opts)
 			t.Cleanup(func() {
-				closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 				defer cancel()
 				if err := svc.Close(closeCtx); err != nil {
 					t.Error(err)

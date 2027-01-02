@@ -24,6 +24,9 @@ type sessionTally struct {
 	mu      sync.Mutex
 	seen    map[*postedFile][]uint64 // slots counted, per file
 	pending map[*postedFile][]uint64 // slots fetched for this session, not yet read
+
+	kept     atomic.Pointer[keptRun] // last answer for BufferedFrom
+	checking atomic.Bool             // the next one is on its way
 }
 
 // fetchedSlot marks seg, just fetched from providers for slot i of pf, as
@@ -145,10 +148,15 @@ func (t *sessionTallies) of(playID string) *sessionTally {
 	return tally
 }
 
-func (t *sessionTallies) bytes(playID string) (fetched, cached int64) {
+// get returns the tally of a session that read the source, or nil.
+func (t *sessionTallies) get(playID string) *sessionTally {
 	t.mu.Lock()
-	tally := t.by[playID]
-	t.mu.Unlock()
+	defer t.mu.Unlock()
+	return t.by[playID]
+}
+
+func (t *sessionTallies) bytes(playID string) (fetched, cached int64) {
+	tally := t.get(playID)
 	if tally == nil {
 		return 0, 0
 	}

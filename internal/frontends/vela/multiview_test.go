@@ -428,7 +428,7 @@ func TestVelaMultiviewCapabilitiesEndpointsPlaybackReplanAndCapError(t *testing.
 	errObj := capDoc["error"].(map[string]any)
 	details := errObj["details"]
 	retry := errObj["retry"].(map[string]any)
-	if errObj["class"] != "capacity" || errObj["code"] != "playback_capacity" || errObj["message"] != frontend.PlaybackUnavailableMessage() ||
+	if errObj["class"] != "capacity" || errObj["code"] != "playback_capacity" || errObj["message"] != frontend.LiveTVPlaybackMessage(frontend.ProviderBusyCode, "") ||
 		details != nil ||
 		retry["allowed"] != false {
 		t.Fatalf("unexpected provider cap error shape: %#v", capDoc)

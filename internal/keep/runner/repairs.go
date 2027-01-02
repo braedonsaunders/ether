@@ -11,7 +11,7 @@ import (
 
 // Repairs is what the leader needs to put lost copies back.
 type Repairs struct {
-	// Known reports whether every live server knows losses (keep.RepairStep). While
+	// Known reports whether every live server knows losses (keep.SchemaStep). While
 	// one does not, nothing is begun: it would run the job as a search, and could
 	// bind another release where a person had picked one.
 	Known func(context.Context) (bool, error)

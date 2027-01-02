@@ -20,7 +20,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/mediasafety"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 	"github.com/braedonsaunders/ether/internal/perftrace"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/streamgrant"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
@@ -68,6 +70,25 @@ func androidMediaBrowser(c core.ClientCaps) bool {
 type hlsSeekHandover struct {
 	session *brokerSession
 	output  *transcode.Session
+}
+
+// Workers mux selected Matroska text but cannot serve separate cue streams.
+func (b *Broker) workerSubtitles(q *core.HLSRequest) error {
+	if b.deps.DistributedHLS == nil || b.canFallbackLocally() {
+		return nil
+	}
+	q.TextSubtitleStreams = nil
+	selected := q.Decision.SubtitleStream
+	if i := cmp.Or(q.SelectedSubtitle, q.SoftSubtitleStream); i != nil && *i >= 0 {
+		selected = *i
+	}
+	if st, ok := subtitleStream(q.Info, selected); ok && !st.External && transcode.IsTextSubtitle(st.Codec) {
+		if selected != q.Decision.SubtitleStream || !transcode.MuxedSourceSubtitle(q.Info, q.Decision, q.Protocol) {
+			return frontend.ErrWorkerSubtitle
+		}
+		q.SoftSubtitleStream = nil
+	}
+	return nil
 }
 
 func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id string, req frontend.StreamRequest) (_ string, streamErr error) {
@@ -127,10 +148,12 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		return "", err
 	}
 	if viewer.ID != s.public.ViewerID {
-		viewer, err = b.deps.ActiveViewer(ctx, s.public.ViewerID)
+		if viewer, err = b.viewer(ctx, &core.Viewer{ID: s.public.ViewerID}); err != nil {
+			return "", err
+		}
 	}
-	if err != nil || !b.currentMediaPolicy(ctx, viewer, s) {
-		return "", core.ErrUnauthorized
+	if err = b.mayGoOn(ctx, viewer, s); err != nil {
+		return "", err
 	}
 	if !s.live {
 		b.stampViewerTranscoding(viewer, &s.caps)
@@ -230,6 +253,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		if !s.opts.DirectPlay && !s.opts.DirectStream {
 			return "", core.ErrNotAvailable
 		}
+		if err := b.restoreRuntimePin(ctx, s); err != nil {
+			return "", err
+		}
 		if b.deps.Transcoder != nil {
 			if s.public.Protocol == "vela" && !s.live {
 				b.rememberVelaMediaGeneration(id)
@@ -260,6 +286,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		// plan said; say so even if an encoder ran for this session before.
 		ps, _ := b.deps.Playback.Session(s.playID)
 		b.recordPlaybackDecision(ctx, s.playID, core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: ps == nil || !ps.Info.AudioOnly(), AudioCopy: true, AudioStream: s.decision.AudioStream}, req.VelaFileOpening)
+		if err := b.saveFilm(ctx, id, ps, core.HLSRequest{}, nil); err != nil {
+			return "", err
+		}
 		// The file URL is an in-memory grant. ServeMedia rechecks the viewer
 		// and the current policy on every byte. The durable delivery row is
 		// published beside that, not in front of the first byte.
@@ -333,11 +362,13 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	if !req.PrepareOnly && (req.StartupRetry || req.ReencodeVideo || (s.format != "" && req.Format != s.format)) {
 		if req.StartupRetry {
 			if s.public.Protocol == "vela" {
-				startupRetry = b.notePlayerStartupVideoFailure(ctx, s, true)
+				startupRetry = b.startupVideoFailure(s, true)
+			} else {
+				startupRetry = b.ownStartupVideoFailure(s)
 			}
-			if local := b.noteStartupVideoFailure(ctx, s); local != nil {
-				startupRetry = local
-			}
+		}
+		if startupRetry == nil {
+			startupRetry = b.keptStartupFailure(s) // from before the player asked again
 		}
 		if ps, ok := b.deps.Playback.Session(s.playID); ok && ps != nil {
 			d := s.decision
@@ -345,7 +376,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 				d = *ps.DeliveryDecision
 			}
 			retry := frontend.PlanRequest{Viewer: viewer, Device: s.public.Device, Protocol: s.public.Protocol, Item: s.public.Item, Caps: s.caps, Intent: frontend.PlayIntent{Options: s.opts, AllowTranscoding: s.allowTranscoding}}
-			if b.applyStartupRecovery(ctx, &retry, ps, ps.Info, d, startupRetry) {
+			if b.applyStartupRecovery(&retry, ps, ps.Info, d, startupRetry) {
 				s.caps, s.opts = retry.Caps, retry.Intent.Options
 				recovering, reencode = true, true
 			}
@@ -672,11 +703,11 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		// client seeks to its resume point, so encode from there first.
 		startAt = 0
 		if req.Position > 0 {
-			firstSegmentAt = ps.SourcePosition(req.Position)
+			firstSegmentAt = ps.SourceResumePosition(req.Position)
 		}
 	}
 	if proto != core.ProtocolDASH && !s.live {
-		startAt = ps.SourcePosition(startAt)
+		startAt = ps.SourceResumePosition(startAt)
 		if ps.ReplacementRestartHeight > 0 && req.Position == 0 {
 			if req.FullTimeline {
 				firstSegmentAt = ps.DirectRestartAt
@@ -694,6 +725,14 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	unpinnedDecision := dec
 	request := core.HLSRequest{WaitForEncoder: !req.PrepareOnly && !req.NoEncoderWait, EncoderViewer: viewer.Username, FirstSegmentAt: firstSegmentAt, LazyStart: req.LazyStart, Diagnostics: req.Continuous, Continuous: req.Continuous, RequireIndependentProof: b.policy(s.public.Protocol).DistributedBindings, SessionID: id, ReleaseID: ps.SourceReleaseID(), InputURL: b.deps.Playback.InputURL(s.playID), NoVideoTranscode: !s.live && b.videoOff(s.caps), Info: ps.Info, Decision: dec, StartOffset: startAt, SegmentDuration: req.SegmentDuration, Protocol: proto}
 	request.QualityPinned = s.opts.QualityPinned
+	// Jellyfin Web reports a bitrate even on Auto. Preserve the planning
+	// and copy admission rules above, but let an already necessary encode
+	// shrink within that budget. Device dimensions are ceilings too.
+	// Preserve Infuse presets and explicit switches during playback.
+	if mediaBrowser && s.caps.ExplicitMaxBitrate && dec.EncodesVideo(ps.Info) &&
+		!s.opts.UserSelectedQuality && !qualityChanged && !s.opts.AllowStreamSizeLimit {
+		request.QualityPinned = false
+	}
 	request.CopyRecovery = req.CopyRecovery
 	request.VelaRungSwitch = s.public.Protocol == "vela" && (adaptive || proto == core.ProtocolDASH)
 	// MediaBrowser profiles describe supported formats, but do not declare
@@ -805,6 +844,25 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 			b.addSDRFallback(&request, ps.Info, request.Decision, s, request.AdaptiveMaxKbps)
 		}
 	}
+	// The remote worker serves one output. Keep the selected quality,
+	// including explicit choices, without requesting a local ladder.
+	if request.QualityRungs && b.deps.DistributedHLS != nil && !b.canFallbackLocally() {
+		if request.AdaptiveHLS {
+			var ok bool
+			request.Decision, ok = transcode.SingleOpeningDecision(request)
+			if !ok {
+				return "", &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{{Path: "hls", Reasons: []string{"bitrate_limit"}}}}
+			}
+		}
+		dec = request.Decision
+		adaptive, request.AdaptiveHLS = false, false
+		request.AdaptiveEncodeTop, request.VelaRungSwitch = false, false
+		request.QualityRungs = false
+		request.QualityVariants = nil
+		request.QualityRungIDs = nil
+		request.SDRFallbackRungID = ""
+		request.VelaOpening = nil
+	}
 	if request.AdaptiveHLS && request.AdaptiveMaxKbps > 0 && request.Decision.VideoCopy && len(request.QualityVariants) == 0 {
 		if peak := transcode.HLSCopyPeakKbps(ps.Info, req.SegmentDuration); peak == 0 || peak > request.AdaptiveMaxKbps {
 			return "", &frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{{Path: "hls", Reasons: []string{"bitrate_limit"}}}}
@@ -843,8 +901,33 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	}
 	protocol := string(s.public.Protocol)
 	request.TextSubtitleStreams = textSubtitleStreams(protocol, s.caps, ps.Info)
+	request.SelectedSubtitle = cmp.Or(req.SubtitleStream, &s.opts.SubtitleStream)
+	if err := b.workerSubtitles(&request); err != nil {
+		return "", err
+	}
+	// The native RTX encoder does not expose the text output. Keep its existing
+	// delivery and attach the additional renditions to sessions that use the
+	// shared FFmpeg demuxer, here or on another server.
+	if proto == core.ProtocolHLS && request.Decision.Enhancement.State != "selected" {
+		renditions := hlsStreamTextTracks(protocol, s.caps, ps.Info)
+		request.SeekableTextSubtitles = len(renditions) > 0
+		for _, index := range renditions {
+			if !slices.Contains(request.TextSubtitleStreams, index) {
+				request.TextSubtitleStreams = append(request.TextSubtitleStreams, index)
+			}
+		}
+	}
+	if len(request.TextSubtitleStreams) > 0 {
+		request.TextSubtitleSource = sourceRevision(ps)
+		if request.TextSubtitleSource == "" && proto == core.ProtocolHLS && (protocol == "jellyfin" || protocol == "emby") {
+			request.TextSubtitleSource = "session-" + id + "-" + ps.ID
+		}
+	}
 	remote := b.deps.DistributedHLS
-	distributed := remote != nil && !request.QualityRungs && len(request.TextSubtitleStreams) == 0 && remote.Supports(request)
+	// A continuous stream starts anew on every seek, and ending one on another
+	// server ends the play it read. An app here keeps one play, so its
+	// continuous stream is converted on this server.
+	distributed := remote != nil && request.Protocol != core.ProtocolHTTP && !request.QualityRungs && remote.Supports(request)
 	if !distributed {
 		b.logLocalConversion(id, remote, request, true)
 	}
@@ -862,6 +945,22 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 					distributed = false
 				} else {
 					return "", err
+				}
+			}
+		}
+	}
+	if !distributed && !ownsDistributed(remote, id) {
+		// A change that can't be converted (a subtitle in the picture, another
+		// quality) must not end the film that runs.
+		if admission, ok := b.deps.Transcoder.(interface {
+			AdmitReplacement(context.Context, core.HLSRequest) error
+		}); ok {
+			if running, ok := b.deps.Transcoder.Session(id); ok && running != nil && !core.OutputStopped(running) {
+				if err := admission.AdmitReplacement(ctx, request); err != nil {
+					if b.deps.Logger != nil {
+						b.deps.Logger.Info("a change was refused; the stream goes on as it was", "session", id, "protocol", string(s.public.Protocol), "err", err)
+					}
+					return "", capacityError(err)
 				}
 			}
 		}
@@ -928,9 +1027,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		}
 		hs, err = remote.StartDistributedHLS(startCtx, viewer.ID, s.playID, revision, request)
 		if (err != nil || hs == nil) && b.canFallbackLocally() && ctx.Err() == nil {
-			if b.deps.Logger != nil {
-				b.deps.Logger.Warn("remote transcode start failed; falling back to local transcoder", "session", id, "err", err)
-			}
+			b.logRemoteRefusal(id, err)
 			if fb, ok := remote.(distributedLocalFallback); ok {
 				fb.AbandonForLocalFallback(id)
 			}
@@ -944,24 +1041,6 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		}
 		if b.deps.Transcoder == nil {
 			return "", core.ErrNotAvailable
-		}
-		// The distributed and native RTX encoders do not expose the text
-		// output. Keep their existing delivery and attach the additional
-		// renditions to sessions that use the shared FFmpeg demuxer.
-		if proto == core.ProtocolHLS && request.Decision.Enhancement.State != "selected" {
-			renditions := hlsStreamTextTracks(protocol, s.caps, ps.Info)
-			request.SeekableTextSubtitles = len(renditions) > 0
-			for _, index := range renditions {
-				if !slices.Contains(request.TextSubtitleStreams, index) {
-					request.TextSubtitleStreams = append(request.TextSubtitleStreams, index)
-				}
-			}
-		}
-		if len(request.TextSubtitleStreams) > 0 {
-			request.TextSubtitleSource = sourceRevision(ps)
-			if request.TextSubtitleSource == "" && proto == core.ProtocolHLS && (protocol == "jellyfin" || protocol == "emby") {
-				request.TextSubtitleSource = "session-" + id + "-" + ps.ID
-			}
 		}
 		var leaseErr error
 		lease, leaseErr = b.mintEncoderInput(ctx, s.playID)
@@ -1121,9 +1200,16 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	if !req.PrepareOnly || s.format != frontend.StreamDirect {
 		b.recordPlaybackDecision(ctx, s.playID, dec, openingDecision)
 	}
+	if !req.PrepareOnly {
+		b.releaseRuntimePin(s)
+	}
 	if b.deliveryWrites != nil {
 		b.queueDeliveryAuthority(s, ps)
 	} else if err := b.bindDeliveryAuthority(ctx, s, ps); err != nil {
+		b.transcodeStop(id)
+		return "", err
+	}
+	if err = b.saveFilm(ctx, id, ps, request, hs); err != nil {
 		b.transcodeStop(id)
 		return "", err
 	}
@@ -1544,7 +1630,14 @@ func (b *Broker) ServeSessionMedia(w http.ResponseWriter, r *http.Request, a fro
 		http.NotFound(w, r)
 		return
 	}
-	if err := b.restoreNeutralBindingMode(r.Context(), sessionID, &a, "", string(a.Protocol), true); err != nil && err != core.ErrNotFound {
+	if b.routePiece(w, r, sessionID, a.Protocol) {
+		return
+	}
+	if err := b.restoreNeutralBindingMode(filmResource(r.Context(), resource), sessionID, &a, "", string(a.Protocol), true); askAgain(err) {
+		frontend.SetSessionServerGone(w)
+		http.Error(w, core.ErrSessionOwnerGone.Error(), http.StatusServiceUnavailable)
+		return
+	} else if err != nil && err != core.ErrNotFound {
 		http.NotFound(w, r)
 		return
 	}
@@ -1640,30 +1733,79 @@ func sessionResource(sessionID, resource string) bool {
 	return true
 }
 
-func (b *Broker) currentMediaPolicy(ctx context.Context, viewer *core.Viewer, s *brokerSession) bool {
-	confirmed, err := b.confirmCurrent(ctx, viewer, s.caps)
-	if err != nil || confirmed.ID != s.public.ViewerID {
-		return false
+// mayGoOn is mediaRefusal as a request is told of it: no, or that nobody could
+// say. Only the first may end a player.
+func (b *Broker) mayGoOn(ctx context.Context, viewer *core.Viewer, s *brokerSession) error {
+	switch err := b.mediaRefusal(ctx, viewer, s); {
+	case err == nil:
+		return nil
+	case policyUnanswered(err):
+		return core.PlaybackPolicyUnavailable
 	}
-	return b.currentItemPolicy(ctx, confirmed, s)
+	return core.ErrUnauthorized
+}
+
+// refuseMediaViewer answers a piece whose viewer is not let in. One that could
+// not be looked up has not been refused.
+func (b *Broker) refuseMediaViewer(w http.ResponseWriter, r *http.Request, sessionID, what string, err error) {
+	if policyUnanswered(err) {
+		b.logMasterFailure(r, sessionID, what+" not checked")
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, "session policy unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	b.logMasterFailure(r, sessionID, what+" denied")
+	http.NotFound(w, r)
+}
+
+func (b *Broker) currentMediaPolicy(ctx context.Context, viewer *core.Viewer, s *brokerSession) bool {
+	return b.mediaRefusal(ctx, viewer, s) == nil
+}
+
+// mediaRefusal says why the viewer may not go on reading the session, or nil.
+func (b *Broker) mediaRefusal(ctx context.Context, viewer *core.Viewer, s *brokerSession) error {
+	confirmed, err := b.confirmCurrent(ctx, viewer, s.caps)
+	if err != nil {
+		return err
+	}
+	if confirmed.ID != s.public.ViewerID {
+		return core.ErrUnauthorized
+	}
+	return b.itemRefusal(ctx, confirmed, s)
+}
+
+// policyUnanswered reports a check nobody answered, because the database was
+// away. It is no refusal: the same request can be allowed a moment later.
+func policyUnanswered(err error) bool {
+	return errors.Is(err, core.PlaybackPolicyUnavailable) || store.IsTemporary(err)
 }
 
 func (b *Broker) currentItemPolicy(ctx context.Context, viewer *core.Viewer, s *brokerSession) bool {
+	return b.itemRefusal(ctx, viewer, s) == nil
+}
+
+func (b *Broker) itemRefusal(ctx context.Context, viewer *core.Viewer, s *brokerSession) error {
+	return mediacheck.Check(ctx, "item"+s.playID, func(ctx context.Context) error { return b.readItem(ctx, viewer, s) })
+}
+func (b *Broker) readItem(ctx context.Context, viewer *core.Viewer, s *brokerSession) error {
 	if s.live {
 		if b.deps.Live == nil {
-			return false
+			return core.ErrUnauthorized
 		}
 		liveCtx := core.WithLiveApp(ctx, string(s.public.Protocol))
 		if s.directLive != nil {
 			db, ok := b.deps.Live.(DirectLiveBackend)
-			return ok && db.DirectAllowed(liveCtx, viewer, s.directLive) == nil
+			if !ok {
+				return core.ErrUnauthorized
+			}
+			return db.DirectAllowed(liveCtx, viewer, s.directLive)
 		}
 		if live, ok := b.deps.Live.(interface {
 			AllowedSession(context.Context, *core.Viewer, string, string) error
 		}); ok {
-			return live.AllowedSession(liveCtx, viewer, s.public.Channel, s.playID) == nil
+			return live.AllowedSession(liveCtx, viewer, s.public.Channel, s.playID)
 		}
-		return b.deps.Live.Allowed(liveCtx, viewer, s.public.Channel) == nil
+		return b.deps.Live.Allowed(liveCtx, viewer, s.public.Channel)
 	}
 	lookup := b.deps.CurrentMediaLookup
 	if lookup == nil {
@@ -1675,12 +1817,18 @@ func (b *Broker) currentItemPolicy(ctx context.Context, viewer *core.Viewer, s *
 	if lookup == nil {
 		if b.isKindKey(s.public.Item) && b.deps.KindSource != nil {
 			in, err := b.deps.KindSource(core.WithLiveApp(ctx, string(s.public.Protocol)), viewer, s.public.Item)
-			return err == nil && in != nil && in.Title != nil && in.Title.Key == s.public.Item && !b.titleUnreleased(ctx, in.Title)
+			if err == nil && (in == nil || in.Title == nil || in.Title.Key != s.public.Item || b.titleUnreleased(ctx, in.Title)) {
+				err = core.ErrNotFound
+			}
+			return err
 		}
-		return false
+		return core.ErrNotFound
 	}
 	title, err := lookup(core.WithLiveApp(ctx, string(s.public.Protocol)), viewer, s.public.Device, s.public.Item)
-	return err == nil && title != nil && title.Key == s.public.Item && !b.titleUnreleased(ctx, title)
+	if err == nil && (title == nil || title.Key != s.public.Item || b.titleUnreleased(ctx, title)) {
+		err = core.ErrNotFound
+	}
+	return err
 }
 
 func (b *Broker) serveMedia(protocol frontend.Protocol, access *frontend.SessionAccess, w http.ResponseWriter, r *http.Request) {
@@ -1724,14 +1872,27 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		return
 	}
 	isDirectHop := len(parts) == 4 && parts[1] == "direct" && parts[2] != "" && parts[3] == "file"
-	if isDirectHop {
-		if r.Method != http.MethodGet ||
-			r.URL.RawQuery != "" || r.URL.ForceQuery || strings.Contains(wireURI(r), "?") {
-			http.NotFound(w, r)
-			return
+	if isDirectHop && (r.Method != http.MethodGet ||
+		r.URL.RawQuery != "" || r.URL.ForceQuery || strings.Contains(wireURI(r), "?")) {
+		http.NotFound(w, r)
+		return
+	}
+	if len(parts) == 4 && parts[2] == "subtitles" {
+		if id, grant, ok := b.succeedingSubtitle(r.Context(), protocol, parts[0], parts[1]); ok {
+			parts[0], parts[1] = id, grant
 		}
-	} else {
-		_ = b.restoreNeutralBindingMode(r.Context(), parts[0], access, parts[1], string(protocol), true)
+	}
+	// A redirect's hop address lands on any server too. Only the one that has
+	// the play knows the hop.
+	if b.routePiece(w, r, parts[0], protocol) {
+		return
+	}
+	lostHop := false
+	var restoreErr error
+	if !isDirectHop {
+		restoreErr = b.restoreNeutralBindingMode(filmResource(r.Context(), r.URL.Path), parts[0], access, parts[1], string(protocol), true)
+	} else if caps.DirectRequestHeadersSafe(r, protocol) {
+		lostHop, restoreErr = b.restoreByHop(r.Context(), parts[0], parts[2], protocol)
 	}
 	b.mu.Lock()
 	live, ok := b.sessions[parts[0]]
@@ -1763,7 +1924,7 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 	}
 	b.mu.Unlock()
 	if !ok {
-		if access == nil {
+		if access == nil && !errors.Is(restoreErr, errRestoreLate) {
 			if d, yes := b.deps.DistributedHLS.(interface {
 				ForwardMedia(http.ResponseWriter, *http.Request, string, string) bool
 			}); yes && d.ForwardMedia(w, r, parts[0], string(protocol)) {
@@ -1773,6 +1934,21 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 		if !isDirectHop && b.replacedMedia(parts[0], parts[1]) {
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "Session replaced", http.StatusConflict)
+			return
+		}
+		if b.deps.Plays == nil {
+			if handled, err := b.ForwardSession(w, r, parts[0], protocol); handled {
+				return
+			} else if err != nil {
+				frontend.SetSessionServerGone(w)
+				http.Error(w, core.ErrSessionOwnerGone.Error(), http.StatusServiceUnavailable)
+				return
+			}
+		}
+		if lostHop || askAgain(restoreErr) {
+			// The play is there and can't be taken over right now.
+			frontend.SetSessionServerGone(w)
+			http.Error(w, core.ErrSessionOwnerGone.Error(), http.StatusServiceUnavailable)
 			return
 		}
 		b.logMasterFailure(r, parts[0], "session unavailable")
@@ -1818,45 +1994,56 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 			return
 		}
 		hop, hopOK := b.deliveryHops.take(b.deliveryNow(), parts[2], s.public.ID, s.public.Protocol)
+		// After a takeover the hop may be one another server made.
+		if !hopOK && b.deliveryHops.foreign(b.deliveryNow(), parts[2], s.grant, s.public.ID, s.public.Protocol, s.public.ViewerID) {
+			hop, hopOK = directDeliveryHop{viewerID: s.public.ViewerID, playID: s.playID}, true
+		}
 		if !hopOK || hop.viewerID != s.public.ViewerID || hop.playID != s.playID || requestCarriesGrant(r, s) {
 			b.logMasterFailure(r, s.public.ID, "media delivery hop denied")
 			http.NotFound(w, r)
 			return
 		}
-		v, err := b.deps.ActiveViewer(r.Context(), s.public.ViewerID)
-		if err != nil || v == nil || v.ID != s.public.ViewerID {
-			b.logMasterFailure(r, s.public.ID, "media delivery hop viewer denied")
-			http.NotFound(w, r)
+		v, err := b.viewer(r.Context(), &core.Viewer{ID: s.public.ViewerID})
+		if err != nil {
+			b.refuseMediaViewer(w, r, s.public.ID, "media delivery hop viewer", err)
 			return
 		}
 		viewer = v
 	} else {
 		var grantOK bool
+		var viewerErr error
 		viewer, grantOK = streamgrant.AuthenticateGrant(r.Context(), r.Method, parts[1], streamgrant.GrantBinding{Token: s.grant, ViewerID: s.public.ViewerID, Started: true}, func(ctx context.Context, id int64) *core.Viewer {
-			v, e := b.deps.ActiveViewer(ctx, id)
-			if e != nil {
-				return nil
-			}
+			v, e := b.viewer(ctx, &core.Viewer{ID: id})
+			viewerErr = e
 			return v
 		})
 		if !grantOK || viewer.ID != s.public.ViewerID {
-			b.logMasterFailure(r, s.public.ID, "media grant denied")
-			http.NotFound(w, r)
+			b.refuseMediaViewer(w, r, s.public.ID, "media grant", viewerErr)
 			return
 		}
 	}
 	// Grants do not freeze library, rating, release, or channel permissions.
 	// Check the current policy before handing any bytes to a backend.
-	if !b.currentMediaPolicy(r.Context(), viewer, s) {
+	if err := b.mediaRefusal(r.Context(), viewer, s); err != nil {
+		if policyUnanswered(err) {
+			b.logMasterFailure(r, s.public.ID, "current media policy not answered")
+			w.Header().Set("Retry-After", "2")
+			http.Error(w, "session policy unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		b.logMasterFailure(r, s.public.ID, "current media policy denied")
 		http.NotFound(w, r)
 		return
 	}
 	if !b.neutralMediaCurrent(r.Context(), s) {
+		if remote, ok := b.deps.DistributedHLS.(interface{ DistributedEnded(string) bool }); ok && remote.DistributedEnded(s.public.ID) {
+			http.Error(w, "stream ended", http.StatusGone)
+			return
+		}
 		http.Error(w, "session coordinator unavailable", 503)
 		return
 	}
-	if b.neutralCurrent(r.Context(), s) {
+	if s.playRecord.Epoch == 0 && b.neutralCurrent(r.Context(), s) {
 		if err := b.saveNeutralBinding(r.Context(), s.public.ID, false); err != nil {
 			http.Error(w, "session state unavailable", 503)
 			return
@@ -2055,7 +2242,8 @@ func (b *Broker) serveMediaAt(protocol frontend.Protocol, access *frontend.Sessi
 					return
 				}
 			}
-			w, finish := trackMedia()
+			core.SetMediaPaced(w, false)
+			w, finish := frontend.TrackEncodedStream(w, r, b.Playback(), s.playID)
 			defer finish()
 			httpSess.ServeHTTP(w, r)
 			return

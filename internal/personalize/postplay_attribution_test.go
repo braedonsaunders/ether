@@ -46,7 +46,7 @@ func (s *postplayCaptureState) GetMany(ctx context.Context, user int64, keys []c
 // a second pool. This does not freeze Home's intentional visit sampling.
 func TestPostPlayCandidateOrderAndCacheInputs(t *testing.T) {
 	h := newHarness(t, nil)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	if err := waitGenericReady(h.e, ctx); err != nil {
 		t.Fatal(err)

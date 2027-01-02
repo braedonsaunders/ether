@@ -303,7 +303,9 @@ export function RulesPanel({
           f === "votes" ||
           (pluginFields[f] && !hiddenPluginFields.has(pluginFields[f])),
       )
-    : ([...FIELDS, "library"] satisfies RuleField[]);
+    : libraryId === 1 || libraryId === 2
+      ? ([...FIELDS, "ownFolders", "library"] satisfies RuleField[])
+      : ([...FIELDS, "library"] satisfies RuleField[]);
   const newCondition = (): Rule =>
     pluginLibrary
       ? newBrowseCondition("year", pluginLibrary.kind)

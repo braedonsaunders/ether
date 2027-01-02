@@ -1,10 +1,13 @@
 package plextv
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/mail"
 	"net/url"
@@ -47,6 +50,61 @@ func (f Friend) DisplayName() string {
 	return f.Username
 }
 
+// Incomplete rows may identify an existing member but never grant access.
+func (f Friend) Incomplete() bool {
+	return strings.TrimSpace(f.Token) == "" || (!f.Owned && f.PlexID <= 0)
+}
+
+var errIncompleteMembership = errors.New("plextv: incomplete membership list")
+
+// A successful HTTP response may contain a maintenance page, a partial page
+// or just an empty envelope. None is evidence of a membership change.
+func membershipRows(body []byte, row string) ([]xmlNode, error) {
+	d := xml.NewDecoder(bytes.NewReader(body))
+	var root xmlNode
+	if err := d.Decode(&root); err != nil {
+		return nil, errIncompleteMembership
+	}
+	for {
+		tok, err := d.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, errIncompleteMembership
+		}
+		if _, ok := tok.(xml.Comment); ok {
+			continue
+		}
+		if data, ok := tok.(xml.CharData); !ok || len(bytes.TrimSpace(data)) != 0 {
+			return nil, errIncompleteMembership
+		}
+	}
+	name := normName(root.XMLName.Local)
+	if (name != "mediacontainer" && name != normName(row)+"s") || strings.TrimSpace(root.Text) != "" {
+		return nil, errIncompleteMembership
+	}
+	for _, a := range root.Attrs {
+		switch normName(a.Name.Local) {
+		case "size", "totalsize", "offset":
+			n, err := strconv.Atoi(a.Value)
+			want := len(root.Nodes)
+			if normName(a.Name.Local) == "offset" {
+				want = 0
+			}
+			if err != nil || n != want {
+				return nil, errIncompleteMembership
+			}
+		}
+	}
+	for _, n := range root.Nodes {
+		if normName(n.XMLName.Local) != normName(row) {
+			return nil, errIncompleteMembership
+		}
+	}
+	return root.Nodes, nil
+}
+
 // AccessTokens fetches the access tokens of every account that can use this
 // server: GET servers.plex.tv/api/v2/server/access_tokens, called with
 // the server token and the server identity. This is the call PMS makes
@@ -63,12 +121,14 @@ func (c *Client) AccessTokens(ctx context.Context, serverToken string) ([]Friend
 	if err != nil {
 		return nil, err
 	}
-	root, err := parseXMLNode(resp.body)
+	rows, err := membershipRows(resp.body, "token")
 	if err != nil {
-		return nil, fmt.Errorf("plextv: decode access tokens: %w", err)
+		return nil, err
 	}
 	var out []Friend
-	for _, n := range root.findAll("token") {
+	for i := range rows {
+		n := &rows[i]
+
 		if n.boolAttr("tokenDisabled", "disabled") {
 			continue
 		}
@@ -121,9 +181,7 @@ func (c *Client) AccessTokens(ctx context.Context, serverToken string) ([]Friend
 				f.Sections = append(f.Sections, k)
 			}
 		}
-		if f.Token == "" {
-			continue
-		}
+
 		out = append(out, f)
 	}
 	return out, nil
@@ -153,12 +211,13 @@ func (c *Client) SharedServers(ctx context.Context, ownerToken string) ([]Friend
 	if err != nil {
 		return nil, err
 	}
-	root, err := parseXMLNode(resp.body)
+	rows, err := membershipRows(resp.body, "SharedServer")
 	if err != nil {
-		return nil, fmt.Errorf("plextv: decode shared servers: %w", err)
+		return nil, err
 	}
 	var out []Friend
-	for _, n := range root.findAll("SharedServer") {
+	for i := range rows {
+		n := &rows[i]
 		f := Friend{
 			Token:    n.attr("accessToken", "token"),
 			PlexID:   n.intAttr("userID", "user_id"),
@@ -184,9 +243,7 @@ func (c *Client) SharedServers(ctx context.Context, ownerToken string) ([]Friend
 				f.Sections = append(f.Sections, k)
 			}
 		}
-		if f.Token == "" || f.PlexID == 0 {
-			continue
-		}
+		f.UUID = n.attr("uuid")
 		out = append(out, f)
 	}
 	return out, nil
@@ -1167,9 +1224,24 @@ type SharedUser struct {
 
 // Users lists the owner's friends and home users from the observed v2 API.
 func (c *Client) Users(ctx context.Context, ownerToken string) ([]SharedUser, error) {
+	return c.serverUsers(ctx, ownerToken, false)
+}
+
+func (c *Client) serverUsers(ctx context.Context, ownerToken string, corroborate bool) ([]SharedUser, error) {
 	resp, err := c.do(ctx, request{method: http.MethodGet, host: c.serversHost(), path: "/api/v2/server/users", token: ownerToken, tokenQuery: "auth_token", accept: "application/xml"})
 	if err != nil {
 		return nil, err
+	}
+	if corroborate {
+		rows, err := membershipRows(resp.body, "user")
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range rows {
+			if n.intAttr("id") <= 0 {
+				return nil, errIncompleteMembership
+			}
+		}
 	}
 	users, err := parseSharedUsers(resp.body)
 	if err != nil {
@@ -1306,7 +1378,7 @@ func (c *Client) Friends(ctx context.Context, serverToken string) ([]Friend, err
 		}
 		// An account token cannot use this endpoint. Preserve the specific
 		// error so the registrar can repair it instead of hiding it in a fallback.
-		if serverTokenRequired(err) {
+		if errors.Is(err, errIncompleteMembership) || serverTokenRequired(err) {
 			return nil, err
 		}
 		c.log.Warn("access_tokens.xml failed, trying shared_servers", "err", err)
@@ -1322,22 +1394,26 @@ func (c *Client) Friends(ctx context.Context, serverToken string) ([]Friend, err
 		unresolved, hasProfiles := false, false
 		byToken := make(map[string]int, len(friends))
 		for i, f := range friends {
-			byToken[f.Token] = i
+			if f.Token != "" {
+				byToken[f.Token] = i
+			}
 			hasProfiles = hasProfiles || f.PlexID != 0
 			unresolved = unresolved || (!f.Owned && f.PlexID == 0)
 		}
-		if unresolved || !hasProfiles {
+		if len(friends) > 0 && (unresolved || !hasProfiles) {
 			legacy, err := c.SharedServers(ctx, serverToken)
-			if err != nil {
-				// Do not apply an incomplete membership snapshot. SyncFriends
-				// removes previously authorized viewers missing from its input.
+			// An unresolved device on an otherwise identified list cannot
+			// veto the whole observation when legacy enrichment is unavailable.
+			if err != nil && (!hasProfiles || ctx.Err() != nil) {
 				return nil, err
 			}
 			for _, f := range legacy {
 				i, ok := byToken[f.Token]
 				if !ok {
-					if !hasProfiles {
-						byToken[f.Token] = len(friends)
+					if !hasProfiles || f.Token == "" || f.PlexID <= 0 {
+						if f.Token != "" {
+							byToken[f.Token] = len(friends)
+						}
 						friends = append(friends, f)
 					}
 					continue
@@ -1368,7 +1444,20 @@ func (c *Client) Friends(ctx context.Context, serverToken string) ([]Friend, err
 			}
 		}
 	}
-	users, uerr := c.Users(ctx, serverToken)
+	// The server-scoped Users response corroborates an empty share list.
+	// A user still reported by that endpoint is protected, never admitted
+	// solely on the strength of an enrichment row.
+	empty := len(friends) == 0
+	users, uerr := c.serverUsers(ctx, serverToken, empty)
+	if empty {
+		if uerr != nil {
+			return nil, errIncompleteMembership
+		}
+		friends = make([]Friend, 0, len(users))
+		for _, u := range users {
+			friends = append(friends, Friend{PlexID: u.PlexID, UUID: u.UUID, Username: u.Username, Email: u.Email})
+		}
+	}
 	if uerr != nil {
 		c.log.Debug("users enrichment failed", "err", uerr)
 		return friends, nil
@@ -1391,6 +1480,9 @@ func (c *Client) Friends(ctx context.Context, serverToken string) ([]Friend, err
 	}
 	for i := range friends {
 		f := &friends[i]
+		if !f.Owned && (f.PlexID <= 0 || strings.TrimSpace(f.Token) == "") {
+			continue
+		}
 		u, ok := byID[f.PlexID]
 		if !ok && f.Username != "" {
 			u, ok = byName[strings.ToLower(f.Username)]

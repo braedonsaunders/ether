@@ -48,7 +48,7 @@ func (c *Client) classifyResponseRefusal(ctx context.Context, resp *http.Respons
 		if ae.Budget || throttled {
 			return c.recordRateLimit(ctx, retry, &ae)
 		}
-		return &ae
+		return c.noteRefusal(ctx, resp, &ae)
 	}
 	if throttled {
 		return c.recordRateLimit(ctx, retry, &APIError{
@@ -58,7 +58,17 @@ func (c *Client) classifyResponseRefusal(ctx context.Context, resp *http.Respons
 	if resp.StatusCode != http.StatusOK {
 		ae := apiError(resp.StatusCode, resp.Status).(*APIError)
 		ae.HTTPStatus = resp.StatusCode
-		return ae
+		return c.noteRefusal(ctx, resp, ae)
 	}
 	return parseErr
+}
+
+// noteRefusal tells whether ae turns the account away, and returns it.
+func (c *Client) noteRefusal(ctx context.Context, resp *http.Response, ae *APIError) error {
+	if c.accountRefused(ae, resp) {
+		c.noteAccountRefused(ctx, ae)
+	} else {
+		c.noteAccountUndecided(ctx)
+	}
+	return ae
 }

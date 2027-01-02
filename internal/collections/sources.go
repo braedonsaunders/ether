@@ -818,6 +818,9 @@ func (s *Service) searchExact(ctx context.Context, r extRef) (core.RatingKey, bo
 			continue
 		}
 		for _, it := range res.Results {
+			if s.api.hidden(ctx, it, kind) {
+				continue
+			}
 			name := firstNonEmpty(it.Title, it.Name)
 			orig := firstNonEmpty(it.OriginalTitle, it.OriginalName)
 			if normName(name) != want && normName(orig) != want {

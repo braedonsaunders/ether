@@ -122,14 +122,22 @@ func TestKeptFilmsInCinemas(t *testing.T) {
 		}
 	}
 
-	hash := strings.Repeat("cd", 20)
-	if _, err := a.vault.Put(ctx, vault.PutRequest{Release: core.Release{ID: "own", IndexerID: "idx", Protocol: core.ProtocolTorrent, Name: "Glass.Orchard." + now.Format("2006") + ".1080p.WEB-DL.H264-GRP", InfoHash: hash, Size: 5 << 30},
-		Torrent: &vault.Torrent{InfoHash: hash, Files: []vault.TorrentFile{{Path: "Glass.Orchard.mkv", Size: 5 << 30}}}}); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := a.resolver.StoredForKeep(ctx, title, "1080p")
-	if err != nil || !slices.ContainsFunc(rows, func(r core.Release) bool { return r.TorrentInfoHash() == hash }) {
-		t.Errorf("own library: %+v, %v", rows, err)
+	// The library's own copy counts once the film is out at home. Alone, and with nobody
+	// knowing since when it is there, it doesn't show that a film in cinemas is.
+	for key, name := range map[core.RatingKey]string{shown: "Morning.Ferry", undated: "Glass.Orchard"} {
+		hash := strings.Repeat(map[core.RatingKey]string{shown: "ab", undated: "cd"}[key], 20)
+		if _, err := a.vault.Put(ctx, vault.PutRequest{Release: core.Release{ID: name, IndexerID: "idx", Protocol: core.ProtocolTorrent, Name: name + "." + now.Format("2006") + ".1080p.WEB-DL.H264-GRP", InfoHash: hash, Size: 5 << 30},
+			Torrent: &vault.Torrent{InfoHash: hash, Files: []vault.TorrentFile{{Path: name + ".mkv", Size: 5 << 30}}}}); err != nil {
+			t.Fatal(err)
+		}
+		title, err := a.keptTitle(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := a.resolver.StoredForKeep(ctx, title, "1080p")
+		if has := slices.ContainsFunc(rows, func(r core.Release) bool { return r.TorrentInfoHash() == hash }); err != nil || has != (key == shown) {
+			t.Errorf("own library, %s: %+v, %v", name, rows, err)
+		}
 	}
 	if len(index.searches) != 0 {
 		t.Errorf("searched %v", index.searches)

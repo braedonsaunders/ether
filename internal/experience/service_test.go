@@ -126,6 +126,10 @@ func TestLocalMovieDetailReadsFlagsAfterAdmission(t *testing.T) {
 		!detail.UserData.IsFavorite || !detail.UserData.IsNotInterested || !detail.UserData.InWatchlist {
 		t.Fatalf("detail = %+v, error = %v", detail, err)
 	}
+	request := core.WithTitleAdmissions(ctx)
+	if _, err := s.StoredItem(request, req); err != nil || !core.TitleAdmitted(request, viewer, movie.Key) {
+		t.Errorf("a stored read did not note that the title may start: %v", err)
+	}
 	readErr = errors.New("membership database unavailable")
 	if _, err := s.Item(ctx, req); !errors.Is(err, readErr) {
 		t.Fatalf("detail error = %v, want %v", err, readErr)

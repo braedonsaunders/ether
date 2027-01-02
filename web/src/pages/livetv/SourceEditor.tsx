@@ -518,9 +518,12 @@ export function SourceEditor({
       let saved = await tv.saveSource(body, pending, progressId);
       if (playlistFile) saved = await tv.uploadSource(saved.id, "playlist", playlistFile);
       if (guideFile) saved = await tv.uploadSource(saved.id, "guide", guideFile);
-      toast.success(source ? t("Source re-imported") : t("Source imported"), {
-        description: t("Channel numbers, mappings and access rules are kept."),
-      });
+      // Settings alone are saved at once, without asking the provider.
+      if (source && saved.updatedAt === source.updatedAt) toast.success(t("Settings saved"));
+      else
+        toast.success(source ? t("Source re-imported") : t("Source imported"), {
+          description: t("Channel numbers, mappings and access rules are kept."),
+        });
       await onSaved(saved);
     } catch (e) {
       setError(sourceImportError(e, Boolean(source)));

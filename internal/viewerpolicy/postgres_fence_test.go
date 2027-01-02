@@ -16,7 +16,7 @@ func TestPostgresFenceBlocksPolicyWriter(t *testing.T) {
 		t.Skip("PostgreSQL required")
 	}
 	db.SetMaxOpenConns(4)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	if _, err := db.ExecContext(ctx, `INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at) VALUES(71,'title','fixture',0)`); err != nil {
 		t.Fatal(err)
@@ -89,7 +89,7 @@ func TestPostgresEpochPublishesOnlyEffectiveChangesAtCommit(t *testing.T) {
 		t.Skip("PostgreSQL required")
 	}
 	db.SetMaxOpenConns(4)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	if _, err := db.ExecContext(ctx, `INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at) VALUES(71,'title','fixture',0)`); err != nil {
 		t.Fatal(err)
@@ -137,7 +137,7 @@ func TestPostgresPolicyMarkersAllowOverlappingRepeatableRead(t *testing.T) {
 	if store.DialectOf(db) != store.Postgres {
 		t.Skip("PostgreSQL required")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 
 	read := func() int64 {

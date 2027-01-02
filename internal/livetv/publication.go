@@ -16,6 +16,14 @@ import (
 // App names are publication identities, not protocol behavior switches.
 var Apps = []string{"plex", "jellyfin", "emby", "silo", "xtream", "m3u", "vela"}
 
+// Existing sessions still enforce app, viewer and programme permissions.
+// A cosmetic heading edit only removes the row from new selections.
+type playingChannelKey struct{}
+
+func headingHidden(ctx context.Context, c Channel) bool {
+	return c.Tidy != nil && c.Tidy.Heading && ctx.Value(playingChannelKey{}) != c.ID
+}
+
 // publishedTo decides whether channel c is published to the request's Live TV
 // app surface (core.LiveApp(ctx)).
 //
@@ -28,6 +36,21 @@ var Apps = []string{"plex", "jellyfin", "emby", "silo", "xtream", "m3u", "vela"}
 //     ShownApps and therefore inherit their group's Apps rule automatically.
 //  4. Default -> true (channels appear in every app unless hidden).
 func (s *Service) publishedTo(ctx context.Context, c Channel) bool {
+	// Admission uses the raw row and never waits for a lineup build.
+	// Only a potential heading needs a policy check. It needs no siblings.
+	if !c.labelChecked && c.Tidy == nil && s.tidyActive.Load() && tidyEligible(c) && !ownerNamed(c) && isHeadingLabel(c.displayName()) && ctx.Value(playingChannelKey{}) != c.ID {
+		p, err := readTidyPolicy(ctx, s.o.DB)
+		if err != nil {
+			return false
+		}
+		plan, err := s.compileTidy(ctx, p)
+		if err != nil || !p.Keep[c.ID] && plan.covers(targetFromChannel(c)) {
+			return false
+		}
+	}
+	if headingHidden(ctx, c) {
+		return false
+	}
 	app := core.LiveApp(ctx)
 	if app == "" {
 		return true

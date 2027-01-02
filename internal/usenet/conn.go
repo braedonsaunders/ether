@@ -620,6 +620,7 @@ func (c *Conn) Stat(ctx context.Context, messageID string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	core.NoteProviderAnswer(ctx)
 	return c.statReply(id, code, msg)
 }
 
@@ -692,6 +693,7 @@ func (c *Conn) StatMany(ctx context.Context, messageIDs []string) (map[string]bo
 			c.broken = true
 			return out, fmt.Errorf("nntp: STAT pipeline reply %d/%d: %w", i+1, len(ids), end(readErr))
 		}
+		core.NoteProviderAnswer(ctx)
 		present, replyErr := c.statReply(ids[i], code, msg)
 		if replyErr != nil {
 			c.broken = true
@@ -771,6 +773,37 @@ func (c *Conn) Broken() bool { return c.broken }
 // RemoteIP returns the remote IP address of the underlying TCP connection, if known.
 func (c *Conn) RemoteIP() netip.Addr { return c.remoteIP }
 
+// Only the ID field after the article number identifies a 222 reply.
+// Free text can contain addresses and brackets too. A case change is
+// harmless for a complete body, but only an exact echo permits a prefix.
+func (c *Conn) bodyEcho(id, msg string) (bool, error) {
+	number := true
+	for field := range strings.FieldsSeq(msg) {
+		if number {
+			for i := range len(field) {
+				if field[i] < '0' || field[i] > '9' {
+					return false, nil
+				}
+			}
+			number = false
+			continue
+		}
+		if field[0] != '<' || field[len(field)-1] != '>' || !strings.Contains(field, "@") ||
+			strings.ContainsAny(field[1:len(field)-1], "<>") {
+			return false, nil
+		}
+		if field == id {
+			return true, nil
+		}
+		if strings.EqualFold(field, id) {
+			return false, nil
+		}
+		c.broken = true
+		return false, errors.New("nntp: BODY reply message ID mismatch")
+	}
+	return false, nil
+}
+
 // Body issues BODY and returns a reader over the dot-unstuffed body. The
 // reader must be closed (which drains any unread remainder) before the
 // connection is used again.
@@ -808,7 +841,12 @@ func (c *Conn) body(ctx context.Context, messageID string, abandoned, canDrain f
 		}
 		return nil, &ProtocolError{Cmd: "BODY", Code: code, Msg: msg}
 	}
+	// A read of the 222 may have brought in body bytes too. Charge
+	// those bytes even when the connection has to be discarded.
 	c.bodyStarted = true
+	if _, err := c.bodyEcho(id, msg); err != nil {
+		return nil, end(err)
+	}
 	c.bodyInput.start(c.r.Buffered(), abandoned, canDrain)
 	c.inBody = true
 	return &BodyReader{c: c, end: end}, nil

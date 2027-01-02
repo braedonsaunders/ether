@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -454,7 +455,7 @@ func (c *Catalog) calendarHomeReleases(ctx context.Context, entries []ScheduleEn
 // CalendarCollectionMovies reads the date window via the catalogue index
 // and a bounded taste sample via the collection membership index.
 func (c *Catalog) CalendarCollectionMovies(ctx context.Context, id int64, from, until time.Time, tasteLimit int) ([]core.RatingKey, error) {
-	rows, err := c.db.QueryContext(ctx, `WITH taste_seeds AS (
+	return rowset.Values[core.RatingKey](c.db.QueryContext(ctx, `WITH taste_seeds AS (
 			SELECT DISTINCT m.key FROM collections_members m
 			WHERE m.spec_id=? AND m.shared=1 AND m.key>=? AND m.key<?
 			AND NOT EXISTS (SELECT 1 FROM collections_members x WHERE x.spec_id=m.spec_id AND x.key=m.key AND x.shared=0 LIMIT 1 OFFSET 0)
@@ -467,18 +468,5 @@ func (c *Catalog) CalendarCollectionMovies(ctx context.Context, id int64, from, 
 			AND t.released_ts>=? AND t.released_ts<?
 			AND EXISTS (SELECT 1 FROM collections_members m WHERE m.spec_id=? AND m.key=t.key AND m.shared=1 LIMIT 1 OFFSET 0)
 			AND NOT EXISTS (SELECT 1 FROM collections_members m WHERE m.spec_id=? AND m.key=t.key AND m.shared=0 LIMIT 1 OFFSET 0)
-			`, id, core.MovieKey(0), core.ShowKey(0), tasteLimit, from.Unix(), until.Unix(), id, id)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var keys []core.RatingKey
-	for rows.Next() {
-		var key core.RatingKey
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
-		}
-		keys = append(keys, key)
-	}
-	return keys, rows.Err()
+			`, id, core.MovieKey(0), core.ShowKey(0), tasteLimit, from.Unix(), until.Unix(), id, id))
 }

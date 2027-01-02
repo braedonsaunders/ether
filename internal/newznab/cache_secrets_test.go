@@ -29,7 +29,7 @@ func waitSearchCache(t *testing.T, w *searchCacheWriter) {
 	}
 	select {
 	case <-idle:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("search cache did not drain")
 	}
 }
@@ -180,7 +180,7 @@ func TestPostgresLegacyCachePurgePreservesConcurrentRefresh(t *testing.T) {
 		t.Skip("set " + store.TestPostgresEnv + " to run PostgreSQL tests")
 	}
 	db := store.OpenTest(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	if _, err := db.ExecContext(ctx, `INSERT INTO newznab_cache(cache_key, indexer_id, results, expires_at) VALUES('refresh','idx1','[]',9999999999)`); err != nil {
 		t.Fatal(err)

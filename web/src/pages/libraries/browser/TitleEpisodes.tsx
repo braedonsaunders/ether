@@ -30,9 +30,14 @@ import {
 /** Aired, airing today, upcoming, or not yet dated — judged in the browser's day. */
 type EpisodeState = "aired" | "today" | "upcoming" | "unannounced";
 
-export function episodeState(e: Pick<ScheduleEpisode, "airDate">, today: string): EpisodeState {
-  if (!e.airDate) return "unannounced";
+export function episodeState(
+  e: Pick<ScheduleEpisode, "airDate" | "ownFile">,
+  today: string,
+): EpisodeState {
   if (e.airDate === today) return "today";
+  // An episode your own file plays is out, whatever the schedule says.
+  if (e.ownFile) return "aired";
+  if (!e.airDate) return "unannounced";
   return e.airDate < today ? "aired" : "upcoming";
 }
 

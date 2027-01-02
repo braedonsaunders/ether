@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"maps"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -1043,29 +1044,203 @@ func splitEventID(id string) (string, string, string) {
 
 func (rc *readCtx) liveTables(ctx context.Context, src screendoc.Source) (any, error) {
 	feed, _ := src.Args["feed"].(string)
-	league := rc.b.text(src.Args, "league")
+	reqLeague := rc.b.text(src.Args, "league")
+	prefer := rc.b.text(src.Args, "prefer")
 	hub := rc.s.hubDeps()
 	if hub == nil {
 		return nil, core.ErrNotAvailable
 	}
-	tables, err := hub.Standings(ctx, rc.viewer, rc.t.plugin.pluginID, feed, league)
-	if err != nil && !errors.Is(err, core.ErrNotFound) {
-		return nil, err
-	}
+	pluginID := rc.t.plugin.pluginID
 	kind := rc.entityKind(feed)
-	out := make([]TableView, 0, len(tables))
-	for _, t := range tables {
-		out = append(out, tableView(t, rc.favs, rc.t.plugin.pluginID, feed, kind))
+	todayLeagues, todayEvents, slateErr := rc.todayLeagues(ctx, feed)
+	if slateErr != nil && !errors.Is(slateErr, errPartialEvents) {
+		todayLeagues = nil
+		todayEvents = nil
 	}
-	res := map[string]any{"tables": out}
-	if league != "" {
-		if lg, ok := rc.leagueByID(ctx, feed, league); ok {
-			res["league"] = map[string]string{"id": lg.ID, "name": lg.Name, "label": lg.Label}
-		} else {
-			res["league"] = map[string]string{"id": league, "name": strings.ToUpper(league), "label": strings.ToUpper(league)}
+	favIDs := rc.favs.localIDs(pluginID, feed, kind)
+	if len(favIDs) > 100 {
+		favIDs = favIDs[:100]
+	}
+	var favRows []core.LiveEventEntity
+	if len(favIDs) > 0 {
+		favRows, _ = hub.Entities(ctx, rc.viewer, EntityQuery{PluginID: pluginID, Feed: feed, Kind: kind, IDs: favIDs})
+	}
+	fav := func(ev core.LiveEvent) bool { return rc.favs.matchesEvent(pluginID, feed, kind, ev) }
+	sortedToday := slices.Clone(todayEvents)
+	sort.SliceStable(sortedToday, func(i, j int) bool { return featuredBefore(sortedToday[i], sortedToday[j], fav) })
+
+	leagueMeta := make(map[string]LeagueView, len(todayLeagues))
+	for _, lg := range todayLeagues {
+		if id := strings.ToLower(strings.TrimSpace(lg.ID)); id != "" {
+			leagueMeta[id] = lg
 		}
 	}
-	return res, nil
+	seen := make(map[string]bool, len(todayLeagues)+len(favRows))
+	var leagues []LeagueView
+	addLeague := func(id string, fallback LeagueView) {
+		id = strings.TrimSpace(id)
+		low := strings.ToLower(id)
+		if id == "" || seen[low] {
+			return
+		}
+		seen[low] = true
+		if meta, ok := leagueMeta[low]; ok {
+			leagues = append(leagues, meta)
+		} else if fallback.ID != "" {
+			leagues = append(leagues, fallback)
+		} else {
+			leagues = append(leagues, LeagueView{ID: id, Name: strings.ToUpper(id), Label: strings.ToUpper(id)})
+		}
+	}
+	for _, ev := range sortedToday {
+		if ev.Status.State == core.LiveEventStateIn {
+			addLeague(ev.League.ID, league(ev.League))
+		}
+	}
+	for _, lg := range todayLeagues {
+		addLeague(lg.ID, lg)
+	}
+	for _, e := range favRows {
+		addLeague(e.League, LeagueView{})
+	}
+
+	explicit := reqLeague
+	if explicit == "" {
+		explicit = prefer
+	}
+	var (
+		tables   []core.LiveEventTable
+		opening  string
+		firstErr error
+	)
+	if explicit != "" {
+		var err error
+		tables, err = hub.Standings(ctx, rc.viewer, pluginID, feed, explicit)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			return nil, err
+		}
+		opening = explicit
+	} else {
+		var candidates []string
+		seenCand := map[string]bool{}
+		addCand := func(id string) {
+			id = strings.TrimSpace(id)
+			low := strings.ToLower(id)
+			if id == "" || seenCand[low] || len(candidates) >= 5 {
+				return
+			}
+			seenCand[low] = true
+			candidates = append(candidates, id)
+		}
+		for _, ev := range sortedToday {
+			if ev.Status.State == core.LiveEventStateIn && fav(ev) {
+				addCand(ev.League.ID)
+			}
+		}
+		for _, ev := range sortedToday {
+			if fav(ev) {
+				addCand(ev.League.ID)
+			}
+		}
+		for _, e := range favRows {
+			addCand(e.League)
+		}
+		for _, ev := range sortedToday {
+			if ev.Status.State == core.LiveEventStateIn {
+				addCand(ev.League.ID)
+			}
+		}
+		if len(candidates) > 0 {
+			type probeResult struct {
+				idx    int
+				tables []core.LiveEventTable
+				err    error
+			}
+			probeCtx, cancel := context.WithCancel(ctx)
+			ch := make(chan probeResult, len(candidates))
+			var wg sync.WaitGroup
+			for i, cand := range candidates {
+				wg.Add(1)
+				go func(idx int, lg string) {
+					defer wg.Done()
+					t, err := hub.Standings(probeCtx, rc.viewer, pluginID, feed, lg)
+					ch <- probeResult{idx: idx, tables: t, err: err}
+				}(i, cand)
+			}
+			results := make([]probeResult, len(candidates))
+			done := make([]bool, len(candidates))
+			next := 0
+			for range candidates {
+				r := <-ch
+				results[r.idx] = r
+				done[r.idx] = true
+				for next < len(candidates) && done[next] {
+					cur := results[next]
+					if cur.err != nil {
+						if !errors.Is(cur.err, core.ErrNotFound) && firstErr == nil {
+							firstErr = cur.err
+						}
+						next++
+						continue
+					}
+					if len(cur.tables) > 0 {
+						tables = cur.tables
+						opening = candidates[next]
+						break
+					}
+					next++
+				}
+				if len(tables) > 0 {
+					break
+				}
+			}
+			cancel()
+			wg.Wait()
+		}
+		if len(tables) == 0 {
+			t, err := hub.Standings(ctx, rc.viewer, pluginID, feed, "")
+			if err != nil {
+				if !errors.Is(err, core.ErrNotFound) && firstErr == nil {
+					firstErr = err
+				}
+			} else if len(t) > 0 {
+				tables = t
+			}
+		}
+		if len(tables) == 0 && firstErr != nil {
+			return nil, firstErr
+		}
+	}
+
+	out := make([]TableView, 0, len(tables))
+	for _, t := range tables {
+		out = append(out, tableView(t, rc.favs, pluginID, feed, kind))
+	}
+	if leagues == nil {
+		leagues = []LeagueView{}
+	}
+	res := map[string]any{
+		"tables":  out,
+		"leagues": rc.signLeagues(leagues),
+		"opening": opening,
+	}
+	if opening != "" {
+		found := false
+		for _, lg := range leagues {
+			if strings.EqualFold(lg.ID, opening) {
+				res["league"] = map[string]string{"id": lg.ID, "name": lg.Name, "label": lg.Label}
+				found = true
+				break
+			}
+		}
+		if !found {
+			res["league"] = map[string]string{"id": opening, "name": strings.ToUpper(opening), "label": strings.ToUpper(opening)}
+		}
+	}
+	if !errors.Is(slateErr, errPartialEvents) {
+		slateErr = nil
+	}
+	return res, slateErr
 }
 
 // todayLeagues lists the leagues on the feed's slate today, in first-seen
@@ -1087,19 +1262,6 @@ func (rc *readCtx) todayLeagues(ctx context.Context, feed string) ([]LeagueView,
 		out = append(out, league(ev.League))
 	}
 	return out, raw, err
-}
-
-func (rc *readCtx) leagueByID(ctx context.Context, feed, id string) (LeagueView, bool) {
-	leagues, _, err := rc.todayLeagues(ctx, feed)
-	if err != nil && !errors.Is(err, errPartialEvents) {
-		return LeagueView{}, false
-	}
-	for _, l := range leagues {
-		if strings.EqualFold(l.ID, id) {
-			return l, true
-		}
-	}
-	return LeagueView{}, false
 }
 
 func (rc *readCtx) liveLeagues(ctx context.Context, src screendoc.Source) (any, error) {

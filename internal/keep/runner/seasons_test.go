@@ -261,6 +261,10 @@ func TestShowUpdatesBesideSeasons(t *testing.T) {
 	if len(asked) != 0 {
 		t.Fatal("asked with Keep off")
 	}
+	// The jobs' loop puts the season in line, perhaps before the loop of the seasons
+	// asks for one, and a season that is due goes first. None is searched until the
+	// show was asked for.
+	src.known.Store(false)
 	h.off.Store(false)
 	h.s.Changed(t.Context())
 	select {
@@ -271,12 +275,20 @@ func TestShowUpdatesBesideSeasons(t *testing.T) {
 	case <-time.After(hang):
 		t.Fatal("no refresh")
 	}
+	if src.searches.Load() != 0 {
+		t.Error("searched while an older server is there")
+	}
+	src.known.Store(true)
+	h.s.Changed(t.Context())
 	select {
 	case <-src.begun:
 	case <-time.After(hang):
 		t.Fatal("no search")
 	}
 	must(0, h.s.LookAt(t.Context(), core.ShowKey(1)))
+	for len(h.waits) > 0 { // the sleeps before the search
+		<-h.waits
+	}
 	close(src.hold)
 	for src.sleeps() != 5*time.Second {
 	}

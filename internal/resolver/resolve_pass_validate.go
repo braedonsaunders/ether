@@ -38,9 +38,12 @@ func (pass *resolvePass) prepareCandidates() passAnswer {
 
 	// A viewer's Auto Play lets an already healthy equivalent source win
 	// without a fresh grace on top of the time discovery already spent.
-	if playbackSearch(pass.ctx) && core.IsAutoVersionSelector(pass.req.Prefer) && !pass.req.PreferredOnly &&
+	if core.IsAutoVersionSelector(pass.req.Prefer) && !pass.req.PreferredOnly &&
 		pass.pin == nil && pass.titleChoice == nil && pass.showChoice == nil {
-		pass.ctx = withEquivalentGrace(pass.ctx, pass.early.firstArrival())
+		pass.ctx = context.WithValue(pass.ctx, unpinnedAutoKey{}, true)
+		if playbackSearch(pass.ctx) {
+			pass.ctx = withEquivalentGrace(pass.ctx, pass.early.firstArrival())
+		}
 	}
 	if core.IsAutoVersionSelector(pass.req.Prefer) {
 		rankAutoVideoCopy(pass.candidates)
@@ -57,6 +60,7 @@ func (pass *resolvePass) prepareCandidates() passAnswer {
 	}
 	keepAudioFallbacksLast(pass.candidates)
 	favorSourceSize(pass.candidates)
+	pass.candidates = pass.oneGamble(pass.candidates)
 	if pass.shareWarmPick && !pass.warming && playbackSearch(pass.ctx) && pass.titleChoice == nil && pass.pin == nil && pass.showChoice == nil &&
 		!pass.forgotten && !pass.retryLibrary && !channelAvailabilityCheck(pass.ctx) && !pass.config.OptimisticStart {
 		if res := s.reuseWarmPick(pass.ctx, pass.warmKey, pass.candidates, pass.inconclusive, &pass.trace, pass.profileIdentity); res != nil {
@@ -142,7 +146,7 @@ func (pass *resolvePass) tryOptimisticStart() passAnswer {
 			pass.lead = append(pass.lead, m)
 			if permanentGrabFailure(err) {
 				s.recordFailedValidation(pass.ctx, m.rel, validation{err: err})
-			} else if !permanentFailure(err) && !errors.Is(err, core.ErrReleaseIdentity) {
+			} else if !permanentFailure(err) && !skipCandidate(err) {
 				if errors.Is(err, core.ErrBudgetExhausted) {
 					pass.optimisticErr = errors.Join(pass.optimisticErr, err)
 				} else if !errors.Is(pass.optimisticErr, core.ErrBudgetExhausted) {
@@ -163,11 +167,7 @@ func (pass *resolvePass) hedgeRescue() passAnswer {
 	// better was on offer, here or in a release this failover excludes)
 	// waits until everything comparable, a rescue search included, has
 	// failed. Then it plays, and the trace says why.
-	referenceExclude := pass.req.Exclude
-	if len(pass.req.SetAsideSlow) > 0 {
-		referenceExclude = append(slices.Clone(pass.req.Exclude), pass.req.SetAsideSlow...)
-	}
-	pass.reference = s.referenceHeight(pass.candidates, referenceExclude)
+	pass.reference = s.referenceHeight(pass.candidates, pass.req.Exclude)
 	if errors.Is(pass.optimisticErr, core.ErrBudgetExhausted) {
 		pass.budgetErr = pass.optimisticErr
 		pass.optimisticErr = nil
@@ -206,6 +206,15 @@ func (pass *resolvePass) hedgeRescue() passAnswer {
 		}(pass.search, slices.Clone(pass.results), pass.skipLiveRescue(rescueCtx, pass.search, slices.Clone(pass.searchedRows)))
 	}
 	return nextStage
+}
+
+// oneGamble arranges what this pass is about to check. A pin or a viewer's
+// own choice for the title or the show is no gamble to arrange.
+func (pass *resolvePass) oneGamble(cands []candidate) []candidate {
+	if pass.pin != nil || pass.titleChoice != nil || pass.showChoice != nil {
+		return cands
+	}
+	return pass.s.arrangeOneGamble(pass.ctx, pass.req, cands, &pass.trace)
 }
 
 // checkPrimary checks candidates of comparable quality until one plays,
@@ -261,6 +270,7 @@ func (pass *resolvePass) checkPrimary() passAnswer {
 		rankAutoVideoCopy(batch)
 		keepAudioFallbacksLast(batch)
 		favorSourceSize(batch)
+		batch = pass.oneGamble(batch)
 		batch = groupRepostCandidates(batch)
 		pass.trace.SourcePreparationDuration += time.Since(at)
 		pass.candidates = append(pass.candidates, batch...)
@@ -346,6 +356,7 @@ func (pass *resolvePass) checkRescue() passAnswer {
 			rankAutoVideoCopy(rescueCands)
 			keepAudioFallbacksLast(rescueCands)
 			favorSourceSize(rescueCands)
+			rescueCands = pass.oneGamble(rescueCands)
 			rescueCands = groupRepostCandidates(rescueCands, pass.pinID, pass.req.Prefer)
 			pass.trace.SourcePreparationDuration += time.Since(at)
 			var rescueDowngrades []candidate

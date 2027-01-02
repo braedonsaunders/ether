@@ -36,7 +36,7 @@ import {
 } from "./ConnectionHub";
 import { usableAddresses } from "./reachability";
 import { PublishedAddressesDrawer } from "./PublishedAddressesDrawer";
-import { VelaPortDrawer } from "./VelaPortDrawer";
+import { DedicatedPortDrawer } from "../../components/DedicatedPortDrawer";
 
 type FrontendInfo = HubFrontendInfo;
 
@@ -861,7 +861,7 @@ function ProtocolSettings({
         />
         {(id === "jellyfin" || id === "emby") && <APIKeysSection id={id} />}
         {id === "vela" ? (
-          <VelaPortDrawer
+          <DedicatedPortDrawer
             open={velaPortDrawerOpen}
             onClose={() => setVelaPortDrawerOpen(false)}
             port={velaSavedPort}

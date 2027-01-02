@@ -112,6 +112,62 @@ func TestHedgeStalledLiveFetchWinsOnOtherProvider(t *testing.T) {
 	}
 }
 
+// An article of the near read-ahead that will arrive after the player reads it
+// is asked for once more: of another provider, or over another connection of
+// the only one, but never of an account paid by the gigabyte.
+func TestALateArticleOfTheNearReadAheadIsAskedForOnceMore(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		late, only, metered bool
+		again               int // requests beside the one that creeps
+	}{
+		{name: "late", late: true, again: 1},
+		{name: "in time"},
+		{name: "late, one provider", late: true, only: true, again: 1},
+		{name: "late, the other is paid by the gigabyte", late: true, metered: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := randData(1, 200_000)
+			a, b, pa, pb := twoTiers(t, "a@x", want, 1, 4)
+			var bodies atomic.Int32
+			a.SetFault(func(cmd, _ string) nntptest.Fault {
+				if cmd == "BODY" && bodies.Add(1) == 1 {
+					return nntptest.Fault{BodyDelay: time.Hour}
+				}
+				return nntptest.Fault{}
+			})
+			pb.Metered = tc.metered
+			providers := []config.UsenetProvider{pa, pb}
+			if tc.only {
+				pa.Connections = 4
+				providers = []config.UsenetProvider{pa}
+			}
+			f := newFetcher(t, providers, Options{IdleReadTimeout: 2 * time.Hour})
+			fastHedge(f, 10*time.Millisecond)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			asked := 0
+			ctx = core.WithUsenetLate(ctx, func() bool {
+				if asked++; asked > 5 && tc.again == 0 {
+					cancel()
+				}
+				return tc.late
+			})
+			got, err := f.Body(ctx, "a@x", nil, core.PriorityReadahead)
+			if tc.again == 0 {
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("got %d bytes, %v", len(got), err)
+				}
+			} else if err != nil || !bytes.Equal(got, want) {
+				t.Errorf("got %d bytes, %v", len(got), err)
+			}
+			if n := a.BodyRequests("a@x") + b.BodyRequests("a@x") - 1; n != tc.again {
+				t.Errorf("asked for %d times more, want %d", n, tc.again)
+			}
+		})
+	}
+}
+
 // With one provider, the hedge uses a fresh connection of the same pool
 // while it has spare slots.
 func TestHedgeSingleProviderFreshConnection(t *testing.T) {
@@ -222,14 +278,14 @@ func TestHedgeGlobalCap(t *testing.T) {
 
 func TestHedgeAdmissionBounds(t *testing.T) {
 	h := newLiveHedger()
-	if !h.admit("x", 2) || h.admit("x", 2) {
+	if !h.admit("x", 2, false, nil) || h.admit("x", 2, false, nil) {
 		t.Fatal("a second hedge for one article was admitted")
 	}
-	if !h.admit("y", 2) || h.admit("z", 2) {
+	if !h.admit("y", 2, false, nil) || h.admit("z", 2, false, nil) {
 		t.Fatal("global cap not enforced")
 	}
-	h.release("x")
-	if !h.admit("z", 2) {
+	h.release("x", false)
+	if !h.admit("z", 2, false, nil) {
 		t.Fatal("released capacity not reusable")
 	}
 }

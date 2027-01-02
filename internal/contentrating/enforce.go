@@ -72,6 +72,21 @@ func OverrideLabelsForLevel(lvl Level) []string {
 	return overrideQualifiedByLevel[lvl]
 }
 
+// USKeys are the American film and television ratings of a level in lower case
+// without separators: "nc17", "x", "tvx", "ao".
+func USKeys(level Level) []string { return usKeys[level] }
+
+var usKeys = func() map[Level][]string {
+	out := map[Level][]string{}
+	for label, level := range index["US"] {
+		out[level] = append(out[level], strings.ToLower(label))
+	}
+	for level := range out {
+		sort.Strings(out[level])
+	}
+	return out
+}()
+
 func normalizeCountryCode(country string) string {
 	c := strings.ToUpper(strings.TrimSpace(country))
 	if c == "UK" {

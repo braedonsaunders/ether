@@ -458,7 +458,7 @@ func (s *Service) paintInfoLabel(dst *image.RGBA, l *DesignLayers, genre string,
 	}
 	if v.Kind == "ratingBar" && v.Bar != nil && score > 0 && slices.Contains(v.Fields, "rating") {
 		if v.Bar.Edge {
-			paintEdgeBar(dst, v, score)
+			paintEdgeBar(dst, v, score, float64(b.Dx())/500)
 		} else {
 			paintScoreBar(dst, v, score)
 		}
@@ -716,10 +716,10 @@ func (s *Service) paintBarLine(dst, under *image.RGBA, l *DesignLayers, art *art
 
 // paintEdgeBar draws the score as a strip across the poster: a dark track
 // with a light lip, the fill and, from the threshold up, a glow behind both.
-func paintEdgeBar(dst *image.RGBA, v *InfoLine, score int) {
+// k is a pixel of the 500 by 750 poster the strip is measured on.
+func paintEdgeBar(dst *image.RGBA, v *InfoLine, score int, k float64) {
 	b := dst.Bounds()
 	W := float64(b.Dx())
-	k := W / 500
 	score = min(100, max(0, score))
 	h := max(6, int(math.Round(14*k)))
 	y1 := b.Max.Y - int(math.Round(v.Bar.Bottom*float64(b.Dy())))

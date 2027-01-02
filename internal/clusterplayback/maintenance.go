@@ -36,6 +36,7 @@ type maintenanceCandidate struct {
 	fence              placement.Fence
 	epoch, deadline    int64
 	coordinatorPresent bool
+	holder, holderBoot string
 	routePresent       bool
 	displacedRecord    string
 }
@@ -107,13 +108,14 @@ func (r *Runtime) placementPage(ctx context.Context, mode maintenanceMode, after
 			OR EXISTS (SELECT 1 FROM placement_targets w WHERE w.node=p.node AND w.boot<>p.boot)
 		)) OR ((t.generation IS NULL OR t.generation<p.generation) AND ` + missingCoordinator + ` AND (
 			EXISTS (SELECT 1 FROM cluster_nodes n WHERE n.id=p.controller AND n.incarnation<>p.controller_boot)
+			OR EXISTS (SELECT 1 FROM placement_removed_targets m WHERE m.node=p.controller AND m.boot=p.controller_boot)
 			OR EXISTS (SELECT 1 FROM clusterplayback_unpublished u WHERE u.session=p.session AND u.generation=p.generation)
 		)))`
 		args = append(args, local...)
 	}
 	args = append(args, limit)
 	rows, err := r.o.DB.QueryContext(ctx, `SELECT p.session,p.generation,p.controller,p.controller_boot,p.node,p.boot,
-		COALESCE(c.epoch,0),COALESCE(c.deadline,0),COALESCE(`+currentCoordinator+`,FALSE),COALESCE(`+currentRoute+`,FALSE)
+		COALESCE(c.epoch,0),COALESCE(c.deadline,0),COALESCE(c.node,''),COALESCE(c.boot,''),COALESCE(`+currentCoordinator+`,FALSE),COALESCE(`+currentRoute+`,FALSE)
 		FROM placement_sessions p
 		LEFT JOIN clusterplayback_coordinators c ON c.session=p.session
 		LEFT JOIN clusterplayback_routes t ON t.session=p.session
@@ -127,7 +129,7 @@ func (r *Runtime) placementPage(ctx context.Context, mode maintenanceMode, after
 		var candidate maintenanceCandidate
 		f := &candidate.fence
 		if err := rows.Scan(&f.Session, &f.Generation, &f.Controller.ID, &f.Controller.Boot, &f.Target.NodeID, &f.Target.Boot,
-			&candidate.epoch, &candidate.deadline, &candidate.coordinatorPresent, &candidate.routePresent); err != nil {
+			&candidate.epoch, &candidate.deadline, &candidate.holder, &candidate.holderBoot, &candidate.coordinatorPresent, &candidate.routePresent); err != nil {
 			return nil, err
 		}
 		page = append(page, candidate)

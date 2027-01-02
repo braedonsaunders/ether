@@ -27,33 +27,26 @@ import (
 // for each of them, with the answer they got. Whether a request is open, since when, and
 // when it was answered last, follows from its people alone (settleRequests).
 const (
-	requestStep      = 55
-	requestIndexStep = 56
 	// AsksOpen is how many titles a person can ask for at a time.
 	AsksOpen = 10
 	// MaxRequestWord bounds what is said with a no.
 	MaxRequestWord = 280
 )
 
-// RequestStep is the version of Keep's schema every server has to know before a request
-// is answered with yes.
-const RequestStep = requestIndexStep
-
-func init() {
-	// Of a request: revision is raised with every change of its people. opened_at is
-	// since when it is open, 0 if it is not, and answered_at when somebody last got an
-	// answer. news is since when it is news for whoever can answer, 0 once it was seen
-	// (requestsAsk).
-	//
-	// Of a person: via is how they asked (Asked.Via). wish is how much of a show they
-	// asked for, empty for a film. word is what was said with a no. told is when they
-	// were told of the answer, 0 if they were not.
-	//
-	// keep_ask_lists are the watchlists that ask for what their viewers add, and
-	// keep_ask_titles what became of their titles, with the columns of keep_lists and
-	// keep_list_titles. They are no rows of those: a server that knows no requests would
-	// keep what is on them.
-	store.Register("keep", requestStep, `
+// Of a request: revision is raised with every change of its people. opened_at is
+// since when it is open, 0 if it is not, and answered_at when somebody last got an
+// answer. news is since when it is news for whoever can answer, 0 once it was seen
+// (requestsAsk).
+//
+// Of a person: via is how they asked (Asked.Via). wish is how much of a show they
+// asked for, empty for a film. word is what was said with a no. told is when they
+// were told of the answer, 0 if they were not.
+//
+// keep_ask_lists are the watchlists that ask for what their viewers add, and
+// keep_ask_titles what became of their titles, with the columns of keep_lists and
+// keep_list_titles. They are no rows of those: a server that knows no requests would
+// keep what is on them.
+const requestTables = `
 CREATE TABLE keep_requests(
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  title_key INTEGER NOT NULL UNIQUE,
@@ -97,15 +90,15 @@ CREATE TABLE keep_ask_titles(
  after_at BIGINT NOT NULL DEFAULT 0,
  PRIMARY KEY(list_id,title_key)
 );
-`)
-	store.Register("keep", requestIndexStep, `
 CREATE INDEX keep_requests_open ON keep_requests(opened_at,id) WHERE opened_at>0;
 CREATE INDEX keep_requests_answered ON keep_requests(answered_at,id) WHERE answered_at>0;
 CREATE INDEX keep_request_people_viewer ON keep_request_people(viewer_id,state);
 CREATE INDEX keep_ask_titles_waiting ON keep_ask_titles(list_id,place) WHERE state='waiting';
 CREATE INDEX keep_ask_titles_after ON keep_ask_titles(after_at) WHERE after_at>0;
 CREATE INDEX keep_ask_titles_key ON keep_ask_titles(title_key);
-`)
+`
+
+func init() {
 	// The lock comes before the first row, and one purge and one merge have both tables.
 	// Whether a watchlist asks is chosen for one viewer, not for whom they become.
 	tables := []string{"keep_ask_lists", "keep_request_people"}
@@ -201,7 +194,7 @@ func (s *Store) requestsReady(ctx context.Context) error {
 	if err := s.listsReady(ctx); err != nil {
 		return err
 	}
-	ok, err := s.applied(ctx, "keep", requestStep, requestIndexStep, versionStep)
+	ok, err := s.applied(ctx, "keep", SchemaStep)
 	if err == nil && !ok {
 		err = ErrPending
 	}

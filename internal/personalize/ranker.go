@@ -85,7 +85,7 @@ func (o *RankerOptions) defaults(refreshEvery time.Duration) {
 	def(&o.MinExamples, 2000)
 	def(&o.MinPositives, 30)
 	if o.Retention <= 0 {
-		o.Retention = 60 * 24 * time.Hour
+		o.Retention = featuresKept
 	}
 	if o.TrainEvery == 0 {
 		o.TrainEvery = 6 * time.Hour
@@ -677,7 +677,7 @@ func (e *Engine) RankerInsight(ctx context.Context) (core.RankerInsight, error) 
 	if e.rk == nil {
 		return out, nil
 	}
-	outcomes, err := readRankOutcomes(ctx, e.rk.db)
+	outcomes, err := readRankOutcomes(askedFor(ctx), e.rk.db)
 	if err != nil {
 		return out, err
 	}

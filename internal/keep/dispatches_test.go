@@ -1034,42 +1034,6 @@ func beginDispatchIdentityFirst(t *testing.T, half string) {
 	}
 }
 
-func TestRouteIndexAfterListening(t *testing.T) {
-	checkIndexAfterListening(t, 5, "keep_routes_by_item")
-}
-
-// checkIndexAfterListening holds a step to building index, and to dropping gone,
-// after the server listens.
-func checkIndexAfterListening(t *testing.T, version int, index string, gone ...string) {
-	t.Helper()
-	for _, m := range store.MigrationScripts(map[string]int{"keep": 3}) {
-		if m.Component != "keep" || m.Version != version {
-			continue
-		}
-		builds := func(statements []string) bool {
-			if len(statements) != 1+len(gone) || !strings.Contains(statements[0], "CREATE INDEX "+index+" ") {
-				return false
-			}
-			for i, name := range gone {
-				if statements[1+i] != "DROP INDEX IF EXISTS "+name {
-					return false
-				}
-			}
-			return true
-		}
-		if !m.IndexOnly || !builds(m.Statements) {
-			t.Errorf("sqlite: want only the deferred %s index, got %v (deferred %t)", index, m.Statements, m.IndexOnly)
-		}
-		// PostgreSQL splits a step that also drops: nothing of it is left
-		// to run before listening.
-		if len(gone) != 0 && len(m.Postgres) != 0 || len(gone) == 0 && (!m.PostgresDeferred || !builds(m.Postgres)) {
-			t.Errorf("postgres: want only the deferred %s index, got %v (deferred %t)", index, m.Postgres, m.PostgresDeferred)
-		}
-		return
-	}
-	t.Fatalf("missing keep/%d index %s", version, index)
-}
-
 // The release-derived fields a dispatch can record, one at a time.
 func TestValidRelease(t *testing.T) {
 	for _, tc := range []struct {

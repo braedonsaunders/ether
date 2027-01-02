@@ -1,19 +1,19 @@
+import { PhoneFilters, PhoneSort } from "../../components/PhoneFilters";
 import { ConsoleAvatar } from "../../components/ConsoleImage";
-import { Button, EmptyState, Input, Select, Skeleton, cn, toast } from "@braedonsaunders/appkit-ui";
-import { useState } from "react";
 import {
-  ArrowDown,
-  ArrowUp,
-  MonitorSmartphone,
-  Plus,
-  RefreshCw,
-  Search,
-  SlidersHorizontal,
-  Users,
-} from "lucide-react";
+  Button,
+  Checkbox,
+  EmptyState,
+  Input,
+  Select,
+  Skeleton,
+  cn,
+  toast,
+} from "@braedonsaunders/appkit-ui";
+import { useEffect, useState } from "react";
+import { MonitorSmartphone, Plus, RefreshCw, Search, SlidersHorizontal, Users } from "lucide-react";
 import { Navigate, useNavigate } from "react-router-dom";
 import { useAppOptional } from "../../app-context";
-import { Drawer } from "../../components/Drawer";
 import { ErrorPanel } from "../../components/feedback";
 import { DomainPage } from "../../components/layout";
 import { PagedTable, type PagedTableSort } from "../../components/PagedTable";
@@ -34,6 +34,7 @@ import { useAsync, useMediaQuery } from "../../lib/hooks";
 import type { EtherUser } from "../../lib/types";
 import { pagedTableLabels } from "../../i18n/appkit-labels";
 import { isActiveViewer, isPlexSource, KidBadge, LifecycleBadges, lifecycleOf } from "./lifecycle";
+import { BulkViewerBar } from "./BulkViewers";
 import { ViewerGroups } from "./ViewerGroups";
 import { AddViewerDrawer } from "./ManageViewers";
 import { ImportPlexViewersDrawer } from "./ImportPlexViewersDrawer";
@@ -43,6 +44,9 @@ import Admins from "./Administrators";
 import { WatchlistAlerts } from "./sections/WatchlistDefaults";
 import "../../components/paged-table-toolbar.css";
 import "./people.css";
+
+/** The viewers checked on the People list, for the actions in the page header. */
+type Selection = { viewers: Viewer[]; clear: () => void; reload: () => void };
 
 type PeopleFilter = "all" | "active" | "paused" | "plex";
 
@@ -82,6 +86,7 @@ export default function ViewersList({ tab = "people" }: { tab?: ViewersTab }) {
   const [syncing, setSyncing] = useState(false);
   const [importing, setImporting] = useState(false);
   const [version, setVersion] = useState(0);
+  const [selection, setSelection] = useState<Selection | null>(null);
   const syncPlex = async () => {
     setSyncing(true);
     try {
@@ -135,7 +140,13 @@ export default function ViewersList({ tab = "people" }: { tab?: ViewersTab }) {
       active={tab === "access" && !hasAccess ? "people" : tab}
       tabHref={tabHref}
       actions={
-        tab === "people" ? (
+        tab === "people" && selection ? (
+          <BulkViewerBar
+            selected={selection.viewers}
+            onClear={selection.clear}
+            onChange={selection.reload}
+          />
+        ) : tab === "people" ? (
           <ResponsiveActions
             primary={
               <Button size="sm" onClick={() => setAdding(true)}>
@@ -154,7 +165,7 @@ export default function ViewersList({ tab = "people" }: { tab?: ViewersTab }) {
     >
       {tab === "people" && (
         <>
-          <People key={version} />
+          <People key={version} onSelection={setSelection} />
           <AddViewerDrawer
             open={adding}
             onClose={() => setAdding(false)}
@@ -196,7 +207,7 @@ function limitsSummary(u: EtherUser | undefined): string {
 
 const DEFAULT_PEOPLE_SORT: PagedTableSort = { key: "name", dir: "asc" };
 
-function People() {
+function People({ onSelection }: { onSelection: (selection: Selection | null) => void }) {
   const isPhone = useMediaQuery("(max-width: 767px)");
   const navigate = useNavigate();
   const plexConnected = useAppOptional()?.boot.plexEnabled !== false;
@@ -207,6 +218,10 @@ function People() {
   const state = useAsync(() => loadViewers(true), []);
   // Limits come from the user records; the list still works without them.
   const users = useAsync(() => api.users().catch(() => [] as EtherUser[]), []);
+  // Bulk actions are the owner's, on a screen wide enough for the checkboxes.
+  const administrator = Boolean(useAppOptional()?.boot.admins);
+  const canSelect = !isPhone && !administrator;
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
   const byId = new Map((users.data ?? []).map((u) => [u.id, u]));
   const viewers = state.data ?? [];
   const isPaused = (v: Viewer) => lifecycleOf(v).paused;
@@ -236,6 +251,31 @@ function People() {
         ]
       : []),
   ];
+  const selectable = filtered.filter((v) => !v.isOwner);
+  const selected = viewers.filter((v) => selectedIds.has(v.id));
+  const allSelected = selectable.length > 0 && selectable.every((v) => selectedIds.has(v.id));
+  const toggle = (id: number) =>
+    setSelectedIds((ids) => {
+      const next = new Set(ids);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+  const toggleAll = () =>
+    setSelectedIds(allSelected ? new Set() : new Set(selectable.map((v) => v.id)));
+  const reload = () => {
+    void state.reload();
+    void users.reload();
+  };
+  useEffect(() => {
+    onSelection(
+      canSelect && selected.length > 0
+        ? { viewers: selected, clear: () => setSelectedIds(new Set()), reload }
+        : null,
+    );
+    // The selection only changes with the checked viewers and the loaded list.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canSelect, selectedIds, state.data]);
+  useEffect(() => () => onSelection(null), [onSelection]);
   const phoneFilterActive =
     status !== "active" ||
     sort?.key !== DEFAULT_PEOPLE_SORT.key ||
@@ -280,32 +320,14 @@ function People() {
               {t("Filter")}
             </Button>
           </div>
-          <Drawer
+          <PhoneFilters
             open={filterOpen}
             onClose={() => setFilterOpen(false)}
-            size="sm"
-            title={t("Filters")}
-            footer={
-              <div className="flex items-center justify-between gap-2">
-                {phoneFilterActive ? (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => {
-                      setStatus("active");
-                      setSort(DEFAULT_PEOPLE_SORT);
-                    }}
-                  >
-                    {t("Reset")}
-                  </Button>
-                ) : (
-                  <span />
-                )}
-                <Button size="sm" onClick={() => setFilterOpen(false)}>
-                  {t("Done")}
-                </Button>
-              </div>
-            }
+            active={phoneFilterActive}
+            onReset={() => {
+              setStatus("active");
+              setSort(DEFAULT_PEOPLE_SORT);
+            }}
           >
             <div className="space-y-4">
               <label className="block space-y-1.5">
@@ -323,48 +345,14 @@ function People() {
                   ))}
                 </Select>
               </label>
-              <div className="space-y-1.5">
-                <span className="text-xs font-medium text-fg-muted">{t("Sort by")}</span>
-                <div className="flex items-center gap-2">
-                  <Select
-                    aria-label={t("Sort by")}
-                    className="h-10 min-w-0 flex-1 text-sm"
-                    value={sort?.key ?? DEFAULT_PEOPLE_SORT.key}
-                    onChange={(e) =>
-                      setSort({
-                        key: e.target.value,
-                        dir: sort?.dir ?? DEFAULT_PEOPLE_SORT.dir,
-                      })
-                    }
-                  >
-                    <option value="name">{t("Viewer")}</option>
-                    <option value="active">{t("Last active")}</option>
-                    <option value="plays">{t("Plays · 30d")}</option>
-                    <option value="hours">{t("Hours · 30d")}</option>
-                  </Select>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="icon"
-                    className="size-10 shrink-0"
-                    aria-label={t("Sort direction")}
-                    onClick={() =>
-                      setSort((current) => ({
-                        key: current?.key ?? DEFAULT_PEOPLE_SORT.key,
-                        dir: (current?.dir ?? DEFAULT_PEOPLE_SORT.dir) === "asc" ? "desc" : "asc",
-                      }))
-                    }
-                  >
-                    {(sort?.dir ?? DEFAULT_PEOPLE_SORT.dir) === "asc" ? (
-                      <ArrowUp size={15} />
-                    ) : (
-                      <ArrowDown size={15} />
-                    )}
-                  </Button>
-                </div>
-              </div>
+              <PhoneSort sort={sort} setSort={setSort} fallback={DEFAULT_PEOPLE_SORT}>
+                <option value="name">{t("Viewer")}</option>
+                <option value="active">{t("Last active")}</option>
+                <option value="plays">{t("Plays · 30d")}</option>
+                <option value="hours">{t("Hours · 30d")}</option>
+              </PhoneSort>
             </div>
-          </Drawer>
+          </PhoneFilters>
         </>
       ) : (
         <div
@@ -420,6 +408,32 @@ function People() {
             }
             labels={pagedTableLabels({ searchPlaceholder: t("Search viewers…") })}
             columns={[
+              ...(canSelect
+                ? [
+                    {
+                      key: "select",
+                      header: (
+                        <Checkbox
+                          aria-label={t("Select every viewer in this list")}
+                          checked={allSelected}
+                          disabled={selectable.length === 0}
+                          onChange={toggleAll}
+                        />
+                      ),
+                      mobileRole: "hide" as const,
+                      cell: (v: Viewer) =>
+                        v.isOwner ? null : (
+                          <Checkbox
+                            aria-label={t("Select {name}", { name: viewerName(v) })}
+                            checked={selectedIds.has(v.id)}
+                            onChange={() => toggle(v.id)}
+                            // Ticking the box doesn't open the viewer like the row does.
+                            onClick={(e) => e.stopPropagation()}
+                          />
+                        ),
+                    },
+                  ]
+                : []),
               {
                 key: "name",
                 header: t("Viewer"),

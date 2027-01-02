@@ -161,6 +161,12 @@ func (s *Server) beginPluginShelfRows(ctx context.Context, pr *Request, sec Sect
 	if ownerOpen {
 		readKey += "/open"
 	}
+	// An observed read may omit shelves while their index builds. Keep
+	// both in-flight and landed reads separate. Only complete results
+	// are published to the shared last-good snapshot below.
+	if frontend.HomePageWorkObserved(ctx) {
+		readKey += "/observed"
+	}
 	// The next Home build can reuse a detached read's rows or error.
 	if known && buildingHomeScreen(ctx) {
 		if landed := s.landedPluginShelfRead(readKey); landed != nil &&
@@ -225,6 +231,10 @@ func (s *Server) beginPluginShelfRows(ctx context.Context, pr *Request, sec Sect
 			if read.err != nil && canFallback && valid() &&
 				pluginShelfErrorStatus(read.err) == http.StatusServiceUnavailable {
 				s.log.Warn("using last plugin shelf rows", "section", sec.ID, "err", read.err)
+				return useSnapshot(), true, nil
+			}
+			// Half a row does not take the place of the whole one, however quick it was.
+			if read.err == nil && (read.partial || read.result.ScanTruncated) && canFallback && valid() {
 				return useSnapshot(), true, nil
 			}
 			return finishedPluginShelfRows(ctx, read)

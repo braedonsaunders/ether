@@ -66,11 +66,6 @@ func TestLastPlayedResolutionGuards(t *testing.T) {
 			cfg.Resolver.SourcePreference = "usenet"
 			h.m.SetConfig(cfg)
 		}},
-		{name: "open failure recorded", setup: func(h *harness) {
-			h.m.mu.Lock()
-			h.m.openFailures = map[core.RatingKey]map[string]bool{movieKey: {"r1": true}}
-			h.m.mu.Unlock()
-		}},
 		{name: "blocked", setup: func(h *harness) { h.resolver.MarkBad(context.Background(), "r1", "owner block") }},
 		// A prefer-only original-audio rule never rejects the release, but a
 		// play chosen under another catalogue language must rank again.
@@ -107,7 +102,7 @@ func TestLastPlayedResolutionGuards(t *testing.T) {
 			}
 			title := *h.catalog.titles[movieKey]
 			title.Language = "en"
-			got := h.m.lastPlayedResolution(context.Background(), owner.ID, &title, profile, caps)
+			got := h.m.lastPlayedResolution(context.Background(), owner, &title, profile, caps)
 			if (got != nil) != tc.want {
 				t.Fatalf("lastPlayedResolution = %+v, want accepted=%v", got, tc.want)
 			}

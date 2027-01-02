@@ -73,12 +73,12 @@ func (c *Cache) lockPool(ctx context.Context) (func(), error) {
 		}
 	}
 	c.poolMu.Lock()
-	if !c.options.Shared {
-		return c.poolMu.Unlock, nil
-	}
 	if c.isClosed() {
 		c.poolMu.Unlock()
 		return nil, ErrClosed
+	}
+	if !c.options.Shared {
+		return c.poolMu.Unlock, nil
 	}
 	f := c.allocationFile
 	fresh := false

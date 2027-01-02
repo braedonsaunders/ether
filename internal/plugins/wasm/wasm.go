@@ -1,12 +1,15 @@
 package wasm
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -59,6 +62,40 @@ var ErrMalformedResponse = errors.New("malformed plugin response")
 // request for the guest (e.g. a body that is not valid JSON). The guest
 // never ran, so it is not a plugin crash.
 var ErrRequestEncode = errors.New("host could not encode the plugin request")
+
+// ErrRequestTooDeep is wrapped, with ErrRequestEncode, when a request body
+// nests further than maxBodyDepth.
+var ErrRequestTooDeep = errors.New("request body nested too deeply")
+
+// maxBodyDepth bounds how far a JSON request body may nest. The guest's parser
+// recurses: a few thousand levels end the instance with a trap nothing in the
+// guest can catch. Real requests stay below a few dozen.
+const maxBodyDepth = 512
+
+// tooDeep reports whether a body that starts as JSON nests past maxBodyDepth.
+func tooDeep(raw []byte) bool {
+	raw = bytes.TrimLeft(bytes.TrimPrefix(raw, []byte("\ufeff")), " \t\r\n")
+	if len(raw) == 0 || raw[0] != '[' && raw[0] != '{' {
+		return false
+	}
+	depth, quoted := 0, false
+	for i := 0; i < len(raw); i++ {
+		switch c := raw[i]; {
+		case quoted && c == '\\':
+			i++
+		case c == '"':
+			quoted = !quoted
+		case quoted:
+		case c == '[' || c == '{':
+			if depth++; depth > maxBodyDepth {
+				return true
+			}
+		case c == ']' || c == '}':
+			depth--
+		}
+	}
+	return false
+}
 
 // Error is the error type returned by Plugin calls. It carries the Outcome so
 // WS7's health loop can read the status, trap flag and cost from one value.
@@ -186,7 +223,7 @@ var DefaultCosts = map[string]int64{
 	"kinds.playlists": 20, "kinds.playlist": 20, "kinds.playlistCreate": 50, "kinds.playlistUpdate": 50, "kinds.playlistDelete": 20, "kinds.expand": 50, "kinds.search": 50,
 	"sources.resolve": 100, "cache.put": 50, "cache.open": 20, "cache.delete": 10, "frontend.streamURL": 5, "frontend.artURL": 5, "frontend.reportPlayback": 5,
 	"frontend.quickConnect.initiate": 20, "frontend.quickConnect.poll": 20, "frontend.exchangeCode": 20,
-	"folders.matchNFO": 20, "folders.frame": 20, "folders.hashStart": 20, "folders.hashPoll": 20, "folders.hashCancel": 20, "folders.hash": 20, "folders.roots": 20, "folders.list": 20, "folders.stat": 20, "events.publish": 20, "notify.owner": 20, "settings.get": 5, "calendar.active": 1,
+	"folders.matchNFO": 20, "folders.frame": 20, "folders.hashStart": 20, "folders.hashPoll": 20, "folders.hashCancel": 20, "folders.hash": 20, "folders.roots": 20, "folders.list": 20, "folders.stat": 20, "livetv.sources": 20, "livetv.channels": 50, "events.publish": 20, "notify.owner": 20, "settings.get": 5, "calendar.active": 1,
 	"ai.complete": 200, "media.probe": 100, "media.identifyListing": 100, "screens.invalidate": 10, "screens.putRecords": 20,
 }
 
@@ -878,6 +915,53 @@ type pool struct {
 	retry   time.Duration
 	retryAt time.Time
 	clock   func() time.Time
+	// idleAge, when set, is how long an instance the pool can do without
+	// stays (trim). since is when each idle one was returned.
+	idleAge time.Duration
+	since   map[instance]time.Time
+	sweep   *time.Timer // pending sweepIdle at sweepAt, nil when nothing can go
+	sweepAt time.Time
+	// settled took the plugin's settings last, at configured. The others may
+	// never have seen them, so trim keeps it. An edit reaches the plugin
+	// before it is stored, so trim replaces nothing soon after one. prepare
+	// gives a replacement the stored settings; current reports whether they
+	// are still the latest.
+	settled    instance
+	configured time.Time
+	prepare    func(context.Context, instance) (current func() bool, err error)
+	// A replacement signs in at the plugin's service again. replaced is when one was
+	// last tried, and after one whose settings were refused none is tried until the
+	// owner saves them again.
+	replaced time.Time
+	refused  bool
+	// stopped ends a replacement that is being prepared when the pool closes.
+	stopped context.Context
+	stop    context.CancelFunc
+}
+
+// configurePath is the call that hands a plugin its settings.
+const configurePath = "/ether/configure"
+
+const (
+	// poolIdleAge covers the pause between a plugin's regular refreshes, so
+	// an instance they keep busy is not built again for each of them.
+	poolIdleAge = 10 * time.Minute
+	// grownBytes is how much an instance must have grown to be replaced.
+	grownBytes = 16 << 20
+	// replaceRest is the time between two sign-ins that nobody asked for: with the
+	// one at the start at most four a day.
+	replaceRest = 6 * time.Hour
+)
+
+// memoryInstance is an instance that reports its guest memory. That memory
+// only grows: a single large answer keeps it at its peak until it closes.
+type memoryInstance interface {
+	instance
+	// noteMemory records growth since the last call. The caller holds the
+	// pool's lock and no call runs in the instance.
+	noteMemory(now time.Time)
+	// grownSince is when the instance last grew, false if it hardly did.
+	grownSince() (time.Time, bool)
 }
 
 func newPool(size int, makeFn func(context.Context) (instance, error)) *pool {
@@ -1076,6 +1160,7 @@ func (p *pool) getInternal(ctx context.Context, route string, track, priority, n
 		in := p.idle[n]
 		p.idle[n] = nil
 		p.idle = p.idle[:n]
+		delete(p.since, in)
 		leaseID := p.acquireLeaseLocked(route, track)
 		p.mu.Unlock()
 		return in, leaseID, nil
@@ -1175,6 +1260,9 @@ func (p *pool) putLease(in instance, leaseID uint64, healthy bool) {
 	p.releaseLeaseLocked(leaseID)
 	if !healthy {
 		p.live--
+		if p.settled == in {
+			p.settled = nil
+		}
 		needRefill := p.warm || p.hasWaitersLocked()
 		if needRefill {
 			p.refillLocked()
@@ -1209,11 +1297,167 @@ func (p *pool) adoptLocked(in instance) (closeInst bool) {
 		}
 		if len(p.idle) < p.size {
 			p.idle = append(p.idle, in)
+			if p.idleAge > 0 {
+				if p.since == nil {
+					p.since = make(map[instance]time.Time, p.size)
+				}
+				p.since[in] = p.now()
+				if m, ok := in.(memoryInstance); ok {
+					m.noteMemory(p.now())
+				}
+				p.armSweepLocked()
+			}
 			return false
 		}
 	}
 	p.live--
 	return true
+}
+
+func (p *pool) armSweepLocked() {
+	if p.done {
+		return
+	}
+	now := p.now()
+	wait := p.idleAge / 2
+	if len(p.idle) < 2 {
+		if _, grown := p.grownLocked(); !grown || p.refused {
+			return
+		}
+		wait = max(wait, p.replaceableLocked().Sub(now))
+	}
+	at := now.Add(wait)
+	switch {
+	case p.sweep == nil:
+		p.sweep, p.sweepAt = time.AfterFunc(wait, p.sweepIdle), at
+	case at.Before(p.sweepAt):
+		p.sweep.Reset(wait)
+		p.sweepAt = at
+	}
+}
+
+// replaceableLocked is when a grown instance may be replaced: a while after the
+// plugin's last sign-in, whoever made it, and after the last try.
+func (p *pool) replaceableLocked() time.Time {
+	last := p.configured
+	if p.replaced.After(last) {
+		last = p.replaced
+	}
+	if last.IsZero() {
+		return last
+	}
+	return last.Add(replaceRest)
+}
+
+// configuring notes a settings call; settle names the instance that took it.
+func (p *pool) configuring() {
+	p.mu.Lock()
+	p.configured = p.now()
+	p.mu.Unlock()
+}
+
+func (p *pool) settle(in instance) {
+	p.mu.Lock()
+	p.settled, p.configured, p.refused = in, p.now(), false
+	p.mu.Unlock()
+}
+
+func (p *pool) sweepIdle() {
+	p.mu.Lock()
+	p.sweep = nil
+	p.mu.Unlock()
+	p.trim()
+	p.mu.Lock()
+	p.armSweepLocked()
+	p.mu.Unlock()
+}
+
+// grownLocked is an idle instance that grew much, if any.
+func (p *pool) grownLocked() (instance, bool) {
+	for _, in := range p.idle {
+		if m, ok := in.(memoryInstance); ok {
+			if _, grown := m.grownSince(); grown {
+				return in, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// trim gives back the memory of idle instances. It closes those beyond the
+// first that nothing borrowed for idleAge, and replaces one that grew much
+// and has not grown again since. The replacement is built and given the
+// plugin's settings first, so the next call finds a ready instance. That can
+// mean a sign-in, so it is done rarely (replaceRest).
+func (p *pool) trim() {
+	p.mu.Lock()
+	now := p.now()
+	var closing []instance
+	// Instances return to the end and are lent from there.
+	for i := 0; !p.done && i < len(p.idle) && len(p.idle) > 1; {
+		in := p.idle[i]
+		if in == p.settled || now.Sub(p.since[in]) < p.idleAge {
+			i++
+			continue
+		}
+		p.idle = slices.Delete(p.idle, i, i+1)
+		delete(p.since, in)
+		p.live--
+		closing = append(closing, in)
+	}
+	var grown instance
+	configured := p.configured
+	may := !p.done && !p.refused && !now.Before(p.replaceableLocked())
+	for _, in := range p.idle {
+		if m, ok := in.(memoryInstance); ok && may {
+			if at, much := m.grownSince(); much && now.Sub(at) >= p.idleAge {
+				grown = in
+				p.replaced = now
+				break
+			}
+		}
+	}
+	if p.stopped == nil {
+		p.stopped, p.stop = context.WithCancel(context.Background())
+	}
+	stopped := p.stopped
+	p.mu.Unlock()
+	for _, in := range closing {
+		in.closeInstance()
+	}
+	if grown == nil {
+		return
+	}
+	fresh, err := p.runMakeFn(stopped)
+	if err != nil {
+		return // the grown one goes on; tried again after the rest
+	}
+	current := func() bool { return true }
+	if p.prepare != nil {
+		if current, err = p.prepare(stopped, fresh); err != nil {
+			fresh.closeInstance()
+			p.mu.Lock()
+			p.refused = p.configured.Equal(configured) // not when the owner saved meanwhile
+			p.mu.Unlock()
+			return
+		}
+	}
+	p.mu.Lock()
+	n := slices.Index(p.idle, grown)
+	if n < 0 || p.done || !p.configured.Equal(configured) || !current() {
+		// Lent, closed or given new settings meanwhile.
+		p.mu.Unlock()
+		fresh.closeInstance()
+		return
+	}
+	p.idle[n] = fresh
+	delete(p.since, grown)
+	p.since[fresh] = now
+	if p.settled == grown {
+		p.settled = fresh
+	}
+	p.mu.Unlock()
+	grown.closeInstance()
 }
 
 // fill builds instances synchronously until the pool is full or a build
@@ -1285,7 +1529,13 @@ func (p *pool) close() {
 	}
 	p.done = true
 	toClose := p.idle
-	p.idle = nil
+	p.idle, p.since, p.settled = nil, nil, nil
+	if p.sweep != nil {
+		p.sweep.Stop()
+	}
+	if p.stop != nil {
+		p.stop()
+	}
 	p.live -= len(toClose)
 	waiters := append(p.prioWaiters, p.normWaiters...)
 	p.prioWaiters = nil
@@ -1347,6 +1597,7 @@ type Plugin struct {
 	jobVersion       uint64 // Owned by the single background lease.
 	keepSettings     func(context.Context, bool) (Request, error)
 	keepAccept       func(Response) error
+	callContext      func(context.Context) context.Context
 	settingsVersion  atomic.Uint64
 	keepVersion      uint64 // owned by the single Keep service lease
 	hot              *pool
@@ -1391,6 +1642,8 @@ func (p *Plugin) initPools(makeSvc, makeHot func(context.Context) (instance, err
 	p.keepHot.retry = keepHotRetry
 	p.svc = newPool(p.lim.PoolSize, makeSvc)
 	p.svc.onExhaustion = p.logPoolExhaustion
+	p.svc.idleAge = poolIdleAge
+	p.svc.prepare = p.configureReplacement
 	p.hot = newWarmPool(p.lim.PoolSize, makeHot)
 }
 
@@ -1446,6 +1699,30 @@ func (p *Plugin) configureIsolated(ctx context.Context, in instance, current *ui
 	}
 	*current = version
 	return nil
+}
+
+// SetCallContext installs what the host adds to the context of its own calls,
+// such as the owner's network route, for calls the pool makes by itself.
+func (p *Plugin) SetCallContext(with func(context.Context) context.Context) { p.callContext = with }
+
+// configureReplacement gives an instance built to replace another one the
+// plugin's settings, as the host does once after it opens the plugin.
+func (p *Plugin) configureReplacement(ctx context.Context, in instance) (current func() bool, err error) {
+	if p.callContext != nil {
+		ctx = p.callContext(ctx)
+	}
+	var version uint64
+	if err := p.configureIsolated(ctx, in, &version); err != nil {
+		return nil, err
+	}
+	if js, ok := in.(*jsInstance); ok {
+		if js.pendingJobs {
+			return nil, pendingInitJobsError()
+		}
+		js.built = js.rt.Mem().Size() // large settings are not growth
+		js.peak = js.built
+	}
+	return func() bool { return p.settingsVersion.Load() == version }, nil
 }
 
 // ID and Version identify the plugin for memo keys and logs.
@@ -1562,6 +1839,13 @@ func (p *Plugin) acquireLane(ctx context.Context, lane chan struct{}, noWait boo
 	}
 }
 
+// logTrap says once, where an owner looks for errors, that a guest instance
+// crashed. The request's path and body stay out: they can carry credentials.
+func (p *Plugin) logTrap(message string) {
+	message, _, _ = strings.Cut(message, "\n")
+	p.eng.logger.Error("wasm: plugin instance crashed", "plugin", p.id, "err", message)
+}
+
 // CallDetailed is Call plus the Outcome (units, duration, trap flag).
 func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, out Outcome, callRetErr error) {
 	keep := core.KeepWork(ctx)
@@ -1593,6 +1877,16 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 	if !p.caps.Handle {
 		out.Status = StatusError
 		return Response{}, out, &Error{Status: StatusError, Message: "plugin does not export handle"}
+	}
+	body := []byte(req.Body)
+	if len(body) == 0 {
+		// Body is left out when Go does not read the bytes as JSON, which is
+		// also so past its own depth limit. The guest still gets them.
+		body, _ = base64.StdEncoding.DecodeString(req.BodyBase64)
+	}
+	if tooDeep(body) {
+		out.Status = StatusError
+		return Response{}, out, &Error{Status: StatusError, Message: ErrRequestTooDeep.Error(), Err: fmt.Errorf("%w: %w", ErrRequestEncode, ErrRequestTooDeep)}
 	}
 	reqJSON, err := json.Marshal(req)
 	if err != nil {
@@ -1732,6 +2026,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 			out.Status = StatusError
 			out.Trap = true
 			callRetErr = &Error{Status: StatusError, Message: fmt.Sprintf("plugin call panic: %v", r), Trap: true}
+			p.logTrap(callRetErr.Error())
 		}
 		svc.putLease(in, leaseID, healthy)
 	}()
@@ -1747,6 +2042,10 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 	cs.mu.Lock()
 	cs.last = time.Now()
 	cs.mu.Unlock()
+	configure := svc == p.svc && req.Path == configurePath
+	if configure {
+		svc.configuring()
+	}
 	respJSON, callErr := in.handle(callCtx, cs, reqJSON)
 	out.Units = cs.finishUnits()
 	healthy = callErr == nil || !callErr.Trap
@@ -1755,6 +2054,10 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 	}
 	if callErr != nil {
 		out.Status, out.Trap = callErr.Status, callErr.Trap
+		// A deadline or a caller who left also end an instance; those are not crashes.
+		if callErr.Trap && callErr.Status == StatusError && callCtx.Err() == nil {
+			p.logTrap(callErr.Message)
+		}
 		return Response{}, out, callErr
 	}
 	cs.mu.Lock()
@@ -1774,6 +2077,9 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 	}
 	if resp.Status == 0 {
 		resp.Status = 200
+	}
+	if configure && healthy && (p.keepAccept == nil || p.keepAccept(resp) == nil) {
+		svc.settle(in)
 	}
 	return resp, out, nil
 }

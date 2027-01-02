@@ -728,7 +728,7 @@ func TestFreshEpisodeShortCooloffAndReResolveWhenUploaded(t *testing.T) {
 	// Release lands at 10:00 PM (90 minutes later — well inside the 6h/24h old cooloff,
 	// past the 3-minute fresh-release cooloff).
 	clock.add(90 * time.Minute)
-	idx.releases = []core.Release{rel("bb25", "Big.Brother.S28E25.1080p.WEB-DL.H264-GRP", 1800)}
+	idx.releases = []core.Release{rel("bb25", "Big.Brother.S28E25.1080p.WEB-DL.H264-QUAY", 1800)}
 	res, err := svc.Resolve(ctx, core.ResolveRequest{Title: ep, Client: webCaps()})
 	if err != nil || res == nil || res.Release.ID != "bb25" {
 		t.Fatalf("expected fresh episode to resolve at 10:00 PM without waiting 24h, got res=%+v err=%v", res, err)
@@ -805,6 +805,52 @@ func TestSizeSanityAndBlockedGroup(t *testing.T) {
 	res, err := svc.Resolve(context.Background(), core.ResolveRequest{Title: matrixTitle(), Client: webCaps()})
 	if err != nil || res.Release.ID != "good" {
 		t.Fatalf("res=%+v err=%v traces=%+v", res, err, svc.Traces())
+	}
+}
+
+func TestMinimumSizeAtProfileResolution(t *testing.T) {
+	const small = "size too small for runtime"
+	film := &core.Title{Type: core.TypeMovie, Runtime: 137 * time.Minute}
+	episode := &core.Title{Type: core.TypeEpisode, Runtime: 51 * time.Minute}
+	hd := core.QualityProfile{MaxHeight: 1080, MinSizeMBPerMin: 25, EpisodeMinSizeMBPerMin: 20}
+	clamped4K := hd
+	clamped4K.ConfiguredMaxHeight = 2160
+	anyHeight := hd
+	anyHeight.MaxHeight = 0
+	defaults := config.DefaultQuality().Profiles
+	for _, tc := range []struct {
+		name, release string
+		size          int64
+		title         *core.Title
+		profile       core.QualityProfile
+		preferred     bool
+		want          string
+	}{
+		{"film", "Title.1080p.WEB-DL.H.264-GRP", 1034, film, hd, false, small},
+		{"smaller episode", "Title.S01E01.1080p.WEB-DL.H.264-GRP", 378, episode, hd, false, small},
+		{"larger episode", "Title.S01E01.1080p.WEB-DL.H.264-GRP", 690, episode, hd, false, small},
+		{"HEVC at the ceiling", "Title.1080p.WEB-DL.HEVC-GRP", 1034, film, hd, false, small},
+		{"4K profile clamped to 1080p", "Title.1080p.WEB-DL.H.264-GRP", 1034, film, clamped4K, false, ""},
+		{"unknown resolution", "Title.WEB-DL.H.264-GRP", 1034, film, hd, false, ""},
+		{"unlimited profile at 1080p", "Title.1080p.WEB-DL.H.264-GRP", 1034, film, anyHeight, false, ""},
+		{"unlimited profile at 2160p", "Title.2160p.WEB-DL.HEVC-GRP", 3000, film, anyHeight, false, small},
+		{"explicit pick", "Title.1080p.WEB-DL.H.264-GRP", 1034, film, hd, true, ""},
+		{"default 4K", "Title.2160p.WEB-DL.HEVC-GRP", 2000, film, defaults[0], false, small},
+		{"default 4K DVD", "Title.2160p.DVDRip.H.264-GRP", 1034, film, defaults[0], false, ""},
+		{"default 1080p HEVC", "Title.1080p.WEB-DL.HEVC-GRP", 400, film, defaults[1], false, ""},
+		{"default 720p", "Title.720p.WEB-DL.H.264-GRP", 273, film, defaults[2], false, small},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := withParsed(rel("size-floor", tc.release, tc.size))
+			if got := rejectPolicy(release, tc.title, tc.profile, core.ClientCaps{}, tc.preferred, false); got != tc.want {
+				t.Fatalf("rejectPolicy = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	unnamed := withParsed(rel("measured", "Title.WEB-DL.H.264-GRP", 1034))
+	unnamed.Info.Height = 1080
+	if got := rejectPolicy(unnamed, film, hd, core.ClientCaps{}, false, false); got != "" {
+		t.Fatalf("unlabelled release after probe: rejectPolicy = %q", got)
 	}
 }
 

@@ -18,8 +18,12 @@ type EffectiveTrack struct {
 
 // Describe combines container metadata with evidence from the track title.
 func Describe(stream core.StreamInfo) EffectiveTrack {
+	title := stream.Title
+	if stream.Type == "audio" {
+		title = langtag.AudioTitle(title)
+	}
 	return EffectiveTrack{
-		Languages: langtag.EffectiveLanguages(stream.Language, stream.Title),
+		Languages: langtag.EffectiveLanguages(stream.Language, title),
 		Partial:   Partial(stream),
 		SDH:       SDH(stream),
 		Role:      AudioRole(stream),

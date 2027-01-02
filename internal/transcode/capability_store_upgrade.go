@@ -25,8 +25,6 @@ func init() {
 
 var capabilityTables = []struct{ name, scope, columns string }{
 	{"transcode_decode_caps", "source", "supported, reason, retry_at, attempts"},
-	{"transcode_tone_speed", "device_scope", `source_range, encoder, ten_bit, full_range, input_height, output_height, fps,
-			gpu_method, cpu_factor, gpu_factor, software_decode, hardware_scale`},
 }
 
 // capabilityKeysCursor is where the rekeying stopped: the table, and in it
@@ -51,6 +49,9 @@ func capabilityKeysChunk(order, locator, locate string, postgres bool) store.Bac
 			if err := json.Unmarshal([]byte(raw), &cursor); err != nil {
 				return "", false, fmt.Errorf("transcode: capability key cursor %q: %w", raw, err)
 			}
+		}
+		if cursor.Table >= len(capabilityTables) { // an earlier version stopped in a table that nothing reads any more
+			return raw, true, nil
 		}
 		table := capabilityTables[cursor.Table]
 		limit := store.ChunkRows(ctx, 128)

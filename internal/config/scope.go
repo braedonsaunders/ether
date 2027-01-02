@@ -77,6 +77,7 @@ var sectionScopes = map[string]Scope{
 var mixedSections = map[string]map[string]Scope{
 	"server": {
 		"mediaDelivery":            Shared,
+		"mediaDeliveryProviders":   Shared,
 		"trustedProxyCIDRs":        Local,
 		"homeNetworks":             Local,
 		"port":                     Local,
@@ -171,6 +172,7 @@ var mixedSections = map[string]map[string]Scope{
 	"transcode": {
 		"rtxVideo":               Local, // executable, GPU and enhancement resource limits are node-specific
 		"seekPreviews":           Local,
+		"seekPreviewsAhead":      Local, // costs this node's processor
 		"plexMediaDir":           Local,
 		"videoTranscoding":       Local, // node-local transcode policy like maxTranscodes
 		"ffmpegPath":             Local,
@@ -416,6 +418,7 @@ func mergeShared(local Config, sharedJSON []byte) (Config, []string, error) {
 	migrateExtrasDefaultOn(shared)
 	migrateMediaDelivery(shared)
 	migrateUsenetMetered(shared)
+	restoreBuiltInAI(shared)
 	resetPreStandardQuality(shared)
 	settled := normalizeSharedDocument(shared)
 	base, _ := splitDoc(toDoc(Defaults("")))

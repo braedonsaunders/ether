@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -61,37 +62,39 @@ func (c *Catalog) ScopedOwnedCollectionSelection(ctx context.Context, owner int6
 	return selection, nil
 }
 
+// A queued build needs the same proof as one awaiting backfill. Its
+// earliest release is only needed when publishing the projection.
+func releasedCollectionWitness() string {
+	return `(s.browse_mode=1 AND s.last_built_at<>0 AND s.build_hash<>'' AND ` +
+		collectionMemberExistsSQL("s.id", false, "t.adult=0 AND "+collectionMemberReleasedSQL) + ")"
+}
+
 func newOwnedCollectionSelection(db *sql.DB, now time.Time, owner int64, typ core.MediaType, scope string, scopeArgs []any) *OwnedCollectionSelection {
 	base := ` FROM collections_specs s WHERE (owner_user_id=0 OR owner_user_id=?)
 		AND (browse_mode<0 OR (browse_mode>0 AND (?='' OR browse_type IN (?, 'mixed'))))`
-	witness := `(browse_mode=1 AND last_built_at<>0 AND build_hash<>'' AND EXISTS (
-		SELECT 1 FROM collections_members cm JOIN catalog_titles t ON t.key=cm.key
-		WHERE cm.spec_id=s.id AND t.adult=0 AND ` + collectionMemberReleasedSQL + ` LIMIT 1 OFFSET 0
-	)`
+	witness := releasedCollectionWitness()
 	args := []any{owner, typ, typ, now.Unix()}
 	// An upgrade fills the projection after the server listens; until it
 	// has, the witness reads the members, as a scoped selection does.
 	projected, _ := store.Applied(context.Background(), db, collectionReleaseBackfill, 1)
 	if scope == "" && projected {
-		witness = `EXISTS(SELECT 1 FROM collections_release_projection p WHERE p.id=s.id AND p.release_at<=?)`
+		const published = `EXISTS(SELECT 1 FROM collections_release_projection p WHERE p.id=s.id AND p.release_at<=?)`
 		if store.DialectOf(db) == store.Postgres {
-			// A collection with a queued member write is read from its
-			// source until the fold refreshes its projection.
 			witness = `(CASE WHEN s.id IN (` + collectionReleasePendingSpecs + `)
-				THEN EXISTS(SELECT 1 FROM collections_release_source r WHERE r.id=s.id AND r.release_at<=?)
-				ELSE EXISTS(SELECT 1 FROM collections_release_projection p WHERE p.id=s.id AND p.release_at<=?) END)`
-			args = append(args, now.Unix())
+				THEN ` + witness + ` ELSE ` + published + ` END)`
+			args = append(args, now.Unix(), now.Unix())
+		} else {
+			witness = published
 		}
 	} else {
 		args = append(args, now.Unix())
 	}
 	if scope != "" {
-		witness += ` AND EXISTS (
+		witness = "(" + witness + ` AND EXISTS (
 			SELECT 1 FROM collections_members cm JOIN catalog_titles t ON t.key=cm.key
 			WHERE cm.spec_id=s.id AND cm.shared=1 AND (` + scope + `) LIMIT 1 OFFSET 0
-		)`
+		))`
 		args = append(args, scopeArgs...)
-		witness += ")"
 	}
 	return &OwnedCollectionSelection{db: db, base: base, witness: witness, args: args, scoped: scope != "", counted: scope == "" && projected,
 		now: now.Unix(), owner: owner, typ: typ}
@@ -210,12 +213,12 @@ func (s *OwnedCollectionSelection) Page(ctx context.Context, visibleExceptions [
 			// their source gives now, in the same snapshot; owner and type
 			// are never queued.
 			query = `SELECT (` + query + `)+(SELECT COALESCE(SUM(
-				CASE WHEN r.release_at<=? THEN 1 ELSE 0 END-CASE WHEN p.release_at<=? THEN 1 ELSE 0 END),0)
+				CASE WHEN ` + releasedCollectionWitness() + ` THEN 1 ELSE 0 END-CASE WHEN p.release_at<=? THEN 1 ELSE 0 END),0)
 				FROM (SELECT DISTINCT spec_id FROM (` + collectionReleasePendingSpecs + `) queued) d
-				JOIN collections_release_source r ON r.id=d.spec_id
+				JOIN collections_specs s ON s.id=d.spec_id
 				LEFT JOIN collections_release_projection p ON p.id=d.spec_id
-				WHERE r.owner_user_id IN (0,?) AND (?='*' OR r.browse_type IN (?,?)))`
-			args = append(args, s.now, s.now, s.owner, typ, typ, mixed)
+				WHERE s.owner_user_id IN (0,?) AND (?='*' OR s.browse_type IN (?,?)))`
+			args = append(args, s.now, s.now, s.now, s.owner, typ, typ, mixed)
 		}
 		if err := s.db.QueryRowContext(ctx, query, args...).Scan(&total); err != nil {
 			return nil, 0, err
@@ -230,18 +233,5 @@ func (s *OwnedCollectionSelection) Page(ctx context.Context, visibleExceptions [
 }
 
 func (s *OwnedCollectionSelection) ids(ctx context.Context, where string, args []any) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT s.id`+where, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+	return rowset.Values[int64](s.db.QueryContext(ctx, `SELECT s.id`+where, args...))
 }

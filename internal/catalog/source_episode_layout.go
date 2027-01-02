@@ -76,8 +76,7 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 	 FROM catalog_titles t`+c.indexedBy("catalog_titles_show")+`
  LEFT JOIN catalog_episode_provider_air p ON p.key=t.key
  LEFT JOIN catalog_episode_release evidence ON evidence.key=t.key
- WHERE t.show_key=? AND t.type='episode' AND t.key<5000000000000000 AND `+c.canonicalEpisodeMembership("t", "?")+
-			` ORDER BY t.season,t.episode,t.key`, show.Key, show.Key)
+ WHERE t.show_key=? AND t.type='episode' AND t.key<5000000000000000 ORDER BY t.season,t.episode,t.key`, show.Key)
 		if err != nil {
 			return out, false, err
 		}

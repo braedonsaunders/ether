@@ -103,11 +103,11 @@ func homeDate(t *core.Title) time.Time {
 	return t.HomeReleased
 }
 
-// homeTaken reports whether the ranking takes a home release of film t posted now,
-// or refuses it as a fake: then a search for it would find nothing to add.
+// homeTaken reports whether the ranking takes a home release of film t posted now
+// that no other copy bears out, or doubts it: then a search for it can find nothing.
 func homeTaken(t *core.Title, now time.Time) bool {
-	posted := core.Release{Info: core.ReleaseInfo{Source: core.SourceWEBDL}, PubDate: now}
-	return releasepolicy.MoviePublicationFor(t, now).Reject(posted) == ""
+	posted := releasepolicy.FilmCopy{Release: core.Release{Name: "Film.1080p.WEB-DL.H264-GRP"}, Posted: now, Fits: true}
+	return releasepolicy.DefaultFilmRule.Judge(t, []releasepolicy.FilmCopy{posted}, now).Copies[0].Use.Shows()
 }
 
 // Fed says what Keep takes of the feeds for t now, nil for nothing; the leader and

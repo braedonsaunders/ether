@@ -68,13 +68,15 @@ func (f *Fetcher) SpeedTest(ctx context.Context, id string, docs []*nzb.NZB, pla
 	f.mu.RLock()
 	for _, candidate := range f.pools {
 		if candidate.cfg.ID == id {
-			p = candidate
+			if len(expected) == 0 || sameIgnoringBackbone(candidate.saved, expected[0]) {
+				p = candidate
+			}
 			break
 		}
 	}
 	f.mu.RUnlock()
 	r := speedtest.Result{Status: "unavailable", SpareOnly: playback}
-	if p == nil || (len(expected) > 0 && !sameIgnoringBackbone(p.cfg, expected[0])) {
+	if p == nil {
 		return r
 	}
 	if p.brk.idleAllowed() != nil {

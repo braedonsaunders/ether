@@ -6,10 +6,13 @@ import "time"
 const (
 	EventIndexerRequestFailed    = "indexer.request.failed"
 	EventIndexerServiceOutage    = "indexer.service.outage"
+	EventIndexerEndpointChanged  = "indexer.endpoint.changed"
 	EventIndexerServiceRecovered = "indexer.service.recovered"
 	EventIndexerBudgetWarning    = "indexer.budget.warning"
 	EventIndexerBudgetExhausted  = "indexer.budget.exhausted"
 	EventIndexerRateLimited      = "indexer.rate.limited"
+	EventIndexerAccountRefused   = "indexer.account.refused"
+	EventIndexerAccountAccepted  = "indexer.account.accepted"
 )
 
 // IndexerRequestFailedPayload is emitted when an indexer search or fetch request fails.
@@ -29,6 +32,11 @@ type IndexerServiceOutagePayload struct {
 	Kind                string `json:"kind,omitempty" event:"label=Indexer kind;example=newznab"`
 	ConsecutiveFailures int    `json:"consecutiveFailures" event:"label=Consecutive failures;example=3"`
 	Error               string `json:"error" event:"label=Error message;example=connection timed out"`
+}
+
+type IndexerEndpointChangedPayload struct {
+	IndexerID   string `json:"indexerId" event:"label=Indexer ID;example=idx_nzbgeek"`
+	IndexerName string `json:"indexerName" event:"label=Indexer name;example=NZBGeek"`
 }
 
 // IndexerServiceRecoveredPayload is emitted when an indexer recovers from an outage.
@@ -68,6 +76,24 @@ type IndexerRateLimitedPayload struct {
 	DocumentCode int    `json:"documentCode,omitempty" event:"label=Provider error code;example=500"`
 }
 
+// IndexerAccountRefusedPayload is emitted when an indexer turns away the
+// account Ether uses there: a wrong key, a suspended or an unverified account.
+type IndexerAccountRefusedPayload struct {
+	IndexerID   string    `json:"indexerId" event:"label=Indexer ID;example=idx_movies"`
+	IndexerName string    `json:"indexerName" event:"label=Indexer name;example=Movie Indexer"`
+	Code        int       `json:"code" event:"label=Provider error code;example=101"`
+	Message     string    `json:"message,omitempty" event:"label=What the indexer said;example=Account suspended"`
+	Since       time.Time `json:"since" event:"label=Refused since;example=2026-11-20T09:00:00Z"`
+	RetryAt     time.Time `json:"retryAt" event:"label=Asked again at;example=2026-11-20T09:05:00Z"`
+}
+
+// IndexerAccountAcceptedPayload is emitted when a refused account works again,
+// or the owner changed, turned off or removed that indexer.
+type IndexerAccountAcceptedPayload struct {
+	IndexerID   string `json:"indexerId" event:"label=Indexer ID;example=idx_movies"`
+	IndexerName string `json:"indexerName" event:"label=Indexer name;example=Movie Indexer"`
+}
+
 // RegisterIndexerSchemas registers all built-in indexer event schemas.
 func RegisterIndexerSchemas(r *Registry) {
 	registerMediaSchema[IndexerRequestFailedPayload](r, EventSchema{
@@ -87,6 +113,12 @@ func RegisterIndexerSchemas(r *Registry) {
 		Owner:       OwnerBuiltin,
 		Critical:    true,
 		LegacyNames: []string{"indexer.outage"},
+	})
+	registerMediaSchema[IndexerEndpointChangedPayload](r, EventSchema{
+		Type: EventIndexerEndpointChanged, Version: 1, Domain: "indexer",
+		Label:       "Indexer connection changed",
+		Description: "Emitted when a new address or account replaces the previous connection.",
+		Owner:       OwnerBuiltin,
 	})
 	registerMediaSchema[IndexerServiceRecoveredPayload](r, EventSchema{
 		Type:        EventIndexerServiceRecovered,
@@ -120,6 +152,23 @@ func RegisterIndexerSchemas(r *Registry) {
 		Domain:      "indexer",
 		Label:       "Indexer rate limited",
 		Description: "Emitted when an indexer responds with a rate-limit pause.",
+		Owner:       OwnerBuiltin,
+	})
+	registerMediaSchema[IndexerAccountRefusedPayload](r, EventSchema{
+		Type:        EventIndexerAccountRefused,
+		Version:     1,
+		Domain:      "indexer",
+		Label:       "Indexer refused the account",
+		Description: "Emitted when an indexer answers that the key is wrong or the account is suspended or not verified.",
+		Owner:       OwnerBuiltin,
+		Critical:    true,
+	})
+	registerMediaSchema[IndexerAccountAcceptedPayload](r, EventSchema{
+		Type:        EventIndexerAccountAccepted,
+		Version:     1,
+		Domain:      "indexer",
+		Label:       "Indexer accepts the account again",
+		Description: "Emitted when a refused indexer account works again or its indexer was changed, turned off or removed.",
 		Owner:       OwnerBuiltin,
 	})
 }

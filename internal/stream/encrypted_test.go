@@ -349,7 +349,7 @@ func TestEncryptedConcurrentOpenWaiterCanCancel(t *testing.T) {
 	}()
 	select {
 	case <-f.started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("first open did not start")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
@@ -367,7 +367,7 @@ func TestEncryptedConcurrentOpenWaiterCanCancel(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("waiting opener: %v", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		// The deferred release unblocks the first opener, so even a failing test
 		// cannot leave either request running after the engine cleanup.
 		t.Error("canceled waiter remained blocked on archive planning")

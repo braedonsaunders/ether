@@ -147,7 +147,11 @@ export interface ArchiveReadResult { index: number; member: number; size: number
 export interface FetchCacheRequest {
   /** Defaults to 10 minutes (also the ceiling on viewer and request paths). In a job, schedule, or background context, may extend up to the calling job's remaining deadline. Timeout throws an error with code "timeout". */
   timeoutMs?: number;
-  url: string;
+  /** Required unless `release` is set. */
+  url?: string;
+  /** A source plugin's release (`pluginRelease` on a candidate) to save one file of, named by `file`. Its own plugin opens it. Only libraryKey, name and timeoutMs go with it. Needs `sources` permission. */
+  release?: { plugin: string; id: string };
+  file?: string;
   headers?: Record<string, string>;
   /** Optional host or wildcard (`*.example.org`) patterns (within granted network hosts) that may keep credentials and headers across redirects. Never applies across HTTPS -> HTTP downgrades. */
   keepHeadersOnRedirect?: string[];
@@ -487,6 +491,56 @@ export interface FolderPage { entries: FolderEntry[]; nextCursor: string; trunca
 export interface FolderFrameOptions { atSec: number; width: number; libraryKey?: string }
 export interface FolderFrame { ref: string; libraryKey: string }
 
+export interface GrantedLiveTVGroup {
+  name: string;
+  channels: number;
+  adult?: boolean;
+}
+
+export interface GrantedLiveTVSource {
+  id: string;
+  name: string;
+  kind: string;
+  priority?: number;
+  channelCount: number;
+  groups?: GrantedLiveTVGroup[];
+  updatedAt?: string;
+}
+
+export interface LiveTVChannelsOptions {
+  groups?: string[];
+  includeDisabled?: boolean;
+  limit?: number;
+  cursor?: string;
+}
+
+/**
+ * ID-sorted page of sanitized IPTV channels. `nextCursor` is empty at the end.
+ *
+ * v1 limitations: a referenced channel's own backup inputs are not used yet
+ * (only its first enabled HTTP(S) input is opened), and revoking a grant takes
+ * effect on the next tune rather than terminating an active session.
+ */
+export interface LiveTVChannelsPage {
+  channels: GrantedLiveTVChannel[];
+  nextCursor: string;
+  truncated: boolean;
+}
+
+export interface GrantedLiveTVChannel {
+  id: string;
+  sourceId: string;
+  name: string;
+  group?: string;
+  number?: string;
+  logo?: string;
+  guideId?: string;
+  tvgName?: string;
+  adult?: boolean;
+  enabled: boolean;
+  streamRef: string;
+}
+
 export interface FolderEntry {
   name: string;
   path: string;
@@ -640,6 +694,21 @@ export interface EtherHost {
     hashPoll(id: string): MaybePromise<FolderHashJob>;
     hashCancel(id: string): MaybePromise<FolderHashJob>;
   };
+  livetv?: {
+    /** Sanitized IPTV sources granted by the owner (permissions.livetv: "read"). */
+    sources(): MaybePromise<GrantedLiveTVSource[]>;
+    /**
+     * Sanitized imported channels with opaque `livetv-ref://<sourceId>/ch:<id>`
+     * streamRefs from a granted IPTV source, sorted by ID with cursor paging.
+     *
+     * Adult channels require the owner's adult-channel grant toggle.
+     * Source- or group-level rating rules may also omit unrated channels when
+     * the owner configured those rules to apply to unrated content. v1
+     * limitations: referenced channel backup inputs are not used yet, and
+     * revoking a grant takes effect on the next tune.
+     */
+    channels(sourceId: string, options?: LiveTVChannelsOptions): MaybePromise<LiveTVChannelsPage>;
+  };
   events: {
     publish(
       key: string,
@@ -683,7 +752,14 @@ export interface EtherHost {
   /** Content-kind host services (hosted, remote, and mock clients provide them). */
   kinds?: {
     upsert(kind: string, items: import("./types.ts").KindItem[]): MaybePromise<number>;
-    delete(kind: string, externalIds: string[]): MaybePromise<void>;
+    /**
+     * Removes items, with everything in them. Pass `keepTouched: true` when you remove
+     * titles that could still be played: an item stays when any viewer has a favourite, a
+     * rating, a playlist entry or a resume position on it or on something in it. `kept` has
+     * those of `externalIds` that stay. It is missing from an Ether that doesn't know the
+     * option and has removed them all.
+     */
+    delete(kind: string, externalIds: string[], opts?: { keepTouched?: boolean }): MaybePromise<{ kept?: string[] }>;
     items(kind: string, cursor?: string, limit?: number): MaybePromise<import("./types.ts").KindPage>;
     /** Returns the subset of external IDs (max 500) allowed by the library's Rules for the requesting adapter viewer (#615). */
     visible(kind: string, ids: string[], viewerToken?: string): MaybePromise<string[]>;
@@ -794,6 +870,10 @@ interface GlobalEtherBindings {
       hashPoll: (id: string) => FolderHashJob;
       hashCancel: (id: string) => FolderHashJob;
     };
+    livetv?: {
+      sources: () => GrantedLiveTVSource[];
+      channels: (sourceId: string, options?: LiveTVChannelsOptions) => LiveTVChannelsPage;
+    };
     events?: {
       publish: (
         key: string,
@@ -816,7 +896,7 @@ interface GlobalEtherBindings {
     };
     kinds?: {
       upsert: (kind: string, items: import("./types.ts").KindItem[]) => { accepted: number } | number;
-      delete: (kind: string, externalIds: string[]) => void;
+      delete: (kind: string, externalIds: string[], opts?: { keepTouched?: boolean }) => { kept?: string[] } | null | void;
       items: (kind: string, cursor?: string, limit?: number) => import("./types.ts").KindPage;
       visible: (kind: string, ids: string[]) => string[];
       browse: (kind: string, query?: import("./types.ts").KindBrowseQuery) => import("./types.ts").KindPage;
@@ -1105,6 +1185,16 @@ export function createHostedClient(): EtherHost {
         return callHost<FolderEntry>("folders.stat", [root, path]);
       },
     },
+    livetv: {
+      sources(): GrantedLiveTVSource[] {
+        if (g.ether?.livetv) return g.ether.livetv.sources();
+        return callHost<GrantedLiveTVSource[]>("livetv.sources", []);
+      },
+      channels(sourceId: string, options: LiveTVChannelsOptions = {}): LiveTVChannelsPage {
+        if (g.ether?.livetv) return g.ether.livetv.channels(sourceId, options);
+        return callHost<LiveTVChannelsPage>("livetv.channels", [sourceId, options]);
+      },
+    },
     events: {
       publish(
         key: string,
@@ -1172,12 +1262,11 @@ export function createHostedClient(): EtherHost {
         const r = callHost<{ accepted: number }>("kinds.upsert", [kind, items]);
         return r?.accepted ?? 0;
       },
-      delete(kind, externalIds) {
-        if (g.ether?.kinds?.delete) {
-          g.ether.kinds.delete(kind, externalIds);
-          return;
-        }
-        callHost("kinds.delete", [kind, externalIds]);
+      delete(kind, externalIds, opts = {}) {
+        const r = g.ether?.kinds?.delete
+          ? g.ether.kinds.delete(kind, externalIds, opts)
+          : callHost<{ kept?: string[] } | null>("kinds.delete", [kind, externalIds, opts]);
+        return r || {};
       },
       items(kind, cursor = "", limit = 200) {
         if (g.ether?.kinds?.items) {
@@ -1527,6 +1616,26 @@ export function createRemoteHostClient(opts: RemoteHostOptions = {}): EtherHost 
         );
       },
     },
+    livetv: {
+      async sources(): Promise<GrantedLiveTVSource[]> {
+        const res = await callJson<{ sources: GrantedLiveTVSource[] }>(
+          "GET",
+          "/ether/plugin-host/livetv/sources",
+        );
+        return res?.sources ?? [];
+      },
+      async channels(
+        sourceId: string,
+        options: LiveTVChannelsOptions = {},
+      ): Promise<LiveTVChannelsPage> {
+        const res = await callJson<LiveTVChannelsPage>(
+          "POST",
+          "/ether/plugin-host/livetv/channels",
+          { sourceId, ...options },
+        );
+        return res ?? { channels: [], nextCursor: "", truncated: false };
+      },
+    },
     events: {
       async publish(
         key: string,
@@ -1553,8 +1662,9 @@ export function createRemoteHostClient(opts: RemoteHostOptions = {}): EtherHost 
         const r = await callJson<{ accepted: number }>("POST", `/ether/plugin-host/kinds/${encodeURIComponent(kind)}/upsert`, { items });
         return r?.accepted ?? 0;
       },
-      async delete(kind, externalIds) {
-        await callJson("POST", `/ether/plugin-host/kinds/${encodeURIComponent(kind)}/delete`, { externalIds });
+      async delete(kind, externalIds, opts = {}) {
+        const r = await callJson<{ kept?: string[] }>("POST", `/ether/plugin-host/kinds/${encodeURIComponent(kind)}/delete`, { externalIds, ...opts });
+        return r?.kept ? { kept: r.kept } : {};
       },
       async items(kind, cursor = "", limit = 200) {
         return (await callJson("GET", `/ether/plugin-host/kinds/${encodeURIComponent(kind)}/items?cursor=${encodeURIComponent(cursor)}&limit=${limit}`)) ?? { items: [] };

@@ -39,6 +39,12 @@ func (c *Catalog) saveDetailList(ctx context.Context, source string, id int64, n
 		}
 		c.stampListMirrored(list)
 	}
+	// Summary upserts preserve detailed rows: link those movies too.
+	if source == "collection" && id > 0 && len(items) > 0 {
+		if err := c.linkCollectionParts(ctx, id, name, keyList(items)); err != nil {
+			return err
+		}
+	}
 	_, err = c.db.ExecContext(ctx, `INSERT INTO catalog_detail_lists(source,id,fetched_at,name,items) VALUES(?,?,?,?,?)
 		ON CONFLICT(source,id) DO UPDATE SET fetched_at=excluded.fetched_at, name=excluded.name, items=excluded.items`,
 		source, id, c.now().Unix(), name, ratingKeyJSON(keyList(items)))
@@ -119,7 +125,7 @@ func (c *Catalog) readDetailListTitles(ctx context.Context, keys []core.RatingKe
 	return out, nil
 }
 
-// DetailCollection reads the last TMDB membership. Older mirrors can serve
+// DetailCollection reads the last TMDB membership, as far as lists show it. Older mirrors can serve
 // their known members while the existing collection fill obtains the parts.
 func (c *Catalog) DetailCollection(ctx context.Context, viewer *core.User, id int64) (string, []core.Title, error) {
 	type detailCollection struct {
@@ -132,7 +138,7 @@ func (c *Catalog) DetailCollection(ctx context.Context, viewer *core.User, id in
 		if err != nil {
 			return detailCollection{name: name}, err
 		}
-		return detailCollection{name, c.visibleDetailCollection(ctx, viewer, items)}, nil
+		return detailCollection{name, c.seriesTitles(c.PrepareVisibilityEvidence(ctx, viewer, items), items)}, nil
 	})
 	return result.name, slices.Clone(result.items), err
 }
@@ -192,12 +198,13 @@ func (c *Catalog) readDetailCollection(ctx context.Context, id int64) (string, [
 	return name, items, nil
 }
 
-func (c *Catalog) visibleDetailCollection(ctx context.Context, viewer *core.User, items []core.Title) []core.Title {
-	ctx = core.WithDetailCollectionPolicy(c.PrepareVisibilityEvidence(ctx, viewer, items))
+// seriesTitles keeps the films of a series that lists and search show too: those that
+// are out, and the coming ones when the owner has switched them on.
+func (c *Catalog) seriesTitles(ctx context.Context, items []core.Title) []core.Title {
 	policy := c.visibilityFor(ctx)
-	out := items[:0]
+	out := make([]core.Title, 0, len(items))
 	for _, item := range items {
-		if c.visibleFor(ctx, policy, &item) {
+		if (item.IsReleased(c.now()) || c.upcomingMovie(&item)) && c.visibleTitleAt(ctx, &item) && c.visibleFor(ctx, policy, &item) {
 			out = append(out, item)
 		}
 	}

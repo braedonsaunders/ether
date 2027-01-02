@@ -89,7 +89,13 @@ func (r *Runtime) maintainCoordination(ctx context.Context, maxPages int) error 
 		return nil
 	}
 	defer r.coordinationSweep.Unlock()
-	return r.sweepPlacements(ctx, maintainLease, &r.leaseCursor, maxPages, func(page []maintenanceCandidate, now time.Time) error {
+	// Every question a silent database is asked holds a connection until it
+	// answers.
+	if r.silent() {
+		return nil
+	}
+	returning := r.returning()
+	err := r.sweepPlacements(ctx, maintainLease, &r.leaseCursor, maxPages, func(page []maintenanceCandidate, now time.Time) error {
 		if !r.clockReady() {
 			return ErrDenied
 		}
@@ -100,8 +106,10 @@ func (r *Runtime) maintainCoordination(ctx context.Context, maxPages int) error 
 				if err := r.repairCoordinator(ctx, candidate, now); err != nil {
 					return err
 				}
-			case candidate.deadline > now.Add(r.o.ClockSkew).UnixMilli():
+			case candidate.deadline > now.Add(r.o.ClockSkew).UnixMilli(),
+				returning && candidate.holder == r.o.Self.NodeID && candidate.holderBoot == r.o.Self.Boot:
 				renewals = append(renewals, candidate)
+			case returning:
 			default:
 				takeovers = append(takeovers, candidate)
 			}
@@ -111,6 +119,10 @@ func (r *Runtime) maintainCoordination(ctx context.Context, maxPages int) error 
 		}
 		return r.updateCoordination(ctx, takeOverLease, takeovers, now)
 	})
+	if err != nil && !definite(err) {
+		r.noAnswer()
+	}
+	return err
 }
 
 func (r *Runtime) maintainCoordinators(ctx context.Context) error {
@@ -143,11 +155,25 @@ const coordinatorEpochHeader = "X-Ether-Coordinator-Epoch"
 
 func (r *Runtime) coordinatorHeaders(id string, epoch int64) func(context.Context) (http.Header, error) {
 	return func(ctx context.Context) (http.Header, error) {
-		c, err := r.CurrentCoordinator(ctx, id)
-		if err != nil || c.Identity != r.o.Self || c.Epoch != epoch || !c.Deadline.After(time.Now().Add(r.o.ClockSkew)) {
+		c, err := r.heldCoordinator(ctx, id)
+		if err != nil || c.Identity != r.o.Self || c.Epoch != epoch || !r.leaseStands(c) {
 			return nil, ErrDenied
 		}
 		return http.Header{coordinatorEpochHeader: []string{strconv.FormatInt(epoch, 10)}}, nil
+	}
+}
+
+// noteHolder marks an execution that another server has taken over. Only the
+// stored name says so: a question without an answer changes nothing.
+func (r *Runtime) noteHolder(ctx context.Context, x *execution) {
+	c, err := r.CurrentCoordinator(ctx, x.route.Fence.Session)
+	if err != nil || c.Identity == r.o.Self || c.Epoch <= x.epoch {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if current := r.executions[x.route.Fence.Session]; current != nil && current.epoch == x.epoch {
+		current.movedAway = true
 	}
 }
 

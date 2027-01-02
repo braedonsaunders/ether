@@ -2,11 +2,12 @@ package availability
 
 import (
 	"context"
+	"testing"
+	"time"
+
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/resolver"
-	"testing"
-	"time"
 )
 
 type suitabilityValidator struct {
@@ -56,9 +57,12 @@ func TestRecentEvidenceWindow(t *testing.T) {
 	visible(title, 0)
 	x.s.Observe(t.Context(), &title, core.Release{ID: "good", Name: "Film.2020.1080p.WEB-DL.ENG", Indexer: "Fake"})
 	visible(title, 1)
-	// Policy/credential changes start a fresh gate policy without reusing old evidence.
+	// A changed address of the indexer starts a fresh gate policy. The copy that was
+	// found before it is still a real one, and the title stays.
 	x.f.sources[0].Generation = "two"
-	visible(title, 0)
+	visible(title, 1)
+	x.reviewCarried(t)
+	visible(title, 1)
 	x.f.sources[0].Generation = "one"
 	visible(title, 1)
 	// Once opened under a policy, Invalidate retracts the release's evidence

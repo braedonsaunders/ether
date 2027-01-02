@@ -111,6 +111,9 @@ func (s *Server) readPublishedHub(ctx context.Context, pr *Request, id, revision
 	if !valid {
 		return hubSpec{}, false, frontend.ErrNotFound
 	}
+	if collectionShelf(id) || revision == "" && s.followsPins(ctx, pr, id) {
+		return hubSpec{}, false, nil
+	}
 	generation := hubRevisionGeneration(revision)
 	parent, _ := frontend.ParseRatingKey(metadataID)
 	var g shelfGeneration
@@ -125,8 +128,13 @@ func (s *Server) readPublishedHub(ctx context.Context, pr *Request, id, revision
 		if !ok || g.hub.id == "" {
 			return hubSpec{}, false, nil
 		}
-		if g.hub.id != id || g.scope != scope {
+		if g.hub.id != id {
 			return hubSpec{}, false, frontend.ErrNotFound
+		}
+		if g.scope != scope {
+			// Somebody else's, or the viewer's own of before a change. Nothing of it
+			// is used: the row is built for whoever asks, as of now.
+			return hubSpec{}, false, nil
 		}
 	} else {
 		db := s.runtimeDB()

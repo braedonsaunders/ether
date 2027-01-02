@@ -18,6 +18,10 @@ import (
 type checkPlaces struct {
 	limit     int
 	downloads *atomic.Int64
+	// wanted reports a viewer's Play that waits for these copies. Until one
+	// does, copies stay in line. A nil wanted means that one does.
+	wanted func() bool
+	viewer atomic.Bool // wanted was true once
 
 	mu       sync.Mutex
 	taken    int
@@ -34,8 +38,23 @@ func newCheckPlaces(ctx context.Context, limit int) *checkPlaces {
 	return &checkPlaces{limit: limit, downloads: downloads}
 }
 
+// waited reports that a viewer's Play waits for these copies, or did.
+func (p *checkPlaces) waited() bool {
+	if p == nil {
+		return false
+	}
+	if p.wanted == nil || p.viewer.Load() {
+		return true
+	}
+	if !p.wanted() {
+		return false
+	}
+	p.viewer.Store(true)
+	return true
+}
+
 func (p *checkPlaces) sharing() bool {
-	return p != nil && p.downloads.Load() < core.SharedPlayDownloads
+	return p.waited() && p.downloads.Load() < core.SharedPlayDownloads
 }
 
 // start counts the download of the next copy. Once the places are no longer

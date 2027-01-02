@@ -1,0 +1,569 @@
+locale	input	expect	proposed_name
+US	US| Harbor Sports FHD VIP	clean	Harbor Sports
+US	Harbor Sports [HEVC]	clean	Harbor Sports
+US	Harbor Sports	keep	—
+US	[US] North County News • HD	clean	North County News
+US	North County News | 720p	clean	North County News
+US	North County News	keep	—
+US	US :: Juniper Kids 1080p50	clean	Juniper Kids
+US	US │ Juniper Kids ᴴᴰ	clean	Juniper Kids
+US	Juniper Kids	keep	—
+US	【US】 Delta Nine UHD	clean	Delta Nine
+US	Delta Nine [HEVC]	clean	Delta Nine
+US	Delta Nine	keep	—
+US	US| Summit 2 FHD VIP	clean	Summit 2
+US	Summit 2 | 720p	clean	Summit 2
+US	Summit 2	keep	—
+US	[US] Cedar Films • HD	clean	Cedar Films
+US	US │ Cedar Films ᴴᴰ	clean	Cedar Films
+US	Cedar Films	keep	—
+US	US :: Maple +1 1080p50	clean	Maple +1
+US	Maple +1 [HEVC]	clean	Maple +1
+US	Maple +1	keep	—
+US	【US】 Ridge East UHD	clean	Ridge East
+US	Ridge East | 720p	clean	Ridge East
+US	Ridge East	keep	—
+US	US| Blue Hour FHD VIP	clean	Blue Hour
+US	US │ Blue Hour ᴴᴰ	clean	Blue Hour
+US	Blue Hour	keep	—
+US	[US] Field & Track • HD	clean	Field & Track
+US	Field & Track [HEVC]	clean	Field & Track
+US	Field & Track	keep	—
+US	US :: Granite West 1080p50	clean	Granite West
+US	Granite West | 720p	clean	Granite West
+US	Granite West	keep	—
+US	【US】 Silver Max UHD	clean	Silver Max
+US	US │ Silver Max ᴴᴰ	clean	Silver Max
+US	Silver Max	keep	—
+US	US| NFL 01: Otters @ Comets 1:00 PM	event	—
+US	PPV EVENT 21 • Comets v Otters • 29/12 20:30 UTC	event	—
+US	US| NFL 02: Owls @ Miners 2:00 PM	event	—
+US	PPV EVENT 22 • Miners v Owls • 29/12 21:30 UTC	event	—
+US	US| NFL 03: Ravens @ Lynx 3:00 PM	event	—
+US	PPV EVENT 23 • Lynx v Ravens • 29/12 22:30 UTC	event	—
+US	US| NFL 04: Comets @ Pines 4:00 PM	event	—
+US	PPV EVENT 24 • Pines v Comets • 29/12 23:30 UTC	event	—
+US	US| NFL 05: Miners @ Falcons 5:00 PM	event	—
+US	PPV EVENT 25 • Falcons v Miners • 29/12 20:30 UTC	event	—
+US	US| NFL 06: Lynx @ Otters 6:00 PM	event	—
+US	PPV EVENT 26 • Otters v Lynx • 29/12 21:30 UTC	event	—
+US	US| NFL 07: Pines @ Owls 7:00 PM	event	—
+US	PPV EVENT 27 • Owls v Pines • 29/12 22:30 UTC	event	—
+US	US| NFL 08: Falcons @ Ravens 8:00 PM	event	—
+US	PPV EVENT 28 • Ravens v Falcons • 29/12 23:30 UTC	event	—
+US	24/7 | Porch 1	continuous,clean	Porch 1
+US	US • Radio Porch 91.7 FM	radio,clean	Radio Porch 91.7 FM
+US	Porch HD 1	keep	—
+US	US PPV 01 — TBA	empty	—
+US	24/7 | Birch 2	continuous,clean	Birch 2
+US	US • Radio Birch 92.7 FM	radio,clean	Radio Birch 92.7 FM
+US	Birch HD 2	keep	—
+US	US PPV 02 — No event	empty	—
+US	24/7 | Vale 3	continuous,clean	Vale 3
+US	US • Radio Vale 93.7 FM	radio,clean	Radio Vale 93.7 FM
+US	Vale HD 3	keep	—
+US	US PPV 03 — Offline	empty	—
+US	24/7 | Moss 4	continuous,clean	Moss 4
+US	US • Radio Moss 94.7 FM	radio,clean	Radio Moss 94.7 FM
+US	Moss HD 4	keep	—
+US	US PPV 04 — Open	empty	—
+UK	UK| Moor Sport FHD VIP	clean	Moor Sport
+UK	Moor Sport [HEVC]	clean	Moor Sport
+UK	Moor Sport	keep	—
+UK	[UK] Foxley Local • HD	clean	Foxley Local
+UK	Foxley Local | 720p	clean	Foxley Local
+UK	Foxley Local	keep	—
+UK	UK :: Bracken News 1080p50	clean	Bracken News
+UK	UK │ Bracken News ᴴᴰ	clean	Bracken News
+UK	Bracken News	keep	—
+UK	【UK】 Fell Drama UHD	clean	Fell Drama
+UK	Fell Drama [HEVC]	clean	Fell Drama
+UK	Fell Drama	keep	—
+UK	UK| Pennine Two FHD VIP	clean	Pennine Two
+UK	Pennine Two | 720p	clean	Pennine Two
+UK	Pennine Two	keep	—
+UK	[UK] Dale +1 • HD	clean	Dale +1
+UK	UK │ Dale +1 ᴴᴰ	clean	Dale +1
+UK	Dale +1	keep	—
+UK	UK :: Abbey North 1080p50	clean	Abbey North
+UK	Abbey North [HEVC]	clean	Abbey North
+UK	Abbey North	keep	—
+UK	【UK】 Wren Classics UHD	clean	Wren Classics
+UK	Wren Classics | 720p	clean	Wren Classics
+UK	Wren Classics	keep	—
+UK	UK| Ashford Racing FHD VIP	clean	Ashford Racing
+UK	UK │ Ashford Racing ᴴᴰ	clean	Ashford Racing
+UK	Ashford Racing	keep	—
+UK	[UK] Loch Arts • HD	clean	Loch Arts
+UK	Loch Arts [HEVC]	clean	Loch Arts
+UK	Loch Arts	keep	—
+UK	UK :: Cove 4 1080p50	clean	Cove 4
+UK	Cove 4 | 720p	clean	Cove 4
+UK	Cove 4	keep	—
+UK	【UK】 Firth Live UHD	clean	Firth Live
+UK	UK │ Firth Live ᴴᴰ	clean	Firth Live
+UK	Firth Live	keep	—
+UK	UK| SPORT 01: Barton @ Earlham 1:00 PM	event	—
+UK	PPV EVENT 21 • Earlham v Barton • 29/12 20:30 UTC	event	—
+UK	UK| SPORT 02: Fellside @ Lower Wick 2:00 PM	event	—
+UK	PPV EVENT 22 • Lower Wick v Fellside • 29/12 21:30 UTC	event	—
+UK	UK| SPORT 03: Brook Utd @ Weir City 3:00 PM	event	—
+UK	PPV EVENT 23 • Weir City v Brook Utd • 29/12 22:30 UTC	event	—
+UK	UK| SPORT 04: Earlham @ Stoke Vale 4:00 PM	event	—
+UK	PPV EVENT 24 • Stoke Vale v Earlham • 29/12 23:30 UTC	event	—
+UK	UK| SPORT 05: Lower Wick @ East Fen 5:00 PM	event	—
+UK	PPV EVENT 25 • East Fen v Lower Wick • 29/12 20:30 UTC	event	—
+UK	UK| SPORT 06: Weir City @ Barton 6:00 PM	event	—
+UK	PPV EVENT 26 • Barton v Weir City • 29/12 21:30 UTC	event	—
+UK	UK| SPORT 07: Stoke Vale @ Fellside 7:00 PM	event	—
+UK	PPV EVENT 27 • Fellside v Stoke Vale • 29/12 22:30 UTC	event	—
+UK	UK| SPORT 08: East Fen @ Brook Utd 8:00 PM	event	—
+UK	PPV EVENT 28 • Brook Utd v East Fen • 29/12 23:30 UTC	event	—
+UK	24/7 | Heath 1	continuous,clean	Heath 1
+UK	UK • Radio Heath 91.7 FM	radio,clean	Radio Heath 91.7 FM
+UK	Heath HD 1	keep	—
+UK	UK PPV 01 — Coming soon	empty	—
+UK	24/7 | Quay 2	continuous,clean	Quay 2
+UK	UK • Radio Quay 92.7 FM	radio,clean	Radio Quay 92.7 FM
+UK	Quay HD 2	keep	—
+UK	UK PPV 02 — Off air	empty	—
+UK	24/7 | Tarn 3	continuous,clean	Tarn 3
+UK	UK • Radio Tarn 93.7 FM	radio,clean	Radio Tarn 93.7 FM
+UK	Tarn HD 3	keep	—
+UK	UK PPV 03 — Standby	empty	—
+UK	24/7 | Grove 4	continuous,clean	Grove 4
+UK	UK • Radio Grove 94.7 FM	radio,clean	Radio Grove 94.7 FM
+UK	Grove HD 4	keep	—
+UK	UK PPV 04 — Empty	empty	—
+DE	DE| Wiesen Sport FHD VIP	clean	Wiesen Sport
+DE	Wiesen Sport [HEVC]	clean	Wiesen Sport
+DE	Wiesen Sport	keep	—
+DE	[DE] Ufer Kino • HD	clean	Ufer Kino
+DE	Ufer Kino | 720p	clean	Ufer Kino
+DE	Ufer Kino	keep	—
+DE	DE :: Heide Nord 1080p50	clean	Heide Nord
+DE	DE │ Heide Nord ᴴᴰ	clean	Heide Nord
+DE	Heide Nord	keep	—
+DE	【DE】 Stadtblick UHD	clean	Stadtblick
+DE	Stadtblick [HEVC]	clean	Stadtblick
+DE	Stadtblick	keep	—
+DE	DE| Kanal 8 FHD VIP	clean	Kanal 8
+DE	Kanal 8 | 720p	clean	Kanal 8
+DE	Kanal 8	keep	—
+DE	[DE] Blüte Kinder • HD	clean	Blüte Kinder
+DE	DE │ Blüte Kinder ᴴᴰ	clean	Blüte Kinder
+DE	Blüte Kinder	keep	—
+DE	DE :: Bergland +1 1080p50	clean	Bergland +1
+DE	Bergland +1 [HEVC]	clean	Bergland +1
+DE	Bergland +1	keep	—
+DE	【DE】 Wald Süd UHD	clean	Wald Süd
+DE	Wald Süd | 720p	clean	Wald Süd
+DE	Wald Süd	keep	—
+DE	DE| Fußball 3 FHD VIP	clean	Fußball 3
+DE	DE │ Fußball 3 ᴴᴰ	clean	Fußball 3
+DE	Fußball 3	keep	—
+DE	[DE] Torzeit • HD	clean	Torzeit
+DE	Torzeit [HEVC]	clean	Torzeit
+DE	Torzeit	keep	—
+DE	DE :: Küstenlicht 1080p50	clean	Küstenlicht
+DE	Küstenlicht | 720p	clean	Küstenlicht
+DE	Küstenlicht	keep	—
+DE	【DE】 Morgenrot UHD	clean	Morgenrot
+DE	DE │ Morgenrot ᴴᴰ	clean	Morgenrot
+DE	Morgenrot	keep	—
+DE	DE| SPORT 01: Rotbach @ Westwald 1:00 PM	event	—
+DE	PPV EVENT 21 • Westwald v Rotbach • 29/12 20:30 UTC	event	—
+DE	DE| SPORT 02: Grünsee @ Blauhain 2:00 PM	event	—
+DE	PPV EVENT 22 • Blauhain v Grünsee • 29/12 21:30 UTC	event	—
+DE	DE| SPORT 03: Eichen SC @ SV Klee 3:00 PM	event	—
+DE	PPV EVENT 23 • SV Klee v Eichen SC • 29/12 22:30 UTC	event	—
+DE	DE| SPORT 04: Westwald @ FC Tal 4:00 PM	event	—
+DE	PPV EVENT 24 • FC Tal v Westwald • 29/12 23:30 UTC	event	—
+DE	DE| SPORT 05: Blauhain @ Dorfheim 5:00 PM	event	—
+DE	PPV EVENT 25 • Dorfheim v Blauhain • 29/12 20:30 UTC	event	—
+DE	DE| SPORT 06: SV Klee @ Rotbach 6:00 PM	event	—
+DE	PPV EVENT 26 • Rotbach v SV Klee • 29/12 21:30 UTC	event	—
+DE	DE| SPORT 07: FC Tal @ Grünsee 7:00 PM	event	—
+DE	PPV EVENT 27 • Grünsee v FC Tal • 29/12 22:30 UTC	event	—
+DE	DE| SPORT 08: Dorfheim @ Eichen SC 8:00 PM	event	—
+DE	PPV EVENT 28 • Eichen SC v Dorfheim • 29/12 23:30 UTC	event	—
+DE	24/7 | Brücke 1	continuous,clean	Brücke 1
+DE	DE • Radio Brücke 91.7 FM	radio,clean	Radio Brücke 91.7 FM
+DE	Brücke HD 1	keep	—
+DE	DE PPV 01 — Kein Spiel	empty	—
+DE	24/7 | Eis 2	continuous,clean	Eis 2
+DE	DE • Radio Eis 92.7 FM	radio,clean	Radio Eis 92.7 FM
+DE	Eis HD 2	keep	—
+DE	DE PPV 02 — Pause	empty	—
+DE	24/7 | Wolke 3	continuous,clean	Wolke 3
+DE	DE • Radio Wolke 93.7 FM	radio,clean	Radio Wolke 93.7 FM
+DE	Wolke HD 3	keep	—
+DE	DE PPV 03 — Nicht belegt	empty	—
+DE	24/7 | Weg 4	continuous,clean	Weg 4
+DE	DE • Radio Weg 94.7 FM	radio,clean	Radio Weg 94.7 FM
+DE	Weg HD 4	keep	—
+DE	DE PPV 04 — Demnächst	empty	—
+FR	FR| Côté Sport FHD VIP	clean	Côté Sport
+FR	Côté Sport [HEVC]	clean	Côté Sport
+FR	Côté Sport	keep	—
+FR	[FR] Canal des Pins • HD	clean	Canal des Pins
+FR	Canal des Pins | 720p	clean	Canal des Pins
+FR	Canal des Pins	keep	—
+FR	FR :: Île Info 1080p50	clean	Île Info
+FR	FR │ Île Info ᴴᴰ	clean	Île Info
+FR	Île Info	keep	—
+FR	【FR】 Écran 3 UHD	clean	Écran 3
+FR	Écran 3 [HEVC]	clean	Écran 3
+FR	Écran 3	keep	—
+FR	FR| Étoile Sud FHD VIP	clean	Étoile Sud
+FR	Étoile Sud | 720p	clean	Étoile Sud
+FR	Étoile Sud	keep	—
+FR	[FR] Monts +1 • HD	clean	Monts +1
+FR	FR │ Monts +1 ᴴᴰ	clean	Monts +1
+FR	Monts +1	keep	—
+FR	FR :: Rive Ciné 1080p50	clean	Rive Ciné
+FR	Rive Ciné [HEVC]	clean	Rive Ciné
+FR	Rive Ciné	keep	—
+FR	【FR】 Départ Junior UHD	clean	Départ Junior
+FR	Départ Junior | 720p	clean	Départ Junior
+FR	Départ Junior	keep	—
+FR	FR| Chêne Doc FHD VIP	clean	Chêne Doc
+FR	FR │ Chêne Doc ᴴᴰ	clean	Chêne Doc
+FR	Chêne Doc	keep	—
+FR	[FR] Lumière 2 • HD	clean	Lumière 2
+FR	Lumière 2 [HEVC]	clean	Lumière 2
+FR	Lumière 2	keep	—
+FR	FR :: Vallée Ouest 1080p50	clean	Vallée Ouest
+FR	Vallée Ouest | 720p	clean	Vallée Ouest
+FR	Vallée Ouest	keep	—
+FR	【FR】 Voile Plus UHD	clean	Voile Plus
+FR	FR │ Voile Plus ᴴᴰ	clean	Voile Plus
+FR	Voile Plus	keep	—
+FR	FR| SPORT 01: AS Bois @ Pont Bleu 1:00 PM	event	—
+FR	PPV EVENT 21 • Pont Bleu v AS Bois • 29/12 20:30 UTC	event	—
+FR	FR| SPORT 02: Valpré @ Roche AC 2:00 PM	event	—
+FR	PPV EVENT 22 • Roche AC v Valpré • 29/12 21:30 UTC	event	—
+FR	FR| SPORT 03: Lac FC @ Étoile RC 3:00 PM	event	—
+FR	PPV EVENT 23 • Étoile RC v Lac FC • 29/12 22:30 UTC	event	—
+FR	FR| SPORT 04: Pont Bleu @ Bonneville 4:00 PM	event	—
+FR	PPV EVENT 24 • Bonneville v Pont Bleu • 29/12 23:30 UTC	event	—
+FR	FR| SPORT 05: Roche AC @ Port Vert 5:00 PM	event	—
+FR	PPV EVENT 25 • Port Vert v Roche AC • 29/12 20:30 UTC	event	—
+FR	FR| SPORT 06: Étoile RC @ AS Bois 6:00 PM	event	—
+FR	PPV EVENT 26 • AS Bois v Étoile RC • 29/12 21:30 UTC	event	—
+FR	FR| SPORT 07: Bonneville @ Valpré 7:00 PM	event	—
+FR	PPV EVENT 27 • Valpré v Bonneville • 29/12 22:30 UTC	event	—
+FR	FR| SPORT 08: Port Vert @ Lac FC 8:00 PM	event	—
+FR	PPV EVENT 28 • Lac FC v Port Vert • 29/12 23:30 UTC	event	—
+FR	24/7 | Plume 1	continuous,clean	Plume 1
+FR	FR • Radio Plume 91.7 FM	radio,clean	Radio Plume 91.7 FM
+FR	Plume HD 1	keep	—
+FR	FR PPV 01 — À venir	empty	—
+FR	24/7 | Pré 2	continuous,clean	Pré 2
+FR	FR • Radio Pré 92.7 FM	radio,clean	Radio Pré 92.7 FM
+FR	Pré HD 2	keep	—
+FR	FR PPV 02 — Aucun match	empty	—
+FR	24/7 | Rose 3	continuous,clean	Rose 3
+FR	FR • Radio Rose 93.7 FM	radio,clean	Radio Rose 93.7 FM
+FR	Rose HD 3	keep	—
+FR	FR PPV 03 — Hors antenne	empty	—
+FR	24/7 | Ciel 4	continuous,clean	Ciel 4
+FR	FR • Radio Ciel 94.7 FM	radio,clean	Radio Ciel 94.7 FM
+FR	Ciel HD 4	keep	—
+FR	FR PPV 04 — Libre	empty	—
+ES	ES| Loma Deportes FHD VIP	clean	Loma Deportes
+ES	Loma Deportes [HEVC]	clean	Loma Deportes
+ES	Loma Deportes	keep	—
+ES	[ES] Río Cine • HD	clean	Río Cine
+ES	Río Cine | 720p	clean	Río Cine
+ES	Río Cine	keep	—
+ES	ES :: Plaza Sur 1080p50	clean	Plaza Sur
+ES	ES │ Plaza Sur ᴴᴰ	clean	Plaza Sur
+ES	Plaza Sur	keep	—
+ES	【ES】 Solana 2 UHD	clean	Solana 2
+ES	Solana 2 [HEVC]	clean	Solana 2
+ES	Solana 2	keep	—
+ES	ES| Nube Niños FHD VIP	clean	Nube Niños
+ES	Nube Niños | 720p	clean	Nube Niños
+ES	Nube Niños	keep	—
+ES	[ES] Costa +1 • HD	clean	Costa +1
+ES	ES │ Costa +1 ᴴᴰ	clean	Costa +1
+ES	Costa +1	keep	—
+ES	ES :: Barrio Noticias 1080p50	clean	Barrio Noticias
+ES	Barrio Noticias [HEVC]	clean	Barrio Noticias
+ES	Barrio Noticias	keep	—
+ES	【ES】 Peña 4 UHD	clean	Peña 4
+ES	Peña 4 | 720p	clean	Peña 4
+ES	Peña 4	keep	—
+ES	ES| Cima Norte FHD VIP	clean	Cima Norte
+ES	ES │ Cima Norte ᴴᴰ	clean	Cima Norte
+ES	Cima Norte	keep	—
+ES	[ES] Huerta Música • HD	clean	Huerta Música
+ES	Huerta Música [HEVC]	clean	Huerta Música
+ES	Huerta Música	keep	—
+ES	ES :: Faro Local 1080p50	clean	Faro Local
+ES	Faro Local | 720p	clean	Faro Local
+ES	Faro Local	keep	—
+ES	【ES】 Tarde Azul UHD	clean	Tarde Azul
+ES	ES │ Tarde Azul ᴴᴰ	clean	Tarde Azul
+ES	Tarde Azul	keep	—
+ES	ES| SPORT 01: Real Monte @ CD Roca 1:00 PM	event	—
+ES	PPV EVENT 21 • CD Roca v Real Monte • 29/12 20:30 UTC	event	—
+ES	ES| SPORT 02: Puerto FC @ Laguna CF 2:00 PM	event	—
+ES	PPV EVENT 22 • Laguna CF v Puerto FC • 29/12 21:30 UTC	event	—
+ES	ES| SPORT 03: Sol Alto @ Villa Sur 3:00 PM	event	—
+ES	PPV EVENT 23 • Villa Sur v Sol Alto • 29/12 22:30 UTC	event	—
+ES	ES| SPORT 04: CD Roca @ San Pino 4:00 PM	event	—
+ES	PPV EVENT 24 • San Pino v CD Roca • 29/12 23:30 UTC	event	—
+ES	ES| SPORT 05: Laguna CF @ Unión Mar 5:00 PM	event	—
+ES	PPV EVENT 25 • Unión Mar v Laguna CF • 29/12 20:30 UTC	event	—
+ES	ES| SPORT 06: Villa Sur @ Real Monte 6:00 PM	event	—
+ES	PPV EVENT 26 • Real Monte v Villa Sur • 29/12 21:30 UTC	event	—
+ES	ES| SPORT 07: San Pino @ Puerto FC 7:00 PM	event	—
+ES	PPV EVENT 27 • Puerto FC v San Pino • 29/12 22:30 UTC	event	—
+ES	ES| SPORT 08: Unión Mar @ Sol Alto 8:00 PM	event	—
+ES	PPV EVENT 28 • Sol Alto v Unión Mar • 29/12 23:30 UTC	event	—
+ES	24/7 | Lago 1	continuous,clean	Lago 1
+ES	ES • Radio Lago 91.7 FM	radio,clean	Radio Lago 91.7 FM
+ES	Lago HD 1	keep	—
+ES	ES PPV 01 — Sin evento	empty	—
+ES	24/7 | Pico 2	continuous,clean	Pico 2
+ES	ES • Radio Pico 92.7 FM	radio,clean	Radio Pico 92.7 FM
+ES	Pico HD 2	keep	—
+ES	ES PPV 02 — Próximamente	empty	—
+ES	24/7 | Valle 3	continuous,clean	Valle 3
+ES	ES • Radio Valle 93.7 FM	radio,clean	Radio Valle 93.7 FM
+ES	Valle HD 3	keep	—
+ES	ES PPV 03 — En pausa	empty	—
+ES	24/7 | Viento 4	continuous,clean	Viento 4
+ES	ES • Radio Viento 94.7 FM	radio,clean	Radio Viento 94.7 FM
+ES	Viento HD 4	keep	—
+ES	ES PPV 04 — Libre	empty	—
+IT	IT| Riva Sport FHD VIP	clean	Riva Sport
+IT	Riva Sport [HEVC]	clean	Riva Sport
+IT	Riva Sport	keep	—
+IT	[IT] Colle Cinema • HD	clean	Colle Cinema
+IT	Colle Cinema | 720p	clean	Colle Cinema
+IT	Colle Cinema	keep	—
+IT	IT :: Borgo 2 1080p50	clean	Borgo 2
+IT	IT │ Borgo 2 ᴴᴰ	clean	Borgo 2
+IT	Borgo 2	keep	—
+IT	【IT】 Mare Sud UHD	clean	Mare Sud
+IT	Mare Sud [HEVC]	clean	Mare Sud
+IT	Mare Sud	keep	—
+IT	IT| Vela Ragazzi FHD VIP	clean	Vela Ragazzi
+IT	Vela Ragazzi | 720p	clean	Vela Ragazzi
+IT	Vela Ragazzi	keep	—
+IT	[IT] Fiore +1 • HD	clean	Fiore +1
+IT	IT │ Fiore +1 ᴴᴰ	clean	Fiore +1
+IT	Fiore +1	keep	—
+IT	IT :: Arena Verde 1080p50	clean	Arena Verde
+IT	Arena Verde [HEVC]	clean	Arena Verde
+IT	Arena Verde	keep	—
+IT	【IT】 Luna Notizie UHD	clean	Luna Notizie
+IT	Luna Notizie | 720p	clean	Luna Notizie
+IT	Luna Notizie	keep	—
+IT	IT| Bosco Nord FHD VIP	clean	Bosco Nord
+IT	IT │ Bosco Nord ᴴᴰ	clean	Bosco Nord
+IT	Bosco Nord	keep	—
+IT	[IT] Piazza 3 • HD	clean	Piazza 3
+IT	Piazza 3 [HEVC]	clean	Piazza 3
+IT	Piazza 3	keep	—
+IT	IT :: Fiume Doc 1080p50	clean	Fiume Doc
+IT	Fiume Doc | 720p	clean	Fiume Doc
+IT	Fiume Doc	keep	—
+IT	【IT】 Vento Calcio UHD	clean	Vento Calcio
+IT	IT │ Vento Calcio ᴴᴰ	clean	Vento Calcio
+IT	Vento Calcio	keep	—
+IT	IT| SPORT 01: AC Prato Alto @ San Olmo 1:00 PM	event	—
+IT	PPV EVENT 21 • San Olmo v AC Prato Alto • 29/12 20:30 UTC	event	—
+IT	IT| SPORT 02: Fonte @ Costa Blu 2:00 PM	event	—
+IT	PPV EVENT 22 • Costa Blu v Fonte • 29/12 21:30 UTC	event	—
+IT	IT| SPORT 03: Colle FC @ Monte Oro 3:00 PM	event	—
+IT	PPV EVENT 23 • Monte Oro v Colle FC • 29/12 22:30 UTC	event	—
+IT	IT| SPORT 04: San Olmo @ Stella AC 4:00 PM	event	—
+IT	PPV EVENT 24 • Stella AC v San Olmo • 29/12 23:30 UTC	event	—
+IT	IT| SPORT 05: Costa Blu @ US Riva 5:00 PM	event	—
+IT	PPV EVENT 25 • US Riva v Costa Blu • 29/12 20:30 UTC	event	—
+IT	IT| SPORT 06: Monte Oro @ AC Prato Alto 6:00 PM	event	—
+IT	PPV EVENT 26 • AC Prato Alto v Monte Oro • 29/12 21:30 UTC	event	—
+IT	IT| SPORT 07: Stella AC @ Fonte 7:00 PM	event	—
+IT	PPV EVENT 27 • Fonte v Stella AC • 29/12 22:30 UTC	event	—
+IT	IT| SPORT 08: US Riva @ Colle FC 8:00 PM	event	—
+IT	PPV EVENT 28 • Colle FC v US Riva • 29/12 23:30 UTC	event	—
+IT	24/7 | Luce 1	continuous,clean	Luce 1
+IT	IT • Radio Luce 91.7 FM	radio,clean	Radio Luce 91.7 FM
+IT	Luce HD 1	keep	—
+IT	IT PPV 01 — Nessun evento	empty	—
+IT	24/7 | Sera 2	continuous,clean	Sera 2
+IT	IT • Radio Sera 92.7 FM	radio,clean	Radio Sera 92.7 FM
+IT	Sera HD 2	keep	—
+IT	IT PPV 02 — A breve	empty	—
+IT	24/7 | Ponte 3	continuous,clean	Ponte 3
+IT	IT • Radio Ponte 93.7 FM	radio,clean	Radio Ponte 93.7 FM
+IT	Ponte HD 3	keep	—
+IT	IT PPV 03 — Pausa	empty	—
+IT	24/7 | Ramo 4	continuous,clean	Ramo 4
+IT	IT • Radio Ramo 94.7 FM	radio,clean	Radio Ramo 94.7 FM
+IT	Ramo HD 4	keep	—
+IT	IT PPV 04 — Vuoto	empty	—
+SE	SE| Fjäll Sport FHD VIP	clean	Fjäll Sport
+SE	Fjäll Sport [HEVC]	clean	Fjäll Sport
+SE	Fjäll Sport	keep	—
+SE	[SE] Äng Film • HD	clean	Äng Film
+SE	Äng Film | 720p	clean	Äng Film
+SE	Äng Film	keep	—
+SE	SE :: Ö Nytt 1080p50	clean	Ö Nytt
+SE	SE │ Ö Nytt ᴴᴰ	clean	Ö Nytt
+SE	Ö Nytt	keep	—
+SE	【SE】 Sjö 2 UHD	clean	Sjö 2
+SE	Sjö 2 [HEVC]	clean	Sjö 2
+SE	Sjö 2	keep	—
+SE	SE| Tall Barn FHD VIP	clean	Tall Barn
+SE	Tall Barn | 720p	clean	Tall Barn
+SE	Tall Barn	keep	—
+SE	[SE] Norr +1 • HD	clean	Norr +1
+SE	SE │ Norr +1 ᴴᴰ	clean	Norr +1
+SE	Norr +1	keep	—
+SE	SE :: Vik Syd 1080p50	clean	Vik Syd
+SE	Vik Syd [HEVC]	clean	Vik Syd
+SE	Vik Syd	keep	—
+SE	【SE】 Gran Musik UHD	clean	Gran Musik
+SE	Gran Musik | 720p	clean	Gran Musik
+SE	Gran Musik	keep	—
+SE	SE| Kust Väst FHD VIP	clean	Kust Väst
+SE	SE │ Kust Väst ᴴᴰ	clean	Kust Väst
+SE	Kust Väst	keep	—
+SE	[SE] Skog 3 • HD	clean	Skog 3
+SE	Skog 3 [HEVC]	clean	Skog 3
+SE	Skog 3	keep	—
+SE	SE :: Älv Spel 1080p50	clean	Älv Spel
+SE	Älv Spel | 720p	clean	Älv Spel
+SE	Älv Spel	keep	—
+SE	【SE】 Måne Lokal UHD	clean	Måne Lokal
+SE	SE │ Måne Lokal ᴴᴰ	clean	Måne Lokal
+SE	Måne Lokal	keep	—
+SE	SE| SPORT 01: Övik IF @ Sjöstad 1:00 PM	event	—
+SE	PPV EVENT 21 • Sjöstad v Övik IF • 29/12 20:30 UTC	event	—
+SE	SE| SPORT 02: Lövby @ Älvdal FK 2:00 PM	event	—
+SE	PPV EVENT 22 • Älvdal FK v Lövby • 29/12 21:30 UTC	event	—
+SE	SE| SPORT 03: BK Sten @ Skogby 3:00 PM	event	—
+SE	PPV EVENT 23 • Skogby v BK Sten • 29/12 22:30 UTC	event	—
+SE	SE| SPORT 04: Sjöstad @ Tall IF 4:00 PM	event	—
+SE	PPV EVENT 24 • Tall IF v Sjöstad • 29/12 23:30 UTC	event	—
+SE	SE| SPORT 05: Älvdal FK @ Havsvik 5:00 PM	event	—
+SE	PPV EVENT 25 • Havsvik v Älvdal FK • 29/12 20:30 UTC	event	—
+SE	SE| SPORT 06: Skogby @ Övik IF 6:00 PM	event	—
+SE	PPV EVENT 26 • Övik IF v Skogby • 29/12 21:30 UTC	event	—
+SE	SE| SPORT 07: Tall IF @ Lövby 7:00 PM	event	—
+SE	PPV EVENT 27 • Lövby v Tall IF • 29/12 22:30 UTC	event	—
+SE	SE| SPORT 08: Havsvik @ BK Sten 8:00 PM	event	—
+SE	PPV EVENT 28 • BK Sten v Havsvik • 29/12 23:30 UTC	event	—
+SE	24/7 | Vind 1	continuous,clean	Vind 1
+SE	SE • Radio Vind 91.7 FM	radio,clean	Radio Vind 91.7 FM
+SE	Vind HD 1	keep	—
+SE	SE PPV 01 — Inget evenemang	empty	—
+SE	24/7 | Örn 2	continuous,clean	Örn 2
+SE	SE • Radio Örn 92.7 FM	radio,clean	Radio Örn 92.7 FM
+SE	Örn HD 2	keep	—
+SE	SE PPV 02 — Paus	empty	—
+SE	24/7 | Is 3	continuous,clean	Is 3
+SE	SE • Radio Is 93.7 FM	radio,clean	Radio Is 93.7 FM
+SE	Is HD 3	keep	—
+SE	SE PPV 03 — Ledig	empty	—
+SE	24/7 | Sol 4	continuous,clean	Sol 4
+SE	SE • Radio Sol 94.7 FM	radio,clean	Radio Sol 94.7 FM
+SE	Sol HD 4	keep	—
+SE	SE PPV 04 — Kommer snart	empty	—
+AR	AR| رياضة الوادي FHD VIP	clean	رياضة الوادي
+AR	رياضة الوادي [HEVC]	clean	رياضة الوادي
+AR	رياضة الوادي	keep	—
+AR	[AR] سينما النور • HD	clean	سينما النور
+AR	سينما النور | 720p	clean	سينما النور
+AR	سينما النور	keep	—
+AR	AR :: أخبار التلال 1080p50	clean	أخبار التلال
+AR	AR │ أخبار التلال ᴴᴰ	clean	أخبار التلال
+AR	أخبار التلال	keep	—
+AR	【AR】 قناة ٢ UHD	clean	قناة ٢
+AR	قناة ٢ [HEVC]	clean	قناة ٢
+AR	قناة ٢	keep	—
+AR	AR| أطفال الغد FHD VIP	clean	أطفال الغد
+AR	أطفال الغد | 720p	clean	أطفال الغد
+AR	أطفال الغد	keep	—
+AR	[AR] الريف +1 • HD	clean	الريف +1
+AR	AR │ الريف +1 ᴴᴰ	clean	الريف +1
+AR	الريف +1	keep	—
+AR	AR :: شمال البحر 1080p50	clean	شمال البحر
+AR	شمال البحر [HEVC]	clean	شمال البحر
+AR	شمال البحر	keep	—
+AR	【AR】 صوت الجبل UHD	clean	صوت الجبل
+AR	صوت الجبل | 720p	clean	صوت الجبل
+AR	صوت الجبل	keep	—
+AR	AR| الملعب ٣ FHD VIP	clean	الملعب ٣
+AR	AR │ الملعب ٣ ᴴᴰ	clean	الملعب ٣
+AR	الملعب ٣	keep	—
+AR	[AR] ساحل الجنوب • HD	clean	ساحل الجنوب
+AR	ساحل الجنوب [HEVC]	clean	ساحل الجنوب
+AR	ساحل الجنوب	keep	—
+AR	AR :: أفلام المساء 1080p50	clean	أفلام المساء
+AR	أفلام المساء | 720p	clean	أفلام المساء
+AR	أفلام المساء	keep	—
+AR	【AR】 نافذة الشرق UHD	clean	نافذة الشرق
+AR	AR │ نافذة الشرق ᴴᴰ	clean	نافذة الشرق
+AR	نافذة الشرق	keep	—
+AR	AR| SPORT 01: نجوم التل ضد نادي الجسر 1:00 PM	event	—
+AR	PPV EVENT 21 • نادي الجسر v نجوم التل • 29/12 20:30 UTC	event	—
+AR	AR| SPORT 02: صقور الوادي ضد نسور الساحل 2:00 PM	event	—
+AR	PPV EVENT 22 • نسور الساحل v صقور الوادي • 29/12 21:30 UTC	event	—
+AR	AR| SPORT 03: اتحاد النهر ضد شباب المرج 3:00 PM	event	—
+AR	PPV EVENT 23 • شباب المرج v اتحاد النهر • 29/12 22:30 UTC	event	—
+AR	AR| SPORT 04: نادي الجسر ضد أمل الجبل 4:00 PM	event	—
+AR	PPV EVENT 24 • أمل الجبل v نادي الجسر • 29/12 23:30 UTC	event	—
+AR	AR| SPORT 05: نسور الساحل ضد هلال الرمل 5:00 PM	event	—
+AR	PPV EVENT 25 • هلال الرمل v نسور الساحل • 29/12 20:30 UTC	event	—
+AR	AR| SPORT 06: شباب المرج ضد نجوم التل 6:00 PM	event	—
+AR	PPV EVENT 26 • نجوم التل v شباب المرج • 29/12 21:30 UTC	event	—
+AR	AR| SPORT 07: أمل الجبل ضد صقور الوادي 7:00 PM	event	—
+AR	PPV EVENT 27 • صقور الوادي v أمل الجبل • 29/12 22:30 UTC	event	—
+AR	AR| SPORT 08: هلال الرمل ضد اتحاد النهر 8:00 PM	event	—
+AR	PPV EVENT 28 • اتحاد النهر v هلال الرمل • 29/12 23:30 UTC	event	—
+AR	24/7 | نسيم 1	continuous,clean	نسيم 1
+AR	AR • إذاعة نسيم 91.7 FM	radio,clean	إذاعة نسيم 91.7 FM
+AR	نسيم HD 1	keep	—
+AR	AR PPV 01 — لا يوجد حدث	empty	—
+AR	24/7 | فجر 2	continuous,clean	فجر 2
+AR	AR • إذاعة فجر 92.7 FM	radio,clean	إذاعة فجر 92.7 FM
+AR	فجر HD 2	keep	—
+AR	AR PPV 02 — قريباً	empty	—
+AR	24/7 | ورد 3	continuous,clean	ورد 3
+AR	AR • إذاعة ورد 93.7 FM	radio,clean	إذاعة ورد 93.7 FM
+AR	ورد HD 3	keep	—
+AR	AR PPV 03 — متوقف	empty	—
+AR	24/7 | غيم 4	continuous,clean	غيم 4
+AR	AR • إذاعة غيم 94.7 FM	radio,clean	إذاعة غيم 94.7 FM
+AR	غيم HD 4	keep	—
+AR	AR PPV 04 — فارغ	empty	—
+US	NFL 03: Otters @ Comets 1:00 PM	event	—
+US	PPV EVENT 12: Moss – Vale, 2026-12-29 19:00 -0500	event	—
+UK	SPORT 07 | Comets v Otters	event	—
+UK	Sport 1 +1 HD	clean	Sport 1 +1
+UK	PPV 02: Barton v Fellside 01:30 25/10	event	—
+US	NFL 24/7 Classic Replays	continuous	—
+DE	DE| Grün-TV Süd (DVB-T2)	clean	Grün-TV Süd
+DE	1. FC Tal – Grünsee | Wiederholung	keep	—
+FR	FR | Ciné-Pont +1 FHD	clean	Ciné-Pont +1
+FR	Étoile TV • 24 h/24	continuous	—
+ES	ES| Radio Costa 103.5 FM HD	radio,clean	Radio Costa 103.5 FM
+ES	PPV 08 | Unión Mar vs CD Roca | mañana 20:00	event	—
+IT	IT • Calcio 24 +1	clean	Calcio 24 +1
+IT	Evento 07: San Olmo - Costa Blu ore 21.00	event	—
+SE	SE| Övik IF – Lövby 19.30 direkt	event	—
+SE	24/7 – Öppet arkiv	continuous,clean	Öppet arkiv
+AR	مباشر ٠٣ | نجوم التل × هلال الرمل ٨:٣٠ م	event	—
+AR	إذاعة الورد | ١٠٢٫٤ إف إم	radio	—
+AR	قناة ٢ +١	keep	—
+US	US | Field & Track 4K VIP	clean	Field & Track
+US	Blue Hour (East)	keep	—
+US	Blue Hour (West)	keep	—
+UK	HD Garden	keep	—
+DE	DE | VIP Lounge HD	clean	VIP Lounge

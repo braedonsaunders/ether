@@ -238,7 +238,7 @@ func (s *Store) Snapshot(id string) (Snapshot, error) {
 		return a.Kind < b.Kind
 	})
 	// Published segment sequences increase across generations. Walk backward
-	// from the floor and stop at the first hole left by eviction.
+	// from the floor and stop at the first hole, left by eviction or by a skip.
 	next := ss.state.PublishedFloor
 	for i := len(v.Entries) - 1; i >= 0; i-- {
 		m := v.Entries[i]
@@ -254,8 +254,10 @@ func (s *Store) Snapshot(id string) (Snapshot, error) {
 	return v, nil
 }
 
-// Publish atomically exposes a contiguous batch from the current generation.
-// Ordinary publication can expose unverified media; a recovery transition cannot.
+// Publish atomically exposes a batch from the current generation, in ascending
+// order above the floor. A sequence it passes over is one the viewer skipped: it
+// is never retained afterwards. Ordinary publication can expose unverified
+// media; a recovery transition cannot.
 func (s *Store) Publish(id string, expected State, keys []Key) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -263,7 +265,7 @@ func (s *Store) Publish(id string, expected State, keys []Key) error {
 	if ss == nil || ss.state != expected || ss.frozen != nil {
 		return errors.New("publication CAS failed")
 	}
-	floor, err := s.batch(ss, id, expected.Generation, expected.SeekEpoch, expected.PublishedFloor, keys)
+	floor, err := s.batch(ss, id, expected.Generation, expected.SeekEpoch, expected.PublishedFloor, keys, false)
 	if err != nil {
 		return err
 	}
@@ -273,7 +275,7 @@ func (s *Store) Publish(id string, expected State, keys []Key) error {
 	ss.state.PublishedFloor = floor
 	return nil
 }
-func (s *Store) batch(ss *session, id string, g, epoch uint64, floor int64, keys []Key) (int64, error) {
+func (s *Store) batch(ss *session, id string, g, epoch uint64, floor int64, keys []Key, contiguous bool) (int64, error) {
 	if len(keys) == 0 {
 		return floor, errors.New("empty publication")
 	}
@@ -285,8 +287,8 @@ func (s *Store) batch(ss *session, id string, g, epoch uint64, floor int64, keys
 		}
 		seen[k] = true
 		if k.Kind == Segment {
-			if floor == int64(^uint64(0)>>1) || k.Sequence != floor+1 {
-				return floor, errors.New("noncontiguous sequence")
+			if k.Sequence <= floor || contiguous && k.Sequence-floor != 1 {
+				return floor, errors.New("sequence out of order")
 			}
 			floor = k.Sequence
 		}
@@ -335,7 +337,7 @@ func (s *Store) PublishTransition(t *FreezeToken, keys []Key) error {
 	if err != nil {
 		return err
 	}
-	floor, err := s.batch(ss, t.session, t.next.Generation, t.next.SeekEpoch, t.old.PublishedFloor, keys)
+	floor, err := s.batch(ss, t.session, t.next.Generation, t.next.SeekEpoch, t.old.PublishedFloor, keys, true)
 	if err != nil {
 		return err
 	}
@@ -578,7 +580,7 @@ func (ss *session) accepts(k Key) bool {
 }
 
 // AdvanceGeneration is a controller-authorized fixed-grid ownership change.
-// The contiguous published prefix remains immutable and readable. Old staged
+// Published segments remain immutable and readable. Old staged
 // bytes are removed and their keys returned; the next generation begins at
 // floor+1. Pending reservations release their own charges when the reads end.
 // This method does not certify media/audio continuity; the encoder resume

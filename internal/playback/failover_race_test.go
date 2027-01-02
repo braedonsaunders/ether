@@ -10,7 +10,31 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
+
+func TestVaultAlternateUsesPlayingProfile(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Minute), mkv("B", 100_000, time.Minute)}, []string{"A", "B"})
+	h.resolver.candidates[1] = vault.ReleaseFor(vault.Entry{Key: "nzb:example", Kind: vault.KindUsenet, CacheID: "B", Name: "Release.B"})
+	h.m.deps.SelectProfile = func(core.ClientCaps, *core.User, string) core.QualityProfile {
+		return core.QualityProfile{Sources: &core.ReleaseSources{Indexers: []string{"chosen"}}}
+	}
+	var fetched atomic.Bool
+	h.m.deps.FetchNZB = func(ctx context.Context, r core.Release) ([]byte, error) {
+		sources, _, scoped := core.FetchSources(ctx)
+		key, _ := core.FetchTitle(ctx)
+		if !scoped || key != movieKey || sources.MayAsk(core.IndexerSource{ID: "other"}) || !sources.MayAsk(core.IndexerSource{ID: "chosen", OnlyChosen: true}) {
+			t.Error("alternate lost the title or its source selection")
+		}
+		fetched.Store(true)
+		return []byte("nzb-" + r.ID), nil
+	}
+	ps := h.prepare(owner, movieKey, "vault")
+	next, err := h.m.Failover(core.WithExplicitPlay(t.Context()), ps.ID, 0)
+	if err != nil || next.Resolution.Release.ID != "B" || !fetched.Load() {
+		t.Fatalf("failover: %v, fetched=%t", err, fetched.Load())
+	}
+}
 
 // Broken alternates are opened side by side, so the stall is one open,
 // not the sum of every broken one.

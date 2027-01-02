@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"time"
 )
 
 // SearchCacheRefiller requests best-effort, non-blocking candidate recovery for
@@ -34,10 +33,7 @@ type ReleaseBatchBlockChecker interface {
 	ReleasesBlocked(context.Context, []string) (map[string]bool, error)
 }
 
-// PreferenceFallbackObserver records picked-version cooldowns without waiting
-// for persistence, and checks only refreshed in-memory search results for recovery.
-// Recovery permits a new admission attempt; normal policy and health gates still apply.
+// PreferenceFallbackObserver records when another copy played in place of a pick.
 type PreferenceFallbackObserver interface {
-	RecordPreferenceFallback(context.Context, ResolveRequest, string, string, time.Duration)
-	PreferredVersionRecovered(context.Context, *Title, string, string, time.Time) bool
+	RecordPreferenceFallback(context.Context, ResolveRequest, string, string)
 }

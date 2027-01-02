@@ -103,12 +103,12 @@ func TestStudioLandscapeDeliveryFitsVerifiedArtworkInsideBorder(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		frame, err := png.Decode(bytes.NewReader(out))
+		frame, _, err := image.Decode(bytes.NewReader(out))
 		if err != nil {
 			t.Fatal(err)
 		}
 		inset := cfg.Layers.Border.inset(frame.Bounds())
-		if got := color.RGBAModel.Convert(frame.At(320, inset+2)); (got == red) != active {
+		if got := frame.At(320, inset+2); sameHue(got, red) != active {
 			t.Fatalf("verified=%t, pixel inside border = %v, inset=%d", active, got, inset)
 		}
 	}

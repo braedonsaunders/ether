@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // StartSegmentedHLS is the shared universal encoder seam after the Plex adapter has
@@ -28,8 +29,8 @@ func (b *Broker) StartSegmentedHLS(ctx context.Context, viewer *core.User, playI
 	}
 	copy := *entry
 	b.mu.Unlock()
-	if !b.currentMediaPolicy(ctx, v, &copy) {
-		return nil, core.ErrUnauthorized
+	if err := b.mayGoOn(ctx, v, &copy); err != nil {
+		return nil, err
 	}
 	ps, ok := b.deps.Playback.Session(playID)
 	if !ok || ps == nil || ps.UserID != v.ID || ps.Key != copy.public.Item || q.ReleaseID != ps.SourceReleaseID() {
@@ -45,6 +46,9 @@ func (b *Broker) StartSegmentedHLS(ctx context.Context, viewer *core.User, playI
 			return nil, err
 		}
 	}
+	if err := b.workerSubtitles(&q); err != nil {
+		return nil, err
+	}
 	if plexAppleTVClient(string(copy.public.Protocol), copy.caps) {
 		unlock, err := b.gates.Acquire(ctx, ownerGateKey(v.ID, copy.clientID))
 		if err != nil {
@@ -57,7 +61,7 @@ func (b *Broker) StartSegmentedHLS(ctx context.Context, viewer *core.User, playI
 	}
 	remote := b.deps.DistributedHLS
 	if remote != nil {
-		if len(q.TextSubtitleStreams) > 0 || !remote.Supports(q) {
+		if !remote.Supports(q) {
 			b.logLocalConversion(publicID, remote, q, false)
 		} else {
 			revision := sourceRevision(ps)
@@ -75,9 +79,7 @@ func (b *Broker) StartSegmentedHLS(ctx context.Context, viewer *core.User, playI
 					return hs, nil
 				}
 				if b.canFallbackLocally() && ctx.Err() == nil {
-					if b.deps.Logger != nil {
-						b.deps.Logger.Warn("remote transcode start failed; falling back to local transcoder", "session", publicID, "err", err)
-					}
+					b.logRemoteRefusal(publicID, err)
 					if fb, ok := remote.(distributedLocalFallback); ok {
 						fb.AbandonForLocalFallback(publicID)
 					}
@@ -127,6 +129,14 @@ func (b *Broker) SegmentedHLSSession(id string) (core.HLSSession, bool) {
 		return nil, false
 	}
 	return b.deps.Transcoder.Session(id)
+}
+
+// EndContinuousStream ends a continuous stream that another server converts.
+func (b *Broker) EndContinuousStream(ctx context.Context, id string) {
+	remote := b.deps.DistributedHLS
+	if ender, ok := remote.(frontend.ContinuousStreamEnder); ok && ownsDistributed(remote, id) {
+		ender.EndContinuousStream(ctx, id)
+	}
 }
 
 // StopSegmentedHLS handles local and remote encoder retirement through the broker.

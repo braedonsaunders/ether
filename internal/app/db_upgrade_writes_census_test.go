@@ -34,7 +34,7 @@ import (
 // structure leaves it as it was.
 var writesCensusBackfills = []string{
 	"stats_history_daily_backfill", "stats_source_play_backfill", "stats_live_home_backfill",
-	"stats_history_labels_backfill", "state_completed_year_backfill",
+	"stats_history_labels_backfill", "stats_report_rollup_backfill", "state_completed_year_backfill",
 	"catalog_episode_library_count_backfill", "catalog_owner_tag_counts_backfill",
 }
 
@@ -53,8 +53,10 @@ func oweBackfillsAgain(t *testing.T) func(*sql.DB) {
 				t.Fatal(err)
 			}
 		}
-		// The label fill adds what it counts: it starts again from nothing.
-		for _, q := range []string{`DELETE FROM stats_history_labels`, `UPDATE stats_history_labels_fill SET last=NULL, done=0`} {
+		// These add what they count: they start again from nothing.
+		for _, q := range []string{`DELETE FROM stats_history_labels`, `UPDATE stats_history_labels_fill SET last=NULL, done=0`,
+			`DELETE FROM stats_report_viewer_hours`, `DELETE FROM stats_report_title_hours`, `DELETE FROM stats_report_breakdown_minutes`,
+			`DELETE FROM stats_report_edges`, `DELETE FROM stats_report_edge_hours`, `UPDATE stats_report_fill SET last=NULL, done=0`} {
 			if _, err := db.ExecContext(ctx, q); err != nil {
 				t.Fatal(err)
 			}

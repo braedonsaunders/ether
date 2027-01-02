@@ -12,6 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/perftrace"
 )
@@ -378,9 +379,7 @@ func resumeUnderParentTypes(r *http.Request) []frontend.MediaType {
 
 func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, titles []frontend.Title, added map[frontend.RatingKey]any, total int, totalExact bool, offset int, latest bool) {
 	if latest {
-		if i.protocol == "jellyfin" {
-			r = i.noteUnplayedCounts(r, viewer, titles)
-		}
+		r = i.noteUnplayedCounts(r, viewer, titles)
 	}
 	r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), titles, i.host.BrowseClock()))
 	keys := make([]frontend.RatingKey, 0, len(titles))
@@ -472,6 +471,33 @@ type unplayedCountKey struct{}
 type unplayedCounts struct {
 	n      map[frontend.RatingKey]int
 	absent map[frontend.RatingKey]bool
+	late   map[frontend.RatingKey]bool                 // of those, the ones that are still being counted
+	states map[frontend.RatingKey]frontend.WatchStatus // of the episodes that wait for a copy
+}
+
+// countBegunWaiting puts the waiting episodes that the viewer has begun into a series'
+// or season's total, as they are in the badge.
+func (i *instance) countBegunWaiting(r *http.Request, viewer *frontend.Viewer, item map[string]any, title frontend.Title) {
+	if _, counted := item["RecursiveItemCount"]; !counted || len(title.Waiting) == 0 {
+		return
+	}
+	counts, _ := unplayedCountsFrom(r)
+	if counts.states == nil {
+		var err error
+		if counts.states, err = i.host.Experience.UserData(r.Context(), viewer, title.Waiting); err != nil {
+			return
+		}
+	}
+	begun := 0
+	for _, key := range title.Waiting {
+		if counts.states[key].WasPlayed() {
+			begun++
+		}
+	}
+	item["RecursiveItemCount"] = title.LeafCount + begun
+	if _, counted := item["ChildCount"]; counted && title.Type == "season" {
+		item["ChildCount"] = title.ChildCount + begun
+	}
 }
 
 func withUnplayedCounts(r *http.Request, counts map[frontend.RatingKey]int) *http.Request {
@@ -491,7 +517,7 @@ func unplayedCountsFrom(r *http.Request) (unplayedCounts, bool) {
 // in a few statements instead of listing each series' episodes. The badge
 // counts are those attachUnplayedCount works out for one series.
 func (i *instance) noteLocalUnplayedCounts(r *http.Request, viewer *frontend.Viewer, titles []frontend.Title) *http.Request {
-	if i == nil || i.protocol != "jellyfin" || r == nil || viewer == nil || i.host.Experience == nil {
+	if i == nil || i.protocol != "jellyfin" && i.protocol != "emby" || r == nil || viewer == nil || i.host.Experience == nil {
 		return r
 	}
 	local, ok := i.host.Experience.(interface {
@@ -500,23 +526,52 @@ func (i *instance) noteLocalUnplayedCounts(r *http.Request, viewer *frontend.Vie
 	if !ok {
 		return r
 	}
-	var keys []frontend.RatingKey
+	var keys, waiting []frontend.RatingKey
+	counts := unplayedCounts{absent: map[frontend.RatingKey]bool{}, late: map[frontend.RatingKey]bool{}}
 	for _, title := range titles {
-		if title.Type == "show" || title.Type == "season" {
-			keys = append(keys, title.Key)
+		if title.CountsLate {
+			// Its episodes are still being counted, and the badge needs them, too.
+			counts.absent[title.Key], counts.late[title.Key] = true, true
+		} else if title.Type == "show" || title.Type == "season" {
+			keys, waiting = append(keys, title.Key), append(waiting, title.Waiting...)
 		}
 	}
-	if len(keys) == 0 {
+	if len(keys) == 0 && len(counts.absent) == 0 {
 		return r
 	}
-	n, err := local.LocalUnplayedCounts(r.Context(), viewer, keys)
-	if err != nil {
-		return r
+	n := map[frontend.RatingKey]int{}
+	if len(keys) > 0 {
+		ctx, cancel := r.Context(), context.CancelFunc(func() {})
+		if until, ok := frontend.UnwatchedCountsUntil(ctx); ok {
+			ctx, cancel = context.WithDeadline(ctx, until)
+		}
+		found, err := local.LocalUnplayedCounts(ctx, viewer, keys)
+		late := ctx.Err() != nil && r.Context().Err() == nil
+		cancel()
+		switch {
+		case err == nil:
+			n = found
+		case late:
+			// The list goes out without the badges and is not kept so.
+			for _, key := range keys {
+				counts.late[key] = true
+			}
+			if e := responseexpiry.From(r.Context()); e != nil {
+				e.Limit(responseexpiry.Never)
+			}
+		case len(counts.absent) == 0:
+			return r
+		}
 	}
-	counts := unplayedCounts{n: n, absent: map[frontend.RatingKey]bool{}}
+	counts.n = n
 	for _, key := range keys {
 		if _, ok := n[key]; !ok {
 			counts.absent[key] = true
+		}
+	}
+	if len(waiting) > 0 {
+		if states, err := i.host.Experience.UserData(r.Context(), viewer, waiting); err == nil {
+			counts.states = states
 		}
 	}
 	return r.WithContext(context.WithValue(r.Context(), unplayedCountKey{}, counts))
@@ -541,6 +596,13 @@ func (i *instance) noteUnplayedCounts(r *http.Request, viewer *frontend.Viewer, 
 	counts, err := counter.UnplayedEpisodeCounts(r.Context(), viewer, keys)
 	if err != nil {
 		return r
+	}
+	// This count is also zero for a series with no stored episodes. Leave
+	// zeros to attachUnplayedCount, which tells that apart from all watched.
+	for key, n := range counts {
+		if n == 0 {
+			delete(counts, key)
+		}
 	}
 	return withUnplayedCounts(r, counts)
 }

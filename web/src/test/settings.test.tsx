@@ -287,6 +287,19 @@ describe("Settings", () => {
     expect(calls(fake, "PUT", "/config/subdl")).toHaveLength(0);
   });
 
+  it("counts only matching cards in Integrations search", async () => {
+    renderApp("/services");
+    await screen.findByRole("article", { name: "MediUX" });
+    const search = screen.getByRole("searchbox", { name: "Search integrations" });
+    const empty = "No integration matches your search.";
+    fireEvent.change(search, { target: { value: "xyzzy" } });
+    expect(screen.getByText(empty)).toBeVisible();
+    fireEvent.change(search, { target: { value: "Trakt" } });
+    expect(screen.queryByText(empty)).toBeNull();
+    expect(screen.getByRole("article", { name: "Trakt" })).toBeVisible();
+    expect(screen.queryByRole("article", { name: "MediUX" })).toBeNull();
+  });
+
   it("lists catalogue sources with TMDB first alongside other integrations", async () => {
     renderApp("/services");
     const required = await screen.findByRole("region", { name: "Catalogues" }, WAIT);

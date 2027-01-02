@@ -169,7 +169,7 @@ func (c *Catalog) CreateManualTitle(ctx context.Context, in ManualTitleInput, pr
 		}
 	}
 	if t.Type == core.TypeShow {
-		if err := writeManualShow(ctx, tx, &t, in.Seasons, now, postgres); err != nil {
+		if err := c.writeManualShow(ctx, tx, &t, in.Seasons, now, postgres); err != nil {
 			return nil, err
 		}
 	}
@@ -247,6 +247,12 @@ func RetireManualTitle(ctx context.Context, tx *sql.Tx, from, to core.RatingKey)
 		{`INSERT INTO catalog_title_overrides(key,field,source_value,value) SELECT CAST(? AS BIGINT),'stillImage','','' FROM catalog_manual_artwork WHERE key=? AND kind='still' ON CONFLICT DO NOTHING`, []any{to, to}},
 		{`DELETE FROM catalog_manual_artwork WHERE key=?`, []any{from}},
 		{`DELETE FROM catalog_titles WHERE key=?`, []any{from}},
+	}
+	if kind := to.Kind(); kind == core.KindMovie || kind == core.KindShow {
+		// Accepting a match on a title added by hand is the owner's own choice.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_owner_includes(key,added_at) VALUES(?,?) ON CONFLICT(key) DO NOTHING`, to, time.Now().Unix()); err != nil {
+			return err
+		}
 	}
 	for _, s := range statements {
 		if _, err := tx.ExecContext(ctx, s.sql, s.args...); err != nil {

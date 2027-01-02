@@ -273,7 +273,7 @@ func newTestEngine(t testing.TB, f core.ArticleFetcher, cache core.SegmentCache,
 
 func openSource(t testing.TB, e *Engine, id string, doc []byte) core.MediaSource {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	src, err := e.Open(ctx, id, doc)
 	if err != nil {

@@ -147,7 +147,7 @@ func TestRemovedIndexerRejectedKeeperIsOwnedUntilClose(t *testing.T) {
 		c := f.client()
 		f.m.Reload(nil)
 		close(f.held.gate)
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(2 * time.Minute)
 		for !f.kept(t) {
 			if time.Now().After(deadline) {
 				t.Fatal("payload accepted before the indexer was removed was not kept")

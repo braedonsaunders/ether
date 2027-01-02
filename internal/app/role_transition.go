@@ -17,10 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 )
 
-const (
-	rolePendingFile           = "role_pending.json"
-	defaultRoleChangeMaxDrain = 5 * time.Minute
-)
+const rolePendingFile = "role_pending.json"
 
 var (
 	roleChangePollInterval     = time.Second
@@ -270,52 +267,95 @@ func (a *App) stepDownLeader() {
 	}
 }
 
-func (a *App) scheduleRoleChangeRestart() {
-	if a == nil {
-		return
-	}
-	a.setDrainOwner(drainOwnerRoleChange, true)
-	a.applyDrainState("role_change")
-	if a.cluster != nil && a.cluster.IsLeader() {
-		a.stepDownLeader()
+// changeRoles takes the roles this server is to have after its next restart, which
+// comes by itself once nobody is interrupted. They are saved only then: a server
+// whose saved roles no longer have Live TV gives it up at once, viewers and all.
+func (a *App) changeRoles(target config.NodeRoles) error {
+	target = slices.Clone(target)
+	if err := a.markRoles(target); err != nil { // the data folder must take them later
+		return err
 	}
 	if !a.restartBound() {
-		return
+		return a.saveRoles(target)
 	}
-	maxDrain := defaultRoleChangeMaxDrain
-	if a.cfg != nil {
-		if d := time.Duration(a.cfg.Get().Updates.MaxDrain); d > 0 {
-			maxDrain = d
+	if a.newRoles.Swap(&target) != nil {
+		return nil // already waiting; it takes the newest wish
+	}
+	ctx := a.restartContext()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	since := a.drainForRoles(ctx, time.Time{})
+	go a.restartIntoRoles(ctx, since)
+	return nil
+}
+
+func (a *App) markRoles(target config.NodeRoles) error {
+	if a.opts.DataDir == "" {
+		return nil
+	}
+	return writeRolePendingMarker(a.opts.DataDir, a.cfg.Get().Server.NodeRoles, target)
+}
+
+func (a *App) saveRoles(target config.NodeRoles) error {
+	if err := a.markRoles(target); err != nil {
+		return err
+	}
+	return a.cfg.Update(func(c *config.Config) error {
+		c.Server.NodeRoles = slices.Clone(target)
+		return nil
+	})
+}
+
+// drainForRoles keeps new viewers away while this server waits to restart, as long as
+// another one takes them or nobody is left here. It returns since when.
+func (a *App) drainForRoles(ctx context.Context, since time.Time) time.Time {
+	drain := a.restartActive() == 0
+	if !drain && a.cluster != nil {
+		self := a.cluster.Self()
+		nodes, err := a.cluster.Nodes(ctx)
+		drain = !self.ServerEligible() || err == nil && hasOtherServingPeer(nodes, self.ID)
+	}
+	switch {
+	case drain && since.IsZero():
+		since = time.Now()
+	case !drain && !since.IsZero():
+		since = time.Time{}
+	default:
+		return since
+	}
+	a.setDrainOwner(drainOwnerRoleChange, drain)
+	a.applyDrainState("role_change")
+	return since
+}
+
+func (a *App) restartIntoRoles(ctx context.Context, since time.Time) {
+	ticker := time.NewTicker(roleChangePollInterval)
+	defer ticker.Stop()
+	for {
+		target := a.newRoles.Load()
+		back := rolesEqual(*target, a.cfg.Get().Server.NodeRoles)
+		if !back && !since.IsZero() && time.Since(since) >= roleChangePropagationGrace && a.restartActive() == 0 {
+			err := a.saveRoles(*target)
+			if err == nil {
+				a.triggerRoleChangeRestart()
+				return
+			}
+			if a.log != nil {
+				a.log.Error("could not save this server's new role; it keeps the one it has", "err", err)
+			}
+			back = true
 		}
-	}
-	runCtx := a.restartContext()
-	if runCtx == nil {
-		runCtx = context.Background()
-	}
-	poll := roleChangePollInterval
-	if poll <= 0 {
-		poll = time.Second
-	}
-	grace := roleChangePropagationGrace
-	go func() {
-		start := time.Now()
-		if a.restartActive() == 0 && grace <= 0 {
-			a.triggerRoleChangeRestart()
+		if back && a.newRoles.CompareAndSwap(target, nil) {
+			a.setDrainOwner(drainOwnerRoleChange, false)
+			a.applyDrainState("role_change")
 			return
 		}
-		ticker := time.NewTicker(poll)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-runCtx.Done():
-				return
-			case <-ticker.C:
-				elapsed := time.Since(start)
-				if elapsed >= maxDrain || (a.restartActive() == 0 && elapsed >= grace) {
-					a.triggerRoleChangeRestart()
-					return
-				}
-			}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			since = a.drainForRoles(ctx, since)
 		}
-	}()
+	}
 }

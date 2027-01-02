@@ -166,27 +166,42 @@ func QueryReadWithoutJIT(ctx context.Context, db *sql.DB, query string, args ...
 	if DialectOf(db) != Postgres {
 		return QueryRead(ctx, db, query, args...)
 	}
-	reader, finish, err := localPostgresRead(ctx, db, postgresReadWithoutJIT)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := reader.QueryContext(ctx, query, args...)
-	if err != nil {
+	for retry := true; ; retry = false {
+		reader, finish, err := localPostgresRead(ctx, db, postgresReadWithoutJIT)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := reader.QueryContext(ctx, query, args...)
+		if err == nil {
+			return &ReadRows{Rows: rows, release: finish}, nil
+		}
 		finish()
-		return nil, err
+		// This helper owns the read-only transaction and has handed out
+		// no rows. A new one picks up the store's serial mode.
+		if !retry || !postgresSharedMemory(err, false) || !retryablePostgresRead(ctx, query) {
+			return nil, err
+		}
 	}
-	return &ReadRows{Rows: rows, release: finish}, nil
 }
 
 // ScanReadWithoutJIT applies the same PostgreSQL setting to a single ranked
 // aggregate. The read-only transaction resets it before the next checkout.
 func ScanReadWithoutJIT(ctx context.Context, db *sql.DB, query string, args []any, dest ...any) error {
-	reader, finish, err := localPostgresRead(ctx, db, postgresReadWithoutJIT)
+	rows, err := QueryReadWithoutJIT(ctx, db, query, args...)
 	if err != nil {
 		return err
 	}
-	defer finish()
-	return reader.QueryRowContext(ctx, query, args...).Scan(dest...)
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		return sql.ErrNoRows
+	}
+	if err := rows.Scan(dest...); err != nil {
+		return err
+	}
+	return rows.Close()
 }
 
 func scheduledReadConn(ctx context.Context, db *sql.DB, gate *CatalogueReadGate) (*sql.Conn, func(), error) {

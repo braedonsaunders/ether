@@ -17,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/clusterconfig"
+	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/datafs"
@@ -231,6 +232,27 @@ func (a *App) checkLibrarySources(ctx context.Context, svc *problems.Service) {
 	}
 }
 
+// onListFill tells the owner of a collection that keeps failing before it was ever
+// filled, and takes that back.
+func (a *App) onListFill(ev collections.FillEvent) {
+	svc := a.problemsService()
+	if svc == nil {
+		return
+	}
+	a.background.Start(originated("collection problem", func(ctx context.Context) {
+		if !ev.Failing {
+			svc.Recover(ctx, problems.TypeListNotFilled, ev.CollectionID, ev.Name+" is filled")
+			return
+		}
+		svc.Report(ctx, problems.Occurrence{
+			Type:    problems.TypeListNotFilled,
+			Subject: problems.Subject{Kind: "collection", ID: ev.CollectionID, Name: ev.Name},
+			Text:    ev.Name + " couldn't be filled",
+			Detail:  map[string]string{"error": ev.Reason},
+		})
+	}))
+}
+
 func (a *App) reportHomeSourceFailure(issue frontend.HomeSourceIssue) {
 	if issue.PluginID == "" {
 		return
@@ -334,21 +356,6 @@ func (a *App) resolveUHDPaused() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	svc.Recover(ctx, problems.TypeLiveUHDPaused, uhdChannelsSubject, "A 4K channel played again")
-}
-
-// reportUHDPaused tells the owner that Live TV holds new channels at 1080p.
-func (a *App) reportUHDPaused(until time.Time) {
-	svc := a.problemsService()
-	if svc == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	svc.Report(ctx, problems.Occurrence{
-		Type:    problems.TypeLiveUHDPaused,
-		Subject: problems.Subject{Kind: "encoder", ID: uhdChannelsSubject, Name: "4K channels"},
-		Detail:  map[string]string{"until": until.UTC().Format(time.RFC3339)},
-	})
 }
 
 // watchDatabaseReaders raises a problem while a reader keeps the built-in

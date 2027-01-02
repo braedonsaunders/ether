@@ -176,7 +176,7 @@ func (t nodeControlTarget) Observe() (nodecontrol.Observed, []nodecontrol.Capabi
 		HardwareEncoderWorking: workingHW,
 		Name:                   selfName,
 		Roles:                  selfRoles,
-		RoleRestartPending:     a.activeDrainOwners()&drainOwnerRoleChange != 0,
+		RoleRestartPending:     a.newRoles.Load() != nil,
 		SelfUpdateSupported:    selfUpdateSupported,
 		UpdateState:            updateState,
 	}, caps
@@ -256,6 +256,9 @@ func (t nodeControlTarget) Apply(ctx context.Context, p nodecontrol.Patch) strin
 		}
 		if a.cfg != nil {
 			currentRoles = slices.Clone(a.cfg.Get().Server.NodeRoles)
+			if next := a.newRoles.Load(); next != nil {
+				currentRoles = *next
+			}
 		}
 		roleChangeNeeded = !rolesEqual(currentRoles, *p.Roles)
 	}
@@ -303,19 +306,9 @@ func (t nodeControlTarget) Apply(ctx context.Context, p nodecontrol.Patch) strin
 		a.stepDownLeader()
 	}
 	if p.Roles != nil && roleChangeNeeded {
-		targetRoles := slices.Clone(*p.Roles)
-		if a.opts.DataDir != "" {
-			if err := writeRolePendingMarker(a.opts.DataDir, currentRoles, targetRoles); err != nil {
-				return "save_failed"
-			}
-		}
-		if err := a.cfg.Update(func(c *config.Config) error {
-			c.Server.NodeRoles = slices.Clone(targetRoles)
-			return nil
-		}); err != nil {
+		if err := a.changeRoles(*p.Roles); err != nil {
 			return "save_failed"
 		}
-		a.scheduleRoleChangeRestart()
 	}
 	if p.TriggerUpdate != nil {
 		if err := a.updates.mgr.UpdateNow(false); err != nil {

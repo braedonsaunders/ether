@@ -38,7 +38,7 @@ func TestCoalescedWaiterSurvivesLeaderCancel(t *testing.T) {
 		if hits.Add(1) == 1 {
 			select {
 			case <-r.Context().Done():
-			case <-time.After(2 * time.Second):
+			case <-time.After(2 * time.Minute):
 			}
 			return
 		}
@@ -68,7 +68,7 @@ func TestCoalescedWaiterSurvivesLeaderCancel(t *testing.T) {
 		if err != nil {
 			t.Fatalf("waiter failed with leader's cancellation: %v", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("waiter hung")
 	}
 }

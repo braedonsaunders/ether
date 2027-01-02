@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -56,6 +57,19 @@ func (s *State) CalendarInterests(ctx context.Context, userID int64, favorites b
 	SELECT CAST(0 AS BIGINT), subject_id FROM favorites_items WHERE viewer_id=? AND kind='title'`
 		args = append(args, userID)
 	}
+	waiting := map[string]string{core.WatchlistList: ""}
+	if favorites {
+		waiting[core.FavoritesList] = core.FavoriteTitle
+	}
+	var added []core.RatingKey
+	for list, prefix := range waiting {
+		for subject, change := range s.WaitingList(userID, list) {
+			id, ok := strings.CutPrefix(subject, prefix)
+			if key, err := core.ParseRatingKey(id); ok && err == nil && change.On {
+				added = append(added, key)
+			}
+		}
+	}
 	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), query, args...)
 	if err != nil {
 		return nil, err
@@ -68,6 +82,9 @@ func (s *State) CalendarInterests(ctx context.Context, userID int64, favorites b
 			seen[key] = true
 			out = append(out, key)
 		}
+	}
+	for _, key := range added {
+		add(key)
 	}
 	for rows.Next() {
 		var key int64

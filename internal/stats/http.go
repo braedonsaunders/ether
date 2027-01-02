@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/usenet"
 )
@@ -50,6 +49,7 @@ func (s *Service) Handler() http.Handler {
 		}
 		if s.opts.StopSession != nil {
 			if err := s.opts.StopSession(r.PathValue("id")); err != nil {
+				s.opts.Logger.Warn("could not stop session", "session", r.PathValue("id"), "error", err)
 				fail(w, 500, "Could not stop session")
 				return
 			}
@@ -102,9 +102,6 @@ func (s *Service) Handler() http.Handler {
 			s.opts.Logger.WarnContext(r.Context(), "read playback history", "err", err)
 			fail(w, 500, "History unavailable")
 			return
-		}
-		for i := range page.Rows {
-			page.Rows[i].PluginItem = core.RatingKey(page.Rows[i].Key).IsPluginKey()
 		}
 		if withTotals {
 			reply(w, 200, page)

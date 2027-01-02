@@ -1008,7 +1008,8 @@ func (s *Service) ownedMemberBatchCounter(ctx context.Context, v *core.User, sto
 				ids = append(ids, id)
 			}
 		}
-		if core.RequestedCollectionListOptions(ctx).MemberPresenceOnly && s.d.CollectionMemberPresence != nil {
+		// Whether there is a collection doesn't need all of its titles counted.
+		if options := core.RequestedCollectionListOptions(ctx); (options.MemberPresenceOnly || options.ExistsOnly) && s.d.CollectionMemberPresence != nil {
 			return s.d.CollectionMemberPresence(ctx, f, ids)
 		}
 		return s.d.CollectionMemberCounts(ctx, f, ids)

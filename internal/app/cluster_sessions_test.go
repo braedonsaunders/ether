@@ -80,9 +80,11 @@ func twoClusterApps(t *testing.T) (*App, *App) {
 	return a, b
 }
 
+// until ends a test that hangs. It is no claim about speed: a slow runner needs
+// more than ten seconds to start a server on a new schema.
 func until(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out: %s", what)

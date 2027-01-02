@@ -19,6 +19,7 @@ type markerCommitCallbacks struct {
 
 type postgresCatalogueCommitObserver struct {
 	onCommit atomic.Pointer[markerCommitCallbacks]
+	readMode *pgReadMode
 }
 
 // FollowPostgresMarkerCommits wakes each fold whose marker was queued by a
@@ -62,16 +63,25 @@ func (o *postgresCatalogueCommitObserver) configure(_ context.Context, cfg *pgx.
 
 type postgresCatalogueCommitTrace struct {
 	observer         *postgresCatalogueCommitObserver
+	query            string
 	cataloguePending bool // used only by this pgx connection
 	policyPending    bool
 	backfillWaits    map[string]struct{}
 }
 
-func (t *postgresCatalogueCommitTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+func (t *postgresCatalogueCommitTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	t.query = data.SQL
 	return ctx
 }
 
-func (t *postgresCatalogueCommitTrace) TraceQueryEnd(_ context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
+func (t *postgresCatalogueCommitTrace) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
+	query := t.query
+	t.query = ""
+	if data.Err != nil && classifySQL(query, true) == readsRows {
+		// A streamed read can fail after the caller already has rows.
+		// Record the failure for later reads without replaying that stream.
+		t.observer.readMode.disableParallelReads(ctx, data.Err)
+	}
 	if len(t.backfillWaits) != 0 {
 		if census := runningCensus(); census != nil {
 			counts := CensusBackfill{GateWaits: 1}

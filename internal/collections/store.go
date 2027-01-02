@@ -506,7 +506,7 @@ func specJSON(sp core.CollectionSpec) (string, error) {
 	// Server-maintained fields are columns, not part of the document.
 	sp.ID, sp.UpdatedAt, sp.LastBuiltAt, sp.ItemCount = "", nil, nil, 0
 	sp.BuiltIn, sp.RatingKey, sp.Warnings, sp.OwnerUserID = false, "", nil, 0
-	sp.RowPluginID, sp.RowPluginName, sp.Updates = "", "", ""
+	sp.RowPluginID, sp.RowPluginName, sp.Updates, sp.Fill = "", "", "", nil
 	b, err := json.Marshal(sp)
 	return string(b), err
 }
@@ -559,6 +559,7 @@ func (s *Service) updateRowWarnings(ctx context.Context, id int64, sp core.Colle
 	if err := s.writeSpecUpdate(ctx, id, sp, keepBuild, warnings, setWarnings, nil); err != nil {
 		return err
 	}
+	s.endBuilds(id, membershipKey(asStored(sp)))
 	s.forgetRowMemo(ctx)
 	return nil
 }
@@ -582,8 +583,33 @@ func (s *Service) writeSpecUpdateOn(ctx context.Context, tx *sql.Tx, id int64, s
 	if err != nil {
 		return err
 	}
-	q := `UPDATE collections_specs SET ` + specDocumentColumns + `,updated_at=?`
-	args := append(specDocumentArgs(js), s.now().Unix())
+	var previousJSON, browseType string
+	var owner, builtin, browseMode int
+	dialect := store.DialectOf(s.db)
+	previousQuery := "SELECT spec_json,owner_user_id,builtin,browse_type,browse_mode FROM collections_specs WHERE id=?"
+	if dialect == store.Postgres {
+		previousQuery += " FOR UPDATE"
+	}
+	if err := tx.QueryRowContext(ctx, previousQuery, id).Scan(&previousJSON, &owner, &builtin, &browseType, &browseMode); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	columns, args := specDocumentChange(js, browseType, browseMode)
+	q := `UPDATE collections_specs SET ` + columns + `,updated_at=?`
+	args = append(args, s.now().Unix())
+	if keepBuild && expected == nil {
+		// What is stored may be another save's by now, and its list with it.
+		var was core.CollectionSpec
+		if err := json.Unmarshal([]byte(previousJSON), &was); err == nil {
+			normalizeStoredSpec(&was, nil)
+			keepBuild = membershipSpecEqual(was, sp)
+		}
+	}
+	if keepBuild {
+		// The build is of the new document as well: the next refresh goes on from it
+		// (delta.go).
+		q += `,change_spec=CASE WHEN change_spec=? THEN ? ELSE change_spec END`
+		args = append(args, specDigest(previousJSON), specDigest(js))
+	}
 	if setWarnings {
 		wj, _ := json.Marshal(warnings)
 		if warnings == nil {
@@ -603,16 +629,6 @@ func (s *Service) writeSpecUpdateOn(ctx context.Context, tx *sql.Tx, id int64, s
 	if expected != nil {
 		q += ` AND spec_json=?`
 		args = append(args, expected.rawSpec)
-	}
-	var previousJSON string
-	var owner, builtin int
-	dialect := store.DialectOf(s.db)
-	previousQuery := "SELECT spec_json,owner_user_id,builtin FROM collections_specs WHERE id=?"
-	if dialect == store.Postgres {
-		previousQuery += " FOR UPDATE"
-	}
-	if err := tx.QueryRowContext(ctx, previousQuery, id).Scan(&previousJSON, &owner, &builtin); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
 	}
 	res, err := tx.ExecContext(ctx, q, args...)
 	if err != nil {
@@ -661,7 +677,12 @@ func (s *Service) deleteRowMatching(ctx context.Context, id int64, expected *spe
 	return nil
 }
 
-func (s *Service) deleteRowOnce(ctx context.Context, id int64, expected *specRow, check func() error) error {
+func (s *Service) deleteRowOnce(ctx context.Context, id int64, expected *specRow, check func() error) (err error) {
+	defer func() {
+		if err == nil {
+			s.endBuilds(id, "")
+		}
+	}()
 	remove := func() error {
 		if check != nil {
 			if err := check(); err != nil {
@@ -684,6 +705,7 @@ func (s *Service) deleteRowTx(ctx context.Context, id int64, prunePages bool) er
 }
 
 func (s *Service) deleteMatchingRowTx(ctx context.Context, id int64, prunePages bool, expected *specRow) error {
+	s.readAhead(ctx, id, nil, nil, nil)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -793,19 +815,45 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 			}
 		}
 	}
+	changes := s.readAhead(ctx, id, keys, unshared, save.sortKeys)
+	return s.inShortTurns(ctx, changes, func(ctx context.Context, turn time.Duration) (time.Time, []string, error) {
+		return s.writeBuild(ctx, turn, id, expected, resolved, keys, unshared, itemCount, wj, hash, at, incomplete || partial, save, pluginIDs)
+	})
+}
+
+// writeBuild is one try of saveBuildWithRefs. It is undone when it holds the database for
+// longer than turn, or goes on for as long as it takes when turn is 0.
+func (s *Service) writeBuild(ctx context.Context, turn time.Duration, id int64, expected, resolved string, keys []core.RatingKey, unshared map[core.RatingKey]bool, itemCount int, warnings []byte, hash string, at time.Time, onlyFirst bool, save memberSave, pluginIDs map[core.RatingKey]PluginItemIdentity) (_ time.Time, _ []string, err error) {
 	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
 	if err != nil {
 		return time.Time{}, nil, err
 	}
 	defer finish()
-	q := `UPDATE collections_specs SET build_hash=build_hash`
+	if turn > 0 {
+		whole := ctx
+		var end context.CancelFunc
+		ctx, end = context.WithTimeout(ctx, turn)
+		defer end()
+		defer func() {
+			if err != nil && ctx.Err() != nil && whole.Err() == nil {
+				err = errTurnOver
+			}
+		}()
+	}
+	// This takes the row, and nothing follows a column that stays as it is.
+	q := `UPDATE collections_specs SET change_spec=change_spec`
 	var args []any
 	if resolved != expected {
-		q = `UPDATE collections_specs SET ` + specDocumentColumns
-		args = specDocumentArgs(resolved)
+		var browseType string
+		var browseMode int
+		if err := tx.QueryRowContext(ctx, `SELECT browse_type,browse_mode FROM collections_specs WHERE id=?`, id).Scan(&browseType, &browseMode); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return time.Time{}, nil, err
+		}
+		columns, documentArgs := specDocumentChange(resolved, browseType, browseMode)
+		q, args = `UPDATE collections_specs SET `+columns, documentArgs
 	}
 	q += ` WHERE id=? AND spec_json=?`
-	if incomplete || partial {
+	if onlyFirst {
 		// The row can acquire a build after it was read, including on another
 		// node. Check before changing the spec, member rows or report.
 		q += ` AND last_built_at=0`
@@ -817,7 +865,7 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 	if n, err := result.RowsAffected(); err != nil {
 		return time.Time{}, nil, err
 	} else if n != 1 {
-		if incomplete || partial {
+		if onlyFirst {
 			return time.Time{}, nil, errIncompleteBuild
 		}
 		return time.Time{}, nil, errBuildSuperseded
@@ -830,8 +878,8 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 	// between them (member_positions.go).
 	plan := planMembers(old, keys, unshared, save.sortKeys)
 	report := buildReport{
-		hash: hash, at: at, itemCount: itemCount, warnings: wj,
-		partial: incomplete || partial, membersPlain: plainMembers(keys, unshared),
+		hash: hash, at: at, itemCount: itemCount, warnings: warnings,
+		partial: onlyFirst, membersPlain: plainMembers(keys, unshared),
 		changeEpoch: save.changeEpoch, changePos: save.changePos,
 		memberCount: len(keys), changeSpec: specDigest(resolved), listsRead: save.listsRead,
 	}

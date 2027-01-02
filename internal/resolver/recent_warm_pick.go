@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -24,7 +25,7 @@ type warmPickKey struct {
 }
 
 func recentWarmKey(req core.ResolveRequest) (warmPickKey, bool) {
-	if req.Prefer != "" || len(req.Exclude) != 0 || len(req.ExcludeReleases) != 0 || len(req.SetAsideSlow) != 0 {
+	if req.Prefer != "" || len(req.Exclude) != 0 || len(req.ExcludeReleases) != 0 {
 		return warmPickKey{}, false
 	}
 	return playPickKey(req)
@@ -67,8 +68,7 @@ func (s *Service) rememberWarmPick(key warmPickKey, res *core.Resolution, unveri
 }
 
 // ForgetTransientPick drops in-memory warm and automatic-slot caches for a
-// release whose playback open failed or timed out, so the next press does not
-// reuse the stalled pick before exclusions run.
+// release whose playback open failed or timed out, so a fresh resolve can weigh it again.
 func (s *Service) ForgetTransientPick(title core.RatingKey, rel core.Release) {
 	if s == nil || (rel.ID == "" && rel.EffectiveContentID() == "" && rel.SourceHash == "" && rel.InfoHash == "" && rel.StreamURL == "") {
 		return
@@ -85,6 +85,67 @@ func (s *Service) ForgetTransientPick(title core.RatingKey, rel core.Release) {
 			delete(s.recentAutoSelections, k)
 		}
 	}
+}
+
+// OwnFilesChanged drops what Auto was last seen to take. A file added to or
+// gone from a library changes what Play opens, and a version list must not name
+// the copy taken before that. The other nodes of a cluster do the same.
+func (s *Service) OwnFilesChanged() {
+	s.forgetOwnFiles(0)
+	s.notify("ownfiles")
+}
+
+// OwnFileMeasured is OwnFilesChanged for a file of one film or show of which more
+// is known now.
+func (s *Service) OwnFileMeasured(title core.RatingKey) {
+	if title == 0 {
+		return
+	}
+	s.forgetOwnFiles(title)
+	// A viewer may be waiting for this file.
+	go s.notify("ownfiles:" + strconv.FormatInt(int64(title), 10))
+}
+
+func (s *Service) forgetOwnFiles(title core.RatingKey) {
+	s.mu.Lock()
+	s.ownFiles++
+	if title == 0 || len(s.ownFilesOf) >= 4096 {
+		s.ownFilesAll = s.ownFiles
+		clear(s.ownFilesOf)
+	} else {
+		if s.ownFilesOf == nil {
+			s.ownFilesOf = make(map[core.RatingKey]uint64)
+		}
+		s.ownFilesOf[title] = s.ownFiles
+	}
+	for k := range s.recentAutoSelections {
+		if title == 0 || k.title == title || k.show == title {
+			delete(s.recentAutoSelections, k)
+		}
+	}
+	s.mu.Unlock()
+	if title == 0 {
+		s.InvalidateDetailVariants()
+	}
+}
+
+// OwnFilesCount changes with every change of any of the owner's files.
+func (s *Service) OwnFilesCount() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ownFiles
+}
+
+// OwnFilesRevision changes with the owner's files, for a title also when one of its
+// own is measured. What a page or a version list keeps about it holds for one revision.
+func (s *Service) OwnFilesRevision(title *core.Title) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	revision := s.ownFilesAll
+	if title != nil {
+		revision = max(revision, s.ownFilesOf[title.Key], s.ownFilesOf[title.ShowKey])
+	}
+	return revision
 }
 
 func (s *Service) peekWarmPick(key warmPickKey) recentWarmPick {
@@ -210,6 +271,7 @@ func (s *Service) reuseVerifiedPlay(ctx context.Context, req core.ResolveRequest
 	s.preferCachedUsenetPeers(ctx, req, ranked, &local)
 	rankAutoVideoCopy(ranked)
 	keepAudioFallbacksLast(ranked)
+	ranked = s.arrangeOneGamble(ctx, req, ranked, &local)
 	i := slices.IndexFunc(ranked, func(c candidate) bool { return pick.matches(c.rel) })
 	if i < 0 || !s.canReuseAutoWinner(req.Title.Key, ranked, i, &local) {
 		return nil

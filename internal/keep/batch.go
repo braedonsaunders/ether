@@ -400,7 +400,7 @@ func (s *Store) each(ctx context.Context, query string, scan func(*sql.Rows) err
 
 // pageReady is nil once the steps the title rows are read with are there.
 func (s *Store) pageReady(ctx context.Context) error {
-	ready, err := s.applied(ctx, "keep", 18, jobColumnsStep, everHeldStep, versionStep)
+	ready, err := s.applied(ctx, "keep", SchemaStep)
 	if err == nil && ready {
 		ready, err = s.applied(ctx, "vault", 26) // vault_members.file_sum
 	}
@@ -797,18 +797,12 @@ func bonus(out JobOutcome, further, everHeld bool) bool {
 	return out == JobExhausted && further && !everHeld
 }
 
-// needSeed fills job_need for existing bindings after both indexes exist;
-// writes keep it from keep/18 and keep/19 on (refreshNeeds). Both run while
-// later steps of Keep's schema may still be missing, so they read
-// needColumns only.
+// needSeed fills job_need for bindings from before SchemaStep; writes keep it from
+// then on (refreshNeeds).
 const needSeed = "keep_job_need"
 
 func init() {
-	// The warning a title gives the owner (fillNeeds): its job's, as
-	// jobOutcome says, or a hand pick's kept-open note.
-	store.Register("keep", 19, `ALTER TABLE keep_bindings ADD COLUMN job_need TEXT NOT NULL DEFAULT '';`)
-	store.Register("keep", 20, `CREATE INDEX keep_bindings_attention ON keep_bindings(keep_id,title_key) WHERE job_need<>'';`)
-	store.RegisterAfterVersion(needSeed, 1, "keep", 20)
+	store.RegisterAfterVersion(needSeed, 1, "keep", SchemaStep)
 	store.Register(needSeed, 1, "")
 	store.RegisterSQLiteChunks(needSeed, 1, seedNeeds(store.SQLite))
 	store.RegisterPostgresChunks(needSeed, 1, seedNeeds(store.Postgres))
@@ -843,18 +837,18 @@ func seedNeeds(d store.Dialect) func(context.Context, *sql.Tx, string) (string, 
 		} else if !done {
 			where, args = where+` AND (b.keep_id,b.title_key)<=(?,?)`, append(args, to[0], to[1])
 		}
-		_, err = fillNeeds(ctx, tx, d, nil, recorded(ctx, tx, 23), recorded(ctx, tx, renumberStep), recorded(ctx, tx, lossStep), recorded(ctx, tx, everHeldStep, versionStep), where, args...)
+		_, err = fillNeeds(ctx, tx, d, nil, recorded(ctx, tx, SchemaStep), recorded(ctx, tx, SchemaStep), recorded(ctx, tx, SchemaStep), recorded(ctx, tx, SchemaStep), where, args...)
 		return fmt.Sprint(to[0], to[1]), done, err
 	}
 }
 
 // CheckNeeds corrects the stored warnings of the next 256 bindings after
 // cursor (empty at first), in a leader's transaction, and reports whether
-// they were the last. A server from before keep/19 changes jobs without
+// they were the last. A server from before SchemaStep changes jobs without
 // their warnings, on either side of the seed, so each new leader checks them
 // all once. ErrPending until the columns are there.
 func (s *Store) CheckNeeds(ctx context.Context, cursor string) (next string, done bool, err error) {
-	if ok, err := s.applied(ctx, "keep", 18, 19); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return cursor, false, cmp.Or(err, ErrPending)
 	}
 	err = s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
@@ -880,18 +874,17 @@ func (s *Store) needsMoved(ctx context.Context, where string, args ...any) (bool
 	if id, ok := args[0].(int64); ok && where == oneBinding {
 		s.touchKeep(id)
 	}
-	moved, err := fillNeeds(ctx, s.db, store.DialectOf(s.pool), func() (bool, error) { return s.applied(ctx, "keep", 18, 19) },
-		func() (bool, error) { return s.applied(ctx, "keep", 23) }, func() (bool, error) { return s.applied(ctx, "keep", renumberStep) }, func() (bool, error) { return s.lossesKnown(ctx) },
-		func() (bool, error) { return s.applied(ctx, "keep", everHeldStep, versionStep) }, where, args...)
+	moved, err := fillNeeds(ctx, s.db, store.DialectOf(s.pool), func() (bool, error) { return s.applied(ctx, "keep", SchemaStep) },
+		func() (bool, error) { return s.applied(ctx, "keep", SchemaStep) }, func() (bool, error) { return s.applied(ctx, "keep", SchemaStep) }, func() (bool, error) { return s.lossesKnown(ctx) },
+		func() (bool, error) { return s.applied(ctx, "keep", SchemaStep) }, where, args...)
 	if moved {
 		s.tellList() // also of a title that has no row there
 	}
 	return moved, err
 }
 
-// recorded reads in q whether a step of Keep's is recorded (keep/23, the
-// kept-open note; keep/30, the renumbered mark), for the fills that have no
-// store.
+// recorded reads in q whether a step of Keep's is recorded, for the fills that have
+// no store.
 func recorded(ctx context.Context, q querier, versions ...int) func() (bool, error) {
 	return func() (bool, error) {
 		var n int
@@ -1110,7 +1103,7 @@ func (s *Store) attentionPlaces(ctx context.Context, after int64, title core.Rat
 	// Counting a show's episodes takes every warning there is: only a
 	// household with a show pays for that. Before the index is built no show
 	// can keep one, and telling that would take every reason there is.
-	any, err := s.applied(ctx, "keep", showReasonsStep)
+	any, err := s.applied(ctx, "keep", SchemaStep)
 	if err == nil && any {
 		err = s.db.QueryRowContext(ctx, anyShowEpisodeSQL).Scan(&any)
 	}
@@ -1149,7 +1142,7 @@ func (s *Store) attentionPlaces(ctx context.Context, after int64, title core.Rat
 // versionPlaces adds the places of titles of which only a further version warns. Before
 // the step is recorded there is none.
 func (s *Store) versionPlaces(ctx context.Context, places []AttentionRow, after int64, n int) ([]AttentionRow, error) {
-	any, err := s.applied(ctx, "keep", versionIndexStep)
+	any, err := s.applied(ctx, "keep", SchemaStep)
 	if err == nil && any {
 		err = s.db.QueryRowContext(ctx, anyVersionSQL).Scan(&any)
 	}
@@ -1176,7 +1169,7 @@ func (s *Store) versionPlaces(ctx context.Context, places []AttentionRow, after 
 // columns its rows show exist.
 func (s *Store) attention(ctx context.Context, read func(*Store) error) error {
 	return s.snapshot(ctx, func(s *Store) error {
-		ok, err := s.applied(ctx, "keep", 20, jobColumnsStep, versionStep)
+		ok, err := s.applied(ctx, "keep", SchemaStep)
 		if ok {
 			ok, err = s.applied(ctx, needSeed, 1)
 		}

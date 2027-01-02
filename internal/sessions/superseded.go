@@ -14,9 +14,10 @@ import (
 )
 
 // Caller holds b.mu. Keeping a bounded tombstone makes late progress and
-// duplicate stops harmless without retaining grants or upstream credentials.
+// duplicate stops harmless without retaining upstream credentials.
 func (b *Broker) rememberRetiredLocked(s *brokerSession) {
 	s.uploadReservation.Release()
+	s.xtreamLease.end()
 	b.releaseIndependentPlayer(s)
 	now := b.deps.Now()
 	for id, r := range b.retired {
@@ -30,7 +31,11 @@ func (b *Broker) rememberRetiredLocked(s *brokerSession) {
 			break
 		}
 	}
-	b.retired[s.public.ID] = retiredSession{viewerID: s.public.ViewerID, protocol: s.public.Protocol, deviceID: s.public.Device.ID, item: s.public.Item, until: now.Add(2 * time.Hour)}
+	r := retiredSession{viewerID: s.public.ViewerID, protocol: s.public.Protocol, deviceID: s.public.Device.ID, item: s.public.Item, until: now.Add(2 * time.Hour)}
+	if !s.live && (s.public.Protocol == "jellyfin" || s.public.Protocol == "emby") {
+		r.grant, r.sourceETag = s.grant, s.sourceETag
+	}
+	b.retired[s.public.ID] = r
 }
 
 func (b *Broker) releaseIndependentPlayer(s *brokerSession) {
@@ -393,6 +398,50 @@ func (b *Broker) replacedMedia(id, grant string) bool {
 	defer b.mu.Unlock()
 	r, ok := b.retired[id]
 	return ok && !r.replacedAt.IsZero() && r.grant != "" && subtle.ConstantTimeCompare([]byte(r.grant), []byte(grant)) == 1 && b.deps.Now().Sub(r.replacedAt) < replacedGrace
+}
+
+// succeedingSubtitle names the play that answers a subtitle address of an
+// ended Jellyfin or Emby session. Their addresses belong to a title's file, not
+// to a playback, and Jellyfin Web keeps asking the old one after it has started
+// a new stream to take a burned-in track away. Only the newest play of that
+// title by the same viewer on the same, still signed-in device answers, and
+// only from the same file, so the track number still means the same track. The
+// request is then that play's own, checked like any other of its requests.
+func (b *Broker) succeedingSubtitle(ctx context.Context, protocol frontend.Protocol, id, grant string) (string, string, bool) {
+	r, nextID, nextGrant, ok := b.successorOf(protocol, id, grant)
+	if !ok || b.deps.DeviceSignedIn == nil {
+		return "", "", false
+	}
+	// The address names no sign-in of its own, and signing out ends it.
+	if signedIn, err := b.deps.DeviceSignedIn(ctx, r.viewerID, r.protocol, r.deviceID); err != nil || !signedIn {
+		return "", "", false
+	}
+	return nextID, nextGrant, true
+}
+
+func (b *Broker) successorOf(protocol frontend.Protocol, id, grant string) (retiredSession, string, string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r, ok := b.retired[id]
+	if !ok || r.grant == "" || r.sourceETag == "" || r.deviceID == "" ||
+		protocol != "" && protocol != r.protocol || !r.until.After(b.deps.Now()) ||
+		subtle.ConstantTimeCompare([]byte(r.grant), []byte(grant)) != 1 {
+		return r, "", "", false
+	}
+	var next *brokerSession
+	for _, s := range b.sessions {
+		if s.live || s.public.ViewerID != r.viewerID || s.public.Protocol != r.protocol ||
+			s.public.Device.ID != r.deviceID || s.public.Item != r.item || s.sourceETag != r.sourceETag {
+			continue
+		}
+		if next == nil || s.public.StartedAt.After(next.public.StartedAt) {
+			next = s
+		}
+	}
+	if next == nil {
+		return r, "", "", false
+	}
+	return r, next.public.ID, next.grant, true
 }
 
 // OutgoingHandover is how long an item a queued successor took over may keep

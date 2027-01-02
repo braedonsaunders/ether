@@ -138,6 +138,9 @@ func (i *instance) preparedVisible(ctx context.Context, v *frontend.Viewer, dev 
 
 func (i *instance) preparedViewer(ctx context.Context, access ticketAccess, j frontend.PreparedDownloadInfo) (*frontend.Viewer, error) {
 	v, err := access.currentViewer(ctx, i.host.Identity)
+	if errors.Is(err, frontend.ErrIdentityUnavailable) {
+		return nil, err
+	}
 	if err != nil || v == nil {
 		return nil, frontend.ErrPreparedDownloadPolicy
 	}
@@ -297,6 +300,10 @@ func (i *instance) grantPrepared(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := i.preparedViewer(r.Context(), access, j); err != nil {
+		if errors.Is(err, frontend.ErrIdentityUnavailable) {
+			fail(w, err, r)
+			return
+		}
 		i.downloadError(w, r, 403, "policy", "download_not_allowed", 0)
 		return
 	}

@@ -1733,7 +1733,7 @@ func TestIPTVSoakStabilityPresetsAndChannelOverride(t *testing.T) {
 	})
 }
 
-func TestIPTVSoakParallelRaceRespectsLimitsAndTuneGap(t *testing.T) {
+func TestIPTVSoakParallelRaceTakesAFreeLineAtOnce(t *testing.T) {
 	m := runSoakScenario(t, soakScript{
 		name:           "parallel-race-respects-tunegap",
 		stability:      stabilityFastest,
@@ -1751,8 +1751,9 @@ func TestIPTVSoakParallelRaceRespectsLimitsAndTuneGap(t *testing.T) {
 	if m.providerOpens < 2 {
 		t.Fatalf("expected at least 2 provider opens during parallel race, got %d", m.providerOpens)
 	}
-	if m.minOpenGap < 5*time.Second {
-		t.Fatalf("expected tuneGap=5s to space provider opens by >= 5s (stall detected at ~3s, waited until 5s), got minOpenGap=%v", m.minOpenGap)
+	// The set wait is for a line that was in use until now; the second line is free.
+	if m.minOpenGap >= 5*time.Second {
+		t.Fatalf("a free line was waited for: stall detected at ~3s, next open after %v", m.minOpenGap)
 	}
 	if m.screenFrames != 0 || m.playlistGaps != 0 {
 		t.Fatalf("expected seamless parallel splice, got screenFrames=%d playlistGaps=%d", m.screenFrames, m.playlistGaps)

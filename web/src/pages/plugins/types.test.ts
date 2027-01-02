@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { schemaToFieldGroups } from "./types";
+import { buildGrantItems, schemaToFieldGroups, type PluginDetail } from "./types";
 
 describe("plugin settings fields", () => {
   it.each([
@@ -25,5 +25,25 @@ describe("plugin settings fields", () => {
       disabledValue: true,
     });
     expect(fields?.[1]).not.toHaveProperty("disabled");
+  });
+});
+
+describe("plugin permission rows", () => {
+  const rows = (identity: string, events: { subscribe?: string[]; publish?: unknown[] }) =>
+    buildGrantItems({
+      permissions: { declared: { viewers: { identity } }, lines: [] },
+      capabilities: ["events"],
+      manifest: { ether: { contributes: { events } } },
+    } as unknown as PluginDetail).map((item) => item.label);
+
+  it("says who is seen and which way events go", () => {
+    expect(rows("all", { publish: [{}] })).toEqual([
+      "Sees who is watching (every viewer)",
+      "Publishes custom events to Flows",
+    ]);
+    expect(rows("granted_viewers", { subscribe: ["a"], publish: [{}] })).toEqual([
+      "Sees who is watching (viewers you choose)",
+      "Gets play and new-release events",
+    ]);
   });
 });

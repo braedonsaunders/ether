@@ -61,8 +61,9 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusBadRequest)
 		return
 	}
-	// Music and audiobook libraries (plugin kinds) queue with type=audio (or music).
-	if t := q.Get("type"); t != "video" && t != "audio" && t != "music" {
+	// Music and audiobook libraries (plugin kinds) queue with type=audio (or music),
+	// photo libraries with type=photo, for the videos in them too.
+	if t := q.Get("type"); t != "video" && t != "audio" && t != "music" && t != "photo" {
 		writeHTTPError(w, http.StatusBadRequest)
 		return
 	}
@@ -198,7 +199,15 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 	if plKey == 0 && !shuffle && q.Get("continuous") == "1" && startIdx < len(keys) {
 		keys = s.watchOrderQueue(ctx, pr, keys, startIdx)
 	}
-	keys, baseOffset, tailCount := windowKeys(keys, startIdx)
+	var baseOffset, tailCount int
+	if shuffle && len(shuffleOrder) == 0 {
+		// Every episode of a long show can come up, not only the first
+		// window of them. Playlists choose their own shuffled window.
+		keys, tailCount = shuffleWindowKeys(keys)
+		startIdx = 0
+	} else {
+		keys, baseOffset, tailCount = windowKeys(keys, startIdx)
+	}
 	selectedIdx := startIdx - baseOffset
 
 	baseOffset += playlistBefore
@@ -1042,6 +1051,13 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 		md.PlayQueueItemID = row.it.ID
 	}
 	s.finishSlotPage(ctx, pr, slotPage)
+	if plexAndroidClient(pr) {
+		for i, row := range rows {
+			if row.t != nil && !etherMusicTrack(row.t) {
+				s.rowsWithoutFacts.rendered(s.playIdentityFor(pr, row.t.Key), &mc.Metadata[i], r.Method == http.MethodPost)
+			}
+		}
+	}
 	applyExcludedElements(mc.Metadata, excludedElements(q))
 	mc.Size = len(mc.Metadata)
 	s.write(w, r, mc)

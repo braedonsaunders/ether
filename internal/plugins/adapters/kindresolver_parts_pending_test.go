@@ -268,6 +268,8 @@ func TestKindResolverPendingReturnsErrPreparingNotNoSource(t *testing.T) {
 	ctx := context.Background()
 
 	var mode atomic.Int32 // 0 = budget-expired pending, 1 = ready, 2 = empty no_source
+	var empty atomic.Pointer[plugins.Response]
+	empty.Store(&plugins.Response{Status: 200, Body: json.RawMessage(`{"sources":[]}`)})
 	h.rt.callContext = func(_ context.Context, req plugins.Request) (plugins.Response, error) {
 		switch req.Path {
 		case "/ether/health":
@@ -285,10 +287,7 @@ func TestKindResolverPendingReturnsErrPreparingNotNoSource(t *testing.T) {
 					Body:   json.RawMessage(`{"sources":[{"id":"ready","pattern":"range","mime":"audio/flac","size":11,"url":"https://media.example/ready.flac"}]}`),
 				}, nil
 			default:
-				return plugins.Response{
-					Status: 200,
-					Body:   json.RawMessage(`{"sources":[]}`),
-				}, nil
+				return *empty.Load(), nil
 			}
 		default:
 			return plugins.Response{Status: 200, Body: json.RawMessage(`{"items":[]}`)}, nil
@@ -365,6 +364,29 @@ func TestKindResolverPendingReturnsErrPreparingNotNoSource(t *testing.T) {
 	_, err = h.resolver.OpenKind(ctx, viewer, emptyItem.Key, nil)
 	if !errors.Is(err, core.ErrNotAvailable) || errors.Is(err, core.ErrPreparing) {
 		t.Fatalf("empty sources OpenKind err = %v, want core.ErrNotAvailable", err)
+	}
+
+	// 4. What the plugin tells viewers reaches them as one line of plain text. What it
+	// tells the owner doesn't: that can name an indexer.
+	for _, tc := range []struct {
+		status     int
+		body, want string
+	}{
+		{404, `{"error":{"code":"not_found","message":"No source holds this yet"}}`, "No source holds this yet"},
+		{200, `{"sources":[],"error":{"message":"  Down for\nrepairs\u0007 "}}`, "Down for repairs"},
+		{404, `{"error":{"message":"` + strings.Repeat("é", 600) + `"}}`, strings.Repeat("é", 512)},
+		{404, `{"reason":"the indexer Example has none","error":"no"}`, ""},
+		{404, ``, ""},
+	} {
+		empty.Store(&plugins.Response{Status: tc.status, Body: json.RawMessage(tc.body)})
+		if err := h.items.InvalidatePartResolution(ctx, emptyItem.Ref, nil); err != nil {
+			t.Fatal(err)
+		}
+		_, err = h.resolver.OpenKind(ctx, viewer, emptyItem.Key, nil)
+		var reason *core.PluginNotAvailableError
+		if got := errors.As(err, &reason); !errors.Is(err, core.ErrNotAvailable) || got != (tc.want != "") || got && reason.Message != tc.want {
+			t.Errorf("reply %d %.60s: %v (%+v), want %q", tc.status, tc.body, err, reason, tc.want)
+		}
 	}
 }
 

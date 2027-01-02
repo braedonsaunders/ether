@@ -31,9 +31,6 @@ func TestPlexContinueAndSearchWithHomeVideoFolder(t *testing.T) {
 	if upgrade := store.OnlineUpgrade(ctx, a.db); upgrade.Pending() {
 		t.Fatalf("fresh fixture has pending upgrade work: %+v", upgrade)
 	}
-	if store.DialectOf(a.db) == store.Postgres {
-		a.catalog.RunPostgresStoredLexicon(ctx)
-	}
 	if ready, err := a.catalog.StoredSearchReady(ctx); err != nil || !ready {
 		t.Fatalf("ready fixture has no stored search index: ready=%t err=%v", ready, err)
 	}

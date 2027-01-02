@@ -63,7 +63,7 @@ func (a *App) vaultPinnedReleases(shared bool) func(context.Context, *sql.Tx) ([
 
 func (a *App) vaultStreamOptions(cfg config.Config) stream.Options {
 	o := stream.OptionsFromConfig(cfg)
-	o.MemoryCache = a.memoryCache
+	o.MemoryCache, o.DiskRoom = a.memoryCache, a.diskRoom
 	cacheDir := filepath.Join(a.opts.DataDir, "cache")
 	if a.cache != nil {
 		cacheDir = a.cache.Directory()
@@ -139,7 +139,7 @@ func wantedRecord(rec *vault.Record, t *core.ReleaseTarget, single bool) *vault.
 			doc.Meta = map[string][]string{}
 		}
 		if t.Episode > 0 {
-			h := nzb.EpisodeHint{Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode, SingleOK: single}
+			h := nzb.EpisodeHint{Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode, ThroughNumbered: t.ThroughNumbered, SingleOK: single}
 			for _, v := range t.Aliases {
 				h.Aliases = append(h.Aliases, [2]int{v.Season, v.Episode})
 			}
@@ -151,6 +151,39 @@ func wantedRecord(rec *vault.Record, t *core.ReleaseTarget, single bool) *vault.
 	}
 	out.NZB = &doc
 	return &out
+}
+
+// vaultKey is the vault's record of a release, or "" when it keeps none.
+func (a *App) vaultKey(ctx context.Context, r core.Release) (vault.Key, error) {
+	if key := vault.KeyOf(r); key != "" {
+		return key, nil
+	}
+	id := r.ID
+	if r.Target != nil && r.Target.PackID != "" {
+		id = r.Target.PackID
+	}
+	key, _, err := a.vault.ByAlias(ctx, r.IndexerID, id)
+	if key == "" && err == nil && id != r.ID {
+		key, _, err = a.vault.ByAlias(ctx, r.IndexerID, r.ID)
+	}
+	return key, err
+}
+
+// copyPlayedNZB has a second server keep the NZB of a release someone plays,
+// when fewer than two living servers have it.
+func (a *App) copyPlayedNZB(ctx context.Context, r core.Release) {
+	c, ok := a.vault.(vault.Copier)
+	if !ok {
+		return
+	}
+	key, err := a.vaultKey(ctx, r)
+	if err != nil {
+		a.log.Debug("could not look up the played release's nzb", "component", "vault-cluster", "err", err)
+		return
+	}
+	if key != "" {
+		c.CopyToSecond(key)
+	}
 }
 
 func (a *App) openVaultResolution(ctx context.Context, res *core.Resolution) (src core.MediaSource, resultErr error) {
@@ -181,20 +214,9 @@ func (a *App) openVaultResolution(ctx context.Context, res *core.Resolution) (sr
 	if debrid.IsPayload(res.NZB) || a.vault == nil || a.engine == nil || backend != a.media || r.Protocol != core.ProtocolUsenet {
 		return fallback()
 	}
-	key := vault.KeyOf(r)
-	if key == "" {
-		id := r.ID
-		if r.Target != nil && r.Target.PackID != "" {
-			id = r.Target.PackID
-		}
-		var err error
-		key, _, err = a.vault.ByAlias(ctx, r.IndexerID, id)
-		if key == "" && err == nil && id != r.ID {
-			key, _, err = a.vault.ByAlias(ctx, r.IndexerID, r.ID)
-		}
-		if err != nil {
-			return nil, err
-		}
+	key, err := a.vaultKey(ctx, r)
+	if err != nil {
+		return nil, err
 	}
 	if key == "" {
 		return fallback()
@@ -315,7 +337,7 @@ func (a *App) openVaultedForProbe(ctx context.Context, r core.Release) (core.Med
 			doc.Meta = map[string][]string{}
 		}
 		if t.Episode > 0 {
-			h := nzb.EpisodeHint{Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode, SingleOK: !r.Info.FullSeason}
+			h := nzb.EpisodeHint{Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode, ThroughNumbered: t.ThroughNumbered, SingleOK: !r.Info.FullSeason}
 			for _, v := range t.Aliases {
 				h.Aliases = append(h.Aliases, [2]int{v.Season, v.Episode})
 			}

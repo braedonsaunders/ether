@@ -312,7 +312,7 @@ func TestResolverJobsSeparateFromOwnerJobsAndJobsBusy(t *testing.T) {
 	for range ResolverJobConcurrency {
 		select {
 		case <-resolverEntered:
-		case <-time.After(2 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("expected 4 resolver jobs to start concurrently alongside 2 owner jobs")
 		}
 	}

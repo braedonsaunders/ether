@@ -246,19 +246,19 @@ func (t train) lastTags() (beta, stable tag, err error) {
 
 func nextTag(version string, beta, stable tag) (string, error) {
 	target, ok := parseTag(version)
-	if !ok || target.beta != 0 || target.number[2] != 0 {
-		return "", fmt.Errorf("release-notes/beta-version must contain vX.Y.0, got %q", version)
+	if !ok || target.beta != 0 {
+		return "", fmt.Errorf("release-notes/beta-version must contain vX.Y.Z, got %q", version)
 	}
-	if stable.name != "" && slices.Compare(target.number[:2], stable.number[:2]) <= 0 {
-		target.number = [3]int{stable.number[0], stable.number[1] + 1, 0}
+	if stable.name != "" && slices.Compare(target.number[:], stable.number[:]) <= 0 {
+		target.number = [3]int{stable.number[0], stable.number[1], stable.number[2] + 1}
 	}
 	// Continue a newer series if the version file has not caught up yet.
-	if beta.name != "" && slices.Compare(target.number[:2], beta.number[:2]) < 0 {
-		target.number = [3]int{beta.number[0], beta.number[1], 0}
+	if beta.name != "" && slices.Compare(target.number[:], beta.number[:]) < 0 {
+		target.number = beta.number
 	}
 	n := 1
 	if target.number == beta.number {
 		n = beta.beta + 1
 	}
-	return fmt.Sprintf("v%d.%d.0-beta.%d", target.number[0], target.number[1], n), nil
+	return fmt.Sprintf("v%d.%d.%d-beta.%d", target.number[0], target.number[1], target.number[2], n), nil
 }
