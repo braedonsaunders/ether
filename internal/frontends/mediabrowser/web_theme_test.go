@@ -136,3 +136,16 @@ func TestJellyfinSeasonCSSMapsTheLayerOntoBody(t *testing.T) {
 		t.Fatalf("safety overrides must come after plugin CSS:\n%s", css)
 	}
 }
+
+func TestJellyfinWebHidesSettingsWithNoEffect(t *testing.T) {
+	jf := &instance{protocol: "jellyfin", host: frontend.Host{Config: func() frontend.Settings { return frontend.Settings{} }}}
+	css := jf.brandingCSS()
+	for _, class := range []string{"chkPlayDefaultAudioTrack", "chkDisableVbrAudioEncoding", "chkRememberAudioSelections", "chkRememberSubtitleSelections", "chkDisplayMissingEpisodes", "selectChromecastVersion"} {
+		if !strings.Contains(css, "."+class) {
+			t.Errorf("%s is still shown", class)
+		}
+	}
+	if strings.Contains(css, "selectAudioLanguage") {
+		t.Error("the audio language is hidden")
+	}
+}
