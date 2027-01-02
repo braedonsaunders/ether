@@ -408,13 +408,13 @@ func TestMatchingDoesNotRest(t *testing.T) {
 	f.lists.films = filmRange(1, 1)
 	id := f.create(longListSources["Trakt"])
 	f.svc.RunDue(t.Context())
-	f.tmdb.films, f.lists.films = 250, filmRange(1, 250)
+	f.tmdb.films, f.lists.films = 1000, filmRange(1, 1000)
 	f.now = f.now.Add(25 * time.Hour)
-	for range 10 {
+	for range 12 {
 		f.now = f.now.Add(time.Minute)
 		f.svc.RunDue(t.Context())
 	}
-	f.wantStored(id, filmRange(1, 250))
+	f.wantStored(id, filmRange(1, 1000))
 }
 
 // A list that is empty still is read anew each time: whoever counts the readings without a

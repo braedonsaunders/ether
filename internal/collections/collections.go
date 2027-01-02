@@ -763,7 +763,8 @@ func (s *Service) noteBuild(row *specRow, bk buildKey, ms *memberSet, err error,
 	addon := pluginAddonID(row.spec) != ""
 	lists := !addon && fromLists(row.spec)
 	var refused refusedBuildError
-	if lists && !row.partialBuild && !row.lastBuilt.IsZero() && errors.As(err, &refused) && !refused.matching {
+	built := lists && !row.partialBuild && !row.lastBuilt.IsZero() && errors.As(err, &refused)
+	if built && !refused.matching {
 		s.restBuild(row)
 	} else if (addon || lists || row.partialBuild || err == nil && ms.partialBuild) && !errors.Is(err, context.Canceled) && !errors.Is(err, errBuildSuperseded) {
 		firstFailure := s.recordRefresh(row, ms, err)
@@ -775,7 +776,9 @@ func (s *Service) noteBuild(row *specRow, bk buildKey, ms *memberSet, err error,
 			}
 		}
 	}
-	if !viewerAirBuild || !errors.Is(err, context.DeadlineExceeded) {
+	// A list that is still being matched gets further with each try: the pace of
+	// recordRefresh is enough, and the rests of failed fills are not for it.
+	if (!viewerAirBuild || !errors.Is(err, context.DeadlineExceeded)) && !(built && refused.matching) {
 		s.noteFill(row, err)
 	}
 	s.mu.Lock()
