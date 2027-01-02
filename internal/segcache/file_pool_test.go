@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/blobcache"
@@ -354,5 +355,47 @@ func TestMediaPoolSharedSubsecondOrdering(t *testing.T) {
 	node.seg.SetBudget(500)
 	if !node.seg.Has("stream", 0) {
 		t.Fatal("a newer segment was rounded below the disc's last-use timestamp")
+	}
+}
+
+// A sweep stops at the oldest idle file. Otherwise writes can keep
+// evicting newer segments without ever reaching the file at capacity.
+func TestSweepStopsAtOldestFile(t *testing.T) {
+	for _, mode := range []string{"lru", "adaptive"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				node := startMediaNode(t, t.TempDir(), nil, "a")
+				if err := node.seg.Account(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				node.seg.SetPolicy(segcache.Policy{Mode: mode, ReplayBoost: time.Hour})
+				write := func(id string, size int) {
+					t.Helper()
+					if err := node.seg.Put(id, 0, make([]byte, size)); err != nil {
+						t.Fatal(err)
+					}
+					synctest.Wait()
+				}
+				write("old", 20)
+				time.Sleep(time.Second)
+				if _, err := node.games.Put(t.Context(), "file", bytes.NewReader(make([]byte, 200)), 200); err != nil {
+					t.Fatal(err)
+				}
+				write("tied", 10)
+				time.Sleep(time.Second)
+				write("new", 720)
+				if node.seg.Has("old", 0) || !node.seg.Has("tied", 0) || !node.seg.Has("new", 0) {
+					t.Fatal("only the segment older than the file should go")
+				}
+				write("full", 70)
+				if _, kept := node.games.LookupKey("file"); !kept || !node.seg.Has("new", 0) {
+					t.Fatal("sweep passed the oldest file")
+				}
+				write("next", 20)
+				if _, kept := node.games.LookupKey("file"); kept || !node.seg.Has("new", 0) {
+					t.Fatal("admission should take the idle file first")
+				}
+			})
+		})
 	}
 }

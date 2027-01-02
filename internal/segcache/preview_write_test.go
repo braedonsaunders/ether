@@ -369,8 +369,12 @@ func TestPreviewsWithoutRoom(t *testing.T) {
 		pooled bool
 		files  int64
 		disk   bool
+		piece  int
 	}{
-		{"whole files", true, 200, false}, {"reserve", false, 0, true}, {"pool reserve", true, 0, true},
+		// Files alone reach the high mark. The 50 playback bytes still fit.
+		{"whole files", true, 950, false, 1},
+		{"reserve", false, 0, true, 10},
+		{"pool reserve", true, 0, true, 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -392,7 +396,7 @@ func TestPreviewsWithoutRoom(t *testing.T) {
 					t.Fatalf("%d bytes used", used)
 				}
 				for i := range 50 {
-					play(t, c, "film", i, 10)
+					play(t, c, "film", i, tc.piece)
 					evicted, asked := c.Metrics().EvictedBytes, c.evictReq.Load()
 					err := putPreview(c, "film", 100+i, 10)
 					synctest.Wait()
@@ -891,12 +895,12 @@ func (pool *retryPool) WithAllocation(_ context.Context, fn func(int64, int64, F
 // asked again after a whole file could not be deleted.
 func TestSweepGoesOnAfterFileRetry(t *testing.T) {
 	c := previewCacheT(t, false, 2000)
-	for i := range 95 {
+	for i := range 101 {
 		mustPut(t, c, "old", i, make([]byte, 10))
 	}
-	setBudget(c, 1000)
-	c.SetFilePool(&retryPool{size: 40}) // and no sweep, for this is below the budget
-	if used, _ := c.SegmentUsage(); used != 950 {
+	c.SetFilePool(&retryPool{size: 40})
+	setBudget(c, 1000) // only a hard shortage can select the file
+	if used, _ := c.SegmentUsage(); used != 1010 {
 		t.Fatalf("%d bytes before the sweep", used)
 	}
 	c.trimPoolWatermarked(true)

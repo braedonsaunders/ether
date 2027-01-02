@@ -17,7 +17,8 @@ import (
 type FileCandidate struct {
 	LastUsed time.Time
 	Evict    func() (int64, error)
-	Deferred bool // The file pool must unlink selected files and retry admission.
+	Deferred bool      // The file pool must unlink selected files and retry admission.
+	FailedAt time.Time // The last deletion failed then. Zero for an ordinary file.
 }
 
 // FileCandidates lists the oldest eligible files first. It is called only
@@ -115,6 +116,7 @@ type sweep struct {
 	more     bool     // the last step stopped at trimStep
 	previews bool     // the last step left previews over their share
 	victims  []*entry // out of the index, their files still to be deleted
+	retried  bool     // it has tried its one file whose deletion failed before
 }
 
 // trimInSteps gives the allocation lock away between the steps and deletes the
@@ -133,7 +135,7 @@ func (c *Cache) trimInSteps(ctx context.Context, files FilePool, policy roomPoli
 		if err != nil || !policy.sweep.more && !policy.sweep.previews || ctx.Err() != nil {
 			return err
 		}
-		policy.sweep.going = policy.sweep.more // a step for the previews' share alone begins nothing
+		policy.sweep.going = policy.sweep.going && policy.sweep.more // trimming previews alone begins nothing
 	}
 }
 
@@ -234,8 +236,14 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 	_, separate := c.fileVolume()
 	var low int64
 	begun := policy.sweep != nil && policy.sweep.going
-	if policy.watermarked && !separate && cap < math.MaxInt64 && (begun || used >= highWatermark(cap)) {
-		if accounted != 0 || used > cap || c.hasMultipleSegments() {
+	if policy.watermarked && !separate && cap < math.MaxInt64 {
+		if c.shared == nil {
+			c.mu.Lock()
+			if active, goal := c.sweepGoalLocked(begun); active {
+				low = c.used - goal
+			}
+			c.mu.Unlock()
+		} else if (begun || used >= highWatermark(cap)) && (accounted != 0 || used > cap || c.hasMultipleSegments()) {
 			low = total - lowWatermark(cap)
 		}
 	}
@@ -259,7 +267,8 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 	hard := shortage
 	shortage = max(hard, low)
 	if policy.sweep != nil {
-		policy.sweep.going, policy.sweep.more = true, shortage > trimStep
+		policy.sweep.going = c.shared != nil || low > 0
+		policy.sweep.more = shortage > trimStep
 		shortage = min(shortage, trimStep)
 	}
 	soft := max(shortage-hard, 0)
@@ -281,12 +290,13 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 	// segments ranked older than that file. Its whole size is reclaimed
 	// only if the older eligible segments did not meet the shortfall.
 	selected := false
+	retry := longestFailed(files)
 	defer func() {
 		if selected && (roomErr == nil || errors.Is(roomErr, ErrPoolFull)) {
 			roomErr = ErrFileUnlinkPending
 		}
 	}()
-	for _, file := range files {
+	for i, file := range files {
 		if used > 0 && !separate {
 			reclaimed, err := c.evictSegmentsBefore(shortage, soft, file.LastUsed, policy)
 			if err != nil {
@@ -298,13 +308,28 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 		if shortage <= 0 {
 			return nil
 		}
+		if c.shared == nil && shortage <= soft {
+			if file.FailedAt.IsZero() {
+				// Leave the oldest eligible file for a write that needs it.
+				// Taking newer segments could keep that file here forever.
+				policy.sweep.more = false
+				return nil
+			}
+			// Files whose deletion failed must not hold up the sweep, but
+			// nobody else may try them again. So each sweep tries one.
+			if i != retry || policy.sweep.retried {
+				continue
+			}
+			policy.sweep.retried = true
+		}
 		reclaimed, err := file.Evict()
 		selected = selected || file.Deferred && reclaimed > 0
 		if err != nil {
 			return err
 		}
 		shortage -= reclaimed
-		if shortage <= 0 {
+		if shortage <= 0 || c.shared == nil && selected && shortage <= soft {
+			// Recheck the marks after the file pool finishes the unlink.
 			return nil
 		}
 	}
@@ -319,6 +344,22 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 		return ErrPoolFull
 	}
 	return nil
+}
+
+// longestFailed is the index of the file whose last failed deletion is the
+// longest ago, or -1. The sweep stops at the first ordinary file, so those
+// behind it are out of its reach.
+func longestFailed(files []FileCandidate) int {
+	at := -1
+	for i, file := range files {
+		if file.FailedAt.IsZero() {
+			break
+		}
+		if at < 0 || file.FailedAt.Before(files[at].FailedAt) {
+			at = i
+		}
+	}
+	return at
 }
 
 func (c *Cache) publishFileUsage(retained int64) func() {

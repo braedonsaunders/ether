@@ -38,7 +38,6 @@ func blockUnlink(t *testing.T, path string) func() {
 }
 
 func TestSweepAfterFailedUnlink(t *testing.T) {
-	t.Skip("counts whole files in the sweep, which comes with the rest of #2154")
 	for _, mode := range []string{"lru", "adaptive"} {
 		for _, kind := range []string{"blob", "partial"} {
 			actions := []string{"retry", "next file", "reopen", "one minute", "another minute"}
@@ -209,7 +208,8 @@ func checkSweepAfterFailedUnlink(t *testing.T, mode, kind, action string) {
 	}
 }
 
-// With just one file, small writes never reach capacity while sweeps skip it.
+// With just one file, small writes never reach capacity once a deletion has
+// failed, so it's the sweep that has to try again.
 func checkSweepRetryMinute(t *testing.T, seg *segcache.Cache, files *Cache, now *time.Time, restore func(), failAgain bool) {
 	t.Helper()
 	time.Sleep(time.Second) // film segments are newer than the file
@@ -230,7 +230,7 @@ func checkSweepRetryMinute(t *testing.T, seg *segcache.Cache, files *Cache, now 
 	write(93, 880)
 	if failAgain {
 		*now = now.Add(time.Minute)
-		write(9, 970) // the sweep stops at the file again
+		write(9, 920) // the sweep tried the file again and went on
 		if err := seg.Put("film", next, make([]byte, 20)); err != nil {
 			t.Fatal(err)
 		}
@@ -242,7 +242,8 @@ func checkSweepRetryMinute(t *testing.T, seg *segcache.Cache, files *Cache, now 
 	*now = now.Add(time.Minute - time.Nanosecond)
 	write(5, 880)
 	*now = now.Add(time.Nanosecond)
-	write(10, 980)
+	write(5, 900) // the sweep deletes the file itself
+	write(4, 940)
 	write(1, 900)
 	if used, _, err := files.FileUsage(); err != nil || used != 0 || seg.AdmissibleRoom() != 49 {
 		t.Fatalf("after retry: %d bytes of files, room %d, err %v", used, seg.AdmissibleRoom(), err)
@@ -255,8 +256,7 @@ func TestSweepFiveHoursWithStuckFile(t *testing.T) {
 	for _, mode := range []string{"lru", "adaptive"} {
 		for _, kind := range []string{"blob", "partial"} {
 			for _, other := range []string{"alone", "newer"} {
-				// Above 5 % needs the rest of #2154, which isn't here.
-				for _, size := range []int{300} {
+				for _, size := range []int{10, 300, 800, 5000} {
 					t.Run(fmt.Sprintf("%s/%s/%s/%d", mode, kind, other, size), func(t *testing.T) {
 						synctest.Test(t, func(t *testing.T) {
 							checkFilmWrites(t, mode, kind, other == "newer", size)
@@ -279,27 +279,32 @@ func checkFilmWrites(t *testing.T, mode, kind string, newer bool, size int) {
 			t.Fatal(err)
 		}
 	}
-	failed := 0
-	for i := range 3000 {
+	// The sweep stops once at the oldest file, from 95% through 100% at 1% per
+	// write. After its deletion has failed, no sweep waits for it again.
+	const writes = 3000
+	failed, noRoom := 0, 0
+	for i := range writes {
 		time.Sleep(6 * time.Second)
 		if err := seg.Put("film", i, make([]byte, 100)); err != nil {
 			failed++
 		}
 		synctest.Wait()
-		if (i+1)%600 == 0 && seg.AdmissibleRoom() == 0 {
-			t.Errorf("no room after %d writes", i+1)
+		if seg.AdmissibleRoom() == 0 {
+			noRoom++
 		}
 	}
-	if failed != 0 {
-		t.Errorf("%d of 3000 writes failed", failed)
+	if failed != 0 || noRoom > 6 {
+		t.Errorf("of %d writes %d failed and %d left no room", writes, failed, noRoom)
 	}
 	if used, _, err := files.FileUsage(); err != nil || used != int64(size) {
 		t.Errorf("before recovery: %d file bytes, want only the stuck %d: %v", used, size, err)
 	}
 	err := files.WithAllocation(t.Context(), func(_, _ int64, list segcache.FileCandidates) error {
 		candidates, err := list()
-		if len(candidates) != 0 {
-			t.Error("stuck file still offered for eviction during the minute")
+		for _, file := range candidates { // the minute may just be over
+			if file.FailedAt.IsZero() {
+				t.Error("the stuck file is offered like one that never failed")
+			}
 		}
 		return err
 	})
@@ -309,13 +314,120 @@ func checkFilmWrites(t *testing.T, mode, kind string, newer bool, size int) {
 	restore()
 	time.Sleep(time.Minute)
 	for i := range 20 {
-		if err := seg.Put("film", i+3000, make([]byte, 100)); err != nil {
+		if err := seg.Put("film", writes+i, make([]byte, 100)); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
 	}
 	if used, _, err := files.FileUsage(); err != nil || used != 0 || seg.AdmissibleRoom() == 0 {
 		t.Fatalf("after recovery: %d file bytes, room %d: %v", used, seg.AdmissibleRoom(), err)
+	}
+}
+
+// Each sweep tries one stuck file. More of them than a write would try must not
+// end it, and once they can be deleted their turn comes.
+func TestSweepWithManyStuckFiles(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		seg, files, ns := sweepCache(t, 10000, "lru", time.Now)
+		const stuck = maxStuckFiles + 4
+		var restore []func()
+		for i := range stuck {
+			ref, err := ns.Put(t.Context(), fmt.Sprint(i), bytes.NewReader(bytes.Repeat([]byte{byte(i)}, 10)), 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hash, _ := ref.Hash()
+			restore = append(restore, blockUnlink(t, ns.blobPath(hash)))
+			time.Sleep(time.Second) // a fixed order of use
+		}
+		tries := func() map[string]time.Time {
+			ns.mu.Lock()
+			defer ns.mu.Unlock()
+			at := make(map[string]time.Time)
+			for id, e := range ns.blobs {
+				at[id] = e.unlinkFailedAt
+			}
+			return at
+		}
+		next := 0
+		write := func(count int, every time.Duration) (failed, noRoom int) {
+			for range count {
+				before := tries()
+				time.Sleep(every)
+				if err := seg.Put("film", next, make([]byte, 100)); err != nil {
+					failed++
+				}
+				next++
+				synctest.Wait()
+				if seg.AdmissibleRoom() == 0 {
+					noRoom++
+				}
+				after, tried := tries(), 0
+				for id, at := range before {
+					if !after[id].Equal(at) { // tried again, or gone
+						tried++
+					}
+				}
+				if every == time.Minute && tried > 1 {
+					t.Errorf("one sweep tried %d files", tried)
+				}
+			}
+			return failed, noRoom
+		}
+		write(110, 6*time.Second) // finds out about them
+		// All are due again at each of these.
+		if failed, noRoom := write(500, time.Minute); failed != 0 || noRoom != 0 {
+			t.Errorf("%d writes failed and %d left no room", failed, noRoom)
+		}
+		// The oldest stays stuck. It must not take the turn of the others.
+		for _, f := range restore[1:] {
+			f()
+		}
+		// At least one sweep in six writes.
+		if failed, noRoom := write(6*2*stuck, time.Minute); failed != 0 || noRoom != 0 {
+			t.Errorf("then %d writes failed and %d left no room", failed, noRoom)
+		}
+		if used, _, err := files.FileUsage(); err != nil || used != 10 {
+			t.Errorf("%d bytes of files are left, want the stuck 10: %v", used, err)
+		}
+	})
+}
+
+// Somebody can open the file between the look at the list and its turn.
+func TestRetrySparesReopenedFile(t *testing.T) {
+	for _, kind := range []string{"blob", "partial"} {
+		t.Run(kind, func(t *testing.T) {
+			now := time.Now()
+			seg, files, ns := sweepCache(t, 1000, "lru", func() time.Time { return now })
+			ref, path := sweepFile(t, ns, kind, 20)
+			restore := blockUnlink(t, path)
+			if err := seg.Put("large", 0, make([]byte, 1000)); !errors.Is(err, segcache.ErrPoolFull) {
+				t.Fatal(err)
+			}
+			restore()
+			now = now.Add(time.Minute)
+			pass := evictionPass{cache: files}
+			list, err := pass.fileCandidates()
+			if err != nil || len(list) != 1 || list[0].FailedAt.IsZero() {
+				t.Fatalf("%d files to try: %v", len(list), err)
+			}
+			if kind == "partial" {
+				p, err := ns.OpenPartial(t.Context(), "first")
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.Close()
+			} else {
+				r, err := ns.Open(ref)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r.Close()
+			}
+			if size, err := list[0].Evict(); size != 0 || err != nil || len(pass.pending) != 0 {
+				t.Errorf("chose the reopened file: %d bytes, %v", size, err)
+			}
+		})
 	}
 }
 
