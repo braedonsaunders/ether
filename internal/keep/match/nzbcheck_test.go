@@ -81,6 +81,7 @@ func TestCheckNZB(t *testing.T) {
 	ok, missing := core.CopyResult{Verdict: core.CopyOK}, core.CopyResult{Verdict: core.CopyMissing}
 	silent, denied := core.CopyResult{Verdict: core.CopyUnclear}, core.CopyResult{Verdict: core.CopyUnclear, Why: core.ErrCopyProviderContradicts}
 	unusable := core.CopyResult{Verdict: core.CopyUnclear, Why: core.ErrCopyArticleUnusable}
+	unread := core.CopyResult{Verdict: core.CopyUnclear, Why: core.ErrCopyClaimsUnread}
 	moved := core.CopyResult{Verdict: core.CopyOK, Providers: "another"}
 	c := keptPost(t, s, n, "a", 10)
 	run := func(name string, c keep.NZBCheck, a [2]core.CopyResult, others core.CopyResult, want keep.NZBAnswer, counts bool, how ...string) keep.NZBResult {
@@ -99,6 +100,12 @@ func TestCheckNZB(t *testing.T) {
 	run("no answer", c, [2]core.CopyResult{silent}, ok, keep.NZBSilent, true, "a sample")
 	run("no proof", c, [2]core.CopyResult{denied}, ok, keep.NZBUnsure, true, "a sample")
 	run("nobody can be asked", c, [2]core.CopyResult{unusable}, ok, keep.NZBUnsure, true, "a sample")
+	run("not all could be read", c, [2]core.CopyResult{unread}, ok, keep.NZBUnsure, true, "a sample")
+	doubtful := c
+	doubtful.State.Doubt, doubtful.State.Why = true, keep.NZBWhyUnproven
+	run("no proof the last time", doubtful, [2]core.CopyResult{denied, ok}, ok, keep.NZBThere, true, "a whole")
+	doubtful.State.Why = keep.NZBWhyUnread
+	run("no proof, and then it could not be read", doubtful, [2]core.CopyResult{ok, denied}, ok, keep.NZBUnsure, true, "a whole")
 	run("the sample was wrong", c, [2]core.CopyResult{missing, ok}, ok, keep.NZBThere, true, "a sample", "a whole first")
 	if got := run("missing, and nobody to compare with", c, [2]core.CopyResult{missing, missing}, ok, keep.NZBGone, true, "a sample", "a whole first"); !got.Whole || got.Article != article {
 		t.Fatalf("%+v", got)
@@ -174,6 +181,26 @@ func TestCheckNZB(t *testing.T) {
 		t.Fatal("no proof")
 	} else {
 		check(t, s.Store.WriteNZBCheck(ctx, second, n.set, got, 1))
+	}
+	bigger := wholeFile(member, 7)
+	bigger.Size = 2 << 30
+	check(t, s.Vault.SetLayout(ctx, key, vault.Layout{Container: "raw", Members: []vault.Member{bigger}}))
+	must(s.Store.RecordChanged(ctx, key))
+	other := nextCheck(t, s, n.set)
+	for name, answer := range map[string]struct {
+		says core.CopyResult
+		want keep.NZBAnswer
+	}{"no proof": {denied, keep.NZBUnsure}, "missing": {missing, keep.NZBGone}, "there": {ok, keep.NZBThere}} {
+		got := run("another size, "+name, other, [2]core.CopyResult{ok, answer.says}, ok, answer.want, true, append([]string{"a whole"}, map[bool][]string{true: few[2:]}[answer.want == keep.NZBGone]...)...)
+		if got.Proof == nil || got.Proof.FileSize != bigger.Size {
+			t.Fatalf("another size, %s: proof %+v", name, got.Proof)
+		}
+		if answer.want == keep.NZBThere {
+			check(t, s.Store.WriteNZBCheck(ctx, other, n.set, got, 1))
+		}
+	}
+	if n.learned != 0 {
+		t.Error("the files of the NZB were read again")
 	}
 	page := must(s.Store.Page(ctx, 0, 100, keep.Evidence{Configured: map[string]string{keep.UsenetProvider: n.set}}))
 	if page.Counts[keep.State{Kind: keep.Ready}] != 8 {

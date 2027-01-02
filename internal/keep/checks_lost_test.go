@@ -33,9 +33,9 @@ func (p *posts) miss(key vault.Key, file, set string) {
 
 func (p *posts) look(key vault.Key, file, set string, r NZBResult) {
 	p.t.Helper()
-	found := must(p.s.nzbChecks(p.t.Context(), nzbSelect+` AND h.vault_key=? AND r.item_id=?`, key, NZBItem(file)))
-	if len(found) != 1 {
-		p.t.Fatalf("%d of %s", len(found), file)
+	found := must(p.s.nzbChecks(p.t.Context(), nzbSelect+` AND h.vault_key=? AND r.item_id=? ORDER BY r.checked_at DESC`, key, NZBItem(file)))
+	if len(found) == 0 {
+		p.t.Fatal("none of", file)
 	}
 	check(p.t, p.s.WriteNZBCheck(p.t.Context(), found[0], set, r, 1))
 }
@@ -85,8 +85,8 @@ func TestNZBLost(t *testing.T) {
 	}{{"a.mkv", "s", 0, true}, {"b.mkv", "s", 0, false}, {"a.mkv", "o", 0, false}, {"a.mkv", "s", 7 * 24 * time.Hour, false}} {
 		now := p.clock.db
 		p.clock.db = now.Add(tc.later)
-		if got := must(p.s.LostNZB(ctx, key, tc.file, tc.set)); got != tc.want {
-			t.Errorf("%+v: %v", tc, got)
+		if lost, here, err := p.s.LostNZB(ctx, key, tc.file, tc.set); err != nil || here != tc.want || lost != (tc.file == "a.mkv") {
+			t.Errorf("%+v: lost %v, here %v, %v", tc, lost, here, err)
 		}
 		p.clock.db = now
 	}

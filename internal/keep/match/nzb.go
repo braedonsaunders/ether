@@ -75,14 +75,14 @@ type nzbEnd struct {
 	outcome string    // what became of it (keep.NZBRefused and the others)
 	until   time.Time // without an outcome: when it may be tried again
 	// undecided: this round said nothing of the release. nzbRounds of them
-	// put it behind the others of its quality.
+	// put it behind the others.
 	undecided bool
 	all       bool  // the wait is for every NZB, and no round
 	err       error // the step failed, and nothing is said
 }
 
 // nzbRounds is how often a release may leave open whether it can be had
-// before the others of its quality, and then all others, go first.
+// before all others go first.
 const nzbRounds = 3
 
 // nzbs reports whether Keep takes Usenet copies here now.
@@ -269,9 +269,10 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 	} else if !ok {
 		return ended(keep.AttemptUnfit)
 	}
-	if lost, err := p.Store.LostNZB(ctx, key, member.Name, u.Set()); err != nil {
+	lost, here, err := p.Store.LostNZB(ctx, key, member.Name, u.Set())
+	if err != nil {
 		return fail(err)
-	} else if lost {
+	} else if here {
 		return ended(keep.NZBIncomplete)
 	}
 	over, err := u.Turn.choose(ctx)
@@ -287,13 +288,15 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 		return ended(keep.NZBNotMedia)
 	case err != nil:
 		return wait(err)
-	case got.Verdict == core.CopyMissing, errors.Is(got.Why, core.ErrCopyArticleUncertain), errors.Is(got.Why, core.ErrCopyPartUnlisted), errors.Is(got.Why, core.ErrCopyArticleUnusable):
+	case got.Verdict == core.CopyMissing, neverTold(got.Why) == keep.NZBIncomplete:
 		return ended(keep.NZBIncomplete)
 	case got.Verdict == core.CopyOK:
 	case got.Asked == 0 && !u.Playing() && !errors.Is(got.Why, core.ErrPlaybackFirst):
 		return decision{}, nil, nzbEnd{until: p.now.Add(nzbAgain), all: true} // no provider answers
-	case !errors.Is(got.Why, core.ErrCopyProviderContradicts):
+	case neverTold(got.Why) == "":
 		return wait(got.Why) // a provider is locked, slow or full, or somebody plays
+	case lost:
+		return ended(keep.NZBIncomplete) // without a proof no title gets it
 	case !accept:
 		return ended(keep.NZBUnproven)
 	}
@@ -321,9 +324,23 @@ func (p *pass) getNZB(ctx context.Context, j keep.Job, t *core.Title, r core.Rel
 		d.routes[0].SeenAt = at
 	}
 	if p.up != nil {
-		d.release, d.binding.Better = r, p.up.why
+		d.release, d.binding.Better, d.binding.Beside = r, p.up.why, p.up.held.Revision
 	}
 	return d, drop, nzbEnd{}
+}
+
+// neverTold is what a copy is to a job that no check can tell about, for why: it would
+// be the same tomorrow. "" for what passes, or says nothing of the copy.
+func neverTold(why error) string {
+	if errors.Is(why, core.ErrCopyProviderContradicts) {
+		return keep.NZBUnproven // every other article was found
+	}
+	for _, never := range []error{core.ErrCopyArticleUncertain, core.ErrCopyPartUnlisted, core.ErrCopyArticleUnusable} {
+		if errors.Is(why, never) {
+			return keep.NZBIncomplete
+		}
+	}
+	return ""
 }
 
 // chooseNZB is the file of the title among those l names.

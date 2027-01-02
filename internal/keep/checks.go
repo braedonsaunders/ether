@@ -20,7 +20,9 @@ import (
 // A kept NZB is looked at again from time to time, one file at a time: each file a
 // title is bound to has a route of its own (NZBItem), with its own date
 // (next_due). What follows from what the providers said is decided by NZBCheck.next
-// alone. A look that was interrupted has written nothing and is made again.
+// alone and written by writeNZB, also for the check that comes before another title is
+// bound to the file (boundNZB). A look that was interrupted has written nothing and is
+// made again.
 //
 // account_fp is the set of providers the file was last found on, and seen_at when.
 // checked_set and checked_at are those it was last asked of, whatever they said: a
@@ -46,12 +48,14 @@ const (
 type NZBAnswer uint8
 
 const (
-	NZBSilent   NZBAnswer = iota // the providers did not answer all that was asked
-	NZBThere                     // every article asked for is there
-	NZBUnsure                    // no check can prove it whole or gone, for Why
-	NZBGone                      // an article of it is at no provider
-	NZBTroubled                  // so it is, and other posts are missing too
-	NZBUnread                    // the stored NZB cannot be read
+	NZBSilent NZBAnswer = iota // the providers did not answer all that was asked
+	NZBThere                   // every article asked for is there
+	// NZBUnsure: no check can prove it whole or gone. That is no word about the copy, so
+	// what was known of it stays as it is, but the providers answered and the NZB was read.
+	NZBUnsure
+	NZBGone     // an article of it is at no provider
+	NZBTroubled // so it is, and other posts are missing too
+	NZBUnread   // the stored NZB cannot be read
 )
 
 // Why a kept NZB is not known to be whole (NZBState.Why).
@@ -81,11 +85,20 @@ type NZBState struct {
 	// Article is asked for first: a play or the last look missed it.
 	Article *NZBArticle `json:"article,omitempty"`
 	Why     string      `json:"why,omitempty"`
+	// Doubt: no check could prove the file, and every article of it was not found since. Why
+	// is only the last reason.
+	Doubt bool `json:"doubt,omitempty"`
 	// Trouble is since when other posts are missing as well, Unread since when the
 	// NZB cannot be read, both in milliseconds and without an answer in between that
 	// says otherwise.
 	Trouble int64 `json:"trouble,omitempty"`
 	Unread  int64 `json:"unread,omitempty"`
+	// Missed is since when the set that the file was last found on lacks an article, while
+	// another set is the one that was asked last (first_miss_at is of that one).
+	Missed int64 `json:"missed,omitempty"`
+	// Found is when every article was last found, on the set that the file counts as found
+	// on, in milliseconds. A sample can pass over what is missing.
+	Found int64 `json:"found,omitempty"`
 }
 
 func (s NZBState) encode() string {
@@ -100,6 +113,7 @@ func parseNZBState(raw string) (s NZBState) {
 	if raw == "" || json.Unmarshal([]byte(raw), &s) != nil {
 		return NZBState{}
 	}
+	s.Doubt = s.Doubt || s.Why == NZBWhyUnproven // from before there was a field for it
 	return s
 }
 
@@ -110,9 +124,8 @@ type NZBCheck struct {
 	Key       vault.Key
 	Name      string // the release's
 	File      string
-	Size      int64
 	Sum       int64 // the file's description when it was bound or last proven (payload_crc)
-	Described bool  // the vault still describes it so
+	Described bool  // the vault still describes it so, for every title that has it
 	Title     core.RatingKey
 	Story     Story
 
@@ -124,13 +137,30 @@ type NZBCheck struct {
 	KeptAt    time.Time
 	State     NZBState
 
-	missed  time.Time // an article was missing, on Asked
+	missed  time.Time // an article was missing, on Asked (NZBState.Missed)
+	due     time.Time // zero while nobody is bound to it
 	updated int64
 }
 
 // Second reports whether an article of the file was missing the last time, on set:
 // the next answer decides.
-func (c NZBCheck) Second(set string) bool { return c.Asked == set && !c.missed.IsZero() }
+func (c NZBCheck) Second(set string) bool { return !c.missedOn(set).IsZero() }
+
+// missedOn is since when an article of the file is missing on set: a miss counts for the
+// providers that it was found on alone.
+func (c NZBCheck) missedOn(set string) time.Time {
+	switch set {
+	case c.Asked:
+		return c.missed
+	case c.Set:
+		return fromMS(c.State.Missed)
+	}
+	return time.Time{}
+}
+
+// Doubtful reports whether an answer could not prove the file. Only a look at every article
+// ends that, whatever came between.
+func (c NZBCheck) Doubtful() bool { return c.State.Doubt }
 
 // NZBResult is what a look found.
 type NZBResult struct {
@@ -138,6 +168,9 @@ type NZBResult struct {
 	Whole   bool // every article was asked for
 	Article *NZBArticle
 	Posted  time.Time
+	// Again is when a file that was found is asked for again, if that is decided; zero:
+	// NextNZBLook.
+	Again time.Time
 	// Proof is the file as the stored NZB describes it now, when that is to be
 	// written down; it is by the record that was checked (Binding.Prove).
 	Proof *Binding
@@ -170,18 +203,37 @@ func NextNZBLook(now, posted time.Time, spread float64) time.Time {
 
 // next is the one rule for that.
 func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) nzbNext {
-	n := nzbNext{set: c.Set, asked: set, status: c.Status, seen: c.SeenAt, missed: c.missed, state: c.State}
-	if c.Asked != set { // what another set lacked says nothing of this one
-		n.missed, n.state.Trouble, n.state.Waits = time.Time{}, 0, 0
+	n := nzbNext{set: c.Set, asked: set, status: c.Status, seen: c.SeenAt, missed: c.missedOn(set), state: c.State}
+	if n.state.Missed = 0; c.Asked != set { // what another set lacked says nothing of this one
+		n.state.Trouble, n.state.Waits = 0, 0
+	}
+	if set != c.Set {
+		n.state.Missed = ms(c.missedOn(c.Set))
 	}
 	if r.Answer == NZBThere || r.Answer == NZBUnsure || r.Answer == NZBGone {
-		if n.state.Trouble, n.state.Unread = 0, 0; n.state.Why == NZBWhyUnread {
+		n.state.Trouble = 0
+	}
+	if r.Answer != NZBSilent && r.Answer != NZBUnread { // the NZB was read
+		if since := n.state.Unread; since != 0 {
+			// Whoever found it missing since then could not read it, and no more.
+			if ms(n.missed) >= since {
+				n.missed = time.Time{}
+			}
+			if n.state.Missed >= since {
+				n.state.Missed = 0
+			}
+		}
+		if n.state.Unread = 0; n.state.Why == NZBWhyUnread {
 			n.state.Why = ""
 		}
 	}
+	again := r.Again
+	if again.IsZero() {
+		again = NextNZBLook(now, r.Posted, spread)
+	}
 	past := func(since int64, d time.Duration) bool { return since != 0 && !now.Before(fromMS(since).Add(d)) }
-	wait := func(why string) nzbNext {
-		n.due = now.Add(min(nzbWait<<min(n.state.Waits, 10), nzbWaitMost))
+	wait := func(why string, most time.Duration) nzbNext {
+		n.due = now.Add(min(nzbWait<<min(n.state.Waits, 11), most))
 		// Not past the time from which the answer counts.
 		for since, d := range map[int64]time.Duration{n.state.Trouble: nzbTrouble, n.state.Unread: nzbUnread} {
 			if end := fromMS(since).Add(d); since != 0 && end.After(now) {
@@ -194,12 +246,20 @@ func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) n
 		}
 		return n
 	}
+	// on: the file counts as found, or as lost, on set from now on.
+	on := func() {
+		if n.set != set {
+			n.set, n.state.Found = set, 0
+		}
+		n.state.Missed = 0
+	}
 	// gone: the file is missing for certain, for the first time or again.
 	gone := func(why string, again bool) nzbNext {
 		n.state.Whole, n.state.Why, n.state.Waits = true, why, 0
 		switch {
 		case c.Status == RouteGone, again, !n.missed.IsZero() && !now.Before(n.missed.Add(nzbMissAgain)):
-			n.set, n.status, n.due = set, RouteGone, now.Add(nzbLostAgain)
+			on()
+			n.status, n.due = RouteGone, now.Add(nzbLostAgain)
 			if n.missed.IsZero() {
 				n.missed = now
 			}
@@ -211,21 +271,28 @@ func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) n
 		return n
 	}
 	switch r.Answer {
-	case NZBThere, NZBUnsure:
-		if r.Answer == NZBThere {
-			n.seen = now
-		} else if c.Set != set {
-			n.seen = time.Time{} // never on this one
+	case NZBUnsure:
+		n.state.Round++
+		n.state.Doubt = true
+		if c.Status == RouteGone || c.Set != set || !n.missed.IsZero() || r.Proof != nil {
+			// What is open stays open. It will hardly be told soon, so the waits have no
+			// end at a day: each look asks for every article.
+			return wait(NZBWhyUnproven, again.Sub(now))
 		}
-		n.set, n.state.Waits, n.due = set, 0, NextNZBLook(now, r.Posted, spread)
+		n.state.Waits, n.state.Why, n.due = 0, NZBWhyUnproven, again
+		return n
+	case NZBThere:
+		on()
+		n.seen, n.state.Waits, n.due = now, 0, again
 		if n.state.Round++; r.Whole {
 			n.status, n.missed = RoutePresent, time.Time{}
-			n.state.Whole, n.state.Article, n.state.Why = false, nil, ""
+			n.state.Whole, n.state.Article, n.state.Why, n.state.Doubt, n.state.Found = false, nil, "", false, ms(now)
 		}
-		if r.Answer == NZBUnsure {
-			n.state.Why = NZBWhyUnproven
-		} else if n.state.Why == NZBWhyUnproven || n.state.Why == NZBWhySilent {
+		if n.state.Why == NZBWhySilent {
 			n.state.Why = ""
+		}
+		if n.state.Why == "" && n.state.Doubt {
+			n.state.Why = NZBWhyUnproven
 		}
 		return n
 	case NZBGone:
@@ -237,15 +304,15 @@ func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) n
 			return gone(NZBWhyMissing, true)
 		}
 		n.state.Trouble = cmp.Or(n.state.Trouble, ms(now))
-		return wait(NZBWhyTrouble)
+		return wait(NZBWhyTrouble, nzbWaitMost)
 	case NZBUnread:
 		if past(n.state.Unread, nzbUnread) {
 			return gone(NZBWhyUnread, false)
 		}
 		n.state.Unread = cmp.Or(n.state.Unread, ms(now))
-		return wait(NZBWhyUnread)
+		return wait(NZBWhyUnread, nzbWaitMost)
 	}
-	return wait(cmp.Or(n.state.Why, NZBWhySilent))
+	return wait(cmp.Or(n.state.Why, NZBWhySilent), nzbWaitMost)
 }
 
 // NZBItem is the item of the route to a file of a kept NZB. A posting has no item.
@@ -254,8 +321,13 @@ func (c NZBCheck) next(set string, r NZBResult, now time.Time, spread float64) n
 func NZBItem(file string) string { return fmt.Sprintf("member:%x", sha256.Sum256([]byte(file))) }
 
 const (
-	nzbRoutes = ` FROM keep_routes r JOIN keep_holds h ON h.id=r.hold_id WHERE r.next_due IS NOT NULL AND r.provider_id=' usenet'`
-	nzbSelect = `SELECT r.hold_id,r.item_id,r.selection,r.account_fp,r.checked_set,r.status,r.seen_at,r.checked_at,r.first_miss_at,r.check_state,r.updated_at,h.vault_key,h.name,h.created_at` + nzbRoutes
+	nzbRoutes = `SELECT r.hold_id,r.item_id,r.selection,r.account_fp,r.checked_set,r.status,r.seen_at,r.checked_at,r.first_miss_at,r.check_state,r.next_due,r.updated_at,h.vault_key,h.name,h.created_at
+ FROM keep_routes r JOIN keep_holds h ON h.id=r.hold_id WHERE r.provider_id=' usenet'`
+	nzbSelect = nzbRoutes + ` AND r.next_due IS NOT NULL`
+	// A file has one route, and writeNZB leaves no other. Of several that an older version
+	// left, the one on the present set counts, else the newest.
+	nzbFirst  = ` CASE WHEN r.account_fp=? THEN 0 ELSE 1 END,r.checked_at DESC,r.updated_at DESC,r.account_fp`
+	nzbOfFile = ` AND r.hold_id=? AND r.item_id=? ORDER BY` + nzbFirst + ` LIMIT 1`
 	// Never asked of the present set: on both sides of it in the index.
 	nzbUnaskedBelow = nzbSelect + ` AND r.checked_set<? ORDER BY r.checked_set DESC,r.checked_at DESC LIMIT 1`
 	nzbUnaskedAbove = nzbSelect + ` AND r.checked_set>? ORDER BY r.checked_set,r.checked_at LIMIT 1`
@@ -272,16 +344,26 @@ const (
 	nzbOldAbove = nzbSelect + ` AND r.checked_set>?` + nzbControls + ` ORDER BY r.checked_set,r.checked_at LIMIT ?`
 	// A lost copy says nothing of the providers, nor does one that no check can prove
 	// or whose NZB cannot be read (NZBState).
-	nzbControls = ` AND r.status='present' AND r.check_state NOT LIKE '%"why":"` + NZBWhyUnproven + `"%' AND r.check_state NOT LIKE '%"unread":%' AND r.hold_id<>?`
+	nzbControls = ` AND r.status='present' AND r.check_state NOT LIKE '%"doubt":true%' AND r.check_state NOT LIKE '%"unread":%' AND r.hold_id<>?`
 )
+
+// nzbOtherwise: the NZB h says something else of the file of b than when it was proven for
+// that title.
+const nzbOtherwise = `NOT EXISTS(SELECT 1 FROM vault_members m WHERE m.key=h.vault_key AND m.file_sum=b.payload_crc)`
+
+// otherwiseNZB reports whether that is so for any title that has the file.
+func (s *Store) otherwiseNZB(ctx context.Context, hold int64, file string) (yes bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.hold_id=? AND b.file_path=? AND `+nzbOtherwise+`)`, hold, file).Scan(&yes)
+	return yes, err
+}
 
 func (s *Store) nzbChecks(ctx context.Context, query string, args ...any) (out []NZBCheck, err error) {
 	err = s.each(ctx, query, func(rows *sql.Rows) error {
 		var c NZBCheck
 		var selection, state string
 		var seen, checked, created int64
-		var missed sql.NullInt64
-		if err := rows.Scan(&c.Hold, &c.Item, &selection, &c.Set, &c.Asked, &c.Status, &seen, &checked, &missed, &state, &c.updated, &c.Key, &c.Name, &created); err != nil {
+		var missed, due sql.NullInt64
+		if err := rows.Scan(&c.Hold, &c.Item, &selection, &c.Set, &c.Asked, &c.Status, &seen, &checked, &missed, &state, &due, &c.updated, &c.Key, &c.Name, &created); err != nil {
 			return err
 		}
 		var files Selection
@@ -291,7 +373,7 @@ func (s *Store) nzbChecks(ctx context.Context, query string, args ...any) (out [
 		if len(files.Paths) == 1 {
 			c.File = files.Paths[0]
 		}
-		c.SeenAt, c.CheckedAt, c.KeptAt, c.missed, c.State = fromMS(seen), fromMS(checked), fromMS(created), fromMS(missed.Int64), parseNZBState(state)
+		c.SeenAt, c.CheckedAt, c.KeptAt, c.missed, c.due, c.State = fromMS(seen), fromMS(checked), fromMS(created), fromMS(missed.Int64), fromMS(due.Int64), parseNZBState(state)
 		out = append(out, c)
 		return nil
 	}, args...)
@@ -328,12 +410,20 @@ func (s *Store) NextNZBCheck(ctx context.Context, set string) (c NZBCheck, wait 
 			}
 			return c, max(fromMS(due.Int64).Sub(now), time.Millisecond), false, nil
 		}
+		if found, err = s.nzbChecks(ctx, nzbSelect+nzbOfFile, found[0].Hold, found[0].Item, set); err != nil {
+			return c, 0, false, err
+		} else if len(found) == 0 {
+			continue // let go just now
+		}
 		c = found[0]
 		var story string
-		err = s.db.QueryRowContext(ctx, `SELECT b.title_key,b.file_size,COALESCE(b.payload_crc,0),b.story,EXISTS(SELECT 1 FROM vault_members m WHERE m.key=? AND m.file_sum=b.payload_crc)
- FROM keep_bindings b WHERE b.hold_id=? AND b.file_path=? ORDER BY b.keep_id LIMIT 1`, c.Key, c.Hold, c.File).Scan(&c.Title, &c.Size, &c.Sum, &story, &c.Described)
+		var otherwise int
+		// A title that has it as something else goes first: what is proven for it then is
+		// written for all of them (proveNZB).
+		err = s.db.QueryRowContext(ctx, `SELECT b.title_key,COALESCE(b.payload_crc,0),b.story,CASE WHEN `+nzbOtherwise+` THEN 1 ELSE 0 END AS otherwise
+ FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.hold_id=? AND b.file_path=? ORDER BY otherwise DESC,b.keep_id LIMIT 1`, c.Hold, c.File).Scan(&c.Title, &c.Sum, &story, &otherwise)
 		if err == nil {
-			c.Story = parseStory(story, "")
+			c.Story, c.Described = parseStory(story, ""), otherwise == 0
 			return c, 0, true, nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -376,12 +466,29 @@ func (s *Store) NZBControl(ctx context.Context, c NZBCheck, set string, n int) (
 	return out, nil
 }
 
+// nzbWord is what the lists and Play are told of a copy: where it was found, and which
+// providers lack it since.
+type nzbWord struct {
+	status     RouteStatus
+	set        string
+	lacks      bool   // set does
+	lacksAsked string // the one asked last, if it does
+}
+
+func (c NZBCheck) word() nzbWord {
+	w := nzbWord{status: c.Status, set: c.Set, lacks: !c.missedOn(c.Set).IsZero()}
+	if !c.missedOn(c.Asked).IsZero() {
+		w.lacksAsked = c.Asked
+	}
+	return w
+}
+
 // WriteNZBCheck writes down what a look at c on set found. ErrStale: the route, or
 // the stored NZB, is not as it was read, and what was found counts for nothing.
 func (s *Store) WriteNZBCheck(ctx context.Context, c NZBCheck, set string, r NZBResult, spread float64) error {
 	told := false
 	_, err := s.fenced(ctx, func(st *Store) (int64, error) {
-		proven := r.Proof != nil && (r.Answer == NZBThere || r.Answer == NZBUnsure)
+		proven := r.Proof != nil && r.Answer == NZBThere
 		if proven {
 			if err := st.proveNZB(ctx, c, *r.Proof); err != nil {
 				return 0, err
@@ -400,31 +507,11 @@ func (s *Store) WriteNZBCheck(ctx context.Context, c NZBCheck, set string, r NZB
 			return 0, err
 		}
 		n := c.next(set, r, now, spread)
-		if told = n.status != c.Status; told {
-			if err := st.noteCopies(ctx, map[int64]string{c.Hold: UsenetProvider}); err != nil {
-				return 0, err
-			}
-		}
+		told = n.status != c.Status
 		if err := st.lockHoldRoutes(ctx, holds...); err != nil {
 			return 0, err
 		}
-		if told || proven || n.set != c.Set || n.missed.IsZero() != c.missed.IsZero() || n.asked != c.Asked && !c.missed.IsZero() {
-			if err := st.evidence(ctx, st.db, EvidenceHold(c.Hold)); err != nil {
-				return 0, err
-			}
-		}
-		var missed, gone any
-		if !n.missed.IsZero() {
-			missed = ms(n.missed)
-		}
-		if n.status == RouteGone && told {
-			gone = ms(now)
-		}
-		err = changed(st.db.ExecContext(ctx, `UPDATE keep_routes SET account_fp=?,status=?,seen_at=?,first_miss_at=?,gone_at=COALESCE(CAST(? AS BIGINT),gone_at),misses=?,checked_set=?,checked_at=?,check_state=?,next_due=?,updated_at=?
- WHERE hold_id=? AND provider_id=? AND item_id=? AND account_fp=? AND updated_at=? AND next_due IS NOT NULL`,
-			n.set, n.status, ms(n.seen), missed, gone, store.BoolInt(!n.missed.IsZero()), n.asked, ms(now), n.state.encode(), ms(n.due), max(ms(now), c.updated+1),
-			c.Hold, UsenetProvider, c.Item, c.Set, c.updated))
-		if err != nil {
+		if err := st.writeNZB(ctx, c, n, now, now, ` AND next_due IS NOT NULL`, proven, EvidenceHold(c.Hold)); err != nil {
 			return 0, err
 		}
 		if told {
@@ -448,16 +535,108 @@ func (s *Store) WriteNZBCheck(ctx context.Context, c NZBCheck, set string, r NZB
 	return err
 }
 
-// proveNZB writes that the file c is described as in proof, for the titles bound
-// to it and in the vault. They come before the hold and its routes (locks.go).
+// writeNZB writes n, which follows from a check of c that was made at a time. told hears of
+// it if it changes what anybody goes by, or in any case (tell). The hold and its routes are
+// locked; only is what else has to hold for the route. The file has no other route then.
+func (s *Store) writeNZB(ctx context.Context, c NZBCheck, n nzbNext, at, now time.Time, only string, tell bool, told ...string) error {
+	turned := n.status != c.Status
+	if turned {
+		if err := s.noteCopies(ctx, map[int64]string{c.Hold: UsenetProvider}); err != nil {
+			return err
+		}
+	}
+	after := NZBCheck{Set: n.set, Asked: n.asked, Status: n.status, missed: n.missed, State: n.state}
+	if tell || after.word() != c.word() {
+		if err := s.evidence(ctx, s.db, told...); err != nil {
+			return err
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM keep_routes WHERE hold_id=? AND provider_id=? AND item_id=? AND account_fp<>?`, c.Hold, UsenetProvider, c.Item, c.Set); err != nil {
+		return err
+	}
+	var missed, gone any
+	if !n.missed.IsZero() {
+		missed = ms(n.missed)
+	}
+	if n.status == RouteGone && turned {
+		gone = ms(now)
+	}
+	return changed(s.db.ExecContext(ctx, `UPDATE keep_routes SET account_fp=?,status=?,seen_at=?,first_miss_at=?,gone_at=COALESCE(CAST(? AS BIGINT),gone_at),misses=?,checked_set=?,checked_at=?,check_state=?,next_due=?,updated_at=?
+ WHERE hold_id=? AND provider_id=? AND item_id=? AND account_fp=? AND updated_at=?`+only,
+		n.set, n.status, ms(n.seen), missed, gone, store.BoolInt(!n.missed.IsZero()), n.asked, ms(at), n.state.encode(), ms(n.due), max(ms(now), c.updated+1),
+		c.Hold, UsenetProvider, c.Item, c.Set, c.updated))
+}
+
+// boundNZB writes what the check found that was made before a title is bound to the file
+// of r: every article (SeenAt), or no proof. It is a look like any other, so without proof
+// what is known of the file stays, and it is no copy for another title if it is lost, or
+// described otherwise than when it was proven for one (ErrStale). A proof is this title's
+// alone, for the others' rows come before the hold (locks.go): they get theirs by the next
+// look, which is due at once. The hold and its routes are locked.
+func (s *Store) boundNZB(ctx context.Context, r Route, selection string, now time.Time, told ...string) error {
+	found, err := s.nzbChecks(ctx, nzbRoutes+nzbOfFile, r.HoldID, r.ItemID, r.AccountFP)
+	if err != nil {
+		return err
+	}
+	c := NZBCheck{Hold: r.HoldID, Item: r.ItemID, Set: r.AccountFP, Asked: r.AccountFP, Status: RoutePresent}
+	if len(found) > 0 {
+		c = found[0]
+	} else if err := s.noteCopies(ctx, map[int64]string{c.Hold: UsenetProvider}); err != nil {
+		return err
+	} else if _, err := s.db.ExecContext(ctx, `INSERT INTO keep_routes(hold_id,provider_id,account_fp,item_id,selection,origin,status,updated_at) VALUES(?,?,?,?,?,?,?,0)`,
+		c.Hold, UsenetProvider, c.Set, c.Item, selection, r.Origin, c.Status); err != nil {
+		return err
+	}
+	result, at := NZBResult{Answer: NZBThere, Whole: true, Again: r.CheckAgain}, r.CheckedAt
+	if r.SeenAt.IsZero() {
+		result.Answer = NZBUnsure
+	}
+	if at.IsZero() {
+		at = now
+	}
+	n := c.next(r.AccountFP, result, at, 1)
+	otherwise, err := s.otherwiseNZB(ctx, c.Hold, c.File)
+	if err != nil {
+		return err
+	}
+	if n.status == RouteGone || otherwise && result.Answer != NZBThere {
+		return ErrStale
+	}
+	if otherwise {
+		n.due = now
+	}
+	if !c.due.IsZero() && !c.due.After(now) { // a look that is due is still made, for what it was to find out
+		n.due, n.state.Whole, n.state.Article = c.due, c.State.Whole, c.State.Article
+	}
+	return s.writeNZB(ctx, c, n, at, now, "", len(found) == 0, told...)
+}
+
+// proveNZB writes that the file c is described as in proof, with its size, for all titles
+// bound to it, whatever they had it as, and in the vault. They come before the hold and
+// its routes (locks.go). Another size is a change of the copy, so the binding's revision goes
+// up: what was judged by the size before counts for nothing. The title's work is about the
+// same copy still and goes on, as does the mark of a renumbered title.
 func (s *Store) proveNZB(ctx context.Context, c NZBCheck, b Binding) error {
 	p := b.proof
 	if p == nil || !p.nzb || p.key != string(c.Key) || p.path != c.File {
 		return ErrStale
 	}
 	lock := store.ForUpdate(store.DialectOf(s.pool))
-	if err := s.each(ctx, `SELECT keep_id FROM keep_bindings WHERE hold_id=? AND file_path=? ORDER BY keep_id,title_key`+lock, func(*sql.Rows) error { return nil }, c.Hold, c.File); err != nil {
+	const ofFile = `hold_id=? AND file_path=?`
+	titles, err := s.readIDs(ctx, `SELECT id FROM keep_titles WHERE id IN (SELECT keep_id FROM keep_bindings WHERE `+ofFile+`)`+rowOrder+lock, c.Hold, c.File)
+	if err != nil {
 		return err
+	}
+	jobs, err := s.lockIDs(ctx, `SELECT id FROM keep_jobs WHERE (keep_id,title_key,binding_revision) IN (SELECT keep_id,title_key,revision FROM keep_bindings WHERE `+ofFile+` AND file_size<>?)`, c.Hold, c.File, p.size)
+	if err != nil {
+		return err
+	}
+	bound, err := s.readIDs(ctx, `SELECT keep_id FROM keep_bindings WHERE `+ofFile+` ORDER BY keep_id,title_key`+lock, c.Hold, c.File)
+	if err != nil {
+		return err
+	}
+	if slices.ContainsFunc(bound, func(id int64) bool { return !slices.Contains(titles, id) }) {
+		return ErrStale // it was bound just now, and is not locked in order
 	}
 	var crc int64
 	if err := s.db.QueryRowContext(ctx, `SELECT crc FROM vault_releases WHERE key=? AND dead=0`+lock, c.Key).Scan(&crc); errors.Is(err, sql.ErrNoRows) || err == nil && crc != p.crc {
@@ -468,23 +647,48 @@ func (s *Store) proveNZB(ctx context.Context, c NZBCheck, b Binding) error {
 	if err := changed(s.db.ExecContext(ctx, `UPDATE vault_members SET file_sum=? WHERE key=? AND member=? AND size=?`, p.sum, c.Key, p.member, p.size)); err != nil {
 		return err
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE keep_bindings SET payload_crc=? WHERE hold_id=? AND file_path=? AND file_size=?`, p.sum, c.Hold, c.File, p.size)
-	return err
+	if _, err := s.db.ExecContext(ctx, `UPDATE keep_bindings SET revision=revision+1,renumbered_revision=CASE WHEN renumbered_revision=revision THEN revision+1 END WHERE `+ofFile+` AND file_size<>?`, c.Hold, c.File, p.size); err != nil {
+		return err
+	}
+	for part := range slices.Chunk(jobs, 256) {
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_jobs SET binding_revision=binding_revision+1 WHERE id IN (`+marks(len(part))+`)`, anys(part)...); err != nil {
+			return err
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE keep_bindings SET payload_crc=?,file_size=? WHERE `+ofFile, p.sum, p.size, c.Hold, c.File); err != nil {
+		return err
+	}
+	return s.refreshNeeds(ctx, ` WHERE b.hold_id=? AND b.file_path=?`, c.Hold, c.File)
 }
 
-// LostNZB reports that a file of the stored NZB key was found missing on set, not
-// longer ago than such a one is asked for again: no title has to ask for it.
-func (s *Store) LostNZB(ctx context.Context, key vault.Key, file, set string) (lost bool, err error) {
+// LostNZB reports whether no title gets a file of the stored NZB key without proof, as
+// boundNZB has it: it is lost, or described otherwise than when it was proven for a title
+// that has it. Only a check that finds it ends that. here: it was found missing on set, not
+// longer ago than such a one is asked for again, so no title has to ask for it.
+func (s *Store) LostNZB(ctx context.Context, key vault.Key, file, set string) (lost, here bool, err error) {
 	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
-		return false, err
+		return false, false, err
 	}
 	now, err := s.DatabaseTime(ctx)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_holds h JOIN keep_routes r ON r.hold_id=h.id AND r.provider_id=? AND r.account_fp=? AND r.item_id=?
- WHERE h.protocol=? AND h.content_key=? AND r.status='gone' AND r.checked_set=r.account_fp AND r.checked_at>?)`, UsenetProvider, set, NZBItem(file), UsenetProtocol, key, ms(now.Add(-nzbLostAgain))).Scan(&lost)
-	return lost, err
+	var hold int64
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM keep_holds WHERE protocol=? AND content_key=?`, UsenetProtocol, key).Scan(&hold); errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	} else if err != nil {
+		return false, false, err
+	}
+	found, err := s.nzbChecks(ctx, nzbRoutes+nzbOfFile, hold, NZBItem(file), set)
+	if err != nil || len(found) == 0 {
+		return false, false, err
+	}
+	c := found[0]
+	if c.Status != RouteGone {
+		lost, err = s.otherwiseNZB(ctx, hold, file)
+		return lost, false, err
+	}
+	return true, c.Set == set && c.Asked == set && c.CheckedAt.After(now.Add(-nzbLostAgain)), nil
 }
 
 // scheduleNZB takes the files of a kept NZB off the schedule that no title is bound
@@ -516,26 +720,6 @@ func (s *Store) scheduleNZB(ctx context.Context, hold int64) error {
 		}
 	}
 	return nil
-}
-
-// boundNZB writes when a file that a title is being bound to was checked, and when
-// it is next. Its routes on other sets go: a file has one.
-func (s *Store) boundNZB(ctx context.Context, r Route, now time.Time) error {
-	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
-		return err
-	}
-	checked, due := r.CheckedAt, r.CheckAgain
-	if checked.IsZero() {
-		checked = now
-	}
-	if due.IsZero() {
-		due = now.Add(24 * time.Hour)
-	}
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM keep_routes WHERE hold_id=? AND provider_id=? AND item_id=? AND account_fp<>?`, r.HoldID, r.ProviderID, r.ItemID, r.AccountFP); err != nil {
-		return err
-	}
-	_, err := s.db.ExecContext(ctx, `UPDATE keep_routes SET checked_set=account_fp,checked_at=?,check_state='',next_due=? WHERE hold_id=? AND provider_id=? AND account_fp=? AND item_id=?`, ms(checked), ms(due), r.HoldID, r.ProviderID, r.AccountFP, r.ItemID)
-	return err
 }
 
 // KeptNZB are the files of the stored NZB key that are on the schedule.
@@ -606,17 +790,17 @@ func (s *Store) lookAtNZB(ctx context.Context, key vault.Key, due func(c NZBChec
 		if err := tx.QueryRowContext(ctx, `SELECT health_at FROM vault_releases WHERE key=? AND dead=0 AND health=? AND SUBSTR(outcome_scope,1,2)<>?`, key, vault.HealthDead, vault.PlaybackScopePrefix).Scan(&marked); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		described := map[string]bool{}
-		if err := st.each(ctx, `SELECT DISTINCT b.file_path FROM keep_bindings b JOIN vault_members m ON m.key=? AND m.file_sum=b.payload_crc WHERE b.hold_id=?`, func(rows *sql.Rows) error {
+		otherwise := map[string]bool{}
+		if err := st.each(ctx, `SELECT DISTINCT b.file_path FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.hold_id=? AND `+nzbOtherwise, func(rows *sql.Rows) error {
 			var file string
 			err := rows.Scan(&file)
-			described[file] = true
+			otherwise[file] = true
 			return err
-		}, key, hold); err != nil {
+		}, hold); err != nil {
 			return err
 		}
 		for _, c := range checks {
-			c.Described = described[c.File]
+			c.Described = !otherwise[c.File]
 			state, look := due(c, marked != 0 && marked*1000 >= ms(c.CheckedAt))
 			if !look {
 				continue
@@ -652,6 +836,9 @@ type NZBCopy struct {
 	Moved bool
 
 	unconfirmed, missed, gone bool
+	// found is when every article was last found on the present set; zero: never, or all are
+	// to be asked for again.
+	found time.Time
 }
 
 // nzbCopies reads the files of kept NZBs of the holds by hold and item, as they are
@@ -662,7 +849,7 @@ func (s *Store) nzbCopies(ctx context.Context, holds []int64, set string) (map[i
 		return out, err
 	}
 	for part := range slices.Chunk(holds, 256) {
-		if err := s.each(ctx, `SELECT hold_id,item_id,account_fp,checked_set,status,seen_at,checked_at,first_miss_at,check_state,COALESCE(next_due,0) FROM keep_routes WHERE provider_id=' usenet' AND hold_id IN (`+marks(len(part))+`)`, func(rows *sql.Rows) error {
+		if err := s.each(ctx, `SELECT hold_id,item_id,account_fp,checked_set,status,seen_at,checked_at,first_miss_at,check_state,COALESCE(next_due,0) FROM keep_routes r WHERE provider_id=' usenet' AND hold_id IN (`+marks(len(part))+`) ORDER BY hold_id,item_id,`+nzbFirst, func(rows *sql.Rows) error {
 			var hold, seen, checked, due int64
 			var item, on, asked, state string
 			var status RouteStatus
@@ -670,21 +857,30 @@ func (s *Store) nzbCopies(ctx context.Context, holds []int64, set string) (map[i
 			if err := rows.Scan(&hold, &item, &on, &asked, &status, &seen, &checked, &missed, &state, &due); err != nil {
 				return err
 			}
-			c := NZBCopy{CheckedAt: fromMS(checked), Next: fromMS(due), Why: parseNZBState(state).Why, missed: missed.Valid && asked == set, gone: status == RouteGone}
+			if _, has := out[hold][item]; has {
+				return nil
+			}
+			was := NZBCheck{Set: on, Asked: asked, State: parseNZBState(state), missed: fromMS(missed.Int64)}
+			c := NZBCopy{CheckedAt: fromMS(checked), Next: fromMS(due), Why: was.State.Why, missed: was.Second(set), gone: status == RouteGone}
 			c.Moved = status == RoutePresent && on != set && !c.missed
 			if on == set {
-				c.SeenAt = fromMS(seen)
+				if c.SeenAt = fromMS(seen); !was.State.Whole {
+					c.found = fromMS(was.State.Found)
+				}
 			}
 			c.unconfirmed = c.missed && status == RoutePresent || on != set
-			if on != set && asked != set {
+			if asked != set && (on != set || c.missed) {
 				c.Why, c.Next = NZBWhyProviders, time.Time{} // in its turn, which comes before any other
+				if on == set {
+					c.Why = NZBWhyMissing
+				}
 			}
 			if out[hold] == nil {
 				out[hold] = map[string]NZBCopy{}
 			}
 			out[hold][item] = c
 			return nil
-		}, anys(part)...); err != nil {
+		}, append(anys(part), set)...); err != nil {
 			return nil, err
 		}
 	}

@@ -35,7 +35,10 @@ import (
 //   - A "yes" that another provider contradicts is confirmed by a body read,
 //     and so is every "yes" of a provider caught claiming a missing body. What
 //     was taken on such a provider's word before is asked again, once; when
-//     that word fails a second time the check is unclear.
+//     that word fails a second time the other providers are asked for it, and
+//     only bodies count: one that is served, or refused by every provider,
+//     also by that one and by those that denied it to a STAT. Where no more
+//     bodies may be read of a provider that is not known now.
 //   - It uses what playback learned about the providers and teaches playback
 //     nothing: no miss is cached, and no STAT trust, pipeline depth or tier
 //     rotation changes. The circuit breaker hears only what a provider says
@@ -78,15 +81,15 @@ type copyCheck struct {
 	// many body reads in a row bore their claims out.
 	doubt map[*pool]bool
 	held  map[*pool]int
-	// served counts the bodies a provider served after denying them.
+	// served counts the bodies a provider served after denying them, or after
+	// its word for them failed twice.
 	served map[*pool]int
 	// single marks the providers that do not take bundled STATs, unread the
 	// articles taken on a provider's word, again those to be asked again.
 	single map[*pool]bool
 	unread map[*pool][]*copyArticle
 	again  []*copyArticle
-	// stuck: an article was taken on a word that failed twice.
-	stuck    bool
+
 	progress int   // counts what was learned
 	why      error // the first reason an answer is lacking
 	bad      error // an article nobody can be asked for
@@ -112,6 +115,7 @@ type copyArticle struct {
 	denied   bool // for one reason only: who denies it denies what it serves
 	waiting  bool // in copyCheck.again
 	retaken  bool // was in it before
+	spent    bool // a provider whose word for it failed twice may not be read any more
 }
 
 type copyListing struct {
@@ -122,8 +126,10 @@ type copyListing struct {
 type copyNo struct {
 	proven bool // the body was refused, not only the STAT
 	broken bool // it has the article, and nobody can read it
-	at     time.Time
-	conn   *Conn // the one that said so
+	// claimed: it said to have it, on a word that failed twice.
+	claimed bool
+	at      time.Time
+	conn    *Conn // the one that said so
 }
 
 // CheckCopy implements core.CopyChecker.
@@ -159,7 +165,7 @@ func (f *Fetcher) CheckCopy(ctx context.Context, req core.CopyCheck) core.CopyRe
 			a.waiting = false
 		}
 		c.window(ctx, win, first)
-		if c.stuck || slices.ContainsFunc(win, open) {
+		if slices.ContainsFunc(win, open) {
 			break
 		}
 		if queue = queue[n:]; len(queue) == 0 {
@@ -197,12 +203,12 @@ func (f *Fetcher) CheckCopy(ctx context.Context, req core.CopyCheck) core.CopyRe
 			res.Why = ctx.Err()
 		case c.yield:
 			res.Why = errPlaybackCheckDeferred
-		case c.stuck:
-			res.Why = core.ErrCopyClaimsUnread
 		case hole >= 0:
 			res.Why = cmp.Or(c.why, c.bad, core.ErrCopyArticleUncertain)
 		case rest:
 			res.Why = core.ErrCopyProviderContradicts
+		case slices.ContainsFunc(arts, func(a *copyArticle) bool { return a.spent && !a.present }):
+			res.Why = cmp.Or(c.why, core.ErrCopyClaimsUnread)
 		default:
 			res.Why = cmp.Or(c.why, c.bad, core.ErrCopyClaimsUnread)
 		}
@@ -283,7 +289,7 @@ func (c *copyCheck) speaks(l *copyListing, p *pool, proven bool) bool {
 		return false
 	}
 	for q, n := range l.no {
-		if !c.down[q] && !n.broken && (n.proven || !proven) && q.backbone() == b {
+		if !c.down[q] && !n.broken && (n.proven || !proven && !n.claimed) && q.backbone() == b {
 			return true
 		}
 	}
@@ -346,14 +352,18 @@ func (c *copyCheck) trust(p *pool, arts []copyAsk) {
 }
 
 // caught notes a claim of p that did not hold. What rests on its word alone
-// is asked again, each article once.
+// is asked again, each article once, and then of the other providers and by body.
 func (c *copyCheck) caught(p *pool) {
 	c.held[p], c.doubt[p] = 0, true
 	for _, a := range c.unread[p] {
 		a.present = false
 		if a.retaken {
-			c.stuck = true
-			continue
+			// No word of p for it counts any more.
+			for _, l := range a.listings {
+				if l.no[p] == nil {
+					l.no[p] = &copyNo{claimed: true}
+				}
+			}
 		}
 		a.waiting, a.retaken = true, true
 		c.again = append(c.again, a)
@@ -365,7 +375,7 @@ func (c *copyCheck) caught(p *pool) {
 // article that decides the check.
 func (c *copyCheck) window(ctx context.Context, arts []*copyArticle, first bool) {
 	over := func() bool {
-		return c.stuck || c.yield || ctx.Err() != nil || slices.ContainsFunc(arts, c.settles)
+		return c.yield || ctx.Err() != nil || slices.ContainsFunc(arts, c.settles)
 	}
 	for before := -1; before != c.progress; {
 		before = c.progress
@@ -398,8 +408,8 @@ func (c *copyCheck) window(ctx context.Context, arts []*copyArticle, first bool)
 	}
 }
 
-// prove tries by body what was only denied to a STAT, so that a is gone at
-// every provider, or found.
+// prove tries by body what was only denied to a STAT, or claimed on a word that
+// failed twice, so that a is gone at every provider, or found.
 func (c *copyCheck) prove(ctx context.Context, a *copyArticle) {
 	for _, l := range a.listings {
 		for _, p := range c.pools {
@@ -408,7 +418,7 @@ func (c *copyCheck) prove(ctx context.Context, a *copyArticle) {
 				continue
 			}
 			if c.served[p] >= copyDenialsServed {
-				a.unclear, a.denied = true, true
+				a.unclear, a.denied, a.spent = true, a.denied || !n.claimed, a.spent || n.claimed
 				continue // another provider may still serve it
 			}
 			if c.wait(ctx, n.at.Add(copySecondLook)) != nil || c.halted(ctx) {
@@ -555,7 +565,7 @@ func (c *copyCheck) stat(ctx context.Context, p *pool, arts []copyAsk, thin bool
 // confirm checks p's claims to have arts by reading bodies: every one if all
 // is set, otherwise until enough in a row held.
 func (c *copyCheck) confirm(ctx context.Context, p *pool, arts []copyAsk, all bool) {
-	for len(arts) > 0 && !c.down[p] && !c.stuck && !c.halted(ctx) {
+	for len(arts) > 0 && !c.down[p] && !c.halted(ctx) {
 		n := min(c.conns(p), len(arts))
 		if !all && c.held[p] >= copyClaimsHeld {
 			n = 1
