@@ -408,3 +408,29 @@ func TestLineTakenBackBeforeTheReadBegan(t *testing.T) {
 		t.Fatal("a read began on a line that was taken back")
 	}
 }
+
+// An add-on's address usually leads on to the provider's own server.
+func TestCheckFollowsAPluginChannelToAnotherHost(t *testing.T) {
+	const edge = "https://edge.example/live.ts"
+	var opened atomic.Int64
+	s, c, src := pluginFollowupSource(t, nil, func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != edge {
+			res := followupResponse(req, "")
+			res.StatusCode = http.StatusFound
+			res.Header.Set("Location", edge)
+			return res, nil
+		}
+		opened.Add(1)
+		if got := req.Header.Get("User-Agent"); got != defaultUserAgent() {
+			t.Errorf("the other server was asked as %q", got)
+		}
+		if req.Header.Get("Authorization") != "" || req.Header.Get("Referer") != "" {
+			t.Error("the other server was told who asks")
+		}
+		return followupResponse(req, string(bytes.Repeat([]byte{0x47, 0, 0, 0}, checkEnough/4))), nil
+	})
+	headers := http.Header{"Authorization": {"Basic c2VjcmV0"}}
+	if err := s.readStream(t.Context(), c, src, src.URL, headers); err != nil || opened.Load() != 1 {
+		t.Fatalf("opened %d times: %v", opened.Load(), err)
+	}
+}

@@ -1110,7 +1110,9 @@ func (s *Service) applyStreamURLPolicy(client *http.Client, policy streamURLPoli
 			req.Header.Del("Referer")
 			if crossed {
 				ua := via[0].Header.Get("User-Agent")
-				req.Header = forward.Clone()
+				if req.Header = forward.Clone(); req.Header == nil { // nothing to forward
+					req.Header = make(http.Header)
+				}
 				req.Header.Set("User-Agent", ua)
 				applyMediaHeaders(req, media)
 				req.URL.User = nil
