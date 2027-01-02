@@ -17,6 +17,7 @@ type userConfigurationPatch struct {
 	hidePlayedInLatest                                 *bool
 	subtitleMode                                       *string
 	subtitleLanguages                                  []string
+	audio                                              *audioLanguageChoice
 	// The viewer's app settings (see app_settings.go). skipIntro is a
 	// skip mode from Emby's IntroSkipMode, or "" when none was sent.
 	nextEpisodeAutoPlay *bool
@@ -73,6 +74,18 @@ func parseUserConfiguration(object map[string]any) (userConfigurationPatch, erro
 		}
 		patch.subtitleLanguages = languages
 	}
+	if raw, present := object["AudioLanguagePreference"]; present {
+		// Clients send null for a viewer without a preference.
+		text, ok := raw.(string)
+		if !ok && raw != nil {
+			return patch, errBadAudioLanguage
+		}
+		choice, err := parseAudioLanguageChoice(text)
+		if err != nil {
+			return patch, err
+		}
+		patch.audio = &choice
+	}
 	// Lenient: a client that sends something else for these keeps saving
 	// the rest of its configuration.
 	if value, ok := object["EnableNextEpisodeAutoPlay"].(bool); ok {
@@ -96,6 +109,19 @@ func (p userConfigurationPatch) hasSubtitle() bool {
 	return p.subtitleMode != nil || p.subtitleLanguages != nil
 }
 
+func (p userConfigurationPatch) hasTracks() bool {
+	return p.hasSubtitle() || p.audio != nil
+}
+
+func (p userConfigurationPatch) updateTracks(protocol frontend.Protocol) frontend.SubtitlePreferenceUpdate {
+	return func(prefs *frontend.TrackPreferences) {
+		p.updateSubtitle(prefs)
+		if p.audio != nil {
+			p.audio.apply(protocol, prefs)
+		}
+	}
+}
+
 func (p userConfigurationPatch) updateSubtitle(prefs *frontend.TrackPreferences) {
 	if p.subtitleMode != nil {
 		prefs.SubtitleMode = *p.subtitleMode
@@ -103,9 +129,10 @@ func (p userConfigurationPatch) updateSubtitle(prefs *frontend.TrackPreferences)
 	if p.subtitleLanguages == nil {
 		return
 	}
-	// A single-slot client echoing the first language keeps the full list.
+	// A single-slot client echoing the first language keeps the full list,
+	// and the region the three-letter code cannot carry.
 	current := prefs.SubtitleLanguages
-	if len(p.subtitleLanguages) == 1 && len(current) > 1 && strings.EqualFold(p.subtitleLanguages[0], current[0]) {
+	if len(p.subtitleLanguages) == 1 && len(current) > 0 && strings.EqualFold(cultureCode(p.subtitleLanguages[0]), cultureCode(current[0])) {
 		return
 	}
 	prefs.SubtitleLanguages = p.subtitleLanguages
@@ -168,18 +195,24 @@ func (i *instance) updateUserConfiguration(r *http.Request, v *frontend.Viewer, 
 		return err
 	}
 	switch {
-	case patch.hasHome() && patch.hasSubtitle():
+	case patch.hasHome() && patch.hasTracks():
 		prefs, ok := i.host.Preferences.(frontend.PreferencesWithSubtitles)
 		if !ok {
 			return frontend.ErrNotAvailable
 		}
-		return prefs.UpdateWithSubtitles(ctx, v, userConfigClient, userConfigKey, patch.updateHome, patch.updateSubtitle)
+		return prefs.UpdateWithSubtitles(ctx, v, userConfigClient, userConfigKey, patch.updateHome, patch.updateTracks(i.protocol))
 	case patch.hasHome():
 		prefs, ok := i.host.Preferences.(frontend.UpdatingPreferences)
 		if !ok {
 			return frontend.ErrNotAvailable
 		}
 		return prefs.Update(ctx, v, userConfigClient, userConfigKey, patch.updateHome)
+	case patch.audio != nil:
+		prefs, ok := i.host.TrackPreferences.(frontend.UpdatingTrackPreferences)
+		if !ok {
+			return frontend.ErrNotAvailable
+		}
+		return prefs.UpdateTracks(ctx, v, patch.updateTracks(i.protocol))
 	case patch.hasSubtitle():
 		if i.host.TrackPreferences == nil {
 			return frontend.ErrNotAvailable

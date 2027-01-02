@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"database/sql"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/identity"
@@ -14,19 +15,32 @@ type surfacePreferences struct {
 	app *App
 }
 
+// updateTrackRules runs update on the viewer's effective track settings. An
+// inherited audio list stays inherited unless update replaces it.
+func updateTrackRules(rules *trackprefs.Rules, inherited trackprefs.Rules, update frontend.SubtitlePreferenceUpdate) {
+	audio, subtitles := rules.AudioLanguages, rules.SubtitleLanguages
+	if len(audio) == 0 {
+		audio = inherited.AudioLanguages
+	}
+	if len(subtitles) == 0 {
+		subtitles = inherited.SubtitleLanguages
+	}
+	prefs := frontend.TrackPreferences{AudioLanguages: audio, PreferOriginal: rules.PreferOriginal, SubtitleLanguages: subtitles, SubtitleMode: rules.SubtitleMode}
+	update(&prefs)
+	if !slices.Equal(prefs.AudioLanguages, audio) {
+		rules.AudioLanguages = prefs.AudioLanguages
+	}
+	rules.PreferOriginal = prefs.PreferOriginal
+	rules.SubtitleLanguages = prefs.SubtitleLanguages
+	rules.SubtitleMode = prefs.SubtitleMode
+}
+
 func (s surfacePreferences) UpdateWithSubtitles(ctx context.Context, viewer *frontend.Viewer, client, key string, home frontend.PreferenceUpdate, subtitle frontend.SubtitlePreferenceUpdate) error {
 	if err := (surfaceTrackPreferences{app: s.app}).active(ctx, viewer); err != nil {
 		return err
 	}
 	updateRules, err := s.app.trackprefs.PrepareViewerRulesUpdate(ctx, viewer.ID, func(rules *trackprefs.Rules, inherited trackprefs.Rules) {
-		languages := rules.SubtitleLanguages
-		if len(languages) == 0 {
-			languages = inherited.SubtitleLanguages
-		}
-		prefs := frontend.TrackPreferences{SubtitleLanguages: languages, SubtitleMode: rules.SubtitleMode}
-		subtitle(&prefs)
-		rules.SubtitleLanguages = prefs.SubtitleLanguages
-		rules.SubtitleMode = prefs.SubtitleMode
+		updateTrackRules(rules, inherited, subtitle)
 	})
 	if err != nil {
 		return err

@@ -89,6 +89,14 @@ func (s surfaceTrackPreferences) Get(ctx context.Context, v *frontend.Viewer) (f
 	}
 	return frontend.TrackPreferences{AudioLanguages: rules.AudioLanguages, SubtitleLanguages: rules.SubtitleLanguages, SubtitleMode: rules.SubtitleMode, PreferOriginal: rules.PreferOriginal, SubtitleAppearance: append(json.RawMessage(nil), rules.SubtitleAppearance...)}, nil
 }
+func (s surfaceTrackPreferences) UpdateTracks(ctx context.Context, v *frontend.Viewer, update frontend.SubtitlePreferenceUpdate) error {
+	if err := s.active(ctx, v); err != nil {
+		return err
+	}
+	return s.app.trackprefs.UpdateTrackRules(ctx, v.ID, func(rules *trackprefs.Rules, inherited trackprefs.Rules) {
+		updateTrackRules(rules, inherited, update)
+	})
+}
 func (s surfaceTrackPreferences) SetSubtitle(ctx context.Context, v *frontend.Viewer, languages []string, mode string) error {
 	if err := s.active(ctx, v); err != nil {
 		return err

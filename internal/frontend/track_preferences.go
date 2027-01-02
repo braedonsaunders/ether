@@ -18,6 +18,12 @@ type TrackPreferenceService interface {
 	SetSubtitle(context.Context, *Viewer, []string, string) error
 }
 
+// UpdatingTrackPreferences applies one client's change to the viewer's shared
+// languages, original-language choice and subtitle mode in a single write.
+type UpdatingTrackPreferences interface {
+	UpdateTracks(context.Context, *Viewer, SubtitlePreferenceUpdate) error
+}
+
 // ScopedTrackPreferenceService is an optional extension for shared playback
 // preferences; identifiers use the host's library and rating-key namespaces.
 type ScopedTrackPreferenceService interface {

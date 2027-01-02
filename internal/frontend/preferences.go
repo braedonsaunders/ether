@@ -40,11 +40,12 @@ type UpdatingPreferences interface {
 	Update(context.Context, *core.Viewer, string, string, PreferenceUpdate) error
 }
 
-// SubtitlePreferenceUpdate applies the supplied fields to current subtitle settings.
+// SubtitlePreferenceUpdate applies the supplied fields to the current languages,
+// original-language choice and subtitle mode.
 type SubtitlePreferenceUpdate func(*TrackPreferences)
 
 // PreferencesWithSubtitles commits a presentation change together with a
-// change to the viewer's shared subtitle rules.
+// change to the viewer's shared audio and subtitle rules.
 type PreferencesWithSubtitles interface {
 	UpdateWithSubtitles(context.Context, *core.Viewer, string, string, PreferenceUpdate, SubtitlePreferenceUpdate) error
 }

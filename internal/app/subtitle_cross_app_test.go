@@ -85,7 +85,7 @@ func TestSiloSubtitlePreferenceShowsInJellyfin(t *testing.T) {
 	var user struct {
 		Configuration map[string]any
 	}
-	if me.Code != 200 || json.Unmarshal(me.Body.Bytes(), &user) != nil || user.Configuration["SubtitleMode"] != "Smart" || user.Configuration["SubtitleLanguagePreference"] != "fr" {
+	if me.Code != 200 || json.Unmarshal(me.Body.Bytes(), &user) != nil || user.Configuration["SubtitleMode"] != "Smart" || user.Configuration["SubtitleLanguagePreference"] != "fra" {
 		t.Fatalf("jellyfin %d %s", me.Code, me.Body.String())
 	}
 	account, err := a.users.ActiveUser(ctx, id)

@@ -1330,6 +1330,16 @@ func (s *Service) updateRules(ctx context.Context, user int64, update func(*Rule
 	return s.syncLanguages(ctx, user, rules)
 }
 
+// UpdateTrackRules applies update to the viewer's own rules, with the rules
+// they inherit for the fields they never set.
+func (s *Service) UpdateTrackRules(ctx context.Context, user int64, update func(rules *Rules, inherited Rules)) error {
+	inherited, err := s.inheritedRules(ctx, user)
+	if err != nil {
+		return err
+	}
+	return s.updateViewerRules(ctx, user, func(rules *Rules) { update(rules, inherited) })
+}
+
 // PrepareViewerRulesUpdate loads inherited defaults before the caller takes a
 // write lock. The returned operation reads and updates the viewer row on tx.
 func (s *Service) PrepareViewerRulesUpdate(ctx context.Context, user int64, update func(*Rules, Rules)) (func(*sql.Tx) (Rules, error), error) {

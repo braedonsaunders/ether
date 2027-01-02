@@ -131,7 +131,7 @@ func TestJellyfinAndEmbyShareSubtitlePreferences(t *testing.T) {
 		var user struct {
 			Configuration map[string]any
 		}
-		if got.Code != 200 || json.Unmarshal(got.Body.Bytes(), &user) != nil || user.Configuration["SubtitleMode"] != "Smart" || user.Configuration["SubtitleLanguagePreference"] != "fr" {
+		if got.Code != 200 || json.Unmarshal(got.Body.Bytes(), &user) != nil || user.Configuration["SubtitleMode"] != "Smart" || user.Configuration["SubtitleLanguagePreference"] != "fra" {
 			t.Fatalf("%s read %d %s", protocol, got.Code, got.Body.String())
 		}
 		id, err := ids.GUID(ids.User, viewer.ID)
@@ -147,7 +147,7 @@ func TestJellyfinAndEmbyShareSubtitlePreferences(t *testing.T) {
 			t.Fatalf("%s write %d %+v", protocol, saved.Code, prefs.value)
 		}
 		again := call(inst, http.MethodGet, "/Users/Me", "")
-		if json.Unmarshal(again.Body.Bytes(), &user) != nil || user.Configuration["SubtitleMode"] != "None" || user.Configuration["SubtitleLanguagePreference"] != "en" {
+		if json.Unmarshal(again.Body.Bytes(), &user) != nil || user.Configuration["SubtitleMode"] != "None" || user.Configuration["SubtitleLanguagePreference"] != "eng" {
 			t.Fatalf("%s reread %s", protocol, again.Body.String())
 		}
 	}
