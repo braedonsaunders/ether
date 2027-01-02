@@ -21,7 +21,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -49,6 +48,16 @@ const (
 // Resume and Next Up) before minting row receipts. Issuing them on the shared
 // shelf load writes one receipt per title and held the first Latest for seconds.
 var personalHandleDelay = 750 * time.Millisecond
+
+// personalListWait is how long a viewer's first folder list waits for rows that a finished
+// build still lacks. After that the list has the ones that are ready.
+var personalListWait = 5 * time.Second
+
+// personalListWaitKept is how long that is remembered.
+const personalListWaitKept = 10 * time.Minute
+
+// personalListSpare is what is left of a request's time for the answer itself.
+const personalListSpare = time.Second
 
 // The layout stamp invalidates cached folders across Home Designer edits.
 type personalHomeConfig struct {
@@ -105,6 +114,11 @@ type personalShelf struct {
 	viewID    string
 	row       frontend.Row
 	titles    []frontend.Title
+	keys      []frontend.RatingKey // of its titles; a list without them has only these
+	// parts are the folders of a row of movies and shows, for a client that
+	// needs one kind in each. only is the kind a part holds; "" is every kind.
+	parts []personalPart
+	only  frontend.MediaType
 }
 
 type personalIdentitySlot struct {
@@ -118,6 +132,221 @@ type personalIdentitySlot struct {
 	// list and only answer reads of one folder (heldPersonalShelves).
 	pending bool
 	epoch   uint64
+	// unfinished is what such a load has, for a first folder list that can't wait longer.
+	unfinished []personalShelf
+	// awaited says that some of what it lacks is still being made. A source that has failed
+	// is not waited for.
+	awaited bool
+}
+
+// personalFewTitles is how many titles of a row in a list from before are looked for
+// first. Most rows have one of them still.
+const personalFewTitles = 3
+
+// personalEmptiedWait is how long a list from before may wait for that. It goes out as it is
+// then: the titles are read from the disk, and right after a start that can be busy.
+const personalEmptiedWait = 300 * time.Millisecond
+
+// withoutEmptied is a list from before without the rows that nothing is left of for the
+// viewer now.
+func (i *instance) withoutEmptied(ctx context.Context, v *frontend.Viewer, shelves []personalShelf) []personalShelf {
+	reader, ok := i.host.Experience.(frontend.TitleBatchReader)
+	if !ok {
+		return shelves
+	}
+	ctx, cancel := context.WithTimeout(frontend.WithPublishedAvailability(i.host.Experience.NoProviderWait(ctx)), personalEmptiedWait)
+	defer cancel()
+	there := map[frontend.RatingKey]bool{}
+	empty := func(shelf personalShelf) bool {
+		return len(shelf.keys) > 0 && !slices.ContainsFunc(shelf.keys, func(key frontend.RatingKey) bool { return there[key] })
+	}
+	for _, rest := range []bool{false, true} {
+		var keys []frontend.RatingKey
+		for _, shelf := range shelves {
+			few := min(personalFewTitles, len(shelf.keys))
+			if !rest {
+				keys = append(keys, shelf.keys[:few]...)
+			} else if empty(shelf) {
+				keys = append(keys, shelf.keys[few:]...)
+			}
+		}
+		if len(keys) == 0 {
+			break
+		}
+		titles, err := reader.BatchTitles(ctx, v, keys)
+		if err != nil {
+			return shelves
+		}
+		for _, title := range titles {
+			there[title.Key] = true
+		}
+	}
+	return slices.DeleteFunc(shelves, empty)
+}
+
+// leftShelf is a row that an app may still have in its list although Home has others now:
+// its name and the keys of its titles.
+type leftShelf struct {
+	shelf personalShelf
+	at    time.Time // when it went; zero while the list of before the start is the last one
+	last  bool      // the viewer has done something since that list: it goes with it
+}
+
+func (l leftShelf) forgotten(now time.Time) bool {
+	return !l.at.IsZero() && now.Sub(l.at) >= personalLeftFor
+}
+
+const (
+	// personalLeftFor is how long such a row can still be opened. An app reads the list and
+	// then each of its rows, and Home becomes the viewer's own in between, minutes after an
+	// update.
+	personalLeftFor = 15 * time.Minute
+	// personalLeftRows is how many are kept for one device.
+	personalLeftRows = 40
+)
+
+func leaveShelf(shelf personalShelf, at time.Time) leftShelf {
+	shelf.titles, shelf.row.Items, shelf.row.Entries = nil, nil, nil
+	return leftShelf{shelf: shelf, at: at}
+}
+
+// putSavedLocked takes in a viewer's list from before the start. Home may have other rows by
+// now, after an update or on another day: those of the list can be opened all the same.
+func (c *personalIdentityCache) putSavedLocked(key string, shelves []personalShelf) {
+	if c.saved == nil {
+		c.saved = map[string][]personalShelf{}
+	}
+	if c.left == nil {
+		c.left = map[string][]leftShelf{}
+	}
+	c.saved[key] = shelves
+	rows := make([]leftShelf, 0, len(shelves))
+	for _, shelf := range shelves {
+		if len(shelf.keys) > 0 {
+			rows = append(rows, leaveShelf(shelf, time.Time{}))
+		}
+	}
+	c.left[key] = rows
+}
+
+// putLoadedLocked replaces what Home has for key and keeps the rows it has no more.
+func (c *personalIdentityCache) putLoadedLocked(key string, slot personalIdentitySlot) {
+	now := time.Now()
+	for other, rows := range c.left {
+		rows = slices.DeleteFunc(rows, func(row leftShelf) bool { return row.forgotten(now) })
+		if c.left[other] = rows; len(rows) == 0 {
+			delete(c.left, other)
+		}
+	}
+	rows := slices.DeleteFunc(c.left[key], func(row leftShelf) bool {
+		_, back := findPersonalShelf(slot.shelves, row.shelf.number)
+		return back
+	})
+	// An unfinished list goes out, too, when there is no other.
+	for _, shelf := range slices.Concat(c.loaded[key].shelves, c.loaded[key].unfinished) {
+		_, stays := findPersonalShelf(slot.shelves, shelf.number)
+		if stays || len(shelf.keys) == 0 || slices.ContainsFunc(rows, func(row leftShelf) bool { return row.shelf.number == shelf.number }) {
+			continue
+		}
+		rows = append(rows, leaveShelf(shelf, now))
+	}
+	rows = rows[max(0, len(rows)-personalLeftRows):]
+	if c.left == nil {
+		c.left = map[string][]leftShelf{}
+	}
+	if c.left[key] = rows; len(rows) == 0 {
+		delete(c.left, key)
+	}
+	if c.loaded == nil {
+		c.loaded = map[string]personalIdentitySlot{}
+	}
+	c.loaded[key] = slot
+}
+
+// leftPersonalShelf is a row that Home had a moment ago or has not finished yet, with what
+// the viewer may see of it now. The app that asks for it has its name from there. It has the
+// first most titles, or all of them when most is 0.
+func (i *instance) leftPersonalShelf(ctx context.Context, v *frontend.Viewer, dev frontend.Device, number int64, most int) (personalShelf, bool) {
+	reader, ok := i.host.Experience.(frontend.TitleBatchReader)
+	if v == nil || !ok {
+		return personalShelf{}, false
+	}
+	cfg := i.personalConfig()
+	key, savedKey := personalCacheKey(string(i.protocol), v, dev, cfg), personalSavedKey(string(i.protocol), v.ID, cfg)
+	i.personal.mu.Lock()
+	var left leftShelf
+	if shelf, there := findPersonalFolder(i.personal.loaded[key].unfinished, number, dev.Language); there {
+		left = leaveShelf(shelf, time.Time{})
+	} else {
+		now := time.Now()
+		for _, row := range slices.Concat(i.personal.left[key], i.personal.left[savedKey]) {
+			if row.forgotten(now) {
+				continue
+			}
+			if shelf, there := findPersonalFolder([]personalShelf{row.shelf}, number, dev.Language); there {
+				left.shelf = shelf
+				break
+			}
+		}
+	}
+	i.personal.mu.Unlock()
+	if len(left.shelf.keys) == 0 {
+		return personalShelf{}, false
+	}
+	titles, err := leftTitles(frontend.WithPublishedAvailability(i.host.Experience.NoProviderWait(ctx)), reader, v, left.shelf.keys, most)
+	shelf := left.shelf
+	titles = slices.DeleteFunc(titles, func(title frontend.Title) bool {
+		return shelf.only != "" && personalMediaType(title) != shelf.only
+	})
+	if err != nil || len(titles) == 0 {
+		return personalShelf{}, false
+	}
+	shelf.titles, shelf.count = titles, len(titles)
+	return shelf, true
+}
+
+const (
+	// leftTitlesAtOnce is how many titles of such a row are read together: few enough that
+	// a slow disk gets through them in a moment.
+	leftTitlesAtOnce = 4
+	// rowCountsPatience is how long an opened row waits for the numbers of its series.
+	rowCountsPatience = 3 * time.Second
+	// leftTitlesSpare is what the rest of the page has of the request's time.
+	leftTitlesSpare = 3 * time.Second
+)
+
+// leftTitles reads the first most titles that the viewer may see. After a start they come
+// from the disk one by one, so nothing is read that the app didn't ask for, and what is
+// there when the time is up goes out: a row is never refused for its last titles.
+func leftTitles(ctx context.Context, reader frontend.TitleBatchReader, v *frontend.Viewer, keys []frontend.RatingKey, most int) ([]frontend.Title, error) {
+	atOnce := leftTitlesAtOnce
+	if most <= 0 {
+		most, atOnce = len(keys), len(keys)
+	}
+	var titles []frontend.Title
+	for len(keys) > 0 && len(titles) < most {
+		n := min(len(keys), atOnce)
+		read, stop := ctx, context.CancelFunc(func() {})
+		if end, ok := ctx.Deadline(); ok && len(titles) > 0 {
+			read, stop = context.WithDeadline(ctx, end.Add(-leftTitlesSpare))
+		}
+		part, err := reader.BatchTitles(read, v, keys[:n])
+		late := read.Err() != nil && ctx.Err() == nil
+		stop()
+		if err != nil {
+			if late {
+				break
+			}
+			return nil, err
+		}
+		for _, wanted := range keys[:n] {
+			if at := slices.IndexFunc(part, func(t frontend.Title) bool { return t.Key == wanted }); at >= 0 {
+				titles = append(titles, part[at])
+			}
+		}
+		keys = keys[n:]
+	}
+	return titles[:min(len(titles), most)], nil
 }
 
 type personalCredit struct {
@@ -143,6 +372,7 @@ type personalIdentityCache struct {
 	items    map[string]personalIdentitySlot
 	saved    map[string][]personalShelf
 	loaded   map[string]personalIdentitySlot
+	left     map[string][]leftShelf // rows that went out of loaded, by its key
 	inflight map[string]*personalLoad
 	// abandoned marks loads a reader stopped waiting for and answered
 	// without; their completion is a settle event for that answer.
@@ -150,6 +380,9 @@ type personalIdentityCache struct {
 	pending      []personalCredit
 	issueTimer   *time.Timer
 	creditsReady chan struct{}
+	// listWaits is when a viewer without a whole list was first made to wait for its missing
+	// rows. A row that never comes is not waited for at every question.
+	listWaits map[string]time.Time
 	// saveSeq numbers each viewer's saved list, so a save deferred behind a
 	// play start never overwrites a newer one.
 	saveSeq map[string]uint64
@@ -245,11 +478,14 @@ func (i *instance) personalShelvesWithWait(r *http.Request, v *frontend.Viewer, 
 			left(r.Context())
 		}
 	}
-	if ok {
+	if fresh {
 		return cloneShelves(slot.shelves)
 	}
+	if ok {
+		return i.withoutEmptied(r.Context(), v, cloneShelves(slot.shelves))
+	}
 	if len(saved) > 0 {
-		return cloneShelves(saved)
+		return i.withoutEmptied(r.Context(), v, cloneShelves(saved))
 	}
 	return nil
 }
@@ -295,10 +531,10 @@ func (i *instance) fillPersonalShelvesLocked(key string, gen personalHomeStamp, 
 		}
 		loaded := func() []personalShelf {
 			defer finishBuild()
-			var pending atomic.Bool
+			var work frontend.HomeWork
 			epoch := frontend.HomeWorkEpochFor(ctx)
 			// allowedShelves judges what a change overtook.
-			shelves := i.loadPersonalShelves(frontend.WithRowsJudgedAgain(frontend.WithFullHomeWorkPending(frontend.WithKeptHome(ctx), func() { pending.Store(true) })), &viewer, dev)
+			shelves := i.loadPersonalShelves(frontend.WithRowsJudgedAgain(work.Observe(frontend.WithKeptHome(ctx))), &viewer, dev)
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -308,23 +544,20 @@ func (i *instance) fillPersonalShelvesLocked(key string, gen personalHomeStamp, 
 				// does for those who wait for it, without what the viewer
 				// may not see now. Later requests get a new one.
 				var err error
-				if shelves, err = i.allowedShelves(ctx, &viewer, shelves); err != nil {
+				if shelves, err = i.allowedShelves(ctx, &viewer, dev, shelves); err != nil {
 					return nil
 				}
 			}
-			if pending.Load() {
+			if work.Pending() {
 				// Clients keep the folder list, so an incomplete load is not
 				// shown. Remember that it was incomplete: loading again before
 				// the pending work settles reads the same unfinished inputs.
 				i.personal.mu.Lock()
-				if i.personal.loaded == nil {
-					i.personal.loaded = map[string]personalIdentitySlot{}
-				}
 				var held []personalShelf
 				if mayReuseStalePersonalFolders(v) {
 					held = i.withHeldShelvesLocked(key, gen, shelves)
 				}
-				i.personal.loaded[key] = personalIdentitySlot{at: time.Now(), gen: gen, load: done, shelves: held, pending: true, epoch: epoch}
+				i.personal.putLoadedLocked(key, personalIdentitySlot{at: time.Now(), gen: gen, load: done, shelves: held, pending: true, epoch: epoch, unfinished: shelves, awaited: work.Awaited()})
 				i.personal.mu.Unlock()
 				return nil
 			}
@@ -355,7 +588,12 @@ func (i *instance) fillPersonalShelvesLocked(key string, gen personalHomeStamp, 
 }
 
 // InvalidatePersonalHome makes the next client request refresh the shelf list.
-func (i *instance) InvalidatePersonalHome(viewerID int64) {
+func (i *instance) InvalidatePersonalHome(viewerID int64) { i.renewPersonalHome(viewerID, false) }
+
+// renewPersonalHome lets the next request make the rows anew. When it is because Ether has
+// others for the viewer now, those of before can still be opened (leftPersonalShelf). When
+// they have done something themselves, a row that is empty then is so on purpose.
+func (i *instance) renewPersonalHome(viewerID int64, keep bool) {
 	prefix := fmt.Sprintf("%s\n%d\n", i.protocol, viewerID)
 	i.personal.mu.Lock()
 	defer i.personal.mu.Unlock()
@@ -365,8 +603,30 @@ func (i *instance) InvalidatePersonalHome(viewerID int64) {
 			i.personal.items[key] = slot
 		}
 	}
+	if !keep {
+		for key, rows := range i.personal.left {
+			if !strings.HasPrefix(key, prefix) {
+				continue
+			}
+			// The list of before the start is still given out until there is another.
+			rows = slices.DeleteFunc(rows, func(row leftShelf) bool { return !row.at.IsZero() })
+			for n := range rows {
+				rows[n].last = true
+			}
+			if i.personal.left[key] = rows; len(rows) == 0 {
+				delete(i.personal.left, key)
+			}
+		}
+	}
 	for key := range i.personal.loaded {
 		if strings.HasPrefix(key, prefix) {
+			if slot := i.personal.loaded[key]; keep {
+				// They are of an older Home now. The app has their names until it is given
+				// others, however long it is until it asks: they go when a new one is made.
+				slot.at, slot.gen.recommendations = time.Time{}, ^uint64(0)
+				i.personal.loaded[key] = slot
+				continue
+			}
 			delete(i.personal.loaded, key)
 		}
 	}
@@ -394,8 +654,10 @@ func personalSavedKey(protocol string, viewerID int64, cfg personalHomeConfig) s
 	return fmt.Sprintf("%s\n%d\n%s", protocol, viewerID, personalConfigKey(cfg))
 }
 
+// personalConfigKey names the form of the saved lists as well. Those of v3 don't have the
+// titles of their rows: a row that Home no longer has would be empty, so they are not used.
 func personalConfigKey(cfg personalHomeConfig) string {
-	return "designer-v3\n" + cfg.layout
+	return "designer-v4\n" + cfg.layout
 }
 
 type storedPersonalShelf struct {
@@ -411,6 +673,9 @@ type storedPersonalShelf struct {
 	Name           string              `json:"name"`
 	Kind           string              `json:"kind"`
 	Count          int                 `json:"count"`
+	// Titles are those of the row, for when Home no longer has it.
+	Titles []frontend.RatingKey `json:"titles,omitempty"`
+	Parts  []personalPart       `json:"parts,omitempty"`
 }
 
 func encodeShelves(in []personalShelf) ([]byte, error) {
@@ -430,6 +695,8 @@ func encodeShelves(in []personalShelf) ([]byte, error) {
 			Name:           shelf.name,
 			Kind:           shelf.kind,
 			Count:          shelf.count,
+			Titles:         shelf.keys,
+			Parts:          shelf.parts,
 		}
 	}
 	return json.Marshal(out)
@@ -460,6 +727,8 @@ func decodeShelves(body []byte) ([]personalShelf, error) {
 			name:      shelf.Name,
 			kind:      shelf.Kind,
 			count:     shelf.Count,
+			keys:      shelf.Titles,
+			parts:     shelf.Parts,
 			placement: frontend.PlacementHome,
 			row:       row,
 		})
@@ -486,8 +755,12 @@ type personalHomeSave struct {
 // save to run, or nil when there is none.
 func (i *instance) cachePersonalIdentities(key string, gen personalHomeStamp, cfg personalHomeConfig, v *frontend.Viewer, identities []personalShelf) *personalHomeSave {
 	i.personal.mu.Lock()
+	defer i.personal.mu.Unlock()
+	return i.cachePersonalIdentitiesLocked(key, gen, cfg, v, identities)
+}
+
+func (i *instance) cachePersonalIdentitiesLocked(key string, gen personalHomeStamp, cfg personalHomeConfig, v *frontend.Viewer, identities []personalShelf) *personalHomeSave {
 	if cfg != i.personalConfig() {
-		i.personal.mu.Unlock()
 		return nil
 	}
 	if i.personal.items == nil {
@@ -499,6 +772,18 @@ func (i *instance) cachePersonalIdentities(key string, gen personalHomeStamp, cf
 	i.personal.items[key] = personalIdentitySlot{at: time.Now(), gen: gen, shelves: identities}
 	savedKey := personalSavedKey(string(i.protocol), v.ID, cfg)
 	i.personal.saved[savedKey] = cloneShelves(identities)
+	delete(i.personal.listWaits, savedKey)
+	rows := slices.DeleteFunc(i.personal.left[savedKey], func(row leftShelf) bool { return row.last })
+	for n := range rows {
+		if rows[n].at.IsZero() {
+			rows[n].at = time.Now()
+		}
+	}
+	if len(rows) == 0 {
+		delete(i.personal.left, savedKey)
+	} else {
+		i.personal.left[savedKey] = rows
+	}
 	prefix := fmt.Sprintf("%s\n%d\n", i.protocol, v.ID)
 	for existing := range i.personal.saved {
 		if strings.HasPrefix(existing, prefix) && !strings.HasSuffix(existing, "\n"+personalConfigKey(cfg)) {
@@ -520,7 +805,6 @@ func (i *instance) cachePersonalIdentities(key string, gen personalHomeStamp, cf
 	}
 	i.personal.saveSeq[savedKey]++
 	seq := i.personal.saveSeq[savedKey]
-	i.personal.mu.Unlock()
 	if i.host.PersonalHomes == nil {
 		return nil
 	}
@@ -631,9 +915,6 @@ func (i *instance) withSavedPersonalHomes(ctx context.Context, viewerIDs []int64
 	page := personalHomePage{cfg: cfg, read: make(map[int64]bool, len(missing))}
 	i.personal.mu.Lock()
 	defer i.personal.mu.Unlock()
-	if i.personal.saved == nil {
-		i.personal.saved = map[string][]personalShelf{}
-	}
 	for _, id := range missing {
 		page.read[id] = true
 		if len(bodies[id]) == 0 {
@@ -645,7 +926,7 @@ func (i *instance) withSavedPersonalHomes(ctx context.Context, viewerIDs []int64
 		}
 		key := personalSavedKey(string(i.protocol), id, cfg)
 		if len(i.personal.saved[key]) == 0 {
-			i.personal.saved[key] = shelves
+			i.personal.putSavedLocked(key, shelves)
 		}
 	}
 	return context.WithValue(ctx, personalHomePageKey{}, page)
@@ -665,27 +946,24 @@ func (i *instance) readPersonalIdentities(ctx context.Context, viewerID int64, c
 	}
 	i.personal.mu.Lock()
 	defer i.personal.mu.Unlock()
-	if i.personal.saved == nil {
-		i.personal.saved = map[string][]personalShelf{}
-	}
 	key := personalSavedKey(string(i.protocol), viewerID, cfg)
 	if current := i.personal.saved[key]; len(current) > 0 {
 		return current
 	}
-	i.personal.saved[key] = shelves
+	i.personal.putSavedLocked(key, shelves)
 	return shelves
 }
 
 // RefreshPersonalHome marks a viewer's shelves for refresh on their next visit.
 func (i *instance) RefreshPersonalHome(userID int64) {
 	if userID != 0 {
-		i.InvalidatePersonalHome(userID)
+		i.renewPersonalHome(userID, true)
 	}
 }
 
 // allowedShelves takes the titles out of shelves that the viewer may not see
 // now, and the shelves that nothing is left of.
-func (i *instance) allowedShelves(ctx context.Context, v *frontend.Viewer, shelves []personalShelf) ([]personalShelf, error) {
+func (i *instance) allowedShelves(ctx context.Context, v *frontend.Viewer, dev frontend.Device, shelves []personalShelf) ([]personalShelf, error) {
 	var keys []frontend.RatingKey
 	seen := map[frontend.RatingKey]bool{}
 	for _, shelf := range shelves {
@@ -703,7 +981,8 @@ func (i *instance) allowedShelves(ctx context.Context, v *frontend.Viewer, shelv
 	if !ok {
 		return nil, frontend.ErrNotAvailable
 	}
-	titles, err := reader.BatchTitles(frontend.WithPublishedAvailability(i.host.Experience.NoProviderWait(frontend.WithFreshRequestMemo(reqmemo.Detach(ctx)))), v, keys)
+	ctx = frontend.WithPublishedAvailability(i.host.Experience.NoProviderWait(frontend.WithFreshRequestMemo(reqmemo.Detach(ctx))))
+	titles, err := reader.BatchTitles(ctx, v, keys)
 	if err != nil {
 		return nil, err
 	}
@@ -723,7 +1002,10 @@ func (i *instance) allowedShelves(ctx context.Context, v *frontend.Viewer, shelv
 				continue
 			}
 			if personalCollectionCount(shelf.row)+personalPlaylistCount(shelf.row) == 0 {
+				// The whole list behind the folder is counted anew, too.
 				shelf.count = len(shelf.titles)
+				splitPersonalRow(v.ID, shelf.row.ID, &shelf, personalKindCounts(shelf.titles))
+				i.measurePersonalShelf(ctx, v, dev, &shelf)
 			}
 		}
 		out = append(out, shelf)
@@ -739,7 +1021,11 @@ func (i *instance) loadPersonalShelves(ctx context.Context, v *frontend.Viewer, 
 	if err != nil {
 		return nil
 	}
-	return shelvesFromRows(v, rows, frontend.PlacementHome, "")
+	shelves := shelvesFromRows(v, rows, frontend.PlacementHome, "")
+	for n := range shelves {
+		i.measurePersonalShelf(ctx, v, dev, &shelves[n])
+	}
+	return shelves
 }
 
 func shelvesFromRows(v *frontend.Viewer, rows []frontend.Row, placement frontend.Placement, viewID string) []personalShelf {
@@ -780,6 +1066,12 @@ func shelvesFromRows(v *frontend.Viewer, rows []frontend.Row, placement frontend
 			shelf.count = playlists
 			shelf.kind = "playlists"
 		}
+		if collections+playlists == 0 {
+			shelf.keys = personalShelfKeys(shelf)
+		}
+		if collections == 0 && playlists == 0 {
+			splitPersonalRow(v.ID, rowKey, &shelf, personalKindCounts(titles))
+		}
 		out = append(out, shelf)
 	}
 	return out
@@ -818,12 +1110,17 @@ func (i *instance) nativeHomeActivity(r *http.Request) bool {
 }
 
 func (i *instance) personalViewShelves(r *http.Request, shelves []personalShelf) []personalShelf {
-	if !i.nativeHomeActivity(r) {
+	native, split := i.nativeHomeActivity(r), i.splitsMixedRows(r)
+	if !native && !split {
 		return shelves
 	}
 	views := make([]personalShelf, 0, len(shelves))
 	for _, shelf := range shelves {
-		if !personalActivityRow(shelf.row) {
+		switch {
+		case native && personalActivityRow(shelf.row):
+		case split && len(shelf.parts) > 0:
+			views = append(views, personalParts(device(r).Language, shelf)...)
+		default:
 			views = append(views, shelf)
 		}
 	}
@@ -953,13 +1250,6 @@ func personalSeed(title string, prefixes ...string) (string, bool) {
 	return "", false
 }
 
-func personalChildCount(shelf personalShelf) int {
-	if len(shelf.titles) > 0 {
-		return len(shelf.titles)
-	}
-	return shelf.count
-}
-
 func personalCollectionType(titles []frontend.Title) string {
 	shows := 0
 	for _, title := range titles {
@@ -991,20 +1281,33 @@ func mayReuseStalePersonalFolders(v *frontend.Viewer) bool {
 // personalByNumber reads one folder with its titles. While a build runs it
 // answers from the titles of the last one, and a folder without any waits for
 // the build: an empty page would tell the client the folder has nothing in it.
+// Clients remember folder ids, so a folder this client is not listed answers as
+// a missing one.
 func (i *instance) personalByNumber(r *http.Request, v *frontend.Viewer, number int64) (personalShelf, bool) {
+	return i.personalByNumberUpTo(r, v, number, 0)
+}
+
+// personalByNumberUpTo is personalByNumber for a page that needs no more than the first most
+// titles, nor how many there are. The folder may have more.
+func (i *instance) personalByNumberUpTo(r *http.Request, v *frontend.Viewer, number int64, most int) (personalShelf, bool) {
 	read := func(ctx context.Context, wait time.Duration) (shelf personalShelf, found, current bool) {
 		shelves := i.loadedPersonalShelvesWithin(ctx, v, device(r), wait)
 		current = shelves != nil
 		if !current && mayReuseStalePersonalFolders(v) {
 			shelves = i.heldPersonalShelves(ctx, v, device(r))
 		}
-		shelf, found = findPersonalShelf(shelves, number)
+		shelf, found = findPersonalShelf(i.personalViewShelves(r, shelves), number)
 		return shelf, found, current
 	}
 	shelf, found, current := read(r.Context(), personalConfigurationWait)
+	if !found {
+		if left, ok := i.leftPersonalShelf(r.Context(), v, device(r), number, most); ok {
+			return left, true
+		}
+	}
 	// A Home build holds one of the few slots the shelf build needs too, so it
 	// waits before it takes its slot (buildMediaHome).
-	if found || current || frontend.FullHomeBuild(r.Context()) {
+	if found || current || frontend.FullHomeBuild(r.Context()) || i.unlistedPersonalFolder(r, v, number) {
 		return shelf, found
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), personalFolderWait)
@@ -1019,6 +1322,12 @@ func (i *instance) personalByNumber(r *http.Request, v *frontend.Viewer, number 
 		}
 		return nil
 	})
+	if end, _ := ctx.Deadline(); err == nil && !found && !current && i.awaitUnfinishedShelves(ctx, v, device(r), end) {
+		// It is in the list from before the start, and the viewer's own rows are on their way.
+		if shelf, found, _ = read(ctx, 0); !found {
+			shelf, found = i.leftPersonalShelf(ctx, v, device(r), number, most)
+		}
+	}
 	return shelf, found && err == nil
 }
 
@@ -1027,11 +1336,26 @@ func (i *instance) personalByNumber(r *http.Request, v *frontend.Viewer, number 
 func (i *instance) personalFolderByNumber(r *http.Request, v *frontend.Viewer, number int64) (personalShelf, bool) {
 	if mayReuseStalePersonalFolders(v) {
 		shelves, _ := i.previousPersonalShelves(r.Context(), v, device(r))
-		if shelf, ok := findPersonalShelf(shelves, number); ok {
+		if shelf, ok := findPersonalShelf(i.personalViewShelves(r, shelves), number); ok {
 			return shelf, true
 		}
 	}
 	return i.personalByNumber(r, v, number)
+}
+
+// unlistedPersonalFolder reports a folder in the viewer's last list that this
+// client is not listed, so a read of it need not wait for a newer list. The
+// last list decides only for a viewer who may be answered from it.
+func (i *instance) unlistedPersonalFolder(r *http.Request, v *frontend.Viewer, number int64) bool {
+	if !mayReuseStalePersonalFolders(v) {
+		return false
+	}
+	shelves, _ := i.previousPersonalShelves(r.Context(), v, device(r))
+	if _, known := findPersonalShelf(shelves, number); !known {
+		return false
+	}
+	_, listed := findPersonalShelf(i.personalViewShelves(r, shelves), number)
+	return !listed
 }
 
 // heldPersonalShelves are the shelves of this device's last build, finished or
@@ -1072,14 +1396,93 @@ func (i *instance) withHeldShelvesLocked(key string, gen personalHomeStamp, shel
 // layoutPersonalShelves reads the shelves that define a client's Home layout:
 // the folder list and Emby's HomeSections. Clients keep that list, so a
 // viewer without one waits for the shared build to finish rather than
-// answering without the owner's rows. The request context still bounds the
-// wait. A viewer with a list from an earlier build is answered with it
-// while a newer build runs.
-func (i *instance) layoutPersonalShelves(ctx context.Context, v *frontend.Viewer, dev frontend.Device) []personalShelf {
+// answering without the owner's rows. A viewer with a list from an earlier
+// build is answered with it while a newer build runs.
+//
+// When rows are missing from the finished build, it is asked again once they are
+// ready, for as long as somebody can be expected to wait. Then the list has those
+// that are ready, and whole is false: the app has to be told. It is never refused
+// and never saved like that. A viewer waits for missing rows once, not at every
+// question, and never for a source that has failed.
+func (i *instance) layoutPersonalShelves(ctx context.Context, v *frontend.Viewer, dev frontend.Device) (shelves []personalShelf, whole bool) {
 	if shelves, ok := i.previousPersonalShelves(ctx, v, dev); ok {
-		return shelves
+		return shelves, true
 	}
-	return i.loadedPersonalShelvesWithin(ctx, v, dev, 0)
+	var ready []personalShelf
+	for {
+		wait := time.Duration(0)
+		if end, ok := ctx.Deadline(); ok {
+			wait = max(time.Until(end)-personalListSpare, time.Millisecond)
+		}
+		shelves, unfinished := i.loadPersonalShelvesWithin(ctx, v, dev, wait)
+		if shelves != nil {
+			return shelves, true
+		}
+		if len(unfinished) > len(ready) {
+			ready = unfinished
+		}
+		until, awaited := i.lateShelvesUntil(ctx, v, dev)
+		if !awaited || !i.awaitUnfinishedShelves(ctx, v, dev, until) {
+			return cloneLoaded(ready), false
+		}
+	}
+}
+
+// lateShelvesUntil is how long this viewer is made to wait for rows that the last load
+// lacked. awaited is false when nothing is on its way.
+func (i *instance) lateShelvesUntil(ctx context.Context, v *frontend.Viewer, dev frontend.Device) (until time.Time, awaited bool) {
+	cfg := i.personalConfig()
+	key, gen := personalCacheKey(string(i.protocol), v, dev, cfg), i.personalHomeGeneration(ctx, v.ID)
+	i.personal.mu.Lock()
+	defer i.personal.mu.Unlock()
+	if !i.personalLoadPendingLocked(key, gen) || !i.personal.loaded[key].awaited {
+		return time.Time{}, false
+	}
+	now, viewer := time.Now(), personalSavedKey(string(i.protocol), v.ID, cfg)
+	since, waited := i.personal.listWaits[viewer]
+	if !waited || now.Sub(since) > personalListWaitKept {
+		for other, at := range i.personal.listWaits {
+			if now.Sub(at) > personalListWaitKept {
+				delete(i.personal.listWaits, other)
+			}
+		}
+		if i.personal.listWaits == nil {
+			i.personal.listWaits = map[string]time.Time{}
+		}
+		since = now
+		i.personal.listWaits[viewer] = since
+	}
+	return since.Add(personalListWait), true
+}
+
+// awaitUnfinishedShelves waits until something that the last build lacked is ready. It
+// reports false when that takes too long.
+func (i *instance) awaitUnfinishedShelves(ctx context.Context, v *frontend.Viewer, dev frontend.Device, until time.Time) (ready bool) {
+	key := personalCacheKey(string(i.protocol), v, dev, i.personalConfig())
+	late := func(wait func() error) (err error) {
+		frontend.DuringLateRows(ctx, func() { err = frontend.DuringPublicationWait(ctx, wait) })
+		return err
+	}
+	_ = late(func() error {
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+		for time.Now().Before(until) {
+			gen := i.personalHomeGeneration(ctx, v.ID)
+			i.personal.mu.Lock()
+			ready = !i.personalLoadPendingLocked(key, gen)
+			i.personal.mu.Unlock()
+			if ready {
+				return nil
+			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-tick.C:
+			}
+		}
+		return nil
+	})
+	return ready
 }
 
 // previousPersonalShelves is the viewer's last shelf list, current or from
@@ -1120,49 +1523,62 @@ func (i *instance) previousPersonalShelves(ctx context.Context, v *frontend.View
 	i.personal.mu.Unlock()
 	frontend.ReportHomeWorkPending(ctx)
 	if ok {
-		return cloneShelves(slot.shelves), true
+		saved = slot.shelves
 	}
-	return cloneShelves(saved), true
+	return i.withoutEmptied(ctx, v, cloneShelves(saved)), true
 }
 
 // loadedPersonalShelvesWithin shares one detached build between Home and
 // shelf reads, and returns nil when it has no current one. It waits up to wait
 // for an unfinished build, or until it finishes when wait is zero.
 func (i *instance) loadedPersonalShelvesWithin(ctx context.Context, v *frontend.Viewer, dev frontend.Device, wait time.Duration) []personalShelf {
+	shelves, _ := i.loadPersonalShelvesWithin(ctx, v, dev, wait)
+	return shelves
+}
+
+// loadPersonalShelvesWithin returns also what an unfinished build has: the one that this
+// call waited for, or the last one while nothing it lacked is ready.
+func (i *instance) loadPersonalShelvesWithin(ctx context.Context, v *frontend.Viewer, dev frontend.Device, wait time.Duration) (shelves, unfinished []personalShelf) {
 	cfg := i.personalConfig()
 	if v == nil || i.host.Experience == nil || dev.ID == "" {
-		return nil
+		return nil, nil
 	}
 	key := personalCacheKey(string(i.protocol), v, dev, cfg)
 	gen := i.personalHomeGeneration(ctx, v.ID)
 	i.personal.mu.Lock()
 	if i.personalLoadPendingLocked(key, gen) {
+		unfinished = i.personal.loaded[key].unfinished
 		i.personal.mu.Unlock()
 		frontend.ReportHomeWorkPending(ctx)
-		return nil
+		return nil, unfinished
 	}
 	slot, ok := i.personal.loaded[key]
 	ok = ok && !slot.pending
 	if ok && slot.gen == gen && time.Since(slot.at) < personalIdentityTTL {
 		i.personal.mu.Unlock()
-		return cloneLoaded(slot.shelves)
+		return cloneLoaded(slot.shelves), nil
 	}
 	load := i.fillPersonalShelvesLocked(key, gen, cfg, v, dev)
 	done := load.done
 	i.personal.mu.Unlock()
 	if ok && slot.gen == gen {
-		return cloneLoaded(slot.shelves)
+		return cloneLoaded(slot.shelves), nil
 	}
 	waitCtx, cancel := ctx, context.CancelFunc(func() {})
 	if wait > 0 {
 		waitCtx, cancel = context.WithTimeout(ctx, wait)
 	}
 	defer cancel()
-	frontend.WaitForHomeBuild(ctx, &load.turn, func() {
-		select {
-		case <-done:
-		case <-waitCtx.Done():
-		}
+	// A person's apps ask for all folders at once. Each that waits gives its place among the
+	// readers back, or they would keep out everybody else and the build they wait for.
+	_ = frontend.DuringPublicationWait(ctx, func() error {
+		frontend.WaitForHomeBuild(ctx, &load.turn, func() {
+			select {
+			case <-done:
+			case <-waitCtx.Done():
+			}
+		})
+		return nil
 	})
 	select {
 	case <-done:
@@ -1171,7 +1587,10 @@ func (i *instance) loadedPersonalShelvesWithin(ctx context.Context, v *frontend.
 		i.personal.mu.Unlock()
 		// It was held against the viewer's limits when it ended.
 		if slot.load == done && !slot.pending {
-			return cloneLoaded(slot.shelves)
+			return cloneLoaded(slot.shelves), nil
+		}
+		if slot.load == done {
+			unfinished = slot.unfinished
 		}
 	default:
 		i.personal.mu.Lock()
@@ -1184,16 +1603,10 @@ func (i *instance) loadedPersonalShelvesWithin(ctx context.Context, v *frontend.
 		i.personal.mu.Unlock()
 	}
 	frontend.ReportHomeWorkPending(ctx)
-	return nil
+	return nil, unfinished
 }
 
 func (i *instance) rememberLoaded(key string, gen personalHomeStamp, load <-chan struct{}, cfg personalHomeConfig, v *frontend.Viewer, loaded []personalShelf) *personalHomeSave {
-	i.personal.mu.Lock()
-	if i.personal.loaded == nil {
-		i.personal.loaded = map[string]personalIdentitySlot{}
-	}
-	i.personal.loaded[key] = personalIdentitySlot{at: time.Now(), gen: gen, load: load, shelves: cloneLoaded(loaded)}
-	i.personal.mu.Unlock()
 	identities := make([]personalShelf, len(loaded))
 	for n, shelf := range loaded {
 		shelf.titles = nil
@@ -1202,7 +1615,12 @@ func (i *instance) rememberLoaded(key string, gen personalHomeStamp, load <-chan
 		shelf.row.Handle = ""
 		identities[n] = shelf
 	}
-	return i.cachePersonalIdentities(key, gen, cfg, v, identities)
+	// The folders and the list of them change together. In between, a folder that the
+	// new Home no longer has could still be opened from the old list.
+	i.personal.mu.Lock()
+	defer i.personal.mu.Unlock()
+	i.personal.putLoadedLocked(key, personalIdentitySlot{at: time.Now(), gen: gen, load: load, shelves: cloneLoaded(loaded)})
+	return i.cachePersonalIdentitiesLocked(key, gen, cfg, v, identities)
 }
 
 func (i *instance) personalFolder(r *http.Request, v *frontend.Viewer, shelf personalShelf) map[string]any {
@@ -1210,7 +1628,7 @@ func (i *instance) personalFolder(r *http.Request, v *frontend.Viewer, shelf per
 	item := map[string]any{
 		"Id": shelf.wireID, "Name": name, "Type": "CollectionFolder", "CollectionType": i.collectionTypeDTO(shelf.kind),
 		"IsFolder": true, "ServerId": i.info.ID, "SortName": name, "DisplayPreferencesId": shelf.wireID,
-		"CanDelete": false, "CanDownload": false, "ProviderIds": map[string]string{}, "ChildCount": personalChildCount(shelf),
+		"CanDelete": false, "CanDownload": false, "ProviderIds": map[string]string{}, "ChildCount": shelf.count,
 	}
 	if i.protocol == "emby" {
 		i.embyViewDTO(item)
@@ -1218,12 +1636,20 @@ func (i *instance) personalFolder(r *http.Request, v *frontend.Viewer, shelf per
 	if i.protocol == "jellyfin" {
 		i.jellyfinCollectionFolder(item, shelf.wireID)
 		item["ParentId"] = jellyfinRootID()
-		item["ChildCount"] = personalChildCount(shelf)
+		item["ChildCount"] = shelf.count
+		if shelf.row.Purpose == frontend.RowEvents && showsJellyfinWebPages(device(r).Product) {
+			// It opens a folder of films as a film library, under "Recently Added
+			// Movies". A channel is a plain list under its own name, with upright
+			// cards on Home as well and no button to play all.
+			item["Type"] = "Channel"
+			delete(item, "CollectionType")
+		}
 	}
 	return item
 }
 
-func (i *instance) prependPersonalViews(r *http.Request, v *frontend.Viewer, items []any) []any {
+// prependPersonalViews reports as well whether these are all the viewer's shelves.
+func (i *instance) prependPersonalViews(r *http.Request, v *frontend.Viewer, items []any) (all []any, whole bool) {
 	ctx, dev := r.Context(), device(r)
 	key := personalCacheKey(string(i.protocol), v, dev, i.personalConfig())
 	gen := i.personalHomeGeneration(ctx, v.ID)
@@ -1233,18 +1659,26 @@ func (i *instance) prependPersonalViews(r *http.Request, v *frontend.Viewer, ite
 	// The view list needs folder names and counts, which the identity cache
 	// already holds. A first request without fresh identities still loads Home.
 	shelves := slot.shelves
+	whole = true
 	if !ok || slot.gen != gen || time.Since(slot.at) >= personalIdentityTTL {
-		shelves = i.layoutPersonalShelves(ctx, v, dev)
+		shelves, whole = i.layoutPersonalShelves(ctx, v, dev)
 	}
 	shelves = i.personalViewShelves(r, shelves)
 	if len(shelves) == 0 {
-		return items
+		return items, whole
 	}
 	head := make([]any, 0, len(shelves)+len(items))
 	for _, shelf := range shelves {
 		head = append(head, i.personalFolder(r, v, shelf))
 	}
-	return append(head, items...)
+	return append(head, items...), whole
+}
+
+// tellPartialHome marks an answer that lacks rows which are still being read: nobody may
+// keep it.
+func tellPartialHome(w http.ResponseWriter) {
+	w.Header().Set("X-Ether-Home-Partial", "1")
+	w.Header().Set("Cache-Control", "no-store")
 }
 
 func (i *instance) writePersonalFolder(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, number int64) {
@@ -1264,10 +1698,16 @@ func personalShelfKeys(shelf personalShelf) []frontend.RatingKey {
 	return keys
 }
 
-func (i *instance) personalTitlePage(r *http.Request, v *frontend.Viewer, shelf personalShelf, q frontend.ItemQuery) ([]frontend.Title, int, error) {
+// personalSetFilter reports a filter answered by MatchTitleSet.
+func personalSetFilter(f frontend.Filter) bool {
+	return f.Person != 0 || len(f.Credits) > 0 || len(f.Genres) > 0 || f.Studio != "" || len(f.Studios) > 0 || len(f.Tags) > 0 || len(f.TagNames) > 0 || f.YearFrom != 0 || f.YearTo != 0 || len(f.Years) > 0 || len(f.ContentRatings) > 0
+}
+
+// personalRowPage pages the titles the row itself shows.
+func (i *instance) personalRowPage(r *http.Request, v *frontend.Viewer, shelf personalShelf, q frontend.ItemQuery) ([]frontend.Title, int, error) {
 	titles := append([]frontend.Title(nil), shelf.titles...)
 	f := q.Filter
-	if f.Person != 0 || len(f.Credits) > 0 || len(f.Genres) > 0 || f.Studio != "" || len(f.Studios) > 0 || len(f.Tags) > 0 || len(f.TagNames) > 0 || f.YearFrom != 0 || f.YearTo != 0 || len(f.Years) > 0 || len(f.ContentRatings) > 0 {
+	if personalSetFilter(f) {
 		reader, ok := i.host.Experience.(frontend.TitleSetFilterReader)
 		if !ok {
 			return nil, 0, nil
@@ -1654,7 +2094,14 @@ func (i *instance) writePersonalItems(w http.ResponseWriter, r *http.Request, v 
 }
 
 func (i *instance) writePersonalActivity(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, number int64, latest bool, offset, limit int) {
-	shelf, ok := i.personalByNumber(r, v, number)
+	most := 0
+	if latest {
+		most = offset + limit // it says nothing of a total, and asks for no kind of title
+	}
+	if !frontend.FullHomeBuild(r.Context()) { // a Home is kept, and has them
+		r = r.WithContext(frontend.WithCardCounts(r.Context(), rowCountsPatience))
+	}
+	shelf, ok := i.personalByNumberUpTo(r, v, number, most)
 	if !ok {
 		// Personal shelves follow this viewer's rows, so a view id from an
 		// earlier /UserViews can be gone by the time a client asks for its
@@ -1665,6 +2112,11 @@ func (i *instance) writePersonalActivity(w http.ResponseWriter, r *http.Request,
 		} else {
 			i.replyItems(w, r, i.queryResult([]any{}, 0, offset))
 		}
+		return
+	}
+	if !latest && shelf.row.Purpose == frontend.RowEvents {
+		// Nothing can be under way in events that have not started.
+		i.replyItems(w, r, i.queryResult([]any{}, 0, offset))
 		return
 	}
 	q := frontend.ItemQuery{Offset: offset, Limit: limit}
@@ -1691,7 +2143,11 @@ func (i *instance) writePersonalActivity(w http.ResponseWriter, r *http.Request,
 		i.writePersonalPlaylists(w, r, shelf, q, true)
 		return
 	}
-	page, total, err := i.personalTitlePage(r, v, shelf, q)
+	page, total, err := i.personalRowPage(r, v, shelf, q)
+	if err == nil && latest && len(shelf.titles) == 0 && shelf.only != "" {
+		// The row shows titles of the other kind only.
+		page, total, err = i.personalTitlePage(r, v, shelf, q)
+	}
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return
@@ -2247,16 +2703,24 @@ func recommendationTypeMatches(want, got frontend.MediaType) bool {
 
 func recommendationWire(row frontend.Row) (string, string) {
 	title := strings.TrimSpace(row.Title)
+	baseline := func(key string, prefixes ...string) string {
+		if row.TitleMessage != nil {
+			if value := strings.TrimSpace(row.TitleMessage.Args[key]); value != "" {
+				return value
+			}
+		}
+		return recommendationBaseline(title, prefixes...)
+	}
 	switch row.Kind {
 	case "because-you-watched":
-		return "SimilarToRecentlyPlayed", recommendationBaseline(title, "because you watched ", "because you've watched ")
+		return "SimilarToRecentlyPlayed", baseline("title", "because you watched ", "because you've watched ")
 	case "favorites":
-		return "SimilarToLikedItem", recommendationBaseline(title, "because you liked ", "because you like ")
+		return "SimilarToLikedItem", baseline("title", "because you liked ", "because you like ")
 	case "more-from-person":
 		if strings.Contains(strings.ToLower(title), "director") {
-			return "HasDirectorFromRecentlyPlayed", recommendationBaseline(title, "more from ")
+			return "HasDirectorFromRecentlyPlayed", baseline("name", "more from ")
 		}
-		return "HasActorFromRecentlyPlayed", recommendationBaseline(title, "more from ")
+		return "HasActorFromRecentlyPlayed", baseline("name", "more from ")
 	default:
 		if strings.Contains(strings.ToLower(title), "director") {
 			return "HasDirectorFromRecentlyPlayed", title

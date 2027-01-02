@@ -209,7 +209,7 @@ func rewriteMPD(body []byte, base *url.URL, exact func(string) (string, error), 
 		if !ref.IsAbs() && owner >= 0 {
 			stack[owner].relSeg = true
 		}
-		abs := f.base.ResolveReference(ref).String()
+		abs := resolvePlaylistURL(f.base, ref).String()
 		if len(vars) == 0 {
 			return exact(abs)
 		}
@@ -325,8 +325,12 @@ func rewriteMPD(body []byte, base *url.URL, exact func(string) (string, error), 
 					return nil, errRelayUnsupported
 				}
 				baseText = nil
-				parent.base, parent.baseSet = parent.base.ResolveReference(ref), true
-				u, err := exact(parent.base.String())
+				base := parent.base
+				parent.base, parent.baseSet = base.ResolveReference(ref), true
+				if depth, anonymous, local, ok := playlistScope(base); ok {
+					setPlaylistScope(parent.base, depth, anonymous, local)
+				}
+				u, err := exact(resolvePlaylistURL(base, ref).String())
 				if err != nil {
 					return nil, err
 				}

@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"time"
 
@@ -144,6 +145,20 @@ func (m *CertManager) RunSharedSync(ctx context.Context, every time.Duration) {
 		}
 		cancel()
 	}
+}
+
+// SeedSharedCertificate offers only the managed files in the offline copy.
+// Paths saved in config.json may still point at the original machine.
+func SeedSharedCertificate(ctx context.Context, dir string, shared SharedCertStore, log *slog.Logger) error {
+	m, err := NewCertManager(CertManagerOptions{Dir: dir, Logger: log})
+	if err != nil {
+		return err
+	}
+	defer m.Close()
+	// Sync explicitly so init receives any failure to store the pair.
+	m.o.Shared = shared
+	_, err = m.SyncShared(ctx)
+	return err
 }
 
 // SyncShared installs the cluster's certificate when another node stored a

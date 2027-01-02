@@ -116,7 +116,7 @@ func TestEstimatedAudioPickSurvivesProbe(t *testing.T) {
 	}
 
 	before := detail()
-	if want := []map[string]any{{"language": "en"}, {"language": "fr"}}; !reflect.DeepEqual(before.Audio, want) {
+	if want := []map[string]any{{"default": false, "language": "en"}, {"default": false, "language": "fr"}}; !reflect.DeepEqual(before.Audio, want) {
 		t.Fatalf("estimated tracks = %v, want %v", before.Audio, want)
 	}
 	if before.Effective == nil || *before.Effective != 1 {
@@ -133,6 +133,11 @@ func TestEstimatedAudioPickSurvivesProbe(t *testing.T) {
 	after := detail()
 	if after.FileID == before.FileID || len(after.Audio) != 3 {
 		t.Fatalf("probed version = %+v, before %+v", after, before)
+	}
+	for i, track := range after.Audio {
+		if set, ok := track["default"].(bool); !ok || set != probed.Streams[i+1].Default {
+			t.Errorf("probed track %d: default = %v, want the probe's", i, track["default"])
+		}
 	}
 	start(before.FileID, 1)
 	if intent.AudioOrdinal != nil || intent.AudioLanguage != "fr" || intent.AudioSet {

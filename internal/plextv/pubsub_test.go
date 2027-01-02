@@ -60,7 +60,7 @@ func TestPresenceStreamAndEvents(t *testing.T) {
 		if m.Command != "notifyConnectivity" || m.AsyncIdentifier != "abc" || !m.Reachable() {
 			t.Fatalf("message %+v", m)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("no event")
 	}
 	if st := p.Status(); !st.Connected || st.Host != host {

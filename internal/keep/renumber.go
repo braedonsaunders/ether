@@ -26,32 +26,9 @@ import (
 // its copy, until a later look finds it right or the owner searches for it anew. Its
 // work ends, also a release that a person picked: the warning names that (endedPick),
 // and the history has it.
-func init() {
-	// story is the episode the row is kept for (Story.id), story_number the
-	// number that goes with it (Story.number). While the row's binding revision
-	// is in renumbered_revision, renumbered_at says how the row was last seen:
-	// above zero it is marked, since then; below zero it was not right at the
-	// first look, then, and a second one marks it. renumbered_by is the title
-	// in its way, if there is one.
-	//
-	// The index finds an episode that is still kept under its former number. It
-	// is written with a new keep and when a row gets another episode, not when
-	// a row moves or a copy is bound.
-	store.Register("keep", 30, `
-ALTER TABLE keep_bindings ADD COLUMN story TEXT NOT NULL DEFAULT '';
-ALTER TABLE keep_bindings ADD COLUMN story_number TEXT NOT NULL DEFAULT '';
-ALTER TABLE keep_bindings ADD COLUMN renumbered_revision BIGINT;
-ALTER TABLE keep_bindings ADD COLUMN renumbered_at BIGINT;
-ALTER TABLE keep_bindings ADD COLUMN renumbered_by BIGINT;
-CREATE INDEX keep_bindings_story ON keep_bindings(story) WHERE story<>'';
-`)
-}
-
 // ErrRenumbered refuses a request for a key whose kept title is another
 // episode's: its show's numbers changed, and Follower has not settled it yet.
 var ErrRenumbered = errors.New("keep: the title was renumbered")
-
-const renumberStep = 30
 
 // needRenumbered is job_need for a title whose episode was renumbered, so that
 // its copy is not the right one there.
@@ -75,7 +52,7 @@ type storyNote struct {
 // b, with args) selects; none before it.
 func (s *Store) storyNotes(ctx context.Context, where string, args ...any) (map[[2]int64]storyNote, error) {
 	out := map[[2]int64]storyNote{}
-	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return out, err
 	}
 	return out, s.each(ctx, storiesSQL+where, func(rows *sql.Rows) error {
@@ -362,7 +339,7 @@ const storyEndSQL = `SELECT title_key FROM keep_bindings WHERE title_key>? ORDER
 func (f Follower) Check(ctx context.Context, after core.RatingKey) (next core.RatingKey, more bool, wait time.Duration, err error) {
 	f.loads = f.Catalogue.Load != nil
 	s := f.Store
-	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return after, false, 0, err
 	}
 	where, args := `b.title_key>?`, []any{after}
@@ -397,7 +374,7 @@ func (s *Store) Keeps(ctx context.Context, show core.RatingKey) (bool, error) {
 // Look compares the kept titles at keys, and with one that is another episode
 // all of its show, at once. A show among keys is compared itself: its order changed.
 func (f Follower) Look(ctx context.Context, keys []core.RatingKey) (wait time.Duration, err error) {
-	if ok, err := f.Store.applied(ctx, "keep", renumberStep); err != nil || !ok {
+	if ok, err := f.Store.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return 0, err
 	}
 	rows, err := f.Store.rowsAt(ctx, keys)
@@ -1078,7 +1055,7 @@ func (s *Store) lockSteps(ctx context.Context, steps []step) error {
 	}); err != nil {
 		return err
 	}
-	if ok, err := s.applied(ctx, "keep", seasonStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	return inChunks(keeps, func(in string, args []any) error { return s.lockSeasonEpisodes(ctx, `keep_id`+in, args...) })
@@ -1144,7 +1121,7 @@ func (s *Store) settleWork(ctx context.Context, moved, renamed, marked []step) (
 			return nil, err
 		}
 	}
-	seasons, err := s.applied(ctx, "keep", seasonStep)
+	seasons, err := s.applied(ctx, "keep", SchemaStep)
 	if err != nil {
 		return nil, err
 	}
@@ -1210,7 +1187,7 @@ func (s *Store) About(ctx context.Context, keepID int64, key core.RatingKey) (st
 }
 
 func (s *Store) about(ctx context.Context, keepID int64, key core.RatingKey) (story Story, seen int64, err error) {
-	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return Story{}, 0, err
 	}
 	var id, number string
@@ -1223,7 +1200,7 @@ func (s *Store) about(ctx context.Context, keepID int64, key core.RatingKey) (st
 
 // Marked is what a title was marked with; zero for one that is not marked.
 func (s *Store) Marked(ctx context.Context, keepID int64, key core.RatingKey) (m Marked, err error) {
-	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return m, err
 	}
 	err = s.db.QueryRowContext(ctx, `SELECT h.content_key,b.file_path,CASE WHEN COALESCE(b.renumbered_by,0)<>0 THEN 1 ELSE 0 END FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.keep_id=? AND b.title_key=? AND `+currentRenumbered, keepID, int64(key)).Scan(&m.Content, &m.File, &m.elsewhere)
@@ -1237,7 +1214,7 @@ func (s *Store) Marked(ctx context.Context, keepID int64, key core.RatingKey) (m
 // and the stories their files were chosen for, as far as that is recorded.
 func (s *Store) ChosenFor(ctx context.Context, titles []core.RatingKey) (map[string]map[core.RatingKey]Story, error) {
 	out := map[string]map[core.RatingKey]Story{}
-	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return out, err
 	}
 	return out, inChunks(titles, func(in string, args []any) error {
@@ -1308,7 +1285,7 @@ const keptForSQL = `SELECT b.title_key FROM keep_bindings b WHERE b.story=? AND 
 
 // keptFor are the other keys under which the episode is kept.
 func (s *Store) keptFor(ctx context.Context, episode Story, but core.RatingKey) (keys []core.RatingKey, err error) {
-	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok || !episode.Known() {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok || !episode.Known() {
 		return nil, err
 	}
 	return keys, s.each(ctx, keptForSQL, func(rows *sql.Rows) error {

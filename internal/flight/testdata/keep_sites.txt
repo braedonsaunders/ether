@@ -28,6 +28,7 @@ catalog.posterResolver.workers outside Keep does not fetch artwork.
 catalog.searchIndexState.building outside Local namesake SQL does not rebuild the search index.
 catalog.showTurn.taken outside Writes of one series wait for each other, bounded by their context and holding no connection; Keep searches and adds without it, and writes seasons only where it updates a show or an import, in the background.
 catalog.tailState.loaded outside Indexed year checks bypass long-tail search loading.
+catalog.viewerReading.done outside A search waits, bounded by its context or its patience, for the one reading of what a viewer may see; Keep counts no search.
 catalog.tierMigrationState.wake outside Keep must not start catalogue background work.
 catalogue.refreshResult.done outside Marketplace index fetches and plugin update refreshes do not run in Keep search or release scoring.
 debrid.Engine.backgroundRange outside No media streaming, acquisition or add claims during matching.
@@ -38,6 +39,7 @@ debrid.Engine.memoryDone outside Engine shutdown waits for the playback cache tr
 debrid.PlayTrials.idle outside Matching never acquires candidates or settles playback trials.
 debrid.analysisLease.done outside No media streaming, acquisition or add claims during matching.
 debrid.blockFlight.done outside No media streaming, acquisition or add claims during matching.
+debrid.blockWrite.done outside What is fetched to be kept waits for its own write to the cache disk; matching reads no media.
 debrid.connCap.freed outside No media streaming, acquisition or add claims during matching.
 debrid.connWatch.ready outside No media streaming, acquisition or add claims during matching.
 debrid.gateWaiter.ready outside No media streaming, acquisition or add claims during matching.
@@ -59,11 +61,11 @@ debrid.remoteFile.yieldSig outside No media streaming, acquisition or add claims
 debrid.serverErrors.changed outside Reads of a film wait for one request's answer while a TorBox server fails, with ctx cancellation, a try a second and two seconds of patience; matching never streams media.
 debrid.torBoxMediaHost.changed outside Inventory reads do not open media streams or wait for media connections.
 debrid.verdictWriter.done outside No media streaming, acquisition or add claims during matching.
+debrid.pendingRemoval.gone lane Getting a torrent, for a Play too, waits here only while a delete of the same torrent that the owner asked for has left and is not answered, for removalTimeout at most and with its own cancellation.
 debrid.warmAdmission.released outside Playback range admission waits for a preempted warm slot with ctx cancellation; matching never streams media.
 livetv.Options.Settled outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.activityWake outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.appAvailabilityDone outside Service shutdown cancels and joins the Live TV availability worker. Its exit also releases explicit availability waiters. Torrent matching never joins it.
-livetv.Service.breakWake outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.graphicsWake outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.guideCleanupDone outside Service shutdown cancels and joins the worker that removes old Live TV guides. Torrent matching never joins it.
 livetv.Service.guideCleanupWake outside Imports and source deletions signal without blocking. Only the worker that removes old Live TV guides waits on this signal, with its own cancellation. Torrent matching never uses it.
@@ -79,7 +81,9 @@ livetv.Service.searchDone outside No live stream, guide or VOD work in torrent m
 livetv.Service.sourceWake outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.vodDetailFetch outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.vodWake outside No live stream, guide or VOD work in torrent matching.
+livetv.account.turn outside Whoever tunes a channel whose providers are full looks, on a tick, whether it is their turn for a place, bounded by the providers' own wait and the end of the request. Torrent matching never tunes a channel.
 livetv.appAvailabilityCache.wake outside Request handlers queue a viewer check and signal without blocking. Only the first Live TV availability worker waits on this signal, with service cancellation and no polling timer. Torrent matching never uses the queue.
+livetv.inputRelay.closing outside Whoever stops the relay of Live TV inputs waits until its last server has closed, and closing one waits for nobody. Torrent matching opens no live stream.
 livetv.appAvailabilityCache.wakeAwaited outside Requests signal without blocking that a page waits for a check. Only the two Live TV availability workers wait on this signal, with service cancellation and no polling timer. Torrent matching never uses the queue.
 livetv.appAvailabilityCheck.done outside Explicit availability waiters select on check completion, their own cancellation and worker exit. Ordinary app and Home reads use cached availability while a check is pending. The separate idle signal can remain open if shutdown leaves queued checks behind.
 livetv.authCache.loads outside Concurrent Live TV callers share one database read per source and cache generation. Each caller can cancel its wait. The read uses the initiating caller's context, and a caller whose context is still live retries a canceled read itself. Torrent matching never reads these settings.
@@ -98,10 +102,19 @@ livetv.hlsAlignCall.done outside No live stream, guide or VOD work in torrent ma
 livetv.hlsFetch.done outside No live stream, guide or VOD work in torrent matching.
 livetv.hlsInput.renewalIdle outside No live stream, guide or VOD work in torrent matching.
 livetv.inputGrant.slots outside No live stream, guide or VOD work in torrent matching.
+livetv.lineRead.closed outside Whoever takes a line back from a background channel check cancels its read and waits until that read has closed its connection. Torrent matching never reads a channel.
+livetv.loginAnswer.done outside A start of a channel that finds no sign-in waits for what the provider's panel says of one, bounded by a set time and the end of its request. Torrent matching never tunes a channel.
 livetv.loginPool.claiming outside No live stream, guide or VOD work in torrent matching.
+livetv.openingDoor.waits outside Of several starts of a channel one waits until its input may be asked again, and the others wait for it, each bounded by its own request. Torrent matching never tunes a channel.
 livetv.ownedShared.done outside No live stream, guide or VOD work in torrent matching.
 livetv.ownedTimeline.notify outside No live stream, guide or VOD work in torrent matching.
+livetv.parkedLive.released outside A request to resume a paused channel waits for the old output to release its resources or for request cancellation. Torrent matching never resumes a channel.
+livetv.personalPlan.done outside Whoever opens a personal channel or its guide waits for its first plan, bounded by their request or a set time. The plan is made with the service's lifetime. Torrent matching never reads a channel's plan.
+livetv.personalPlan.first outside A viewer who opens a personal channel waits for the first programmes of its plan, bounded by their own request. It closes with them, or when the plan ends in any way. Torrent matching never makes one.
 livetv.providerBroadcastPlanner.guideDone outside No live stream, guide or VOD work in torrent matching.
+livetv.refreshLease.done outside Only the goroutine that keeps the claim of a refresh waits for its end, beside a ticker. Whoever ends the refresh closes it and waits for nobody. Torrent matching never refreshes a source.
+livetv.resumeLive.done outside A request waits for a shared channel restart to finish, including cleanup after the last waiter cancels. Each request can cancel its own wait. Torrent matching never resumes a channel.
+livetv.question.done outside A start of a channel waits for the panel's answers about the sign-ins it called ended, bounded by a set time and the end of its request. Torrent matching never tunes a channel.
 livetv.scheduleBroadcastPlanner.workerDone outside No live stream, guide or VOD work in torrent matching.
 livetv.session.httpStart outside No live stream, guide or VOD work in torrent matching.
 livetv.session.rejoinDone outside No live stream, guide or VOD work in torrent matching.
@@ -119,9 +132,13 @@ livetv.upstreamTap.closedDone outside No live stream, guide or VOD work in torre
 livetv.upstreamTap.opening outside No live stream, guide or VOD work in torrent matching.
 livetv.upstreamTap.raceDone outside No live stream, guide or VOD work in torrent matching.
 livetv.upstreamTap.ready outside No live stream, guide or VOD work in torrent matching.
+livetv.upstreamTap.reopening outside A further viewer of a channel whose input is being opened again waits for its first packet, bounded by the end of its request. Torrent matching never tunes a channel.
+livetv.upstreamTap.wake outside Only the goroutine that opens a lost input again waits here, during its pause and beside that pause's own timer. Torrent matching never tunes a channel.
+livetv.virtualGuideCache.peopleSem outside No live stream, guide or VOD work in torrent matching.
 livetv.virtualGuideCache.prepSem outside No live stream, guide or VOD work in torrent matching.
 livetv.virtualGuideCache.wake outside No live stream, guide or VOD work in torrent matching.
 livetv.virtualGuideFlight.done outside No live stream, guide or VOD work in torrent matching.
+livetv.virtualGuideFlight.wanted outside No live stream, guide or VOD work in torrent matching.
 mediux.Client.reading outside Keep searches do not fetch MediUX artwork or look up shows on MediUX.
 newznab.Client.identityDone quota Account identity usage writer lifecycle.
 newznab.fetchLog.idle outside The NZB download record is written after the grab, outside Keep search.
@@ -134,6 +151,7 @@ newznab.searchFlight.done lane Independent Keep search and recent-answer keys.
 newznab.sqliteBudgetWrites.idle quota Shared daily request accounting.
 overlays.posterCache.decoding outside Poster decoding runs only during artwork rendering.
 resolver.QualitySyncer.sem outside No acquisition, health race, refill or background discovery.
+resolver.RankedWindowConfig.Wake outside It wakes only the one source search it belongs to; no other work waits on it.
 resolver.Service.bookkeepingIdle outside No acquisition, health race, refill or background discovery.
 resolver.Service.refills outside No acquisition, health race, refill or background discovery.
 resolver.Service.releaseTitleIdle outside No acquisition, health race, refill or background discovery.
@@ -144,6 +162,7 @@ resolver.candidateCheck.startNow outside No acquisition, health race, refill or 
 resolver.checkPlaces.finished outside Only the copy checks of one press of Play wait for each other; Keep never plays.
 resolver.inflight.done outside No acquisition, health race, refill or background discovery.
 resolver.liveSearch.changed outside No acquisition, health race, refill or background discovery.
+resolver.liveSearch.ended outside Only the title page comparison waits here. The wait ends on search completion, manager shutdown or the 45-second deadline. Keep never prepares a title page.
 state.State.hiddenLoads outside A viewer's hidden recordings: the painters of one response wait on one state_recording_hidden read per viewer and cache generation, each leaving on its own request context; no timer, and not on indexer search or release scoring.
 stremio.specialLoad.done cached A missing special mapping cannot start or join a lookup.
 tmdb.diskCache.idle quota Metadata service pacing and disk cache writer lifecycle.
@@ -151,7 +170,18 @@ tmdb.diskCache.legacyDone quota Shutdown-only wait for lazy first-use removal of
 tmdb.diskCache.stopping quota Metadata disk cache shutdown wakes the batch writer and stops legacy shard removal without blocking requests.
 tmdb.exportCache.gate outside No metadata export downloads.
 tmdb.rateLimiter.stop quota Metadata service pacing and disk cache writer lifecycle.
+transcode.storedPath.read outside Keep searches do not read stored preview indexes.
 tvdb.Client.fetch outside No live TVDB fallback or login in Keep verification.
 tvdb.Client.login outside No live TVDB fallback or login in Keep verification.
 tvdb.transport.dispatch outside No live TVDB fallback or login in Keep verification.
 tvdb.transport.inFlight outside No live TVDB fallback or login in Keep verification.
+catalog.trendRankMap.read outside A picture of a design waits for the first read of today's stored charts, bounded by its own context and by the two seconds the read may take. Later ones get the last ranks. Keep's searches never ask for them.
+livetv.steadyStart.done outside A start of a channel without a free encoder waits for a start of the same channel that is under way, bounded by its context and the time a start may last. Torrent matching never joins it.
+catalog.sashSeasonRead.done outside A picture of a design waits for another's read of the same series' stored schedule, bounded by its own context and the three seconds the read may take. Keep's searches never ask for it.
+app.dvrLibrary.clocks outside Players of one earlier recording share the reading of its clock, and each can cancel its own wait. Torrent matching plays no recording.
+livetv.Service.labelWake outside A lineup change signals without blocking. Only the Live TV lifetime loop waits on this signal. Torrent matching never joins it.
+livetv.dvrRecorder.asking outside A press waits until a recording that already ran has asked for its line again: at most five seconds, within the time that one press may wait in all, and no longer than its request. Torrent matching opens no live stream.
+livetv.turnAsk.over outside Whoever opens a full Live TV account waits until the one asking before them has its answer. An opening that no longer moves on is ended for them, and each can cancel its own wait. Torrent matching opens no live stream.
+livetv.closing.ended outside Whoever needs a converting place or a line waits until something that was told to end has ended, no longer than such an end may take, than one press may wait in all, and than its request. Torrent matching opens no live stream.
+livetv.broadcastRendition.writerDone outside The end of an output waits until its writer has given the converting place back, beside whoever asked for it. Torrent matching opens no live stream.
+livetv.Service.recordingStarted outside A recording that takes over a channel waits until it runs here, bounded by its context and the time a press may wait for one. Torrent matching opens no live stream.

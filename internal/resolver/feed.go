@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 // feedClient is the broad client the evidence check judges for: the default
@@ -39,14 +40,33 @@ func (s *Service) SearchEvidenceCandidate(ctx context.Context, t *core.Title, re
 	}
 	defer e.Close()
 	req, _, env := e.request(t)
+	namesakes, err := s.namesakesOf(ctx, t)
+	if err != nil {
+		return -1
+	}
+	uses := s.filmUses(ctx, t, namesakes, releases, nil, nil)
+	env.filmLater = true
+	env.episodeUses = s.episodeUsesByID(ctx, t, releases)
 	search := s.withAnimeNames(ctx, s.numberedRequest(ctx, s.cachedSearchRequest(t), true), t)
 	for i, release := range releases {
 		if ctx.Err() != nil {
 			break
 		}
-		if _, reason, err := e.judgeWith(ctx, req, search, env, release); err == nil && reason == "" {
-			return i
+		if uses != nil && filmEvidenceReason(uses[i]) != "" {
+			continue
 		}
+		accepted, reason, err := e.judgeWith(ctx, req, search, env, release)
+		if err != nil || reason != "" {
+			continue
+		}
+		if uses != nil && uses[i].Use == "" {
+			// The ranking knows this name in another way. It is judged like any other.
+			one := s.filmUses(ctx, t, namesakes, []core.Release{accepted}, []bool{true}, releases)
+			if filmEvidenceReason(one[0]) != "" {
+				continue
+			}
+		}
+		return i
 	}
 	return -1
 }
@@ -175,7 +195,7 @@ func (e *feedEvaluation) Key() string {
 	}
 	quality.MigrationNote = nil
 	quality.RulesMigrationNote = false
-	inputs := []any{"feed-verdict-v7", libraries, quality, e.media, profile.SelectionKey, profile, e.env.rcfg, e.env.lang, e.s.profileAllowsCam(), registry}
+	inputs := []any{"feed-verdict-v8", libraries, quality, e.media, profile.SelectionKey, profile, e.env.rcfg, e.env.lang, e.s.profileAllowsCam(), registry}
 	if only := e.s.sourceCfg().onlyChosen; len(only) > 0 {
 		inputs = append(inputs, only)
 	}
@@ -189,6 +209,10 @@ func (e *feedEvaluation) evaluate(ctx context.Context, t *core.Title, rs []core.
 	out := make([]core.FeedVerdict, len(rs))
 	req, sreq, env := e.request(t)
 	env.feedRejections = rejections
+	env.filmLater = true
+	accepted := make([]core.Release, 0, len(rs))
+	var acceptedAt []int
+	env.episodeUses = e.s.episodeUsesByID(ctx, t, rs)
 	if len(rs) > 1 {
 		// Each release is ranked on its own below. Read what those rankings
 		// look up once for all of them, not once for each.
@@ -197,20 +221,44 @@ func (e *feedEvaluation) evaluate(ctx context.Context, t *core.Title, rs []core.
 			pool = append(pool, r, withTarget(r, sreq))
 		}
 		ctx = e.s.withReleaseFactsPage(ctx, pool)
-		history := e.s.slowPlaybackHistory(ctx, t.Key, pool, e.s.now())
-		env.slowPlayback = &history
 	}
 	for i, r := range rs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		_, reason, err := e.judgeWith(ctx, req, sreq, env, r)
+		judged, reason, err := e.judgeWith(ctx, req, sreq, env, r)
 		if err != nil {
 			return nil, err
 		}
+		if reason == "" {
+			accepted, acceptedAt = append(accepted, judged), append(acceptedAt, i)
+		}
 		out[i] = core.FeedVerdict{Reason: reason, Volatile: env.hot != nil || volatileFeedReason(reason)}
 	}
+	if len(accepted) == 0 {
+		return out, nil
+	}
+	namesakes, err := e.s.namesakesOf(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	// All copies of a film together show which of them are real.
+	for n, use := range e.s.filmUses(ctx, t, namesakes, accepted, slices.Repeat([]bool{true}, len(accepted)), rs) {
+		if reason := filmEvidenceReason(use); reason != "" {
+			out[acceptedAt[n]] = core.FeedVerdict{Reason: reason, Volatile: env.hot != nil || volatileFeedReason(reason)}
+		}
+	}
 	return out, nil
+}
+
+// filmEvidenceReason is why a copy that suits the owner's profile doesn't show its
+// film.
+func filmEvidenceReason(j releasepolicy.CopyJudgement) string {
+	if j.Use == releasepolicy.CopyCinema {
+		// It plays for an owner who allows it.
+		return camNotAllowed
+	}
+	return doubtedCopy(j)
 }
 
 // Transient replays the short-lived gates rejectReason applies, in its
@@ -238,6 +286,8 @@ func (e *feedEvaluation) Close() {
 
 func volatileFeedReason(reason string) bool {
 	switch reason {
+	case releasepolicy.PostedBeforeHomeRelease, releasepolicy.SharedFilmName, releasepolicy.PostedBeforeBroadcast: // another copy can show that it is real
+		return true
 	case "marked bad", "source recently failed health check; retrying later", errFormatTimeout.Error():
 		return true
 	}
@@ -247,18 +297,27 @@ func volatileFeedReason(reason string) bool {
 func (e *feedEvaluation) request(t *core.Title) (core.ResolveRequest, core.SearchRequest, rankEnv) {
 	req := core.ResolveRequest{Title: t, Client: feedClient}
 	env := e.env
+	env.evidence = true
 	env.audio(e.profile, req)
 	return req, searchRequestFor(t), env
 }
 
 func (e *feedEvaluation) judge(ctx context.Context, t *core.Title, r core.Release) (core.Release, string, error) {
 	req, sreq, env := e.request(t)
+	var err error
+	if env.filmNamesakes, err = e.s.namesakesOf(ctx, t); err != nil {
+		return r, "", err
+	}
+	env.episodeUses = e.s.episodeUsesByID(ctx, t, []core.Release{r})
 	return e.judgeWith(ctx, req, sreq, env, r)
 }
 
 // judgeWith ranks the release on its own, exactly as a one-result search.
 func (e *feedEvaluation) judgeWith(ctx context.Context, req core.ResolveRequest, sreq core.SearchRequest, env rankEnv, r core.Release) (core.Release, string, error) {
-	if reason := packEvidenceReason(r, sreq); reason != "" {
+	if reason := packEvidenceReason(r, sreq, env.episodeUses[r.ID].Use.Shows()); reason != "" {
+		if doubt := doubtedCopy(env.episodeUses[r.ID]); doubt != "" {
+			reason = doubt // it can hold the episode when that one's day is over
+		}
 		return r, reason, nil
 	}
 	// The evaluation may be reused under another context, so the kind is
@@ -278,6 +337,10 @@ func (e *feedEvaluation) judgeWith(ctx context.Context, req core.ResolveRequest,
 		}
 		return r, reason, nil
 	}
+	if candidates[0].cinema {
+		// It plays for an owner who allows it.
+		return r, camNotAllowed, nil
+	}
 	return candidates[0].rel, "", nil
 }
 
@@ -285,13 +348,14 @@ func (e *feedEvaluation) judgeWith(ctx context.Context, req core.ResolveRequest,
 // not shown to hold. A Usenet season pack is narrowed to one episode only when
 // its NZB is fetched, so from its name alone it proves just the episodes it
 // lists ("S01E03-E10"): a bare "S01" says nothing about a premiere that may
-// not be in it. Torrent packs are unchanged. "" accepts.
-func packEvidenceReason(r core.Release, sreq core.SearchRequest) string {
+// not be in it, unless the pack was posted when that episode was out. Its check then
+// looks for the episode's files. Torrent packs are unchanged. "" accepts.
+func packEvidenceReason(r core.Release, sreq core.SearchRequest, holdsEpisode bool) string {
 	if sreq.Type != core.TypeEpisode || !r.Info.FullSeason || r.Protocol != core.ProtocolUsenet {
 		return ""
 	}
-	if !packCoversSeasonCour(r.Info, sreq) || len(r.Info.Episodes) == 0 {
-		return "season pack does not list the episode"
+	if !packCoversSeasonCour(r.Info, sreq) || len(r.Info.Episodes) == 0 && !holdsEpisode {
+		return releasepolicy.PackWithoutList
 	}
 	return ""
 }
@@ -310,23 +374,23 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 		// On-demand HTTP streams (e.g. Stremio/AIOStreams) have no NZB to fetch
 		// and must not be opened speculatively during background checks.
 		if r.StreamURL == "" {
-			return core.ErrSourceUnavailable
+			return core.SourceUnavailable("the stream has no link")
 		}
 		if len(r.DebridUncached) > 0 && !core.OnDemandCached(r) {
 			return core.ErrNotCached
 		}
 		if r.StreamOnDemand {
-			return core.ErrSourceUnavailable
+			return core.SourceUnavailable("the stream is only checked when someone plays it")
 		}
 		return nil
 	}
 	if s.health == nil {
-		return core.ErrSourceUnavailable
+		return core.SourceUnavailable("health checks are off")
 	}
 	if protocolOf(r) == core.ProtocolUsenet && s.usenetVerdicts != nil {
 		if urlKey := s.usenetVerdictURLKey(r); urlKey != "" {
 			if verdict, ok := s.usenetVerdicts.Lookup(s.now(), urlKey, "", ""); ok && !verdict.Available {
-				return core.ErrSourceUnavailable
+				return gone(core.SourceUnavailable("an earlier check found missing parts on Usenet"))
 			}
 		}
 	}
@@ -335,6 +399,7 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 		if permanentGrabFailure(err) {
 			keys := append(s.releaseContentKeys(r), r.ID)
 			s.noteFailedGrab(ctx, keys, err.Error())
+			return gone(err)
 		}
 		return err
 	}
@@ -348,7 +413,7 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 				if ckeys := s.releaseContentKeys(r, extraKeys...); len(ckeys) > 0 {
 					s.noteFailedGrab(ctx, ckeys, "health: unhealthy")
 				}
-				return core.ErrSourceUnavailable
+				return gone(core.SourceUnavailable("an earlier check found missing parts on Usenet"))
 			}
 			reusedVerdict = true
 		}
@@ -357,10 +422,11 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 		ok, err := core.CheckReleaseHealth(ctx, s.health, r.ID, payload)
 		if err != nil {
 			if permanentFailure(err) {
-				s.recordUsenetVerdict(r, payload, false, err.Error())
+				s.recordUsenetRejection(r, payload, err)
 				if ckeys := s.releaseContentKeys(r, extraKeys...); len(ckeys) > 0 {
 					s.noteFailedGrab(ctx, ckeys, err.Error())
 				}
+				return gone(err)
 			}
 			return err
 		}
@@ -369,7 +435,7 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 			if ckeys := s.releaseContentKeys(r, extraKeys...); len(ckeys) > 0 {
 				s.noteFailedGrab(ctx, ckeys, "health: unhealthy")
 			}
-			return core.ErrSourceUnavailable
+			return gone(core.SourceUnavailable("parts are missing on Usenet"))
 		}
 		s.recordUsenetVerdict(r, payload, true, "")
 	}
@@ -377,4 +443,21 @@ func (s *Service) VerifyFeedCandidate(ctx context.Context, t *core.Title, r core
 	s.rememberReleases(t, []core.Release{r})
 	s.setAvailability(ctx, int64(t.Key), true, s.searchTTL())
 	return nil
+}
+
+func gone(err error) error { return fmt.Errorf("%w: %w", core.ErrCopyGone, err) }
+
+// HomeCopyReal reports whether one of the releases shows that the film is out at home.
+func (s *Service) HomeCopyReal(ctx context.Context, t *core.Title, releases []core.Release) bool {
+	namesakes, err := s.namesakesOf(ctx, t)
+	if err != nil {
+		return false
+	}
+	uses := s.filmUses(ctx, t, namesakes, releases, nil, nil)
+	for i, r := range releases {
+		if releasepolicy.NamesHomeSource(r) && (uses == nil || uses[i].Use.Shows()) && (releasepolicy.FitsFilm(t, r) || s.nearlyNamed(ctx, t, core.SearchRequest{}, r) != releasepolicy.NameOther) {
+			return true
+		}
+	}
+	return false
 }

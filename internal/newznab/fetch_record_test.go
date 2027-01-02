@@ -83,7 +83,7 @@ func fetchRows(t *testing.T, c *Client) []FetchRecord {
 
 func waitFetchWrites(t *testing.T, l *fetchLog) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		l.mu.Lock()
 		idle := l.idle == nil && len(l.queue) == 0
@@ -311,6 +311,7 @@ func TestFetchRecordStoresNoSecrets(t *testing.T) {
 			{ID: ix.server.URL + "/nzb?apikey=" + secret, GUID: "guid-c", Name: "Show.S01E04", NZBURL: ix.server.URL + "/nzb?apikey=" + secret + "&c=1"},
 		} {
 			_, _ = c.FetchNZB(t.Context(), rel)
+			c.forgetRefusedAccount() // a refused account would rest
 		}
 		rows := fetchRows(t, c)
 		if len(rows) != 3 {

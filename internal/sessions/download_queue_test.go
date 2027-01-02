@@ -2,10 +2,12 @@ package sessions
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestDownloadQueueRestartIgnoresCancelledRun(t *testing.T) {
@@ -75,5 +77,58 @@ func TestDownloadQueueAdmitsOnlyNewItems(t *testing.T) {
 	jobs := st.StartReady(context.Background(), 2, func(*core.User) bool { return true })
 	if len(jobs) != 1 || jobs[0].Item != first || refused.Status != downloadError {
 		t.Fatalf("jobs = %v, refused status = %q", jobs, refused.Status)
+	}
+}
+
+func TestDownloadQueueEmptyPersistenceBounded(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	u := core.User{ID: 1}
+	usersFn := func(context.Context) ([]core.User, error) { return []core.User{u}, nil }
+	storageID := func() string { return "srv-1" }
+
+	// Single empty queue survives Save -> Load.
+	st := NewDownloadQueueStore()
+	q := st.QueueFor(u.ID, "client", true)
+	p := DownloadQueuePersistence{Queue: st, DB: db, StorageID: storageID, Users: usersFn}
+	if err := p.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	reloaded := NewDownloadQueueStore()
+	DownloadQueuePersistence{Queue: reloaded, DB: db, StorageID: storageID, Users: usersFn}.Load(ctx)
+	got := reloaded.QueueByID(q.ID, u.ID, "client")
+	if got == nil || got.ID != q.ID {
+		t.Fatalf("reloaded QueueByID(%d) = %+v, want queue %d", q.ID, got, q.ID)
+	}
+	if reloaded.empty.Len() != 1 {
+		t.Fatalf("reloaded empty LRU len = %d, want 1", reloaded.empty.Len())
+	}
+
+	// Restoring more than maxEmptyDownloadQueues keeps only the newest bounded set.
+	many := NewDownloadQueueStore()
+	total := maxEmptyDownloadQueues + 25
+	for i := 1; i <= total; i++ {
+		many.Mu.Lock()
+		many.NextQueue = int64(i)
+		mq := &DownloadQueue{ID: int64(i), UserID: u.ID, ClientID: fmt.Sprintf("client-%d", i)}
+		many.Queues[mq.ID] = mq
+		many.ByClient[downloadClientKey(u.ID, mq.ClientID)] = mq.ID
+		many.Mu.Unlock()
+	}
+	if err := (DownloadQueuePersistence{Queue: many, DB: db, StorageID: storageID, Users: usersFn}).Save(); err != nil {
+		t.Fatalf("Save many: %v", err)
+	}
+	bounded := NewDownloadQueueStore()
+	DownloadQueuePersistence{Queue: bounded, DB: db, StorageID: storageID, Users: usersFn}.Load(ctx)
+	if len(bounded.Queues) != maxEmptyDownloadQueues || bounded.empty.Len() != maxEmptyDownloadQueues {
+		t.Fatalf("bounded queues=%d empty=%d, want %d", len(bounded.Queues), bounded.empty.Len(), maxEmptyDownloadQueues)
+	}
+	if bounded.QueueByID(1, u.ID, "client-1") != nil {
+		t.Fatal("oldest empty queue was not evicted on Load")
+	}
+	newestID := int64(total)
+	if bounded.QueueByID(newestID, u.ID, fmt.Sprintf("client-%d", newestID)) == nil {
+		t.Fatalf("newest empty queue %d missing after Load", newestID)
 	}
 }

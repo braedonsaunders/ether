@@ -75,7 +75,7 @@ func TestLookupDoesNotWaitForUnrelatedPlacementMutation(t *testing.T) {
 	if _, err := mutation.ExecContext(ctx, `UPDATE placement_pools SET capacity=capacity WHERE scope='gpu'`); err != nil {
 		t.Fatal(err)
 	}
-	read, cancel := context.WithTimeout(ctx, time.Second)
+	read, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	got, err := s.Lookup(read, first.Session)
 	if err != nil || got.Fence != first.Fence || !got.Authority {

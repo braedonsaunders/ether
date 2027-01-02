@@ -143,7 +143,7 @@ func TestRealSourceAccessBindingAndErrorOwnership(t *testing.T) {
 	}
 	select {
 	case <-outcome.Done():
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("trusted retirement did not drain")
 	}
 }

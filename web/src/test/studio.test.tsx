@@ -125,6 +125,31 @@ describe("Collection Studio editor", () => {
     expect(await screen.findByRole("heading", { name: "Collections" }, WAIT)).toBeInTheDocument();
   });
 
+  it("keeps Save inside the drawer, where the drawer cannot cover it", async () => {
+    const { fake } = renderApp("/collections/festival-picks", { collectionBuildDemo: true });
+    const drawer = await screen.findByRole("dialog", { name: "Edit collection" }, WAIT);
+    const name = await within(drawer).findByLabelText("Collection name", {}, WAIT);
+    const saved = (name as HTMLInputElement).value;
+    expect(within(drawer).getByRole("button", { name: "Done" })).toBeVisible();
+
+    fireEvent.change(name, { target: { value: "Changed" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Cancel" }));
+    expect(name).toHaveValue(saved);
+
+    fireEvent.change(name, { target: { value: "Festival Favorites" } });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save changes" }));
+    await waitFor(
+      () =>
+        expect(
+          calls(fake, "PUT", "/collections").some(
+            (c) => (c.body as CollectionSpec).name === "Festival Favorites",
+          ),
+        ).toBe(true),
+      WAIT,
+    );
+    expect(await within(drawer).findByRole("button", { name: "Done" }, WAIT)).toBeVisible();
+  });
+
   it("stays on Collections with the new collection selected after saving and closing, even when opened with page context", async () => {
     const { fake } = renderApp("/collections?page=home");
     await screen.findByRole("heading", { name: "Collections" }, WAIT);

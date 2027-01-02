@@ -118,7 +118,7 @@ func debridHasHealthyUsenetBackup(lead, backup candidate, margin float64) bool {
 func sameStartupRankBand(a, b candidate) bool {
 	return sameTier(a, b) && samePreferenceTier(a, b) &&
 		releasepolicy.Equivalent(a.policy, b.policy) && pluginKeysEqual(a, b) &&
-		a.bandwidth == b.bandwidth && a.identityWeak == b.identityWeak && a.identityConflict == b.identityConflict &&
+		a.bandwidth == b.bandwidth && a.overPreferred == b.overPreferred && a.identityWeak == b.identityWeak && a.identityConflict == b.identityConflict &&
 		a.rel.Info.Edition == b.rel.Info.Edition && compareQualityRanks(a, b) == 0
 }
 
@@ -134,10 +134,10 @@ func graceHedge(ctx context.Context, lead, backup candidate, margin float64) boo
 	if equivalentHedge(lead, backup, margin) {
 		return true
 	}
-	if !coldPlay(ctx) || backup.bandwidth < lead.bandwidth || backup.playbackSlowness > lead.playbackSlowness {
+	if !coldPlay(ctx) || backup.bandwidth < lead.bandwidth || backup.overPreferred && !lead.overPreferred {
 		return false
 	}
-	backup.bandwidth, backup.playbackSlowness = lead.bandwidth, lead.playbackSlowness
+	backup.bandwidth, backup.overPreferred = lead.bandwidth, lead.overPreferred
 	backup.cf, backup.keys.revision, backup.hybridDV = lead.cf, lead.keys.revision, lead.hybridDV
 	return equivalentHedge(lead, backup, margin)
 }
@@ -147,7 +147,7 @@ func graceHedge(ctx context.Context, lead, backup candidate, margin float64) boo
 // lead. leadStarted is when the lead's check began.
 func playStartHedge(ctx context.Context, lead, backup candidate, leadStarted time.Time) time.Time {
 	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
-	if p == nil || p.playDeadline.IsZero() || !coldPlay(ctx) || lead.verified ||
+	if p == nil || p.playDeadline.IsZero() || !coldPlay(ctx) && !languagePlay(ctx) || lead.verified ||
 		worseLanguageOrIdentity(lead, backup) || !p.identifying(lead.rel.ID) && !onlyWorsePicture(lead, backup) {
 		return time.Time{}
 	}
@@ -161,12 +161,19 @@ func playStartHedge(ctx context.Context, lead, backup candidate, leadStarted tim
 // worseLanguageOrIdentity reports whether backup lacks the audio or the
 // certainty of the right title that lead has. No start time makes up for it.
 func worseLanguageOrIdentity(lead, backup candidate) bool {
+	return worseLanguageOrTitle(lead, backup) || backup.audioEvidence < lead.audioEvidence ||
+		!core.SameReleaseCut(lead.rel.Info, backup.rel.Info)
+}
+
+// worseLanguageOrTitle leaves out what is worth no wait at a copy that says nothing: the
+// cut, and how sure an accepted language is.
+func worseLanguageOrTitle(lead, backup candidate) bool {
 	return lead.langOK != backup.langOK || lead.langRank != backup.langRank ||
 		lead.trackPreference != backup.trackPreference || lead.audioPenalty != backup.audioPenalty ||
-		backup.audioEvidence < lead.audioEvidence || backup.audioUnverified && !lead.audioUnverified ||
+		backup.audioUnverified && !lead.audioUnverified ||
 		backup.audioKnownWrong && !lead.audioKnownWrong ||
 		backup.identityWeak && !lead.identityWeak || backup.identityConflict && !lead.identityConflict ||
-		lead.seasonEvidence && !backup.seasonEvidence || !core.SameReleaseCut(lead.rel.Info, backup.rel.Info)
+		lead.seasonEvidence && !backup.seasonEvidence
 }
 
 // onlyWorsePicture reports whether the owner's order of sources, tiers and
@@ -176,7 +183,7 @@ func onlyWorsePicture(lead, backup candidate) bool {
 		lead.keys.sourceBand == backup.keys.sourceBand && lead.localFirst == backup.localFirst &&
 		lead.fallback == backup.fallback && lead.belowScore == backup.belowScore &&
 		lead.preferredStereo == backup.preferredStereo && backup.autoVideo <= lead.autoVideo &&
-		backup.playbackSlowness <= lead.playbackSlowness && backup.bandwidth >= lead.bandwidth &&
+		backup.bandwidth >= lead.bandwidth && (lead.overPreferred || !backup.overPreferred) &&
 		(lead.starved || !backup.starved) &&
 		releasepolicy.Equivalent(lead.policy, backup.policy) && pluginKeysEqual(lead, backup)
 }

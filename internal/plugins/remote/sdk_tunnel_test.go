@@ -14,7 +14,7 @@ import (
 )
 
 func TestSDKTunnelReconnectAndRangeCancellation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	var reject atomic.Bool
 	var authentications atomic.Int32

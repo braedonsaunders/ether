@@ -154,3 +154,46 @@ func TestClientNetTrustedProxyWithLocalIPv4AndGlobalIPv6HostPrefix(t *testing.T)
 		t.Fatalf("untrusted spoof = (%s, local=%v), want (203.0.113.9, false)", ip, local)
 	}
 }
+
+// Proxies in a row name different machines in their headers. An app's client
+// is then the one in the first header, and nobody counts as local.
+func TestClientBehindProxiesWhoseHeadersDiffer(t *testing.T) {
+	t.Cleanup(OverrideHostPrefixes(nil))
+	trusted := []netip.Prefix{netip.MustParsePrefix("172.18.0.0/24")}
+	for _, tc := range []struct {
+		name, peer string
+		headers    map[string]string
+		client     string // "" when there is none
+		localTo    string // what LocalClientNet names as a local client
+	}{
+		{"inner proxy in X-Real-IP", "172.18.0.5:1", map[string]string{"X-Forwarded-For": "203.0.113.7", "X-Real-IP": "172.18.1.9"}, "203.0.113.7", ""},
+		{"visitor in the vendor header", "172.18.0.5:1", map[string]string{"X-Forwarded-For": "198.51.100.9", "X-Real-IP": "198.51.100.9", "CF-Connecting-IP": "203.0.113.7"}, "198.51.100.9", ""},
+		{"vendor header alone", "172.18.0.5:1", map[string]string{"CF-Connecting-IP": "203.0.113.7"}, "172.18.0.5", ""},
+		{"Via alone", "172.18.0.5:1", map[string]string{"Via": "1.1 proxy"}, "172.18.0.5", ""},
+		{"address with a port", "172.18.0.5:1", map[string]string{"X-Forwarded-For": "203.0.113.7:5123"}, "203.0.113.7", ""},
+		{"unreadable hop beyond the visitor", "172.18.0.5:1", map[string]string{"X-Forwarded-For": "unknown, 203.0.113.7"}, "203.0.113.7", ""},
+		{"unreadable node beyond the visitor", "172.18.0.5:1", map[string]string{"Forwarded": `for=_hidden, for="[2001:db8::7]:99";proto=https`}, "2001:db8::7", ""},
+		{"unreadable nearest hop", "172.18.0.5:1", map[string]string{"X-Forwarded-For": "203.0.113.7, unknown"}, "", ""},
+		{"false home address in front", "172.18.0.5:1", map[string]string{"X-Forwarded-For": "192.168.1.5, 203.0.113.7"}, "203.0.113.7", ""},
+		{"false home address instead", "172.18.0.5:1", map[string]string{"X-Forwarded-For": "192.168.1.5", "X-Real-IP": "203.0.113.7"}, "192.168.1.5", ""},
+		{"at home", "172.18.0.5:1", map[string]string{"X-Forwarded-For": "192.168.1.5", "X-Real-IP": "192.168.1.5"}, "192.168.1.5", "192.168.1.5"},
+		{"no headers", "192.168.1.5:1", nil, "192.168.1.5", "192.168.1.5"},
+		{"untrusted proxy", "192.168.1.9:1", map[string]string{"X-Forwarded-For": "192.168.1.5"}, "", ""},
+		{"untrusted proxy with Via alone", "192.168.1.9:1", map[string]string{"Via": "1.1 proxy"}, "192.168.1.9", ""},
+		{"stranger with false headers", "203.0.113.7:1", map[string]string{"X-Forwarded-For": "192.168.1.5", "X-Real-IP": "192.168.1.5"}, "203.0.113.7", ""},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.RemoteAddr = tc.peer
+		for name, value := range tc.headers {
+			r.Header.Set(name, value)
+		}
+		ip, _ := ClientNet(r, trusted...)
+		if got := ip; (tc.client == "") != !got.IsValid() || got.IsValid() && got.String() != tc.client {
+			t.Errorf("%s: client %v, want %q", tc.name, got, tc.client)
+		}
+		ip, local := LocalClientNet(r, trusted...)
+		if local != (tc.localTo != "") || local && ip.String() != tc.localTo {
+			t.Errorf("%s: local client %v %v, want %q", tc.name, ip, local, tc.localTo)
+		}
+	}
+}

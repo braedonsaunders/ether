@@ -230,3 +230,49 @@ func TestNativeTrailerPersistsBitratesWithoutChapters(t *testing.T) {
 		t.Fatalf("persisted probe = %+v (ok=%v), want filled stream bitrates", cached, ok)
 	}
 }
+
+func TestNativeTrailerShortensDurationAndPersists(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("rel", 10000, time.Minute)}, []string{"rel"}, withNativeProbe(
+		func(_ context.Context, src core.MediaSource) (*core.MediaInfo, error) { return nativeInfo(src), nil },
+		func(_ context.Context, _ core.MediaSource, info *core.MediaInfo) bool {
+			info.Duration = 50 * time.Second
+			return true
+		}))
+	ps := h.prepare(owner, movieKey, "trailer-duration")
+	g := h.m.lookup(ps.ID).current()
+	if g == nil {
+		t.Fatal("no generation for prepared session")
+	}
+	g.fills.Wait()
+	if got := g.infoSnapshot().Duration; got != 50*time.Second {
+		t.Fatalf("generation duration = %v, want the trailer's 50s", got)
+	}
+	keys := releaseProbeContentKeys(ps.Resolution.Release, ps.Resolution.NZB, h.m.deps.ContentIDOf)
+	if len(keys) == 0 {
+		t.Fatal("expected release probe content key")
+	}
+	cached, ok := h.m.CachedProbeByKeys(keys)
+	if !ok || cached.Duration != 50*time.Second {
+		t.Fatalf("persisted probe duration = %v (ok=%v), want 50s", cached.Duration, ok)
+	}
+}
+
+func TestNativeTrailerDurationMerge(t *testing.T) {
+	for _, tc := range []struct {
+		container string
+		estimated bool
+		want      time.Duration
+	}{
+		{"mkv", false, 50 * time.Second},
+		{"mkv", true, time.Minute},
+		{"mp4", false, time.Minute},
+	} {
+		header := core.MediaInfo{Container: tc.container, Size: 10000, Duration: time.Minute}
+		prev := header
+		prev.Duration, prev.DurationEstimated = 50*time.Second, tc.estimated
+		mergeKnownTrailerFacts(&header, prev)
+		if header.Duration != tc.want {
+			t.Errorf("%s estimated=%t: late save duration = %v, want %v", tc.container, tc.estimated, header.Duration, tc.want)
+		}
+	}
+}

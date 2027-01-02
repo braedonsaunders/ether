@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -82,12 +83,31 @@ func (s *Service) AcquireProvider(ctx context.Context, id string) (func(), error
 	if limit == 0 {
 		limit = 1
 	}
-	release, err := s.reserveVODProvider(ctx, id, limit, core.SpeculativeIndexerWork(ctx))
+	background := core.SpeculativeIndexerWork(ctx)
+	release, err := s.reserveVODForViewer(ctx, id, limit, background)
 	if err != nil {
 		finish()
 		return nil, err
 	}
-	return sync.OnceFunc(func() { release(); finish() }), nil
+	return sync.OnceFunc(func() {
+		release()
+		if !background {
+			s.filmEnded(id, e)
+		}
+		finish()
+	}), nil
+}
+
+// filmEnded notes the end of a viewer's film: a stream like any other, so the next one on its
+// line may have to wait (freeAt). Reading what a film is (vodClient) is none.
+func (s *Service) filmEnded(account string, e authEntry) {
+	if e.pool == nil || !e.pool.LoginPool && len(e.pool.Logins) == 0 {
+		s.inputRelay.taps.streamEnded(account)
+		return
+	}
+	s.loginPool.mu.Lock()
+	defer s.loginPool.mu.Unlock()
+	s.loginPool.noteEndLocked(account+"\x00primary", time.Now()) // films are on the primary sign-in
 }
 
 func (s *Service) vodClient(src Source, background bool) xtream.Client {
@@ -101,8 +121,14 @@ func (s *Service) vodClient(src Source, background bool) xtream.Client {
 			limit = min(limit, src.MaxConnections)
 		}
 		requestCtx, cancel := context.WithCancel(ctx)
-		requestCtx = core.WithProviderLeaseCancel(requestCtx, cancel)
-		slot, err := s.reserveVODProvider(requestCtx, src.ID, limit, background)
+		lost := core.ProviderLeaseCancel(ctx)
+		requestCtx = core.WithProviderLeaseCancel(requestCtx, func() {
+			if lost != nil {
+				lost()
+			}
+			cancel()
+		})
+		slot, err := s.reserveVODForViewer(requestCtx, src.ID, limit, background)
 		release := func() {
 			if slot != nil {
 				slot()
@@ -118,7 +144,7 @@ func (s *Service) vodClient(src Source, background bool) xtream.Client {
 			release()
 			return nil, err
 		}
-		return &vodBody{ReadCloser: rc, release: release}, nil
+		return &vodBody{ReadCloser: core.ProviderBody(requestCtx, rc), release: release}, nil
 	}}
 }
 
@@ -201,6 +227,7 @@ func (s *Service) vodLoop() {
 		return
 	case <-timer.C:
 	}
+	rests := map[string]vodRest{}
 	for {
 		sources, err := s.xtreamVODSources(s.serviceContext())
 		if err != nil {
@@ -223,35 +250,61 @@ func (s *Service) vodLoop() {
 				continue
 			}
 		}
-		var earliest int64
-		for _, v := range sources {
-			var next int64
-			_ = s.o.DB.QueryRowContext(s.serviceContext(), `SELECT next FROM xtream_vod_refresh WHERE provider=?`, v.ID).Scan(&next)
-			if next <= s.o.Now().Unix() {
-				ctx, cancel := context.WithTimeout(s.serviceContext(), 10*time.Minute)
-				err = s.RefreshVOD(ctx, v.ID)
-				cancel()
-				if err != nil && s.serviceContext().Err() == nil && !errors.Is(err, errVODSourceChanged) && !errors.Is(err, sql.ErrNoRows) {
-					var attempt *vodRefreshFailure
-					if errors.As(err, &attempt) {
-						s.recordVODFailure(s.serviceContext(), v.ID, attempt.sourceData)
-					}
-				}
-				next = 0
-				_ = s.o.DB.QueryRowContext(s.serviceContext(), `SELECT next FROM xtream_vod_refresh WHERE provider=?`, v.ID).Scan(&next)
-			}
-			if next > 0 && (earliest == 0 || next < earliest) {
-				earliest = next
-			}
-		}
-		wait := 5 * time.Minute
-		if earliest > 0 {
-			wait = max(time.Minute, time.Unix(earliest, 0).Sub(s.o.Now()))
-		}
+		wait := s.refreshDueVOD(sources, rests)
 		if !s.waitVOD(timer, wait) {
 			return
 		}
 	}
+}
+
+// vodRest is how long a film list stays away after it made way for somebody.
+type vodRest struct {
+	times int
+	until time.Time
+}
+
+var vodRests = [...]time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute}
+
+// refreshDueVOD reads the lists whose turn has come and tells when to look again.
+func (s *Service) refreshDueVOD(sources []Source, rests map[string]vodRest) time.Duration {
+	var earliest int64
+	for _, v := range sources {
+		next := func() (at int64) {
+			_ = s.o.DB.QueryRowContext(s.serviceContext(), `SELECT next FROM xtream_vod_refresh WHERE provider=?`, v.ID).Scan(&at)
+			return at
+		}
+		at := next()
+		if now := s.o.Now(); at <= now.Unix() && !now.Before(rests[v.ID].until) {
+			ctx, cancel := context.WithTimeout(s.serviceContext(), 10*time.Minute)
+			err := s.RefreshVOD(ctx, v.ID)
+			cancel()
+			if errors.Is(err, ErrProviderBusy) {
+				// It made way for somebody and has not failed. In an evening of viewing it
+				// tries less and less often.
+				rest := rests[v.ID]
+				rest.until = s.o.Now().Add(vodRests[min(rest.times, len(vodRests)-1)])
+				rest.times++
+				rests[v.ID] = rest
+			} else {
+				delete(rests, v.ID)
+				var attempt *vodRefreshFailure
+				if s.serviceContext().Err() == nil && !errors.Is(err, errVODSourceChanged) && !errors.Is(err, sql.ErrNoRows) && errors.As(err, &attempt) {
+					s.recordVODFailure(s.serviceContext(), v.ID, attempt.sourceData)
+				}
+			}
+			at = next()
+		}
+		if rest := rests[v.ID]; !rest.until.IsZero() {
+			at = max(at, rest.until.Unix())
+		}
+		if at > 0 && (earliest == 0 || at < earliest) {
+			earliest = at
+		}
+	}
+	if earliest == 0 {
+		return 5 * time.Minute
+	}
+	return max(time.Minute, time.Unix(earliest, 0).Sub(s.o.Now()))
 }
 
 // RefreshVOD streams large lists into a transaction. Unchanged revisions keep
@@ -283,30 +336,49 @@ func (s *Service) RefreshVOD(ctx context.Context, id string) (err error) {
 		return nil
 	}
 	c := s.vodClient(src, true)
-	var cats []xtream.Category
-	if err = c.Get(ctx, "get_vod_categories", nil, &cats); err != nil {
-		return err
+	stage := s.takeVODStage(id, sourceData)
+	defer func() { stage.drop() }()
+	// A line is only lent to this. Whoever needs it ends the reading, and the lists
+	// that were complete by then are kept for the next time.
+	var madeWay atomic.Bool
+	reading := core.WithProviderLeaseCancel(ctx, func() { madeWay.Store(true) })
+	defer func() {
+		if err != nil && ctx.Err() == nil && (madeWay.Load() || errors.Is(err, xtream.ErrBusy)) {
+			err = ErrProviderBusy
+			s.keepVODStage(id, stage)
+			stage = nil
+		}
+	}()
+	if stage == nil {
+		var cats []xtream.Category
+		if err = c.Get(reading, "get_vod_categories", nil, &cats); err != nil {
+			return err
+		}
+		// Stage streamed documents, their names read, before taking database locks.
+		// This keeps a slow provider from blocking source edits, and uses bounded
+		// memory. Reading 100,000 names takes seconds, and SQLite has one writer.
+		file, createErr := os.CreateTemp("", "ether-vod-index-*")
+		if createErr != nil {
+			return createErr
+		}
+		stage = &vodStage{file: file, source: sourceData, at: s.o.Now()}
 	}
-	// Stage streamed documents, their names read, before taking database locks.
-	// This keeps a slow provider from blocking source edits, and uses bounded
-	// memory. Reading 100,000 names takes seconds, and SQLite has one writer.
-	staged, err := os.CreateTemp("", "ether-vod-index-*")
-	if err != nil {
-		return err
-	}
-	defer func() { staged.Close(); os.Remove(staged.Name()) }()
+	staged := stage.file
 	type entry struct {
 		Kind, ID, Title, Data string
 		TMDB                  int64
 		Year, Rank, Adult     int
 	}
 	enc := json.NewEncoder(staged)
-	for _, kind := range []string{"movie", "series"} {
+	for n, kind := range []string{"movie", "series"} {
+		if n < stage.lists {
+			continue
+		}
 		action := "get_vod_streams"
 		if kind == "series" {
 			action = "get_series"
 		}
-		if err = c.Items(ctx, action, func(v xtream.Item) error {
+		if err = c.Items(reading, action, func(v xtream.Item) error {
 			value := v.ID
 			if kind == "series" {
 				value = v.SeriesID
@@ -335,6 +407,10 @@ func (s *Service) RefreshVOD(ctx context.Context, id string) (err error) {
 		}); err != nil {
 			return err
 		}
+		if stage.end, err = staged.Seek(0, io.SeekCurrent); err != nil {
+			return err
+		}
+		stage.lists = n + 1
 	}
 	if _, err = staged.Seek(0, io.SeekStart); err != nil {
 		return err
@@ -358,11 +434,11 @@ func (s *Service) RefreshVOD(ctx context.Context, id string) (err error) {
 	if _, err = tx.ExecContext(ctx, `CREATE TEMP TABLE IF NOT EXISTS xtream_vod_stage(kind TEXT,id TEXT,tmdb INTEGER,title TEXT,year INTEGER,revision TEXT,data TEXT,container_rank INTEGER,is_adult INTEGER,PRIMARY KEY(kind,id))`); err != nil {
 		return err
 	}
-	stage, err := tx.PrepareContext(ctx, `INSERT INTO xtream_vod_stage VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET tmdb=excluded.tmdb,title=excluded.title,year=excluded.year,revision=excluded.revision,data=excluded.data,container_rank=excluded.container_rank,is_adult=excluded.is_adult`)
+	insert, err := tx.PrepareContext(ctx, `INSERT INTO xtream_vod_stage VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET tmdb=excluded.tmdb,title=excluded.title,year=excluded.year,revision=excluded.revision,data=excluded.data,container_rank=excluded.container_rank,is_adult=excluded.is_adult`)
 	if err != nil {
 		return err
 	}
-	defer stage.Close()
+	defer insert.Close()
 	dec := json.NewDecoder(staged)
 	for {
 		var row entry
@@ -373,7 +449,7 @@ func (s *Service) RefreshVOD(ctx context.Context, id string) (err error) {
 		if err != nil {
 			return err
 		}
-		if _, err = stage.ExecContext(ctx, row.Kind, row.ID, row.TMDB, row.Title, row.Year, vodRevision(row.Kind, row.ID, []byte(row.Data)), row.Data, row.Rank, row.Adult); err != nil {
+		if _, err = insert.ExecContext(ctx, row.Kind, row.ID, row.TMDB, row.Title, row.Year, vodRevision(row.Kind, row.ID, []byte(row.Data)), row.Data, row.Rank, row.Adult); err != nil {
 			return err
 		}
 	}
@@ -418,6 +494,56 @@ WHERE xtream_vod.revision<>excluded.revision OR xtream_vod.container_rank<>exclu
 		}
 	}
 	return nil
+}
+
+// vodStage has the lists of a refresh that are complete. The file is Ether's own.
+type vodStage struct {
+	file   *os.File
+	source []byte // the source as it was when they were read
+	lists  int
+	end    int64 // where the last complete one ends
+	at     time.Time
+	forget func() bool
+}
+
+// vodStageFor is how long they are kept.
+const vodStageFor = 6 * time.Hour
+
+func (v *vodStage) drop() {
+	if v != nil {
+		v.file.Close()
+		os.Remove(v.file.Name())
+	}
+}
+
+// takeVODStage returns what a refresh of the same source had complete when it made way.
+// Caller holds vodRefreshMu.
+func (s *Service) takeVODStage(id string, source []byte) *vodStage {
+	stage := s.vodStages[id]
+	if stage == nil || !stage.forget() {
+		return nil
+	}
+	delete(s.vodStages, id)
+	if s.o.Now().Sub(stage.at) < vodStageFor && bytes.Equal(stage.source, source) && stage.file.Truncate(stage.end) == nil {
+		if _, err := stage.file.Seek(stage.end, io.SeekStart); err == nil {
+			return stage
+		}
+	}
+	stage.drop()
+	return nil
+}
+
+// keepVODStage keeps it for the next refresh, at most until Ether ends.
+func (s *Service) keepVODStage(id string, stage *vodStage) {
+	if stage == nil || stage.lists == 0 {
+		stage.drop()
+		return
+	}
+	if s.vodStages == nil {
+		s.vodStages = map[string]*vodStage{}
+	}
+	stage.forget = context.AfterFunc(s.serviceContext(), stage.drop)
+	s.vodStages[id] = stage
 }
 
 func (s *Service) fillVODStatus(ctx context.Context, src *Source) {
@@ -986,6 +1112,32 @@ func (v *VODIndexer) FetchNZB(ctx context.Context, r core.Release) ([]byte, erro
 
 func (v *VODIndexer) HasDirectSources() bool { return v.hasVOD() }
 
+// reserveVODForViewer takes the place of a paused channel when somebody needs it.
+func (s *Service) reserveVODForViewer(ctx context.Context, id string, limit int, background bool) (func(), error) {
+	if background && s.inputRelay.taps.wanted(id) {
+		return nil, ErrProviderBusy
+	}
+	press := ctx
+	if pressOf(ctx) == nil {
+		press = context.WithValue(ctx, deviceSwitchKey{}, &deviceSwitch{s: s}) // it ends one at most
+	}
+	if !background && limit <= 0 {
+		s.inputRelay.taps.endBorrowed(ctx, id)
+	}
+	release, err := s.reserveVODProvider(ctx, id, limit, background)
+	for !background && errors.Is(err, ErrProviderBusy) && s.makeRoom(press, need{account: id}) {
+		release, err = s.reserveVODProvider(ctx, id, limit, background)
+	}
+	if background && err == nil {
+		stop := core.ProviderLeaseCancel(ctx)
+		if stop == nil {
+			stop = func() {}
+		}
+		return s.inputRelay.taps.lendLine(id, release, stop), nil
+	}
+	return release, err
+}
+
 // On-demand reads share the provider cap with live input grants.
 func (s *Service) reserveVODProvider(ctx context.Context, id string, limit int, background bool) (func(), error) {
 	entry, err := s.sourceEntry(ctx, id)
@@ -993,19 +1145,8 @@ func (s *Service) reserveVODProvider(ctx context.Context, id string, limit int, 
 		return nil, err
 	}
 	if entry.pool != nil && (entry.pool.LoginPool || len(entry.pool.Logins) > 0) {
-		if background {
-			s.loginPool.mu.Lock()
-			playing := false
-			for _, l := range s.loginPool.live {
-				if l.source == id && !strings.HasPrefix(l.raw, "vod:") {
-					playing = true
-					break
-				}
-			}
-			s.loginPool.mu.Unlock()
-			if playing {
-				return nil, ErrProviderBusy
-			}
+		if background && s.loginPool.playing(id) {
+			return nil, ErrProviderBusy
 		}
 		// VOD URLs belong to the primary login; a second live account must
 		// never increase the primary account's VOD connection allowance.
@@ -1014,32 +1155,38 @@ func (s *Service) reserveVODProvider(ctx context.Context, id string, limit int, 
 		if err != nil {
 			return nil, err
 		}
-		accepted := false
-		defer func() {
-			if !accepted {
-				release()
-			}
-		}()
-		lease, err := s.leaseLoginFor(ctx, entry, id, key, nil, key)
-		if err != nil {
-			return nil, err
-		}
-		if lease == nil {
-			return nil, ErrProviderBusy
-		}
-		s.loginPool.mu.Lock()
-		lease.onLost = core.ProviderLeaseCancel(ctx)
-		s.loginPool.mu.Unlock()
-		var once sync.Once
-		accepted = true
-		return func() {
-			once.Do(func() {
-				s.releaseLogin(lease)
-				release()
-			})
-		}, nil
+		return s.holdFilmPlace(ctx, entry, id, key, release)
 	}
-	return s.inputRelay.taps.reserve(id, limit, background)
+	release, err := s.inputRelay.taps.reserve(id, limit, background)
+	if err != nil || s.o.Node == "" {
+		return release, err
+	}
+	return s.holdFilmPlace(ctx, entry, id, "vod:"+randomID(), release)
+}
+
+// holdFilmPlace adds the place on the provider line to a film's reservation here,
+// which it gives back with release. Reading stops with the place.
+func (s *Service) holdFilmPlace(ctx context.Context, entry authEntry, id, key string, release func()) (func(), error) {
+	lease, err := s.leaseLoginFor(ctx, entry, id, key, nil, key)
+	if err == nil && lease == nil {
+		return release, nil // a source that is not stored: nobody else reads it
+	}
+	if err == nil && !s.stopWith(lease, core.ProviderLeaseCancel(ctx)) {
+		s.releaseLogin(lease)
+		err = ErrProviderBusy
+	}
+	if err != nil {
+		release()
+		return nil, err
+	}
+	core.GuardProviderReads(ctx, lease.mayRead)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.releaseLogin(lease)
+			release()
+		})
+	}, nil
 }
 
 // Connection identity changes invalidate the previous account's catalogue in

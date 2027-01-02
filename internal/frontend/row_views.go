@@ -3,6 +3,7 @@ package frontend
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
@@ -106,6 +107,24 @@ type RowView struct {
 	Purpose     RowPurpose
 	Layout      RowLayout
 	Rank        int
+}
+
+// TellsTitle reports whether the row's name can tell of a title that is not on
+// it, such as "Because You Watched ...", or was written by an AI model.
+func (v RowView) TellsTitle() bool {
+	switch v.Kind {
+	case "because-you-watched", "taste-bridge", "finish-the-franchise", "llm":
+		return true
+	}
+	if strings.Contains(v.Key, "llm.") {
+		return true
+	}
+	for part := range strings.SplitSeq(v.Key, ".") {
+		if key, err := ParseRatingKey(part); err == nil && key != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 type RowViewRequest struct {

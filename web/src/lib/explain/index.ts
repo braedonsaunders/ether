@@ -10,6 +10,8 @@
  * `releases.ts`, ...) that exports `entries`. Every `*.ts` file here except
  * this one is merged automatically, so adding a page never edits this file.
  */
+import { t } from "../../i18n";
+
 export interface Explain {
   /** The setting's name as shown. */
   label: string;
@@ -52,6 +54,20 @@ export interface Explain {
   aliases?: string[];
 }
 
+// Translate message fields on every read so an open settings panel follows language changes.
+// Inspect descriptors to leave compound getters and non-copy fields alone.
+const messageFields = [
+  "label",
+  "summary",
+  "what",
+  "impact",
+  "bestFor",
+  "avoidWhen",
+  "suggestion",
+  "default",
+  "example",
+] as const;
+
 const modules = import.meta.glob<{ entries: Record<string, Explain> }>(["./*.ts", "!./index.ts"], {
   eager: true,
 });
@@ -61,6 +77,12 @@ for (const [path, mod] of Object.entries(modules)) {
   for (const [key, entry] of Object.entries(mod.entries ?? {})) {
     if (Object.hasOwn(CATALOGUE, key)) {
       throw new Error(`explain: duplicate key "${key}" (second one in ${path})`);
+    }
+    for (const field of messageFields) {
+      const source = Object.getOwnPropertyDescriptor(entry, field)?.value;
+      if (typeof source === "string") {
+        Object.defineProperty(entry, field, { enumerable: true, get: () => t(source) });
+      }
     }
     CATALOGUE[key] = entry;
   }

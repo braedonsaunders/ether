@@ -176,7 +176,9 @@ func (s *Service) completeCollectionHeaders(ctx context.Context, rows []*specRow
 	var heads map[int64]catalog.CollectionMemberHead
 	var released map[int64]int
 	var err error
-	if countOnly && options.MemberPresenceOnly {
+	// Only whether a collection has anything for this viewer is asked, not how much.
+	presence := countOnly && (options.MemberPresenceOnly || options.ExistsOnly)
+	if presence {
 		released, err = s.mirror.CollectionReleasedMemberPresence(ctx, coldIDs)
 	} else {
 		heads, err = s.mirror.CollectionMemberHeads(ctx, coldIDs, headLimit, false)
@@ -189,6 +191,27 @@ func (s *Service) completeCollectionHeaders(ctx context.Context, rows []*specRow
 	for i, row := range rows {
 		served[i] = heads[row.id].Keys
 		served[i] = served[i][:min(len(served[i]), collectionReadLimit(row.spec))]
+	}
+	if presence {
+		// The first title of a genre tells. Its whole list can be a third of the catalogue.
+		var facets []*specRow
+		var positions []int
+		rest, restIndexes := remaining[:0:0], remainingIndexes[:0:0]
+		for i, row := range remaining {
+			if _, facet := localFacetSpec(row.spec); facet && windowed(row.spec) {
+				facets, positions = append(facets, row), append(positions, remainingIndexes[i])
+			} else {
+				rest, restIndexes = append(rest, row), append(restIndexes, remainingIndexes[i])
+			}
+		}
+		first, err := s.firstOfFacets(ctx, facets, user, typ)
+		if err != nil {
+			return nil, err
+		}
+		for i, pos := range positions {
+			served[pos] = first[i]
+		}
+		remaining, remainingIndexes = rest, restIndexes
 	}
 	if len(remaining) > 0 {
 		var sections []core.MediaType
@@ -326,11 +349,17 @@ func (s *Service) servedSectionMembersBatch(ctx context.Context, rows []*specRow
 	groups := make([]int, len(rows))
 	for i, row := range rows {
 		if _, dynamicSource := etherSource(row.spec); dynamicSource {
+			dynamic[i] = true
 			keys, ms, err := s.serveWithMembers(ctx, row, user, true)
+			if core.PublishedCollectionReads(ctx) && errors.Is(err, errIncompleteBuild) {
+				// A row whose provider rule has no published result cannot
+				// contribute to this page or its total yet.
+				continue
+			}
 			if err != nil {
 				return nil, nil, fmt.Errorf("collections: live row: %w", err)
 			}
-			served[i], members[i], dynamic[i] = keys, ms, true
+			served[i], members[i] = keys, ms
 			continue
 		}
 		first := i < len(sections) && sectionFirst(row.spec, sections[i])

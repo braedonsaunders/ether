@@ -431,7 +431,9 @@ func (i *instance) reopenAnonymous(r *http.Request, peer netip.Addr, key fronten
 	// listed, only once its stream has started.
 	access := frontend.SessionAccess{Viewer: &viewer, Device: entry.device, Protocol: i.protocol}
 	if _, err := i.host.Sessions.StartStream(r.Context(), access, session.ID, frontend.StreamRequest{Format: frontend.StreamDirect, Position: request.Intent.Position}); err != nil {
-		_ = i.host.Sessions.Stop(r.Context(), access, session.ID)
+		_ = frontend.StopAfterRequest(r.Context(), func(ctx context.Context) error {
+			return i.host.Sessions.Stop(ctx, access, session.ID)
+		})
 		return anonEntry{}, frontend.SessionAccess{}, nil, false
 	}
 	if i.host.Log != nil {
@@ -516,6 +518,9 @@ func (i *instance) serveAnonymousStream(w http.ResponseWriter, r *http.Request, 
 // re-checked against the session so a forged handle can never select it.
 func (i *instance) serveAliasSession(w http.ResponseWriter, r *http.Request, access frontend.SessionAccess, sessions []frontend.Session, sessionID string, versionScope frontend.VersionScope, version, detailSource string, format frontend.StreamFormat, explicitSession bool) {
 	reqStarted := time.Now()
+	if i.answeredByOwner(w, r, sessionID) {
+		return
+	}
 	if version != "" && i.host.VersionHandles != nil && i.host.VersionHandles.MatchSession(i.identityContext(r), versionScope, version, sessionID) != nil {
 		http.NotFound(w, r)
 		return

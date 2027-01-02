@@ -143,7 +143,7 @@ func (i *instance) trailerPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	profile := caps.DeviceProfile{MaxStreamingBitrate: max(b.Client.MaxBitrate, 0), DirectPlayProfiles: []caps.DirectPlayProfile{{Type: "Video", Container: strings.Join(b.Client.Containers, ","), VideoCodec: strings.Join(b.Client.VideoCodecs, ","), AudioCodec: strings.Join(b.Client.AudioCodecs, ",")}}}
-	declared, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: v, Device: caps.DeviceInfo{Protocol: "vela", Product: "Vela", Platform: b.Client.Device.Platform, Version: b.Client.Device.AppVersion, ClientID: requestDevice(r).ID, DeviceName: b.Client.Device.Name, VideoCodecs: b.Client.VideoCodecs, AudioCodecs: b.Client.AudioCodecs, Containers: b.Client.Containers, MaxHeight: max(b.Client.MaxHeight, 0), MaxBitrateKbps: clientBitrateKbps(b.Client.MaxBitrate)}, Profile: profile, UserAgent: r.UserAgent()})
+	declared, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: v, Device: caps.DeviceInfo{Protocol: "vela", Product: "Vela", Platform: b.Client.Device.Platform, Version: b.Client.Device.AppVersion, ClientID: requestDevice(r).ID, DeviceName: b.Client.Device.Name, Model: b.Client.Device.Model, VideoCodecs: b.Client.VideoCodecs, AudioCodecs: b.Client.AudioCodecs, Containers: b.Client.Containers, MaxHeight: max(b.Client.MaxHeight, 0), MaxBitrateKbps: clientBitrateKbps(b.Client.MaxBitrate)}, Profile: profile, UserAgent: r.UserAgent()})
 	if err != nil {
 		fail(w, err, r)
 		return
@@ -282,7 +282,7 @@ func boundedPreviewClient(c client) bool {
 			}
 		}
 	}
-	return len(c.Device.ID) <= 256 && len(c.Device.Name) <= 256 && len(c.Device.Platform) <= 64 && len(c.Device.AppVersion) <= 64
+	return len(c.Device.ID) <= 256 && len(c.Device.Name) <= 256 && len(c.Device.Platform) <= 64 && len(c.Device.AppVersion) <= 64 && len(c.Device.Model) <= 64
 }
 
 // previewRouteExpiryLocked keeps the original refresh-family scope available

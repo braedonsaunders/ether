@@ -52,6 +52,10 @@ var destructiveMigrationBaseline = map[string]bool{
 	"subtitles_auto/2":                true,
 	"watchsend/2":                     true,
 	"xtream_connections/2":            true,
+	// Drops Keep's first tables and makes them again at once, only while none has a row.
+	// Every column an older node knows is there again, and that node's Keep was never
+	// switched on. With a row in any of them it adds columns only.
+	"keep/9": true,
 	// Test-only fixture (logical_test.go): a schema history with a renamed
 	// column, a dropped column and a dropped table, for
 	// TestLogicalRestoresAcrossDropsAndRenames. It never ships.

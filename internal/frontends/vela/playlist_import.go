@@ -23,14 +23,18 @@ func (i *instance) playlistImportFeature(ctx context.Context, settings map[strin
 	if !ok {
 		return object{"available": false}
 	}
-	links, files := source.PlaylistImportSupport(ctx)
+	links, files, exports := source.PlaylistImportSupport(ctx)
 	if !files {
 		return object{"available": false}
 	}
 	if links == nil {
 		links = []string{}
 	}
-	return object{"available": true, "links": links, "files": []string{"m3u", "csv"}, "maxTracks": frontend.MaxPlaylistImportTracks}
+	formats := []string{"m3u", "csv"}
+	if exports {
+		formats = append(formats, "json")
+	}
+	return object{"available": true, "links": links, "files": formats, "maxTracks": frontend.MaxPlaylistImportTracks}
 }
 
 const maxPlaylistImportText = 4 << 20
@@ -131,7 +135,7 @@ func (i *instance) playlistImport(w http.ResponseWriter, r *http.Request) {
 	n := 0
 	matched := make([]object, 0, len(imp.Matched))
 	for _, m := range imp.Matched {
-		matched = append(matched, object{"index": m.Index, "source": importSourceWire(m.Source), "title": wired[n], "by": m.By})
+		matched = append(matched, object{"index": m.Index, "source": importSourceWire(m.Source), "title": wired[n], "by": m.By, "matchedAlbum": m.Title.ParentTitle})
 		n++
 	}
 	unmatched := make([]object, 0, len(imp.Unmatched))
@@ -144,6 +148,9 @@ func (i *instance) playlistImport(w http.ResponseWriter, r *http.Request) {
 		unmatched = append(unmatched, row)
 	}
 	out := object{"id": imp.ID, "state": imp.State, "name": imp.Name, "total": imp.Total, "done": imp.Done, "matched": matched, "unmatched": unmatched}
+	if imp.Applied != nil {
+		out["applied"] = *imp.Applied
+	}
 	if imp.Description != "" {
 		out["description"] = imp.Description
 	}

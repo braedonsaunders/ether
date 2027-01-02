@@ -57,7 +57,7 @@ func (c *LiveDVRCache) Open() *LiveDVRStore {
 
 type liveDVRWrite struct {
 	file *LiveDVRFile
-	data []byte
+	data storeBody
 }
 
 // LiveDVRFile is the disk copy of one immutable media object.
@@ -76,7 +76,11 @@ type LiveDVRFile struct {
 // Save queues a segment without blocking. A missing disk copy advances the
 // rewind floor, while callers continue serving their in-memory live suffix.
 func (s *LiveDVRStore) Save(seq int64, data []byte) *LiveDVRFile {
-	f := &LiveDVRFile{store: s, seq: seq, size: int64(len(data)), order: s.cache.serial.Add(1)}
+	return s.save(seq, storeBody{data})
+}
+
+func (s *LiveDVRStore) save(seq int64, data storeBody) *LiveDVRFile {
+	f := &LiveDVRFile{store: s, seq: seq, size: int64(data.size()), order: s.cache.serial.Add(1)}
 	select {
 	case s.queue <- liveDVRWrite{file: f, data: data}:
 	default:
@@ -218,7 +222,7 @@ func (s *LiveDVRStore) write(job liveDVRWrite) {
 		return
 	}
 	f.path = filepath.Join(s.dir, strconv.FormatUint(f.order, 10))
-	if err := os.WriteFile(f.path, job.data, 0o600); err != nil {
+	if err := writeStoreFile(f.path, job.data); err != nil {
 		_ = os.Remove(f.path)
 		s.lose(f.seq)
 		return

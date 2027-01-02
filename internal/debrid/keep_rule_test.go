@@ -25,6 +25,7 @@ var errRuleRecord = errors.New("record unreadable")
 // no download permission, and its selection only while an uncached item is
 // removed again.
 func TestKeepDownloadRule(t *testing.T) {
+	keepWaitForClaims(t)
 	type place struct {
 		name                                      string
 		selecting, fallback, resuming, cachedOnly bool

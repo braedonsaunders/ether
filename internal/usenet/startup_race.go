@@ -57,7 +57,7 @@ type raceAnswer struct {
 func (f *Fetcher) startupBodyRace(ctx context.Context, id string, groups []string, prio core.Priority, rest []*pool, known []string, live *hedgeRace) (out raceOutcome) {
 	var admitted []*pool
 	for _, p := range rest {
-		if p.cfg.Backfill || p.cfg.Metered || slices.Contains(known, p.key) ||
+		if p.paid() || slices.Contains(known, p.key) ||
 			p.brk.allow() != nil || p.spare(prio, time.Time{}) <= 0 || ctx.Err() != nil ||
 			!p.sem.TryAcquire(prio) {
 			continue

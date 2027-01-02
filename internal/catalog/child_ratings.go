@@ -65,6 +65,7 @@ const (
 
 func init() {
 	store.RegisterAfter(childRatingComponent, "catalog")
+	store.RegisterOnlinePlace(childRatingComponent, store.OnlineSoon)
 	store.Register(childRatingComponent, childRatingVersion, "")
 	store.RegisterAfterVersion(ratingScaleComponent, ratingScaleV3, childRatingComponent, childRatingVersion)
 	store.Register(ratingScaleComponent, ratingScaleV3, `CREATE INDEX IF NOT EXISTS `+ratingScaleV3DriftIndex+
@@ -348,6 +349,18 @@ CREATE TRIGGER catalog_parent_rating_delete AFTER DELETE ON catalog_titles
  FOR EACH ROW WHEN (OLD.type='show') EXECUTE FUNCTION catalog_refresh_child_rating_rank();`
 }
 
+// childRatingPageUpdate ranks the titles of values. The ends of the page, its last two
+// arguments, are for SQLite: to match some hundreds of values it read all titles once for
+// each page, however true its statistics were.
+func childRatingPageUpdate(ctx context.Context, values []string) string {
+	const target = "CASE WHEN page.inherit=0 THEN page.rank WHEN " + unratedChild + " AND " + noChildRatingOverride +
+		" THEN COALESCE(" + inheritRank + ",0) ELSE 0 END"
+	return `WITH page(key,display,enforcement,rank,inherit) AS (VALUES ` + strings.Join(values, ",") + `)
+ UPDATE catalog_titles` + store.ByRowid(ctx) + ` SET content_rating_rank=` + target + `
+ FROM page WHERE catalog_titles.key BETWEEN ? AND ? AND catalog_titles.key=page.key AND content_rating=page.display AND enforcement_rating=page.enforcement
+ AND content_rating_rank IS DISTINCT FROM ` + target
+}
+
 // Both engines commit each bounded keyset and its migration cursor together.
 func migrateChildRatingChunk(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
 	var rankVersion string
@@ -365,7 +378,7 @@ func migrateChildRatingChunk(ctx context.Context, tx *sql.Tx, cursor string) (st
 		after = append(after, key)
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT key,type,content_rating,enforcement_rating,content_rating_rank
- FROM catalog_titles`+where+` ORDER BY key LIMIT ?`, append(after, store.ChunkRows(ctx, ratingRankBatchSize))...)
+ FROM catalog_titles`+store.ByRowid(ctx)+where+` ORDER BY key LIMIT ?`, append(after, store.ChunkRows(ctx, ratingRankBatchSize))...)
 	if err != nil {
 		return cursor, false, err
 	}
@@ -407,12 +420,7 @@ func migrateChildRatingChunk(ctx context.Context, tx *sql.Tx, cursor string) (st
 		}
 	}
 	if len(values) > 0 {
-		const target = "CASE WHEN page.inherit=0 THEN page.rank WHEN " + unratedChild + " AND " + noChildRatingOverride +
-			" THEN COALESCE(" + inheritRank + ",0) ELSE 0 END"
-		if _, err := tx.ExecContext(ctx, `WITH page(key,display,enforcement,rank,inherit) AS (VALUES `+strings.Join(values, ",")+`)
- UPDATE catalog_titles SET content_rating_rank=`+target+`
- FROM page WHERE catalog_titles.key=page.key AND content_rating=page.display AND enforcement_rating=page.enforcement
- AND content_rating_rank IS DISTINCT FROM `+target, args...); err != nil {
+		if _, err := tx.ExecContext(ctx, childRatingPageUpdate(ctx, values), append(args, page[0].key, page[len(page)-1].key)...); err != nil {
 			return cursor, false, err
 		}
 	}

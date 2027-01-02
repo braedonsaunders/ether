@@ -856,6 +856,9 @@ func parseEBMLElement(b []byte, off, end int64) (ebmlElement, error) {
 		return ebmlElement{}, e
 	}
 	start := off + int64(ni+ns)
+	if start > end {
+		return ebmlElement{}, errIndex // the header reaches past its parent
+	}
 	if size == (uint64(1)<<uint(7*ns))-1 {
 		size = uint64(end - start)
 	}

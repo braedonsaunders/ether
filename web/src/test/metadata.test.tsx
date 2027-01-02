@@ -386,6 +386,54 @@ describe("Metadata poster studio", () => {
     expect(screen.queryByRole("option", { name: /Bebas Neue/ })).toBeNull();
   });
 
+  it.each([
+    { state: "no key", hasKey: false, enabled: true, missing: true },
+    { state: "backup key", hasKey: true, enabled: true, missing: false },
+    { state: "key saved but scores off", hasKey: true, enabled: false, missing: true },
+  ])(
+    "checks the award key requirement in import review with $state",
+    async ({ hasKey, enabled, missing }) => {
+      const { fake } = renderAppWith("/metadata/artwork", (_method, path) => {
+        if (path === "/collections/preview") return { items: [ARTWORK_TITLES[0]!], total: 1 };
+        if (path === "/discovery/overlays/import/postersplus") {
+          return {
+            design: { status: true, layers: { facts: ["award", "nominee"] } },
+            report: [{ name: "Sash labels", status: "adjusted", reason: "data_source" }],
+          };
+        }
+        if (path === "/discovery/ratings/settings") {
+          return {
+            enabled,
+            provider: "mdblist",
+            apiKey: "[configured]",
+            backupProvider: hasKey ? "omdb" : "",
+            backupApiKey: hasKey ? "[configured]" : "",
+          };
+        }
+      });
+      fireEvent.click(await openStudioAction("Import from PostersPlus…"));
+      const drawer = await screen.findByRole("dialog", { name: "Import from PostersPlus" }, WAIT);
+      fireEvent.change(within(drawer).getByLabelText("Paste a PostersPlus poster or share link"), {
+        target: { value: "https://postersplus.example/poster?sash_priority=wins,gg_noms" },
+      });
+      fireEvent.click(within(drawer).getByRole("button", { name: "Review import" }));
+      await within(drawer).findByText("Sash labels", {}, WAIT);
+      const note = "Emmy and Golden Globe badges need an OMDb key";
+      if (!missing) {
+        await waitFor(() =>
+          expect(calls(fake, "GET", "/discovery/ratings/settings")).toHaveLength(1),
+        );
+        expect(within(drawer).queryByText(note)).toBeNull();
+      } else {
+        const row = (await within(drawer).findByText(note, { exact: false }, WAIT)).closest("li")!;
+        expect(within(row).getByRole("link", { name: "Integrations" })).toHaveAttribute(
+          "href",
+          "/services/ratings",
+        );
+      }
+    },
+  );
+
   it("explains imported shading and saves the Vignette opt-in for titled posters", async () => {
     const topShade = { height: 0.18, opacity: 0.6, curve: 1, tint: "poster" };
     const { fake } = renderAppWith("/metadata/artwork", (_method, path, body) => {

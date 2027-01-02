@@ -15,12 +15,16 @@ import (
 // transcoder's segmented-Matroska contract): it refuses HDR replacements.
 type fixedFormatHLS struct {
 	*fakeHLS
+	onRefused func()
 }
 
 var errFixedFormat = errors.New("replacement cannot match the delivered video")
 
 func (h *fixedFormatHLS) CheckSwap(info core.MediaInfo) error {
 	if v := info.Video(); v != nil && v.ColorTransfer == "smpte2084" {
+		if h.onRefused != nil {
+			h.onRefused()
+		}
 		return errFixedFormat
 	}
 	return nil
@@ -92,13 +96,14 @@ func TestFailoverRaceSkipsReplacementTheHLSStreamCannotCarry(t *testing.T) {
 	b := mkv("B", 100_000, time.Minute)
 	b.HDR = true
 	c := mkv("C", 100_000, time.Minute)
-	c.ReadDelay = 50 * time.Millisecond // B opens first
+	refused := make(chan struct{})
+	c.ReadGate = refused // B opens first, however busy the machine is
 	h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Minute), b, c}, []string{"A", "B", "C"})
 	h.m.deps.FetchNZB = func(ctx context.Context, r core.Release) ([]byte, error) {
 		return []byte("nzb-" + r.ID), nil
 	}
 	ps := h.prepare(owner, movieKey, "preflight-race")
-	hls := &fixedFormatHLS{fakeHLS: h.tr.addHLS(ps.ID)}
+	hls := &fixedFormatHLS{fakeHLS: h.tr.addHLS(ps.ID), onRefused: sync.OnceFunc(func() { close(refused) })}
 	h.m.deps.HLSLookup = func(string) (core.HLSSession, bool) { return hls, true }
 	h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true})
 	ps2, err := h.m.Failover(context.Background(), ps.ID, 10*time.Second)

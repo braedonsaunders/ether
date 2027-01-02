@@ -3,6 +3,8 @@ package livetv
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -50,12 +52,9 @@ func (d *standbyTestDecoder) Close() error {
 // over, which is where an unadopted standby rests.
 func waitParked(t *testing.T, sb *steadyStandby, read int) {
 	t.Helper()
-	dec := sb.decoder.(*standbyTestDecoder)
-	for deadline := time.Now().Add(2 * time.Second); dec.frames() < read+cap(sb.frames)+1; {
-		if time.Now().After(deadline) {
-			t.Fatal("standby never filled its frame buffer")
-		}
-		time.Sleep(time.Millisecond)
+	synctest.Wait()
+	if got, want := sb.decoder.(*standbyTestDecoder).frames(), read+cap(sb.frames)+1; got != want {
+		t.Fatalf("the standby rests after %d frames, want %d", got, want)
 	}
 }
 
@@ -68,59 +67,64 @@ func newParkedStandby(t *testing.T, ctx context.Context) *steadyStandby {
 	return sb
 }
 
-// closeWithin runs close and reports whether it returned in time. On a hang
-// the planner context is cancelled so the goroutine does not outlive the test.
-func closeWithin(t *testing.T, cancel context.CancelFunc, stop func()) {
+// closeAtOnce runs close, which must wait for nothing. On a hang the planner
+// context is cancelled so the goroutine does not outlive the test.
+func closeAtOnce(t *testing.T, cancel context.CancelFunc, stop func()) {
 	t.Helper()
 	done := make(chan struct{})
 	go func() {
 		stop()
 		close(done)
 	}()
+	synctest.Wait()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	default:
 		cancel()
 		<-done
-		t.Fatal("close did not return within 2s while the standby's frame buffer was full")
+		t.Fatal("close did not return while the standby's frame buffer was full")
 	}
 }
 
 // Dropping a standby nobody adopted returns at once, though its decoder is
 // parked on a full frame buffer while the broadcast keeps running.
 func TestSteadyStandbyCloseWithFullBuffer(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	sb := newParkedStandby(t, ctx)
-	closeWithin(t, cancel, func() { sb.close(nil) })
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sb := newParkedStandby(t, ctx)
+		closeAtOnce(t, cancel, func() { sb.close(nil) })
+	})
 }
 
 // An adopted standby keeps handing out the frames it buffered, and closing
 // it while nobody reads returns at once and ends with an error, never a
 // zero frame.
 func TestSteadyStandbyAdoptedCloseWithFullBuffer(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	sb := newParkedStandby(t, ctx)
-	d := sb.adopt()
-	if _, err := d.Next(ctx); err != nil {
-		t.Fatalf("adopted standby: %v", err)
-	}
-	if _, err := d.Next(ctx); err != nil {
-		t.Fatalf("adopted standby after the buffered frame: %v", err)
-	}
-	waitParked(t, sb, 2)
-	closeWithin(t, cancel, func() { d.Close() })
-	for range cap(sb.frames) + 1 {
-		frame, err := d.Next(ctx)
-		if err != nil {
-			return
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sb := newParkedStandby(t, ctx)
+		d := sb.adopt()
+		if _, err := d.Next(ctx); err != nil {
+			t.Fatalf("adopted standby: %v", err)
 		}
-		if frame.Video == nil {
-			t.Fatal("closed standby returned a zero frame without an error")
+		if _, err := d.Next(ctx); err != nil {
+			t.Fatalf("adopted standby after the buffered frame: %v", err)
 		}
-	}
-	t.Fatal("closed standby kept returning frames")
+		waitParked(t, sb, 2)
+		closeAtOnce(t, cancel, func() { d.Close() })
+		for range cap(sb.frames) + 1 {
+			frame, err := d.Next(ctx)
+			if err != nil {
+				return
+			}
+			if frame.Video == nil {
+				t.Fatal("closed standby returned a zero frame without an error")
+			}
+		}
+		t.Fatal("closed standby kept returning frames")
+	})
 }
 
 func TestWatchStandbyUsesReserveAndSocketHealth(t *testing.T) {
@@ -130,7 +134,7 @@ func TestWatchStandbyUsesReserveAndSocketHealth(t *testing.T) {
 		// The fake decoder never reads the relay URL. No listener or provider
 		// socket is needed to exercise opening and parking the standby.
 		s := &Service{
-			ctx: ctx, o: Options{Now: time.Now},
+			ctx: ctx, o: Options{Now: time.Now, Logger: slog.New(slog.DiscardHandler)},
 			inputRelay: inputRelay{
 				host: "unused.test", grants: make(map[[32]byte]*inputGrant), bySess: make(map[*session]*inputGrant),
 			},
@@ -191,4 +195,197 @@ func TestWatchStandbyUsesReserveAndSocketHealth(t *testing.T) {
 			t.Fatalf("opened %d standbys after the first EOF reconnect failed, want 1", opens.Load())
 		}
 	})
+}
+
+// One login often has one place, and the silent input holds it. A backup that is
+// refused beside it is asked once, then the input is left for it, and stays closed
+// until the backup shows a picture. An input that sends again within four seconds
+// keeps its place.
+func TestASilentInputIsLeftForABackupThatNeedsItsPlace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		s := &Service{
+			ctx: ctx, o: Options{Now: time.Now, Logger: slog.New(slog.DiscardHandler)},
+			inputRelay: inputRelay{
+				host: "unused.test", grants: make(map[[32]byte]*inputGrant), bySess: make(map[*session]*inputGrant),
+			},
+		}
+		s.history.s = s
+		primary := StreamSource{ID: "primary", URL: "http://provider.test/primary.ts", Enabled: true}
+		backup := StreamSource{ID: "backup", URL: "http://provider.test/backup.ts", Enabled: true}
+		ss := &session{}
+		g := &inputGrant{ctx: ctx}
+		s.inputRelay.health.Store(ss, g)
+		var opens, left atomic.Int32
+		answers := func(status int) {
+			door := &s.inputRelay.door
+			_ = door.enter(ctx, openingKey("channel", backup.ID))
+			door.failed(openingKey("channel", backup.ID), &TuneError{UpstreamStatus: status})
+		}
+		answers(http.StatusServiceUnavailable)
+		p := &providerBroadcastPlanner{
+			s: s, channel: Channel{ID: "channel", StreamSources: []StreamSource{primary, backup}},
+			ladder: newSteadyLadder(), format: transcode.RawFormat{FPSNum: 30, FPSDen: 1}, retry: func() { left.Add(1) },
+			runner: &broadcastFakeRunner{decoder: func(context.Context, transcode.DecoderRequest) (transcode.Decoder, error) {
+				opens.Add(1)
+				return &standbyTestDecoder{closed: true}, nil // refused
+			}},
+		}
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+		plays := func(src StreamSource, at time.Time) {
+			decoder := &providerBroadcastDecoder{}
+			if !at.IsZero() {
+				decoder.decodedAt.Store(at.UnixNano())
+			}
+			p.mu.Lock()
+			p.attempt = &steadyAttempt{src: src, link: &steadyLink{ss: ss}, decoder: decoder}
+			p.mu.Unlock()
+		}
+		silent := func(from, to time.Duration) {
+			for age := from; age <= to; age += 250 * time.Millisecond {
+				g.snap.Store(&healthSnap{h: UpstreamHealth{Kind: "ts", Stalled: true, LiveSocket: true, DataAge: age}})
+				time.Sleep(250 * time.Millisecond)
+				synctest.Wait()
+			}
+		}
+		expect := func(when string, wantOpens, wantLeft int32) {
+			t.Helper()
+			if opens.Load() != wantOpens || left.Load() != wantLeft {
+				t.Fatalf("%s: the backup was opened %d times and the input left %d times, want %d and %d", when, opens.Load(), left.Load(), wantOpens, wantLeft)
+			}
+		}
+		plays(primary, time.Now())
+		go p.watchStandby(ctx)
+		silent(2250*time.Millisecond, 3*time.Second)
+		expect("silent for three seconds", 1, 0)
+		g.snap.Store(&healthSnap{h: UpstreamHealth{Kind: "ts", Connected: true, LiveSocket: true, ReserveDepth: 5 * time.Second}})
+		plays(primary, time.Now())
+		time.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+		expect("sends again", 1, 0)
+
+		plays(primary, time.Now())
+		silent(2250*time.Millisecond, 5*time.Second)
+		expect("silent for good", 2, 1)
+		if p.attempt != nil || p.ladder.next != backup.ID {
+			t.Fatalf("goes on with %q", p.ladder.next)
+		}
+
+		g.snap.Store(&healthSnap{h: UpstreamHealth{Kind: "ts"}})
+		plays(backup, time.Time{})
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		expect("the backup opens", 2, 1)
+		plays(backup, time.Now())
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if opens.Load() == 2 {
+			t.Fatal("the input left is no backup any more")
+		}
+	})
+}
+
+// A backup that is worth nothing must not cost the input that was only silent.
+func TestASilentInputIsLeftOnceForABackupThatShowsNothing(t *testing.T) {
+	for name, tc := range map[string]struct {
+		why  error
+		left int32
+	}{
+		"no place":       {&TuneError{UpstreamStatus: http.StatusServiceUnavailable}, 1},
+		"refused":        {&TuneError{UpstreamStatus: 458}, 1},
+		"no such stream": {&TuneError{UpstreamStatus: http.StatusNotFound}, 0},
+		"no answer":      {errors.New("connection refused"), 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				s := &Service{
+					ctx: ctx, o: Options{Now: time.Now, Logger: slog.New(slog.DiscardHandler)},
+					inputRelay: inputRelay{
+						host: "unused.test", grants: make(map[[32]byte]*inputGrant), bySess: make(map[*session]*inputGrant),
+					},
+				}
+				s.history.s = s
+				primary := StreamSource{ID: "primary", URL: "http://provider.test/primary.ts", Enabled: true}
+				backup := StreamSource{ID: "backup", URL: "http://provider.test/backup.ts", Enabled: true}
+				ss := &session{}
+				g := &inputGrant{ctx: ctx}
+				s.inputRelay.health.Store(ss, g)
+				_ = s.inputRelay.door.enter(ctx, openingKey("channel", backup.ID))
+				s.inputRelay.door.failed(openingKey("channel", backup.ID), tc.why)
+				var left atomic.Int32
+				p := &providerBroadcastPlanner{
+					s: s, channel: Channel{ID: "channel", StreamSources: []StreamSource{primary, backup}}, firstAired: true,
+					ladder: newSteadyLadder(), format: transcode.RawFormat{FPSNum: 30, FPSDen: 1}, retry: func() { left.Add(1) },
+					runner: &broadcastFakeRunner{decoder: func(context.Context, transcode.DecoderRequest) (transcode.Decoder, error) {
+						return &standbyTestDecoder{closed: true}, nil
+					}},
+				}
+				defer func() {
+					cancel()
+					synctest.Wait()
+				}()
+				silent := func() {
+					decoder := &providerBroadcastDecoder{planner: p}
+					decoder.decodedAt.Store(time.Now().UnixNano())
+					p.mu.Lock()
+					p.attempt = &steadyAttempt{src: primary, link: &steadyLink{ss: ss}, decoder: decoder}
+					p.mu.Unlock()
+					for age := 2250 * time.Millisecond; age <= 10*time.Second; age += 250 * time.Millisecond {
+						g.snap.Store(&healthSnap{h: UpstreamHealth{Kind: "ts", Stalled: true, LiveSocket: true, DataAge: age}})
+						time.Sleep(250 * time.Millisecond)
+						synctest.Wait()
+					}
+				}
+				go p.watchStandby(ctx)
+				silent()
+				if left.Load() != tc.left {
+					t.Fatalf("left %d times, want %d", left.Load(), tc.left)
+				}
+				if tc.left == 0 {
+					return
+				}
+				p.mu.Lock()
+				p.attempt = &steadyAttempt{src: backup, link: &steadyLink{ss: &session{}}, decoder: &providerBroadcastDecoder{planner: p}}
+				p.mu.Unlock()
+				p.failed(errors.New("refused"))
+				if p.ladder.next != primary.ID {
+					t.Fatalf("goes on with %q", p.ladder.next)
+				}
+
+				// Refused as well: the place is not free yet, and it is the
+				// backup's turn as long as the ladder says.
+				p.mu.Lock()
+				p.attempt = &steadyAttempt{src: primary, link: &steadyLink{ss: ss}, decoder: &providerBroadcastDecoder{planner: p}}
+				p.mu.Unlock()
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if left.Load() != tc.left {
+					t.Fatal("given up without an answer")
+				}
+				_ = s.inputRelay.door.enter(ctx, openingKey("channel", primary.ID))
+				s.inputRelay.door.failed(openingKey("channel", primary.ID), tc.why)
+				time.Sleep(250 * time.Millisecond)
+				synctest.Wait()
+				if left.Load() != tc.left+1 || p.ladder.next != backup.ID {
+					t.Fatalf("goes on with %q while the place is taken", p.ladder.next)
+				}
+				p.mu.Lock()
+				p.attempt = &steadyAttempt{src: backup, link: &steadyLink{ss: &session{}}, decoder: &providerBroadcastDecoder{planner: p}}
+				p.mu.Unlock()
+				p.failed(errors.New("refused"))
+				if p.ladder.next != backup.ID {
+					t.Fatalf("a good backup gets one try only, then %q", p.ladder.next)
+				}
+
+				silent()
+				if left.Load() != tc.left+1 {
+					t.Fatal("left again for a backup that showed nothing")
+				}
+			})
+		})
+	}
 }

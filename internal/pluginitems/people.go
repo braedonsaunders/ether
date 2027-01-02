@@ -122,7 +122,7 @@ func (s *Service) SearchPeople(ctx context.Context, libraryID core.LibraryID, po
 	}
 	out := make([]PersonMatch, 0, len(cands))
 	for _, c := range cands {
-		pm, ok, err := s.loadPersonMatch(ctx, rec, policy, pFields, c.id, c.name, c.count, loadItems, itemLimit > 0, nil)
+		pm, ok, err := s.loadPersonMatch(ctx, rec, policy, pFields, c.id, c.name, c.count, loadItems, itemLimit > 0, nil, c.scope)
 		if err != nil {
 			return nil, err
 		}
@@ -137,20 +137,16 @@ type pluginPersonSearchCandidate struct {
 	id    int64
 	name  string
 	count int
+	scope string
 }
 
 func (s *Service) searchPeopleCandidates(ctx context.Context, libraryID core.LibraryID, policy *libraryfilter.Filter,
 	query string, tokens, pFields []string, personLimit int,
 ) ([]pluginPersonSearchCandidate, error) {
-	var libTally libraryTallyState
-	var err error
-	if policy.Passive() {
-		libTally, err = s.libraryTally(ctx, libraryID)
-		if err != nil {
-			return nil, err
-		}
+	libTally, scope, err := s.peopleListing(ctx, libraryID, policy, len(tokens) == 0)
+	if err != nil {
+		return nil, err
 	}
-
 	exactNorm := strings.Join(tokens, " ")
 	fetchCap := max(personLimit*4, 100)
 	usedPersonTally := policy.Passive() && libTally.active
@@ -175,6 +171,7 @@ func (s *Service) searchPeopleCandidates(ctx context.Context, libraryID core.Lib
 			if err := rows.Scan(&c.id, &c.name, &c.count); err != nil {
 				return err
 			}
+			c.scope = scope
 			if personWordPrefixMatch(c.name, tokens) {
 				cands = append(cands, c)
 			}
@@ -188,15 +185,9 @@ func (s *Service) searchPeopleCandidates(ctx context.Context, libraryID core.Lib
 		if libTally.libTotal == 0 {
 			return nil, nil
 		}
-		placeholders := make([]string, len(pFields))
-		args := make([]any, 0, 4+len(pFields)+len(tokens))
-		args = append(args, int64(libraryID))
-		for i, fk := range pFields {
-			placeholders[i] = "?"
-			args = append(args, fk)
-		}
+		args := peopleArgs(pFields, int64(libraryID))
 		var where strings.Builder
-		where.WriteString(`library_id = ? AND level = '' AND field IN (` + strings.Join(placeholders, ",") + `)`)
+		where.WriteString(`library_id = ? AND level = '' AND field IN (` + store.Placeholders(len(pFields)) + `)`)
 		for _, tok := range tokens {
 			where.WriteString(` AND label_lower LIKE ? ESCAPE '\'`)
 			args = append(args, "%"+escapeLike(tok)+"%")
@@ -225,16 +216,11 @@ ORDER BY
 LIMIT ?`, args...)
 		}
 	} else {
-		placeholders := make([]string, len(pFields))
-		args := make([]any, 0, 2+len(pFields)+len(tokens))
-		args = append(args, int64(libraryID))
-		for i, fk := range pFields {
-			placeholders[i] = "?"
-			args = append(args, fk)
-		}
+		args := peopleArgs(pFields, int64(libraryID))
 
 		var where strings.Builder
-		where.WriteString(`i.library_id = ? AND f.field IN (` + strings.Join(placeholders, ",") + `) AND f.v_int <> 0 AND f.v_int > 0 AND f.v_text <> ''`)
+		where.WriteString(`i.library_id = ? AND f.field IN (` + store.Placeholders(len(pFields)) + `) AND f.v_int <> 0 AND f.v_int > 0 AND f.v_text <> ''`)
+		where.WriteString(scope)
 		d := store.DialectOf(s.db)
 		unicodeQuery := d == store.Postgres && !store.IsASCII(query)
 		exact := store.FoldEqSQL(d, "MIN(f.v_text)", exactNorm)
@@ -300,15 +286,8 @@ LIMIT ?`, qArgs...)
 	}
 
 	if usedPersonTally && len(pFields) > 1 {
-		fph := make([]string, len(pFields))
-		pph := make([]string, len(cands))
-		cArgs := make([]any, 0, len(pFields)+len(cands)+1)
-		for i, fk := range pFields {
-			fph[i] = "?"
-			cArgs = append(cArgs, fk)
-		}
-		for i, c := range cands {
-			pph[i] = "?"
+		cArgs := peopleArgs(pFields)
+		for _, c := range cands {
 			cArgs = append(cArgs, c.id)
 		}
 		cArgs = append(cArgs, int64(libraryID))
@@ -316,7 +295,7 @@ LIMIT ?`, qArgs...)
 SELECT f.v_int, COUNT(DISTINCT f.item_ref)
 FROM plugin_item_fields f
 JOIN plugin_items i ON i.item_ref = f.item_ref
-WHERE f.field IN (`+strings.Join(fph, ",")+`) AND f.v_int <> 0 AND f.v_int IN (`+strings.Join(pph, ",")+`) AND `+s.fieldDrivenLibCheck()+`
+WHERE f.field IN (`+store.Placeholders(len(pFields))+`) AND f.v_int <> 0 AND f.v_int IN (`+store.Placeholders(len(cands))+`) AND `+s.fieldDrivenLibCheck()+`
 GROUP BY f.v_int`, cArgs...); cErr == nil {
 			exact := make(map[int64]int, len(cands))
 			for cRows.Next() {
@@ -369,17 +348,11 @@ func (s *Service) PersonByID(ctx context.Context, libraryID core.LibraryID, poli
 			if libTally.libTotal == 0 {
 				return PersonMatch{}, false, nil
 			}
-			placeholders := make([]string, len(pFields))
-			tArgs := make([]any, 0, 2+len(pFields))
-			tArgs = append(tArgs, int64(libraryID), personID)
-			for i, fk := range pFields {
-				placeholders[i] = "?"
-				tArgs = append(tArgs, fk)
-			}
+			tArgs := peopleArgs(pFields, int64(libraryID), personID)
 			rows, qErr := s.db.QueryContext(ctx, `
 SELECT field, label, cnt
 FROM plugin_item_person_tally
-WHERE library_id = ? AND level = '' AND v_int = ? AND field IN (`+strings.Join(placeholders, ",")+`)
+WHERE library_id = ? AND level = '' AND v_int = ? AND field IN (`+store.Placeholders(len(pFields))+`)
 ORDER BY field ASC`, tArgs...)
 			if qErr != nil {
 				return PersonMatch{}, false, qErr
@@ -436,19 +409,13 @@ WHERE `+s.fieldDrivenLibCheck()+` AND f.v_int = ? AND f.v_int <> 0 AND f.field I
 			if totalCount <= 0 {
 				return PersonMatch{}, false, nil
 			}
-			return s.loadPersonMatch(ctx, rec, policy, matchedFields, personID, name, totalCount, loadItems, itemLimit > 0, roles)
+			return s.loadPersonMatch(ctx, rec, policy, matchedFields, personID, name, totalCount, loadItems, itemLimit > 0, roles, "")
 		}
 	}
 
-	placeholders := make([]string, len(pFields))
-	args := make([]any, 0, 2+len(pFields))
-	args = append(args, int64(libraryID), personID)
-	for i, fk := range pFields {
-		placeholders[i] = "?"
-		args = append(args, fk)
-	}
+	args := peopleArgs(pFields, int64(libraryID), personID)
 	var where strings.Builder
-	where.WriteString(s.fieldDrivenLibCheck() + ` AND f.v_int = ? AND f.v_int <> 0 AND f.field IN (` + strings.Join(placeholders, ",") + `)`)
+	where.WriteString(s.fieldDrivenLibCheck() + ` AND f.v_int = ? AND f.v_int <> 0 AND f.field IN (` + store.Placeholders(len(pFields)) + `)`)
 	if err := s.appendVisibility(ctx, &where, &args, libraryID, policy, false); err != nil {
 		return PersonMatch{}, false, err
 	}
@@ -464,27 +431,22 @@ WHERE `+where.String(), args...).Scan(&name, &count)
 		return PersonMatch{}, false, err
 	}
 
-	return s.loadPersonMatch(ctx, rec, policy, pFields, personID, name, count, loadItems, itemLimit > 0, nil)
+	return s.loadPersonMatch(ctx, rec, policy, pFields, personID, name, count, loadItems, itemLimit > 0, nil, "")
 }
 
-func (s *Service) loadPersonMatch(ctx context.Context, rec KindRecord, policy *libraryfilter.Filter, pFields []string, personID int64, fallbackName string, totalCount, loadLimit int, keepItems bool, precomputedRoles map[string]int) (PersonMatch, bool, error) {
+func (s *Service) loadPersonMatch(ctx context.Context, rec KindRecord, policy *libraryfilter.Filter, pFields []string, personID int64, fallbackName string, totalCount, loadLimit int, keepItems bool, precomputedRoles map[string]int, scope string) (PersonMatch, bool, error) {
 	if loadLimit <= 0 {
 		loadLimit = 20
 	}
 	if loadLimit > MaxBrowseLimit {
 		loadLimit = MaxBrowseLimit
 	}
-	placeholders := make([]string, len(pFields))
-	args := make([]any, 0, 3+len(pFields))
-	args = append(args, int64(rec.LibraryID))
-	for i, fk := range pFields {
-		placeholders[i] = "?"
-		args = append(args, fk)
-	}
+	args := peopleArgs(pFields, int64(rec.LibraryID))
 	args = append(args, personID)
 
 	var where strings.Builder
-	where.WriteString(s.fieldDrivenLibCheck() + ` AND i.item_ref IN (SELECT pf.item_ref FROM plugin_item_fields pf WHERE pf.field IN (` + strings.Join(placeholders, ",") + `) AND pf.v_int <> 0 AND pf.v_int = ?)`)
+	where.WriteString(s.fieldDrivenLibCheck() + ` AND i.item_ref IN (SELECT pf.item_ref FROM plugin_item_fields pf WHERE pf.field IN (` + store.Placeholders(len(pFields)) + `) AND pf.v_int <> 0 AND pf.v_int = ?)`)
+	where.WriteString(scope)
 	if err := s.appendVisibility(ctx, &where, &args, rec.LibraryID, policy, false); err != nil {
 		return PersonMatch{}, false, err
 	}
@@ -507,12 +469,9 @@ LIMIT ?`
 	if roles == nil {
 		roles = map[string]int{}
 		var roleWhere strings.Builder
-		roleArgs := make([]any, 0, 2+len(pFields))
-		roleArgs = append(roleArgs, int64(rec.LibraryID), personID)
-		for _, fk := range pFields {
-			roleArgs = append(roleArgs, fk)
-		}
-		roleWhere.WriteString(s.fieldDrivenLibCheck() + ` AND f.v_int = ? AND f.v_int <> 0 AND f.field IN (` + strings.Join(placeholders, ",") + `)`)
+		roleArgs := peopleArgs(pFields, int64(rec.LibraryID), personID)
+		roleWhere.WriteString(s.fieldDrivenLibCheck() + ` AND f.v_int = ? AND f.v_int <> 0 AND f.field IN (` + store.Placeholders(len(pFields)) + `)`)
+		roleWhere.WriteString(scope)
 		if s.appendVisibility(ctx, &roleWhere, &roleArgs, rec.LibraryID, policy, false) == nil {
 			roleRows, err := s.db.QueryContext(ctx, `
 SELECT f.field, COUNT(DISTINCT f.item_ref)
@@ -580,19 +539,10 @@ func (s *Service) FindPersonID(ctx context.Context, libraryID core.LibraryID, po
 	if len(pFields) == 0 {
 		return 0, false, nil
 	}
-	placeholders := make([]string, len(pFields))
-	args := make([]any, 0, 1+len(pFields))
-	args = append(args, int64(libraryID))
-	for i, fk := range pFields {
-		placeholders[i] = "?"
-		args = append(args, fk)
-	}
-	var libTally libraryTallyState
-	if policy.Passive() {
-		libTally, err = s.libraryTally(ctx, libraryID)
-		if err != nil {
-			return 0, false, err
-		}
+	args := peopleArgs(pFields, int64(libraryID))
+	libTally, scope, err := s.peopleListing(ctx, libraryID, policy, true)
+	if err != nil {
+		return 0, false, err
 	}
 	var rows *sql.Rows
 	if policy.Passive() && libTally.active {
@@ -611,12 +561,13 @@ WHERE library_id = ? AND level = '' AND field = ?`, int64(libraryID), pFields[0]
 			rows, err = s.db.QueryContext(ctx, `
 SELECT v_int, MIN(label)
 FROM plugin_item_person_tally
-WHERE library_id = ? AND level = '' AND field IN (`+strings.Join(placeholders, ",")+`)
+WHERE library_id = ? AND level = '' AND field IN (`+store.Placeholders(len(pFields))+`)
 GROUP BY v_int`, args...)
 		}
 	} else {
 		var where strings.Builder
-		where.WriteString(`i.library_id = ? AND f.field IN (` + strings.Join(placeholders, ",") + `) AND f.v_int <> 0 AND f.v_int > 0`)
+		where.WriteString(`i.library_id = ? AND f.field IN (` + store.Placeholders(len(pFields)) + `) AND f.v_int <> 0 AND f.v_int > 0`)
+		where.WriteString(scope)
 		if err := s.appendVisibility(ctx, &where, &args, libraryID, policy, false); err != nil {
 			return 0, false, err
 		}
@@ -642,4 +593,23 @@ GROUP BY f.v_int`, args...)
 		}
 	}
 	return 0, false, rows.Err()
+}
+
+func (s *Service) peopleListing(ctx context.Context, id core.LibraryID, policy *libraryfilter.Filter, listing bool) (t libraryTallyState, scope string, err error) {
+	if listing {
+		if own, e := s.own(ctx, id); own || e != nil {
+			return t, " AND i.item_ref IN (" + keptRefs + ")", e
+		}
+	}
+	if policy.Passive() {
+		t, err = s.libraryTally(ctx, id)
+	}
+	return
+}
+
+func peopleArgs(fields []string, args ...any) []any {
+	for _, field := range fields {
+		args = append(args, field)
+	}
+	return args
 }

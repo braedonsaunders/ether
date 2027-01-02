@@ -16,7 +16,7 @@ import (
 func TestOpenAfterListingReusesHeaders(t *testing.T) {
 	a := postReuseAlbum(t, "album", "")
 	e := newTestEngine(t, a.f, nil, Options{})
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
 	a.f.resetCounts()

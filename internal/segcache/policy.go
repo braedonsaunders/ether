@@ -170,7 +170,7 @@ func (c *Cache) RecordProvenance(p core.CacheProvenance) {
 
 // Sweep expires idle releases, retaining live streams and owner/resume pins.
 // Dropping entries and choosing victims happen under the index lock; unlinking
-// uses the same striped locks as budget eviction, so concurrent Puts survive.
+// uses the same segment locks as budget eviction, so concurrent Puts survive.
 func (c *Cache) queueExperience(dir string, body []byte) {
 	if c.expCond == nil {
 		if err := os.MkdirAll(dir, 0755); err != nil {
@@ -275,6 +275,10 @@ func (c *Cache) SweepContext(ctx context.Context) error {
 			continue
 		}
 		for _, e := range r.segs {
+			// A preview alone leaves the release's last use unset.
+			if e.preview && c.policy.Mode != "off" && now.Sub(time.Unix(0, e.lastUsed)) < c.policy.Retention {
+				continue
+			}
 			c.metrics.EvictedBytes += e.size
 			c.dropLocked(e)
 			victims = append(victims, e)

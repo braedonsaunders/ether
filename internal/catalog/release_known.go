@@ -15,6 +15,16 @@ import (
 // the no-episode series fallback must use this same predicate.
 const knownReleaseSQL = `release_known=1`
 
+// knownAfterSQL asks alias for a known release, for a question that also asks
+// for one after the date. The column is computed from the whole row; a date
+// after zero says the same from the index alone.
+func (c *Catalog) knownAfterSQL(alias string, date int64) string {
+	if date > 0 && store.DialectOf(c.db) == store.SQLite {
+		return ""
+	}
+	return alias + ".release_known=1 AND "
+}
+
 // indexedBy pins a SQLite query to an index. PostgreSQL has no INDEXED BY
 // clause.
 // A zero-value Catalog is used by SQLite migration and restore callbacks,

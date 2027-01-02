@@ -17,6 +17,7 @@ type Device struct {
 	Version    string
 	Platform   string
 	DeviceName string
+	Model      string // hardware model, e.g. "AppleTV5,3"
 	Language   string
 }
 

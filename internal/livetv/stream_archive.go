@@ -52,6 +52,28 @@ func (ch Channel) archiveForInput(src StreamSource) *streamArchive {
 	return nil
 }
 
+// archiveOnly is the input for the channel's own archive when no enabled input has one
+// (ArchiveDays).
+func (ch Channel) archiveOnly() (StreamSource, bool) {
+	if ch.Archive == nil {
+		return StreamSource{}, false
+	}
+	own := StreamSource{ID: stableID(ch.ID, "playlist"), URL: ch.StreamURL}
+	for _, input := range ch.StreamSources {
+		if input.Enabled && ch.archiveForInput(input).days() > 0 {
+			return StreamSource{}, false
+		}
+		if input.ID == stableID(ch.ID, "playlist") || input.ID == stableID(ch.ID, "primary") {
+			own = input
+		}
+	}
+	own.Enabled = true
+	if own.archive == nil {
+		own.setArchive(ch.nativeArchive(""))
+	}
+	return own, true
+}
+
 type storedStreamSource struct {
 	StreamSource
 	Archive *streamArchive `json:"archive,omitempty"`

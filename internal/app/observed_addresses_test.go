@@ -23,6 +23,11 @@ func TestObservedAddressesRecordDedupBoundAndTTL(t *testing.T) {
 	reqSub.Header.Set("X-Forwarded-Host", "Jellyfin.Example.com:443")
 	tracker.recordRequest("jellyfin", reqSub, "", http.StatusOK, trusted)
 
+	// A visitor's own entry in front of the proxy's is not an address of the app.
+	reqForged := reqSub.Clone(reqSub.Context())
+	reqForged.Header.Set("X-Forwarded-Host", "evil.example.com, jellyfin.example.com")
+	tracker.recordRequest("jellyfin", reqForged, "", http.StatusOK, trusted)
+
 	// Path-based reverse proxy (strips /jellyfin and sends X-Forwarded-Prefix).
 	now = now.Add(2 * time.Minute)
 	reqPath := httptest.NewRequest(http.MethodGet, "http://10.0.0.2:8096/System/Info/Public", nil)

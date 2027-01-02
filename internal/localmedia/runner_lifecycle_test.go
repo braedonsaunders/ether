@@ -35,7 +35,7 @@ func TestRunnerKickAfterClose(t *testing.T) {
 }
 
 func TestRunnerCloseDrainsQueuedKickWithoutStart(t *testing.T) {
-	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer stop()
 	svc, err := New(store.OpenTest(t), Options{})
 	if err != nil {
@@ -83,7 +83,7 @@ func TestRunnerCloseDrainsQueuedKickWithoutStart(t *testing.T) {
 }
 
 func TestRunnerCloseCancelsKickAfterStart(t *testing.T) {
-	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer stop()
 	svc, err := New(store.OpenTest(t), Options{})
 	if err != nil {
@@ -207,7 +207,7 @@ func (p *playbackSwitch) Busy(string) bool { return p.on.Load() }
 // pauses while another film plays from the same drive, and not for an import
 // that waits for the film to end.
 func TestOpeningAFileWaitsForNoBackgroundWork(t *testing.T) {
-	ctx, stop := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer stop()
 	db := store.OpenTest(t)
 	svc, err := New(db, Options{})

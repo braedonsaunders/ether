@@ -49,7 +49,10 @@ func BenchmarkPosterBurst(b *testing.B) {
 						fixtures[client.source] = sources
 					}
 					render := func(s *Service, title int) error {
-						ctx := kitimages.WithPortraitCanvasWidth(context.Background(), client.width)
+						ctx := context.Background()
+						if client.width >= 500 { // smaller posters are painted at 500
+							ctx = kitimages.WithPortraitCanvasWidth(ctx, client.width)
+						}
 						if kind == "Ranked" {
 							_, _, err := s.RankedPoster(ctx, sources[title], title%10+1, client.width)
 							return err

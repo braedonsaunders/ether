@@ -34,34 +34,17 @@ import (
 // one the pass read: every edit, press and stop raises it. looks counts the
 // times somebody asked for a look, so one asked for during a pass is not lost,
 // and the lists written.
-const showPassStep = 34
 
-// ShowStep is the version of Keep's schema a server has to know before shows
-// are looked at beside it: one that does not lists their episodes one by one,
-// and ends a show without them. One that does not know a season's job closes it,
-// what a season has tried is lost on it. One that does not know how a season's job
-// ends without room (EndNoRoom) counts that as a try, one that does not know what a
-// title is offered from the feeds (titleFedStep) searches for it, and one that does not
-// know lists goes on with a show that has left them.
-const ShowStep = listStep
-
-func init() {
-	// keep_members is the catalogue's list as the last pass saw it, kept or not.
-	// dated: airs_at is the episode's own time, not one that later episodes set.
-	// out: it is out, whatever airs_at says (Member.Out). external_id is who it
-	// is at the provider that numbers the show, order_by, or for a row that waits
-	// for its season in a new order, at the one before (writeList).
-	//
-	// keep_show_choices is what people said of single episodes, by who they are
-	// (memberRow.who). keep_reasons.policy is what a reason of a show wants of it
-	// (showwish.go), and empty for any other.
-	store.Register("keep", showPassStep, `
-ALTER TABLE keep_titles ADD COLUMN look_at BIGINT;
-ALTER TABLE keep_titles ADD COLUMN looks INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE keep_titles ADD COLUMN narrowed TEXT NOT NULL DEFAULT '';
-ALTER TABLE keep_titles ADD COLUMN order_by TEXT NOT NULL DEFAULT '';
-ALTER TABLE keep_reasons ADD COLUMN policy TEXT NOT NULL DEFAULT '';
-CREATE INDEX keep_titles_look ON keep_titles(look_at,id) WHERE look_at IS NOT NULL;
+// keep_members is the catalogue's list as the last pass saw it, kept or not.
+// dated: airs_at is the episode's own time, not one that later episodes set.
+// out: it is out, whatever airs_at says (Member.Out). external_id is who it
+// is at the provider that numbers the show, order_by, or for a row that waits
+// for its season in a new order, at the one before (writeList).
+//
+// keep_show_choices is what people said of single episodes, by who they are
+// (memberRow.who). keep_reasons.policy is what a reason of a show wants of it
+// (showwish.go), and empty for any other.
+const showPassTables = `
 CREATE TABLE keep_members(
  show_id INTEGER NOT NULL REFERENCES keep_titles(id) ON DELETE CASCADE,
  title_key INTEGER NOT NULL,
@@ -80,8 +63,7 @@ CREATE TABLE keep_show_choices(
  choice TEXT NOT NULL,
  PRIMARY KEY(show_id,episode)
 );
-`)
-}
+`
 
 const (
 	// showPage is the most episodes a page keeps or lets go, membersPage the
@@ -367,7 +349,7 @@ func listedID(e core.ListedEpisode, order core.EpisodeOrder) string {
 
 // findShow is readShow for the show with a key, the zero value if there is none.
 func (s *Store) findShow(ctx context.Context, key core.RatingKey) (showRow, error) {
-	if ok, err := s.applied(ctx, "keep", showPassStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return showRow{}, err
 	}
 	k, err := s.Find(ctx, key, ScopeShow, AutoSlot)
@@ -638,7 +620,7 @@ func (s *Store) reconcileShow(ctx context.Context, id int64, read *showRow, epis
 			if err := st.writeList(ctx, sh, p); err != nil || !p.renumbers(sh, stored) {
 				return true, err
 			}
-			return true, st.startOver(ctx, sh.key, now, false)
+			return true, st.startOver(ctx, sh.key, now, false, nil)
 		}); err != nil {
 			return used, false, err
 		}
@@ -1016,7 +998,7 @@ func (s *Store) takeProfile(ctx context.Context, sh showRow, ids []int64) error 
 	if err != nil || len(given) == 0 {
 		return err
 	}
-	if ok, err := s.applied(ctx, "keep", versionIndexStep); err != nil {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil {
 		return err
 	} else if !ok { // there is only the one
 		if err := s.giveProfile(ctx, given, sh.profile); err != nil {
@@ -1045,7 +1027,7 @@ func (s *Store) lookAt(ctx context.Context, where string, args ...any) error {
 	asked := false
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		st := s.WithTx(tx)
-		if ok, err := st.applied(ctx, "keep", showPassStep); err != nil || !ok {
+		if ok, err := st.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 			return err
 		}
 		at, err := st.DatabaseTime(ctx)
@@ -1072,7 +1054,7 @@ const (
 // DueShows are up to n kept shows whose time to be looked at has come, the
 // longest due first.
 func (s *Store) DueShows(ctx context.Context, n int) ([]int64, error) {
-	if ok, err := s.applied(ctx, "keep", everHeldStep, showReasonsStep, showPassStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return nil, err
 	}
 	at, err := s.DatabaseTime(ctx)
@@ -1084,7 +1066,7 @@ func (s *Store) DueShows(ctx context.Context, n int) ([]int64, error) {
 
 // NextShowLook is when the first kept show is to be looked at; zero for none.
 func (s *Store) NextShowLook(ctx context.Context) (time.Time, error) {
-	if ok, err := s.applied(ctx, "keep", everHeldStep, showReasonsStep, showPassStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return time.Time{}, err
 	}
 	var at int64
@@ -1098,7 +1080,7 @@ func (s *Store) NextShowLook(ctx context.Context) (time.Time, error) {
 // LostShows are the shows that episodes are kept for and that are gone: a
 // server of an older version ends a show without them.
 func (s *Store) LostShows(ctx context.Context) ([]int64, error) {
-	if ok, err := s.applied(ctx, "keep", everHeldStep, showReasonsStep, showPassStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return nil, err
 	}
 	lost := map[int64]bool{}

@@ -154,3 +154,28 @@ func TestHungBodyStatusTripsBreakerAtDefaultTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestOddBodyTextKeepsProviderAvailable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, body, _ := strings.Cut(pipelineReply(t, "movie"), "\r\n")
+		var active atomic.Int32
+		dial := stallTestDial(&active, func(string) string {
+			return "222 0 body follows <cached> contact news@provider.test\r\n" + body
+		})
+		f := newFetcher(t, []config.UsenetProvider{stallTestProvider("p", false)}, Options{
+			DialContext: dial, KeepAlive: -1, Retries: -1,
+		})
+		start := time.Now()
+		got := 0
+		for i := range 12 {
+			data, err := f.Body(t.Context(), string(rune('a'+i))+"@test", nil, core.PriorityLive)
+			if err == nil && string(data) == "movie" {
+				got++
+			}
+		}
+		st := statsFor(f, "p")
+		if got != 12 || st.State != StateOK || st.Dials != 1 || time.Since(start) != 0 {
+			t.Fatalf("%d/12 articles, state %s, %d dials, waited %v", got, st.State, st.Dials, time.Since(start))
+		}
+	})
+}

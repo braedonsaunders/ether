@@ -511,13 +511,12 @@ func TestAutoBackupsFailoverKeepsRenditionAndLogsChannelNumbers(t *testing.T) {
 	}
 
 	planner := &providerBroadcastPlanner{
-		s:          s,
-		channel:    ch2113,
-		format:     shape.format,
-		runner:     runner,
-		ladder:     newSteadyLadder(),
-		guideFrom:  now.Add(-time.Minute),
-		guideUntil: now.Add(time.Hour),
+		s:         s,
+		channel:   ch2113,
+		format:    shape.format,
+		runner:    runner,
+		ladder:    newSteadyLadder(),
+		guideFrom: now.Add(-time.Minute),
 	}
 
 	dec1, rel1, err := planner.open(ctx)
@@ -852,13 +851,12 @@ func TestAutoBackupsFailoverUsesParallelReplacementRace(t *testing.T) {
 
 			now := time.Now()
 			planner := &providerBroadcastPlanner{
-				s:          s,
-				channel:    ch2113,
-				format:     format,
-				runner:     runner,
-				ladder:     newSteadyLadder(),
-				guideFrom:  now.Add(-time.Minute),
-				guideUntil: now.Add(time.Hour),
+				s:         s,
+				channel:   ch2113,
+				format:    format,
+				runner:    runner,
+				ladder:    newSteadyLadder(),
+				guideFrom: now.Add(-time.Minute),
 			}
 			b, err := newBroadcast(ctx, runner, planner, format)
 			if err != nil {

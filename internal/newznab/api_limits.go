@@ -80,6 +80,10 @@ func noteSearchMiss(ctx context.Context, err error) {
 		core.NoteSearchGap(ctx, gap.until)
 		return
 	}
+	if errors.Is(err, errSpeculativeShare) {
+		core.NoteSearchSpared(ctx)
+		return
+	}
 	core.NoteSearchIncomplete(ctx)
 }
 
@@ -414,6 +418,11 @@ const (
 // on, while unpromoted speculative work never escapes into playback.
 func usagePurpose(ctx context.Context) string {
 	p := core.IndexerPurpose(ctx)
+	// A title prepared ahead counts toward the share it was allowed from,
+	// until a Play takes the work over.
+	if a := core.PreparationAllowanceFrom(ctx); a != nil && p != core.IndexerPurposeCaps && !core.SpeculativePromoted(ctx) && !core.ExplicitPlay(ctx) {
+		return a.Purpose()
+	}
 	// A detached refill with no viewer waiting must never spend the
 	// viewer's detail allowance, even if its caller retained that tag.
 	if p == core.IndexerPurposeDetail && core.IsUnattendedSearch(ctx) {
@@ -471,4 +480,67 @@ func (c *Client) speculativeRoom(ctx context.Context, kind string) error {
 		return fmt.Errorf("indexer %q %s %s share: %w: %w: %w", c.Name(), label, kind, errLocalBudget, errSpeculativeShare, core.ErrBudgetExhausted)
 	}
 	return nil
+}
+
+// Requests to an indexer that nobody waits for end at these numbers a day, whatever the
+// owner allows it: a fault in a list or a job must never go on asking for ever. The
+// pages of its feed have dailyFeedLimit. What a viewer or the owner asks for counts in
+// none of them, and an indexer whose own limit leaves less keeps that.
+const (
+	// maxDailyKeepHits lets every kept title have its search a day in a very large
+	// library.
+	maxDailyKeepHits = 5000
+	// maxDailyWarmupHits is for what is prepared ahead, such as the next episode for
+	// somebody who is watching. Each title has one search, and the checks can't use
+	// them up.
+	maxDailyWarmupHits = 5000
+	// maxDailyBackgroundHits is for everything else: the searches of the
+	// availability checks and what nobody has named.
+	maxDailyBackgroundHits = 1000
+)
+
+// backgroundRoom refuses a request that nobody waits for once the day's number of them
+// is reached. Like speculativeRoom it reads the stored count, so a restart doesn't begin
+// anew, and requests under way at once can go over it by their own number.
+func (c *Client) backgroundRoom(ctx context.Context, kind string) error {
+	if kind != "hit" || c.db == nil || !backgroundSearch(ctx) || keepFlight(ctx) {
+		return nil
+	}
+	if _, _, caps := capsRequest(ctx); caps {
+		return nil
+	}
+	purpose, other, most := usagePurpose(ctx), core.IndexerPurposeAvailability, maxDailyBackgroundHits
+	switch purpose {
+	case core.IndexerPurposeWarmup:
+		other, most = purpose, maxDailyWarmupHits
+	case core.IndexerPurposeFeed, core.IndexerPurposeDetail, core.IndexerPurposePlayback, core.IndexerPurposeConsole, core.IndexerPurposeTest:
+		return nil
+	}
+	var used int
+	if err := c.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(hits),0) FROM newznab_usage WHERE indexer_id=? AND day=? AND purpose IN (?,?)`,
+		c.indexerID(), c.today(), other, purpose).Scan(&used); err != nil {
+		return err
+	}
+	if used < most {
+		return nil
+	}
+	c.noteBackgroundEnd(c.today(), other, used, most)
+	return fmt.Errorf("indexer %q background %s limit: %w: %w: %w", c.Name(), kind, errLocalBudget, errSpeculativeShare, core.ErrBudgetExhausted)
+}
+
+// noteBackgroundEnd says once a day in the log that an indexer isn't asked any more by
+// work of a kind.
+func (c *Client) noteBackgroundEnd(day, work string, used, limit int) {
+	key := "end:" + work
+	c.budgetEventMu.Lock()
+	if c.budgetExhaustDay == nil {
+		c.budgetExhaustDay = map[string]string{}
+	}
+	told := c.budgetExhaustDay[key] == day
+	c.budgetExhaustDay[key] = day
+	c.budgetEventMu.Unlock()
+	if !told {
+		c.logger().Warn("an indexer had its requests for the day from work nobody waits for; it is asked again tomorrow, and playback goes on",
+			"indexer", logredact.IndexerRef(c.indexerID()), "work", work, "used", used, "limit", limit)
+	}
 }

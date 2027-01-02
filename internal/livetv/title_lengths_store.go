@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -282,7 +283,7 @@ func lengthsChanged(ctx context.Context, tx *sql.Tx) error {
 
 // endlessLoop is the list of a channel that plays it over and over from its
 // epoch, as weeklySchedule does.
-func endlessLoop(c Channel) (ordered []Item, epoch time.Time, ok bool) {
+func endlessLoop(c Channel) (ordered []*Item, epoch time.Time, ok bool) {
 	if len(c.Blocks) > 0 || !epochCalendar(c) || c.Look != nil && c.Look.Placement == "insert" || len(c.Items) == 0 {
 		return nil, time.Time{}, false
 	}
@@ -290,11 +291,11 @@ func endlessLoop(c Channel) (ordered []Item, epoch time.Time, ok bool) {
 	if epoch.IsZero() {
 		epoch = time.Unix(0, 0).UTC()
 	}
-	return segment{shuffle: c.Shuffle}.order(c.Items, nil, c.Seed, 0), epoch, true
+	return segment{shuffle: c.Shuffle}.order(refsOf(c.Items), nil, c.Seed, 0), epoch, true
 }
 
 // loopFrom is the first title of an endless loop that starts at or after a moment.
-func (l *titleLengths) loopFrom(ordered []Item, epoch, at time.Time) (time.Time, int) {
+func (l *titleLengths) loopFrom(ordered []*Item, epoch, at time.Time) (time.Time, int) {
 	cursor, next := l.loopStart(ordered, epoch, at)
 	walkLoop(l, ordered, cursor, next, at, func(item Item, start time.Time, index int) (time.Time, bool) {
 		cursor, next = start, index
@@ -337,8 +338,13 @@ func (s *Service) titleFacts(ctx context.Context) (map[core.RatingKey]titleFact,
 		}
 		fact := out[core.RatingKey(key)]
 		if d := time.Duration(length) * time.Millisecond; what == factRests {
+			// Older numeric notes also counted database errors and timeouts.
+			count, ok := strings.CutPrefix(note, "checked:")
+			if !ok {
+				continue
+			}
 			fact.rests = time.UnixMilli(length)
-			fact.failed, _ = strconv.Atoi(note)
+			fact.failed, _ = strconv.Atoi(count)
 		} else if what == factVoice {
 			fact.voice, fact.copy = d, note
 		} else {
@@ -398,7 +404,7 @@ func (s *Service) restTitle(ctx context.Context, known map[core.RatingKey]titleF
 	known[key] = fact
 	_, err := s.o.DB.ExecContext(ctx, `INSERT INTO livetv_title_lengths(channel_id,title_key,from_ms,length_ms,note) VALUES('',?,?,?,?)
 		ON CONFLICT(channel_id,title_key,from_ms) DO UPDATE SET length_ms=excluded.length_ms,note=excluded.note`,
-		int64(key), factRests, fact.rests.UnixMilli(), strconv.Itoa(fact.failed))
+		int64(key), factRests, fact.rests.UnixMilli(), "checked:"+strconv.Itoa(fact.failed))
 	return err
 }
 
@@ -413,8 +419,8 @@ func (s *Service) keepFacts(ctx context.Context, known, learned map[core.RatingK
 	defer tx.Rollback()
 	const put = `INSERT INTO livetv_title_lengths(channel_id,title_key,from_ms,length_ms,note) VALUES('',?,?,?,?)
 		ON CONFLICT(channel_id,title_key,from_ms) DO UPDATE SET length_ms=excluded.length_ms,note=excluded.note`
-	for key, fact := range learned {
-		note := ""
+	for _, key := range slices.Sorted(maps.Keys(learned)) { // another server may keep the same ones now
+		fact, note := learned[key], ""
 		if fact.played {
 			note = "played"
 		}

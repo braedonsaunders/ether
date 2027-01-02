@@ -51,7 +51,7 @@ func validPlexLANViewerID(id float64) bool {
 
 func (a *App) directPlexLAN(r *http.Request) bool {
 	trusted := a.trustedProxyPrefixes()
-	_, lan := identity.ClientNet(r, trusted...)
+	_, lan := clientnet.LocalClientNet(r, trusted...)
 	if !lan || identity.TrustedPeer(r, trusted...) || r.URL.IsAbs() ||
 		!sameOriginRequest(r) || strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
 		return false

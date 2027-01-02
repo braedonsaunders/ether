@@ -186,8 +186,8 @@ func (f SettingsField) validateValue(v any) error {
 		if !ok || strings.TrimSpace(urlVal) == "" {
 			return fmt.Errorf("invalid %s", f.Key)
 		}
-		w, okW := schemaInt(m["width"])
-		h, okH := schemaInt(m["height"])
+		w, okW := SchemaInt(m["width"])
+		h, okH := SchemaInt(m["height"])
 		if !okW || !okH || w < 1 || w > 1024 || h < 1 || h > 256 {
 			return fmt.Errorf("invalid %s", f.Key)
 		}
@@ -213,8 +213,8 @@ func (f SettingsField) validateValue(v any) error {
 		if !ok || strings.TrimSpace(urlVal) == "" {
 			return fmt.Errorf("invalid %s", f.Key)
 		}
-		w, okW := schemaInt(m["width"])
-		h, okH := schemaInt(m["height"])
+		w, okW := SchemaInt(m["width"])
+		h, okH := SchemaInt(m["height"])
 		if !okW || !okH || w < 1 || w > 1024 || h < 1 || h > 1024 || w != h {
 			return fmt.Errorf("invalid %s", f.Key)
 		}
@@ -240,7 +240,8 @@ func (f SettingsField) validateValue(v any) error {
 	return nil
 }
 
-func schemaInt(v any) (int, bool) {
+// SchemaInt reads an integer from a setting or its JSON representation.
+func SchemaInt(v any) (int, bool) {
 	switch n := v.(type) {
 	case int:
 		return n, true

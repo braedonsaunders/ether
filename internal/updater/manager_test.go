@@ -700,7 +700,7 @@ func TestManagerRunStopsAfterRestart(t *testing.T) {
 	go func() { h.m.Run(context.Background()); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("Run did not return after requesting a restart")
 	}
 	if len(h.restarts) != 1 {

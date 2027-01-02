@@ -32,7 +32,9 @@ type Occurrence struct {
 	// Play counts this occurrence as one affected Play.
 	Play        bool
 	interrupted []InterruptedPlay
-	// attemptID identifies a single Play even when several requests fail.
+	// attemptID names one thing that happened, so that it counts once however
+	// often it is reported: a Play whose requests failed, or the loss of a
+	// server, which every server still there reports.
 	attemptID string
 	prior     *Occurrence
 	logLines  []LogLine
@@ -197,9 +199,12 @@ var rules = map[string]rule{
 	events.EventPlaybackStreamStalled: {threshold: 3, window: time.Hour, build: func(ev events.Envelope, p payload) (Occurrence, bool) {
 		dev := p.device()
 		o := Occurrence{Type: TypePlaybackStalls, Subject: deviceSubject(dev), Device: dev, Viewer: p.viewer(), Title: p.title(),
-			Detail:    p.detail("stallCount", "bufferMs", "positionMs", "stream.delivery", "stream.bitrateKbps", "network.location"),
+			Detail:    p.detail("stallCount", "bufferMs", "positionMs", "stream.delivery", "stream.bitrateKbps", "network.location", "report.readyMs", "report.sentKbps", "report.sourceProtocol"),
 			Facts:     map[string]string{"network": p.str("network.location")},
 			Correlate: []string{p.str("sessionId"), p.str("playId")}}
+		if p.str("report.readyMs") == "0" {
+			o.Detail["report.readyMs"] = "0" // nothing lay ready; unlike not known
+		}
 		o.Text = fmt.Sprintf("%s paused to buffer during %s", o.Subject.Name, titleName(o.Title))
 		return o, true
 	}},
@@ -257,8 +262,9 @@ var rules = map[string]rule{
 	}},
 	events.EventProviderAuthRejected: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
 		s := providerSubject(p)
-		o := Occurrence{Type: TypeProviderAuth, Subject: s, Detail: p.detail("kind", "statusCode", "error"), Facts: map[string]string{"kind": p.str("kind")}, Correlate: []string{s.Name, s.ID}}
-		o.Text = fmt.Sprintf("%s rejected Ether's sign-in", s.Name)
+		o := Occurrence{Type: TypeProviderAuth, Subject: s, Detail: p.detail("kind", "statusCode", "error"),
+			Facts: map[string]string{"kind": p.str("kind"), "authReason": cmp.Or(p.str("reason"), "credentials")}, Correlate: []string{s.Name, s.ID}}
+		o.Text = problemHeadline(&record{Type: o.Type, Subject: s, Facts: o.Facts}).english
 		return o, true
 	}},
 	events.EventProviderServiceOutage: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
@@ -270,7 +276,26 @@ var rules = map[string]rule{
 	events.EventIndexerRateLimited: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
 		s := indexerSubject(p)
 		until := ev.OccurredAt.Add(time.Duration(p.num("retryAfterMs")) * time.Millisecond)
-		return rateLimitOccurrence(TypeIndexerRateLimited, s, until), true
+		o := rateLimitOccurrence(TypeIndexerRateLimited, s, until)
+		// Document 500/501 says a request/download limit is reached,
+		// not that requests came too fast; the words follow the code.
+		o.Facts["documentCode"] = strconv.FormatInt(int64(p.num("documentCode")), 10)
+		o.Detail = p.detail("documentCode", "statusCode")
+		if code := p.num("documentCode"); code == 500 || code == 501 {
+			o.Text = s.Name + " ran out of its allowance"
+		}
+		return o, true
+	}},
+	events.EventIndexerAccountRefused: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
+		s := indexerSubject(p)
+		words := p.str("message")
+		o := Occurrence{Type: TypeIndexerAccount, Subject: s, Detail: p.detail("code", "since", "retryAt"),
+			Facts: map[string]string{"words": words}, Correlate: []string{s.Name, s.ID}}
+		o.Text = s.Name + " refused Ether's account"
+		if words != "" {
+			o.Text += ": “" + words + "”"
+		}
+		return o, true
 	}},
 	events.EventProviderQuotaExhausted: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
 		s := providerSubject(p)
@@ -438,6 +463,7 @@ var rules = map[string]rule{
 		s := Subject{Kind: "node", ID: p.str("nodeId"), Name: cmp.Or(p.str("nodeName"), "A server")}
 		o := Occurrence{Type: TypeNodeLost, Subject: s, Detail: p.detail("lastSeenMs", "roles", "memberCount"), Correlate: []string{s.ID, s.Name}}
 		o.Text = fmt.Sprintf("%s stopped checking in", s.Name)
+		o.attemptID = ev.Meta.Incident
 		return o, true
 	}},
 	events.EventClusterDatabaseUnavailable: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
@@ -484,6 +510,10 @@ var rules = map[string]rule{
 	}},
 }
 
+func nodeRecovery(id, name string) Recovery {
+	return Recovery{TypeNodeLost, id, cmp.Or(name, "The server") + " is back"}
+}
+
 // recoveries maps recovery events to the problems they resolve.
 var recoveries = map[string]func(p payload) []Recovery{
 	events.EventSourceThrottleRecovered: func(p payload) []Recovery {
@@ -493,10 +523,19 @@ var recoveries = map[string]func(p payload) []Recovery{
 		}
 		return []Recovery{{kind, subject.ID, throttleRecoveredText}}
 	},
+	events.EventIndexerEndpointChanged: func(p payload) []Recovery {
+		s := indexerSubject(p)
+		text := s.Name + " connection settings changed"
+		return []Recovery{{TypeIndexerOutage, s.ID, text}, {TypeIndexerFailing, s.ID, text}}
+	},
 	events.EventIndexerServiceRecovered: func(p payload) []Recovery {
 		id := indexerSubject(p).ID
 		text := indexerSubject(p).Name + " is answering again"
 		return []Recovery{{TypeIndexerOutage, id, text}, {TypeIndexerFailing, id, text}}
+	},
+	events.EventIndexerAccountAccepted: func(p payload) []Recovery {
+		s := indexerSubject(p)
+		return []Recovery{{TypeIndexerAccount, s.ID, s.Name + " no longer refuses Ether's account"}}
 	},
 	events.EventProviderServiceRecovered: func(p payload) []Recovery {
 		id := providerSubject(p).ID
@@ -529,7 +568,7 @@ var recoveries = map[string]func(p payload) []Recovery{
 		return []Recovery{{TypeCacheFull, cmp.Or(p.str("cacheKind"), "cache"), "The cache has room again"}}
 	},
 	events.EventClusterNodeJoined: func(p payload) []Recovery {
-		return []Recovery{{TypeNodeLost, p.str("nodeId"), cmp.Or(p.str("nodeName"), "The server") + " is back"}}
+		return []Recovery{nodeRecovery(p.str("nodeId"), p.str("nodeName"))}
 	},
 	events.EventClusterDatabaseRecovered: func(p payload) []Recovery {
 		return []Recovery{{TypeDatabase, "database", "The shared database is reachable again"}}

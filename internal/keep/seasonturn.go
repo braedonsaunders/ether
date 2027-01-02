@@ -30,19 +30,17 @@ import (
 // decided holds only while it is the same: a lead, the start of a search and what
 // is written down ask for it with the row locked (writeSeason, sameSeason). If it
 // is not, nothing is done, and the season is looked at again.
-const seasonTurnStep = 41
-
-func init() {
-	// look_at is when to look, NULL while the season rests until something
-	// changes, or is in line for a lead or a search; waits is what it waits for
-	// (SeasonWaits*). leads, sends and reads are seasonLead, seasonSend and
-	// seasonRead, '' for none, known the titles that a look found missing and
-	// that had no copy since. misses is how many leads in a row brought no copy,
-	// rests_until until when there is none because those were too many.
-	// searched_at is when a search of the season that a source answered last
-	// ended, seen_at when a pass last found the show kept, newest_at when the
-	// newest of its missing episodes came out.
-	store.Register("keep", seasonTurnStep, `
+//
+// look_at is when to look, NULL while the season rests until something
+// changes, or is in line for a lead or a search; waits is what it waits for
+// (SeasonWaits*). leads, sends and reads are seasonLead, seasonSend and
+// seasonRead, empty for none, known the titles that a look found missing and
+// that had no copy since. misses is how many leads in a row brought no copy,
+// rests_until until when there is none because those were too many.
+// searched_at is when a search of the season that a source answered last
+// ended, seen_at when a pass last found the show kept, newest_at when the
+// newest of its missing episodes came out.
+const seasonTurnTables = `
 CREATE TABLE keep_seasons(
  show_key INTEGER NOT NULL,
  season INTEGER NOT NULL,
@@ -64,8 +62,7 @@ CREATE INDEX keep_seasons_look ON keep_seasons(look_at,show_key,season) WHERE lo
 CREATE INDEX keep_seasons_leads ON keep_seasons(show_key,season) WHERE leads<>'';
 CREATE INDEX keep_seasons_lead_line ON keep_seasons(newest_at,show_key,season) WHERE waits='lead';
 CREATE INDEX keep_seasons_search_line ON keep_seasons(newest_at,show_key,season) WHERE waits='search';
-`)
-}
+`
 
 // seasonAfter is how long a season's row stays once nobody keeps the show.
 const seasonAfter = 30 * 24 * time.Hour
@@ -213,7 +210,7 @@ func (s *Store) sameSeason(ctx context.Context, season seasonKey, marks int64) (
 
 // askSeason has a season looked at now and reports whether it has a row.
 func (s *Store) askSeason(ctx context.Context, season seasonKey, at time.Time) (bool, error) {
-	if ok, err := s.applied(ctx, "keep", seasonTurnStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return false, err
 	}
 	n, err := s.setSeasons(ctx, ``, `look_at=?,marks=marks+1`, `show_key=? AND season=?`, ms(at), season.show, season.season)
@@ -224,7 +221,7 @@ func (s *Store) askSeason(ctx context.Context, season seasonKey, at time.Time) (
 // bound to a torrent that can have others of theirs. A lost one is made up for by
 // the show's pass.
 func (s *Store) AskShow(ctx context.Context, keep int64) error {
-	if ok, err := s.applied(ctx, "keep", showReasonsStep, seasonTurnStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	var name string
@@ -268,7 +265,7 @@ func (s *Store) seasonTaken(ctx context.Context, keep int64, title core.RatingKe
 	if title.Kind() != core.KindEpisode {
 		return nil
 	}
-	if ok, err := s.applied(ctx, "keep", showReasonsStep, showPassStep, seasonStep, seasonTurnStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	shows, err := s.showsOf(ctx, keep)
@@ -425,20 +422,42 @@ const neverAskedSQL = `EXISTS(SELECT 1 FROM keep_titles s CROSS JOIN keep_member
 // something else, or the show got another order: what was read in its torrents,
 // for whom a release was nothing, and how many leads brought no copy. A release
 // that was refused stays so. With counts it also forgets what was searched for
-// its episodes. The show is locked.
-func (s *Store) startOver(ctx context.Context, show core.RatingKey, at time.Time, counts bool) error {
-	if ok, err := s.applied(ctx, "keep", seasonStep, seasonAutoStep, seasonTurnStep); err != nil || !ok {
+// its episodes. of says which seasons that is about, nil for all: what is asked for in
+// one is no reason to search another anew. The show is locked.
+func (s *Store) startOver(ctx context.Context, show core.RatingKey, at time.Time, counts bool, of func(season int) bool) error {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
-	const ofShow = `show_key=?`
+	ofShow, args := `show_key=?`, []any{show}
+	if of != nil {
+		var seasons []any
+		if err := s.each(ctx, `SELECT season FROM keep_seasons WHERE show_key=? UNION SELECT season FROM keep_season_candidates WHERE show_key=?`, func(rows *sql.Rows) error {
+			var season int
+			err := rows.Scan(&season)
+			if err == nil && of(season) {
+				seasons = append(seasons, season)
+			}
+			return err
+		}, show, show); err != nil || len(seasons) == 0 {
+			return err
+		}
+		ofShow, args = ofShow+` AND season IN (`+marks(len(seasons))+`)`, append(args, seasons...)
+	}
 	if counts {
-		if err := s.lockSearches(ctx, ofShow, show); err != nil {
+		if err := s.lockSearches(ctx, ofShow, args...); err != nil {
 			return err
 		}
-		if err := s.lockSeasonEpisodes(ctx, ofShow, show); err != nil {
+		if err := s.lockSeasonEpisodes(ctx, ofShow, args...); err != nil {
 			return err
 		}
-		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=0,searched_at=0,tries=0,tried_at=0 WHERE show_key=?`, show); err != nil {
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_season_candidates SET searches=0,searched_at=0,tries=0,tried_at=0 WHERE `+ofShow, args...); err != nil {
+			return err
+		}
+	}
+	// A filtered edit calls showChanged next, which locks all the seasons.
+	// Take those locks in order before changing even the last season alone.
+	if of != nil {
+		if err := s.lockSeasons(ctx, `show_key=?`, show); err != nil {
 			return err
 		}
 	}
@@ -450,14 +469,14 @@ func (s *Store) startOver(ctx context.Context, show core.RatingKey, at time.Time
 		if counts {
 			st.searched = time.Time{}
 		}
-	}, ofShow, show)
+	}, ofShow, args...)
 }
 
 // askMissing has every season looked at of which the show keeps an episode that
 // misses its copy (missesSQL), at the end of its pass with the show locked. Specials have
 // no season's job, and a show that has left its lists misses nothing.
 func (s *Store) askMissing(ctx context.Context, sh showRow, at time.Time) error {
-	if ok, err := s.applied(ctx, "keep", seasonTurnStep, lossStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	// All of them, for the last statement here has the others too.
@@ -480,7 +499,7 @@ SELECT CAST(? AS BIGINT),m.season,CAST(? AS BIGINT),1`+ofRowsSQL+inRowsWhere+` A
 // pruneSeasonTurns deletes the rows of shows that nobody has kept for
 // seasonAfter.
 func (s *Store) pruneSeasonTurns(ctx context.Context, now time.Time) error {
-	if ok, err := s.applied(ctx, "keep", seasonTurnStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	const unused = `seen_at<? AND NOT EXISTS(SELECT 1 FROM keep_titles k WHERE k.scope='show' AND k.title_key=keep_seasons.show_key)`

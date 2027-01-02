@@ -445,6 +445,7 @@ func init() {
 	store.RegisterAfterVersion(tallyUnairedComponent, tallyUnairedWriters, "catalog_episode_library_count", 2)
 	store.Register(tallyUnairedComponent, tallyUnairedWriters, sqliteTallyUnairedSchema())
 	store.RegisterDialect(tallyUnairedComponent, tallyUnairedWriters, store.Postgres, postgresTallyUnairedSchema())
+	store.RegisterOnlinePlace(tallyUnairedComponent, store.OnlineNext)
 	store.Register(tallyUnairedComponent, tallyUnairedBackfill, "")
 	store.RegisterSQLiteChunks(tallyUnairedComponent, tallyUnairedBackfill, markUnairedChunks(store.SQLite))
 	store.RegisterPostgresChunks(tallyUnairedComponent, tallyUnairedBackfill, markUnairedChunks(store.Postgres))

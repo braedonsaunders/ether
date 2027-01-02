@@ -37,6 +37,7 @@ type operabilityMedia struct {
 	tmdb   int64
 	relID  string
 	search int
+	direct string
 }
 
 func (m *operabilityMedia) Name() string { return "operability fixture" }
@@ -54,7 +55,8 @@ func (m *operabilityMedia) FetchNZB(_ context.Context, r core.Release) ([]byte, 
 	if r.ID != m.relID {
 		return nil, core.ErrNotFound
 	}
-	return append([]byte(nil), m.body...), nil
+	// An NZB is small. The film itself would be copied and hashed on every Play.
+	return []byte("copy-" + r.ID), nil
 }
 func (m *operabilityMedia) Check(context.Context, []byte) (bool, error) { return true, nil }
 func (m *operabilityMedia) CheckRelease(context.Context, string, []byte) (bool, error) {
@@ -67,7 +69,7 @@ func (m *operabilityMedia) Open(_ context.Context, releaseID string, nzb []byte)
 	if releaseID != m.relID || string(nzb) == "" {
 		return nil, core.ErrNotFound
 	}
-	return &operabilitySource{id: releaseID, body: m.body}, nil
+	return &operabilitySource{id: releaseID, body: m.body, direct: m.direct}, nil
 }
 func (m *operabilityMedia) Prefetch(context.Context, string, []byte, int64, int64) error { return nil }
 func (m *operabilityMedia) opensOf(id string) int {
@@ -83,8 +85,13 @@ func (m *operabilityMedia) opensOf(id string) int {
 }
 
 type operabilitySource struct {
-	id   string
-	body []byte
+	id     string
+	body   []byte
+	direct string
+}
+
+func (s *operabilitySource) DirectURL() (core.DirectSourceLink, bool) {
+	return core.DirectSourceLink{URL: s.direct, Provider: "fixture"}, s.direct != ""
 }
 
 func (s *operabilitySource) ReadAt(p []byte, off int64) (int, error) {
@@ -96,6 +103,14 @@ func (s *operabilitySource) ReadAt(p []byte, off int64) (int, error) {
 		return n, io.EOF
 	}
 	return n, nil
+}
+
+// ReadAtContext lets another server of a cluster read the film from here.
+func (s *operabilitySource) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return s.ReadAt(p, off)
 }
 func (s *operabilitySource) Size() int64       { return int64(len(s.body)) }
 func (s *operabilitySource) Name() string      { return "movie.mp4" }
@@ -142,7 +157,7 @@ func (t *operabilityTranscoder) StartHLS(_ context.Context, req core.HLSRequest)
 	if id == "" {
 		id = "hls"
 	}
-	s := &operabilityHLS{id: id, lease: req.InputLease}
+	s := &operabilityHLS{id: id, source: req.ActivitySourceID, lease: req.InputLease}
 	if req.Protocol == core.ProtocolHTTP {
 		t.live[id] = &operabilityHTTP{operabilityHLS: s}
 	} else {
@@ -179,9 +194,15 @@ func (t *operabilityTranscoder) starts() int {
 	return t.start
 }
 
+func (t *operabilityTranscoder) OwnsPlexExecution(id, playID string) bool {
+	hs, _ := t.Session(id)
+	s, ok := hs.(*operabilityHLS)
+	return ok && playID != "" && s.source == playID
+}
+
 type operabilityHLS struct {
-	id    string
-	lease core.EncoderInputLease
+	id, source string
+	lease      core.EncoderInputLease
 }
 
 func (s *operabilityHLS) ID() string { return s.id }
@@ -254,12 +275,13 @@ func TestMixedProtocolOperability(t *testing.T) {
 	}
 	var logs strings.Builder
 	a, err := New(ctx, Options{
-		DataDir:           dir,
-		Logger:            slog.New(slog.NewTextHandler(&logs, nil)),
-		FixtureMedia:      media,
-		FixtureTranscoder: budget,
-		plextvHTTP:        &http.Client{Transport: fakePlexTVTransport{}},
-		diskUsage:         func() (int64, int64, error) { return 1 << 40, 1 << 39, nil },
+		fixtureEphemeralFrontendPorts: true,
+		DataDir:                       dir,
+		Logger:                        slog.New(slog.NewTextHandler(&logs, nil)),
+		FixtureMedia:                  media,
+		FixtureTranscoder:             budget,
+		plextvHTTP:                    &http.Client{Transport: fakePlexTVTransport{}},
+		diskUsage:                     func() (int64, int64, error) { return 1 << 40, 1 << 39, nil },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -634,8 +656,10 @@ func TestMixedProtocolOperability(t *testing.T) {
 		if budget.starts() != 2 {
 			t.Fatalf("emby started another transcode: %d", budget.starts())
 		}
-		if got := media.opensOf(media.relID); got != opensBefore+1 {
-			t.Fatalf("source opens = %d, want %d (%v)", got, opensBefore+1, media.opens)
+		// The Emby page of the title just watched prepares it, and the plays can go on
+		// with what that opened. They never open it more than once between them.
+		if got := media.opensOf(media.relID); got == 0 || got > opensBefore+1 {
+			t.Fatalf("source opens = %d, want at most %d (%v)", got, opensBefore+1, media.opens)
 		}
 		pins := a.cache.Pins()
 		if len(pins) != 1 || pins[media.relID] == nil {

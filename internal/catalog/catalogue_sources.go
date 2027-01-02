@@ -39,7 +39,10 @@ func (c *Catalog) ensureCatalogueSources(ctx context.Context, f core.Filter) err
 	return walk(f.Group)
 }
 
-func (c *Catalog) CatalogueSourcesChanged() { c.writeGen.Add(1) }
+func (c *Catalog) CatalogueSourcesChanged() {
+	c.writeGen.Add(1)
+	c.KeptChanged()
+}
 
 func (c *Catalog) BrowseSourceLibrary(ctx context.Context, ids []string) error {
 	if c.catalogueSourceLoader == nil {

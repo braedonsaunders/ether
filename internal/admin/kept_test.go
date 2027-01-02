@@ -553,7 +553,7 @@ func TestKeptPendingUpgrade(t *testing.T) {
 	// Hidden on a fresh database before any write: a step once seen applied
 	// is remembered for the process.
 	f = newKeptFixture(t, func(db *sql.DB) {
-		if _, err := db.ExecContext(t.Context(), `UPDATE schema_migrations SET component='pending' WHERE component='keep' AND version=18`); err != nil {
+		if _, err := db.ExecContext(t.Context(), `UPDATE schema_migrations SET component='pending' WHERE component='keep' AND version=?`, keep.SchemaStep); err != nil {
 			t.Fatal(err)
 		}
 	})

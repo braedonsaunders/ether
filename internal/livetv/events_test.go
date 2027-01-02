@@ -56,7 +56,7 @@ func TestLiveTVEmitsAllEvents(t *testing.T) {
 		Name:        "Primary IPTV",
 		Kind:        "m3u",
 		PlaylistURL: srv.URL + "/ok.m3u",
-	}, true)
+	}, "scheduled", nil)
 	if err != nil {
 		t.Fatalf("importSourceLogged ok: %v", err)
 	}
@@ -80,7 +80,7 @@ func TestLiveTVEmitsAllEvents(t *testing.T) {
 		Kind:        "m3u",
 		PlaylistURL: srv.URL + "/auth.m3u",
 		UpdatedAt:   prevUpdated,
-	}, false); err == nil {
+	}, "", nil); err == nil {
 		t.Fatal("expected 401 import failure")
 	}
 	evAuth := rec.WaitFor(t, events.EventLiveTVProviderAuthFailed, time.Second)
@@ -266,6 +266,7 @@ func TestLiveTVEmitsAllEvents(t *testing.T) {
 	// 10-11. livetv.channel.tuned + livetv.channel.stopped (via session lifecycle).
 	ss := &session{
 		ready:       true,
+		view:        core.PlaySession{StartedAt: baseNow},
 		bytesServed: 2048,
 		inputSource: ch.StreamSources[0],
 		user:        core.User{ID: 42, Username: "alex"},

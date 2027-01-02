@@ -355,6 +355,32 @@ func (f *remoteFile) reserveRequest() int64 {
 	return f.backgroundRun(maxRun)
 }
 
+// reservePast asks for what comes after the player's own requests when they hold
+// block idx, for which the reserve would wait. They end at different times, and
+// the player asks for no more before the end of his range. Until then the last of
+// them runs alone while connections are free that the film needs.
+func (f *remoteFile) reservePast(ctx context.Context, idx, end int64) {
+	// Where only one connection is allowed none is free, and yet this stays: the
+	// reserve then holds the player's next bytes, and he takes them over with his own
+	// request. Without it read-ahead holds the first 8 MB of his next range, and his
+	// request for the rest can get the only connection before that: the player waited
+	// 15 seconds for one read, in a third of the test's runs.
+	// With several viewers a free connection belongs to the one who has less.
+	if f.isRateLimited() || !f.slowConnections() || f.e.directRanges.Load() > 1 {
+		return
+	}
+	f.bmu.Lock()
+	next := idx
+	for next < end && f.flights[next] != nil && f.flights[next].run != nil {
+		next++
+	}
+	open := next > idx && next < end && f.flights[next] == nil && !f.inMemoryLocked(next)
+	f.bmu.Unlock()
+	if open && !f.onDisk(next) {
+		f.startRun(ctx, next, min(f.reserveRequest(), end-next), fetchPrefetch, false)
+	}
+}
+
 // slowConnections reports connections measured to be not clearly faster than
 // the film, so that it takes several of them.
 func (f *remoteFile) slowConnections() bool {
@@ -363,26 +389,31 @@ func (f *remoteFile) slowConnections() bool {
 }
 
 // PrefetchPlaybackRange warms only the open representation at the playhead.
-// It shares the file's background admission and never acquires a new link.
-func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, window *core.WarmReadWindow, offset, length int64) (int64, error) {
+// It shares the file's background admission. It skips what lies before the
+// client's newest Range. Everything from start to next is stored, the last
+// unbroken stretch of it. Without any, both are offset.
+func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, window *core.WarmReadWindow, offset, length int64) (start, next int64, err error) {
 	f := s.f
 	if f.e.passThrough() || offset < 0 || length <= 0 || offset >= f.size {
-		return offset, core.ErrNotAvailable
+		return offset, offset, core.ErrNotAvailable
 	}
 	end := offset + min(length, f.size-offset)
-	ctx = core.WithWarmReadWindow(core.WithReadOrigin(ctx, "playback.reserve", "resume"), window)
+	ctx = withKeepOnly(core.WithWarmReadWindow(core.WithReadOrigin(ctx, "playback.reserve", "resume"), window))
 	// A Range often starts well ahead of the last reported viewer position.
 	// Obsolete runs may be retired while we wait for them.
-	for next := offset; next < end; {
+	start, next = offset, offset
+	for at := offset; at < end; {
 		if err := ctx.Err(); err != nil {
-			return next, err
+			return start, next, err
 		}
-		next = min(end, max(next, window.Offset()))
-		if next == end {
+		if newest := window.Offset(); newest >= end {
 			break
+		} else if newest/f.e.block > at/f.e.block {
+			at = newest
 		}
-		idx := next / f.e.block
+		idx := at / f.e.block
 		if !f.diskHas(ctx, idx) {
+			f.reservePast(ctx, idx, (end-1)/f.e.block+1)
 			blocks := min(f.reserveRequest(), (end-1)/f.e.block-idx+1)
 			data, err := f.prefetchBlock(ctx, idx, blocks)
 			if errors.Is(err, errRunCancelled) && ctx.Err() == nil {
@@ -394,16 +425,21 @@ func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, window *core.War
 				data, err = f.prefetchBlock(ctx, idx, blocks)
 			}
 			if err != nil {
-				return next, err
+				return start, next, err
 			}
+			f.keep(ctx, idx, data)
 			if !f.diskHas(ctx, idx) {
-				f.diskPut(idx, data)
+				f.diskPut(ctx, idx, data)
 				if !f.diskHas(ctx, idx) {
-					return next, core.ErrNotAvailable
+					return start, next, core.ErrNotAvailable
 				}
 			}
 		}
-		next = min(end, (idx+1)*f.e.block)
+		if at > next { // skipped
+			start = at
+		}
+		at = min(end, (idx+1)*f.e.block)
+		next = at
 	}
-	return end, ctx.Err()
+	return start, next, ctx.Err()
 }

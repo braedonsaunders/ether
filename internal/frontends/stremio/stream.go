@@ -48,13 +48,11 @@ func (i *instance) resolveCatalogID(r *http.Request, viewer *frontend.Viewer, de
 }
 
 func (i *instance) stream(w http.ResponseWriter, r *http.Request) {
-	credential := r.PathValue("credential")
-	viewer, err := i.host.Identity.Resolve(r.Context(), credential)
-	if err != nil || viewer == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	credential, viewer := i.signedIn(w, r)
+	if viewer == nil {
 		return
 	}
-	i.observeClient(r, credential, viewer)
+	var err error
 	if i.host.LazyStreams == nil || i.host.Capabilities == nil || i.host.ClientIP == nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return

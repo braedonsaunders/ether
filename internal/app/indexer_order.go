@@ -40,8 +40,7 @@ type indexerOrderPlugin struct {
 }
 
 type indexerOrderResponse struct {
-	// Order is every owner indexer id and plugin source id, searched first
-	// to last.
+	// Order is every owner indexer id and plugin source id, by priority.
 	AnimeOnly []string             `json:"animeOnly,omitempty"`
 	Order     []string             `json:"order"`
 	Plugins   []indexerOrderPlugin `json:"plugins"`

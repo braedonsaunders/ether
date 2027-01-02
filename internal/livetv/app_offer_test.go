@@ -54,8 +54,11 @@ func TestLiveTVIsOfferedToAChildWithoutComingAndGoing(t *testing.T) {
 		return testService(t, Options{DB: db, Offers: offers, Now: func() time.Time { return time.Unix(clock.Load(), 0).UTC() }})
 	}
 	ctx := core.WithLiveApp(t.Context(), "plex")
-	child := &core.User{ID: 7, MaxContentRating: "PG"}
-	other := &core.User{ID: 8, MaxContentRating: "G"}
+	// Accounts made after the server started; those from before are in
+	// TestLiveTVStaysOfferedToAnOldAccountUntilItsCheck.
+	made := now.Add(30 * 24 * time.Hour)
+	child := &core.User{ID: 7, MaxContentRating: "PG", CreatedAt: made}
+	other := &core.User{ID: 8, MaxContentRating: "G", CreatedAt: made}
 	adult := &core.User{ID: 9}
 	// answers gives the first answer, before the check, and the one after it.
 	answers := func(s *Service, u *core.User) [2]bool {
@@ -126,6 +129,57 @@ func TestLiveTVIsOfferedToAChildWithoutComingAndGoing(t *testing.T) {
 	expect("nothing allowed for longer than a guide", answers(s, child), [2]bool{true, false})
 }
 
+// An account with an age limit from before the update has no answer yet. It keeps Live
+// TV until its first check, and then has what the check says, also after a restart.
+func TestLiveTVStaysOfferedToAnOldAccountUntilItsCheck(t *testing.T) {
+	db, err := store.OpenMemory(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	offers := &memoryOffers{rows: map[string][]byte{}}
+	ctx := core.WithLiveApp(t.Context(), "plex")
+	start := func() (*Service, func()) {
+		s := testService(t, Options{DB: db, Offers: offers})
+		hold := make(chan struct{})
+		holdAppAvailability(s, hold)
+		return s, func() { close(hold) }
+	}
+	s, release := start()
+	release()
+	channel, err := s.SaveChannel(ctx, Channel{ID: "news", Name: "News", Group: "News", Number: "1", Kind: "iptv", Enabled: true, GuideID: "news-guide", GuideSourceID: "guide", StreamURL: "https://example.invalid/news"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertRatedCatchUpProgramme(t, s, channel, "Family film", "PG", time.Now().Add(-time.Hour), 6*time.Hour)
+	s.Close()
+	old := time.Now().Add(-1000 * time.Hour)
+	allowed := &core.User{ID: 7, MaxContentRating: "PG", CreatedAt: old}
+	never := &core.User{ID: 8, MaxContentRating: "G", CreatedAt: old}
+	unknown := &core.User{ID: 9, MaxContentRating: "PG"} // an account without a date
+	for i, want := range []map[*core.User]bool{{allowed: true, never: true, unknown: true}, {allowed: true, never: false, unknown: true}} {
+		s, release := start()
+		for u, want := range want {
+			if got, _ := s.AppAvailability(ctx, u); got != want {
+				t.Errorf("start %d: viewer %d before the check: %t, want %t", i, u.ID, got, want)
+			}
+			if ps, err := s.Guide(ctx, u, time.Now(), time.Now().Add(time.Hour)); err != nil || u == never && len(ps) != 0 {
+				t.Errorf("start %d: viewer %d sees %d programmes over the limit, %v", i, u.ID, len(ps), err)
+			}
+		}
+		release()
+		for u, want := range map[*core.User]bool{allowed: true, never: false, unknown: true} {
+			if err := s.WaitForAppAvailability(ctx, u); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := s.AppAvailability(ctx, u); got != want {
+				t.Errorf("start %d: viewer %d after the check: %t, want %t", i, u.ID, got, want)
+			}
+		}
+		s.Close()
+	}
+}
+
 type ratedStartupCatalog struct{ *startupCatalog }
 
 func (c ratedStartupCatalog) Get(ctx context.Context, key core.RatingKey) (*core.Title, error) {
@@ -146,9 +200,10 @@ func TestLiveTVStaysOfferedWhileOwnChannelsGetReady(t *testing.T) {
 	t.Cleanup(func() { db.Close() })
 	offers := &memoryOffers{rows: map[string][]byte{}}
 	ctx := core.WithLiveApp(t.Context(), "plex")
-	child := &core.User{ID: 7, MaxContentRating: "PG", PlexRestricted: true}
+	made := time.Now().Add(time.Hour) // after the server started
+	child := &core.User{ID: 7, MaxContentRating: "PG", PlexRestricted: true, CreatedAt: made}
 	friend := &core.User{ID: 8, PlexRestricted: true}
-	never := &core.User{ID: 9, MaxContentRating: "G", PlexRestricted: true}
+	never := &core.User{ID: 9, MaxContentRating: "G", PlexRestricted: true, CreatedAt: made}
 	own := testChannel()
 	own.Epoch = time.Now().Add(-time.Hour)
 	own.Items = []Item{{Key: core.MovieKey(1), Title: "First", DurationMS: 12000, Rating: "PG"}}

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -106,7 +107,11 @@ func (p *Planner) RunViewer(ctx context.Context, userID int64) error {
 func (p *Planner) runUser(ctx context.Context, now time.Time, userID int64, rules []Rule) (Plan, error) {
 	from, until := now.Add(-12*time.Hour), now.Add(Horizon)
 	query := JobQuery{UserID: userID, From: now.Add(-lookback), Until: until, Returning: now.Add(-returning)}
-	for attempt := 0; attempt < 2; attempt++ {
+	// The channels that a look found missing (guideScopeChanged) are read with the next.
+	// The recorder plans beside a viewer who asks, so that can happen several times. Then
+	// all their channels are read, and nothing can be missing.
+	var missing []string
+	for attempt := 0; ; attempt++ {
 		var guide []Programme
 		var ids []string
 		var err error
@@ -117,7 +122,14 @@ func (p *Planner) runUser(ctx context.Context, now time.Time, userID int64, rule
 			if jobsErr != nil {
 				return Plan{}, jobsErr
 			}
-			ids = planChannels(rules, jobs)
+			if ids = planChannels(rules, jobs); ids != nil && len(missing) > 0 {
+				ids = append(ids, missing...)
+				sort.Strings(ids)
+				ids = slices.Compact(ids)
+			}
+			if attempt == mostScopedLooks {
+				ids = nil
+			}
 			if ids == nil || len(ids) > 0 {
 				guide, err = scoped.DVRGuideForChannels(ctx, userID, from, until, ids)
 				if err != nil {
@@ -131,18 +143,29 @@ func (p *Planner) runUser(ctx context.Context, now time.Time, userID int64, rule
 			}
 		}
 		plan, err := p.reconcile(ctx, now, query, guide, ids)
-		if !errors.Is(err, errGuideScopeChanged) {
+		var changed guideScopeChanged
+		if !errors.As(err, &changed) {
 			return plan, err
 		}
+		missing = append(missing, changed...)
 		rules, err = p.Store.Rules(ctx, userID)
 		if err != nil {
 			return Plan{}, err
 		}
 	}
-	return Plan{}, errGuideScopeChanged
 }
 
-var errGuideScopeChanged = errors.New("recording channels changed while loading the guide")
+// mostScopedLooks is how often the guide is read for the channels of a viewer's
+// recordings alone.
+const mostScopedLooks = 3
+
+// guideScopeChanged are the channels that recordings need and whose guide wasn't read,
+// because they came while it was.
+type guideScopeChanged []string
+
+func (guideScopeChanged) Error() string {
+	return "recording channels changed while loading the guide"
+}
 
 // Reconcile fresh jobs and rules under the same lock used by recording
 // requests. A guide fetch runs outside the transaction.
@@ -170,8 +193,10 @@ func (p *Planner) reconcile(ctx context.Context, now time.Time, query JobQuery, 
 	}
 	if channels != nil {
 		needed := planChannels(rules, jobs)
-		if needed == nil || !slices.Equal(needed, channels) {
-			return Plan{}, errGuideScopeChanged
+		// More than is needed does no harm: a rule for any channel reads all of them.
+		missing := slices.DeleteFunc(slices.Clone(needed), func(id string) bool { return slices.Contains(channels, id) })
+		if needed == nil || len(missing) > 0 {
+			return Plan{}, guideScopeChanged(missing)
 		}
 	}
 
@@ -299,21 +324,8 @@ func sameScheduleRevision(a, b Job) bool {
 }
 
 func (s *Store) pendingOneOffUsers(ctx context.Context, now time.Time) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT user_id FROM livetv_dvr_jobs WHERE rule_id='' AND (status IN (?,?) AND end_ms>? OR status=? AND end_ms>?)`,
-		string(JobScheduled), string(JobConflict), now.UnixMilli(), string(JobSkipped), now.Add(-returning).UnixMilli())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var u int64
-		if err := rows.Scan(&u); err != nil {
-			return nil, err
-		}
-		out = append(out, u)
-	}
-	return out, rows.Err()
+	return rowset.Values[int64](s.db.QueryContext(ctx, `SELECT DISTINCT user_id FROM livetv_dvr_jobs WHERE rule_id='' AND (status IN (?,?) AND end_ms>? OR status=? AND end_ms>?)`,
+		string(JobScheduled), string(JobConflict), now.UnixMilli(), string(JobSkipped), now.Add(-returning).UnixMilli()))
 }
 
 // planChannels returns nil for a rule that can match any channel and an

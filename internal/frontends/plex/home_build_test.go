@@ -1,9 +1,11 @@
 package plex
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -44,6 +46,7 @@ func homeQuiet(s *Server) {
 // homeBuildFixture serves Homes titled with the number of their build, each of
 // which takes takes.
 type homeBuildFixture struct {
+	lacks    atomic.Bool // a row of it is not ready
 	srv      *Server
 	catalog  batchCatalog
 	mu       sync.Mutex // guards what a running build reads
@@ -59,10 +62,10 @@ type homeBuildFixture struct {
 	during   func() // runs in the middle of the first build
 }
 
-func newHomeBuildFixture(t *testing.T) *homeBuildFixture {
+func newHomeBuildFixture(t *testing.T, more ...func(*testServerDeps)) *homeBuildFixture {
 	h := &homeBuildFixture{user: &ownerUser, rev: experience.HomeRevision{ScopedSectionHubs: true, Viewer: "1.1.1.1.1.1.1.0", Ranking: "a"}}
 	f := newFixture(func(d *testServerDeps) {
-		h.catalog = batchCatalog{d.Catalog.(*fakeCatalog), nil, new(atomic.Int64)}
+		h.catalog = batchCatalog{d.Catalog.(*fakeCatalog), nil, new(atomic.Int64), new(atomic.Int64)}
 		d.Catalog = h.catalog
 		h.catalog.titles[core.MovieKey(1)] = core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Title: "Film", ContentRating: "G", Released: time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)}
 		d.HomeCache = &testHomeCache{Revision: func(context.Context, *core.User) (experience.HomeRevision, error) {
@@ -70,6 +73,9 @@ func newHomeBuildFixture(t *testing.T) *homeBuildFixture {
 			defer h.mu.Unlock()
 			return h.rev, nil
 		}}
+		for _, more := range more {
+			more(d)
+		}
 	})
 	h.srv = f.srv
 	h.srv.mutateHost(func(host *frontend.Host) {
@@ -121,7 +127,7 @@ func (h *homeBuildFixture) getOnce(t *testing.T, limit time.Duration) (build int
 		if h.fail {
 			panic("broken row")
 		}
-		return homeBuild{mc: &model.MediaContainer{Hub: []model.Hub{{HubIdentifier: "row", Title: fmt.Sprintf("build %d.", n), Metadata: []model.Metadata{{RatingKey: core.MovieKey(1).String(), Title: "Film"}}}}}}
+		return homeBuild{partial: h.lacks.Load(), mc: &model.MediaContainer{Hub: []model.Hub{{HubIdentifier: "row", Title: fmt.Sprintf("build %d.", n), Metadata: []model.Metadata{{RatingKey: core.MovieKey(1).String(), Title: "Film"}}}}}}
 	})
 	if _, after, ok := strings.Cut(w.Body.String(), "build "); ok && w.Code == http.StatusOK {
 		fmt.Sscanf(after, "%d.", &build)
@@ -167,16 +173,17 @@ func TestFinishedHomeIsShownWhileANewOneIsBuilt(t *testing.T) {
 		{"the order of the episodes", func(h *homeBuildFixture) { h.fresh.EpisodeOrder++ }, homeBriefPatience},
 		{"layout", func(h *homeBuildFixture) { h.fresh.Layout++ }, homeOwnPatience},
 		{"the watchlist", func(h *homeBuildFixture) { h.rev.Viewer = "1.1.1.2.1.1.1.0" }, homeOwnPatience},
-		{"settings", func(h *homeBuildFixture) { h.fresh.Config++ }, 0},
+		{"settings", func(h *homeBuildFixture) { h.fresh.Config++ }, homeBriefPatience},
+		{"how titles are shown", func(h *homeBuildFixture) { h.fresh.HomeLook++ }, homeBriefPatience},
 		{"rights without a name", func(h *homeBuildFixture) { h.rev.ViewerHidden = "9" }, 0},
 		{"age", func(h *homeBuildFixture) { h.rev.Ranking = "b"; time.Sleep(homeOldest + time.Minute) }, 0},
 		{"hidden", func(h *homeBuildFixture) { h.rev.Viewer = "1.2.1.1.1.1.1.0" }, 0},
 		{"not interested", func(h *homeBuildFixture) { h.rev.Viewer = "1.1.1.1.1.2.1.0" }, 0},
 		{"viewer rules", func(h *homeBuildFixture) { h.rev.Viewer = "1.1.1.1.1.1.2.0" }, 0},
 		{"grants", func(h *homeBuildFixture) { h.fresh.Grants++ }, 0},
-		{"accounts and ranking", func(h *homeBuildFixture) { h.fresh.AccountAccess++; h.rev.Ranking = "b" }, 0},
-		{"libraries", func(h *homeBuildFixture) { h.fresh.LibraryRights++ }, 0},
-		{"safety", func(h *homeBuildFixture) { h.fresh.Safety++ }, 0},
+		{"accounts and ranking", func(h *homeBuildFixture) { h.fresh.AccountAccess++; h.rev.Ranking = "b" }, homeBriefPatience},
+		{"libraries", func(h *homeBuildFixture) { h.fresh.LibraryRights++ }, homeBriefPatience},
+		{"safety", func(h *homeBuildFixture) { h.fresh.Safety++ }, homeBriefPatience},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -259,6 +266,8 @@ func TestFinishedHomeIsShownAtOnceWhenOnlyEtherChangedSomething(t *testing.T) {
 
 // A check that takes long because the disk is slow never leads into the longest wait. A
 // viewer who may see everything gets the page as it is, anybody else once it is checked.
+// The check doesn't count the episodes of the series on it: that is most of what it would
+// read, and nothing on the page depends on it.
 func TestSlowCheckOfAFinishedHome(t *testing.T) {
 	kid := frontend.User{ID: 3, Username: "kid", MaxContentRating: "PG"}
 	for _, tc := range []struct {
@@ -269,8 +278,8 @@ func TestSlowCheckOfAFinishedHome(t *testing.T) {
 		build int
 		took  time.Duration
 	}{
-		{"owner", &ownerUser, 20 * time.Second, time.Minute, 1, homeStoredTime},
-		{"owner, soon done", &ownerUser, time.Second, time.Minute, 1, time.Second},
+		{"owner", &ownerUser, 20 * time.Second, time.Minute, 1, homeTitlesTime},
+		{"owner, soon done", &ownerUser, 400 * time.Millisecond, time.Minute, 1, 400 * time.Millisecond},
 		{"viewer with limits", &kid, 5 * time.Second, time.Minute, 1, 5 * time.Second},
 		{"viewer with limits, and a quicker build", &kid, 5 * time.Second, 3 * time.Second, 2, homeCheckPatience + 3*time.Second},
 	} {
@@ -289,12 +298,49 @@ func TestSlowCheckOfAFinishedHome(t *testing.T) {
 				if got, took := h.getOnce(t, 15*time.Second); got != tc.build || took != tc.took {
 					t.Errorf("got build %d after %s, want %d after %s", got, took, tc.build, tc.took)
 				}
+				if n := h.catalog.counted.Load(); n > 0 {
+					t.Errorf("%d reads counted the episodes of series", n)
+				}
 			})
 		})
 	}
 }
 
-// Continue Watching takes no place from Home, nor from other people.
+// A title goes while a page that shows it is still young. When the check of the page is
+// cut off, or fails at once, the page is shown as it is, and a new one is built for the
+// next opening.
+func TestUnfinishedCheckOfAYoungHomeBringsANewOne(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		disk time.Duration
+		took time.Duration
+	}{
+		{"cut off", time.Second, homeTitlesTime},
+		{"failed", -1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHomeBuildFixture(t)
+				defer h.srv.Close()
+				h.get(t, 15*time.Second)
+				time.Sleep(10 * time.Second)
+				h.changeRev(func(r *experience.HomeRevision) { r.MovieHubs.Revocations++ })
+				h.takes = 3 * time.Second
+				h.catalog.disk.Store(int64(tc.disk))
+				if got, took := h.getOnce(t, 15*time.Second); got != 1 || took != tc.took {
+					t.Errorf("got build %d after %s, want the first after %s", got, took, tc.took)
+				}
+				time.Sleep(20 * time.Second)
+				if got, _ := h.getOnce(t, 15*time.Second); got != 2 {
+					t.Errorf("the next opening shows build %d", got)
+				}
+			})
+		})
+	}
+}
+
+// Continue Watching takes no place from Home, and waits for nobody else: it is a few
+// titles, and an app shows it first.
 func TestContinueWatchingHasPlacesOfItsOwn(t *testing.T) {
 	c := newHomeCache()
 	add := func(viewer int64, small bool) bool {
@@ -310,8 +356,21 @@ func TestContinueWatchingHasPlacesOfItsOwn(t *testing.T) {
 			t.Fatalf("viewer %d has to wait", viewer)
 		}
 	}
-	if add(9, true) || add(9, false) {
-		t.Error("there is no limit")
+	if add(9, false) {
+		t.Error("there is no limit for Home")
+	}
+	for viewer := range int64(20) {
+		if !add(100+viewer, true) {
+			t.Fatalf("Continue Watching of person %d has to wait", viewer)
+		}
+	}
+	for range homeViewerBuilds {
+		if !add(9, true) {
+			t.Errorf("one person may have %d builds of it", homeViewerBuilds)
+		}
+	}
+	if add(9, true) {
+		t.Errorf("one person has more than %d builds of it", homeViewerBuilds)
 	}
 }
 
@@ -386,7 +445,9 @@ func TestHomeIsKeptOnABusyServer(t *testing.T) {
 				h.takes = 10 * time.Millisecond
 				h.slowHome(t, 15*time.Second, note)
 				time.Sleep(time.Second)
+				h.mu.Lock() // one may be built behind it
 				h.takes = 10 * time.Second
+				h.mu.Unlock()
 				if rows, _, took := h.slowHome(t, 15*time.Second, note); rows != 10 || took > homeBriefPatience {
 					t.Errorf("%d rows after %s", rows, took)
 				}
@@ -512,6 +573,55 @@ func TestFailedOrClosedHomeBuildEnds(t *testing.T) {
 		h.srv.Close()
 		if waited := time.Since(start); waited != 0 || h.building.Load() != 0 {
 			t.Errorf("Close waited %s for a build, %d still count", waited, h.building.Load())
+		}
+	})
+}
+
+// A Home that can't be built anew is shown as it was, also when what fails is behind the
+// answer. The log says so each time, with the reason and whose it is, but not when nobody
+// wants the new one any more.
+func TestLogTellsOfAHomeThatCannotBeBuiltAnew(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHomeBuildFixture(t)
+		var log bytes.Buffer
+		h.srv.log = slog.New(slog.NewTextHandler(&log, nil))
+		lines := func() int {
+			homeQuiet(h.srv)
+			synctest.Wait()
+			return strings.Count(log.String(), "a new Plex Home could not be built")
+		}
+		h.get(t, 15*time.Second)
+		h.fail = true
+		for opened := 1; opened <= 3; opened++ {
+			time.Sleep(time.Hour)
+			if got, _ := h.get(t, 15*time.Second); got != 1 || lines() != opened {
+				t.Fatalf("opening %d shows build %d, %d lines: %s", opened, got, lines(), log.String())
+			}
+		}
+		for _, want := range []string{"level=ERROR", "broken row", "viewer=1", "age=3h", "route=hubs/promoted"} {
+			if !strings.Contains(log.String(), want) {
+				t.Errorf("the log lacks %q: %s", want, log.String())
+			}
+		}
+		h.fail, h.takes = false, time.Hour
+		time.Sleep(time.Hour)
+		h.getOnce(t, 15*time.Second)
+		if h.srv.Close(); lines() != 3 {
+			t.Errorf("the end of the server is told as a failure: %s", log.String())
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		h := newHomeBuildFixture(t)
+		defer h.srv.Close()
+		var log bytes.Buffer
+		h.srv.log = slog.New(slog.NewTextHandler(&log, nil))
+		h.get(t, 15*time.Second)
+		h.takes = time.Hour
+		time.Sleep(time.Hour)
+		h.getOnce(t, 15*time.Second)
+		homeQuiet(h.srv)
+		if !strings.Contains(log.String(), "it was not done after 5m0s") {
+			t.Errorf("a build that never ends is not told: %s", log.String())
 		}
 	})
 }
@@ -774,8 +884,9 @@ func (h *homeBuildFixture) slowHome(t *testing.T, limit time.Duration, note ...f
 	return rows, w.Header(), took
 }
 
-// A Home that takes long shows its first rows in time. The rest is there at one
-// of the next openings, and the first rows are never taken for the whole.
+// A Home that takes long shows its first rows in time. Whoever opens it again while the
+// rest is made gets them soon, without a build of its own. The rest is there at one of the
+// next openings, and the first rows are never taken for the whole.
 func TestSlowHomeShowsItsFirstRowsInTime(t *testing.T) {
 	const limit = 15 * time.Second
 	synctest.Test(t, func(t *testing.T) {
@@ -790,10 +901,10 @@ func TestSlowHomeShowsItsFirstRowsInTime(t *testing.T) {
 			t.Fatal("the first rows were stored")
 		}
 		time.Sleep(5 * time.Second)
-		if rows, _, took := h.slowHome(t, limit); rows != 7 || took != homeCutAfter {
+		if rows, _, took := h.slowHome(t, limit); rows != 7 || took != homeRowsWithin {
 			t.Fatalf("while the rest is built: %d rows after %s", rows, took)
 		}
-		time.Sleep(5 * time.Second)
+		time.Sleep(homeCutAfter)
 		if rows, header, took := h.slowHome(t, limit); rows != 10 || took != 0 || header.Get("X-Ether-Home-Partial") != "" || h.builds.Load() != 2 {
 			t.Fatalf("afterwards: %d rows after %s, %d builds, %v", rows, took, h.builds.Load(), header)
 		}
@@ -803,6 +914,159 @@ func TestSlowHomeShowsItsFirstRowsInTime(t *testing.T) {
 			t.Fatalf("after a change: %d rows after %s", rows, took)
 		}
 	})
+}
+
+// An app shows what it gets until Home is opened again, so who asks while the first rows of
+// a slow Home are made waits for the whole one as long as there is time. Who asks once they
+// are out gets them soon, and nobody begins another build.
+func TestWhoWaitsForTheWholeHome(t *testing.T) {
+	const limit = 15 * time.Second
+	for _, tc := range []struct {
+		name  string
+		takes time.Duration // a row
+		after time.Duration // the first one asked
+		rows  int
+		took  time.Duration
+		built int // in all: the first rows, and the whole one behind them
+	}{
+		{"beside the first, and the whole one is there in time", 1200 * time.Millisecond, 5 * time.Second, 10, 7 * time.Second, 1},
+		{"beside the first, and the whole one takes longer", 1900 * time.Millisecond, 5 * time.Second, 7, homeCutAfter, 2},
+		{"once the first rows are out", 1900 * time.Millisecond, 20 * time.Second, 7, homeRowsWithin, 2},
+		{"once the first rows are out, and the whole one is there just then", 1900 * time.Millisecond, 31 * time.Second, 10, 1300 * time.Millisecond, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHomeBuildFixture(t)
+				defer h.srv.Close()
+				h.takes = tc.takes
+				first := make(chan struct{})
+				go func() {
+					defer close(first)
+					h.slowHome(t, limit)
+				}()
+				time.Sleep(tc.after)
+				rows, _, took := h.slowHome(t, limit)
+				<-first
+				time.Sleep(time.Minute)
+				if rows != tc.rows || took != tc.took || int(h.builds.Load()) != tc.built {
+					t.Errorf("%d rows after %s, want %d after %s; built %d times", rows, took, tc.rows, tc.took, h.builds.Load())
+				}
+			})
+		})
+	}
+}
+
+// After an update the server makes its first suggestions beside the first Home. The other
+// rows are finished, and when some more get ready the screen is built again, which takes long
+// while the server has much to do. The app gets the finished rows in good time, and the rest
+// is there when Home is opened again. A screen without any row, or without Continue Watching,
+// is waited for as before.
+func TestHomeIsNotKeptForRowsThatComeLate(t *testing.T) {
+	const limit = 15 * time.Second
+	for name, tc := range map[string]struct {
+		late, place time.Duration // until the row is ready, until there is a place to build in
+		rows        func(ready bool) int
+		lost        bool // Continue Watching can't be read until then
+		from, to    time.Duration
+		first       int // rows of the first opening
+	}{
+		"in time":                       {late: 2 * time.Second, from: 2 * time.Second, to: 4 * time.Second, first: 10},
+		"too late":                      {late: 4 * time.Second, from: 3 * time.Second, to: 3 * time.Second, first: 9},
+		"much too late":                 {late: 12900 * time.Millisecond, from: 3 * time.Second, to: 3 * time.Second, first: 9},
+		"never":                         {late: time.Hour, from: 3 * time.Second, to: 3 * time.Second, first: 9},
+		"after a wait for a place":      {late: 9 * time.Second, place: 2500 * time.Millisecond, from: 3 * time.Second, to: 3 * time.Second, first: 9},
+		"no row at all":                 {late: 8 * time.Second, rows: func(ready bool) int { return map[bool]int{true: 10}[ready] }, from: 8 * time.Second, to: 11 * time.Second, first: 10},
+		"without Continue Watching":     {late: 8 * time.Second, lost: true, from: 8 * time.Second, to: 13 * time.Second, first: 10},
+		"never any row, nor an error":   {late: time.Hour, rows: func(bool) int { return 0 }, from: homeCutAfter, to: homeCutAfter + homeLateRows},
+		"Continue Watching for no time": {late: time.Hour, lost: true, from: homeCutAfter, to: homeCutAfter + homeLateRows, first: 9},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHomeBuildFixture(t)
+				defer h.srv.Close()
+				var ready atomic.Bool
+				begun := time.AfterFunc(tc.late, func() { ready.Store(true); frontend.HomeWorkSettled() })
+				defer begun.Stop()
+				var others []*homeWork
+				if tc.place > 0 {
+					for viewer := range int64(homeBuildSlots) {
+						other := &homeWork{viewer: 100 + viewer, waiting: 1}
+						if err := h.srv.homeCache().enter(t.Context(), other); err != nil {
+							t.Fatal(err)
+						}
+						others = append(others, other)
+					}
+					time.AfterFunc(tc.place, func() {
+						for _, other := range others {
+							h.srv.homeCache().leave(other)
+						}
+					})
+				}
+				var builds atomic.Int32
+				open := func() (rows int, unfinished bool, took time.Duration) {
+					ctx, cancel := context.WithTimeout(t.Context(), limit)
+					defer cancel()
+					ctx = withRequest(ctx, &Request{User: h.user, Format: model.JSON, Product: "Plex for Apple TV", Platform: "tvOS"})
+					w, start := httptest.NewRecorder(), time.Now()
+					h.srv.serveHome(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/hubs/promoted?count=12", nil), "hubs/promoted", func(ctx context.Context, _ *http.Request) homeBuild {
+						mc := &model.MediaContainer{}
+						if !wholeHome(ctx) {
+							return homeBuild{mc: mc}
+						}
+						builds.Add(1)
+						ready := ready.Load()
+						n := 9
+						if ready {
+							n = 10
+							select {
+							case <-time.After(500 * time.Millisecond): // the server has much to do
+							case <-ctx.Done():
+							}
+						}
+						if tc.rows != nil {
+							n = tc.rows(ready)
+						}
+						for i := range n {
+							mc.Hub = append(mc.Hub, model.Hub{HubIdentifier: fmt.Sprint("row", i), Metadata: []model.Metadata{{RatingKey: core.MovieKey(1).String(), Title: "Film"}}})
+						}
+						switch {
+						case ready:
+						case tc.lost:
+							FromContext(ctx).continueLost.Store(true)
+							responseexpiry.Note(ctx, time.Now())
+						default:
+							frontend.ReportHomeWorkPending(ctx)
+						}
+						return homeBuild{mc: mc}
+					})
+					if w.Code != http.StatusOK {
+						t.Errorf("HTTP %d after %s", w.Code, time.Since(start))
+					}
+					return strings.Count(w.Body.String(), `"hubIdentifier"`), w.Header().Get("X-Ether-Home-Partial") != "", time.Since(start)
+				}
+				rows, unfinished, took := open()
+				if rows != tc.first || unfinished != (rows != 10) || took < tc.from || took > tc.to {
+					t.Errorf("%d rows after %s, unfinished %t", rows, took, unfinished)
+				}
+				// Nobody waits for it a second time, and once it is ready it is there.
+				if tc.first == 9 && !tc.lost {
+					if rows, _, took := open(); rows != 9 && rows != 10 || took > homeBriefPatience {
+						t.Errorf("at once again: %d rows after %s", rows, took)
+					}
+				}
+				if tc.late < time.Hour {
+					time.Sleep(time.Minute)
+					before := builds.Load()
+					if rows, unfinished, _ := open(); rows != 10 || unfinished {
+						t.Errorf("a minute later: %d rows, unfinished %t", rows, unfinished)
+					}
+					if made := builds.Load() - before; made > 1 {
+						t.Errorf("a minute later it was built %d times", made)
+					}
+				}
+			})
+		})
+	}
 }
 
 // The first rows are not shown to somebody whose rights changed since.
@@ -897,11 +1161,12 @@ func TestHomeWaitsForRowsThatAreNotReady(t *testing.T) {
 		took  time.Duration
 		short bool
 	}{
-		{"ready in time", 3 * time.Second, frontend.ReportHomeWorkPending, 3 * time.Second, false},
-		{"never ready", 0, frontend.ReportHomeWorkPending, homeCutAfter, true},
+		{"ready in time", 2 * time.Second, frontend.ReportHomeWorkPending, 2 * time.Second, false},
+		{"never ready", 0, frontend.ReportHomeWorkPending, homeRowsWithin, true},
+		{"ready when nobody waits any more", 3500 * time.Millisecond, frontend.ReportHomeWorkPending, homeRowsWithin, true},
 		{"enough rows, better ones in half a minute", 0, core.ReportHomeWorkLater, 0, true},
-		{"a read that fails for a while", 3 * time.Second, func(ctx context.Context) { responseexpiry.Note(ctx, time.Now()) }, 6 * time.Second, false},
-		{"a row that never can be read", 0, func(ctx context.Context) { homeRowLeftOut(ctx, 0) }, homeCutAfter, true},
+		{"a read that fails for a while", time.Second, func(ctx context.Context) { responseexpiry.Note(ctx, time.Now()) }, 1500 * time.Millisecond, false},
+		{"a row that never can be read", 0, func(ctx context.Context) { homeRowLeftOut(ctx, 0) }, homeRowsWithin, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -926,8 +1191,12 @@ func TestHomeWaitsForRowsThatAreNotReady(t *testing.T) {
 				}
 				// Nobody waits for them again.
 				time.Sleep(time.Second)
-				if rows, _, took := h.slowHome(t, limit, note); rows != 10 || took > homeBriefPatience {
+				rows, header, took := h.slowHome(t, limit, note)
+				if rows != 10 || took > homeBriefPatience {
 					t.Errorf("second opening: %d rows after %s", rows, took)
+				}
+				if short := header.Get("X-Ether-Home-Partial") != ""; tc.ready > 0 && short {
+					t.Error("second opening: a row that has been ready for a while is missing")
 				}
 			})
 		})
@@ -943,13 +1212,13 @@ func TestLastRowsBeforeTheTimeIsUpAreShown(t *testing.T) {
 		defer h.srv.Close()
 		h.takes = time.Millisecond
 		var ready atomic.Bool
-		for _, at := range []time.Duration{8 * time.Second, 9 * time.Second, 11 * time.Second} {
+		for _, at := range []time.Duration{time.Second, 1500 * time.Millisecond, 2500 * time.Millisecond} {
 			time.AfterFunc(at, frontend.HomeWorkSettled)
 		}
-		time.AfterFunc(11*time.Second, func() {
+		time.AfterFunc(2500*time.Millisecond, func() {
 			ready.Store(true)
 			h.mu.Lock()
-			h.takes = 200 * time.Millisecond // two seconds for all ten rows
+			h.takes = 100 * time.Millisecond // one second for all ten rows
 			h.mu.Unlock()
 		})
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -973,8 +1242,59 @@ func TestLastRowsBeforeTheTimeIsUpAreShown(t *testing.T) {
 			}
 			return homeBuild{mc: mc}
 		})
-		if rows, took := strings.Count(w.Body.String(), `"hubIdentifier"`), time.Since(start); rows != 9 || took > homeCutAfter+homeLateRows {
+		if rows, took := strings.Count(w.Body.String(), `"hubIdentifier"`), time.Since(start); rows != 9 || took > homeRowsWithin+homeLateRows {
 			t.Errorf("%d rows after %v, HTTP %d", rows, took, w.Code)
+		}
+	})
+}
+
+// Somebody opens Home a minute after an update and once more some minutes later. The first
+// page has the rows of the server, for their own suggestions are being made. The second one
+// has theirs, at once: it was made anew when they were ready, and not when it was asked for.
+func TestTheSecondHomeAfterAnUpdateIsTheirOwn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHomeBuildFixture(t)
+		defer h.srv.Close()
+		var ready atomic.Bool
+		time.AfterFunc(3*time.Minute, func() {
+			ready.Store(true)
+			core.HomeWorkSettled()
+			h.srv.ownHomeReady(h.user.ID)
+		})
+		// Other things get ready all the time meanwhile. It isn't made anew for them.
+		go func() {
+			for !ready.Load() {
+				time.Sleep(3 * time.Second)
+				core.HomeWorkSettled()
+			}
+		}()
+		var builds atomic.Int32
+		open := func() (body string, took time.Duration) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			ctx = withRequest(ctx, &Request{User: h.user, Format: model.JSON, Product: "Plex for Apple TV", Platform: "tvOS"})
+			w, start := httptest.NewRecorder(), time.Now()
+			h.srv.serveHome(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/hubs/promoted?count=12", nil), "hubs/promoted", func(ctx context.Context, _ *http.Request) homeBuild {
+				builds.Add(1)
+				time.Sleep(2 * time.Second)
+				title := "Top 10 for You"
+				if !ready.Load() {
+					title = "Popular"
+					core.ReportHomeWorkLater(ctx)
+				}
+				return homeBuild{mc: &model.MediaContainer{Hub: []model.Hub{{HubIdentifier: "row", Title: title, Metadata: []model.Metadata{{RatingKey: core.MovieKey(1).String(), Title: "Film"}}}}}}
+			})
+			return w.Body.String(), time.Since(start)
+		}
+		if body, _ := open(); !strings.Contains(body, "Popular") {
+			t.Fatalf("the first page: %s", body)
+		}
+		time.Sleep(4 * time.Minute)
+		if body, took := open(); !strings.Contains(body, "Top 10 for You") || took > homeBriefPatience {
+			t.Errorf("the second page after %v: %s", took, body)
+		}
+		if n := builds.Load(); n != 2 {
+			t.Errorf("made %d times", n)
 		}
 	})
 }
@@ -1255,7 +1575,15 @@ func TestCatalogueLossKeepsHome(t *testing.T) {
 type batchCatalog struct {
 	*fakeCatalog
 	owned map[core.RatingKey]core.Title // a file of its own, but no release yet
-	disk  *atomic.Int64                 // how long a read takes, if set
+	disk  *atomic.Int64                 // how long a read takes, if set, and it fails below 0
+	// counted is how many reads counted the episodes of series, if set.
+	counted *atomic.Int64
+}
+
+type uncountedShowsKey struct{}
+
+func (c batchCatalog) DeferSearchShowCounts(ctx context.Context) (context.Context, func([]core.Title) error) {
+	return context.WithValue(ctx, uncountedShowsKey{}, true), func([]core.Title) error { return nil }
 }
 
 func (c batchCatalog) SessionTitles(_ context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
@@ -1269,6 +1597,12 @@ func (c batchCatalog) SessionTitles(_ context.Context, keys []core.RatingKey) (m
 }
 
 func (c batchCatalog) CachedGetMany(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	if c.counted != nil && ctx.Value(uncountedShowsKey{}) == nil {
+		c.counted.Add(1)
+	}
+	if c.disk != nil && c.disk.Load() < 0 {
+		return nil, errors.New("disk I/O error")
+	}
 	if c.disk != nil && c.disk.Load() > 0 {
 		select {
 		case <-time.After(time.Duration(c.disk.Load())):
@@ -1433,7 +1767,7 @@ func TestFinishedHomeIsCheckedForAViewerWithLimits(t *testing.T) {
 			var cols *fakeCollections
 			lineup := &onNowLineup{channels: []string{"one", "two"}, start: airing}
 			f := newFixture(func(d *testServerDeps) {
-				catalog = batchCatalog{d.Catalog.(*fakeCatalog), nil, nil}
+				catalog = batchCatalog{d.Catalog.(*fakeCatalog), nil, nil, nil}
 				d.Catalog = catalog
 				cols = d.Collections.(*fakeCollections)
 				d.HomeCache = &testHomeCache{Revision: func(context.Context, *core.User) (experience.HomeRevision, error) {
@@ -1531,7 +1865,7 @@ func TestHomeLeavesOutWhatBecameForbiddenMeanwhile(t *testing.T) {
 		rev := experience.HomeRevision{ScopedSectionHubs: true, Viewer: "1.1.1.1.1.1.1.0"}
 		var catalog batchCatalog
 		f := newFixture(func(d *testServerDeps) {
-			catalog = batchCatalog{d.Catalog.(*fakeCatalog), map[core.RatingKey]core.Title{core.MovieKey(4): film(4, "G"), core.MovieKey(5): film(5, "R")}, nil}
+			catalog = batchCatalog{d.Catalog.(*fakeCatalog), map[core.RatingKey]core.Title{core.MovieKey(4): film(4, "G"), core.MovieKey(5): film(5, "R")}, nil, nil}
 			d.Catalog = catalog
 			d.HomeCache = &testHomeCache{Revision: func(context.Context, *core.User) (experience.HomeRevision, error) { return rev, nil }}
 		})
@@ -1582,7 +1916,7 @@ func TestFinishedHomeIsCheckedWhileOthersUseIt(t *testing.T) {
 	kid := frontend.User{ID: 3, Username: "kid", MaxContentRating: "PG"}
 	rev, mu := experience.HomeRevision{ScopedSectionHubs: true, Viewer: "1.1.1.1.1.1.1.0"}, sync.Mutex{}
 	f := newFixture(func(d *testServerDeps) {
-		c := batchCatalog{d.Catalog.(*fakeCatalog), nil, nil}
+		c := batchCatalog{d.Catalog.(*fakeCatalog), nil, nil, nil}
 		d.Catalog = c
 		for _, id := range []int64{1, 2} {
 			c.titles[core.MovieKey(id)] = core.Title{Key: core.MovieKey(id), Type: core.TypeMovie, Title: "Film", ContentRating: "G", Released: time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC)}

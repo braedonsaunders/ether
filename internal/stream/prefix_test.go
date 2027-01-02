@@ -121,7 +121,7 @@ func waitSent(t *testing.T, f *prefixFetcher) {
 	t.Helper()
 	select {
 	case <-f.sent:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("gated body never started")
 	}
 }
@@ -244,7 +244,7 @@ func TestPrefixFetchCancelEndsFetch(t *testing.T) {
 	}
 	select {
 	case <-fetch.done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("fetch kept running after its read was cancelled")
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -245,7 +244,7 @@ func TestIntegrationMP4CopyRebuildsInBandParameterSets(t *testing.T) {
 			if n := recordParameterSets(t, tc.codec, mp4); n == 0 {
 				t.Fatal("download MP4 record has no parameter sets")
 			}
-			if strings.Contains(string(mp4[:min(len(mp4), 4096)]), "hev1") {
+			if bytes.Contains(mp4, []byte("hev1")) {
 				t.Error("download carries an hev1 sample entry")
 			}
 		})

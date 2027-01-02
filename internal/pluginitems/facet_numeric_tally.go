@@ -206,10 +206,6 @@ func (t facetNumberTally) value(row facetNumberRow) tallyFacetBucket {
 }
 
 func (t facetNumberTally) summary(ctx context.Context, db queryer) ([]tallyFacetBucket, error) {
-	return t.summaryWithRangeCounts(ctx, db, t.rangeCounts)
-}
-
-func (t facetNumberTally) summaryWithRangeCounts(ctx context.Context, db queryer, rangeCounts func(context.Context, queryer, []tallyFacetBucket) error) ([]tallyFacetBucket, error) {
 	exactLimit, order := 51, "bucket ASC"
 	switch t.kind {
 	case "duration":
@@ -239,7 +235,7 @@ func (t facetNumberTally) summaryWithRangeCounts(ctx context.Context, db queryer
 		return nil, err
 	}
 	buckets := t.ranges(rows[0].key, maximum[0].key)
-	if err := rangeCounts(ctx, db, buckets); err != nil {
+	if err := t.rangeCounts(ctx, db, buckets); err != nil {
 		return nil, err
 	}
 	return slices.DeleteFunc(buckets, func(b tallyFacetBucket) bool { return b.Count == 0 }), nil

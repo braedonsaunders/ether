@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/livetv/dvr"
 	"github.com/braedonsaunders/ether/internal/perftrace"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // DVRSettings is the recording configuration the app supplies.
@@ -19,6 +23,8 @@ type DVRSettings struct {
 	Dir string
 	// Placed marks a worker that may see rows for recordings on other disks.
 	Placed bool
+	// PeerFiles protects recordings on other full servers' disks.
+	PeerFiles bool
 	// PrePad and PostPad are the defaults for new rules and one-offs.
 	PrePad, PostPad time.Duration
 	// MaxBytes caps the recordings folder; 0 is no cap.
@@ -44,12 +50,15 @@ type dvrRuntime struct {
 	wake    chan struct{}
 	replan  chan struct{}
 
-	mu     sync.Mutex
-	active map[string]*dvrRecorder
+	mu       sync.Mutex
+	active   map[string]*dvrRecorder
+	deferred map[string]recorderDelay
 
-	storageMu     sync.Mutex
-	reserved      map[string]int64
-	watchedCursor map[string]dvr.Recording
+	storageMu        sync.Mutex
+	diskReservations dvrDiskReservations
+	reserved         map[string]int64
+	watchedCursor    map[string]dvr.Recording
+	removalCursor    dvr.RemovalCursor
 
 	// tune opens the live session a job records; tests replace it.
 	tune func(context.Context, *core.User, string, core.ClientCaps, string) (SessionInfo, error)
@@ -58,7 +67,9 @@ type dvrRuntime struct {
 	watched dvr.WatchedFunc
 	// changed is told when a recording finishes or is deleted, so the
 	// recordings library follows.
-	changed atomic.Pointer[func()]
+	changed       atomic.Pointer[func()]
+	bufferedBytes atomic.Int64
+	bufferLimit   int64
 }
 
 // SetDVRRecordingsChanged registers the callback the recordings library
@@ -91,10 +102,21 @@ func newDVRRuntime(s *Service) *dvrRuntime {
 		return nil
 	}
 	st := dvr.NewStore(s.o.DB, s.o.Now)
-	d := &dvrRuntime{s: s, store: st, holder: randomID(), wake: make(chan struct{}, 1), replan: make(chan struct{}, 1), active: map[string]*dvrRecorder{}, watchedCursor: map[string]dvr.Recording{}, reserved: map[string]int64{}}
+	d := &dvrRuntime{s: s, store: st, holder: s.newHolder(), wake: make(chan struct{}, 1), replan: make(chan struct{}, 1), active: map[string]*dvrRecorder{}, watchedCursor: map[string]dvr.Recording{}, reserved: map[string]int64{}}
+	if s.clustered() {
+		capacity := hoststat.ResolveMemoryCapacity("", hoststat.PhysicalMemory()).Effective()
+		d.bufferLimit = dvrClusterBufferLimit(capacity)
+	}
 	d.planner = &dvr.Planner{Store: st, Guide: dvrGuide{s}, Location: time.Local, Now: s.o.Now}
 	d.tune = s.tuneWithSession
 	return d
+}
+
+func dvrClusterBufferLimit(capacity uint64) int64 {
+	if capacity == 0 {
+		return dvrBufferPerRecording
+	}
+	return int64(min(capacity/4, dvrBufferMax))
 }
 
 func (d *dvrRuntime) settings() DVRSettings {
@@ -150,15 +172,16 @@ func (s *Service) dvrLoop() {
 			planned = time.Time{}
 		}
 		now := s.o.Now()
-		if planned.IsZero() || now.Sub(planned) >= dvrPlanEvery {
+		if (planned.IsZero() || now.Sub(planned) >= dvrPlanEvery) && d.renewOfflineClaims(ctx) {
 			planned = now
 			steps("dvrPlan", func() {
-				if _, err := d.planner.Run(ctx); err != nil && ctx.Err() == nil {
+				if _, err := d.planner.Run(ForBackgroundGuide(ctx)); err != nil && ctx.Err() == nil {
 					s.logger().Warn("dvr plan incomplete", "error", err)
 				}
 			})
 		}
-		steps("dvrStartDue", func() { d.startDue(ctx) })
+		next := dvrTick
+		steps("dvrStartDue", func() { next = d.startDue(ctx) })
 		steps("dvrLatest", func() {
 			if err := d.processLatest(ctx); err != nil && ctx.Err() == nil {
 				s.logger().Warn("dvr keep count check failed", "error", err)
@@ -179,37 +202,74 @@ func (s *Service) dvrLoop() {
 			default:
 			}
 		}
-		timer.Reset(dvrTick)
+		timer.Reset(next)
 	}
 }
 
 // startDue starts every pending or interrupted job whose padded window has
 // begun, and finishes jobs a stopped node left recording.
-func (d *dvrRuntime) startDue(ctx context.Context) {
+func (d *dvrRuntime) startDue(ctx context.Context) time.Duration {
+	next := dvrTick
+	if !d.renewOfflineClaims(ctx) {
+		return next
+	}
+	if err := d.s.keepPromisedJobs(ctx); err != nil {
+		d.s.logger().Warn("dvr jobs unavailable", "error", err)
+		return next
+	}
 	now := d.s.o.Now()
 	jobs, err := d.store.DueJobs(ctx, now.Add(dvrStartEarly), 256)
 	if err != nil {
 		d.s.logger().Warn("dvr jobs unavailable", "error", err)
-		return
+		return next
 	}
+	d.mu.Lock()
+	for id, delay := range d.deferred {
+		if !now.Before(delay.until) && !slices.ContainsFunc(jobs, func(j dvr.Job) bool { return j.ID == id }) {
+			delete(d.deferred, id)
+		}
+	}
+	d.mu.Unlock()
 	for _, j := range jobs {
 		start, _ := j.Window()
 		if !start.After(now.Add(dvrStartEarly)) {
+			if d.stillShown(ctx, j.ID) {
+				continue
+			}
+			if wait := d.giveRecorderTime(ctx, j, now); wait > 0 {
+				next = min(next, wait)
+				continue
+			}
 			d.startJob(ctx, j.ID)
 		}
 	}
+	// While another server records, its job is looked at as often as it is renewed.
+	if d.s.shortJobs() {
+		if held, err := d.store.HeldElsewhere(ctx, d.holder, unclaimedLapse); err == nil && held {
+			next = min(next, shortRenewEvery)
+		}
+	}
+	return next
 }
 
 // leaseJob reloads the job after claiming it so every scheduling decision
 // uses the window that belongs to the current attempt.
 func (d *dvrRuntime) leaseJob(ctx context.Context, id string) (dvr.Job, time.Time, time.Time, dvr.Lease, error) {
-	lease, err := d.store.ClaimLease(ctx, id, d.holder, dvrLeaseFor)
+	return d.leaseJobFor(ctx, id, dvrLeaseFor)
+}
+
+// leaseJobFor claims it for span, which is short only for a job that is then held
+// (holdJob).
+func (d *dvrRuntime) leaseJobFor(ctx context.Context, id string, span time.Duration) (dvr.Job, time.Time, time.Time, dvr.Lease, error) {
+	lease, err := d.store.ClaimLease(ctx, id, d.holder, span)
 	if err != nil {
 		return dvr.Job{}, time.Time{}, time.Time{}, dvr.Lease{}, err
 	}
 	job, err := d.store.Job(ctx, id)
 	if err != nil {
-		_ = d.store.ReleaseClaim(context.WithoutCancel(ctx), lease)
+		_ = dvrDatabaseAttempt(context.WithoutCancel(ctx), func(ctx context.Context) error {
+			return d.store.ReleaseClaim(ctx, lease)
+		})
 		return dvr.Job{}, time.Time{}, time.Time{}, dvr.Lease{}, err
 	}
 	start, end := job.Window()
@@ -220,32 +280,59 @@ func (d *dvrRuntime) startJob(ctx context.Context, id string) {
 	// Register before claiming so a concurrent local cancellation sees
 	// the recorder while the job is being reloaded.
 	d.mu.Lock()
-	if d.active[id] != nil {
+	delay := d.deferred[id]
+	if d.active[id] != nil || delay.until.After(d.s.o.Now()) {
 		d.mu.Unlock()
 		return
 	}
-	rec := &dvrRecorder{d: d}
+	delete(d.deferred, id)
+	rec := &dvrRecorder{d: d, handoffDelay: delay.retry}
 	d.active[id] = rec
 	d.mu.Unlock()
 
-	job, start, end, lease, err := d.leaseJob(ctx, id)
+	claimed, span := time.Now(), d.s.jobSpan()
+	job, start, end, lease, err := d.leaseJobFor(ctx, id, span)
 	done := func() {
-		if lease.Generation != "" {
-			_ = d.store.ReleaseClaim(context.WithoutCancel(ctx), lease)
+		retry := rec.retryRelease
+		d.s.dropJob(rec.hold)
+		// A lost one is left to run out: until then it keeps the line.
+		if lease.Generation != "" && !rec.handedOff && !rec.lost.Load() {
+			release := func(ctx context.Context) error { return d.store.ReleaseClaim(ctx, lease) }
+			var err error
+			if retry {
+				err = store.RetryWrite(ctx, dvrDatabaseWait, release)
+			}
+			if !retry || err != nil && ctx.Err() != nil {
+				_ = dvrDatabaseAttempt(context.WithoutCancel(ctx), release)
+			}
+		}
+		rec.asked()
+		if rec.lost.Load() { // claimed anew here when it has run out, unless another is first
+			time.AfterFunc(shortPlaceFor, d.Wake)
 		}
 		d.mu.Lock()
 		delete(d.active, id)
+		if rec.handedOff {
+			wait := min(30*time.Second, max(recorderPreference, 2*rec.handoffDelay))
+			now := d.s.o.Now()
+			d.deferUntilLocked(id, now.Add(min(wait, end.Sub(now))), wait)
+		}
 		d.mu.Unlock()
+		if retry || rec.handedOff {
+			d.Wake()
+		}
 	}
 	if err != nil || (!job.Status.Pending() && job.Status != dvr.JobRecording) {
 		done()
 		return
 	}
 
-	rec.job, rec.lease, rec.end = job, lease, end
 	d.mu.Lock()
+	rec.job, rec.lease, rec.end = job, lease, end
 	rec.userID = job.UserID
 	d.mu.Unlock()
+	d.holdJob(rec, lease, job.Programme.ChannelID, claimed, span)
+	rec.resumes(ctx)
 	now := d.s.o.Now()
 	switch {
 	case rec.stopRequested():
@@ -288,7 +375,11 @@ func (d *dvrRuntime) startJob(ctx context.Context, id string) {
 
 // finishOrphan closes an expired job, keeping any media already written.
 func (r *dvrRecorder) finishOrphan(ctx context.Context) {
-	r.finishOrFail(ctx, "the server was stopped when this recording was due")
+	reason := "the server was stopped when this recording was due"
+	if r.job.Reason == noTunerAvailable {
+		reason = r.job.Reason
+	}
+	r.finishOrFail(ctx, reason)
 }
 
 // stop ends a running job early. It reports whether the job was recording
@@ -359,6 +450,7 @@ func (g dvrGuide) DVRGuide(ctx context.Context, userID int64, from, until time.T
 }
 
 func (g dvrGuide) DVRGuideForChannels(ctx context.Context, userID int64, from, until time.Time, ids []string) ([]dvr.Programme, error) {
+	ctx = frontend.WithProviderAirings(ctx)
 	u, err := g.s.dvrUser(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -380,7 +472,7 @@ func (g dvrGuide) DVRGuideForChannels(ctx context.Context, userID int64, from, u
 	}
 	names := make(map[string]string, len(channels))
 	for _, c := range channels {
-		names[c.ID] = c.Name
+		names[c.ID] = c.displayName()
 	}
 	ps, err := g.s.GuideForChannels(ctx, u, from, until, ids)
 	if err != nil {

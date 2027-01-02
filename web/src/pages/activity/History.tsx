@@ -1,15 +1,7 @@
+import { PhoneFilters, PhoneSort } from "../../components/PhoneFilters";
 import { Badge, Button, Select, cn } from "@braedonsaunders/appkit-ui";
-import {
-  ArrowDown,
-  ArrowUp,
-  CheckCircle2,
-  Clock,
-  PlayCircle,
-  SlidersHorizontal,
-  Users,
-} from "lucide-react";
+import { CheckCircle2, Clock, PlayCircle, SlidersHorizontal, Users } from "lucide-react";
 import { useState, type ReactNode, type Ref } from "react";
-import { Drawer } from "../../components/Drawer";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import type { PagedTableSort } from "../../components/PagedTable";
 import { useMediaQuery } from "../../lib/hooks";
@@ -34,6 +26,13 @@ import type { EtherUser } from "../../lib/types";
 import { PlayDrawer, usePlayParam } from "./PlayDrawer";
 import { viewerConnectionFallback } from "../../lib/quality-fallback";
 import { ActivityTable } from "./ActivityTable";
+import {
+  activityCompleted,
+  activityMedium,
+  historyDevice,
+  showsDelivery,
+  showsFigure,
+} from "./activity-media";
 import { ToneValue } from "./ExperienceDrawer";
 import {
   audioEffectsLabel,
@@ -191,29 +190,11 @@ export function ViewingFilters({
           <SlidersHorizontal size={14} aria-hidden />
           {t("Filter")}
         </Button>
-        <Drawer
+        <PhoneFilters
           open={open}
           onClose={() => setOpen(false)}
-          size="sm"
-          title={t("Filters")}
-          footer={
-            <div className="flex items-center justify-between gap-2">
-              {active ? (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => onChange({ days: "30", user: "", year: "" })}
-                >
-                  {t("Reset")}
-                </Button>
-              ) : (
-                <span />
-              )}
-              <Button size="sm" onClick={() => setOpen(false)}>
-                {t("Done")}
-              </Button>
-            </div>
-          }
+          active={active}
+          onReset={() => onChange({ days: "30", user: "", year: "" })}
         >
           <ViewingFilterFields
             stacked
@@ -222,7 +203,7 @@ export function ViewingFilters({
             viewers={viewers}
             years={years}
           />
-        </Drawer>
+        </PhoneFilters>
       </>
     );
   }
@@ -293,6 +274,8 @@ function softwareEncodeExplanation(p: Play): string | undefined {
 
 function statusCell(p: Play) {
   const openedPaused = p.attemptOutcome?.code === "opened_while_paused";
+  const medium = activityMedium(p, isLivePlay(p));
+  const showCompletion = !openedPaused && !p.error && p.attemptOutcome?.state !== "failed";
   return (
     <div className="space-y-1">
       <div className="flex flex-wrap gap-1">
@@ -302,7 +285,9 @@ function statusCell(p: Play) {
         ) : (
           <Badge variant={p.completed ? "success" : "secondary"}>
             {p.completed
-              ? t("Completed")
+              ? showCompletion
+                ? activityCompleted(medium)
+                : t("Completed")
               : openedPaused
                 ? t("Opened while paused")
                 : p.ended
@@ -424,32 +409,14 @@ export function PlayHistory({
           {t("Filter")}
         </Button>
       </div>
-      <Drawer
+      <PhoneFilters
         open={filterOpen}
         onClose={() => setFilterOpen(false)}
-        size="sm"
-        title={t("Filters")}
-        footer={
-          <div className="flex items-center justify-between gap-2">
-            {phoneFilterActive ? (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => {
-                  onFilterChange?.({ days: "30", user: "", year: "" });
-                  setSort(DEFAULT_HISTORY_SORT);
-                }}
-              >
-                {t("Reset")}
-              </Button>
-            ) : (
-              <span />
-            )}
-            <Button size="sm" onClick={() => setFilterOpen(false)}>
-              {t("Done")}
-            </Button>
-          </div>
-        }
+        active={phoneFilterActive}
+        onReset={() => {
+          onFilterChange?.({ days: "30", user: "", year: "" });
+          setSort(DEFAULT_HISTORY_SORT);
+        }}
       >
         <div className="space-y-4">
           {filter && onFilterChange ? (
@@ -461,48 +428,14 @@ export function PlayHistory({
               years={years ?? []}
             />
           ) : null}
-          <div className="space-y-1.5">
-            <span className="text-xs font-medium text-fg-muted">{t("Sort by")}</span>
-            <div className="flex items-center gap-2">
-              <Select
-                aria-label={t("Sort by")}
-                className="h-10 min-w-0 flex-1 text-sm"
-                value={sort?.key ?? DEFAULT_HISTORY_SORT.key}
-                onChange={(e) =>
-                  setSort({
-                    key: e.target.value,
-                    dir: sort?.dir ?? DEFAULT_HISTORY_SORT.dir,
-                  })
-                }
-              >
-                <option value="started">{t("Started")}</option>
-                <option value="title">{t("Title / viewer")}</option>
-                <option value="startMs">{tc("playback start duration", "Start")}</option>
-                <option value="duration">{t("Viewing time")}</option>
-              </Select>
-              <Button
-                type="button"
-                variant="outline"
-                size="icon"
-                className="size-10 shrink-0"
-                aria-label={t("Sort direction")}
-                onClick={() =>
-                  setSort((current) => ({
-                    key: current?.key ?? DEFAULT_HISTORY_SORT.key,
-                    dir: (current?.dir ?? DEFAULT_HISTORY_SORT.dir) === "asc" ? "desc" : "asc",
-                  }))
-                }
-              >
-                {(sort?.dir ?? DEFAULT_HISTORY_SORT.dir) === "asc" ? (
-                  <ArrowUp size={15} />
-                ) : (
-                  <ArrowDown size={15} />
-                )}
-              </Button>
-            </div>
-          </div>
+          <PhoneSort sort={sort} setSort={setSort} fallback={DEFAULT_HISTORY_SORT}>
+            <option value="started">{t("Started")}</option>
+            <option value="title">{t("Title / viewer")}</option>
+            <option value="startMs">{tc("playback start duration", "Start")}</option>
+            <option value="duration">{t("Viewing time")}</option>
+          </PhoneSort>
         </div>
-      </Drawer>
+      </PhoneFilters>
     </>
   ) : (
     toolbar
@@ -627,13 +560,21 @@ export function PlayHistory({
               header: t("Device"),
               mobileRole: "meta",
               cell: (p) => {
+                const device = historyDevice(p) || t("Unknown");
+                if (
+                  !showsDelivery(
+                    activityMedium(p, isLivePlay(p)),
+                    p.deliveryKind && p.deliveryKind !== "direct-play",
+                  )
+                )
+                  return device;
                 const explanation =
                   p.reasonKind === "mp4_interleave" && p.deliveryKind === "direct-stream"
                     ? mp4InterleaveRemuxLabel()
                     : softwareEncodeExplanation(p);
                 return (
                   <>
-                    {p.device || p.platform || t("Unknown")}
+                    {device}
                     <span className="block text-xs text-fg-muted">{deliveryLabel(p)}</span>
                     {explanation && (
                       <span className="block text-xs text-fg-muted">{explanation}</span>
@@ -665,24 +606,30 @@ export function PlayHistory({
               mobileRole: "meta",
               mobileLabel: tc("playback start duration", "Start"),
               align: "right",
-              sortValue: (p) => p.startMs,
-              cell: (p) => (
-                <span className="whitespace-nowrap">
-                  <ToneValue
-                    value={formatSeconds(p.startMs)}
-                    tone={startTone(p.startMs)}
-                    dot={false}
-                  />
-                </span>
-              ),
+              sortValue: (p) =>
+                showsFigure(activityMedium(p, isLivePlay(p)), p.startMs) ? p.startMs : null,
+              cell: (p) =>
+                showsFigure(activityMedium(p, isLivePlay(p)), p.startMs) ? (
+                  <span className="whitespace-nowrap">
+                    <ToneValue
+                      value={formatSeconds(p.startMs)}
+                      tone={startTone(p.startMs)}
+                      dot={false}
+                    />
+                  </span>
+                ) : null,
             },
             {
               key: "duration",
               header: t("Viewing time"),
               mobileRole: "meta",
               align: "right",
-              sortValue: (p) => p.watchedMs,
-              cell: (p) => formatViewingTime(p.watchedMs),
+              sortValue: (p) =>
+                showsFigure(activityMedium(p, isLivePlay(p)), p.watchedMs) ? p.watchedMs : null,
+              cell: (p) =>
+                showsFigure(activityMedium(p, isLivePlay(p)), p.watchedMs)
+                  ? formatViewingTime(p.watchedMs)
+                  : null,
             },
             { key: "status", header: t("Status"), mobileRole: "badge", cell: statusCell },
           ]}

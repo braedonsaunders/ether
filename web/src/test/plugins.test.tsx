@@ -275,6 +275,99 @@ describe("Server › Plugins (WS10a)", () => {
     await screen.findByRole("tablist", { name: "Plugin sections" });
   });
 
+  it("asks once before a plugin may copy other source plugins' files, and Allow saves the answer", async () => {
+    let answer = "wanted";
+    const saved: { copyReleases?: string }[] = [];
+    customIntercept = async (url, init) => {
+      const base = "/ether/api/plugins/community.plutotv.ether";
+      if (url.pathname === base && (!init?.method || init.method === "GET")) {
+        const response = await fakeServer.fetch(url.toString(), init);
+        const detail = await response.json();
+        detail.permissions.grants = { ...detail.permissions.grants, copyReleases: answer };
+        return Response.json(detail);
+      }
+      if (url.pathname === `${base}/grants` && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body ?? "{}")) as { copyReleases?: string };
+        saved.push(body);
+        answer = body.copyReleases ?? answer;
+        return Response.json({ status: "saved", grants: body });
+      }
+      return null;
+    };
+
+    renderPlugins("/plugins");
+    fireEvent.click(await screen.findByText("Pluto TV"));
+    const question =
+      "Allow this plugin to copy files offered by other source plugins into its library cache?";
+    expect(await screen.findByText(question)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Keep current access" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(screen.queryByText(question)).toBeNull());
+    expect(saved.at(-1)?.copyReleases).toBe("allowed");
+  });
+
+  it("keeps a permission taken away when the copy question is answered during that save", async () => {
+    let grants: { revoked?: string[]; copyReleases?: string } = { copyReleases: "wanted" };
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const saved: (typeof grants)[] = [];
+    customIntercept = async (url, init) => {
+      const base = "/ether/api/plugins/community.plutotv.ether";
+      if (url.pathname === base && (!init?.method || init.method === "GET")) {
+        const response = await fakeServer.fetch(url.toString(), init);
+        const detail = await response.json();
+        detail.permissions.grants = grants;
+        return Response.json(detail);
+      }
+      if (url.pathname === `${base}/grants` && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body ?? "{}")) as typeof grants;
+        saved.push(body);
+        if (saved.length === 1) await held;
+        grants = { copyReleases: grants.copyReleases, ...body };
+        return Response.json({ status: "saved", grants });
+      }
+      return null;
+    };
+
+    renderPlugins("/plugins");
+    fireEvent.click(await screen.findByText("Pluto TV"));
+    const tabs = await screen.findByRole("tablist", { name: "Plugin sections" });
+    fireEvent.click(within(tabs).getByRole("tab", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "More options" }));
+    fireEvent.click(screen.getAllByRole("switch", { name: /^Allow: / })[0]!);
+    fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+    await waitFor(() => expect(saved.length).toBe(1));
+    release();
+    await waitFor(() => expect(saved.length).toBe(2));
+    expect(saved[1]!.copyReleases).toBe("allowed");
+    expect(saved[1]!.revoked).toEqual(saved[0]!.revoked);
+    expect(saved[1]!.revoked?.length).toBe(1);
+  });
+
+  it("saves access one switch at a time", async () => {
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    customIntercept = async (url, init) => {
+      if (url.pathname.endsWith("/community.plutotv.ether/grants") && init?.method === "PUT") {
+        await held;
+      }
+      return null;
+    };
+
+    renderPlugins("/plugins");
+    fireEvent.click(await screen.findByText("Pluto TV"));
+    const tabs = await screen.findByRole("tablist", { name: "Plugin sections" });
+    fireEvent.click(within(tabs).getByRole("tab", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "More options" }));
+    const switches = () =>
+      screen.getAllByRole("switch", { name: /^Allow: / }) as HTMLInputElement[];
+    expect(switches().length).toBeGreaterThan(1);
+    fireEvent.click(switches()[0]!);
+    await waitFor(() => expect(switches()[1]!.disabled).toBe(true));
+    release();
+    await waitFor(() => expect(switches()[1]!.disabled).toBe(false));
+  });
+
   it("shows blocked local network hosts with an Allow button and lets the owner list, add, and remove local hosts in Settings", async () => {
     let blocked = ["tuliprox:8901"];
     const savedBodies: { localHosts?: string[] }[] = [];
@@ -616,7 +709,7 @@ describe("Server › Plugins (WS10a)", () => {
               {
                 key: "apps",
                 label: "Apps",
-                body: "[Open Apps](/ether/apps?target=vela#setup) · [Help](https://example.com/help)",
+                body: "[Open Apps](/ether/apps?target=vela#setup) · [Help](https://example.com/help) · [Write](mailto:help@example.com) · [Log](/ether/api/log)",
               },
             ],
           })
@@ -634,10 +727,14 @@ describe("Server › Plugins (WS10a)", () => {
     );
     const link = await screen.findByRole("link", { name: "Open Apps" });
     expect(link).toHaveAttribute("href", "/ether/apps?target=vela#setup");
-    expect(screen.getByRole("link", { name: "Help" })).toHaveAttribute(
-      "href",
-      "https://example.com/help",
-    );
+    expect(link).not.toHaveAttribute("target");
+    // Another site must not replace the console and what was typed in the step.
+    const help = screen.getByRole("link", { name: "Help" });
+    expect(help).toHaveAttribute("href", "https://example.com/help");
+    expect(help).toHaveAttribute("target", "_blank");
+    expect(help).toHaveAttribute("rel", "noopener noreferrer");
+    expect(screen.getByRole("link", { name: "Write" })).not.toHaveAttribute("target");
+    expect(screen.getByRole("link", { name: "Log" })).not.toHaveAttribute("target");
     fireEvent.click(link);
     expect(await screen.findByRole("heading", { name: "Apps route" })).toBeVisible();
   });
@@ -734,6 +831,38 @@ describe("Server › Plugins (WS10a)", () => {
     fireEvent.change(region, { target: { value: "CA" } });
     fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
     expect(saved).toHaveBeenCalledWith({ settings: { region: "CA" } });
+  });
+
+  it.each([
+    { kinds: [{ key: "old", label: "Old" }, "book"], banner: "Adds libraries: Books" },
+    { kinds: [{ key: "old", label: "Old" }], banner: null },
+  ])("opens a plugin that declares a kind without a library ($banner)", async (c) => {
+    const id = "community.plutotv.ether";
+    customIntercept = async (url, init) => {
+      if (url.pathname !== `/ether/api/plugins/${id}` || (init?.method ?? "GET") !== "GET")
+        return null;
+      const detail = await (await fakeServer.fetch(url.toString(), init)).json();
+      detail.manifest.ether.contributes = {
+        ...detail.manifest.ether.contributes,
+        mediaKinds: c.kinds.map((kind) =>
+          kind === "book" ? { key: "book", label: "Book", library: { name: "Books" } } : kind,
+        ),
+      };
+      return Response.json(detail);
+    };
+    render(
+      <MemoryRouter>
+        <InstalledPluginDrawer
+          pluginId={id}
+          onClose={() => {}}
+          onChanged={() => {}}
+          onRemoved={() => {}}
+        />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByRole("tab", { name: "Overview" })).toBeTruthy();
+    if (c.banner) expect(screen.getByText(c.banner)).toBeTruthy();
+    else expect(screen.queryByText(/Adds libraries/)).toBeNull();
   });
 
   it("preserves passing setup step details per step in SetupWizard", async () => {

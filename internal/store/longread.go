@@ -69,6 +69,56 @@ func (g *writeGate) longReadLocked() (wait chan struct{}, reason string) {
 	return wait, reason
 }
 
+// openRead is a statement whose rows are still being read. It keeps the log until then, in
+// a transaction until that ends.
+type openRead struct {
+	query string
+	since time.Time
+}
+
+func (c *sqliteConn) beginsReading(query string) {
+	read := &openRead{query: query, since: time.Now()}
+	if before := c.reading.Load(); before != nil {
+		read.since = before.since
+	}
+	c.reading.Store(read)
+}
+
+// endsReading is called when a statement's rows are closed, and at the end of a transaction.
+func (c *stmtConn) endsReading() {
+	if c.sqliteConn != nil && !c.began {
+		c.reading.Store(nil)
+	}
+}
+
+func (g *writeGate) connOpened(c *sqliteConn) {
+	if g != nil {
+		g.conns.Store(c, struct{}{})
+	}
+}
+
+func (g *writeGate) connClosed(c *sqliteConn) {
+	if g != nil {
+		g.conns.Delete(c)
+	}
+}
+
+// ownReadAfter is how long a statement of this process has read before it can be what
+// keeps the log: others have only just begun.
+const ownReadAfter = 10 * time.Second
+
+// ownRead is the statement of this process that has read longest, nil when none has for long.
+// Long reads should announce themselves (BeginLongRead). This finds one that doesn't.
+func (g *writeGate) ownRead(now time.Time) (longest *openRead) {
+	g.conns.Range(func(c, _ any) bool {
+		if read := c.(*sqliteConn).reading.Load(); read != nil && now.Sub(read.since) >= ownReadAfter && (longest == nil || read.since.Before(longest.since)) {
+			longest = read
+		}
+		return true
+	})
+	return longest
+}
+
 func (g *writeGate) awaitLongReads(ctx context.Context) error {
 	for {
 		g.mu.Lock()

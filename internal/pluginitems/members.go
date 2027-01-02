@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -220,20 +221,7 @@ func (s *Service) SkipDisplayMembers(ctx context.Context, q DisplayMemberQuery, 
 }
 
 func (s *Service) displayMemberBoundary(ctx context.Context, where string, args []any, after, offset int) ([]int, error) {
-	rows, err := s.db.QueryContext(ctx, "SELECT m.position"+displayMemberWindow(where), append(args, after, 2, offset)...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var positions []int
-	for rows.Next() {
-		var position int
-		if err := rows.Scan(&position); err != nil {
-			return nil, err
-		}
-		positions = append(positions, position)
-	}
-	return positions, rows.Err()
+	return rowset.Values[int](s.db.QueryContext(ctx, "SELECT m.position"+displayMemberWindow(where), append(args, after, 2, offset)...))
 }
 
 // CountMembersMany counts the stored members of explicit lists in batches.
@@ -323,12 +311,19 @@ func (s *Service) Duplicates(ctx context.Context, libraryID core.LibraryID, offs
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
+	from, scope := "plugin_item_recording_tally WHERE library_id = ? AND cnt > 1", ""
+	if own, err := s.own(ctx, libraryID); err != nil {
+		return nil, 0, err
+	} else if own {
+		scope = " AND item_ref IN (" + keptRefs + ")"
+		from = "(SELECT recording,COUNT(*) AS cnt FROM plugin_items WHERE library_id=? AND recording<>''" + scope + " GROUP BY recording HAVING COUNT(*)>1) copies"
+	}
 	var total int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plugin_item_recording_tally WHERE library_id = ? AND cnt > 1`, int64(libraryID)).Scan(&total); err != nil {
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+from, int64(libraryID)).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT recording, cnt FROM plugin_item_recording_tally WHERE library_id = ? AND cnt > 1
-		ORDER BY cnt DESC, recording LIMIT ? OFFSET ?`, int64(libraryID), limit, max(offset, 0))
+	rows, err := s.db.QueryContext(ctx, "SELECT recording, cnt FROM "+from+`
+        ORDER BY cnt DESC, recording LIMIT ? OFFSET ?`, int64(libraryID), limit, max(offset, 0))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -346,7 +341,7 @@ func (s *Service) Duplicates(ctx context.Context, libraryID core.LibraryID, offs
 		return nil, 0, err
 	}
 	for i := range groups {
-		items, err := s.RecordingItems(ctx, libraryID, groups[i].Recording)
+		items, err := s.recordingItems(ctx, libraryID, groups[i].Recording, scope)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -360,19 +355,8 @@ func (s *Service) RecordingItems(ctx context.Context, libraryID core.LibraryID, 
 	if s == nil || s.db == nil || recording == "" {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+itemCols+` FROM plugin_items WHERE library_id = ? AND recording = ? ORDER BY seq LIMIT ?`,
-		int64(libraryID), recording, maxRecordingCopies)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []core.KindItem
-	for rows.Next() {
-		it, _, _, err := scanItemRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, it)
-	}
-	return out, rows.Err()
+	return s.recordingItems(ctx, libraryID, recording, "")
+}
+func (s *Service) recordingItems(ctx context.Context, libraryID core.LibraryID, recording, scope string) ([]core.KindItem, error) {
+	return s.queryItems(ctx, `SELECT `+itemCols+` FROM plugin_items WHERE library_id = ? AND recording = ?`+scope+` ORDER BY seq LIMIT ?`, []any{int64(libraryID), recording, maxRecordingCopies}, false)
 }

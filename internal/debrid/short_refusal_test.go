@@ -127,7 +127,7 @@ func TestOnlyViewerWaitsOutRefusal(t *testing.T) {
 		"reading ahead": {func(ctx context.Context, src *httpSource) error {
 			window := new(core.WarmReadWindow)
 			window.Observe(refusedAt)
-			_, err := src.PrefetchPlaybackRange(ctx, window, refusedAt, 32<<20)
+			_, _, err := src.PrefetchPlaybackRange(ctx, window, refusedAt, 32<<20)
 			return err
 		}, ErrRateLimited},
 		"background": {func(ctx context.Context, src *httpSource) error {

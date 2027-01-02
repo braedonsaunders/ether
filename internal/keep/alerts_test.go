@@ -455,23 +455,6 @@ func TestAlertIsAtomic(t *testing.T) {
 	sent(1)
 }
 
-// A database that has a later step of Keep's gets this one all the same.
-func TestAlertStepAfterLaterOne(t *testing.T) {
-	o := newOwner(t)
-	o.ends(JobExhausted, o.film(1))
-	o.exec(`DROP TABLE keep_alerts`)
-	o.exec(`ALTER TABLE keep_account_freezes DROP COLUMN again_at`)
-	o.exec(`DELETE FROM schema_migrations WHERE component='keep' AND version=?`, alertStep)
-	var later int
-	check(t, o.s.pool.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM schema_migrations WHERE component='keep' AND version>?`, alertStep).Scan(&later))
-	if later == 0 {
-		t.Fatal("no later step")
-	}
-	check(t, migrateKeep(t, o.s.pool, 0))
-	o.hears("just now", 0)
-	o.hears("told", 2*alertEvery, exhausted(must(o.s.Find(t.Context(), core.MovieKey(1), ScopeTitle, AutoSlot))))
-}
-
 // The page after the first is read too, and the rows go with what they are of.
 func TestAlertPages(t *testing.T) {
 	o := newOwner(t)

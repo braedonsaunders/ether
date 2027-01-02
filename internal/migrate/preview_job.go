@@ -565,6 +565,13 @@ func (s *Service) StartPreview(q Request) (PreviewStatus, error) {
 		}
 	}
 	s.jobs[id] = job
+	if s.previews == nil {
+		s.previews = map[int64]*previewJob{}
+	}
+	for _, v := range q.Viewers {
+		s.previews[v.LocalUserID] = job
+		s.forgetImports(v.LocalUserID, "plex")
+	}
 	s.pruneJobsLocked(time.Now())
 	s.jobsMu.Unlock()
 	s.logInfo("plex preview started", "job", id, "viewers", len(q.Viewers))
@@ -646,6 +653,11 @@ func (s *Service) pruneJobsLocked(now time.Time) {
 		job.mu.Unlock()
 		if status != "running" && now.Sub(updated) > 30*time.Minute {
 			delete(s.jobs, id)
+			for viewer, latest := range s.previews {
+				if latest == job {
+					delete(s.previews, viewer)
+				}
+			}
 		}
 	}
 }

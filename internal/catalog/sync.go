@@ -1,11 +1,13 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/schedule"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
@@ -319,10 +322,28 @@ func (c *Catalog) untilDue(ctx context.Context) time.Duration {
 	return min(c.refreshInterval(), max(time.Unix(n, 0).Add(c.refreshInterval()).Sub(c.now().Round(0)), 0))
 }
 
-// Synced reports whether a sync has ever finished here.
-func (c *Catalog) Synced(ctx context.Context) (synced bool, err error) {
-	err = c.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_meta WHERE k='last_sync')`).Scan(&synced)
-	return synced, err
+// filledLibrary is how many films and shows make a library that somebody uses.
+// A new server can have some hundred from the charts before its first sync.
+const filledLibrary = 1000
+
+// BeginFirstSync reports whether this server needs its first sync at once, and
+// notes on an empty library that it has begun. A library filled without that
+// note is an old server's, where a sync just never finished: it waits for the
+// maintenance window.
+func (c *Catalog) BeginFirstSync(ctx context.Context) (bool, error) {
+	var synced, begun, filled bool
+	if err := c.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_meta WHERE k='last_sync'),
+		EXISTS(SELECT 1 FROM catalog_meta WHERE k='first_sync_begun'),
+		EXISTS(SELECT 1 FROM catalog_titles WHERE type IN ('movie','show') LIMIT 1 OFFSET ?)`, filledLibrary-1).Scan(&synced, &begun, &filled); err != nil {
+		return false, err
+	}
+	if synced || filled && !begun {
+		return false, nil
+	}
+	if begun {
+		return true, nil
+	}
+	return true, c.setMeta(ctx, "first_sync_begun", strconv.FormatInt(c.now().Unix(), 10))
 }
 
 // Sync (re)builds the browsable set from TMDB discover. A second call while
@@ -652,19 +673,22 @@ func dropStored(backlog []uint64, stored map[int64]bool) []uint64 {
 	return out
 }
 
+// The walks ask for softcore titles also with the switch off: that is how a
+// stored title gets its mark, and it is hidden from the answer.
+
 // popularityWalk reads titles by popularity; under a popularity bar each
 // slice stops at the first title under both bars.
 func (c *Catalog) popularityWalk(tv bool) walkSpec {
 	cfg := c.config()
 	return walkSpec{tv: tv, pass: "popularity", stopBelow: cfg.MinPopularity > 0,
-		params: tmdb.DiscoverParams{SortBy: "popularity.desc", IncludeAdult: cfg.IncludeAdult}}
+		params: tmdb.DiscoverParams{SortBy: "popularity.desc", IncludeSoftcore: true}}
 }
 
 // voteWalk reads every title at or above the vote bar.
 func (c *Catalog) voteWalk(tv bool) walkSpec {
 	cfg := c.config()
 	return walkSpec{tv: tv, pass: "votes",
-		params: tmdb.DiscoverParams{SortBy: "vote_count.desc", VoteCountGTE: cfg.MinVotes, IncludeAdult: cfg.IncludeAdult}}
+		params: tmdb.DiscoverParams{SortBy: "vote_count.desc", VoteCountGTE: cfg.MinVotes, IncludeSoftcore: true}}
 }
 
 // walkFallback is the sync without an export: /discover alone. A
@@ -710,6 +734,9 @@ func nextBatch(limit, stored int, took time.Duration, most int) int {
 	return want
 }
 
+// newReleaseWindow is how long a title counts as a new release.
+const newReleaseWindow = 45 * 24 * time.Hour
+
 // qualifiesNewRelease admits a recently released title (last 45 days) that
 // already has real viewer traction even if its cumulative vote count is still
 // building toward the long-term MinVotes bar.
@@ -721,7 +748,7 @@ func (c *Catalog) qualifiesNewRelease(t core.Title) bool {
 	if (t.Type != core.TypeMovie && t.Type != core.TypeShow) || t.Adult || !t.IsReleased(now) {
 		return false
 	}
-	if now.Sub(t.Released) > 45*24*time.Hour {
+	if now.Sub(t.Released) > newReleaseWindow {
 		return false
 	}
 	cfg := c.config()
@@ -805,7 +832,7 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 		return 0, err
 	}
 	if !demand.any() {
-		return c.warmKeys(ctx, keys)
+		return c.warmKeys(ctx, keys, nil)
 	}
 	recentCutoff := now.Add(-120 * 24 * time.Hour).Unix()
 	staleCutoff := now.Add(-c.staleAfter).Unix()
@@ -868,7 +895,7 @@ func (c *Catalog) WarmDetails(ctx context.Context, limit int) (int, error) {
 			return 0, err
 		}
 	}
-	warmed, err := c.warmKeys(ctx, keys)
+	warmed, err := c.warmKeys(ctx, keys, nil)
 	if !start.IsZero() {
 		c.log.DebugContext(ctx, "catalog: warm details batch", "candidates", len(keys), "warmed", warmed, "took", time.Since(start), "outcome", logredact.ErrorKind(err))
 	}
@@ -885,10 +912,20 @@ const (
 
 // The app runs feature workers independently of the full catalogue scheduler.
 func (c *Catalog) warmCollectionDetailsLoop(ctx context.Context) {
+	c.collectionDetailsLoop(ctx, c.collectionDetailPass)
+}
+
+// Each title is written with the dates of its series and of every collection it
+// is in. In the first minutes after a start everybody opens Home, so the first
+// round comes no sooner than a second one would.
+func (c *Catalog) collectionDetailsLoop(ctx context.Context, pass func(context.Context, core.RatingKey) (core.RatingKey, time.Duration)) {
+	if !sleepCtx(ctx, collectionDetailBacklog) {
+		return
+	}
 	var after core.RatingKey
 	for ctx.Err() == nil {
 		var wait time.Duration
-		after, wait = c.collectionDetailPass(ctx, after)
+		after, wait = pass(ctx, after)
 		if !sleepCtx(ctx, wait) {
 			return
 		}
@@ -900,8 +937,13 @@ func (c *Catalog) collectionDetailPass(ctx context.Context, after core.RatingKey
 	if store.UpgradeProgress(ctx, c.db).Pending() {
 		return after, collectionDetailBacklog
 	}
-	if !c.TMDBConfigured() || c.syncing.Load() {
+	if !c.TMDBConfigured() {
 		return after, time.Hour
+	}
+	// A series of a list stays hidden until its details are here, and a new
+	// server's first sync runs just when the first round comes.
+	if c.syncing.Load() {
+		return after, collectionDetailBacklog
 	}
 	next, err := c.warmCollectionDetails(ctx, after)
 	if err == nil && next != 0 {
@@ -917,6 +959,10 @@ func (c *Catalog) collectionDetailPass(ctx context.Context, after core.RatingKey
 // after the given key. It returns the key to resume from, or 0 when the
 // batch reached the end of the list.
 func (c *Catalog) warmCollectionDetails(ctx context.Context, after core.RatingKey) (core.RatingKey, error) {
+	pause := c.newClientPause()
+	if !pause.wait(ctx) {
+		return after, ctx.Err()
+	}
 	keys, err := c.collectionDetailKeys(ctx, c.now().Unix(), after, collectionDetailBatch)
 	if err != nil {
 		return after, err
@@ -930,7 +976,7 @@ func (c *Catalog) warmCollectionDetails(ctx context.Context, after core.RatingKe
 	if len(keys) == collectionDetailBatch {
 		next = keys[len(keys)-1]
 	}
-	warmed, err := c.warmKeys(ctx, keys)
+	warmed, err := c.warmKeys(ctx, keys, pause)
 	c.log.Info("catalog: warm collection details", "candidates", len(keys), "warmed", warmed, "more", next != 0)
 	return next, err
 }
@@ -960,25 +1006,12 @@ func (c *Catalog) collectionDetailKeys(ctx context.Context, now int64, after cor
 	if len(sources) == 0 {
 		return nil, nil
 	}
-	rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT DISTINCT t.key
+	return rowset.Values[core.RatingKey](store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT DISTINCT t.key
 		FROM collections_members cm JOIN catalog_titles t ON t.key=cm.key
 		WHERE cm.shared=1 AND (`+strings.Join(sources, " OR ")+`)
 		AND t.browsable=1 AND t.detail=0 AND t.adult=0 AND t.tmdb_id>0 AND t.manual_type=''
 		AND t.release_known=1 AND t.released_ts<=? AND t.key>?
-		ORDER BY t.key LIMIT ?`, now, after, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var keys []core.RatingKey
-	for rows.Next() {
-		var key core.RatingKey
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
-		}
-		keys = append(keys, key)
-	}
-	return keys, rows.Err()
+		ORDER BY t.key LIMIT ?`, now, after, limit))
 }
 
 // warmQuery is one read of WarmDetails; its limit is the last argument, which
@@ -1022,7 +1055,8 @@ type warmOnlyKey struct{}
 
 func warmOnly(ctx context.Context) bool { return ctx.Value(warmOnlyKey{}) != nil }
 
-func (c *Catalog) warmKeys(ctx context.Context, keys []core.RatingKey) (int, error) {
+// warmKeys asks pause before each title, when there is one.
+func (c *Catalog) warmKeys(ctx context.Context, keys []core.RatingKey, pause *clientPause) (int, error) {
 	ctx = context.WithValue(ctx, warmOnlyKey{}, true)
 	var warmed atomic.Int64
 	next := make(chan core.RatingKey)
@@ -1042,6 +1076,11 @@ func (c *Catalog) warmKeys(ctx context.Context, keys []core.RatingKey) (int, err
 					}
 					return
 				}
+				// Here nobody can have joined the title yet: behind its own write
+				// there may be a person who has opened it.
+				if _, err := payForWrites(ctx, c.db); err != nil {
+					continue
+				}
 				if _, err := c.Get(ctx, k); err == nil {
 					warmed.Add(1)
 				}
@@ -1050,6 +1089,9 @@ func (c *Catalog) warmKeys(ctx context.Context, keys []core.RatingKey) (int, err
 	}
 feed:
 	for _, k := range keys {
+		if !pause.wait(ctx) {
+			break
+		}
 		select {
 		case next <- k:
 		case <-ctx.Done():
@@ -1196,6 +1238,9 @@ func (c *Catalog) storePersonCredits(ctx context.Context, personID int64, person
 	if len(links) == 0 && personIMDB == "" {
 		return nil
 	}
+	// On PostgreSQL each credit locks the row of its title. Every writer takes those in
+	// the order of their keys, or two of them can wait for each other.
+	slices.SortStableFunc(links, func(a, b creditLink) int { return cmp.Compare(a.key, b.key) })
 	err := c.retryCatalogWrite(ctx, func(ctx context.Context) error {
 		tx, err := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
 		if err != nil {

@@ -124,8 +124,8 @@ func TestCallersTransactionRunsOnce(t *testing.T) {
 }
 
 // A press on an episode in two versions has the season's row before the second version's
-// list. Beside a writer that has that list and goes on to the season both end, and each
-// version has one search.
+// list. Beside a writer that has that list and goes on to the season it gets through, whichever
+// of the two PostgreSQL ends, and each version has one search.
 func TestPressBesideAnotherWriter(t *testing.T) {
 	shows := newShowWorld(t, Policy{All: true}, 1)
 	keptIn(t, shows.s, shows.show.TitleKey, []Version{{AutoSlot, "HD"}, {"uhd", "4K"}})
@@ -144,8 +144,7 @@ func TestPressBesideAnotherWriter(t *testing.T) {
 		batch, err = Service{Store: w.s}.Act(ctx, keeper, episode, ActionSearch)
 		return err
 	})
-	check(t, w.s.WithTx(other).lockSeasons(w.ctx, `show_key=?`, w.show.TitleKey))
-	check(t, other.Commit())
+	w.circle(other, func() error { return w.s.WithTx(other).lockSeasons(w.ctx, `show_key=?`, w.show.TitleKey) })
 	check(t, <-pressed)
 	if got := began(t, w.s, episode, last); got != "auto retry, uhd retry" {
 		t.Errorf("began %q", got)
@@ -156,7 +155,7 @@ func TestPressBesideAnotherWriter(t *testing.T) {
 }
 
 // Titles that get another profile, beside a writer that takes them the other way round:
-// both end, and all have it.
+// whichever of the two PostgreSQL ends, all have it.
 func TestMovedProfileRunsAgain(t *testing.T) {
 	shows := newShowWorld(t, Policy{}, 1)
 	w := newRaceWorld(t, shows)
@@ -170,8 +169,7 @@ func TestMovedProfileRunsAgain(t *testing.T) {
 	}
 	other := w.begin(func(ctx context.Context, tx *sql.Tx) error { return lock(ctx, tx, films[1]) })
 	moved := w.start(func(ctx context.Context) error { return w.s.MoveProfiles(ctx, []ProfileMove{{From: "Old", To: "New"}}) })
-	check(t, lock(w.ctx, other, films[0]))
-	check(t, other.Commit())
+	w.circle(other, func() error { return lock(w.ctx, other, films[0]) })
 	check(t, <-moved)
 	var got []string
 	for _, film := range films {

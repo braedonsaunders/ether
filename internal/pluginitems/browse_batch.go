@@ -55,12 +55,16 @@ func (s *Service) BrowseBatch(ctx context.Context, queries []BrowseQuery) ([]Bro
 		return nil, fmt.Errorf("pluginitems: library_id is required")
 	}
 
+	own, err := s.own(ctx, libID)
+	if err != nil {
+		return nil, err
+	}
 	var (
 		eligible  []browseBatchEntry
 		fallbacks []int
 	)
 	for i, q := range queries {
-		if q.LibraryID != libID {
+		if own || q.LibraryID != libID {
 			fallbacks = append(fallbacks, i)
 			continue
 		}

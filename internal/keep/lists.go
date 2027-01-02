@@ -20,8 +20,6 @@ import (
 // what is on it: it is one more reason of ordinary keeps. keep_lists has the
 // lists, keep_list_titles what each one has and what became of it (ListState).
 const (
-	listStep     = 50
-	listRankStep = 51
 	// listLookEvery is how often a list is read when nothing tells of a change
 	// (LookAtList). It is a reading of what Ether has stored.
 	listLookEvery = time.Hour
@@ -30,29 +28,28 @@ const (
 	listOldAfter = 14 * 24 * time.Hour
 )
 
-func init() {
-	// A list's row stays when it is switched off (enabled): what was stopped by
-	// hand and what is still held are told by its titles. source is who can read
-	// it, in the reader's own words; by_id who switched it on; policy how much of
-	// a show it keeps; most how many of its first titles count, 0 for all;
-	// now_on that only those count that are added from now on.
-	// stamp is that of its last new reading (ListStamp), stamped_at when that was and
-	// had how many titles it had then; read_at when it was last read, new or not, and
-	// name what a person called it by then; settled_at when its beginning was over (List.SettledAt), 0 until then.
-	// revision is the version of the list: a person's choice raises it, and so do
-	// titles that begin to wait for a yes. Nothing that began at another one is
-	// written. asked is the one at which they began to wait while none did, so that
-	// the owner is told once of a question. trouble is why it does not go on
-	// (ListTrouble), rest_until until when none of its titles is kept.
-	//
-	// Of a title: place is where it was on the list while it waited; on_list that
-	// the last reading had it; missed_at and missed since when and how often it is
-	// missing (missing); after_at until when it is put off.
-	//
-	// A job's rank is 0 when a person wants its title, 1 when only lists do
-	// (rankSQL): people come first. Its index has a step of its own, so that it is
-	// built while the server runs.
-	store.Register("keep", listStep, `
+// A list's row stays when it is switched off (enabled): what was stopped by
+// hand and what is still held are told by its titles. source is who can read
+// it, in the reader's own words; by_id who switched it on; policy how much of
+// a show it keeps; most how many of its first titles count, 0 for all;
+// now_on that only those count that are added from now on.
+// stamp is that of its last new reading (ListStamp), stamped_at when that was and
+// had how many titles it had then; read_at when it was last read, new or not, and
+// name what a person called it by then; settled_at when its beginning was over (List.SettledAt), 0 until then.
+// revision is the version of the list: a person's choice raises it, and so do
+// titles that begin to wait for a yes. Nothing that began at another one is
+// written. asked is the one at which they began to wait while none did, so that
+// the owner is told once of a question. trouble is why it does not go on
+// (ListTrouble), rest_until until when none of its titles is kept.
+//
+// Of a title: place is where it was on the list while it waited; on_list that
+// the last reading had it; missed_at and missed since when and how often it is
+// missing (missing); after_at until when it is put off.
+//
+// A job's rank is 0 when a person wants its title, 1 when only lists do
+// (rankSQL): people come first. Its index has a step of its own, so that it is
+// built while the server runs.
+const listTables = `
 CREATE TABLE keep_lists(
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  source TEXT NOT NULL UNIQUE,
@@ -91,12 +88,7 @@ CREATE INDEX keep_list_titles_waiting ON keep_list_titles(place,list_id) WHERE s
 CREATE INDEX keep_list_titles_asking ON keep_list_titles(list_id) WHERE state='asking';
 CREATE INDEX keep_list_titles_leaving ON keep_list_titles(list_id,title_key) WHERE state='leaving';
 CREATE INDEX keep_list_titles_after ON keep_list_titles(after_at) WHERE after_at>0;
-ALTER TABLE keep_jobs ADD COLUMN rank INTEGER NOT NULL DEFAULT 0;
-`+historyListColumns)
-	store.Register("keep", listRankStep, `
-CREATE INDEX keep_jobs_rank ON keep_jobs(rank,due_at,id) WHERE due_at IS NOT NULL;
-`)
-}
+`
 
 // ListTrouble is why a list does not go on by itself just now.
 type ListTrouble string
@@ -192,7 +184,7 @@ func (l List) left() Reason { return Reason{Reason: ReasonLeft, Source: l.reason
 
 // listsReady is nil once lists can keep titles.
 func (s *Store) listsReady(ctx context.Context) error {
-	ok, err := s.applied(ctx, "keep", renumberStep, everHeldStep, showReasonsStep, showPassStep, seasonTurnStep, listStep, listRankStep)
+	ok, err := s.applied(ctx, "keep", SchemaStep)
 	if err == nil && !ok {
 		err = ErrPending
 	}

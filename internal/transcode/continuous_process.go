@@ -112,13 +112,6 @@ func (m *Manager) startContinuousCommand(ctx context.Context, cmd Command, drain
 		}
 	}}
 	cmd.Stderr = stderrLines
-	rejected := cmd.hardwareRejectedParameters
-	if rejected != nil {
-		cmd.hardwareRejectedParameters = func() bool {
-			stderrLines.Flush()
-			return rejected()
-		}
-	}
 	cmd.channelWork, cmd.measuring = true, ctx.Value(measuringKey{}) != nil
 	cmd.Background = cmd.Background || besideViewers(ctx)
 	p, e := startHardwareCommand(ctx, m.runner, cmd)
@@ -132,15 +125,13 @@ func (m *Manager) startContinuousCommand(ctx context.Context, cmd Command, drain
 		defer m.continuousWG.Done()
 		select {
 		case <-ctx.Done():
-			if ctx.Err() == context.DeadlineExceeded && (rejected == nil || !rejected()) {
-				coolDownHardwareProcess(p)
-			}
 		case <-m.stop:
 		case <-p.Done():
 			if drain {
 				for _, s := range sockets {
 					s.expireAccept()
 				}
+				stderrLines.Flush()
 				c.err = p.Err()
 				if release != nil {
 					release()
@@ -154,6 +145,7 @@ func (m *Manager) startContinuousCommand(ctx context.Context, cmd Command, drain
 			s.close()
 		}
 		p.Stop()
+		stderrLines.Flush()
 		c.err = p.Err()
 		if release != nil {
 			release()

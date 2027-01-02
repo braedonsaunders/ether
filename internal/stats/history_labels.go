@@ -18,8 +18,12 @@ const historyLabelFill = `CREATE TABLE stats_history_labels_fill(id INTEGER PRIM
 INSERT INTO stats_history_labels_fill(id,last,done) VALUES(1,NULL,0);`
 
 // historyLabelCovered says the fill has counted the play with ID id.
-func historyLabelCovered(id string) string {
-	return `COALESCE((SELECT done=1 OR last>=` + id + ` FROM stats_history_labels_fill WHERE id=1),1=0)`
+func historyLabelCovered(id string) string { return playCovered("stats_history_labels_fill", id) }
+
+// playCovered says that a fill by play ID, whose place stands in the table fill, has
+// counted the play with ID id.
+func playCovered(fill, id string) string {
+	return `COALESCE((SELECT done=1 OR last>=` + id + ` FROM ` + fill + ` WHERE id=1),1=0)`
 }
 
 func init() {

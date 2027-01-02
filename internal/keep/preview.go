@@ -277,7 +277,7 @@ func (s *Store) readKeptEpisodes(ctx context.Context, episodes []PreviewEpisode,
 	if len(ids) == 0 {
 		return nil
 	}
-	if ready, err := s.applied(ctx, "keep", 18, jobColumnsStep); err != nil || !ready {
+	if ready, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ready {
 		return cmp.Or(err, ErrPending)
 	}
 	var page Page

@@ -174,10 +174,16 @@ function DrawerSaveActions({
   saving,
   disabled,
   error,
+  saveLabel = t("Save"),
   onSave,
   onDiscard,
 }: SaveBarProps & { footer: DrawerSaveFooter }) {
   useUnsavedGuard(dirty);
+  const id = useId();
+  useEffect(() => {
+    if (!dirty) return;
+    return setSaveBarDirty(id);
+  }, [dirty, id]);
   if (!footer.target) return null;
   return createPortal(
     <div className="flex w-full flex-wrap items-center justify-end gap-2">
@@ -188,7 +194,7 @@ function DrawerSaveActions({
             {t("Cancel")}
           </Button>
           <Button type="button" disabled={saving || disabled} onClick={() => void onSave()}>
-            {saving ? t("Saving…") : t("Save")}
+            {saving ? t("Saving…") : saveLabel}
           </Button>
         </>
       ) : (

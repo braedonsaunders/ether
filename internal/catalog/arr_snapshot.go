@@ -40,8 +40,14 @@ CREATE TABLE arr_reported_roots (
 	const nodeRootURL = "ALTER TABLE arr_node_roots ADD COLUMN arr_url TEXT NOT NULL DEFAULT '';"
 	store.Register("arr_sync", 9, nodeRootURL)
 	store.RegisterDialect("arr_sync", 9, store.Postgres, nodeRootURL)
+	// The index reads the whole answer that an Arr gave for each title, seconds on a hard
+	// disk with many. So it is built after the server listens, and once: /5 built it for
+	// some and /6 again.
+	const folders = "arr_titles_folder"
+	store.RegisterAfterVersion(folders, 1, "arr_sync", 6)
 	for _, dialect := range []store.Dialect{store.SQLite, store.Postgres} {
-		index := `CREATE INDEX arr_titles_folder ON arr_titles(source_id,arr_url,` + ArrTitleFolderSQL(dialect) + `);`
+		store.RegisterDialect(folders, 1, dialect,
+			`CREATE INDEX IF NOT EXISTS arr_titles_folder ON arr_titles(source_id,arr_url,`+ArrTitleFolderSQL(dialect)+`);`)
 		var parser, dropTriggers string
 		if dialect == store.Postgres {
 			// PostgreSQL 14 stores the snapshot as TEXT and needs an immutable
@@ -63,9 +69,8 @@ DROP FUNCTION arr_project_downloads();`
 DROP TRIGGER arr_project_downloads_update;
 DROP TRIGGER arr_project_downloads_delete;`
 		}
-		store.RegisterDialect("arr_sync", 5, dialect, parser+index)
-		store.RegisterDialect("arr_sync", 6, dialect, parser+
-			`DROP INDEX arr_titles_folder;`+index+dropTriggers+
+		store.RegisterDialect("arr_sync", 5, dialect, parser+"SELECT 1;")
+		store.RegisterDialect("arr_sync", 6, dialect, parser+`DROP INDEX IF EXISTS arr_titles_folder;`+dropTriggers+
 			arrSnapshotTriggers(dialect, arrSnapshotJSON(dialect, "a.data")))
 	}
 }

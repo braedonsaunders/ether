@@ -37,7 +37,10 @@ type progressWrite struct {
 	discAuthored     bool
 	publishLocalMark bool
 	plexTree         bool // a mark from Plex, whose history lists films only
+	counts           bool // a touch that also counts a view of the show and the season
 	offline          *frontend.OfflineProgress
+	patch            *frontend.ItemPlaybackPatch // what Jellyfin or Emby sets on an item in one piece
+	reading          *core.ReadingProgress       // the place in a book
 	offlineResult    *frontend.TimelinePersistenceResult
 }
 
@@ -46,6 +49,15 @@ func (w progressWrite) explicit() bool {
 }
 
 func (w progressWrite) completes() bool {
+	switch {
+	case w.patch != nil:
+		_, _, watched := ResolveItemPlayback(*w.patch, w.duration)
+		return watched
+	case w.reading != nil:
+		return w.reading.Fraction >= ReadingCompletedThreshold
+	case w.offline != nil && (w.offline.Played || w.offline.ExplicitCompletion):
+		return w.offline.Played
+	}
 	if w.explicit() {
 		return w.state == "explicit-complete" || w.state == "explicit-offline-complete"
 	}
@@ -55,6 +67,12 @@ func (w progressWrite) completes() bool {
 func (w progressWrite) resumes(resumeAfter time.Duration) bool {
 	if w.explicit() {
 		return w.state == "explicit-resume" || w.state == "explicit-begin"
+	}
+	if w.patch != nil {
+		return w.patch.Position != nil && !w.completes()
+	}
+	if w.reading != nil {
+		return false
 	}
 	if w.state == "progress" {
 		return core.ResumeEligible(w.offset, 0, resumeAfter, true)
@@ -69,7 +87,7 @@ func mergeProgress(old, w progressWrite, resumeAfter time.Duration) progressWrit
 	}
 	// Keep the last active position before a completion. Replaying only the
 	// completion would see the preceding viewing's counted latch.
-	if old.manual() || w.manual() ||
+	if old.manual() || w.manual() || old.given() || w.given() ||
 		old.completes() && (!w.completes() || w.state == "explicit-offline-complete") ||
 		old.resumes(resumeAfter) && !w.resumes(resumeAfter) {
 		w.before = &old
@@ -86,8 +104,23 @@ func (w progressWrite) stopped() bool {
 }
 
 func (w progressWrite) manual() bool {
-	return w.kind == watchScrobble || w.kind == watchUnscrobble ||
+	return w.kind == watchScrobble || w.kind == watchUnscrobble || w.patch != nil && (w.patch.Played != nil || w.patch.PlayCount != nil) ||
 		w.state == "explicit-offline-complete" || w.state == "explicit-offline-clear"
+}
+
+// given reports what somebody sets on an item, not a player's report: it counts whatever has
+// been before it, and no report after it is late.
+func (w progressWrite) given() bool {
+	return w.patch != nil || w.reading != nil || w.offline != nil
+}
+
+// played reports a write that comes from a play. An edit of the item has its length with
+// it, too, and is one only with a position.
+func (w progressWrite) played() bool {
+	if w.patch != nil {
+		return w.patch.Position != nil && *w.patch.Position > 0
+	}
+	return w.offset > 0 || w.duration > 0
 }
 
 func (w progressWrite) terminal() bool {
@@ -155,7 +188,7 @@ func mergePendingWatch(old, w progressWrite, resumeAfter time.Duration) (progres
 			w.at = old.at.Add(time.Nanosecond)
 		}
 		w.before = &old
-		if old.kind == watchTouch {
+		if old.kind == watchTouch && !old.counts {
 			w.before = old.before
 		}
 		return w, true
@@ -163,7 +196,7 @@ func mergePendingWatch(old, w progressWrite, resumeAfter time.Duration) (progres
 	if !w.manual() && w.state != "progress" && w.duration <= 0 {
 		w.duration = old.duration
 	}
-	if !w.manual() {
+	if !w.manual() && !w.given() && !old.given() {
 		previousOrigin := terminalOrigin(old)
 		newViewing := differentViewing(previousOrigin, w.origin)
 		if old.terminal() && !newViewing {
@@ -279,6 +312,9 @@ func reduceWatchAction(cur *row, w progressWrite, now time.Time, resumeAfter tim
 		}
 	case watchTouch:
 		cur.ws.LastViewedAt = now
+		if w.counts {
+			cur.ws.ViewCount++
+		}
 	case watchUnscrobble:
 		applyWatchTransition(cur, unwatch, 0, 0)
 		if w.plexTree {
@@ -287,6 +323,12 @@ func reduceWatchAction(cur *row, w progressWrite, now time.Time, resumeAfter tim
 		cur.ws.Reading = nil
 		cur.recordReadingAction(now)
 	default:
+		if w.patch != nil {
+			return cur.applyPatch(w, now)
+		}
+		if w.reading != nil {
+			return cur.applyReading(w, now)
+		}
 		if !w.explicit() && w.state != "progress" {
 			return reduceTimelineAction(cur, w, now, resumeAfter)
 		}
@@ -448,7 +490,7 @@ func (s *State) foldPendingWatchLocked(ctx context.Context, user int64, keys []c
 			continue
 		}
 		delete(snapshot, key)
-		k := progressKey{user, key}
+		k := progressKey{user: user, key: key}
 		applied, err := s.applyWatchChainLocked(ctx, k, w.progress, true)
 		events = append(events, applied...)
 		if err != nil {
@@ -491,7 +533,7 @@ func (s *State) applyWatchChainLocked(ctx context.Context, k progressKey, w prog
 		var change rowChange
 		switch action.kind {
 		case watchScrobble, watchUnscrobble:
-			actx = context.WithValue(actx, historyScrobbleKey{}, action.kind == watchScrobble)
+			actx = context.WithValue(actx, historyScrobbleKey{}, action.kind == watchScrobble && !action.plexTree)
 			change = s.markChange(actx, k.user, action)
 		case watchTouch:
 			change = func(cur *row, now time.Time) (bool, bool, []Event) {

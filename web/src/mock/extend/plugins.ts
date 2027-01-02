@@ -1611,6 +1611,7 @@ export function createPluginsMock(): {
         (perms.viewers?.write_watch_state && perms.viewers.write_watch_state !== "none"),
       );
       const needsFolders = perms.folders === "read";
+      const needsLiveTVSources = perms.livetv === "read";
       const needsOperatorHosts = Boolean(perms.network?.includes("operator"));
       return {
         manifest: catMatch.manifest,
@@ -1619,6 +1620,7 @@ export function createPluginsMock(): {
         permissions: catMatch.item.permissionLines ?? [],
         needsViewers,
         needsFolders,
+        needsLiveTVSources: needsLiveTVSources || undefined,
         needsOperatorHosts: needsOperatorHosts || undefined,
         verified: req.kind === "catalogue",
         stremioOnly: false,

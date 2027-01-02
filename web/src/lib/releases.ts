@@ -304,23 +304,9 @@ export type StarrApp = "radarr" | "sonarr";
  * Media scopes (core.MediaAny/Movie/TV). Every profile serves exactly one
  * media; a client rule may leave it empty to apply to every media.
  */
-export const MEDIA_ANY = "";
 export const MEDIA_MOVIE = "movie";
 export const MEDIA_TV = "tv";
 export type ProfileMedia = typeof MEDIA_MOVIE | typeof MEDIA_TV;
-
-/**
- * The media a profile can serve, in console order. Mirrors
- * core.ProfileMediaTypes; every media option in the console comes from
- * this list, so a new media (such as anime) is one more entry here.
- */
-export const PROFILE_MEDIA: readonly ProfileMedia[] = [MEDIA_MOVIE, MEDIA_TV];
-
-/** Whether a profile or rule scope applies when choosing for media ("" = unknown). */
-export function mediaApplies(scope: string | undefined, media: string | undefined): boolean {
-  if (!media) return true;
-  return !scope || scope === media;
-}
 
 /** The media an import app's profiles describe. */
 export function mediaTypeForApp(app: StarrApp): ProfileMedia {

@@ -9,9 +9,11 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -34,7 +36,8 @@ func pipelineReply(tb testing.TB, payload string) string {
 			lines[i] = "." + line
 		}
 	}
-	return "222 0 <article@test>\r\n" + strings.Join(lines, "\r\n") + ".\r\n"
+	// This reply is reused for different commands. Omit the optional ID.
+	return "222 0\r\n" + strings.Join(lines, "\r\n") + ".\r\n"
 }
 
 // The server refuses to reply until it has read window commands. This catches
@@ -1228,6 +1231,92 @@ func TestBodyPipelineRefillsBeforeReadingTail(t *testing.T) {
 	}
 }
 
+// closedForWrites is a connection whose peer went away after the first writes: nothing
+// more can be sent, but what the peer had answered is still there to read.
+type closedForWrites struct {
+	net.Conn
+	left  atomic.Int32
+	cause error
+}
+
+func (c *closedForWrites) Write(b []byte) (int, error) {
+	if c.left.Add(-1) < 0 {
+		return 0, &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", c.cause)}
+	}
+	return c.Conn.Write(b)
+}
+
+// A command that can no longer be sent says nothing about the articles asked for before
+// it: their answers count, and only the unsent one is asked for again.
+// On a network that is down nobody answers any more: the front fails at once then, and the
+// article goes to another provider without waiting for the time limit.
+func TestBodyRefillThatCannotBeSentLeavesEarlierReplies(t *testing.T) {
+	for _, tc := range []struct {
+		cause error
+		read  bool
+	}{{syscall.ECONNABORTED, true}, {syscall.ECONNRESET, true}, {syscall.EPIPE, true}, {syscall.ENETUNREACH, false}, {syscall.ETIMEDOUT, false}} {
+		t.Run(tc.cause.Error(), func(t *testing.T) { testBodyRefillThatCannotBeSent(t, tc.cause, tc.read) })
+	}
+}
+
+func testBodyRefillThatCannotBeSent(t *testing.T, cause error, read bool) {
+	dial := func(context.Context, string, string) (net.Conn, error) {
+		client, server := net.Pipe()
+		t.Cleanup(func() { client.Close(); server.Close() })
+		go func() {
+			_, _ = io.WriteString(server, "200 ready\r\n")
+			r := bufio.NewReader(server)
+			for range 3 {
+				if _, err := r.ReadString('\n'); err != nil {
+					return
+				}
+			}
+			_, _ = io.WriteString(server, "430 missing\r\n")
+			_, _ = io.WriteString(server, "430 missing\r\n430 missing\r\n")
+		}()
+		c := &closedForWrites{Conn: client, cause: cause}
+		c.left.Store(1) // the window of three commands
+		return c, nil
+	}
+	c, err := Dial(t.Context(), DialOptions{Host: "test", DialContext: dial})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var replies []error
+	asked := 0
+	c.bodyPipelineStarted(t.Context(), []string{"first@test", "second@test", "third@test"}, nil, nil, nil, 3, func(int) (string, func(error)) {
+		asked++
+		return fmt.Sprintf("refill%d@test", asked), func(err error) {
+			if err == nil {
+				t.Error("the refill was sent")
+			}
+		}
+	}, nil, nil, func(i int, _ *yenc.Part, err error) {
+		if i != len(replies) {
+			t.Errorf("reply %d after %d", i, len(replies))
+		}
+		replies = append(replies, err)
+	})
+	if len(replies) != 4 || asked != 1 {
+		t.Fatalf("%d replies after %d refills: %v", len(replies), asked, replies)
+	}
+	for i, err := range replies[:3] {
+		if (read || i == 0) != errors.Is(err, ErrNoSuchArticle) {
+			t.Errorf("article %d got %v, its own answer wanted: %v", i+1, err, read || i == 0)
+		}
+	}
+	if !read && (errors.Is(replies[1], errPipelineUnanswered) || !errors.Is(replies[1], cause)) {
+		t.Errorf("the front got %v", replies[1])
+	}
+	if !errors.Is(replies[3], errPipelineUnanswered) {
+		t.Errorf("the refill got %v", replies[3])
+	}
+	if !c.broken {
+		t.Error("the connection would be used again")
+	}
+}
+
 // The initial flight retains its readahead key after a live-promoted replay.
 func TestBodyRefillUsesWorkerPriority(t *testing.T) {
 	reply := pipelineReply(t, "payload")
@@ -1349,5 +1438,88 @@ func TestAbandonedBodyWithBufferedTerminatorKeepsSocket(t *testing.T) {
 	}
 	if present, err := c.Stat(t.Context(), "next@test"); err != nil || !present {
 		t.Fatalf("STAT on the same socket = %v, %v", present, err)
+	}
+}
+
+func TestBodyReplyMessageID(t *testing.T) {
+	payload := strings.Repeat("x", yenc.ProgressStep)
+	_, body, _ := strings.Cut(pipelineReply(t, payload), "\r\n")
+	for _, tc := range []struct {
+		status        string
+		wrong, prefix bool
+	}{
+		// Only an exact echo can publish a prefix.
+		{"222 12 <asked@test> body follows", false, true},
+		{"222 0 <Asked@TEST>", false, false},
+		{"222 0 <other@test> body follows", true, false},
+		{"222 123\t<other@test> requested <asked@test>", true, false},
+		// No ID in its field. Read the complete article as usual.
+		{"222 12 other@test", false, false},
+		{"222 <Asked@test>", false, false},
+		{"222 0 other@test requested <asked@test>", false, false},
+		{"222 0 body follows <cached>", false, false},
+		{"222 0 body from news@provider.test", false, false},
+		{"222 0 0 <other@test>", false, false},
+		{"222 invalid <other@test>", false, false},
+		{"222 0 <other@test", false, false},
+		{"222 0 <other@test>suffix", false, false},
+		{"222 0 <cached>", false, false},
+		{"222 0 asked@test", false, false},
+		{"222 0 0", false, false},
+		{"222 0", false, false},
+		{"222 body follows", false, false},
+		{"222", false, false},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			reply := tc.status + "\r\n" + body
+			dial := func(replies ...string) *Conn {
+				c, err := Dial(t.Context(), DialOptions{Host: "test", DialContext: pipelineDial(t, len(replies), replies, nil)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { c.Close() })
+				return c
+			}
+			check := func(path string, c *Conn, part *yenc.Part, err error) {
+				t.Helper()
+				if tc.wrong {
+					if err == nil || isNetworkError(err) || part != nil || !c.Broken() {
+						t.Errorf("%s mismatch: error=%v, broken=%v", path, err, c.Broken())
+					}
+				} else if err != nil || part == nil || string(part.Data) != payload || c.Broken() {
+					t.Errorf("%s failed: %v, broken=%v", path, err, c.Broken())
+				}
+			}
+			one := dial(reply)
+			part, err := one.BodyDecode(t.Context(), "<asked@test>", nil)
+			check("single", one, part, err)
+
+			progressive := dial(reply)
+			reported := false
+			progressive.bodyPipelineStarted(t.Context(), []string{"asked@test"}, &yenc.DecodeOptions{},
+				func(yenc.Header, []byte) { reported = true }, nil, 1, nil, nil, nil,
+				func(_ int, p *yenc.Part, err error) { check("progressive", progressive, p, err) })
+			if reported != tc.prefix {
+				t.Errorf("prefix published = %t, want %t", reported, tc.prefix)
+			}
+
+			window := dial(reply, "222 0 <next@test>\r\n"+body)
+			var delivered int
+			window.bodyPipeline(t.Context(), []string{"asked@test", "next@test"}, nil, func(i int, p *yenc.Part, err error) {
+				delivered++
+				if i == 0 {
+					check("pipeline", window, p, err)
+				} else if tc.wrong {
+					if p != nil || !errors.Is(err, errPipelineUnanswered) {
+						t.Errorf("tail was not left for retry: %v", err)
+					}
+				} else {
+					check("tail", window, p, err)
+				}
+			})
+			if delivered != 2 {
+				t.Errorf("delivered %d results", delivered)
+			}
+		})
 	}
 }

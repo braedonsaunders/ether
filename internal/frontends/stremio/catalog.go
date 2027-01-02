@@ -122,13 +122,11 @@ func (i *instance) itemRefs(r *http.Request, viewer *frontend.Viewer, titles []f
 }
 
 func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
-	credential := r.PathValue("credential")
-	viewer, err := i.host.Identity.Resolve(r.Context(), credential)
-	if err != nil || viewer == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+	credential, viewer := i.signedIn(w, r)
+	if viewer == nil {
 		return
 	}
-	i.observeClient(r, credential, viewer)
+	var err error
 	typ, id := r.PathValue("type"), r.PathValue("id")
 	catalogID := strings.TrimSuffix(id, ".json")
 	collectionKey := collectionKeyFromCatalog(catalogID)

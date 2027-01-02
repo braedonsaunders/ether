@@ -134,7 +134,7 @@ func TestPartCandidatesCachePreservesWinnerAndExpires(t *testing.T) {
 	}
 
 	// Negative resolution clears candidates and surfaces ErrNotAvailable.
-	if err := s.SaveNegativePartResolution(ctx, ref, nil); err != nil {
+	if err := s.SaveNegativePartResolution(ctx, ref, nil, ""); err != nil {
 		t.Fatalf("SaveNegativePartResolution: %v", err)
 	}
 	if _, ok, err := s.GetPartCandidates(ctx, ref, nil); !ok || !errors.Is(err, core.ErrNotAvailable) {
@@ -228,7 +228,7 @@ func TestSavePartCandidatesClearsWinnerTheListOmits(t *testing.T) {
 		t.Fatalf("matcher: winner = (%q, %v), want kept a", id, ok)
 	}
 	// Negative row: unchanged behaviour (stays cleared, becomes positive candidates only).
-	if err := s.SaveNegativePartResolution(ctx, ref, nil); err != nil {
+	if err := s.SaveNegativePartResolution(ctx, ref, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SavePartCandidates(ctx, ref, nil, []core.PlayableSource{b}, nil); err != nil {
@@ -313,7 +313,7 @@ func TestSavePartCandidatesKeepsWinnerSavedAfterTheRead(t *testing.T) {
 		{name: "same source saved again", winner: old},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
 			if err := s.SavePartResolution(ctx, ref, nil, old); err != nil {
 				t.Fatal(err)

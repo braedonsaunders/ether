@@ -20,7 +20,7 @@ const accountInterval = 6 * time.Hour
 // First evidence on a copy that was on no schedule is from before, and a
 // freeze of its account can have ended since: it counts no more (wipeEvidence).
 func (s *Store) trackHold(ctx context.Context, id int64, now time.Time) error {
-	failures, err := s.applied(ctx, "keep", failedAtStep)
+	failures, err := s.applied(ctx, "keep", SchemaStep)
 	if err != nil {
 		return err
 	}

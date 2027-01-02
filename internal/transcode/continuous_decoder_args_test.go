@@ -11,97 +11,95 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-func TestLiveSlowHardwareDecoderLatchesCPUForItsGrant(t *testing.T) {
+func TestSlowStretchLeavesTheChannelOnTheCard(t *testing.T) {
 	state := &LiveDecodeState{}
 	d := &liveHardwareDecoder{manager: &Manager{}, request: DecoderRequest{LiveDecode: state}}
-	d.current.Store(&continuousDecoder{})
-	if requested, _ := d.RetrySlowLiveVideo(); requested || state.FallbackReason() != "" {
-		t.Fatal("a CPU decoder requested another CPU decoder")
-	}
-	d.current.Store(&continuousDecoder{hardwareFault: make(chan struct{})})
-	if requested, _ := d.RetrySlowLiveVideo(); !requested || state.FallbackReason() == "" {
-		t.Fatal("a slow hardware decoder did not select CPU for the grant")
-	}
-	if requested, _ := d.RetrySlowLiveVideo(); requested {
-		t.Fatal("the same grant requested a second CPU replacement")
-	}
-}
-
-func TestLiveSlowHardwareDecoderRemembersSourceFormat(t *testing.T) {
-	manager := &Manager{}
-	hw := &hardwareState{hw: core.HWAccel{Name: AccelQSV, Device: "gpu0"}}
-	video := core.StreamInfo{Codec: "mpeg2video", Width: 1920, Height: 1080, FieldOrder: "tt"}
-	request := DecoderRequest{InputVideo: &video, LiveDecode: &LiveDecodeState{}}
-	d := &liveHardwareDecoder{manager: manager, request: request}
-	d.current.Store(&continuousDecoder{hardwareFault: make(chan struct{}), liveSpeedKey: liveSpeedKey(hw, request)})
-	if requested, _ := d.RetrySlowLiveVideo(); !requested {
-		t.Fatal("expected a slow hardware report")
-	}
-	retune := request
-	retune.LiveDecode = &LiveDecodeState{}
-	if !manager.liveDecodeSpeeds.wasSlow(liveSpeedKey(hw, retune)) {
-		t.Fatal("a new grant lost the previous hardware speed decision")
-	}
-	for _, other := range []core.StreamInfo{
-		{Codec: "h264", Width: 1920, Height: 1080, FieldOrder: "tt"},
-		{Codec: "mpeg2video", Width: 1280, Height: 720, FieldOrder: "tt"},
-		{Codec: "mpeg2video", Width: 1920, Height: 1080, FieldOrder: "progressive"},
-		{Codec: "mpeg2video", Width: 1920, Height: 1080, FieldOrder: "unknown"},
-	} {
-		retune.InputVideo = &other
-		if manager.liveDecodeSpeeds.wasSlow(liveSpeedKey(hw, retune)) {
-			t.Fatalf("a different source format inherited the fallback: %+v", other)
+	for _, dec := range []*continuousDecoder{{}, {hardwareFault: make(chan struct{})}} {
+		d.current.Store(dec)
+		if d.RetrySlowLiveVideo() || state.FallbackReason() != "" {
+			t.Fatal("a slow decoder asked for another one")
 		}
 	}
-	retune.InputVideo = &video
-	otherGPU := &hardwareState{hw: core.HWAccel{Name: AccelQSV, Device: "gpu1"}}
-	if manager.liveDecodeSpeeds.wasSlow(liveSpeedKey(otherGPU, retune)) {
-		t.Fatal("another GPU inherited the fallback")
-	}
 }
 
-func TestLiveSlowHardwareDecoderRemembersInputWithUnknownScan(t *testing.T) {
-	manager := &Manager{}
-	hw := &hardwareState{hw: core.HWAccel{Name: AccelVAAPI, Device: "gpu0"}}
-	video := core.StreamInfo{Codec: "h264", Width: 1920, Height: 1080}
-	request := DecoderRequest{SessionID: "broadcast-channel-admit-first", InputVideo: &video, LiveInputKey: "station-input", LiveDecode: &LiveDecodeState{}}
-	d := &liveHardwareDecoder{manager: manager, request: request}
-	d.current.Store(&continuousDecoder{hardwareFault: make(chan struct{}), liveSpeedKey: liveSpeedKey(hw, request)})
-	if requested, trial := d.RetrySlowLiveVideo(); !requested || trial {
-		t.Fatal("slow hardware should request CPU decoding")
-	}
-	retune := request
-	retune.SessionID = "broadcast-channel-admit-second"
-	retune.LiveDecode = &LiveDecodeState{}
-	key := liveSpeedKey(hw, retune)
-	if !manager.liveDecodeSpeeds.wasSlow(key) {
-		t.Fatal("a new grant for the same input lost the decision")
-	}
-	smaller, interlaced := video, video
-	smaller.Height = 720
-	interlaced.FieldOrder = "tt"
-	for _, tc := range []struct {
-		name, input string
-		video       *core.StreamInfo
-	}{
-		{"backup input", "backup-input", &video},
-		{"missing input key", "", &video},
-		{"changed dimensions", retune.LiveInputKey, &smaller},
-		{"known scan type", retune.LiveInputKey, &interlaced},
-	} {
-		different := retune
-		different.LiveInputKey, different.InputVideo = tc.input, tc.video
-		if manager.liveDecodeSpeeds.wasSlow(liveSpeedKey(hw, different)) {
-			t.Errorf("%s reused the decision", tc.name)
+func TestSlowUHDReadStaysOnCard(t *testing.T) {
+	for _, scan := range []string{"progressive", "tt"} {
+		state := &LiveDecodeState{}
+		req := DecoderRequest{Live: true, LiveDecode: state, InputVideo: &core.StreamInfo{Codec: "hevc", Width: 3840, Height: 2160, FrameRate: 50, FieldOrder: scan}, Format: RawFormat{Width: 1920, Height: 1080, FPSNum: 50, FPSDen: 1}}
+		if scan == "tt" {
+			req.InputVideo.FrameRate, req.InputVideo.Interlaced = 25, true
+		}
+		d := &liveHardwareDecoder{request: req, accel: core.HWAccel{Name: AccelVAAPI}}
+		d.current.Store(&continuousDecoder{hardwareFault: make(chan struct{})})
+		if !d.RetrySlowLiveVideo() || d.RetrySlowLiveVideo() || state.FallbackReason() != "" {
+			t.Fatal("expected one lighter read on the same card")
+		}
+		feat := features{hwaccels: map[string]bool{"vaapi": true}, filters: map[string]bool{"scale_vaapi": true, "deinterlace_vaapi": true, "hwdownload": true}}
+		graph := liveHardwareGraph(d.accel, feat, req, AccelVAAPI)
+		filter := liveDecoderVideoFilter(req.Format, graph, req.InputVideo)
+		if argValue(graph.input, "-hwaccel") != "vaapi" || !strings.Contains(filter, "fps=50/2,scale_vaapi=") || !strings.HasSuffix(filter, "fps=50/1") || strings.Contains(filter, "rate=field") {
+			t.Fatalf("heavy path still in use: %v %s", graph.input, filter)
+		}
+		if scan == "progressive" && argValue(graph.input, "-skip_frame") != "noref" {
+			t.Fatal("unreferenced pictures still decoded")
+		}
+		req.LiveDecode = &LiveDecodeState{}
+		if graph := liveHardwareGraph(d.accel, feat, req, AccelVAAPI); hasArg(graph.input, "-skip_frame") {
+			t.Fatal("another channel inherited the lighter read")
 		}
 	}
 }
 
 func TestLiveFramePTSUsesExactTicks(t *testing.T) {
 	const log = "[Parsed_showinfo_4 @ 0x1] n:  10 pts: 2500001 pts_time:100000"
-	got, ok := liveFramePTS(log, 1, 25)
-	if want := 100000*time.Second + 40*time.Millisecond; !ok || got != want {
-		t.Fatalf("source timestamp = %v (%v), want %v", got, ok, want)
+	got := liveLogStamps(log)
+	if want := 100000*time.Second + 40*time.Millisecond; len(got) != 1 || got[0].sound || got[0].at(1, 25) != want {
+		t.Fatalf("source timestamp = %v, want %v", got, want)
+	}
+}
+
+// The lines are ffmpeg 9.1's own: its picture and sound filters wrote at once.
+func TestEveryStampInTheLogIsRead(t *testing.T) {
+	const picture = "n: 212 pts:    212 pts_time:8.48    duration:      1 duration_time:0.04    fmt:yuv420p cl:unspecified sar:1/1 s:128x72 i:P iskey:1 type:I "
+	const sound = "n:358 pts:398995 pts_time:8.312396 fmt:s16 channels:2 chlayout:"
+	const older = "n:1 pts:1024 pts_time:0.0213333 pos:-1 fmt:s16 channels:2 chlayout:"
+	for name, tc := range map[string]struct {
+		line string
+		want []logStamp
+	}{
+		"a picture":                      {"[Parsed_showinfo_1 @ 0x1] " + picture, []logStamp{{212, false}}},
+		"a sound block":                  {"[Parsed_ashowinfo_2 @ 0x2] " + sound + "stereo rate:48000 nb_samples:1114 checksum:625EBFA4 plane_checksums: [ 625EBFA4 ]", []logStamp{{398995, true}}},
+		"a picture inside a sound block": {"[Parsed_ashowinfo_2 @ 0x2] " + sound + "stereo rate:48000 nb_samples:1114 checksum:625EBFA4 plane_checksums: [ 625EBFA4 " + picture, []logStamp{{398995, true}, {212, false}}},
+		"a picture right behind":         {"[Parsed_ashowinfo_2 @ 0x2] " + sound + picture + "stereo rate:48000", []logStamp{{398995, true}, {212, false}}},
+		"sound inside a picture":         {"[Parsed_showinfo_1 @ 0x1] " + picture + sound + "stereo rate:48000", []logStamp{{212, false}, {398995, true}}},
+		"a picture inside a warning":     {"[h264 @ 0x3] concealing " + picture, []logStamp{{212, false}}},
+		"a picture without a time":       {"[Parsed_showinfo_1 @ 0x1] n:   3 pts:  NOPTS pts_time:NOPTS   duration:      0 fmt:yuv420p", []logStamp{{-1, false}}},
+		"an older ffmpeg's picture":      {"[Parsed_showinfo_1 @ 0x1] n:   3 pts:      3 pts_time:0.12 pos:  4711 fmt:yuv420p sar:1/1", []logStamp{{3, false}}},
+		"an older ffmpeg's sound":        {"[Parsed_ashowinfo_2 @ 0x2] " + older + "stereo rate:48000 nb_samples:1024 checksum:625EBFA4 plane_checksums: [ 625EBFA4 ]", []logStamp{{1024, true}}},
+		"a picture inside that":          {"[Parsed_ashowinfo_2 @ 0x2] " + older + "n:   3 pts:      3 pts_time:0.12    pos:     4711 fmt:yuv420p sar:1/1 s:128x72 stereo rate:48000", []logStamp{{1024, true}, {3, false}}},
+		"that inside a picture":          {"[Parsed_showinfo_1 @ 0x1] n:   3 pts:      3 pts_time:0.12    pos:       -1 fmt:yuv420p sar:1/1 " + older + "stereo", []logStamp{{3, false}, {1024, true}}},
+		"two pictures inside sound":      {"[Parsed_ashowinfo_2 @ 0x2] " + sound + picture + "stereo " + picture + "rate:48000", []logStamp{{398995, true}, {212, false}, {212, false}}},
+		"a title that looks like it":     {"    service_name    : pts: 5 pts_time:5 n: x pts: 7 pts_time:7", nil},
+		"a stamp cut short":              {"[Parsed_showinfo_1 @ 0x1] n: 212 pts:    212", nil},
+		"no stamp":                       {"frame= 212 fps= 25 q=-0.0 size=1 time=00:00:08.48 bitrate=1 speed=1x", nil},
+	} {
+		if got := liveLogStamps(tc.line); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		}
+		// However the reads cut the log, every stamp comes once.
+		log := tc.line + "\r\n" + tc.line + "\n"
+		for cut := range len(log) {
+			for _, second := range []int{cut, (cut + len(log)) / 2} {
+				var got []logStamp
+				w := &lineWriter{fn: func(line string) { got = append(got, liveLogStamps(line)...) }}
+				for _, piece := range []string{log[:cut], log[cut:second], log[second:]} {
+					_, _ = w.Write([]byte(piece))
+				}
+				if want := append(slices.Clone(tc.want), tc.want...); !slices.Equal(got, want) {
+					t.Fatalf("%s, cut at %d and %d: %v, want %v", name, cut, second, got, want)
+				}
+			}
+		}
 	}
 }
 
@@ -203,11 +201,25 @@ func TestLiveHardwareDecoderArgs(t *testing.T) {
 						}
 					}
 					fallback := liveHardwareGraph(hw, features{}, r, tc.route)
-					if len(fallback.input) != 0 || !strings.Contains(liveDecoderVideoFilter(f, fallback), liveCPUDeinterlace+",scale=") {
+					if len(fallback.input) != 0 || !strings.Contains(liveDecoderVideoFilter(f, fallback, nil), liveCPUDeinterlace+",scale=") {
 						t.Fatalf("missing capabilities must select the original CPU decoder graph: %+v", fallback)
 					}
 				})
 			}
 		})
 	}
+}
+
+func TestScheduledHEVCFieldsOnMac(t *testing.T) {
+	m := (&Manager{}).setTestState(hardwareState{hw: core.HWAccel{Name: AccelVideoToolbox}, feat: testFeatures()})
+	r := DecoderRequest{InputURL: "/media/film.mp4", Format: RawFormat{Width: 1920, Height: 1080, FPSNum: 50, FPSDen: 1}, InputVideo: &core.StreamInfo{Codec: "hevc", Width: 1920, Height: 1080, Interlaced: true}}
+	u, _ := url.Parse(r.InputURL)
+	args := func() []string {
+		return m.continuousDecoderArgs(r, u, liveDecodeGraph{}, "tcp://127.0.0.1:19001", "tcp://127.0.0.1:19002")
+	}
+	mustContain(t, args(), "-hwaccel videotoolbox")
+	mustNotContain(t, args(), hevcFieldFilter)
+	r.InputVideo.HEVCFieldSequence = true
+	mustNotContain(t, args(), "-hwaccel")
+	mustContain(t, args(), hevcFieldFilter+",scale=")
 }

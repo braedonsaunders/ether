@@ -306,12 +306,38 @@ func (s *Service) latest(ctx context.Context, tx *sql.Tx, typ, subjectID string)
 	return r, err
 }
 
-// insert stores a new problem under the next short reference. Two cluster
-// nodes may race for the same number; the unique index refuses the second
-// and Report retries it.
+// errRowChanged is a lost race: another writer changed the problem between
+// this transaction's read and its write.
+var errRowChanged = errors.New("problems: changed while it was being written")
+
+// again makes a write once more for as long as it loses to another writer's.
+// Every server of a cluster sees the same things happen and records them in
+// the one database at once. Each loss means another write went in, and the
+// next try reads the problem as it now is.
+func again(ctx context.Context, write func() error) error {
+	err := write()
+	for try := 0; try < 8 && ctx.Err() == nil && (uniqueViolation(err) || errors.Is(err, errRowChanged)); try++ {
+		err = write()
+	}
+	return err
+}
+
+// nextRef is the next short reference. Read it before looking for the row to
+// add to: a problem another server stores after that takes the same number,
+// the unique index refuses the insert, and the next try finds the row.
+func nextRef(ctx context.Context, tx *sql.Tx) (ref int64, err error) {
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(ref),0)+1 FROM problems`).Scan(&ref)
+	return ref, err
+}
+
+// insert stores a new problem under r.Ref, or the next short reference.
 func (s *Service) insert(ctx context.Context, tx *sql.Tx, r *record) error {
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(ref),0)+1 FROM problems`).Scan(&r.Ref); err != nil {
-		return err
+	if r.Ref == 0 {
+		ref, err := nextRef(ctx, tx)
+		if err != nil {
+			return err
+		}
+		r.Ref = ref
 	}
 	affected, _ := json.Marshal(r.Affected)
 	facts, _ := json.Marshal(r.Facts)
@@ -333,8 +359,10 @@ func (s *Service) update(ctx context.Context, tx *sql.Tx, r *record) error {
 	if err != nil {
 		return err
 	}
-	if n, err := result.RowsAffected(); err != nil || n == 0 {
-		return errors.Join(err, ErrNotFound)
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return errRowChanged
 	}
 	return changeProblemCounts(ctx, tx, r.storedStatus, r.Status)
 }

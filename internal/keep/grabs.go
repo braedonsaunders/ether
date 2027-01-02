@@ -25,7 +25,7 @@ const (
 	GrabUnclear GrabOutcome = ""
 	// GrabSaved: the vault has the NZB.
 	GrabSaved GrabOutcome = "saved"
-	// GrabRefused: the indexer answered without an NZB.
+	// GrabRefused: the indexer answered without an NZB, for good (refusedForGood).
 	GrabRefused GrabOutcome = "refused"
 	// GrabRejected: the NZB has nothing that can be played.
 	GrabRejected GrabOutcome = "rejected"
@@ -35,6 +35,15 @@ const (
 	// more, from SettledAt on, and then never again.
 	GrabWaits GrabOutcome = "waits"
 )
+
+// refusedForGood is in the content_key of a refusal that counts for good. 0.4.3-beta.1
+// left it empty and crossed a release off after one answer, also after one that only
+// said that the indexer had a bad moment: such a release may leave once more, like one
+// of GrabWaits.
+const refusedForGood = "for-good"
+
+// mayLeave is of a receipt whose release may leave once more now.
+const mayLeave = `(outcome='waits' AND settled_at<=? OR outcome='refused' AND content_key='')`
 
 // GrabReceipt is what Keep remembers of one NZB download, for as long as the
 // owner does not unblock the release. Keep does not send that download again,
@@ -100,7 +109,7 @@ func (g *Grab) Depart(ctx context.Context, tx *sql.Tx, indexerID string, release
 	// A download that had to wait leaves under this receipt.
 	where, args, _ := grabWhere(indexerID, releaseIDs)
 	res, err := tx.ExecContext(ctx, `UPDATE keep_grabs SET grab_id=?,outcome='',content_key='',sent_at=?,settled_at=0
- WHERE grab_id IN (SELECT grab_id FROM keep_grabs WHERE `+where+` AND outcome=? AND settled_at<=?)`, append(append([]any{g.ID, ms(at)}, args...), GrabWaits, ms(at))...)
+ WHERE grab_id IN (SELECT grab_id FROM keep_grabs WHERE `+where+` AND `+mayLeave+`)`, append(append([]any{g.ID, ms(at)}, args...), ms(at))...)
 	if err != nil {
 		return err
 	}
@@ -156,11 +165,11 @@ func (g *Grab) Forget(ctx context.Context) error { return g.lift(ctx, g.store.db
 // once more, from until on. more is false when this was that once, and the
 // release is refused.
 func (g *Grab) Wait(ctx context.Context, until time.Time) (more bool, err error) {
-	outcome := GrabWaits
+	outcome, key := GrabWaits, ""
 	if g.last {
-		outcome = GrabRefused
+		outcome, key = GrabRefused, refusedForGood
 	}
-	return !g.last, changed(g.store.db.ExecContext(ctx, `UPDATE keep_grabs SET outcome=?,settled_at=? WHERE grab_id=? AND outcome=''`, outcome, ms(until), g.ID))
+	return !g.last, changed(g.store.db.ExecContext(ctx, `UPDATE keep_grabs SET outcome=?,content_key=?,settled_at=? WHERE grab_id=? AND outcome=''`, outcome, key, ms(until), g.ID))
 }
 
 // lockClaimed locks the rows of the claimed job j and returns ErrStale when
@@ -197,6 +206,9 @@ func (s *Store) lockClaimed(ctx context.Context, tx *sql.Tx, j Job) error {
 func (s *Store) SettleGrab(ctx context.Context, grabID string, outcome GrabOutcome, contentKey string) error {
 	if outcome == GrabUnclear {
 		return errors.New("keep: a download is settled with an outcome")
+	}
+	if outcome == GrabRefused {
+		contentKey = refusedForGood
 	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		at, err := s.WithTx(tx).DatabaseTime(ctx)
@@ -235,6 +247,12 @@ func (s *Store) LookupGrab(ctx context.Context, indexerID string, releaseIDs []s
 		return GrabReceipt{}, err
 	}
 	r.SentAt, r.SettledAt = fromMS(sent), fromMS(settled)
+	if r.Outcome == GrabRefused {
+		if r.ContentKey == "" {
+			r.Outcome = GrabWaits
+		}
+		r.ContentKey = ""
+	}
 	return r, nil
 }
 

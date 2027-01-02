@@ -196,7 +196,7 @@ func TestLargeLogWithoutFramesIsCut(t *testing.T) {
 		t.Fatalf("the checkpointer left %d bytes, %v", size(), err)
 	}
 	fill()
-	waiting, stop := context.WithTimeout(ctx, 30*time.Second)
+	waiting, stop := context.WithTimeout(ctx, 2*time.Minute)
 	defer stop()
 	if err := WaitWALBudget(waiting, db); err != nil || gate.walHolding.Load() || size() != 0 {
 		t.Fatalf("a background writer: %v, held %v, %d bytes left", err, gate.walHolding.Load(), size())

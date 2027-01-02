@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/clusterplayback"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -26,7 +27,7 @@ func (a *App) buildClusterPlaybackOptions(p *deploymentRuntime, ledger *placemen
 
 func (a *App) buildClusterPlaybackOptionsWithGuard(p *deploymentRuntime, ledger *placement.Service, guard *nodewire.Guard) (clusterplayback.Options, error) {
 	self := a.cluster.Self()
-	o := clusterplayback.Options{SurfacePolicy: sessionPolicy, Delivery: deliveryPolicy(), ProtocolSealer: a.cfg, ClockReady: a.privateClockReady, Bus: a.clusterNode(), DB: a.db, Guard: guard, Self: nodewire.Identity{Cluster: a.cfg.Get().Server.MachineIdentifier, NodeID: self.ID, Boot: self.Incarnation}, Roles: p.settings.Roles, Placement: ledger, Endpoint: a.privateEndpoint, MemberRole: a.privateMemberRole, Eligible: a.privateEligible, Capacity: p.settings.Capacity, ClockSkew: time.Duration(p.settings.ClockSkewMillis) * time.Millisecond, ClockBoundKnown: p.settings.ClockBoundKnown, OnTranscodeNodeChanged: a.recordPlayTranscodeNode}
+	o := clusterplayback.Options{SurfacePolicy: sessionPolicy, Delivery: deliveryPolicy(), ProtocolSealer: a.cfg, ClockReady: a.privateClockReady, Bus: a.clusterNode(), DB: a.db, Guard: guard, Self: nodewire.Identity{Cluster: a.cfg.Get().Server.MachineIdentifier, NodeID: self.ID, Boot: self.Incarnation}, Roles: p.settings.Roles, Placement: ledger, Endpoint: a.privateEndpoint, MemberRole: a.privateMemberRole, DatabaseSilent: func() bool { return a.dbAvail.Down() }, DatabaseBack: func() time.Time { return a.dbAvail.HeardFrom() }, Eligible: a.privateEligible, Capacity: p.settings.Capacity, ClockSkew: time.Duration(p.settings.ClockSkewMillis) * time.Millisecond, ClockBoundKnown: p.settings.ClockBoundKnown, OnTranscodeNodeChanged: a.recordPlayTranscodeNode}
 	// Live TV supports direct playback even when FFmpeg is unavailable.
 	o.LiveTVReady = a.livetv != nil && a.liveTVOwnerHandler != nil && a.liveTVOnAirHandler != nil
 	o.AuthorRamp = func(q core.HLSRequest) core.HLSRequest {
@@ -50,6 +51,14 @@ func (a *App) buildClusterPlaybackOptionsWithGuard(p *deploymentRuntime, ledger 
 	// both real worker preflight and execution; all other extensions stay closed.
 	capabilities := remotetranscode.Supported()
 	capabilities.Keyframes = true
+	capabilities.MuxedSubtitles = true
+	capabilities.BurnSubtitles = true
+	// Plex in Chrome, Edge and Firefox plays DASH and reads the selected text
+	// track beside the picture.
+	capabilities.DASH = true
+	capabilities.SoftSubtitles = true
+	capabilities.TextRenditions = true
+	capabilities.KeyframeTimes = true
 	capabilities.AuthoredRamp = true
 	capabilities.CopyTimeline = true
 	o.RemoteCapabilities, o.WorkerCapabilities = capabilities, capabilities
@@ -65,9 +74,15 @@ func (a *App) buildClusterPlaybackOptionsWithGuard(p *deploymentRuntime, ledger 
 				o.Encoder = shared
 			}
 			o.FullServerOffload = true
+			o.WorkerPorts = &p.workerPorts
 			o.LocalAccepting = a.localAcceptingRemoteTranscodes
 			o.LocalBusy = a.localVideoEncoderBusy
-			o.LocalRecovery = a.newLocalRecovery()
+			o.LocalConverting = a.localVideoEncoderCount
+		}
+		// A film goes on here when the server that converts it is lost and no
+		// other one is there, however the cluster was set up.
+		if recovery := a.newLocalRecovery(); recovery != nil {
+			o.LocalRecovery = recovery
 		}
 		o.Roles = roles
 		if local := a.activeTranscoder(); local != nil {
@@ -85,6 +100,9 @@ func (a *App) buildClusterPlaybackOptionsWithGuard(p *deploymentRuntime, ledger 
 		o.SourcePolicy = a.privateSourcePolicy
 		o.Playback = a.playback
 		o.ActiveViewer = a.users.ActiveUser
+		o.SourceHeld = func(playID, session string) bool {
+			return a.frontends != nil && a.frontends.broker != nil && a.frontends.broker.SourceHeld(playID, session)
+		}
 		var err error
 		o.SourceAccess, err = playback.NewSourceAccess(a.playback, 4096, 4096)
 		if err != nil {
@@ -115,7 +133,7 @@ func (a *App) buildClusterPlayback(ctx context.Context, _ config.Config) error {
 	p := a.deployment
 	if p == nil || p.autoManaged {
 		// Auto-managed full servers construct their playback runtime lazily
-		// inside startAutoPrivateSupervisor only when offload is active.
+		// inside the full server's supervisor, once there is another server.
 		return nil
 	}
 	verifier := clusterplayback.NewVerifier()
@@ -228,13 +246,19 @@ func (a *App) privateEligible(ctx context.Context, id nodewire.Identity, role co
 	if err != nil {
 		return err
 	}
+	return a.privateEligibleNode(n, a.cluster.Self().ID, role)
+}
+
+// The source picker already has a membership snapshot. Admission still
+// verifies the exact boot and heartbeat through privateMember above.
+func (a *App) privateEligibleNode(n cluster.Node, self string, role config.NodeRole) error {
 	if n.Caps.Diagnostics != nil && n.Caps.Diagnostics.Clock != nil && !n.Caps.Diagnostics.Clock.Ready {
 		return nodewire.ErrDenied
 	}
-	if id.NodeID == a.cluster.Self().ID && !a.privateClockReady() {
+	if n.ID == self && !a.privateClockReady() {
 		return nodewire.ErrDenied
 	}
-	if n.Draining || id.NodeID == a.cluster.Self().ID && a.nodeDraining() || !n.Caps.Roles.Has(role) || !n.RemoteCompatible(1) {
+	if n.Draining || n.ID == self && a.nodeDraining() || !n.Caps.Roles.Has(role) || !n.RemoteCompatible(1) {
 		return nodewire.ErrDenied
 	}
 	if role == config.RoleTranscode {
@@ -289,7 +313,7 @@ func (a *App) reconcilePrivatePlacement(ctx context.Context, observation *privat
 		}
 		roles = config.NodeRoles{config.RoleTranscode}
 		scopes[config.RoleTranscode] = []string{scope}
-	} else if p.autoManaged && p.settings.Roles.FullServer() && a.transcoder != nil && cfg.Transcode.AcceptRemoteTranscodes && !a.autoPrivateLoopbackBlocked(*cfg) && !cfg.Transcode.VideoTranscodingOff() && a.localHardwareEncoderWorking() && !a.nodeDraining() && pb.Ready() && p.quotaOpen.Load() && a.privateClockReady() {
+	} else if p.autoManaged && p.settings.Roles.FullServer() && a.localAcceptingRemoteTranscodes() && pb.Ready() && p.quotaOpen.Load() && a.privateClockReady() {
 		scope := p.settings.ResourceScope
 		if scope == "" {
 			scope = "node:" + self.ID

@@ -16,7 +16,7 @@ import (
 func (i *instance) similar(w http.ResponseWriter, r *http.Request) {
 	v, token, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	q := r.URL.Query()

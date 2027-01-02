@@ -49,8 +49,9 @@ type Options struct {
 	// inside unpresented backing local-folders libraries. Personal items always
 	// pass an empty matchKind and never expand.
 	ExpandAllowedLibraries func(ctx context.Context, allowed []core.LibraryID, matchKind string) []core.LibraryID
-	// OnMembershipChanged fires after local-file catalogue membership or
-	// episode rows commit, so catalog browse/count caches invalidate.
+	// OnMembershipChanged fires after local-file catalogue membership,
+	// episode rows or a title's files (gone, back, moved, replaced) commit,
+	// so what was kept about the library and its titles is dropped.
 	OnMembershipChanged func(core.LibraryID)
 	// DataDir is Ether’s private storage, which cannot be exposed as a link folder.
 	DataDir string

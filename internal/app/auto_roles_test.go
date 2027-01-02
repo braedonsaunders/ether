@@ -99,7 +99,7 @@ func TestAutoSpecialistRuntimePreparationAndValidation(t *testing.T) {
 	}
 }
 
-func TestClusterWantsAutoPrivateSwitchOffAndSpecialistActivation(t *testing.T) {
+func TestClusterWantsAutoPrivate(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	cfgStore, err := config.Open(dir)
@@ -112,26 +112,28 @@ func TestClusterWantsAutoPrivateSwitchOffAndSpecialistActivation(t *testing.T) {
 	fm := &liveMembers{fakeMembers: fakeMembers{Solo: solo}}
 	a := &App{cfg: cfgStore, cluster: fm, log: quietLog()}
 
-	// Dormant switch-off promise: full server with only non-accepting full-server peer.
+	// A server on its own, or beside one that is gone, opens nothing.
 	fm.set(
 		cluster.Node{ID: "self", Live: true},
-		cluster.Node{ID: "peer-full", Live: true, Caps: cluster.Caps{AcceptRemoteTranscodes: false}},
+		cluster.Node{ID: "peer-gone", Live: false},
 	)
 	if active, known := a.clusterWantsAutoPrivate(ctx); !known || active {
-		t.Fatalf("dormant full cluster got (active=%v, known=%v), want (false, true)", active, known)
+		t.Fatalf("server on its own got (active=%v, known=%v), want (false, true)", active, known)
 	}
 
-	// A draining or offline specialist peer must not wake a dormant full server.
-	fm.set(
-		cluster.Node{ID: "self", Live: true},
-		cluster.Node{ID: "worker-draining", Live: true, Draining: true, Caps: cluster.Caps{Roles: config.NodeRoles{config.RoleTranscode}}},
-		cluster.Node{ID: "worker-offline", Live: false, Caps: cluster.Caps{Roles: config.NodeRoles{config.RoleDelivery}}},
-	)
-	if active, known := a.clusterWantsAutoPrivate(ctx); !known || active {
-		t.Fatalf("draining/offline specialist got (active=%v, known=%v), want (false, true)", active, known)
+	// Two full servers connect with no card and nothing switched on, also while
+	// one of them drains: it hands its plays over.
+	for _, draining := range []bool{false, true} {
+		fm.set(
+			cluster.Node{ID: "self", Live: true},
+			cluster.Node{ID: "peer-full", Live: true, Draining: draining},
+		)
+		if active, known := a.clusterWantsAutoPrivate(ctx); !known || !active {
+			t.Fatalf("full peer, draining %v: got (active=%v, known=%v), want (true, true)", draining, active, known)
+		}
 	}
 
-	// Any live non-draining specialist peer activates the full server's auto private runtime.
+	// So does a specialist peer.
 	for _, role := range []config.NodeRole{config.RoleServer, config.RoleSource, config.RoleTranscode, config.RoleDelivery} {
 		fm.set(
 			cluster.Node{ID: "self", Live: true},

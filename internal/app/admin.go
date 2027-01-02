@@ -24,10 +24,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/llm"
+	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/markers"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/subtitles"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/trakt"
@@ -86,6 +88,7 @@ func (a *App) buildAdmin() http.Handler {
 		SaveSeasonPrefs:  a.saveSeasonPrefs,
 		Flows:            a.flowsAdminDeps(),
 		FavoritesMirror:  a.favorites,
+		HeartWatchlist:   a.favorites,
 		ViewerReports:    viewerReports{a},
 		NotInterested:    notInterestedPortal{a},
 		ViewerContacts:   contactinfo.Store{DB: a.db},
@@ -97,6 +100,7 @@ func (a *App) buildAdmin() http.Handler {
 		StremioPortalURL: a.frontends.viewerPortalSecureURL,
 		WatchTogether:    a.frontends.watchTogether,
 		MyKids:           myKidsPortal{a},
+		AppSettings:      appSettingsHost{a},
 		ProfileDetails:   a.users,
 		IsKidProfile:     func(id int64) bool { return a.safety != nil && a.safety.Get(id).KidProfile },
 		ParentGroupKids: func(ctx context.Context) (map[string][]int64, error) {
@@ -241,6 +245,9 @@ func (a *App) buildAdmin() http.Handler {
 			return a.debrid.Test(ctx, p)
 		},
 		TestTMDB: func(ctx context.Context, key string) error {
+			if a.tmdb != nil {
+				return a.tmdb.TestKey(ctx, key)
+			}
 			c := tmdb.New(key, a.log.With("component", "tmdb"))
 			defer c.Close()
 			_, err := c.Configuration(ctx)
@@ -339,9 +346,6 @@ func (a *App) buildAdmin() http.Handler {
 			if cap.PlaybackError != "" {
 				hw["playbackError"] = cap.PlaybackError
 			}
-			if decision := a.transcoder.VAAPIToneDecision(); decision != nil {
-				hw["toneMapDecision"] = decision
-			}
 			if cap.HardwareToneMap != nil {
 				hw["hardwareToneMap"] = *cap.HardwareToneMap
 			}
@@ -421,6 +425,10 @@ func (a *App) buildAdmin() http.Handler {
 		PluginArtwork:      a.readPluginArtworkForPlugin,
 		ViewerCatalogRules: a.catalog,
 		TitleSchedules:     a.catalog,
+		OwnEpisodeFile: func(ctx context.Context, show core.RatingKey, season, episode int) bool {
+			media := a.localMediaService()
+			return media != nil && media.HasLocalFile(ctx, localmedia.IdentityFromIDs(core.IDs{TMDB: show.TMDB()}, "episode"), season, episode)
+		},
 		WaitingReleaseKeys: func(ctx context.Context) []core.RatingKey {
 			if a.availability == nil {
 				return nil
@@ -468,6 +476,7 @@ func (a *App) buildAdmin() http.Handler {
 		OwnerArtwork:          a.artwork,
 		PlexWatch:             a.plexWatchAPI(),
 		Trakt:                 a.traktAPI(),
+		TraktWatchlistFull:    a.traktWatchlistFull,
 		PlexServers:           a.plexServersAPI(),
 		MediaServers:          a.mediaServers,
 		SharePlexViewer:       a.sharePlexViewer,
@@ -555,11 +564,22 @@ func (a *App) buildAdmin() http.Handler {
 	a.startCatalogStatus()
 	// A preview can wait for a fresh personalization model. Reserve the
 	// client catalogue slots for interactive pages even while previews run.
-	console := catalogueDeadline("console", sourceOwnerContext(h), semaphore.NewWeighted(1), nil, nil, nil)
+	console := catalogueDeadline("console", consoleSaves(sourceOwnerContext(h)), semaphore.NewWeighted(1), nil, nil, nil)
 	if a.proxyAuth != nil {
 		return console
 	}
 	return lanOnly(a.log, a.lanRefusalLimiter(), console, a.cfg.TrustedProxyCIDRs, a.cfg.AllowRemoteConsole, h.RemoteSetupAccess)
+}
+
+// consoleSaves lets whatever somebody saves in the console wait for the database:
+// settings, users, libraries, collections, plugins and all else.
+func consoleSaves(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			r = r.WithContext(store.WithPersonSave(r.Context()))
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (a *App) plexWatchAPI() admin.PlexWatch {
@@ -773,7 +793,9 @@ func (a *App) readyCheck(context.Context) (bool, string) {
 	if a.nodeDraining() {
 		return false, "draining"
 	}
-	if a.dbAvail != nil && a.dbAvail.Down() {
+	// A balancer that takes a server out ends its plays, which go on without the
+	// database. So a server leaves only for one that has said it reaches it.
+	if a.dbAvail != nil && a.dbAvail.Down() && (!a.clustered() || a.databaseElsewhere()) {
 		return false, "database_unavailable"
 	}
 	if p := a.deployment; p != nil && !p.settings.Roles.FullServer() && !p.ready.Load() {

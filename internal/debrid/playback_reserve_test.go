@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -114,7 +115,7 @@ func TestPlaybackReserveSharesPacedCDNWithDirectReader(t *testing.T) {
 		defer cancel()
 		done := make(chan error, 1)
 		go func() {
-			_, err := src.PrefetchPlaybackRange(ctx, window, 0, size)
+			_, _, err := src.PrefetchPlaybackRange(ctx, window, 0, size)
 			done <- err
 		}()
 		synctest.Wait()
@@ -146,4 +147,80 @@ func TestPlaybackReserveSharesPacedCDNWithDirectReader(t *testing.T) {
 			t.Fatalf("CDN requests = %v, want three successive fills starting at the client Range", requests)
 		}
 	})
+}
+
+// The reserve skips to the client's newest Range. It must say so, because
+// nothing in between was stored.
+func TestPlaybackReserveTellsWhereItsStretchBegins(t *testing.T) {
+	const size = 48 * testBlock
+	for _, tc := range []struct {
+		name        string
+		looks       [][]int64 // Ranges opened while each request runs
+		limited     int64     // from here on the provider refuses
+		start, next int64
+	}{
+		{"nothing skipped", nil, size, 0, 32 * testBlock},
+		{"within the block on its way", [][]int64{{9}}, size, 0, 32 * testBlock},
+		{"into the middle", [][]int64{{20*testBlock + 9}}, size, 20*testBlock + 9, 32 * testBlock},
+		{"past the end", [][]int64{{40 * testBlock}}, size, 0, 0},
+		{"past the end and back", [][]int64{{40 * testBlock, 0}}, size, 0, 32 * testBlock},
+		{"into the middle, then past the end", [][]int64{nil, {20 * testBlock}, {40 * testBlock}}, size, 0, 4 * testBlock},
+		{"into the middle, where nothing comes", [][]int64{nil, {20 * testBlock}}, 20 * testBlock, 0, 4 * testBlock},
+		{"nothing comes at all", nil, 0, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, size, "torbox")
+			h.cacheEverywhere(testHash)
+			cfg := h.svc.Config()
+			cfg.ChunkBytes, cfg.ReadAheadChunks = 4*testBlock, -1
+			h.svc.UpdateConfig(cfg)
+			rel := torrentRelease("reserve")
+			payload, err := h.svc.Acquire(t.Context(), rel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			window := new(core.WarmReadWindow)
+			var requests atomic.Int64
+			transport := startupTransport(func(req *http.Request) (*http.Response, error) {
+				var first, last int64
+				if _, err := fmt.Sscanf(req.Header.Get("Range"), "bytes=%d-%d", &first, &last); err != nil {
+					return nil, err
+				}
+				if n := int(requests.Add(1)); n <= len(tc.looks) {
+					for _, off := range tc.looks[n-1] {
+						window.Observe(off)
+					}
+				}
+				if first >= tc.limited {
+					return &http.Response{
+						StatusCode: http.StatusTooManyRequests,
+						Header:     http.Header{"Retry-After": {"60"}},
+						Body:       http.NoBody,
+						Request:    req,
+					}, nil
+				}
+				return &http.Response{
+					StatusCode:    http.StatusPartialContent,
+					Header:        http.Header{"Content-Range": {fmt.Sprintf("bytes %d-%d/%d", first, last, size)}},
+					ContentLength: last - first + 1,
+					Body:          io.NopCloser(bytes.NewReader(make([]byte, last-first+1))),
+					Request:       req,
+				}, nil
+			})
+			engine := newFixtureEngine(h.svc, EngineOptions{
+				Inner: &fakeInner{}, Cache: newMemCache(), HedgeDelay: -1,
+				BlockSize: testBlock, HTTPClient: &http.Client{Transport: transport},
+			})
+			defer engine.Close()
+			src, err := engine.Open(t.Context(), rel.ID, payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer src.Close()
+			start, next, err := src.(*httpSource).PrefetchPlaybackRange(t.Context(), window, 0, 32*testBlock)
+			if (err != nil) != (tc.limited < size) || start != tc.start || next != tc.next {
+				t.Fatalf("stored from %d to %d, %v; want %d to %d", start, next, err, tc.start, tc.next)
+			}
+		})
+	}
 }

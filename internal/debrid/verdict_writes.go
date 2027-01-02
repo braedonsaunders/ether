@@ -3,6 +3,7 @@ package debrid
 import (
 	"context"
 	"database/sql"
+	"maps"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -96,6 +97,7 @@ type verdictWriter struct {
 	pending  map[string]torrentVerdict
 	payloads map[string]*payloadWrite
 	files    []answerFileWrite
+	later    map[string]*laterWrite
 	paces    map[*accountPacer]struct{}
 	running  bool
 	closed   bool
@@ -162,7 +164,7 @@ func (w *verdictWriter) run(ctx context.Context, s *Service, db *sql.DB, done ch
 	for {
 		w.mu.Lock()
 		if ctx.Err() != nil {
-			s.log.Warn("debrid queue closed with pending writes", "verdicts", len(w.pending), "payloads", len(w.payloads), "fileLists", len(w.files))
+			s.log.Warn("debrid queue closed with pending writes", "verdicts", len(w.pending), "payloads", len(w.payloads), "fileLists", len(w.files), "plays", len(w.later))
 			w.running = false
 			w.mu.Unlock()
 			return
@@ -192,7 +194,9 @@ func (w *verdictWriter) run(ctx context.Context, s *Service, db *sql.DB, done ch
 		}
 		paces := w.paces
 		w.paces = nil
-		if len(batch) == 0 && len(payloads) == 0 && len(fills) == 0 && len(paces) == 0 {
+		later := make(map[string]*laterWrite, len(w.later))
+		maps.Copy(later, w.later)
+		if len(batch) == 0 && len(payloads) == 0 && len(fills) == 0 && len(paces) == 0 && len(later) == 0 {
 			w.running = false
 			w.mu.Unlock()
 			return
@@ -208,6 +212,14 @@ func (w *verdictWriter) run(ctx context.Context, s *Service, db *sql.DB, done ch
 					s.log.Warn("debrid cache write unfinished", "kind", kind, "err", err)
 				}
 			})
+		}
+		for key, job := range later {
+			flush("play", job.write)
+			w.mu.Lock()
+			if w.later[key] == job {
+				delete(w.later, key)
+			}
+			w.mu.Unlock()
 		}
 		flush("torrent verdicts", func(ctx context.Context) error { return s.writeTorrentVerdicts(ctx, db, rows, true) })
 		flush("payloads", func(ctx context.Context) error { return w.flushPayloads(ctx, payloadDB, payloads) })

@@ -41,10 +41,17 @@ func lanOnly(log *slog.Logger, refusals *lanRefusalLogLimiter, next http.Handler
 				}
 			}
 			if log != nil {
+				var headers []string
 				if !peer.IsValid() {
 					peer, _ = clientnet.PeerAddr(r)
+					headers = clientnet.ForwardingHeaders(r)
 				}
-				if refusals.allow(peer) {
+				if !refusals.allow(peer) {
+					// Said within the last minute.
+				} else if len(headers) > 0 && identity.TrustedPeer(r, trusted...) {
+					log.Warn("Request refused because the proxy's headers don't agree on one client address",
+						"path", logredact.String(r.URL.Path), "headers", headers)
+				} else {
 					log.Warn("Request refused because it came from outside your home network",
 						"path", logredact.String(r.URL.Path), "peer", peer.String())
 				}

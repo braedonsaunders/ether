@@ -28,7 +28,7 @@ const sharedPart = 64 << 10
 func waitPersisted(e *Engine) {
 	for {
 		e.mu.Lock()
-		idle := len(e.flights) == 0 && e.persistBytes == 0 && len(e.persisting) == 0
+		idle := len(e.flights) == 0 && e.diskRoom.Waiting() == 0 && len(e.persisting) == 0
 		e.mu.Unlock()
 		if idle {
 			return
@@ -638,5 +638,54 @@ func TestPlayAheadOnDiskCountsAsFetchedForItsViewer(t *testing.T) {
 	}
 	if fetched, cached := src.SessionSourceBytes("second"); fetched != 0 || cached != int64(len(episode)) {
 		t.Fatalf("second viewer: fetched %d, cached %d; want all %d from the cache", fetched, cached, len(episode))
+	}
+}
+
+// The disk key is the release ID and global slot. A replacement NZB can
+// put different articles there with exactly the same yEnc metadata.
+func TestOwnCacheAfterNZBChange(t *testing.T) {
+	for _, change := range []string{"new posting", "file order"} {
+		t.Run(change, func(t *testing.T) {
+			f := newFakeFetcher()
+			first := postFile{name: "first", subject: `"video.mkv" yEnc (1/4)`, yName: "video.mkv", data: mkvBytes(11, 4*sharedPart)}
+			second := first
+			var old, next []byte
+			if change == "file order" {
+				extra := postFile{name: "extra.nfo", data: randBytes(13, 1024)}
+				old = post(t, f, sharedPart, first, extra)
+				next = post(t, f, sharedPart, extra, second)
+			} else {
+				second.name, second.data = "second", mkvBytes(12, len(first.data))
+				old = post(t, f, sharedPart, first)
+				next = post(t, f, sharedPart, second)
+			}
+			cache := openCache(t, 1<<30)
+			play := func(doc []byte, want []byte) {
+				e := sharedTestEngine(t, f, cache, Options{})
+				src := openSource(t, e, "release", doc)
+				if got := readRanges(t, playbackContext(t, "viewer"), src, sharedPart); !bytes.Equal(got, want) {
+					t.Fatalf("wrong bytes for current NZB (previous posting: %t)", bytes.Equal(got, first.data))
+				}
+				waitPersisted(e)
+			}
+			play(old, first.data)
+			play(next, second.data)
+		})
+	}
+}
+
+func TestOwnCacheWithoutArticleTag(t *testing.T) {
+	f := newFakeFetcher()
+	f.failAll = true
+	video := postFile{name: "video.mkv", data: mkvBytes(14, sharedPart)}
+	doc := post(t, f, sharedPart, video)
+	cache := openCache(t, 1<<30)
+	old := encodeSegment(&segData{name: video.name, data: video.data, fileSize: sharedPart, total: 1, rangeExact: true})
+	if err := cache.Put("release", 0, old); err != nil {
+		t.Fatal(err)
+	}
+	src := openSource(t, quietEngine(t, f, cache), "release", doc)
+	if got := readRanges(t, playbackContext(t, "viewer"), src, sharedPart); !bytes.Equal(got, video.data) {
+		t.Fatal("could not play the untagged article")
 	}
 }

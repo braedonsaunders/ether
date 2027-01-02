@@ -1,5 +1,12 @@
 import { localized, t } from "../../i18n";
-import { normalizeDesignLayers, type DesignLayers } from "./designLayers";
+import {
+  HIGHLIGHT_FACTS,
+  normalizeDesignLayers,
+  PRESTIGE_PALETTE,
+  type DesignLayers,
+  type InfoLine,
+  type LogoBox,
+} from "./designLayers";
 
 export type ArtworkMode = "" | "original" | "textless" | "textless_only";
 export type LogoSize = "" | "small" | "medium" | "large";
@@ -109,22 +116,61 @@ export type CanvasElement = {
   locked?: boolean;
 };
 
+/** A design's wide card (internal/overlays/landscapelook). An imported design
+ * sets more than the editor offers; those fields ride along unread. */
 export type LandscapeLook = {
+  artwork?: "original" | "textless";
+  noLogo?: boolean;
   shade?: "off" | "black" | "colored";
   shadeReach?: number;
+  topShade?: "off" | "black" | "colored";
   tintChroma?: number;
+  badge?: "on" | "off";
+  badgeShape?: "pill" | "chip";
   badgeAnchor?: "top-left" | "top-right" | "bottom-left" | "bottom-right";
+  /** The badge stands at the logo instead of in its corner. */
+  badgeByLogo?: boolean;
+  /** What the badge picks from, in order; empty follows the poster's ribbon. */
+  badgeFacts?: string[];
+  badgeLabels?: string[];
   badgeScale?: number;
   badgeLabelScale?: number;
   logoAnchor?: "left" | "center" | "right" | "top-left";
+  /** The logo stands in the top row, not the bottom one. */
+  logoTop?: boolean;
+  logoScale?: number;
   logoWidth?: number;
   logoHeight?: number;
+  details?: ("genre" | "year" | "score")[];
+  detailsPos?: string;
   detailsAlign?: "" | "left" | "center" | "right";
   detailsScale?: number;
 };
 
+/** The settings as the design's wide card reads them: its own choices in place
+ * of the poster's (Settings.forLandscape on the server). */
+export function wideCardSettings(settings: Overlays): Overlays {
+  const look = settings.canvas?.landscapeLook;
+  if (!look) return settings;
+  const next = { ...settings };
+  if (look.artwork) next.artworkMode = look.noLogo ? "textless_only" : look.artwork;
+  if (look.badge === "off") next.status = false;
+  if (look.badge === "on") {
+    next.status = true;
+    if (next.ribbonShape === "off") next.ribbonShape = "pill";
+  }
+  if (look.details) {
+    next.details = look.details.some((field) => field !== "score");
+    next.ratings = look.details.includes("score");
+    if (next.details || next.ratings) next.ratingLayout = "minimalist";
+  }
+  return next;
+}
+
 export type CanvasDesign = {
   landscapeLook?: LandscapeLook;
+  /** On wide cards: the score as an edge strip, or the line on a plate. */
+  wideInfo?: InfoLine;
   creditsIcon?: "film" | "star" | "clapper" | "popcorn" | "sparkles" | "ticket" | "text";
   creditsBackdrop?: CanvasTextBackdrop;
   networkColor?: NetworkLogoColor;
@@ -301,6 +347,7 @@ function normalizeCanvas(canvas: CanvasDesign | undefined): CanvasDesign | undef
   const order = Array.isArray(canvas.order) ? [...canvas.order] : undefined;
   const out: CanvasDesign = {};
   if (canvas.landscapeLook) out.landscapeLook = { ...canvas.landscapeLook };
+  if (canvas.wideInfo) out.wideInfo = canvas.wideInfo;
   if (Object.keys(objects).length > 0 || canvas.objects) out.objects = objects;
   if (elements) out.elements = elements;
   if (order) out.order = order;
@@ -442,7 +489,155 @@ export function inferOverlaysEnabled(s: Overlays): boolean {
   return false;
 }
 
+/** Whole looks for posters and wide cards together (marqueePresets on the server). */
+function marqueePresets(): StudioPreset[] {
+  const plain: StyleOverride = {
+    enabled: true,
+    status: false,
+    quality: false,
+    ratings: false,
+    details: false,
+    ageRating: false,
+    hideDenominator: true,
+    artworkMode: "textless",
+    vignette: "dark",
+    ratingStyle: "combined",
+    ratingSourceFormat: "icon",
+    ratingPalette: "tiered",
+    ratingLayout: "off",
+    ribbonShape: "off",
+    qualityStyle: "off",
+  };
+  const logo: LogoBox = {
+    maxWidth: 0.75,
+    maxHeight: 0.25,
+    bottom: 0.28,
+    anchor: "center",
+    capHeight: 0.2267,
+  };
+  const titleText = {
+    font: "bebasneue",
+    uppercase: true,
+    maxLines: 2,
+    size: 0.1427,
+    lineHeight: 0.832,
+    bottom: 0.28,
+    shadow: 0.0053,
+    height: 0.2267,
+  };
+  const layers: DesignLayers = {
+    font: "inter",
+    logo,
+    titleText,
+    topShade: { height: 0.4, opacity: 0.86, curve: 1, tint: "" },
+    bottomShade: { height: 0.5, opacity: 0.88, curve: 1.5, tint: "" },
+  };
+  const look: LandscapeLook = {
+    artwork: "textless",
+    shade: "black",
+    badge: "on",
+    badgeFacts: HIGHLIGHT_FACTS,
+    logoScale: 1.3,
+    details: ["genre", "year"],
+  };
+  const line = {
+    ratings: true,
+    details: true,
+    ratingLayout: "minimalist",
+  } as const;
+  const info: InfoLine = {
+    kind: "minimalist",
+    fields: ["genre", "year", "rating"],
+    scoreAs: "number",
+    separator: "pip",
+    scoreMark: "star",
+    size: 0.055,
+    x: 0.05,
+    y: 0.92,
+    color: "#ebebeb",
+    palette: PRESTIGE_PALETTE,
+  };
+  return [
+    {
+      id: "marquee",
+      name: t("Marquee"),
+      description: t("Title logo on a dark shade, for posters and wide cards"),
+      override: {
+        ...plain,
+        layers: {
+          font: layers.font,
+          logo: { ...logo, anchor: "bottom", bottom: 0.056 },
+          titleText: { ...titleText, bottom: 0.056 },
+          bottomShade: layers.bottomShade,
+        },
+        canvas: { landscapeLook: look },
+      },
+    },
+    {
+      id: "marquee_tint",
+      name: t("Marquee Tint"),
+      description: t("The shade takes the artwork's own colour"),
+      override: {
+        ...plain,
+        ...line,
+        layers: {
+          font: layers.font,
+          logo: layers.logo,
+          titleText: layers.titleText,
+          bottomShade: {
+            height: 0.5,
+            opacity: 0.88,
+            curve: 1,
+            tint: "poster",
+            fade: "smooth",
+            frost: 1,
+          },
+          info,
+        },
+        canvas: {
+          landscapeLook: { ...look, shade: "colored", details: ["genre", "year", "score"] },
+        },
+      },
+    },
+    {
+      id: "marquee_notch",
+      name: t("Marquee Notch"),
+      description: t("Frosted notch, with genre, year and score"),
+      override: {
+        ...plain,
+        ...line,
+        status: true,
+        ribbonShape: "notch",
+        ribbonFinish: "frosted",
+        ribbonTrigger: "automatic",
+        ribbonContent: "text",
+        layers: {
+          ...layers,
+          facts: HIGHLIGHT_FACTS,
+          info,
+          notch: {
+            position: "center",
+            offsetX: 0,
+            offsetY: 0,
+            width: 1.05,
+            height: 1.05,
+            font: 0.43,
+            pad: 1,
+            opacity: 0.92,
+            style: "frosted",
+            glass: { tone: "soft", opacity: 0.75 },
+          },
+        },
+        canvas: {
+          landscapeLook: { ...look, badgeShape: "chip", details: ["genre", "year", "score"] },
+        },
+      },
+    },
+  ];
+}
+
 export const STUDIO_PRESETS: StudioPreset[] = localized(() => [
+  ...marqueePresets(),
   {
     id: "dark_matte",
     name: t("Dark Matte"),
@@ -976,7 +1171,12 @@ export function previewURL(
   user?: number | null,
   lang = "en",
   nonce = 0,
-  opts?: { aspect?: "portrait" | "landscape"; library?: string; client?: string },
+  opts?: {
+    aspect?: "portrait" | "landscape";
+    library?: string;
+    client?: string;
+    width?: number;
+  },
 ) {
   const { customPresets: _customPresets, ...previewSettings } = settings;
   const params = new URLSearchParams({
@@ -988,6 +1188,7 @@ export function previewURL(
   if (opts?.aspect === "landscape") params.set("aspect", "landscape");
   if (opts?.library) params.set("library", opts.library);
   if (opts?.client) params.set("client", opts.client);
+  if (opts?.width) params.set("width", String(opts.width));
   return `/ether/api/discovery/overlays/preview/${encodeURIComponent(key)}?${params}`;
 }
 
@@ -997,7 +1198,12 @@ export function canvasPreviewURL(
   user?: number | null,
   lang = "en",
   nonce = 0,
-  opts?: { aspect?: "portrait" | "landscape"; library?: string; client?: string },
+  opts?: {
+    aspect?: "portrait" | "landscape";
+    library?: string;
+    client?: string;
+    width?: number;
+  },
 ): string {
   return previewURL(settings, key, user, lang, nonce, opts)
     .replace("/ether/api", "")

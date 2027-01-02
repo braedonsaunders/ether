@@ -169,3 +169,16 @@ func appendEpisodePlaceholders(ordered, playable, waiting, future []frontend.Tit
 	}
 	return out, placeholders
 }
+
+// waitingEpisodes are the episodes that no real copy shows yet. They aren't counted.
+func (s *Server) waitingEpisodes(ctx context.Context, pr *Request, episodes []frontend.Title) map[frontend.RatingKey]bool {
+	catalog, ok := s.catalog().(frontend.WaitingEpisodeCatalog)
+	if !ok || pr.User == nil || len(episodes) == 0 {
+		return nil
+	}
+	out := map[frontend.RatingKey]bool{}
+	for _, ep := range catalog.WaitingEpisodes(frontend.WithCatalogViewer(ctx, pr.User), episodes) {
+		out[ep.Key] = true
+	}
+	return out
+}

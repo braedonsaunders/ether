@@ -17,6 +17,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/sockerr"
 )
 
+// ErrAway is a refusal made without asking, because the database is known to
+// be away. It says nothing about what was asked for.
+var ErrAway = errors.New("store: the database is away")
+
 // IsUnavailable reports whether err means the database server could not be
 // reached or dropped the connection — a condition that clears on its own
 // (network outage, server restart or failover) — rather than a problem
@@ -30,7 +34,7 @@ func IsUnavailable(err error) bool {
 	if errors.As(err, &pe) {
 		return unavailableCode(pe.Code)
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, driver.ErrBadConn) ||
+	if errors.Is(err, ErrAway) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, driver.ErrBadConn) ||
 		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
 		sockerr.IsConnRefused(err) || sockerr.IsConnReset(err) ||
 		sockerr.IsConnAborted(err) || errors.Is(err, syscall.EPIPE) ||

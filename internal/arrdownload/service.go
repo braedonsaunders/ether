@@ -25,6 +25,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -602,20 +603,7 @@ func (s *Service) SetCategory(ctx context.Context, c Connection, ids []string, n
 }
 
 func (s *Service) Categories(ctx context.Context, c Connection) ([]string, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT name FROM arr_download_categories WHERE connection_id=? ORDER BY name LIMIT 100`, c.ID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		out = append(out, name)
-	}
-	return out, rows.Err()
+	return rowset.Values[string](s.DB.QueryContext(ctx, `SELECT name FROM arr_download_categories WHERE connection_id=? ORDER BY name LIMIT 100`, c.ID))
 }
 
 func (s *Service) CreateCategory(ctx context.Context, c Connection, name string) error {

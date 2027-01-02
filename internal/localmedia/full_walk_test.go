@@ -23,7 +23,7 @@ func (f *changedFile) put(rel, content string) {
 	if err := os.WriteFile(name, []byte(content), 0o644); err != nil {
 		f.Fatal(err)
 	}
-	if err := os.Chtimes(name, f.now.Add(-time.Hour), f.now.Add(-time.Hour)); err != nil {
+	if err := os.Chtimes(name, f.now().Add(-time.Hour), f.now().Add(-time.Hour)); err != nil {
 		f.Fatal(err)
 	}
 }
@@ -102,7 +102,7 @@ func TestFilmsRadarrDoesNotList(t *testing.T) {
 	f.scan()
 	f.want("a deleted file", extraFilm, "gone")
 	f.want("a deleted file", changedFilm, strconv.FormatInt(f.size, 10))
-	f.now = f.now.Add(25 * time.Hour)
+	f.pass(25 * time.Hour)
 	f.scan()
 	f.want("a day later", extraFilm, "")
 }
@@ -135,11 +135,11 @@ func TestFullWalkOnceADay(t *testing.T) {
 	if err := os.Symlink(filepath.Join(f.root.Path, "nothing.mkv"), filepath.Join(f.root.Path, "broken.mkv")); err != nil {
 		t.Log("no links here:", err) // one that can't be read must not start the walk again and again
 	}
-	f.now = f.now.Add(time.Hour)
+	f.pass(time.Hour)
 	f.start()
 	f.catchUp()
 	f.want("a start an hour later", extraFilm, "")
-	f.now = f.now.Add(24 * time.Hour)
+	f.pass(24 * time.Hour)
 	f.start()
 	f.catchUp()
 	f.want("a start a day later", extraFilm, "7")
@@ -153,11 +153,11 @@ func TestFullWalkOnceADay(t *testing.T) {
 
 	f.put(otherFilm, "too")
 	f.start()
-	f.quiet = false
-	f.now = f.now.Add(21 * time.Hour)
+	f.quiet.Store(false)
+	f.pass(21 * time.Hour)
 	f.catchUp()
 	f.want("a busy hour", otherFilm, "")
-	f.quiet = true
+	f.quiet.Store(true)
 	f.runner.PollAll(f.Context())
 	<-f.ended
 	f.want("the quiet hours", otherFilm, "3")
@@ -186,7 +186,7 @@ func TestFullWalkDoesNotListAFileTwice(t *testing.T) {
 	f := newChangedFile(t, true)
 	f.as = "Films/The Matrix.mkv"
 	f.scan()
-	f.now = f.now.Add(25 * time.Hour)
+	f.pass(25 * time.Hour)
 	f.scan()
 	f.want("a full walk", f.as, strconv.FormatInt(f.size, 10))
 	f.want("a full walk", changedFilm, "")
@@ -339,7 +339,7 @@ func TestImportGoesBeforeAWaitingScan(t *testing.T) {
 func TestFailedDailyWalkWaitsAnHour(t *testing.T) {
 	f := newChangedFile(t, true)
 	f.start()
-	f.now = f.now.Add(21 * time.Hour)
+	f.pass(21 * time.Hour)
 	f.broken.Store(true)
 	lists := f.lists.Load()
 	f.runner.PollAll(t.Context())
@@ -348,7 +348,7 @@ func TestFailedDailyWalkWaitsAnHour(t *testing.T) {
 	if walks != 1 || f.lists.Load() == lists {
 		t.Errorf("%d daily walks after a failure", walks)
 	}
-	f.now = f.now.Add(time.Hour)
+	f.pass(time.Hour)
 	f.runner.PollAll(t.Context())
 	if again := strings.Count(f.log.String(), "daily walk failed"); again != 2 {
 		t.Errorf("%d daily walks an hour later", again)

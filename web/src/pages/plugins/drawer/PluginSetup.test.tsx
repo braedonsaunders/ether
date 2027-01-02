@@ -13,6 +13,16 @@ vi.mock(import("../../../lib/api"), async (original) => ({
 vi.mock("../../../i18n/react", () => ({ useLocale: () => ({ locale: "en" }) }));
 vi.mock("../../../components/pickers", () => ({ useViewers: () => ({ viewers: [] }) }));
 
+// The drawer saves access; here the change is sent as it applies to what the test renders.
+let renderedGrants: Parameters<typeof PluginSetup>[0]["detail"]["permissions"]["grants"] = {};
+let renderedID = "";
+const saveGrants: Parameters<typeof PluginSetup>[0]["saveGrants"] = async (change) => {
+  await apiFetch(`/plugins/${renderedID}/grants`, {
+    method: "PUT",
+    body: JSON.stringify(change(renderedGrants ?? {})),
+  });
+};
+
 afterEach(() => {
   cleanup();
   apiFetch.mockReset();
@@ -54,6 +64,8 @@ const detail: PluginDetail = {
 it("only lets owners revoke saved address approvals after an update drops operator access", async () => {
   apiFetch.mockResolvedValue({});
   const onChanged = vi.fn();
+  renderedID = "sports";
+  renderedGrants = { operatorHosts: ["api.example.com"], viewers: [7] };
   render(
     <PluginSetup
       detail={{
@@ -66,6 +78,7 @@ it("only lets owners revoke saved address approvals after an update drops operat
           grants: { operatorHosts: ["api.example.com"], viewers: [7] },
         },
       }}
+      saveGrants={saveGrants}
       onDetail={async () => {}}
       onChanged={onChanged}
       onError={() => {}}
@@ -154,6 +167,7 @@ it("draws multiSelect chips from static, runtime, and search options and saves s
   render(
     <PluginSetup
       detail={detail}
+      saveGrants={saveGrants}
       onDetail={async () => {}}
       onChanged={() => {}}
       onError={() => {}}
@@ -208,4 +222,153 @@ it("draws multiSelect chips from static, runtime, and search options and saves s
       endpoint: "",
     }),
   );
+});
+
+it("lists only enabled xtream/m3u IPTV sources in LiveTVSourceGrantsPicker and saves grants", async () => {
+  let granted = false;
+  apiFetch.mockImplementation(async (url: string) => {
+    if (url === "/livetv/sources") {
+      return [
+        {
+          id: "src-xt",
+          name: "Infinity Xtream",
+          kind: "",
+          auth: { type: "xtream" },
+          disabled: false,
+        },
+        { id: "src-m3u", name: "Backup M3U", kind: "", hasPlaylist: true, disabled: false },
+        {
+          id: "src-off",
+          name: "Disabled IPTV",
+          kind: "",
+          auth: { type: "xtream" },
+          disabled: true,
+        },
+        { id: "src-plex", name: "Plex Guide", kind: "plex", disabled: false },
+        {
+          id: "src-plug",
+          name: "Plugin Feed",
+          kind: "plugin:community.live-events/channels",
+          disabled: false,
+        },
+        {
+          id: "src-guide",
+          name: "XMLTV Only",
+          kind: "guideOnly",
+          hasPlaylist: false,
+          disabled: false,
+        },
+      ];
+    }
+    if (url === "/plugins/community.live-events/settings?locale=en") {
+      return {
+        settings: { selectedGroups: [] },
+        schema: {
+          groups: [
+            {
+              id: "groups",
+              title: "Channel groups",
+              fields: [{ key: "selectedGroups", kind: "multiSelect", label: "Included groups" }],
+            },
+          ],
+        },
+      };
+    }
+    if (url.startsWith("/plugins/community.live-events/options/selectedGroups")) {
+      return {
+        options: granted ? [{ value: "USA | Sports", label: "USA | Sports" }] : [],
+      };
+    }
+    if (url === "/plugins/community.live-events/grants") {
+      granted = true;
+      return {};
+    }
+    return {};
+  });
+  const onChanged = vi.fn();
+  renderedID = "community.live-events";
+  renderedGrants = { livetvSources: [] };
+  render(
+    <PluginSetup
+      detail={{
+        ...detail,
+        id: "community.live-events",
+        permissions: {
+          ...detail.permissions,
+          declared: { livetv: "read" },
+          lines: ["Reads IPTV channels from sources you choose"],
+          needsLiveTVSources: true,
+          grants: { livetvSources: [] },
+        },
+      }}
+      saveGrants={saveGrants}
+      onDetail={async () => {}}
+      onChanged={onChanged}
+      onError={() => {}}
+    />,
+  );
+
+  expect(await screen.findByText("Infinity Xtream")).toBeInTheDocument();
+  expect(screen.getByText("Backup M3U")).toBeInTheDocument();
+  expect(screen.queryByText("Disabled IPTV")).toBeNull();
+  expect(screen.queryByText("Plex Guide")).toBeNull();
+  expect(screen.queryByText("Plugin Feed")).toBeNull();
+  expect(screen.queryByText("XMLTV Only")).toBeNull();
+
+  // Wait for initial settings load so schema is populated before toggling grants.
+  expect(await screen.findByText("Included groups")).toBeInTheDocument();
+  apiFetch.mockClear();
+
+  fireEvent.click(screen.getByRole("button", { name: "Infinity Xtream" }));
+  await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
+  expect(apiFetch).toHaveBeenCalledWith("/plugins/community.live-events/grants", {
+    method: "PUT",
+    body: JSON.stringify({ livetvSources: ["src-xt"] }),
+  });
+  expect(apiFetch).toHaveBeenCalledWith(
+    "/plugins/community.live-events/options/selectedGroups?locale=en",
+    expect.objectContaining({ method: "POST" }),
+  );
+
+  apiFetch.mockClear();
+  fireEvent.click(screen.getByRole("switch", { name: "Allow adult channels" }));
+  await waitFor(() =>
+    expect(apiFetch).toHaveBeenCalledWith("/plugins/community.live-events/grants", {
+      method: "PUT",
+      body: JSON.stringify({ livetvSources: [], livetvIncludeAdult: true }),
+    }),
+  );
+  expect(apiFetch).toHaveBeenCalledWith(
+    "/plugins/community.live-events/options/selectedGroups?locale=en",
+    expect.objectContaining({ method: "POST" }),
+  );
+});
+
+it("does not call a plugin ready that still needs its IPTV sources", async () => {
+  apiFetch.mockImplementation(async (url: string) =>
+    url === "/livetv/sources"
+      ? [{ id: "src-m3u", name: "My playlist", kind: "", hasPlaylist: true, disabled: false }]
+      : {},
+  );
+  render(
+    <PluginSetup
+      detail={{
+        ...detail,
+        permissions: {
+          ...detail.permissions,
+          declared: { livetv: "read" },
+          needsLiveTVSources: true,
+          grants: { livetvSources: [] },
+        },
+      }}
+      saveGrants={saveGrants}
+      onDetail={async () => {}}
+      onChanged={() => {}}
+      onError={() => {}}
+    />,
+  );
+
+  expect(await screen.findByRole("button", { name: "My playlist" })).toBeInTheDocument();
+  expect(await screen.findByRole("button", { name: "Test" })).toBeInTheDocument();
+  expect(screen.queryByText("Nothing to set up. It works as installed.")).toBeNull();
 });

@@ -103,8 +103,10 @@ func viewerConsolePath(p string) bool {
 	case "/me", "/me/apps", "/me/account", "/me/help":
 		return true
 	}
-	return p == "/api/me" || strings.HasPrefix(p, "/api/me/") ||
-		p == "/api/bootstrap" || p == "/favicon.svg" || strings.HasPrefix(p, "/assets/")
+	// Each screen of the Account tab has its own address.
+	return strings.HasPrefix(p, "/me/account/") || p == "/api/me" || strings.HasPrefix(p, "/api/me/") ||
+		p == "/api/bootstrap" || p == "/favicon.svg" || p == "/apple-touch-icon.png" ||
+		strings.HasPrefix(p, "/assets/")
 }
 
 func (h *Handler) admitProxyConsole(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {

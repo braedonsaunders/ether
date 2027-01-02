@@ -89,6 +89,29 @@ describe("SeasonLayer", () => {
       WAIT,
     );
   });
+
+  it("comes hidden when a video plays already", async () => {
+    let arrive = (_: Response) => {};
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise<Response>((resolve) => (arrive = resolve))),
+    );
+    const { container } = render(
+      <>
+        <SeasonLayer portalToken="t" />
+        <video data-testid="v" />
+      </>,
+    );
+    const video = screen.getByTestId("v") as HTMLVideoElement;
+    Object.defineProperty(video, "paused", { value: false, configurable: true });
+    fireEvent(video, new Event("play"));
+    const season = { id: "halloween", name: "Halloween", css: "a{}", key: "k3" };
+    arrive(new Response(JSON.stringify({ season }), { status: 200 }));
+    await waitFor(
+      () => expect(container.querySelector(".ether-season[data-playing]")).not.toBeNull(),
+      WAIT,
+    );
+  });
 });
 
 describe("plugin setting kinds", () => {
@@ -101,6 +124,29 @@ describe("plugin setting kinds", () => {
       </>
     );
   }
+
+  it("reserves room for long plugin choices even when the selected label is short", () => {
+    const groups = schemaToFieldGroups(
+      {
+        fields: [
+          {
+            key: "coverage",
+            kind: "select",
+            label: "Coverage",
+            options: [
+              { value: "live", label: "Live" },
+              { value: "both", label: "Live & upcoming games" },
+            ],
+          },
+        ],
+      },
+      {},
+      {},
+      null,
+    );
+    render(<Harness def={groups[0]!.fields[0]!} initial="live" />);
+    expect(screen.getByRole("button", { name: "Coverage" }).closest(".lg\\:w-56")).toBeTruthy();
+  });
 
   it("maps textarea, color and rows from a plugin schema", () => {
     const groups = schemaToFieldGroups(

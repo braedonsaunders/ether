@@ -86,7 +86,7 @@ func TestRegistrarNodeMapping(t *testing.T) {
 	mctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() { r.RunPortMapping(mctx); close(done) }()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for !mapper.Status().Active {
 		if time.Now().After(deadline) {
 			t.Fatal("node did not map its port")

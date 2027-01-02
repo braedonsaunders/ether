@@ -1344,6 +1344,10 @@ func (b *builder) genNewReleases() []*candRow {
 	src := b.both(func(t core.MediaType) []core.Title {
 		return b.browse(core.BrowseQuery{Filter: core.Filter{Type: t}, Sort: core.SortReleased, Desc: true, Limit: 400})
 	})
+	return []*candRow{b.newReleasesRow(src)}
+}
+
+func (b *builder) newReleasesRow(src []core.Title) *candRow {
 	var recent, recentAll []core.Title
 	for _, t := range src {
 		if !t.Released.IsZero() && !t.Released.After(b.now) && b.now.Sub(t.Released) <= recentDays*24*time.Hour {
@@ -1364,7 +1368,7 @@ func (b *builder) genNewReleases() []*candRow {
 	if len(recentAll) > len(recent) {
 		b.relaxLanguage(r, recentAll, score)
 	}
-	return []*candRow{r}
+	return r
 }
 
 // relaxLanguage keeps a row's titles without the viewer's language gate,
@@ -1408,6 +1412,11 @@ func (b *builder) listRow(kind, id, title, reason, list, itemReason string, type
 	} else {
 		src = b.list(list, types[0], 40)
 	}
+	return b.orderedRow(kind, id, title, reason, itemReason, src)
+}
+
+// orderedRow ranks titles mostly by their place in src.
+func (b *builder) orderedRow(kind, id, title, reason, itemReason string, src []core.Title) *candRow {
 	items := b.rank(src, func(t *core.Title, idx, n int, fit float64, _ string) (float64, string) {
 		return 0.7*rankScore(idx, n) + 0.3*fit, itemReason
 	})
@@ -1425,6 +1434,10 @@ func (b *builder) genTopRated() []*candRow {
 		src = append(src, b.list("top_rated", typ, 100)...)
 		src = append(src, b.browse(core.BrowseQuery{Filter: core.Filter{Type: typ, MinRating: 7}, Sort: core.SortPopularity, Desc: true, Limit: 400})...)
 	}
+	return []*candRow{b.topRatedRow(src)}
+}
+
+func (b *builder) topRatedRow(src []core.Title) *candRow {
 	var good []core.Title
 	for _, t := range src {
 		if b.acclaimed(&t, 1.5, 7.4) {
@@ -1436,7 +1449,7 @@ func (b *builder) genTopRated() []*candRow {
 	})
 	r := withTyped(newRow(KindTopRated, "toprated", "Top Rated", "The best-rated titles with enough votes to trust the rating.", capItems(items, 40)), items)
 	r.coldHome, r.minItems = true, 5
-	return []*candRow{r}
+	return r
 }
 
 func (b *builder) genPopular() []*candRow {
@@ -1616,11 +1629,13 @@ func (b *builder) showcaseWindows() (map[string][]core.Title, bool) {
 	}
 	// Resolve the policy's vote floors before the candidate query opens rows.
 	b.floors()
-	windows, supported, err := catalog.PopularGenreCandidates(b.ctx, genres, b.user.MaxContentRating, 200, func(t core.Title) bool {
-		// The scalar projection omits the release date. Applying the older
-		// title's vote floor here cannot exclude a recently released title
-		// that passes the stricter floor after release facts are hydrated.
-		return b.acclaimed(&t, 1, 7.0) || t.VoteCount == 0 && t.Rating >= 7.0
+	windows, supported, err := b.e.showcases.read(b.ctx, b.showcaseKey(), b.now, func() (map[string][]core.Title, bool, error) {
+		return catalog.PopularGenreCandidates(b.ctx, genres, b.user.MaxContentRating, 200, func(t core.Title) bool {
+			// The scalar projection omits the release date. Applying the older
+			// title's vote floor here cannot exclude a recently released title
+			// that passes the stricter floor after release facts are hydrated.
+			return b.acclaimed(&t, 1, 7.0) || t.VoteCount == 0 && t.Rating >= 7.0
+		})
 	})
 	if err != nil {
 		b.e.log.Debug("personalize: batch showcase windows failed", "err", err)

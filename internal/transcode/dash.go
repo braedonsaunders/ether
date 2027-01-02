@@ -417,6 +417,10 @@ type slotter struct {
 	// boundaries are not uniform (keyframe-planned HLS sessions) instead
 	// of base+n*segDur.
 	index func(t time.Duration) int
+	// lastMedia is the last segment the source can fill when it declares more
+	// time than it holds; -1 for any other source. A run that got there makes
+	// what is listed after the end of the input aliases of its last segment.
+	lastMedia int
 
 	started  bool
 	slot     int // segment being filled; -1 none
@@ -433,7 +437,7 @@ func newSlotter(base, segDur time.Duration, total, startSeg int) *slotter {
 		tol = segDur / 4
 	}
 	return &slotter{segDur: segDur, base: base, total: total, tol: tol, startSeg: startSeg,
-		slot: -1, floor: startSeg, last: -1, lastData: -1}
+		lastMedia: -1, slot: -1, floor: startSeg, last: -1, lastData: -1}
 }
 
 func (sl *slotter) slotOf(t time.Duration) int {
@@ -519,7 +523,10 @@ func (sl *slotter) flush(eof bool) []slotOut {
 		return nil
 	}
 	out := sl.finish(sl.slot + 1)
-	if sl.total > 0 && sl.lastData >= 0 && sl.last < sl.total-1 && sl.total-1-sl.last <= 1 {
+	// ffmpeg also ends without an error when its source breaks off, so only a
+	// run that got to the last frames knows that nothing follows them.
+	ended := sl.lastMedia >= 0 && sl.lastData >= sl.lastMedia
+	if sl.total > 0 && sl.lastData >= 0 && sl.last < sl.total-1 && (ended || sl.total-1-sl.last <= 1) {
 		out = append(out, sl.aliases(sl.last+1, sl.total)...)
 	}
 	return out

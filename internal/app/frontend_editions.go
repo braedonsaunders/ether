@@ -146,13 +146,7 @@ func (s surfaceEditions) addMenuResume(ctx context.Context, req *core.ResolveReq
 	if req.PlayedRelease != "" || s.app.playback == nil || req.User == nil || req.Title == nil {
 		return core.MediaInfo{}
 	}
-	info, played, selector, ok := s.app.playback.ResumedVersionForTitle(ctx, req.User, req.Title, req.Client)
-	if !ok {
-		return core.MediaInfo{}
-	}
-	req.PlayedRelease, req.PlayedSelector, req.PlayedReleaseRecord = played.ID, selector, &played
-	req.ResumePlayback = s.app.playback.ResumeInProgress(ctx, req.User.ID, req.Title.Key)
-	return info
+	return s.app.playback.AddResume(ctx, req)
 }
 
 func applyMenuResume(req core.ResolveRequest, variants []core.ReleaseVariant, info core.MediaInfo) {
@@ -203,6 +197,11 @@ func (s surfaceEditions) LookupTitlePage(ctx context.Context, req core.ResolveRe
 		ctx = core.WithUnattendedSearch(ctx)
 	}
 	req.User = s.app.withEffectiveLanguages(ctx, req.User)
+	if s.app.playback != nil && req.User != nil {
+		last := req
+		s.app.playback.AddResume(ctx, &last)
+		req.ResumePlayback = last.ResumePlayback
+	}
 	copies := s.app.resolver.TitlePageCopies(ctx, req, searchAll)
 	if len(copies) == 0 || ctx.Err() != nil {
 		return core.MediaInfo{}, false
@@ -217,6 +216,14 @@ func (s surfaceEditions) LookupTitlePage(ctx context.Context, req core.ResolveRe
 		}
 	}
 	return copy.Info, ctx.Err() == nil
+}
+
+// OwnFilesRevision changes with the files in the owner's libraries.
+func (s surfaceEditions) OwnFilesRevision(title *core.Title) uint64 {
+	if s.app == nil || s.app.resolver == nil {
+		return 0
+	}
+	return s.app.resolver.OwnFilesRevision(title)
 }
 
 func (s surfaceEditions) RefillSearchCache(t *core.Title) <-chan struct{} {
@@ -500,7 +507,7 @@ func (s surfaceEditions) CheckReleaseChoice(ctx context.Context, req core.Resolv
 }
 
 func (s surfaceEditions) LookupReleaseChoice(ctx context.Context, key core.RatingKey, id string) (core.Release, bool) {
-	if rel, ok := s.lookupRecentRelease(key, id); ok {
+	if rel, ok := s.lookupRecentRelease(ctx, key, id); ok {
 		return rel, true
 	}
 	if s.app != nil && s.app.availability != nil {
@@ -509,12 +516,11 @@ func (s surfaceEditions) LookupReleaseChoice(ctx context.Context, key core.Ratin
 	return core.Release{}, false
 }
 
-func (s surfaceEditions) lookupRecentRelease(key core.RatingKey, id string) (core.Release, bool) {
+func (s surfaceEditions) lookupRecentRelease(ctx context.Context, key core.RatingKey, id string) (core.Release, bool) {
 	if s.app == nil || s.app.resolver == nil {
 		return core.Release{}, false
 	}
-	rel, item, ok := s.app.resolver.LookupReleaseMeta(id)
-	return rel, ok && key == item
+	return s.app.resolver.LookupOfferedRelease(ctx, key, id)
 }
 
 // DownloadVersionFacts uses the local version menu and verified probe cache.

@@ -27,6 +27,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/cardigann"
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/cluster"
+	"github.com/braedonsaunders/ether/internal/clusterplayback"
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -35,6 +36,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"github.com/braedonsaunders/ether/internal/disc/bdj"
 	"github.com/braedonsaunders/ether/internal/discovery"
+	"github.com/braedonsaunders/ether/internal/diskroom"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/episodeorder"
 	"github.com/braedonsaunders/ether/internal/events"
@@ -64,7 +66,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/logfile"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/loudness"
-	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/markers"
 	"github.com/braedonsaunders/ether/internal/mdblist"
 	"github.com/braedonsaunders/ether/internal/mediaservers"
@@ -118,6 +119,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/usenet"
 	"github.com/braedonsaunders/ether/internal/vault"
 	"github.com/braedonsaunders/ether/internal/veladist"
+	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 	"github.com/braedonsaunders/ether/internal/watchlist"
 	"log/slog"
 	"net"
@@ -134,14 +136,15 @@ import (
 
 // Options configure a run.
 type Options struct {
-	// BreakEvidenceObserver is an opt-in local owner diagnostic hook. It runs
-	// synchronously while the analyzed source lease is open; never retain its URL.
-	BreakEvidenceObserver func(context.Context, markers.BreakInput, markers.BreakEvidence)
-	clusterSetup          *clusterSetup
+	clusterSetup *clusterSetup
 	// NotificationExecutable enables the independent crash watcher for executable runs.
 	NotificationExecutable string
 	DataDir                string
-	Version                string
+	// searchInMemory keeps the names that search asks in memory, where a search
+	// takes in what was just written. Tests that search right after a write
+	// set it; a server's search is seconds behind.
+	searchInMemory bool
+	Version        string
 	// Logger receives everything; the admin log ring is teed onto it.
 	Logger *slog.Logger
 	// LogLevel controls the process handler, including existing child loggers.
@@ -252,6 +255,7 @@ type setupCodeCarry struct{ code *admin.SetupCode }
 
 // App is a running Ether server.
 type App struct {
+	homeSettingsNamed    atomic.Pointer[namedHomeSettings]
 	setupHomeMu          sync.Mutex
 	streamScopes         streamScopes // provider scope per open vault stream
 	scopeMu              sync.Mutex   // orders provider scope updates
@@ -263,6 +267,7 @@ type App struct {
 	settled              chan struct{}         // closed once the start has settled; nil where nothing waits for it
 	keepReaders          func(context.Context) // of SQLite, while nobody asks
 	sqliteReadGate       *store.CatalogueReadGate
+	pageBuilds           atomic.Int64 // Homes that are being built for somebody (beginPageBuild)
 	sqliteBulkAdmission  *semaphore.Weighted
 	sqliteBulkRender     *semaphore.Weighted
 
@@ -294,6 +299,8 @@ type App struct {
 	playLogs       *stats.SessionLogSink
 	support        *diagnostics.Recorder
 	cfg            *config.Store
+	savedSecrets   savedSecrets // of cfg, for the diagnostics recorder
+	noClientIPLog  lanRefusalLogLimiter
 	proxyMu        sync.Mutex
 	pluginLiveTVMu sync.Mutex
 	iptvSyncMu     sync.Mutex
@@ -325,7 +332,7 @@ type App struct {
 	familyMu           sync.Mutex
 	familyClosed       bool
 	personalHomeWrites *store.Outbox[personalHomeKey, personalHomeWrite]
-	personalHomeHashes *lru.Cache[personalHomeKey, personalHomeHash]
+	personalHomeHashes *personalHomeStored
 	// homeArtwork holds the titles Home showed (keepArtwork).
 	homeArtwork   homeArtworkTitles
 	db            *sql.DB
@@ -338,6 +345,7 @@ type App struct {
 	// cluster is Solo on SQLite and Postgres on a shared database; peers
 	// caches the other nodes' URIs for the plex.tv publisher.
 	cluster            cluster.Cluster
+	plays              *clusterplayback.PlayStore
 	peers              *peerSet
 	plexRegistrarEpoch atomic.Int64
 	remoteCheck        singleflight.Group
@@ -355,7 +363,10 @@ type App struct {
 	// (heartbeated; see rolling.go).
 	drainMu     sync.Mutex
 	draining    atomic.Bool
+	carried     carriedSessions
+	doorDrain   doorDrain
 	drainOwners atomic.Uint32
+	newRoles    atomic.Pointer[config.NodeRoles] // wait for the next restart
 	// serving is set once the public listener serves requests and cleared
 	// when Run returns. A full server without a deployment file reports
 	// cluster readiness from it (see fullServerDiagnostics).
@@ -407,8 +418,12 @@ type App struct {
 	cache               *segcache.Cache
 	cacheEvictionMu     sync.Mutex
 	memoryCache         *ramcache.Cache
+	diskRoom            *diskroom.Room // what waits for the cache disk, of both engines
 	mediaFiles          *blobcache.Cache
 	cacheConfig         atomic.Pointer[config.Cache]
+	cacheBudgetMu       sync.Mutex
+	previewDisk         *transcode.PreviewDisk
+	previewThumbnails   *transcode.Thumbnails
 	cacheStartupIssue   *cacheStartupIssue
 	engine              *stream.Engine
 	vault               vault.Store
@@ -439,6 +454,7 @@ type App struct {
 	qualitySync   *resolver.QualitySyncer
 	transcoder    *transcode.Manager
 	sourceProber  *transcode.SourceProber
+	clusterVideo  atomic.Bool
 	trickplay     *trickplay.Owner
 	load          *sysload.Sampler // machine load for the Overview
 	playback      *playback.Manager
@@ -471,16 +487,30 @@ type App struct {
 	overlays          *overlays.Service
 	discoveryPersonal *personalize.Discovery
 	discoveryFeatures *discovery.Features
+	wideArt           *wideArt
 	stats             *stats.Service
 	hostResources     *hoststat.Resources
 	notifications     *notify.Service
 	livetv            *livetv.Service
 	liveTVWorker      atomic.Bool
+	// liveTVReleased: this server gave Live TV up and reads nothing of it.
+	liveTVReleased atomic.Bool
+	endLiveTV      func() // ends Live TV placement; nil on a server without a cluster
 	// liveTVStandIn: this full server serves Live TV while the dedicated
 	// node is not a live placement candidate. liveTVLockWait: Live TV is
 	// wanted here but another node still holds the placement lock.
 	liveTVStandIn      atomic.Bool
+	liveTVAlone        atomic.Bool // no other live node could serve Live TV, as last seen
 	liveTVLockWait     atomic.Bool
+	placeServers       atomic.Pointer[[]cluster.Node] // who else could use the providers' connections
+	placeRound         atomic.Pointer[placeRound]
+	databaseSeen       atomic.Pointer[time.Time]   // when another server last reached it in an outage
+	members            atomic.Pointer[keptMembers] // as last read
+	lastMembers        atomic.Pointer[[]cluster.Node]
+	placesAnswered     usedOnce
+	relayedPlays       relayedPlays
+	livePlays          sync.Map // public ID -> *routedPlay
+	retiringLive       sync.Map // superseded worker IDs awaiting Stop
 	liveTVActivityAt   atomic.Int64
 	liveTVRequests     atomic.Pointer[lifecycle.Group]
 	liveTVOwnerHandler http.Handler
@@ -579,6 +609,8 @@ type App struct {
 	auditlogOnce       sync.Once
 	auditlog           *auditlog.Store
 	problemsRT         problemsRuntime
+	libraryRulesMu     sync.Mutex // one note of a library's rules at a time
+	libraryRulesPause  func()     // a test's own, between two tries (publishLibraryRules)
 	systemEvents       *systemEventHooks
 	flowsRT            *flowsRuntime
 	liveEvents         *liveevents.Hub
@@ -738,6 +770,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if a.cfg, err = openConfig(opts.DataDir); err != nil {
 		return nil, startFail(startup.FailConfig, fmt.Errorf("config: %w", err))
 	}
+	a.takeWaitingRoles()
 	a.applyOutbound(a.cfg.Read())
 	config.SetDebridKindAllowedFunc(a.cfg.OperatorPolicy().AllowsDebridKind)
 	a.startTelemetry(ctx)
@@ -812,6 +845,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	}
 	backgroundUpgrade := !a.restoreApplied() && (opts.clusterSetup == nil || !opts.clusterSetup.move.opening())
 	storeOptions := serverStoreOptions(backgroundUpgrade)
+	storeOptions.Version = opts.Version
 	storeOptions.DataDir, storeOptions.Driver, storeOptions.URL = opts.DataDir, dbCfg.Driver, dbCfg.URL
 	storeOptions.Logger, storeOptions.MigrationGate = a.log.With("component", "store"), gate
 	storeOptions.SnapshotFiles, storeOptions.Progress = snapshotFiles, a.storeProgress
@@ -877,7 +911,9 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	} else {
 		defer endHold()
 	}
-	a.cfg.SetPolicyEpoch(a.publishPolicyConfig)
+	a.cfg.SetPolicyEpoch(func() error { return a.publishPolicyConfig(context.Background()) })
+	a.cfg.SetPolicyTx(a.policyTx())
+	a.closers = append(a.closers, func() { a.cfg.SetPolicyEpoch(nil) }) // ends what is tried again
 	restoreChecked := a.startupStep("check restored database")
 	if err := a.checkRestoredIntegrity(ctx); err != nil {
 		return nil, err
@@ -910,7 +946,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if libraryNow == nil {
 		libraryNow = opts.fixtureNow
 	}
-	if a.libraries, err = libraries.New(ctx, a.db, libraries.Options{Logger: a.log.With("component", "libraries"), Now: libraryNow, CompileCataloguePolicy: func(ctx context.Context, specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+	if a.libraries, err = libraries.New(ctx, a.db, libraries.Options{Logger: a.log.With("component", "libraries"), Now: libraryNow, CatalogueRulesTx: viewerpolicy.OweConfig, CompileCataloguePolicy: func(ctx context.Context, specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
 		if a.catalog == nil {
 			return nil, fmt.Errorf("catalogue unavailable")
 		}
@@ -1066,6 +1102,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 	a.connectClusterHooks()
 	a.initUpdates()
 	a.wireSystemEvents()
+	a.replayNotebook(ctx)
 	// Keep the owner's recovery sign-in in step with the database.
 	a.syncOwnerRecovery(ctx)
 	phase("hooks and recovery")
@@ -1122,6 +1159,9 @@ func (a *App) build(ctx context.Context, cfg config.Config) error {
 	// Identity precedes model construction: background builders receive a fully
 	// initialized auth service. Scorer consumers are built inside the model's
 	// dependency phase before its workers start.
+	if cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) {
+		a.previewDisk = newSeekPreviewDisk(a.opts.DataDir, cfg)
+	}
 	names := []string{"catalogue", "policy", "identity", "session events", "personalization", "sources", "playback", "cluster playback", "prefetch", "integrations"}
 	for phase, build := range []func(context.Context, config.Config) error{
 		a.buildCatalogue, func(context.Context, config.Config) error {
@@ -1452,9 +1492,11 @@ func (a *App) Run(ctx context.Context) error {
 	a.log.Info("Ether listening", "addr", addr.String(), "ui", uiURL,
 		"version", a.opts.Version, "spike", a.spikeLibrary != nil)
 	if !a.opts.fixtureFakeClock {
+		background.run(ctx, "title index", a.warmTitleIndex)
 		background.run(ctx, "lane", func(ctx context.Context) { lane.Run(ctx, a.log.With("component", "lane")) })
 		background.run(ctx, "debrid claim shadow", func(ctx context.Context) { debrid.RunClaimShadow(ctx, a.log.With("component", "debrid")) })
 	}
+	background.run(ctx, "search file", a.catalog.RunSearchFile)
 	background.run(ctx, "keep", a.keepRunner.Run)
 	if run := a.keptRecord(); run != nil {
 		background.run(ctx, "kept ready record", func(ctx context.Context) { run(ctx) })
@@ -1525,7 +1567,7 @@ func (a *App) Run(ctx context.Context) error {
 		}
 		background.run(ctx, "media servers poll", func(ctx context.Context) { a.mediaServers.Poll(ctx, refreshPlex) })
 		background.run(ctx, "media server sync", func(ctx context.Context) {
-			a.cluster.RunAsLeader(ctx, "media server sync", a.afterSnapshot(a.mediaServers.Run))
+			a.cluster.RunAsLeader(ctx, "media server sync", a.afterSnapshot(func(ctx context.Context) { a.mediaServers.Run(ctx, a.settled) }))
 		})
 		background.run(ctx, "media server index", func(ctx context.Context) {
 			a.cluster.RunAsLeader(ctx, "media server index", func(ctx context.Context) { a.mediaServers.RunIndex(ctx, a.plexStepAsideHeld) })
@@ -1533,7 +1575,7 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	if a.plexServers != nil {
 		background.run(ctx, "plex media server sync", func(ctx context.Context) {
-			a.cluster.RunAsLeader(ctx, "plex media server sync", a.afterSnapshot(a.plexServers.Run))
+			a.cluster.RunAsLeader(ctx, "plex media server sync", a.afterSnapshot(func(ctx context.Context) { a.plexServers.Run(ctx, a.settled) }))
 		})
 	}
 	background.run(ctx, "simkl delivery", func(ctx context.Context) {
@@ -1554,7 +1596,7 @@ func (a *App) Run(ctx context.Context) error {
 	background.run(ctx, "load sampler", func(ctx context.Context) { a.load.Run(ctx) })
 	background.run(ctx, "cache accounting", func(ctx context.Context) { a.cache.RunAccounting(ctx) })
 	if a.cachefill != nil && a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) {
-		background.run(ctx, "cachefill", a.afterSnapshot(a.cachefill.Run))
+		background.run(ctx, "cachefill", a.whenSettled(a.cachefill.Run))
 	}
 
 	background.run(ctx, "housekeeping", func(ctx context.Context) { a.housekeeping(ctx) })
@@ -1575,7 +1617,7 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	background.run(ctx, "notification delivery", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "notification delivery", a.notifications.Run) })
 	background.run(ctx, "favorite episode alerts", func(ctx context.Context) {
-		a.cluster.RunAsLeader(ctx, "favorite episode alerts", a.runFavoriteEpisodeAlerts)
+		a.cluster.RunAsLeader(ctx, "favorite episode alerts", a.whenSettled(a.runFavoriteEpisodeAlerts))
 	})
 	background.run(ctx, "viewer push delivery", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "viewer push delivery", a.runViewerPush) })
 	background.run(ctx, "quality profile sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "quality profile sync", a.runQualitySync) })
@@ -1681,6 +1723,9 @@ func (a *App) Run(ctx context.Context) error {
 	case runErr = <-watchdogErr:
 	case runErr = <-a.privateErrors():
 	case runErr = <-a.clusterFatal: // nil channel (never ready) when standalone
+	}
+	if runErr == nil {
+		a.beginDoorDrain()
 	}
 	a.startWatchShutdown(!errors.Is(runErr, errClusterSetup))
 	a.stopStep("shutdown notifications and companion", startup.StopWork{Kind: "services"}, func() {
@@ -1802,6 +1847,9 @@ func (a *App) housekeeping(ctx context.Context) {
 			if a.pluginsRT != nil && a.pluginsRT.librarySchedules != nil {
 				a.pluginsRT.librarySchedules.check()
 			}
+			if !a.startIsSettled() {
+				continue
+			}
 			err := receiptSweep.pass(ctx, a.cluster.IsLeader(), time.Now, func(ctx context.Context, now time.Time, shard int64) error {
 				// Its two seconds are too short to queue behind the long
 				// statements of the background pool.
@@ -1840,6 +1888,12 @@ func (a *App) housekeeping(ctx context.Context) {
 			}
 			if a.tmdb != nil {
 				a.tmdb.DropStale()
+			}
+			if a.overlays != nil {
+				a.overlays.DropUnused()
+			}
+			if a.images != nil {
+				a.images.DropUnused()
 			}
 		}
 	}

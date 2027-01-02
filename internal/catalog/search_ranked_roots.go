@@ -22,17 +22,9 @@ func (c *Catalog) readRankedRoots(ctx context.Context, keys []core.RatingKey, sc
 		Key   core.RatingKey `json:"key"`
 		Score float64        `json:"score"`
 	}
-	doneAffinity := core.MeasureSearch(ctx, "affinity")
-	var known map[core.RatingKey]int
-	if affinity := core.SearchAffinity(ctx); affinity != nil {
-		known = affinity(ctx, keys)
-	}
-	doneAffinity()
 	input := make([]hit, len(keys))
 	for i, key := range keys {
-		input[i] = hit{
-			Key: key, Score: searchScoreWithAffinity(scores[key], known[key]),
-		}
+		input[i] = hit{Key: key, Score: scores[key]}
 	}
 	data, err := json.Marshal(input)
 	if err != nil {
@@ -59,9 +51,9 @@ func (c *Catalog) readRankedRoots(ctx context.Context, keys []core.RatingKey, sc
 	gen := c.writeGen.Load()
 	titles, err := c.querySearchRows(ctx, false, true,
 		memoRatings, `WITH page AS MATERIALIZED (
-			SELECT t.canonical_key, ranked.score, t.popularity FROM (`+source+`) ranked
-			JOIN catalog_search_titles t ON t.canonical_key=ranked.key WHERE `+where+`
-			ORDER BY ranked.score DESC,t.popularity DESC,t.canonical_key LIMIT ?
+			SELECT t.key AS canonical_key, ranked.score, t.popularity FROM (`+source+`) ranked
+			JOIN catalog_titles t ON t.key=ranked.key WHERE `+where+`
+			ORDER BY ranked.score DESC,t.popularity DESC,t.key LIMIT ?
 		)
 		SELECT `+cols+` FROM page JOIN catalog_titles t ON t.key=page.canonical_key
 		ORDER BY page.score DESC,page.popularity DESC,page.canonical_key`, args...)
@@ -70,8 +62,7 @@ func (c *Catalog) readRankedRoots(ctx context.Context, keys []core.RatingKey, sc
 	}
 	c.rememberSearchShowEvidence(ctx, gen, titles)
 	for i := range titles {
-		key := titles[i].Key
-		titles[i].SearchScore = searchScoreWithAffinity(scores[key], known[key])
+		titles[i].SearchScore = scores[titles[i].Key]
 	}
 	return titles, nil
 }

@@ -53,6 +53,8 @@ type searchPreparation struct {
 	partial         atomic.Bool // set before returning an early Play start
 	live            *liveSearch // retained by Resolve even after the search completes
 	hedge           *time.Timer // pumps again when a held-back grab may start
+	stopQuiet       func()
+	handedOver      bool // ranked validation took the running checks
 	offerReady      func([]core.Release) bool
 	offerCount      int
 
@@ -63,6 +65,15 @@ type searchPreparation struct {
 	// A prepared source from another profile needs a fresh ranking slate.
 	// Give discovery the full Play startup budget before using partial rows.
 	refreshingProfile bool
+	// ahead is a source prepared before Play that has a smaller picture than this
+	// viewer may have. aheadStands: nobody has named a larger one in time.
+	ahead       *core.Release
+	aheadStands bool
+	// held are the copies Ether holds that did not reach the cutoff, so that
+	// Play asks the indexers first. heldStands: none of them named a copy in
+	// time (guarded by mu).
+	held       []core.Release
+	heldStands bool
 	// slotOffer names the release a cold version slot would play from the
 	// rows that have arrived, whatever its availability. Its health check
 	// runs while slower indexers finish; slotResults is the snapshot the
@@ -317,6 +328,7 @@ func (p *searchPreparation) arrived(batch []core.Release) {
 		return
 	}
 	p.ranked = p.svc.orderCandidates(p.ranked, p.req.Title, nil)
+	preferFittingCopies(p.ranked, "")
 	p.svc.preferCachedUsenetPeers(p.ctx, p.req, p.ranked, nil)
 	rankAutoVideoCopy(p.ranked)
 	keepAudioFallbacksLast(p.ranked)
@@ -370,10 +382,25 @@ func (p *searchPreparation) pumpLocked() {
 		return
 	}
 	background := core.SpeculativeIndexerWork(p.ctx) || core.IsBackgroundCheck(p.ctx)
-	if p.closed {
-		return
+	if p.closed || playChecks && p.handedOver {
+		return // ranked validation asks the next copies now: a check from here would be a second one
 	}
-	active, activeGrabs := 0, 0
+	active, activeGrabs, quiet := 0, 0, 0
+	pool, _ := p.ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
+	if playChecks && p.stopQuiet == nil {
+		p.stopQuiet = pool.whenQuiet(func() {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			p.pumpLocked()
+		})
+	}
+	leadQuiet := false
+	for _, c := range p.ranked {
+		if check := p.byID[c.rel.ID]; playChecks && check != nil && !check.isDone() {
+			leadQuiet = pool.isQuiet(c)
+			break
+		}
+	}
 	failed := false
 	var youngestGrab time.Time
 	for id, c := range p.byID {
@@ -381,6 +408,10 @@ func (p *searchPreparation) pumpLocked() {
 		case <-c.done:
 			failed = failed || !c.result.healthy || c.result.err != nil
 		default:
+			if leadQuiet && pool.isQuiet(candidate{rel: p.releases[id]}) {
+				quiet++ // it takes nobody's place
+				continue
+			}
 			active++
 			if spendsGrab(p.releases[id]) {
 				activeGrabs++
@@ -393,12 +424,15 @@ func (p *searchPreparation) pumpLocked() {
 	var hedgeAt time.Time
 	// Once the lead's hedge delay expires, fill both available backup slots
 	// without giving the third candidate a second serial delay.
-	hedgeOpen := playChecks && (failed || activeGrabs > 1 ||
+	hedgeOpen := playChecks && (failed || leadQuiet || activeGrabs > 1 ||
 		!youngestGrab.IsZero() && time.Since(youngestGrab) >= coldPlayGrabDelay)
 	width := 4
 	if playChecks {
 		// Discovery and ranked validation share the foreground check slots.
 		width = coldPlayCheckWidth(p.svc.resolverCfg().HealthRace)
+		if leadQuiet {
+			width = max(width, checksBesideQuiet) - quiet
+		}
 	}
 	limit := earlyCheckLimit
 	if core.IsSpeculative(p.ctx) {
@@ -538,6 +572,53 @@ func (p *searchPreparation) discoveryHandoffWindow() time.Duration {
 	return discoveryWindow
 }
 
+// largerNamed reports a copy this viewer may have with a larger picture than the
+// source that was prepared.
+func (p *searchPreparation) largerNamed() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	tier := core.ResolutionTier(0, p.ahead.Info.Height)
+	return slices.ContainsFunc(p.ranked, func(c candidate) bool { return c.rel.ID != p.ahead.ID && c.pictureTier() > tier })
+}
+
+// aheadResults ends the wait of a Play whose prepared source has a smaller picture
+// than the viewer may have, once the indexers had their time to name a larger one.
+func (p *searchPreparation) aheadResults() []core.Release {
+	if p.ahead == nil || time.Since(p.started) < core.PreparedPatience {
+		return nil
+	}
+	if p.largerNamed() {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.aheadStands = true
+	return append([]core.Release{*p.ahead}, slices.DeleteFunc(slices.Clone(p.all), func(r core.Release) bool { return r.ID == p.ahead.ID })...)
+}
+
+// heldResults ends the wait of a Play that holds a copy once its startup budget
+// has passed since asked without any indexer naming one. Once rows have
+// arrived, overdueResults decides.
+func (p *searchPreparation) heldResults(asked time.Time) []core.Release {
+	if len(p.held) == 0 || time.Since(asked) < playStartDeadline {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.all) > 0 {
+		return nil
+	}
+	p.heldStands = true
+	return slices.Clone(p.held)
+}
+
+// heldHandover reports that this Play stopped waiting for a copy it holds.
+func (p *searchPreparation) heldHandover() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.heldStands
+}
+
 func (p *searchPreparation) readyResults(round *sourceRound) []core.Release {
 	return p.readyResultsWithin(round, p.discoveryHandoffWindow())
 }
@@ -574,6 +655,7 @@ func (p *searchPreparation) readyResultsWithin(round *sourceRound, window time.D
 	}
 	if len(p.ranked) > 1 {
 		p.ranked = p.svc.orderCandidates(p.ranked, p.req.Title, nil)
+		preferFittingCopies(p.ranked, "")
 		p.svc.preferCachedUsenetPeers(p.ctx, p.req, p.ranked, nil)
 		rankAutoVideoCopy(p.ranked)
 		keepAudioFallbacksLast(p.ranked)
@@ -1159,7 +1241,7 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 			}
 			final = searchCacheEntry{
 				req: req, results: norm, private: core.PrivateHashesFrom(searchCtx).Hashes(),
-				incomplete: incomplete, incompleteScope: scope, gapUntil: gapUntil,
+				incomplete: incomplete, incompleteScope: scope, spared: coverage.Spared(), gapUntil: gapUntil,
 			}
 		}
 		if play {
@@ -1222,6 +1304,16 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 			if len(ready) == 0 {
 				ready = p.unwaitedResults(ctx, round)
 			}
+			if len(ready) == 0 {
+				ready = p.aheadResults()
+				why = "nobody named a larger picture than the prepared one in time"
+			}
+			held := false
+			if len(ready) == 0 {
+				ready = p.heldResults(p.started)
+				why = "no indexer named a copy in time for the one Ether holds"
+				held = len(ready) > 0
+			}
 			if len(ready) > 0 {
 				if ctx.Err() != nil {
 					if ls.detachLeader() {
@@ -1240,7 +1332,8 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 					publishMu.Lock()
 					locked = true
 				}
-				if locked && !finished && (core.SeasonLookupFrom(ctx) == nil || req.Type != core.TypeEpisode || req.Episode <= 0) {
+				// A held copy names nothing about what the indexers list.
+				if locked && !finished && !held && (core.SeasonLookupFrom(ctx) == nil || req.Type != core.TypeEpisode || req.Episode <= 0) {
 					batch, _, _, _ := ls.snapshot()
 					entry := searchCacheEntry{
 						req: req, results: batch,
@@ -1312,7 +1405,7 @@ func (p *searchPreparation) searchShared(ctx context.Context, indexer core.Index
 			incomplete, gapUntil := p.svc.searchCoverage(coverage, norm)
 			published = p.svc.publishSearchAnswer(ctx, ls, searchCacheEntry{
 				req: req, results: norm, private: core.PrivateHashesFrom(searchCtx).Hashes(),
-				incomplete: incomplete, gapUntil: gapUntil,
+				incomplete: incomplete, spared: coverage.Spared(), gapUntil: gapUntil,
 			})
 		}
 		p.svc.finishLiveSearch(ls, published)
@@ -1377,6 +1470,13 @@ func (p *searchPreparation) waitForPlaySearch(ctx context.Context, ls *liveSearc
 			return p.followPlaySearch(ls, ready), nil
 		}
 		if ready := p.handoffPlayableSlate(ctx, round); len(ready) > 0 {
+			return p.followPlaySearch(ls, ready), nil
+		}
+		if ready := p.aheadResults(); len(ready) > 0 {
+			return p.followPlaySearch(ls, ready), nil
+		}
+		// A search joined late has had part of its time already.
+		if ready := p.heldResults(p.started.Add(remaining - playStartDeadline)); len(ready) > 0 {
 			return p.followPlaySearch(ls, ready), nil
 		}
 		if overdue && (len(results) > 0 || !p.search.AnimeEpisode() || p.search.AnimeNames() == nil) {
@@ -1504,6 +1604,7 @@ func (s *Service) keepSearchCancel(context.CancelFunc) {}
 func (p *searchPreparation) attach(cs []candidate) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.handedOver = p.handedOver || len(cs) > 0
 	attachOne := func(c *candidate) {
 		r := c.rel
 		if original, ok := p.releases[r.ID]; ok && original.Name == r.Name && original.Size == r.Size && original.NZBURL == r.NZBURL && original.Protocol == r.Protocol {
@@ -1535,6 +1636,9 @@ func (p *searchPreparation) close() {
 	p.closed = true
 	if p.hedge != nil {
 		p.hedge.Stop()
+	}
+	if p.stopQuiet != nil {
+		p.stopQuiet()
 	}
 	p.mu.Unlock()
 	p.checks.close()

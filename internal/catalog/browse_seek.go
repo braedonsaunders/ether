@@ -37,21 +37,23 @@ func (c *Catalog) seekPage(ctx context.Context, q core.BrowseQuery, where string
 	if err != nil {
 		return nil, err
 	}
-	dir, past := "ASC", ">"
+	dir := "ASC"
 	if q.Desc {
-		dir, past = "DESC", "<"
+		dir = "DESC"
 	}
 	order := col + " " + dir + ", t.key ASC"
 	if q.Sort == core.SortTitle {
 		where = c.genreProbe(where, q.Filter)
 		if !rareStudiosResolved {
-			where = c.studioProbe(ctx, where, q.Filter)
+			where, _ = c.studioProbe(ctx, where, q.Filter)
 		}
 	}
 	want := offset + limit
-	ranges := []seekRange{
-		{pred: " AND " + col + "=? AND t.key>?", args: []any{value, int64(q.AfterKey)}},
-		{pred: " AND " + col + past + "?", args: []any{value}},
+	ranges := []seekRange{{pred: " AND " + col + "=? AND t.key>?", args: []any{value, int64(q.AfterKey)}}}
+	if q.Desc {
+		ranges = append(ranges, belowValue(q, col, value)...)
+	} else {
+		ranges = append(ranges, seekRange{pred: " AND " + col + ">?", args: []any{value}})
 	}
 	if q.Sort == core.SortReleased {
 		return c.releasePage(ctx, q, "t", where, args, []any{value}, offset, limit)
@@ -160,7 +162,7 @@ func (c *Catalog) CountWatched(ctx context.Context, f core.Filter, userID int64)
 	}
 	var n int
 	if f.Type == core.TypeMovie {
-		err = store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), `SELECT COUNT(*) FROM state_watch w CROSS JOIN catalog_titles t WHERE w.user_id=? AND w.view_count>0 AND t.key=w.rating_key AND `+where, append([]any{userID}, args...), &n)
+		err = store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), `SELECT COUNT(*) FROM state_watch w CROSS JOIN catalog_titles t`+c.ratingKeyPageHint()+` WHERE w.user_id=? AND w.view_count>0 AND t.key=w.rating_key AND `+where, append([]any{userID}, args...), &n)
 		return n, err
 	}
 	wSQL, wArgs := c.watchedKeysForTypeSQL(f.Type, userID)

@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/notinterested"
 	"github.com/braedonsaunders/ether/internal/personalize"
 	"github.com/braedonsaunders/ether/internal/recommend"
+	"github.com/braedonsaunders/ether/internal/safety"
 	"github.com/braedonsaunders/ether/internal/simkl"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -94,7 +95,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 			return a.favoriteListTitleKeys(ctx, u, keys, visibility)
 		}
 	}
-	a.favorites, err = favorites.New(favorites.Options{DB: a.db, Marked: marked, Active: a.users.ActiveUser,
+	a.favorites, err = favorites.New(favorites.Options{DB: a.db, Marked: marked, Waiting: a.state, Active: a.users.ActiveUser,
 		Allowed: func(ctx context.Context, u *core.User, subject favorites.Subject) bool {
 			return a.favoriteAllowed(ctx, u, subject, visibility)
 		},
@@ -104,12 +105,18 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		AllowedTitles: allowedTitles,
 		PreloadTitles: a.catalog.PreloadStored,
 		TitleRole:     a.favoriteTitleRole,
-		Changed:       func(ctx context.Context, id int64, subject favorites.Subject) { a.favoriteChanged(ctx, id, subject) },
+		OwnerChannels: func(ctx context.Context, u *core.User) ([]string, error) {
+			if a.livetv == nil {
+				return nil, nil
+			}
+			return a.livetv.OwnerFavorites(core.WithLiveApp(ctx, ""), u) // one list for all apps
+		},
+		Changed: func(ctx context.Context, id int64, subject favorites.Subject) { a.favoriteChanged(ctx, id, subject) },
 	})
 	if err != nil {
 		return fmt.Errorf("favorites: %w", err)
 	}
-	a.notInterested, err = notinterested.New(notinterested.Options{DB: a.db, Active: a.users.ActiveUser,
+	a.notInterested, err = notinterested.New(notinterested.Options{DB: a.db, Waiting: a.state, Active: a.users.ActiveUser,
 		Allowed: func(ctx context.Context, u *core.User, key core.RatingKey) bool {
 			return a.viewerTitleAllowed(ctx, u, key, visibility, false)
 		},
@@ -213,7 +220,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		return out
 	}
 	a.built = make(chan struct{})
-	if a.opts.front != nil && a.db != nil && store.DialectOf(a.db) == store.SQLite && !a.opts.fixtureFakeClock {
+	if a.opts.front != nil && a.db != nil && !a.opts.fixtureFakeClock {
 		// Run closes it. An App without Serve may never run.
 		a.settled = make(chan struct{})
 	}
@@ -225,6 +232,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	}
 	personalizeOptions := personalize.Options{
 		Settled:                       a.settled,
+		ClientBusy:                    a.somebodyWaits,
 		FirstModelWait:                firstModelWait,
 		CollectionTitlesWatched:       experience.NewTitleWatchLookup(a.state, a.catalog.CachedGetMany, a.catalog.WatchedTitles, a.catalog.AiredEpisodeTallies),
 		CatalogRegion:                 func() string { return a.cfg.Read().Catalog.Region },
@@ -259,13 +267,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		RefreshEvery:   parityRefreshEvery(),
 		Ranker:         parityRankerOptions(),
 		DB:             a.db, Catalog: a.catalog, State: a.state, Events: a.state, Users: a.users,
-		FilterAvailable: func(ctx context.Context, ts []core.Title) []core.Title {
-			ts = a.catalog.FilterVisibility(ctx, ts)
-			if a.availability == nil {
-				return ts
-			}
-			return a.availability.FilterDiscoveryAtRevision(ctx, ts, frontend.SectionHubScopeFrom(ctx).GateRevision)
-		},
+		FilterAvailable:      a.availableCandidates,
 		CatalogRulesRevision: a.catalog.ViewerRulesRevision,
 		// A custom library's Recommended rows are scoped to that library's
 		// membership — the same filter its All browse runs (#549).
@@ -383,6 +385,13 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 			}
 			return c.Catalog.Language
 		},
+		Language: func() string { return a.cfg.Read().Catalog.Language },
+		ViewerZone: func(viewer *core.User) *time.Location {
+			if a.safety == nil {
+				return nil
+			}
+			return safety.PolicyZone(a.safety.ForUser(viewer))
+		},
 	}
 	if a.opts.fixtureNow != nil {
 		personalizeOptions.Location = a.opts.fixtureNow().Location()
@@ -447,4 +456,16 @@ func (a *App) watchAncestry(ctx context.Context, keys []core.RatingKey) (map[cor
 		out[title.Key] = ancestors
 	}
 	return out, nil
+}
+
+// availableCandidates returns those of the candidates for rows that can be shown now.
+// The rows only ask which ones are left (personalize.Options.FilterAvailable).
+func (a *App) availableCandidates(ctx context.Context, ts []core.Title) []core.Title {
+	if !a.catalog.ListsAll(ctx) {
+		ts = a.catalog.FilterVisibility(ctx, ts)
+	}
+	if a.availability == nil {
+		return ts
+	}
+	return a.availability.FilterDiscoveryAtRevision(ctx, ts, frontend.SectionHubScopeFrom(ctx).GateRevision)
 }

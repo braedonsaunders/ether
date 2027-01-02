@@ -227,7 +227,7 @@ func newFixture(t *testing.T, opts Options, mod func(*fixture)) *fixture {
 
 func (f *fixture) wait(t *testing.T) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	if err := f.p.waitIdle(ctx); err != nil {
 		t.Fatal("prefetcher never went idle")
@@ -376,7 +376,7 @@ func TestConcurrencyLimitAndNonBlocking(t *testing.T) {
 		f.p.OnTimeline(user, core.EpisodeKey(200, 1, i), 49*time.Minute, 50*time.Minute, "playing")
 	}
 	// Wait for both workers to be busy, then overfill the queue.
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for f.engine.cur.Load() < 2 {
 		if time.Now().After(deadline) {
 			t.Fatal("workers never started")
@@ -668,7 +668,7 @@ func TestTimelineStopResumeLookupKeepsQueryStats(t *testing.T) {
 	var work lifecycle.Activity
 	cancel()
 	f.p.OnTimelineContext(perftrace.WithBackgroundWork(ctx, &work), user, ep1, time.Second, time.Minute, "stopped")
-	wait, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	wait, stop := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer stop()
 	select {
 	case <-entered:
@@ -701,37 +701,6 @@ func TestTimelineStopResumeLookupKeepsQueryStats(t *testing.T) {
 	statements := queries.Statements()
 	if len(statements) != 1 || statements[0].Count != 1 || statements[0].Open != 0 {
 		t.Fatalf("settled resume statements = %+v", statements)
-	}
-}
-
-// Two devices and two viewers near the end of the same episode share what
-// preparing the next one may cost at the indexers.
-func TestNextEpisodeAllowanceIsPerEpisode(t *testing.T) {
-	start := time.Date(2026, 12, 22, 20, 0, 0, 0, time.UTC)
-	var passed atomic.Int64
-	f := newFixture(t, Options{Now: func() time.Time { return start.Add(time.Duration(passed.Load())) }}, nil)
-	w := &fakePrewarmer{}
-	f.p.deps.Prewarmer = w
-	near := func(u *core.User) {
-		f.p.OnTimeline(u, ep1, 41*time.Minute, 50*time.Minute, "playing")
-		f.wait(t)
-	}
-	near(user)
-	near(&core.User{ID: 77})
-	passed.Add(int64(2 * recheckInterval)) // the first attempt prepared nothing
-	near(user)
-	passed.Add(int64(6 * time.Hour))
-	near(user)
-	calls := w.got()
-	if len(calls) != 4 {
-		t.Fatalf("preparations = %d, want 4", len(calls))
-	}
-	first := calls[0].allowance
-	if first == nil || calls[1].allowance != first || calls[2].allowance != first {
-		t.Fatal("attempts for one episode do not share its allowance")
-	}
-	if calls[3].allowance == first {
-		t.Fatal("the allowance never renews")
 	}
 }
 

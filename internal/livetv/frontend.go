@@ -52,9 +52,10 @@ func (s *Service) Frontend() frontend.LiveTV {
 // ToFrontendChannel converts a Channel to the frontend boundary value type.
 func ToFrontendChannel(c Channel) frontend.LiveTVChannel {
 	return frontend.LiveTVChannel{
+		EventSlot:     c.Tidy != nil && c.Tidy.Event != nil,
 		ID:            c.ID,
 		Number:        c.Number,
-		Name:          c.Name,
+		Name:          c.displayName(),
 		Health:        c.Health,
 		Kind:          c.Kind,
 		Enabled:       c.Enabled,
@@ -124,6 +125,7 @@ func toFrontendItem(item Item) frontend.LiveTVItem {
 
 func toFrontendProgramme(p Programme) frontend.LiveTVProgramme {
 	return frontend.LiveTVProgramme{
+		GuideGap:  p.GuideGap,
 		ID:        p.ID,
 		ChannelID: p.ChannelID,
 		Start:     p.Start,
@@ -187,13 +189,14 @@ func (h liveTVHost) Channels(ctx context.Context, v *core.Viewer) ([]frontend.Li
 			ArchiveDays: c.ArchiveDays(),
 			ID:          c.ID,
 			Number:      c.Number,
-			Name:        c.Name,
+			Name:        c.displayName(),
 			Kind:        c.Kind,
 			Logo:        c.Logo,
 			Rating:      c.Rating,
 			Group:       c.Group,
 			Favorite:    c.Favorite,
 			Groups:      idx.memberships(c.SourceID, c.Group, c.ID),
+			Failing:     c.Failing,
 		}
 	}
 	if app := core.LiveApp(ctx); app == "m3u" || app == "xtream" {
@@ -227,7 +230,7 @@ func (h liveTVHost) Guide(ctx context.Context, v *core.Viewer, q frontend.LiveGu
 			}
 			counts[p.ChannelID]++
 		}
-		out = append(out, frontend.LiveProgramme{ID: p.ID, ChannelID: p.ChannelID, Start: p.Start, End: p.End, Genres: p.Item.Genres, MediaType: p.Item.MediaType, Item: p.Item.Key, Title: p.Item.Title, Summary: p.Item.Summary, Rating: p.Item.Rating, ShowTitle: p.Item.ShowTitle, EpisodeTitle: p.Item.EpisodeTitle, Season: p.Item.Season, Episode: p.Item.Episode})
+		out = append(out, frontend.LiveProgramme{GuideGap: p.GuideGap, ID: p.ID, ChannelID: p.ChannelID, Start: p.Start, End: p.End, Genres: p.Item.Genres, MediaType: p.Item.MediaType, Item: p.Item.Key, Title: p.Item.Title, Summary: p.Item.Summary, Rating: p.Item.Rating, ShowTitle: p.Item.ShowTitle, EpisodeTitle: p.Item.EpisodeTitle, Season: p.Item.Season, Episode: p.Item.Episode})
 		if !q.PerChannelLimit && q.Limit > 0 && len(out) >= q.Limit {
 			break
 		}
@@ -259,7 +262,7 @@ func (h liveTVHost) GuideWindowBatch(ctx context.Context, v *core.Viewer, q fron
 				return frontend.LiveGuideWindow{}, err
 			}
 			ps[j] = frontend.LiveProgramme{
-				ArchiveDays:  ch.ArchiveDays,
+				GuideGap: p.GuideGap, ArchiveDays: ch.ArchiveDays,
 				ID:           p.ID,
 				ChannelID:    p.ChannelID,
 				Start:        p.Start,
@@ -337,7 +340,7 @@ func (h liveTVHost) AllowedChannels(ctx context.Context, u *frontend.User) ([]fr
 }
 
 func (h liveTVHost) AllowedChannel(ctx context.Context, u *frontend.User, id string) (frontend.LiveTVChannel, error) {
-	c, err := h.s.AllowedChannel(ctx, u, id)
+	c, err := h.s.lookupAllowedChannel(ctx, u, id, frontend.LiveTuneLookup(ctx))
 	if err != nil {
 		return frontend.LiveTVChannel{}, err
 	}
@@ -348,9 +351,12 @@ func (h liveTVHost) Channel(ctx context.Context, id string) (frontend.LiveTVChan
 	if !h.s.Enabled() {
 		return frontend.LiveTVChannel{}, core.ErrNotAvailable
 	}
-	c, err := h.s.Channel(ctx, id)
+	c, err := h.s.DisplayChannel(ctx, id)
 	if err != nil {
 		return frontend.LiveTVChannel{}, err
+	}
+	if headingHidden(ctx, c) {
+		return frontend.LiveTVChannel{}, core.ErrNotFound
 	}
 	return ToFrontendChannel(c), nil
 }
@@ -360,10 +366,13 @@ func (h liveTVHost) ChannelForViewer(ctx context.Context, u *frontend.User, id s
 	if err != nil {
 		return frontend.LiveTVChannel{}, err
 	}
+	if headingHidden(ctx, c) {
+		return frontend.LiveTVChannel{}, core.ErrNotFound
+	}
 	return ToFrontendChannel(c), nil
 }
 
-func (h liveTVHost) AllChannels(ctx context.Context) ([]frontend.LiveTVChannel, error) {
+func (h liveTVHost) AllChannels(ctx context.Context, viewer *frontend.User) ([]frontend.LiveTVChannel, error) {
 	if !h.s.Enabled() {
 		return nil, nil
 	}
@@ -371,7 +380,16 @@ func (h liveTVHost) AllChannels(ctx context.Context) ([]frontend.LiveTVChannel, 
 	if err != nil {
 		return nil, err
 	}
-	return toFrontendChannels(cs), nil
+	if err := h.s.wakeSlots(ctx, viewer, cs); err != nil {
+		return nil, err
+	}
+	out := make([]frontend.LiveTVChannel, 0, len(cs))
+	for _, c := range cs {
+		if !headingHidden(ctx, c) && h.s.eventListed(ctx, c) {
+			out = append(out, ToFrontendChannel(c))
+		}
+	}
+	return out, nil
 }
 
 func (h liveTVHost) PermittedChannels(ctx context.Context, u *frontend.User, ids []string) (map[string]frontend.LiveTVChannel, error) {
@@ -465,14 +483,14 @@ func (h liveTVHost) TuneWithSession(ctx context.Context, u *frontend.User, id st
 	if err != nil {
 		return frontend.LiveTVSessionInfo{}, err
 	}
-	return toFrontendSessionInfo(info), nil
+	return h.sessionInfo(info), nil
 }
 
 func (h liveTVHost) Sessions(ctx context.Context, u *frontend.User) []frontend.LiveTVSessionInfo {
 	infos := h.s.Sessions(ctx, u)
 	out := make([]frontend.LiveTVSessionInfo, len(infos))
 	for i := range infos {
-		out[i] = toFrontendSessionInfo(infos[i])
+		out[i] = h.sessionInfo(infos[i])
 	}
 	return out
 }
@@ -482,7 +500,7 @@ func (h liveTVHost) Session(ctx context.Context, id string, u *frontend.User) (f
 	if err != nil {
 		return frontend.LiveTVSessionInfo{}, err
 	}
-	return toFrontendSessionInfo(info), nil
+	return h.sessionInfo(info), nil
 }
 
 func (h liveTVHost) SessionWithQuality(ctx context.Context, id string, u *frontend.User, quality frontend.LiveTVPlaybackQuality) (frontend.LiveTVSessionInfo, error) {
@@ -490,7 +508,7 @@ func (h liveTVHost) SessionWithQuality(ctx context.Context, id string, u *fronte
 	if err != nil {
 		return frontend.LiveTVSessionInfo{}, err
 	}
-	return toFrontendSessionInfo(info), nil
+	return h.sessionInfo(info), nil
 }
 
 func (h liveTVHost) ServeDASH(w http.ResponseWriter, r *http.Request, id string, u *frontend.User) error {
@@ -502,7 +520,7 @@ func (h liveTVHost) ServeHTTP(w http.ResponseWriter, r *http.Request, id string,
 }
 
 func (h liveTVHost) ViewingSessions() []*frontend.PlaySession {
-	return h.s.ViewingSessions()
+	return h.s.DisplayedSessions()
 }
 
 func (h liveTVHost) NoteClientActivity() {
@@ -608,4 +626,9 @@ func (h liveTVHost) ServeCatchUpTS(w http.ResponseWriter, r *http.Request, id st
 // ToFrontendProgrammes projects the guide values without upstream stream data.
 func ToFrontendProgrammes(ps []Programme) []frontend.LiveTVProgramme {
 	return toFrontendProgrammes(ps)
+}
+
+func (h liveTVHost) sessionInfo(info SessionInfo) frontend.LiveTVSessionInfo {
+	info.Channel = h.s.tidyIndex.Load().show(info.Channel)
+	return toFrontendSessionInfo(info)
 }

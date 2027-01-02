@@ -112,9 +112,7 @@ func (e *Engine) CollectionPageFor(ctx context.Context, user *core.User, hc core
 				return nil, err
 			}
 			if card := cards[key]; card != nil {
-				return &core.CollectionPageLayout{Rows: []core.CollectionPageRow{{
-					ID: "network-trending", Name: card.Title, Source: core.RowSource{Kind: collectionNetworkTrending},
-				}}}, nil
+				return networkPageLayout(card.Title), nil
 			}
 		}
 		if row.Source != SourceCollectionCards || row.row.CollectionPage == nil {
@@ -143,6 +141,22 @@ func (e *Engine) CollectionPageFor(ctx context.Context, user *core.User, hc core
 	return nil, core.ErrNotFound
 }
 
+// networkPageLayout returns the multi-row hub layout for a built-in network
+// card (e.g. HBO Max, Netflix). Empty rows are omitted automatically when
+// CollectionRows evaluates the member pool.
+func networkPageLayout(name string) *core.CollectionPageLayout {
+	return &core.CollectionPageLayout{Rows: []core.CollectionPageRow{
+		{ID: "network-trending", Name: name, Source: core.RowSource{Kind: collectionNetworkTrending}},
+		{ID: "network-latest", Name: "Newest", Source: core.RowSource{Kind: collectionRecent, Params: map[string]string{"date": "release", "days": "365", "media": "all"}}},
+		{ID: "network-acclaimed", Name: "Top Rated", Source: core.RowSource{Kind: collectionRated, Params: map[string]string{"rating": "7", "votes": "50", "media": "all"}}},
+		{ID: "network-docs", Name: "Documentaries", Source: core.RowSource{Kind: collectionGenre, Params: map[string]string{"genre": "Documentary", "media": "all"}}},
+		{ID: "network-drama", Name: "Drama", Source: core.RowSource{Kind: collectionGenre, Params: map[string]string{"genre": "Drama", "media": "all"}}},
+		{ID: "network-comedy", Name: "Comedy", Source: core.RowSource{Kind: collectionGenre, Params: map[string]string{"genre": "Comedy", "media": "all"}}},
+		{ID: "network-scifi", Name: "Sci-Fi & Fantasy", Source: core.RowSource{Kind: collectionGenre, Params: map[string]string{"genre": "Sci-Fi & Fantasy", "media": "all"}}},
+		{ID: "network-crime", Name: "Crime", Source: core.RowSource{Kind: collectionGenre, Params: map[string]string{"genre": "Crime", "media": "all"}}},
+	}}
+}
+
 // CollectionRows arranges rows from already-authorized members of one card.
 func (e *Engine) CollectionRows(ctx context.Context, page *core.CollectionPageLayout, now time.Time, members []core.Title, added map[core.RatingKey]time.Time) []core.HomeRow {
 	return e.buildCollectionRows(ctx, page, now.In(e.loc), members, added, false)
@@ -150,6 +164,9 @@ func (e *Engine) CollectionRows(ctx context.Context, page *core.CollectionPageLa
 
 func (e *Engine) buildCollectionRows(ctx context.Context, page *core.CollectionPageLayout, now time.Time, members []core.Title, added map[core.RatingKey]time.Time, preview bool) []core.HomeRow {
 	rows := make([]core.HomeRow, 0, len(page.Rows))
+	isNetworkPage := slices.ContainsFunc(page.Rows, func(r core.CollectionPageRow) bool {
+		return r.Source.Kind == collectionNetworkTrending
+	})
 	var libraries []core.PageLibrary
 	for _, spec := range page.Rows {
 		if spec.Source.Kind == collectionNetworkTrending {
@@ -180,11 +197,18 @@ func (e *Engine) buildCollectionRows(ctx context.Context, page *core.CollectionP
 			media = "all"
 		}
 		items := collectionRowItems(spec.Source, now, candidates, added, media)
-		if len(items) == 0 && !preview {
+		minItems := 1
+		if isNetworkPage {
+			minItems = minRowItems
+		}
+		if len(items) < minItems && !preview {
 			continue
 		}
 		row := core.HomeRow{HubID: spec.ID, RowID: spec.ID, Kind: spec.Source.Kind,
 			Title: firstNonEmptyString(spec.Name, info.Title), Items: items}
+		if isNetworkPage {
+			row.Hub.TitleMessage = rowtext.Label(spec.Name)
+		}
 		row.Present = presentationFor(row, nil, 0, "")
 		rows = append(rows, row)
 	}

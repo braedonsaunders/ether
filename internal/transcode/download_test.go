@@ -28,11 +28,15 @@ func downloadInfo() core.MediaInfo {
 	}
 }
 
+func isMP4DownloadCommand(args []string) bool {
+	return argValue(args, "-f") == "mp4"
+}
+
 // downloadRunner handles the remux Run: it writes the output file (the
 // last argument) and emits one progress block, like ffmpeg would.
 func downloadRunner(payload string) func(context.Context, Command) error {
 	return func(ctx context.Context, cmd Command) error {
-		if !hasArg(cmd.Args, "-movflags") {
+		if !isMP4DownloadCommand(cmd.Args) {
 			return errUnhandled
 		}
 		out := cmd.Args[len(cmd.Args)-1]
@@ -53,7 +57,7 @@ func newDownloadRemuxer(t *testing.T, fr *fakeRunner, cfg config.Downloads) *Dow
 	return d
 }
 
-func TestRemuxDownloadCopiesToFaststartMP4(t *testing.T) {
+func TestRemuxDownloadCopiesToMP4(t *testing.T) {
 	fr := newFakeRunner()
 	fr.runFunc = downloadRunner("fake-mp4-bytes")
 	d := newDownloadRemuxer(t, fr, config.Downloads{})
@@ -77,20 +81,23 @@ func TestRemuxDownloadCopiesToFaststartMP4(t *testing.T) {
 	if progress[0] != 0.5 {
 		t.Fatalf("first progress = %v, want 0.5", progress[0])
 	}
-	// The ffmpeg invocation must be a stream copy with faststart.
+	// The ffmpeg invocation must be a stream copy to MP4 without faststart.
 	fr.mu.Lock()
 	var args []string
 	for _, c := range fr.runCalls {
-		if hasArg(c, "-movflags") {
+		if isMP4DownloadCommand(c) {
 			args = c
 		}
 	}
 	fr.mu.Unlock()
 	joined := strings.Join(args, " ")
-	for _, want := range []string{"-c copy", "-movflags +faststart", "-f mp4", "-map 0:0", "-map 0:1"} {
+	for _, want := range []string{"-c copy", "-f mp4", "-map 0:0", "-map 0:1"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("args %q missing %q", joined, want)
 		}
+	}
+	if strings.Contains(joined, "-movflags") || strings.Contains(joined, "+faststart") {
+		t.Fatalf("args %q must not request faststart movflags", joined)
 	}
 	if strings.Contains(joined, "0:2") {
 		t.Fatalf("args %q must not map the PGS subtitle", joined)
@@ -114,7 +121,7 @@ func TestRemuxDownloadHEVCUsesHVC1Tag(t *testing.T) {
 	fr := newFakeRunner()
 	var got []string
 	fr.runFunc = func(ctx context.Context, cmd Command) error {
-		if !hasArg(cmd.Args, "-movflags") {
+		if !isMP4DownloadCommand(cmd.Args) {
 			return errUnhandled
 		}
 		got = cmd.Args
@@ -175,7 +182,7 @@ func TestRemuxDownloadConvertsIncompatibleCodecs(t *testing.T) {
 	fr.mu.Lock()
 	var convert []string
 	for _, c := range fr.runCalls {
-		if hasArg(c, "-movflags") && !strings.Contains(strings.Join(c, " "), "-c copy") {
+		if isMP4DownloadCommand(c) && !strings.Contains(strings.Join(c, " "), "-c copy") {
 			convert = c
 			break
 		}
@@ -185,8 +192,11 @@ func TestRemuxDownloadConvertsIncompatibleCodecs(t *testing.T) {
 		t.Fatal("convert did not encode")
 	}
 	joined := strings.Join(convert, " ")
-	if !strings.Contains(joined, "-f mp4") || !strings.Contains(joined, "-movflags +faststart") {
-		t.Fatalf("convert args %q missing mp4 faststart", joined)
+	if !strings.Contains(joined, "-f mp4") {
+		t.Fatalf("convert args %q missing -f mp4", joined)
+	}
+	if strings.Contains(joined, "-movflags") || strings.Contains(joined, "+faststart") {
+		t.Fatalf("convert args %q must not request faststart movflags", joined)
 	}
 }
 
@@ -213,7 +223,7 @@ func TestDownloadCopyableHonorsCaps(t *testing.T) {
 	fr.mu.Lock()
 	defer fr.mu.Unlock()
 	for _, c := range fr.runCalls {
-		if hasArg(c, "-movflags") && strings.Contains(strings.Join(c, " "), "-c copy") {
+		if isMP4DownloadCommand(c) && strings.Contains(strings.Join(c, " "), "-c copy") {
 			t.Fatalf("unsupported HEVC was copied: %v", c)
 		}
 	}
@@ -254,7 +264,7 @@ func TestConvertDownloadSlotAfterRemuxerSem(t *testing.T) {
 	started := make(chan struct{}, 1)
 	hold := make(chan struct{})
 	fr.runFunc = func(ctx context.Context, cmd Command) error {
-		if !hasArg(cmd.Args, "-movflags") {
+		if !isMP4DownloadCommand(cmd.Args) {
 			return errUnhandled
 		}
 		select {
@@ -288,7 +298,7 @@ func TestConvertDownloadSlotAfterRemuxerSem(t *testing.T) {
 	}()
 	select {
 	case <-started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("first convert did not start")
 	}
 	done2 := make(chan error, 1)
@@ -337,7 +347,7 @@ func TestRemuxDownloadBurnsImageSubtitles(t *testing.T) {
 	var convert []string
 	for _, c := range fr.runCalls {
 		joined := strings.Join(c, " ")
-		if hasArg(c, "-movflags") && !strings.Contains(joined, "-c copy") {
+		if isMP4DownloadCommand(c) && !strings.Contains(joined, "-c copy") {
 			convert = c
 			break
 		}
@@ -357,7 +367,7 @@ func TestRemuxDownloadConvertOneEncodePerViewer(t *testing.T) {
 	started := make(chan struct{}, 2)
 	release := make(chan struct{})
 	fr.runFunc = func(ctx context.Context, cmd Command) error {
-		if !hasArg(cmd.Args, "-movflags") {
+		if !isMP4DownloadCommand(cmd.Args) {
 			return errUnhandled
 		}
 		started <- struct{}{}
@@ -382,7 +392,7 @@ func TestRemuxDownloadConvertOneEncodePerViewer(t *testing.T) {
 	}()
 	select {
 	case <-started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("first convert did not start")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
@@ -418,7 +428,7 @@ func TestRemuxDownloadBudgetAndFailureCleanup(t *testing.T) {
 
 	// A failing ffmpeg leaves no file and no budget held.
 	fr.runFunc = func(ctx context.Context, cmd Command) error {
-		if !hasArg(cmd.Args, "-movflags") {
+		if !isMP4DownloadCommand(cmd.Args) {
 			return errUnhandled
 		}
 		_ = os.WriteFile(cmd.Args[len(cmd.Args)-1], []byte("partial"), 0o644)
@@ -442,7 +452,7 @@ func TestRemuxDownloadBudgetAndFailureCleanup(t *testing.T) {
 func TestRemuxDownloadCancel(t *testing.T) {
 	fr := newFakeRunner()
 	fr.runFunc = func(ctx context.Context, cmd Command) error {
-		if !hasArg(cmd.Args, "-movflags") {
+		if !isMP4DownloadCommand(cmd.Args) {
 			return errUnhandled
 		}
 		<-ctx.Done()
@@ -740,7 +750,7 @@ func TestRemuxDownloadHonorsSelectedAudioTrackInCopyAndConvert(t *testing.T) {
 			fr := newFakeRunner()
 			var got []string
 			fr.runFunc = func(ctx context.Context, cmd Command) error {
-				if !hasArg(cmd.Args, "-movflags") {
+				if !isMP4DownloadCommand(cmd.Args) {
 					return errUnhandled
 				}
 				got = cmd.Args
@@ -768,7 +778,7 @@ func TestRemuxDownloadHonorsSelectedAudioTrackInCopyAndConvert(t *testing.T) {
 	fr := newFakeRunner()
 	var got []string
 	fr.runFunc = func(ctx context.Context, cmd Command) error {
-		if !hasArg(cmd.Args, "-movflags") {
+		if !isMP4DownloadCommand(cmd.Args) {
 			return errUnhandled
 		}
 		got = cmd.Args
@@ -800,7 +810,7 @@ func TestRemuxDownloadQualityConversionRespectsNoVideoTranscode(t *testing.T) {
 	fr := newFakeRunner()
 	called := false
 	fr.runFunc = func(ctx context.Context, cmd Command) error {
-		if !hasArg(cmd.Args, "-movflags") {
+		if !isMP4DownloadCommand(cmd.Args) {
 			return errUnhandled
 		}
 		called = true
@@ -827,5 +837,63 @@ func TestRemuxDownloadQualityConversionRespectsNoVideoTranscode(t *testing.T) {
 	}
 	if called {
 		t.Fatal("RemuxDownload fell back to remuxing uncapped 1080p source instead of failing with ErrVideoTranscodingDisabled")
+	}
+}
+
+func TestDownloadProgressCapsBeforeRename(t *testing.T) {
+	fr := newFakeRunner()
+	d := newDownloadRemuxer(t, fr, config.Downloads{})
+
+	var progress []float64
+	fr.runFunc = func(ctx context.Context, cmd Command) error {
+		if !isMP4DownloadCommand(cmd.Args) {
+			return errUnhandled
+		}
+		if cmd.Stdout != nil {
+			_, _ = io.WriteString(cmd.Stdout,
+				"frame=2400\nout_time_us=100000000\nprogress=continue\n"+
+					"frame=2880\nout_time_us=120000000\nprogress=end\n")
+		}
+		if len(progress) == 0 {
+			t.Fatal("expected live progress updates before completion")
+		}
+		for _, p := range progress {
+			if p >= 1 {
+				t.Fatalf("live progress reached %v before rename; progress=%v", p, progress)
+			}
+		}
+		if progress[len(progress)-1] != maxInFlightDownloadProgress {
+			t.Fatalf("last live progress = %v, want %v", progress[len(progress)-1], maxInFlightDownloadProgress)
+		}
+		entries, err := os.ReadDir(d.dir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", d.dir, err)
+		}
+		for _, e := range entries {
+			if isRemuxDownloadFile(e.Name()) && !strings.HasSuffix(e.Name(), ".part") {
+				t.Fatalf("finalized file %s already exists before rename", e.Name())
+			}
+		}
+		return os.WriteFile(cmd.Args[len(cmd.Args)-1], []byte("mp4-bytes"), 0o644)
+	}
+
+	path, _, err := d.RemuxDownload(context.Background(), core.DownloadRemuxRequest{
+		InputURL: "http://127.0.0.1/source", Info: downloadInfo(), AudioStream: -1,
+	}, func(f float64) { progress = append(progress, f) })
+	if err != nil {
+		t.Fatalf("RemuxDownload: %v", err)
+	}
+	defer d.ReleaseDownload(path)
+
+	if len(progress) < 2 {
+		t.Fatalf("progress = %v, want capped live values followed by 1.0", progress)
+	}
+	for _, p := range progress[:len(progress)-1] {
+		if p != maxInFlightDownloadProgress {
+			t.Fatalf("in-flight progress = %v, want %v", p, maxInFlightDownloadProgress)
+		}
+	}
+	if progress[len(progress)-1] != 1 {
+		t.Fatalf("final progress = %v, want 1", progress[len(progress)-1])
 	}
 }

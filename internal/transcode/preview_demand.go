@@ -16,16 +16,17 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
 	maxPreviewWindowSlots = core.TrickplayMaxWindowSlots
 	maxSheetFailures      = 2
+	maxPendingPreviews    = 32 // as in enqueuePreview
 )
 
 func (t *Thumbnails) TrickplayEnabled() bool {
@@ -44,6 +45,7 @@ func (t *Thumbnails) SetPreviewEnabled(enabled bool) {
 			job.canceled, job.pending = true, nil
 			job.cancel()
 		}
+		t.ahead.leaveAllLocked()
 	}
 }
 
@@ -53,9 +55,207 @@ func (t *Thumbnails) RequestTrickplay(ctx context.Context, src core.TrickplaySou
 	}
 }
 
+// TrickplayPending implements core.TrickplayPending.
+func (t *Thumbnails) TrickplayPending(releaseID string, slot int) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	job := t.running[releaseID]
+	if job == nil {
+		return false
+	}
+	at := time.Duration(slot) * t.interval
+	covers := func(src core.TrickplaySource) bool {
+		req := src.Request
+		return req != nil && (req.Coarse && at%core.TrickplayCoarseInterval == 0 ||
+			at >= req.Start-req.Start%t.interval && at < req.Start+time.Duration(req.Slots)*t.interval)
+	}
+	return !job.canceled && covers(job.source) || slices.ContainsFunc(job.pending, covers)
+}
+
+// previewAbandoned reports a frame request whose app has stopped waiting.
+func previewAbandoned(src core.TrickplaySource) bool {
+	return src.Viewer != nil && src.Viewer.Err() != nil
+}
+
+// pointedAt reports the one picture somebody waits for along the seek bar.
+func pointedAt(src core.TrickplaySource) bool {
+	if src.Viewer != nil {
+		return src.Viewer.Err() == nil
+	}
+	return src.Request != nil && src.Request.Slots == 1 && (src.Request.Pointed || src.LocalLifetime != nil && !src.Request.Coarse)
+}
+
+func (t *Thumbnails) converts() bool { return t.converting != nil && t.converting() }
+
+func (job *thumbJob) take(ctx context.Context, place chan struct{}) bool {
+	select {
+	case place <- struct{}{}:
+		job.place = place
+		job.wantedPlace = place
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (job *thumbJob) leave() {
+	if job.place != nil {
+		<-job.place
+		job.place = nil
+	}
+}
+
+// A title has one worker. Give a new pointed request that worker when
+// its current sheet is only waiting, and put the sheet back for later.
+// The caller holds Thumbnails.mu.
+func (job *thumbJob) yieldWaitingSheet() {
+	if !job.waitingForPlayback || job.canceled || len(job.pending) == 0 || !pointedAt(job.pending[0]) {
+		return
+	}
+	job.pending = append(job.pending, job.source)
+	job.canceled = true
+	job.cancel()
+}
+
+// An admission wait must not occupy a preview place. Reclaim the same
+// place after playback capacity is granted, using its preemptible context.
+func (t *Thumbnails) waitForPreviewPlayback(ctx context.Context, src core.TrickplaySource) (context.Context, func(), error) {
+	t.mu.Lock()
+	job := t.running[src.ReleaseID]
+	if job != nil && !pointedAt(src) {
+		job.waitingForPlayback = true
+		job.yieldWaitingSheet()
+		defer func() {
+			t.mu.Lock()
+			job.waitingForPlayback = false
+			t.mu.Unlock()
+		}()
+	}
+	t.mu.Unlock()
+	var place chan struct{}
+	if job != nil {
+		place = job.wantedPlace
+		job.leave()
+	}
+
+	// An abandoned hover can still finish an extraction already in progress.
+	// There is no extraction to save while admission is waiting.
+	wait, cancel := context.WithCancel(ctx)
+	if src.Viewer != nil {
+		stop := context.AfterFunc(src.Viewer, cancel)
+		defer stop()
+		if previewAbandoned(src) {
+			cancel()
+		}
+	}
+	ready, release, err := t.waitForPlayback(wait, pointedAt(src))
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	done := func() {
+		release()
+		cancel()
+	}
+	if (place != nil && !job.take(ready, place)) || !previewSourceCurrent(ready, src) || previewAbandoned(src) {
+		if job != nil {
+			job.leave()
+		}
+		done()
+		return nil, nil, context.Canceled
+	}
+	return ready, done, nil
+}
+
+const convertingPoll = 100 * time.Millisecond
+
+// maxEmptyPreviewRuns is when a request that is broken off again and again gives
+// up. What it has made stays, and a later request makes the rest.
+const maxEmptyPreviewRuns = 2
+
+// awaitProcessor waits while the processor converts a film, and holds no place
+// meanwhile. It's false when src isn't wanted any more, or went back into the
+// queue behind a picture that somebody points at.
+func (t *Thumbnails) awaitProcessor(ctx context.Context, src core.TrickplaySource) bool {
+	if pointedAt(src) {
+		return true
+	}
+	t.mu.Lock()
+	job := t.running[src.ReleaseID]
+	t.mu.Unlock()
+	for t.converts() {
+		job.leave()
+		for t.converts() {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(convertingPoll):
+			}
+			if !previewSourceCurrent(ctx, src) {
+				return false
+			}
+			t.mu.Lock()
+			behind := len(job.pending) > 0 && pointedAt(job.pending[0])
+			if behind {
+				job.pending = append(job.pending, src)
+			}
+			t.mu.Unlock()
+			if behind {
+				return false
+			}
+		}
+		if !job.take(ctx, t.sem) {
+			return false
+		}
+	}
+	return true
+}
+
+// untilConverting ends ctx when the processor begins to convert a film.
+func (t *Thumbnails) untilConverting(ctx context.Context, src core.TrickplaySource) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	if t.converting == nil || pointedAt(src) {
+		return ctx, cancel
+	}
+	go func() {
+		tick := time.NewTicker(convertingPoll)
+		defer tick.Stop()
+		for !t.converts() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+		}
+		cancel()
+	}()
+	return ctx, cancel
+}
+
+// previewSuperseded reports whether src was abandoned while other work waits.
+// An abandoned frame is still made when the queue is empty, for the next hover.
+func (t *Thumbnails) previewSuperseded(src core.TrickplaySource) bool {
+	if !previewAbandoned(src) {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	job := t.running[src.ReleaseID]
+	return job != nil && len(job.pending) > 0
+}
+
 // Keep adjacent sheet requests in arrival order. Retrying one window
 // should not displace other windows while FFmpeg works.
 func (job *thumbJob) enqueuePreview(src core.TrickplaySource, interval time.Duration) {
+	const maxPendingWindows = 32
+	if src.Viewer != nil {
+		// The spot under the pointer goes first; the ones it left are dropped.
+		job.pending = slices.DeleteFunc(job.pending, previewAbandoned)
+		if len(job.pending) < maxPendingWindows {
+			job.pending = slices.Insert(job.pending, 0, src)
+		}
+		return
+	}
 	req := *src.Request
 	end := req.Start + time.Duration(req.Slots)*interval
 	contains := func(other core.TrickplaySource) bool {
@@ -81,13 +281,36 @@ func (job *thumbJob) enqueuePreview(src core.TrickplaySource, interval time.Dura
 			return
 		}
 	}
-	const maxPendingWindows = 32
 	if len(job.pending) < maxPendingWindows {
 		if src.LocalLifetime != nil && !req.Coarse && req.Slots == 1 {
 			job.pending = slices.Insert(job.pending, 0, src)
 		} else {
 			job.pending = append(job.pending, src)
 		}
+	}
+}
+
+// pointAt puts one cell before everything that waits. The rest of a sheet that
+// somebody pointed at before is given up, also when it is in work: it would
+// keep this one waiting for seconds. Of each play one such cell waits, the last.
+func (job *thumbJob) pointAt(src core.TrickplaySource) {
+	job.dropObsoletePoint(src)
+	if len(job.pending) >= maxPendingPreviews ||
+		(!job.canceled && job.source.InputURL == src.InputURL && *job.source.Request == *src.Request) {
+		return
+	}
+	job.pending = slices.Insert(job.pending, 0, src)
+}
+
+func (job *thumbJob) dropObsoletePoint(src core.TrickplaySource) {
+	job.pending = slices.DeleteFunc(job.pending, func(other core.TrickplaySource) bool {
+		return other.Request.Pointed && other.InputURL == src.InputURL
+	})
+	old := job.source
+	if !job.canceled && old.InputURL == src.InputURL && old.Request.Pointed && *old.Request != *src.Request &&
+		(old.Request.Slots > 1 || !job.previewStarted) {
+		job.canceled = true
+		job.cancel()
 	}
 }
 
@@ -116,6 +339,9 @@ func (t *Thumbnails) previewSlots(duration time.Duration, req core.TrickplayRequ
 		return intervalSlots(duration, core.TrickplayCoarseInterval)
 	}
 	start := req.Start - req.Start%t.interval
+	if req.Pointed && req.Slots == 1 {
+		return []time.Duration{start}
+	}
 	last := start + time.Duration(req.Slots-1)*t.interval
 	end := last + min(t.interval, duration-last)
 	// Publish one frame per coarse bucket first so a sheet can render
@@ -149,7 +375,6 @@ func (t *Thumbnails) generateRequested(ctx context.Context, src core.TrickplaySo
 		return
 	}
 	toneMapped := keepsHDR(src.Info.Video())
-	t.loadStoredPreview(src)
 	t.restorePreview(src.ReleaseID, toneMapped)
 	if src.Request.EarlyFrame && src.LocalLifetime == nil {
 		t.generateSeekSheet(ctx, src, toneMapped)
@@ -168,10 +393,9 @@ func (t *Thumbnails) generateRequested(ctx context.Context, src core.TrickplaySo
 	} else if indexed {
 		previewBatch = 10
 	}
-	const maxPreemptionsPerBatch = 2
-	preemptions := 0
+	empty := 0 // runs in a row that were broken off without a picture
 	for start := 0; start < len(slots); {
-		if !previewSourceCurrent(ctx, src) {
+		if !previewSourceCurrent(ctx, src) || t.previewSuperseded(src) {
 			return
 		}
 		// Publish the first coarse image independently. An indexed fine
@@ -190,8 +414,13 @@ func (t *Thumbnails) generateRequested(ctx context.Context, src core.TrickplaySo
 			start = end
 			continue
 		}
+		if !t.awaitProcessor(ctx, src) {
+			return
+		}
 		started := time.Now()
-		jpegs, err := t.extractPreviews(ctx, src, targets)
+		run, stop := t.untilConverting(ctx, src)
+		jpegs, err := t.extractPreviews(run, src, targets)
+		stop()
 		if !previewSourceCurrent(ctx, src) {
 			return
 		}
@@ -206,7 +435,9 @@ func (t *Thumbnails) generateRequested(ctx context.Context, src core.TrickplaySo
 		}
 		for i, at := range targets {
 			if i < len(jpegs) && len(jpegs[i]) > 0 {
-				t.publishPreviewLocked(src.ReleaseID, at, jpegs[i])
+				if t.publishPreviewLocked(src.ReleaseID, at, jpegs[i]) {
+					empty = 0
+				}
 			} else if hardFailure && len(entry.frames[at]) == 0 {
 				if entry.failedSlots == nil {
 					entry.failedSlots = make(map[time.Duration]bool)
@@ -217,13 +448,12 @@ func (t *Thumbnails) generateRequested(ctx context.Context, src core.TrickplaySo
 		}
 		t.mu.Unlock()
 		if preempted {
-			preemptions++
-			if preemptions >= maxPreemptionsPerBatch {
+			if empty++; empty >= maxEmptyPreviewRuns {
 				return // Leave missing slots eligible for the next request.
 			}
 			continue
 		}
-		preemptions = 0
+		empty = 0
 		if !hardFailure {
 			break // A later request can retry the remaining work.
 		}
@@ -258,7 +488,11 @@ func (t *Thumbnails) generateRequested(ctx context.Context, src core.TrickplaySo
 // All three producers hand validated frames to the active job.
 func (t *Thumbnails) publishPreviewLocked(key string, at time.Duration, frame []byte) bool {
 	job, entry := t.running[key], t.entries[key]
-	if t.disabled || job.canceled || job.previewDone || entry.dead || !t.mergePreviewFrameLocked(key, at, frame) {
+	if t.disabled || job.canceled || job.previewDone || entry.dead {
+		return false
+	}
+	delete(entry.ahead.pending, at)
+	if !t.mergePreviewFrameLocked(key, at, frame) {
 		return false
 	}
 	job.previewDirty = true
@@ -309,6 +543,7 @@ func retryablePreviewError(err error) bool {
 func (t *Thumbnails) previewFrameReady(ctx context.Context, key string, at time.Duration) bool {
 	t.mu.Lock()
 	entry := t.entries[key]
+	delete(entry.ahead.pending, at)
 	have := len(entry.frames[at]) != 0 || entry.failedSlots[at]
 	tap := t.running[key].tap
 	t.mu.Unlock()
@@ -416,16 +651,26 @@ const previewSeekLead = 150 * time.Millisecond
 // the small, finite clips. Ending each input at its first packet flushes
 // decoder reorder buffers immediately, even on HEVC sources with long GOPs.
 func (t *Thumbnails) extractPreviews(ctx context.Context, src core.TrickplaySource, targets []time.Duration) ([][]byte, error) {
-	if src.LocalLifetime != nil {
-		return t.extractLocalPreview(ctx, src, targets[0])
-	}
-	if t.waitForPlayback != nil {
-		ready, release, err := t.waitForPlayback(ctx)
+	if src.LocalLifetime == nil && t.waitForPlayback != nil {
+		ready, release, err := t.waitForPreviewPlayback(ctx, src)
 		if err != nil {
 			return nil, errors.Join(errPreviewSetup, err)
 		}
 		defer release()
 		ctx = ready
+	}
+	if src.Request != nil && src.Request.Pointed {
+		t.mu.Lock()
+		if job := t.running[src.ReleaseID]; job != nil {
+			job.previewStarted = true
+		}
+		t.mu.Unlock()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	if src.LocalLifetime != nil {
+		return t.extractLocalPreview(ctx, src, targets[0])
 	}
 	ctx, cancel := context.WithTimeout(ctx, t.frameTimeout)
 	defer cancel()
@@ -435,19 +680,11 @@ func (t *Thumbnails) extractPreviews(ctx context.Context, src core.TrickplaySour
 	}
 	defer os.RemoveAll(dir)
 	const prefix = "keyframe-"
-	inputs := make([]string, 0, len(targets))
-	for range targets {
-		input := backgroundReadURL(src.InputURL)
-		if t.previewInput != nil {
-			scoped, closeInput, err := t.previewInput(ctx, src.InputURL)
-			if err != nil {
-				return nil, errors.Join(errPreviewSetup, err)
-			}
-			defer closeInput()
-			input = scoped
-		}
-		inputs = append(inputs, input)
+	inputs, closeInputs, err := t.openPreviewInputs(ctx, src, len(targets))
+	if err != nil {
+		return nil, errors.Join(errPreviewSetup, err)
 	}
+	defer func() { closeInputs() }()
 	if t.previewInput != nil {
 		jpegs, err := t.extractPreviewPackets(ctx, src.Info, targets, inputs, dir)
 		if jpegs != nil {
@@ -458,63 +695,139 @@ func (t *Thumbnails) extractPreviews(ctx context.Context, src core.TrickplaySour
 		}
 		if err != nil {
 			t.log.Debug("indexed preview packet decode fell back to container seeks", "err", err)
+			// The packets used up part of these inputs' read limit.
+			closeInputs()
+			if inputs, closeInputs, err = t.openPreviewInputs(ctx, src, len(targets)); err != nil {
+				return nil, errors.Join(errPreviewSetup, err)
+			}
 		}
+	}
+	clips, seeks, closeClips, err := t.indexedPreviewSources(ctx, src, targets, inputs)
+	defer closeClips()
+	if err != nil {
+		return nil, err
 	}
 	ranged := t.previewInput != nil
 	headerSeek := previewCanSeekFromHeaders(src.Info)
 	var stderr tailWriter
-	runCopy := func() error {
+	runCopy := func(sources []previewSource, headerSeek bool) error {
+		if len(sources) == 0 {
+			return nil
+		}
+		if !previewSourceCurrent(ctx, src) {
+			return context.Canceled
+		}
 		stderr = tailWriter{}
 		return t.runner.Run(ctx, Command{
-			Path: t.ffmpegPath(), Args: previewCopyArgs(src.Info, targets, inputs, dir, prefix, ranged, headerSeek),
+			Path: t.ffmpegPath(), Args: previewCopyArgs(src.Info, sources, dir, prefix, ranged, headerSeek),
 			Stderr: &stderr, PreviewPriority: true,
 		})
 	}
-	copyErr := runCopy()
+	// A source that cannot be read ends the whole copy, and what it leaves
+	// behind ends the whole decode. Clips are here already, so they get both
+	// for themselves.
+	clipHeaders := headerSeek
+	clipErr := runCopy(clips, clipHeaders)
+	if clipErr != nil && clipHeaders && ctx.Err() == nil {
+		// Unusual headers need the ordinary probe. In memory that is free.
+		clipHeaders = false
+		clipErr = runCopy(clips, clipHeaders)
+	}
+	if clipErr != nil && ctx.Err() == nil {
+		t.log.Debug("indexed preview clips fell back to container seeks", "err", clipErr)
+		for _, clip := range clips {
+			seeks = append(seeks, previewSource{slot: clip.slot, at: clip.at, url: inputs[clip.slot]})
+		}
+		clips = nil
+	}
+	copyErr := runCopy(seeks, headerSeek)
 	if copyErr != nil && ranged && ctx.Err() == nil && unsupportedPreviewRangeOption(stderr.String()) {
 		// The option parser failed before opening the input.
 		ranged = false
-		copyErr = runCopy()
+		copyErr = runCopy(seeks, headerSeek)
 	}
 	if copyErr != nil && headerSeek && ctx.Err() == nil {
 		// Preserve the ordinary probe for unusual headers and older builds.
 		// Reuse scoped readers so both attempts share the original byte budget.
 		headerSeek = false
-		copyErr = runCopy()
+		copyErr = runCopy(seeks, headerSeek)
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	var copied []int
-	var largePacket bool
-	for index := range targets {
-		name := filepath.Join(dir, prefix+strconv.Itoa(index)+".mkv")
-		if info, err := os.Stat(name); err == nil && info.Size() > 0 && info.Size() <= 8<<20 {
-			copied = append(copied, index)
-			largePacket = largePacket || info.Size() > previewLargePacket
+	jpegs := make([][]byte, len(targets))
+	decoded := false
+	decode := func(sources []previewSource, headerSeek bool) error {
+		var copied []int
+		var largePacket bool
+		for _, source := range sources {
+			name := filepath.Join(dir, prefix+strconv.Itoa(source.slot)+".mkv")
+			if info, err := os.Stat(name); err == nil && info.Size() > 0 && info.Size() <= 8<<20 {
+				copied = append(copied, source.slot)
+				largePacket = largePacket || info.Size() > previewLargePacket
+			}
 		}
+		if len(copied) == 0 {
+			return nil
+		}
+		decoded = true
+		hardware := t.previewDecoder(src.Info.Video())
+		frames, err := t.decodePreviewClips(ctx, dir, prefix, len(targets), copied, hardware, headerSeek, largePacket, src.Info.Video())
+		for i, frame := range frames {
+			if frame != nil {
+				jpegs[i] = frame
+			}
+		}
+		return err
 	}
-	if len(copied) == 0 {
+	err = errors.Join(copyErr, decode(clips, clipHeaders), decode(seeks, headerSeek), ctx.Err())
+	if !decoded {
 		if copyErr == nil {
-			copyErr = errors.New("seek preview produced no keyframes")
+			err = errors.New("seek preview produced no keyframes")
 		}
-		return nil, copyErr
+		return nil, err
 	}
-	hardware := t.previewDecoder(src.Info.Video())
-	jpegs, err := t.decodePreviewClips(ctx, dir, prefix, len(targets), copied, hardware, headerSeek, largePacket, src.Info.Video())
-	return jpegs, errors.Join(copyErr, err, ctx.Err())
+	return jpegs, err
 }
 
-func previewCopyArgs(info core.MediaInfo, targets []time.Duration, inputs []string, dir, prefix string, ranged, headerSeek bool) []string {
+// openPreviewInputs opens one input for each frame, with a read limit of its
+// own. closeAll can always be called.
+func (t *Thumbnails) openPreviewInputs(ctx context.Context, src core.TrickplaySource, count int) (inputs []string, closeAll func(), err error) {
+	var closers []func()
+	closeAll = func() {
+		for _, closeInput := range closers {
+			closeInput()
+		}
+	}
+	for range count {
+		input := backgroundReadURL(src.InputURL)
+		if t.previewInput != nil {
+			scoped, closeInput, err := t.previewInput(ctx, src.InputURL)
+			if err != nil {
+				closeAll()
+				return nil, func() {}, err
+			}
+			closers = append(closers, closeInput)
+			input = scoped
+		}
+		inputs = append(inputs, input)
+	}
+	return inputs, closeAll, nil
+}
+
+func previewCopyArgs(info core.MediaInfo, sources []previewSource, dir, prefix string, ranged, headerSeek bool) []string {
 	args := []string{"-y", "-nostdin", "-hide_banner", "-loglevel", "error"}
 	var start time.Duration
 	if info.FormatStartTime != nil {
 		start = *info.FormatStartTime
 	}
 	reorder := previewInputReorders(info)
-	for i, input := range inputs {
+	for _, source := range sources {
+		input := source.url
 		args = append(args, inputSafetyArgs(input, false)...)
-		if ranged && isNetworkURL(input) {
+		if source.clip {
+			args = append(args, "-seekable", "0")
+		} else if ranged && isNetworkURL(input) {
 			// Leave budget for the container index and target packet.
 			args = append(args, "-initial_request_size", "262144", "-request_size", "262144", "-multiple_requests", "1")
 		}
@@ -522,7 +835,11 @@ func previewCopyArgs(info core.MediaInfo, targets []time.Duration, inputs []stri
 		if headerSeek {
 			args = append(args, "-nofind_stream_info")
 		}
-		seek := previewSeek(info.Keyframes, info.KeyframesSource, targets[i], start, reorder)
+		if source.clip {
+			args = append(args, "-i", input)
+			continue
+		}
+		seek := previewSeek(info.Keyframes, info.KeyframesSource, source.at, start, reorder)
 		if headerSeek && start != 0 {
 			// Without discovery, the demuxer's start time can be unset.
 			// The playback probe has already established the timestamp origin.
@@ -531,8 +848,8 @@ func previewCopyArgs(info core.MediaInfo, targets []time.Duration, inputs []stri
 		}
 		args = append(args, "-ss", strconv.FormatFloat(seek.Seconds(), 'f', 6, 64), "-noaccurate_seek", "-i", input)
 	}
-	for i := range inputs {
-		name := filepath.Join(dir, prefix+strconv.Itoa(i)+".mkv")
+	for i, source := range sources {
+		name := filepath.Join(dir, prefix+strconv.Itoa(source.slot)+".mkv")
 		args = append(args, "-map", fmt.Sprintf("%d:v:0", i), "-c:v", "copy", "-frames:v", "1", "-f", "matroska", name)
 	}
 	return args
@@ -570,7 +887,7 @@ func (t *Thumbnails) decodePreviewClips(ctx context.Context, dir, prefix string,
 	if headerOnly && large && !largePacket && len(copied) > 1 {
 		jpegs, err := t.decodePreviewBatch(ctx, dir, prefix, count, copied, hardware, filter)
 		if err != nil && len(hardware.input) != 0 && ctx.Err() == nil {
-			jpegs, err = t.decodePreviewBatch(ctx, dir, prefix, count, copied, previewDecoder{}, filter)
+			jpegs, err = t.decodePreviewBatch(ctx, dir, prefix, count, copied, hardware.software(), filter)
 		}
 		if err == nil || ctx.Err() != nil {
 			return jpegs, err
@@ -588,7 +905,7 @@ func (t *Thumbnails) decodePreviewClips(ctx context.Context, dir, prefix string,
 		cells := copied[start:min(start+step, len(copied))]
 		frames, err := t.decodePreviews(ctx, dir, prefix, count, cells, hardware, headerOnly, filter)
 		if err != nil && (len(hardware.input) != 0 || headerOnly) && ctx.Err() == nil {
-			frames, err = t.decodePreviews(ctx, dir, prefix, count, cells, previewDecoder{}, false, filter)
+			frames, err = t.decodePreviews(ctx, dir, prefix, count, cells, hardware.software(), false, filter)
 		}
 		decodeErr = errors.Join(decodeErr, err)
 		for _, i := range cells {
@@ -659,6 +976,9 @@ func (t *Thumbnails) decodePreviewTimeline(ctx context.Context, dir, prefix stri
 
 func (t *Thumbnails) decodePreviews(ctx context.Context, dir, prefix string, count int, copied []int, hardware previewDecoder, headerOnly bool, filter string) ([][]byte, error) {
 	args := []string{"-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "1"}
+	if hardware.strict {
+		args = append(args, "-xerror")
+	}
 	args = append(args, hardware.init...)
 	for _, index := range copied {
 		args = append(args, "-threads", "1", "-thread_type", "slice", "-skip_frame", "nokey")
@@ -673,7 +993,15 @@ func (t *Thumbnails) decodePreviews(ctx context.Context, dir, prefix string, cou
 			"-c:v", "mjpeg", "-threads", "1", "-q:v", strconv.Itoa(t.quality),
 			"-f", "image2", "-update", "1", filepath.Join(dir, strconv.Itoa(index)+".jpg"))
 	}
+	if hardware.strict {
+		for _, index := range copied { // what an earlier decoder left
+			_ = os.Remove(filepath.Join(dir, strconv.Itoa(index)+".jpg"))
+		}
+	}
 	err := t.runner.Run(ctx, Command{Path: t.ffmpegPath(), Args: args, PreviewPriority: true})
+	if hardware.strict && err != nil {
+		return nil, err
+	}
 	var jpegs [][]byte
 	found := 0
 	for _, index := range copied {
@@ -758,6 +1086,16 @@ func (t *Thumbnails) previewFile(key string, toneMapped bool) string {
 // restorePreview reports whether it is safe to replace the file. A transient
 // read error leaves the file alone so the next job can attempt the merge.
 func (t *Thumbnails) restorePreview(key string, toneMapped bool) bool {
+	return t.restorePreviewFrom(context.Background(), key, toneMapped, true, func(_ context.Context, path string) (*BIF, error) {
+		bif, err := t.readPreview(path)
+		if bif != nil {
+			_ = os.Chtimes(path, time.Now(), time.Now())
+		}
+		return bif, err
+	})
+}
+
+func (t *Thumbnails) restorePreviewFrom(ctx context.Context, key string, toneMapped, touchRestored bool, read func(context.Context, string) (*BIF, error)) bool {
 	if t.cacheDir == "" {
 		return true
 	}
@@ -767,23 +1105,33 @@ func (t *Thumbnails) restorePreview(key string, toneMapped bool) bool {
 	t.mu.Unlock()
 	path := t.previewFile(key, toneMapped)
 	if restored {
-		_ = os.Chtimes(path, time.Now(), time.Now())
+		if touchRestored {
+			_ = os.Chtimes(path, time.Now(), time.Now())
+		}
 		return true
 	}
-	bif, err := t.readPreview(path)
+	bif, err := read(ctx, path)
+	if ctx.Err() != nil {
+		return false
+	}
 	if err != nil {
 		t.log.Debug("read seek preview cache", "err", err)
 		return false
 	}
 	if bif != nil {
-		_ = os.Chtimes(path, time.Now(), time.Now())
 		for i := range bif.Len() {
+			if ctx.Err() != nil {
+				return false
+			}
 			t.mergePreviewJPEG(key, bif.Time(i), bif.Frame(i))
 		}
 	}
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	if ctx.Err() != nil {
+		return false
+	}
 	entry.previewRestored = true
-	t.mu.Unlock()
 	return true
 }
 
@@ -800,15 +1148,17 @@ func (t *Thumbnails) mergePreviewJPEG(key string, at time.Duration, raw []byte) 
 // storedPath is where another program would keep the preview of the file that
 // one playback has open.
 type storedPath struct {
-	life context.Context // ends with that playback
-	once sync.Once
-	path string
+	life     context.Context // ends with that playback
+	read     singleflight.Group
+	timedOut bool // accessed only inside read
+	looked   bool
+	path     string
 }
 
-// storedPreviewPath asks for that place once per playback: the answer reads the
-// beginning and the end of the film. Whether a preview is there by now is looked
-// at each time, since it can still be made while the film plays.
-func (t *Thumbnails) storedPreviewPath(src core.TrickplaySource) string {
+// Limit outstanding filesystem calls even across playbacks and reloads.
+var storedPreviewWorkers = make(chan struct{}, 4)
+
+func (t *Thumbnails) storedPreviewPath(src core.TrickplaySource) *storedPath {
 	t.mu.Lock()
 	known := t.storedPaths[src.InputURL]
 	if known == nil || known.life != src.LocalLifetime {
@@ -820,41 +1170,68 @@ func (t *Thumbnails) storedPreviewPath(src core.TrickplaySource) string {
 		t.storedPaths[src.InputURL] = known
 	}
 	t.mu.Unlock()
-	known.once.Do(func() { known.path = t.storedPreview(src.InputURL) })
-	return known.path
+	return known
 }
 
 // readStoredPreview returns the preview another program made for src. Only a
 // local file has one; a missing or damaged file means Ether makes its own.
-func (t *Thumbnails) readStoredPreview(src core.TrickplaySource) (string, *BIF) {
+func (t *Thumbnails) readStoredPreview(ctx context.Context, src core.TrickplaySource) (string, *BIF) {
 	if t.storedPreview == nil || src.LocalLifetime == nil || src.LocalLifetime.Err() != nil {
 		return "", nil
 	}
-	path := t.storedPreviewPath(src)
-	if path == "" {
-		return "", nil
+	known := t.storedPreviewPath(src)
+	// The playback owns the read. An individual thumbnail job can
+	// leave without canceling an index request waiting for the same file.
+	result := known.read.DoChan("", func() (any, error) {
+		if known.timedOut || known.life.Err() != nil || t.ctx.Err() != nil {
+			return nil, nil
+		}
+		readCtx, cancel := context.WithCancel(t.ctx)
+		defer cancel()
+		stop := context.AfterFunc(known.life, cancel)
+		defer stop()
+		bif, err := core.RunBoundedLocalIO(readCtx, storedPreviewWorkers, func(ctx context.Context) (*BIF, error) {
+			// Only finding the path reads both ends of the film. Look for
+			// the index again each time, as it can appear during playback.
+			if !known.looked {
+				known.path = t.storedPreview(src.InputURL)
+				known.looked = true
+			}
+			if known.path == "" {
+				return nil, nil
+			}
+			return t.readPreviewContext(ctx, known.path)
+		})
+		known.timedOut = errors.Is(err, context.DeadlineExceeded)
+		return bif, err
+	})
+	select {
+	case <-ctx.Done():
+	case <-known.life.Done():
+	case r := <-result:
+		if r.Err != nil {
+			t.log.Debug("read stored seek previews", "err", r.Err)
+			return "", nil
+		}
+		bif, _ := r.Val.(*BIF)
+		if bif != nil && bif.Len() > 0 && ctx.Err() == nil && known.life.Err() == nil {
+			return known.path, bif
+		}
 	}
-	bif, err := t.readPreview(path)
-	if err != nil {
-		t.log.Debug("read stored seek previews", "err", err)
-		return "", nil
-	}
-	if bif == nil || bif.Len() == 0 {
-		return "", nil
-	}
-	return path, bif
+	return "", nil
 }
 
 // loadStoredPreview fills the entry from a stored preview, so only frames it
 // lacks are extracted.
-func (t *Thumbnails) loadStoredPreview(src core.TrickplaySource) {
+func (t *Thumbnails) loadStoredPreview(ctx context.Context, src core.TrickplaySource) {
 	t.mu.Lock()
-	loaded := t.entries[src.ReleaseID].storedLoaded
+	entry := t.entries[src.ReleaseID]
+	done := entry == nil || entry.storedLoaded
 	t.mu.Unlock()
-	if loaded {
+	if done {
 		return
 	}
-	_, bif := t.readStoredPreview(src)
+	_, bif := t.readStoredPreview(ctx, src)
 	if bif == nil {
 		return // It can still be made while this file plays.
 	}
@@ -891,11 +1268,25 @@ func (t *Thumbnails) StoredTrickplayIndex(src core.TrickplaySource) string {
 	if !t.TrickplayEnabled() {
 		return ""
 	}
-	path, _ := t.readStoredPreview(src)
+	path, _ := t.readStoredPreview(t.ctx, src)
 	return path
 }
 
 func (t *Thumbnails) readPreview(path string) (*BIF, error) {
+	return t.readPreviewContext(context.Background(), path)
+}
+
+func (t *Thumbnails) readPreviewContext(ctx context.Context, path string) (*BIF, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if t.previewDisk != nil && filepath.Dir(path) == t.previewDisk.dir {
+		release, ok := t.previewDisk.beginRead(path)
+		if !ok {
+			return nil, core.ErrNotAvailable
+		}
+		defer release()
+	}
 	file, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -904,12 +1295,15 @@ func (t *Thumbnails) readPreview(path string) (*BIF, error) {
 		return nil, err
 	}
 	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, t.maxBytes+1))
+	data, err := io.ReadAll(io.LimitReader(previewRestoreReader{ctx, file}, t.maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > t.maxBytes {
 		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	bif, err := ParseBIF(data)
 	if err != nil {
@@ -918,15 +1312,43 @@ func (t *Thumbnails) readPreview(path string) (*BIF, error) {
 	return bif, nil
 }
 
-func (t *Thumbnails) persistPreview(key string, toneMapped bool) {
-	if t.cacheDir == "" {
-		return
+type previewRestoreReader struct {
+	context.Context
+	io.Reader
+}
+
+func (r previewRestoreReader) Read(p []byte) (int, error) {
+	if err := r.Err(); err != nil {
+		return 0, err
 	}
+	return r.Reader.Read(p)
+}
+
+func (t *Thumbnails) persistPreview(key string, toneMapped bool) {
 	t.mu.Lock()
 	entry := t.entries[key]
+	t.mu.Unlock()
+	t.persistEntry(key, entry, toneMapped, false)
+}
+
+func (t *Thumbnails) persistEntry(key string, entry *thumbEntry, toneMapped, ahead bool) {
+	var maySave func() bool
+	if ahead {
+		maySave = t.ahead.MaySave
+	}
+	if t.cacheDir == "" || maySave != nil && !maySave() {
+		return
+	}
+	// The last one to write has the latest frames.
+	t.saveMu.Lock()
+	defer t.saveMu.Unlock()
+	t.mu.Lock()
 	frames := make([]BIFFrame, 0, len(entry.frames))
 	for at, frame := range entry.frames {
-		frames = append(frames, BIFFrame{Time: at, JPEG: frame})
+		// The ahead worker owns the first save of an unrequested frame.
+		if ahead || !entry.ahead.pending[at] {
+			frames = append(frames, BIFFrame{Time: at, JPEG: frame})
+		}
 	}
 	t.mu.Unlock()
 	// Fallback stills are for serving live requests. Saving them in the BIF
@@ -934,12 +1356,22 @@ func (t *Thumbnails) persistPreview(key string, toneMapped bool) {
 	if len(frames) == 0 {
 		return
 	}
-	if err := t.writePreview(t.previewFile(key, toneMapped), frames); err != nil {
+	saved, err := t.writePreview(t.previewFile(key, toneMapped), frames, maySave)
+	if err != nil {
 		t.log.Warn("save seek preview cache", "err", err)
+	}
+	if ahead && len(saved) != 0 {
+		t.mu.Lock()
+		for _, frame := range saved {
+			if bytes.Equal(entry.frames[frame.Time], frame.JPEG) {
+				delete(entry.ahead.pending, frame.Time)
+			}
+		}
+		t.mu.Unlock()
 	}
 }
 
-func (t *Thumbnails) writePreview(path string, frames []BIFFrame) error {
+func (t *Thumbnails) writePreview(path string, frames []BIFFrame, maySave func() bool) ([]BIFFrame, error) {
 	// The file budget includes the BIF header and index. Keep coarse
 	// coverage first, then fill the remaining space with fine cells.
 	slices.SortFunc(frames, func(a, b BIFFrame) int {
@@ -953,7 +1385,11 @@ func (t *Thumbnails) writePreview(path string, frames []BIFFrame) error {
 		}
 		return cmp.Compare(a.Time, b.Time)
 	})
-	remaining := t.maxBytes - bifHeaderSize - bifEntrySize
+	if t.previewDisk == nil {
+		return nil, nil
+	}
+	budget := min(t.maxBytes, t.previewDisk.Budget())
+	remaining := budget - bifHeaderSize - bifEntrySize
 	kept := frames[:0]
 	for _, frame := range frames {
 		size := int64(len(frame.JPEG)) + bifEntrySize
@@ -963,58 +1399,27 @@ func (t *Thumbnails) writePreview(path string, frames []BIFFrame) error {
 		}
 	}
 	if len(kept) == 0 {
-		return nil
+		return nil, nil
 	}
-	if err := os.MkdirAll(t.cacheDir, 0700); err != nil {
-		return err
+	committed, err := t.previewDisk.store(t.ctx, path, budget-remaining, maySave, func(w io.Writer) error {
+		return WriteBIF(w, kept)
+	})
+	if !committed || err != nil {
+		return nil, err
 	}
-	file, err := os.CreateTemp(t.cacheDir, ".preview-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	err = WriteBIF(file, kept)
-	closeErr := file.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	t.diskMu.Lock()
-	defer t.diskMu.Unlock()
-	if err := os.Rename(file.Name(), path); err != nil {
-		return err
-	}
-	return t.trimPreviewCache()
+	return kept, nil
 }
 
-func (t *Thumbnails) trimPreviewCache() error {
-	entries, err := os.ReadDir(t.cacheDir)
-	if err != nil {
-		return err
+// Existing staging files belong to an earlier worker. The store has not
+// started writing yet, so its published BIFs can be left in place.
+func removePreviewStagingFiles(dir string) {
+	if dir == "" {
+		return
 	}
-	var files []os.FileInfo
-	var total int64
+	entries, _ := os.ReadDir(dir)
 	for _, entry := range entries {
-		if filepath.Ext(entry.Name()) != ".bif" {
-			continue
-		}
-		info, err := entry.Info()
-		if err == nil && info.Mode().IsRegular() {
-			total += info.Size()
-			files = append(files, info)
+		if strings.HasPrefix(entry.Name(), ".preview-") && entry.Type().IsRegular() {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
 		}
 	}
-	slices.SortFunc(files, func(a, b os.FileInfo) int { return a.ModTime().Compare(b.ModTime()) })
-	for index, file := range files {
-		if total <= t.maxBytes && len(files)-index <= t.maxReleases {
-			break
-		}
-		if err := os.Remove(filepath.Join(t.cacheDir, file.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		total -= file.Size()
-	}
-	return nil
 }

@@ -165,6 +165,7 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 		body = bytes.Replace(body, []byte("#EXT-X-MEDIA-SEQUENCE:"), []byte("#EXT-X-ALLOW-CACHE:NO\n#EXT-X-MEDIA-SEQUENCE:"), 1)
 	}
 	if r.Method == http.MethodGet {
+		s.askedForMoreLocked()
 		s.noteAdvertisedSegmentsLocked(0, body)
 		s.noteStartupManifestLocked("hls", started, len(body))
 	}
@@ -278,9 +279,10 @@ func (s *Session) playlistBoundaryLocked(t int) playlistBoundary {
 }
 
 // liveWindow is how many segments a live playlist lists. It slides: a live
-// session runs for hours, and its consumer (Live TV's owned timeline) reads
-// only the newest segments.
-const liveWindow = 10
+// session runs for hours, and its consumer (Live TV's owned timeline) takes each
+// one once. What slid out before it looked is lost to it, so this list names as
+// many as ffmpeg's own.
+const liveWindow = LiveOpeningList
 
 // livePlaylistLocked renders a live session's sliding playlist: the newest
 // liveWindow segments of the contiguous completed prefix, each with the

@@ -142,10 +142,16 @@ func TestPluginShelfBatchAppliesViewerRulesAndPageExclusions(t *testing.T) {
 	if got := newest()[0].Key; got != key {
 		t.Fatalf("owner include needs to update the published generation: got %v, want %v", got, key)
 	}
-	if err := h.state.SetRecordingPreference(ctx, viewer.ID, lib.ID, "fixture-recording", first[0].Key, []core.RatingKey{key}); err != nil {
+	if err := h.state.SetRecordingPreference(ctx, viewer.ID, lib.ID, "fixture-recording", first[0].Key, []core.RatingKey{key, first[0].Key, key}); err != nil {
 		t.Fatal(err)
 	}
 	if got := newest()[0].Key; got != first[0].Key {
 		t.Fatalf("recording preference needs to update the published generation: got %v, want %v", got, first[0].Key)
+	}
+	if err := h.state.SetRecordingPreference(ctx, viewer.ID, lib.ID, "fixture-recording", key, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := newest()[0].Key; got != key {
+		t.Fatalf("previously hidden release still filtered: got %v, want %v", got, key)
 	}
 }

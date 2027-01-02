@@ -10,7 +10,7 @@ import (
 )
 
 // MetaEpisode is the <meta> type that tells the stream engine which episode
-// of a multi-episode archive to play ("season:episode:absolute[,s:e...][,single]").
+// of a multi-episode archive to play ("season:episode:absolute[,s:e...][,single|through]").
 const MetaEpisode = "ether-episode"
 
 // EpisodeHint is the wanted episode of a season held inside an archive.
@@ -21,6 +21,7 @@ type EpisodeHint struct {
 	Season, Episode, Absolute int
 	Aliases                   [][2]int
 	SingleOK                  bool
+	ThroughNumbered           bool
 }
 
 // String is the <meta> value for h.
@@ -32,7 +33,9 @@ func (h EpisodeHint) String() string {
 			fmt.Fprintf(&b, ",%d:%d", a[0], a[1])
 		}
 	}
-	if h.SingleOK {
+	if h.ThroughNumbered {
+		b.WriteString(",through")
+	} else if h.SingleOK {
 		b.WriteString(",single")
 	}
 	return b.String()
@@ -50,6 +53,10 @@ func (n *NZB) EpisodeHint() (EpisodeHint, bool) {
 		return EpisodeHint{}, false
 	}
 	for _, part := range parts[1:] {
+		if part == "through" {
+			h.ThroughNumbered = true
+			continue
+		}
 		if strings.TrimSpace(part) == "single" {
 			h.SingleOK = true
 			continue

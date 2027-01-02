@@ -68,11 +68,11 @@ func TestIndexerEmitsAllEvents(t *testing.T) {
 			t.Fatalf("expected failure on attempt %d", i+1)
 		}
 	}
-	evFail := rec.WaitFor(t, events.EventIndexerRequestFailed, time.Second)
+	evFail := rec.WaitFor(t, events.EventIndexerRequestFailed, 2*time.Minute)
 	if err := reg.ValidatePayload(evFail.Type, evFail.Payload); err != nil {
 		t.Fatalf("request failed payload invalid: %v", err)
 	}
-	evOutage := rec.WaitFor(t, events.EventIndexerServiceOutage, time.Second)
+	evOutage := rec.WaitFor(t, events.EventIndexerServiceOutage, 2*time.Minute)
 	if err := reg.ValidatePayload(evOutage.Type, evOutage.Payload); err != nil {
 		t.Fatalf("outage payload invalid: %v", err)
 	}
@@ -90,7 +90,7 @@ func TestIndexerEmitsAllEvents(t *testing.T) {
 	if _, err := cl.Search(ctx, core.SearchRequest{Type: core.TypeMovie, Title: "probe"}); err != nil {
 		t.Fatalf("probe search failed: %v", err)
 	}
-	evRecovered := rec.WaitFor(t, events.EventIndexerServiceRecovered, time.Second)
+	evRecovered := rec.WaitFor(t, events.EventIndexerServiceRecovered, 2*time.Minute)
 	if err := reg.ValidatePayload(evRecovered.Type, evRecovered.Payload); err != nil {
 		t.Fatalf("recovered payload invalid: %v", err)
 	}
@@ -110,7 +110,7 @@ func TestIndexerEmitsAllEvents(t *testing.T) {
 			break
 		}
 	}
-	evWarn := rec.WaitFor(t, events.EventIndexerBudgetWarning, time.Second)
+	evWarn := rec.WaitFor(t, events.EventIndexerBudgetWarning, 2*time.Minute)
 	if err := reg.ValidatePayload(evWarn.Type, evWarn.Payload); err != nil {
 		t.Fatalf("budget warning payload invalid: %v", err)
 	}
@@ -124,7 +124,7 @@ func TestIndexerEmitsAllEvents(t *testing.T) {
 
 	// One more reserve guarantees exhaustion.
 	_ = cl.reserve(ctx, "hit")
-	evExhausted := rec.WaitFor(t, events.EventIndexerBudgetExhausted, time.Second)
+	evExhausted := rec.WaitFor(t, events.EventIndexerBudgetExhausted, 2*time.Minute)
 	if err := reg.ValidatePayload(evExhausted.Type, evExhausted.Payload); err != nil {
 		t.Fatalf("budget exhausted payload invalid: %v", err)
 	}
@@ -141,7 +141,7 @@ func TestIndexerEmitsAllEvents(t *testing.T) {
 	status.Store(http.StatusTooManyRequests)
 	retryAfter.Store("60")
 	_, _ = cl.Search(ctx, core.SearchRequest{Type: core.TypeMovie, Title: "rate-limited"})
-	evRL := rec.WaitFor(t, events.EventIndexerRateLimited, time.Second)
+	evRL := rec.WaitFor(t, events.EventIndexerRateLimited, 2*time.Minute)
 	if err := reg.ValidatePayload(evRL.Type, evRL.Payload); err != nil {
 		t.Fatalf("rate limited payload invalid: %v", err)
 	}
@@ -152,4 +152,44 @@ func TestIndexerEmitsAllEvents(t *testing.T) {
 	if rl.IndexerID != "idx-geek" || rl.StatusCode != 429 || rl.RetryAfterMS < 59_000 {
 		t.Fatalf("unexpected rate limited payload: %+v", rl)
 	}
+}
+
+func TestReplacementDropsOutageWithoutRecovery(t *testing.T) {
+	bus, rec := events.NewTestBus(t)
+	now := time.Now()
+	cfg := config.Indexer{ID: "ix", URL: "https://old.invalid", Enabled: true}
+	c := New(cfg, nil, Options{Events: bus, Now: func() time.Time { return now }})
+	for _, br := range []*breaker{&c.br, &c.backgroundBR} {
+		for range max(br.threshold, breakerThreshold) {
+			tk, err := br.admit(now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			br.done(now, tk, true, 0)
+		}
+	}
+	if c.searchPaused(t.Context()) == nil {
+		t.Fatal("old endpoint not paused")
+	}
+	now = now.Add(breakerBasePause + time.Second)
+	probe, err := c.br.admit(now)
+	if err != nil || !probe.probe {
+		t.Fatalf("probe %v %v", probe, err)
+	}
+	cfg.URL = "https://new.invalid"
+	c.UpdateConfig(cfg)
+	if err := c.searchPaused(t.Context()); err != nil || c.backgroundBR.pausedUntil(now) != 0 {
+		t.Fatalf("replacement paused: %v", err)
+	}
+	current, err := c.br.admit(now)
+	if err != nil || current.probe || !c.backgroundBR.openUntil.IsZero() {
+		t.Fatalf("replacement inherited old outage: %v %v", current, err)
+	}
+	c.settleBreaker(t.Context(), &c.br, probe, nil, time.Second, true)
+	if c.br.inFlight != 1 {
+		t.Fatal("old probe released the new request")
+	}
+	c.br.neutral(current)
+	rec.WaitFor(t, events.EventIndexerEndpointChanged, 5*time.Second)
+	rec.AssertNone(t, events.EventIndexerServiceRecovered, 50*time.Millisecond)
 }

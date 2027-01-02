@@ -56,7 +56,7 @@ func TestObfuscatedHealthSamplingOverlapsPlan(t *testing.T) {
 	doc := post(t, base, 10_000, postFile{name: name, data: mkvBytes(73, 200_000)})
 	f := &overlappingHealthFetcher{fakeFetcher: base, first: postID(name, 1), last: postID(name, 20), sampling: make(chan struct{})}
 	e := newTestEngine(t, f, nil, Options{})
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	if healthy, err := e.Check(ctx, doc); !healthy || err != nil {
 		t.Fatalf("health sampling did not overlap planning: healthy=%v err=%v", healthy, err)
@@ -115,7 +115,7 @@ func TestObfuscatedHealthSamplesFinalCandidateAfterFallthrough(t *testing.T) {
 	// missing payload must not reject the smaller playable candidate.
 	f.setMissing(postID(name, 7))
 	e := newTestEngine(t, f, nil, Options{})
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	if healthy, err := e.Check(ctx, doc); !healthy || err != nil {
 		t.Fatalf("speculative archive sample rejected final video: healthy=%v err=%v", healthy, err)

@@ -366,3 +366,52 @@ func TestPickOnBoundTitle(t *testing.T) {
 		})
 	}
 }
+
+// A complete search after an update no longer offers the exact beta.1
+// pick. Keep must leave the playable copy alone and stop looking.
+func TestPickBeforeThroughNumbered(t *testing.T) {
+	ctx := t.Context()
+	s, j := execution(t)
+	rows, picked := pickRows()
+	bound := rows[3]
+	heldItems(&s, bound.TorrentInfoHash())
+	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		return []core.Release{bound}, nil
+	}
+	j = finish(t, s, j, s.NewPass().Run(ctx, j))
+	old := must(s.Store.Bindings(ctx, j.KeepID))[0]
+	a := s.Inventories(ctx)[0]
+	check(t, s.Store.RememberAccount(ctx, a.ProviderID, a.CredentialFP, a.Fingerprint, func() bool { return true }))
+	ready := func() bool {
+		return must(s.Store.Page(ctx, 0, 1, keep.Evidence{Configured: map[string]string{a.ProviderID: a.CredentialFP}})).Keeps[0].Rows[0].State.Kind == keep.Ready
+	}
+	if j.Status != keep.JobDone || !ready() {
+		t.Fatal("missing playable copy before update")
+	}
+
+	picked.Name = "Signal.S01-S03.1080p"
+	legacy := pickOf(picked)
+	legacy.Target = `{"season":1,"episode":2,"packId":"parent","absoluteEpisode":2}`
+	next := must(s.Store.AddJob(ctx, keep.Job{KeepID: j.KeepID, TitleKey: j.TitleKey, Kind: keep.JobRetry, Reason: keep.ReasonPicked, ResumeRelease: legacy.encode()}))
+	picked.Target = legacy.target()
+	picked.Target.ThroughNumbered = true
+	searches := 0
+	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+		searches++
+		return []core.Release{picked}, nil
+	}
+	next = leaseJob(t, s, next)
+	r := s.NewPass().Run(ctx, next)
+	if r.Verdict != runner.NoRelease || len(r.Attempts) != 1 || r.Attempts[0].Outcome != "gone" {
+		t.Fatalf("changed pick: %+v", r)
+	}
+	finish(t, s, next, r)
+	got := must(s.Store.Job(ctx, next.ID))
+	if searches != 1 || got.Status != keep.JobFailed || got.Outcome != keep.JobExhausted || got.Adds != 0 || got.Due(executionTime.AddDate(1, 0, 0)) {
+		t.Fatalf("searches %d, job %+v", searches, got)
+	}
+	b := must(s.Store.Bindings(ctx, j.KeepID))[0]
+	if b.HoldID != old.HoldID || b.Revision != old.Revision || !ready() || !must(s.Store.ItemProtected(ctx, keep.ItemRef{ProviderID: a.ProviderID, InfoHash: bound.TorrentInfoHash()})) {
+		t.Fatal("the playable copy changed or lost protection")
+	}
+}

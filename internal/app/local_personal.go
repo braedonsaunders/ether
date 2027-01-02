@@ -250,6 +250,13 @@ func (l localPersonalAdapter) Item(ctx context.Context, viewer *core.User, key c
 	if l.app == nil || viewer == nil || !l.app.isPersonalLocalKey(key) {
 		return experience.LocalPersonalItem{}, core.ErrNotFound
 	}
+	if key.IsEventKey() {
+		title, err := l.app.eventTitle(ctx, viewer, key)
+		if err != nil {
+			return experience.LocalPersonalItem{}, err
+		}
+		return experience.LocalPersonalItem{Title: *title}, nil
+	}
 	svc := l.app.localMediaService()
 	if svc == nil {
 		return experience.LocalPersonalItem{}, core.ErrNotFound
@@ -453,8 +460,8 @@ func (l localPersonalAdapter) personalAccessPredicate(active *core.User, typ cor
 		}
 		share := s.BrowseShareFilter(active, typ)
 		if share.MaxContentRating != "" || share.MinContentRating != "" ||
-			len(share.ContentRatings) > 0 && !slices.ContainsFunc(share.ContentRatings, unratedPersonalShare) ||
-			slices.ContainsFunc(share.ExcludeContentRatings, unratedPersonalShare) {
+			len(share.ContentRatings) > 0 && !sharefilter.RatingsIn("", "", share.ContentRatings) ||
+			sharefilter.RatingsOut("", "", share.ExcludeContentRatings) {
 			return "0=1", nil
 		}
 		for _, tags := range []struct {
@@ -520,10 +527,6 @@ func (l localPersonalAdapter) PersonalRecentTitles(ctx context.Context, viewer *
 		result[title.Key] = title
 	}
 	return result, nil
-}
-
-func unratedPersonalShare(value string) bool {
-	return strings.EqualFold(value, "nr") || strings.EqualFold(value, "none")
 }
 
 func (l localPersonalAdapter) Recent(ctx context.Context, viewer *core.User, lib core.Library, limit int) ([]frontend.LatestItem, error) {

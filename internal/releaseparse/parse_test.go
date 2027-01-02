@@ -149,6 +149,8 @@ func TestParseGolden(t *testing.T) {
 		{"Movie.Name.2026.TCRip.x264-GRP", expect{source: core.SourceCam}},
 		{"Movie.Name.2026.TC-Rip.x264-GRP", expect{source: core.SourceCam}},
 		{"Movie.Name.2026.Hindi.PDVD.x264-GRP", expect{source: core.SourceCam}},
+		{"Movie Name 2026 CAM2DVD DVD 5 Nl SubS", expect{source: core.SourceCam}},
+		{"Movie.Name.2026.TS2DVD.x264-GRP", expect{source: core.SourceCam}},
 		{"Movie.Name.2026.PreDVD.x264-GRP", expect{source: core.SourceCam}},
 		{"Movie.Name.2026.Pre-DVD.x264-GRP", expect{source: core.SourceCam}},
 		{"Movie.Name.2026.PreDVDRip.x264-GRP", expect{source: core.SourceCam}},

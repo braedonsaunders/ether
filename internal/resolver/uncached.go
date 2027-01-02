@@ -49,7 +49,7 @@ func (s *Service) uncachedOutcome(ctx context.Context, ranked []candidate, resul
 			continue
 		}
 		switch {
-		case errors.Is(ct.err, core.ErrDebridAddPaced):
+		case errors.Is(ct.err, core.ErrDebridAddPaced), accountUnavailable(ct.err):
 			continue // no provider answer for this candidate
 		case ct.err != nil && errors.Is(ct.err, core.ErrNotCached):
 			if protocolOf(c.rel) == core.ProtocolTorrent {

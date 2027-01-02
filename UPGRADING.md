@@ -7,7 +7,7 @@ What changed in each version is in the [release notes](https://github.com/braedo
 ## Before you start
 
 - **Back up first.** You need the database, the configuration and the credential key from the same moment. For SQLite, download a snapshot under **Maintenance › Backups**. For PostgreSQL, make your own database dump as well.
-- **Check your free space.** For a SQLite database, keep about twice its size free, or about three and a half times when you come from 0.4.1 or older. If there isn't enough room, Ether updates without making its own safety copy.
+- **Check your free space.** For a SQLite database, keep about twice its size free. If there isn't enough room, Ether updates without making its own safety copy.
 - **You can't go back without that backup.** Never run an older Ether on a database that a newer version has already opened. See [Going back](#going-back-to-an-older-version).
 
 ## Install the new version
@@ -21,7 +21,7 @@ What changed in each version is in the [release notes](https://github.com/braedo
 
 ## What happens on the first start
 
-Ether makes the quick database changes, starts serving, and finishes the rest in the background. In our tests that took 9 to 30 minutes for databases of 2 to 12 GB. Very large libraries and slow drives take longer. You can keep watching while it runs, and **Overview** shows how far it is.
+Ether makes the quick database changes, starts serving, and finishes the rest in the background. In our tests that took 8 to 15 minutes for half a million titles on a quiet machine. Millions of titles, slow drives and busy machines take longer, sometimes many hours. You can keep watching while it runs, and **Overview** shows how far it is.
 
 If the data folder is a folder of your computer shared with Docker Desktop, the whole update runs before Ether answers. Leave the container running until it does.
 
@@ -35,8 +35,6 @@ Back up the shared database and every node's configuration and credential key. *
 
 From 0.2, stop all nodes first and make sure no old node can write to the database, upgrade them together, and check that every node runs the new version before you let viewers back in. Follow the [cluster upgrade runbook](docs/acceptance/upgrade.md).
 
-Set limits on where releases may come from, in quality profiles, for kept titles or at an indexer, once every node runs the new version. An older node doesn't know them and asks every indexer.
-
 ## Going back to an older version
 
 1. Stop every Ether process that uses the database.
@@ -44,5 +42,3 @@ Set limits on where releases may come from, in quality profiles, for kept titles
 3. Install the older version and start it.
 
 For SQLite, you can restore a snapshot under **Maintenance › Backups**, but install the older version before the newer one opens the restored database again. For PostgreSQL, restore your dump while all nodes are stopped.
-
-An older version doesn't know the limits on where releases may come from. If you take the current configuration with you instead of the one from the backup, first switch Keep off and disable the indexers that are set to **Only where it is chosen**. An older version doesn't start with a [sources file](docs/hosting.md#mounted-sources) that has `onlyWhereChosen`, so take that out of the file.

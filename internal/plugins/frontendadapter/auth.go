@@ -156,6 +156,9 @@ func (a *authenticator) authenticateQuery(ctx context.Context, r *http.Request) 
 	if errors.Is(err, frontend.ErrRateLimited) {
 		return authenticated{}, errRateLimited
 	}
+	if errors.Is(err, frontend.ErrIdentityUnavailable) {
+		return authenticated{}, err
+	}
 	if err != nil || viewer == nil {
 		return authenticated{}, errUnauthenticated
 	}
@@ -186,6 +189,9 @@ func (a *authenticator) authenticateLAN(ctx context.Context, r *http.Request) (a
 		return authenticated{}, errUnauthenticated
 	}
 	viewer, err := a.host.LANViewer(ctx, r)
+	if errors.Is(err, frontend.ErrIdentityUnavailable) {
+		return authenticated{}, err
+	}
 	if err != nil || viewer == nil {
 		return authenticated{}, errUnauthenticated
 	}
@@ -201,6 +207,9 @@ func (a *authenticator) resolve(ctx context.Context, r *http.Request, credential
 	// A quiet identity skips activity bookkeeping; proxy requests are
 	// frequent and should not each write viewer-times rows.
 	viewer, err := a.host.Identity.Resolve(frontend.WithQuietIdentity(ctx), credential)
+	if errors.Is(err, frontend.ErrIdentityUnavailable) {
+		return authenticated{}, err
+	}
 	if err != nil || viewer == nil {
 		return authenticated{}, errUnauthenticated
 	}

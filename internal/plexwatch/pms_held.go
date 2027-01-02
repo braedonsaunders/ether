@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -95,12 +96,14 @@ func (s *Servers) Held() *HeldSnapshot {
 
 // SetStepAside turns "Step aside for titles on this server" on or off. Turning
 // it off immediately drops the server's held set from memory and storage;
-// turning it on runs an initial bounded sync when sync is enabled.
+// turning it on starts the first library check when sync is enabled. The check
+// reads the whole library, so it runs behind the save and the status reports it.
 func (s *Servers) SetStepAside(ctx context.Context, id int64, stepAside bool) (PMSServer, error) {
 	if _, err := s.loadServer(ctx, id); err != nil {
 		return PMSServer{}, err
 	}
 	if !stepAside {
+		s.stopHeldCheck(id)
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return PMSServer{}, err
@@ -128,18 +131,60 @@ func (s *Servers) SetStepAside(ctx context.Context, id int64, stepAside bool) (P
 		return PMSServer{}, err
 	}
 	if s.syncEnabled() {
-		if err := s.syncHeld(ctx, id); err != nil && ctx.Err() != nil {
+		if err := s.startHeldCheck(ctx, id); err != nil {
 			return PMSServer{}, err
 		}
 	}
 	return s.Server(ctx, id)
 }
 
-func (s *Servers) runDueHeld(ctx context.Context) {
+// heldCheck is one library check running on this node.
+type heldCheck struct {
+	cancel  context.CancelFunc
+	checked atomic.Int64
+}
+
+// startHeldCheck claims the server before it returns, so the answer to the
+// save already says a check is running, and then checks in the background.
+func (s *Servers) startHeldCheck(ctx context.Context, serverID int64) error {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	if s.checkCtx.Err() != nil {
+		return nil
+	}
+	lease, err := s.claimHeld(ctx, serverID)
+	if err != nil || lease == 0 {
+		return err
+	}
+	run, check := s.trackHeldCheck(s.checkCtx, serverID)
+	s.checks.Add(1)
+	go func() {
+		defer s.checks.Done()
+		if err := s.runClaimedHeld(run, serverID, lease, check); err != nil && run.Err() == nil {
+			s.log.Info("plex media server step-aside sync paused", "server", serverID, "err", err.Error())
+		}
+	}()
+	return nil
+}
+
+func (s *Servers) trackHeldCheck(ctx context.Context, serverID int64) (context.Context, *heldCheck) {
+	run, cancel := context.WithCancel(ctx)
+	check := &heldCheck{cancel: cancel}
+	s.running.Store(serverID, check)
+	return run, check
+}
+
+func (s *Servers) stopHeldCheck(serverID int64) {
+	if check, ok := s.running.Load(serverID); ok {
+		check.(*heldCheck).cancel()
+	}
+}
+
+func (s *Servers) runDueHeld(ctx context.Context, began int64) {
 	now := s.now().UnixNano()
 	rows, err := s.db.QueryContext(ctx, `SELECT id FROM plexwatch_pms
-		WHERE step_aside<>0 AND held_next_run<=? AND held_next_allowed<=? AND held_lease<=?
-		ORDER BY held_next_run LIMIT ?`, now, now, now, pmsDuePerTick)
+		WHERE step_aside<>0 AND held_next_run<=? AND held_next_allowed<=? AND held_lease<=? AND (held_next_run>=? OR held_synced_at=0)
+		ORDER BY held_next_run LIMIT ?`, now, now, now, began, pmsDuePerTick)
 	if err != nil {
 		return
 	}
@@ -172,16 +217,35 @@ func (s *Servers) syncHeld(ctx context.Context, serverID int64) error {
 	if !s.syncEnabled() {
 		return nil
 	}
+	lease, err := s.claimHeld(ctx, serverID)
+	if err != nil || lease == 0 {
+		return err
+	}
+	run, check := s.trackHeldCheck(ctx, serverID)
+	return s.runClaimedHeld(run, serverID, lease, check)
+}
+
+// claimHeld takes the server's check lease. Zero means there is nothing to do:
+// step aside is off, a check is already running, or the server asked to wait.
+func (s *Servers) claimHeld(ctx context.Context, serverID int64) (int64, error) {
 	now := s.now()
 	lease := now.Add(10 * time.Minute).UnixNano()
 	res, err := s.db.ExecContext(ctx, `UPDATE plexwatch_pms SET held_lease=? WHERE id=? AND step_aside<>0 AND held_lease<=? AND held_next_allowed<=?`,
 		lease, serverID, now.UnixNano(), now.UnixNano())
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
-		return err
+		return 0, err
 	}
+	return lease, nil
+}
+
+func (s *Servers) runClaimedHeld(ctx context.Context, serverID, lease int64, check *heldCheck) error {
+	defer func() {
+		check.cancel()
+		s.running.CompareAndDelete(serverID, check)
+	}()
 	var failures int
 	_ = s.db.QueryRowContext(ctx, `SELECT held_failures FROM plexwatch_pms WHERE id=?`, serverID).Scan(&failures)
 	interval := s.serverSyncInterval(ctx, serverID)
@@ -291,6 +355,9 @@ func (s *Servers) runHeldPassWithCap(ctx context.Context, serverID int64, limit 
 				return errors.New("Plex returned an incomplete library page")
 			}
 			for _, md := range page.items {
+				if check, ok := s.running.Load(serverID); ok {
+					check.(*heldCheck).checked.Add(1)
+				}
 				if _, duplicate := seen[md.RatingKey]; duplicate || md.RatingKey <= 0 {
 					return errors.New("Plex returned an invalid or repeated library item")
 				}

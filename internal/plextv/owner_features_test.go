@@ -186,7 +186,7 @@ func TestOwnerFeatureLookupDoesNotRestoreUnclaimedEntitlements(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
 			if !duringClaim {
 				if _, err := r.Claim(ctx, "user-token"); err != nil {

@@ -1002,13 +1002,10 @@ func TestSeasonPrune(t *testing.T) {
 	}
 }
 
-// Before the step both calls say that Keep is upgrading and search nothing,
-// and a pick from a title's own list works. A restored backup has the lists,
-// and a season pick with its mark.
-func TestSeasonUpgradeAndRestore(t *testing.T) {
+// A restored backup has the lists, and a season pick with its mark.
+func TestSeasonRestore(t *testing.T) {
 	ctx := t.Context()
-	db := must(openOlder(ctx, seasonStep-1))
-	defer db.Close()
+	db := store.OpenTest(t)
 	must(db.ExecContext(ctx, pinsTable))
 	f := &seasonFixture{T: t, db: db, clock: &testClock{t: testEpoch, db: testEpoch}, manager: actor(2, "sources.manage"), kept: map[int]Keep{}, titles: map[core.RatingKey]*core.Title{}}
 	f.s = f.clock.store(db)
@@ -1018,26 +1015,11 @@ func TestSeasonUpgradeAndRestore(t *testing.T) {
 		f.titles[seasonEp(n)] = &core.Title{Key: seasonEp(n), Type: core.TypeEpisode, Season: 1, Episode: n, Released: testEpoch.AddDate(-1, 0, 0)}
 		f.keep(n)
 	}
-	f.svc.Review = func(context.Context, *core.Title, string) (core.KeepReview, error) {
-		return core.KeepReview{Eligible: []core.Release{singleRow(12, 2)}}, nil
-	}
-	if _, err := f.svc.SeasonCandidates(ctx, f.manager, seasonEp(1)); !errors.Is(err, ErrPending) {
-		t.Fatal(err)
-	}
-	if _, err := f.svc.SearchSeason(ctx, f.manager, seasonEp(1)); !errors.Is(err, ErrPending) || f.searched.Load() != 0 {
-		t.Fatal(err)
-	}
 	f.waits(1)
 	f.waits(2)
-	must(f.svc.Pick(ctx, f.manager, seasonEp(2), must(f.svc.SearchCandidates(ctx, f.manager, seasonEp(2))).Eligible[0].Token))
-	if store.DialectOf(db) == store.Postgres {
-		db.SetMaxIdleConns(0)
-		db.SetMaxIdleConns(2)
-	}
-	check(t, store.Migrate(ctx, db))
 	stored := f.press(1)
 	if stored.State != CandidatesReady {
-		t.Fatalf("after the step %+v", stored)
+		t.Fatalf("%+v", stored)
 	}
 	var dump bytes.Buffer
 	check(t, store.ExportLogical(ctx, db, &dump))

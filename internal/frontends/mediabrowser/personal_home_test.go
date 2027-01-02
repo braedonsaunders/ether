@@ -19,10 +19,19 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestRecommendationUsesSeedWithACustomRowName(t *testing.T) {
+	row := frontend.Row{Kind: "because-you-watched", Title: "Similar to Die Hard", TitleMessage: &rowtext.Message{Args: map[string]string{"title": "Die Hard"}}}
+	kind, baseline := recommendationWire(row)
+	if kind != "SimilarToRecentlyPlayed" || baseline != "Die Hard" {
+		t.Fatalf("recommendation = %s %q", kind, baseline)
+	}
+}
 
 type creditTestExperience struct {
 	frontendtest.Experience

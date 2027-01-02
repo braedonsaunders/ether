@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -19,19 +20,9 @@ type shelfViewerRef struct {
 
 func shelfViewerRefs(ctx context.Context, q queryer, viewer int64) ([]shelfViewerRef, error) {
 	rows, err := q.QueryContext(ctx, "SELECT view_id,library_id,policy_id FROM plugin_shelf_viewer WHERE viewer_id=? ORDER BY view_id", viewer)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var refs []shelfViewerRef
-	for rows.Next() {
-		var ref shelfViewerRef
-		if err := rows.Scan(&ref.view, &ref.library, &ref.policy); err != nil {
-			return nil, err
-		}
-		refs = append(refs, ref)
-	}
-	return refs, rows.Err()
+	return rowset.Collect(rows, err, func(ref *shelfViewerRef) error {
+		return rows.Scan(&ref.view, &ref.library, &ref.policy)
+	})
 }
 
 // PublishShelfAdmission records the policy a viewer reads a library view

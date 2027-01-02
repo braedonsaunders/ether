@@ -64,6 +64,7 @@ GET /api/image
 GET /api/image/generated
 POST /api/image/remote
 GET /api/libraries/child-setup
+GET /api/libraries/cache
 GET /api/libraries/catalogue-sources
 POST /api/libraries/catalogue-sources/{source}/sync
 POST /api/libraries/collection-sources
@@ -182,6 +183,8 @@ POST /api/users/{id}/resume
 POST /api/users/{id}/signout
 GET /api/viewers
 GET /api/viewers/{id}
+GET /api/viewers/{id}/app-settings
+PUT /api/viewers/{id}/app-settings
 GET /api/viewers/{id}/catalog-rules
 PUT /api/viewers/{id}/catalog-rules
 GET /api/viewers/{id}/contact-info
@@ -191,6 +194,8 @@ PUT /api/viewers/{id}/default-vela-skin
 GET /api/viewers/{id}/favorite-episode-alert
 GET /api/viewers/{id}/favorites-mirror
 POST /api/viewers/{id}/favorites-mirror
+GET /api/viewers/{id}/heart-watchlist
+POST /api/viewers/{id}/heart-watchlist
 GET /api/viewers/{id}/not-interested
 POST /api/viewers/{id}/not-interested/restore
 GET /api/viewers/{id}/recommendation-languages

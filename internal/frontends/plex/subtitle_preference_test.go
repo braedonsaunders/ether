@@ -3,6 +3,7 @@ package plex
 import (
 	"context"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -118,5 +119,35 @@ func TestPlexSignsWithoutLanguageKeepPartialTrack(t *testing.T) {
 			t.Fatalf("selection = %+v, want subtitle %d", got, want)
 		}
 		info.Streams = info.Streams[:want]
+	}
+}
+
+// #2212: the file marks a foreign subtitle default and Ether shows none. Apple
+// TV turns on whatever the metadata marks default.
+func TestPlexMarksNoDefaultSubtitleEtherDidNotChoose(t *testing.T) {
+	srv := testServer(Deps{})
+	info := core.MediaInfo{Streams: []core.StreamInfo{
+		{Index: 0, Type: "audio", Language: "eng"},
+		{Index: 1, Type: "subtitle", Language: "zho", Codec: "subrip", Default: true},
+		{Index: 2, Type: "subtitle", Language: "eng", Codec: "subrip"},
+	}}
+	for name, c := range map[string]struct {
+		sel  selection
+		want []bool // default, per subtitle
+	}{
+		"none chosen":     {selection{subtitle: -1, subtitleSet: true}, []bool{false, false}},
+		"another chosen":  {selection{subtitle: 2, subtitleSet: true}, []bool{false, false}},
+		"the file's own":  {selection{subtitle: 1, subtitleSet: true}, []bool{true, false}},
+		"nothing decided": {selection{}, []bool{true, false}},
+	} {
+		var got []bool
+		for _, stream := range srv.buildStreams(core.MovieKey(1), info, c.sel, &core.User{ID: 7}) {
+			if stream.StreamType == 3 {
+				got = append(got, stream.Default != nil && bool(*stream.Default))
+			}
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: default marks %v, want %v", name, got, c.want)
+		}
 	}
 }

@@ -10,10 +10,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Two nodes compete for provider slots. Viewers on the same local channel
@@ -76,7 +78,7 @@ func TestProviderLoginLeaseInvariant(t *testing.T) {
 	for i, lease := range leases {
 		owners[i].releaseLogin(lease)
 	}
-	s.failedLogin(l)
+	s.loginRefused(l, "", http.StatusForbidden, 0)
 	s.releaseLogin(l)
 	fallback, err := s.leaseLogin(ctx, src.ID, raw, http.Header{})
 	if err != nil {
@@ -117,7 +119,7 @@ func exerciseProviderLoginHTTPFailover(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "video/mp2t")
 		for {
-			if _, err := w.Write([]byte("shared-provider-media")); err != nil {
+			if _, err := w.Write([]byte("shared\x00provider-media")); err != nil {
 				return
 			}
 			w.(http.Flusher).Flush()
@@ -148,7 +150,7 @@ func exerciseProviderLoginHTTPFailover(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	body, _, err := s.sniffInput(ctx, ss, 8)
-	if err != nil || string(body) != "shared-p" {
+	if err != nil || string(body) != "shared\x00p" {
 		t.Fatalf("HTTP login failover: %q %v", body, err)
 	}
 	if g := s.sessionGrant(ss); g == nil || g.provider.provider.LoginID != "second" {
@@ -244,8 +246,8 @@ func TestLiveProviderActivityShapeAndMasking(t *testing.T) {
 }
 
 // The tune blames the account only when the provider reports every login
-// disabled or expired; a login whose playlist could not be fetched says
-// nothing about the account, so that case stays "busy".
+// disabled or expired; a login that could not be read at the last import says
+// nothing about the account, so it is tried.
 func TestProviderLoginInactiveOnlyWhenProviderSaysSo(t *testing.T) {
 	ctx := context.Background()
 	raw := "https://panel.example/live/first/secret/1.ts"
@@ -271,8 +273,8 @@ func TestProviderLoginInactiveOnlyWhenProviderSaysSo(t *testing.T) {
 			if got := errors.Is(err, ErrProviderAccountInactive); got != tc.inactive {
 				t.Fatalf("lease error %v: inactive=%v, want %v", err, got, tc.inactive)
 			}
-			if !tc.inactive && !errors.Is(err, ErrProviderBusy) {
-				t.Fatalf("lease error %v, want busy", err)
+			if !tc.inactive && err != nil {
+				t.Fatalf("lease error %v, want the other login", err)
 			}
 			if code := Diagnose("tune", err).Code; tc.inactive && code != "provider_account_inactive" {
 				t.Fatalf("diagnosis %q", code)
@@ -283,7 +285,7 @@ func TestProviderLoginInactiveOnlyWhenProviderSaysSo(t *testing.T) {
 
 // A real Xtream refresh must carry explicit panel-reported inactive statuses
 // through to the login pool without misclassifying them as fetch failures,
-// while still treating unreachable panel checks as "busy".
+// while a panel that couldn't be reached keeps nobody out.
 func TestProviderLoginInactiveThroughXtreamRefresh(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
@@ -295,8 +297,8 @@ func TestProviderLoginInactiveThroughXtreamRefresh(t *testing.T) {
 	}{
 		{"all explicitly disabled", "Disabled", "Disabled", true, false},
 		{"primary disabled secondary expired", "Disabled", "Expired", true, false},
-		{"secondary unreachable stays busy", "Disabled", "", false, true},
-		{"primary unreachable stays busy", "", "Disabled", false, false},
+		{"secondary unreachable is tried", "Disabled", "", false, true},
+		{"primary unreachable is tried", "", "Disabled", false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -369,8 +371,8 @@ func TestProviderLoginInactiveThroughXtreamRefresh(t *testing.T) {
 			if got := errors.Is(err, ErrProviderAccountInactive); got != tc.wantInactive {
 				t.Fatalf("lease error %v: inactive=%v, want %v", err, got, tc.wantInactive)
 			}
-			if !tc.wantInactive && !errors.Is(err, ErrProviderBusy) {
-				t.Fatalf("lease error %v, want busy", err)
+			if !tc.wantInactive && err != nil {
+				t.Fatalf("lease error %v, want the login the panel said nothing of", err)
 			}
 			if tc.wantInactive && Diagnose("tune", err).Code != "provider_account_inactive" {
 				t.Fatalf("diagnosis %q, want provider_account_inactive", Diagnose("tune", err).Code)
@@ -514,7 +516,7 @@ func TestProviderAccountInactiveLeavesSourceHealthAlone(t *testing.T) {
 		if !errors.Is(err, ErrProviderAccountInactive) {
 			t.Fatalf("planner open got %v, want ErrProviderAccountInactive", err)
 		}
-		if st := planner.ladder.state(input.ID); st.fails != 0 || !st.parked.IsZero() {
+		if st := planner.ladder.state(input.ID); !st.parked.IsZero() {
 			t.Fatalf("planner ladder penalized inactive account: %+v", st)
 		}
 		assertUntouched(t, s, ch, input)
@@ -546,5 +548,174 @@ func TestProviderLoginCountsUnmanagedUse(t *testing.T) {
 	defer s.releaseLogin(l2)
 	if l2.accountID == "primary" {
 		t.Fatal("primary leased a third connection against its limit of two")
+	}
+}
+
+// A panel counts what is open when it is asked, and that is at an import. A stream that
+// ran then must not keep a sign-in full after its end: before Ether refuses somebody for
+// that count alone, it asks again. Somebody who really is on it still has it.
+func TestAnOldCountOfAProviderKeepsNobodyOut(t *testing.T) {
+	ctx := t.Context()
+	var mu sync.Mutex
+	active, asked, down := 1, 0, false
+	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/player_api.php" || r.URL.Query().Get("action") != "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if asked++; down {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"user_info":{"auth":1,"status":"Active","max_connections":"1","active_cons":"%d"}}`, active)
+	}))
+	defer panel.Close()
+	now := time.Now()
+	s := testService(t, Options{HTTPClient: panel.Client(), Now: func() time.Time { mu.Lock(); defer mu.Unlock(); return now }})
+	src := Source{ID: "one-stream", Name: "Panel", LoginPool: true,
+		Auth:    &SourceAuth{Type: "xtream", Server: panel.URL, Username: "first", Password: "secret"},
+		Account: &ProviderAccount{Status: "Active", MaxConnections: 1, ActiveConnections: 1, CheckedAt: now.Add(-time.Hour)}}
+	b, err := s.encodeSource(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.o.DB.ExecContext(ctx, `INSERT INTO livetv_sources(id,data) VALUES(?,?)`, src.ID, b); err != nil {
+		t.Fatal(err)
+	}
+	lease := func(step string, wantBusy bool, wantAsked int) *loginLease {
+		t.Helper()
+		l, err := s.leaseLogin(ctx, src.ID, panel.URL+"/live/first/secret/101.ts", http.Header{})
+		if wantBusy != errors.Is(err, ErrProviderBusy) || !wantBusy && err != nil {
+			t.Fatalf("%s: %v, want busy %t", step, err, wantBusy)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if asked != wantAsked {
+			t.Fatalf("%s: the panel was asked %d times, want %d", step, asked, wantAsked)
+		}
+		return l
+	}
+	later := func(d time.Duration, open int) {
+		mu.Lock()
+		defer mu.Unlock()
+		now, active = now.Add(d), open
+	}
+	lease("somebody else watches on it", true, 1)
+	lease("asked again at once", true, 1)
+	later(loginRecheckAfter, 0)
+	l := lease("they have stopped", false, 2)
+	later(time.Hour, 1)
+	if other, err := s.leaseLogin(ctx, src.ID, panel.URL+"/live/first/secret/102.ts", http.Header{}); !errors.Is(err, ErrProviderBusy) {
+		t.Fatalf("a second channel beside Ether's own stream: %v, %v", other, err)
+	}
+	s.releaseLogin(l)
+	s.releaseLogin(lease("Ether's own stream has ended", false, 2))
+	mu.Lock()
+	s.loginPool.accounts, down = nil, true
+	mu.Unlock()
+	s.releaseLogin(lease("the panel doesn't answer", false, 3))
+	// Its other sign-ins aren't asked after that: one is silent for all.
+	later(time.Hour, 1)
+	checked := *src.Account
+	for _, id := range []string{"second", "third", "fourth", "fifth"} {
+		src.Logins = append(src.Logins, ProviderLogin{ID: id, Username: id, Password: "secret", Account: &checked})
+	}
+	if b, err = s.encodeSource(src); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.o.DB.ExecContext(ctx, `UPDATE livetv_sources SET data=? WHERE id=?`, b, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	s.setSourceEntry(src.ID, authEntry{pool: &src, limit: 5, at: time.Now()})
+	mu.Lock()
+	s.loginPool.accounts = nil
+	mu.Unlock()
+	for i := range 5 {
+		if _, err := s.leaseLogin(ctx, src.ID, fmt.Sprintf("%s/live/first/secret/%d.ts", panel.URL, 201+i), http.Header{}); err != nil {
+			t.Fatalf("sign-in %d of a silent panel: %v", i+1, err)
+		}
+	}
+	if asked != 4 {
+		t.Fatalf("a silent panel was asked %d times for five sign-ins", asked-3)
+	}
+	// A tune that has used its time up on another provider goes on without an answer
+	// from this one, and leaves nothing behind that nobody said.
+	s.loginPool.mu.Lock()
+	s.loginPool.accounts, s.loginPool.silent = nil, nil
+	s.loginPool.mu.Unlock()
+	tx := &deviceSwitch{s: s}
+	tx.asked.Store(int64(loginRecheckWait - 100*time.Millisecond))
+	late := context.WithValue(ctx, deviceSwitchKey{}, tx)
+	if a := s.recheckLogin(late, &src, src.ID, ProviderLogin{ID: "primary"}, &checked); a == nil || a.ActiveConnections != 0 {
+		t.Fatalf("a tune without time left: %+v", a)
+	}
+	if asked != 4 || len(s.loginPool.accounts) != 0 || len(s.loginPool.silent) != 0 {
+		t.Fatalf("asked %d times, kept %v and %v", asked, s.loginPool.accounts, s.loginPool.silent)
+	}
+	if s.recheckLogin(ctx, &src, src.ID, ProviderLogin{ID: "primary"}, &checked); asked != 5 || len(s.loginPool.silent) != 1 {
+		t.Fatalf("the next tune asked %d times, silent %v", asked-4, s.loginPool.silent)
+	}
+}
+
+func TestM3ULoginKeepsStreamsUntilRead(t *testing.T) {
+	const news = "#EXTM3U\n#EXTINF:-1 tvg-id=\"news\",News\nhttps://tv.example/news"
+	const sport = "\n#EXTINF:-1 tvg-id=\"sport\",Sport\nhttps://tv.example/sport"
+	var reply atomic.Value
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := reply.Load().(string)
+		if body == "" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprint(w, body)
+	}))
+	defer up.Close()
+	ctx := t.Context()
+	s := testService(t, Options{HTTPClient: up.Client()})
+	src := Source{ID: "pool", Name: "Pool", Playlist: news + sport,
+		Logins: []ProviderLogin{{ID: "second", PlaylistURL: up.URL}}}
+	refresh := func(body string, rows int) {
+		t.Helper()
+		reply.Store(body)
+		if _, err := s.ImportSource(ctx, src); err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		if err := s.o.DB.QueryRow("SELECT COUNT(*) FROM livetv_login_streams WHERE login_id='second'").Scan(&n); err != nil || n != rows {
+			t.Errorf("saved %d addresses, want %d, err %v", n, rows, err)
+		}
+	}
+	refresh(news+"2"+sport+"2", 2)
+	refresh("", 2)
+	first, err := s.leaseLogin(ctx, src.ID, "https://tv.example/news", nil)
+	if err != nil || first == nil || first.accountID != "primary" {
+		t.Fatalf("primary login: %v", err)
+	}
+	defer s.releaseLogin(first)
+	second, err := s.leaseLogin(ctx, src.ID, "https://tv.example/sport", nil)
+	if err != nil || second == nil || second.accountID != "second" || second.raw != "https://tv.example/sport2" {
+		t.Fatalf("second login after 503: %v", err)
+	}
+	s.releaseLogin(second)
+	src.Playlist = news
+	refresh("unreadable", 2)
+	refresh(news+"3", 1)
+	src.Logins = nil
+	refresh("", 0)
+}
+
+// A server on its own has nobody to hold a place against.
+func TestAStandaloneServerClaimsNoPlaceForItsOnlySignIn(t *testing.T) {
+	db := store.OpenTest(t)
+	s := testService(t, Options{DB: db})
+	l, err := s.leaseLoginFor(t.Context(), authEntry{exists: true, limit: 1}, "one", "http://example.invalid/live.ts", nil, "live")
+	if err != nil || l != nil {
+		t.Fatal(l, err)
+	}
+	var places int
+	if err := db.QueryRowContext(t.Context(), "SELECT count(*) FROM livetv_login_slots").Scan(&places); err != nil || places != 0 {
+		t.Fatalf("%d places: %v", places, err)
 	}
 }

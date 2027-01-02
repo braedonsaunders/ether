@@ -31,10 +31,11 @@ This plugin identifies itself honestly with Ether's User-Agent (`Ether/0.3 (+htt
 
 ## Development
 
-Rebuild the hosted bundle from `plugin.ts`:
+Pack the plugin from the repository root. Ether bundles the TypeScript entry and its SDK imports during packaging.
 
 ```sh
-go run ./sdk/examples/anime-tosho/build
+ether plugin pack -o anime-tosho.etherpkg ./sdk/examples/anime-tosho
+ether plugin check ./anime-tosho.etherpkg
 ```
 
 Run the plugin conformance check, fixture tests, and Go integration suite:

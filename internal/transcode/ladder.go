@@ -502,7 +502,7 @@ func (s *Session) adaptiveRungsWithinLocked(capKbps int) ([]core.HLSRung, string
 	}
 	videoOff := s.videoTranscodingOff()
 	capped := false
-	var lowestEncode, unmeasured core.HLSRung
+	var lowestEncode core.HLSRung
 	for t, r := range rungs {
 		d := s.rungs[t].decision
 		if !s.adaptiveRungAdmittedLocked(t) {
@@ -525,15 +525,7 @@ func (s *Session) adaptiveRungsWithinLocked(capKbps int) ([]core.HLSRung, string
 		if s.velaRungSwitch {
 			admission, speed := s.ladderRungSpeedLocked(t)
 			r.EncodeSpeed = speed
-			if admission < ladderAdmissionSpeed && !(s.velaOpening != nil && admission == unknownLadderSpeed && (t == 0 || s.velaOpening.Uncertain && r.Bandwidth < base.Bandwidth)) {
-				// With a cold calibration cache, keep one ordinary startup
-				// rendition available. Unknown routes cannot form a switching
-				// set, and a route with evidence of low speed cannot bootstrap.
-				if admission == unknownLadderSpeed && (capKbps <= 0 || r.Bandwidth/1000 <= capKbps) && (unmeasured.Bandwidth == 0 ||
-					r.Width*r.Height < unmeasured.Width*unmeasured.Height ||
-					r.Width*r.Height == unmeasured.Width*unmeasured.Height && r.Bandwidth < unmeasured.Bandwidth) {
-					unmeasured = r
-				}
+			if admission < ladderAdmissionSpeed {
 				continue
 			}
 		}
@@ -548,12 +540,6 @@ func (s *Session) adaptiveRungsWithinLocked(capKbps int) ([]core.HLSRung, string
 		if reason != "" {
 			break
 		}
-	}
-	// With a verified copy clock, keep one small cold encode available
-	// to the player. The requested rung still goes through encoder admission.
-	coldCopyFallback := len(out) == 1 && out[0].VideoCopy && reason == "" && s.adaptiveCopyAligned
-	if (coldCopyFallback || len(out) == 0 && lowestEncode.Bandwidth == 0) && unmeasured.Bandwidth > 0 {
-		out = append(out, unmeasured)
 	}
 	if len(out) == 0 && lowestEncode.Bandwidth > 0 {
 		// Keep one playable encode when audio and video together exceed the
@@ -765,11 +751,6 @@ func (s *Session) adaptiveBaseSizeLocked() (width, height int) {
 		return width, height
 	}
 	if d, ok := s.capacityDecisions[0]; ok {
-		return decisionOutputSize(s.info.Video(), d)
-	}
-	if base.decision.ToneMap && s.toneMapRunHeight > 0 {
-		d := base.decision
-		d.MaxHeight = s.toneMapRunHeight
 		return decisionOutputSize(s.info.Video(), d)
 	}
 	return width, height
@@ -1071,6 +1052,7 @@ func (s *Session) ServeRungPlaylist(w http.ResponseWriter, r *http.Request, rung
 	body := s.renderPlaylistLocked(t)
 	s.notePlaylistLocked(t, body)
 	if r.Method == http.MethodGet {
+		s.askedForMoreLocked()
 		s.noteAdvertisedSegmentsLocked(t, body)
 		s.noteStartupManifestLocked("hls", started, len(body))
 	}

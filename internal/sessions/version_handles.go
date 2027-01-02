@@ -179,9 +179,21 @@ func (v *versionHandles) addActiveOffers(viewer int64, device string, item core.
 	}
 }
 
-func (v *versionHandles) IssueProjectedVersions(_ context.Context, scope frontend.VersionScope, item core.RatingKey, releases []string) (map[string]string, error) {
+func (v *versionHandles) VersionMenuCaps(scope frontend.VersionScope) core.ClientCaps {
+	return v.broker.playCaps(scope.Viewer, v.protocol, scope.Device, scope.Caps)
+}
+
+func (v *versionHandles) IssueProjectedVersions(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, releases []string) (map[string]string, error) {
 	if scope.Protocol != v.protocol || scope.Viewer == nil || scope.Device.ID == "" || len(scope.Device.ID) > 512 || item == 0 || len(releases) == 0 || len(releases) > 128 {
 		return nil, core.ErrNotFound
+	}
+	if frontend.QuietIdentity(ctx) && (v.protocol == "jellyfin" || v.protocol == "emby") {
+		// A quiet menu still needs admission preview (including remote access,
+		// bedtime and title visibility). Its sources have already been ranked
+		// with VersionMenuCaps. Play will check the selected source again.
+		if _, _, err := v.authorizeVersionParent(core.WithLocalResponse(ctx), scope, item); err != nil {
+			return nil, err
+		}
 	}
 	week := versionWeek(v.broker.deps.Now())
 	out := make(map[string]string, len(releases))
@@ -257,7 +269,17 @@ func (v *versionHandles) ResolveListed(ctx context.Context, scope frontend.Versi
 	if err != nil {
 		return frontend.VersionTarget{}, err
 	}
-	return v.resolveListedClaims(ctx, scope, handle, claims)
+	target, err := v.resolveListedClaims(ctx, scope, handle, claims)
+	// A partial menu can expire while its page is still open. As for a
+	// stored handle, check the full ID against this authorized title only.
+	if scope.Playback && errors.Is(err, core.ErrNotFound) && v.db != nil && !v.broker.isKindKey(item) {
+		if release, e := v.publishedVersion(ctx, scope, handle, claims); e != nil {
+			return frontend.VersionTarget{}, e
+		} else if release != "" {
+			return frontend.VersionTarget{Item: item, Release: release}, nil
+		}
+	}
+	return target, err
 }
 
 func (v *versionHandles) resolveListedClaims(ctx context.Context, scope frontend.VersionScope, handle string, claims versionClaims) (frontend.VersionTarget, error) {
@@ -425,6 +447,20 @@ func (v *versionHandles) LookupStoredVersion(ctx context.Context, scope frontend
 		err = frontend.ErrVersionNotStored
 	}
 	return frontend.VersionTarget{Item: item, Release: release}, err
+}
+
+func (v *versionHandles) OfflineReceiptSelector(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, handle string) (string, error) {
+	if scope.Protocol != v.protocol || scope.Viewer == nil || scope.Device.ID == "" || len(scope.Device.ID) > 512 {
+		return "", core.ErrNotFound
+	}
+	claims, err := v.liveVersionClaims(ctx, v.db, normalizeVersionHandle(handle), item)
+	if err != nil {
+		return "", err
+	}
+	if claims.release == "" {
+		return "", core.ErrNotFound
+	}
+	return claims.release, nil
 }
 
 // ResolveOfflineVersion resolves an issued or listed ID against this title's
@@ -725,8 +761,8 @@ func (v *versionHandles) MatchSession(ctx context.Context, scope frontend.Versio
 		}
 	}
 	ps, ok := v.broker.deps.Playback.Session(s.playID)
-	// An Auto entry may already have failed over to another release.
-	if !ok || ps == nil || ps.Resolution == nil || (ps.Resolution.Release.ID != s.exactRelease && !s.autoRelease) {
+	// Playback may have gone on with another release, unless the source was promised.
+	if !ok || ps == nil || ps.Resolution == nil || (ps.Resolution.Release.ID != s.exactRelease && !s.autoRelease && s.sourcePinned) {
 		return core.ErrNotAvailable
 	}
 	return nil

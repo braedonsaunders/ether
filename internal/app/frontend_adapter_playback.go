@@ -30,7 +30,7 @@ func (a *App) trackRawAdapterTicket(ctx context.Context, viewer *core.Viewer, gr
 	if err != nil || ref.Plugin() != grant.Adapter {
 		return nil
 	}
-	item, _, err := a.pluginsRT.pluginitems.GetByRef(ctx, ref)
+	item, class, pluginName, err := a.pluginsRT.pluginitems.ActivityItem(ctx, ref)
 	if err != nil {
 		return nil
 	}
@@ -45,8 +45,9 @@ func (a *App) trackRawAdapterTicket(ctx context.Context, viewer *core.Viewer, gr
 	if duration <= 0 && media.StoredMedia != nil && !media.StoredMedia.Estimated {
 		duration = media.StoredMedia.Duration
 	}
-	title := &core.Title{Key: item.Key, Title: item.Title}
+	title := &core.Title{Key: item.Key, Title: item.Title, MediaClass: class}
 	caps := adapterTicketCaps(grant.Adapter, client, grant.DeviceName)
+	caps.PluginName = pluginName
 	return func() *frontendadapter.RawTicketDelivery {
 		write, done := a.playback.TrackRawAdapterDelivery(viewer, title, caps, duration)
 		if write == nil {

@@ -13,6 +13,7 @@ import (
 
 const (
 	startupCandidateIdle    = 4 * time.Second
+	startupFirstByte        = 3 * time.Second // for a picked copy, once it is open
 	startupCandidateLimit   = 12 * time.Second
 	startupSelectionTimeout = 18 * time.Second
 )
@@ -23,16 +24,123 @@ func (m *Manager) startupContext(ctx context.Context, caps core.ClientCaps, fore
 	}
 	ctx, cancelAll := context.WithTimeoutCause(ctx, m.opts.PrepareTimeout, core.ErrPlaybackSourceTimeout)
 	arrival := new(startupArrival)
-	ctx = context.WithValue(core.WithLocalStartupWait(ctx), startupArrivalKey{}, arrival)
+	ctx = context.WithValue(core.WithLocalStartupWait(arrival.watch(ctx)), startupArrivalKey{}, arrival)
 	ctx, cancel := core.WithLocalStartupTimeoutUnless(ctx, min(m.opts.PrepareTimeout, startupSelectionTimeout), core.ErrPlaybackSourceTimeout, arrival.until)
 	return ctx, func() { cancel(); cancelAll() }
 }
 
+// waitSourceRest waits once, at the end of a Play that found nothing, for an account
+// that only rests: copies that hang bring it there, and then it refuses the good one
+// too. A rest that leaves no time to open a copy is not waited for.
+func (m *Manager) waitSourceRest(ctx context.Context, s *session, started time.Time, err error) bool {
+	if m.deps.WaitSourceRest == nil || s.exact || !core.ExplicitPlay(ctx) || !boundedStartup(ctx, s.caps) || ctx.Err() != nil ||
+		!errors.Is(err, core.ErrNotAvailable) && !errors.Is(err, core.ErrSourceUnavailable) && !errors.Is(err, core.ErrMoreCandidates) {
+		return false
+	}
+	ctx, cancel := context.WithDeadline(ctx, started.Add(startupSelectionTimeout-startupCandidateIdle))
+	defer cancel()
+	begun := time.Now()
+	if !m.deps.WaitSourceRest(ctx) {
+		return false
+	}
+	m.log.InfoContext(ctx, "an account rested while Play looked for a copy; looking once more", "session", s.id, "waited", time.Since(begun), "err", err)
+	return true
+}
+
 // startupArrival is when a Play last received something of any copy. While a
 // copy still arrives, the Play that somebody waits for goes on.
-type startupArrival struct{ last atomic.Int64 }
+type startupArrival struct {
+	last   atomic.Int64
+	opened atomic.Int64 // when a copy last opened, before a byte of it came
+	began  atomic.Int64 // when the copy that is being opened was chosen, 0 before
+	quiet  atomic.Int64 // the same for the first of the copies that sent nothing in a row
+	read   atomic.Bool  // that copy has been read; what is left does not depend on it
+	gaveUp atomic.Bool  // one of the copies since quiet was given up, for it sent nothing
+	files  core.LocalFileWatch
+}
 
-type startupArrivalKey struct{}
+func (a *startupArrival) note(int) { a.last.Store(time.Now().UnixNano()) }
+
+type (
+	startupArrivalKey struct{}
+	startupOpenedKey  struct{}
+)
+
+// watch lets the work under the returned context tell a what opens.
+func (a *startupArrival) watch(ctx context.Context) context.Context {
+	return context.WithValue(core.WithLocalFileWatch(ctx, &a.files), startupOpenedKey{}, a)
+}
+
+// coming reports that a copy still gets somewhere. A debrid service that has just handed
+// out the link has sent nothing of the file yet: that counts like a received byte.
+func (a *startupArrival) coming(now time.Time) bool {
+	opened := a.opened.Load()
+	return a.read.Load() || now.Before(a.until()) || opened != 0 && now.Before(time.Unix(0, opened).Add(startupFirstByte))
+}
+
+// nothingRead reports that no copy sent a byte lately and no own file waits for its disk.
+// One that only opened counts as silent: what depends on it opens another copy beside it
+// and ends none.
+func (a *startupArrival) nothingRead(now time.Time) bool {
+	return !a.read.Load() && !now.Before(a.until()) && !a.files.Pending()
+}
+
+// chose notes that a copy is about to be opened.
+func (a *startupArrival) chose(now time.Time) {
+	a.read.Store(false)
+	a.began.Store(now.UnixNano())
+	if quiet := a.quiet.Load(); quiet == 0 || a.last.Load() > quiet || a.opened.Load() > quiet && !a.gaveUp.Load() {
+		a.quiet.Store(now.UnixNano())
+		a.gaveUp.Store(false)
+	}
+}
+
+// silent reports that nothing has come since the time in from for as long as a Play
+// waits for one copy.
+func (a *startupArrival) silent(from *atomic.Int64, now time.Time, patience time.Duration) bool {
+	began := from.Load()
+	return began != 0 && now.Sub(time.Unix(0, began)) >= patience && !a.coming(now) && !a.files.Pending()
+}
+
+// whileComing ends the returned context once the copies since the time in from are silent.
+// settled stops the watch and leaves the context to what opened under it.
+func (a *startupArrival) whileComing(ctx context.Context, from *atomic.Int64) (watched context.Context, cancel context.CancelFunc, settled func()) {
+	ctx, cancel = context.WithCancel(context.WithValue(ctx, startupReadKey{}, a))
+	open := make(chan struct{})
+	go func() {
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
+		// Who waits for the copies in a row does not wait for the next one after the first
+		// was given up, though that one may just have been opened.
+		given := func() bool { return from == &a.quiet && a.gaveUp.Load() && a.nothingRead(time.Now()) }
+		for !a.silent(from, time.Now(), startupCandidateIdle) && !given() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-open:
+				return
+			case <-tick.C:
+			}
+		}
+		cancel()
+	}()
+	return ctx, cancel, sync.OnceFunc(func() { close(open) })
+}
+
+type startupReadKey struct{}
+
+// noteSourceRead says that a copy whose silence would end its open has been read.
+func noteSourceRead(ctx context.Context) {
+	if a, ok := ctx.Value(startupReadKey{}).(*startupArrival); ok {
+		a.read.Store(true)
+	}
+}
+
+func noteSourceOpened(ctx context.Context) {
+	if a, ok := ctx.Value(startupOpenedKey{}).(*startupArrival); ok {
+		a.opened.Store(time.Now().UnixNano())
+	}
+}
 
 // startupArriving reports that a copy still arrives for the Play of ctx.
 func startupArriving(ctx context.Context) bool {
@@ -55,14 +163,12 @@ func boundedStartup(ctx context.Context, caps core.ClientCaps) bool {
 var (
 	errStartupStalled = errors.New("playback candidate stalled")
 	errStartupCeiling = errors.New("playback candidate reached its time limit")
-	// errStartupArriving is a copy that ran out of time while it still arrived.
-	// Nothing is known against it.
-	errStartupArriving = fmt.Errorf("the copy still arrived: %w", core.ErrPlaybackSourceTimeout)
 )
 
 type startupAttemptKey struct{}
 type startupProbeOnlyKey struct{}
 type playHealthBudgetKey struct{}
+type raceDeliversKey struct{}
 
 func hasPlayHealthBudget(ctx context.Context) bool {
 	ok, _ := ctx.Value(playHealthBudgetKey{}).(bool)
@@ -75,6 +181,7 @@ func withPlayHealthBudget(ctx context.Context) context.Context {
 
 type startupAttempt struct {
 	arrival  *startupArrival
+	delivers *atomic.Bool // of its race: this copy has sent something
 	mu       sync.Mutex
 	arrived  time.Time
 	last     time.Time
@@ -108,8 +215,11 @@ func (a *startupAttempt) advance(ctx context.Context, received, read int) {
 		a.read += int64(read)
 		if received > 0 {
 			a.arrived = a.last
+			if a.delivers != nil {
+				a.delivers.Store(true)
+			}
 			if a.arrival != nil {
-				a.arrival.last.Store(a.last.UnixNano())
+				a.arrival.note(received)
 			}
 		}
 	}
@@ -122,9 +232,11 @@ func (a *startupAttempt) arriving() bool {
 	return time.Since(a.arrived) < startupCandidateIdle
 }
 
-func startupAttemptContext(parent context.Context) (context.Context, *startupAttempt, context.CancelFunc) {
-	a := &startupAttempt{last: time.Now(), phase: "open"}
+// startupAttemptContext bounds one copy. waited is how long it sent nothing before.
+func startupAttemptContext(parent context.Context, waited time.Duration) (context.Context, *startupAttempt, context.CancelFunc) {
+	a := &startupAttempt{last: time.Now().Add(-waited), phase: "open"}
 	a.arrival, _ = parent.Value(startupArrivalKey{}).(*startupArrival)
+	a.delivers, _ = parent.Value(raceDeliversKey{}).(*atomic.Bool)
 	a.diskWait, _ = core.LocalStartupWaitTime(parent)
 	hard, cancelHard := core.WithLocalStartupTimeout(parent, startupCandidateLimit, errStartupCeiling)
 	lead, _ := parent.Value(startupLeadKey{}).(*startupLead)
@@ -139,7 +251,7 @@ func startupAttemptContext(parent context.Context) (context.Context, *startupAtt
 	}
 	var timer *time.Timer
 	a.mu.Lock()
-	timer = time.AfterFunc(startupCandidateIdle, func() {
+	timer = time.AfterFunc(startupCandidateIdle-waited, func() {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if attempt.Err() != nil {
@@ -158,6 +270,7 @@ func startupAttemptContext(parent context.Context) (context.Context, *startupAtt
 	})
 	a.mu.Unlock()
 	progress := &core.SourceProgress{
+		Answered: func() { a.advance(attempt, 0, 0) },
 		Received: func(n int) { a.advance(attempt, n, 0) },
 		Read:     func(n int) { a.advance(attempt, 0, n) },
 	}
@@ -222,7 +335,7 @@ func (m *Manager) openInitialGeneration(ctx context.Context, s *session, res *co
 		ctx = context.WithValue(ctx, startupProbeOnlyKey{}, true)
 		return m.openGenerationRetryDatabase(ctx, s, res, fallback, cached)
 	}
-	attempt, progress, cancel := startupAttemptContext(ctx)
+	attempt, progress, cancel := startupAttemptContext(ctx, res.SilentFor)
 	defer cancel()
 	g, err := m.openGenerationRetryDatabase(attempt, s, res, fallback, cached)
 	return m.finishStartupAttempt(attempt, progress, s, res, g, err)
@@ -241,7 +354,7 @@ func (m *Manager) finishStartupAttempt(attempt context.Context, progress *startu
 	}
 	m.noteSlowStartupSource(attempt, s, res, timedOut)
 	if timedOut.arriving {
-		return nil, errStartupArriving
+		return nil, core.ErrPlaybackSourceArriving
 	}
 	return nil, core.ErrPlaybackSourceTimeout
 }

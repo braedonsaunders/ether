@@ -63,20 +63,18 @@ type resolvePass struct {
 	reportsSearch     bool
 
 	// Releases to skip, and the kind of request this is.
-	exclusions         core.ReleaseExclusions
-	hasExclude         bool
-	hasFailoverExclude bool
-	exclude            map[string]bool
-	skipIDs            map[string]bool // exclude and the releases set aside as slow
-	streamOnly         bool            // the More versions selector
-	warming            bool            // a warm-up, not a viewer
-	warmKey            warmPickKey
-	shareWarmPick      bool
-	preferLocal        bool
-	localTried         bool // tryLocalFile ran before the cached copies
-	hdrAuto            bool
-	threeD             string
-	requiredLanguage   string
+	exclusions       core.ReleaseExclusions
+	hasExclude       bool
+	exclude          map[string]bool
+	streamOnly       bool // the More versions selector
+	warming          bool // a warm-up, not a viewer
+	warmKey          warmPickKey
+	shareWarmPick    bool
+	preferLocal      bool
+	localTried       bool // tryLocalFile ran before the cached copies
+	hdrAuto          bool
+	threeD           string
+	requiredLanguage string
 
 	// Choices made before this request. nil when there is none that applies.
 	pin          *Pin
@@ -94,6 +92,7 @@ type resolvePass struct {
 	localFiles         []core.Release
 	waitForLocal       bool // a local file's check has not finished
 	library            []core.Release
+	held               []core.Release   // cached copies that wait for discovery
 	retryLibrary       bool             // the kept release that fit did not play
 	forgotten          bool             // this title's cached search was discarded
 	prepared           *core.Resolution // verified by an earlier request
@@ -195,6 +194,7 @@ var resolvePassStages = [...]func(*resolvePass) passAnswer{
 	(*resolvePass).decideFreshness,
 	(*resolvePass).searchIndexers,
 	(*resolvePass).mergeResults,
+	(*resolvePass).tryPreparedAhead,
 	(*resolvePass).rankResults,
 	(*resolvePass).followTail,
 	(*resolvePass).trySavedChoices,
@@ -202,6 +202,7 @@ var resolvePassStages = [...]func(*resolvePass) passAnswer{
 	(*resolvePass).rescueEmptySlate,
 	(*resolvePass).settleEmptySlate,
 	(*resolvePass).orderCandidates,
+	(*resolvePass).aimPreparation,
 	(*resolvePass).tryPreferred,
 	(*resolvePass).prepareCandidates,
 	(*resolvePass).tryOptimisticStart,

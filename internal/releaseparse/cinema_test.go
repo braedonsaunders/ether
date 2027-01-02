@@ -14,6 +14,9 @@ func TestNamesCinema(t *testing.T) {
 		"Paper.Harbour.TS.1080p.WEB-DL":                  true,
 		"Paper.Harbour.2030.HD-TS.1080p.WEB.h264-GRP":    true,
 		"Paper.Harbour.2030.HQ.CAM.WEB-DL":               true,
+		"Paper.Harbour.CAM2DVD.x264-GRP":                 true,
+		"Paper.Harbour.TS2DVD.DVDRip.x264-GRP":           true,
+		"Paper.Harbour.TC2DVD-GRP":                       true,
 		"Paper.Harbour.2030.WEB-DL.1080p.SCREENER-GRP":   true,
 		"Paper.Harbour.2030.R5.WEB-DL-GRP":               true,
 		"Paper.Harbour.2030.1080p.WEB-DL.MD.x264-GRP":    true, // as Parse has it

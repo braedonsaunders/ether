@@ -11,7 +11,8 @@ function wholeNumber(raw: string): number | undefined {
 
 /**
  * How gently Ether uses the provider: how many connections it may hold, how
- * far apart new streams start and how many may start in an hour. Strict
+ * soon after one stream ends the next may start and how many may start in an
+ * hour. Strict
  * providers flag accounts that open many streams at once or in quick
  * succession; these keep every viewer inside what the account is sold for.
  */
@@ -93,11 +94,15 @@ export function SourceLimits({
         hint={
           gapChoice === "auto"
             ? t(
-                "Automatic waits 2 seconds between new streams when your provider limits connections, so flicking through channels never looks like a scan.",
+                "Automatic waits only when your provider limits connections and all of them are in use: the next stream starts a second after one has ended.",
               )
             : gapChoice === "off"
-              ? t("New streams start straight away. Only for providers without limits.")
-              : t("A channel change may take a moment longer to start.")
+              ? t(
+                  "New streams start straight away, even on a connection that has only just become free.",
+                )
+              : t(
+                  "When all connections are in use, the next stream starts this long after one has ended.",
+                )
         }
       >
         <Segmented

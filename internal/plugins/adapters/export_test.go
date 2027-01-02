@@ -25,6 +25,14 @@ func SetFirstOpenWait(d time.Duration) (restore func()) {
 	return func() { firstOpenWait = prev }
 }
 
+// SetRelatedNow overrides the related-items memo clock for tests and
+// returns a function that restores the previous clock.
+func SetRelatedNow(now func() time.Time) (restore func()) {
+	prev := relatedNow
+	relatedNow = now
+	return func() { relatedNow = prev }
+}
+
 // SetExpansionErrorCooldown overrides the failed-expansion cooldown for tests
 // and returns a function that restores the previous value.
 func SetExpansionErrorCooldown(d time.Duration) (restore func()) {

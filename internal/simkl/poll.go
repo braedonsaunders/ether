@@ -5,6 +5,8 @@ import (
 	"errors"
 	"log/slog"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/rowset"
 )
 
 // At most 24 activity checks per viewer per day, out of the 500 requests
@@ -51,18 +53,5 @@ func pollImports(ctx context.Context, s Service, enabled func() bool, log *slog.
 
 func (s Service) dueImports(ctx context.Context, now time.Time) ([]int64, error) {
 	ms := now.UnixMilli()
-	rows, err := s.Tokens.DB.QueryContext(ctx, `SELECT user_id FROM simkl_tokens WHERE client_id=? AND next_import<=? AND backoff_until<=? AND lease_until<? AND last_warning<>'auth_revoked' ORDER BY next_import,user_id`, s.Auth.ClientID, ms, ms, ms)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var users []int64
-	for rows.Next() {
-		var user int64
-		if err := rows.Scan(&user); err != nil {
-			return nil, err
-		}
-		users = append(users, user)
-	}
-	return users, rows.Err()
+	return rowset.Values[int64](s.Tokens.DB.QueryContext(ctx, `SELECT user_id FROM simkl_tokens WHERE client_id=? AND next_import<=? AND backoff_until<=? AND lease_until<? AND last_warning<>'auth_revoked' ORDER BY next_import,user_id`, s.Auth.ClientID, ms, ms, ms))
 }

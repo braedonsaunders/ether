@@ -32,7 +32,6 @@ func TestVAAPIForced720pHDRFallback(t *testing.T) {
 				},
 				feat: testFeatures(),
 			}
-			st.feat.vaapiMeasured = true
 			st.feat.vaapiToneMap = func(key vaapiToneKey) vaapiToneMethod {
 				if key.encoder == tc.toneEncoder {
 					return vaapiToneVulkan

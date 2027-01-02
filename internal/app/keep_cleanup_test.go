@@ -441,7 +441,7 @@ func TestCleanupKnowsWhatKeepUses(t *testing.T) {
 
 // Before the tables are there nobody can tell what they would say.
 func TestCleanupWaitsForKeepsTables(t *testing.T) {
-	for _, version := range []int{18, keep.ImportStep, keep.CleanupStep} {
+	for _, version := range []int{keep.SchemaStep} {
 		a := &App{db: store.OpenTest(t)}
 		a.initKeep("")
 		if _, err := a.db.ExecContext(t.Context(), `UPDATE schema_migrations SET component='pending' WHERE component='keep' AND version=?`, version); err != nil {

@@ -789,6 +789,7 @@ func (s *Server) playlistItemRows(ctx context.Context, pr *Request, pl *frontend
 	ctx = s.withSeriesRows(ctx, pr.User, page)
 	ctx = s.withCachedPlexMeta(ctx, page)
 	ctx = s.host.WithReleaseSummaryPage(ctx, page, s.now())
+	ctx = s.withHubReleaseSetPage(ctx, pr, page)
 	ctx = s.withHubVersionPage(ctx, pr, page)
 	ctx = s.withOwnerArtworkPage(ctx, page)
 	s.sectionsForTitles(ctx, page)

@@ -34,6 +34,8 @@ export interface PMSMapping {
 
 export interface PMSStepAsideStatus {
   state: string;
+  /** Library items the running check has looked at, when known. */
+  checked?: number;
   movies: number;
   showsFull: number;
   showsPartial: number;

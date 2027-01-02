@@ -45,7 +45,9 @@ type fakeRunner struct {
 	starts        [][]string
 	procs         []*fakeProc
 	runFunc       func(ctx context.Context, cmd Command) error
-	segGate       chan struct{} // when set, an HLS run writes each segment only after a receive
+	empty         func(args []string) bool // such a run ends well and writes nothing
+	soundOnly     func(args []string) bool // such a run writes segments without a picture
+	segGate       chan struct{}            // when set, a run writes each segment or chunk only after a receive
 	startError    error
 	noPause       bool // processes cannot be suspended (Windows)
 
@@ -128,6 +130,17 @@ func hasArg(args []string, flag string) bool {
 }
 
 func (f *fakeRunner) Run(ctx context.Context, cmd Command) error {
+	if hasArg(cmd.Args, "level+error") { // a check of the card makes its two pictures unless told otherwise
+		progress := &bytes.Buffer{}
+		out := cmd.Stdout
+		cmd.Stdout = progress
+		defer func() {
+			if progress.Len() == 0 {
+				progress.WriteString("frame=2\nprogress=end\n")
+			}
+			_, _ = progress.WriteTo(out)
+		}()
+	}
 	f.mu.Lock()
 	f.runCalls = append(f.runCalls, cmd.Args)
 	rf := f.runFunc
@@ -241,6 +254,7 @@ func (f *fakeRunner) Start(cmd Command) (Process, error) {
 		kill:    make(chan struct{}),
 		resumed: make(chan struct{}),
 		args:    cmd.Args,
+		stderr:  cmd.Stderr,
 		noPause: f.noPause,
 		gate:    f.segGate,
 		last:    -1, // nothing written yet
@@ -269,7 +283,10 @@ func (f *fakeRunner) Start(cmd Command) (Process, error) {
 		f.emptyOnceDone = true
 		emptyAt = startNum
 	}
+	p.soundOnly = f.soundOnly != nil && f.soundOnly(cmd.Args)
 	switch {
+	case f.empty != nil && f.empty(cmd.Args):
+		close(p.done)
 	case strings.HasPrefix(cmd.Args[len(cmd.Args)-1], "tcp://"):
 		// Decoder command tests inspect the launch without reading raw
 		// media. Keep the fake process alive until the decoder closes.
@@ -316,11 +333,14 @@ func (f *fakeRunner) lastProc() *fakeProc {
 // fakeProc writes segments like ffmpeg's HLS muxer: each segment is
 // written to .tmp, renamed, then listed in the run playlist.
 type fakeProc struct {
-	args     []string
-	done     chan struct{}
-	kill     chan struct{}
-	killOnce sync.Once
-	err      error
+	args      []string
+	stderr    io.Writer
+	done      chan struct{}
+	kill      chan struct{}
+	killOnce  sync.Once
+	err       error
+	fate      error // how it ends when somebody else kills it
+	soundOnly bool
 
 	mu      sync.Mutex
 	paused  bool
@@ -333,8 +353,21 @@ type fakeProc struct {
 	gate    <-chan struct{}
 }
 
+func (p *fakeProc) frames(n int) int {
+	if p.soundOnly {
+		return 0
+	}
+	return n
+}
+
 func (p *fakeProc) Done() <-chan struct{} { return p.done }
-func (p *fakeProc) Err() error            { <-p.done; return p.err }
+func (p *fakeProc) Err() error {
+	<-p.done
+	if p.fate != nil {
+		return p.fate
+	}
+	return p.err
+}
 func (p *fakeProc) Stop() {
 	p.killOnce.Do(func() {
 		p.mu.Lock()
@@ -400,6 +433,26 @@ func (p *fakeProc) awaitResume() bool {
 	case <-p.kill:
 		return false
 	case <-resumed:
+		return true
+	}
+}
+
+// awaitTurn blocks until the next segment or chunk is due: at the gate, if
+// there is one, and for the delay. It reports false when the process is killed.
+func (p *fakeProc) awaitTurn(delay time.Duration) bool {
+	if p.gate != nil {
+		select {
+		case <-p.kill:
+			p.err = errors.New("signal: killed")
+			return false
+		case <-p.gate:
+		}
+	}
+	select {
+	case <-p.kill:
+		p.err = errors.New("signal: killed")
+		return false
+	case <-time.After(delay):
 		return true
 	}
 }
@@ -519,19 +572,8 @@ func (p *fakeProc) simulate(cmd Command, delay time.Duration, lastSeg, failAfter
 			p.err = errors.New("signal: killed")
 			return
 		}
-		if p.gate != nil {
-			select {
-			case <-p.kill:
-				p.err = errors.New("signal: killed")
-				return
-			case <-p.gate:
-			}
-		}
-		select {
-		case <-p.kill:
-			p.err = errors.New("signal: killed")
+		if !p.awaitTurn(delay) {
 			return
-		case <-time.After(delay):
 		}
 		name := fmt.Sprintf(pattern, n)
 		body := []byte(fmt.Sprintf("segment %d args-ss=%s input=%s", n, argValue(args, "-ss"), argValue(args, "-i")))
@@ -549,7 +591,7 @@ func (p *fakeProc) simulate(cmd Command, delay time.Duration, lastSeg, failAfter
 		p.last = n
 		p.mu.Unlock()
 		if cmd.Stdout != nil {
-			fmt.Fprintf(cmd.Stdout, "frame=%d\nout_time_us=%d\nspeed=4.0x\nprogress=continue\n", n*96, n*4000000)
+			fmt.Fprintf(cmd.Stdout, "frame=%d\nout_time_us=%d\nspeed=4.0x\nprogress=continue\n", p.frames(n*96), n*4000000)
 		}
 	}
 }
@@ -647,11 +689,8 @@ func (p *fakeProc) simulateChunks(cmd Command, delay, gop, end, audioEnd time.Du
 			p.err = errors.New("signal: killed")
 			return
 		}
-		select {
-		case <-p.kill:
-			p.err = errors.New("signal: killed")
+		if !p.awaitTurn(delay) {
 			return
-		case <-time.After(delay):
 		}
 		d := gop
 		if end > 0 && t+d > end {
@@ -682,7 +721,7 @@ func (p *fakeProc) simulateChunks(cmd Command, delay, gop, end, audioEnd time.Du
 		p.last = int(t / fakeChunkSeg)
 		p.mu.Unlock()
 		if cmd.Stdout != nil {
-			fmt.Fprintf(cmd.Stdout, "frame=%d\nout_time_us=%d\nspeed=4.0x\nprogress=continue\n", n*96, t.Microseconds())
+			fmt.Fprintf(cmd.Stdout, "frame=%d\nout_time_us=%d\nspeed=4.0x\nprogress=continue\n", p.frames(n*96), t.Microseconds())
 		}
 		t += d
 	}
@@ -801,11 +840,8 @@ func (p *fakeProc) simulateDASH(cmd Command, delay, end time.Duration, hold bool
 			p.err = errors.New("signal: killed")
 			return
 		}
-		select {
-		case <-p.kill:
-			p.err = errors.New("signal: killed")
+		if !p.awaitTurn(delay) {
 			return
-		case <-time.After(delay):
 		}
 		for rep, k := range kinds {
 			payload := []byte(fmt.Sprintf("[rep=%d chunk=%d t=%.3f ss=%s input=%s]", rep, n, t, argValue(args, "-ss"), argValue(args, "-i")))
@@ -821,7 +857,7 @@ func (p *fakeProc) simulateDASH(cmd Command, delay, end time.Duration, hold bool
 			}
 		}
 		if cmd.Stdout != nil {
-			fmt.Fprintf(cmd.Stdout, "frame=%d\nout_time_us=%d\nspeed=4.0x\nprogress=continue\n", n*24, int64(t*1e6))
+			fmt.Fprintf(cmd.Stdout, "frame=%d\nout_time_us=%d\nspeed=4.0x\nprogress=continue\n", p.frames(n*24), int64(t*1e6))
 		}
 	}
 }

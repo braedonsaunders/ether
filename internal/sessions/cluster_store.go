@@ -18,9 +18,10 @@ const externalSessionIdle = 2 * time.Minute
 // clusterStore uses historical table names with protocol-neutral content.
 // Broker rows store protocol-neutral facts; native Plex rows are separate.
 type clusterStore struct {
-	db     *sql.DB
-	node   string
-	policy func(frontend.Protocol) core.SessionPolicy
+	transferable bool
+	db           *sql.DB
+	node         string
+	policy       func(frontend.Protocol) core.SessionPolicy
 }
 
 // clusterEntry contains only the non-secret facts remote session readers need.
@@ -263,10 +264,17 @@ func (c clusterStore) updateSource(ctx context.Context, s frontend.Session, sour
 
 // cleanup leaves native Plex tracker snapshots to the protocol adapter.
 func (c clusterStore) cleanup(ctx context.Context) error {
-	if _, err := c.db.ExecContext(ctx, `DELETE FROM plex_sessions WHERE node_id=? AND broker_managed=1`, c.node); err != nil {
+	query := `DELETE FROM plex_sessions WHERE node_id=? AND broker_managed=1`
+	external := `UPDATE plex_sessions SET active=0 WHERE node_id=? AND broker_managed=0 AND surface IS NOT NULL AND active=1`
+	if c.transferable {
+		guard := ` AND NOT EXISTS(SELECT 1 FROM clusterplayback_plays p WHERE (p.session=plex_sessions.id OR p.alias=plex_sessions.id) AND p.viewer=plex_sessions.user_id AND p.stopped=0 AND p.expires>` + store.ClockMillisSQL(store.Postgres) + `)`
+		query += guard
+		external += guard
+	}
+	if _, err := c.db.ExecContext(ctx, query, c.node); err != nil {
 		return err
 	}
-	_, err := c.db.ExecContext(ctx, `UPDATE plex_sessions SET active=0 WHERE node_id=? AND broker_managed=0 AND surface IS NOT NULL AND active=1`, c.node)
+	_, err := c.db.ExecContext(ctx, external, c.node)
 	return err
 }
 
@@ -346,21 +354,22 @@ type remoteSession struct {
 	session  frontend.Session
 	node     string
 	sourceID string
+	sequence string
 }
 
 func (c clusterStore) list(ctx context.Context, cutoff time.Time, live map[string]bool) ([]remoteSession, error) {
-	rows, err := c.db.QueryContext(ctx, `SELECT node_id,user_id,data,protocol,device_data,static_read FROM plex_sessions WHERE node_id<>? AND protocol IS NOT NULL AND active IN (1,2,3) AND updated_at>=?`, c.node, cutoff.UnixMilli())
+	rows, err := c.db.QueryContext(ctx, `SELECT node_id,user_id,data,protocol,device_data,static_read,COALESCE(report_sequence,'') FROM plex_sessions WHERE node_id<>? AND protocol IS NOT NULL AND active IN (1,2,3) AND updated_at>=?`, c.node, cutoff.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []remoteSession
 	for rows.Next() {
-		var node, data, protocol string
+		var node, data, protocol, sequence string
 		var device sql.NullString
 		var viewer int64
 		var staticRead int
-		if err := rows.Scan(&node, &viewer, &data, &protocol, &device, &staticRead); err != nil {
+		if err := rows.Scan(&node, &viewer, &data, &protocol, &device, &staticRead, &sequence); err != nil {
 			return nil, err
 		}
 		if live != nil && !live[node] {
@@ -376,7 +385,7 @@ func (c clusterStore) list(ctx context.Context, cutoff time.Time, live map[strin
 		if e.MultiviewGroup != "" {
 			sess.Multiview = &frontend.MultiviewTarget{GroupID: e.MultiviewGroup, Tile: e.MultiviewTile}
 		}
-		out = append(out, remoteSession{node: node, sourceID: e.SourceID, session: sess})
+		out = append(out, remoteSession{node: node, sourceID: e.SourceID, session: sess, sequence: sequence})
 	}
 	return out, rows.Err()
 }

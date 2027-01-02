@@ -16,7 +16,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/braedonsaunders/ether/internal/blobcache"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -170,36 +169,14 @@ func (s *surfaceClientLaunch) Launch(ctx context.Context, viewer *frontend.Viewe
 
 // resolveLaunchProblem accepts only bounded, viewer-facing resolver errors.
 func resolveLaunchProblem(resp plugins.Response) (string, string) {
-	if resp.Status < 400 || resp.Status >= 500 || len(resp.Body) > 16<<10 {
+	if resp.Status < 400 || resp.Status >= 500 {
 		return "", ""
 	}
-	var problem struct {
-		Error struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(resp.Body, &problem) != nil || !launchErrorCode.MatchString(problem.Error.Code) {
+	problem := core.ParseResolverProblem(resp.Body)
+	if !launchErrorCode.MatchString(problem.Code) {
 		return "", ""
 	}
-	message := strings.Join(strings.Fields(strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) {
-			return ' '
-		}
-		if !unicode.IsPrint(r) {
-			return -1
-		}
-		return r
-	}, problem.Error.Message)), " ")
-	const maxMessageRunes = 512
-	runes := []rune(message)
-	if len(runes) > maxMessageRunes {
-		message = string(runes[:maxMessageRunes])
-	}
-	if message == "" {
-		return "", ""
-	}
-	return problem.Error.Code, message
+	return problem.Code, problem.Message
 }
 
 type readSeekBuffer struct{ *bytes.Reader }

@@ -35,6 +35,7 @@ type Sources struct {
 	RemovalStarted  func(context.Context, string, string, string) (bool, error)
 	InstallID       string
 	Download        func() bool
+	On              func() bool // the owner's switch for Keep, asked again right before a request leaves; nil is on
 	Store           *keep.Store
 	Vault           vault.Store
 	StoredPrivate   func(ctx context.Context, hash, releaseID string) (bool, error) // debrid.Service.StoredPrivate
@@ -59,6 +60,10 @@ type Sources struct {
 	// both it only searches.
 	RankHeld func(context.Context, *core.Title, string, []core.Release) ([]core.Release, error)
 	Episodes func(context.Context, core.RatingKey) ([]core.RatingKey, error)
+	// EpisodeTitles rebuilds the bounded list of a series' other episode
+	// titles for a stored dubbed target (a choice keeps only TitleLanguages):
+	// resolver.EpisodeTitlesForKeep. Nil keeps the strict file check.
+	EpisodeTitles func(context.Context, *core.Title) []string
 	// Stories, for the same, are the stored episodes at these keys now
 	// (keep.Catalogue).
 	Stories func(context.Context, []core.RatingKey) (map[core.RatingKey]keep.CatalogueStory, error)
@@ -773,7 +778,7 @@ func (p *pass) match(ctx context.Context, search searcher, t *core.Title, profil
 		if season {
 			rows = prior.itself(rows)
 		}
-		rows, prior = prior.exact(rows)
+		rows, prior = prior.exact(rows, p.episodeTitles(ctx, t, prior.target()))
 		// Every exit says whether the release is private now (Run, resolve).
 		defer func() { d.result.PickPrivate = prior.Private }()
 	}
@@ -1520,7 +1525,7 @@ func (r Resume) pick() Resume {
 // that changed since cannot move the file, and it is private when the pick
 // or any sighting says so. The returned record is r, private once any row
 // is (the flag is sticky).
-func (r Resume) exact(rows []core.Release) ([]core.Release, Resume) {
+func (r Resume) exact(rows []core.Release, target *core.ReleaseTarget) ([]core.Release, Resume) {
 	want, _ := keep.TargetKey(r.Target)
 	var out []core.Release
 	for _, row := range rows {
@@ -1531,10 +1536,36 @@ func (r Resume) exact(rows []core.Release) ([]core.Release, Resume) {
 		out = append(out, row)
 	}
 	for i := range out {
-		out[i].Target = r.target()
+		out[i].Target = nil
+		if target != nil {
+			t := *target
+			out[i].Target = &t
+		}
 		out[i].Private = r.Private
 	}
 	return out, r
+}
+
+// episodeTitles returns target with its bounded sibling episode-title list
+// rebuilt from the current catalogue when it is a dubbed one whose list was
+// left out of storage. An old target that still carries the list keeps it.
+// When no complete non-empty list can be rebuilt, TitleLanguages is cleared
+// too, so the strict file check applies: never accept with no exclusions.
+func (p *pass) episodeTitles(ctx context.Context, t *core.Title, target *core.ReleaseTarget) *core.ReleaseTarget {
+	if target == nil || len(target.TitleLanguages) == 0 || len(target.OtherEpisodeTitles) > 0 {
+		return target
+	}
+	var titles []string
+	if p.EpisodeTitles != nil && t != nil {
+		titles = p.EpisodeTitles(ctx, t)
+	}
+	out := *target
+	if len(titles) == 0 {
+		out.TitleLanguages = nil
+		return &out
+	}
+	out.OtherEpisodeTitles = slices.Clone(titles)
+	return &out
 }
 
 // itself makes the row of the offered release what was found or what the season's job

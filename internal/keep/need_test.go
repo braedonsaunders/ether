@@ -255,89 +255,6 @@ func TestNeedTransitions(t *testing.T) {
 	checkNeeds(t, fixedStore(dst))
 }
 
-// An upgrade from keep/17 seeds the warnings of the jobs it finds, and a
-// dump from before the column restores with them.
-func TestNeedUpgrade(t *testing.T) {
-	ctx := t.Context()
-	db := must(openOlder(ctx, 17))
-	defer db.Close()
-	s := fixedStore(db)
-	// Jobs as keep/17 stored them: the job reads need later columns.
-	job := func(k Keep, title core.RatingKey, status, outcome, park string, until int64) {
-		must(db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) VALUES(?,?) ON CONFLICT(keep_id,title_key) DO NOTHING`, k.ID, title))
-		must(db.ExecContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,outcome,park,wait_until,created_at,updated_at)
- VALUES(?,?,1,1,'add',?,?,?,?,0,0)`, k.ID, title, status, outcome, park, until))
-	}
-	a := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
-	job(a, a.TitleKey, "failed", "exhausted", "", 0)
-	b := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(2)}, owner))
-	job(b, b.TitleKey, "queued", "", "", 0)
-	job(b, b.TitleKey, "failed", "exhausted", "", 0)
-	must(db.ExecContext(ctx, `INSERT INTO keep_titles(title_key,scope,created_at,updated_at) VALUES(?,'show',0,0)`, core.ShowKey(2)))
-	show := must(s.Find(ctx, core.ShowKey(2), ScopeShow, AutoSlot))
-	job(show, core.EpisodeKey(2, 1, 1), "waiting", "waited-too-long", "evidence", Passive.UnixMilli())
-	var legacy bytes.Buffer
-	check(t, store.ExportLogical(ctx, db, &legacy))
-	if store.DialectOf(db) == store.Postgres {
-		// Drop the dump's prepared SELECT * before the column changes.
-		db.SetMaxIdleConns(0)
-		db.SetMaxIdleConns(2)
-	}
-	check(t, store.Migrate(ctx, db))
-	checkNeeds(t, s)
-	// checkNeeds saw the show's episode stored; only the film lists.
-	if len(must(s.AttentionPage(ctx, 0, 0, 10, Evidence{}))) != 1 {
-		t.Fatal("seed missed a warning")
-	}
-	dst := store.OpenTest(t)
-	check(t, store.ImportLogical(ctx, dst, &legacy))
-	checkNeeds(t, fixedStore(dst))
-}
-
-// Before keep/18 and keep/19 writes leave job_need alone and the seed fills
-// it later; before keep/20 and the seed the attention reads refuse.
-func TestNeedPending(t *testing.T) {
-	s, db, _ := newTestStore(t)
-	ctx := t.Context()
-	hide := func(component string, version int, hidden bool) {
-		from, to := component, "pending"
-		if !hidden {
-			from, to = to, from
-		}
-		must(db.ExecContext(ctx, `UPDATE schema_migrations SET component=? WHERE component=? AND version=?`, to, from, version))
-	}
-	k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
-	hide("keep", 18, true)
-	must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Status: JobFailed, Outcome: JobExhausted}))
-	var need string
-	check(t, db.QueryRowContext(ctx, `SELECT job_need FROM keep_bindings WHERE keep_id=?`, k.ID).Scan(&need))
-	if need != "" {
-		t.Fatalf("written before the job index: %q", need)
-	}
-	hide("keep", 18, false)
-	for _, step := range []struct {
-		component string
-		version   int
-	}{{"keep", 20}, {needSeed, 1}} {
-		hide(step.component, step.version, true)
-		if _, _, err := s.Attention(ctx); !errors.Is(err, ErrPending) {
-			t.Errorf("attention before %s/%d: %v", step.component, step.version, err)
-		}
-		if _, err := s.AttentionPage(ctx, 0, 0, 1, Evidence{}); !errors.Is(err, ErrPending) {
-			t.Errorf("attention page before %s/%d: %v", step.component, step.version, err)
-		}
-		hide(step.component, step.version, false)
-	}
-	tx := must(db.BeginTx(ctx, nil))
-	defer tx.Rollback()
-	seed := seedNeeds(store.DialectOf(db))
-	for cursor, done := "", false; !done; {
-		cursor, done = must3(seed(ctx, tx, cursor))
-	}
-	check(t, tx.Commit())
-	checkNeeds(t, s)
-}
-
 // A server of an earlier version writes jobs without their warnings. During a
 // rolling upgrade it can do so behind the seed's cursor, ahead of it, and
 // after the seed ended; a job it changed may have gained a warning or lost
@@ -406,8 +323,6 @@ func TestNeedAfterAnEarlierServer(t *testing.T) {
 	}
 	checkNeeds(t, s)
 }
-
-func TestNeedIndex(t *testing.T) { checkIndexAfterListening(t, 20, "keep_bindings_attention") }
 
 func TestNeedPlans(t *testing.T) {
 	s, db, _ := newTestStore(t)

@@ -39,16 +39,6 @@ func WithStoreActions(actions ActionRegistry) StoreOption {
 	return func(s *SQLStore) { s.actions = actions }
 }
 
-// WithStoreOnChange registers a callback invoked after a flow definition is
-// saved, deleted, or enabled/disabled.
-func WithStoreOnChange(fn func(flowID string)) StoreOption {
-	return func(s *SQLStore) {
-		if fn != nil {
-			s.onChanges = append(s.onChanges, fn)
-		}
-	}
-}
-
 // AddOnChange appends a callback invoked after a flow definition changes.
 func (s *SQLStore) AddOnChange(fn func(flowID string)) {
 	if fn == nil {

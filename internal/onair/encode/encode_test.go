@@ -55,7 +55,7 @@ func TestLongPluginMasterKeepsDeclaredDuration(t *testing.T) {
 	if err != nil {
 		t.Skip("ffprobe unavailable")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	still := image.NewRGBA(image.Rect(0, 0, 64, 36))
 	out := t.TempDir() + "/forecast.mp4"

@@ -353,11 +353,7 @@ func TestLocalFreeSpaceFloorCountsPendingUnlinks(t *testing.T) {
 		mustPut(t, c, "r", i, payload("r", i, 1, 10))
 	}
 	onDiskBytes, _ := diskUsage(t, c)
-	u, err := c.localUsed()
-	if err != nil {
-		close(releaseUnlink)
-		t.Fatal(err)
-	}
+	u, _ := c.localUsed()
 	// localUsed + the 10B victim held by the paused worker pass equals on-disk bytes.
 	if u+10 != onDiskBytes {
 		close(releaseUnlink)

@@ -30,7 +30,7 @@ func (s *Service) reclaimBroadcastCapacity(ctx context.Context, group string) {
 	go func() {
 		defer close(done)
 		defer s.broadcastReclaimMu.Unlock()
-		s.reclaimAbandonedBroadcastViewers(group)
+		s.reclaimAbandonedBroadcastViewers(ctx, group)
 		s.broadcasts.yieldIdleForCapacity(ctx, nil)
 	}()
 	select {
@@ -41,7 +41,10 @@ func (s *Service) reclaimBroadcastCapacity(ctx context.Context, group string) {
 
 // reclaimAbandonedBroadcastViewers claims stale viewer leases under the same
 // lock that records requests. Tuning sessions and in-flight media stay attached.
-func (s *Service) reclaimAbandonedBroadcastViewers(group string) bool {
+func (s *Service) reclaimAbandonedBroadcastViewers(ctx context.Context, group string) bool {
+	if wakingLive(ctx) {
+		return false
+	}
 	now := s.clockNow()
 	s.mu.Lock()
 	type abandoned struct {
@@ -56,28 +59,39 @@ func (s *Service) reclaimAbandonedBroadcastViewers(group string) bool {
 		// Live playback normally expires after 30 seconds. Use the existing
 		// 45-second direct-play window as extra grace on the admission path.
 		idle := min(now.Sub(ss.last), now.Sub(ss.lastControl))
-		if !ss.closed && ss.ready && ss.broadcast != nil && ss.activeReads.Load() == 0 &&
+		encodes := ss.broadcast != nil || ss.owned != nil && ss.owned.relay != nil && ss.paused.yielded.Load()
+		if ss.recorder == nil && !ss.closed && ss.ready && encodes && ss.activeReads.Load() == 0 &&
 			!ss.caps.Download && (group == "" || ss.caps.MultiviewGroup == group) &&
-			idle >= core.PlayingEvidenceWindowDirect && s.sessionLivenessLocked(ss, now).Expired {
+			(ss.signs.left.Load() != 0 || (idle >= core.PlayingEvidenceWindowDirect || ss.paused.yielded.Load()) && s.sessionLivenessLocked(ss, now).Expired) &&
+			s.takeLocked(ctx, id) != nil {
 			ss.closed = true
-			delete(s.sessions, id)
 			stale = append(stale, abandoned{ss, idle})
 		}
 		ss.mu.Unlock()
 	}
 	s.mu.Unlock()
-	for _, entry := range stale {
-		ss := entry.session
-		ss.cancelWork()
-		ss.mu.Lock()
-		s.sessionLog(ss).Info("reclaimed abandoned encoder session", "idle", entry.idle.Round(time.Second))
-		ss.releaseClosedLocked(s, true, false)
-		if s.o.SessionExpired != nil {
-			s.o.SessionExpired(ss.info.ID)
+	end := func() {
+		for _, entry := range stale {
+			s.endAbandoned(entry.session, entry.idle)
 		}
+	}
+	if pressOf(ctx) != nil {
+		patienceOf(ctx).ends(ctx, end)
+	} else {
+		end()
 	}
 	if len(stale) > 0 {
 		s.notifySessionsChanged()
 	}
 	return len(stale) > 0
+}
+
+func (s *Service) endAbandoned(ss *session, idle time.Duration) {
+	ss.cancelWork()
+	ss.mu.Lock()
+	s.sessionLog(ss).Info("reclaimed abandoned encoder session", "idle", idle.Round(time.Second))
+	ss.releaseClosedLocked(s, true, false)
+	if s.o.SessionExpired != nil {
+		s.o.SessionExpired(ss.info.ID)
+	}
 }

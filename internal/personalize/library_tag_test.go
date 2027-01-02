@@ -5,7 +5,34 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
+
+func TestCustomRowNamesKeepGeneratedValues(t *testing.T) {
+	for _, seed := range []string{"Die Hard", "Dune {library}"} {
+		row := core.HomeRow{Kind: KindBecause, Hub: core.Hub{
+			Title:        "Because You Watched " + seed,
+			TitleMessage: rowtext.Template("Because You Watched {title}", "title", seed),
+		}}
+		applyRule(&row, &rule{Name: "Similar to {title} {library}", Source: KindBecause})
+		want := "Similar to " + seed
+		if row.Title != want || row.Hub.Title != want {
+			t.Fatalf("custom title = %q (hub %q), want %q", row.Title, row.Hub.Title, want)
+		}
+		if msg := row.Hub.TitleMessage; msg == nil || msg.Args["title"] != seed || msg.Render("fr", want) != want {
+			t.Fatalf("custom title should keep the seed and the owner's wording: %+v", msg)
+		}
+	}
+	person := core.HomeRow{Kind: KindPerson, Hub: core.Hub{TitleMessage: rowtext.Template("More with {name}", "name", "Sigourney Weaver")}}
+	applyRule(&person, &rule{Name: "Starring {name}", Source: KindPerson})
+	if person.Title != "Starring Sigourney Weaver" {
+		t.Fatalf("custom person title = %q", person.Title)
+	}
+	genre := pageCandRow(&rule{Name: "Best {genre} {library}"}, &pageRowBase{kind: KindTopRated, genre: "Drama"}, nil, "Movies", "x", "Top Rated")
+	if genre.title != "Best Drama Movies" {
+		t.Fatalf("custom genre title = %q", genre.title)
+	}
+}
 
 func libraryTagFixture(t *testing.T) (*harness, *userModel) {
 	t.Helper()

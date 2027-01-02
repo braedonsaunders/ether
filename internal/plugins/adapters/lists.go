@@ -60,7 +60,8 @@ func Attach(mgr *plugins.Manager, cols *collections.Service, pers *personalize.E
 	}
 	if tv != nil && mgr != nil {
 		tv.SetStreamOpener(b.openPluginStream)
-		tv.SetPluginStreamURLAuthorizer(mgr.AuthorizeLivePlaybackURL)
+		tv.SetPluginStreamURLAuthorizer(mgr.AuthorizeLivePlaybackRequest)
+		tv.SetPluginLiveTVAuthorizer(mgr.LiveTVGrantFor)
 		tv.SetStreamExpander(b.expandPluginStream)
 	}
 	if mgr != nil {

@@ -158,7 +158,7 @@ func TestExpiryAndCapacityRetainResponsibility(t *testing.T) {
 	if state(t, rpc(w, "start", s, true)) != "running" {
 		t.Fatal("start")
 	}
-	deadline := time.NewTimer(time.Second)
+	deadline := time.NewTimer(2 * time.Minute)
 	defer deadline.Stop()
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()

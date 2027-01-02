@@ -29,9 +29,6 @@ func (b *Broker) ReportSample(ctx context.Context, a frontend.SessionAccess, id 
 	if a.Protocol != "silo" || !canonicalUUID(sample.InstallationID) || sample.Sequence == 0 || !frontend.ValidProgressPosition(sample.PositionSeconds) {
 		return "", core.ErrUnauthorized
 	}
-	if _, ok := b.deps.Progress.(receiptProgress); !ok || b.deps.DB == nil {
-		return "", core.ErrNotAvailable
-	}
 	// Do not forward a lossy Timeline to another node: it has no fingerprint.
 	s, _, err := b.access(ctx, a, id)
 	if err != nil {
@@ -40,7 +37,26 @@ func (b *Broker) ReportSample(ctx context.Context, a frontend.SessionAccess, id 
 	if s.public.ClientSessionID != sample.InstallationID {
 		return "", core.ErrUnauthorized
 	}
-	if s.live || s.public.Item.Kind() == core.KindExtra {
+	// Live players may include a position even on Stop. Use normal live
+	// control after checking ownership, without writing a resume receipt.
+	if s.live {
+		if sample.Stop {
+			return frontend.ReportApplied, b.Stop(ctx, a, id)
+		}
+		state := "playing"
+		if sample.Paused {
+			state = "paused"
+		}
+		err = b.Report(ctx, a, id, frontend.Timeline{PlaybackID: id, ClientSessionID: sample.InstallationID, State: state, Sequence: sample.Sequence})
+		if errors.Is(err, frontend.ErrStaleLiveReport) {
+			return frontend.ReportStale, nil
+		}
+		return frontend.ReportApplied, err
+	}
+	if _, ok := b.deps.Progress.(receiptProgress); !ok || b.deps.DB == nil {
+		return "", core.ErrNotAvailable
+	}
+	if s.public.Item.Kind() == core.KindExtra {
 		return "", core.ErrNotAvailable
 	}
 	report := &sampleReport{sample: sample, outcome: frontend.ReportStale}

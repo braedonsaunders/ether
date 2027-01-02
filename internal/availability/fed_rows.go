@@ -21,9 +21,9 @@ import (
 // the hashes of private torrents for good. A server whose binary does not know
 // it writes rows without a mark and without keys: they count as a feed's and get
 // their keys from the worker (keyRows), as those from before the update do. Until
-// all have them, what feeds brought is not known (FedRows), no feed is polled, no
-// search writes over such a row and none is pruned: it can be the only one that says
-// that a torrent is private.
+// all have them, what feeds brought is not known (FedRows), nothing writes over such a
+// row and none is pruned: it can be the only one that says that a torrent is private.
+// Feeds are polled all the same: after an update that wait can take an hour.
 const (
 	FedRows = "availability_fed_rows"
 	// FedRowsStep is the version a server has to know: the columns and tables.
@@ -145,9 +145,10 @@ type feedRow struct {
 // writeFeedRows stores rows of different IDs, in the order of these, as a feed or
 // a cached search brought them, with the keys of what a feed did. A search leaves
 // alone what a feed brought, except from the source as it was before its settings
-// changed, which nobody uses any more.
+// changed, which nobody uses any more. Neither takes the place of a row that has no keys
+// yet (keyRows).
 func writeFeedRows(ctx context.Context, tx *sql.Tx, f core.ReleaseFeed, rows []feedRow, fed bool) error {
-	mark, first, onlyIf := `0,`+strconv.Itoa(releaseparse.FeedKeyRules), `CASE WHEN availability_feed_items.feed_searched=1 THEN excluded.feed_first_at WHEN availability_feed_items.feed_first_at=0 THEN availability_feed_items.seen_at ELSE availability_feed_items.feed_first_at END`, ``
+	mark, first, onlyIf := `0,`+strconv.Itoa(releaseparse.FeedKeyRules), `CASE WHEN availability_feed_items.feed_searched=1 THEN excluded.feed_first_at WHEN availability_feed_items.feed_first_at=0 THEN availability_feed_items.seen_at ELSE availability_feed_items.feed_first_at END`, ` WHERE availability_feed_items.feed_searched=1 OR availability_feed_items.feed_keys>0`
 	if !fed {
 		mark, first, onlyIf = `1,0`, `0`, ` WHERE availability_feed_items.feed_searched=1 OR availability_feed_items.feed_keys>0 AND availability_feed_items.generation<>excluded.generation`
 	}

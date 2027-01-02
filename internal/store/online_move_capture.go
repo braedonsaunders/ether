@@ -468,7 +468,7 @@ func convertCaptureIdle(ctx context.Context, g *writeGate) {
 	var pools []*sqliteConns
 	sqlitePools.Range(func(_, v any) bool {
 		if p := v.(*sqliteConns); p.gate == g {
-			pools = append(pools, p)
+			pools = append(pools, p.withSaves()...)
 		}
 		return true
 	})
@@ -481,6 +481,11 @@ func convertCaptureIdle(ctx context.Context, g *writeGate) {
 // capture one at a time, installs it and gives each back. A caller waiting
 // for a connection is served by the next one given back.
 func (p *sqliteConns) convertCapture(ctx context.Context) {
+	ctx, done, ok := p.beginOwn(ctx)
+	if !ok {
+		return
+	}
+	defer done()
 	for ctx.Err() == nil {
 		want := p.gate.currentCapture()
 		p.mu.Lock()

@@ -34,7 +34,7 @@ func TestChannelEditorDraftApproval(t *testing.T) {
 		t.Run(id, func(t *testing.T) {
 			live := &editorChannelService{}
 			tool := channelBuilderTools(Deps{LiveTV: live})[0]
-			result, err := tool.Execute(context.Background(), tools.Principal{}, map[string]any{
+			result, err := tool.Execute(context.Background(), tools.Principal{Route: "/livetv/channel-builder"}, map[string]any{
 				"editorChannel": map[string]any{"id": id, "kind": "virtual", "name": "Unsaved name", "number": "17", "enabled": true, "private": true, "timezone": "America/Toronto"},
 				"channel":       map[string]any{"name": "Movie night", "filter": map[string]any{"type": "movie"}},
 			})

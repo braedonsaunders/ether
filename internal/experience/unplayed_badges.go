@@ -2,8 +2,11 @@ package experience
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -16,15 +19,17 @@ type pendingWatchKeys interface {
 // LocalUnplayedCounts is the unplayed badge of each show and season key: how
 // many of the viewer's localEpisodesMany episodes they have not played. A
 // key whose badge stays off (its show has more aired episodes than the local
-// list holds) is missing, as are keys that are not shows or seasons.
+// list holds, or the list holds none) is missing, as are keys that are not
+// shows or seasons. Zero would tell a client that everything was watched.
 //
 // When no rule can tell one of a show's episodes from another for this
 // viewer, the badge is counted, not listed: aired and played episodes per
 // season in one statement per 50 series, and only the episodes the counts
 // cannot decide are read and judged one by one (released inside
-// availability's evidence window, or with a watch write not stored yet). A viewer with a
-// rating cap or blocked genres, keywords or share filters keeps the listed
-// episodes, since their rules read each episode.
+// availability's evidence window, or with a watch write not stored yet). For a
+// viewer with a rating cap, a share filter or blocked genres, keywords or tags
+// that is so for each show whose episodes these limits all pass or all refuse.
+// Only the others are listed, since the limits then read each episode.
 func (s *Service) LocalUnplayedCounts(ctx context.Context, viewer *core.Viewer, keys []core.RatingKey) (map[core.RatingKey]int, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	if s == nil || s.d.AiredEpisodes == nil || s.d.Visibility.SectionFor == nil {
@@ -36,11 +41,24 @@ func (s *Service) LocalUnplayedCounts(ctx context.Context, viewer *core.Viewer, 
 	}
 	pending, tracked := s.d.State.(pendingWatchKeys)
 	vis := s.d.Visibility
+	uniform := episodeRulesUniform(vis.Policy, v)
 	if !tracked || s.d.AiredEpisodeTallies == nil || s.d.CachedGetMany == nil ||
-		(vis.FilterAvailable != nil && s.d.EpisodesSettledBefore == nil) || !episodeRulesUniform(vis.Policy, v) {
+		(vis.FilterAvailable != nil && s.d.EpisodesSettledBefore == nil) || !uniform && s.d.EpisodeVarieties == nil {
 		return s.listedUnplayedCounts(ctx, viewer, keys)
 	}
 	out := make(map[core.RatingKey]int, len(keys))
+	if !uniform {
+		counted, listed, err := s.splitUniformShows(ctx, v, keys)
+		if err != nil {
+			return nil, err
+		}
+		if len(listed) > 0 {
+			if out, err = s.listedUnplayedCounts(ctx, viewer, listed); err != nil {
+				return nil, err
+			}
+		}
+		keys = counted
+	}
 	tree, shows, err := s.localEpisodeTree(ctx, keys)
 	if err != nil {
 		return nil, err
@@ -52,6 +70,9 @@ func (s *Service) LocalUnplayedCounts(ctx context.Context, viewer *core.Viewer, 
 	if err != nil {
 		return nil, err
 	}
+	// Libraries are judged per series: the type check alone knows only Movies
+	// and TV Shows.
+	vis = withoutSectionCheck(vis)
 	// Episodes inherit their series' policy; read every series once.
 	vis.GetTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) {
 		title, ok := parents[key]
@@ -60,18 +81,32 @@ func (s *Service) LocalUnplayedCounts(ctx context.Context, viewer *core.Viewer, 
 		}
 		return &title, nil
 	}
-	section, ok := vis.SectionFor(core.TypeEpisode)
-	sectionShown := ok && SectionAllowed(v, section)
+	if !uniform {
+		read := make([]core.Title, 0, len(shows))
+		for _, show := range shows {
+			if title, ok := parents[show]; ok {
+				read = append(read, title)
+			}
+		}
+		ctx = s.preparePageVisibility(ctx, v, read)
+	}
 	seriesShown := make(map[core.RatingKey]bool, len(shows))
+	series := make([]core.Title, 0, len(shows))
 	for _, show := range shows {
-		series, err := vis.GetTitle(ctx, show)
-		seriesShown[show] = err == nil && vis.TitleAllowedContext(ctx, v, series)
+		if title, err := vis.GetTitle(ctx, show); err == nil && vis.TitleAllowedContext(ctx, v, title) {
+			series = append(series, *title)
+		}
+	}
+	// One question for the page, not one for each series and library.
+	inLibrary := s.sectionOrFilterAllowedBatch(ctx, v, series, s.d.Visibility.SectionFor)
+	for _, title := range series {
+		seriesShown[title.Key] = inLibrary[title.Key]
 	}
 	tallies, err := s.d.AiredEpisodeTallies(ctx, v.ID, shows, s.settledEpisodes(ctx), pending.PendingKeys(v.ID))
 	if err != nil {
 		return nil, err
 	}
-	unplayedJudged, err := s.judgeEpisodes(ctx, viewer, v, vis, sectionShown, tallies)
+	judged, err := s.judgeEpisodes(ctx, viewer, v, vis, tallies)
 	if err != nil {
 		return nil, err
 	}
@@ -84,22 +119,108 @@ func (s *Service) LocalUnplayedCounts(ctx context.Context, viewer *core.Viewer, 
 		if tally.Total > localEpisodeCap {
 			continue
 		}
-		n := 0
-		if sectionShown && seriesShown[parent.show] {
+		n, listed := 0, false
+		if seriesShown[parent.show] {
 			for season, counted := range tally.Seasons {
 				if key.Kind() != core.KindSeason || season == parent.season {
 					n += counted.Aired - counted.Played
+					listed = true
 				}
 			}
-			for _, season := range unplayedJudged[parent.show] {
-				if key.Kind() != core.KindSeason || season == parent.season {
-					n++
+			for _, episode := range judged[parent.show] {
+				if key.Kind() != core.KindSeason || episode.season == parent.season {
+					listed = true
+					if !episode.played {
+						n++
+					}
 				}
 			}
 		}
-		out[key] = n
+		if listed {
+			out[key] = n
+		}
 	}
 	return out, nil
+}
+
+// splitUniformShows parts the keys of a page for a viewer with limits: counted
+// are those of shows whose episodes the limits all pass, listed those of shows
+// where they part or where the catalogue can't tell. A show whose episodes are
+// all refused has no badge and is in neither.
+//
+// The policy itself judges, one stand-in for each kind of episode a show has.
+func (s *Service) splitUniformShows(ctx context.Context, v *core.User, keys []core.RatingKey) (counted, listed []core.RatingKey, err error) {
+	tree, shows, err := s.localEpisodeTree(ctx, keys)
+	if err != nil || len(shows) == 0 {
+		return nil, nil, err
+	}
+	facts := s.d.Visibility.TitleFacts(v)
+	varieties, err := s.d.EpisodeVarieties(ctx, shows, facts&core.FactGenres != 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	parents, err := s.d.CachedGetMany(ctx, shows)
+	if err != nil {
+		return nil, nil, err
+	}
+	var standIns []core.Title
+	for _, show := range shows {
+		parent, ok := parents[show]
+		if !ok {
+			continue
+		}
+		told := varieties[show]
+		if told.OwnGenres || told.OwnKeywords && facts&core.FactKeywords != 0 {
+			delete(varieties, show)
+			continue
+		}
+		for _, kind := range told.Kinds {
+			// What a stored episode takes over from its show when it is read. It
+			// has no tag of its own, so the show's key stands for its own.
+			title := core.Title{Key: show, ShowKey: show, Type: core.TypeEpisode, ShowTitle: parent.Title,
+				ContentRating: kind.ContentRating, CollectionName: kind.CollectionName, Keywords: parent.Keywords, Released: parent.Released}
+			if title.ContentRating == "" {
+				title.ContentRating = parent.ContentRating
+			}
+			if told.OwnKeywords && contentrating.EffectiveEnforcement("", title.ContentRating, false, nil) == "" {
+				// Its rating tells no level, so its keywords can say that it is
+				// for adults.
+				delete(varieties, show)
+				break
+			}
+			title.EnforcementRating = contentrating.EffectiveEnforcement(parent.EnforcementRating, title.ContentRating, false, parent.Keywords)
+			standIns = append(standIns, title)
+			// An episode with a rating can have its level stored beside it
+			// instead. The summary doesn't say which, so both have to pass.
+			if own := contentrating.EffectiveEnforcement("", title.ContentRating, false, parent.Keywords); kind.ContentRating != "" && own != title.EnforcementRating {
+				title.EnforcementRating = own
+				standIns = append(standIns, title)
+			}
+		}
+	}
+	ctx = s.preparePageVisibility(ctx, v, standIns)
+	passed, refused := map[core.RatingKey]bool{}, map[core.RatingKey]bool{}
+	for i := range standIns {
+		if TitleAllowedContext(ctx, s.d.Visibility.Policy, v, &standIns[i]) {
+			passed[standIns[i].ShowKey] = true
+		} else {
+			refused[standIns[i].ShowKey] = true
+		}
+	}
+	for _, key := range keys {
+		parent, ok := tree[key]
+		if !ok {
+			continue
+		}
+		_, told := varieties[parent.show]
+		switch {
+		case !told || passed[parent.show] && refused[parent.show]:
+			listed = append(listed, key)
+		case passed[parent.show]:
+			counted = append(counted, key)
+		}
+	}
+	return counted, listed, nil
 }
 
 // settledEpisodes is the release time at or before which availability
@@ -111,10 +232,15 @@ func (s *Service) settledEpisodes(ctx context.Context) time.Time {
 	return s.d.EpisodesSettledBefore(ctx)
 }
 
+// judgedEpisode is one visible episode the tallies left out.
+type judgedEpisode struct {
+	season int
+	played bool
+}
+
 // judgeEpisodes reads the episodes the tallies left out and judges each as
-// localEpisodesMany and UserData do, returning the seasons of the visible,
-// unplayed ones by show.
-func (s *Service) judgeEpisodes(ctx context.Context, viewer *core.Viewer, v *core.User, vis Visibility, sectionShown bool, tallies map[core.RatingKey]core.AiredEpisodeTally) (map[core.RatingKey][]int, error) {
+// localEpisodesMany and UserData do, returning the visible ones by show.
+func (s *Service) judgeEpisodes(ctx context.Context, viewer *core.Viewer, v *core.User, vis Visibility, tallies map[core.RatingKey]core.AiredEpisodeTally) (map[core.RatingKey][]judgedEpisode, error) {
 	var keys []core.RatingKey
 	showOf := map[core.RatingKey]core.RatingKey{}
 	for show, tally := range tallies {
@@ -125,7 +251,7 @@ func (s *Service) judgeEpisodes(ctx context.Context, viewer *core.Viewer, v *cor
 			}
 		}
 	}
-	if len(keys) == 0 || !sectionShown {
+	if len(keys) == 0 {
 		return nil, nil
 	}
 	titles, err := s.d.CachedGetMany(ctx, keys)
@@ -133,6 +259,9 @@ func (s *Service) judgeEpisodes(ctx context.Context, viewer *core.Viewer, v *cor
 		return nil, err
 	}
 	candidates := make([]core.Title, 0, len(keys))
+	if !episodeRulesUniform(vis.Policy, v) {
+		ctx = s.preparePageVisibility(ctx, v, slices.Collect(maps.Values(titles)))
+	}
 	for _, key := range keys {
 		title, ok := titles[key]
 		if ok && title.Key == key && title.Type == core.TypeEpisode && vis.Playable(ctx, v, &title) {
@@ -151,11 +280,10 @@ func (s *Service) judgeEpisodes(ctx context.Context, viewer *core.Viewer, v *cor
 	if err != nil {
 		return nil, err
 	}
-	out := map[core.RatingKey][]int{}
+	out := map[core.RatingKey][]judgedEpisode{}
 	for _, title := range shown {
-		if states[title.Key].ViewCount == 0 {
-			out[showOf[title.Key]] = append(out[showOf[title.Key]], title.Season)
-		}
+		show := showOf[title.Key]
+		out[show] = append(out[show], judgedEpisode{season: title.Season, played: states[title.Key].ViewCount > 0})
 	}
 	return out, nil
 }
@@ -198,7 +326,7 @@ func (s *Service) listedUnplayedCounts(ctx context.Context, viewer *core.Viewer,
 	out := make(map[core.RatingKey]int, len(keys))
 	for _, key := range keys {
 		list, ok := lists[key]
-		if !ok || !list.Complete {
+		if !ok || !list.Complete || len(list.Items) == 0 {
 			continue
 		}
 		unplayed := 0

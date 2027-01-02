@@ -97,7 +97,11 @@ func TestCachedPlaybackProviderFailuresLeaveOtherAccountsUsable(t *testing.T) {
 				svc := NewService(config.Debrid{Providers: []config.DebridProvider{pc, pm}}, Options{ProviderOptions: opts, Now: opts.Now})
 				t.Cleanup(svc.Close)
 				if fault == "wrong key" || fault == "expired" {
-					err := svc.Test(t.Context(), pc)
+					// Tested as not yet saved: a saved account whose key the test
+					// rejects is paused, and Play would not ask it at all.
+					draft := pc
+					draft.ID = "draft"
+					err := svc.Test(t.Context(), draft)
 					want := "no active premium subscription"
 					if fault == "wrong key" {
 						want = "rejected the API key"

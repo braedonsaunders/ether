@@ -11,6 +11,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -197,19 +198,9 @@ func (s *Service) rebuildTargets(ctx context.Context, libraryID core.LibraryID, 
 SELECT item_ref, seq, level, parent_ref, recording FROM plugin_items
 WHERE library_id = ? AND level = ? ORDER BY sort_title, item_ref LIMIT ?`,
 		int64(libraryID), level, upsertChunkFirst)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var targets []deleteTarget
-	for rows.Next() {
-		var t deleteTarget
-		if err := rows.Scan(&t.ref, &t.seq, &t.level, &t.parentRef, &t.recording); err != nil {
-			return nil, err
-		}
-		targets = append(targets, t)
-	}
-	return targets, rows.Err()
+	return rowset.Collect(rows, err, func(t *deleteTarget) error {
+		return rows.Scan(&t.ref, &t.seq, &t.level, &t.parentRef, &t.recording)
+	})
 }
 
 // Preserve identity by external ID (and part index) before deleting any

@@ -299,6 +299,9 @@ func (m *Manager) ReconcilePins(ctx context.Context) error {
 		m.applyPins(recs, m.selectPins(cands, now, maxAge, percent), liveRel)
 	}
 
+	m.resume.forgetOtherProfiles(func(c otherProfileCopy) bool {
+		return now.Sub(c.res.ResolvedAt) > m.opts.ResumeRetention
+	})
 	for _, rec := range expired {
 		if err := m.resume.delete(ctx, rec.userID, rec.key); err != nil {
 			return err
@@ -346,12 +349,15 @@ func (m *Manager) selectPins(cands map[string]*pinCandidate, now time.Time, maxA
 	_, budget := m.deps.Cache.Usage()
 	limit := budget / 100 * int64(percent)
 	sizer, _ := m.deps.Cache.(releaseSizer)
+	kept, _ := m.deps.Cache.(interface{ KeptBytes(string, ...int) int64 })
 	desired := make(map[string]bool, len(list))
 	var used int64
 	for _, c := range list {
 		if budget > 0 {
 			size := c.size
-			if sizer != nil {
+			if kept != nil {
+				size = kept.KeptBytes(c.id)
+			} else if sizer != nil {
 				size = sizer.ReleaseBytes(c.id)
 			}
 			if used+size > limit {

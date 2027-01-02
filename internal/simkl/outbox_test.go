@@ -249,7 +249,7 @@ func TestDeliveryRotatesAcrossOversubscribedQueue(t *testing.T) {
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("delivery did not stop after cancellation")
 	}
 	var remaining int

@@ -222,7 +222,7 @@ func TestServiceLooksUpInBackground(t *testing.T) {
 		if len(updates) != 1 || updates[0].ViewerID != 5 || updates[0].Item != title.Key {
 			t.Fatalf("unexpected detail updates: %+v", updates)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("lookup did not finish")
 	}
 	ctx, pending = core.WithDetailPending(context.Background(), title.Key)
@@ -341,7 +341,7 @@ func TestServiceCacheCompactionAndBaseURLSwitch(t *testing.T) {
 
 func waitIdle(t *testing.T, svc *Service) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) {
 		svc.mu.Lock()
 		idle := len(svc.pending) == 0 && len(svc.queue) == 0

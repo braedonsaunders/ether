@@ -299,6 +299,12 @@ func (c *Catalog) indexedBrowseSort(ctx context.Context, q core.BrowseQuery, ali
 }
 
 func (c *Catalog) readIndexedSortPage(ctx context.Context, alias, where string, args []any, sort indexedSortPage, offset, limit int) ([]core.Title, error) {
+	if sort.index == "catalog_season_premiere_desc" && !strings.Contains(c.indexedBy(sort.index), sort.index) && c.readsInOrder(sort.index) {
+		_, dates, _ := strings.Cut(sort.order, ", ") // within a group the first term is the same
+		return c.pageOfGroups(ctx, c.sortPageFrom("s", sort.index), "s.key", where, args, []pageGroup{
+			{c.valueIs("s.season_premiere_ts=0", false), dates}, {c.valueIs("s.season_premiere_ts=0", true), dates},
+		}, offset, limit)
+	}
 	query := "SELECT " + prefixedCols(alias) + " FROM " + c.sortPageFrom(alias, sort.index) +
 		" WHERE " + where + " ORDER BY " + sort.order + " LIMIT ? OFFSET ?"
 	return c.queryPagedTitles(ctx, query, append(append([]any{}, args...), limit, offset)...)

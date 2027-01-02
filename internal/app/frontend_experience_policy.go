@@ -62,3 +62,36 @@ func (a *App) viewerTitleKeysCached(ctx context.Context, u *core.User, keys []co
 	}
 	return allowed, nil
 }
+
+func (a *App) pluginParentsFor(protocol core.Protocol) func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	return func(ctx context.Context, u *core.User, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+		if u == nil || a.pluginsRT == nil || a.pluginsRT.kindCatalog == nil {
+			return nil, nil
+		}
+		catalog := a.pluginsRT.kindCatalog
+		views, err := catalog.ItemsMany(core.WithCatalogViewer(ctx, u), keys)
+		if err != nil {
+			return nil, err
+		}
+		app := string(protocol)
+		if protocol == designerProtocol {
+			app = ""
+		}
+		granted := a.pluginLibraryGrants(core.WithLiveApp(ctx, app), catalog, u, views)
+		parents := make(map[core.RatingKey]core.Title, len(views))
+		showAdult := a.cfg.Read().Plugins.ShowAdultContent
+		for k, v := range views {
+			if !granted[k] || v.Title.Key != k || (protocol == designerProtocol && v.Library.Present.AdapterOnly) {
+				continue
+			}
+			if !showAdult {
+				r, err := a.pluginsRT.mgr.Get(ctx, v.Library.PluginID)
+				if err != nil || r.Manifest.MarketplaceAdult() {
+					continue
+				}
+			}
+			parents[k] = v.Title
+		}
+		return parents, nil
+	}
+}

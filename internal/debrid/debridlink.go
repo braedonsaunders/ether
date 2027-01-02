@@ -170,10 +170,12 @@ func dlClassify(status int, env dlEnvelope) error {
 		return errDuplicateTorrent
 	}
 	switch env.Error {
-	case "badToken", "unverifiedEmail", "access_denied", "invalid_client", "unauthorized_client", "invalid_grant", "notFreeHost",
+	case "notFreeHost":
+		return fmt.Errorf("debrid-link: %s: %w", msg, errPlan)
+	case "badToken", "unverifiedEmail", "access_denied", "invalid_client", "unauthorized_client", "invalid_grant",
 		"expired_token", "invalid_scope":
 		// Invalid or expired key, a free account that must verify its email,
-		// an app without permission, or a feature that needs premium.
+		// or an app without permission.
 		return fmt.Errorf("debrid-link: %s: %w", msg, ErrAuth)
 	case "maxTransfer":
 		// The simultaneous-transfer limit: nothing new is added for now.
@@ -337,6 +339,7 @@ func (p *debridLink) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 				return nil, errors.New("debrid-link: add returned no torrent id")
 			}
 			id, added = out.ID, true
+			p.pace.notePlanAccess()
 			// Whether an add of a held hash answers with the existing id is
 			// not known here, so the answer proves nothing about who made it.
 			att.ack(claimAnswer{itemID: id, itemKind: itemTorrent})
@@ -400,6 +403,7 @@ func (p *debridLink) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	}
 	p.rememberKnown(req.InfoHash, id)
 	p.list.remember(req.InfoHash, id)
+	p.pace.notePlanLink(p.key, chosen.Link)
 	p.recent.put(id, chosen.ID, chosen.Link, p.opts.Now())
 	return &Acquired{TorrentID: id, File: chosen, Added: added}, nil
 }
@@ -438,6 +442,7 @@ func (p *debridLink) link(ctx context.Context, h Handle) (DirectLink, error) {
 	if size <= 0 {
 		size = h.Size
 	}
+	p.pace.notePlanLink(p.key, f.DownloadURL)
 	return DirectLink{URL: f.DownloadURL, Size: size, Expires: now.Add(debridLinkLinkTTL)}, nil
 }
 

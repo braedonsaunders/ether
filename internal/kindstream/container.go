@@ -31,19 +31,6 @@ func wrapArchiveUnstreamable(err error) error {
 	return err
 }
 
-// OpenContainer opens an archive container (RAR4/RAR5/7z/ZIP) over one or more
-// VolumeRefs and returns a ByteSource for the requested inner member (spec §5.3).
-//
-// Store-mode members (including encrypted store-mode RAR/7z when PasswordSecret
-// is supplied) are served directly via archive.NewMemberReader without
-// extracting the archive. Compressed ZIP, 7z (single-coder LZMA/LZMA2), RAR4,
-// and RAR5 members are sequentially decoded into deps.Cache via ExtractMember.
-// Encrypted non-stored members and unsupported archive formats/methods fail with
-// ErrMemberUndecodable (wrapping core.ErrArchiveUnstreamable).
-func OpenContainer(ctx context.Context, c core.ContainerRef, declaredMIME string, maxBytes int64, deps Deps) (ByteSource, error) {
-	return openContainer(ctx, c, declaredMIME, maxBytes, expectedDigests{}, deps)
-}
-
 func openContainer(ctx context.Context, c core.ContainerRef, declaredMIME string, maxBytes int64, digests expectedDigests, deps Deps) (ByteSource, error) {
 	if len(c.Volumes) == 0 {
 		return nil, errors.New("kindstream: container has no volumes")
@@ -180,59 +167,6 @@ func checkMemberSize(m archive.Member, maxBytes int64, digests expectedDigests) 
 		return fmt.Errorf("%w: member %q unpacked size %d exceeds limit %d", ErrSizeLimitExceeded, m.Name, m.Size, maxBytes)
 	}
 	return digests.checkSize(m.Size)
-}
-
-// ExtractMember decodes the selected record from a newly opened container.
-// Revalidate the caller's selection against the live directory first.
-func ExtractMember(
-	ctx context.Context,
-	c core.ContainerRef,
-	format archive.Format,
-	selected archive.Member,
-	nonDirIdx int,
-	declaredMIME string,
-	maxBytes int64,
-	deps Deps,
-) (ByteSource, error) {
-	rawVols, closers, origin, err := openContainerVolumes(ctx, c.Volumes, deps)
-	if err != nil {
-		return nil, err
-	}
-	defer closeArchiveVolumes(closers)
-	vols := bufferArchiveVolumes(ctx, rawVols)
-	members, entries, err := listContainerMembers(ctx, format, vols, "")
-	if err != nil {
-		return nil, wrapExtractErr(err)
-	}
-	live, _, err := selectArchiveMember(members, entries, "", &nonDirIdx)
-	if err != nil {
-		return nil, err
-	}
-	record, err := selectedArchiveRecord(format, live, nonDirIdx, entries)
-	if err != nil {
-		return nil, err
-	}
-	if !record.matches(nonDirIdx, selected) || live.Method != selected.Method {
-		return nil, fmt.Errorf("archive member changed: %w", archive.ErrCorrupt)
-	}
-	if format == archive.Format7z && !live.Encrypted && !origin.immutable && deps.Cache != nil {
-		if err := checkMemberSize(live, maxBytes, expectedDigests{}); err != nil {
-			return nil, err
-		}
-		solid, err := inspectSolidMember(ctx, vols, record, maxBytes, deps)
-		if err != nil {
-			return nil, err
-		}
-		if solid {
-			staged, pins, err := cacheSolidContainer(ctx, c, deps)
-			if err != nil {
-				return nil, err
-			}
-			defer closeArchiveVolumes(pins)
-			return ExtractMember(ctx, staged, format, selected, nonDirIdx, declaredMIME, maxBytes, deps)
-		}
-	}
-	return extractResolvedMember(ctx, vols, origin, record, declaredMIME, maxBytes, expectedDigests{}, deps)
 }
 
 type extractionOrigin struct {
@@ -515,6 +449,7 @@ func openVolumeRef(ctx context.Context, v core.VolumeRef, deps Deps) (ByteSource
 		MIME:                  "application/octet-stream",
 		Client:                deps.HTTP,
 		AllowHost:             deps.AllowHost,
+		AuthorizeURL:          deps.AuthorizeURL,
 		Backoff:               deps.Backoff,
 	})
 	if err == nil {

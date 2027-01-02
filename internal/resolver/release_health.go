@@ -9,7 +9,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/releasehealth"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 func (s *Service) checkReleaseChoice(ctx context.Context, rel core.Release, data []byte) error {
@@ -35,6 +37,9 @@ func (s *Service) FetchPlaybackNZB(ctx context.Context, rel core.Release, fetch 
 			return nil, err
 		}
 		ctx = debrid.WithOriginalUsenetCheck(ctx, s.releaseHealth.CheckNZB)
+	}
+	if vault.KeyOf(rel) != "" && protocolOf(rel) == core.ProtocolUsenet {
+		ctx = newznab.WithVaultLookup(ctx, s.vaultOrigins)
 	}
 	started := time.Now()
 	data, err := fetch(ctx, rel)
@@ -74,4 +79,28 @@ func (s *Service) OpenPlaybackNZB(ctx context.Context, rel core.Release, data []
 	src, err := open(ctx)
 	s.releaseHealth.ObserveOpen(ctx, rel, data, evidence, err, src != nil, false, core.StagedHealthFrom(ctx))
 	return src, err
+}
+
+func (s *Service) vaultOrigins(ctx context.Context, e vault.Entry) []core.Release {
+	var rows []core.Release
+	if e.CacheID != "" {
+		if r, ok := s.LookupRelease(e.CacheID); ok {
+			rows = append(rows, r)
+		}
+	}
+	key, _ := core.FetchTitle(ctx)
+	if key == 0 {
+		key = e.Binding.Key
+	}
+	members, _, _ := s.releaseSetFor(ctx, key)
+	for _, m := range members {
+		r := m.rel
+		if m.full != nil {
+			r = *m.full
+		}
+		if r.IndexerID == e.Source {
+			rows = append(rows, r)
+		}
+	}
+	return rows
 }

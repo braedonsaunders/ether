@@ -673,7 +673,7 @@ func (c *Catalog) libraryFacetKeywords(
 	}
 
 	if lowerQuery != "" {
-		upperPrefix := lowerQuery + "\uffff"
+		upperPrefix := wordRangeEnd(lowerQuery)
 		if err := collectSkip(`WITH RECURSIVE d(v) AS (
 			SELECT (SELECT keyword FROM catalog_keywords WHERE keyword >= ? AND keyword < ? ORDER BY keyword ASC LIMIT 1)
 			UNION ALL

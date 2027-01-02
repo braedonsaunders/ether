@@ -98,7 +98,7 @@ func (s *Store) writeRoute(ctx context.Context, r Route, claimID *string, told .
 		erase := ""
 		if r.Status == RoutePresent {
 			// Whatever time the sighting carries, an earlier failure counts no more.
-			failures, err := s.WithTx(tx).applied(ctx, "keep", failedAtStep)
+			failures, err := s.WithTx(tx).applied(ctx, "keep", SchemaStep)
 			if err != nil {
 				return err
 			}
@@ -227,10 +227,6 @@ type ListedCopy struct {
 	Hash   string
 	Status RouteStatus // RoutePresent, RouteFailed, RoutePending on its way, or empty when it says nothing
 }
-
-// failedCopyStep is the keep version that adds what is stored of failed
-// copies. They are judged, and turns are kept, from failedAtStep on.
-const failedCopyStep = 27
 
 // eraseFailure is what every write of a finished sighting adds.
 func eraseFailure(failures bool) string {
@@ -766,7 +762,7 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 }
 
 func (s *Store) readRoutes(ctx context.Context, a ReadStart, l *Listing) ([]readRoute, error) {
-	failures, err := s.applied(ctx, "keep", failedAtStep)
+	failures, err := s.applied(ctx, "keep", SchemaStep)
 	if err != nil {
 		return nil, err
 	}

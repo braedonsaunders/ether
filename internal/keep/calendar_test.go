@@ -1,7 +1,6 @@
 package keep
 
 import (
-	"context"
 	"encoding/json"
 	"maps"
 	"os"
@@ -298,17 +297,4 @@ func TestCalendarPlans(t *testing.T) {
 	}
 	exec(`ANALYZE`)
 	checkPlans(t, s, plans)
-}
-
-// Before the index is built the calendar knows nothing of Keep.
-func TestCalendarBeforeTheUpgrade(t *testing.T) {
-	w := calendarShowWorld(t, Policy{All: true}, 1)
-	w.pass(8)
-	w.exec(`DELETE FROM schema_migrations WHERE component='keep' AND version=?`, calendarStep)
-	appliedSteps.Clear()
-	t.Cleanup(appliedSteps.Clear)
-	if got := must(w.s.CalendarTitles(context.Background(), time.Unix(0, 0), testEpoch.AddDate(9, 0, 0))); got.Any {
-		t.Error("titles before the step")
-	}
-	w.expect("before the step", map[core.RatingKey]CalendarWord{sxe(1, 1): ""})
 }

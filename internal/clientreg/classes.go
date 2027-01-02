@@ -203,6 +203,17 @@ func InfuseJellyfin(product string) bool {
 	}
 }
 
+// JellyfinWebPlayer identifies Jellyfin Web and the desktop apps that are
+// Jellyfin Web in a shell. Its TV apps name themselves and are not listed.
+func JellyfinWebPlayer(product string) bool {
+	switch strings.ToLower(strings.TrimSpace(product)) {
+	case "jellyfin web", "jellyfin-web", "jellyfin media player", "jellyfin desktop", "jmp":
+		return true
+	default:
+		return false
+	}
+}
+
 // AppFor is the registry app a client is, by protocol and product, or ""
 // when the registry does not list it.
 func AppFor(protocol string, id Identity) string {

@@ -5,20 +5,30 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
 // maxExpand caps how many items a URI may expand to (a whole section).
 const maxExpand = frontend.PlaylistExpandLimit
+
+// playQueueRowWait bounds how long a play press waits for a Home row
+// that is still being made. Home itself never waits: it shows what is
+// ready and rebuilds behind it. A press has nothing to show instead,
+// so it waits for the work already running to settle, and no longer.
+const playQueueRowWait = 10 * time.Second
 
 var (
 	reSectionOnDeckPath = regexp.MustCompile(`^/library/sections/(\d+)/onDeck$`)
@@ -100,8 +110,7 @@ func (s *Server) expandKeyForQueue(ctx context.Context, pr *Request, k frontend.
 			tracks, err := s.pluginPlaylistTracks(ctx, pr, k)
 			return titleKeys(tracks), err
 		}
-		base, _ := s.kindSectionBaseForTitle(ctx, t)
-		excludeVideo := base == plexBaseArtist || (t.MediaClass != "" && t.MediaClass != frontend.MediaClassVideo)
+		excludeVideo := s.leavesOutVideos(ctx, t)
 		var titles []frontend.Title
 		switch t.Type {
 		case frontend.TypeShow, frontend.TypeSeason:
@@ -330,6 +339,7 @@ func (s *Server) queueResumeSource(ctx context.Context, pr *Request, path, raw s
 		if err != nil {
 			return nil, true, err
 		}
+		ctx = s.withHomePins(ctx, pr, q)
 		directory := q.Get("contentDirectoryID")
 		var sec Section
 		var ids []int
@@ -358,7 +368,18 @@ func (s *Server) queueResumeSource(ctx context.Context, pr *Request, path, raw s
 		if path == "/hubs/home/onDeck" && !s.homeContinueEnabled(ctx, pr) {
 			return nil, true, frontend.ErrNotFound
 		}
-		items, state := s.continueExperience(pr).Row(ctx, pr.User, "", plexOnDeckLimit)
+		limit := plexOnDeckLimit
+		if path == "/hubs/home/onDeck" {
+			q, err := url.ParseQuery(raw)
+			if err != nil {
+				return nil, true, err
+			}
+			if ctx = s.withHomePins(ctx, pr, q); leavesOutPlugins(ctx) {
+				limit = 0
+			}
+		}
+		items, state := s.continueExperience(pr).Row(ctx, pr.User, "", limit)
+		items = s.withoutUnpinnedPlugins(ctx, items)
 		matches := func(t *frontend.Title) bool {
 			return isPlayable(t.Type) && (path != "/hubs/home/onDeck" || t.Type == frontend.TypeEpisode)
 		}
@@ -424,38 +445,6 @@ func (s *Server) expandURIWith(ctx context.Context, pr *Request, uri string, for
 		if err != nil {
 			return nil, err
 		}
-		if generation := q.Get(shelfGenerationParam); forQueue && generation != "" {
-			g, total, ok := s.shelfPageSource(ctx, generation)
-			if !ok || g.expires < s.now().Unix() || g.path != path {
-				return nil, frontend.ErrNotFound
-			}
-			scope, authorized := s.shelfAuthorizationScope(ctx, pr)
-			if !authorized || g.scope != scope {
-				return nil, frontend.ErrNotFound
-			}
-			keys, err := s.shelfPageKeys(ctx, generation, g, 0, min(total, maxExpand))
-			if err != nil {
-				return nil, err
-			}
-			titles, _ := s.visibleOrWatchlistTitles(ctx, pr, s.getTitles(withStoredPolicy(ctx), keys))
-			allowed := make(map[frontend.RatingKey]bool, len(titles))
-			for _, title := range titles {
-				allowed[title.Key] = true
-			}
-			var out []frontend.RatingKey
-			for _, key := range keys {
-				if !allowed[key] {
-					continue
-				}
-				if sub, err := expand(frontend.WithNoContainerExpand(ctx), key); err == nil {
-					out = append(out, sub...)
-				}
-				if len(out) >= maxExpand {
-					break
-				}
-			}
-			return capKeys(out), ctx.Err()
-		}
 		id := q.Get("identifier")
 		if path != "/hubs/items" {
 			id, err = url.PathUnescape(strings.TrimPrefix(path, "/hubs/items/"))
@@ -463,38 +452,111 @@ func (s *Server) expandURIWith(ctx context.Context, pr *Request, uri string, for
 				return nil, err
 			}
 		}
+		generation := q.Get(shelfGenerationParam)
+		revision := cmp.Or(generation, q.Get(publishedHubRevisionParam))
+		if forQueue && generation != "" {
+			scope, authorized := s.shelfAuthorizationScope(ctx, pr)
+			if !authorized || id == "" {
+				return nil, frontend.ErrNotFound
+			}
+			g, total, ok := s.shelfPageSource(ctx, generation)
+			if ok && (g.path != path || g.hub.id != "" && g.hub.id != id) {
+				return nil, frontend.ErrNotFound
+			}
+			if ok && g.expires >= s.now().Unix() && g.scope == scope {
+				keys, err := s.shelfPageKeys(ctx, generation, g, 0, min(total, maxExpand))
+				if err != nil {
+					return nil, err
+				}
+				titles, _ := s.visibleOrWatchlistTitles(ctx, pr, s.getTitles(withStoredPolicy(ctx), keys))
+				allowed := make(map[frontend.RatingKey]bool, len(titles))
+				for _, title := range titles {
+					allowed[title.Key] = true
+				}
+				var out []frontend.RatingKey
+				for _, key := range keys {
+					if !allowed[key] {
+						continue
+					}
+					if sub, err := expand(frontend.WithNoContainerExpand(ctx), key); err == nil {
+						out = append(out, sub...)
+					}
+					if len(out) >= maxExpand {
+						break
+					}
+				}
+				return capKeys(out), ctx.Err()
+			}
+			revision = ""
+		}
+		ctx = s.withHomePins(ctx, pr, q)
 		sections := parseSectionList(q.Get("contentDirectoryID"))
-		var h hubSpec
-		var ok bool
-		if revision := cmp.Or(q.Get(shelfGenerationParam), q.Get(publishedHubRevisionParam)); revision != "" {
-			h, ok, err = s.resolvePublishedHub(ctx, pr, id, revision, q.Get("metadataID"), sections, false)
-		} else if h, ok, err = s.readPublishedHub(ctx, pr, id, "", q.Get("metadataID"), sections, false); err == nil && !ok {
-			h, ok, err = s.findHub(ctx, pr, id, sections, q.Get("metadataID"), maxExpand)
+		resolveRow := func(actx context.Context) ([]frontend.RatingKey, bool, error) {
+			var h hubSpec
+			var ok bool
+			var err error
+			if revision != "" {
+				h, ok, err = s.resolvePublishedHub(actx, pr, id, revision, q.Get("metadataID"), sections, false)
+			} else if h, ok, err = s.readPublishedHub(actx, pr, id, "", q.Get("metadataID"), sections, false); err == nil && !ok {
+				h, ok, err = s.findHub(actx, pr, id, sections, q.Get("metadataID"), maxExpand)
+			}
+			if err != nil || !ok {
+				return nil, ok, err
+			}
+			// Use the rendered row so availability and viewer restrictions match
+			// the items the client was offered, including episode parent policy.
+			noExpandCtx := frontend.WithNoContainerExpand(actx)
+			var out []frontend.RatingKey
+			for _, md := range s.renderHub(actx, pr, h, hubCtx{}).Metadata {
+				k, err := frontend.ParseRatingKey(md.RatingKey)
+				if err != nil {
+					continue
+				}
+				sub, err := expand(noExpandCtx, k)
+				if err == nil {
+					out = append(out, sub...)
+				}
+				if len(out) >= maxExpand {
+					break
+				}
+			}
+			return out, true, nil
 		}
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, frontend.ErrNotFound
-		}
-		// Use the rendered row so availability and viewer restrictions match
-		// the items the client was offered, including episode parent policy.
-		noExpandCtx := frontend.WithNoContainerExpand(ctx)
-		var out []frontend.RatingKey
-		for _, md := range s.renderHub(ctx, pr, h, hubCtx{}).Metadata {
-			k, err := frontend.ParseRatingKey(md.RatingKey)
+		// Observing lets builders omit rows while an index is being built.
+		// Only the ordinary read can supply the queue, including on retries.
+		var deadline time.Time
+		for {
+			epoch := frontend.HomeWorkEpochFor(ctx)
+			out, ok, err := resolveRow(ctx)
 			if err != nil {
-				continue
+				return nil, err
 			}
-			sub, err := expand(noExpandCtx, k)
-			if err == nil {
-				out = append(out, sub...)
+			if forQueue && len(out) == 0 {
+				if deadline.IsZero() {
+					deadline = time.Now().Add(playQueueRowWait)
+				}
+				// Probe with a fresh memo so a cached miss cannot hide pending
+				// work. It may already have settled since the ordinary read.
+				var work frontend.HomeWork
+				if _, _, err := resolveRow(work.Observe(reqmemo.With(reqmemo.Detach(ctx)))); err != nil {
+					return nil, err
+				}
+				if work.Awaited() || frontend.HomeWorkEpoch() != epoch {
+					if !waitHomeWorkSettled(ctx, epoch, deadline) {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						return nil, frontend.ErrNotAvailable
+					}
+					ctx = reqmemo.With(reqmemo.Detach(ctx))
+					continue
+				}
 			}
-			if len(out) >= maxExpand {
-				break
+			if !ok {
+				return nil, frontend.ErrNotFound
 			}
+			return out, nil
 		}
-		return out, nil
 	case reMetadataPath.MatchString(path):
 		m := reMetadataPath.FindStringSubmatch(path)
 		keys, err := parseKeys(m[1])
@@ -651,6 +713,28 @@ func (s *Server) expandURIWith(ctx context.Context, pr *Request, uri string, for
 	return nil, fmt.Errorf("unsupported uri path %q", path)
 }
 
+// waitHomeWorkSettled waits until deferred home work has settled past
+// epoch, the person has gone, or the deadline passes. It only watches
+// the epoch counter; nothing is read again until it moves.
+func waitHomeWorkSettled(ctx context.Context, epoch uint64, deadline time.Time) bool {
+	for {
+		left := time.Until(deadline)
+		if left <= 0 || ctx.Err() != nil {
+			return false
+		}
+		if frontend.HomeWorkEpoch() != epoch {
+			return true
+		}
+		timer := time.NewTimer(min(left, 100*time.Millisecond))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+	}
+}
+
 func capKeys(ks []frontend.RatingKey) []frontend.RatingKey {
 	if len(ks) > maxExpand {
 		return ks[:maxExpand]
@@ -674,6 +758,22 @@ func windowKeys(ks []frontend.RatingKey, startIdx int) (window []frontend.Rating
 	}
 	hi := lo + maxExpand
 	return ks[lo:hi], lo, len(ks) - hi
+}
+
+// shuffleWindowKeys caps ks to maxExpand items drawn from the whole list and
+// returns the count of omitted ones. The drawn items keep their order, which
+// the queue restores when shuffle is turned off.
+func shuffleWindowKeys(ks []frontend.RatingKey) (window []frontend.RatingKey, omitted int) {
+	if len(ks) <= maxExpand {
+		return ks, 0
+	}
+	picked := rand.Perm(len(ks))[:maxExpand]
+	slices.Sort(picked)
+	window = make([]frontend.RatingKey, 0, maxExpand)
+	for _, at := range picked {
+		window = append(window, ks[at])
+	}
+	return window, len(ks) - maxExpand
 }
 
 // ---------------------------------------------------------------------------

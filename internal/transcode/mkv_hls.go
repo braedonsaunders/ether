@@ -39,15 +39,15 @@ func HLSContainer(caps core.ClientCaps, videoCodec, audioCodec string) string {
 	if ts && videoCodec == "hevc" && (caps.Protocol == "jellyfin" || caps.Protocol == "emby") && segmentContainer("", audioCodec) == ContainerMPEGTS {
 		// Infuse uses its own player and explicitly lists HEVC in its TS
 		// target. Other Apple players still require fMP4 for HEVC.
-		if !appleClient(caps) || (clientreg.InfuseJellyfin(caps.Product) && caps.SupportsVideo("hevc")) {
+		if !AppleClient(caps) || (clientreg.InfuseJellyfin(caps.Product) && caps.SupportsVideo("hevc")) {
 			return ContainerMPEGTS
 		}
 	}
 	return segmentContainer(videoCodec, audioCodec)
 }
 
-// appleClient reports an identity naming an Apple platform or player.
-func appleClient(caps core.ClientCaps) bool {
+// AppleClient reports an identity naming an Apple platform or player.
+func AppleClient(caps core.ClientCaps) bool {
 	identity := strings.ToLower(caps.Platform + " " + caps.Product + " " + caps.Device + " " + caps.DeviceName)
 	for _, token := range strings.FieldsFunc(identity, func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9') }) {
 		switch token {

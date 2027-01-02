@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -21,6 +22,9 @@ type Capabilities struct {
 	CacheVerdicts bool `json:"cacheVerdicts,omitempty"`
 	// CachedPlaybackOnly: Ether can stream cached files but cannot start downloads.
 	CachedPlaybackOnly bool `json:"cachedPlaybackOnly,omitempty"`
+	// DeliveryChoice: the console offers how this service's files are
+	// delivered.
+	DeliveryChoice bool `json:"deliveryChoice,omitempty"`
 }
 
 // KindInfo is one registered debrid provider kind: everything the
@@ -78,6 +82,10 @@ func KindInfos() []KindInfo {
 	for i, k := range kinds {
 		k.factory = nil
 		k.Allowed = config.DebridKindAllowed(k.Kind)
+		// TorBox's links carry the account's key today, so a choice would do
+		// nothing there. ETHER_MEDIA_DELIVERY_PROVIDERS still sends one that
+		// does not.
+		k.Capabilities.DeliveryChoice = k.Kind != config.DebridTorBox && slices.Contains(config.DebridDirectLinkKinds, k.Kind)
 		out[i] = k
 	}
 	return out

@@ -2,11 +2,13 @@ package identity
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 )
 
 // GrantScope revalidates access and returns the stable refresh-family binding.
@@ -49,13 +51,19 @@ func (g *Grants) GrantScopeCurrent(ctx context.Context, surface, scope string, d
 		return nil, core.ErrUnauthorized
 	}
 	now := g.now().UnixMilli()
-	var viewerID int64
-	err := g.db.QueryRowContext(ctx, `SELECT f.viewer_id FROM identity_refresh_families f JOIN identity_grants g ON g.hash=f.access_hash AND g.viewer_id=f.viewer_id AND g.surface=f.surface AND g.device_id=f.device_id JOIN auth_users u ON u.id=f.viewer_id WHERE f.id=? AND f.surface=? AND f.device_id=? AND f.revoked=0 AND f.absolute_expiry>? AND f.idle_expiry>? AND g.revoked=0 AND g.expires>? AND u.active=1 AND (u.origin<>'dlna_guest' OR f.surface='dlna')`, scope, surface, device.ID, now, now, now).Scan(&viewerID)
+	row, err := mediacheck.Ask(ctx, sha256.Sum256([]byte(scope+surface+"\x00"+device.ID)), func(ctx context.Context) ([4]int64, error) {
+		var a [4]int64
+		err := g.db.QueryRowContext(ctx, `SELECT f.viewer_id,f.absolute_expiry,f.idle_expiry,g.expires FROM identity_refresh_families f JOIN identity_grants g ON g.hash=f.access_hash AND g.viewer_id=f.viewer_id AND g.surface=f.surface AND g.device_id=f.device_id JOIN auth_users u ON u.id=f.viewer_id WHERE f.id=? AND f.surface=? AND f.device_id=? AND f.revoked=0 AND f.absolute_expiry>? AND f.idle_expiry>? AND g.revoked=0 AND g.expires>? AND u.active=1 AND (u.origin<>'dlna_guest' OR f.surface='dlna')`, scope, surface, device.ID, now, now, now).Scan(&a[0], &a[1], &a[2], &a[3])
+		return a, err
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, core.ErrUnauthorized
 	}
 	if err != nil {
 		return nil, err
 	}
-	return g.viewers.ActiveUser(ctx, viewerID)
+	if mediacheck.Silent(ctx) && min(row[1], row[2], row[3]) <= g.now().UnixMilli() {
+		return nil, core.ErrUnauthorized
+	}
+	return g.viewers.ActiveUser(ctx, row[0])
 }

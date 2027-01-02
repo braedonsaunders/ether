@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -87,24 +88,8 @@ func (s *Service) storeJoined(ctx context.Context, titles []core.Title, now time
 	if s.upserter == nil {
 		return titles, nil
 	}
-	if batch, ok := s.upserter.(interface {
-		UpsertCollectionTitlesAt(context.Context, []core.Title, time.Time) error
-	}); ok {
-		if err := batch.UpsertCollectionTitlesAt(ctx, titles, now); err != nil {
-			return nil, fmt.Errorf("collections: mirror source batch: %w", err)
-		}
-	} else if batch, ok := s.upserter.(interface {
-		UpsertCollectionTitles(context.Context, []core.Title) error
-	}); ok {
-		if err := batch.UpsertCollectionTitles(ctx, titles); err != nil {
-			return nil, fmt.Errorf("collections: mirror source batch: %w", err)
-		}
-	} else {
-		for _, t := range titles {
-			if err := s.upserter.UpsertTitle(ctx, t, t.IsReleased(now)); err != nil {
-				return nil, fmt.Errorf("collections: store title %s: %w", t.Key, err)
-			}
-		}
+	if err := s.storeInTurn(ctx, len(titles), func() error { return s.storeTitles(ctx, titles, now) }); err != nil {
+		return nil, err
 	}
 	// Reload so entries carry what the mirror knows (details fetched
 	// earlier, content ratings) on top of the summary.
@@ -122,23 +107,62 @@ func (s *Service) storeJoined(ctx context.Context, titles []core.Title, now time
 	return titles, nil
 }
 
+func (s *Service) storeTitles(ctx context.Context, titles []core.Title, now time.Time) error {
+	if batch, ok := s.upserter.(interface {
+		UpsertCollectionTitlesAt(context.Context, []core.Title, time.Time) error
+	}); ok {
+		if err := batch.UpsertCollectionTitlesAt(ctx, titles, now); err != nil {
+			return fmt.Errorf("collections: mirror source batch: %w", err)
+		}
+		return nil
+	}
+	if batch, ok := s.upserter.(interface {
+		UpsertCollectionTitles(context.Context, []core.Title) error
+	}); ok {
+		if err := batch.UpsertCollectionTitles(ctx, titles); err != nil {
+			return fmt.Errorf("collections: mirror source batch: %w", err)
+		}
+		return nil
+	}
+	for _, t := range titles {
+		if err := s.upserter.UpsertTitle(ctx, t, t.IsReleased(now)); err != nil {
+			return fmt.Errorf("collections: store title %s: %w", t.Key, err)
+		}
+	}
+	return nil
+}
+
 // readBuild answers a read request that meets a never-built collection
 // without writing. It evaluates read-only, returns that result and hands the
 // same evaluation to a detached saver that stores it as a background turn.
 // Nobody waits on the save. Concurrent first opens share one evaluation and
 // one save, and an open while the save runs reads the evaluated result.
 func (s *Service) readBuild(ctx context.Context, row *specRow, viewerAirBuild bool) (*memberSet, error) {
-	bk := buildKey{row.id, row.rawSpec}
+	bk := row.buildKey()
 	s.mu.Lock()
 	ms := s.unsaved[bk]
 	s.mu.Unlock()
 	if ms != nil {
 		return ms, nil
 	}
+	if list := s.listBeingBuilt(bk); list != nil && catalogueOnly(row.spec) {
+		// A build that reads the catalogue alone, begun by the save, is further than a
+		// second one would be. Nobody waits until it is stored, either.
+		select {
+		case <-list.ready:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if list.members != nil || errors.Is(list.err, errBuildSuperseded) {
+			return list.members, list.err
+		}
+	}
 	return s.readFlights.DoDetached(ctx, bk, func(ctx context.Context) (*memberSet, error) {
-		ctx, cancel := context.WithTimeout(ctx, evaluationBudget(row.spec))
-		defer cancel()
-		pb, err := s.evaluateBuild(ctx, row, viewerAirBuild, &deferredWrites{})
+		var pb *pendingBuild
+		_, err := s.withinLimit(ctx, row, func(ctx context.Context) (_ *memberSet, err error) {
+			pb, err = s.evaluateBuild(ctx, row, viewerAirBuild, &deferredWrites{})
+			return nil, err
+		})
 		if err != nil {
 			s.noteBuild(row, bk, nil, err, viewerAirBuild)
 			return nil, err
@@ -153,6 +177,11 @@ func (s *Service) readBuild(ctx context.Context, row *specRow, viewerAirBuild bo
 		s.saveDetached(bk, pb, ms)
 		return ms, nil
 	})
+}
+
+// catalogueOnly reports whether a spec's list comes from the catalogue alone.
+func catalogueOnly(sp core.CollectionSpec) bool {
+	return !slices.ContainsFunc(sp.Sources, func(src core.CollectionSource) bool { return src.Kind != "catalog" })
 }
 
 // evaluatedMembers is the membership of an evaluated, unsaved build.
@@ -178,10 +207,10 @@ func (s *Service) saveDetached(bk buildKey, pb *pendingBuild, evaluated *memberS
 	}
 	if !s.background.Start(func(parent context.Context) {
 		defer done()
-		ctx, cancel := context.WithTimeout(store.MaintenanceWrite(parent), evaluationBudget(pb.row.spec))
-		defer cancel()
-		_, err := s.flights.DoDetached(ctx, bk, func(ctx context.Context) (*buildFlightResult, error) {
-			ms, err := s.storeBuild(ctx, pb)
+		_, err := s.flights.DoDetached(store.MaintenanceWrite(parent), bk, func(ctx context.Context) (*buildFlightResult, error) {
+			ms, err := s.withinLimit(ctx, pb.row, func(ctx context.Context) (*memberSet, error) {
+				return s.storeBuild(ctx, pb)
+			})
 			s.noteBuild(pb.row, bk, ms, err, false)
 			return &buildFlightResult{members: ms}, err
 		})

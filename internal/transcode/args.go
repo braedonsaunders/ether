@@ -23,7 +23,6 @@ type runSpec struct {
 	hardwareSkipReason  string
 	hardwareOwner       hardwareOwner
 	hardwareReservation *hardwareReservation
-	vaapiToneDecision   *VAAPIToneDecision
 	ArchiveInput        bool
 	ArchiveTrim         time.Duration
 	ArchiveRetuned      bool
@@ -34,7 +33,6 @@ type runSpec struct {
 	CopyOrigin          bool // retain audio from the measured video presentation origin
 
 	qualityRejectedSpeed  float64
-	toneMapQualityLift    bool
 	tryUnmeasuredSoftware bool
 
 	// CopyOriginLead is how long before its presentation the measured origin
@@ -46,15 +44,19 @@ type runSpec struct {
 	AuthoredTimeline bool
 	QSVMode          string // session-local retry override; never mutates shared capabilities
 	SilenceAudio     bool
+	// PadAudio goes on with silence where the sound of the source ends.
+	PadAudio bool
 	// Only a retry of an initial run whose muxer wrote a wrapped tfdt.
 	NormalizeNegativeDTS bool
 	// KeepSourceRecord drops the in-band parameter set rebuild after the
 	// filter failed to start on this session's source record.
 	KeepSourceRecord    bool
 	TextSubtitlePaths   map[int]string
-	TextBurnPath        string // standalone local track for the subtitles filter
-	TextBurnFonts       string // local directory containing the track's attached fonts
-	SubtitleDir         string // session directory holding normalized external subtitles
+	TextBurnPath        string       // standalone local track for the subtitles filter
+	TextBurnFonts       string       // local directory containing the track's attached fonts
+	JoinedRuns          bool         // the session is encoded in several runs that have to join unnoticed
+	burn                *burnStretch // the lines TextBurnPath has to hold; nil = the whole track
+	SubtitleDir         string       // session directory holding normalized external subtitles
 	SoftSubtitlePath    string
 	SoftSubtitleIndex   int
 	LoopInput           bool
@@ -319,9 +321,8 @@ func buildArgs(s runSpec) []string {
 	if s.Decision.Container == ContainerMPEGTS {
 		var segmentOptions []string
 		if s.Decision.EncodesVideo(s.Info) && s.Decision.AudioCopy && !s.LiveInput && !s.LoopInput && !s.RTXTimeline && s.ChunkDir == "" && len(s.KeyTimes) == 0 && (!s.AuthoredTimeline || s.RampClock) {
-			if encoder, _ := s.videoEncoder(); encoder == "h264_nvenc" {
-				_, _, reorder := nvencFramePlan(s)
-				if reorder == 0 {
+			if encoder, _ := s.videoEncoder(); encoder == "h264_nvenc" || s.joinsWithoutReorder() {
+				if h264ReorderFrames(s) == 0 {
 					// With no video reorder, negative copied-audio priming
 					// otherwise shifts only the initial child muxer's clock.
 					// Keep the planned zero-reorder clock on every run.
@@ -480,12 +481,13 @@ func appendSoftSubtitleOutput(args []string, s runSpec) []string {
 // leaves its HDR10 or SDR base as it is, byte for byte. HEVC carries the layer in
 // NAL units of two types of its own. dovi_rpu also reads all the others, and refuses
 // every keyframe of a film whose buffering period names a decoder model that its
-// SPS does not have (#1941): then no segment ever begins. Only Matroska needs it
-// all the same, whose muxer would go on writing the Dolby Vision record.
-func stripDolbyVisionFilter(container string, v *core.StreamInfo) string {
+// SPS does not have (#1941): then no segment ever begins. Only a whole Matroska file
+// needs it all the same, whose muxer would go on writing the Dolby Vision record; from
+// a header of its own Ether takes the record out (stripMatroskaDolbyVision).
+func stripDolbyVisionFilter(s runSpec, v *core.StreamInfo) string {
 	const units = "filter_units=remove_types=62|63"
 	switch {
-	case v.Codec == "hevc" && container != ContainerMatroska:
+	case v.Codec == "hevc" && (s.Decision.Container != ContainerMatroska || s.matroskaHeaderFile()):
 		return units
 	case v.DolbyVisionProfile == 7:
 		// Older versions of dovi_rpu remove the trailing RPU only.
@@ -598,10 +600,16 @@ func buildCodecArgs(s runSpec) []string {
 			input = u.String()
 		}
 	}
+	hevcConfigInput := input != s.Input
+	input = keepTracksInput(s, input)
 	a := findStream(s.Info, d.AudioStream, "audio")
-	if s.SilenceAudio && a != nil {
+	if (s.SilenceAudio || s.PadAudio) && a != nil {
 		if d.AudioCopy {
 			d.AudioCodec, d.AudioChannels, d.AudioSampleRate = a.Codec, a.Channels, a.SampleRate
+			// A 7.1 track can be copied, but the Dolby encoders stop at 5.1.
+			if a.Codec == "ac3" || a.Codec == "eac3" {
+				d.AudioChannels = outputChannels(a.Codec, a)
+			}
 		}
 		d.AudioCopy = false
 	}
@@ -768,6 +776,9 @@ func buildCodecArgs(s runSpec) []string {
 		args = append(args, "-qsv_device", s.Accel.Device)
 	}
 	args = append(args, vp.inputArgs...)
+	if lighterLiveRate(s) && !v.Interlaced && liveScan(v) != "interlaced" {
+		args = append(args, "-skip_frame", "noref")
+	}
 	args = append(args, inputTimestampArgs(s)...)
 	if s.LoopInput {
 		args = append(args, "-stream_loop", "-1")
@@ -812,10 +823,17 @@ func buildCodecArgs(s runSpec) []string {
 			// retained title timestamps report the true position.
 			noAccurateSeek = true
 		}
+		early, video, burned := burnedPictureSeek(s)
+		if burned {
+			seek = secs(early)
+		}
 		if noAccurateSeek {
 			args = append(args, "-noaccurate_seek")
 		}
 		args = append(args, "-ss", seek)
+		if burned {
+			args = append(args, fmt.Sprintf("-bsf:%d", v.Index), fmt.Sprintf("noise=amount=0:drop='lt(pts*tb,%.9f)'", s.onInputClock(video, early).Seconds()))
+		}
 	}
 	if s.httpCopyTimestamps() {
 		args = append(args, "-copyts")
@@ -857,7 +875,19 @@ func buildCodecArgs(s runSpec) []string {
 			}
 		}
 
-		args = append(args, "-re", "-f", "lavfi", "-i", fmt.Sprintf("anullsrc=r=%d:cl=%s", decisionAudioRate(d), layout))
+		if s.LiveInput {
+			args = append(args, "-re")
+		} else {
+			// The picture of a film keeps its place on the title clock, and the
+			// silence, which never ends by itself, goes on for as long.
+			if s.titleClock() && s.Start > 0 {
+				args = append(args, "-itsoffset", secs(s.Start))
+			}
+			if remain := s.Info.Duration - s.Start; remain > 0 {
+				args = append(args, "-t", secs(remain))
+			}
+		}
+		args = append(args, "-f", "lavfi", "-i", fmt.Sprintf("anullsrc=r=%d:cl=%s", decisionAudioRate(d), layout))
 	}
 	if androidGap {
 		ch := decisionAudioChannels(d, nil)
@@ -939,7 +969,6 @@ func buildCodecArgs(s runSpec) []string {
 		if d.VideoCopy {
 			args = append(args, "-c:v", "copy")
 			inBandTS := d.Container == ContainerMPEGTS && s.copyInBandHEVC()
-			hevcConfigInput := input != s.Input
 			if container == ContainerMPEGTS && (s.copiesMP4DV8ToHLS() || inBandTS) {
 				// Let TS select its HEVC stream type without inheriting
 				// a MOV sample entry such as dvh1 or dvhe.
@@ -960,7 +989,7 @@ func buildCodecArgs(s runSpec) []string {
 				mp4Sets = ""
 			}
 			if d.StripDolbyVision {
-				filter := stripDolbyVisionFilter(d.Container, v)
+				filter := stripDolbyVisionFilter(s, v)
 				if ps := matroskaCopyParameterSets(d, v); ps != "" {
 					filter += "," + ps
 				}
@@ -1048,7 +1077,11 @@ func buildCodecArgs(s runSpec) []string {
 		if d.AudioCopy {
 			args = append(args, "-c:a", "copy")
 			var audioFilters []string
-			if s.Start > 0 {
+			if early, _, ok := burnedPictureSeek(s); ok && !s.titleClock() {
+				// The input's clock begins at the earlier seek, the run's at Start.
+				at := secs(s.Start - early)
+				audioFilters = append(audioFilters, "noise=amount=0:drop='lt(pts*tb,"+at+")'", "setts=ts=TS-"+at+"/TB")
+			} else if s.Start > 0 {
 				// Input seeking retains copied packets from the preceding
 				// video keyframe. Drop audio preroll without re-encoding or
 				// discarding the video keyframe required to decode a copy
@@ -1115,6 +1148,15 @@ func buildCodecArgs(s runSpec) []string {
 			filters := append([]string(nil), d.AudioFilters...)
 			if (s.CopyOrigin && d.VideoCopy) || mpegtsSeekLead(s) > 0 {
 				filters = append(filters, "atrim=start="+strconv.FormatFloat(s.Start.Seconds(), 'f', 9, 64))
+			} else if early, _, ok := burnedPictureSeek(s); ok {
+				// A warmed encoder trims for itself, below.
+				if _, warmed := hlsAudioPreroll(s); !warmed {
+					at := strconv.FormatFloat(s.onInputClock(s.Start, early).Seconds(), 'f', 9, 64)
+					filters = append(filters, "atrim=start="+at)
+					if !s.titleClock() {
+						filters = append(filters, "asetpts=PTS-"+at+"/TB")
+					}
+				}
 			}
 			if start, ok := hlsAudioPreroll(s); ok {
 				rate := decisionAudioRate(d)
@@ -1148,6 +1190,9 @@ func buildCodecArgs(s runSpec) []string {
 				if s.AudioGainDB > 0 {
 					filters = append(filters, "alimiter=limit=0.891251:level=false:latency=true")
 				}
+			}
+			if s.PadAudio && s.Info.Duration > s.Start {
+				filters = append(filters, "apad=whole_dur="+secs(s.Info.Duration-s.Start))
 			}
 			if len(filters) > 0 {
 				args = append(args, "-af", strings.Join(filters, ","))
@@ -1207,7 +1252,7 @@ func hlsEncodedClockLead(s runSpec) time.Duration {
 		return 0
 	}
 	encoder, _ := s.videoEncoder()
-	if encoder != "libx264" && encoder != "h264_nvenc" {
+	if encoder != "libx264" && encoder != "h264_nvenc" && !s.joinsWithoutReorder() {
 		return 0
 	}
 	if s.RampClock {
@@ -1231,7 +1276,7 @@ func hlsAudioPreroll(s runSpec) (float64, bool) {
 		return 0, false
 	}
 	enc, _ := s.videoEncoder()
-	if enc != "libx264" || hlsOutputFPS(s) <= 0 {
+	if enc != "libx264" && !s.joinsWithoutReorder() || hlsOutputFPS(s) <= 0 {
 		return 0, false
 	}
 	rate := float64(decisionAudioRate(s.Decision))
@@ -1342,8 +1387,7 @@ func hlsAudioRestartCut(s runSpec) float64 {
 	if s.RampClock {
 		clockSpec.FastStart = false
 	}
-	_, _, _, delay := x264FramePlan(clockSpec)
-	return hlsGridVideoStart(s, fps) - float64(delay)/fps
+	return hlsGridVideoStart(s, fps) - float64(h264ReorderFrames(clockSpec))/fps
 }
 
 // hlsRestartLead retains the planned H264 mux clock across restarts.
@@ -1364,7 +1408,7 @@ func hlsRestartLead(s runSpec) time.Duration {
 		return 0
 	}
 	enc, _ := s.videoEncoder()
-	if enc != "libx264" && enc != "h264_nvenc" {
+	if enc != "libx264" && enc != "h264_nvenc" && !s.joinsWithoutReorder() {
 		return 0
 	}
 	if enc == "h264_nvenc" && s.Decision.Container != ContainerMPEGTS {
@@ -1381,8 +1425,25 @@ func hlsRestartLead(s runSpec) time.Duration {
 	if s.FastStart {
 		clockSpec.FastStart = false
 	}
-	delay := h264ReorderFrames(clockSpec)
-	return time.Duration(math.Round(float64(delay) / fps * float64(time.Second)))
+	delay := float64(h264ReorderFrames(clockSpec)) / fps
+	if s.joinsWithoutReorder() && encodedAudio {
+		// Without reordering the encoder's priming is what shifts the clock
+		// of a run that begins at zero.
+		delay = 1024 / float64(decisionAudioRate(s.Decision))
+	}
+	return time.Duration(math.Round(delay * float64(time.Second)))
+}
+
+// joinsWithoutReorder reports a run of a session that is encoded in several
+// joined runs, on an encoder whose B-frame delay isn't planned here: a graphics
+// card's, or any for HEVC. It then encodes without B-frames, so that every run
+// has the same clock.
+func (s runSpec) joinsWithoutReorder() bool {
+	if !s.JoinedRuns || s.AdaptiveHLS || !s.Decision.EncodesVideo(s.Info) {
+		return false
+	}
+	enc, _ := s.videoEncoder()
+	return enc != "libx264"
 }
 
 // hlsNVENCPreroll retains the copied audio preceding an NVENC TS boundary.
@@ -1390,7 +1451,7 @@ func hlsRestartLead(s runSpec) time.Duration {
 // sees it. The same planned lead bounds input preroll and the audio cutoff.
 func hlsNVENCPreroll(s runSpec) time.Duration {
 	enc, _ := s.videoEncoder()
-	if enc != "h264_nvenc" {
+	if _, encodedAudio := hlsAudioPreroll(s); enc != "h264_nvenc" || encodedAudio {
 		return 0
 	}
 	return hlsRestartLead(s)
@@ -1538,7 +1599,7 @@ func nvencFramePlan(s runSpec) (preset string, bframes, reorder int) {
 	if s.LowLatencyRung {
 		preset = "p2"
 	}
-	if s.Decision.H264Level > 0 || s.LowLatencyRung {
+	if s.Decision.H264Level > 0 || s.LowLatencyRung || s.JoinedRuns {
 		bframes = 0
 	}
 	return preset, bframes, bframes
@@ -1556,6 +1617,9 @@ func nvencBFrames(args []string) int {
 }
 
 func h264ReorderFrames(s runSpec) int {
+	if s.joinsWithoutReorder() {
+		return 0
+	}
 	enc, _ := s.videoEncoder()
 	if enc == "h264_nvenc" {
 		_, _, delay := nvencFramePlan(s)
@@ -1568,7 +1632,7 @@ func h264ReorderFrames(s runSpec) int {
 // encodesAudio includes synthetic silence, which replaces even a copied track
 // with an encoder and therefore introduces codec priming too.
 func (s runSpec) encodesAudio() bool {
-	return (!s.Decision.AudioCopy || s.SilenceAudio) && findStream(s.Info, s.Decision.AudioStream, "audio") != nil
+	return (!s.Decision.AudioCopy || s.SilenceAudio || s.PadAudio) && findStream(s.Info, s.Decision.AudioStream, "audio") != nil
 }
 
 // hlsMuxArgs is the HLS muxer part of a run's command line.
@@ -1603,21 +1667,24 @@ func hlsMuxArgs(s runSpec) []string {
 			}
 		}
 	}
+	muxCut := segDur
+	if s.LiveInput && s.Decision.VideoCopy && s.ChunkDir == "" {
+		muxCut = liveCopyCut(s.Info, segDur)
+	}
 	args := []string{
 		"-avoid_negative_ts", "disabled",
 		"-max_muxing_queue_size", "4096",
 		"-f", "hls",
-		"-hls_time", secs(segDur),
+		"-hls_time", secs(muxCut),
 	}
 	if s.LiveKeyframeOpening && start == 0 && segDur >= time.Second {
 		// The private muxer uses an initial time only with a finite list.
-		// Keep enough entries for the collector to see a connect burst.
 		// FFmpeg still cuts exclusively at video keyframes.
 		openingCut := 250 * time.Millisecond
 		if !s.Decision.VideoCopy {
 			openingCut = min(125*time.Millisecond, segDur/16)
 		}
-		args = append(args, "-hls_list_size", "12", "-hls_init_time", secs(openingCut))
+		args = append(args, "-hls_list_size", strconv.Itoa(LiveOpeningList), "-hls_init_time", secs(openingCut))
 	} else {
 		args = append(args, "-hls_list_size", "0", "-hls_playlist_type", "event")
 	}
@@ -1673,6 +1740,32 @@ func hlsMuxArgs(s runSpec) []string {
 		filepath.Join(s.Dir, s.Playlist),
 	)
 	return args
+}
+
+// LiveOpeningList is how many segments the first producer's private playlist names. A
+// provider that sends ahead has ffmpeg write many before the collector looks again, and
+// one it never saw ends the run. This is 30 s with a keyframe every half second. FFmpeg
+// also keeps to the short opening cut until the list is full, so it is no larger.
+const LiveOpeningList = 60
+
+// liveCopyCut is the muxer length of a copied channel. FFmpeg does not count
+// from the last cut: segment n ends at the first keyframe past n times this
+// length. With keyframes a little closer than the target it passed one over
+// every minute or so, and that segment came out twice as long. With half the
+// target no keyframe is passed over unless two of them fit in the target. A 4K
+// HEVC copy has a target that holds such a segment, and is cut at the whole length:
+// more and shorter ones would only slide out of the lists sooner.
+func liveCopyCut(info core.MediaInfo, segDur time.Duration) time.Duration {
+	if HEVC4K(info) {
+		return segDur
+	}
+	return segDur / 2
+}
+
+// HEVC4K reports the picture whose live copy gets a target of 11 s at least.
+func HEVC4K(info core.MediaInfo) bool {
+	v := info.Video()
+	return v != nil && v.Codec == "hevc" && (v.Height >= 2160 || v.Width >= 3840)
 }
 
 // chunkCut is a chunked run's muxer segment length: short enough that the
@@ -1795,10 +1888,10 @@ func cpuToneMap(f features) (string, bool) {
 		return "libplacebo=tonemapping=hable:color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv", true
 	}
 	if f.hasFilter("tonemapx") {
-		return "tonemapx=tonemap=hable:desat=0:t=bt709:m=bt709:p=bt709:format=yuv420p", true
+		return processorTone, true
 	}
 	if f.canOpenCLToneMap() {
-		return "format=p010le,hwupload,tonemap_opencl=tonemap=hable:desat=0:format=nv12,hwdownload,format=nv12", true
+		return "format=p010le,hwupload," + openCLTone(f.openCLPeak, false) + ",hwdownload,format=nv12", true
 	}
 	return "", false
 }
@@ -1889,6 +1982,17 @@ func matroskaSubtitle(s runSpec) *core.StreamInfo {
 		return nil
 	}
 	return sub
+}
+
+// MuxedSourceSubtitle reports a decision whose selected subtitle is a text track
+// of the source file, written into the Matroska segments. Any node that reads the
+// source can write it: nothing is fetched, staged or burned.
+func MuxedSourceSubtitle(info core.MediaInfo, d core.Decision, protocol string) bool {
+	if d.SubtitleStream < 0 || d.BurnSubtitles || protocol != "" && protocol != core.ProtocolHLS {
+		return false
+	}
+	sub := matroskaSubtitle(runSpec{Info: info, Decision: d, Protocol: core.ProtocolHLS})
+	return sub != nil && IsTextSubtitle(sub.Codec) && !sub.External && sub.ExternalURL == ""
 }
 
 // matroskaSubtitleTrackArgs describes the one subtitle track the segments
@@ -2004,6 +2108,18 @@ func planPicture(s runSpec, v *core.StreamInfo, codec string) picturePlan {
 	return pic
 }
 
+// One picture per field, including an unpaired field after a seek. Duplicate
+// the rows so bwdif keeps the decoded parity and interpolates the other rows.
+// Undo scale's automatic SAR change. No pairing delay or frame rate doubling.
+const hevcFieldFilter = "scale=iw:ih*2:flags=neighbor,setsar=sar/2,bwdif=mode=send_frame:parity=auto:deint=all"
+
+func frameFilter(v *core.StreamInfo) string {
+	if v.HEVCFieldSequence {
+		return hevcFieldFilter
+	}
+	return "yadif=mode=send_frame:parity=auto:deint=all"
+}
+
 // planFilterChain chooses the GPU or software filter chain: hardware
 // decode/scale/tone-map when a pipeline applies, else the software
 // convert/tone-map plus finish. size/format size, pad and format software frames.
@@ -2026,7 +2142,7 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 
 	hardwareDeinterlace := (accel == AccelAMF && s.Accel.AMFDeinterlace != "" && s.gpuDecodeRoute(v) == "d3d11va") ||
 		(accel == AccelQSV && s.Accel.QSVDeinterlace)
-	gpuOff := (v.Interlaced && !hardwareDeinterlace) || s.PictureCrop != nil || pic.pad || pic.convert != "" || (pic.tonemap && pic.tenBit && !p010CUDA)
+	gpuOff := v.HEVCFieldSequence || (v.Interlaced && !hardwareDeinterlace) || s.PictureCrop != nil || pic.pad || pic.convert != "" || (pic.tonemap && pic.tenBit && !p010CUDA)
 	dv5 := pic.tonemap && v.DolbyVision && v.DolbyVisionProfile == 5
 	preScaled := false
 	gpuInput, gpuFilters, gpuOK := gpuPipeline(s, accel, pic.w, pic.h, pic.tonemap, pic.tenBit, burn)
@@ -2041,12 +2157,12 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 				w, h = v.Width, v.Height
 			}
 			if w > 0 && h > 0 {
-				input, filters, upload := vaapiToneGraph(method, vaapiDevice(s.Accel), w, h, decodeOK && !v.Interlaced, pic.tenBit, softwareOut)
+				input, filters, upload := vaapiToneGraph(s.Features.openCLPeak, method, vaapiDevice(s.Accel), w, h, decodeOK && !v.Interlaced, pic.tenBit, softwareOut)
 				if v.Interlaced {
 					if decodeOK {
 						input = append(input, "-hwaccel", "vaapi", "-hwaccel_device", vaapiDeviceName)
 					}
-					filters = append([]string{"yadif=mode=send_frame:parity=auto:deint=all"}, filters...)
+					filters = append([]string{frameFilter(v)}, filters...)
 				}
 				if burn {
 					return input, filters, false
@@ -2083,7 +2199,7 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 			return inputArgs, chain, false
 		}
 		hwFrames = true
-	case accel == AccelVideoToolbox && decodeOK && pic.tonemap && !dv5 && !gpuOff && !burn && s.Features.hasFilter("scale_vt") &&
+	case accel == AccelVideoToolbox && decodeOK && pic.tonemap && !s.Features.softwareToneMapOnly && !dv5 && !gpuOff && !burn && s.Features.hasFilter("scale_vt") &&
 		(!s.startupAVCHybrid() || s.Features.scaleVTFormat):
 		// Decode, tone-map and scale on the GPU.
 		inputArgs = append(inputArgs, "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld")
@@ -2131,9 +2247,11 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 		}
 		if decodeOK {
 			inputArgs = append(inputArgs, "-hwaccel", "vaapi", "-hwaccel_device", vaapiDeviceName)
-			if choice := s.vaapiToneDecision; choice != nil && choice.Route == "cpu" && choice.cpuScale &&
-				!gpuOff && !dv5 && !burn && !s.Accel.NoGPUScale && pic.scaling &&
-				pic.w > 0 && pic.h > 0 && pic.w <= v.Width && pic.h <= v.Height {
+			if pic.tonemap && !pic.tenBit && s.Features.hasFilter("tonemapx") && s.Features.hasFilter("scale_vaapi") &&
+				!s.Features.noToneScale && !gpuOff && !dv5 && !burn && !v.Interlaced && s.PictureCrop == nil &&
+				!s.Accel.NoGPUScale && pic.scaling && pic.w > 0 && pic.h > 0 && pic.w <= v.Width && pic.h <= v.Height {
+				// The processor takes the HDR out. The card makes the picture
+				// smaller first, so that only the small one is copied and worked on.
 				inputArgs = append(inputArgs, "-hwaccel_output_format", "vaapi")
 				chain = append(chain, vaapiToneScaleDownload(pic.w, pic.h)...)
 				if pic.setSAR != "" {
@@ -2152,7 +2270,7 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 		// in the software graph until device deinterlacers are probed too;
 		// selecting a GPU scaler alone would preserve combed fields.
 		if v.Interlaced {
-			chain = append(chain, "yadif=mode=send_frame:parity=auto:deint=all")
+			chain = append(chain, frameFilter(v))
 		}
 		switch {
 		case pic.convert != "":
@@ -2161,7 +2279,7 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 			if dv5 && s.Features.hasFilter("tonemapx") {
 				// Jellyfin's DV-aware mapper consumes 10-bit 4:2:0 and uses
 				// the decoder's RPU side data for IPT reshaping.
-				chain = append(chain, "format=yuv420p10le", "tonemapx=tonemap=hable:desat=0:t=bt709:m=bt709:p=bt709:format=yuv420p:apply_dovi=1")
+				chain = append(chain, "format=yuv420p10le", processorTone+":apply_dovi=1")
 			} else if !dv5 && !pic.tenBit && s.Features.hasFilter("tonemapx") {
 				// Jellyfin's SIMD 10-bit YUV tone-mapper avoids single-threaded
 				// float32 RGB conversion on CPU filter paths (such as Windows QSV
@@ -2170,7 +2288,7 @@ func planFilterChain(s runSpec, v *core.StreamInfo, pic picturePlan, accel strin
 					chain = size(chain)
 					preScaled = true
 				}
-				chain = append(chain, "format=yuv420p10le", "tonemapx=tonemap=hable:desat=0:t=bt709:m=bt709:p=bt709:format=yuv420p")
+				chain = append(chain, "format=yuv420p10le", processorTone)
 			} else if !dv5 {
 				if filt, ok := cpuToneMap(s.Features); ok {
 					if strings.Contains(filt, "tonemap_opencl") {
@@ -2324,6 +2442,9 @@ func planEncodeArgs(s runSpec, pic picturePlan, enc, codec string, hwFrames bool
 				params += ":bframes=4:b-pyramid=1"
 			}
 		}
+		if s.joinsWithoutReorder() {
+			params += ":open-gop=0:bframes=0"
+		}
 		if s.LiveInput && !s.AdaptiveHLS {
 			// Publish independent cuts without waiting for the VOD lookahead.
 			params += ":open-gop=0"
@@ -2469,18 +2590,20 @@ func planEncodeArgs(s runSpec, pic picturePlan, enc, codec string, hwFrames bool
 		} else {
 			e = append(e, "-refs", "3", "-bf", "2")
 		}
-		if s.Decision.H264FrameRate > 0 {
-			e = append(e, "-r", strconv.FormatFloat(s.Decision.H264FrameRate, 'f', -1, 64))
-		}
+	}
+	if codec == "h264" && s.Decision.H264Level > 0 && s.Decision.H264FrameRate > 0 || lighterLiveRate(s) {
+		e = append(e, "-r", strconv.FormatFloat(s.Decision.H264FrameRate, 'f', -1, 64))
 	}
 	if codec == "hevc" {
 		e = append(e, "-tag:v", "hvc1")
 	}
-	liveToneMap := s.LiveInput && strings.HasSuffix(enc, "_vaapi") && pic.tonemap && s.Info.Video() != nil && s.Info.Video().FrameRate > 30
-	if liveToneMap || s.LiveInput && enc == "h264_vaapi" && PreferH264LiveRelay(s.Accel, s.Info, pic.tonemap) {
+	if s.LiveInput && strings.HasSuffix(enc, "_vaapi") {
+		// With its own B-frame default a card's driver can take every picture of
+		// a channel and give none back, depending on where the stream was joined.
 		e = append(e, "-bf", "0")
-	} else if s.AdaptiveHLS && enc != "libx264" && enc != "libx265" {
-		// Hardware presets can choose different reordering between rungs.
+	} else if (s.AdaptiveHLS || s.joinsWithoutReorder()) && enc != "libx264" && enc != "libx265" {
+		// Hardware presets can choose different reordering between rungs, and
+		// between two runs that have to join.
 		e = append(e, "-bf", "0")
 	}
 	// Tag the output colours. Not with GPU frames: the hardware filters set
@@ -2516,10 +2639,6 @@ func planVideo(s runSpec, v *core.StreamInfo) videoPlan {
 	d := s.Decision
 	var p videoPlan
 	if v == nil || d.VideoCopy {
-		return p
-	}
-	if s.vaapiToneDecision != nil && s.vaapiToneDecision.Route == "unavailable" {
-		p.err = &GraphError{Message: slowVAAPIToneMapMessage(), Code: ReasonEncoderToneMapCapacity}
 		return p
 	}
 	codec := d.VideoCodec
@@ -2627,6 +2746,8 @@ func planVideo(s runSpec, v *core.StreamInfo) videoPlan {
 		chain = append([]string{"trim=start=" + secs(s.Start)}, chain...)
 	} else if mpegtsSeekLead(s) > 0 {
 		chain = append([]string{"trim=start=" + strconv.FormatFloat(s.Start.Seconds(), 'f', 9, 64)}, chain...)
+	} else if early, _, ok := burnedPictureSeek(s); ok {
+		chain = append([]string{"trim=start=" + strconv.FormatFloat(s.onInputClock(s.Start, early).Seconds(), 'f', 9, 64)}, chain...)
 	}
 	if gpu := nvencDevice(s.Accel); gpu != "" && hasHardwareDecode(chainInput) {
 		chainInput = append(chainInput, "-hwaccel_device", gpu)
@@ -2690,10 +2811,15 @@ func planVideo(s runSpec, v *core.StreamInfo) videoPlan {
 		// audio keeps too.
 		if s.Start > 0 && !s.titleClock() {
 			pre += ",setpts=PTS-STARTPTS"
+			rebase := "setpts=PTS-STARTPTS"
+			if early, _, ok := burnedPictureSeek(s); ok {
+				// The track's first event is from before Start.
+				rebase = "setpts=PTS-" + secs(s.Start-early) + "/TB"
+			}
 			if subScale == "null" {
-				subScale = "setpts=PTS-STARTPTS"
+				subScale = rebase
 			} else {
-				subScale = "setpts=PTS-STARTPTS," + subScale
+				subScale = rebase + "," + subScale
 			}
 		}
 		overlay := "overlay=eof_action=pass," + strings.Join(post, ",")

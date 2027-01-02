@@ -52,6 +52,9 @@ func (p *Plate) trim() (color.NRGBA, bool) {
 
 // glassFill returns the plate's colour at x across [0,1] and its label ink.
 func (p *Plate) glassFill(art *artColors) (func(float64) rgbf, color.NRGBA) {
+	if p.Style != "frosted" || art == nil { // a black or metal plate shows nothing of the art
+		return func(float64) rgbf { return rgbf{} }, inkDark
+	}
 	if p.Glass != nil && p.Glass.Tone == "shade" {
 		l, r := art.shades(art.foot, 1)
 		c := l.mix(r, .5)
@@ -156,17 +159,29 @@ func blurPlane(src []float64, w, h int, sigma float64) []float64 {
 		kernel[i] /= sum
 	}
 	tmp, out := make([]float64, len(src)), make([]float64, len(src))
+	// Both passes add whole rows, so neither jumps about in memory.
+	edged := make([]float64, w+2*half)
 	for y := range h {
-		for x := range w {
-			for i, k := range kernel {
-				tmp[y*w+x] += k * src[y*w+min(max(x+i-half, 0), w-1)]
+		row := src[y*w : (y+1)*w]
+		for i := range half {
+			edged[i], edged[half+w+i] = row[0], row[w-1]
+		}
+		copy(edged[half:], row)
+		to := tmp[y*w : (y+1)*w]
+		for i, k := range kernel {
+			from := edged[i : i+w]
+			for x := range to {
+				to[x] += k * from[x]
 			}
 		}
 	}
 	for y := range h {
-		for x := range w {
-			for i, k := range kernel {
-				out[y*w+x] += k * tmp[min(max(y+i-half, 0), h-1)*w+x]
+		to := out[y*w : (y+1)*w]
+		for i, k := range kernel {
+			at := min(max(y+i-half, 0), h-1) * w
+			from := tmp[at : at+w]
+			for x := range to {
+				to[x] += k * from[x]
 			}
 		}
 	}

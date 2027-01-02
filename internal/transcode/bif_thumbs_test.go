@@ -610,6 +610,65 @@ func TestThumbnailsInspectorCoverageAndSeekIslands(t *testing.T) {
 	}
 }
 
+// The slots an app is told of are those that a sheet has a frame of its own
+// for, wherever they lie.
+func TestThumbnailsSlots(t *testing.T) {
+	const sec = time.Second
+	duration := 45*time.Minute + 5*sec // 271 slots
+	for _, c := range []struct {
+		name          string
+		frames, times []time.Duration // times are the frames that slots show
+	}{
+		{"none", nil, nil},
+		{"the first", []time.Duration{0}, nil},
+		{"after a resume", []time.Duration{40 * time.Minute, 40*time.Minute + 10*sec, 41 * time.Minute}, nil},
+		{"every 30 seconds", []time.Duration{0, 30 * sec, 60 * sec, 90 * sec}, nil},
+		{"the last", []time.Duration{45 * time.Minute}, nil},
+		{"keyframes beside the grid", []time.Duration{3 * sec, 18 * sec, 20 * sec, 41 * sec}, nil},
+		{"slots that share a keyframe", []time.Duration{2 * sec, 18 * sec, 47 * sec}, []time.Duration{-1, 2 * sec, 18 * sec, 18 * sec, 40 * sec}},
+		{"a frame that no slot shows", []time.Duration{2 * sec, 27 * sec}, []time.Duration{-1, 2 * sec, 18 * sec, -1, 40 * sec}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			th := newTestThumbs(t, &thumbFake{endAt: -1}, nil)
+			th.SetTrickplayFallback("film", fakeJPEG(10, 48))
+			put := func(times []time.Duration, frames ...time.Duration) {
+				th.mu.Lock()
+				defer th.mu.Unlock()
+				e := th.entries["film"]
+				for _, at := range frames {
+					e.frames[at] = fakeJPEG(1, 48)
+				}
+				e.slotTimes = times
+				th.bumpRevisionLocked(e)
+			}
+			check := func(duration time.Duration) {
+				t.Helper()
+				state, _ := th.TrickplayState("film", duration)
+				var want []byte
+				th.mu.Lock()
+				for slot := range core.TrickplayCellCount(duration, th.interval) {
+					if len(th.entries["film"].realFrameLocked(slot)) != 0 {
+						for len(want) <= slot/8 {
+							want = append(want, 0)
+						}
+						want[slot/8] |= 1 << (slot % 8)
+					}
+				}
+				th.mu.Unlock()
+				if !bytes.Equal(state.Slots, want) {
+					t.Errorf("%08b, want %08b", state.Slots, want)
+				}
+			}
+			check(duration)
+			put(c.times, c.frames...)
+			check(duration)
+			put(c.times, 20*time.Minute)
+			check(duration)
+			check(15 * sec) // the title turns out shorter
+		})
+	}
+}
+
 type previewBatchRunner struct {
 	commands []Command
 	failCopy bool
@@ -776,5 +835,72 @@ func TestPreviewDemandRebuildsPreviewsFromBeforeSeekFix(t *testing.T) {
 	reopened.wg.Wait()
 	if _, ok := reopened.TrickplayFrame(source.ReleaseID, time.Minute); !ok || len(runner.commands) != 4 {
 		t.Fatalf("old preview file restored instead of rebuilt: %d invocations", len(runner.commands))
+	}
+}
+
+func TestTrickplayPendingKnowsTheSlot(t *testing.T) {
+	store := NewThumbnails(ThumbOptions{Runner: &previewBatchRunner{}, FFmpeg: "ffmpeg", OnDemand: true})
+	t.Cleanup(func() { _ = store.Close() })
+	request := func(slot, slots int) core.TrickplaySource {
+		return core.TrickplaySource{Request: &core.TrickplayRequest{Start: time.Duration(slot) * store.interval, Slots: slots}}
+	}
+	pending := func(slot int) bool { return store.TrickplayPending("film", slot) }
+	if pending(5) {
+		t.Fatal("a slot is pending without a job")
+	}
+	store.mu.Lock()
+	job := &thumbJob{cancel: func() {}, source: request(4, 3), pending: []core.TrickplaySource{request(20, 1)}}
+	store.running["film"] = job
+	store.mu.Unlock()
+	for slot, want := range map[int]bool{3: false, 4: true, 6: true, 7: false, 20: true, 21: false} {
+		if pending(slot) != want {
+			t.Errorf("slot %d pending: %t, want %t", slot, !want, want)
+		}
+	}
+	store.mu.Lock()
+	job.canceled = true
+	store.mu.Unlock()
+	if pending(5) || !pending(20) {
+		t.Error("a cancelled extraction still counts, or its queue no longer does")
+	}
+	store.mu.Lock()
+	delete(store.running, "film")
+	store.mu.Unlock()
+}
+
+func TestPreviewQueueServesTheSpotUnderThePointer(t *testing.T) {
+	const interval = 10 * time.Second
+	at := func(slot int, viewer context.Context) core.TrickplaySource {
+		return core.TrickplaySource{InputURL: "fixture", Viewer: viewer,
+			Request: &core.TrickplayRequest{Start: time.Duration(slot) * interval, Slots: 3}}
+	}
+	starts := func(job *thumbJob) (slots []int) {
+		for _, src := range job.pending {
+			slots = append(slots, int(src.Request.Start/interval))
+		}
+		return slots
+	}
+	job := &thumbJob{source: at(0, nil)}
+	job.enqueuePreview(at(500, nil), interval) // a sheet nobody hovers over
+	other, leave := context.WithCancel(t.Context())
+	defer leave()
+	job.enqueuePreview(at(400, other), interval) // a second viewer, still waiting
+	// A sweep: every move abandons the previous spot.
+	for slot := 1; slot <= 60; slot++ {
+		viewer, cancel := context.WithCancel(t.Context())
+		job.enqueuePreview(at(slot, viewer), interval)
+		cancel()
+	}
+	job.enqueuePreview(at(77, t.Context()), interval)
+	if got, want := starts(job), []int{77, 400, 500}; !slices.Equal(got, want) {
+		t.Fatalf("queued windows = %v, want %v", got, want)
+	}
+	// Returning to a spot whose earlier request was abandoned asks for it again.
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	job = &thumbJob{source: at(9, gone)}
+	job.enqueuePreview(at(9, t.Context()), interval)
+	if got := starts(job); !slices.Equal(got, []int{9}) {
+		t.Fatalf("queued windows = %v, want the revisited spot", got)
 	}
 }

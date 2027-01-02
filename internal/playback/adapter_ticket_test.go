@@ -10,15 +10,18 @@ import (
 
 func TestRawAdapterTicketProgress(t *testing.T) {
 	h := newHarness(t, nil, nil)
-	title := &core.Title{Key: core.PluginKey(1), Title: "Sample video"}
+	title := &core.Title{Key: core.PluginKey(1), Title: "Sample video", MediaClass: core.MediaClassVideo}
 	const prefix = "ticket/sample/"
-	caps := core.ClientCaps{ClientID: prefix + "raw", Protocol: "plugin:fixture", DeviceName: "Original device", NoPlaybackTelemetry: true}
+	caps := core.ClientCaps{ClientID: prefix + "raw", Protocol: "plugin:fixture", DeviceName: "Original device", PluginName: "Example app", NoPlaybackTelemetry: true}
 	write, done := h.m.TrackRawAdapterDelivery(owner, title, caps, time.Minute)
 	write(7)
 	done()
 	ps, ok := h.m.SessionForSurfaceClient(string(caps.Protocol), owner.ID, caps.ClientID, title.Key)
 	if !ok || ps.BytesServed != 7 || ps.Experience != nil || ps.Client.DeviceName != "Original device" {
 		t.Fatalf("raw playback before telemetry = %+v", ps)
+	}
+	if ps.MediaClass != core.MediaClassVideo || ps.PluginName != "Example app" {
+		t.Fatalf("raw activity media = %q, app = %q", ps.MediaClass, ps.PluginName)
 	}
 	if h.m.SessionActive(ps.ID) {
 		t.Fatal("raw ticket occupied a source admission slot")

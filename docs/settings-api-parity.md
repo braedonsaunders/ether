@@ -59,13 +59,14 @@ owns it.
 
 | Variables | Equivalent settings and precedence |
 | --- | --- |
-| `ETHER_PORT`, `ETHER_CONSOLE_PORT`, `ETHER_MEDIA_DELIVERY`, `ETHER_OWNER_CONTACT`, `ETHER_TRUSTED_PROXIES` | Config section `server`. The trusted proxy override is applied to forwarding checks and the saved list is retained underneath it. |
+| `ETHER_PORT`, `ETHER_CONSOLE_PORT`, `ETHER_MEDIA_DELIVERY`, `ETHER_MEDIA_DELIVERY_PROVIDERS`, `ETHER_OWNER_CONTACT`, `ETHER_TRUSTED_PROXIES` | Config section `server`. The trusted proxy override is applied to forwarding checks and the saved list is retained underneath it. |
 | `ETHER_LOG_LEVEL` | `server.logLevel` is the saved fallback. A CLI flag or environment variable can supply the startup level. The console can change the saved level while running. |
 | `ETHER_PUBLIC_URL`, `ETHER_PUBLISHED_ADDRESSES`, `ETHER_PLEX_LAN_VIEWER_ID`, `ETHER_PLEX_SHOW_UNWATCHED_EPISODE_COUNTS` | `plex`, frontend settings, and server connection status. The saved address list can be changed for use when the public URL override is removed. |
 | `ETHER_JELLYFIN_CUSTOM_CSS`, `ETHER_JELLYFIN_WEB_THEME` | Jellyfin frontend settings. |
 | `ETHER_MAINTENANCE_START`, `ETHER_MAINTENANCE_END` | `config/updates` maintenance hours. |
 | `ETHER_PLEX_MEDIA_DIR` | `transcode.plexMediaDir`. The Media folder of a Plex server that indexes the same files, mounted read-only. Local files use the seek previews stored there. |
 | `ETHER_SEEK_PREVIEWS`, `ETHER_PREFER_DIRECT_VERSIONS` | `transcode.seekPreviews` and `resolver.preferDirectVersions`. |
+| `ETHER_SEEK_PREVIEWS_AHEAD` | `transcode.seekPreviewsAhead`. |
 | `ETHER_USENET_STAGED_HEALTH`, `ETHER_USENET_SERVE_ARTICLE_PREFIX`, `ETHER_RELEASE_BLOCKLIST_URLS`, `ETHER_RELEASE_HEALTH_HUB_URL`, `ETHER_RELEASE_HEALTH_DEFAULTS` | `config/usenet` includes release health configuration and a separate environment status block for hub and list defaults. |
 | `ETHER_ARR_INTEGRATIONS`, `ETHER_USENET_PROVIDERS`, `ETHER_DEBRID_PROVIDERS`, `ETHER_SOURCES_FILE` | Dedicated Arr routes and Usenet, debrid and indexer settings. Declared rows are visible with secrets masked. Change a declared row at its source. Owner-managed rows use the normal save routes. |
 | `ETHER_DEBRID_DEFAULT_URLS`, `ETHER_DEBRID_DEFAULT_URLS_LOCKED`, `ETHER_REAL_DEBRID_SKIP_ADD_NAMES` | `config/debrid` and the Console bootstrap supply the saved and default provider URLs and their lock state. An unlocked default can be replaced per provider. |

@@ -554,12 +554,24 @@ func (m *Manager) TestIndexer(ctx context.Context, cfg config.Indexer, policy co
 // TestIndexerDetailed runs TestIndexer and returns credential-free identity
 // and route details for the request.
 func (m *Manager) TestIndexerDetailed(ctx context.Context, cfg config.Indexer, policy config.ClientIdentity) (TestReport, error) {
-	return TestDetailedWithOptions(core.WithIndexerPurpose(ctx, core.IndexerPurposeTest), cfg, Options{
+	report, err := TestDetailedWithOptions(core.WithIndexerPurpose(ctx, core.IndexerPurposeTest), cfg, Options{
 		ClientIdentity: policy,
 		ProwlarrURL:    m.prowlarrURL(),
 		testDB:         m.db,
 		onEvent:        m.emitEvent,
 	})
+	if err == nil {
+		// The indexer accepts the account again, whatever rest it still has.
+		for _, cl := range m.Clients() {
+			if sameSearchAccount(cl.Config(), cfg) {
+				cl.forgetRefusedAccount()
+				if cl.resetBreakers() {
+					cl.reportRecovery(0)
+				}
+			}
+		}
+	}
+	return report, err
 }
 
 // TestIndexerCaps runs a single t=caps request through the resolved identity
@@ -782,7 +794,7 @@ FROM newznab_request_usage WHERE at>? GROUP BY indexer_id`, t.Add(-24*time.Hour)
 		if until, err := cl.rateLimitUntil(ctx); err == nil && clNow.Before(until) {
 			u.RetryAt = deadlineSeconds(until)
 		}
-		u.Health = indexerHealth(u.Enabled, u.MissingDefinition, u.PausedUntil, u.RetryAt, clNow.Unix())
+		u.Health = indexerHealth(u.Enabled, u.MissingDefinition, cl.refusedHealth(ctx), u.PausedUntil, u.RetryAt, clNow.Unix())
 		today, week, month := map[string][2]int64{}, map[string][2]int64{}, map[string][2]int64{}
 		todayID, weekID, monthID := map[identityReqKey]int64{}, map[identityReqKey]int64{}, map[identityReqKey]int64{}
 		for i := usageDays - 1; i >= 0; i-- {

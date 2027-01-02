@@ -411,7 +411,7 @@ func (s *Store) wanted(ctx context.Context, id int64) (bool, error) {
 
 // unwanted are those of ids that are not wanted, in order.
 func (s *Store) unwanted(ctx context.Context, ids []int64) ([]int64, error) {
-	if ok, err := s.applied(ctx, "keep", renumberStep, showPassStep); err != nil || !ok || len(ids) == 0 {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok || len(ids) == 0 {
 		return nil, err
 	}
 	for range 3 {

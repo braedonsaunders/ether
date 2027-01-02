@@ -16,25 +16,6 @@ import (
 // stored. A person who keeps it too, before or after, has it on the list as
 // any other title.
 
-const (
-	everHeldStep    = 32
-	showReasonsStep = 33
-)
-
-func init() {
-	// ever_held is 1 once a copy was bound, and stays so while the title is
-	// kept: an unbind leaves nothing else that tells a lost copy from one
-	// there never was. On a row from before the step it can be 0 while a copy
-	// is bound: whoever asks takes hold_id for a yes as well. It has a step of
-	// its own: one with an index in it counts as done only once that is built.
-	store.Register("keep", everHeldStep, `ALTER TABLE keep_bindings ADD COLUMN ever_held INTEGER NOT NULL DEFAULT 0;`)
-	// A show's episodes, and what is listed in keep order.
-	store.Register("keep", showReasonsStep, `
-CREATE INDEX keep_reasons_show ON keep_reasons(source,keep_id) WHERE reason='monitor';
-CREATE INDEX keep_reasons_listed ON keep_reasons(keep_id) WHERE reason<>'monitor';
-`)
-}
-
 // ReasonMonitor keeps an episode because its show does.
 const ReasonMonitor = "monitor"
 
@@ -90,7 +71,7 @@ func (s *Store) readListed(ctx context.Context, p *Page, after int64, n int, e E
 	if err := s.pageReady(ctx); err != nil {
 		return err
 	}
-	built, err := s.applied(ctx, "keep", showReasonsStep)
+	built, err := s.applied(ctx, "keep", SchemaStep)
 	if err != nil {
 		return err
 	}

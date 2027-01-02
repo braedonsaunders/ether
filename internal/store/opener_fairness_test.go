@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
+	"log/slog"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -163,12 +165,37 @@ func awaitOpenerMarkerRelease(t *testing.T, ctx context.Context, db *sql.DB) {
 	}
 }
 
+// brokenByCancel is a connection whose first statement is under way when the
+// open gives up: the driver then only says that the connection broke.
+type brokenByCancel struct {
+	driver.Conn
+	giveUp context.CancelFunc
+}
+
+func (c brokenByCancel) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c brokenByCancel) Driver() driver.Driver                        { return nil }
+func (c brokenByCancel) Close() error                                 { return nil }
+func (c brokenByCancel) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	c.giveUp()
+	return nil, driver.ErrBadConn
+}
+
+func TestOpenThatGivesUpDuringAStatementSaysSo(t *testing.T) {
+	ctx, giveUp := context.WithCancel(t.Context())
+	defer giveUp()
+	db := sql.OpenDB(brokenByCancel{giveUp: giveUp})
+	defer db.Close()
+	if _, _, err := beginPostgresMigration(ctx, db, slog.New(slog.DiscardHandler)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the open that gave up returned %v", err)
+	}
+}
+
 func TestOpenReleasesMarkerWhenGrantResultIsLost(t *testing.T) {
 	target, ok := NewTestPostgresTarget(t)
 	if !ok {
 		t.Skip("requires PostgreSQL")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	probe, err := sql.Open(PostgresDriverName, target)
 	if err != nil {
@@ -238,8 +265,10 @@ func TestOpenReleasesMarkerWhenGrantResultIsLost(t *testing.T) {
 	if remaining := waitingOpenerPID(t, ctx, gate); remaining != 0 {
 		t.Fatalf("backend %d returned to the pool with its marker", remaining)
 	}
-	took, err := tryPostgresIndexBuild(ctx, probe, func(*sql.Conn) error { return nil })
-	if err != nil || !took {
+	// Another package's test can build in this database. Its lock is asked for last, once
+	// the session was free and no open waited for it.
+	took, refused, err := tryPostgresIndexBuildFrom(ctx, probe, func(*sql.Conn) error { return nil })
+	if err != nil || !took && refused != buildElsewhere {
 		t.Fatalf("the next builder did not take the session (%v, %v)", took, err)
 	}
 }

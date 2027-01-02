@@ -288,22 +288,18 @@ func (c *Catalog) buildTail(ctx context.Context) error {
 		c.log.Warn("catalog: tail names unreadable", "err", err)
 		names = nil
 	}
-	cfg := c.config()
 	b := &tailBuilder{}
 	demand := c.tmdbDemand()
 	for _, tv := range []bool{false, true} {
 		if !demand.of(tv) {
 			continue
 		}
-		for _, kind := range exportKinds(tv, cfg) {
+		for _, kind := range exportKinds(tv) {
 			info, err := c.exports.EachNamed(ctx, kind, func(row tmdb.ExportRow, name string) error {
 				b.add(tv, row, name)
 				return nil
 			})
 			if err != nil {
-				if kind == tmdb.ExportAdultMovies || kind == tmdb.ExportAdultTV {
-					continue
-				}
 				return err
 			}
 			if b.day.IsZero() && (kind == tmdb.ExportMovies || kind == tmdb.ExportTV) {

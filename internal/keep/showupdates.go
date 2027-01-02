@@ -66,7 +66,7 @@ type showUpdate struct {
 // (OnChange). A provider that fails puts off its show and is no error.
 func (u *ShowUpdates) Next(ctx context.Context) (did bool, wait time.Duration, err error) {
 	s := u.Store
-	if ok, err := s.applied(ctx, "keep", showReasonsStep, showPassStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return false, 0, err
 	}
 	kept, err := s.keptShows(ctx)

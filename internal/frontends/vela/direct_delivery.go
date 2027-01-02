@@ -4,6 +4,8 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -16,6 +18,10 @@ const (
 	directStallWindow     = 2 * time.Minute
 	directSettleWindow    = 15 * time.Second // to fill up after a jump, a pause or a wait of ours
 	directSettled         = 5 * time.Second  // played in a row: it has filled up
+	sourceStretch         = 2 * time.Second  // long enough to tell a late source
+	sourceGap             = time.Millisecond // a shorter one is no wait for the source
+	sourcePiece           = 8 << 20          // bits that a read of the source brings at a time
+	directSmallRead       = 64 << 10         // players read the film's index like that
 )
 
 type directDeliveryWindow struct {
@@ -38,7 +44,116 @@ type directDeliveryWindow struct {
 	playedBps                 float64 // measured by a player that had played for a while
 	playedAt                  time.Time
 	failed                    bool
-	explained                 bool // the log says why the original stays in spite of its pauses
+	explained                 bool          // the log says why the original stays in spite of its pauses
+	sourceLate                time.Time     // when the source was last too slow for the film
+	bufferWaited              time.Duration // the sourceClock when buffering began
+}
+
+// sourceClock adds up, for the file responses of one source and seek, the time in which
+// at least one was being written, and the time in which the player had asked and Ether
+// had nothing to write. It tells when the source was too slow for the film.
+type sourceClock struct {
+	source, seek  uint64
+	mu            sync.Mutex
+	mediaBps      float64
+	open, writing int
+	total         clockReading
+	wait          clockReading   // when the last wait for the source began
+	recent        []clockReading // of earlier waits, the first of them sourceStretch ago
+}
+
+type clockReading struct {
+	at            time.Time
+	waited, wrote time.Duration
+	sent          int64
+	late          time.Time // when the source was last too slow
+}
+
+// note changes the number of open responses, of those being written and of the bytes
+// sent, and returns the sums until now.
+func (c *sourceClock) note(open, writing, sent int) clockReading {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	passed := now.Sub(c.total.at)
+	c.total.at = now
+	waits := c.open > 0 && c.writing == 0
+	if waits {
+		c.total.waited += passed
+		c.judge()
+	} else if c.writing > 0 {
+		c.total.wrote += passed
+	}
+	c.open += open
+	c.writing += writing
+	c.total.sent += int64(sent)
+	if !waits && c.open > 0 && c.writing == 0 {
+		c.wait = c.total
+	}
+	return c.total
+}
+
+// hold is told when Ether itself holds a read back and when that is over. It is taken
+// for a write, which is never the source's fault, and nothing from before it counts
+// afterwards.
+func (c *sourceClock) hold(waiting bool) {
+	if waiting {
+		c.note(0, 1, 0)
+		return
+	}
+	c.mu.Lock()
+	c.recent = nil // no wait adds to it until the note below
+	c.mu.Unlock()
+	c.note(0, -1, 0)
+}
+
+// judge compares where waits begin, because what the source gave before has been sent
+// by then. During a wait, a whole piece may be on its way.
+func (c *sourceClock) judge() {
+	if c.total.at.Sub(c.wait.at) < sourceGap {
+		return
+	}
+	if n := len(c.recent); n == 0 || c.wait.at.Sub(c.recent[n-1].at) >= sourceStretch/4 {
+		c.recent = append(c.recent, c.wait)
+	}
+	for len(c.recent) > 1 && c.wait.at.Sub(c.recent[1].at) >= sourceStretch {
+		c.recent = c.recent[1:]
+	}
+	if c.wait.sourceLateSince(c.recent[0], c.mediaBps, 0) || c.total.sourceLateSince(c.wait, c.mediaBps, sourcePiece) {
+		c.total.late = c.total.at
+	}
+}
+
+// sourceLateSince reports that since then the source could not have fed the film, even
+// with the bits that may be coming, and the line could have. Where nothing was asked
+// for, the line may still have been emptying a buffer, so too much of that proves
+// nothing.
+func (c clockReading) sourceLateSince(then clockReading, mediaBps, coming float64) bool {
+	passed, waited, wrote := c.at.Sub(then.at), c.waited-then.waited, c.wrote-then.wrote
+	bits := float64(c.sent-then.sent) * 8
+	return passed >= sourceStretch && bits+coming < mediaBps*waited.Seconds() && bits >= mediaBps*wrote.Seconds() &&
+		4*(passed-waited-wrote) <= passed
+}
+
+// directClock belongs to the session's source and seek. A response keeps the one it
+// began with. Called with the plan locked.
+func (s *playSession) directClock() *sourceClock {
+	c := s.sourceClock
+	if c == nil || c.source != s.source || c.seek != s.seek {
+		c = &sourceClock{source: s.source, seek: s.seek}
+		s.sourceClock = c
+	}
+	c.mu.Lock()
+	c.mediaBps = s.mediaBps()
+	c.mu.Unlock()
+	return c
+}
+
+// heldBySource is a pause that lasts while the source is late. As long as the player
+// reads the original, no other copy takes over from a source that is only slow. One can
+// once the film goes on as a conversion.
+func (d *directDeliveryWindow) heldBySource(now time.Time) bool {
+	return !d.buffering.IsZero() && now.Sub(d.buffering) >= directBufferingWindow && now.Sub(d.sourceLate) <= directDeliveryGap
 }
 
 // Called only for accepted observations, with the plan locked.
@@ -56,6 +171,14 @@ func (s *playSession) observeDirectDelivery(now time.Time, state string, pos tim
 		*d = directDeliveryWindow{source: s.source, seek: s.seek}
 	}
 	d.observed = now
+	clock := s.directClock().note(0, 0, 0)
+	if clock.late.After(d.sourceLate) {
+		// What was measured until then says nothing about the line. The rules begin
+		// afresh after it, and the pauses go on counting.
+		d.sourceLate = clock.late
+		d.first, d.last, d.bytes, d.samples = time.Time{}, time.Time{}, 0, 0
+		d.clientBps, d.playedBps = 0, 0
+	}
 	waits := s.waitingReads.Load() > 0
 	if jumped || waits || resumes {
 		d.settles = now.Add(directSettleWindow)
@@ -81,12 +204,12 @@ func (s *playSession) observeDirectDelivery(now time.Time, state string, pos tim
 				d.filled = now
 			}
 		}
-		d.buffering, d.bufferPosition = now, pos
+		d.buffering, d.bufferPosition, d.bufferWaited = now, pos, clock.waited
 	} else if state == "playing" && !d.buffering.IsZero() {
 		d.previousBuffer, d.buffering = d.buffering, time.Time{}
 	}
 	d.played = d.played || state == "playing"
-	if throughput > 0 {
+	if throughput > 0 && now.Sub(d.sourceLate) > directDeliveryGap {
 		d.clientBps, d.clientAt = throughput, now
 		if state == "playing" && now.Sub(d.playing) >= directSettled {
 			d.playedBps, d.playedAt = throughput, now
@@ -150,7 +273,7 @@ func (d *directDeliveryWindow) add(start, end time.Time, bytes int64) {
 	if end.Sub(d.previousBuffer) <= 2*directBufferingWindow {
 		since = d.previousBuffer
 	}
-	if since.IsZero() || !end.After(since) || end.Before(d.last) {
+	if since.IsZero() || !end.After(since) || end.Before(d.last) || start.Before(d.sourceLate) {
 		return
 	}
 	if d.first.IsZero() || start.Sub(d.last) > directDeliveryGap || start.Sub(d.first) >= 2*directBufferingWindow {
@@ -246,9 +369,32 @@ func (s *playSession) lineTooSlow(now time.Time, mediaBps float64) (early, slow 
 	rate := d.startupRate(now)
 	early = s.source == 1 && s.seek == 1 && rate > 0 && rate < 0.65*mediaBps
 	if s.client.Features.AdaptiveHLS {
-		return early, early || d.starved(now, mediaBps)
+		return early, early || d.starved(now, mediaBps) || d.heldBySource(now)
 	}
-	return early, early || d.repeatedlyStalled(now)
+	return early, early || d.repeatedlyStalled(now) || d.heldBySource(now)
+}
+
+// weighLine is lineTooSlow with what the next quality may need. anyway says that the
+// film can't go on as it is, even if no quality needs that little.
+func (s *playSession) weighLine(now time.Time, mediaBps float64) (budget float64, slow, anyway bool) {
+	d := &s.directDelivery
+	budget = mediaBps * 0.8
+	if rate := d.lineRate(now); rate > 0 {
+		budget = min(budget, rate*0.8)
+	}
+	early, slow := s.lineTooSlow(now, mediaBps)
+	if early {
+		budget = min(budget, d.startupRate(now)*0.8)
+	}
+	return budget, slow, d.repeatedlyStalled(now) || d.heldBySource(now)
+}
+
+// mediaBps is what the film needs, in bits per second.
+func (s *playSession) mediaBps() float64 {
+	if s.media.BitrateKbps <= 0 && s.media.Size > 0 && s.media.Duration > 0 {
+		return float64(s.media.Size) * 8 / s.media.Duration.Seconds()
+	}
+	return float64(s.media.BitrateKbps) * 1000
 }
 
 // handoffPath uses the adaptive master when negotiated. A player with
@@ -342,22 +488,12 @@ func (i *instance) adaptDirectPlayback(w http.ResponseWriter, r *http.Request, v
 	if d.buffering.IsZero() && !playerFailed || now.Sub(d.attempted) < 2*directBufferingWindow || s.commandActive {
 		return false, true
 	}
-	mediaBps := float64(s.media.BitrateKbps) * 1000
-	if mediaBps <= 0 && s.media.Size > 0 && s.media.Duration > 0 {
-		mediaBps = float64(s.media.Size) * 8 / s.media.Duration.Seconds()
-	}
-	budget := mediaBps * 0.8
-	if rate := d.lineRate(now); rate > 0 {
-		budget = min(budget, rate*0.8)
-	}
-	early, slow := s.lineTooSlow(now, mediaBps)
-	if early {
-		budget = min(budget, d.startupRate(now)*0.8)
-	}
+	mediaBps := s.mediaBps()
+	budget, slow, anyway := s.weighLine(now, mediaBps)
 	if !playerFailed && !slow {
 		return false, true
 	}
-	path := s.handoffPath(budget, mediaBps, !playerFailed && d.repeatedlyStalled(now))
+	path := s.handoffPath(budget, mediaBps, !playerFailed && anyway)
 	if playerFailed && path == nil && s.canHandoff && s.channelID == "" && s.media.Video() != nil {
 		// The first path may already use HLS or have no adaptive renditions.
 		for _, candidate := range s.plan["paths"].([]object) {
@@ -381,8 +517,13 @@ func (i *instance) adaptDirectPlayback(w http.ResponseWriter, r *http.Request, v
 	s.commandActive = true
 	defer func() { s.commandActive = false }()
 	d.attempted = now
+	sourceWait := time.Duration(0) // in this pause
+	if !d.buffering.IsZero() {
+		sourceWait = s.directClock().note(0, 0, 0).waited - d.bufferWaited
+	}
 	attrs := []any{"session", s.id, "path", path["id"], "position", s.position.Round(time.Millisecond), "budgetBps", int64(budget),
-		"clientBps", int64(d.clientBps), "servedBps", int64(d.servedRate(now)), "playerFailed", playerFailed}
+		"clientBps", int64(d.clientBps), "servedBps", int64(d.servedRate(now)),
+		"sourceWait", sourceWait.Round(time.Millisecond), "playerFailed", playerFailed}
 	ok, err := i.switchPlaybackPath(w, r, v, s, path, s.position, 0, true, playerFailed, nil)
 	if err != nil {
 		slog.Warn("vela original could not be stepped down", append(attrs, "err", err)...)
@@ -395,19 +536,40 @@ func (i *instance) adaptDirectPlayback(w http.ResponseWriter, r *http.Request, v
 	return ok, ok
 }
 
+// smallDirectRead is a request for a piece of the file beside the film itself. What it
+// waits for says nothing about the film.
+func smallDirectRead(r *http.Request) bool {
+	span, _ := strings.CutPrefix(r.Header.Get("Range"), "bytes=")
+	from, to, _ := strings.Cut(span, "-")
+	last, err := strconv.ParseInt(to, 10, 64)
+	if err != nil {
+		return false
+	}
+	if from == "" {
+		return last <= directSmallRead
+	}
+	first, err := strconv.ParseInt(from, 10, 64)
+	return err == nil && last-first < directSmallRead
+}
+
 // Meter only successful file bodies. Time between batches includes both
 // blocked writes and gaps between a client's sequential range requests.
 type directDeliveryWriter struct {
 	http.ResponseWriter
 	session      *playSession
 	source, seek uint64
+	clock        *sourceClock
 	start, last  time.Time
 	bytes        int64
 	media        bool
 }
 
 func (w *directDeliveryWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-func (w *directDeliveryWriter) Flush()                      { _ = http.NewResponseController(w.ResponseWriter).Flush() }
+func (w *directDeliveryWriter) Flush() {
+	w.clock.note(0, 1, 0)
+	defer w.clock.note(0, -1, 0)
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
+}
 
 func (w *directDeliveryWriter) WriteHeader(status int) {
 	length, _ := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64)
@@ -415,9 +577,10 @@ func (w *directDeliveryWriter) WriteHeader(status int) {
 	w.ResponseWriter.WriteHeader(status)
 }
 
-func (w *directDeliveryWriter) Write(p []byte) (int, error) {
-	start := time.Now()
-	n, err := w.ResponseWriter.Write(p)
+func (w *directDeliveryWriter) Write(p []byte) (n int, err error) {
+	start := w.clock.note(0, 1, 0).at
+	defer func() { w.clock.note(0, -1, n) }()
+	n, err = w.ResponseWriter.Write(p)
 	if w.media && n > 0 {
 		if w.start.IsZero() {
 			w.start = start

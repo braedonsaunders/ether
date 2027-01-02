@@ -1118,17 +1118,27 @@ func TestMirrorSelfHealMarksAll(t *testing.T) {
 	}
 	up.Store(false)
 	bus.disconnect()
-	waitFor(t, "a check of the listener", func() bool { return len(polls()) == 1 })
+	// The kick of the disconnect can end the first wait at once, so the worker
+	// may ask for its next check before this test has looked.
+	waitFor(t, "a check of the listener", func() bool { return len(polls()) > 0 })
 	// Missed: written through a store the record is not attached to.
 	must(w.clock.store(w.db).RemoveReason(t.Context(), k.ID, owner))
-	polls()[0] <- time.Time{}
-	waitFor(t, "a second check of the listener", func() bool { return len(polls()) == 2 })
+	asked := polls()
+	asked[len(asked)-1] <- time.Time{}
+	waitFor(t, "a second check of the listener", func() bool { return len(polls()) > len(asked) })
 	if _, ok := m.Lookup(k2.TitleKey, AutoSlot); ok || m.Status().Listening {
 		t.Fatal("healed while the bus was down")
 	}
 	up.Store(true)
-	polls()[1] <- time.Time{}
-	waitFor(t, "the heal", func() bool { _, ok := m.Lookup(k2.TitleKey, AutoSlot); return ok })
+	waitFor(t, "the heal", func() bool {
+		asked := polls()
+		select {
+		case asked[len(asked)-1] <- time.Time{}:
+		default: // it has been told already
+		}
+		_, ok := m.Lookup(k2.TitleKey, AutoSlot)
+		return ok
+	})
 	if _, ok := m.Lookup(k.TitleKey, AutoSlot); ok {
 		t.Fatal("an Unkeep missed while disconnected was served after the heal")
 	}

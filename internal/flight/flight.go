@@ -102,11 +102,29 @@ func (g *Group[K, V]) DoDetachedLimit(ctx context.Context, key K, max int, fn fu
 	if err := ctx.Err(); err != nil {
 		return zero, err
 	}
-	lane := g.lane(ctx)
-	c, leader := lane.joinLimit(key, max)
+	c := g.begin(ctx, key, max, fn)
 	if c == nil {
 		return zero, ErrCapacity
 	}
+	select {
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case <-c.done:
+		return c.val, c.err
+	}
+}
+
+// Start is DoDetached for a caller that doesn't wait: fn has its place among the calls in
+// flight when Start returns, unless one of the same key has it already.
+func (g *Group[K, V]) Start(ctx context.Context, key K, fn func(context.Context) (V, error)) {
+	g.begin(ctx, key, 0, fn)
+}
+
+// begin joins the call of key or makes it on its own goroutine. It is nil when there are
+// max already.
+func (g *Group[K, V]) begin(ctx context.Context, key K, max int, fn func(context.Context) (V, error)) *call[V] {
+	lane := g.lane(ctx)
+	c, leader := lane.joinLimit(key, max)
 	if leader {
 		fctx := context.WithoutCancel(ctx)
 		go func() {
@@ -119,12 +137,7 @@ func (g *Group[K, V]) DoDetachedLimit(ctx context.Context, key K, max int, fn fu
 			c.val, c.err = fn(fctx)
 		}()
 	}
-	select {
-	case <-ctx.Done():
-		return zero, ctx.Err()
-	case <-c.done:
-		return c.val, c.err
-	}
+	return c
 }
 
 // Has reports whether key has a call in flight.

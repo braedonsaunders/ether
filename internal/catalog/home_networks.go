@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 	"github.com/braedonsaunders/ether/internal/networkindex"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -258,6 +259,12 @@ func (p networkReadPlan) policyMembers(alias, name string) (string, string, []an
 		}
 		if seek.Score != "" && len(seek.Keywords) == 0 {
 			query, params := p.scoreCandidates(alias, name, seek)
+			queries = append(queries, query)
+			args = append(args, params...)
+			continue
+		}
+		if seek.Rank != "" && len(seek.Keywords) == 0 {
+			query, params := p.rankCandidates(alias, name, seek)
 			queries = append(queries, query)
 			args = append(args, params...)
 			continue
@@ -552,19 +559,9 @@ func (c *Catalog) networkWindowBuckets(ctx context.Context, queries []string, pa
 		args = append(args, values...)
 	}
 	rows, err := c.db.QueryContext(ctx, strings.Join(queries, " UNION ALL "), args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var buckets []networkWindowBucket
-	for rows.Next() {
-		var b networkWindowBucket
-		if err := rows.Scan(&b.scope, &b.studio, &b.eligible, &b.rank, &b.plan); err != nil {
-			return nil, err
-		}
-		buckets = append(buckets, b)
-	}
-	return buckets, rows.Err()
+	return rowset.Collect(rows, err, func(b *networkWindowBucket) error {
+		return rows.Scan(&b.scope, &b.studio, &b.eligible, &b.rank, &b.plan)
+	})
 }
 
 func (c *Catalog) networkTitles(ctx context.Context, query string, args []any) ([]core.Title, error) {

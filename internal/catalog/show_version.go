@@ -55,6 +55,7 @@ CREATE TRIGGER catalog_show_version_season AFTER UPDATE OF ` + showVersionSeason
 
 func init() {
 	store.RegisterAfter(showVersionComponent, "catalog", showAiredComponent)
+	store.RegisterOnlinePlace(showVersionComponent, store.OnlineNext)
 	store.Register(showVersionComponent, 1, "")
 	create := func(schema string) func(context.Context, *sql.Tx, string) (string, bool, error) {
 		return func(ctx context.Context, tx *sql.Tx, _ string) (string, bool, error) {

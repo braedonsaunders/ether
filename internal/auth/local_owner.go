@@ -82,7 +82,7 @@ func (s *Service) refreshViewer(ctx context.Context, id int64) error {
 				s.retireCacheLocked(hash)
 			}
 		}
-	} else if current.PlexID != 0 {
+	} else if current.PlexID != 0 && current.clearsShareDenial(previous) {
 		for hash, entry := range s.neg {
 			if entry.plexID == current.PlexID {
 				delete(s.neg, hash)

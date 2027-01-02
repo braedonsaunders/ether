@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // fakeExtrasProvider is an in-memory ExtrasProvider for front-end tests.
@@ -212,6 +214,56 @@ func TestExtraPlaybackDecisionStartPrewarm(t *testing.T) {
 	rec = f.get(t, "/video/:/transcode/universal/decision?path="+urlEsc("/library/metadata/"+core.ExtraKey(999).String())+"&session=ex2")
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown extra: %d", rec.Code)
+	}
+}
+
+// probedTrailer decides as the server does, about a trailer with this picture.
+type probedTrailer struct {
+	*fakeTranscoder
+	codec string
+}
+
+func (p probedTrailer) Probe(context.Context, string) (*core.MediaInfo, error) {
+	return &core.MediaInfo{Container: "mp4", Duration: 2 * time.Minute, BitrateKbps: 4000, Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: p.codec, Width: 1920, Height: 1080, BitDepth: 8, FrameRate: 24},
+		{Index: 1, Type: "audio", Codec: "aac", Channels: 2, Default: true},
+	}}, nil
+}
+
+func (p probedTrailer) Decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions) core.Decision {
+	return transcode.Decide(info, caps, opts, transcode.Policy{})
+}
+
+// Plex for iOS asks for trailers with directPlay=0 and directStream=0. Without
+// video conversion the picture is copied; one that can't be is refused.
+func TestTrailerIsCopiedWhenVideoTranscodingIsOff(t *testing.T) {
+	for codec, want := range map[string]int{"h264": http.StatusOK, "mpeg4": http.StatusNotFound} {
+		t.Run(codec, func(t *testing.T) {
+			f := newFixture(func(d *testServerDeps) {
+				base := depsConfig(d)
+				setDepsConfig(d, func() config.Config {
+					c := base()
+					c.Transcode.VideoTranscoding = "off"
+					return c
+				})
+			})
+			defer f.srv.Close()
+			ex := newFakeExtras(fightClubTrailer)
+			ex.resolved = frontend.ResolvedExtra{URL: "https://cdn.example/trailer.mp4", Container: "mp4"}
+			f.srv.setExtras(ex)
+			f.srv.setTranscoder(probedTrailer{f.trans, codec})
+			query := "?path=" + urlEsc("/library/metadata/"+fightClubTrailer.Key.String()) + "&session=ios1&protocol=hls&directPlay=0&directStream=0"
+			rec := f.get(t, "/video/:/transcode/universal/start.m3u8"+query)
+			if rec.Code != want {
+				t.Fatalf("start = %d, want %d: %s", rec.Code, want, rec.Body.String())
+			}
+			f.trans.mu.Lock()
+			hs := f.trans.sessions["ios1"]
+			f.trans.mu.Unlock()
+			if copied := hs != nil && hs.req.Decision.VideoCopy; copied != (want == http.StatusOK) {
+				t.Fatalf("copied = %t: %+v", copied, hs)
+			}
+		})
 	}
 }
 

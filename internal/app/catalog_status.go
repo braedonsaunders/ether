@@ -83,6 +83,6 @@ func (a *App) sampleCatalogStatus(ctx context.Context) {
 	changed := a.refreshCatalogStatus(readCtx)
 	cancel()
 	if changed && a.streamRT != nil && a.streamRT.Subscribers() > 0 {
-		a.streamRT.PublishDashboard(sampleCtx)
+		a.streamRT.PublishDashboard()
 	}
 }

@@ -59,6 +59,7 @@ type release struct {
 	planYield      atomic.Pointer[context.CancelFunc] // ends the background build that holds planGate
 	plan           *plan
 	planErr        error       // permanent rejection, cached
+	unreadOrder    atomic.Bool // a volume that should say its number is lost: the order is a guess
 	invalidatePlan atomic.Bool // a persistent layout failed; rebuild on the next open
 
 	// namedMu serialises NameFiles; named is its result, kept so a later
@@ -138,7 +139,8 @@ func (r *release) hasReusablePlan() bool {
 
 // ensurePlan builds the plan once. Rejections (compressed, encrypted, no
 // playable file ...) are cached; transient errors are retried by the next
-// caller.
+// caller, and so is a missing article: the accounts remember those, and only
+// as long as they hold.
 func (r *release) ensurePlan(ctx context.Context, prio core.Priority, cacheID string) (*plan, error) {
 	return r.ensurePlanWithCandidate(ctx, prio, cacheID, nil)
 }
@@ -241,9 +243,12 @@ func (r *release) buildPlan(ctx context.Context, prio core.Priority, cacheID str
 				b.e.log.Debug("replanning legacy vault disc layout", "kind", p.kind)
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err // it was not read to the end: the layout may be good
+		}
 		r.saved = nil
 	}
-	p, err := b.build(ctx)
+	p, err := r.runBuild(ctx, b)
 	if probeOnly && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -254,13 +259,57 @@ func (r *release) buildPlan(ctx context.Context, prio core.Priority, cacheID str
 		err = fmt.Errorf("stream: another file than the one asked for: %w", ErrNoPlayableFile)
 	}
 	if err != nil {
-		if IsRejection(err) && ctx.Err() == nil && !probeOnly {
+		if IsRejection(err) && !isMissing(err) && !probeOnly {
 			r.planErr = err
 		}
 		return nil, err
 	}
 	r.plan = p
 	return p, nil
+}
+
+// runBuild builds a plan. Some steps go on without what they can't read. A
+// build that was ended, or that failed for now, may so have named and numbered
+// the files from a part of what they say. The next one must not start from that.
+func (r *release) runBuild(ctx context.Context, b *builder) (*plan, error) {
+	p, err := b.build(ctx)
+	if ended := ctx.Err(); ended != nil && (err == nil || IsRejection(err)) {
+		err = ended // it hasn't seen enough for either
+	}
+	if unread := b.unreadHead(); unread != nil {
+		if errors.Is(err, errUnidentifiedVolumes) {
+			err = fmt.Errorf("%w: %w", err, unread)
+		} else if needsEveryHead(err) {
+			err = fmt.Errorf("stream: a file of the release can't be read now: %w", unread)
+		}
+	}
+	if err != nil {
+		if !IsRejection(err) || isMissing(err) {
+			b.takeBack()
+		}
+		return nil, err
+	}
+	if b.unreadOrder {
+		r.unreadOrder.Store(true)
+	}
+	return p, nil
+}
+
+// needsEveryHead reports a verdict about what a release lacks. While a file couldn't be
+// read it isn't one: that file may be the film, or the volume that is missing.
+func needsEveryHead(err error) bool {
+	return errors.Is(err, ErrNoPlayableFile) || errors.Is(err, ErrIncomplete) || errors.Is(err, archive.ErrMissingVolume)
+}
+
+// unreadHead is why a file couldn't be read, or nil when all were. One that says when
+// its server is asked again comes first.
+func (b *builder) unreadHead() (why error) {
+	for _, err := range b.unreadHeads {
+		if why == nil || core.SourcePausedUntil(why).IsZero() {
+			why = err
+		}
+	}
+	return why
 }
 
 // builder builds a plan: it picks the main video and maps it.
@@ -281,10 +330,14 @@ type builder struct {
 	// missingOpaqueHeadSet is the leading RAR set when identification observed
 	// a separate provider miss for an opaque file. Its volume is unknown.
 	missingOpaqueHeadSet string
+	identified           *identification // guarded by infoMu
+	unreadOrder          bool            // see release.unreadOrder
 	// Opaque files may be reconsidered after a PAR2 lookup or another probe
 	// wave. Keep confirmed head misses and tail numbering results for this build.
 	missingProbeHeads map[*postedFile]error
-	probedTailNumbers map[slotRef]int
+	probedTailNumbers map[slotRef]tailNumber
+	// unreadHeads are the files whose first article failed for now.
+	unreadHeads map[*postedFile]error
 	// memberISOs are the other disc images of the archive planFor just planned,
 	// the further discs of a multi-disc release.
 	memberISOs        []*plan
@@ -843,7 +896,7 @@ func (b *builder) planFor(ctx context.Context, c candidate) (*plan, error) {
 		if movie, ok := b.rel.doc.MovieHint(); ok && len(movie.Titles) > 0 && hasMultipleMovieCandidates(b.candidates(b.rel.files)) && !releaseparse.MovieFileMatches(c.files[0].Name(), movie.Titles, movie.Year) && b.flatBluRayStreams[c.files[0]] == "" && !b.isPostedDiscStream(c.files[0]) {
 			return nil, ErrNoPlayableFile
 		}
-		if h, ok := b.rel.doc.EpisodeHint(); ok && !memberMatchesHint(h, c.files[0].Name()) && len(b.candidates(b.rel.files)) > 1 {
+		if h, ok := b.rel.doc.EpisodeHint(); ok && !memberMatchesHint(h, c.files[0].Name()) && (h.ThroughNumbered || len(b.candidates(b.rel.files)) > 1) {
 			return nil, ErrNoPlayableFile
 		}
 		return b.planPlain(ctx, c.files[0])
@@ -863,13 +916,6 @@ func (r *release) fileInfo(pf *postedFile) (string, nzb.FileInfo, bool) {
 	r.infoMu.RLock()
 	defer r.infoMu.RUnlock()
 	return pf.Name(), pf.file.Info, pf.file.Obfuscated
-}
-
-func (r *release) identifyFile(pf *postedFile, name string, info nzb.FileInfo, obfuscated bool) {
-	r.setFileInfo(func() {
-		pf.file.Name, pf.file.Info, pf.file.Obfuscated = name, info, obfuscated
-		pf.setName(name)
-	})
 }
 
 // setFileInfo applies a change to nzb file identification under infoMu.

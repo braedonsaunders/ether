@@ -45,22 +45,20 @@ func (s DetailRelated) rows(ctx context.Context, viewer *core.User, key core.Rat
 	if ctx.Err() != nil {
 		return nil, nil
 	}
-	var regular, collections [][]core.Title
-	for _, hub := range hubs {
-		if core.IsDetailCollectionRow(hub.ID) {
-			collections = append(collections, hub.Items)
-		} else {
-			regular = append(regular, hub.Items)
-		}
+	items := make([][]core.Title, len(hubs))
+	for i := range hubs {
+		items[i] = hubs[i].Items
 	}
-	s.Visibility.TitlesAllowedByRow(ctx, viewer, regular)
-	s.Visibility.TitlesAllowedByRow(core.WithDetailCollectionPolicy(ctx), viewer, collections)
+	s.Visibility.TitlesAllowedByRow(ctx, viewer, items)
 	out := make([]core.Hub, 0, len(hubs))
-	for _, hub := range hubs {
+	for i, hub := range hubs {
+		hub.Items = items[i]
 		if core.IsDetailCollectionRow(hub.ID) {
-			hub.Items, collections = collections[0], collections[1:]
-		} else {
-			hub.Items, regular = regular[0], regular[1:]
+			// Its number and whether there are more are told from here.
+			hub.Items = s.Visibility.Available(ctx, viewer, hub.Items)
+			if core.DetailCollectionAlone(hub.Items, key) {
+				continue
+			}
 		}
 		if len(hub.Items) > 0 {
 			if fetch > count && count > 0 {

@@ -133,21 +133,9 @@ func TestNodeControlAcceptRemoteTranscodesWithWorkingHW(t *testing.T) {
 		t.Fatalf("nodeCaps() = %+v, want AcceptRemoteTranscodes=true HardwareEncoderWorking=true", nc)
 	}
 
-	// If hardware encoder fails at runtime while enabled, turning it OFF is still allowed,
-	// while re-enabling is rejected with hardware_encoder_required.
-	tc.RecordHardwareFailure(tc.HWAccel())
-	obs, caps = tgt.Observe()
-	cap = findNodeCap(t, caps, "acceptRemoteTranscodes")
-	if !cap.Supported || obs.HardwareEncoderWorking || !obs.AcceptRemoteTranscodes {
-		t.Fatalf("while enabled without working HW: cap=%+v obs=%+v", cap, obs)
-	}
-	if code := tgt.Apply(context.Background(), nodecontrol.Patch{AcceptRemoteTranscodes: &on}); code != "hardware_encoder_required" {
-		t.Fatalf("Apply(true) without working HW = %q, want hardware_encoder_required", code)
-	}
-
 	off := false
 	if code := tgt.Apply(context.Background(), nodecontrol.Patch{AcceptRemoteTranscodes: &off}); code != "" {
-		t.Fatalf("Apply(false) while HW failed = %q, want empty", code)
+		t.Fatalf("Apply(false) = %q, want empty", code)
 	}
 	if cfg.Get().Transcode.AcceptRemoteTranscodes {
 		t.Fatal("config Transcode.AcceptRemoteTranscodes = true after Apply(false)")
@@ -183,6 +171,18 @@ func TestNodeControlAcceptRemoteTranscodesRejectsWithoutWorkingHW(t *testing.T) 
 	}
 	if cfg.Get().Transcode.AcceptRemoteTranscodes {
 		t.Fatal("config mutated after hardware_encoder_required rejection")
+	}
+
+	// A node that lost its card can still be taken out of the pool.
+	if err := cfg.Update(func(c *config.Config) error {
+		c.Transcode.AcceptRemoteTranscodes = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	off := false
+	if code := tgt.Apply(context.Background(), nodecontrol.Patch{AcceptRemoteTranscodes: &off}); code != "" || cfg.Get().Transcode.AcceptRemoteTranscodes {
+		t.Fatalf("Apply(false) without working HW = %q, still accepting %v", code, cfg.Get().Transcode.AcceptRemoteTranscodes)
 	}
 }
 

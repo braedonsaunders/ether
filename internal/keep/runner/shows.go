@@ -15,7 +15,7 @@ type Shows struct {
 	// Episodes reads what the catalogue has stored of a show, and asks nobody.
 	Episodes keep.ShowEpisodes
 	// Known reports whether every live server knows kept shows
-	// (keep.ShowStep). While one does not, no show is looked at: it lists
+	// (keep.SchemaStep). While one does not, no show is looked at: it lists
 	// their episodes one by one and ends a show without them. What is due
 	// stays due.
 	Known func(context.Context) (bool, error)

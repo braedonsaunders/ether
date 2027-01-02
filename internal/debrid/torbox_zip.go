@@ -438,12 +438,11 @@ func (r *httpZipReaderAt) fetchRange(start, end int64) (_ int, _ string, _ []byt
 		}
 	}
 	want := end - start + 1
-	body, err := io.ReadAll(io.LimitReader(resp.Body, want+1))
+	// Never past the range: a host may claim the whole file's length and
+	// then send no more.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, want))
 	if err != nil {
 		return resp.StatusCode, cr, nil, fmt.Errorf("%w: %w", ErrTransport, err)
-	}
-	if int64(len(body)) > want {
-		body = body[:want]
 	}
 	return resp.StatusCode, cr, body, nil
 }

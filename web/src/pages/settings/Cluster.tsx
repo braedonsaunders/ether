@@ -100,6 +100,75 @@ function nodeName(n: ClusterNode): string {
   return n.name || t("Unnamed node");
 }
 
+const EGRESS_ROUTE_ORDER = [
+  "indexers",
+  "stremio",
+  "livetv",
+  "debrid",
+  "usenet",
+  "metadata",
+  "extras",
+  "plextv",
+] as const;
+
+export function nodeEgressEntries(
+  n: ClusterNode,
+): Array<{ key: string; label: string; ip: string }> {
+  const caps = n.caps;
+  if (!caps) return [];
+  const hasCurrent = Boolean(caps.egressDirectIp) || caps.egressRoutes != null;
+  if (!hasCurrent) {
+    return caps.egressIp ? [{ key: "legacy", label: t("Unknown"), ip: caps.egressIp }] : [];
+  }
+  const labels: Record<string, string> = {
+    indexers: t("Indexers"),
+    stremio: t("Stremio"),
+    livetv: t("Live TV"),
+    debrid: t("Debrid"),
+    usenet: t("Usenet"),
+    metadata: t("Metadata"),
+    extras: t("Extras"),
+    plextv: t("Plex account"),
+  };
+  const entries: Array<{ key: string; label: string; ip: string }> = [
+    { key: "default", label: t("Default"), ip: caps.egressDirectIp || t("Unknown") },
+  ];
+  const routes = caps.egressRoutes ?? {};
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  for (const route of EGRESS_ROUTE_ORDER) {
+    if (Object.prototype.hasOwnProperty.call(routes, route)) {
+      seen.add(route);
+      ordered.push(route);
+    }
+  }
+  for (const route of Object.keys(routes).sort()) {
+    if (!seen.has(route)) {
+      ordered.push(route);
+    }
+  }
+  const grouped = new Map<string, { keys: string[]; labels: string[] }>();
+  for (const route of ordered) {
+    const rawIp = routes[route] ?? "";
+    const existing = grouped.get(rawIp);
+    const label = labels[route] ?? route;
+    if (existing) {
+      existing.keys.push(route);
+      existing.labels.push(label);
+    } else {
+      grouped.set(rawIp, { keys: [route], labels: [label] });
+    }
+  }
+  for (const [rawIp, group] of grouped) {
+    entries.push({
+      key: group.keys.join(","),
+      label: group.labels.join(", "),
+      ip: rawIp || t("Unknown"),
+    });
+  }
+  return entries;
+}
+
 function nodeNameById(status: ClusterStatus, id?: string): string {
   if (!id) return t("Unknown");
   const match = status.nodes?.find((n) => n.id === id);
@@ -346,10 +415,10 @@ export function runtimeFresh(at: string, now = Date.now()): boolean {
 }
 
 function translateClusterWarning(w: string): string {
-  const m = /^nodes reach providers from different public addresses \(([^)]*)\)/.exec(w);
+  const m = /^nodes use different public addresses for debrid \(([^)]*)\)/.exec(w);
   if (m) {
     return t(
-      "These computers reach indexers and debrid from different public addresses ({detail}). One debrid account can be limited when it is used from more than one address.",
+      "These computers reach debrid from different public addresses ({detail}). One debrid account can be limited when it is used from more than one address.",
       { detail: m[1] ?? "" },
     );
   }
@@ -1518,7 +1587,7 @@ function Nodes({
     const haystack = [
       nodeName(n),
       n.version,
-      n.caps?.egressIp,
+      ...nodeEgressEntries(n).flatMap((e) => [e.label, e.ip]),
       nodeRoleLabel(n),
       formatGpuPrimary(n),
     ]
@@ -1624,16 +1693,15 @@ function Nodes({
                       <Badge variant="outline">{t("This node")}</Badge>
                     ) : null}
                   </div>
-                  {n.caps?.egressIp ? (
+                  {nodeEgressEntries(n).map((entry) => (
                     <span
-                      className="block max-sm:break-all sm:whitespace-nowrap font-mono text-xs text-fg-muted"
-                      title={t(
-                        "The public address this computer uses for indexers, debrid and Usenet.",
-                      )}
+                      key={entry.key}
+                      className="block break-words font-mono text-xs text-fg-muted"
+                      title={`${entry.label}: ${entry.ip}`}
                     >
-                      {n.caps.egressIp}
+                      {entry.label} · {entry.ip}
                     </span>
-                  ) : null}
+                  ))}
                 </div>
               ),
             },
@@ -1729,10 +1797,7 @@ function Nodes({
                 const hasSlots =
                   diagFresh && d?.transcodes !== undefined && d.transcodeCapacity !== undefined;
                 const slotText = hasSlots
-                  ? t("{used}/{total} slots", {
-                      used: d!.transcodes!,
-                      total: d!.transcodeCapacity!,
-                    })
+                  ? transcodeSlots(d!.transcodes!, d!.transcodeCapacity!)
                   : null;
                 const subline = [
                   slotText,
@@ -1970,16 +2035,8 @@ function NodeDrawer({
   const drainCap = capOf("draining");
   const rolesCap = capOf("roles");
   const nameCap = capOf("name");
-  const acceptCap = capOf("acceptRemoteTranscodes");
-
-  const isFullServer = isFullServerNode(node);
+  const portUnreachable = capOf("acceptRemoteTranscodes")?.reason === "private_port_unreachable";
   const workingHW = c?.observed.hardwareEncoderWorking ?? node.caps.hardwareEncoderWorking ?? false;
-  const acceptingRemote =
-    c?.observed.acceptRemoteTranscodes ?? node.caps.acceptRemoteTranscodes ?? false;
-  const acceptEnvLocked = acceptCap?.reason === "env_locked";
-  const loopbackBlocked = acceptCap?.reason === "loopback_bind_requires_internal_address";
-  const portUnreachable = acceptCap?.reason === "private_port_unreachable";
-  const showAcceptSwitch = isFullServer && (workingHW || acceptingRemote);
 
   const nameEnvLocked = nameCap?.reason === "env_locked";
   const roleEnvLocked = rolesCap?.reason === "env_locked";
@@ -2222,17 +2279,26 @@ function NodeDrawer({
           {pending ||
           c?.state === "failed" ||
           (c && !fresh && node.live) ||
-          (node.caps?.acceptRemoteTranscodes && node.caps.hardwareEncoderWorking) ? (
+          (!portUnreachable &&
+            node.caps?.acceptRemoteTranscodes &&
+            node.caps.hardwareEncoderWorking) ? (
             <div className="flex flex-wrap items-center gap-2">
               {c && (!fresh || pending || c.state === "failed") && node.live ? (
                 <Badge variant={!fresh ? "warning" : pending ? "info" : "destructive"}>
                   {!fresh ? t("Stale status") : pending ? t("Pending") : t("Failed")}
                 </Badge>
               ) : null}
-              {node.caps?.acceptRemoteTranscodes && node.caps.hardwareEncoderWorking ? (
+              {!portUnreachable &&
+              node.caps?.acceptRemoteTranscodes &&
+              node.caps.hardwareEncoderWorking ? (
                 <Badge variant="outline">{t("Accepting transcodes")}</Badge>
               ) : null}
             </div>
+          ) : null}
+          {portUnreachable ? (
+            <Alert role="alert">
+              <AlertDescription>{roleBlockReason("private_port_unreachable")}</AlertDescription>
+            </Alert>
           ) : null}
           {error ? <ErrorPanel error={error} /> : null}
           {c?.errorCode ? (
@@ -2265,10 +2331,7 @@ function NodeDrawer({
                 {(() => {
                   const slotText =
                     diagFresh && d?.transcodes !== undefined && d.transcodeCapacity !== undefined
-                      ? t("{used}/{total} slots", {
-                          used: d.transcodes,
-                          total: d.transcodeCapacity,
-                        })
+                      ? transcodeSlots(d.transcodes, d.transcodeCapacity)
                       : null;
                   const canTranscode =
                     (!node.caps?.roles?.length || node.caps.roles.includes("transcode")) &&
@@ -2321,13 +2384,17 @@ function NodeDrawer({
                 </dd>
               </div>
             ) : null}
-            {node.caps?.egressIp ? (
+            {nodeEgressEntries(node).length ? (
               <div className="min-w-0">
                 <dt className="text-xs text-fg-muted">{t("Outbound IP")}</dt>
-                <dd className="mt-0.5 break-all font-mono text-xs">{node.caps.egressIp}</dd>
+                {nodeEgressEntries(node).map((entry) => (
+                  <dd key={entry.key} className="mt-0.5 break-all font-mono text-xs">
+                    {entry.label} · {entry.ip}
+                  </dd>
+                ))}
               </div>
             ) : null}
-            {d?.sourceConnections !== undefined && d.sourceConnectionCapacity !== undefined ? (
+            {d?.sourceConnections !== undefined && d.sourceConnectionCapacity ? (
               <div className="min-w-0">
                 <dt className="text-xs text-fg-muted">{t("Source connections")}</dt>
                 <dd className="mt-0.5 tabular-nums">
@@ -2420,42 +2487,6 @@ function NodeDrawer({
               />
             </div>
           </div>
-          {showAcceptSwitch ? (
-            <div className="flex items-start justify-between gap-4 border-t border-border pt-4">
-              <div className="min-w-0 space-y-0.5">
-                <p className="text-sm font-medium text-fg">
-                  {t("Accept transcodes from other nodes")}
-                </p>
-                <p className="text-xs text-fg-muted">
-                  {acceptEnvLocked
-                    ? t("Set by environment")
-                    : loopbackBlocked
-                      ? t(
-                          "This node listens on loopback only. Set an internal address to accept transcodes from other nodes.",
-                        )
-                      : portUnreachable
-                        ? t("Other nodes can't reach this node's transcode port")
-                        : !workingHW
-                          ? t("Hardware encoder unavailable")
-                          : t(
-                              "Let other nodes send video conversions here when this node has room.",
-                            )}
-                </p>
-              </div>
-              <div className="shrink-0 pt-0.5">
-                <Switch
-                  aria-label={t("Accept transcodes from other nodes")}
-                  checked={acceptingRemote}
-                  disabled={!can("acceptRemoteTranscodes") || acceptEnvLocked}
-                  onChange={(e) =>
-                    void sendControlPatch({
-                      acceptRemoteTranscodes: e.currentTarget.checked,
-                    })
-                  }
-                />
-              </div>
-            </div>
-          ) : null}
           <div className="space-y-4 border-t border-border pt-4">
             <Field
               label={t("Share weight")}
@@ -2865,6 +2896,13 @@ function JoinTokenDrawer({ onClose, onCreated }: { onClose: () => void; onCreate
       </div>
     </Drawer>
   );
+}
+
+// A capacity of 0 means the server has no limit, not that it has no room.
+function transcodeSlots(used: number, total: number): string {
+  return total > 0
+    ? t("{used}/{total} slots", { used, total })
+    : tn(used, "{count} in use", "{count} in use");
 }
 
 /** Why a ready node is idle on purpose. */

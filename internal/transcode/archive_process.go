@@ -50,10 +50,6 @@ func (m *Manager) startArchiveRunFor(ctx context.Context, ffmpeg string, spec ru
 		}}
 		proc, err := startHardwareCommand(ctx, m.runner, Command{Path: ffmpeg, Args: args, Dir: dir, Stdout: filter,
 			hardwareLoad: spec.hardwareLoad(), hardwareOwner: spec.hardwareOwner, hardwareDevice: spec.Accel.Device, hardwareTry: true,
-			hardwareRejectedParameters: func() bool {
-				lines.Flush()
-				return hasHardwareDecode(args) && unsupportedHardwareDecode(diagnostics.String())
-			},
 			Stderr: lines, Background: true})
 		return proc, args, err
 	}

@@ -2,6 +2,7 @@ package experience
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -181,6 +182,39 @@ func TestFixedLibraryFacetsUseTheBrowseMembership(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// A filter panel lists up to a thousand values. Past that it keeps the ones on
+// the most titles, still by name, and not the first letters of the alphabet.
+func TestFilterFacetsKeepTheMostUsedValues(t *testing.T) {
+	viewer := &core.User{ID: 1, IsOwner: true}
+	for _, count := range []int{600, maxFilterValues + 200} {
+		s := &Service{d: ServiceDeps{
+			Active:          func(context.Context, int64) (*core.User, error) { return viewer, nil },
+			PluginLibraries: fakeCollectionLibraries{{ID: 1, Source: core.LibraryBuiltin, MediaType: core.TypeMovie}},
+			Libraries:       []Library{{ID: 1, Type: core.TypeMovie}},
+			PageExclusions: func(context.Context, *core.User, core.MediaType) LibraryPageExclusions {
+				return LibraryPageExclusions{AvailabilityInSQL: true}
+			},
+			FacetFilter: func(context.Context, core.Filter, string) ([]core.FacetValue, error) {
+				values := make([]core.FacetValue, count)
+				for i := range values {
+					name := fmt.Sprintf("tag %04d", i)
+					values[i] = core.FacetValue{Key: name, Title: name, Count: i + 1}
+				}
+				return values, nil
+			},
+		}}
+		want := min(count, maxFilterValues)
+		got, err := s.FilterFacets(t.Context(), viewer, core.Device{}, "1", "genre")
+		if err != nil || len(got) != want {
+			t.Fatalf("%d values: listed %d, %v", count, len(got), err)
+		}
+		first, last := fmt.Sprintf("tag %04d", count-want), fmt.Sprintf("tag %04d", count-1)
+		if got[0].Title != first || got[want-1].Title != last {
+			t.Fatalf("listed %s to %s, want %s to %s", got[0].Title, got[want-1].Title, first, last)
 		}
 	}
 }

@@ -14,9 +14,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
-// errNotNZB marks an answer that came whole and is no NZB.
-var errNotNZB = errors.New("not an NZB")
-
 // KeepMayFetch reports whether Keep may download r's NZB at all: from an
 // indexer Ether asks itself, as it is configured now.
 func (m *Manager) KeepMayFetch(r core.Release) bool {
@@ -201,7 +198,7 @@ func (m *Manager) KeepFetchEnd(err error, sent bool) (end core.KeepFetchEnd, unt
 		return core.KeepFetchDay, share.Until
 	case errors.As(err, &policy):
 		return core.KeepFetchNever, time.Time{}
-	case sent && (authRefused(err) || refusal != nil):
+	case sent && (authRefused(err) || refusal != nil || errors.Is(err, ErrNotNZB)):
 		return core.KeepFetchOnceMore, until
 	case !sent:
 		// Not known, switched off, removed by the owner, or not for Keep.
@@ -211,7 +208,7 @@ func (m *Manager) KeepFetchEnd(err error, sent bool) (end core.KeepFetchEnd, unt
 		return core.KeepFetchLater, until
 	case !until.IsZero() || errors.Is(err, core.ErrBudgetExhausted):
 		return core.KeepFetchLater, until
-	case api != nil, errors.Is(err, errNotNZB):
+	case api != nil:
 		return core.KeepFetchRefused, time.Time{}
 	}
 	return core.KeepFetchUnclear, time.Time{}

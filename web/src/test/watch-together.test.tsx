@@ -39,7 +39,7 @@ describe("Watch together on /ether/me", () => {
   it("says when no room is open", async () => {
     stub({ available: true, webUrl: "https://ether.example/jellyfin/web/", rooms: [] });
     render(<WatchTogether token="viewer-token" />);
-    expect(await screen.findByText("No rooms are open right now.")).toBeInTheDocument();
+    expect(await screen.findByText("No rooms open")).toBeInTheDocument();
   });
 
   it("clears the room list when the signed-in viewer changes", async () => {

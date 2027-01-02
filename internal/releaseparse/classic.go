@@ -114,3 +114,42 @@ func ClassicPackEpisode(filePath string, wantSeason int) (int, bool) {
 	}
 	return 0, false
 }
+
+// ThroughNumberedFile matches a file in a pack spanning several seasons.
+// Only a season on the file or a single season folder makes a number local.
+func ThroughNumberedFile(name string, season, episode, absolute int) bool {
+	name = strings.ReplaceAll(name, "\\", "/")
+	base := path.Base(name)
+	info := Parse(base)
+	// An S/E annotation is absolute even in a season folder. A bare
+	// dash number takes its scope from the folder below.
+	if info.FullSeason || (len(info.Seasons) > 0 && AbsoluteConflict(info, absolute)) {
+		return false
+	}
+	if len(info.Seasons) == 0 {
+		info.Seasons = FolderSeasons(name)
+	}
+	if len(info.Seasons) == 1 {
+		if info.Seasons[0] != season {
+			return false
+		}
+		if len(info.Episodes) > 0 {
+			return EpisodeMatches(info, season, episode)
+		}
+		absolute = episode
+	}
+	if absolute <= 0 {
+		return false
+	}
+	if len(info.AbsoluteEpisodes) > 0 {
+		return EpisodeMatchesAbsolute(info, absolute)
+	}
+	if len(info.Episodes) != 0 {
+		return len(info.Episodes) == 1 && info.Episodes[0] == absolute
+	}
+	if m := reClassicLeadingEpisode.FindStringSubmatch(base); m != nil {
+		n, _ := strconv.Atoi(m[1])
+		return n == absolute
+	}
+	return false
+}

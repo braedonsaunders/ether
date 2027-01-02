@@ -7,14 +7,11 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/homefilter"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/lru"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 )
 
-func (s *Server) homeDiscovery(ctx context.Context, pr *Request, count int) ([]frontend.Hub, *homefilter.Snapshot) {
-	filter := &homefilter.Snapshot{}
-	ctx = homefilter.With(ctx, filter)
+func (s *Server) homeDiscovery(ctx context.Context, pr *Request, count int) []frontend.Hub {
 	vis := s.visibilityCtx(ctx)
 	// The caller attributes candidates to each authorized library block.
 	vis.SectionFor = nil
@@ -23,7 +20,7 @@ func (s *Server) homeDiscovery(ctx context.Context, pr *Request, count int) ([]f
 	for _, spec := range specs {
 		rows = append(rows, spec.Hub)
 	}
-	return rows, filter
+	return rows
 }
 
 // A hub page still needs the complete candidate selection for cross-row

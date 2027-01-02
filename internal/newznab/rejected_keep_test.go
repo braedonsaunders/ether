@@ -88,7 +88,7 @@ func TestUnplayableNZBRetentionNeverDelaysTheFetch(t *testing.T) {
 				// waited for the keep would never get here.
 				<-done
 				release()
-				deadline := time.Now().Add(10 * time.Second)
+				deadline := time.Now().Add(2 * time.Minute)
 				for {
 					o, found, err := lib.(vault.OutcomeReader).OutcomeByAlias(ctx, "idx1", "r1")
 					if err != nil {

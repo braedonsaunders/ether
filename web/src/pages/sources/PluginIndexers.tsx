@@ -150,10 +150,7 @@ export function PluginIndexerCard({
       description={
         <div className="space-y-1">
           <p>
-            {[
-              position === 1 ? t("Searched first") : t("Priority {number}", { number: position }),
-              ...abilities,
-            ]
+            {[t("Priority {number}", { number: position }), ...abilities]
               .filter(Boolean)
               .join(" · ")}
           </p>

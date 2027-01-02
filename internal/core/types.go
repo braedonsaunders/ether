@@ -126,6 +126,10 @@ type Title struct {
 	// AwaitingEpisodeRelease marks a metadata-only episode in a client listing.
 	AwaitingEpisodeRelease bool `json:"-"`
 
+	// CountsLate marks a series on a card whose numbers of seasons and episodes were not
+	// there in time (WithCardCounts). It has none, and no reader keeps it.
+	CountsLate bool `json:"-"`
+
 	// Season summary counts are provisional until the episode mirror commits.
 	SeasonSummaryOnly         bool `json:"-"`
 	SeasonSummaryEpisodeCount int  `json:"-"`
@@ -157,6 +161,7 @@ type Title struct {
 	KindPresentation       *KindTitlePresentation `json:"-"`
 	LandscapeCard          bool                   `json:"-"`
 	DateDisplay            string                 `json:"-"`
+	Event                  *TitleEvent            `json:"-"` // set for an upcoming live event
 	// MBItemType is the MediaBrowser (Jellyfin/Emby) item type the owning
 	// kind's presentation declares for KindLevel (MusicAlbum, Audio, Book,
 	// AudioBook, …); empty for catalogue titles and for levels the kind
@@ -167,6 +172,9 @@ type Title struct {
 	ParentKey   RatingKey   `json:"-"`
 	ParentTitle string      `json:"-"`
 	Audio       *TitleAudio `json:"-"`
+	// HomeVideo marks a plugin's Video item whose kind is presented to
+	// Jellyfin and Emby as a homevideos library.
+	HomeVideo bool `json:"-"`
 	// SelfChild marks the synthetic playable-leaf incarnation of a
 	// single-level playable container item (a flat MusicAlbum kind whose
 	// album is one playable item): the title is the item itself, presented
@@ -230,6 +238,15 @@ type Title struct {
 	HomeVideoReleased time.Time `json:"-"`
 	// TheatricalReleaseKnown records cinema evidence, including undated screenings.
 	TheatricalReleaseKnown bool `json:"-"`
+	// NoCinemaRelease tells that TMDB was asked and lists no cinema release or
+	// premiere. False also stands for an answer that didn't keep it.
+	NoCinemaRelease bool `json:"-"`
+	// CinemaReleased is the first ordinary cinema release, without premieres and
+	// limited runs.
+	CinemaReleased time.Time `json:"-"`
+	// HomeListedAt is when Ether first saw the film at a watch provider of any
+	// country.
+	HomeListedAt time.Time `json:"-"`
 	// YearSource records which date produced Year: primary, premiere,
 	// released, none, or missing. Empty means a row stored before that
 	// date was kept. Not serialized.
@@ -310,10 +327,13 @@ type Title struct {
 	CollectionID   int64  `json:"collectionId,omitempty"` // TMDB franchise
 	CollectionName string `json:"collectionName,omitempty"`
 
-	ChildCount        int            `json:"childCount,omitempty"` // seasons of a show, episodes of a season
-	LeafCount         int            `json:"leafCount,omitempty"`  // episodes of a show
-	ChildCounts       map[string]int `json:"-"`                    // plugin container child counts keyed by role (or level key when role-less)
-	PrimaryChildLevel string         `json:"-"`                    // primary direct child level for a branching plugin container
+	ChildCount int `json:"childCount,omitempty"` // seasons of a show, episodes of a season
+	LeafCount  int `json:"leafCount,omitempty"`  // episodes of a show
+	// Waiting are the aired episodes that LeafCount leaves out, because no real copy
+	// shows them yet. Whoever has begun one counts it.
+	Waiting           []RatingKey    `json:"-"`
+	ChildCounts       map[string]int `json:"-"` // plugin container child counts keyed by role (or level key when role-less)
+	PrimaryChildLevel string         `json:"-"` // primary direct child level for a branching plugin container
 
 	UpdatedAt time.Time `json:"updatedAt,omitempty"`
 
@@ -448,6 +468,17 @@ func (e *PinnedReleaseError) Unwrap() error {
 	return e.Cause
 }
 
+// ErrPlayPending is a play that another server cannot take over yet: ask again.
+var ErrPlayPending = errors.New("the play cannot be taken over yet")
+
+// ErrSessionOwnerGone is a playback session whose server does not answer, and
+// ErrNoSessionPeer means that the servers of a cluster have no private
+// connection to each other.
+var (
+	ErrSessionOwnerGone = errors.New("The server that plays this doesn't answer")
+	ErrNoSessionPeer    = errors.New("no private connection to the other servers")
+)
+
 var (
 	ErrNotFound              = errors.New("not found")
 	ErrNotAvailable          = errors.New("not available yet")      // no acceptable release exists
@@ -459,8 +490,10 @@ var (
 	ErrPlaybackContentPolicy = fmt.Errorf("blocked by content policy: %w", ErrNotFound)
 	ErrUnreleased            = errors.New("title has not been released")
 	ErrArticleMissing        = errors.New("article missing on all providers")
-	ErrArticleCorrupt        = errors.New("corrupt article or media data")
-	ErrReleaseRejected       = errors.New("release cannot be streamed")
+	// ErrCopyGone marks a finished check: this copy can't be played here.
+	ErrCopyGone        = errors.New("copy is gone")
+	ErrArticleCorrupt  = errors.New("corrupt article or media data")
+	ErrReleaseRejected = errors.New("release cannot be streamed")
 	// ErrNoUsableFile reports a structural verdict that a release contains no
 	// file usable for the request (for example, no matching audio/book file or
 	// no playable video), distinct from transient transport/article failures.
@@ -485,6 +518,10 @@ var (
 	ErrVideoTranscodingDisabled error = videoTranscodingDisabledError{}
 	ErrClientConversionRefused        = errors.New("client requested playback without conversion")
 )
+
+// ErrSourceResting is an account that takes a short rest after failures. It says
+// nothing about the copy that was asked for.
+var ErrSourceResting = fmt.Errorf("%w", ErrSourceUnavailable)
 
 // ChannelSourceLimitError means that every copy of a title that is left is
 // above the bitrate limit of the channel's request. It comes with
@@ -512,6 +549,9 @@ var ErrSourceLayoutUnknown = errors.New("media files could not be identified")
 var ErrKindCandidatesRejected = fmt.Errorf("releases found but rejected: %w", ErrReleaseRejected)
 
 const ReasonNotMediaFile = "Not a media file"
+
+// ReasonOtherTitle blocks a release for what it is, not for how it reads.
+const ReasonOtherTitle = "release names the other title"
 
 // ErrNotMediaFile identifies a release rejected for executable content.
 var ErrNotMediaFile = notMediaFileError{}
@@ -582,10 +622,26 @@ func (e *RequiredAudioLanguageError) Unwrap() error { return ErrNotAvailable }
 // concurrent connection limit has been reached.
 type ProviderConnectionCapError struct {
 	Provider string
-	Max      int
+	Max      int // for LinesProvider the provider's own figures, where it gave them
 	InUse    int
 	Cause    error
+	// Taken says who says that no connection is free. The verdict is the same for
+	// all of them; what people are told is not.
+	Taken LinesTaken
+	// Watching names who watches what on every connection, as far as the viewer
+	// who is told may know it; empty otherwise.
+	Watching []string
 }
+
+// LinesTaken is who says that a live provider has no connection free.
+type LinesTaken int
+
+const (
+	LinesUnsaid   LinesTaken = iota // nothing more is known
+	LinesHere                       // this server's own streams take them all
+	LinesProvider                   // the provider says so
+	LinesRefused                    // it refused while another stream ran or had just ended: perhaps a limit
+)
 
 func (e *ProviderConnectionCapError) Error() string {
 	if e == nil {
@@ -594,6 +650,12 @@ func (e *ProviderConnectionCapError) Error() string {
 	name := strings.TrimSpace(e.Provider)
 	if name == "" {
 		name = "Your provider"
+	}
+	switch e.Taken {
+	case LinesProvider:
+		return fmt.Sprintf("%s says all its connections are in use", name)
+	case LinesRefused:
+		return fmt.Sprintf("%s refused the channel while another stream was running or had just ended", name)
 	}
 	if e.Max == 1 {
 		return fmt.Sprintf("%s allows 1 connection", name)
@@ -778,6 +840,11 @@ type User struct {
 	AllowedLibraries  []LibraryID `json:"allowedLibraries"` // empty = all libraries (§1.4)
 }
 
+// StoredAllLibraries is the auth_users.allowed_libraries value for a viewer the
+// owner gave every library. An empty list there means Ether adds no
+// restriction, so the libraries shared with the viewer on plex.tv apply.
+const StoredAllLibraries = `"all"`
+
 // ClientCaps is what a Plex client can play, derived from X-Plex-* headers,
 // the client profile and its declared limits.
 // SupportsImageSubtitleWindow checks the Vela client's bitmap declaration.
@@ -816,6 +883,11 @@ func embeddedImageSubtitleFormat(codec string) string {
 }
 
 type ClientCaps struct {
+	// LiveAdmissionID keeps one viewing unit when a coordinator replaces
+	// a failed live worker. Only trusted tune requests provide it.
+	LiveAdmissionID string `json:"-"`
+	// PluginName is the installed app's display name for owner Activity.
+	PluginName string `json:"-"`
 	// RestartSourceID carries an authenticated delivery binding's previous
 	// source ID into local playback accounting.
 	RestartSourceID string `json:"-"`
@@ -875,6 +947,8 @@ type ClientCaps struct {
 	BestEffortLiveStart bool `json:"bestEffortLiveStart,omitempty"`
 	// NativeBrowserLiveHLS requires the browser's minimum startup window.
 	NativeBrowserLiveHLS bool `json:"-"`
+	// AppleBrowserHLS marks a browser that plays a live list with Apple's own player.
+	AppleBrowserHLS bool `json:"appleBrowserHLS,omitempty"`
 	// GuidePreview marks a live session requested by a guide preview.
 	GuidePreview bool `json:"guidePreview,omitempty"`
 	// DeferLivePlaylist permits a cold virtual tune to finish admission before media is published.
@@ -915,8 +989,14 @@ type ClientCaps struct {
 	Model           string                    `json:"model,omitempty"` // X-Plex-Model, e.g. "AppleTV5,3"; recorded for display
 	ClientID        string                    `json:"clientId"`        // X-Plex-Client-Identifier
 	Version         string                    `json:"version"`
-	MultiviewGroup  string                    `json:"multiviewGroup,omitempty"`
-	MultiviewTile   int                       `json:"multiviewTile,omitempty"`
+	// App names the list or sign-in of an app that doesn't say which device it is. ClientID
+	// then tells the players of that list apart; the device list and the history show
+	// App. AppLimit is how many streams the list itself may have at once; 0 is no limit
+	// beyond its viewer's.
+	App            string `json:"app,omitempty"`
+	AppLimit       int    `json:"appLimit,omitempty"`
+	MultiviewGroup string `json:"multiviewGroup,omitempty"`
+	MultiviewTile  int    `json:"multiviewTile,omitempty"`
 
 	// PreferredSourceHeight softly favors a known HD source for a new quality
 	// request. It never constrains eligibility or replaces an active source.
@@ -941,6 +1021,10 @@ type ClientCaps struct {
 	MaxBitrateKbps int      `json:"maxBitrateKbps"`          // 0 = unlimited
 	// ExplicitMaxBitrate distinguishes a per-play limit from a standing device profile.
 	ExplicitMaxBitrate bool `json:"explicitMaxBitrate,omitempty"`
+	// SameHeightBitrateKbps is a guess of what a player takes in comfortably.
+	// It only chooses between copies of one height: it never rejects a copy
+	// and never costs resolution. 0 = none.
+	SameHeightBitrateKbps int `json:"sameHeightBitrateKbps,omitempty"`
 	// NoVideoTranscode is the owner's per-viewer switch: this viewer's video is
 	// played or remuxed as it is, never re-encoded. Audio may still convert.
 	NoVideoTranscode     bool                `json:"noVideoTranscode,omitempty"`
@@ -1041,7 +1125,7 @@ func IsSurroundAudioCodec(c string) bool {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(c)) {
-	case "ac3", "dts", "dtshd", "dts-hd", "dtshd_ma", "dca", "dca-ma", "truehd", "mlp":
+	case "ac3", "dts", "dtshd", "dts-hd", "dts_hd", "dtshd_ma", "dca", "dca-ma", "truehd", "mlp":
 		return true
 	}
 	return false
@@ -1067,6 +1151,9 @@ func (c ClientCaps) Widens(prev ClientCaps) bool {
 		return true
 	}
 	if prev.MaxBitrateKbps > 0 && (c.MaxBitrateKbps == 0 || c.MaxBitrateKbps > prev.MaxBitrateKbps) {
+		return true
+	}
+	if prev.SameHeightBitrateKbps > 0 && (c.SameHeightBitrateKbps == 0 || c.SameHeightBitrateKbps > prev.SameHeightBitrateKbps) {
 		return true
 	}
 	if prev.MaxHeight > 0 && (c.MaxHeight == 0 || c.MaxHeight > prev.MaxHeight) {
@@ -1102,6 +1189,14 @@ func (c ClientCaps) DeliveryVideoCodecs() []string {
 func (c ClientCaps) SupportsVideo(codec string) bool {
 	if codec == "av1" || codec == "av01" {
 		return contains(c.VideoCodecs, "av1") || contains(c.VideoCodecs, "av01")
+	}
+	// Release names say "mpeg2" and "xvid"; players and probes say "mpeg2video"
+	// and "mpeg4". XviD is one MPEG-4 Part 2 encoder, so only that way round.
+	switch codec {
+	case "mpeg2", "mpeg2video":
+		return contains(c.VideoCodecs, "mpeg2") || contains(c.VideoCodecs, "mpeg2video")
+	case "xvid":
+		return contains(c.VideoCodecs, "xvid") || contains(c.VideoCodecs, "mpeg4")
 	}
 	return contains(c.VideoCodecs, codec)
 }
@@ -1166,13 +1261,13 @@ func canonicalAudioCodec(codec string) string {
 	switch s {
 	case "mp4a":
 		return "aac"
-	case "eac3", "ec3", "ec-3", "e-ac3", "e-ac-3", "eac3-joc":
+	case "eac3", "ec3", "ec-3", "e-ac3", "e-ac-3", "eac3-joc", "eac3_joc":
 		return "eac3"
 	case "ac-3":
 		return "ac3"
 	case "dca":
 		return "dts"
-	case "dts-hd", "dtshd_ma", "dca-ma":
+	case "dts-hd", "dts_hd", "dtshd_ma", "dca-ma":
 		return "dtshd"
 	case "mlp":
 		return "truehd"
@@ -1224,6 +1319,27 @@ func (e *ViewerStreamLimitError) Error() string {
 }
 
 func (e *ViewerStreamLimitError) Unwrap() error { return ErrStreamLimit }
+
+// RecordingHoldsError is a refusal whose reason is a recording that runs. It isn't ended
+// for somebody who presses.
+type RecordingHoldsError struct {
+	Holds RecordingPlace
+	Cause error
+}
+
+// RecordingPlace is what a recording has that somebody else would need.
+type RecordingPlace string
+
+const (
+	RecordingLine    RecordingPlace = "line"    // a connection of the TV source
+	RecordingEncoder RecordingPlace = "encoder" // a place for converting video
+	RecordingStream  RecordingPlace = "stream"  // one of its viewer's streams
+)
+
+func (e *RecordingHoldsError) Error() string {
+	return "a running recording has the " + string(e.Holds) + ": " + e.Cause.Error()
+}
+func (e *RecordingHoldsError) Unwrap() error { return e.Cause }
 
 // ServerStreamLimitError identifies a refusal by the server's concurrent
 // stream cap. It also matches ErrStreamLimit for generic admission handling.

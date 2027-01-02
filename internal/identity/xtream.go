@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -148,26 +149,30 @@ func (g *Grants) RevealAppLogin(ctx context.Context, viewerID int64, surface, ha
 // internal grant credential, which the caller resolves like any other, so
 // expiry, revocation and viewer state are checked in one place. The password
 // is compared in the spellings a person may have typed it: as displayed, and
-// without its group dashes, in lower or upper case.
-func (g *Grants) AppLoginTokenCredential(ctx context.Context, surface, username, token, salt string) (string, bool) {
+// without its group dashes, in lower or upper case. An error means the login
+// could not be looked up, not that it was refused.
+func (g *Grants) AppLoginTokenCredential(ctx context.Context, surface, username, token, salt string) (string, bool, error) {
 	username = strings.ToLower(strings.TrimSpace(username))
 	token = strings.ToLower(strings.TrimSpace(token))
 	if surface == "" || username == "" || len(username) > 12 || len(token) != 32 || salt == "" || len(salt) > 256 || g.sealer == nil {
-		return "", false
+		return "", false, nil
 	}
 	var sealed string
 	var viewerID int64
 	err := g.db.QueryRowContext(ctx, `SELECT viewer_id,xtream_password FROM identity_grants WHERE xtream_username=? AND surface=? AND revoked=0`, username, surface).Scan(&viewerID, &sealed)
-	if err != nil || sealed == "" {
-		return "", false
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", false, err
+	}
+	if sealed == "" {
+		return "", false, nil
 	}
 	plain, legacy, err := g.sealer.OpenField(sealed, xtreamPasswordContext(viewerID, username)...)
 	if err != nil || legacy || plain == "" {
-		return "", false
+		return "", false, nil
 	}
 	want, err := hex.DecodeString(token)
 	if err != nil {
-		return "", false
+		return "", false, nil
 	}
 	bare := strings.ReplaceAll(plain, "-", "")
 	matched := 0
@@ -176,9 +181,10 @@ func (g *Grants) AppLoginTokenCredential(ctx context.Context, surface, username,
 		matched |= subtle.ConstantTimeCompare(sum[:], want)
 	}
 	if matched != 1 {
-		return "", false
+		return "", false, nil
 	}
-	return frontend.AppLoginCredential(username, plain)
+	credential, ok := frontend.AppLoginCredential(username, plain)
+	return credential, ok, nil
 }
 
 func (g *Grants) SetXtreamStreamLimit(ctx context.Context, viewerID int64, hash string, limit int) error {

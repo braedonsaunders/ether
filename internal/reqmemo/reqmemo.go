@@ -27,7 +27,6 @@ func Snapshot[T any](ctx context.Context, key string, load func() (T, error)) (T
 func Forget(ctx context.Context, key string)          { kit.Forget(ctx, key) }
 func ForgetSnapshot(ctx context.Context, key string)  { kit.ForgetSnapshot(ctx, key) }
 func ForgetPrefix(ctx context.Context, prefix string) { kit.ForgetPrefix(ctx, prefix) }
-func Detach(ctx context.Context) context.Context      { return kit.Detach(ctx) }
 func Writer(ctx context.Context, w http.ResponseWriter) http.ResponseWriter {
 	return kit.Writer(ctx, w)
 }

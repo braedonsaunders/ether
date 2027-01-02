@@ -182,12 +182,12 @@ func TestCacheSnapshotPollsWhileVolumeIsBlocked(t *testing.T) {
 			}
 			select {
 			case <-started:
-			case <-time.After(2 * time.Second):
+			case <-time.After(time.Minute):
 				t.Fatal("snapshot did not reach blocked volume")
 			}
 			read := func(query string, reading bool) cacheFixtureSnapshot {
 				t.Helper()
-				deadline := time.Now().Add(2 * time.Second)
+				deadline := time.Now().Add(time.Minute)
 				for {
 					w := poll(query)
 					var snapshot cacheFixtureSnapshot

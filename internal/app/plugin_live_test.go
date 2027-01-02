@@ -326,6 +326,7 @@ func TestPluginLiveDirectStreamReResolvePlumbing(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ltSvc.Close()
+	a.problemsService().Close() // its housekeeping reads what plays on a.livetv
 	a.livetv = ltSvc
 
 	owner := &core.Viewer{ID: 0, IsOwner: true, StreamLimit: 4}

@@ -254,8 +254,8 @@ function Monogram({ name }: { name: string }) {
 
 export function GuideStrip({ channels, animate }: { channels: GuideChannel[]; animate?: boolean }) {
   return (
-    <div className="overflow-hidden rounded-lg border border-border">
-      <div className="grid grid-cols-[3.5rem_10rem_1fr_1fr] border-b border-border bg-bg-subtle px-3 py-1.5 text-[11px] font-medium text-fg-subtle">
+    <div className="@container/guide overflow-hidden rounded-lg border border-border">
+      <div className="hidden grid-cols-[3.5rem_10rem_1fr_1fr] border-b border-border bg-bg-subtle px-3 py-1.5 text-[11px] font-medium text-fg-subtle @lg/guide:grid">
         <span />
         <span />
         <span>{t("Now")}</span>
@@ -265,28 +265,45 @@ export function GuideStrip({ channels, animate }: { channels: GuideChannel[]; an
         <div
           key={c.number}
           className={cn(
-            "grid grid-cols-[3.5rem_10rem_1fr_1fr] items-center gap-2 border-b border-border-subtle px-3 py-2 last:border-b-0",
+            "grid grid-cols-2 items-center gap-2 border-b border-border-subtle px-3 py-2 last:border-b-0 @lg/guide:grid-cols-[3.5rem_10rem_1fr_1fr]",
             animate && "stage-snap",
           )}
           style={animate ? { animationDelay: `${i * 320}ms` } : undefined}
         >
-          <span className="font-semibold tabular-nums text-fg">{c.number}</span>
-          <span className="flex min-w-0 items-center gap-2">
-            <Monogram name={c.name} />
-            <span className="truncate text-sm text-fg">{c.name}</span>
-          </span>
-          <span className="min-w-0 rounded-md bg-primary/10 px-2 py-1.5">
-            <span className="block truncate text-xs font-medium text-fg">{c.now}</span>
-            <span className="mt-1 block h-1 overflow-hidden rounded-full bg-primary/15">
-              <span
-                className="block h-full rounded-full bg-primary"
-                style={{ width: `${c.progress * 100}%` }}
-              />
+          <div className="col-span-2 flex min-w-0 items-center gap-2 @lg/guide:contents">
+            <span className="font-semibold tabular-nums text-fg">{c.number}</span>
+            <span className="flex min-w-0 items-center gap-2">
+              <Monogram name={c.name} />
+              <span className="truncate text-sm text-fg">{c.name}</span>
             </span>
-          </span>
-          <span className="min-w-0 truncate rounded-md bg-bg-subtle px-2 py-1.5 text-xs text-fg-muted">
-            {c.next}
-          </span>
+          </div>
+          <div className="min-w-0 self-start @lg/guide:contents">
+            <span className="mb-1 block text-[11px] font-medium text-fg-subtle @lg/guide:hidden">
+              {t("Now")}
+            </span>
+            <span className="block min-w-0 rounded-md bg-primary/10 px-2 py-1.5">
+              <span className="block truncate text-xs font-medium text-fg" title={c.now}>
+                {c.now}
+              </span>
+              <span className="mt-1 block h-1 overflow-hidden rounded-full bg-primary/15">
+                <span
+                  className="block h-full rounded-full bg-primary"
+                  style={{ width: `${c.progress * 100}%` }}
+                />
+              </span>
+            </span>
+          </div>
+          <div className="min-w-0 self-start @lg/guide:contents">
+            <span className="mb-1 block text-[11px] font-medium text-fg-subtle @lg/guide:hidden">
+              {t("Next")}
+            </span>
+            <span
+              className="block min-w-0 truncate rounded-md bg-bg-subtle px-2 py-1.5 text-xs text-fg-muted"
+              title={c.next}
+            >
+              {c.next}
+            </span>
+          </div>
         </div>
       ))}
     </div>

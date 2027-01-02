@@ -9,9 +9,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// Plex for Roku re-requests a progressive start.mkv with "Range: bytes=N-"
-// after playback starts. A live remux answers 416 and the first connection
-// keeps playing, so the refusal must not be recorded as a failed play.
+// Plex for Roku re-requests a progressive start.mkv with "Range: bytes=N-" when
+// playback starts. A live remux answers 416; the first connection keeps playing, or
+// the app asks for the whole stream next. Neither is a failed play.
 func TestRangeRefusalOnProgressiveStartIsNotAFailedPlay(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -21,7 +21,7 @@ func TestRangeRefusalOnProgressiveStartIsNotAFailedPlay(t *testing.T) {
 		wantReport bool
 	}{
 		{"roku range check", "bytes=2996-", "range_while_streaming", http.StatusRequestedRangeNotSatisfiable, false},
-		{"fresh or replaced stream", "bytes=2996-", "", http.StatusRequestedRangeNotSatisfiable, true},
+		{"in the moment the stream starts", "bytes=2996-", "", http.StatusRequestedRangeNotSatisfiable, false},
 		{"initial range", "bytes=0-", "", http.StatusRequestedRangeNotSatisfiable, true},
 		{"416 without a range", "", "", http.StatusRequestedRangeNotSatisfiable, true},
 		{"other failure with a range", "bytes=2996-", "range_while_streaming", http.StatusServiceUnavailable, true},

@@ -35,6 +35,9 @@ func (s surfaceViewerPolicy) ScheduledAllowedInContext(ctx context.Context, u *c
 	if s.app == nil || s.app.safety == nil {
 		return t != nil && !t.Adult
 	}
+	if t != nil && t.Key.IsEventKey() {
+		return s.app.eventTitleAllowed(ctx, u, t.Key)
+	}
 	if t != nil && s.app.isPersonalLocalKey(t.Key) {
 		return t.LibraryID > 0 && experience.SectionAllowed(u, int(t.LibraryID)) && s.app.safety.PolicyAllowedContext(ctx, u, t)
 	}
@@ -47,6 +50,9 @@ func (s surfaceViewerPolicy) AllowedInContext(ctx context.Context, u *core.User,
 	}
 	if s.app == nil || s.app.safety == nil {
 		return t != nil && !t.Adult
+	}
+	if t != nil && t.Key.IsEventKey() {
+		return s.app.eventTitleAllowed(ctx, u, t.Key)
 	}
 	if t != nil && s.app.isPersonalLocalKey(t.Key) {
 		return t.LibraryID > 0 && experience.SectionAllowed(u, int(t.LibraryID)) && s.app.safety.PolicyAllowedContext(ctx, u, t)
@@ -169,6 +175,9 @@ func (s surfaceViewerPolicy) DiscoveryAllowedContext(ctx context.Context, u *cor
 	if s.app == nil || s.app.safety == nil {
 		return t != nil && !t.Adult
 	}
+	if t != nil && t.Key.IsEventKey() {
+		return s.app.eventTitleAllowed(ctx, u, t.Key)
+	}
 	if t != nil && s.app.isPersonalLocalKey(t.Key) {
 		return t.LibraryID > 0 && experience.SectionAllowed(u, int(t.LibraryID)) && s.app.safety.PolicyAllowedContext(ctx, u, t)
 	}
@@ -277,6 +286,10 @@ func (s surfaceViewerPolicy) ReleaseDownloadReservation(ctx context.Context, u *
 	if s.app != nil && s.app.safety != nil {
 		s.app.safety.ReleaseDownloadReservation(ctx, u, key, booking)
 	}
+}
+
+func (s surfaceViewerPolicy) VideoPoolEmpty() bool {
+	return s.app != nil && s.app.videoPoolEmpty() && !s.app.cfg.Read().Transcode.VideoTranscodingOff()
 }
 
 func (s surfaceViewerPolicy) VideoTranscodingDisabled(u *core.User) bool {

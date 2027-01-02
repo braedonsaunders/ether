@@ -113,7 +113,7 @@ func TestDownloadedSubtitleStaysListedJellyfin(t *testing.T) {
 					}
 					src, dutch, text := doc.MediaSources[0], -1, ""
 					for _, st := range src.MediaStreams {
-						if st.Type == "Subtitle" && strings.HasPrefix(st.Language, "nl") {
+						if st.Type == "Subtitle" && st.Language == "nld" {
 							if dutch >= 0 {
 								t.Fatalf("%s lists Dutch twice: %+v", name, src.MediaStreams)
 							}
@@ -161,9 +161,23 @@ func TestDownloadedSubtitleStaysListedJellyfin(t *testing.T) {
 				}
 				// The app posts what the page has selected.
 				body := fmt.Sprintf(`{"IsPlayback":true,"MediaSourceId":%q,"AudioStreamIndex":%d,"SubtitleStreamIndex":%d}`, shown.Id, *shown.DefaultAudioStreamIndex, *shown.DefaultSubtitleStreamIndex)
-				_, _, text = read("second play", c.call(http.MethodPost, page+"/PlaybackInfo", body))
+				second, _, text := read("second play", c.call(http.MethodPost, page+"/PlaybackInfo", body))
 				if cues := c.call(http.MethodGet, text, ""); !strings.Contains(cues, "Automatische ondertiteling") {
 					t.Fatalf("second play text: %s", cues)
+				}
+				// A play left running can still hold its files while the server
+				// closes, and Windows then can't remove them.
+				playID := a.frontends.broker.PlayIDFor(second)
+				c.call(http.MethodPost, "/Sessions/Playing/Stopped", `{"ItemId":"`+ids.RatingKeyGUID(item)+`","PlaySessionId":"`+second+`","PositionTicks":10000000}`)
+				for {
+					if _, running := a.playback.Session(playID); !running {
+						break
+					}
+					select {
+					case <-ctx.Done():
+						t.Fatal("the second play never ended")
+					case <-time.After(10 * time.Millisecond):
+					}
 				}
 				if s, d := stopProvider(); s != searches || d != downloads || d != 1 {
 					t.Fatalf("searches %d to %d, downloads %d to %d", searches, s, downloads, d)
@@ -333,7 +347,7 @@ func TestJellyfinAndroidSubtitleMatchesItsCodec(t *testing.T) {
 			}
 			found := false
 			for _, st := range doc.MediaSources[0].MediaStreams {
-				if st.Language != "nl" {
+				if st.Language != "nld" {
 					continue
 				}
 				found = true

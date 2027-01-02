@@ -152,24 +152,28 @@ func TestOverviewActivityAndRestartGateShareLivenessRule(t *testing.T) {
 		t.Fatalf("unexpected visible set: %+v", seen)
 	}
 
-	// Restart/update gate counts ONLY actively playing streams (excludes paused, starting, idle, stopped, prepared).
+	// Only what plays counts for load (excludes paused, starting, idle, stopped, prepared).
 	if got := a.activeSessionCount(); got != 1 {
 		t.Fatalf("activeSessionCount = %d, want 1", got)
 	}
-	st := a.restartStatus()
-	if st.Active != 1 {
-		t.Fatalf("restartStatus.Active = %d, want 1", st.Active)
+	// A restart would also take the picture from whoever has paused or just begins.
+	want := len(visible)
+	if got := a.restartActive(); got != want {
+		t.Fatalf("restartActive = %d, want %d", got, want)
 	}
-	activeList, ok := st.Sessions.([]*core.PlaySession)
-	if !ok || len(activeList) != 1 || activeList[0].ID != "playing" {
-		t.Fatalf("restartStatus.Sessions = %+v, want only playing", st.Sessions)
+	st := a.restartStatus()
+	if list, ok := st.Sessions.([]*core.PlaySession); !ok || st.Active != want || len(list) != want {
+		t.Fatalf("restartStatus = %d of %+v, want %d", st.Active, st.Sessions, want)
 	}
 
-	// When the only playing stream pauses, restart gate immediately drops to 0 while Activity still shows it Paused.
+	// When the only playing stream pauses, nothing plays, while Activity still shows it Paused.
 	p.entries["playing"].Liveness = core.SessionLivenessPaused
 	p.entries["playing"].ViewerState = "paused"
 	if got := a.activeSessionCount(); got != 0 {
 		t.Fatalf("activeSessionCount with only paused streams = %d, want 0", got)
+	}
+	if got := a.restartActive(); got != want {
+		t.Fatalf("restartActive with only paused streams = %d, want %d", got, want)
 	}
 	if got := len(ownerSessionStatuses(owner.Sessions(context.Background()))); got != 5 {
 		t.Fatalf("paused streams should remain visible in Activity/Overview, got %d", got)

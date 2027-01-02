@@ -64,29 +64,41 @@ func (h *Handler) localLogin(w http.ResponseWriter, r *http.Request, surface str
 		return
 	}
 	ip, _ := identity.ClientNet(r, h.proxyPrefixes()...)
+	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() {
+		h.emitLoginFailed(body.Username, "password", "client_address_unknown", "Ether browser", "Web", "")
+		writeError(w, http.StatusUnauthorized, "client_address_unknown", "Ether could not identify the client address.")
+		return
+	}
 	appName := "Ether viewer portal"
 	if surface == "owner" {
 		appName = "Ether console"
 	}
 	attempt, allowed, _, err := h.deps.IdentityLimiter.AdmitPassword(identity.WithRateLimitApp(r.Context(), appName), body.Username, ip)
-	if err != nil || !allowed {
+	unavailable := func() {
+		h.emitLoginFailed(body.Username, "password", "unavailable", "Ether browser", "Web", ip.String())
+		writeError(w, 503, "unavailable", "Sign-in is temporarily unavailable. Try again later.")
+	}
+	if err != nil {
+		unavailable()
+		return
+	}
+	if !allowed {
 		h.emitLoginFailed(body.Username, "password", "rate_limited", "Ether browser", "Web", ip.String())
 		writeError(w, 429, "rate_limit", "try again later")
 		return
 	}
-	unavailable := func(err error) bool {
+	checkUnavailable := func(err error) bool {
 		if !errors.Is(err, frontend.ErrIdentityUnavailable) && !errors.Is(err, identity.ErrNotJudged) {
 			return false
 		}
 		if errors.Is(err, identity.ErrNotJudged) {
 			attempt.Refund(r.Context())
 		}
-		h.emitLoginFailed(body.Username, "password", "unavailable", "Ether browser", "Web", ip.String())
-		writeError(w, 503, "unavailable", "Sign-in is temporarily unavailable. Try again later.")
+		unavailable()
 		return true
 	}
 	viewerID, identityID, err := h.deps.LocalIdentity.SignInPassword(r.Context(), body.Username, body.Password)
-	if unavailable(err) {
+	if checkUnavailable(err) {
 		return
 	}
 	if err != nil {
@@ -111,7 +123,7 @@ func (h *Handler) localLogin(w http.ResponseWriter, r *http.Request, surface str
 			unlock()
 		}
 	}
-	if unavailable(err) {
+	if checkUnavailable(err) {
 		return
 	}
 	if err != nil {

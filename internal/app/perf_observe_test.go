@@ -320,14 +320,63 @@ func TestPerfObserverNamesWritesOnReadRequests(t *testing.T) {
 	for _, req := range []*http.Request{
 		httptest.NewRequest(http.MethodGet, "/read", nil),
 		httptest.NewRequest(http.MethodPost, "/save", nil),
+		httptest.NewRequest(http.MethodGet, "/:/timeline?state=playing", nil),
+		httptest.NewRequest(http.MethodGet, "/:/progress", nil),
+		httptest.NewRequest(http.MethodGet, "/:/scrobble", nil),
+		httptest.NewRequest(http.MethodGet, "/:/unscrobble", nil),
+		httptest.NewRequest(http.MethodGet, "/:/rate", nil),
 		httptest.NewRequest(http.MethodGet, "/writes", nil),
+		httptest.NewRequest(http.MethodHead, "/head", nil),
 	} {
 		h.ServeHTTP(httptest.NewRecorder(), req)
 	}
 	p.close()
 	out := logs.String()
-	if strings.Count(out, "read request wrote to the database") != 1 || !strings.Contains(out, "route=/writes") ||
+	if strings.Count(out, "read request wrote to the database") != 2 || !strings.Contains(out, "route=/writes") ||
+		!strings.Contains(out, "route=/head") || strings.Contains(out, "rows=0") ||
 		!strings.Contains(out, `write1="INSERT INTO probe_writes`) || strings.Contains(out, "route=/read") || strings.Contains(out, "route=/save") {
 		t.Fatalf("write log = %s", out)
+	}
+}
+
+func TestPerfObserverWriteRowCounts(t *testing.T) {
+	db := store.OpenTest(t)
+	if _, err := db.Exec("CREATE TABLE probe_counts(id INTEGER)"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		sql, want string
+	}{
+		{"INSERT INTO probe_counts VALUES (1)", ""},
+		{"INSERT INTO probe_counts VALUES (2) RETURNING id", "rows=1"},
+		{"SELECT id FROM probe_counts WHERE 1=0", "rows=0"},
+	} {
+		var logs bytes.Buffer
+		p := newPerfObserver(slog.New(slog.NewTextHandler(&logs, nil)))
+		h := p.wrap("plex", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if tc.want == "" {
+				if _, err := db.ExecContext(r.Context(), tc.sql); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				rows, err := db.QueryContext(r.Context(), tc.sql)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for rows.Next() {
+				}
+				if err := rows.Err(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/:/timeline", nil))
+		p.close()
+		out := logs.String()
+		if !strings.Contains(out, "request unavailable") || !strings.Contains(out, tc.sql) ||
+			(tc.want == "" && strings.Contains(out, "rows=")) || !strings.Contains(out, tc.want) {
+			t.Errorf("%s: %s", tc.sql, out)
+		}
 	}
 }

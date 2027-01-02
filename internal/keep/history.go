@@ -19,9 +19,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// historyVersionStep has events name the version they are about (versions.go).
-const historyVersionStep = 58
-
 // The history says what happened to a kept title and when, one row per
 // event, written by record in the transaction that makes the change. It is
 // for people to read: nothing Keep or Play decides comes from it, and a row
@@ -31,8 +28,7 @@ const historyVersionStep = 58
 // one daily walk alone (PruneHistory), from the keeps as they are then: a row
 // has no foreign key and says nothing of its end. An event of an account
 // belongs to no title (title_key 0).
-func init() {
-	store.Register("keep", 26, `
+const historyTables = `
 CREATE TABLE keep_history(
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  title_key INTEGER NOT NULL,
@@ -48,18 +44,13 @@ CREATE TABLE keep_history(
  account TEXT NOT NULL DEFAULT '',
  service TEXT NOT NULL DEFAULT '',
  actor INTEGER NOT NULL DEFAULT 0,
- detail TEXT NOT NULL DEFAULT '{}'
+ detail TEXT NOT NULL DEFAULT '{}',
+ version TEXT NOT NULL DEFAULT '',
+ list_id INTEGER NOT NULL DEFAULT 0,
+ asked_by INTEGER NOT NULL DEFAULT 0,
+ approved_by INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX keep_history_title ON keep_history(title_key,id);
-`)
-	store.Register("keep", historyVersionStep, `ALTER TABLE keep_history ADD COLUMN version TEXT NOT NULL DEFAULT '';`)
-}
-
-// historyListColumns is the history's part of keep/50 (HistoryEvent.List).
-const historyListColumns = `
-ALTER TABLE keep_history ADD COLUMN list_id INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE keep_history ADD COLUMN asked_by INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE keep_history ADD COLUMN approved_by INTEGER NOT NULL DEFAULT 0;
 `
 
 const (
@@ -248,10 +239,10 @@ func (s *Store) record(ctx context.Context, at time.Time, events ...HistoryEvent
 	if _, ok := s.db.(*sql.Tx); !ok {
 		return errors.New("keep: an event is recorded with its change")
 	}
-	if ok, err := s.applied(ctx, "keep", 26); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
-	why, err := s.applied(ctx, "keep", listStep)
+	why, err := s.applied(ctx, "keep", SchemaStep)
 	if err != nil {
 		return err
 	}
@@ -353,7 +344,7 @@ func (s *Store) repeatSearch(ctx context.Context, at time.Time, e HistoryEvent) 
 // unsent forgets an add that never left this server: its search, if this
 // pass ran one, chose a release that was not sent.
 func (s *Store) unsent(ctx context.Context, d Dispatch) error {
-	if ok, err := s.applied(ctx, "keep", 26); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	e := HistoryEvent{Title: d.TitleKey, Keep: d.KeepID, Event: EventSearched, Result: "not-sent"}
@@ -401,7 +392,7 @@ func (s *Store) tellReason(ctx context.Context, e *HistoryEvent, r Reason) error
 		e.AskedBy, e.ApprovedBy = r.id(), s.approves
 	case ReasonList, ReasonLeft:
 		e.List = r.id()
-		if ok, err := s.applied(ctx, "keep", listStep); err != nil || !ok {
+		if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 			return err
 		}
 		err := s.db.QueryRowContext(ctx, `SELECT by_id FROM keep_lists WHERE id=?`, e.List).Scan(&e.ApprovedBy)
@@ -415,7 +406,7 @@ func (s *Store) tellReason(ctx context.Context, e *HistoryEvent, r Reason) error
 // moveHistory gives the events of titles that move their new keys. It sets all
 // of them aside first, as apply does the titles.
 func (s *Store) moveHistory(ctx context.Context, moved []step) error {
-	if ok, err := s.applied(ctx, "keep", 26); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	left := make([]core.RatingKey, len(moved))
@@ -459,7 +450,7 @@ func (s *Store) recordKept(ctx context.Context, k Keep, r Reason) error {
 // keeps of one title among these would each count as the other's: a page is
 // of one show in one slot, which has no title twice.
 func (s *Store) recordStopped(ctx context.Context, ids []int64, r Reason, last bool) error {
-	if ok, err := s.applied(ctx, "keep", 26); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	stopped := HistoryEvent{Event: EventStopped}
@@ -485,7 +476,7 @@ func (s *Store) recordStopped(ctx context.Context, ids []int64, r Reason, last b
 
 // recordNow is record at the database's time, for a change that read none.
 func (s *Store) recordNow(ctx context.Context, events ...HistoryEvent) error {
-	if ok, err := s.applied(ctx, "keep", 26); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	at, err := s.DatabaseTime(ctx)
@@ -642,7 +633,7 @@ func (s *Store) noteCopies(ctx context.Context, holds map[int64]string) error {
 	if m == nil || !m.on || len(holds) == 0 {
 		return nil // which accounts count is not known
 	}
-	if ok, err := s.applied(ctx, "keep", 26); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	if m.current == nil {
@@ -845,7 +836,7 @@ const (
 // and the records of repairs go as well (pruneLosses, pruneSeasons, pruneSeasonTurns,
 // pruneRepairs), and the old answers to requests (pruneRequests). A step commits only under the leader's epoch.
 func (s *Store) PruneHistory(ctx context.Context, after core.RatingKey) (next core.RatingKey, more bool, err error) {
-	if ok, err := s.applied(ctx, "keep", 22, 26); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return after, false, err
 	}
 	end := int64(math.MaxInt64)
@@ -918,11 +909,11 @@ func (s Service) TitleHistory(ctx context.Context, p Principal, key core.RatingK
 }
 
 func (s *Store) readTitleEvents(ctx context.Context, key core.RatingKey, owner bool) ([]HistoryEvent, error) {
-	if ok, err := s.applied(ctx, "keep", 26); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return nil, err
 	}
 	why := `0,0,0`
-	if ok, err := s.applied(ctx, "keep", listStep); err != nil {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil {
 		return nil, err
 	} else if ok {
 		why = `list_id,asked_by,approved_by`

@@ -140,19 +140,13 @@ const send = <T>(path: string, method: string, body?: unknown) =>
 export const studio = {
   templates: () => apiFetch<Template[]>("/onair/templates"),
   styles: (signal?: AbortSignal) => apiFetch<Style[]>("/onair/looks", { signal }),
-  style: (id: string) => apiFetch<Style>(`/onair/looks/${enc(id)}`),
   createStyle: (style: Style) => send<Style>("/onair/looks", "POST", style),
   saveStyle: (style: Style) => send<Style>(`/onair/looks/${enc(style.id)}`, "PUT", style),
   /** Validates one scene document and returns the server's normalized copy or a 400 message. */
   validateScene: (scene: StyleScene) => send<StyleScene>("/onair/scenes/validate", "POST", scene),
-  /** AI: draft or revise a style (whole) or one scene. Returns a proposal, never saves. */
-  draft: (body: { prompt: string; style: Style; sceneId?: string }) =>
-    send<{ style: Style; summary: string }>("/onair/draft", "POST", body),
   exportPack: (id: string) => `/ether/api/onair/looks/${enc(id)}/pack`,
   library: () => apiFetch<LibraryAsset[]>("/onair/assets"),
   asset: (digest: string) => apiFetch<LibraryAsset>(`/onair/assets/${enc(digest)}/info`),
-  renameAsset: (digest: string, name: string) =>
-    send<LibraryAsset>(`/onair/assets/${enc(digest)}`, "PATCH", { name }),
   replaceAsset: (digest: string, file: File) => {
     const data = new FormData();
     data.append("file", file);

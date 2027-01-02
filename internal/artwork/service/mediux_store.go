@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -119,6 +120,11 @@ type MediUXConflict struct {
 }
 
 var ErrMediUXExpired = errors.New("mediux: preview expired")
+
+// ErrOwnerPostersOff is the switch for the owner's own pictures (PosterFlow in
+// Integrations). While it is off nobody would see a stored picture.
+var ErrOwnerPostersOff = fmt.Errorf("artwork: the owner's posters are turned off: %w", core.ErrNotAvailable)
+
 var ErrMediUXChanged = errors.New("mediux: selection changed")
 
 func mediuxID() (string, error) {
@@ -248,8 +254,11 @@ func (a Source) MediUXArtworkVersions(ctx context.Context, assets []MediUXPrevie
 
 func (a Source) ApplyMediUX(ctx context.Context, owner int64, p MediUXPreview, images []MediUXImage, choice string,
 	autoSync, skip bool) (MediUXApplication, []MediUXConflict, error) {
-	if a.ManualArtworkDB == nil || owner <= 0 || len(images) == 0 || a.OwnerEnabled != nil && !a.OwnerEnabled() {
+	if a.ManualArtworkDB == nil || owner <= 0 || len(images) == 0 {
 		return MediUXApplication{}, nil, core.ErrNotAvailable
+	}
+	if a.OwnerEnabled != nil && !a.OwnerEnabled() {
+		return MediUXApplication{}, nil, ErrOwnerPostersOff
 	}
 	tx, err := a.ManualArtworkDB.BeginTx(ctx, nil)
 	if err != nil {
@@ -619,139 +628,9 @@ func (a Source) MediUXOverlayPolicy(ctx context.Context, key core.RatingKey, kin
 	return revision.titled, revision.skip
 }
 
-// SyncMediUX retains the first restore point for a slot, even across updates.
-func (a Source) SyncMediUX(ctx context.Context, owner int64, id string, header mediux.Header, images []MediUXImage, automatic bool) (MediUXApplication, int, []MediUXConflict, error) {
-	if a.OwnerEnabled != nil && !a.OwnerEnabled() {
-		return MediUXApplication{}, 0, nil, core.ErrNotAvailable
-	}
-	tx, err := a.ManualArtworkDB.BeginTx(ctx, nil)
-	if err != nil {
-		return MediUXApplication{}, 0, nil, err
-	}
-	defer tx.Rollback()
-	if err := lockOwnerArtwork(ctx, tx); err != nil {
-		return MediUXApplication{}, 0, nil, err
-	}
-	if err := a.lockMediUXTitles(ctx, tx, images); err != nil {
-		return MediUXApplication{}, 0, nil, err
-	}
-	app, choice, err := a.loadMediUXApplication(ctx, tx, owner, id)
-	if err != nil {
-		return app, 0, nil, err
-	}
-	if !app.SyncAvailable() || automatic && !app.AutoSync {
-		return app, 0, nil, core.ErrUnsupported
-	}
-	byID := make(map[string]int, len(app.Assets))
-	bySlot := make(map[ownerArtworkSlot]bool, len(app.Assets)+len(app.Excluded))
-	active := make(map[MediUXSyncGroup]bool)
-	for _, slot := range app.Excluded {
-		bySlot[ownerArtworkSlot{ownerStorageKey(slot.Target), mediuxSlot(slot.Kind)}] = true
-	}
-	for i, asset := range app.Assets {
-		byID[asset.ID] = i
-		bySlot[ownerArtworkSlot{ownerStorageKey(asset.Key), mediuxSlot(asset.Source.Kind)}] = true
-		if asset.Status == "applied" {
-			active[asset.SyncGroup()] = true
-		}
-	}
-	var conflicts []MediUXConflict
-	var count int
-	for _, image := range images {
-		asset := image.Asset
-		kind := mediuxSlot(asset.Source.Kind)
-		slot := ownerArtworkSlot{ownerStorageKey(asset.Key), kind}
-		if asset.Key == 0 || asset.Block != "" || kind == "" || !validArtworkUpload(image.Data, image.Type) {
-			return app, 0, nil, core.ErrUnsupported
-		}
-		pos, exists := byID[asset.ID]
-		if exists {
-			current := app.Assets[pos]
-			if current.Status != "applied" || current.Version != asset.Version || current.Key != asset.Key || current.SyncGroup() != asset.SyncGroup() {
-				conflicts = append(conflicts, MediUXConflict{asset.ID, "edited_after"})
-				continue
-			}
-		} else if bySlot[slot] || asset.Version != "" || !active[asset.SyncGroup()] ||
-			(asset.Source.Kind != mediux.SeasonPoster && asset.Source.Kind != mediux.TitleCard) {
-			conflicts = append(conflicts, MediUXConflict{asset.ID, "edited_after"})
-			continue
-		}
-		prior, err := a.priorMediUXImage(ctx, tx, asset.Key, kind, asset.Version)
-		if errors.Is(err, ErrMediUXChanged) {
-			conflicts = append(conflicts, MediUXConflict{asset.ID, "edited_after"})
-			continue
-		}
-		if err != nil {
-			return app, 0, nil, err
-		}
-		if err := storeMediUXImage(ctx, tx, id, image, prior); err != nil {
-			return app, 0, nil, err
-		}
-		asset.Version = mediuxStamp(id, image)
-		result := MediUXAppliedAsset{asset, "applied"}
-		if exists {
-			app.Assets[pos] = result
-		} else {
-			app.Assets = append(app.Assets, result)
-			bySlot[slot] = true
-		}
-		count++
-	}
-	if !header.UpdatedAt.Before(app.Header.UpdatedAt) {
-		app.Header = header
-	}
-	if err := saveMediUXApplication(ctx, tx, owner, app, choice, app.nextSync(a.now(), 12*time.Hour)); err != nil {
-		return app, 0, nil, err
-	}
-	if count == 0 {
-		return app, 0, conflicts, tx.Commit()
-	}
-	return app, count, conflicts, a.commitOwnerArtwork(tx)
-}
-
 type MediUXSyncJob struct {
 	ID    string
 	Owner int64
-}
-
-func (a Source) DueMediUX(ctx context.Context) ([]MediUXSyncJob, error) {
-	now := a.now()
-	// The named cluster leader runs the queue. Reserving due rows prevents
-	// a replacement leader from immediately retrying an interrupted pass.
-	rows, err := a.ManualArtworkDB.QueryContext(ctx, `SELECT id,owner FROM artwork_mediux_application
-		WHERE next_sync>0 AND next_sync<=? ORDER BY next_sync,id LIMIT 4`, now.Unix())
-	if err != nil {
-		return nil, err
-	}
-	var due []MediUXSyncJob
-	for rows.Next() {
-		var job MediUXSyncJob
-		if err := rows.Scan(&job.ID, &job.Owner); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		due = append(due, job)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	var claimed []MediUXSyncJob
-	for _, job := range due {
-		result, err := a.ManualArtworkDB.ExecContext(ctx, `UPDATE artwork_mediux_application SET next_sync=?
-			WHERE id=? AND next_sync>0 AND next_sync<=?`, now.Add(time.Hour).Unix(), job.ID, now.Unix())
-		if err != nil {
-			return nil, err
-		}
-		n, err := result.RowsAffected()
-		if err != nil {
-			return nil, err
-		}
-		if n == 1 {
-			claimed = append(claimed, job)
-		}
-	}
-	return claimed, nil
 }
 
 func (a Source) lockMediUXTitles(ctx context.Context, tx *sql.Tx, images []MediUXImage) error {

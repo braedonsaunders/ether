@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/tls"
 	"database/sql"
+	"fmt"
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/nodeauthority"
 
 	"github.com/braedonsaunders/ether/internal/nodesource"
@@ -21,6 +23,7 @@ import (
 	"net/url"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -40,6 +43,9 @@ type Options struct {
 	EncoderSegmentWait  time.Duration
 	EncoderRPCDeadline  time.Duration
 	EncoderFailureGrace time.Duration
+	// EncoderRecoveryLimit is how long a conversion whose server is lost may look
+	// for another one, this server included, before it is ended.
+	EncoderRecoveryLimit time.Duration
 	// OutputBuffer supplies surviving-controller segment retention. Nil allocates
 	// a bounded lazy store used only by eligible reencoded-video HLS sessions.
 	OutputBuffer                           *playbackbuffer.Store
@@ -51,6 +57,11 @@ type Options struct {
 	// SourcePolicy rechecks live viewer/title/source rights from local facts.
 	SourcePolicy func(context.Context, *core.Viewer, *core.PlaySession) error
 	MemberRole   func(context.Context, nodewire.Identity, config.NodeRole) error
+	// DatabaseSilent reports that this server's database has given no answer
+	// for a while.
+	DatabaseSilent func() bool
+	// DatabaseBack is since when it answers again after its last outage.
+	DatabaseBack func() time.Time
 	// Eligible checks live exact boot membership, role, protocol and drain policy.
 	Eligible func(context.Context, nodewire.Identity, config.NodeRole) error
 	DB       *sql.DB
@@ -75,16 +86,24 @@ type Options struct {
 	// FullServerOffload enables full-server video-only remote transcode offload
 	// (remux/copy/audio-only stays local, self-targeting is skipped, and an
 	// accepting node with free local capacity handles its own viewers locally).
-	FullServerOffload      bool
-	LocalAccepting         func() bool
-	LocalBusy              func() bool
-	LocalRecovery          LocalRecovery
+	FullServerOffload bool
+	WorkerPorts       *nodewire.WorkerPorts
+	LocalAccepting    func() bool
+	LocalBusy         func() bool
+	// LocalConverting is how many videos this server converts right now,
+	// without those of the named transcode session and play.
+	LocalConverting func(session, play string) int
+	LocalRecovery   LocalRecovery
+	// SourceHeld reports that a play other than session reads the source playID.
+	SourceHeld             func(playID, session string) bool
 	OnTranscodeNodeChanged func(playID, sessionID, nodeID string)
 }
 type Runtime struct {
 	displacedRetirementCursor maintenanceKey // guarded by control
 
 	mediaSessions        map[string]*mediaReplica
+	ended                map[string]time.Time // conversions given up here, guarded by mu
+	handedToLocal        map[string]bool      // plays this server encodes itself now, guarded by mu
 	neutralControl       func(context.Context, frontend.SessionAccess, string, string, frontend.Timeline, frontend.StreamRequest) (string, error)
 	mediaBrowserDelivery http.Handler
 
@@ -100,7 +119,11 @@ type Runtime struct {
 	adapterDelivery   http.Handler
 	remotePlayback    *RemotePlayback
 	control           sync.Mutex
+	retirements       lifecycle.Group
 	coordinationSweep sync.Mutex
+	unanswered        atomic.Int64   // when a question last got no answer
+	lastSilent        atomic.Int64   // when the database was last silent
+	kept              sync.Map       // the last definite answers about running conversions
 	leaseCursor       maintenanceKey // guarded by coordinationSweep
 	attachmentCursor  maintenanceKey // guarded by control
 	retirementCursor  maintenanceKey // guarded by control
@@ -136,6 +159,9 @@ func NewRuntime(o Options) (*Runtime, error) {
 	}
 	if o.EncoderFailureGrace == 0 {
 		o.EncoderFailureGrace = 4 * time.Second
+	}
+	if o.EncoderRecoveryLimit <= 0 {
+		o.EncoderRecoveryLimit = time.Minute
 	}
 	if o.EncoderRPCDeadline < time.Millisecond || o.EncoderRPCDeadline > 5*time.Second || o.EncoderFailureGrace < time.Millisecond || o.EncoderFailureGrace > time.Minute {
 		return nil, ErrDenied
@@ -186,7 +212,7 @@ func NewRuntime(o Options) (*Runtime, error) {
 		if o.SourceAccess == nil || o.ActiveViewer == nil || o.SourcePolicy == nil {
 			return nil, ErrDenied
 		}
-		a, e := nodeauthority.New(nodeauthority.Options{ClockReady: o.ClockReady, Lookup: o.Placement, Policy: r.sourcePolicy, Owner: placement.Target{NodeID: o.Self.NodeID, Boot: o.Self.Boot}, Now: time.Now, ClockBoundKnown: true, ClockSkew: o.ClockSkew, MaxLifetime: 10 * time.Minute, MaxBindings: o.HistoryCapacity, MaxGrants: 4096, MaxGrantsPerBinding: 4})
+		a, e := nodeauthority.New(nodeauthority.Options{ClockReady: o.ClockReady, Lookup: heldLedger{r}, Policy: r.sourcePolicy, Owner: placement.Target{NodeID: o.Self.NodeID, Boot: o.Self.Boot}, Now: time.Now, ClockBoundKnown: true, ClockSkew: o.ClockSkew, MaxLifetime: 10 * time.Minute, MaxBindings: o.HistoryCapacity, MaxGrants: 4096, MaxGrantsPerBinding: 4})
 		if e != nil {
 			return nil, e
 		}
@@ -297,6 +323,7 @@ func (r *Runtime) Cleanup() {
 }
 
 func (r *Runtime) Close() error {
+	r.retirements.Close()
 	r.mu.Lock()
 	r.closed = true
 	for _, life := range r.reopenLives {
@@ -332,7 +359,44 @@ func (r *Runtime) Close() error {
 	return nil
 }
 func (r *Runtime) sourcePolicy(ctx context.Context, owner placement.Target, s nodesource.Scope) error {
-	route, e := r.route(ctx, s.Fence.Session)
+	// Who was let in stays in while the database is silent. A refusal is one
+	// only when the database answers.
+	allowed := fmt.Sprintf("allowed/%v/%v/%s/%s", owner, s.Fence, s.Viewer, s.Revision)
+	_, before := r.kept.Load(allowed)
+	if before && r.silent() {
+		return nil
+	}
+	ask := ctx
+	if before {
+		// The input waits for this answer while the encoder runs.
+		var cancel context.CancelFunc
+		ask, cancel = context.WithTimeout(ctx, 2*askBriefly)
+		defer cancel()
+	}
+	err := r.freshSourcePolicy(ask, owner, s)
+	switch {
+	case err == nil:
+		r.kept.Store(allowed, keptAnswer{value: true, read: time.Now()})
+	case ask.Err() != nil:
+		// The question ran out of time, its own or that of an input that hung
+		// up: nothing was refused and nothing is forgotten. A rule that could
+		// not read reports a refusal all the same.
+		if before {
+			if ctx.Err() == nil {
+				r.noAnswer()
+			}
+			return nil
+		}
+	case before && !r.answers(ctx):
+		return nil
+	default:
+		r.kept.Delete(allowed)
+	}
+	return err
+}
+
+func (r *Runtime) freshSourcePolicy(ctx context.Context, owner placement.Target, s nodesource.Scope) error {
+	route, e := r.heldRoute(ctx, s.Fence.Session)
 	if e != nil || route.Fence != s.Fence || route.SourceGeneration != s.SourceGeneration || route.Source.NodeID != owner.NodeID || route.Source.Boot != owner.Boot || route.Revision != s.Revision || viewerString(route.Viewer) != s.Viewer {
 		return ErrDenied
 	}

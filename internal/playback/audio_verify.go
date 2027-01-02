@@ -90,6 +90,18 @@ func probedRequiredAudioLanguage(profile core.QualityProfile, title *core.Title,
 	return ""
 }
 
+// requiredAudioAbsent reports that a file's tracks name their languages and the
+// profile's required one is not among them: such a file is never played, not
+// even for want of another. Tracks that name none, and a release rule's
+// language, leave it as a last resort.
+func requiredAudioAbsent(profile core.QualityProfile, info core.MediaInfo) bool {
+	want := normalizedProfileLanguage(profile)
+	probed := releasepolicy.ProbedAudioLanguages(info.Streams)
+	return want != "" && len(probed) > 0 && !info.StreamListIncomplete && !slices.ContainsFunc(probed, func(tag string) bool {
+		return releaseparse.LanguageMatch(tag, want) != releaseparse.LanguageNoMatch
+	})
+}
+
 func audioLanguageEvidenceFor(rel core.Release, info core.MediaInfo, wanted []string, original string) core.AudioEvidence {
 	matches := func(tag string) bool {
 		return slices.ContainsFunc(wanted, func(want string) bool {
@@ -146,7 +158,7 @@ func plexAudioEvidence(rel core.Release, info core.MediaInfo, wanted []string, o
 		}
 		if !preferOriginal && slices.ContainsFunc(info.Streams, func(s core.StreamInfo) bool {
 			return s.Type == "audio" && slices.ContainsFunc(wanted, func(want string) bool {
-				return langtag.BestStreamMatchRank(want, s.Language, s.Title) > 0
+				return langtag.BestStreamMatchRank(want, s.Language, langtag.AudioTitle(s.Title)) > 0
 			})
 		}) {
 			return core.AudioConfirmed
@@ -248,7 +260,11 @@ func matchingFallbackTrack(info core.MediaInfo, kind string, wanted []string) in
 			if stream.Type != kind || (stream.Commentary != nil && *stream.Commentary) {
 				continue
 			}
-			match := langtag.BestStreamMatchRank(lang, stream.Language, stream.Title)
+			title := stream.Title
+			if kind == "audio" {
+				title = langtag.AudioTitle(title)
+			}
+			match := langtag.BestStreamMatchRank(lang, stream.Language, title)
 			if match == 0 {
 				continue
 			}

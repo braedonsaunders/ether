@@ -106,7 +106,7 @@ func NewTunnelClient(opts TunnelClientOptions) (*TunnelClient, error) {
 
 // ServeOnce serves one tunnel connection until it ends.
 func (c *TunnelClient) ServeOnce(ctx context.Context) error {
-	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	dialCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	opts := c.dialOptions
 	if opts == nil {
 		opts = &websocket.DialOptions{}

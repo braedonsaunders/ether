@@ -64,6 +64,9 @@ type ReleaseVariant struct {
 	Auto bool `json:"auto,omitempty"`
 	// AboveProfileLimit marks a higher version offered for manual selection.
 	AboveProfileLimit bool `json:"aboveProfileLimit,omitempty"`
+	// StartsOnFile marks an Auto that starts the title anew on a library file. Play
+	// opens that file, whatever was played last.
+	StartsOnFile bool `json:"-"`
 	// Remembered marks a variant backed by the viewer's remembered choice.
 	Remembered bool `json:"remembered,omitempty"`
 	// Pinned marks a variant backed by the owner's pin for this title.
@@ -331,7 +334,6 @@ type VersionIneligibilityCode string
 
 const (
 	VersionVideoTranscodingDisabled VersionIneligibilityCode = "video_transcoding_disabled"
-	VersionToneMapCapacity          VersionIneligibilityCode = "encoder_tonemap_capacity"
 	VersionEncoderUnavailable       VersionIneligibilityCode = "encoder_unavailable"
 	VersionNoCompatiblePath         VersionIneligibilityCode = "no_compatible_path"
 )

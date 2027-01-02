@@ -182,10 +182,8 @@ func (s *Service) validateResultMode(ctx context.Context, token, h string, owner
 		// Do not join a validation that can reconcile shares or write profiles.
 		key = "owner-read:" + h
 	}
-	out, err := s.inflight.DoDetachedLimit(ctx, key, s.o.MaxConcurrentValidations, func(ctx context.Context) (validation, error) {
-		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
-		return s.validateOnce(ctx, token, h, ownerRead)
+	out, err := s.inflight.DoDetachedLimit(ctx, key, maxTokenChecks, func(ctx context.Context) (validation, error) {
+		return s.checkToken(ctx, token, h, ownerRead)
 	})
 	// Only the direct admission refusal takes this path; validation errors may
 	// wrap other causes and retain their existing stale-fallback semantics.

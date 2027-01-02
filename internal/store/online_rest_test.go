@@ -148,7 +148,7 @@ func TestStopDuringTheRestLeavesTheUpgradeToTheNextStart(t *testing.T) {
 // change meanwhile, whatever clients write, and a stop leaves it to the next
 // start.
 func TestRestingUpgradeCopiesTheDatabaseFromBeforeIt(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	dir, gate := holdLibrary(t)
 	path := filepath.Join(dir, "ether.db")

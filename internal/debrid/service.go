@@ -53,6 +53,10 @@ const (
 	providerOpTimeout  = core.DebridProviderTimeout
 	providerParallel   = 4
 	authBackoff        = 15 * time.Minute
+	// bareForbiddenLimit is unexplained 403s in a row (entry.bareStreak)
+	// after which they count as the key being refused: three asks per
+	// auth pause keeps a wrong key's request rate to a handful an hour.
+	bareForbiddenLimit = 3
 	maxBackoff         = 5 * time.Minute
 	// linkMargin is how long before expiry a link counts as stale, less for
 	// a short link (shortLinkRefresh).
@@ -126,6 +130,7 @@ type Service struct {
 	// hintJobs runs the search-time asks in the background.
 	hintJobs      hintRunner
 	verdictWriter verdictWriter
+	healthChecks  healthChecks
 	// hintsReadHook, when set by a test, runs once the hint ask's account
 	// reads are done.
 	hintsReadHook func()
@@ -227,6 +232,7 @@ type entry struct {
 	until           time.Time
 	outageAt        time.Time
 	state           string // "", "backoff", "auth_failed"
+	authReason      string
 	accountWarning  string
 	lastError       string
 	lastSpeedSample playbackSpeedSample
@@ -237,6 +243,10 @@ type entry struct {
 	lastRefusal time.Time
 	addsUntil   time.Time
 	keepLogin   time.Time // no Keep add before this: the login of one was refused
+	// bareStreak counts unexplained 403s (errBareForbidden) in a row with
+	// no good answer between them; at bareForbiddenLimit they are how a
+	// wrong key looks and the account pauses as an auth failure.
+	bareStreak int
 
 	namesCut atomic.Bool // the last reading of its items' names did not get to the end
 }
@@ -251,6 +261,11 @@ func newEntry(cfg config.DebridProvider, slots int) *entry {
 // a new provider configuration on the same live entry.
 func (e *entry) config() config.DebridProvider {
 	return *e.cfg.Load()
+}
+
+func (e *entry) sameAccount(cfg config.DebridProvider) bool {
+	current := e.config()
+	return current.ID == cfg.ID && current.Kind == cfg.Kind && current.APIKey == cfg.APIKey && current.BaseURL == cfg.BaseURL
 }
 
 const (
@@ -332,6 +347,7 @@ type ProviderStats struct {
 	Enabled           bool          `json:"enabled"`
 	Priority          int           `json:"priority"`
 	State             string        `json:"state"` // ok, backoff, auth_failed, disabled
+	AuthReason        string        `json:"authReason,omitempty"`
 	LastError         string        `json:"lastError,omitempty"`
 	BackoffUntil      *time.Time    `json:"backoffUntil,omitempty"`
 	RateLimitedUntil  *time.Time    `json:"rateLimitedUntil,omitempty"`
@@ -427,6 +443,8 @@ func NewService(cfg config.Debrid, opts Options) *Service {
 		db:         opts.DB,
 		queueFiles: func(fill answerFileWrite) { s.verdictWriter.enqueueAnswerFiles(s, fill) },
 		queuePace:  func(p *accountPacer) { s.verdictWriter.enqueuePace(s, p) },
+		soon:       s.writeSoon,
+		waits:      s.verdictWriter.waits,
 	}}
 	s.direct.guard = opts.DirectGuard
 	s.SetKeepProtected(opts.KeepProtected)
@@ -453,10 +471,10 @@ func (s *Service) UpdateConfig(cfg config.Debrid) {
 	defer s.notifyChange()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	old := map[[4]string]*entry{}
+	old := map[[2]string]*entry{}
 	for _, e := range s.entries {
 		pc := e.config()
-		old[[4]string{pc.ID, pc.Kind, pc.APIKey, pc.BaseURL}] = e
+		old[[2]string{pc.ID, pc.Kind}] = e
 	}
 	next := make([]*entry, 0, len(cfg.Providers))
 	invalid := cfg.InvalidProviderIndexes()
@@ -468,7 +486,8 @@ func (s *Service) UpdateConfig(cfg config.Debrid) {
 		if pc.ID == "" {
 			pc.ID = fmt.Sprintf("%s-%d", pc.Kind, i)
 		}
-		if e, ok := old[[4]string{pc.ID, pc.Kind, pc.APIKey, pc.BaseURL}]; ok && (!pc.Enabled || e.p != nil) {
+		previous := old[[2]string{pc.ID, pc.Kind}]
+		if e := previous; e != nil && e.sameAccount(pc) && (!pc.Enabled || e.p != nil) {
 			e.mu.Lock()
 			if e.config() != pc {
 				e.keepLogin = time.Time{}
@@ -485,6 +504,15 @@ func (s *Service) UpdateConfig(cfg config.Debrid) {
 			continue
 		}
 		e := newEntry(pc, s.slotsFor(providerParallel))
+		// A new credential or enabling the account lets us try again.
+		// Neither action proves the account has a paid plan.
+		if previous != nil {
+			previous.mu.Lock()
+			if previous.authReason == events.ProviderAuthPlan {
+				e.restorePlanRefusal(previous.outageAt, s.now())
+			}
+			previous.mu.Unlock()
+		}
 		s.wireLimiterEvents(e)
 		if pc.Enabled && config.DebridKindAllowed(pc.Kind) {
 			e.p, e.err = s.opts.NewProvider(pc, s.opts.ProviderOptions)
@@ -571,11 +599,38 @@ func (s *Service) entryByID(id string) *entry {
 	return nil
 }
 
+// Account settings and problems include saved accounts that are off.
+func (s *Service) configuredEntry(id string) *entry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, e := range s.entries {
+		if e.config().ID == id {
+			return e
+		}
+	}
+	return nil
+}
+
 // Enabled reports whether any provider can serve torrents.
 func (s *Service) Enabled() bool { return len(s.active()) > 0 }
 
 // ---------------------------------------------------------------------------
 // Breaker and counters.
+
+// RestorePlanRefusal remembers an open problem without restarting the
+// pause or publishing a second refusal. Requests may retry immediately.
+func (s *Service) RestorePlanRefusal(id, kind string, at time.Time) {
+	if e := s.configuredEntry(id); e != nil && e.config().Kind == kind {
+		e.mu.Lock()
+		e.restorePlanRefusal(at, s.now())
+		e.mu.Unlock()
+	}
+}
+
+func (e *entry) restorePlanRefusal(at, now time.Time) {
+	e.state, e.authReason = "auth_failed", events.ProviderAuthPlan
+	e.outageAt, e.until = at, now
+}
 
 func (e *entry) blocked(now time.Time) error {
 	if e.api != nil {
@@ -590,7 +645,11 @@ func (e *entry) blocked(now time.Time) error {
 		if e.state == "auth_failed" {
 			// Keep the cause classifiable: playback tells the viewer the
 			// key was rejected rather than that nothing was found.
-			return fmt.Errorf("debrid provider %q paused until %s (%s): %w", e.cleanName(), e.until.Format(time.Kitchen), e.lastError, ErrAuth)
+			cause := ErrAuth
+			if e.authReason == events.ProviderAuthPlan {
+				cause = errPlan
+			}
+			return fmt.Errorf("debrid provider %q paused until %s (%s): %w", e.cleanName(), e.until.Format(time.Kitchen), e.lastError, cause)
 		}
 		return &entryPausedError{e.until, fmt.Sprintf("debrid provider %q paused until %s (%s)", e.cleanName(), e.until.Format(time.Kitchen), e.lastError)}
 	}
@@ -655,36 +714,54 @@ func (e *entry) release() { e.sem.release() }
 // success ended an earlier pause, and nil otherwise (cluster.go broadcasts
 // the events).
 func (e *entry) observe(now time.Time, err error) *backoffEvent {
-	ev, _, _ := e.observeTransition(now, err)
+	ev, _, _ := e.observeTransition(now, err, false)
 	return ev
 }
 
-func (e *entry) observeTransition(now time.Time, err error) (ev *backoffEvent, prevState string, outageDur time.Duration) {
+func (e *entry) observeTransition(now time.Time, err error, paidTest bool) (ev *backoffEvent, prevState string, outageDur time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	prevState = e.state
+	if paidTest && e.state != "auth_failed" {
+		return nil, prevState, 0
+	}
 	e.stats.Requests++
+	if errors.Is(err, errBareForbidden) {
+		// One unexplained 403 may be one refused file: no pause, no
+		// verdict. A streak with no good answer between them is a wrong
+		// key on a provider that answers everything this way.
+		e.bareStreak++
+		if e.bareStreak < bareForbiddenLimit {
+			e.stats.Failures++
+			e.lastError = cleanDiagnostic(err.Error(), e.config().APIKey)
+			return nil, prevState, 0
+		}
+		e.bareStreak = 0
+		err = fmt.Errorf("%v: %w", err, ErrAuth)
+	}
 	if err == nil || errors.Is(err, core.ErrNotCached) || errors.Is(err, core.ErrWrongContent) || errors.Is(err, ErrGone) || errors.Is(err, core.ErrReleaseRejected) || errors.Is(err, core.ErrSourceUnavailable) {
 		// The provider answered; release-level outcomes and explicitly
 		// transient ones (a link still being generated, a torrent's
 		// server under maintenance) are not outages.
-		was := e.state
-		e.failures = 0
-		if !now.Before(e.until) {
-			// A call that was already in flight when a pause began does not
-			// end it (nor blank its reported state) early.
-			e.state = ""
+		e.bareStreak = 0
+		// A cache answer, a local hit or a missing file can all occur on
+		// a free account. Wait for a fresh paid operation after the pause.
+		if !paidTest && e.authReason == events.ProviderAuthPlan && (e.api == nil || e.api.planAccess.Load() < e.until.UnixNano()) {
+			return nil, prevState, 0
 		}
+		e.failures = 0
 		if err == nil {
 			t := now
 			e.stats.LastSuccess = &t
 		}
-		if was != "" && !now.Before(e.until) {
+		if prevState != "" && (paidTest || !now.Before(e.until)) {
+			reason := e.authReason
+			e.state, e.authReason, e.lastError, e.until = "", "", "", time.Time{}
 			if !e.outageAt.IsZero() {
 				outageDur = max(time.Duration(0), now.Sub(e.outageAt))
 				e.outageAt = time.Time{}
 			}
-			return &backoffEvent{Provider: e.config().ID}, prevState, outageDur
+			return &backoffEvent{Provider: e.config().ID, Reason: reason}, prevState, outageDur
 		}
 		return nil, prevState, 0
 	}
@@ -699,6 +776,18 @@ func (e *entry) observeTransition(now time.Time, err error) (ev *backoffEvent, p
 		return nil, prevState, 0 // the account adapter holds the request until it can succeed
 	case errors.Is(err, ErrAuth):
 		e.state, e.until = "auth_failed", now.Add(authBackoff)
+		reason := ""
+		if errors.Is(err, errPlan) {
+			reason = events.ProviderAuthPlan
+		}
+		// A changed reason updates the existing problem without closing it.
+		if prevState == e.state && reason != e.authReason {
+			prevState = ""
+		}
+		e.authReason = reason
+	case e.authReason == events.ProviderAuthPlan:
+		// A transient failure must not replace an account refusal.
+		return nil, prevState, 0
 	case errors.As(err, &rl) || errors.Is(err, ErrRateLimited):
 		if e.api != nil {
 			return nil, prevState, 0 // accounted for by the shared admission state
@@ -719,7 +808,7 @@ func (e *entry) observeTransition(now time.Time, err error) (ev *backoffEvent, p
 	if e.outageAt.IsZero() {
 		e.outageAt = now
 	}
-	return &backoffEvent{Provider: e.config().ID, State: e.state, Until: e.until.UnixMilli(), Error: shortError(e.lastError)}, prevState, 0
+	return &backoffEvent{Provider: e.config().ID, State: e.state, Reason: e.authReason, Until: e.until.UnixMilli(), Error: shortError(e.lastError)}, prevState, 0
 }
 
 func (e *entry) count(fn func(*ProviderStats)) {
@@ -761,10 +850,12 @@ func (s *Service) Stats() []ProviderStats {
 			st.State = "disabled"
 		case e.err != nil:
 			st.State, st.LastError = "auth_failed", e.err.Error()
-		case now.Before(e.until):
-			st.State = e.state
-			u := e.until
-			st.BackoffUntil = &u
+		case now.Before(e.until) || e.authReason == events.ProviderAuthPlan:
+			st.State, st.AuthReason = e.state, e.authReason
+			if now.Before(e.until) {
+				u := e.until
+				st.BackoffUntil = &u
+			}
 		default:
 			st.State = "ok"
 		}
@@ -1411,6 +1502,17 @@ func (s *Service) CheckCachedBy(ctx context.Context, hashes []string) (map[strin
 	return by, def
 }
 
+// CheckCachedByHash reports the services holding each hash and marks hashes
+// for which no service said yes and at least one service could not answer.
+func (s *Service) CheckCachedByHash(ctx context.Context, hashes []string) (by map[string][]core.DebridServiceRef, unknown map[string]bool) {
+	unknown = make(map[string]bool)
+	_, by, _ = s.checkCachedProvidersWithFiles(ctx, hashes, false, s.active(), nil, unknown)
+	for h := range by {
+		delete(unknown, h)
+	}
+	return by, unknown
+}
+
 // VerifyCached asks configured providers directly for an owner-requested check.
 func (s *Service) VerifyCached(ctx context.Context, hash string) (bool, bool) {
 	hits, _, def := s.checkCachedDetail(ctx, []string{hash}, true)
@@ -1423,21 +1525,40 @@ func (s *Service) checkCachedDetail(ctx context.Context, hashes []string, refres
 }
 
 func (s *Service) checkCachedProviders(ctx context.Context, hashes []string, refresh bool, entries []*entry) (map[string]bool, map[string][]core.DebridServiceRef, bool) {
-	return s.checkCachedProvidersWithFiles(ctx, hashes, refresh, entries, nil)
+	return s.checkCachedProvidersWithFiles(ctx, hashes, refresh, entries, nil, nil)
 }
 
 // CheckCachedFiles uses the same bulk check and provider budgets as CheckCached.
 // Providers that can return files are queried for their lists in that batch.
 func (s *Service) CheckCachedFiles(ctx context.Context, hashes []string) (map[string]bool, map[string][][]File, bool) {
 	files := map[string][][]File{}
-	hits, _, definitive := s.checkCachedProvidersWithFiles(ctx, hashes, false, s.active(), files)
+	hits, _, definitive := s.checkCachedProvidersWithFiles(ctx, hashes, false, s.active(), files, nil)
 	return hits, files, definitive
 }
 
-func (s *Service) checkCachedProvidersWithFiles(ctx context.Context, hashes []string, refresh bool, entries []*entry, files map[string][][]File) (map[string]bool, map[string][]core.DebridServiceRef, bool) {
+func (s *Service) checkCachedProvidersWithFiles(ctx context.Context, hashes []string, refresh bool, entries []*entry, files map[string][][]File, unknown map[string]bool) (map[string]bool, map[string][]core.DebridServiceRef, bool) {
 	out := map[string]bool{}
 	by := map[string][]core.DebridServiceRef{}
-	if len(hashes) == 0 || len(entries) == 0 || ctx.Err() != nil {
+	if len(hashes) == 0 || len(entries) == 0 {
+		return out, by, false
+	}
+	definitive := true
+	noAnswer := func(hashes ...string) {
+		definitive = false
+		if unknown != nil {
+			for _, h := range hashes {
+				unknown[h] = true
+			}
+		}
+	}
+	stopEarly := func(provider int, ask []string) {
+		if provider+1 < len(entries) {
+			ask = hashes // Later providers haven't answered for any hash.
+		}
+		noAnswer(ask...)
+	}
+	if ctx.Err() != nil {
+		noAnswer(hashes...)
 		return out, by, false
 	}
 	addService := func(h string, ref core.DebridServiceRef) {
@@ -1448,10 +1569,9 @@ func (s *Service) checkCachedProvidersWithFiles(ctx context.Context, hashes []st
 		}
 		by[h] = append(by[h], ref)
 	}
-	definitive := true
-	for _, e := range entries {
+	for i, e := range entries {
 		if e.blocked(s.now()) != nil {
-			definitive = false
+			noAnswer(hashes...)
 			continue
 		}
 		ref := e.serviceRef()
@@ -1480,10 +1600,11 @@ func (s *Service) checkCachedProvidersWithFiles(ctx context.Context, hashes []st
 		if err := e.acquire(accountCtx); err != nil {
 			finish()
 			if ctx.Err() == nil && (cachedPlaybackOnly(e.config().Kind) || errors.Is(err, core.ErrDebridThrottled)) {
-				definitive = false
+				noAnswer(ask...)
 				continue
 			}
-			return out, by, false
+			stopEarly(i, ask)
+			break
 		}
 		cctx, cancel := context.WithTimeout(accountCtx, 10*time.Second)
 		var verdicts map[string]CacheVerdict
@@ -1510,17 +1631,18 @@ func (s *Service) checkCachedProvidersWithFiles(ctx context.Context, hashes []st
 		e.release()
 		finish()
 		if errors.Is(err, ErrUnsupported) {
-			definitive = false
+			noAnswer(ask...)
 			continue
 		}
 		if err != nil && ctx.Err() != nil {
 			// A caller's short discovery budget says nothing about the
 			// provider's availability. Do not open its circuit for that.
-			return out, by, false
+			stopEarly(i, ask)
+			break
 		}
 		s.observe(e, err)
 		if err != nil {
-			definitive = false
+			noAnswer(ask...)
 			continue
 		}
 		var rows []torrentVerdict
@@ -1531,12 +1653,12 @@ func (s *Service) checkCachedProvidersWithFiles(ctx context.Context, hashes []st
 				// A non-answer (degraded/transient upstream): the hash
 				// stays undecided on this provider and is never
 				// remembered as not cached.
-				definitive = false
+				noAnswer(h)
 				continue
 			}
 			c := v.State == CacheCached
 			if guardProviderFiles(e.config().APIKey, v.Files) != nil {
-				definitive = false
+				noAnswer(h)
 				continue
 			}
 			out[h] = out[h] || c
@@ -1614,10 +1736,12 @@ func (s *Service) storedPayload(ctx context.Context, key string) (Payload, bool)
 			return Payload{}, false
 		}
 	}
-	if s.now().Sub(time.Unix(at, 0)) > s.opts.PayloadTTL {
+	p, err := DecodePayload([]byte(raw))
+	// An old descriptor may name a torrent the account no longer has. A film
+	// stored as a whole is not asked for there.
+	if s.now().Sub(time.Unix(at, 0)) > s.opts.PayloadTTL && (err != nil || !s.isStored(p)) {
 		return Payload{}, false
 	}
-	p, err := DecodePayload([]byte(raw))
 	if pending, ok := s.verdictWriter.payload(key); ok && pending.removes(p) {
 		return Payload{}, false
 	}
@@ -1727,20 +1851,21 @@ func (s *Service) Acquire(ctx context.Context, rel core.Release) ([]byte, error)
 	if len(entries) == 0 {
 		return nil, ErrNoProvider
 	}
-	entries, err := s.mediaAvailableEntries(entries)
-	if err != nil {
-		return nil, err
-	}
 	hash := strings.ToLower(strings.TrimSpace(rel.InfoHash))
 	if hash == "" {
 		return nil, fmt.Errorf("debrid: torrent %q has no info hash: %w", rel.Name, core.ErrReleaseRejected)
 	}
 	key := payloadKey(rel)
+	// Reuse looks at its own account's media server, and a stored film needs none.
 	phase := time.Now()
 	reused, ok := s.reusablePayload(ctx, rel)
 	lookup = time.Since(phase)
 	if ok {
 		return reused.Encode(), nil
+	}
+	entries, err := s.mediaAvailableEntries(entries)
+	if err != nil {
+		return nil, err
 	}
 	magnet := rel.TorrentMagnet()
 	if magnet == "" {
@@ -3358,7 +3483,7 @@ func (s *Service) Refresh(ctx context.Context, p Payload, force bool) (Payload, 
 				if p.hasAddonLink() {
 					return s.refreshAddonStream(ctx, p, true)
 				}
-				return Payload{}, core.ErrSourceUnavailable
+				return Payload{}, core.SourceUnavailable("the add-on's link stopped working")
 			}
 			p.URL = p.Link
 			p.directUnresolved = true
@@ -3412,7 +3537,7 @@ func (s *Service) Refresh(ctx context.Context, p Payload, force bool) (Payload, 
 			}
 			if errors.Is(err, ErrGone) {
 				retry = e
-				s.forgetTorrent(ctx, e.config().ID, p.InfoHash)
+				s.forgetTorrentID(ctx, e.config().ID, p.InfoHash, p.TorrentID)
 			} else {
 				note(err)
 			}
@@ -3533,7 +3658,7 @@ func (s *Service) alternateProvider(ctx context.Context, p Payload) (Payload, er
 			return p, ctx.Err()
 		}
 	}
-	return p, core.ErrSourceUnavailable
+	return p, core.SourceUnavailable("no debrid account could serve the file again")
 }
 
 func (e *entry) find(ctx context.Context, hash string) (string, error) {
@@ -3648,7 +3773,7 @@ func (s *Service) blockedFile(ctx context.Context, e *entry, hash, torrentID str
 		snap, err := removeProviderItem(rctx, nil, reasonBlockedLink, torrentID, true, mayRemove, e.p.Remove)
 		removed := snap.key.Veto == "" && err == nil
 		if removed {
-			s.forgetTorrent(rctx, e.config().ID, hash)
+			s.forgetTorrentID(rctx, e.config().ID, hash, torrentID)
 		}
 		cancel()
 		s.claimRemoval(e, torrentID, snap, removed)
@@ -3713,11 +3838,19 @@ func (s *Service) refusedFor(providerID, hash string) bool {
 	return ok && k.refused && (k.until.IsZero() || s.now().Before(k.until))
 }
 
-func (s *Service) forgetTorrent(ctx context.Context, providerID, hash string) {
-	if s.db != nil {
-		if _, err := s.db.ExecContext(ctx, `UPDATE debrid_torrents SET torrent_id = '' WHERE provider_id = ? AND info_hash = ?`, providerID, strings.ToLower(hash)); err != nil {
-			s.log.Debug("debrid: forget torrent", "err", err)
-		}
+// forgetTorrentID notes that an item is gone from the account. One that has been added since
+// has another ID and stays. An older payload doesn't know its ID: then whatever is stored is
+// the one that is gone.
+func (s *Service) forgetTorrentID(ctx context.Context, providerID, hash, torrentID string) {
+	if s.db == nil {
+		return
+	}
+	hash = strings.ToLower(hash)
+	if err := s.writeSoon(ctx, "gone/"+providerID+"/"+hash+"/"+torrentID, func(ctx context.Context) error {
+		_, err := s.db.ExecContext(ctx, `UPDATE debrid_torrents SET torrent_id = '' WHERE provider_id = ? AND info_hash = ? AND (torrent_id = ? OR ? = '')`, providerID, hash, torrentID, torrentID)
+		return err
+	}); err != nil {
+		s.log.Debug("debrid: forget torrent", "err", err)
 	}
 }
 
@@ -3729,13 +3862,12 @@ func (s *Service) Test(ctx context.Context, cfg config.DebridProvider) error {
 		return fmt.Errorf("debrid: provider kind %q is not allowed by operator policy", cfg.Kind)
 	}
 	var p Provider
-	var saved *entry
-	if cfg.Kind == config.DebridDebridge {
-		if e := s.entryByID(cfg.ID); e != nil {
-			current := e.config()
-			if current.Kind == cfg.Kind && current.APIKey == cfg.APIKey && current.BaseURL == cfg.BaseURL {
-				p, saved = e.p, e
-			}
+	saved := s.configuredEntry(cfg.ID)
+	if saved != nil {
+		if !saved.sameAccount(cfg) {
+			saved = nil
+		} else if cfg.Kind == config.DebridDebridge {
+			p = saved.p
 		}
 	}
 	if p == nil {
@@ -3746,14 +3878,18 @@ func (s *Service) Test(ctx context.Context, cfg config.DebridProvider) error {
 		}
 	}
 	a, err := readProviderAccount(ctx, p, cfg.APIKey)
+	if errors.Is(err, errBareForbidden) {
+		// The account itself was asked: an unexplained 403 here can only
+		// be about the credential, so it means the key at once.
+		err = fmt.Errorf("%v: %w", err, ErrAuth)
+	}
 	if saved != nil {
-		s.observe(saved, err)
-		saved.mu.Lock()
-		saved.accountWarning = a.Warning
-		saved.mu.Unlock()
-		s.notifyChange()
+		s.observeTest(saved, a, err)
 	}
 	if err != nil {
+		if errors.Is(err, errPlan) {
+			return fmt.Errorf("%s plan does not include API access", cleanDiagnostic(displayName(cfg), cfg.APIKey))
+		}
 		if cfg.Kind != config.DebridDebridge && errors.Is(err, ErrAuth) {
 			return fmt.Errorf("%s rejected the API key", displayName(cfg))
 		}
@@ -3762,11 +3898,41 @@ func (s *Service) Test(ctx context.Context, cfg config.DebridProvider) error {
 	if a.Warning != "" {
 		s.log.Warn("debrid upstreams in cooldown", "provider", cleanDiagnostic(displayName(cfg), cfg.APIKey), "detail", cleanDiagnostic(a.Warning, cfg.APIKey))
 	}
-	s.emitAccountQuotaEvents(cfg, a)
 	if !a.Premium {
 		return fmt.Errorf("%s account has no active premium subscription", cleanDiagnostic(displayName(cfg), cfg.APIKey))
 	}
 	return nil
+}
+
+// The answer belongs to the entry we tested. Keep its identity check and
+// the change to its pause together, then publish outside the config lock.
+func (s *Service) observeTest(e *entry, account Account, err error) {
+	s.mu.RLock()
+	if !slices.Contains(s.entries, e) {
+		s.mu.RUnlock()
+		return
+	}
+	cfg := e.config()
+	paid := err == nil && account.Premium
+	var ev *backoffEvent
+	var prev string
+	var dur time.Duration
+	if cfg.Kind != config.DebridDebridge && (paid || errors.Is(err, ErrAuth)) {
+		ev, prev, dur = e.observeTransition(s.now(), err, paid)
+	}
+	s.mu.RUnlock()
+	if cfg.Kind == config.DebridDebridge {
+		s.observe(e, err)
+		e.mu.Lock()
+		e.accountWarning = account.Warning
+		e.mu.Unlock()
+		s.notifyChange()
+	} else {
+		s.publishTransition(e, ev, prev, dur)
+	}
+	if err == nil {
+		s.emitAccountQuotaEvents(cfg, account)
+	}
 }
 
 // SetVault is called during service construction.

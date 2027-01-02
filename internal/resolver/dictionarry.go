@@ -299,8 +299,9 @@ func (d *Dictionarry) fetchAndCompile(ctx context.Context) (*dictionarryCatalog,
 }
 
 type dictionarryOp struct {
-	seq int
-	sql string
+	seq  int
+	file string
+	sql  string
 }
 
 func compileDictionarryArchive(ctx context.Context, archiveBytes []byte) (*dictionarryCatalog, error) {
@@ -397,7 +398,7 @@ func compileDictionarryArchiveForDB(ctx context.Context, archiveBytes []byte, db
 				return nil, fmt.Errorf("%w: SQL operations exceed size limit", ErrDictionarryUnavailable)
 			}
 			totalSQL += int64(len(sqlBytes))
-			ops = append(ops, dictionarryOp{seq: seq, sql: string(sqlBytes)})
+			ops = append(ops, dictionarryOp{seq: seq, file: clean, sql: string(sqlBytes)})
 		}
 	}
 
@@ -432,6 +433,10 @@ func compileDictionarryArchiveForDB(ctx context.Context, archiveBytes []byte, db
 		return err
 	})
 	if err != nil {
+		var op *store.SQLiteDataOperationError
+		if errors.As(err, &op) {
+			return nil, fmt.Errorf("%w: %q: %w", ErrDictionarryUnavailable, ops[op.Index].file, err)
+		}
 		return nil, fmt.Errorf("%w: %w", ErrDictionarryUnavailable, err)
 	}
 	return catalog, nil

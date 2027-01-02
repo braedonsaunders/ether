@@ -14,8 +14,8 @@ import (
 )
 
 // A channel is unavailable once the provider told somebody who tuned in that
-// each of its streams is removed, until one opens again. Nobody else asks the
-// provider: a running service opens no channel by itself.
+// each of its streams is removed, until one opens again. A channel nobody has
+// tried or starred is opened by nobody else (channel_probe_test.go).
 func TestChannelHealthComesFromUse(t *testing.T) {
 	ctx := t.Context()
 	var requests atomic.Int32
@@ -60,9 +60,10 @@ func TestChannelHealthComesFromUse(t *testing.T) {
 	}
 }
 
-// A provider that refuses a second stream while it delivers one is full. Its
-// sign-in works, so nobody is told to look at it. Without another stream the same
-// answer is a rejected sign-in.
+// The sign-in of a provider that refuses a second stream while it delivers one works, so
+// nobody is told to look at it. Whether it is full or the channel isn't in the package, this
+// answer doesn't tell (TestAFullLineSaysSo). Without another stream it proves nothing about
+// the sign-in either: only a panel can say that.
 func TestRefusedSecondStreamIsNoRejectedSignIn(t *testing.T) {
 	ctx := t.Context()
 	var busy atomic.Bool
@@ -110,8 +111,8 @@ func TestRefusedSecondStreamIsNoRejectedSignIn(t *testing.T) {
 		}
 		return n
 	}
-	if _, err := s.Tune(ctx, &core.User{ID: 2}, cs[1].ID, caps); err == nil {
-		t.Fatal("a refused stream played")
+	if _, err := s.Tune(ctx, &core.User{ID: 2}, cs[1].ID, caps); !errors.Is(err, ErrProviderBusy) {
+		t.Fatalf("a channel that never played, beside one that does, where nobody told how many lines there are: %v", err)
 	}
 	if n := rejected(); n != 0 {
 		t.Fatalf("%d rejected sign-ins reported beside a running stream", n)
@@ -134,5 +135,7 @@ func TestRefusedSecondStreamIsNoRejectedSignIn(t *testing.T) {
 	if _, err := s.Tune(ctx, &core.User{ID: 2}, cs[1].ID, caps); err == nil {
 		t.Fatal("a refused stream played")
 	}
-	rec.WaitFor(t, events.EventLiveTVProviderAuthFailed, 5*time.Second)
+	if n := rejected(); n != 0 {
+		t.Fatalf("%d rejected sign-ins reported for a refused stream", n)
+	}
 }

@@ -3,6 +3,7 @@ package plex
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -137,4 +138,85 @@ func completeCastProbe(t *testing.T, f *fixture) {
 		completed.Info.Streams = append(streams, core.StreamInfo{Index: len(streams), Type: "audio", Codec: "aac", Language: "fr"})
 		f.playback.sessions[id] = &completed
 	}
+}
+
+// A prepared start records the release it admitted. The loader never sends
+// it, so its absence from a repeat is not a change of settings.
+func TestStartHTTPRepeatStartReusesReleaseSession(t *testing.T) {
+	for _, ranged := range []string{"", "bytes=0-", "bytes=4063232-"} {
+		t.Run(ranged, func(t *testing.T) {
+			f, first := startCastRelease(t)
+			headers := castHTTPHeaders
+			if ranged != "" {
+				headers = append(slices.Clone(headers), "Range", ranged)
+			}
+			for i := range 2 {
+				if rec := f.get(t, castHTTPStart, headers...); rec.Code != http.StatusOK {
+					t.Fatalf("repeat start %d: %d %s", i, rec.Code, rec.Body.String())
+				}
+				if len(f.trans.stopped) != 0 || f.trans.sessions["cast-http"] != first {
+					t.Fatalf("repeat start %d replaced the encoder: %v", i, f.trans.stopped)
+				}
+			}
+		})
+	}
+}
+
+func TestStartHTTPReleaseSessionStillRestarts(t *testing.T) {
+	for _, tc := range []struct {
+		name, start string
+		change      func(*fixture)
+	}{
+		{"seek", strings.Replace(castHTTPStart, "offset=889", "offset=900", 1), nil},
+		{"direct stream change", strings.Replace(castHTTPStart, "directStream=1", "directStream=0", 1), nil},
+		{"another release", castHTTPStart, func(f *fixture) {
+			f.playback.mu.Lock()
+			defer f.playback.mu.Unlock()
+			for id, ps := range f.playback.sessions {
+				changed := *ps
+				changed.Resolution = &core.Resolution{Release: core.Release{ID: "release-2", Protocol: "usenet"}}
+				f.playback.sessions[id] = &changed
+			}
+		}},
+		{"new revision", castHTTPStart, func(f *fixture) {
+			f.playback.mu.Lock()
+			defer f.playback.mu.Unlock()
+			for id, ps := range f.playback.sessions {
+				changed := *ps
+				changed.OriginalRevision = "revision-2"
+				f.playback.sessions[id] = &changed
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, first := startCastRelease(t)
+			if tc.change != nil {
+				tc.change(f)
+			}
+			if rec := f.get(t, tc.start, castHTTPHeaders...); rec.Code != http.StatusOK {
+				t.Fatalf("changed start: %d %s", rec.Code, rec.Body.String())
+			}
+			if len(f.trans.stopped) != 1 || f.trans.sessions["cast-http"] == first {
+				t.Fatalf("changed start kept the encoder: stopped %v", f.trans.stopped)
+			}
+		})
+	}
+}
+
+func startCastRelease(t *testing.T) (*fixture, *fakeHLS) {
+	t.Helper()
+	f := newFixture()
+	t.Cleanup(func() { f.srv.Close() })
+	f.playback.resolution = &core.Resolution{HealthVerified: true, Release: core.Release{ID: "release-1", Protocol: "usenet"}}
+	f.trans.decision = core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: false, Container: "mkv"}
+	for _, path := range []string{decisionPath(castHTTPStart), castHTTPStart} {
+		if rec := f.get(t, path, castHTTPHeaders...); rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+	first := f.trans.sessions["cast-http"]
+	if first == nil || len(f.trans.stopped) != 0 {
+		t.Fatalf("no first encoder: stopped %v", f.trans.stopped)
+	}
+	return f, first
 }

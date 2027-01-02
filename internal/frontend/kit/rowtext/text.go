@@ -21,6 +21,10 @@ var supported = []string{
 
 var catalogues sync.Map
 
+// genreContext prefixes a genre name in catalogue sources, the way the
+// console's tc("genre", name) would: context, U+0004, English.
+const genreContext = "genre\u0004"
+
 // Locale selects the first supported language in preference order. Regional
 // variants use the available catalogue for their language.
 func Locale(preferences ...string) string {
@@ -54,8 +58,8 @@ func Locale(preferences ...string) string {
 	return "en"
 }
 
-// Message is attached only to titles owned by Ether. English and custom text
-// travel in the row's Title field. A nil message preserves that title verbatim.
+// Message carries a built-in title and its values. An empty source preserves
+// the row's custom title while keeping the values for clients that need them.
 type Message struct {
 	Source string            `json:"source"`
 	Args   map[string]string `json:"args,omitempty"`
@@ -77,7 +81,7 @@ func Template(source string, args ...string) *Message {
 }
 
 func (m *Message) Render(locale, fallback string) string {
-	if m == nil || locale == "en" || locale == "" {
+	if m == nil || m.Source == "" || locale == "en" || locale == "" {
 		return fallback
 	}
 	translation := lookup(locale, m.Source)
@@ -87,7 +91,15 @@ func (m *Message) Render(locale, fallback string) string {
 	replacements := make([]string, 0, 2*len(m.Args))
 	for key, value := range m.Args {
 		switch key {
-		case "genre", "row", "theme":
+		case "genre", "theme":
+			// A theme is a second genre or a keyword; keywords and custom
+			// genres have no genre entry and fall through to the plain word.
+			if translated := lookup(locale, genreContext+value); translated != "" {
+				value = translated
+			} else if translated := lookup(locale, value); translated != "" {
+				value = translated
+			}
+		case "row":
 			if translated := lookup(locale, value); translated != "" {
 				value = translated
 			}

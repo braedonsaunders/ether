@@ -55,6 +55,12 @@ func removeStudio() string {
 
 const removeLink = "DELETE FROM network_index_members WHERE key=OLD.key AND scope=OLD.scope;"
 
+// memberTitleChanged is a change after which a series' memberships are made anew.
+const memberTitleChanged = "OLD.key IS NOT NEW.key OR OLD.type IS NOT NEW.type OR OLD.adult IS NOT NEW.adult OR " +
+	"OLD.browsable IS NOT NEW.browsable OR OLD.content_rating_rank IS NOT NEW.content_rating_rank OR " +
+	"OLD.manual_type IS NOT NEW.manual_type OR OLD.manual_library IS NOT NEW.manual_library OR " +
+	"OLD.release_known IS NOT NEW.release_known"
+
 func sqliteMemberTriggers() string {
 	var out strings.Builder
 	countChange := func(row, delta string) string {
@@ -82,19 +88,15 @@ func sqliteMemberTriggers() string {
 		out.WriteString("CREATE TRIGGER IF NOT EXISTS " + prefix + "_update AFTER UPDATE OF " + change.watched + " ON " + change.table +
 			" WHEN NOT " + batch + " AND (" + change.changed + ")" + " BEGIN " + change.remove + change.add + " END;")
 	}
-	const titleChanged = "OLD.key IS NOT NEW.key OR OLD.type IS NOT NEW.type OR OLD.adult IS NOT NEW.adult OR " +
-		"OLD.browsable IS NOT NEW.browsable OR OLD.content_rating_rank IS NOT NEW.content_rating_rank OR " +
-		"OLD.manual_type IS NOT NEW.manual_type OR OLD.manual_library IS NOT NEW.manual_library OR " +
-		"OLD.release_known IS NOT NEW.release_known"
 	add := projection + memberRows("NEW.key", "") + ";"
 	const remove = "DELETE FROM network_index_members WHERE key=OLD.key;"
 	out.WriteString("CREATE TRIGGER IF NOT EXISTS a_network_catalog_titles_insert AFTER INSERT ON catalog_titles WHEN NOT " + titleBatchSQLite + " AND NEW.type='show' AND" +
 		" EXISTS (SELECT 1 FROM catalog_studios WHERE key=NEW.key LIMIT 1) BEGIN " + add + " END;")
 	out.WriteString("CREATE TRIGGER IF NOT EXISTS a_network_catalog_titles_delete AFTER DELETE ON catalog_titles WHEN NOT " + titleBatchSQLite + " AND OLD.type='show' BEGIN " + remove + " END;")
 	out.WriteString("CREATE TRIGGER IF NOT EXISTS a_network_catalog_titles_update AFTER UPDATE OF " + titleColumns + " ON catalog_titles WHEN " +
-		"NOT " + titleBatchSQLite + " AND (OLD.type='show' OR NEW.type='show') AND (" + titleChanged + ") BEGIN " + remove + add + " END;")
+		"NOT " + titleBatchSQLite + " AND (OLD.type='show' OR NEW.type='show') AND (" + memberTitleChanged + ") BEGIN " + remove + add + " END;")
 	out.WriteString("CREATE TRIGGER IF NOT EXISTS network_member_dates_rank AFTER UPDATE OF released_ts,popularity,rating ON catalog_titles WHEN NOT " + titleBatchSQLite + " AND NEW.type='show' AND NOT (" +
-		titleChanged + ") AND (OLD.released_ts IS NOT NEW.released_ts OR OLD.popularity IS NOT NEW.popularity OR OLD.rating IS NOT NEW.rating)" +
+		memberTitleChanged + ") AND (OLD.released_ts IS NOT NEW.released_ts OR OLD.popularity IS NOT NEW.popularity OR OLD.rating IS NOT NEW.rating)" +
 		" BEGIN UPDATE network_index_members SET released_ts=NEW.released_ts,popularity=NEW.popularity,score=NEW.rating WHERE key=NEW.key; END;")
 	return out.String()
 }
@@ -134,10 +136,6 @@ var sqliteTitleMemberApply = func() []string {
 }()
 
 func sqliteTitleMemberQueueTriggers() string {
-	const titleChanged = "OLD.key IS NOT NEW.key OR OLD.type IS NOT NEW.type OR OLD.adult IS NOT NEW.adult OR " +
-		"OLD.browsable IS NOT NEW.browsable OR OLD.content_rating_rank IS NOT NEW.content_rating_rank OR " +
-		"OLD.manual_type IS NOT NEW.manual_type OR OLD.manual_library IS NOT NEW.manual_library OR " +
-		"OLD.release_known IS NOT NEW.release_known"
 	return titleMemberWork.Schema() + `
 DROP TRIGGER IF EXISTS a_network_catalog_titles_insert;
 DROP TRIGGER IF EXISTS a_network_catalog_titles_delete;
@@ -147,9 +145,30 @@ CREATE TRIGGER a_network_catalog_titles_insert AFTER INSERT ON catalog_titles WH
 CREATE TRIGGER a_network_catalog_titles_delete AFTER DELETE ON catalog_titles WHEN NOT ` + titleBatchSQLite + ` AND OLD.type='show' BEGIN ` +
 		titleMemberWork.Enqueue("OLD.key") + ` END;
 CREATE TRIGGER a_network_catalog_titles_update AFTER UPDATE OF ` + titleColumns + ` ON catalog_titles WHEN
- NOT ` + titleBatchSQLite + ` AND (OLD.type='show' OR NEW.type='show') AND (` + titleChanged + `) BEGIN
+ NOT ` + titleBatchSQLite + ` AND (OLD.type='show' OR NEW.type='show') AND (` + memberTitleChanged + `) BEGIN
  ` + titleMemberWork.Enqueue("NEW.key") + `
  ` + titleMemberWork.EnqueueWhen("OLD.key<>NEW.key", "OLD.key") + `
 END;
 `
+}
+
+// sqliteMemberFactTriggers keep the date, the popularity and the rating of a series'
+// memberships, each by itself. One trigger set all three, and SQLite writes the entry of
+// every index with a column that an UPDATE names, changed or not: popularities change
+// every day, and each wrote the orders by date and by rating, too.
+func sqliteMemberFactTriggers() string {
+	var out strings.Builder
+	out.WriteString("DROP TRIGGER IF EXISTS network_member_dates_rank;")
+	for _, fact := range [][2]string{{"released_ts", "released_ts"}, {"popularity", "popularity"}, {"score", "rating"}} {
+		member, title := fact[0], fact[1]
+		out.WriteString("CREATE TRIGGER IF NOT EXISTS network_member_" + member + " AFTER UPDATE OF " + title + " ON catalog_titles WHEN NOT " + titleBatchSQLite +
+			" AND NEW.type='show' AND NOT (" + memberTitleChanged + ") AND OLD." + title + " IS NOT NEW." + title +
+			" BEGIN UPDATE network_index_members SET " + member + "=NEW." + title + " WHERE key=NEW.key; END;")
+	}
+	return out.String()
+}
+
+func init() {
+	store.Register("network_index", 6, sqliteMemberFactTriggers())
+	store.RegisterDialect("network_index", 6, store.Postgres, "")
 }

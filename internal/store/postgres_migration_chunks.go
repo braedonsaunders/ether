@@ -144,7 +144,7 @@ const postgresChunkLockWait = 100 * time.Millisecond
 // time, one of them is always in its way. Once it has given way to them a few times it
 // takes the titles first as well.
 var titleSteps = map[string]bool{
-	"catalog_search_rank": true, "catalog_search_writer_fold": true, "catalog_tally_pending": true, "catalog_tally_unaired": true,
+	"catalog_tally_pending": true, "catalog_tally_unaired": true,
 	"catalog_franchise_known": true, "collections_release_counts": true,
 }
 
@@ -267,6 +267,9 @@ func runPostgresMigrationChunk(ctx context.Context, conn *sql.Conn, m migration,
 		return false, err
 	}
 	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, postgresMigrationReadMode); err != nil {
+		return false, err
+	}
 	var cursor string
 	err = tx.QueryRowContext(ctx, "SELECT cursor FROM schema_migration_progress WHERE component=? AND version=?", m.component, m.version).Scan(&cursor)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {

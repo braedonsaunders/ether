@@ -23,6 +23,36 @@ func (r *resolvingInner) ResolveTorrent(_ context.Context, rel core.Release) (co
 	return rel, nil
 }
 
+func TestSearchSkipsRefusedAccounts(t *testing.T) {
+	now := time.Unix(1234, 0)
+	h := newHarnessWithClock(t, 1024, func() time.Time { return now }, config.DebridRealDebrid, config.DebridTorBox)
+	idx := NewIndexer(&fakeInner{}, h.svc)
+	entries := h.svc.active()
+	check := func(want bool) {
+		t.Helper()
+		ctx, coverage := core.WithSearchCoverage(t.Context())
+		result := idx.filterControlledSearch(ctx, core.IndexerSearchResult{Releases: []core.Release{
+			{ID: "news", Protocol: core.ProtocolUsenet}, {ID: "stored", Protocol: core.ProtocolTorrent},
+		}}, true)
+		if until, gap := coverage.GapOnly(); gap == want || gap && !until.Equal(now.Add(authBackoff)) {
+			t.Errorf("retry gap %v at %v for available=%t", gap, until, want)
+		}
+		if len(result.Releases) == 0 || result.Releases[0].ID != "news" || (len(result.Releases) > 1) != want {
+			t.Errorf("want the NZB, torrent offered=%t, got %v", want, result.Releases)
+		}
+	}
+	for i, e := range entries {
+		e.mu.Lock()
+		e.state, e.until = "auth_failed", now.Add(time.Duration(i+1)*authBackoff)
+		e.mu.Unlock()
+		check(i == 0)
+	}
+	entries[0].mu.Lock()
+	entries[0].until = now
+	entries[0].mu.Unlock()
+	check(true)
+}
+
 func TestIndexerSearchFiltersAndOrdersTorrents(t *testing.T) {
 	h := newHarness(t, 1<<20, "torbox")
 	h.provs["torbox-0"].bulk = true

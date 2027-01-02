@@ -71,12 +71,15 @@ func checkInvariants(t testing.TB, c *Cache) {
 	}
 	var used int64
 	n := 0
-	walk := func(l *lruList, parked bool) {
+	walk := func(l *lruList, parked bool, film *previewFilm) {
 		cnt := 0
 		var prev *entry
 		for e := l.head; e != nil; e = e.next {
 			if e.prev != prev {
 				t.Errorf("broken prev link at %q/%d", e.rel.id, e.seg)
+			}
+			if e.preview != (film != nil) || e.rel.previews[e.seg] != film {
+				t.Errorf("entry %q/%d in wrong preview list", e.rel.id, e.seg)
 			}
 			if e.parked != parked {
 				t.Errorf("entry %q/%d parked=%v in wrong list", e.rel.id, e.seg, e.parked)
@@ -96,8 +99,20 @@ func checkInvariants(t testing.TB, c *Cache) {
 		}
 		n += cnt
 	}
-	walk(&c.lru, false)
-	walk(&c.parked, true)
+	walk(&c.lru, false, nil)
+	walk(&c.parked, true, nil)
+	var marked int64
+	for key, f := range c.previews {
+		before := used
+		walk(&f.pieces, false, f)
+		if f.key != key || f.bytes <= 0 || f.bytes != used-before {
+			t.Errorf("preview film %v: charged %d, counted %d", key, f.bytes, used-before)
+		}
+		marked += f.bytes
+	}
+	if marked != c.previewUsed.Load() {
+		t.Errorf("preview bytes %d, counted %d", c.previewUsed.Load(), marked)
+	}
 	if used != c.used {
 		t.Errorf("used=%d, sum of entries=%d", c.used, used)
 	}
@@ -106,9 +121,20 @@ func checkInvariants(t testing.TB, c *Cache) {
 	}
 	idx := 0
 	for _, r := range c.rels {
-		var b int64
+		var b, previews int64
 		for _, e := range r.segs {
 			b += e.size
+			if e.preview {
+				previews += e.size
+			}
+		}
+		if previews != r.previewBytes {
+			t.Errorf("release %q preview bytes %d, counted %d", r.id, r.previewBytes, previews)
+		}
+		for e := r.head; e != nil; e = e.relNext {
+			if e.preview {
+				t.Errorf("preview on ordinary list: %q/%d", r.id, e.seg)
+			}
 		}
 		if b != r.bytes {
 			t.Errorf("release %q bytes=%d, sum=%d", r.id, r.bytes, b)
@@ -322,10 +348,11 @@ func TestPinnedNeverEvicted(t *testing.T) {
 	if used, _ := c.Usage(); used != 6*sz {
 		t.Fatalf("used=%d after partial unpin", used)
 	}
-	// Last reason gone: evicted down to budget immediately.
+	// Last reason gone: the worker can reclaim space.
 	if err := c.Unpin("pinned", "in-progress"); err != nil {
 		t.Fatal(err)
 	}
+	c.waitEvict()
 	if used, _ := c.Usage(); used != 4*sz {
 		t.Fatalf("used=%d after unpin, want %d", used, 4*sz)
 	}
@@ -597,6 +624,37 @@ func TestTornPinsFileStartsEmpty(t *testing.T) {
 			t.Fatalf("torn temp %q: %v", body, err)
 		}
 	}
+}
+
+func TestIndexedSegmentSize(t *testing.T) {
+	dir := t.TempDir()
+	c := openT(t, dir, 0)
+	mustPut(t, c, "rel", 3, payload("rel", 3, 0, 28))
+	check := func(what string, c *Cache, id string, seg int, size int64, want bool) {
+		t.Helper()
+		if n, ok := c.IndexedSegmentSize(id, seg); n != size || ok != want || c.HasIndexedSegment(id, seg) != want {
+			t.Errorf("%s: %d bytes, %v; want %d, %v", what, n, ok, size, want)
+		}
+	}
+	check("stored", c, "rel", 3, 28, true)
+	mustPut(t, c, "rel", 3, payload("rel", 3, 1, 100))
+	check("replaced", c, "rel", 3, 100, true)
+	check("another segment", c, "rel", 4, 0, false)
+	check("another release", c, "other", 3, 0, false)
+	if err := c.Remove("rel"); err != nil {
+		t.Fatal(err)
+	}
+	check("removed", c, "rel", 3, 0, false)
+	mustPut(t, c, "rel", 3, payload("rel", 3, 0, 28))
+	_ = c.Close()
+
+	c = openT(t, dir, 0)
+	c.indexDisk(context.Background())
+	check("after a restart, not read yet", c, "rel", 3, 0, false)
+	if !c.Has("rel", 3) {
+		t.Fatal("lost in the restart")
+	}
+	check("after a restart, checked", c, "rel", 3, 28, true)
 }
 
 func TestIndexAccountedAfterRestart(t *testing.T) {
@@ -1114,7 +1172,7 @@ func TestOpenLargeCacheLazyValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 10000; i++ {
-		tmp, err := writeSegmentTemp(rel, i, nil, []byte("payload"))
+		tmp, err := new(Cache).writeTemp(rel, i, nil, []byte("payload"))
 		if err != nil {
 			t.Fatal(err)
 		}

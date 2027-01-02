@@ -11,7 +11,11 @@ must call `Adapter.SupportsRequest` before reservation. The same side-effect-fre
 Probe, source swaps and full subtitle extraction cannot be enabled.
 `SoftSubtitles` separately enables selected embedded text ASS output on HLS/DASH
 through the same encoder input; selected decision track must match that exact
-stream. No external/burned track or auxiliary source read is admitted.
+stream. `BurnSubtitles` separately enables drawing a selected embedded track into
+the picture: an image track straight from the encoder input, a text track after
+reading it (and its fonts) from the same input grant. No external track is
+admitted, and a file beside the film that nobody selected is left out of the
+request.
 `Controls` enables bounded per-operation Touch and HLS/DASH PlaybackState RPCs
 (playing/paused/stopped). HTTP has Touch only, matching its local session.
 Control methods have the existing void signatures: transport loss cannot report
@@ -79,7 +83,7 @@ unresolved ownership. Durable fenced retention/compaction is a subsequent increm
 
 Without explicit opt-in starts reject DASH/HTTP Matroska. All starts reject
 live/slate inputs, input headers and caller leases,
-burned/selected subtitles without the exact soft-output opt-in, external subtitle URLs, audio filter expressions,
+burned/selected subtitles without the exact soft-output or burn-in opt-in, external subtitle URLs, audio filter expressions,
 enhancement, and indexed sources without the explicit complete-index capability before assignment. Remote `Probe`
 and `SwapInput` return `ErrUnsupported`; source-change/release failover is unsupported.
 Segment seeks delegate to the existing backend and may restart that exact encoder;

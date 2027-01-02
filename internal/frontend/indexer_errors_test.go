@@ -90,3 +90,39 @@ func TestPlaybackPausedLimitMessageLocales(t *testing.T) {
 		t.Fatalf("sub-minute pause limit message = %q, want clamped to 1 minute", got)
 	}
 }
+
+func TestAppConnectionLimitWording(t *testing.T) {
+	for _, row := range []struct {
+		name                    string
+		err                     error
+		language, message, code string
+	}{
+		{"viewer", &core.ViewerStreamLimitError{Viewer: "Fixture Viewer", InUse: 1, Limit: 1},
+			"en", PlaybackStreamLimitMessage("en"), PlaybackCapacityCode},
+		{"viewer localized", errors.Join(errors.New("private diagnostics"), &core.ViewerStreamLimitError{InUse: 1, Limit: 1}),
+			"fr", PlaybackStreamLimitMessage("fr"), PlaybackCapacityCode},
+		{"app or device", core.ErrStreamLimit, "en", "Playback unavailable", ""},
+		{"server", &core.ServerStreamLimitError{Limit: 1}, "en", "Playback unavailable", ""},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest("GET", "/movie/example", nil)
+			r.Header.Set("Accept-Language", row.language)
+			WriteAppConnectionError(w, r, row.err)
+			if w.Code != 429 || strings.TrimSpace(w.Body.String()) != row.message || w.Header().Get("X-Ether-Media-Error") != row.code {
+				t.Fatalf("app connection limit: %d %v %s", w.Code, w.Header(), w.Body.String())
+			}
+		})
+	}
+	t.Run("TV provider", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("GET", "/movie/example", nil)
+		r.Header.Set("Accept-Language", "en")
+		WriteAppConnectionError(w, r, &core.ProviderConnectionCapError{Provider: "Fixture TV", Max: 1})
+		const message = "All connections of this TV source are in use. Try again when one is free."
+		if w.Code != 503 || strings.TrimSpace(w.Body.String()) != message ||
+			w.Header().Get("X-Ether-Media-Error") != "provider_busy" || w.Header().Get("Retry-After") != "5" {
+			t.Fatalf("TV provider limit: %d %v %s", w.Code, w.Header(), w.Body.String())
+		}
+	})
+}

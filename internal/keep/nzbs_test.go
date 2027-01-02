@@ -25,7 +25,8 @@ func TestNZBAttempts(t *testing.T) {
 		{NZBRefused, true, false}, {NZBIncomplete, true, false}, {NZBWrongFile, true, false}, {NZBNotMedia, true, false}, {NZBUnclear, true, false},
 		{NZBUnproven, false, true}, {attemptHeld, false, false}, {"matched", false, false},
 	} {
-		j := NoteAttempts(Job{}, []Attempt{{ReleaseID: "a", Outcome: tc.outcome}, {ReleaseID: "a", Outcome: tc.outcome}}, testEpoch)
+		note := Attempt{ReleaseID: "a", Outcome: tc.outcome, Final: tc.outcome == NZBRefused}
+		j := NoteAttempts(Job{}, []Attempt{note, note}, testEpoch)
 		tried := 0
 		if tc.spent {
 			tried = 1
@@ -33,6 +34,10 @@ func TestNZBAttempts(t *testing.T) {
 		if len(j.Attempts) != 1 || Spent(j.Attempts, "a", "") != tc.spent || Spent(j.Attempts, "b", hash(1)) || Unproven(j.Attempts, "a") != tc.unproven || NZBsTried(j.Attempts) != tried {
 			t.Errorf("%s: %+v", tc.outcome, j.Attempts)
 		}
+	}
+	// 0.4.3-beta.1 crossed off after one answer, whatever it said.
+	if old := []Attempt{{ReleaseID: "a", Outcome: NZBRefused}}; Spent(old, "a", "") || NZBsTried(old) != 0 {
+		t.Error("an answer of 0.4.3-beta.1 spends the release")
 	}
 	// Of a torrent, whose attempt has its content, the same word is only what a
 	// search saw: it spends nothing and counts for no NZB.

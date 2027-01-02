@@ -155,6 +155,19 @@ func CompleteDetailSearch(ctx context.Context) bool {
 	return ctx.Value(completeDetailSearchKey{}) != nil
 }
 
+type keptNZBOnlyKey struct{}
+
+// WithKeptNZBOnly asks for the NZB the vault has, on this server or a living
+// one, and nothing from a source: no search and no download.
+func WithKeptNZBOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, keptNZBOnlyKey{}, true)
+}
+
+func KeptNZBOnly(ctx context.Context) bool {
+	only, _ := ctx.Value(keptNZBOnlyKey{}).(bool)
+	return only
+}
+
 type cachedIndexerSearchKey struct{}
 
 // WithCachedIndexerSearch marks detached preparation that only needs already

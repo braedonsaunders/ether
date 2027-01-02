@@ -3,18 +3,21 @@ package transcode
 import (
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
 type HardwareVerdict struct {
-	Operation   string `json:"operation"`
-	Codec       string `json:"codec"`
-	Profile     string `json:"profile,omitempty"`
-	PixelFormat string `json:"pixelFormat,omitempty"`
-	Supported   bool   `json:"supported"`
-	Testing     bool   `json:"testing"`
-	Reason      string `json:"reason,omitempty"`
+	Operation   string     `json:"operation"`
+	Codec       string     `json:"codec"`
+	Profile     string     `json:"profile,omitempty"`
+	PixelFormat string     `json:"pixelFormat,omitempty"`
+	Variant     string     `json:"variant,omitempty"`
+	Supported   bool       `json:"supported"`
+	Testing     bool       `json:"testing"`
+	Reason      string     `json:"reason,omitempty"`
+	CheckedAt   *time.Time `json:"checkedAt,omitempty"`
 }
 
 func (m *Manager) decodeStatusCacheFor(st *hardwareState) *decodeProbeCache {
@@ -43,27 +46,38 @@ func (m *Manager) HardwareVerdicts() []HardwareVerdict {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var statuses []HardwareVerdict
-	appendStatus := func(k decodeKey) {
+	appendStatus := func(k decodeKey, supported bool, reason string, retry capabilityRetry) {
 		operation := k.operation
 		if operation == "" {
 			operation = "decode"
 		}
-		statuses = append(statuses, HardwareVerdict{
-			Operation: operation, Codec: k.codec, Profile: k.profile, PixelFormat: k.pixel,
-			Supported: c.results[k], Testing: c.pending[k] != nil, Reason: strings.TrimPrefix(c.reasons[k], "stored: "),
-		})
+		v := HardwareVerdict{
+			Operation: operation, Codec: k.codec, Profile: k.profile, PixelFormat: k.pixel, Variant: k.variant,
+			Supported: supported, Testing: c.pending[k] != nil, Reason: strings.TrimPrefix(reason, "stored: "),
+		}
+		// The persisted retry time includes the backoff after the last failure.
+		if retry.attempts >= 1 && retry.attempts <= 8 {
+			checked := retry.at.Add(-retry.delay()).UTC()
+			v.CheckedAt = &checked
+		}
+		statuses = append(statuses, v)
 	}
-	for k := range c.results {
-		appendStatus(k)
+	for k, supported := range c.results {
+		appendStatus(k, supported, c.reasons[k], c.retries[k])
+	}
+	for k, failure := range c.expiredFailures {
+		appendStatus(k, false, failure.reason, failure.retry)
 	}
 	for k := range c.pending {
-		if _, exists := c.results[k]; !exists {
-			appendStatus(k)
+		_, known := c.results[k]
+		_, expired := c.expiredFailures[k]
+		if !known && !expired {
+			appendStatus(k, false, "", capabilityRetry{})
 		}
 	}
 	slices.SortFunc(statuses, func(a, b HardwareVerdict) int {
-		return strings.Compare(a.Operation+" "+a.Codec+" "+a.Profile+" "+a.PixelFormat+" "+a.Reason,
-			b.Operation+" "+b.Codec+" "+b.Profile+" "+b.PixelFormat+" "+b.Reason)
+		return strings.Compare(a.Operation+" "+a.Codec+" "+a.Profile+" "+a.PixelFormat+" "+a.Variant+" "+a.Reason,
+			b.Operation+" "+b.Codec+" "+b.Profile+" "+b.PixelFormat+" "+b.Variant+" "+b.Reason)
 	})
 	return statuses
 }

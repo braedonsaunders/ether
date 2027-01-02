@@ -26,7 +26,7 @@ func (e *delayedOpenEngine) Open(ctx context.Context, releaseID string, nzb []by
 	return e.Engine.Open(ctx, releaseID, nzb)
 }
 
-func TestAttemptDeadlineRemembersStalledCandidateForNextPress(t *testing.T) {
+func TestAttemptDeadlineLeavesTheNextPressAllCandidates(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var delayed *delayedOpenEngine
 		h := newBubbleHarness(t,
@@ -70,52 +70,19 @@ func TestAttemptDeadlineRemembersStalledCandidateForNextPress(t *testing.T) {
 			t.Fatal("transient open timeout recorded permanent title rejection")
 		}
 
-		// Second Play press seconds later: "slow" and its identical-content "mirror"
-		// are excluded transiently, while "repost" (same scene name, distinct NZB)
-		// remains eligible and plays immediately.
+		delayed.block.Store(false)
 		ps2, err := h.m.Prepare(core.WithExplicitPlay(t.Context()), owner, movieKey, caps)
-		if err != nil {
-			t.Fatalf("second press failed: %v", err)
-		}
-		if ps2.Resolution.Release.ID != "repost" {
-			t.Fatalf("second press selected %q, want repost (skipping slow and mirror without banning same-name repost)", ps2.Resolution.Release.ID)
+		if err != nil || ps2.Resolution.Release.ID != "slow" {
+			t.Fatalf("second press: %+v, %v", ps2, err)
 		}
 		h.m.Stop(ps2.ID)
-
 		h.resolver.mu.Lock()
-		lastExcludes := slices.Clone(h.resolver.excludes[len(h.resolver.excludes)-1])
-		lastExcludeRels := slices.Clone(h.resolver.excludeReleases[len(h.resolver.excludeReleases)-1])
-		h.resolver.mu.Unlock()
-		if !slices.Contains(lastExcludes, "slow") {
-			t.Fatalf("second press Resolve excludes = %v, want slow included", lastExcludes)
-		}
-		if len(lastExcludeRels) == 0 {
-			t.Fatal("second press Resolve excludeReleases was empty, want content identity")
+		defer h.resolver.mu.Unlock()
+		last := len(h.resolver.excludes) - 1
+		if slices.Contains(h.resolver.excludes[last], "slow") || len(h.resolver.excludeReleases[last]) > 0 {
+			t.Fatal("the next press excluded the copy or its mirrors")
 		}
 
-		// After slowSourceTTL expires, "slow" becomes eligible again. Press as a
-		// different viewer: the owner's own press would legitimately continue
-		// the copy that just played ("repost") through the last-played and warm
-		// reuse paths, which are not what this cooldown governs. A fresh viewer
-		// has no remembered source, so the press resolves afresh and proves the
-		// expired transient entry no longer excludes "slow".
-		delayed.block.Store(false)
-		h.clock.Advance(slowSourceTTL)
-		ps3, err := h.m.Prepare(core.WithExplicitPlay(t.Context()), friend, movieKey, caps)
-		if err != nil {
-			t.Fatalf("third press after cooldown failed: %v", err)
-		}
-		if ps3.Resolution.Release.ID != "slow" {
-			t.Fatalf("third press after cooldown selected %q, want slow", ps3.Resolution.Release.ID)
-		}
-		h.m.Stop(ps3.ID)
-
-		h.resolver.mu.Lock()
-		thirdExcludes := slices.Clone(h.resolver.excludes[len(h.resolver.excludes)-1])
-		h.resolver.mu.Unlock()
-		if slices.Contains(thirdExcludes, "slow") {
-			t.Fatalf("third press Resolve excludes = %v, want slow eligible after cooldown", thirdExcludes)
-		}
 	})
 }
 
@@ -140,8 +107,6 @@ func TestSoleCopyTransientTimeoutStillPlayableOnNextPress(t *testing.T) {
 			t.Fatalf("first press = (%+v, %v), want ErrPlaybackSourceTimeout", ps, err)
 		}
 
-		// When "only" is the sole available copy for Auto, the next press retries it
-		// after the excluded pass finds no alternates rather than failing for 2m.
 		delayed.block.Store(false)
 		ps, err := h.m.Prepare(core.WithExplicitPlay(t.Context()), owner, movieKey, caps)
 		if err != nil {
@@ -154,9 +119,6 @@ func TestSoleCopyTransientTimeoutStillPlayableOnNextPress(t *testing.T) {
 	})
 }
 
-// An Auto press that times out on a copy must not convert the viewer's
-// later explicit pick of that same copy into Auto: transient attempt memory
-// steers automatic choices only, never a pick the viewer made.
 func TestTransientTimeoutDoesNotLatchExplicitPick(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var delayed *delayedOpenEngine
@@ -177,15 +139,10 @@ func TestTransientTimeoutDoesNotLatchExplicitPick(t *testing.T) {
 		caps := defaultCaps("shield-explicit-pick")
 		caps.Protocol = "plex"
 
-		// Auto press: "slow" stalls in Open until the attempt deadline, which
-		// records the transient memory.
 		if ps, err := h.m.Prepare(core.WithExplicitPlay(t.Context()), owner, movieKey, caps); ps != nil || !errors.Is(err, core.ErrPlaybackSourceTimeout) {
 			t.Fatalf("auto press = (%+v, %v), want ErrPlaybackSourceTimeout", ps, err)
 		}
 
-		// The viewer opens the version menu and picks the stalled copy. The copy
-		// answers now, and the pick must play it instead of silently becoming
-		// Auto (which would exclude "slow" and play "healthy").
 		delayed.block.Store(false)
 		ps, err := h.m.PrepareVariant(core.WithExplicitPlay(t.Context()), owner, movieKey, caps, "slow")
 		if err != nil {
@@ -205,7 +162,7 @@ func TestTransientTimeoutDoesNotLatchExplicitPick(t *testing.T) {
 	})
 }
 
-func TestTimedOutPlexTapRemembersCandidateForPlay(t *testing.T) {
+func TestTimedOutPlexTapLetsPlayAskAgain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var delayed *delayedOpenEngine
 		openEntered := make(chan struct{})
@@ -240,13 +197,13 @@ func TestTimedOutPlexTapRemembersCandidateForPlay(t *testing.T) {
 			t.Fatalf("first press joining stalled tap = (%+v, %v), want ErrPlaybackSourceTimeout", ps1, err)
 		}
 
-		// Next press skips "slow" in both tap Prewarm and Prepare, selecting "healthy".
+		delayed.block.Store(false)
 		ps2, err := h.m.Prepare(core.WithExplicitPlay(t.Context()), owner, movieKey, caps)
 		if err != nil {
 			t.Fatalf("second press failed: %v", err)
 		}
-		if ps2.Resolution.Release.ID != "healthy" {
-			t.Fatalf("second press selected %q, want healthy", ps2.Resolution.Release.ID)
+		if ps2.Resolution.Release.ID != "slow" {
+			t.Fatalf("second press selected %q, want slow", ps2.Resolution.Release.ID)
 		}
 		h.m.Stop(ps2.ID)
 	})
@@ -267,4 +224,148 @@ func (e openNotifyEngine) Open(ctx context.Context, releaseID string, nzb []byte
 		}
 	}
 	return e.Engine.Open(ctx, releaseID, nzb)
+}
+
+func TestTheNextViewerGetsTheVersionTheyPicked(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("auto", 200000, time.Minute), mkv("release", 200000, time.Minute)}, []string{"auto", "release"})
+	caps := defaultCaps("viewer")
+	h.resolver.mu.Lock()
+	all := h.resolver.candidates
+	h.resolver.candidates = all[:1]
+	h.resolver.mu.Unlock()
+	first, err := h.m.PrepareVariant(t.Context(), owner, movieKey, caps, "release")
+	if err != nil || first.Resolution.Release.ID != "auto" {
+		t.Fatalf("fallback: %+v, %v", first, err)
+	}
+	h.m.Stop(first.ID)
+	h.resolver.mu.Lock()
+	h.resolver.candidates = all
+	h.resolver.mu.Unlock()
+	next, err := h.m.PrepareVariant(t.Context(), friend, movieKey, caps, "release")
+	if err != nil || next.Resolution.Release.ID != "release" {
+		t.Fatalf("next pick: %+v, %v", next, err)
+	}
+}
+
+func TestAutoDoesNotOpenTheFailedPickAgainInThisPress(t *testing.T) {
+	release := mkv("release", 200000, time.Minute)
+	release.OpenErr = core.ErrSourceUnavailable
+	h := newHarness(t, []*fakeRelease{release, mkv("other", 200000, time.Minute)}, []string{"release", "other"})
+	caps := defaultCaps("viewer")
+	if ps, err := h.m.PrepareExactVariant(t.Context(), owner, movieKey, caps, "release"); err == nil || ps != nil {
+		t.Fatalf("pick: %+v, %v", ps, err)
+	}
+	ps, err := h.m.Prepare(core.WithTriedVersion(t.Context(), "release"), owner, movieKey, caps)
+	if err != nil || ps.Resolution.Release.ID != "other" {
+		t.Fatalf("fallback: %+v, %v", ps, err)
+	}
+	h.engine.mu.Lock()
+	defer h.engine.mu.Unlock()
+	opened := false
+	for _, id := range h.engine.opens {
+		if id == "release" {
+			if opened {
+				t.Fatal("Auto opened the failed pick again")
+			}
+			opened = true
+		}
+	}
+	if !opened {
+		t.Fatal("the pick never opened")
+	}
+}
+
+// One press of Play makes several choices. The copy that kept the first one waiting is left out of the next.
+func TestASilentCopyIsAskedOncePerPress(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		other bool
+	}{{"another copy is there", true}, {"it is the only copy", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := mkv("first", 200000, time.Minute)
+			first.OpenErr = core.ErrPlaybackSourceTimeout // it sends nothing for a moment
+			ids := []string{"first"}
+			releases := []*fakeRelease{first}
+			if tc.other {
+				ids, releases = append(ids, "other"), append(releases, mkv("other", 200000, time.Minute))
+			}
+			h := newHarness(t, releases, ids)
+			caps := defaultCaps("viewer")
+			opened := func() (n int) {
+				h.engine.mu.Lock()
+				defer h.engine.mu.Unlock()
+				for _, id := range h.engine.opens {
+					if id == "first" {
+						n++
+					}
+				}
+				return n
+			}
+			press := core.WithPress(core.WithExplicitPlay(t.Context()))
+			if ps, err := h.m.PrepareExactVariant(press, owner, movieKey, caps, "first"); err == nil {
+				t.Fatalf("pick: %+v", ps)
+			}
+			picked := opened()
+			if picked == 0 || !slices.Contains(core.TriedVersions(press), "first") {
+				t.Fatalf("opened %d times, noted %v", picked, core.TriedVersions(press))
+			}
+			h.engine.mu.Lock()
+			first.OpenErr = nil
+			h.engine.mu.Unlock()
+			want := "first"
+			if tc.other {
+				want = "other"
+			}
+			ps, err := h.m.Prepare(press, owner, movieKey, caps)
+			if err != nil || ps.Resolution.Release.ID != want {
+				t.Fatalf("same press: %+v, %v", ps, err)
+			}
+			if tc.other && opened() != picked {
+				t.Fatal("the same press asked the silent copy again")
+			}
+			h.m.Stop(ps.ID)
+
+			next, err := h.m.PrepareVariant(core.WithExplicitPlay(t.Context()), owner, movieKey, caps, "first")
+			if err != nil || next.Resolution.Release.ID != "first" {
+				t.Fatalf("next press: %+v, %v", next, err)
+			}
+		})
+	}
+}
+
+type pressResolver struct {
+	*fakeResolver
+	requests chan core.ResolveRequest
+}
+
+func (r pressResolver) Resolve(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
+	select {
+	case r.requests <- req:
+	default:
+	}
+	return r.fakeResolver.Resolve(ctx, req)
+}
+
+func TestOnlyCopyRetryKeepsViewer(t *testing.T) {
+	requests := make(chan core.ResolveRequest, 2)
+	h := newHarness(t, []*fakeRelease{mkv("only", 200000, time.Minute)}, []string{"only"}, func(h *harness, _ *Options) {
+		h.testResolver = pressResolver{h.resolver, requests}
+	})
+	viewer := &core.User{ID: 27, Username: "viewer"}
+	ctx := core.WithTriedVersion(core.WithExplicitPlay(t.Context()), "only")
+	ps, err := h.m.Prepare(ctx, viewer, movieKey, defaultCaps("viewer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.m.Stop(ps.ID)
+	if len(requests) != 2 {
+		t.Fatalf("got %d resolver calls, want initial choice and retry", len(requests))
+	}
+	first, retry := <-requests, <-requests
+	if !slices.Contains(first.Exclude, "only") || slices.Contains(retry.Exclude, "only") {
+		t.Fatalf("exclusions %v -> %v", first.Exclude, retry.Exclude)
+	}
+	if first.User == nil || first.User.ID != viewer.ID || retry.User == nil || retry.User.ID != viewer.ID {
+		t.Fatalf("viewer %v -> %v", first.User, retry.User)
+	}
 }

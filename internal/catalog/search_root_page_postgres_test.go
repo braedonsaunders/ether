@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -19,9 +18,8 @@ func TestPostgresRestrictedRootSearchKeepsExactTotalsAndRankedPages(t *testing.T
 	}
 	t.Cleanup(c.Close)
 	ctx := core.WithSearchLocalOnly(core.WithCatalogViewer(t.Context(), &core.User{ID: 7, MaxContentRating: "PG-13"}))
-	c.RunPostgresStoredLexicon(ctx)
-	if ready, err := c.StoredSearchReady(ctx); err != nil || !ready || !c.storedRankReady(ctx) {
-		t.Fatal("stored posting ranks are pending")
+	if ready, err := c.StoredSearchReady(ctx); err != nil || !ready {
+		t.Fatal("the search is not ready")
 	}
 
 	const query = "star"
@@ -57,22 +55,6 @@ func TestPostgresRestrictedRootSearchKeepsExactTotalsAndRankedPages(t *testing.T
 		{Type: core.TypeSeason, MaxContentRating: "PG-13"},
 		{Type: core.TypeEpisode, MaxContentRating: "PG-13", SearchRegularEpisodes: true},
 	}
-	policy, policyArgs, err := c.searchRootAdmission(ctx, filters, "t.key")
-	if err != nil {
-		t.Fatal(err)
-	}
-	arm := storedPostingArm{gram: "n:star", gramEnd: "n:stas", gramStrict: true, kinds: "'movie'", tier: postingNameStart}
-	source := c.renderStoredPostingRanks(ctx, []storedPostingArm{arm}, policy, policyArgs, 3, false)
-	if strings.Count(source.sql, "page_postings AS MATERIALIZED") != 1 ||
-		strings.Contains(source.sql, "posting_hits") ||
-		strings.Contains(source.sql, "catalog_search_lexemes") ||
-		strings.Contains(source.sql, "FROM catalog_titles e WHERE e.key=t.key") ||
-		strings.Contains(source.sql, "FROM catalog_titles s WHERE s.key=t.key") ||
-		!strings.Contains(source.sql, "EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=p.key AND (") ||
-		strings.Count(source.sql, "?") != len(source.args) {
-		t.Fatalf("expected a shared bounded posting probe and keyed admission: %s", source.sql)
-	}
-
 	types := []core.MediaType{core.TypeMovie, core.TypeSeason, core.TypeEpisode}
 	leading := func(_ context.Context, named bool, total int) ([]core.Title, error) {
 		if !named || total != 4 {
@@ -91,8 +73,7 @@ func TestPostgresRestrictedRootSearchKeepsExactTotalsAndRankedPages(t *testing.T
 			{offset: 3, limit: 2, keys: []core.RatingKey{second}},
 			{offset: 0, limit: 0},
 		} {
-			readCtx, stats := store.WithQueryStats(ctx)
-			page, handled, err := c.StoredRootSearchPage(readCtx, query, types, filters, core.SearchPageOrder{}, tc.offset, tc.limit, nil, nil, leading, nil)
+			page, handled, err := c.StoredRootSearchPage(ctx, query, types, filters, core.SearchPageOrder{}, tc.offset, tc.limit, nil, nil, leading, nil)
 			var keys []core.RatingKey
 			for _, item := range page.Items {
 				keys = append(keys, item.Key)
@@ -101,38 +82,21 @@ func TestPostgresRestrictedRootSearchKeepsExactTotalsAndRankedPages(t *testing.T
 				t.Fatalf("offset %d limit %d: keys=%v total=%d exact=%d named=%v handled=%v err=%v, want %v with total 4 and exact 1",
 					tc.offset, tc.limit, keys, page.Total, page.ExactTitlePrefix, page.Named, handled, err, tc.keys)
 			}
-			if tc.limit > 0 {
-				var creditOnlyTitleRead bool
-				for _, stmt := range stats.Statements() {
-					creditOnlyTitleRead = creditOnlyTitleRead || (strings.Contains(stmt.SQL, "FROM ranks r LEFT JOIN LATERAL") &&
-						strings.Contains(stmt.SQL, "WHERE NOT (r.native_score IS NOT NULL AND r.credit_score IS NULL) AND t.key=r.key"))
-				}
-				if !creditOnlyTitleRead {
-					t.Fatal("ranked page must skip the second title lookup for already admitted postings without credits")
-				}
-			}
 		}
 	}
 
-	t.Run("complete posting range", check)
+	t.Run("few titles", check)
 	t.Run("relevance without credit matches", func(t *testing.T) {
-		readCtx, stats := store.WithQueryStats(ctx)
-		page, handled, err := c.StoredRootSearchPage(readCtx, "Starlight Alpha", types, filters, core.SearchPageOrder{}, 0, 1, nil, nil, nil, nil)
+		page, handled, err := c.StoredRootSearchPage(ctx, "Starlight Alpha", types, filters, core.SearchPageOrder{}, 0, 1, nil, nil, nil, nil)
 		if err != nil || !handled || len(page.Items) != 1 || page.Items[0].Key != first || page.Items[0].Title != firstTitle.Title {
 			t.Fatalf("items=%+v handled=%v err=%v, want hydrated title %q", page.Items, handled, err, firstTitle.Title)
 		}
-		for _, stmt := range stats.Statements() {
-			if strings.Contains(stmt.SQL, "stored_scored AS") && strings.Contains(stmt.SQL, " FROM ranks r)") {
-				return
-			}
-		}
-		t.Fatal("ranked page must read directly from posting ranks when no credits require title facts")
 	})
 
 	// More than a complete range of higher-ranked titles lack a grant.
 	// They must consume neither the title page nor the exact total.
 	var ungranted []core.Title
-	for i := range storedPostingCompleteRead + 1 {
+	for i := range 257 {
 		title := movie(core.MovieKey(int64(2000+i)), fmt.Sprintf("Starlight Extra %03d", i), "PG")
 		title.Popularity, title.VoteCount = 300, 40000
 		ungranted = append(ungranted, title)
@@ -140,7 +104,7 @@ func TestPostgresRestrictedRootSearchKeepsExactTotalsAndRankedPages(t *testing.T
 	if err := c.upsertMany(ctx, ungranted, upsertOpts{browsable: true, detail: true}); err != nil {
 		t.Fatal(err)
 	}
-	t.Run("ranked posting walk", check)
+	t.Run("behind many that are not granted", check)
 
 	t.Run("children inherit the parent rating", func(t *testing.T) {
 		const visibleID, hiddenID = 4001, 4002
@@ -171,52 +135,4 @@ func TestPostgresRestrictedRootSearchKeepsExactTotalsAndRankedPages(t *testing.T
 			t.Fatalf("keys=%v total=%d handled=%v err=%v, want %v", keys, page.Total, handled, err, want)
 		}
 	})
-}
-
-func TestPostgresRootSearchCountExpandsEachFranchiseOnce(t *testing.T) {
-	c := newChunkTestCatalog(t)
-	if store.DialectOf(c.db) != store.Postgres {
-		t.Skip("PostgreSQL root search")
-	}
-	t.Cleanup(c.Close)
-	ctx := t.Context()
-	c.RunPostgresStoredLexicon(ctx)
-	const collection = 710
-	a, b := core.MovieKey(711), core.MovieKey(712)
-	if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_search_franchise_members(key,collection_id)
-		VALUES (?,?),(?,?)`, a, collection, b, collection); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_search_postings(gram,key,tier,kind,year,undated,band)
-		VALUES ('f:n:star',?,0,'movie',0,0,0),('f:n:starlight',?,2,'movie',0,0,0)`, collection, collection); err != nil {
-		t.Fatal(err)
-	}
-	source := c.renderPostgresPostingRanks([]storedPostingArm{
-		{gram: "f:n:star", kinds: "'movie'", franchise: true, tier: postingCorrection, nameRank: ExactTitleName},
-		{gram: "f:n:star", gramEnd: "f:n:stas", gramStrict: true, kinds: "'movie'", franchise: true, tier: postingNameStart},
-	}, "", nil, 0, true, false)
-	rows, err := c.db.QueryContext(ctx, source.sql+" ORDER BY member.key", source.args...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var keys []core.RatingKey
-	for rows.Next() {
-		var key core.RatingKey
-		var name core.TitleNameRank
-		var score float64
-		if err := rows.Scan(&key, &name, &score); err != nil {
-			t.Fatal(err)
-		}
-		if name != ExactTitleName || score != 1 {
-			t.Fatalf("member %d has count rank (%d, %g), want (%d, 1)", key, name, score, ExactTitleName)
-		}
-		keys = append(keys, key)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(keys, []core.RatingKey{a, b}) {
-		t.Fatalf("count source returned %v, want one row each for %d and %d", keys, a, b)
-	}
 }

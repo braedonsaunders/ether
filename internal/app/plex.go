@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
@@ -41,7 +42,13 @@ func (a *App) ensurePlexAccountServices() error {
 		}
 		return cfg.Plex.Token
 	}
+	var metadataService *plexmeta.Service
 	guidService := plexguid.New(a.db, plexguid.Options{
+		Record: func(ctx context.Context, k core.RatingKey, guid string, record json.RawMessage) {
+			if err := metadataService.Keep(ctx, k, guid, record); err != nil {
+				a.log.Debug("plex metadata not stored", "key", int64(k), "err", err)
+			}
+		},
 		HTTP:             a.opts.plextvHTTP,
 		Token:            plexToken,
 		ClientIdentifier: clientID,
@@ -63,7 +70,7 @@ func (a *App) ensurePlexAccountServices() error {
 			return err
 		},
 	})
-	metadataService := plexmeta.New(a.db, plexmeta.Options{
+	metadataService = plexmeta.New(a.db, plexmeta.Options{
 		HTTP:             a.opts.plextvHTTP,
 		Token:            plexToken,
 		ClientIdentifier: clientID,

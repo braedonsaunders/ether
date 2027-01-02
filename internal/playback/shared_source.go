@@ -13,12 +13,13 @@ import (
 )
 
 // sharedHold is one Engine.Open shared by every session playing that payload.
-// refs counts holders that have not called Close. The backend closes when the
-// last holder leaves, so stopping one protocol does not stop another.
+// active counts holders still using the provider. refs includes retired
+// holders whose reads still need the backend's local files.
 type sharedHold struct {
 	src      core.MediaSource
 	opener   context.Context
 	refs     int
+	active   int
 	ready    bool
 	draining bool // last holder has detached; new opens must see the backend again
 	err      error
@@ -29,6 +30,7 @@ type sharedHold struct {
 // join counts another holder. The caller holds Manager.sharedMu.
 func (h *sharedHold) join() {
 	h.refs++
+	h.active++
 	if h.joined != nil {
 		close(h.joined)
 		h.joined = nil
@@ -36,19 +38,20 @@ func (h *sharedHold) join() {
 }
 
 type sharedSource struct {
-	inner core.MediaSource
-	hold  *sharedHold
-	m     *Manager
-	key   string
-	once  sync.Once
-	err   error
+	inner   core.MediaSource
+	hold    *sharedHold
+	m       *Manager
+	key     string
+	retired bool // guarded by Manager.sharedMu
+	once    sync.Once
+	err     error
 }
 
 // awaitJoin returns when another holder has the source too, after limit or when
 // ctx ends.
 func (s *sharedSource) awaitJoin(ctx context.Context, limit time.Duration) {
 	s.m.sharedMu.Lock()
-	if s.hold.refs > 1 {
+	if s.hold.active > 1 {
 		s.m.sharedMu.Unlock()
 		return
 	}
@@ -85,8 +88,37 @@ func (s *sharedSource) Origin() string {
 }
 
 func (s *sharedSource) Close() error {
-	s.once.Do(func() { s.err = s.m.releaseShared(s.key, s.hold) })
+	s.once.Do(func() {
+		s.stopFetching()
+		s.err = s.m.releaseShared(s.key, s.hold)
+	})
 	return s.err
+}
+
+// stopFetching detaches this holder from provider work without giving up
+// its read reference. Only the last active holder can stop the backend.
+func (s *sharedSource) stopFetching() {
+	s.m.sharedMu.Lock()
+	if s.retired {
+		s.m.sharedMu.Unlock()
+		return
+	}
+	s.retired = true
+	s.hold.active--
+	last := s.hold.active == 0
+	if last {
+		s.hold.draining = true
+	}
+	s.m.sharedMu.Unlock()
+	if last {
+		stopMediaSourceFetching(s.inner)
+	}
+}
+
+func stopMediaSourceFetching(src core.MediaSource) {
+	if provider, ok := src.(core.ProviderFetchStopper); ok {
+		provider.StopFetching()
+	}
 }
 
 func (s *sharedSource) DiscMenus() iso.Menus {
@@ -121,11 +153,16 @@ func unwrapShared(src core.MediaSource) (core.MediaSource, func() error) {
 	return sharedInner(src), sharedClose(src)
 }
 
-func (m *Manager) openResolution(ctx context.Context, res *core.Resolution) (core.MediaSource, error) {
+func (m *Manager) openResolution(ctx context.Context, res *core.Resolution) (src core.MediaSource, err error) {
 	if m.deps.OpenResolution != nil {
-		return m.deps.OpenResolution(ctx, res)
+		src, err = m.deps.OpenResolution(ctx, res)
+	} else {
+		src, err = m.deps.Engine.Open(ctx, res.Release.ID, res.NZB)
 	}
-	return m.deps.Engine.Open(ctx, res.Release.ID, res.NZB)
+	if err == nil {
+		noteSourceOpened(ctx)
+	}
+	return src, err
 }
 
 func (m *Manager) openShared(ctx context.Context, res *core.Resolution) (core.MediaSource, error) {
@@ -143,7 +180,7 @@ func (m *Manager) openShared(ctx context.Context, res *core.Resolution) (core.Me
 		if m.shared == nil {
 			m.shared = map[string]*sharedHold{}
 		}
-		if winner != nil && winner.key == key && winner.hold.refs > 0 && !winner.hold.draining {
+		if winner != nil && winner.key == key && winner.hold.active > 0 && !winner.hold.draining {
 			if !debrid.ReusePlaySource(ctx, winner.inner) {
 				m.sharedMu.Unlock()
 				return nil, debrid.ErrGone
@@ -189,7 +226,7 @@ func (m *Manager) openShared(ctx context.Context, res *core.Resolution) (core.Me
 				}
 			}
 		}
-		h = &sharedHold{wait: make(chan struct{}), refs: 1, opener: ctx}
+		h = &sharedHold{wait: make(chan struct{}), refs: 1, active: 1, opener: ctx}
 		if competing == nil {
 			m.shared[key] = h
 		}
@@ -240,7 +277,7 @@ func (m *Manager) quarantineShared(src core.MediaSource) {
 	}
 	m.sharedMu.Lock()
 	defer m.sharedMu.Unlock()
-	if shared.hold.refs <= 1 {
+	if shared.hold.active <= 1 {
 		shared.hold.draining = true
 	}
 }

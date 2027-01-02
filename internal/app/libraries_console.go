@@ -235,6 +235,7 @@ type libraryDTO struct {
 	Kind              *plugins.MediaKindMeta      `json:"kind,omitempty"`
 	Logo              string                      `json:"logo,omitempty"`
 	HasVideo          bool                        `json:"hasVideo"`
+	OwnFiles          bool                        `json:"ownFiles,omitempty"` // nothing of it is ever cached
 	PluginName        string                      `json:"pluginName,omitempty"`
 }
 
@@ -423,7 +424,7 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 				if page != nil {
 					tally = page.levels[lib.ID]
 				} else {
-					tally, tallyErr = items.LibraryTally(ctx, lib.ID)
+					tally, tallyErr = items.StoredTally(ctx, lib.ID)
 				}
 				if tallyErr == nil {
 					stored := 0
@@ -431,6 +432,10 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 						stored += v
 					}
 					dto.StoredItems = &stored
+					tally, tallyErr = items.ListedTally(ctx, lib.ID, tally)
+					if tallyErr != nil {
+						return dto
+					}
 					n, containers := kindLibraryCounts(decl, tally, stored)
 					dto.ItemCount, dto.ContainerCount = &n, containers
 					var unlisted, pending bool
@@ -442,7 +447,7 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 						dto.ItemCount, dto.ContainerCount = nil, nil
 					}
 					switch {
-					case n == 0 || emptyByPolicy:
+					case (n == 0 && (containers == nil || *containers == 0)) || emptyByPolicy:
 						dto.NoVisibleTitles = true
 					case pending:
 						dto.VisibilityPending = true
@@ -517,6 +522,7 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 	}
 	resolved := c.resolveLibraryPresentations(ctx, lib, dto.Kind)
 	dto.Presentations = &resolved
+	dto.OwnFiles = c.app.ownFilesOnly(lib)
 	dto.HasVideo = !lib.IsPluginBacked() || (resolved.MediaClass == core.MediaClassVideo && !resolved.MetadataOnly)
 	if kind := dto.Kind; kind != nil {
 		for _, level := range kind.Levels {
@@ -872,7 +878,7 @@ func (c *librariesConsole) handler() http.Handler {
 			return
 		}
 		lib := core.Library{Source: core.LibraryCatalog, MediaType: body.MediaType, Sources: body.Sources}
-		if err := c.app.validateCatalogueSources(r.Context(), lib, body.Sources); err != nil {
+		if err := c.app.validateCatalogueSources(r.Context(), lib, body.Sources, nil); err != nil {
 			libError(w, 400, err.Error())
 			return
 		}
@@ -948,7 +954,7 @@ func (c *librariesConsole) handler() http.Handler {
 		}
 		if len(body.Sources) > 0 && body.CollectionID == 0 {
 			candidate := core.Library{MediaType: media, Source: core.LibraryCatalog}
-			if err := c.app.validateCatalogueSources(r.Context(), candidate, body.Sources); err != nil {
+			if err := c.app.validateCatalogueSources(r.Context(), candidate, body.Sources, nil); err != nil {
 				libError(w, 400, err.Error())
 				return
 			}
@@ -1157,7 +1163,7 @@ func (c *librariesConsole) handler() http.Handler {
 				libError(w, 400, "This library keeps its original integration source")
 				return
 			}
-			if err := c.app.validateCatalogueSources(ctx, lib, *body.Sources); err != nil {
+			if err := c.app.validateCatalogueSources(ctx, lib, *body.Sources, lib.Sources); err != nil {
 				libError(w, 400, err.Error())
 				return
 			}
@@ -1351,6 +1357,7 @@ func (c *librariesConsole) handler() http.Handler {
 		if lib.ArrBacked() {
 			c.app.catalog.QueueLibraryMembershipRefresh(lib.Sources[0])
 		}
+		c.app.catalog.CatalogueSourcesChanged() // what only it held is no longer kept
 		c.app.cleanupLibraryQualityRules(lib.ID)
 		if lib.Source == core.LibraryPlugin && c.app.pluginsRT != nil && c.app.pluginsRT.pluginitems != nil {
 			c.app.pluginsRT.pluginitems.StopKindSync(lib.PluginID, lib.KindKey)
@@ -1390,6 +1397,7 @@ func (c *librariesConsole) handler() http.Handler {
 	mux.HandleFunc("GET /{id}/item/{ref}/art/{role}", c.handleItemArtwork)
 	mux.HandleFunc("GET /{id}/chapter/{key}", c.handleChapter)
 	mux.HandleFunc("POST /{id}/sync", c.handleSync)
+	mux.HandleFunc("GET /cache", c.handleCacheUse)
 	mux.HandleFunc("GET /{id}/cache", c.handleCacheGet)
 	mux.HandleFunc("PUT /{id}/cache", c.handleCachePut)
 	mux.HandleFunc("POST /{id}/cache/sweep", c.handleCacheSweep)
@@ -1508,13 +1516,20 @@ func (c *librariesConsole) handleItems(w http.ResponseWriter, r *http.Request) {
 			if p.Get("ruleVisibility") == "" {
 				policy = policy.ForSearch()
 			}
-			page, err := items.Search(r.Context(), pluginitems.SearchQuery{
+			sq := pluginitems.SearchQuery{
 				Policy: policy, Hidden: hidden, LibraryID: source.ID, CollectionID: collectionID, ScopePolicy: scopePolicy, Query: q, Level: p.Get("level"), Facets: facets, Limit: limit,
 				Sort: p.Get("sort"), Desc: p.Get("desc") == "1", Cursor: p.Get("cursor"),
-			})
+			}
+			page, err := items.Search(r.Context(), sq)
 			if err != nil {
 				libError(w, http.StatusInternalServerError, "Search failed")
 				return
+			}
+			// Nothing stored matches: ask the plugin itself, which knows its
+			// provider's IDs and links. Rule previews stay on the library.
+			if len(page.Items) == 0 && sq.Cursor == "" && p.Get("ruleVisibility") == "" && c.app.pluginsRT != nil {
+				page.Items = c.app.pluginsRT.kindCatalog.LiveSearchItems(r.Context(), lib, sq)
+				page.Total = len(page.Items)
 			}
 			libJSON(w, http.StatusOK, map[string]any{
 				"items": kindDTOs(page.Items), "total": page.Total, "nextCursor": page.NextCursor,
@@ -1765,7 +1780,7 @@ func (c *librariesConsole) handleFacets(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if limit <= 0 {
-			limit = 500 // the store's ceiling; the response says when a field has more
+			limit = pluginitems.MaxFacetValues // the store's ceiling; the response says when a field has more
 		}
 		page, err := items.Facets(r.Context(), lib.ID, p.Get("level"), field, limit)
 		if err != nil {

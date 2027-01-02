@@ -220,6 +220,22 @@ func TestCatalogueSyncAndEpisodeBackfillDoNotDeadlock(t *testing.T) {
 	}
 	exact("before the folds")
 	generation := presence()
+	// The followers fold too. A fold passes over the rows another one has
+	// taken but not yet committed, so they stop first. A cancelled fold can
+	// still hold its rows in the server for a moment: the lock waits for that.
+	stop()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE catalog_episode_library_pending, network_index_presence_pending,
+		emby_facet_pending, network_index_counts_pending, network_index_keyword_genre_pending IN EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
 	if err := c.FoldCommittedCounters(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -712,6 +712,105 @@ func TestProbeTrailerFillsTailChaptersAndTrackBitrates(t *testing.T) {
 	}
 }
 
+func TestMKVDurationUsesLongestVideoAudioTrackTag(t *testing.T) {
+	avcc := fixturePrivate(t, "h264_aac_srt_chapters.mkv", "V_MPEG4/ISO/AVC")
+	tracks := el(mkvTracks,
+		el(mkvTrackEntry, elU(mkvTrackNumber, 1), elU(mkvTrackUID, 77), elU(mkvTrackType, 1), elS(mkvCodecID, "V_MPEG4/ISO/AVC"),
+			el(mkvCodecPrivate, avcc), elU(mkvDefaultDur, 40000000), el(mkvVideo, elU(mkvPixelWidth, 128), elU(mkvPixelHeight, 72))),
+		el(mkvTrackEntry, elU(mkvTrackNumber, 2), elU(mkvTrackUID, 78), elU(mkvTrackType, 2), elS(mkvCodecID, "A_AC3"),
+			el(mkvAudio, elF(mkvSampling, 48000), elU(mkvChannels, 6))),
+		el(mkvTrackEntry, elU(mkvTrackNumber, 3), elU(mkvTrackUID, 79), elU(mkvTrackType, 0x11), elS(mkvCodecID, "S_TEXT/UTF8")))
+	tag := func(uid uint64, name, value string) []byte {
+		return el(mkvTag, el(mkvTargets, elU(mkvTagTrackUID, uid)),
+			el(mkvSimpleTag, elS(mkvTagName, name), elS(mkvTagString, value)))
+	}
+	// file places the Tags block after the cluster, reachable only through
+	// the SeekHead, as mkvmerge does when it writes statistics tags last.
+	file := func(headerMS float64, tags []byte) []byte {
+		info := el(mkvInfo, elF(mkvDuration, headerMS))
+		cluster := el(mkvCluster, make([]byte, 300<<10))
+		if tags == nil {
+			return append(el(mkvEBML, elS(mkvDocType, "matroska")), elUnknown(mkvSegment, info, tracks, cluster)...)
+		}
+		pre := func(sh []byte) int { return len(sh) + len(info) + len(tracks) + len(cluster) }
+		seek := func(tg uint64) []byte {
+			return el(mkvSeekHead, el(mkvSeek, el(mkvSeekID, ebmlID(mkvTags)), elU(mkvSeekPosition, tg)))
+		}
+		sh := seek(0)
+		sh = seek(uint64(pre(sh)))
+		return append(el(mkvEBML, elS(mkvDocType, "matroska")), elUnknown(mkvSegment, sh, info, tracks, cluster, tags)...)
+	}
+	probe := func(t *testing.T, data []byte) *core.MediaInfo {
+		t.Helper()
+		m, err := ProbeSource(context.Background(), bytes.NewReader(data), int64(len(data)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	t.Run("header longer than tracks", func(t *testing.T) {
+		tags := el(mkvTags,
+			tag(77, "DURATION", "00:00:55.500000000"),
+			tag(78, "DURATION", "00:00:55.000000000"),
+			// A subtitle track running past the video must not count.
+			tag(79, "DURATION", "00:01:30.000000000"))
+		data := file(60000, tags)
+		m := probe(t, data)
+		if m.Duration != 55500*time.Millisecond {
+			t.Fatalf("duration = %v, want 55.5s from the longest video/audio track", m.Duration)
+		}
+		// Playback probes may time out on the cold tail; the trailer fill
+		// must carry the same track duration afterwards.
+		cold := &coldMKVTail{Reader: bytes.NewReader(data), t: t, coldOff: int64(len(data) - len(tags))}
+		startup, err := ProbeSource(core.WithPlaybackProbe(t.Context()), cold, int64(len(data)))
+		if err != nil || startup == nil || startup.Duration != time.Minute {
+			t.Fatalf("cold-tail startup duration = %v (err %v), want header 1m", startup, err)
+		}
+		if !ProbeTrailer(t.Context(), cold, int64(len(data)), startup) || startup.Duration != 55500*time.Millisecond {
+			t.Fatalf("trailer duration = %v, want 55.5s", startup.Duration)
+		}
+	})
+
+	t.Run("normal file unchanged", func(t *testing.T) {
+		tags := el(mkvTags,
+			tag(77, "DURATION", "00:00:59.500000000"),
+			tag(78, "DURATION", "00:01:00.000000000"))
+		if got := probe(t, file(60000, tags)).Duration; got != time.Minute {
+			t.Fatalf("duration = %v, want header 1m", got)
+		}
+	})
+
+	t.Run("missing tag unchanged", func(t *testing.T) {
+		// No Tags block at all, and Tags carrying only a bitrate statistic.
+		if got := probe(t, file(60000, nil)).Duration; got != time.Minute {
+			t.Fatalf("untagged duration = %v, want header 1m", got)
+		}
+		onlyBPS := el(mkvTags, tag(77, "BPS", "4800000"))
+		if got := probe(t, file(60000, onlyBPS)).Duration; got != time.Minute {
+			t.Fatalf("BPS-only duration = %v, want header 1m", got)
+		}
+	})
+
+	t.Run("malformed tag unchanged", func(t *testing.T) {
+		tags := el(mkvTags,
+			tag(77, "DURATION", "not-a-duration"),
+			tag(78, "DURATION", "00:xx:55.000000000"))
+		if got := probe(t, file(60000, tags)).Duration; got != time.Minute {
+			t.Fatalf("duration = %v, want header 1m", got)
+		}
+	})
+
+	t.Run("truncated tail unchanged", func(t *testing.T) {
+		tags := el(mkvTags, tag(77, "DURATION", "00:00:55.500000000"))
+		data := file(60000, tags)
+		truncated := data[:len(data)-len(tags)]
+		if got := probe(t, truncated).Duration; got != time.Minute {
+			t.Fatalf("truncated duration = %v, want header 1m so the loss is reported", got)
+		}
+	})
+}
+
 func TestBitReaderRejectsTruncatedParameterSets(t *testing.T) {
 	sps := []byte{0x42, 0x01, 0x01, 0x02, 0x20}
 	if _, err := hevcSPS(sps); err == nil {

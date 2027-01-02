@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -13,9 +17,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
+	"github.com/braedonsaunders/ether/internal/plugins/frontendadapter"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 	"github.com/braedonsaunders/ether/internal/resolver"
 )
@@ -55,6 +61,89 @@ func TestTrackResolveFlightDeadlineAfterIncompleteSearch(t *testing.T) {
 	state.searches["query"] = kindSearchOutcome{pending: true}
 	if err := state.resolveFlightEndError(context.DeadlineExceeded, true); !errors.Is(err, core.ErrPreparing) {
 		t.Fatalf("flight deadline with pending search = %v, want preparing", err)
+	}
+}
+
+func TestDownloadPreparationHistory(t *testing.T) {
+	pending := (&resolveSearchState{}).resolveEndError(context.DeadlineExceeded)
+	for _, tc := range []struct {
+		name       string
+		wait       time.Duration
+		opens      []error
+		disconnect bool
+		wantError  string
+		wantRows   int
+	}{
+		{"ready after several rounds", 10 * time.Second, []error{pending, core.ErrPrepareSlow, core.ErrDownloadQueued, nil}, false, "", 1},
+		{"expires during an open", time.Second, []error{core.ErrPrepareSlow, context.Canceled}, false, "timed out", 1},
+		{"real failure", 10 * time.Second, []error{pending, core.ErrNotAvailable}, false, core.ErrNotAvailable.Error(), 1},
+		{"client leaves", 10 * time.Second, []error{pending, context.Canceled}, true, "", 0},
+		{"unheld pending", 0, []error{pending}, false, "timed out", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				history := resolver.New(nil, nil, nil, config.Defaults(""), resolver.Options{})
+				defer history.Close()
+				kr := &KindResolver{resolver: history}
+				viewer := &core.Viewer{ID: 1}
+				item := core.KindItem{Ref: core.NewItemRef("plugin", "films", "one"), Key: core.PluginKey(1), Title: "Film"}
+				ctx, leave := context.WithCancel(t.Context())
+				defer leave()
+				opens, reports := 0, 0
+				h := frontendadapter.NewMediaHandler(frontendadapter.MediaDeps{
+					Tickets: frontendadapter.NewTicketIssuer(),
+					Viewer:  func(context.Context, int64) (*core.Viewer, error) { return viewer, nil },
+					Open: func(ctx context.Context, _ *core.Viewer, _ string, _ []string) (*frontend.KindMedia, error) {
+						if opens == len(tc.opens) {
+							t.Fatal("unexpected extra open")
+						}
+						err := tc.opens[opens]
+						opens++
+						if err == context.Canceled {
+							if tc.disconnect {
+								leave()
+							}
+							<-ctx.Done()
+							err = ctx.Err()
+						}
+						ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback)
+						ctx, log := core.WithSearchLog(ctx)
+						core.NoteSearchQuery(ctx, core.SearchQuery{Query: item.Title})
+						kr.recordKindSearch(ctx, item.Ref.Plugin(), item, log, time.Second)
+						kr.recordKindDecision(ctx, item.Ref.Plugin(), item, core.PlayableSource{ID: "winner"}, nil, false, "", err)
+						if err != nil {
+							return nil, err
+						}
+						return &frontend.KindMedia{ReaderAt: strings.NewReader("ready"), Closer: io.NopCloser(strings.NewReader(""))}, nil
+					},
+					RecordWaitTimeout: func(ctx context.Context, viewer *core.Viewer, _ frontendadapter.StreamGrant) {
+						kr.RecordFrontendPreparationTimeout(ctx, viewer, item)
+					},
+					ReportOpenFailure: func(context.Context, *core.Viewer, frontendadapter.StreamGrant, error) { reports++ },
+				})
+				rec := httptest.NewRecorder()
+				h.ServeGrant(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil), frontendadapter.StreamGrant{
+					ViewerID: viewer.ID, ItemID: item.Ref.String(), Adapter: item.Ref.Plugin(), Wait: tc.wait,
+				})
+				wantReports := 0
+				if tc.wait == 0 {
+					wantReports = 1
+				}
+				if opens != len(tc.opens) || reports != wantReports {
+					t.Fatalf("opens = %d, raw failure reports = %d", opens, reports)
+				}
+				rows, _, err := history.History(t.Context(), resolver.HistoryFilter{TitleKey: item.Key})
+				if err != nil || len(rows) != tc.wantRows {
+					t.Fatalf("History = %+v, err = %v, want %d rows", rows, err, tc.wantRows)
+				}
+				if len(rows) > 0 && (rows[0].Error != tc.wantError || (rows[0].ReleaseID != "") != (tc.wantError == "")) {
+					t.Fatalf("History row = %+v, want error %q", rows[0], tc.wantError)
+				}
+				if tc.wantError == "" && !tc.disconnect && rec.Body.String() != "ready" {
+					t.Fatalf("body = %q, want ready", rec.Body.String())
+				}
+			})
+		})
 	}
 }
 

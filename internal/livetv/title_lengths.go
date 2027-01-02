@@ -157,7 +157,7 @@ func (l *titleLengths) nextChange(at time.Time) time.Time {
 }
 
 // loopOrder identifies the order of a list. A place in another one means nothing.
-func loopOrder(ordered []Item) string {
+func loopOrder(ordered []*Item) string {
 	h := fnv.New64a()
 	var b [8]byte
 	for _, item := range ordered {
@@ -169,7 +169,7 @@ func loopOrder(ordered []Item) string {
 }
 
 // loopStart is where a plan of the list from a moment on begins to count.
-func (l *titleLengths) loopStart(ordered []Item, epoch, from time.Time) (at time.Time, index int) {
+func (l *titleLengths) loopStart(ordered []*Item, epoch, from time.Time) (at time.Time, index int) {
 	if l == nil || len(l.loops) == 0 {
 		return epoch, 0
 	}

@@ -527,7 +527,7 @@ func TestDirectorPersonRulePreviewAndPublishedMembership(t *testing.T) {
 	}
 }
 
-func TestDraftPreviewReadsCreditsOnlyForPersonRules(t *testing.T) {
+func TestDraftPreviewReadsNoCredits(t *testing.T) {
 	e := newEnv(t)
 	director := core.Person{TMDB: 31, Name: "Test Director"}
 	for _, f := range fixtures {
@@ -549,7 +549,7 @@ func TestDraftPreviewReadsCreditsOnlyForPersonRules(t *testing.T) {
 	draft.LocalOnly = true
 	draft.Sort = "title"
 
-	preview := func(sp core.CollectionSpec, withCredits bool) *core.CollectionPreview {
+	preview := func(sp core.CollectionSpec) *core.CollectionPreview {
 		t.Helper()
 		ctx, stats := store.WithQueryStats(t.Context())
 		stats.TrackAllStatements()
@@ -559,12 +559,12 @@ func TestDraftPreviewReadsCreditsOnlyForPersonRules(t *testing.T) {
 		}
 		var credits int64
 		for _, stmt := range stats.Statements() {
-			if strings.Contains(stmt.SQL, "FROM catalog_credits c JOIN catalog_titles t") {
+			if strings.Contains(stmt.SQL, "catalog_credits") && !strings.HasPrefix(stmt.SQL, "SELECT t.key FROM catalog_titles t") {
 				credits += stmt.Rows
 			}
 		}
-		if (credits > 0) != withCredits {
-			t.Fatalf("preview loaded %d credit rows, want credits=%v", credits, withCredits)
+		if credits > 0 {
+			t.Fatalf("preview loaded %d credit rows; the statement for the titles applies a person rule", credits)
 		}
 		if len(p.Items) != 1 || len(p.BuildItems) != p.Total || len(p.BuildItems) == 0 || p.BuildItems[0].Key != p.Items[0].Key || p.MatchedTotal != p.Total {
 			t.Fatalf("preview lost count, first item or build comparison: %+v", p)
@@ -573,12 +573,12 @@ func TestDraftPreviewReadsCreditsOnlyForPersonRules(t *testing.T) {
 		return p
 	}
 
-	all := preview(draft, false)
+	all := preview(draft)
 	draft.Rules = []core.CollectionRule{person}
-	matches := preview(draft, true)
+	matches := preview(draft)
 	draft.Rules = nil
 	draft.Exclude = []core.CollectionRule{person}
-	others := preview(draft, true)
+	others := preview(draft)
 	for _, item := range matches.BuildItems {
 		if slices.ContainsFunc(others.BuildItems, func(other core.Title) bool { return item.Key == other.Key }) {
 			t.Fatalf("person exclusion kept %s", item.Title)

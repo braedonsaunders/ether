@@ -29,7 +29,10 @@ var ErrDenied = errors.New("nodeinput: unavailable input")
 
 type Options struct {
 	// ValidateScope checks current execution generation at the local byte consumer.
-	ValidateScope         func(context.Context, nodesource.Scope) error
+	ValidateScope func(context.Context, nodesource.Scope) error
+	// Silent reports that the cluster's database gives no answer. Another source
+	// would need one, so a read that failed is tried again on the same.
+	Silent                func() bool
 	WatchAuthority        func(string, func()) func()
 	Client                *nodesource.Client
 	Recover               func(context.Context, nodesource.Grant) (*nodesource.Client, nodesource.Grant, error)
@@ -376,6 +379,17 @@ func (in *Input) evidence(n remotetranscode.Renewal) RenewalEvidence {
 func equalRenewal(a, b remotetranscode.Renewal) bool {
 	return a.Identity == b.Identity && a.Operation == b.Operation && a.PreviousVersion == b.PreviousVersion && a.PreviousDeadline.Equal(b.PreviousDeadline) && a.Deadline.Equal(b.Deadline)
 }
+
+// readHint reports a query a reader of the encoder input adds to say what a
+// read is for. The gateway serves the same bytes whatever it says.
+func readHint(query string) bool {
+	switch query {
+	case "", "subtitle=1", "probe=1&subtitle=1", "background=1&subtitle=1":
+		return true
+	}
+	return false
+}
+
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" && r.Method != "HEAD" {
 		w.WriteHeader(405)
@@ -383,7 +397,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	g.mu.Lock()
 	in := g.entries[strings.TrimPrefix(r.URL.Path, "/input/")]
-	if g.closed || in == nil || in.sealed || !in.claimed || in.reader == nil || r.URL.Path != "/input/"+in.key || r.URL.RawQuery != "" || r.URL.RawPath != "" || r.URL.ForceQuery || r.URL.Fragment != "" || r.URL.Opaque != "" || r.URL.User != nil || (r.URL.Scheme != "" && r.URL.Scheme != "http") || (r.URL.Host != "" && r.URL.Host != g.listener.Addr().String()) || len(r.Header.Values("Range")) > 1 || len(r.Header.Values(core.EncoderInputScopeHeader)) != 1 || r.Host != g.listener.Addr().String() || r.Header.Get(core.EncoderInputScopeHeader) != in.key || g.active >= g.o.MaxRequests {
+	if g.closed || in == nil || in.sealed || !in.claimed || in.reader == nil || r.URL.Path != "/input/"+in.key || !readHint(r.URL.RawQuery) || r.URL.RawPath != "" || r.URL.ForceQuery || r.URL.Fragment != "" || r.URL.Opaque != "" || r.URL.User != nil || (r.URL.Scheme != "" && r.URL.Scheme != "http") || (r.URL.Host != "" && r.URL.Host != g.listener.Addr().String()) || len(r.Header.Values("Range")) > 1 || len(r.Header.Values(core.EncoderInputScopeHeader)) != 1 || r.Host != g.listener.Addr().String() || r.Header.Get(core.EncoderInputScopeHeader) != in.key || g.active >= g.o.MaxRequests {
 		g.mu.Unlock()
 		w.WriteHeader(403)
 		return

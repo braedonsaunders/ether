@@ -25,7 +25,7 @@ func waiting(t *testing.T, s *Store, fp string) frozenSet {
 	t.Helper()
 	var at int64
 	check(t, s.db.QueryRowContext(t.Context(), `SELECT frozen_at FROM keep_account_freezes WHERE account_fp=?`, fp).Scan(&at))
-	return must(s.frozenSet(t.Context(), fp, at, must(s.DatabaseTime(t.Context())), must(s.applied(t.Context(), "keep", failedAtStep))))
+	return must(s.frozenSet(t.Context(), fp, at, must(s.DatabaseTime(t.Context())), must(s.applied(t.Context(), "keep", SchemaStep))))
 }
 
 // ConfirmAccountLoss confirms by the account itself, for tests without a

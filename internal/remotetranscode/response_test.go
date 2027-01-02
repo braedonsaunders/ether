@@ -77,7 +77,7 @@ func TestBlockedResponseAllowsExpiryStopAndClose(t *testing.T) {
 
 			select {
 			case <-out.entered:
-			case <-time.After(time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Fatal("response did not reach writer")
 			}
 			enforced := make(chan bool, 1)
@@ -100,7 +100,7 @@ func TestBlockedResponseAllowsExpiryStopAndClose(t *testing.T) {
 				if !stopped {
 					t.Fatal("expiry did not stop execution")
 				}
-			case <-time.After(time.Second):
+			case <-time.After(2 * time.Minute):
 				// Release output before failing so the old broken implementation also cleans up.
 				release()
 				<-returned

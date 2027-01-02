@@ -11,15 +11,19 @@ import (
 
 type passthroughOversize struct{ segment playlistSegment }
 
-const passthroughCutGrace = 750 * time.Millisecond
-
 func (*passthroughOversize) Error() string { return "live source segment exceeds the playlist target" }
 
 func (in *hlsIngest) skipOversize(s playlistSegment) {
 	in.lastMSN, in.lastURI, in.gapNext = s.msn, s.uri, true
 	in.renewing = false
 	in.skipped++
-	in.skippedTotal++
+}
+
+// overTarget reports a segment the timeline must not list: only for a player
+// that refuses a playlist with one (see leavesStillPlaylist).
+func (in *hlsIngest) overTarget(d time.Duration) bool {
+	target := in.tl.targetDuration()
+	return in.passthrough && in.tl.leavesStill.Load() && target > 0 && segmentHLSTarget(d) > target
 }
 
 // handoffOverlong keeps the existing timeline, sequence numbers and fixed

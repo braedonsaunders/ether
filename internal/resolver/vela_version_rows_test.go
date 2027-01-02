@@ -116,7 +116,7 @@ func TestVelaListsThePlexVersionRowsForTwoCuts(t *testing.T) {
 	for _, file := range rels {
 		svc := newService()
 		for _, protocol := range []core.Protocol{"plex", "vela"} {
-			svc.RecordDeliveredAuto(ctx, core.ResolveRequest{Title: matrixTitle(), Client: protocolCaps(protocol), User: user}, &core.Resolution{Release: file})
+			svc.PrepareDeliveredAutoNote(ctx, core.ResolveRequest{Title: matrixTitle(), Client: protocolCaps(protocol), User: user}, &core.Resolution{Release: file})()
 		}
 		plex, vela := menus(svc)
 		same("Auto last played "+file.ID, plex, vela)

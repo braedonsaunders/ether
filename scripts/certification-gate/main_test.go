@@ -57,6 +57,35 @@ func TestReviewedMinorPasses(t *testing.T) {
 	}
 }
 
+// A beta of a minor nobody has reviewed yet passes with a warning. Its stable
+// release doesn't, and neither does a beta whose published table is wrong.
+func TestOnlyBetasPassWithoutTheReview(t *testing.T) {
+	unlisted, unreviewed := reviewedDoc(), reviewedDoc()
+	unlisted.RecertifiedFor = []string{"0.2"}
+	row := &unreviewed.Protocols[0].Clients[0]
+	row.Version = "Pending"
+	for feature := range row.Results {
+		row.Results[feature] = pendingCell
+	}
+	for name, doc := range map[string]matrixDoc{"unlisted": unlisted, "unreviewed": unreviewed} {
+		line, err := verdict("v0.3.0-beta.1", doc, guideFor(doc))
+		if err != nil || !strings.HasPrefix(line, "::warning ") || !strings.Contains(line, "not recertified yet, required for stable v0.3.0") {
+			t.Errorf("%s, beta: %q, %v", name, line, err)
+		}
+		if line, err := verdict("v0.3.0", doc, guideFor(doc)); err == nil {
+			t.Errorf("%s, stable passed: %q", name, line)
+		}
+		drift := strings.Replace(guideFor(doc), "Swiftfin", "Swiftfin Beta", 1)
+		if line, err := verdict("v0.3.0-beta.1", doc, drift); err == nil {
+			t.Errorf("%s, beta with a wrong table passed: %q", name, line)
+		}
+	}
+	doc := reviewedDoc()
+	if line, err := verdict("v0.3.0-beta.1", doc, guideFor(doc)); err != nil || strings.Contains(line, "::warning") {
+		t.Errorf("a reviewed minor's beta: %q, %v", line, err)
+	}
+}
+
 func TestShapeRejectsPartialPendingAndBareWaiver(t *testing.T) {
 	doc := reviewedDoc()
 	doc.Protocols[0].Clients[0].Version = "Pending"

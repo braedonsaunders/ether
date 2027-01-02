@@ -592,13 +592,22 @@ func (s *Server) applyDeviceProfile(pr *Request, t *frontend.Title, ps *frontend
 	if nativeAppleTV {
 		rule, ok = devicePlaybackRules["tvOS"]
 	}
+	// A version is listed without picture facts until it plays (slotMedia), and a
+	// play queue row lacks them when the file arrived too late for it
+	// (rowsWithoutFacts). Plex for Android then asks for a conversion, whatever the
+	// file is. Converting is not what the viewer asked for: allow the copy, and let
+	// the normal remux checks enforce the device and requested limits.
+	if plexAndroidClient(pr) && (!frontend.IsAutoVersionSelector(p.variantRelease) || p.rowLackedFile) &&
+		!p.opts.DirectPlay && !p.opts.DirectStream && p.caps.SupportsVideo(video.Codec) {
+		p.opts.DirectStream = true
+	}
 	if !ok {
 		if !p.opts.DirectPlay && pr.ProfileExtra != "" {
 			applyExtraTranscodeTargetLimits(pr.ProfileExtra, p.protocol, nil, ps.Info, p)
 		}
 		return nil
 	}
-	// The Apple TV version picker requests converted delivery even if the
+	// The Apple TV version picker too requests converted delivery even if the
 	// selected picture can be carried in HLS. Keep Direct Play disabled and
 	// let the normal remux checks enforce the device and requested limits.
 	explicitVersionCopy := nativeAppleTV && !frontend.IsAutoVersionSelector(p.variantRelease) &&

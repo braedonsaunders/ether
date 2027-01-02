@@ -1,7 +1,6 @@
 package keep
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -17,7 +16,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // reviewFixture is a kept film with a scripted Keep search and account
@@ -500,66 +498,6 @@ func TestCandidateReadsCostNothing(t *testing.T) {
 	}
 	if _, err := f.storedColumn(ctx, "checked_at"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal("the list outlived its keep", err)
-	}
-}
-
-// keep/22 adds the table to an existing store: an old keep reads as never
-// reviewed, a review stores, details read it, and a logical dump carries it.
-func TestCandidateUpgrade(t *testing.T) {
-	ctx := t.Context()
-	db := must(openOlder(ctx, 21))
-	defer db.Close()
-	clock := &testClock{t: testEpoch, db: testEpoch}
-	s := clock.store(db)
-	k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1), Profile: "home"}, owner))
-	must(db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) VALUES(?,?) ON CONFLICT(keep_id,title_key) DO NOTHING`, k.ID, k.TitleKey))
-	// Before the step a page waits for what it says of a title's copies.
-	if _, err := s.Page(ctx, 0, 10, Evidence{Reviewed: true}); !errors.Is(err, ErrPending) {
-		t.Fatalf("a page before keep/22: %v", err)
-	}
-	var searched atomic.Int32
-	svc := Service{Store: s, CatalogTitle: func(context.Context, core.RatingKey) (*core.Title, error) {
-		return &core.Title{Key: core.MovieKey(1), Type: core.TypeMovie, Released: testEpoch.AddDate(-1, 0, 0)}, nil
-	}, Review: func(context.Context, *core.Title, string) (core.KeepReview, error) {
-		searched.Add(1)
-		return core.KeepReview{Eligible: []core.Release{torrentRow(1, "Film.2029.1080p.WEB.H264-GRP")}}, nil
-	}}
-	// Before the step both routes answer that Keep is upgrading, and a press
-	// searches nothing.
-	if _, err := svc.Candidates(ctx, Principal{Owner: true}, k.TitleKey); !errors.Is(err, ErrPending) {
-		t.Fatalf("read before keep/22: %v", err)
-	}
-	if _, err := svc.SearchCandidates(ctx, Principal{Owner: true}, k.TitleKey); !errors.Is(err, ErrPending) || searched.Load() != 0 {
-		t.Fatalf("press before keep/22: %v, %d searches", err, searched.Load())
-	}
-	if store.DialectOf(db) == store.Postgres {
-		db.SetMaxIdleConns(0)
-		db.SetMaxIdleConns(2)
-	}
-	check(t, store.Migrate(ctx, db))
-	must(db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS resolver_pins(rating_key BIGINT PRIMARY KEY, release_id TEXT NOT NULL, release_json TEXT NOT NULL,
- pinned_at BIGINT NOT NULL, last_status TEXT NOT NULL DEFAULT '', fallback INTEGER NOT NULL DEFAULT 0)`))
-	manager := Principal{Owner: true}
-	if c := must(svc.Candidates(ctx, manager, k.TitleKey)); c.State != CandidatesNone {
-		t.Fatalf("old keep %+v", c)
-	}
-	stored := must(svc.SearchCandidates(ctx, manager, k.TitleKey))
-	if stored.State != CandidatesReady || len(stored.Eligible) != 1 || !stored.HeldIncomplete || stored.Eligible[0].Held != HeldUnknown {
-		t.Fatalf("review %+v", stored)
-	}
-	if rows := must(s.Page(ctx, 0, 10, Evidence{Reviewed: true})).Keeps[0].Rows; !rows[0].ReviewedAt.Equal(testEpoch) {
-		t.Fatalf("details %+v", rows[0].ReviewedAt)
-	}
-	var dump bytes.Buffer
-	check(t, store.ExportLogical(ctx, db, &dump))
-	dst := store.OpenTest(t)
-	must(dst.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS resolver_pins(rating_key BIGINT PRIMARY KEY, release_id TEXT NOT NULL, release_json TEXT NOT NULL,
- pinned_at BIGINT NOT NULL, last_status TEXT NOT NULL DEFAULT '', fallback INTEGER NOT NULL DEFAULT 0)`))
-	check(t, store.ImportLogical(ctx, dst, &dump))
-	restored := svc
-	restored.Store = clock.store(dst)
-	if c := must(restored.Candidates(ctx, manager, k.TitleKey)); fmt.Sprint(c) != fmt.Sprint(stored) {
-		t.Fatalf("restored %+v\nwant %+v", c, stored)
 	}
 }
 

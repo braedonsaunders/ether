@@ -122,7 +122,7 @@ func TestRefillBesideAnotherFilesBlocks(t *testing.T) {
 						for i := range data {
 							data[i] = laneByte(idx*block + int64(i))
 						}
-						f.diskPut(idx, data)
+						f.diskPut(t.Context(), idx, data)
 					}
 				}
 				ctx, cancel := context.WithCancel(t.Context())
@@ -134,7 +134,7 @@ func TestRefillBesideAnotherFilesBlocks(t *testing.T) {
 				src.SetPlaybackRate(24e6 / 8)
 				window := new(core.WarmReadWindow)
 				window.Observe(from)
-				go func() { _, _ = src.PrefetchPlaybackRange(ctx, window, from, 256<<20) }()
+				go func() { _, _, _ = src.PrefetchPlaybackRange(ctx, window, from, 256<<20) }()
 				time.Sleep(time.Second)
 				rctx, done := src.WithDirectRange(ctx, from+4<<20, length)
 				began, buf := time.Now(), make([]byte, block)

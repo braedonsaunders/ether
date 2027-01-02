@@ -13,6 +13,7 @@ func init() {
 	// server listens, in key order; a title inserted meanwhile takes the
 	// next anchor from its trigger.
 	pending := store.BackfillPending(plexPartAnchorsBackfill)
+	store.RegisterOnlinePlace(plexPartAnchorsBackfill, store.OnlineLate)
 	store.RegisterRangeBackfill(plexPartAnchorsBackfill, "catalog", 101, "catalog_titles", "key", 2000,
 		[]string{`INSERT INTO catalog_plex_part_anchors(rating_key)
   SELECT key FROM catalog_titles WHERE $range AND type IN ('movie','episode') ORDER BY key

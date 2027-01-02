@@ -246,7 +246,7 @@ CREATE TRIGGER hold_total_add AFTER INSERT ON hold_plays FOR EACH ROW EXECUTE FU
 // writer the chunk waited for is still open. It is counted as a write that
 // waited for the gate.
 func TestPostgresBackfillGateWaitEndsWhenTheChunkGivesUp(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	db, err := OpenTestPostgres(ctx, pgURL(t))
 	if err != nil {

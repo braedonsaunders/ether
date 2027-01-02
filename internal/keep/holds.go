@@ -156,7 +156,7 @@ VALUES(?,'usenet',?,?,?,?,?,?) ON CONFLICT(protocol,content_key) DO UPDATE SET
 		}
 		var moved []any // bindings lockRekey locked, whose jobs lose their revision
 		set, args := `hold_id=?,revision=revision+1`, []any{out.ID}
-		if ok, err := st.applied(ctx, "keep", upgradeStep); err != nil {
+		if ok, err := st.applied(ctx, "keep", SchemaStep); err != nil {
 			return err
 		} else if ok { // each keeps the name it was chosen by
 			set, args = set+`,named_hold=CASE WHEN named_hold=hold_id THEN ? ELSE named_hold END`, append(args, out.ID)
@@ -426,7 +426,7 @@ func (s *Store) setChoice(ctx context.Context, b Binding, former int64) error {
 	if b.proof != nil {
 		crc = b.proof.stored()
 	}
-	stories, err := s.applied(ctx, "keep", renumberStep)
+	stories, err := s.applied(ctx, "keep", SchemaStep)
 	if err != nil {
 		return err
 	}
@@ -455,13 +455,13 @@ func (s *Store) setChoice(ctx context.Context, b Binding, former int64) error {
 		set = `renumbered_revision=CASE WHEN renumbered_revision=revision THEN revision+1 END,`
 	}
 	if b.HoldID != 0 || former != 0 {
-		if ok, err := s.applied(ctx, "keep", everHeldStep); err != nil {
+		if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil {
 			return err
 		} else if ok {
 			set += `ever_held=1,`
 		}
 	}
-	if ok, err := s.applied(ctx, "keep", upgradeStep); err != nil {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil {
 		return err
 	} else if ok {
 		// What this title's choice calls it was written to the hold just before.

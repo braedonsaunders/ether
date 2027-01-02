@@ -81,14 +81,14 @@ func TestObservedMediaReadsOnlyMatchingActiveExactSession(t *testing.T) {
 	m := &Manager{now: func() time.Time { return now }, sessions: map[string]*session{
 		"one": mk("one", 1, 1080, false), "two": mk("two", 2, 2160, false), "estimated": mk("estimated", 3, 2160, true),
 	}}
-	got, err := m.ObservedMediaInfo(context.Background(), 1, key)
+	got, err := m.ObservedMediaInfo(context.Background(), &core.User{ID: 1}, key)
 	if err != nil || got == nil || got.Info.Video().Height != 1080 {
 		t.Fatalf("wrong active facts: %+v %v", got, err)
 	}
-	if got, _ := m.ObservedMediaInfo(context.Background(), 3, key); got != nil {
+	if got, _ := m.ObservedMediaInfo(context.Background(), &core.User{ID: 3}, key); got != nil {
 		t.Fatal("active estimate exposed")
 	}
-	if got, _ := m.ObservedMediaInfo(context.Background(), 4, key); got != nil {
+	if got, _ := m.ObservedMediaInfo(context.Background(), &core.User{ID: 4}, key); got != nil {
 		t.Fatal("another viewer's active facts exposed")
 	}
 }

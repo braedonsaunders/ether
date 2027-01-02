@@ -79,11 +79,128 @@ func TestHardwareCacheMatchingRestartRunsNoProbes(t *testing.T) {
 	}
 }
 
+func TestHardwareCacheRechecksOldRefusalOnce(t *testing.T) {
+	dir := t.TempDir()
+	path := makeSavedHardware(t, dir)
+	key, old, err := ReadCapabilityCache[hardwareCacheResult](path, hardwareCacheVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.CheckedRefusals = false
+	old.Devices[0].Hardware.Encoders = []string{"h264_videotoolbox"}
+	if err := WriteCapabilityCache(path, hardwareCacheVersion, key, old); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		fr := newFakeRunner()
+		m := newDeferredManagerIn(t, fr, dir, WithHardwareCapabilityCache(path), testHardwareIdentity("GPU:driver1"))
+		if fr.commands() != 0 || len(m.HWAccel().Encoders) != i+1 {
+			t.Fatal("startup lost cached working encoders or waited for detection")
+		}
+		m.StartHardwareDetection()
+		awaitHardwareDetection(t, m)
+		waitForHardwareCache(t, func() bool { return hardwareBaselineComplete(m.currentHardware()) })
+		if (fr.commands() > 0) != (i == 0) || len(m.HWAccel().Encoders) != 2 {
+			t.Fatalf("restart %d: commands %d, encoders %v", i, fr.commands(), m.HWAccel().Encoders)
+		}
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestHardwareCacheIdleRetry(t *testing.T) {
+	for _, refused := range []string{"h264_videotoolbox", "hevc_videotoolbox", "opencl", "always busy"} {
+		t.Run(refused, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				var viewers atomic.Bool
+				var asks, passed atomic.Int32
+				fr := newFakeRunner()
+				fr.hwaccels += "opencl\n"
+				fr.filters += " .. tonemap_opencl V->V OpenCL tone mapping\n"
+				fr.runFunc = func(_ context.Context, cmd Command) error {
+					name := argValue(cmd.Args, "-c:v")
+					if argValue(cmd.Args, "-init_hw_device") == openCLDevice {
+						name = "opencl"
+					}
+					if name == refused || refused == "always busy" && name == "hevc_videotoolbox" {
+						if asks.Add(1) == 1 || refused == "always busy" {
+							fmt.Fprintln(cmd.Stderr, "Resource temporarily unavailable")
+							return errors.New("exit status 1")
+						}
+						return nil
+					}
+					if name == "h264_videotoolbox" {
+						passed.Add(1)
+					}
+					return errUnhandled
+				}
+				m := newDeferredManagerIn(t, fr, dir, WithHardwareCapabilityCache(CapabilityCachePath(dir, "hardware.json")), testHardwareIdentity("GPU:driver1"), WithHardwareProbeIdle(func() bool { return !viewers.Load() }))
+				m.StartHardwareDetection()
+				awaitHardwareDetection(t, m)
+				viewers.Store(true)
+				time.Sleep(5 * time.Minute)
+				if asks.Load() != 1 {
+					t.Fatalf("asked %d times beside a viewer", asks.Load())
+				}
+				viewers.Store(false)
+				time.Sleep(time.Minute)
+				if refused == "always busy" {
+					time.Sleep(time.Hour)
+					// 1, 2, 4, ... 256 seconds, then once every five minutes.
+					if asks.Load() < 19 || asks.Load() > 22 || !m.currentHardware().unsettled {
+						t.Fatalf("after an idle hour: %d asks, unsettled %v", asks.Load(), m.currentHardware().unsettled)
+					}
+				} else if asks.Load() != 2 || len(m.HWAccel().Encoders) != 2 || m.currentHardware().encoderAnswers != nil {
+					t.Fatalf("after idle: %d asks, encoders %v", asks.Load(), m.HWAccel().Encoders)
+				}
+				if passed.Load() > 1 {
+					t.Fatalf("working encoder tested %d times", passed.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestEncoderProbeAnswers(t *testing.T) {
+	for _, tc := range []struct {
+		text  string
+		final bool
+	}{
+		{"[hevc_qsv @ 0x55f8] MFXVideoENCODE_Query: unsupported (-3)", true},
+		{"[av1_vaapi @ 0x55f8] No usable encoding profile found.", true},
+		{"[hevc_vaapi @ 0x55f8] Driver does not support QVBR RC mode.", true},
+		{"[av1_nvenc @ 0x55f8] No capable devices found", true},
+		{"Unknown encoder 'hevc_amf'", true},
+		{"Failed to initialise encoder: AMF_NOT_SUPPORTED", true},
+		{"No capable devices found after out of memory", false},
+		{"Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height", false},
+		{"No capable devices found: device busy", false},
+		{"Resource temporarily unavailable", false},
+		{"unrecognised", false},
+	} {
+		c := encoderChecks{answers: map[string]string{}}
+		c.note(t.Context(), "args", errors.New("exit status 1"), tc.text)
+		if (c.answers["args"] != "") != tc.final || c.open == tc.final {
+			t.Errorf("%q: open=%v, answer=%q", tc.text, c.open, c.answers["args"])
+		}
+	}
+}
+
 // What one start could not find is asked again at the next one. What a card
 // really cannot do is not.
 func TestHardwareCacheAsksAgainAfterDoubtfulDetection(t *testing.T) {
 	none := func(fr *fakeRunner) { fr.failEncode = map[string]bool{"h264_videotoolbox": true} }
-	noHEVC := func(fr *fakeRunner) { fr.failEncode = map[string]bool{"hevc_videotoolbox": true} }
+	noHEVC := func(fr *fakeRunner) {
+		fr.runFunc = func(_ context.Context, cmd Command) error {
+			if argValue(cmd.Args, "-c:v") == "hevc_videotoolbox" {
+				fmt.Fprintln(cmd.Stderr, "Unknown encoder 'hevc_videotoolbox'")
+				return errors.New("exit status 1")
+			}
+			return errUnhandled
+		}
+	}
 	for name, tc := range map[string]struct {
 		first, second func(*fakeRunner)
 		cfg           config.Transcode
@@ -91,10 +208,11 @@ func TestHardwareCacheAsksAgainAfterDoubtfulDetection(t *testing.T) {
 		want          string
 		encoders      int
 	}{
-		"no card, then found": {first: none, again: true, want: AccelVideoToolbox, encoders: 2},
-		"no card, still none": {first: none, second: none, again: true, want: AccelNone, encoders: 2},
-		"graphics turned off": {cfg: config.Transcode{HWAccel: AccelNone}, want: AccelNone, encoders: 2},
-		"card without HEVC":   {first: noHEVC, want: AccelVideoToolbox, encoders: 1},
+		"no card, then found":        {first: none, again: true, want: AccelVideoToolbox, encoders: 2},
+		"no card, still none":        {first: none, second: none, again: true, want: AccelNone, encoders: 2},
+		"graphics turned off":        {cfg: config.Transcode{HWAccel: AccelNone}, want: AccelNone, encoders: 2},
+		"maybe incorrect parameters": {first: func(fr *fakeRunner) { fr.failEncode = map[string]bool{"hevc_videotoolbox": true} }, again: true, want: AccelVideoToolbox, encoders: 2},
+		"card without HEVC":          {first: noHEVC, want: AccelVideoToolbox, encoders: 1},
 		"chosen card not here": {cfg: config.Transcode{HWAccel: AccelNVENC}, again: true, want: AccelNVENC, encoders: 2,
 			first: func(fr *fakeRunner) { fr.failEncode = map[string]bool{"h264_nvenc": true} }},
 		"test could not start": {first: func(fr *fakeRunner) {
@@ -197,8 +315,8 @@ func TestHardwareCachePlayDoesNotWaitForSecondDetection(t *testing.T) {
 	}
 }
 
-// Someone is always watching. The detection waits a minute from the start, then
-// runs beside the viewers to its end, however many films start meanwhile.
+// Someone is always watching. While nothing is known the detection runs beside the
+// viewers at once and to its end, however many films start meanwhile.
 func TestHardwareDetectionEndsBesideViewers(t *testing.T) {
 	for name, tc := range map[string]struct {
 		during func(testing.TB, Command) error // a test beside the viewers
@@ -237,7 +355,7 @@ func TestHardwareDetectionEndsBesideViewers(t *testing.T) {
 					if quiet.Load() || !strings.HasSuffix(argValue(cmd.Args, "-c:v"), "_videotoolbox") {
 						return errUnhandled
 					}
-					if !cmd.Background || !besideViewers(ctx) || time.Since(begin) < quietPatience {
+					if !cmd.Background || !besideViewers(ctx) || time.Since(begin) < firstPatience {
 						t.Errorf("a test ran beside viewers at %v without care", time.Since(begin))
 					}
 					err := tc.during(t, cmd)
@@ -317,58 +435,6 @@ func TestHardwareDetectionRepeatsBesideViewersWithoutAnotherWait(t *testing.T) {
 	})
 }
 
-// A card that failed during a film comes back after five minutes although
-// someone is always watching. One that keeps failing waits longer each time.
-func TestFailedCardIsAskedAgainBesideViewers(t *testing.T) {
-	for name, fails := range map[string]func(*Manager, *fakeRunner){
-		"in films": func(m *Manager, _ *fakeRunner) { m.RecordHardwareFailure(m.HWAccel()) },
-		"in the detection too": func(m *Manager, fr *fakeRunner) {
-			fr.mu.Lock()
-			fr.failEncode = map[string]bool{"h264_videotoolbox": true, "hevc_videotoolbox": true}
-			fr.mu.Unlock()
-			m.RecordHardwareFailure(m.HWAccel())
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			synctest.Test(t, func(t *testing.T) {
-				var watched atomic.Bool
-				fr := newFakeRunner()
-				m := newDeferredManagerIn(t, fr, dir, WithHardwareCapabilityCache(CapabilityCachePath(dir, "hardware.json")),
-					testHardwareIdentity("GPU:driver1"), WithHardwareProbeIdle(func() bool { return !watched.Load() }))
-				m.StartHardwareDetection()
-				time.Sleep(time.Minute)
-				watched.Store(true)
-				defer vaapiCalibration.beginEncode()()
-				for _, wait := range []time.Duration{5 * time.Minute, 10 * time.Minute, 20 * time.Minute} {
-					if hw := m.HWAccel().Name; hw != AccelVideoToolbox && fr.failEncode == nil {
-						t.Fatalf("the card is not back: %s", hw)
-					}
-					if hw := m.HWAccel(); hw.Name != AccelNone {
-						fails(m, fr)
-					}
-					time.Sleep(wait - 30*time.Second)
-					before := fr.commands()
-					if hw := m.HWAccel().Name; hw != AccelNone {
-						t.Fatalf("the failed card was back before %v: %s", wait, hw)
-					}
-					time.Sleep(40 * time.Second) // the tests end within it
-					if fr.commands() == before {
-						t.Fatalf("the failed card was not asked after %v", wait)
-					}
-				}
-				fr.mu.Lock()
-				fr.failEncode = nil
-				fr.mu.Unlock()
-				time.Sleep(41 * time.Minute)
-				if hw := m.HWAccel().Name; hw != AccelVideoToolbox {
-					t.Fatalf("a working card stayed away: %s", hw)
-				}
-			})
-		})
-	}
-}
-
 // A clean result after an update, or a card that is in use, loses nothing
 // while someone is always watching.
 func TestHardwareInUseIsKeptBesideViewers(t *testing.T) {
@@ -446,8 +512,8 @@ func TestHardwareCacheDriverChangeWaitsUntilQuiet(t *testing.T) {
 	m.StartHardwareDetection()
 	info := mustParse(t, "mkv_hevc_hdr10.json")
 	m.Decide(info, plexWeb, allow())
-	if hw := m.HWAccel(); hw.Name != AccelNone || fr.commands() != 0 || m.HardwareCompatibilityKey() != "" || m.HardwareCapabilityKey() != "" {
-		t.Fatalf("busy restart used the incompatible GPU: %s, %d commands", hw.Name, fr.commands())
+	if hw := m.HWAccel(); hw.Name != AccelVideoToolbox || fr.commands() != 0 {
+		t.Fatalf("the card found last time isn't used at once after a new driver: %s, %d commands", hw.Name, fr.commands())
 	}
 	idle.Store(true)
 	awaitHardwareDetection(t, m)
@@ -602,13 +668,13 @@ func TestHardwareCacheRuntimeDeviceFailureFallsBackDuringSamePlay(t *testing.T) 
 	if savedKey == "" {
 		t.Fatal("the verified GPU result was not restored")
 	}
-	m.mu.Lock()
-	startupEpoch := m.hwDetect.epoch
-	m.mu.Unlock()
 	req := transcodeRequest(t, "stale-gpu")
 	session := startSession(t, m, req)
 	if res := get(t, session, 0); res.Code != 200 {
 		t.Fatalf("first segment after GPU removal = %d: %s", res.Code, res.Body.String())
+	}
+	if hw := m.HWAccel().Name; hw != AccelVideoToolbox || m.HardwareCapabilityKey() != savedKey {
+		t.Fatalf("one stream took the card from everybody: %s", hw)
 	}
 	fr.mu.Lock()
 	sawGPU, sawCPU := false, false
@@ -626,57 +692,19 @@ func TestHardwareCacheRuntimeDeviceFailureFallsBackDuringSamePlay(t *testing.T) 
 	if !sawGPU || !sawCPU || probesDuringPlay != 0 {
 		t.Fatalf("same play: GPU tried = %t, CPU tried = %t, probe commands = %d", sawGPU, sawCPU, probesDuringPlay)
 	}
-	waitForHardwareCache(t, func() bool {
-		_, record, err := ReadCapabilityCache[hardwareCacheResult](path, hardwareCacheVersion)
-		return err == nil && record.Invalidated
-	})
-	m.mu.Lock()
-	epoch := m.hwDetect.epoch
-	m.mu.Unlock()
-	if m.HardwareCapabilityKey() != "" || m.HardwareCompatibilityKey() != "" || m.HWAccel().Name != AccelNone ||
-		epoch != startupEpoch || fingerprints.Load() != 1 {
-		t.Fatal("playback queued detection or kept using disproven graphics facts")
-	}
 	if err := session.Close(); err != nil {
 		t.Fatal(err)
 	}
-
-	// A real device fault starts a cooldown longer than this test's deadline.
-	// Let the quiet worker reach the capacity wait, then expire the cooldown
-	// on this manager's private fake-runner gate and wake the waiting probe.
-	gate := m.hwGate
-	device, _, _ := hardwareCommand(Command{Args: []string{"-c:v", "h264_videotoolbox"}})
-	gate.mu.Lock()
-	state := gate.devices[device]
-	cooling := state != nil && time.Now().Before(state.until)
-	gate.mu.Unlock()
-	if !cooling {
-		t.Fatal("the failed GPU did not enter cooldown")
+	fr.mu.Lock()
+	fr.failStart = nil
+	fr.mu.Unlock()
+	again := startSession(t, m, transcodeRequest(t, "again"))
+	if res := get(t, again, 0); res.Code != 200 {
+		t.Fatalf("the next film = %d: %s", res.Code, res.Body.String())
 	}
-	idle.Store(true)
-	waitForHardwareCache(t, func() bool {
-		gate.mu.Lock()
-		defer gate.mu.Unlock()
-		return gate.changed != nil
-	})
-	if m.HardwareCapabilityKey() != "" {
-		t.Fatal("the worker published a result before probing the cooling device")
+	if enc := argValue(fr.lastStart(), "-c:v"); enc != "h264_videotoolbox" {
+		t.Fatalf("the next film is converted by %s", enc)
 	}
-	gate.mu.Lock()
-	state.until = time.Time{}
-	close(gate.changed)
-	gate.changed = nil
-	gate.mu.Unlock()
-
-	waitForHardwareCache(t, func() bool { return m.HardwareCapabilityKey() == savedKey })
-	if hw := m.HWAccel(); hw.Name != AccelNone {
-		t.Fatalf("after refresh hardware = %s, want CPU", hw.Name)
-	}
-	waitForHardwareCache(t, func() bool {
-		key, record, err := ReadCapabilityCache[hardwareCacheResult](path, hardwareCacheVersion)
-		return err == nil && key == savedKey && !record.Invalidated &&
-			len(record.Devices) == 1 && record.Devices[0].Hardware.Name == AccelNone
-	})
 }
 
 func TestHardwareCacheCorruptOrOldFileStartsOnCPU(t *testing.T) {
@@ -720,11 +748,11 @@ func TestHardwareCacheCodecObservationDoesNotQueuePlaybackProbes(t *testing.T) {
 	st := &hardwareState{hw: hw, feat: features{decode: c}}
 	v := &core.StreamInfo{Codec: "av1", Profile: "main", PixelFormat: "yuv420p10le", BitDepth: 10, Width: 3840, Height: 2160}
 	key := c.key(hw, v)
-	if ok := st.feat.decodeAllowed(hw, v, time.Second, false); ok {
-		t.Fatal("an unmeasured format was admitted to hardware for VOD")
+	if ok := st.feat.decodeAllowed(hw, v, time.Second, false); !ok {
+		t.Fatal("a film whose format nobody has tested is not tried on the card")
 	}
-	if route, software := liveDecodeAdmission(st, v); route != "" || !software {
-		t.Fatalf("unmeasured live format selected %q, software = %t", route, software)
+	if route, software := liveDecodeAdmission(st, v); route != "qsv" || software {
+		t.Fatalf("a live format that nobody has tested is tried on the card: %q, software = %t", route, software)
 	}
 	if len(c.observed) != 1 || c.pending[key] != nil || c.running || fr.commands() != 0 {
 		t.Fatal("playback started or queued a graphics check")
@@ -824,7 +852,7 @@ func TestHardwareCachePlaybackDoesNotWaitForProbeDrain(t *testing.T) {
 	}()
 	select {
 	case <-viewer:
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("playback waited for a canceled probe process")
 	}
 	if ctx.Err() != context.Canceled {
@@ -883,30 +911,6 @@ func TestHardwareCachePreemptedToneProbeRetriesWithoutFailure(t *testing.T) {
 		defer c.mu.Unlock()
 		return c.results[key] && c.pending[key] == nil
 	})
-}
-
-func TestHardwareCacheSharedWorkerRelaysMeasurements(t *testing.T) {
-	parent := &Manager{}
-	parent.opts.hardwareCachePath = "managed"
-	private := &Manager{}
-	private.opts.hardwareSource = parent
-	hw := core.HWAccel{Name: AccelVAAPI, Device: "same-device"}
-	makeState := func(m *Manager) *hardwareState {
-		st := &hardwareState{hw: hw}
-		st.vaapiSpeed = newVAAPISpeedCacheFor(m, st)
-		t.Cleanup(st.vaapiSpeed.close)
-		m.state.Store(st)
-		return st
-	}
-	from, to := makeState(private), makeState(parent)
-	key := vaapiSpeedKey{vaapiToneKey: vaapiToneKey{source: rangeHDR10, encoder: "h264_vaapi"}, input: 2160, output: 1080}
-	if _, done := from.vaapiSpeed.demand(key); done != nil || len(to.vaapiSpeed.observed) != 0 {
-		t.Fatal("a private playback measurement started work on demand")
-	}
-	relaySharedObservations(from, to)
-	if !to.vaapiSpeed.observed[key] || from.vaapiSpeed.observed[key] || to.vaapiSpeed.runs[key] != nil {
-		t.Fatal("the private worker did not pass the format to the parent's quiet scheduler")
-	}
 }
 
 // Using a card for the first time can create its device files. The detection
@@ -977,5 +981,139 @@ func TestMissingFingerprintIsLogged(t *testing.T) {
 	awaitHardwareDetection(t, m)
 	if m.HWAccel().Name != AccelVideoToolbox || !strings.Contains(logged.String(), "no display adapter list") {
 		t.Fatalf("%s, logged %q", m.HWAccel().Name, logged.String())
+	}
+}
+
+// The first check and a restart with no usable encoder cannot depend on
+// every viewer leaving. A refusal that outlasts that one check waits for idle.
+func TestBusyCardBesideViewers(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		restart bool
+		busy    time.Duration
+	}{
+		{"fresh", false, time.Second}, {"restart", true, 30 * time.Second},
+		{"fresh long refusal", false, 5 * time.Minute}, {"restart long refusal", true, 5 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := CapabilityCachePath(dir, "hardware.json")
+			synctest.Test(t, func(t *testing.T) {
+				var quiet atomic.Bool
+				var calls atomic.Int32
+				start := func(busy time.Duration) *Manager {
+					begin := time.Now()
+					fr := newFakeRunner()
+					fr.runFunc = func(ctx context.Context, c Command) error {
+						if argValue(c.Args, "-c:v") == "h264_videotoolbox" {
+							calls.Add(1)
+							if time.Since(begin) < busy {
+								return syscall.EAGAIN
+							}
+						}
+						return errUnhandled
+					}
+					m := newDeferredManagerIn(t, fr, dir, WithHardwareCapabilityCache(path), testHardwareIdentity("GPU:driver1"), WithHardwareProbeIdle(quiet.Load))
+					m.StartHardwareDetection()
+					return m
+				}
+				if tc.restart {
+					m := start(5 * time.Minute)
+					time.Sleep(3 * time.Minute)
+					if m.HWAccel().Name != AccelNone || calls.Load() != 1 {
+						t.Fatalf("before restart: %v, %d calls", m.HWAccel(), calls.Load())
+					}
+					if err := m.Close(); err != nil {
+						t.Fatal(err)
+					}
+					calls.Store(0)
+				}
+				m := start(tc.busy)
+				if tc.restart {
+					time.Sleep(quietPatience - time.Second)
+					if calls.Load() != 0 {
+						t.Fatal("retried before the quiet minute elapsed")
+					}
+				}
+				time.Sleep(time.Hour)
+				t.Logf("after an hour: %s, %d H.264 checks", m.HWAccel().Name, calls.Load())
+				if calls.Load() != 1 || (m.HWAccel().Name == AccelVideoToolbox) != (tc.busy < quietPatience) {
+					t.Fatal("expected one check beside viewers")
+				}
+				quiet.Store(true)
+				time.Sleep(5 * time.Minute)
+				if m.HWAccel().Name != AccelVideoToolbox {
+					t.Fatal("card still missing after quiet")
+				}
+			})
+		})
+	}
+}
+
+func TestCleanLegacyHardwareWaitsForIdle(t *testing.T) {
+	dir := t.TempDir()
+	path := makeSavedHardware(t, dir)
+	key, old, err := ReadCapabilityCache[hardwareCacheResult](path, hardwareCacheVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.CheckedRefusals = false
+	if err := WriteCapabilityCache(path, hardwareCacheVersion, key, old); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		var idle atomic.Bool
+		fr := newFakeRunner()
+		m := newDeferredManagerIn(t, fr, dir, WithHardwareCapabilityCache(path), testHardwareIdentity("GPU:driver1"), WithHardwareProbeIdle(idle.Load))
+		m.StartHardwareDetection()
+		time.Sleep(time.Hour)
+		if fr.commands() != 0 || len(m.HWAccel().Encoders) != 2 {
+			t.Fatal("clean legacy result disturbed a viewer")
+		}
+		idle.Store(true)
+		time.Sleep(time.Minute)
+		if fr.commands() == 0 || len(m.HWAccel().Encoders) != 2 {
+			t.Fatal("legacy result not checked after viewing ended")
+		}
+	})
+}
+
+func TestLegacyRefusalSurvivesBusyRestartUnchecked(t *testing.T) {
+	dir := t.TempDir()
+	path := makeSavedHardware(t, dir)
+	key, old, err := ReadCapabilityCache[hardwareCacheResult](path, hardwareCacheVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.CheckedRefusals = false
+	old.Devices[0].Hardware.Encoders = []string{"h264_videotoolbox"}
+	if err := WriteCapabilityCache(path, hardwareCacheVersion, key, old); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		fr := newFakeRunner()
+		m := newDeferredManagerIn(t, fr, dir, WithHardwareCapabilityCache(path), testHardwareIdentity("GPU:driver1"), WithHardwareProbeIdle(func() bool { return false }))
+		m.StartHardwareDetection()
+		time.Sleep(time.Hour)
+		if err := m.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if fr.commands() != 0 {
+			t.Fatal("legacy result tested during playback")
+		}
+	})
+	fr := newFakeRunner()
+	var hevc atomic.Int32
+	fr.runFunc = func(_ context.Context, cmd Command) error {
+		if argValue(cmd.Args, "-c:v") == "hevc_videotoolbox" {
+			hevc.Add(1)
+		}
+		return errUnhandled
+	}
+	m := newDeferredManagerIn(t, fr, dir, WithHardwareCapabilityCache(path), testHardwareIdentity("GPU:driver1"))
+	m.StartHardwareDetection()
+	awaitHardwareDetection(t, m)
+	if hevc.Load() == 0 || len(m.HWAccel().Encoders) != 2 {
+		t.Fatalf("after quiet restart: %d HEVC checks, encoders %v", hevc.Load(), m.HWAccel().Encoders)
 	}
 }

@@ -119,12 +119,14 @@ var upgradeRowWorkAllowed = map[store.Dialect]map[string]string{
 		"auth/18 auth_removed_plex_tokens":                  "a Plex sign-in that was removed",
 		"keep/3 keep_jobs":                                  "a job of a kept title",
 		"keep/3 keep_jobs_due":                              "a job of a kept title (its index)",
+		"keep/5 keep_routes":                                "a copy of a kept title",
+		"keep/8 keep_jobs":                                  "a job of a kept title",
 	},
 	store.Postgres: {
 		"auth/18 auth_removed_plex_tokens": "a Plex sign-in that was removed",
 		"keep/3 keep_jobs":                 "a job of a kept title",
-		// PostgreSQL tests a new foreign key against no row where the column begins empty.
-		"keep/57 keep_titles": "a kept title, of which it reads none",
+		"keep/5 keep_routes":               "a copy of a kept title",
+		"keep/8 keep_jobs":                 "a job of a kept title",
 	},
 }
 
@@ -137,9 +139,8 @@ var upgradeCodedReviewed = map[store.Dialect]map[string]string{
 		"arr_library_sources/1":             "reads the Arr connections and the libraries they fill",
 		"catalog_child_rating_projection/2": "drops and creates triggers",
 		"catalog_child_rating_projection/3": "creates an empty queue table, and drops and creates triggers",
-		"catalog_search_rank/1":             "reads catalog_search_postings' columns and adds one with a constant default",
-		"catalog_stored_search_lexicon/2":   "creates triggers",
 		"catalog_write_projections/7":       "creates three empty queue tables, and drops and creates triggers",
+		"keep/9":                            "asks whether a table of Keep has a row, which it could not before Keep can be switched on, and makes them all anew; if one has, it adds columns and drops indexes",
 		"localmedia_mixed/5":                "creates an empty queue table, and drops and creates triggers",
 		"localmedia_plex_parts/2":           "replaces a view",
 		"localmedia_plex_parts/4":           "creates an empty queue table, reads whether one trigger exists (sqlite_schema), and drops and creates two triggers",
@@ -148,16 +149,14 @@ var upgradeCodedReviewed = map[store.Dialect]map[string]string{
 		"viewer_policy/16":                  "drops triggers",
 	},
 	store.Postgres: {
-		"arr_library_sources/1":           "reads the Arr connections and the libraries they fill",
-		"catalog_short_literal/5":         "replaces two functions, reads no rows: ether_literal_prefix_grams_chars is the old body renamed, and ether_literal_prefix_grams gains an ASCII path with the same lexemes, so its GIN indexes stay valid (catalog TestShortLiteralGramsMatchOldBody)",
-		"catalog_stored_search_lexicon/1": "creates the search tables, their functions and their triggers",
-		"catalog_stored_search_lexicon/3": "replaces functions and triggers, and creates two empty tables",
-		"catalog_stored_search_lexicon/4": "sets an option on two functions",
-		"localmedia_plex_parts/2":         "replaces a view",
-		"localmedia_plex_parts/3":         "reads whether one trigger function exists (to_regprocedure), and replaces it",
-		"pluginitems/86":                  "adds a column with a constant default and empties a table this upgrade created",
-		"pluginitems/88":                  "adds a column to plugin_kinds",
-		"viewer_policy/16":                "drops triggers",
+		"arr_library_sources/1":   "reads the Arr connections and the libraries they fill",
+		"catalog_short_literal/5": "replaces two functions, reads no rows: ether_literal_prefix_grams_chars is the old body renamed, and ether_literal_prefix_grams gains an ASCII path with the same lexemes, so its GIN indexes stay valid (catalog TestShortLiteralGramsMatchOldBody)",
+		"keep/9":                  "asks whether a table of Keep has a row, which it could not before Keep can be switched on, and makes them all anew; if one has, it adds columns and drops indexes",
+		"localmedia_plex_parts/2": "replaces a view",
+		"localmedia_plex_parts/3": "reads whether one trigger function exists (to_regprocedure), and replaces it",
+		"plugin_ref_collation/1":  "reads the catalogue of PostgreSQL alone (columns, triggers and their functions), and replaces the functions of the plugin tables that look an item up in another collation",
+		"pluginitems/88":          "adds a column to plugin_kinds",
+		"viewer_policy/16":        "drops triggers",
 	},
 }
 
@@ -285,6 +284,100 @@ func TestOnlineBackfillChunksAreBounded(t *testing.T) {
 	}
 }
 
+// The statistics of a library that grew are of several days: an index built lately was
+// counted lately, and an old one says the table is small. No step may choose its way by
+// them. One that did read all of an old index for each eight of 3.9 million titles.
+func TestOnlineUpgradeReadsTheSameWithOldStatistics(t *testing.T) {
+	work := func(old bool) map[string]store.SQLiteStatementWork {
+		t.Helper()
+		ctx := t.Context()
+		dir := beta7Library(t, 2)
+		path := filepath.Join(dir, "ether.db")
+		defer store.AccountSQLiteWork(path)()
+		db := openAsServer(t, dir)
+		defer db.Close()
+		if old {
+			ageStatistics(t, db)
+		}
+		before := statementShapes(store.SQLiteWork(path))
+		if err := store.FinishOnlineUpgrade(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		after := statementShapes(store.SQLiteWork(path))
+		for shape, cost := range before {
+			total := after[shape]
+			total.Runs, total.Pages = total.Runs-cost.Runs, total.Pages-cost.Pages
+			after[shape] = total
+		}
+		return after
+	}
+	// Chunks are cut by how long they take, so there are not as many each time, and each
+	// costs its way down the trees.
+	const chunk, slack = 24, 512
+	more := workGrowth(work(false), work(true), func(now, old store.SQLiteStatementWork) bool {
+		return old.Pages > 2*now.Pages+chunk*int64(old.Runs)+slack
+	})
+	if len(more) != 0 {
+		t.Errorf("%d statements read more because the statistics are old:\n%s", len(more), strings.Join(more, "\n"))
+	}
+}
+
+// ageStatistics makes three of four indexes say that they were analysed when their table
+// was a small part of what it is.
+func ageStatistics(t *testing.T, db *sql.DB) {
+	t.Helper()
+	ctx := t.Context()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	rows, err := conn.QueryContext(ctx, `SELECT s.rowid,s.stat FROM sqlite_stat1 s JOIN pragma_index_list(s.tbl) i ON i.name=s.idx
+ WHERE i.partial=0 AND i.origin='c' AND CAST(s.stat AS INTEGER)>100 ORDER BY s.tbl,i.seq DESC`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type entry struct {
+		id   int64
+		stat string
+	}
+	var aged []entry
+	for rows.Next() {
+		var id int64
+		var stat string
+		if err := rows.Scan(&id, &stat); err != nil {
+			t.Fatal(err)
+		}
+		words := strings.Fields(stat)
+		for i, word := range words {
+			if n, err := strconv.Atoi(word); err == nil {
+				words[i] = strconv.Itoa(max(n/28, 1))
+			}
+		}
+		aged = append(aged, entry{id, strings.Join(words, " ")})
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil || len(aged) == 0 {
+		t.Fatalf("no statistics to age: %v", err)
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := conn.ExecContext(ctx, query, args...); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	for i, old := range aged {
+		if i%4 != 0 {
+			exec(`DELETE FROM sqlite_stat4 WHERE idx=(SELECT idx FROM sqlite_stat1 WHERE rowid=?)`, old.id)
+			exec(`UPDATE sqlite_stat1 SET stat=? WHERE rowid=?`, old.stat, old.id)
+		}
+	}
+	// This connection loads them now, the others with the change of the schema.
+	exec(`ANALYZE sqlite_schema`)
+	exec(`CREATE VIEW aged_statistics AS SELECT 1`)
+	exec(`DROP VIEW aged_statistics`)
+}
+
 func TestOnlineUpgradeMatchesOfflineUpgrade(t *testing.T) {
 	onlineUpgradeMatchesOffline(t, false)
 }
@@ -342,6 +435,9 @@ func onlineUpgradeMatchesOffline(t *testing.T, swapped bool) {
 	}
 
 	onlineSchema, offlineSchema := upgradedSchema(t, online), upgradedSchema(t, offline)
+	if swapped {
+		forgetGoneWithTheirTable(onlineSchema, offlineSchema)
+	}
 	for _, name := range sortedKeys(offlineSchema) {
 		if got, ok := onlineSchema[name]; !ok {
 			t.Errorf("the online upgrade did not create %s", name)
@@ -359,17 +455,12 @@ func onlineUpgradeMatchesOffline(t *testing.T, swapped bool) {
 	// upgrades must build the same rows.
 	onlineRows, offlineRows := tableContents(t, online), tableContents(t, offline)
 	for table, filled := range map[string]bool{
-		"catalog_search_postings":          true,
-		"catalog_search_frequency":         true,
-		"catalog_search_spellings":         false,
-		"catalog_search_franchise_members": false,
-		"plugin_shelf_item_count":          true,
-		"plugin_shelf_number_prefix_count": true,
-		"plugin_projected_text_facts":      true,
-		"plugin_title_genres":              false,
-		"livetv_airing_channels":           true,
-		"livetv_airings":                   true,
-		"livetv_catchup_ratings":           true,
+		"plugin_shelf_item_count":     true,
+		"plugin_projected_text_facts": true,
+		"plugin_title_genres":         false,
+		"livetv_airing_channels":      true,
+		"livetv_airings":              true,
+		"livetv_catchup_ratings":      true,
 	} {
 		if filled && offlineRows[table] == "" {
 			t.Errorf("the fixture gives %s nothing to build", table)
@@ -1017,9 +1108,57 @@ func alterActions(change string) []string {
 var statementNumbers = regexp.MustCompile(`\d+`)
 
 // statementShape is a statement without what differs between two runs of
-// the same code: its layout and the numbers written into it.
+// the same code: its layout, the numbers written into it and how many rows
+// it names, since a chunk is cut by how long the last one took. For the same
+// reason the first and the last piece of a table are the same as the others.
 func statementShape(query string) string {
-	return statementNumbers.ReplaceAllString(strings.Join(strings.Fields(query), " "), "0")
+	shape := oneRowOfEach(statementNumbers.ReplaceAllString(strings.Join(strings.Fields(query), " "), "0"))
+	return pieceStart.ReplaceAllString(pieceEnd.ReplaceAllString(shape, ""), "0=0")
+}
+
+// Where a piece of a table starts and ends, as the chunks of an upgrade write it.
+var (
+	pieceStart = regexp.MustCompile(`\([\w.,"]+\)>\(\?\)`)
+	pieceEnd   = regexp.MustCompile(` AND \([\w.,"]+\)<=\(\?\)`)
+)
+
+// oneRowOfEach leaves one of the equal groups in brackets, or of the equal
+// placeholders, that follow each other with a comma between them.
+func oneRowOfEach(query string) string {
+	var out strings.Builder
+	for at := 0; at < len(query); {
+		end := at + 1
+		if query[at] == '(' {
+			for depth := 1; end < len(query) && depth > 0; end++ {
+				switch query[end] {
+				case '(':
+					depth++
+				case ')':
+					depth--
+				}
+			}
+		} else if query[at] != '?' {
+			out.WriteByte(query[at])
+			at = end
+			continue
+		}
+		group, next := query[at:end], end
+		for {
+			rest, comma := strings.CutPrefix(query[next:], ",")
+			rest = strings.TrimPrefix(rest, " ")
+			if !comma || !strings.HasPrefix(rest, group) {
+				break
+			}
+			next = len(query) - len(rest) + len(group)
+		}
+		if group == "?" {
+			out.WriteString(group)
+		} else {
+			out.WriteString("(" + oneRowOfEach(group[1:]))
+		}
+		at = next
+	}
+	return out.String()
 }
 
 func statementShapes(work map[string]store.SQLiteStatementWork) map[string]store.SQLiteStatementWork {
@@ -1051,9 +1190,13 @@ func workFollowsSize(small, large store.SQLiteStatementWork) bool {
 // upgradeWorkGrowth lists the statements whose work followed the size of
 // the library, the largest growth first.
 func upgradeWorkGrowth(small, large map[string]store.SQLiteStatementWork) []string {
+	return workGrowth(small, large, workFollowsSize)
+}
+
+func workGrowth(small, large map[string]store.SQLiteStatementWork, follows func(small, large store.SQLiteStatementWork) bool) []string {
 	var grown []string
 	for shape, cost := range large {
-		if workFollowsSize(small[shape], cost) {
+		if follows(small[shape], cost) {
 			grown = append(grown, shape)
 		}
 	}
@@ -1081,6 +1224,17 @@ var schemaSpace = regexp.MustCompile(`\s+`)
 // statement is compared without its layout or its quoting: an index built
 // after listening is created from the migration's statement rewritten so
 // that it can run twice. SQLite's own statistics tables are left out.
+// forgetGoneWithTheirTable takes out of offline the indexes of the previous release that
+// stay in a table and are left out of a rebuilt one.
+func forgetGoneWithTheirTable(online, offline map[string]string) {
+	for name := range offline {
+		index, ok := strings.CutPrefix(name, "index ")
+		if _, there := online[name]; ok && !there && store.IndexGoesWithItsTable(index) {
+			delete(offline, name)
+		}
+	}
+}
+
 func upgradedSchema(t *testing.T, db *sql.DB) map[string]string {
 	t.Helper()
 	rows, err := db.Query(`SELECT type,name,tbl_name,COALESCE(sql,'') FROM sqlite_schema WHERE name NOT LIKE 'sqlite\_%' ESCAPE '\'`)

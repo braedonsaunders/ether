@@ -57,8 +57,8 @@ func (i *instance) defaultMediaSource(r *http.Request, viewer *frontend.Viewer, 
 	return source
 }
 
-// warmCachedDetail repeats warmDetail (or warmVersion) for a detail page
-// served from the browse cache. The handler marked the page only when its
+// warmCachedDetail repeats the page open and warmDetail (or warmVersion) for a
+// detail page served from the browse cache. The handler marked the page only when its
 // own conditions held (a movie or episode, not a book), and the cache key
 // covers the URL, credentials and device, so the same warm-up runs again.
 func (i *instance) warmCachedDetail(r *http.Request, w detailWarm) {
@@ -66,7 +66,10 @@ func (i *instance) warmCachedDetail(r *http.Request, w detailWarm) {
 	if err != nil || v == nil {
 		return
 	}
-	i.startDetailWarm(r, v, w)
+	i.host.OpenPage(v.ID, device(r).ID, w.item)
+	if !w.pageOnly {
+		i.startDetailWarm(r, v, w)
+	}
 }
 
 func (i *instance) startDetailWarm(r *http.Request, viewer *frontend.Viewer, w detailWarm) {
@@ -83,13 +86,13 @@ func (i *instance) startDetailWarm(r *http.Request, viewer *frontend.Viewer, w d
 			i.warmVersion(req.WithContext(ctx), viewer, w.item, w.version, w.release)
 			return
 		}
-		i.warmDetail(req.WithContext(ctx), viewer, w.item)
+		i.warmDetail(req.WithContext(ctx), viewer, w)
 	})
 }
 
 // warmDetail starts the broker's detail-page warm-up for a playable item.
 // The broker prefers this device's most recent playback declaration.
-func (i *instance) warmDetail(r *http.Request, viewer *frontend.Viewer, key frontend.RatingKey) {
+func (i *instance) warmDetail(r *http.Request, viewer *frontend.Viewer, w detailWarm) {
 	warmer, ok := i.host.Sessions.(frontend.DetailWarmer)
 	if !ok || i.host.Capabilities == nil || viewer == nil {
 		return
@@ -100,8 +103,11 @@ func (i *instance) warmDetail(r *http.Request, viewer *frontend.Viewer, key fron
 		return
 	}
 	warmer.WarmDetail(i.identityContext(r), frontend.PlanRequest{
-		Viewer: viewer, Device: dev, Protocol: i.protocol, Item: key, Caps: capability.Client,
-		Intent: frontend.PlayIntent{ReadTracks: r.Method == http.MethodGet && fieldSet(r)["mediasources"]},
+		Viewer: viewer, Device: dev, Protocol: i.protocol, Item: w.item, Caps: capability.Client,
+		// Emby can play without sending a device profile. Its page still
+		// shows the last copy even when it names no fields.
+		Intent: frontend.PlayIntent{ReadTracks: r.Method == http.MethodGet &&
+			(w.played || i.protocol == "jellyfin" && (fieldSet(r)["mediasources"] || caps.JellyfinPlayer(dev.Client)))},
 	})
 }
 

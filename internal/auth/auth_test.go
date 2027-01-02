@@ -435,6 +435,8 @@ func TestPlexTVValidator(t *testing.T) {
 			w.Write([]byte(`{"id":7,"username":"u"}`))
 		case "/api/v2/resources":
 			resources := map[string]string{
+				"before":     `[{"clientIdentifier":"other"},{"clientIdentifier":"MID","provides":"server","ownerId":42}]`,
+				"after":      `[{"clientIdentifier":"MID","provides":"server","ownerId":42},{}]`,
 				"shared":     `[{"clientIdentifier":"MID","provides":"server,player","ownerId":42}]`,
 				"owned":      `[{"clientIdentifier":"mid","provides":"server","owned":true}]`,
 				"client":     `[{"clientIdentifier":"mid","provides":"player","ownerId":42}]`,
@@ -462,6 +464,8 @@ func TestPlexTVValidator(t *testing.T) {
 		account int64
 		want    bool
 	}{
+		{"before", 7, true},
+		{"after", 7, true},
 		{"shared", 7, true},
 		{"owned", 42, true},
 		{"owned", 7, false},
@@ -501,6 +505,10 @@ func TestValidatedViewerRechecksAccess(t *testing.T) {
 	v.access["home-user"] = false
 	v.mu.Unlock()
 	c.add(11 * time.Minute)
+	if _, err := s.Authenticate(ctx, "home-user"); err != nil {
+		t.Fatalf("first omission interrupted playback: %v", err)
+	}
+	c.add(5 * time.Minute)
 	if _, err := s.Authenticate(ctx, "home-user"); !errors.Is(err, core.ErrUnauthorized) {
 		t.Fatalf("revoked validation: %v", err)
 	}

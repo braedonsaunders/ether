@@ -127,7 +127,11 @@ func (c *Catalog) flushDetails(batch []detailWrite) {
 		for i, w := range ws {
 			items[i] = w.item
 		}
-		err := c.upsertItems(ctx, items)
+		write := ctx
+		if len(ws) > 1 {
+			write = store.Splittable(ctx) // for a save: with half of the titles then
+		}
+		err := c.upsertItems(write, items)
 		if err != nil && len(ws) > 1 && ctx.Err() == nil {
 			// upsertTx has rolled back and released admission before
 			// this split. Never replay a partially committed group.
@@ -306,7 +310,7 @@ func (c *Catalog) upsertSeasonChunks(ctx context.Context, titles []core.Title, o
 	if len(titles) == 0 && publish != nil {
 		return write(ctx, nil, true)
 	}
-	return c.writePaced(ctx, len(titles), seasonWriteRows, nil, func(ctx context.Context, start, end int) error {
+	return c.writePaced(ctx, len(titles), c.seasonRows(), nil, nil, func(ctx context.Context, start, end int) error {
 		return write(ctx, titles[start:end], end == len(titles))
 	})
 }

@@ -2,11 +2,14 @@ package app
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
+	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
@@ -72,18 +75,6 @@ func (p ownerPlayback) activeSessions(ctx context.Context) []*core.PlaySession {
 	return out
 }
 
-// activeLocalSessions returns this node's actively playing sessions only.
-func (p ownerPlayback) activeLocalSessions() []*core.PlaySession {
-	all := p.localSessions()
-	out := make([]*core.PlaySession, 0, len(all))
-	for _, s := range all {
-		if core.SessionActiveStream(s) && !liveProgrammeSource(s) {
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
 // localSessions is this node's share of Sessions: in-memory snapshots only,
 // no cluster calls, excluding away sessions.
 func (p ownerPlayback) localSessions() []*core.PlaySession {
@@ -101,7 +92,7 @@ func (p ownerPlayback) localSessionsWhere(keep func(*core.PlaySession) bool) []*
 	backends := []core.Playback{p.Playback}
 	if p.app != nil {
 		if p.app.livetv != nil {
-			live = p.app.livetv.ViewingSessions()
+			live = p.app.livetv.DisplayedSessions()
 		}
 		if p.app.brokerPlayback != nil {
 			backends = append(backends, p.app.brokerPlayback)
@@ -241,6 +232,16 @@ func (p ownerPlayback) Session(ctx context.Context, id string) (*core.PlaySessio
 
 const ownerStopMessage = "The server owner has ended this stream."
 
+// A routed session can be addressed directly even after its registry
+// row disappears. The worker decides whether anything remains to stop.
+func (a *App) ownerStopTarget(id string) bool {
+	if livetv.SessionRoute(id) != "" && a.autoLiveRelay() {
+		return true
+	}
+	_, ok := (ownerPlayback{Playback: a.playback, app: a}).Session(context.Background(), id)
+	return ok
+}
+
 func (a *App) stopOwnerSession(id string) error {
 	return a.terminateSession(context.Background(), id, "owner", "owner_stopped", ownerStopMessage)
 }
@@ -261,50 +262,100 @@ func (a *App) terminateSession(ctx context.Context, id, actor, reason, message s
 		ctx = context.Background()
 	}
 	var viewerID int64
+	var node string
+	var live bool
 	if ps, ok := (ownerPlayback{Playback: a.playback, app: a}).Session(ctx, id); ok && ps != nil {
-		viewerID = ps.UserID
+		viewerID, node, live = ps.UserID, ps.Node, ps.LiveChannel != nil
 	}
+	// The broker keeps the original ID through takeover. Activity on
+	// the replacement reports the new source. Stop both by their own ID.
+	public := id
+	retired, err := a.stopOwnerLive(ctx, id, viewerID)
+	if err != nil {
+		return err
+	}
+	routed, current := a.routedPlay(id)
+	if retired != nil {
+		public, id = retired.id, retired.current
+		node = retired.worker
+	} else if routed != nil {
+		id = current
+	} else if routed = a.publicPlay(id); routed != nil {
+		public = routed.id
+	}
+	var brokerStopped bool
 	if a.frontends != nil {
-		a.frontends.noteOwnerStop(id, message)
+		a.frontends.noteOwnerStop(public, message)
 		if a.frontends.broker != nil {
-			a.frontends.broker.StopPlayback(ctx, id)
+			brokerStopped = a.frontends.broker.StopPlayback(ctx, public)
 		}
 	}
 	var stopErr error
-	stoppedLive := false
-	if a.liveTVRemote() {
+	handled := false
+	if !a.liveTVRemote() && a.liveSessionRemote(id) {
+		in := liveTVWorkRequest{ID: id}
+		if retired != nil {
+			_, stopErr = sendLiveTVWorker[any](ctx, a, "owner-stop", in)
+		} else {
+			_, stopErr = callLiveTVWorker[any](ctx, a, "owner-stop", in)
+		}
+		// The broker above can already have retired this exact source.
+		// If the answer was lost, verify on its owner. A failed check
+		// cannot establish that the viewer is gone.
+		if errors.Is(stopErr, core.ErrNotFound) {
+			if viewerID == 0 {
+				return nil
+			}
+			stopErr = nil
+		} else if errors.Is(stopErr, core.ErrNotAvailable) {
+			check, cancel := context.WithTimeout(ctx, 2*time.Second)
+			running, err := sendLiveTVWorker[bool](check, a, "running", in)
+			cancel()
+			switch {
+			case err != nil:
+				stopErr = fmt.Errorf("%w (could not confirm stop: %v)", stopErr, err)
+			case running:
+				stopErr = fmt.Errorf("%w (session still running)", stopErr)
+			default:
+				stopErr = nil
+			}
+		}
+		handled = true
+	} else if node != "" && a.cluster != nil && node != a.cluster.Self().ID && !a.liveTVRemote() {
+		// A locally opened channel has no route tag. Legacy film sources
+		// also live only on the full server named by the registry.
+		handled = true
+		if live || !brokerStopped {
+			stopErr = a.stopRegisteredSession(ctx, id, node, viewerID)
+			if brokerStopped && errors.Is(stopErr, core.ErrNotFound) {
+				stopErr = nil
+			}
+		}
+	} else if a.liveTVRemote() {
 		for _, s := range a.placedViewingSessions() {
 			if s.ID == id {
 				_, stopErr = callLiveTVWorker[any](ctx, a, "owner-stop", liveTVWorkRequest{ID: id})
-				stoppedLive = true
+				handled = true
 				break
 			}
 		}
 	}
-	if a.livetv != nil && !stoppedLive {
-		for _, s := range a.livetv.ViewingSessions() {
+	if a.livetv != nil && !handled {
+		for _, s := range a.livetv.DisplayedSessions() {
 			if s.ID == id {
 				stopErr = a.livetv.Stop(ctx, id, &core.User{IsOwner: true})
-				stoppedLive = true
+				handled = true
 				break
 			}
 		}
 	}
-	if !stoppedLive {
+	if !handled {
 		// Broker retirement can leave the source on the owner list. The named
 		// session still has to stop.
-		if a.brokerPlayback != nil {
-			a.brokerPlayback.Stop(id)
-		}
-		if a.spikeLibrary != nil {
-			a.spikeLibrary.Playback().Stop(id)
-		}
-		if a.playback != nil {
-			a.playback.Stop(id)
-		}
-		if a.transcoder != nil {
-			a.transcoder.Stop(id)
-		}
+		a.stopLocalSource(id)
+	}
+	if routed != nil && stopErr == nil {
+		a.forgetTune(routed)
 	}
 	a.publishEvent(
 		events.EventPlaybackSessionTerminated,
@@ -323,4 +374,58 @@ func (a *App) terminateSession(ctx context.Context, id, actor, reason, message s
 		}),
 	)
 	return stopErr
+}
+
+func (a *App) stopLocalSource(id string) {
+	if a.brokerPlayback != nil {
+		a.brokerPlayback.Stop(id)
+	}
+	if a.spikeLibrary != nil {
+		a.spikeLibrary.Playback().Stop(id)
+	}
+	if a.playback != nil {
+		a.playback.Stop(id)
+	}
+	if a.transcoder != nil {
+		a.transcoder.Stop(id)
+	}
+}
+
+func (a *App) stopRegisteredSession(ctx context.Context, id, node string, viewerID int64) error {
+	nodes, err := a.cluster.Nodes(ctx)
+	if err != nil {
+		return err
+	}
+	for _, n := range nodes {
+		if n.ID == node && liveRelayMember(n) && a.autoLiveRelay() {
+			_, err := callLiveTVWorker[any](ctx, a, "owner-stop", liveTVWorkRequest{ID: id, ViewerID: viewerID, target: &n})
+			return err
+		}
+	}
+	return fmt.Errorf("cannot reach session owner %s", node)
+}
+
+// Only stop an untagged source that appears in this server's own Activity
+// for the requested viewer. Never forward a private stop to a third server.
+func (a *App) stopLocalRegistered(ctx context.Context, id string, viewerID int64) error {
+	local := ownerPlayback{Playback: a.playback, app: a}
+	for _, ps := range local.localConsoleSessions() {
+		if ps.ID != id || ps.UserID != viewerID {
+			continue
+		}
+		if a.livetv.Running(id) {
+			return a.livetv.Stop(ctx, id, &core.User{ID: viewerID})
+		}
+		if a.frontends != nil && a.frontends.broker != nil {
+			a.frontends.broker.StopPlayback(ctx, id)
+		}
+		a.stopLocalSource(id)
+		for _, current := range local.localConsoleSessions() {
+			if current.ID == id {
+				return core.ErrNotAvailable
+			}
+		}
+		return nil
+	}
+	return core.ErrNotFound
 }

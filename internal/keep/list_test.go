@@ -295,44 +295,9 @@ func TestListFollowsEvidence(t *testing.T) {
 	w.exact("rebuilt")
 }
 
-// Until the first full read the list says it is being built; before its
-// table is recorded, writes go on without it.
-func TestListPending(t *testing.T) {
-	w := newReadyWorld(t)
-	nameTables(t, w.db)
-	ctx := t.Context()
-	w.s.IndexList(func() ListAccounts { return ListAccounts{Configured: w.configured()} })
-	must(w.db.ExecContext(ctx, `UPDATE schema_migrations SET version=925 WHERE component='keep' AND version=25`))
-	must(w.db.ExecContext(ctx, `ALTER TABLE keep_list RENAME TO later`))
-	w.account("p", "cred", "a")
-	w.readyFilm(1, "p", "a")
-	pending := func(when string) {
-		t.Helper()
-		if _, err := (Service{Store: w.s}).Query(ctx, Principal{Owner: true}, must(NewListQuery("", "", "", "", false)), 1, 10, w.evidence()); !errors.Is(err, ErrPending) {
-			t.Fatalf("%s: %v", when, err)
-		}
-	}
-	pending("before the upgrade")
-	m := w.mirror()
-	m.needFull.Store(true)
-	reloadOnce(t, m, w.s) // Play's record does not wait for the list
-	if err := m.list.read(ctx, w.s); !errors.Is(err, ErrPending) || m.Len() != 1 || !m.list.full {
-		t.Fatalf("a read before the upgrade: %v, %d Ready, reads again %v", err, m.Len(), m.list.full)
-	}
-	must(w.db.ExecContext(ctx, `ALTER TABLE later RENAME TO keep_list`))
-	must(w.db.ExecContext(ctx, `UPDATE schema_migrations SET version=25 WHERE component='keep' AND version=925`))
-	pending("before the first read")
-	check(t, m.list.read(ctx, w.s))
-	w.exact("built")
-	if l := w.query("", "", "", "", 1, 10); l.Total != 1 {
-		t.Fatalf("%+v", l)
-	}
-}
-
-// After an upgrade, and after a restore of a backup from before the list or
-// with it, the first full read makes every row right; until then the list
-// says that it is being built.
-func TestListUpgradeAndRestore(t *testing.T) {
+// At first, and after a restore of a backup, the first full read makes every row right;
+// until then the list says that it is being built.
+func TestListRestore(t *testing.T) {
 	ctx := t.Context()
 	accounts := func() ListAccounts { return ListAccounts{Configured: map[string]string{"p": "cred"}} }
 	open := func(db *sql.DB) *readyWorld {
@@ -353,8 +318,7 @@ func TestListUpgradeAndRestore(t *testing.T) {
 			t.Fatalf("%s: %+v", name, l)
 		}
 	}
-	old := must(openOlder(ctx, 23))
-	defer old.Close()
+	old := store.OpenTest(t)
 	w := open(old)
 	for n, job := range []Job{{Status: JobFailed, Outcome: JobExhausted}, {}} {
 		job.KeepID, job.Kind = must(w.s.Add(ctx, Keep{TitleKey: core.MovieKey(int64(n + 1))}, owner)).ID, JobAdd
@@ -377,18 +341,11 @@ func TestListUpgradeAndRestore(t *testing.T) {
 		}
 		complete(name, to)
 	}
-	restore("older backup", export(old))
-	if store.DialectOf(old) == store.Postgres {
-		old.SetMaxIdleConns(0) // drop the dump's prepared SELECT *
-		old.SetMaxIdleConns(2)
-	}
-	check(t, store.Migrate(ctx, old))
-	w = open(old)
 	if _, err := read(w); !errors.Is(err, ErrPending) {
-		t.Fatalf("upgraded, before the first read: %v", err)
+		t.Fatalf("before the first read: %v", err)
 	}
-	complete("upgraded", w)
-	restore("backup with the list", export(old))
+	complete("at first", w)
+	restore("backup", export(old))
 }
 
 // Every sort both ways, on both engines alike: unknown values are last

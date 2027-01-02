@@ -459,6 +459,33 @@ func TestStartCorrectionAlignsAgainstKnownReferenceSubtitle(t *testing.T) {
 	}
 }
 
+// The database can keep a title waiting. Whoever starts the film goes on, and whoever
+// opens its subtitle finds the correction under way.
+func TestACorrectionWaitsForItsTitleAlone(t *testing.T) {
+	dir := t.TempDir()
+	svc := New(Options{CacheDir: dir})
+	const id = "sidecar"
+	if err := os.WriteFile(filepath.Join(dir, id+".srt"), []byte(RenderSRT(synthCues(10, 2*time.Second, 0, 1))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	read, asked := make(chan struct{}), make(chan struct{})
+	svc.StartCorrectionOf(t.Context(), func(context.Context) *core.Title {
+		close(asked)
+		<-read
+		return &core.Title{Key: core.MovieKey(7)}
+	}, id, ReleaseAccess{Source: "local:rel", Release: "Film.2160p"})
+	key := id + "\x00" + SourceKey("local:rel")
+	svc.correctFlights.mu.Lock()
+	done := svc.correctFlights.m[key]
+	svc.correctFlights.mu.Unlock()
+	if done == nil {
+		t.Fatal("no correction is under way")
+	}
+	<-asked
+	close(read)
+	<-done
+}
+
 func TestCheapSpeechGateAndSpeechEnergyDefaults(t *testing.T) {
 	// 1. Remote HTTP sources are not cheap speech sources and must never hit URL for audio decode.
 	var httpHits atomic.Int32

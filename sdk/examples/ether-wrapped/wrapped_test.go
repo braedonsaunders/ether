@@ -12,6 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 	"github.com/braedonsaunders/ether/internal/viewspec"
+	"github.com/braedonsaunders/ether/sdk/examples/internal/exampletest"
 )
 
 type fixtureHost struct {
@@ -35,25 +36,14 @@ func (h fixtureHost) CatalogGet(_ context.Context, id string) (json.RawMessage, 
 	return json.RawMessage(`{"id":"1000000000000001","title":"Example","type":"movie","imdbId":"tt0000001","genres":["Drama"]}`), nil
 }
 func TestHostedPageAndList(t *testing.T) {
-	raw, e := os.ReadFile("manifest.json")
-	if e != nil {
-		t.Fatal(e)
-	}
-	m, e := plugins.ParseManifest(raw)
-	if e != nil {
-		t.Fatal(e)
-	}
-	js, e := os.ReadFile("dist/plugin.js")
-	if e != nil {
-		t.Fatal(e)
-	}
+	pkg := exampletest.Pack(t, ".")
 	history, e := os.ReadFile("tests/fixtures/history.json")
 	if e != nil {
 		t.Fatal(e)
 	}
 	eng := wasm.NewEngine(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer eng.Close()
-	rt, e := plugins.HostedRuntimeFactory(eng)(plugins.Installed{ID: m.ID, Manifest: m, Host: fixtureHost{history: history}, Files: func(p string) ([]byte, bool) { return js, p == "dist/plugin.js" }})
+	rt, e := plugins.HostedRuntimeFactory(eng)(exampletest.Installed(pkg, fixtureHost{history: history}))
 	if e != nil {
 		t.Fatal(e)
 	}

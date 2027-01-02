@@ -120,22 +120,17 @@ func TestQSVRateControlFailureKeepsGPUHealthy(t *testing.T) {
 	stderr := "[hevc_qsv @ 0x5] Invalid FrameType:0.\n[vost#0:0/hevc_qsv] Error submitting video frame to the encoder\n" +
 		"Error encoding a frame: Invalid data found when processing input\n"
 	qsv := runSpec{Accel: core.HWAccel{Name: AccelQSV, Device: "/dev/dri/renderD128"}, Decision: core.Decision{VideoCodec: "hevc"}}
-	if !looksLikeEncoderFailure(stderr, qsv) || !rateControlFailure(qsv, stderr) || !skipHardwareCooldown(qsv, stderr) {
+	if !looksLikeEncoderFailure(stderr, qsv) || !rateControlFailure(qsv, stderr) {
 		t.Fatal("QSV rate-control stop treated as a device fault")
 	}
-	m := &Manager{}
 	var f hardwareFailover
-	f.rejectEncoderFailure(m, qsv, nil, stderr, "hardware encoder failed")
-	if !f.failed[routeFor(qsv.Accel)] || len(m.hwFailed) != 0 {
-		t.Fatalf("session failover=%v manager health=%v", f.failed, m.hwFailed)
+	f.rejectEncoderFailure(qsv, nil, stderr, "hardware encoder failed")
+	if !f.failed[routeFor(qsv.Accel)] {
+		t.Fatalf("session failover=%v", f.failed)
 	}
 	device := "[hevc_qsv @ 0x5] Error submitting video frame to the encoder\nError encoding a frame: Input/output error\n"
-	if rateControlFailure(qsv, device) || skipHardwareCooldown(qsv, device) {
-		t.Fatal("a device error skipped the cooldown")
-	}
-	f.rejectEncoderFailure(m, qsv, nil, device, "hardware encoder failed")
-	if len(m.hwFailed) != 1 {
-		t.Fatalf("device fault not recorded: %v", m.hwFailed)
+	if rateControlFailure(qsv, device) {
+		t.Fatal("a device error treated as a rate-control stop")
 	}
 }
 

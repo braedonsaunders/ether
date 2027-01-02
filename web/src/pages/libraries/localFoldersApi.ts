@@ -27,19 +27,6 @@ export interface LocalFolderRoot {
   updatedAt?: string;
 }
 
-export interface LocalFolderHealth {
-  rootId: number;
-  libraryId: number;
-  path: string;
-  online: boolean;
-  offlineReason?: string;
-  lastScanStarted?: string;
-  lastScanFinished?: string;
-  fileCount: number;
-  needsLookCount: number;
-  unreadableCount: number;
-}
-
 export interface LocalPreviewCounts {
   movies: number;
   shows: number;
@@ -111,12 +98,6 @@ export const localFoldersApi = {
       { signal },
     ).then((r) => r.roots ?? []),
 
-  createRoot: (libraryId: number, path: string) =>
-    apiFetch<{ root: LocalFolderRoot }>("/local-folders/roots", {
-      method: "POST",
-      body: JSON.stringify({ libraryId, path }),
-    }).then((r) => r.root),
-
   editRoot: (id: number, path: string) =>
     apiFetch<{ root: LocalFolderRoot }>(`/local-folders/roots/${id}/edit`, {
       method: "POST",
@@ -146,12 +127,6 @@ export const localFoldersApi = {
       signal,
     }).then((r) => r.preview),
 
-  health: (libraryId: number, signal?: AbortSignal) =>
-    apiFetch<{ health: LocalFolderHealth[] }>(
-      `/local-folders/health?${new URLSearchParams({ libraryId: String(libraryId) })}`,
-      { signal },
-    ).then((r) => r.health ?? []),
-
   needsLook: (libraryId: number, limit = 100, signal?: AbortSignal, rootId?: number) =>
     apiFetch<{ items: NeedsLookItem[] }>(
       `/local-folders/needs-look?${new URLSearchParams({
@@ -166,11 +141,6 @@ export const localFoldersApi = {
     apiFetch<{ resolved: boolean }>(`/local-folders/needs-look/${fileId}`, {
       method: "POST",
       body: JSON.stringify(body),
-    }),
-
-  unmatch: (fileId: number) =>
-    apiFetch<{ unmatched: boolean }>(`/local-folders/files/${fileId}/unmatch`, {
-      method: "POST",
     }),
 
   personal: (

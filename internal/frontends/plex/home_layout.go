@@ -214,8 +214,11 @@ func homeContinueRequest(pr *Request, q url.Values) bool {
 	return directory == "" || q.Has("pinnedContentDirectoryID") || strings.Contains(directory, ",") || singlePinHomeClient(pr)
 }
 
+// movedHomeContinue reports whether Home shows Continue Watching as a row further down,
+// where the owner has put it. Apple TV keeps it at its own place at the top: as an ordinary
+// row it would show posters beside stills there, not the wide picture of each title.
 func (s *Server) movedHomeContinue(ctx context.Context, pr *Request) bool {
-	if plexSplitContinueTV(pr) || !designerHomeClient(pr) {
+	if plexSplitContinueTV(pr) || !designerHomeClient(pr) || rankedCoverArt(pr) {
 		return false
 	}
 	layout, ok := s.recommender().(frontend.HomeRowPositionReader)
@@ -282,6 +285,13 @@ func (s *Server) homeProgressSpecs(ctx context.Context, pr *Request, selected ma
 	return []hubSpec{cw, spec}
 }
 
+// noteContinueLost notes that Continue Watching has titles, but no row was painted of them.
+func noteContinueLost(pr *Request, progress []hubSpec, painted []model.Hub) {
+	if pr.continueLost != nil && len(progress) > 0 && len(progress[0].Items) > 0 && len(painted) > 0 && painted[0].HubIdentifier == "" {
+		pr.continueLost.Store(true)
+	}
+}
+
 // placeHomeOnDeck replaces the producer's On Deck with the rendered progress
 // row at the same position, unless Continue Watching already shows all its
 // items, also among others such as a half watched film.
@@ -332,6 +342,10 @@ func (s *Server) placeHomeOnDeck(ctx context.Context, pr *Request, hc frontend.H
 	return out, &ondeck
 }
 
+func homeSituation(hc frontend.HubContext) frontend.HomeSituation {
+	return frontend.HomeSituation{Device: hc.Device, Daypart: hc.Daypart, Weekend: hc.Weekend, Now: hc.Now, LibraryID: hc.SectionID, Product: hc.Product, Platform: hc.Platform, SessionID: hc.SessionID, ClientID: hc.ClientID}
+}
+
 // arrangeHomeRows reorders painted rows from facts captured at paint time.
 // A missing provider or a layout error leaves the original rows in place.
 // Empty and duplicate rows are dropped by the hubs handlers after this returns.
@@ -348,8 +362,7 @@ func (s *Server) arrangeHomeRows(ctx context.Context, pr *Request, hc frontend.H
 		}
 	}
 	if source, ok := s.recommender().(frontend.NeutralHomeLayoutSource); ok {
-		sit := frontend.HomeSituation{Device: hc.Device, Daypart: hc.Daypart, Weekend: hc.Weekend, Now: hc.Now, LibraryID: hc.SectionID, Product: hc.Product, Platform: hc.Platform, SessionID: hc.SessionID, ClientID: hc.ClientID}
-		ordered, err := source.FinalizeNeutralHome(ctx, pr.User, sit, section, neutral)
+		ordered, err := source.FinalizeNeutralHome(ctx, pr.User, homeSituation(hc), section, neutral)
 		if err != nil {
 			return rows
 		}
@@ -752,6 +765,11 @@ const (
 	wideShelfParam          = "etherWide"
 	cleanBackdropShelfParam = "etherClean"
 	wideCardImageParam      = "wideCard"
+	// wideDesignParam goes with wideCardImageParam: the version of the owner's
+	// design of the card. Without it the card is the plain one.
+	wideDesignParam = "wideDesign"
+	// wideArtParam goes with it too: which pictures of the card had arrived.
+	wideArtParam = "wideArt"
 )
 
 func (s *Server) wideCardOverlaysAvailable() bool {
@@ -759,7 +777,7 @@ func (s *Server) wideCardOverlaysAvailable() bool {
 	return d != nil && d.Overlays != nil
 }
 
-func appendWideCardParam(raw string) string {
+func appendWideCardParam(raw, design, art string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || !strings.HasPrefix(raw, "/library/metadata/") {
 		return raw
@@ -773,25 +791,32 @@ func appendWideCardParam(raw string) string {
 		return raw
 	}
 	q.Set(wideCardImageParam, "1")
+	if design != "" {
+		q.Set(wideDesignParam, design)
+	}
+	if art != "" {
+		q.Set(wideArtParam, art)
+	}
 	u.RawQuery = q.Encode()
 	return u.String()
 }
 
 // heroCardMetadata appends wideCard=1 to movie and show hero backdrop URLs
 // (Art and Image[type="background"]) while leaving portrait poster fields
-// (Thumb and Image[type="coverPoster"]) intact.
+// (Thumb and Image[type="coverPoster"]) intact. The owner's design is for
+// cards in rows; the big picture has only the title on it.
 func heroCardMetadata(items []model.Metadata) {
 	for i := range items {
 		m := &items[i]
 		if m.Type != "movie" && m.Type != "show" {
 			continue
 		}
-		m.Art = appendWideCardParam(m.Art)
+		m.Art = appendWideCardParam(m.Art, "", m.WideArtVersion)
 		if len(m.Image) > 0 {
 			images := slices.Clone(m.Image)
 			for j := range images {
 				if images[j].Type == "background" {
-					images[j].URL = appendWideCardParam(images[j].URL)
+					images[j].URL = appendWideCardParam(images[j].URL, "", m.WideArtVersion)
 				}
 			}
 			m.Image = images
@@ -807,14 +832,14 @@ func wideCardMetadata(items []model.Metadata) {
 		if m.Type != "movie" && m.Type != "show" {
 			continue
 		}
-		m.Thumb = appendWideCardParam(m.Thumb)
-		m.Art = appendWideCardParam(m.Art)
+		m.Thumb = appendWideCardParam(m.Thumb, m.WideCardVersion, m.WideArtVersion)
+		m.Art = appendWideCardParam(m.Art, m.WideCardVersion, m.WideArtVersion)
 		if len(m.Image) > 0 {
 			images := slices.Clone(m.Image)
 			for j := range images {
 				switch images[j].Type {
 				case "coverPoster", "background", "coverArt":
-					images[j].URL = appendWideCardParam(images[j].URL)
+					images[j].URL = appendWideCardParam(images[j].URL, m.WideCardVersion, m.WideArtVersion)
 				}
 			}
 			m.Image = images

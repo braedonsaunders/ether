@@ -9,22 +9,7 @@ import (
 	"maps"
 	"slices"
 	"time"
-
-	"github.com/braedonsaunders/ether/internal/store"
 )
-
-func init() {
-	// When a failed copy was confirmed as failed. One from before has no time:
-	// it failed long ago. And when the owner last confirmed an account's losses.
-	store.Register("keep", failedAtStep, `
-ALTER TABLE keep_routes ADD COLUMN failed_at BIGINT;
-ALTER TABLE keep_account_reads ADD COLUMN confirmed_at BIGINT NOT NULL DEFAULT 0;
-`)
-}
-
-// failedAtStep is the keep version that dates a failure. Before it no copy is
-// judged failed: many at once could not be told from old ones.
-const failedAtStep = 37
 
 // lossWindow is how long a loss or a failure counts for its account's outage
 // rule. An older one, and a failure without a time, is on neither side of it.

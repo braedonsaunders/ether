@@ -85,3 +85,12 @@ func TestScorecardSessionsForwardKindSource(t *testing.T) {
 		t.Fatalf("missing kind source runtime returned %v", err)
 	}
 }
+
+func TestScorecardStreamLimitCategory(t *testing.T) {
+	for _, cause := range []error{core.ErrStreamLimit, &core.ViewerStreamLimitError{Limit: 1, InUse: 1}, &core.ServerStreamLimitError{Limit: 1}} {
+		err := fmt.Errorf("private playback context: %w", cause)
+		if category := scorecardErrorCategory(err); category != "stream_limit" {
+			t.Errorf("%T category = %q", cause, category)
+		}
+	}
+}

@@ -133,8 +133,8 @@ func checkNoSort(t *testing.T, db *sql.DB, query string) {
 		if err := db.QueryRowContext(t.Context(), `SELECT current_schema()`).Scan(&schema); err != nil {
 			t.Fatal(err)
 		}
-		// GENERIC_PLAN takes $n without values, which only a plain
-		// simple-protocol query sends.
+		// EXPLAIN (GENERIC_PLAN) needs PostgreSQL 16. A prepared statement
+		// that is told to keep one plan has the same.
 		cfg, err := pgx.ParseConfig(os.Getenv(store.TestPostgresEnv))
 		if err != nil {
 			t.Fatal(err)
@@ -152,12 +152,19 @@ func checkNoSort(t *testing.T, db *sql.DB, query string) {
 		if _, err := conn.Exec(t.Context(), `SET enable_sort = off`); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := conn.Exec(t.Context(), `SET plan_cache_mode = force_generic_plan`); err != nil {
+			t.Fatal(err)
+		}
 		n := 0
 		numbered := regexp.MustCompile(`\?`).ReplaceAllStringFunc(query, func(string) string {
 			n++
 			return "$" + strconv.Itoa(n)
 		})
-		results, err := conn.PgConn().Exec(t.Context(), "EXPLAIN (GENERIC_PLAN) "+numbered).ReadAll()
+		execute := "EXECUTE latest_page"
+		if n > 0 {
+			execute += "(NULL" + strings.Repeat(",NULL", n-1) + ")"
+		}
+		results, err := conn.PgConn().Exec(t.Context(), "PREPARE latest_page AS "+numbered+"; EXPLAIN "+execute).ReadAll()
 		if err != nil {
 			t.Fatal(err)
 		}

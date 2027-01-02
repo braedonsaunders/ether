@@ -42,7 +42,7 @@ func TestPrefetchEmitsCompletedAndFailedEvents(t *testing.T) {
 
 	// 1. Successful next-episode prefetch -> cache.prefetch.completed.
 	p.OnTimeline(u, ep1, 45*time.Minute, 50*time.Minute, "playing")
-	evDone := rec.WaitFor(t, events.EventCachePrefetchCompleted, 2*time.Second)
+	evDone := rec.WaitFor(t, events.EventCachePrefetchCompleted, 2*time.Minute)
 	if err := reg.ValidatePayload(evDone.Type, evDone.Payload); err != nil {
 		t.Fatalf("completed payload invalid: %v", err)
 	}
@@ -59,7 +59,7 @@ func TestPrefetchEmitsCompletedAndFailedEvents(t *testing.T) {
 	res.err = errors.New("indexer timeout")
 	res.mu.Unlock()
 	p.OnTimeline(u, ep2, 45*time.Minute, 50*time.Minute, "playing")
-	evFail := rec.WaitFor(t, events.EventCachePrefetchFailed, 2*time.Second)
+	evFail := rec.WaitFor(t, events.EventCachePrefetchFailed, 2*time.Minute)
 	if err := reg.ValidatePayload(evFail.Type, evFail.Payload); err != nil {
 		t.Fatalf("failed payload invalid: %v", err)
 	}

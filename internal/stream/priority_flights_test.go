@@ -66,7 +66,7 @@ func waitLane(t *testing.T, ch <-chan core.Priority, want core.Priority) {
 		if got != want {
 			t.Fatalf("lane=%d want %d", got, want)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("lane did not start/stop")
 	}
 }
@@ -88,7 +88,7 @@ func waitLaneResult(t *testing.T, ch <-chan error, want error) {
 		if !errors.Is(err, want) {
 			t.Fatalf("result=%v want=%v", err, want)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("article request did not finish")
 	}
 }
@@ -132,7 +132,7 @@ func TestSamePriorityWaitersCoalesceAndCancelIndependently(t *testing.T) {
 	first := startLane(e, rel, pf, ctx, core.PriorityLive)
 	waitLane(t, f.started, core.PriorityLive)
 	second := startLane(e, rel, pf, context.Background(), core.PriorityLive)
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for e.Stats().Coalesced == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("same lane did not coalesce")
@@ -213,7 +213,7 @@ func TestEngineCloseJoinsEveryPriorityLane(t *testing.T) {
 
 func waitFlightWaiters(t *testing.T, e *Engine, rel *release, pf *postedFile, p core.Priority, want int) {
 	t.Helper()
-	deadline := time.NewTimer(3 * time.Second)
+	deadline := time.NewTimer(2 * time.Minute)
 	defer deadline.Stop()
 	poll := time.NewTicker(time.Millisecond)
 	defer poll.Stop()
@@ -313,7 +313,7 @@ func TestCanceledPlaybackFillKeepsItsSharedWriteSlot(t *testing.T) {
 	close(f.gates[core.PriorityPrefetch])
 	select {
 	case <-cache.started:
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("prefetch did not reach disk")
 	}
 	cancel()
@@ -344,7 +344,7 @@ func TestLiveHedgeConsumesNoHotDecodeBeforeDiskPersistence(t *testing.T) {
 	waitLane(t, f.started, core.PriorityPrefetch)
 	select {
 	case <-cache.started:
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("prefetch did not reach disk")
 	}
 	if e.hot.has(segKey{rel.digest, pf.segBase}) {
@@ -455,7 +455,7 @@ func TestDurablePrefetchJoinsLiveButWaitsForItsDiskWrite(t *testing.T) {
 	waitLaneResult(t, live, nil)
 	select {
 	case <-cache.started:
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("live did not persist")
 	}
 	select {

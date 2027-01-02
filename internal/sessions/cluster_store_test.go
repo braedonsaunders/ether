@@ -131,8 +131,65 @@ func TestClusterCleanupPreservesPlexRows(t *testing.T) {
 
 }
 
+func TestSiloLiveLateReport(t *testing.T) {
+	ctx := frontend.ByViewer(t.Context())
+	db := store.OpenTest(t)
+	hub := clusterbus.NewHub()
+	live := &fakeLive{}
+	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
+	node := func(id string) *Broker {
+		bus := hub.Node(id)
+		events := NewEventBus(bus, active)
+		t.Cleanup(events.Close)
+		b, err := NewBroker(BrokerDeps{
+			SurfacePolicy: testSessionPolicy, DB: db, Cluster: bus, Live: live, Events: events,
+			Playback: &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 2},
+			Progress: &fakeProgress{}, ActiveViewer: active,
+			CanPlay:      func(*core.Viewer, bool, time.Time) bool { return true },
+			BitrateLimit: func(*core.Viewer) int { return 0 },
+			OnTimeline:   func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {},
+			Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, k core.RatingKey) (*core.Title, error) {
+				return &core.Title{Key: k}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { b.Close(context.Background()) })
+		return b
+	}
+	a, b := node("a"), node("b")
+	v, d := &core.Viewer{ID: 2}, core.Device{ID: "tv"}
+	const installation = "11111111-1111-4111-8111-111111111111"
+	plan, err := a.Plan(ctx, frontend.PlanRequest{Viewer: v, Device: d, Protocol: "silo", Channel: "channel", Intent: frontend.PlayIntent{ClientSessionID: installation}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := a.Open(ctx, frontend.OpenRequest{Viewer: v, Device: d, Protocol: "silo", PlanID: plan.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	access := frontend.SessionAccess{Viewer: v, Device: d, Protocol: "silo"}
+	if list, err := b.Sessions(ctx, access); err != nil || len(list) != 1 || list[0].Channel != "channel" {
+		t.Fatalf("remote channel: %+v %v", list, err)
+	}
+	tl := frontend.Timeline{State: "playing", ClientSessionID: installation, PlaybackID: s.ID, Sequence: 2}
+	if err := b.Report(ctx, access, s.ID, tl); err != nil {
+		t.Fatal(err)
+	}
+	tl.Sequence = 1
+	for name, broker := range map[string]*Broker{"owner": a, "remote": b} {
+		if err := broker.Report(ctx, access, s.ID, tl); !errors.Is(err, frontend.ErrStaleLiveReport) {
+			t.Errorf("%s stale report: %v", name, err)
+		}
+	}
+	if err := b.Stop(ctx, access, s.ID); err != nil || live.stops != 1 {
+		t.Fatalf("remote stop: %v, stops %d", err, live.stops)
+	}
+}
+
 func TestClusterBrokerListsStopsAndOrdersReportsAcrossNodes(t *testing.T) {
-	ctx := context.Background()
+	ctx := frontend.ByViewer(context.Background())
 	db := store.OpenTest(t)
 	hub := clusterbus.NewHub()
 	active := func(_ context.Context, id int64) (*core.Viewer, error) {
@@ -239,7 +296,7 @@ func TestClusterBrokerListsStopsAndOrdersReportsAcrossNodes(t *testing.T) {
 		if event.Command == nil || event.Command.Kind != frontend.CommandPause {
 			t.Fatalf("remote command %+v", event)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("remote command not delivered")
 	}
 	if err := b.Stop(ctx, owner, s.ID); err != nil {

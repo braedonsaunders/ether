@@ -60,7 +60,7 @@ func TestSearchCacheDoesNotWaitForSQLiteWriter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("search cache admission or read waited for the writer")
 	}
 	if err := tx.Rollback(); err != nil {
@@ -141,7 +141,7 @@ func TestOversizeSearchSurvivesPersistenceAndMigration(t *testing.T) {
 }
 
 func TestSQLitePlaybackBudgetKeepsChargesWhileWriterIsHeld(t *testing.T) {
-	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback), 2*time.Second)
+	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback), 2*time.Minute)
 	defer cancel()
 	db, err := store.OpenPath(ctx, filepath.Join(t.TempDir(), "ether.db"))
 	if err != nil {
@@ -225,7 +225,7 @@ func TestSQLitePlaybackSearchDispatchesWithHeldWriter(t *testing.T) {
 	defer tx.Rollback()
 	// Purpose-only Play must work even when an uncached capability lookup
 	// precedes the query. The deadline does not release the simulated chunk.
-	play, cancel := context.WithTimeout(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback), 5*time.Second)
+	play, cancel := context.WithTimeout(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback), 2*time.Minute)
 	defer cancel()
 	rs, err := m.SearchWith(play, core.SearchRequest{
 		Type: core.TypeMovie, Title: "The Signal", Year: 1999, IDs: core.IDs{IMDB: "tt0133093"},

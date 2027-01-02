@@ -302,8 +302,8 @@ func parseWordmarkSetting(v any) (wordmarkSetting, bool) {
 	if !ok || !brandingURLPattern.MatchString(urlVal) {
 		return wordmarkSetting{}, false
 	}
-	width, okW := settingInt(m["width"])
-	height, okH := settingInt(m["height"])
+	width, okW := frontend.SchemaInt(m["width"])
+	height, okH := frontend.SchemaInt(m["height"])
 	if !okW || !okH || width < 1 || width > MaxWordmarkWidth || height < 1 || height > MaxWordmarkHeight {
 		return wordmarkSetting{}, false
 	}
@@ -322,22 +322,6 @@ func parseWordmarkSetting(v any) (wordmarkSetting, bool) {
 		}
 	}
 	return wordmarkSetting{URL: urlVal, Width: width, Height: height, Dark: dark}, true
-}
-
-func settingInt(v any) (int, bool) {
-	switch n := v.(type) {
-	case int:
-		return n, true
-	case int64:
-		return int(n), true
-	case float64:
-		if math.IsNaN(n) || math.IsInf(n, 0) || n != math.Trunc(n) {
-			return 0, false
-		}
-		return int(n), true
-	default:
-		return 0, false
-	}
 }
 
 func validateWordmarkInDB(db *sql.DB, wm wordmarkSetting) error {
@@ -498,10 +482,10 @@ func looksLikeSVG(data []byte) bool {
 	return strings.HasPrefix(prefix, "<svg") || strings.HasPrefix(prefix, "<?xml") || strings.HasPrefix(prefix, "<!--")
 }
 
-func validateWordmarkSVG(data []byte) (int, int, error) {
+func scanBrandingSVG(data []byte, invalid func(string) error) (string, string, string, error) {
 	trimmed := bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
 	if !utf8.Valid(trimmed) {
-		return 0, 0, &WordmarkValidationError{Message: "SVG must be valid UTF-8"}
+		return "", "", "", invalid("SVG must be valid UTF-8")
 	}
 	dec := xml.NewDecoder(bytes.NewReader(trimmed))
 	root := false
@@ -514,25 +498,25 @@ func validateWordmarkSVG(data []byte) (int, int, error) {
 			break
 		}
 		if err != nil {
-			return 0, 0, &WordmarkValidationError{Message: "invalid SVG XML"}
+			return "", "", "", invalid("invalid SVG XML")
 		}
 		switch node := tok.(type) {
 		case xml.Directive:
-			return 0, 0, &WordmarkValidationError{Message: "SVG directives and entities are not allowed"}
+			return "", "", "", invalid("SVG directives and entities are not allowed")
 		case xml.ProcInst:
 			if node.Target != "xml" || root {
-				return 0, 0, &WordmarkValidationError{Message: "SVG processing instructions are not allowed"}
+				return "", "", "", invalid("SVG processing instructions are not allowed")
 			}
 		case xml.StartElement:
 			depth++
 			elements++
 			if depth > 64 || elements > 2048 {
-				return 0, 0, &WordmarkValidationError{Message: "SVG is too complex"}
+				return "", "", "", invalid("SVG is too complex")
 			}
 			name := strings.ToLower(node.Name.Local)
 			if !root {
 				if name != "svg" || (node.Name.Space != "" && node.Name.Space != "http://www.w3.org/2000/svg") {
-					return 0, 0, &WordmarkValidationError{Message: "root element must be <svg>"}
+					return "", "", "", invalid("root element must be <svg>")
 				}
 				root = true
 				for _, attr := range node.Attr {
@@ -551,7 +535,7 @@ func validateWordmarkSVG(data []byte) (int, int, error) {
 			}
 			switch name {
 			case "script", "foreignobject", "iframe", "frame", "object", "embed", "audio", "video", "canvas", "animate", "set", "animatemotion", "animatetransform", "feimage", "image", "a":
-				return 0, 0, &WordmarkValidationError{Message: fmt.Sprintf("SVG <%s> element is not allowed", name)}
+				return "", "", "", invalid(fmt.Sprintf("SVG <%s> element is not allowed", name))
 			case "style":
 				styleDepth++
 			}
@@ -559,30 +543,30 @@ func validateWordmarkSVG(data []byte) (int, int, error) {
 				key := strings.ToLower(attr.Name.Local)
 				val := strings.TrimSpace(attr.Value)
 				if len(val) > 16384 {
-					return 0, 0, &WordmarkValidationError{Message: "SVG attribute is too long"}
+					return "", "", "", invalid("SVG attribute is too long")
 				}
 				if strings.HasPrefix(key, "on") {
-					return 0, 0, &WordmarkValidationError{Message: "SVG event handlers are not allowed"}
+					return "", "", "", invalid("SVG event handlers are not allowed")
 				}
 				if key == "href" {
 					if !isLocalSVGFragment(val) {
-						return 0, 0, &WordmarkValidationError{Message: "SVG external references are not allowed"}
+						return "", "", "", invalid("SVG external references are not allowed")
 					}
 					continue
 				}
 				if key == "style" {
 					if !safeSVGCSS(val) {
-						return 0, 0, &WordmarkValidationError{Message: "SVG style contains disallowed references"}
+						return "", "", "", invalid("SVG style contains disallowed references")
 					}
 					continue
 				}
 				if !safeSVGAttrValue(val) {
-					return 0, 0, &WordmarkValidationError{Message: "SVG attribute contains disallowed references"}
+					return "", "", "", invalid("SVG attribute contains disallowed references")
 				}
 			}
 		case xml.CharData:
 			if styleDepth > 0 && !safeSVGCSS(string(node)) {
-				return 0, 0, &WordmarkValidationError{Message: "SVG stylesheet contains disallowed references"}
+				return "", "", "", invalid("SVG stylesheet contains disallowed references")
 			}
 		case xml.EndElement:
 			if strings.EqualFold(node.Name.Local, "style") && styleDepth > 0 {
@@ -592,7 +576,17 @@ func validateWordmarkSVG(data []byte) (int, int, error) {
 		}
 	}
 	if !root || depth != 0 {
-		return 0, 0, &WordmarkValidationError{Message: "incomplete SVG document"}
+		return "", "", "", invalid("incomplete SVG document")
+	}
+	return rootWidthAttr, rootHeightAttr, rootViewBox, nil
+}
+
+func validateWordmarkSVG(data []byte) (int, int, error) {
+	rootWidthAttr, rootHeightAttr, rootViewBox, err := scanBrandingSVG(data, func(message string) error {
+		return &WordmarkValidationError{Message: message}
+	})
+	if err != nil {
+		return 0, 0, err
 	}
 	w, h, ok := resolveSVGDimensions(rootWidthAttr, rootHeightAttr, rootViewBox)
 	if !ok {

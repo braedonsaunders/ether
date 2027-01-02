@@ -69,19 +69,8 @@ FOR EACH ROW EXECUTE FUNCTION plugin_sync_title_genres();`)
 	// The genres of the items already there are indexed after the server
 	// listens, a range of items at a time; readers list an item's genres
 	// from its fields until then (TitleRankPolicy.TitleGenresIndexed).
-	const rangeItems = "(SELECT item_ref,fields FROM plugin_items WHERE $range) i"
-	const clear = "DELETE FROM plugin_title_genres WHERE item_ref IN (SELECT item_ref FROM plugin_items WHERE $range)"
 	store.RegisterRangeBackfill(titleGenreBackfill, "pluginitems", version, "plugin_items", "item_ref", 2000,
-		[]string{clear, insertTitleGenreIndex(false, rangeItems)},
-		// The range's items are held still while the chunk indexes them:
-		// a write already made commits first (each statement reads
-		// afresh), and one made after waits and re-indexes its item. An
-		// item added meanwhile is indexed by its own trigger; one that
-		// commits between the two statements already has its rows, so the
-		// chunk leaves it alone.
-		[]string{"SELECT 1 FROM plugin_items WHERE $range ORDER BY item_ref FOR SHARE", clear,
-			insertTitleGenreIndex(true, "(SELECT item_ref,fields FROM plugin_items WHERE $range AND NOT EXISTS"+
-				" (SELECT 1 FROM plugin_title_genres g WHERE g.item_ref=plugin_items.item_ref)) i")})
+		titleGenreChunk(false), titleGenreChunk(true))
 
 	// A persisted expression index using unicode_lower makes even a stock
 	// SQLite integrity_check fail. Index stored folds instead; clients
@@ -162,6 +151,28 @@ END;`)
 			return err
 		}, nil
 	}, "plugin_title_genres")
+}
+
+// titleGenreChunk replaces the genres of a range of items.
+func titleGenreChunk(pg bool) []string {
+	if !pg {
+		return []string{"DELETE FROM plugin_title_genres WHERE item_ref IN (SELECT item_ref FROM plugin_items WHERE $range)",
+			insertTitleGenreIndex(false, "(SELECT item_ref,fields FROM plugin_items WHERE $range) i")}
+	}
+	// The range's items are held still while the chunk indexes them:
+	// a write already made commits first (each statement reads
+	// afresh), and one made after waits and re-indexes its item. An
+	// item added meanwhile is indexed by its own trigger; one that
+	// commits between the two statements already has its rows, so the
+	// chunk leaves it alone.
+	//
+	// Each item's genres are found by its reference (titleGenresOfItem).
+	// Fenced, so that a plan kept for any range doesn't read them all.
+	return []string{"SELECT 1 FROM plugin_items WHERE $range ORDER BY item_ref FOR SHARE",
+		"DELETE FROM plugin_title_genres WHERE ctid=ANY(ARRAY(SELECT g.at FROM (SELECT item_ref FROM plugin_items WHERE $range OFFSET 0) i" +
+			" CROSS JOIN LATERAL (SELECT g.ctid AS at FROM plugin_title_genres g WHERE " + titleGenresOfItem(store.Postgres) + " OFFSET 0) g))",
+		insertTitleGenreIndex(true, "(SELECT item_ref,fields FROM plugin_items WHERE $range AND NOT EXISTS"+
+			" (SELECT 1 FROM plugin_title_genres g WHERE g.item_ref=plugin_items.item_ref"+defaultCollation+" LIMIT 1 OFFSET 0)) i")}
 }
 
 func insertTitleGenreIndex(pg bool, from string) string {
@@ -249,6 +260,17 @@ func (s *Service) unknownGenres(ctx context.Context, keys []core.RatingKey, unkn
 	return out, rows.Err()
 }
 
+// titlesAboveSQL reads what stands above each wanted item. CROSS JOIN keeps SQLite
+// from starting at plugin_items: a library without seasons has no item with a parent,
+// so its statistics call that start free, and it read the whole library for each title.
+// An item without a parent ends its line by itself, as no item has an empty reference.
+func titlesAboveSQL(wanted string) string {
+	return `WITH RECURSIVE wanted(seq) AS (` + wanted + `), line(seq,ref,depth) AS (
+		SELECT i.seq,i.parent_ref,1 FROM wanted CROSS JOIN plugin_items i WHERE i.seq=wanted.seq
+		UNION ALL SELECT line.seq,i.parent_ref,line.depth+1 FROM line CROSS JOIN plugin_items i WHERE i.item_ref=line.ref AND line.depth<8)
+		SELECT line.seq,i.plugin_id,i.kind_key,i.fields FROM line CROSS JOIN plugin_items i WHERE i.item_ref=line.ref`
+}
+
 // BlockedByAncestor reports which of these items stand below one that carries a
 // blocked genre. An item's own genres are on its title.
 func (s *Service) BlockedByAncestor(ctx context.Context, keys []core.RatingKey, genres []string) (map[core.RatingKey]bool, error) {
@@ -257,10 +279,7 @@ func (s *Service) BlockedByAncestor(ctx context.Context, keys []core.RatingKey, 
 		return nil, nil
 	}
 	wanted, arg := store.IntegerKeyRows(store.DialectOf(s.db), seqs)
-	rows, err := s.db.QueryContext(ctx, `WITH RECURSIVE wanted(seq) AS (`+wanted+`), line(seq,ref,depth) AS (
-		SELECT i.seq,i.parent_ref,1 FROM wanted JOIN plugin_items i ON i.seq=wanted.seq WHERE i.parent_ref<>''
-		UNION ALL SELECT line.seq,i.parent_ref,line.depth+1 FROM line JOIN plugin_items i ON i.item_ref=line.ref WHERE i.parent_ref<>'' AND line.depth<8)
-		SELECT line.seq,i.plugin_id,i.kind_key,i.fields FROM line JOIN plugin_items i ON i.item_ref=line.ref`, arg)
+	rows, err := s.db.QueryContext(ctx, titlesAboveSQL(wanted), arg)
 	if err != nil {
 		return nil, err
 	}
@@ -398,6 +417,16 @@ func (s *Service) HideGenres(ctx context.Context, q *BrowseQuery, decl plugins.M
 	q.ProjectedVisibility, q.ProjectedVisibilityArgs = before+where, append(slices.Clone(q.ProjectedVisibilityArgs), args...)
 }
 
+// titleGenresOfItem joins plugin_title_genres g to an item i. PostgreSQL keeps the two
+// references in different collations and uses the index on the genres' one only when the
+// comparison names its collation. Without that it reads every item of the genre each time.
+func titleGenresOfItem(d store.Dialect) string {
+	if d == store.Postgres {
+		return `g.item_ref=i.item_ref` + defaultCollation
+	}
+	return "g.item_ref=i.item_ref"
+}
+
 // indexed says plugin_title_genres holds every item's genres
 // (titleGenreBackfill); until it does, the genres are read from the fields.
 func titleGenrePredicate(d store.Dialect, indexed bool, extraFields, genres []string, byItem ...bool) (string, []any) {
@@ -417,7 +446,7 @@ func titleGenrePredicate(d store.Dialect, indexed bool, extraFields, genres []st
 	}
 	sql := "i.item_ref IN (SELECT g.item_ref FROM plugin_title_genres g WHERE " + match + ")"
 	if len(byItem) != 0 && byItem[0] {
-		sql = "EXISTS (SELECT 1 FROM plugin_title_genres g WHERE g.item_ref=i.item_ref AND " + match + " LIMIT 1 OFFSET 0)"
+		sql = "EXISTS (SELECT 1 FROM plugin_title_genres g WHERE " + titleGenresOfItem(d) + " AND " + match + " LIMIT 1 OFFSET 0)"
 	}
 	if len(extraFields) > 0 {
 		match, args := store.FoldInSQL(d, "g.value", values)
@@ -454,6 +483,7 @@ CREATE TABLE IF NOT EXISTS plugin_projected_text_facts (
 );
 CREATE TABLE IF NOT EXISTS plugin_projected_text_written (seq BIGINT PRIMARY KEY);
 `+projectedTextPostgresTrigger(true))
+	store.RegisterOnlinePlace(projectedTextBackfill, store.OnlineLate)
 	store.Register(projectedTextBackfill, 1, "")
 	store.RegisterAfterVersion(projectedTextBackfill, 1, "pluginitems", version)
 	store.RegisterPostgresChunks(projectedTextBackfill, 1, backfillProjectedTextChunk)

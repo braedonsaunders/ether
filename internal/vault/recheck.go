@@ -3,6 +3,7 @@ package vault
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"sync"
@@ -56,6 +57,74 @@ func (v *library) StaleDead(ctx context.Context, after Key, limit int) ([]Entry,
 	return out, rows.Err()
 }
 
+// DueHealth lists the Dead records of the current providers that are due for another
+// look. All of them may have answered "missing" during a short fault on their side, so
+// each such record is checked once more a day after it was called Dead and once more a
+// week after, and then left alone. The days count from the last time it was called Dead:
+// a play that fails on it again moves the next look with it, and the count stays.
+type DueHealth interface {
+	DueDead(ctx context.Context, after Key, limit int) ([]Entry, error)
+	// NextLook is when the next record becomes due; false: none is waiting.
+	NextLook(ctx context.Context) (time.Time, bool, error)
+	// MarkLook stores what the look at observed found.
+	MarkLook(ctx context.Context, observed Entry, h Health, scope string) error
+}
+
+const (
+	day = 24 * time.Hour
+	// lookForget leaves out what was called Dead long ago: records from before the
+	// looks existed are not worked off.
+	lookForget = 30 * day
+	lookDueSQL = `health_at+CASE dead_looks WHEN 0 THEN 86400 ELSE 518400 END`
+	lookSQL    = ` FROM vault_releases WHERE dead=0 AND kind=? AND health=? AND outcome_scope IN (?,?) AND dead_looks<2 AND health_at>?`
+)
+
+func (v *library) lookArgs() []any {
+	cur := v.providerScope()
+	return []any{KindUsenet, HealthDead, cur, PlaybackScopePrefix + cur, v.Now().Add(-lookForget).Unix()}
+}
+
+func (v *library) DueDead(ctx context.Context, after Key, limit int) ([]Entry, error) {
+	if v.providerScope() == "" {
+		return nil, nil
+	}
+	rows, err := v.DB.QueryContext(ctx, `SELECT key,health,health_at,outcome_scope,dead_looks`+lookSQL+` AND key>? AND `+lookDueSQL+`<=? ORDER BY key LIMIT ?`,
+		append(v.lookArgs(), after, v.Now().Unix(), limit)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Entry
+	for rows.Next() {
+		var e Entry
+		var healthAt int64
+		if err = rows.Scan(&e.Key, &e.Health, &healthAt, &e.Scope, &e.Looks); err != nil {
+			return nil, err
+		}
+		e.HealthAt = time.Unix(healthAt, 0)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (v *library) NextLook(ctx context.Context) (time.Time, bool, error) {
+	if v.providerScope() == "" {
+		return time.Time{}, false, nil
+	}
+	var at sql.NullInt64
+	err := v.DB.QueryRowContext(ctx, `SELECT MIN(`+lookDueSQL+`)`+lookSQL, v.lookArgs()...).Scan(&at)
+	return time.Unix(at.Int64, 0), at.Valid, err
+}
+
+func (v *library) MarkLook(ctx context.Context, observed Entry, h Health, scope string) error {
+	stored, err := v.MarkCheckedHealthIfUnchanged(ctx, observed, h, scope)
+	if err != nil || !stored || h != HealthDead {
+		return err
+	}
+	_, err = v.DB.ExecContext(ctx, `UPDATE vault_releases SET dead_looks=? WHERE key=? AND dead=0 AND health=? AND outcome_scope=?`, observed.Looks+1, observed.Key, HealthDead, scope)
+	return err
+}
+
 // recheckPerHour bounds the checks an hour.
 const recheckPerHour = 32
 
@@ -75,7 +144,8 @@ const recheckLeaseGrace = 2 * time.Minute
 // the providers change: no grabs, at most recheckPerHour checks an hour
 // across every node that shares the vault, since only the node owning the
 // walk checks anything. A walk ends and the rechecker idles until the next
-// start or provider change; it never becomes a standing sweep.
+// start or provider change; it never becomes a standing sweep. With Look set
+// it wakes once more for each record that is due (DueHealth).
 type Rechecker struct {
 	store  Store
 	verify Verifier
@@ -86,6 +156,11 @@ type Rechecker struct {
 	// once ctx ends.
 	wait   func(ctx context.Context, d time.Duration, wake <-chan struct{}) (woken, alive bool)
 	onIdle func() // tests: the walk went idle
+	// Look is the check Play makes of a copy, for records the current providers
+	// called Dead: a sample of three articles misses the holes that made them so.
+	// Passed is told which record is whole again. Set both before the first Kick.
+	Look   func(ctx context.Context, rec *Record) (healthy bool, err error)
+	Passed func(ctx context.Context, k Key)
 	// lease holds the deployment's one walk (the store's; nil: this node
 	// alone walks, paced by lastCheck); node names this rechecker in it.
 	lease RecheckLease
@@ -109,6 +184,7 @@ type Rechecker struct {
 	retried   bool      // this walk's one retry pass has begun
 	held      bool      // this node holds the deployment's walk
 	lastCheck time.Time // without a lease only
+	looked    Key       // the due records up to this one were looked at
 }
 
 // claim takes or renews the walk until hold from now; with pace, wait is
@@ -149,13 +225,13 @@ func (r *Rechecker) stamp(ctx context.Context, hold time.Duration) (bool, error)
 
 // lose drops the walk another node now holds; a later hold starts afresh.
 func (r *Rechecker) lose() {
-	r.pass, r.cursor, r.uncertain, r.retried, r.held = "", "", false, false, false
+	r.pass, r.cursor, r.looked, r.uncertain, r.retried, r.held = "", "", "", false, false, false
 }
 
 // end finishes the walk: it gives the walk back and idles until the next
 // start or provider change, which begins a new one.
 func (r *Rechecker) end() (time.Duration, bool) {
-	r.pass, r.cursor, r.uncertain, r.retried = "", "", false, false
+	r.pass, r.cursor, r.looked, r.uncertain, r.retried = "", "", "", false, false
 	r.giveBack()
 	return 0, true
 }
@@ -236,11 +312,17 @@ func (r *Rechecker) Close() {
 func (r *Rechecker) loop() {
 	defer close(r.done)
 	defer r.giveBack()
-	for {
+	for walks := 0; ; walks++ {
+		// Idle until a kick or, once the first walk is over, the next look.
+		var due <-chan time.Time
+		if walks > 0 {
+			due = time.After(r.untilLook(r.ctx))
+		}
 		select {
 		case <-r.ctx.Done():
 			return
 		case <-r.kick:
+		case <-due:
 		}
 		for {
 			pause, idle := r.step(r.ctx)
@@ -314,6 +396,16 @@ func (r *Rechecker) step(ctx context.Context) (time.Duration, bool) {
 		return r.end()
 	}
 	if len(list) == 0 {
+		if e, ok := r.nextDue(ctx); ok {
+			r.looked = e.Key
+			if _, lost, err := r.check(ctx, e, scope, gap+recheckLeaseGrace, true); err != nil {
+				return r.end()
+			} else if lost {
+				r.lose()
+				return recheckOwnerRetry, false
+			}
+			return gap, false
+		}
 		if !r.uncertain || r.retried {
 			return r.end()
 		}
@@ -333,7 +425,7 @@ func (r *Rechecker) step(ctx context.Context) (time.Duration, bool) {
 	}
 	e := list[0]
 	r.cursor = e.Key
-	settled, lost, err := r.check(ctx, e, scope, gap+recheckLeaseGrace)
+	settled, lost, err := r.check(ctx, e, scope, gap+recheckLeaseGrace, false)
 	if err != nil {
 		return r.end()
 	}
@@ -347,13 +439,42 @@ func (r *Rechecker) step(ctx context.Context) (time.Duration, bool) {
 	return gap, false
 }
 
+// nextDue is the next record due for another look on this walk.
+func (r *Rechecker) nextDue(ctx context.Context) (Entry, bool) {
+	due, ok := r.store.(DueHealth)
+	if !ok || r.Look == nil {
+		return Entry{}, false
+	}
+	list, err := due.DueDead(ctx, r.looked, 1)
+	if err != nil {
+		r.log.Debug("vault recheck: list due", "err", err)
+	}
+	if len(list) == 0 {
+		return Entry{}, false
+	}
+	return list[0], true
+}
+
+// untilLook is how long an idle rechecker sleeps. Nothing becomes due sooner than a
+// day after it was called Dead, so a record marked meanwhile is seen in time. A look
+// that got no answer is made again an hour later.
+func (r *Rechecker) untilLook(ctx context.Context) time.Duration {
+	wait := day
+	if due, ok := r.store.(DueHealth); ok && r.Look != nil {
+		if at, waiting, err := due.NextLook(ctx); err == nil && waiting {
+			wait = min(wait, max(at.Sub(r.now()), time.Hour))
+		}
+	}
+	return wait
+}
+
 // check verifies e from its stored bytes and stores a definitive answer
 // made on scope. settled is false when there is none. A record removed
 // since the listing is settled; a missing payload is not, since a peer
 // may still hold it. The pace counts from the verification itself, which
 // begins only while this node still holds the walk (lost: it does not;
 // leaseErr: the renewal failed).
-func (r *Rechecker) check(ctx context.Context, e Entry, scope string, hold time.Duration) (settled, lost bool, leaseErr error) {
+func (r *Rechecker) check(ctx context.Context, e Entry, scope string, hold time.Duration, look bool) (settled, lost bool, leaseErr error) {
 	hs, ok := r.store.(HealthScope)
 	if !ok {
 		return false, false, nil
@@ -371,7 +492,12 @@ func (r *Rechecker) check(ctx context.Context, e Entry, scope string, hold time.
 	// Background work: its requests queue behind Play's on every provider.
 	cctx := core.WithBackgroundBudget(ctx, func(context.Context, string, string, int64) error { return nil })
 	cctx, cancel := context.WithTimeout(cctx, recheckTimeout)
-	healthy, err := VerifyRecord(cctx, rec, r.verify)
+	var healthy bool
+	if look {
+		healthy, err = r.Look(cctx, rec)
+	} else {
+		healthy, err = VerifyRecord(cctx, rec, r.verify)
+	}
 	cancel()
 	if err != nil && !errors.Is(err, core.ErrNotMediaFile) {
 		return false, false, nil
@@ -382,6 +508,12 @@ func (r *Rechecker) check(ctx context.Context, e Entry, scope string, hold time.
 	h := HealthDead
 	if healthy && err == nil {
 		h = HealthOK
+	}
+	if look {
+		if err = r.store.(DueHealth).MarkLook(ctx, e, h, scope); err == nil && h == HealthOK && r.Passed != nil {
+			r.Passed(ctx, e.Key)
+		}
+		return err == nil, false, nil
 	}
 	_, err = hs.MarkCheckedHealthIfUnchanged(ctx, e, h, scope)
 	return err == nil, false, nil

@@ -127,7 +127,7 @@ func (s *Service) LinkPlex(ctx context.Context, viewerID int64, token string) er
 	if locked != 1 {
 		return core.ErrUnauthorized
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE auth_users SET plex_id=?, thumb=CASE WHEN ?<>'' THEN ? ELSE thumb END, origin=CASE WHEN is_owner=1 THEN 'owner' ELSE 'validated' END, updated_at=? WHERE id=? AND active=1 AND origin NOT IN ('dlna_guest','sign_in') AND plex_id IS NULL AND NOT EXISTS (SELECT 1 FROM auth_users WHERE plex_id=?)`, account.ID, account.Thumb, account.Thumb, s.o.Now().Unix(), viewerID, account.ID)
+	result, err := tx.ExecContext(ctx, `UPDATE auth_users SET plex_id=?, thumb=CASE WHEN ?<>'' THEN ? ELSE thumb END, profile_photo_tag=CASE WHEN profile_photo_tag=? THEN '' ELSE profile_photo_tag END, origin=CASE WHEN is_owner=1 THEN 'owner' ELSE 'validated' END, updated_at=? WHERE id=? AND active=1 AND origin NOT IN ('dlna_guest','sign_in') AND plex_id IS NULL AND NOT EXISTS (SELECT 1 FROM auth_users WHERE plex_id=?)`, account.ID, account.Thumb, account.Thumb, profilePhotoRemoved, s.o.Now().Unix(), viewerID, account.ID)
 	if err != nil {
 		return err
 	}

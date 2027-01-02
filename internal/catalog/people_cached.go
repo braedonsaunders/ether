@@ -52,6 +52,7 @@ func (c *Catalog) CachedCreditTitles(ctx context.Context, keys []core.RatingKey,
 	if err := applyAiredCounts(ctx, c.db, now, counts, c, c.WriteGeneration()); err != nil {
 		return nil, err
 	}
+	ctx = c.JudgeTogether(ctx, keys)
 	for _, title := range counts {
 		if !c.creditTitleVisible(ctx, title, cfg, now, filter) {
 			delete(titles, title.Key)

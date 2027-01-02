@@ -31,6 +31,26 @@ func TestParseSonarrEpisodeTitlesStartingWithDigits(t *testing.T) {
 	}
 }
 
+// A file outside a show folder names its show and year itself.
+func TestParseLooseEpisodeTitleAndYear(t *testing.T) {
+	for _, tc := range []struct {
+		stem, title string
+		year        int
+	}{
+		{"Fleabag (2016) - S01E01", "Fleabag", 2016},
+		{"Fleabag (2016) S01E01", "Fleabag", 2016},
+		{"Fleabag.(2016).S01E01.1080p.WEB.H264-GRP", "Fleabag", 2016},
+		{"Fleabag (2016) - 1x01 - Episode 1", "Fleabag", 2016},
+		{"Fleabag - S01E01", "Fleabag", 0},
+	} {
+		t.Run(tc.stem, func(t *testing.T) {
+			if got := parseStem(tc.stem, "", 0, -1); !got.IsTV || got.Title != tc.title || got.Year != tc.year {
+				t.Fatalf("parsed %+v, want %s (%d)", got, tc.title, tc.year)
+			}
+		})
+	}
+}
+
 func TestParseEpisodeRangeContinuations(t *testing.T) {
 	for _, tc := range []struct {
 		marker   string

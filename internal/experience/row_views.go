@@ -17,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -74,6 +75,7 @@ type RowViewSnapshot struct {
 	Entries   []core.NeutralEntryRef
 	Truncated bool
 	Revision  string
+	saved     bool // from an earlier listing (savedListing)
 }
 
 type RowViewOptions struct {
@@ -86,6 +88,8 @@ type RowViewOptions struct {
 	// bootstrapListingRevision checks a cached Vela manifest against the
 	// current assembly proof before any of its pages are hydrated.
 	bootstrapListingRevision func(context.Context, frontend.RowViewRequest) (string, error)
+	// listingInputs names what a Home's rows are made from (savedListing).
+	listingInputs func(context.Context, frontend.RowViewRequest) (string, error)
 	// ValidRow checks current placement, collection and viewer preference scope,
 	// including the snapshot revision; it must fail closed on uncertainty.
 	// PreparePolicy batches shared proofs for one policy pass only. It must
@@ -240,6 +244,12 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 	scopeHash := sha256.Sum256(scopeBytes)
 	manifestScope := hex.EncodeToString(scopeHash[:])
 	tokenVisit := s.useVelaRowTokens(req.Protocol)
+	inputs := ""
+	if tokenVisit && s.o.listingInputs != nil && req.Placement == frontend.PlacementHome {
+		if inputs, err = s.o.listingInputs(ctx, req); err != nil {
+			return nil, err
+		}
+	}
 	if tokenVisit && !req.Refresh {
 		if manifest, ok := s.cachedVelaVisit(manifestScope); ok {
 			current := true
@@ -248,11 +258,12 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 				if err != nil {
 					return nil, err
 				}
-				current = revision == manifest.revision
+				current = revision == manifest.revision && inputs == manifest.inputs
 			}
 			if current {
 				if manifest.pending {
 					frontend.ReportHomeWorkPending(ctx)
+					responseexpiry.Note(ctx, manifest.retry)
 				}
 				return manifest.views, nil
 			}
@@ -276,7 +287,9 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 		homePending.Store(true)
 		frontend.ReportHomeWorkPending(ctx)
 	})
+	buildCtx, built, noteBuilt := responseexpiry.Fork(buildCtx)
 	rows, err := s.o.Build(buildCtx, req)
+	noteBuilt()
 	if err != nil {
 		return nil, err
 	}
@@ -387,7 +400,13 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 		})
 	}
 	if tokenVisit {
-		return s.newVelaVisit(req, manifestScope, candidates, homePending.Load(), epoch)
+		// An unfinished list is made again when the work it lacks is done, or when the
+		// source that failed is asked again.
+		var retry time.Time
+		if homePending.Load() {
+			retry = built.Until()
+		}
+		return s.newVelaVisit(req, manifestScope, candidates, homePending.Load(), retry, epoch, inputs)
 	}
 	// UUIDs have no embedded visit data. Clustered clients can use a new
 	// UUID on another node immediately, so publish shared visits before reply.
@@ -908,7 +927,7 @@ func (s *RowViewService) ResolveRowView(ctx context.Context, req frontend.RowVie
 	}
 	imp := &core.NeutralImpression{RowID: snap.Row.ID, Kind: snap.Row.Kind, Title: snap.Row.Title, Purpose: snap.Row.Purpose, Rank: snap.Row.Rank, Situation: snap.Situation, Collection: snap.Row.Collection, Placement: string(snap.Placement), ViewID: snap.ViewID, Item: snap.Item}
 	for _, e := range page.Entries {
-		imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(e.Kind), ID: entryIdentity(e), Watchlist: e.Watchlist, DetailCollectionMember: e.DetailCollectionMember})
+		imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(e.Kind), ID: entryIdentity(e), Watchlist: e.Watchlist})
 		if e.Title != nil {
 			imp.Items = append(imp.Items, e.Title.Key)
 		}

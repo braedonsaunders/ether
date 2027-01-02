@@ -47,7 +47,7 @@ import { LibraryCaches } from "../libraries/LibraryCache";
 import { formatDuration, parseDuration, type DurationUnit } from "../settings/duration";
 import { useDiscoverySettings } from "../viewers/sections/WatchlistDefaults";
 import { CacheArtwork, useArtworkStorage } from "./CacheArtwork";
-import { CacheLibrary } from "./CacheLibrary";
+import { CacheReleases } from "./CacheReleases";
 import { CacheExplorer } from "./CacheExplorer";
 import { CacheOverview } from "./CacheOverview";
 import { saveWarmingPin, WarmingPolicy } from "./WarmingControls";
@@ -58,10 +58,10 @@ const CACHE_TABS = localized(
   () =>
     [
       { key: "overview", label: t("Overview") },
-      { key: "explorer", label: t("Explorer") },
-      { key: "library", label: t("Library") },
-      { key: "preloading", label: t("Preloading") },
       { key: "libraries", label: t("Libraries") },
+      { key: "releases", label: t("Releases") },
+      { key: "explorer", label: t("Explorer") },
+      { key: "preloading", label: t("Preloading") },
       { key: "artwork", label: t("Artwork") },
     ] as const,
 );
@@ -199,6 +199,7 @@ function preloadFailureReasons(summary: PreloadStatus["failureSummary"]) {
     { count: summary?.source, label: t("The source failed") },
     { count: summary?.unavailable, label: t("No matching source was available") },
     { count: summary?.unplayable, label: t("The source contained no playable file") },
+    { count: summary?.unsaved, label: t("No saved source yet, and preloading does not fetch one") },
     { count: summary?.service, label: t("Could not find or open a source") },
     { count: summary?.read, label: t("Could not finish fetching the file") },
     { count: summary?.storage, label: t("The file did not stay in the cache") },
@@ -446,9 +447,9 @@ export default function Cache() {
   const [saving, setSaving] = useState(false),
     [error, setError] = useState<unknown>(null);
   const [pinningKey, setPinningKey] = useState<string | null>(null);
-  const [libraryImportOpen, setLibraryImportOpen] = useState(false);
+  const [releaseImportOpen, setReleaseImportOpen] = useState(false);
   useEffect(() => {
-    if (tab !== "library") setLibraryImportOpen(false);
+    if (tab !== "releases") setReleaseImportOpen(false);
   }, [tab]);
   const [editor, setEditor] = useState<"profiles" | "policy" | null>(null);
   const [profileChoice, setProfileChoice] = useState<{
@@ -747,13 +748,13 @@ export default function Cache() {
                     },
                   ]
                 : [
-                    ...(tab === "library"
+                    ...(tab === "releases"
                       ? [
                           {
                             key: "import-existing-setup",
                             label: t("Import an existing setup"),
                             icon: Upload,
-                            onSelect: () => setLibraryImportOpen(true),
+                            onSelect: () => setReleaseImportOpen(true),
                           },
                         ]
                       : []),
@@ -840,8 +841,8 @@ export default function Cache() {
               ? t("Cache overview")
               : tab === "explorer"
                 ? t("Cache explorer")
-                : tab === "library"
-                  ? t("Release library")
+                : tab === "releases"
+                  ? t("Releases")
                   : tab === "libraries"
                     ? t("Library file caches")
                     : tab === "artwork"
@@ -922,18 +923,20 @@ export default function Cache() {
                 <Spinner label={t("Loading cache")} />
               </div>
             ) : null
-          ) : tab === "library" ? (
+          ) : tab === "releases" ? (
             <div className={cn(pageGutters, "py-4 sm:py-6")}>
-              <CacheLibrary
-                importOpen={libraryImportOpen}
-                onImportOpenChange={setLibraryImportOpen}
+              <CacheReleases
+                importOpen={releaseImportOpen}
+                onImportOpenChange={setReleaseImportOpen}
               />
             </div>
           ) : tab === "artwork" ? (
             <CacheArtwork artwork={artwork} />
           ) : tab === "libraries" ? (
             <div className={cn(pageGutters, "py-4 sm:py-6")}>
-              <LibraryCaches />
+              <LibraryCaches
+                onEditBudget={policyEditable ? () => setEditor("policy") : undefined}
+              />
             </div>
           ) : (
             <div className={cn(pageGutters, "space-y-5 py-4 sm:py-6")}>
@@ -1924,7 +1927,7 @@ export default function Cache() {
                   <span className="block text-sm font-medium">{t("Shared NAS")}</span>
                   <span className="mt-1 block text-xs text-fg-muted">
                     {snap?.clustered
-                      ? t("One library and budget across your cluster.")
+                      ? t("One cache and budget across your cluster.")
                       : t("Keep your cache on a network share.")}
                   </span>
                 </button>
@@ -2086,16 +2089,16 @@ export default function Cache() {
                 }
               />
               <SettingsRow
-                setting="release-library-limit"
-                title={<label htmlFor="cache-library-budget">{t("Release library limit")}</label>}
+                setting="release-storage-limit"
+                title={<label htmlFor="cache-release-budget">{t("Release storage limit")}</label>}
                 description={t(
                   "Saved NZBs and torrent records share this limit. Zero means no limit. To make room, releases nobody replayed are removed first. Pinned releases, releases playing now, and NZBs you attached to a title are kept.",
                 )}
                 control={
                   <span className="flex items-center gap-2">
                     <NumberInput
-                      id="cache-library-budget"
-                      aria-label={t("Release library limit")}
+                      id="cache-release-budget"
+                      aria-label={t("Release storage limit")}
                       className="w-28"
                       min={0}
                       step={1}

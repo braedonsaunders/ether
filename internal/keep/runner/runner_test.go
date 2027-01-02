@@ -174,34 +174,6 @@ func jobNeed(ctx context.Context, db *sql.DB, keepID int64) (need string) {
 	return need
 }
 
-// A leader that starts while an upgrade still builds the warnings' columns
-// asks again on its own: nothing else wakes an idle one.
-func TestLeaderChecksWarningsAfterUpgrade(t *testing.T) {
-	h := newHarness(t)
-	ctx := t.Context()
-	k := must(h.view.Add(ctx, keep.Keep{TitleKey: core.MovieKey(1)}, reason))
-	must(h.db.ExecContext(ctx, `UPDATE keep_bindings SET job_need='exhausted' WHERE keep_id=?`, k.ID))
-	must(h.db.ExecContext(ctx, `UPDATE schema_migrations SET component='pending' WHERE component='keep' AND version=19`))
-	h.start()
-	for range 2 {
-		s := h.settle()
-		if !s.armed || s.wait != needsRetry {
-			t.Fatalf("sleeps %+v, want %v", s, needsRetry)
-		}
-		if got := jobNeed(ctx, h.db, k.ID); got != "exhausted" {
-			t.Fatalf("warning %q before the upgrade", got)
-		}
-		h.elapse(s)
-	}
-	s := h.settle()
-	must(h.db.ExecContext(ctx, `UPDATE schema_migrations SET component='keep' WHERE component='pending' AND version=19`))
-	h.elapse(s)
-	h.quiet(h.idle())
-	if got := jobNeed(ctx, h.db, k.ID); got != "" {
-		t.Fatalf("warning %q after the upgrade", got)
-	}
-}
-
 // A new leader prepares its accounts even when its first check of the
 // warnings fails: the preparation stays owed.
 func TestLeaderPreparesAccountsAfterFailedCheck(t *testing.T) {

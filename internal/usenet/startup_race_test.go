@@ -272,6 +272,47 @@ func TestStartupPaidStallStaysSequential(t *testing.T) {
 	}
 }
 
+// What the owner marked as paid by the gigabyte is read ahead like any other account
+// when there is no ordinary one. But no article of an opening is bought twice there.
+func TestAMarkedAccountIsAskedOnceAtTheOpening(t *testing.T) {
+	const id = "opening@x"
+	for name, tc := range map[string]struct {
+		accounts int
+		refusals int // so many say first that they don't have it
+	}{
+		"the only account stalls":              {accounts: 1},
+		"the first of two stalls":              {accounts: 2},
+		"the first of three lacks the article": {accounts: 3, refusals: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			servers, providers := raceFarm(t, tc.accounts, 0)
+			for i := range providers {
+				providers[i].Metered = true
+				providers[i].Connections = 6 // room for a second request
+				if i >= tc.refusals {
+					addSeg(t, servers[i], id, []byte("bought once"))
+					servers[i].SetFault(onBody(nntptest.Fault{Delay: 200 * time.Millisecond}))
+				}
+			}
+			f := newFetcher(t, providers, Options{})
+			fastHedge(f, 50*time.Millisecond)
+			if f.ReadAheadConnections() == 0 {
+				t.Error("nothing is read ahead")
+			}
+			wantBody(t, f, id, "bought once")
+			for i, s := range servers {
+				want := 0
+				if i <= tc.refusals {
+					want = 1
+				}
+				if n := s.Stats().Commands["BODY"]; n != want {
+					t.Errorf("account %d was asked %d times, want %d", i, n, want)
+				}
+			}
+		})
+	}
+}
+
 // A saturated provider remains undecided during the race. The normal loop
 // can wait for it once the available unmetered providers have refused.
 func TestStartupRaceSkipsBusyProviderUntilNormalLoop(t *testing.T) {

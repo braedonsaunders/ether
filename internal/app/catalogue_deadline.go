@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,10 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 				release := sync.OnceFunc(func() { gate.Release(1) })
 				// Early returns and timed-out handlers still release on exit.
 				defer release()
+				// A page that waits for its list's number leaves its place to others. It
+				// doesn't take one again: it holds the viewer's own by then, for which
+				// those in the places may be waiting. That one bounds it from there on.
+				r = r.WithContext(core.WithPlaceBack(r.Context(), release))
 				if render != nil {
 					ctx := r.Context()
 					rendering := false
@@ -82,7 +87,13 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 		return store.WithCatalogueRead(ctx)
 	}
 	// Keep listing and home capacity separate for each authenticated viewer.
-	var homeViewers, listingViewers catalogueViewerSlots
+	var homeViewers, listingViewers, continueViewers catalogueViewerSlots
+	// A Home keeps its admission until it is built. Continue Watching has the viewer's
+	// own few titles and is the first row an app shows, so it never waits for one.
+	var continueAdmission *semaphore.Weighted
+	if admission != nil && surface == "plex" {
+		continueAdmission = semaphore.NewWeighted(store.PostgresCatalogueCapacity)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if surface == "plex" && plex.MetadataPublicationRead(r) {
 			ctx := r.Context()
@@ -98,8 +109,10 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
-		if sqliteReadGate != nil && (r.Method != http.MethodGet && r.Method != http.MethodHead || catalogueDeadlineRoute(surface, r) || mediaBrowserProgrammeList(surface, r) || (surface == "plex" && plexEnrichmentReadRoute(r))) {
-			defer sqliteReadGate.ClientRequest()()
+		if sqliteReadGate != nil && asksForPage(surface, r) {
+			ctx, done := countWaiting(r.Context(), sqliteReadGate.ClientRequest)
+			defer done()
+			r = r.WithContext(ctx)
 		}
 		if mediaBrowserProgrammeList(surface, r) {
 			ctx := withReader(store.WithBulkCatalogueRead(r.Context()))
@@ -134,8 +147,11 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 		home := hubOverview || floorHome || catalogueHomeRoute(surface, r.URL.Path)
 		hasViewerAdmission := surface == "plex" || surface == "jellyfin" || surface == "emby"
 		if hasViewerAdmission {
-			viewers, limit := &listingViewers, int64(2)
-			if home {
+			viewers, limit, gate := &listingViewers, int64(2), admission
+			switch {
+			case surface == "plex" && plex.ContinueWatchingRead(r):
+				viewers, gate = &continueViewers, continueAdmission
+			case home:
 				viewers, limit = &homeViewers, 3
 			}
 			ctx = frontend.WithCatalogueViewerAdmission(ctx, func(ctx context.Context, id int64) (func(), error) {
@@ -144,10 +160,10 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 				if err != nil {
 					return nil, err
 				}
-				if admission == nil {
+				if gate == nil {
 					return releaseViewer, nil
 				}
-				releaseDB, err := acquireCatalogueAdmission(ctx, admission, reserve, home)
+				releaseDB, err := acquireCatalogueAdmission(ctx, gate, reserve, home)
 				if err != nil {
 					releaseViewer()
 					return nil, err
@@ -211,6 +227,9 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 		// still bounds both stages if the client cancels or sets a deadline.
 		ctx, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
+		if mediaBrowserItems(surface, r.URL.Path) {
+			ctx = core.WithCardCounts(ctx, cardCountsPatience)
+		}
 		handler.ServeHTTP(w, r.WithContext(ctx))
 		if outcome, ok := ctx.Value(catalogueOutcomeKey{}).(*catalogueOutcome); ok {
 			switch {
@@ -221,6 +240,50 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 			}
 		}
 	})
+}
+
+// asksForPage tells the requests of an app that somebody waits for from its pictures,
+// streams and event connections.
+func asksForPage(surface string, r *http.Request) bool {
+	return r.Method != http.MethodGet && r.Method != http.MethodHead || catalogueDeadlineRoute(surface, r) ||
+		mediaBrowserProgrammeList(surface, r) || surface == "plex" && plexEnrichmentReadRoute(r) || opensOrSearches(surface, r.URL.Path)
+}
+
+// opensOrSearches reports a search, or the page of a title, a person, a collection or a guide,
+// of an app whose lists alone have a deadline. What an app asks for again and again beside a
+// page, and what it plays, isn't one.
+func opensOrSearches(surface, path string) bool {
+	switch surface {
+	case "vela":
+		path = strings.TrimPrefix(path, "/vela/v0")
+		switch path {
+		case "/search", "/calendar", "/recent", "/favorites/titles", "/playlists", "/live/channels", "/live/guide", "/live/guide/window":
+			return true
+		}
+		parts := strings.Split(strings.Trim(path, "/"), "/")
+		switch parts[0] {
+		case "titles":
+			return len(parts) == 2 || len(parts) == 3 && slices.Contains([]string{"continuation", "extras", "versions"}, parts[2])
+		case "people", "collections":
+			return len(parts) == 2 || len(parts) == 3
+		case "playlists":
+			return len(parts) == 2 && parts[1] != "import" || len(parts) == 3 && parts[2] == "entries"
+		}
+	case "silo":
+		path = strings.TrimPrefix(strings.TrimPrefix(path, "/silo"), "/api/v2")
+		return path == "/search" || path == "/collections" || strings.HasPrefix(path, "/collections/") ||
+			strings.HasPrefix(path, "/catalog/") && !strings.HasSuffix(path, "/capabilities")
+	case "jellyfin", "emby":
+		path = mediaBrowserCataloguePath(surface, path)
+		switch path {
+		case "artists", "genres", "persons", "studios", "years", "items/filters", "items/filters2", "items/suggestions", "shows/upcoming", "livetv/channels":
+			return true
+		}
+		parts := strings.Split(strings.Trim(path, "/"), "/")
+		return len(parts) == 2 && slices.Contains([]string{"items", "artists", "genres", "persons", "studios"}, parts[0]) ||
+			len(parts) == 4 && parts[0] == "users" && parts[2] == "items"
+	}
+	return false
 }
 
 func plexEnrichmentReadRoute(r *http.Request) bool {
@@ -288,6 +351,18 @@ func catalogueDeadlineRoute(surface string, r *http.Request) bool {
 func mediaBrowserCataloguePath(surface, path string) string {
 	path = strings.TrimPrefix(strings.ToLower(path), "/"+surface+"/")
 	return strings.TrimPrefix(path, "/")
+}
+
+// cardCountsPatience is how long a list of Jellyfin's and Emby's apps waits for the
+// numbers on its cards. Both take a series without them.
+var cardCountsPatience = 3 * time.Second
+
+func mediaBrowserItems(surface, path string) bool {
+	if surface != "jellyfin" && surface != "emby" {
+		return false
+	}
+	path = mediaBrowserCataloguePath(surface, path)
+	return path == "items" || strings.HasPrefix(path, "users/") && strings.HasSuffix(path, "/items")
 }
 
 func jellyfinReadLeaseRoute(path string) bool {

@@ -84,10 +84,10 @@ func (s *Store) usenetSources(profile string) bool {
 
 // ProfileUses counts what is kept with each profile, by name.
 func (s *Store) ProfileUses(ctx context.Context) (out []ProfileUse, err error) {
-	if ok, err := s.applied(ctx, "keep", 1); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return nil, err
 	}
-	imports, err := s.applied(ctx, "keep", importStep)
+	imports, err := s.applied(ctx, "keep", SchemaStep)
 	if err != nil {
 		return nil, err
 	}
@@ -138,10 +138,10 @@ func (s *Store) MoveProfiles(ctx context.Context, moves []ProfileMove) error {
 	if len(moves) == 0 {
 		return nil
 	}
-	if ok, err := s.applied(ctx, "keep", 1); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
-	imports, err := s.applied(ctx, "keep", importStep)
+	imports, err := s.applied(ctx, "keep", SchemaStep)
 	if err != nil {
 		return err
 	}
@@ -252,7 +252,7 @@ func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
 		// What was found with the same profile stays a title's list. With another one
 		// it is out of date, by the name it has.
 		if m.Renamed {
-			if ok, err := st.applied(ctx, "keep", seasonStep); err != nil {
+			if ok, err := st.applied(ctx, "keep", SchemaStep); err != nil {
 				return err
 			} else if ok {
 				if err := st.lockSeasonEpisodes(ctx, `profile=?`, m.From); err != nil {
@@ -299,7 +299,7 @@ func (s *Store) askMoved(ctx context.Context, shows []int64, profile string) (in
 	if has, _ := s.seasonSources(profile); !has || len(shows) == 0 {
 		return 0, nil
 	}
-	if ok, err := s.applied(ctx, "keep", showReasonsStep, showPassStep, seasonAutoStep, seasonTurnStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return 0, err
 	}
 	at, err := s.DatabaseTime(ctx)

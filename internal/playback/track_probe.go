@@ -132,6 +132,7 @@ func (m *Manager) startTrackProbe(parent context.Context, g *generation) {
 			info.StartupMedia = g.info.StartupMedia
 		}
 		g.info = core.CloneMediaInfo(*info)
+		g.previewMediaVersion.Add(1)
 		g.mu.Unlock()
 		notify() // Metadata readers need the snapshot, not a database write.
 		m.persistReleaseProbe(ctx, g.res.Release, g.res.NZB, *info)

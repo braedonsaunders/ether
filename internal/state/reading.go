@@ -125,68 +125,83 @@ func (s *State) SetReadingProgress(ctx context.Context, userID int64, key core.R
 		return ErrInvalidReadingProgress
 	}
 	label := strings.TrimSpace(progress.Label)
-	if err := s.applyPendingReadingActions(ctx, userID, key); err != nil {
-		return err
-	}
-	return s.update(ctx, userID, []core.RatingKey{key}, func(cur *row, now time.Time) (bool, bool, []Event) {
-		effectiveObserved := now
-		var clientNS int64
-		if !progress.ObservedAt.IsZero() {
-			obs := readingObservation(progress.ObservedAt)
-			clientNS = obs.UnixNano()
-			effectiveObserved = obs
-			if maxObs := now.Add(ReadingObservedMaxSkew); obs.After(maxObs) {
-				effectiveObserved = maxObs
-			}
-			if cur.ignoresReadingObservation(effectiveObserved, clientNS, locator, progress.Fraction, label) {
-				cur.skipSave = true
-				return false, false, nil
+	progress.Locator, progress.Label = locator, label
+	w := progressWrite{kind: watchProgress, at: s.now().UTC(), origin: originFrom(ctx), reading: &progress}
+	return s.writeOrWait(ctx, userID, key, w, func(ctx context.Context) error {
+		if err := s.applyPendingReadingActions(ctx, userID, key); err != nil {
+			return err
+		}
+		return s.update(ctx, userID, []core.RatingKey{key}, readingChange(userID, w))
+	}, func(_, _ core.WatchStatus) {
+		// As when it is stored: a book that is read goes back into Continue.
+		if progress.Fraction > 0 && progress.Fraction < ReadingCompletedThreshold {
+			if err := s.RestoreContinue(ctx, userID, key); err != nil {
+				s.log.Debug("state: a book is not put back into Continue yet", "err", err)
 			}
 		}
+	})
+}
 
-		cur.readingClientObservedAt = clientNS
-		cur.ws.Reading = &core.ReadingProgress{
-			Locator:    locator,
-			Fraction:   progress.Fraction,
-			Label:      label,
-			ObservedAt: effectiveObserved,
-			UpdatedAt:  now,
+func readingChange(userID int64, w progressWrite) rowChange {
+	return func(cur *row, now time.Time) (bool, bool, []Event) {
+		effect := cur.applyReading(w, now)
+		if !effect.applied {
+			cur.skipSave = true
+			return false, false, nil
 		}
-		cur.ws.LastViewedAt = now
-		cur.ws.UpdatedAt = now
-		cur.watchAt = now
-
-		completed := false
-		if progress.Fraction >= ReadingCompletedThreshold {
-			if !cur.counted {
-				if cur.ws.ViewCount == 0 {
-					cur.ws.ViewCount = 1
-				} else {
-					cur.ws.ViewCount++
-				}
-				completed = true
-			}
-			cur.counted = true
-		} else if progress.Fraction > 0 {
-			cur.restoreReadingContinue = true
-		}
-
+		cur.restoreReadingContinue = w.reading.Fraction > 0 && w.reading.Fraction < ReadingCompletedThreshold
 		ev := Event{
 			Kind:      EventProgress,
 			UserID:    userID,
 			Key:       cur.ws.Key,
-			Fraction:  progress.Fraction,
-			Completed: completed,
+			Fraction:  w.reading.Fraction,
+			Completed: effect.completed,
 			At:        now,
 		}
 		evs := []Event{ev}
-		if completed {
+		if effect.completed {
 			comp := ev
 			comp.Kind = EventCompleted
 			evs = append(evs, comp)
 		}
-		return completed, completed, evs
-	})
+		return effect.completed, effect.completed, evs
+	}
+}
+
+func (cur *row) applyReading(w progressWrite, now time.Time) watchEffect {
+	progress := *w.reading
+	effectiveObserved := now
+	var clientNS int64
+	if !progress.ObservedAt.IsZero() {
+		obs := readingObservation(progress.ObservedAt)
+		clientNS = obs.UnixNano()
+		effectiveObserved = obs
+		if maxObs := now.Add(ReadingObservedMaxSkew); obs.After(maxObs) {
+			effectiveObserved = maxObs
+		}
+		if cur.ignoresReadingObservation(effectiveObserved, clientNS, progress.Locator, progress.Fraction, progress.Label) {
+			return watchEffect{}
+		}
+	}
+	cur.readingClientObservedAt = clientNS
+	cur.ws.Reading = &core.ReadingProgress{
+		Locator:    progress.Locator,
+		Fraction:   progress.Fraction,
+		Label:      progress.Label,
+		ObservedAt: effectiveObserved,
+		UpdatedAt:  now,
+	}
+	cur.ws.LastViewedAt = now
+	cur.ws.UpdatedAt = now
+	cur.watchAt = now
+	completed := progress.Fraction >= ReadingCompletedThreshold && !cur.counted
+	if completed {
+		cur.ws.ViewCount++
+	}
+	if progress.Fraction >= ReadingCompletedThreshold {
+		cur.counted = true
+	}
+	return watchEffect{applied: true, completed: completed, fraction: progress.Fraction}
 }
 
 // Standalone manual watch actions may still be queued when the next page
@@ -195,7 +210,7 @@ func (s *State) applyPendingReadingActions(ctx context.Context, uid int64, key c
 	if s.pending == nil {
 		return nil
 	}
-	k := progressKey{uid, key}
+	k := progressKey{user: uid, key: key}
 	w, ok := s.pending.snapshot(uid, []core.RatingKey{key})[key]
 	if !ok {
 		return nil

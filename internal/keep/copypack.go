@@ -66,7 +66,7 @@ func (t *Seasons) betterByPacks(ctx context.Context, now time.Time) (did bool, n
 	if t.BindBetter == nil {
 		return false, next, nil
 	}
-	if ok, err := t.Store.applied(ctx, "keep", upgradeStep); err != nil || !ok {
+	if ok, err := t.Store.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return false, next, err
 	}
 	p := &t.packs

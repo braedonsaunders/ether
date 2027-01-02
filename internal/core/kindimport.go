@@ -8,6 +8,7 @@ const MaxPlaylistImportTracks = 500
 // ImportTrack describes one track of a playlist being imported, as the link
 // or file gave it.
 type ImportTrack struct {
+	Kind        string  `json:"kind,omitempty"`
 	Title       string  `json:"title"`
 	Artist      string  `json:"artist"`
 	Album       string  `json:"album,omitempty"`
@@ -35,6 +36,7 @@ type KindImportResponse struct {
 // KindIdentifyRequest asks a kind's plugin to find its items for tracks.
 type KindIdentifyRequest struct {
 	Tracks []ImportTrack `json:"tracks"`
+	Local  []KindItem    `json:"local,omitempty"`
 }
 
 // KindIdentifyMatch is the plugin's answer for one requested track (by its

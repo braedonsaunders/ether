@@ -145,7 +145,9 @@ func adError(status int, code, msg string) error {
 		return ErrBlocked
 	case code == "MAGNET_PROCESSING":
 		return fmt.Errorf("alldebrid: %s: %w", msg, errDuplicateTorrent)
-	case strings.HasPrefix(code, "AUTH_") || strings.HasSuffix(code, "MUST_BE_PREMIUM") || code == "MUST_BE_PREMIUM" || code == "FREE_TRIAL_LIMIT_REACHED" || code == "ACCOUNT_INVALID":
+	case strings.HasSuffix(code, "MUST_BE_PREMIUM") || code == "FREE_TRIAL_LIMIT_REACHED":
+		return fmt.Errorf("alldebrid: %s: %w", msg, errPlan)
+	case strings.HasPrefix(code, "AUTH_") || code == "ACCOUNT_INVALID":
 		return fmt.Errorf("alldebrid: %s: %w", msg, ErrAuth)
 	case code == "MAGNET_INVALID_ID" || code == "LINK_DOWN" || code == "LINK_NOT_FOUND" || code == "MAGNET_NOT_FOUND" || code == "LINK_NOT_SUPPORTED" || code == "LINK_HOST_NOT_SUPPORTED" || code == "MAGNET_LINKS_REMOVED":
 		return fmt.Errorf("alldebrid: %s: %w", msg, ErrGone)
@@ -630,6 +632,9 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 			// when the upload answers with its id.
 			receipt := ms[0]
 			id, ready = receipt.ID.String(), receipt.Ready != nil && *receipt.Ready
+			if id != "" {
+				p.pace.notePlanAccess()
+			}
 			added = !slices.Contains(held.failed, id)
 			if !held.complete {
 				baselineAt = time.Time{}
@@ -750,6 +755,7 @@ func (p *allDebrid) link(ctx context.Context, h Handle) (DirectLink, error) {
 		// Delayed links need a second polling API; treat as temporarily unavailable.
 		return DirectLink{}, fmt.Errorf("alldebrid: link generation delayed: %w", ErrPending)
 	}
+	p.pace.notePlanLink(p.key, out.Link)
 	return DirectLink{URL: out.Link, Size: out.Filesize, Expires: p.opts.Now().Add(allDebridLinkTTL)}, nil
 }
 

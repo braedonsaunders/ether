@@ -52,10 +52,14 @@ func (s *Service) ReportRelease(ctx context.Context, userID int64, viewer Ref, t
 		Facts:  map[string]string{"releaseName": clip(Scrub(releaseName), 300), "titleKey": title.Key},
 	}
 	s.recordMu.Lock()
-	opened, r, err := s.recordViewerReport(ctx, userID, o)
-	for attempt := 0; attempt < 3 && (uniqueViolation(err) || errors.Is(err, ErrNotFound)) && ctx.Err() == nil; attempt++ {
+	var (
+		opened bool
+		r      *record
+	)
+	err := again(ctx, func() (err error) {
 		opened, r, err = s.recordViewerReport(ctx, userID, o)
-	}
+		return err
+	})
 	s.recordMu.Unlock()
 	if err != nil {
 		return "", err

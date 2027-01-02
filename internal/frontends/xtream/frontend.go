@@ -174,6 +174,9 @@ func jsonResponse(w http.ResponseWriter, v any) {
 }
 func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 	l, err := i.authenticate(r)
+	if frontend.SignInUnanswered(w, err) {
+		return
+	}
 	if err != nil {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		status := http.StatusUnauthorized

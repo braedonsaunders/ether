@@ -185,13 +185,15 @@ Every `playback.session.*`, `playback.stream.*`, `playback.marker.*`, and `playb
 36. `resolver.pin.unhealthy` — `{titleKey, titleName, releaseId, status, reason}` *(critical)*
 37. `resolver.pin.rejected` — `{titleKey, titleName, releaseId, client, reason}`
 
-#### `indexer` (6)
+#### `indexer` (8)
 38. `indexer.request.failed` — `{indexerId, indexerName, kind, statusCode, error, latencyMs}`
 39. `indexer.service.outage` — `{indexerId, indexerName, kind, consecutiveFailures, error}` *(critical)*
 40. `indexer.service.recovered` — `{indexerId, indexerName, kind, outageDurationMs}`
 41. `indexer.budget.warning` — `{indexerId, indexerName, metric, used, limit, percentUsed}`
 42. `indexer.budget.exhausted` — `{indexerId, indexerName, metric, used, limit, resetsAt}`
 43. `indexer.rate.limited` — `{indexerId, indexerName, retryAfterMs, statusCode}`
+- `indexer.account.refused` — `{indexerId, indexerName, code, message, since, retryAt}` *(critical)*
+- `indexer.account.accepted` — `{indexerId, indexerName}`
 
 #### `provider` (8)
 44. `provider.service.outage` — `{providerId, providerName, kind, error, backoffSec}` *(critical)*

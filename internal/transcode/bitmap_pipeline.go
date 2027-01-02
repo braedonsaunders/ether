@@ -29,12 +29,26 @@ func bitmapPipeline(s runSpec, v *core.StreamInfo, pic picturePlan, accel string
 		if pic.tonemap {
 			method := s.vaapiToneMethod(v, pic)
 			if method == "" {
+				// Size both canvases before compositing. Let the ordinary
+				// non-burn path scale on VAAPI when decode is available.
+				if f.drmGraphics(s.Accel).Vendor == "amd" && f.hasFilter("tonemapx") && f.hasFilter("overlay") && f.hasFilter("hwupload") {
+					size := func(c []string) []string {
+						if pic.scaling {
+							return append(c, fmt.Sprintf("scale=%d:%d", pic.w, pic.h))
+						}
+						return c
+					}
+					input, chain, _ = planFilterChain(s, v, pic, accel, false, size, func(c []string) []string { return c })
+					if slices.ContainsFunc(chain, func(part string) bool { return strings.HasPrefix(part, "tonemapx=") }) {
+						return input, chain, "overlay=eof_action=pass,format=" + swFmt + ",hwupload", "", true
+					}
+				}
 				return
 			}
 			if method == vaapiToneVulkanDirect {
 				method = vaapiToneVulkanVPP // Bitmap overlay has its own surface and interop probes.
 			}
-			input, chain, _ = vaapiToneGraph(method, vaapiDevice(s.Accel), pic.w, pic.h, s.canGPUDecode(), false, false)
+			input, chain, _ = vaapiToneGraph(f.openCLPeak, method, vaapiDevice(s.Accel), pic.w, pic.h, s.canGPUDecode(), false, false)
 			ok = true
 		} else if s.canGPUDecode() && !s.Accel.NoGPUScale && f.hasFilter("scale_vaapi") {
 			input = []string{"-vaapi_device", vaapiDevice(s.Accel), "-filter_hw_device", vaapiDeviceName, "-hwaccel", "vaapi", "-hwaccel_device", vaapiDeviceName, "-hwaccel_output_format", "vaapi"}
@@ -128,7 +142,7 @@ func bitmapPipeline(s runSpec, v *core.StreamInfo, pic picturePlan, accel string
 			input = append(input, "-hwaccel", "d3d11va")
 		}
 	}
-	chain = []string{"format=p010le", "hwupload", "tonemap_opencl=tonemap=hable:desat=0:format=nv12:t=bt709:m=bt709:p=bt709", "hwdownload", "format=nv12", fmt.Sprintf("scale=%d:%d", pic.w, pic.h)}
+	chain = []string{"format=p010le", "hwupload", openCLTone(f.openCLPeak, true), "hwdownload", "format=nv12", fmt.Sprintf("scale=%d:%d", pic.w, pic.h)}
 	if len(download) > 0 {
 		if download[len(download)-1] == chain[0] {
 			chain = chain[1:]

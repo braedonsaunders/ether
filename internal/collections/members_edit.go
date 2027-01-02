@@ -102,7 +102,11 @@ func (s *Service) saveMemberEdit(ctx context.Context, row *specRow, sp core.Coll
 	if err := store.MaintainPluginShelves(ctx, tx, store.DialectOf(s.db), removed...); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.endBuilds(row.id, membershipKey(asStored(sp)))
+	return nil
 }
 
 // MemberEdit reports a membership edit: the saved collection, how many

@@ -14,8 +14,8 @@ import (
 func TestStreamRenewalExpiryAndDenial(t *testing.T) {
 	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
 	s := testService(t, Options{Now: func() time.Time { return now }})
-	s.SetPluginStreamURLAuthorizer(func(ctx context.Context, _ string, _ *url.URL, _ func() bool) (context.Context, bool, error) {
-		return ctx, false, nil
+	s.SetPluginStreamURLAuthorizer(func(ctx context.Context, _ string, _ *url.URL, _ *url.URL, _ func(string) bool) (context.Context, bool, bool, error) {
+		return ctx, false, false, nil
 	})
 	expires := now.Add(40 * time.Second)
 	s.SetStreamOpener(func(context.Context, Channel, StreamSource) (OpenedStream, error) {

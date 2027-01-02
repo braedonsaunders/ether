@@ -19,7 +19,7 @@ import { PlexMark } from "../../components/integration-brands";
 import { TitleSearch } from "../../components/pickers";
 import { SettingsRow } from "../../components/SettingsRow";
 import { t, tn, tx } from "../../i18n";
-import { formatDateTime } from "../../lib/format";
+import { formatDateTime, formatNumber } from "../../lib/format";
 import { api, apiFetch } from "../../lib/api";
 import { useAsync } from "../../lib/hooks";
 
@@ -505,11 +505,17 @@ export function PlexServersManager({
     // loadAccounts only sets state; re-running on accounts would refetch failures.
   }, [serverIDs]);
 
-  const anyBackfillRunning = (servers.data ?? []).some((s) =>
-    s.viewers.some((v) => v.inBackfill?.running || v.outBackfill?.running),
+  // Full-history syncs and library checks run behind the page; follow them.
+  // A check is not done while it still waits to start or has titles to match.
+  const anyRunning = (servers.data ?? []).some(
+    (s) =>
+      s.viewers.some((v) => v.inBackfill?.running || v.outBackfill?.running) ||
+      (s.stepAside &&
+        (s.stepAsideStatus?.state === "checking" ||
+          (enabled && ["never", "matching"].includes(s.stepAsideStatus?.state ?? "")))),
   );
   useEffect(() => {
-    if (!anyBackfillRunning) return;
+    if (!anyRunning) return;
     let ctrl: AbortController | null = null;
     const timer = setInterval(() => {
       ctrl?.abort();
@@ -522,7 +528,7 @@ export function PlexServersManager({
       clearInterval(timer);
       ctrl?.abort();
     };
-  }, [anyBackfillRunning]);
+  }, [anyRunning]);
 
   const openMapping = (srv: PMSServer, account: PMSAccount) => {
     const m = srv.viewers.find((v) => v.accountId === account.id);
@@ -726,8 +732,21 @@ export function PlexServersManager({
                       "Hide movies this server already has from Plex apps. A show stays in Ether until this server has every aired episode.",
                     )}
                   </span>
-                  {srv.stepAside && srv.stepAsideStatus ? (
-                    <span className="block">
+                  {srv.stepAside && srv.stepAsideStatus?.state === "checking" ? (
+                    <span className="flex items-center gap-2 text-fg">
+                      <Spinner size={14} label={t("Checking this server's library…")} />
+                      {srv.stepAsideStatus.checked
+                        ? t("Checking this server's library… {count} items checked", {
+                            count: formatNumber(srv.stepAsideStatus.checked),
+                          })
+                        : t("Checking this server's library…")}
+                    </span>
+                  ) : srv.stepAside && srv.stepAsideStatus ? (
+                    <span
+                      className={
+                        srv.stepAsideStatus.state === "failed" ? "block text-warning" : "block"
+                      }
+                    >
                       {t(
                         "{state} · {movies} movies, {shows} shows, {episodes} episodes stepped aside · last checked {when}",
                         {

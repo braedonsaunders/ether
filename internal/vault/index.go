@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/namematch"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -51,59 +52,65 @@ func vaultListIndexes(name string) string {
 // filled here reaches the full-text index through its update trigger.
 func nameSortChunk(d store.Dialect) store.BackfillChunk {
 	return func(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+		if d == store.SQLite {
+			return store.ByKey(ctx, tx, "vault_releases", "key", cursor, nameSortRows, func(r store.KeyRange) error {
+				return nameSortSQLite(ctx, tx, r)
+			})
+		}
 		r, err := store.NextKeyRange(ctx, tx, "vault_releases", "", "key", cursor, nameSortRows)
 		if err != nil {
 			return "", false, err
 		}
-		if d == store.Postgres {
-			// Pure 7-bit ASCII names fold identically via translate and
-			// namematch.Fold; namematch_fold is the SQL twin of the rest.
-			_, err := tx.ExecContext(ctx, `UPDATE vault_releases SET name_sort = CASE
+		// Pure 7-bit ASCII names fold identically via translate and
+		// namematch.Fold; namematch_fold is the SQL twin of the rest.
+		_, err = tx.ExecContext(ctx, `UPDATE vault_releases SET name_sort = CASE
 			WHEN octet_length(name) = length(name) THEN translate(name, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
 			ELSE namematch_fold(name) END
 			WHERE `+r.Where+` AND name <> '' AND name_sort = ''`, r.Args...)
-			return r.Next, r.Last, err
+		return r.Next, r.Last, err
+	}
+}
+
+func nameSortSQLite(ctx context.Context, tx *sql.Tx, r store.KeyRange) error {
+	// Pure 7-bit ASCII rows fold identically in SQLite's lower() and
+	// namematch.Fold; the rest fold in Go with the write path's helper.
+	if _, err := tx.ExecContext(ctx, `UPDATE vault_releases SET name_sort=lower(name) WHERE `+r.Where+
+		` AND name<>'' AND name_sort='' AND name NOT GLOB '`+store.SQLiteNonASCIIGlob+`'`, r.Args...); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT key,name FROM vault_releases WHERE `+r.Where+
+		` AND name_sort='' AND name GLOB '`+store.SQLiteNonASCIIGlob+`'`, r.Args...)
+	if err != nil {
+		return err
+	}
+	folded := map[string]string{}
+	for rows.Next() {
+		var key, name string
+		if err := rows.Scan(&key, &name); err != nil {
+			rows.Close()
+			return err
 		}
-		// Pure 7-bit ASCII rows fold identically in SQLite's lower() and
-		// namematch.Fold; the rest fold in Go with the write path's helper.
-		if _, err := tx.ExecContext(ctx, `UPDATE vault_releases SET name_sort=lower(name) WHERE `+r.Where+
-			` AND name<>'' AND name_sort='' AND name NOT GLOB '`+store.SQLiteNonASCIIGlob+`'`, r.Args...); err != nil {
-			return "", false, err
+		folded[key] = foldNameSort(name)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for key, name := range folded {
+		if _, err := tx.ExecContext(ctx, `UPDATE vault_releases SET name_sort=? WHERE key=?`, name, key); err != nil {
+			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT key,name FROM vault_releases WHERE `+r.Where+
-			` AND name_sort='' AND name GLOB '`+store.SQLiteNonASCIIGlob+`'`, r.Args...)
-		if err != nil {
-			return "", false, err
-		}
-		folded := map[string]string{}
-		for rows.Next() {
-			var key, name string
-			if err := rows.Scan(&key, &name); err != nil {
-				rows.Close()
-				return "", false, err
-			}
-			folded[key] = foldNameSort(name)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return "", false, err
-		}
-		for key, name := range folded {
-			if _, err := tx.ExecContext(ctx, `UPDATE vault_releases SET name_sort=? WHERE key=?`, name, key); err != nil {
-				return "", false, err
-			}
-		}
-		// A name filled above reached the full-text index through its
-		// update trigger; index the range's other rows (empty names) here.
-		// The triggers only remove a row the index holds.
-		if _, err := tx.ExecContext(ctx, `INSERT INTO vault_releases_fts(rowid, name_sort)
+	}
+	// A name filled above reached the full-text index through its
+	// update trigger; index the range's other rows (empty names) here.
+	// The triggers only remove a row the index holds.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO vault_releases_fts(rowid, name_sort)
  SELECT rowid,name_sort FROM vault_releases WHERE `+r.Where+`
  AND NOT EXISTS (SELECT 1 FROM vault_releases_fts_docsize d WHERE d.id=vault_releases.rowid)`, r.Args...); err != nil {
-			return "", false, err
-		}
-		return r.Next, r.Last, nil
+		return err
 	}
+	return nil
 }
 
 // unfilledNameSearchPlan matches folded against the folded names while
@@ -325,6 +332,8 @@ CREATE TABLE vault_recheck_lease (id INTEGER PRIMARY KEY, node_id TEXT NOT NULL 
 INSERT INTO vault_recheck_lease(id) VALUES (1);
 `)
 	store.RegisterLocalTable("vault_recheck_lease")
+	// How often the Rechecker looked again at a Dead record (Entry.Looks).
+	store.Register("vault", 27, `ALTER TABLE vault_releases ADD COLUMN dead_looks INTEGER NOT NULL DEFAULT 0;`)
 }
 
 const (
@@ -750,7 +759,7 @@ func (v *library) resolveSourceSearchPlanWithGen(ctx context.Context, q string, 
 	}, nil
 }
 
-const columns = "key,kind,name,title_key,tmdb,year,season,episode,size,segments,source,added,last_used,uses,health,health_at,private,profile_fp,info,cache_id,owner_match,catalog_key,title_type,tvdb,imdb"
+const columns = "key,kind,name,title_key,tmdb,year,season,episode,size,segments,source,added,last_used,uses,health,health_at,private,profile_fp,info,cache_id,owner_match,catalog_key,title_type,tvdb,imdb,outcome_scope"
 
 const (
 	distinctSourceFirstSQL = `SELECT source FROM vault_releases WHERE dead=0 ORDER BY source ASC LIMIT 1`
@@ -766,7 +775,7 @@ func scanEntry(row interface{ Scan(...any) error }, extra ...any) (Entry, error)
 	var added, used, health int64
 	var raw string
 	var private, ownerMatch int
-	e := row.Scan(append([]any{&x.Key, &x.Kind, &x.Name, &x.TitleKey, &x.Binding.IDs.TMDB, &x.Year, &x.Season, &x.Episode, &x.Size, &x.Segments, &x.Source, &added, &used, &x.Uses, &x.Health, &health, &private, &x.ProfileFP, &raw, &x.CacheID, &ownerMatch, &x.Binding.Key, &x.Binding.Type, &x.Binding.IDs.TVDB, &x.Binding.IDs.IMDB}, extra...)...)
+	e := row.Scan(append([]any{&x.Key, &x.Kind, &x.Name, &x.TitleKey, &x.Binding.IDs.TMDB, &x.Year, &x.Season, &x.Episode, &x.Size, &x.Segments, &x.Source, &added, &used, &x.Uses, &x.Health, &health, &private, &x.ProfileFP, &raw, &x.CacheID, &ownerMatch, &x.Binding.Key, &x.Binding.Type, &x.Binding.IDs.TVDB, &x.Binding.IDs.IMDB, &x.Scope}, extra...)...)
 	x.OwnerMatch = ownerMatch != 0
 	if errors.Is(e, sql.ErrNoRows) {
 		return x, ErrNotFound
@@ -794,7 +803,7 @@ func scanPageRow(row interface{ Scan(...any) error }) (pageRow, error) {
 	var added, used, health int64
 	var raw string
 	var private, ownerMatch int
-	e := row.Scan(&out.entry.Key, &out.entry.Kind, &out.entry.Name, &out.entry.TitleKey, &out.entry.Binding.IDs.TMDB, &out.entry.Year, &out.entry.Season, &out.entry.Episode, &out.entry.Size, &out.entry.Segments, &out.entry.Source, &added, &used, &out.entry.Uses, &out.entry.Health, &health, &private, &out.entry.ProfileFP, &raw, &out.entry.CacheID, &ownerMatch, &out.entry.Binding.Key, &out.entry.Binding.Type, &out.entry.Binding.IDs.TVDB, &out.entry.Binding.IDs.IMDB, &out.nameSort)
+	e := row.Scan(&out.entry.Key, &out.entry.Kind, &out.entry.Name, &out.entry.TitleKey, &out.entry.Binding.IDs.TMDB, &out.entry.Year, &out.entry.Season, &out.entry.Episode, &out.entry.Size, &out.entry.Segments, &out.entry.Source, &added, &used, &out.entry.Uses, &out.entry.Health, &health, &private, &out.entry.ProfileFP, &raw, &out.entry.CacheID, &ownerMatch, &out.entry.Binding.Key, &out.entry.Binding.Type, &out.entry.Binding.IDs.TVDB, &out.entry.Binding.IDs.IMDB, &out.entry.Scope, &out.nameSort)
 	out.entry.OwnerMatch = ownerMatch != 0
 	if errors.Is(e, sql.ErrNoRows) {
 		return out, ErrNotFound
@@ -814,31 +823,15 @@ func scanPageRow(row interface{ Scan(...any) error }) (pageRow, error) {
 
 // SpeedSampleKeys returns a bounded window of recent NZBs, largest first.
 func (v *library) SpeedSampleKeys(ctx context.Context) ([]Key, error) {
-	rows, err := v.DB.QueryContext(ctx, `SELECT key FROM (
+	return rowset.Values[Key](v.DB.QueryContext(ctx, `SELECT key FROM (
         SELECT key,size,added FROM vault_releases r
         WHERE kind='usenet' AND dead=0 AND segments>0 AND NOT (`+pluginNZBKeyPredicate+`)
         ORDER BY added DESC,key LIMIT 32
-    ) recent ORDER BY size DESC,added DESC,key LIMIT 4`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var keys []Key
-	for rows.Next() {
-		var k Key
-		if err := rows.Scan(&k); err != nil {
-			return nil, err
-		}
-		keys = append(keys, k)
-	}
-	return keys, rows.Err()
+    ) recent ORDER BY size DESC,added DESC,key LIMIT 4`))
 }
 
 func (v *library) Entry(ctx context.Context, k Key) (Entry, error) {
-	var scope string
-	x, e := scanEntry(v.DB.QueryRowContext(ctx, "SELECT "+columns+",outcome_scope FROM vault_releases WHERE key=? AND dead=0", k), &scope)
-	x.Scope = scope
-	return x, e
+	return scan(v.DB.QueryRowContext(ctx, "SELECT "+columns+" FROM vault_releases WHERE key=? AND dead=0", k))
 }
 func (v *library) entries(ctx context.Context, where string, args ...any) ([]Entry, error) {
 	return v.queryEntries(ctx, "SELECT "+columns+" FROM vault_releases WHERE dead=0 AND "+where, args...)
@@ -1848,7 +1841,7 @@ func decodeVaultMedia(raw string) (core.MediaInfo, bool) {
 	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
 		return core.MediaInfo{}, false
 	}
-	if rec.FactsVersion != core.ProbeFactsVersion || rec.Info.Estimated || rec.Info.Video() == nil {
+	if !core.ProbeFactsCurrent(rec.FactsVersion, rec.Info) || rec.Info.Estimated || rec.Info.Video() == nil {
 		return core.MediaInfo{}, false
 	}
 	return rec.Info, true

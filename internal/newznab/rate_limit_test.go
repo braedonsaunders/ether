@@ -197,3 +197,40 @@ func TestClearingPersonalCapsPreservesUsage(t *testing.T) {
 		t.Fatalf("usage lost: %+v %v", r, err)
 	}
 }
+
+// An indexer that asks Ether to slow down is left alone at once, also while an index that is
+// built holds the database's only writer, and whoever waits for a copy goes on with the
+// others. The pause is stored in the end: it outlives a restart.
+func TestAnIndexerPauseDoesNotWaitForTheWriter(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(ctx, t.TempDir()) // others read beside the writer
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	defer store.TrackBookkeeping(db)()
+	now := time.Now()
+	cfg, opts := testConfig("http://indexer.invalid"), Options{Now: func() time.Time { return now }}
+	c := New(cfg, db, opts)
+	writer, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	if _, err := writer.ExecContext(ctx, `CREATE TABLE built(x)`); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.recordRateLimit(ctx, "120", apiError(429, "limited"))
+	if err := c.activeCooldown(); !errors.Is(err, core.ErrBudgetExhausted) {
+		t.Errorf("the indexer is asked again: %v", err)
+	}
+	if err := writer.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if idle := store.BookkeepingIdle(db); idle != nil {
+		<-idle
+	}
+	if until, err := New(cfg, db, opts).rateLimitUntil(ctx); err != nil || !until.Equal(now.Add(2*time.Minute)) {
+		t.Errorf("stored until %s, %v, want two minutes", until.Sub(now), err)
+	}
+}

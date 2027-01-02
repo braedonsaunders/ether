@@ -1026,7 +1026,7 @@ function Breaks({
       {naturalBreaks && (
         <p className="text-xs text-fg-muted">
           {t(
-            "Experimental: Ether looks for each episode's original act breaks in the background. Until it finds them, breaks fall between programmes.",
+            "Experimental: Ether learns each episode's original act breaks from its chapters and while it airs. Until it knows them, breaks fall between programmes.",
           )}
         </p>
       )}
