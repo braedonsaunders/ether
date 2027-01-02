@@ -5,15 +5,60 @@ import (
 	"context"
 	"image"
 	"image/jpeg"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/artwork"
+	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
+	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestGrantedLogoFitsWithArtworkVault(t *testing.T) {
+	// Use the source geometry seen on Roku and the same cache as a running server.
+	var pixels bytes.Buffer
+	if err := png.Encode(&pixels, image.NewGray(image.Rect(0, 0, 3222, 1294))); err != nil {
+		t.Fatal(err)
+	}
+	cache := artwork.NewImages(artwork.ImagesOptions{Database: store.OpenTest(t), Node: "test", PackDir: t.TempDir()})
+	defer cache.Close()
+	src := artworkservice.Source{
+		Images: artworkservice.NewBackedRemoteCache(cache),
+		PluginImage: func(context.Context, *core.Viewer, string, string) (string, error) {
+			return "logo", nil
+		},
+		PluginItemArtwork: func(context.Context, string, string) ([]byte, string, error) {
+			return pixels.Bytes(), "image/png", nil
+		},
+	}
+	img := frontend.Image{Kind: frontend.ImageLogo, Path: frontend.PluginImagePrefix + "logo"}
+	for _, tc := range []struct {
+		surface       frontend.Protocol
+		query         string
+		width, height int
+	}{
+		{"jellyfin", "maxWidth=300&maxHeight=65&quality=90&format=Png", 161, 65},
+		{"jellyfin", "maxwidth=300&maxheight=65&quality=90&format=Png", 161, 65},
+		{"emby", "MAXWIDTH=300&FiLlHeIgHt=65", 161, 65},
+		{"emby", "width=140&maxWidth=300&fillWidth=200&w=500", 140, 56},
+		{"jellyfin", "height=65&maxHeight=90&fillHeight=100&h=200", 161, 65},
+		{"jellyfin", "MaxWidth=200&FillWidth=140", 140, 56},
+		{"jellyfin", "width=4000&height=4000", 3222, 1294},
+		{"vela", "w=300&h=65", 161, 65},
+	} {
+		s := ImageGrantService{surface: tc.surface, artwork: src}
+		w := httptest.NewRecorder()
+		s.writeGrantedImage(w, httptest.NewRequest("GET", "/?"+tc.query, nil), nil, core.Device{}, 0, "", img)
+		cfg, err := png.DecodeConfig(w.Body)
+		if w.Code != 200 || err != nil || cfg.Width != tc.width || cfg.Height != tc.height {
+			t.Errorf("%s %s: status %d, got %dx%d (%v), want %dx%d", tc.surface, tc.query, w.Code, cfg.Width, cfg.Height, err, tc.width, tc.height)
+		}
+	}
+}
 
 type velaImagePixels []byte
 

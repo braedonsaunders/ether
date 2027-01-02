@@ -80,6 +80,7 @@ func (d *stmtDriver) open(name string) (*sqliteConn, error) {
 	}
 	conn := &sqliteConn{inner: inner, free: map[string][]driver.Stmt{}, gate: gate}
 	conn.settleWork()
+	gate.connOpened(conn)
 	return conn, nil
 }
 
@@ -136,14 +137,26 @@ type sqliteConn struct {
 	// gate admits one writer at a time among this process's connections to
 	// the database.
 	gate *writeGate
+	// reading is what it reads now, for the log (ownRead).
+	reading atomic.Pointer[openRead]
 	// sessionReady records that the registered SQLite session setups
 	// have installed their connection-local state on inner.
 	sessionReady bool
+	// sessionTried records that they ran without an error at sessionVersion,
+	// the file's schema version, though something they need was missing then.
+	sessionTried   bool
+	sessionVersion int64
+	// schemaSeen is the gate's schemaCount when the connection last read the schema, and
+	// maySchema says that a statement since then may have changed it.
+	schemaSeen int64
+	maySchema  bool
 	// setupWarned records that a commit work's setup failed on this
 	// connection and was logged; retries are not logged again.
 	setupWarned bool
 	// idleSince is when the read/write pool got the connection back.
 	idleSince time.Time
+	// coming says that sqliteConns.coming still counts it.
+	coming bool
 	// late holds statements closed after their checkout gave the connection
 	// back. Its next holder finalizes them: until then nothing else may
 	// touch the native handle, which SQLite opens without its own mutex.
@@ -195,6 +208,7 @@ type stmtConn struct {
 	// commit runs the connection's commit work; working while the work
 	// itself runs.
 	txOpen  bool
+	began   bool // a transaction of any kind, on this checkout
 	working bool
 	// quiet marks the WAL reclaimer's own checkout: its connection going
 	// back to the pool is not a reader ending (see wal_hold.go).
@@ -232,7 +246,10 @@ func (c *stmtConn) attach(ctx context.Context, writer bool) error {
 	if c.pool == nil || c.closed {
 		return driver.ErrBadConn
 	}
-	conn, err := c.pool.take(ctx, writer)
+	conn, err := c.takeForSave(ctx, writer)
+	if conn == nil && err == nil {
+		conn, err = c.pool.take(ctx, writer)
+	}
 	if err != nil {
 		return err
 	}
@@ -553,6 +570,7 @@ func (c *stmtConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.T
 			return nil, err
 		}
 	}
+	c.began = true
 	conn := c.sqliteConn
 	if gated {
 		if err := conn.ensureCapture(ctx, true); err != nil {
@@ -597,6 +615,7 @@ func (c *stmtConn) ResetSession(ctx context.Context) error {
 	if c.sqliteConn == nil {
 		return nil
 	}
+	c.began = false
 	return c.sqliteConn.resetSession(ctx)
 }
 
@@ -608,7 +627,12 @@ func (c *sqliteConn) resetSession(ctx context.Context) error {
 			return err
 		}
 	}
-	if skip, _ := ctx.Value(withoutSessionKey{}).(bool); !c.readOnlyPool && !c.sessionReady && !skip {
+	skip, _ := ctx.Value(withoutSessionKey{}).(bool)
+	setup := !c.readOnlyPool && !c.sessionReady && !skip
+	if !c.schemaRead() {
+		return c.readSchema(ctx, setup)
+	}
+	if setup {
 		// Setup reads the same schema on every connection, which says
 		// nothing about the statement that runs after it.
 		c.uncounted(func() { c.setupSession(ctx) })
@@ -637,6 +661,7 @@ func (c *stmtConn) IsValid() bool {
 	// database/sql asks as it takes the connection back, so whatever the
 	// connection read has ended. On a read-only pool of a database file
 	// that may let a held WAL be truncated (see wal_hold.go).
+	c.sqliteConn.reading.Store(nil)
 	c.sqliteConn.gate.kickReclaim()
 	return c.sqliteConn.valid()
 }
@@ -663,6 +688,7 @@ func (c *stmtConn) Close() error {
 		// even if this handle would normally be retired off the request path.
 		defer c.endTx()
 		if conn != nil {
+			defer c.pool.refillSoon()
 			return c.pool.closeAbandonedWriter(conn)
 		}
 		return nil
@@ -675,6 +701,9 @@ func (c *stmtConn) Close() error {
 	if c.quiet {
 		return c.pool.takeBack(conn, keep)
 	}
+	if !keep && !c.retire {
+		defer c.pool.refillSoon()
+	}
 	return c.pool.put(conn, keep)
 }
 
@@ -686,7 +715,13 @@ func (c *stmtConn) retireWithCheckout() {
 		return
 	}
 	c.retire = true
-	c.pool.closeIdle()
+	pool := c.pool
+	if pool.root != nil {
+		pool = pool.root
+	}
+	for _, p := range pool.withSaves() {
+		p.closeIdle()
+	}
 }
 
 func (c *stmtConn) observeIO(err error) error {
@@ -751,6 +786,7 @@ func (c *sqliteConn) closeLate() {
 }
 
 func (c *sqliteConn) closeNative() error {
+	c.gate.connClosed(c)
 	c.lateMu.Lock()
 	late := c.late
 	c.late, c.shut = nil, true
@@ -875,6 +911,12 @@ func (s stmtHold) execRecorded(ctx context.Context, args []driver.NamedValue) (d
 }
 
 func (s stmtHold) exec(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	if s.conn.gate != nil && maySchema(s.query) {
+		s.conn.maySchema = true
+		if !s.owner.txOpen {
+			defer func() { s.owner.changedSchema(ctx)() }()
+		}
+	}
 	if exec, ok := s.inner.(driver.StmtExecContext); ok {
 		return exec.ExecContext(ctx, args)
 	}
@@ -913,15 +955,19 @@ func (s stmtHold) rows(ctx context.Context, args []driver.NamedValue) (_ driver.
 			return nil, nil, s.conn.observeIO(err)
 		}
 	}
+	if s.conn.gate != nil {
+		s.conn.beginsReading(s.query)
+	}
 	rows, err := s.queryRows(ctx, args)
 	if err != nil {
+		s.owner.endsReading()
 		if finish != nil {
 			err = finish(err)
 		}
 		return nil, nil, s.conn.observeIO(err)
 	}
 	if s.conn.gate != nil {
-		rows = ioRows{rowsExtras: rowsExtras{rows}, observe: s.conn.observeIO}
+		rows = ioRows{rowsExtras: rowsExtras{rows}, observe: s.conn.observeIO, done: s.owner.endsReading}
 	}
 	return rows, finish, nil
 }
@@ -953,6 +999,12 @@ func (s stmtHold) queryRows(ctx context.Context, args []driver.NamedValue) (driv
 }
 
 func (s stmtHold) run(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	if !s.conn.schemaRead() && !s.owner.began {
+		// It changed since the checkout. For a transaction it didn't.
+		if err := s.conn.readSchema(ctx, false); err != nil {
+			return nil, err
+		}
+	}
 	if query, ok := s.inner.(driver.StmtQueryContext); ok {
 		return query.QueryContext(ctx, args)
 	}

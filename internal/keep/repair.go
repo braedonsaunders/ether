@@ -960,10 +960,6 @@ func (s *Store) FindLosses(ctx context.Context, after int64) (next int64, more b
 	return next, more, nil
 }
 
-// RepairStep is the version of Keep's schema a server has to know before a lost
-// copy is put back.
-const RepairStep = lossStep
-
 // RepairGround is what the losses rest on that no transaction tells of: which
 // accounts are in use, take adds and can be read, and which of them are frozen. When
 // it changes, the losses that waited for that are due (RepairGroundChanged), and the

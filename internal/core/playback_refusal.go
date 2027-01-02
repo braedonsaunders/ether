@@ -4,8 +4,16 @@ package core
 // preserving the protocol's existing authorization response.
 type PlaybackRefusal string
 
-func (e PlaybackRefusal) Error() string { return ErrUnauthorized.Error() }
-func (e PlaybackRefusal) Unwrap() error { return ErrUnauthorized }
+// PlaybackPolicyUnavailable is the one that refuses nothing: nobody could say,
+// because the database gave no answer. It is a play that is not ready, so every
+// protocol asks the app to try again and none of them signs it out.
+func (e PlaybackRefusal) Error() string { return e.Unwrap().Error() }
+func (e PlaybackRefusal) Unwrap() error {
+	if e == PlaybackPolicyUnavailable {
+		return ErrPlayPending
+	}
+	return ErrUnauthorized
+}
 
 const (
 	PlaybackViewerMissing        PlaybackRefusal = "viewer_missing"

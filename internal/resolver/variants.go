@@ -78,12 +78,12 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	results, ok := s.peekSearchCache(searchCacheKey(sreq))
 	titleVC := s.viewerTitleChoiceForResolve(ctx, req, nil)
 	showVC := s.viewerShowChoiceForResolve(req)
-	ownerPin, hasOwnerPin := s.PinFor(req.Title.Key)
+	ownerPin, hasOwnerPin := s.playbackPin(ctx, req.Title.Key)
 	if req.Client.Download {
 		hasOwnerPin = false
 	}
-	// An owner pin that applies to this client is kept in the candidate pool,
-	// while an active viewer remembered choice takes precedence in Auto.
+	// Keep the owner's pin in the candidate pool. When it applies to this
+	// client, Auto gives it priority over the viewer's remembered choice.
 	pinID := ""
 	if hasOwnerPin {
 		pinID = ownerPin.Release.ID
@@ -148,6 +148,10 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 			autoRel, autoRemembered = picked, true
 		}
 	}
+	startsOnFile := false
+	if file := s.newStartFile(ctx, req, profile, results); file.ID != "" {
+		autoRel, autoRemembered, startsOnFile = file, false, true
+	}
 
 	var vs []core.ReleaseVariant
 	pickLangs := map[string]string{}
@@ -163,7 +167,7 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 	// and an explicit non-Auto version pick stays on its own entry rather than
 	// relabelling Auto.
 	played := req.PlayedRelease
-	if autoRemembered || req.Client.Protocol == "vela" && deviceHDRSourcePreference(req.Client, profile) || !core.IsAutoVersionSelector(req.PlayedSelector) {
+	if autoRemembered || startsOnFile || req.Client.Protocol == "vela" && deviceHDRSourcePreference(req.Client, profile) || !core.IsAutoVersionSelector(req.PlayedSelector) {
 		played = ""
 	}
 	if hasOwnerPin && len(vs) > 0 && vs[0].Release.ID == ownerPin.Release.ID {
@@ -199,7 +203,10 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 				break
 			}
 		}
-		if found {
+		if found && !s.PlaybackAccountAvailable(r) {
+			played = ""
+		} else if found {
+			r = s.withOtherNumbers(ctx, sreq, []core.Release{r})[0]
 			identity := s.localEpisodeIdentity(ctx, req.Title, sreq, results)
 			info, _ := s.probedMediaIn(ctx, r)
 			layout := releaseparse.StereoLayout(r, "", info)
@@ -224,6 +231,7 @@ func (s *Service) variants(ctx context.Context, req core.ResolveRequest, max int
 			vs[i].Info = info
 		}
 		vs[i].Remembered = i == 0 && autoRemembered
+		vs[i].StartsOnFile = i == 0 && startsOnFile
 		// A preferred pin is marked only as the eligible Auto winner.
 		vs[i].Pinned = hasOwnerPin && vs[i].Release.ID == ownerPin.Release.ID && (!ownerPin.Fallback || (i == 0 && vs[i].Auto))
 		vs[i].Availability, vs[i].AvailabilityNote = s.classifyVariantAvailability(ctx, req.Title.Key, vs[i].Release, false, ok)

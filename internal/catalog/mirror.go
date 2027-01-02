@@ -179,25 +179,35 @@ func (m *Mirror) snapshotRange(ctx context.Context, lo, hi int64, items *[]*Mirr
 	return m.snapshotRows(ctx, ` AND t.key>? AND t.key<=?`, []any{lo, hi}, items, byKey, true)
 }
 
+const mirrorColumns = `t.key,t.type,t.title,t.sort_title,t.year,t.released_ts,t.added_at,t.runtime_sec,t.rating,t.vote_count,t.popularity,t.language,t.content_rating,t.enforcement_rating,t.collection_id,t.poster,t.backdrop,t.detail`
+
+// scan reads a title's own row (mirrorColumns).
+func (e *MirrorItem) scan(rows interface{ Scan(...any) error }) error {
+	var released, runtime int64
+	t := &e.Title
+	if err := rows.Scan(&t.Key, &t.Type, &t.Title, &t.SortTitle, &t.Year, &released, &e.AddedAt, &runtime, &t.Rating, &t.VoteCount, &t.Popularity, &t.Language, &t.ContentRating, &t.EnforcementRating, &t.CollectionID, &t.PosterPath, &t.BackdropPath, &e.Detailed); err != nil {
+		return err
+	}
+	if released != 0 {
+		t.Released = time.Unix(released, 0).UTC()
+	}
+	t.CatalogAddedAt = e.AddedAt
+	t.Runtime = time.Duration(runtime) * time.Second
+	return nil
+}
+
 func (m *Mirror) snapshotRows(ctx context.Context, in string, args []any, items *[]*MirrorItem, byKey map[core.RatingKey]*MirrorItem, withCredits bool) error {
-	rows, err := m.db.QueryContext(ctx, `SELECT t.key,t.type,t.title,t.sort_title,t.year,t.released_ts,t.added_at,t.runtime_sec,t.rating,t.vote_count,t.popularity,t.language,t.content_rating,t.enforcement_rating,t.collection_id,t.poster,t.backdrop,t.detail FROM catalog_titles t WHERE `+mirrorBrowsableWhere+in+` ORDER BY t.key`, args...)
+	rows, err := m.db.QueryContext(ctx, `SELECT `+mirrorColumns+` FROM catalog_titles t WHERE `+mirrorBrowsableWhere+in+` ORDER BY t.key`, args...)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
 		e := &MirrorItem{}
-		var released, runtime int64
-		t := &e.Title
-		if err := rows.Scan(&t.Key, &t.Type, &t.Title, &t.SortTitle, &t.Year, &released, &e.AddedAt, &runtime, &t.Rating, &t.VoteCount, &t.Popularity, &t.Language, &t.ContentRating, &t.EnforcementRating, &t.CollectionID, &t.PosterPath, &t.BackdropPath, &e.Detailed); err != nil {
+		if err := e.scan(rows); err != nil {
 			rows.Close()
 			return err
 		}
-		if released != 0 {
-			t.Released = time.Unix(released, 0).UTC()
-		}
-		t.CatalogAddedAt = e.AddedAt
-		t.Runtime = time.Duration(runtime) * time.Second
-		byKey[t.Key] = e
+		byKey[e.Title.Key] = e
 		*items = append(*items, e)
 	}
 	err = rows.Err()

@@ -191,6 +191,9 @@ func (s *Service) DVRCreateSeriesForAiring(ctx context.Context, u *core.User, pr
 	}
 
 	d := s.recorder
+	if !d.renewOfflineClaims(ctx) {
+		return dvr.Rule{}, dvr.Job{}, "", core.ErrNotAvailable
+	}
 	if err := d.planner.RunViewer(ctx, u.ID); err != nil {
 		return dvr.Rule{}, dvr.Job{}, "", err
 	}
@@ -330,13 +333,7 @@ func (s *Service) DVRCancelJob(ctx context.Context, u *core.User, id string) (dv
 	if !u.IsOwner && j.UserID != u.ID {
 		return dvr.Job{}, core.ErrNotFound
 	}
-	j, err = d.store.CancelJob(ctx, id)
-	if errors.Is(err, dvr.ErrRunning) {
-		if d.stop(id) {
-			return j, nil
-		}
-		return j, ErrDVRRecordingElsewhere
-	}
+	j, err = d.cancel(ctx, id)
 	return j, dvrRemovedAccess(ctx, d.store, u, "job", id, err)
 }
 

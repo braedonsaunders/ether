@@ -213,6 +213,10 @@ func (r *Recommender) warnRelated(ctx context.Context, source string, err error)
 	if err != nil {
 		core.ReportIncompleteDetailRows(ctx)
 	}
+	r.logRelated(ctx, source, err)
+}
+
+func (r *Recommender) logRelated(ctx context.Context, source string, err error) {
 	if err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) {
 		return
 	}
@@ -328,7 +332,7 @@ func (r *Recommender) Related(ctx context.Context, user *core.User, key core.Rat
 		name, items, err := load(collectionCtx, title.CollectionID)
 		cancelCollection()
 		r.warnRelated(ctx, "collection", err)
-		if err == nil && len(items) > 0 {
+		if err == nil && !core.DetailCollectionAlone(items, key) {
 			if !slices.ContainsFunc(items, func(item core.Title) bool { return item.Key == key }) {
 				items = append(slices.Clone(items), *title)
 			}
@@ -350,7 +354,9 @@ func (r *Recommender) Related(ctx context.Context, user *core.User, key core.Rat
 		aiCtx, cancelAI := relatedShelfContext(ctx)
 		extra, err = cached.CachedMoreLikeThis(aiCtx, title, limit)
 		cancelAI()
-		r.warnRelated(ctx, "AI matches", err)
+		// The cache reports a first answer that is still on its way. A failed
+		// one is final until its retry time, so nobody waits for it.
+		r.logRelated(ctx, "AI matches", err)
 		if err != nil {
 			extra = nil
 		}

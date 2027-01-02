@@ -1,8 +1,10 @@
 package experience
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -302,6 +304,30 @@ func (s *Service) resolveStudio(ctx context.Context, viewer *core.Viewer, viewID
 	return core.FacetValue{ID: id, Key: studio, Title: studio}, nil
 }
 
+// maxFilterValues bounds one list of a filter panel.
+const maxFilterValues = 1000
+
+// mostUsedFilterValues bounds a list for a filter panel. It keeps the values on
+// the most titles, in the order they came: the first ones by name would end
+// the list within a few letters.
+func mostUsedFilterValues(values []core.FacetValue) []core.FacetValue {
+	if len(values) <= maxFilterValues {
+		return values
+	}
+	order := make([]int, len(values))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(values[b].Count, values[a].Count) })
+	order = order[:maxFilterValues]
+	slices.Sort(order)
+	kept := make([]core.FacetValue, len(order))
+	for i, at := range order {
+		kept[i] = values[at]
+	}
+	return kept
+}
+
 // FilterFacets never falls back to walking LibraryItems. Studios use the
 // catalogue's top-value index rather than materializing the studio vocabulary.
 func (s *Service) FilterFacets(ctx context.Context, viewer *core.Viewer, device core.Device, viewID, name string) ([]core.FacetValue, error) {
@@ -316,16 +342,12 @@ func (s *Service) FilterFacets(ctx context.Context, viewer *core.Viewer, device 
 			if lib, err := s.d.PluginLibraries.Library(ctx, core.LibraryID(id)); err == nil {
 				if lib.Source == core.LibraryPlugin {
 					values, err := s.pluginLibraryFacets(ctx, viewer, lib, name)
-					if len(values) > 256 {
-						values = values[:256]
-					}
+					values = mostUsedFilterValues(values)
 					return values, err
 				}
 				if lib.Source == core.LibraryCatalog || lib.Source == core.LibraryCollection {
 					values, _, err := s.filterLibraryFacets(ctx, viewer, lib, queryName)
-					if len(values) > 256 {
-						values = values[:256]
-					}
+					values = mostUsedFilterValues(values)
 					for n := range values {
 						values[n].ID = facetID(name, values[n].Key)
 					}
@@ -338,9 +360,7 @@ func (s *Service) FilterFacets(ctx context.Context, viewer *core.Viewer, device 
 	if err != nil || !ok {
 		return []core.FacetValue{}, err
 	}
-	if len(values) > 256 {
-		values = values[:256]
-	}
+	values = mostUsedFilterValues(values)
 	for n := range values {
 		values[n].ID = facetID(name, values[n].Key)
 	}

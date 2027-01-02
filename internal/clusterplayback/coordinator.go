@@ -12,7 +12,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/remotetranscode"
 	"github.com/braedonsaunders/ether/internal/transcode"
 	"log/slog"
+	"math"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -25,6 +27,7 @@ type execution struct {
 	previous                      []*bufferedSession
 	recoveryCaps                  remotetranscode.Capabilities
 	failedSince                   time.Time
+	unansweredAt                  time.Time // a recovery attempt last failed with the database silent
 	failedProbes                  int
 	initial                       *initialAdmission
 	output                        *bufferedSession
@@ -36,6 +39,7 @@ type execution struct {
 	adapter                       *remotetranscode.Adapter
 	session                       *remotetranscode.Session
 	retirement                    core.EncoderRetirement
+	retiringRemote                bool // one outstanding stop RPC per displaced generation, guarded by Runtime.mu
 	stopping                      bool
 	reserved                      bool
 	obsoleteOutput                int64     // prior route still owns the session's local buffer slot
@@ -45,15 +49,15 @@ type execution struct {
 	localFallbackFrom             int
 	localFallbackClosed           bool
 	abandonedForLocal             bool
+	movedAway                     bool // another server coordinates it now
+	givenUp                       bool // nobody can go on with it: no new try, and it ends after a running one
+	stream                        *continuousStream
 	localRecoverDone              chan struct{}
 	encoderRecoverDone            chan struct{}
 }
 
 func (x *execution) hasOutput() bool { return x.output != nil || x.obsoleteOutput != 0 }
 
-// Supports is a side-effect-free admission gate. Unsupported requests must use
-// the existing local backend before any distributed ownership is allocated.
-func Supports(q core.HLSRequest) bool { return supportedRequest(q, remotetranscode.Supported()) }
 func supportedRequest(q core.HLSRequest, caps remotetranscode.Capabilities) bool {
 	return unsupportedRequestReason(q, caps) == ""
 }
@@ -153,8 +157,8 @@ func (r *Runtime) StartPreparedHLS(ctx context.Context, viewer int64, prepared P
 	if !r.Supports(q) {
 		return nil, remotetranscode.ErrUnsupported
 	}
-	if !r.fullServerAllowsOffload(q) {
-		return nil, ErrNoEligibleTarget
+	if err := r.stays(q); err != nil {
+		return nil, err
 	}
 	if q.RecoveryStart != nil && (q.RecoveryStart.Audio == nil || q.RecoveryStart.Audio.SourceRevision != revision) {
 		// A transported expectation cannot substitute another immutable source.
@@ -164,6 +168,7 @@ func (r *Runtime) StartPreparedHLS(ctx context.Context, viewer int64, prepared P
 	if r.o.Decide == nil || viewer <= 0 || revision == "" {
 		return nil, ErrDenied
 	}
+	r.endPredecessor(ctx, viewer, q.SessionID)
 	r.mu.Lock()
 	prior := r.executions[q.SessionID]
 	if !r.closed && prior != nil && prior.retired && !prior.busy && prior.hasOutput() && !prior.outputReleased {
@@ -175,6 +180,8 @@ func (r *Runtime) StartPreparedHLS(ctx context.Context, viewer int64, prepared P
 	}
 	x := &execution{activitySourceID: q.ActivitySourceID, busy: true, done: make(chan struct{})}
 	r.executions[q.SessionID] = x
+	delete(r.ended, q.SessionID)
+	delete(r.handedToLocal, q.SessionID)
 	r.mu.Unlock()
 	if prior != nil {
 		// Tick can reattach displaced retirement from the placement ledger.
@@ -214,7 +221,8 @@ func (r *Runtime) StartPreparedHLS(ctx context.Context, viewer int64, prepared P
 	if e == nil {
 		expected = old.Generation
 	}
-	target, claims, capabilities, encoder, e := r.selectTarget(ctx, q, prepared.Owner)
+	excluded := map[string]bool{}
+	target, claims, capabilities, encoder, e := r.selectTargetSkipping(ctx, q, excluded, prepared.Owner)
 	if e != nil {
 		return nil, e
 	}
@@ -227,7 +235,7 @@ func (r *Runtime) StartPreparedHLS(ctx context.Context, viewer int64, prepared P
 	baseQ := cloneAdmissionRequest(q)
 	request := placement.Request{Session: q.SessionID, Operation: operation, ExpectedGeneration: expected, Controller: placement.Controller{ID: r.o.Self.NodeID, Boot: r.o.Self.Boot}, Target: target, Role: config.RoleTranscode, Claims: claims, Lease: 2 * time.Minute}
 	var rec placement.Record
-	e = r.retryTargetCapacity(ctx, baseQ, prepared.Owner, "", target, claims, capabilities, encoder, func(t placement.Target, c []placement.Claim, caps remotetranscode.Capabilities, chosenEncoder string) error {
+	e = r.retryTargetCapacity(ctx, baseQ, prepared.Owner, excluded, target, claims, capabilities, encoder, func(t placement.Target, c []placement.Claim, caps remotetranscode.Capabilities, chosenEncoder string) error {
 		effectiveQ := cloneAdmissionRequest(baseQ)
 		if r.o.FullServerOffload && chosenEncoder == "cpu" && r.o.AuthorRamp != nil && effectiveQ.Ramp == (core.HLSRamp{}) {
 			ramped := r.o.AuthorRamp(cloneAdmissionRequest(effectiveQ))
@@ -334,15 +342,73 @@ func (r *Runtime) StartPreparedHLS(ctx context.Context, viewer int64, prepared P
 	}
 	return &controlledSession{Session: x.session, r: r, sessionID: rt.Fence.Session}, nil
 }
+
+// predecessorWait is how long a new start waits for the proof that the
+// conversion it replaces has ended.
+const predecessorWait = 5 * time.Second
+
+// endPredecessor ends a conversion of the viewer's session that another server
+// still runs, as when the app starts again behind a balancer, and waits briefly
+// for its proof. Without it the new start would fall back to this server's own
+// encoder and leave the worker's graphics card idle. What it cannot end in time
+// the start below still refuses. It reports whether it had to wait.
+func (r *Runtime) endPredecessor(ctx context.Context, viewer int64, id string) (waited bool) {
+	r.mu.Lock()
+	x := r.executions[id]
+	here := x != nil && !x.reusable()
+	r.mu.Unlock()
+	if here {
+		return false
+	}
+	old, err := r.o.Placement.Lookup(ctx, id)
+	if err != nil || old.Retired {
+		return false
+	}
+	route, err := r.route(ctx, id)
+	if err != nil || route.Viewer != viewer || route.Fence != old.Fence {
+		return false
+	}
+	h, err := r.readOperationGate(ctx, operationKey{r.o.Self.Cluster, id, route.Fence.Generation})
+	if err != nil || h.Gate.Binding.Route.Fence != route.Fence || r.o.MemberRole(ctx, r.o.Self, config.RoleServer) != nil {
+		return false
+	}
+	if seal := h.Gate.Seal; seal != nil {
+		// This server has already waited for it once, or nobody is left to
+		// prove its end. Waiting again would hold up every restart.
+		if seal.Actor == r.o.Self || r.o.MemberRole(ctx, seal.Actor, config.RoleServer) != nil {
+			return false
+		}
+	} else {
+		if _, err = r.recordOperationSeal(ctx, h.Gate.Binding, operationSeal{Actor: r.o.Self, Reason: sealCancellation}); err != nil {
+			return false
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, predecessorWait)
+	defer cancel()
+	for {
+		select {
+		case <-ctx.Done():
+			return true
+		case <-time.After(100 * time.Millisecond):
+		}
+		if old, err = r.o.Placement.Lookup(ctx, id); err != nil || old.Retired {
+			return true
+		}
+	}
+}
+
 func (r *Runtime) selectTarget(ctx context.Context, q core.HLSRequest, source nodewire.Identity) (placement.Target, []placement.Claim, remotetranscode.Capabilities, string, error) {
 	return r.selectTargetExcept(ctx, q, "", source)
 }
 func (r *Runtime) selectTargetExcept(ctx context.Context, q core.HLSRequest, exclude string, source nodewire.Identity) (placement.Target, []placement.Claim, remotetranscode.Capabilities, string, error) {
+	return r.selectTargetSkipping(ctx, q, map[string]bool{exclude: true}, source)
+}
+func (r *Runtime) selectTargetSkipping(ctx context.Context, q core.HLSRequest, excluded map[string]bool, source nodewire.Identity) (placement.Target, []placement.Claim, remotetranscode.Capabilities, string, error) {
 	candidates, e := r.placementCandidates(ctx)
 	if e != nil {
 		return placement.Target{}, nil, remotetranscode.Capabilities{}, "", e
 	}
-	return r.selectTargetCandidates(ctx, q, map[string]bool{exclude: true}, source, candidates)
+	return r.selectTargetCandidates(ctx, q, excluded, source, candidates)
 }
 
 type placementCandidate struct {
@@ -373,8 +439,8 @@ func (r *Runtime) placementCandidates(ctx context.Context) ([]placementCandidate
 }
 
 func (r *Runtime) selectTargetCandidates(ctx context.Context, q core.HLSRequest, excluded map[string]bool, source nodewire.Identity, candidates []placementCandidate) (placement.Target, []placement.Claim, remotetranscode.Capabilities, string, error) {
-	if !r.fullServerAllowsOffload(q) {
-		return placement.Target{}, nil, remotetranscode.Capabilities{}, "", ErrNoEligibleTarget
+	if err := r.stays(q); err != nil {
+		return placement.Target{}, nil, remotetranscode.Capabilities{}, "", err
 	}
 	var e error
 	failure := &SelectionError{}
@@ -384,6 +450,10 @@ func (r *Runtime) selectTargetCandidates(ctx context.Context, q core.HLSRequest,
 	var bestEncoder string
 	var bestScore transcodeTargetScore
 	chosen := false
+	// A server whose own card has room gives the film only to one that
+	// converts fewer; otherwise the best of the others takes it.
+	own, keeps := r.ownCard(q)
+	var open []openCandidate
 	for _, candidate := range candidates {
 		target, rolesJSON, scopesJSON := candidate.target, candidate.rolesJSON, candidate.scopesJSON
 		if excluded[target.NodeID] || (r.o.FullServerOffload && target.NodeID == r.o.Self.NodeID) {
@@ -409,7 +479,7 @@ func (r *Runtime) selectTargetCandidates(ctx context.Context, q core.HLSRequest,
 			var remaining int64
 			err := r.o.DB.QueryRowContext(ctx, `SELECT p.capacity-COALESCE(SUM(c.units),0) FROM placement_pools p LEFT JOIN (SELECT scope,units FROM placement_claims UNION ALL SELECT scope,units FROM placement_displaced_claims) c ON c.scope=p.scope WHERE p.scope=? AND p.role=? GROUP BY p.scope,p.capacity`, name, string(config.RoleTranscode)).Scan(&remaining)
 			if err != nil {
-				failure.Unavailable++
+				failure.missed(target.NodeID, unanswered("its free places could not be read"))
 				available = false
 				break
 			}
@@ -424,29 +494,73 @@ func (r *Runtime) selectTargetCandidates(ctx context.Context, q core.HLSRequest,
 			claims[i] = placement.Claim{Scope: name, Units: 1}
 		}
 		// This read is advisory only; Reserve remains the atomic admission authority.
-		if !available {
-			continue
+		if available {
+			open = append(open, openCandidate{target: target, claims: claims, spare: spare})
 		}
-		caps, hardwareEncoder, e := r.workerCapabilities(ctx, nodewire.Identity{Cluster: r.o.Self.Cluster, NodeID: target.NodeID, Boot: target.Boot}, q)
+	}
+	// The servers are asked at the same time: one that hangs must not hold up
+	// the others, or add its wait to theirs.
+	ctx, stopAsking := context.WithCancel(ctx)
+	var asking sync.WaitGroup
+	defer func() {
+		stopAsking()
+		asking.Wait()
+	}()
+	for i := range open {
+		c := &open[i]
+		c.answered = make(chan struct{})
+		asking.Go(func() {
+			defer close(c.answered)
+			c.answer, c.err = r.askWorker(ctx, nodewire.Identity{Cluster: r.o.Self.Cluster, NodeID: c.target.NodeID, Boot: c.target.Boot}, q, !keeps)
+		})
+	}
+	for i := range open {
+		c := &open[i]
+		<-c.answered
+		target, claims, spare := c.target, c.claims, c.spare
+		// Carry refusals into any capacity retry for the same press.
+		refused := func() {
+			if r.o.FullServerOffload && excluded != nil {
+				excluded[target.NodeID] = true
+			}
+		}
+		answer, e := c.answer, c.err
 		if e != nil {
+			refused()
 			if errors.Is(e, remotetranscode.ErrUnsupported) {
-				failure.Unsupported++
+				failure.unsupported(e)
 			} else {
-				failure.Unavailable++
+				failure.missed(target.NodeID, e)
 			}
 			continue
 		}
+		caps, hardwareEncoder := answer.caps, answer.hardware
 		// Reencoded AAC recovery is proven only on the software encoder. This
 		// also applies to capacity retries, which pass through this selector.
 		if q.Resume != nil && !q.Decision.AudioCopy && (!encoderRecoverySupported(q, "cpu") || hardwareEncoder != "") {
-			failure.Unsupported++
+			failure.unsupported(unsupported("converted sound goes on only on a software converter"))
+			refused()
 			continue
 		}
-		if !supportedRequest(q, caps) {
-			failure.Unsupported++
+		if reason := unsupportedRequestReason(q, caps); reason != "" {
+			failure.unsupported(unsupported(reason))
+			refused()
 			continue
 		}
-		score := transcodeTargetScore{hardware: hardwareEncoder != "" && !q.Decision.VideoCopy && q.Info.Video() != nil, spare: spare, local: target.NodeID == source.NodeID && target.Boot == source.Boot, target: target}
+		score := transcodeTargetScore{hardware: hardwareEncoder != "" && !q.Decision.VideoCopy && q.Info.Video() != nil, converting: math.MaxInt, spare: spare, local: target.NodeID == source.NodeID && target.Boot == source.Boot, target: target}
+		if r.o.FullServerOffload {
+			// A server that does not say how much it converts counts as the
+			// busiest one.
+			if answer.converting >= 0 {
+				score.converting = answer.converting
+			}
+			if keeps && (!score.hardware || score.converting >= own) {
+				continue
+			}
+			if score.hardware && score.converting == 0 {
+				return target, claims, caps, hardwareEncoder, nil
+			}
+		}
 		if !chosen || score.betterThan(bestScore) {
 			bestTarget, bestClaims, bestCaps, bestScore, chosen = target, claims, caps, score, true
 			bestEncoder = "cpu"
@@ -458,22 +572,39 @@ func (r *Runtime) selectTargetCandidates(ctx context.Context, q core.HLSRequest,
 	if chosen {
 		return bestTarget, bestClaims, bestCaps, bestEncoder, nil
 	}
+	if keeps && failure.Unavailable == 0 {
+		return placement.Target{}, nil, remotetranscode.Capabilities{}, "", ErrKeptHere
+	}
 	return placement.Target{}, nil, remotetranscode.Capabilities{}, "", failure
+}
+
+// openCandidate is a server with free places, and what it says about one film.
+type openCandidate struct {
+	target   placement.Target
+	claims   []placement.Claim
+	spare    int64
+	answered chan struct{}
+	answer   workerAnswer
+	err      error
 }
 
 // Eligibility and exact-plan support are hard gates. Scores rank only admitted
 // candidates; remaining capacity is the bottleneck across all required scopes.
 // Reserve still rechecks capacity atomically, including displaced claims.
 type transcodeTargetScore struct {
-	hardware bool
-	spare    int64
-	local    bool
-	target   placement.Target
+	hardware   bool
+	converting int // videos it converts now, of a full server that says
+	spare      int64
+	local      bool
+	target     placement.Target
 }
 
 func (s transcodeTargetScore) betterThan(other transcodeTargetScore) bool {
 	if s.hardware != other.hardware {
 		return s.hardware
+	}
+	if s.converting != other.converting {
+		return s.converting < other.converting
 	}
 	if s.spare != other.spare {
 		return s.spare > other.spare
@@ -493,13 +624,14 @@ func (r *Runtime) Session(id string) (core.HLSSession, bool) {
 	var a *remotetranscode.Adapter
 	var output *bufferedSession
 	var localFallback core.HLSSession
-	var abandoned bool
+	var abandoned, moved bool
 	active := x != nil && !x.stopping && !x.retired && !x.abandonedForLocal && !r.closed
 	if x != nil {
 		a = x.adapter
 		output = x.output
 		localFallback = x.localFallback
 		abandoned = x.abandonedForLocal
+		moved = x.movedAway
 	}
 	r.mu.Unlock()
 	if abandoned {
@@ -507,6 +639,11 @@ func (r *Runtime) Session(id string) (core.HLSSession, bool) {
 	}
 	if x != nil && !active {
 		return nil, false
+	}
+	if moved && localFallback == nil {
+		// The worker takes orders from the new holder only; this server serves
+		// the film like any other that does not run it.
+		return r.mediaSession(id)
 	}
 	if localFallback != nil {
 		if output != nil {
@@ -547,14 +684,14 @@ func (r *Runtime) OwnsPlexExecution(id, playID string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	x := r.executions[id]
-	return x != nil && playID != "" && x.activitySourceID == playID && !x.retired && !x.abandonedForLocal
+	return x != nil && playID != "" && x.activitySourceID == playID && !x.retired && !x.abandonedForLocal && !r.handedToLocal[id]
 }
 
 func (r *Runtime) EncoderRetirement(id string) (core.EncoderRetirement, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	x := r.executions[id]
-	if x == nil || x.retired || x.abandonedForLocal {
+	if x == nil || x.retired || x.abandonedForLocal || r.handedToLocal[id] {
 		return nil, false
 	}
 	return executionRetirement{r: r, id: id, x: x}, true
@@ -669,7 +806,7 @@ func (r *Runtime) recordBufferedProbe(probed *execution, detector string, probeE
 			result.firstFailure = true
 		}
 	} else if !result.continuingReplacement {
-		current.failedSince = time.Time{}
+		current.failedSince, current.givenUp = time.Time{}, false
 		current.failedProbes = 0
 	}
 	result.failedSince, result.failedProbes = current.failedSince, current.failedProbes
@@ -722,6 +859,7 @@ func (r *Runtime) Tick(ctx context.Context) error {
 	if err := r.persistPreparationReceipts(ctx); err != nil {
 		result = err
 	}
+	var active []*execution
 	for _, x := range list {
 		if e := ctx.Err(); e != nil {
 			return e
@@ -754,6 +892,7 @@ func (r *Runtime) Tick(ctx context.Context) error {
 			continue
 		}
 		if x.reserved && !r.ownsExecution(ctx, x) {
+			r.noteHolder(ctx, x)
 			if r.reconcileStaleExecution(ctx, x) || !x.stopping {
 				continue
 			}
@@ -812,6 +951,7 @@ func (r *Runtime) Tick(ctx context.Context) error {
 			if current != nil {
 				if e := r.finishSupersession(ctx, current); e != nil {
 					result = e
+					r.endUnrecoverable(x.route.Fence.Session, e)
 				}
 			}
 			continue
@@ -825,7 +965,7 @@ func (r *Runtime) Tick(ctx context.Context) error {
 		// Remux (and a session that gave up buffering) has no recovery probe.
 		// Without status reconciliation an encoder closed by its idle reaper
 		// leaves a durable claim charged forever.
-		if !x.stopping && x.session != nil && (x.output == nil || x.output.isUnbuffered()) && (r.o.LocalRecovery == nil || x.initial == nil) {
+		if !x.stopping && x.session != nil && (x.output == nil || x.output.isUnbuffered()) && (!r.o.FullServerOffload || r.o.LocalRecovery == nil || x.initial == nil) {
 			c, cancel := context.WithTimeout(ctx, r.o.EncoderRPCDeadline)
 			err := x.session.Reconcile(c)
 			cancel()
@@ -843,35 +983,8 @@ func (r *Runtime) Tick(ctx context.Context) error {
 			continue
 		}
 		if x.stopping {
-			if x.localRecoverDone != nil {
-				result = ErrPending
-				continue
-			}
-			if e := r.retire(ctx, x); e != nil {
+			if e := r.finishStopped(ctx, x); e != nil {
 				result = e
-			} else {
-				r.mu.Lock()
-				current := r.executions[x.route.Fence.Session]
-				if current != nil && current.route == x.route {
-					if current.localRecoverDone != nil {
-						r.mu.Unlock()
-						result = ErrPending
-						continue
-					}
-					if !current.retired {
-						current.retired = true
-						if current.done != nil {
-							close(current.done)
-						}
-					}
-				}
-				r.mu.Unlock()
-				if x.hasOutput() {
-					_ = r.closeRetiredOutput(x.route.Fence.Session, x.route.Fence)
-				}
-				if x.adapter != nil {
-					x.adapter.Close()
-				}
 			}
 			continue
 		}
@@ -879,10 +992,14 @@ func (r *Runtime) Tick(ctx context.Context) error {
 			result = ErrPending
 			continue
 		}
-		if x.output != nil && !x.output.isUnbuffered() && x.initial != nil && encoderRecoverySupported(x.initial.request, x.route.Encoder) {
-			probeStarted := time.Now()
-			detector, probeErr := r.probeEncoder(ctx, x)
-			probeElapsed := time.Since(probeStarted)
+		active = append(active, x)
+	}
+	checks := r.checkEncoders(ctx, active)
+	for range active {
+		check := <-checks
+		x, detector, probeErr := check.x, check.detector, check.err
+		if check.buffered {
+			probeElapsed := check.elapsed
 			slog.Debug("encoder recovery probe", "session", x.route.Fence.Session, "detector", detector, "probe_elapsed", probeElapsed, "probe_deadline", r.o.EncoderRPCDeadline)
 			// A worker idle close after viewer activity ceased is terminal, not
 			// an invitation to place an endless chain of replacement encoders.
@@ -899,8 +1016,9 @@ func (r *Runtime) Tick(ctx context.Context) error {
 			}
 			if probe.recoverNow {
 				slog.Warn("encoder recovery decision", "session", x.route.Fence.Session, "generation", x.route.Fence.Generation, "worker", x.route.Fence.Target.NodeID, "worker_boot", x.route.Fence.Target.Boot, "detector", detector, "probe_elapsed", probeElapsed, "probe_deadline", r.o.EncoderRPCDeadline, "failure_grace", r.o.EncoderFailureGrace, "failure_since", probe.failedSince, "failure_elapsed", time.Since(probe.failedSince), "consecutive_failures", probe.failedProbes, "continuing_replacement", probe.continuingReplacement)
-				if e := r.recoverEncoder(ctx, x); e != nil {
+				if e := r.recoverEncoder(withoutEncoderWait(ctx), x); e != nil {
 					result = e
+					r.endUnrecoverable(x.route.Fence.Session, e)
 				}
 				continue
 			}
@@ -909,9 +1027,10 @@ func (r *Runtime) Tick(ctx context.Context) error {
 				continue
 			}
 		} else if r.o.LocalRecovery != nil && x.localFallback == nil && x.initial != nil {
-			handled, probeErr := r.probeUnbufferedForLocalRecovery(ctx, x)
+			handled, probeErr := r.checkUnbufferedRecovery(withoutEncoderWait(ctx), x, detector, probeErr)
 			if probeErr != nil {
 				result = probeErr
+				r.endUnrecoverable(x.route.Fence.Session, probeErr)
 			}
 			if handled {
 				continue
@@ -962,8 +1081,138 @@ func (r *Runtime) Tick(ctx context.Context) error {
 		}
 	}
 	r.forgetTerminal(ctx)
+	r.pruneKept()
 	return result
 }
+
+// finishStopped frees a stopped conversion's place once the end of every
+// producer is proven. The caller holds r.control and passes a copy.
+func (r *Runtime) finishStopped(ctx context.Context, x *execution) error {
+	if x.localRecoverDone != nil {
+		return ErrPending
+	}
+	if e := r.retire(ctx, x); e != nil {
+		return e
+	}
+	r.mu.Lock()
+	current := r.executions[x.route.Fence.Session]
+	if current != nil && current.route == x.route {
+		if current.localRecoverDone != nil {
+			r.mu.Unlock()
+			return ErrPending
+		}
+		if !current.retired {
+			current.retired = true
+			if current.done != nil {
+				close(current.done)
+			}
+		}
+	}
+	r.mu.Unlock()
+	if x.hasOutput() {
+		_ = r.closeRetiredOutput(x.route.Fence.Session, x.route.Fence)
+	}
+	if x.adapter != nil {
+		x.adapter.Close()
+	}
+	return nil
+}
+
+// EndContinuousStream ends a continuous stream of this session that another
+// server converts, and waits briefly for the proof. A seek starts such a stream
+// anew. The play goes on, as at a seek on one server: only this conversion's
+// reading of it ends. The caller does this first, since a start made in the
+// same moment would be refused, and the film converted on this server.
+func (r *Runtime) EndContinuousStream(ctx context.Context, id string) {
+	r.mu.Lock()
+	x := r.executions[id]
+	remote := x != nil && !x.reusable() && x.localFallback == nil && x.initial != nil && x.initial.request.Protocol == core.ProtocolHTTP
+	r.mu.Unlock()
+	if !remote {
+		return
+	}
+	r.releaseSource(ctx, id)
+	r.stop(ctx, id)
+	ctx, cancel := context.WithTimeout(ctx, predecessorWait)
+	defer cancel()
+	for {
+		// What Tick would do within a second, done now.
+		r.control.Lock()
+		r.mu.Lock()
+		x = r.executions[id]
+		var view execution
+		ready := x != nil && x.stopping && !x.busy && !x.reusable() && x.localFallback == nil
+		if ready {
+			view = *x
+		}
+		r.mu.Unlock()
+		if ready {
+			_ = r.finishStopped(ctx, &view)
+		}
+		r.mu.Lock()
+		x = r.executions[id]
+		done := x == nil || x.reusable()
+		r.mu.Unlock()
+		r.control.Unlock()
+		if done {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// releaseSource marks what the converter of this session reads here as released,
+// so that retiring the conversion does not end the play. A play read from
+// another server is retired with its conversion.
+func (r *Runtime) releaseSource(ctx context.Context, id string) {
+	route, err := r.route(ctx, id)
+	if err != nil || route.Source != r.o.Self || r.o.Playback == nil {
+		return
+	}
+	life, ok := r.o.Playback.SourceRetirement(route.PlayID)
+	ps, running := r.o.Playback.Session(route.PlayID)
+	if !ok || !running || ps == nil {
+		return
+	}
+	size := int64(0)
+	if ps.Source != nil {
+		size = ps.Source.Size() // the receipt of the conversion names it
+	}
+	key := sourceKey(route.Fence, route.SourceGeneration)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := r.sources[key]
+	if s == nil {
+		// The converter has not opened it yet, and now never does.
+		if len(r.sources) >= r.o.HistoryCapacity {
+			return
+		}
+		s = &ownedSource{route: route, playID: route.PlayID, life: life, size: size, retiring: true}
+		r.sources[key] = s
+	}
+	if s.route == route {
+		s.released = true
+	}
+}
+
+// releaseHeld releases what a conversion reads when another play reads the same
+// source. The source is the viewer's for that film, not one play's: a tab reload
+// leaves no stop, and the next press reads it too. Ending the old play then ends
+// its own reading and nothing of the new one.
+func (r *Runtime) releaseHeld(s *ownedSource, session string) bool {
+	if r.o.SourceHeld == nil || !r.o.SourceHeld(s.playID, session) {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s.released = true
+	return true
+}
+
 func (r *Runtime) retire(ctx context.Context, x *execution) error {
 	// Source handovers preserve the execution fence but change the source
 	// PlayID/binding used by terminal evidence. Keep the initial admission
@@ -997,10 +1246,19 @@ func (r *Runtime) retire(ctx context.Context, x *execution) error {
 		}
 	}
 	if x.session != nil {
-		c, cancel := context.WithTimeout(ctx, r.o.EncoderRPCDeadline)
-		_ = x.session.RetireEncoderContext(c)
-		_ = x.session.Reconcile(c)
-		cancel()
+		select {
+		case <-x.session.EncoderDone():
+			// One definite answer ends the stop. Only the source can
+			// still be pending.
+		default:
+			// A worker boot that is gone has nothing left to answer with.
+			if r.retiredWorkerBoot(ctx, x.route.Fence) != nil {
+				c, cancel := context.WithTimeout(ctx, r.o.EncoderRPCDeadline)
+				_ = x.session.RetireEncoderContext(c)
+				_ = x.session.Reconcile(c)
+				cancel()
+			}
+		}
 		if e := x.session.EncoderErr(); e != nil {
 			return e
 		}

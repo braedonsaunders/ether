@@ -1,6 +1,7 @@
 package pluginitems
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"unicode"
@@ -87,7 +88,7 @@ func postgresStoredSearchRanks(q SearchQuery, candidates string, candidateArgs [
 			THEN t.music_bonus ELSE 0 END)`
 	}
 	if global {
-		score = "LEAST(1," + score + ")*0.82"
+		score = fmt.Sprintf("LEAST(1,%s)*%v", score, core.PluginSearchDiscount)
 	}
 	var member string
 	if q.CollectionID != 0 {

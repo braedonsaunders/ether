@@ -246,6 +246,9 @@ type resumeStore struct {
 	freshMu sync.Mutex
 	fresh   map[resumeKey]resumeFresh
 	live    map[resumeKey]resumeLive
+	// otherProfiles holds the copies that a play under another quality
+	// profile replaced in live, least recently replaced first.
+	otherProfiles []otherProfileCopy
 	// liveGen invalidates a save's late publish. Expiry can delete the row
 	// after it commits and before the in-memory copy is stored; publishing
 	// that copy would resurrect a resume the reconciler already dropped.
@@ -277,6 +280,19 @@ type resumeLive struct {
 	probe            *probeCache
 	probeSelection   viewerProbeSelection
 }
+
+// otherProfileCopy is the last copy a viewer's title used under a profile
+// that is no longer its newest one.
+type otherProfileCopy struct {
+	key resumeKey
+	resumeLive
+}
+
+// These bound the copies kept for other profiles, across all viewers.
+const (
+	maxOtherProfileCopies = 64
+	maxOtherProfileBytes  = 32 << 20
+)
 
 type resumeFresh struct {
 	order            resumeOrder
@@ -636,7 +652,7 @@ func (s *resumeStore) bumpLiveGenLocked(k resumeKey) uint64 {
 	return s.liveSequence
 }
 
-func (s *resumeStore) storeLiveLocked(rec resumeRecord, nzb []byte, probe ...*probeCache) {
+func (s *resumeStore) storeLiveLocked(rec resumeRecord, nzb []byte, hash string, probe ...*probeCache) {
 	res := &core.Resolution{
 		Title:           rec.key,
 		ProfileIdentity: rec.profile,
@@ -653,7 +669,7 @@ func (s *resumeStore) storeLiveLocked(rec resumeRecord, nzb []byte, probe ...*pr
 	var pc *probeCache
 	var selection viewerProbeSelection
 	prev, hasPrev := s.live[k]
-	hash := nzbHash(nzb)
+	s.keepOtherProfileLocked(k, prev, rec.profile)
 	binding := boundProbeSelection(rec.release.SelectedFileScope(), rec.size, hash, torrentProbeIdentity(nzb))
 	sameFile := hasPrev && prev.releaseID == rec.release.ID && binding.matches(
 		boundProbeSelection(prev.res.Release.SelectedFileScope(), prev.size, prev.order.hash, torrentProbeIdentity(prev.res.NZB)))
@@ -668,7 +684,7 @@ func (s *resumeStore) storeLiveLocked(rec resumeRecord, nzb []byte, probe ...*pr
 		}
 	} else if sameFile && prev.probe != nil {
 		pc = cloneProbeCache(prev.probe)
-		pc.nzbHash = nzbHash(nzb)
+		pc.nzbHash = hash
 		selection = openedViewerProbe(rec.release, nzb, pc.info.Size)
 	}
 	s.live[k] = resumeLive{
@@ -679,17 +695,56 @@ func (s *resumeStore) storeLiveLocked(rec resumeRecord, nzb []byte, probe ...*pr
 	}
 }
 
+// keepOtherProfileLocked keeps prev for its own profile when next is another
+// one. The copy being stored replaces whatever was kept for next.
+func (s *resumeStore) keepOtherProfileLocked(k resumeKey, prev resumeLive, next string) {
+	s.otherProfiles = slices.DeleteFunc(s.otherProfiles, func(c otherProfileCopy) bool {
+		return c.key == k && (c.profile == next || c.profile == prev.profile)
+	})
+	if prev.res == nil || prev.profile == next || len(prev.res.NZB) > maxOtherProfileBytes {
+		return
+	}
+	if prev.probe != nil {
+		// The stream facts are needed for the codec check. The keyframe
+		// index is large and is read again when the copy opens.
+		facts := *prev.probe
+		facts.points, facts.pointsSource = nil, ""
+		prev.probe = &facts
+	}
+	s.otherProfiles = append(s.otherProfiles, otherProfileCopy{k, prev})
+	size := 0
+	for _, c := range s.otherProfiles {
+		size += len(c.res.NZB)
+	}
+	for len(s.otherProfiles) > maxOtherProfileCopies || size > maxOtherProfileBytes {
+		size -= len(s.otherProfiles[0].res.NZB)
+		s.otherProfiles = slices.Delete(s.otherProfiles, 0, 1)
+	}
+}
+
+// forgetOtherProfiles drops the matching copies kept for other profiles.
+func (s *resumeStore) forgetOtherProfiles(match func(otherProfileCopy) bool) {
+	s.freshMu.Lock()
+	defer s.freshMu.Unlock()
+	s.otherProfiles = slices.DeleteFunc(s.otherProfiles, match)
+}
+
 // noteLive publishes a resume for the next prepare immediately. It supersedes
 // any save that has not published yet.
 func (s *resumeStore) noteLive(rec resumeRecord, nzb []byte, probe ...*probeCache) uint64 {
+	return s.noteLiveHashed(rec, nzb, nzbHash(nzb), probe...)
+}
+
+// noteLiveHashed is noteLive for a payload whose nzbHash is known.
+func (s *resumeStore) noteLiveHashed(rec resumeRecord, nzb []byte, hash string, probe ...*probeCache) uint64 {
 	s.freshMu.Lock()
 	defer s.freshMu.Unlock()
 	k := resumeKey{rec.userID, rec.key}
-	if !rec.supersedes(nzbHash(nzb), s.live[k].order) {
+	if !rec.supersedes(hash, s.live[k].order) {
 		return 0
 	}
 	gen := s.bumpLiveGenLocked(k)
-	s.storeLiveLocked(rec, nzb, probe...)
+	s.storeLiveLocked(rec, nzb, hash, probe...)
 	return gen
 }
 
@@ -700,7 +755,7 @@ func (s *resumeStore) refreshLiveTarget(gen uint64, rec resumeRecord, nzb []byte
 	if gen == 0 || s.liveGen[k] != gen || !rec.supersedes(nzbHash(nzb), s.live[k].order) {
 		return false
 	}
-	s.storeLiveLocked(rec, nzb)
+	s.storeLiveLocked(rec, nzb, nzbHash(nzb))
 	return true
 }
 
@@ -798,14 +853,31 @@ func (s *resumeStore) publishLive(gen uint64, rec resumeRecord, nzb []byte) {
 	if gen == 0 || s.liveGen[k] != gen || !rec.supersedes(nzbHash(nzb), s.live[k].order) {
 		return
 	}
-	s.storeLiveLocked(rec, nzb)
+	s.storeLiveLocked(rec, nzb, nzbHash(nzb))
 }
 
 func (s *resumeStore) rememberedResolution(userID int64, key core.RatingKey, profile core.QualityProfile, profileKey, original string, caps core.ClientCaps) *core.Resolution {
 	s.freshMu.Lock()
 	defer s.freshMu.Unlock()
-	got, ok := s.live[resumeKey{userID, key}]
-	if !ok || got.res == nil || got.profile != profileKey || got.releaseID == "" {
+	return s.live[resumeKey{userID, key}].resolution(profile, profileKey, original, caps)
+}
+
+// otherProfileResolution is rememberedResolution for a copy that a play
+// under another profile has replaced.
+func (s *resumeStore) otherProfileResolution(userID int64, key core.RatingKey, profile core.QualityProfile, profileKey, original string, caps core.ClientCaps) *core.Resolution {
+	s.freshMu.Lock()
+	defer s.freshMu.Unlock()
+	for _, c := range s.otherProfiles {
+		if c.key == (resumeKey{userID, key}) && c.profile == profileKey {
+			return c.resolution(profile, profileKey, original, caps)
+		}
+	}
+	return nil
+}
+
+// resolution returns the copy when it still fits this profile and client.
+func (got resumeLive) resolution(profile core.QualityProfile, profileKey, original string, caps core.ClientCaps) *core.Resolution {
+	if got.res == nil || got.profile != profileKey || got.releaseID == "" {
 		return nil
 	}
 	if caps.BroadcastBitrateKbps > 0 && (got.size <= 0 || got.duration <= 0) {
@@ -858,6 +930,7 @@ func (s *resumeStore) forgetFreshLocked(k resumeKey) {
 	delete(s.liveGen, k)
 	delete(s.fresh, k)
 	delete(s.live, k)
+	s.otherProfiles = slices.DeleteFunc(s.otherProfiles, func(c otherProfileCopy) bool { return c.key == k })
 }
 
 // invalidateLocalTitle evicts cached source choices. A zero key evicts all titles.
@@ -875,6 +948,7 @@ func (s *resumeStore) invalidateLocalTitle(ctx context.Context, key core.RatingK
 			s.forgetFreshLocked(id)
 		}
 	}
+	s.otherProfiles = slices.DeleteFunc(s.otherProfiles, func(c otherProfileCopy) bool { return titleIncludes(key, c.key.key) })
 	// Claim-only keys carry a publication token without a live entry.
 	for id := range s.liveGen {
 		if titleIncludes(key, id.key) {

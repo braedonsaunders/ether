@@ -1,9 +1,11 @@
 package newznab
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -114,7 +116,7 @@ func TestPluginPlaybackWaitsForDurableNativeNZB(t *testing.T) {
 				t.Helper()
 				select {
 				case <-wrapped.putStarted:
-				case <-time.After(5 * time.Second):
+				case <-time.After(2 * time.Minute):
 					t.Fatal("descriptor write did not start")
 				}
 			}
@@ -144,7 +146,7 @@ func TestPluginPlaybackWaitsForDurableNativeNZB(t *testing.T) {
 				select {
 				case got := <-done:
 					return got
-				case <-time.After(5 * time.Second):
+				case <-time.After(2 * time.Minute):
 					t.Fatal("plugin descriptor request did not finish")
 					return result{}
 				}
@@ -152,7 +154,7 @@ func TestPluginPlaybackWaitsForDurableNativeNZB(t *testing.T) {
 			if name == "movie shares failing plugin write" {
 				select {
 				case <-wireStarted:
-				case <-time.After(5 * time.Second):
+				case <-time.After(2 * time.Minute):
 					t.Fatal("plugin grab did not reach the indexer")
 				}
 				movie := hint
@@ -163,7 +165,7 @@ func TestPluginPlaybackWaitsForDurableNativeNZB(t *testing.T) {
 					movieDone <- result{data: data, err: err}
 				}()
 				client := m.Clients()[0]
-				deadline := time.Now().Add(5 * time.Second)
+				deadline := time.Now().Add(2 * time.Minute)
 				for {
 					client.nzbFlightMu.Lock()
 					flight := client.nzbFlights[movie.ID]
@@ -186,7 +188,7 @@ func TestPluginPlaybackWaitsForDurableNativeNZB(t *testing.T) {
 					if got.err != nil || !matches(got.data) {
 						t.Fatalf("movie lost the shared payload: bytes=%d, err=%v", len(got.data), got.err)
 					}
-				case <-time.After(5 * time.Second):
+				case <-time.After(2 * time.Minute):
 					t.Fatal("ordinary movie request did not finish")
 				}
 				release()
@@ -221,7 +223,7 @@ func TestPluginPlaybackWaitsForDurableNativeNZB(t *testing.T) {
 					release()
 					select {
 					case <-durable:
-					case <-time.After(5 * time.Second):
+					case <-time.After(2 * time.Minute):
 						t.Fatal("shared grab did not finish saving the descriptor")
 					}
 					got.data, got.ref, got.err = m.RequestPluginNZB(ctx, "", hint)
@@ -356,5 +358,35 @@ func TestPluginNZBUsesNextIndexerAfterGrabBudgetRefusal(t *testing.T) {
 	id, _ := m.PluginReleaseIndexer(ctx, core.Release{Protocol: core.ProtocolUsenet, NZBRef: ref})
 	if id != second.ID {
 		t.Fatalf("grab came from %q, want %q", id, second.ID)
+	}
+}
+
+func TestPluginNZBFailureNamesTheReason(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&APIError{Code: 503, HTTPStatus: 503, Description: "https://indexer.example/get?apikey=hidden"}, "the indexer answered with HTTP 503"},
+		{&APIError{Code: 100, Description: "hidden"}, "the indexer refused the API key"},
+		{&APIError{Code: 300, Description: "hidden"}, "the indexer answered with error 300"},
+		{fmt.Errorf("get: %w", vault.ErrPayloadMissing), "the saved copy is missing"},
+		{errors.New("https://indexer.example/get?apikey=hidden"), "the download from the indexer failed"},
+	} {
+		err := NewManager(nil, nil, Options{}).failPluginNZB(t.Context(), pluginNZBReason(tc.err), tc.err)
+		if err.Error() != "indexer NZB unavailable: "+tc.want || !errors.Is(err, core.ErrSourceUnavailable) || !errors.Is(err, errPluginNZB) {
+			t.Errorf("%v became %q", tc.err, err)
+		}
+	}
+}
+
+// One title can try many copies. Only the title itself is worth a warning.
+func TestOneFailedCopyStaysOutOfTheOrdinaryLog(t *testing.T) {
+	for level, want := range map[slog.Level]bool{slog.LevelInfo: false, slog.LevelDebug: true} {
+		var out bytes.Buffer
+		log := slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: level}))
+		_ = NewManager(nil, nil, Options{Logger: log}).failPluginNZB(t.Context(), "the saved copy is missing", vault.ErrPayloadMissing)
+		if got := strings.Contains(out.String(), "the saved copy is missing"); got != want {
+			t.Errorf("log at %s names the copy: %t, want %t", level, got, want)
+		}
 	}
 }

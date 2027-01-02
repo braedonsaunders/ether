@@ -3,6 +3,8 @@ package onair
 import (
 	"context"
 	"database/sql"
+
+	"github.com/braedonsaunders/ether/internal/rowset"
 )
 
 // Queryer runs read queries: a *sql.DB, *sql.Conn or *sql.Tx.
@@ -22,17 +24,7 @@ type AssetKindTotal struct {
 // read.
 func AssetKindTotals(ctx context.Context, q Queryer) ([]AssetKindTotal, error) {
 	rows, err := q.QueryContext(ctx, `SELECT kind, COUNT(*), COALESCE(SUM(size),0) FROM onair_assets GROUP BY kind ORDER BY 3 DESC LIMIT 20`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []AssetKindTotal
-	for rows.Next() {
-		var a AssetKindTotal
-		if err := rows.Scan(&a.Kind, &a.Count, &a.Bytes); err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
+	return rowset.Collect(rows, err, func(a *AssetKindTotal) error {
+		return rows.Scan(&a.Kind, &a.Count, &a.Bytes)
+	})
 }

@@ -123,6 +123,23 @@ func (b *Broker) releaseSessionSourceLocked(id string) bool {
 	}
 	return false
 }
+
+// SourceHeld reports that a play other than session reads the source playID, or
+// that a prepared plan waits on it.
+func (b *Broker) SourceHeld(playID, session string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if lease := b.sourceLeases[playID]; lease != nil && lease.plans > 0 {
+		return true
+	}
+	for id, s := range b.sessions {
+		if id != session && s.playID == playID {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *Broker) runPlanSweeper(stop chan struct{}, done chan struct{}, interval time.Duration) {
 	defer func() {
 		b.mu.Lock()

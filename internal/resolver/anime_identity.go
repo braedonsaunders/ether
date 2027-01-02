@@ -111,13 +111,14 @@ func (s *Service) animeHashMatcher(entries, targets []animemap.Entry) func(conte
 }
 
 type animeReleaseIdentity struct {
-	info        core.ReleaseInfo
-	title       string
-	match       bool
-	sibling     string
-	extra       bool
-	hash        bool
-	fileEpisode int
+	info         core.ReleaseInfo
+	title        string
+	match        bool
+	sibling      string
+	extra        bool
+	hash         bool
+	fileEpisode  int
+	localEpisode bool
 }
 
 func identifyAnimeRelease(ctx context.Context, rel core.Release, req core.SearchRequest) animeReleaseIdentity {
@@ -218,7 +219,7 @@ func (a *animeReleaseIdentity) applyAnimeOffset(req core.SearchRequest, offset i
 	if i.FullSeason {
 		if local > 0 && len(i.Episodes) > 0 && slices.Max(i.Episodes) <= offset &&
 			(req.AbsoluteEpisode <= 0 || !slices.Contains(i.Episodes, req.AbsoluteEpisode)) && slices.Contains(i.Episodes, local) {
-			a.fileEpisode = local
+			a.fileEpisode, a.localEpisode = local, true
 		}
 		return
 	}
@@ -230,13 +231,13 @@ func (a *animeReleaseIdentity) applyAnimeOffset(req core.SearchRequest, offset i
 	// known absolute start, or when there is no absolute count to contradict it.
 	if slices.Contains(i.AbsoluteEpisodes, req.Episode) &&
 		(req.AbsoluteEpisode <= 0 || req.Episode <= req.AbsoluteEpisode-req.Episode) {
-		a.fileEpisode = req.Episode
+		a.fileEpisode, a.localEpisode = req.Episode, true
 		return
 	}
 	// A bare number below the entry's start cannot be its season count.
 	if local > 0 && local <= offset &&
 		(slices.Contains(i.Episodes, local) || slices.Contains(i.AbsoluteEpisodes, local)) {
-		a.fileEpisode = local
+		a.fileEpisode, a.localEpisode = local, true
 	}
 }
 
@@ -256,6 +257,9 @@ func (a animeReleaseIdentity) targetRelease(rel core.Release, req core.SearchReq
 		target.Season, target.Episode = req.Season, a.fileEpisode
 		target.CanonicalSeason, target.CanonicalEpisode = req.Season, req.Episode
 		target.Cour, target.CourEpisode, target.AbsoluteEpisode = 0, 0, a.fileEpisode
+		if a.localEpisode {
+			target.SeasonLocal = true
+		}
 		target.Aliases = nil
 		rel.Target = &target
 		if target.PackID != "" {

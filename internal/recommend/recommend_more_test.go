@@ -13,6 +13,8 @@ type fakeLLM struct {
 	more  []core.Title
 	seeds []core.Title
 	mu    sync.Mutex
+
+	moreErr error
 }
 
 func (f *fakeLLM) ThemedRows(_ context.Context, _ *core.User, seeds []core.Title, _ int) ([]core.Hub, error) {
@@ -25,7 +27,23 @@ func (f *fakeLLM) MoreLikeThis(context.Context, *core.Title, int) ([]core.Title,
 	panic("client recommendation called blocking LLM method")
 }
 func (f *fakeLLM) CachedMoreLikeThis(context.Context, *core.Title, int) ([]core.Title, error) {
-	return f.more, nil
+	return f.more, f.moreErr
+}
+
+func TestFailedModelAnswerDoesNotHoldBackOtherRows(t *testing.T) {
+	ll := &fakeLLM{moreErr: errors.New("llm: 429 Too Many Requests")}
+	r, _, user, _ := fixtureWith(t, func(o *Options) { o.LLM = ll })
+	ctx, incomplete := core.WithDetailRowSnapshot(t.Context())
+	rel, err := r.Related(ctx, user, arrival.Key, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if findHub(rel, "movie.similar") == nil || findHub(rel, "movie.morelikethis") != nil {
+		t.Fatalf("rows after a failed model answer: %v", hubIDs(rel))
+	}
+	if incomplete() {
+		t.Fatal("a failed model answer marked the finished rows as unfinished")
+	}
 }
 
 func TestRelatedEpisodeKeepsTMDBAndModelRowsSeparate(t *testing.T) {

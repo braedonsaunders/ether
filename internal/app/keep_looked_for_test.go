@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -242,10 +243,23 @@ func TestCleanupLeavesWhatATitleIsLookedForBy(t *testing.T) {
 	}
 
 	src := a.cleanupSources()
-	before, o, uses, err := a.debrid.PreviewCleanup(ctx, "box", src)
-	if err != nil {
-		t.Fatal(err)
+	// The server's own requests go first, and Keep reads an account only so often a minute.
+	// This test needs nearly all of that: a removal that they interrupt begins again, and
+	// then a list has to wait, as the removals do.
+	account := func() (*debrid.CleanupPreview, debrid.Observation, []debrid.CleanupUse) {
+		t.Helper()
+		for {
+			p, o, uses, err := a.debrid.PreviewCleanup(ctx, "box", src)
+			if err == nil {
+				return p, o, uses
+			}
+			if !errors.Is(err, core.ErrWaitingForSlot) {
+				t.Fatal(err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
+	before, o, uses := account()
 	at := map[string]int{}
 	for i, item := range o.Rows {
 		at[item.Hash] = i
@@ -271,10 +285,7 @@ func TestCleanupLeavesWhatATitleIsLookedForBy(t *testing.T) {
 	for _, r := range rows {
 		r.set()
 	}
-	_, o, uses, err = a.debrid.PreviewCleanup(ctx, "box", src)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, o, uses = account()
 	for i, item := range o.Rows {
 		n := slices.IndexFunc(rows, func(r row) bool { return r.hash == item.Hash })
 		r := rows[n]
@@ -298,10 +309,7 @@ func TestCleanupLeavesWhatATitleIsLookedForBy(t *testing.T) {
 	box.hashes, box.names[hash] = append(box.hashes, hash), "Amber.Ledger.2011.1080p.WEB.h264-GRP"
 	exec(`INSERT INTO catalog_titles(key,type,tmdb_id,title,original_title,year,browsable,detail) VALUES(?,'movie',8888,'The Tin Orchard','',2011,1,1)`, film)
 	keepAs(film, "auto", "")
-	since, o, uses, err := a.debrid.PreviewCleanup(ctx, "box", src)
-	if err != nil {
-		t.Fatal(err)
-	}
+	since, o, uses := account()
 	i := slices.IndexFunc(o.Rows, func(item debrid.ObservedItem) bool { return item.Hash == hash })
 	if uses[i].Protected() {
 		t.Fatalf("under a name nobody knows: %q", uses[i].Reasons)
@@ -316,9 +324,7 @@ func TestCleanupLeavesWhatATitleIsLookedForBy(t *testing.T) {
 	box.hashes, box.names[hash] = append(box.hashes, hash), "Mon.Été4.E01.1080p.WEB.h264-GRP"
 	exec(`INSERT INTO catalog_titles(key,type,tmdb_id,title,original_title,year,browsable,detail) VALUES(?,'show',8889,'Mon Été','',2011,1,1)`, core.ShowKey(8889))
 	keepAs(episode(core.ShowKey(8889), 1), "auto", "")
-	if since, o, uses, err = a.debrid.PreviewCleanup(ctx, "box", src); err != nil {
-		t.Fatal(err)
-	}
+	since, o, uses = account()
 	i = slices.IndexFunc(o.Rows, func(item debrid.ObservedItem) bool { return item.Hash == hash })
 	if uses[i].Protected() {
 		t.Fatalf("the list finds it by itself now: %q", uses[i].Reasons)

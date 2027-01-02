@@ -1106,9 +1106,5 @@ func TestNZBCheckPlans(t *testing.T) {
 	if check(t, err); provider != "p" || at.UnixMilli() != 5003 {
 		t.Error("the account to read:", provider, at)
 	}
-	for _, m := range store.MigrationScripts(map[string]int{"keep": 3}) {
-		if m.Component == "keep" && m.Version == nzbCheckStep+1 && (!m.IndexOnly || len(m.Postgres) != 0) {
-			t.Error("not after listening")
-		}
-	}
+
 }

@@ -288,6 +288,7 @@ func init() {
 	// database's clock when it is installed.
 	store.Register(tallyPendingComponent, tallyPendingWriters, sqliteTallyPendingSchema(`CAST(strftime('%s','now') AS INTEGER)`))
 	store.RegisterDialect(tallyPendingComponent, tallyPendingWriters, store.Postgres, postgresTallyPendingSchema(`CAST(EXTRACT(EPOCH FROM clock_timestamp()) AS BIGINT)`))
+	store.RegisterOnlinePlace(tallyPendingComponent, store.OnlineNext)
 	store.Register(tallyPendingComponent, tallyPendingBackfill, "")
 	store.RegisterSQLiteChunks(tallyPendingComponent, tallyPendingBackfill, markPendingChunks(store.SQLite))
 	store.RegisterPostgresChunks(tallyPendingComponent, tallyPendingBackfill, markPendingChunks(store.Postgres))

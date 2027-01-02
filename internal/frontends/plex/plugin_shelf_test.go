@@ -796,7 +796,7 @@ func TestDesignerPluginShelfCutsTrackOrderedMembership(t *testing.T) {
 	}
 	other := *pr
 	other.User = &frontend.User{ID: ownerUser.ID + 1, AllowedLibraries: []frontend.LibraryID{1, 9}}
-	if _, ok, err := srv.readPublishedHub(t.Context(), &other, scopedID, first, "", []int{section.ID}, false); ok || !errors.Is(err, frontend.ErrNotFound) {
+	if _, ok, err := srv.readPublishedHub(t.Context(), &other, scopedID, first, "", []int{section.ID}, false); ok || err != nil {
 		t.Fatalf("older cut escaped its viewer scope: ok=%t err=%v", ok, err)
 	}
 }

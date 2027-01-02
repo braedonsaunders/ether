@@ -149,6 +149,23 @@ func RetryVersionCopy(ctx context.Context, variant ReleaseVariant, audio string,
 	return nil, failure
 }
 
+// VersionGivesWay reports that err is about the copies of a picked version, so that
+// the nearest other version may play instead. Three things stay refused: what the
+// viewer or the server is not allowed, the one file an owner pinned, and a copy that
+// is on its way.
+func VersionGivesWay(err error) bool {
+	for _, final := range []error{
+		ErrUnauthorized, ErrStreamLimit, ErrVideoTranscodingDisabled, ErrJobsBusy, ErrUnreleased,
+		ErrPreparing, ErrPrepareSlow, ErrDownloadQueued, ErrEncoderPending, ErrDownloadLimit, context.Canceled,
+	} {
+		if errors.Is(err, final) {
+			return false
+		}
+	}
+	return err != nil && !errors.As(err, new(*PinnedReleaseError)) && !errors.As(err, new(*RequiredAudioLanguageError)) &&
+		!errors.As(err, new(*ErrBedtime))
+}
+
 // PickedVersionError carries the displayed name and the source failure.
 type PickedVersionError struct {
 	Label    string

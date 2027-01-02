@@ -360,6 +360,71 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 				}
 				return out, err
 			},
+			LiveTVSources: func(ctx context.Context, sourceIDs []string, includeAdult bool) ([]plugins.GrantedLiveTVSource, error) {
+				if a.livetv == nil {
+					return nil, plugins.ErrUnavailable
+				}
+				sources, err := a.livetv.PluginSources(ctx, sourceIDs, includeAdult)
+				if err != nil {
+					return nil, err
+				}
+				out := make([]plugins.GrantedLiveTVSource, 0, len(sources))
+				for _, src := range sources {
+					groups := make([]plugins.GrantedLiveTVGroup, 0, len(src.Groups))
+					for _, g := range src.Groups {
+						groups = append(groups, plugins.GrantedLiveTVGroup{
+							Name:     g.Name,
+							Channels: g.Channels,
+							Adult:    g.Adult,
+						})
+					}
+					out = append(out, plugins.GrantedLiveTVSource{
+						ID:           src.ID,
+						Name:         src.Name,
+						Kind:         src.Kind,
+						Priority:     src.Priority,
+						ChannelCount: src.ChannelCount,
+						Groups:       groups,
+						UpdatedAt:    src.UpdatedAt,
+					})
+				}
+				return out, nil
+			},
+			LiveTVChannels: func(ctx context.Context, sourceID string, includeAdult bool, opts plugins.LiveTVChannelsOptions) (plugins.LiveTVChannelsPage, error) {
+				if a.livetv == nil {
+					return plugins.LiveTVChannelsPage{}, plugins.ErrUnavailable
+				}
+				page, err := a.livetv.PluginSourceChannels(ctx, sourceID, includeAdult, livetv.PluginChannelsOptions{
+					Groups:          opts.Groups,
+					IncludeDisabled: opts.IncludeDisabled,
+					Limit:           opts.Limit,
+					Cursor:          opts.Cursor,
+				})
+				if err != nil {
+					return plugins.LiveTVChannelsPage{}, err
+				}
+				out := make([]plugins.GrantedLiveTVChannel, 0, len(page.Channels))
+				for _, ch := range page.Channels {
+					out = append(out, plugins.GrantedLiveTVChannel{
+						ID:        ch.ID,
+						SourceID:  ch.SourceID,
+						Name:      ch.Name,
+						Group:     ch.Group,
+						Number:    ch.Number,
+						Logo:      ch.Logo,
+						GuideID:   ch.GuideID,
+						TvgName:   ch.TvgName,
+						Adult:     ch.Adult,
+						Enabled:   ch.Enabled,
+						StreamRef: ch.StreamRef,
+					})
+				}
+				return plugins.LiveTVChannelsPage{
+					Channels:   out,
+					NextCursor: page.NextCursor,
+					Truncated:  page.Truncated,
+				}, nil
+			},
 		},
 	})
 	if err != nil {
@@ -389,7 +454,10 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		_ = engine.Close()
 		return nil, err
 	}
-	a.closers = append(a.closers, func() { _ = engine.Close() }, cat.Close)
+	a.closers = append(a.closers, func() {
+		mgr.CloseRuntimes()
+		_ = engine.Close()
+	}, cat.Close)
 	grants, err := identity.NewGrants(a.db, a.users, 30*24*time.Hour, nil)
 	if err != nil {
 		a.log.Warn("plugin credentials unavailable", "err", err)
@@ -659,6 +727,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		KindUpsertStats:            itemsSvc.KindUpsertWithStats,
 		KindUpsertUndo:             itemsSvc.KindUpsertWithUndo,
 		KindDelete:                 itemsSvc.KindDelete,
+		KindDeleteUntouched:        itemsSvc.KindDeleteUntouched,
 		KindItems:                  itemsSvc.KindItems,
 		KindItemsByID:              itemsSvc.KindItemsByID,
 		KindItemCount:              itemsSvc.PluginItemCount,
@@ -668,6 +737,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		KindLiveSearch:             a.adapterKindLiveSearch(),
 		ResolveSources:             kindResolver.ResolveSources,
 		ResolveSourcesResult:       kindResolver.ResolveSourcesWithResult,
+		OpenRelease:                kindResolver.OpenPluginReleaseFile,
 		PeekUsenetCheck:            kindResolver.PeekUsenetCheck,
 		AdmitBackgroundUsenetCheck: admitUsenetCheck,
 		CachePut: func(ctx context.Context, pluginID, libraryKey, name string, data io.Reader) (string, error) {
@@ -789,6 +859,10 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	if studioSvc != nil {
 		mgr.OnUninstall(func(ctx context.Context, id string) { studioSvc.ForgetPlugin(ctx, id) })
 	}
+	// Every uninstall hook is registered: finish what a stop cut short.
+	if err := mgr.ResumeUninstalls(ctx); err != nil {
+		a.log.Warn("plugins: finish removals", "err", err)
+	}
 
 	// Event sources (SPEC §5.7): playback, watch state and notifications.
 	publish := func(ctx context.Context, ev plugins.Event) {
@@ -809,7 +883,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 				}
 			}
 			name := plugins.NormalizePlayback(ev.Kind, "")
-			if name == "" {
+			if name == "" || ev.Moved {
 				return
 			}
 			payload, _ := json.Marshal(map[string]any{"kind": ev.Kind})

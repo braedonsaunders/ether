@@ -392,6 +392,22 @@ func TestReconcileKeepsWhatWasHeld(t *testing.T) {
 	w.wants("its own off", "s1e1 s2e2")
 }
 
+// Whoever wants only what is to come gets no episode that is out already, of which the
+// catalogue has no date, also once a release of one is found. In a show that goes on
+// nothing says that they are out before.
+func TestReconcileNewOnlyWithoutDates(t *testing.T) {
+	for ended, want := range map[bool]string{true: "", false: "s1e2 s2e1"} {
+		w := newShowWorld(t, Policy{Future: true, Since: day(10).AddDate(1, 0, 0)}, 2, 1)
+		w.list.Ended = ended
+		w.at(sxe(1, 2)).AirDate, w.at(sxe(2, 1)).AirDate = time.Time{}, time.Time{}
+		w.at(sxe(2, 1)).PlayableAt = day(20).AddDate(1, 0, 0)
+		w.clock.db = day(25).AddDate(1, 0, 0)
+		check(t, w.s.LookAt(t.Context(), w.show.TitleKey))
+		w.pass(20)
+		w.wants(fmt.Sprint("ended ", ended), want)
+	}
+}
+
 // A narrowing does not wait for keeps that have not followed their episodes yet:
 // it is asked of the episodes, wherever they are, and is in force no longer
 // than for one pass.
@@ -784,11 +800,7 @@ func TestShowLookPlans(t *testing.T) {
 		{"a show's keeps", "keep_reasons_show", showKeepsSQL, []any{"7"}},
 		{"one episode of a show", "keep_members_id", `SELECT ` + memberColumns + ` FROM keep_members WHERE show_id=? AND external_id IN (?)`, []any{7, "tmdb:101"}},
 	})
-	for _, m := range store.MigrationScripts(map[string]int{"keep": showPassStep - 1}) {
-		if m.Component == "keep" && m.Version == showPassStep && (len(m.Statements) != 8 || len(m.Postgres) != 8) {
-			t.Errorf("before listening %d and %d statements", len(m.Statements), len(m.Postgres))
-		}
-	}
+
 }
 
 // What a show keeps is found from its list, and the keep of a binding by its id, also

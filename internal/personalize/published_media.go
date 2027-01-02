@@ -192,6 +192,7 @@ type outputTitle struct {
 	LandscapeCard               bool                         `json:"landscapeCard,omitzero"`
 	DateDisplay                 string                       `json:"dateDisplay,omitzero"`
 	MBItemType                  string                       `json:"mBItemType,omitzero"`
+	HomeVideo                   bool                         `json:"homeVideo,omitzero"`
 	ParentKey                   core.RatingKey               `json:"parentKey,omitzero"`
 	ParentTitle                 string                       `json:"parentTitle,omitzero"`
 	Audio                       *outputTitleAudio            `json:"audio,omitzero"`
@@ -232,6 +233,9 @@ type outputTitle struct {
 	FirstPublicScreening        time.Time                    `json:"firstPublicScreening,omitzero"`
 	HomeVideoReleased           time.Time                    `json:"homeVideoReleased,omitzero"`
 	TheatricalReleaseKnown      bool                         `json:"theatricalReleaseKnown,omitzero"`
+	NoCinemaRelease             bool                         `json:"noCinemaRelease,omitzero"`
+	CinemaReleased              time.Time                    `json:"cinemaReleased,omitzero"`
+	HomeListedAt                time.Time                    `json:"homeListedAt,omitzero"`
 	YearSource                  string                       `json:"yearSource,omitzero"`
 	Released                    time.Time                    `json:"released,omitzero"`
 	AddedAt                     time.Time                    `json:"addedAt,omitzero"`
@@ -312,6 +316,7 @@ func encodeOutputTitle(v core.Title) outputTitle {
 		LandscapeCard:               v.LandscapeCard,
 		DateDisplay:                 v.DateDisplay,
 		MBItemType:                  v.MBItemType,
+		HomeVideo:                   v.HomeVideo,
 		ParentKey:                   v.ParentKey,
 		ParentTitle:                 v.ParentTitle,
 		Audio:                       mapOutputPointer(v.Audio, encodeOutputTitleAudio),
@@ -352,6 +357,9 @@ func encodeOutputTitle(v core.Title) outputTitle {
 		FirstPublicScreening:        v.FirstPublicScreening,
 		HomeVideoReleased:           v.HomeVideoReleased,
 		TheatricalReleaseKnown:      v.TheatricalReleaseKnown,
+		NoCinemaRelease:             v.NoCinemaRelease,
+		CinemaReleased:              v.CinemaReleased,
+		HomeListedAt:                v.HomeListedAt,
 		YearSource:                  v.YearSource,
 		Released:                    v.Released,
 		AddedAt:                     v.AddedAt,
@@ -433,6 +441,7 @@ func decodeOutputTitle(v outputTitle) core.Title {
 		LandscapeCard:               v.LandscapeCard,
 		DateDisplay:                 v.DateDisplay,
 		MBItemType:                  v.MBItemType,
+		HomeVideo:                   v.HomeVideo,
 		ParentKey:                   v.ParentKey,
 		ParentTitle:                 v.ParentTitle,
 		Audio:                       mapOutputPointer(v.Audio, decodeOutputTitleAudio),
@@ -473,6 +482,9 @@ func decodeOutputTitle(v outputTitle) core.Title {
 		FirstPublicScreening:        v.FirstPublicScreening,
 		HomeVideoReleased:           v.HomeVideoReleased,
 		TheatricalReleaseKnown:      v.TheatricalReleaseKnown,
+		NoCinemaRelease:             v.NoCinemaRelease,
+		CinemaReleased:              v.CinemaReleased,
+		HomeListedAt:                v.HomeListedAt,
 		YearSource:                  v.YearSource,
 		Released:                    v.Released,
 		AddedAt:                     v.AddedAt,

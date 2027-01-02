@@ -594,6 +594,7 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 	if t == nil || t.IsFutureRelease(now) {
 		return decision{}, false // Run reports it
 	}
+	rel.Target = p.episodeTitles(ctx, t, rel.Target)
 	a, files, ok := p.ownFiles(ctx, o, rel, now)
 	if !ok {
 		return decision{}, false
@@ -727,6 +728,9 @@ func (p *pass) elsewhere(ctx context.Context, j keep.Job) runner.Result {
 	return waits
 }
 
+// on reports whether Keep is switched on now: the owner can switch it off while a step runs.
+func (p *pass) on() bool { return p.On == nil || p.On() }
+
 // downloads reports whether the server starts downloads now.
 func (p *pass) downloads() bool { return p.Download != nil && p.Download() }
 
@@ -748,6 +752,12 @@ func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.Kee
 	}
 	q := debrid.KeepAdd{Purpose: purpose, Release: rel, Title: t, Download: !private && p.downloads(), AllowDownload: p.downloads, Content: content, Sends: j.Adds}
 	q.Authorize = func(ctx context.Context, req debrid.KeepDispatch) error {
+		if !p.on() {
+			return keep.ErrOff
+		}
+		if j.Reason != keep.ReasonPicked && p.Bars != nil && p.Bars(j.TitleKey, rel) {
+			return keep.ErrStale // pinned to another, or blocked, since it was ranked
+		}
 		if !req.CachedOnly && !p.downloads() {
 			return keep.ErrStale
 		}
@@ -783,6 +793,9 @@ func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.Kee
 }
 
 func (p *pass) bindSelection(ctx context.Context, j keep.Job, id string, sel debrid.KeepSelection) error {
+	if !p.on() {
+		return keep.ErrOff
+	}
 	// A renewal may have advanced the revision since the step started.
 	live, err := p.Store.Job(ctx, j.ID)
 	if err != nil {
@@ -869,6 +882,7 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 	if t == nil {
 		return untitled
 	}
+	rel.Target = p.episodeTitles(ctx, t, rel.Target)
 	content := func(ctx context.Context) (debrid.KeepContent, error) {
 		_, c, err := p.known(ctx, d.ContentKey, d.ReleaseID)
 		return c, err

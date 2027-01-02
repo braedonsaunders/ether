@@ -128,19 +128,6 @@ func TryPostgresIndexBuild(ctx context.Context, db *sql.DB, build func(*sql.Conn
 	return held && err == nil, err
 }
 
-// TryPostgresIndexBuildOrWait is TryPostgresIndexBuild that also reports
-// busy: another builder held the session, so build did not run. Its caller
-// runs again when the session is released (OnIndexBuildReleased) instead
-// of at its next turn. A lock conflict of build itself is not busy: the
-// release that follows it is the caller's own.
-func TryPostgresIndexBuildOrWait(ctx context.Context, db *sql.DB, build func(*sql.Conn) error) (done, busy bool, err error) {
-	held, err := tryPostgresIndexBuild(ctx, db, build)
-	if postgresLockConflict(err) {
-		return false, false, nil
-	}
-	return held && err == nil, !held && err == nil, err
-}
-
 // postgresLockConflict reports a lock timeout (55P03) or a deadlock (40P01).
 func postgresLockConflict(err error) bool {
 	var pgErr *pgconn.PgError
@@ -402,6 +389,42 @@ func BuildPostgresIndex(ctx context.Context, conn *sql.Conn, name, definition st
 
 // buildPostgresIndex is BuildPostgresIndex for a unique index too.
 func buildPostgresIndex(ctx context.Context, conn *sql.Conn, name, definition string, unique bool) (err error) {
+	err = buildPostgresIndexOnce(ctx, conn, name, definition, unique)
+	if !postgresSharedMemory(err, true) || ctx.Err() != nil {
+		return err
+	}
+	var workers string
+	if readErr := conn.QueryRowContext(ctx, `SHOW max_parallel_maintenance_workers`).Scan(&workers); readErr != nil || workers == "0" {
+		return errors.Join(err, readErr)
+	}
+	defer func() {
+		restore, cancel := context.WithTimeout(context.WithoutCancel(ctx), indexBuildUnlockTimeout)
+		defer cancel()
+		if _, restoreErr := conn.ExecContext(restore, `SELECT set_config('max_parallel_maintenance_workers', ?, false)`, workers); restoreErr != nil {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			err = errors.Join(err, restoreErr)
+		}
+	}()
+	if _, setErr := conn.ExecContext(ctx, `SET max_parallel_maintenance_workers = 0`); setErr != nil {
+		return errors.Join(err, setErr)
+	}
+	// The first attempt can leave an invalid concurrent index. The
+	// same builder already removes it before starting the replacement.
+	return buildPostgresIndexOnce(ctx, conn, name, definition, unique)
+}
+
+func postgresSharedMemory(err error, allowMissingSource bool) bool {
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Code != "53100" {
+		return false
+	}
+	if pg.File == "dsm_impl.c" || strings.HasPrefix(pg.Routine, "dsm_impl_") {
+		return true
+	}
+	return allowMissingSource && pg.File == "" && pg.Routine == ""
+}
+
+func buildPostgresIndexOnce(ctx context.Context, conn *sql.Conn, name, definition string, unique bool) (err error) {
 	var qualified string
 	var valid sql.NullBool
 	err = conn.QueryRowContext(ctx, `SELECT name, (SELECT indisvalid FROM pg_index WHERE indexrelid=to_regclass(name))

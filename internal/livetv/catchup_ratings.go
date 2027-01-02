@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -206,20 +207,7 @@ func (s *Service) catchUpRatingCaps(ctx context.Context, rating string, caps []s
 
 // readGuideRatings returns the certification labels a query reads.
 func (s *Service) readGuideRatings(ctx context.Context, query string, args ...any) ([]string, error) {
-	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.o.DB), query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var labels []string
-	for rows.Next() {
-		var label string
-		if err := rows.Scan(&label); err != nil {
-			return nil, err
-		}
-		labels = append(labels, label)
-	}
-	return labels, rows.Err()
+	return rowset.Values[string](store.QueryRead(ctx, store.CatalogueReader(ctx, s.o.DB), query, args...))
 }
 
 func backfillCatchUpRatings(ctx context.Context, tx *sql.Tx, d store.Dialect) error {

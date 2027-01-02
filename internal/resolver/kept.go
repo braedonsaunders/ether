@@ -162,15 +162,14 @@ func (s *Service) resolveKept(ctx context.Context, req core.ResolveRequest, sreq
 }
 
 // boundContent is the info hash of the torrent, or the key of the NZB, that a film is kept with, as long as the
-// film's dates can refuse it: until its home release, or in its first weeks in cinemas
-// without one. It is ranked without those dates, however Play comes to it. What feeds
+// film's dates can speak against a copy of it (releasepolicy.MoviePublication.DoubtOver). It is ranked without those dates, however Play comes to it. What feeds
 // bring to the availability check is not (feedEvaluation): a film is not out for being
 // kept. Later the library's copy passes like any other.
 func (s *Service) boundContent(t *core.Title) string {
 	if s.keptContent == nil || t == nil || t.Type != core.TypeMovie {
 		return ""
 	}
-	if p := releasepolicy.MoviePublicationFor(t, s.now()); !p.HomeReleasePending && !p.AwaitingHomeDate {
+	if releasepolicy.MoviePublicationFor(t, s.now()).DoubtOver {
 		return ""
 	}
 	return s.keptContent(t.Key)
@@ -194,7 +193,7 @@ func isContent(rel core.Release, content string) bool {
 }
 
 func (s *Service) playKept(ctx context.Context, req core.ResolveRequest, sreq core.SearchRequest, profile core.QualityProfile, k keptRequest, held keep.Held, trace *Trace) (*core.Resolution, keptFall) {
-	if _, pinned := s.PinFor(req.Title.Key); pinned {
+	if _, pinned := s.playbackPin(ctx, req.Title.Key); pinned {
 		return nil, keptPinned
 	}
 	if k.playing {

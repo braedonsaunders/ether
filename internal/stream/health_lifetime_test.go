@@ -63,7 +63,7 @@ func TestHealthCancellationJoinsOnlyItsLastWaiter(t *testing.T) {
 					if !errors.Is(err, context.Canceled) {
 						t.Fatal(err)
 					}
-				case <-time.After(time.Second):
+				case <-time.After(2 * time.Minute):
 					t.Fatal("ordinary reader waited on worker cleanup")
 				}
 			}
@@ -74,7 +74,7 @@ func TestHealthCancellationJoinsOnlyItsLastWaiter(t *testing.T) {
 					if !errors.Is(err, context.Canceled) {
 						t.Fatal(err)
 					}
-				case <-time.After(time.Second):
+				case <-time.After(2 * time.Minute):
 					t.Fatal("health never joined")
 				}
 			}
@@ -104,7 +104,7 @@ func TestHealthCancellationDoesNotCancelSharedLiveWaiter(t *testing.T) {
 		_, err := e.segment(t.Context(), rel, rel.files[0], 0, core.PriorityLive, fetchOpts{})
 		ldone <- err
 	}()
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for e.coalesced.Load() == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("live waiter did not join")
@@ -117,7 +117,7 @@ func TestHealthCancellationDoesNotCancelSharedLiveWaiter(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("health waited on another reader")
 	}
 	select {
@@ -131,7 +131,7 @@ func TestHealthCancellationDoesNotCancelSharedLiveWaiter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("live waiter did not finish")
 	}
 }

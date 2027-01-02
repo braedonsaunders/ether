@@ -550,11 +550,10 @@ func TestRestrictedEpisodeTotalsMatchPages(t *testing.T) {
 		c.writeGen.Add(1)
 		for fi, f := range filters {
 			ff := c.viewerPaging(ctx, f)
-			// Collection names may match live tags on individual episodes, which
-			// are outside the series histogram. Those filters use the exact count.
-			wantBySeries := fi != 2 && fi != 3
-			if _, ok, err := c.countStoredEpisodesBySeries(ctx, ff); err != nil || ok != wantBySeries {
-				t.Fatalf("%s filter %d: counted by series = %t, want %t (%v)", stage, fi, ok, wantBySeries, err)
+			// Collection names may match live tags on individual episodes, which are
+			// outside the series histogram and looked at singly.
+			if _, ok, err := c.countStoredEpisodesBySeries(ctx, ff); err != nil || !ok {
+				t.Fatalf("%s filter %d: not counted by series (%v)", stage, fi, err)
 			}
 			total, err := c.CountStoredEpisodes(ctx, f)
 			if err != nil {

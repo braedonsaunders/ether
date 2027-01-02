@@ -42,14 +42,14 @@ func (r *Runtime) authorizeWorker(ctx context.Context, peer, op string, id remot
 				return ErrDenied
 			}
 		} else {
-			coordinator, err := r.CurrentCoordinator(ctx, id.Session)
-			if err != nil || coordinator.Identity != authority.peer || strconv.FormatInt(coordinator.Epoch, 10) != authority.epoch || !coordinator.Deadline.After(time.Now().Add(r.o.ClockSkew)) {
+			coordinator, err := r.heldCoordinator(ctx, id.Session)
+			if err != nil || coordinator.Identity != authority.peer || strconv.FormatInt(coordinator.Epoch, 10) != authority.epoch || !r.leaseStands(coordinator) {
 				return ErrDenied
 			}
 		}
 	}
 
-	rt, e := r.route(ctx, id.Session)
+	rt, e := r.heldRoute(ctx, id.Session)
 	if (op == "stop" || op == "status") && (e != nil || remoteIdentity(rt) != id) {
 		historical, err := r.generationRoute(ctx, id.Session, int64(id.Generation))
 		if err == nil {
@@ -61,7 +61,7 @@ func (r *Runtime) authorizeWorker(ctx context.Context, peer, op string, id remot
 	if e != nil || remoteIdentity(rt) != id || rt.Fence.Target.NodeID != r.o.Self.NodeID || rt.Fence.Target.Boot != r.o.Self.Boot || peer != rt.Fence.Controller.Boot {
 		return ErrDenied
 	}
-	rec, e := r.o.Placement.Lookup(ctx, id.Session)
+	rec, e := r.heldRecord(ctx, id.Session)
 	if e != nil || rec.Fence != rt.Fence && op != "stop" && op != "status" {
 		return ErrDenied
 	}
@@ -90,6 +90,7 @@ func (r *Runtime) authorizeWorker(ctx context.Context, peer, op string, id remot
 		// ManifestSessionID is set only by the primitive after request admission;
 		// the external SupportsRequest gate intentionally rejects caller markers.
 		request := core.HLSRequest{MediaGeneration: start.MediaGeneration, Ramp: start.Ramp, Resume: start.Resume, SessionID: id.Session, ReleaseID: start.ReleaseID, Info: info, Decision: start.Decision, Protocol: start.Protocol, StartOffset: start.Offset, SegmentDuration: start.SegmentDuration, QualityPinned: start.QualityPinned, PMSDASH: start.PMSDASH, JoinAudioFragments: start.JoinAudioFragments, SoftSubtitleStream: start.SoftSubtitleStream, RequireIndependentProof: start.IndependentProof, RecoveryStart: core.CloneRecoveryStart(start.RecoveryStart)}
+		start.ApplyText(&request)
 		if !r.supportsBackend(request) {
 			return ErrDenied
 		}
@@ -130,12 +131,12 @@ func (r *Runtime) resolveInput(ctx context.Context, peer string, s remotetransco
 		return remotetranscode.Source{}, e
 	}
 	gateway, e := nodeinput.New(nodeinput.Options{WatchAuthority: r.watchAuthority, ValidateScope: func(ctx context.Context, scope nodesource.Scope) error {
-		current, err := r.route(ctx, s.Identity.Session)
+		current, err := r.heldRoute(ctx, s.Identity.Session)
 		if err != nil || scope.Fence != rt.Fence || scope != scopeForRoute(current) {
 			return ErrDenied
 		}
 		return r.authorizeWorker(ctx, peer, "input", s.Identity, nil)
-	}, Client: c, Capacity: 1, MaxRequests: 8, RequestTimeout: 30 * time.Second, ReadTimeout: 2 * time.Second, MaxRecoveries: 3,
+	}, Silent: func() bool { return !r.answers(context.Background()) }, Client: c, Capacity: 1, MaxRequests: 8, RequestTimeout: 30 * time.Second, ReadTimeout: 2 * time.Second, MaxRecoveries: 3,
 		Recover: func(c context.Context, old nodesource.Grant) (*nodesource.Client, nodesource.Grant, error) {
 			coordinator, e := r.CurrentCoordinator(c, old.Scope.Fence.Session)
 			if e != nil {

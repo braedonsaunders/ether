@@ -31,15 +31,17 @@ func (l *titleLengths) before(moment int64) *titleLengths {
 	return old
 }
 
-// PlanMoves reports an own channel whose programmes can change their times.
+// PlanMoves reports an own channel whose programmes can change their times, or have
+// another title in their place that has a copy (withoutCopies).
 func (s *Service) PlanMoves(channelID string) bool {
-	if s.knownChannelLengths(channelID) == nil {
-		return false
-	}
+	known := s.knownChannelLengths(channelID) != nil
 	s.virtualGuide.mu.RLock()
 	defer s.virtualGuide.mu.RUnlock()
 	entry := s.virtualGuide.entries[channelID]
-	return entry == nil || !entry.playbackChannel.fixedTimes()
+	if entry == nil {
+		return known
+	}
+	return !entry.playbackChannel.fixedTimes() && (known || entry.playbackChannel.Personal == nil)
 }
 
 // MovedProgrammeID is the ID that a programme of an own channel has now. An ID

@@ -31,11 +31,7 @@ export function IntegrationGroup({
       <section
         aria-label={title}
         data-setting={setting}
-        className={cn(
-          "space-y-3 pt-6 first:pt-0",
-          // A filtered-out card renders nothing; hide the group once none are left.
-          query && "[&:not(:has(li:not(:empty)))]:hidden",
-        )}
+        className={cn("space-y-3 pt-6 first:pt-0", query && "[&:not(:has([data-app-id]))]:hidden")}
       >
         <h2 className="text-sm font-semibold text-fg">{title}</h2>
         <ul className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
@@ -47,7 +43,7 @@ export function IntegrationGroup({
               <li
                 key={isValidElement(child) ? (child.key ?? name ?? index) : index}
                 aria-label={name}
-                className="h-full empty:hidden"
+                className="h-full [&:not(:has([data-app-id]))]:hidden"
               >
                 {child}
               </li>

@@ -41,6 +41,7 @@ import type { Viewer, ViewerDetail } from "../../lib/contract";
 import { useAsync, useMediaQuery } from "../../lib/hooks";
 import { PluginActionMenu } from "../../viewspec/slots/Slots";
 import { MIN_LOCAL_PASSWORD } from "../me/SignInMethods";
+import { readViewerSettings, writeViewerSettings } from "./copySettings";
 import { ViewerContactDrawer } from "./ViewerContact";
 import { KidProfileSwitch } from "./ViewerKidControls";
 import { PLEX_ACCESS_URL, viewerLifecycle } from "./ViewerStatus";
@@ -812,36 +813,7 @@ function CopySettingsPanel({
     setBusy(true);
     setError("");
     try {
-      const [users, safetyPolicy, streamPrefs, liveTVPolicy] = await Promise.all([
-        api.users(),
-        apiFetch<unknown>(`/safety/policies/${source.id}`),
-        apiFetch<unknown>(`/stream-preferences/${source.id}`),
-        apiFetch<unknown>(`/livetv/policies/${source.id}`).catch((err: unknown) => {
-          if (err instanceof ApiError && err.status === 404) return null;
-          throw err;
-        }),
-      ]);
-      const template = users.find((u) => u.id === source.id);
-      if (!template) throw new Error(t("That viewer no longer exists."));
-      await api.updateUser(viewer.id, {
-        streamLimit: template.streamLimit,
-        maxContentRating: template.maxContentRating,
-        allowedLibraries: template.allowedLibraries ?? [],
-      });
-      await apiFetch(`/safety/policies/${viewer.id}`, {
-        method: "PUT",
-        body: JSON.stringify(safetyPolicy),
-      });
-      await apiFetch(`/stream-preferences/${viewer.id}`, {
-        method: "PUT",
-        body: JSON.stringify(streamPrefs),
-      });
-      if (liveTVPolicy !== null) {
-        await apiFetch(`/livetv/policies/${viewer.id}`, {
-          method: "PUT",
-          body: JSON.stringify(liveTVPolicy),
-        });
-      }
+      await writeViewerSettings(viewer.id, await readViewerSettings(source.id));
       toast.success(t("Settings copied"), {
         description: t("{name} now has {source}'s settings.", {
           name,

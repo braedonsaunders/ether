@@ -21,7 +21,7 @@ import (
 // that does something by itself for it, and that can be searched by season.
 func (s *Store) seasonsOf(ctx context.Context, keeps []int64) (map[int64]seasonKey, error) {
 	out := map[int64]seasonKey{}
-	if ok, err := s.applied(ctx, "keep", showReasonsStep, showPassStep, seasonTurnStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return out, err
 	}
 	shows := map[int64]map[int64]seasonKey{}
@@ -199,7 +199,7 @@ func (s *Store) takers(ctx context.Context, accounts ListAccounts, titles map[in
 // deadUntil is until when a torrent is left out on an account that did not get it
 // done; zero if it is not.
 func (s *Store) deadUntil(ctx context.Context, account, content string, now time.Time) (time.Time, error) {
-	if ok, err := s.applied(ctx, "keep", stallStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return time.Time{}, err
 	}
 	var until int64
@@ -260,7 +260,7 @@ func (s *Store) goOn(ctx context.Context, h Hold, account string, on goingOn, no
 		if until, err := s.deadUntil(ctx, account, h.ContentKey, now); err != nil {
 			return err
 		} else if until.IsZero() {
-			if ok, err := s.applied(ctx, "keep", stallStep); err != nil {
+			if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil {
 				return err
 			} else if ok {
 				if err := s.exclude(ctx, account, h.ContentKey, attemptFailed, now); err != nil {

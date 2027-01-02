@@ -25,10 +25,12 @@ func (b *Broker) authorizeSubtitleArtifact(ctx context.Context, a frontend.Sessi
 		return nil, nil, core.StreamInfo{}, ctx, nil, err
 	}
 	if viewer.ID != s.public.ViewerID {
-		viewer, err = b.deps.ActiveViewer(ctx, s.public.ViewerID)
+		if viewer, err = b.viewer(ctx, &core.Viewer{ID: s.public.ViewerID}); err != nil {
+			return nil, nil, core.StreamInfo{}, ctx, nil, err
+		}
 	}
-	if err != nil || !b.currentMediaPolicy(ctx, viewer, s) {
-		return nil, nil, core.StreamInfo{}, ctx, nil, core.ErrUnauthorized
+	if err = b.mayGoOn(ctx, viewer, s); err != nil {
+		return nil, nil, core.StreamInfo{}, ctx, nil, err
 	}
 	if !b.neutralMediaCurrent(ctx, s) {
 		return nil, nil, core.StreamInfo{}, ctx, nil, core.ErrNotAvailable

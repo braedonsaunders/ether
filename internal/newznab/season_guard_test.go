@@ -11,6 +11,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
 // seasonFake answers every search of a season lookup from one season request
@@ -52,5 +53,8 @@ func TestSeasonRequestRecordsItsRateLimitBeforeItEnds(t *testing.T) {
 	}
 	if n := strings.Count(logs.String(), "indexer asked Ether to slow down"); n != 1 {
 		t.Fatalf("rate limit recorded %d times, want once", n)
+	}
+	if log := logs.String(); strings.Contains(log, "Add-on") || !strings.Contains(log, "indexer="+logredact.IndexerRef("addon")) {
+		t.Errorf("the log names the indexer, or not by its reference: %s", log)
 	}
 }

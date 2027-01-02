@@ -4,6 +4,7 @@ import (
 	"context"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 	"net/http"
 )
 
@@ -38,7 +39,12 @@ func (r *Runtime) NewPublicDelivery(authorizePlex func(context.Context, *http.Re
 				}
 				return
 			}
-			if authorizePlex(q.Context(), q, id) != nil {
+			if err := authorizePlex(q.Context(), q, id); err != nil {
+				if store.IsTemporary(err) {
+					w.Header().Set("Retry-After", "2")
+					http.Error(w, "sign-in not checked", http.StatusServiceUnavailable)
+					return
+				}
 				http.Error(w, "unauthorized", 401)
 				return
 			}

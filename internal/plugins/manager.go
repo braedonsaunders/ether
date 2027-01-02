@@ -64,6 +64,7 @@ type Backends struct {
 	KindUpsertStats      func(ctx context.Context, pluginID, kindKey string, items []core.KindItem) (KindUpsertResult, error)
 	KindUpsertUndo       func(ctx context.Context, pluginID, kindKey string, items []core.KindItem, snapshotPrevious bool) (KindUpsertUndo, error)
 	KindDelete           func(ctx context.Context, pluginID, kindKey string, externalIDs []string) error
+	KindDeleteUntouched  func(ctx context.Context, pluginID, kindKey string, externalIDs []string) (kept []string, err error)
 	KindItems            func(ctx context.Context, pluginID, kindKey, cursor string, limit int) (core.KindPage, error)
 	KindItemsByID        func(ctx context.Context, pluginID, kindKey string, externalIDs []string) ([]core.KindItem, error)
 	KindItemCount        func(ctx context.Context, pluginID string) (int, error)
@@ -73,6 +74,8 @@ type Backends struct {
 	KindLiveSearch       func(ctx context.Context, pluginID string, viewerID int64, kindKey, query string, limit int) (found int, err error)
 	ResolveSources       func(ctx context.Context, pluginID string, q core.SourceQuery) ([]core.SourceCandidate, error)
 	ResolveSourcesResult func(ctx context.Context, pluginID string, q core.SourceQuery) (core.SourceResolveResult, error)
+	// OpenRelease opens one file of a source plugin's release for http.fetchToCache.
+	OpenRelease func(ctx context.Context, pluginID string, ref core.PluginReleaseRef, file string) (core.MediaSource, error)
 
 	NormalizeStoredReleaseLinks func(context.Context, []byte) ([]byte, error)
 
@@ -103,6 +106,10 @@ type Backends struct {
 	AIComplete func(ctx context.Context, req AICompleteBackendRequest) (string, error)
 	// MediaProbe probes container metadata for a PlayableSource (#712).
 	MediaProbe func(ctx context.Context, pluginID string, src core.PlayableSource) (core.MediaProbeResult, error)
+	// LiveTVSources and LiveTVChannels expose sanitized metadata and opaque
+	// stream references for owner-granted IPTV sources.
+	LiveTVSources  func(ctx context.Context, sourceIDs []string, includeAdult bool) ([]GrantedLiveTVSource, error)
+	LiveTVChannels func(ctx context.Context, sourceID string, includeAdult bool, opts LiveTVChannelsOptions) (LiveTVChannelsPage, error)
 }
 
 // Deps are the plugin host's explicit dependencies.
@@ -191,6 +198,7 @@ type Manager struct {
 	installHooks     []func(ctx context.Context, r Record)
 	removeHooks      []func(context.Context, string)
 	uninstallHooks   []func(context.Context, string)
+	cleanups         map[string]chan struct{} // removed ids still being cleaned up (guarded by mu)
 	syncHooks        []func(ctx context.Context, r Record)
 	eventSubs        map[string]map[string]Record
 	feedLogs         sync.Map // feed key -> *faillog.Tracker
@@ -551,9 +559,24 @@ func (m *Manager) SetGrants(ctx context.Context, id string, g Grants) error {
 		}
 		g.OperatorHosts = normalized
 	}
+	if g.LiveTVSources != nil {
+		g.LiveTVSources = normalizeGrantIDs(g.LiveTVSources)
+	}
+	switch g.CopyReleases {
+	case CopyReleasesWanted:
+		// Only the plugin's own try opens the question: a page that still shows
+		// it must not undo an answer given since.
+		g.CopyReleases = ""
+	case "", CopyReleasesAllowed, CopyReleasesDeclined:
+	default:
+		return &ValidationError{Fields: []FieldError{{Field: "copyReleases", Message: "The request was not understood."}}}
+	}
 	dropped, err := m.store.saveGrants(ctx, r, &g, r.Manifest, false, nil)
 	if err != nil {
 		return err
+	}
+	if g.CopyReleases == CopyReleasesAllowed || g.CopyReleases == CopyReleasesDeclined {
+		m.copyReleasesAnswered(ctx, id)
 	}
 	m.noteOutboxDrops(ctx, r, dropped)
 	m.pruneBlockedLocalHosts(id, g.LocalHosts)
@@ -566,6 +589,46 @@ func (m *Manager) SetGrants(ctx context.Context, id string, g Grants) error {
 
 // HostFor returns the host-services handle for one plugin (SPEC §5.1.5).
 func (m *Manager) HostFor(pluginID string) Host { return &host{m: m, plugin: pluginID} }
+
+// LiveTVGrantFor reports whether pluginID is currently enabled, declares
+// permissions.livetv: "read", has not had "livetv" revoked, and holds an
+// active owner grant for sourceID, along with whether the owner allowed adult
+// channels for this plugin.
+func (m *Manager) LiveTVGrantFor(ctx context.Context, pluginID, sourceID string) (allowed bool, includeAdult bool) {
+	sourceID = strings.TrimSpace(sourceID)
+	if m == nil || pluginID == "" || sourceID == "" || m.settingsQuarantined(pluginID) {
+		return false, false
+	}
+	r, g, err := m.store.hostAccess(ctx, pluginID)
+	if err != nil || !r.Enabled || !DeclaresLiveTVRead(r.Manifest) || g.revoked("livetv") {
+		return false, false
+	}
+	if !g.liveTVSourceGranted(sourceID) {
+		return false, false
+	}
+	return true, g.liveTVIncludeAdult()
+}
+
+// AllowsLiveTVSource reports whether pluginID holds an active owner grant for
+// sourceID.
+func (m *Manager) AllowsLiveTVSource(ctx context.Context, pluginID, sourceID string) bool {
+	allowed, _ := m.LiveTVGrantFor(ctx, pluginID, sourceID)
+	return allowed
+}
+
+func normalizeGrantIDs(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, raw := range in {
+		clean := strings.TrimSpace(raw)
+		if clean == "" || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	return out
+}
 
 // TextResolver resolves a plugin string for a locale, falling back to en.
 func (m *Manager) TextResolver() extend.TextResolver {
@@ -657,6 +720,7 @@ func (m *Manager) runtimeForWithEpoch(ctx context.Context, r Record) (Runtime, u
 		return nil, 0, err
 	}
 	if hosted, ok := rt.(*hostedRuntime); ok {
+		hosted.p.SetCallContext(func(ctx context.Context) context.Context { return withSourceEgress(ctx, r.Manifest) })
 		hosted.p.SetKeepSettings(func(ctx context.Context, leased bool) (wasm.Request, error) {
 			// An emptied document still replaces what an earlier lease saw.
 			settings, err := m.mergedSettings(ctx, r.ID)
@@ -848,6 +912,21 @@ func (m *Manager) closeRuntime(id string) {
 	runtimes := m.detachRuntimesLocked(id)
 	m.mu.Unlock()
 	m.finishRuntimeClose(id, runtimes)
+}
+
+// CloseRuntimes closes the runtimes of all plugins when the server that opened them closes.
+// A JavaScript runtime that stays open is reached from what QuickJS keeps for the whole
+// process, and with it the plugin's host and the closed server behind it.
+func (m *Manager) CloseRuntimes() {
+	m.mu.Lock()
+	ids := map[string]bool{}
+	for key := range m.runtimes {
+		ids[strings.TrimSuffix(key, addonRuntimeSuffix)] = true
+	}
+	m.mu.Unlock()
+	for id := range ids {
+		m.closeRuntime(id)
+	}
 }
 
 func (m *Manager) detachRuntimesLocked(id string) [2]Runtime {
@@ -1939,13 +2018,25 @@ func (m *Manager) SetShadow(ctx context.Context, id string, shadow bool) error {
 
 // Remove uninstalls a plugin: it offers undo first (when undoFirst, every
 // live journal inverse is replayed), then purges KV, secrets, grants,
-// artifacts, logs and its registry entries.
+// artifacts, logs and its registry entries. It returns when the uninstall
+// hooks have ended.
 func (m *Manager) Remove(ctx context.Context, id string, undoFirst bool) error {
+	cleaned, err := m.uninstall(ctx, id, undoFirst)
+	if err != nil {
+		return err
+	}
+	<-cleaned
+	return nil
+}
+
+// uninstall is Remove without the wait: the returned channel closes when the
+// clean-up, which goes on without the caller, has ended.
+func (m *Manager) uninstall(ctx context.Context, id string, undoFirst bool) (<-chan struct{}, error) {
 	unlock := m.lockPluginSettings(id)
 	defer unlock()
 	r, err := m.store.record(ctx, id)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if undoFirst {
 		if _, err := m.UndoAll(ctx, id); err != nil && !errors.Is(err, ErrUnavailable) {
@@ -1956,7 +2047,7 @@ func (m *Manager) Remove(ctx context.Context, id string, undoFirst bool) error {
 	// cannot register new work between cancellation and the final purge.
 	r.Enabled = false
 	if err := m.store.upsert(ctx, r); err != nil {
-		return err
+		return nil, err
 	}
 	m.closeRuntime(id)
 	m.storageMu.Lock()
@@ -1965,7 +2056,7 @@ func (m *Manager) Remove(ctx context.Context, id string, undoFirst bool) error {
 			m.storageMu.Unlock()
 			unlock()
 			m.broadcast(ctx)
-			return ErrUnavailable
+			return nil, ErrUnavailable
 		}
 	}
 	m.fetchTrafficFlushMu.Lock()
@@ -1979,24 +2070,21 @@ func (m *Manager) Remove(ctx context.Context, id string, undoFirst bool) error {
 	err = m.store.purge(ctx, id)
 	m.fetchTrafficFlushMu.Unlock()
 	m.storageMu.Unlock()
-	unlock()
 	if err != nil {
+		unlock()
 		m.broadcast(ctx)
-		return err
+		return nil, err
 	}
-	m.mu.Lock()
-	hooks := slices.Clone(m.uninstallHooks)
-	m.mu.Unlock()
-	for _, fn := range hooks {
-		fn(ctx, id)
-	}
+	// Registered under the lock, so that an install of this id waits for it.
+	cleaned := m.cleanUp(id)
+	unlock()
 	m.broadcast(ctx, id)
 	m.emitBusEvent(events.EventPluginPackageRemoved, id, events.PluginPackageRemovedPayload{
 		PluginID: id,
 		Name:     r.Name,
 		Version:  r.Version,
 	}, false)
-	return nil
+	return cleaned, nil
 }
 
 // OnInstall registers a callback run once when a plugin is newly installed.

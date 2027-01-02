@@ -110,7 +110,7 @@ func resolveHLS(base *url.URL, raw string) (string, bool) {
 		return "", false
 	}
 	if base != nil {
-		u = base.ResolveReference(u)
+		u = resolvePlaylistURL(base, u)
 	}
 	s := u.String()
 	return s, validHTTP(s) || base == nil

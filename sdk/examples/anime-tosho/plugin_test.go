@@ -25,6 +25,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins/kit"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/sdk/examples/internal/exampletest"
 )
 
 type recordedFetch struct {
@@ -84,15 +85,7 @@ type streamPayload struct {
 }
 
 func TestHostedAnimeToshoFlows(t *testing.T) {
-	manBytes, err := os.ReadFile("manifest.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	man, err := plugins.ParseManifest(manBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	pkg := exampletest.Pack(t, ".")
 	capsXML := readFixture(t, "caps.xml")
 	frierenEp1 := readFixture(t, "frieren-ep1.xml")
 	frierenPacks := readFixture(t, "frieren-packs.xml")
@@ -139,15 +132,7 @@ func TestHostedAnimeToshoFlows(t *testing.T) {
 
 	eng := wasm.NewEngine(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer eng.Close()
-	rt, err := plugins.HostedRuntimeFactory(eng)(plugins.Installed{
-		ID:       man.ID,
-		Manifest: man,
-		Host:     host,
-		Files: func(path string) ([]byte, bool) {
-			b, err := os.ReadFile(path)
-			return b, err == nil
-		},
-	})
+	rt, err := plugins.HostedRuntimeFactory(eng)(exampletest.Installed(pkg, host))
 	if err != nil {
 		t.Fatal(err)
 	}

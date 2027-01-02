@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -194,13 +195,7 @@ func rateKey(kind string, parts ...string) string {
 }
 
 // rateAddress groups IPv6 privacy addresses on the same network.
-func rateAddress(ip netip.Addr) string {
-	ip = ip.Unmap()
-	if ip.Is6() {
-		return netip.PrefixFrom(ip.WithZone(""), 64).Masked().String()
-	}
-	return ip.String()
-}
+func rateAddress(ip netip.Addr) string { return clientnet.LimitKey(ip) }
 
 // Allow records an attempt before verification. It fails closed on database
 // errors; callers must not skip this step for valid passwords or PINs.

@@ -1002,7 +1002,7 @@ describe("setup wizard", () => {
       audioLanguages: ["fr"],
       subtitleLanguages: ["fr"],
       preferOriginal: false,
-      subtitleMode: "off",
+      subtitleMode: "foreign-only",
     });
     expect(localStorage.getItem("ether.locale")).toBe("fr");
   });
@@ -1024,7 +1024,7 @@ describe("setup wizard", () => {
       audioLanguages: ["ja"],
       subtitleLanguages: ["en"],
       preferOriginal: false,
-      subtitleMode: "off",
+      subtitleMode: "foreign-only",
     });
   });
 

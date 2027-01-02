@@ -22,6 +22,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/conform/openapi"
 	"github.com/braedonsaunders/ether/internal/conform/openapi/spectest"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
@@ -35,6 +36,7 @@ type memAPIKey struct {
 }
 
 type memAPIKeyIdentity struct {
+	away bool // the database does not answer
 	frontendtest.Identity
 	mu     sync.Mutex
 	owner  *frontend.Viewer
@@ -61,6 +63,9 @@ func (m *memAPIKeyIdentity) Resolve(_ context.Context, token string) (*frontend.
 }
 
 func (m *memAPIKeyIdentity) ResolveAPIKey(_ context.Context, key string) (*frontend.Viewer, frontend.APIKeyInfo, error) {
+	if m.away {
+		return nil, frontend.APIKeyInfo{}, frontend.ErrIdentityUnavailable
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	sum := sha256.Sum256([]byte(key))
@@ -869,5 +874,18 @@ func TestManagedUserRoutesBatchLiveTVVisibility(t *testing.T) {
 				t.Fatalf("batch checked viewer %d, returned viewer %d", live.pages[1][0], id)
 			}
 		})
+	}
+}
+
+// An API key that could not be looked up is not a wrong key.
+func TestAPIKeyNobodyCouldCheckIsNoRefusal(t *testing.T) {
+	inst, ident, _ := mountAdminTestInstance(t, "jellyfin", nil, nil)
+	ident.away = true
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("GET", "/Users", nil)
+	r.Header.Set("X-Emby-Token", core.APIKeyCredentialPrefix+strings.Repeat("a", 32))
+	inst.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("%d %v %s", w.Code, w.Header(), w.Body.String())
 	}
 }

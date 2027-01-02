@@ -23,13 +23,15 @@ import (
 //
 // Its lock is taken before a segment index's and never while ss.mu is needed.
 type broadcastTimeline struct {
-	mu     sync.Mutex
-	moves  sync.Mutex      // serializes reading the current output with following it
-	spans  []*deliverySpan // oldest first
-	opened int             // spans ever opened
-	epoch  time.Time       // wall time of the session's media second zero
-	cutoff time.Time       // media that ended before this no longer exists for the viewer
-	closed bool
+	mu      sync.Mutex
+	moves   sync.Mutex      // serializes reading the current output with following it
+	spans   []*deliverySpan // oldest first
+	minimum int64           // first public number after taking over a viewer
+	opened  int             // spans ever opened
+	epoch   time.Time       // wall time of the session's media second zero
+	early   *time.Duration  // see ahead
+	cutoff  time.Time       // media that ended before this no longer exists for the viewer
+	closed  bool
 }
 
 type deliverySpan struct {
@@ -53,7 +55,7 @@ type deliverySegment struct {
 	span *deliverySpan
 }
 
-// deliverySpanLimit bounds the encoder runs one viewer can keep readable. A
+// deliverySpanLimit bounds the outputs one viewer can keep readable. A
 // rewind window reaches further back than any other; nobody needs more.
 const deliverySpanLimit = 12
 
@@ -72,10 +74,22 @@ func (t *broadcastTimeline) openLocked(index transcode.SegmentIndex, first trans
 	}
 	t.opened++
 	t.spans = append(t.spans, &deliverySpan{index: index, generation: first.Generation, number: t.opened, shift: next - first.Seq, first: first.Seq, last: first.Seq, clock: clock, start: first.Start.Add(clock), end: first.Start.Add(first.Duration + clock), release: release})
-	for len(t.spans) > deliverySpanLimit {
+	for t.outputsLocked() > deliverySpanLimit {
 		t.dropLocked()
 	}
 	return true
+}
+
+// outputsLocked is how many outputs the spans come from. Breaks within one output cost
+// nothing to keep: its own window ends them.
+func (t *broadcastTimeline) outputsLocked() int {
+	n := 0
+	for i, span := range t.spans {
+		if i == 0 || span.index != t.spans[i-1].index {
+			n++
+		}
+	}
+	return n
 }
 
 func (t *broadcastTimeline) dropLocked() {
@@ -140,7 +154,7 @@ func (t *broadcastTimeline) follow(index transcode.SegmentIndex, from int64, all
 		for len(segments) > 0 && segments[0].Seq < from {
 			segments = segments[1:]
 		}
-		if len(segments) == 0 || !t.openLocked(index, segments[0], segments[0].Seq, 0) {
+		if len(segments) == 0 || !t.openLocked(index, segments[0], max(t.minimum, segments[0].Seq), 0) {
 			return
 		}
 		span = t.currentLocked()
@@ -323,6 +337,24 @@ func (t *broadcastTimeline) origin(fallback func() (time.Time, error)) (time.Tim
 		t.epoch = epoch
 	}
 	return t.epoch, nil
+}
+
+// ahead is how far the newest piece lay ahead of the clock at the session's first
+// list, whatever part of the channel that one named. An output is made ahead of time
+// as far as its provider allows, but by DASH's clock a piece doesn't exist before its
+// last picture is due: a player waits for it or leaves it out. The session's clock
+// therefore starts that much earlier for good.
+func (t *broadcastTimeline) ahead(now time.Time) time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.early == nil {
+		var early time.Duration
+		if span := t.currentLocked(); span != nil {
+			early = max(0, span.end.Sub(now))
+		}
+		t.early = &early
+	}
+	return *t.early
 }
 
 // initName is the span's init section in this viewer's playlists.

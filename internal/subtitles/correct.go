@@ -302,6 +302,13 @@ func (g *flightGroup) run(id string, fn func()) bool {
 // serve after a pick waits briefly via OpenFormatFrom so fast reference
 // or heuristic fits are served immediately.
 func (s *Service) StartCorrection(ctx context.Context, title *core.Title, id string, access ReleaseAccess) {
+	s.StartCorrectionOf(ctx, func(context.Context) *core.Title { return title }, id, access)
+}
+
+// StartCorrectionOf is StartCorrection for a caller that doesn't have the title yet. It is
+// read as part of the correction: the caller doesn't wait for it, and whoever opens the
+// subtitle meanwhile waits for the correction as always.
+func (s *Service) StartCorrectionOf(ctx context.Context, title func(context.Context) *core.Title, id string, access ReleaseAccess) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -363,7 +370,7 @@ func (s *Service) StartCorrection(ctx context.Context, title *core.Title, id str
 		defer access.close()
 		ctx, cancel := context.WithTimeout(ctx, correctBackgroundBudget)
 		defer cancel()
-		s.measureAndStore(ctx, title, id, src, meta, access, holdFailed)
+		s.measureAndStore(ctx, title(ctx), id, src, meta, access, holdFailed)
 	}) {
 		access.close()
 	}

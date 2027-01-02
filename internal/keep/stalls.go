@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"slices"
 	"time"
-
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // What Keep remembers of an account that does not get a torrent done:
@@ -24,15 +22,7 @@ import (
 //     (Settlement.No).
 //
 // An item that somebody else added is not watched.
-const stallStep = 28
-
-func init() {
-	store.Register("keep", stallStep, `
-ALTER TABLE keep_dispatches ADD COLUMN motion TEXT;
-ALTER TABLE keep_dispatches ADD COLUMN motion_progress BIGINT;
-ALTER TABLE keep_dispatches ADD COLUMN motion_since BIGINT;
-ALTER TABLE keep_dispatches ADD COLUMN motion_readings INTEGER;
-ALTER TABLE keep_dispatches ADD COLUMN motion_read_at BIGINT;
+const stallTables = `
 CREATE TABLE keep_exclusions(
  account_fp TEXT NOT NULL,
  content_key TEXT NOT NULL,
@@ -42,8 +32,8 @@ CREATE TABLE keep_exclusions(
  PRIMARY KEY(account_fp,content_key)
 );
 CREATE INDEX keep_exclusions_stalled ON keep_exclusions(account_fp,stalled_at) WHERE stalled_at IS NOT NULL;
-CREATE INDEX keep_exclusions_until ON keep_exclusions(until);`)
-}
+CREATE INDEX keep_exclusions_until ON keep_exclusions(until);
+`
 
 const (
 	// ExcludedFor is how long a torrent is not sent again to an account
@@ -72,14 +62,15 @@ const attemptStalled = "stalled"
 // are equal say that nothing moved. The zero Motion says nothing: the item was
 // not asked for.
 type Motion struct {
-	State    string // one of the three below
+	State    string // one of those below
 	Told     bool   // Progress is known
 	Progress int64  // in millionths of a percent
 }
 
 const (
 	MotionTransferring = "transferring" // it has its turn
-	MotionWaiting      = "waiting"      // for a slot, for its metadata, paused
+	MotionQueued       = "queued"       // for its turn, or paused: it can stand there for as long as it takes
+	MotionWaiting      = "waiting"      // for its metadata
 	MotionUnknown      = "unknown"      // the account does not say
 )
 
@@ -105,8 +96,13 @@ func (t transfer) next(m Motion, at int64) (transfer, bool) {
 	return t, true
 }
 
-// stalled reports that the item has not moved for long enough at at.
+// stalled reports that the item has not moved for long enough at at. One whose turn has
+// not come never does: with a full account every queued add would be given up, and the
+// next one queued behind it.
 func (t transfer) stalled(at int64) bool {
+	if t.State == MotionQueued {
+		return false
+	}
 	limit := stallState
 	if t.Told && t.State == MotionTransferring {
 		limit = stallProgress
@@ -136,7 +132,7 @@ func (s *Store) stalledAdd(ctx context.Context, d Dispatch, r Reading, at time.T
 	if r.Motion.State == "" {
 		return "", nil
 	}
-	if ok, err := s.applied(ctx, "keep", stallStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return "", err
 	}
 	var t transfer
@@ -202,7 +198,7 @@ func (s *Store) Arrived(ctx context.Context, content string, accounts []string) 
 // endExclusions ends what is known of a torrent on accounts, but for when it
 // stalled there. The caller holds the leadership.
 func (s *Store) endExclusions(ctx context.Context, content string, accounts []string, at time.Time) error {
-	if ok, err := s.applied(ctx, "keep", stallStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	_, err := s.db.ExecContext(ctx, endSQL+marks(len(accounts))+`)`, append([]any{ms(at), content}, anys(accounts)...)...)
@@ -244,7 +240,7 @@ func exclusionsSQL(contents int) string {
 func (s *Store) Exclusions(ctx context.Context, j Job, accounts, contents []string, now time.Time) (map[OpenContent]Exclusion, error) {
 	out := map[OpenContent]Exclusion{}
 	said := map[OpenContent]string{} // an attempt has no word for it (settlement)
-	ok, err := s.applied(ctx, "keep", stallStep)
+	ok, err := s.applied(ctx, "keep", SchemaStep)
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +301,7 @@ func (s *Store) excluded(ctx context.Context, j Job, d Dispatch, at time.Time) e
 		}
 		return nil
 	}
-	if ok, err := s.applied(ctx, "keep", stallStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	var until int64
@@ -334,7 +330,7 @@ func failedOn(attempts []Attempt, id, hash, account string) bool {
 // (exclusionKept). more: there can be others. A step commits only under the
 // leader's epoch.
 func (s *Store) PruneExclusions(ctx context.Context) (more bool, err error) {
-	if ok, err := s.applied(ctx, "keep", stallStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return false, err
 	}
 	const portion = 500

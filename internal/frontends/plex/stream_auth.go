@@ -17,6 +17,58 @@ import (
 
 const streamGrantParam = frontend.StreamGrantParam
 
+func (f Frontend) pieceServer() *Server {
+	if f.Server != nil || f.state == nil {
+		return f.Server
+	}
+	f.state.mu.Lock()
+	defer f.state.mu.Unlock()
+	return f.state.server
+}
+func (f Frontend) ForgetPieces(viewer int64) {
+	if s := f.pieceServer(); s != nil {
+		t := s.transcodes.table
+		for _, id := range t.IDs() {
+			if e, ok := t.Get(id); ok && e.UserID == viewer {
+				e.Piece.Forget()
+			}
+		}
+	}
+}
+func (f Frontend) Piece(r *http.Request, remote bool) (*frontend.KeptAnswers, string) {
+	s := f.pieceServer()
+	if s == nil {
+		return nil, ""
+	}
+	if _, ok := partReadOf(r); ok {
+		_, kept := s.runningPart(r)
+		if kept == nil {
+			kept = new(frontend.KeptAnswers) // the first read hands it to its play
+		}
+		// An account's answers at home do not authorize the same read outside.
+		scope := "part:local:"
+		if remote {
+			scope = "part:remote:"
+		}
+		return kept, scope + plexParam(r, "X-Plex-Token")
+	}
+	id, ok := strictPlexMediaID(r)
+	if !ok {
+		return nil, ""
+	}
+	e, ok := s.transcodes.table.Get(id)
+	if !ok || !e.Started || e.LocalOnly || e.PlayID == "" {
+		return nil, ""
+	}
+	if token := plexParam(r, "X-Plex-Token"); token != "" {
+		return e.Piece, "account:" + token
+	}
+	if g := r.URL.Query().Get(streamGrantParam); g != "" && g == e.StreamToken {
+		return e.Piece, "grant:" + g
+	}
+	return nil, ""
+}
+
 func transcodeSessionID(path string) string {
 	var rest string
 	var ok bool
@@ -87,7 +139,10 @@ func (s *Server) activeViewer(ctx context.Context, id int64) *frontend.User {
 	return nil
 }
 
-func (s *Server) confirmMediaViewer(ctx context.Context, u *frontend.User, remote bool) *frontend.User {
+// confirmMediaViewer notes on the request when nobody could answer, so that it is
+// not answered like a refusal.
+func (s *Server) confirmMediaViewer(ctx context.Context, u *frontend.User, pr *Request) *frontend.User {
+	remote := pr.Remote
 	policy := s.policy()
 	if source, ok := policy.(frontend.UserPolicySource); ok {
 		u = source.UserPolicy(u)
@@ -105,6 +160,7 @@ func (s *Server) confirmMediaViewer(ctx context.Context, u *frontend.User, remot
 			return confirmed
 		}
 		if !errors.Is(err, frontend.ErrPolicyUnconfirmed) {
+			pr.policyUnanswered = errors.Is(err, frontend.PlaybackPolicyUnavailable)
 			return nil
 		}
 	}
@@ -136,7 +192,7 @@ func (s *Server) authenticateStreamGrant(r *http.Request, pr *Request) bool {
 	if !ok {
 		return false
 	}
-	u = s.confirmMediaViewer(r.Context(), u, pr.Remote)
+	u = s.confirmMediaViewer(r.Context(), u, pr)
 	if u == nil {
 		return false
 	}
@@ -161,6 +217,10 @@ func (s *Server) authenticateSessionRead(r *http.Request, pr *Request) bool {
 		_, _ = s.readRestartableTranscode(r, id)
 	}
 	cap, ok := s.readCaps.lookup(readCapFrom(r))
+	if p := pr.film; p != nil {
+		cap = readCapability{sessionID: p.ID, clientID: p.ClientID, userID: p.ViewerID, key: p.Item}
+		ok = p.ReadToken != "" && p.ReadToken == readCapFrom(r)
+	}
 	if !ok {
 		return false
 	}
@@ -179,7 +239,7 @@ func (s *Server) authenticateSessionRead(r *http.Request, pr *Request) bool {
 	if u == nil {
 		return false
 	}
-	u = s.confirmMediaViewer(r.Context(), u, pr.Remote)
+	u = s.confirmMediaViewer(r.Context(), u, pr)
 	if u == nil {
 		return false
 	}
@@ -196,16 +256,24 @@ func streamGrantURL(raw, token string) string {
 // URL templates retain their $Number$ / $RepresentationID$ placeholders.
 type manifestResponse struct {
 	http.ResponseWriter
-	body   bytes.Buffer
-	status int
+	body    bytes.Buffer
+	status  int
+	relayed bool // another server's answer, which goes out as it comes
 }
 
+func (w *manifestResponse) Relayed() { w.relayed = true }
+
 func (w *manifestResponse) WriteHeader(status int) {
-	if w.status == 0 {
+	if w.relayed {
+		w.ResponseWriter.WriteHeader(status)
+	} else if w.status == 0 {
 		w.status = status
 	}
 }
 func (w *manifestResponse) Write(b []byte) (int, error) {
+	if w.relayed {
+		return w.ResponseWriter.Write(b)
+	}
 	if w.status == 0 {
 		w.status = 200
 	}
@@ -215,8 +283,7 @@ func (w *manifestResponse) Write(b []byte) (int, error) {
 var manifestURI = regexp.MustCompile(`(URI|initialization|media)="([^"]+)"`)
 
 func (s *Server) serveStreamManifest(w http.ResponseWriter, r *http.Request, id string, serve http.HandlerFunc) {
-	if !s.acceptanceCurrent(r) {
-		writeHTTPError(w, http.StatusUnauthorized)
+	if !s.acceptanceStands(w, r, func() { writeHTTPError(w, http.StatusUnauthorized) }) {
 		return
 	}
 	e, ok := s.transcodes.get(id)
@@ -226,6 +293,9 @@ func (s *Server) serveStreamManifest(w http.ResponseWriter, r *http.Request, id 
 	}
 	rec := &manifestResponse{ResponseWriter: w}
 	serve(rec, r)
+	if rec.relayed {
+		return
+	}
 	body := rec.body.String()
 	if rec.status == 0 {
 		rec.status = 200
@@ -312,7 +382,7 @@ func (s *Server) authenticateManifestRefetch(r *http.Request, pr *Request) (*htt
 	if u == nil {
 		return nil, false
 	}
-	u = s.confirmMediaViewer(r.Context(), u, pr.Remote)
+	u = s.confirmMediaViewer(r.Context(), u, pr)
 	if u == nil {
 		return nil, false
 	}

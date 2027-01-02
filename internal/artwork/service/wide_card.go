@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/artwork/selection"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -22,6 +23,8 @@ func (a Source) defaultLanguage() string {
 }
 
 // readWideCard resolves Wide card / Hero artwork in priority order:
+//  0. The owner's Poster Studio design for wide cards, for a descriptor that
+//     carries its version. A hero carries none and stays clean.
 //  1. Existing titled landscape art in the viewer language (TMDB language-tagged
 //     backdrop or connected provider landscape thumb such as fanart.tv),
 //     skipping Tier 1 when the title has an owner/manual or pinned backdrop.
@@ -62,9 +65,22 @@ func (a Source) readWideCard(
 		if t, terr := a.title(ctx, req.Item); terr == nil && t != nil {
 			title = t
 		}
+		if title != nil && wcBase.WideVersion != "" {
+			if data, ct, ok := a.studioWideCard(ctx, req, title, viewerLang, fetchWidth); ok {
+				return a.transform(ctx, img.Path, data, ct, transform)
+			}
+		}
 		if title != nil && !a.hasCustomBackdrop(ctx, req, *matched, title) {
 			viewerLocale := selection.EffectiveLocale(viewerLang, a.defaultLanguage())
-			if titledPath := a.titledLandscapePath(ctx, title, viewerLocale); titledPath != "" {
+			var thumbs []core.ArtworkImageFile
+			if a.WideArt != nil {
+				var pending bool
+				if thumbs, pending = a.WideArt(ctx, title); pending {
+					// The answer may change this card; nothing may keep it.
+					kitimages.MarkNoStore(ctx)
+				}
+			}
+			if titledPath := a.titledLandscapePath(ctx, title, viewerLocale, thumbs); titledPath != "" {
 				if data, ct, rerr := a.remote(ctx, titledPath, fetchWidth); rerr == nil && len(data) > 0 && len(data) <= MaxImageBytes {
 					return a.transform(ctx, img.Path, data, ct, transform)
 				}
@@ -108,6 +124,28 @@ func (a Source) readWideCard(
 	return a.transform(ctx, img.Path, composited, outCT, transform)
 }
 
+// studioWideCard draws the card by the owner's Poster Studio design, when that
+// has one for wide cards. A card that cannot be drawn falls back to the plain
+// one, which nothing may keep: it goes out under the design's version.
+func (a Source) studioWideCard(ctx context.Context, req frontend.ArtworkRequest, title *core.Title, viewerLang string, width int) ([]byte, string, bool) {
+	if a.Discovery == nil || !experience.TitleAllowedContext(ctx, a.Visibility.Policy, req.Viewer, title) {
+		return nil, "", false
+	}
+	studio, ok := a.Discovery.Overlays.(interface {
+		HasWideCard(context.Context, *core.Title) bool
+		LandscapeCard(context.Context, *core.User, *core.Title, string, int) ([]byte, string, error)
+	})
+	if !ok || !studio.HasWideCard(ctx, title) {
+		return nil, "", false
+	}
+	data, ct, err := studio.LandscapeCard(ctx, req.Viewer, title, selection.EffectiveLocale(viewerLang, a.defaultLanguage()), width)
+	if err != nil || len(data) == 0 || len(data) > MaxImageBytes {
+		kitimages.MarkNoStore(ctx)
+		return nil, "", false
+	}
+	return data, ct, true
+}
+
 func (a Source) hasCustomBackdrop(ctx context.Context, req frontend.ArtworkRequest, entry frontendArtworkEntry, title *core.Title) bool {
 	if entry.ownerKind != "" || title.ManualArtwork&core.ManualBackdrop != 0 {
 		return true
@@ -121,20 +159,32 @@ func (a Source) hasCustomBackdrop(ctx context.Context, req frontend.ArtworkReque
 	return false
 }
 
-func (a Source) titledLandscapePath(ctx context.Context, title *core.Title, viewerLocale string) string {
+// titledLandscapePath picks the wide picture with the title on it: TMDB's and
+// connected providers' variants together with thumbs, else what the catalogue
+// has stored, else one of thumbs alone.
+func (a Source) titledLandscapePath(ctx context.Context, title *core.Title, viewerLocale string, thumbs []core.ArtworkImageFile) string {
 	if title == nil || viewerLocale == "" {
 		return ""
 	}
+	pick := func(variants *frontend.ArtworkImages) string {
+		var all frontend.ArtworkImages
+		if variants != nil {
+			all = *variants
+		}
+		all.Thumbs = append(slices.Clip(all.Thumbs), thumbs...)
+		path, _ := selection.PickTitledLandscape(viewerLocale, &all, validRemoteArtwork)
+		return path
+	}
 	if a.CachedVariants != nil {
 		if variants, ready := a.CachedVariants(title, viewerLocale); ready && variants != nil {
-			if path, _ := selection.PickTitledLandscape(viewerLocale, variants, validRemoteArtwork); path != "" {
+			if path := pick(variants); path != "" {
 				return path
 			}
 		}
 	}
 	if a.Variants != nil {
 		if variants, ready := a.Variants(title, viewerLocale); ready && variants != nil {
-			if path, _ := selection.PickTitledLandscape(viewerLocale, variants, validRemoteArtwork); path != "" {
+			if path := pick(variants); path != "" {
 				return path
 			}
 		}
@@ -147,5 +197,5 @@ func (a Source) titledLandscapePath(ctx context.Context, title *core.Title, view
 			return path
 		}
 	}
-	return ""
+	return pick(nil)
 }

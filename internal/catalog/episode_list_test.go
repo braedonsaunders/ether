@@ -474,6 +474,11 @@ func TestStoredEpisodeListFollowsTheOrder(t *testing.T) {
 	if _, err := c.HydrateEpisodeLayout(ctx, show); err != nil {
 		t.Fatal(err)
 	}
+	// The layout goes on in the background to compare two orders, and asks
+	// the provider that is registered by then.
+	if idle := c.BackgroundIdle(); idle != nil {
+		<-idle
+	}
 	c.MetadataSources().Register(silentSource{t: t})
 	l, err = c.StoredEpisodeList(ctx, show)
 	if err != nil || len(l.Episodes) != 2 || l.Episodes[0].Key != matched || !l.Episodes[1].Key.Allocated() {

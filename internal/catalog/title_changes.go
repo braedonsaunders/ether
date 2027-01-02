@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -16,12 +17,16 @@ import (
 // applied every change up to a position can read just the titles changed
 // since (TitleChangesSince) instead of the catalogue.
 //
+// Seasons and episodes are noted too, but only for the search file (search_file.go)
+// and only when what is searched changes: a name, the year, the kind. The other
+// readers do not see them (titleKeyBound).
+//
 // Triggers on the title and its fact tables (genres, countries, studios,
 // keywords, credits, alternative titles, owner tags) note a title while at
 // least one consumer is registered; with none, nothing is written. A
 // consumer records the position it has applied (AdvanceTitleChanges), and
-// that write prunes every row below the lowest applied position. Nothing
-// prunes on a timer.
+// that write prunes the rows below the lowest applied position, some at a time.
+// Nothing prunes on a timer.
 //
 // Positions name the first change a consumer has not applied, so a
 // consumer at p reads the changes numbered p and later.
@@ -63,19 +68,29 @@ var titleChangeFacts = []string{
 
 // titleKeyBound is the first key past the show range: fact rows of seasons,
 // episodes and other kinds are not noted.
-const titleKeyBound = "3000000000000000"
+const (
+	titleKeyBound = "3000000000000000"
+	titleKeyEnd   = 3000000000000000
+)
 
-func titleChangedSQL() string {
-	parts := make([]string, len(titleChangeColumns))
-	for i, c := range titleChangeColumns {
+// childChangeColumns are the columns of a season or episode that search reads.
+var childChangeColumns = []string{"key", "type", "adult", "title", "original_title", "english_title", "year"}
+
+// searchConsumers is the condition that some server follows the journal for its
+// search file.
+const searchConsumers = `EXISTS(SELECT 1 FROM ` + titleChangeConsumers + ` WHERE substr(name,1,7)='` + searchConsumerPrefix + `')`
+
+func titleChangedSQL(columns []string) string {
+	parts := make([]string, len(columns))
+	for i, c := range columns {
 		parts[i] = "OLD." + c + " IS NOT NEW." + c
 	}
 	return strings.Join(parts, " OR ")
 }
 
-func pgTitleChangedSQL() string {
-	parts := make([]string, len(titleChangeColumns))
-	for i, c := range titleChangeColumns {
+func pgTitleChangedSQL(columns []string) string {
+	parts := make([]string, len(columns))
+	for i, c := range columns {
 		parts[i] = "OLD." + c + " IS DISTINCT FROM NEW." + c
 	}
 	return strings.Join(parts, " OR ")
@@ -95,7 +110,7 @@ CREATE TABLE ` + titleChangeConsumers + `(name TEXT PRIMARY KEY, pos INTEGER NOT
 CREATE TRIGGER catalog_title_changes_insert AFTER INSERT ON catalog_titles WHEN NEW.type IN ('movie','show') BEGIN ` + sqliteNoteTitle("NEW.key") + ` END;
 CREATE TRIGGER catalog_title_changes_delete AFTER DELETE ON catalog_titles WHEN OLD.type IN ('movie','show') BEGIN ` + sqliteNoteTitle("OLD.key") + ` END;
 CREATE TRIGGER catalog_title_changes_update AFTER UPDATE OF ` + strings.Join(titleChangeColumns, ",") + ` ON catalog_titles
- WHEN (OLD.type IN ('movie','show') OR NEW.type IN ('movie','show')) AND (` + titleChangedSQL() + `) BEGIN
+ WHEN (OLD.type IN ('movie','show') OR NEW.type IN ('movie','show')) AND (` + titleChangedSQL(titleChangeColumns) + `) BEGIN
  ` + sqliteNoteTitle("OLD.key") + `
  ` + sqliteNoteTitle("NEW.key") + `
 END;
@@ -136,7 +151,7 @@ CREATE TRIGGER catalog_title_changes_insert AFTER INSERT ON catalog_titles FOR E
 CREATE TRIGGER catalog_title_changes_delete AFTER DELETE ON catalog_titles FOR EACH ROW
  WHEN (OLD.type IN ('movie','show')) EXECUTE FUNCTION catalog_title_changes_row();
 CREATE TRIGGER catalog_title_changes_update AFTER UPDATE ON catalog_titles FOR EACH ROW
- WHEN ((OLD.type IN ('movie','show') OR NEW.type IN ('movie','show')) AND (` + pgTitleChangedSQL() + `))
+ WHEN ((OLD.type IN ('movie','show') OR NEW.type IN ('movie','show')) AND (` + pgTitleChangedSQL(titleChangeColumns) + `))
  EXECUTE FUNCTION catalog_title_changes_row();
 `)
 	for _, table := range titleChangeFacts {
@@ -148,10 +163,52 @@ CREATE TRIGGER catalog_title_changes_update AFTER UPDATE ON catalog_titles FOR E
 	return b.String()
 }
 
+func sqliteChildChangesSchema() string {
+	note := func(key string) string {
+		return `INSERT INTO ` + titleChangesTable + `(key,seq) VALUES (` + key + `,COALESCE((SELECT MAX(seq) FROM ` + titleChangesTable + `),0)+1)
+ ON CONFLICT(key) DO UPDATE SET seq=excluded.seq;`
+	}
+	return `CREATE TRIGGER catalog_title_changes_child_insert AFTER INSERT ON catalog_titles
+ WHEN NEW.type IN ('season','episode') AND ` + searchConsumers + ` BEGIN ` + note("NEW.key") + ` END;
+CREATE TRIGGER catalog_title_changes_child_delete AFTER DELETE ON catalog_titles
+ WHEN OLD.type IN ('season','episode') AND ` + searchConsumers + ` BEGIN ` + note("OLD.key") + ` END;
+CREATE TRIGGER catalog_title_changes_child_update AFTER UPDATE OF ` + strings.Join(childChangeColumns, ",") + ` ON catalog_titles
+ WHEN (OLD.type IN ('season','episode') OR NEW.type IN ('season','episode')) AND (` + titleChangedSQL(childChangeColumns) + `) AND ` + searchConsumers + ` BEGIN
+ ` + note("OLD.key") + `
+ ` + note("NEW.key") + `
+END;`
+}
+
+func pgChildChangesSchema() string {
+	return `CREATE FUNCTION catalog_title_changes_child_row() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF ` + searchConsumers + ` THEN
+  IF TG_OP<>'INSERT' THEN
+   INSERT INTO ` + titleChangesTable + `(key,seq) VALUES (OLD.key, txid_current())
+   ON CONFLICT(key) DO UPDATE SET seq=EXCLUDED.seq WHERE ` + titleChangesTable + `.seq<>EXCLUDED.seq;
+  END IF;
+  IF TG_OP='INSERT' OR (TG_OP='UPDATE' AND NEW.key<>OLD.key) THEN
+   INSERT INTO ` + titleChangesTable + `(key,seq) VALUES (NEW.key, txid_current())
+   ON CONFLICT(key) DO UPDATE SET seq=EXCLUDED.seq WHERE ` + titleChangesTable + `.seq<>EXCLUDED.seq;
+  END IF;
+ END IF;
+ RETURN NULL;
+END $$;
+CREATE TRIGGER catalog_title_changes_child_insert AFTER INSERT ON catalog_titles FOR EACH ROW
+ WHEN (NEW.type IN ('season','episode')) EXECUTE FUNCTION catalog_title_changes_child_row();
+CREATE TRIGGER catalog_title_changes_child_delete AFTER DELETE ON catalog_titles FOR EACH ROW
+ WHEN (OLD.type IN ('season','episode')) EXECUTE FUNCTION catalog_title_changes_child_row();
+CREATE TRIGGER catalog_title_changes_child_update AFTER UPDATE ON catalog_titles FOR EACH ROW
+ WHEN ((OLD.type IN ('season','episode') OR NEW.type IN ('season','episode')) AND (` + pgTitleChangedSQL(childChangeColumns) + `))
+ EXECUTE FUNCTION catalog_title_changes_child_row();`
+}
+
 func init() {
 	store.RegisterAfter(titleChangesComponent, "catalog")
 	store.Register(titleChangesComponent, 1, sqliteTitleChangesSchema())
 	store.RegisterDialect(titleChangesComponent, 1, store.Postgres, pgTitleChangesSchema())
+	store.Register(titleChangesComponent, 2, sqliteChildChangesSchema())
+	store.RegisterDialect(titleChangesComponent, 2, store.Postgres, pgChildChangesSchema())
 	for _, table := range []string{titleChangesTable, titleChangeConsumers} {
 		store.RegisterLocalTable(table)
 	}
@@ -237,7 +294,7 @@ func (m *Mirror) TitleChangesCovered(ctx context.Context, name string, epoch, po
 	return err == nil && at <= pos, err
 }
 
-// TitleChangesSince reads the titles changed after pos, at most limit, and
+// TitleChangesSince reads the films and shows changed after pos, at most limit, and
 // the position they bring a consumer to. More than limit changes report
 // overflow and no keys: reading the catalogue is then the cheaper way.
 func (m *Mirror) TitleChangesSince(ctx context.Context, pos int64, limit int) (keys []core.RatingKey, next int64, overflow bool, err error) {
@@ -247,9 +304,13 @@ func (m *Mirror) TitleChangesSince(ctx context.Context, pos int64, limit int) (k
 		// this read's xmin: a transaction still running is read on the
 		// next pass, and so, again, are the ones that committed after it.
 		rows, err = m.db.QueryContext(ctx, `WITH h AS (SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint AS hi)
-SELECT c.key,h.hi FROM h LEFT JOIN (SELECT key FROM `+titleChangesTable+` WHERE seq>=? LIMIT ?) c ON true`, pos, limit+1)
+SELECT c.key,h.hi FROM h LEFT JOIN (SELECT key FROM `+titleChangesTable+` WHERE seq>=? AND key<`+titleKeyBound+` LIMIT ?) c ON true`, pos, limit+1)
 	} else {
-		rows, err = m.db.QueryContext(ctx, `SELECT key,seq+1 FROM `+titleChangesTable+` WHERE seq>=? ORDER BY seq LIMIT ?`, pos, limit+1)
+		// By position ("+key"): after a first sync the journal is long.
+		// The position goes past the seasons and episodes in between, so that
+		// they do not wait for the next changed film to be pruned.
+		rows, err = m.db.QueryContext(ctx, `WITH h AS (SELECT COALESCE(MAX(seq),0)+1 AS hi FROM `+titleChangesTable+`)
+SELECT c.key,h.hi FROM h LEFT JOIN (SELECT key FROM `+titleChangesTable+` WHERE seq>=? AND +key<`+titleKeyBound+` LIMIT ?) c ON true`, pos, limit+1)
 	}
 	if err != nil {
 		return nil, 0, false, err
@@ -282,13 +343,41 @@ func (m *Mirror) AdvanceTitleChanges(ctx context.Context, name string, pos int64
 	if _, err := m.db.ExecContext(ctx, `UPDATE `+titleChangeConsumers+` SET pos=? WHERE name=? AND pos<?`, pos, name, pos); err != nil {
 		return err
 	}
-	prune := `DELETE FROM ` + titleChangesTable + ` WHERE seq<(SELECT MIN(pos) FROM ` + titleChangeConsumers + `)`
-	if store.DialectOf(m.db) != store.Postgres {
+	return pruneTitleChanges(ctx, m.db)
+}
+
+// prunedAtOnce bounds how long one turn of pruning holds the writer: a first
+// sync leaves millions of rows behind.
+const (
+	prunedAtOnce = 5000
+	prunePause   = 50 * time.Millisecond
+)
+
+func pruneTitleChanges(ctx context.Context, db *sql.DB) error {
+	where := `seq<(SELECT MIN(pos) FROM ` + titleChangeConsumers + `)`
+	if store.DialectOf(db) != store.Postgres {
 		// SQLite numbers a change one past the highest, which stays.
-		prune += ` AND seq<(SELECT MAX(seq) FROM ` + titleChangesTable + `)`
+		where += ` AND seq<(SELECT MAX(seq) FROM ` + titleChangesTable + `)`
 	}
-	_, err := m.db.ExecContext(ctx, prune)
-	return err
+	for {
+		var pruned int64
+		// A turn of its own each, and people's writes go between them.
+		if err := store.RunBackgroundTx(ctx, db, func(tx *sql.Tx) error {
+			result, err := tx.ExecContext(ctx, `DELETE FROM `+titleChangesTable+` WHERE key IN (SELECT key FROM `+titleChangesTable+
+				` WHERE `+where+` ORDER BY seq LIMIT ?)`, prunedAtOnce)
+			if err == nil {
+				pruned, err = result.RowsAffected()
+			}
+			return err
+		}); err != nil || pruned < prunedAtOnce {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(prunePause):
+		}
+	}
 }
 
 // DatedField names the dates DatedBetween reads.

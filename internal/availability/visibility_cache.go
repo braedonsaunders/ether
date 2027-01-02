@@ -37,7 +37,7 @@ func (s *Service) FilterDiscoveryAtRevision(ctx context.Context, items []core.Ti
 	snap := s.snapshotFor(ctx)
 	for _, t := range items {
 		if snap.needsEvidence(t) {
-			return s.filterDiscoverySnapshotAtRevision(ctx, items, snap, revision)
+			return s.withBegun(ctx, items, s.filterDiscoverySnapshotAtRevision(ctx, items, snap, revision), snap)
 		}
 	}
 	out := make([]core.Title, len(items))
@@ -46,11 +46,11 @@ func (s *Service) FilterDiscoveryAtRevision(ctx context.Context, items []core.Ti
 }
 
 func (s *Service) filterDiscoverySnapshot(ctx context.Context, items []core.Title, input discoverySnapshot) []core.Title {
-	scope := frontend.SectionHubScopeFrom(ctx)
-	if scope.SharedGate {
-		return s.filterDiscoverySnapshotAtRevision(ctx, items, input, scope.GateRevision)
+	revision := ""
+	if scope := frontend.SectionHubScopeFrom(ctx); scope.SharedGate {
+		revision = scope.GateRevision
 	}
-	return s.filterDiscoverySnapshotAtRevision(ctx, items, input, "")
+	return s.withBegun(ctx, items, s.filterDiscoverySnapshotAtRevision(ctx, items, input, revision), input)
 }
 
 func (s *Service) filterDiscoverySnapshotAtRevision(ctx context.Context, items []core.Title, input discoverySnapshot, gateRevision string) []core.Title {
@@ -75,7 +75,7 @@ func (s *Service) filterDiscoverySnapshotAtRevision(ctx context.Context, items [
 	}
 	allowed := map[core.RatingKey]bool{}
 	policy := fmt.Sprintf("%s:%s:%+v:%t:%t:%t:%t:%s", input.gatePolicy, input.policy, input.availability, core.PublishedAvailability(ctx), frontend.QuietIdentity(ctx), input.tvFeed, frontend.CalendarArtwork(ctx), gateRevision)
-	noTVFeed := input.usesReleaseDate(core.TypeEpisode)
+	noTVFeed := input.withoutTVFeed()
 	facts := make(map[core.RatingKey][sha256.Size]byte)
 	var candidates []int
 	for i := range items {
@@ -143,6 +143,13 @@ func (s *Service) clearVisibility() {
 // InvalidateTitleMatches drops remembered visibility after bindings move.
 func (s *Service) InvalidateTitleMatches() { s.gateChanged() }
 
+// FeedUpgradeChanged is told when the update went a step on. The next cycle carries
+// the copies' stamps over and doesn't wait its minute.
+func (s *Service) FeedUpgradeChanged() {
+	s.gateChanged()
+	s.wakeUp()
+}
+
 // PublishedVisibilityGeneration tracks changes to the gate consumed by indexed
 // client pages. Legacy databases still use the observation-based matcher.
 func (s *Service) PublishedVisibilityGeneration() uint64 {
@@ -179,9 +186,11 @@ func (s *Service) SectionHubGateFallback() uint64 {
 }
 
 // FilterDiscoveryCurrent bypasses node-local visibility and resolver memos for
-// one bounded policy preflight batch. It performs no provider lookup.
+// one bounded policy preflight batch. It performs no provider lookup. A page is refused
+// for a title that is missing here, so it keeps whatever FilterDiscovery keeps.
 func (s *Service) FilterDiscoveryCurrent(ctx context.Context, items []core.Title) []core.Title {
-	return s.filterDiscovery(ctx, items, s.discoverySnapshot())
+	input := s.discoverySnapshot()
+	return s.withBegun(ctx, items, s.filterDiscovery(ctx, items, input), input)
 }
 
 // JudgedOnFacts returns, for one request, whether FilterDiscovery judges a

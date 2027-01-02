@@ -15,9 +15,12 @@ type TrickplaySource struct {
 	Current func() bool `json:"-"`
 	// LocalLifetime permits independent seeks through an open local source.
 	LocalLifetime context.Context `json:"-"`
-	ReleaseID     string
-	InputURL      string
-	Info          MediaInfo
+	// Viewer ends when the app gives up on this one frame, as the Plex apps do
+	// on every move along the seek bar. Nil means nobody is waiting for it.
+	Viewer    context.Context `json:"-"`
+	ReleaseID string
+	InputURL  string
+	Info      MediaInfo
 	// AvailableUntil is the playback position already read by the client.
 	// Generators must only fill intervals at or before this point and may
 	// advance it on later calls as playback progresses.
@@ -73,8 +76,11 @@ type TrickplayLease interface {
 type TrickplayState struct {
 	SampleJPEG    []byte
 	CoverageUntil time.Duration
-	Revision      uint64
-	Generating    bool
+	// Slots has a bit for each place on the grid that has a frame of its own,
+	// the lowest bit first, without the zeros at the end. Read only.
+	Slots      []byte
+	Revision   uint64
+	Generating bool
 }
 
 // TrickplaySheetSnapshot captures one sheet's addressable cell JPEGs and
@@ -150,6 +156,9 @@ type TrickplayRequest struct {
 	Start      time.Duration
 	Slots      int
 	EarlyFrame bool // seek directly to missing cells for an interactive sheet
+	// Pointed is what somebody points at: with one slot just that cell, before
+	// all else, with more the rest of its sheet, until they point elsewhere.
+	Pointed bool
 }
 
 // BoundTrickplayRequest checks source eligibility and clips the final window.
@@ -178,6 +187,17 @@ func ClipTrickplayRange(duration, interval time.Duration, request TrickplayReque
 type TrickplayDemand interface {
 	TrickplayEnabled() bool
 	RequestTrickplay(context.Context, TrickplaySource)
+}
+
+// TrickplayAhead reports whether the provider makes frames before anybody asks
+// for one. It then wants an Ensure without a request for each playback report,
+// with the position in AvailableUntil.
+type TrickplayAhead interface{ TrickplayAhead() bool }
+
+// TrickplayPending is a provider that knows whether the frame of one slot is being
+// made or waits for its turn.
+type TrickplayPending interface {
+	TrickplayPending(releaseID string, slot int) bool
 }
 
 // StoredTrickplay is a provider that can find a preview index another program

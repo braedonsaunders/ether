@@ -365,7 +365,12 @@ function KidCard({
             <BonusMenu label={t("Add time")} busy={busy} onBonus={(m) => void bonus(m)} />
           ) : null}
           {canStopWithMessage && (
-            <Button size="sm" variant="outline" onClick={() => setMessaging(true)}>
+            <Button
+              size="sm"
+              variant="outline"
+              className="max-md:h-10"
+              onClick={() => setMessaging(true)}
+            >
               <MessageSquare size={13} />
               {canMessage ? t("Send message") : t("Stop with this message")}
             </Button>
@@ -373,6 +378,7 @@ function KidCard({
           <Button
             size="sm"
             variant="outline"
+            className="max-md:h-10"
             aria-expanded={editing}
             onClick={() => setEditing((e) => !e)}
           >
@@ -396,15 +402,9 @@ function KidCard({
   );
 }
 
-/** "My kids" on /ether/me. Only a viewer with at least one linked kid sees it. */
-export function MyKids({ token }: { token: string }) {
+/** The kids linked to the signed-in viewer; empty for everybody else. */
+export function useMyKids(token: string) {
   const [kids, setKids] = useState<MyKid[] | null>(null);
-  const [selfGuide, setSelfGuide] = useState<{
-    contentGuideEnabled: boolean;
-    contentGuideMax: Record<string, string>;
-    contentGuideUnknown: "allow" | "block";
-    contentGuideAvailable: boolean;
-  } | null>(null);
   const load = useCallback(
     () =>
       call<{ kids?: unknown }>(token, "").then((r) =>
@@ -430,6 +430,38 @@ export function MyKids({ token }: { token: string }) {
       .catch(() => undefined);
   }, [load]);
 
+  const setKid = (next: MyKid) =>
+    setKids((all) => (all ?? []).map((k) => (k.id === next.id ? next : k)));
+  return { kids: kids ?? [], setKid, reload };
+}
+
+/** "My kids" on /ether/me. */
+export function MyKids({
+  token,
+  linked: { kids, setKid, reload },
+}: {
+  token: string;
+  linked: ReturnType<typeof useMyKids>;
+}) {
+  return (
+    <SettingsSection title={t("My kids")}>
+      <div className="divide-y divide-border">
+        {kids.map((kid) => (
+          <KidCard key={kid.id} token={token} kid={kid} onKid={setKid} reload={reload} />
+        ))}
+      </div>
+    </SettingsSection>
+  );
+}
+
+/** The viewer's own Parents Guide limits, or null when this server has no guide. */
+export function useParentsGuide(token: string) {
+  const [selfGuide, setSelfGuide] = useState<{
+    contentGuideEnabled: boolean;
+    contentGuideMax: Record<string, string>;
+    contentGuideUnknown: "allow" | "block";
+    contentGuideAvailable: boolean;
+  } | null>(null);
   useEffect(() => {
     let active = true;
     fetch("/ether/api/me/content-guide", { headers: { Authorization: `Bearer ${token}` } })
@@ -467,37 +499,23 @@ export function MyKids({ token }: { token: string }) {
     }
   };
 
-  if ((!kids || kids.length === 0) && !selfGuide?.contentGuideAvailable) return null;
+  return selfGuide?.contentGuideAvailable ? { guide: selfGuide, save: saveSelfGuide } : null;
+}
+
+export function ParentsGuideLimits({
+  limits: { guide, save },
+}: {
+  limits: NonNullable<ReturnType<typeof useParentsGuide>>;
+}) {
   return (
-    <div className="space-y-4">
-      {selfGuide?.contentGuideAvailable ? (
-        <SettingsSection title={t("My Parents Guide limits")}>
-          <ContentGuideRows
-            enabled={selfGuide.contentGuideEnabled}
-            limits={selfGuide.contentGuideMax ?? {}}
-            unknown={selfGuide.contentGuideUnknown ?? "allow"}
-            available={selfGuide.contentGuideAvailable}
-            onChange={(patch) => void saveSelfGuide(patch)}
-          />
-        </SettingsSection>
-      ) : null}
-      {kids && kids.length > 0 ? (
-        <SettingsSection title={t("My kids")}>
-          <div className="divide-y divide-border">
-            {kids.map((kid) => (
-              <KidCard
-                key={kid.id}
-                token={token}
-                kid={kid}
-                onKid={(next) =>
-                  setKids((all) => (all ?? []).map((k) => (k.id === next.id ? next : k)))
-                }
-                reload={reload}
-              />
-            ))}
-          </div>
-        </SettingsSection>
-      ) : null}
-    </div>
+    <SettingsSection title={t("My Parents Guide limits")}>
+      <ContentGuideRows
+        enabled={guide.contentGuideEnabled}
+        limits={guide.contentGuideMax ?? {}}
+        unknown={guide.contentGuideUnknown ?? "allow"}
+        available
+        onChange={(patch) => void save(patch)}
+      />
+    </SettingsSection>
   );
 }

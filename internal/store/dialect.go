@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"strconv"
 	"strings"
 )
 
@@ -54,6 +55,19 @@ func Like(d Dialect) string {
 		return "ILIKE"
 	}
 	return "LIKE"
+}
+
+// RatingRankSQL allows the ratings on one side of level. PostgreSQL reads the number
+// itself: it keeps one plan for a page that is asked again and again, whatever the
+// values, and takes a rating between two unknown ends to be one title in two hundred.
+// It then reads every title a viewer with limits may see and sorts them, where it
+// could follow the order of the page and stop at its end.
+func RatingRankSQL(d Dialect, op string, level int) (string, []any) {
+	const known = "t.content_rating_rank>0 AND t.content_rating_rank"
+	if d == Postgres {
+		return known + op + strconv.Itoa(level), nil
+	}
+	return known + op + "?", []any{level}
 }
 
 // JSONText extracts the top-level key from the JSON text column col as text.

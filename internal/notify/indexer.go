@@ -24,7 +24,11 @@ func (s *Service) ObserveIndexer(e newznab.Event) {
 	state := ""
 	if !e.Success {
 		state = "outage"
-		if budget {
+		switch {
+		case budget && !e.PausedUntil.IsZero():
+			// Its own state: an allowance used up later is told too.
+			state = "paused"
+		case budget:
 			state = "budget"
 		}
 	}
@@ -62,6 +66,9 @@ func (s *Service) ObserveIndexer(e newznab.Event) {
 	if budget {
 		kind = "indexer.budget"
 		message = "The indexer's daily budget has been exhausted."
+		if state == "paused" {
+			message = "The indexer asked Ether to slow down. Ether asks it again after " + e.PausedUntil.Local().Format("2 Jan 15:04 MST") + "."
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

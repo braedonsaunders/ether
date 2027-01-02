@@ -352,7 +352,7 @@ func (run *scanRun) indexedFileMove(ctx context.Context, state indexedIdentitySt
 			return Change{}, false, err
 		}
 	}
-	gone, _ := run.contentPathGone(old, entry)
+	gone, _ := run.contentPathGone(ctx, old, entry)
 	if !gone && (record.IndexKey == "" || record.IndexKey == entry.IndexKey) {
 		return Change{}, false, nil
 	}
@@ -380,10 +380,10 @@ func (run *scanRun) emitUnpaired(ctx context.Context, change Change) error {
 				return err
 			}
 			if found && (dest.Key.IsZero() || dest.Key != source.Key) {
-				gone, _ := run.contentPathGone(source, dest)
+				gone, _ := run.contentPathGone(ctx, source, dest)
 				if gone {
 					dest.ContentSample = ""
-					run.sampleEntry(&dest, true)
+					run.sampleEntry(ctx, &dest, true)
 					if sameContent(source, dest) {
 						change = Change{Op: Moved, Entry: dest, FromRelPath: source.RelPath}
 					}
@@ -399,7 +399,7 @@ type contentCandidateState interface {
 	SampledFilesBySize(entry Entry) ([]Entry, error)
 }
 
-func (run *scanRun) sampleMoveCandidate(state contentCandidateState, entry *Entry, displaced map[string]bool) error {
+func (run *scanRun) sampleMoveCandidate(ctx context.Context, state contentCandidateState, entry *Entry, displaced map[string]bool) error {
 	if entry.IndexRevision != "" || entry.ContentSample != "" || !entry.canSample() {
 		return nil
 	}
@@ -411,9 +411,9 @@ func (run *scanRun) sampleMoveCandidate(state contentCandidateState, entry *Entr
 		if old.RelPath == entry.RelPath {
 			continue
 		}
-		gone, _ := run.contentPathGone(old, *entry)
-		if gone || displaced[old.RelPath] || run.occupiedMoveSource(old, *entry) {
-			run.sampleEntry(entry, true)
+		gone, _ := run.contentPathGone(ctx, old, *entry)
+		if gone || displaced[old.RelPath] || run.occupiedMoveSource(ctx, old, *entry) {
+			run.sampleEntry(ctx, entry, true)
 			break
 		}
 	}
@@ -421,16 +421,21 @@ func (run *scanRun) sampleMoveCandidate(state contentCandidateState, entry *Entr
 }
 
 // A recorded key can also move out of a path occupied by its replacement.
-func (run *scanRun) occupiedMoveSource(old, entry Entry) bool {
+func (run *scanRun) occupiedMoveSource(ctx context.Context, old, entry Entry) bool {
 	if old.Key.IsZero() || old.Key != entry.Key {
 		return false
 	}
 	full := filepath.Join(run.root.Path, filepath.FromSlash(entryDiskPath(old)))
-	info, err := os.Stat(full)
+	key, err := mountCall(ctx, run, func() (FileKey, error) {
+		info, err := os.Stat(full)
+		if err != nil {
+			return FileKey{}, err
+		}
+		return fileKeyOf(full, info), nil
+	})
 	if err != nil {
 		return false
 	}
-	key := fileKeyOf(full, info)
 	return old.Key.Volume == key.Volume && old.Key.ReplacedBy(key)
 }
 
@@ -444,12 +449,12 @@ func entryDiskPath(entry Entry) string {
 // A unique sample is useful only after the old path has disappeared. A
 // still-present original means this is a copy. A case-only rename may still
 // resolve under its old spelling, so check the exact names.
-func (run *scanRun) contentMove(state contentIdentityState, entry Entry, used map[string]bool) (Change, bool, error) {
+func (run *scanRun) contentMove(ctx context.Context, state contentIdentityState, entry Entry, used map[string]bool) (Change, bool, error) {
 	old, ok, err := state.FileByContent(entry)
 	if err != nil || !ok || old.RelPath == entry.RelPath || used[old.RelPath] {
 		return Change{}, false, err
 	}
-	gone, err := run.contentPathGone(old, entry)
+	gone, err := run.contentPathGone(ctx, old, entry)
 	if err != nil {
 		run.sum.Incomplete = true
 	}
@@ -459,10 +464,14 @@ func (run *scanRun) contentMove(state contentIdentityState, entry Entry, used ma
 	return Change{Op: Moved, Entry: entry, FromRelPath: old.RelPath}, true, nil
 }
 
-func (run *scanRun) contentPathGone(old, entry Entry) (bool, error) {
+func (run *scanRun) contentPathGone(ctx context.Context, old, entry Entry) (bool, error) {
+	return mountCall(ctx, run, func() (bool, error) { return contentPathGone(run.root.Path, old, entry) })
+}
+
+func contentPathGone(root string, old, entry Entry) (bool, error) {
 	oldDisk := entryDiskPath(old)
-	full := filepath.Join(run.root.Path, filepath.FromSlash(oldDisk))
-	gone, err := ConfirmPathAbsent(run.root.Path, oldDisk, old.Key.Volume)
+	full := filepath.Join(root, filepath.FromSlash(oldDisk))
+	gone, err := ConfirmPathAbsent(root, oldDisk, old.Key.Volume)
 	if err != nil || gone || strings.HasPrefix(old.RelPath, "/parked/") {
 		return err == nil, err
 	}
@@ -476,7 +485,7 @@ func (run *scanRun) contentPathGone(old, entry Entry) (bool, error) {
 	// On case-sensitive storage, differently cased copies can coexist.
 	// Only a stat of the same file can support the case-only exception.
 	oldInfo, oldErr := os.Stat(full)
-	newInfo, newErr := os.Stat(filepath.Join(run.root.Path, filepath.FromSlash(entry.DiskRelPath)))
+	newInfo, newErr := os.Stat(filepath.Join(root, filepath.FromSlash(entry.DiskRelPath)))
 	return oldErr == nil && newErr == nil && os.SameFile(oldInfo, newInfo), nil
 }
 
@@ -515,7 +524,7 @@ func (run *scanRun) reconcileDirectory(ctx context.Context, changed, missing []E
 		for i := range changed {
 			entry := &changed[i]
 			if _, exists := prior[entry.RelPath]; !exists || displaced[entry.RelPath] {
-				if err := run.sampleMoveCandidate(state, entry, displaced); err != nil {
+				if err := run.sampleMoveCandidate(ctx, state, entry, displaced); err != nil {
 					return err
 				}
 			}
@@ -543,7 +552,7 @@ func (run *scanRun) reconcileDirectory(ctx context.Context, changed, missing []E
 			if entry.ContentSample == "" || movedTo[entry.RelPath] {
 				continue
 			}
-			move, found, err := run.contentMove(state, entry, used)
+			move, found, err := run.contentMove(ctx, state, entry, used)
 			if err != nil {
 				return err
 			}
@@ -557,7 +566,7 @@ func (run *scanRun) reconcileDirectory(ctx context.Context, changed, missing []E
 			if movedTo[e.RelPath] || e.Key.IsZero() {
 				continue
 			}
-			chain, err := run.indexedMoves(state, e, used, movedTo, prior)
+			chain, err := run.indexedMoves(ctx, state, e, used, movedTo, prior)
 			if err != nil {
 				return err
 			}
@@ -605,7 +614,7 @@ func (run *scanRun) reconcileDirectory(ctx context.Context, changed, missing []E
 // indexedMoves follows the recorded paths for stable identities. A vacant
 // former path is a move; a closed permutation covers swaps between folders.
 // A still-present identity is a hardlink or an inconclusive observation.
-func (run *scanRun) indexedMoves(state moveIdentityState, first Entry, used, movedTo map[string]bool, prior map[string]Entry) ([]Change, error) {
+func (run *scanRun) indexedMoves(ctx context.Context, state moveIdentityState, first Entry, used, movedTo map[string]bool, prior map[string]Entry) ([]Change, error) {
 	var chain []Change
 	e := first
 	visited := map[string]bool{first.RelPath: true}
@@ -628,8 +637,14 @@ func (run *scanRun) indexedMoves(state moveIdentityState, first Entry, used, mov
 
 		diskRel := entryDiskPath(old)
 		full := filepath.Join(run.root.Path, filepath.FromSlash(diskRel))
-		resolved, err := run.links.Resolve(full)
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrLinkOutside) && absentPath(full) {
+		resolved, err := mountCall(ctx, run, func() (string, error) {
+			resolved, err := run.links.Resolve(full)
+			if errors.Is(err, ErrLinkOutside) && absentPath(full) {
+				err = fs.ErrNotExist
+			}
+			return resolved, err
+		})
+		if errors.Is(err, fs.ErrNotExist) {
 			return chain, nil
 		}
 		if err != nil {
@@ -640,10 +655,11 @@ func (run *scanRun) indexedMoves(state moveIdentityState, first Entry, used, mov
 		if _, local := prior[old.RelPath]; local {
 			return nil, nil
 		}
-		if run.ignoresFor(slashClean(path.Dir(old.RelPath)), slashClean(path.Dir(diskRel))).ignored(old.RelPath, old.Kind == Disc) {
+		ign, err := run.ignoresFor(ctx, slashClean(path.Dir(old.RelPath)), slashClean(path.Dir(diskRel)))
+		if err != nil || ign.ignored(old.RelPath, old.Kind == Disc) {
 			return nil, nil
 		}
-		e, err = run.entryFor(old.RelPath, diskRel, resolved, old.Kind)
+		e, err = run.entryFor(ctx, old.RelPath, diskRel, resolved, old.Kind)
 		if err != nil || !old.Key.ReplacedBy(e.Key) || e.rekeys(old) || !run.settled(e) {
 			return nil, nil
 		}

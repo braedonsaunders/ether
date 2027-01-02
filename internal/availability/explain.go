@@ -8,6 +8,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -57,19 +58,9 @@ func (s *Service) observationRejections(ctx context.Context, key core.RatingKey,
 	rows, err := s.db.QueryContext(ctx, `SELECT name,reason FROM availability_releases
  WHERE rating_key=? AND policy=? AND state='policy' AND reason<>'' AND source_id IN (`+store.Placeholders(len(args)-2)+`)
  GROUP BY name,reason ORDER BY MAX(last_seen) DESC,name,reason LIMIT 12`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var rejections []observationRejection
-	for rows.Next() {
-		var r observationRejection
-		if err := rows.Scan(&r.Release, &r.Reason); err != nil {
-			return nil, err
-		}
-		rejections = append(rejections, r)
-	}
-	return rejections, rows.Err()
+	return rowset.Collect(rows, err, func(r *observationRejection) error {
+		return rows.Scan(&r.Release, &r.Reason)
+	})
 }
 
 func (s *Service) explainTitle(ctx context.Context, t *core.Title, input discoverySnapshot) (TitleEvidence, error) {

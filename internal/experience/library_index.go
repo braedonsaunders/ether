@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/sharefilter"
 )
 
 const maxIndexedExclusions = 2000
@@ -93,9 +94,7 @@ func (s *Service) indexedLibraryPage(ctx context.Context, v *core.User, library 
 	} else if q.After != 0 && core.BrowseSeekable(bq) {
 		bq.AfterKey, bq.Offset = q.After, 0
 		page, err = s.d.Browse(ctx, bq)
-		if !page.TotalExact {
-			page.Total += q.Offset
-		}
+		addPageOffset(&page, q.Offset)
 	} else {
 		checkpoint = s.libraryPageCheckpoint(v, bq)
 		page, err = s.browsePageEnd(ctx, bq, checkpoint, q.SeekOnly)
@@ -107,6 +106,32 @@ func (s *Service) indexedLibraryPage(ctx context.Context, v *core.User, library 
 	}
 	if err != nil {
 		return core.Page{}, false, err
+	}
+	// One read of the catalogue gives at most 500 titles. An app that asked for
+	// more takes a shorter page for the end of the list.
+	const batch = 500
+	for q.MediaBrowserTypes && bq.AfterKey == 0 && len(page.Items) >= batch && len(page.Items)%batch == 0 && len(page.Items) < q.Limit {
+		more := bq
+		more.Offset, more.Limit = bq.Offset+len(page.Items), q.Limit-len(page.Items)
+		more.NoTotal, more.CheapTotal = true, false
+		next, err := s.d.Browse(ctx, more)
+		if err != nil {
+			return core.Page{}, false, err
+		}
+		page.Items = append(page.Items, next.Items...)
+		if !page.TotalExact {
+			end := more.Offset + len(next.Items)
+			if full := len(next.Items) == min(more.Limit, batch); !full {
+				page.Total = end
+			} else if q.NoTotal {
+				page.Total = max(page.Total, end)
+			} else {
+				page.Total = max(page.Total, end+1) // the next page finds the end
+			}
+		}
+		if len(next.Items) == 0 {
+			break
+		}
 	}
 	if countWatched {
 		total, exact, werr := s.watchedTotal(ctx, v, filter, *q.Watched, q.NoTotal && q.CheapTotal)
@@ -132,6 +157,17 @@ func (s *Service) indexedLibraryPage(ctx context.Context, v *core.User, library 
 		responseexpiry.ReportAvailabilityScope(ctx)
 	}
 	return page, true, nil
+}
+
+// addPageOffset adds the titles before a page that was read from its first title on.
+func addPageOffset(page *core.Page, offset int) {
+	switch {
+	case page.TotalExact:
+	case page.TotalCounted:
+		page.Total = max(page.Total, offset+len(page.Items)+1) // more titles follow the page
+	default:
+		page.Total += offset
+	}
 }
 
 // libraryPageCheckpoint scopes an ordinal boundary to the same viewer,
@@ -168,8 +204,8 @@ func (s *Service) browsePageEnd(ctx context.Context, q core.BrowseQuery, key str
 				if seekOnly && !q.NoTotal && !page.TotalExact && !core.BoundedItemTotals(ctx) {
 					return core.Page{}, core.ErrLibraryPageUnavailable
 				}
-				if (q.NoTotal || core.BoundedItemTotals(ctx)) && !page.TotalExact {
-					page.Total += q.Offset
+				if q.NoTotal || core.BoundedItemTotals(ctx) {
+					addPageOffset(&page, q.Offset)
 				}
 				return page, nil
 			}
@@ -404,7 +440,7 @@ func intersectRatingAllow(a, b []string) ([]string, bool) {
 	var out []string
 	for _, x := range a {
 		enf := contentrating.EnforceRating(x)
-		if matchesFilterRatings(x, enf, b) {
+		if sharefilter.RatingsIn(x, enf, b) {
 			out = append(out, x)
 		}
 	}
@@ -446,8 +482,14 @@ func (s *Service) visibleBrowseTitles(ctx context.Context, v *core.User, vis Vis
 }
 
 func (s *Service) indexedPageHolds(ctx context.Context, v *core.User, items []core.Title, q frontend.ItemQuery, availabilityInSQL bool) bool {
+	return len(s.heldPageTitles(ctx, v, items, q, availabilityInSQL, true)) == len(items) && (len(items) == 0 || s.pageStateHolds(ctx, v, items, q))
+}
+
+// heldPageTitles checks each title of a page from SQL once more, all but its
+// watch state, and returns those that hold. all ends at the first that doesn't.
+func (s *Service) heldPageTitles(ctx context.Context, v *core.User, items []core.Title, q frontend.ItemQuery, availabilityInSQL, all bool) []core.Title {
 	if len(items) == 0 {
-		return true
+		return nil
 	}
 	// Check the supplied catalogue projections before reading their state.
 	// The state reader can then use the page's authorization instead of
@@ -464,17 +506,21 @@ func (s *Service) indexedPageHolds(ctx context.Context, v *core.User, items []co
 		have[title.Key] = true
 	}
 	ctx = vis.PrepareLocalMovies(ctx, v, items)
+	held := make([]core.Title, 0, len(items))
 	for i := range items {
 		title := items[i]
-		if !have[title.Key] || !vis.Playable(ctx, v, &title) {
-			return false
+		ok := have[title.Key] && vis.Playable(ctx, v, &title)
+		if ok {
+			matches, err := s.matchesUserQuery(ctx, v, title, check)
+			ok = err == nil && matches
 		}
-		ok, err := s.matchesUserQuery(ctx, v, title, check)
-		if err != nil || !ok {
-			return false
+		if ok {
+			held = append(held, title)
+		} else if all {
+			break
 		}
 	}
-	return s.pageStateHolds(ctx, v, items, q)
+	return held
 }
 
 func (s *Service) browseWatchStates(ctx context.Context, v *core.User, titles []core.Title) (map[core.RatingKey]core.WatchStatus, error) {
@@ -519,7 +565,10 @@ func (s *Service) pageStateHolds(ctx context.Context, v *core.User, items []core
 		for i := range items {
 			keys[i] = items[i].Key
 		}
-		if facts, ok := s.d.State.(pageUserData); ok {
+		// The batched read takes favourites from the stored set; a viewer
+		// whose favourites are answered elsewhere reads them through
+		// IsFavoriteMany.
+		if facts, ok := s.d.State.(pageUserData); ok && (s.d.FavoritesElsewhere == nil || !s.d.FavoritesElsewhere(ctx, v)) {
 			data, err := facts.PageUserData(ctx, v.ID, keys)
 			if err != nil {
 				return false
@@ -561,6 +610,10 @@ func indexedBrowseQuery(library *Library, q frontend.ItemQuery) bool {
 		// A Movie+Series ask within one library still names only its root rows.
 		mixedRoots := containsMediaType(q.Types, library.Type) && (library.Type == core.TypeMovie || library.Type == core.TypeShow)
 		for _, typ := range q.Types {
+			// A recursive Movie,Episode count in a movie library can only match movies.
+			if mixedRoots && library.Type == core.TypeMovie && q.MediaBrowserTypes && q.Recursive && typ == core.TypeEpisode {
+				continue
+			}
 			if typ != library.Type && !(mixedRoots && (typ == core.TypeMovie || typ == core.TypeShow)) {
 				return false
 			}

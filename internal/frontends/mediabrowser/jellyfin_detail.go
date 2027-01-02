@@ -8,7 +8,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
 
-// jellyfinItemDetailDTO reports only the host's policy-backed estimate.
+// jellyfinItemDetailDTO reports the host's policy-backed estimate.
 func (i *instance) jellyfinItemDetailDTO(detail frontend.ItemDetail, dto map[string]any) {
 	canAccess := detail.CanPlay
 	if mbIsBookItem(detail.Title) {
@@ -16,7 +16,10 @@ func (i *instance) jellyfinItemDetailDTO(detail frontend.ItemDetail, dto map[str
 		canAccess = &readable
 	}
 	if canAccess != nil {
-		if *canAccess {
+		// A series or season isn't a file, but Jellyfin's apps play its episodes and ask
+		// for the same word. Without it, Jellyfin for Android TV shows no button there.
+		container := (detail.Title.Type == "show" || detail.Title.Type == "season") && !mbDeclaredNonVideo(detail.Title)
+		if *canAccess || container {
 			dto["PlayAccess"] = "Full"
 		} else {
 			dto["PlayAccess"] = "None"

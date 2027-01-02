@@ -28,13 +28,16 @@ func storageFor(dir *os.File) storage {
 	if share != "" {
 		return storage{id: storageID("smb", share), network: true, volatile: true}
 	}
-	s := storage{}
+	driveType := uint32(windows.DRIVE_UNKNOWN)
 	if drive != "" {
 		root, _ := windows.UTF16PtrFromString(drive + `\`)
-		s.network = windows.GetDriveType(root) == windows.DRIVE_REMOTE
-		s.volatile = s.network
+		driveType = windows.GetDriveType(root)
 	}
-	if s.network {
+	// The file system is asked of the open handle. Windows cannot name the
+	// final path on most WinFsp drives, so resolved can still be a link on C:.
+	network := windowsNetworkVolume(driveType, windowsFileSystem(h))
+	s := storage{network: network, volatile: network}
+	if driveType == windows.DRIVE_REMOTE {
 		if share := windowsShare(drive); share != "" {
 			s.id = storageID("smb", share)
 			return s
@@ -43,7 +46,8 @@ func storageFor(dir *os.File) storage {
 	if guidPath := windowsPathOnHandle(h, volumeNameGUID|fileNameOpened); guidPath != "" {
 		guid, _, ok := strings.Cut(strings.TrimPrefix(guidPath, `\\?\`), `\`)
 		if ok && strings.HasPrefix(guid, "Volume{") {
-			return storage{id: storageID("guid", strings.ToLower(guid))}
+			s.id = storageID("guid", strings.ToLower(guid))
+			return s
 		}
 	}
 	var info windows.ByHandleFileInformation
@@ -51,6 +55,14 @@ func storageFor(dir *os.File) storage {
 		s.id = storageID("serial", strconv.FormatUint(uint64(info.VolumeSerialNumber), 10))
 	}
 	return s
+}
+
+func windowsFileSystem(h windows.Handle) string {
+	var name [windows.MAX_PATH + 1]uint16
+	if err := windows.GetVolumeInformationByHandle(h, nil, 0, nil, nil, nil, &name[0], uint32(len(name))); err != nil {
+		return ""
+	}
+	return windows.UTF16ToString(name[:])
 }
 
 func windowsMountPath(path string) (drive, share string) {

@@ -466,6 +466,7 @@ func validatePermissions(p Permissions, add func(string, string)) {
 	level("ether.permissions.catalog", normLevel(p.Catalog), "none", "read")
 	level("ether.permissions.collections", normLevel(p.Collections), "none", "write")
 	level("ether.permissions.folders", normLevel(p.Folders), "none", "read")
+	level("ether.permissions.livetv", normLevel(p.LiveTV), "none", "read")
 	level("ether.permissions.sources", normLevel(p.Sources), "none", "search", "search+check", "acquire", "acquire+check")
 	level("ether.permissions.ai", normLevel(p.AI), "none", "complete", "complete+search")
 	level("ether.permissions.storage", normLevel(string(p.Storage)), "none", "durable")
@@ -485,6 +486,12 @@ func normLevel(v string) string {
 		return "none"
 	}
 	return v
+}
+
+// DeclaresLiveTVRead reports whether man declares permissions.livetv: "read"
+// for an executable plugin.
+func DeclaresLiveTVRead(man Manifest) bool {
+	return man.Ether != nil && man.Ether.Runtime.Kind != "data" && normLevel(man.Ether.Permissions.LiveTV) == "read"
 }
 
 // validateSettings checks the settings schema shape (SPEC §5.5). A $ref is

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 )
 
 // PublishedCollectionIDs selects visible stored cards before resolving their
@@ -48,21 +49,8 @@ func (c *Catalog) PublishedCollectionIDs(ctx context.Context, filter core.Filter
 		where += " AND (-s.builtin,s.browse_anchor,s.browse_rank,s.id)>(?,?,?,?)"
 		args = append(args, -builtin, anchor, rank, base.TMDB())
 	}
-	rows, err := c.db.QueryContext(ctx, "SELECT s.id FROM collections_specs s"+where+
-		" ORDER BY -s.builtin,s.browse_anchor,s.browse_rank,s.id LIMIT ? OFFSET ?", append(args, limit, offset)...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+	return rowset.Values[int64](c.db.QueryContext(ctx, "SELECT s.id FROM collections_specs s"+where+
+		" ORDER BY -s.builtin,s.browse_anchor,s.browse_rank,s.id LIMIT ? OFFSET ?", append(args, limit, offset)...))
 }
 
 // PublishedCollectionEvidence returns the same sample and count used by a

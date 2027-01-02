@@ -596,8 +596,10 @@ export function LibrarySettings({
   );
   const cache = useAsync(
     (signal) =>
-      library.source === "plugin" ? librariesApi.cache(library.id, signal) : Promise.resolve(null),
-    [library.id, library.source],
+      library.source === "plugin" && !library.ownFiles
+        ? librariesApi.cache(library.id, signal)
+        : Promise.resolve(null),
+    [library.id, library.source, library.ownFiles],
   );
   const setup = useAsync(
     (signal) =>

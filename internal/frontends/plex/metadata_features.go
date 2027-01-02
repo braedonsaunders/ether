@@ -196,8 +196,7 @@ func (s *Server) metadataGrandchildrenOf(ctx context.Context, pr *Request, paren
 	if !s.isExpKindKey(parent.Key) {
 		return s.metadataGrandchildren(ctx, pr, parent.Key)
 	}
-	base, _ := s.kindSectionBaseForTitle(ctx, parent)
-	excludeVideo := base == plexBaseArtist || (parent.MediaClass != "" && parent.MediaClass != frontend.MediaClassVideo)
+	excludeVideo := s.leavesOutVideos(ctx, parent)
 
 	children, err := s.kindChildrenForParent(ctx, pr, parent)
 	if err != nil {
@@ -278,6 +277,18 @@ func (s *Server) metadataGrandchildrenOf(ctx context.Context, pr *Request, paren
 	return out, nil
 }
 
+// leavesOutVideos reports whether the videos below a plugin container stay out
+// of its queue: a concert below an artist does, a clip in a photo album doesn't.
+func (s *Server) leavesOutVideos(ctx context.Context, t *frontend.Title) bool {
+	switch base, _ := s.kindSectionBaseForTitle(ctx, t); base {
+	case plexBaseArtist:
+		return true
+	case plexBasePhoto:
+		return false
+	}
+	return t.MediaClass != "" && t.MediaClass != frontend.MediaClassVideo
+}
+
 // showEpisodes memoises shows' episodes for one response, so a show page
 // counts its leaves, groups its seasons and picks On Deck from one load
 // rather than one per feature and per season.
@@ -331,12 +342,17 @@ type seasonLeafCount struct{ aired, played int }
 func (s *Server) showSeasonLeafCounts(ctx context.Context, pr *Request, show frontend.RatingKey, episodes []frontend.Title) map[int]seasonLeafCount {
 	episodes = s.visibleTitles(ctx, pr.User, episodes)
 	states := s.stateFor(ctx, pr, episodes)
+	waiting := s.waitingEpisodes(ctx, pr, episodes)
 	counts := map[int]seasonLeafCount{}
 	for season, episodes := range s.presentedSeasons(ctx, pr, show, episodes) {
-		count := seasonLeafCount{aired: len(episodes)}
+		var count seasonLeafCount
 		for _, ep := range episodes {
-			if states[ep.Key].ViewCount > 0 {
-				count.played++
+			switch {
+			case waiting[ep.Key]: // also when it is marked as watched
+			case states[ep.Key].ViewCount > 0:
+				count.played, count.aired = count.played+1, count.aired+1
+			default:
+				count.aired++
 			}
 		}
 		counts[season] = count

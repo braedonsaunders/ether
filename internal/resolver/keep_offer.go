@@ -89,8 +89,8 @@ func (s *Service) KeepBars(key core.RatingKey, rel core.Release) bool {
 	if pin, ok := s.PinFor(key); ok && !pin.Fallback && pin.Release.TorrentInfoHash() != rel.TorrentInfoHash() {
 		return true
 	}
-	return s.isBadRelease(rel) || s.titleNameBlocked(key, rel.Name) || s.titleReleaseBlocked(key, rel.ID) ||
-		rel.Target != nil && rel.Target.PackID != "" && s.titleReleaseBlocked(key, rel.Target.PackID)
+	return s.isBadRelease(rel) || s.titleNameBlocked(key, rel.Name) || s.titleReleaseBlocked(key, rel) ||
+		rel.Target != nil && rel.Target.PackID != "" && s.titleReleaseBlocked(key, core.Release{ID: rel.Target.PackID})
 }
 
 // RankFedForKeep ranks rows, all that feeds brought and that can be of these

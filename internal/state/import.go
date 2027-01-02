@@ -24,7 +24,12 @@ type ImportRecord struct {
 	HasRating        bool
 	RatedAt          time.Time
 }
-type ImportBatch struct{ Records, History []ImportRecord }
+type ImportBatch struct {
+	Records, History []ImportRecord
+	// Progress, when set, hears how many of the batch's titles are written.
+	// It runs inside the transaction, so it must not touch the database.
+	Progress func(done, total int)
+}
 
 // ImportTransaction commits a reviewed import with the caller's own bookkeeping
 // and list writes. State owns every watch/history write and emits ordinary state
@@ -139,7 +144,10 @@ func (s *State) importTx(ctx context.Context, tx *sql.Tx, b ImportBatch) (import
 		}
 		title(r).addPlay(r.ViewedAt)
 	}
-	for _, entry := range titles {
+	for i, entry := range titles {
+		if b.Progress != nil {
+			b.Progress(i, len(titles))
+		}
 		summary := entry.summary
 		synthesized := len(entry.plays) == 0 && summary != nil && summary.Views > 0 && summary.Offset == 0 && !summary.ViewedAt.IsZero()
 		if synthesized {
@@ -236,6 +244,9 @@ ON CONFLICT DO NOTHING`, entry.userID, entry.key, stamp, entry.userID, entry.key
 		if synthesizedChange || summaryChanged || ratingChanged {
 			result.changedRecords++
 		}
+	}
+	if b.Progress != nil {
+		b.Progress(len(titles), len(titles))
 	}
 	return result, nil
 }

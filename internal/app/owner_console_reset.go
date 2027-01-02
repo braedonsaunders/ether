@@ -14,6 +14,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/identity"
 )
 
@@ -52,7 +53,7 @@ func (s *ownerConsoleReset) direct(r *http.Request) bool {
 			return false
 		}
 	}
-	peer, local := identity.ClientNet(r)
+	peer, local := clientnet.LocalClientNet(r)
 	if !local {
 		return false
 	}

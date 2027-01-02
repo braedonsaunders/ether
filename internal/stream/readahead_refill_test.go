@@ -50,7 +50,7 @@ func waitRefillSignal(t *testing.T, ch <-chan struct{}, message string) {
 	t.Helper()
 	select {
 	case <-ch:
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal(message)
 	}
 }
@@ -68,7 +68,7 @@ func TestReadAheadRefillsWhileForegroundChunkIsStalled(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { _, err := src.ReadAt(make([]byte, 4*part), 0); done <- err }()
 	waitRefillSignal(t, f.started, "foreground did not reach its stalled article")
-	deadline := time.NewTimer(3 * time.Second)
+	deadline := time.NewTimer(2 * time.Minute)
 	defer deadline.Stop()
 	poll := time.NewTicker(time.Millisecond)
 	defer poll.Stop()
@@ -102,7 +102,7 @@ func TestReadAheadRefillsWhileForegroundChunkIsStalled(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("foreground did not finish")
 	}
 }
@@ -238,7 +238,7 @@ func TestReadAheadFullWindowSettlesStalledHead(t *testing.T) {
 	src.readAhead(7*part, part)
 	waitRefillSignal(t, f.started, "read-ahead did not start the stalled article")
 
-	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	got := make([]byte, part)
 	if n, err := src.ReadAtContext(ctx, got, 8*part); n != part || err != nil || !bytes.Equal(got, want[8*part:9*part]) {

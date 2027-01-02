@@ -458,15 +458,20 @@ function CollectionDrawer({ fresh = false }: { fresh?: boolean }) {
   const [search] = useSearchParams();
   const navigate = useNavigate();
   const back = studioBackLink(search);
+  const [footer, setFooter] = useState<HTMLDivElement | null>(null);
+  const onClose = back ? () => navigate(back) : close;
   return (
     <Drawer
       open
-      onClose={back ? () => navigate(back) : close}
+      onClose={onClose}
       title={fresh ? t("New collection") : t("Edit collection")}
       size="2xl"
       bodyClassName="flex min-h-0 flex-1 flex-col overflow-hidden p-0"
+      footer={<div className="w-full" ref={setFooter} />}
     >
-      <CollectionEditor key={fresh ? (search.get("draft") ?? "new") : `edit:${id ?? ""}`} />
+      <SaveBarHost drawerFooter={{ target: footer, onClose }}>
+        <CollectionEditor key={fresh ? (search.get("draft") ?? "new") : `edit:${id ?? ""}`} />
+      </SaveBarHost>
     </Drawer>
   );
 }
@@ -1062,7 +1067,7 @@ export default function App() {
       /* Storage is optional. */
     }
   }, []);
-  const portal = /^\/me(?:\/(?:apps|account|help))?$/.test(location.pathname);
+  const portal = /^\/me(?:\/(?:apps|help|account(?:\/[^/]+)?))?$/.test(location.pathname);
   const [ready, setReady] = useState(false);
   const [bootVersion, setBootVersion] = useState<string | null>(null);
   // Decide at page open using the device preference and last known server

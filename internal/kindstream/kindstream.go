@@ -56,7 +56,7 @@ var (
 
 	// ErrHostNotAllowed is returned when a source URL's host is rejected by the
 	// plugin's declared network allowlist.
-	ErrHostNotAllowed = errors.New("kindstream: host not in plugin allowlist")
+	ErrHostNotAllowed = errors.New("kindstream: destination denied")
 
 	// ErrSizeLimitExceeded is returned when a download or range-demoted source
 	// exceeds its configured maxBytes or library cache quota.
@@ -152,7 +152,7 @@ type Deps struct {
 	// opening any single candidate before moving on to the next candidate.
 	CandidateOpenTimeout time.Duration
 	Secret               func(ctx context.Context, name string) (string, error)
-	AllowHost            func(host string) bool
+	AllowHost            HostCheck
 	// AuthorizeURL checks the exact destination and supplies its request context.
 	AuthorizeURL     func(context.Context, *url.URL) (context.Context, error)
 	MaxDownloadBytes int64
@@ -288,7 +288,7 @@ func openSource(ctx context.Context, src core.PlayableSource, deps Deps) (ByteSo
 		return openPluginSource(ctx, src, digests, deps)
 	case PatternFile:
 		if deps.OpenFile == nil {
-			return nil, core.ErrSourceUnavailable
+			return nil, core.SourceUnavailable("local files are not set up for this plugin")
 		}
 		bs, err := deps.OpenFile(ctx, src)
 		if err != nil || !digests.hasHash() {
@@ -387,9 +387,6 @@ func ReleaseForSource(src core.PlayableSource) core.Release {
 	}
 	if effectivePattern(src) != PatternRelease || src.Release == nil || strings.TrimSpace(src.BlobRef) != "" {
 		rel.Protocol = core.ProtocolHTTP
-		if u, err := url.Parse(src.URL); err == nil {
-			rel.PlaybackHTTPHost = u.Host
-		}
 		if rel.ID == "" {
 			rel.ID = firstNonEmptyStr(src.URL, src.Path, src.BlobRef)
 		}
@@ -555,7 +552,7 @@ func sourceGraceFor(lead, other core.PlayableSource) time.Duration {
 // Tier using Ether's resolver routing (auto/usenet/debrid, measured startup,
 // and stall demotion). Untiered sources (Tier == nil) keep exact plugin order,
 // and distinct tiers never cross boundaries.
-func routeTieredSources(ctx context.Context, sources []core.PlayableSource, router SourceRouter, relFor func(core.PlayableSource) core.Release, title *core.Title) []core.PlayableSource {
+func routeTieredSources(sources []core.PlayableSource, router SourceRouter, relFor func(core.PlayableSource) core.Release, title *core.Title) []core.PlayableSource {
 	if len(sources) < 2 || router == nil {
 		return sources
 	}
@@ -603,14 +600,7 @@ func routeTieredSources(ctx context.Context, sources []core.PlayableSource, rout
 				tierTitle = &t
 			}
 		}
-		var order []int
-		if contextual, ok := router.(interface {
-			RoutePlayableTierContext(context.Context, []resolver.PlayableRouteCandidate, *core.Title) []int
-		}); ok {
-			order = contextual.RoutePlayableTierContext(ctx, cands, tierTitle)
-		} else {
-			order = router.RoutePlayableTier(cands, tierTitle)
-		}
+		order := router.RoutePlayableTier(cands, tierTitle)
 		if len(order) != len(run) {
 			out = append(out, run...)
 		} else {
@@ -654,7 +644,7 @@ func routeTieredSources(ctx context.Context, sources []core.PlayableSource, rout
 // file) still advance to later releases.
 func OpenSources(ctx context.Context, sources []core.PlayableSource, deps Deps) (ByteSource, core.PlayableSource, error) {
 	if len(sources) == 0 {
-		return nil, core.PlayableSource{}, core.ErrSourceUnavailable
+		return nil, core.PlayableSource{}, core.SourceUnavailable("no copy was found")
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, core.PlayableSource{}, err
@@ -663,7 +653,7 @@ func OpenSources(ctx context.Context, sources []core.PlayableSource, deps Deps) 
 	if relFor == nil {
 		relFor = ReleaseForSource
 	}
-	ordered := routeTieredSources(ctx, sources, deps.SourceRouter, relFor, deps.Title)
+	ordered := routeTieredSources(sources, deps.SourceRouter, relFor, deps.Title)
 
 	maxUsenetGrabs := deps.MaxNonVideoReleaseGrabs
 	if maxUsenetGrabs == 0 {
@@ -853,6 +843,10 @@ func OpenSources(ctx context.Context, sources []core.PlayableSource, deps Deps) 
 		return nil, core.PlayableSource{}, nextGrab
 	}
 	joined := errors.Join(errs...)
+	var offline *core.RecordingNodeOfflineError
+	if errors.As(joined, &offline) {
+		return nil, core.PlayableSource{}, offline
+	}
 	if errors.Is(joined, core.ErrBudgetExhausted) {
 		// Individual attempts already report diagnostic details. Keep the
 		// typed quota failure when all alternatives have failed.

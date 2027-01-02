@@ -168,7 +168,7 @@ func (c *videoContract) copies(v *core.StreamInfo) bool {
 		depth = 8
 	}
 	p := pictureOf(v)
-	if v.Codec != c.codec || depth != c.depth || v.Width != c.width || v.Height != c.height ||
+	if v.HEVCFieldSequence || v.Codec != c.codec || depth != c.depth || v.Width != c.width || v.Height != c.height ||
 		p.sarNum != c.pic.sarNum || p.sarDen != c.pic.sarDen || !p.sameColour(c.pic) {
 		return false
 	}

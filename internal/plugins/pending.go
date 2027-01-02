@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -19,17 +21,37 @@ const ResolverTotal = 25 * time.Second
 
 type frontendPreparationHoldKey struct{}
 
+type frontendPreparationHold struct{ recorded atomic.Bool }
+
 // WithFrontendPreparationHold marks a media open whose caller owns the wait
 // deadline. It can join the full shared flight instead of yielding at the
 // play request's retry interval.
 func WithFrontendPreparationHold(ctx context.Context) context.Context {
-	return context.WithValue(ctx, frontendPreparationHoldKey{}, true)
+	return context.WithValue(ctx, frontendPreparationHoldKey{}, &frontendPreparationHold{})
 }
 
 // FrontendPreparationHold reports whether the media caller owns the wait.
 func FrontendPreparationHold(ctx context.Context) bool {
-	held, _ := ctx.Value(frontendPreparationHoldKey{}).(bool)
-	return held
+	return ctx.Value(frontendPreparationHoldKey{}) != nil
+}
+
+// FrontendPreparationPending reports the replies retried by a held download.
+func FrontendPreparationPending(err error) bool {
+	return errors.Is(err, core.ErrPreparing) || errors.Is(err, core.ErrPrepareSlow) || errors.Is(err, core.ErrDownloadQueued)
+}
+
+// NoteFrontendPreparationDecision remembers a History row from a held open.
+func NoteFrontendPreparationDecision(ctx context.Context) {
+	if hold, _ := ctx.Value(frontendPreparationHoldKey{}).(*frontendPreparationHold); hold != nil {
+		hold.recorded.Store(true)
+	}
+}
+
+// FrontendPreparationRecorded prevents a timeout racing a recorded decision
+// from adding a second History row.
+func FrontendPreparationRecorded(ctx context.Context) bool {
+	hold, _ := ctx.Value(frontendPreparationHoldKey{}).(*frontendPreparationHold)
+	return hold != nil && hold.recorded.Load()
 }
 
 type resolveSliceHookKey struct{}
@@ -216,4 +238,38 @@ func (m *Manager) startPendingResolverJob(pluginID, path string, body, initial j
 		return nil, core.JobsBusyFromPending(err.Error(), retryMS)
 	}
 	return job, nil
+}
+
+// StartReleasePreparation reads a source plugin's reply for one of its
+// releases. A pending reply starts or joins the job it names, if any, and
+// returns the preparing error; any other reply returns nil. A job that could
+// not start returns core.ErrJobsBusy, and a malformed one makes the release
+// unavailable. The release's file listing and its open share one job, which
+// gets the release id as its payload. That holds on this server while the job
+// runs: after a restart, or on another server, the same job can run again.
+func (m *Manager) StartReleasePreparation(pluginID, releaseID string, reply json.RawMessage) error {
+	var is struct {
+		Pending bool `json:"pending"`
+	}
+	if json.Unmarshal(reply, &is) != nil || !is.Pending {
+		return nil
+	}
+	malformed := fmt.Errorf("plugin %s release %s: malformed pending reply: %w", pluginID, releaseID, core.ErrSourceUnavailable)
+	var pending PendingReply
+	if json.Unmarshal(reply, &pending) != nil {
+		return malformed
+	}
+	initial, err := json.Marshal(map[string]string{"release": releaseID})
+	if err != nil {
+		return err
+	}
+	suffix := fmt.Sprintf("|release|%x", sha256.Sum256([]byte(releaseID)))
+	job, err := m.startPendingResolverJob(pluginID, pending.Job, reply, initial, suffix, pending.RetryInMS)
+	if err != nil {
+		return err
+	}
+	if job == nil && pending.Job != "" {
+		return malformed
+	}
+	return core.PreparingFromPending(pending.RetryInMS)
 }

@@ -26,6 +26,7 @@ type dv81Opening struct {
 	mu       sync.Mutex
 	playlist bool
 	segment  bool
+	failed   bool
 }
 
 func (s *Server) watchDV81Opening(w http.ResponseWriter, r *http.Request, e *transcodeEntry, playlist bool) (http.ResponseWriter, func()) {
@@ -37,7 +38,7 @@ func (s *Server) watchDV81Opening(w http.ResponseWriter, r *http.Request, e *tra
 	return wrapped, func() {
 		opening.mu.Lock()
 		defer opening.mu.Unlock()
-		if opening.segment || (playlist && opening.playlist) {
+		if opening.failed || opening.segment || (playlist && opening.playlist) {
 			return
 		}
 		switch wrapped.Status() {
@@ -55,7 +56,8 @@ func (s *Server) watchDV81Opening(w http.ResponseWriter, r *http.Request, e *tra
 				return
 			}
 			if current, ok := s.transcodes.get(e.id); ok && current.requested.dv81Opening == opening {
-				s.starts.Remember(frontend.StartHintKey{UserID: e.userID, ClientID: e.clientID, Key: e.key}, s.now())
+				opening.failed = true
+				s.starts.Remember(frontend.StartHintKey{UserID: e.userID, ClientID: e.clientID, Key: e.key}, frontend.StartHDR10, s.now())
 			}
 		}
 	}
@@ -125,11 +127,11 @@ func (s *Server) checkStartStall(pr *Request, key frontend.RatingKey, state stri
 			"position", offset, "requested", live.RequestedPosition(), "videoCopy", d.VideoCopy, "stripDolbyVision", d.StripDolbyVision, "audioCopy", d.AudioCopy, "audio", d.AudioCodec)
 		if v != nil && d.VideoCopy && v.DolbyVision && !d.StripDolbyVision && frontend.HasHDR10Base(v, e.caps) &&
 			!e.caps.OwnerPlayback.DV && !e.caps.OwnerPlayback.DVProfiles {
-			s.starts.Remember(frontend.StartHintKey{UserID: pr.User.ID, ClientID: pr.ClientID, Key: key}, now)
+			s.starts.Remember(frontend.StartHintKey{UserID: pr.User.ID, ClientID: pr.ClientID, Key: key}, frontend.StartHDR10, now)
 			return stallTextDV
 		}
 		if pr.ClientID != "" && segmentedSurround(pr, d) && !e.caps.OwnerPlayback.SupportsAudio(d.AudioCodec) {
-			s.starts.Remember(surroundHintKey(pr), now)
+			s.starts.Remember(frontend.StartHintKey{UserID: pr.User.ID, ClientID: pr.ClientID, Key: key}, frontend.StartStereo, now)
 			return stallTextAudio
 		}
 		return stallTextOther
@@ -137,19 +139,29 @@ func (s *Server) checkStartStall(pr *Request, key frontend.RatingKey, state stri
 	return ""
 }
 
-// dvBaseOnly reports a remembered Dolby Vision stall for this start.
-func (s *Server) dvBaseOnly(pr *Request, key frontend.RatingKey) bool {
-	return pr != nil && pr.User != nil && s.starts.BaseOnly(frontend.StartHintKey{UserID: pr.User.ID, ClientID: pr.ClientID, Key: key}, s.now())
+// A decision or implicit start is parsed again after waiting for a source.
+// Take the fallback once and keep it on the request for both plans.
+func (s *Server) parseStartRequest(r *http.Request) (playRequest, error) {
+	p, err := s.parsePlayRequest(r)
+	pr := FromContext(r.Context())
+	if err == nil && r.Method == http.MethodGet && pr.User != nil && pr.ClientID != "" {
+		key := frontend.StartHintKey{UserID: pr.User.ID, ClientID: pr.ClientID, Key: p.key}
+		pr.startFallback = s.starts.Take(key, s.now())
+		if pr.startFallback != 0 {
+			p.applyStartFallback(pr.startFallback)
+		}
+	}
+	return p, err
 }
 
-// surroundHintKey is the client-wide hint (zero Key) that this viewer's
-// client stalled on surround audio.
-func surroundHintKey(pr *Request) frontend.StartHintKey {
-	return frontend.StartHintKey{UserID: pr.User.ID, ClientID: pr.ClientID}
-}
-
-// segmentedSurroundOff reports a remembered surround-audio stall for this
-// viewer's client: its streams convert Dolby/DTS audio until the hint expires.
-func (s *Server) segmentedSurroundOff(pr *Request) bool {
-	return pr != nil && pr.User != nil && pr.ClientID != "" && s.starts.BaseOnly(surroundHintKey(pr), s.now())
+func (p *playRequest) applyStartFallback(f frontend.StartFallback) {
+	p.startFallback = f
+	for _, caps := range []*frontend.ClientCaps{&p.caps, p.sourceLimits} {
+		if f&frontend.StartHDR10 != 0 && !(caps.DolbyVision && (caps.OwnerPlayback.DV || caps.OwnerPlayback.DVProfiles)) {
+			caps.DolbyVisionBaseOnly = true
+		}
+		if f&frontend.StartStereo != 0 {
+			caps.SegmentedSurroundOff = true
+		}
+	}
 }

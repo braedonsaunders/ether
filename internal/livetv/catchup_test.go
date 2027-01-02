@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -29,6 +30,64 @@ func (f *archiveTestTranscoder) StartHLS(ctx context.Context, req core.HLSReques
 type archiveTestOutput struct{ core.HLSSession }
 
 func (archiveTestOutput) HasBufferedPosition(pos time.Duration) bool { return pos < 4*time.Second }
+
+// A channel's own archive has an address of its own. It plays also when the owner has
+// switched off the input it came with, or removed it, and another one plays live, as in
+// 0.4.1. An enabled input with an archive goes first.
+func TestCatchUpPlaysWithTheOwnInputOff(t *testing.T) {
+	now := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)
+	var asked atomic.Pointer[string]
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Store(&r.URL.Path)
+		_, _ = io.WriteString(w, "test archive data")
+	}))
+	defer up.Close()
+	for name, tc := range map[string]struct {
+		own  []StreamSource // the channel's inputs before the other one
+		mode ChannelArchive
+		asks string
+	}{
+		"off": {own: []StreamSource{{ID: stableID("archive", "playlist"), URL: up.URL + "/live.ts"}},
+			mode: ChannelArchive{Mode: "default", Days: 2, Source: up.URL + "/archive.ts?start={utc}"}, asks: "/archive.ts"},
+		"off, an address made from the input's": {own: []StreamSource{{ID: stableID("archive", "playlist"), URL: up.URL + "/live.ts"}},
+			mode: ChannelArchive{Mode: "append", Days: 2, Source: "?start={utc}"}, asks: "/live.ts"},
+		"removed": {mode: ChannelArchive{Mode: "default", Days: 2, Source: up.URL + "/archive.ts?start={utc}"}, asks: "/archive.ts"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tr := &archiveTestTranscoder{}
+			s := testService(t, Options{Sealer: upgradedSealer(t), Now: func() time.Time { return now }, Transcoder: tr})
+			c, err := s.SaveChannel(t.Context(), Channel{ID: "archive", Number: "1", Kind: "iptv", Enabled: true, Name: "Archive fixture", StreamURL: up.URL + "/live.ts",
+				StreamSources: append(slices.Clone(tc.own), StreamSource{ID: "other", URL: up.URL + "/other.ts", Enabled: true})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Archive = &tc.mode
+			if err := s.sealArchive(&c, Channel{}); err != nil {
+				t.Fatal(err)
+			}
+			data, err := marshalStoredChannel(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.o.DB.ExecContext(t.Context(), "UPDATE livetv_channels SET data=? WHERE id=?", data, c.ID); err != nil {
+				t.Fatal(err)
+			}
+			if days := c.ArchiveDays(); days != 2 {
+				t.Fatalf("the channel has %d days, want 2", days)
+			}
+			if days := archiveWindowForStorage(c); days == nil || *days != 2 {
+				t.Fatal("past programmes are not kept for the channel")
+			}
+			if _, err := s.StartCatchUp(t.Context(), &core.User{ID: 1, IsOwner: true}, CatchUpRequest{ChannelID: c.ID, Start: now.Add(-time.Minute), Duration: 2 * time.Minute},
+				core.ClientCaps{Protocol: "plex", ClientID: "archive-test"}, ""); err != nil {
+				t.Fatal(err)
+			}
+			if path := asked.Load(); path == nil || *path != tc.asks {
+				t.Errorf("asked for %v, want %s", path, tc.asks)
+			}
+		})
+	}
+}
 
 func TestCatchUpSeekAndProviderRefusal(t *testing.T) {
 	now := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC)

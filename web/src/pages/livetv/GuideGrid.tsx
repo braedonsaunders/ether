@@ -28,6 +28,7 @@ import { getLocale, t, tn } from "../../i18n";
 import { unit } from "../../lib/format";
 import { useMediaQuery } from "../../lib/hooks";
 import type { ChannelSelection } from "./ChannelBulkBar";
+import { ChannelFailing } from "./ChannelFailing";
 import { ChannelLogo } from "./ChannelLogo";
 import {
   MINUTE,
@@ -776,7 +777,7 @@ export function GuideGrid({
                 );
               const ps = guide.get(c.id) ?? [];
               const on = c.id === selected;
-              const live = onNow(ps, now);
+              const live = onNow(ps, now, !!c.tidy?.event);
               return (
                 <div
                   key={c.id}
@@ -816,28 +817,36 @@ export function GuideGrid({
                       aria-label={t("Channel {number} {name}", { number: c.number, name: c.name })}
                     >
                       {compactChannelCol ? (
-                        <>
-                          <ChannelLogo
-                            name={c.name}
-                            logo={c.logo}
-                            seed={c.id}
-                            channelId={c.id}
-                            size={24}
-                          />
-                          <span className="min-w-0 flex-1">
-                            <span className="flex items-center gap-1">
-                              <span className="font-mono text-[10px] tabular-nums text-fg-subtle">
-                                {c.number}
+                        // The mark takes the whole column: beside the logo it spills over.
+                        <span className="min-w-0 flex-1">
+                          <span className="flex items-center gap-1.5">
+                            <ChannelLogo
+                              name={c.name}
+                              logo={c.logo}
+                              seed={c.id}
+                              channelId={c.id}
+                              size={24}
+                            />
+                            <span className="min-w-0 flex-1">
+                              <span className="flex items-center gap-1">
+                                <span className="font-mono text-[10px] tabular-nums text-fg-subtle">
+                                  {c.number}
+                                </span>
+                                {c.favorite ? (
+                                  <Star size={9} className="shrink-0 fill-warning text-warning" />
+                                ) : null}
                               </span>
-                              {c.favorite ? (
-                                <Star size={9} className="shrink-0 fill-warning text-warning" />
-                              ) : null}
-                            </span>
-                            <span className="block truncate text-xs font-medium text-fg">
-                              {c.name}
+                              <span className="block truncate text-xs font-medium text-fg">
+                                {c.name}
+                              </span>
                             </span>
                           </span>
-                        </>
+                          {c.enabled && c.health !== "unavailable" ? (
+                            <span className="mt-1 flex">
+                              <ChannelFailing value={c.failing} short />
+                            </span>
+                          ) : null}
+                        </span>
                       ) : (
                         <>
                           <span className="w-7 shrink-0 text-right font-mono text-[11px] tabular-nums text-fg-subtle">
@@ -859,19 +868,25 @@ export function GuideGrid({
                                 <Star size={10} className="shrink-0 fill-warning text-warning" />
                               ) : null}
                             </span>
-                            <span className="block truncate text-[11px] text-fg-subtle">
-                              {live
-                                ? t("{time} left", {
-                                    time: unit(
-                                      Math.max(
-                                        1,
-                                        Math.round((Date.parse(live.end) - now) / MINUTE),
+                            {c.enabled && c.failing && c.health !== "unavailable" ? (
+                              <span className="mt-1 flex">
+                                <ChannelFailing value={c.failing} short />
+                              </span>
+                            ) : (
+                              <span className="block truncate text-[11px] text-fg-subtle">
+                                {live
+                                  ? t("{time} left", {
+                                      time: unit(
+                                        Math.max(
+                                          1,
+                                          Math.round((Date.parse(live.end) - now) / MINUTE),
+                                        ),
+                                        "minute",
                                       ),
-                                      "minute",
-                                    ),
-                                  })
-                                : c.group || (c.kind === "virtual" ? t("Virtual") : t("Live"))}
-                            </span>
+                                    })
+                                  : c.group || (c.kind === "virtual" ? t("Virtual") : t("Live"))}
+                              </span>
+                            )}
                           </span>
                         </>
                       )}
@@ -883,7 +898,13 @@ export function GuideGrid({
                         className="absolute inset-1 flex items-center rounded-md border border-dashed border-border px-3 text-xs text-fg-subtle"
                         style={{ paddingLeft: Math.max(12, view.left + 12) }}
                       >
-                        {c.kind === "iptv" && onMapGuide ? (
+                        {c.tidy?.event ? (
+                          c.tidy.event.empty || !c.tidy.event.start ? (
+                            t("Hidden")
+                          ) : (
+                            clock(c.tidy.event.start)
+                          )
+                        ) : c.kind === "iptv" && onMapGuide ? (
                           <>
                             <span>{t("No listings")}</span>
                             <button
@@ -924,12 +945,35 @@ export function GuideGrid({
                       const hiddenLeft = Math.max(0, view.left - left);
                       const visibleW = w - hiddenLeft;
                       const inset = hiddenLeft;
+                      if (p.guideGap && !c.tidy?.event) {
+                        return (
+                          <div
+                            key={p.id}
+                            role="gridcell"
+                            className="absolute inset-y-1 flex items-center gap-2 overflow-hidden rounded-md border border-border bg-surface px-2 text-sm text-fg-muted"
+                            style={{ left, width: w, paddingInlineStart: inset + 8 }}
+                          >
+                            <span className="truncate">{p.item.title}</span>
+                            {onMapGuide && (
+                              <button
+                                type="button"
+                                onClick={() => onMapGuide(c)}
+                                className="shrink-0 text-xs font-medium text-primary hover:underline"
+                              >
+                                {t("Map guide")}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      }
                       return (
                         <button
                           key={p.id}
                           type="button"
                           role="gridcell"
-                          onClick={() => (onInspect ? onInspect(c, p) : onSelect(c.id))}
+                          onClick={() =>
+                            onInspect && !p.guideGap ? onInspect(c, p) : onSelect(c.id)
+                          }
                           aria-label={t("{channel}: {title}, {start} to {end}", {
                             channel: c.name,
                             title: recording
@@ -1133,7 +1177,11 @@ function LineupCell({
               />
             ) : null}
           </span>
-          {live ? (
+          {c.enabled && c.failing && c.health !== "unavailable" ? (
+            <span className="mt-1 flex">
+              <ChannelFailing value={c.failing} />
+            </span>
+          ) : live ? (
             <span className="block">
               <span className="block truncate text-xs text-fg-muted">{live.item.title}</span>
               <span className="mt-1 block h-0.5 overflow-hidden rounded-full bg-border">
@@ -1214,7 +1262,7 @@ export function OnNowStrip({
   const picks = useMemo(() => {
     const live = channels
       .filter((c) => c.enabled)
-      .map((c) => ({ c, p: onNow(guide.get(c.id), now) }))
+      .map((c) => ({ c, p: onNow(guide.get(c.id), now, !!c.tidy?.event) }))
       .filter((x): x is { c: Channel; p: Programme } => Boolean(x.p));
     live.sort(
       (a, b) =>

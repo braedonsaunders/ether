@@ -280,7 +280,7 @@ func (s *Service) clipRequest(c Channel, p Programme, snapshots ...[]Programme) 
 		ChannelID:  c.ID,
 		ReelID:     p.Item.ReelID,
 		ReelClipID: p.Item.ReelClipID,
-		Bind:       map[string]string{"channel.name": c.Name, "slate.start": fmt.Sprint(p.Start.Unix())},
+		Bind:       map[string]string{"channel.name": c.displayName(), "slate.start": fmt.Sprint(p.Start.Unix())},
 		Art:        map[string]string{},
 	}
 	if p.Item.ReelClipID != "" && r.ReelID == "" && c.Look != nil {

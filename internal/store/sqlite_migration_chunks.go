@@ -114,7 +114,7 @@ func migrateSQLiteChunkTx(ctx context.Context, tx *sql.Tx, m migration, online b
 		m.component, m.version).Scan(&cursor); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
-	next, done, err := m.sqliteChunk(ctx, tx, cursor)
+	next, done, err := m.sqliteChunk(context.WithValue(ctx, sqliteChunkKey{}, true), tx, cursor)
 	if err != nil {
 		return false, err
 	}

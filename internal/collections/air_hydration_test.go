@@ -36,15 +36,15 @@ func TestAirHydrationBudgetAndFailureCooldown(t *testing.T) {
 	for i := range cs {
 		cs[i] = &cand{e: &entry{key: core.ShowKey(int64(i + 1)), typ: core.TypeShow}}
 	}
-	unknown, _, err := s.hydrateAirDates(ctx, cs, "latestEpisode", now, true)
+	unknown, _, err := s.hydrateAirDates(ctx, airShows(cs), "latestEpisode", now, true)
 	if err != nil || unknown != 150 || f.calls.Load() != 100 {
 		t.Fatalf("first: unknown=%d calls=%d err=%v", unknown, f.calls.Load(), err)
 	}
-	_, _, err = s.hydrateAirDates(ctx, cs, "latestEpisode", now, true)
+	_, _, err = s.hydrateAirDates(ctx, airShows(cs), "latestEpisode", now, true)
 	if err != nil || f.calls.Load() != 150 {
 		t.Fatalf("second: calls=%d err=%v", f.calls.Load(), err)
 	}
-	_, _, err = s.hydrateAirDates(ctx, cs, "latestEpisode", now, true)
+	_, _, err = s.hydrateAirDates(ctx, airShows(cs), "latestEpisode", now, true)
 	if err != nil || f.calls.Load() != 150 {
 		t.Fatalf("cooldown: calls=%d err=%v", f.calls.Load(), err)
 	}

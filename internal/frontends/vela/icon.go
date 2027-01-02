@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"image"
@@ -16,9 +15,7 @@ import (
 	"io"
 	"math"
 	"regexp"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/webclient"
@@ -206,8 +203,8 @@ func parseAppIconSetting(v any) (appIconSetting, bool) {
 	if match == nil {
 		return appIconSetting{}, false
 	}
-	width, okW := settingInt(m["width"])
-	height, okH := settingInt(m["height"])
+	width, okW := frontend.SchemaInt(m["width"])
+	height, okH := frontend.SchemaInt(m["height"])
 	if !okW || !okH || width < 1 || width > MaxAppIconSize || height < 1 || height > MaxAppIconSize || width != height {
 		return appIconSetting{}, false
 	}
@@ -293,100 +290,11 @@ func checkAppIconDimensions(width, height int) error {
 }
 
 func validateAppIconSVG(data []byte) (int, int, error) {
-	trimmed := bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
-	if !utf8.Valid(trimmed) {
-		return 0, 0, &AppIconValidationError{Message: "SVG must be valid UTF-8"}
-	}
-	dec := xml.NewDecoder(bytes.NewReader(trimmed))
-	root := false
-	depth, elements, styleDepth := 0, 0, 0
-	var rootWidthAttr, rootHeightAttr, rootViewBox string
-
-	for {
-		tok, err := dec.Token()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return 0, 0, &AppIconValidationError{Message: "invalid SVG XML"}
-		}
-		switch node := tok.(type) {
-		case xml.Directive:
-			return 0, 0, &AppIconValidationError{Message: "SVG directives and entities are not allowed"}
-		case xml.ProcInst:
-			if node.Target != "xml" || root {
-				return 0, 0, &AppIconValidationError{Message: "SVG processing instructions are not allowed"}
-			}
-		case xml.StartElement:
-			depth++
-			elements++
-			if depth > 64 || elements > 2048 {
-				return 0, 0, &AppIconValidationError{Message: "SVG is too complex"}
-			}
-			name := strings.ToLower(node.Name.Local)
-			if !root {
-				if name != "svg" || (node.Name.Space != "" && node.Name.Space != "http://www.w3.org/2000/svg") {
-					return 0, 0, &AppIconValidationError{Message: "root element must be <svg>"}
-				}
-				root = true
-				for _, attr := range node.Attr {
-					if attr.Name.Space != "" {
-						continue
-					}
-					switch strings.ToLower(attr.Name.Local) {
-					case "width":
-						rootWidthAttr = attr.Value
-					case "height":
-						rootHeightAttr = attr.Value
-					case "viewbox":
-						rootViewBox = attr.Value
-					}
-				}
-			}
-			switch name {
-			case "script", "foreignobject", "iframe", "frame", "object", "embed", "audio", "video", "canvas", "animate", "set", "animatemotion", "animatetransform", "feimage", "image", "a":
-				return 0, 0, &AppIconValidationError{Message: fmt.Sprintf("SVG <%s> element is not allowed", name)}
-			case "style":
-				styleDepth++
-			}
-			for _, attr := range node.Attr {
-				key := strings.ToLower(attr.Name.Local)
-				val := strings.TrimSpace(attr.Value)
-				if len(val) > 16384 {
-					return 0, 0, &AppIconValidationError{Message: "SVG attribute is too long"}
-				}
-				if strings.HasPrefix(key, "on") {
-					return 0, 0, &AppIconValidationError{Message: "SVG event handlers are not allowed"}
-				}
-				if key == "href" {
-					if !isLocalSVGFragment(val) {
-						return 0, 0, &AppIconValidationError{Message: "SVG external references are not allowed"}
-					}
-					continue
-				}
-				if key == "style" {
-					if !safeSVGCSS(val) {
-						return 0, 0, &AppIconValidationError{Message: "SVG style contains disallowed references"}
-					}
-					continue
-				}
-				if !safeSVGAttrValue(val) {
-					return 0, 0, &AppIconValidationError{Message: "SVG attribute contains disallowed references"}
-				}
-			}
-		case xml.CharData:
-			if styleDepth > 0 && !safeSVGCSS(string(node)) {
-				return 0, 0, &AppIconValidationError{Message: "SVG stylesheet contains disallowed references"}
-			}
-		case xml.EndElement:
-			if strings.EqualFold(node.Name.Local, "style") && styleDepth > 0 {
-				styleDepth--
-			}
-			depth--
-		}
-	}
-	if !root || depth != 0 {
-		return 0, 0, &AppIconValidationError{Message: "incomplete SVG document"}
+	rootWidthAttr, rootHeightAttr, rootViewBox, err := scanBrandingSVG(data, func(message string) error {
+		return &AppIconValidationError{Message: message}
+	})
+	if err != nil {
+		return 0, 0, err
 	}
 	w, h, ok := resolveAppIconSVGDimensions(rootWidthAttr, rootHeightAttr, rootViewBox)
 	if !ok {

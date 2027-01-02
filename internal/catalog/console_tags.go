@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -165,20 +166,7 @@ func (c *Catalog) TitleTags(ctx context.Context, key core.RatingKey) ([]string, 
 }
 
 func readTitleTags(ctx context.Context, tx *sql.Tx, key core.RatingKey) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT tag FROM catalog_owner_tags WHERE key=? ORDER BY tag`, int64(key))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var tags []string
-	for rows.Next() {
-		var tag string
-		if err := rows.Scan(&tag); err != nil {
-			return nil, err
-		}
-		tags = append(tags, tag)
-	}
-	return tags, rows.Err()
+	return rowset.Values[string](tx.QueryContext(ctx, `SELECT tag FROM catalog_owner_tags WHERE key=? ORDER BY tag`, int64(key)))
 }
 
 func writeTitleTags(ctx context.Context, tx *sql.Tx, key core.RatingKey, tags []string) error {

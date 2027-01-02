@@ -65,6 +65,10 @@ func TestWrongShowRuntimePersistedResume(t *testing.T) {
 		{"Show.S01E09-14", "Show.S01E11-E12.mkv", 50 * time.Minute, false},
 		{"Show.S01E11-E12", "obfuscated.mkv", 50 * time.Minute, false},
 		{"Show.S01E11-E12", "obfuscated.mkv", 25 * time.Minute, true},
+		{"Show.S01", "Show.S01E11-E12.Samantha's.Growing.Up.Another.Story.1080p.WEB-DL.mkv", 25 * time.Minute, false},
+		{"Show.S01E11E12.Another.Story.Samanthas.Growing.Up.720p.WEB-DL", "obfuscated.mkv", 25 * time.Minute, false},
+		{"Show.S01", "Show.S01E11-E12.Another.Story.And.One.More.1080p.WEB-DL.mkv", 25 * time.Minute, true},
+		{"Show.S01", "Show.S01E11-E12.Samantha's.Growing.Up.Another.Story.1080p.WEB-DL.mkv", 6 * time.Minute, true},
 		{"Show.S01E11", "", 32 * time.Minute, false},
 	} {
 		if got := releaseRuntimeMismatch(title, core.Release{Name: tc.name}, tc.filename, tc.duration, false); got != tc.wrong {

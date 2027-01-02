@@ -201,6 +201,7 @@ func (b *addonBackend) Search(ctx context.Context, req core.SearchRequest, reser
 	var merged []core.Release
 	seen := map[string]bool{}
 	var totalNoHash, totalAmbiguous int
+	var dropped stremio.Dropped
 	var firstErr error
 	incomplete := false
 	addonFailed := false
@@ -279,9 +280,10 @@ func (b *addonBackend) Search(ctx context.Context, req core.SearchRequest, reser
 		}
 		succeeded++
 		incomplete = answer.NotePartial(ctx) || incomplete
-		rels, noHash, ambiguous := b.convert(ctx, rec, req, look, answer.Streams)
+		rels, noHash, ambiguous, other := b.convert(ctx, rec, req, look, answer.Streams)
 		totalNoHash += noHash
 		totalAmbiguous += ambiguous
+		dropped.Add(other)
 		for _, rel := range rels {
 			if seen[rel.GUID] {
 				continue
@@ -305,7 +307,7 @@ func (b *addonBackend) Search(ctx context.Context, req core.SearchRequest, reser
 	if addonFailed {
 		b.s.noteFailure(rec.ID)
 	}
-	b.logSkipped(totalNoHash, totalAmbiguous)
+	b.logSkipped(totalNoHash, totalAmbiguous, dropped)
 	return merged, nil
 }
 
@@ -396,31 +398,35 @@ func (b *addonBackend) seasonSearch(ctx context.Context, mgr *plugins.Manager, r
 	}
 	got.NotePartial(ctx)
 	if req.Episode <= 0 {
-		rels, noHash, ambiguous := b.convert(ctx, rec, req, look, streams)
+		rels, noHash, ambiguous, dropped := b.convert(ctx, rec, req, look, streams)
 		for _, rel := range rels {
 			// Only a torrent or NZB pack can be targeted to every episode.
 			if rel.Info.FullSeason && (rel.Protocol == core.ProtocolTorrent || rel.Protocol == core.ProtocolUsenet) {
 				keep(rel)
 			}
 		}
-		b.logSkipped(noHash, ambiguous)
+		b.logSkipped(noHash, ambiguous, dropped)
 		return out, nil
 	}
 	look.Episode, look.Packs = req.Episode, false
 	// One stream at a time, so the conversion's result cap applies to this
 	// episode's releases rather than to the whole season.
+	// The season's other episodes are expected here; another title is not.
+	var dropped stremio.Dropped
 	for i := range streams {
 		if len(out) == maxAddonResults {
 			break
 		}
 		named, file := seasonStreamNames(rec, streams[i])
-		rels, _, _ := b.convert(ctx, rec, req, look, streams[i:i+1])
+		rels, _, _, other := b.convert(ctx, rec, req, look, streams[i:i+1])
+		dropped.OtherTitle += other.OtherTitle
 		for _, rel := range rels {
 			info := releaseparse.Parse(rel.Name)
 			if named && (!seasonTitleMatches(info, req) || !seasonTitleMatches(releaseparse.Parse(file), req)) {
 				// A file takes the requested title when converted; one
 				// whose release or file name names another show is not
 				// this show's.
+				dropped.OtherTitle++
 				continue
 			}
 			// A stream that names its own file plays that file: the
@@ -439,6 +445,7 @@ func (b *addonBackend) seasonSearch(ctx context.Context, mgr *plugins.Manager, r
 			}
 		}
 	}
+	b.logSkipped(0, 0, dropped)
 	return out, nil
 }
 
@@ -489,7 +496,7 @@ func seasonTitleMatches(info core.ReleaseInfo, req core.SearchRequest) bool {
 		return true
 	}
 	for _, t := range append([]string{req.Title, req.OriginalTitle, req.EnglishTitle}, req.AlternativeTitles...) {
-		if t != "" && releaseparse.TitleMatches(info, t) {
+		if t != "" && (releaseparse.TitleMatches(info, t) || releaseparse.MissesSmallWords(info.Title, t)) {
 			return true
 		}
 	}
@@ -558,7 +565,7 @@ func (s *StreamSources) addonFileIdentity(ctx context.Context, rec plugins.Recor
 // convert turns an answer into releases in the add-on's order. Ordinary
 // streams go through stremio.Convert; an Ether plugin's lazy and local-file
 // streams become direct releases opened at play time.
-func (b *addonBackend) convert(ctx context.Context, rec plugins.Record, req core.SearchRequest, look stremio.Lookup, streams []stremio.Stream) ([]core.Release, int, int) {
+func (b *addonBackend) convert(ctx context.Context, rec plugins.Record, req core.SearchRequest, look stremio.Lookup, streams []stremio.Stream) ([]core.Release, int, int, stremio.Dropped) {
 	origin := ""
 	if u, err := stremio.NormalizeURL(rec.SourceURL); err == nil {
 		origin = stremio.Origin(u)
@@ -605,26 +612,34 @@ func (b *addonBackend) convert(ctx context.Context, rec plugins.Record, req core
 			out = append(out, rel)
 		}
 	}
-	return out, conv.SkippedNoHash, conv.SkippedAmbiguous
+	return out, conv.SkippedNoHash, conv.SkippedAmbiguous, conv.Dropped
 }
 
-func (b *addonBackend) logSkipped(noHash, ambiguous int) {
-	if noHash == 0 && ambiguous == 0 {
+// logSkipped writes one line for the streams a search did not use, as the
+// Stremio indexer does.
+func (b *addonBackend) logSkipped(noHash, ambiguous int, dropped stremio.Dropped) {
+	unusable := noHash > 0 || ambiguous > 0
+	if !unusable && dropped == (stremio.Dropped{}) {
 		return
 	}
-	now := time.Now()
-	b.mu.Lock()
-	throttled := b.skipWarned && now.Sub(b.lastSkipWarn) < skipWarnInterval
-	if !throttled {
-		b.lastSkipWarn, b.skipWarned = now, true
+	level := slog.LevelInfo
+	if unusable {
+		now := time.Now()
+		b.mu.Lock()
+		throttled := b.skipWarned && now.Sub(b.lastSkipWarn) < skipWarnInterval
+		if !throttled {
+			b.lastSkipWarn, b.skipWarned = now, true
+		}
+		b.mu.Unlock()
+		switch {
+		case !throttled:
+			level = slog.LevelWarn
+		case dropped == (stremio.Dropped{}):
+			level = slog.LevelDebug
+		}
 	}
-	b.mu.Unlock()
-	level := slog.LevelWarn
-	if throttled {
-		level = slog.LevelDebug
-	}
-	slog.Default().Log(context.Background(), level, "add-on streams skipped without a usable torrent, NZB or HTTP link",
-		"addon", b.plugin, "skippedNoHash", noHash, "skippedAmbiguous", ambiguous)
+	slog.Default().Log(context.Background(), level, "add-on streams not used", append([]any{
+		"addon", b.plugin, "skippedNoHash", noHash, "skippedAmbiguous", ambiguous}, dropped.Attrs()...)...)
 }
 
 // ResolveTorrent implements newznab.Backend: add-on results already carry

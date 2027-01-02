@@ -66,7 +66,7 @@ const heldCopySQL = `SELECT k.id,k.title_key,k.profile,b.story,k.revision,b.revi
 
 // HeldCopies are those of the keeps.
 func (s *Store) HeldCopies(ctx context.Context, keeps []int64) (out []HeldCopy, err error) {
-	if ok, err := s.applied(ctx, "keep", everHeldStep, renumberStep, lossStep, upgradeStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return nil, err
 	}
 	for part := range slices.Chunk(keeps, 256) {
@@ -201,7 +201,7 @@ func (s *Store) copyRoots(ctx context.Context) (map[core.RatingKey]bool, error) 
 	behind := *s
 	behind.db = store.WorkDB(ctx, s.pool)
 	s = &behind
-	if ok, err := s.applied(ctx, "keep", upgradeStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return out, err
 	}
 	if err := s.each(ctx, ownCopiesSQL, func(rows *sql.Rows) error {

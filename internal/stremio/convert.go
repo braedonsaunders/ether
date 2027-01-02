@@ -104,6 +104,33 @@ type Converted struct {
 	Source           []int
 	SkippedNoHash    int
 	SkippedAmbiguous int
+	Dropped          Dropped
+}
+
+// Dropped counts the streams of an answer that were not used because of what
+// they name.
+type Dropped struct{ OtherTitle, OtherEpisode, Unnamed, NotASeasonPack int }
+
+// Add counts o's streams too.
+func (d *Dropped) Add(o Dropped) {
+	d.OtherTitle += o.OtherTitle
+	d.OtherEpisode += o.OtherEpisode
+	d.Unnamed += o.Unnamed
+	d.NotASeasonPack += o.NotASeasonPack
+}
+
+// Attrs are the counts as log attributes.
+func (d Dropped) Attrs() []any {
+	return []any{"otherTitle", d.OtherTitle, "otherEpisode", d.OtherEpisode, "unnamed", d.Unnamed, "notASeasonPack", d.NotASeasonPack}
+}
+
+// other counts a stream that names another title, or else another episode.
+func (d *Dropped) other(title bool) {
+	if title {
+		d.OtherTitle++
+	} else {
+		d.OtherEpisode++
+	}
 }
 
 // Convert turns an add-on's streams into releases exactly as the Stremio
@@ -111,7 +138,7 @@ type Converted struct {
 func Convert(streams []Stream, req core.SearchRequest, look Lookup, opts ConvertOptions) Converted {
 	var c Converted
 	c.Releases, c.SkippedNoHash, c.SkippedAmbiguous = convertWith(streams, req, look.Packs, convertOptions{
-		lookupID: look.ID, origin: opts.Origin, instance: opts.Instance, season: look.Season, entryEpisode: look.EntryEpisode, specialEpisode: look.SpecialEpisode, sources: &c.Source, downloadsOnly: opts.DownloadsOnly, pluginMetadata: opts.PluginMetadata,
+		lookupID: look.ID, origin: opts.Origin, instance: opts.Instance, season: look.Season, entryEpisode: look.EntryEpisode, specialEpisode: look.SpecialEpisode, sources: &c.Source, dropped: &c.Dropped, downloadsOnly: opts.DownloadsOnly, pluginMetadata: opts.PluginMetadata,
 	})
 	return c
 }

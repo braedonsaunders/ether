@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/perftrace"
@@ -55,6 +56,7 @@ type appAvailabilityEntry struct {
 	// schedule wasn't ready. It is repeated in the same way.
 	channelWait bool
 	guideSeen   uint64
+	keptState
 }
 
 // coldChannelKey carries a *bool that filterLineup sets when it leaves out a
@@ -74,6 +76,8 @@ type appAvailabilityCheck struct {
 	// hurried and taken are guarded by appAvailabilityCache.mu: somebody waits for
 	// it, and a worker has begun it.
 	hurried, taken bool
+	// person says that somebody with a page open has asked for what it works out.
+	person atomic.Bool
 }
 
 type appAvailability struct {
@@ -105,14 +109,45 @@ type appAvailabilityCache struct {
 	// guidesWarmed counts published guide snapshots: the event a selection
 	// waiting on a warming guide is checked again on.
 	guidesWarmed atomic.Uint64
+	bellMu       sync.Mutex
+	bell         *time.Timer // rings for the guides published since it was set
 }
 
-// noteGuideWarmed records that a guide finished warming. A Home selection
+// guideBellAfter is how long a Home waits for the other guides once one of them is ready.
+const guideBellAfter = time.Second
+
+// noteGuideWarmed records that the guide of channel finished warming. A Home selection
 // that was waiting on a guide is checked again on its next read.
-func (s *Service) noteGuideWarmed() {
-	s.appAvailability.guidesWarmed.Add(1)
-	// Home built while this guide was warming reported it as pending.
-	core.HomeWorkSettled()
+func (s *Service) noteGuideWarmed(channel string) {
+	cache := &s.appAvailability
+	cache.guidesWarmed.Add(1)
+	// Home built while this guide was warming reported it as pending. Four channels would
+	// have it built four times: it is told once, when no other guide is being made any more
+	// (here, or in guideFlightDone), and soon in any case.
+	last := !s.othersWarm(channel)
+	cache.bellMu.Lock()
+	if cache.bell == nil {
+		cache.bell = time.AfterFunc(guideBellAfter, s.ringForGuides)
+	}
+	cache.bellMu.Unlock()
+	if last {
+		s.ringForGuides()
+	}
+}
+
+// ringForGuides tells Home of the guides that were published since the last time.
+func (s *Service) ringForGuides() {
+	cache := &s.appAvailability
+	cache.bellMu.Lock()
+	due := cache.bell != nil
+	if due {
+		cache.bell.Stop()
+		cache.bell = nil
+	}
+	cache.bellMu.Unlock()
+	if due {
+		core.HomeWorkSettled()
+	}
 }
 
 // AppAvailability uses the same channel selection as the guide. A bounded
@@ -124,6 +159,12 @@ func (s *Service) AppAvailability(ctx context.Context, u *core.User) (bool, int)
 	return a.visible, a.archiveDays
 }
 
+// AppVisible is the first answer of AppAvailability, and whether it could be read.
+func (s *Service) AppVisible(ctx context.Context, u *core.User) (bool, error) {
+	a, err := s.cachedAppAvailability(ctx, u)
+	return a.visible, err
+}
+
 const homeChannelLimit = 51 // Home snapshot cap of 50 plus continuation probe.
 
 // HomeOnNow rechecks current admission and airings for the bounded selection
@@ -131,10 +172,11 @@ const homeChannelLimit = 51 // Home snapshot cap of 50 plus continuation probe.
 func (s *Service) HomeOnNow(ctx context.Context, u *core.User, now, until time.Time, limit int) ([]Channel, []Programme, error) {
 	snapshot, err := s.homeAvailability(ctx, u)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, homeReadError(ctx, err)
 	}
 	ids := snapshot.homeIDs
-	return s.OnNowForIDs(ctx, u, now, until, ids[:min(max(limit, 0), len(ids))])
+	cs, ps, err := s.OnNowForIDs(ctx, u, now, until, ids[:min(max(limit, 0), len(ids))])
+	return cs, ps, homeReadError(ctx, err)
 }
 
 // HomeOnNowRevision invalidates persisted Home rows when the worker publishes
@@ -148,7 +190,11 @@ func (s *Service) LiveHomeRevision(ctx context.Context, u *core.User) string {
 	snapshot := s.appAvailabilityFor(ctx, u)
 	ids, _ := s.favoriteHomeIDs(ctx, u)
 	sums := sha256.Sum256([]byte(strings.Join(ids, "\x00")))
-	return snapshot.liveRowsRevision + hex.EncodeToString(sums[:])
+	revision := snapshot.liveRowsRevision + hex.EncodeToString(sums[:])
+	if len(snapshot.liveRows[core.LiveHomeForYou]) < homeChannelLimit {
+		revision += snapshot.homeRevision // the row is filled with what is on now
+	}
+	return revision
 }
 
 func (s *Service) appAvailabilityFor(ctx context.Context, u *core.User) appAvailability {
@@ -173,6 +219,7 @@ func (s *Service) homeAvailability(ctx context.Context, u *core.User) (appAvaila
 		}
 	}
 	if errors.Is(err, core.ErrPreparing) || err == nil && value.homePending() {
+		s.missGuides()
 		core.ReportHomeWorkPending(ctx)
 		return value, nil
 	}
@@ -240,12 +287,41 @@ func (s *Service) WaitForAppAvailability(ctx context.Context, u *core.User) erro
 	}
 }
 
+// AwaitHomeSelection waits for the check that says which live rows u gets on the Home of
+// the app of ctx, while none has said so yet. A page that is built meanwhile would be
+// built again as soon as it is known. It doesn't wait for a guide that is still warming.
+func (s *Service) AwaitHomeSelection(ctx context.Context, u *core.User) {
+	if u == nil {
+		return
+	}
+	value, check, err := s.readAppAvailability(ctx, u, availabilityAudience(ctx, u))
+	if err != nil || check == nil || !value.homePending() {
+		return
+	}
+	select {
+	case <-check.done:
+	case <-ctx.Done():
+	case <-s.appAvailabilityDone:
+	}
+}
+
 // homePrepareRetry is how often PrepareHome looks whether a guide that was still
 // warming is ready.
 const homePrepareRetry = time.Second
 
 // preparedAheadKey marks a question that nobody with a page open asks.
 type preparedAheadKey struct{}
+
+// aheadCheckKey carries the check that such a question has begun, to the guides it needs.
+type aheadCheckKey struct{}
+
+// nobodyThere reports whether a guide is asked for ahead, and nobody has come meanwhile.
+func nobodyThere(ctx context.Context) bool {
+	if check, ok := ctx.Value(aheadCheckKey{}).(*appAvailabilityCheck); ok {
+		return !check.person.Load()
+	}
+	return ctx.Value(preparedAheadKey{}) != nil
+}
 
 // PrepareHome works out which channels u gets on the Home of the app of ctx, so
 // that the first page after a start finds them: it does not wait for them, and
@@ -275,7 +351,12 @@ func (s *Service) readAppAvailability(ctx context.Context, u *core.User, key app
 	cache := &s.appAvailability
 	cache.mu.Lock()
 	entry := cache.entries[key]
+	first := entry == nil || !entry.keptRead
 	cache.mu.Unlock()
+	var kept *keptShortlist
+	if first && err == nil {
+		kept = s.loadShortlist(ctx, key)
+	}
 	var last *liveOffer
 	if entry == nil && err == nil {
 		// Without the saved answer the viewer gets the one without a memory.
@@ -288,12 +369,21 @@ func (s *Service) readAppAvailability(ctx context.Context, u *core.User, key app
 		if entry != nil {
 			last = entry.offer
 		}
-		return pendingAvailability(u, last), nil, err
+		return s.pendingAvailability(u, last), nil, err
 	}
 	value, check, err := s.readAppAvailabilityLocked(u, key, inputs.revision, last, func(work appAvailabilityWork) {
 		cache.enqueueLocked(func() { s.runAvailabilityCheck(ctx, work, nil) })
 	})
+	if entry := cache.entries[key]; first && entry != nil {
+		if !entry.keptRead && kept != nil {
+			entry.kept = kept
+			kept.fill(&entry.availability)
+			value = entry.availability
+		}
+		entry.keptRead = true
+	}
 	if ahead := ctx.Value(preparedAheadKey{}) != nil; check != nil && !ahead && value.homePending() {
+		check.person.Store(true)
 		s.hurryLocked(ctx, appAvailabilityWork{key, cache.entries[key], check, *u})
 	}
 	return value, check, err
@@ -351,7 +441,7 @@ func (s *Service) readAppAvailabilityLocked(u *core.User, key appAudience, revis
 		if entry != nil {
 			last = entry.offer
 		}
-		pending := pendingAvailability(u, last)
+		pending := s.pendingAvailability(u, last)
 		if entry != nil {
 			// The revision moves with every change to a title anywhere. The last
 			// selection stays until the new one is there: whoever reads its channels
@@ -374,7 +464,11 @@ func (s *Service) readAppAvailabilityLocked(u *core.User, key appAudience, revis
 				return pending, nil, core.ErrPreparing
 			}
 		}
-		entry = &appAvailabilityEntry{revision: revision, offer: last, availability: pending}
+		var state keptState
+		if entry != nil {
+			state = entry.keptState
+		}
+		entry = &appAvailabilityEntry{revision: revision, offer: last, availability: pending, keptState: state}
 	}
 	// A selection waiting on a warming guide is checked again when a guide
 	// is published, never on every read: each check that lands moves the
@@ -458,6 +552,9 @@ func (s *Service) updateAppAvailability(requester context.Context, key appAudien
 	if batch != nil {
 		ctx = context.WithValue(ctx, appAvailabilityBatchKey{}, batch)
 	}
+	if requester.Value(preparedAheadKey{}) != nil {
+		ctx = context.WithValue(ctx, aheadCheckKey{}, check)
+	}
 	started := time.Now()
 	var stages []any
 	stage := func(name string) {
@@ -483,7 +580,7 @@ func (s *Service) updateAppAvailability(requester context.Context, key appAudien
 	var channels []Channel
 	var coldChannel bool
 	if err == nil && !policy.Disabled {
-		channels, err = s.AllowedChannels(context.WithValue(ctx, coldChannelKey{}, &coldChannel), u)
+		channels, err = s.AllowedChannels(context.WithValue(frontend.WithProviderAirings(ctx), coldChannelKey{}, &coldChannel), u)
 	}
 	stage("channels_allowed")
 	var visible bool
@@ -491,6 +588,11 @@ func (s *Service) updateAppAvailability(requester context.Context, key appAudien
 	if err == nil {
 		visible, offer, err = s.nextOffer(ctx, key.app, u, policy, entry.offer, entry.availability.visible, len(channels) > 0 || len(homeIDs) > 0, coldChannel)
 	}
+	// The app and saved links remain available even with no listed slots.
+	if err == nil {
+		err = s.wakeSlots(ctx, u, channels)
+	}
+	channels = slices.DeleteFunc(channels, func(c Channel) bool { return !s.eventListed(ctx, c) })
 	stage("offer")
 	var liveRows map[string][]homeAiring
 	var liveHistory bool
@@ -535,6 +637,12 @@ func (s *Service) updateAppAvailability(requester context.Context, key appAudien
 			core.HomeWorkSettled()
 		}
 	}()
+	var keepList *keptShortlist
+	defer func() {
+		if keepList != nil {
+			s.keepShortlist(ctx, key, *keepList)
+		}
+	}()
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	published := entry.availability
@@ -564,6 +672,18 @@ func (s *Service) updateAppAvailability(requester context.Context, key appAudien
 				entry.availability.homeRevision = hex.EncodeToString(sum[:])
 			}
 			entry.availability.visible = true
+		}
+	}
+	switch {
+	case err != nil || !homeReady:
+	case partial && !keep && entry.kept != nil:
+		// What a cold guide leaves out may be in the list from before the start.
+		entry.kept.fill(&entry.availability)
+	case !partial:
+		entry.kept, entry.keptRead = nil, true
+		if s.o.Offers != nil && time.Since(entry.keptAt) >= shortlistKeptEvery {
+			list := shortlistOf(entry.availability)
+			keepList, entry.keptAt = &list, time.Now()
 		}
 	}
 	entry.guideWait = partial

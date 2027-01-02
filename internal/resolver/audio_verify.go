@@ -118,7 +118,7 @@ func capUnverifiedAudioCandidates(
 	trace *Trace,
 ) ([]candidate, bool) {
 	alreadyProbed := 0
-	if exclusions.IsFailover() {
+	if !exclusions.Empty() {
 		for _, rel := range results {
 			rel = withTarget(rel, sreq)
 			if exclusions.ID(rel.ID) != core.ReleaseAlreadyTried {

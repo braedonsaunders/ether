@@ -19,6 +19,18 @@ func TestWideCardArtworkIdentity(t *testing.T) {
 		}
 	}
 
+	// The version of the owner's design makes another image of the same base.
+	base := Image{Kind: ImageBackdrop, Path: "backdrop:source", Tag: "v1", WideVersion: "a1"}
+	designed := WideCardArtwork(base)
+	got, ok, err := UnwrapWideCardArtwork(Image{Kind: designed.Kind, Path: designed.Path, Tag: designed.Tag})
+	if err != nil || !ok || !SameImage(base, got) || got.WideVersion != "a1" {
+		t.Fatalf("unwrap design: got=%+v ok=%v err=%v", got, ok, err)
+	}
+	base.WideVersion = "b2"
+	if other := WideCardArtwork(base); other.Tag == designed.Tag {
+		t.Fatalf("a changed design kept the tag %q", other.Tag)
+	}
+
 	// Non-backdrop/thumb, empty path, and ranked artwork are no-ops.
 	poster := Image{Kind: ImagePoster, Path: "poster:1", Tag: "v1"}
 	if got := WideCardArtwork(poster); got != poster {
@@ -45,6 +57,8 @@ func TestWideCardArtworkIdentity(t *testing.T) {
 		{Kind: ImageBackdrop, Path: "widecard-v1:widecard-v1:x", Tag: "widecard-v1:widecard-v1:x"},
 		{Kind: ImageBackdrop, Path: "widecard-v1:ranked-v1:1:wide:x", Tag: "widecard-v1:ranked-v1:1:wide:x"},
 		{Kind: ImageBackdrop, Path: "widecard-v1:x", Tag: "v1"},
+		{Kind: ImageBackdrop, Path: "widecard-v1:design-a1", Tag: "widecard-v1:design-a1"},
+		{Kind: ImageBackdrop, Path: "widecard-v1:design-a1:x", Tag: "widecard-v1:design-b2:x"},
 		{Kind: ImagePoster, Path: "widecard-v1:x", Tag: "widecard-v1:x"},
 	} {
 		if _, _, err := UnwrapWideCardArtwork(bad); err == nil {

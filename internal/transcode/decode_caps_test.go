@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -73,8 +74,8 @@ func TestDecodeCapabilityGraphs(t *testing.T) {
 }
 
 // Cold/warm admission and bounded waiting are coupled:
-// the first HDR run must neither stall nor assume support, and a later run may
-// use only the exact device/profile/chroma result, including after a restart.
+// the first HDR run must not stall and tries the card, and a later run uses the
+// exact device/profile/chroma result, including after a restart.
 func TestDecodeToneMapAdmission(t *testing.T) {
 	for _, tc := range []struct{ accel, hw string }{{AccelVideoToolbox, "videotoolbox"}, {AccelNVENC, "cuda"}, {AccelQSV, "qsv"}} {
 		for _, dv := range []int{0, 5, 7, 8} {
@@ -93,9 +94,8 @@ func TestDecodeToneMapAdmission(t *testing.T) {
 				c := newDecodeProbeCache(main10ProbeRunner(nil), "ffmpeg", "ffprobe", t.TempDir(), map[string]bool{"libx265": true})
 				defer c.close()
 				s.Features.decode = c
-				// Before the demand budget, identical lab facts choose software decode.
-				if s.canGPUDecode() {
-					t.Fatal("cold cache admitted unverified decode")
+				if !s.canGPUDecode() {
+					t.Fatal("a format that nobody has tested is not tried on the card")
 				}
 				args := buildArgs(s)
 				mustContain(t, args, "-hwaccel "+tc.hw, "-c:v h264_"+tc.accel, "tonemapx=", "scale=1280:720")
@@ -146,7 +146,7 @@ func TestDecodeToneMapAdmission(t *testing.T) {
 		close(release)
 		select {
 		case <-done:
-		case <-time.After(time.Second):
+		case <-time.After(10 * time.Second):
 			t.Fatal("probe did not finish")
 		}
 		if !c.supports(hw, info.Video()) {
@@ -161,6 +161,93 @@ func waitDecodeProbe(c *decodeProbeCache, key decodeKey) {
 	c.mu.Unlock()
 	if done != nil {
 		<-done
+	}
+}
+
+func TestHardwareStatusKeepsExpiredFailureAfterRestart(t *testing.T) {
+	db := store.OpenTest(t)
+	hw := core.HWAccel{Name: AccelQSV}
+	cache := newDecodeProbeCache(nil, "", "", "", nil)
+	t.Cleanup(cache.close)
+	cache.db, cache.build, cache.deviceIdentity, cache.nonblocking = db, "build", "device", true
+	cache.buildOnce.Do(func() {})
+	now := time.Date(2026, time.December, 28, 18, 0, 0, 0, time.UTC)
+	cache.now = func() time.Time { return now }
+	video := core.StreamInfo{Codec: "hevc", Profile: "main 10", PixelFormat: "yuv420p10le", BitDepth: 10, Height: 2160, ColorTransfer: "smpte2084"}
+	const reason = decodeFailurePrefix + "driver rejected the test sample"
+	key := cache.key(hw, &video)
+	cache.saveResult(key, false, reason, capabilityRetry{at: now.Add(-time.Hour), attempts: 2})
+	cache.loadStoredHardwareVerdicts(context.Background(), hw)
+	build, device, verdicts := cache.snapshotForHardwareCache()
+	restored := newDecodeProbeCache(nil, "", "", "", nil)
+	t.Cleanup(restored.close)
+	restored.now, restored.nonblocking = cache.now, true
+	restored.restoreHardwareCache(cachedHardwareDevice{DecodeBuild: build, DecodeIdentity: device, Decode: verdicts})
+	m := &Manager{}
+	for _, c := range []*decodeProbeCache{cache, restored} {
+		m.state.Store(&hardwareState{hw: hw, feat: features{decode: c}})
+		statuses := m.HardwareVerdicts()
+		i := slices.IndexFunc(statuses, func(v HardwareVerdict) bool { return v.Reason == reason })
+		if i < 0 {
+			t.Fatalf("status hid the last failed test after restart: %+v", statuses)
+		}
+		v := statuses[i]
+		if v.Supported || v.Variant != "2160p:hdr" || v.CheckedAt == nil || !v.CheckedAt.Equal(now.Add(-time.Hour-2*time.Minute)) {
+			t.Fatalf("stored verdict should identify the test and when it failed: %+v", v)
+		}
+	}
+	cache.mu.Lock()
+	started := cache.enqueueLocked(key, true)
+	cache.probes[key] = func(context.Context) (bool, string) { return true, "new sample passed" }
+	cache.mu.Unlock()
+	if !started {
+		t.Fatal("could not queue the new capability check")
+	}
+	waitDecodeProbe(cache, key)
+	m.state.Store(&hardwareState{hw: hw, feat: features{decode: cache}})
+	statuses := m.HardwareVerdicts()
+	if slices.ContainsFunc(statuses, func(v HardwareVerdict) bool { return v.Reason == reason }) ||
+		!slices.ContainsFunc(statuses, func(v HardwareVerdict) bool { return v.Supported && v.Reason == "new sample passed" }) {
+		t.Fatalf("new check did not replace the expired verdict: %+v", statuses)
+	}
+}
+
+func TestExpiredHardwareFailuresDoNotChangeFirstPlayback(t *testing.T) {
+	db := store.OpenTest(t)
+	now := time.Unix(1000, 0)
+	hw := core.HWAccel{Name: AccelQSV, Device: "/dev/dri/renderD128", Encoders: []string{"h264_qsv"}}
+	info := mustParse(t, "mkv_hevc_hdr10.json")
+	opts := allow()
+	opts.MaxHeight = 720
+	decision := Decide(info, plexWeb, opts, Policy{})
+	cache := newDecodeProbeCache(nil, "", "", "", nil)
+	t.Cleanup(cache.close)
+	cache.db, cache.build, cache.deviceIdentity, cache.nonblocking = db, "build", "device", true
+	cache.buildOnce.Do(func() {})
+	cache.now = func() time.Time { return now }
+	f := qsvHDRTestFeatures(&qsvToneMapCache{cache})
+	f.decode = cache
+	st := &hardwareState{hw: hw, feat: f}
+	plan := func() (string, qsvToneMapMethod, []string) {
+		route, _ := liveDecodeAdmission(st, info.Video())
+		tone := qsvToneMethodAt(f, hw, false, info.Video().Height)
+		spec := baseSpec(info, decision)
+		spec.Accel, spec.Features = hw, f
+		return route, tone, buildArgs(spec)
+	}
+	wantRoute, wantTone, wantArgs := plan()
+	if wantRoute != AccelQSV || wantTone != qsvToneMapOpenCL || !strings.Contains(strings.Join(wantArgs, " "), "-c:v h264_qsv") {
+		t.Fatalf("fixture did not choose hardware decoding, tone mapping and encoding: %s/%s %v", wantRoute, wantTone, wantArgs)
+	}
+	key, _ := sourceQSVToneMapKey(hw, f)
+	key.height = capabilitySampleHeight(info.Video().Height)
+	retry := capabilityRetry{at: now.Add(-time.Minute), attempts: 1}
+	cache.saveResult(key.capabilityKey(), false, noToneMethod+": driver rejected the test sample", retry)
+	cache.saveResult(cache.key(hw, info.Video()), false, decodeFailurePrefix+noDecoder+"test rejected", retry)
+	cache.loadStoredHardwareVerdicts(t.Context(), hw)
+	gotRoute, gotTone, gotArgs := plan()
+	if gotRoute != wantRoute || gotTone != wantTone || !slices.Equal(gotArgs, wantArgs) {
+		t.Fatalf("expired tests changed first playback: decode %q -> %q, tone map %q -> %q, command changed=%v", wantRoute, gotRoute, wantTone, gotTone, !slices.Equal(gotArgs, wantArgs))
 	}
 }
 
@@ -383,8 +470,7 @@ func TestCompleteDecodeKey(t *testing.T) {
 
 // #1742: a 4K HEVC Main10 file whose stored facts came from Radarr (no profile,
 // no pixel format) decodes on the GPU once the GPU has passed the Main10 decode
-// probe. A refusal at runtime keeps that file on software decode without
-// withdrawing the Main10 verdict every other file relies on.
+// probe.
 func TestIndexedSourceUsesStoredDecodeCapability(t *testing.T) {
 	hw := core.HWAccel{Name: AccelVAAPI, Device: "/dev/dri/renderD128", Encoders: []string{"h264_vaapi"}}
 	cache := newDecodeProbeCache(nil, "ffmpeg", "ffprobe", t.TempDir(), nil)
@@ -400,31 +486,6 @@ func TestIndexedSourceUsesStoredDecodeCapability(t *testing.T) {
 	s.Features.decode = cache
 	if !s.canGPUDecode() {
 		t.Fatal("indexed HEVC Main10 source was refused GPU decode")
-	}
-
-	m := &Manager{}
-	m.rememberUnsupportedSource(s, "local-file:7")
-	if !cache.supports(hw, &main10DecodeSample) || !s.canGPUDecode() {
-		t.Fatal("a refusal of an assumed-chroma source withdrew the shared Main10 verdict")
-	}
-	if _, ok := m.softwareDecodeReleases.Load("local-file:7"); !ok {
-		t.Fatal("the refused release was not kept on software decode")
-	}
-	spec := s
-	m.guardDecode(&spec, "local-file:7")
-	if !spec.SoftwareDecode {
-		t.Fatal("next session of the refused release still tries hardware decode")
-	}
-
-	// An ffprobed source with known chroma still records the format verdict.
-	probed := runSpec{Accel: hw, Info: core.MediaInfo{Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", Profile: "Main 10", PixelFormat: "yuv420p10le", BitDepth: 10}}}}
-	probed.Features.decode = cache
-	m.rememberUnsupportedSource(probed, "local-file:8")
-	if cache.supports(hw, &main10DecodeSample) {
-		t.Fatal("a refusal of a fully probed source was not remembered for its format")
-	}
-	if _, ok := m.softwareDecodeReleases.Load("local-file:8"); ok {
-		t.Fatal("a format-level refusal was also pinned to the release")
 	}
 }
 

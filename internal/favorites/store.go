@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -61,6 +62,12 @@ type Options struct {
 	TitleRole func(context.Context, core.RatingKey) string
 	Now       func() time.Time
 	Marked    core.TransactionalMarkedPlaylists
+	// Waiting keeps the changes of single favorites while something else holds the
+	// database's only writer. Nil has each wait for it.
+	Waiting core.WaitingLists
+	// OwnerChannels are the channels that the owner marked, in every app, as far as a viewer
+	// may see them. They are the list of whoever has made no change (ChannelList).
+	OwnerChannels func(context.Context, *core.User) ([]string, error)
 }
 type Service struct {
 	o   Options
@@ -84,7 +91,11 @@ func New(o Options) (*Service, error) {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	return &Service{o: o}, nil
+	s := &Service{o: o}
+	if o.Waiting != nil {
+		o.Waiting.KeepList(core.FavoritesList, s.store)
+	}
+	return s, nil
 }
 
 // preloadTitles batches the title reads Allowed is about to make for ids.
@@ -147,8 +158,56 @@ func (s *Service) authorize(ctx context.Context, viewer *core.User, subject Subj
 
 // Set changes one favorite; repeated identical writes emit no event.
 func (s *Service) Set(ctx context.Context, viewer *core.User, subject Subject, on bool) (bool, error) {
-	changed, err := s.SetMany(ctx, viewer, []Subject{subject}, on)
-	return len(changed) != 0, err
+	if s.o.Waiting == nil {
+		changed, err := s.SetMany(ctx, viewer, []Subject{subject}, on)
+		return len(changed) != 0, err
+	}
+	if !valid(subject) {
+		return false, ErrForbidden
+	}
+	subject = canonicalSubject(subject)
+	if err := s.authorize(ctx, viewer, subject); err != nil {
+		return false, err
+	}
+	was, err := s.hasMembership(ctx, viewer.ID, subject)
+	if err != nil {
+		return false, err
+	}
+	role := ""
+	if subject.Kind == KindChannel {
+		var marks []string
+		if role, marks, err = s.marksNote(ctx, viewer); err != nil {
+			return false, err
+		}
+		if _, waits := s.waiting(viewer.ID)[waitingName(subject)]; !waits {
+			was = was || slices.Contains(marks, subject.ID)
+		}
+	} else if on {
+		role = roleOf(ctx, s.o, subject)
+	}
+	if err := s.o.Waiting.ChangeList(ctx, viewer.ID, core.FavoritesList, core.ListChange{Subject: waitingName(subject), On: on, At: s.o.Now().UTC(), Note: role}); err != nil {
+		return false, err
+	}
+	reqmemo.ForgetPrefix(ctx, updatedAtMemoPrefix)
+	s.gen.Add(1)
+	if was == on {
+		return false, nil
+	}
+	s.o.Changed(ctx, viewer.ID, subject)
+	return true, nil
+}
+
+// store is Set's part in the database, now or once the writer is free.
+func (s *Service) store(ctx context.Context, tx *sql.Tx, viewerID int64, change core.ListChange) error {
+	subject, ok := subjectOf(change.Subject)
+	if !ok {
+		return nil
+	}
+	if err := store.LockKey(ctx, store.DialectOf(s.o.DB), tx, fmt.Sprintf("favorites:viewer:%d", viewerID)); err != nil {
+		return err
+	}
+	_, _, err := s.setTx(ctx, tx, viewerID, []Subject{subject}, change.On, map[Subject]string{subject: change.Note}, change.At, 0, false)
+	return err
 }
 
 // SetMany validates the entire request before changing any favorite and commits
@@ -181,10 +240,18 @@ func (s *Service) setManyPlaylist(ctx context.Context, viewer *core.User, subjec
 	if len(unique) == 0 {
 		return nil, nil
 	}
+	if err := s.storeWaiting(ctx, viewer.ID); err != nil {
+		return nil, err
+	}
 	// Roles are read before the transaction: a stored-metadata read per subject.
 	roles := make(map[Subject]string, len(unique))
-	if on {
-		for _, subject := range unique {
+	var err error
+	for _, subject := range unique {
+		if subject.Kind == KindChannel {
+			if roles[subject], _, err = s.marksNote(ctx, viewer); err != nil {
+				return nil, err
+			}
+		} else if on {
 			roles[subject] = roleOf(ctx, s.o, subject)
 		}
 	}
@@ -205,74 +272,9 @@ func (s *Service) setManyPlaylist(ctx context.Context, viewer *core.User, subjec
 			return nil, core.ErrNotFound
 		}
 	}
-	var disabled int
-	err = tx.QueryRowContext(ctx, `SELECT disabled FROM favorites_mirror WHERE viewer_id=?`, viewer.ID).Scan(&disabled)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = nil
-	}
+	changed, roleRepaired, err := s.setTx(ctx, tx, viewer.ID, unique, on, roles, s.o.Now(), maxItems, requireAll)
 	if err != nil {
 		return nil, err
-	}
-	if on && disabled == 0 {
-		for _, subject := range unique {
-			if subject.Kind == KindTitle {
-				if _, err := s.o.Marked.EnsureMarkedPlaylistTx(ctx, tx, viewer.ID, "favorites", "Favorites"); err != nil {
-					return nil, err
-				}
-				break
-			}
-		}
-	}
-	var count int
-	if on && maxItems > 0 {
-		err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM favorites_items WHERE viewer_id=? AND kind=?`, viewer.ID, string(KindTitle)).Scan(&count)
-		if err != nil {
-			return nil, err
-		}
-	}
-	changed := make([]Subject, 0, len(unique))
-	revised := make(map[Kind]bool)
-	roleRepaired := false
-	for _, subject := range unique {
-		var result sql.Result
-		if on {
-			result, err = tx.ExecContext(ctx, `INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at,sort_order,role) VALUES(?,?,?,?,COALESCE((SELECT MIN(sort_order)-1 FROM favorites_items WHERE viewer_id=? AND kind=?),0),?) ON CONFLICT(viewer_id,kind,subject_id) DO NOTHING`, viewer.ID, string(subject.Kind), subject.ID, s.o.Now().UnixNano(), viewer.ID, string(subject.Kind), roles[subject])
-		} else {
-			result, err = tx.ExecContext(ctx, `DELETE FROM favorites_items WHERE viewer_id=? AND kind=? AND subject_id=?`, viewer.ID, string(subject.Kind), subject.ID)
-		}
-		if err != nil {
-			return nil, err
-		}
-		n, err := result.RowsAffected()
-		if err != nil {
-			return nil, err
-		}
-		if n == 0 && requireAll {
-			return nil, core.ErrNotFound
-		}
-		if n > 0 {
-			changed = append(changed, subject)
-			revised[subject.Kind] = true
-		} else if on && roles[subject] != "" {
-			res, err := tx.ExecContext(ctx, `UPDATE favorites_items SET role=?
-				WHERE viewer_id=? AND kind='title' AND subject_id=? AND role=''`, roles[subject], viewer.ID, subject.ID)
-			if err != nil {
-				return nil, err
-			}
-			n, err := res.RowsAffected()
-			if err != nil {
-				return nil, err
-			}
-			roleRepaired = roleRepaired || n > 0
-		}
-	}
-	if on && maxItems > 0 && len(changed) > 0 && count+len(changed) > maxItems {
-		return nil, core.ErrPlaylistTooLarge
-	}
-	for kind := range revised {
-		if err := advanceRevision(ctx, tx, viewer.ID, kind, s.o.Now()); err != nil {
-			return nil, err
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -285,6 +287,86 @@ func (s *Service) setManyPlaylist(ctx context.Context, viewer *core.User, subjec
 	}
 	return changed, nil
 }
+
+// setTx changes favorites in tx, which has the viewer's lock.
+func (s *Service) setTx(ctx context.Context, tx *sql.Tx, viewerID int64, unique []Subject, on bool, roles map[Subject]string, now time.Time, maxItems int, requireAll bool) (changed []Subject, roleRepaired bool, err error) {
+	var disabled int
+	err = tx.QueryRowContext(ctx, `SELECT disabled FROM favorites_mirror WHERE viewer_id=?`, viewerID).Scan(&disabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if on && disabled == 0 {
+		for _, subject := range unique {
+			if subject.Kind == KindTitle {
+				if _, err := s.o.Marked.EnsureMarkedPlaylistTx(ctx, tx, viewerID, "favorites", "Favorites"); err != nil {
+					return nil, false, err
+				}
+				break
+			}
+		}
+	}
+	var count int
+	if on && maxItems > 0 {
+		err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM favorites_items WHERE viewer_id=? AND kind=?`, viewerID, string(KindTitle)).Scan(&count)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	changed = make([]Subject, 0, len(unique))
+	revised := make(map[Kind]bool)
+	for _, subject := range unique {
+		if subject.Kind == KindChannel {
+			if err := adoptMarks(ctx, tx, viewerID, roles[subject], now); err != nil {
+				return nil, false, err
+			}
+			delete(roles, subject)
+		}
+		var result sql.Result
+		if on {
+			result, err = tx.ExecContext(ctx, `INSERT INTO favorites_items(viewer_id,kind,subject_id,added_at,sort_order,role) VALUES(?,?,?,?,COALESCE((SELECT MIN(sort_order)-1 FROM favorites_items WHERE viewer_id=? AND kind=?),0),?) ON CONFLICT(viewer_id,kind,subject_id) DO NOTHING`, viewerID, string(subject.Kind), subject.ID, now.UnixNano(), viewerID, string(subject.Kind), roles[subject])
+		} else {
+			result, err = tx.ExecContext(ctx, `DELETE FROM favorites_items WHERE viewer_id=? AND kind=? AND subject_id=?`, viewerID, string(subject.Kind), subject.ID)
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return nil, false, err
+		}
+		if n == 0 && requireAll {
+			return nil, false, core.ErrNotFound
+		}
+		if n > 0 {
+			changed = append(changed, subject)
+			revised[subject.Kind] = true
+		} else if on && roles[subject] != "" {
+			res, err := tx.ExecContext(ctx, `UPDATE favorites_items SET role=?
+				WHERE viewer_id=? AND kind='title' AND subject_id=? AND role=''`, roles[subject], viewerID, subject.ID)
+			if err != nil {
+				return nil, false, err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return nil, false, err
+			}
+			roleRepaired = roleRepaired || n > 0
+		}
+	}
+	if on && maxItems > 0 && len(changed) > 0 && count+len(changed) > maxItems {
+		return nil, false, core.ErrPlaylistTooLarge
+	}
+	for kind := range revised {
+		if err := advanceRevision(ctx, tx, viewerID, kind, now); err != nil {
+			return nil, false, err
+		}
+	}
+	return changed, roleRepaired, nil
+}
+
 func (s *Service) Has(ctx context.Context, viewer *core.User, subject Subject) (bool, error) {
 	if !valid(subject) {
 		return false, ErrForbidden
@@ -303,6 +385,9 @@ func (s *Service) HasAdmittedTitle(ctx context.Context, viewerID int64, key core
 }
 
 func (s *Service) hasMembership(ctx context.Context, viewerID int64, subject Subject) (bool, error) {
+	if change, ok := s.waiting(viewerID)[waitingName(subject)]; ok {
+		return change.On, nil
+	}
 	var n int
 	err := s.o.DB.QueryRowContext(ctx, `SELECT 1 FROM favorites_items WHERE viewer_id=? AND kind=? AND subject_id=?`, viewerID, string(subject.Kind), subject.ID).Scan(&n)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -323,7 +408,12 @@ func (s *Service) TitleKeysPage(ctx context.Context, viewer *core.User, offset, 
 	if viewer == nil || viewer.ID <= 0 || offset < 0 || limit <= 0 {
 		return nil, false, ErrForbidden
 	}
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT subject_id FROM favorites_items WHERE viewer_id=? AND kind=? ORDER BY subject_id LIMIT ? OFFSET ?`, viewer.ID, string(KindTitle), limit+1, offset)
+	waiting := s.waiting(viewer.ID)
+	read, from := limit+1, offset
+	if len(waiting) > 0 {
+		read, from = math.MaxInt32, 0 // the window is cut from the whole list
+	}
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT subject_id FROM favorites_items WHERE viewer_id=? AND kind=? ORDER BY subject_id LIMIT ? OFFSET ?`, viewer.ID, string(KindTitle), read, from)
 	if err != nil {
 		return nil, false, err
 	}
@@ -342,6 +432,21 @@ func (s *Service) TitleKeysPage(ctx context.Context, viewer *core.User, offset, 
 	}
 	if err := rows.Err(); err != nil {
 		return nil, false, err
+	}
+	if len(waiting) > 0 {
+		out = slices.DeleteFunc(out, func(key core.RatingKey) bool {
+			_, waits := waiting[waitingName(Subject{KindTitle, key.String()})]
+			return waits
+		})
+		for name, change := range waiting {
+			if subject, ok := subjectOf(name); ok && subject.Kind == KindTitle && change.On {
+				if key, err := core.ParseRatingKey(subject.ID); err == nil {
+					out = append(out, key)
+				}
+			}
+		}
+		slices.SortFunc(out, func(a, b core.RatingKey) int { return strings.Compare(a.String(), b.String()) })
+		out = out[min(offset, len(out)):]
 	}
 	if len(out) > limit {
 		return out[:limit], false, nil
@@ -382,6 +487,8 @@ func (s *Service) HasTitles(ctx context.Context, viewer *core.User, keys []core.
 			}
 		}
 	}
+	waiting := s.waiting(viewer.ID)
+	defer s.addWaitingTitles(waiting, keys, out)
 	for start := 0; start < len(keys); start += 400 {
 		chunk := keys[start:min(start+400, len(keys))]
 		args := make([]any, 0, len(chunk)+2)
@@ -426,6 +533,7 @@ func (s *Service) List(ctx context.Context, viewer *core.User, kind Kind, limit 
 	if err != nil || active == nil || active.ID != viewer.ID {
 		return nil, ErrForbidden
 	}
+	waiting := s.waiting(viewer.ID)
 	rows, err := s.o.DB.QueryContext(ctx, `SELECT subject_id,added_at FROM favorites_items WHERE viewer_id=? AND kind=? ORDER BY sort_order ASC,added_at DESC,subject_id ASC`, viewer.ID, string(kind))
 	if err != nil {
 		return nil, err
@@ -445,6 +553,7 @@ func (s *Service) List(ctx context.Context, viewer *core.User, kind Kind, limit 
 	if err != nil {
 		return nil, err
 	}
+	candidates = withWaiting(waiting, kind, candidates)
 	allowed := s.o.Allowed
 	if kind == KindTitle && s.o.AllowedTitles != nil {
 		keys := make([]core.RatingKey, 0, len(candidates))
@@ -490,6 +599,9 @@ func (s *Service) removeTitleAt(ctx context.Context, viewer *core.User, expected
 	active, err := s.o.Active(ctx, viewer.ID)
 	if err != nil || active == nil || active.ID != viewer.ID {
 		return ErrForbidden
+	}
+	if err := s.storeWaiting(ctx, viewer.ID); err != nil {
+		return err
 	}
 	read := func(query func(context.Context, string, ...any) (*sql.Rows, error)) ([]string, error) {
 		rows, err := query(ctx, `SELECT subject_id FROM favorites_items WHERE viewer_id=? AND kind=? ORDER BY sort_order ASC,added_at DESC,subject_id ASC`, viewer.ID, string(KindTitle))
@@ -610,6 +722,9 @@ func (s *Service) setMirror(ctx context.Context, viewer *core.User, enabled bool
 	if err != nil || active == nil || active.ID != viewer.ID {
 		return ErrForbidden
 	}
+	if err := s.storeWaiting(ctx, viewer.ID); err != nil {
+		return err
+	}
 	tx, err := s.o.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -668,6 +783,9 @@ func (s *Service) moveTitle(ctx context.Context, viewer *core.User, expected cor
 	active, err := s.o.Active(ctx, viewer.ID)
 	if err != nil || active == nil || active.ID != viewer.ID {
 		return ErrForbidden
+	}
+	if err := s.storeWaiting(ctx, viewer.ID); err != nil {
+		return err
 	}
 	read := func(query func(context.Context, string, ...any) (*sql.Rows, error)) ([]string, error) {
 		rows, err := query(ctx, `SELECT subject_id FROM favorites_items WHERE viewer_id=? AND kind=? ORDER BY sort_order ASC,added_at DESC,subject_id ASC`, viewer.ID, string(KindTitle))
@@ -762,6 +880,20 @@ func (s *Service) moveTitle(ctx context.Context, viewer *core.User, expected cor
 // It is read once per read request: every projection of the Favorites
 // playlist on a page asks for it.
 func (s *Service) UpdatedAt(ctx context.Context, viewerID int64) (time.Time, error) {
+	var latest time.Time
+	for name, change := range s.waiting(viewerID) {
+		if subject, ok := subjectOf(name); ok && subject.Kind == KindTitle && change.At.After(latest) {
+			latest = change.At
+		}
+	}
+	stored, err := s.storedUpdatedAt(ctx, viewerID)
+	if stored.After(latest) {
+		latest = stored
+	}
+	return latest, err
+}
+
+func (s *Service) storedUpdatedAt(ctx context.Context, viewerID int64) (time.Time, error) {
 	return reqmemo.Do(ctx, fmt.Sprintf("%s%p:%d", updatedAtMemoPrefix, s, viewerID), func() (time.Time, error) {
 		var at int64
 		err := s.o.DB.QueryRowContext(ctx, `SELECT updated_at FROM favorites_mirror WHERE viewer_id=?`, viewerID).Scan(&at)

@@ -90,6 +90,7 @@ func referenceEpisodeSeriesYear(name string, parsedYear int) int {
 	consider(reRussianSeasonSuffix.FindStringIndex(spaced))
 	consider(reRussianEpisode.FindStringIndex(spaced))
 	consider(reRussianEpisodeSuffix.FindStringIndex(spaced))
+	consider(reRussianCount.FindStringIndex(spaced))
 	if cut < 0 {
 		return parsedYear
 	}

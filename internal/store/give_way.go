@@ -118,12 +118,13 @@ func LongRead(ctx context.Context, db *sql.DB) (giveWay string, id int64, done f
 		case <-poll.C:
 		}
 	}
-	// A paused read keeps its snapshot, and with it the WAL.
+	// A paused read keeps its snapshot, and with it the WAL. So it doesn't pause while
+	// background writers wait for the WAL to be emptied: it ends sooner then.
 	endRead := BeginLongRead(db, "one of Ether's own long reads")
 	id = givingReadID.Add(1)
 	now := time.Now()
 	givingReads.Store(id, &givingRead{ctx: ctx, start: now, since: now, busy: func() bool {
-		return gate.clients.Load().ClientBusy() && !urgent()
+		return gate.clients.Load().ClientBusy() && !urgent() && !gate.walHolding.Load()
 	}})
 	return condition, id, sync.OnceFunc(func() {
 		givingReads.Delete(id)
@@ -138,15 +139,41 @@ func LongReadRunning(ctx context.Context, db *sql.DB) bool {
 	return gate != nil && len(gate.longRead) > 0
 }
 
-// GiveWay waits while a client waits for a page, but not longer than limit.
-// Background work that goes on in small steps calls it before each of them.
-func GiveWay(ctx context.Context, db *sql.DB, limit time.Duration) error {
-	gate := gateOfDB(ctx, db)
-	if gate == nil {
-		return ctx.Err()
+var peopleOfDB sync.Map // *sql.DB -> func() bool
+
+// CountPeople tells who waits for something that reads db, until forget. Without it GiveWay
+// knows only the pages that read SQLite's catalogue, and nobody on PostgreSQL.
+func CountPeople(db *sql.DB, waiting func() bool) (forget func()) {
+	peopleOfDB.Store(db, waiting)
+	return func() { peopleOfDB.Delete(db) }
+}
+
+func peopleWait(ctx context.Context, db *sql.DB) func() bool {
+	if db == nil {
+		return nil
 	}
+	if waiting, ok := peopleOfDB.Load(db); ok {
+		return waiting.(func() bool)
+	}
+	if gate := gateOfDB(ctx, db); gate != nil {
+		return gate.clientBusy
+	}
+	return nil
+}
+
+// SomebodyWaits reports whether a client waits for a page now, and not for this very work
+// (WithClientWaiting). A short read of background work ends there and goes on later.
+func SomebodyWaits(ctx context.Context, db *sql.DB) bool {
+	waiting := peopleWait(ctx, db)
+	urgent, _ := ctx.Value(clientWaitsKey{}).(func() bool)
+	return waiting != nil && waiting() && (urgent == nil || !urgent())
+}
+
+// GiveWay waits while SomebodyWaits, but not longer than limit. Background work that goes on
+// in small steps calls it before each of them, never inside a transaction.
+func GiveWay(ctx context.Context, db *sql.DB, limit time.Duration) error {
 	end := time.Now().Add(limit)
-	for gate.clients.Load().ClientBusy() && time.Now().Before(end) {
+	for SomebodyWaits(ctx, db) && time.Now().Before(end) {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -155,3 +182,22 @@ func GiveWay(ctx context.Context, db *sql.DB, limit time.Duration) error {
 	}
 	return ctx.Err()
 }
+
+// peopleThere reports whether somebody watches, or has asked for a page or saved
+// something within the last d.
+func (g *writeGate) peopleThere(now time.Time, d time.Duration) bool {
+	return g != nil && (g.clients.Load().clientSince(d) || g.peopleBusy(now))
+}
+
+// writerWaits reports whether somebody's write waits for the writer now.
+func (g *writeGate) writerWaits() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.foreground.Len() != 0
+}
+
+// clientBusy reports whether a client waits for a page now.
+func (g *writeGate) clientBusy() bool { return g != nil && g.clients.Load().ClientBusy() }

@@ -48,9 +48,11 @@ func (s *Service) loadOffers(ctx context.Context, app string, viewers []int64) (
 }
 
 // pendingAvailability is what a viewer gets until the check answers: the last
-// answer, or without one Live TV only for an account without an age limit.
-func pendingAvailability(u *core.User, last *liveOffer) appAvailability {
-	visible := strings.TrimSpace(u.MaxContentRating) == ""
+// answer, or without one Live TV for an account without an age limit, and for one that
+// is older than this start: it had Live TV before Ether kept these answers. What such a
+// viewer sees in it is held to their limits all the same, channel by channel.
+func (s *Service) pendingAvailability(u *core.User, last *liveOffer) appAvailability {
+	visible := strings.TrimSpace(u.MaxContentRating) == "" || last == nil && !u.CreatedAt.After(s.began)
 	if last != nil && last.Rating == u.MaxContentRating {
 		visible = last.Offered
 	}

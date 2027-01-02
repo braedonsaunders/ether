@@ -463,9 +463,12 @@ func TestMovieFeedGateRefreshesMediaBrowserRoot(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		adapter frontend.Frontend
+		digital bool // films show when they are out at home, a found copy marks them
 	}{
-		{"Jellyfin", mediabrowser.Jellyfin{MachineID: "feed-gate-test"}},
-		{"Emby", mediabrowser.Emby{MachineID: "feed-gate-test"}},
+		{"Jellyfin", mediabrowser.Jellyfin{MachineID: "feed-gate-test"}, false},
+		{"Emby", mediabrowser.Emby{MachineID: "feed-gate-test"}, false},
+		{"Jellyfin, by home release", mediabrowser.Jellyfin{MachineID: "feed-gate-test"}, true},
+		{"Emby, by home release", mediabrowser.Emby{MachineID: "feed-gate-test"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -474,6 +477,9 @@ func TestMovieFeedGateRefreshesMediaBrowserRoot(t *testing.T) {
 			clock := func() time.Time { return now }
 			cfg := config.Defaults(t.TempDir())
 			cfg.Usenet.Providers = []config.UsenetProvider{{Host: "fixture", Enabled: true}}
+			if tc.digital {
+				cfg.Availability.Mode, cfg.Availability.MovieMode, cfg.Catalog.ReleaseMode = config.ModeDigital, config.ModeDigital, config.ModeDigital
+			}
 			c, err := catalog.New(db, nil, cfg.Catalog, nil, catalog.WithNow(clock))
 			if err != nil {
 				t.Fatal(err)
@@ -492,7 +498,7 @@ func TestMovieFeedGateRefreshesMediaBrowserRoot(t *testing.T) {
 			const evidencePolicy = "fixture-evidence"
 			c.SetConsoleAvailabilityPolicy(func() string { return evidencePolicy })
 			filter, err := service.PagingFilter(ctx, core.Filter{Type: core.TypeMovie})
-			if err != nil || filter.MovieGateCutoff == 0 || filter.GatePolicy == "" {
+			if err != nil || (filter.MovieGateCutoff == 0) != tc.digital || filter.GatePolicy == "" {
 				t.Fatalf("fixture movie feed did not enable the gate: %+v, %v", filter, err)
 			}
 			movies := []core.Title{
@@ -508,7 +514,19 @@ func TestMovieFeedGateRefreshesMediaBrowserRoot(t *testing.T) {
 			var published uint64
 			publish := func(key core.RatingKey, closed int) {
 				t.Helper()
-				if _, err := db.ExecContext(ctx, `INSERT INTO availability_gate(policy,rating_key,first_playable_at,updated_at,closed)
+				if tc.digital {
+					query := `INSERT INTO catalog_home_release_sources(key) VALUES(?)`
+					if closed != 0 {
+						query = `DELETE FROM catalog_home_release_sources WHERE key=?`
+						if _, err := db.ExecContext(ctx, `UPDATE catalog_section_hub_revision SET visibility=visibility+1 WHERE media='movie'`); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if _, err := db.ExecContext(ctx, query, key); err != nil {
+						t.Fatal(err)
+					}
+					service.InvalidateTitleMatches()
+				} else if _, err := db.ExecContext(ctx, `INSERT INTO availability_gate(policy,rating_key,first_playable_at,updated_at,closed)
 					VALUES(?,?,?,?,?) ON CONFLICT(policy,rating_key) DO UPDATE SET closed=excluded.closed`,
 					filter.GatePolicy, key, now.Unix(), now.Unix(), closed); err != nil {
 					t.Fatal(err)
@@ -576,6 +594,10 @@ func TestMovieFeedGateRefreshesMediaBrowserRoot(t *testing.T) {
 				}
 				check(1, "Known Film")
 			}
+			// Something else opens, an episode for instance: the page stays.
+			c.ConsoleGateChanged()
+			published++
+			check(1, "Known Film")
 			publish(movies[1].Key, 0)
 			check(2, "Known Film", "New Film")
 			publish(movies[1].Key, 1)

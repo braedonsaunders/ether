@@ -3,6 +3,7 @@ package sessions
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -36,9 +37,8 @@ func TestAdaptiveVideoKeepsNegotiatedHEVCToneMap(t *testing.T) {
 
 type toneMapQualityTranscoder struct {
 	qualityTranscoder
-	hevc             bool
-	admit            func(core.MediaInfo, core.Decision) error
-	admitReplacement func(core.MediaInfo, core.Decision, string) error
+	hevc  bool
+	admit func(core.MediaInfo, core.Decision) error
 }
 
 func (t *toneMapQualityTranscoder) QualitySupport() transcode.QualitySupport {
@@ -54,13 +54,6 @@ func (t *toneMapQualityTranscoder) AdmitDecision(info core.MediaInfo, d core.Dec
 		return t.admit(info, d)
 	}
 	return nil
-}
-
-func (t *toneMapQualityTranscoder) AdmitReplacementDecision(info core.MediaInfo, d core.Decision, replacing string) error {
-	if t.admitReplacement != nil {
-		return t.admitReplacement(info, d, replacing)
-	}
-	return t.AdmitDecision(info, d)
 }
 
 func TestQualityPolicyInvariants(t *testing.T) {
@@ -336,124 +329,6 @@ func TestAdaptiveQualityVariantsRespectsToneMapCeiling(t *testing.T) {
 			}
 		}
 	})
-
-	t.Run("fixed Vela qualities above tone-map capacity are withheld with encoder_tonemap_capacity and credit active session", func(t *testing.T) {
-		scopeDV := core.MediaInfo{
-			Container:   "mkv",
-			Duration:    time.Hour,
-			BitrateKbps: 60000,
-			Streams: []core.StreamInfo{
-				{
-					Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 1600,
-					DolbyVision: true, DolbyVisionProfile: 8,
-					ColorTransfer: "smpte2084", ColorPrimaries: "bt2020", ColorSpace: "bt2020nc",
-				},
-				{Index: 1, Type: "audio", Codec: "aac", Channels: 2, BitrateKbps: 192},
-			},
-		}
-		sdrCaps := core.ClientCaps{
-			VideoCodecs:   []string{"hevc", "h264"},
-			AudioCodecs:   []string{"aac"},
-			HLSContainers: []string{"fmp4"},
-			ExplicitNoHDR: true,
-		}
-		autoDec := core.Decision{
-			Kind:       core.DecisionTranscode,
-			Container:  "fmp4",
-			VideoCodec: "hevc",
-			MaxHeight:  532,
-			ToneMap:    true,
-			AudioCodec: "aac",
-			ReasonCode: transcode.ReasonEncoderToneMapCapacity,
-		}
-		tx := &toneMapQualityTranscoder{
-			hevc: true,
-			admitReplacement: func(_ core.MediaInfo, d core.Decision, replacing string) error {
-				if !d.ToneMap {
-					return nil
-				}
-				if d.MaxHeight > 720 {
-					return &transcode.GraphError{Message: "above tone-map capacity", Code: transcode.ReasonEncoderToneMapCapacity}
-				}
-				if replacing != "active-sess" {
-					return transcode.ErrVAAPIToneCapacity
-				}
-				return nil
-			},
-		}
-		playback := &fakePlayback{sessions: map[string]*core.PlaySession{"source": {ID: "source", Info: scopeDV}}}
-		viewer := &core.Viewer{ID: 1}
-		dev := core.Device{ID: "gtv-1"}
-		bCap := &Broker{
-			deps: BrokerDeps{
-				Playback:     playback,
-				Transcoder:   tx,
-				Now:          time.Now,
-				ActiveViewer: func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil },
-				Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, k core.RatingKey) (*core.Title, error) {
-					return &core.Title{Key: k, Type: core.TypeMovie}, nil
-				},
-			},
-			sessions: map[string]*brokerSession{},
-		}
-		active := &brokerSession{
-			public:   frontend.Session{ID: "active-sess", Protocol: "vela", ViewerID: viewer.ID, Device: dev, Item: core.MovieKey(1)},
-			playID:   "source",
-			caps:     sdrCaps,
-			opts:     core.DecideOptions{DirectPlay: true, DirectStream: true},
-			decision: autoDec,
-		}
-		bCap.sessions[active.public.ID] = active
-
-		variants, limits, err := bCap.qualityPlan(context.Background(), active, viewer)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(variants) == 0 {
-			t.Fatalf("expected 720p and below variants to remain available, limits=%+v", limits)
-		}
-		for _, v := range variants {
-			if v.StepHeight > 720 || v.Rung.ID == "2160p24000k-hevc-sdr" {
-				t.Fatalf("variant above tone-map capacity remained offered: %+v", v.Rung)
-			}
-		}
-		var saw2160, saw1080 bool
-		for _, l := range limits {
-			if l.Reason == transcode.ReasonEncoderToneMapCapacity {
-				saw2160 = saw2160 || l.Height == 2160
-				saw1080 = saw1080 || l.Height == 1080
-			}
-		}
-		if !saw2160 || !saw1080 {
-			t.Fatalf("expected 2160p and 1080p encoder_tonemap_capacity limitations, got %+v", limits)
-		}
-		access := frontend.SessionAccess{Viewer: viewer, Device: dev, Protocol: "vela"}
-		if _, _, err := bCap.PrepareQuality(context.Background(), access, active.public.ID, "2160p24000k-hevc-sdr", 0); !errors.Is(err, core.ErrNotAvailable) {
-			t.Fatalf("PrepareQuality(2160p24000k-hevc-sdr) = %v, want ErrNotAvailable", err)
-		}
-
-		// Another session contended by active-sess's slot gets encoder_busy on 720p.
-		other := &brokerSession{
-			public:   frontend.Session{ID: "other-sess", Protocol: "vela", ViewerID: viewer.ID, Device: dev, Item: core.MovieKey(1)},
-			playID:   "source",
-			caps:     sdrCaps,
-			opts:     core.DecideOptions{DirectPlay: true, DirectStream: true},
-			decision: autoDec,
-		}
-		_, otherLimits, err := bCap.qualityPlan(context.Background(), other, viewer)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var saw720Contended bool
-		for _, l := range otherLimits {
-			if l.Height == 720 && l.Reason == transcode.ReasonEncoderBusy {
-				saw720Contended = true
-			}
-		}
-		if !saw720Contended {
-			t.Fatalf("expected contended 720p limitation with encoder_busy, got %+v", otherLimits)
-		}
-	})
 }
 
 func TestVelaKeepsLocalAndroidTVCopy(t *testing.T) {
@@ -484,5 +359,80 @@ func TestVelaKeepsLocalAndroidTVCopy(t *testing.T) {
 				t.Fatalf("prefer copy = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+type slowProcessor struct{ toneMapQualityTranscoder }
+
+func (*slowProcessor) FixedQualityRefusal(info core.MediaInfo, d core.Decision) error {
+	if _, height := transcode.DecisionOutputSize(info.Video(), d); height > 1080 {
+		return errors.New("only the processor could encode it")
+	}
+	return nil
+}
+
+// A player that can't show the film as it was given asks for the first encoded step
+// by itself. A step that would be refused must not be there.
+func TestStepsThatCannotStartAreNotOffered(t *testing.T) {
+	info := core.MediaInfo{Container: "mkv", Duration: time.Hour, BitrateKbps: 27000, Streams: []core.StreamInfo{
+		{Index: 0, Type: "video", Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, PixelFormat: "yuv420p10le", ColorTransfer: "smpte2084"},
+		{Index: 1, Type: "audio", Codec: "eac3", Channels: 6, BitrateKbps: 640}}}
+	playback := &fakePlayback{sessions: map[string]*core.PlaySession{"source": {ID: "source", Info: info}}}
+	heights := func(tc core.Transcoder) (first int, limits []core.QualityLimitation) {
+		b := &Broker{deps: BrokerDeps{Playback: playback, Transcoder: tc, Now: time.Now, Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, k core.RatingKey) (*core.Title, error) {
+			return &core.Title{Key: k}, nil
+		}}}
+		s := &brokerSession{public: frontend.Session{Protocol: "vela", ViewerID: 1, Item: core.MovieKey(1)}, playID: "source",
+			caps:     core.ClientCaps{VideoCodecs: []string{"h264", "hevc"}, AudioCodecs: []string{"aac", "eac3"}, HDR10: true, HDRFormats: []string{"hdr10"}},
+			opts:     core.DecideOptions{DirectStream: true, AudioStream: -1, SubtitleStream: -1},
+			decision: core.Decision{Kind: core.DecisionTranscode, Container: "fmp4", VideoCopy: true, VideoCodec: "hevc", AudioCodec: "aac", AudioStream: 1, SubtitleStream: -1}}
+		rungs, err := b.qualityRungs(t.Context(), s, &core.Viewer{ID: 1})
+		if err != nil || len(rungs) == 0 {
+			t.Fatal(rungs, err)
+		}
+		_, limits, err = b.offeredQualities(t.Context(), s, &core.Viewer{ID: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rungs[0].Height, limits
+	}
+	if first, _ := heights(&toneMapQualityTranscoder{hevc: true}); first != 2160 {
+		t.Fatalf("a server that can starts with %d", first)
+	}
+	first, limits := heights(&slowProcessor{toneMapQualityTranscoder{hevc: true}})
+	if first > 1080 {
+		t.Fatalf("offers %d first", first)
+	}
+	if !slices.Contains(limits, core.QualityLimitation{Height: 2160, Reason: transcode.ReasonEncoderTooSlow}) {
+		t.Fatalf("limits %+v", limits)
+	}
+}
+
+// Vela's steps are always encoded by the server that offers them, also when another
+// machine could take the start. So its own encoder may say which ones can start.
+func TestVelaStepsStayOnTheServerThatOffersThem(t *testing.T) {
+	b, tc := capBroker(t, 0)
+	remote := newFakeFallbackDistributed()
+	b.deps.DistributedHLS = remote
+	req := capRequest(0, 0, 0)
+	req.Protocol, req.Intent.Options.DirectPlay, req.Intent.OriginalPlayback = "vela", false, nil
+	plan, err := b.Plan(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := b.Open(t.Context(), frontend.OpenRequest{Viewer: req.Viewer, Device: req.Device, Protocol: "vela", PlanID: plan.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	access := frontend.SessionAccess{Viewer: req.Viewer, Device: req.Device, Protocol: "vela"}
+	rungs, err := b.QualityRungs(t.Context(), access, s.ID)
+	if err != nil || len(rungs) == 0 {
+		t.Fatal(rungs, err)
+	}
+	if _, err := b.StartStream(t.Context(), access, s.ID, frontend.StreamRequest{Format: frontend.StreamHLS, LazyStart: true, Continuous: true, FixedQualityRung: rungs[0].ID}); err != nil {
+		t.Fatal(err)
+	}
+	if tc.starts != 1 || remote.startCalls != 0 || tc.last.FixedVelaRung != rungs[0].ID {
+		t.Fatalf("%d starts here, %d on the other machine, step %q", tc.starts, remote.startCalls, tc.last.FixedVelaRung)
 	}
 }

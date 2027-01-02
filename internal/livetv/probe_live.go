@@ -28,7 +28,14 @@ const liveProbeTTL = 15 * time.Minute
 // A short cache reuses capability-independent codec analysis on channel switches.
 // Errors are never cached; URL changes naturally invalidate signed/rotated feeds.
 func (s *Service) probeLiveInput(ctx context.Context, input string) (*core.MediaInfo, error) {
-	return s.probeLiveCached(ctx, input, input)
+	return s.probeLiveCached(ctx, input, input, input)
+}
+
+func grantProbeKey(ss *session, g *inputGrant) string {
+	if g != nil && g.copyInput != nil {
+		return stableID("copy-first", g.copyInput.key.upstream, variantClass(g.variantCaps))
+	}
+	return probeCacheKey(ss)
 }
 
 // probeSessionInput probes the session's input through its relay grant. The
@@ -38,10 +45,8 @@ func (s *Service) probeSessionInput(ctx context.Context, ss *session) (*core.Med
 	if err != nil {
 		return nil, err
 	}
-	key := probeCacheKey(ss)
-	if g := s.sessionGrant(ss); g != nil && g.copyInput != nil {
-		key = stableID("copy-first", g.copyInput.key.upstream, variantClass(g.variantCaps))
-	}
+	g := s.sessionGrant(ss)
+	key := grantProbeKey(ss, g)
 	ss.mu.Lock()
 	channelID, src := ss.info.Channel.ID, ss.inputSource
 	ss.mu.Unlock()
@@ -51,7 +56,14 @@ func (s *Service) probeSessionInput(ctx context.Context, ss *session) (*core.Med
 	cached := found && s.o.Now().Before(entry.expires)
 	_, shared := s.probeWait[key]
 	s.probeMu.Unlock()
-	info, err := s.probeLiveCached(ctx, key, input)
+	// A probe replaying an empty window cannot answer for another
+	// viewer whose opening read already has pieces. Separate only the
+	// in-flight work so a successful cached codec read still serves both.
+	flightKey := key
+	if g != nil && g.emptyProbe.Load() != nil {
+		flightKey = stableID("empty-backup", key)
+	}
+	info, err := s.probeLiveCached(ctx, key, flightKey, input)
 	attrs := []any{"elapsed", time.Since(started), "cache_hit_at_start", cached, "probe_in_flight_at_start", shared}
 	if err != nil {
 		s.sessionLog(ss).Debug("live probe failed", append(attrs, Diagnose("probe", err).LogAttrs()...)...)
@@ -67,7 +79,7 @@ func (s *Service) probeSessionInput(ctx context.Context, ss *session) (*core.Med
 	return info, err
 }
 
-func (s *Service) probeLiveCached(ctx context.Context, key, input string) (*core.MediaInfo, error) {
+func (s *Service) probeLiveCached(ctx context.Context, key, flightKey, input string) (*core.MediaInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -88,7 +100,7 @@ func (s *Service) probeLiveCached(ctx context.Context, key, input string) (*core
 		s.probeWait[""] = g
 	}
 	s.probeMu.Unlock()
-	info, err := g.group.Do(ctx, key, func(ctx context.Context) (*core.MediaInfo, error) {
+	info, err := g.group.Do(ctx, flightKey, func(ctx context.Context) (*core.MediaInfo, error) {
 		s.probeMu.Lock()
 		if entry, found := s.probeCache[key]; found && s.o.Now().Before(entry.expires) {
 			s.probeMu.Unlock()
@@ -98,8 +110,12 @@ func (s *Service) probeLiveCached(ctx context.Context, key, input string) (*core
 		s.probeMu.Unlock()
 		info, err := s.probeLiveUncached(ctx, input)
 		s.probeMu.Lock()
-		if err == nil && info != nil && info.Video() != nil {
-			s.storeProbeLocked(key, *info)
+		// A look that began between two full pictures can miss the size. It
+		// serves this opening; the next one looks again.
+		if err == nil && info != nil {
+			if v := info.Video(); v != nil && v.Width > 0 && v.Height > 0 {
+				s.storeProbeLocked(key, *info)
+			}
 		}
 		s.probeMu.Unlock()
 		return info, err

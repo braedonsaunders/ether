@@ -66,9 +66,12 @@ type KindBackends struct {
 	// snapshotPrevious is true (#766).
 	KindUpsertUndo func(ctx context.Context, pluginID, kindKey string, items []core.KindItem, snapshotPrevious bool) (KindUpsertUndo, error)
 	KindDelete     func(ctx context.Context, pluginID, kindKey string, externalIDs []string) error
-	KindItems      func(ctx context.Context, pluginID, kindKey, cursor string, limit int) (core.KindPage, error)
-	KindItemsByID  func(ctx context.Context, pluginID, kindKey string, externalIDs []string) ([]core.KindItem, error)
-	KindItemCount  func(ctx context.Context, pluginID string) (int, error)
+	// KindDeleteUntouched is KindDelete that leaves what a viewer has a favourite, a
+	// rating, a playlist entry or a resume position on: kept.
+	KindDeleteUntouched func(ctx context.Context, pluginID, kindKey string, externalIDs []string) (kept []string, err error)
+	KindItems           func(ctx context.Context, pluginID, kindKey, cursor string, limit int) (core.KindPage, error)
+	KindItemsByID       func(ctx context.Context, pluginID, kindKey string, externalIDs []string) ([]core.KindItem, error)
+	KindItemCount       func(ctx context.Context, pluginID string) (int, error)
 	// KindVisible and KindBrowse evaluate a plugin library's Rules and viewer
 	// access policy for the requesting frontend-adapter viewer (#615).
 	KindVisible func(ctx context.Context, pluginID string, viewerID int64, kindKey string, ids []string) ([]string, error)
@@ -82,6 +85,10 @@ type KindBackends struct {
 	// ResolveSourcesResult, when set, is preferred over ResolveSources and
 	// carries per-indexer search status alongside candidates (#733).
 	ResolveSourcesResult func(ctx context.Context, pluginID string, q core.SourceQuery) (core.SourceResolveResult, error)
+
+	// OpenRelease opens one file of a source plugin's release for the plugin
+	// that was offered it (http.fetchToCache with a release).
+	OpenRelease func(ctx context.Context, pluginID string, ref core.PluginReleaseRef, file string) (core.MediaSource, error)
 
 	NormalizeStoredReleaseLinks func(context.Context, []byte) ([]byte, error)
 
@@ -118,6 +125,7 @@ func (m *Manager) SetKindBackends(b KindBackends) {
 	m.deps.Backends.KindUpsertStats = b.KindUpsertStats
 	m.deps.Backends.KindUpsertUndo = b.KindUpsertUndo
 	m.deps.Backends.KindDelete = b.KindDelete
+	m.deps.Backends.KindDeleteUntouched = b.KindDeleteUntouched
 	m.deps.Backends.KindItems = b.KindItems
 	m.deps.Backends.KindItemsByID = b.KindItemsByID
 	m.deps.Backends.KindItemCount = b.KindItemCount
@@ -127,6 +135,7 @@ func (m *Manager) SetKindBackends(b KindBackends) {
 	m.deps.Backends.KindLiveSearch = b.KindLiveSearch
 	m.deps.Backends.ResolveSources = b.ResolveSources
 	m.deps.Backends.ResolveSourcesResult = b.ResolveSourcesResult
+	m.deps.Backends.OpenRelease = b.OpenRelease
 	m.deps.Backends.NormalizeStoredReleaseLinks = b.NormalizeStoredReleaseLinks
 	m.deps.Backends.PeekUsenetCheck = b.PeekUsenetCheck
 	m.deps.Backends.AdmitBackgroundUsenetCheck = b.AdmitBackgroundUsenetCheck
@@ -156,6 +165,7 @@ func (m *Manager) kindBackends() KindBackends {
 		KindUpsertStats:            m.deps.Backends.KindUpsertStats,
 		KindUpsertUndo:             m.deps.Backends.KindUpsertUndo,
 		KindDelete:                 m.deps.Backends.KindDelete,
+		KindDeleteUntouched:        m.deps.Backends.KindDeleteUntouched,
 		KindItems:                  m.deps.Backends.KindItems,
 		KindItemsByID:              m.deps.Backends.KindItemsByID,
 		KindItemCount:              m.deps.Backends.KindItemCount,
@@ -165,6 +175,7 @@ func (m *Manager) kindBackends() KindBackends {
 		KindLiveSearch:             m.deps.Backends.KindLiveSearch,
 		ResolveSources:             m.deps.Backends.ResolveSources,
 		ResolveSourcesResult:       m.deps.Backends.ResolveSourcesResult,
+		OpenRelease:                m.deps.Backends.OpenRelease,
 		PeekUsenetCheck:            m.deps.Backends.PeekUsenetCheck,
 		AdmitBackgroundUsenetCheck: m.deps.Backends.AdmitBackgroundUsenetCheck,
 		CacheLimit:                 m.deps.Backends.CacheLimit,
@@ -495,39 +506,58 @@ func (h *host) KindUpsertWithResult(ctx context.Context, kindKey string, items [
 }
 
 func (h *host) KindDelete(ctx context.Context, kindKey string, externalIDs []string) error {
+	_, err := h.KindDeleteKeeping(ctx, kindKey, externalIDs, false)
+	return err
+}
+
+// KindDeleteKeeping is KindDelete that leaves, with keepTouched, those of externalIDs
+// that a viewer has a favourite, a rating, a playlist entry or a resume position on, or on
+// something in them, and says which.
+func (h *host) KindDeleteKeeping(ctx context.Context, kindKey string, externalIDs []string, keepTouched bool) ([]string, error) {
 	if err := h.requireWritableToolContext(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	r, decl, err := h.kindCheck(ctx, kindKey, CapCatalogProvider)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if decl.Sync.Mode != KindSyncPush {
-		return fmt.Errorf("%w: kind %s is pull-synced by Ether and takes no pushes", ErrPermissionDenied, kindKey)
+		return nil, fmt.Errorf("%w: kind %s is pull-synced by Ether and takes no pushes", ErrPermissionDenied, kindKey)
 	}
 	if len(externalIDs) > MaxKindUpsertItems {
-		return fmt.Errorf("plugins: kind delete batch larger than %d items", MaxKindUpsertItems)
+		return nil, fmt.Errorf("plugins: kind delete batch larger than %d items", MaxKindUpsertItems)
 	}
 	for _, id := range externalIDs {
 		if !ValidExternalID(id) {
-			return fmt.Errorf("plugins: kind item id %q is not a valid external id", id)
+			return nil, fmt.Errorf("plugins: kind item id %q is not a valid external id", id)
 		}
 	}
 	if r.Shadow {
-		return h.journal(ctx, r, "kinds.delete", kindKey, kindInverse{Op: "kinds.delete", Kind: kindKey, Items: externalIDs})
+		return nil, h.journal(ctx, r, "kinds.delete", kindKey, kindInverse{Op: "kinds.delete", Kind: kindKey, Items: externalIDs})
 	}
-	backend := h.m.kindBackends().KindDelete
-	if backend == nil {
-		return ErrUnavailable
+	backends := h.m.kindBackends()
+	untouched := backends.KindDeleteUntouched
+	if keepTouched && untouched == nil || !keepTouched && backends.KindDelete == nil {
+		return nil, ErrUnavailable
+	}
+	if !keepTouched {
+		untouched = func(ctx context.Context, pluginID, kindKey string, ids []string) ([]string, error) {
+			return nil, backends.KindDelete(ctx, pluginID, kindKey, ids)
+		}
 	}
 	var prev []core.KindItem
 	if decl.Sync.Undo != KindSyncUndoIDs {
 		prev, _ = h.snapshotKindItems(ctx, kindKey, externalIDs)
 	}
-	if err := backend(ctx, h.plugin, kindKey, externalIDs); err != nil {
-		return err
+	kept, err := untouched(ctx, h.plugin, kindKey, externalIDs)
+	if err != nil {
+		return nil, err
 	}
-	return h.journal(ctx, r, "kinds.delete", kindKey, kindInverse{
+	if len(kept) > 0 { // what stayed is nothing to bring back
+		externalIDs = slices.DeleteFunc(slices.Clone(externalIDs), func(id string) bool { return slices.Contains(kept, id) })
+		prev = slices.DeleteFunc(prev, func(it core.KindItem) bool { return slices.Contains(kept, it.ID) })
+	}
+	return kept, h.journal(ctx, r, "kinds.delete", kindKey, kindInverse{
 		Op:       "kinds.delete",
 		Kind:     kindKey,
 		Items:    externalIDs,
@@ -1693,7 +1723,7 @@ func (h *host) cacheWriteCheck(ctx context.Context, libraryKey, name string) (Me
 	found := false
 	if man.Ether != nil {
 		for _, k := range man.Ether.Contributes.MediaKinds {
-			if core.PluginLibraryKey(h.plugin, k.Key) == libraryKey {
+			if k.CacheKey(h.plugin) == libraryKey {
 				decl, found = k, true
 			}
 		}
@@ -1728,7 +1758,7 @@ func (h *host) archiveExtractCheck(ctx context.Context, explicitLibraryKey strin
 		h.noteDenied(ctx, "cache")
 		return "", fmt.Errorf("%w: cache", ErrPermissionDenied)
 	}
-	return core.PluginLibraryKey(h.plugin, man.Ether.Contributes.MediaKinds[0].Key), nil
+	return man.Ether.Contributes.MediaKinds[0].CacheKey(h.plugin), nil
 }
 
 func (h *host) resolveExtractTarget(ctx context.Context, explicitLibraryKey, sourceLibraryKey, name string) (string, int64, error) {

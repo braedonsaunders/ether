@@ -1,7 +1,6 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { InstalledPluginDrawer } from "../pages/plugins/InstalledPluginDrawer";
+import { renderPluginDrawer } from "./renderPluginDrawer";
 import {
   buildPlacements,
   type PluginDetail,
@@ -229,16 +228,7 @@ describe("Plugin Overview for live events and screens", () => {
     const overview = makeOverviewResponse();
     stubDrawerApi(detail, overview);
 
-    render(
-      <MemoryRouter>
-        <InstalledPluginDrawer
-          pluginId={detail.id}
-          onClose={() => {}}
-          onChanged={() => {}}
-          onRemoved={() => {}}
-        />
-      </MemoryRouter>,
-    );
+    renderPluginDrawer(detail.id);
 
     expect(await screen.findByText("2 live")).toBeInTheDocument();
     expect(screen.getByText("Live now")).toBeInTheDocument();
@@ -299,16 +289,7 @@ describe("Plugin Overview for live events and screens", () => {
       makeOverviewResponse({ events, totalEvents: 22, liveCount: 22, upcomingCount: 0 }),
     );
 
-    render(
-      <MemoryRouter>
-        <InstalledPluginDrawer
-          pluginId={detail.id}
-          onClose={() => {}}
-          onChanged={() => {}}
-          onRemoved={() => {}}
-        />
-      </MemoryRouter>,
-    );
+    renderPluginDrawer(detail.id);
 
     expect(await screen.findByText("22 live")).toBeInTheDocument();
     const lastGame = screen.getByText("Live game 22").closest("li")!;
@@ -363,16 +344,7 @@ describe("Plugin Overview for live events and screens", () => {
     });
     const api = stubDrawerApi(detail, overview);
 
-    render(
-      <MemoryRouter>
-        <InstalledPluginDrawer
-          pluginId={detail.id}
-          onClose={() => {}}
-          onChanged={() => {}}
-          onRemoved={() => {}}
-        />
-      </MemoryRouter>,
-    );
+    renderPluginDrawer(detail.id);
 
     const titleEl = await screen.findByText("Live event feed “Main feed” is failing");
     const statusCard = titleEl.closest('[role="status"]') as HTMLElement;
@@ -389,6 +361,76 @@ describe("Plugin Overview for live events and screens", () => {
     const beforeRetry = api.getOverviewCalls();
     fireEvent.click(within(statusCard).getByRole("button", { name: /Try again/i }));
     await waitFor(() => expect(api.getOverviewCalls()).toBeGreaterThan(beforeRetry));
+  });
+
+  it("shows prioritized broadcasts next to status without duplicating status.detail", async () => {
+    const now = Date.now();
+    const detail = makeLiveEventsDetail();
+    const overview = makeOverviewResponse({
+      events: [
+        {
+          id: "ev-bc-1",
+          feed: "main",
+          title: "North vs South",
+          league: { id: "alpha", name: "Alpha Circuit", abbr: "ALP" },
+          status: { state: "in", detail: "Q4 · 2:14" },
+          start: new Date(now - 3600_000).toISOString(),
+          competitors: [
+            { id: "g1", name: "North", score: "19", home: false },
+            { id: "g2", name: "South", score: "17", home: true },
+          ],
+          broadcasts: [
+            { name: "SiriusXM", kind: "radio" },
+            { name: "CBS", kind: "tv" },
+            { name: "Paramount+", kind: "stream" },
+          ],
+          watchCount: 0,
+        },
+        {
+          id: "ev-bc-2",
+          feed: "main",
+          title: "East vs West",
+          league: { id: "alpha", name: "Alpha Circuit", abbr: "ALP" },
+          status: { state: "in", detail: "Q2 · 5:00 · FOX" },
+          start: new Date(now - 1800_000).toISOString(),
+          competitors: [
+            { id: "g3", name: "East", score: "7", home: false },
+            { id: "g4", name: "West", score: "3", home: true },
+          ],
+          broadcasts: [{ name: "FOX", kind: "tv" }],
+          watchCount: 0,
+        },
+        {
+          id: "ev-bc-3",
+          feed: "main",
+          title: "Bay vs Harbor",
+          league: { id: "alpha", name: "Alpha Circuit", abbr: "ALP" },
+          status: { state: "in", detail: "Q4 · CBS" },
+          start: new Date(now - 2400_000).toISOString(),
+          competitors: [
+            { id: "g5", name: "Bay", score: "21", home: false },
+            { id: "g6", name: "Harbor", score: "14", home: true },
+          ],
+          broadcasts: [
+            { name: "CBS", kind: "tv" },
+            { name: "Paramount+", kind: "stream" },
+          ],
+          watchCount: 0,
+        },
+      ],
+      totalEvents: 3,
+      liveCount: 3,
+      upcomingCount: 0,
+    });
+    stubDrawerApi(detail, overview);
+
+    renderPluginDrawer(detail.id);
+
+    expect(await screen.findByText("· CBS / Paramount+")).toBeInTheDocument();
+    expect(screen.getByText("Q2 · 5:00 · FOX")).toBeInTheDocument();
+    expect(screen.queryByText("· FOX")).not.toBeInTheDocument();
+    expect(screen.getByText("Q4 · CBS")).toBeInTheDocument();
+    expect(screen.getByText("· Paramount+")).toBeInTheDocument();
   });
 
   it("includes manifest screens and live feeds in buildPlacements", () => {

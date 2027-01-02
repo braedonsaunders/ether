@@ -435,6 +435,8 @@ func byID(d keep.Dispatch, ev Evidence) found {
 func motion(l debrid.KeepLookup) keep.Motion {
 	m := keep.Motion{State: keep.MotionUnknown}
 	switch l.Phase {
+	case debrid.KeepPhaseQueued:
+		m.State = keep.MotionQueued
 	case debrid.KeepPhaseWaits:
 		m.State = keep.MotionWaiting
 	case debrid.KeepPhaseTransfer:

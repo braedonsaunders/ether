@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -576,4 +577,30 @@ func TestSourceErrorRecordsRedirectFailedAcrossStoppedPaths(t *testing.T) {
 			t.Fatalf("RedirectFailed IDs = %v, want [play-1]", pb.failedIDs)
 		}
 	})
+}
+
+// Another server can't know that a hop was used, so it takes one only as long
+// as the server that made it would have.
+func TestForeignHopRunsOut(t *testing.T) {
+	const grant = "the-play-grant"
+	var maker, other directDeliveryHopStore
+	minted := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	token := maker.mint(minted, "session", "vela", 7, "play", grant)
+	good := func(s *directDeliveryHopStore, at time.Time, token string) bool {
+		return s.foreign(at, token, grant, "session", "vela", 7)
+	}
+	if !good(&other, minted.Add(directDeliveryHopTTL-time.Second), token) {
+		t.Fatal("another server refused a hop that still lives")
+	}
+	if good(&other, minted.Add(directDeliveryHopTTL), token) {
+		t.Fatal("another server took a hop that has run out")
+	}
+	if good(&maker, minted, token) {
+		t.Fatal("a server took its own hop as another's")
+	}
+	parts := strings.Split(token, ".")
+	parts[1] = strconv.FormatInt(minted.Add(time.Hour).Unix(), 36)
+	if good(&other, minted, strings.Join(parts, ".")) {
+		t.Fatal("a later end was accepted")
+	}
 }

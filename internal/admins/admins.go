@@ -86,7 +86,7 @@ func NewStore(db *sql.DB) *Store { return &Store{db: db, now: time.Now} }
 // Lock serializes role changes and login across nodes sharing the database.
 func (s *Store) Lock(ctx context.Context) (func(), error) {
 	if store.DialectOf(s.db) == store.Postgres {
-		return store.SessionLock(ctx, s.db, "administrator-roles")
+		return store.PersonSessionLock(ctx, s.db, "administrator-roles")
 	}
 	s.mu.Lock()
 	return s.mu.Unlock, nil

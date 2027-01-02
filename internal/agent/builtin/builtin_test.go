@@ -1023,3 +1023,47 @@ func TestReleasePinRejectsHistoryOnlyRelease(t *testing.T) {
 		t.Fatalf("pinned %v after a rejected apply", f.pinned)
 	}
 }
+
+// format_scores_set receives json.Number values when decoded with UseNumber
+// (as the MCP server and agent loop both do).
+func TestFormatScoresSetAcceptsJSONNumber(t *testing.T) {
+	ctx := context.Background()
+	f, d := buildDeps()
+	cat := tools.NewCatalogue()
+	if err := cat.Register(builtin.All(d)...); err != nil {
+		t.Fatal(err)
+	}
+	p := tools.Principal{ViewerID: 1, IsOwner: true, Surface: "mcp", Scopes: []string{"full"}}
+
+	var in map[string]any
+	dec := json.NewDecoder(strings.NewReader(`{"profile":"Default","scores":{"ether:remux":3000,"ether:video-transcode":-15000}}`))
+	dec.UseNumber()
+	if err := dec.Decode(&in); err != nil {
+		t.Fatal(err)
+	}
+	res, err := callTool(t, cat, ctx, p, "format_scores_set", in)
+	if err != nil || res.Proposal == nil {
+		t.Fatalf("json.Number scores: proposal=%v err=%v, want proposal", res.Proposal != nil, err)
+	}
+	if _, err := res.Proposal.Apply(ctx); err != nil {
+		t.Fatalf("apply failed: %v", err)
+	}
+	if got := f.scores["Default"]["ether:remux"]; got != 3000 {
+		t.Fatalf("ether:remux = %d, want 3000", got)
+	}
+	if got := f.scores["Default"]["ether:video-transcode"]; got != -15000 {
+		t.Fatalf("ether:video-transcode = %d, want -15000", got)
+	}
+
+	for name, raw := range map[string]any{
+		"fraction": json.Number("1.5"),
+		"nil":      nil,
+	} {
+		if _, err := callTool(t, cat, ctx, p, "format_scores_set", map[string]any{
+			"profile": "Default",
+			"scores":  map[string]any{"ether:remux": raw},
+		}); err == nil || !strings.Contains(tools.SafeMessage(err), "must be a whole number") {
+			t.Fatalf("%s: err=%v, want 'must be a whole number'", name, err)
+		}
+	}
+}

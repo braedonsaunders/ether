@@ -665,6 +665,15 @@ func (a *App) adapterMediaHandler() *frontendadapter.MediaHandler {
 		TrackRawTicket: a.trackRawAdapterTicket,
 		Log:            a.log.With("component", "kind-media"),
 		TrackWait:      a.pluginsRT.mgr.TrackFrontendPreparationWait,
+		RecordWaitTimeout: func(ctx context.Context, viewer *core.Viewer, grant frontendadapter.StreamGrant) {
+			ref, err := core.ParseItemRef(grant.ItemID)
+			if err != nil {
+				return
+			}
+			if item, _, err := items.GetByRef(ctx, ref); err == nil {
+				resolver.RecordFrontendPreparationTimeout(ctx, viewer, item)
+			}
+		},
 		ReportOpenFailure: func(ctx context.Context, viewer *core.Viewer, grant frontendadapter.StreamGrant, failure error) {
 			if a.playback == nil {
 				return
@@ -673,12 +682,12 @@ func (a *App) adapterMediaHandler() *frontendadapter.MediaHandler {
 			if err != nil {
 				return
 			}
-			item, _, err := items.GetByRef(ctx, ref)
+			item, class, pluginName, err := items.ActivityItem(ctx, ref)
 			if err != nil {
 				return
 			}
-			title := &core.Title{Key: item.Key, Title: item.Title}
-			caps := core.ClientCaps{Protocol: core.Protocol("plugin:" + grant.Adapter), Product: grant.Adapter}
+			title := &core.Title{Key: item.Key, Title: item.Title, MediaClass: class}
+			caps := core.ClientCaps{Protocol: core.Protocol("plugin:" + grant.Adapter), Product: grant.Adapter, PluginName: pluginName}
 			a.playback.ReportPlaybackFailure(ctx, viewer, item.Key, title, caps, failure)
 		},
 		Viewer: func(ctx context.Context, id int64) (*core.Viewer, error) {
@@ -735,7 +744,7 @@ func (a *App) prepareAdapterTicket(ctx context.Context, viewer *core.Viewer, gra
 	if err != nil || ref.Plugin() != grant.Adapter {
 		return nil, core.ErrNotFound
 	}
-	item, _, err := a.pluginsRT.pluginitems.GetByRef(ctx, ref)
+	item, _, pluginName, err := a.pluginsRT.pluginitems.ActivityItem(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -785,20 +794,21 @@ func (a *App) prepareAdapterTicket(ctx context.Context, viewer *core.Viewer, gra
 		src, rel := kindMediaCandidate(media, item.Key)
 		return src, rel, nil
 	}
-	play, err := a.prepareAdapterTicketRange(ctx, viewer, grant.Adapter, token, part, accept, in, grant.DeviceName)
+	play, err := a.prepareAdapterTicketRange(ctx, viewer, grant.Adapter, token, part, accept, in, grant.DeviceName, pluginName)
 	if errors.Is(err, errAdapterUnknownSize) {
 		return nil, nil
 	}
 	return play, err
 }
 
-func (a *App) prepareAdapterTicketRange(ctx context.Context, viewer *core.Viewer, adapter, token string, part int, accept []string, in core.KindInput, deviceName string) (*frontendadapter.PreparedTicket, error) {
+func (a *App) prepareAdapterTicketRange(ctx context.Context, viewer *core.Viewer, adapter, token string, part int, accept []string, in core.KindInput, deviceName, pluginName string) (*frontendadapter.PreparedTicket, error) {
 	// Keep part and Accept variants isolated. Never put the bearer token in
 	// playback IDs, logs, or Activity.
 	clientPrefix := frontendadapter.TicketPlaybackClientPrefix(token)
 	scope := fmt.Sprintf("%d/%s", part, strings.Join(accept, ","))
 	client := fmt.Sprintf("%s%x", clientPrefix, sha256.Sum256([]byte(scope)))
 	caps := adapterTicketCaps(adapter, client, deviceName)
+	caps.PluginName = pluginName
 	ps, ok := a.playback.SessionForSurfaceClient(string(caps.Protocol), viewer.ID, client, in.Title.Key)
 	if !ok {
 		var err error

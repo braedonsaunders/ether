@@ -332,9 +332,6 @@ func (i *instance) refreshTrackDelivery(ctx context.Context, access frontend.Ses
 	if selectedAudio != "" {
 		s.plan["selectedAudioTrackId"] = selectedAudio
 	}
-	if s.channelID == "" {
-		i.setVideoLoudness(s.plan, s.item, s.media, d.AudioStream)
-	}
 	if original {
 		return
 	}

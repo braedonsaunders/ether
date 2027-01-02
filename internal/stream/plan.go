@@ -183,6 +183,10 @@ func (p *plan) layout() *layout {
 func (p *plan) isVerified(vol int) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.isVerifiedLocked(vol)
+}
+
+func (p *plan) isVerifiedLocked(vol int) bool {
 	if p.uniformRAR {
 		return vol < p.rarHead || vol >= p.rarTail
 	}
@@ -242,6 +246,10 @@ func (p *plan) hasRARGap() bool {
 func (p *plan) beforeRARGap(from, to int64) int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.beforeRARGapLocked(from, to)
+}
+
+func (p *plan) beforeRARGapLocked(from, to int64) int64 {
 	if !p.rarGap {
 		return to
 	}
@@ -251,6 +259,24 @@ func (p *plan) beforeRARGap(from, to int64) int64 {
 		return to
 	}
 	return min(to, max(from, gap.inner))
+}
+
+// heldPieces maps [from, to) as far as the layout knows it for sure, up to the
+// first volume that a read would have to look at. All in one step: resolving
+// an archive replaces the layout, takes the gap away and makes volumes checked.
+func (p *plan) heldPieces(from, to int64) []piece {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.lay == nil {
+		return nil
+	}
+	pieces := p.lay.pieces(from, p.beforeRARGapLocked(from, to)-from)
+	for i, pc := range pieces {
+		if !p.isVerifiedLocked(pc.vol) {
+			return pieces[:i]
+		}
+	}
+	return pieces
 }
 
 func (p *plan) buildLocked(version int) (*layout, error) {
@@ -340,20 +366,12 @@ func (p *plan) ensure(ctx context.Context, v verifier, vols []int) error {
 			}
 			continue
 		}
-		p.mu.Lock()
-		head, tail, gap := p.rarHead, p.rarTail, p.rarGap
-		p.mu.Unlock()
-		if k < head || k >= tail {
+		from, to, gap := p.unconfirmed(k)
+		if from == to {
 			continue
 		}
 		if gap {
 			return p.rebuildExact(ctx, v)
-		}
-		// Confirm the shortest chain that fixes the requested volume's
-		// position. Sequential reads normally need just one new header.
-		from, to := head, k+1
-		if tail-k < to-from {
-			from, to = k, tail
 		}
 		if err := (&builder{e: v.e}).parallel(ctx, to-from, func(ctx context.Context, i int) error {
 			return p.ensureOne(ctx, v, from+i)
@@ -362,6 +380,28 @@ func (p *plan) ensure(ctx context.Context, v verifier, vols []int) error {
 		}
 	}
 	return nil
+}
+
+// unconfirmed is the shortest chain of volumes [from, to) whose headers fix volume
+// k's position, empty when it is known. Sequential reads normally need just one
+// new header. With a gap the whole layout has to be read again.
+func (p *plan) unconfirmed(k int) (from, to int, gap bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.uniformRAR {
+		if p.verified[k] {
+			return k, k, false
+		}
+		return k, k + 1, false
+	}
+	if k < p.rarHead || k >= p.rarTail {
+		return k, k, false
+	}
+	from, to = p.rarHead, k+1
+	if p.rarTail-k < to-from {
+		from, to = k, p.rarTail
+	}
+	return from, to, p.rarGap
 }
 
 func (p *plan) ensureOne(ctx context.Context, v verifier, k int) error {

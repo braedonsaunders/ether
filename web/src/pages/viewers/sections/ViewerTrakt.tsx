@@ -47,6 +47,8 @@ export type TraktStatus = {
   device?: TraktDevice;
   portalUrl?: string;
   progress?: TraktProgress;
+  /** Only on the viewer's own status (/me): their Trakt watchlist is at its limit. */
+  watchlistFull?: boolean;
 };
 
 /** Only allow HTTPS links on trakt.tv (or a subdomain); fall back to Trakt's activate page. */

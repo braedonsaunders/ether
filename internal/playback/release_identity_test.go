@@ -2,12 +2,19 @@ package playback
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/animemap"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/resolver"
 )
 
 func TestFallbackCannotOpenConflictingEpisodeIdentity(t *testing.T) {
@@ -227,6 +234,147 @@ func TestOpenTimeIdentityAcceptsAliasNumberedFiles(t *testing.T) {
 			}
 		}
 	})
+}
+
+type seasonLocalAnimeMap struct{}
+
+func (seasonLocalAnimeMap) Lookup(context.Context, core.SearchRequest, string) (int64, int, bool, error) {
+	return 0, 0, false, nil
+}
+
+func (seasonLocalAnimeMap) LookupCached(core.SearchRequest, string) (int64, int, bool) {
+	return 0, 0, false
+}
+
+func (seasonLocalAnimeMap) EntriesCached(core.SearchRequest) ([]animemap.Entry, uint64) {
+	return []animemap.Entry{
+		{Names: []string{"Tensei Shitara Ken Deshita"}, EpisodeCount: 12, IDs: map[string]int64{"anilist": 101}, Kind: "TV", Season: 1, TVDBSeason: 1, Fribb: true},
+		{Names: []string{"Tensei Shitara Ken Deshita II"}, EpisodeCount: 12, IDs: map[string]int64{"anilist": 102}, Kind: "TV", Season: 2, TVDBSeason: 2, Fribb: true},
+	}, 1
+}
+
+func TestOpenTimeAcceptsResolverSeasonLocalAnimeNumber(t *testing.T) {
+	ctx := t.Context()
+	title := &core.Title{
+		Key: core.EpisodeKey(777, 2, 2), Type: core.TypeEpisode, ShowKey: core.ShowKey(777),
+		ShowTitle: "Reincarnated as a Sword", ShowOriginalTitle: "Tensei Shitara Ken Deshita",
+		ShowAlternativeTitles: []string{"Tensei Shitara Ken Deshita"}, ShowIDs: core.IDs{TMDB: 777},
+		ShowYear: 2022, Title: "A Wandering Blade", Season: 2, Episode: 2, AbsoluteEpisode: 14,
+		Language: "ja", Genres: []string{"Animation"}, Keywords: []string{"anime"},
+	}
+	svc := resolver.New(nil, nil, nil, config.Defaults(t.TempDir()), resolver.Options{AnimeIDs: seasonLocalAnimeMap{}})
+	t.Cleanup(func() { _ = svc.Close() })
+	const seasonLocalName = "[Erai-raws] Tensei Shitara Ken Deshita II - 02 [720p HIDIVE WEB-DL AVC AAC][7BA12B85]"
+	seasonLocal := core.Release{ID: "erai-s2e2", Name: seasonLocalName, Protocol: core.ProtocolTorrent, Size: 700 << 20, Info: releaseparse.Parse(seasonLocalName)}
+	accepted, reason, err := svc.FeedCandidate(ctx, title, seasonLocal)
+	if err != nil || reason != "" || accepted.Target == nil {
+		t.Fatalf("resolver did not accept the season-local release: reason=%q err=%v target=%+v", reason, err, accepted.Target)
+	}
+	t.Logf("resolver target: %+v", accepted.Target)
+	if !releaseMatchesTitle(accepted, title) {
+		t.Errorf("open time refused the resolver's season-local release %q", accepted.Name)
+	}
+
+	target := &core.ReleaseTarget{
+		Season: 2, Episode: 2, CanonicalSeason: 2, CanonicalEpisode: 2, AbsoluteEpisode: 14,
+		Anime: true, ShowYear: 2022, EpisodeTitle: title.Title,
+	}
+	for _, tc := range []struct {
+		name   string
+		rel    core.Release
+		accept bool
+	}{
+		{"bare number without season", core.Release{Name: "[Erai-raws] Tensei Shitara Ken Deshita - 02 [720p HIDIVE WEB-DL AVC AAC][7BA12B85]", Target: target}, false},
+		{"wrong season", core.Release{Name: "[Erai-raws] Tensei Shitara Ken Deshita II S03E02 [720p HIDIVE WEB-DL AVC AAC][7BA12B85]", Target: target}, false},
+		{"wrong episode", core.Release{Name: "[Erai-raws] Tensei Shitara Ken Deshita II - 03 [720p HIDIVE WEB-DL AVC AAC][7BA12B85]", Target: target}, false},
+		{"conflicting id", core.Release{Name: "[Erai-raws] Tensei Shitara Ken Deshita II - 02 [720p]", Target: target, TitleIDs: core.IDs{TMDB: 999}}, false},
+		{"explicit season and episode", core.Release{Name: "[Erai-raws] Tensei Shitara Ken Deshita II S02E02 [720p HIDIVE WEB-DL AVC AAC][7BA12B85]", Target: target}, true},
+		{"correct absolute number", core.Release{Name: "[Erai-raws] Tensei Shitara Ken Deshita II - 14 [720p HIDIVE WEB-DL AVC AAC][7BA12B85]", Target: target}, true},
+	} {
+		if got := releaseMatchesTitle(tc.rel, title); got != tc.accept {
+			t.Errorf("%s: open-time match = %v, want %v", tc.name, got, tc.accept)
+		}
+	}
+	for _, name := range []string{
+		"[Erai-raws] Tensei Shitara Ken Deshita - 02 [720p HIDIVE WEB-DL AVC AAC][7BA12B85]",
+		"[Erai-raws] Tensei Shitara Ken Deshita II - 03 [720p HIDIVE WEB-DL AVC AAC][7BA12B85]",
+	} {
+		rel := core.Release{ID: name, Name: name, Protocol: core.ProtocolTorrent, Size: 700 << 20, Info: releaseparse.Parse(name)}
+		feed, why, err := svc.FeedCandidate(ctx, title, rel)
+		if err == nil && why == "" && releaseMatchesTitle(feed, title) {
+			t.Errorf("resolver and open time accepted refused guard release %q", name)
+		}
+	}
+
+	payload := func(path string) []byte {
+		return []byte(`ETHER-DEBRID/1` + "\n" + `{"path":"` + path + `","size":734003200,"target":{"season":2,"episode":2,"canonicalSeason":2,"canonicalEpisode":2,"absoluteEpisode":14,"seasonLocal":true,"anime":true,"showYear":2022}}`)
+	}
+	if !payloadMatchesTitle(payload(seasonLocalName+".mkv"), title) {
+		t.Error("resumed pick payload with the resolver's season-local number was refused")
+	}
+	if payloadMatchesTitle(payload("[Erai-raws] Tensei Shitara Ken Deshita II - 03 [720p HIDIVE WEB-DL AVC AAC][7BA12B85].mkv"), title) {
+		t.Error("resumed pick payload accepted the wrong season-local episode")
+	}
+	for _, path := range []string{
+		"Tensei Shitara Ken Deshita.S01E02.mkv",
+		"Season 1/Tensei Shitara Ken Deshita - 02.mkv",
+		"Season 3/Tensei Shitara Ken Deshita - 02.mkv",
+	} {
+		if payloadMatchesTitle(payload(path), title) {
+			t.Errorf("another season's file %q passed for season 2", path)
+		}
+	}
+	if !payloadMatchesTitle(payload("Season 2/Tensei Shitara Ken Deshita - 02.mkv"), title) {
+		t.Error("the season's own file was refused")
+	}
+}
+
+func TestSeasonLocalResolverTargetSelectsDebridFile(t *testing.T) {
+	ctx := t.Context()
+	title := &core.Title{
+		Key: core.EpisodeKey(777, 2, 2), Type: core.TypeEpisode, ShowKey: core.ShowKey(777),
+		ShowTitle: "Reincarnated as a Sword", ShowOriginalTitle: "Tensei Shitara Ken Deshita",
+		ShowAlternativeTitles: []string{"Tensei Shitara Ken Deshita"}, ShowIDs: core.IDs{TMDB: 777},
+		ShowYear: 2022, Title: "A Wandering Blade", Season: 2, Episode: 2, AbsoluteEpisode: 14,
+		Language: "ja", Genres: []string{"Animation"}, Keywords: []string{"anime"},
+	}
+	svc := resolver.New(nil, nil, nil, config.Defaults(t.TempDir()), resolver.Options{AnimeIDs: seasonLocalAnimeMap{}})
+	t.Cleanup(func() { _ = svc.Close() })
+	const pattern = "[Erai-raws] Tensei Shitara Ken Deshita II - %02d [720p HIDIVE WEB-DL AVC AAC][7BA12B85]"
+	name := fmt.Sprintf(pattern, 2)
+	accepted, reason, err := svc.FeedCandidate(ctx, title, core.Release{ID: "erai-s2e2", Name: name, Protocol: core.ProtocolTorrent, Size: 700 << 20, Info: releaseparse.Parse(name)})
+	if err != nil || reason != "" || accepted.Target == nil {
+		t.Fatalf("resolver did not accept the season-local release: reason=%q err=%v target=%+v", reason, err, accepted.Target)
+	}
+	target := accepted.Target
+	raw, err := json.Marshal(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if fields["seasonLocal"] != true || target.Season != 2 || target.Episode != 2 || target.AbsoluteEpisode != 2 {
+		t.Fatalf("resolver target = %+v, want seasonLocal with Season=2 Episode=2 AbsoluteEpisode=2", target)
+	}
+	file := func(ep int) debrid.File {
+		return debrid.File{ID: fmt.Sprintf("f%02d", ep), Path: fmt.Sprintf(pattern, ep) + ".mkv", Size: 700 << 20}
+	}
+	want := file(2)
+	if got, err := debrid.ChooseKeepFile([]debrid.File{want}, target); err != nil || got.Path != want.Path {
+		t.Errorf("single file %q: chose %q err=%v", want.Path, got.Path, err)
+	}
+	var pack []debrid.File
+	for ep := 1; ep <= 12; ep++ {
+		pack = append(pack, file(ep))
+	}
+	if got, err := debrid.ChooseKeepFile(pack, target); err != nil || got.Path != want.Path {
+		t.Errorf("season pack - 01..- 12: chose %q err=%v, want %q", got.Path, err, want.Path)
+	}
+	if got, err := debrid.ChooseKeepFile([]debrid.File{file(3)}, target); err == nil {
+		t.Errorf("single file II - 03 chosen for S02E02: %q", got.Path)
+	}
 }
 
 func TestOpenTimeAnimeBareEpisodeUsesAbsoluteNumber(t *testing.T) {

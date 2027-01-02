@@ -23,6 +23,7 @@ Both modes use the same Channel v0 fields:
 | `rating` | String channel rating, which may be empty. |
 | `artwork` | Array of image objects with string `id`, `kind`, and `tag` and a `sizes` array. Each size has numeric `width` and `height` and a server-relative signed `url`. |
 | `archiveDays` | Optional positive integer catch-up retention in days. |
+| `failing` | Optional string, only while neither the channel nor any backup of it works: `recently`, or `for_a_day` once that has lasted a day. The channel stays listed and playable. Show it with a sign and words, never by colour alone. |
 | `group` | Optional string provider group. Omitted when empty. |
 | `guides` | Optional array of owner guide tab memberships, each with string `id` and `name`. May be empty. |
 

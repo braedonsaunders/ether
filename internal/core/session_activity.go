@@ -62,6 +62,17 @@ func OutputStopped(output HLSSession) bool {
 	return ok && stopped.PlaybackStopped()
 }
 
+// ContinuousOutput reports whether the player reads this output as one long
+// response. It resumes that at a byte offset, which only the release it started
+// with has: after an input swap the offset is refused and the play ends.
+//
+// This is not the same as being an HTTPSession. A segmented conversion on
+// another node has that method too.
+func ContinuousOutput(output HLSSession) bool {
+	continuous, ok := output.(interface{ ContinuousOutput() bool })
+	return ok && continuous.ContinuousOutput()
+}
+
 // MediaAccessTracker is an optional output-session extension reporting when
 // client-facing media bytes (segments, init segments, or HTTP stream bytes —
 // never session creation, playlists, or paused timelines) were last served.
@@ -78,21 +89,21 @@ const (
 
 	// SessionLivenessPaused means the client explicitly reported "paused" and
 	// had a viewer action within AwaySessionThreshold. Shown as Paused in
-	// Activity/Overview; NOT counted as an active stream for restart gating,
-	// upload budget, or stream limits.
+	// Activity/Overview; a restart waits for it. NOT counted as an active stream
+	// for upload budget or stream limits.
 	SessionLivenessPaused SessionLivenessState = "paused"
 
 	// SessionLivenessAway means the client has been paused with no viewer
 	// control action for at least AwaySessionThreshold (and within
 	// PausedSessionRetention). Excluded from active Now Playing and protocol
-	// session lists, stream limits, upload budget, and restart gating; shown in
+	// session lists, stream limits and upload budget; a restart waits for it; shown in
 	// the owner console as a single paused-since line with resources released.
 	SessionLivenessAway SessionLivenessState = "away"
 
 	// SessionLivenessStarting means the session was just opened/prepared within
 	// StartupGraceWindow and has not yet served media bytes or reported a
 	// playback position. Holds a brief stream-limit slot during client startup;
-	// visible in Activity/Overview and excluded from restart/upload-budget.
+	// visible in Activity/Overview and excluded from the upload budget.
 	SessionLivenessStarting SessionLivenessState = "starting"
 
 	// SessionLivenessOpen holds a file or live output reservation between reads.
@@ -148,7 +159,6 @@ type SessionLivenessInput struct {
 	Closed           bool
 	PreparedOnly     bool
 	StoppedBySurface bool
-	BackgroundHeld   bool
 	StopAt           time.Time
 	StartedAt        time.Time
 	OpenedAt         time.Time
@@ -221,7 +231,7 @@ func EvaluateSessionLiveness(in SessionLivenessInput, now time.Time) SessionLive
 	}
 	if in.StoppedBySurface {
 		expired := false
-		if !in.BackgroundHeld && in.ActiveReads <= 0 {
+		if in.ActiveReads <= 0 {
 			ref := latestTime(in.LastActive, in.LastMediaAt, in.LastProgressAt, in.StartedAt)
 			expired = !ref.IsZero() && now.Sub(ref) > abandonedAfter
 		}
@@ -240,7 +250,7 @@ func EvaluateSessionLiveness(in SessionLivenessInput, now time.Time) SessionLive
 		if ref.IsZero() {
 			ref = latestTime(in.LastProgressAt, in.StartedAt)
 		}
-		expired := !in.BackgroundHeld && in.ActiveReads <= 0 && PausedPastRetention(ref, now, pauseRetention)
+		expired := in.ActiveReads <= 0 && PausedPastRetention(ref, now, pauseRetention)
 		state := SessionLivenessPaused
 		if !ref.IsZero() && now.Sub(ref) >= AwaySessionThreshold {
 			state = SessionLivenessAway
@@ -256,7 +266,7 @@ func EvaluateSessionLiveness(in SessionLivenessInput, now time.Time) SessionLive
 	// reservation and expire after abandonedAfter unless background-held.
 	if in.PreparedOnly {
 		ref := latestTime(in.LastMediaAt, in.LastProgressAt, in.OpenedAt, in.StartedAt, in.LastPreroll)
-		expired := !in.BackgroundHeld && in.ActiveReads <= 0 && !ref.IsZero() && now.Sub(ref) > abandonedAfter
+		expired := in.ActiveReads <= 0 && !ref.IsZero() && now.Sub(ref) > abandonedAfter
 		if start := latestTime(in.OpenedAt, in.StartedAt); !expired && !start.IsZero() && now.Sub(start) <= startupGrace {
 			return SessionLiveness{State: SessionLivenessStarting, PlayingWindow: playingWindow}
 		}
@@ -284,7 +294,7 @@ func EvaluateSessionLiveness(in SessionLivenessInput, now time.Time) SessionLive
 	// never shown as playing, expires after abandonedAfter (~2m).
 	if !hasStarted {
 		ref := latestTime(in.StartedAt, in.LastPreroll)
-		expired := !in.BackgroundHeld && !ref.IsZero() && now.Sub(ref) > abandonedAfter
+		expired := !ref.IsZero() && now.Sub(ref) > abandonedAfter
 		if !expired {
 			startRef := latestTime(in.OpenedAt, in.StartedAt)
 			if !startRef.IsZero() && now.Sub(startRef) <= startupGrace {
@@ -300,7 +310,7 @@ func EvaluateSessionLiveness(in SessionLivenessInput, now time.Time) SessionLive
 	if !hasMedia {
 		ref = latestTime(ref, in.LastPreroll)
 	}
-	expired := !in.BackgroundHeld && !ref.IsZero() && now.Sub(ref) > idleTimeout
+	expired := !ref.IsZero() && now.Sub(ref) > idleTimeout
 	return SessionLiveness{State: SessionLivenessIdle, Expired: expired, PlayingWindow: playingWindow}
 }
 
@@ -384,8 +394,8 @@ func PlaySessionLiveness(ps *PlaySession) SessionLivenessState {
 	return SessionLivenessPlaying
 }
 
-// SessionActiveStream reports whether ps is an actively playing stream for the
-// restart/update gate and upload budget. Paused, away, idle, abandoned,
+// SessionActiveStream reports whether ps is an actively playing stream, for the
+// upload budget. Paused, away, idle, abandoned,
 // prepared-only, and stopped sessions return false.
 func SessionActiveStream(ps *PlaySession) bool {
 	return PlaySessionLiveness(ps) == SessionLivenessPlaying

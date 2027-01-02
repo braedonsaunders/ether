@@ -71,7 +71,7 @@ func (i *instance) playbackConnection(w http.ResponseWriter, r *http.Request) {
 	}
 	v, _, err := resolve(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	label, key := i.probePath(r)
@@ -102,7 +102,7 @@ func probeBudget(kbps int) int { return kbps * 4 / 5 }
 func (i *instance) reportProbe(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.deviceViewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	if i.host.Preferences == nil {
@@ -151,7 +151,7 @@ func invalidProbe(w http.ResponseWriter, detail string) {
 func (i *instance) bandwidthProbe(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	query := r.URL.Query()

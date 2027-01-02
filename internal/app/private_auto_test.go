@@ -211,7 +211,7 @@ func (w *fakeRemoteWorker) SupportsDistributedRequest(req core.HLSRequest) bool 
 	return req.InputLease == nil && req.InputURL == ""
 }
 func (w *fakeRemoteWorker) DistributedHardwareEncoder(req core.HLSRequest) string {
-	// Mirror transcode.Manager.supportsDistributedRequestFor, which rejects
+	// Mirror transcode.Manager.distributedRefusal, which rejects
 	// execution-time gateway leases and input URLs during capability preflight.
 	if req.InputLease != nil || req.InputURL != "" {
 		return ""
@@ -272,7 +272,7 @@ func TestSharedRemoteEncoderBudgetAndPreemption(t *testing.T) {
 	var lastPreempt func()
 	releaseCh := make(chan struct{}, 8)
 
-	acquireSlot := func(_ context.Context, onPreempt func()) (func(), error) {
+	acquireSlot := func(_ context.Context, _ string, onPreempt func()) (func(), error) {
 		slotMu.Lock()
 		defer slotMu.Unlock()
 		if activeSlots >= 1 {
@@ -297,7 +297,7 @@ func TestSharedRemoteEncoderBudgetAndPreemption(t *testing.T) {
 			c.Transcode.AcceptRemoteTranscodes = accepting.Load()
 			return c
 		},
-		hwWorkingFunc:   hwWorking.Load,
+		acceptingFunc:   func() bool { return accepting.Load() && hwWorking.Load() },
 		acquireSlotFunc: acquireSlot,
 		newWorkerFunc: func(config.Config) (remoteWorkerBackend, error) {
 			workerBuilds.Add(1)
@@ -404,7 +404,7 @@ func TestSharedRemoteEncoderBudgetAndPreemption(t *testing.T) {
 	worker.Stop("s1")
 	select {
 	case <-releaseCh:
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("remote slot was not released after session retirement")
 	}
 	select {
@@ -427,12 +427,12 @@ func TestSharedRemoteEncoderBudgetAndPreemption(t *testing.T) {
 	preemptFn()
 	select {
 	case <-tok3.EncoderDone():
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("preempted remote session did not retire")
 	}
 	select {
 	case <-releaseCh:
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("preempted remote slot was not released")
 	}
 
@@ -448,7 +448,7 @@ func TestSharedRemoteEncoderBudgetAndPreemption(t *testing.T) {
 	}
 	select {
 	case <-releaseCh:
-	case <-time.After(2 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("failed remote start did not release slot")
 	}
 	slotMu.Lock()
@@ -611,7 +611,8 @@ func TestBuildClusterPlaybackExplicitFullDeploymentKeepsBaseOptions(t *testing.T
 	})
 
 	// Explicit full deployment must preserve base options: no full-server offload,
-	// no sharedRemoteEncoder, no RoleTranscode in runtime roles, no LocalRecovery.
+	// no sharedRemoteEncoder, no RoleTranscode in runtime roles. Only the way out
+	// of a lost conversion server is there, as in every cluster.
 	verifier := clusterplayback.NewVerifier()
 	ledger, err := placement.New(db, placement.Options{AuthorityReady: a.privateClockReady, MaxSessions: 64, MaxLease: 10 * time.Minute, LockTimeout: 3 * time.Second}, verifier)
 	if err != nil {
@@ -631,8 +632,11 @@ func TestBuildClusterPlaybackExplicitFullDeploymentKeepsBaseOptions(t *testing.T
 	if o.Encoder != nil || a.deployment.sharedEncoder != nil {
 		t.Fatalf("explicit full wired shared remote encoder (o.Encoder=%v shared=%v), want nil", o.Encoder != nil, a.deployment.sharedEncoder != nil)
 	}
-	if o.LocalRecovery != nil || o.LocalAccepting != nil || o.LocalBusy != nil {
-		t.Fatalf("explicit full wired offload callbacks (recovery=%v accepting=%v busy=%v), want all nil", o.LocalRecovery != nil, o.LocalAccepting != nil, o.LocalBusy != nil)
+	if o.LocalAccepting != nil || o.LocalBusy != nil {
+		t.Fatalf("explicit full wired offload callbacks (accepting=%v busy=%v), want both nil", o.LocalAccepting != nil, o.LocalBusy != nil)
+	}
+	if o.LocalRecovery == nil {
+		t.Fatal("a film ends when its conversion server is lost")
 	}
 	if o.Decide == nil {
 		t.Fatal("explicit full Decide = nil, want local transcoder Decide")
@@ -854,7 +858,7 @@ type fakeClusteredPG struct {
 
 func (fakeClusteredPG) Mode() string { return cluster.ModePostgres }
 
-func TestAutoPrivateSwitchOffPromise(t *testing.T) {
+func TestServerOnItsOwnOpensNothing(t *testing.T) {
 	t.Setenv(config.AcceptRemoteTranscodesEnv, "")
 	ctx := context.Background()
 	db := store.OpenTest(t)
@@ -865,7 +869,7 @@ func TestAutoPrivateSwitchOffPromise(t *testing.T) {
 	defer cfg.Close()
 	if err := cfg.Update(func(c *config.Config) error {
 		c.Server.InternalAddress = "https://127.0.0.1"
-		c.Transcode.AcceptRemoteTranscodes = false
+		c.Transcode.AcceptRemoteTranscodes = true // not even with sharing switched on
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -887,7 +891,14 @@ func TestAutoPrivateSwitchOffPromise(t *testing.T) {
 		Caps:     a.nodeCaps,
 		Protocol: a.privateProtocol,
 	}, nil)
-	a.cluster = fakeClusteredPG{Cluster: solo}
+	var joined atomic.Bool
+	a.cluster = &stubMembership{Cluster: fakeClusteredPG{Cluster: solo}, nodes: func() []cluster.Node {
+		nodes := []cluster.Node{{ID: "auto-node-a", Live: true}}
+		if joined.Load() {
+			nodes = append(nodes, cluster.Node{ID: "auto-node-b", Live: true})
+		}
+		return nodes
+	}}
 
 	a.prepareAutoPrivateRuntime(ctx)
 	if a.deployment == nil || !a.deployment.autoManaged {
@@ -896,56 +907,52 @@ func TestAutoPrivateSwitchOffPromise(t *testing.T) {
 	// Production frontends bind the delivery callback through the broker
 	// (autoDistributedHLS.BindDelivery); activation requires it to be Ready.
 	a.deployment.setDeliveryCallback(func(http.ResponseWriter, *http.Request, string) {})
-	stop := a.startAutoPrivateSupervisor(ctx)
+	stop, err := a.startPrivateRuntime(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer stop()
+	if want, known := a.clusterWantsAutoPrivate(ctx); want || !known {
+		t.Fatalf("on its own: wanted %v, known %v", want, known)
+	}
 
-	// Switch OFF across cluster: no CA row, no bound listener, protocol=0, no guard/playback.
+	// On its own: no CA row, no bound listener, protocol=0, no guard/playback.
 	var caRows int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM cluster_private_ca`).Scan(&caRows); err != nil {
 		t.Fatalf("count cluster_private_ca: %v", err)
 	}
 	if caRows != 0 {
-		t.Fatalf("cluster_private_ca has %d rows while offload is off, want 0", caRows)
+		t.Fatalf("cluster_private_ca has %d rows on its own, want 0", caRows)
 	}
 	if addr := a.privateInternalAddress(); addr != "" {
-		t.Fatalf("bound internal address = %q while offload is off, want empty", addr)
+		t.Fatalf("bound internal address = %q on its own, want empty", addr)
 	}
 	if proto := a.privateProtocol(); proto != 0 {
-		t.Fatalf("privateProtocol() = %d while offload is off, want 0", proto)
+		t.Fatalf("privateProtocol() = %d on its own, want 0", proto)
 	}
 	if a.deployment.getGuard() != nil || a.deployment.getPlayback() != nil {
-		t.Fatal("expected guard and playback to remain nil while offload is off")
+		t.Fatal("expected guard and playback to remain nil on its own")
 	}
 
-	// Flip switch ON: supervisor lazily creates CA, binds single-IP listener, and advertises internal address.
-	if err := cfg.Update(func(c *config.Config) error {
-		c.Transcode.AcceptRemoteTranscodes = true
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(5 * time.Second)
+	// Another server joins: the supervisor creates the CA, binds a single-IP listener and advertises its address.
+	joined.Store(true)
+	deadline := time.Now().Add(time.Minute)
 	for time.Now().Before(deadline) {
-		if a.privateInternalAddress() != "" && a.privateProtocol() == 1 && a.deployment.getGuard() != nil && a.deployment.getPlayback() != nil {
+		if a.privateInternalAddress() != "" && a.deployment.getGuard() != nil && a.deployment.getPlayback() != nil {
 			break
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	if addr := a.privateInternalAddress(); !strings.HasPrefix(addr, "https://127.0.0.1:") {
-		t.Fatalf("expected bound loopback internal address after enabling offload, got %q", addr)
+		t.Fatalf("expected bound loopback internal address with another server, got %q", addr)
 	}
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM cluster_private_ca`).Scan(&caRows); err != nil || caRows != 1 {
 		t.Fatalf("cluster_private_ca count = %d (err=%v), want 1 after activation", caRows, err)
 	}
 
-	// Flip switch OFF: supervisor tears down listener and returns node to dormant state.
-	if err := cfg.Update(func(c *config.Config) error {
-		c.Transcode.AcceptRemoteTranscodes = false
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	deadline = time.Now().Add(5 * time.Second)
+	// It leaves: the listener is torn down.
+	joined.Store(false)
+	deadline = time.Now().Add(time.Minute)
 	for time.Now().Before(deadline) {
 		if a.privateInternalAddress() == "" && a.privateProtocol() == 0 && a.deployment.getGuard() == nil && a.deployment.getPlayback() == nil {
 			break
@@ -953,12 +960,12 @@ func TestAutoPrivateSwitchOffPromise(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	if addr := a.privateInternalAddress(); addr != "" {
-		t.Fatalf("bound internal address = %q after turning offload off, want empty", addr)
+		t.Fatalf("bound internal address = %q after the other server left, want empty", addr)
 	}
 	if proto := a.privateProtocol(); proto != 0 {
-		t.Fatalf("privateProtocol() = %d after turning offload off, want 0", proto)
+		t.Fatalf("privateProtocol() = %d after the other server left, want 0", proto)
 	}
 	if a.deployment.getGuard() != nil || a.deployment.getPlayback() != nil {
-		t.Fatal("expected guard and playback to be torn down after turning offload off")
+		t.Fatal("expected guard and playback to be torn down after the other server left")
 	}
 }

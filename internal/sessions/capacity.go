@@ -21,7 +21,7 @@ func capacityError(err error) error {
 	if errors.Is(err, transcode.ErrEncoderCapacity) {
 		return &frontend.TranscodeCapacityError{RetryAfter: time.Second, Cause: err}
 	}
-	if errors.Is(err, transcode.ErrTooManyTranscodes) || errors.Is(err, transcode.ErrVAAPIToneCapacity) {
+	if errors.Is(err, transcode.ErrTooManyTranscodes) {
 		return &frontend.TranscodeCapacityError{RetryAfter: 5 * time.Second, Cause: err}
 	}
 	var graphErr *transcode.GraphError
@@ -49,7 +49,7 @@ func admissionRefusalReason(err error) string {
 			msg += " (" + strings.Join(capacity.Viewers, ", ") + ")"
 		}
 		return msg
-	case errors.Is(err, transcode.ErrEncoderCapacity), errors.Is(err, transcode.ErrVAAPIToneCapacity):
+	case errors.Is(err, transcode.ErrEncoderCapacity):
 		return err.Error()
 	case errors.Is(err, transcode.ErrTooManyTranscodes), errors.Is(err, frontend.ErrTranscodeCapacity):
 		return "all video conversion slots in use"
@@ -114,18 +114,43 @@ func (b *Broker) withSourceDecision(ctx context.Context, req frontend.PlanReques
 	})
 }
 
+// namesTrack reports a request for one audio or subtitle track of a file.
+func namesTrack(intent frontend.PlayIntent) bool {
+	return intent.AudioSet || intent.AudioOrdinal != nil ||
+		intent.SubtitleSet && intent.Options.SubtitleStream >= 0 ||
+		intent.SubtitleOrdinal != nil && *intent.SubtitleOrdinal >= 0
+}
+
 func (b *Broker) withVideoCopyAdmission(ctx context.Context, req frontend.PlanRequest, title *core.Title, cap clientCapPolicy) context.Context {
-	selection, _ := core.PlaybackSourceDecision(ctx)
+	selection, ok := core.PlaybackSourceDecision(ctx)
+	selection.CheckOnly = !ok
 	candidate := copyRequest(req)
-	selection.CheckVideoCopy = func(ctx context.Context, ps *core.PlaySession) error {
-		request := copyRequest(candidate)
+	check := func(ctx context.Context, ps *core.PlaySession, request frontend.PlanRequest) error {
 		b.clearRememberedSDRViewport(ctx, &request.Intent.Options, ps.Resolution, title, candidate.Viewer.ID)
 		request.Caps.NoVideoTranscode = true
+		if err := bindSourceTracks(&request.Intent, ps.Info); err != nil {
+			return err
+		}
 		if err := b.selectPlanTracks(ctx, &request, title, ps); err != nil {
 			return err
 		}
 		_, _, err := b.admitWithClientCap(ps, &request, cap, b.admitPlanDecision)
 		return err
+	}
+	selection.CheckVideoCopy = func(ctx context.Context, ps *core.PlaySession) error {
+		err := check(ctx, ps, copyRequest(candidate))
+		if err == nil || !namesTrack(candidate.Intent) {
+			return err
+		}
+		// The app took the track's number from the file it showed, and in this copy it
+		// can be another track. Only a copy that cannot play without it either is passed
+		// over; the plan answers for the track itself.
+		request := copyRequest(candidate)
+		request.Intent.AudioOrdinal, request.Intent.SubtitleOrdinal = nil, nil
+		request.Intent.AudioSet, request.Intent.SubtitleSet = false, false
+		request.Intent.Options.AudioStream, request.Intent.Options.SubtitleStream = -1, -1
+		request.Intent.Options.BurnSubtitles = false
+		return check(ctx, ps, request)
 	}
 	return core.WithSourceDecision(ctx, selection)
 }
@@ -133,7 +158,7 @@ func (b *Broker) withVideoCopyAdmission(ctx context.Context, req frontend.PlanRe
 func (b *Broker) withOriginalSource(ctx context.Context, req frontend.PlanRequest, title *core.Title) context.Context {
 	selection, ok := core.PlaybackSourceDecision(ctx)
 	if !ok {
-		selection.Options = req.Intent.Options
+		selection.Options, selection.CheckOnly = req.Intent.Options, false
 	}
 	selection.DirectPlayCheck = func(info core.MediaInfo, release core.Release, caps core.ClientCaps) (string, bool) {
 		request := req

@@ -59,9 +59,7 @@ func TestHangingFileGivesWayToAnEqualCopy(t *testing.T) {
 						s.speedMu.Unlock()
 					}
 					h.m.checkSpeed(s, h.clock.Now())
-					for deadline := time.Now().Add(5 * time.Second); s.current().backgroundFailover.Load() && time.Now().Before(deadline); {
-						time.Sleep(time.Millisecond)
-					}
+					eventually(t, "the end of the search for another copy", func() bool { return !s.current().backgroundFailover.Load() })
 				}
 				if tc.hangs {
 					eventually(t, "another copy", func() bool { return s.current().releaseID() != "local:film" })

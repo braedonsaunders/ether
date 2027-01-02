@@ -12,6 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/perftrace"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -611,20 +612,7 @@ func retireQueueClient(ctx context.Context, tx *sql.Tx, dialect store.Dialect, u
 	if dialect == store.Postgres {
 		client = postgresQueueClient
 	}
-	rows, err := tx.QueryContext(ctx, `DELETE FROM plex_playqueues WHERE user_id=? AND (`+client+`)=? AND id<>? RETURNING id`, userID, clientID, keep)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+	return rowset.Values[int64](tx.QueryContext(ctx, `DELETE FROM plex_playqueues WHERE user_id=? AND (`+client+`)=? AND id<>? RETURNING id`, userID, clientID, keep))
 }
 
 func (s *PlayQueues) Configure(now func() time.Time, persistence *PlayQueuePersistence) {

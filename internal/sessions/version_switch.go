@@ -51,10 +51,12 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		return frontend.PlayPlan{}, err
 	}
 	if viewer.ID != s.public.ViewerID {
-		viewer, err = b.deps.ActiveViewer(ctx, s.public.ViewerID)
+		if viewer, err = b.viewer(ctx, &core.Viewer{ID: s.public.ViewerID}); err != nil {
+			return frontend.PlayPlan{}, err
+		}
 	}
-	if err != nil || !b.currentMediaPolicy(ctx, viewer, s) {
-		return frontend.PlayPlan{}, core.ErrUnauthorized
+	if err = b.mayGoOn(ctx, viewer, s); err != nil {
+		return frontend.PlayPlan{}, err
 	}
 	if s.live || s.restored {
 		return frontend.PlayPlan{}, core.ErrNotAvailable
@@ -166,7 +168,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	}
 	if !core.IsAutoVersionSelector(targetSelector) {
 		clearSDRViewport(&planReq.Intent.Options)
-		if _, err := b.checkReplacementVersionDelivery(planReq, offered, s.clientCap, sessionID); err != nil {
+		if _, err := b.checkVersionDelivery(planReq, offered, s.clientCap); err != nil {
 			return frontend.PlayPlan{}, err
 		}
 	}
@@ -234,7 +236,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		openCtx := ctx
 		if exact {
 			ctx = core.WithExplicitPlay(ctx)
-			openCtx = b.exactVersionContext(ctx, s.public.Item, targetSelector, offered)
+			openCtx, _ = b.exactVersionContext(ctx, s.public.Item, targetSelector, offered)
 			if slot := pickedSlotFor(targetSelector, chosen, offered); slot != "" {
 				openCtx = core.WithPickedVersionSlot(openCtx, targetSelector, slot)
 			}
@@ -331,25 +333,17 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 			}
 		}
 	}
-	if b.deps.SelectScopedTracks != nil || b.deps.SelectTracks != nil {
-		var selected core.DecideOptions
-		var terr error
-		if b.deps.SelectScopedTracks != nil {
-			selected, terr = b.deps.SelectScopedTracks(ctx, viewer, s.public.Device, title, ps.Info, planReq.Intent.Options, planReq.Intent.AudioSet, planReq.Intent.SubtitleSet)
-		} else {
-			selected, terr = b.deps.SelectTracks(ctx, viewer, title, ps.Info, planReq.Intent.Options, planReq.Intent.AudioSet, planReq.Intent.SubtitleSet)
-		}
-		if terr != nil {
-			return frontend.PlayPlan{}, terr
-		}
-		planReq.Intent.Options = selected
+	selected, terr := b.selectTracks(ctx, viewer, s.public.Device, planReq.Caps, title, ps.Info, planReq.Intent.Options, planReq.Intent.AudioSet, planReq.Intent.SubtitleSet)
+	if terr != nil {
+		return frontend.PlayPlan{}, terr
 	}
+	planReq.Intent.Options = selected
 	// A carried rule choice can still be dropped by normal admission.
 	planReq.Intent.SubtitleSet = manualSubtitle
 	sourceChosenAt := b.deps.Now()
 	b.clearRememberedSDRViewport(ctx, &planReq.Intent.Options, ps.Resolution, title, viewer.ID)
 	dec, originalChoice, err := b.admitWithClientCap(ps, &planReq, s.clientCap, func(source *core.PlaySession, req *frontend.PlanRequest) (core.Decision, error) {
-		return b.admitPlanReplacement(source, req, sessionID)
+		return b.admitPlanDecision(source, req)
 	})
 	decisionAt := b.deps.Now()
 	if err != nil {
@@ -490,7 +484,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	live.exactRelease = relID
 	live.autoRelease = isAuto
 	if !sameSource || pinned {
-		live.sourcePinned = pinned
+		live.sourcePinned, live.runtimePin = pinned, pinned
 	}
 	live.sourceETag = etag
 	live.streamPosition = position
@@ -700,10 +694,10 @@ func exactVersionOpenError(err error) error {
 		errors.Is(err, core.ErrReleaseIdentity):
 		return err
 	case errors.Is(err, core.ErrNotCached):
-		return &core.PickedVersionError{Uncached: true}
+		return &core.PickedVersionError{Uncached: true, Cause: err}
 	case errors.Is(err, core.ErrNotFound), errors.Is(err, core.ErrNotAvailable), errors.Is(err, core.ErrSourceChanged),
 		errors.Is(err, core.ErrSourceUnavailable), errors.Is(err, core.ErrReleaseRejected), errors.Is(err, core.ErrArticleMissing), errors.Is(err, core.ErrArchiveUnstreamable):
-		return &core.PickedVersionError{}
+		return &core.PickedVersionError{Cause: err}
 	default:
 		return err
 	}

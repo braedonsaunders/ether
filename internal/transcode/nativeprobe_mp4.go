@@ -510,12 +510,6 @@ func mp4Video(b []byte, e mp4Box, si *core.StreamInfo) error {
 			fullRange = int(c[10] >> 7)
 		}
 	}
-	displayW, displayH := 0, 0
-	if p := find("pasp"); len(p) >= 8 {
-		if h, v := int(binary.BigEndian.Uint32(p)), int(binary.BigEndian.Uint32(p[4:])); h > 0 && v > 0 {
-			displayW, displayH = si.Width*h, si.Height*v
-		}
-	}
 	if st := find("st3d"); len(st) >= 5 && st[0] == 0 {
 		switch st[4] {
 		case 0:
@@ -555,6 +549,12 @@ func mp4Video(b []byte, e mp4Box, si *core.StreamInfo) error {
 	}
 	if err != nil {
 		return err
+	}
+	displayW, displayH := 0, 0
+	if p := find("pasp"); len(p) >= 8 {
+		if h, v := int(binary.BigEndian.Uint32(p)), int(binary.BigEndian.Uint32(p[4:])); h > 0 && v > 0 {
+			displayW, displayH = si.Width*h, si.Height*v
+		}
 	}
 	containerPicture(si, primaries, matrix, fullRange, displayW, displayH)
 	switch e.typ {

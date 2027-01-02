@@ -7,8 +7,9 @@ import "errors"
 type PreparedFileRoom func(staging bool, accounted, unwritten, additional int64, candidates FileCandidates) error
 
 type diskLimit struct {
-	bytes int64
-	valid bool
+	bytes          int64
+	valid          bool
+	unlinkFailures uint64
 }
 
 func measureDiskLimit(disk DiskUsageFunc, resident int64) (diskLimit, error) {
@@ -50,7 +51,19 @@ func (c *Cache) measureFileRoom(disk DiskUsageFunc, files FilePool, separate boo
 	if err != nil {
 		return diskLimit{}, err
 	}
-	if !separate {
+	if !separate && c.shared == nil {
+		c.mu.Lock()
+		resident += c.used
+		failures := c.unlinkFailures.Load()
+		sample := c.writtenPreviewsLocked()
+		c.mu.Unlock()
+		limit, err := measureDiskLimit(disk, resident)
+		limit.unlinkFailures = failures
+		if err == nil {
+			limit.bytes += c.stillWritten(sample)
+		}
+		return limit, err
+	} else if !separate {
 		segments, _, err := c.segmentAllocation()
 		if err != nil {
 			return diskLimit{}, err

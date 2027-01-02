@@ -17,7 +17,7 @@ func velaDirectLivePlayback(ctx context.Context, tuneID string, channel Channel)
 	return &core.VelaLivePlayback{
 		SessionID: identity.SessionID,
 		DeviceID:  identity.DeviceID,
-		Channel:   &core.LiveChannel{ID: channel.ID, Name: channel.Name, Number: channel.Number},
+		Channel:   &core.LiveChannel{ID: channel.ID, Name: channel.displayName(), Number: channel.Number},
 	}
 }
 
@@ -60,7 +60,7 @@ func (s *Service) emitDirectVelaPlayback(ctx context.Context, ss *session, kind 
 	ss.mu.Lock()
 	identity := ss.velaLive
 	if (observation != nil && observation != identity) || identity == nil || identity.SessionID == "" || !ss.ready ||
-		(ss.closed != (kind == "SessionStopped")) || (kind == "SessionStopped" && ss.velaReplaced) {
+		((ss.closed || ss.parked()) != (kind == "SessionStopped")) || (kind == "SessionStopped" && ss.velaReplaced.Load()) {
 		ss.mu.Unlock()
 		return
 	}

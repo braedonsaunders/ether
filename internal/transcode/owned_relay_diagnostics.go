@@ -60,6 +60,8 @@ func (s *Session) recordRelayExitLocked(r *run, err error) string {
 		if reason == "" {
 			reason = "producer stopped"
 		}
+	case r.leftCard:
+		reason = "no picture from the card"
 	case r.stalled:
 		reason = "encoder stalled"
 	case r.decodeFallback != "":
@@ -67,7 +69,7 @@ func (s *Session) recordRelayExitLocked(r *run, err error) string {
 	}
 	s.log.Info("owned relay encoder exited", "run", r.seq, "reason", reason,
 		"exit_status", status, "stderr", last, "media_error", mediaError, "segments", r.produced)
-	if stopping || s.liveTarget > 0 || r.produced > 0 {
+	if stopping || s.liveTarget > 0 || r.produced > 0 || r.leftCard {
 		return ""
 	}
 	var argumentError string

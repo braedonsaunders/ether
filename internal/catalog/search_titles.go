@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/schedule"
 )
 
@@ -82,12 +83,10 @@ const (
 	searchSuffixCost     = 0.10
 )
 
-// searchAffinityBoost lifts a title the viewer has watched, started or
-// rated (core.SearchAffinity) above equally good matches they do not know,
-// as a PMS library holds the viewer's own titles; searchServerBoost, less,
-// a title only someone else on this server knows (PMS's library is the
-// household's). Both are less than the gap between the exact title and a
-// title it begins, so they never bury the title the viewer typed.
+// In a search for several titles at once searchAffinityBoost lifts a title the
+// viewer has watched, started or rated (core.SearchAffinity) above equally good
+// matches they do not know; searchServerBoost, less, a title only someone else
+// on this server knows. The stored search does the same (storedSearchScored).
 const (
 	searchAffinityBoost = 0.06
 	searchServerBoost   = 0.04
@@ -109,21 +108,15 @@ func applySearchAffinity(ctx context.Context, items []core.Title) {
 	}
 	known := fn(ctx, keys)
 	for i := range items {
-		items[i].SearchScore = searchScoreWithAffinity(items[i].SearchScore, known[items[i].Key])
-	}
-}
-
-func searchScoreWithAffinity(score float64, affinity int) float64 {
-	if score <= 0 {
-		return score
-	}
-	switch affinity {
-	case core.AffinityViewer:
-		return score + searchAffinityBoost
-	case core.AffinityServer:
-		return score + searchServerBoost
-	default:
-		return score
+		if items[i].SearchScore <= 0 {
+			continue
+		}
+		switch known[items[i].Key] {
+		case core.AffinityViewer:
+			items[i].SearchScore += searchAffinityBoost
+		case core.AffinityServer:
+			items[i].SearchScore += searchServerBoost
+		}
 	}
 }
 
@@ -140,12 +133,26 @@ type searchIndexState struct {
 	at         time.Time // when the last build finished
 	next       time.Time // earliest next build after a failure
 	building   chan struct{}
+	begun      time.Time // when the running build began
 }
 
 // WarmSearch opens the saved, file-backed tail after public readiness.
 func (c *Catalog) WarmSearch(ctx context.Context) {
 	if ctx.Err() == nil {
 		c.startTailLoad()
+	}
+}
+
+// WarmTitleIndex builds the title index in memory while an upgrade still fills
+// the stored search: until then it ranks every search, and without it only the
+// literal match answers, which knows no series, no typing errors and no other
+// spellings. A small host leaves it to the first search.
+func (c *Catalog) WarmTitleIndex(ctx context.Context) {
+	if hoststat.SmallMemoryHost() {
+		return
+	}
+	if ready, err := c.StoredSearchReady(ctx); err == nil && !ready {
+		c.requestSearchIndex()
 	}
 }
 
@@ -181,7 +188,7 @@ func (c *Catalog) searchIndexes(ctx context.Context, withTail bool) *titleIndex 
 		tailDone = c.startTailLoad()
 	}
 	ix, titleDone := c.requestSearchIndex()
-	if ix != nil {
+	if ix != nil || c.searchIndexSlow() {
 		titleDone = nil
 	}
 	waitSearchLoads(ctx, titleDone, tailDone)
@@ -228,7 +235,7 @@ func (c *Catalog) requestSearchIndex() (*titleIndex, <-chan struct{}) {
 	stale := ix == nil || (gen != st.gen && now.Sub(st.at) >= searchIndexRefresh) || now.Sub(st.at) >= searchIndexMaxAge
 	if stale && st.building == nil && !now.Before(st.next) && c.beginBackground() {
 		done := make(chan struct{})
-		st.building = done
+		st.building, st.begun = done, time.Now()
 		go c.rebuildSearchIndex(gen, done)
 	}
 	return ix, st.building
@@ -237,7 +244,7 @@ func (c *Catalog) requestSearchIndex() (*titleIndex, <-chan struct{}) {
 // searchIndex waits briefly for the first snapshot when requested.
 func (c *Catalog) searchIndex(ctx context.Context, wait bool) *titleIndex {
 	ix, building := c.requestSearchIndex()
-	if ix != nil || building == nil || !wait {
+	if ix != nil || building == nil || !wait || c.searchIndexSlow() {
 		return ix
 	}
 	timer := time.NewTimer(searchIndexFirstWait)
@@ -248,6 +255,16 @@ func (c *Catalog) searchIndex(ctx context.Context, wait bool) *titleIndex {
 	case <-ctx.Done():
 	}
 	return c.searchIx.ix.Load()
+}
+
+// searchIndexSlow reports whether the running build has taken longer than a
+// search waits for it. On a large library it takes seconds: a search that comes
+// in the middle answers from the literal match at once.
+func (c *Catalog) searchIndexSlow() bool {
+	st := &c.searchIx
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.building != nil && time.Since(st.begun) >= searchIndexFirstWait
 }
 
 // searchIndexBuilding reports whether an index build is running.
@@ -262,7 +279,9 @@ func (c *Catalog) rebuildSearchIndex(gen uint64, done chan struct{}) {
 	defer c.background.Done()
 	st := &c.searchIx
 	defer close(done)
-	ctx, cancel := context.WithTimeout(context.Background(), searchIndexBuildTimeout)
+	ctx, stop := c.shutdownContext(context.Background())
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, searchIndexBuildTimeout)
 	defer cancel()
 	started := time.Now()
 	st.freshMu.Lock()
@@ -276,7 +295,9 @@ func (c *Catalog) rebuildSearchIndex(gen uint64, done chan struct{}) {
 	st.building = nil
 	if err != nil {
 		st.next = c.now().Add(searchIndexRetry)
-		c.log.Warn("catalog: build title search index", "err", err)
+		if !errors.Is(err, context.Canceled) { // the server stops
+			c.log.Warn("catalog: build title search index", "err", err)
+		}
 		return
 	}
 	// Publish the new index and retire its overlay as one snapshot.
@@ -369,7 +390,10 @@ func (c *Catalog) loadTitleIndex(ctx context.Context) (*titleIndex, error) {
 			return nil, ctx.Err()
 		}
 	}
-	ix := buildTitleSnapshot(titles, true)
+	ix, err := buildTitleSnapshot(ctx, titles, true)
+	if err != nil {
+		return nil, err
+	}
 	ix.byKey = slices.Clone(ix.keys)
 	slices.Sort(ix.byKey)
 	childShort, err := c.loadShortChildIndex(ctx)
@@ -378,7 +402,7 @@ func (c *Catalog) loadTitleIndex(ctx context.Context) (*titleIndex, error) {
 	}
 	ix.childShort = childShort
 	ix.buildShortHeads()
-	return ix, nil
+	return ix, ctx.Err()
 }
 
 // titleIndexBuilder accumulates names in title order.
@@ -479,7 +503,7 @@ func franchiseSearchName(name string) string {
 	return strings.Join(words, " ")
 }
 
-func (b *titleIndexBuilder) finish(ix *titleIndex) {
+func (b *titleIndexBuilder) finish(ctx context.Context, ix *titleIndex) error {
 	if len(b.franchises) > 0 {
 		for len(b.franchiseOf) < len(b.words) {
 			b.franchiseOf = append(b.franchiseOf, -1)
@@ -499,6 +523,9 @@ func (b *titleIndexBuilder) finish(ix *titleIndex) {
 	var ids []uint32
 	ends := make([]int, len(b.words))
 	for t, keys := range b.words {
+		if t%256 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		for _, k := range keys {
 			w := ix.lx.find(k)
 			if w < 0 || seen[w] == uint32(t+1) {
@@ -548,6 +575,7 @@ func (b *titleIndexBuilder) finish(ix *titleIndex) {
 	}
 	ix.joinOff = append(ix.joinOff, uint32(jb.Len()))
 	ix.joinBlob = jb.String()
+	return nil
 }
 
 // searchNames keeps the display name first and gives original and English
@@ -1109,6 +1137,9 @@ func (ix *titleIndex) franchiseScore(q searchQuery, t uint32, scratch *[]int) fl
 	}
 	s := scoreName(q, strings.Fields(ix.franchises[ix.franchiseOf[t]]), scratch)
 	switch {
+	case s >= 0.96:
+		// With or without its article alike, as in the stored search.
+		return searchFranchiseScore
 	case s >= searchConfident:
 		return searchFranchiseScore - (1-min(s, 1))*0.1
 	case s >= 0.86:
@@ -1211,7 +1242,10 @@ func TitleNameLeads(query string) func(core.Title) bool {
 // They differ for a title that lacks the article the viewer typed: it answers
 // the query, but leads no group ("the godfather" and a film called "Godfather").
 func titleNameRanks(query string) func(core.Title) (rank, evidence TitleNameRank) {
-	q := parseSearchQuery(query)
+	return nameRanksOf(parseSearchQuery(query))
+}
+
+func nameRanksOf(q searchQuery) func(core.Title) (rank, evidence TitleNameRank) {
 	correct := spellDistance(q.join) > 0
 	var scratch []int
 	return func(title core.Title) (rank, evidence TitleNameRank) {

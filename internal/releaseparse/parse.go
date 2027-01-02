@@ -63,6 +63,17 @@ var (
 // Bare website stamps require a known host and a spaced dash to preserve domain-like titles.
 var reLeadingSiteWatermark = regexp.MustCompile(`(?i)^(?:\[www\.[^\]]+\]\s*[-–—]?\s*|www\.(?:5movierulz\.company|1tamilmv\.de)[ \t]+[-–—][ \t]+)`)
 
+// The title before an episode number doesn't begin with a website.
+var reSiteBeforeEpisode = regexp.MustCompile(`(?i)^www(?:\.[a-z0-9-]+)+[ \t]+[-–—][ \t]+(.+\bS\d{1,2}E\d{1,3}\b.*)$`)
+
+func stripSiteWatermark(raw string) string {
+	raw = strings.TrimSpace(reLeadingSiteWatermark.ReplaceAllString(raw, ""))
+	if rest := reSiteBeforeEpisode.FindStringSubmatch(raw); rest != nil {
+		return rest[1]
+	}
+	return raw
+}
+
 var containers = map[string]bool{
 	"mkv": true, "mp4": true, "avi": true, "m4v": true, "mov": true,
 	"wmv": true, "ts": true, "m2ts": true, "webm": true, "mpg": true, "mpeg": true,
@@ -136,7 +147,7 @@ func parseWithTail(name string) (info core.ReleaseInfo, tail string) {
 	if raw == "" {
 		return info, ""
 	}
-	raw = strings.TrimSpace(reLeadingSiteWatermark.ReplaceAllString(raw, ""))
+	raw = stripSiteWatermark(raw)
 	if raw == "" {
 		return info, ""
 	}
@@ -309,6 +320,12 @@ func parseWithTail(name string) (info core.ReleaseInfo, tail string) {
 		info.Subbed = true
 	}
 	title, titleEnd := extractTitle(spaced, yearAt, markerAt, airAt, metaAt, floor, &info)
+	// A parenthesized Russian pack description may precede the original title.
+	if len(info.Seasons) > 1 && strings.Contains(upper, "СЕЗОНЫ") && !strings.Contains(title, " / ") {
+		if m := reRussianPackAlias.FindStringSubmatch(raw); m != nil {
+			title += " / " + m[1]
+		}
+	}
 	info.Title = title
 	info.Edition = resolveEdition(explicitEdition, spaced[titleEnd:], true)
 	if layout, title := stereoName(normStem, spaced, yearAt, markerAt, airAt, metaAt); layout != "" {
@@ -436,8 +453,19 @@ var theatreCopyTags = []string{
 	"MD", "LD", "LINE", "MIC",
 	"HD-CAM", "HQ-CAM", "NEWCAM",
 	"TS-RIP", "TCRIP", "TC-RIP",
+	"CAM2DVD", "TS2DVD", "TC2DVD",
 	"PDVD", "PREDVD", "PRE-DVD", "PREDVDRIP", "HDPRE",
 }
+
+// joinedCinemaTag matches a cinema tag written straight onto the resolution
+// ("1080pCAM", "720pHDTS"), where neither half is a token of its own. An
+// interlaced picture ("1080i") comes from television, not from a cinema.
+// joinedShortTag is a bare TS or TC there: TV captures carry TS for "transport
+// stream", so like the separate tag it gives way to any other source.
+var (
+	joinedCinemaTag = regexp.MustCompile(`(?i)\b((?:2160|1080|720|576|540|480|360)p)((?:HD|HQ|NEW)?CAM(?:RIP)?|HDT[SC]|(?:HD)?T[SC]RIP|TELESYNC|TELECINE)\b`)
+	joinedShortTag  = regexp.MustCompile(`(?i)\b((?:2160|1080|720|576|540|480|360)p)(T[SC])\b`)
+)
 
 // overrideSource applies the CAM and screener overrides to source: an explicit
 // low-quality tag outranks a contradictory WEB/BD claim. Only release
@@ -445,7 +473,8 @@ var theatreCopyTags = []string{
 // film's title.
 func overrideSource(source core.Source, spaced string, floor int, group string) core.Source {
 	metadata := " " + strings.ToUpper(spaced[max(floor, 0):]) + " "
-	if containsAny(metadata, " HDCAM", " HD CAM", " CAM ", " CAM-", "CAMRIP", " HQCAM", " HDTS", " HD-TS", " TSRIP", " HDTC", " HD-TC", " TELESYNC", " TELECINE", " HQ PRE ", " HQ-PRE ") {
+	if containsAny(metadata, " HDCAM", " HD CAM", " CAM ", " CAM-", "CAMRIP", " HQCAM", " HDTS", " HD-TS", " TSRIP", " HDTC", " HD-TC", " TELESYNC", " TELECINE", " HQ PRE ", " HQ-PRE ") ||
+		joinedCinemaTag.MatchString(metadata) {
 		return core.SourceCam
 	}
 	// MD ("mic dubbed") audio was recorded with a microphone in a cinema
@@ -483,6 +512,8 @@ var (
 )
 
 func parseNativeSource(metadata string, source core.Source) core.NativeSource {
+	metadata = joinedCinemaTag.ReplaceAllString(metadata, "$1 $2")
+	metadata = joinedShortTag.ReplaceAllString(metadata, "$1 $2")
 	switch {
 	case telecineTag.MatchString(metadata):
 		return core.NativeSourceTelecine
@@ -823,7 +854,8 @@ func parseEpisodesWithRaw(raw, spaced, upper string, info *core.ReleaseInfo) int
 }
 
 func parseStandardEpisodes(raw, spaced, upper string, info *core.ReleaseInfo) int {
-	if containsAny(upper, "СЕЗОН", "СЕРИ") {
+	russian := containsAny(upper, "СЕЗОН", "СЕРИ")
+	if russian {
 		if at := parseRussianEpisodes(spaced, info); at >= 0 {
 			return at
 		}
@@ -949,6 +981,12 @@ func parseStandardEpisodes(raw, spaced, upper string, info *core.ReleaseInfo) in
 		if episode, at, ok := parseDashEpisode(spaced); ok {
 			info.Episodes = []int{episode}
 			return at
+		}
+	}
+	if russian {
+		if count := reRussianCount.FindStringIndex(spaced); count != nil {
+			info.FullSeason = true
+			return count[0]
 		}
 	}
 	return -1
@@ -1771,7 +1809,7 @@ func parseSource(upper string, metadataWeb bool) core.Source {
 		return core.SourceWEBDL
 	case containsAny(upper, "HDCAM", " HD CAM", " CAM ", " CAM-", "CAMRIP", "HQCAM", "HDTS", "HD-TS", "TSRIP", "HDTC", "HD-TC", " TELESYNC", " TELECINE", " TS ", " TC ", "-TS ", "-TC "):
 		return core.SourceCam
-	case strings.HasSuffix(strings.TrimSpace(upper), "CAM"):
+	case strings.HasSuffix(strings.TrimSpace(upper), "CAM"), joinedShortTag.MatchString(upper):
 		return core.SourceCam
 	}
 	return core.SourceUnknown
@@ -1909,4 +1947,10 @@ func extractTitle(spaced string, yearAt, markerAt, airAt, metaAt, floor int, inf
 // air year. Releases omitting a year remain eligible.
 func SeriesYearMatches(releaseYear, showYear int) bool {
 	return releaseYear == 0 || showYear == 0 || releaseYear == showYear
+}
+
+// EpisodeYearMatches also takes the year in which the episode is out: a name can carry
+// its season's year. Which of several series of one name is meant is asked elsewhere.
+func EpisodeYearMatches(releaseYear, showYear, episodeYear int) bool {
+	return SeriesYearMatches(releaseYear, showYear) || releaseYear > showYear && releaseYear == episodeYear
 }

@@ -37,6 +37,7 @@ type continuousStore struct {
 	budgeted bool
 
 	mu      sync.Mutex
+	conns   int // open upload connections
 	files   map[string]*storeFile
 	order   []string // segment files in arrival order, for the memory window
 	queue   chan storeJob
@@ -48,12 +49,12 @@ type continuousStore struct {
 	retainers int
 	destroyed bool
 	onDestroy func()
-	// writeFile persists DVR history (os.WriteFile; tests stall it).
-	writeFile func(string, []byte, os.FileMode) error
+	// writeFile persists DVR history (tests stall it).
+	writeFile func(string, storeBody) error
 }
 
 type storeFile struct {
-	data     []byte // nil once only the disk copy remains
+	data     storeBody // nil once only the disk copy remains
 	onDisk   bool
 	dvr      *LiveDVRFile
 	received time.Time
@@ -61,7 +62,7 @@ type storeFile struct {
 
 type storeJob struct {
 	name   string
-	data   []byte
+	data   storeBody
 	remove bool
 }
 
@@ -86,10 +87,8 @@ func newBudgetedContinuousStore(dir string, keep int, notify func(), cache *Live
 		ln.Close()
 		return nil, err
 	}
-	s := &continuousStore{dir: dir, token: hex.EncodeToString(b[:]), ln: ln, keep: max(keep, 4), notify: notify, files: map[string]*storeFile{}, queue: make(chan storeJob, storeQueue), done: make(chan struct{}), writeFile: os.WriteFile}
-	// ffmpeg keeps its PUT connections open between segments; an idle
-	// close would make it reconnect on the publication path.
-	s.srv = &http.Server{Handler: http.HandlerFunc(s.serveHTTP), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 10 * time.Minute, ErrorLog: log.New(io.Discard, "", 0)}
+	s := &continuousStore{dir: dir, token: hex.EncodeToString(b[:]), ln: ln, keep: max(keep, 4), notify: notify, files: map[string]*storeFile{}, queue: make(chan storeJob, storeQueue), done: make(chan struct{}), writeFile: writeStoreFile}
+	s.srv = &http.Server{Handler: http.HandlerFunc(s.serveHTTP), ReadHeaderTimeout: 10 * time.Second, ErrorLog: log.New(io.Discard, "", 0), ConnState: s.connState}
 	if cache != nil {
 		s.budgeted = true
 		if rewind {
@@ -144,6 +143,26 @@ func storeSequence(name string) (int64, bool) {
 	return seq, err == nil
 }
 
+func (s *continuousStore) connState(_ net.Conn, state http.ConnState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch state {
+	case http.StateNew:
+		s.conns++
+	case http.StateClosed:
+		s.conns--
+	}
+}
+
+// uploading reports whether something may still arrive. ffmpeg does not wait for the
+// answer to its last upload: it can have ended before that is stored. Its connections
+// close behind what they carried.
+func (s *continuousStore) uploading() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.conns > 0
+}
+
 func (s *continuousStore) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	run, name, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	if !ok || !strings.HasPrefix(run, s.token) || name == "" || strings.ContainsAny(name, "/\\") || name != filepath.Base(name) {
@@ -152,8 +171,8 @@ func (s *continuousStore) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodPut, http.MethodPost:
-		data, err := readContinuousBody(r.Body, r.ContentLength)
-		if err != nil || len(data) > storeMaxBody {
+		data, err := readContinuousBody(w, r)
+		if err != nil {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}
@@ -170,18 +189,91 @@ func (s *continuousStore) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// A known HTTP body size avoids allocation growth as compressed segments
-// arrive. FFmpeg may use chunked uploads, which still need the bounded read.
-func readContinuousBody(body io.Reader, length int64) ([]byte, error) {
-	if length > storeMaxBody {
+// FFmpeg usually sends chunked PUTs. Keep their pieces in the live window
+// and give the same slices to the DVR writer, without assembling a second
+// segment at EOF. All but the last piece are the same size.
+type storeBody [][]byte
+
+const storePiece = 64 << 10
+
+func readContinuousBody(w http.ResponseWriter, r *http.Request) (storeBody, error) {
+	remaining := r.ContentLength
+	if remaining > storeMaxBody {
 		return nil, errors.New("continuous upload exceeds maximum size")
 	}
-	if length > 0 {
-		data := make([]byte, int(length))
-		_, err := io.ReadFull(body, data)
-		return data, err
+	body := http.MaxBytesReader(w, r.Body, storeMaxBody)
+	var data storeBody
+	for {
+		size := storePiece
+		if remaining > 0 {
+			size = min(size, int(remaining))
+		}
+		piece := make([]byte, size)
+		n := 0
+		var err error
+		// ReadFull would turn a normal partial last piece into the same
+		// ErrUnexpectedEOF that signals a broken chunked upload.
+		for n < size && err == nil {
+			var read int
+			read, err = body.Read(piece[n:])
+			n += read
+		}
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		if err == io.EOF && remaining > int64(n) {
+			return nil, io.ErrUnexpectedEOF
+		}
+		if n > 0 || len(data) == 0 {
+			piece = piece[:n:n]
+			if n < size/2 {
+				piece = bytes.Clone(piece)
+			}
+			data = append(data, piece)
+		}
+		remaining -= int64(n)
+		if err == io.EOF || remaining == 0 {
+			return data, nil
+		}
 	}
-	return io.ReadAll(io.LimitReader(body, storeMaxBody+1))
+}
+
+func (b storeBody) size() int {
+	if len(b) == 0 {
+		return 0
+	}
+	return (len(b)-1)*len(b[0]) + len(b[len(b)-1])
+}
+
+// ReadAt backs independent SectionReaders, including seeks across pieces.
+func (b storeBody) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off >= int64(b.size()) {
+		return 0, io.EOF
+	}
+	n := 0
+	stride := int64(len(b[0]))
+	for _, part := range b[off/stride:] {
+		n += copy(p[n:], part[off%stride:])
+		if n == len(p) {
+			return n, nil
+		}
+		off = 0
+	}
+	return n, io.EOF
+}
+
+func writeStoreFile(name string, data storeBody) error {
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	for _, piece := range data {
+		if _, err := f.Write(piece); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
+	return f.Close()
 }
 
 func storeSegment(name string) bool {
@@ -192,12 +284,12 @@ func (s *continuousStore) put(name string, data []byte) {
 	s.mu.Lock()
 	run := s.run
 	s.mu.Unlock()
-	s.putFrom(run, name, data)
+	s.putFrom(run, name, storeBody{data})
 }
 
 // putFrom stores one upload unless its run has been replaced. The check and
 // the store are one step.
-func (s *continuousStore) putFrom(run, name string, data []byte) bool {
+func (s *continuousStore) putFrom(run, name string, data storeBody) bool {
 	s.mu.Lock()
 	if s.closed || run != s.run {
 		s.mu.Unlock()
@@ -219,7 +311,7 @@ func (s *continuousStore) putFrom(run, name string, data []byte) bool {
 		s.order = append(s.order, name)
 		if s.dvr != nil {
 			if seq, ok := storeSequence(name); ok {
-				f.dvr = s.dvr.Save(seq, data)
+				f.dvr = s.dvr.save(seq, data)
 			}
 		} else if !s.budgeted {
 			select {
@@ -275,7 +367,7 @@ func (s *continuousStore) write() {
 			_ = os.Remove(path)
 			continue
 		}
-		err := s.writeFile(path, job.data, 0o600)
+		err := s.writeFile(path, job.data)
 		s.mu.Lock()
 		if f := s.files[job.name]; f != nil && err == nil {
 			f.onDisk = true
@@ -302,7 +394,7 @@ func (s *continuousStore) size(name string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if f := s.files[name]; f != nil {
-		return len(f.data)
+		return f.data.size()
 	}
 	return 0
 }
@@ -310,7 +402,7 @@ func (s *continuousStore) retained(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f := s.files[name]
-	return !s.destroyed && f != nil && (len(f.data) > 0 ||
+	return !s.destroyed && f != nil && (f.data.size() > 0 ||
 		(f.data == nil && (f.dvr.Ready() || !s.budgeted && f.onDisk)))
 }
 
@@ -325,7 +417,7 @@ func (s *continuousStore) open(name string) (io.ReadSeeker, time.Time, func(), e
 	data, received, disk := f.data, f.received, f.dvr
 	s.mu.Unlock()
 	if data != nil {
-		return bytes.NewReader(data), received, func() {}, nil
+		return io.NewSectionReader(data, 0, int64(data.size())), received, func() {}, nil
 	}
 	if s.budgeted {
 		if disk == nil {
@@ -344,15 +436,18 @@ func (s *continuousStore) open(name string) (io.ReadSeeker, time.Time, func(), e
 	return file, f.received, func() { file.Close() }, nil
 }
 
-// read returns immutable bytes for a playlist, init section or DASH track
-// extraction. Memory-backed segments can be shared with the caller.
+// read borrows immutable playlist and init bytes. A segment is always
+// a private copy so DASH can edit boxes without changing the live window.
 func (s *continuousStore) read(name string) ([]byte, bool) {
 	s.mu.Lock()
 	f := s.files[name]
 	if f != nil && f.data != nil {
 		data := f.data
 		s.mu.Unlock()
-		return data[:len(data):len(data)], true
+		if len(data) == 1 && !storeSegment(name) {
+			return data[0], true
+		}
+		return bytes.Join(data, nil), true
 	}
 	s.mu.Unlock()
 	r, _, done, err := s.open(name)

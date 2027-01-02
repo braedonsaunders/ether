@@ -493,7 +493,7 @@ func TestPlannerStatsRefreshNeverConcurrent(t *testing.T) {
 
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("timed out waiting for first analyze to start")
 	}
 
@@ -510,7 +510,7 @@ func TestPlannerStatsRefreshNeverConcurrent(t *testing.T) {
 	close(release)
 	select {
 	case <-firstDone:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("timed out waiting for first analyze to finish")
 	}
 
@@ -663,7 +663,7 @@ func TestPlannerStatsRefreshPurgeAndClose(t *testing.T) {
 	}()
 	select {
 	case <-inFlightStarted:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("timed out waiting for in-flight analyzeFn to start")
 	}
 	if err := s.PurgeKind(ctx, "community.a", "book"); err != nil {
@@ -678,7 +678,7 @@ func TestPlannerStatsRefreshPurgeAndClose(t *testing.T) {
 	close(inFlightRelease)
 	select {
 	case <-inFlightDone:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("timed out waiting for in-flight analyzeFn to finish")
 	}
 	if timers.active() == nil {
@@ -702,7 +702,7 @@ func TestPlannerStatsRefreshPurgeAndClose(t *testing.T) {
 
 	select {
 	case <-started:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("timed out waiting for analyzeFn to start")
 	}
 

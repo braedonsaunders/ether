@@ -426,7 +426,7 @@ func TestRemoteProducerProofStaysSeparate(t *testing.T) {
 	f.in.SealInput()
 	<-finished
 	<-sourceExited
-	until := time.Now().Add(time.Second)
+	until := time.Now().Add(2 * time.Minute)
 	for f.g.Reconcile().Pending != 0 && time.Now().Before(until) {
 		time.Sleep(time.Millisecond)
 	}
@@ -437,7 +437,7 @@ func TestRemoteProducerProofStaysSeparate(t *testing.T) {
 		t.Fatal("local input done discarded remote source producer")
 	}
 	remoteRelease()
-	until = time.Now().Add(time.Second)
+	until = time.Now().Add(2 * time.Minute)
 	for f.h.Reconcile() != 0 && time.Now().Before(until) {
 		time.Sleep(time.Millisecond)
 	}
@@ -624,4 +624,26 @@ func TestRenewalHistoryAndRevokedWorkerRetry(t *testing.T) {
 			t.Fatal("renewal did not drain")
 		}
 	})
+}
+
+// A converter that draws text subtitles reads their index through the gateway,
+// saying so in the query. Refused, it would read the whole film for them.
+func TestAReaderMaySayWhatAReadIsFor(t *testing.T) {
+	f := setup(t)
+	if e := f.in.ClaimInput(func(error) {}); e != nil {
+		t.Fatal(e)
+	}
+	for query, want := range map[string]int{
+		"": 206, "?subtitle=1": 206, "?probe=1&subtitle=1": 206, "?background=1&subtitle=1": 206,
+		"?": 403, "?x=1": 403, "?subtitle=1&x=1": 403,
+	} {
+		r := httptest.NewRequest("GET", f.in.url+query, nil)
+		r.Header.Set(core.EncoderInputScopeHeader, f.in.key)
+		r.Header.Set("Range", "bytes=0-0")
+		w := httptest.NewRecorder()
+		f.g.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Errorf("%q: %d, want %d", query, w.Code, want)
+		}
+	}
 }

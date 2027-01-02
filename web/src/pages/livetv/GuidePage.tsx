@@ -144,7 +144,10 @@ export function GuidePage({
   const guideSource = guideSourceId ? sources.find((s) => s.id === guideSourceId) : undefined;
 
   // Coverage over live IPTV channels (virtual channels build their own).
-  const live = useMemo(() => channels.filter((c) => c.kind === "iptv" && c.enabled), [channels]);
+  const live = useMemo(
+    () => channels.filter((c) => c.kind === "iptv" && c.enabled && !c.tidy?.event),
+    [channels],
+  );
   const missing = useMemo(
     () => live.filter((c) => coverage && !hasListings(coverage.get(c.id))).length,
     [live, coverage],

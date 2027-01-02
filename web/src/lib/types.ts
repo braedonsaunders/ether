@@ -108,7 +108,7 @@ export interface PluginIndexerRow {
 
 /** GET/PUT /indexer-order: the one search order over both kinds of row. */
 export interface IndexerOrder {
-  /** Owner indexer ids and plugin source ids, searched first to last. */
+  /** Owner indexer ids and plugin source ids, by priority. */
   order: string[];
   plugins: PluginIndexerRow[];
   animeOnly?: string[];
@@ -270,6 +270,8 @@ export interface SiteUpdateReport {
 export type DebridKind = string;
 
 /** One registered debrid service, as GET /status/debrid reports it. */
+export type MediaDelivery = "relay" | "auto" | "redirect";
+
 export interface DebridKindInfo {
   defaultBaseUrl?: string;
   kind: string;
@@ -281,6 +283,8 @@ export interface DebridKindInfo {
     torrentList?: boolean;
     cacheVerdicts?: boolean;
     cachedPlaybackOnly?: boolean;
+    /** Its download link may go to a player, so delivery can be chosen. */
+    deliveryChoice?: boolean;
   };
   /** The service runs against an owner-chosen endpoint (see baseUrl). */
   needsBaseUrl?: boolean;
@@ -389,6 +393,7 @@ export interface DebridProviderStatus {
   enabled: boolean;
   priority: number;
   state: "ok" | "backoff" | "auth_failed" | "disabled" | string;
+  authReason?: string;
   lastError?: string;
   backoffUntil?: string;
   rateLimitedUntil?: string;
@@ -500,7 +505,9 @@ export interface EtherConfig {
   posters?: PosterProviderConfig;
   availability?: AvailabilityConfig;
   server: {
-    mediaDelivery?: "relay" | "auto" | "redirect";
+    mediaDelivery?: MediaDelivery;
+    /** Counts over mediaDelivery for the debrid services it names. */
+    mediaDeliveryProviders?: Record<string, MediaDelivery>;
     startupAnimation?: boolean;
     port: number;
     consolePort?: number;
@@ -707,6 +714,9 @@ export interface EtherConfig {
     migrationNote?: { at: string; dismissed: boolean } | null;
   };
   transcode: {
+    seekPreviews?: boolean;
+    /** Make thumbnails before anyone seeks. */
+    seekPreviewsAhead?: boolean;
     pauseReleaseMinutes?: number;
     videoTranscoding?: "on" | "off";
     ffmpegPath: string;
@@ -1079,6 +1089,8 @@ export interface Bootstrap {
   plexEnabled?: boolean;
   /** True when at least one enabled plugin contributes seasonal themes. */
   hasSeasons?: boolean;
+  /** Whether Keep is switched on. */
+  keep?: boolean;
 }
 export interface ProviderSpeedResult {
   status: string;
@@ -1435,6 +1447,11 @@ export interface ClusterNode {
     acceptRemoteTranscodes?: boolean;
     hardwareEncoderWorking?: boolean;
     weight?: number;
+    /** Default outbound address, independent of managed proxy routes. */
+    egressDirectIp?: string;
+    /** Active managed proxy routes mapped to their measured public addresses. */
+    egressRoutes?: Record<string, string> | null;
+    /** Legacy unclassified address from older nodes. */
     egressIp?: string;
     /** The node is serving Live TV now. */
     liveTVWorker?: boolean;

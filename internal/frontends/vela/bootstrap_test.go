@@ -166,6 +166,51 @@ func TestVelaBootstrapReusesRestrictedHeadAfterLiveTVSettles(t *testing.T) {
 	}
 }
 
+type awaitedLiveRows struct {
+	frontendtest.LiveTV
+	await func()
+}
+
+func (l awaitedLiveRows) AwaitHomeRows(context.Context, *frontend.User) { l.await() }
+
+// After a start it takes a moment to know what is on. That moment is waited for, and the
+// page is built once.
+func TestVelaBootstrapIsBuiltOnceItsLiveRowsAreKnown(t *testing.T) {
+	ctx := t.Context()
+	revision := frontend.HomeRevision{Viewer: "viewer", Listing: "home.", Policy: 1}
+	builds, waits := 0, true // whether the page counts as one that somebody waits for
+	mounted, err := (Frontend{DB: store.OpenTest(t), ReplayKey: make([]byte, 32)}).Mount(ctx, frontend.Host{
+		Identity: restrictedBootstrapIdentity{}, Sessions: frontendtest.Sessions{},
+		Experience: bootstrapRevisionExperience{revision: &revision, Experience: frontendtest.Experience{
+			RowsFunc: func(context.Context, frontend.RowRequest) ([]frontend.Row, error) {
+				builds++
+				revision.Listing = "home.what is on" // it is known by the end of the first build
+				return nil, nil
+			},
+		}},
+		LiveTV: awaitedLiveRows{LiveTV: frontendtest.LiveTV{VisibleToFunc: func(context.Context, *frontend.User) bool { return true }},
+			await: func() {
+				if waits {
+					t.Error("what the page waits for stands back for the page itself")
+				}
+				revision.Listing = "home.what is on"
+			}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mounted.Close(context.Background()) })
+	req := httptest.NewRequest(http.MethodGet, "/vela/v0/bootstrap", nil)
+	req.Header.Set("Authorization", "Bearer token")
+	req.Header.Set("X-Vela-Device-Id", "device")
+	req = req.WithContext(frontend.WithWaitingCount(req.Context(), func() func() { waits = false; return func() { waits = true } }))
+	w := httptest.NewRecorder()
+	mounted.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK || builds != 1 || !waits {
+		t.Errorf("HTTP %d, built %d times, counts again %t", w.Code, builds, waits)
+	}
+}
+
 func TestVelaBootstrapRetainsRestrictedHeadAfterPublicationDuringAssembly(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -791,14 +836,15 @@ func TestVelaIdleBootstrap(t *testing.T) {
 
 	// Playback on another device moves the viewer's playhead during every
 	// assembly. With an unchanged Listing the fresh payload is served but not
-	// cached; a moving Listing, or a source without one, is still retried.
+	// cached. A moving Listing is retried and its last whole payload is served
+	// uncached; a source without a Listing cannot say what moved.
 	for _, tc := range []struct {
 		name, listing string
 		churn         bool
 		want          int
 	}{
 		{"playhead only", "listed", false, 200},
-		{"listing moves", "", true, 409},
+		{"listing moves", "", true, 200},
 		{"no listing", "", false, 409},
 	} {
 		inst.bootstraps = nil

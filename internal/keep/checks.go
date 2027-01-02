@@ -27,27 +27,6 @@ import (
 // account_fp is the set of providers the file was last found on, and seen_at when.
 // checked_set and checked_at are those it was last asked of, whatever they said: a
 // file that was never asked of the present set comes before what is merely due.
-const nzbCheckStep = 48
-
-// NZBCheckStep is the version of Keep's schema a server has to know before a kept
-// NZB is looked at.
-const NZBCheckStep = nzbCheckStep
-
-func init() {
-	// check_state is an NZBState. The routes of the accounts and those of NZBs have
-	// an index each, so that neither goes through the other's dates.
-	store.Register("keep", nzbCheckStep, `
-ALTER TABLE keep_routes ADD COLUMN checked_set TEXT NOT NULL DEFAULT '';
-ALTER TABLE keep_routes ADD COLUMN checked_at BIGINT NOT NULL DEFAULT 0;
-ALTER TABLE keep_routes ADD COLUMN check_state TEXT NOT NULL DEFAULT '';
-`)
-	store.Register("keep", nzbCheckStep+1, `
-CREATE INDEX keep_routes_read ON keep_routes(next_due,provider_id,account_fp,hold_id) WHERE next_due IS NOT NULL AND provider_id<>' usenet';
-CREATE INDEX keep_routes_nzb_due ON keep_routes(next_due,hold_id,item_id) WHERE next_due IS NOT NULL AND provider_id=' usenet';
-CREATE INDEX keep_routes_nzb_set ON keep_routes(checked_set,checked_at,hold_id,item_id) WHERE next_due IS NOT NULL AND provider_id=' usenet';
-DROP INDEX IF EXISTS keep_routes_due;
-`)
-}
 
 const (
 	// nzbMissAgain is how long after an article was found missing it is asked for
@@ -405,7 +384,7 @@ func (s *Store) nzbChecks(ctx context.Context, query string, args ...any) (out [
 // asked of the present set of providers, else the one that is due longest. ok is
 // false while there is none, and then wait is how long; 0 for ever.
 func (s *Store) NextNZBCheck(ctx context.Context, set string) (c NZBCheck, wait time.Duration, ok bool, err error) {
-	if known, err := s.applied(ctx, "keep", nzbCheckStep); err != nil || !known || set == "" {
+	if known, err := s.applied(ctx, "keep", SchemaStep); err != nil || !known || set == "" {
 		return c, 0, false, err
 	}
 	for {
@@ -687,7 +666,7 @@ func (s *Store) proveNZB(ctx context.Context, c NZBCheck, b Binding) error {
 // that has it. Only a check that finds it ends that. here: it was found missing on set, not
 // longer ago than such a one is asked for again, so no title has to ask for it.
 func (s *Store) LostNZB(ctx context.Context, key vault.Key, file, set string) (lost, here bool, err error) {
-	if ok, err := s.applied(ctx, "keep", nzbCheckStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return false, false, err
 	}
 	now, err := s.DatabaseTime(ctx)
@@ -715,7 +694,7 @@ func (s *Store) LostNZB(ctx context.Context, key vault.Key, file, set string) (l
 // scheduleNZB takes the files of a kept NZB off the schedule that no title is bound
 // to any more, though others of it still are. The hold and its routes are locked.
 func (s *Store) scheduleNZB(ctx context.Context, hold int64) error {
-	if ok, err := s.applied(ctx, "keep", nzbCheckStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return err
 	}
 	items := map[string]bool{}
@@ -745,7 +724,7 @@ func (s *Store) scheduleNZB(ctx context.Context, hold int64) error {
 
 // KeptNZB are the files of the stored NZB key that are on the schedule.
 func (s *Store) KeptNZB(ctx context.Context, key vault.Key) (files []string, err error) {
-	if ok, err := s.applied(ctx, "keep", nzbCheckStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return nil, err
 	}
 	checks, err := s.nzbChecks(ctx, nzbSelect+` AND r.hold_id=(SELECT id FROM keep_holds WHERE protocol='usenet' AND content_key=?) ORDER BY r.item_id`, key)
@@ -782,7 +761,7 @@ func (s *Store) RecordChanged(ctx context.Context, key vault.Key) (bool, error) 
 }
 
 func (s *Store) lookAtNZB(ctx context.Context, key vault.Key, due func(c NZBCheck, dead bool) (NZBState, bool)) (some bool, err error) {
-	if ok, err := s.applied(ctx, "keep", nzbCheckStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return false, err
 	}
 	var hold int64
@@ -866,7 +845,7 @@ type NZBCopy struct {
 // for the present set of providers.
 func (s *Store) nzbCopies(ctx context.Context, holds []int64, set string) (map[int64]map[string]NZBCopy, error) {
 	out := map[int64]map[string]NZBCopy{}
-	if ok, err := s.applied(ctx, "keep", nzbCheckStep); err != nil || !ok || set == "" {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok || set == "" {
 		return out, err
 	}
 	for part := range slices.Chunk(holds, 256) {

@@ -58,6 +58,30 @@ func TestBetaChannelAlsoConsidersStable(t *testing.T) {
 	}
 }
 
+// The betas carry a number above every stable release that is planned beside them. A stable
+// release with a beta's own number, or a higher one, replaces it.
+func TestBetaAboveTheStableReleasesBesideItStays(t *testing.T) {
+	for _, tc := range []struct{ runs, stable, beta, want string }{
+		{"0.4.5-beta.1", "0.4.3", "0.4.5-beta.1", ""},
+		{"0.4.5-beta.1", "0.4.4", "0.4.5-beta.1", ""},
+		{"0.4.5-beta.1", "0.4.4", "0.4.5-beta.2", "0.4.5-beta.2"},
+		{"0.4.5-beta.1", "0.4.5", "0.4.5-beta.1", "0.4.5"},
+		{"0.4.2-beta.11", "0.4.3", "0.4.5-beta.1", "0.4.5-beta.1"},
+		{"0.4.3-beta.1", "0.4.3", "0.4.3-beta.1", "0.4.3"},
+	} {
+		_, c := channelFeed(t, map[string]string{"stable": tc.stable, "beta": tc.beta})
+		c.current = tc.runs
+		u, err := c.Check(context.Background())
+		got := ""
+		if u != nil {
+			got = u.Version()
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("%s beside stable %s and beta %s is offered %q, %v, want %q", tc.runs, tc.stable, tc.beta, got, err, tc.want)
+		}
+	}
+}
+
 func TestDefaultFeedIsTheChannelsRelease(t *testing.T) {
 	if got := manifestURL(DefaultFeedBase, "beta"); got != "https://github.com/braedonsaunders/ether/releases/download/channels/beta.json" {
 		t.Fatalf("beta manifest URL %s", got)

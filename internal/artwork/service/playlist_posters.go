@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/rowset"
 )
 
 func (a Source) checkPlaylistPosterAccess(ctx context.Context, req frontend.ArtworkRequest) error {
@@ -80,22 +81,9 @@ func (a Source) PlaylistPosterTags(ctx context.Context, req frontend.ArtworkRequ
 	if err := a.checkPlaylistPosterAccess(ctx, req); err != nil {
 		return nil, err
 	}
-	rows, err := a.ManualArtworkDB.QueryContext(ctx, `SELECT poster.tag FROM state_playlist_posters poster
+	return rowset.Values[string](a.ManualArtworkDB.QueryContext(ctx, `SELECT poster.tag FROM state_playlist_posters poster
 		JOIN state_playlists playlist ON playlist.id=poster.playlist_id
-		WHERE playlist.id=? AND playlist.user_id=? ORDER BY poster.tag`, req.Item.TMDB(), req.Viewer.ID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var tags []string
-	for rows.Next() {
-		var tag string
-		if err := rows.Scan(&tag); err != nil {
-			return nil, err
-		}
-		tags = append(tags, tag)
-	}
-	return tags, rows.Err()
+		WHERE playlist.id=? AND playlist.user_id=? ORDER BY poster.tag`, req.Item.TMDB(), req.Viewer.ID))
 }
 
 func (a Source) ReadPlaylistPoster(ctx context.Context, req frontend.ArtworkRequest, tag string) ([]byte, string, error) {

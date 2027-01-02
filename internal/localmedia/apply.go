@@ -586,6 +586,7 @@ func (s *Service) applyChangeTx(ctx context.Context, tx *sql.Tx, root Root, ch C
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE local_files SET strikes=strikes+1, missing_since=?, updated_at=? WHERE id=?`,
 			now, now, f.ID)
+		*touched = *touched || f.TitleKey != 0
 		return err
 	case OpMoved:
 		diskRel, err := resolveDiskRelPath(rel, e.DiskRelPath)
@@ -628,10 +629,11 @@ func (s *Service) applyChangeTx(ctx context.Context, tx *sql.Tx, root Root, ch C
 				return err
 			} else if aok && !scannedComparisonKey(already.Key, e).ReplacedBy(scan.FileKey(e.Key)) {
 				if e.verifiedRootVolume && scan.FileKey(already.Key).SameIndexOnDifferentVolume(scan.FileKey(e.Key)) {
-					return s.updateScannedFileTx(ctx, tx, already, rel, diskRel, e)
+					return s.updateScannedFileTx(ctx, tx, already, rel, diskRel, e, touched)
 				}
 				_, err := tx.ExecContext(ctx, `UPDATE local_files SET disk_relpath=?, strikes=0, missing_since=0, updated_at=? WHERE id=?`,
 					diskRel, now, already.ID)
+				*touched = *touched || already.TitleKey != 0 && !already.MissingSince.IsZero()
 				return err
 			}
 			f, ok, err = s.getStruckFileByKeyTx(ctx, tx, root.ID, e)
@@ -648,6 +650,7 @@ func (s *Service) applyChangeTx(ctx context.Context, tx *sql.Tx, root Root, ch C
 		if dest, dok, err := s.getFileByPathTx(ctx, tx, root.ID, rel); err != nil {
 			return err
 		} else if dok && dest.ID != f.ID {
+			*touched = *touched || dest.TitleKey != 0
 			tmpPath := "/parked/" + strconv.FormatInt(dest.ID, 10)
 			if _, err := tx.ExecContext(ctx, `UPDATE local_files SET relpath=?,
 				disk_relpath=CASE WHEN disk_relpath='' THEN ? ELSE disk_relpath END,
@@ -662,7 +665,7 @@ func (s *Service) applyChangeTx(ctx context.Context, tx *sql.Tx, root Root, ch C
 				parked[rel] = dest.ID
 			}
 		}
-		if err := s.updateScannedFileTx(ctx, tx, f, rel, diskRel, e); err != nil {
+		if err := s.updateScannedFileTx(ctx, tx, f, rel, diskRel, e, touched); err != nil {
 			return err
 		}
 		if err := movePartReferences(ctx, tx, root.ID, f.RelPath, rel); err != nil {
@@ -701,7 +704,7 @@ func (s *Service) applyChangeTx(ctx context.Context, tx *sql.Tx, root Root, ch C
 			}
 			return s.insertFileTx(ctx, tx, root.ID, rel, diskRel, e)
 		}
-		if err := s.updateScannedFileTx(ctx, tx, f, rel, diskRel, e); err != nil {
+		if err := s.updateScannedFileTx(ctx, tx, f, rel, diskRel, e, touched); err != nil {
 			return err
 		}
 		replaced := scannedComparisonKey(f.Key, e).ReplacedBy(scan.FileKey(e.Key))
@@ -764,7 +767,7 @@ func unchangedRecording(ctx context.Context, f File, e Entry) bool {
 	return scanEpoch(ctx) != 0 && f.RelPath == e.RelPath && f.ModTime.Equal(e.ModTime)
 }
 
-func (s *Service) updateScannedFileTx(ctx context.Context, tx *sql.Tx, f File, rel, diskRel string, e Entry) error {
+func (s *Service) updateScannedFileTx(ctx context.Context, tx *sql.Tx, f File, rel, diskRel string, e Entry, touched *bool) error {
 	before := f.Version()
 	before.Key = scannedComparisonKey(f.Key, e)
 	after := scan.FileVersion{Size: e.Size, ModTime: e.ModTime, Key: scan.FileKey(e.Key)}
@@ -776,6 +779,8 @@ func (s *Service) updateScannedFileTx(ctx context.Context, tx *sql.Tx, f File, r
 	writeProbe := reset || !probed && e.arrProbe != "" || previousProbe.FromArr && e.ownFacts ||
 		(previousProbe.Info.Estimated || previousProbe.FromArr) && (e.arrProbe != "" || e.indexed.IndexRevision == "") &&
 			(f.Probe != e.arrProbe || f.indexed.IndexRevision != e.indexed.IndexRevision)
+	// The title has its file again, or another one, or more is known of it.
+	*touched = *touched || f.TitleKey != 0 && (reset || writeProbe || f.RelPath != rel || !f.MissingSince.IsZero() || f.Unreadable != e.Unreadable)
 	if writeProbe {
 		q += `probe=?, probe_failed=0, personal_runtime=?, video_resolution=?, `
 		args = append(args, nullableProbe(e.arrProbe), int64(probeDuration(e.arrProbe)), probeResolution(e.arrProbe))

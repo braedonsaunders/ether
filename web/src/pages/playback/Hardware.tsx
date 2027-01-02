@@ -11,6 +11,7 @@ import { ResponsiveTable } from "../../components/PagedTable";
 import { StatusDot } from "../../components/status";
 import { msg, t, tn } from "../../i18n";
 import { apiFetch } from "../../lib/api";
+import { relativeTime } from "../../lib/format";
 import { useAsync, useInterval, useMediaQuery, type AsyncState } from "../../lib/hooks";
 import { codecLabel, encodeCodecs } from "./hardwareCodecs";
 import { Disclosure } from "./PrerollParts";
@@ -88,16 +89,12 @@ export type Hardware = {
     codec: string;
     profile?: string;
     pixelFormat?: string;
+    variant?: string;
     supported: boolean;
     testing: boolean;
     reason?: string;
+    checkedAt?: string;
   }[];
-  toneMapDecision?: {
-    route: "cpu" | "gpu" | "unavailable";
-    output: number;
-    cpu?: number;
-    gpu?: number;
-  };
   toneMap?: string[];
   colour?: string[];
   enhancement?: {
@@ -113,6 +110,7 @@ export type Hardware = {
 
 export function automaticEncoderLimitText(data: Hardware | null): string | undefined {
   if (!data?.videoEncoderLimitAutomatic || typeof data.videoEncoderLimit !== "number") return;
+  if (!data.videoEncoderLimit) return `${t("Automatic")} (${t("No limit")})`;
   return t("Automatic ({count})", { count: data.videoEncoderLimit });
 }
 
@@ -291,46 +289,10 @@ function HardwareRow({ label, children }: { label: string; children: ReactNode }
 
 function ToneMapping({ data }: { data: Hardware }) {
   const paths = [...new Set((data.toneMap ?? []).map(toneMapName))];
-  const decision = data.toneMapDecision;
-  const speedFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
-  const methods = [
-    { route: "cpu", label: t("Software"), speed: decision?.cpu, otherSpeed: decision?.gpu },
-    {
-      route: "gpu",
-      label: t("Hardware tone mapping"),
-      speed: decision?.gpu,
-      otherSpeed: decision?.cpu,
-    },
-  ];
 
   return (
     <HardwareRow label={t("HDR → SDR")}>
-      {decision ? (
-        <>
-          {decision.cpu || decision.gpu ? (
-            <span className="tabular-nums">{t("{height}p", { height: decision.output })}</span>
-          ) : null}
-          {methods.map(({ route, label, speed, otherSpeed }) => {
-            const selected = decision.route === route;
-            if (!speed && !selected && !(route === "gpu" && data.hardwareToneMap)) return null;
-            const faster =
-              speed && otherSpeed && Math.round(speed * 100) > Math.round(otherSpeed * 100);
-            return (
-              <Badge
-                key={route}
-                variant={selected ? "success" : "secondary"}
-                className="whitespace-normal"
-              >
-                {label}
-                {speed ? <span className="tabular-nums">{speedFormat.format(speed)}×</span> : null}
-                {selected ? <span>· {t("In use")}</span> : null}
-                {faster ? <span>· {t("Measured faster")}</span> : null}
-              </Badge>
-            );
-          })}
-          {decision.route === "unavailable" ? <span>{t("Unavailable")}</span> : null}
-        </>
-      ) : paths.length ? (
+      {paths.length ? (
         <>
           <span>{paths.join(" · ")}</span>
           {data.hardwareToneMap ? (
@@ -344,6 +306,34 @@ function ToneMapping({ data }: { data: Hardware }) {
         <span>{t("Hardware HDR tone mapping is unavailable on this device.")}</span>
       ) : null}
     </HardwareRow>
+  );
+}
+
+type HardwareVerdict = NonNullable<Hardware["hardwareVerdicts"]>[number];
+
+function CapabilityFormat({ verdict }: { verdict: HardwareVerdict }) {
+  return (
+    <span className="block wrap-anywhere text-xs">
+      {[verdict.codec, verdict.profile, verdict.pixelFormat, verdict.variant]
+        .filter(Boolean)
+        .join(" ")}
+      {verdict.reason ? <span className="mt-0.5 block text-fg-muted">{verdict.reason}</span> : null}
+      {verdict.checkedAt ? (
+        <span className="mt-0.5 block text-fg-muted">
+          {t("Checked {when}", { when: relativeTime(verdict.checkedAt) })}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+function CapabilityResult({ verdict }: { verdict: HardwareVerdict }) {
+  const pending = verdict.testing && !verdict.reason;
+  return (
+    <span className="inline-flex items-baseline gap-1.5 wrap-anywhere text-xs">
+      <StatusDot level={pending ? "warn" : verdict.supported ? "ok" : "off"} className="size-2" />
+      {pending ? t("Checking…") : verdict.supported ? t("Available") : t("Unavailable")}
+    </span>
   );
 }
 
@@ -371,34 +361,13 @@ function CapabilityTests({ verdicts }: { verdicts: NonNullable<Hardware["hardwar
                 key: "result",
                 header: t("Result"),
                 mobileRole: "badge",
-                cell: (verdict) => (
-                  <span className="inline-flex items-baseline gap-1.5 text-xs">
-                    <StatusDot
-                      level={verdict.testing ? "warn" : verdict.supported ? "ok" : "off"}
-                      className="size-2"
-                    />
-                    {verdict.testing
-                      ? t("Checking…")
-                      : verdict.supported
-                        ? t("Available")
-                        : t("Unavailable")}
-                  </span>
-                ),
+                cell: (verdict) => <CapabilityResult verdict={verdict} />,
               },
               {
                 key: "format",
                 header: t("Format"),
                 mobileRole: "meta",
-                cell: (verdict) => (
-                  <span className="block wrap-anywhere text-xs">
-                    {[verdict.codec, verdict.profile, verdict.pixelFormat]
-                      .filter(Boolean)
-                      .join(" ")}
-                    {verdict.reason ? (
-                      <span className="mt-0.5 block text-fg-muted">{verdict.reason}</span>
-                    ) : null}
-                  </span>
-                ),
+                cell: (verdict) => <CapabilityFormat verdict={verdict} />,
               },
             ]}
           />
@@ -427,25 +396,10 @@ function CapabilityTests({ verdicts }: { verdicts: NonNullable<Hardware["hardwar
                         : t("Hardware tone mapping")}
                     </td>
                     <td className="wrap-anywhere py-2 pe-2">
-                      {[verdict.codec, verdict.profile, verdict.pixelFormat]
-                        .filter(Boolean)
-                        .join(" ")}
-                      {verdict.reason ? (
-                        <p className="mt-0.5 text-fg-muted">{verdict.reason}</p>
-                      ) : null}
+                      <CapabilityFormat verdict={verdict} />
                     </td>
                     <td className="py-2">
-                      <span className="inline-flex items-baseline gap-1.5 wrap-anywhere">
-                        <StatusDot
-                          level={verdict.testing ? "warn" : verdict.supported ? "ok" : "off"}
-                          className="size-2"
-                        />
-                        {verdict.testing
-                          ? t("Checking…")
-                          : verdict.supported
-                            ? t("Available")
-                            : t("Unavailable")}
-                      </span>
+                      <CapabilityResult verdict={verdict} />
                     </td>
                   </tr>
                 ))}

@@ -260,6 +260,9 @@ func (b *Broker) trailerSession(ctx context.Context, req PreviewRequest, purpose
 	if title == nil || title.Key != req.Item || b.titleUnreleased(ctx, title) || b.deps.PreviewSource == nil {
 		return unavailable, nil
 	}
+	if err := b.startAllowed(core.WithLiveApp(ctx, string(req.Protocol)), viewer, title); err != nil {
+		return unavailable, err
+	}
 	identity := trailerIdentity(viewer.ID, req, purpose)
 	b.mu.Lock()
 	if b.previews == nil {

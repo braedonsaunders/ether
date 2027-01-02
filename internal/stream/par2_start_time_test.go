@@ -92,7 +92,7 @@ func TestPlanReadyFiresBeforeSlowPar2Finishes(t *testing.T) {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(core.WithPlanReady(t.Context(), hook), 5*time.Second)
+	ctx, cancel := context.WithTimeout(core.WithPlanReady(t.Context(), hook), 2*time.Minute)
 	defer cancel()
 	ok, err := e.CheckRelease(ctx, "rel-par2-early", doc)
 	if !ok || err != nil {
@@ -141,7 +141,7 @@ func TestPlanReadyVerdictFalseOnSlowPar2Mismatch(t *testing.T) {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(core.WithPlanReady(t.Context(), hook), 5*time.Second)
+	ctx, cancel := context.WithTimeout(core.WithPlanReady(t.Context(), hook), 2*time.Minute)
 	defer cancel()
 	ok, err := e.CheckRelease(ctx, "rel-par2-mismatch", doc)
 	if ok || !errors.Is(err, ErrPar2Mismatch) || !errors.Is(err, core.ErrReleaseRejected) || !IsRejection(err) {

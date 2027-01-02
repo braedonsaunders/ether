@@ -118,7 +118,7 @@ func TestDownloadWhoseEncoderFailed(t *testing.T) {
 	} {
 		fr := newFakeRunner()
 		fr.runFunc = func(_ context.Context, cmd Command) error {
-			if !hasArg(cmd.Args, "-movflags") {
+			if !isMP4DownloadCommand(cmd.Args) {
 				return errUnhandled
 			}
 			_, _ = io.WriteString(cmd.Stderr, tc.says)

@@ -67,10 +67,19 @@ func (s *Server) handleLiveTimeline(w http.ResponseWriter, r *http.Request) bool
 		return false
 	}
 	pr := FromContext(r.Context())
+	// What the player reports and whom it was taken for: a player that goes on
+	// with a session it has left is told apart only by this.
+	matched := "none"
+	defer func() {
+		sent, _, _ := strings.Cut(key, "?")
+		s.log.Debug("live timeline", "client", pr.ClientID, "client_session", pr.SessionID, "key", sent, "rating_key", q.Get("ratingKey"),
+			"state", q.Get("state"), "time", q.Get("time"), "duration", q.Get("duration"), "live_session", matched)
+	}()
 	// An owner stop reaches the player on its next timeline, as for a
 	// catalogue play.
 	if pr.User != nil {
 		if reason, killed := s.takeTermination(liveTerminationID(pr.User.ID, id)); killed {
+			matched = id
 			s.write(w, r, &model.MediaContainer{Extra: []model.Attr{model.A("terminationCode", 2006), model.A("terminationText", reason)}})
 			return true
 		}
@@ -82,6 +91,7 @@ func (s *Server) handleLiveTimeline(w http.ResponseWriter, r *http.Request) bool
 		}
 		return false
 	}
+	matched = id
 	if q.Get("state") == "stopped" {
 		if err := s.stopLiveSession(r.Context(), id, pr); err != nil {
 			s.writeErr(w, r, err)

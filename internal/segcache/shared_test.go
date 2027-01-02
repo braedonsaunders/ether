@@ -80,6 +80,10 @@ func TestSharedCachePinsAreNodeOwned(t *testing.T) {
 	if err = b.Unpin("tv", "playback:live"); err != nil {
 		t.Fatal(err)
 	}
+	defer a.Close()
+	defer b.Close()
+	waitWrites(a)
+	waitWrites(b)
 	b.SetBudget(1)
 	if !b.Has("tv", 0) {
 		t.Fatal("node b removed node a live protection")
@@ -232,6 +236,7 @@ func TestSharedPruneKeepsLiveReleases(t *testing.T) {
 	}
 	c.RecordPlay("played", "Played", 1)
 	c.Describe("described", "Described", 1)
+	waitWrites(c)
 	if _, err = db.ExecContext(ctx, `UPDATE segcache_releases SET touched=1 WHERE release_id IN ('cached','played')`); err != nil {
 		t.Fatal(err)
 	}

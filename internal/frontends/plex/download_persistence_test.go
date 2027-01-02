@@ -158,3 +158,46 @@ func TestClaimedOwnerLibraryRowSyncWithoutDownloads(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyDownloadQueueSurvivesRestart(t *testing.T) {
+	f := newDownloadFixture(t, true)
+	deps := f.srv.currentTestDeps()
+	f.srv.Close()
+	deps.DB = store.OpenTest(t)
+	f.srv = newTestServer(deps)
+
+	// Case 1: created without ever adding items survives restart.
+	qid := f.queue(t)
+	if err := f.srv.saveDownloads(); err != nil {
+		t.Fatalf("saveDownloads empty create: %v", err)
+	}
+	f.srv.Close()
+	f.srv = newTestServer(deps)
+	key := "/library/metadata/" + fightClub.Key.String()
+	if rec := f.do(t, http.MethodPost, "/downloadQueue/"+itoa(qid)+"/add?keys="+key, ownerToken, nil); rec.Code != http.StatusOK {
+		t.Fatalf("add after restart (never populated): %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Case 2: populated then emptied via DELETE survives restart.
+	it := f.waitStatus(t, qid, downloadAvailable)
+	itemID := int64(it["id"].(float64))
+	if rec := f.do(t, http.MethodDelete, "/downloadQueue/"+itoa(qid)+"/items/"+itoa(itemID), ownerToken, nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("delete item: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := f.srv.saveDownloads(); err != nil {
+		t.Fatalf("saveDownloads after delete: %v", err)
+	}
+	f.srv.Close()
+	f.srv = newTestServer(deps)
+
+	if got := f.queue(t); got != qid {
+		t.Fatalf("queue changed after empty restart: %d => %d", qid, got)
+	}
+	if rec := f.do(t, http.MethodPost, "/downloadQueue/"+itoa(qid)+"/add?keys="+key, ownerToken, nil); rec.Code != http.StatusOK {
+		t.Fatalf("add after empty delete restart: %d %s", rec.Code, rec.Body.String())
+	}
+	// Another client still gets strict 404.
+	if rec := f.do(t, http.MethodPost, "/downloadQueue/"+itoa(qid)+"/add?keys="+key, ownerToken, map[string]string{"X-Plex-Client-Identifier": "other"}); rec.Code != http.StatusNotFound {
+		t.Fatalf("foreign client add = %d, want 404", rec.Code)
+	}
+}

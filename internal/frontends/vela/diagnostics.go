@@ -23,6 +23,9 @@ func (i *instance) clientDiagnostics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	viewer, device, _, err := resolver.ResolveGrantDevice(r.Context(), token, "")
+	if frontend.SignInUnanswered(w, err) {
+		return
+	}
 	if err != nil || viewer == nil {
 		problem(w, http.StatusUnauthorized, "auth", "unauthorized")
 		return

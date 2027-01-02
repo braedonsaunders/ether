@@ -308,7 +308,7 @@ func (r *Runner) FetchNZB(ctx context.Context, rel core.Release, reserve Reserve
 		return nil, err
 	}
 	if p.magnet != "" || !bytes.Contains(bytes.ToLower(p.body[:min(len(p.body), 4096)]), []byte("<nzb")) {
-		return nil, fmt.Errorf("%s: the download for %q is not an NZB", r.def.Name, rel.Name)
+		return nil, fmt.Errorf("%s: the download for %q is %w", r.def.Name, rel.Name, newznab.ErrNotNZB)
 	}
 	return p.body, nil
 }

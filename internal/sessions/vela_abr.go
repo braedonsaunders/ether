@@ -76,14 +76,13 @@ func (b *Broker) VelaDirectOpeningFits(ctx context.Context, access frontend.Sess
 	}
 	policy := b.velaOpeningPolicy(s, ps, hint)
 	opening := frontend.VelaOpeningDecision{RouteKbps: policy.RouteKbps}
-	// Remote UHD keeps its legacy HLS start when the client sends no hint.
-	if policy.Uncertain && (hint.EstimateSource != "" ||
-		s.caps.Remote && core.ResolutionTier(video.Width, video.Height) == 2160) {
+	if policy.Uncertain && hint.EstimateSource != "" {
 		opening.Reason = "unmeasured"
 		return false, opening
 	}
 	// Clients without a hint keep their ordinary transport when there is no
-	// measured client route.
+	// measured client route, also UHD away from home: starting with an encode
+	// there costs the original picture and can be slower than real time.
 	if policy.Uncertain {
 		opening.Reason = "no_estimate"
 		return true, opening

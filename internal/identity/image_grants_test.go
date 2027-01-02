@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -29,15 +30,19 @@ type scopedArtworkFixture struct {
 	request   frontend.ArtworkRequest
 	image     frontend.Image
 	transform frontend.ArtworkTransform
+	mark      func(context.Context)
 }
 
 func (f *scopedArtworkFixture) List(context.Context, frontend.ArtworkRequest) ([]frontend.Image, bool, error) {
 	return nil, false, nil
 }
 
-func (f *scopedArtworkFixture) Read(_ context.Context, request frontend.ArtworkRequest, image frontend.Image, transform frontend.ArtworkTransform) ([]byte, string, error) {
+func (f *scopedArtworkFixture) Read(ctx context.Context, request frontend.ArtworkRequest, image frontend.Image, transform frontend.ArtworkTransform) ([]byte, string, error) {
 	f.calls++
 	f.request, f.image, f.transform = request, image, transform
+	if f.mark != nil {
+		f.mark(ctx)
+	}
 	return []byte("scoped"), "image/png", nil
 }
 
@@ -257,7 +262,7 @@ func TestImageGrantUsesScopedArtworkAndTransforms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	image := frontend.Image{Kind: frontend.ImagePoster, Path: "opaque-reference", Tag: "v1"}
+	image := frontend.Image{Kind: frontend.ImagePoster, Path: frontend.ImmutableArtworkPrefix + "opaque-reference", Tag: "v1"}
 	allowed := true
 	experience := frontendtest.Experience{ItemFunc: func(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error) {
 		if !allowed {
@@ -282,15 +287,48 @@ func TestImageGrantUsesScopedArtworkAndTransforms(t *testing.T) {
 	if source.calls != 1 || source.request.Viewer.ID != 1 || source.request.Device != (core.Device{Language: "en"}) || source.request.Item != core.MovieKey(42) || source.image != image || source.transform != (frontend.ArtworkTransform{Width: 300, Height: 200, Format: "png", Blur: true, Fit: true}) {
 		t.Fatalf("bad source request: %+v", source)
 	}
+	for _, query := range []string{"maxHeight=500&maxHeight=65", "MAXHEIGHT=65&maxHeight=500", "w=500&W=300", "blur=0&BLUR=1"} {
+		w = httptest.NewRecorder()
+		s.Serve(w, httptest.NewRequest("GET", "/?"+query, nil), secret)
+		if w.Code != http.StatusBadRequest || source.calls != 1 {
+			t.Errorf("ambiguous %s: status %d, reads %d", query, w.Code, source.calls)
+		}
+	}
+	w = httptest.NewRecorder()
+	s.Serve(w, httptest.NewRequest("GET", "/?W=300&H=65&FORMAT=Jpg&QUALITY=90&BLUR=1", nil), secret)
+	if w.Code != 200 || source.transform != (frontend.ArtworkTransform{Width: 300, Height: 65, Format: "jpeg", Quality: 90, Blur: true, Fit: true}) {
+		t.Errorf("mixed-case options: %d %+v", w.Code, source.transform)
+	}
 	w = httptest.NewRecorder()
 	s.Serve(w, httptest.NewRequest("GET", "/?h=200&format=png", nil), secret)
 	if w.Code != 200 || source.transform.Width != 0 || source.transform.Height != 200 {
 		t.Fatalf("height-only request: %+v", source.transform)
 	}
+	etag := w.Header().Get("ETag")
+	if etag == "" || w.Header().Get("Cache-Control") != kitimages.Immutable {
+		t.Fatalf("immutable response: %v", w.Header())
+	}
+	for _, duringRead := range []bool{false, true} {
+		r := httptest.NewRequest("GET", "/?h=200&format=png", nil)
+		if duringRead {
+			source.mark = kitimages.MarkProvisional
+		} else {
+			ctx := kitimages.TrackCachePolicy(r.Context())
+			kitimages.MarkProvisional(ctx)
+			r = r.WithContext(ctx)
+			r.Header.Set("If-None-Match", etag)
+		}
+		w = httptest.NewRecorder()
+		s.Serve(w, r, secret)
+		if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "private, no-store" || w.Header().Get("ETag") != "" {
+			t.Errorf("provisional response (marked during read %t): %d %v", duringRead, w.Code, w.Header())
+		}
+	}
 	allowed = false
+	before := source.calls
 	w = httptest.NewRecorder()
 	s.Serve(w, httptest.NewRequest("GET", "/", nil), secret)
-	if w.Code != 404 || source.calls != 2 {
+	if w.Code != 404 || source.calls != before {
 		t.Fatal("hidden artwork reached source", w.Code, source.calls)
 	}
 }

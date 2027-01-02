@@ -196,8 +196,9 @@ func TestPersistentMidBodyStallIsBoundedTransientAndRecovers(t *testing.T) {
 				t.Fatalf("after fetch %d: %+v, want state %q and no live connections", i, st, wantState)
 			}
 		}
-		if _, err := f.Stat(t.Context(), "a@x"); !errors.Is(err, ErrProviderBackoff) {
-			t.Fatalf("STAT during cooldown = %v, want provider backoff", err)
+		// The silence may have been the article's: nothing else is refused for it.
+		if p := f.pools[0]; p.brk.allow() != nil || p.brk.idleAllowed() != nil {
+			t.Fatalf("after three silent bodies the provider refuses other articles: %v", p.brk.allow())
 		}
 		recovered.Store(true)
 		time.Sleep(time.Minute)

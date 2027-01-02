@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/plextv"
 )
 
@@ -103,7 +104,9 @@ func eligibleHouseholdProfiles(users plexHomeUsers, members []plextv.HomeUser) [
 			continue
 		}
 		thumb := m.Thumb
-		if thumb == "" {
+		// Plex's picture is newer than the stored one, but no picture in
+		// Ether means the person removed it.
+		if thumb == "" || u.Thumb == "" {
 			thumb = u.Thumb
 		}
 		out = append(out, frontend.HouseholdProfile{
@@ -159,7 +162,7 @@ func (s surfaceIdentity) authenticatePlexAccountForHome(ctx context.Context, ple
 		}
 		return nil, 0, core.ErrUnauthorized
 	}
-	user, plexID, authErr := plexAuth.AuthenticatePlexAccount(ctx, plexToken)
+	user, plexID, authErr := plexAuth.AuthenticatePlexAccount(clientnet.WithCaller(ctx, ip), plexToken)
 	key := ip.String()
 	if plexID != 0 {
 		key = "plex:" + strconv.FormatInt(plexID, 10)

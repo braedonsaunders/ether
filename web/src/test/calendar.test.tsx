@@ -11,6 +11,7 @@ import {
   shiftAnchor,
   startOfWeek,
   stateOn,
+  weekStartDay,
   type CalendarEntry,
 } from "../pages/calendar/model";
 import { KeptIcon } from "../pages/calendar/parts";
@@ -27,6 +28,18 @@ const calendarCalls = (calls: { method: string; path: string }[]) =>
   calls.filter((c) => c.method === "GET" && c.path.startsWith("/calendar/"));
 
 describe("calendar dates", () => {
+  it.each([
+    { locale: "en", preferences: ["en-GB", "en-US"], first: 1 },
+    { locale: "en", preferences: ["en-US", "en-GB"], first: 0 },
+    { locale: "en", preferences: ["de-DE"], first: 0 },
+    { locale: "de", preferences: ["en-US"], first: 1 },
+  ])(
+    "starts $locale with browser preferences $preferences on weekday $first",
+    ({ locale, preferences, first }) => {
+      expect(weekStartDay(locale, preferences)).toBe(first);
+    },
+  );
+
   it("lays a month out as six whole weeks from the locale's first weekday", () => {
     expect(periodRange("month", "2026-11-18", 0)).toEqual({ from: "2026-11-01", to: "2026-12-12" });
     expect(periodRange("month", "2026-11-18", 1)).toEqual({ from: "2026-10-26", to: "2026-12-06" });

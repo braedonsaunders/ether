@@ -11,8 +11,8 @@ open it, and follow the wizard in the browser. No terminal is needed.
 Linux packages and Docker are further down. Packaged installers bundle
 FFmpeg and FFprobe.
 
-Signed macOS releases open normally. An unsigned build needs one right-click -> Open the first time.
-The Windows installer is unsigned and may trigger SmartScreen.
+The macOS app is signed and notarized since 0.4.2. macOS asks once before it opens it.
+The Windows installer is signed. SmartScreen can still ask while a version is new.
 The automatic-update manifest is signed separately with Ether's release key.
 
 If you already have an Ether executable, run it and open
@@ -74,8 +74,7 @@ from an elevated prompt, or from the tray menu.
    running the previous release, it restarts the server once onto the
    new one.
 
-Requires macOS 13+. Signing and notarisation depend on the published package;
-check its release notes before installing.
+Requires macOS 13+.
 
 ## Linux (.deb / .rpm)
 
@@ -249,7 +248,9 @@ page stays available.
 For Kubernetes, use a TCP probe against the Ether listener for liveness and,
 if used, for the startup probe. Use an HTTP readiness probe against
 `/ether/api/ready` on the console port. This removes an unready pod from
-service traffic while leaving it alive for recovery. Reach the console
+service traffic while leaving it alive for recovery. In a cluster, a pod that
+lost the database becomes unready once another server says that it still reaches
+it; until then it stays, because what plays goes on without it. Reach the console
 directly on the affected pod while its readiness probe is failing.
 
 Ether keeps a settings-only backup, `config.previous.json`, in its data
@@ -322,6 +323,8 @@ from support bundles.
 | `ETHER_SOURCES_FILE` | Optional path to a read-only JSON file declaring Usenet providers, debrid accounts, and Newznab/Torznab indexers by stable ID. See [Mounted sources](hosting.md#mounted-sources). |
 | `ETHER_USENET_PROVIDERS` | Optional JSON array of Usenet providers by stable ID. See [Provider declarations in the environment](hosting.md#provider-declarations-in-the-environment). |
 | `ETHER_DEBRID_PROVIDERS` | Optional JSON array of debrid accounts by stable ID. See [Provider declarations in the environment](hosting.md#provider-declarations-in-the-environment). |
+| `ETHER_MEDIA_DELIVERY` | `relay`, `auto` or `redirect` for add-on and Debridge files, and **Relay** for everything. Locks **Delivery** in the console. |
+| `ETHER_MEDIA_DELIVERY_PROVIDERS` | The same choice per debrid service, for example `premiumize=redirect,realdebrid=relay`. See [Delivery per debrid service](hosting.md#delivery-per-debrid-service). |
 | `ETHER_TMDB_API_KEY` | TMDB v3 API key or v4 read access token. The TMDB switch still controls whether TMDB is used. |
 | `ETHER_TVDB_API_KEY` | TheTVDB API key. TheTVDB is enabled while a key is available. |
 | `ETHER_FANART_API_KEY` | Fanart.tv API key. Fanart.tv is on while this is set, and its key and switch are read-only in the console. |
@@ -444,6 +447,9 @@ and fatal crash traces to `<data dir>/logs/crash.log`. Logs and crash reports
 that Jellyfin apps send to the server are kept there too, as
 `clientlog-<app>-<UTC time>.log`: the newest 20, at most 10 MiB together and
 30 days old. Ether masks the credentials it recognises before saving them.
+
+When moving a server, stop Ether and copy the whole data directory, including
+`cache/vault`, where Ether stores the NZB files.
 
 On Linux, burned-in text subtitles (Plex Web asks for its ASS tracks to
 be burned) need fontconfig and at least one font. Without them the burned
@@ -658,7 +664,11 @@ Stremio apps require an **`https://`** addon URL unless you are connecting to
   link with that `https://` address.
 - **With Tailscale:** enable HTTPS in your tailnet and run
   `tailscale serve --bg 32400`, then open `/ether/me` over your
-  `https://<machine>.<tailnet>.ts.net` address.
+  `https://<machine>.<tailnet>.ts.net` address. With Docker bridge networking,
+  keep the published port bound to loopback on the host and add the Docker
+  gateway address Ether sees to **Apps › Overview › Away from home › Reverse proxy**
+  (or set `ETHER_TRUSTED_PROXIES` to that address). Trust just that address.
+  The console's reverse-proxy hint shows which gateway forwarded the request.
 - **With a reverse proxy:** terminate TLS in Caddy, Nginx, Traefik, or
   Cloudflare Tunnel in front of port `32400` and open `/ether/me` over that
   `https://` domain.
@@ -699,6 +709,8 @@ names, point this computer's resolver at the VPN. `ALL_PROXY` is ignored.
 `HTTP_PROXY` and `HTTPS_PROXY` apply only while Ether's own proxy setting is
 off. While it is on, a routed call that cannot reach the proxy fails; Ether
 does not dial that call directly.
+
+Ether hands a plugin stream address it can't look up itself to the proxy you configured, which may look it up in its own network.
 
 Hosted deployments can set the same address and routes with
 `ETHER_OUTBOUND_PROXY` (or `ETHER_OUTBOUND_PROXY_FILE` for a URL containing
@@ -807,12 +819,15 @@ and one-time join tokens. No terminal commands are required for setup.
 
 ### Budget PostgreSQL connections
 
-Each open Ether store can use up to 25 PostgreSQL connections. That includes 12
-general, 4 catalogue, 4 background, 4 session-lock and 1 worker-lock. Size the budget
+Each Ether server can use about 30 PostgreSQL connections. That includes 12
+general, 4 catalogue, 4 background, 4 session-lock and 1 worker-lock, and one
+each for its own bookkeeping of connections, the database monitor, the cluster's
+leadership and its messages. Size the budget
 for the largest number of nodes that can be running together, including any
-extra instances during a deployment. Four active nodes can use up to 100
-connections, or 125 with one replacement running before the old node exits.
-These are pool limits. Idle nodes generally use fewer connections.
+extra instances during a deployment. Four active nodes can use about 120
+connections, or 150 with one replacement running before the old node exits.
+These are limits. Idle nodes generally use fewer connections. Ether writes a
+warning to its log when the running servers may need more than PostgreSQL allows.
 
 Compare that demand with `max_connections` after subtracting
 `superuser_reserved_connections`, `reserved_connections` where configured,
@@ -823,6 +838,11 @@ all enabled role pools.
 [PostgreSQL connection settings](https://www.postgresql.org/docs/18/runtime-config-connection.html).
 
 ### Start a cluster from an existing server
+
+For Kubernetes, [move the server into the chart](kubernetes.md#move-an-existing-server-into-the-chart).
+Stop and disable the old server first. Run `ether cluster init` offline on a
+copy of its data folder. The command makes no portable backup. The console
+steps below make one and restart Ether on the same machine.
 
 1. Finish this server's normal setup, then open **Cluster** and choose
    **Create cluster**.
@@ -873,18 +893,26 @@ saved copy stays sensitive afterward. If a token leaks, rotate the database
 password on every node and any stored provider or Plex credentials the
 recipient could have read. Revocation alone does not contain that exposure.
 
-The `ether cluster init`, `token` and `join` commands remain available for
-scripted deployments; the web flow performs their operations automatically.
+For scripted deployments, use `ether cluster token` and `ether cluster join`.
 
-### Transcode offload and internal certificates
+### One graphics card for all nodes, and internal certificates
 
-Full-server nodes can optionally offload hardware video transcodes to another
-node in the cluster when **Accept remote transcodes** is enabled on at least one
-node. While the switch is off on every node, Ether does not create an internal
-certificate authority, bind a private listener, or advertise an internal
-address.
+When a full-server node has a working graphics card, the others use it. A film
+that has to be converted is converted there, and a live channel is opened there,
+whichever node the app reached. While that node is away or has no room, the other
+nodes do it themselves. There is nothing to switch on. To keep a node's card to
+itself, set `ETHER_ACCEPT_REMOTE_TRANSCODES=false` on that node.
 
-Once at least one node enables remote transcodes, Ether creates a cluster
+Without a card, the nodes still share Live TV: each channel is read by one node,
+so everyone watching it, and a recording of it, use one provider line, whichever
+node each app reached.
+
+Any two nodes have a private connection to each other, with or without a card:
+it is how one node hands a request to the node that plays, and how playback
+survives the loss of a node. A node on its own does not create an internal
+certificate authority, bind a private listener, or advertise an internal address.
+
+As soon as there is a second node, Ether creates a cluster
 certificate authority (`cluster_private_ca`) in PostgreSQL, sealed with the
 cluster credential key (`ETHER_CREDENTIAL_KEY`), and issues 12-hour mutual-TLS
 leaf certificates verified against live PostgreSQL node membership. The CA
@@ -901,7 +929,7 @@ via `ETHER_DEPLOYMENT_FILE`.
 Each node binds its private mTLS listener only to its chosen private IP address
 (honoring `server.bindAddress`) and never on wildcard interfaces. If a node's
 public listener is bound to loopback (`127.0.0.1` or `::1`), set an explicit
-`server.internalAddress` before enabling remote transcodes. In containers or
+`server.internalAddress`; without it the node keeps to itself. In containers or
 firewalled networks, set `server.privatePort` (or `ETHER_PRIVATE_PORT`) to pin
 the private listener port instead of using an ephemeral port.
 
@@ -927,7 +955,7 @@ Almost everything is shared: providers, indexers, metadata keys, policies,
 viewers, the server identity and plex.tv sign-in, the update channel. Change
 it on any node and the others follow within 30 seconds.
 
-Each node keeps its own port, private offload port (`server.privatePort` / `ETHER_PRIVATE_PORT`) and listen address, log level, cache location
+Each node keeps its own port, frontend ports, private offload port (`server.privatePort` / `ETHER_PRIVATE_PORT`) and listen address, log level, cache location
 and size, transcoding hardware, ffmpeg paths and transcode limit, public
 port/host and UPnP for its port forward, custom certificate file paths, the
 database URL and its node weight. Edit these on that node's own pages (or in
@@ -1113,14 +1141,46 @@ file permissions; they contain both credentials and the credential key. Protect
 the backup directory and any network share accordingly. Encrypting a download
 does not encrypt existing snapshots or older downloads.
 
+### Behind a load balancer
+
+Any node can answer any app. A request that reaches another node than the one
+that holds the playback is passed on to it over the private connection between
+the nodes, so the balancer needs no sticky sessions. The nodes must reach each
+other on that connection: in containers or behind a firewall, set a fixed
+`ETHER_PRIVATE_PORT` on every node and open it between them. A node whose public
+listener is bound to loopback takes part only with an explicit
+`server.internalAddress`.
+
+- Check each node with an HTTP request to `/ether/api/ready` on its console
+  port, every 3 seconds, and take it out after two failures. A check that only
+  opens a connection keeps sending apps to a node that is shutting down.
+- A node that is stopped on purpose reports itself unready first and goes on
+  answering for a few seconds, so the balancer can move apps away.
+- A node that lost the database stays ready while no other node has the
+  database either: what plays goes on without it.
+- Use the same `ETHER_TRUSTED_PROXIES` on every node. The node that plays
+  decides with its own list which address the app comes from.
+
 ### When a node fails
 
-Plex apps know every node's address. When a node stops or loses its network,
-apps reconnect through another node and playback resumes from the last
-reported position, usually after a brief pause. A stream that was cut off
-mid-response restarts rather than continuing seamlessly. If the node that
-failed was the leader, another node takes over plex.tv publishing and
-scheduled work within seconds.
+Films and channels that Ether converts or repackages into a playlist go on with
+another node, from the same place. With 20 to 30 seconds buffered the viewer
+notices nothing; with an empty buffer the picture can stand still for a few
+seconds. This holds for the node the app talks to, provided the app can reach
+another one (through a load balancer, or because it knows every node's address,
+as Plex apps do), and for the node that converts.
+
+A stream sent as one continuous file ends with the node that sent it. The app
+asks for it again, from the last position it knows; some apps wait for you to
+press Play.
+
+A recording goes on at another node after about 8 seconds, and those seconds are
+missing from it. Each node keeps its recordings on its own disk unless they
+share a recordings folder. A finished recording on a node's own disk can't be
+played while that node is away.
+
+If the node that failed was the leader, another node takes over plex.tv
+publishing and scheduled work within seconds.
 
 The Cluster page shows a stopped node as offline with when it was last seen.
 A cleanly stopped node leaves the list immediately; one that crashed stays
@@ -1189,14 +1249,54 @@ notes contain the line `<!-- ether-update: critical -->`.
 
 ### Database snapshots before upgrades
 
-When an upgrade brings database migrations, Ether first writes a consistent
+When an upgrade brings database migrations, Ether makes a consistent
 copy of a SQLite database (`ether.db.pre-migrate.bak` in the data directory).
 It stores the matching `config.json` and credential key, as they were before
-the upgrade touched them, in `ether.db.pre-migrate.bak.files/`. The three newest
-sets are kept: older ones become `.pre-migrate.bak.1` and `.2`. Everything is
-readable only by the server account. To roll back by hand, stop Ether, install
-the previous version, and replace `ether.db`, `config.json` and
-`.credentials-key` with a set's copies.
+the upgrade touched them, in `ether.db.pre-migrate.bak.files/`. Only the newest
+set is kept: the next upgrade replaces it, and Ether deletes it once the new
+version has run cleanly for seven days. Copy it somewhere else if you want to
+keep a way back for longer. Everything is readable only by the server account.
+
+Plan for free space of about twice the size of the database, because the copy
+is as large as the database itself. Without room for it, Ether upgrades without
+a copy, and only a backup of your own leads back. You can use Ether while the copy
+is written and the rest of the upgrade runs behind it. The copy steps aside for
+people, for up to half an hour in all. The longest index builds wait until nobody
+is watching, but for six hours at most. **Maintenance › Database** says what the
+upgrade is waiting for. If Ether restarts in between, it goes on where it was.
+
+To roll back by hand:
+
+1. Check that the copy is there and complete, before you change anything. On many
+   disks Ether starts first and writes the copy behind it, which takes a while.
+   `ether.db.pre-migrate.bak` has to have the date of this upgrade. If there is
+   a small text file `ether.db.pre-migrate.bak.incomplete` that begins with
+   `copying`, the copy is not finished: start the new version again and leave it
+   running until the file is gone or begins with something else. If the new
+   version no longer starts, see below.
+2. Stop Ether and make sure it is no longer running.
+3. In the data directory, move `ether.db`, `ether.db-wal` and `ether.db-shm` to
+   another folder on the same disk. An `ether.db-wal` left behind damages the
+   restored copy.
+4. Copy `ether.db.pre-migrate.bak` to `ether.db`, and `config.json` and
+   `.credentials-key` from `ether.db.pre-migrate.bak.files/` to the data directory.
+   The server account has to own them.
+5. Install the previous version and start it. Its first start can take several
+   minutes, longer with a large database or a slow disk, and nothing answers until
+   it is done. Let it finish. Delete the files from step 3 only when it runs as
+   before.
+
+Everything done since the upgrade is gone then. An older version started on the
+upgraded database itself may run, but its search and some pages can fail.
+
+If the new version no longer starts and the copy is not finished, `ether.db`
+itself still is the database from before the upgrade, and everything newer is in
+`ether.db-wal`. Stop Ether, copy the three files of step 3 to another folder
+first, then remove `ether.db-wal` and `ether.db-shm`, put `config.json` and
+`.credentials-key` back from `ether.db.pre-migrate.bak.files.tmp/` (owned by the
+server account), and go on with step 5. This holds only while `ether.db.pre-migrate.bak.incomplete` begins with
+`copying`, and only if no other version and no database tool has opened
+`ether.db` since the upgrade.
 
 Do not start binaries from before the multi-app upgrade against a migrated database. Older
 binaries may merely log newer migration versions and continue running; that

@@ -586,3 +586,41 @@ func TestGuideFiltersIncludeBulkAddedProviderTabs(t *testing.T) {
 		t.Fatalf("bulk Plex tabs = %v, want %v", got, want)
 	}
 }
+
+func TestGuideSlotWarmsSports(t *testing.T) {
+	var tick atomic.Int64
+	tick.Store(time.Date(2026, 10, 18, 10, 59, 59, 0, time.UTC).Unix())
+	f, s := newClockLiveFixture(t, func() time.Time { return time.Unix(tick.Load(), 0).UTC() }, livetv.Source{ID: "arena", Name: "Arena", Playlist: `#EXTM3U
+#EXTINF:-1 tvg-id="a" group-title="Arena",Sports
+http://127.0.0.1:9/a
+#EXTINF:-1 tvg-id="b" group-title="Arena",PPV 01: TBA
+http://127.0.0.1:9/b
+`, Guide: `<tv>
+<channel id="a"><display-name>Sports</display-name></channel>
+<channel id="b"><display-name>Arena B</display-name></channel>
+<programme channel="a" start="20261018100000 +0000" stop="20261018130000 +0000"><title>Football</title><category>Sports</category></programme>
+<programme channel="b" start="20261018120000 +0000" stop="20261018140000 +0000"><title>Winter Cup</title><category>Sports</category></programme>
+</tv>`})
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, httptest.NewRequest("POST", "/tidy/apply", strings.NewReader(`{"schedule":[{"sourceId":"arena","group":"Arena"}]}`)))
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	check := func(n int) {
+		t.Helper()
+		for _, query := range []string{"", "?genre=sports"} {
+			r := f.request(t, "GET", liveProviderPath+"/lineups/dvr/channels"+query, map[string]string{"Accept": "application/json"})
+			rows, _ := decodeJSON(t, r)["Channel"].([]any)
+			if len(rows) != n {
+				t.Fatalf("%s got %d channels, want %d", query, len(rows), n)
+			}
+		}
+	}
+	check(1)
+	before := s.LineupChanged()
+	tick.Add(2)
+	check(2)
+	if after := s.LineupChanged(); !after.After(before) || !s.LineupChanged().Equal(after) {
+		t.Fatalf("expected one stable change across kickoff window: %v -> %v", before, after)
+	}
+}

@@ -292,6 +292,15 @@ func integrationEnvironmentLocks() (map[string]settingLock, error) {
 			return nil, err
 		}
 	}
+	modes, err := parseMediaDeliveryProviders(os.Getenv(MediaDeliveryProvidersEnv))
+	if err != nil {
+		return nil, err
+	}
+	if len(modes) > 0 {
+		if err := add("server.mediaDeliveryProviders", MediaDeliveryProvidersEnv, modes); err != nil {
+			return nil, err
+		}
+	}
 	if raw := strings.TrimSpace(os.Getenv(PlexMediaDirEnv)); raw != "" {
 		if err := add("transcode.plexMediaDir", PlexMediaDirEnv, raw); err != nil {
 			return nil, err
@@ -299,6 +308,7 @@ func integrationEnvironmentLocks() (map[string]settingLock, error) {
 	}
 	for _, setting := range []struct{ path, variable string }{
 		{"transcode.seekPreviews", "ETHER_SEEK_PREVIEWS"},
+		{"transcode.seekPreviewsAhead", "ETHER_SEEK_PREVIEWS_AHEAD"},
 		{"transcode.acceptRemoteTranscodes", AcceptRemoteTranscodesEnv},
 		{"database.deferMigrations", DatabaseDeferMigrationsEnv},
 		{"resolver.oneVersionPerResolution", "ETHER_ONE_VERSION_PER_RESOLUTION"},

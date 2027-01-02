@@ -82,6 +82,10 @@ var unprobedRoutes = map[string]string{
 	"/livetv/dvrs/{dvr}/prefs":       "new in 0.3.34 Plex guide recording; no PMS DVR baseline",
 	"/media/subscriptions/scheduled": "new in 0.3.34 Plex guide recording; no PMS DVR baseline",
 	"/media/subscriptions/template":  "new in 0.3.34 Plex guide recording; no PMS DVR baseline",
+	// The page behind the plugin events' "See all" on Home, and their posters.
+	// internal/frontends/plex/upcoming_events_test.go covers them.
+	"/library/events":                   "Ether page of plugins' upcoming events; no PMS equivalent",
+	"/library/events/art/{key}/{stamp}": "Ether poster of a plugin's upcoming event; no PMS equivalent",
 	// The release chooser is an Ether extension, covered by release_choices_test.go.
 	"/library/metadata/{key}/ether/releases": "Ether release chooser; no PMS equivalent",
 	// New in 0.3.22 (Live TV catch-up library, #812): artwork for an archived

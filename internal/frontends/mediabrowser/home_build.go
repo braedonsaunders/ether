@@ -61,7 +61,8 @@ type mediaHomeRowTimeoutKey struct{}
 
 func mediaHomeStamps(f frontend.PageFreshness) (frontend.PageFreshness, frontend.PageFreshness) {
 	soft := frontend.PageFreshness{Images: f.Images, Screens: f.Screens}
-	f.Images, f.Screens = 0, 0
+	f.HomeLook, f.HomeLimits = f.HomeSettings()
+	f.Images, f.Screens, f.Config = 0, 0, 0
 	return f, soft
 }
 

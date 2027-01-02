@@ -32,13 +32,20 @@ func (s *Service) IndexRevision() uint64 {
 }
 
 func (s *Service) reloadIndex(ctx context.Context) error {
-	var revision uint64
-	if err := s.db.QueryRowContext(ctx, "SELECT revision FROM media_server_index WHERE id=1").Scan(&revision); err != nil {
+	revision, err := s.storedIndexRevision(ctx)
+	if err != nil || revision == s.IndexRevision() {
 		return err
 	}
-	if revision == s.IndexRevision() {
-		return nil
-	}
+	return s.readIndex(ctx, 0)
+}
+
+func (s *Service) storedIndexRevision(ctx context.Context) (revision uint64, err error) {
+	err = s.db.QueryRowContext(ctx, "SELECT revision FROM media_server_index WHERE id=1").Scan(&revision)
+	return revision, err
+}
+
+// readIndex reads the index, or leaves it for later when it is not of the revision only (0: any).
+func (s *Service) readIndex(ctx context.Context, only uint64) error {
 	// Read the snapshot and its revision in one statement so a concurrent
 	// publication cannot label one set with another set's revision.
 	rows, err := s.db.QueryContext(ctx, `SELECT i.revision,h.protocol,h.key FROM media_server_index i
@@ -64,6 +71,9 @@ func (s *Service) reloadIndex(ctx context.Context) error {
 	}
 	if err := rows.Err(); err != nil {
 		return err
+	}
+	if only != 0 && index.revision != only {
+		return nil
 	}
 	s.tvIndex.Store(&index)
 	return nil

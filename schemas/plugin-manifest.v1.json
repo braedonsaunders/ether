@@ -882,6 +882,9 @@
                       "identify": {
                         "type": "boolean"
                       },
+                      "library": {
+                        "type": "boolean"
+                      },
                       "links": {
                         "items": {
                           "type": "string"
@@ -994,6 +997,17 @@
                       },
                       "icon": {
                         "type": "string"
+                      },
+                      "keptOnly": {
+                        "properties": {
+                          "setting": {
+                            "type": "string"
+                          },
+                          "value": {
+                            "type": "string"
+                          }
+                        },
+                        "type": "object"
                       },
                       "name": {
                         "type": "string"
@@ -2467,6 +2481,13 @@
               ]
             },
             "folders": {
+              "enum": [
+                "none",
+                "read"
+              ]
+            },
+            "livetv": {
+              "description": "Read sanitized channel metadata and opaque stream references from owner-selected IPTV sources (/ether/sources/iptv). Credentials and raw stream URLs are never exposed.",
               "enum": [
                 "none",
                 "read"

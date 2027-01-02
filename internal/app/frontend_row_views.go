@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -36,7 +37,8 @@ func (a *App) newRowViews(protocol core.Protocol, rows *experience.RowsService, 
 	}
 	if a.availability != nil {
 		d.CurrentAvailable = func(ctx context.Context, items []core.Title) []core.Title {
-			return a.availability.FilterDiscoveryCurrent(frontend.WithPublishedAvailability(ctx), items)
+			filter := experience.Visibility{FilterAvailable: a.availability.FilterDiscoveryCurrent}
+			return filter.Available(frontend.WithPublishedAvailability(ctx), nil, items)
 		}
 	}
 	if a.episodeorder != nil {
@@ -62,6 +64,19 @@ func (a *App) newRowViews(protocol core.Protocol, rows *experience.RowsService, 
 			offers := a.cfg.Read().Frontends["vela"].CapabilitiesRevision
 			return revision + "." + strconv.FormatUint(offers, 10), nil
 		}
+		d.Saved = &experience.SavedListings{Store: a.personalHomeDisk(), Background: a.background.Start,
+			Rights: func(ctx context.Context, viewer *core.User) (string, error) {
+				rights, _, err := a.savedPageInputs(ctx, viewer)
+				if err != nil {
+					return "", err
+				}
+				_, limits := a.homeSettings(a.cfg.Generation())
+				return rights + "." + strconv.FormatUint(limits, 36), nil
+			},
+			Counts: a.velaRowCounts, Busy: a.somebodyWaits,
+			Read: func(ctx context.Context) context.Context {
+				return core.WithLocalResponse(catalog.WithReadWaitBudget(ctx, 0))
+			}}
 		if now := a.fixtureClock(); now != nil {
 			d.Situation = func(req frontend.RowRequest) core.HomeSituation {
 				return situationAt(req, now())
@@ -81,6 +96,17 @@ func rowSnapshotContext(ctx context.Context, situation core.HomeSituation) conte
 	return availability.WithDiscoveryMemo(livetv.WithChannelMemo(context.WithValue(ctx, experienceSituationKey{}, situation)))
 }
 
+// velaRowCounts counts the changes to what can be on Vela's rows. The titles themselves are
+// counted in the database (experience.ReadVelaHomeRevision). The catalogue's own generation also
+// moves with each picture and summary, such as those a Home asks for itself.
+func (a *App) velaRowCounts() string {
+	f := a.browseFreshness()
+	if a.availability != nil {
+		f.Availability = a.availability.PublishedVisibilityGeneration()
+	}
+	return fmt.Sprint(f.Availability, f.Libraries, f.KindSync, f.HomeLook)
+}
+
 func (a *App) velaHomeRowsRevision(ctx context.Context, viewer *core.User) string {
 	return a.homeRowsRevision(ctx, viewer, "vela")
 }
@@ -89,7 +115,7 @@ func (a *App) homeRowsRevision(ctx context.Context, viewer *core.User, protocol 
 	if frontend.OmitHomeRowsRevision(ctx) {
 		return ""
 	}
-	rev := a.availabilityHomeRowsRevision(ctx, viewer)
+	rev := a.availabilityHomeRowsRevision(ctx, viewer) + a.upcomingEventsRevision(ctx, viewer, protocol)
 	if protocol == "vela" && a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() {
 		liveCtx := core.WithLiveApp(ctx, "vela")
 		rev += "." + a.livetv.HomeOnNowRevision(liveCtx, viewer) + "." + a.livetv.LiveHomeRevision(liveCtx, viewer)

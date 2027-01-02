@@ -388,7 +388,7 @@ type channelRuleTarget struct {
 func targetFromChannel(c Channel) channelRuleTarget {
 	return channelRuleTarget{
 		ID:       c.ID,
-		Name:     c.Name,
+		Name:     groupRuleName(c.Name, c.ProviderName, c.Tidy),
 		Group:    c.Group,
 		GuideID:  c.GuideID,
 		Number:   c.Number,
@@ -399,7 +399,7 @@ func targetFromChannel(c Channel) channelRuleTarget {
 func targetFromSummary(c ChannelSummary) channelRuleTarget {
 	return channelRuleTarget{
 		ID:       c.ID,
-		Name:     c.Name,
+		Name:     groupRuleName(c.Name, c.ProviderName, c.Tidy),
 		Group:    c.Group,
 		GuideID:  c.GuideID,
 		Number:   c.Number,

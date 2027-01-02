@@ -11,7 +11,7 @@ import (
 func (i *instance) mutation(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if r.PathValue("kind") == "watched" && frontend.IsCatchUpGUID(r.PathValue("id")) {
@@ -97,7 +97,7 @@ func (i *instance) mutationRoutes() error {
 func (i *instance) membershipItem(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	reader, ok := i.host.Experience.(frontend.MembershipReader)

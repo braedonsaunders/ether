@@ -121,7 +121,7 @@ func TestIdentityUsageAndRouteDiagnostics(t *testing.T) {
 					StatusCode: http.StatusOK,
 					Status:     "200 OK",
 					Header:     make(http.Header),
-					Body:       io.NopCloser(strings.NewReader(`<?xml version="1.0"?><nzb><file/></nzb>`)),
+					Body:       io.NopCloser(strings.NewReader(fakeNZB)),
 					Request:    r,
 				}, nil
 			case r.URL.Query().Get("t") == "caps":

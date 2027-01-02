@@ -226,3 +226,27 @@ func TestPlexAudioQueryParamsBookRefusalAndReadingOffset(t *testing.T) {
 		t.Fatalf("music transcode decision on Book returned 200: %s", r.Body.String())
 	}
 }
+
+func TestLibrarySearchFiltersByPlexAudioType(t *testing.T) {
+	book := core.Title{Key: core.PluginKey(501), LibraryID: 7, Title: "Book One", Type: core.TypeMovie,
+		MediaClass: core.MediaClassAudiobook, MediaRole: core.MediaRoleAudiobook}
+	f := newFixture(func(d *testServerDeps) {
+		d.Experience = audiobookCounterExperience{state: newFakeState(), Experience: frontendtest.Experience{
+			PublishedViewsFunc: newKindExperience().PublishedViews,
+			LibraryItemsFunc: func(_ context.Context, _ *core.Viewer, _ core.Device, id string, _ frontend.ItemQuery) (core.Page, error) {
+				if id == "7" {
+					return core.Page{Items: []core.Title{book, kindMusicArtist(), kindMusicTrack()}, Total: 3}, nil
+				}
+				return core.Page{}, nil
+			},
+		}}
+	})
+	defer f.srv.Close()
+
+	for filter, want := range map[string]int{"movies": 0, "tv": 0, "albums": 1, "tracks": 1} {
+		rec := f.get(t, "/library/search?query=One&searchTypes="+filter, jsonAccept...)
+		if got := decodeJSON(t, rec)["size"]; got != float64(want) {
+			t.Errorf("%s returned %v results, want %d", filter, got, want)
+		}
+	}
+}

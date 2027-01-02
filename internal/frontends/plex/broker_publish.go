@@ -185,6 +185,12 @@ func (s *Server) reportBrokerTimeline(ctx context.Context, pr *Request, key fron
 	access.Item = key
 	timeline := frontend.Timeline{PlaybackID: pr.SessionID, Position: offset, Duration: duration, State: state, StartupStalled: len(startupStall) > 0 && startupStall[0], SuppressWatch: suppressTimelineWatch(ctx)}
 	id, err := rt.PlexSessionForPlayback(ctx, access, key, pr.SessionID, transcodeID)
+	// A stop reaches the source only when no second play reads it: without a
+	// session of its own, such a play has nothing here to end.
+	shared := state == "stopped" && s.anotherPlay(pr.User.ID, pr.ClientID, key, pr.SessionID)
+	if shared && (err != nil || id == "") {
+		return true
+	}
 	if (err != nil || id == "") && s.playback() != nil {
 		if ps, ok := s.playback().SessionFor(pr.User.ID, pr.ClientID, key); ok && ps != nil {
 			if sid, serr := rt.PlexSessionForSource(ctx, access, key, ps.ID); serr == nil && sid != "" {

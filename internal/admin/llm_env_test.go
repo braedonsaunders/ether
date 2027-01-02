@@ -345,3 +345,42 @@ func TestAdminAIOffLockSectionEchoKeepsDefault(t *testing.T) {
 		t.Fatalf("unchanged save under the lock recorded an owner edit: %+v", got)
 	}
 }
+
+// A save of any other section leaves the host's language model in place, also after a
+// restart. What an earlier save had stored for it is put right at the start.
+func TestSavingAnotherSectionKeepsTheBuiltInModel(t *testing.T) {
+	t.Setenv(config.AIBaseURLEnv, "http://ai-gateway.internal/v1")
+	t.Setenv(config.AIAPIKeyEnv, "")
+	t.Setenv(config.AIAPIKeyFileEnv, "")
+	t.Setenv(config.AIModelEnv, "env-default-model")
+	dir := t.TempDir()
+	store, err := config.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Update(func(c *config.Config) error {
+		c.Plex.Token, c.Plex.Claimed, c.Plex.OwnerUsername, c.SetupComplete = ownerToken, true, "alice", true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h := admin.NewHandler(admin.Deps{Config: store, IsOwnerToken: storedOwner(store)})
+	r := req(http.MethodPut, "/ether/api/config/server", `{"friendlyName":"Renamed"}`)
+	r.Header.Set("X-Plex-Token", ownerToken)
+	if rec := serve(h, r); rec.Code != http.StatusOK {
+		t.Fatalf("PUT server: %d %s", rec.Code, rec.Body)
+	}
+	if c := store.Get(); c.Server.FriendlyName != "Renamed" || !c.LLM.UsingBuiltIn() || c.Personalize.HomeNetworkCollections != nil {
+		t.Fatalf("after another section was saved: name %q, language model %+v, collections %v", c.Server.FriendlyName, c.LLM, c.Personalize.HomeNetworkCollections)
+	}
+	if err := store.Update(func(c *config.Config) error { c.LLM.Enabled, c.LLM.OwnerConfigured = true, true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	again, err := config.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.Get().LLM.UsingBuiltIn() {
+		t.Fatalf("not put right at the start: %+v", again.Get().LLM)
+	}
+}

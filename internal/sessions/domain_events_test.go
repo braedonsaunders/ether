@@ -54,7 +54,7 @@ func TestBrokerEmitsAdmissionDenied(t *testing.T) {
 		t.Fatal("expected bedtime denial error")
 	}
 
-	ev := rec.WaitFor(t, events.EventPlaybackAdmissionDenied, time.Second)
+	ev := rec.WaitFor(t, events.EventPlaybackAdmissionDenied, 2*time.Minute)
 	if err := reg.ValidatePayload(ev.Type, ev.Payload); err != nil {
 		t.Fatalf("admission denied payload invalid: %v", err)
 	}

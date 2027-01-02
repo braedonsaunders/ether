@@ -333,32 +333,18 @@ func expand(now time.Time, loc *time.Location, rules []Rule, guide []Programme, 
 		if j.RuleID != "" || leased[j.ID] || !returns(*j) && (!j.Status.Pending() || !j.Programme.Start.After(now)) {
 			continue
 		}
-		p, ok := movedAiring(byChannel, *j, now, moves, nil)
-		if own := moves != nil && moves.PlanMoves(j.Programme.ChannelID); own && !ok {
-			// Its title isn't on that channel now, as when no copy of it is left. What
-			// is there instead isn't recorded.
-			if p, ok = placeOf(byChannel, *j); !ok || returns(*j) && !p.Start.After(now) {
-				if j.Status.Pending() && covered(j.Programme.ChannelID, j.Programme.Start, j.Programme.End) {
-					j.Status, j.Reason = JobSkipped, ReasonNotInGuide
-					update(i)
-				}
-				continue
+		p, ok := oneOffAiring(byChannel, *j, now, moves)
+		if !ok {
+			if moves != nil && moves.PlanMoves(j.Programme.ChannelID) && j.Status.Pending() && covered(j.Programme.ChannelID, j.Programme.Start, j.Programme.End) {
+				j.Status, j.Reason = JobSkipped, ReasonNotInGuide
+				update(i)
 			}
+			continue
 		}
 		if returns(*j) {
-			if !ok {
-				continue
-			}
 			j.Status, j.Reason, j.CoveredByJobID = JobScheduled, "", ""
 			update(i)
 		}
-		if !ok {
-			p, ok = nearbyAiring(byChannel[j.Programme.ChannelID], *j, true)
-		}
-		if !ok {
-			continue
-		}
-
 		key := j.MatchKey
 		if isAiringKey(key) {
 			key = AiringKey(p)

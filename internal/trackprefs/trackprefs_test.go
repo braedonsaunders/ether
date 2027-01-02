@@ -551,6 +551,48 @@ func TestPickPenalizesCommentaryAndVisualImpaired(t *testing.T) {
 	}
 }
 
+// A film whose original audio is the only track without a language, between dubs
+// that name theirs.
+func TestUntaggedTrackIsTheOriginal(t *testing.T) {
+	tr := true
+	audio := func(languages ...string) (out []core.StreamInfo) {
+		for _, l := range languages {
+			out = append(out, core.StreamInfo{Type: "audio", Language: l})
+		}
+		return out
+	}
+	dubs := audio("cze", "ger", "", "spa", "jpn")
+	dubs[0].Default = true
+	commentary := audio("ger", "", "")
+	commentary[2].Commentary = &tr
+	for _, tc := range []struct {
+		name     string
+		streams  []core.StreamInfo
+		want     []string
+		original string
+		memory   *Choice
+		pick     int
+	}{
+		{"first choice", dubs, []string{"en", "ja"}, "en", nil, 2},
+		{"only choice", dubs, []string{"en"}, "en", nil, 2},
+		{"a dub is wanted more", dubs, []string{"ja", "en"}, "en", nil, 4},
+		{"no wanted language is there", dubs, []string{"fr"}, "en", nil, 2},
+		{"no wish at all keeps the default", dubs, nil, "en", nil, 0},
+		{"another original", dubs, []string{"en", "ja"}, "ko", nil, 4},
+		{"original unknown", dubs, []string{"en", "ja"}, "", nil, 4},
+		{"the choice for this title", dubs, []string{"en"}, "en", &Choice{Language: "de"}, 1},
+		{"chosen before without a name", dubs, []string{"ja"}, "en", &Choice{}, 2},
+		{"chosen before with its name", dubs, []string{"ja"}, "en", &Choice{Language: "en"}, 2},
+		{"the original is tagged", audio("", "jpn", "eng"), []string{"en"}, "en", nil, 2},
+		{"two without a language", audio("jpn", "", ""), []string{"en", "ja"}, "en", nil, 0},
+		{"commentary has none either", commentary, []string{"en"}, "en", nil, 1},
+	} {
+		if got := pick(tc.streams, "audio", tc.want, "", false, tc.memory, tc.original); got != tc.pick {
+			t.Errorf("%s: track %d, want %d", tc.name, got, tc.pick)
+		}
+	}
+}
+
 // The When Evil Lurks remux an English viewer got: Spanish original,
 // Italian dub flagged default, and the only English audio is a commentary.
 // The commentary must not play as the film's audio, and the original beats
@@ -632,6 +674,58 @@ func TestSelectSignsWithNoSingleLanguage(t *testing.T) {
 			got, err := svc.selectRules(ctx, 7, core.MovieKey(1), core.MediaInfo{Streams: streams}, "ja", rules)
 			if err != nil || got.Subtitle != tc.want {
 				t.Fatalf("selection = %+v, %v, want subtitle %d", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// The language of the one track without a name is the title's original, also when it
+// is asked whether the viewer understands it (#2035).
+func TestUntaggedOriginalDecidesTheSubtitles(t *testing.T) {
+	const none, forced, full = -1, 10, 11
+	audio := func(languages ...string) (out []core.StreamInfo) {
+		for _, l := range languages {
+			out = append(out, core.StreamInfo{Type: "audio", Language: l})
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name     string
+		mode     string
+		audio    []core.StreamInfo
+		original string
+		want     int
+	}{
+		{"English film", "foreign-only", audio(""), "en", forced},
+		{"English film, a dub beside it", "foreign-only", audio("ger", ""), "en", forced},
+		{"Japanese film", "foreign-only", audio(""), "ja", full},
+		{"two without a language, as before", "foreign-only", audio("", ""), "en", full},
+		{"original not known, as before", "foreign-only", audio(""), "", full},
+		{"off, English film", "off", audio(""), "en", none},
+		{"off, Japanese film", "off", audio(""), "ja", forced},
+		{"off, two without a language, as before", "off", audio("", ""), "en", forced},
+		{"off, original not known, as before", "off", audio(""), "", forced},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := store.OpenMemory(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			s := New(db, Options{})
+			rules := Default()
+			rules.AudioLanguages, rules.SubtitleLanguages, rules.SubtitleMode = []string{"en"}, []string{"en"}, tc.mode
+			if err := s.PutRules(t.Context(), 7, rules); err != nil {
+				t.Fatal(err)
+			}
+			streams := tc.audio
+			for len(streams) < forced {
+				streams = append(streams, core.StreamInfo{Type: "video"})
+			}
+			streams = append(streams, core.StreamInfo{Type: "subtitle", Language: "eng", Forced: true}, core.StreamInfo{Type: "subtitle", Language: "eng"})
+			got, err := s.Select(t.Context(), 7, core.MovieKey(1), core.MediaInfo{Streams: streams}, tc.original)
+			if err != nil || got.Subtitle != tc.want {
+				t.Errorf("subtitle %d, %v; want %d", got.Subtitle, err, tc.want)
 			}
 		})
 	}

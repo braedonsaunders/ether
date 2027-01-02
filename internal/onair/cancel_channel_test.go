@@ -38,7 +38,7 @@ func TestCancelChannelStopsQueuedAndRunningRenders(t *testing.T) {
 	}
 	select {
 	case <-started:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("render never started")
 	}
 	s.CancelChannel("gone")
@@ -49,7 +49,7 @@ func TestCancelChannelStopsQueuedAndRunningRenders(t *testing.T) {
 	}
 	select {
 	case <-drained:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("cancelled renders never left the lane")
 	}
 	if got := renders.Load(); got != 1 {

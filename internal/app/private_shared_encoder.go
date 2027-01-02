@@ -50,12 +50,27 @@ func (a *App) localEncodingCount() int {
 	return a.transcoder.LocalEncodingCount()
 }
 
+// A saved false was the default in older releases. Only an explicit
+// environment lock opts a full server out of automatic sharing.
+func (a *App) automaticSharing() bool {
+	if !a.autoManagedPrivate() || !a.clustered() {
+		return false
+	}
+	cfg := a.cfg.Get()
+	return cfg.Server.NodeRoles.FullServer() && !a.autoPrivateLoopbackBlocked(*cfg) &&
+		(cfg.Transcode.AcceptRemoteTranscodes || a.cfg.EnvironmentLock("transcode.acceptRemoteTranscodes") == "")
+}
+
 func (a *App) localAcceptingRemoteTranscodes() bool {
 	if a.cfg == nil {
 		return false
 	}
 	cfg := a.cfg.Get()
-	return cfg.Transcode.AcceptRemoteTranscodes && !a.autoPrivateLoopbackBlocked(*cfg) && !cfg.Transcode.VideoTranscodingOff() && a.localHardwareEncoderWorking() && !a.nodeDraining()
+	enabled := cfg.Transcode.AcceptRemoteTranscodes && !a.autoPrivateLoopbackBlocked(*cfg)
+	if !enabled {
+		enabled = a.automaticSharing() && a.deployment.fullServerPeer.Load()
+	}
+	return enabled && a.localHardwareEncoderWorking() && !a.nodeDraining()
 }
 
 // localEncoderLimit is how many videos this node converts at once: the owner's
@@ -68,6 +83,16 @@ func (a *App) localEncoderLimit() int {
 		return 0
 	}
 	return max(0, a.cfg.Get().Transcode.MaxTranscodes)
+}
+
+// localVideoEncoderCount is how many videos this server converts, for its own
+// viewers and for other servers, without those of one transcode session and
+// play.
+func (a *App) localVideoEncoderCount(session, play string) int {
+	if a.transcoder == nil {
+		return 0
+	}
+	return a.transcoder.DistributedConverting(session, play)
 }
 
 func (a *App) localVideoEncoderBusy() bool {
@@ -103,21 +128,31 @@ func effectiveRemoteWorkerCap(cfg config.Config) int {
 // sharedRemoteEncoder serves remote transcode requests on a full-server node
 // while sharing the single local MaxTranscodes budget with a.transcoder and
 // lazily creating an isolated private-worker transcode.Manager only when
-// AcceptRemoteTranscodes is enabled and a working hardware encoder is present.
+// the server can admit a remote conversion.
 type sharedRemoteEncoder struct {
 	mu     sync.Mutex
 	initMu sync.Mutex
 	closed bool
 	worker remoteWorkerBackend
 
-	cfgFunc             func() config.Config
-	hwWorkingFunc       func() bool
-	loopbackBlockedFunc func(config.Config) bool
-	acquireSlotFunc     func(ctx context.Context, onPreempt func()) (func(), error)
-	fallbackChecker     distributedSupportChecker
-	newWorkerFunc       func(cfg config.Config) (remoteWorkerBackend, error)
-	onSlotChange        func()
-	onPreemptNotify     func(sessionID string)
+	cfgFunc         func() config.Config
+	acceptingFunc   func() bool
+	acquireSlotFunc func(ctx context.Context, session string, onPreempt func()) (func(), error)
+	fallbackChecker distributedSupportChecker
+	newWorkerFunc   func(cfg config.Config) (remoteWorkerBackend, error)
+	onSlotChange    func()
+	onPreemptNotify func(sessionID string)
+	convertingFunc  func(session, play string) int
+}
+
+// DistributedConverting is how many videos this server converts, for its own
+// viewers and for other servers, without those of one transcode session and
+// play.
+func (s *sharedRemoteEncoder) DistributedConverting(session, play string) int {
+	if s.convertingFunc == nil {
+		return 0
+	}
+	return s.convertingFunc(session, play)
 }
 
 func (s *sharedRemoteEncoder) setPreemptNotify(fn func(sessionID string)) {
@@ -149,8 +184,8 @@ func newSharedRemoteEncoder(a *App) *sharedRemoteEncoder {
 			}
 			return a.cfg.Read()
 		},
-		hwWorkingFunc:       a.localHardwareEncoderWorking,
-		loopbackBlockedFunc: a.autoPrivateLoopbackBlocked,
+		acceptingFunc:  a.localAcceptingRemoteTranscodes,
+		convertingFunc: a.localVideoEncoderCount,
 		onSlotChange: func() {
 			if beat, ok := a.cluster.(interface{ Beat() }); ok {
 				beat.Beat()
@@ -161,11 +196,11 @@ func newSharedRemoteEncoder(a *App) *sharedRemoteEncoder {
 	if a.transcoder != nil {
 		s.fallbackChecker = a.transcoder
 	}
-	s.acquireSlotFunc = func(ctx context.Context, onPreempt func()) (func(), error) {
+	s.acquireSlotFunc = func(ctx context.Context, session string, onPreempt func()) (func(), error) {
 		if a.transcoder == nil {
 			return nil, core.ErrNotAvailable
 		}
-		return a.transcoder.AcquireRemoteSlot(ctx, onPreempt)
+		return a.transcoder.AcquireRemoteSlot(ctx, session, onPreempt)
 	}
 	s.newWorkerFunc = func(cfg config.Config) (remoteWorkerBackend, error) {
 		if a.transcoder == nil {
@@ -187,16 +222,9 @@ func newSharedRemoteEncoder(a *App) *sharedRemoteEncoder {
 		if err != nil {
 			return nil, err
 		}
-		// Propagate runtime hardware encoder failures from remote encodes to
-		// the primary transcoder so the node drops out of the accepting pool.
+		// The primary transcoder judges the card for both (WithHardwareCapabilitySource),
+		// so a card that is set aside takes the node out of the accepting pool.
 		w.OnChange(func() {
-			if a.transcoder != nil && !w.WorkingHardwareEncoder() {
-				hw := w.HWAccel()
-				if hw.Name == "" || hw.Name == transcode.AccelNone {
-					hw = a.transcoder.HWAccel()
-				}
-				a.transcoder.RecordHardwareFailure(hw)
-			}
 			if beat, ok := a.cluster.(interface{ Beat() }); ok {
 				beat.Beat()
 			}
@@ -208,14 +236,7 @@ func newSharedRemoteEncoder(a *App) *sharedRemoteEncoder {
 }
 
 func (s *sharedRemoteEncoder) accepting() bool {
-	if s == nil || s.cfgFunc == nil || s.hwWorkingFunc == nil {
-		return false
-	}
-	cfg := s.cfgFunc()
-	if s.loopbackBlockedFunc != nil && s.loopbackBlockedFunc(cfg) {
-		return false
-	}
-	return cfg.Transcode.AcceptRemoteTranscodes && !cfg.Transcode.VideoTranscodingOff() && s.hwWorkingFunc()
+	return s != nil && s.acceptingFunc != nil && s.acceptingFunc()
 }
 
 func (s *sharedRemoteEncoder) currentWorker() remoteWorkerBackend {
@@ -398,7 +419,13 @@ func (s *sharedRemoteEncoder) StartHLSOwned(ctx context.Context, req core.HLSReq
 		}
 	}
 
-	rawRelease, err = s.acquireSlotFunc(ctx, onPreempt)
+	// A continuous stream can't go on anywhere else, so its place is not one
+	// that a later viewer of this server can take.
+	held := onPreempt
+	if req.Protocol == core.ProtocolHTTP {
+		held = nil
+	}
+	rawRelease, err = s.acquireSlotFunc(ctx, publicSessionID, held)
 	if err != nil {
 		return nil, completedEncoderRetirement{}, err
 	}

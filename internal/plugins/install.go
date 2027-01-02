@@ -70,6 +70,7 @@ type Preview struct {
 	ReviewFingerprint    string   `json:"reviewFingerprint"`
 	NeedsViewers         bool     `json:"needsViewers"`
 	NeedsFolders         bool     `json:"needsFolders"`
+	NeedsLiveTVSources   bool     `json:"needsLiveTVSources,omitempty"`
 	NeedsOperatorHosts   bool     `json:"needsOperatorHosts,omitempty"`
 	LocalHosts           []string `json:"localHosts,omitempty"`
 	PendingOperatorHosts []string `json:"pendingOperatorHosts,omitempty"`
@@ -347,6 +348,22 @@ func (m *Manager) fetchSiblings(ctx context.Context, manURL string, manRaw []byt
 	}
 	if ref := settingsRef(man.Ether.Settings); ref != "" {
 		paths = append(paths, ref)
+	}
+	for _, sc := range man.Ether.Contributes.Screens {
+		for _, k := range slices.Sorted(maps.Keys(sc.Pages)) {
+			for _, raw := range sc.Pages[k] {
+				if p := strings.TrimSpace(raw); p != "" {
+					paths = append(paths, p)
+				}
+			}
+		}
+	}
+	for _, sf := range man.Ether.Contributes.Surfaces {
+		for _, raw := range sf.Document {
+			if p := strings.TrimSpace(raw); p != "" {
+				paths = append(paths, p)
+			}
+		}
 	}
 	for _, p := range paths {
 		if _, exists := files[p]; exists || unsafePath(p) {
@@ -742,6 +759,7 @@ func (m *Manager) PreviewInstall(ctx context.Context, src Source) (*Preview, err
 	p.ListItems = m.ListItemsGrant(man.ID, man)
 	p.DurableQuota = m.grantedDurableQuota(man)
 	p.PermissionLines, p.NeedsViewers, p.NeedsFolders = PermissionSheet(man)
+	p.NeedsLiveTVSources = DeclaresLiveTVRead(man)
 	p.LocalHosts = DeclaredLocalHosts(man)
 	if err := p.resolve(); err != nil {
 		return nil, err
@@ -822,11 +840,19 @@ type InstallOptions struct {
 	AcceptAddedPermissions bool
 	// ReplaceLibraries confirms a non-additive media-kind upgrade that
 	// replaces the plugin's library contents (spec §2.5).
-	ReplaceLibraries           bool
-	rebuildConfirmation        string
+	ReplaceLibraries    bool
+	rebuildConfirmation string
+	// unreviewed marks a package installed without the permission review.
+	unreviewed                 bool
 	requireRebuildConfirmation bool
 	fileUpdateDigest           string
 	permissionConfirmation     string
+}
+
+type pluginDowngradeError struct{ installed, offered string }
+
+func (e *pluginDowngradeError) Error() string {
+	return fmt.Sprintf("A newer version of this plugin is already installed (%s). This package is %s.", e.installed, e.offered)
 }
 
 type libraryLevelChangeError struct {
@@ -931,7 +957,10 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 	} else if err := m.checkCatalogueVersion(ctx, man); err != nil {
 		return Record{}, err
 	}
-	unlock := m.lockPluginSettings(man.ID)
+	unlock, err := m.lockForInstall(ctx, man.ID)
+	if err != nil {
+		return Record{}, err
+	}
 	defer unlock()
 	cur, curErr := m.store.record(ctx, man.ID)
 	if curErr != nil && !errors.Is(curErr, ErrNotFound) {
@@ -959,11 +988,9 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 	}
 	replaceLibraries := false
 	if existing {
-		if CompareSemVer(man.Version, cur.Version) <= 0 && man.Version != cur.Version {
-			// Same-version reinstall is allowed (Studio); older is not.
-			if CompareSemVer(man.Version, cur.Version) < 0 {
-				return Record{}, fmt.Errorf("plugins: version %s is older than the installed %s; use rollback", man.Version, cur.Version)
-			}
+		// Studio can reinstall the same version.
+		if CompareSemVer(man.Version, cur.Version) < 0 {
+			return Record{}, &pluginDowngradeError{installed: cur.Version, offered: man.Version}
 		}
 		added := m.permissionDiff(cur.Manifest, man)
 		if len(added) > 0 {
@@ -1029,6 +1056,12 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 	g := opts.Grants
 	if !existing && g.LocalHosts == nil {
 		g.LocalHosts = DeclaredLocalHosts(man)
+	}
+	// The line was on the review the owner accepted: a new install, or an
+	// update that asks to search sources for the first time.
+	g.CopyReleases = ""
+	if !opts.unreviewed && searchesSources(man) && (!existing || !searchesSources(cur.Manifest)) {
+		g.CopyReleases = CopyReleasesAllowed
 	}
 	if g.LocalHosts != nil {
 		normalized, err := normalizeLocalHosts(g.LocalHosts)

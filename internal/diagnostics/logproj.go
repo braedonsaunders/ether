@@ -3,6 +3,7 @@ package diagnostics
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -268,8 +269,15 @@ func projectLogs(records []LogRecord, q LogQuery, flags [3]bool, uses []secretUs
 		if key := firstExact(rec.Attrs, attemptAttrNames, q.AttemptKeys); key != "" {
 			row.Attempt = Alias("attempt", key)
 		}
-		row.Status = boundToken(attrFold(rec.Attrs, "status"))
-		row.Kind = boundToken(attrFold(rec.Attrs, "kind"))
+		// The live path can carry a provider login in source or reason.
+		// Even an opt-in capture keeps only the technical facts here.
+		include := flags
+		if rec.Message == livePath {
+			include = [3]bool{}
+		} else {
+			row.Status = boundToken(attrFold(rec.Attrs, "status"))
+			row.Kind = boundToken(attrFold(rec.Attrs, "kind"))
+		}
 		if len(rec.Message) <= 120 {
 			row.Msg = plainMessage(clipNetwork(rec.Message, 120, uses))
 		}
@@ -287,7 +295,7 @@ func projectLogs(records []LogRecord, q LogQuery, flags [3]bool, uses []secretUs
 		if timing := liveStartupMeasurements(rec); len(timing) > 0 {
 			row.LiveStartup = timing
 		}
-		if flags[0] {
+		if include[0] {
 			if e := firstPresent(rec.Attrs, "err", "error", "reason"); e != "" {
 				row.Err = clipNetwork(e, 400, uses)
 			}
@@ -299,21 +307,21 @@ func projectLogs(records []LogRecord, q LogQuery, flags [3]bool, uses []secretUs
 			row.PageStart = digitsOnly(attrFold(rec.Attrs, "pageStart"))
 			row.PageSize = digitsOnly(attrFold(rec.Attrs, "pageSize"))
 		}
-		if flags[1] {
+		if include[1] {
 			if u := firstPresent(rec.Attrs, "user", "username"); u != "" {
 				u = clipNetwork(u, 80, uses)
 				row.Username = u
 				ident.users = append(ident.users, u)
 			}
 		}
-		if flags[2] {
+		if include[2] {
 			if p := firstPresent(rec.Attrs, "peer", "ip", "remote", "addr"); p != "" {
 				p = redactString(p, uses)
 				row.Peer = p
 				ident.peers = append(ident.peers, p)
 			}
 		}
-		if flags[0] && rec.Message != "playback chapters" {
+		if include[0] && rec.Message != "playback chapters" {
 			if title := firstPresent(rec.Attrs, "title", "release", "source"); title != "" {
 				title = clipNetwork(title, maxString, uses)
 				row.Title = title
@@ -339,12 +347,14 @@ func projectLogs(records []LogRecord, q LogQuery, flags [3]bool, uses []secretUs
 	return []byte(b.String()), ident, truncated, gaps
 }
 
-// Export only numeric measurements from correlated Live TV records. Decoder
-// stderr and source or client identifiers can contain credentials.
+const livePath = "live playback path selected"
+
+// Export only known media terms and measurements. Decoder stderr and
+// source or client identifiers can contain credentials.
 func liveStartupMeasurements(rec LogRecord) map[string]string {
 	var durations, counts []string
 	switch rec.Message {
-	case "live playback path selected":
+	case livePath:
 		durations = []string{"source_open_elapsed", "probe_elapsed", "first_picture_elapsed"}
 	case "live broadcast playlist ready":
 		durations = []string{"elapsed", "segment_duration"}
@@ -368,7 +378,43 @@ func liveStartupMeasurements(rec LogRecord) map[string]string {
 			measurements[key] = value
 		}
 	}
+	if rec.Message == livePath {
+		livePathFacts(measurements, rec.Attrs)
+	}
 	return measurements
+}
+
+func livePathFacts(out, attrs map[string]string) {
+	for _, key := range []string{"video_codec", "source_video_codec"} {
+		switch v := strings.ToLower(attrFold(attrs, key)); v {
+		case "h264", "hevc", "av1", "vp8", "vp9", "mpeg1video", "mpeg2video", "mpeg4", "vc1":
+			out[key] = v
+		}
+	}
+	for _, key := range []string{"audio_codec", "source_audio_codec"} {
+		switch v := strings.ToLower(attrFold(attrs, key)); v {
+		case "aac", "aac_latm", "ac3", "eac3", "ac4", "mp2", "mp3", "flac", "alac", "opus", "vorbis", "dts", "truehd":
+			out[key] = v
+		}
+	}
+	switch v := strings.ToLower(attrFold(attrs, "container")); v {
+	case "mpegts", "ts", "mp4", "fmp4", "hls":
+		out["container"] = v
+	}
+	for _, key := range []string{"video_copy", "audio_copy", "source_interlaced"} {
+		if v := attrFold(attrs, key); v == "true" || v == "false" {
+			out[key] = v
+		}
+	}
+	for _, key := range []string{"source_width", "source_height", "source_bit_depth"} {
+		n, err := strconv.ParseUint(attrFold(attrs, key), 10, 16)
+		if err == nil && n > 0 && (key != "source_bit_depth" || n <= 32) {
+			out[key] = strconv.FormatUint(n, 10)
+		}
+	}
+	if fps, err := strconv.ParseFloat(attrFold(attrs, "source_fps"), 64); err == nil && fps > 0 && fps <= 1000 {
+		out["source_fps"] = strconv.FormatFloat(fps, 'f', -1, 64)
+	}
 }
 
 const torBoxRefusal = "TorBox download host refused a read"

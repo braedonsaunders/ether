@@ -83,6 +83,22 @@ func (s *Service) refresh(ctx context.Context, k core.RatingKey) error {
 	return s.store(ctx, k, guid, found, s.o.Now())
 }
 
+// Keep stores what the record of k's proven identity says of it. The identity
+// lookup has just read it, so it isn't asked for again.
+func (s *Service) Keep(ctx context.Context, k core.RatingKey, guid string, record json.RawMessage) error {
+	if !s.on() {
+		return nil
+	}
+	var item providerItem
+	if err := json.Unmarshal(record, &item); err != nil {
+		return err
+	}
+	if item.GUID != guid {
+		return plexprovider.ErrInvalidPage
+	}
+	return s.store(ctx, k, guid, overlayFrom(item, s.o.BaseURL), s.o.Now())
+}
+
 func overlayFrom(item providerItem, base string) Overlay {
 	o := Overlay{
 		Slug:                strings.TrimSpace(item.Slug),

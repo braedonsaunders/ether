@@ -28,20 +28,20 @@ func TestHardwareDecodeCorruption(t *testing.T) {
 			t.Fatalf("unrelated stderr triggered fallback: %q", got)
 		}
 		guard.observe(line)
-		guard.observe("[hevc @ 0x1] Could not find ref with POC 36")
 		if got := guard.trigger(); got != line {
-			t.Errorf("trigger = %q, want first matching line %q", got, line)
+			t.Errorf("trigger = %q, want %q", got, line)
+		}
+		guard.observe("[hevc @ 0x1] Could not find ref with POC 36")
+		if got := guard.trigger(); got != "[hevc @ 0x1] Could not find ref with POC 36" {
+			t.Errorf("trigger = %q, want the last complaint", got)
 		}
 	}
 }
 
 func TestUnindexedRestartKeepsVAAPIEncode(t *testing.T) {
-	saved := sysfsDRM
-	sysfsDRM = t.TempDir()
-	t.Cleanup(func() { sysfsDRM = saved })
-
 	info := mustParse(t, "mkv_hevc_hdr10.json")
 	info.Container = "mpegts"
+	info.Video().Width, info.Video().Height = 1920, 1080
 	info.Keyframes = []core.KeyframePoint{{Time: time.Minute, Offset: 1000}}
 	s := baseSpec(info, core.Decision{
 		Kind: core.DecisionTranscode, Container: ContainerFMP4, VideoCodec: "hevc", MaxHeight: 720, ToneMap: true,
@@ -50,6 +50,7 @@ func TestUnindexedRestartKeepsVAAPIEncode(t *testing.T) {
 	s.Start, s.StartSeg = 106*time.Second, 29
 	s.Protocol = core.ProtocolHLS
 	s.ChunkDir, s.ChunkCut = "/tmp/sess/c-3", 500*time.Millisecond
+	s.Features.drm = &drmGraphicsFacts{Vendor: "amd", VCNMajor: 3}
 	s.Accel = core.HWAccel{Name: AccelVAAPI, Encoders: []string{"hevc_vaapi"}, Device: "/dev/dri/renderD128"}
 	s.Features.hwaccels = map[string]bool{"vaapi": true, "vulkan": true}
 	s.Features.filters = map[string]bool{"scale": true, "format": true, "hwdownload": true, "hwupload": true, "scale_vaapi": true, "libplacebo": true, "trim": true, "atrim": true}
@@ -72,18 +73,12 @@ func TestUnindexedRestartKeepsVAAPIEncode(t *testing.T) {
 	s.Start, s.SoftwareDecode = 0, false
 	m.guardDecode(&s, "release")
 	mustContain(t, buildArgs(s), "-hwaccel vaapi")
-	s.LiveInput, s.Info.Video().MalformedHEVC = true, true
-	m.guardDecode(&s, "")
-	mustNotContain(t, buildArgs(s), "-hwaccel ")
-	mustContain(t, buildArgs(s), "-c:v hevc_vaapi")
-	s.LiveKeyframeOpening, s.SoftwareDecode = true, false
+	s.Start, s.Features.drm = 106*time.Second, &drmGraphicsFacts{Vendor: "amd", VCNMajor: 4}
+	m.guardDecode(&s, "release")
+	mustContain(t, buildArgs(s), "-hwaccel vaapi")
+	s.Start, s.LiveInput, s.Info.Video().MalformedHEVC = 0, true, true
 	m.guardDecode(&s, "")
 	mustContain(t, buildArgs(s), "-hwaccel vaapi", "-c:v hevc_vaapi")
-
-	s.LiveInput, s.Info.Video().MalformedHEVC, s.SoftwareDecode = false, false, false
-	m.softwareDecodeReleases.Store("release", struct{}{})
-	m.guardDecode(&s, "release")
-	mustNotContain(t, buildArgs(s), "-hwaccel ")
 }
 
 func TestGuardDecodeAMDVCN3UHDMain10VOD(t *testing.T) {
@@ -201,12 +196,12 @@ func TestGuardDecodeAMDVCN3UHDMain10VOD(t *testing.T) {
 			wantSoftwareDecode: false,
 		},
 		{
-			name: "live MalformedHEVC without VAAPI live opening uses software decode",
+			name: "live MalformedHEVC without VAAPI live opening keeps hardware decode",
 			mutate: func(s *runSpec) {
 				s.LiveInput = true
 				s.Info.Video().MalformedHEVC = true
 			},
-			wantSoftwareDecode: true,
+			wantSoftwareDecode: false,
 		},
 		{
 			name: "8-bit UHD HEVC VOD on AMD VCN 3 keeps hardware decode",

@@ -110,11 +110,18 @@ func TestPre1970ReleasesStayKnown(t *testing.T) {
 	if err != nil || airedEpisodes.Total != 3 || len(airedEpisodes.Items) != 3 || airedEpisodes.Items[0].Key != epOther {
 		t.Fatalf("aired %+v %v", airedEpisodes, err)
 	}
-	movies, _, err := c.RecentAir(ctx, core.TypeMovie, 0, 10)
-	if err != nil || len(movies) != 3 || movies[0].Key != fresh || movies[len(movies)-1].Key != classic || !movies[len(movies)-1].AddedAt.Equal(casablanca) {
-		t.Fatalf("recent movies %+v %v", movies, err)
+	latest, err := c.Browse(ctx, core.BrowseQuery{
+		Filter: core.Filter{Type: core.TypeMovie, KnownAddedDate: true},
+		Sort:   core.SortAdded, Desc: true, Limit: 10, NoTotal: true,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	shows, _, err := c.RecentAir(ctx, core.TypeShow, 0, 10)
+	movies := latest.Items
+	if len(movies) != 3 || movies[0].Key != fresh || movies[len(movies)-1].Key != classic || !movies[len(movies)-1].AddedAt.Equal(casablanca) {
+		t.Fatalf("recent movies %+v", movies)
+	}
+	shows, err := c.LatestGroupedBrowse(ctx, core.Filter{Type: core.TypeShow, KnownAddedDate: true}, 10)
 	if err != nil || len(shows) != 2 || shows[0].Key != show || !shows[0].AddedAt.Equal(otherAired) || shows[1].Key != early || !shows[1].AddedAt.Equal(earlyAired) {
 		t.Fatalf("recent shows %+v %v", shows, err)
 	}

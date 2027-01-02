@@ -1,74 +1,13 @@
 package catalog
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/namematch"
 	"github.com/braedonsaunders/ether/internal/store"
 )
-
-func TestPostgresTitlePickerReusesBoundedPostingRead(t *testing.T) {
-	c := newChunkTestCatalog(t)
-	if store.DialectOf(c.db) != store.Postgres {
-		t.Skip("PostgreSQL picker postings")
-	}
-	ctx := t.Context()
-	c.RunPostgresStoredLexicon(ctx)
-	if ready, err := c.StoredSearchReady(ctx); err != nil || !ready || !c.storedRankReady(ctx) {
-		t.Fatal("stored posting ranks are pending")
-	}
-
-	// Both names contribute to the same range. It must retain one ranked
-	// result per title when read whole and when walked in tier order.
-	var titles []core.Title
-	for i := range storedPostingCompleteRead + 1 {
-		titles = append(titles, core.Title{
-			Key:           core.MovieKey(int64(i + 1)),
-			Type:          core.TypeMovie,
-			Title:         fmt.Sprintf("Starlight %d", i),
-			OriginalTitle: fmt.Sprintf("Starshine %d", i),
-		})
-	}
-	arms := []storedPostingArm{{
-		gram: "n:star", gramEnd: "n:stas", gramStrict: true,
-		kinds: "'movie'", tier: postingNameStart,
-	}}
-	const window = 8
-	check := func(t *testing.T, count int) {
-		t.Helper()
-		original := c.renderStoredPostingRanks(ctx, arms, "", nil, window, false)
-		picker := c.renderPostingRanks(ctx, arms, "", nil, window, false, true)
-		if strings.Count(picker.sql, "picker_postings AS MATERIALIZED") != 1 ||
-			strings.Contains(picker.sql, "posting_hits") {
-			t.Fatalf("picker did not reuse the rows from its bounded probe: %s", picker.sql)
-		}
-		want, err := c.readLexemeRankSource(ctx, original.groupTitles(), UnmatchedTitleName, window)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := c.readLexemeRankSource(ctx, picker.groupTitles(), UnmatchedTitleName, window)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(got) != count || !slices.Equal(got, want) {
-			t.Fatalf("picker ranks = %+v, want %d hits matching %+v", got, count, want)
-		}
-	}
-
-	if err := c.upsertMany(ctx, titles[:2], upsertOpts{browsable: true}); err != nil {
-		t.Fatal(err)
-	}
-	t.Run("complete range", func(t *testing.T) { check(t, 2) })
-
-	if err := c.upsertMany(ctx, titles[2:], upsertOpts{browsable: true}); err != nil {
-		t.Fatal(err)
-	}
-	t.Run("long range", func(t *testing.T) { check(t, window) })
-}
 
 func TestTitleMatchPostgresUsesUnionForTrigrams(t *testing.T) {
 	cond, args := titleMatchForDialect(store.Postgres, "", "gilded", true)

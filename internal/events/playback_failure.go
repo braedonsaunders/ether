@@ -40,6 +40,8 @@ func PlaybackHistoryOutcome(outcome core.AttemptOutcome, consoleReason string) c
 	return outcome
 }
 
+const videoConversionOff = "video_conversion_off"
+
 // SetPlaybackFailureReason describes the failure without exposing provider URLs or credentials.
 func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title *core.Title) {
 	var picked *core.PickedVersionError
@@ -167,7 +169,9 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 		p.ReasonCode, p.Reason = "access_denied", "this viewer isn't allowed to play here"
 	case errors.As(err, &providerLimit):
 		p.ReasonCode, p.Reason = "provider_stream_limit", logredact.Source(providerLimit.Error())
-		if providerLimit.Max > 0 && providerLimit.InUse > 0 {
+		if providerLimit.Taken == core.LinesRefused {
+			p.ReasonCode = "provider_refused" // no limit is known to be the reason
+		} else if providerLimit.Max > 0 && providerLimit.InUse > 0 {
 			p.Reason += fmt.Sprintf(" (%d of %d in use)", providerLimit.InUse, providerLimit.Max)
 		}
 	case errors.As(err, &viewerLimit):
@@ -183,7 +187,7 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 	case errors.Is(err, core.ErrClientConversionRefused):
 		p.ReasonCode, p.Reason = "client_conversion_refused", "The app asked to play without converting, and no version can play that way."
 	case errors.Is(err, core.ErrVideoTranscodingDisabled):
-		p.ReasonCode, p.Reason = "video_conversion_off", "this device needs video conversion, which is turned off"
+		p.ReasonCode, p.Reason = videoConversionOff, "this device needs video conversion, which is unavailable"
 	case errors.As(err, &audio):
 		p.ReasonCode, p.Reason = "required_audio_missing", logredact.Source(audio.Error())
 	case errors.Is(err, core.ErrTrackNotInRelease):
@@ -305,6 +309,14 @@ func (b *Bus) PublishPlaybackAttemptFailure(ctx context.Context, stage string, u
 		}
 	}
 	p.SetPlaybackFailureReason(err, title)
+	if p.ReasonCode == videoConversionOff && b.opts.VideoConversionOff != nil {
+		// "Turned off" is said by several switches and by a server without a converter.
+		if reason := b.opts.VideoConversionOff(user); reason != "" {
+			p.Reason = reason
+		} else if caps.NoVideoTranscode {
+			p.SetPlaybackFailureReason(core.ErrClientConversionRefused, title)
+		}
+	}
 	_ = b.PublishTyped(EventPlaybackSessionFailed, p, WithCorrelation(Correlation{
 		ViewerID: p.Viewer.ID, TitleID: p.TitleKey, DeviceID: caps.ClientID,
 	}), WithPlaybackQueryStats(ctx))

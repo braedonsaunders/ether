@@ -171,22 +171,6 @@ func TestGrabReceiptShowsNoIdentity(t *testing.T) {
 	}
 }
 
-// A database of the version before gains the table.
-func TestGrabUpgrade(t *testing.T) {
-	db := store.OpenTest(t)
-	ctx := t.Context()
-	for _, stmt := range []string{
-		`DROP TABLE keep_grabs`,
-		`DELETE FROM schema_migrations WHERE component='keep' AND version=29`,
-	} {
-		must(db.ExecContext(ctx, stmt))
-	}
-	for range 2 {
-		check(t, store.Migrate(ctx, db))
-	}
-	check(t, departGrab(t, db, NewStore(db, nil).NewGrab(), "ix", "a"))
-}
-
 // Only its own download takes a receipt back, and only while it is unsettled.
 func TestGrabForgetsItsOwn(t *testing.T) {
 	s, db, _ := newTestStore(t)

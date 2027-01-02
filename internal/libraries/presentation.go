@@ -1,6 +1,7 @@
 package libraries
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"strings"
@@ -736,6 +737,23 @@ func levelTreeShape(levels []KindPresentationLevel) (depths []int, isLeaf []bool
 		}
 	}
 	return depths, isLeaf, maxDepth
+}
+
+// StoredLevelClass reads the media class of one level from a stored kind
+// declaration, whose JSON names are those of KindPresentationInput. It is
+// empty without a readable declaration.
+func StoredLevelClass(level, decl string) core.MediaClass {
+	var in KindPresentationInput
+	if decl == "" || json.Unmarshal([]byte(decl), &in) != nil {
+		return ""
+	}
+	class := inferMediaClass(in)
+	for _, lv := range in.Levels {
+		if lv.Key == level {
+			return effectiveLevelClass(lv, class)
+		}
+	}
+	return class
 }
 
 func effectiveLevelClass(lv KindPresentationLevel, kindClass core.MediaClass) core.MediaClass {

@@ -216,6 +216,7 @@ type Client struct {
 	usageCancel     context.CancelFunc
 	identityDone    chan struct{}
 	rate            rateLimitState
+	refused         refusedAccount
 	apiLimit        apiLimitState
 
 	queryFlights searchFlights
@@ -246,6 +247,7 @@ type Client struct {
 	nzbFlightMu      sync.Mutex
 	nzbFlights       map[string]*nzbFlight
 	nzbRefusals      map[string]time.Time
+	nzbOddAnswers    map[string]oddAnswers
 	nzbStoreFailures map[string]storeFailure
 	rejected         rejectedKeeper
 	keepers          *rejectedKeepers // shared by the clients of one manager
@@ -348,6 +350,7 @@ func New(cfg config.Indexer, db *sql.DB, opts Options) *Client {
 		c.hosts = NewHostLimiter(opts.MaxPerHost)
 	}
 	c.SetClientIdentity(opts.ClientIdentity)
+	c.loadRefusedAccount()
 	return c
 }
 
@@ -472,6 +475,9 @@ func (c *Client) emit(e Event) {
 	if e.At.IsZero() {
 		e.At = c.now()
 	}
+	if (e.BudgetExhausted || e.RateLimited) && !e.SpeculativeHeld {
+		e.PausedUntil = c.slowedUntil()
+	}
 	fn(e)
 }
 
@@ -545,10 +551,22 @@ func (c *Client) Config() config.Indexer {
 	return c.cfg
 }
 
+func sameSearchAccount(a, b config.Indexer) bool {
+	if a.UsesBackend() || b.UsesBackend() {
+		return a.UsesBackend() == b.UsesBackend() && searchIdentity(a) == searchIdentity(b)
+	}
+	return a.URL == b.URL && a.APIKey == b.APIKey
+}
+
 // UpdateConfig swaps the indexer config (called on config reload).
 func (c *Client) UpdateConfig(cfg config.Indexer) {
 	c.cfgMu.Lock()
 	changed := c.cfg.URL != cfg.URL || c.cfg.APIKey != cfg.APIKey
+	accountChanged := !sameSearchAccount(c.cfg, cfg)
+	if accountChanged {
+		c.resetBreakers()
+	}
+	turnedOff := c.cfg.Enabled && !cfg.Enabled
 	if changed || indexerIDFor(c.cfg) != indexerIDFor(cfg) {
 		c.quotaGeneration++
 	}
@@ -557,6 +575,13 @@ func (c *Client) UpdateConfig(cfg config.Indexer) {
 	c.idMu.Lock()
 	c.id = c.policy.ResolveIndexer(cfg, config.RequestSearch, cfg.URL)
 	c.idMu.Unlock()
+	if changed || turnedOff {
+		c.forgetRefusedAccount()
+	}
+	if accountChanged {
+		// Retire the old problem without claiming the new endpoint answered.
+		c.publishDomainEvent(events.EventIndexerEndpointChanged, events.IndexerEndpointChangedPayload{IndexerID: c.indexerID(), IndexerName: c.Name()})
+	}
 	if changed {
 		// A corrected URL or key deserves a fresh caps attempt, and the
 		// old endpoint's caps no longer describe this indexer.
@@ -1391,6 +1416,11 @@ func queryTitles(req core.SearchRequest) []string {
 		(req.OriginalTitle == "" || !releaseparse.TitlesMatch(req.EnglishTitle, req.OriginalTitle)) {
 		addClean(req.EnglishTitle)
 	}
+	if req.GermanSpelling {
+		for _, title := range []string{req.Title, req.OriginalTitle, req.EnglishTitle} {
+			addClean(releaseparse.GermanSpelling(title))
+		}
+	}
 	for _, a := range releaseparse.TitleAliases(req.Title) {
 		addClean(a)
 	}
@@ -1897,8 +1927,8 @@ func recordHTTPStatus(ctx context.Context, status int) {
 // "joined in-flight request", "reused fresh result" or "own request".
 func (c *Client) flightLog(kind string) func(string, ...any) {
 	return func(msg string, attrs ...any) {
-		// A fingerprint tells sources apart without naming them.
-		c.logger().Info("indexer "+kind+" "+msg, append([]any{"indexer", logredact.Fingerprint(c.indexerID())}, attrs...)...)
+		// A reference tells sources apart without naming them.
+		c.logger().Info("indexer "+kind+" "+msg, append([]any{"indexer", logredact.IndexerRef(c.indexerID())}, attrs...)...)
 	}
 }
 
@@ -2000,7 +2030,8 @@ func (c *Client) doSearch(ctx context.Context, params url.Values, id config.Iden
 }
 
 func (c *Client) requestSearch(ctx context.Context, params url.Values, id config.Identity, media config.IdentityMediaType) ([]core.Release, error) {
-	ctx = c.withQuotaEndpoint(ctx)
+	function := params.Get("t")
+	ctx = withAPIFunction(c.withQuotaEndpoint(ctx), function)
 	if err := c.searchPaused(ctx); err != nil {
 		if debuggate.Enabled(ctx, c.logger()) {
 			c.logger().Debug("newznab search skipped", append([]any{"purpose", usagePurpose(ctx), "reason", "paused"}, safeSearchLogAttrs(params)...)...)
@@ -2045,6 +2076,7 @@ func (c *Client) requestSearch(ctx context.Context, params url.Values, id config
 		defer release()
 	}
 	started := time.Now()
+	began := c.now()
 	admitted := false
 	reserved := false
 	gctx, httpStatus := c.trackHTTPStatus(ctx)
@@ -2055,6 +2087,7 @@ func (c *Client) requestSearch(ctx context.Context, params url.Values, id config
 		return c.guardSearch(gctx, u, true, c.requestTimeout(), func(ctx context.Context) ([]core.Release, error) {
 			admitted = true
 			started = time.Now()
+			began = c.now()
 			if emit, ok := ctx.Value(searchArrivalKey{}).(func([]core.Release)); ok {
 				wrappedEmit := emit
 				if config.DefaultCategoryForIdentityMedia(media) != 0 {
@@ -2113,6 +2146,7 @@ func (c *Client) requestSearch(ctx context.Context, params url.Values, id config
 		}
 	}
 	if err == nil {
+		c.noteAccountAccepted(function, began)
 		stampMissingCategory(results, media)
 	}
 	core.NotePrivate(ctx, results)
@@ -2195,6 +2229,9 @@ func (c *Client) search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 		return nil, err
 	}
 	if !isAnimeSearch(req) && (namedAnimeSource(cfg) || (!cfg.UsesBackend() && animeOnly(cfg, c.cachedCaps(ctx)))) {
+		if ctx.Value(vaultRepairKey{}) != nil {
+			core.NoteSearchIncomplete(ctx)
+		}
 		return nil, nil
 	}
 	if err := c.checkSearchCategory(ctx, cfg, req.Category, cats); err != nil {
@@ -2354,6 +2391,9 @@ func (c *Client) search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 	}
 	cats = routedCategories(cfg, caps, req)
 	if len(cats) == 0 {
+		if ctx.Value(vaultRepairKey{}) != nil {
+			core.NoteSearchIncomplete(ctx)
+		}
 		return nil, nil
 	}
 	attempts := c.primarySearchAttempts(req, caps, catState.mode)
@@ -2941,8 +2981,27 @@ func rescueAlternativeTitles(req core.SearchRequest, existing []string) []string
 		addCand(alt)
 	}
 	out := append(latin, other...)
-	if len(out) > 2 {
-		out = out[:2]
+	if len(out) >= 2 {
+		return out[:2]
+	}
+	// Some indexers treat a hyphen as part of the word. Use only spare
+	// rescue slots for spellings that the release matcher already accepts.
+	for _, title := range append(slices.Clone(existing), out...) {
+		if !strings.Contains(title, "-") {
+			continue
+		}
+		for _, sep := range []string{" ", ""} {
+			variant := cleanSearchTitle(strings.ReplaceAll(title, "-", sep))
+			key := strings.ToLower(variant)
+			if seen[key] || releaseparse.TitleTooGeneric(variant) || !releaseparse.TitlesMatch(title, variant) {
+				continue
+			}
+			seen[key] = true
+			out = append(out, variant)
+			if len(out) == 2 {
+				return out
+			}
+		}
 	}
 	return out
 }
@@ -3264,7 +3323,14 @@ func (c *Client) fetchNZBReporting(ctx context.Context, r core.Release) ([]byte,
 		return nil, false, err
 	}
 	defer vault.Hold(c.vault, c.nzbHoldIDs(r)...)()
-	if core.WarmingUsesKnownSources(ctx) && !core.NextEpisodeDownload(ctx) {
+	if core.KeptNZBOnly(ctx) {
+		body, err := c.keptNZB(ctx, r)
+		if body == nil && err == nil {
+			err = vault.ErrPayloadMissing
+		}
+		return body, false, err
+	}
+	if core.WarmingUsesKnownSources(ctx) && !core.PreparationDownload(ctx) {
 		body, err := c.keptNZB(ctx, r)
 		if body != nil {
 			c.emit(Event{Kind: "cache", Purpose: usagePurpose(ctx), Success: true, Cached: true})
@@ -3287,7 +3353,11 @@ func (c *Client) fetchNZBReporting(ctx context.Context, r core.Release) ([]byte,
 			return body, false, err
 		}
 	}
-	if err := c.activeCooldown(); err != nil {
+	err := c.activeCooldown()
+	if err == nil {
+		err = c.accountRest(withAPIFunction(ctx, functionDownload), false)
+	}
+	if err != nil {
 		if body, keptErr := c.keptNZB(ctx, r); body != nil || keptErr != nil {
 			if body != nil {
 				c.emit(Event{Kind: "cache", Purpose: usagePurpose(ctx), Success: true, Cached: true})
@@ -3485,6 +3555,9 @@ func (c *Client) joinNZBFlight(ctx context.Context, id string, r core.Release) (
 			if refusal == nil && isPluginNZB(fctx) && errors.As(f.err, &apiErr) && apiErr.Code == http.StatusConflict {
 				refusal = &GrabRefusal{RetryAt: now.Add(defaultRateLimitPause)}
 			}
+			if refusal == nil && !keepFlight(fctx) {
+				refusal = c.restAfterOddAnswer(r, f.err, now)
+			}
 		}
 		if refusal != nil {
 			f.body, f.err = c.keptNZB(fctx, r)
@@ -3503,7 +3576,7 @@ func (c *Client) joinNZBFlight(ctx context.Context, id string, r core.Release) (
 // recordedFetchNZB is fetchNZB with its download record: a download that
 // reached the indexer is recorded after the bytes are in hand.
 func (c *Client) recordedFetchNZB(ctx context.Context, r core.Release) ([]byte, bool, error) {
-	settle, err := takeNextEpisodeDownload(ctx)
+	settle, err := takePreparationDownload(ctx)
 	if err != nil {
 		return nil, false, err
 	}
@@ -3523,13 +3596,13 @@ func (c *Client) recordedFetchNZB(ctx context.Context, r core.Release) ([]byte, 
 	return body, reserved, err
 }
 
-// takeNextEpisodeDownload claims the one download of a next-episode
-// preparation. settle gives it back when the indexer was never asked, so a
+// takePreparationDownload claims the one download of a title's preparation.
+// settle gives it back when the indexer was never asked, so a
 // source at its limit does not use it up. Other work is not limited here.
-func takeNextEpisodeDownload(ctx context.Context) (settle func(reserved bool, err error), _ error) {
-	a := core.NextEpisodeAllowanceFrom(ctx)
-	if a == nil {
-		return func(bool, error) {}, nil
+func takePreparationDownload(ctx context.Context) (settle func(reserved bool, err error), _ error) {
+	a := core.PreparationAllowanceFrom(ctx)
+	if a == nil || core.SpeculativePromoted(ctx) || core.ExplicitPlay(ctx) {
+		return func(bool, error) {}, nil // a Play took the work over
 	}
 	if !a.TakeDownload() {
 		return nil, core.ErrForegroundOnly
@@ -3552,6 +3625,7 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 		if keepFlight(ctx) {
 			return nil, false, core.ErrForegroundOnly // configured since the flight began
 		}
+		hctx := c.withCooldownAccount(ctx)
 		b, err := c.backend()
 		if err != nil {
 			return nil, false, err
@@ -3564,7 +3638,6 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 			}
 			fetchRel.NZBURL = authURL
 		}
-		hctx := c.withCooldownAccount(ctx)
 		if cfg.IsStremio() {
 			target := fetchRel.NZBURL
 			if target == "" {
@@ -3592,14 +3665,19 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 			if errors.As(err, &limited) {
 				err = c.recordRateLimit(hctx, limited.RetryAfter, err)
 			}
+			c.noteBackendRefused(withAPIFunction(hctx, functionDownload), err)
 			return nil, reserved, err
 		}
 		if reserved {
+			c.noteAccountAccepted(functionDownload, began)
 			c.throttleRecovered(hctx, began)
+		}
+		if err := wholeNZB(body); err != nil {
+			return nil, reserved, err
 		}
 		body = nzb.WithoutHints(body)
 		if err := c.keepPlaybackNZB(ctx, r, body); err != nil {
-			if errors.Is(err, core.ErrNotMediaFile) {
+			if errors.Is(err, core.ErrNotMediaFile) || errors.Is(err, core.ErrWrongContent) || errors.Is(err, ErrNotNZB) {
 				return nil, reserved, err
 			}
 			if isPluginSearchNZB(r) {
@@ -3652,7 +3730,8 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 		hc = *c.keepGrabs
 	}
 	hc.Timeout = c.nzbTimeout
-	gctx := withIdentityRequestType(hctx, RequestTypeNZBGrab)
+	gctx := withAPIFunction(withIdentityRequestType(hctx, RequestTypeNZBGrab), functionDownload)
+	began := c.now()
 	body, sent, err := c.get(gctx, &hc, rawURL, c.maxNZB, id, "grab")
 	if sent {
 		fetchRecordFrom(ctx).sent()
@@ -3677,21 +3756,28 @@ func (c *Client) fetchNZB(ctx context.Context, r core.Release) ([]byte, bool, er
 	}
 	doc, kind, ok, err := unwrapNZB(body, c.maxNZB)
 	if err != nil {
-		return nil, true, fmt.Errorf("%w: %w", errNotNZB, err)
+		return nil, true, fmt.Errorf("%w: %w", ErrNotNZB, err)
 	}
 	if !ok {
 		fetchRecordFrom(ctx).setOutcome(FetchNotNZB)
 		// A Newznab error document (bad API key, grab limit) says why.
 		if _, perr := parseFeed(body, c.Name()); perr != nil {
 			if api := (*APIError)(nil); !errors.As(perr, &api) {
-				perr = fmt.Errorf("%w: %w", errNotNZB, perr)
+				perr = fmt.Errorf("%w: %w", ErrNotNZB, perr)
 			}
 			return nil, true, perr
 		}
-		return nil, true, fmt.Errorf("newznab: response for %q is %w: the indexer sent %s", r.Name, errNotNZB, kind)
+		return nil, true, fmt.Errorf("newznab: response for %q is %w: the indexer sent %s", r.Name, ErrNotNZB, kind)
+	}
+	if err := wholeNZB(doc); err != nil {
+		fetchRecordFrom(ctx).setOutcome(FetchNotNZB)
+		return nil, true, err
+	}
+	if c.ownAddress(rawURL) {
+		c.noteAccountAccepted(functionDownload, began)
 	}
 	body = nzb.WithoutHints(doc)
-	if err := c.keepPlaybackNZB(ctx, r, body); errors.Is(err, core.ErrNotMediaFile) {
+	if err := c.keepPlaybackNZB(ctx, r, body); errors.Is(err, core.ErrNotMediaFile) || errors.Is(err, core.ErrWrongContent) || errors.Is(err, ErrNotNZB) {
 		return nil, true, err
 	}
 	return body, true, nil
@@ -3777,6 +3863,10 @@ func (c *Client) backend() (Backend, error) {
 // caller's fleet search coverage is marked incomplete.
 func (c *Client) backendSearch(ctx context.Context, req core.SearchRequest) ([]core.Release, bool, error) {
 	started := time.Now()
+	ctx = withAPIFunction(c.withCooldownAccount(ctx), functionSearch)
+	if err := c.accountRest(ctx, false); err != nil {
+		return nil, false, err
+	}
 	b, err := c.backend()
 	if err != nil {
 		return nil, false, err
@@ -3864,6 +3954,7 @@ func setAddonStreamRefs(rels []core.Release, req core.SearchRequest) {
 
 // backendRecent lists a built-in site's latest releases.
 func (c *Client) backendRecent(ctx context.Context) ([]core.Release, error) {
+	ctx = c.withCooldownAccount(ctx)
 	b, err := c.backend()
 	if err != nil {
 		return nil, err
@@ -3894,6 +3985,7 @@ func FinishBackendLookup(ctx context.Context, err error) error {
 // (GuardSeasonRequest) goes behind the guard and is counted.
 func (c *Client) stampBackend(ctx context.Context, kind string, seasonRow bool, run func(context.Context, func(context.Context, string) error) ([]core.Release, error)) ([]core.Release, error) {
 	started := time.Now()
+	began := c.now()
 	admitted := false
 	hits := 0
 	var refused error
@@ -3947,8 +4039,9 @@ func (c *Client) stampBackend(ctx context.Context, kind string, seasonRow bool, 
 		hostURL = c.Config().URL
 	}
 	prl := &partialRateLimit{}
+	prf := &partialRefused{}
 	ctx = c.withCooldownAccount(ctx)
-	runCtx := context.WithValue(ctx, partialRateLimitKey{}, prl)
+	runCtx := context.WithValue(context.WithValue(ctx, partialRateLimitKey{}, prl), partialRefusedKey{}, prf)
 	guard := func(ctx context.Context, do func(context.Context) ([]core.Release, error)) ([]core.Release, error) {
 		if stremio {
 			rows, err := do(context.WithValue(ctx, backendLookupKey{}, finishLookup))
@@ -4013,9 +4106,22 @@ func (c *Client) stampBackend(ctx context.Context, kind string, seasonRow bool, 
 		if errors.As(err, &rl) && !errors.Is(err, ErrSharedFailure) && !limitRecorded {
 			err = c.recordRateLimit(ctx, rl.RetryAfter, err)
 		}
+		// A bare 403 in a search that also got an answer rests
+		// nothing: the same account was accepted a moment before, so
+		// the refusal is about that title, not the account. A refused
+		// sign-in (401, login) still rests.
+		var rf *AccountRefusedError
+		if !(errors.As(err, &rf) && rf.Code == http.StatusForbidden && len(results) > 0) {
+			c.noteBackendRefused(ctx, err)
+		}
 	} else if rl := prl.get(); rl != nil {
 		_ = c.recordRateLimit(ctx, rl.RetryAfter, rl)
+	} else if rf := prf.get(); rf != nil && rf.Code != http.StatusForbidden {
+		// A partial refusal by definition follows a success, so a
+		// bare 403 there never rests the account.
+		c.noteBackendRefused(withAPIFunction(ctx, functionSearch), rf)
 	} else if hits > 0 {
+		c.noteAccountAccepted(functionSearch, began)
 		c.throttleRecovered(ctx, started)
 	}
 	if err == nil {
@@ -4097,11 +4203,6 @@ func Test(ctx context.Context, cfg config.Indexer, policy config.ClientIdentity)
 	return TestWithOptions(ctx, cfg, Options{ClientIdentity: policy})
 }
 
-// TestDetailed runs Test and returns credential-free identity and route details.
-func TestDetailed(ctx context.Context, cfg config.Indexer, policy config.ClientIdentity) (TestReport, error) {
-	return TestDetailedWithOptions(ctx, cfg, Options{ClientIdentity: policy})
-}
-
 // TestWithOptions is Test with injectable transport/clock (tests).
 func TestWithOptions(ctx context.Context, cfg config.Indexer, opts Options) error {
 	_, err := TestDetailedWithOptions(ctx, cfg, opts)
@@ -4145,12 +4246,6 @@ func TestDetailedWithOptions(ctx context.Context, cfg config.Indexer, opts Optio
 // resolved from policy, returning the resolved identity and any error.
 func TestCaps(ctx context.Context, cfg config.Indexer, policy config.ClientIdentity) (config.Identity, error) {
 	return TestCapsWithOptions(ctx, cfg, Options{ClientIdentity: policy})
-}
-
-// TestCapsDetailed runs TestCaps and returns credential-free identity, request
-// type, and route details.
-func TestCapsDetailed(ctx context.Context, cfg config.Indexer, policy config.ClientIdentity) (TestReport, error) {
-	return TestCapsDetailedWithOptions(ctx, cfg, Options{ClientIdentity: policy})
 }
 
 // TestCapsWithOptions is TestCaps with injectable options (usage tracking/tests).
@@ -4262,6 +4357,10 @@ func (c *Client) keptNZB(ctx context.Context, r core.Release) ([]byte, error) {
 				return nil, nil
 			}
 		}
+		if errors.Is(err, vault.ErrPayloadMissing) {
+			noteEvictedRefetch(ctx) // no server has its file any more
+			return nil, nil
+		}
 		return body, err
 	}
 	if documentID := c.pluginSearchNZBIdentity(r); documentID != "" {
@@ -4289,7 +4388,7 @@ func (c *Client) keptNZB(ctx context.Context, r core.Release) ([]byte, error) {
 		}
 	}
 	if isPluginNZB(ctx) && !isPluginSearchNZB(r) && strings.HasPrefix(r.ContentID, nzb.ContentIDPrefix) {
-		if body, err := read(vault.Key(r.ContentID)); !errors.Is(err, vault.ErrNotFound) {
+		if body, err := read(vault.Key(r.ContentID)); !errors.Is(err, vault.ErrNotFound) && !errors.Is(err, vault.ErrPayloadMissing) {
 			return body, err
 		}
 	}
@@ -4304,6 +4403,10 @@ func (c *Client) keptNZB(ctx context.Context, r core.Release) ([]byte, error) {
 				if _, stillKept, lookupErr := names.ByNZBName(ctx, r.Name, r.Size); !stillKept && lookupErr == nil {
 					return nil, nil
 				}
+			}
+			if errors.Is(err, vault.ErrPayloadMissing) {
+				noteEvictedRefetch(ctx)
+				return nil, nil
 			}
 			return body, err
 		}

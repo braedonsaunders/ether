@@ -78,7 +78,7 @@ func (s *Service) emitBreakerEvent(e *entry, prevState string, ev *backoffEvent,
 				ProviderID:   provID,
 				ProviderName: provName,
 				Kind:         e.config().Kind,
-				StatusCode:   401,
+				Reason:       ev.Reason,
 				Error:        ev.Error,
 			}, corr)
 		}

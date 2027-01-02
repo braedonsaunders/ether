@@ -19,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/flight"
 	"github.com/braedonsaunders/ether/internal/httpclient"
+	"github.com/braedonsaunders/ether/internal/keypause"
 )
 
 // BundledKey is set at build time via
@@ -48,6 +49,7 @@ type HTTPError struct {
 	TMDBCode  int
 	StatusMsg string
 	Body      string
+	keyWait   bool // work deferred by a key pause, including the 429 that started it
 }
 
 // IsInvalidPage identifies TMDB error 22. Some proxies return the message
@@ -67,7 +69,8 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("tmdb: HTTP %d: %s", e.StatusCode, e.Body)
 }
 func (e *HTTPError) Is(target error) bool {
-	return target == core.ErrNotFound && e.StatusCode == http.StatusNotFound
+	return target == core.ErrNotFound && e.StatusCode == http.StatusNotFound ||
+		target == ErrUnavailable && e.keyWait
 }
 
 // IsBearerKey reports whether key looks like a v4 read-access token (JWT)
@@ -165,6 +168,7 @@ func WithCacheDir(dir string) Option { return func(o *options) { o.cacheDir = di
 
 // Client is a TMDB API client. Safe for concurrent use.
 type Client struct {
+	pauses   *keypause.Pauses
 	key      string
 	bearer   bool
 	operator bool
@@ -200,6 +204,19 @@ func New(key string, log *slog.Logger, opts ...Option) *Client {
 	return newClient(key, "en-US", "US", log, opts...)
 }
 
+// TestKey always checks the service, even if configuration is cached.
+// Share pauses for the active key so a passed test resumes title lookups.
+func (c *Client) TestKey(ctx context.Context, key string) error {
+	probe := New(key, c.log, WithBaseURL(c.opts.baseURL))
+	defer probe.Close()
+	probe.opts.httpClient = c.opts.httpClient
+	if probe.key == c.settings().key {
+		probe.pauses = c.pauses
+	}
+	_, err := probe.Configuration(keypause.Testing(ctx))
+	return err
+}
+
 // NewFromConfig creates a client from catalogue config, falling back to BundledKey.
 func NewFromConfig(cfg config.Catalog, log *slog.Logger, opts ...Option) *Client {
 	lang, region := cfg.Language, cfg.Region
@@ -225,7 +242,7 @@ func newClient(key, lang, region string, log *slog.Logger, opts ...Option) *Clie
 		log = slog.Default()
 	}
 	key = strings.TrimSpace(key)
-	return &Client{key: key, bearer: IsBearerKey(key), language: lang, region: region, log: log,
+	return &Client{pauses: new(keypause.Pauses), key: key, bearer: IsBearerKey(key), language: lang, region: region, log: log,
 		opts: o, lim: newRateLimiter(o.ratePerSec, o.burst),
 		cache: newRespCache(o.cacheMaxEntries, o.cacheMaxBytes),
 		disk:  newDiskCache(o.cacheDir, o.diskCacheSlots, o.diskCacheMaxEntry)}

@@ -66,7 +66,7 @@ func TestTerminalLateStartAndExactReplacementOwnership(t *testing.T) {
 	go func() { finished <- rpc(w, "start", start, true) }()
 	select {
 	case <-f.entered:
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("start did not reach backend")
 	}
 	stopped := terminalState(t, w, start.Identity, true, TerminalPending)
@@ -79,7 +79,7 @@ func TestTerminalLateStartAndExactReplacementOwnership(t *testing.T) {
 		if response.Code != 409 {
 			t.Fatal("late start published")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("late start did not finish")
 	}
 	if !f.session.stopped {

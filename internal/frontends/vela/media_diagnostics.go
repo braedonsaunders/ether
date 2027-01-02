@@ -62,10 +62,24 @@ func (i *instance) serveObservedMedia(w http.ResponseWriter, r *http.Request) {
 	}
 	source, seek := s.source, s.seek
 	meterDirect := r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/file")
+	var clock *sourceClock
+	if meterDirect {
+		clock = s.directClock()
+	}
 	s.mu.Unlock()
 	var observed http.ResponseWriter = w
 	if meterDirect {
-		meter := &directDeliveryWriter{ResponseWriter: w, session: s, source: source, seek: seek}
+		film := clock
+		r = r.WithContext(frontend.WithSourceWait(r.Context(), func(waiting bool) {
+			s.sourceWaits(waiting)
+			film.hold(waiting)
+		}))
+		if smallDirectRead(r) {
+			clock = new(sourceClock)
+		}
+		meter := &directDeliveryWriter{ResponseWriter: w, session: s, source: source, seek: seek, clock: clock}
+		clock.note(1, 0, 0)
+		defer clock.note(-1, 0, 0)
 		defer meter.sample()
 		observed = meter
 	}

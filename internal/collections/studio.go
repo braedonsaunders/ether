@@ -1,7 +1,6 @@
 package collections
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -178,25 +177,28 @@ func (s *Service) UpdateSpec(ctx context.Context, id string, sp core.CollectionS
 	if _, dynamic := etherSource(sp); dynamic {
 		s.resolveEtherRowRuleNames(ctx, &sp)
 	}
-	same := membershipSpecEqual(row.spec, sp)
-	if !same || rotatingCollection(row.spec) != rotatingCollection(sp) || collectionReadLimit(row.spec) != collectionReadLimit(sp) {
+	sameMembers := membershipSpecEqual(row.spec, sp)
+	if !sameMembers || rotatingCollection(row.spec) != rotatingCollection(sp) || collectionReadLimit(row.spec) != collectionReadLimit(sp) {
 		if err := s.MayChange(ctx, row.id); err != nil {
 			return nil, err
 		}
 	}
-	keepBuild := row.buildHash != "" && !row.lastBuilt.IsZero() && same
+	keepBuild := row.buildHash != "" && !row.lastBuilt.IsZero() && sameMembers
 	if err := s.updateRow(ctx, row.id, sp, keepBuild); err != nil {
 		return nil, err
 	}
 	s.forgetRowMemo(ctx)
-	s.changed(row.id)
+	if sameMembers {
+		s.presentationChanged(row.id)
+	} else {
+		s.changed(row.id)
+	}
 	row, err = s.rowByID(ctx, idString(row.id))
 	if err != nil {
 		return nil, err
 	}
-	if keepBuild {
-		v := row.view()
-		return &v, nil
+	if row.buildHash != "" && !row.lastBuilt.IsZero() || sameMembers && s.beingBuilt(row) {
+		return s.saved(row), nil
 	}
 	return s.afterSave(ctx, row)
 }
@@ -271,11 +273,16 @@ func (s *Service) UpdateSpecFromAddonSync(ctx context.Context, id string, mutate
 	if err := s.validateWithExisting(&sp, allowMissing); err != nil {
 		return nil, err
 	}
-	keepBuild := row.buildHash != "" && !row.lastBuilt.IsZero() && membershipSpecEqual(row.spec, sp)
+	sameMembers := membershipSpecEqual(row.spec, sp)
+	keepBuild := row.buildHash != "" && !row.lastBuilt.IsZero() && sameMembers
 	if err := s.updateRowWarnings(ctx, row.id, sp, keepBuild, warnings, setWarnings); err != nil {
 		return nil, err
 	}
-	s.changed(row.id)
+	if sameMembers {
+		s.presentationChanged(row.id)
+	} else {
+		s.changed(row.id)
+	}
 	fresh, err := s.rowByID(ctx, idString(row.id))
 	if err != nil {
 		return nil, err
@@ -289,6 +296,25 @@ func (s *Service) UpdateSpecFromAddonSync(ctx context.Context, id string, mutate
 // schedule, artwork, rotate, description, visibility, refresh) do not invalidate
 // existing built members.
 func membershipSpecEqual(a, b core.CollectionSpec) bool {
+	return membershipKey(asStored(a)) == membershipKey(asStored(b))
+}
+
+// asStored is sp as it is read again after it was saved.
+func asStored(sp core.CollectionSpec) core.CollectionSpec {
+	js, err := specJSON(sp)
+	if err != nil {
+		return sp
+	}
+	var stored core.CollectionSpec
+	if err := json.Unmarshal([]byte(js), &stored); err != nil {
+		return sp
+	}
+	normalizeStoredSpec(&stored, nil)
+	return stored
+}
+
+// membershipKey names what decides a stored spec's members and their order.
+func membershipKey(sp core.CollectionSpec) string {
 	type key struct {
 		WatchOrder    bool
 		ContentScope  []string
@@ -306,31 +332,32 @@ func membershipSpecEqual(a, b core.CollectionSpec) bool {
 		LookaheadDays int                     `json:"lookaheadDays"`
 		RandomName    string                  `json:"randomName,omitempty"`
 	}
-	makeKey := func(sp core.CollectionSpec) key {
-		k := key{
-			WatchOrder:    sp.WatchOrder,
-			ContentScope:  sp.ContentScope,
-			MediaType:     sp.MediaType,
-			Sources:       sp.Sources,
-			Match:         sp.Match,
-			Rules:         sp.Rules,
-			Exclude:       sp.Exclude,
-			ExcludeKeys:   sp.ExcludeKeys,
-			Sort:          sp.Sort,
-			SortDesc:      sp.SortDesc,
-			Limit:         sp.Limit,
-			LocalOnly:     sp.LocalOnly,
-			ReleaseMode:   sp.ReleaseMode,
-			LookaheadDays: sp.LookaheadDays,
-		}
-		if sp.Sort == "random" {
-			k.RandomName = sp.Name
-		}
-		return k
+	k := key{
+		WatchOrder: sp.WatchOrder,
+		// An empty list and none say the same.
+		ContentScope:  append([]string{}, sp.ContentScope...),
+		MediaType:     sp.MediaType,
+		Sources:       append([]core.CollectionSource{}, sp.Sources...),
+		Match:         sp.Match,
+		Rules:         append([]core.CollectionRule{}, sp.Rules...),
+		Exclude:       append([]core.CollectionRule{}, sp.Exclude...),
+		ExcludeKeys:   append([]string{}, sp.ExcludeKeys...),
+		Sort:          sp.Sort,
+		SortDesc:      sp.SortDesc,
+		Limit:         sp.Limit,
+		LocalOnly:     sp.LocalOnly,
+		ReleaseMode:   sp.ReleaseMode,
+		LookaheadDays: sp.LookaheadDays,
 	}
-	ja, errA := json.Marshal(makeKey(a))
-	jb, errB := json.Marshal(makeKey(b))
-	return errA == nil && errB == nil && bytes.Equal(ja, jb)
+	if sp.Sort == "random" {
+		k.RandomName = sp.Name
+	}
+	raw, err := json.Marshal(k)
+	if err != nil {
+		// A damaged value equals itself only.
+		return fmt.Sprintf("%#v", k)
+	}
+	return string(raw)
 }
 
 func (s *Service) remoteBuildGate() chan struct{} {
@@ -362,19 +389,53 @@ func (s *Service) afterSave(ctx context.Context, row *specRow) (*core.Collection
 		v := row.view()
 		return &v, nil
 	}
-	bctx, cancel := context.WithTimeout(ctx, s.buildBudget)
-	_, err := s.build(bctx, row)
-	cancel()
-	if err != nil {
-		// build keeps running for other callers; the scheduler retries.
-		s.log.Debug("collections: initial build did not finish", "id", row.publicID(), "err", err)
-	}
+	s.buildSaved(ctx, row)
 	fresh, err := s.rowByID(ctx, idString(row.id))
 	if err != nil {
 		return nil, err
 	}
-	v := fresh.view()
-	return &v, nil
+	return s.saved(fresh), nil
+}
+
+// SaveWait is how long the answer to a save waits for the list. A small list is
+// there by then; a larger one is built behind the answer, and what the collection had
+// is shown until it is. Tests that read a list right after saving it wait longer.
+var SaveWait = 400 * time.Millisecond
+
+// buildSaved starts the build of a saved row and waits a moment for it. The build runs
+// also when that moment is over before it has begun, or whoever saved has gone.
+func (s *Service) buildSaved(ctx context.Context, row *specRow) {
+	_, filled := s.filling(row)
+	built := make(chan struct{})
+	go func() {
+		defer close(built)
+		defer filled()
+		ctx := context.WithoutCancel(ctx)
+		_, err := s.build(ctx, row)
+		if errors.Is(err, errBuildSuperseded) {
+			// Either it had joined a build that an earlier save ended, or a later save
+			// ended this one, and then the list is that save's to build.
+			if now, readErr := s.rowByID(ctx, idString(row.id)); readErr == nil && now.buildKey() == row.buildKey() {
+				_, err = s.build(ctx, now)
+			}
+		}
+		if err != nil {
+			// The scheduler comes back to it.
+			s.log.Debug("collections: a saved list was not built", "id", row.publicID(), "err", err)
+		}
+	}()
+	wait := time.NewTimer(SaveWait)
+	defer wait.Stop()
+	select {
+	case <-built:
+	case <-wait.C:
+	case <-ctx.Done():
+	}
+}
+
+func (s *Service) saved(row *specRow) *core.CollectionSpec {
+	v := s.withFill(row, row.view())
+	return &v
 }
 
 // DeleteSpec deletes an owner collection.
@@ -388,6 +449,7 @@ func (s *Service) DeleteSpec(ctx context.Context, id string) error {
 	}
 	s.forgetRowMemo(ctx)
 	s.changed(row.id)
+	s.tellFill(FillEvent{CollectionID: row.publicID(), Name: row.spec.Name})
 	return nil
 }
 
@@ -414,6 +476,7 @@ func (s *Service) DeleteSpecIf(ctx context.Context, id string, unchanged func(co
 	}
 	s.forgetRowMemo(ctx)
 	s.changed(row.id)
+	s.tellFill(FillEvent{CollectionID: row.publicID(), Name: row.spec.Name})
 	return nil
 }
 
@@ -558,6 +621,11 @@ func (s *Service) preview(ctx context.Context, sp core.CollectionSpec, n int, co
 		return nil, err
 	}
 	keys := res.keys
+	if compareBuild || len(res.personal)+len(res.personalX) > 0 {
+		if err := s.fillEntries(ctx, res.snap, keys); err != nil {
+			return nil, err
+		}
+	}
 	var buildItems []core.Title
 	if compareBuild && !res.incomplete {
 		count := min(len(keys), res.itemCount())
@@ -603,6 +671,9 @@ func (s *Service) preview(ctx context.Context, sp core.CollectionSpec, n int, co
 	}
 	if len(keys) > n {
 		keys = keys[:n]
+	}
+	if err := s.fillEntries(ctx, res.snap, keys); err != nil {
+		return nil, err
 	}
 	items := make([]core.Title, 0, len(keys))
 	for _, k := range keys {

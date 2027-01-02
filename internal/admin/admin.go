@@ -108,10 +108,14 @@ type Sessions interface {
 }
 
 // UserStore is the user-administration surface (satisfied by core.Auth
-// implementations; only the two admin methods are required here).
+// implementations; only the admin methods are required here).
 type UserStore interface {
 	Users(ctx context.Context) ([]core.User, error)
+	// UpdateUser saves the settings including the libraries; an empty list
+	// opens every library.
 	UpdateUser(ctx context.Context, u core.User) error
+	// UpdateUserLimits saves the settings and leaves the libraries as stored.
+	UpdateUserLimits(ctx context.Context, u core.User) error
 }
 
 // StatusFunc returns a JSON-able status blob for a dashboard card. It may
@@ -170,6 +174,7 @@ type Deps struct {
 	PeerWebPlayers     func(context.Context) map[string]string
 	FrontendAPIKeys    FrontendAPIKeys
 	FavoritesMirror    FavoritesMirror
+	HeartWatchlist     HeartWatchlist
 	ViewerReports      ViewerReports
 	NotInterested      NotInterestedPortal
 	ViewerContacts     ViewerContacts
@@ -185,6 +190,7 @@ type Deps struct {
 	ParentGroupKids     func(context.Context) (map[string][]int64, error)
 	ClearProfileHistory func(context.Context, int64) error
 	MyKids              MyKids
+	AppSettings         frontend.AppSettings
 	WatchTogether       WatchTogetherRooms
 	CreateDLNAGuest     func(context.Context) (*core.Viewer, error)
 	LocalIdentity       *identity.Local
@@ -408,7 +414,9 @@ type Deps struct {
 	PluginArtwork     func(context.Context, string, string) ([]byte, string, error)
 	// TitleSchedules backs the catalogue drawer's episode and release tabs;
 	// nil disables them.
-	TitleSchedules      TitleSchedules
+	TitleSchedules TitleSchedules
+	// OwnEpisodeFile reports that one of the owner's files plays this episode.
+	OwnEpisodeFile      func(ctx context.Context, show core.RatingKey, season, episode int) bool
 	CatalogVisibility   func(context.Context, []core.LibraryExclusion, string, core.LibraryID) (any, error)
 	LibraryBrowseFilter func(context.Context, core.LibraryID, core.Filter) (core.Filter, error)
 	// WaitingReleaseKeys are in-window movies still hidden from viewers.
@@ -435,6 +443,10 @@ type Deps struct {
 	// Trakt is the per-viewer Trakt OAuth device-code integration.
 	// Nil answers 503.
 	Trakt Trakt
+	// TraktWatchlistFull reports whether a viewer's Trakt watchlist is marked
+	// full. It is read only for the signed-in viewer on /api/me/trakt.
+	// Optional.
+	TraktWatchlistFull func(context.Context, int64) (bool, error)
 
 	// Prerolls backs /api/admin/prerolls*. Nil hides the routes.
 	Prerolls Prerolls
@@ -719,6 +731,8 @@ func (h *Handler) routes() *route.Mux {
 	mux.HandleFunc("GET /api/me/season", h.handleMeSeason)
 	mux.HandleFunc("GET /api/me/season/prefs", h.handleMeSeasonPrefs)
 	mux.HandleFunc("GET /api/me/watch-together", h.handleMeWatchTogether)
+	mux.HandleFunc("GET /api/me/web-player", h.portalWebPlayer)
+	mux.HandleFunc("POST /api/me/web-player", h.portalWebPlayer)
 	mux.HandleFunc("PUT /api/me/season/prefs", h.handleMeSeasonPrefs)
 	api("GET /api/season", h.handleSeason)
 	mux.HandleFunc("GET /api/me/favorite-episode-alert", h.portalFavoriteEpisodeAlert)
@@ -728,6 +742,8 @@ func (h *Handler) routes() *route.Mux {
 	mux.HandleFunc("GET /api/me/requests", h.ownRequests)
 	mux.HandleFunc("GET /api/me/favorites-mirror", h.portalFavoritesMirror)
 	mux.HandleFunc("POST /api/me/favorites-mirror", h.portalFavoritesMirror)
+	mux.HandleFunc("GET /api/me/heart-watchlist", h.portalHeartWatchlist)
+	mux.HandleFunc("POST /api/me/heart-watchlist", h.portalHeartWatchlist)
 	mux.HandleFunc("GET /api/me/apps", h.portalConnectApps)
 	mux.HandleFunc("GET /api/me/apps/{surface}/logo", h.portalConnectAppLogo)
 	mux.HandleFunc("GET /api/me/kids", h.handleMyKids)
@@ -735,6 +751,8 @@ func (h *Handler) routes() *route.Mux {
 	api("GET /api/profile-photo/{id}/{tag}", h.handleProfilePhoto)
 	api("PUT /api/users/{id}/profile", h.handleOwnerProfile)
 	api("DELETE /api/users/{id}/history", h.handleClearProfileHistory)
+	api("GET /api/viewers/{id}/app-settings", h.handleViewerAppSettings)
+	api("PUT /api/viewers/{id}/app-settings", h.handleViewerAppSettings)
 	mux.HandleFunc("GET /api/me/content-guide", h.handleMyContentGuide)
 	mux.HandleFunc("PUT /api/me/content-guide", h.handleMyContentGuide)
 	mux.HandleFunc("GET /api/me/kids/{id}/policy", h.handleMyKidPolicy)
@@ -780,6 +798,8 @@ func (h *Handler) routes() *route.Mux {
 	api("POST /api/viewers/{id}/favorites-mirror", h.ownerFavoritesMirror)
 	api("GET /api/viewers/{id}/default-vela-skin", h.handleViewerSkin)
 	api("PUT /api/viewers/{id}/default-vela-skin", h.handleViewerSkin)
+	api("GET /api/viewers/{id}/heart-watchlist", h.ownerHeartWatchlist)
+	api("POST /api/viewers/{id}/heart-watchlist", h.ownerHeartWatchlist)
 	api("GET /api/viewers/{id}/contact-info", h.handleViewerContactInfo)
 	api("PUT /api/viewers/{id}/contact-info", h.handleViewerContactInfo)
 	api("GET /api/viewers/{id}/apps", h.ownerConnectApps)

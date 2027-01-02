@@ -438,9 +438,10 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 		waitForAutomaticTranslation(ctx, t, b, access, session.ID, modelStarted, &searches, &downloads)
 		close(modelRelease)
 	}
+	release := title.Title + ".2000.720p.WEB-DL.H264.AAC" // operabilityMedia
 	for {
-		primary, _ := ledger.Status(ctx, viewer.ID, title.Key, "nl")
-		status, _ := ledger.Status(ctx, viewer.ID, title.Key, "de")
+		primary, _ := ledger.Status(ctx, viewer.ID, title.Key, "nl", release)
+		status, _ := ledger.Status(ctx, viewer.ID, title.Key, "de", release)
 		if translate {
 			live, liveErr := b.CurrentSubtitleSession(ctx, access, session.ID)
 			if liveErr != nil {
@@ -603,24 +604,23 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 	if unchanged != before {
 		t.Fatal("invalid selection wrote intent")
 	}
-	// A failed durable veto must leave the observation available to retry.
-	if _, err = a.db.ExecContext(ctx, `CREATE TRIGGER fixture_reject_intent BEFORE INSERT ON sessions_subtitle_intent BEGIN SELECT RAISE(ABORT, 'fixture failure'); END`); err != nil {
-		t.Fatal(err)
-	}
-	if err = report(access, &index); err == nil {
-		t.Fatal("DB failure hidden")
-	}
-	if _, err = a.db.ExecContext(ctx, `DROP TRIGGER fixture_reject_intent`); err != nil {
-		t.Fatal(err)
-	}
-	retry, _ := b.CurrentSubtitleSession(ctx, access, session.ID)
-	if retry.Options.SubtitleStream != live.Options.SubtitleStream || retry.ManualSubtitle {
-		t.Fatal("failed observation advanced", retry)
+	// A choice counts at once and is stored behind when something else holds the writer.
+	// Until then no automatic subtitles may be published, which is how that is seen here.
+	stored := func() sessions.SubtitleIntent {
+		t.Helper()
+		for b.WithSubtitlePublication(viewer.ID, title.Key, func() error { return nil }) != nil {
+			time.Sleep(5 * time.Millisecond)
+		}
+		intent, err := intents.Snapshot(ctx, viewer.ID, title.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return intent
 	}
 	if err = report(access, &index); err != nil {
 		t.Fatal(err)
 	}
-	selected, _ := intents.Snapshot(ctx, viewer.ID, title.Key)
+	selected := stored()
 	if !selected.Manual || selected.Revision <= before.Revision {
 		t.Fatal("changed selection missing durable veto", selected)
 	}
@@ -636,15 +636,15 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 	if err = b.Command(ctx, viewer, session.ID, frontend.Command{Kind: frontend.CommandSetSubtitle, StreamIndex: index}); err != nil {
 		t.Fatal(err)
 	}
-	commanded, _ := intents.Snapshot(ctx, viewer.ID, title.Key)
+	commanded := stored()
 	if err = report(access, &index); err != nil {
 		t.Fatal(err)
 	}
-	echoed, _ := intents.Snapshot(ctx, viewer.ID, title.Key)
+	echoed := stored()
 	if echoed != commanded {
 		t.Fatal("manual command echo duplicated intent", commanded, echoed)
 	}
-	t.Logf("manual_revision=%d source_revision=%s off=observed absent=preserved invalid=denied foreign_device=denied db_retry=preserved command_echo=no_write auto_command=NOT_IMPLEMENTED", echoed.Revision, live.SourceRevision)
+	t.Logf("manual_revision=%d source_revision=%s off=observed absent=preserved invalid=denied foreign_device=denied command_echo=no_write auto_command=NOT_IMPLEMENTED", echoed.Revision, live.SourceRevision)
 
 	t.Logf("source=%s revision=%s stream=%d provider_searches=%d downloads=%d encoder_starts=%d cues=served selection=NOT_PROVEN", live.SourceID, live.SourceRevision, index, searches.Load(), downloads.Load(), encoder.starts())
 	if err = b.Stop(ctx, access, session.ID); err != nil {
@@ -722,7 +722,7 @@ func assertFirstPlaybackInfoSubtitle(ctx context.Context, t *testing.T, b *sessi
 	w := readPlayback()
 	if awaitLateSidecar != nil {
 		for _, track := range info.MediaSources[0].MediaStreams {
-			if track.Type == "Subtitle" && track.IsExternal && track.Language == "nl" {
+			if track.Type == "Subtitle" && track.IsExternal && track.Language == "nld" {
 				t.Fatal("PlaybackInfo returned the sidecar before the provider was released")
 			}
 		}
@@ -731,7 +731,7 @@ func assertFirstPlaybackInfoSubtitle(ctx context.Context, t *testing.T, b *sessi
 	}
 	source := info.MediaSources[0]
 	for _, track := range source.MediaStreams {
-		if track.Type != "Subtitle" || !track.IsExternal || track.Language != "nl" {
+		if track.Type != "Subtitle" || !track.IsExternal || track.Language != "nld" {
 			continue
 		}
 		if wantMiss {

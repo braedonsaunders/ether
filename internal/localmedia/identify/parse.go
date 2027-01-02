@@ -448,13 +448,12 @@ func parseStem(stem, folderTitle string, folderYear, folderSeason int) parsedNam
 		p.Title = folderTitle
 		p.Year = folderYear
 	case isTV:
-		t := cleanTitleText(before)
-		if t == "" {
-			t = info.Title
+		// A year may sit in the "before" text: "Show (2013) - S01E01". It is read
+		// before the text is cleaned, which takes a closing bracket at the end.
+		p.Title, p.Year = titleYearFromName(before)
+		if p.Title == "" {
+			p.Title, p.Year = titleYearFromName(info.Title)
 		}
-		// A year may sit in the "before" text: "Show (2013) S01E01".
-		tt, y := titleYearFromName(t)
-		p.Title, p.Year = tt, y
 		if p.Year == 0 {
 			p.Year = info.Year
 		}

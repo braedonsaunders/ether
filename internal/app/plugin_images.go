@@ -2,11 +2,14 @@ package app
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"net/url"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 // pluginImages authorizes images a plugin names by URL (team crests, league
@@ -34,9 +37,13 @@ func (p pluginImages) AuthorizePluginImage(ctx context.Context, viewer *core.Vie
 		return "", core.ErrNotFound
 	}
 	mgr := p.app.pluginsRT.mgr
-	err = frontend.PluginImageMemoFrom(ctx).Decide(viewer.ID, pluginID, u.Hostname(), func() error {
-		if !p.app.screenPluginViewerAllowed(ctx, mgr, viewer, pluginID) || !mgr.AllowNetworkHost(ctx, pluginID, u.Hostname()) {
+	port := safefetch.URLPort(u)
+	err = frontend.PluginImageMemoFrom(ctx).Decide(viewer.ID, pluginID, net.JoinHostPort(u.Hostname(), port), func() error {
+		if !p.app.screenPluginViewerAllowed(ctx, mgr, viewer, pluginID) {
 			return core.ErrUnauthorized
+		}
+		if err := mgr.CheckNetworkHost(ctx, pluginID, u.Hostname(), port); err != nil {
+			return fmt.Errorf("%w: %w", core.ErrUnauthorized, err)
 		}
 		return nil
 	})

@@ -75,7 +75,7 @@ import {
   RatingsLayerControls,
   RibbonLayerControls,
 } from "./DesignSectionControls";
-import { withLayerSection } from "../designLayers";
+import { HIGHLIGHT_FACTS, highlightFactNames, withLayerSection } from "../designLayers";
 import { LandscapeControls } from "./LandscapeControls";
 import type { PosterInspectorProps } from "./types";
 
@@ -840,6 +840,7 @@ export function PosterInspector({
   explanation,
   explanationLoading,
   pluginBadgeSets,
+  wide = false,
   disabled = false,
   onChange,
   onSelect,
@@ -852,7 +853,7 @@ export function PosterInspector({
 }: PosterInspectorProps) {
   const { locale } = useLocale();
   const [ribbonColorResetTick, setRibbonColorResetTick] = useState(0);
-  const layers = useMemo(() => listPosterLayers(settings), [settings, locale]);
+  const layers = useMemo(() => listPosterLayers(settings, wide), [settings, wide, locale]);
   const selectedLayer = useMemo(
     () => (selectedId ? layers.find((layer) => layer.id === selectedId) : undefined),
     [layers, selectedId],
@@ -943,7 +944,41 @@ export function PosterInspector({
       </p>
     ) : null;
 
-  const landscapeLook = settings.canvas?.landscapeLook;
+  const wideLook = settings.canvas?.landscapeLook;
+  const landscapeLook = wide ? wideLook : undefined;
+  const wideBadgeFacts = landscapeLook?.badgeLabels ?? landscapeLook?.badgeFacts;
+  const badgeFacts = wideBadgeFacts?.length
+    ? wideBadgeFacts
+    : (settings.layers?.labels ?? settings.layers?.facts ?? []);
+  const factNames = highlightFactNames();
+  const highlights = Boolean(
+    wideBadgeFacts?.length ||
+    (badgeFacts.length && (settings.ribbonTrigger || "automatic") === "automatic"),
+  );
+  const chooseTrigger = (value: string) => {
+    const layers = withLayerSection(settings.layers, "labels", undefined);
+    if (value === "highlights" && landscapeLook) {
+      setLandscapeLook({ ...landscapeLook, badgeFacts: HIGHLIGHT_FACTS, badgeLabels: undefined });
+    } else if (value === "highlights") {
+      commitPatch({
+        ribbonTrigger: "automatic",
+        layers: withLayerSection(layers, "facts", HIGHLIGHT_FACTS),
+      });
+    } else {
+      commitPatch({
+        ribbonTrigger: value as RibbonTrigger,
+        layers: withLayerSection(layers, "facts", undefined),
+        ...(landscapeLook
+          ? {
+              canvas: {
+                ...settings.canvas,
+                landscapeLook: { ...landscapeLook, badgeFacts: undefined, badgeLabels: undefined },
+              },
+            }
+          : {}),
+      });
+    }
+  };
   const usesLegacyRibbon =
     !landscapeLook ||
     settings.ribbonContent === "network" ||
@@ -980,7 +1015,7 @@ export function PosterInspector({
         onRemove(selectedId);
         return;
       }
-      onChange(removePosterElement(settings, selectedId));
+      onChange(removePosterElement(settings, selectedId, wide));
       onSelect(null);
     };
 
@@ -1192,9 +1227,10 @@ export function PosterInspector({
                   ariaLabel={t("Show when")}
                   className="w-full"
                   disabled={disabled}
-                  value={settings.ribbonTrigger || "automatic"}
+                  value={highlights ? "highlights" : settings.ribbonTrigger || "automatic"}
                   options={[
                     { value: "automatic", label: t("Automatic") },
+                    { value: "highlights", label: t("Highlights") },
                     { value: "new", label: t("New release") },
                     { value: "leaving", label: t("Leaving soon") },
                     { value: "top_rated", label: t("Top rated") },
@@ -1203,10 +1239,16 @@ export function PosterInspector({
                     { value: "custom", label: t("Custom text") },
                     { value: "status", label: t("Show status") },
                   ]}
-                  onChange={(v) => commitPatch({ ribbonTrigger: v as RibbonTrigger })}
+                  onChange={(v) => chooseTrigger(v)}
                   {...searchSelectLabels()}
                 />
               </div>
+
+              {highlights ? (
+                <p className="text-[11px] text-fg-muted">
+                  {[...new Set(badgeFacts.map((fact) => factNames[fact] ?? fact))].join(" · ")}
+                </p>
+              ) : null}
 
               {settings.ribbonTrigger === "status" && settings.ribbonContent !== "network" ? (
                 <p className="text-[11px] text-fg-muted">
@@ -2100,13 +2142,13 @@ export function PosterInspector({
         <SwitchRow
           id="inspector-landscape-composition"
           label={t("Editable landscape composition")}
-          checked={Boolean(landscapeLook)}
+          checked={Boolean(wideLook)}
           disabled={disabled}
           onChange={(enabled) => setLandscapeLook(enabled ? { shade: "black" } : undefined)}
         />
-        {landscapeLook ? (
+        {wideLook ? (
           <LandscapeControls
-            look={landscapeLook}
+            look={wideLook}
             layer="landscape-shade"
             disabled={disabled}
             onChange={setLandscapeLook}

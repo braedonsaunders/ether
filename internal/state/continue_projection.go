@@ -27,7 +27,9 @@ func continueProjection(src continueSource, pg bool, alias, from string) string 
 	if src.name == "history" {
 		extract := "CAST(json_extract(" + alias + ".snapshot,'$.showKey') AS BIGINT)"
 		if pg {
-			extract = "CAST(CAST(NULLIF(" + alias + ".snapshot,'') AS JSON)->>'showKey' AS BIGINT)"
+			// Not as JSON: before version 16 there is no asking whether it is, and one
+			// broken text would refuse every save of its episode.
+			extract = `CAST(substring(` + alias + `.snapshot FROM '"showKey":"?([0-9]{1,18})[",}]') AS BIGINT)`
 		} else {
 			extract = "CASE WHEN json_valid(" + alias + ".snapshot) THEN " + extract + " END"
 		}

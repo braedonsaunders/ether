@@ -358,6 +358,17 @@ export const FIELD_BY_NAME: Record<RuleField, FieldMeta> = localized(
 
 export function fieldMeta(field: string): FieldMeta | undefined {
   if (field === "addedAt") return FIELD_BY_NAME.etherAdded;
+  if (field === "ownFolders")
+    return {
+      field,
+      label: t("In your own folders"),
+      negated: t("Outside your own folders"),
+      group: t("Content"),
+      kind: "bool",
+      ops: ["is"],
+      defaultOp: "is",
+      hint: "",
+    };
   return field === "library"
     ? libraryField()
     : field === "tag"

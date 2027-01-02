@@ -19,7 +19,7 @@ func (i *instance) trackPrefRoutes() error {
 		path := "/api/v2/" + kind + "-prefs/{series_id}"
 		if err := i.router.Handle("GET", path, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if v, _, err := i.viewer(r); err != nil || v == nil {
-				http.Error(w, "Unauthorized", 401)
+				refused(w, err)
 				return
 			}
 			// The scoped store answers merged values, not whether this
@@ -44,7 +44,7 @@ func (i *instance) trackPrefRoutes() error {
 func (i *instance) trackPref(w http.ResponseWriter, r *http.Request, kind string, remove bool) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	svc, ok := i.host.TrackPreferences.(frontend.ScopedTrackPreferenceService)

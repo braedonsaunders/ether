@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -394,11 +395,9 @@ func (s *Store) Changed(ctx context.Context) {
 // hold, a title (pins), a vault record, or a show for all the episodes it
 // keeps or kept. Empty means everything; so does a show to a server that does
 // not know the key.
-func EvidenceKeep(id int64) string            { return "k:" + strconv.FormatInt(id, 10) }
-func EvidenceHold(id int64) string            { return "h:" + strconv.FormatInt(id, 10) }
-func EvidenceTitle(key core.RatingKey) string { return "t:" + strconv.FormatInt(int64(key), 10) }
-func EvidenceVault(key string) string         { return "v:" + key }
-func EvidenceShow(id int64) string            { return "s:" + strconv.FormatInt(id, 10) }
+func EvidenceKeep(id int64) string { return "k:" + strconv.FormatInt(id, 10) }
+func EvidenceHold(id int64) string { return "h:" + strconv.FormatInt(id, 10) }
+func EvidenceShow(id int64) string { return "s:" + strconv.FormatInt(id, 10) }
 
 // OnEvidence adds fn to the functions called, on the writer's goroutine
 // after the commit, with the keys of every committed change to what the
@@ -705,7 +704,7 @@ VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=e
 					return err
 				}
 			} else if k.story.Known() {
-				ok, err := s.WithTx(tx).applied(ctx, "keep", renumberStep)
+				ok, err := s.WithTx(tx).applied(ctx, "keep", SchemaStep)
 				if err == nil && ok {
 					_, err = tx.ExecContext(ctx, `UPDATE keep_bindings SET story=? WHERE keep_id=? AND title_key=?`, k.story.id(), got.ID, got.TitleKey)
 				}
@@ -1004,7 +1003,7 @@ func (s *Store) endRows(ctx context.Context, ids []int64) error {
 	if err := s.endLosses(ctx, ids); err != nil {
 		return err
 	}
-	if ok, err := s.applied(ctx, "keep", seasonStep); err != nil {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil {
 		return err
 	} else if ok {
 		if err := s.lockSeasonEpisodes(ctx, `keep_id`+in, args...); err != nil {
@@ -1129,19 +1128,9 @@ func (s *Store) List(ctx context.Context) ([]Keep, error) {
 // Reasons returns why the title of keep id is kept, whichever of its rows that is.
 func (s *Store) Reasons(ctx context.Context, id int64) ([]Reason, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT reason,source FROM keep_reasons WHERE keep_id=`+titleSQL(`?`)+` ORDER BY reason,source`, id)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Reason
-	for rows.Next() {
-		var r Reason
-		if err := rows.Scan(&r.Reason, &r.Source); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return rowset.Collect(rows, err, func(r *Reason) error {
+		return rows.Scan(&r.Reason, &r.Source)
+	})
 }
 
 // Update writes the settings of a film or episode if k.Revision is

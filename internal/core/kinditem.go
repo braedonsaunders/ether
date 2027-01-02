@@ -923,6 +923,9 @@ type SourceCandidate struct {
 	Size    int64  `json:"size,omitempty"`
 	Seeders int    `json:"seeders,omitempty"`
 	Cached  bool   `json:"cached,omitempty"`
+	// Unknown is set on debrid_check when no service confirmed a cache hit
+	// and at least one could not answer for this hash.
+	Unknown bool `json:"unknown,omitempty"`
 	// CachedBy lists the owner-configured debrid services holding this
 	// torrent in the order Ether would acquire from them (or, on
 	// debrid_acquire, the service that served it). Omitted when uncached.
@@ -1197,6 +1200,56 @@ type KindResolveRequest struct {
 	Source     string         `json:"source,omitempty"`
 	Client     map[string]any `json:"client,omitempty"`
 }
+
+// ResolverProblem is what a plugin's resolver tells the person who pressed Play or
+// Launch when it has nothing: {"error":{"code","message"}}. Unlike the diagnostics a
+// resolver adds for the owner, the message is written for people.
+type ResolverProblem struct {
+	Code, Message string
+}
+
+const (
+	maxResolverProblemBody    = 16 << 10
+	maxResolverProblemMessage = 512
+)
+
+// ParseResolverProblem reads the message as one line of plain text of bounded length.
+// It is zero when body has none.
+func ParseResolverProblem(body []byte) ResolverProblem {
+	if len(body) > maxResolverProblemBody {
+		return ResolverProblem{}
+	}
+	var reply struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &reply) != nil {
+		return ResolverProblem{}
+	}
+	message := []rune(strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) {
+			return ' '
+		}
+		if !unicode.IsPrint(r) {
+			return -1
+		}
+		return r
+	}, reply.Error.Message)), " "))
+	if len(message) == 0 {
+		return ResolverProblem{}
+	}
+	return ResolverProblem{Code: reply.Error.Code, Message: string(message[:min(len(message), maxResolverProblemMessage)])}
+}
+
+// PluginNotAvailableError is ErrNotAvailable with the reason its plugin gave for viewers.
+type PluginNotAvailableError struct {
+	Message string
+}
+
+func (e *PluginNotAvailableError) Error() string { return ErrNotAvailable.Error() }
+func (e *PluginNotAvailableError) Unwrap() error { return ErrNotAvailable }
 
 // KindResolveResponse is the response returned by a plugin's kind_resolve
 // handler (spec §4.1).

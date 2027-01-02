@@ -184,6 +184,7 @@ export function ToolbarPicker<T extends string>({
           id={id}
           ref={triggerRef}
           type="button"
+          data-toolbar-picker=""
           disabled={disabled}
           aria-label={ariaLabel}
           aria-haspopup="menu"
@@ -353,6 +354,7 @@ export function ToolbarMultiPicker<T extends string>({
         <button
           ref={triggerRef}
           type="button"
+          data-toolbar-picker=""
           aria-label={label}
           aria-haspopup="menu"
           aria-expanded={open}

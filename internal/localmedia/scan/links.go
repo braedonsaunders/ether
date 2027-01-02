@@ -30,6 +30,10 @@ type LinkResolver struct {
 }
 
 func NewLinkResolver(roots []string, paths LinkPaths) LinkResolver {
+	return newLinkResolver(roots, paths, filepath.EvalSymlinks)
+}
+
+func newLinkResolver(roots []string, paths LinkPaths, eval func(string) (string, error)) LinkResolver {
 	r := LinkResolver{translate: paths.Translate}
 	seen := make(map[string]bool)
 	for _, name := range append(append([]string(nil), roots...), paths.Mounts...) {
@@ -38,7 +42,7 @@ func NewLinkResolver(roots []string, paths LinkPaths) LinkResolver {
 			continue
 		}
 		seen[name] = true
-		if real, err := filepath.EvalSymlinks(name); err == nil {
+		if real, err := eval(name); err == nil {
 			r.roots = append(r.roots, linkRoot{path: name, real: real})
 		}
 	}

@@ -470,6 +470,10 @@ func (p *debridge) Account(ctx context.Context) (Account, error) {
 	}
 	p.mu.Lock()
 	p.noUpstream = false
+	// A usable account contradicts the remembered quota refusal: either
+	// there is allowance below a stated cap, or byte_cap_per_month null
+	// means no limit. Withdraw the hold to the month's end.
+	p.quotaUntil = time.Time{}
 	p.mu.Unlock()
 	return a, nil
 }

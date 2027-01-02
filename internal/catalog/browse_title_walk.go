@@ -45,19 +45,20 @@ func studioExistsSQL(names string) string {
 // small studio keeps the IN-list form: sorting its few matching titles from
 // the studio index is cheaper than walking the library in title order
 // (studioProbeMinTitles). The count and seek keep the IN-list form, which
-// drives from the studio index. genres are handled the same way (genreProbe).
-func (c *Catalog) studioProbe(ctx context.Context, where string, f core.Filter) string {
+// drives from the studio index. few reports a small studio. genres are handled the
+// same way (genreProbe).
+func (c *Catalog) studioProbe(ctx context.Context, where string, f core.Filter) (_ string, few bool) {
 	if len(f.Studios) > 0 && len(f.StudioFilters) > 0 {
-		return where
+		return where, false
 	}
 	names, _, ok := c.positiveStudioNames(f)
 	if !ok {
-		return where
+		return where, false
 	}
 	if n := c.studioFilterTitles(ctx, f); n < studioProbeMinTitles {
-		return where
+		return where, n >= 0
 	}
-	return strings.Replace(where, studioINListSQL(names), studioExistsSQL(names), 1)
+	return strings.Replace(where, studioINListSQL(names), studioExistsSQL(names), 1), false
 }
 
 // genreExistsSQL is browseWhere's genre predicate for n genres.
@@ -173,7 +174,11 @@ func (c *Catalog) titlePageKeys(ctx context.Context, where string, args []any, q
 // This clears fields only for the eligibility check. The page retains the
 // complete predicate and the cursor scope retains the complete filter.
 func smallTitleWalkPage(q core.BrowseQuery, limit int) bool {
-	if limit > 50 || q.Desc {
+	if limit > mergedPageMax || q.Desc {
+		return false
+	}
+	if limit > 50 && len(q.Filter.IncludeCollectionNames) > 0 {
+		// The label leads to the few titles that may be listed.
 		return false
 	}
 	q.Filter.StepAsideProtocol, q.Filter.StepAsideRevision, q.Filter.StepAsideSessionKeys = "", 0, nil

@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -27,21 +26,8 @@ func TestLiveChannelSearchContractAndPolicy(t *testing.T) {
 	if ch, err = service.SaveChannel(ctx, ch); err != nil {
 		t.Fatal(err)
 	}
-	// First demand returns partial indexed results rather than an error.
 	search := service.Frontend().(frontend.LiveTVSearch)
-	for deadline := time.Now().Add(2 * time.Second); ; {
-		hits, e := search.SearchLiveTV(ctx, &ownerUser, "Lantern", 10)
-		if e != nil {
-			t.Fatal(e)
-		}
-		if !hits.Partial {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("search index did not become ready")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForLiveSearch(t, search, &ownerUser, "Lantern")
 	provider := f.srv.liveTVProvider(ctx, &ownerUser)
 	advertised := false
 	for _, feature := range provider.Feature {
@@ -58,11 +44,6 @@ func TestLiveChannelSearchContractAndPolicy(t *testing.T) {
 	requestWithHeaders := func(query string, headers map[string]string) map[string]any {
 		t.Helper()
 		r := f.request(t, "GET", path+url.QueryEscape(query), headers)
-		// Initial search demands the index; preparation runs outside requests.
-		for deadline := time.Now().Add(2 * time.Second); r.Code == 503 && time.Now().Before(deadline); {
-			time.Sleep(10 * time.Millisecond)
-			r = f.request(t, "GET", path+url.QueryEscape(query), headers)
-		}
 		if r.Code != 200 {
 			t.Fatalf("search: %d %s", r.Code, r.Body.String())
 		}
@@ -223,19 +204,7 @@ func TestHubSearchLiveTVChannelTunesDirectlyAndHonorsPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	search := service.Frontend().(frontend.LiveTVSearch)
-	for deadline := time.Now().Add(2 * time.Second); ; {
-		hits, e := search.SearchLiveTV(ctx, &ownerUser, "Lantern", 10)
-		if e != nil {
-			t.Fatal(e)
-		}
-		if !hits.Partial {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("search index did not become ready")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForLiveSearch(t, search, &ownerUser, "Lantern")
 
 	wantSource := "server://" + f.srv.identity().MachineIdentifier + liveProviderPath
 	wantChannelKey := liveProviderPath + "/channels/" + url.PathEscape(ch.ID)
@@ -464,19 +433,7 @@ func TestLibrarySearchIncludesLiveTVChannelsOnNowAndHonorsPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	search := service.Frontend().(frontend.LiveTVSearch)
-	for deadline := time.Now().Add(2 * time.Second); ; {
-		hits, e := search.SearchLiveTV(ctx, &ownerUser, "redzone", 10)
-		if e != nil {
-			t.Fatal(e)
-		}
-		if !hits.Partial {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("search index did not become ready")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForLiveSearch(t, search, &ownerUser, "redzone")
 
 	wantSource := "server://" + f.srv.identity().MachineIdentifier + liveProviderPath
 	wantChannelKey := liveProviderPath + "/channels/" + url.PathEscape(ch.ID)
@@ -691,19 +648,7 @@ func TestLibrarySearchChannelMatchRankingAndLaterAirings(t *testing.T) {
 		t.Fatalf("missing imported channels: %+v", cs)
 	}
 	search := service.Frontend().(frontend.LiveTVSearch)
-	for deadline := time.Now().Add(2 * time.Second); ; {
-		hits, e := search.SearchLiveTV(ctx, &ownerUser, "red zone", 10)
-		if e != nil {
-			t.Fatal(e)
-		}
-		if !hits.Partial {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("search index did not become ready")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForLiveSearch(t, search, &ownerUser, "red zone")
 
 	wantSource := "server://" + f.srv.identity().MachineIdentifier + liveProviderPath
 	iosHeaders := map[string]string{

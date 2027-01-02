@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -181,10 +183,12 @@ func TestGateOpenAndCloseDrains(t *testing.T) {
 	g, _ := newGate(t)
 	release := make(chan struct{})
 	entered := make(chan struct{})
+	var finished atomic.Bool
 	g.Open(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/slow" {
 			close(entered)
 			<-release
+			finished.Store(true)
 		}
 		w.Write([]byte("app"))
 	}))
@@ -196,12 +200,9 @@ func TestGateOpenAndCloseDrains(t *testing.T) {
 	}
 	go get(g, "GET", "/slow")
 	<-entered
-	closed := make(chan struct{})
-	go func() { g.Close(context.Background()); close(closed) }()
-	time.Sleep(20 * time.Millisecond)
 	select {
-	case <-closed:
-		t.Fatal("Close returned with a request in flight")
+	case <-g.BeginClose():
+		t.Fatal("the gate is idle with a request in flight")
 	default:
 	}
 	// New requests already see the stopping server.
@@ -211,21 +212,27 @@ func TestGateOpenAndCloseDrains(t *testing.T) {
 	if s := status(t, g); s.Phase != PhaseStopping {
 		t.Fatalf("phase while stopping = %s", s.Phase)
 	}
+	early := make(chan bool)
+	go func() { g.Close(context.Background()); early <- !finished.Load() }()
 	close(release)
 	select {
-	case <-closed:
-	case <-time.After(2 * time.Second):
+	case early := <-early:
+		if early {
+			t.Fatal("Close returned with a request in flight")
+		}
+	case <-time.After(time.Minute):
 		t.Fatal("Close did not return after the request finished")
 	}
 	// A deadline bounds the wait.
-	g.Open(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	streaming := make(chan struct{})
+	g.Open(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { close(streaming); <-r.Context().Done() }))
 	ctx, cancel := context.WithCancel(context.Background())
 	req := httptest.NewRequest("GET", "/stream", nil).WithContext(ctx)
 	go g.ServeHTTP(httptest.NewRecorder(), req)
-	time.Sleep(10 * time.Millisecond)
-	short, done := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer done()
-	g.Close(short)
+	<-streaming
+	over, done := context.WithCancel(context.Background())
+	done()
+	g.Close(over)
 	cancel()
 }
 
@@ -372,5 +379,49 @@ func TestFailedHealthBypassesConsoleAuthentication(t *testing.T) {
 	}
 	if w := get(g, http.MethodGet, RecoveryPrefix+"details"); w.Code != http.StatusForbidden {
 		t.Fatalf("recovery bypassed console authentication: %d", w.Code)
+	}
+}
+
+// An app keeps its socket open for as long as it runs. A stop waits for a request that
+// will finish, and not for the socket.
+func TestCloseDoesNotWaitForOpenSockets(t *testing.T) {
+	for name, header := range map[string][2]string{
+		"socket":       {"Upgrade", "WebSocket"},
+		"event stream": {"Accept", "text/event-stream"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g, _ := newGate(t)
+			arrived, end := make(chan string, 2), map[string]chan struct{}{"/open": make(chan struct{}), "/work": make(chan struct{})}
+			g.Open(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				arrived <- r.URL.Path
+				<-end[r.URL.Path]
+			}))
+			var served sync.WaitGroup
+			for path := range end {
+				r := httptest.NewRequest(http.MethodGet, path, nil)
+				if path == "/open" {
+					r.Header.Set(header[0], header[1])
+				} else { // a call that is answered as an event
+					r = httptest.NewRequest(http.MethodPost, path, strings.NewReader("{}"))
+					r.Header.Set("Accept", "text/event-stream")
+				}
+				served.Go(func() { g.ServeHTTP(httptest.NewRecorder(), r) })
+			}
+			<-arrived
+			<-arrived
+			idle := g.BeginClose()
+			select {
+			case <-idle:
+				t.Fatal("the stop did not wait for a request that was being answered")
+			default:
+			}
+			close(end["/work"])
+			<-idle
+			close(end["/open"])
+			served.Wait()
+			if n := g.active.Load(); n != 0 {
+				t.Fatalf("%d requests counted after all had ended", n)
+			}
+		})
 	}
 }

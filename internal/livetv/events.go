@@ -41,7 +41,7 @@ func (s *Service) cachedChannelInfo(channelID string) (name string, hasBackup bo
 	if enabled == 0 && c.StreamURL != "" {
 		enabled = 1
 	}
-	return c.Name, enabled > 1
+	return s.cachedDisplayName(c), enabled > 1
 }
 
 func (s *Service) cachedSourceName(sourceID string) string {
@@ -101,7 +101,7 @@ func (s *Service) emitChannelTuned(info SessionInfo, inputSource StreamSource, u
 	}
 	p := events.LiveTVChannelTunedPayload{
 		ChannelID:     c.ID,
-		ChannelName:   c.Name,
+		ChannelName:   s.cachedDisplayName(c),
 		ChannelNumber: c.Number,
 		SourceID:      srcID,
 		ProviderID:    providerID,
@@ -135,7 +135,7 @@ func (s *Service) emitChannelStopped(info SessionInfo, inputSource StreamSource,
 	}
 	p := events.LiveTVChannelStoppedPayload{
 		ChannelID:   c.ID,
-		ChannelName: c.Name,
+		ChannelName: s.cachedDisplayName(c),
 		SourceID:    srcID,
 		ViewerID:    info.UserID,
 		WatchedMS:   watchedMS,
@@ -211,7 +211,7 @@ func (s *Service) emitSourceFailover(c Channel, fromID, toID, reason, mode strin
 	}
 	s.publishEvent(events.EventLiveTVSourceFailover, events.LiveTVSourceFailoverPayload{
 		ChannelID:    c.ID,
-		ChannelName:  c.Name,
+		ChannelName:  s.cachedDisplayName(c),
 		FromSourceID: fromID,
 		ToSourceID:   toID,
 		Reason:       reason,

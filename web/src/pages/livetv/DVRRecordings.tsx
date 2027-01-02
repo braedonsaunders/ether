@@ -135,7 +135,10 @@ function recordingDetails(rec: Recording) {
   return (
     <>
       <span>{formatBytes(rec.sizeBytes)}</span>
-      {rec.status === "partial" && <Badge variant="warning">{t("Partial recording")}</Badge>}
+      {(rec.status === "partial" || rec.status === "interrupted") && (
+        <Badge variant="warning">{t("Partial recording")}</Badge>
+      )}
+      {rec.status === "failed" && <Badge variant="destructive">{t("Failed")}</Badge>}
       {rec.status === "recording" && <Badge variant="destructive">{t("Recording")}</Badge>}
     </>
   );

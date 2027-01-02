@@ -29,3 +29,16 @@ func TestRunClusterUsageAndErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestClusterInitHandoff(t *testing.T) {
+	var out bytes.Buffer
+	printClusterInitSuccess(&out, "postgres://ether:example-password@db.example.org/ether")
+	for _, want := range []string{"kept artwork", "stored release files", "another data folder", "old server must stay stopped"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in init instructions", want)
+		}
+	}
+	if strings.Contains(out.String(), "example-password") {
+		t.Error("init printed the database password")
+	}
+}

@@ -88,7 +88,10 @@ func TestNewlyAvailableHomeRowsAcrossProtocols(t *testing.T) {
 	}
 	read := func(handler http.Handler, path string, out any, etags ...string) string {
 		t.Helper()
-		r := httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx)
+		// As the HTTP server does: the request ends with its answer.
+		request, answered := context.WithCancel(ctx)
+		defer answered()
+		r := httptest.NewRequest(http.MethodGet, path, nil).WithContext(request)
 		r.Header.Set("Accept", "application/json")
 		r.Header.Set("X-Plex-Token", "test-owner")
 		r.Header.Set("Authorization", "Bearer fixture")
@@ -205,6 +208,16 @@ func TestNewlyAvailableHomeRowsAcrossProtocols(t *testing.T) {
 				t.Error(err)
 			}
 		})
+		// The first opening shows the last rows, and new ones are made behind it at once. No
+		// time passes here but what making them takes.
+		body.Rows = nil
+		read(handler, "/vela/v0/bootstrap", &body)
+		if len(body.Rows) != 2 || len(body.Rows[1].Items) == 0 {
+			t.Fatalf("the opening after a film was verified: %+v", body.Rows)
+		}
+		if !a.quiesce(ctx, time.Minute) {
+			t.Fatal("the new rows were not made")
+		}
 		body.Rows = nil
 		if freshETag := read(handler, "/vela/v0/bootstrap", &body, etag); etag == "" || freshETag == "" || etag == freshETag {
 			t.Fatalf("bootstrap ETag did not refresh: %q -> %q", etag, freshETag)

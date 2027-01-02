@@ -22,6 +22,10 @@ func TestPickedLanguageTrack(t *testing.T) {
 		{Type: "audio", Index: 5, Language: "fr-CA"},
 		{Type: "audio", Index: 6, Language: "ita", External: true},
 	}}
+	subtitled := core.MediaInfo{Streams: []core.StreamInfo{
+		{Type: "audio", Index: 0, Language: "und", Title: "Spanish [English subtitles]"},
+		{Type: "audio", Index: 1, Language: "eng", Title: "English"},
+	}}
 	estimated := info
 	estimated.Estimated = true
 	for name, tc := range map[string]struct {
@@ -36,6 +40,7 @@ func TestPickedLanguageTrack(t *testing.T) {
 		"no pick":        {frontend.PlayIntent{}, info, -1},
 		"explicit track": {frontend.PlayIntent{AudioLanguage: "fr", AudioSet: true}, info, -1},
 		"ordinal":        {frontend.PlayIntent{AudioLanguage: "fr", AudioOrdinal: intPtr(0)}, info, -1},
+		"only subtitles": {frontend.PlayIntent{AudioLanguage: "en"}, subtitled, 1},
 		"estimate":       {frontend.PlayIntent{AudioLanguage: "fr"}, estimated, -1},
 	} {
 		if got := pickedLanguageTrack(tc.intent, tc.info); got != tc.want {

@@ -276,29 +276,21 @@ describe("Viewer Trakt linking", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <MemoryRouter initialEntries={["/me/account"]}>
+      <MemoryRouter initialEntries={["/me/account/connected"]}>
         <Me />
       </MemoryRouter>,
     );
-    const section = await traktSection();
-    expect(within(section).getAllByText("Trakt")).toHaveLength(1);
-    expect(within(section).getByText("Not connected")).toBeInTheDocument();
-    fireEvent.click(within(section).getByRole("button", { name: "Connect" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Connect Trakt" }, WAIT));
 
-    expect(await within(section).findByText("SELF-4321", {}, WAIT)).toBeInTheDocument();
-    expect(
-      within(section).getByRole("link", { name: "https://trakt.tv/activate" }),
-    ).toHaveAttribute("href", "https://trakt.tv/activate");
-
-    await waitFor(
-      () => expect(within(section).getByText("Connected as alicetrakt")).toBeInTheDocument(),
-      WAIT,
+    expect(await screen.findByText("SELF-4321", {}, WAIT)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "https://trakt.tv/activate" })).toHaveAttribute(
+      "href",
+      "https://trakt.tv/activate",
     );
 
-    fireEvent.click(within(section).getByRole("button", { name: "Disconnect" }));
-    await waitFor(
-      () => expect(within(section).getByText("Not connected")).toBeInTheDocument(),
-      WAIT,
-    );
+    expect(await screen.findByText("alicetrakt", {}, WAIT)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Disconnect Trakt" }));
+    expect(await screen.findByRole("button", { name: "Connect Trakt" }, WAIT)).toBeInTheDocument();
   });
 });

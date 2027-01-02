@@ -12,6 +12,38 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+func TestLivePauseHistoryDoesNotCountIdleGap(t *testing.T) {
+	db := store.OpenTest(t)
+	now := time.Unix(1000, 0)
+	svc := New(db, Options{Now: func() time.Time { return now }})
+	defer svc.Close(context.WithoutCancel(t.Context()))
+	part := &core.PlaySession{ID: "same-live-url", UserID: 1, ClientID: "tv",
+		LiveChannel: &core.LiveChannel{ID: "channel", Name: "Channel"}, StartedAt: now,
+		ViewerState: "playing", BytesServed: 100 << 20}
+	save := func(ended bool) {
+		t.Helper()
+		if err := svc.Record(t.Context(), part, ended, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save(false)
+	part.LastActive = now.Add(10 * time.Second)
+	now = now.Add(41 * time.Second)
+	save(true)
+	now = part.StartedAt.Add(5 * time.Minute)
+	part.StartedAt, part.LiveHistoryPart = now, "resumed-live-part"
+	save(false)
+	now = now.Add(12 * time.Second)
+	part.LastActive = now
+	save(true)
+
+	var count, watchedMS int64
+	err := db.QueryRowContext(t.Context(), "SELECT COUNT(*), COALESCE(SUM(watched_ms),0) FROM stats_plays WHERE channel_id=?", "channel").Scan(&count, &watchedMS)
+	if err != nil || count != 1 || watchedMS != 22_000 {
+		t.Fatalf("history = %d rows, %d ms, error %v", count, watchedMS, err)
+	}
+}
+
 func TestPausedOpenHistoryDoesNotInferAStartFailure(t *testing.T) {
 	db := store.OpenTest(t)
 	now := time.Unix(1000, 0)
@@ -941,5 +973,32 @@ func TestViewingStartCountsFromTheNewPlay(t *testing.T) {
 	s.observe(abandoned, core.AttemptOutcome{})
 	if e := s.experience(viewingPart{}); e == nil || !e.Pictured || e.StartTime != 4*time.Second {
 		t.Fatalf("row start = %+v, want 4 s from the new Play", e)
+	}
+}
+
+// A film breaks off in the middle and its app closes it at once: the failure is told just
+// before the stop, and the stop must not take it away.
+func TestFailureJustBeforeTheStopStays(t *testing.T) {
+	ctx, now := t.Context(), time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+	svc := New(store.OpenTest(t), Options{Now: func() time.Time { return now }})
+	defer svc.Close(ctx)
+	p := core.PlaySession{ID: "broke-off", UserID: 7, Key: core.MovieKey(99), StartedAt: now, BytesServed: 1 << 20, Watched: 10 * time.Minute,
+		Experience: &core.PlayExperience{Requested: true, Pictured: true, RequestedAt: now, PicturedAt: now}}
+	now = now.Add(20 * time.Minute)
+	if err := svc.Record(ctx, &p, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	want := core.AttemptOutcome{State: core.AttemptFailed, Stage: "playback", Code: "source_unavailable", Detail: "gone"}
+	p.AttemptOutcome = want
+	if err := svc.Record(ctx, &p, true, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	p.AttemptOutcome = core.AttemptOutcome{}
+	if err := svc.Record(ctx, &p, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := svc.History(ctx, now.Add(-time.Hour), now.Add(time.Minute), 7, 10)
+	if err != nil || len(rows) != 1 || rows[0].Error != "gone" || rows[0].AttemptOutcome != want {
+		t.Fatalf("history = %+v, %v", rows, err)
 	}
 }

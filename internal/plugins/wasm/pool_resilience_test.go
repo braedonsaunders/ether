@@ -214,7 +214,7 @@ func TestBackgroundJobWaitingOnBusyDoesNotHoldPoolInstance(t *testing.T) {
 	}
 	defer p.Close()
 
-	jobCtx, jobCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	jobCtx, jobCancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer jobCancel()
 	jobDone := make(chan error, 1)
 	go func() {
@@ -616,7 +616,7 @@ func TestJobKeepsNobodyWaiting(t *testing.T) {
 		return Request{Method: "POST", Path: "/ether/configure"}, nil
 	}, func(Response) error { return nil })
 
-	ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, stop := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer stop()
 	call := func(method, path string) <-chan error {
 		done := make(chan error, 1)

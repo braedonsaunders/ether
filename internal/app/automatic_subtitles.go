@@ -279,7 +279,11 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		err = a.subtitles.RunAutomatic(lookupCtx, budget, target)
 		cancel()
 		if err != nil && ctx.Err() == nil {
-			a.log.Warn("automatic subtitle unavailable", "viewer", start.Access.Viewer.ID, "key", start.Item, "status", "error")
+			if reason, failed := automaticSubtitleReason(err); failed {
+				a.log.Warn("automatic subtitle unavailable", "viewer", start.Access.Viewer.ID, "key", start.Item, "reason", reason)
+			} else {
+				a.log.Info("automatic subtitle skipped", "viewer", start.Access.Viewer.ID, "key", start.Item, "reason", reason)
+			}
 		}
 	}
 	if !translate || !a.cfg.Read().Subtitles.TranslateMissing {

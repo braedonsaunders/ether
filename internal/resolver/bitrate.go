@@ -131,6 +131,7 @@ func SameVideoTier(a, b core.ReleaseInfo) bool {
 func sameQuality(a, b candidate) bool {
 	return core.SameReleaseCut(a.rel.Info, b.rel.Info) &&
 		releaseparse.IsStereo(a.rel.Info.Stereo3D) == releaseparse.IsStereo(b.rel.Info.Stereo3D) &&
+		a.overPreferred == b.overPreferred &&
 		samePreferenceTier(a, b) && releasepolicy.Equivalent(a.policy, b.policy) && pluginKeysEqual(a, b) &&
 		sameTier(a, b) &&
 		sourceClass(a.rel.Info.Source) == sourceClass(b.rel.Info.Source)
@@ -155,7 +156,8 @@ var upscaleRe = regexp.MustCompile(`(?i)(^|[ ._\-\[(])(upscaled?|upscaler|uprez|
 // upscaleEvidence identifies 2160p releases that are upscales
 // rather than UHD sources: any that say so, and, when the pool has a
 // 1080p remux but nothing from a UHD disc (a 2160p remux or a UHD-labelled
-// Blu-ray), every 2160p "Blu-ray" or unlabelled file. Titles without a UHD
+// Blu-ray), every 2160p "Blu-ray" or unlabelled file whose name carries no HDR
+// or Dolby Vision, which a 1080p disc does not have. Titles without a UHD
 // release (most anime, older TV) get 4K files made from the 1080p disc;
 // they are no better than that disc. Anime is mastered at 1080p, so there a 2160p
 // web file without a UHD disc is a service-side upscale too; live-action
@@ -180,7 +182,8 @@ func discEvidence(rels []core.Release) upscaleEvidence {
 
 func (e upscaleEvidence) isUpscale(r core.Release, anime bool) bool {
 	return r.Info.ResolutionTier() >= 2160 && (upscaleRe.MatchString(r.Name) ||
-		(e.hdRemux && !e.uhdDisc && (r.Info.Source == core.SourceBluRay || r.Info.Source == core.SourceUnknown || anime)))
+		(e.hdRemux && !e.uhdDisc && (anime || !r.Info.HDR10 && !r.Info.DolbyVision &&
+			(r.Info.Source == core.SourceBluRay || r.Info.Source == core.SourceUnknown))))
 }
 
 func uhdLabelled(name string) bool {

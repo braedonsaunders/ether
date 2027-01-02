@@ -59,6 +59,8 @@ func (m *Manager) HardwareRetestEpoch() uint64 {
 }
 
 type hardwareCacheResult struct {
+	CheckedRefusals           bool // older results also treated temporary refusals as final
+	OpenChecks                bool // an encoder or OpenCL check had no answer
 	Compatibility             string
 	FFmpeg, FFprobe, DoviTool string
 	Version, Family, Reason   string
@@ -77,15 +79,17 @@ type cachedHardwareDevice struct {
 }
 
 type cachedHardwareFeatures struct {
-	SoftwareToneMapOnly                                             bool
-	DRM                                                             *drmGraphicsFacts
-	GOOS                                                            string
-	Encoders, HWAccels, Filters, OverlayEOF                         map[string]bool
-	Muxers, Demuxers, Decoders, BSFs, InputProtocols                map[string]bool
-	FiltersProbed, CUDAP010, ScaleVTFormat, VPPQSVToneMap           bool
-	X265DolbyVision, JellyfinClock, InputThreadQueue, VAAPIMeasured bool
-	ProbeDetail                                                     string
-	OpenCL                                                          *bool
+	SoftwareToneMapOnly                                   bool
+	DRM                                                   *drmGraphicsFacts
+	GOOS                                                  string
+	Encoders, HWAccels, Filters, OverlayEOF               map[string]bool
+	Muxers, Demuxers, Decoders, BSFs, InputProtocols      map[string]bool
+	FiltersProbed, CUDAP010, ScaleVTFormat, VPPQSVToneMap bool
+	X265DolbyVision, JellyfinClock, InputThreadQueue      bool
+	InputBSF                                              bool
+	ProbeDetail                                           string
+	OpenCL                                                *bool
+	OpenCLPeak                                            *bool
 }
 
 func saveHardwareFeatures(f features) cachedHardwareFeatures {
@@ -94,7 +98,11 @@ func saveHardwareFeatures(f features) cachedHardwareFeatures {
 		Muxers: f.muxers, Demuxers: f.demuxers, Decoders: f.decoders, BSFs: f.bsfs, InputProtocols: f.inputProtocols,
 		FiltersProbed: f.filtersProbed, CUDAP010: f.cudaP010ToneMap, ScaleVTFormat: f.scaleVTFormat, VPPQSVToneMap: f.vppQSVTonemap,
 		X265DolbyVision: f.x265DolbyVisionOption, JellyfinClock: f.jellyfinSegmentClock, InputThreadQueue: f.inputThreadQueue,
-		VAAPIMeasured: f.vaapiMeasured, ProbeDetail: f.probeDetail, DRM: f.drm, SoftwareToneMapOnly: f.softwareToneMapOnly,
+		InputBSF:    f.inputBSF,
+		ProbeDetail: f.probeDetail, DRM: f.drm, SoftwareToneMapOnly: f.softwareToneMapOnly,
+	}
+	if f.openCLHelpAnswered {
+		s.OpenCLPeak = &f.openCLPeak
 	}
 	if f.openCL != nil && f.openCL.ready.Load() {
 		ok := !f.openCL.unavailable.Load()
@@ -109,8 +117,11 @@ func (s cachedHardwareFeatures) restore() features {
 		muxers: s.Muxers, demuxers: s.Demuxers, decoders: s.Decoders, bsfs: s.BSFs, inputProtocols: s.InputProtocols,
 		filtersProbed: s.FiltersProbed, cudaP010ToneMap: s.CUDAP010, scaleVTFormat: s.ScaleVTFormat, vppQSVTonemap: s.VPPQSVToneMap,
 		x265DolbyVisionOption: s.X265DolbyVision, jellyfinSegmentClock: s.JellyfinClock, inputThreadQueue: s.InputThreadQueue,
-		vaapiMeasured: s.VAAPIMeasured, probeDetail: s.ProbeDetail, drm: s.DRM, softwareToneMapOnly: s.SoftwareToneMapOnly,
+		inputBSF:    s.InputBSF,
+		probeDetail: s.ProbeDetail, drm: s.DRM, softwareToneMapOnly: s.SoftwareToneMapOnly,
 	}
+	f.openCLHelpAnswered = s.OpenCLPeak != nil
+	f.openCLPeak = s.OpenCLPeak != nil && *s.OpenCLPeak
 	if s.OpenCL != nil {
 		f.openCL = &openCLProbe{}
 		f.openCL.once.Do(func() { f.openCL.unavailable.Store(!*s.OpenCL) })
@@ -136,13 +147,21 @@ func (c *decodeProbeCache) snapshotForHardwareCache() (string, string, []cachedH
 
 func (c *decodeProbeCache) hardwareVerdictsLocked() []cachedHardwareVerdict {
 	var results []cachedHardwareVerdict
-	for k, supported := range c.results {
-		retry := c.retries[k]
+	appendVerdict := func(k decodeKey, supported bool, reason string, retry capabilityRetry) {
 		results = append(results, cachedHardwareVerdict{
 			Accel: k.accel, Device: k.device, Codec: k.codec, Profile: k.profile, Pixel: k.pixel,
 			Operation: k.operation, Variant: k.variant, Depth: k.depth,
-			Supported: supported, Reason: c.reasons[k], RetryAt: retry.at, Attempts: retry.attempts,
+			Supported: supported, Reason: reason, RetryAt: retry.at, Attempts: retry.attempts,
 		})
+	}
+	for k, supported := range c.results {
+		appendVerdict(k, supported, c.reasons[k], c.retries[k])
+	}
+	for k, failure := range c.expiredFailures {
+		if len(results) >= maxDecodeVerdicts {
+			break
+		}
+		appendVerdict(k, false, failure.reason, failure.retry)
 	}
 	return results
 }
@@ -152,13 +171,16 @@ func (c *decodeProbeCache) restoreHardwareCache(s cachedHardwareDevice) {
 		c.buildOnce.Do(func() { c.build, c.deviceIdentity = s.DecodeBuild, s.DecodeIdentity })
 	}
 	for _, result := range s.Decode {
-		if !result.Supported && !c.now().Before(result.RetryAt) {
-			continue
-		}
 		key := decodeKey{accel: result.Accel, device: result.Device, codec: result.Codec,
 			profile: result.Profile, pixel: result.Pixel, operation: result.Operation, variant: result.Variant, depth: result.Depth}
+		retry := capabilityRetry{at: result.RetryAt, attempts: result.Attempts}
+		if !result.Supported && !c.now().Before(result.RetryAt) {
+			c.keepExpiredFailure(key, result.Reason, retry)
+			continue
+		}
+		delete(c.expiredFailures, key)
 		c.results[key], c.reasons[key] = result.Supported, result.Reason
-		c.retries[key] = capabilityRetry{at: result.RetryAt, attempts: result.Attempts}
+		c.retries[key] = retry
 	}
 }
 
@@ -199,7 +221,18 @@ func (m *Manager) restoreHardware(path *hardwareState, cfg config.Transcode, f f
 	st := states[0]
 	st.reason, st.configuredEncoderFamily = record.Reason, record.Family
 	st.videoEncoderUnavailable = record.Unavailable && !cfg.VideoEncodeBlocked()
-	st.alternatives, st.unsettled = states[1:], record.Unsettled
+	st.alternatives, st.unsettled = states[1:], record.Unsettled || record.OpenChecks && graphics
+	// A missing field after an update is not a failed detection. Only a
+	// genuinely doubtful result needs a deadline on a continuously busy server.
+	st.idleRefresh = graphics && !record.CheckedRefusals
+	st.retryEncoder = graphics && record.OpenChecks && st.hw.Name == AccelNone
+	// Keep the old graph available immediately. The existing idle
+	// worker checks option support once for this FFmpeg build.
+	for _, device := range record.Devices {
+		if graphics && device.Features.Filters["tonemap_opencl"] && device.Features.OpenCLPeak == nil {
+			st.idleRefresh = true
+		}
+	}
 	return st, hardwareInputKeys{full: key, compatible: record.Compatibility}
 }
 
@@ -207,12 +240,15 @@ func (m *Manager) writeHardwareCache(st *hardwareState, keys hardwareInputKeys) 
 	if m.opts.hardwareCachePath == "" || keys.full == "" || st == nil || st.pending || st.detectErr != "" {
 		return false
 	}
-	record := hardwareCacheResult{FFmpeg: st.ffmpeg, FFprobe: st.ffprobe, DoviTool: st.doviTool, Version: st.version,
+	record := hardwareCacheResult{CheckedRefusals: !st.idleRefresh, OpenChecks: st.retryEncoder || st.encoderAnswers != nil && st.hw.Name != AccelNone, FFmpeg: st.ffmpeg, FFprobe: st.ffprobe, DoviTool: st.doviTool, Version: st.version,
 		Reason: st.reason, Family: st.configuredEncoderFamily, Unavailable: st.videoEncoderUnavailable, Unsettled: st.unsettled, Compatibility: keys.compatible}
 	for _, device := range st.devices() {
 		hw := device.hw
 		entry := cachedHardwareDevice{Hardware: hw, VAAPIDeinterlace: hw.VAAPIDeinterlace, VAAPIMain10Scale: hw.VAAPIMain10Scale,
 			Features: saveHardwareFeatures(device.feat)}
+		if st.encoderAnswers != nil && entry.Features.OpenCL != nil && !*entry.Features.OpenCL {
+			entry.Features.OpenCL = nil
+		}
 		if c, ok := device.feat.decode.(*decodeProbeCache); ok {
 			entry.DecodeBuild, entry.DecodeIdentity, entry.Decode = c.snapshotForHardwareCache()
 		}

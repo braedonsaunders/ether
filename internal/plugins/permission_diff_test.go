@@ -3,6 +3,7 @@ package plugins
 import (
 	"archive/zip"
 	"bytes"
+	"slices"
 	"testing"
 )
 
@@ -40,6 +41,30 @@ func TestPermissionDiffCoversCapabilitiesToolsAndLimits(t *testing.T) {
 	diff := PermissionDiff(cur, next)
 	if len(diff) < 3 {
 		t.Fatalf("PermissionDiff missed new tool or runtime limit increases: %v", diff)
+	}
+}
+
+func TestPermissionDiffAsksForNewEventsAndEveryViewer(t *testing.T) {
+	with := func(identity string, events *EventsMeta) Manifest {
+		m := Manifest{ID: "a.b", Ether: &EtherBlock{Kind: KindIntegration, Capabilities: []Capability{CapEvents}, Contributes: Contributes{Events: events}}}
+		m.Ether.Permissions.Viewers.Identity = identity
+		return m
+	}
+	publishes := []PublishedEventMeta{{Key: "scene.changed"}}
+	only := with("granted_viewers", &EventsMeta{Publish: publishes})
+	both := with("all", &EventsMeta{Publish: publishes, Subscribe: []string{EventPlaybackStarted}})
+
+	want := []string{"Sees who is watching (every viewer)", "Gets play and new-release events"}
+	if diff := PermissionDiff(only, both); !slices.Equal(diff, want) {
+		t.Fatalf("diff = %q, want %q", diff, want)
+	}
+	if diff := PermissionDiff(both, only); len(diff) != 0 {
+		t.Fatalf("asking for less is nothing new: %q", diff)
+	}
+	for man, line := range map[*Manifest]string{&only: "Sees who is watching (viewers you choose)", &both: "Sees who is watching (every viewer)"} {
+		if lines, _, _ := PermissionSheet(*man); !slices.Contains(lines, line) {
+			t.Fatalf("sheet %q lacks %q", lines, line)
+		}
 	}
 }
 

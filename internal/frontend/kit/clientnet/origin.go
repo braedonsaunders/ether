@@ -123,9 +123,17 @@ func (o RequestOrigin) Port() int {
 	return n
 }
 
-// ForwardedProto returns the rightmost proxy's "http" or "https" value.
+// ForwardedProto returns the first X-Forwarded-Proto entry if it is "http" or
+// "https". Where proxies in a row write a list, the first entry is what the
+// app opened and the later ones are the steps between the proxies. A visitor
+// can write that entry, which only changes the links in their own answers. The
+// host stays the nearest proxy's: it is also kept and shown to the owner.
 func ForwardedProto(r *http.Request) string {
-	switch strings.ToLower(lastForwardedValue(r, "X-Forwarded-Proto")) {
+	if r == nil {
+		return ""
+	}
+	first, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	switch strings.ToLower(strings.TrimSpace(first)) {
 	case "http":
 		return "http"
 	case "https":

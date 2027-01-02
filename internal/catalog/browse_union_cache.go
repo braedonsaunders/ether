@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,7 +17,8 @@ import (
 
 // Store a strip of ordered keys for successive pages, with independently
 // bounded memory. Full title payloads use the regular browse page cache.
-const titleUnionWindowSize = 2048
+// A test makes the windows small.
+var titleUnionWindowSize = 2048
 
 type titleUnionStamp struct {
 	catalogue uint64
@@ -144,6 +146,10 @@ func (c *Catalog) cachedTitleUnionPage(ctx context.Context, q core.BrowseQuery, 
 	}
 	responseexpiry.ReportScope(ctx)
 	if core.BoundedItemTotals(ctx) {
+		if plan.totalKey != "" {
+			plan.totalKey += "|" + strconv.FormatInt(stamp.viewer, 10)
+		}
+		plan.totalState = fmt.Sprintf("%s|%+v|%d|%d", scope, stamp, countKey.gate, c.minuteBucket())
 		return c.cachedBoundedTitleUnionPage(ctx, q, plan, countKey)
 	}
 	c.cacheMu.Lock()
@@ -190,7 +196,7 @@ func (c *Catalog) cachedTitleUnionPage(ctx context.Context, q core.BrowseQuery, 
 	entry, pageHit := c.browseCache.Get(pageKey)
 	window, windowHit := c.titleUnionRanks.Get(windowKey)
 	var after *titleUnionRow
-	if start > 0 && !windowHit && titleUnionCanSeek(q.Sort) {
+	if start > 0 && !windowHit && titleUnionCanSeek(q.Sort) && !plan.walksIndexes() {
 		prev := windowKey
 		prev.start -= titleUnionWindowSize
 		if rows, ok := c.titleUnionRanks.Get(prev); ok && len(rows) >= titleUnionWindowSize {
@@ -244,7 +250,7 @@ func (c *Catalog) cachedBoundedTitleUnionPage(ctx context.Context, q core.Browse
 		return cloneTitleUnionPage(entry.page), nil
 	}
 	page, err := c.readTitleUnionPage(ctx, q, plan)
-	if err == nil && c.titleUnionCacheCurrent(ctx, plan, countKey, key.gate) {
+	if err == nil && page.TotalExact && withoutLateCounts(page.Items) && c.titleUnionCacheCurrent(ctx, plan, countKey, key.gate) {
 		c.cacheMu.Lock()
 		c.browseCache.Add(pageKey, cachedBrowse{page: cloneTitleUnionPage(page), gen: countKey.stamp.catalogue})
 		c.cacheMu.Unlock()
@@ -312,7 +318,7 @@ func (c *Catalog) rememberTitleUnion(ctx context.Context, plan titleUnionPlan, c
 			c.titleUnionRanks.Add(*windowKey, window)
 		}
 	}
-	if pageKey != "" {
+	if pageKey != "" && withoutLateCounts(page.Items) {
 		c.browseCache.Add(pageKey, cachedBrowse{page: cloneTitleUnionPage(page), gen: countKey.stamp.catalogue})
 	}
 }

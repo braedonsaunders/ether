@@ -39,11 +39,14 @@ type ProviderServiceRecoveredPayload struct {
 	OutageDurationMS int64  `json:"outageDurationMs" event:"label=Outage duration;duration_ms;unit=ms;example=180000"`
 }
 
-// ProviderAuthRejectedPayload is emitted when a provider rejects credentials or an API key.
+const ProviderAuthPlan = "plan"
+
+// ProviderAuthRejectedPayload is emitted when a provider rejects account access.
 type ProviderAuthRejectedPayload struct {
 	ProviderID   string `json:"providerId" event:"label=Provider ID;example=debrid_rd"`
 	ProviderName string `json:"providerName" event:"label=Provider name;example=Real-Debrid"`
 	Kind         string `json:"kind" event:"label=Provider kind;example=realdebrid"`
+	Reason       string `json:"reason,omitempty" event:"label=Reason;example=plan"`
 	StatusCode   int    `json:"statusCode,omitempty" event:"label=Status code;example=401"`
 	Error        string `json:"error" event:"label=Error message;example=invalid API token"`
 }

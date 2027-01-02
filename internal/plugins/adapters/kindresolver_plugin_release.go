@@ -11,8 +11,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
+	"github.com/braedonsaunders/ether/internal/blobcache"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/kindstream"
 	"github.com/braedonsaunders/ether/internal/nzb"
@@ -201,6 +201,12 @@ func (r *KindResolver) pluginReleaseFiles(ctx context.Context, cand core.SourceC
 		if resp.Status < 200 || resp.Status > 299 {
 			return nil, pluginReleaseStatusError("files", rec.ID, ref.ID, resp.Status)
 		}
+		if err := r.mgr.StartReleasePreparation(rec.ID, ref.ID, resp.Body); err != nil {
+			if errors.Is(err, core.ErrPreparing) {
+				return nil, errSourceWorkStarted
+			}
+			return nil, err
+		}
 		var answer struct {
 			Files []struct {
 				Path string `json:"path"`
@@ -376,9 +382,15 @@ func (r *KindResolver) openPluginRelease(ctx context.Context, ref core.PluginRel
 	if resp.Status < 200 || resp.Status > 299 {
 		return nil, pluginReleaseStatusError("open", rec.ID, ref.ID, resp.Status)
 	}
+	if err := r.mgr.StartReleasePreparation(rec.ID, ref.ID, resp.Body); err != nil {
+		return nil, err
+	}
 	var opened openResponse
 	if err := json.Unmarshal(resp.Body, &opened); err != nil {
 		return nil, fmt.Errorf("plugin %s open %s invalid json: %w", rec.ID, ref.ID, core.ErrSourceUnavailable)
+	}
+	if blob := strings.TrimSpace(opened.BlobRef); blob != "" {
+		return r.openPluginReleaseBlob(ctx, rec.ID, blob, rel, mime)
 	}
 	if f := strings.TrimSpace(opened.File); f != "" {
 		local := r.fileSources()
@@ -407,11 +419,7 @@ func (r *KindResolver) openPluginRelease(ctx context.Context, ref core.PluginRel
 		Secret: func(sctx context.Context, name string) (string, error) {
 			return host.SecretGet(sctx, name)
 		},
-		AllowHost: func(h string) bool {
-			hctx, cancel := context.WithTimeout(allowCtx, 5*time.Second)
-			defer cancel()
-			return r.mgr.AllowNetworkHost(hctx, rec.ID, h)
-		},
+		AllowHost: r.sourceHostCheck(allowCtx, rec.ID),
 	})
 	if err != nil {
 		// The plugin's own stream URL answers 404 or 410: the plugin no
@@ -428,6 +436,31 @@ func (r *KindResolver) openPluginRelease(ctx context.Context, ref core.PluginRel
 		// small reads cap delivery below an audio bitrate. Serve them from
 		// 1 to 4 MiB windows. Video plugin streams are left as they were.
 		bs = kindstream.NewWindowedReadAhead(bs, kindstream.WindowedReadAheadMin, kindstream.WindowedReadAheadMax)
+	}
+	return kindstream.MediaSource(bs, rel.ID), nil
+}
+
+// OpenPluginReleaseFile opens one file of a source plugin's release for the
+// plugin that was offered it. It is KindBackends.OpenRelease.
+func (r *KindResolver) OpenPluginReleaseFile(ctx context.Context, consumer string, ref core.PluginReleaseRef, file string) (core.MediaSource, error) {
+	rel := core.Release{Name: pluginFileBase(file), Protocol: "direct", Target: &core.ReleaseTarget{ExactFile: file, AllowNonVideo: true}}
+	return r.openPluginRelease(withPluginReleaseConsumer(ctx, consumer), ref, rel, "application/octet-stream")
+}
+
+// openPluginReleaseBlob opens a file the source plugin saved in its own
+// library cache. A blob no library of that plugin holds was evicted or never
+// its own: the release is refused, as a files route's 404 is.
+func (r *KindResolver) openPluginReleaseBlob(ctx context.Context, pluginID, blob string, rel core.Release, mime string) (core.MediaSource, error) {
+	var ns *blobcache.Namespace
+	if r.blobs != nil {
+		ns = r.blobs.NamespaceForPluginBlob(pluginID, blob)
+	}
+	if ns == nil {
+		return nil, fmt.Errorf("plugin %s has no cached file %s: %w: %w", pluginID, blob, core.ErrSourceUnavailable, kindstream.ErrPluginAnswer)
+	}
+	bs, err := kindstream.Open(ctx, core.PlayableSource{Pattern: kindstream.PatternDownload, BlobRef: blob, MIME: mime}, kindstream.Deps{Cache: ns})
+	if err != nil {
+		return nil, err
 	}
 	return kindstream.MediaSource(bs, rel.ID), nil
 }

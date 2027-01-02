@@ -110,6 +110,7 @@ type issuedStream struct {
 	codec     string
 	title     string
 	partial   bool
+	role      string // of an audio track: main, commentary, description
 	channels  int
 	selected  bool
 	external  bool
@@ -240,6 +241,22 @@ func (p *playIdentities) pinned(k playIdentityKey, live bool, now time.Time) pin
 	}
 	e.at = now
 	return pinnedVariants{variants: cloneVariants(e.variants), resolved: e.resolved, configured: e.configured, frozen: e.frozen, selected: e.selected, admittedRelease: e.admittedRelease, lastMedia: e.lastMedia, lastRelease: e.lastRelease, autoAligned: e.autoAligned}
+}
+
+// issued returns the list this client was given. Unlike pinned it is no render: the
+// copy that plays stays known, so the next read of its Part finds it again.
+func (p *playIdentities) issued(k playIdentityKey, now time.Time) []frontend.ReleaseVariant {
+	if p == nil || !k.valid() {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.m[k]
+	if e == nil || !e.frozen && now.Sub(e.at) > playIdentityTTL {
+		return nil
+	}
+	e.at = now
+	return cloneVariants(e.variants)
 }
 
 func (p *playIdentities) admittedPlayID(k playIdentityKey) string {
@@ -469,9 +486,10 @@ func (e *playIdentity) mediaLocked(id int64) *issuedMedia {
 	return im
 }
 
-// Real track IDs keep their language. A full subtitle and a partial
-// subtitle are different choices even when their language and codec match.
-func streamAliasCompatible(old issuedStream, current model.Stream, language string, estimated bool) bool {
+// Real track IDs keep their language and role: a commentary is another choice than
+// the main track. A full subtitle and a partial subtitle are different choices even
+// when their language and codec match.
+func streamAliasCompatible(old issuedStream, current model.Stream, language, role string, estimated bool) bool {
 	if old.typ != current.StreamType || old.external != isExternalStream(current) {
 		return false
 	}
@@ -481,7 +499,7 @@ func streamAliasCompatible(old issuedStream, current model.Stream, language stri
 	if old.estimated || (old.typ != 2 && old.typ != 3) {
 		return true
 	}
-	return !estimated && (old.lang == language || sameLanguage(old.lang, language))
+	return !estimated && old.role == role && (old.lang == language || sameLanguage(old.lang, language))
 }
 
 func partialSubtitleRow(st model.Stream) bool {
@@ -509,6 +527,12 @@ func (p *playIdentities) issueStreams(k playIdentityKey, mediaID int64, out []mo
 		}
 		return out[i].LanguageCode
 	}
+	role := func(i int) string {
+		if pos := src[i]; out[i].StreamType == 2 && pos >= 0 && pos < len(info.Streams) {
+			return frontend.AudioTrackRole(info.Streams[pos])
+		}
+		return ""
+	}
 	issued := make(map[int64]int, len(im.streams))
 	for i, is := range im.streams {
 		issued[is.id] = i
@@ -531,7 +555,7 @@ func (p *playIdentities) issueStreams(k playIdentityKey, mediaID int64, out []mo
 		if !ok || a == 0 || used[a] {
 			continue
 		}
-		if j, ok := issued[a]; ok && !streamAliasCompatible(im.streams[j], out[i], language(i), info.Estimated) {
+		if j, ok := issued[a]; ok && !streamAliasCompatible(im.streams[j], out[i], language(i), role(i), info.Estimated) {
 			continue
 		}
 		if j, owned := owner[a]; owned && j != i {
@@ -563,7 +587,7 @@ func (p *playIdentities) issueStreams(k playIdentityKey, mediaID int64, out []mo
 		for i := range out {
 			lang := language(i)
 			if final[i] != 0 || natural[i] == 0 ||
-				!streamAliasCompatible(is, out[i], lang, info.Estimated) {
+				!streamAliasCompatible(is, out[i], lang, role(i), info.Estimated) {
 				continue
 			}
 			score := 1
@@ -611,7 +635,7 @@ func (p *playIdentities) issueStreams(k playIdentityKey, mediaID int64, out []mo
 			delete(im.remap, final[i])
 		}
 		out[i].ID = final[i]
-		rec := issuedStream{id: final[i], typ: out[i].StreamType, lang: language(i), codec: out[i].Codec,
+		rec := issuedStream{id: final[i], typ: out[i].StreamType, lang: language(i), role: role(i), codec: out[i].Codec,
 			title: out[i].Title, partial: out[i].StreamType == 3 && partialSubtitleRow(out[i]),
 			channels: out[i].Channels, selected: streamSelected(out[i]), external: isExternalStream(out[i]),
 			estimated: info.Estimated}
@@ -703,11 +727,11 @@ func (p *playIdentities) issuedSelected(k playIdentityKey, wireID int64, now tim
 	return false
 }
 
-// listedSubtitles reports whether a stream list issued to this client for k
-// carried any subtitle row. A client that only held the pre-playback
-// estimate (no subtitle tracks) never had a list to pick None from.
-func (p *playIdentities) listedSubtitles(k playIdentityKey, now time.Time) bool {
-	if p == nil || !k.valid() {
+// emptySubtitleMenu requires evidence of a list sent to this player.
+// Lost or expired history cannot rule out a real Off. A subtitle attached
+// after the list was sent also gives the viewer something to turn off.
+func (p *playIdentities) emptySubtitleMenu(k playIdentityKey, now time.Time) bool {
+	if p == nil || !k.valid() || k.clientID == "" {
 		return false
 	}
 	p.mu.Lock()
@@ -716,14 +740,19 @@ func (p *playIdentities) listedSubtitles(k playIdentityKey, now time.Time) bool 
 	if e == nil || (!e.frozen && e.admitting == 0 && now.Sub(e.at) > playIdentityTTL) {
 		return false
 	}
+	listed := false
 	for _, im := range e.media {
+		if im.subtitle != nil {
+			return false
+		}
 		for _, is := range im.streams {
 			if is.typ == 3 {
-				return true
+				return false
 			}
+			listed = true
 		}
 	}
-	return false
+	return listed
 }
 
 // shownSubtitles returns the subtitle each Media's latest stream list for k

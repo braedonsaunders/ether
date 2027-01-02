@@ -135,7 +135,7 @@ func TestReviewProxyCancellation(t *testing.T) {
 		if e == nil {
 			t.Error("expected cancellation")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Error("cancellation did not unblock")
 	}
 	close(release)

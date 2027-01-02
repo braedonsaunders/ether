@@ -136,7 +136,13 @@ func TestWideCardURLsAndCleanBackdropOptOut(t *testing.T) {
 		out: solidWideCardJPEG(t, 160, 90, color.RGBA{R: 12, G: 210, B: 245, A: 255}),
 		ct:  "image/jpeg",
 	}
-	f.srv.setDiscovery(&frontend.DiscoveryFeatures{Overlays: overlays})
+	f.srv.setDiscovery(&frontend.DiscoveryFeatures{
+		Overlays: overlays,
+		SelectArtworkFn: func(_ context.Context, _ *core.User, t *core.Title, _ string) frontend.DiscoveryArtworkSelection {
+			return frontend.DiscoveryArtworkSelection{Title: t, WideCardVersion: "a1", WideArtVersion: "b2"}
+		},
+	})
+	const wantDesign = wideDesignParam + "=a1"
 
 	wideRow := core.Hub{ID: "row.wide", Title: "Wide Showcase", Type: core.TypeMovie, Items: []core.Title{fjord}, Promoted: true}
 	cleanRow := core.Hub{ID: "row.clean", Title: "Clean Showcase", Type: core.TypeMovie, Items: []core.Title{alpine}, Promoted: true}
@@ -178,8 +184,9 @@ func TestWideCardURLsAndCleanBackdropOptOut(t *testing.T) {
 			{"coverPoster", imageURL(item, "coverPoster")},
 			{"background", imageURL(item, "background")},
 		} {
-			if !strings.Contains(field.val, wantParam) {
-				t.Fatalf("%s: %s=%q, want %s", label, field.name, field.val, wantParam)
+			if !strings.Contains(field.val, wantParam) || !strings.Contains(field.val, wantDesign) ||
+				!strings.Contains(field.val, wideArtParam+"=b2") {
+				t.Fatalf("%s: %s=%q, want %s and %s", label, field.name, field.val, wantParam, wantDesign)
 			}
 		}
 	}
@@ -193,8 +200,9 @@ func TestWideCardURLsAndCleanBackdropOptOut(t *testing.T) {
 			{"art", item.Art},
 			{"background", imageURL(item, "background")},
 		} {
-			if !strings.Contains(field.val, wantParam) {
-				t.Fatalf("%s: %s=%q, want %s", label, field.name, field.val, wantParam)
+			if !strings.Contains(field.val, wantParam) || strings.Contains(field.val, wideDesignParam) ||
+				!strings.Contains(field.val, wideArtParam+"=b2") {
+				t.Fatalf("%s: %s=%q, want %s without the design for rows", label, field.name, field.val, wantParam)
 			}
 		}
 		for _, field := range []struct {

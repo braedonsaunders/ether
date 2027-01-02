@@ -235,14 +235,14 @@ func (m *streamyfinFixture) Search(ctx context.Context, q core.SearchRequest) ([
 
 func (m *streamyfinFixture) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) {
 	if r.ID == "uhd" {
-		return m.uhd, nil
+		return []byte("copy-uhd"), nil
 	}
 	return m.operabilityMedia.FetchNZB(ctx, r)
 }
 
 func (m *streamyfinFixture) Open(ctx context.Context, id string, nzb []byte) (core.MediaSource, error) {
 	if id == "uhd" {
-		return &operabilitySource{id: id, body: nzb}, nil
+		return &operabilitySource{id: id, body: m.uhd}, nil
 	}
 	return m.operabilityMedia.Open(ctx, id, nzb)
 }

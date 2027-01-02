@@ -395,12 +395,9 @@ func TestOpenAddWhenLastPersonLeaves(t *testing.T) {
 	}
 }
 
-// That a title was held outlives the copy, also for one bound before this was
-// recorded.
+// That a title was held outlives the copy.
 func TestEverHeld(t *testing.T) {
-	db := must(openOlder(t.Context(), everHeldStep-1))
-	t.Cleanup(func() { db.Close() })
-	s := fixedStore(db)
+	s, db, _ := newTestStore(t)
 	ctx := t.Context()
 	h := must(s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: hashA}))
 	bind := func(n int) Keep {
@@ -408,8 +405,6 @@ func TestEverHeld(t *testing.T) {
 		check(t, s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: 1, HoldID: h.ID, BoundBy: BoundByMatch, FilePath: "f"}))
 		return k
 	}
-	before := bind(1)
-	check(t, migrateKeep(t, db, everHeldStep)) // the indexes are still to come
 	never, after := keptEpisode(t, s, 1, 2), bind(3)
 	var written bool
 	check(t, db.QueryRowContext(ctx, `SELECT ever_held=1 FROM keep_bindings WHERE keep_id=?`, after.ID).Scan(&written))
@@ -420,7 +415,7 @@ func TestEverHeld(t *testing.T) {
 		name string
 		k    Keep
 		held bool
-	}{{"bound before", before, true}, {"never bound", never, false}, {"bound after", after, true}} {
+	}{{"never bound", never, false}, {"bound", after, true}} {
 		for _, step := range []string{"now", "unbound"} {
 			var held bool
 			check(t, db.QueryRowContext(ctx, `SELECT hold_id IS NOT NULL OR ever_held=1 FROM keep_bindings WHERE keep_id=?`, tc.k.ID).Scan(&held))
@@ -430,64 +425,6 @@ func TestEverHeld(t *testing.T) {
 			check(t, s.Unbind(ctx, must(s.Bindings(ctx, tc.k.ID))[0]))
 		}
 	}
-}
-
-// The column is there, and counts as there, before the server listens; the
-// indexes are built after it.
-func TestShowSteps(t *testing.T) {
-	seen := 0
-	for _, m := range store.MigrationScripts(map[string]int{"keep": everHeldStep - 1}) {
-		switch {
-		case m.Component != "keep":
-		case m.Version == everHeldStep:
-			seen++
-			if m.IndexOnly || m.PostgresDeferred || len(m.Statements) != 1 || len(m.Postgres) != 1 {
-				t.Errorf("%+v", m)
-			}
-		case m.Version == showReasonsStep:
-			seen++
-			if !m.IndexOnly || len(m.Postgres) != 0 {
-				t.Errorf("%+v", m)
-			}
-		}
-	}
-	if seen != 2 {
-		t.Fatalf("%d of the two steps", seen)
-	}
-}
-
-// Until the index of the shows' reasons is built nothing asks for them: it
-// would take reading everybody's.
-func TestAttentionBeforeShowIndex(t *testing.T) {
-	s, db, _ := newTestStore(t)
-	ctx := t.Context()
-	k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
-	must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Status: JobFailed, Outcome: JobExhausted}))
-	must(db.ExecContext(ctx, `UPDATE schema_migrations SET component='pending' WHERE component='keep' AND version=?`, showReasonsStep))
-	st := *s
-	asked := 0
-	st.db = countRows{s.db, anyShowEpisodeSQL, &asked}
-	if got := must(st.attentionPlaces(ctx, 0, 0, 10)); len(got) != 1 || asked != 0 {
-		t.Fatalf("%d places, asked %d times", len(got), asked)
-	}
-	must(db.ExecContext(ctx, `UPDATE schema_migrations SET component='keep' WHERE component='pending'`))
-	if must(st.attentionPlaces(ctx, 0, 0, 10)); asked != 1 {
-		t.Fatalf("asked %d times once it is built", asked)
-	}
-}
-
-// countRows counts how often query is asked for its one row.
-type countRows struct {
-	querier
-	query string
-	n     *int
-}
-
-func (q countRows) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
-	if query == q.query {
-		*q.n++
-	}
-	return q.querier.QueryRowContext(ctx, query, args...)
 }
 
 // On the attention list a show is one entry, in the place of its own keep,

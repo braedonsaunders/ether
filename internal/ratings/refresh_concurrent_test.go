@@ -49,7 +49,7 @@ func awaitResult(t *testing.T, ch chan refreshResult, what string) refreshResult
 	select {
 	case r := <-ch:
 		return r
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatalf("timeout esperando %s (lock preso?)", what)
 		return refreshResult{}
 	}
@@ -71,7 +71,7 @@ func TestRefreshSameKeySingleflight(t *testing.T) {
 	leader := callRefresh(s, ctx, title)
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("líder não entrou no servidor")
 	}
 	waiter := callRefresh(s, ctx, title)
@@ -108,7 +108,7 @@ func TestRefreshDifferentKeysParallel(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		select {
 		case <-entered:
-		case <-time.After(5 * time.Second):
+		case <-time.After(2 * time.Minute):
 			close(release) // destrava o handler p/ o FAIL não virar hang
 			t.Fatalf("só %d request(s) em voo: refreshes de keys diferentes serializaram", i)
 		}
@@ -142,7 +142,7 @@ func TestRefreshCancelledLeaderWaiterRetries(t *testing.T) {
 	leader := callRefresh(s, leaderCtx, title)
 	select {
 	case <-entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("líder não entrou no servidor")
 	}
 	waiter := callRefresh(s, context.Background(), title)

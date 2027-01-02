@@ -90,6 +90,7 @@ func (s *Service) Rundown(ctx context.Context, id string, viewer int64) ([]Progr
 			if !s.allowed(ctx, &u, c, nil) {
 				return nil, core.ErrNotFound
 			}
+			s.awaitPersonal(ctx, &u, []Channel{c}, personalGuideWait)
 			ps, err := s.personalProgrammes(ctx, c, &u, s.o.Now(), s.o.Now().Add(48*time.Hour))
 			if err != nil {
 				return nil, err
@@ -106,19 +107,6 @@ func (s *Service) Rundown(ctx context.Context, id string, viewer int64) ([]Progr
 	return nil, core.ErrNotFound
 }
 
-func (s *Service) LineupChangedFor(u *core.User) time.Time {
-	base := s.LineupChanged()
-	if u == nil {
-		return base
-	}
-	s.personalMu.Lock()
-	defer s.personalMu.Unlock()
-	if at := s.personalLineup[u.ID]; at.After(base) {
-		return at
-	}
-	return base
-}
-
 func (s *Service) viewerGuide(ctx context.Context, c Channel, from, until time.Time) []Programme {
 	if c.Personal == nil {
 		return s.virtualProgrammes(c, from, until, "guide")
@@ -128,7 +116,7 @@ func (s *Service) viewerGuide(ctx context.Context, c Channel, from, until time.T
 
 // ChannelForViewer resolves channel identity for metadata after guide filtering.
 func (s *Service) ChannelForViewer(ctx context.Context, u *core.User, id string) (Channel, error) {
-	c, err := s.Channel(ctx, id)
+	c, err := s.viewerSlot(ctx, u, id)
 	if err != nil {
 		return c, err
 	}

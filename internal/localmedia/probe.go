@@ -353,6 +353,10 @@ func (s *Service) ArrPlaybackFacts(ctx context.Context, rel core.Release) (core.
 		return core.MediaInfo{}, false
 	}
 	info := probe.ClientMediaInfo(file.Size)
+	if info.UnknownDolbyVision() {
+		// This play reads the file for it, like any other local file.
+		return core.MediaInfo{}, false
+	}
 	info.UnmappedEpisodeTimeline = len(file.Episodes) > 1
 	return info, true
 }

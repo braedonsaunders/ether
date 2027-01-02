@@ -52,7 +52,7 @@ func (i *instance) filterLiveChannels(r *http.Request, v *frontend.Viewer, cs []
 		ids = append(ids, c.ID)
 	}
 	now := i.currentTime()
-	ps, err := i.host.LiveTV.Guide(r.Context(), v, frontend.LiveGuideQuery{Channels: ids, From: now, Until: now.Add(2 * time.Hour)})
+	ps, err := i.host.LiveTV.Guide(frontend.WithGuideInTime(r.Context()), v, frontend.LiveGuideQuery{Channels: ids, From: now, Until: now.Add(2 * time.Hour)})
 	if err != nil {
 		return nil, err
 	}

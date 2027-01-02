@@ -15,6 +15,7 @@ type VersionScope struct {
 	Device   core.Device
 	Protocol Protocol
 	Caps     core.ClientCaps
+	Playback bool // Permit a missed listing to use the published Part on Play.
 }
 
 // MaxVersionHandleLength fits the longest version token, including a
@@ -106,6 +107,13 @@ type EditionBatch interface {
 // version projection. Playback still verifies authorization and eligibility.
 type ProjectedVersionHandles interface {
 	IssueProjectedVersions(context.Context, VersionScope, RatingKey, []string) (map[string]string, error)
+}
+
+// VersionMenuPreview prepares the caps used to rank a catalogue menu and
+// checks viewer and title access when signing that projection.
+type VersionMenuPreview interface {
+	ProjectedVersionHandles
+	VersionMenuCaps(VersionScope) ClientCaps
 }
 
 // VersionHandleBatch is an optional bounded batch capability. It validates the
@@ -203,6 +211,10 @@ type ListedVersionPrefixResolver interface {
 // live playback session's replacement release.
 type OfflineVersionHandles interface {
 	ResolveOfflineVersion(context.Context, VersionScope, core.RatingKey, string) (VersionTarget, error)
+	// OfflineReceiptSelector authenticates an issued or listed handle for
+	// comparison with an existing receipt. It does not check current offers
+	// and must never select the source for a new grant.
+	OfflineReceiptSelector(context.Context, VersionScope, core.RatingKey, string) (string, error)
 }
 
 // VersionDeliveryChecker tests a version's cached facts against the surface's

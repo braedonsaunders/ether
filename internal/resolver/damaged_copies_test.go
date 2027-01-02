@@ -48,6 +48,19 @@ func (h *copyHealth) Check(ctx context.Context, nzb []byte) (bool, error) {
 	// The real check runs its steps in contexts of their own.
 	step, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// It is slow, not silent: it answers all the time.
+	tick := time.NewTicker(300 * time.Millisecond)
+	defer tick.Stop()
+	go func() {
+		for {
+			select {
+			case <-tick.C:
+				core.NoteProviderAnswer(ctx)
+			case <-step.Done():
+				return
+			}
+		}
+	}()
 	select {
 	case <-time.After(state.after):
 		return state.err == nil, state.err
@@ -261,4 +274,65 @@ func TestSlowCopyStaysAheadOfLowerQuality(t *testing.T) {
 			time.Sleep(time.Second)
 		}
 	})
+}
+
+// A preparation checks one copy at a time. Once a viewer's Play has joined it,
+// the copies that are left share the places of any other Play. Every download
+// counts, also those from before.
+func TestJoinedPreparationSharesPlaces(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		page  bool // started for a title's page instead of a play queue
+		bad   int
+		each  time.Duration
+		join  time.Duration
+		least int // checks at once
+		most  int
+		took  time.Duration
+	}{
+		{"nobody joins", false, 12, 1500 * time.Millisecond, 0, 1, 1, 18 * time.Second},
+		{"queue", false, 12, 1500 * time.Millisecond, 2 * time.Second, 3, 3, 11 * time.Second},
+		{"page", true, 12, 1500 * time.Millisecond, 2 * time.Second, 3, 3, 11 * time.Second},
+		{"many before", false, 20, 500 * time.Millisecond, 4 * time.Second, 2, 3, 9500 * time.Millisecond},
+	} {
+		for _, reposts := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s,reposts=%v", c.name, reposts), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					h := &copyHealth{copies: damagedCopies(c.bad, func(int) copyState {
+						return copyState{after: c.each, err: core.ErrArticleMissing}
+					})}
+					s := New(&fakeIndexer{releases: manyCopies(130, reposts)}, h, nil, testCfg(), Options{HealthTTL: -1})
+					defer s.Close()
+					purpose := core.IndexerPurposePlayback
+					if c.page {
+						purpose = core.IndexerPurposeWarmup
+					}
+					ctx, play := core.WithExplicitPlayLatch(core.WithIndexerPurpose(t.Context(), purpose))
+					promote := func() {}
+					if c.page {
+						ctx, promote = core.WithSpeculative(ctx)
+					}
+					ctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+					defer cancel()
+					ctx, _ = core.WithAudioSearch(ctx, nil)
+					if c.join > 0 {
+						time.AfterFunc(c.join, func() { play(); promote() })
+					}
+					start := time.Now()
+					res, err := s.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()})
+					took := time.Since(start)
+					synctest.Wait()
+					h.mu.Lock()
+					defer h.mu.Unlock()
+					t.Logf("%s after %s with %d checks, %d at once, %d late", played(res), took, len(h.checked), h.most, h.late)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if h.most < c.least || h.most > c.most || h.late > 1 || took > c.took {
+						t.Fatalf("%d checks at once, %d after %d downloads, %s; want %d to %d, 1 and %s", h.most, h.late, core.SharedPlayDownloads, took, c.least, c.most, c.took)
+					}
+				})
+			})
+		}
+	}
 }

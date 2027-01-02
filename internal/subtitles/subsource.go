@@ -281,7 +281,7 @@ func subsourceRateLimitReset(h http.Header, body []byte, now time.Time) (time.Ti
 		}
 		if secs, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(secs) && !math.IsInf(secs, 0) {
 			if secs > 1_000_000_000 {
-				return time.Unix(int64(secs), 0).UTC(), true
+				return retryafter.Epoch(int64(secs)).UTC(), true
 			}
 			if secs >= 0 {
 				d := time.Duration(math.Ceil(secs)) * time.Second

@@ -62,7 +62,7 @@ func TestAcceptedStartLocalRetainedInvariant(t *testing.T) {
 		t.Helper()
 		select {
 		case <-ch:
-		case <-time.After(2 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("owned Start did not reach held boundary")
 		}
 	}

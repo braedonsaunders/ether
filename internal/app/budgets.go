@@ -119,8 +119,18 @@ func (a *App) runBudgets(ctx context.Context) {
 	for {
 		nodes, err := a.cluster.Nodes(ctx)
 		if err == nil {
+			// Release selection and server admission need the same pool even
+			// when budget weights have not changed.
+			self := a.cluster.Self()
+			roles := self.Caps.Roles
+			if !roles.FullServer() && (roles.Has(config.RoleSource) || roles.Has(config.RoleServer)) {
+				a.clusterVideo.Store(slices.ContainsFunc(nodes, func(n cluster.Node) bool {
+					return n.Live && n.InternalAddress != "" && n.Caps.VideoTranscoding != "off" &&
+						n.Caps.Roles.Validate() == nil && a.privateEligibleNode(n, self.ID, config.RoleTranscode) == nil
+				}))
+			}
 			a.noteEgress(nodes, &lastEgress)
-			m := liveBudgetMembers(nodes, a.cluster.Self())
+			m := liveBudgetMembers(nodes, self)
 			if key := m.key(); key != last {
 				last = key
 				a.log.Info("cluster: dividing account-wide budgets",
@@ -130,6 +140,8 @@ func (a *App) runBudgets(ctx context.Context) {
 				a.applyBudgets(m)
 			}
 		} else if ctx.Err() == nil {
+			// A failed read says nothing about the last known workers.
+			// Placement checks actual availability before starting a conversion.
 			a.log.Debug("cluster: read members for budgets", "err", err)
 		}
 		select {

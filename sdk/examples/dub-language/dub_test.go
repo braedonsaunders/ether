@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"testing"
 	"time"
 
@@ -16,24 +15,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/sdk/examples/internal/exampletest"
 )
-
-func files(t *testing.T) (plugins.Manifest, []byte, []byte) {
-	t.Helper()
-	raw, e := os.ReadFile("manifest.json")
-	if e != nil {
-		t.Fatal(e)
-	}
-	m, e := plugins.ParseManifest(raw)
-	if e != nil {
-		t.Fatal(e)
-	}
-	js, e := os.ReadFile("dist/plugin.js")
-	if e != nil {
-		t.Fatal(e)
-	}
-	return m, raw, js
-}
 
 // TestHostedRanking500 ranks a full 500-release batch through the hosted
 // runtime under the production budgets (2 ms per candidate, 50 ms per
@@ -44,10 +27,10 @@ func files(t *testing.T) (plugins.Manifest, []byte, []byte) {
 // still fails here. Facts carry real release names and the languages
 // Ether's parser reads from them, so the batch is as heavy as production.
 func TestHostedRanking500(t *testing.T) {
-	m, _, js := files(t)
+	pkg := exampletest.Pack(t, ".")
 	eng := wasm.NewEngine(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer eng.Close()
-	rt, err := plugins.HostedRuntimeFactory(eng)(plugins.Installed{ID: m.ID, Manifest: m, Files: func(p string) ([]byte, bool) { return js, p == "dist/plugin.js" }})
+	rt, err := plugins.HostedRuntimeFactory(eng)(exampletest.Installed(pkg, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +68,8 @@ func TestHostedRanking500(t *testing.T) {
 	}
 }
 func TestStudioReplayChangesPick(t *testing.T) {
-	_, raw, js := files(t)
+	pkg := exampletest.Pack(t, ".")
+	entry := pkg.Manifest.Ether.Runtime.Entry
 	db := store.OpenTest(t)
 	eng := wasm.NewEngine(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer eng.Close()
@@ -97,7 +81,7 @@ func TestStudioReplayChangesPick(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rep, err := runner.Replay(context.Background(), studio.ReplayRequest{DevInstance: &studio.DevInstance{Manifest: raw, Files: map[string]string{"dist/plugin.js": string(js)}}, Kind: studio.ReplayRanking, Params: studio.ReplayParams{StepKey: "dub_language", Config: json.RawMessage(`{"value":["fr"]}`)}})
+	rep, err := runner.Replay(context.Background(), studio.ReplayRequest{DevInstance: &studio.DevInstance{Manifest: pkg.ManifestRaw, Files: map[string]string{entry: string(pkg.Files[entry])}}, Kind: studio.ReplayRanking, Params: studio.ReplayParams{StepKey: "dub_language", Config: json.RawMessage(`{"value":["fr"]}`)}})
 	if err != nil {
 		t.Fatal(err)
 	}

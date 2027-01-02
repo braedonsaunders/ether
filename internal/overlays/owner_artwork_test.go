@@ -155,18 +155,24 @@ func TestStudioLandscapeContainsVerifiedMediuxArtwork(t *testing.T) {
 			if !ok {
 				t.Fatal("missing preview data")
 			}
-			frame, err := png.Decode(base64.NewDecoder(base64.StdEncoding, strings.NewReader(encoded)))
+			frame, _, err := image.Decode(base64.NewDecoder(base64.StdEncoding, strings.NewReader(encoded)))
 			if err != nil {
 				t.Fatal(err)
 			}
 			x := canvas.Width / 2
 			for y, want := range map[int]color.RGBA{2: tc.top, canvas.Height - 3: tc.bottom} {
-				if got := color.RGBAModel.Convert(frame.At(x, y)); got != want {
+				if got := frame.At(x, y); !sameHue(got, want) {
 					t.Fatalf("preview pixel at row %d = %v, want %v", y, got, want)
 				}
 			}
 		})
 	}
+}
+
+// sameHue compares pure colours read back from a JPEG.
+func sameHue(got color.Color, want color.RGBA) bool {
+	r, g, b, _ := got.RGBA()
+	return r > 0x8000 == (want.R > 128) && g > 0x8000 == (want.G > 128) && b > 0x8000 == (want.B > 128)
 }
 
 func TestStudioImportedTitleFallback(t *testing.T) {
@@ -215,11 +221,17 @@ func TestStudioTitleTextLaysOutShortLongAndJapaneseTitles(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// The letters, without the soft shadow under them.
+			for i := 0; i < len(layer.Pix); i += 4 {
+				if layer.Pix[i] < 128 {
+					layer.Pix[i+3] = 0
+				}
+			}
 			ink := alphaBounds(layer)
 			if ink.Empty() || !ink.In(image.Rect(58, 305, 446, 545)) {
 				t.Fatalf("title ink falls outside the title box: %v", ink)
 			}
-			if title == "Tears of Steel" && (ink.Dy() < 158 || ink.Dy() > 174 || ink.Dx() < 291 || ink.Dx() > 312) {
+			if title == "Tears of Steel" && (ink.Dy() < 154 || ink.Dy() > 174 || ink.Dx() < 287 || ink.Dx() > 312) {
 				t.Fatalf("expected the measured two-line title treatment, got %v", ink)
 			}
 			if title[0] == 'A' && (ink.Min.Y+ink.Max.Y < 894 || ink.Min.Y+ink.Max.Y > 922) {

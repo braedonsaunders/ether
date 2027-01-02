@@ -23,7 +23,7 @@ const maxCatalogBrowseOffset = 4000
 func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 	v, token, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if i.host.Experience == nil {
@@ -409,7 +409,7 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 func (i *instance) childItems(w http.ResponseWriter, r *http.Request) {
 	v, token, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if i.host.Experience == nil {
@@ -476,7 +476,13 @@ func (i *instance) childItems(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 		return
 	}
-	page, err := i.host.Experience.Children(r.Context(), v, device(r), key, query)
+	// Silo cannot refresh an unfinished season. Give the existing shared
+	// publication a longer wait, still bounded by this request.
+	ctx := r.Context()
+	if query.Season != nil && key.Kind() == frontend.KindShow && !key.IsPluginKey() {
+		ctx = frontend.WithColdPublicationWait(ctx, 6*time.Second)
+	}
+	page, err := i.host.Experience.Children(ctx, v, device(r), key, query)
 	if err != nil {
 		http.Error(w, "Unavailable", 503)
 		return
@@ -540,6 +546,8 @@ func (i *instance) childItems(w http.ResponseWriter, r *http.Request) {
 			watched, unplayed, progressing := 0, 1, 0
 			if played {
 				watched, unplayed = 1, 0
+			} else if t.AwaitingEpisodeRelease {
+				unplayed = 0 // nobody can have played it yet
 			}
 			if inProgress {
 				progressing = 1

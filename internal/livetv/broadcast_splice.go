@@ -28,6 +28,12 @@ const (
 	spliceRecovered   = time.Second
 	spliceRetryAfter  = 2 * time.Second
 	splicePoll        = 40 * time.Millisecond
+	// pictureAwayLeave is when a source that sends only sound is left for another.
+	pictureAwayLeave = 5 * time.Second
+	// pictureAwayAgain is it for the one it was left for, until that one has itself
+	// shown pictures for as long. Two sources that both send few of them are not
+	// opened in turn every few seconds.
+	pictureAwayAgain = time.Minute
 )
 
 type pumped struct {
@@ -80,8 +86,47 @@ type starving interface {
 	StarvingErrors() (time.Duration, bool)
 }
 
+// pictureAway is how long the provider has been sending sound without a picture.
+func pictureAway(dec transcode.Decoder) time.Duration {
+	if source, ok := dec.(interface{ PictureAway() time.Duration }); ok {
+		return source.PictureAway()
+	}
+	return 0
+}
+
+// awayLeave is how long the picture may be away before the source is left.
+func (d *providerBroadcastDecoder) awayLeave() time.Duration {
+	d.planner.mu.Lock()
+	defer d.planner.mu.Unlock()
+	if d.planner.leftAway && time.Duration(d.aired.Load())*d.frame < pictureAwayAgain {
+		return pictureAwayAgain
+	}
+	return pictureAwayLeave
+}
+
+// pictureLeft reports that the picture has been away for long enough and that there is
+// another source to go to. Without one it is waited for, and the sound goes on.
+func (d *providerBroadcastDecoder) pictureLeft() bool {
+	away := pictureAway(d.currentDecoder())
+	if away == 0 {
+		d.stayedAway = false
+	} else if away >= d.awayLeave() && !d.stayedAway {
+		// Give each input a turn, then keep the sound instead of cycling.
+		candidates := d.planner.s.orderedSourceCandidates(d.planner.current(), d.sourceID)
+		d.planner.mu.Lock()
+		defer d.planner.mu.Unlock()
+		for _, src := range candidates {
+			if !d.planner.awayTried[src.ID] {
+				return true
+			}
+		}
+		d.stayedAway = true
+	}
+	return false
+}
+
 type slowLiveVideoRetrier interface {
-	RetrySlowLiveVideo() (requested, hardwareTrial bool)
+	RetrySlowLiveVideo() bool // asks for another decoder
 }
 
 // pull is the next picture of the current decoder, splicing a live-edge
@@ -107,13 +152,13 @@ func (d *providerBroadcastDecoder) pull(ctx context.Context) (transcode.RawFrame
 		if !failed && d.cand == nil {
 			if epoch := d.slowVideo.Swap(0); epoch == d.decodeEpoch.Load()+1 {
 				if source, ok := d.cur.dec.(slowLiveVideoRetrier); ok {
-					d.slowPending, d.hardwareTrial = source.RetrySlowLiveVideo()
+					d.slowPending = source.RetrySlowLiveVideo()
 				}
 			}
 			if d.slowPending && (d.slowAttempts == 0 || time.Since(d.lastCandidate) >= spliceRetryAfter) {
 				d.lastCandidate = time.Now()
 				d.slowAttempts++
-				d.slowPending = !d.hardwareTrial && d.slowAttempts < 2
+				d.slowPending = d.slowAttempts < 2
 				open := d.reopen
 				if d.reopenSlow != nil {
 					open = func() (transcode.Decoder, error) { return d.reopenSlow(d.lastDecodedPTS) }
@@ -148,6 +193,10 @@ func (d *providerBroadcastDecoder) pull(ctx context.Context) (transcode.RawFrame
 			return transcode.RawFrame{}, d.life.Err()
 		case r := <-d.cur.ch:
 			if r.err == nil {
+				if !failed && d.pictureLeft() { // sound goes on without a picture
+					r.frame.ReleaseVideo()
+					return transcode.RawFrame{}, errPictureAway
+				}
 				return r.frame, nil
 			}
 			if !errors.Is(r.err, transcode.ErrInputChanged) {
@@ -156,6 +205,7 @@ func (d *providerBroadcastDecoder) pull(ctx context.Context) (transcode.RawFrame
 			// Even an early change belongs to this splice, not to a new
 			// planner attempt. Keep the output clock and source grant alive.
 			failed = true
+			d.pictureBack = errors.As(r.err, &d.backAt)
 			d.cur.ch = nil
 			if d.cand != nil && d.cand.forSlowVideo && d.cand.held != nil && d.replayed(d.cand.held.frame) {
 				d.cand.held.frame.ReleaseVideo()
@@ -190,6 +240,9 @@ func (d *providerBroadcastDecoder) pull(ctx context.Context) (transcode.RawFrame
 			}
 		case <-tick.C:
 		}
+		if !failed && d.pictureLeft() {
+			return transcode.RawFrame{}, errPictureAway
+		}
 		var starved time.Duration
 		var errored bool
 		if source, ok := d.currentDecoder().(starving); ok {
@@ -206,7 +259,11 @@ func (d *providerBroadcastDecoder) pull(ctx context.Context) (transcode.RawFrame
 			return d.switchPump(failed, starved), nil
 		case d.cand == nil && (failed || starved >= open) && time.Since(d.lastCandidate) >= spliceRetryAfter:
 			d.lastCandidate = time.Now()
-			if dec, err := d.reopen(); err == nil {
+			open := d.reopen
+			if d.pictureBack && d.reopenBack != nil {
+				open = func() (transcode.Decoder, error) { return d.reopenBack(d.backAt.At) }
+			}
+			if dec, err := open(); err == nil {
 				d.cand = startPump(d.life, dec)
 			} else if failed {
 				return transcode.RawFrame{}, err
@@ -223,10 +280,11 @@ func (d *providerBroadcastDecoder) switchPump(failed bool, starved time.Duration
 	reason := "stream change"
 	if d.cand.forSlowVideo && !failed {
 		reason = "decoder could not keep up with live video"
-		if d.hardwareTrial {
-			reason = "CPU could not keep up with live video"
-		}
 	}
+	if failed && d.pictureBack {
+		reason = "the picture was away"
+	}
+	d.pictureBack = false
 	frame := d.cand.held.frame
 	d.cand.held = nil
 	d.cur.close()

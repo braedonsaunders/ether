@@ -515,10 +515,12 @@ func (s *Service) fetchPlaybackCandidate(ctx context.Context, rel core.Release) 
 
 func (s *Service) validateOne(ctx context.Context, rel core.Release) (result validation) {
 	playChecks, _ := ctx.Value(autoPlayChecksKey{}).(*autoPlayChecks)
-	if playChecks != nil {
+	leavePlace := func() {}
+	if beside, _ := ctx.Value(besideQuietKey{}).(bool); playChecks != nil && !beside {
 		select {
 		case playChecks.slots <- struct{}{}:
-			defer func() { <-playChecks.slots }()
+			leavePlace = sync.OnceFunc(func() { <-playChecks.slots })
+			defer leavePlace()
 		case <-ctx.Done():
 			return validation{rel: rel, err: ctx.Err()}
 		}
@@ -561,8 +563,19 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 	}
 	_, kept := keptNZBFrom(ctx, rel)
 	if key := vault.KeyOf(rel); !pinned && key != "" && s.vault != nil && !kept {
-		if err := s.verifyVault(ctx, key); err != nil {
-			return validation{err: err}
+		checkCtx, silent, endWatch := ctx, func() bool { return false }, func() {}
+		if opensAnyway(ctx, rel) {
+			checkCtx, silent, endWatch = watchSilence(ctx, rel.ID, leavePlace)
+		}
+		err := s.verifyVault(checkCtx, key)
+		endWatch()
+		// A missing file still gets the normal playback fetch and checks
+		// below, just like one whose last health check is still fresh.
+		if err != nil && !(errors.Is(err, vault.ErrPayloadMissing) && core.AttendedPlay(ctx)) {
+			if ctx.Err() != nil || !silent() || !wasGivenUp(err) {
+				return validation{err: err}
+			}
+			noteSilentCheck(ctx, rel.ID) // no second check below: the opening shows whether it sends anything
 		}
 	}
 	if !pinned && protocolOf(rel) == core.ProtocolUsenet && s.usenetVerdicts != nil {
@@ -648,6 +661,12 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 			v.err = core.ErrNotMediaFile
 			return v
 		}
+		if !pinned && title != nil && s.titleReleaseBlocked(key, rel) {
+			// The owner's choice for this title says nothing against the source:
+			// go on with the next one and record no failure.
+			v.err = core.ErrReleaseIdentity
+			return v
+		}
 		if !pinned && title != nil && s.TitleReleaseRejected(ctx, key, rel) {
 			v.err = core.ErrReleaseRejected
 			return v
@@ -710,12 +729,16 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 						v.err = core.ErrArticleMissing
 						return v
 					}
-					if s.healthTTL > 0 && !s.usenetBackingOff() {
+					if s.healthTTL > 0 && !s.usenetBackingOff() && core.HealthSince(ctx).IsZero() {
 						v.healthy = true
 						v.healthCached = true
 						reusedVerdict = true
 					}
 				}
+			}
+			if !reusedVerdict && !pinned && protocolOf(rel) == core.ProtocolUsenet && opensUnchecked(ctx) && !s.recentlyVerifiedKeys(ctx, verifyKeys) {
+				v.healthy, v.err = false, context.DeadlineExceeded
+				return v
 			}
 			if !reusedVerdict {
 				healthCtx, cancelHealth := withHealthDeadline(ctx, minForegroundHealthCheck, rel.GrantedLocalFile())
@@ -723,6 +746,9 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 				healthKeys := s.releaseHealth.KeysForObservation(rel)
 				if s.releaseHealth != nil && protocolOf(rel) == core.ProtocolUsenet && playbackSearch(ctx) && s.releaseHealth.Observing() {
 					healthCtx, evidence = core.WithReleaseEvidence(healthCtx)
+				} else if protocolOf(rel) == core.ProtocolUsenet && core.ReleaseEvidenceFrom(healthCtx) == nil {
+					// A miss proves nothing until every account denied it (markKeptCopyDead).
+					healthCtx, _ = core.WithReleaseEvidence(healthCtx)
 				}
 				var staged *stagedCheck
 				if s.stagedHealthFor(ctx, rel, pinned) && !s.usenetBackingOff() {
@@ -731,8 +757,22 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 				}
 				observationCtx := healthCtx
 				backingOff := s.usenetBackingOff() && protocolOf(rel) == core.ProtocolUsenet
+				identifyCtx, silent := ctx, func() bool { return false }
+				if !pinned && !backingOff && opensAnyway(ctx, rel) {
+					var endWatch, giveUp func()
+					healthCtx, silent, endWatch = watchSilence(healthCtx, rel.ID, leavePlace)
+					defer endWatch()
+					// Files that are identified first have a time limit of their own.
+					identifyCtx, giveUp = context.WithCancel(ctx)
+					defer giveUp()
+					defer context.AfterFunc(healthCtx, func() {
+						if silent() {
+							giveUp()
+						}
+					})()
+				}
 				if end := obfuscatedPlayDeadline(ctx, rel); !end.IsZero() && !backingOff {
-					healthCtx = core.WithObfuscatedHealthBudget(healthCtx, ctx, end, func() {
+					healthCtx = core.WithObfuscatedHealthBudget(healthCtx, identifyCtx, end, func() {
 						noteObfuscatedPlayCheck(ctx, rel.ID)
 						observationCtx = ctx
 					})
@@ -745,13 +785,21 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 				} else {
 					v.healthy, v.healthCached, v.err = s.checkHealthCachedKeys(healthCtx, rel.ID, verifyKeys, v.nzb)
 				}
+				if !v.healthy && silent() && ctx.Err() == nil && wasGivenUp(v.err) {
+					noteSilentCheck(ctx, rel.ID)
+					unknown := errors.Is(v.err, core.ErrSourceLayoutUnknown)
+					v.err = context.DeadlineExceeded
+					if unknown {
+						v.err = fmt.Errorf("%w: %w", core.ErrSourceLayoutUnknown, v.err)
+					}
+				}
 				if protocolOf(rel) == core.ProtocolUsenet && !v.healthCached && errors.Is(v.err, core.ErrArticleMissing) {
 					core.ReportMissingUsenetCheck(ctx, rel.ID, time.Since(at))
 					if !pinned {
 						// A conclusive negative applies to the same NZB even
 						// when discovery ran ahead of the ranked check.
 						s.recordUsenetVerdict(rel, v.nzb, false, core.ErrArticleMissing.Error())
-						s.recordCheckFailed(ctx, rel, v.nzb)
+						s.recordCheckFailed(ctx, rel, v.nzb, verifyKeys...)
 					}
 				}
 				if staged.started() {
@@ -771,12 +819,10 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 				if !v.healthCached && v.stagedHealth == nil && !pinned && ctx.Value(speculativeHealthKey{}) == nil {
 					if v.healthy && v.err == nil {
 						s.recordUsenetVerdict(rel, v.nzb, true, "")
-					} else if (!v.healthy && v.err == nil) || permanentFailure(v.err) && !errors.Is(v.err, core.ErrArticleMissing) {
-						reason := "health_unhealthy"
-						if v.err != nil {
-							reason = v.err.Error()
-						}
-						s.recordUsenetVerdict(rel, v.nzb, false, reason)
+					} else if v.err == nil {
+						s.recordUsenetVerdict(rel, v.nzb, false, "health_unhealthy")
+					} else if permanentFailure(v.err) && !errors.Is(v.err, core.ErrArticleMissing) {
+						s.recordUsenetRejection(rel, v.nzb, v.err)
 					}
 				}
 			}
@@ -808,6 +854,15 @@ type candidateCheck struct {
 }
 
 func (c candidate) fetchedBesideSaved() bool { return c.prepared != nil && c.prepared.besideSaved }
+
+func (c *candidateCheck) isDone() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
 
 func (c *candidateCheck) wait(ctx context.Context) validation {
 	select {

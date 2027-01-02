@@ -160,7 +160,18 @@ func (c *availabilityCatalog) SeasonChildrenForDisplay(ctx context.Context, key 
 	return c.stepAside.FilterTV(ctx, c.Catalog.FilterVisibility(ctx, items)), nil
 }
 
+// GatedEpisodes are the aired episodes that wait for a copy and are listed all the same,
+// without anything to play: only where the owner wants to see what is still to come.
+// Every app asks here, so without that no list, page or link has them.
 func (c *availabilityCatalog) GatedEpisodes(ctx context.Context, episodes []core.Title) []core.Title {
+	if !c.app.cfg.Read().Catalog.ShowUpcomingEpisodes {
+		return nil
+	}
+	return c.WaitingEpisodes(ctx, episodes)
+}
+
+// WaitingEpisodes are the aired episodes that no real copy shows yet, listed or not.
+func (c *availabilityCatalog) WaitingEpisodes(ctx context.Context, episodes []core.Title) []core.Title {
 	waiting := c.availability.GatedEpisodes(ctx, episodes)
 	return c.stepAside.FilterTV(ctx, c.Catalog.FilterVisibility(ctx, waiting))
 }

@@ -47,6 +47,7 @@ type chunkPace struct {
 	// asked is the limit the running chunk was given (the last ChunkRows),
 	// and phase the phase it asked for.
 	asked   int
+	last    int // asked of the chunk before
 	phase   string
 	longest time.Duration
 }
@@ -56,14 +57,6 @@ func withChunkPace(ctx context.Context, pace *chunkPace) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, chunkPaceKey{}, pace)
-}
-
-// PaceChunks paces a loop of chunks that is no step of an online upgrade. A
-// chunk run under the returned context asks ChunkRows as those do, and held
-// takes how long it held on.
-func PaceChunks(ctx context.Context) (paced context.Context, held func(time.Duration)) {
-	pace := &chunkPace{}
-	return withChunkPace(ctx, pace), pace.observe
 }
 
 // ChunkRows is how many rows the chunk running under ctx may read or write,
@@ -90,6 +83,14 @@ func ChunkPhaseRows(ctx context.Context, phase string, ceiling int) int {
 	return rows
 }
 
+// wrote says how many rows the running chunk has written, where it stopped short
+// of its limit.
+func (p *chunkPace) wrote(rows int) {
+	p.mu.Lock()
+	p.asked = rows
+	p.mu.Unlock()
+}
+
 // observe sets the next chunk's limit from how long the last one held on.
 func (p *chunkPace) observe(held time.Duration) {
 	if p == nil {
@@ -99,7 +100,7 @@ func (p *chunkPace) observe(held time.Duration) {
 	defer p.mu.Unlock()
 	p.longest = max(p.longest, held)
 	asked := p.asked
-	p.asked = 0
+	p.asked, p.last = 0, asked
 	if asked == 0 {
 		// The chunk asked for no limit: it is bounded by its own ceiling.
 		return
@@ -112,6 +113,19 @@ func (p *chunkPace) observe(held time.Duration) {
 		p.rows = map[string]int{}
 	}
 	p.rows[p.phase] = max(next, chunkFloorRows)
+}
+
+// paid lowers the next chunk's limit when what the last one left the disk to do was too
+// much (chunkPriceTarget), after observe has set it from the hold.
+func (p *chunkPace) paid(price time.Duration) {
+	if p == nil || price <= chunkPriceTarget {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if rows := p.last; rows > 0 && p.rows != nil {
+		p.rows[p.phase] = max(min(p.rows[p.phase], int(int64(rows)*int64(chunkPriceTarget)/int64(price))), chunkFloorRows)
+	}
 }
 
 // held is the longest a chunk of the step has held on.

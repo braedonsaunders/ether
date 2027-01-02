@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -87,6 +88,13 @@ func heightQualityTier(height int) (int, string) {
 	return qualityTierSD, "SD"
 }
 
+// namesQuality reports whether an input name states its resolution. The owner
+// may correct a playlist that labels a 1080p feed "4K" by renaming the input.
+func namesQuality(name string) bool {
+	tier, _ := streamQualityTier(name)
+	return tier != qualityTierUnknown
+}
+
 func streamQualityTier(names ...string) (int, string) {
 	best := qualityTierUnknown
 	sawSD := false
@@ -146,6 +154,29 @@ func streamQualityTier(names ...string) (int, string) {
 	}
 }
 
+// statedFrameRate is the frame rate an input name states ("1080p50", "50fps"),
+// or 0. Between equal resolutions, sport is worth its 50 frames.
+func statedFrameRate(names ...string) int {
+	best := 0
+	for _, name := range names {
+		for _, tok := range strings.FieldsFunc(strings.ToLower(name), func(r rune) bool {
+			return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+		}) {
+			if _, marker, _ := classifyQualityToken(tok); !marker {
+				continue
+			}
+			rate, ok := strings.CutSuffix(tok, "fps")
+			if i := strings.LastIndexByte(rate, 'p'); i >= 0 {
+				rate, ok = rate[i+1:], true
+			}
+			if n, err := strconv.Atoi(rate); ok && err == nil && n <= 120 {
+				best = max(best, n)
+			}
+		}
+	}
+	return best
+}
+
 func sourcePriorityKey(s Source) int {
 	if s.Priority > 0 {
 		return s.Priority
@@ -201,7 +232,7 @@ func (s *Service) previewMergeIndex(ctx context.Context) (*inputMergeIndex, erro
 			return cached, nil
 		}
 
-		cs, err := s.chanSnap.read(ctx, s.o.DB, rev, s.o.DB)
+		cs, err := s.chanSnap.read(ctx, s.o.DB, rev, s.o.DB, &s.records)
 		if err != nil {
 			return nil, err
 		}
@@ -303,6 +334,7 @@ type mergeInputCandidate struct {
 	sourceID     string
 	sourceRank   int
 	qualityRank  int
+	frameRate    int
 	quality      string
 	ownPrimary   bool
 	saved        bool
@@ -387,7 +419,7 @@ func planChannelMerge(target *Channel, donors []Channel, rule *compiledOwnerGrou
 		}
 		return mergeInputCandidate{
 			input: input, channel: channel, donorInputID: donorInputID, sourceID: sourceID,
-			sourceRank: sourceRank, qualityRank: qualityRank, quality: quality,
+			sourceRank: sourceRank, qualityRank: qualityRank, frameRate: statedFrameRate(qualityNames...), quality: quality,
 			ownPrimary: ownPrimary, saved: saved,
 		}
 	}
@@ -403,7 +435,7 @@ func planChannelMerge(target *Channel, donors []Channel, rule *compiledOwnerGrou
 		usedIDs[src.ID], nativeURLs[src.URL] = true, true
 		primary := src.ID == stableID(target.ID, "playlist") || src.ID == stableID(target.ID, "primary")
 		names := []string{src.Name}
-		if primary {
+		if primary && !namesQuality(src.Name) {
 			names = append(names, target.TvgName, target.sourceName())
 		}
 		plan.candidates = append(plan.candidates, rank(src, target, "", primary, true, names...))
@@ -418,7 +450,7 @@ func planChannelMerge(target *Channel, donors []Channel, rule *compiledOwnerGrou
 		matched := false
 		for _, src := range channelOwnBaseStreams(*donor) {
 			src.URL = strings.TrimSpace(src.URL)
-			if !validStreamURL(src.URL) {
+			if isLiveTVRefStreamURL(src.URL) || !validStreamURL(src.URL) {
 				continue
 			}
 			matched = true
@@ -436,7 +468,11 @@ func planChannelMerge(target *Channel, donors []Channel, rule *compiledOwnerGrou
 			}
 			usedIDs[id] = true
 			input, saved := syncMergedDonorInput(*donor, src, id, previous)
-			plan.candidates = append(plan.candidates, rank(input, donor, src.ID, false, saved, src.Name, donor.sourceName(), donor.TvgName))
+			names := []string{src.Name, donor.sourceName(), donor.TvgName}
+			if namesQuality(input.MergedName) {
+				names = []string{input.MergedName}
+			}
+			plan.candidates = append(plan.candidates, rank(input, donor, src.ID, false, saved, names...))
 		}
 		if matched {
 			plan.matchCount++
@@ -458,6 +494,9 @@ func planChannelMerge(target *Channel, donors []Channel, rule *compiledOwnerGrou
 		}
 		if a.qualityRank != b.qualityRank {
 			return a.qualityRank < b.qualityRank
+		}
+		if a.frameRate != b.frameRate {
+			return a.frameRate > b.frameRate
 		}
 		return a.ownPrimary && !b.ownPrimary
 	})
@@ -721,15 +760,28 @@ func (s *Service) reconcileImportedMerges(ctx context.Context, tx *sql.Tx, src S
 	return crossChanged, invalidated, written, nil
 }
 
-// mergePlaybackChanged includes backup-only changes. Running sessions may
-// hold the previous fallback list even when their first URL still matches.
+// mergePlaybackChanged reports whether a channel can no longer play as it does: one of its
+// inputs is gone, turned off or another. A new order, or an input more, ends nobody's
+// picture. Both count from the next start: a refresh does that by itself, as soon as Ether
+// has seen how large a picture really is.
 func mergePlaybackChanged(before, after Channel) bool {
-	return before.StreamURL != after.StreamURL || before.MergedInto != after.MergedInto ||
-		!slices.EqualFunc(before.StreamSources, after.StreamSources, func(a, b StreamSource) bool {
-			return a.ID == b.ID && a.URL == b.URL && a.Enabled == b.Enabled &&
-				a.AuthSourceID == b.AuthSourceID && a.MergedFrom == b.MergedFrom &&
-				a.AutoFrom == b.AutoFrom && maps.Equal(a.Headers, b.Headers)
-		})
+	if before.MergedInto != after.MergedInto {
+		return true
+	}
+	now := make(map[string]StreamSource, len(after.StreamSources))
+	for _, src := range after.StreamSources {
+		now[src.ID] = src
+	}
+	for _, a := range before.StreamSources {
+		b, ok := now[a.ID]
+		if a.Enabled && (!ok || !b.Enabled || a.URL != b.URL || a.AuthSourceID != b.AuthSourceID ||
+			a.MergedFrom != b.MergedFrom || a.AutoFrom != b.AutoFrom || !maps.Equal(a.Headers, b.Headers)) {
+			return true
+		}
+	}
+	return before.StreamURL != after.StreamURL && !slices.ContainsFunc(after.StreamSources, func(src StreamSource) bool {
+		return src.Enabled && src.URL == before.StreamURL
+	})
 }
 
 // reconcileInputMergesTx applies the plan to the revision visible in tx, which
@@ -806,6 +858,19 @@ func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel, revisio
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
+	if c.EditRevision != "" {
+		if old.ID != "" && c.EditRevision != old.presentationRevision() {
+			return nil, ErrChannelChanged
+		}
+		c.EditRevision = ""
+	}
+	// Whole-row clients can echo an old presentation after Restore.
+	// Compare automatic fields only with their own echoed values.
+	if t := c.Tidy; t != nil && old.ID != "" {
+		if t.CleanName && c.Name == t.DisplayName {
+			c.Name = old.Name
+		}
+	}
 	if revision != nil {
 		storedRevision := ""
 		if old.ID != "" {
@@ -818,6 +883,9 @@ func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel, revisio
 
 	c.Archive = nil
 	c.ImportedInputs = nil
+	c.EventSeen, c.EventPrimary = old.EventSeen, old.EventPrimary
+	c.Tidy = nil
+
 	shown := strings.TrimSpace(c.ProviderName)
 	c.ProviderName = ""
 	numberEdited := false
@@ -833,6 +901,8 @@ func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel, revisio
 		c.ProviderAdult = old.ProviderAdult
 		if old.SourceID != "" {
 			switch source := old.sourceName(); {
+			case c.explicitName && c.Name == old.Name && old.ProviderName == "":
+				c.ProviderName = source
 			case c.Name == strings.TrimSpace(old.Name):
 				c.ProviderName = old.ProviderName
 			case c.Name == shown && old.ProviderName == "":
@@ -862,6 +932,7 @@ func (s *Service) saveChannelWithMerges(ctx context.Context, c *Channel, revisio
 		}
 		c.ProviderGuideID = old.ProviderGuideID
 		c.ProviderLogo = old.ProviderLogo
+
 	}
 	if c.SourceID != "" {
 		if err := s.lockSourceEdits(ctx, tx, []string{c.SourceID}); err != nil {
@@ -933,6 +1004,7 @@ func sameButForLabels(old, saved Channel) bool {
 		c.Number, c.NumberOrigin, c.OwnerNumber = "", "", false
 		c.Logo, c.LogoMatched, c.CustomLogo = "", false, false
 		c.Favorite = false
+		c.Tidy = nil
 		var err error
 		if data[i], err = marshalStoredChannel(c); err != nil {
 			return false
@@ -1034,9 +1106,7 @@ func (s *Service) SetSourceOrder(ctx context.Context, ids []string) ([]Source, e
 		s.forgetSourceAuth(ordered[i].ID)
 	}
 	if anyChanged || channelsChanged {
-		for _, cid := range invalidated {
-			s.invalidate(cid, "")
-		}
+		s.channelsSaved(invalidated, true)
 		s.bumpLineup()
 	}
 	return s.Sources(ctx)

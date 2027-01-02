@@ -54,6 +54,7 @@ export type Job = {
     | "scheduled"
     | "conflict"
     | "recording"
+    | "interrupted"
     | "completed"
     | "partial"
     | "failed"
@@ -163,6 +164,12 @@ export function recordingLabel(status: Job["status"]) {
   switch (status) {
     case "recording":
       return t("Recording");
+    case "interrupted":
+      return t("Not recording");
+    case "partial":
+      return t("Partial recording");
+    case "failed":
+      return t("Failed");
     case "conflict":
       return t("Recording conflict");
     default:

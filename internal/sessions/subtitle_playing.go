@@ -43,8 +43,11 @@ func (b *Broker) currentSubtitleSession(ctx context.Context, a frontend.SessionA
 	if err != nil {
 		return PlayingSubtitleSession{}, err
 	}
-	if v.ID != s.public.ViewerID || !b.currentMediaPolicy(ctx, v, s) {
+	if v.ID != s.public.ViewerID {
 		return PlayingSubtitleSession{}, core.ErrUnauthorized
+	}
+	if err := b.mayGoOn(ctx, v, s); err != nil {
+		return PlayingSubtitleSession{}, err
 	}
 	if requireCurrent && !b.isCurrentStartedSource(s) {
 		return PlayingSubtitleSession{}, core.ErrSourceChanged

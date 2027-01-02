@@ -37,6 +37,7 @@ type Experience struct {
 	SetFavoriteFunc          func(context.Context, *core.Viewer, core.RatingKey, bool) error
 	SetRatingFunc            func(context.Context, *core.Viewer, core.RatingKey, float64) error
 	RemoveFromContinueFunc   func(context.Context, *core.Viewer, core.RatingKey) error
+	DismissContinueFunc      func(context.Context, *core.Viewer, core.RatingKey, core.ContinueCard) (bool, error)
 	ReportRowInteractionFunc func(context.Context, frontend.RowInteraction) error
 	PublishedViewsFunc       func(context.Context) ([]frontend.View, error)
 	ViewsFunc                func(context.Context, *core.Viewer) ([]frontend.View, error)
@@ -238,6 +239,12 @@ func (f Experience) RemoveFromContinue(c context.Context, v *core.Viewer, k core
 		return f.RemoveFromContinueFunc(c, v, k)
 	}
 	return nil
+}
+func (f Experience) DismissContinue(c context.Context, v *core.Viewer, k core.RatingKey, card core.ContinueCard) (bool, error) {
+	if f.DismissContinueFunc != nil {
+		return f.DismissContinueFunc(c, v, k, card)
+	}
+	return true, nil
 }
 
 // Sessions implements frontend.Sessions with optional function hooks.
@@ -845,7 +852,18 @@ func (f LiveTV) ServeResource(w http.ResponseWriter, r *http.Request, _, _ strin
 func (f LiveTV) AllowedChannels(context.Context, *frontend.User) ([]frontend.LiveTVChannel, error) {
 	return nil, nil
 }
-func (f LiveTV) AllowedChannel(context.Context, *frontend.User, string) (frontend.LiveTVChannel, error) {
+func (f LiveTV) AllowedChannel(ctx context.Context, u *frontend.User, id string) (frontend.LiveTVChannel, error) {
+	if f.ChannelsFunc != nil {
+		rows, err := f.ChannelsFunc(ctx, u)
+		if err != nil {
+			return frontend.LiveTVChannel{}, err
+		}
+		for _, row := range rows {
+			if row.ID == id {
+				return frontend.LiveTVChannel{ID: id}, nil
+			}
+		}
+	}
 	return frontend.LiveTVChannel{}, core.ErrNotFound
 }
 func (f LiveTV) Channel(context.Context, string) (frontend.LiveTVChannel, error) {
@@ -854,7 +872,9 @@ func (f LiveTV) Channel(context.Context, string) (frontend.LiveTVChannel, error)
 func (f LiveTV) ChannelForViewer(context.Context, *frontend.User, string) (frontend.LiveTVChannel, error) {
 	return frontend.LiveTVChannel{}, core.ErrNotFound
 }
-func (f LiveTV) AllChannels(context.Context) ([]frontend.LiveTVChannel, error) { return nil, nil }
+func (f LiveTV) AllChannels(context.Context, *frontend.User) ([]frontend.LiveTVChannel, error) {
+	return nil, nil
+}
 func (f LiveTV) ChannelPermitted(context.Context, *frontend.User, string) (bool, error) {
 	return false, nil
 }

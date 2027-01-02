@@ -78,9 +78,8 @@ describe("Problems", () => {
   it("resolves every open problem at once after confirming", async () => {
     const { fake } = renderApp("/problems/open", { problemsEmpty: false });
     expect(await screen.findByText(TV, {}, WAIT)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Select" }));
     fireEvent.click(screen.getByRole("checkbox", { name: `Select ${TV}` }));
-    expect(screen.getByRole("button", { name: "1 selected" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Resolve (1)" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "More actions" }));
     fireEvent.click(await screen.findByText("Resolve all", {}, WAIT));
     await waitFor(
@@ -93,7 +92,7 @@ describe("Problems", () => {
     await waitFor(() => expect(calls(fake, "POST", "/problems/resolve-all")).toHaveLength(1), WAIT);
     expect(await screen.findByText("No open problems", {}, WAIT)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
-    expect(screen.queryByRole("button", { name: /\d+ selected/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Resolve \(/ })).toBeNull();
   });
 
   it("keeps phone selection outside the focusable problem row", async () => {
@@ -105,34 +104,50 @@ describe("Problems", () => {
     try {
       renderApp("/problems/open", { problemsEmpty: false });
       await screen.findByText(TV, {}, WAIT);
-      fireEvent.click(screen.getByRole("button", { name: "Select" }));
       const box = screen.getByRole("checkbox", { name: `Select ${TV}` });
-      const row = screen.getByRole("button", { name: new RegExp(TV), pressed: false });
+      const row = screen.getByRole("button", { name: new RegExp(TV) });
       expect(row).not.toContainElement(box);
-      expect(box).toHaveAttribute("tabindex", "-1");
-      row.focus();
-      fireEvent.keyDown(row, { key: " " });
-      expect(row).toHaveAttribute("aria-pressed", "true");
+      fireEvent.click(box);
       expect(box).toBeChecked();
       expect(screen.queryByRole("dialog", { name: TV })).toBeNull();
+      fireEvent.click(screen.getByRole("checkbox", { name: "Select all" }));
+      for (const each of screen.getAllByRole("checkbox")) expect(each).toBeChecked();
+      row.focus();
+      fireEvent.keyDown(row, { key: " " });
+      expect(await screen.findByRole("dialog", { name: TV }, WAIT)).toBeVisible();
+      expect(box).toBeChecked();
     } finally {
       mobile.mockRestore();
     }
   });
 
+  it("clears the selection with Escape on a focused problem checkbox", async () => {
+    renderApp("/problems/open", { problemsEmpty: false });
+    const box = await screen.findByRole("checkbox", { name: `Select ${TV}` }, WAIT);
+    box.focus();
+    fireEvent.click(box);
+    expect(box).toBeChecked();
+    expect(box).toHaveFocus();
+    fireEvent.keyDown(box, { key: "Escape" });
+    expect(box).not.toBeChecked();
+    expect(screen.queryByRole("button", { name: "Resolve (1)" })).toBeNull();
+  });
+
   it("resolves only the problems the owner selects", async () => {
     const { fake } = renderApp("/problems/open", { problemsEmpty: false });
     expect(await screen.findByText(TV, {}, WAIT)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Select" }));
-    const boxes = await screen.findAllByRole("checkbox", { name: /^Select / }, WAIT);
+    // The boxes are there from the start, without a mode to turn on.
+    const boxes = await screen.findAllByRole("checkbox", { name: /^Select (?!all$)/ }, WAIT);
     expect(boxes.length).toBeGreaterThan(2);
     const second = boxes[1]!.getAttribute("aria-label")!.replace(/^Select /, "");
     fireEvent.click(screen.getByRole("checkbox", { name: `Select ${TV}` }));
-    // A row click toggles its checkbox instead of opening the drawer.
-    fireEvent.click(screen.getByText(second));
-    expect(screen.queryByRole("dialog", { name: second })).toBeNull();
-    fireEvent.click(await screen.findByRole("button", { name: "2 selected" }, WAIT));
-    fireEvent.click(await screen.findByText("Resolve (2)", {}, WAIT));
+    fireEvent.click(boxes[1]!);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // Resolve is in the floating bar, so it stays in view however far the list is scrolled.
+    const bar = await screen.findByRole("region", { name: "Problems" }, WAIT);
+    expect(bar.parentElement).toHaveClass("fixed");
+    expect(within(bar).getByRole("status")).toHaveTextContent("2 selected");
+    fireEvent.click(within(bar).getByRole("button", { name: "Resolve (2)" }));
     await waitFor(
       () =>
         expect(confirmDialog).toHaveBeenCalledWith(
@@ -146,9 +161,31 @@ describe("Problems", () => {
     expect((call.body as { ids: string[] }).ids).toHaveLength(2);
     await waitFor(() => expect(screen.queryByText(TV)).toBeNull(), WAIT);
     expect(screen.queryByText(second)).toBeNull();
-    expect(screen.getAllByRole("button", { name: "Select" }).length).toBeGreaterThan(0);
-    expect(screen.queryAllByRole("checkbox", { name: /^Select / })).toHaveLength(0);
+    for (const box of screen.getAllByRole("checkbox")) expect(box).not.toBeChecked();
+    expect(screen.queryByRole("button", { name: /^Resolve \(/ })).toBeNull();
     expect(screen.queryByText("No open problems")).toBeNull();
+  });
+
+  it("opens a problem from its row and keeps the ticked ones", async () => {
+    renderApp("/problems/open", { problemsEmpty: false });
+    await screen.findByText(TV, {}, WAIT);
+    const all = screen.getByRole<HTMLInputElement>("checkbox", { name: "Select all" });
+    const box = screen.getByRole("checkbox", { name: `Select ${TV}` });
+    fireEvent.click(box);
+    expect(all.indeterminate).toBe(true);
+    fireEvent.click(screen.getByText(TV));
+    expect(await screen.findByRole("dialog", { name: TV }, WAIT)).toBeVisible();
+    expect(box).toBeChecked();
+    fireEvent.click(all);
+    for (const each of screen.getAllByRole("checkbox")) expect(each).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Clear selection" }));
+    for (const each of screen.getAllByRole("checkbox")) expect(each).not.toBeChecked();
+  });
+
+  it("has no checkboxes on resolved problems", async () => {
+    renderApp("/problems/resolved", { problemsEmpty: false });
+    await screen.findByText("Ether stopped unexpectedly", {}, WAIT);
+    expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
   });
 
   it("shows the reference, returns, raw error, related problems and asks Ether", async () => {

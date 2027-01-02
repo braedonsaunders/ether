@@ -3,10 +3,12 @@ package catalog
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestPopularGenreCandidatesMatchIndependentBrowse(t *testing.T) {
@@ -23,6 +25,9 @@ func TestPopularGenreCandidatesMatchIndependentBrowse(t *testing.T) {
 		if i%3 != 0 {
 			genres = append(genres, "Mystery")
 		}
+		if kind == core.TypeMovie {
+			genres = append(genres, "Thriller")
+		}
 		titles = append(titles, core.Title{
 			Key: key, Type: kind, IDs: core.IDs{TMDB: i}, Title: "Title " + key.String(),
 			Genres: genres, Rating: float64(9 - i%4), VoteCount: 200,
@@ -37,12 +42,22 @@ func TestPopularGenreCandidatesMatchIndependentBrowse(t *testing.T) {
 	if _, err := c.RebuildRank(ctx); err != nil {
 		t.Fatal(err)
 	}
-	genres := []string{"Mystery", "Drama"}
+	genres := []string{"Mystery", "Drama", "Thriller"}
 	const limit = 5
 	qualifies := func(title core.Title) bool { return title.Rating >= 8 }
-	got, supported, err := c.PopularGenreCandidates(ctx, genres, "PG", limit, qualifies)
+	counted, stats := store.WithQueryStats(ctx)
+	got, supported, err := c.PopularGenreCandidates(counted, append(genres, "Reality"), "PG", limit, qualifies)
 	if err != nil || !supported {
 		t.Fatalf("batch supported=%t: %v", supported, err)
+	}
+	// No series has "Thriller", and nothing at all "Reality": the library isn't searched
+	// for them in the order of popularity.
+	walks := 0
+	for _, q := range stats.Statements() {
+		walks += strings.Count(q.SQL, "AS type_page")
+	}
+	if walks != 5 {
+		t.Errorf("%d walks for two genres of both kinds and one of films", walks)
 	}
 	for _, genre := range genres {
 		page, err := c.Browse(ctx, core.BrowseQuery{

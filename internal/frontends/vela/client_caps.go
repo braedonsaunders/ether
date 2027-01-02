@@ -19,6 +19,15 @@ func clientBitrateKbps(bps int) int {
 	return max(1, bps/1000)
 }
 
+// appleBrowser reports a browser whose own HLS player is Apple's: each one on
+// an iPhone or iPad, and Safari on a Mac. An iPad calls itself a Mac too, and
+// from its home screen it names neither Safari nor a version.
+func appleBrowser(userAgent string) bool {
+	has := func(name string) bool { return strings.Contains(userAgent, name) }
+	return has("AppleWebKit/") && (slices.ContainsFunc([]string{"iPhone", "iPad", "iPod"}, has) ||
+		has("Macintosh") && !slices.ContainsFunc([]string{"Chrome/", "Chromium/", "Edg/", "OPR/"}, has))
+}
+
 // Detail and Play build the same declaration with current network and owner rules.
 func (i *instance) clientCapabilities(r *http.Request, v *frontend.Viewer, c client) (frontend.CapabilityResult, error) {
 	if c.AudioOutput != nil && len(c.AudioCodecs) > 0 && !slices.ContainsFunc(c.AudioCodecs, frontend.IsEAC3) &&
@@ -70,12 +79,13 @@ func (i *instance) clientCapabilities(r *http.Request, v *frontend.Viewer, c cli
 		}
 	}
 	hdr, dv := c.declaredHDR()
-	result, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: v, Device: caps.DeviceInfo{Protocol: "vela", Product: "Vela", Platform: c.Device.Platform, Version: c.Device.AppVersion, ClientID: c.Device.ID, DeviceName: c.Device.Name, HDR10: hdr, DolbyVision: dv, VideoCodecs: c.VideoCodecs, AudioCodecs: c.AudioCodecs, Containers: c.Containers, SubtitleCodecs: c.SubtitleFormats, MaxHeight: maxHeight, MaxBitrateKbps: clientBitrateKbps(c.MaxBitrate)}, Profile: profile, UserAgent: r.UserAgent()})
+	result, err := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: v, Device: caps.DeviceInfo{Protocol: "vela", Product: "Vela", Platform: c.Device.Platform, Version: c.Device.AppVersion, ClientID: c.Device.ID, DeviceName: c.Device.Name, Model: c.Device.Model, HDR10: hdr, DolbyVision: dv, VideoCodecs: c.VideoCodecs, AudioCodecs: c.AudioCodecs, Containers: c.Containers, SubtitleCodecs: c.SubtitleFormats, MaxHeight: maxHeight, MaxBitrateKbps: clientBitrateKbps(c.MaxBitrate)}, Profile: profile, UserAgent: r.UserAgent()})
 	if c.OriginalPlayback.Valid() {
 		result.Client.OriginalPlayback = c.OriginalPlayback
 	}
 	result.Client.ImageSubtitleWindowsExplicit = c.ImageSubtitleWindowFormats != nil
 	result.Client.NativeBrowserLiveHLS = c.HLS && !c.MSE && strings.EqualFold(c.Device.Platform, "web")
+	result.Client.AppleBrowserHLS = c.HLS && strings.EqualFold(c.Device.Platform, "web") && appleBrowser(r.UserAgent())
 	// Chromium can wait for a cold manifest. Safari and native Apple clients
 	// need a playable response within a fraction of the target duration.
 	result.Client.DeferLivePlaylist = (c.HLS || c.MSE) && strings.EqualFold(c.Device.Platform, "web") &&

@@ -140,13 +140,13 @@ var mediaBrowserCollectionTypes = map[string]bool{
 }
 
 var mediaBrowserItemTypes = map[string]bool{
-	"Movie": true, "Series": true, "Season": true, "Episode": true, "Video": true,
+	"Movie": true, "Series": true, "Season": true, "Episode": true, "Video": true, "Folder": true,
 	"MusicArtist": true, "MusicAlbum": true, "Audio": true, "AudioBook": true,
 	"Book": true, "PhotoAlbum": true, "Photo": true,
 }
 
 // mediaBrowserItemTypeList names the closed itemTypes set for error messages.
-const mediaBrowserItemTypeList = "Movie, Series, Season, Episode, Video, MusicArtist, MusicAlbum, Audio, AudioBook, Book, PhotoAlbum or Photo"
+const mediaBrowserItemTypeList = "Movie, Series, Season, Episode, Video, Folder, MusicArtist, MusicAlbum, Audio, AudioBook, Book, PhotoAlbum or Photo"
 
 func validateMediaKinds(m Manifest, add func(string, string), label func(string, string, int)) {
 	e := m.Ether
@@ -1034,6 +1034,16 @@ func (k MediaKindMeta) HasLibrary() bool {
 	return strings.TrimSpace(k.Library.Name) != ""
 }
 
+// CacheKey names this kind's cache. A kind with a library shares its library's
+// key. Without one the key is its own: neither a plugin id nor a kind key can
+// hold "_", so no two kinds and no library ever get the same one.
+func (k MediaKindMeta) CacheKey(pluginID string) string {
+	if k.HasLibrary() {
+		return core.PluginLibraryKey(pluginID, k.Key)
+	}
+	return "pc_" + pluginID + "_" + k.Key
+}
+
 // Level returns the declared level with this key and its position.
 func (k MediaKindMeta) Level(key string) (KindLevel, int, bool) {
 	for i, lv := range k.Levels {
@@ -1192,6 +1202,16 @@ func (k MediaKindMeta) DeclHash() string {
 	return hex.EncodeToString(sum[:])
 }
 
+// lostLaunchable reports whether a saved declaration is missing its launchable
+// flags. A kind must have a playable or launchable level unless it is
+// metadata-only, so a saved kind with neither was written by an Ether version
+// that did not know the flag.
+func (k MediaKindMeta) lostLaunchable() bool {
+	return !k.MetadataOnly && len(k.Levels) > 0 && !slices.ContainsFunc(k.Levels, func(lv KindLevel) bool {
+		return lv.Playable || lv.Launchable
+	})
+}
+
 // ValidateMediaKindsUpgrade applies the additive-only upgrade rule
 // (spec §2.5): a new manifest may add kinds, fields, trailing levels
 // and art roles, and may change labels, presentations, browse, cache
@@ -1214,6 +1234,7 @@ func ValidateMediaKindsUpgrade(prev, next []MediaKindMeta) error {
 			add(base, "kind was removed; removing a kind needs the owner to replace its library")
 			continue
 		}
+		lostLaunch := old.lostLaunchable()
 		for i, lv := range old.Levels {
 			lbase := fmt.Sprintf("%s.levels[%d]", base, i)
 			if i >= len(nk.Levels) {
@@ -1225,7 +1246,9 @@ func ValidateMediaKindsUpgrade(prev, next []MediaKindMeta) error {
 				add(lbase+".key", "levels cannot be removed or reordered; add new levels at the end")
 			}
 			retiringPlayback := !old.MetadataOnly && nk.MetadataOnly && !nl.Playable && !nl.Launchable
-			if nl.Container != lv.Container || (!retiringPlayback && (nl.Playable != lv.Playable || nl.Launchable != lv.Launchable)) {
+			// Ether before 0.3.30 saved a kind without its launchable flags.
+			restoringLaunch := lostLaunch && nl.Launchable && !nl.Playable
+			if nl.Container != lv.Container || (!retiringPlayback && !restoringLaunch && (nl.Playable != lv.Playable || nl.Launchable != lv.Launchable)) {
 				add(lbase, "level "+lv.Key+" changed its playable, launchable or container flag")
 			}
 			if old.LevelParent(lv.Key) != nk.LevelParent(nl.Key) {

@@ -12,10 +12,65 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
-var hlsURI = regexp.MustCompile(`URI="([^"]+)"`)
+// FFmpeg also accepts unquoted attributes despite the HLS requirement to quote URIs.
+var hlsURI = regexp.MustCompile(`URI[ \t]*=[ \t]*(?:"([^"]*)"|([^, \t\r\n"]+))`)
+var hlsURIOrQuoted = regexp.MustCompile(hlsURI.String() + `|"[^"]*"`)
+
+// Playlist parsers and caches pass resource URLs as strings. An internal
+// fragment carries reference depth, credential scope and local route provenance.
+// It confers no access and is removed before sending an upstream request.
+const streamPlaylistFragment = "ether-playlist-"
+const maxStreamPlaylistDepth = 10
+
+type streamPlaylistDepthKey struct{}
+
+func playlistScope(u *url.URL) (depth int, anonymous, local, ok bool) {
+	raw, ok := strings.CutPrefix(u.Fragment, streamPlaylistFragment)
+	if !ok {
+		return 0, false, false, false
+	}
+	raw, anonymous = strings.CutPrefix(raw, "anonymous-")
+	raw, local = strings.CutPrefix(raw, "local-")
+	depth, err := strconv.Atoi(raw)
+	return depth, anonymous, local, err == nil && depth >= 0
+}
+
+func setPlaylistScope(u *url.URL, depth int, anonymous, local bool) {
+	u.RawFragment = ""
+	u.Fragment = streamPlaylistFragment
+	if anonymous {
+		u.Fragment += "anonymous-"
+	}
+	if local {
+		u.Fragment += "local-"
+	}
+	u.Fragment += strconv.Itoa(depth)
+}
+
+func streamPlaylistBase(res *http.Response) *url.URL {
+	depth, ok := res.Request.Context().Value(streamPlaylistDepthKey{}).(int)
+	if !ok {
+		return res.Request.URL
+	}
+	u := *res.Request.URL
+	setPlaylistScope(&u, depth, streamAnonymous(res.Request), safefetch.LocalPlaybackResponse(res))
+	return &u
+}
+
+func resolvePlaylistURL(base, ref *url.URL) *url.URL {
+	u := base.ResolveReference(ref)
+	if depth, anonymous, local, ok := playlistScope(base); ok {
+		setPlaylistScope(u, depth+1, anonymous, local)
+	} else if strings.HasPrefix(u.Fragment, streamPlaylistFragment) {
+		// An upstream URI cannot supply its own scope.
+		u.Fragment, u.RawFragment = "", ""
+	}
+	return u
+}
 
 // rewriteHLS resolves every URI against the final response URL after redirects,
 // including encryption keys, initialization maps and rendition playlists. Tags
@@ -26,7 +81,7 @@ func rewriteHLS(body []byte, base *url.URL, rewrite func(string) string) ([]byte
 		if err != nil {
 			return "", err
 		}
-		u = base.ResolveReference(u)
+		u = resolvePlaylistURL(base, u)
 		if !validHTTP(u.String()) {
 			return "", fmt.Errorf("unsupported HLS URI")
 		}
@@ -63,9 +118,19 @@ func rewriteHLS(body []byte, base *url.URL, rewrite func(string) string) ([]byte
 			continue
 		}
 		var rewriteErr error
-		lines[i] = hlsURI.ReplaceAllStringFunc(line, func(m string) string {
+		lines[i] = hlsURIOrQuoted.ReplaceAllStringFunc(line, func(m string) string {
+			if m[0] == '"' {
+				return m
+			}
 			parts := hlsURI.FindStringSubmatch(m)
-			u, err := resolve(parts[1])
+			raw := parts[1]
+			if raw == "" {
+				raw = parts[2]
+			}
+			if raw == "" {
+				return m
+			}
+			u, err := resolve(raw)
 			if err != nil {
 				rewriteErr = err
 				return m
@@ -79,36 +144,33 @@ func rewriteHLS(body []byte, base *url.URL, rewrite func(string) string) ([]byte
 	return []byte(strings.Join(lines, "\n")), nil
 }
 
-func (s *Service) upstreamWithHeaders(ctx context.Context, raw string, r *http.Request, headers http.Header, source string, policy streamURLPolicy, public ...http.Header) (*http.Response, error) {
+func (s *Service) upstreamWithHeaders(ctx context.Context, raw string, r *http.Request, headers http.Header, source string, policy streamURLPolicy, resource bool, public ...http.Header) (*http.Response, error) {
 	originURL, err := url.Parse(source)
 	if err != nil {
-		return nil, err
+		return nil, policy.requestError(err)
 	}
 	origin := relayOrigin(originURL)
 	client := *s.o.HTTPClient
 	scopeInputRedirects(&client, origin, headers, defaultUserAgent(), public...)
-	s.applyStreamURLPolicy(&client, policy)
+	forward := relayRequestHeaders(r, "Range", "If-Range", "If-None-Match", "If-Modified-Since")
+	var media http.Header
+	if len(public) > 0 {
+		media = public[0]
+	}
+	s.applyStreamURLPolicy(&client, policy, resource, forward, media)
 	var last error
 	for attempt := 0; attempt < 3; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 		if err != nil {
-			return nil, err
+			return nil, policy.requestError(err)
 		}
-		if relayOrigin(req.URL) == origin {
-			req.Header = headers.Clone()
-		}
-		if req.Header == nil {
-			req.Header = make(http.Header)
-		}
-		if len(public) > 0 {
-			applyMediaHeaders(req, public[0])
-		}
-		for _, name := range []string{"Range", "If-Range", "If-None-Match", "If-Modified-Since"} {
-			if v := r.Header.Get(name); v != "" {
-				req.Header.Set(name, v)
-			}
-		}
+		policy.requestHeaders(req, origin, headers, media)
+		applyMediaHeaders(req, forward)
 		res, err := client.Do(req)
+		if err == nil {
+			err = policy.checkMedia(res)
+		}
+		err = policy.requestError(err)
 		if err == nil && res.StatusCode < 500 && res.StatusCode != 429 {
 			return res, nil
 		}
@@ -117,6 +179,9 @@ func (s *Service) upstreamWithHeaders(ctx context.Context, raw string, r *http.R
 		}
 		if errors.Is(err, errStreamDestination) {
 			return nil, Diagnose("upstream_headers", err)
+		}
+		if refusedInText(err) {
+			return nil, err
 		}
 		last = err
 		if last == nil {
@@ -138,19 +203,27 @@ func (s *Service) upstreamWithHeaders(ctx context.Context, raw string, r *http.R
 // ServeResource serves an init section or key of the session's owned
 // timeline. Provider URLs are never addressable through it.
 func (s *Service) ServeResource(w http.ResponseWriter, r *http.Request, id, key string, u *core.User) {
+	if key == "index.m3u8" {
+		s.ServePlaylist(w, r, id, u)
+		return
+	}
 	ss, err := s.getSession(r.Context(), id, u)
 	if err != nil {
 		writeStreamError(w, err)
 		return
 	}
-	if key == "index.m3u8" {
-		s.ServePlaylist(w, r, id, u)
+	done, err := s.beginSessionDelivery(r, ss, true, true)
+	if err != nil {
+		writeStreamError(w, err)
 		return
 	}
+	defer done()
 	ss.mu.Lock()
 	shared := ss.broadcast != nil
 	lease := ss.owned
 	archive := ss.catchUp
+	oldInit := ss.paused.oldInit
+	initPrefix := resumeInitPrefix(ss.paused.shift)
 	ss.mu.Unlock()
 	if archive != nil {
 		if n, ok := transcode.ParseSegmentName(key); ok {
@@ -172,7 +245,15 @@ func (s *Service) ServeResource(w http.ResponseWriter, r *http.Request, id, key 
 		writeStreamError(w, core.ErrNotFound)
 		return
 	}
-	res, ok := lease.tl.resource(key)
+	res, ok := lease.tl.resource(strings.TrimPrefix(key, initPrefix))
+	if !ok && key == oldInit && oldInit != "" {
+		lease.tl.mu.Lock()
+		res, ok = lease.tl.resources[lease.tl.mapRes]
+		lease.tl.mu.Unlock()
+		if ok {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+	}
 	if !ok {
 		writeStreamError(w, core.ErrNotFound)
 		return
@@ -180,7 +261,9 @@ func (s *Service) ServeResource(w http.ResponseWriter, r *http.Request, id, key 
 	core.SetMediaPaced(w, false)
 	w.Header().Set("Content-Type", res.ctype)
 	w.Header().Set("Content-Length", strconv.Itoa(len(res.data)))
-	w.Header().Set("Cache-Control", "private, max-age=60")
+	if w.Header().Get("Cache-Control") == "" {
+		w.Header().Set("Cache-Control", "private, max-age=60")
+	}
 	if r.Method != http.MethodHead {
 		armWriteDeadline(w)
 		w.Write(res.data)

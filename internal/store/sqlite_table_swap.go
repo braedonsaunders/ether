@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/datafs"
+	"github.com/braedonsaunders/ether/internal/rowset"
 )
 
 // Building indexes on a large table without holding the writer for the build.
@@ -154,12 +155,12 @@ func (p swapPlan) names() []string {
 	return out
 }
 
-// retired is an index the copy has and no release keeps any more, "" when it
+// retired is an index the copy has and no release needs any more, "" when it
 // has none. A copy that an earlier release began is not worth finishing then:
 // it writes every such index again, only for it to be dropped.
 func (p swapPlan) retired() string {
 	for _, index := range slices.Concat(p.Kept, p.Built) {
-		if IndexRetired(SQLite, index.Name) {
+		if IndexGoesWithItsTable(index.Name) {
 			return index.Name
 		}
 	}
@@ -210,6 +211,15 @@ func (g *writeGate) swapTurn(ctx context.Context, db *sql.DB, table string, requ
 		return false, err
 	}
 	if retired {
+		if stays, err := g.leaves(ctx, db, w.retired); err != nil {
+			return false, err
+		} else if stays {
+			if requested == nil {
+				return true, nil
+			}
+			g.noteSwapProgress()
+			return false, w.moveAside(ctx, db)
+		}
 		// A new copy may want an index name the retired table still holds.
 		g.noteSwapProgress()
 		_, err := retireBatch(ctx, db, w.retired)
@@ -380,19 +390,9 @@ type namedIndex struct{ name, sql string }
 // order. The keys its definition declares come with the definition.
 func ownIndexes(ctx context.Context, q queryer, table string) ([]namedIndex, error) {
 	rows, err := q.QueryContext(ctx, `SELECT name, sql FROM main.sqlite_schema WHERE type='index' AND tbl_name=? AND sql IS NOT NULL ORDER BY rowid`, table)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []namedIndex
-	for rows.Next() {
-		var n namedIndex
-		if err := rows.Scan(&n.name, &n.sql); err != nil {
-			return nil, err
-		}
-		out = append(out, n)
-	}
-	return out, rows.Err()
+	return rowset.Collect(rows, err, func(n *namedIndex) error {
+		return rows.Scan(&n.name, &n.sql)
+	})
 }
 
 var (
@@ -1295,7 +1295,7 @@ func (w tableSwap) abandon(ctx context.Context, db *sql.DB, why string) error {
 	})
 	if err == nil {
 		resetSwapCopyProgress(ctx)
-		submitOnlineTurn(db, swapLeftovers+" "+w.table, w.retireUnit)
+		err = resumeSwaps(ctx, db)
 	}
 	return err
 }
@@ -1316,13 +1316,19 @@ func (w tableSwap) dropCopy(ctx context.Context, tx *sql.Tx, retire bool) error 
 	if err != nil || !copying {
 		return err
 	}
-	retired, err := sqliteTableExists(ctx, tx, w.retired)
-	if err != nil {
-		return err
-	}
-	if !retire || retired {
+	if !retire {
 		_, err := tx.ExecContext(ctx, `DROP TABLE `+quoteIdent(w.swap))
 		return err
+	}
+	// Another copy may still be on its way out. Then this one waits under a longer name.
+	to := w.retired
+	for of := w; ; to = of.retired {
+		if taken, err := sqliteTableExists(ctx, tx, to); err != nil {
+			return err
+		} else if !taken {
+			break
+		}
+		of = newTableSwap(of.swap)
 	}
 	if err := freeIndexNames(ctx, tx, w.swap); err != nil {
 		return err
@@ -1331,7 +1337,7 @@ func (w tableSwap) dropCopy(ctx context.Context, tx *sql.Tx, retire bool) error 
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `ALTER TABLE `+quoteIdent(w.swap)+` RENAME TO `+quoteIdent(w.retired))
+	_, err = tx.ExecContext(ctx, `ALTER TABLE `+quoteIdent(w.swap)+` RENAME TO `+quoteIdent(to))
 	if rerr := restore(); err == nil {
 		err = rerr
 	}
@@ -1362,6 +1368,12 @@ func legacyAlterTable(ctx context.Context, tx *sql.Tx) (restore func() error, er
 // other wants. The indexes a copy adds have their final names, and a migration
 // takes the name for the index. Nothing is read or built for it.
 func freeIndexNames(ctx context.Context, tx *sql.Tx, table string) error {
+	return numberIndexNames(ctx, tx, table, "")
+}
+
+// numberIndexNames is freeIndexNames where a table that was on its way out before may
+// still have the names without number.
+func numberIndexNames(ctx context.Context, tx *sql.Tx, table, number string) error {
 	indexes, err := ownIndexes(ctx, tx, table)
 	if err != nil {
 		return err
@@ -1371,7 +1383,7 @@ func freeIndexNames(ctx context.Context, tx *sql.Tx, table string) error {
 		if strings.HasSuffix(index.name, swapIndexSuffix) || strings.HasSuffix(index.name, retiredIndexSuffix) {
 			continue
 		}
-		name := index.name + swapIndexSuffix
+		name := index.name + number + swapIndexSuffix
 		statement, err := renameIndexSQL(index.sql, name, "")
 		if err != nil {
 			return err
@@ -1421,16 +1433,245 @@ func (w tableSwap) retireUnit(ctx context.Context, db *sql.DB) (bool, error) {
 	if err != nil || !exists {
 		return true, err
 	}
-	if g := gateOfDB(ctx, db); g != nil {
+	g := gateOfDB(ctx, db)
+	if stays, err := g.leaves(ctx, db, w.retired); err != nil || stays {
+		return stays, err
+	}
+	if g != nil {
 		ctx = context.WithValue(withChunkPace(ctx, g.swapPace(w.table)), swapStatsKey{}, g.swapStats(w.table))
 	}
-	return retireBatch(ctx, db, w.retired)
+	gone, err := retireBatch(ctx, db, w.retired)
+	if gone {
+		g.forgetLeaves(w.retired) // another can get the name
+	}
+	return gone, err
 }
 
-// retireBatch takes the next turn toward dropping a table being retired, which
-// has no triggers, and reports whether it is gone.
+// moveAside gives a retired table that stays (writeGate.leaves), and its indexes, names that
+// the next rebuild of the table doesn't want.
+func (w tableSwap) moveAside(ctx context.Context, db *sql.DB) error {
+	to := ""
+	_, err := runOnlineStep(ctx, db, func(ctx context.Context, tx *sql.Tx) (bool, error) {
+		number := 2
+		for ; ; number++ {
+			to = newTableSwap(fmt.Sprintf("%s_%d", w.table, number)).retired
+			if taken, err := sqliteTableExists(ctx, tx, to); err != nil {
+				return false, err
+			} else if !taken {
+				break
+			}
+		}
+		indexes, err := ownIndexes(ctx, tx, w.retired)
+		if err != nil {
+			return false, err
+		}
+		var renames []SQLiteIndexRename
+		for _, index := range indexes {
+			name := strings.TrimSuffix(strings.TrimSuffix(index.name, swapIndexSuffix), retiredIndexSuffix)
+			name = fmt.Sprintf("%s_%d%s", name, number, swapIndexSuffix)
+			statement, err := renameIndexSQL(index.sql, name, "")
+			if err != nil {
+				return false, err
+			}
+			renames = append(renames, SQLiteIndexRename{From: index.name, To: name, SQL: statement})
+		}
+		if err := RenameSQLiteIndexes(ctx, tx, renames); err != nil {
+			return false, err
+		}
+		restore, err := legacyAlterTable(ctx, tx)
+		if err != nil {
+			return false, err
+		}
+		_, err = tx.ExecContext(ctx, `ALTER TABLE `+quoteIdent(w.retired)+` RENAME TO `+quoteIdent(to))
+		if rerr := restore(); err == nil {
+			err = rerr
+		}
+		return true, err
+	})
+	if g := gateOfDB(ctx, db); err == nil && g != nil {
+		g.drops.mu.Lock()
+		defer g.drops.mu.Unlock()
+		delete(g.drops.large, w.retired)
+		g.drops.large[to] = true
+	}
+	return err
+}
+
+// retireBatch takes the next turn toward dropping a table being retired and reports
+// whether it is gone.
+//
+// What goes in a moment is dropped, its indexes first (dropTurn). An index that doesn't
+// stays, and empties with the table: the rows go in ranges, each as many as fit in a short
+// turn. With them gone the rest is a page each.
 func retireBatch(ctx context.Context, db *sql.DB, table string) (bool, error) {
-	return DropSQLiteTablesTurn(ctx, db, table)
+	objects, err := droppedObjects(ctx, db, table)
+	if err != nil || len(objects) == 0 {
+		return err == nil, err
+	}
+	if ctx.Value(onlineAloneKey{}) == nil && snapshotUnderWay(ctx, db) {
+		return false, errOnlinePutOff
+	}
+	indexes := objects[:len(objects)-1]
+	if n, more, err := dropTurn(ctx, db, indexes); err != nil || n != 0 || more {
+		return false, err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT name,wr FROM pragma_table_list WHERE schema='main' AND (name=? AND type='table'
+		OR type='shadow' AND name LIKE replace(?,'_','\_')||'\_%' ESCAPE '\' AND name NOT LIKE '%\_config' ESCAPE '\')`, table, table)
+	if err != nil {
+		return false, err
+	}
+	var parts []emptiedTable
+	for rows.Next() {
+		var part emptiedTable
+		if err := rows.Scan(&part.name, &part.withoutRowID); err != nil {
+			rows.Close()
+			return false, err
+		}
+		parts = append(parts, part)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return false, err
+	}
+	for _, part := range parts {
+		few, err := part.turn(ctx, db, swapBatch)
+		if IsCorrupt(err) && len(indexes) != 0 {
+			// An index that lacks an entry can't lose it. It goes whole, some other time.
+			return false, errOnlinePutOff
+		}
+		if err != nil || !few {
+			return false, err
+		}
+	}
+	if len(indexes) == 0 { // or it would take them along, and nobody has looked at them
+		if n, _, err := dropTurn(ctx, db, objects); err != nil || n != 0 {
+			return n != 0, err
+		}
+	}
+	for _, part := range parts {
+		if none, err := part.turn(ctx, db, 1); err != nil || !none {
+			return false, err
+		}
+	}
+	return dropEmpty(ctx, db, objects)
+}
+
+// emptiedTable is a table without triggers that nobody reads any more, or what a virtual one
+// keeps its content in.
+type emptiedTable struct {
+	name         string
+	withoutRowID bool
+}
+
+// turn deletes the first rows in the order they lie in, as many as fit in a turn. It reports
+// that fewer than least are left, which it lets be.
+func (t emptiedTable) turn(ctx context.Context, db *sql.DB, least int) (few bool, err error) {
+	key := "rowid"
+	if t.withoutRowID {
+		var columns []string
+		rows, err := db.QueryContext(ctx, `SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk`, t.name)
+		if err != nil {
+			return false, err
+		}
+		for rows.Next() {
+			var column string
+			if err := rows.Scan(&column); err != nil {
+				rows.Close()
+				return false, err
+			}
+			columns = append(columns, quoteIdent(column))
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return false, err
+		}
+		key = strings.Join(columns, ",")
+	}
+	table := `main.` + quoteIdent(t.name)
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*)<? FROM (SELECT 1 FROM `+table+` LIMIT ?)`, least, least).Scan(&few); err != nil || few {
+		return few, err
+	}
+	limit := ChunkRows(ctx, 1<<20)
+	// What isn't read by then the turn would read with the writer held. Fewer rows then: what
+	// has been read is there for them.
+	for !t.readAhead(ctx, db, key, limit) && limit > 1 {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		limit = max(limit/4, 1)
+	}
+	tooLong := false
+	none, err := runOnlineStep(ctx, db, func(ctx context.Context, tx *sql.Tx) (bool, error) {
+		began := time.Now()
+		held := ctx
+		if limit > chunkFloorRows { // unlike a drop it can be ended
+			var cancel context.CancelFunc
+			held, cancel = context.WithTimeout(ctx, dropHold)
+			defer cancel()
+		}
+		res, err := tx.ExecContext(held, `DELETE FROM `+table+` WHERE (`+key+`)<(SELECT `+key+` FROM `+table+` ORDER BY `+key+` LIMIT 1 OFFSET ?)`, limit)
+		if pace, _ := ctx.Value(chunkPaceKey{}).(*chunkPace); pace != nil {
+			pace.wrote(limit)
+			pace.observe(time.Since(began))
+		}
+		if err != nil {
+			tooLong = held.Err() != nil && ctx.Err() == nil
+			return false, err
+		}
+		n, err := res.RowsAffected()
+		if err == nil && n == 0 && least == 1 { // the last ones, no more than fit in a turn
+			_, err = tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE true`)
+		}
+		return n == 0, err
+	})
+	if tooLong {
+		return false, nil // the next takes fewer
+	}
+	return none, err
+}
+
+// emptyReadAhead is how long the reading before a turn may take.
+const emptyReadAhead = 2 * time.Second
+
+// readAhead reads the rows of the next turn and what the indexes that are left say of them,
+// so that the turn finds it in memory. It reports false if it had not the time for that. What
+// can't be read like that at all the turn reads itself, and ends if it takes too long.
+func (t emptiedTable) readAhead(ctx context.Context, db *sql.DB, key string, limit int) (all bool) {
+	if g := gateOfDB(ctx, db); g != nil && !g.drops.reads(limit) {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, emptyReadAhead)
+	defer cancel()
+	table := `main.` + quoteIdent(t.name)
+	var n sql.NullInt64
+	_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT `+key+` FROM `+table+` NOT INDEXED ORDER BY `+key+` LIMIT ?)`, limit).Scan(&n)
+	indexes, err := ownIndexes(ctx, db, t.name)
+	if err != nil {
+		return ctx.Err() == nil
+	}
+	for _, index := range indexes {
+		rows, err := db.QueryContext(ctx, `SELECT COALESCE(name,'') FROM pragma_index_xinfo(?) WHERE key=1`, index.name)
+		if err != nil {
+			return ctx.Err() == nil
+		}
+		var same, own []string
+		for _, column := range strings.Split(key, ",") { // or each row would find all of its kind
+			own = append(own, `x.`+column+` IS r.`+column)
+		}
+		for rows.Next() {
+			var column string
+			if rows.Scan(&column) != nil || column == "" {
+				same = nil // of an expression
+				break
+			}
+			column = quoteIdent(column)
+			same = append(same, `x.`+column+` IS r.`+column)
+		}
+		if rows.Close() != nil || len(same) == 0 {
+			continue
+		}
+		_ = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT `+key+`,* FROM `+table+` NOT INDEXED ORDER BY `+key+` LIMIT ?) r CROSS JOIN `+
+			table+` x INDEXED BY `+quoteIdent(index.name)+` ON `+strings.Join(append(same, own...), ` AND `), limit).Scan(&n)
+	}
+	return ctx.Err() == nil
 }
 
 // swapTables lists the tables a swap is under way for or has retired a
@@ -1459,11 +1700,24 @@ func swapTables(ctx context.Context, q queryer) ([]string, error) {
 
 const swapLeftovers = "table swap"
 
-// UpgradeCopiesPending reports copies and retired tables that still own
-// pages. It reads the schema only, including copies left by an earlier run.
+// UpgradeCopiesPending reports copies and retired tables that will still give their pages
+// back, including copies left by an earlier run. What stays (writeGate.leaves) isn't waited
+// for.
 func UpgradeCopiesPending(ctx context.Context, db *sql.DB) (bool, error) {
 	tables, err := swapTables(ctx, db)
-	return len(tables) != 0, err
+	if err != nil {
+		return false, err
+	}
+	for _, table := range tables {
+		w := newTableSwap(table)
+		if copying, err := sqliteTableExists(ctx, db, w.state); err != nil || copying {
+			return copying, err
+		}
+		if stays, err := gateOfDB(ctx, db).leaves(ctx, db, w.retired); err != nil || !stays {
+			return err == nil, err
+		}
+	}
+	return false, nil
 }
 
 func init() {
@@ -1485,8 +1739,8 @@ func resumeSwaps(ctx context.Context, db *sql.DB) error {
 	for _, table := range tables {
 		w := newTableSwap(table)
 		submitOnlineTurn(db, swapLeftovers+" "+table, func(ctx context.Context, db *sql.DB) (bool, error) {
-			if gate == nil {
-				return true, nil
+			if gate == nil { // in memory: nothing is rebuilt there
+				return w.retireUnit(ctx, db)
 			}
 			done, err := gate.swapTurn(ctx, db, w.table, nil)
 			if err != nil || !done {
@@ -1562,7 +1816,7 @@ func (g *writeGate) swapWants(ctx context.Context, db *sql.DB, table string, req
 		return nil, nil, err
 	}
 	for _, index := range own {
-		if IndexRetired(SQLite, index.name) && !slices.Contains(dropNames, index.name) {
+		if IndexGoesWithItsTable(index.name) && !slices.Contains(dropNames, index.name) {
 			dropNames = append(dropNames, index.name)
 		}
 	}
@@ -1623,10 +1877,13 @@ type swapRegistry struct {
 	// kept is what of them is on disk; keptRead that it was looked for.
 	kept     keptIndexStats
 	keptRead bool
-	// putOff is when a build first waited for viewers (putOffForViewers), and
-	// putOffIndex and putOffSeen which one did last, and when.
-	putOff, putOffSeen time.Time
-	putOffIndex        string
+	// savesPutOff is when an index first waited for a quiet moment (putOffForSaves),
+	// savesAsked when the last one asked, longBuilt when the last long build ended and
+	// longHeld how long it held the writer.
+	savesPutOff, savesAsked, longBuilt time.Time
+	longHeld                           time.Duration
+	// viewersIndex is the index that waits now because somebody watches.
+	viewersIndex string
 	// built are the indexes this process built one by one.
 	built map[string]bool
 	// progress is when a swap last took a turn.
@@ -1911,20 +2168,7 @@ func TableSwapRefusals(ctx context.Context, db *sql.DB) ([]TableSwapRefusal, err
 }
 
 func sqliteStrings(ctx context.Context, q queryer, query string, args ...any) ([]string, error) {
-	rows, err := q.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var s string
-		if err := rows.Scan(&s); err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-	}
-	return out, rows.Err()
+	return rowset.Values[string](q.QueryContext(ctx, query, args...))
 }
 
 var uniqueIndexStatement = regexp.MustCompile(`(?is)^\s*CREATE\s+UNIQUE\s+INDEX\b`)

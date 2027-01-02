@@ -78,6 +78,18 @@ func (a learnedAnswer) needsReconciliation() bool {
 	return a.verdict == answerReconcile || a.verdict == answerReconcileWait
 }
 
+// storedBlockedLetGo reports whether a blocked verdict read back from
+// debrid_answers must be ignored. Offcloud rows written by older
+// releases carry no evidence: a generic "blocked" (including IP blocks)
+// was stored exactly like an explicit rights decision, so all of them
+// are let go. Blocked answers for Offcloud now live in memory only
+// (writeAnswer), where they were made from this process's own explicit
+// rights evidence.
+func (p *accountPacer) storedBlockedLetGo(verdict string) bool {
+	return p.kind == config.DebridOffcloud &&
+		(verdict == answerBlockedHash || verdict == answerBlockedFile)
+}
+
 func (a learnedAnswer) refusal() error {
 	switch a.verdict {
 	case answerCold:
@@ -94,6 +106,17 @@ type answerStore struct {
 	db         *sql.DB
 	queueFiles func(answerFileWrite)
 	queuePace  func(*accountPacer)
+	soon       func(ctx context.Context, key string, write func(context.Context) error) error
+	waits      func(key string) bool
+}
+
+// waits reports whether an answer is in memory only for now: what is stored is older.
+func (p *accountPacer) waits(key answerKey) bool {
+	return p.answers != nil && p.answers.waits != nil && p.answers.waits(p.laterKey(key))
+}
+
+func (p *accountPacer) laterKey(key answerKey) string {
+	return "answer/" + p.identity + "/" + key.hash + "/" + key.file
 }
 
 func (p *accountPacer) answer(ctx context.Context, key answerKey, now time.Time) learnedAnswer {
@@ -103,12 +126,25 @@ func (p *accountPacer) answer(ctx context.Context, key answerKey, now time.Time)
 	}
 	var a learnedAnswer
 	var missing bool
+	if p.waits(key) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.learned != nil {
+			if a, _ = p.learned.Get(key); now.Before(a.expires) {
+				return a
+			}
+		}
+		return learnedAnswer{}
+	}
 	if p.answers != nil && p.answers.db != nil {
 		var at int64
 		var files string
 		err := p.answers.db.QueryRowContext(ctx, `SELECT verdict,torrent_id,files,expires_at,retry_after FROM debrid_answers
 WHERE account=? AND info_hash=? AND file_key=? AND expires_at>?`, p.identity, key.hash, key.file, now.Unix()).
 			Scan(&a.verdict, &a.torrentID, &files, &at, &a.retryAfter)
+		if err == nil && p.storedBlockedLetGo(a.verdict) {
+			err, a = sql.ErrNoRows, learnedAnswer{}
+		}
 		if err == nil {
 			a.expires = time.Unix(at, 0)
 			a.files = p.readAnswerFiles(key, files)
@@ -121,8 +157,9 @@ WHERE account=? AND info_hash=? AND file_key=? AND expires_at>?`, p.identity, ke
 	if p.learned != nil {
 		a, _ = p.learned.Get(key)
 		// An ambiguous POST must still be reconciled if the durable
-		// write failed. A database miss invalidates other local snapshots.
-		if now.Before(a.expires) && (!missing || a.needsReconciliation()) {
+		// write failed. A database miss invalidates other local snapshots,
+		// except memory-only answers, which are never written (let-go).
+		if now.Before(a.expires) && (!missing || a.needsReconciliation() || p.storedBlockedLetGo(a.verdict)) {
 			return a
 		}
 	}
@@ -159,7 +196,7 @@ WHERE account=? AND file_key='' AND expires_at>? AND info_hash IN (`+store.Place
 				var hash, files string
 				var a learnedAnswer
 				var at int64
-				if rows.Scan(&hash, &a.verdict, &a.torrentID, &files, &at, &a.retryAfter) != nil {
+				if rows.Scan(&hash, &a.verdict, &a.torrentID, &files, &at, &a.retryAfter) != nil || p.storedBlockedLetGo(a.verdict) {
 					continue
 				}
 				a.expires = time.Unix(at, 0)
@@ -182,11 +219,19 @@ WHERE account=? AND file_key='' AND expires_at>? AND info_hash IN (`+store.Place
 		return out
 	}
 	for _, hash := range keys {
+		if key := (answerKey{hash: hash}); p.waits(key) {
+			if a, _ := p.learned.Get(key); a.verdict != "" && now.Before(a.expires) {
+				out[hash] = a
+			} else {
+				delete(out, hash)
+			}
+			continue
+		}
 		if _, ok := out[hash]; ok {
 			continue
 		}
 		// As in answer: a database miss invalidates other local snapshots.
-		if a, _ := p.learned.Get(answerKey{hash: hash}); a.verdict != "" && now.Before(a.expires) && (!read[hash] || a.needsReconciliation()) {
+		if a, _ := p.learned.Get(answerKey{hash: hash}); a.verdict != "" && now.Before(a.expires) && (!read[hash] || a.needsReconciliation() || p.storedBlockedLetGo(a.verdict)) {
 			out[hash] = a
 		}
 	}
@@ -274,6 +319,9 @@ func (p *accountPacer) writeAnswer(ctx context.Context, key answerKey, a learned
 	}
 	p.cacheAnswerLocked(key, a, now)
 	p.mu.Unlock()
+	if p.storedBlockedLetGo(a.verdict) {
+		return // memory only: stored rows cannot say why (storedBlockedLetGo)
+	}
 	if p.answers == nil || p.answers.db == nil {
 		return
 	}
@@ -288,11 +336,20 @@ func (p *accountPacer) writeAnswer(ctx context.Context, key answerKey, a learned
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	if p.persistAnswer(ctx, p.answers.db, key, a, stored) == nil && a.fileFill != "" {
-		p.answers.queueFiles(answerFileWrite{
-			account: p.identity, key: key, expected: a.fileFill, files: string(files),
-		})
+	write := func(ctx context.Context) error {
+		err := p.persistAnswer(ctx, p.answers.db, key, a, stored)
+		if err == nil && a.fileFill != "" {
+			p.answers.queueFiles(answerFileWrite{
+				account: p.identity, key: key, expected: a.fileFill, files: string(files),
+			})
+		}
+		return err
 	}
+	if p.answers.soon == nil {
+		_ = write(ctx)
+		return
+	}
+	_ = p.answers.soon(ctx, p.laterKey(key), write)
 }
 
 func (p *accountPacer) cacheAnswerLocked(key answerKey, a learnedAnswer, now time.Time) {

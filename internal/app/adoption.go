@@ -39,6 +39,7 @@ func (a *App) buildAdoption() {
 	}})
 	a.wireTierMigration()
 	a.migration = migrate.New(a.db, a.catalog, migrate.Options{State: a.state, Logger: a.log.With("component", "migrate")})
+	a.closers = append(a.closers, a.migration.Close)
 	if a.catalog != nil {
 		a.mediaServers = mediaservers.New(a.db, a.cfg, mediaServerCatalog{a.catalog}, a.log.With("component", "media-servers"))
 		if err := a.mediaServers.Reload(context.Background()); err != nil {

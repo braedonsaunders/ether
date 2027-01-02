@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -97,14 +98,36 @@ func (i *instance) Close(context.Context) error {
 }
 func (i *instance) Routes() []route.Route { return i.router.Routes() }
 
+var (
+	errUnknownPassword = errors.New("this is no app password for Files")
+	errOtherViewer     = errors.New("the username isn't that of the app password's viewer")
+)
+
+// names reports that name is the viewer's number, which the account page shows
+// for this, or a name the viewer goes by in Ether.
+func names(viewer *frontend.Viewer, name string) bool {
+	return name != "" && (name == strconv.FormatInt(viewer.ID, 10) ||
+		slices.ContainsFunc([]string{viewer.Username, viewer.ProfileName, viewer.Title, viewer.Email}, func(own string) bool {
+			return strings.EqualFold(name, strings.TrimSpace(own))
+		}))
+}
+
 func (i *instance) authenticate(r *http.Request) (*frontend.Viewer, frontend.Device, string, error) {
 	username, token, ok := r.BasicAuth()
 	if !ok || username == "" || token == "" {
 		return nil, frontend.Device{}, "", errors.New("missing app password")
 	}
 	viewer, err := i.host.Identity.Resolve(r.Context(), token)
-	if err != nil || viewer == nil || username != strconv.FormatInt(viewer.ID, 10) {
-		return nil, frontend.Device{}, "", errors.New("invalid app password")
+	if errors.Is(err, frontend.ErrIdentityUnavailable) {
+		return nil, frontend.Device{}, "", err
+	}
+	if err != nil || viewer == nil {
+		return nil, frontend.Device{}, "", errUnknownPassword
+	}
+	// The app password alone says whose it is. The name is checked so that a
+	// player set up for somebody else doesn't quietly show the wrong library.
+	if !names(viewer, strings.TrimSpace(username)) {
+		return nil, frontend.Device{}, "", errOtherViewer
 	}
 	sum := sha256.Sum256([]byte(token))
 	device := frontend.Device{ID: "webdav-" + hex.EncodeToString(sum[:16]), Client: "WebDAV", Product: "WebDAV"}
@@ -113,7 +136,15 @@ func (i *instance) authenticate(r *http.Request) (*frontend.Viewer, frontend.Dev
 func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 	mediasafety.SetHeaders(w)
 	viewer, device, credential, err := i.authenticate(r)
+	if frontend.SignInUnanswered(w, err) {
+		return
+	}
 	if err != nil {
+		// Players ask without a sign-in first. Neither the name nor the
+		// password is written down: either may be the other one, mistyped.
+		if i.host.Log != nil && (errors.Is(err, errUnknownPassword) || errors.Is(err, errOtherViewer)) {
+			i.host.Log.Info("WebDAV sign-in refused", "reason", err.Error())
+		}
 		w.Header().Set("WWW-Authenticate", `Basic realm="Ether WebDAV", charset="UTF-8"`)
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return

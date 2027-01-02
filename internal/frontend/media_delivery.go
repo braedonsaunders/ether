@@ -30,6 +30,50 @@ func TrackEncodedResponse(w http.ResponseWriter, r *http.Request, playback Playb
 	return w, func() {}
 }
 
+// startupStreamBytes is more than the header of a converted film that is one long
+// response: what comes after it is picture and sound.
+const startupStreamBytes = 1 << 20
+
+// TrackEncodedStream is TrackEncodedResponse for a converted film that is one long
+// response. It has no pieces to complete, so its start is delivered with the first bytes
+// after the header.
+func TrackEncodedStream(w http.ResponseWriter, r *http.Request, playback Playback, playID string) (http.ResponseWriter, func()) {
+	w, finish := TrackEncodedResponse(w, r.WithContext(core.WithOneFile(r.Context())), playback, playID)
+	if films, ok := playback.(interface {
+		FilmWrites(string) (func(), func(int))
+	}); ok && r.Method == http.MethodGet && playID != "" {
+		if offer, took := films.FilmWrites(playID); offer != nil {
+			w = &filmWriter{w, offer, took}
+		}
+	}
+	r = ObserveStartupSegment(r, playback, playID, true)
+	left := startupStreamBytes
+	return MeterMediaResponse(w, func(n int) {
+		if left > 0 {
+			if left -= n; left <= 0 {
+				core.NoteStartupSegmentDelivered(r.Context())
+			}
+		}
+	}), finish
+}
+
+// filmWriter tells when the app of a film takes something.
+type filmWriter struct {
+	http.ResponseWriter
+	offer func()
+	took  func(int)
+}
+
+func (w *filmWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *filmWriter) Write(p []byte) (n int, err error) {
+	return core.WriteParts(p, func(part []byte) (n int, err error) {
+		w.offer()
+		defer func() { w.took(n) }()
+		return w.ResponseWriter.Write(part)
+	})
+}
+
 // ObserveStartupSegment binds a video segment response to its source playback.
 func ObserveStartupSegment(r *http.Request, playback Playback, playID string, videoSegment bool) *http.Request {
 	if r.Method == http.MethodGet && videoSegment {
@@ -92,3 +136,9 @@ func (w *mediaDeliveryWriter) Write(p []byte) (int, error) {
 	}
 	return n, err
 }
+
+// WithPressed and Pressed carry when a request to play came in.
+var (
+	WithPressed = core.WithPressed
+	Pressed     = core.Pressed
+)

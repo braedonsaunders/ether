@@ -82,6 +82,9 @@ func (i *instance) theme(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	viewer, err := scopes.GrantScopeCurrent(r.Context(), grant.scope, grant.device)
+	if frontend.SignInUnanswered(w, err) {
+		return
+	}
 	if err != nil {
 		http.NotFound(w, r)
 		return

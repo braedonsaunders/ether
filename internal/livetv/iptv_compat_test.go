@@ -2,6 +2,7 @@ package livetv
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -286,5 +287,61 @@ func TestViewerCompatibilityOverrideIsolation(t *testing.T) {
 	info, err := s.Tune(ctx, &core.User{ID: 2}, channel.ID, core.ClientCaps{ClientID: "2", VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}})
 	if err != nil || !info.Channel.Transcode || len(tc.requests) != 2 {
 		t.Fatalf("channel setting lost: %+v %v", info, err)
+	}
+}
+
+func TestCopyFirstHEVCFields(t *testing.T) {
+	s := testService(t, Options{Transcoder: &compatibilityTranscoder{}})
+	ss := &session{copyFirst: true, caps: core.ClientCaps{Protocol: "vela", Platform: "tvOS", VideoCodecs: []string{"hevc", "h264"}, HLSContainers: []string{"fmp4"}}}
+	info := core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", Width: 1920, Height: 1080, FrameRate: 25, Interlaced: true, HEVCFieldSequence: true}}}
+	d, _, steady := s.relayPlan(ss, info)
+	if !d.EncodesVideo(info) || steady {
+		t.Fatalf("field decision: %+v steady=%v", d, steady)
+	}
+	out := liveRelayInfo(info, d)
+	if v := out.Video(); v.HEVCFieldSequence || v.Interlaced || v.Height != 1080 {
+		t.Fatalf("output: %+v", v)
+	}
+	if n, den := steadyRate(info.Video()); n != 25 || den != 1 {
+		t.Fatalf("field rate doubled: %d/%d", n, den)
+	}
+	info.Video().HEVCFieldSequence = false
+	if d, _, _ := s.relayPlan(ss, info); !d.VideoCopy {
+		t.Fatalf("lost HEVC frame copy: %+v", d)
+	}
+}
+
+func TestHEVCProgramChange(t *testing.T) {
+	s := testService(t, Options{Transcoder: &compatibilityTranscoder{}})
+	ss := &session{copyFirst: true, caps: core.ClientCaps{Protocol: "vela", Platform: "tvOS", VideoCodecs: []string{"hevc", "h264"}, HLSContainers: []string{"fmp4"}, AudioCodecs: []string{"aac"}}}
+	info := core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Codec: "hevc", Width: 1920, Height: 1080}, {Type: "audio", Index: 1, Codec: "aac", Channels: 2}}}
+	d, cut, _ := s.relayPlan(ss, info)
+	p := s.newRelayProducer(ss, info, relayCaps(ss.caps), d, cut)
+	// The Lab streams differ in their SPS but have the same display size.
+	format := func(sps string) mediaFormat {
+		b, err := hex.DecodeString("000001" + sps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := mediaFormat{video: "hevc", known: true, fromInput: true, audio: []audioFormat{{codec: "ac3", channels: 2}}}
+		f.readHEVC(b)
+		return f
+	}
+	fields := format("42010101600000030040000003000003007ba003c080221f7965654a4c2f0168680000030008000003032040")
+	frame := format("420101016000000300900000030000030078a003c0801107cb965654a4c2f0168080000003008000000c84")
+	p.info, p.dec = p.reopenPlan(fields)
+	if v := p.info.Video(); !v.HEVCFieldSequence || v.Height != 1080 || v.CodedHeight != 540 || p.dec.VideoCopy || info.Video().HEVCFieldSequence {
+		t.Fatalf("to fields: %+v %+v", v, p.dec)
+	}
+	output := frame
+	output.fromInput = false
+	for _, f := range []mediaFormat{output, format("420101")} {
+		if x, _ := p.reopenPlan(f); !x.Video().HEVCFieldSequence {
+			t.Fatal("output or truncated SPS overrode source")
+		}
+	}
+	p.info, p.dec = p.reopenPlan(frame)
+	if v := p.info.Video(); v.HEVCFieldSequence || v.Interlaced || v.Height != 1080 || v.CodedHeight != 1080 || !p.dec.VideoCopy {
+		t.Fatalf("to frames: %+v %+v", v, p.dec)
 	}
 }

@@ -22,12 +22,11 @@ import (
 // tracks: indexer client, resolver and playback manager. Only the indexer's
 // server, the Usenet reads and the media probe are stand-ins.
 type nextEpisodeChain struct {
-	h         *harness
-	resolver  *resolver.Service
-	fleet     *newznab.Manager
-	e1, e2    core.RatingKey
-	caps      core.ClientCaps
-	allowance *core.NextEpisodeAllowance
+	h        *harness
+	resolver *resolver.Service
+	fleet    *newznab.Manager
+	e1, e2   core.RatingKey
+	caps     core.ClientCaps
 
 	copies   atomic.Int32 // releases the indexer has of each episode
 	mu       sync.Mutex
@@ -58,7 +57,6 @@ func newNextEpisodeChain(t *testing.T, copies int, ix config.Indexer, prefetch b
 	t.Helper()
 	c := &nextEpisodeChain{
 		e1: core.EpisodeKey(1396, 4, 1), e2: core.EpisodeKey(1396, 4, 2), caps: defaultCaps("phone"),
-		allowance: &core.NextEpisodeAllowance{},
 	}
 	c.caps.Protocol = "plex"
 	c.copies.Store(int32(copies))
@@ -145,7 +143,6 @@ func (c *nextEpisodeChain) prepare(t *testing.T) []string {
 	t.Helper()
 	done := make(chan struct{})
 	ctx := core.WithNextEpisodePreparation(core.WithUnattendedSearch(t.Context()), c.e1, nil)
-	ctx = core.WithNextEpisodeAllowance(ctx, c.allowance)
 	if c.h.m.PrewarmWithOutcome(ctx, owner, c.e2, c.caps, core.PrewarmOptions{Reason: core.PrewarmNextEpisode, PrefetchBytes: 48 << 20, DuringPlayback: true},
 		func(core.PrefetchResult) { close(done) }) == core.PrewarmScheduled {
 		<-done
@@ -173,6 +170,27 @@ func TestNextEpisodeKnownReleaseIsDownloadedOnce(t *testing.T) {
 	c.play(t)
 	if got := c.prepare(t); !slices.Equal(got, []string{"nzb e2-0"}) || !c.measured() {
 		t.Fatalf("asked %v, measured %v; want one NZB and measured tracks", got, c.measured())
+	}
+}
+
+// Its file is reported while episode 1 still plays, so that its skip markers are there
+// when it begins by itself.
+func TestNextEpisodeIsReportedBeforeItBegins(t *testing.T) {
+	c := newNextEpisodeChain(t, 1, config.Indexer{}, true)
+	var told []core.RatingKey
+	c.h.m.deps.OnUpNext = func(key core.RatingKey, info core.MediaInfo) {
+		if info.Estimated || info.Duration <= 0 {
+			t.Errorf("%v is reported with %v", key, info.Duration)
+		}
+		told = append(told, key)
+	}
+	c.play(t)
+	if len(told) != 0 {
+		t.Fatalf("a play reports %v", told)
+	}
+	c.prepare(t)
+	if !slices.Equal(told, []core.RatingKey{c.e2}) {
+		t.Fatalf("reported %v, want episode 2 once", told)
 	}
 }
 

@@ -121,6 +121,7 @@ var tierTouchSources = []touchSource{
 	{table: "resolver_title_blocks", column: "rating_key", tierA: true},
 	{table: "resolver_runtime_allowances", column: "rating_key", tierA: true}, // "Allow this release" is an owner action.
 	{table: "livetv_channels", column: "data", form: touchScan},
+	{table: "livetv_reminders", column: "data", form: touchScan},
 	{table: "livetv_personal", column: "rundown", form: touchScan},
 	{table: "livetv_personal_programmes", column: "data", form: touchScan},
 	{table: "migrate_watchlist", column: "key", tierA: true},
@@ -215,7 +216,6 @@ var tierTouchSources = []touchSource{
 var tierUntouchedTables = []string{
 	"catalog_title_short_", "catalog_alt_short_", "catalog_short_bootstrap", // Derived short-search index and repair state.
 	"catalog_person_search_fold", // Unicode mapping, independent of titles.
-	"catalog_person_title_rank",  // Derived from titles and credits by triggers.
 	"arr_downloaded_",            // Rebuilt from arr_titles, which already pins the parent keys.
 	// Pending favourite-episode alert totals carry their own show and episode
 	// text, so delivering them never reads the catalogue row.
@@ -227,6 +227,9 @@ var tierUntouchedTables = []string{
 	"markers_cache_reset", // Singleton flag for the marker cache format backfill.
 	// Sealed playback reservations name a session and generation, never a title.
 	"clusterplayback_unpublished",
+	// A sealed record per running play, gone when it ends. Its title is in the
+	// play's plex_sessions row, a touch source.
+	"clusterplayback_plays",
 	// Receipt claims are durable until expiry to enforce at-most-once
 	// interactions. The digest and action carry no title key.
 	"experience_receipt_token_claims",
@@ -253,14 +256,14 @@ var tierUntouchedTables = []string{
 	// Per-viewer counters track changes to watchlist_items, which holds the title keys.
 	"watchlist_revisions",
 	"watchlist_home_items", // Home saved-title projection maintained by watchlist_items triggers, which already keep the title keys.
-	"loudness_",            // Measured loudness, rebuilt on the next play-through.
+	"loudness_",            // Measured loudness is an extra; no title is kept for it.
 	"personalize_meta",     // One-time migration markers, no titles.
 	// Revision and sequencing rows scoped to a viewer, or aggregated globally.
 	"favorites_kind_revisions", "watchlist_snapshot_order", "personalize_ranker_outcomes",
 	"prerolls_cleanup", // Pending storage cleanup by pre-roll clip ID and sequence.
 	// Release identity memory (blocklist links, failed grabs) names releases, not titles.
 	"resolver_content_links",
-	"resolver_failed_grabs",
+	"resolver_failed_grabs", "resolver_copy_holders",
 	// A stored search's candidates; its history row holds the title keys.
 	"resolver_history_candidates",
 	// The NZB vault keeps release payloads and aliases; a removed title's
@@ -331,7 +334,7 @@ var tierUntouchedTables = []string{
 	"livetv_channel_epoch", "livetv_plex_guide_gate", "livetv_source_history", "livetv_login_", "artwork_image_",
 	// Channel asset digests and derived schedule checkpoints do not keep catalogue titles.
 	"livetv_channel_assets", "livetv_strip_checkpoints",
-	"subtitles_auto_attempts", "subtitles_auto_provider_pause",
+	"subtitles_auto_attempts", "subtitles_auto_releases", "subtitles_auto_provider_pause",
 	// Libraries hold owner filter definitions and plugin-owned items; a
 	// plugin match naming a removed title is promoted again on open.
 	"libraries", "libraries_", "plugin_", "plugins_setup", "plugins_schedule_runs",
@@ -390,7 +393,7 @@ var tierUntouchedTables = []string{
 	"live_event_reveals", "viewer_push_liveevent_claims",
 	"sessions_devices", "sessions_play_caps", "sessions_lazy_", "sessions_sample_receipts", "sessions_delivery_tokens", "sessions_version_revocations",
 	"sessions_xtream_connections", "viewer_alert_preferences", "viewer_episode_scan", "viewer_policy_",
-	"viewer_contact_info", "viewer_push_subscriptions", "favorites_mirror", "notinterested_revisions", "state_playlist_markers",
+	"viewer_contact_info", "viewer_push_subscriptions", "favorites_mirror", "favorites_heart", "notinterested_revisions", "state_playlist_markers",
 	"favorites_plex_channels", // Last imported Plex guide snapshot, keyed by channel ID.
 	"state_playlist_posters",  // Custom playlist artwork, keyed by playlist; never names a title.
 	"state_source_sequence", "simkl_devices", "simkl_post_pacing", "simkl_tokens", "trakt_tokens", "trakt_progress_cursor", "trakt_progress_echo",
@@ -401,7 +404,7 @@ var tierUntouchedTables = []string{
 	// An impression does not keep the titles it displayed in the catalogue.
 	"personalize_home_impressions", "personalize_home_rank_labels",
 	"personalize_recommendation_days", "personalize_recommendation_deliveries", "personalize_recommendation_starts", "personalize_recommendation_upgrades", "personalize_row_impressions", "personalize_serves", "personalize_pages", "trackprefs_rules",
-	"episodeorder_groups", "watchlist_meta", "watchlist_settings", "watchlist_community_jobs", "watchlist_community_locks", "watchlist_availability_jobs", "migrate_plans",
+	"episodeorder_groups", "watchlist_meta", "watchlist_settings", "watchlist_trakt_status", "watchlist_community_jobs", "watchlist_community_locks", "watchlist_availability_jobs", "migrate_plans",
 	"episodeorder_positions", // Episode-group coordinates derived from episodeorder_groups; preferences already keep chosen shows.
 	// Cluster, placement, playback plumbing (titles only through the
 	// scanned sources above).
@@ -409,6 +412,8 @@ var tierUntouchedTables = []string{
 	"placement_claims", "placement_displaced", "placement_displaced_claims", "placement_history_", "placement_policy", "placement_pools",
 	"placement_removed_targets", "placement_targets", "placement_ledger", "playback_payload_",
 	"livetv_readiness", "livetv_refresh_leases", "livetv_source_refresh", "livetv_showcase",
+	"livetv_source_order",    // Source and group identifiers with a sorting preference, no title keys.
+	"livetv_cleanup_rules",   // Channel groups, kept channel IDs and a revision. No catalogue title keys.
 	"livetv_title_lengths",   // Lengths of titles that livetv_channels and livetv_personal name.
 	"livetv_catchup_watch",   // Catch-up watch state names airings (channel and start), never a title.
 	"livetv_catchup_ratings", // Maps Live TV guide content-rating labels to enforcement levels; holds no title keys.
@@ -421,6 +426,7 @@ var tierUntouchedTables = []string{
 	// repeats its rating keys, so it does not independently pin titles.
 	"stats_report_viewer_hours", "stats_report_title_hours", "stats_report_breakdown_minutes",
 	"stats_report_edges", "stats_report_edge_hours", "stats_source_play_hours",
+	"stats_report_fill",         // The watermark row of their fill; no title references.
 	"stats_history_labels",      // Activity search labels are derived from stats_plays, which already pins titles.
 	"stats_history_labels_fill", // The label backfill's watermark row; no title references.
 	"stats_live_home",           // Live watch totals keyed by channel ID.
@@ -430,6 +436,7 @@ var tierUntouchedTables = []string{
 	"plugins_remote_hashes", "plugins_remote_hash_budget", "plugins_hash_cache", "plugins_kv_usage", "plugins_event_log", "plugins_grants", "plugins_health", "plugins_installed", "plugins_logs",
 	"plugins_proposals", "season_viewer_prefs", "plugins_settings", "plugins_derived_secrets", "agent_approvals", "agent_audit", "agent_secret_requests",
 	"agent_threads", "assistant_upgrades", "schema_migrations", "sqlite_",
+	"appprefs_viewers", // How a viewer's apps play; names no title.
 }
 
 // tierTouched is the set of titles the touch sources name, collapsed to

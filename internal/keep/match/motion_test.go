@@ -15,7 +15,7 @@ import (
 // list says nothing of it.
 func TestReduceMotion(t *testing.T) {
 	const transfer, queue = debrid.ObservedTransfer, debrid.ObservedQueue
-	const turn, waits = debrid.KeepPhaseTransfer, debrid.KeepPhaseWaits
+	const turn, waits, queued = debrid.KeepPhaseTransfer, debrid.KeepPhaseWaits, debrid.KeepPhaseQueued
 	for _, tc := range []struct {
 		name     string
 		kind     debrid.ItemKind
@@ -30,7 +30,7 @@ func TestReduceMotion(t *testing.T) {
 		{"it waits", 0, transfer, waits, 0, keep.Motion{State: keep.MotionWaiting, Told: true}},
 		{"a progress alone", 0, transfer, 0, 7, keep.Motion{State: keep.MotionUnknown, Told: true, Progress: 7e6}},
 		{"nothing said", 0, transfer, 0, -1, keep.Motion{State: keep.MotionUnknown}},
-		{"a queue entry, which has no progress", queue, transfer, waits, -1, keep.Motion{State: keep.MotionWaiting}},
+		{"a queue entry, which has no progress", queue, transfer, queued, -1, keep.Motion{State: keep.MotionQueued}},
 		{"failed", 0, debrid.ObservedFailed, 0, 7, keep.Motion{}},
 		{"waits for its selection", 0, debrid.ObservedAwaitSelection, 0, 0, keep.Motion{}},
 	} {

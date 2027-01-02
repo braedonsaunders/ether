@@ -117,8 +117,7 @@ func (e *Engine) startStagedHealth(parent context.Context, st stagedStart) bool 
 		var err error
 		switch {
 		case out.missing > 0:
-			evidence.ConfirmMissing(out.absentID)
-			err = fmt.Errorf("stream: %d of %d sampled articles of %s missing (background stage: %s): %w", out.missing, out.total, st.name, out.reason, core.ErrArticleMissing)
+			err = missingSample(ctx, out.absentID, fmt.Sprintf("stream: %d of %d sampled articles of %s missing (background stage: %s)", out.missing, out.total, st.name, out.reason))
 		case out.err != nil:
 			err = out.err
 		default:

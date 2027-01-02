@@ -314,8 +314,14 @@ func TestExactVersionHandlePlanOpenAndSessionBinding(t *testing.T) {
 		ps.Resolution = &core.Resolution{Release: core.Release{ID: "different"}}
 	}
 	playback.mu.Unlock()
+	if err = service.MatchSession(ctx, scope, handle, session.ID); err != nil {
+		t.Fatalf("the play went on with another copy: %v", err)
+	}
+	broker.mu.Lock()
+	broker.sessions[session.ID].sourcePinned = true
+	broker.mu.Unlock()
 	if err = service.MatchSession(ctx, scope, handle, session.ID); err == nil {
-		t.Fatal("changed source matched")
+		t.Fatal("changed source of a promised file matched")
 	}
 	req.Device = core.Device{ID: "another"}
 	otherScope := scope
@@ -421,7 +427,7 @@ func (p *sourceChangedPlayback) PrepareSurface(ctx context.Context, v *core.User
 	return ps, nil
 }
 
-func TestExplicitReplayRefusesWhenReleaseRevisionChanges(t *testing.T) {
+func TestAPickedVersionGivesWayUnlessItIsKept(t *testing.T) {
 	ctx := context.Background()
 	db := store.OpenTest(t)
 	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
@@ -495,10 +501,16 @@ func TestExplicitReplayRefusesWhenReleaseRevisionChanges(t *testing.T) {
 	if _, err := service.Resolve(ctx, scope, handle); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("withdrawn handle resolved after failed open: %v", err)
 	}
-	req.Intent.AllowVersionFallback = true
+	req.Intent.AllowVersionFallback, req.Intent.KeepVersion = true, true
 	if _, err := broker.Plan(ctx, req); !errors.Is(err, core.ErrVersionUnavailable) || playback.fallbackCalls != 0 {
-		t.Fatalf("listed pick changed sources: fallback=%d, err=%v", playback.fallbackCalls, err)
+		t.Fatalf("a kept pick changed sources: fallback=%d, err=%v", playback.fallbackCalls, err)
 	}
+	req.Intent.KeepVersion = false
+	auto, err := broker.Plan(ctx, req)
+	if err != nil || auto.ReleaseID != "fallback-release" || auto.VersionHandle != handle || playback.fallbackCalls != 1 {
+		t.Fatalf("a broken pick without another copy: plan=%+v err=%v", auto, err)
+	}
+	playback.fallbackCalls = 0
 
 	service.(frontend.VersionOfferRecorder).RememberVersionOffer(scope, handle, core.ReleaseVariant{
 		ID: "stale-release", Release: core.Release{ID: "stale-release", Info: core.ReleaseInfo{Height: 1080}},

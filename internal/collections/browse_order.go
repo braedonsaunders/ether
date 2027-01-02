@@ -119,6 +119,17 @@ func specDocumentArgs(raw string) []any {
 	return append(specBrowseArgs(raw), foldedCardName(raw))
 }
 
+// specDocumentChange is specDocumentColumns for a document whose stored type and mode are
+// these. Writing them, even as they are, has the dates of the collection worked out anew from
+// all of its titles (collections_release_spec_change), so they are left alone when they stay.
+func specDocumentChange(raw, storedType string, storedMode int) (columns string, args []any) {
+	args = specDocumentArgs(raw)
+	if args[3] != storedType || args[4] != storedMode {
+		return specDocumentColumns, args
+	}
+	return strings.Replace(specDocumentColumns, ",browse_type=?,browse_mode=?", "", 1), append(args[:3:3], args[5])
+}
+
 func specBrowseArgs(raw string) []any {
 	var spec core.CollectionSpec
 	if err := json.Unmarshal([]byte(raw), &spec); err != nil {

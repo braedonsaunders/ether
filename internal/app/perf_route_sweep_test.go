@@ -826,7 +826,14 @@ func replayScalingRoutes(t *testing.T, ctx context.Context, initial *App, opts O
 	}
 	port := server.Listener.Addr().(*net.TCPAddr).Port
 	runner := perfharness.NewRunner(port, true, viewers)
-	runner.SetSweepReadFixtures(mediuxReads)
+	keptReads, keptOthers, err := seedRouteSweepKept(ctx, initial, viewers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maps.Copy(keptReads, mediuxReads)
+	maps.Copy(keptReads, routeSweepEventReads())
+	runner.SetSweepReadFixtures(keptReads)
+	runner.SetSweepConsoleReads(keptOthers)
 	runner.ReverseSweepOrder(os.Getenv(routeSweepReverseEnv) == "1")
 	defer runner.Close()
 	runner.SetRequestTime(perfGateNow())
@@ -1148,7 +1155,15 @@ func newRouteSweepWorker(ctx context.Context, opts Options, replica routeSweepRe
 			a.perf.mu.Lock()
 			a.perf.asyncTrace = true
 			a.perf.sweepCollect = true
-			a.perf.sweepSettle = a.settleRouteSweepApp
+			a.perf.sweepSettle = func(ctx context.Context) bool {
+				if !a.settleRouteSweepApp(ctx) {
+					return false
+				}
+				if tag, _ := ctx.Value(perfRequestTag{}).(string); isMeasuredSweepTag(tag) {
+					stats.ranBehind(routeSweepTagRoute(tag), awaitRequestStatements(ctx, routeSweepBehindLimit))
+				}
+				return a.waitForIdle(ctx) == nil
+			}
 			a.perf.sweepTrace = func(rec PerfTraceRecord) {
 				recent[rec.Tag] = rec
 			}
@@ -1157,6 +1172,11 @@ func newRouteSweepWorker(ctx context.Context, opts Options, replica routeSweepRe
 			defer cancel()
 			if err := a.waitForIdle(settleCtx); err != nil {
 				return fmt.Errorf("waiting for cold fixture startup: %w", err)
+			}
+			if pluginShelf {
+				if err := readRouteSweepSchedule(settleCtx, a.liveEvents); err != nil {
+					return err
+				}
 			}
 			if domain, err = store.LineageDomain(settleCtx, a.db); err != nil {
 				return fmt.Errorf("naming the cold fixture's database: %w", err)
@@ -1236,6 +1256,43 @@ func newRouteSweepWorker(ctx context.Context, opts Options, replica routeSweepRe
 		}
 		closeApp()
 		server.Close()
+	}
+}
+
+// routeSweepBehindLimit ends the wait for a statement that hangs. The server itself ends
+// the count of a list after two minutes, and the longest one measured took less than 8 seconds.
+const routeSweepBehindLimit = 3 * time.Minute
+
+// awaitRequestStatements waits for the statements of the request in ctx, and of no other
+// work, that still run when it has been answered. A page doesn't wait longer than three
+// seconds for the exact number of its titles; the count goes on behind it, and what it reads
+// can only be told once it has ended. It returns the statements that ran on and how long.
+// One that doesn't end in limit is left open: then the route's measurement fails for it.
+func awaitRequestStatements(ctx context.Context, limit time.Duration) map[string]time.Duration {
+	stats := store.QueryStatsFrom(ctx)
+	if stats == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	began, behind := time.Now(), map[string]time.Duration{}
+	for {
+		open := false
+		for _, statement := range stats.Statements() {
+			if statement.Open != 0 {
+				open = true
+				id := sha256.Sum256([]byte(statement.SQL))
+				behind[fmt.Sprintf("SQL %x", id[:6])] = time.Since(began)
+			}
+		}
+		if !open {
+			return behind
+		}
+		select {
+		case <-ctx.Done():
+			return behind
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 }
 
@@ -1344,6 +1401,20 @@ type routeSweepSetupStats struct {
 	unwatched int            // no measured request ran, so nothing was watched
 	// Lives in which the App changed a table while no traced request wrote.
 	appWrites map[string]int
+	// Statements that ran on when their request had been answered, and how long at most.
+	behind map[string]time.Duration
+}
+
+// ranBehind records the statements a measured request left running, for the report.
+func (s *routeSweepSetupStats) ranBehind(route string, statements map[string]time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for statement, took := range statements {
+		if s.behind == nil {
+			s.behind = map[string]time.Duration{}
+		}
+		s.behind[route+": "+statement] = max(took, s.behind[route+": "+statement])
+	}
 }
 
 type routeSweepBackground struct {
@@ -1473,6 +1544,13 @@ func (s *routeSweepSetupStats) String() string {
 	}
 	if len(s.appWrites) != 0 {
 		text += ". While routes were measured, the App's own background work changed: " + list(s.appWrites, "lives")
+	}
+	if len(s.behind) != 0 {
+		names := slices.Sorted(maps.Keys(s.behind))
+		for i, name := range names {
+			names[i] = fmt.Sprintf("%s (%s)", name, s.behind[name].Round(time.Millisecond))
+		}
+		text += fmt.Sprintf(". %d statements still ran when their request had been answered; the sweep waited for them and counted their work: %s", len(names), strings.Join(names, "; "))
 	}
 	if s.setup != 0 {
 		text += fmt.Sprintf(". Restored %d times after a set-up request wrote while a route was watched", s.setup)

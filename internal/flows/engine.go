@@ -70,7 +70,6 @@ type EngineOptions struct {
 	// Cluster is nil or Solo (useful in tests with simulated clusterbus.Hub).
 	EnableBridge bool
 
-	OnFlowsChanged  func(flowID string)
 	OnRunUpdated    func(run Run)
 	OnAutoDisable   func(flow Flow, run Run)
 	OnLeaderStarted func()
@@ -225,9 +224,6 @@ func NewEngine(opts EngineOptions) *Engine {
 				pctx, cancel := context.WithTimeout(context.Background(), outboxPublishTimeout)
 				_ = e.cbus.Publish(pctx, TopicFlowsChanged, []byte(flowID))
 				cancel()
-			}
-			if e.opts.OnFlowsChanged != nil {
-				e.opts.OnFlowsChanged(flowID)
 			}
 		})
 	}
@@ -481,25 +477,6 @@ func (e *Engine) handleLocalBusEvent(ctx context.Context, ev events.Envelope) {
 	}
 	if runsCreated > 0 || waitersMatched > 0 {
 		e.kickWork()
-	}
-}
-
-// NotifyFlowsChanged refreshes the engine's compiled flow index, reconciles
-// schedules, and broadcasts updated subscriptions across the cluster.
-func (e *Engine) NotifyFlowsChanged(ctx context.Context, flowID string) {
-	if e.IsLeading() {
-		if err := e.ReloadFlows(ctx); err != nil && ctx.Err() == nil {
-			e.logger.Warn("flows: reload after change failed", "flowId", flowID, "err", err)
-		}
-		e.broadcastSubscriptions(ctx)
-		e.kickWork()
-	} else if e.cbus != nil {
-		pctx, cancel := context.WithTimeout(ctx, outboxPublishTimeout)
-		_ = e.cbus.Publish(pctx, TopicFlowsChanged, []byte(flowID))
-		cancel()
-	}
-	if e.opts.OnFlowsChanged != nil {
-		e.opts.OnFlowsChanged(flowID)
 	}
 }
 
@@ -1743,9 +1720,6 @@ func (e *Engine) recordFlowOutcome(ctx context.Context, flow Flow, run Run, fail
 		}
 		if e.opts.OnAutoDisable != nil {
 			e.opts.OnAutoDisable(flow, run)
-		}
-		if _, isSQL := e.store.(*SQLStore); !isSQL && e.opts.OnFlowsChanged != nil {
-			e.opts.OnFlowsChanged(flow.ID)
 		}
 		e.broadcastSubscriptions(ctx)
 	}

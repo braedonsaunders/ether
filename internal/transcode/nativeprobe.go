@@ -279,7 +279,7 @@ func ProbeSource(ctx context.Context, src io.ReaderAt, size int64) (*core.MediaI
 			applyMKVStreamFactsWithin(ctx, src, size, m, mkvFactsWait)
 			return m, nil
 		}
-		applyMKVTagBitrates(ctx, src, size, m)
+		applyMKVTagFacts(ctx, src, size, m)
 		applyMKVHeaderBitrates(ctx, src, size, m)
 		return m, nil
 	case isISOBMFF(head):
@@ -294,6 +294,11 @@ const mkvFactsWait = 750 * time.Millisecond
 
 // mkvFactsReadLimit bounds the statistics reads that outlive mkvFactsWait.
 const mkvFactsReadLimit = 30 * time.Second
+
+// mkvDurationSlack is how much longer the Matroska Segment header duration
+// may be than the longest video or audio track before the track duration is
+// trusted as the real playable end.
+const mkvDurationSlack = 2 * time.Second
 
 // applyMKVStreamFactsWithin applies the tag and AC-3 header bitrates that
 // arrive within wait, exactly as reads bounded by wait would. The reads keep
@@ -310,24 +315,29 @@ func applyMKVStreamFactsWithin(ctx context.Context, src io.ReaderAt, size int64,
 	work.Streams = slices.Clone(m.Streams)
 	// Each step applies all of its facts or none; publishing after each
 	// keeps what a read bounded by wait would have kept.
-	steps := make(chan []core.StreamInfo, 2)
+	type factsStep struct {
+		streams  []core.StreamInfo
+		duration time.Duration
+	}
+	steps := make(chan factsStep, 2)
 	var timedOut atomic.Bool
 	go func() {
 		defer cancel()
-		applyMKVTagBitrates(readCtx, src, size, &work)
-		steps <- slices.Clone(work.Streams)
+		applyMKVTagFacts(readCtx, src, size, &work)
+		steps <- factsStep{slices.Clone(work.Streams), work.Duration}
 		if timedOut.Load() {
 			return
 		}
 		applyMKVHeaderBitrates(readCtx, src, size, &work)
-		steps <- slices.Clone(work.Streams)
+		steps <- factsStep{slices.Clone(work.Streams), work.Duration}
 	}()
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	for range 2 {
 		select {
-		case streams := <-steps:
-			m.Streams = streams
+		case step := <-steps:
+			m.Streams = step.streams
+			m.Duration = step.duration
 		case <-timer.C:
 			timedOut.Store(true)
 			stop()
@@ -745,15 +755,12 @@ func probeMKVTrailer(ctx context.Context, src io.ReaderAt, size int64, m *core.M
 	if err != nil {
 		return changed
 	}
-	if applyParsedBitrates(m, parsed, mkvTrackBitrates(element(mkvTags))) {
-		changed = true
-	}
-	return changed
+	return applyMKVTrackTags(m, parsed, element(mkvTags)) || changed
 }
 
-// applyMKVTagBitrates copies mkvmerge BPS tags onto streams that do not
-// already have a bitrate. Chapters stay untouched.
-func applyMKVTagBitrates(ctx context.Context, src io.ReaderAt, size int64, m *core.MediaInfo) bool {
+// applyMKVTagFacts applies mkvmerge track bitrates and durations.
+// Chapters stay untouched.
+func applyMKVTagFacts(ctx context.Context, src io.ReaderAt, size int64, m *core.MediaInfo) bool {
 	if m == nil || m.Container != "mkv" || size <= 0 {
 		return false
 	}
@@ -846,7 +853,7 @@ func applyMKVTagBitrates(ctx context.Context, src io.ReaderAt, size int64, m *co
 	if err != nil {
 		return false
 	}
-	return applyParsedBitrates(m, parsed, mkvTrackBitrates(b))
+	return applyMKVTrackTags(m, parsed, b)
 }
 
 // applyMKVHeaderBitrates fills stream bitrates the container statistics tags
@@ -1030,6 +1037,7 @@ func assignContainerVideoBitrate(m *core.MediaInfo) {
 	m.Streams[video].BitrateKbps = m.BitrateKbps - audio
 }
 
+// applyParsedBitrates copies matched tags onto streams.
 func applyParsedBitrates(m *core.MediaInfo, parsed []mkvTrack, bps map[uint64]int) bool {
 	if m == nil || len(bps) == 0 {
 		return false
@@ -1437,9 +1445,22 @@ func (t mkvTrack) video(si *core.StreamInfo) error {
 	return nil
 }
 
+// Preserve coded dimensions. Some containers already name the full frame.
+func applyFieldGeometry(si *core.StreamInfo, f spsFacts) {
+	if f.fieldHeight == 0 {
+		return
+	}
+	si.HEVCFieldSequence = true
+	if uint64(si.Height) == f.fieldHeight {
+		si.Height *= 2
+		si.DisplayAspectRatio = ""
+	}
+}
+
 // spsPicture records the sample aspect ratio and colour the SPS VUI
 // signals. A container's own values (mkvColour, colr, pasp) replace them.
 func spsPicture(si *core.StreamInfo, f spsFacts) {
+	applyFieldGeometry(si, f)
 	if f.interlaced != nil {
 		setScanFact(si, *f.interlaced)
 	}
@@ -2059,16 +2080,78 @@ func mkvChaptersOf(b []byte, duration time.Duration) []core.Chapter {
 	return out
 }
 
-// mkvTrackBitrates reads mkvmerge's per-track BPS statistics tags.
-func mkvTrackBitrates(b []byte) map[uint64]int {
+// applyParsedDurations shortens the Segment header duration to the longest
+// video or audio track end, but only when every video and audio track has a
+// valid DURATION tag and the header overstates that end by more than
+// mkvDurationSlack. It never cuts a declared video or audio track: a longer
+// second audio track keeps the end it declares. A missing or malformed track
+// duration and audio-only files keep the header duration. Subtitle and other
+// tracks never count.
+func applyParsedDurations(m *core.MediaInfo, parsed []mkvTrack, durations map[uint64]time.Duration) bool {
+	if m == nil || m.Duration <= 0 || len(durations) == 0 {
+		return false
+	}
+	var longest time.Duration
+	sawVideo := false
+	for _, t := range parsed {
+		switch t.kind {
+		case mkvTrackKindVideo:
+			sawVideo = true
+		case mkvTrackKindAudio:
+		default:
+			continue
+		}
+		d := durations[t.uid]
+		if d <= 0 {
+			return false
+		}
+		if d > longest {
+			longest = d
+		}
+	}
+	if !sawVideo || longest <= 0 || m.Duration-longest <= mkvDurationSlack {
+		return false
+	}
+	m.Duration = longest
+	return true
+}
+
+// mkvDurationTag parses an mkvmerge statistics DURATION value.
+func mkvDurationTag(v string) (time.Duration, bool) {
+	parts := strings.Split(strings.TrimSpace(v), ":")
+	if len(parts) != 3 {
+		return 0, false
+	}
+	h, err := strconv.Atoi(parts[0])
+	if err != nil || h < 0 {
+		return 0, false
+	}
+	mins, err := strconv.Atoi(parts[1])
+	if err != nil || mins < 0 || mins > 59 {
+		return 0, false
+	}
+	sec, err := strconv.ParseFloat(parts[2], 64)
+	if err != nil || math.IsNaN(sec) || math.IsInf(sec, 0) || sec < 0 || sec >= 60 {
+		return 0, false
+	}
+	total := float64(h)*3600 + float64(mins)*60 + sec
+	if total <= 0 || total*float64(time.Second) >= float64(math.MaxInt64) {
+		return 0, false
+	}
+	return time.Duration(total * float64(time.Second)), true
+}
+
+// applyMKVTrackTags reads BPS and DURATION together from the same track tags.
+func applyMKVTrackTags(m *core.MediaInfo, parsed []mkvTrack, b []byte) bool {
 	if b == nil {
-		return nil
+		return false
 	}
 	tags, ok := mkvNodes(b)
 	if !ok {
-		return nil
+		return false
 	}
-	out := map[uint64]int{}
+	bitrates := map[uint64]int{}
+	durations := map[uint64]time.Duration{}
 	for _, t := range tags {
 		if t.id != mkvTag {
 			continue
@@ -2079,6 +2162,7 @@ func mkvTrackBitrates(b []byte) map[uint64]int {
 		}
 		var uid uint64
 		bps := 0
+		var duration time.Duration
 		for _, f := range fs {
 			switch f.id {
 			case mkvTargets:
@@ -2099,16 +2183,27 @@ func mkvTrackBitrates(b []byte) map[uint64]int {
 						value = mkvString(x.body)
 					}
 				}
-				if strings.EqualFold(name, "BPS") || strings.EqualFold(name, "BPS-eng") {
+				switch upper := strings.ToUpper(name); {
+				case upper == "BPS" || upper == "BPS-ENG":
 					bps = int(atoi64(value) / 1000)
+				case upper == "DURATION" || strings.HasPrefix(upper, "DURATION-"):
+					// A remux can copy a shorter, stale tag beside the
+					// current one: the longest value never cuts a track.
+					if d, ok := mkvDurationTag(value); ok {
+						duration = max(duration, d)
+					}
 				}
 			}
 		}
 		if uid != 0 && bps > 0 {
-			out[uid] = bps
+			bitrates[uid] = bps
+		}
+		if uid != 0 && duration > 0 {
+			durations[uid] = max(durations[uid], duration)
 		}
 	}
-	return out
+	changed := applyParsedBitrates(m, parsed, bitrates)
+	return applyParsedDurations(m, parsed, durations) || changed
 }
 
 func incomplete(format string, args ...any) error {

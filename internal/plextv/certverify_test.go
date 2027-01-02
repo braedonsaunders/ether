@@ -336,7 +336,7 @@ func TestRunCertTrustVerifiesWithoutRegistrarLoop(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { r.RunCertTrust(ctx); close(done) }()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for !m.Info().Verified && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}

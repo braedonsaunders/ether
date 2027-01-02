@@ -78,8 +78,9 @@ func WrittenTitle(s string) string { return strings.Join(normalizeTitleFields(s)
 
 var apostrophes = strings.NewReplacer("'", "", "’", "")
 
-// leadingArticle returns the article that NormalizeTitle leaves out, or the initials
-// that the title begins with.
+// leadingArticle returns the article that NormalizeTitle leaves out, or initials that
+// spell one ("L.A."), which are none. Other initials are a word like any other: "K.G.B."
+// is written "KGB", too.
 func leadingArticle(s string) (article, initials string) {
 	letters := strings.FieldsFunc(apostrophes.Replace(strings.ToLower(s)), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
 	n := 0
@@ -90,7 +91,10 @@ func leadingArticle(s string) (article, initials string) {
 		n++
 	}
 	if n > 1 {
-		return "", strings.Join(letters[:n], "")
+		if initials = strings.Join(letters[:n], ""); len(stripLeadingArticle([]string{initials, ""})) > 1 {
+			initials = ""
+		}
+		return "", initials
 	}
 	fields := normalizeTitleFields(s)
 	if len(stripLeadingArticle(fields)) == len(fields) {
@@ -362,6 +366,24 @@ func splitNormalAKA(norm string) []string {
 		parts = append(parts, strings.Join(fields[start:], " "))
 	}
 	return parts
+}
+
+const germanLetters = "äöüßÄÖÜẞ"
+
+var germanSpelling = strings.NewReplacer(
+	"ä", "ae", "ö", "oe", "ü", "ue", "ß", "ss",
+	"Ä", "Ae", "Ö", "Oe", "Ü", "Ue", "ẞ", "SS",
+)
+
+// GermanSpelling writes title without umlauts and ß, as many German releases
+// do ("München" as "Muenchen"). It is "" for a title without them. Other
+// languages have some of these letters too and nobody spells them so there:
+// a search asks for it only where core.SearchRequest.GermanSpelling says.
+func GermanSpelling(title string) string {
+	if !strings.ContainsAny(title, germanLetters) {
+		return ""
+	}
+	return germanSpelling.Replace(strings.TrimSpace(title))
 }
 
 // TitlesMatch reports whether two raw titles are the same after normalisation.
@@ -968,8 +990,38 @@ func SeriesTitleUnknown(name string) bool {
 	return reSE.FindString(label) == label || reXEpisode.FindString(label) == label || reBareEpisode.FindString(label) == label
 }
 
+// smallWords are the articles, prepositions and conjunctions a file name often
+// leaves out of a title.
+var smallWords = map[string]bool{
+	"a": true, "an": true, "the": true, "of": true, "and": true,
+	"de": true, "del": true, "la": true, "las": true, "el": true, "los": true, "y": true,
+	"le": true, "les": true, "du": true, "des": true, "et": true,
+	"il": true, "lo": true, "di": true, "da": true, "do": true, "dos": true, "das": true, "e": true,
+	"der": true, "und": true, "von": true,
+}
+
+// MissesSmallWords reports that name is title with small words left out and
+// nothing else different ("casa flores" for "La casa de las flores"). It is only
+// for a name that answers a question asked by ID.
+func MissesSmallWords(name, title string) bool {
+	got, want := strings.Fields(NormalizeTitle(name)), strings.Fields(NormalizeTitle(title))
+	if len(got) >= len(want) || !slices.ContainsFunc(got, func(w string) bool { return !smallWords[w] }) {
+		return false
+	}
+	found := 0
+	for _, word := range want {
+		if found < len(got) && got[found] == word {
+			found++
+		} else if !smallWords[word] {
+			return false
+		}
+	}
+	return found == len(got)
+}
+
 // SeriesTitleConflicts checks readable add-on titles against the catalogue
 // series and its aliases. Regional contradictions take precedence over aliases.
+// An add-on is asked by ID, so a name may leave small words out.
 func SeriesTitleConflicts(name, want string, countries, aliases []string) bool {
 	if want == "" || SeriesTitleUnknown(name) {
 		return false
@@ -979,7 +1031,8 @@ func SeriesTitleConflicts(name, want string, countries, aliases []string) bool {
 	}
 	stripped, _ := StripTrailingLanguage(name)
 	match := func(title string) bool {
-		return EpisodeSeriesMatches(name, title) || (stripped != "" && EpisodeSeriesMatches(stripped, title))
+		return EpisodeSeriesMatches(name, title) || MissesSmallWords(name, title) ||
+			stripped != "" && (EpisodeSeriesMatches(stripped, title) || MissesSmallWords(stripped, title))
 	}
 	return !match(want) && !slices.ContainsFunc(aliases, match)
 }

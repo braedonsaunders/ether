@@ -136,6 +136,26 @@ func crewPeople(t frontend.Title) []frontend.Person {
 	return out
 }
 
+// While a season publishes, use the same stored, viewer-filtered read
+// as the show's episode preview. Never turn an empty read into success.
+func (i *instance) titleChildren(r *http.Request, v *frontend.Viewer, key frontend.RatingKey, query frontend.ItemQuery) (frontend.Page, error) {
+	ctx := r.Context()
+	page, err := i.host.Experience.Children(ctx, v, requestDevice(r), key, query)
+	if !errors.Is(err, frontend.ErrDetailPending) || key.Kind() != frontend.KindSeason || key.Parent() == 0 || ctx.Err() != nil {
+		return page, err
+	}
+	preview, _ := frontend.WithPendingEpisodeList(frontend.WithColdDetail(ctx, key.Parent()), key.Parent())
+	stored, readErr := i.host.Experience.Children(i.host.Experience.NoProviderWait(preview), v, requestDevice(r), key, query)
+	if readErr != nil {
+		return stored, readErr
+	}
+	if len(stored.Items) == 0 {
+		return page, err
+	}
+	frontend.ReportDetailPending(ctx, key, "episodes")
+	return stored, nil
+}
+
 // Detail children are bounded first pages in the neutral service's order.
 // Subsequent selections use /titles/:id/children; no episode is inferred.
 // For a branching container (e.g. artist -> album + concert), the season-like
@@ -152,7 +172,7 @@ func (i *instance) detailChildren(r *http.Request, v *frontend.Viewer, token str
 	if isShow && d.Title.PrimaryChildLevel != "" {
 		childQuery.Level = d.Title.PrimaryChildLevel
 	}
-	page, err := i.host.Experience.Children(r.Context(), v, requestDevice(r), key, childQuery)
+	page, err := i.titleChildren(r, v, key, childQuery)
 	if err != nil {
 		return err
 	}

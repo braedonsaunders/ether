@@ -32,7 +32,7 @@ func ValidateProxyEntry(raw string) error { return clientnet.ValidateProxyEntry(
 func HasProxyHostNames(entries []string) bool { return clientnet.HasProxyHostNames(entries) }
 
 // UntrustedForwarderSighting is an untrusted home-network peer that forwards
-// public client addresses, usually a reverse proxy that is not trusted yet.
+// public or overlay client addresses, usually a reverse proxy that is not trusted yet.
 type UntrustedForwarderSighting = clientnet.UntrustedForwarderSighting
 
 // UntrustedForwarders lists recent untrusted forwarding peers not covered by trusted.

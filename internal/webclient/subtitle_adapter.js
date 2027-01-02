@@ -8,8 +8,10 @@
         if (!slots) return;
         for (const [key, state] of slots) {
             if (slot !== undefined && key !== slot) continue;
-            state.close();
+            // Dropped first: a reader that fails to close must not block the
+            // next pick.
             slots.delete(key);
+            state.close();
         }
     }
     function start(player, video, stream, item, slot, url) {
@@ -36,8 +38,17 @@
         const cues = new Map();
         const offset = () =>
             ((player._currentPlayOptions && player._currentPlayOptions.transcodingOffsetTicks) || 0) / 1e7;
+        // The player and hls.js empty text tracks on their own when the
+        // stream reloads, so a cue of this reader may be gone already.
+        const remove = (cue) => {
+            try {
+                track.removeCue(cue);
+            } catch (error) {
+                if (error.name !== 'NotFoundError') throw error;
+            }
+        };
         const clear = () => {
-            for (const cue of cues.values()) track.removeCue(cue);
+            for (const cue of cues.values()) remove(cue);
             cues.clear();
         };
         const cancel = () => {
@@ -49,7 +60,7 @@
         const prune = () => {
             for (const [key, cue] of cues) {
                 if (cue.endTime >= video.currentTime - 30) continue;
-                track.removeCue(cue);
+                remove(cue);
                 cues.delete(key);
             }
         };
@@ -154,6 +165,10 @@
             else load(video.paused);
         };
         const onEnd = () => stop(player, slot);
+        // A reload empties the element. The player still counts its track as
+        // shown and would not render it for the new stream, so it is told the
+        // track is gone and starts it with that stream's address.
+        const onEmptied = () => player.destroyCustomTrack(video, slot);
         const onTime = () => {
             if (!video.paused && Math.abs(video.currentTime - requestedAt) > 60) load();
         };
@@ -170,7 +185,7 @@
                 video.removeEventListener('play', onPlay);
                 video.removeEventListener('seeking', onSeek);
                 video.removeEventListener('ended', onEnd);
-                video.removeEventListener('emptied', onEnd);
+                video.removeEventListener('emptied', onEmptied);
                 video.removeEventListener('timeupdate', onTime);
             }
         };
@@ -180,7 +195,7 @@
         video.addEventListener('play', onPlay);
         video.addEventListener('seeking', onSeek);
         video.addEventListener('ended', onEnd);
-        video.addEventListener('emptied', onEnd);
+        video.addEventListener('emptied', onEmptied);
         video.addEventListener('timeupdate', onTime);
         player.setCueAppearance();
         load();

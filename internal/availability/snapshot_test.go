@@ -148,8 +148,9 @@ func TestDiscoverySnapshotConcurrentUpdateAndInvalidation(t *testing.T) {
 	if copies.Load() != 1 {
 		t.Fatalf("in-flight copies=%d", copies.Load())
 	}
+	x.reviewCarried(t)
 	if got := x.s.FilterDiscovery(t.Context(), []core.Title{title}); len(got) != 0 {
-		t.Fatal("next call ignored disabled source")
+		t.Fatal("the review ignored the disabled source")
 	}
 	if err := settings.Update(func(c *config.Config) error { c.Usenet.Providers[0].Enabled = true; return nil }); err != nil {
 		t.Fatal(err)
@@ -158,8 +159,9 @@ func TestDiscoverySnapshotConcurrentUpdateAndInvalidation(t *testing.T) {
 		t.Fatal("next call ignored enabled source")
 	}
 	x.f.sources[0].Generation = "changed"
-	if got := x.s.FilterDiscovery(t.Context(), []core.Title{title}); len(got) != 0 {
-		t.Fatal("source generation reused visibility")
+	x.reviewCarried(t)
+	if got := x.s.FilterDiscovery(t.Context(), []core.Title{title}); len(got) != 1 {
+		t.Fatal("a changed source took a title with a real copy away")
 	}
 	t.Log("in-flight inputs isolated; next-call source updates and concurrent generation invalidation honored")
 }

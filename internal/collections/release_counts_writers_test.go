@@ -2,6 +2,9 @@ package collections
 
 import (
 	"database/sql"
+	"encoding/json"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -102,5 +105,77 @@ func TestCatalogueWritersDoNotTakeCollectionReleaseLock(t *testing.T) {
 	}
 	if queued != 0 || stale != 0 {
 		t.Fatalf("after the fold: %d keys still queued, %d collections with a stale release", queued, stale)
+	}
+}
+
+// After a rebuild every collection can be queued. Its first released
+// member proves presence, even when there are many more behind it.
+func TestQueuedCollectionPageStopsAtReleasedMember(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const series = `WITH RECURSIVE nums(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM nums WHERE i<64) `
+	exec(series+`INSERT INTO catalog_titles(key,type,title,released_ts,browsable)
+		SELECT CAST(? AS BIGINT)+i,'movie','Film',100,1 FROM nums`, core.MovieKey(0))
+	exec(series + `INSERT INTO collections_specs(id,owner_user_id,spec_json,browse_mode,browse_type,last_built_at,build_hash)
+		SELECT i,0,'{}',1,'movie',1,'built' FROM nums WHERE i<=40`)
+	exec(series+`INSERT INTO collections_members(spec_id,pos,key)
+		SELECT s.id,i,CAST(? AS BIGINT)+i FROM collections_specs s CROSS JOIN nums`, core.MovieKey(0))
+	exec("ANALYZE collections_members")
+	store.CaptureStatementArgs(true)
+	defer store.CaptureStatementArgs(false)
+	selection := catalog.NewMirror(db, func() time.Time { return time.Unix(500, 0) }).OwnedCollectionSelection(0, core.TypeMovie)
+	measured, stats := store.WithQueryStats(ctx)
+	ids, total, err := selection.Page(measured, nil, 0, 30)
+	if err != nil || len(ids) != 30 || total != 40 {
+		t.Fatalf("ids %v, total %d: %v", ids, total, err)
+	}
+	if store.DialectOf(db) == store.Postgres {
+		var members float64
+		for _, st := range stats.Statements() {
+			if !strings.Contains(st.SQL, "collections_release_spec_pending") {
+				continue
+			}
+			var raw []byte
+			if err := db.QueryRowContext(ctx, "EXPLAIN (ANALYZE,BUFFERS,TIMING OFF,FORMAT JSON) "+st.SQL, st.Args[0]...).Scan(&raw); err != nil {
+				t.Fatal(err)
+			}
+			type node struct {
+				Relation string  `json:"Relation Name"`
+				Rows     float64 `json:"Actual Rows"`
+				Loops    float64 `json:"Actual Loops"`
+				Plans    []node
+			}
+			var plan []struct{ Plan node }
+			if err := json.Unmarshal(raw, &plan); err != nil {
+				t.Fatal(err)
+			}
+			var visit func(node)
+			visit = func(n node) {
+				if n.Relation == "collections_members" {
+					members += n.Rows * n.Loops
+				}
+				for _, child := range n.Plans {
+					visit(child)
+				}
+			}
+			visit(plan[0].Plan)
+		}
+		t.Logf("queued tab page plus exact total read %g member rows", members)
+		if members == 0 || members > 120 {
+			t.Errorf("expected bounded member probes for 40 queued collections, got %g rows", members)
+		}
+	}
+	exec("UPDATE catalog_titles SET released_ts=900")
+	exec("UPDATE catalog_titles SET released_ts=100 WHERE key=?", core.MovieKey(64))
+	exec("DELETE FROM collections_members WHERE spec_id=1 AND pos=64")
+	ids, total, err = selection.Page(ctx, nil, 30, 10)
+	if err != nil || total != 39 || len(ids) != 9 || slices.Contains(ids, int64(1)) {
+		t.Fatalf("last member released: ids %v, total %d: %v", ids, total, err)
 	}
 }

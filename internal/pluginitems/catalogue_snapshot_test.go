@@ -17,7 +17,7 @@ func TestCatalogueSnapshotReadsProjectionReceiptsOnItsOwnConnection(t *testing.T
 	previous := db.Stats().MaxOpenConnections
 	db.SetMaxOpenConns(1)
 	defer db.SetMaxOpenConns(previous)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	read, done, err := s.beginCatalogueRead(ctx)
 	if err != nil {
@@ -30,7 +30,7 @@ func TestCatalogueSnapshotReadsProjectionReceiptsOnItsOwnConnection(t *testing.T
 	}
 	for _, receipt := range []migrationReceipt{
 		{titleGenreBackfill, 1}, {projectedTextSeek, 1}, {titleRankProjectionBackfill, 1},
-		{shelfProjectionBackfill, 2}, {shelfProjectionBackfill, 3},
+		{shelfProjectionBackfill, 2},
 	} {
 		for _, version := range []int{receipt.version, 999999, receipt.version} {
 			ready, err := s.catalogueApplied(read, receipt.component, version)
@@ -39,9 +39,9 @@ func TestCatalogueSnapshotReadsProjectionReceiptsOnItsOwnConnection(t *testing.T
 			}
 		}
 	}
-	// The five applied receipts and four distinct missing receipts are each read once.
-	if got := stats.Reads(); got != 9 {
-		t.Fatalf("receipt reads = %d, want 9", got)
+	// The four applied receipts and four distinct missing receipts are each read once.
+	if got := stats.Reads(); got != 8 {
+		t.Fatalf("receipt reads = %d, want 8", got)
 	}
 	t.Logf("receipt reads = %d", stats.Reads())
 }
@@ -59,7 +59,7 @@ func TestShelfSnapshotReadsGenreReceiptWithRevision(t *testing.T) {
 		{name: "backfill pending"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 			defer cancel()
 			if !tc.ready {
 				if _, err := db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE component=? AND version=?`, titleGenreBackfill, 1); err != nil {

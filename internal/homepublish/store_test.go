@@ -1,6 +1,7 @@
 package homepublish
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -105,5 +106,25 @@ func TestEnvelopeForms(t *testing.T) {
 		if ok := decode(document, &got); ok != (want != "") || got.Title != want {
 			t.Errorf("%s: read %t, %q, want %q", document, ok, got.Title, want)
 		}
+	}
+}
+
+// On PostgreSQL a server of an older release can read what this one stores.
+func TestStoredFormIsReadableByTheOthers(t *testing.T) {
+	db := store.OpenTest(t)
+	value := sampleDocument{Title: strings.Repeat("the same title again, ", 5000)}
+	if _, err := Publish(t.Context(), db, "sample", "1", time.Unix(1234, 0), value); err != nil {
+		t.Fatal(err)
+	}
+	var document string
+	if err := db.QueryRowContext(t.Context(), `SELECT document FROM home_published`).Scan(&document); err != nil {
+		t.Fatal(err)
+	}
+	if older, postgres := strings.HasPrefix(document, store.CompressedJSONPrefix), store.DialectOf(db) == store.Postgres; older != postgres {
+		t.Fatalf("on PostgreSQL %v, stored as %.12q", postgres, document)
+	}
+	var got sampleDocument
+	if stamp, err := Read(t.Context(), db, "sample", "1", 0, &got); err != nil || stamp.Invalid || got != value {
+		t.Fatalf("%+v, %v", stamp, err)
 	}
 }

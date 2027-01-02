@@ -173,9 +173,7 @@ func (a *App) startServerWorkers(ctx context.Context, g *backgroundGroup) {
 	if a.catalog != nil && a.collections != nil {
 		g.start(func() { a.cluster.RunAsLeader(ctx, "Library catalogue sync", a.runCatalogueSync) })
 	}
-	if a.tmdb != nil {
-		g.start(func() { a.runBudgets(ctx) })
-	}
+	g.start(func() { a.runBudgets(ctx) })
 	g.start(func() { a.housekeeping(ctx) })
 	if a.stats != nil {
 		g.start(func() { a.stats.Run(ctx) })

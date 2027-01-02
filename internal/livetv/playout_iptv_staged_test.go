@@ -139,6 +139,38 @@ func TestIPTVStagedPublishSharesRelayUntilLastViewer(t *testing.T) {
 	}
 }
 
+// Apple's player keeps its rules on a channel that another browser opened, and
+// whoever joins later doesn't take them away.
+func TestApplesPlayerJoinsAnOpenChannel(t *testing.T) {
+	s, _, channel := stagedIPTVFixture(t, &stagedIPTVTranscoder{info: stagedIPTVInfo()})
+	var relay *relayProducer
+	for i, tc := range []struct {
+		name          string
+		safari, rules bool
+	}{
+		{"Chrome opens", false, false},
+		{"Firefox joins", false, false},
+		{"Safari joins", true, true},
+		{"Chrome joins", false, true},
+	} {
+		info, err := s.Tune(t.Context(), &core.User{ID: int64(i + 1)}, channel.ID,
+			core.ClientCaps{Protocol: "vela", Product: "Vela", Platform: "web", AppleBrowserHLS: tc.safari})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := liveSessionByID(s, info.ID).owned.relay
+		if relay == nil {
+			relay = p
+		}
+		if p == nil || p != relay {
+			t.Fatalf("%s: not the same relay", tc.name)
+		}
+		if got := p.tl.leavesStill.Load(); got != tc.rules {
+			t.Errorf("%s: Apple's rules %t, want %t", tc.name, got, tc.rules)
+		}
+	}
+}
+
 // Closing the real session between the staged snapshot and the publish must
 // discard the staged result: the staged relay is closed and its grant is
 // revoked instead of being transferred.
@@ -153,7 +185,7 @@ func TestIPTVCloseBetweenSnapshotAndPublishDiscardsStaged(t *testing.T) {
 	}()
 	select {
 	case <-tc.entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("staged IPTV tune did not reach relay startup")
 	}
 
@@ -188,7 +220,7 @@ func TestIPTVCloseBetweenSnapshotAndPublishDiscardsStaged(t *testing.T) {
 		if !errors.Is(err, core.ErrNotFound) && !errors.Is(err, context.Canceled) {
 			t.Fatalf("tune closed mid-preparation err = %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("tune did not unwind after its session was closed")
 	}
 

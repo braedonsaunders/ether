@@ -144,6 +144,9 @@ func prepareHandle(h Handle) (Handle, error) {
 
 func wrapPrivateNotCached(private bool, err error) error {
 	if private && err != nil && errors.Is(err, core.ErrNotCached) && !errors.Is(err, core.ErrDownloadLimit) && !errors.Is(err, core.ErrPrivateUncached) {
+		if errors.Is(err, errProviderZipped) { // cached all the same: no answer to store
+			return fmt.Errorf("%w: %w", core.ErrPrivateUncached, errProviderZipped)
+		}
 		return core.ErrPrivateUncached
 	}
 	return err

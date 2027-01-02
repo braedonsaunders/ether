@@ -17,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/nodewire/outbound"
+	"github.com/braedonsaunders/ether/internal/sockerr"
 )
 
 type Assignment struct {
@@ -117,7 +118,8 @@ func (a *Adapter) StartHLSOwned(ctx context.Context, r core.HLSRequest) (core.HL
 	if !validIdentity(assignment.Identity) || assignment.Identity.Session != r.SessionID || len(assignment.Grant) == 0 || len(assignment.Grant) > 4096 || !assignment.Expires.After(time.Now()) {
 		return nil, nil, errors.New("remotetranscode: invalid assignment")
 	}
-	start := Start{MediaGeneration: r.MediaGeneration, Ramp: r.Ramp, Resume: cloneResume(r.Resume), RecoveryStart: core.CloneRecoveryStart(r.RecoveryStart), Keyframes: append([]core.KeyframePoint(nil), r.Info.Keyframes...), SoftSubtitleStream: r.SoftSubtitleStream, Protocol: r.Protocol, ReleaseID: r.ReleaseID, Identity: assignment.Identity, Grant: assignment.Grant, Expires: assignment.Expires, Info: r.Info, Decision: r.Decision, Offset: r.StartOffset, SegmentDuration: r.SegmentDuration, QualityPinned: r.QualityPinned, PMSDASH: r.PMSDASH, JoinAudioFragments: r.JoinAudioFragments, IndependentProof: r.RequireIndependentProof}
+	r = forWorker(r, a.opts.Capabilities)
+	start := Start{MediaGeneration: r.MediaGeneration, Ramp: r.Ramp, Resume: cloneResume(r.Resume), RecoveryStart: core.CloneRecoveryStart(r.RecoveryStart), Keyframes: append([]core.KeyframePoint(nil), r.Info.Keyframes...), SoftSubtitleStream: r.SoftSubtitleStream, Text: textTracks(r), Protocol: r.Protocol, ReleaseID: r.ReleaseID, Identity: assignment.Identity, Grant: assignment.Grant, Expires: assignment.Expires, Info: r.Info, Decision: r.Decision, Offset: r.StartOffset, SegmentDuration: r.SegmentDuration, QualityPinned: r.QualityPinned, PMSDASH: r.PMSDASH, JoinAudioFragments: r.JoinAudioFragments, IndependentProof: r.RequireIndependentProof}
 	b, err := json.Marshal(start)
 	if err != nil || len(b) > MaxMessage-1024 {
 		return nil, nil, ErrUnsupported
@@ -134,6 +136,9 @@ func (a *Adapter) StartHLSOwned(ctx context.Context, r core.HLSRequest) (core.HL
 			return nil, nil, errors.New("remotetranscode: adapter capacity")
 		}
 		s = &Session{adapter: a, id: assignment.Identity, start: b, done: make(chan struct{})}
+		if start.Text != nil {
+			s.text = start.Text.Streams
+		}
 		a.sessions[s.id] = s
 	}
 	a.mu.Unlock()
@@ -261,7 +266,7 @@ func (a *Adapter) callPayload(ctx context.Context, b []byte, headers http.Header
 		}
 	}
 	if err != nil {
-		if op == "status" && errors.Is(err, outbound.ErrEndpointUnavailable) {
+		if op == "status" && (errors.Is(err, outbound.ErrEndpointUnavailable) || sockerr.IsConnReset(err)) {
 			return nil, ErrStatusUnavailable
 		}
 		if op == "status" && errors.Is(err, outbound.ErrPeerDenied) {
@@ -289,6 +294,8 @@ type Session struct {
 	adapter     *Adapter
 	id          Identity
 	start       []byte
+	text        []int     // the text tracks the start carries
+	cues        cueWindow // the last answer to TextSubtitleCues
 	mu          sync.Mutex
 	done        chan struct{}
 	lease       LeaseState
@@ -296,13 +303,19 @@ type Session struct {
 	terminal    error
 	stopped     bool
 	access      atomic.Int64
+	streaming   atomic.Int32 // open continuous streams
 	delivered   atomic.Bool
 	rungs       []core.HLSRung
 	independent bool
 }
 
-func (s *Session) ID() string                                { return s.id.Session }
-func (s *Session) LastAccess() time.Time                     { return time.Unix(0, s.access.Load()) }
+func (s *Session) ID() string { return s.id.Session }
+func (s *Session) LastAccess() time.Time {
+	if s.streaming.Load() > 0 {
+		return time.Now()
+	}
+	return time.Unix(0, s.access.Load())
+}
 func (s *Session) touch()                                    { s.access.Store(time.Now().UnixNano()) }
 func (s *Session) EncoderRetirement() core.EncoderRetirement { return s }
 func (s *Session) EncoderDone() <-chan struct{}              { return s.done }
@@ -454,6 +467,16 @@ func (s *Session) serveRepresentation(w http.ResponseWriter, r *http.Request, m 
 	response, err := s.adapter.call(r.Context(), m, r.Header)
 	if err != nil {
 		http.Error(w, "remote execution unavailable", 502)
+		return
+	}
+	// The worker refuses this server, not the viewer: its lease has lapsed, or
+	// another server has the play now. An app told 401 or 403 ends its player.
+	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+		if response.Body != nil {
+			response.Body.Close()
+		}
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "remote execution refused this server", http.StatusServiceUnavailable)
 		return
 	}
 	facts.StatusCode, facts.ContentLength = response.StatusCode, response.ContentLength

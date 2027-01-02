@@ -1,7 +1,6 @@
 package keep
 
 import (
-	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -57,25 +56,6 @@ func TestLatestJobPage(t *testing.T) {
 	if p := must(s.Page(ctx, 0, 10, Evidence{})); len(p.Keeps) != 2 || p.Keeps[1].ID != film.ID || len(p.Keeps[1].Rows) != 1 {
 		t.Fatalf("page lists %d keeps", len(p.Keeps))
 	}
-}
-
-// Until the job index is built the page refuses instead of walking history.
-func TestLatestJobPending(t *testing.T) {
-	s, db, _ := newTestStore(t)
-	ctx := t.Context()
-	must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
-	must(db.ExecContext(ctx, `UPDATE schema_migrations SET component='pending' WHERE component='keep' AND version=18`))
-	if _, err := s.Page(ctx, 0, 1, Evidence{}); !errors.Is(err, ErrPending) {
-		t.Fatalf("page before keep/18: %v", err)
-	}
-	must(db.ExecContext(ctx, `UPDATE schema_migrations SET component='keep' WHERE component='pending' AND version=18`))
-	if p := must(s.Page(ctx, 0, 1, Evidence{})); len(p.Keeps) != 1 {
-		t.Fatal(p)
-	}
-}
-
-func TestLatestJobIndex(t *testing.T) {
-	checkIndexAfterListening(t, 18, "keep_jobs_latest", "keep_jobs_keep", "keep_jobs_batch")
 }
 
 // deepHistory is 10,000 finished jobs on one binding and 10,000 other

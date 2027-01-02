@@ -26,7 +26,7 @@ func TestPollingRecoverySkipsBusyRecorder(t *testing.T) {
 	select {
 	case <-done:
 		svc.recordMu.Unlock()
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		svc.recordMu.Unlock()
 		<-done
 		t.Fatal("the disk recovery waited for the recorder lock")

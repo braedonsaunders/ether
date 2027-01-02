@@ -191,6 +191,14 @@ func (s *continuousSegmentIndex) nextSeq() int64 {
 	defer s.mu.Unlock()
 	return s.next
 }
+
+// skipTo leaves the numbers before seq out. The encoder's last run has ended.
+func (s *continuousSegmentIndex) skipTo(seq int64) {
+	s.refresh()
+	s.mu.Lock()
+	s.next = max(s.next, seq)
+	s.mu.Unlock()
+}
 func (s *continuousSegmentIndex) setBandwidth(bps int) {
 	if bps <= 0 {
 		return
@@ -409,9 +417,12 @@ func (s *continuousSegmentIndex) Wait(ctx context.Context, after int64) (Segment
 				return Segment{}, core.ErrNotFound
 			}
 			if after+1 < s.next {
-				out := s.segments[after+1-first]
-				s.mu.Unlock()
-				return out, nil
+				i := sort.Search(len(s.segments), func(i int) bool { return s.segments[i].Seq > after })
+				if i < len(s.segments) { // else the numbers from there on were left out
+					out := s.segments[i]
+					s.mu.Unlock()
+					return out, nil
+				}
 			}
 		}
 		changed := s.changed

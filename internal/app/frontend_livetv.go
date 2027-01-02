@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/livetv"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 )
 
 const maxLiveProgrammes = 10000
@@ -80,7 +82,7 @@ func (s surfaceLiveTV) liveChannel(ctx context.Context, viewer *core.Viewer, c l
 	if err != nil {
 		return frontend.LiveChannel{}, err
 	}
-	result := frontend.LiveChannel{ArchiveDays: c.ArchiveDays(), ID: c.ID, Number: c.Number, Name: c.Name, Kind: c.Kind, Rating: c.Rating, Favorite: c.Favorite, Group: c.Group, Groups: groups}
+	result := frontend.LiveChannel{ArchiveDays: c.ArchiveDays(), ID: c.ID, Number: c.Number, Name: c.Name, Kind: c.Kind, Rating: c.Rating, Favorite: c.Favorite, Group: c.Group, Groups: groups, Failing: c.Failing}
 	if s.channelArtwork != nil {
 		if image := s.channelArtwork(viewer, c); image.Path != "" {
 			result.Images = []frontend.Image{image}
@@ -274,7 +276,7 @@ func (s surfaceLiveTV) guidePage(ctx context.Context, v *core.Viewer, pageQuery 
 	finishEPG := frontend.MeasureSearch(ctx, "epg")
 	const seekPrefix = "provider:"
 	seekSnapshot := strings.HasPrefix(pageQuery.Snapshot, seekPrefix)
-	seek := paged && pageQuery.Seek && !pageQuery.CountOnly && len(q.Channels) > 0 && (pageQuery.Snapshot == "" || seekSnapshot)
+	seek := paged && pageQuery.Seek && !pageQuery.All && !pageQuery.CountOnly && len(q.Channels) > 0 && (pageQuery.Snapshot == "" || seekSnapshot)
 	var guideRevision string
 	if seek {
 		guideRevision, err = s.app.livetv.GuideRevision(ctx, viewer)
@@ -305,6 +307,9 @@ func (s surfaceLiveTV) guidePage(ctx context.Context, v *core.Viewer, pageQuery 
 	limit := q.Limit
 	if limit == 0 {
 		limit = maxLiveProgrammes
+	}
+	if pageQuery.All {
+		limit, pageQuery.Offset, pageQuery.Snapshot = math.MaxInt, 0, ""
 	}
 	if !paged {
 		var programmes []livetv.Programme
@@ -377,7 +382,7 @@ func (s surfaceLiveTV) guidePage(ctx context.Context, v *core.Viewer, pageQuery 
 	if pageQuery.Snapshot != "" {
 		countLimit = 0
 	}
-	standalone := stopAtLimit || countLimit > 0
+	standalone := stopAtLimit || countLimit > 0 || pageQuery.All
 	if !standalone && !seek {
 		if err := encoder.Encode([]any{q.From.UTC(), q.Until.UTC(), q.Channels, filter}); err != nil {
 			return frontend.LiveGuidePage{}, err
@@ -453,6 +458,10 @@ func (s surfaceLiveTV) guidePage(ctx context.Context, v *core.Viewer, pageQuery 
 		return nil
 	}
 	partialVirtual := s.surface == "jellyfin" || s.surface == "emby"
+	if !partialVirtual || len(q.Channels) > 0 {
+		// Jellyfin and Emby ask without channels for what is on, on every Home.
+		s.app.livetv.OpenPersonalGuide(ctx, viewer, permitted, q.From, q.Until)
+	}
 	err = s.app.livetv.ScanGuide(ctx, viewer, permitted, q.From, q.Until, minStart, partialVirtual, func(p livetv.Programme) error {
 		if !filter.MatchesDates(p.Start, p.End) {
 			return nil
@@ -555,7 +564,10 @@ func (s surfaceLiveTV) guidePage(ctx context.Context, v *core.Viewer, pageQuery 
 }
 
 func rawLiveProgramme(p livetv.Programme, archiveDays int) frontend.LiveProgramme {
-	return frontend.LiveProgramme{ArchiveDays: archiveDays, ID: p.ID, ChannelID: p.ChannelID, Start: p.Start, End: p.End, Item: p.Item.Key, MediaType: p.Item.MediaType, Title: p.Item.Title, Summary: p.Item.Summary, Rating: p.Item.Rating, ShowTitle: p.Item.ShowTitle, EpisodeTitle: p.Item.EpisodeTitle, Season: p.Item.Season, Episode: p.Item.Episode, Live: p.Item.Live, Premiere: p.Item.Premiere, Genres: p.Item.Genres}
+	if p.GuideGap {
+		archiveDays = 0
+	}
+	return frontend.LiveProgramme{GuideGap: p.GuideGap, ArchiveDays: archiveDays, ID: p.ID, ChannelID: p.ChannelID, Start: p.Start, End: p.End, Item: p.Item.Key, MediaType: p.Item.MediaType, Title: p.Item.Title, Summary: p.Item.Summary, Rating: p.Item.Rating, ShowTitle: p.Item.ShowTitle, EpisodeTitle: p.Item.EpisodeTitle, Season: p.Item.Season, Episode: p.Item.Episode, Live: p.Item.Live, Premiere: p.Item.Premiere, Genres: p.Item.Genres}
 }
 
 func fingerprintLiveProgramme(encoder *json.Encoder, item frontend.LiveProgramme, p livetv.Programme) error {
@@ -801,45 +813,37 @@ func (s surfaceLiveTV) ResolveChannelGUID(ctx context.Context, v *core.Viewer, g
 		return frontend.LiveChannel{}, core.ErrNotAvailable
 	}
 	ctx = s.app.livetv.WithOwnerGroupIndex(ctx)
-	matched, err := s.app.livetv.ChannelsByGUID(ctx, normalized)
-	if err != nil {
+	c, found, more, err := s.app.livetv.ChannelByGUID(ctx, normalized)
+	switch {
+	case err != nil:
 		return frontend.LiveChannel{}, err
-	}
-	if len(matched) > 1 {
+	case more:
 		return frontend.LiveChannel{}, core.ErrUnauthorized
+	case !found:
+		return frontend.LiveChannel{}, core.ErrNotFound
 	}
 	var cached func(context.Context, core.RatingKey) (*core.Title, error)
 	if s.app.catalog != nil {
 		cached = s.app.catalog.CachedGet
 	}
-	var found *frontend.LiveChannel
-	for _, c := range matched {
-		if err := s.app.livetv.AllowedChannelCached(ctx, viewer, c.ID, cached); err != nil {
-			if errors.Is(err, core.ErrNotFound) || errors.Is(err, core.ErrUnauthorized) {
-				continue
-			}
-			return frontend.LiveChannel{}, err
+	if err := s.app.livetv.AllowedChannelCached(ctx, viewer, c.ID, cached); err != nil {
+		if errors.Is(err, core.ErrNotFound) || errors.Is(err, core.ErrUnauthorized) {
+			err = core.ErrNotFound
 		}
-		if found != nil {
-			return frontend.LiveChannel{}, core.ErrUnauthorized
-		}
-		row, err := s.liveChannel(ctx, viewer, c)
-		if err != nil {
-			return frontend.LiveChannel{}, err
-		}
-		favorites, err := s.app.livetv.ChannelFavorites(ctx, viewer)
-		if err != nil {
-			return frontend.LiveChannel{}, err
-		}
-		if !row.PINRequired {
-			row.Favorite = favorites[c.ID]
-		}
-		found = &row
+		return frontend.LiveChannel{}, err
 	}
-	if found == nil {
-		return frontend.LiveChannel{}, core.ErrNotFound
+	row, err := s.liveChannel(ctx, viewer, c)
+	if err != nil {
+		return frontend.LiveChannel{}, err
 	}
-	return *found, nil
+	favorites, err := s.app.livetv.ChannelFavorites(ctx, viewer)
+	if err != nil {
+		return frontend.LiveChannel{}, err
+	}
+	if !row.PINRequired {
+		row.Favorite = favorites[c.ID]
+	}
+	return row, nil
 }
 
 func (s surfaceLiveTV) ResolveProgrammeGUID(ctx context.Context, v *core.Viewer, guid string, q frontend.LiveGuideQuery) (frontend.LiveProgramme, error) {
@@ -867,12 +871,32 @@ func (s surfaceLiveTV) ResolveProgrammeGUID(ctx context.Context, v *core.Viewer,
 	return s.liveProgramme(ctx, viewer, q.Device, p, channel.ArchiveDays(), make(map[core.RatingKey][]frontend.Image), q.SkipImages, nil), nil
 }
 
+type liveVisibleQuestion struct {
+	app    string
+	viewer int64
+}
+
 func (s surfaceLiveTV) VisibleTo(ctx context.Context, u *frontend.User) bool {
-	if !s.appsOffered() {
+	if !s.appsOffered() || u == nil {
 		return false
 	}
-	visible, _ := s.app.livetv.AppAvailability(s.withApp(ctx), u)
+	ctx = s.withApp(ctx)
+	visible, _ := mediacheck.Ask(ctx, liveVisibleQuestion{core.LiveApp(ctx), u.ID}, func(ctx context.Context) (bool, error) {
+		visible, err := s.app.livetv.AppVisible(ctx, u)
+		if err == nil && !visible {
+			err = core.ErrUnauthorized // a no, which ends the answers a play goes on with
+		}
+		return visible, err
+	})
 	return visible
+}
+
+// AwaitHomeRows waits until it is known which live rows a viewer's Home has, when that is
+// being worked out for the first time since the start.
+func (s surfaceLiveTV) AwaitHomeRows(ctx context.Context, u *frontend.User) {
+	if s.appsOffered() {
+		s.app.livetv.AwaitHomeSelection(s.withApp(ctx), u)
+	}
 }
 
 func (s surfaceLiveTV) VisibleToMany(ctx context.Context, viewers []*frontend.Viewer) map[int64]bool {
@@ -891,7 +915,7 @@ func (s surfaceLiveTV) ServeXMLTV(w http.ResponseWriter, r *http.Request, u *fro
 	}
 }
 func (s surfaceLiveTV) Stop(ctx context.Context, id string, u *frontend.User) error {
-	if s.appsOffered() && s.app.liveTVRemote() {
+	if s.appsOffered() && s.app.livePublic(id) {
 		in := liveTVWorkFor(s.withApp(ctx), u)
 		in.ID = id
 		_, err := callLiveTVWorker[any](ctx, s.app, "stop", in)
@@ -904,7 +928,7 @@ func (s surfaceLiveTV) Stop(ctx context.Context, id string, u *frontend.User) er
 	return h.Stop(ctx, id, u)
 }
 func (s surfaceLiveTV) ServeDASHPart(w http.ResponseWriter, r *http.Request, id string, u *frontend.User, rep, n int, init bool) {
-	if s.appsOffered() && s.app.liveTVRemote() {
+	if s.appsOffered() && s.app.livePublic(id) {
 		if err := s.app.relayLiveTVMedia(w, r, "dash-part", u, liveTVMediaRequest{ID: id, Surface: s.surface, Rep: rep, Number: n, Init: init}); err != nil {
 			http.Error(w, "Live TV is unavailable", http.StatusServiceUnavailable)
 		}
@@ -915,7 +939,7 @@ func (s surfaceLiveTV) ServeDASHPart(w http.ResponseWriter, r *http.Request, id 
 	}
 }
 func (s surfaceLiveTV) ServePlaylist(w http.ResponseWriter, r *http.Request, id string, u *frontend.User) {
-	if s.appsOffered() && s.app.liveTVRemote() {
+	if s.appsOffered() && s.app.livePublic(id) {
 		if err := s.app.relayLiveTVMedia(w, r, "playlist", u, liveTVMediaRequest{ID: id, Surface: s.surface}); err != nil {
 			http.Error(w, "Live TV is unavailable", http.StatusServiceUnavailable)
 		}
@@ -926,7 +950,7 @@ func (s surfaceLiveTV) ServePlaylist(w http.ResponseWriter, r *http.Request, id 
 	}
 }
 func (s surfaceLiveTV) ServeRelaySegment(w http.ResponseWriter, r *http.Request, id string, n int, u *frontend.User) {
-	if s.appsOffered() && s.app.liveTVRemote() {
+	if s.appsOffered() && s.app.livePublic(id) {
 		if err := s.app.relayLiveTVMedia(w, r, "segment", u, liveTVMediaRequest{ID: id, Surface: s.surface, Number: n}); err != nil {
 			http.Error(w, "Live TV is unavailable", http.StatusServiceUnavailable)
 		}
@@ -937,7 +961,7 @@ func (s surfaceLiveTV) ServeRelaySegment(w http.ResponseWriter, r *http.Request,
 	}
 }
 func (s surfaceLiveTV) ServeResource(w http.ResponseWriter, r *http.Request, id, resource string, u *frontend.User) {
-	if s.appsOffered() && s.app.liveTVRemote() {
+	if s.appsOffered() && s.app.livePublic(id) {
 		if err := s.app.relayLiveTVMedia(w, r, "resource", u, liveTVMediaRequest{ID: id, Surface: s.surface, Tail: resource}); err != nil {
 			http.Error(w, "Live TV is unavailable", http.StatusServiceUnavailable)
 		}
@@ -998,12 +1022,12 @@ func (s surfaceLiveTV) ChannelForViewer(ctx context.Context, u *frontend.User, i
 	}
 	return h.ChannelForViewer(ctx, u, id)
 }
-func (s surfaceLiveTV) AllChannels(ctx context.Context) ([]frontend.LiveTVChannel, error) {
+func (s surfaceLiveTV) AllChannels(ctx context.Context, viewer *frontend.User) ([]frontend.LiveTVChannel, error) {
 	h := s.host()
 	if h == nil {
 		return nil, core.ErrNotAvailable
 	}
-	return h.AllChannels(ctx)
+	return h.AllChannels(s.withApp(ctx), viewer)
 }
 func (s surfaceLiveTV) PermittedChannels(ctx context.Context, u *frontend.User, ids []string) (map[string]frontend.LiveTVChannel, error) {
 	h := s.host()
@@ -1084,7 +1108,11 @@ func (s surfaceLiveTV) TuneWithSession(ctx context.Context, u *frontend.User, id
 	if h == nil {
 		return frontend.LiveTVSessionInfo{}, core.ErrNotAvailable
 	}
-	return h.TuneWithSession(s.withApp(ctx), u, id, liveTVClientCaps(caps), sessionID)
+	ctx, info, err, handled := s.app.routeLiveTune(s.withApp(ctx), u, id, nil, caps, sessionID)
+	if handled {
+		return info, err
+	}
+	return h.TuneWithSession(ctx, u, id, liveTVClientCaps(caps), sessionID)
 }
 func (s surfaceLiveTV) Sessions(ctx context.Context, u *frontend.User) []frontend.LiveTVSessionInfo {
 	if s.appsOffered() && s.app.liveTVRemote() {
@@ -1093,12 +1121,12 @@ func (s surfaceLiveTV) Sessions(ctx context.Context, u *frontend.User) []fronten
 		return out
 	}
 	if h := s.host(); h != nil {
-		return h.Sessions(ctx, u)
+		return s.app.routedLiveSessions(s.withApp(ctx), u, h.Sessions(ctx, u))
 	}
 	return nil
 }
 func (s surfaceLiveTV) Session(ctx context.Context, id string, u *frontend.User) (frontend.LiveTVSessionInfo, error) {
-	if s.appsOffered() && s.app.liveTVRemote() {
+	if s.appsOffered() && s.app.livePublic(id) {
 		in := liveTVWorkFor(s.withApp(ctx), u)
 		in.ID = id
 		return callLiveTVWorker[frontend.LiveTVSessionInfo](ctx, s.app, "session", in)
@@ -1112,7 +1140,7 @@ func (s surfaceLiveTV) Session(ctx context.Context, id string, u *frontend.User)
 
 // SessionWithQuality implements frontend.LiveTVQualityNegotiator.
 func (s surfaceLiveTV) SessionWithQuality(ctx context.Context, id string, u *frontend.User, quality frontend.LiveTVPlaybackQuality) (frontend.LiveTVSessionInfo, error) {
-	if s.appsOffered() && s.app.liveTVRemote() {
+	if s.appsOffered() && s.app.livePublic(id) {
 		in := liveTVWorkFor(s.withApp(ctx), u)
 		in.ID, in.Quality = id, quality
 		return callLiveTVWorker[frontend.LiveTVSessionInfo](ctx, s.app, "session", in)
@@ -1127,7 +1155,7 @@ func (s surfaceLiveTV) SessionWithQuality(ctx context.Context, id string, u *fro
 	return h.Session(ctx, id, u)
 }
 func (s surfaceLiveTV) ServeDASH(w http.ResponseWriter, r *http.Request, id string, u *frontend.User) error {
-	if s.appsOffered() && s.app.liveTVRemote() {
+	if s.appsOffered() && s.app.livePublic(id) {
 		return s.app.relayLiveTVMedia(w, r, "dash", u, liveTVMediaRequest{ID: id, Surface: s.surface})
 	}
 	h := s.host()
@@ -1137,7 +1165,7 @@ func (s surfaceLiveTV) ServeDASH(w http.ResponseWriter, r *http.Request, id stri
 	return h.ServeDASH(w, r, id, u)
 }
 func (s surfaceLiveTV) ServeHTTP(w http.ResponseWriter, r *http.Request, id string, u *frontend.User) error {
-	if s.appsOffered() && s.app.liveTVRemote() {
+	if s.appsOffered() && s.app.livePublic(id) {
 		return s.app.relayLiveTVMedia(w, r, "http", u, liveTVMediaRequest{ID: id, Surface: s.surface})
 	}
 	h := s.host()
@@ -1193,7 +1221,8 @@ func (s surfaceLiveTV) NoteClientActivity() {
 	s.app.notePlacedLiveTVActivity()
 }
 func (s surfaceLiveTV) AuthenticateMediaGrant(r *http.Request, active func(context.Context, int64) *frontend.User) (*frontend.User, bool) {
-	if s.appsOffered() && s.app.liveTVRemote() {
+	id, _ := livetv.MediaCredential(r)
+	if s.appsOffered() && s.app.livePublic(id) {
 		return s.app.authenticateLiveTVWorkerGrant(r, active)
 	}
 	if h := s.host(); h != nil {
@@ -1306,7 +1335,7 @@ func (s surfaceLiveTV) SeekCatchUp(ctx context.Context, v *frontend.User, id str
 }
 
 func (s surfaceLiveTV) TouchLiveSession(ctx context.Context, v *frontend.User, id string) error {
-	if s.appsOffered() && s.app.liveTVRemote() {
+	if s.appsOffered() && s.app.livePublic(id) {
 		in := liveTVWorkFor(s.withApp(ctx), v)
 		in.ID = id
 		_, err := callLiveTVWorker[any](ctx, s.app, "touch", in)
@@ -1323,7 +1352,7 @@ func (s surfaceLiveTV) TouchLiveSession(ctx context.Context, v *frontend.User, i
 }
 
 func (s surfaceLiveTV) CatchUpLiveWindow(ctx context.Context, id string) (frontend.LiveWindow, error) {
-	if s.appsOffered() && s.app.liveTVRemote() {
+	if s.appsOffered() && s.app.livePublic(id) {
 		in := liveTVWorkFor(s.withApp(ctx), nil)
 		in.ID = id
 		return callLiveTVWorker[frontend.LiveWindow](ctx, s.app, "window", in)
@@ -1364,7 +1393,7 @@ func (s surfaceLiveTV) LiveCatchUpMaxDays(ctx context.Context, v *frontend.Viewe
 }
 
 func (s surfaceLiveTV) LiveTimeshiftMinutes(ctx context.Context, id string) int {
-	if s.appsOffered() && s.app.liveTVRemote() {
+	if s.appsOffered() && s.app.livePublic(id) {
 		window, err := s.CatchUpLiveWindow(ctx, id)
 		if err == nil {
 			return window.TimeshiftMinutes
@@ -1379,7 +1408,7 @@ func (s surfaceLiveTV) LiveTimeshiftMinutes(ctx context.Context, id string) int 
 
 // ServeLiveSessionMedia keeps a start-over handoff on the scoped Vela media route.
 func (s surfaceLiveTV) ServeLiveSessionMedia(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, id, tail string) {
-	if s.appsOffered() && s.app.liveTVRemote() {
+	if s.appsOffered() && s.app.livePublic(id) {
 		if err := s.app.relayLiveTVMedia(w, r, "broker", v, liveTVMediaRequest{ID: id, Surface: s.surface, Tail: tail}); err != nil {
 			http.Error(w, "Live TV is unavailable", http.StatusServiceUnavailable)
 		}

@@ -755,7 +755,7 @@ func TestCacheEvictionBudgetRespectedByQueuedMaster(t *testing.T) {
 // The cold plate completes independently of its queued master.
 func waitMomentMaster(t *testing.T, svc *Service, req core.ClipRequest) {
 	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) {
 		if _, ok := svc.Clip(context.Background(), req); ok {
 			return

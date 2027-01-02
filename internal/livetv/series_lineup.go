@@ -219,7 +219,7 @@ func (s *Service) expandPopularMovies(ctx context.Context, f core.Filter, pool i
 // air in fixed slot order, each series starting at the episode it reached.
 // Positions are arithmetic in the number of broadcast days a series has been
 // on air, so a channel years old costs the same as a new one.
-func lineupDay(src ProgramSource, c Channel, day time.Time, b Block, share float64) []Item {
+func lineupDay(src ProgramSource, c Channel, day time.Time, b Block, share float64) []*Item {
 	var pool []ProgramSource
 	for _, child := range src.Sources {
 		if len(child.Items) > 0 {
@@ -255,7 +255,9 @@ func lineupDay(src ProgramSource, c Channel, day time.Time, b Block, share float
 		}
 	}
 	perDay := lineupPerDay(members, minutes)
-	var lists [][]Item
+	lists := make([][]*Item, len(members))
+	starts := make([]int, len(members))
+	total := 0
 	for i, child := range members {
 		onAir := elapsed
 		if groups > 1 {
@@ -265,17 +267,17 @@ func lineupDay(src ProgramSource, c Channel, day time.Time, b Block, share float
 		// Each series joins mid-run at its own point, like a station's
 		// syndication package, then continues episode by episode.
 		offset := int(uint64(int64Hash(fmt.Sprint(c.Seed, child.ShowKey))) % uint64(len(child.Items)))
-		at := (offset + onAir*perDay[i]) % len(child.Items)
-		items := append(append([]Item(nil), child.Items[at:]...), child.Items[:at]...)
-		lists = append(lists, items)
+		starts[i] = (offset + onAir*perDay[i]) % len(child.Items)
+		lists[i] = c.memo.withSource(child.Items, src.ID, true)
+		total += len(child.Items)
 	}
 	// Round robin in fixed slot order, as many turns as a long day needs.
-	var out []Item
+	out := make([]*Item, 0, min(total, 2000+len(lists)))
 	for turn := 0; len(out) < 2000; turn++ {
 		added := false
-		for _, list := range lists {
+		for i, list := range lists {
 			if turn < len(list) {
-				out = append(out, list[turn])
+				out = append(out, list[(starts[i]+turn)%len(list)])
 				added = true
 			}
 		}

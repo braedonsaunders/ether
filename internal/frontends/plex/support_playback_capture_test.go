@@ -14,6 +14,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/diagnostics"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 type supportDeniedPrepare struct{ core.Playback }
@@ -182,4 +183,15 @@ func TestSupportPlaybackCaptureBeforeLongResponseCompletes(t *testing.T) {
 	if !found {
 		t.Fatal("in-flight request absent from ZIP")
 	}
+}
+
+type brokenDecisionTrace struct{ frontend.SessionRuntime }
+
+func (brokenDecisionTrace) LatestDecision(frontend.RatingKey) (frontend.DecisionTrace, bool) {
+	panic("broken trace source")
+}
+
+func TestPlexOptionalTraceFailure(t *testing.T) {
+	s := &Server{support: diagnostics.New(diagnostics.Deps{}), runtime: brokenDecisionTrace{}}
+	s.observePlaybackDecision(t.Context(), &Request{}, &playRequest{}, nil)
 }

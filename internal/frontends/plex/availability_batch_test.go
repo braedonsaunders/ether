@@ -64,7 +64,7 @@ func TestPlexAvailabilityStatementsAcrossCreditsAndHubs(t *testing.T) {
 		}
 		t.Run(fmt.Sprintf("credits_%d", size), func(t *testing.T) {
 			ctx, stats := store.WithQueryStats(reqmemo.With(ctx))
-			found := f.srv.searchPeople(ctx, pr, personName, 0, 30, true)
+			found := f.srv.searchPeople(ctx, pr, personName, 0, 30, true, nil)
 			titles := found.titles[core.TypeShow]
 			if len(titles) != size-1 {
 				t.Fatalf("found %d reasoned titles, want %d", len(titles), size-1)

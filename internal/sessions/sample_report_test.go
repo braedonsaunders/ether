@@ -119,7 +119,7 @@ func TestSiloSampleDurableOutcomes(t *testing.T) {
 	}()
 	select {
 	case <-progress.entered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("receipt transaction did not enter")
 	}
 	stopped := make(chan error, 1)
@@ -173,4 +173,84 @@ func (s *sampleProgress) ProgressWithReceipt(ctx context.Context, user int64, ke
 		}
 		return nil
 	})
+}
+
+type siloLiveProbe struct {
+	fakeLive
+	touches int
+	state   string
+}
+
+func (l *siloLiveProbe) TouchLiveSession(ctx context.Context, _ *core.Viewer, id string) error {
+	if id != "live-source" {
+		return core.ErrNotFound
+	}
+	l.touches++
+	report, _ := core.ObservedVelaLivePlayback(ctx)
+	l.state = report.State
+	return nil
+}
+
+func TestSiloLiveSampleAndStop(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	live := &siloLiveProbe{}
+	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
+	bus := NewEventBus(nil, active)
+	defer bus.Close()
+	progress := &sampleProgress{State: state.New(db, state.Options{})}
+	b, err := NewBroker(BrokerDeps{
+		SurfacePolicy: testSessionPolicy, DB: db, Live: live, Events: bus,
+		Playback: &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 1},
+		Progress: progress, ActiveViewer: active,
+		CanPlay:      func(*core.Viewer, bool, time.Time) bool { return true },
+		BitrateLimit: func(*core.Viewer) int { return 0 },
+		OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {
+			t.Error("recorded a position")
+		},
+		Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, k core.RatingKey) (*core.Title, error) {
+			return &core.Title{Key: k}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close(ctx)
+	const install = "11111111-1111-4111-8111-111111111111"
+	a := frontend.SessionAccess{Viewer: &core.Viewer{ID: 1}, Device: core.Device{ID: "tv"}, Protocol: "silo"}
+	for i, final := range []bool{true, false} {
+		p, err := b.Plan(ctx, frontend.PlanRequest{Viewer: a.Viewer, Device: a.Device, Protocol: a.Protocol, Channel: "channel", Intent: frontend.PlayIntent{ClientSessionID: install}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := b.Open(ctx, frontend.OpenRequest{Viewer: a.Viewer, Device: a.Device, Protocol: a.Protocol, PlanID: p.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sample := frontend.ProgressSample{InstallationID: install, Sequence: 1, PositionSeconds: 120}
+		if got, err := b.ReportSample(ctx, a, s.ID, sample); err != nil || got != frontend.ReportApplied || live.touches != 2*i+1 || live.state != "playing" {
+			t.Fatalf("report %s %v touches=%d", got, err, live.touches)
+		}
+		sample.Sequence++
+		sample.Paused = true
+		if got, err := b.ReportSample(ctx, a, s.ID, sample); err != nil || got != frontend.ReportApplied || live.state != "paused" {
+			t.Fatalf("pause %s %v state=%q", got, err, live.state)
+		}
+		var n int
+		if err := db.QueryRowContext(ctx, "SELECT count(*) FROM sessions_sample_receipts WHERE session_id=?", s.ID).Scan(&n); err != nil || n != 0 {
+			t.Fatal(err, n)
+		}
+		if final {
+			sample.Stop = true
+			sample.Sequence++
+			if got, err := b.ReportSample(ctx, a, s.ID, sample); err != nil || got != frontend.ReportApplied {
+				t.Fatal(got, err)
+			}
+		} else if err := b.Stop(ctx, a, s.ID); err != nil {
+			t.Fatal(err)
+		}
+		if live.stops != i+1 {
+			t.Fatal("line not released", live.stops)
+		}
+	}
 }

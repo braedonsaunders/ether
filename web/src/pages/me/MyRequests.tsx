@@ -33,8 +33,8 @@ function stateLabel(state: string): string {
   }
 }
 
-/** What became of the titles a viewer asked for by their watchlist. There is nothing to do. */
-export function MyRequests({ token }: { token: string }) {
+/** The titles a viewer asked for by their watchlist, or none. */
+export function useMyRequests(token: string): OwnRequest[] {
   const [requests, setRequests] = useState<OwnRequest[]>([]);
   useEffect(() => {
     const abort = new AbortController();
@@ -53,7 +53,11 @@ export function MyRequests({ token }: { token: string }) {
       });
     return () => abort.abort();
   }, [token]);
-  if (!requests.length) return null;
+  return requests;
+}
+
+/** What became of the titles a viewer asked for. There is nothing to do. */
+export function MyRequests({ requests }: { requests: OwnRequest[] }) {
   return (
     <SettingsSection title={t("What you asked for")}>
       <ul className="divide-y divide-border">

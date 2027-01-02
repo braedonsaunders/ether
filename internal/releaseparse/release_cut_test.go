@@ -36,6 +36,7 @@ func TestReleaseCut(t *testing.T) {
 	for _, tc := range []struct{ name, file, want string }{
 		{"The.Signal.1999.1080p.BluRay.x264-GRP", "", ""},
 		{"The.Signal.1999.DC.1080p.BluRay.x264-GRP", "", "Director's Cut"},
+		{"The.Signal.1999.1080p.BluRay.x264-DC", "", ""},
 		{"The.Signal.1999.IMAX.Extended.2160p.WEB-DL-GRP", "", "Extended"},
 		{"The.Signal.1999.IMAX.Unrated.2160p.WEB-DL-GRP", "", "Unrated"},
 		{"The.Signal.1999.Restored.International.Cut.1080p.BluRay-GRP", "", "International Cut"},

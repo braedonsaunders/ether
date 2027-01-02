@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/conformance"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/lru"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/support"
@@ -123,9 +125,12 @@ type instance struct {
 
 	catchUpCommands catchUpCommandTable
 
+	noVersionsLogged atomic.Int64 // UnixNano
+
 	planOperations [64]sync.Mutex
 	plansMu        sync.Mutex
 	plans          map[string]playbackPlan
+	liveStops      *lru.Cache[liveStop, time.Time]
 
 	probeMu        sync.Mutex
 	activeProbes   int
@@ -154,6 +159,10 @@ func (i *instance) Handler() http.Handler {
 				ctx = frontend.WithRequestMemo(ctx)
 			}
 			r = r.WithContext(ctx)
+		} else if viewerSave(strings.TrimPrefix(r.URL.Path, "/silo")) {
+			var done context.CancelFunc
+			r, done = frontend.KeepSave(r)
+			defer done()
 		}
 		if strings.HasPrefix(r.URL.Path, "/silo/") {
 			r2 := r.Clone(context.WithValue(r.Context(), sharedPrefix{}, true))
@@ -166,6 +175,17 @@ func (i *instance) Handler() http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
+
+// viewerSave reports a route that stores what a viewer pressed.
+func viewerSave(path string) bool {
+	for _, route := range []string{"/api/v2/watched/", "/api/v2/favorites/", "/api/v2/watchlist/", "/api/v2/not-interested/"} {
+		if strings.HasPrefix(path, route) {
+			return true
+		}
+	}
+	return false
+}
+
 func (Frontend) ReservedPaths() []string { return []string{"/silo", "/api/v2", "/api/v1"} }
 
 func (i *instance) Listeners() []frontend.ListenerSpec {

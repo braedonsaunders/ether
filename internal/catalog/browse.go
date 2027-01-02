@@ -19,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/sharefilter"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
@@ -166,6 +167,9 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 	if q.TalliedTotalOnly {
 		bkey += "|tallied-total"
 	}
+	if q.GenreWindow {
+		bkey += "|genre-window"
+	}
 	if q.ListPolicyFacts {
 		facts := c.policyFacts(c.visibilityFor(ctx)) | c.viewerPolicyFacts(ctx) | core.FactHomeRelease
 		ctx = context.WithValue(ctx, listDisplayFactsKey{}, factSet(facts))
@@ -225,6 +229,24 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 	}
 	c.cacheMu.Unlock()
 
+	if items, ok, err := c.genreWindowPage(ctx, q, cfg, nowTS, limit); ok || err != nil {
+		if err != nil {
+			return core.Page{}, err
+		}
+		page := core.Page{Items: items, Total: len(items)}
+		if pageCacheable && c.writeGen.Load() == gen {
+			kept := page
+			kept.Items = make([]core.Title, len(items))
+			for i := range items {
+				kept.Items[i] = cloneTitle(items[i])
+			}
+			c.cacheMu.Lock()
+			c.browseCache.Add(bkey, cachedBrowse{page: kept, gen: gen, minute: minBucket})
+			c.cacheMu.Unlock()
+		}
+		return page, nil
+	}
+
 	if q.Filter.LocalOnly && q.NoTotal {
 		empty, err := c.consoleDomainEmpty(ctx, q.Filter)
 		if err != nil {
@@ -260,6 +282,11 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		conditionFilter.IncludeCollectionNames = nil
 	}
 	sqliteLabelledMoviePage := c.useSQLiteLabelledMoviePage(ctx, q)
+	if sqliteLabelledMoviePage && core.BoundedItemTotals(ctx) {
+		if sqliteLabelledMoviePage, err = c.hasFewLabelledMovies(ctx, q.Filter); err != nil {
+			return core.Page{}, err
+		}
+	}
 	if sqliteLabelledMoviePage {
 		conditionFilter.IncludeCollectionNames, conditionFilter.ExcludeCollectionNames = nil, nil
 	}
@@ -268,11 +295,25 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		return core.Page{}, err
 	}
 	where := strings.Join(conditions, " AND ")
-	var labelledMovies sqliteLabelledMovies
+	var labelled labelledMovies
 	if sqliteLabelledMoviePage {
-		labelledMovies = c.sqliteMovieLabelScope(q.Filter, where, args, nowTS)
+		labelled = c.sqliteMovieLabelScope(q.Filter, where, args, nowTS)
 	}
 	studioSource, studioArgs := c.studioReleaseCandidates(ctx, q)
+	postgresLabelledPage := false
+	if studioSource == "" && !labelledMovieRankPage && !labelledLatestMoviePage && q.AfterKey == 0 && !q.SortLastViewed &&
+		q.Sort != core.SortUpdated && len(q.SortTerms) == 0 && q.ListRows == nil {
+		scope, ok, err := c.postgresLabelledMovies(ctx, q.Filter)
+		if err == nil && ok {
+			ok, err = scope.few(ctx, c.metadataReader(ctx))
+		}
+		if err != nil {
+			return core.Page{}, err
+		}
+		if ok {
+			postgresLabelledPage, labelled = true, scope
+		}
+	}
 	countFrom := " FROM catalog_titles t" + c.browseIndexHint(q.Filter) + " WHERE " + where
 	countArgs := args
 	if studioSource != "" {
@@ -280,7 +321,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		countArgs = append(append([]any{}, studioArgs...), args...)
 	}
 	var total int
-	totalExact := true
+	totalKnown, totalExact := false, true // known: the list's own total, from before a change
 	switch {
 	case q.NoTotal && !q.CheapTotal:
 		// The page query alone; the total is set from the page below.
@@ -300,8 +341,12 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 				pageCacheable = false
 			}
 		}
-	case boundedTotal:
+	case boundedTotal && !sqliteLabelledMoviePage:
 		total, totalExact, err = c.tallyTotal(ctx, q.Filter, where, args)
+		if err == nil && !totalExact && q.AfterKey != 0 {
+			// A page further on tells the number the first one told.
+			total, totalExact, err = c.fewLabelledTotal(ctx, q)
+		}
 		if err == nil && !totalExact {
 			if store.DialectOf(c.db) == store.Postgres && conditionFilter.Type == core.TypeMovie && len(conditionFilter.Genres) == 1 && studioSource == "" {
 				// A genre's keys are unique and ordered by the (genre, key)
@@ -321,16 +366,40 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 				) visible_genre_title`
 				countArgs = append([]any{genre}, filterArgs...)
 			}
-			total, err = countItemMatches(ctx, c.metadataReader(ctx),
-				countFrom, countArgs)
+			if postgresLabelledPage {
+				countFrom, countArgs = " FROM ("+labelled.with+" SELECT 1"+labelled.from+labelled.where+") labelled_titles", labelled.args
+			}
+			total, err = cappedCount(ctx, func(ctx context.Context) (int, error) {
+				return countItemMatches(ctx, c.metadataReader(ctx), countFrom, countArgs)
+			})
 			totalExact = total <= itemTotalCap
+			if err == nil && !totalExact {
+				state := ""
+				if cacheable {
+					state = fmt.Sprint(gen, "|", minBucket, "|", ckey)
+				}
+				exact, current, ok := c.itemTotals.Exact(ctx, c.keptTotalKey("list", q.Filter, nowTS), state, offset == 0 && q.AfterKey == 0, func(ctx context.Context) (int, error) {
+					// The maintained totals less the few that differ, where they can tell it.
+					if total, ok, err := c.tallyTotal(core.WithoutBoundedItemTotals(ctx), q.Filter, where, args); ok || err != nil {
+						return total, err
+					}
+					every := countFrom // The page reads countFrom while this goes on behind it.
+					if studioSource == "" && store.DialectOf(c.db) == store.SQLite {
+						every = " FROM catalog_titles t" + c.countIndexHint(q.Filter, where) + " WHERE " + forManyTitles(where)
+					}
+					return countItems(ctx, c.metadataReader(ctx), every, countArgs)
+				})
+				if ok {
+					total, totalKnown, totalExact = exact, true, current
+				}
+			}
 		}
 		if err != nil {
 			return core.Page{}, err
 		}
 	case sqliteLabelledMoviePage:
 		// Live label membership is outside the dimensions kept by the tally.
-		if total, err = labelledMovies.count(ctx, c.sqliteCatalogueReader(ctx)); err != nil {
+		if total, err = labelled.count(ctx, c.sqliteCatalogueReader(ctx)); err != nil {
 			return core.Page{}, err
 		}
 	default:
@@ -339,7 +408,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 			// listing's total still comes from the tally (tallyTotal).
 			var ok bool
 			if total, ok, err = c.tallyTotal(ctx, q.Filter, where, args); err == nil && !ok {
-				err = store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), `SELECT COUNT(*) FROM catalog_titles t`+c.browseIndexHint(q.Filter)+` WHERE `+where, args, &total)
+				total, err = c.countTitles(ctx, c.sqliteCatalogueReader(ctx), q.Filter, where, args)
 			}
 		} else {
 			total, err = c.countBrowse(ctx, q.Filter, ckey, where, args)
@@ -356,9 +425,12 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 			if outErr == nil {
 				pageTotal := total
 				if q.AfterKey != 0 {
-					pageTotal = 0 // The experience layer adds the cursor's ordinal.
+					// The experience layer adds the cursor's ordinal, except to the list's own number.
+					if out.TotalCounted = totalKnown && len(out.Items) > pageLimit; !out.TotalCounted {
+						pageTotal = 0
+					}
 				}
-				out.Total = c.itemPageTotal(ctx, q.Filter.Type, pageTotal, offset, pageLimit, len(out.Items))
+				out.Total = c.itemPageTotal(ctx, q.Filter.Type, pageTotal, totalKnown, offset, pageLimit, len(out.Items))
 				out.TotalExact = q.AfterKey == 0 && len(out.Items) > 0 && len(out.Items) <= pageLimit
 				out.Items = out.Items[:min(pageLimit, len(out.Items))]
 			}
@@ -477,11 +549,25 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 	// A title-sorted page probes a positive studio filter per row instead of
 	// enumerating every matching title; the total (above) keeps the
 	// studio-index-driven IN-list form.
+	fewOfStudio := false
 	if resolvedStudios == nil {
-		pageWhere = c.studioProbe(ctx, pageWhere, q.Filter)
+		pageWhere, fewOfStudio = c.studioProbe(ctx, pageWhere, q.Filter)
 	}
 	keysetHint := c.browseIndexHint(q.Filter)
-	if keysetHint == "" && q.Filter.IncludeKeys == nil && indexedClientPage {
+	withoutLast := false
+	// The few titles of a small studio are found by the studio and sorted. An index
+	// named here would lead through the whole library, up to its end when the studio
+	// has less than a page.
+	if keysetHint == "" && !fewOfStudio && q.Filter.IncludeKeys == nil && (indexedClientPage || manyWithout(q) && wholeType(q.Filter)) {
+		if index := plexClientCoverIndex(q); index != "" {
+			keysetHint = c.indexedBy(index)
+			withoutLast = manyWithout(q) && c.readsInOrder(index)
+		}
+	}
+	if keysetHint == "" && !fewOfStudio && q.Sort == core.SortTitle && !q.SortLastViewed && len(q.SecondarySorts) == 0 && q.Filter.IncludeKeys == nil &&
+		slices.Contains(conditions, "t.adult=0") && (titleUnionScopes{scopes: []titleUnionCountScope{{filter: q.Filter}}}).walkable() {
+		// By name: without it a title that somebody plays, or a library with sources, had
+		// SQLite find every title through other indexes and sort them.
 		if index := plexClientCoverIndex(q); index != "" {
 			keysetHint = c.indexedBy(index)
 		}
@@ -523,7 +609,9 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 	order := browseOrder(q)
 	indexedRelease := false
 	if indexedClientPage && keysetHint == "" {
-		if index, releaseOrder := plexReleasePageOrder(q); index != "" {
+		// The latest first, without a date last: the index has the earliest first, and
+		// read backwards those without a date come first. releasePage has another.
+		if index, releaseOrder := plexReleasePageOrder(q); index != "" && !q.Desc {
 			keysetHint, order = c.indexedBy(index), releaseOrder
 			indexedRelease = true
 		}
@@ -609,9 +697,9 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		latestSource = c.localLatestSource(ctx, q)
 	}
 	switch {
-	case sqliteLabelledMoviePage:
-		query := c.sqliteMovieLabelPageSQL(labelledMovies, q, cfg)
-		pageArgs := append(labelledMovies.args, limit, offset)
+	case sqliteLabelledMoviePage, postgresLabelledPage && !(q.Sort == core.SortReleased && q.Desc): // releasePage starts from the labels itself
+		query := c.movieLabelPageSQL(labelled, q, cfg)
+		pageArgs := append(labelled.args, limit, offset)
 		items, err = readSQLiteMovieLabels(query, func(query string) ([]core.Title, error) {
 			return c.queryPagedTitles(ctx, query, pageArgs...)
 		})
@@ -637,7 +725,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		}
 		latestWhere := strings.Join(latestConds, " AND ")
 		if resolvedStudios == nil {
-			latestWhere = c.studioProbe(ctx, latestWhere, q.Filter)
+			latestWhere, _ = c.studioProbe(ctx, latestWhere, q.Filter)
 		}
 		// A known date added excludes titles released after now. A
 		// series' date added is its latest aired episode, or its premiere,
@@ -716,6 +804,15 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		if items, err = c.queryPagedTitles(ctx, query, append(args, limit, offset)...); err != nil {
 			return core.Page{}, err
 		}
+	case q.Sort == core.SortContentRating && q.Desc && len(q.SecondarySorts) == 0 && q.Filter.Type != "" && q.Filter.IncludeKeys == nil &&
+		!ownedLibrarySource(q.Filter) && c.browseIndexHint(q.Filter) == "" && slices.Contains(conditions, "t.adult=0") && c.readsInOrder(ratingOrder):
+		if items, err = c.strictestFirstPage(ctx, "t", pageWhere, pageArgs, offset, limit); err != nil {
+			return core.Page{}, err
+		}
+	case withoutLast:
+		if items, err = c.pageOfGroups(ctx, "catalog_titles t"+keysetHint, "t.key", pageWhere, pageArgs, highestFirst(seekColumn(q), "t.key"), offset, limit); err != nil {
+			return core.Page{}, err
+		}
 	default:
 		if items, err = c.queryPagedTitles(ctx, query, append(queryArgs, limit, offset)...); err != nil {
 			return core.Page{}, err
@@ -739,7 +836,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		key, partial = rkey, slices.Clone(rank.partial)
 		cand.MarkPartial(partial)
 	}
-	if pageCacheable && !q.SortLastViewed && c.writeGen.Load() == gen {
+	if pageCacheable && !q.SortLastViewed && c.writeGen.Load() == gen && withoutLateCounts(items) {
 		cachedItems := make([]core.Title, len(items))
 		for i := range items {
 			cachedItems[i] = cloneTitle(items[i])
@@ -1624,6 +1721,7 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 		conds = append(conds, "t.fetched_at<=? AND t.fetched_at>0")
 		args = append(args, f.UpdatedBefore)
 	}
+	d := store.DialectOf(c.db)
 	// The series date predicates below sit inside an OR. LIMIT 1 OFFSET 0
 	// keeps each EXISTS a per-row probe on PostgreSQL, which otherwise
 	// hashes it: reads every aired episode of the catalogue per request.
@@ -1633,7 +1731,7 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 			conds = append(conds, "t.released_ts>=?")
 			args = append(args, f.AddedAfter)
 		} else {
-			conds = append(conds, `(t.released_ts>=? OR (t.type='show' AND EXISTS (SELECT 1 FROM catalog_titles ae WHERE ae.show_key=t.key AND ae.type='episode' AND ae.release_known=1 AND ae.adult=0 AND ae.released_ts>=? AND ae.released_ts<=? LIMIT 1 OFFSET 0)))`)
+			conds = append(conds, `(t.released_ts>=? OR (t.type='show' AND EXISTS (SELECT 1 FROM catalog_titles ae WHERE ae.show_key=t.key AND ae.type='episode' AND `+c.knownAfterSQL("ae", f.AddedAfter)+`ae.adult=0 AND ae.released_ts>=? AND ae.released_ts<=? LIMIT 1 OFFSET 0)))`)
 			args = append(args, f.AddedAfter, f.AddedAfter, nowTS)
 		}
 	}
@@ -1642,8 +1740,20 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 			conds = append(conds, "t.released_ts<=?")
 			args = append(args, f.AddedBefore)
 		} else {
-			conds = append(conds, `(t.released_ts<=? AND (t.type<>'show' OR NOT EXISTS (SELECT 1 FROM catalog_titles ae WHERE ae.show_key=t.key AND ae.type='episode' AND ae.release_known=1 AND ae.adult=0 AND ae.released_ts>? AND ae.released_ts<=? LIMIT 1 OFFSET 0)))`)
-			args = append(args, f.AddedBefore, f.AddedBefore, nowTS)
+			own := "t.released_ts<=?"
+			if f.Type == core.TypeShow && d == store.SQLite {
+				// Most series are older than most dates. By release date their rows
+				// lie all over the table; the walk by key reads them in turn.
+				own = "+" + own
+			}
+			args = append(args, f.AddedBefore)
+			if f.AddedBefore >= nowTS && d == store.SQLite {
+				// No episode has aired after a date that is still to come.
+				conds = append(conds, own)
+			} else {
+				conds = append(conds, `(`+own+` AND (t.type<>'show' OR NOT EXISTS (SELECT 1 FROM catalog_titles ae WHERE ae.show_key=t.key AND ae.type='episode' AND `+c.knownAfterSQL("ae", f.AddedBefore)+`ae.adult=0 AND ae.released_ts>? AND ae.released_ts<=? LIMIT 1 OFFSET 0)))`)
+				args = append(args, f.AddedBefore, nowTS)
+			}
 		}
 	}
 	if len(f.Genres) > 0 {
@@ -1656,7 +1766,6 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 			args = append(args, g)
 		}
 	}
-	d := store.DialectOf(c.db)
 	for _, k := range f.Keywords {
 		k = strings.ToLower(strings.TrimSpace(k))
 		if k == "" {
@@ -1818,7 +1927,7 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 		conds = append(conds, sqlBlockUncertifiedAdult("t"))
 	}
 	if len(f.ContentRatings) > 0 {
-		sql, vals := sqlMatchRatings("LOWER(TRIM(t.content_rating))", "t.content_rating_rank", f.ContentRatings)
+		sql, vals := sharefilter.RatingsInSQL("LOWER(TRIM(t.content_rating))", "t.content_rating_rank", f.ContentRatings)
 		conds = append(conds, sql)
 		args = append(args, vals...)
 	}
@@ -1827,14 +1936,15 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 		for _, v := range f.ExcludeContentRatings {
 			args = append(args, v)
 		}
-		sql, vals := sqlMatchRatings("LOWER(TRIM(t.content_rating))", "t.content_rating_rank", f.ExcludeContentRatings)
+		sql, vals := sharefilter.RatingsOutSQL("LOWER(TRIM(t.content_rating))", "t.content_rating_rank", f.ExcludeContentRatings)
 		conds = append(conds, "NOT "+sql)
 		args = append(args, vals...)
 	}
 	if f.MaxContentRating != "" {
 		if level := contentrating.EnforceLevelOf(f.MaxContentRating); level != contentrating.Unrated {
-			conds = append(conds, "t.content_rating_rank>0 AND t.content_rating_rank<=?")
-			args = append(args, int(level))
+			sql, vals := store.RatingRankSQL(store.DialectOf(c.db), "<=", int(level))
+			conds = append(conds, sql)
+			args = append(args, vals...)
 			if f.SaferPlexRating && c.saferRating != nil {
 				overlaySQL, overlayArgs := c.saferRating.HideExceeding("t.key", int(level))
 				conds = append(conds, overlaySQL)
@@ -1846,8 +1956,9 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 	}
 	if f.MinContentRating != "" {
 		if level := contentrating.EnforceLevelOf(f.MinContentRating); level != contentrating.Unrated {
-			conds = append(conds, "t.content_rating_rank>0 AND t.content_rating_rank>=?")
-			args = append(args, int(level))
+			sql, vals := store.RatingRankSQL(store.DialectOf(c.db), ">=", int(level))
+			conds = append(conds, sql)
+			args = append(args, vals...)
 		} else {
 			conds = append(conds, "0=1")
 		}
@@ -1856,9 +1967,19 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 	if c.ownerCollectionLabels {
 		keySQL = "CASE WHEN t.show_key<>0 THEN t.show_key ELSE t.key END"
 	}
-	labelConds, labelArgs := c.collectionLabelConds(f, "t.collection_name", keySQL, "t.key", "t.show_key")
+	denied := f
+	denied.IncludeCollectionNames = nil
+	labelConds, labelArgs := c.collectionLabelConds(denied, "t.collection_name", keySQL, "t.key", "t.show_key")
 	conds = append(conds, labelConds...)
 	args = append(args, labelArgs...)
+	if len(f.IncludeCollectionNames) > 0 {
+		// SQLite asks in this order. Few titles carry the label of a share, so
+		// that question spares nearly all of them the longer ones.
+		allowed := core.Filter{IncludeCollectionNames: f.IncludeCollectionNames}
+		labelConds, labelArgs := c.collectionLabelConds(allowed, "t.collection_name", keySQL, "t.key", "t.show_key")
+		conds = append(labelConds, conds...)
+		args = append(labelArgs, args...)
+	}
 	if f.Collection > 0 && len(f.Collections) == 0 {
 		conds = append(conds, "t.collection_id=?")
 		args = append(args, f.Collection)
@@ -1977,7 +2098,10 @@ func (c *Catalog) browseConditionsWithPerson(ctx context.Context, f core.Filter,
 		args = append(args, condArgs...)
 	}
 	if f.Query != "" {
-		match, matchArgs := c.titleMatch("t.", f.Query)
+		match, matchArgs, isID := c.titleIDMatch("t.", f.Query)
+		if !isID {
+			match, matchArgs = c.titleMatch("t.", f.Query)
+		}
 		conds = append(conds, match)
 		args = append(args, matchArgs...)
 	}
@@ -2090,7 +2214,11 @@ func (c *Catalog) browseViewerRulesMode(ctx context.Context, f core.Filter, prob
 	// Strict viewers cannot see rows whose missing facts make a rule undecidable.
 	if !policy.Passive() && c.strictViewer(f.CatalogViewerID, f.MaxContentRating != "" || f.SearchRestricted) {
 		if unknown := policy.SQLUndecidable(); unknown != "0=1" {
-			conds = append(conds, "NOT (t.detail=0 AND "+unknown+")")
+			known := "NOT (t.detail=0 AND " + unknown + ")"
+			if included := c.ownerIncludeSQL(f.CatalogViewerID); included != "" {
+				known = "(" + known + " OR " + included + ")"
+			}
+			conds = append(conds, known)
 		}
 	}
 	return conds, args
@@ -2233,13 +2361,24 @@ func (c *Catalog) countBrowse(ctx context.Context, f core.Filter, ckey, where st
 	return c.countReads.Do(ctx, read, count)
 }
 
+// countTitles counts the titles of f, whose conditions are where.
+func (c *Catalog) countTitles(ctx context.Context, db *sql.DB, f core.Filter, where string, args []any) (total int, err error) {
+	if scope, ok, err := c.postgresLabelledMovies(ctx, f); err != nil {
+		return 0, err
+	} else if ok {
+		return scope.count(ctx, db)
+	}
+	err = store.ScanRead(ctx, db, `SELECT COUNT(*) FROM catalog_titles t`+c.countIndexHint(f, where)+` WHERE `+forManyTitles(where), args, &total)
+	return total, err
+}
+
 func (c *Catalog) readBrowseCount(ctx context.Context, f core.Filter, read browseCountRead, where string, args []any) (int, error) {
 	total, ok, err := c.tallyTotal(ctx, f, where, args)
 	if err != nil {
 		return 0, err
 	}
 	if !ok {
-		if err := store.ScanRead(ctx, c.metadataReader(ctx), `SELECT COUNT(*) FROM catalog_titles t`+c.browseIndexHint(f)+` WHERE `+where, args, &total); err != nil {
+		if total, err = c.countTitles(ctx, c.metadataReader(ctx), f, where, args); err != nil {
 			return 0, err
 		}
 	}
@@ -2257,15 +2396,15 @@ func (c *Catalog) readBrowseCount(ctx context.Context, f core.Filter, read brows
 
 // MatchTitleKeys intersects an explicit title set with indexed browse filters.
 func (c *Catalog) MatchTitleKeys(ctx context.Context, f core.Filter) (map[core.RatingKey]bool, error) {
-	return c.matchTitleKeys(ctx, c.sqliteCatalogueReader(ctx), f)
+	return c.matchTitleKeys(ctx, c.sqliteCatalogueReader(ctx), c.viewerPaging(ctx, f))
 }
 
+// matchTitleKeys takes a filter that names the viewer (viewerPaging, viewerScope).
 func (c *Catalog) matchTitleKeys(ctx context.Context, db *sql.DB, f core.Filter) (map[core.RatingKey]bool, error) {
 	matched := make(map[core.RatingKey]bool)
 	if len(f.IncludeKeys) == 0 {
 		return matched, nil
 	}
-	f = c.viewerPaging(ctx, f)
 	query := "SELECT t.key FROM catalog_titles t WHERE "
 	var where string
 	var args []any
@@ -2452,36 +2591,45 @@ const jumpBarRecountEvery = 2 * time.Second
 // facetCountSQL counts a facet's values directly over the titles base
 // admits.
 func (c *Catalog) facetCountSQL(facet, base string) (string, error) {
+	return c.facetCountFrom(facet, " FROM catalog_titles t", base, func(table, alias string) string {
+		return " FROM " + table + " " + alias + " JOIN catalog_titles t ON t.key=" + alias + ".key"
+	})
+}
+
+// facetCountFrom counts over the titles of from. with adds the table that
+// holds a facet's values, by title key.
+func (c *Catalog) facetCountFrom(facet, from, base string, with func(table, alias string) string) (string, error) {
+	base = forManyTitles(base)
 	var q string
 	switch facet {
 	case "tag":
-		q = `SELECT g.tag, COUNT(*) FROM catalog_owner_tags g JOIN catalog_titles t ON t.key=g.key WHERE ` + base + ` GROUP BY g.tag ORDER BY COUNT(*) DESC,g.tag ASC LIMIT 200`
+		q = `SELECT g.tag, COUNT(*)` + with("catalog_owner_tags", "g") + ` WHERE ` + base + ` GROUP BY g.tag ORDER BY COUNT(*) DESC,g.tag ASC LIMIT 200`
 	case "language":
-		q = `SELECT t.language,COUNT(*) FROM catalog_titles t WHERE ` + base + ` AND t.language<>'' GROUP BY t.language ORDER BY COUNT(*) DESC,t.language ASC LIMIT 200`
+		q = `SELECT t.language,COUNT(*)` + from + ` WHERE ` + base + ` AND t.language<>'' GROUP BY t.language ORDER BY COUNT(*) DESC,t.language ASC LIMIT 200`
 	case "genre":
-		q = `SELECT g.genre, COUNT(*) FROM catalog_genres g JOIN catalog_titles t ON t.key=g.key WHERE ` + base + ` AND g.genre<>'' GROUP BY g.genre ORDER BY COUNT(*) DESC, g.genre ASC`
+		q = `SELECT g.genre, COUNT(*)` + with("catalog_genres", "g") + ` WHERE ` + base + ` AND g.genre<>'' GROUP BY g.genre ORDER BY COUNT(*) DESC, g.genre ASC`
 	case "studio":
-		q = `SELECT s.studio, COUNT(*) FROM catalog_studios s JOIN catalog_titles t ON t.key=s.key WHERE ` + base + ` AND s.studio<>'' GROUP BY s.studio ORDER BY COUNT(*) DESC, s.studio ASC LIMIT 200`
+		q = `SELECT s.studio, COUNT(*)` + with("catalog_studios", "s") + ` WHERE ` + base + ` AND s.studio<>'' GROUP BY s.studio ORDER BY COUNT(*) DESC, s.studio ASC LIMIT 200`
 	case "country":
-		q = `SELECT co.country, COUNT(*) FROM catalog_countries co JOIN catalog_titles t ON t.key=co.key WHERE ` + base + ` AND co.country<>'' GROUP BY co.country ORDER BY COUNT(*) DESC, co.country ASC LIMIT 200`
+		q = `SELECT co.country, COUNT(*)` + with("catalog_countries", "co") + ` WHERE ` + base + ` AND co.country<>'' GROUP BY co.country ORDER BY COUNT(*) DESC, co.country ASC LIMIT 200`
 	case "studioAll":
 		// Every studio, for clients that list and resolve them all.
-		q = `SELECT s.studio, COUNT(*) FROM catalog_studios s JOIN catalog_titles t ON t.key=s.key WHERE ` + base + ` AND s.studio<>'' GROUP BY s.studio ORDER BY s.studio ASC`
+		q = `SELECT s.studio, COUNT(*)` + with("catalog_studios", "s") + ` WHERE ` + base + ` AND s.studio<>'' GROUP BY s.studio ORDER BY s.studio ASC`
 	case "countryAll":
-		q = `SELECT co.country, COUNT(*) FROM catalog_countries co JOIN catalog_titles t ON t.key=co.key WHERE ` + base + ` AND co.country<>'' GROUP BY co.country ORDER BY co.country ASC`
+		q = `SELECT co.country, COUNT(*)` + with("catalog_countries", "co") + ` WHERE ` + base + ` AND co.country<>'' GROUP BY co.country ORDER BY co.country ASC`
 	case "year":
-		q = `SELECT CAST(t.year AS TEXT), COUNT(*) FROM catalog_titles t WHERE ` + base + ` AND t.year>0 GROUP BY t.year ORDER BY t.year DESC`
+		q = `SELECT CAST(t.year AS TEXT), COUNT(*)` + from + ` WHERE ` + base + ` AND t.year>0 GROUP BY t.year ORDER BY t.year DESC`
 	case "decade":
-		q = `SELECT CAST((t.year/10)*10 AS TEXT), COUNT(*) FROM catalog_titles t WHERE ` + base + ` AND t.year>0 GROUP BY (t.year/10)*10 ORDER BY (t.year/10)*10 DESC`
+		q = `SELECT CAST((t.year/10)*10 AS TEXT), COUNT(*)` + from + ` WHERE ` + base + ` AND t.year>0 GROUP BY (t.year/10)*10 ORDER BY (t.year/10)*10 DESC`
 	case "keyword":
-		q = `SELECT k.keyword, COUNT(*) FROM catalog_keywords k JOIN catalog_titles t ON t.key=k.key WHERE ` + base + ` GROUP BY k.keyword ORDER BY COUNT(*) DESC, k.keyword ASC LIMIT 200`
+		q = `SELECT k.keyword, COUNT(*)` + with("catalog_keywords", "k") + ` WHERE ` + base + ` GROUP BY k.keyword ORDER BY COUNT(*) DESC, k.keyword ASC LIMIT 200`
 	case "contentRating":
-		q = `SELECT t.content_rating, COUNT(*) FROM catalog_titles t WHERE ` + base + ` AND t.content_rating<>'' GROUP BY t.content_rating ORDER BY MIN(t.content_rating_rank) ASC, t.content_rating ASC`
+		q = `SELECT t.content_rating, COUNT(*)` + from + ` WHERE ` + base + ` AND t.content_rating<>'' GROUP BY t.content_rating ORDER BY MIN(t.content_rating_rank) ASC, t.content_rating ASC`
 	case "contentRatingLevel":
 		// Titles per contentrating.Level ("0" is unrated), mildest first.
-		q = `SELECT CAST(t.content_rating_rank AS TEXT), COUNT(*) FROM catalog_titles t WHERE ` + base + ` GROUP BY t.content_rating_rank ORDER BY t.content_rating_rank ASC`
+		q = `SELECT CAST(t.content_rating_rank AS TEXT), COUNT(*)` + from + ` WHERE ` + base + ` GROUP BY t.content_rating_rank ORDER BY t.content_rating_rank ASC`
 	case "firstCharacter":
-		q = `SELECT ` + c.firstCharacterBucket("t") + `, COUNT(*) FROM catalog_titles t WHERE ` + base + ` GROUP BY 1 ORDER BY 1 ASC`
+		q = `SELECT ` + c.firstCharacterBucket("t") + `, COUNT(*)` + from + ` WHERE ` + base + ` GROUP BY 1 ORDER BY 1 ASC`
 	default:
 		return "", fmt.Errorf("catalog: unknown facet %q", facet)
 	}
@@ -2518,7 +2666,22 @@ func (c *Catalog) countFacet(ctx context.Context, f core.Filter, facet string) (
 		} else if ok {
 			tallied = values
 		}
-		q, err = c.facetCountSQL(facet, base)
+		scope, labelled, err := c.labelledFacetScope(ctx, f)
+		if err != nil {
+			return nil, err
+		}
+		if labelled {
+			args = scope.args
+			q, err = c.facetCountFrom(facet, scope.from, strings.TrimPrefix(scope.where, " WHERE "), func(table, alias string) string {
+				if store.DialectOf(c.db) == store.Postgres {
+					return scope.from + " CROSS JOIN LATERAL (SELECT * FROM " + table + " WHERE key=t.key OFFSET 0) " + alias
+				}
+				return scope.from + " CROSS JOIN " + table + " " + alias + " ON " + alias + ".key=t.key"
+			})
+			q = scope.with + " " + q
+		} else {
+			q, err = c.facetCountSQL(facet, base)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -2533,7 +2696,9 @@ func (c *Catalog) countFacet(ctx context.Context, f core.Filter, facet string) (
 		return v, true, nil
 	}
 	if tallied == nil {
-		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), q, args...)
+		rows, err := readSQLiteMovieLabels(q, func(q string) (*store.ReadRows, error) {
+			return store.QueryRead(ctx, c.metadataReader(ctx), q, args...)
+		})
 		if err != nil {
 			return nil, err
 		}

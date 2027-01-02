@@ -159,13 +159,13 @@ func init() {
 	store.RegisterSQLiteChunks(programmesRetired, 1, retireProgrammesSQLite)
 	store.RegisterPostgresChunks(programmesRetired, 1, retireProgrammesPostgres)
 	// Dropping an index reads all of it while it holds the writer, so they go
-	// when the table is empty.
+	// when the table is empty. What v0.4.1 made stays: after a way back it is needed.
 	store.RegisterAfterVersion(emptyGuideSearch, 2, programmesRetired, 1)
 	store.RetireIndexes(emptyGuideSearch, 2,
-		store.RetiredIndex{Name: "livetv_programmes_window"}, store.RetiredIndex{Name: "livetv_programmes_guide_end"},
-		store.RetiredIndex{Name: "livetv_programmes_duration"}, store.RetiredIndex{Name: "livetv_programmes_title"},
-		store.RetiredIndex{Name: "livetv_programmes_time"}, store.RetiredIndex{Name: "livetv_home_bucket_time", Only: store.SQLite},
-		store.RetiredIndex{Name: "livetv_search_programmes", Only: store.Postgres}, store.RetiredIndex{Name: "livetv_home_programme_categories", Only: store.Postgres})
+		store.RetiredIndex{Name: "livetv_programmes_window", Stays: store.SQLite}, store.RetiredIndex{Name: "livetv_programmes_guide_end", Stays: store.SQLite},
+		store.RetiredIndex{Name: "livetv_programmes_duration"}, store.RetiredIndex{Name: "livetv_programmes_title", Stays: store.SQLite},
+		store.RetiredIndex{Name: "livetv_programmes_time", Stays: store.SQLite}, store.RetiredIndex{Name: "livetv_home_bucket_time", Only: store.SQLite},
+		store.RetiredIndex{Name: "livetv_search_programmes", Only: store.Postgres, Stays: store.Postgres}, store.RetiredIndex{Name: "livetv_home_programme_categories", Only: store.Postgres})
 	for _, table := range []string{"livetv_guide_buckets", "livetv_search_programmes", "livetv_search_programme_keys"} {
 		store.RegisterRetiredTable(table)
 	}
@@ -700,13 +700,15 @@ func retireProgrammesSQLite(ctx context.Context, tx *sql.Tx, cursor string) (str
 	return at(step+1, 0), false, nil
 }
 
-// programmesRetiredAfter is how many seconds PostgreSQL keeps the old form.
-var programmesRetiredAfter = 60
+// programmesRetiredAfter is how many seconds PostgreSQL keeps the old form: longer than the
+// ten minutes in which an update can still go back by itself. The version before reads it.
+var programmesRetiredAfter = 15 * 60
 
 func retireProgrammesPostgres(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
 	// A read that asked for the form just before the last page was copied would
-	// find an empty guide. It has a minute, by the clock: how long a turn takes
-	// with the rest after it depends on what else the server does.
+	// find an empty guide, and so would the version before after going back. The time
+	// is by the clock: how long a turn takes with the rest after it depends on what
+	// else the server does.
 	if cursor == "" {
 		return "0 0", false, nil
 	}

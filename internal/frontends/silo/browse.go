@@ -46,7 +46,7 @@ func titleDTO(t frontend.Title, state frontend.WatchStatus) map[string]any {
 	if t.Type == "show" && !t.LastAirDate.IsZero() {
 		out["last_air_date"] = t.LastAirDate.Format("2006-01-02")
 	}
-	if t.Type == "movie" || t.Type == "episode" {
+	if (t.Type == "movie" || t.Type == "episode") && !t.AwaitingEpisodeRelease {
 		out["play_content_id"] = id
 	}
 	// Progress is not part of a title: in-progress home cards add it
@@ -326,7 +326,7 @@ func nonNil(v []string) []string {
 func (i *instance) views(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if i.host.Experience == nil {
@@ -428,7 +428,7 @@ func (i *instance) logSectionError(stage string, placement frontend.Placement, v
 func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 	v, credential, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if i.host.Experience == nil {
@@ -450,6 +450,8 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 	var freshness frontend.PageFreshness
 	if i.host.PageFreshness != nil {
 		freshness = i.host.PageFreshness()
+		freshness.HomeLook, freshness.HomeLimits = freshness.HomeSettings()
+		freshness.Config = 0
 	}
 	var policyGen int64
 	if source, ok := i.host.Experience.(interface {
@@ -848,7 +850,7 @@ func (i *instance) liveChannelDetail(w http.ResponseWriter, r *http.Request, v *
 	}
 	now := time.Now().UTC()
 	var currentProgramme *frontend.LiveProgramme
-	if programmes, gErr := i.host.LiveTV.Guide(r.Context(), v, frontend.LiveGuideQuery{
+	if programmes, gErr := i.host.LiveTV.Guide(frontend.WithGuideInTime(r.Context()), v, frontend.LiveGuideQuery{
 		From:     now.Add(-6 * time.Hour),
 		Until:    now.Add(6 * time.Hour),
 		Channels: []string{ch.ID},
@@ -974,7 +976,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", "X-Silo-Source-Offers")
 	v, credential, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if id := r.PathValue("id"); frontend.IsCatchUpGUID(id) {
@@ -996,7 +998,9 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req := frontend.ItemRequest{Viewer: v, Device: device(r), Key: key}
-	d, err := i.host.Experience.Item(frontend.WithColdDetail(r.Context(), key), req)
+	// Match the capability builder's product key on playback/start.
+	req.Device.Product = cmp.Or(req.Device.Product, r.UserAgent())
+	d, err := i.host.Experience.Item(frontend.WithViewerZone(frontend.WithColdDetail(r.Context(), key), r.URL.Query().Get("timezone")), req)
 	if err != nil {
 		if detailOpensSource(r.URL.Path) && writePlaybackSourceProblem(w, i.host.UnreleasedPlaybackError(r.Context(), req, time.Now(), err), r.Header.Get("Accept-Language")) {
 			return
@@ -1141,7 +1145,9 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 			// never these generic ones (which supply network locality only).
 			warmer.WarmDetail(i.identityContext(r), frontend.PlanRequest{Viewer: v, Device: dev, Protocol: "silo", Item: key, Caps: capability.Client})
 		}
-		if e == nil {
+		if e != nil {
+			i.noteNoVersions(r, key, e)
+		} else {
 			scope := frontend.VersionScope{Viewer: v, Device: dev, Protocol: "silo", Caps: capability.Client}
 			listed, e := i.listedSourceVersions(r, scope, d)
 			var versions []frontend.Version
@@ -1158,9 +1164,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				}
 				// Catalog metadata is already authorized. Only playback
 				// needs an offer, which the client can request separately.
-				if i.host.Log != nil {
-					i.host.Log.DebugContext(r.Context(), "silo catalog item offers unavailable", "item", key, "err", e)
-				}
+				i.noteNoVersions(r, key, e)
 				i.finishDetailResponse(w, r, v, d, fileTimelines, out)
 				return
 			}
@@ -1353,7 +1357,9 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 							choseDefault = stream.Default
 						}
 						audioOrdinal++
-						track := map[string]any{}
+						// Silo's Apple app opens no page with a track that lacks this
+						// field. Before the probe no track is known to be the default.
+						track := map[string]any{"default": false}
 						if !estimated {
 							track["default"] = stream.Default
 							if slotAudio >= 0 {
@@ -1401,10 +1407,16 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 				}
 				// Silo’s Apple DTO decodes file_size as a required Int64.
 				// Zero remains the compatibility value for an unknown size.
-				item := map[string]any{"file_id": id, "resolution": resolution, "codec_video": video, "codec_audio": audio, "hdr": hdr, "container": container, "duration": duration, "file_size": size, "bitrate": bitrate, "added_at": d.Title.DateAdded(time.Now()).UTC().Format("2006-01-02T15:04:05.000Z")}
-				if d.Title.DateAdded(time.Now()).IsZero() {
-					delete(item, "added_at")
+				// Silo's Apple DTO decodes added_at as a required Date, so
+				// it is always present. Date added is the release or air
+				// date; a title without one, or with one still ahead,
+				// gets the epoch, as a live channel's version does —
+				// never a date the title does not have.
+				addedAt := d.Title.DateAdded(time.Now())
+				if addedAt.IsZero() {
+					addedAt = time.Unix(0, 0)
 				}
+				item := map[string]any{"file_id": id, "resolution": resolution, "codec_video": video, "codec_audio": audio, "hdr": hdr, "container": container, "duration": duration, "file_size": size, "bitrate": bitrate, "added_at": addedAt.UTC().Format("2006-01-02T15:04:05.000Z")}
 				if version.FileName != "" || version.Display.ReleaseName != "" ||
 					len(versions) > 1 && (version.Display.FileLabel != "" || !estimated) ||
 					estimated && resolution == "" && audio == "" && !hdr && version.Display.Label != "" {
@@ -1458,6 +1470,20 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	i.finishDetailResponse(w, r, v, d, fileTimelines, out)
+}
+
+// noteNoVersions says in the log, at most once a minute, that a title's page
+// goes out without versions because they couldn't be read, not because there
+// are none. The app shows such a title as not playable.
+func (i *instance) noteNoVersions(r *http.Request, key frontend.RatingKey, err error) {
+	if i.host.Log == nil || r.Context().Err() != nil {
+		return
+	}
+	now, last := time.Now().UnixNano(), i.noVersionsLogged.Load()
+	if now-last < int64(time.Minute) || !i.noVersionsLogged.CompareAndSwap(last, now) {
+		return
+	}
+	i.host.Log.WarnContext(r.Context(), "silo title page sent without versions", "item", key, "err", err)
 }
 
 func (i *instance) finishDetailResponse(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, d frontend.ItemDetail, fileTimelines map[string]fileTimeline, out map[string]any) {
@@ -1556,7 +1582,7 @@ func addLastPlayedFacts(out map[string]any, source *frontend.PlaybackSourceHisto
 func (i *instance) homeCapabilities(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	reply(w, 200, map[string]any{"state": "available", "allowed": true, "section_item_limit_max": maxSectionItemLimit, "row_item_limit_max": maxSectionItemLimit, "include_items_max": maxLayoutIncludedSections, "collection_rows": true})

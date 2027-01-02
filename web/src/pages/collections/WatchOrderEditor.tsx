@@ -79,6 +79,8 @@ export function WatchOrderEditor({
               excludeKeys={new Set(keys)}
               action={type === "show" ? "open" : "add"}
               onPick={(card) => (card.type === "show" ? setShow(card) : add(card))}
+              removeButton
+              onRemove={(card) => onChange(keys.filter((key) => key !== card.key))}
               searchAction={
                 <SearchSelect
                   {...searchSelectLabels()}

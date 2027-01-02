@@ -23,6 +23,7 @@ type ownerSessionStatus struct {
 	OutputAudio      string         `json:"outputAudio"`
 	Container        string         `json:"container"`
 	RatingKey        core.RatingKey `json:"ratingKey"`
+	PluginItem       bool           `json:"pluginItem,omitempty"`
 	Subtitle         string         `json:"subtitle"`
 }
 
@@ -97,6 +98,7 @@ func ownerSessionDetails(p *core.PlaySession) ownerSessionStatus {
 		IP:            p.Client.ClientIP,
 		NetworkReason: clientnet.LocalityReason(p.Client.ClientIP, p.Client.Remote),
 		RatingKey:     p.Key,
+		PluginItem:    p.Key.IsPluginKey(),
 	}
 	if display := frontend.PlayingSourceDisplay(p); display != nil {
 		view := *p

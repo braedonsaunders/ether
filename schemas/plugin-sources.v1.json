@@ -479,6 +479,10 @@
         "cached": {
           "type": "boolean"
         },
+        "unknown": {
+          "type": "boolean",
+          "description": "On debrid_check, true when no service confirmed a cache hit and at least one could not answer for this hash. Omitted otherwise."
+        },
         "cachedBy": {
           "type": "array",
           "items": {

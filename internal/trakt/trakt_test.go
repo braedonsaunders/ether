@@ -37,6 +37,11 @@ type fakeTrakt struct {
 	// the call and then closes the connection, losing the response;
 	// scrobbleShort503 sends 503 headers and a truncated body.
 	scrobbleSeq []int
+	// historySeq, when set, is the sequence of statuses /sync/history
+	// answers before it accepts again. syncOps records the order of
+	// accepted history adds and removes across both endpoints.
+	historySeq []int
+	syncOps    []string
 }
 
 const (
@@ -159,6 +164,9 @@ func (f *fakeTrakt) handler(t *testing.T) http.Handler {
 				closeUnanswered(w)
 				return
 			}
+			if code == http.StatusTooManyRequests {
+				w.Header().Set("Retry-After", "3600")
+			}
 			w.WriteHeader(code)
 			return
 		}
@@ -172,7 +180,18 @@ func (f *fakeTrakt) handler(t *testing.T) http.Handler {
 			var body map[string]any
 			json.NewDecoder(r.Body).Decode(&body)
 			f.mu.Lock()
+			if len(f.historySeq) > 0 {
+				code := f.historySeq[0]
+				f.historySeq = f.historySeq[1:]
+				f.mu.Unlock()
+				if code == http.StatusTooManyRequests {
+					w.Header().Set("Retry-After", "3600")
+				}
+				w.WriteHeader(code)
+				return
+			}
 			f.history = append(f.history, body)
+			f.syncOps = append(f.syncOps, "watched")
 			f.mu.Unlock()
 			w.WriteHeader(201)
 			return
@@ -190,7 +209,16 @@ func (f *fakeTrakt) handler(t *testing.T) http.Handler {
 			w.Write([]byte(`{}`))
 		}
 	}
-	mux.HandleFunc("/sync/history/remove", record(&f.removed))
+	mux.HandleFunc("/sync/history/remove", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		f.mu.Lock()
+		f.removed = append(f.removed, body)
+		f.syncOps = append(f.syncOps, "unwatched")
+		f.mu.Unlock()
+		w.WriteHeader(201)
+		w.Write([]byte(`{}`))
+	})
 	mux.HandleFunc("/sync/ratings", record(&f.ratings))
 	mux.HandleFunc("/sync/ratings/remove", record(&f.removed))
 	mux.HandleFunc("/sync/history/movies", func(w http.ResponseWriter, r *http.Request) {

@@ -20,16 +20,18 @@ import (
 
 // TuneInputFailure retains a safe per-input startup diagnosis.
 type TuneInputFailure struct {
-	Input          string `json:"input"`
-	Code           string `json:"code"`
-	Stage          string `json:"stage"`
-	UpstreamStatus int    `json:"upstream_status,omitempty"`
-	BlockedHost    string `json:"blocked_host,omitempty"`
+	Input          string    `json:"input"`
+	Code           string    `json:"code"`
+	Stage          string    `json:"stage"`
+	UpstreamStatus int       `json:"upstream_status,omitempty"`
+	BlockedHost    string    `json:"blocked_host,omitempty"`
+	askAt          time.Time // see TuneError
+	retryAfter     int       // previous openings for a dropped direct input on a capped login
 }
 
 func inputFailure(id string, err error) TuneInputFailure {
 	d := Diagnose("source_start", err)
-	return TuneInputFailure{Input: id, Code: d.Code, Stage: d.Stage, UpstreamStatus: d.UpstreamStatus, BlockedHost: d.BlockedHost}
+	return TuneInputFailure{Input: id, Code: d.Code, Stage: d.Stage, UpstreamStatus: d.UpstreamStatus, BlockedHost: d.BlockedHost, askAt: d.askAt}
 }
 
 // TuneError retains machine-readable evidence without provider URLs, bodies or
@@ -44,6 +46,8 @@ type TuneError struct {
 	Stage          string
 	UpstreamStatus int
 	RetryAfter     time.Duration
+	early          bool      // the provider was not asked (opening_door.go)
+	askAt          time.Time // when it may be
 	cause          error
 	ownerCause     error
 }
@@ -129,8 +133,6 @@ func (e *TuneError) Error() string {
 	switch e.Code {
 	case "plugin_network_denied":
 		return frontend.LiveTVNetworkDeniedMessage(e.BlockedHost)
-	case "provider_busy":
-		return "All connections allowed by this Live TV provider are in use."
 	case "provider_account_inactive":
 		return "The Live TV provider reports this account as disabled or expired."
 	case "provider_paced":
@@ -280,6 +282,60 @@ func (s *Service) sessionLog(ss *session) *slog.Logger {
 		"source", ss.info.Channel.SourceID, "client", ss.caps.ClientID, "product", ss.caps.Product)
 }
 
+// logPlaybackPath keeps measured input separate from the delivery decision.
+// A steady broadcast decides against an intermediate format, so its input
+// comes from admission, never from the fields of that intermediate picture.
+func (s *Service) logPlaybackPath(ss *session, source *core.MediaInfo, dec core.Decision, attrs ...any) {
+	if source != nil && !source.Estimated {
+		if v := source.Video(); v != nil {
+			attrs = append(attrs, "source_video_codec", v.Codec)
+			if dec.VideoCopy {
+				dec.VideoCodec = v.Codec
+			}
+			if v.Width > 0 {
+				attrs = append(attrs, "source_width", v.Width)
+			}
+			if v.Height > 0 {
+				attrs = append(attrs, "source_height", v.Height)
+			}
+			if v.FrameRate > 0 {
+				attrs = append(attrs, "source_fps", v.FrameRate)
+			}
+			if v.BitDepth > 0 {
+				attrs = append(attrs, "source_bit_depth", v.BitDepth)
+			}
+			if scan := inputScan(v); scan != "" {
+				attrs = append(attrs, "source_interlaced", scan == "i")
+			}
+		}
+		for _, a := range source.Streams {
+			if a.Type == "audio" && a.Index == dec.AudioStream {
+				attrs = append(attrs, "source_audio_codec", a.Codec)
+				if dec.AudioCopy {
+					dec.AudioCodec = a.Codec
+				}
+				break
+			}
+		}
+	}
+	if dec.Container != "" {
+		attrs = append(attrs, "container", dec.Container)
+	}
+	if dec.VideoCodec != "" {
+		attrs = append(attrs, "video_codec", dec.VideoCodec)
+	}
+	if dec.VideoCopy || dec.VideoCodec != "" {
+		attrs = append(attrs, "video_copy", dec.VideoCopy)
+	}
+	if dec.AudioCodec != "" {
+		attrs = append(attrs, "audio_codec", dec.AudioCodec)
+	}
+	if dec.AudioCopy || dec.AudioCodec != "" {
+		attrs = append(attrs, "audio_copy", dec.AudioCopy)
+	}
+	s.sessionLog(ss).Info("live playback path selected", attrs...)
+}
+
 // manifestDelivery observes delegated playlist output without recording playback.
 type manifestDelivery struct {
 	http.ResponseWriter
@@ -324,6 +380,7 @@ type mediaObservation struct {
 	credited    int
 	writeFailed bool
 	continuous  bool
+	inParts     bool // see writeParts
 	head        bool
 	shortWrite  bool
 }
@@ -339,7 +396,16 @@ func (w *mediaObservation) Write(p []byte) (int, error) {
 	if w.status == 0 {
 		w.WriteHeader(http.StatusOK)
 	}
-	n, err := w.ResponseWriter.Write(p)
+	w.ss.signs.moved.Store(w.s.clockNow().UnixNano())
+	w.ss.signs.writing.Add(1)
+	var n int
+	var err error
+	if w.inParts {
+		n, err = w.writeParts(p)
+	} else {
+		n, err = w.ResponseWriter.Write(p)
+	}
+	w.ss.signs.writing.Add(-1)
 	if w.bytes == 0 && n > 0 && err == nil {
 		w.ss.mu.Lock()
 		first := !w.ss.firstMediaByte

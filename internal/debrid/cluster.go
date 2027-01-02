@@ -244,6 +244,7 @@ func (l *limiter) signalLocked() {
 type backoffEvent struct {
 	Provider string `json:"provider"`
 	State    string `json:"state,omitempty"`
+	Reason   string `json:"reason,omitempty"`
 	Until    int64  `json:"until,omitempty"`
 	Error    string `json:"error,omitempty"`
 }
@@ -268,7 +269,11 @@ func (s *Service) observe(e *entry, err error) {
 		}
 		e.api.pauseRefusal(delay)
 	}
-	ev, prevState, outageDur := e.observeTransition(s.now(), err)
+	ev, prevState, outageDur := e.observeTransition(s.now(), err, false)
+	s.publishTransition(e, ev, prevState, outageDur)
+}
+
+func (s *Service) publishTransition(e *entry, ev *backoffEvent, prevState string, outageDur time.Duration) {
 	if ev == nil {
 		return
 	}
@@ -330,14 +335,7 @@ func (s *Service) onBackoff(msg []byte) {
 	if json.Unmarshal(raw, &ev) != nil || ev.Provider == "" {
 		return
 	}
-	s.mu.RLock()
-	var e *entry
-	for _, x := range s.entries {
-		if x.config().ID == ev.Provider {
-			e = x
-		}
-	}
-	s.mu.RUnlock()
+	e := s.configuredEntry(ev.Provider)
 	if e == nil {
 		return
 	}
@@ -398,8 +396,9 @@ func (e *entry) applyRemote(now time.Time, ev backoffEvent) {
 	defer e.mu.Unlock()
 	switch ev.State {
 	case "":
-		if e.state != "" || now.Before(e.until) {
-			e.failures, e.state, e.until = 0, "", time.Time{}
+		if e.authReason == "" || ev.Reason == e.authReason {
+			e.failures, e.state, e.authReason, e.lastError = 0, "", "", ""
+			e.until, e.outageAt = time.Time{}, time.Time{}
 		}
 	case "backoff", "auth_failed":
 		limit := maxBackoff
@@ -413,7 +412,10 @@ func (e *entry) applyRemote(now time.Time, ev backoffEvent) {
 		if !until.After(now) || !until.After(e.until) {
 			return
 		}
-		e.state, e.until = ev.State, until
+		if e.authReason != "" && ev.State != "auth_failed" {
+			return
+		}
+		e.state, e.authReason, e.until = ev.State, ev.Reason, until
 		if ev.Error != "" {
 			e.lastError = "another node: " + ev.Error
 		}

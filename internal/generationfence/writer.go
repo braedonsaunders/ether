@@ -10,6 +10,10 @@ import (
 
 var ErrStale = errors.New("execution generation is no longer authoritative")
 
+// ErrUnanswered is in what Check returns when nobody could say. Nothing is
+// served, and the reader is told to ask again: it is no refusal.
+var ErrUnanswered = errors.New("execution authority not answered")
+
 const MaxStaleness = time.Second
 
 // Writer admits headers with a durable Check. Streaming authority is rechecked
@@ -27,6 +31,7 @@ type Writer struct {
 	Watch             func(invalidate func()) (unsubscribe func())
 	Interval          time.Duration // zero defaults to MaxStaleness; larger values are capped
 	committed, denied bool
+	unanswered        bool
 	next              time.Time
 	epoch             atomic.Uint64
 	checked           uint64
@@ -82,8 +87,12 @@ func (w *Writer) Validate() error {
 			return ErrStale
 		}
 		started, epoch := w.clock(), w.epoch.Load()
-		if w.Check == nil || w.Check() != nil {
-			w.denied = true
+		var err error
+		if w.Check != nil {
+			err = w.Check()
+		}
+		if w.Check == nil || err != nil {
+			w.denied, w.unanswered = true, errors.Is(err, ErrUnanswered)
 			return ErrStale
 		}
 		if w.LocalCheck != nil && w.LocalCheck() != nil {
@@ -107,7 +116,12 @@ func (w *Writer) valid() bool {
 		for k := range w.Header() {
 			delete(w.Header(), k)
 		}
-		http.Error(w.ResponseWriter, "execution unavailable", http.StatusConflict)
+		status := http.StatusConflict
+		if w.unanswered {
+			status = http.StatusServiceUnavailable
+			w.Header().Set("Retry-After", "1")
+		}
+		http.Error(w.ResponseWriter, "execution unavailable", status)
 		w.committed = true
 	}
 	return false

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extend"
@@ -15,8 +16,9 @@ import (
 // don't serve as asked (another window, a pinned genre) or whose titles
 // come from chosen libraries (a combined row over some libraries, or one
 // row per library). They are built from the viewer's model rows, owner
-// rows and cached TMDB lists, so a request does no more work than the
-// page asks for, bounded by the row count and MaxRowsPerLibraryRow.
+// rows, cached TMDB lists and short reads of a genre (genre_rows.go), so a
+// request does no more work than the page asks for, bounded by the row
+// count and MaxRowsPerLibraryRow.
 
 // pageRowListLen is how many titles a chart row built for a page reads
 // from a TMDB list per media type.
@@ -80,6 +82,7 @@ func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner
 	batchRecent := ctx.Value(libraryRowFactBatchKey{}) == true || core.LiveApp(ctx) == "vela" || core.LiveApp(ctx) == "plex"
 	var recent map[*rule][]homeRecentWindow
 	var addedRows []*candRow
+	genres := e.genreRows(ctx, user, m)
 	defer func() {
 		out = e.completeShowCounts(completeAddedCounts, out, addedRows)
 	}()
@@ -128,13 +131,20 @@ func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner
 			resolved.Source = core.RowSource{Kind: SourceCollection, Params: map[string]string{"collection": r.seasonalCollection}}
 			fill = &resolved
 		}
-		base := e.pageRowBase(ctx, fill, m, owner, r.Look.HideWatched)
-		if base == nil {
-			continue
+		general := sync.OnceValue(func() *pageRowBase { return e.pageRowBase(ctx, fill, m, owner, r.Look.HideWatched) })
+		baseIn := func(lib core.PageLibrary) *pageRowBase {
+			if base := genres.row(fill.Source, lib); base != nil {
+				return base
+			}
+			return general()
 		}
 		if pl.key != core.PageHome || len(row.Scope.Libraries) == 0 && !row.Scope.PerLibrary {
 			// A library page's rows draw from that library (the assembly's
 			// library gate); a Home row over "any library" is the pool.
+			base := baseIn(pl.shownLibrary(library, section))
+			if base == nil {
+				continue
+			}
 			out = append(out, pageCandRow(r, base, base.items, "", row.ID, e.sourceTitle(row.Source.Kind)))
 			continue
 		}
@@ -147,6 +157,10 @@ func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner
 				if len(scopedLibrary) > 0 && scopedLibrary[0] != 0 && scopedLibrary[0] != lib.ID {
 					continue
 				}
+				base := baseIn(lib)
+				if base == nil {
+					continue
+				}
 				items := e.libraryItems(ctx, base, lib, row.Source.Kind, plugin)
 				if len(items) == 0 {
 					continue
@@ -155,9 +169,15 @@ func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner
 			}
 			continue
 		}
+		var base *pageRowBase
 		var items []candItem
 		seen := map[core.RatingKey]bool{}
 		for _, lib := range libs {
+			own := baseIn(lib)
+			if own == nil {
+				continue
+			}
+			base = own
 			for _, it := range e.libraryItems(ctx, base, lib, row.Source.Kind, plugin) {
 				if !seen[it.t.Key] {
 					seen[it.t.Key] = true
@@ -165,7 +185,7 @@ func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner
 				}
 			}
 		}
-		if base.source == core.RowSourceOwner && base.keepOrder {
+		if len(items) > 0 && base.source == core.RowSourceOwner && base.keepOrder {
 			ordered := make([]candItem, 0, len(items))
 			if base.scoped != nil {
 				for _, title := range base.scoped.Titles {
@@ -294,6 +314,7 @@ func (e *Engine) homeRecentlyAdded(ctx context.Context, r *rule, windows []homeR
 	title := e.sourceTitle(base.kind)
 	var rows []*candRow
 	var merged []candItem
+	shared := false // it isn't only the owner's own files
 	seen := map[core.RatingKey]bool{}
 	for _, window := range windows {
 		lib := window.library
@@ -309,9 +330,12 @@ func (e *Engine) homeRecentlyAdded(ctx context.Context, r *rule, windows []homeR
 		}
 		if r.row.Scope.PerLibrary {
 			id := r.RowID + "@" + strconv.FormatInt(int64(lib.ID), 10)
-			rows = append(rows, pageCandRow(r, base, items, lib.Name, id, title))
+			row := pageCandRow(r, base, items, lib.Name, id, title)
+			row.additions = !lib.Local
+			rows = append(rows, row)
 			continue
 		}
+		shared = shared || !lib.Local
 		for _, item := range items {
 			if !seen[item.t.Key] {
 				seen[item.t.Key] = true
@@ -321,9 +345,40 @@ func (e *Engine) homeRecentlyAdded(ctx context.Context, r *rule, windows []homeR
 	}
 	if len(merged) > 0 {
 		slices.SortStableFunc(merged, func(a, b candItem) int { return b.t.AddedAt.Compare(a.t.AddedAt) })
-		rows = append(rows, pageCandRow(r, base, merged, "", r.RowID, title))
+		row := pageCandRow(r, base, merged, "", r.RowID, title)
+		row.additions = shared
+		rows = append(rows, row)
 	}
 	return rows
+}
+
+// trimAdditions takes off the Recently Added rows what the page takes off them in the end
+// (curateRecentlyAddedRows), before they are cut to their length. Otherwise the newest
+// films that hardly anybody knows fill a row, and what other libraries got has no turn. It
+// returns the version of the taste that was asked, 0 without one.
+func (e *Engine) trimAdditions(ctx context.Context, user *core.User, hc core.HubContext, rows []*candRow) uint64 {
+	if !slices.ContainsFunc(rows, func(row *candRow) bool { return row.additions }) {
+		return 0
+	}
+	model, _ := e.pageTasteModel(ctx, user, hc)
+	if model == nil || model.taste == nil {
+		return 0
+	}
+	for _, row := range rows {
+		if !row.additions {
+			continue
+		}
+		wanted := make([]candItem, 0, len(row.items))
+		for _, item := range row.items {
+			if model.taste.wantsAddition(&item.t) {
+				wanted = append(wanted, item)
+			}
+		}
+		if len(wanted) > 0 { // a row that is always there shows them all the same
+			row.items = wanted
+		}
+	}
+	return model.version
 }
 
 // pageCandRow makes the candidate row for a page row (or one library of it).
@@ -338,9 +393,22 @@ func pageCandRow(r *rule, base *pageRowBase, items []candItem, library, id, sour
 	if nameLibrary == "" {
 		nameLibrary = r.libraryName
 	}
+	var genre string
+	if base.kind == KindTopRated {
+		genre = base.genre
+		if genre == "" && r.row != nil {
+			genre = r.row.Source.Param("genre", "")
+		}
+	}
 	title := sourceTitle
+	var titleMessage *rowtext.Message
 	if r.Name != "" {
-		title = core.FillRowLibraryName(r.Name, nameLibrary)
+		var args map[string]string
+		if genre != "" {
+			args = map[string]string{"genre": genre}
+			titleMessage = &rowtext.Message{Args: args}
+		}
+		title = core.FillRowName(r.Name, nameLibrary, args)
 	} else if library != "" {
 		title = sourceTitle + " " + library
 	}
@@ -350,7 +418,7 @@ func pageCandRow(r *rule, base *pageRowBase, items []candItem, library, id, sour
 	}
 	info := infoFor(base.kind)
 	c := &candRow{kind: base.kind, id: id, title: title, reason: base.reason, context: info.context, source: base.source,
-		items: items, minItems: 1, scale: 1, keepOrder: base.keepOrder}
+		items: items, minItems: 1, scale: 1, keepOrder: base.keepOrder, titleMessage: titleMessage}
 	if r.Name == "" && base.source != core.RowSourceOwner && base.kind != SourceShelf {
 		label := sourceTitle
 		if base.kind == KindTrending && r.row != nil {
@@ -362,10 +430,8 @@ func pageCandRow(r *rule, base *pageRowBase, items []candItem, library, id, sour
 		c.titleMessage = rowtext.Label(label)
 		if library != "" {
 			c.titleMessage = rowtext.Template("{row} {library}", "row", label, "library", library)
-		} else if base.kind == KindTopRated && r.row != nil {
-			if genre := r.row.Source.Param("genre", ""); genre != "" {
-				c.titleMessage = rowtext.Template("Top Rated {genre}", "genre", genre)
-			}
+		} else if genre != "" {
+			c.titleMessage = rowtext.Template("Top Rated {genre}", "genre", genre)
 		}
 	}
 	if r.Name == "" && r.Source == core.RowSourceSeasonal && strings.HasPrefix(r.seasonalCollection, seasonalTemplateRef) {
@@ -383,6 +449,20 @@ func pageCandRow(r *rule, base *pageRowBase, items []candItem, library, id, sour
 		c.source = core.RowSourceEngine
 	}
 	return c
+}
+
+// shownLibrary is the library whose page is asked for, or whose part of Home.
+// It has no ID for the whole Home.
+func (pl *pagePlan) shownLibrary(id core.LibraryID, section core.MediaType) core.PageLibrary {
+	if page, _, ok := pl.key.Library(); ok {
+		id = page
+	}
+	lib := pl.libraries[id]
+	lib.ID = id
+	if lib.MediaType == "" {
+		lib.MediaType = section
+	}
+	return lib
 }
 
 // scopeLibraries are the libraries a Home row draws from: the row's own

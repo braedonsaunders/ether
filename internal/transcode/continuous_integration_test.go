@@ -233,6 +233,7 @@ func TestContinuousSegmentIndex(t *testing.T) {
 	e.store = store
 	start := time.Unix(1000, 0)
 	index.setStart(start)
+	store.put(InitSegmentName, testInit("vide", 90000, 0, avc1Entry(1920, 1080, 0x64, 0, 0x28)))
 	for n := int64(0); n < 20; n++ {
 		first, count := continuousSegmentFrames(e.req.Source, e.req.SegmentDuration, e.req.LiveSource, n)
 		for tick := first; tick < first+count; tick++ {

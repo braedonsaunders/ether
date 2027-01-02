@@ -199,14 +199,16 @@ func (s *continuousSegmentIndex) serveDASHGeneration(w http.ResponseWriter, r *h
 		return
 	}
 	name := InitSegmentName
-	if !init {
+	if init {
+		b = bytes.Clone(b)
+	} else {
 		name = s.mp4(seq)
 		if b, ok = s.enc.store.read(name); !ok {
 			http.NotFound(w, r)
 			return
 		}
 	}
-	b, err = isolateDASHTrack(b, tracks[rep].ID)
+	b, err = isolateOwnedDASHTrack(b, tracks[rep].ID)
 	if err != nil {
 		http.Error(w, "invalid DASH segment", http.StatusInternalServerError)
 		return
@@ -221,7 +223,10 @@ func (s *continuousSegmentIndex) serveDASHGeneration(w http.ResponseWriter, r *h
 // tfhd/trun/sidx, including data offsets into a shared mdat. The source remains
 // immutable; media runs are compacted afterward.
 func isolateDASHTrack(src []byte, id uint32) ([]byte, error) {
-	b := bytes.Clone(src)
+	return isolateOwnedDASHTrack(bytes.Clone(src), id)
+}
+
+func isolateOwnedDASHTrack(b []byte, id uint32) ([]byte, error) {
 	var walk func(int, int) error
 	walk = func(start, end int) error {
 		boxes, err := readBoxes(b, start, end)

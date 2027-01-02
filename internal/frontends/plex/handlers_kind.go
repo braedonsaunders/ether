@@ -486,7 +486,7 @@ func sanitizePluginSectionQuery(sec Section, q url.Values, iq frontend.ItemQuery
 						out.Filter.Genres = append(out.Filter.Genres, part)
 					}
 				}
-			case key == "studio" && hasAny("studio", "studios", "publisher", "author", "channel"):
+			case key == "studio" && hasAny(frontend.StudioFieldKeys...):
 				if v := strings.TrimSpace(val); v != "" && out.Filter.Studio == "" {
 					out.Filter.Studio = v
 				}
@@ -634,11 +634,12 @@ func (s *Server) kindChildrenForParent(ctx context.Context, pr *Request, parent 
 
 func (s *Server) kindChildrenQuery(ctx context.Context, parent *frontend.Title) frontend.ItemQuery {
 	q := frontend.ItemQuery{SplitAudioChapters: s.isSpokenAlbum(ctx, parent), Filter: frontend.Filter{SaferPlexRating: s.plexMetaOn()}}
-	if parent.Type == frontend.TypeShow && parent.PrimaryChildLevel != "" {
-		q.Level = parent.PrimaryChildLevel
-	}
 	if parent.Type == frontend.TypeShow {
-		if base, _ := s.kindSectionBaseForTitle(ctx, parent); base == plexBaseArtist {
+		base, _ := s.kindSectionBaseForTitle(ctx, parent)
+		if base != plexBasePhoto { // an album shows its photos and its videos
+			q.Level = parent.PrimaryChildLevel
+		}
+		if base == plexBaseArtist {
 			q.ExcludedTypes = []frontend.MediaType{frontend.MediaType(plexTypeClip)}
 		}
 	}
@@ -649,7 +650,7 @@ func (s *Server) kindChildrenQuery(ctx context.Context, parent *frontend.Title) 
 // primary child level (or omits video branches under a music artist when
 // PrimaryChildLevel was not populated).
 func filterKindChildren(parent *frontend.Title, base string, kids []frontend.Title) []frontend.Title {
-	if parent == nil || parent.Type != frontend.TypeShow || len(kids) == 0 {
+	if parent == nil || parent.Type != frontend.TypeShow || len(kids) == 0 || base == plexBasePhoto {
 		return kids
 	}
 	if parent.PrimaryChildLevel != "" {

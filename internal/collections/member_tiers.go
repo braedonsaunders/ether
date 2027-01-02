@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
@@ -33,6 +34,14 @@ func (s *Service) promoteMembers(ctx context.Context, keys []core.RatingKey) {
 			s.log.Debug("collections: promote members", "err", err)
 		}
 	}
+}
+
+// makeWayMost is how long a step of the scheduler's own work waits at most for the people
+// who wait for a page. A busy server gets its work done too.
+const makeWayMost = 10 * time.Second
+
+func (s *Service) makeWay(ctx context.Context) error {
+	return store.GiveWay(ctx, s.db, makeWayMost)
 }
 
 // repairMemberTiers heals existing collection members left in the search-only
@@ -68,11 +77,16 @@ func (s *Service) repairMemberTiers(ctx context.Context) {
 		s.repairedTiers.Store(true)
 		return
 	}
-	s.promoteMembers(ctx, members)
-	var missing []core.RatingKey
 	const lookupBatch = 500
 	for start := 0; start < len(members); start += lookupBatch {
-		if ctx.Err() != nil {
+		if s.makeWay(ctx) != nil {
+			return
+		}
+		s.promoteMembers(ctx, members[start:min(start+lookupBatch, len(members))])
+	}
+	var missing []core.RatingKey
+	for start := 0; start < len(members); start += lookupBatch {
+		if s.makeWay(ctx) != nil {
 			return
 		}
 		chunk := members[start:min(start+lookupBatch, len(members))]

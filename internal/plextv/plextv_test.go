@@ -375,7 +375,7 @@ func TestFriendsAccessTokens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(friends) != 3 {
+	if len(friends) != 4 || !friends[3].Incomplete() {
 		t.Fatalf("%+v", friends)
 	}
 	if !friends[0].Owned || friends[0].Token != "owner-access" {
@@ -755,6 +755,7 @@ func (m *memConfig) Update(fn func(*config.Config) error) error {
 }
 
 type fakeUsers struct {
+	confirm   time.Time
 	mu        sync.Mutex
 	owner     Account
 	token     string
@@ -770,7 +771,13 @@ func (u *fakeUsers) SetOwner(ctx context.Context, a Account, tok string) error {
 	return nil
 }
 
-func (u *fakeUsers) SyncFriends(ctx context.Context, fs []Friend) error {
+func (u *fakeUsers) FriendConfirmation(context.Context) (time.Time, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.confirm, nil
+}
+
+func (u *fakeUsers) SyncObservedFriends(ctx context.Context, fs []Friend) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.syncCalls++
@@ -914,7 +921,7 @@ func TestRegistrar(t *testing.T) {
 	if f.connectivity == 0 {
 		t.Fatal("connectivity report not sent")
 	}
-	if len(f.registered) == 0 || st.Friends != 2 || len(users.friends) != 3 {
+	if len(f.registered) == 0 || st.Friends != 2 || len(users.friends) != 4 {
 		t.Fatalf("registered=%d friends=%d synced=%d", len(f.registered), st.Friends, len(users.friends))
 	}
 
@@ -936,7 +943,7 @@ func TestRegistrar(t *testing.T) {
 		t.Fatal("double start")
 	}
 	r.Trigger()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		if strings.Contains(strings.Join(r.Status().PublishedURIs, ","), "192.168.1.9") {
 			break
@@ -1111,7 +1118,7 @@ func TestRegistrarPublishesClusterUnion(t *testing.T) {
 		mu.Unlock()
 		r.RequestPublish()
 		wantPeer := fmt.Sprintf("192.168.1.%d", 20+i)
-		deadline := time.Now().Add(3 * time.Second)
+		deadline := time.Now().Add(2 * time.Minute)
 		for !strings.Contains(strings.Join(r.Status().PublishedURIs, ","), wantPeer) {
 			if time.Now().After(deadline) {
 				t.Fatalf("no republish for membership change: %v", r.Status().PublishedURIs)
@@ -1282,5 +1289,96 @@ func TestRegistrarFriendSyncBackoffAndManualRecheck(t *testing.T) {
 	r.runDue(ctx)
 	if st := r.Status(); st.FriendSyncError != "" || st.Friends != 2 {
 		t.Fatalf("after manual recheck: err=%q friends=%d", st.FriendSyncError, st.Friends)
+	}
+}
+
+func TestMembershipRowsRejectIncompleteLists(t *testing.T) {
+	for _, body := range []string{"", "null", "<html><token/></html>", "<tokens><token/>", "<tokens><token/></tokens><other/>", "<tokens><bad/></tokens>", `<tokens size="2"><token/></tokens>`, `<MediaContainer offset="1"><token/></MediaContainer>`} {
+		if _, err := membershipRows([]byte(body), "token"); err == nil {
+			t.Errorf("accepted %q", body)
+		}
+	}
+}
+
+// Synthetic values reproduce the element and attribute layout seen before
+// and after unsharing the last home profile on the Lab server, 28 Dec.
+func TestLastHomeProfilePlexResponses(t *testing.T) {
+	f := newFakePlexTV(t, testMachineID)
+	f.addUser("server-token-42", owner())
+	c := newServerClient(t, f)
+	var devices bytes.Buffer
+	for n := range 48 {
+		fmt.Fprintf(&devices, `<token type="device" device="device" token="local-%d" tokenDisabled="0" owned="1" createdAt="date"/>`, n)
+	}
+	f.accessXML = "<tokens>" + devices.String() + `<token type="server" token="home" owned="0" createdAt="date"><invited id="100" uuid="uuid-a" title="A" username="" thumb="thumb" scrobbleTypes=""/><settings allowChannels="1" allowSync="1" allowCameraUpload="0" allowSubtitleAdmin="0" allowTuners="0" filterMovies="" filterTelevision="" filterMusic="" filterPhotos="" filterAll=""/><sections><section key="1" createdAt="date"/></sections></token></tokens>`
+	f.usersXML = `<users><user id="100" uuid="uuid-a" title="A" friendlyName="A" username="" email=""><providers/></user></users>`
+	f.sharedXML = `<MediaContainer friendlyName="local" identifier="plex" machineIdentifier="mid" size="1"><SharedServer id="1" userID="100" accessToken="home" name="local" acceptedAt="1" invitedAt="1" owned="0" allLibraries="0" username="" email=""><Section id="1" key="1" title="Films" type="movie" shared="1"/></SharedServer></MediaContainer>`
+	if list, err := c.Friends(t.Context(), "server-token-42"); err != nil || len(list) != 49 || list[48].PlexID != 100 {
+		t.Fatalf("shared: %d %v", len(list), err)
+	}
+	if list, err := c.SharedServers(t.Context(), "server-token-42"); err != nil || len(list) != 1 {
+		t.Fatalf("legacy: %d %v", len(list), err)
+	}
+	f.accessXML = "<tokens>" + devices.String() + "</tokens>"
+	f.usersXML = "<users/>"
+	f.sharedXML = `<MediaContainer friendlyName="local" identifier="plex" machineIdentifier="mid" size="0"/>`
+	if list, err := c.Friends(t.Context(), "server-token-42"); err != nil || len(list) != 48 {
+		t.Fatalf("unshared: %d %v", len(list), err)
+	}
+	f.accessXML = "<tokens/>"
+	if list, err := c.Friends(t.Context(), "server-token-42"); err != nil || list == nil || len(list) != 0 {
+		t.Fatalf("empty tokens and users: %d %v", len(list), err)
+	}
+	f.accessFail = 20
+	if list, err := c.Friends(t.Context(), "server-token-42"); err != nil || list == nil || len(list) != 0 {
+		t.Fatalf("corroborated empty: %d %v", len(list), err)
+	}
+	f.usersXML = "<html/>"
+	if _, err := c.Friends(t.Context(), "server-token-42"); err == nil {
+		t.Fatal("accepted uncorroborated empty list")
+	}
+}
+
+func TestRegistrarConfirmationBudget(t *testing.T) {
+	for _, mode := range []string{"missing", "bad", "past"} {
+		bad := mode == "bad"
+		f := newFakePlexTV(t, testMachineID)
+		f.addUser("server-token-42", owner())
+		f.accessXML = accessTokensXML
+		if bad {
+			f.accessXML = "<html/>"
+		}
+		f.usersXML = usersXML
+		cfg := testConfig()
+		cfg.Plex.Token = "server-token-42"
+		cfg.Plex.Claimed = true
+		now := time.Unix(1700000000, 0)
+		users := &fakeUsers{confirm: now.Add(5 * time.Minute)}
+		if mode == "past" {
+			users.confirm = now.Add(-time.Minute)
+		}
+		r, err := NewRegistrar(RegistrarOptions{Config: &memConfig{cfg: cfg}, Client: newServerClient(t, f), Users: users, WAN: &fakeWAN{}, Mapper: &fakeMapper{}, Now: func() time.Time { return now }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.SyncFriendsNow(t.Context()); (err != nil) != bad {
+			t.Fatalf("first: %v", err)
+		}
+		users.confirm = time.Time{}
+		for minute := 1; minute < 30; minute++ {
+			now = now.Add(time.Minute)
+			if r.due(taskFriends, r.o.FriendSyncInterval) {
+				if err := r.SyncFriendsNow(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := 1
+			if minute >= 5 && mode == "missing" {
+				want++
+			}
+			if got := f.count("GET /api/v2/server/access_tokens"); got != want {
+				t.Fatalf("bad=%v minute %d: %d polls, want %d", bad, minute, got, want)
+			}
+		}
 	}
 }

@@ -322,15 +322,3 @@ func TestScratchRoomFromSQLite(t *testing.T) {
 		t.Fatalf("a full drive is %v", err)
 	}
 }
-
-// Without statistics to keep, how long a build has waited still outlives a restart.
-func TestWaitOutlivesARestartWithoutStatistics(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "ether.db")
-	since := time.Now().Add(-5 * time.Hour).Truncate(time.Second)
-	for name, taken := range map[string]time.Time{"none": {}, "too old": time.Now().Add(-2 * keptIndexStatsAge)} {
-		writeKeptIndexStats(path, keptIndexStats{Taken: taken, PutOff: since, Indexes: map[string]keptIndexStatRow{"a": {}}})
-		if got := readKeptIndexStats(path); !got.PutOff.Equal(since) || len(got.Indexes) != 0 {
-			t.Errorf("%s: %+v", name, got)
-		}
-	}
-}

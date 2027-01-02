@@ -2,6 +2,7 @@ package experience
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"testing"
 	"time"
@@ -11,13 +12,20 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-func TestRowViewCurrentAvailabilityUsesOneSnapshotBatch(t *testing.T) {
+// rowViewTables has the tables of other packages that a viewer's revision is read from.
+func rowViewTables(t *testing.T) *sql.DB {
+	t.Helper()
 	db := store.OpenTest(t)
 	for _, ddl := range []string{`CREATE TABLE IF NOT EXISTS personalize_pages(page TEXT PRIMARY KEY,document TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 1)`, `CREATE TABLE IF NOT EXISTS favorites_mirror(viewer_id INTEGER PRIMARY KEY,updated_at INTEGER)`, `CREATE TABLE IF NOT EXISTS notinterested_revisions(viewer_id INTEGER PRIMARY KEY,revision INTEGER)`} {
 		if _, err := db.Exec(ddl); err != nil {
 			t.Fatal(err)
 		}
 	}
+	return db
+}
+
+func TestRowViewCurrentAvailabilityUsesOneSnapshotBatch(t *testing.T) {
+	db := rowViewTables(t)
 	now := time.Now()
 	receipts, err := NewReceipts(relayOptions(db, &now, 100, true, nil))
 	if err != nil {

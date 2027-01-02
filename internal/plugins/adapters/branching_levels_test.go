@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/libraryfilter"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
@@ -150,6 +151,28 @@ func TestBranchingLevelsVideoChildrenTabsAndPlayback(t *testing.T) {
 		{ID: "con-2", Level: "concert", ParentID: "art-1", Index: 2, Title: "Live in Paris 1960", Playable: true, Year: 1960, Fields: map[string]json.RawMessage{"duration": json.RawMessage(`4200`)}},
 	}); err != nil {
 		t.Fatal(err)
+	}
+
+	// Jellyfin and Emby find the music by its names, too, unless they ask for series.
+	for _, tt := range []struct {
+		types []core.MediaType
+		kinds []string
+		found int
+	}{{found: 1}, {kinds: []string{"MusicAlbum"}, found: 1}, {kinds: []string{"Audio"}}, {types: []core.MediaType{core.TypeShow, core.TypeSeason, core.TypeEpisode, core.TypeMovie}}} {
+		q := frontend.ItemQuery{MediaBrowserTypes: true, Types: tt.types, UnservedTypes: tt.kinds, Limit: 10}
+		rank, _, ok, err := h.catalog.StoredPluginSearchRanks(ctx, lib, "Kind of Blue", q, libraryfilter.PluginTitlePolicy{})
+		if err != nil || !ok {
+			t.Fatalf("%+v: %v", tt, err)
+		}
+		found := 0
+		if rank.SQL != "" {
+			if err := h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (`+rank.SQL+`) hits`, rank.Args...).Scan(&found); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if found != tt.found {
+			t.Errorf("Jellyfin finds %d with %+v, want %d", found, tt, tt.found)
+		}
 	}
 
 	exp := h.experienceFor(t, "vela")

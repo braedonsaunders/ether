@@ -339,7 +339,7 @@ func TestVelaLivePreviewAdminPersistenceAndPolicyBump(t *testing.T) {
 		cfg:  cfg,
 		db:   db,
 	}
-	cfg.SetPolicyEpoch(a.publishPolicyConfig)
+	cfg.SetPolicyEpoch(func() error { return a.publishPolicyConfig(t.Context()) })
 
 	registry := frontend.NewRegistry(func(frontend.Protocol) frontend.Host { return frontend.Host{} })
 	if err := registry.Register(vela.Frontend{DB: db, Skins: a.velaSkinsStore()}); err != nil {

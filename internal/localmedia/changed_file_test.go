@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,19 +33,37 @@ type changedFile struct {
 	svc     *localmedia.Service
 	runner  *localmedia.Runner
 	root    localmedia.Root
-	now     time.Time
-	size    int64 // Radarr's; 0 when it no longer lists the film
+	clock   atomic.Int64 // the time, which a scan reads while a test moves it
+	size    int64        // Radarr's; 0 when it no longer lists the film
 	codec   string
 	managed bool
 	as      string        // another name Radarr's path has in this folder
-	quiet   bool          // whether it is the server's quiet time
+	quiet   atomic.Bool   // whether it is the server's quiet time
 	ended   chan struct{} // a scan has ended
 	lists   atomic.Int32  // how often Radarr's list was asked for
 	broken  atomic.Bool   // and whether it can't be had
 	second  atomic.Bool   // Radarr has imported extraFilm
 	more    atomic.Int32  // how many of manyFilms Radarr lists
 	playing atomic.Bool   // somebody plays a film from this disk
-	log     bytes.Buffer
+	log     testLog
+}
+
+// testLog can be read while a scan still writes to it.
+type testLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *testLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *testLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
 }
 
 func changedFacts(codec string) core.MediaInfo {
@@ -52,10 +71,12 @@ func changedFacts(codec string) core.MediaInfo {
 }
 
 func newChangedFile(t *testing.T, managed bool) *changedFile {
-	f := &changedFile{T: t, db: store.OpenTest(t), now: time.Now().Truncate(time.Second), managed: managed, codec: "h264", quiet: true, ended: make(chan struct{}, 16)}
+	f := &changedFile{T: t, db: store.OpenTest(t), managed: managed, codec: "h264", ended: make(chan struct{}, 16)}
+	f.clock.Store(time.Now().Truncate(time.Second).UnixNano())
+	f.quiet.Store(true)
 	dir := t.TempDir()
 	var err error
-	if f.svc, err = localmedia.New(f.db, localmedia.Options{Now: func() time.Time { return f.now }}); err != nil {
+	if f.svc, err = localmedia.New(f.db, localmedia.Options{Now: f.now}); err != nil {
 		t.Fatal(err)
 	}
 	if f.root, err = f.svc.CreateRoot(t.Context(), 7, dir); err != nil {
@@ -69,12 +90,18 @@ func newChangedFile(t *testing.T, managed bool) *changedFile {
 	return f
 }
 
+// now is the time for the server and the test.
+func (f *changedFile) now() time.Time { return time.Unix(0, f.clock.Load()) }
+
+// pass lets time go by.
+func (f *changedFile) pass(d time.Duration) { f.clock.Add(int64(d)) }
+
 // start is a server start: nothing is remembered but the database.
 func (f *changedFile) start() {
 	f.runner = localmedia.NewRunner(f.svc, localmedia.RunnerOptions{
-		Clock: func() time.Time { return f.now }, SettleAge: 30 * time.Second, Logger: slog.New(slog.NewTextHandler(&f.log, nil)),
+		Clock: f.now, SettleAge: 30 * time.Second, Logger: slog.New(slog.NewTextHandler(&f.log, nil)),
 		Gate:           f,
-		QuietTime:      func() bool { return f.quiet },
+		QuietTime:      f.quiet.Load,
 		OnScanFinished: func(context.Context, localmedia.Root) { f.ended <- struct{}{} },
 		ArrManagesRoot: func(context.Context, localmedia.Root) bool { return f.managed },
 		ArrScanIndex: func(_ context.Context, _ localmedia.Root, _ func(string, string, error), w localmedia.ArrScanWriter) error {
@@ -139,7 +166,7 @@ func (f *changedFile) write(content string, age time.Duration) {
 	if err := os.WriteFile(name, []byte(content), 0o644); err != nil {
 		f.Fatal(err)
 	}
-	if err := os.Chtimes(name, f.now.Add(-age), f.now.Add(-age)); err != nil {
+	if err := os.Chtimes(name, f.now().Add(-age), f.now().Add(-age)); err != nil {
 		f.Fatal(err)
 	}
 }
@@ -210,11 +237,11 @@ func TestFileStillWrittenIsHeldBackUntilItIsQuiet(t *testing.T) {
 		if n := strings.Count(f.log.String(), "still being written"); n != 1 {
 			t.Fatalf("log lines about it: %d\n%s", n, f.log.String())
 		}
-		f.now = f.now.Add(40 * time.Second)
+		f.pass(40 * time.Second)
 		f.write("converted, part and more", 0)
 		f.scan()
 		f.held()
-		f.now = f.now.Add(40 * time.Second) // nothing was written since
+		f.pass(40 * time.Second) // nothing was written since
 		f.scan()
 		f.plays("hevc")
 	})

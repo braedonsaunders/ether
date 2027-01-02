@@ -184,7 +184,7 @@ func ScoreSourceCandidates(ctx context.Context, s *Service, profileName string, 
 			}
 		}
 		for _, match := range sc.matches {
-			if core.CountsTowardMinimum(match.ID) && match.Score <= -10000 {
+			if core.FormatBlocksRelease(match.ID, match.Score) {
 				rejected = true
 				break
 			}

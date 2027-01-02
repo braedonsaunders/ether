@@ -341,36 +341,29 @@ func (i *instance) sealReplay(key string, out savedResponse) ([]byte, error) {
 	return i.seal.Seal(nonce, nonce, b, []byte(key)), nil
 }
 
-type playbackReplayWrite struct {
+type localReplayWrite struct {
 	digest  string
 	data    []byte
 	expires int64
 	cutoff  int64
 }
 
-func (i *instance) initPlaybackReplayWrites() {
-	i.playbackReplayWrites = writequeue.New(writequeue.Options[string, playbackReplayWrite]{
-		Name: "Vela playback replays", Cap: 1024, Timeout: time.Second,
+func (i *instance) initLocalReplays() {
+	i.localReplays = writequeue.New(writequeue.Options[string, localReplayWrite]{
+		Name: "Vela replays", Cap: 1024, Timeout: time.Second,
 		MinBackoff: 100 * time.Millisecond, MaxBackoff: 500 * time.Millisecond,
-		Apply: func(ctx context.Context, key string, w playbackReplayWrite) error {
+		Apply: func(ctx context.Context, key string, w localReplayWrite) error {
 			_, err := putReplay(ctx, frontend.BackgroundDatabase(i.db), key, w.digest, w.data, w.expires, w.cutoff)
 			return err
 		},
 	})
 }
 
-func playbackReplayRoute(pattern string) bool {
-	switch pattern {
-	case "POST /vela/v0/playback", "POST /vela/v0/titles/{id}/watch", "POST /vela/v0/sessions/{id}/commands":
-		return true
-	default:
-		return false
-	}
-}
-
-// The in-process claim in serve already serializes callers sharing a key.
-// A completed receipt is replayable immediately and persisted by the outbox.
-func (i *instance) serveLocalPlaybackMutation(out *httptest.ResponseRecorder, r *http.Request, device device, key, digest string) {
+// On a server of its own the in-process claim in serve already serializes callers sharing a
+// key. A completed receipt is replayable immediately and persisted by the outbox: neither a
+// Play nor a mark waits for it, and a playlist or a sign-in waits for the database once and not
+// three times, with five seconds for each.
+func (i *instance) serveLocalMutation(out *httptest.ResponseRecorder, r *http.Request, device device, key, digest string, run func(http.ResponseWriter, *http.Request) bool) {
 	ctx, cancel := persistContext(r)
 	now := time.Now()
 	i.sweepReplays(now.UnixMilli())
@@ -378,7 +371,7 @@ func (i *instance) serveLocalPlaybackMutation(out *httptest.ResponseRecorder, r 
 	var data []byte
 	var expires int64
 	var err error
-	if pending, ok := i.playbackReplayWrites.Pending(key); ok {
+	if pending, ok := i.localReplays.Pending(key); ok {
 		stored, data, expires = pending.digest, pending.data, pending.expires
 	} else {
 		err = i.db.QueryRowContext(ctx, `SELECT digest,response,expires FROM vela_replays WHERE key=? AND expires>?`, key, now.UnixMilli()).Scan(&stored, &data, &expires)
@@ -402,16 +395,15 @@ func (i *instance) serveLocalPlaybackMutation(out *httptest.ResponseRecorder, r 
 		}
 		return
 	}
-	i.mux.ServeHTTP(out, r)
-	if releasable(r, out, r.Context().Err() != nil) {
+	if ended := run(out, r); releasable(r, out, ended) {
 		return
 	}
 	data, err = i.sealReplay(key, savedResponse{Status: out.Code, Header: out.Header(), Body: out.Body.Bytes()})
 	if err != nil {
-		slog.Warn("seal Vela playback receipt", "route", r.Pattern, "err", err)
+		slog.Warn("seal Vela receipt", "route", r.Pattern, "err", err)
 		return
 	}
-	if !i.playbackReplayWrites.Enqueue(key, playbackReplayWrite{digest: digest, data: data, cutoff: now.UnixMilli(), expires: time.Now().Add(replayRetention).UnixMilli()}) {
-		slog.Warn("Vela playback receipt queued after close", "route", r.Pattern)
+	if !i.localReplays.Enqueue(key, localReplayWrite{digest: digest, data: data, cutoff: now.UnixMilli(), expires: time.Now().Add(replayRetention).UnixMilli()}) {
+		slog.Warn("Vela receipt queued after close", "route", r.Pattern)
 	}
 }

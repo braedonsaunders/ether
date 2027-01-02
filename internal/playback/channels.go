@@ -254,6 +254,11 @@ func (m *Manager) beginChannel(u *core.User, caps core.ClientCaps, group, output
 		m.mu.Unlock()
 		return core.ErrStreamLimit
 	}
+	appN := m.appStreamsLocked(u.ID, caps, group)
+	if caps.AppLimit > 0 && appN >= caps.AppLimit {
+		m.mu.Unlock()
+		return core.ErrStreamLimit
+	}
 	if n := serverLimit; n > 0 && total >= n {
 		m.mu.Unlock()
 		return &core.ServerStreamLimitError{Limit: n}
@@ -274,8 +279,9 @@ func (m *Manager) beginChannel(u *core.User, caps core.ClientCaps, group, output
 	} else if caps.MultiviewGroup != "" {
 		claimGroup = "multiview-" + caps.MultiviewGroup
 	}
-	claim := unitRow{id: groupID(group), user: u.ID, client: caps.ClientID, grp: claimGroup, kind: unitGroup,
-		data: sharedSnapshot((externalGroup{user: *u, caps: caps, started: m.now()}).snapshot(group)), started: m.now().UnixMilli()}
+	claim := unitRow{id: liveUnitID(group, caps), moveLive: caps.LiveAdmissionID != "", user: u.ID, client: caps.ClientID, grp: claimGroup, kind: unitGroup,
+		data: sharedSnapshot((externalGroup{user: *u, caps: caps, started: m.now()}).snapshot(group)), started: m.now().UnixMilli(),
+		app: caps.App, appHere: appN, appLimit: caps.AppLimit}
 	if err := m.reg.admit(ctx, u, id, claim, userN, total, userLimit, serverLimit); err != nil {
 		m.mu.Lock()
 		delete(m.externalGroups, group)
@@ -347,7 +353,7 @@ func (m *Manager) ChannelReadyRelease(ctx context.Context, u *core.User, key cor
 		return "", false
 	}
 	rec, err := m.resume.get(ctx, u.ID, key)
-	if err != nil || rec == nil || rec.size <= 0 || rec.duration <= 0 || m.now().Before(rec.updatedAt) || m.now().Sub(rec.updatedAt) > 5*time.Minute || !sourceFitsBitrate(rec.size, rec.duration, 0, caps.ChannelSourceBitrateLimit()) {
+	if err != nil || rec == nil || !m.deps.ClosedFiles.Usable(ctx, u, rec.release) || rec.size <= 0 || rec.duration <= 0 || m.now().Before(rec.updatedAt) || m.now().Sub(rec.updatedAt) > 5*time.Minute || !sourceFitsBitrate(rec.size, rec.duration, 0, caps.ChannelSourceBitrateLimit()) {
 		return "", false
 	}
 	remembered, ok := m.deps.Resolver.(interface {

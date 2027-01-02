@@ -19,6 +19,7 @@ type Availability struct {
 	mu      sync.Mutex
 	down    bool
 	since   time.Time
+	back    time.Time // the end of the last outage
 	lastErr string
 	up      chan struct{} // closed while available; replaced on each outage
 	subs    map[int]func(bool)
@@ -103,7 +104,7 @@ func (a *Availability) OK() {
 		a.mu.Unlock()
 		return
 	}
-	a.down, a.since, a.lastErr = false, time.Time{}, ""
+	a.down, a.since, a.lastErr, a.back = false, time.Time{}, "", a.now()
 	close(a.up)
 	a.notifyLocked(true)
 }
@@ -160,6 +161,21 @@ func (a *Availability) Up() <-chan struct{} {
 	return a.up
 }
 
+// HeardFrom is since when the database answers again after its last outage, now
+// while it is away, and zero if there was none. Requests are refused during an
+// outage, so nobody's silence counts from before that.
+func (a *Availability) HeardFrom() time.Time {
+	if a == nil {
+		return time.Time{}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.down {
+		return a.now()
+	}
+	return a.back
+}
+
 // State snapshots the tracker.
 func (a *Availability) State() AvailabilityState {
 	if a == nil {
@@ -193,6 +209,11 @@ func (a *Availability) Subscribe(fn func(reachable bool)) (unsubscribe func()) {
 // parameter is the current gate policy.
 func AvailabilityGateNotClosedSQL(key string) string {
 	return "NOT EXISTS (SELECT 1 FROM availability_gate agc WHERE agc.policy=? AND agc.rating_key=" + key + " AND agc.closed=1 LIMIT 1 OFFSET 0)"
+}
+
+// WasPlayedSQL is core.WatchStatus.WasPlayed for a row of state_watch.
+func WasPlayedSQL(row string) string {
+	return "(" + row + ".view_offset_ns>0 OR " + row + ".view_count>0 AND " + row + ".duration_ns>0)"
 }
 
 // AvailabilityGateVisibleSQL admits any historical opening unless current

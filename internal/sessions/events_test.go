@@ -49,7 +49,7 @@ func TestEventsAcrossNodesAndViewerScope(t *testing.T) {
 			if !reflect.DeepEqual(got, event) {
 				t.Fatalf("event = %+v", got)
 			}
-		case <-time.After(time.Second):
+		case <-time.After(mustCome):
 			t.Fatal("missing event")
 		}
 	}
@@ -65,7 +65,7 @@ func TestEventsAcrossNodesAndViewerScope(t *testing.T) {
 			if ok {
 				t.Fatal("channel still open")
 			}
-		case <-time.After(time.Second):
+		case <-time.After(mustCome):
 			t.Fatal("channel not closed")
 		}
 	}
@@ -74,7 +74,7 @@ func TestEventsAcrossNodesAndViewerScope(t *testing.T) {
 func TestMediaBrowserWatchEventsReachOtherDevices(t *testing.T) {
 	for _, protocol := range []frontend.Protocol{"jellyfin", "emby"} {
 		t.Run(string(protocol), func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), mustCome)
 			defer cancel()
 			viewer := &core.Viewer{ID: 2}
 			bus := NewEventBus(nil, func(context.Context, int64) (*core.Viewer, error) { return viewer, nil })
@@ -137,7 +137,7 @@ func TestEventsStopAfterViewerRevocation(t *testing.T) {
 		if ok {
 			t.Fatal("revoked viewer received event")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("revoked subscriber did not close")
 	}
 }
@@ -154,7 +154,7 @@ func TestEventsCloseUnblocksSlowSubscriber(t *testing.T) {
 	b.Close()
 	select {
 	case <-ch:
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("close did not release subscriber")
 	}
 }

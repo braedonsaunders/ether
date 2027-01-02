@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -77,7 +78,7 @@ func deferredPostgresIndexes(m migration) []upgradeIndex {
 			return nil
 		}
 	case "catalog_client_sort", "catalog_scoped_search", "catalog_latest_movie", "catalog_latest_movie_label", "catalog_discovery_episode_seek",
-		"catalog_order_coordinate_seek", "catalog_person_credit_order", "catalog_search_identity", "catalog_search_rank_order",
+		"catalog_order_coordinate_seek", "catalog_person_credit_order", "catalog_search_identity",
 		"state_completed_home_window", "livetv_home_guide_indexes", "state_playlist_home",
 		"plugin_shelf_projection_seek", "plugin_projected_text_seek",
 		"debrid_vault_health_index", "pluginitems_viewer_rating_index", "vault_library_indexes", "vault_list_indexes",
@@ -95,10 +96,6 @@ func deferredPostgresIndexes(m migration) []upgradeIndex {
 		}
 	case "local_catalogue_latest", "collections_member_sort", "pluginitems_title_rank_popularity":
 		if m.version != 2 {
-			return nil
-		}
-	case "keep":
-		if m.version != 5 && m.version != 8 && m.version != 10 && m.version != 11 && m.version != 14 && m.version != 17 && m.version != 18 && m.version != 20 && m.version != 62 {
 			return nil
 		}
 	case "localmedia":
@@ -184,7 +181,9 @@ func applyPostgresIndexReplacements(ctx context.Context, tx *sql.Tx, m migration
 }
 
 // firstInOrder moves the migrations that are to be first (RegisterOnlineFirst)
-// to the front, each behind those of the components it was registered after.
+// to the front, each behind those of the components it was registered after, and
+// to the end what nobody misses until it is there (OnlineLast), if no other waits
+// for it.
 func firstInOrder(all []migration) []migration {
 	lead := make([]bool, len(all))
 	for i, m := range all {
@@ -197,10 +196,20 @@ func firstInOrder(all []migration) []migration {
 			lead[j] = lead[j] || before.component == m.component || closure[before.component]
 		}
 	}
+	last := make([]bool, len(all))
+	for i, m := range all {
+		last[i] = !lead[i] && onlinePlace(m.component) == OnlineLast && !slices.ContainsFunc(all, func(other migration) bool {
+			return onlinePlace(other.component) != OnlineLast && dependencyClosure(other.component)[m.component]
+		})
+	}
 	out := make([]migration, 0, len(all))
-	for _, first := range []bool{true, false} {
+	for _, part := range []func(int) bool{
+		func(i int) bool { return lead[i] },
+		func(i int) bool { return !lead[i] && !last[i] },
+		func(i int) bool { return last[i] },
+	} {
 		for i, m := range all {
-			if lead[i] == first {
+			if part(i) {
 				out = append(out, m)
 			}
 		}
@@ -442,6 +451,9 @@ func finishDeferredPostgresIndexes(ctx context.Context, conn *sql.Conn, gate Mig
 			return err
 		}
 	} else if len(indexes) == 0 {
+		if _, err := tx.ExecContext(ctx, postgresMigrationReadMode); err != nil {
+			return err
+		}
 		if onlineChunks(ctx) {
 			if err := yields.limit(ctx, tx, m); err != nil {
 				return err

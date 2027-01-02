@@ -134,7 +134,6 @@ func (c *Catalog) counterFolds() []counterFold {
 	}
 	folds := []counterFold{
 		{name: "section hub revisions", run: installed(foldSectionHubRevisions), batch: sectionHubFoldBatch},
-		{name: "search term counts", run: installed(foldSearchFrequency), batch: searchFrequencyFoldBatch},
 		{name: "collection release counts", run: foldCollectionReleases, batch: collectionReleaseFoldBatch},
 		{name: "episode library total", run: installed(foldEpisodeLibraryTotal), batch: episodeLibraryFoldBatch},
 		{name: "network presence epoch", run: networkindex.FoldPresenceMarkers, batch: networkindex.PresenceFoldBatch},

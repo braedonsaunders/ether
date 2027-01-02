@@ -3,6 +3,7 @@ package playback
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -232,6 +233,39 @@ func TestPlexQueueTimeoutKeepsSelectedSourceForPlay(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A copy that opens and then sends nothing is only guessed at, not read: it makes room
+// for the next one while the queue still waits.
+func TestQueueGoesOnFromACopyItCouldOnlyGuessAt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newBubbleHarness(t, []*fakeRelease{mkv("mute", 20<<20, time.Minute), mkv("good", 20<<20, time.Minute)}, []string{"mute", "good"})
+		h.m.deps.NativeProbe = func(_ context.Context, src core.MediaSource) (*core.MediaInfo, error) {
+			h.tr.mu.Lock()
+			defer h.tr.mu.Unlock()
+			h.tr.failAll = src.ReleaseID() == "mute"
+			return nil, errors.New("not by this probe")
+		}
+		h.m.deps.AugmentMedia = func(ctx context.Context, _ *core.Title, _ *core.User, res *core.Resolution, _ core.MediaSource, _ *core.MediaInfo) {
+			if res.Release.ID == "mute" {
+				<-ctx.Done()
+			}
+		}
+		caps := defaultCaps("shield")
+		caps.Protocol, caps.Product = "plex", "Plex for Android (TV)"
+		started := time.Now()
+		queue, cancel := context.WithTimeout(core.WithQueuePlayProbe(core.WithExplicitPlay(t.Context())), core.SelectedSourcePreparationTimeout)
+		defer cancel()
+		if err := h.m.ProbePlexPlayHeaders(queue, owner, movieKey, caps, "", true); err != nil {
+			t.Fatalf("the queue found nothing after %s: %v", time.Since(started), err)
+		}
+		if took := time.Since(started); took > startupCandidateIdle+time.Second {
+			t.Errorf("the queue waited %s", took)
+		}
+		if _, release, ok := h.m.WarmProbeRelease(owner, caps, movieKey); !ok || release != "good" {
+			t.Errorf("the queue prepared %q, %t; want the good copy", release, ok)
+		}
+	})
 }
 
 func TestProbeMetadataWaitsUntilCallerDeadline(t *testing.T) {
@@ -941,4 +975,63 @@ func TestPlexQueueJoinsAcceptedSessionTrackProbe(t *testing.T) {
 			t.Fatalf("session after completion: %+v probes=%d", got, calls.Load())
 		}
 	})
+}
+
+// checkedTranscoder is a transcoder whose server measures itself while nobody plays.
+type checkedTranscoder struct {
+	*fakeTranscoder
+	opening atomic.Int32 // plays it was told of whose film is not open yet
+}
+
+func (tr *checkedTranscoder) PlayStarts() func() {
+	tr.opening.Add(1)
+	return func() { tr.opening.Add(-1) }
+}
+
+// Plex looks for the source when its queue is made, before it asks how to play. That is
+// the press: the measurement of the server ends there. A page that only opens ends none.
+func TestAPlexQueueEndsTheServersMeasurement(t *testing.T) {
+	probes := map[string]func(*Manager, context.Context, core.ClientCaps) error{
+		"headers": func(m *Manager, ctx context.Context, caps core.ClientCaps) error {
+			return m.ProbePlexPlayHeaders(ctx, owner, movieKey, caps, "", true)
+		},
+		"metadata": func(m *Manager, ctx context.Context, caps core.ClientCaps) error {
+			return m.ProbePlayMetadata(ctx, owner, movieKey, caps)
+		},
+	}
+	for name, probe := range probes {
+		for _, pressed := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/pressed=%v", name, pressed), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					release := mkv("film", 20<<20, time.Minute)
+					tr := &checkedTranscoder{}
+					var read, told atomic.Int32
+					h := newBubbleHarness(t, []*fakeRelease{release}, []string{release.ID}, withNativeProbe(func(_ context.Context, src core.MediaSource) (*core.MediaInfo, error) {
+						read.Add(1)
+						told.Store(tr.opening.Load())
+						return &core.MediaInfo{Container: "mkv", Duration: time.Minute, Size: src.Size(), Streams: []core.StreamInfo{{Type: "video", Codec: "h264", Width: 1920, Height: 1080}}}, nil
+					}, nil))
+					tr.fakeTranscoder = h.tr
+					h.m.deps.Transcoder = tr
+					caps := defaultCaps("tv")
+					caps.Protocol, caps.Product = "plex", "Plex for Android (TV)"
+					ctx := t.Context()
+					if pressed {
+						ctx = core.WithExplicitPlay(ctx)
+					}
+					ctx, cancel := context.WithTimeout(core.WithQueuePlayProbe(ctx), 8*time.Second)
+					defer cancel()
+					if err := probe(h.m, ctx, caps); err != nil {
+						t.Fatal(err)
+					}
+					if read.Load() == 0 || told.Load() > 0 != pressed {
+						t.Errorf("file read %d times, told of a press: %v", read.Load(), told.Load() > 0)
+					}
+					if tr.opening.Load() != 0 {
+						t.Error("the film counts as opening for ever")
+					}
+				})
+			})
+		}
+	}
 }

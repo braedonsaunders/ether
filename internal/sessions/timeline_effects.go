@@ -112,9 +112,13 @@ func (b *Broker) applyTimelineEffects(ctx context.Context, s *brokerSession, v *
 	plex, hasPlexProgress := b.deps.Playback.(interface {
 		PlexSessionProgress(string, time.Duration, string, bool, bool)
 	})
-	if s.public.Protocol == "plex" && hasPlexProgress {
+	switch {
+	case t.State == "stopped" && b.sourceReadByAnother(s):
+		// A stop is one play's. A source that another play still reads is not
+		// told of it; the source ends with its last play.
+	case s.public.Protocol == "plex" && hasPlexProgress:
 		plex.PlexSessionProgress(s.playID, t.Position, t.State, userAction, t.SuppressWatch || t.SourceError || t.DecoderError || t.UserAction)
-	} else {
+	default:
 		switch progress := b.deps.Playback.(type) {
 		case interface {
 			PlaybackSessionProgressAction(string, time.Duration, string, bool)
@@ -136,10 +140,21 @@ func (b *Broker) applyTimelineEffects(ctx context.Context, s *brokerSession, v *
 			progress.PlaybackProgress(s.public.ViewerID, s.clientID, s.public.Item, t.Position, t.State)
 		}
 	}
-	if t.State == "playing" && t.Position >= core.StartupSuccessProgress && !t.DecoderError && !t.SourceError {
-		b.noteStartupVideoSuccess(ctx, s)
+	if t.State != "stopped" {
+		b.followTrickplay(ctx, s, t.Position)
 	}
 	b.onTimeline(ctx, v, s.public.Item, t)
+}
+
+func (b *Broker) sourceReadByAnother(s *brokerSession) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for id, other := range b.sessions {
+		if id != s.public.ID && other.playID == s.playID && !other.live && !s.live {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Broker) applyJellyfinTimeline(s *brokerSession, t frontend.Timeline) bool {

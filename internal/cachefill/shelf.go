@@ -22,7 +22,7 @@ type shelfSnapshot map[string]*shelfRelease
 func (m *Manager) shelfSnapshot(items []Item) shelfSnapshot {
 	s := make(shelfSnapshot)
 	for _, it := range items {
-		s.add(it, m.deps.Cache.ReleaseBytes)
+		s.add(it, m.keptBytes)
 	}
 	return s
 }
@@ -60,15 +60,29 @@ func (s shelfSnapshot) usage() (allocated int64, titles int) {
 	return allocated, titles
 }
 
+type keptSizer interface {
+	KeptBytes(string, ...int) int64
+}
+
+func (m *Manager) keptBytes(id string) int64 {
+	if c, ok := m.deps.Cache.(keptSizer); ok {
+		return c.KeptBytes(id)
+	}
+	return m.deps.Cache.ReleaseBytes(id)
+}
+
 // filledBytes is what the cache has in the part of the release that the slots are in
 // (core.SegmentPart). The copy a title is kept with can lie there beside this one.
 func (m *Manager) filledBytes(id string, slots map[int]core.DurableSlot) int64 {
 	if c, ok := m.deps.Cache.(core.SegmentPartSize); ok {
 		for index := range slots {
+			if kept, ok := m.deps.Cache.(keptSizer); ok {
+				return kept.KeptBytes(id, index)
+			}
 			return c.PartBytes(id, index)
 		}
 	}
-	return m.deps.Cache.ReleaseBytes(id)
+	return m.keptBytes(id)
 }
 
 type slotPeeker interface {
@@ -149,7 +163,7 @@ func (m *Manager) shelfVictims(next Item, limit int64, maxTitles int, ranks map[
 	if next.ReleaseID == "" {
 		provisional, titleSlot = next.Size, 1
 	} else {
-		shelf.add(next, m.deps.Cache.ReleaseBytes)
+		shelf.add(next, m.keptBytes)
 	}
 	sort.Slice(victims, func(i, j int) bool { return rank(victims[i].Key) > rank(victims[j].Key) })
 	for need := 0; ; need++ {

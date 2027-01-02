@@ -19,13 +19,14 @@ type titleRead struct {
 	region        string // canon without the country at its end, "" without one
 
 	// more: there is anything of the rest, which few titles have.
-	more, cyrillic, hangul bool
-	dual, aka              []*titleRead // the parts of a double name
-	subtitled, credited    *titleRead   // without an alternate title behind it, or a person's name before it
+	more, cyrillic, hangul, german bool
+	dual, aka                      []*titleRead // the parts of a double name
+	subtitled, credited            *titleRead   // without an alternate title behind it, or a person's name before it
 
-	latin   [2]*titleRead // from Russian; the second one writes yo as e
-	roman   *titleRead    // from Hangul
-	unRoman bool          // which leaves letters of it that are no syllables
+	latin    [2]*titleRead // from Russian; the second one writes yo as e
+	roman    *titleRead    // from Hangul
+	noUmlaut *titleRead    // Muenchen for München
+	unRoman  bool          // which leaves letters of it that are no syllables
 	// initials has those of the subtitle in its place; nil when there is none for it.
 	initials     *titleRead
 	initialsMade bool
@@ -63,6 +64,7 @@ func (t *titleRead) fillMore() {
 	}
 	t.filledMore = true
 	t.cyrillic, t.hangul = strings.ContainsAny(t.raw, russianLetters), containsHangul(t.raw)
+	t.german = strings.ContainsAny(t.raw, germanLetters)
 	// Tracker dual titles pair a non-Latin original (Cyrillic/Hangul/CJK) with
 	// a Latin title. Keep slashes in ordinary titles ("Face / Off") meaningful.
 	if strings.Contains(t.raw, " / ") && strings.ContainsFunc(t.raw, func(r rune) bool {
@@ -80,7 +82,7 @@ func (t *titleRead) fillMore() {
 	if stem := possessiveCreditStem(t.raw); stem != "" {
 		t.credited = readTitle(stem)
 	}
-	t.more = t.cyrillic || t.hangul || t.dual != nil || t.aka != nil || t.subtitled != nil || t.credited != nil
+	t.more = t.cyrillic || t.hangul || t.german || t.dual != nil || t.aka != nil || t.subtitled != nil || t.credited != nil
 }
 
 // fromRussian is the title in Latin letters, itself when it has no other.
@@ -115,6 +117,17 @@ func (t *titleRead) fromHangul() *titleRead {
 		t.unRoman = containsHangul(t.roman.raw)
 	}
 	return t.roman
+}
+
+// withoutUmlauts is the title as a German release writes it, itself when it has none.
+func (t *titleRead) withoutUmlauts() *titleRead {
+	if !t.german {
+		return t
+	}
+	if t.noUmlaut == nil {
+		t.noUmlaut = readTitle(germanSpelling.Replace(t.raw))
+	}
+	return t.noUmlaut
 }
 
 // matches is TitlesMatch.
@@ -190,6 +203,10 @@ func (p *pairs) settles(a, b *titleRead) bool {
 // that have several.
 func (t *titleRead) matchesName(o *titleRead, written *bool) bool {
 	is := pairs{written: written}
+	// Also compare German spellings such as Muenchen alongside Munchen.
+	if (t.german || o.german) && is.settles(t.withoutUmlauts(), o.withoutUmlauts()) {
+		return true
+	}
 	// Compare exact romanisations without relaxing sequel or word identity.
 	if t.cyrillic || o.cyrillic {
 		rt, ro := t.fromRussian(false), o.fromRussian(false)

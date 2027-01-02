@@ -75,7 +75,12 @@ func (f *lifecycleAccount) loseID(s *Service) {
 	if e.api.answer(ctx, key, f.clock.now()).torrentID != "" {
 		e.api.writeAnswer(ctx, key, learnedAnswer{}, f.clock.now())
 	}
-	s.forgetTorrent(ctx, e.config().ID, testHash)
+	if s.db == nil {
+		return
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE debrid_torrents SET torrent_id='' WHERE provider_id=? AND info_hash=?`, e.config().ID, testHash); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 func TestKeepDispatchWindow(t *testing.T) {

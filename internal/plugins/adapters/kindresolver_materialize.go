@@ -34,12 +34,12 @@ func materializedKey(item core.ItemRef, release clientlaunch.ReleaseSpec) string
 func (r *KindResolver) inspectCachedArchive(ctx context.Context, pluginID string, release core.Release, files []core.ReleaseFile, name string) ([]core.ReleaseFile, error) {
 	i := slices.IndexFunc(files, func(file core.ReleaseFile) bool { return file.Path == name })
 	if i < 0 {
-		return nil, core.ErrSourceUnavailable
+		return nil, core.SourceUnavailable("the file is not in the release")
 	}
 	switch strings.ToLower(path.Ext(name)) {
 	case ".zip", ".7z", ".rar":
 	default:
-		return nil, core.ErrSourceUnavailable
+		return nil, core.SourceUnavailable("the file is not a supported archive")
 	}
 	if r.mgr == nil || r.engine == nil {
 		return nil, core.ErrNotAvailable
@@ -298,7 +298,7 @@ func singleMaterializedZIPMember(source kindstream.ByteSource, extension string,
 			continue
 		}
 		if name != "" {
-			return nil, 0, core.ErrSourceUnavailable
+			return nil, 0, core.SourceUnavailable("the archive holds more than one matching file")
 		}
 		if entry.Size <= 0 || entry.Size > limit {
 			return nil, 0, blobcache.ErrTooLarge
@@ -306,7 +306,7 @@ func singleMaterializedZIPMember(source kindstream.ByteSource, extension string,
 		name = entry.Name
 	}
 	if name == "" {
-		return nil, 0, core.ErrSourceUnavailable
+		return nil, 0, core.SourceUnavailable("the archive holds no matching file")
 	}
 	reader, member, err := archive.OpenZIPMember(volumes, func(_ int, member archive.Member) bool { return member.Name == name })
 	return reader, member.Size, err

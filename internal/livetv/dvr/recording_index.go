@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -58,6 +59,18 @@ CREATE TRIGGER livetv_dvr_recording_insert AFTER INSERT ON livetv_dvr_recordings
 CREATE TRIGGER livetv_dvr_recording_update AFTER UPDATE ON livetv_dvr_recordings BEGIN `+subtract+add+` END;
 CREATE TRIGGER livetv_dvr_recording_finish AFTER UPDATE OF status ON livetv_dvr_recordings WHEN OLD.status<>NEW.status BEGIN `+project+recLatest("json_extract(rule.data,'$.keep.mode')")+` END;
 CREATE TRIGGER livetv_dvr_recording_delete AFTER DELETE ON livetv_dvr_recordings BEGIN `+subtract+unproject+` END;`)
+	pgRecordingChange := func(subtract string) string {
+		return `FUNCTION livetv_dvr_recording_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP <> 'INSERT' THEN ` + subtract + ` END IF;
+  IF TG_OP = 'DELETE' THEN ` + unproject + ` RETURN OLD; END IF;
+  ` + add + `
+  IF TG_OP = 'INSERT' OR OLD.status <> NEW.status THEN
+    ` + project + recLatest("(rule.data::jsonb->'keep'->>'mode')") + `
+  END IF;
+  RETURN NEW;
+END; $$;`
+	}
 	store.RegisterDialect(component, 3, store.Postgres, schema+
 		`CREATE INDEX livetv_dvr_rules_timed ON livetv_dvr_rules((data::jsonb->'keep'->>'mode'));
 CREATE FUNCTION livetv_dvr_rule_latest() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -66,16 +79,7 @@ BEGIN
   RETURN NEW;
 END; $$;
 CREATE TRIGGER livetv_dvr_rule_latest AFTER UPDATE ON livetv_dvr_rules FOR EACH ROW EXECUTE FUNCTION livetv_dvr_rule_latest();
-CREATE FUNCTION livetv_dvr_recording_change() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
-  IF TG_OP <> 'INSERT' THEN `+subtract+` END IF;
-  IF TG_OP = 'DELETE' THEN `+unproject+` RETURN OLD; END IF;
-  `+add+`
-  IF TG_OP = 'INSERT' OR OLD.status <> NEW.status THEN
-    `+project+recLatest("(rule.data::jsonb->'keep'->>'mode')")+`
-  END IF;
-  RETURN NEW;
-END; $$;
+CREATE `+pgRecordingChange(subtract)+`
 CREATE TRIGGER livetv_dvr_recording_change AFTER INSERT OR UPDATE OR DELETE ON livetv_dvr_recordings FOR EACH ROW EXECUTE FUNCTION livetv_dvr_recording_change();`)
 
 	// Reproject older recordings with their guide ratings and show GUIDs,
@@ -126,16 +130,30 @@ EXECUTE FUNCTION livetv_dvr_recording_correct();`+
 	// The libraries hold the guide's genres since version 12. A recording made
 	// before has them in its own record, so it goes through the queue once more.
 	store.Register(component, 12, store.BackfillPending(recordingRequeue))
-	store.RegisterBackfill(recordingRequeue, component, 12, requeueRecordings(false), requeueRecordings(true))
+	store.RegisterBackfill(recordingRequeue, component, 12, requeueRecordings(false, ""), requeueRecordings(true, ""))
 	// Until it is through, viewers with a blocked genre see no recording.
 	store.RegisterOnlineFirst(recordingRequeue, 1)
+
+	// Inserts already lock the global total before the owner's. Match that
+	// order on updates and deletes, independent of the PostgreSQL query plan.
+	const pgSubtract = `UPDATE livetv_dvr_totals SET count=count-1,bytes=bytes-OLD.size_bytes WHERE user_id=0;
+UPDATE livetv_dvr_totals SET count=count-1,bytes=bytes-OLD.size_bytes WHERE user_id=OLD.user_id AND OLD.user_id<>0;
+UPDATE livetv_dvr_rule_usage SET count=count-1 WHERE rule_id=OLD.rule_id;`
+	store.Register(component, 13, "")
+	store.RegisterDialect(component, 13, store.Postgres, "CREATE OR REPLACE "+pgRecordingChange(pgSubtract))
+	// Queue older gapped recordings after listening. The startup
+	// migration only records that this work is owed.
+	store.Register(component, 14, store.BackfillPending(recordingClockRequeue))
+	store.RegisterBackfill(recordingClockRequeue, component, 14,
+		requeueRecordings(false, " AND json_extract(data,'$.gaps')>0"),
+		requeueRecordings(true, " AND (data::jsonb->>'gaps')::bigint>0"))
 	// A backup may come from before that, or from the middle of it.
 	store.RegisterRestore(recordingRequeue, func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
 			if !store.RestoreImportedTable(ctx, "livetv_dvr_recordings") {
 				return nil
 			}
-			chunk := requeueRecordings(store.RestoreDialect(ctx) == store.Postgres)
+			chunk := requeueRecordings(store.RestoreDialect(ctx) == store.Postgres, "")
 			for cursor, done := "", false; !done; {
 				var err error
 				if cursor, done, err = chunk(ctx, tx, cursor); err != nil {
@@ -147,11 +165,19 @@ EXECUTE FUNCTION livetv_dvr_recording_correct();`+
 	})
 }
 
-const recordingRequeue = "livetv_dvr_recording_genres"
+const (
+	recordingRequeue      = "livetv_dvr_recording_genres"
+	recordingClockRequeue = "livetv_dvr_recording_clock"
+)
 
 func (s *Store) requeued(ctx context.Context) (done bool, err error) {
 	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE component=? AND version=1)`, recordingRequeue).Scan(&done)
 	return done, err
+}
+
+// ClockProjectionReady reports whether the upgrade finished queuing gapped recordings.
+func (s *Store) ClockProjectionReady(ctx context.Context) (bool, error) {
+	return store.Applied(ctx, s.db, recordingClockRequeue, 1)
 }
 
 // GenresUnknown says which recordings are in the libraries without the genres
@@ -192,7 +218,7 @@ func (s *Store) ProjectionLeft(ctx context.Context) (left int, queueing bool, er
 }
 
 // requeueRecordings queues the next finished recordings, by ID, for the libraries.
-func requeueRecordings(postgres bool) store.BackfillChunk {
+func requeueRecordings(postgres bool, filter string) store.BackfillChunk {
 	return func(ctx context.Context, tx *sql.Tx, after string) (string, bool, error) {
 		var last sql.NullString
 		if err := tx.QueryRowContext(ctx, `SELECT MAX(id) FROM (SELECT id FROM livetv_dvr_recordings WHERE id>? ORDER BY id LIMIT ?) page`,
@@ -204,7 +230,7 @@ func requeueRecordings(postgres bool) store.BackfillChunk {
 			lock = " FOR SHARE" // a recording deleted meanwhile must not come back
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO livetv_dvr_projection(id,data,deleted)
-SELECT id,data,0 FROM livetv_dvr_recordings WHERE id>? AND id<=? AND status IN ('completed','partial')`+lock+`
+SELECT id,data,0 FROM livetv_dvr_recordings WHERE id>? AND id<=? AND status IN ('completed','partial')`+filter+lock+`
 ON CONFLICT(id) DO NOTHING`, after, last.String)
 		return last.String, false, err
 	}
@@ -258,19 +284,9 @@ type LatestWork struct {
 
 func (s *Store) PendingLatest(ctx context.Context) ([]LatestWork, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT rule_id,revision,retry_ms FROM livetv_dvr_latest ORDER BY retry_ms,rule_id LIMIT 32`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var work []LatestWork
-	for rows.Next() {
-		var item LatestWork
-		if err := rows.Scan(&item.RuleID, &item.Revision, &item.RetryMS); err != nil {
-			return nil, err
-		}
-		work = append(work, item)
-	}
-	return work, rows.Err()
+	return rowset.Collect(rows, err, func(item *LatestWork) error {
+		return rows.Scan(&item.RuleID, &item.Revision, &item.RetryMS)
+	})
 }
 
 func (s *Store) AckLatest(ctx context.Context, item LatestWork) error {

@@ -89,7 +89,7 @@ func (e *Engine) CollectionCardHubs(ctx context.Context, user *core.User, hc cor
 				continue
 			}
 		}
-		hub := core.Hub{ID: "home." + row.rule.RowID, Title: strings.TrimSpace(row.rule.Name), Type: "collection", Style: "shelf", Promoted: true}
+		hub := core.Hub{ID: "home." + row.rule.RowID, Title: core.FillRowLibraryName(row.rule.Name, row.rule.libraryName), Type: "collection", Style: "shelf", Promoted: true}
 		if hub.Title == "" {
 			hub.Title = e.sourceTitle(row.rule.Source)
 			hub.TitleMessage = rowtext.Label(hub.Title)

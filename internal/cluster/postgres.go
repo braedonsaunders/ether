@@ -34,6 +34,7 @@ const DefaultChannel = "ether_cluster"
 // Options configure the PostgreSQL runtime. Zero durations take the
 // defaults in parentheses.
 type Options struct {
+	ObserveMembers func([]Node)
 	// DB is the node's pool on the shared database (store "ether-pgx").
 	DB    *sql.DB
 	Local Local
@@ -182,7 +183,9 @@ type Postgres struct {
 	busUp           atomic.Bool
 	clock           clockGuard
 	lastBeatOK      time.Time
-	beatReceipt     time.Time // process-local monotonic time of the last successful write
+	beatReceipt     time.Time     // process-local monotonic time of the last successful write
+	silentFor       time.Duration // how long this node couldn't write before its last heartbeat
+	silentUntil     time.Time     // until then its peers may not have written again either
 	fatal           error
 }
 
@@ -840,7 +843,11 @@ WHERE cluster_nodes.incarnation=? AND cluster_nodes.last_seen=?`
 	announce := !joined || !slices.Equal(addrs, p.beatAddrs) || draining != p.beatDraining || name != p.beatName
 	p.joined, p.beatAddrs, p.lastBeatOK, p.beatDraining, p.beatName = true, addrs, now, draining, name
 	p.self.Live = true
-	p.beatReceipt = time.Now()
+	receipt := time.Now()
+	if gap := receipt.Sub(p.beatReceipt); !p.beatReceipt.IsZero() && gap > 2*p.o.HeartbeatInterval {
+		p.silentFor, p.silentUntil = gap, receipt.Add(2*p.o.HeartbeatInterval)
+	}
+	p.beatReceipt = receipt
 	p.beatProtocol = protocol
 	p.self.seenAge, p.self.seenSample = 0, p.beatReceipt
 	prune := now.Sub(p.lastPrune) > time.Hour
@@ -974,6 +981,7 @@ COALESCE((SELECT node_id FROM cluster_leader WHERE id=1), '') FROM cluster_nodes
 	defer rows.Close()
 	now := p.o.Now()
 	selfLeads := p.IsLeader()
+	outage := p.ownOutage(sampled)
 	var out []Node
 	for rows.Next() {
 		var (
@@ -995,6 +1003,9 @@ COALESCE((SELECT node_id FROM cluster_leader WHERE id=1), '') FROM cluster_nodes
 		n.seenAge, n.seenSample = p.membershipAge(time.Duration(ageMS)*time.Millisecond), sampled
 		age := n.LastSeenAge(now)
 		n.Live = age >= 0 && age < p.o.LiveAfter
+		if n.ID != p.local.Identity.NodeID && age >= 0 && age < p.o.LiveAfter+outage {
+			n.Live = true
+		}
 		if n.ID == p.local.Identity.NodeID {
 			n.Leader = selfLeads
 		} else {
@@ -1002,7 +1013,29 @@ COALESCE((SELECT node_id FROM cluster_leader WHERE id=1), '') FROM cluster_nodes
 		}
 		out = append(out, n)
 	}
+	if rows.Err() == nil && p.o.ObserveMembers != nil {
+		p.o.ObserveMembers(out)
+	}
 	return out, rows.Err()
+}
+
+// ownOutage is how long this node itself couldn't write its heartbeat, now or
+// until a moment ago. When the database returns, every peer's row is as old as
+// the outage until that peer has written again. Its age says nothing about the
+// peer then, and taking it for dead would cut off what runs there.
+func (p *Postgres) ownOutage(at time.Time) time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.joined || p.beatReceipt.IsZero() {
+		return 0
+	}
+	if gap := at.Sub(p.beatReceipt); gap > 2*p.o.HeartbeatInterval {
+		return gap
+	}
+	if at.Before(p.silentUntil) {
+		return p.silentFor
+	}
+	return 0
 }
 
 // RemoveOfflineNode atomically deletes a cluster_nodes row when its last

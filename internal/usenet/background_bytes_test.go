@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -76,5 +78,37 @@ func TestBackgroundHeaderProbeRefundsUnusedBytes(t *testing.T) {
 		if used <= 0 || used >= 256<<10 {
 			t.Fatalf("invalid header charged %d bytes, want only the short reply", used)
 		}
+	}
+}
+
+func TestMismatchedBodyChargesReceivedBytes(t *testing.T) {
+	_, body, _ := strings.Cut(pipelineReply(t, "payload"), "\r\n")
+	reply := "222 0 <other@test>\r\n" + body
+	for _, mode := range []string{"probe", "metered", "pipeline"} {
+		t.Run(mode, func(t *testing.T) {
+			var active atomic.Int32
+			f := newFetcher(t, []config.UsenetProvider{stallTestProvider("p", false)}, Options{
+				DialContext: stallTestDial(&active, func(string) string { return reply }), Retries: -1,
+			})
+			var used atomic.Int64
+			ctx := core.WithBackgroundBudget(t.Context(), func(_ context.Context, resource, _ string, n int64) error {
+				if resource == "bytes" {
+					used.Add(n)
+				}
+				return nil
+			})
+			var err error
+			if mode == "pipeline" {
+				_, err = f.Body(ctx, "asked@test", nil, core.PriorityPrefetch)
+			} else {
+				if mode == "metered" {
+					ctx = core.WithMeteredUsenetBody(ctx)
+				}
+				err = f.CheckBody(ctx, "asked@test", nil, core.PriorityPrefetch)
+			}
+			if err == nil || used.Load() != int64(len(reply)) {
+				t.Fatalf("rejected BODY: %v, charged %d bytes, want %d", err, used.Load(), len(reply))
+			}
+		})
 	}
 }

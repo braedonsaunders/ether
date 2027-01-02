@@ -15,6 +15,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -221,20 +222,18 @@ func (s *Service) sourceAccountHealthy(sourceID string, entry authEntry, now tim
 		src := entry.pool
 		candidates := append([]ProviderLogin{{ID: "primary", Account: src.Account}}, src.Logins...)
 		p := &s.loginPool
+		p.know(sourceID, entry)
 		p.mu.Lock()
 		var earliestRetry time.Time
 		usable := false
 		for _, cand := range candidates {
-			if cand.Error != "" {
-				continue
-			}
 			if until := p.failed[sourceID+"\x00"+cand.ID]; now.Before(until) {
 				if earliestRetry.IsZero() || until.Before(earliestRetry) {
 					earliestRetry = until
 				}
 				continue
 			}
-			if !accountUsableAt(cand.Account, now) {
+			if !accountUsableAt(p.newestLocked(sourceID+"\x00"+cand.ID, cand.Account), now) {
 				continue
 			}
 			usable = true
@@ -744,7 +743,7 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 		}
 		out = append(out, WatchGuideEntry{
 			ChannelID:     c.ID,
-			ChannelName:   c.Name,
+			ChannelName:   c.displayName(),
 			ChannelNumber: c.Number,
 			ChannelLogo:   c.Logo,
 			TvgName:       c.TvgName,
@@ -824,6 +823,29 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 			return nil, "", err
 		}
 	}
+	// A search finds only the programmes that name the game. Where one has ended, what the
+	// channel shows now decides whether the game can still be running there.
+	onNow := make(map[guideKey][]Channel)
+	for _, dp := range discoveredProgs {
+		c, ok := allowedChannels[dp.channelID]
+		if _, targeted := coveredWindows[dp.channelID]; !ok || targeted || c.GuideID == "" || dp.prog.End.After(now) || !q.Until.After(now) {
+			continue
+		}
+		if gk := (guideKey{source: guideSource(c), guide: c.GuideID}); !slices.ContainsFunc(onNow[gk], func(o Channel) bool { return o.ID == c.ID }) {
+			onNow[gk] = append(onNow[gk], c)
+		}
+	}
+	current, err := s.programmesForKeys(ctx, onNow, now, now.Add(time.Millisecond), false)
+	if err != nil {
+		return nil, "", err
+	}
+	for gk, ps := range current {
+		for _, p := range ps {
+			for _, c := range onNow[gk] {
+				discoveredProgs = append(discoveredProgs, rawChanProg{channelID: c.ID, prog: p})
+			}
+		}
+	}
 	// Candidate programme links need local visibility facts only. Load them
 	// once by key before enforcing policy, including candidates found via FTS.
 	var keys []core.RatingKey
@@ -867,7 +889,7 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 		}
 		out = append(out, WatchGuideEntry{
 			ChannelID:     c.ID,
-			ChannelName:   c.Name,
+			ChannelName:   c.displayName(),
 			ChannelNumber: c.Number,
 			ChannelLogo:   c.Logo,
 			TvgName:       c.TvgName,
@@ -981,20 +1003,7 @@ func (s *Service) watchChannelIDs(ctx context.Context, query, terms string, limi
 }
 
 func (s *Service) collectWatchChannelIDs(ctx context.Context, query string, args ...any) ([]string, error) {
-	rows, err := s.o.DB.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+	return rowset.Values[string](s.o.DB.QueryContext(ctx, query, args...))
 }
 
 func (s *Service) searchWatchChannelsByPhrase(ctx, fallbackCtx context.Context, pg, searchReady bool, phrase []string, limit int) ([]string, error) {
@@ -1255,7 +1264,7 @@ func (s *Service) CurrentProgrammeForWatch(ctx context.Context, u *core.User, ch
 		// link it to an unambiguously matching live event.
 		entry := &WatchGuideEntry{
 			ChannelID:     c.ID,
-			ChannelName:   c.Name,
+			ChannelName:   c.displayName(),
 			ChannelNumber: c.Number,
 			ChannelLogo:   c.Logo,
 			TvgName:       c.TvgName,
@@ -1267,7 +1276,7 @@ func (s *Service) CurrentProgrammeForWatch(ctx context.Context, u *core.User, ch
 			WatchedAt:     recentWatched[c.ID],
 			Live:          true,
 		}
-		progKey := fmt.Sprintf("%s|channel-only|%s|%s|%s", c.ID, c.Name, c.TvgName, c.Group)
+		progKey := fmt.Sprintf("%s|channel-only|%s|%s|%s", c.ID, rawChannel(c).Name, c.TvgName, c.Group)
 		return entry, progKey, nil
 	}
 	if !s.allowedProgramme(ctx, u, c, &p) {
@@ -1275,7 +1284,7 @@ func (s *Service) CurrentProgrammeForWatch(ctx context.Context, u *core.User, ch
 	}
 	entry := &WatchGuideEntry{
 		ChannelID:     c.ID,
-		ChannelName:   c.Name,
+		ChannelName:   c.displayName(),
 		ChannelNumber: c.Number,
 		ChannelLogo:   c.Logo,
 		TvgName:       c.TvgName,

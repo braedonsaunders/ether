@@ -1,6 +1,10 @@
 package selection
 
-import "github.com/braedonsaunders/ether/internal/core"
+import (
+	"slices"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
 
 // EffectiveLocale returns the canonical viewer locale, falling back to the
 // server's default catalog language and finally "en".
@@ -33,8 +37,9 @@ func MatchesViewerLocale(viewerLocale, candidateLang string) bool {
 // viewer's language from TMDB language-tagged backdrops and connected provider
 // landscape thumbs (such as fanart.tv moviethumb/tvthumb).
 //
-// Textless backdrops (ISO639 == "") are never treated as titled artwork so Wide
-// and Hero cards fall back to server-composited backdrop + logo instead.
+// A backdrop or thumb without a language (ISO639 == "") is textless: it is
+// never treated as titled artwork, so Wide and Hero cards fall back to the
+// server-composited backdrop + logo instead.
 func PickTitledLandscape(viewerLocale string, images *core.ArtworkImages, validPath func(string) bool) (path, lang string) {
 	if images == nil {
 		return "", ""
@@ -45,43 +50,15 @@ func PickTitledLandscape(viewerLocale string, images *core.ArtworkImages, validP
 	}
 
 	var best core.ArtworkImageFile
-	bestRank := 0 // 2 = viewer-language-tagged backdrop/thumb, 1 = untagged provider thumb
-
-	consider := func(f core.ArtworkImageFile, rank int) {
-		if f.FilePath == "" {
-			return
-		}
-		if validPath != nil && !validPath(f.FilePath) {
-			return
-		}
-		if f.Width > 0 && f.Height > 0 && f.Width <= f.Height {
-			return
-		}
-		if best.FilePath == "" ||
-			rank > bestRank ||
-			(rank == bestRank && (f.VoteAvg > best.VoteAvg || (f.VoteAvg == best.VoteAvg && f.Width > best.Width))) {
-			best = f
-			bestRank = rank
-		}
-	}
-
-	for _, f := range images.Backdrops {
-		if MatchesViewerLocale(want, f.ISO639) {
-			consider(f, 2)
-		}
-	}
-	for _, f := range images.Thumbs {
-		if f.ISO639 == "" {
-			consider(f, 1)
+	for _, f := range slices.Concat(images.Backdrops, images.Thumbs) {
+		if f.FilePath == "" || !MatchesViewerLocale(want, f.ISO639) ||
+			validPath != nil && !validPath(f.FilePath) ||
+			f.Width > 0 && f.Height > 0 && f.Width <= f.Height {
 			continue
 		}
-		if MatchesViewerLocale(want, f.ISO639) {
-			consider(f, 2)
+		if best.FilePath == "" || f.VoteAvg > best.VoteAvg || f.VoteAvg == best.VoteAvg && f.Width > best.Width {
+			best = f
 		}
-	}
-
-	if best.FilePath == "" {
-		return "", ""
 	}
 	return best.FilePath, best.ISO639
 }

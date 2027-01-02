@@ -184,6 +184,8 @@ func (i *instance) appearanceEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	sendReminders, closeReminders := i.listenReminders(r, v.ID)
+	defer closeReminders()
 	var previous string
 	var base, c *appearanceEntry
 	skin := v.DefaultVelaSkinID
@@ -208,6 +210,9 @@ func (i *instance) appearanceEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			flush.Flush()
+		}
+		if sendReminders != nil && sendReminders(w, flush) != nil {
+			return
 		}
 		count++
 		select {

@@ -966,7 +966,16 @@ func TestDatabaseMoveOnlineResumesAfterRestart(t *testing.T) {
 	w := newTableWriter(t, a.db)
 	w.seed(t, 30)
 	h.startMove()
-	<-stopped
+	for copying := true; copying; {
+		select {
+		case <-stopped:
+			copying = false
+		case <-time.After(50 * time.Millisecond):
+			if info := h.info(); info.Move.State != "running" {
+				t.Fatalf("the move ended before it copied: %+v", info.Move)
+			}
+		}
+	}
 	h.stop()
 	raw, err := os.ReadFile(filepath.Join(h.dir, databaseMoveFile))
 	if err != nil {

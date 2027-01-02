@@ -207,3 +207,35 @@ func finishZIP(t *testing.T, now time.Time, client, sess1, sess2 string, records
 	}
 	return all.String(), listed
 }
+
+func TestLivePathSupportZIP(t *testing.T) {
+	now := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+	var records []LogRecord
+	for _, fields := range []string{
+		"video_codec=hevc audio_codec=aac video_copy=true audio_copy=false container=fmp4 source_audio_codec=ac3 source_video_codec=hevc source_width=1920 source_height=1080 source_fps=29.97 source_bit_depth=10 source_interlaced=true probe_elapsed=51ms",
+		"video_codec=h264 audio_codec=aac video_copy=false audio_copy=false container=mpegts source_video_codec=mpeg2video source_interlaced=false",
+		"analyzed=false audio_copy=true video_codec=privateMovie audio_codec=privateLogin container=privateHost source_video_codec=privateURL source_audio_codec=privateName source_fps=NaN source_width=-1 source_height=0 source_interlaced=no video_copy=privateHeader",
+	} {
+		r, _ := ParseLogLine(`level=INFO msg="live playback path selected" client=dev source=privateFeed user=privateUser peer=privateIP channel=privateChannel reason=privateError headers=privateHeaders kind=privateKind status=privateStatus ` + fields)
+		r.Time = now
+		records = append(records, r)
+	}
+	zip, _ := finishZIP(t, now, "dev", "first", "second", records, [3]bool{true, true, true})
+	if strings.Contains(zip, "private") {
+		t.Error("ZIP includes a private field from a Live TV decision")
+	}
+	for _, want := range []string{
+		`"video_codec":"hevc"`, `"audio_codec":"aac"`, `"container":"fmp4"`, `"video_copy":"true"`, `"audio_copy":"false"`,
+		`"source_video_codec":"hevc"`, `"source_audio_codec":"ac3"`, `"source_width":"1920"`, `"source_height":"1080"`, `"source_fps":"29.97"`, `"source_bit_depth":"10"`, `"source_interlaced":"true"`, `"probe_elapsed":"51ms"`,
+		`"video_codec":"h264"`, `"container":"mpegts"`, `"source_video_codec":"mpeg2video"`, `"video_copy":"false"`, `"source_interlaced":"false"`, `"audio_copy":"true"`,
+	} {
+		if !strings.Contains(zip, want) {
+			t.Errorf("ZIP lacks %s", want)
+		}
+	}
+	for _, invalid := range []string{`"source_fps":"NaN"`, `"source_width":"-1"`, `"source_height":"0"`, `"source_interlaced":"no"`} {
+		if strings.Contains(zip, invalid) {
+			t.Errorf("ZIP kept %s", invalid)
+		}
+	}
+}

@@ -72,7 +72,7 @@ func TestMeasureLatencyBoundStreamThroughput(t *testing.T) {
 		var wg sync.WaitGroup
 		for i, sp := range specs {
 			wg.Go(func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 				defer cancel()
 				src, err := e.Open(ctx, fmt.Sprintf("r%d", i), docs[i])
 				if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
+	"github.com/braedonsaunders/ether/internal/problems"
 	"github.com/braedonsaunders/ether/internal/safety"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/stats"
@@ -292,6 +294,54 @@ func (f *fakeCluster) AllNodes(context.Context) ([]cluster.Node, error) {
 func (f *fakeCluster) Start(context.Context) error { return nil }
 func (f *fakeCluster) Close() error                { return nil }
 
+func TestFirstMembershipPollRecoversLiveServers(t *testing.T) {
+	ctx := t.Context()
+	a, rec := newSystemEventsTestApp(t)
+	a.db = store.OpenTest(t)
+	a.log = slog.Default()
+	self := cluster.Node{ID: "a", Name: "First", Live: true, Leader: true}
+	peer := cluster.Node{ID: "b", Name: "Second", Live: true}
+	missing := cluster.Node{ID: "c", Name: "Third"}
+	all := []cluster.Node{self, peer, missing}
+	a.cluster = &fakeCluster{self: self, nodes: []cluster.Node{self, peer}, all: all}
+
+	// Losses persisted by the previous process survive a full cluster restart.
+	previous := problems.New(problems.Options{DB: a.db})
+	for _, node := range all {
+		ev, err := events.NewEnvelope(events.EventClusterNodeLost, events.ClusterNodeLostPayload{
+			NodeID: node.ID, NodeName: node.Name,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev.OccurredAt = time.Now().Add(-time.Minute)
+		previous.HandleEvent(ctx, ev)
+	}
+	svc := a.problemsService()
+	open, err := svc.List(ctx, problems.Query{Type: problems.TypeNodeLost})
+	if err != nil || len(open.Items) != len(all) {
+		t.Fatalf("before first poll: got %d open server losses, err %v", len(open.Items), err)
+	}
+
+	a.observeClusterMembership(ctx)
+	for _, item := range open.Items {
+		p, err := svc.Get(ctx, item.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Subject.ID == missing.ID {
+			if p.Status != problems.StatusOpen {
+				t.Errorf("offline server: got %s, want open", p.Status)
+			}
+			continue
+		}
+		if p.Status != problems.StatusResolved || len(p.Timeline) == 0 || p.Timeline[len(p.Timeline)-1].Kind != problems.KindRecovery {
+			t.Errorf("live server %s: want automatic recovery, got %s, timeline %v", p.Subject.ID, p.Status, p.Timeline)
+		}
+	}
+	rec.AssertNone(t, events.EventClusterNodeJoined, 20*time.Millisecond)
+}
+
 func TestSystemEventsClusterSystemAndFlowsDomains(t *testing.T) {
 	a, rec := newSystemEventsTestApp(t)
 	reg := a.EventRegistry()
@@ -307,7 +357,7 @@ func TestSystemEventsClusterSystemAndFlowsDomains(t *testing.T) {
 	a.wireSystemEvents()
 
 	// Seed baseline cluster membership (no spurious join for initial self).
-	a.seedClusterMembership(context.Background())
+	a.observeClusterMembership(context.Background())
 
 	// Node B joins, then disappears.
 	nodeB := cluster.Node{ID: "node-b", Name: "media-2", Version: "0.3.17", Live: true, LastSeen: time.Now().Add(-35 * time.Second)}
@@ -407,7 +457,7 @@ func TestObserveClusterMembershipCoalescesBursts(t *testing.T) {
 	}
 	a.cluster = fc
 	a.wireSystemEvents()
-	a.seedClusterMembership(context.Background())
+	a.observeClusterMembership(context.Background())
 
 	nodeB := cluster.Node{ID: "node-b", Name: "media-2", Version: "0.3.17", Live: true}
 	var inFlight, maxInFlight, totalCalls int32

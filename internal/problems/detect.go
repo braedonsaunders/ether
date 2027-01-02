@@ -11,12 +11,36 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+// RestorePlanRefusals lets the next paid request close a problem from a
+// previous run. A healthy account must not announce a recovery at startup.
+func (s *Service) RestorePlanRefusals(ctx context.Context, accounts *debrid.Service) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+recordColumns+` FROM problems WHERE type=? AND status=?`, TypeProviderAuth, StatusOpen)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		r, err := scanRecord(rows)
+		if err != nil {
+			return err
+		}
+		if planRefused(r) {
+			accounts.RestorePlanRefusal(r.Subject.ID, r.Facts["kind"], r.LastSeen)
+		}
+	}
+	return rows.Err()
+}
 
 // Start loads mutes, records a crash left by the previous run, subscribes to
 // the event bus and starts the housekeeping loop. It does no slow work on
@@ -216,10 +240,15 @@ func (s *Service) Report(ctx context.Context, o Occurrence) {
 		return
 	}
 	s.recordMu.Lock()
-	opened, reopened, r, seq, err := s.record(ctx, o)
-	for try := 0; try < 3 && uniqueViolation(err) && ctx.Err() == nil; try++ {
+	var (
+		opened, reopened bool
+		r                *record
+		seq              int64
+	)
+	err := again(ctx, func() (err error) {
 		opened, reopened, r, seq, err = s.record(ctx, o)
-	}
+		return err
+	})
 	if err == nil {
 		s.noteRecoverable(r)
 	}
@@ -281,6 +310,10 @@ func (s *Service) recordInTx(ctx context.Context, tx *sql.Tx, o Occurrence, stat
 			prior = nil
 		}
 	}
+	ref, err := nextRef(ctx, tx)
+	if err != nil {
+		return false, false, nil, 0, err
+	}
 	r, err = s.openSubjectProblem(ctx, tx, o)
 	if err != nil {
 		return false, false, nil, 0, err
@@ -319,7 +352,7 @@ func (s *Service) recordInTx(ctx context.Context, tx *sql.Tx, o Occurrence, stat
 	switch {
 	case decision.create:
 		opened = !decision.history
-		r = &record{ID: newID(), Type: o.Type, Subject: o.Subject, Severity: sp.severity, Status: StatusOpen,
+		r = &record{ID: newID(), Ref: ref, Type: o.Type, Subject: o.Subject, Severity: sp.severity, Status: StatusOpen,
 			FirstSeen: o.At, LastSeen: o.At, Facts: map[string]string{}}
 		r.Occurrences = decision.credit
 		if len(o.logLines) > 0 {
@@ -519,6 +552,12 @@ func (s *Service) Recover(ctx context.Context, typ, subjectID, text string) {
 	s.recover(ctx, Recovery{Type: typ, SubjectID: subjectID, Text: text}, s.now(), false)
 }
 
+// RecoverLiveNode applies the joined event's recovery to a server already
+// present in the first membership sample.
+func (s *Service) RecoverLiveNode(ctx context.Context, id, name string, observed time.Time) {
+	s.recover(ctx, nodeRecovery(id, name), observed, false)
+}
+
 // RecoverOnPoll lets a repeated recovery signal wait for the next sample if
 // the recorder is busy. Only snapshot kinds make use of this path.
 func (s *Service) RecoverOnPoll(ctx context.Context, typ, subjectID string) {
@@ -544,7 +583,15 @@ func (s *Service) setStatusAt(ctx context.Context, id, status, by, kind, text st
 	return err
 }
 
-func (s *Service) changeStatusAt(ctx context.Context, id, status, by, kind, text string, at time.Time, match func(*record) bool) (*record, error) {
+func (s *Service) changeStatusAt(ctx context.Context, id, status, by, kind, text string, at time.Time, match func(*record) bool) (r *record, err error) {
+	err = again(ctx, func() (err error) {
+		r, err = s.changeStatusOnce(ctx, id, status, by, kind, text, at, match)
+		return err
+	})
+	return r, err
+}
+
+func (s *Service) changeStatusOnce(ctx context.Context, id, status, by, kind, text string, at time.Time, match func(*record) bool) (*record, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -575,7 +622,7 @@ func (s *Service) changeStatusAt(ctx context.Context, id, status, by, kind, text
 			return nil, nil
 		}
 	}
-	if by == "quiet" && (was != StatusOpen || at.Sub(r.LastSeen) < quietFor(r.Type)) {
+	if by == "quiet" && (was != StatusOpen || planRefused(r) || at.Sub(r.LastSeen) < quietFor(r.Type)) {
 		return nil, nil
 	}
 	r.Status, r.ResolvedBy = status, by

@@ -38,10 +38,10 @@ func (s *Service) HomeHubAt(ctx context.Context, u *core.User, at time.Time, lim
 		}
 	}
 	for _, c := range cs {
-		t := core.Title{Key: PreviewChannelKey(c.ID), Type: "clip", Title: c.Name, Summary: "Live channel: " + c.Name, ContentRating: c.Rating}
+		t := core.Title{Key: PreviewChannelKey(c.ID), Type: "clip", Title: c.displayName(), Summary: "Live channel: " + c.displayName(), ContentRating: c.Rating}
 		if p, ok := byChannel[c.ID]; ok {
 			t.Title = p.Item.Title
-			t.Summary = c.Name + " · " + p.Item.Summary
+			t.Summary = c.displayName() + " · " + p.Item.Summary
 			t.ContentRating = p.Item.Rating
 			t.EnforcementRating = p.Item.EnforcementRating
 			t.Runtime = p.End.Sub(p.Start)

@@ -133,6 +133,9 @@ func RasterVariant(ctx context.Context, cache VariantCache, data []byte, content
 			if plan.Smooth {
 				key += "/bicubic"
 			}
+			if plan.turn > 1 {
+				key += fmt.Sprintf("/turn-%d", plan.turn)
+			}
 			if f := plan.Filters; f.active() {
 				key += fmt.Sprintf("/filters/%d/%d/%08x", f.Blur, f.Opacity, f.Background)
 			}
@@ -149,6 +152,7 @@ func RasterVariant(ctx context.Context, cache VariantCache, data []byte, content
 type resolvedRaster struct {
 	RasterTransform
 	autoAlpha bool // choose PNG if the rendered WebP or GIF has transparency
+	turn      int  // what the source notes, see turn.go; Width and Height are after it
 }
 
 func resolveRaster(data []byte, mediaType string, transform RasterTransform) (resolvedRaster, bool, error) {
@@ -158,6 +162,12 @@ func resolveRaster(data []byte, mediaType string, transform RasterTransform) (re
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 {
 		return resolvedRaster{}, false, ErrDimensions
+	}
+	turn := 1
+	if format == "jpeg" {
+		if turn = jpegTurn(data); turn >= 5 {
+			cfg.Width, cfg.Height = cfg.Height, cfg.Width
+		}
 	}
 	if transform.Normalize {
 		mediaType = "image/" + format
@@ -213,7 +223,7 @@ func resolveRaster(data []byte, mediaType string, transform RasterTransform) (re
 		transform.Format = "jpeg"
 		transform.Quality = jpegQuality(transform.Quality)
 	}
-	return resolvedRaster{RasterTransform: transform, autoAlpha: autoAlpha}, false, nil
+	return resolvedRaster{RasterTransform: transform, autoAlpha: autoAlpha, turn: turn}, false, nil
 }
 
 func transformRaster(data []byte, plan resolvedRaster) ([]byte, string, error) {
@@ -222,6 +232,9 @@ func transformRaster(data []byte, plan resolvedRaster) ([]byte, string, error) {
 		return nil, "", err
 	}
 	width, height := plan.Width, plan.Height
+	if plan.turn >= 5 {
+		width, height = height, width
+	}
 	if width > 0 && height > 0 && (width != src.Bounds().Dx() || height != src.Bounds().Dy()) {
 		if plan.Smooth {
 			dst := image.NewNRGBA(image.Rect(0, 0, width, height))
@@ -234,6 +247,7 @@ func transformRaster(data []byte, plan resolvedRaster) ([]byte, string, error) {
 			}
 		}
 	}
+	src = turned(src, plan.turn)
 	if plan.Blur {
 		src, err = Blur(src)
 		if err != nil {

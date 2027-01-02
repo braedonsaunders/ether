@@ -1540,6 +1540,9 @@ export interface NowPlaying {
   key: string;
   title: string;
   isLive: boolean;
+  mediaClass?: string;
+  pluginItem?: boolean;
+  pluginName?: string;
   channelId: string;
   channelName: string;
   channelNumber: string;
@@ -1695,6 +1698,11 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
     else if (size > 0 && bufferedBytes > 0)
       buffered = Math.min(1, (progress ?? 0) + bufferedBytes / size);
     const userId = num(pick(s, "UserID", "userId"));
+    const protocol = str(pick(client, "protocol", "Protocol")) || "plex";
+    const pluginName = str(s.pluginName);
+    const product = str(pick(client, "product"));
+    const device = str(pick(client, "deviceName", "device"));
+    const pluginID = protocol.startsWith("plugin:") ? protocol.slice(7) : "";
     const platform = str(pick(client, "platform", "Platform"));
     const liveness = str(pick(s, "liveness", "Liveness"));
     const viewerState = str(pick(s, "viewerState", "ViewerState"));
@@ -1721,11 +1729,15 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
     return {
       node: str(s.node),
       processor: isPlainObject(s.encoder) ? str(s.encoder.processor) : undefined,
-      protocol: str(pick(client, "protocol", "Protocol")) || "plex",
+      protocol,
       id: str(pick(s, "ID", "id")),
       key: String(pick(s, "Key", "key") ?? ""),
       title: str(pick(s, "TitleName", "titleName", "title")) || t("Untitled"),
       isLive: liveChannel !== null,
+      mediaClass: str(s.mediaClass),
+      // An adapter app can also play ordinary catalogue titles.
+      pluginItem: s.pluginItem === true,
+      pluginName,
       channelId: liveChannel ? str(pick(liveChannel, "id", "ID")).trim() : "",
       channelName: liveChannel ? str(pick(liveChannel, "name", "Name")).trim() : "",
       channelNumber: liveChannel ? str(pick(liveChannel, "number", "Number")).trim() : "",
@@ -1734,10 +1746,12 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
       ...(userId ? { userId } : {}),
       user: str(pick(s, "Username", "username")) || t("Someone"),
       device:
-        str(pick(client, "deviceName", "device")) ||
-        str(pick(client, "product")) ||
+        ((device === pluginID || device === protocol) && pluginName) ||
+        device ||
+        pluginName ||
+        product ||
         t("Unknown device"),
-      product: str(pick(client, "product")),
+      product: pluginName || product,
       ...(platform ? { platform } : {}),
       decision: str(pick(s, "Decision", "decision")),
       decisionReason: str(pick(s, "decisionReason", "DecisionReason")),

@@ -2,13 +2,87 @@ package identity_test
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestSilentRevocationsForgetPieces(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	if _, err := db.Exec(`INSERT INTO auth_users(id,plex_id,created_at,updated_at) VALUES(1,1,0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	now := func() time.Time { return time.Unix(20000, 0) }
+	g, err := identity.NewGrants(db, members{db}, time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.ViewerTimes().Close(ctx)
+	g.SetOnRevoked(func(id int64, kind, reason string) {
+		t.Errorf("unexpected revocation event for %d, %s, %s", id, kind, reason)
+	})
+	for _, path := range []string{"surface", "refresh replay"} {
+		t.Run(path, func(t *testing.T) {
+			device := core.Device{ID: path}
+			access, err := g.Issue(ctx, 1, nil, "vela", device)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var used string
+			if path == "refresh replay" {
+				used, err = g.IssueRefresh(ctx, "vela", access, device)
+				if err != nil {
+					t.Fatal(err)
+				}
+				access, _, err = g.Refresh(ctx, "vela", used, device)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			ref, _, err := g.GrantReference(ctx, "vela", access)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var play mediacheck.Play
+			g.OnForget = func(id int64) {
+				if id == 1 {
+					play.Forget()
+				}
+			}
+			read := func(down bool, want int) {
+				t.Helper()
+				k := mediacheck.Keeper{Down: func() bool { return down }, Now: now, Window: 45 * time.Second}
+				w := httptest.NewRecorder()
+				k.Serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if _, err := g.Resolve(r.Context(), "vela", access); err != nil {
+						t.Fatal(err)
+					}
+					w.WriteHeader(200)
+				}), w, httptest.NewRequest("GET", "/piece", nil), &play, access, false)
+				if w.Code != want {
+					t.Fatalf("piece got %d, want %d", w.Code, want)
+				}
+			}
+			read(false, 200)
+			read(true, 200)
+			if used == "" {
+				if ok, err := g.RevokeSurface(ctx, 1, "vela", ref); !ok || err != nil {
+					t.Fatalf("revoke %t, %v", ok, err)
+				}
+			} else if _, _, err := g.Refresh(ctx, "vela", used, device); !errors.Is(err, core.ErrUnauthorized) {
+				t.Fatal(err)
+			}
+			read(true, 503)
+		})
+	}
+}
 
 // Kept pages hang on the revocations. A new sign-in and a renewal leave them
 // standing, everything that takes a sign-in away does not.

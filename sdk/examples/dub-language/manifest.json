@@ -14,7 +14,7 @@
     "icon": "assets/icon.svg",
     "runtime": {
       "kind": "hosted",
-      "entry": "dist/plugin.js"
+      "entry": "plugin.ts"
     },
     "permissions": {
       "catalog": "none"

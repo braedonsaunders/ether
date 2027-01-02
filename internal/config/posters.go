@@ -1,7 +1,9 @@
 package config
 
 import (
+	"cmp"
 	"errors"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -82,6 +84,9 @@ func (p Posters) Selected() Posters {
 	if a == nil || !a.Enabled {
 		return Posters{Generation: p.Generation}
 	}
+	if p.Source == "postersplus" {
+		*a = a.WithPostersPlusLink()
+	}
 	return Posters{Generation: p.Generation, Enabled: true, Source: p.Source, BaseURL: a.BaseURL, APIKey: a.APIKey, URLTemplate: a.URLTemplate, Profile: a.Profile}
 }
 func PostersEqual(a, b Posters) bool {
@@ -90,6 +95,72 @@ func PostersEqual(a, b Posters) bool {
 	}
 	a.Order, b.Order = nil, nil
 	return reflect.DeepEqual(a, b)
+}
+
+// PosterFieldError is what is wrong with one field, named by its path below posters.
+type PosterFieldError struct{ Field, Message string }
+
+func (e *PosterFieldError) Error() string { return e.Message }
+
+// The console has these texts in every language (translateConfigMessage).
+const (
+	posterAddressMissing = "is required for this service"
+	posterAddressWrong   = "Enter a web address that starts with http:// or https://."
+)
+
+// posterAddress names the plain fault of an address in field: none, or not a web address.
+func posterAddress(field, address string) error {
+	if address == "" {
+		return &PosterFieldError{field, posterAddressMissing}
+	}
+	if u, err := url.Parse(address); err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "" {
+		return &PosterFieldError{field, posterAddressWrong}
+	}
+	return nil
+}
+
+// posterTokens are the placeholders of a poster template. One with a question mark
+// may stay empty. {id} is the title's IMDb id, or tmdb: and its TMDB id. {shape} is
+// always a poster.
+var posterTokens = regexp.MustCompile(`\{(imdb_id|tmdb_id|id|type|shape|api_key)\??\}`)
+
+var posterUnknown = regexp.MustCompile(`\{[^{}]{1,40}\}`)
+
+// FillPosterTemplate puts a title's values into a template. A parameter whose
+// optional value is empty is left out. False means that the title lacks a value the
+// template needs. Path and query are filled one by one, so a value adds no field.
+func FillPosterTemplate(template string, values map[string]string) (string, bool) {
+	ok, some := true, false
+	fill := func(text string, escape func(string) string) (filled string, dropped bool) {
+		filled = posterTokens.ReplaceAllStringFunc(text, func(token string) string {
+			name := strings.TrimSuffix(strings.Trim(token, "{}"), "?")
+			value, id := values[name], name == "id" || strings.HasSuffix(name, "_id")
+			some = some || id && value != ""
+			if value == "" && name != "api_key" {
+				ok = ok && strings.HasSuffix(token, "?}")
+				dropped = true
+			}
+			return escape(value)
+		})
+		return filled, dropped
+	}
+	// A question mark in a path's placeholder does not begin the query.
+	cut := strings.Index(posterTokens.ReplaceAllStringFunc(template, func(token string) string { return strings.Repeat("-", len(token)) }), "?")
+	address, query := template, ""
+	if cut >= 0 {
+		address, query = template[:cut], template[cut+1:]
+	}
+	address, _ = fill(address, url.PathEscape)
+	var kept []string
+	for part := range strings.SplitSeq(query, "&") {
+		if part, dropped := fill(part, url.QueryEscape); part != "" && !dropped {
+			kept = append(kept, part)
+		}
+	}
+	if len(kept) > 0 {
+		address += "?" + strings.Join(kept, "&")
+	}
+	return address, ok && some
 }
 
 func (p Posters) Validate() error {
@@ -118,8 +189,16 @@ func (p Posters) Validate() error {
 		}
 	}
 	if p.Version > 0 {
-		for source, a := range p.Accounts.Entries() {
+		accounts := p.Accounts.Entries()
+		for _, source := range slices.Sorted(maps.Keys(accounts)) {
+			a := accounts[source]
+			if source == "postersplus" {
+				*a = a.WithPostersPlusLink()
+			}
 			if err := (Posters{Enabled: a.Enabled, Source: source, BaseURL: a.BaseURL, APIKey: a.APIKey, URLTemplate: a.URLTemplate, Profile: a.Profile}).Validate(); err != nil {
+				if field := (*PosterFieldError)(nil); errors.As(err, &field) {
+					return &PosterFieldError{"accounts." + source + "." + field.Field, field.Message}
+				}
 				return err
 			}
 		}
@@ -131,7 +210,11 @@ func (p Posters) Validate() error {
 		}
 		return nil
 	}
-	if len(p.URLTemplate) > 8192 || len(p.APIKey) > 2048 || len(p.BaseURL) > 2048 || len(p.Profile) > 256 {
+	addressLimit := 2048
+	if p.Source == "postersplus" {
+		addressLimit = postersPlusLinkLimit
+	}
+	if len(p.URLTemplate) > 8192 || len(p.APIKey) > 2048 || len(p.BaseURL) > addressLimit || len(p.Profile) > 256 {
 		return errors.New("poster settings exceed length limit")
 	}
 	if !p.Enabled {
@@ -140,38 +223,48 @@ func (p Posters) Validate() error {
 	switch p.Source {
 	case "rpdb":
 		if p.APIKey == "" {
-			return errors.New("RPDB requires an API key")
+			return &PosterFieldError{"apiKey", "An API key is required."}
 		}
-	case "postersplus", "xrdb":
+	case "postersplus":
+		if err := posterAddress("baseUrl", p.BaseURL); err != nil {
+			return err
+		}
+		if !(PosterAccount{BaseURL: p.BaseURL, APIKey: p.APIKey, URLTemplate: p.URLTemplate}).validPostersPlusLink() {
+			return &PosterFieldError{"baseUrl", "PostersPlus needs the HTTP(S) address of its server or a settings link, without a user name"}
+		}
+	case "xrdb":
+		if err := posterAddress("baseUrl", p.BaseURL); err != nil {
+			return err
+		}
 		u, e := url.Parse(p.BaseURL)
 		if e != nil || !posterURL(u) || u.RawQuery != "" || strings.ContainsAny(p.BaseURL, "{}") {
-			return errors.New("poster provider requires an HTTP(S) base URL without credentials or query")
+			return &PosterFieldError{"baseUrl", "poster provider requires an HTTP(S) base URL without credentials or query"}
 		}
 	case "betterposters", "custom":
 		template := p.URLTemplate
 		if template == "" && p.Source == "betterposters" {
 			return nil
 		}
-		u, e := url.Parse(template)
+		if err := posterAddress("urlTemplate", template); err != nil {
+			return err
+		}
+		u, e := url.Parse(posterTokens.ReplaceAllString(template, "{$1}"))
 		if e != nil || !posterURL(u) || strings.ContainsAny(u.Host, "{}") {
-			return errors.New("poster template requires a fixed HTTP(S) host without user information")
+			return &PosterFieldError{"urlTemplate", "poster template requires a fixed HTTP(S) host without user information"}
 		}
 		if p.Source == "betterposters" && (u.Scheme != "https" || u.Host != "btttr.cc") {
-			return errors.New("BetterPosters templates must use https://btttr.cc")
+			return &PosterFieldError{"urlTemplate", "BetterPosters links start with https://btttr.cc."}
 		}
-		hasID := false
-		for _, key := range []string{"imdb_id", "tmdb_id", "type", "api_key"} {
-			token := "{" + key + "}"
-			if strings.Contains(template, token) && strings.HasSuffix(key, "_id") {
-				hasID = true
-			}
-			template = strings.ReplaceAll(template, token, "")
+		used := map[string]bool{}
+		for _, token := range posterTokens.FindAllStringSubmatch(template, -1) {
+			used[token[1]] = true
 		}
-		if !hasID || strings.ContainsAny(template, "{}") {
-			return errors.New("use {imdb_id}, or {tmdb_id} with {type}; optional {api_key}")
+		if !used["imdb_id"] && !used["id"] && !used["tmdb_id"] || used["tmdb_id"] && !used["type"] {
+			return &PosterFieldError{"urlTemplate", "The link needs {imdb_id}, or {tmdb_id} and {type}, so each title gets its own poster."}
 		}
-		if strings.Contains(p.URLTemplate, "{tmdb_id}") && !strings.Contains(p.URLTemplate, "{type}") {
-			return errors.New("TMDB templates require {type} to distinguish movie and TV IDs")
+		if rest := posterTokens.ReplaceAllString(template, ""); strings.ContainsAny(rest, "{}") {
+			unknown := cmp.Or(posterUnknown.FindString(rest), "{")
+			return &PosterFieldError{"urlTemplate", "Ether can't fill in " + unknown + "."}
 		}
 	default:
 		return errors.New("choose a supported poster source")

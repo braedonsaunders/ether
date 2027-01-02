@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -48,8 +49,39 @@ func EnableStatelessLazyLinks(issuer frontend.LazyStreams, key []byte) error {
 	if err := EnableLazyDirectTickets(issuer, key); err != nil {
 		return err
 	}
-	issuer.(*lazyStreams).statelessLinks = true
+	s := issuer.(*lazyStreams)
+	s.statelessLinks = true
+	s.ttl = statelessLinkTTL
 	return nil
+}
+
+// statelessLinkTTL is how long a stateless link may start a playback: a long
+// film with its pauses, also after Ether or the app was started again.
+const statelessLinkTTL = 24 * time.Hour
+
+// linkOver reports that a link's own end has come. No row carries a later end
+// for a stateless link, so that end only limits a start (mayOutliveLink).
+// A channel list and an Xtream login are kept by the app and opened for as
+// long as their credential lives. Every request asks for that credential, so
+// their links have no end of their own, also those issued with one.
+func (s *lazyStreams) linkOver(expires int64) bool {
+	if s.statelessLinks && (s.protocol == "m3u" || s.protocol == "xtream") {
+		return false
+	}
+	return expires <= s.broker.deps.Now().UnixMilli()
+}
+
+// mayOutliveLink reports a playback that runs under a stateless link. It goes
+// on past the link's end; every request still asks for the credential, the
+// viewer and their limits.
+func (s *lazyStreams) mayOutliveLink(binding string) bool {
+	if !s.statelessLinks {
+		return false
+	}
+	s.broker.mu.Lock()
+	defer s.broker.mu.Unlock()
+	id := s.broker.lazySessions[binding].id
+	return id != "" && s.broker.sessions[id] != nil
 }
 
 const lazyDirectPrefix = "lt1_"

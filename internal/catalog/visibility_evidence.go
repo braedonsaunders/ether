@@ -41,6 +41,7 @@ func (c *Catalog) visibilityEvidence(ctx context.Context, key core.RatingKey) (t
 // checks for these candidates and their parents. The policy still evaluates
 // each title's supplied metadata, including its rating and inherited rules.
 func (c *Catalog) PrepareVisibilityEvidence(ctx context.Context, viewer *core.User, titles []core.Title) context.Context {
+	ctx = c.judgeTogether(ctx, titles)
 	id := core.CatalogViewerID(core.WithCatalogViewer(ctx, viewer))
 	strict := c.strictViewer(id, userRestricted(viewer))
 	digital := c.config().ReleaseMode == config.ModeDigital

@@ -104,6 +104,7 @@ type Movie struct {
 	VoteAverage      float64 `json:"vote_average"`
 	VoteCount        int     `json:"vote_count"`
 	Adult            bool    `json:"adult"`
+	Softcore         *bool   `json:"softcore"`
 	// Video marks a video release (a recorded concert, a compilation)
 	// rather than a feature. /discover leaves them out unless asked.
 	Video     bool   `json:"video"`
@@ -121,7 +122,34 @@ type ReleaseDates struct {
 		ISO3166     string             `json:"iso_3166_1"`
 		ReleaseDate []ReleaseDateEntry `json:"release_dates"`
 	} `json:"results"`
+	// Listed tells that a watch provider of any country has the film to stream or
+	// rent. It is asked with the movie's details.
+	Listed bool `json:"-"`
 }
+
+// WatchProviders is /movie/{id}/watch/providers, without what can only be bought:
+// that can be an order for a film that is still in cinemas.
+type WatchProviders struct {
+	Results map[string]struct {
+		Stream []struct{} `json:"flatrate"`
+		Free   []struct{} `json:"free"`
+		Ads    []struct{} `json:"ads"`
+		Rent   []struct{} `json:"rent"`
+	} `json:"results"`
+}
+
+func (w *WatchProviders) listed() bool {
+	if w == nil {
+		return false
+	}
+	for _, country := range w.Results {
+		if len(country.Stream)+len(country.Free)+len(country.Ads)+len(country.Rent) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 type CollectionRef struct {
 	ID           int64  `json:"id"`
 	Name         string `json:"name"`
@@ -183,6 +211,8 @@ type MovieDetails struct {
 	AlternativeTitles *AltTitles     `json:"alternative_titles"`
 	Similar           *Paged[Movie]  `json:"similar"`
 	Recommendations   *Paged[Movie]  `json:"recommendations"`
+
+	WatchProviders *WatchProviders `json:"watch/providers"`
 }
 
 // TVShow is a list/search/discover TV item.
@@ -202,6 +232,7 @@ type TVShow struct {
 	VoteAverage      float64  `json:"vote_average"`
 	VoteCount        int      `json:"vote_count"`
 	Adult            bool     `json:"adult"`
+	Softcore         *bool    `json:"softcore"`
 	MediaType        string   `json:"media_type"`
 }
 
@@ -304,6 +335,7 @@ type CollectionDetails struct {
 type MultiResult struct {
 	ID               int64   `json:"id"`
 	Adult            bool    `json:"adult"`
+	Softcore         *bool   `json:"softcore"`
 	Video            bool    `json:"video"` // see Movie.Video
 	MediaType        string  `json:"media_type"`
 	Title            string  `json:"title"`
@@ -324,12 +356,12 @@ type MultiResult struct {
 }
 
 func (m MultiResult) AsMovie() Movie {
-	return Movie{ID: m.ID, Adult: m.Adult, Video: m.Video, Title: cmp.Or(m.Title, m.Name), OriginalTitle: cmp.Or(m.OriginalTitle, m.OriginalName),
+	return Movie{ID: m.ID, Adult: m.Adult, Softcore: m.Softcore, Video: m.Video, Title: cmp.Or(m.Title, m.Name), OriginalTitle: cmp.Or(m.OriginalTitle, m.OriginalName),
 		Overview: m.Overview, PosterPath: m.PosterPath, BackdropPath: m.BackdropPath, ReleaseDate: m.ReleaseDate,
 		GenreIDs: m.GenreIDs, OriginalLanguage: m.OriginalLanguage, Popularity: m.Popularity, VoteAverage: m.VoteAverage, VoteCount: m.VoteCount, MediaType: m.MediaType}
 }
 func (m MultiResult) AsTV() TVShow {
-	return TVShow{ID: m.ID, Adult: m.Adult, Name: cmp.Or(m.Name, m.Title), OriginalName: cmp.Or(m.OriginalName, m.OriginalTitle),
+	return TVShow{ID: m.ID, Adult: m.Adult, Softcore: m.Softcore, Name: cmp.Or(m.Name, m.Title), OriginalName: cmp.Or(m.OriginalName, m.OriginalTitle),
 		Overview: m.Overview, PosterPath: m.PosterPath, BackdropPath: m.BackdropPath, FirstAirDate: m.FirstAirDate,
 		GenreIDs: m.GenreIDs, OriginalLanguage: m.OriginalLanguage, Popularity: m.Popularity, VoteAverage: m.VoteAverage, VoteCount: m.VoteCount, MediaType: m.MediaType}
 }

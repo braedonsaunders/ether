@@ -70,13 +70,13 @@ func (h *leaseHarness) access() frontend.SessionAccess {
 }
 func waitLease(t *testing.T, cond func() bool) {
 	t.Helper()
-	deadline := time.After(time.Second)
+	deadline := time.After(mustCome)
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for !cond() {
 		select {
 		case <-deadline:
-			t.Fatal("lease did not drain within one second")
+			t.Fatal("lease did not drain")
 		case <-ticker.C:
 		}
 	}

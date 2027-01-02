@@ -585,6 +585,41 @@ function buildVignetteLayer(
   };
 }
 
+function artworkLayer(
+  kind: BuiltinLayerId,
+  name: string,
+  placement: ObjectPlacement | undefined,
+  drawing: Pick<CanvasLayer, "naturalX" | "naturalY" | "naturalWidth" | "naturalHeight"> & {
+    vw: number;
+    vh: number;
+    innerSvg: string;
+  },
+): RenderedLayer {
+  const { vw, vh, innerSvg, naturalX, naturalY, naturalWidth, naturalHeight } = drawing;
+  const box = applyPlacement(naturalX, naturalY, naturalWidth, naturalHeight, placement);
+  const standalone = `<svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}" viewBox="0 0 ${vw} ${vh}"><g opacity="${box.opacity}">${innerSvg}</g></svg>`;
+  return {
+    viewBoxW: vw,
+    viewBoxH: vh,
+    innerSvg,
+    opacity: box.opacity,
+    layer: {
+      id: kind,
+      kind,
+      name,
+      src: svgData(standalone),
+      x: box.x,
+      y: box.y,
+      width: box.width,
+      height: box.height,
+      naturalX,
+      naturalY,
+      naturalWidth,
+      naturalHeight,
+    },
+  };
+}
+
 function buildLogoLayer(
   s: Overlays,
   info: ResolvedTitleInfo,
@@ -661,28 +696,15 @@ function buildLogoLayer(
     <line x1="${ruleX1}" y1="${ruleY}" x2="${ruleX2}" y2="${ruleY}" stroke="${p.glow}" stroke-opacity="0.6" stroke-width="1.6"/>
   `;
 
-  const box = applyPlacement(naturalX, naturalY, naturalWidth, naturalHeight, placement);
-  const standalone = `<svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}" viewBox="0 0 ${vw} ${vh}"><g opacity="${box.opacity}">${innerSvg}</g></svg>`;
-  return {
-    viewBoxW: vw,
-    viewBoxH: vh,
+  return artworkLayer("logo", "Clearlogo", placement, {
+    vw,
+    vh,
     innerSvg,
-    opacity: box.opacity,
-    layer: {
-      id: "logo",
-      kind: "logo",
-      name: "Clearlogo",
-      src: svgData(standalone),
-      x: box.x,
-      y: box.y,
-      width: box.width,
-      height: box.height,
-      naturalX,
-      naturalY,
-      naturalWidth,
-      naturalHeight,
-    },
-  };
+    naturalX,
+    naturalY,
+    naturalWidth,
+    naturalHeight,
+  });
 }
 
 function resolveRibbonLabel(s: Overlays, info: ResolvedTitleInfo): string {
@@ -840,28 +862,15 @@ function buildRibbonLayer(
     `;
   }
 
-  const box = applyPlacement(naturalX, naturalY, naturalWidth, naturalHeight, placement);
-  const standalone = `<svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}" viewBox="0 0 ${vw} ${vh}"><g opacity="${box.opacity}">${innerSvg}</g></svg>`;
-  return {
-    viewBoxW: vw,
-    viewBoxH: vh,
+  return artworkLayer("ribbon", "Ribbon", placement, {
+    vw,
+    vh,
     innerSvg,
-    opacity: box.opacity,
-    layer: {
-      id: "ribbon",
-      kind: "ribbon",
-      name: "Ribbon",
-      src: svgData(standalone),
-      x: box.x,
-      y: box.y,
-      width: box.width,
-      height: box.height,
-      naturalX,
-      naturalY,
-      naturalWidth,
-      naturalHeight,
-    },
-  };
+    naturalX,
+    naturalY,
+    naturalWidth,
+    naturalHeight,
+  });
 }
 
 function chipColor(token: string): { bg: string; border: string; fg: string } {
@@ -1000,28 +1009,15 @@ function buildMarksLayer(
     `;
   }
 
-  const box = applyPlacement(naturalX, naturalY, naturalWidth, naturalHeight, placement);
-  const standalone = `<svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}" viewBox="0 0 ${vw} ${vh}"><g opacity="${box.opacity}">${innerSvg}</g></svg>`;
-  return {
-    viewBoxW: vw,
-    viewBoxH: vh,
+  return artworkLayer("marks", "Quality mark", placement, {
+    vw,
+    vh,
     innerSvg,
-    opacity: box.opacity,
-    layer: {
-      id: "marks",
-      kind: "marks",
-      name: "Quality mark",
-      src: svgData(standalone),
-      x: box.x,
-      y: box.y,
-      width: box.width,
-      height: box.height,
-      naturalX,
-      naturalY,
-      naturalWidth,
-      naturalHeight,
-    },
-  };
+    naturalX,
+    naturalY,
+    naturalWidth,
+    naturalHeight,
+  });
 }
 
 function buildAgeLayer(
@@ -1061,28 +1057,15 @@ function buildAgeLayer(
     `;
   }
 
-  const box = applyPlacement(naturalX, naturalY, naturalWidth, naturalHeight, placement);
-  const standalone = `<svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}" viewBox="0 0 ${vw} ${vh}"><g opacity="${box.opacity}">${innerSvg}</g></svg>`;
-  return {
-    viewBoxW: vw,
-    viewBoxH: vh,
+  return artworkLayer("age", "Age rating", placement, {
+    vw,
+    vh,
     innerSvg,
-    opacity: box.opacity,
-    layer: {
-      id: "age",
-      kind: "age",
-      name: "Age rating",
-      src: svgData(standalone),
-      x: box.x,
-      y: box.y,
-      width: box.width,
-      height: box.height,
-      naturalX,
-      naturalY,
-      naturalWidth,
-      naturalHeight,
-    },
-  };
+    naturalX,
+    naturalY,
+    naturalWidth,
+    naturalHeight,
+  });
 }
 
 function resolveRatingColor(s: Overlays, info: ResolvedTitleInfo): string {
@@ -1296,28 +1279,15 @@ function buildRatingsLayer(
       .join("");
   }
 
-  const box = applyPlacement(naturalX, naturalY, naturalWidth, naturalHeight, placement);
-  const standalone = `<svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}" viewBox="0 0 ${vw} ${vh}"><g opacity="${box.opacity}">${innerSvg}</g></svg>`;
-  return {
-    viewBoxW: vw,
-    viewBoxH: vh,
+  return artworkLayer("ratings", "Ratings & details", placement, {
+    vw,
+    vh,
     innerSvg,
-    opacity: box.opacity,
-    layer: {
-      id: "ratings",
-      kind: "ratings",
-      name: "Ratings & details",
-      src: svgData(standalone),
-      x: box.x,
-      y: box.y,
-      width: box.width,
-      height: box.height,
-      naturalX,
-      naturalY,
-      naturalWidth,
-      naturalHeight,
-    },
-  };
+    naturalX,
+    naturalY,
+    naturalWidth,
+    naturalHeight,
+  });
 }
 
 function buildCustomElementLayer(

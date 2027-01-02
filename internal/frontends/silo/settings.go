@@ -66,7 +66,7 @@ func (i *instance) settingsRoutes() error {
 func (i *instance) settingsOverlayConfig(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	reply(w, http.StatusOK, map[string]any{
@@ -180,7 +180,7 @@ func (d settingDefinition) valid(raw json.RawMessage) bool {
 func (i *instance) settingsCapabilities(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if _, ok := i.host.Preferences.(frontend.VersionedPreferences); !ok {
@@ -251,7 +251,7 @@ func settingsContractDocument() (map[string]any, string) {
 func (i *instance) settingsContract(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	doc, etag := settingsContractDocument()
@@ -587,7 +587,7 @@ func (i *instance) effectiveSetting(r *http.Request, viewer *frontend.Viewer, ke
 func (i *instance) settingValues(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if i.host.Preferences == nil {
@@ -722,7 +722,7 @@ func (i *instance) settingValues(w http.ResponseWriter, r *http.Request) {
 func (i *instance) settingWrite(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if i.host.Preferences == nil {

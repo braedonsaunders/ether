@@ -1191,6 +1191,22 @@ func legacyAudioDecoders(capabilities string) []string {
 	return codecs
 }
 
+// legacyAudioChannels is the most channels the declaration gives codec, or 0.
+func legacyAudioChannels(capabilities, codec string) int {
+	for _, part := range strings.Split(capabilities, ";") {
+		key, value, ok := strings.Cut(part, "=")
+		if !ok || strings.TrimSpace(key) != "audioDecoders" {
+			continue
+		}
+		for _, d := range splitDecoders(value) {
+			if n, err := strconv.Atoi(d.params["channels"]); err == nil && normalizeCodec(d.name) == codec {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
 func plexAndroidTVClient(pr *Request) bool {
 	return pr != nil && plexAndroidTVProduct(pr.Product)
 }

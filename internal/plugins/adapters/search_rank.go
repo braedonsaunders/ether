@@ -13,6 +13,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 )
 
+// pluginSearchLiveRoom is how many live matches a search page allows for when
+// it reads only the best stored ones.
+const pluginSearchLiveRoom = 50
+
 // StoredPluginSearchRanks supplies a stored FTS rank source plus the bounded
 // live matches of a kind whose search does not expand people or containers.
 func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Library, query string, q frontend.ItemQuery,
@@ -58,7 +62,7 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 		NoTotal: true, Query: strings.TrimSpace(query), Policy: policy, LibraryID: rec.LibraryID,
 		ViewerID: core.CatalogViewerID(ctx), Levels: levels, Watched: q.Watched,
 		PersonID: q.Filter.Person, ExcludeKeys: q.Filter.ExcludeKeys,
-		Facets: mapFilterToFacets(rec.Decl, q.Filter), Limit: min(core.SearchProviderLimit, pluginitems.MaxBrowseLimit),
+		Facets: mapFilterToFacets(rec.Decl, q.Filter), AnyGroups: studioGroups(rec.Decl, q.Filter), Limit: min(core.SearchProviderLimit, pluginitems.MaxBrowseLimit),
 	}
 	global := q.SearchView == ""
 	if len(q.Filter.TabRules) > 0 || q.Filter.TabFallback != "" {
@@ -69,6 +73,10 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 		plan.TabPolicy = tab.ForSearch()
 	}
 	rankPolicy := pluginSearchTitleRankPolicy(ctx, rec, lib, q, viewer)
+	if !global && q.NoTotal && !q.CheapTotal && !q.CountOnly && q.Sort == "" && q.StartAt == 0 && q.AdjacentTo == 0 && q.Limit > 0 {
+		// The page reads as many more as it skips and as live matches may take.
+		plan.Best = 2*max(0, q.Offset) + q.Limit + 1 + pluginSearchLiveRoom
+	}
 	rank, ok, err := c.items.StoredSearchRanks(ctx, plan, rankPolicy, q.Resumable, global)
 	if err != nil || !ok {
 		return rank, nil, ok, err
@@ -98,6 +106,11 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 	c.collectPluginSearchOffer(ctx, rec, lib, q, plan)
 	live := c.mergeLiveSearch(ctx, rec, plan, nil)
 	projected, err := c.projectSearchHits(ctx, rec, lib, plan, q, live, 0, nil)
+	if plan.Best > 0 && len(projected) > pluginSearchLiveRoom {
+		// Too many to know that the best stored matches are enough.
+		q.CheapTotal = true
+		return c.StoredPluginSearchRanks(ctx, lib, query, q, viewer)
+	}
 	if err == nil && q.SearchView != "" && q.Sort.IsLastViewed() {
 		err = c.items.LoadTitleHistory(ctx, core.CatalogViewerID(ctx), projected)
 	}
@@ -178,8 +191,7 @@ func pluginSearchTitleRankPolicy(ctx context.Context, rec pluginitems.KindRecord
 			}
 		}
 	}
-	flat := flatAudioQuery(rec.Decl, lib.Present, q)
-	policy.SearchFlatAudio = flat
+	withFlatAlbumSongs(&policy, rec, lib, q)
 	for _, level := range rec.Decl.Levels {
 		title := pluginitems.Project(core.KindItem{Key: core.PluginKey(1), Level: level.Key}, rec.Decl, lib.Present)
 		if title.Type == core.TypeSeason {
@@ -191,15 +203,24 @@ func pluginSearchTitleRankPolicy(ctx context.Context, rec pluginitems.KindRecord
 		if title.MediaClass == core.MediaClassMusic && title.MediaRole == core.MediaRoleTrack {
 			policy.MusicTrackLevels = append(policy.MusicTrackLevels, level.Key)
 		}
-		if flat {
-			incarnation := flatAlbumIncarnation(title)
-			if q.MatchesItemTypes(incarnation) && q.AllowsPluginTypeName(string(incarnation.Type), incarnation.MediaClass) {
-				policy.LevelTypes[title.Type] = append(policy.LevelTypes[title.Type], level.Key)
-				policy.MusicLevels[incarnation.MediaRole] = append(policy.MusicLevels[incarnation.MediaRole], level.Key)
-			}
-		}
 	}
 	return policy
+}
+
+// withFlatAlbumSongs lets policy, made for q, take the albums that are played as one
+// piece where q asks for songs: each stands there once more as its own song.
+func withFlatAlbumSongs(policy *pluginitems.TitleRankPolicy, rec pluginitems.KindRecord, lib core.Library, q frontend.ItemQuery) {
+	if policy.SearchFlatAudio = flatAudioQuery(rec.Decl, lib.Present, q); !policy.SearchFlatAudio {
+		return
+	}
+	for _, level := range rec.Decl.Levels {
+		title := pluginitems.Project(core.KindItem{Key: core.PluginKey(1), Level: level.Key}, rec.Decl, lib.Present)
+		song := flatAlbumIncarnation(title)
+		if q.MatchesItemTypes(song) {
+			policy.LevelTypes[title.Type] = append(policy.LevelTypes[title.Type], level.Key)
+			policy.MusicLevels[song.MediaRole] = append(policy.MusicLevels[song.MediaRole], level.Key)
+		}
+	}
 }
 
 func (c *KindCatalog) StoredSearchTitles(ctx context.Context, q frontend.ItemQuery, keys []core.RatingKey) (map[core.RatingKey]experience.PluginItemView, error) {

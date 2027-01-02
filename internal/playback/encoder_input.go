@@ -28,6 +28,8 @@ type encoderInputScope struct {
 	written                  atomic.Int64
 	pendingWrites            atomic.Int32
 	waitingForData           atomic.Int32
+	reads                    atomic.Pointer[generation] // what the encoder last waited for
+	refusal                  encoderRefusal
 	manager                  *Manager
 	session                  *session
 	source                   *sourceLifetime
@@ -138,7 +140,30 @@ func (s *encoderInputScope) EncoderInputWritten() int64 { return s.written.Load(
 // EncoderInputWaitingForData reports a scoped response waiting for its
 // producer. A concurrent response blocked on writing still has bytes ready.
 func (s *encoderInputScope) EncoderInputWaitingForData() bool {
-	return s.waitingForData.Load() > 0 && s.pendingWrites.Load() == 0
+	return (s.waitingForData.Load() > 0 || s.refusal.waits(time.Now())) && s.pendingWrites.Load() == 0
+}
+
+// EncoderInputRefused reports that the encoder gets nothing because the source's server
+// refuses, or can't be reached, and Ether waits for it, for a limited time.
+func (s *encoderInputScope) EncoderInputRefused() bool {
+	return (s.refusal.waits(time.Now()) || s.waitingForData.Load() > 0 && s.reads.Load().waitsForConnection()) &&
+		s.pendingWrites.Load() == 0
+}
+
+// EncoderInputGone reports that the wait for the source's server has run out: another
+// encoder would get no more, and this one isn't to blame.
+func (s *encoderInputScope) EncoderInputGone() bool {
+	s.refusal.mu.Lock()
+	defer s.refusal.mu.Unlock()
+	return !s.refusal.gone.IsZero()
+}
+
+// EncoderInputGoneSince is EncoderInputGone for an encoder that began at a time: it has
+// been told so itself, and not only one before it.
+func (s *encoderInputScope) EncoderInputGoneSince(began time.Time) bool {
+	s.refusal.mu.Lock()
+	defer s.refusal.mu.Unlock()
+	return !s.refusal.gone.IsZero() && !s.refusal.gone.Before(began)
 }
 
 func (s *encoderInputScope) InputDone() <-chan struct{} { return s.done }
@@ -230,7 +255,7 @@ func (s *encoderInputScope) inputGeneration(input string) (*generation, error) {
 	var wantCluster int64
 	if len(q) == 1 {
 		switch {
-		case len(q["background"]) == 1 && q.Get("background") == "1":
+		case len(q["background"]) == 1 && (q.Get("background") == "1" || q.Get("background") == "text"):
 		case len(q["cluster"]) == 1:
 			raw := q.Get("cluster")
 			c, parseErr := strconv.ParseInt(raw, 10, 64)

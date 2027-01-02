@@ -1778,9 +1778,9 @@ function OverviewFilter({
 }) {
   const root = useRef<HTMLDivElement>(null);
   const [empty, setEmpty] = useState(false);
-  // Cards that do not match render nothing, so the DOM is the truth here.
+  // A filtered card can leave its drawer mounted in the list item.
   useLayoutEffect(() => {
-    const next = !!query.trim() && !root.current?.querySelector("li:not(:empty)");
+    const next = !!query.trim() && !root.current?.querySelector("[data-app-id]");
     if (next !== empty) setEmpty(next);
   });
   return (

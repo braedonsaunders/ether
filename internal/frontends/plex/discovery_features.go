@@ -192,8 +192,10 @@ func (s *Server) decorateDiscoveryMetadata(ctx context.Context, pr *Request, t, 
 		m.Tagline = selected.ReleaseLabel
 	}
 
+	var poster string
 	if selected.PosterVersion != "" {
 		m.Thumb = discoveryArtworkURL(t.Key, "poster", selected.PosterVersion, pr.Language)
+		poster = m.Thumb
 		notePosterRating(ctx, t, m.RatingKey)
 		if t.Type != frontend.TypeEpisode {
 			hasPoster := false
@@ -208,6 +210,9 @@ func (s *Server) decorateDiscoveryMetadata(ctx context.Context, pr *Request, t, 
 			}
 		}
 	}
+	m.WideCardVersion = selected.WideCardVersion
+	m.WideArtVersion = selected.WideArtVersion
+	notePosterAwards(ctx, t, m.RatingKey, poster, selected.WideCardVersion)
 	if selected.BackdropVersion != "" {
 		m.Art = discoveryArtworkURL(t.Key, "backdrop", selected.BackdropVersion, pr.Language)
 		for i := range m.Image {

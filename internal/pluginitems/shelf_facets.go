@@ -23,6 +23,12 @@ func (s *Service) ShelfFacetBuckets(ctx context.Context, lib core.Library, rec K
 	if len(rec.Decl.Levels) > 0 {
 		level = rec.Decl.Levels[0].Key
 	}
+	if own, err := s.own(ctx, rec.LibraryID); err != nil {
+		return nil, err
+	} else if own {
+		buckets, err := s.FacetBuckets(ctx, rec.LibraryID, level, nil, field)
+		return buckets[:min(len(buckets), max(0, limit))], err
+	}
 	base, _ := libraryfilter.SplitDateDecadeFacet(field)
 	var fieldType, baseType string
 	var pickerValues []string
@@ -41,15 +47,7 @@ func (s *Service) ShelfFacetBuckets(ctx context.Context, lib core.Library, rec K
 		switch tally.kind {
 		case "int", "float", "year", "rating":
 			// Preserve the same dynamic numeric intervals as the facet UI.
-			ready, err := s.shelfProjectionReady(ctx, 3)
-			if err != nil {
-				return nil, err
-			}
-			rangeCounts := tally.rangeCounts
-			if ready {
-				rangeCounts = tally.shelfRangeCounts
-			}
-			buckets, err := tally.summaryWithRangeCounts(ctx, reader, rangeCounts)
+			buckets, err := tally.summary(ctx, reader)
 			if err != nil {
 				return nil, err
 			}

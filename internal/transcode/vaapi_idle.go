@@ -20,6 +20,7 @@ func WaitForIdleAnalysis(ctx context.Context) (run context.Context, finish func(
 
 type (
 	quietUntilKey    struct{}
+	playNowKey       struct{}
 	yieldsKey        struct{}
 	besideViewersKey struct{}
 )
@@ -28,6 +29,10 @@ type (
 // moment without viewers. Then they run beside them: someone may always be
 // watching, and until then everything is converted on the processor.
 const quietPatience = time.Minute
+
+// While nothing is known about the graphics, films and channels that start stay
+// on the processor. The first check doesn't make them wait for a quiet minute.
+const firstPatience = 2 * time.Second
 
 // waitQuietUntil limits the wait for a quiet moment in ctx.
 func waitQuietUntil(ctx context.Context, until time.Time) context.Context {
@@ -40,8 +45,25 @@ func yieldToStarts(ctx context.Context) context.Context {
 	return context.WithValue(ctx, yieldsKey{}, true)
 }
 
+func playNow(ctx context.Context) <-chan struct{} {
+	ch, _ := ctx.Value(playNowKey{}).(chan struct{})
+	return ch
+}
+
+func playRequested(ctx context.Context) bool {
+	select {
+	case <-playNow(ctx):
+		return true
+	default:
+		return false
+	}
+}
+
 // quietOverdue reports how long ctx may still wait for a quiet moment.
 func quietOverdue(ctx context.Context) (left time.Duration, limited bool) {
+	if playRequested(ctx) {
+		return 0, true
+	}
 	until, limited := ctx.Value(quietUntilKey{}).(time.Time)
 	return time.Until(until), limited
 }
@@ -97,6 +119,13 @@ func (g *calibrationGate) beginEncode() func() {
 	}
 }
 
+// measuring reports whether an analysis has the node to itself.
+func (g *calibrationGate) measuring() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.drained != nil
+}
+
 func (g *calibrationGate) waitIdle(ctx context.Context) (context.Context, func() bool) {
 	return g.waitIdleFor(ctx, true)
 }
@@ -138,6 +167,10 @@ func (g *calibrationGate) waitIdleFor(ctx context.Context, waitForDrain bool) (c
 		changed := g.changed
 		g.mu.Unlock()
 		var patience <-chan time.Time
+		var play <-chan struct{}
+		if !overdue {
+			play = playNow(ctx)
+		}
 		if limited && !overdue {
 			patience = time.After(left)
 		}
@@ -145,6 +178,7 @@ func (g *calibrationGate) waitIdleFor(ctx context.Context, waitForDrain bool) (c
 		case <-ctx.Done():
 		case <-changed:
 		case <-patience:
+		case <-play:
 		}
 		g.mu.Lock()
 	}

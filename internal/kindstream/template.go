@@ -38,10 +38,13 @@ type URLTemplate struct {
 	hasByteRange bool
 }
 
+// HostCheck receives the effective port of a URL, or "" for a host-wide pattern.
+type HostCheck func(host, port string) error
+
 // ParseURLTemplate validates that raw contains only known placeholders
 // ({itemIndex}, {pageNumber}, {byteStart}, {byteEnd}, {byteRange}) and that a
 // trial expansion with zero values yields a valid http/https URL with a host.
-func ParseURLTemplate(raw string, allowHost func(host string) bool) (*URLTemplate, error) {
+func ParseURLTemplate(raw string, allowHost HostCheck) (*URLTemplate, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil, fmt.Errorf("%w: empty URL", ErrInvalidTemplate)
@@ -110,7 +113,7 @@ func (t *URLTemplate) UsesRangePlaceholders() bool {
 
 // Expand substitutes integer placeholders and validates the resulting URL's
 // scheme (http/https), non-empty host, and optional host allowlist.
-func (t *URLTemplate) Expand(v TemplateVars, allowHost func(host string) bool) (string, error) {
+func (t *URLTemplate) Expand(v TemplateVars, allowHost HostCheck) (string, error) {
 	if v.ItemIndex < 0 {
 		return "", fmt.Errorf("%w: negative itemIndex %d", ErrInvalidTemplate, v.ItemIndex)
 	}
@@ -147,8 +150,10 @@ func (t *URLTemplate) Expand(v TemplateVars, allowHost func(host string) bool) (
 	if host == "" {
 		return "", fmt.Errorf("%w: missing host", ErrInvalidTemplate)
 	}
-	if allowHost != nil && !allowHost(host) {
-		return "", fmt.Errorf("%w: host %q", ErrHostNotAllowed, host)
+	if allowHost != nil {
+		if err := allowHost(host, safefetch.URLPort(u)); err != nil {
+			return "", fmt.Errorf("%w: host %q: %w", ErrHostNotAllowed, host, err)
+		}
 	}
 	return u.String(), nil
 }
@@ -221,7 +226,7 @@ func secretHeaderNames(headers map[string]string) []string {
 	return out
 }
 
-func validateRedirectHeaderPatterns(raw []string, allowHost func(host string) bool) ([]safefetch.RedirectHeaderPattern, error) {
+func validateRedirectHeaderPatterns(raw []string, allowHost HostCheck) ([]safefetch.RedirectHeaderPattern, error) {
 	patterns, err := safefetch.ParseRedirectHeaderPatterns(raw)
 	if err != nil {
 		return nil, fmt.Errorf("%w: keepHeadersOnRedirect: %v", ErrInvalidTemplate, err)
@@ -232,8 +237,8 @@ func validateRedirectHeaderPatterns(raw []string, allowHost func(host string) bo
 			if p.Wildcard {
 				checkHost = "probe." + p.Host
 			}
-			if !allowHost(checkHost) {
-				return nil, fmt.Errorf("%w: keepHeadersOnRedirect %q", ErrHostNotAllowed, p.Raw)
+			if err := allowHost(checkHost, p.Port); err != nil {
+				return nil, fmt.Errorf("%w: keepHeadersOnRedirect %q: %w", ErrHostNotAllowed, p.Raw, err)
 			}
 		}
 	}
@@ -258,7 +263,7 @@ func wrapRedirectClient(
 	initialHeaders http.Header,
 	secretHeaderKeys []string,
 	patterns []safefetch.RedirectHeaderPattern,
-	allowHost func(host string) bool,
+	allowHost HostCheck,
 	authorize func(context.Context, *url.URL) (context.Context, error),
 ) *http.Client {
 	client := *base
@@ -279,8 +284,10 @@ func wrapRedirectClient(
 		if (scheme != "http" && scheme != "https") || next.URL.Hostname() == "" {
 			return fmt.Errorf("%w: redirect to disallowed scheme %q", ErrInvalidTemplate, next.URL.Scheme)
 		}
-		if allowHost != nil && !allowHost(next.URL.Hostname()) {
-			return fmt.Errorf("%w: redirect host %q", ErrHostNotAllowed, next.URL.Hostname())
+		if allowHost != nil {
+			if err := allowHost(next.URL.Hostname(), safefetch.URLPort(next.URL)); err != nil {
+				return fmt.Errorf("%w: redirect host %q: %w", ErrHostNotAllowed, next.URL.Hostname(), err)
+			}
 		}
 		if err := authorizeRequest(next, authorize); err != nil {
 			return err

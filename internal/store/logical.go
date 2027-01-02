@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/rowset"
 )
 
 // Logical dumps are engine-neutral JSON lines, used to back up PostgreSQL
@@ -118,20 +120,7 @@ func parentTables(ctx context.Context, q queryer, d Dialect, table string) ([]st
 		query = `SELECT DISTINCT cl.relname FROM pg_constraint c JOIN pg_class cl ON cl.oid=c.confrelid
 			WHERE c.contype='f' AND c.conrelid=(SELECT oid FROM pg_class WHERE relname=? AND relnamespace=current_schema()::regnamespace)`
 	}
-	rows, err := q.QueryContext(ctx, query, table)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
-		}
-		out = append(out, name)
-	}
-	return out, rows.Err()
+	return rowset.Values[string](q.QueryContext(ctx, query, table))
 }
 
 // orderedTables returns tables sorted so referenced tables come first.
@@ -621,6 +610,7 @@ func importLogical(ctx context.Context, db *sql.DB, r io.Reader, digest string, 
 			return err
 		}
 		defer conn.Close()
+		defer takeTime(ctx, conn)()
 		run.conn = conn
 		unlock, err := run.lockRestore(ctx)
 		if err != nil {

@@ -126,6 +126,12 @@ type RankedWindowConfig[R any] struct {
 	// GraceStart or ReadyCap; any other equivalent backup waits the grace
 	// counted from the lead's start, as without them.
 	EarlyEquivalent func(lead, other int) bool
+	// Quiet, when non-nil, reports a running candidate that gets no answer. While the lead
+	// is quiet it keeps no other from starting: up to QuietWidth run at once. Wake tells
+	// the window that a candidate became quiet.
+	Quiet      func(i int) bool
+	QuietWidth int
+	Wake       <-chan struct{}
 	// BeforeLaunch, when non-nil, runs in the coordinator goroutine before
 	// capacity and grab-hedge checks for candidate next.
 	BeforeLaunch func(lead, next, inflight int, leadStarted time.Time, leadDone bool) (action LaunchAction, holdUntil time.Time)
@@ -273,8 +279,13 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 	// slots only ever go to a candidate that could overtake the lead: one while
 	// the lead is stalled, up to wideWidth once confirmed failures show leading
 	// candidates are dead.
+	quiet := func(lead int) bool {
+		return cfg.Quiet != nil && lead < next && !skipped[lead] && done[lead] == nil && cfg.Quiet(lead)
+	}
 	capacity := func(lead int) int {
 		switch {
+		case quiet(lead):
+			return max(width, cfg.QuietWidth)
 		case lead >= limit || !equiv(lead, next):
 			return width
 		case confirmed >= 2:
@@ -347,7 +358,7 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 			if inflight >= capacity(*lead) {
 				return
 			}
-			if !hedgeDue(next) {
+			if !quiet(*lead) && !hedgeDue(next) {
 				return
 			}
 			launch()
@@ -519,6 +530,7 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 				return RankedWindowOutcome[R]{Winner: -1, Lead: lead, Err: ctx.Err()}
 			}
 			record(item)
+		case <-cfg.Wake:
 		case <-tick:
 		case <-ctx.Done():
 			return RankedWindowOutcome[R]{Winner: -1, Lead: lead, Err: ctx.Err()}
@@ -535,19 +547,25 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 
 // coldPlay reports whether this is a viewer's automatic source selection.
 func coldPlay(ctx context.Context) bool {
-	return core.PlaybackAudioSearch(ctx) == nil && viewerAutoPlay(ctx)
+	_, auto := equivalentGraceFrom(ctx)
+	return auto && core.PlaybackAudioSearch(ctx) == nil && viewerPlay(ctx)
 }
 
 // languagePlay is coldPlay for a viewer who prefers an audio language, until
-// a copy without that language made the search count its attempts.
+// a copy without that language made the search count its attempts. It is also
+// true of a preparation that such a Play joined after the ranking.
 func languagePlay(ctx context.Context) bool {
+	auto, _ := ctx.Value(unpinnedAutoKey{}).(bool)
 	search := core.PlaybackAudioSearch(ctx)
-	return search != nil && search.Remaining() < 0 && viewerAutoPlay(ctx)
+	return auto && search != nil && search.Remaining() < 0 && viewerPlay(ctx)
 }
 
-func viewerAutoPlay(ctx context.Context) bool {
-	_, auto := equivalentGraceFrom(ctx)
-	return auto && core.ExplicitPlay(ctx) && playbackSearch(ctx) &&
+// unpinnedAutoKey marks a selection without a picked version, a pin or a
+// remembered choice, whether or not a viewer waits for it yet.
+type unpinnedAutoKey struct{}
+
+func viewerPlay(ctx context.Context) bool {
+	return core.ExplicitPlay(ctx) && playbackSearch(ctx) &&
 		!core.IsSpeculative(ctx) && !core.SpeculativeIndexerWork(ctx) && !core.IsBackgroundCheck(ctx) &&
 		!core.DiscNavigation(ctx) && !channelAvailabilityCheck(ctx)
 }
@@ -581,12 +599,15 @@ func (s *Service) validateRankedFrom(ctx context.Context, cands []candidate, fro
 	width, wideWidth := 2, 4
 	cold := coldPlay(ctx)
 	boundDebrid := cold && !s.resolverCfg().SourceAlwaysFirst
+	// With a preferred audio language the first copy runs alone, unless it gets no answer.
+	alone := from == 0 && languagePlay(ctx)
+	shared := from > 0 || alone
 	var places *checkPlaces
-	if cold || from > 0 {
+	if cold || shared {
 		width = coldPlayCheckWidth(s.resolverCfg().HealthRace)
 		wideWidth = width
 	}
-	if from > 0 {
+	if shared {
 		places = newCheckPlaces(ctx, width)
 		ctx = withCheckPlaces(ctx, places)
 	}
@@ -622,17 +643,45 @@ func (s *Service) validateRankedFrom(ctx context.Context, cands []candidate, fro
 		return errors.Is(v.err, errHealthBudget) && !v.healthChecked && len(v.nzb) == 0 && v.promoted == nil && len(v.fallbacks) == 0
 	}
 
+	// A copy whose check gets no answer keeps nobody waiting: the next ones are asked beside
+	// it, and once it said nothing for silentCheckTime the best whole one of them plays.
+	pool, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
+	quiet := func(i int) bool { return pool.isQuiet(cands[i]) }
+	wake := make(chan struct{}, 1)
+	defer pool.whenQuiet(func() {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	})()
+	running := map[int]bool{}
+	timeUp := false            // a check that was answered ran into the end of the Play's time
+	launchBeside := false      // the next one starts beside a better one that gets no answer
+	otherRuns := func() bool { // one that is not a plain Usenet copy
+		for i := range running {
+			if !plainUsenet(cands[i].rel) {
+				return true
+			}
+		}
+		return false
+	}
+
 	// Reserve lead checks in rank order before their goroutines begin.
-	claimed := make([]bool, limit)
+	claimed, beside := make([]bool, limit), make([]bool, limit)
 	outcome := RunRankedWindow(ctx, RankedWindowConfig[validation]{
 		Count:             limit,
 		Width:             width,
 		WideWidth:         wideWidth,
 		Grace:             rankedSourceGrace,
-		PreferHigherReady: cold || from > 0,
+		PreferHigherReady: cold || from > 0 || alone,
+		Quiet:             quiet,
+		QuietWidth:        checksBesideQuiet,
+		Wake:              wake,
 		OnLaunch: func(i int) {
+			running[i] = true
+			beside[i] = launchBeside
 			claimed[i] = claimHealthAttempt(ctx)
-			places.enter(i == limit-1)
+			places.enter(i == limit-1 || alone && i == 0)
 		},
 		Run: func(workCtx context.Context, i int, finalWave bool) validation {
 			defer places.leave()
@@ -642,6 +691,12 @@ func (s *Service) validateRankedFrom(ctx context.Context, cands []candidate, fro
 			if cold {
 				workCtx = context.WithValue(workCtx, verifyPreparedAutoKey{}, true)
 			}
+			if alone && i == 0 {
+				finalWave = limit == 1
+			}
+			if beside[i] {
+				workCtx = context.WithValue(workCtx, besideQuietKey{}, true)
+			}
 			return s.runValidation(workCtx, cands[i], i, finalWave)
 		},
 		Succeeded: func(v validation) bool {
@@ -649,7 +704,7 @@ func (s *Service) validateRankedFrom(ctx context.Context, cands []candidate, fro
 		},
 		IgnoreFailure: isBudgetSkip,
 		ConfirmedFailure: func(v validation) bool {
-			return v.err == nil || permanentFailure(v.err) || errors.Is(v.err, core.ErrReleaseIdentity) || errors.Is(v.err, core.ErrBudgetExhausted)
+			return v.err == nil || permanentFailure(v.err) || skipCandidate(v.err) || errors.Is(v.err, core.ErrBudgetExhausted)
 		},
 		Equivalent: func(lead, other int) bool {
 			return graceHedge(ctx, cands[lead], cands[other], margin)
@@ -676,7 +731,17 @@ func (s *Service) validateRankedFrom(ctx context.Context, cands []candidate, fro
 				if check := cands[lead].prepared; check != nil && !check.started.IsZero() && check.started.Before(leadStarted) {
 					leadStarted = check.started
 				}
-				return playStartHedge(ctx, cands[lead], backup, leadStarted)
+				end := playStartHedge(ctx, cands[lead], backup, leadStarted)
+				if last, _ := pool.answersOf(cands[lead]); !last.IsZero() && !worseLanguageOrTitle(cands[lead], backup) {
+					short := last.Add(silentCheckTime)
+					if pool.hasSilent() {
+						short = readyAt // another copy used up that time and said nothing
+					}
+					if end.IsZero() || short.Before(end) {
+						end = short
+					}
+				}
+				return end
 			}
 			if check := cands[other].prepared; check != nil && v.promoted == nil {
 				select {
@@ -693,7 +758,7 @@ func (s *Service) validateRankedFrom(ctx context.Context, cands []candidate, fro
 			return readyAt.Add(debridHealthyGrace)
 		},
 		SpendsGrab: func(i int) bool {
-			return from == 0 && (!cold || cands[i].prepared == nil) && spendsGrab(cands[i].rel)
+			return from == 0 && !alone && (!cold || cands[i].prepared == nil) && spendsGrab(cands[i].rel)
 		},
 		HedgeDelay: func(i int) time.Duration {
 			if cold {
@@ -721,14 +786,19 @@ func (s *Service) validateRankedFrom(ctx context.Context, cands []candidate, fro
 			if next < from {
 				return LaunchSkip, time.Time{}
 			}
-			if from > 0 && inflight > 0 && !ownQuality(cands[next-1], cands[next]) {
+			besideQuiet := next > lead && lead < limit && !leadDone && quiet(lead)
+			launchBeside = besideQuiet
+			if alone && running[0] && !besideQuiet || shared && besideQuiet && !plainUsenet(cands[next].rel) && otherRuns() {
+				return LaunchHold, time.Time{}
+			}
+			if shared && inflight > 0 && !besideQuiet && !ownQuality(cands[next-1], cands[next]) {
 				places.lend()
 				return LaunchHold, time.Time{}
 			}
 			// A verified or on-demand lead runs alone: reusing a known working
 			// release must not start speculative downloads, and each on-demand
 			// open makes an add-on fetch a release.
-			if pending || next > lead && lead < limit && (cands[lead].verified || cands[lead].rel.OpensOnDemand() || cands[lead].keys.addonOrder > 0) && !leadDone {
+			if pending || next > lead && lead < limit && (cands[lead].verified || cands[lead].rel.OpensOnDemand() || cands[lead].keys.addonOrder > 0) && !leadDone && !besideQuiet {
 				return LaunchHold, time.Time{}
 			}
 			if cands[next].rel.OpensOnDemand() {
@@ -744,7 +814,7 @@ func (s *Service) validateRankedFrom(ctx context.Context, cands []candidate, fro
 				budgetHit = true
 				return LaunchHold, time.Time{}
 			}
-			if pastPlayDeadlineWithUnverified(ctx) {
+			if timeUp || pastPlayDeadlineWithUnverified(ctx) {
 				return LaunchHold, time.Time{}
 			}
 			if attempts.Load() >= int64(maxHealthAttempts) {
@@ -757,6 +827,7 @@ func (s *Service) validateRankedFrom(ctx context.Context, cands []candidate, fro
 			return LaunchAllow, time.Time{}
 		},
 		OnResult: func(i int, v validation) {
+			delete(running, i)
 			if cands[i].rel.OpensOnDemand() && (errors.Is(v.err, core.ErrPreparing) || errors.Is(v.err, context.Canceled)) {
 				pending = true
 			}
@@ -783,6 +854,7 @@ func (s *Service) validateRankedFrom(ctx context.Context, cands []candidate, fro
 			if v.promoted == nil {
 				noteValidation(ctx, cands[i].rel, v)
 			}
+			timeUp = timeUp || pool.outOfTime(ctx, v)
 			if isBudgetSkip(v) {
 				budgetHit = true
 				return
@@ -794,7 +866,7 @@ func (s *Service) validateRankedFrom(ctx context.Context, cands []candidate, fro
 			ct.HealthDuration = v.healthDuration
 			ct.stagedHealth = v.stagedHealth
 			ct.HealthChecked = v.healthChecked
-			if from > 0 {
+			if shared {
 				ct.reusedVerified = v.healthCached && preparedMatchesRelease(preparedAutoSource(ctx), cands[i].rel)
 			}
 			ct.Healthy = v.healthy && v.err == nil
@@ -808,7 +880,7 @@ func (s *Service) validateRankedFrom(ctx context.Context, cands []candidate, fro
 			} else {
 				ct.Reason = "health: unhealthy"
 			}
-			if errors.Is(v.err, core.ErrReleaseIdentity) {
+			if skipCandidate(v.err) {
 				return
 			}
 			if v.err != nil && !permanentFailure(v.err) {

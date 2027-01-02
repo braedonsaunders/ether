@@ -126,6 +126,14 @@ func loadDiscovery(ctx context.Context, viewer *core.User, visibility Visibility
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	if unrestricted {
 		rows := load(ctx, limit)
+		// Library rules hide from the owner too: read their answers for all rows at once.
+		if preparer, ok := visibility.Policy.(frontend.VisibilityEvidencePreparer); ok {
+			var all []core.Title
+			for _, row := range rows {
+				all = append(all, row.Items...)
+			}
+			ctx = preparer.PrepareVisibilityEvidence(ctx, viewer, all)
+		}
 		out := make([]DiscoveryCandidate, 0, len(rows))
 		for _, row := range rows {
 			items := make([]core.Title, 0, len(row.Items))

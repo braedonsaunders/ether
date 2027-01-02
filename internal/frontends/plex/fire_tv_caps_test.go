@@ -107,16 +107,16 @@ func TestFireTV4KPlusMatroskaHLSAudioDecision(t *testing.T) {
 func TestFireTVAutoSourceBudgetDoesNotCapDelivery(t *testing.T) {
 	caps := core.ClientCaps{Product: "Plex for Amazon FireTV", MaxHeight: 2160}
 	p := playRequest{caps: caps, protocol: core.ProtocolHLS, opts: core.DecideOptions{DirectPlay: true, DirectStream: true}}
-	if source := p.sourceSelectionCaps(); source.MaxBitrateKbps != 40_000 || source.MaxHeight != 2160 || p.caps.MaxBitrateKbps != 0 {
+	if source := p.sourceSelectionCaps(); source.SameHeightBitrateKbps != 40_000 || source.MaxBitrateKbps != 0 || source.MaxHeight != 2160 || p.caps.SameHeightBitrateKbps != 0 {
 		t.Fatalf("Auto source = %+v, delivery bitrate = %d", source, p.caps.MaxBitrateKbps)
 	}
 	p.mediaIndex = 1
-	if source := p.sourceSelectionCaps(); source.MaxBitrateKbps != 0 {
+	if source := p.sourceSelectionCaps(); source.SameHeightBitrateKbps != 0 {
 		t.Fatalf("explicit version inherited Auto budget: %+v", source)
 	}
 	p.mediaIndex = 0
 	p.caps.NoVideoTranscode = true
-	if source := p.sourceSelectionCaps(); source.MaxBitrateKbps != 0 {
+	if source := p.sourceSelectionCaps(); source.SameHeightBitrateKbps != 0 {
 		t.Fatalf("copy-only Auto inherited the bandwidth preference as a hard limit: %+v", source)
 	}
 }

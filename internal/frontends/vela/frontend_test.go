@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	_ "modernc.org/sqlite"
@@ -94,6 +96,7 @@ func TestVelaProtocolInvariants(t *testing.T) {
 			{&frontend.NoCompatiblePathError{RejectedPaths: []frontend.RejectedPlaybackPath{{Path: "hls", Reasons: []string{"transcode not allowed"}}}}, 422, "playback", "no_compatible_path"},
 			{frontend.ErrArchiveUnstreamable, 422, "source", "playback_unavailable"},
 			{frontend.ErrNotAvailable, 409, "source", "not_available"},
+			{&core.PluginNotAvailableError{Message: "No source holds this yet"}, 409, "source", "not_available"},
 			{frontend.ErrNotFound, 404, "not-found", "not_found"},
 			{frontend.ErrPolicyUnconfirmed, 403, "policy", "policy_unconfirmed"},
 			{frontend.ErrSourceChanged, 409, "conflict", "source_changed"},
@@ -119,6 +122,9 @@ func TestVelaProtocolInvariants(t *testing.T) {
 			}
 			if tc.code == "playback_unavailable" && wire.Error.Message != frontend.PlaybackUnavailableMessage() {
 				t.Fatalf("archive_unstreamable message = %q", wire.Error.Message)
+			}
+			if reason := new(core.PluginNotAvailableError); errors.As(tc.err, &reason) && wire.Error.Message != reason.Message {
+				t.Fatalf("the plugin's reason is lost: %s", w.Body)
 			}
 		}
 	})

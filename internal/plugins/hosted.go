@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"path"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -763,10 +764,25 @@ func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessa
 		var ids []string
 		if len(args) > 1 {
 			if err := json.Unmarshal(args[1], &ids); err != nil {
-				return nil, &wasm.Fault{Code: "bad_arguments", Message: "kinds.delete takes (kind, ids[])"}
+				return nil, &wasm.Fault{Code: "bad_arguments", Message: "kinds.delete takes (kind, ids[], options?)"}
 			}
 		}
-		return result(nil, b.h.KindDelete(ctx, str(0), ids))
+		opts := struct {
+			KeepTouched bool `json:"keepTouched"`
+		}{}
+		if len(args) > 2 {
+			if err := json.Unmarshal(args[2], &opts); err != nil {
+				return nil, &wasm.Fault{Code: "bad_arguments", Message: "kinds.delete takes (kind, ids[], options?)"}
+			}
+		}
+		wh, ok := b.h.(interface {
+			KindDeleteKeeping(context.Context, string, []string, bool) ([]string, error)
+		})
+		if !ok {
+			return result(nil, b.h.KindDelete(ctx, str(0), ids))
+		}
+		kept, err := wh.KindDeleteKeeping(ctx, str(0), ids, opts.KeepTouched)
+		return result(map[string]any{"kept": append([]string{}, kept...)}, err)
 	case "kinds.items":
 		page, err := b.h.KindItems(ctx, str(0), str(1), int(num(2)))
 		return result(page, err)
@@ -964,6 +980,18 @@ func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessa
 	case "folders.stat":
 		v, err := b.h.FoldersStat(ctx, str(0), str(1))
 		return result(v, err)
+	case "livetv.sources":
+		v, err := b.h.LiveTVSources(ctx)
+		return result(v, err)
+	case "livetv.channels":
+		var opts LiveTVChannelsOptions
+		if len(args) > 1 && len(bytes.TrimSpace(args[1])) > 0 && string(bytes.TrimSpace(args[1])) != "null" {
+			if err := json.Unmarshal(args[1], &opts); err != nil {
+				return nil, &wasm.Fault{Code: "bad_arguments", Message: "invalid livetv channels options"}
+			}
+		}
+		v, err := b.h.LiveTVChannels(ctx, str(0), opts)
+		return result(v, err)
 	case "events.publish":
 		key := str(0)
 		payload := json.RawMessage(`{}`)
@@ -1028,7 +1056,39 @@ func (b hostBridge) CallHost(ctx context.Context, name string, raw json.RawMessa
 	}
 }
 
+var addressRe = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"<>]+`)
+
+// RedactAddresses cuts every address in an error's text to its scheme and
+// host. A link's path and query can carry a signature or a key, sometimes
+// another plugin's, so no plugin is told them.
+func RedactAddresses(text string) string {
+	return addressRe.ReplaceAllStringFunc(text, func(address string) string {
+		scheme, rest, _ := strings.Cut(address, "://")
+		end := strings.IndexAny(rest, "/?#")
+		if end < 0 {
+			end = len(rest)
+		}
+		host := rest[:end]
+		if at := strings.LastIndex(host, "@"); at >= 0 {
+			host = host[at+1:]
+		}
+		if end < len(rest) {
+			host += "/…"
+		}
+		return scheme + "://" + host
+	})
+}
+
+// redactedError is an error as a plugin may read it; errors.Is still works.
+type redactedError struct{ error }
+
+func (e redactedError) Error() string { return RedactAddresses(e.error.Error()) }
+func (e redactedError) Unwrap() error { return e.error }
+
 func mapHostError(err error) error {
+	if err != nil && RedactAddresses(err.Error()) != err.Error() {
+		err = redactedError{err}
+	}
 	var fault *wasm.Fault
 	var input *CollectionInputError
 	var valid *ValidationError
@@ -1069,6 +1129,8 @@ func mapHostError(err error) error {
 			}
 		}
 		return f
+	case errors.Is(err, ErrJobsBusy):
+		return &wasm.Fault{Code: "jobs_busy", Message: core.JobsBusyMessage(err), RetryAfterSec: int64(core.JobsBusyRetrySeconds(err, 5))}
 	case errors.Is(err, context.DeadlineExceeded):
 		return &wasm.Fault{Code: string(wasm.StatusTimeout), Message: "host call timed out"}
 	default:

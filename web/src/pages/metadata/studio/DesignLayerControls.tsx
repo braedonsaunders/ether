@@ -205,13 +205,23 @@ export function TitleTextControls({
   const title = { ...TITLE_TEXT_DEFAULT, ...layers?.titleText };
   const sectionLabel = t("Title when a logo is unavailable");
   const set = (patch: TitleText) =>
-    onChange(withLayerSection(layers, "titleText", { ...title, ...patch }));
+    onChange(
+      withLayerSection(layers, "titleText", {
+        ...title,
+        // A size of its own takes the title out of the logo's box.
+        ...("size" in patch ? { height: undefined } : {}),
+        ...patch,
+      }),
+    );
   const fractions = [
     { key: "size", label: t("Size") },
     { key: "lineHeight", label: t("Line height") },
     { key: "bottom", label: t("Bottom") },
     { key: "shadow", label: t("Shadow offset") },
   ] as const;
+  const visibleFractions = title.genreFont
+    ? fractions.filter(({ key }) => key !== "lineHeight")
+    : fractions;
   return (
     <fieldset aria-label={sectionLabel} className="min-w-0 space-y-2.5">
       <ToggleHeader
@@ -226,17 +236,22 @@ export function TitleTextControls({
         <>
           <DesignFontPicker
             label={t("Font")}
-            value={title.font}
+            value={title.genreFont ? "" : title.font}
+            automatic={title.genreFont}
             allowTitleFonts
             disabled={disabled}
-            onChange={(font) => set({ font })}
+            onChange={(font) => {
+              if (!title.genreFont || font) set({ font, genreFont: undefined });
+            }}
           />
-          <LayerSwitch
-            label={t("Uppercase")}
-            checked={title.uppercase}
-            disabled={disabled}
-            onChange={(uppercase) => set({ uppercase })}
-          />
+          {title.genreFont ? null : (
+            <LayerSwitch
+              label={t("Uppercase")}
+              checked={title.uppercase}
+              disabled={disabled}
+              onChange={(uppercase) => set({ uppercase })}
+            />
+          )}
           <div className="grid grid-cols-2 gap-2">
             <ScrubNumber
               label={t("Max lines")}
@@ -246,7 +261,7 @@ export function TitleTextControls({
               disabled={disabled}
               onChange={(maxLines) => set({ maxLines: Math.round(maxLines) })}
             />
-            {fractions.map(({ key, label }) => (
+            {visibleFractions.map(({ key, label }) => (
               <ScrubNumber
                 key={key}
                 label={label}

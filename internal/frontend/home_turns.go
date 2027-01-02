@@ -69,6 +69,13 @@ func (t *HomeTurn) Awaited() (left func(context.Context)) {
 	}
 }
 
+// HomeBuildsUnderWay reports whether a Home of Jellyfin or Emby is built or stands in line.
+func HomeBuildsUnderWay() bool {
+	homeTurns.mu.Lock()
+	defer homeTurns.mu.Unlock()
+	return homeTurns.building+homeTurns.refreshing+len(homeTurns.people)+len(homeTurns.refreshes) > 0
+}
+
 func (q *homeQueue) wait(t *HomeTurn, people int) {
 	q.mu.Lock()
 	defer q.mu.Unlock()

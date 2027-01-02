@@ -12,7 +12,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-const upgradeSpaceSuffix = ".upgrade-space-pending"
+const (
+	upgradeSpaceSuffix = ".upgrade-space-pending"
+	// upgradeSpaceDelay is how long after a start the space an upgrade freed
+	// stays in the file at least.
+	upgradeSpaceDelay = 5 * time.Minute
+)
 
 func (a *App) upgradeSpaceDefersBackup(ctx context.Context, now time.Time) bool {
 	if !a.upgradeSpacePending.Load() || store.OnlineUpgrade(ctx, a.db).Pending() {
@@ -33,7 +38,6 @@ func (a *App) prepareUpgradeSpace(ctx context.Context, path string) {
 		return
 	}
 	a.upgradeSpacePending.Store(true)
-	store.SuspendSQLiteMmapForUpgrade(a.db, true)
 	// A small marker keeps reclamation due after a restart even when disk
 	// pressure prevented a pre-upgrade backup from being written.
 	if err != nil {
@@ -56,14 +60,16 @@ func (a *App) releaseUpgradeSpace(ctx context.Context, path string) error {
 		// Keep the durable marker until conversion, but allow the delayed
 		// integrity check and the owner's explicit compaction to proceed.
 		a.upgradeSpacePending.Store(false)
-		store.SuspendSQLiteMmapForUpgrade(a.db, false)
 		a.publishDashboard()
 		return nil
 	}
 	before, beforeErr := livestat.Size(path)
-	if _, err := store.ReleaseFreePages(store.MaintenanceWrite(ctx), a.db); err != nil {
+	if _, err := store.ReleaseFreePages(store.HoldFreePages(store.MaintenanceWrite(ctx), a.databaseBeingChecked), a.db); err != nil {
 		return err
 	}
+	// Windows does not shorten a file that is mapped into memory. Returning the pages can
+	// take weeks, so the map goes only now that they are returned.
+	store.SuspendSQLiteMmapForUpgrade(a.db, true)
 	checkpointed, err := store.CheckpointUpgradeSpace(ctx, a.db, path)
 	if err != nil || !checkpointed {
 		return err

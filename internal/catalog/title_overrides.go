@@ -11,6 +11,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -50,19 +51,9 @@ func readTitleLocks(ctx context.Context, db interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }, key core.RatingKey) ([]titleLock, error) {
 	rows, err := db.QueryContext(ctx, `SELECT field,source_value,value FROM catalog_title_overrides WHERE key=? ORDER BY field`, key)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []titleLock
-	for rows.Next() {
-		var lock titleLock
-		if err := rows.Scan(&lock.field, &lock.source, &lock.value); err != nil {
-			return nil, err
-		}
-		out = append(out, lock)
-	}
-	return out, rows.Err()
+	return rowset.Collect(rows, err, func(lock *titleLock) error {
+		return rows.Scan(&lock.field, &lock.source, &lock.value)
+	})
 }
 
 func (c *Catalog) TitleLocks(ctx context.Context, key core.RatingKey) ([]string, error) {

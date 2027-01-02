@@ -50,24 +50,37 @@ func TestLibraryDecodeConvertsOnlyAnHDRBase(t *testing.T) {
 	}
 }
 
-func TestVAAPIConvertsHDROnTheProcessor(t *testing.T) {
-	f := features{filters: map[string]bool{"tonemap_vaapi": true, "tonemap_cuda": true}}
-	if _, ok := gpuLibraryTone(f, AccelVAAPI, []string{"scale_vaapi=w=1:h=1:format=p010le"}); ok {
-		t.Fatal("trusted a VAAPI driver to convert HDR")
+func TestCardConvertsHDROfAChannelsFilm(t *testing.T) {
+	way := vaapiToneVPP
+	f := features{filters: map[string]bool{"tonemap_vaapi": true, "tonemap_cuda": true}, vaapiToneMap: func(vaapiToneKey) vaapiToneMethod { return way }}
+	film := &core.StreamInfo{Type: "video", Codec: "hevc", Width: 3840, Height: 2160, BitDepth: 10, ColorTransfer: "smpte2084"}
+	for _, way = range []vaapiToneMethod{vaapiToneVPP, vaapiToneOpenCL, ""} {
+		_, ok := gpuLibraryTone(f, AccelVAAPI, []string{"scale_vaapi=w=1:h=1:format=p010le"}, cardProcessingTone(f, core.HWAccel{Name: AccelVAAPI}, AccelVAAPI, film))
+		if ok != (way == vaapiToneVPP) {
+			t.Fatalf("the card's way is %q, and its video processing converts HDR: %v", way, ok)
+		}
 	}
-	if _, ok := gpuLibraryTone(f, "cuda", []string{"scale_cuda=w=1:h=1:format=p010le"}); !ok {
+	intel := core.HWAccel{Name: AccelQSV, Encoders: []string{"h264_qsv"}}
+	for _, way := range []qsvToneMapMethod{qsvToneMapVPP, qsvToneMapOpenCL, qsvToneMapNone} {
+		filters, ok := gpuLibraryTone(f, AccelQSV, []string{"vpp_qsv=w=1:h=1:format=p010le"},
+			cardProcessingTone(qsvHDRTestFeatures(staticQSVToneMapper{m: way}), intel, AccelQSV, film))
+		if ok != (way == qsvToneMapVPP) || strings.Contains(filters[0], "tonemap=1") != ok {
+			t.Fatalf("Quick Sync's way is %q, and its video processing converts HDR: %v %v", way, ok, filters)
+		}
+	}
+	if _, ok := gpuLibraryTone(f, "cuda", []string{"scale_cuda=w=1:h=1:format=p010le"}, false); !ok {
 		t.Fatal("NVIDIA converts HDR on the card")
 	}
 }
 
-// Two viewers' 4K decoders at once can hang an AMD card. A channel's film takes
+// Two viewers' 4K decoders at once can hang one AMD chip. A channel's film takes
 // part in that rule; its own overlapping films do not stand in each other's way.
 func TestLibraryUHDDecodeTakesTheCardsOneDecoder(t *testing.T) {
 	runner := &continuousHardwareRunner{fakeRunner: newFakeRunner()}
 	m := newTestManager(t, runner.fakeRunner, config.Transcode{}, WithoutHWDetection(), WithRunner(runner))
 	m.editTestState(func(st *hardwareState) {
 		st.hw = core.HWAccel{Name: AccelVAAPI, Device: "/nonexistent-test-device", Encoders: []string{"h264_vaapi", "hevc_vaapi"}}
-		st.feat = features{drm: &drmGraphicsFacts{Vendor: "amd", VCNMajor: 4}, hwaccels: map[string]bool{AccelVAAPI: true},
+		st.feat = features{drm: &drmGraphicsFacts{Vendor: "amd", VCNMajor: 3}, hwaccels: map[string]bool{AccelVAAPI: true},
 			filters: map[string]bool{"scale_vaapi": true, "hwdownload": true, "tonemapx": true}}
 	})
 	gate := &hardwareCapacity{}

@@ -14,6 +14,9 @@ import (
 var (
 	ErrNoEligibleTarget  = errors.New("clusterplayback: no eligible transcode target")
 	ErrTargetUnavailable = errors.New("clusterplayback: target preflight unavailable")
+	// ErrKeptHere is the ordinary case of no eligible target: this server
+	// converts the film itself, because no other one converts fewer.
+	ErrKeptHere = fmt.Errorf("%w: %w", ErrNoEligibleTarget, core.ErrConvertedHere)
 )
 
 // SelectionError describes only pre-reservation observations. It contains no
@@ -21,6 +24,43 @@ var (
 // Exhausted counts advisory pool reads, never retirement or release evidence.
 type SelectionError struct {
 	Eligible, Exhausted, Unsupported, Unavailable int
+	// Reason is the rule that kept the request off the last unsupported target.
+	Reason string
+	// Missed is why each target that could not be asked gave no answer.
+	Missed []Missed
+}
+
+// Missed is one server that could not be asked, and why, in words that carry no
+// address or transport text.
+type Missed struct{ Node, Why string }
+
+// unanswered is why a server could not be asked.
+type unanswered string
+
+func (unanswered) Unwrap() error   { return ErrDenied }
+func (u unanswered) Error() string { return string(u) }
+
+func (e *SelectionError) missed(node string, err error) {
+	e.Unavailable++
+	why := unanswered("it could not be asked")
+	errors.As(err, &why)
+	e.Missed = append(e.Missed, Missed{Node: node, Why: string(why)})
+}
+
+// unsupported is ErrUnsupported with the rule that says so.
+type unsupported string
+
+func (unsupported) Unwrap() error { return remotetranscode.ErrUnsupported }
+func (u unsupported) Error() string {
+	return remotetranscode.ErrUnsupported.Error() + ": " + string(u)
+}
+
+func (e *SelectionError) unsupported(err error) {
+	e.Unsupported++
+	var why unsupported
+	if errors.As(err, &why) {
+		e.Reason = string(why)
+	}
 }
 
 func (e *SelectionError) Unwrap() error {
@@ -37,15 +77,21 @@ func (e *SelectionError) Unwrap() error {
 }
 
 func (e *SelectionError) Error() string {
-	return fmt.Sprintf("%s (eligible=%d exhausted=%d unsupported=%d unavailable=%d)", e.Unwrap(), e.Eligible, e.Exhausted, e.Unsupported, e.Unavailable)
+	s := fmt.Sprintf("%s (eligible=%d exhausted=%d unsupported=%d unavailable=%d)", e.Unwrap(), e.Eligible, e.Exhausted, e.Unsupported, e.Unavailable)
+	if e.Reason != "" {
+		s += ": " + e.Reason
+	}
+	for _, m := range e.Missed {
+		s += "; server " + m.Node + ": " + m.Why
+	}
+	return s
 }
 
 // retryTargetCapacity changes an immutable placement operation only after a
 // definite capacity refusal. Unknown outcomes retain the exact request for
 // reconciliation. A fixed candidate snapshot and node exclusions bound retries;
 // every rescore refreshes capacity, eligibility and request-specific support.
-func (r *Runtime) retryTargetCapacity(ctx context.Context, q core.HLSRequest, source nodewire.Identity, exclude string, target placement.Target, claims []placement.Claim, caps remotetranscode.Capabilities, encoder string, attempt func(placement.Target, []placement.Claim, remotetranscode.Capabilities, string) error) error {
-	excluded := map[string]bool{exclude: true}
+func (r *Runtime) retryTargetCapacity(ctx context.Context, q core.HLSRequest, source nodewire.Identity, excluded map[string]bool, target placement.Target, claims []placement.Claim, caps remotetranscode.Capabilities, encoder string, attempt func(placement.Target, []placement.Claim, remotetranscode.Capabilities, string) error) error {
 	var candidates []placementCandidate
 	for {
 		if err := ctx.Err(); err != nil {

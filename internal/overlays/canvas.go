@@ -74,6 +74,7 @@ func (el CanvasElement) placement() ObjectPlacement {
 // bottom-to-top stacking order so the server compositor renders WYSIWYG.
 type CanvasDesign struct {
 	LandscapeLook   *landscapelook.Settings    `json:"landscapeLook,omitempty"`
+	WideInfo        *InfoLine                  `json:"wideInfo,omitempty"` // on wide cards: the score as an edge strip, or the line on a plate
 	CreditsIcon     string                     `json:"creditsIcon,omitempty"`
 	CreditsBackdrop string                     `json:"creditsBackdrop,omitempty"`
 	NetworkColor    string                     `json:"networkColor,omitempty"`
@@ -156,10 +157,7 @@ func cloneCanvas(d *CanvasDesign) *CanvasDesign {
 		Text:  d.Text,
 		Shape: d.Shape,
 	}
-	if d.LandscapeLook != nil {
-		look := *d.LandscapeLook
-		out.LandscapeLook = &look
-	}
+	out.LandscapeLook, out.WideInfo = d.LandscapeLook.Clone(), cloneInfoLine(d.WideInfo)
 	if len(d.Objects) > 0 {
 		out.Objects = make(map[string]ObjectPlacement, len(d.Objects))
 		for k, p := range d.Objects {
@@ -193,6 +191,9 @@ func normalizeCanvas(d *CanvasDesign) *CanvasDesign {
 		return nil
 	}
 	out := cloneCanvas(d)
+	if out.WideInfo != nil {
+		normalizeInfoLine(out.WideInfo)
+	}
 	out.CreditsIcon = strings.ToLower(strings.TrimSpace(out.CreditsIcon))
 	out.CreditsBackdrop = strings.ToLower(strings.TrimSpace(out.CreditsBackdrop))
 	out.NetworkColor = strings.ToLower(strings.TrimSpace(out.NetworkColor))
@@ -231,8 +232,19 @@ func validateCanvas(d *CanvasDesign) error {
 		return nil
 	}
 	if d.LandscapeLook != nil {
+		if !validHighlightFacts(d.LandscapeLook.BadgeFacts) || !validHighlightLabels(d.LandscapeLook.BadgeLabels) {
+			return errors.New("invalid facts for the wide card's badge")
+		}
 		if err := d.LandscapeLook.Validate(); err != nil {
 			return err
+		}
+	}
+	if v := d.WideInfo; v != nil {
+		if err := validateInfoLine(v); err != nil {
+			return err
+		}
+		if v.Kind != "bar" && (v.Bar == nil || !v.Bar.Edge) {
+			return errors.New("a wide card shows its score as a bar or an edge strip")
 		}
 	}
 	if len(d.Objects) > builtinCanvasObjects || len(d.Elements) > maxCanvasElements || utf8.RuneCountInString(d.Text) > 80 {
@@ -342,6 +354,10 @@ func validateCanvas(d *CanvasDesign) error {
 		seen[id] = true
 	}
 	return nil
+}
+
+func (p ObjectPlacement) hasGeometry() bool {
+	return p.X != nil || p.Y != nil || (p.Scale != 0 && p.Scale != 1)
 }
 
 func (d *CanvasDesign) objectPlacement(id string) ObjectPlacement {
@@ -468,6 +484,7 @@ func canvasDataURL(mime string, data []byte) string {
 }
 
 type studioLayer struct {
+	wideLogo          *wideLook
 	safeArea          image.Rectangle
 	id                string
 	kind              string
@@ -514,18 +531,10 @@ func paintStudioLayers(ctx context.Context, dst *image.RGBA, design *CanvasDesig
 	w, h := dst.Bounds().Dx(), dst.Bounds().Dy()
 	if preview != nil {
 		var base bytes.Buffer
-		mime := "image/jpeg"
-		var err error
-		if preview.landscape && design != nil && design.LandscapeLook != nil {
-			mime = "image/png"
-			err = png.Encode(&base, dst)
-		} else {
-			err = jpeg.Encode(&base, dst, &jpeg.Options{Quality: 88})
-		}
-		if err != nil {
+		if err := jpeg.Encode(&base, dst, &jpeg.Options{Quality: 90}); err != nil {
 			return err
 		}
-		preview.Base = canvasDataURL(mime, base.Bytes())
+		preview.Base = canvasDataURL("image/jpeg", base.Bytes())
 		preview.Width, preview.Height = w, h
 		preview.Layers = []CanvasLayer{}
 	}
@@ -599,6 +608,8 @@ func paintStudioLayers(ctx context.Context, dst *image.RGBA, design *CanvasDesig
 		placedY := natY
 		if p.Y != nil {
 			placedY = *p.Y
+		} else if layer.wideLogo != nil && (p.X != nil || layerScale != 1) {
+			placedY = layer.wideLogo.automaticLogoY(bounds, placedX, layerScale)
 		}
 		if safe := layer.safeArea; !safe.Empty() {
 			safeArea = &canvasLayerArea{

@@ -29,7 +29,7 @@ type Lists struct {
 	// AddsOn reports whether some account takes an add. While none does, nothing
 	// new is kept: it would only be searched for.
 	AddsOn func() bool
-	// Known reports whether every live server knows ShowStep. While one does not,
+	// Known reports whether every live server knows SchemaStep. While one does not,
 	// nothing is done.
 	Known func(context.Context) (bool, error)
 	// MaySee is Service.MaySee, for the watchlists that ask (asks).
@@ -195,7 +195,7 @@ const (
 // one of them. What is at work already ends the step it is in. One that failed is
 // put off and holds up nothing.
 func (s *Store) Departures(ctx context.Context) (due bool, err error) {
-	if ok, err := s.applied(ctx, "keep", listStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return false, err
 	}
 	now, err := s.DatabaseTime(ctx)

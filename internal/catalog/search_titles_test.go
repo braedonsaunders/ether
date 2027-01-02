@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -529,7 +528,6 @@ func TestColdTitlePickerMatchesTitleIndex(t *testing.T) {
 	c, ctx := coldSpellTestCatalog(t)
 	// PostgreSQL builds its stored search indexes after startup. Complete
 	// that work while keeping the in-memory title snapshot cold.
-	c.RunPostgresStoredLexicon(t.Context())
 	if ready, err := c.StoredSearchReady(ctx); err != nil || !ready {
 		t.Fatal("stored search is still pending after the fixture upgrade")
 	}
@@ -549,82 +547,4 @@ func TestColdTitlePickerMatchesTitleIndex(t *testing.T) {
 			t.Errorf("picker %q = %v, title index = %v", q, got[q], want)
 		}
 	}
-}
-
-func TestSQLiteTitlePickerSeeksRankedPostings(t *testing.T) {
-	c := newChunkTestCatalog(t)
-	if store.DialectOf(c.db) != store.SQLite {
-		t.Skip("SQLite picker postings")
-	}
-	ctx := core.WithLocalResponse(core.WithExplicitSearch(t.Context()))
-	if ready, err := c.StoredSearchReady(ctx); err != nil || !ready || !c.storedRankReady(ctx) {
-		t.Fatal("stored posting ranks are pending")
-	}
-	const pageSize = 20
-	const window = 4 * pageSize
-	types := []core.MediaType{core.TypeMovie}
-	released := c.now().Add(-365 * 24 * time.Hour)
-	var titles []core.Title
-	for i := range storedPostingCompleteRead + 1 {
-		titles = append(titles, core.Title{
-			Key:               core.MovieKey(int64(i + 1)),
-			Type:              core.TypeMovie,
-			Title:             fmt.Sprintf("Star Light %d", i),
-			OriginalTitle:     fmt.Sprintf("Starshine %d", i),
-			AlternativeTitles: []string{fmt.Sprintf("Starlight %d", i)},
-			Released:          released,
-			Popularity:        float64(500 - i),
-		})
-	}
-	// This matches the short driver h:sta without belonging to the target range.
-	if err := c.upsert(ctx, core.Title{
-		Key: core.MovieKey(900), Type: core.TypeMovie, Title: "Station", Released: released, Popularity: 1000,
-	}, upsertOpts{browsable: true}); err != nil {
-		t.Fatal(err)
-	}
-	check := func(t *testing.T, wantCount int) {
-		t.Helper()
-		arms, err := c.titlePostingArms(ctx, parseSearchQuery("star"), types, false, false, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// The first four matches fail admission. Each arm must spend its
-		// prefix on distinct admitted keys even when their names overlap.
-		visible := "t.key>? AND t.adult=0"
-		visibleArgs := []any{core.MovieKey(4)}
-		original := c.renderStoredPostingRanks(ctx, arms, visible, visibleArgs, window, false)
-		picker := c.renderPostingRanks(ctx, arms, visible, visibleArgs, window, false, true)
-		if strings.Contains(picker.sql, "posting_hits") ||
-			strings.Count(picker.sql, "picker_postings AS MATERIALIZED") != strings.Count(picker.sql, "picker_cutoff AS MATERIALIZED") ||
-			!strings.Contains(picker.sql, "picker_cutoff AS MATERIALIZED") ||
-			!strings.Contains(picker.sql, "p.gram=? AND p.tier=?") {
-			t.Fatalf("picker did not reuse short ranges and seek ranked tiers: %s", picker.sql)
-		}
-		want, err := c.readLexemeRankSource(ctx, original.groupTitles(), UnmatchedTitleName, window)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := c.readLexemeRankSource(ctx, picker.groupTitles(), UnmatchedTitleName, window)
-		if err != nil || len(got) != wantCount || !slices.Equal(got, want) {
-			t.Fatalf("picker ranks = %+v, want %d hits matching %+v, error = %v", got, wantCount, want, err)
-		}
-		for _, hit := range got {
-			if hit.Key <= core.MovieKey(4) || hit.Key == core.MovieKey(900) {
-				t.Fatalf("picker admitted unexpected key %v", hit.Key)
-			}
-		}
-		page, err := c.Search(WithTitlePicker(ctx), "star", types, pageSize)
-		if err != nil || len(page) != pageSize {
-			t.Fatalf("picker returned %d titles, want %d, error = %v", len(page), pageSize, err)
-		}
-	}
-	const firstBatch = 25
-	if err := c.upsertMany(ctx, titles[:firstBatch], upsertOpts{browsable: true}); err != nil {
-		t.Fatal(err)
-	}
-	t.Run("short ranges", func(t *testing.T) { check(t, firstBatch-4) })
-	if err := c.upsertMany(ctx, titles[firstBatch:], upsertOpts{browsable: true}); err != nil {
-		t.Fatal(err)
-	}
-	t.Run("common ranges", func(t *testing.T) { check(t, window) })
 }
