@@ -19,6 +19,11 @@ type fixtureHost struct {
 	history []byte
 }
 
+// Settings and Log answer what the runtime asks by itself. On the nil host each
+// would be a recovered fault, which ends the process on Windows with an AMX
+// processor (golang/go#81238).
+func (h fixtureHost) Settings(context.Context) (map[string]any, error)          { return nil, nil }
+func (h fixtureHost) Log(context.Context, string, string, map[string]any) error { return nil }
 func (h fixtureHost) ViewerGranted(context.Context) (json.RawMessage, error) {
 	return json.RawMessage(`[{"id":1,"name":"Viewer"}]`), nil
 }
