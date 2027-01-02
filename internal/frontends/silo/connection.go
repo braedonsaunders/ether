@@ -44,13 +44,14 @@ func (i *instance) probePath(r *http.Request) (label, key string) {
 	if !ok || ip.IsUnspecified() {
 		return "remote", ""
 	}
-	var home []string
+	var home, away []string
 	if i.host.HostConfig != nil {
-		home = i.host.HostConfig().Server.HomeNetworks
+		server := i.host.HostConfig().Server
+		home, away = server.HomeNetworks, server.AwayNetworks
 	}
 	label = "remote"
 	ip = ip.Unmap().WithZone("")
-	if clientnet.PlaybackLAN(ip, home) {
+	if clientnet.PlaybackLAN(ip, home, away) {
 		label = "local"
 	}
 	if ip.Is6() {

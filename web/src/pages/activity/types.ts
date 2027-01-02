@@ -280,6 +280,9 @@ export type PlayTimeline = {
 };
 
 export function networkReasonLabel(reason?: string): string {
+  const away = reason?.match(/^Remote network \(source ([^,]+), listed in Away networks\)$/);
+  if (away)
+    return t("Remote network (source {ip}, listed in Away networks)", { ip: away[1] ?? "" });
   const match = reason?.match(/^Home network \(source ([^,]+), listed in Home networks\)$/);
   return match
     ? t("Home network (source {ip}, listed in Home networks)", { ip: match[1] ?? "" })

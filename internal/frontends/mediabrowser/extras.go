@@ -529,7 +529,8 @@ func (i *instance) playbackLAN(ip netip.Addr) bool {
 	if i.host.HostConfig == nil {
 		return clientnet.LAN(ip)
 	}
-	return clientnet.PlaybackLAN(ip, i.host.HostConfig().Server.HomeNetworks)
+	server := i.host.HostConfig().Server
+	return clientnet.PlaybackLAN(ip, server.HomeNetworks, server.AwayNetworks)
 }
 
 // prerollPlayback answers PlaybackInfo for a pre-roll: a direct-play MP4.

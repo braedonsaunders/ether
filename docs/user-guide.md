@@ -1191,6 +1191,12 @@ A rule under **Releases › Rules** can apply to movies, to episodes or to both,
 and to the libraries you choose. To give shows their own quality, make a profile
 for them and add a rule for **Episodes** that uses it.
 
+To limit playback over a VPN, add the [VPN client addresses](install.md#count-vpn-clients-as-away-from-home)
+under **Apps › Overview › Away from home › Away networks**. In **Releases › Rules**,
+choose the devices, set **Where** to **Away** and enter a **Max bitrate**
+such as 20 Mbps. The limit applies per stream. The same devices can still
+use home quality when they connect from their usual Wi-Fi addresses.
+
 A new install starts with 4K, 1080p and 720p profiles, and everyone gets 4K.
 Upgrading from v0.3.20 or earlier: profiles there served either movies or shows.
 Ether moves them once, when the server starts. A movie profile and a show profile

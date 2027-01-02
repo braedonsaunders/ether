@@ -415,6 +415,8 @@ export const entries: Record<string, Explain> = {
     label: msg("Where"),
     summary: msg("Whether the rule applies at home, away or both."),
     what: msg("Limits the rule to plays at home, plays away from home, or both."),
+    suggestion: msg("Away networks take priority over Home networks."),
+    related: ["awayNetworks", "homeNetworks"],
   },
   "rule-what": {
     label: msg("What"),

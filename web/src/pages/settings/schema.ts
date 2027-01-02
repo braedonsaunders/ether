@@ -181,6 +181,7 @@ const ON_THIS_COMPUTER = new Set([
   "machineIdentifier",
   "trustedProxyCIDRs",
   "homeNetworks",
+  "awayNetworks",
 ]);
 
 /**
@@ -337,6 +338,13 @@ export const AWAY: FieldGroup[] = localized(() => [
         kind: "list",
         placeholder: "203.0.113.10, 2001:db8:1::/56, home.example.com",
         help: t("Your public IP, subnet or host name. Private addresses already count as home."),
+      },
+      {
+        key: "awayNetworks",
+        label: t("Away networks"),
+        kind: "list",
+        placeholder: "192.168.178.201-192.168.178.254, 10.8.0.0/24",
+        help: t("Treat these addresses as away for playback, even on a private network."),
       },
     ],
     more: [

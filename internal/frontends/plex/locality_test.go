@@ -22,6 +22,7 @@ func TestSourceIPDecidesLocalityOverDecisionLocationParam(t *testing.T) {
 	cfg := config.Defaults(t.TempDir())
 	cfg.Server.TrustedProxyCIDRs = []string{"172.16.50.5"}
 	cfg.Server.HomeNetworks = []string{"198.51.100.8", "2001:db8:cc00::/56"}
+	cfg.Server.AwayNetworks = []string{"192.168.178.201-254"}
 	cfg.Transcode.RemoteMaxBitrateKbps = 8000
 
 	uploadCapCalls := 0
@@ -112,6 +113,13 @@ func TestSourceIPDecidesLocalityOverDecisionLocationParam(t *testing.T) {
 	}
 	uploadCapCalls = 0
 
+	sendDecision("172.16.50.5:41004", "192.168.178.201", "configured-away", "sess-vpn", "lan")
+	if !f.trans.lastCaps.Remote || f.trans.lastCaps.MaxBitrateKbps != 6000 || uploadCapCalls == 0 {
+		t.Fatalf("VPN bypassed remote limits: %+v, upload cap calls %d", f.trans.lastCaps, uploadCapCalls)
+	}
+	sendTimeline("172.16.50.5:41004", "192.168.178.201", "configured-away", "sess-vpn")
+	uploadCapCalls = 0
+
 	// 3. Public IPv4 client behind trusted reverse proxy claiming location=lan stays remote:
 	// remote bitrate cap and upload budget cap BOTH apply.
 	sendDecision("172.16.50.5:41002", "203.0.113.10", "wan-lan-claim", "sess-wan-lan", "lan")
@@ -153,6 +161,7 @@ func TestSourceIPDecidesLocalityOverDecisionLocationParam(t *testing.T) {
 		got[v.Player.MachineID] = struct{ addr, local, loc string }{v.Player.Address, v.Player.Local, v.Session.Location}
 	}
 	for id, want := range map[string]struct{ addr, local, loc string }{
+		"configured-away": {"192.168.178.201", "0", "wan"},
 		"configured-home": {"198.51.100.8", "1", "lan"},
 		"lan-wan-claim":   {"192.168.3.10", "1", "lan"},
 		"lan-v6-claim":    {"2001:db8:abcd:1::42", "1", "lan"},

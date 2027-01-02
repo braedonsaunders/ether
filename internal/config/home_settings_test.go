@@ -44,7 +44,7 @@ func TestHomeSettings(t *testing.T) {
 func TestEverySettingOfTheServerIsNamedForHome(t *testing.T) {
 	const nothing, seen, limit = "nothing", "seen", "limit"
 	server := map[string]string{"MediaDelivery": nothing, "MediaDeliveryProviders": nothing, "NodeRoles": nothing, "InternalAddress": nothing, "StartupAnimation": nothing, "TrustedProxyCIDRs": nothing,
-		"HomeNetworks": limit, "AllowRemoteConsole": nothing, "PortExplicit": nothing, "Port": nothing, "ConsolePort": nothing, "DisableConsoleOnMainPort": nothing,
+		"HomeNetworks": limit, "AwayNetworks": limit, "AllowRemoteConsole": nothing, "PortExplicit": nothing, "Port": nothing, "ConsolePort": nothing, "DisableConsoleOnMainPort": nothing,
 		"PrivatePort": nothing, "BindAddress": nothing, "FriendlyName": seen, "ResumeAfterSeconds": seen, "PausedStreamMinutes": nothing, "MachineIdentifier": seen,
 		"LogLevel": nothing, "DefaultStreamLimit": nothing, "MaxStreams": nothing, "ClusterWeight": nothing, "WebFrameOrigins": nothing, "Contact": nothing}
 	live := map[string]string{"NodeID": nothing, "ServerNodes": nothing, "OfferToApps": limit, "TimeshiftMinutes": nothing, "LatencyProfile": nothing,

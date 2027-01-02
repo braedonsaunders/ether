@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -13,6 +14,15 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 )
+
+func TestPlaybackLANAwayNetworks(t *testing.T) {
+	var cfg frontend.HostConfig
+	cfg.Server.AwayNetworks = []string{"192.168.178.201-254"}
+	i := instance{host: frontend.Host{HostConfig: func() frontend.HostConfig { return cfg }}}
+	if i.playbackLAN(netip.MustParseAddr("192.168.178.201")) || !i.playbackLAN(netip.MustParseAddr("192.168.178.200")) {
+		t.Fatal("unexpected playback locality at VPN range boundary")
+	}
+}
 
 func TestPlaybackInfoReportsEtherProducedSourcesAsLocal(t *testing.T) {
 	for _, protocol := range []string{"jellyfin", "emby"} {

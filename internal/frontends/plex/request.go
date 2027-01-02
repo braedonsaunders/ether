@@ -59,7 +59,7 @@ type Request struct {
 	hideUnwatchedEpisodeCounts bool
 	wideCardOverlays           bool
 	RemoteIP                   netip.Addr
-	Remote                     bool // not on a private/loopback network
+	Remote                     bool // away for playback
 	Secure                     bool // TLS directly or https via a trusted proxy
 
 	User *frontend.User
@@ -211,10 +211,10 @@ func pagingParam(r *http.Request, name string) (string, bool) {
 // ParseRequest builds the request context from an HTTP request. Forwarded
 // headers are considered only for loopback peers and configured trusted proxies.
 func ParseRequest(r *http.Request, trusted ...netip.Prefix) *Request {
-	return parseRequest(r, trusted, nil)
+	return parseRequest(r, trusted, nil, nil)
 }
 
-func parseRequest(r *http.Request, trusted []netip.Prefix, home []string) *Request {
+func parseRequest(r *http.Request, trusted []netip.Prefix, home, away []string) *Request {
 	pr := &Request{
 		path:             r.URL.Path,
 		enrichment:       new(enrichmentReadStatus),
@@ -281,7 +281,7 @@ func parseRequest(r *http.Request, trusted []netip.Prefix, home []string) *Reque
 		pr.Format = model.JSON
 	}
 	pr.RemoteIP, _ = clientnet.ClientNet(r, trusted...)
-	pr.Remote = !clientnet.PlaybackLAN(pr.RemoteIP, home)
+	pr.Remote = !clientnet.PlaybackLAN(pr.RemoteIP, home, away)
 	pr.Secure = requestIsSecure(r, trusted...)
 	return pr
 }

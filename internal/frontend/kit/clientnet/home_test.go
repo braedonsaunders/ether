@@ -16,7 +16,7 @@ func TestHomeEntryValidation(t *testing.T) {
 			t.Errorf("NormalizeHomeEntry(%q) = %q, %v; want %q", raw, got, err, want)
 		}
 	}
-	if !PlaybackLAN(netip.MustParseAddr("192.168.7.129"), nil) {
+	if !PlaybackLAN(netip.MustParseAddr("192.168.7.129"), nil, nil) {
 		t.Fatal("private addresses should count as home without any entries")
 	}
 	for _, valid := range []string{"203.0.113.8", "2001:db8:1200::/56", "Home.Example.com.", " ::ffff:203.0.113.8/128 "} {
@@ -45,7 +45,7 @@ func TestHomeDNSRefreshDoesNotGrantProxyTrust(t *testing.T) {
 	if reason := LocalityReason(old.String(), false, entries...); reason != "Home network (source 203.0.113.8, listed in Home networks)" {
 		t.Fatalf("home reason = %q", reason)
 	}
-	if !PlaybackLAN(ipv6, entries) || LAN(old) || LAN(ipv6) || len(ProxyPrefixes([]string{name})) != 0 {
+	if !PlaybackLAN(ipv6, entries, nil) || LAN(old) || LAN(ipv6) || len(ProxyPrefixes([]string{name})) != 0 {
 		t.Fatal("public DNS answers must apply only to playback")
 	}
 
@@ -73,14 +73,14 @@ func TestHomeDNSRefreshDoesNotGrantProxyTrust(t *testing.T) {
 	table[name] = []netip.Addr{updated}
 	mu.Unlock()
 	refresh(true)
-	if PlaybackLAN(old, entries) || PlaybackLAN(ipv6, entries) || !PlaybackLAN(updated, entries) {
+	if PlaybackLAN(old, entries, nil) || PlaybackLAN(ipv6, entries, nil) || !PlaybackLAN(updated, entries, nil) {
 		t.Fatal("refresh did not replace both previous addresses")
 	}
 	mu.Lock()
 	delete(table, name)
 	mu.Unlock()
 	refresh(false)
-	if PlaybackLAN(updated, entries) {
+	if PlaybackLAN(updated, entries, nil) {
 		t.Fatal("expired DNS answer still matched")
 	}
 }

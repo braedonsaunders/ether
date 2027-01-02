@@ -695,11 +695,13 @@ func (a *App) frontendClientIP(req *http.Request) (netip.Addr, bool) {
 }
 
 func (a *App) playbackLAN(ip netip.Addr) bool {
-	return clientnet.PlaybackLAN(ip, a.cfg.Read().Server.HomeNetworks)
+	server := a.cfg.Read().Server
+	return clientnet.PlaybackLAN(ip, server.HomeNetworks, server.AwayNetworks)
 }
 
 func (a *App) playbackLocalityReason(ip string, remote bool) string {
-	return clientnet.LocalityReason(ip, remote, a.cfg.Read().Server.HomeNetworks...)
+	server := a.cfg.Read().Server
+	return clientnet.PlaybackReason(ip, remote, server.HomeNetworks, server.AwayNetworks)
 }
 
 func (a *App) refreshHomeNetworks(ctx context.Context) {
