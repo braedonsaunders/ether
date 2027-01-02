@@ -39,6 +39,14 @@ func (f *liveTrakt) Watchlist(context.Context, int64, int) ([]core.Title, error)
 	return titles, nil
 }
 
+// countedTrakt says how long the list is, as Trakt does: one without titles is empty.
+type countedTrakt struct{ *liveTrakt }
+
+func (f countedTrakt) WatchlistSnapshot(ctx context.Context, user int64) (core.WatchlistSnapshot, error) {
+	titles, err := f.Watchlist(ctx, user, f.max)
+	return core.WatchlistSnapshot{Titles: titles, Observed: len(titles), Complete: err == nil}, err
+}
+
 func (f *liveTrakt) SetWatchlist(_ context.Context, _ int64, title core.Title, add bool) (bool, error) {
 	if f.onRequest != nil {
 		f.onRequest(title.Key, add)
@@ -460,7 +468,7 @@ func TestTraktRemovalOfAnAddNoImportListed(t *testing.T) {
 			close(read)
 			<-resume
 		}
-		go func() { done <- s.syncSource(context.Background(), &core.User{ID: 1}, "trakt", trakt) }()
+		go func() { done <- s.syncSource(context.Background(), &core.User{ID: 1}, "trakt", countedTrakt{trakt}) }()
 		<-read
 		trakt.mu.Lock()
 		trakt.onRead = nil

@@ -67,7 +67,7 @@ func (s *Service) applyBulkAction(ctx context.Context, row *specRow, action stri
 		if _, dynamic := etherSource(row.spec); dynamic {
 			return false, nil
 		}
-		res, err := s.db.ExecContext(ctx, `UPDATE collections_specs SET rebuild_queued=1 WHERE id=?`, row.id)
+		res, err := s.db.ExecContext(ctx, `UPDATE collections_specs SET rebuild_queued=1,rebuild_pressed=1 WHERE id=?`, row.id)
 		if err == nil {
 			if n, _ := res.RowsAffected(); n == 0 {
 				err = core.ErrNotFound
@@ -79,13 +79,15 @@ func (s *Service) applyBulkAction(ctx context.Context, row *specRow, action stri
 	}
 }
 
+// queuedRebuilds tells the scheduler which specifications to read. A press
+// can be cancelled by an edit, so read it with the specification itself.
 func (s *Service) queuedRebuilds(ctx context.Context) (map[int64]bool, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id FROM collections_specs WHERE rebuild_queued=1`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	queued := make(map[int64]bool)
+	queued := map[int64]bool{}
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {

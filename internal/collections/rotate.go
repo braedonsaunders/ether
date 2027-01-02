@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/schedule"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func rotatingCollection(spec core.CollectionSpec) bool {
@@ -132,6 +133,7 @@ type refreshRetry struct {
 	delay    time.Duration
 	progress int  // the most that a try came to (buildResult.progress)
 	asked    bool // an owner's queued rebuild was among the tries
+	list     bool // of a collection that is made from lists, which waits also when it is whole
 }
 
 func (s *Service) refreshWaiting(row *specRow) bool {
@@ -145,7 +147,28 @@ func (s *Service) nextRefresh(row *specRow) (refreshRetry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	retry := s.refreshRetries[row.id]
-	return retry, (row.partialBuild || pluginAddonID(row.spec) != "") && retry.spec == row.rawSpec && s.now().Before(retry.next)
+	waits := row.partialBuild || pluginAddonID(row.spec) != "" || retry.list
+	return retry, waits && retry.spec == row.rawSpec && s.now().Before(retry.next)
+}
+
+// restBuild has a collection whose build was refused wait for its next regular time.
+func (s *Service) restBuild(row *specRow) {
+	every, now := s.refreshEvery(row.spec), s.now()
+	next := row.lastBuilt.Add(every)
+	if !next.After(now) {
+		next = now.Add(every)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.refreshRetries == nil {
+		s.refreshRetries = make(map[int64]refreshRetry)
+	}
+	s.refreshRetries[row.id] = refreshRetry{spec: row.rawSpec, next: next, list: true}
+}
+
+func (s *Service) resting(row *specRow) bool {
+	retry, waiting := s.nextRefresh(row)
+	return waiting && retry.list && !row.partialBuild
 }
 
 // recordRefresh spaces the next try after one that failed or was not whole. The
@@ -173,8 +196,8 @@ func (s *Service) recordRefresh(row *specRow, ms *memberSet, err error) (firstFa
 	firstFailure = retry.spec != row.rawSpec || retry.delay == 0
 	switch {
 	case firstFailure:
-		retry = refreshRetry{spec: row.rawSpec, delay: s.tick}
-	case row.partialBuild && progress > retry.progress:
+		retry = refreshRetry{spec: row.rawSpec, delay: s.tick, list: fromLists(row.spec)}
+	case (row.partialBuild || retry.list) && progress > retry.progress:
 		retry.delay = s.tick
 	default:
 		retry.delay = min(retry.delay*2, maxDelay)
@@ -340,6 +363,7 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 			continue
 		}
 		forced := queued[row.id]
+		pressed := forced && row.pressed
 		if !forced && (row.seasonal() || !s.due(row)) {
 			if at, ok := s.dueAt(row); ok && !row.seasonal() {
 				noteDue(row.id, at)
@@ -351,11 +375,14 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 			noteDue(row.id, time.Time{})
 			continue
 		}
-		if retry, waiting := s.nextRefresh(row); waiting && (!forced || !row.partialBuild || retry.asked) {
+		lists := addonID == "" && fromLists(row.spec)
+		if retry, waiting := s.nextRefresh(row); waiting && (!forced || !lists && (!row.partialBuild || retry.asked)) {
 			noteDue(row.id, retry.next)
 			continue
 		}
-		if next, waiting := s.fillWaiting(row); waiting {
+		// Only lists leave the queue on failure. Other queued builds
+		// still need the fill rest between attempts.
+		if next, waiting := s.fillWaiting(row); waiting && !(forced && lists) {
 			noteDue(row.id, next)
 			continue
 		}
@@ -372,24 +399,31 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 		if forced {
 			bctx = context.WithValue(bctx, freshListContextKey{}, true)
 		}
+		if pressed {
+			bctx = WithPress(bctx)
+		}
 		ms, err := s.build(bctx, row)
 		if addonID != "" {
 			addonBuilds[addonID]++
 		}
 		if err != nil {
-			if forced {
+			if forced && lists && ctx.Err() == nil && !errors.Is(err, errBuildSuperseded) {
+				s.leaveQueue(ctx, row, pressed) // it was tried, and waits now as any other
+			} else if forced {
 				s.noteAsked(row.id)
 			}
-			noteDue(row.id, time.Time{})
+			retry, waiting := s.nextRefresh(row)
+			if !waiting || !lists {
+				retry.next = time.Time{}
+			}
+			noteDue(row.id, retry.next)
 			if addonID == "" && ctx.Err() == nil {
 				s.log.Warn("collections: refresh failed", "collection", row.spec.Name, "err", err)
 			}
 			continue
 		}
 		if forced {
-			if _, err := s.db.ExecContext(ctx, `UPDATE collections_specs SET rebuild_queued=0 WHERE id=?`, row.id); err != nil {
-				s.log.Warn("collections: clear queued rebuild", "id", row.publicID(), "err", err)
-			}
+			s.leaveQueue(ctx, row, pressed)
 		}
 		if ms == nil {
 			noteDue(row.id, time.Time{})
@@ -412,6 +446,14 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 		s.recordScan(next)
 	}
 	return built
+}
+
+// leaveQueue takes out of the queue what was tried. Who pressed during the build of an
+// edit, or edited during that of a press, still has a build of their own to come.
+func (s *Service) leaveQueue(ctx context.Context, row *specRow, pressed bool) {
+	if _, err := s.db.ExecContext(ctx, `UPDATE collections_specs SET rebuild_queued=0,rebuild_pressed=0 WHERE id=? AND rebuild_pressed=?`, row.id, store.BoolInt(pressed)); err != nil {
+		s.log.Warn("collections: clear queued rebuild", "id", row.publicID(), "err", err)
+	}
 }
 
 // builtBefore is 0 for a collection that was never built, and 1 for the others.
@@ -465,13 +507,14 @@ func (s *Service) refreshSchedule(row *specRow) (last time.Time, interval time.D
 	if row.partialBuild {
 		return row.lastBuilt, s.tick, true
 	}
-	interval = refreshInterval(row.spec.Refresh)
-	minimum := s.minimumSourceRefresh(row.spec)
-	if row.spec.Refresh == RefreshLive && minimum == 0 {
-		interval = s.liveTTL
+	return row.lastBuilt, s.refreshEvery(row.spec), true
+}
+
+// refreshEvery is the time between two regular builds.
+func (s *Service) refreshEvery(sp core.CollectionSpec) time.Duration {
+	minimum := s.minimumSourceRefresh(sp)
+	if sp.Refresh == RefreshLive && minimum == 0 {
+		return s.liveTTL
 	}
-	if minimum > interval {
-		interval = minimum
-	}
-	return row.lastBuilt, interval, true
+	return max(refreshInterval(sp.Refresh), minimum)
 }

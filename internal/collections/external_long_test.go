@@ -29,6 +29,8 @@ type longLists struct {
 	shows int   // shows named in front of the films, on Trakt only
 	asked []int // pages requested since the last reset
 	fail  int   // page answered with an error, 0 for none
+	// counts: Trakt says how many items there are.
+	counts bool
 }
 
 func (l *longLists) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -64,8 +66,14 @@ func (l *longLists) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			items[i] = map[string]any{"type": "movie", "movie": map[string]any{"title": fmt.Sprintf("Film %d", f), "year": 2000, "ids": map[string]any{"tmdb": 700000 + f}}}
 		}
 		w.Header().Set("X-Pagination-Page-Count", strconv.Itoa(pages))
+		if l.counts {
+			w.Header().Set("X-Pagination-Item-Count", strconv.Itoa(len(entries)))
+		}
 		_ = json.NewEncoder(w).Encode(items)
 		return
+	}
+	if len(l.films) == 0 { // the page of an empty list says whose it is
+		fmt.Fprint(w, `<html><head><meta property="og:url" content="https://letterboxd.com/alice/list/long/"></head></html>`)
 	}
 	for _, f := range films {
 		fmt.Fprintf(w, `<div class="react-component" data-item-name="Film %d (2000)" data-item-slug="film-%d"></div>`, f, f)
@@ -97,6 +105,8 @@ func (e *emptyTMDB) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"status_message":"down"}`, http.StatusBadGateway)
 	case strings.HasPrefix(r.URL.Path, "/search/"):
 		fmt.Fprint(w, `{"page":1,"results":[],"total_pages":1,"total_results":0}`)
+	case r.URL.Path == "/find/tt0000062":
+		fmt.Fprint(w, `{"movie_results":[],"tv_results":[],"tv_episode_results":[{"id":62,"name":"An Episode","show_id":502}]}`)
 	case strings.HasPrefix(r.URL.Path, "/find/"):
 		fmt.Fprint(w, `{"movie_results":[],"tv_results":[],"tv_episode_results":[]}`)
 	case e.film(r.URL.Path) > 0:

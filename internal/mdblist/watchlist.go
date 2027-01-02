@@ -114,6 +114,7 @@ func (w *WatchlistSource) WatchlistSnapshot(ctx context.Context, userID int64) (
 		return snapshot, err
 	}
 	var items []watchlistItem
+	var count core.ListCount
 	var expected *int
 	seen := map[watchlistIdentity]bool{}
 	for {
@@ -131,8 +132,14 @@ func (w *WatchlistSource) WatchlistSnapshot(ctx context.Context, userID int64) (
 		if snapshot.Observed > maxItems || (expected != nil && *expected > maxItems) {
 			return snapshot, nil
 		}
+		blank := 0
 		for _, item := range page {
-			if seen[item.identity()] {
+			if _, other := item.kind(); other {
+				count.Other++
+			}
+			if item.blank() {
+				blank++
+			} else if seen[item.identity()] {
 				return snapshot, errors.New("MDBList watchlist repeated an item on another page")
 			}
 		}
@@ -143,13 +150,17 @@ func (w *WatchlistSource) WatchlistSnapshot(ctx context.Context, userID int64) (
 		if expected != nil && (len(items) > *expected || (len(page) == 0 && len(items) < *expected)) {
 			return snapshot, errors.New("MDBList watchlist did not match its reported total")
 		}
+		count.Total = expected
+		count.Page(len(page), blank, false)
 		if (expected != nil && len(items) == *expected) || (expected == nil && len(page) < pageSize) {
 			break
 		}
 	}
 	snapshot.Titles, err = w.watchlistTitles(ctx, items, len(items), true)
-	snapshot.Complete = err == nil
-	return snapshot, err
+	if err != nil {
+		return snapshot, err
+	}
+	return snapshot, snapshot.Finish("MDBList watchlist", &count)
 }
 
 type watchlistIdentity struct {
@@ -158,8 +169,22 @@ type watchlistIdentity struct {
 	item watchlistItem
 }
 
+// kind is what the item is said to be (core.ListedKind).
+func (it watchlistItem) kind() (kind core.MediaType, other bool) {
+	if strings.TrimSpace(it.MediaType) != "" {
+		return core.ListedKind(it.MediaType)
+	}
+	return core.ListedKind(it.Type)
+}
+
+// blank reports whether the item says nothing by which a title can be found.
+func (it watchlistItem) blank() bool {
+	return strings.TrimSpace(it.Title) == "" && it.IMDB == "" && it.IMDBAlt == "" &&
+		firstPositiveInt64(it.TMDBID, it.TMDBIDAlt, it.IDs.TMDB, it.ID, it.TVDB, it.TVDBAlt) == 0
+}
+
 func (it watchlistItem) identity() watchlistIdentity {
-	kind, _ := watchlistMediaType(it)
+	kind, _ := it.kind()
 	id := firstPositiveInt64(it.TMDBID, it.TMDBIDAlt, it.IDs.TMDB, it.ID)
 	if kind != "" && id > 0 {
 		return watchlistIdentity{kind: kind, id: id}
@@ -183,8 +208,8 @@ func (w *WatchlistSource) watchlistTitles(ctx context.Context, items []watchlist
 		if len(out) >= limit {
 			break
 		}
-		typ, ok := watchlistMediaType(it)
-		if !ok {
+		typ, _ := it.kind()
+		if typ == "" {
 			continue
 		}
 		tmdbID := firstPositiveInt64(it.TMDBID, it.TMDBIDAlt, it.IDs.TMDB, it.ID)
@@ -266,21 +291,6 @@ func decodeWatchlistItems(raw []byte) ([]watchlistItem, *int, error) {
 	out = append(out, obj.Movies...)
 	out = append(out, obj.Shows...)
 	return out, obj.Total, nil
-}
-
-func watchlistMediaType(it watchlistItem) (core.MediaType, bool) {
-	raw := strings.ToLower(strings.TrimSpace(it.MediaType))
-	if raw == "" {
-		raw = strings.ToLower(strings.TrimSpace(it.Type))
-	}
-	switch raw {
-	case "movie", "movies":
-		return core.TypeMovie, true
-	case "show", "shows", "tv", "series":
-		return core.TypeShow, true
-	default:
-		return "", false
-	}
 }
 
 func firstPositiveInt64(nums ...json.Number) int64 {

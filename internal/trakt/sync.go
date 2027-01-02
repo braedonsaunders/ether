@@ -1,6 +1,7 @@
 package trakt
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,7 +10,6 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -1195,6 +1195,7 @@ func (c *Client) WatchlistSnapshot(ctx context.Context, userID int64) (core.Watc
 	const maxItems = 10000
 	var items []watchlistItem
 	pages, total, pageSize := 0, -1, 0
+	var count core.ListCount
 	type identity struct {
 		kind core.MediaType
 		ids  traktIDs
@@ -1235,8 +1236,15 @@ func (c *Client) WatchlistSnapshot(ctx context.Context, userID int64) (core.Watc
 		if pages > maxPages || total > maxItems || snapshot.Observed > maxItems {
 			return snapshot, nil
 		}
+		blank := 0
 		for _, it := range batch {
 			title, kind := it.title()
+			says := cmp.Or(title, it.Movie, it.Show)
+			if _, other := core.ListedKind(it.Type); other {
+				count.Other++
+			} else if says == nil || says.Title == "" && says.IDs == (traktIDs{}) {
+				blank++
+			}
 			if title == nil || title.IDs == (traktIDs{}) {
 				continue
 			}
@@ -1251,6 +1259,10 @@ func (c *Client) WatchlistSnapshot(ctx context.Context, userID int64) (core.Watc
 			seen[key] = true
 		}
 		items = append(items, batch...)
+		if count.Pages = pages; total >= 0 {
+			count.Total = &total
+		}
+		count.Page(len(batch), blank, page < pages)
 		if page >= pages {
 			if total >= 0 && total != snapshot.Observed {
 				return snapshot, errors.New("Trakt watchlist did not match its reported total")
@@ -1263,14 +1275,16 @@ func (c *Client) WatchlistSnapshot(ctx context.Context, userID int64) (core.Watc
 	}
 	var err error
 	snapshot.Titles, err = c.watchlistTitles(ctx, items, len(items), true)
-	snapshot.Complete = err == nil
+	if err != nil {
+		return snapshot, err
+	}
 	for _, it := range items {
 		if title, typ := it.title(); title != nil && title.IDs.TMDB == 0 {
 			snapshot.Unidentified = append(snapshot.Unidentified, core.Title{Type: typ, Title: title.Title, Year: title.Year,
 				IDs: core.IDs{IMDB: title.IDs.IMDB, TVDB: title.IDs.TVDB}})
 		}
 	}
-	return snapshot, err
+	return snapshot, snapshot.Finish("Trakt watchlist", &count)
 }
 
 func (c *Client) watchlistPage(ctx context.Context, userID int64, path string) ([]watchlistItem, http.Header, error) {
@@ -1290,14 +1304,13 @@ func (c *Client) watchlistPage(ctx context.Context, userID int64, path string) (
 }
 
 func (it watchlistItem) title() (*traktTitle, core.MediaType) {
-	switch strings.ToLower(it.Type) {
-	case "movie":
-		return it.Movie, core.TypeMovie
-	case "show":
-		return it.Show, core.TypeShow
-	default:
-		return nil, ""
+	switch kind, _ := core.ListedKind(it.Type); kind {
+	case core.TypeMovie:
+		return it.Movie, kind
+	case core.TypeShow:
+		return it.Show, kind
 	}
+	return nil, ""
 }
 
 func (c *Client) watchlistTitles(ctx context.Context, items []watchlistItem, limit int, strict bool) ([]core.Title, error) {

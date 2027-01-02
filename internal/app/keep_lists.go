@@ -111,7 +111,7 @@ func (a *App) storedCollection(ctx context.Context, id int64) (keep.ListReading,
 	case l.ByHand && len(l.Titles) == 0: // a build that finds it empty again keeps its time
 		mark = markOfNow()
 	}
-	return keep.ListReading{Name: l.Name, Titles: l.Titles, Stamp: keep.ListStamp{l.Origin: mark}, Settled: !l.Partial, Here: l.ByHand}, nil
+	return keep.ListReading{Name: l.Name, Titles: l.Titles, Stamp: keep.ListStamp{l.Origin: mark}, Settled: !l.Partial, Longer: l.Longer, InOrder: l.InOrder, Gaps: l.Gaps, Here: l.ByHand}, nil
 }
 
 var lastMarkOfNow atomic.Int64
@@ -140,7 +140,9 @@ func (a *App) storedWatchlist(ctx context.Context, viewer int64) (keep.ListReadi
 	for _, s := range l.Sources {
 		out.Stamp[s.Name+" "+s.Account] = s.Mark
 		out.Settled = out.Settled && s.Mark != "" // else what it has is still to come
+		out.Gaps = out.Gaps || s.Gaps
 	}
+	out.Longer = out.Gaps
 	return out, nil
 }
 

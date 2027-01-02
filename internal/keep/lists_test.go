@@ -962,6 +962,111 @@ func TestListTitleGone(t *testing.T) {
 	}
 }
 
+// What is not among the titles that were read of a longer list is not missing from it: it
+// can be behind them. It only is not among the first ones, if those were all read.
+func TestListLongerThanItsReading(t *testing.T) {
+	film := core.MovieKey(1)
+	third := []core.RatingKey{core.MovieKey(2), core.MovieKey(3), film}
+	for _, c := range []struct {
+		name    string
+		choice  ListChoice
+		longer  bool
+		inOrder bool
+		gaps    bool
+		has     []core.RatingKey // then
+		want    ListState
+	}{
+		{"all of it was read", ListChoice{}, false, true, false, films(2, 4), ""},
+		{"it goes on", ListChoice{}, true, true, false, films(2, 4), ListKept},
+		{"the first three, all of it read", ListChoice{First: 3}, false, true, false, films(2, 4), ""},
+		{"the first three, and it goes on", ListChoice{First: 3}, true, true, false, films(2, 4), ""},
+		{"the first three by another order, and it goes on", ListChoice{First: 3}, true, false, false, films(2, 4), ListKept},
+		{"the first four, and it goes on after them", ListChoice{First: 4}, true, true, false, films(2, 4), ""},
+		{"the first five, and it goes on after four", ListChoice{First: 5}, true, true, false, films(2, 4), ListKept},
+		{"it has a gap", ListChoice{}, true, false, true, films(2, 4), ListKept},
+		{"the first two, and it is the third now", ListChoice{First: 2}, false, true, false, third, ListBeyond},
+		{"the first two, it is the third, and the list goes on", ListChoice{First: 2}, true, true, false, third, ListBeyond},
+		{"the first two by another order, it is the third, and the list goes on", ListChoice{First: 2}, true, false, false, third, ListBeyond},
+		{"the first two, it is the third, and the list has a gap", ListChoice{First: 2}, true, false, true, third, ListKept},
+		{"the first two, it is away, and the list has a gap", ListChoice{First: 2}, true, false, true, films(2, 4), ListKept},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newListsWorld(t, c.choice, films(1, 3)...)
+			w.feed()
+			if state := w.states()[film]; state != ListKept {
+				t.Fatalf("%q at first", state)
+			}
+			read := w.feeder.Read
+			w.feeder.Read = func(ctx context.Context, source string) (ListReading, error) {
+				in, err := read(ctx, source)
+				in.Longer, in.InOrder, in.Gaps = c.longer, c.inOrder, c.gaps
+				return in, err
+			}
+			for n := range listGoneReadings + 1 {
+				w.clock.db, w.stamp = w.clock.db.Add(listGoneAfter), ListStamp{"ether": fmt.Sprint("later ", n)}
+				w.read(c.has...)
+			}
+			if state := w.states()[film]; state != c.want {
+				t.Errorf("%q, want %q", state, c.want)
+			}
+			if _, kept := w.keep(film); kept != (c.want == ListKept) {
+				t.Errorf("is kept: %t", kept)
+			}
+		})
+	}
+}
+
+// While a list has a gap "the first N" stays N: nothing goes, and no new one comes beyond
+// N that are kept. Without a number new ones come as always.
+func TestFirstOnesOfAListWithAGap(t *testing.T) {
+	for _, first := range []int{0, 2} {
+		w := newListsWorld(t, ListChoice{First: first}, films(1, 2)...)
+		w.feed()
+		gaps, read := true, w.feeder.Read
+		w.feeder.Read = func(ctx context.Context, source string) (ListReading, error) {
+			in, err := read(ctx, source)
+			in.Longer, in.Gaps = gaps, gaps
+			return in, err
+		}
+		has := films(1, 2)
+		next := func(new core.RatingKey) {
+			has = append([]core.RatingKey{new}, has...)
+			w.clock.db, w.stamp = w.clock.db.Add(listGoneAfter), ListStamp{"ether": new.String()}
+			w.read(has...)
+		}
+		for n := range 12 {
+			next(core.MovieKey(int64(10 + n)))
+			want := 2
+			if first == 0 {
+				want = 3 + n
+			}
+			if got := w.now().Titles; got[ListKept] != want || got[ListWaiting] != 0 {
+				t.Fatalf("first %d, reading %d: %v", first, n, got)
+			}
+			if states := w.states(); states[core.MovieKey(1)] != ListKept || states[core.MovieKey(2)] != ListKept {
+				t.Fatalf("first %d, reading %d: %v", first, n, states)
+			}
+		}
+		if first == 0 {
+			continue
+		}
+		// A place that is free again goes to the first of them.
+		must(w.svc.Stop(t.Context(), keeper, core.MovieKey(2)))
+		next(core.MovieKey(50))
+		if states := w.states(); states[core.MovieKey(50)] != ListKept || states[core.MovieKey(21)] != ListBeyond || w.now().Titles[ListKept] != 2 {
+			t.Errorf("one was stopped: %v", states)
+		}
+		// All of it came again: the first ones are those at the top.
+		gaps = false
+		for n := range listGoneReadings + 1 {
+			next(core.MovieKey(int64(60 + n)))
+		}
+		if states := w.states(); states[core.MovieKey(63)] != ListKept || states[core.MovieKey(1)] == ListKept {
+			t.Errorf("without a gap: %v", states)
+		}
+	}
+}
+
 // Nothing is begun for a title that waits and is missing, by whatever reading, and it
 // goes on when it is back.
 func TestListWaitingTitleMissing(t *testing.T) {
@@ -1335,7 +1440,7 @@ func TestListOff(t *testing.T) {
 		t.Error(got)
 	}
 	l := must(w.svc.SwitchOnList(ctx, actor(2, "sources.manage"), ListChoice{Source: "a:1"}))
-	if l.ID != w.list.ID || l.By != 2 || !l.On || !l.SettledAt.IsZero() {
+	if l.ID != w.list.ID || must(w.s.ListAt(ctx, "a:1")).By != 2 || !l.On || !l.SettledAt.IsZero() {
 		t.Errorf("%+v", l)
 	}
 	w.feed()

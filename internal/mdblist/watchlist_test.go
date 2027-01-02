@@ -3,6 +3,7 @@ package mdblist
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -105,5 +106,87 @@ func TestWatchlistAccount(t *testing.T) {
 	}
 	if _, err := src.WatchlistSnapshot(t.Context(), 1); !errors.Is(err, unread) {
 		t.Fatalf("a snapshot without the key: %v", err)
+	}
+}
+
+// An empty watchlist is one with a total of none.
+func TestEmptyWatchlistIsSaid(t *testing.T) {
+	for body, unsaid := range map[string]bool{`{"items":[],"total":0}`: false, `{"items":[]}`: true, `[]`: true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }))
+		src := &WatchlistSource{Client: Client{BaseURL: srv.URL, HTTP: srv.Client()}, OwnerKey: func(context.Context, int64) (string, error) { return "k", nil }}
+		got, err := src.WatchlistSnapshot(context.Background(), 1)
+		if err != nil || !got.Complete || got.Unsaid != unsaid {
+			t.Errorf("%s: %+v, %v", body, got, err)
+		}
+		srv.Close()
+	}
+}
+
+// A watchlist of items that name no title was not read. With some of them it takes no title
+// away.
+func TestWatchlistItemsOfNothing(t *testing.T) {
+	for body, capped := range map[string]bool{`[{}]`: false, `[null]`: false, `{"items":[{"id":0}],"total":1}`: false, `[{},{"title":"A name alone"}]`: true} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }))
+		src := &WatchlistSource{Client: Client{BaseURL: srv.URL, HTTP: srv.Client()}, OwnerKey: func(context.Context, int64) (string, error) { return "k", nil }}
+		if got, err := src.WatchlistSnapshot(t.Context(), 1); (err == nil) != capped || got.Complete || got.Capped != capped || err != nil && !strings.Contains(err.Error(), "none of its entries") {
+			t.Errorf("%s: %+v, %v", body, got, err)
+		}
+		srv.Close()
+	}
+}
+
+// A watchlist of which not one item can be used is like an empty one that MDBList does not
+// call empty. One among others is left out.
+func TestWatchlistOfNothingUsable(t *testing.T) {
+	const film, usable = `{"title":"A Film","mediatype":"movie","imdb_id":"tt1"}`, `{"title":"Another","mediatype":"movie","tmdb_id":5}`
+	for body, unsaid := range map[string]bool{
+		`{"items":[` + film + `],"total":1}`: true, `[` + film + `]`: true, `[{"title":"A Film","tmdb_id":5}]`: true, `[` + film + `,` + usable + `]`: false,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) }))
+		src := &WatchlistSource{Client: Client{BaseURL: srv.URL, HTTP: srv.Client()}, OwnerKey: func(context.Context, int64) (string, error) { return "k", nil }}
+		if got, err := src.WatchlistSnapshot(t.Context(), 1); err != nil || !got.Complete || got.Capped || got.Unsaid != unsaid || unsaid != (len(got.Titles) == 0) {
+			t.Errorf("%s: %+v, %v", body, got, err)
+		}
+		srv.Close()
+	}
+}
+
+// What an entry is told to be, however it is written, and what that makes of a watchlist
+// that has nothing else.
+func TestWatchlistEntryKinds(t *testing.T) {
+	for word, want := range map[string]struct {
+		titles int
+		unsaid bool
+	}{"movie": {1, false}, "MOVIE": {1, false}, " movie ": {1, false}, "tv": {1, false}, "person": {0, false}, " Season ": {0, false}, "": {0, true}, " ": {0, true}} {
+		for id, known := range map[string]bool{`"tmdb_id":5`: true, `"imdb_id":"tt1"`: false} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = fmt.Fprintf(w, `[{"title":"A Film","mediatype":%q,%s}]`, word, id)
+			}))
+			titles, unsaid := want.titles, want.unsaid
+			if !known && titles > 0 {
+				titles, unsaid = 0, true
+			}
+			src := &WatchlistSource{Client: Client{BaseURL: srv.URL, HTTP: srv.Client()}, OwnerKey: func(context.Context, int64) (string, error) { return "k", nil }}
+			if got, err := src.WatchlistSnapshot(t.Context(), 1); err != nil || !got.Complete || got.Unsaid != unsaid || len(got.Titles) != titles {
+				t.Errorf("%q, %s: %+v, %v", word, id, got, err)
+			}
+			srv.Close()
+		}
+	}
+}
+
+// A page with nothing on it before all have come is a break.
+func TestWatchlistPageOfNothing(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("offset") == "0" {
+			_, _ = w.Write([]byte(`{"items":[{"title":"A name alone"}],"total":2}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"items":[],"total":2}`))
+	}))
+	defer srv.Close()
+	src := &WatchlistSource{Client: Client{BaseURL: srv.URL, HTTP: srv.Client()}, OwnerKey: func(context.Context, int64) (string, error) { return "k", nil }}
+	if got, err := src.WatchlistSnapshot(t.Context(), 1); err == nil || got.Complete || got.Capped {
+		t.Errorf("%+v, %v", got, err)
 	}
 }

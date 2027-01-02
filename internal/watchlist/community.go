@@ -20,6 +20,8 @@ type communityScheduledKey struct{}
 type FriendFeedStatus struct {
 	ID       string `json:"id"`
 	Username string `json:"username"`
+	// Gaps: not all of the list came at LastRead.
+	Gaps bool `json:"gaps,omitempty"`
 	RSSFeedStatus
 }
 
@@ -83,7 +85,7 @@ func (s *Service) StartFriendsSync(ctx context.Context) bool {
 	}
 	go func() {
 		defer s.friendsSyncRunning.Store(false)
-		jobCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		jobCtx, cancel := context.WithTimeout(withPress(context.Background()), 15*time.Minute) // the owner asked for it
 		defer cancel()
 		if err := s.syncCommunityFriends(jobCtx, us, nil); err != nil {
 			s.o.Logger.Warn("watchlist friends sync failed", "err", err)
@@ -128,6 +130,10 @@ func (s *Service) syncCommunityFriends(ctx context.Context, us []core.User, only
 		previous[st.ID] = st
 	}
 	var errs []error
+	if only == nil && len(friends) == 0 && len(previous) > 0 && ctx.Value(pressedKey{}) != true {
+		s.recordFriend(ctx, FriendFeedStatus{ID: "friends", RSSFeedStatus: RSSFeedStatus{Configured: true, Problem: "upstream", Error: errNoFriends.Error()}})
+		return errNoFriends
+	}
 	if only == nil {
 		active := map[string]bool{}
 		for _, friend := range friends {
@@ -211,7 +217,7 @@ func (s *Service) syncCommunityFriends(ctx context.Context, us []core.User, only
 			st.Error = e.Error()
 			errs = append(errs, fmt.Errorf("friend %s: %w", f.Username, e))
 		} else {
-			st.LastRead = s.o.Now().Unix()
+			st.LastRead, st.Gaps = s.o.Now().Unix(), !snapshot.Complete
 		}
 		s.recordFriend(ctx, st)
 		if e == nil && u != nil && s.o.OnChanged != nil {
@@ -272,6 +278,7 @@ func (s *Service) communitySnapshot(ctx context.Context, token, id string) (core
 	var snapshot core.WatchlistSnapshot
 	unmatched := 0
 	cursor := ""
+	var count core.ListCount
 	seen := map[string]bool{}
 	for total := 0; total < 500; {
 		page, err := s.o.Community.WatchlistPage(ctx, token, id, cursor, min(100, 500-total))
@@ -281,15 +288,22 @@ func (s *Service) communitySnapshot(ctx context.Context, token, id string) (core
 		if len(page.Nodes) > min(100, 500-total) {
 			return snapshot, 0, errors.New("Plex community page exceeds requested limit")
 		}
+		blank := 0
 		for _, item := range page.Nodes {
 			if item.ID == "" {
-				return snapshot, 0, errors.New("Plex community item identity missing")
-			}
-			itemType := strings.ToLower(strings.TrimSpace(item.Type))
-			if itemType != "movie" && itemType != "show" {
+				blank++
 				unmatched++
 				continue
 			}
+			kind, other := core.ListedKind(item.Type)
+			if kind == "" {
+				if other {
+					count.Other++
+				}
+				unmatched++
+				continue
+			}
+			itemType := string(kind)
 			var title *core.Title
 			if strings.HasPrefix(item.ID, "plex://") || !strings.Contains(item.ID, "://") {
 				guid := item.ID
@@ -324,9 +338,9 @@ func (s *Service) communitySnapshot(ctx context.Context, token, id string) (core
 		}
 		total += len(page.Nodes)
 		snapshot.Observed = total
+		count.Page(len(page.Nodes), blank, page.PageInfo.HasNextPage)
 		if !page.PageInfo.HasNextPage {
-			snapshot.Complete = true
-			break
+			return snapshot, unmatched, snapshot.Finish("Plex community watchlist", &count)
 		}
 		next := page.PageInfo.EndCursor
 		if len(page.Nodes) == 0 || next == "" || next == cursor || seen[next] {
@@ -335,6 +349,6 @@ func (s *Service) communitySnapshot(ctx context.Context, token, id string) (core
 		seen[next] = true
 		cursor = next
 	}
-	snapshot.Capped = !snapshot.Complete
+	snapshot.Capped = true
 	return snapshot, unmatched, nil
 }
