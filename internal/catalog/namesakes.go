@@ -393,7 +393,11 @@ const otherShowNamed = `SELECT EXISTS (SELECT 1 FROM catalog_release_names rn CR
 
 // OtherShowNamed reports whether another show has this release name, in any year.
 func (c *Catalog) OtherShowNamed(ctx context.Context, show core.RatingKey, title string) (bool, error) {
+	name := releaseparse.NormalizeTitle(title)
+	if name == "" {
+		return false, nil
+	}
 	var found bool
-	err := c.db.QueryRowContext(ctx, otherShowNamed, releaseparse.NormalizeTitle(title), string(core.TypeShow), show).Scan(&found)
+	err := c.db.QueryRowContext(ctx, otherShowNamed, name, string(core.TypeShow), show).Scan(&found)
 	return found, err
 }

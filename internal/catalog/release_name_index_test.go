@@ -132,6 +132,11 @@ func TestReleaseNameMigrationBackfillsBothNames(t *testing.T) {
 func TestOtherShowNamed(t *testing.T) {
 	c := newChunkTestCatalog(t)
 	ctx, show := t.Context(), core.ShowKey(1)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if found, err := c.OtherShowNamed(cancelled, show, " ... "); found || err != nil {
+		t.Fatalf("empty normalized name: %v, %v", found, err)
+	}
 	seedNamesakeTitle(t, c, show, core.TypeShow, "Signal", 2020)
 	seedNamesakeTitle(t, c, core.MovieKey(2), core.TypeMovie, "Fog", 2019)
 	other := core.Title{Key: core.ShowKey(3), Type: core.TypeShow, Title: "The Harbour Lights",
