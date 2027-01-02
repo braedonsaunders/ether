@@ -416,6 +416,10 @@ func (pass *resolvePass) settleTrace() {
 			s.rememberWarmPick(pass.warmKey, pass.resolved, pass.trace.Unverified, pass.optimisticPick)
 		}
 	}
+	if pass.resolved == nil && playbackSearch(pass.ctx) && pass.ctx.Err() == nil &&
+		!core.IsSpeculative(pass.ctx) && !core.DiscNavigation(pass.ctx) {
+		pass.resolveErr = explainPlayFailure(pass.resolveErr, pass.trace.Candidates)
+	}
 	if !core.IsSpeculative(pass.ctx) && !channelAvailabilityCheck(pass.ctx) {
 		s.logPlayDecision(pass.ctx, &pass.trace)
 	}

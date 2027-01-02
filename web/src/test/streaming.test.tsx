@@ -1094,6 +1094,16 @@ describe("Release traces", () => {
     expect(screen.queryByText(/Profile ≤|Profile Any/)).not.toBeInTheDocument();
   });
 
+  it("says what ruled out each copy when none is left to play", () => {
+    expect(
+      decisionErrorSummary(
+        "No playable copy left (25 found). Blocked by the owner: 1, Cinema recordings not allowed: 17, Likely fake: 1, Not ready to play yet: 3, Failed to open: 1, Not tried: 2",
+      ),
+    ).toBe(
+      "No playable copy left (25 found). Blocked by the owner: 1 · Cinema recordings not allowed: 17 · Likely fake: 1 · Not ready to play yet: 3 · Failed to open: 1 · Not tried: 2",
+    );
+  });
+
   it("words core playback errors for new owners and collapses title-prefixed chains", () => {
     const notFound =
       "No playable release found yet: nothing on your sources matched, or every match was rejected";

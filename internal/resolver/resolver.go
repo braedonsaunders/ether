@@ -1488,7 +1488,7 @@ func (s *Service) Resolve(ctx context.Context, req core.ResolveRequest) (*core.R
 	resolved, err := s.resolveRequest(ctx, req)
 	if resolved != nil || s.offlineLocalFile == nil || req.Title == nil || ctx.Err() != nil ||
 		!core.IsAutoVersionSelector(req.Prefer) ||
-		!(errors.Is(err, core.ErrNoSources) || errors.Is(err, core.ErrNoCopyFound) || err == core.ErrNotAvailable) {
+		!(errors.Is(err, core.ErrNoSources) || errors.Is(err, core.ErrNoCopyFound) || bareNotAvailable(err)) {
 		return resolved, err
 	}
 	if req.User != nil {
@@ -2617,7 +2617,7 @@ func (s *Service) rankRejection(ctx context.Context, env rankEnv, key core.Ratin
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.titleReleaseBlockedLocked(key, rel) {
-		return "Blocked for this title by the owner"
+		return blockedByOwnerReason
 	}
 	rejections := s.rejections[key]
 	if env.feedRejections != nil {
@@ -2638,7 +2638,7 @@ func (s *Service) rankRejection(ctx context.Context, env rankEnv, key core.Ratin
 		return old.RuntimeRejection
 	}
 	if old.ID != "" {
-		return "Blocked for this title by the owner"
+		return blockedByOwnerReason
 	}
 	return ""
 }

@@ -181,7 +181,7 @@ func traceRanks(tr Trace) (ranks, sameAs []int) {
 
 func knownBadReason(reason string) bool {
 	return reason == "marked bad" || strings.HasPrefix(reason, "marked bad: ") ||
-		reason == "Blocked for this title by the owner" ||
+		reason == blockedByOwnerReason ||
 		reason == "source recently failed health check; retrying later" ||
 		reason == "source cannot serve this title"
 }

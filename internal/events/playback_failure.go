@@ -270,10 +270,16 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 	case errors.As(err, &profile):
 		p.QualityProfile = profile.Profile
 		p.ReasonCode, p.Reason = "release_unavailable", logredact.Source(profile.Error())
+		if errors.As(err, &ownerReason) {
+			p.Reason = cmp.Or(ownerReason.PlaybackOwnerReason(), p.Reason)
+		}
 	case errors.Is(err, core.ErrNotAvailable):
 		p.ReasonCode, p.Reason = "no_release", "no release found yet"
 		if p.Error != "" && p.Error != core.ErrNotAvailable.Error() {
 			p.ReasonCode, p.Reason = "release_unavailable", p.Error
+		}
+		if errors.As(err, &ownerReason) {
+			p.Reason = cmp.Or(ownerReason.PlaybackOwnerReason(), p.Reason)
 		}
 	case errors.Is(err, core.ErrNotFound):
 		p.ReasonCode, p.Reason = "title_not_found", "the title could not be found"

@@ -45,6 +45,33 @@ export function sourcesReason(reason: string): string {
   return "";
 }
 
+/** Counts why no copy of a title could play (failedCopies in play_failure.go), or "" for another reason. */
+export function copiesReason(reason: string): string {
+  const match = /^No playable copy left \((\d+) found\)\. (.+)$/.exec(reason);
+  if (!match) return "";
+  const parts = (match[2] ?? "").split(", ").map((part) => {
+    const [, label, count] = /^(.+): (\d+)$/.exec(part) ?? [];
+    switch (label) {
+      case "Blocked by the owner":
+        return t("Blocked by the owner: {count}", { count });
+      case "Cinema recordings not allowed":
+        return t("Cinema recordings not allowed: {count}", { count });
+      case "Likely fake":
+        return t("Likely fake: {count}", { count });
+      case "Not ready to play yet":
+        return t("Not ready to play yet: {count}", { count });
+      case "Failed to open":
+        return t("Failed to open: {count}", { count });
+      case "Ruled out by other rules":
+        return t("Ruled out by other rules: {count}", { count });
+      case "Not tried":
+        return t("Not tried: {count}", { count });
+    }
+    return part;
+  });
+  return `${t("No playable copy left ({count} found)", { count: match[1] })}. ${parts.join(" · ")}`;
+}
+
 export function differentTitleReason(reason: string): string {
   if (reason === "The search only found copies for other titles.") {
     return t("The search only found copies for other titles.");
@@ -56,6 +83,8 @@ export function differentTitleReason(reason: string): string {
 }
 
 function classifyDecisionClause(line: string): DecisionClause {
+  const copies = copiesReason(line);
+  if (copies) return { text: copies };
   const differentTitle = differentTitleReason(line);
   if (differentTitle) return { text: differentTitle };
   if (line === "No copy is ready to play.") {
