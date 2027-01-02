@@ -264,7 +264,7 @@ func (s *Store) moveProfile(ctx context.Context, m ProfileMove) error {
 					return err
 				}
 			}
-			if ok, err := st.applied(ctx, "keep", 22); err != nil {
+			if ok, err := st.applied(ctx, "keep", SchemaStep); err != nil {
 				return err
 			} else if ok {
 				if err := st.lockRows(ctx, `keep_candidates`, `keep_id,title_key`, `profile=?`, m.From); err != nil {

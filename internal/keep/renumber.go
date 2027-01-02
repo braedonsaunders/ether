@@ -364,7 +364,7 @@ func (f Follower) Check(ctx context.Context, after core.RatingKey) (next core.Ra
 
 // Keeps reports whether an episode of a show is kept, by whomever.
 func (s *Store) Keeps(ctx context.Context, show core.RatingKey) (bool, error) {
-	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return false, err
 	}
 	rows, err := s.rowsOf(ctx, show, Layout{})
@@ -1070,7 +1070,7 @@ func (s *Store) renameWritten(ctx context.Context, m step) error {
 	for _, of := range []struct {
 		table, column string
 		step          int
-	}{{`keep_jobs`, `resume_release`, 1}, {`keep_candidates`, `candidates`, 22}, {`keep_season_candidates`, `ranked`, seasonStep}} {
+	}{{`keep_jobs`, `resume_release`, 1}, {`keep_candidates`, `candidates`, SchemaStep}, {`keep_season_candidates`, `ranked`, SchemaStep}} {
 		if ok, err := s.applied(ctx, "keep", of.step); err != nil {
 			return err
 		} else if !ok {
