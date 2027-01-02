@@ -197,6 +197,27 @@ func TestPlexDecisionPerViewerNoVideoTranscode(t *testing.T) {
 		t.Fatalf("friend H.264+TrueHD decision with AlwaysEncodeVideo conflict failed: %d %s", friendH264Rec.Code, friendH264Rec.Body.String())
 	}
 
+	// Plex for iOS resumes with directStream=0, and Plex Web retries that way.
+	// A copy still plays; a codec the client lacks is still refused.
+	cfg.Clients.Overrides = nil
+	retryPath := strings.Replace(decPath, "&directPlay=1&directStream=1", "&directPlay=0&directStream=0", 1)
+	for _, retry := range []struct {
+		name, codec string
+		refused     bool
+	}{
+		{"copy", "h264", false},
+		{"missing-codec", "hevc", true},
+	} {
+		f.playback.info.Streams[0].Codec = retry.codec
+		rec := f.request(t, http.MethodGet, retryPath+"&session=friend-retry-"+retry.name, map[string]string{
+			"Accept": "application/json", "X-Plex-Token": friendToken, "X-Plex-Product": "Plex Web", "X-Plex-Platform": "Firefox",
+			"X-Plex-Client-Identifier": "friend-retry-" + retry.name, "X-Plex-Client-Profile-Extra": chromeProfile,
+		})
+		if got := strings.Contains(rec.Body.String(), frontend.MsgViewerVideoTranscodingOff); rec.Code != http.StatusOK || got != retry.refused {
+			t.Errorf("%s with directStream=0: refused = %v, want %v: %d %s", retry.name, got, retry.refused, rec.Code, rec.Body.String())
+		}
+	}
+
 	// sourceSelectionCaps preserves low bitrate ceilings (<1500 kbps) when NoVideoTranscode is on.
 	lowCapReq := playRequest{
 		caps: frontend.ClientCaps{MaxBitrateKbps: 800, NoVideoTranscode: true},
