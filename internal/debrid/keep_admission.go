@@ -539,6 +539,11 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	if s.closing() {
 		return rcpt, errKeepClosed
 	}
+	if e.api != nil && req.run == nil {
+		if until := e.api.keepLinkWait(); !until.IsZero() {
+			return rcpt, keepPacedUntil(kind, until)
+		}
+	}
 	reserved, err := s.reserveKeepAdd(ctx, e, pace, download, now)
 	if err != nil {
 		return rcpt, err

@@ -24,8 +24,8 @@ func (p *accountPacer) separateKeepReads() bool {
 	return p.kind == "torbox" || p.kind == "offcloud"
 }
 
-// TorBox and Offcloud ordinarily have no local minute window. Count
-// ordinary requests in flight only so Keep yields between page reads.
+// reserveShared has the window for all requests. Count ordinary requests in
+// flight only so Keep yields between page reads.
 func (p *accountPacer) enterRead(ctx context.Context, path string) (func(), error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -39,6 +39,12 @@ func (p *accountPacer) enterRead(ctx context.Context, path string) (func(), erro
 	}
 	w.active = true
 	return func() { p.mu.Lock(); w.active = false; p.mu.Unlock() }, nil
+}
+
+// keepReadsPerMinute stays inside what the kind's budget leaves to work other
+// than Play.
+func keepReadsPerMinute(kind string) int {
+	return min(125, sharedCallsPerMinute(kind)*2/3)
 }
 
 // Called under p.mu. A transport replay occupies the same in-flight
@@ -59,7 +65,7 @@ func (p *accountPacer) reserveRead(ctx context.Context, path string, replay bool
 		w.requests = w.requests[1:]
 	}
 	var next time.Time
-	if len(w.requests) >= 125 {
+	if len(w.requests) >= keepReadsPerMinute(p.kind) {
 		next = w.requests[0].at.Add(time.Minute)
 	}
 	if p.kind == "torbox" {

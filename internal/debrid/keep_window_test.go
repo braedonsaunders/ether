@@ -20,7 +20,11 @@ func TestKeepReadWindow(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			now := time.Unix(1700000000, 0)
 			p := readAccountFixture(kind, func() time.Time { return now }, func(r *http.Request) (*http.Response, error) { return accountReply(r, 200, "") })
-			for i := range 125 {
+			limit := 125
+			if kind == "offcloud" {
+				limit = 100 // two thirds of its 150
+			}
+			for i := range limit {
 				if tb, ok := p.(*torBox); ok && i >= 80 {
 					if i == 80 {
 						if _, err := tb.Account(keep); !errors.Is(err, core.ErrWaitingForSlot) {

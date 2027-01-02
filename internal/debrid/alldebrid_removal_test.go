@@ -198,7 +198,7 @@ func TestAllDebridRemovalRechecksStatusAfterPacing(t *testing.T) {
 			opts.Now = func() time.Time { return start.Add(time.Duration(advanced.Load())) }
 			p := newAllDebrid(testKey, opts)
 			waited, resume := make(chan struct{}, 1), make(chan struct{})
-			for range 120 {
+			for range p.pace.callsPerMinute() {
 				p.pace.other = append(p.pace.other, start.Add(-time.Minute+800*time.Millisecond))
 			}
 			p.pace.wait = func(ctx context.Context, d time.Duration) error {

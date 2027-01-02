@@ -503,7 +503,7 @@ func (s *Service) UpdateConfig(cfg config.Debrid) {
 			next = append(next, e)
 			continue
 		}
-		e := newEntry(pc, s.slotsFor(providerParallel))
+		e := newEntry(pc, s.slotsFor(parallelCalls(pc.Kind)))
 		// A new credential or enabling the account lets us try again.
 		// Neither action proves the account has a paid plan.
 		if previous != nil {
@@ -837,7 +837,7 @@ func (s *Service) Stats() []ProviderStats {
 			api := e.api.apiStats()
 			st.API = &api
 		}
-		st.Slots, st.AccountSlots = e.sem.size(), providerParallel
+		st.Slots, st.AccountSlots = e.sem.size(), parallelCalls(e.config().Kind)
 		st.QueuedDownloads = queuedCounts[e.config().ID]
 		if n := queuedBehind[e.config().ID]; n > 0 {
 			st.QueuedDetail = (&core.DownloadQueuedError{

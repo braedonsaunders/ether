@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/lru"
@@ -96,6 +95,7 @@ type accountPacer struct {
 	reads                                           keepReadWindow
 	mu                                              sync.Mutex
 	adds, other                                     []time.Time
+	sharedCalls, torBoxLinks                        []time.Time
 	waiting, spacingWaiters, foreground, background int
 	until, lastLimited                              time.Time
 	reportedRecovery                                time.Time
@@ -370,15 +370,12 @@ func (p *accountPacer) addReady(ctx context.Context) error {
 }
 
 // windowAt reserves a request or returns the earliest free slot, recording
-// the place taken in slot. The default budget is 132/min against Real-Debrid's
-// documented 250/min. Background calls can use at most a third of either
+// the place taken in slot. Background calls can use at most a third of either
 // budget, leaving the rest for Play.
 func (p *accountPacer) windowAt(now time.Time, add, background bool, slot *admission) time.Time {
-	times, limit := &p.other, 120
+	times, limit := &p.other, p.callsPerMinute()
 	if add {
-		times, limit = &p.adds, 12
-	} else if p.kind == config.DebridEasyDebrid || p.kind == config.DebridDebrider {
-		limit = 60 // conservative Ether limit until the upstream budget is known
+		times, limit = &p.adds, addsPerMinute
 	}
 	if p.share != nil {
 		limit = p.share(limit)

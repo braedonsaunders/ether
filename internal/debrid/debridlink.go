@@ -102,7 +102,23 @@ type dlTorrent struct {
 func (p *debridLink) do(ctx context.Context, r apiRequest) (_ json.RawMessage, retErr error) {
 	defer scrubProviderError(ctx, &retErr, p.key)
 	return pacedCall(ctx, p.pace, r, r.path == "/seedbox/add", func(ctx context.Context, r apiRequest) (json.RawMessage, error) {
-		return p.request(ctx, r)
+		delay := r.retryDelay
+		flood := func(code string) {
+			if code == "floodDetected" && *delay <= 0 {
+				*delay = debridLinkFloodPause
+			}
+		}
+		// The code is in the body, which a 429 is otherwise not read for.
+		r.classify429 = func(body []byte) error {
+			var env dlEnvelope
+			if json.Unmarshal(body, &env) == nil {
+				flood(env.Error)
+			}
+			return nil
+		}
+		value, err := p.request(ctx, r)
+		flood(dlCode(err))
+		return value, err
 	})
 }
 

@@ -394,7 +394,7 @@ func TestRealDebridGoneRetryListFailureAccounting(t *testing.T) {
 		}, ErrAuth, "auth_failed", 1},
 		{"budget", func(_ *rdLookupAccount, rd *realDebrid) {
 			rd.pace.mu.Lock()
-			for range 40 { // the background third of the minute's 120 calls
+			for range rd.pace.callsPerMinute() / 3 { // the background third of the minute's calls
 				rd.pace.other = append(rd.pace.other, time.Now())
 			}
 			rd.pace.mu.Unlock()

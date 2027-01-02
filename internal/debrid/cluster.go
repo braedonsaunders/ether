@@ -26,7 +26,7 @@ import (
 // Several nodes share one debrid account, so account-wide behaviour is
 // coordinated through the shared database and the cluster bus:
 //
-//   - Concurrency: each provider allows providerParallel API calls at once
+//   - Concurrency: each provider allows parallelCalls API calls at once
 //     per account; a clustered node uses its weighted share (SetConcurrencyShare,
 //     recomputed by internal/app on membership changes).
 //   - Back-off: a pause one node observes (rate limit, rejected key,
@@ -129,9 +129,8 @@ func (s *Service) SetConcurrencyShare(share func(configured int) int) {
 	s.mu.RLock()
 	entries := append([]*entry(nil), s.entries...)
 	s.mu.RUnlock()
-	n := s.slotsFor(providerParallel)
 	for _, e := range entries {
-		e.sem.resize(n)
+		e.sem.resize(s.slotsFor(parallelCalls(e.config().Kind)))
 	}
 }
 

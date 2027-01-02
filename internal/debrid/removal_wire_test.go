@@ -213,7 +213,7 @@ func TestRemovalLastCheckAtTheWire(t *testing.T) {
 						return nil
 					}
 					start := base.Add(-time.Minute + 800*time.Millisecond)
-					for range 120 {
+					for range pacer.callsPerMinute() {
 						pacer.other = append(pacer.other, start)
 					}
 					pacer.mu.Unlock()

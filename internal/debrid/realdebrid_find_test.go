@@ -551,7 +551,7 @@ func TestRealDebridNextEpisodeUndecidedWithoutAnAnswer(t *testing.T) {
 	a := newRDAccount(t, 300)
 	rd := a.start()
 	rd.pace.mu.Lock()
-	for range 40 { // the background third of the minute's 120 calls
+	for range rd.pace.callsPerMinute() / 3 { // the background third of the minute's calls
 		rd.pace.other = append(rd.pace.other, time.Now())
 	}
 	rd.pace.mu.Unlock()

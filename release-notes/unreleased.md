@@ -24,6 +24,10 @@
 - Owners can approve or decline pending MCP actions from the console without configuring a language model.
 - Slow PGS subtitle reads in Vela can report that the window is still loading while the video continues.
 - TorBox playback retries an expired link with a short delay and can switch to another approved server when a replacement fails.
+- Ether now keeps its requests to TorBox under TorBox's limits, so a busy server no longer has to wait five minutes after too many.
+- Real-Debrid and AllDebrid accounts can use more of the requests that these services allow.
+- Ether now limits its requests to Premiumize, Offcloud and Debrid-Link for each minute, so that a busy server isn't refused.
+- Debrid-Link gets the hour it asks for after too many requests, instead of being asked again within minutes.
 - Digital-release lists show eligible older films without a known digital release date and keep page totals consistent with discovery.
 - Jellyfin and Emby can open item details from older version links and report when the selected release is unavailable.
 - The plugin live-events drawer shows all games that are live or delayed, including those beyond the usual preview limit.
