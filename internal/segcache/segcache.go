@@ -424,6 +424,9 @@ func (c *Cache) GetContext(ctx context.Context, releaseID string, segment int) (
 	c.metrics.ServedBytes += int64(len(data))
 	if r.segs[segment] == e && !e.preview { // may have been evicted while we read; data is still valid
 		e.unverified = false
+		if !e.tagged && len(data) >= len(e.tag) {
+			e.tag, e.tagged = [8]byte(data), true
+		}
 		c.unlinkEntryLocked(e)
 		c.useEntryLocked(e, nowNs)
 		if time.Duration(nowNs-e.touched) >= c.touchEvery {
@@ -700,6 +703,7 @@ func (c *Cache) PutParts(releaseID string, segment int, head, data []byte) error
 	var pending pendingCacheEvents
 	c.mu.Lock()
 	c.insertLocked(r, segment, size, nowNs)
+	r.segs[segment].tagFromHead(head)
 	if reserved {
 		c.segmentReserved -= size
 		reserved = false
@@ -1550,6 +1554,7 @@ func (c *Cache) indexEntryLocked(r *release, seg int, size, nowNs int64) *entry 
 		r.segs[seg] = e
 		c.segCount++
 	}
+	e.tagged = false
 	e.size = size
 	e.lastUsed = nowNs
 	e.touched = nowNs

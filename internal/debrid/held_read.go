@@ -113,3 +113,33 @@ func (s *httpSource) ReadHeldAtContext(ctx context.Context, p []byte, off int64)
 	}
 	return n, nil
 }
+
+// PreviewService groups accounts by service, just as the connection budget does.
+func (s *httpSource) PreviewService() string {
+	p, _ := s.f.payload()
+	if account := s.f.e.svc.previewAccount(p); account != nil {
+		return configuredMediaRoute(account.config()).key
+	}
+	return ""
+}
+
+// PreviewReserve accepts a complete piece of this file regardless of
+// which reader or preview put it here.
+func (s *httpSource) PreviewReserve(from, end int64) bool {
+	f := s.f
+	if from < 0 || end <= from || end > f.size {
+		return false
+	}
+	disk, _ := f.e.cache.(interface {
+		HasTaggedSegment(string, int, [8]byte, int64) bool
+	})
+	for i := from / f.e.block; i <= (end-1)/f.e.block; i++ {
+		f.bmu.Lock()
+		have := f.heldBlockLocked(i) != nil
+		f.bmu.Unlock()
+		if !have && (disk == nil || !disk.HasTaggedSegment(f.id, f.segment(i), f.tag, int64(len(f.tag))+f.blockLen(i))) {
+			return false
+		}
+	}
+	return true
+}
