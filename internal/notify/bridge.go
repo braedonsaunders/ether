@@ -259,6 +259,10 @@ func MapEnvelopeToLegacyEvent(env events.Envelope) (Event, bool) {
 	if p == nil {
 		p = map[string]any{}
 	}
+	if env.Type == events.EventPlaybackSessionFailed && payloadStr(p, "reasonCode") == "playback_already_stopped" {
+		// The app asked for the stream after its play had stopped; nobody was waiting.
+		return Event{}, false
+	}
 
 	ev := Event{
 		Kind:      legacyKind,

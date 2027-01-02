@@ -97,8 +97,14 @@ func attemptSnapshot(p core.PlaySession, at time.Time, problem string) playSnaps
 				ClientIP: p.Client.ClientIP, Remote: p.Client.Remote, Protocol: p.Client.Protocol,
 			},
 		},
-		at: at, ended: true, problem: problem,
+		at: at, ended: true, problem: problem, lateStart: isLateStart(p.AttemptOutcome),
 	}
+}
+
+// isLateStart reports a stream request the app sent after its play had stopped.
+// Nobody was waiting for it, so by itself it is no failed start.
+func isLateStart(outcome core.AttemptOutcome) bool {
+	return outcome.Code == core.PlaybackAlreadyStoppedCode
 }
 
 // Refusals use their own retry burst unless they describe a failed start
@@ -125,7 +131,7 @@ func (s *Service) recordAttempt(ctx context.Context, r playSnapshot, start time.
 	}
 	p := &r.p
 	problem = cmp.Or(problem, clampTimelineText(p.Experience.StartFailure))
-	failed := p.AttemptOutcome.Code != core.LivePreviewCanceled
+	failed := p.AttemptOutcome.Code != core.LivePreviewCanceled && !r.lateStart
 	_, err := s.db.ExecContext(ctx, `INSERT INTO stats_plays
 		(id,user_id,rating_key,username,title,platform,device,decision,started,updated,ended,error,start_failed,remote,client_ip,attempt_ms,attempt_outcome,client_protocol,playback_client_id)
 		VALUES(?,?,?,?,?,?,?,'',?,?,?,?,?,?,?,?,?,?,?)

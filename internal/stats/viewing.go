@@ -251,13 +251,16 @@ type viewing struct {
 	// wakeChecked records that a paused-wake continuation lookup already
 	// ran for this viewing with a known position and found no row to
 	// continue, so later samples do not query again.
-	wakeChecked      bool
-	start            viewingStart
-	problem          bool
-	written          bool
-	latest           playSnapshot
-	recoverCancel    *cancellationRecovery
-	lastFailedOpen   failedOpen
+	wakeChecked    bool
+	start          viewingStart
+	problem        bool
+	written        bool
+	latest         playSnapshot
+	recoverCancel  *cancellationRecovery
+	lastFailedOpen failedOpen
+	// missedStart records that somebody wanted this start and did not get it.
+	// A burst of late requests alone leaves it unset.
+	missedStart      bool
 	pendingStops     map[string]uint64
 	persistedVersion uint64
 }
@@ -581,7 +584,17 @@ func (vs *viewings) observe(p core.PlaySession, now time.Time, ended bool, probl
 	}
 	if refusal && canceledBeforeDelivery(p, problem) {
 		if burst != nil && burst.start.failureOutcome.Code == core.PlaybackAlreadyStoppedCode && burst.lastFailedOpen.sameDelivery(open) {
-			return playSnapshot{}, burst.row, nil, false
+			retry := vs.byKey[k]
+			leftover := retry != nil && (retry.endedAround(open.begin) || vs.droppedAfterSwitch(retry, open, p.VersionPick))
+			if burst.missedStart || leftover {
+				return playSnapshot{}, burst.row, nil, false
+			}
+			// The viewer gave up on this start before the late request came.
+			// Its row keeps the refusal as the reason and counts as a failed start.
+			if at.Before(burst.last) {
+				at = burst.last
+			}
+			return burst.refusalRecord(p, at, problem), burst.row, nil, true
 		}
 		sessionID := strings.TrimPrefix(p.ID, refusalRowPrefix)
 		if bound := vs.bySession[sessionID]; bound != nil && bound.live[sessionID].bytes > 0 {
@@ -921,6 +934,7 @@ func (vs *viewings) acknowledge(v *viewing, version uint64) {
 }
 
 func (v *viewing) refusalRecord(p core.PlaySession, at time.Time, problem string) playSnapshot {
+	v.missedStart = v.missedStart || !isLateStart(p.AttemptOutcome)
 	if !at.Before(v.last) {
 		v.last = at
 		v.lastFailedOpen = failedOpenFrom(p, p.StartedAt, at)
@@ -931,7 +945,9 @@ func (v *viewing) refusalRecord(p core.PlaySession, at time.Time, problem string
 	v.start.noteFailure(cmp.Or(problem, p.Experience.StartFailure), p.AttemptOutcome)
 	p.AttemptOutcome = v.start.failureOutcome
 	p.Experience = &core.PlayExperience{AttemptMS: &elapsed, StartFailure: v.start.failure}
-	return attemptSnapshot(p, at, v.start.failure)
+	r := attemptSnapshot(p, at, v.start.failure)
+	r.lateStart = !v.missedStart
+	return r
 }
 
 // A pre-delivery cancellation is recorded separately from an unread probe.

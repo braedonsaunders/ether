@@ -1555,6 +1555,9 @@ type PlayIntent struct {
 	// PlaybackInfoPlay lets a subsequent file read on this binding count
 	// as a startup attempt for Infuse. It does not change source preparation.
 	PlaybackInfoPlay bool
+	// Adopted publishes a source that the app is already playing. Nobody presses
+	// Play for it, so a refusal is not reported as a failed start.
+	Adopted bool `json:",omitempty"`
 	// DeclaredCaps marks Caps built from this request's complete device
 	// declaration (a Jellyfin/Emby PlaybackInfo DeviceProfile, a Silo
 	// capability body). The broker keeps the latest such caps per device so
