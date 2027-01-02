@@ -308,10 +308,10 @@ export const entries: Record<string, Explain> = {
     label: msg("Thumbnails ahead of time"),
     aliases: ["thumbnails", "trickplay", "scrub", "seek previews"],
     config: "transcode.seekPreviewsAhead",
-    summary: msg("Makes thumbnails before anyone seeks, from video that has already loaded."),
+    summary: msg("Makes thumbnails before anyone seeks."),
     tier: "more",
     what: msg(
-      "While something plays, Ether makes thumbnails for the parts of the video that are already on the server, one at a time. It never downloads anything for them. With seek previews off, this does nothing.",
+      "While something plays, Ether makes thumbnails for the parts of the video that are already on the server, one at a time. For titles from a debrid service it also loads small pieces of the rest, up to 2% of the disk cache and 400 MiB per title. With seek previews off, this does nothing.",
     ),
     impact: msg(
       "Each thumbnail takes some processor time. Playing, converting and thumbnails that somebody waits for always go first.",

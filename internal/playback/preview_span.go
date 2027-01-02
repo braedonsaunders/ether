@@ -40,8 +40,9 @@ type previewSpans struct {
 	head   atomic.Pointer[previewHead]
 
 	mu    sync.Mutex
-	sizes []int64 // the latest reads that would have covered a frame
-	odd   int     // frames that could not be taken out, until one can
+	held  map[int64]int64 // longer reads by keyframe offset, for held previews alone
+	sizes []int64         // the latest reads that would have covered a frame
+	odd   int             // frames that could not be taken out, until one can
 }
 
 // previewHead is what a decoder needs before any frame of the title.
@@ -109,10 +110,14 @@ type previewIndex struct {
 }
 
 func (g *generation) previewIndex() previewIndex {
-	info := g.infoSnapshot()
-	index := previewIndex{source: info.KeyframesSource, points: g.timeMapSnapshot().Points, size: g.src.Size()}
-	if info.FormatStartTime != nil {
-		index.start = *info.FormatStartTime
+	// The generation replaces the whole index. Keep a read-only view so
+	// even repeated checks for missing frames never copy it.
+	size := g.src.Size()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	index := previewIndex{source: g.info.KeyframesSource, points: g.tmap.Points, size: size}
+	if g.info.FormatStartTime != nil {
+		index.start = *g.info.FormatStartTime
 	}
 	return index
 }

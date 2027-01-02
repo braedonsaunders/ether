@@ -73,32 +73,38 @@ func (s *Session) RecoveryBuffer() core.RecoveryBuffer {
 }
 
 func (s *Session) recoveryBufferLocked() core.RecoveryBuffer {
-	start := max(0, s.lastReq)
+	return s.bufferFromLocked(max(0, s.lastReq), false)
+}
+
+// PreviewBuffer starts at the viewer, even when the player has already
+// fetched and released segments well ahead of the picture.
+func (s *Session) PreviewBuffer(at time.Duration) core.RecoveryBuffer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bufferFromLocked(s.segForOffsetLocked(at), true)
+}
+
+func (s *Session) bufferFromLocked(start int, preview bool) core.RecoveryBuffer {
 	b := core.RecoveryBuffer{Position: s.segStart(start), ReadyUntil: s.segStart(start), SeekAt: s.recoverySeekAt}
 	if s.closed || len(s.done) == 0 {
 		return b
 	}
-	for n := start; n < start+512; n++ {
-		if s.total > 0 && n >= s.total {
-			break
-		}
-		track := min(max(0, s.wantTrack), len(s.done)-1)
-		ready := s.done[track][n]
-		// Inactive video representations are not playback dependencies.
-		if audio := s.audioTrackLocked(); audio >= 0 && audio < len(s.done) {
-			ready = ready && s.done[audio][n]
-		}
-		if !ready {
+	track := min(max(0, s.wantTrack), len(s.done)-1)
+	audio := s.audioTrackLocked()
+	ready := func(t, n int) bool {
+		return s.done[t][n] || preview && s.completedDeliveries[t][n]
+	}
+	for n := start; n < start+512 && (s.total <= 0 || n < s.total); n++ {
+		if !ready(track, n) || audio >= 0 && audio < len(s.done) && !ready(audio, n) {
 			break
 		}
 		b.ReadyUntil = s.segStart(n + 1)
 	}
-	track := min(max(0, s.wantTrack), len(s.done)-1)
+	if preview {
+		return b
+	}
 	for n := start; n < start+512 && (s.total <= 0 || n < s.total); n++ {
-		if !s.completedDeliveries[track][n] {
-			break
-		}
-		if audio := s.audioTrackLocked(); audio >= 0 && audio < len(s.done) && !s.completedDeliveries[audio][n] {
+		if !s.completedDeliveries[track][n] || audio >= 0 && audio < len(s.done) && !s.completedDeliveries[audio][n] {
 			break
 		}
 		b.DeliveredUntil = s.segStart(n + 1)
