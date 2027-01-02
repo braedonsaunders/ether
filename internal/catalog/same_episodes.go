@@ -145,7 +145,7 @@ func (c *Catalog) ownFacts(ctx context.Context, db identityQueryDB, show core.Ra
  LEFT JOIN catalog_episode_release r ON r.key=t.key
  LEFT JOIN catalog_title_overrides n ON n.key=t.key AND n.field='title'
  LEFT JOIN catalog_title_overrides d ON d.key=t.key AND d.field='releaseDate'
- WHERE t.show_key=? AND t.type='episode' AND t.key<5000000000000000 AND t.tmdb_id>0 AND t.manual_type='' AND `+c.canonicalEpisodeMembership("t", "?")+`
+ WHERE t.show_key=? AND t.type='episode' AND t.key<5000000000000000 AND t.tmdb_id>0 AND t.manual_type='' AND `+c.listedSeason("t")+`
  ORDER BY t.season,t.episode,t.key`, show, show)
 	if err != nil {
 		return nil, err
