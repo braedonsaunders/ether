@@ -139,6 +139,7 @@ type Manager struct {
 	settings       string
 	catalogueAfter map[core.MediaType]core.RatingKey
 	intentPass     bool
+	followState
 	// failed holds titles waiting out failureBackoff (guarded by mu).
 	failed         map[core.RatingKey]failure
 	prefixFailures map[core.RatingKey]failure
@@ -172,7 +173,7 @@ func New(dir string, d Deps) (*Manager, error) {
 	if d.Logger == nil {
 		d.Logger = slog.Default()
 	}
-	m := &Manager{deps: d, path: filepath.Join(dir, "preload.json"), wake: make(chan struct{}, 1), intentsWake: make(chan struct{}, 1)}
+	m := &Manager{deps: d, path: filepath.Join(dir, "preload.json"), wake: make(chan struct{}, 1), intentsWake: make(chan struct{}, 1), followState: followState{noted: make(chan struct{}, 1)}}
 	st := Status{State: "idle"}
 	var b []byte
 	var err error
@@ -212,6 +213,7 @@ type manifest struct {
 	Failures             map[core.RatingKey]retryState     `json:"failures,omitempty"`
 	PrefixFailures       map[core.RatingKey]retryState     `json:"prefixFailures,omitempty"`
 	Receipts             []warmReceipt                     `json:"watchlistReceipts,omitempty"`
+	Following            []core.RatingKey                  `json:"following"` // null until learned
 }
 
 type retryState struct {
@@ -462,15 +464,35 @@ func (m *Manager) Run(ctx context.Context) {
 				m.deps.Logger.Warn("cache preload pass", "err", err)
 			}
 		}
+		if !m.waitForPass(ctx, ticker.C, &scheduled) {
+			return
+		}
+	}
+}
+
+// waitForPass blocks until the next pass is due and reports whether the
+// manager is still running. A new episode of a show nobody follows, or another
+// viewing of one already followed, never starts a pass.
+func (m *Manager) waitForPass(ctx context.Context, tick <-chan time.Time, scheduled *bool) bool {
+	for {
 		select {
 		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			scheduled = true
+			return false
+		case <-tick:
+			m.checkNoted(ctx)
+			*scheduled = true
+			return true
 		case <-m.intentsWake:
-			scheduled = true
+			*scheduled = true
+			return true
 		case <-m.wake:
-			scheduled = false
+			*scheduled = false
+			return true
+		case <-m.noted:
+			if m.checkNoted(ctx) {
+				*scheduled = true
+				return true
+			}
 		}
 	}
 }
@@ -558,6 +580,9 @@ func (m *Manager) save() error {
 		Items: items, Paused: st.Paused, Settings: m.settings,
 		Failures: retryStates(m.failed), PrefixFailures: retryStates(m.prefixFailures),
 		Receipts: slices.Clone(m.receipts), CatalogueAfter: maps.Clone(m.catalogueAfter),
+	}
+	if m.following != nil {
+		doc.Following = append([]core.RatingKey{}, slices.Sorted(maps.Keys(m.following))...)
 	}
 	m.mu.Unlock()
 	b, err := json.Marshal(doc)
@@ -735,6 +760,19 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 		m.mu.Unlock()
 		defer func() { m.mu.Lock(); m.intentPass = false; m.mu.Unlock() }()
 	}
+	owed, err := m.owedKeys(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	if scheduled && len(intents) == 0 && len(owed) > 0 && m.deps.Shared != nil {
+		// Owed episodes wait for the regular check like any other node's, so
+		// playback, a pause or a full disk doesn't bring a turn every tick.
+		defer func() {
+			if passErr != nil {
+				m.deps.Shared.delayNext()
+			}
+		}()
+	}
 	limit := cfg.PreloadBudgetBytes
 	if !cfg.PreloadEnabled || limit <= 0 {
 		limit = cfg.BudgetBytes
@@ -808,9 +846,17 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 		m.state("disabled", "Enable a preload allocation to build a local shelf")
 		return nil
 	}
+	if scheduled {
+		learned, err := m.learnFollowing(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		retryChanged = retryChanged || learned
+	}
 	// Timers, feed wakes and the end of a play service only what somebody asked
-	// for: the titles kept warm and persisted title requests. The rest of the
-	// shelf waits for an owner or application wake.
+	// for: the titles kept warm, the episodes owed to followed shows and
+	// persisted title requests. The rest of the shelf waits for an owner or
+	// application wake.
 	var plan selectionPlan
 	m.heldBack.Store(false)
 	if scheduled && len(cfg.KeepWarmTitles) > 0 {
@@ -820,7 +866,7 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 		}
 		plan = kept
 	}
-	if scheduled && len(intents) == 0 && !m.hasWork(plan) {
+	if scheduled && len(intents) == 0 && len(owed) == 0 && !m.hasWork(plan) {
 		return nil
 	}
 	if err := m.allowed(); err != nil {
@@ -841,9 +887,14 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 	// keep later requests out of the next pass.
 	intents = slices.DeleteFunc(slices.Clone(intents), m.hasReceipt)
 	if scheduled {
-		var requested []candidate
-		requested, plan.CompletionError, err = m.watchlistCandidates(ctx, cfg, intents)
-		plan.Candidates = append(plan.Candidates, requested...)
+		var followed selectionPlan
+		followed, err = m.owedPlan(ctx, cfg, owed)
+		if err == nil {
+			plan = plan.with(followed)
+			var requested []candidate
+			requested, plan.CompletionError, err = m.watchlistCandidates(ctx, cfg, intents)
+			plan.Candidates = append(plan.Candidates, requested...)
+		}
 		sortCandidates(plan.Candidates)
 	} else {
 		pageLimit := 0
@@ -851,10 +902,24 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 			pageLimit = m.cataloguePageLimit(cfg, limit, shelf)
 		}
 		plan, err = m.selectCandidates(ctx, cfg, pageLimit, intents...)
+		if err == nil {
+			m.mu.Lock()
+			// A show whose metadata could not be read is still followed.
+			for k := range plan.UnavailableShows {
+				if m.following[k] {
+					plan.Following[k] = true
+				}
+			}
+			m.following = plan.Following
+			m.mu.Unlock()
+		}
 	}
 	ackErr = errors.Join(ackErr, plan.CompletionError)
 	if err != nil {
 		return err
+	}
+	if m.retryOwed(plan.Candidates, owed) {
+		retryChanged = true
 	}
 	if err := m.save(); err != nil {
 		return err
@@ -877,6 +942,18 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 			show = rootKey(it.Key)
 		}
 		if plan.UnavailableShows[show] {
+			continue
+		}
+		if scheduled && len(plan.Window) > 0 && m.follows(show) {
+			// An owed episode competes with other continuations by score,
+			// and only its own show's shelf slides.
+			if !plan.Shows[show] || plan.Window[it.Key] {
+				rankCandidates = append(rankCandidates, candidate{priority: priorityContinuation, Selection: Selection{Key: it.Key, Score: it.Score}})
+				continue
+			}
+			if err := m.forget(it.Key); err != nil {
+				return err
+			}
 			continue
 		}
 		if scheduled && !plan.Shows[show] || catalogue && it.Complete && it.CatalogueMode == cfg.PreloadSource && !plan.Shows[show] {
@@ -903,7 +980,7 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 	}
 	attempted := make(map[core.RatingKey]bool)
 	warmedByWatchlist := map[core.RatingKey]bool{}
-	pageComplete := !scheduled
+	pageComplete, finished := !scheduled, true
 	for _, candidate := range candidates {
 		title := candidate.Title
 		prefix := wantsPrefix(candidate.ReasonCodes)
@@ -951,7 +1028,7 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 			return err
 		}
 		if !attempted[title.Key] && len(attempted) >= maxAttempts {
-			pageComplete = false
+			pageComplete, finished = false, false
 			break
 		}
 		attempted[title.Key] = true
@@ -1002,6 +1079,11 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 		m.mu.Lock()
 		m.catalogueAfter = plan.CatalogueAfter
 		m.mu.Unlock()
+	}
+	if finished {
+		if err := m.settleOwed(ctx, owed, plan.OwedLater); err != nil {
+			return err
+		}
 	}
 	if err := m.save(); err != nil {
 		return err
@@ -1244,6 +1326,13 @@ func (m *Manager) initialize(b []byte, st Status) error {
 	}
 	m.settings = doc.Settings
 	m.catalogueAfter = doc.CatalogueAfter
+	m.following = nil
+	if doc.Following != nil {
+		m.following = make(map[core.RatingKey]bool, len(doc.Following))
+	}
+	for _, k := range doc.Following {
+		m.following[k] = true
+	}
 	// Older shelf manifests stored the config JSON directly.
 	if strings.HasPrefix(doc.Settings, "{") {
 		m.settings = fmt.Sprintf("%x", sha256.Sum256([]byte(doc.Settings)))

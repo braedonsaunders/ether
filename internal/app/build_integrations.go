@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/spike"
+	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/transcode"
 	"github.com/braedonsaunders/ether/internal/trickplay"
 )
@@ -59,6 +60,13 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 		Remember: a.playback.Remember, Logger: a.log.With("component", "managed-cache"),
 	})
 	a.optionalStartup(ctx, "managed-cache", "Cache warming", err)
+	a.closers = append(a.closers, a.state.Subscribe(func(ev state.Event) {
+		// A show somebody starts is followed from the first episode they stop
+		// or finish; playing updates in between say nothing new.
+		if ev.Kind == state.EventProgress && ev.State == "stopped" || ev.Kind == state.EventCompleted || ev.Kind == state.EventScrobble {
+			a.cachefill.NoteWatched(ev.UserID, ev.Key)
+		}
+	}))
 	step()
 	step = a.startupStep("notifications and insights")
 	a.buildInsights()
