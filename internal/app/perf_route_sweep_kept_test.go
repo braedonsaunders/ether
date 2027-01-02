@@ -63,12 +63,13 @@ func seedRouteSweepKept(ctx context.Context, a *App, viewers []perfharness.Viewe
 	svc.Review = func(context.Context, *core.Title, string) (core.KeepReview, error) {
 		return found("Aaa.Sweep.Feature.2020"), nil
 	}
-	svc.ReviewSeason = func(_ context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
-		out := make([]core.KeepSeasonReview, len(episodes))
-		for i := range out {
-			out[i].KeepReview = found("Sweep.Series.S01")
+	svc.ReviewSeason = func(_ context.Context, episodes []core.KeepSeasonEpisode, use func(core.KeepSeasonReview) error) error {
+		for range episodes {
+			if err := use(core.KeepSeasonReview{KeepReview: found("Sweep.Series.S01")}); err != nil {
+				return err
+			}
 		}
-		return out, nil
+		return nil
 	}
 
 	film, show, episode := core.MovieKey(perfharness.SweepAnchorMovie), core.ShowKey(routeSweepUnwatchedShow), core.EpisodeKey(routeSweepUnwatchedShow, 1, 1)
