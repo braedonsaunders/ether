@@ -362,7 +362,11 @@ Normal Stop resolves durable allocation on every server replica and seals the
 exact generation's operation gate with cancellation. The current coordinator
 consumes that intent on Tick, including after takeover, and releases placement
 only through the existing exact encoder/input/source retirement verifier or
-receipt. A cancellation seal alone never frees a claim. Worker status also seals
+receipt. A cancellation seal alone never frees a claim. When the placement lease
+has run out before a coordinator could attach the session, the coordinator starts
+terminal takeover by itself, but only for a durable cancellation or after the
+source boot is replaced; the worker must still prove that its encoder retired.
+Worker status also seals
 its gateway when the backend retires itself (for example on idle timeout); remux
 coordinators reconcile that status even without an encoder recovery probe.
 

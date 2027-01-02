@@ -269,12 +269,11 @@ func (r *Runtime) retireForeign(ctx context.Context, x *execution) error {
 	if e != nil {
 		return e
 	}
-	source, e := r.terminalCall(ctx, x.route, "source", true)
-	if e != nil {
-		return e
-	}
-	if encoder.State != remotetranscode.TerminalRetired || source.State != remotetranscode.TerminalRetired {
+	if encoder.State != remotetranscode.TerminalRetired {
 		return ErrPending
+	}
+	if e = r.terminalSource(ctx, x.route, true); e != nil {
+		return e
 	}
 	return r.retireWithEvidence(ctx, x.route, "clusterplayback/terminal-takeover")
 }
@@ -283,9 +282,76 @@ func (r *Runtime) verifyForeign(ctx context.Context, route Route) error {
 	if e != nil || encoder.State != remotetranscode.TerminalRetired {
 		return ErrPending
 	}
-	source, e := r.terminalCall(ctx, route, "source", false)
-	if e != nil || source.State != remotetranscode.TerminalRetired {
+	return r.terminalSource(ctx, route, false)
+}
+
+// terminalSource proves that the source of an expired session is gone. The boot
+// that opened it can't answer once its process has died, so an authenticated
+// replacement of that boot is the same proof as in retireSourceRoutes. A session
+// that moved between sources needs the proof of every earlier one as well.
+func (r *Runtime) terminalSource(ctx context.Context, route Route, stop bool) error {
+	prior := r.sourceRoutes(ctx, route)
+	if len(prior) != int(route.SourceGeneration) {
+		return ErrPending
+	}
+	op := "status"
+	if stop {
+		op = "retire"
+	}
+	for _, earlier := range prior {
+		if r.retiredSourceBoot(ctx, earlier.Source) == nil {
+			continue
+		}
+		if reply, e := r.sourceCall(ctx, earlier, sourceRequest{Op: op}); e != nil || !reply.Retired {
+			return ErrPending
+		}
+	}
+	if r.retiredSourceBoot(ctx, route.Source) == nil {
+		return nil
+	}
+	source, e := r.terminalCall(ctx, route, "source", stop)
+	if e != nil {
+		return e
+	}
+	if source.State != remotetranscode.TerminalRetired {
 		return ErrPending
 	}
 	return nil
+}
+
+// takeOverExpired gives a session that nobody can attach any more to terminal
+// takeover. An expired placement lease is never renewed, so without this the
+// claim of a server that died while another node converted for it stays charged
+// for as long as the worker's boot lives.
+//
+// Expiry alone starts nothing: the viewer's Stop must be durable, or the boot
+// that fed the encoder must be replaced. Even then the claim is only freed by
+// the terminal proof of the worker and of the source.
+func (r *Runtime) takeOverExpired(ctx context.Context, candidate maintenanceCandidate) error {
+	id := candidate.fence.Session
+	record, err := r.o.Placement.Lookup(ctx, id)
+	if err != nil {
+		return err
+	}
+	if record.Authority || record.Retired || record.Fence != candidate.fence || !r.stillCoordinates(ctx, candidate) {
+		return ErrDenied
+	}
+	route, err := r.route(ctx, id)
+	if err != nil {
+		return err
+	}
+	if route.Fence != candidate.fence {
+		return ErrDenied
+	}
+	if r.retiredSourceBoot(ctx, route.Source) != nil {
+		h, err := r.readOperationGate(ctx, operationKey{r.o.Self.Cluster, id, route.Fence.Generation})
+		if err != nil {
+			return err
+		}
+		if h.Gate.Binding.Route.Fence != route.Fence || h.Gate.Seal == nil || h.Gate.Seal.Reason != sealCancellation {
+			return ErrPending
+		}
+	}
+	_, err = r.ReconcileExpired(ctx, id)
+	return err
 }
