@@ -533,7 +533,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 		if s.ident.surface != "webdav" && !core.IsPlaybackProbe(readCtx) {
 			readCtx = core.WithDirectSeekRead(readCtx, core.DirectSeekRead{Span: g.directSeekSpan, Length: end - srcpos})
 		}
-		n, rerr, werr := m.copyRange(readCtx, w, g, srcpos, end-srcpos, count, false, grant)
+		n, rerr, werr := m.copyRange(withPlayBytes(readCtx, s), w, g, srcpos, end-srcpos, count, false, grant)
 		endRead()
 		if errors.Is(rerr, context.Canceled) && ctx.Err() == nil && g.ctx != nil && g.ctx.Err() != nil {
 			s.mu.Lock()
@@ -884,6 +884,17 @@ func (m *Manager) copyFrom(ctx context.Context, w io.Writer, g *generation, off,
 	return m.copyRange(ctx, w, g, off, length, onWrite, background, nil)
 }
 
+type playBytesKey struct{}
+
+// withPlayBytes marks bytes sent to a player or a conversion for playback.
+// A probe that uses the ordinary input without a probe mark counts too.
+func withPlayBytes(ctx context.Context, s *session) context.Context {
+	if s.caps.Download || core.IsPlaybackProbe(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, playBytesKey{}, true)
+}
+
 func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off, length int64, onWrite func(int), background bool, grant *provisionalGrant) (written int64, rerr, werr error) {
 	if length <= 0 {
 		return 0, nil, nil
@@ -1207,6 +1218,10 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			rem -= int64(n)
 		}
 	}()
+	var previews core.PreviewFiller // hears what goes out, if this is a play
+	if ctx.Value(playBytesKey{}) != nil {
+		previews, _ = g.src.(core.PreviewFiller)
+	}
 	flushFirst := !background
 	// Scoped background reads share the input's lifetime. Only primary input
 	// responses contribute to the encoder watchdog's view of source delivery.
@@ -1265,6 +1280,9 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 					input.written.Add(int64(k))
 				}
 				input.pendingWrites.Add(-1)
+			}
+			if k > 0 && previews != nil {
+				previews.DeliveredToPlay(off+written, int64(k))
 			}
 			written += int64(k)
 			if onWrite != nil {
@@ -1485,6 +1503,9 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		if stats := g.probeRangeReads.Load(); stats != nil && core.IsPlaybackProbe(bodyCtx) {
 			stats.ranges.Add(1)
 			bodyCtx = context.WithValue(bodyCtx, probeRangeReadsKey{}, stats)
+		}
+		if playbackRead && r.URL.Query().Get("subtitle") != "1" {
+			bodyCtx = withPlayBytes(bodyCtx, s)
 		}
 		s.mu.Lock()
 		startupEpoch := s.startupDeliveryEpoch

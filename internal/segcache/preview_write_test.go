@@ -231,7 +231,7 @@ func TestPreviewWritesAreInvisibleToPlayback(t *testing.T) {
 				default:
 					answer = c.Put(id, rng.IntN(20), make([]byte, 1+rng.IntN(60)))
 				}
-				if pictures && c.PreviewRoom("film", [8]byte{1}, 25) {
+				if pictures && c.PreviewRoom("film", [8]byte{1}, 25) == nil {
 					t.Fatal("room for more than the share")
 				}
 				synctest.Wait()
@@ -396,7 +396,7 @@ func TestPreviewsWithoutRoom(t *testing.T) {
 					evicted, asked := c.Metrics().EvictedBytes, c.evictReq.Load()
 					err := putPreview(c, "film", 100+i, 10)
 					synctest.Wait()
-					if !errors.Is(err, core.ErrPreviewBusy) || previews(c).PreviewRoom("film", [8]byte{1}, 10) {
+					if !errors.Is(err, core.ErrPreviewBusy) || previews(c).PreviewRoom("film", [8]byte{1}, 10) == nil {
 						t.Fatalf("no room, and got %v", err)
 					}
 					if c.Metrics().EvictedBytes != evicted || c.evictReq.Load() != asked || c.roomUnlinkBytes != 0 {
@@ -514,6 +514,9 @@ func TestPreviewWritersLeavePlaybackItsPlaces(t *testing.T) {
 			go func() { done <- putPreview(c, "film", i, 1) }()
 			synctest.Wait()
 		}
+		if err := c.PreviewRoom("film", [8]byte{1}, 10); !errors.Is(err, core.ErrPreviewBusy) {
+			t.Errorf("room before write: %v", err)
+		}
 		if err := putPreview(c, "film", 9, 1); !errors.Is(err, core.ErrPreviewBusy) {
 			t.Error(err)
 		}
@@ -564,6 +567,9 @@ func TestPreviewMakesNoFolder(t *testing.T) {
 			c.mu.Lock()
 			c.releaseLocked("film")
 			c.mu.Unlock()
+		}
+		if err := c.PreviewRoom("film", [8]byte{1}, 10); !errors.Is(err, core.ErrPreviewBusy) {
+			t.Errorf("room before write: %v", err)
 		}
 		if err := putPreview(c, "film", 0, 10); !errors.Is(err, core.ErrPreviewBusy) {
 			t.Fatal(err)
@@ -786,7 +792,7 @@ func TestPreviewRemoveBeforeTheRelease(t *testing.T) {
 // Only a film that is played gets pictures. Those of films that nobody plays or keeps
 // don't count for it, for every sweep takes them first. The last viewer's end trims them.
 func TestPreviewIdleFilms(t *testing.T) {
-	previewModes(t, func(t *testing.T, pooled bool) {
+	writeModes(t, func(t *testing.T, pooled bool) {
 		c := previewCacheT(t, pooled, 1000)
 		p, tag := previews(c), [8]byte{1}
 		pin(t, c, "idle", "playback:inprogress")
@@ -795,20 +801,21 @@ func TestPreviewIdleFilms(t *testing.T) {
 		mustPut(t, c, "kept", 0, []byte{1})
 		pin(t, c, "kept", "owner")
 		for _, id := range []string{"idle", "kept"} {
-			if err := putPreview(c, id, 2, 1); !errors.Is(err, core.ErrPreviewBusy) || p.PreviewRoom(id, tag, 1) {
+			if err := putPreview(c, id, 2, 1); !errors.Is(err, core.ErrPreviewBusy) || p.PreviewRoom(id, tag, 1) == nil {
 				t.Errorf("a picture for %q, which nobody plays: %v", id, err)
 			}
 		}
 		watch(t, c, "film")
-		if !p.PreviewRoom("film", tag, 20) || p.PreviewRoom("film", tag, 21) {
+		if p.PreviewRoom("film", tag, 20) != nil || p.PreviewRoom("film", tag, 21) == nil {
 			t.Fatal("idle pictures take from the share")
 		}
 		pin(t, c, "idle", "owner")
-		if p.PreviewRoom("film", tag, 1) {
+		if p.PreviewRoom("film", tag, 1) == nil {
 			t.Fatal("pinned pictures don't count")
 		}
 		err := c.Unpin("idle", "owner")
 		c.waitEvict()
+		synctest.Wait() // for the count of the pool's room
 		if err != nil || c.previewUsed.Load() != 20 {
 			t.Fatalf("%d bytes after the last pin: %v", c.previewUsed.Load(), err)
 		}
@@ -819,6 +826,7 @@ func TestPreviewIdleFilms(t *testing.T) {
 		}
 		err = c.Unpin("film", livePlaybackPin)
 		c.waitEvict()
+		synctest.Wait() // for the count of the pool's room
 		if err != nil || c.previewUsed.Load() != 20 {
 			t.Fatalf("%d bytes after the last viewer: %v", c.previewUsed.Load(), err)
 		}
@@ -835,7 +843,7 @@ func TestPreviewsDuringAdmission(t *testing.T) {
 	if err := c.MakeFileRoom(40, 0, 61, func() ([]FileCandidate, error) {
 		asked = true
 		for i := range 5 {
-			if err := putPreview(c, "film", i, 1); !errors.Is(err, core.ErrPreviewBusy) || c.PreviewRoom("film", [8]byte{1}, 1) {
+			if err := putPreview(c, "film", i, 1); !errors.Is(err, core.ErrPreviewBusy) || c.PreviewRoom("film", [8]byte{1}, 1) == nil {
 				t.Errorf("picture %d: %v", i, err)
 			}
 		}
@@ -866,7 +874,7 @@ func TestPreviewCountsOnce(t *testing.T) {
 	if err == nil {
 		err = c.placePreview(p, tmp)
 	}
-	if err != nil || !c.PreviewRoom("film", [8]byte{1}, 10) || c.PreviewRoom("film", [8]byte{1}, 11) {
+	if err != nil || c.PreviewRoom("film", [8]byte{1}, 10) != nil || c.PreviewRoom("film", [8]byte{1}, 11) == nil {
 		t.Fatalf("the share is not half used: %v", err)
 	}
 }

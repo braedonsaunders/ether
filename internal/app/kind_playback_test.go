@@ -636,3 +636,37 @@ func TestStopEndsWrappedDebridFetchingWhileCacheReadIsStalled(t *testing.T) {
 		t.Errorf("%d requests reached the CDN after the viewer stopped", got)
 	}
 }
+
+type fillingKindSource struct {
+	*fakeDebridKindSource
+	delivered *[2]int64
+}
+
+func (s fillingKindSource) FillPreview(_ context.Context, off, length int64) (core.PreviewCost, error) {
+	return core.PreviewCost{Requests: 1, Asked: length, Received: off}, core.ErrPreviewBusy
+}
+func (s fillingKindSource) DeliveredToPlay(off, length int64) { *s.delivered = [2]int64{off, length} }
+
+// A wrapper that drops this keeps thumbnails from being fetched, and those that were
+// from ever being given back.
+func TestKindSourceKeepsPreviewFiller(t *testing.T) {
+	inner := &fakeDebridKindSource{data: []byte("0123456789"), releaseID: "r"}
+	var delivered [2]int64
+	media := &frontend.KindMedia{ReaderAt: inner, MediaSource: fillingKindSource{inner, &delivered}, Size: 10}
+	wrapped, ok := wrapKindMediaSource(media, "other").(core.PreviewFiller)
+	if !ok {
+		t.Fatal("wrapper does not pass on fills")
+	}
+	if cost, err := wrapped.FillPreview(t.Context(), 3, 4); cost != (core.PreviewCost{Requests: 1, Asked: 4, Received: 3}) || !errors.Is(err, core.ErrPreviewBusy) {
+		t.Fatalf("fill: %+v, %v", cost, err)
+	}
+	if wrapped.DeliveredToPlay(5, 6); delivered != [2]int64{5, 6} {
+		t.Fatalf("delivered: %v", delivered)
+	}
+	media.MediaSource = inner
+	plain := wrapKindMediaSource(media, "other").(core.PreviewFiller)
+	plain.DeliveredToPlay(0, 1)
+	if cost, err := plain.FillPreview(t.Context(), 0, 1); cost != (core.PreviewCost{}) || !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("a source that can't be filled: %+v, %v", cost, err)
+	}
+}
