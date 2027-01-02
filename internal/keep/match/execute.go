@@ -56,7 +56,7 @@ func (p *pass) execute(ctx, long context.Context, j keep.Job, t *core.Title, pro
 		if !on {
 			r.Unread = w.left != nil && p.nzbs()
 			if w.off != nil && r.WaitAccountFP == "" { // the torrents still wait for it
-				r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate = w.off.WaitProviderID, w.off.WaitAccountFP, w.off.ReleaseDate
+				r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate, r.NoPlace = w.off.WaitProviderID, w.off.WaitAccountFP, w.off.ReleaseDate, w.off.NoPlace
 			}
 			if !w.rooms.none.IsZero() && r.WaitAccountFP == "" { // or for a full one
 				p.nameFull(&r, &w)
@@ -343,6 +343,7 @@ func (p *pass) try(ctx, long context.Context, j keep.Job, t *core.Title, d decis
 		waits := !receipt.Sent && receipt.Outcome != debrid.KeepPending && debrid.KeepAccountWait(err)
 		if waits {
 			r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate = a.ProviderID, a.Fingerprint, t.Released
+			r.NoPlace = errors.Is(err, debrid.ErrKeepNoPlace)
 		}
 		if row.ID != "" {
 			r.Search = nil // recorded with the add's start
@@ -734,6 +735,30 @@ func (p *pass) on() bool { return p.On == nil || p.On() }
 // downloads reports whether the server starts downloads now.
 func (p *pass) downloads() bool { return p.Download != nil && p.Download() }
 
+// unattended reports whether nobody waits for what j adds: only lists want the title, it came
+// with an import, or the job is one that the server began by itself for a season, a lost copy or a better one.
+func (p *pass) unattended(ctx context.Context, j keep.Job) (bool, error) {
+	switch j.Kind {
+	case keep.JobSeason, keep.JobPutBack:
+		return true, nil
+	case keep.JobUpgrade:
+		return j.Batch == "", nil
+	case keep.JobRetry: // somebody pressed for it, whoever wants the title
+		return false, nil
+	}
+	if j.Imported() {
+		people := 0 // the import's owner, and who asked for the title besides
+		reasons, err := p.Store.Reasons(ctx, j.KeepID)
+		for _, r := range reasons {
+			if r.Reason != keep.ReasonList {
+				people++
+			}
+		}
+		return people <= 1, err
+	}
+	return p.Store.ListOnly(ctx, j.KeepID)
+}
+
 func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.KeepInventory, rel core.Release, search *keep.HistorySearch) (debrid.KeepReceipt, keep.Dispatch, error) {
 	ctx, cancel := context.WithTimeout(ctx, core.DebridProviderTimeout)
 	defer cancel()
@@ -751,6 +776,10 @@ func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.Kee
 		purpose = debrid.KeepPurposeRestore
 	}
 	q := debrid.KeepAdd{Purpose: purpose, Release: rel, Title: t, Download: !private && p.downloads(), AllowDownload: p.downloads, Content: content, Sends: j.Adds}
+	var err error
+	if q.Unattended, err = p.unattended(ctx, j); err != nil {
+		return debrid.KeepReceipt{}, row, err
+	}
 	q.Authorize = func(ctx context.Context, req debrid.KeepDispatch) error {
 		if !p.on() {
 			return keep.ErrOff

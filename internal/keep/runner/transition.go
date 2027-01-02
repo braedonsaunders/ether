@@ -65,7 +65,9 @@ type Result struct {
 	ReleaseDate    time.Time
 	WaitProviderID string
 	WaitAccountFP  string
-	SelectionStop  string
+	// NoPlace: it waits for that account to have a download place for what nobody waits for.
+	NoPlace       bool
+	SelectionStop string
 	// StopUntil, with a SelectionStop, is when the title is tried again;
 	// zero waits for evidence only.
 	StopUntil time.Time
@@ -112,6 +114,9 @@ type Result struct {
 	// Search is the search this step ran, if it answered, for the title's
 	// history: recorded with the result unless BeginDispatch recorded it.
 	Search *keep.HistorySearch
+	// Searched: a source answered a search of this step, wherever that is recorded for the
+	// history (keep.SearchedAt).
+	Searched bool
 	// Versions are the jobs of the title's other versions that the step's search was for as
 	// well. They run next, while what it found is at hand.
 	Versions []keep.Job
@@ -179,7 +184,7 @@ func transition(j keep.Job, e event) (keep.Job, bool) {
 			}
 			if j.Kind == keep.JobSeason && !e.adding && !e.now.Before(j.CreatedAt.Add(keep.SeasonJobWait)) {
 				// Its time is over: nothing is sent now that was not before.
-				j.EndSeason(keep.EndOf(keep.Attempt{}, "", e.now))
+				j.EndSeason(waitedInVain(j, j.WaitAccountFP, e.now))
 				break
 			}
 			if j.Kind == keep.JobUpgrade && !e.adding && !e.now.Before(j.CreatedAt.Add(keep.SeasonJobWait)) {
@@ -388,10 +393,10 @@ func resolve(j keep.Job, e event) keep.Job {
 	default:
 		if r.Verdict == AccountUnreadable || r.Unread {
 			j.Reason = keep.ReasonAccountUnreadable
-		} else if r.WaitAccountFP == "" && errors.Is(r.Err, core.ErrWaitingForSlot) {
+		} else if (r.WaitAccountFP == "" || r.NoPlace) && errors.Is(r.Err, core.ErrWaitingForSlot) {
 			j.Reason = keep.ReasonWaitingForSlot
 		}
-		if since.IsZero() || !picked && prior != j.Reason {
+		if since.IsZero() || !picked && prior != j.Reason && !(r.NoPlace && before.Outcome == keep.JobWaitedTooLong) {
 			since = e.now
 		}
 		j.WaitingSince = since
@@ -445,6 +450,13 @@ func resolve(j keep.Job, e event) keep.Job {
 		j.Outcome, j.WaitingSince = keep.JobWaiting, time.Time{}
 		return j
 	}
+	if !picked && !season && !repairs && !upgrade && !fed && j.Status == keep.JobParked && j.Outcome == keep.JobWaiting {
+		at := keep.SearchedAt(before.ResumeRelease)
+		if r.Searched {
+			at = e.now
+		}
+		j.ResumeRelease = keep.WithSearchedAt(j.ResumeRelease, at)
+	}
 	j.StopSelection(r.SelectionStop, r.StopUntil)
 	switch {
 	case r.Holds:
@@ -457,7 +469,9 @@ func resolve(j keep.Job, e event) keep.Job {
 	if r.Anew && j.Status == keep.JobParked {
 		j.CountAnew()
 	}
-	j.SetAccountWait(r.WaitProviderID, r.WaitAccountFP, e.now, r.ReleaseDate)
+	if j.SetAccountWait(r.WaitProviderID, r.WaitAccountFP, e.now, r.ReleaseDate); j.Outcome == keep.JobWaitedTooLong {
+		j.Reason = "" // the outcome says it, as for any account
+	}
 	if picked && (j.Status == keep.JobParked || j.Status == keep.JobFailed) {
 		j.Reason = keep.ReasonPicked
 	}
@@ -491,8 +505,8 @@ func goesOn(j keep.Job, e event) bool {
 // seasonEnd is the one rule for how a season's job ends, what that is about and
 // until when. It goes on while an add of it is open. Without one it is over once
 // it has sent its release, whatever became of that, once the release cannot be
-// had or its title cannot use it, and SeasonJobWait after it was made. With a full
-// account that was not asked (NoRoom) that is about the room.
+// had or its title cannot use it, and SeasonJobWait after it was made (waitedInVain). With
+// a full account that was not asked (NoRoom) that is about the room.
 func seasonEnd(j keep.Job, e event) (what keep.SeasonEnd, until time.Time, over bool) {
 	r := e.result
 	if r.Verdict == Matched || e.adding {
@@ -507,12 +521,31 @@ func seasonEnd(j keep.Job, e event) (what keep.SeasonEnd, until time.Time, over 
 		return keep.EndNothing, time.Time{}, true
 	case r.Verdict == NoRelease, r.Verdict == Refused, r.Verdict == Exhausted, r.Verdict == AwaitingAdd, pickSpent(j), last.Holds(e.now):
 	case !e.now.Before(j.CreatedAt.Add(keep.SeasonJobWait)):
-		last = keep.Attempt{} // it has waited long enough
+		what, until = waitedInVain(j, r.WaitAccountFP, e.now)
+		return what, until, true
 	default:
 		return "", time.Time{}, false
 	}
 	what, until = keep.EndOf(last, e.endedBy, e.now)
 	return what, until, true
+}
+
+// waitedInVain is how the season's job j ends that has waited long enough, account the one
+// that it waited for. If it has sent nothing for want of room, that is about the room, as
+// with a full account that was not asked: all places of an account are taken, or the
+// one that is left is for people (keep.ReasonWaitingForSlot), its adds are paced or
+// paused, or it is full. It lasts as long as the last step was told, HeldFor at most.
+func waitedInVain(j keep.Job, account string, now time.Time) (keep.SeasonEnd, time.Time) {
+	if j.Sent() || j.Reason != keep.ReasonWaitingForSlot && account == "" {
+		return keep.EndOf(keep.Attempt{}, "", now)
+	}
+	until := j.RetryAt
+	if most := now.Add(keep.HeldFor); until.After(most) {
+		until = most
+	} else if until.Before(now) {
+		until = now
+	}
+	return keep.EndNoRoom, until
 }
 
 // lookAgain is the one rule for a source that was missing when a step ended with nothing

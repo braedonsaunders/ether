@@ -2,6 +2,7 @@ package match
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -120,4 +121,54 @@ func saidNo(err error) string {
 		return keep.NoUncached
 	}
 	return ""
+}
+
+// searchForPlace is how often a title that waits for a download place is searched for all the
+// same: what is cached or on Usenet by then needs none.
+const searchForPlace = 24 * time.Hour
+
+// waitsForPlace says that a job goes on waiting for a download place without another search:
+// nobody waits for its title, and no account that may take its add has a place. An account
+// that a download of the title has failed on already is not one of them. It goes on waiting
+// for the account it has waited for, or the first in the owner's order, which is warned of
+// in time.
+func (p *pass) waitsForPlace(ctx context.Context, j keep.Job, released, now time.Time) (r runner.Result, waits bool, err error) {
+	waited := j.Outcome == keep.JobWaiting && j.Reason == keep.ReasonWaitingForSlot || j.Outcome == keep.JobWaitedTooLong
+	if p.Place == nil || !waited || !p.downloads() {
+		return r, false, nil
+	}
+	if alone, err := p.unattended(ctx, j); err != nil || !alone {
+		return r, false, err
+	}
+	if !now.Before(keep.SearchedAt(j.ResumeRelease).Add(searchForPlace)) {
+		return r, false, nil
+	}
+	if p.load(ctx, now) != nil {
+		return r, false, nil // what follows says so
+	}
+	rooms, err := p.rooms(ctx, now)
+	if err != nil {
+		return r, false, err
+	}
+	var until time.Time
+	for _, a := range p.accounts {
+		if !takes(a) || p.repairs && a.Fingerprint != p.repair.Account ||
+			slices.ContainsFunc(j.Attempts, func(t keep.Attempt) bool { return t.Account == a.Fingerprint }) {
+			continue
+		}
+		at := rooms.full[a.CredentialFP]
+		if at.IsZero() {
+			at = p.Place(ctx, a.ProviderID)
+		}
+		if at.IsZero() {
+			return r, false, nil
+		}
+		until = sooner(until, at)
+		if r.WaitAccountFP == "" || a.Fingerprint == j.WaitAccountFP {
+			r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate = a.ProviderID, a.Fingerprint, released
+		}
+	}
+	r.NoPlace = true
+	r.Err = &core.SourceCooldownError{Until: until, Cause: core.ErrWaitingForSlot}
+	return r, !until.IsZero(), nil
 }

@@ -312,12 +312,13 @@ func (p *CleanupPreview) remove(ctx context.Context, index int, refuse func(cont
 		} else if !current() || account != o.AccountFP {
 			return errKeepLookupAccount
 		}
+		k := e.keepKnown()
 		got := keepLookupWhole(ctx, e.p, item.Kind, item.ID)
 		if got.Err != nil {
 			return got.Err
 		}
 		if got.Answer == KeepGone {
-			s.keepGone(e, item.ID)
+			s.keepGone(e, k, item.ID)
 			res.Outcome = CleanupGone
 			return nil
 		}

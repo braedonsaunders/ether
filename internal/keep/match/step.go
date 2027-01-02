@@ -54,6 +54,9 @@ type Sources struct {
 	Bars         func(title core.RatingKey, rel core.Release) bool
 	WithinLimits func(t *core.Title, profile string, rel core.Release) (bool, error) // resolver.KeepWithinLimits; nil allows every release
 	Inventories  func(context.Context) []debrid.KeepInventory
+	// Place is until when a download that nobody waits for has no place on an account:
+	// debrid.Service.KeepPlaceAt. Nil: it always has one.
+	Place func(ctx context.Context, providerID string) time.Time
 	// An episode's job looks at the torrents its show's kept episodes hold
 	// before it searches (fromHeld): RankHeld is resolver.RankHeldForKeep, and
 	// Episodes reads a show's episode keys from the catalogue alone. Without
@@ -536,6 +539,13 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 				stepCtx, ctx, stop = again, reads(again), stopAgain
 			}
 		}
+		if !found && !l.fed && !l.told {
+			if r, waits, err := p.waitsForPlace(ctx, j, t.Released, now); err != nil {
+				return runner.Result{Err: err}
+			} else if waits {
+				return r
+			}
+		}
 		mctx, coverage := core.WithSearchCoverage(ctx)
 		if !found {
 			if d = p.match(mctx, l.search, t, k.Profile, prior, picked, now); l.fed || l.told {
@@ -546,7 +556,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		// Keep's own refusals the search met, recorded with the verdict.
 		d.result.Coverage = strings.Join(coverage.KeepCoverage(), ",")
 		if d.result.Search != nil {
-			d.result.Search.Coverage = d.result.Coverage
+			d.result.Search.Coverage, d.result.Searched = d.result.Coverage, true
 		}
 		if ctx.Err() != nil {
 			return runner.Result{Err: ctx.Err()}

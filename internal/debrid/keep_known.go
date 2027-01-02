@@ -39,11 +39,18 @@ const keepChangesMax = 4096
 // showed. It is kept in memory only, one for each account. A row is a hint: an
 // item is read by its id before anything follows from it, and a hash without a
 // row says nothing.
+//
+// It is of one user. When the service names another behind the key, or one for the first time,
+// a new one takes its place (entry.belongs). Whoever reads the account, looks something up or
+// adds there takes it first and goes by that one to the end: once another has its place
+// (entry.knows) what he has is nobody's, and what he writes is read by nobody. So nothing in
+// it may be about the key: the requests, the adds of the hour and a refused login are counted
+// elsewhere, and what is handed over is said in belongs.
 type keepKnown struct {
-	reading, paging keepPermit // for the whole list and the newest page
+	*keepTurns
+	account string // its user, as Keep names it (Observation.AccountFP); "" before he was named
 
 	mu      sync.Mutex
-	account string                    // its user, as Keep names it (Observation.AccountFP)
 	last    *keepSnapshot             // the last reading of the whole list that ended
 	changes map[keepRowKey]keepChange // newer than last
 	page    keepPage
@@ -56,7 +63,21 @@ type keepKnown struct {
 	seek keepTry
 
 	reads map[string]time.Time // an open add (LastKeepReading): asked for its own reading
+
+	places    int           // how many torrents it downloads at a time, 0 before an answer to an add named that
+	planned   int           // and by its plan (torBoxPlaces), 0 before the account was read
+	noPlace   time.Time     // until when nothing unattended is added that may download (keepWaitsForPlace)
+	placeWait time.Duration // the last wait for that (noteNoPlace)
+	count     keepCount     // the last count of its downloads
+	sent      int           // Keep's adds that may download: those that left or are about to
+	ended     int           // and those of them that are over (keepCount.ended)
 }
+
+// keepTurns admits one reader at a time for the whole list and one for the newest page,
+// whoever is behind the key.
+type keepTurns struct{ reading, paging keepPermit }
+
+func newKeepKnown() *keepKnown { return &keepKnown{keepTurns: &keepTurns{}} }
 
 // keepSnapshot is a reading as it was. known are its rows and those beyond them
 // (keepKnown.beyond), byHash when it ended: only its own were seen by it. noted,
@@ -178,17 +199,10 @@ func (k *keepKnown) gone(id string, at time.Time) {
 // and leaves everything as it was. One that stopped at Ether's own limit
 // replaces what it covers (beyond). A reading Ether itself held back is as if it
 // had not been made, and one without a time (no clock, no authority) is nobody's
-// but its caller's. Whoever is behind the key counts first in any case.
+// but its caller's.
 func (k *keepKnown) took(p Provider, o Observation, began, now time.Time) *keepSnapshot {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if o.AccountFP != "" && k.account != o.AccountFP {
-		if k.account != "" { // another user's now: nothing of the first is left
-			k.last, k.changes, k.page = nil, nil, keepPage{began: began}
-			k.whole, k.want, k.seek, k.reads = keepTry{}, nil, keepTry{}, nil
-		}
-		k.account = o.AccountFP
-	}
 	switch {
 	case o.held || o.At.IsZero() && !o.reach.ended:
 		return nil
@@ -376,11 +390,33 @@ func (k *keepKnown) items(hash string, seen ...ObservedItem) (out []ObservedItem
 }
 
 // user is the account's, as far as Ether has met it.
-func (k *keepKnown) user() string {
+func (k *keepKnown) user() string { return k.account }
+
+// belongs is what is known of the account from here on, after the service has named its user
+// to somebody who goes by k. For another user it begins anew. That the reads of this key
+// failed, until when they rest, and which adds asked for a reading of their own is handed
+// over.
+func (e *entry) belongs(k *keepKnown, user string) *keepKnown {
+	if user == "" || k.account == user || e.api == nil {
+		return k
+	}
+	next := newKeepKnown()
+	next.account, next.keepTurns = user, k.keepTurns
 	k.mu.Lock()
-	defer k.mu.Unlock()
-	return k.account
+	next.whole, next.page.keepTry, next.reads = k.whole, k.page.keepTry, maps.Clone(k.reads)
+	k.mu.Unlock()
+	if e.api.known.CompareAndSwap(k, next) {
+		return next
+	}
+	if now := e.api.known.Load(); now != nil && now.account == user {
+		return now // somebody else was told so meanwhile
+	}
+	return k
 }
+
+// knows reports that k is still what is known of the account: it is there, and no other user
+// was named behind its key since.
+func (e *entry) knows(k *keepKnown) bool { return e.api == nil || e.api.known.Load() == k }
 
 // find is keepFind among the known torrents.
 func (k *keepKnown) find(p Provider, hash, not string) (keepFound, error) {
@@ -427,16 +463,19 @@ func (k *keepKnown) answered(r KeepReceipt, now time.Time) {
 // first and writes the answer there: once the account is removed, that is
 // nobody's any more.
 func (p *accountPacer) keepKnown() *keepKnown {
-	p.known.CompareAndSwap(nil, &keepKnown{})
 	if k := p.known.Load(); k != nil {
 		return k
 	}
-	return &keepKnown{} // removed just now
+	p.known.CompareAndSwap(nil, newKeepKnown())
+	if k := p.known.Load(); k != nil {
+		return k
+	}
+	return newKeepKnown() // removed just now
 }
 
 func (e *entry) keepKnown() *keepKnown {
 	if e.api == nil {
-		return &keepKnown{}
+		return newKeepKnown()
 	}
 	return e.api.keepKnown()
 }
@@ -479,15 +518,17 @@ func (s *Service) keepLook(ctx context.Context, e *entry, k *keepKnown, hash, no
 // error. The reading it shows is written down first, whoever made it, and no
 // other takes its place before the view is made.
 func (s *Service) keepInventory(ctx context.Context, e *entry, cfg config.DebridProvider, read bool) KeepInventory {
-	k, o, due := e.keepKnown(), s.keepView(e, cfg), false
+	due := false
 	var own []ObservedItem // of a reading that nobody else has
-	release, err := k.reading.take(ctx)
+	k, release, err := e.readingTurn(ctx)
+	o := s.keepView(e, cfg, k)
 	if err == nil {
 		defer release()
 		again := k.due(s.now())
 		if due = again && !read; again && read {
 			var taken *keepSnapshot
 			o, taken = s.readKeepAccount(ctx, e, cfg, k, nil)
+			k = o.known.Load()
 			err = noteKeepReading(ctx, e, o, taken)
 			if taken != nil && o.At.IsZero() {
 				own = taken.known
@@ -497,7 +538,7 @@ func (s *Service) keepInventory(ctx context.Context, e *entry, cfg config.Debrid
 			}
 		}
 		if last := k.lastReading(); err == nil && last != nil {
-			seen := s.keepView(e, cfg)
+			seen := s.keepView(e, cfg, k)
 			seen.take(last.Observation)
 			err = noteKeepReading(ctx, e, seen, last)
 		}
@@ -518,13 +559,13 @@ func (s *Service) keepInventory(ctx context.Context, e *entry, cfg config.Debrid
 	inv.Due = due
 	inv.Left, inv.NoAdds = inv.Err != nil && k.left(e.p, inv.Err, s.now()), !s.keepAdds.enabled(keepClass(cfg.Kind))
 	inv.State = func(ctx context.Context, hash, id string) KeepLookup {
-		return s.keepState(ctx, e, cfg.ID, hash, id)
+		return s.keepState(ctx, e, o.Current, hash, id)
 	}
 	inv.Files = func(ctx context.Context, hash, id string) ([]KeepFile, error) {
 		out, err := o.Files(ctx, hash, id)
 		if errors.Is(err, ErrGone) || errors.Is(err, ErrListIncomplete) && !errors.Is(err, ErrFilesIncomplete) {
 			// The item may have ended since it was listed.
-			switch l := s.keepState(ctx, e, cfg.ID, hash, id); {
+			switch l := s.keepState(ctx, e, o.Current, hash, id); {
 			case l.Ended(hash):
 				return nil, ErrGone
 			case errors.Is(l.Err, ErrKeepRequestsSpent):
@@ -539,6 +580,13 @@ func (s *Service) keepInventory(ctx context.Context, e *entry, cfg config.Debrid
 // take makes o the view of an earlier reading.
 func (o *Observation) take(r Observation) {
 	o.AccountFP, o.At, o.Coverage, o.Rows, o.Err, o.QueueRead, o.whole = r.AccountFP, r.At, r.Coverage, r.Rows, r.Err, r.QueueRead, r.whole
+}
+
+// readingTurn waits for the turn to read the account's whole list. What is known of the
+// account can be another user's by then, so it is taken after that.
+func (e *entry) readingTurn(ctx context.Context) (k *keepKnown, release func(), err error) {
+	release, err = e.keepKnown().reading.take(ctx)
+	return e.keepKnown(), release, err
 }
 
 func (k *keepKnown) lastReading() *keepSnapshot {
@@ -562,13 +610,13 @@ func noteKeepReading(ctx context.Context, e *entry, o Observation, taken *keepSn
 }
 
 // keepState is KeepInventory.State on e.
-func (s *Service) keepState(ctx context.Context, e *entry, provider, hash, id string) KeepLookup {
+func (s *Service) keepState(ctx context.Context, e *entry, current func() bool, hash, id string) KeepLookup {
 	kind := ObservedTorrent
 	id, queued := strings.CutPrefix(id, keepQueuedPrefix)
 	if queued {
 		kind = ObservedQueue
 	}
-	if s.entryByID(provider) != e {
+	if !current() {
 		return KeepLookup{Kind: kind, Err: errKeepLookupAccount}
 	}
 	k := e.keepKnown()

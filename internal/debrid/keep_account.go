@@ -25,10 +25,13 @@ func (a Account) KeepFingerprint(cfg config.DebridProvider, lookupErr error) str
 // only. The caller holds the account's slot. "" is an account that cannot be
 // identified.
 func keepAccountNow(ctx context.Context, e *entry) (string, error) {
+	k := e.keepKnown()
 	ctx, whole := withKeepWhole(ctx)
 	account, err := readProviderAccount(ctx, e.p, e.config().APIKey)
 	if err == nil && !whole.complete() {
 		err = ErrListIncomplete
 	}
-	return account.KeepFingerprint(e.config(), err), err
+	user := account.KeepFingerprint(e.config(), err)
+	e.belongs(k, user)
+	return user, err
 }

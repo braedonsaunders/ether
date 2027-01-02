@@ -80,6 +80,7 @@ type ObservedItem struct {
 // CanProveAbsence are false for the zero Observation.
 type Observation struct {
 	refresh          func(context.Context) KeepInventory
+	known            *atomic.Pointer[keepKnown] // whose user's it is
 	ProviderID, Kind string
 	// AccountFP is Keep's user fingerprint; CredentialFP the credential
 	// fingerprint a Keep add's receipt names.
@@ -94,6 +95,8 @@ type Observation struct {
 	Rows    []ObservedItem
 	Display map[ObservedItem]ObservedDisplay `json:"-"`
 	Err     error                            // the original error, retry time included
+	// Current: the entry is there, and no other user was named behind its key since.
+	// The reading is nobody's otherwise.
 	Current func() bool
 	Files   func(context.Context, string, string) ([]KeepFile, error)
 	// QueueRead: TorBox's queue was read cleanly and every queue row was
@@ -249,6 +252,8 @@ type keepPolicy struct {
 	// AllDebrid reads the account inside its upload, and TorBox answers
 	// "duplicate". Neither is listed before the add as well.
 	settles bool
+	// saysCached: the service answers whether it holds a torrent cached, without an add.
+	saysCached bool
 	// unnamed: the answer to an item's id does not name its hash. Only the
 	// list does.
 	unnamed bool
@@ -264,7 +269,7 @@ var keepPolicies = map[string]keepPolicy{
 	config.DebridAllDebrid:  {lists: true, absence: true, gone: true, adds: true, settles: true},
 	// Presence only until their walks are shown stable.
 	config.DebridTorrin: {lists: true, gone: true, partial: true},
-	config.DebridTorBox: {lists: true, gone: true, adds: true, settles: true},
+	config.DebridTorBox: {lists: true, gone: true, adds: true, settles: true, saysCached: true},
 	// Its answer to an unknown id is not measured: the ids= list can answer
 	// with the whole account, so an empty answer proves nothing.
 	config.DebridDebridLink: {lists: true},
@@ -355,8 +360,7 @@ func (s *Service) eachKeepAccount(ctx context.Context, read func(*entry, config.
 // waits for a scheduled one and uses it (keepInventory).
 func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.DebridProvider, clock func(context.Context) (time.Time, error)) Observation {
 	failed := Observation{ProviderID: cfg.ID, Kind: cfg.Kind, CredentialFP: e.accountFP(), Coverage: CoverageFailed}
-	k := e.keepKnown()
-	release, err := k.reading.take(ctx)
+	k, release, err := e.readingTurn(ctx)
 	if err != nil {
 		failed.Err = err
 		return failed
@@ -373,7 +377,7 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 // before the leader notes the reading. taken is what the matcher may use of it
 // (keepKnown.took), once it is noted.
 func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.DebridProvider, k *keepKnown, clock func(context.Context) (time.Time, error)) (o Observation, taken *keepSnapshot) {
-	o = s.keepView(e, cfg)
+	o = s.keepView(e, cfg, k)
 	current, caller := o.Current, ctx
 	read := func(ctx context.Context, fn func(context.Context) error) error {
 		return s.readForKeep(ctx, e, current, fn)
@@ -400,6 +404,9 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 			if o.AccountFP == "" {
 				return ErrListIncomplete
 			}
+			k = e.belongs(k, o.AccountFP)
+			o.known.Store(k)
+			k.notePlan(account.places)
 			started = true
 			err = o.list(ctx, e.p)
 			scrubProviderError(ctx, &err, cfg.APIKey)
@@ -441,23 +448,24 @@ func keepHeldBack(caller context.Context, whole *keepWhole, err error) bool {
 	return !whole.asked.Load() || caller.Err() != nil && !errors.Is(context.Cause(caller), errKeepReadSlow) || errors.Is(err, core.ErrForegroundOnly)
 }
 
-// keepView is an account with its by-id reads and no listing.
-func (s *Service) keepView(e *entry, cfg config.DebridProvider) Observation {
+// keepView is an account with its by-id reads and no listing, k what is known of it.
+func (s *Service) keepView(e *entry, cfg config.DebridProvider, k *keepKnown) Observation {
 	o := Observation{ProviderID: cfg.ID, Kind: cfg.Kind, CredentialFP: e.accountFP(), Absence: keepPolicies[cfg.Kind].absence}
 	o.refresh = func(ctx context.Context) KeepInventory { return s.keepInventory(ctx, e, cfg, true) }
-	o.Current = func() bool { return s.entryByID(cfg.ID) == e }
+	known := new(atomic.Pointer[keepKnown])
+	known.Store(k)
+	o.known, o.Current = known, func() bool { return s.entryByID(cfg.ID) == e && e.knows(known.Load()) }
 	read := func(ctx context.Context, fn func(context.Context) error) error {
 		return s.readForKeep(ctx, e, o.Current, fn)
 	}
 	o.Files = func(ctx context.Context, hash, id string) (files []KeepFile, err error) {
-		k := e.keepKnown()
 		err = read(ctx, func(ctx context.Context) error {
 			var err error
 			if files, err = keepFiles(ctx, e.p, hash, id); errors.Is(err, errKeepNoFile) {
 				files, err = keepNoFile(), nil
 			}
 			if _, oc := e.p.(*offcloud); oc && err == nil { // whose files say no hash
-				named, nerr := s.keepNamed(ctx, e, k, id)
+				named, nerr := s.keepNamed(ctx, e, known.Load(), id)
 				switch err = nerr; {
 				case IsKeepUnnamed(err):
 					err = ErrFilesIncomplete
@@ -702,11 +710,12 @@ func (s *Service) LastKeepReading(providerID, add string) (o Observation, ok boo
 	if e == nil {
 		return o, false
 	}
-	last := e.keepKnown().lastFor(add, s.now())
+	k := e.keepKnown()
+	last := k.lastFor(add, s.now())
 	if last == nil {
 		return o, false
 	}
-	o = s.keepView(e, e.config())
+	o = s.keepView(e, e.config(), k)
 	o.take(last.Observation)
 	return o, true
 }
