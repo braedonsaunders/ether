@@ -589,6 +589,31 @@ func itemProtectedSQL(ref ItemRef) (string, []any) {
 	return strings.Join(tests, "\n OR "), args
 }
 
+// HeldFor is, for each of the given torrents (lower-case v1 info hashes), the
+// kept titles that a copy of it is held for or that an open add of it is made
+// for. It is for showing: what protects an item is ItemsProtected's question.
+func (s *Store) HeldFor(ctx context.Context, hashes []string) (map[string][]core.RatingKey, error) {
+	out := map[string][]core.RatingKey{}
+	for chunk := range store.Chunks(hashes, 200) {
+		var args []any
+		for _, hash := range chunk {
+			args = append(args, hash)
+		}
+		in := `(` + store.Placeholders(len(chunk)) + `)`
+		if err := s.each(ctx, `SELECT h.content_key,b.title_key FROM keep_holds h JOIN keep_bindings b ON b.hold_id=h.id WHERE h.protocol='torrent' AND h.content_key IN `+in+`
+ UNION SELECT d.content_key,d.title_key FROM keep_dispatches d WHERE d.content_key IN `+in+` ORDER BY 1,2`, func(rows *sql.Rows) error {
+			var hash string
+			var key core.RatingKey
+			err := rows.Scan(&hash, &key)
+			out[hash] = append(out[hash], key)
+			return err
+		}, slices.Concat(args, args)...); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // DueCursor continues DueDispatches after the last row it returned.
 type DueCursor struct {
 	At time.Time

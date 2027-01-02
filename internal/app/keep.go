@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -601,6 +602,86 @@ func (a *App) keptService() *keep.Service {
 	return s
 }
 
+// debridAccounts serves the backup, the restore and the clean-up of debrid
+// accounts. Work under way ends with the server's own work, before the database.
+func (a *App) debridAccounts() *admin.DebridAccounts {
+	if a.debrid == nil || a.auditLog() == nil {
+		return nil // no change to an account goes unrecorded
+	}
+	start := func(run func(context.Context)) bool {
+		return a.workers.Start(originated("debrid account work", run))
+	}
+	care := admin.NewDebridAccounts(a.opts.DataDir, a.debrid, start, a.auditLog(), a.log)
+	if a.keepRunner.Store != nil && a.resolver != nil {
+		care.Cleanup = admin.CleanupHost{
+			Sources: a.cleanupSources(),
+			KeptFor: a.keptFor, LastUsed: a.torrentsLastUsed,
+		}
+	}
+	return care
+}
+
+// keptFor names the titles Keep holds torrents for. A title the catalogue does
+// not have keeps its key.
+func (a *App) keptFor(ctx context.Context, hashes []string) (map[string][]core.Title, error) {
+	held, err := a.keepRunner.Store.HeldFor(ctx, hashes)
+	if err != nil {
+		return nil, err
+	}
+	names := map[core.RatingKey]core.Title{}
+	for _, keys := range held {
+		for _, key := range keys {
+			names[key] = core.Title{Key: key}
+		}
+	}
+	if a.catalog != nil {
+		titles, err := a.catalog.TitleNames(ctx, slices.Collect(maps.Keys(names)))
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range titles {
+			names[t.Key] = t
+		}
+	}
+	out := make(map[string][]core.Title, len(held))
+	for hash, keys := range held {
+		for _, key := range keys {
+			out[hash] = append(out[hash], names[key])
+		}
+	}
+	return out, nil
+}
+
+// torrentsLastUsed is when each torrent was last used, as the vault recorded
+// it. An import is no use.
+func (a *App) torrentsLastUsed(ctx context.Context, hashes []string) (map[string]time.Time, error) {
+	out := map[string]time.Time{}
+	for chunk := range store.Chunks(hashes, 200) {
+		var keys []any
+		for _, hash := range chunk {
+			keys = append(keys, string(vault.TorrentKey(hash)))
+		}
+		rows, err := a.db.QueryContext(ctx, `SELECT key,last_used FROM vault_releases WHERE key IN (`+store.Placeholders(len(keys))+`) AND last_used>0 AND (uses>1 OR source NOT LIKE 'import:%')`, keys...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var key string
+			var at int64
+			if err = rows.Scan(&key, &at); err != nil {
+				break
+			}
+			out[strings.TrimPrefix(key, "bt:")] = time.Unix(at, 0)
+		}
+		err = cmp.Or(err, rows.Err())
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // keepProfile is the library profile user id (zero: the home profile) would
 // play the catalogued title with.
 func (a *App) keepProfile(ctx context.Context, id int64, key core.RatingKey) (string, error) {
@@ -778,7 +859,7 @@ func (a *App) keepNames(ctx context.Context, looked *keep.LookedFor, reading uin
 	if err != nil {
 		return out, err
 	}
-	out.Looking, out.Unread = found.Looking, found.Unread
+	out.Looking, out.Unread, out.Unnamed = found.Looking, found.Unread, debrid.CleanupUnnamed{Nameless: found.Nameless, PartlyNamed: found.PartlyNamed}
 	if out.Wanted, out.Seen, err = s.WantedTorrents(ctx, hashes); err != nil {
 		return out, err
 	}
