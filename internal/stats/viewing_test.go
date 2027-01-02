@@ -889,8 +889,12 @@ func TestHistoryLatePlexStartRefusalReplacesCancellation(t *testing.T) {
 			refused.AttemptOutcome = core.AttemptOutcome{State: core.AttemptRejected, Code: core.PlaybackAlreadyStoppedCode}
 			if refusalFirst {
 				viewings.observe(refused, now.Add(time.Second), true, reason, true)
+				snapshot, row, _, ok := viewings.observe(canceled, now, true, core.AppStoppedWaiting, true)
+				if !ok || row != refused.ID || snapshot.problem != reason || snapshot.p.AttemptOutcome.Code != core.PlaybackAlreadyStoppedCode || snapshot.lateStart {
+					t.Fatalf("cancellation did not update the refused row: %q, %+v", row, snapshot)
+				}
 				if _, _, _, ok := viewings.observe(canceled, now, true, core.AppStoppedWaiting, true); ok {
-					t.Fatal("cancellation wrote a second row after the refusal")
+					t.Fatal("a repeated cancellation wrote the row again")
 				}
 				return
 			}

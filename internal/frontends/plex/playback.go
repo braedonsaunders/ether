@@ -331,6 +331,8 @@ type playRequest struct {
 	mde bool
 	// The named client profile explicitly refuses conversion.
 	refuseConversion bool
+	// adopted: the app already plays this source; no Play was pressed for it.
+	adopted bool
 	// Preserve an explicit automatic-quality request across decision and start.
 	autoAdjustQuality bool
 	// ownerBitrateCap: the server's per-user bitrate access policy lowered

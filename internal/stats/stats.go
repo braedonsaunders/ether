@@ -278,6 +278,7 @@ type playSnapshot struct {
 	version                               uint64
 	live                                  bool
 	ended                                 bool
+	lateStart                             bool // only late requests: recorded, but not a failed start
 	problem                               string
 	releaseID                             string
 	sourceKind                            *string

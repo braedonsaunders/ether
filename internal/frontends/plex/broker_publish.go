@@ -81,7 +81,7 @@ func (s *Server) plexPlanRequest(pr *Request, p *playRequest) frontend.PlanReque
 	return frontend.PlanRequest{
 		Viewer: pr.User, Device: device, Protocol: "plex", Item: p.key, Caps: caps,
 		Intent: frontend.PlayIntent{
-			Options: p.opts, PlaybackID: pr.SessionID, ClientSessionID: p.sessionID, AllowTranscoding: allowTranscoding,
+			Options: p.opts, PlaybackID: pr.SessionID, ClientSessionID: p.sessionID, AllowTranscoding: allowTranscoding, Adopted: p.adopted,
 			Hints: &frontend.PlayHints{
 				// Plex resolves positional Media indexes against the issued list
 				// inside admission. The broker receives the resolved source.
@@ -236,7 +236,7 @@ func (s *Server) adoptBrokerTimeline(ctx context.Context, pr *Request, key front
 	if caps.ClientID == "" {
 		caps.ClientID = pr.ClientID
 	}
-	play := playRequest{key: key, caps: caps, sessionID: sessionID, audioSel: -1, subSel: -1}
+	play := playRequest{key: key, caps: caps, sessionID: sessionID, audioSel: -1, subSel: -1, adopted: true}
 	play.opts.DirectPlay = true
 	play.opts.DirectStream = true
 	if _, err := s.publishBrokerPlayback(ctx, pr, &play, ps); err != nil {

@@ -83,6 +83,11 @@ func (b *Broker) emitAdmissionDenied(v *core.Viewer, key core.RatingKey, titleNa
 }
 
 func (b *Broker) reportPlaybackFailure(ctx context.Context, stage string, req frontend.PlanRequest, title *core.Title, err error, requested time.Time) {
+	// An adopted source plays on without the session it was to get. Once it has
+	// one, its failures are reported like those of any other play.
+	if req.Intent.Adopted && (stage == "plan" || stage == "open") {
+		return
+	}
 	if req.Viewer == nil || errors.Is(ctx.Err(), context.Canceled) || b.deps.DomainEvents == nil || req.Intent.Estimate || req.Intent.Queued || errors.Is(err, frontend.ErrSessionBusy) || !events.ReportablePlaybackFailure(ctx, req.Caps, err) {
 		return
 	}
