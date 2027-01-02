@@ -42,8 +42,26 @@ func (lookup ShowLookup) folders(ctx context.Context) debrid.OtherShow {
 	}
 }
 
+// A repair has the exact path and size. An import can identify a file
+// by size alone if it is unique. The choice still has to take that file
+// and another checks the size before binding.
+func (p *pass) knowsFile(files []debrid.KeepFile) bool {
+	if p.repairs && p.repair.FileSize > 0 {
+		target := p.repair.target()
+		return target != nil && target.ExactFile != ""
+	}
+	if !p.imports || p.size <= 0 {
+		return false
+	}
+	same := func(f debrid.KeepFile) bool { return f.Size == p.size }
+	first := slices.IndexFunc(files, same)
+	return first >= 0 && !slices.ContainsFunc(files[first+1:], same)
+}
+
 func (p *pass) folders(ctx context.Context) debrid.OtherShow {
-	if p.picked {
+	// A repair names its file before selection. For imports torrent
+	// asks knowsFile once the complete list is available.
+	if p.picked || p.knowsFile(nil) {
 		return nil
 	}
 	return p.OtherShow.folders(ctx)

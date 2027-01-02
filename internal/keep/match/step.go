@@ -1415,7 +1415,7 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				r = named
 			}
 			folders := other
-			if p.importSizeIdentifiesFile(files) {
+			if p.imports && p.knowsFile(files) {
 				folders = nil
 			}
 			choice := choose(t, r, files, folders)
