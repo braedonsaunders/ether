@@ -54,6 +54,8 @@ func TestFolderNames(t *testing.T) {
 		{beside: "Signal/Season 01", folder: "Harbour Lights/Season 01", season: "Season 1", beta: take, want: refuse, ask: "Harbour Lights"},
 		{beside: "Signal/S01", folder: "Harbour Lights/S01", season: "Season 1", beta: take, want: refuse, ask: "Harbour Lights"},
 		{beside: "Signal/Staffel 1", folder: "Harbour Lights/Staffel 1", season: "Season 1", beta: take, want: refuse, ask: "Harbour Lights"},
+		{beside: "Signal/Seizoen 1", folder: "Harbour Lights/Seizoen 1", season: "Seizoen 1", beta: take, want: refuse, ask: "Harbour Lights"},
+		{beside: "Signal/Season One", folder: "Harbour Lights/Season One", season: "Season One", beta: take, want: refuse, ask: "Harbour Lights"},
 		{beside: "Signal Season 1", folder: "Harbour Lights Season 1", season: "Season 1", beta: take, want: refuse, ask: "Harbour Lights"},
 		{beside: "Signal (2019) Season 1 1080p", folder: "Harbour Lights (2019) Season 1 1080p", season: "Season 1", beta: take, want: refuse, ask: "Harbour Lights"},
 		{beside: "Signal S01", folder: "Harbour Lights S01", season: "Season 1", beta: take, want: refuse, ask: "Harbour Lights"},

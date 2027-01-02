@@ -52,31 +52,33 @@ func KeepFileShow(file string) string {
 }
 
 // showNames builds the lists for a common parent, a sibling and the
-// chosen file's own folders. A season cannot claim the parent, and
-// PackTitles can only protect a file.
+// chosen file's own folders. PackTitles can only protect a file.
 func showNames(rel core.Release, t *core.Title) (show, sibling, own []string) {
-	add := func(names []string, titles ...string) []string {
-		for _, title := range titles {
-			if title == "" || folderTitle(title) == "" {
-				continue
-			}
-			names = append(names, title)
-			for _, alias := range releaseparse.TitleAliases(title) {
-				if folderTitle(alias) != "" {
-					names = append(names, alias)
-				}
-			}
-		}
-		return names
-	}
-	show = add(nil, t.ShowTitle, t.ShowOriginalTitle, t.ShowEnglishTitle)
-	show = add(show, t.ShowAlternativeTitles...)
-	sibling = add(show, t.SeasonTitle, releaseparse.Parse(rel.Name).Title)
+	show = addTitles(nil, t.ShowTitle, t.ShowOriginalTitle, t.ShowEnglishTitle)
+	show = addTitles(show, t.ShowAlternativeTitles...)
+	sibling = addTitles(show, releaseparse.Parse(rel.Name).Title)
 	if rel.Target == nil {
 		return show, sibling, sibling
 	}
-	sibling = add(sibling, rel.Target.ShowTitles...)
-	return show, sibling, add(sibling, rel.Target.PackTitles...)
+	sibling = addTitles(sibling, rel.Target.ShowTitles...)
+	return show, sibling, addTitles(sibling, rel.Target.PackTitles...)
+}
+
+// addTitles adds the titles that say one, each with its aliases.
+func addTitles(names []string, titles ...string) []string {
+	names = slices.Clip(names)
+	for _, title := range titles {
+		if title == "" || folderTitle(title) == "" {
+			continue
+		}
+		names = append(names, title)
+		for _, alias := range releaseparse.TitleAliases(title) {
+			if folderTitle(alias) != "" {
+				names = append(names, alias)
+			}
+		}
+	}
+	return names
 }
 
 func titled(name string, titles []string) bool {
@@ -105,6 +107,9 @@ func ofAnotherShow(file string, files []File, rel core.Release, t *core.Title, o
 		return false
 	}
 	show, titles, all := showNames(rel, t)
+	// The season's title comes in the language of the catalogue ("Seizoen 1").
+	// It counts only where the paths part: below, both shows can have it.
+	season := addTitles(nil, t.SeasonTitle)
 	var parentNames releaseparse.TitleNames
 	parentNames.Add(show...)
 	matches := func(folder string, names []string) bool {
@@ -112,7 +117,7 @@ func ofAnotherShow(file string, files []File, rel core.Release, t *core.Title, o
 		return name != "" && (titled(folder, names) || titled(name, names))
 	}
 	protects := func(folder string) bool { return matches(folder, all) }
-	if protects(path.Base(keepPath(file))) {
+	if name := path.Base(keepPath(file)); protects(name) || matches(name, season) {
 		return false
 	}
 	proof := make(map[string]bool)
@@ -120,7 +125,7 @@ func ofAnotherShow(file string, files []File, rel core.Release, t *core.Title, o
 		if ok, seen := proof[folder]; seen {
 			return ok
 		}
-		ok := matches(folder, titles)
+		ok := matches(folder, titles) || matches(folder, season)
 		proof[folder] = ok
 		return ok
 	}
@@ -135,7 +140,7 @@ func ofAnotherShow(file string, files []File, rel core.Release, t *core.Title, o
 		}
 		checked[n] = true
 		name := folderTitle(own[n])
-		if name == "" || slices.ContainsFunc(own[n:], protects) {
+		if name == "" || matches(own[n], season) || slices.ContainsFunc(own[n:], protects) {
 			continue
 		}
 		// A season can be listed as "Show: Season Name".
