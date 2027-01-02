@@ -24,6 +24,9 @@ func TestPlexSearchAsksForNoPersonsIMDbNumber(t *testing.T) {
 	answers := func(numbers bool) []string {
 		t.Helper()
 		a := setupTestApp(t, true)
+		// The first search reads the episodes whole and the next ones reuse them,
+		// which must not end with the minute.
+		a.catalog.FreezeCacheMinute()
 		ctx := t.Context()
 		if err := a.users.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "owner-token"); err != nil {
 			t.Fatal(err)
