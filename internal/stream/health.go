@@ -70,7 +70,7 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 		// Preserve early-warmed open/probe across a health-check timeout so a
 		// lastResort promotion can reuse it instead of re-opening from scratch;
 		// selectInitialSource's defer closes any unused warm handle on return.
-		if !errors.Is(err, context.DeadlineExceeded) {
+		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(context.Cause(ctx), core.ErrPlaybackSourceTimeout) {
 			planVerdict(false, time.Since(checkStarted))
 		}
 	}()
@@ -186,6 +186,11 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 	// STAT-untrusted mode (BODY probes widened across the spread) is never
 	// staged: its BODY probes are the real check.
 	sample := func(ctx context.Context, files []*postedFile) statResult {
+		// A Play has nothing to ask the servers about files that lie on the
+		// disk. Other checks ask what the servers have.
+		if core.AttendedPlay(ctx) && e.allOnDisk(releaseID, files) {
+			return statResult{files: files}
+		}
 		started := time.Now()
 		repair := func(ref slotRef) bool { return e.repairHealthSample(ctx, rel, ref, fo) }
 		if staged == nil {
@@ -344,8 +349,7 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 				}
 				if sameFiles(res.files, ready.p.vols) {
 					if res.out.missing > 0 {
-						core.ReleaseEvidenceFrom(ctx).ConfirmMissing(res.out.absentID)
-						return false, fmt.Errorf("stream: sampled BODY or STAT unavailable: %w", core.ErrArticleMissing)
+						return false, missingSample(ctx, res.out.absentID, "stream: sampled BODY or STAT unavailable")
 					}
 					if errors.Is(res.out.err, core.ErrSourceUnavailable) ||
 						(res.out.err != nil && !errors.Is(res.out.err, context.Canceled) && !errors.Is(res.out.err, context.DeadlineExceeded)) {
@@ -380,8 +384,7 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 				if res.out.err != nil {
 					return false, res.out.err
 				}
-				core.ReleaseEvidenceFrom(ctx).ConfirmMissing(res.out.absentID)
-				return false, fmt.Errorf("stream: sampled BODY or STAT unavailable: %w", core.ErrArticleMissing)
+				return false, missingSample(ctx, res.out.absentID, "stream: sampled BODY or STAT unavailable")
 			}
 		case ready = <-planCh:
 			gotPlan = true
@@ -395,8 +398,7 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 				if res.out.err != nil {
 					return false, res.out.err
 				}
-				core.ReleaseEvidenceFrom(ctx).ConfirmMissing(res.out.absentID)
-				return false, fmt.Errorf("stream: sampled BODY or STAT unavailable: %w", core.ErrArticleMissing)
+				return false, missingSample(ctx, res.out.absentID, "stream: sampled BODY or STAT unavailable")
 			}
 			// Fire PlanReady immediately so early_warm (OpenForProbe + NativeProbe
 			// + MKV Cues + opening prefetch) overlaps with PAR2 download/verify
@@ -476,8 +478,7 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 		return false, res.out.err
 	}
 	if res.out.missing > 0 {
-		core.ReleaseEvidenceFrom(ctx).ConfirmMissing(res.out.absentID)
-		return false, fmt.Errorf("stream: %d of %d sampled articles of %s missing: %w", res.out.missing, res.out.total, p.name, core.ErrArticleMissing)
+		return false, missingSample(ctx, res.out.absentID, fmt.Sprintf("stream: %d of %d sampled articles of %s missing", res.out.missing, res.out.total, p.name))
 	}
 	awaitOpening := func() {
 		if openingDone != nil {
@@ -505,6 +506,26 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 	backgroundLog = true
 	awaitOpening()
 	return true, nil
+}
+
+// allOnDisk reports files whose every article the disk cache holds. Only the
+// cache's own index is asked, so a Play waits for nothing here; a cache that
+// servers share can't tell that way and answers no.
+func (e *Engine) allOnDisk(cacheID string, files []*postedFile) bool {
+	cache, ok := e.cache.(hasCache)
+	index, listed := e.cache.(listedCache)
+	// Asking for the first article has the cache list the release.
+	if !ok || !listed || cacheID == "" || len(files) == 0 || !cache.Has(cacheID, files[0].cacheSlot(0)) {
+		return false
+	}
+	for _, pf := range files {
+		for i := range pf.numSlots() {
+			if !index.Listed(cacheID, pf.cacheSlot(i)) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func sameFiles(a, b []*postedFile) bool {
@@ -854,6 +875,20 @@ func (e *Engine) healthProbes(files []*postedFile, maxSamples int) (probes []hea
 		probes[i] = healthProbe{ref: ref, body: body[i], full: i == fullSlot}
 	}
 	return probes, spreadLen, statUntrusted
+}
+
+// missingSample is the verdict on a check whose article id is missing.
+func missingSample(ctx context.Context, id, what string) error {
+	err := fmt.Errorf("%s: %w", what, core.ErrArticleMissing)
+	evidence := core.ReleaseEvidenceFrom(ctx)
+	if evidence == nil {
+		return err
+	}
+	evidence.ConfirmMissing(id)
+	if evidence.HasConfirmedAbsence(id) {
+		return core.WithEveryAccountDenied(err)
+	}
+	return err
 }
 
 // checkProbes checks one health sample: BODY probes run concurrently with

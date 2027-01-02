@@ -297,7 +297,7 @@ const imageCapabilities = `{"revision":"2ba41576a16a8b6a3c8f7d0647f849a505c9cddc
 func (i *instance) imageCapabilities(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	etag := `"2ba41576a16a8b6a3c8f7d0647f849a505c9cddcfb83ed6520e9bde2c794319b"`

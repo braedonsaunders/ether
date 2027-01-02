@@ -1,3 +1,4 @@
+import { PhoneFilters } from "../../components/PhoneFilters";
 import { Button, Popover, buttonVariants, cn } from "@braedonsaunders/appkit-ui";
 import {
   Archive,
@@ -294,6 +295,41 @@ export default function Calendar() {
     );
   }
 
+  const typeOptions = [
+    {
+      value: "all",
+      label: t("TV & movies"),
+      icon: <CalendarDays size={14} />,
+    },
+    { value: "show", label: t("TV only"), icon: <Tv size={14} /> },
+    { value: "movie", label: t("Movies only"), icon: <Film size={14} /> },
+  ];
+  const movieOptions = [
+    {
+      value: "foryou",
+      label: t("Movies for you"),
+      icon: <Sparkles size={14} />,
+      hint: t("Watchlists, Look Ahead collections and releases that match the household's taste"),
+    },
+    {
+      value: "popular",
+      label: t("Popular movies"),
+      icon: <Clapperboard size={14} />,
+      hint: t("The biggest releases, whatever anyone watches"),
+    },
+    {
+      value: "watchlist",
+      label: t("Watchlisted movies"),
+      icon: <ListVideo size={14} />,
+      hint: t("Only movies someone has on a watchlist"),
+    },
+    {
+      value: "hidden",
+      label: t("No movies"),
+      icon: <Film size={14} />,
+      hint: t("Episodes only"),
+    },
+  ];
   const viewerOptions = [
     {
       value: "all",
@@ -443,31 +479,11 @@ export default function Calendar() {
                   <SlidersHorizontal size={14} aria-hidden />
                   {t("Filter")}
                 </Button>
-                <Drawer
+                <PhoneFilters
                   open={filterOpen}
                   onClose={() => setFilterOpen(false)}
-                  size="sm"
-                  title={t("Filters")}
-                  footer={
-                    <div className="flex items-center justify-between gap-2">
-                      {filtered ? (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() =>
-                            update({ viewer: null, types: null, movies: null, kept: null })
-                          }
-                        >
-                          {t("Reset")}
-                        </Button>
-                      ) : (
-                        <span />
-                      )}
-                      <Button size="sm" onClick={() => setFilterOpen(false)}>
-                        {t("Done")}
-                      </Button>
-                    </div>
-                  }
+                  active={filtered}
+                  onReset={() => update({ viewer: null, types: null, movies: null, kept: null })}
                 >
                   <div className="space-y-4">
                     <div className="space-y-1.5">
@@ -489,15 +505,7 @@ export default function Calendar() {
                         ariaLabel={t("Show")}
                         value={filters.types}
                         onChange={(v) => update({ types: v === "all" ? null : v })}
-                        options={[
-                          {
-                            value: "all",
-                            label: t("TV & movies"),
-                            icon: <CalendarDays size={14} />,
-                          },
-                          { value: "show", label: t("TV only"), icon: <Tv size={14} /> },
-                          { value: "movie", label: t("Movies only"), icon: <Film size={14} /> },
-                        ]}
+                        options={typeOptions}
                         className="w-full justify-between"
                         matchWidth
                         searchable={false}
@@ -512,34 +520,7 @@ export default function Calendar() {
                           ariaLabel={t("Which movies")}
                           value={filters.movies}
                           onChange={(v) => update({ movies: v === "foryou" ? null : v })}
-                          options={[
-                            {
-                              value: "foryou",
-                              label: t("Movies for you"),
-                              icon: <Sparkles size={14} />,
-                              hint: t(
-                                "Watchlists, Look Ahead collections and releases that match the household's taste",
-                              ),
-                            },
-                            {
-                              value: "popular",
-                              label: t("Popular movies"),
-                              icon: <Clapperboard size={14} />,
-                              hint: t("The biggest releases, whatever anyone watches"),
-                            },
-                            {
-                              value: "watchlist",
-                              label: t("Watchlisted movies"),
-                              icon: <ListVideo size={14} />,
-                              hint: t("Only movies someone has on a watchlist"),
-                            },
-                            {
-                              value: "hidden",
-                              label: t("No movies"),
-                              icon: <Film size={14} />,
-                              hint: t("Episodes only"),
-                            },
-                          ]}
+                          options={movieOptions}
                           className="w-full justify-between"
                           matchWidth
                           searchable={false}
@@ -548,7 +529,7 @@ export default function Calendar() {
                     ) : null}
                     {keptToggle}
                   </div>
-                </Drawer>
+                </PhoneFilters>
               </>
             ) : (
               <>
@@ -564,11 +545,7 @@ export default function Calendar() {
                   ariaLabel={t("Show")}
                   value={filters.types}
                   onChange={(v) => update({ types: v === "all" ? null : v })}
-                  options={[
-                    { value: "all", label: t("TV & movies"), icon: <CalendarDays size={14} /> },
-                    { value: "show", label: t("TV only"), icon: <Tv size={14} /> },
-                    { value: "movie", label: t("Movies only"), icon: <Film size={14} /> },
-                  ]}
+                  options={typeOptions}
                   iconOnly={!wide}
                   menuClassName="w-48 max-w-[calc(100vw-2rem)]"
                 />
@@ -577,34 +554,7 @@ export default function Calendar() {
                     ariaLabel={t("Which movies")}
                     value={filters.movies}
                     onChange={(v) => update({ movies: v === "foryou" ? null : v })}
-                    options={[
-                      {
-                        value: "foryou",
-                        label: t("Movies for you"),
-                        icon: <Sparkles size={14} />,
-                        hint: t(
-                          "Watchlists, Look Ahead collections and releases that match the household's taste",
-                        ),
-                      },
-                      {
-                        value: "popular",
-                        label: t("Popular movies"),
-                        icon: <Clapperboard size={14} />,
-                        hint: t("The biggest releases, whatever anyone watches"),
-                      },
-                      {
-                        value: "watchlist",
-                        label: t("Watchlisted movies"),
-                        icon: <ListVideo size={14} />,
-                        hint: t("Only movies someone has on a watchlist"),
-                      },
-                      {
-                        value: "hidden",
-                        label: t("No movies"),
-                        icon: <Film size={14} />,
-                        hint: t("Episodes only"),
-                      },
-                    ]}
+                    options={movieOptions}
                     iconOnly={!wide}
                     menuClassName="w-80 max-w-[calc(100vw-2rem)]"
                   />

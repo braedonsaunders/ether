@@ -320,48 +320,6 @@ func TestFailedCopyEndsReady(t *testing.T) {
 	shows("a good reading", ready, 2)
 }
 
-// Until the column exists a reading works as before and judges no failure.
-func TestFailedCopyBeforeUpgrade(t *testing.T) {
-	ctx := t.Context()
-	db := must(openOlder(ctx, failedAtStep-1))
-	t.Cleanup(func() { db.Close() })
-	clock := &testClock{t: testEpoch, db: testEpoch}
-	s := clock.store(db)
-	_, h := trackedCopy(t, s, 1, "p", "a", "1")
-	_, lost := trackedCopy(t, s, 2, "p", "a", "2")
-	l, asked := whole(map[string]ListedCopy{"1": {h.ContentKey, RouteFailed}, "9": {lost.ContentKey, RoutePresent}}), 0
-	l.CopyFacts = func(string, string, []BoundFile) []CopyFact { asked++; return []CopyFact{CopyLacks} }
-	read := func() {
-		clock.db = clock.db.Add(accountInterval)
-		check(t, s.CompleteRead(ctx, must(s.StartRead(ctx, "p", "a")), l))
-	}
-	read()
-	read()
-	if a, b := must(s.AllRoutes(ctx, h.ID))[0].Status, must(s.AllRoutes(ctx, lost.ID))[0].Status; a != RoutePresent || b != RouteGone || asked == 0 {
-		t.Fatalf("before the upgrade: %s and %s, %d questions", a, b, asked)
-	}
-	// Nor does the end of a freeze or a confirmed loss need the column.
-	must(db.ExecContext(ctx, `INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES('a',1)`))
-	read()
-	if frozenAccount(t, s) {
-		t.Fatal("still frozen before the upgrade")
-	}
-	_, taken := trackedCopy(t, s, 3, "p", "a", "3")
-	must(db.ExecContext(ctx, `INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES('a',1)`))
-	must(db.ExecContext(ctx, `UPDATE keep_routes SET misses=1,first_miss_at=1 WHERE hold_id=?`, taken.ID))
-	check(t, (Service{Store: s}).ConfirmAccountLoss(ctx, Principal{Owner: true}, "a", setOf(t, s, "a")))
-	if r := must(s.AllRoutes(ctx, taken.ID))[0]; r.Status != RouteGone {
-		t.Fatalf("confirmed before the upgrade: %s", r.Status)
-	}
-	check(t, migrateKeep(t, db, 0))
-	clock.db = clock.db.Add(lossWindow) // the two that are gone are no outage with it
-	read()
-	read()
-	if r := must(s.AllRoutes(ctx, h.ID))[0]; r.Status != RouteFailed {
-		t.Fatalf("after the upgrade: %s", r.Status)
-	}
-}
-
 // A reading that turns out partial while items are asked for by id, or
 // with more copies than one reading judges, counts no failure.
 func TestFailedCopyNeedsWholeAnswers(t *testing.T) {

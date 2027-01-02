@@ -385,6 +385,10 @@ func TestWatchlistAsksAndTheViewerHears(t *testing.T) {
 	if _, err := a.db.ExecContext(ctx, `INSERT INTO keep_list(keep_id,status) SELECT id,? FROM keep_titles WHERE title_key=? ON CONFLICT(keep_id) DO UPDATE SET status=excluded.status`, int(keep.StatusReady), int64(film)); err != nil {
 		t.Fatal(err)
 	}
+	tell() // Keep is off
+	if err := a.cfg.Update(func(c *config.Config) error { c.Keep.Enabled = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
 	year := time.Now().AddDate(-1, 0, 0).Year()
 	tell(fmt.Sprintf("https://push.test/%d Film 9202 (%d): You asked for it, and it is there now.", child, year))
 	tell()

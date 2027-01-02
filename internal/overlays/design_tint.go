@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"slices"
 	"strings"
 )
 
@@ -263,13 +264,12 @@ func angleBetween(a, b float64) float64 {
 // of the height), and a second when another hue is nearly as strong. The
 // two come back left to right, as they lie in the art.
 //
-// Each sample votes for its Oklab hue with the root of its chroma, so a
-// large soft area beats a small loud one; the colour is then the average
-// around the winning hue, weighted to its most colourful samples.
-//
-// lean favours one end of the rows: samples count from nothing at the far
-// end to fully at the bottom (lean > 0) or the top (lean < 0).
-func (a *artColors) pair(from, to, lean float64) (rgbf, rgbf) {
+// Every coloured sample votes for its hue by its area, not its strength, so a
+// large soft area beats a small loud one. Skin, sand and wood count for a
+// third: they are in nearly every picture and rarely its colour. The colour
+// is then the average around the winning hue, weighted to its most colourful
+// samples.
+func (a *artColors) pair(from, to float64) (rgbf, rgbf) {
 	if a.tint.Source != "auto" {
 		c := toRGBF(parseHexAccent(a.tint.Source))
 		return c, c
@@ -277,69 +277,76 @@ func (a *artColors) pair(from, to, lean float64) (rgbf, rgbf) {
 	r0 := min(artRows-1, max(0, int(math.Floor(from*artRows))))
 	r1 := min(artRows, max(r0+1, int(math.Ceil(to*artRows))))
 	type vote struct {
-		c                   rgbf
-		x, hue, chroma, amt float64
+		c                rgbf
+		x, hue, amt, own float64
 	}
 	votes := make([]vote, 0, (r1-r0)*artCols)
+	const warmTo, warmChroma, warmShare = math.Pi / 2, .157, .33
 	for r := r0; r < r1; r++ {
-		share := 1.0
-		if depth := (float64(r-r0) + .5) / float64(r1-r0); lean > 0 {
-			share = depth
-		} else if lean < 0 {
-			share = 1 - depth
-		}
 		for x := range artCols {
 			c := a.px[r][x]
-			lab := c.oklab()
-			chroma := math.Hypot(lab[1], lab[2])
-			if chroma > .02 {
-				votes = append(votes, vote{c, float64(x), math.Atan2(lab[2], lab[1]), chroma, math.Sqrt(chroma-.02) * share})
+			hi, lo := c.maxMin()
+			if hi-lo <= .047 || hi <= .087 {
+				continue
 			}
+			chroma := chromaOf(c)
+			if chroma <= .013 {
+				continue
+			}
+			v := vote{c: c, x: float64(x), hue: hueOf(c), amt: min(1, hi/.3)}
+			if v.hue < warmTo && chroma < warmChroma {
+				v.amt *= warmShare
+			}
+			d := hi - lo
+			v.own = v.amt * d * d * d / math.Pow(hi, .79)
+			votes = append(votes, v)
 		}
 	}
-	// Under a hundredth of the area in colour reads as black and white.
-	if len(votes)*100 < (r1-r0)*artCols {
+	// Too little of the area in colour reads as black and white.
+	if len(votes)*100 < (r1-r0)*artCols*6 {
 		return neutralArt, neutralArt
 	}
-	const steps = 120
-	const spread, window, apart = .25, .35, .4
+	const steps = 72
+	const spread, window, apart, clash = .415, .18, .476, 2.
 	var fine [steps]float64
 	for _, v := range votes {
-		fine[(int(math.Floor(v.hue/(2*math.Pi)*steps+.5))%steps+steps)%steps] += v.amt
+		fine[int(math.Floor(v.hue/(2*math.Pi)*steps+.5))%steps] += v.amt
 	}
 	var score [steps]float64
-	for i := range steps {
-		for j := range steps {
-			d := angleBetween(float64(i-j)*2*math.Pi/steps, 0)
-			score[i] += fine[j] * math.Exp(-d*d/(2*spread*spread))
+	hueAt := func(i int) float64 { return float64(i) * 2 * math.Pi / steps }
+	for d := range steps {
+		k := math.Exp(-sq(angleBetween(hueAt(d), 0)) / (2 * spread * spread))
+		for i := range steps {
+			score[i] += fine[(i+d)%steps] * k
 		}
 	}
-	hueOf := func(i int) float64 { return float64(i) * 2 * math.Pi / steps }
 	first, second := 0, -1
 	for i, s := range score {
 		if s > score[first] {
 			first = i
 		}
 	}
-	for i, s := range score {
-		if angleBetween(hueOf(i), hueOf(first)) > apart && s >= .7*score[first] && (second < 0 || s > score[second]) {
-			second = i
+	if !a.tint.Flat {
+		// Opposite hues would run into grey between them, so they never pair.
+		for i, s := range score {
+			if d := angleBetween(hueAt(i), hueAt(first)); d > apart && d < clash && s >= .72*score[first] && (second < 0 || s > score[second]) {
+				second = i
+			}
 		}
 	}
 	pick := func(i, other int) (rgbf, float64, bool) {
 		var sum rgbf
 		var x, w float64
 		for _, v := range votes {
-			d := angleBetween(v.hue, hueOf(i))
-			if d >= window || (other >= 0 && d >= angleBetween(v.hue, hueOf(other))) {
+			d := angleBetween(v.hue, hueAt(i))
+			if d >= window || (other >= 0 && d >= angleBetween(v.hue, hueAt(other))) {
 				continue
 			}
-			k := v.amt * v.chroma * v.chroma
 			for c := range sum {
-				sum[c] += v.c[c] * k
+				sum[c] += v.c[c] * v.own
 			}
-			x += v.x * k
-			w += k
+			x += v.x * v.own
+			w += v.own
 		}
 		if w == 0 {
 			return neutralArt, 0, false
@@ -348,9 +355,6 @@ func (a *artColors) pair(from, to, lean float64) (rgbf, rgbf) {
 			sum[c] /= w
 		}
 		return sum, x / w, true
-	}
-	if a.tint.Flat {
-		second = -1
 	}
 	c1, x1, ok := pick(first, second)
 	if !ok || second < 0 {
@@ -367,23 +371,44 @@ func (a *artColors) pair(from, to, lean float64) (rgbf, rgbf) {
 	return c1, c2
 }
 
-// shades is pair as a shade band paints it. Art counts by how strongly the
-// band covers it.
+// hueOf is the colour's HSV hue in radians.
+func hueOf(c rgbf) float64 {
+	hi, lo := c.maxMin()
+	d := hi - lo
+	if d == 0 {
+		return 0
+	}
+	var h float64
+	switch hi {
+	case c[0]:
+		h = math.Mod((c[1]-c[2])/d+6, 6)
+	case c[1]:
+		h = (c[2]-c[0])/d + 2
+	default:
+		h = (c[0]-c[1])/d + 4
+	}
+	return h * math.Pi / 3
+}
+
+// shades is pair as a shade band paints it.
 func (a *artColors) shades(from, to float64) (rgbf, rgbf) {
-	lean := 1.0
-	if from == 0 {
-		lean = -1
-	}
 	if a.tint.Region == "whole" {
-		from, to, lean = 0, 1, 0
+		from, to = 0, 1
 	}
-	l, r := a.pair(from, to, lean)
+	l, r := a.pair(from, to)
 	return a.shade(l), a.shade(r)
 }
 
+// Lightness bounds of a shade: light text reads on the upper one, and below
+// the lower one a colour is black.
+const shadeDarkest, shadeLightest = .237, .479
+
+// yellowTurn is how far a yellow turns toward orange as it is darkened by
+// each step of .05, since a dark yellow is an olive nobody picked.
+var yellowTurn = [...]float64{0, .13, .27, .42, .54, .64, .71, .78, .83, .87, .9}
+
 // shade darkens a picked colour until light text reads on it.
 func (a *artColors) shade(c rgbf) rgbf {
-	const brightest = .475
 	lab := c.oklab()
 	switch a.tint.Style {
 	case "exact":
@@ -399,11 +424,19 @@ func (a *artColors) shade(c rgbf) rgbf {
 		// lit, so it is eased down with the poster.
 		ease := 1.0
 		if l := c.luma(); l > 0 {
-			ease = min(1, .85+.11*a.luma/l)
+			ease = min(1, .7+.32*a.luma/l)
 		}
-		lab[0] = min(lab[0]*ease, brightest) * a.tint.Lightness
-		lab[1] *= a.tint.Saturation
-		lab[2] *= a.tint.Saturation
+		light := min(max(lab[0]*ease, shadeDarkest), shadeLightest)
+		chroma, hue := math.Hypot(lab[1], lab[2]), math.Atan2(lab[2], lab[1])*180/math.Pi
+		if hue > 60 && hue < 125 {
+			step := max(0, lab[0]-light) / .05
+			i := min(int(step), len(yellowTurn)-2)
+			turn := yellowTurn[i] + (yellowTurn[i+1]-yellowTurn[i])*min(1, step-float64(i))
+			hue += (60 - hue) * turn * min(1, (125-hue)/14)
+		}
+		chroma *= a.tint.Saturation * (1 - .44*max(0, lab[0]-shadeLightest))
+		lab[0] = light * a.tint.Lightness
+		lab[1], lab[2] = chroma*math.Cos(hue*math.Pi/180), chroma*math.Sin(hue*math.Pi/180)
 	}
 	return fromOklab(lab)
 }
@@ -415,45 +448,59 @@ func (a *artColors) leading() rgbf {
 	if a.tint.Source != "auto" {
 		return toRGBF(parseHexAccent(a.tint.Source))
 	}
-	const cell = .05
-	type sample struct {
-		c   rgbf
-		lab [3]float64
-		w   float64
-	}
-	samples := make([]sample, 0, artRows*artCols)
-	cells := map[[3]int]float64{}
-	key := func(lab [3]float64) [3]int {
-		return [3]int{int(math.Round(lab[0] / cell)), int(math.Round(lab[1] / cell)), int(math.Round(lab[2] / cell))}
-	}
+	samples := make([]densitySample, 0, artRows*artCols)
 	for r := range a.px {
+		// The foot of a poster is mostly shade and lettering, but what shows
+		// there is nearest to everything that takes this colour.
+		share := math.Exp(-sq(((float64(r)+.5)/artRows-.9)/.9) / 2)
 		for _, c := range a.px[r] {
-			hi, lo := c.maxMin()
-			s := sample{c: c, lab: c.oklab(), w: .02}
-			if hi > 0 {
-				s.w += math.Pow((hi-lo)/hi, 1.5)
-			}
-			// Near-black pixels read as fully saturated on a rounding error
-			// of colour, so dark samples count for less.
-			s.w *= min(1, hi/.6)
-			samples = append(samples, s)
-			cells[key(s.lab)] += s.w
+			samples = append(samples, densitySample{c: c, w: share})
 		}
+	}
+	return densest(samples, .03, .38, .064, 1.9, 1.1)
+}
+
+// densitySample is a piece of art and how much it counts.
+type densitySample struct {
+	c   rgbf
+	w   float64
+	lab [3]float64
+}
+
+// densest is the middle of the art's densest group of colours. base is what a
+// grey sample counts beside a colourful one; samples darker than dark count
+// for less, since near-black reads as fully saturated on a rounding error of
+// colour. A group spans reach cells and its colour is the plain average within
+// core cells, so the art's own shading of it is kept.
+func densest(samples []densitySample, base, dark, cell, reach, core float64) rgbf {
+	cells := map[[3]int]float64{}
+	for i := range samples {
+		s := &samples[i]
+		hi, lo := s.c.maxMin()
+		s.lab = s.c.oklab()
+		count := base
+		if hi > 0 {
+			count += math.Pow((hi-lo)/hi, .65)
+		}
+		s.w *= count * sq(min(1, hi/dark))
+		cells[[3]int{int(math.Round(s.lab[0] / cell)), int(math.Round(s.lab[1] / cell)), int(math.Round(s.lab[2] / cell))}] += s.w
 	}
 	var best [3]int
 	top := -1.0
 	for k, w := range cells {
-		if w > top || (w == top && (k[0] < best[0] || (k[0] == best[0] && (k[1] < best[1] || (k[1] == best[1] && k[2] < best[2]))))) {
+		if w > top || (w == top && slices.Compare(k[:], best[:]) < 0) {
 			best, top = k, w
 		}
 	}
 	centre := [3]float64{float64(best[0]) * cell, float64(best[1]) * cell, float64(best[2]) * cell}
+	away := func(s densitySample) float64 {
+		return math.Sqrt(sq(s.lab[0]-centre[0]) + sq(s.lab[1]-centre[1]) + sq(s.lab[2]-centre[2]))
+	}
 	for range 8 {
 		var lab [3]float64
 		var w float64
 		for _, s := range samples {
-			d := math.Sqrt(sq(s.lab[0]-centre[0]) + sq(s.lab[1]-centre[1]) + sq(s.lab[2]-centre[2]))
-			if d >= cell {
+			if away(s) >= reach*cell {
 				continue
 			}
 			w += s.w
@@ -468,20 +515,25 @@ func (a *artColors) leading() rgbf {
 			centre[i] = lab[i] / w
 		}
 	}
-	// The colour itself is the plain average a little wider around that
-	// centre, so the art's own shading of it is kept.
-	var out rgbf
+	var out, all rgbf
 	n := 0.0
 	for _, s := range samples {
-		if math.Sqrt(sq(s.lab[0]-centre[0])+sq(s.lab[1]-centre[1])+sq(s.lab[2]-centre[2])) < 2*cell {
-			for i := range out {
-				out[i] += s.c[i]
-			}
+		in := away(s) < core*cell
+		if in {
 			n++
 		}
+		for i := range out {
+			all[i] += s.c[i] / float64(len(samples))
+			if in {
+				out[i] += s.c[i]
+			}
+		}
+	}
+	if n == 0 {
+		return all
 	}
 	for i := range out {
-		out[i] /= max(1, n)
+		out[i] /= n
 	}
 	return out
 }
@@ -503,7 +555,7 @@ func (a *artColors) glassColor(tone string, saturation float64) rgbf {
 		sat = (hi - lo) / hi
 	}
 	// Art that is nearly grey gives nearly grey glass, not a guessed hue.
-	trust := min(1, max(0, (hi-lo-.065)/.105))
+	trust := min(1, max(0, (hi-lo-.074)/.055))
 	at := func(value, s float64) rgbf {
 		s = min(1, s*saturation)
 		if hi == lo {
@@ -532,7 +584,7 @@ func (a *artColors) glassColor(tone string, saturation float64) rgbf {
 		}
 		return out
 	}
-	return at(.757+.243*hi, min(.6, .69*sat*trust))
+	return at(.759+.241*hi, min(.55, .66*sat*trust))
 }
 
 // usesArtColor reports whether any part takes its colour from the art.

@@ -1,3 +1,4 @@
+import { jsonResponse } from "../../test/jsonResponse";
 import { ConfirmRoot } from "@braedonsaunders/appkit-ui";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
@@ -6,13 +7,6 @@ import { invalidateRegistry, type Descriptor } from "../../lib/extend";
 import livetvDescriptors from "../../mock/extend/descriptors/livetv.json";
 import LiveTV from "../livetv/LiveTV";
 import { IPTVProviders } from "./IPTV";
-
-function jsonResponse(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
 
 const seedChannel = {
   id: "ch-1",
@@ -53,16 +47,6 @@ function mockBackend(sources: unknown[] = [], extraDescriptors: Descriptor[] = [
       }
       if (url.endsWith("/api/collections") && method === "GET") {
         return jsonResponse({ collections: [] });
-      }
-      if (url.includes("/api/livetv/channels/page") && method === "GET") {
-        return jsonResponse({
-          channels: [seedChannel],
-          total: 1,
-          counts: { all: 1, live: 1, favorites: 0, virtual: 0, iptv: 1, off: 0, missing: 1 },
-          groups: [{ key: "src-src-1", sourceId: "src-1", kind: "iptv", count: 1, start: 0 }],
-          coverage: { "ch-1": false },
-          nextNumber: "101",
-        });
       }
       if (url.endsWith("/api/livetv/channels/summary") && method === "GET") {
         return jsonResponse([seedChannel]);

@@ -1,6 +1,7 @@
 package mediabrowser
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -324,7 +325,9 @@ func (i *instance) catchUpTimeline(w http.ResponseWriter, r *http.Request, v *fr
 		return true
 	}
 	if stopped {
-		_ = live.Stop(r.Context(), body.PlaySessionId, v)
+		_ = frontend.StopAfterRequest(r.Context(), func(ctx context.Context) error {
+			return live.Stop(ctx, body.PlaySessionId, v)
+		})
 	} else {
 		_ = archive.TouchLiveSession(r.Context(), v, body.PlaySessionId)
 	}
@@ -412,7 +415,7 @@ func (i *instance) catchUpPlayed(w http.ResponseWriter, r *http.Request, v *fron
 }
 
 func isCatchUpRecursive(r *http.Request) bool {
-	return strings.EqualFold(r.URL.Query().Get("IncludeItemTypes"), "Episode")
+	return strings.EqualFold(firstQuery(r, "IncludeItemTypes"), "Episode")
 }
 
 func (i *instance) patchCatchUpUserData(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, id string, patch frontend.CatchUpUserDataPatch) {

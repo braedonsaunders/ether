@@ -5,17 +5,27 @@ import {
   SearchSelect,
   Select,
   SettingsSection,
+  Spinner,
   toast,
 } from "@braedonsaunders/appkit-ui";
 import { Download } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ErrorPanel } from "../../components/feedback";
 import { PasswordInput } from "../../components/fields";
 import { Section } from "../../components/layout";
 import { SettingsRow } from "../../components/SettingsRow";
 import { localized, t, tn } from "../../i18n";
 import { searchSelectLabels } from "../../i18n/appkit-labels";
-import { apiBlob, apiFetch, API_BASE, errorMessage, getToken, SESSION_HEADER } from "../../lib/api";
+import {
+  apiBlob,
+  apiFetch,
+  ApiError,
+  API_BASE,
+  errorMessage,
+  getToken,
+  SESSION_HEADER,
+} from "../../lib/api";
+import { formatNumber } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
 import { listPlexServers } from "../../lib/plex-servers";
 import { base, failure, FilePick, post, saveBlob, useBusy } from "../settings/adoption";
@@ -50,6 +60,14 @@ type PreviewStatus = {
   error?: string;
   plan?: Plan;
 };
+type ImportStatus = {
+  id: string;
+  status: "running" | "done" | "error";
+  done: number;
+  total: number;
+  plan?: Plan;
+};
+type Jobs = { preview?: PreviewStatus; import?: ImportStatus };
 async function download(path: string, name: string) {
   saveBlob(await apiBlob(API_BASE + base + path), name);
 }
@@ -79,13 +97,16 @@ function ImportReview({
   id,
   plan,
   busy,
+  job,
   onImport,
 }: {
   id: string;
   plan: Plan;
   busy: boolean;
+  job: ImportStatus | null;
   onImport: () => void;
 }) {
+  const importing = job?.status === "running";
   const listNotices = plan.lists.flatMap(({ name, unmatched, clear }) => {
     if (unmatched)
       return [
@@ -106,9 +127,26 @@ function ImportReview({
         "{count} playlists and collections",
       )}`}
       footer={
-        <Button size="sm" disabled={busy || plan.imported} onClick={onImport}>
-          {plan.imported ? t("Import complete") : t("Import reviewed records")}
-        </Button>
+        <div className="flex flex-wrap items-center justify-end gap-3">
+          {importing ? (
+            <span className="flex items-center gap-2 text-sm text-fg-muted">
+              <Spinner size={14} label={t("Importing…")} />
+              {job.total > 0
+                ? t("Importing… {done} of {total} titles", {
+                    done: formatNumber(job.done),
+                    total: formatNumber(job.total),
+                  })
+                : t("Importing…")}
+            </span>
+          ) : job?.status === "error" ? (
+            <span role="alert" className="text-sm text-danger">
+              {t("The import didn't finish. Try again.")}
+            </span>
+          ) : null}
+          <Button size="sm" disabled={busy || importing || plan.imported} onClick={onImport}>
+            {plan.imported ? t("Import complete") : t("Import reviewed records")}
+          </Button>
+        </div>
       }
     >
       {warnings.length > 0 ? (
@@ -137,27 +175,94 @@ function ImportReview({
   );
 }
 
-function useImportPlan(reviewId: string) {
-  const [plan, setPlan] = useState<Plan | null>(null);
+/** The reviewed plan and its import, which Ether runs behind the page. */
+function useImportPlan(
+  reviewId: string,
+  viewer: number,
+  source: "plex" | "csv",
+  onPreview?: (preview: PreviewStatus) => void,
+) {
+  const [plan, showPlan] = useState<Plan | null>(null);
+  const [job, setJob] = useState<ImportStatus | null>(null);
   const { busy, run } = useBusy();
+  // Set once the owner does something here, so a late answer about earlier
+  // work does not replace it.
+  const touched = useRef(false);
+  const setPlan = useCallback((next: Plan | null) => {
+    touched.current = true;
+    setJob(null);
+    showPlan(next);
+  }, []);
+  const show = (next: ImportStatus) => {
+    // Only the node doing the import knows how far it is. Keep the last count
+    // when another one answers.
+    setJob((last) =>
+      next.status === "running" && !next.total && last?.id === next.id
+        ? { ...next, done: last.done, total: last.total }
+        : next,
+    );
+    if (next.plan) showPlan(next.plan);
+  };
+  // Ask once what is already under way, for a reloaded or reopened page.
   useEffect(() => {
-    if (plan)
+    if (!viewer) return;
+    let open = true;
+    void apiFetch<Jobs | null>(`${base}/migration/jobs?viewer=${viewer}&source=${source}`)
+      .then((jobs) => {
+        if (!open || touched.current) return;
+        if (jobs?.import) show(jobs.import);
+        else if (jobs?.preview) onPreview?.(jobs.preview);
+      })
+      .catch(() => {});
+    return () => {
+      open = false;
+    };
+  }, [viewer, source]);
+  useEffect(() => {
+    if (job?.status !== "running") return;
+    let open = true;
+    const timer = setTimeout(() => {
+      void apiFetch<ImportStatus>(`${base}/migration/import/${job.id}`)
+        .then((next) => {
+          if (!open) return;
+          show(next);
+          if (next.status === "done") toast.success(t("Import complete"));
+        })
+        .catch((e) => {
+          // The preview has been cleared away. Other errors may pass.
+          if (!open) return;
+          const gone = e instanceof ApiError && e.status === 404;
+          setJob(gone ? { ...job, status: "error" } : { ...job });
+        });
+    }, 1000);
+    return () => {
+      open = false;
+      clearTimeout(timer);
+    };
+  }, [job]);
+  const planID = plan?.id;
+  const imported = plan?.imported;
+  useEffect(() => {
+    if (planID)
       document.getElementById(reviewId)?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
-  }, [plan, reviewId]);
+  }, [planID, imported, reviewId]);
   const review: ReactNode = plan ? (
     <ImportReview
       id={reviewId}
       plan={plan}
       busy={busy}
+      job={job}
       onImport={() =>
         void run(async () => {
-          setPlan(await post<Plan>("/migration/import", { id: plan.id }));
-          toast.success(t("Import complete"));
+          touched.current = true;
+          const next = await post<ImportStatus>("/migration/import", { id: plan.id });
+          show(next);
+          if (next.status === "done") toast.success(t("Import complete"));
         })
       }
     />
   ) : null;
-  return { setPlan, busy, run, review };
+  return { setPlan, busy, run, review, importing: job?.status === "running" };
 }
 
 function cancelJob(id: string) {
@@ -172,9 +277,56 @@ function PlexImport({ viewer, username }: { viewer: number; username: string }) 
   const [token, setToken] = useState("");
   const [scanned, setScanned] = useState<number | null>(null);
   const [previewError, setPreviewError] = useState("");
-  const { setPlan, busy, run, review } = useImportPlan("plex-import-review");
   const generation = useRef(0);
   const jobID = useRef("");
+  const { setPlan, busy, run, review, importing } = useImportPlan(
+    "plex-import-review",
+    viewer,
+    "plex",
+    (preview) => {
+      if (preview.status === "error") setPreviewError(previewFailure(preview.error));
+      else if (preview.status === "done") setPlan(preview.plan ?? null);
+      else if (preview.status === "running") {
+        setScanned(preview.progress?.scanned ?? 0);
+        void run(() => follow(preview.id, ++generation.current));
+      }
+    },
+  );
+  const previewFailure = (error?: string) =>
+    t("The Plex preview stopped: {error}", { error: error || t("Plex preview failed") });
+  /** Watches one preview job until it ends or this page moves on. */
+  const follow = async (id: string, mine: number) => {
+    jobID.current = id;
+    try {
+      for (;;) {
+        if (generation.current !== mine) return;
+        const st = await apiFetch<PreviewStatus>(`${base}/migration/preview/${id}`);
+        if (generation.current !== mine) return;
+        setScanned(st.progress?.scanned ?? 0);
+        if (st.status === "done") {
+          if (!st.plan?.id) throw new Error(t("Plex preview failed"));
+          setPlan(st.plan);
+          setToken("");
+          setScanned(null);
+          jobID.current = "";
+          return;
+        }
+        if (st.status === "error") throw new Error(previewFailure(st.error));
+        if (st.status === "cancelled") {
+          setScanned(null);
+          jobID.current = "";
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+    } catch (e) {
+      if (generation.current !== mine) return;
+      setPreviewError(errorMessage(e));
+      setScanned(null);
+      jobID.current = "";
+      throw e;
+    }
+  };
   useEffect(
     () => () => {
       generation.current += 1;
@@ -200,7 +352,7 @@ function PlexImport({ viewer, username }: { viewer: number; username: string }) 
       <SettingsSection
         title={t("One-time Plex import")}
         footer={
-          busy ? (
+          scanned !== null ? (
             <Button size="sm" variant="outline" onClick={stopPreview}>
               {t("Cancel preview")}
             </Button>
@@ -208,7 +360,7 @@ function PlexImport({ viewer, username }: { viewer: number; username: string }) 
             <Button
               size="sm"
               variant="outline"
-              disabled={!url || !token || !viewer}
+              disabled={busy || importing || !url || !token || !viewer}
               onClick={() =>
                 void run(async () => {
                   setPreviewError("");
@@ -224,49 +376,15 @@ function PlexImport({ viewer, username }: { viewer: number; username: string }) 
                         name: username,
                       },
                     ],
+                  }).catch((e) => {
+                    setScanned(null);
+                    throw e;
                   });
                   if (generation.current !== mine) {
                     cancelJob(started.id);
                     return;
                   }
-                  jobID.current = started.id;
-                  try {
-                    for (;;) {
-                      if (generation.current !== mine) return;
-                      const st = await apiFetch<PreviewStatus>(
-                        `${base}/migration/preview/${started.id}`,
-                      );
-                      if (generation.current !== mine) return;
-                      setScanned(st.progress?.scanned ?? 0);
-                      if (st.status === "done") {
-                        if (!st.plan?.id) throw new Error(t("Plex preview failed"));
-                        setPlan(st.plan);
-                        setToken("");
-                        setScanned(null);
-                        jobID.current = "";
-                        return;
-                      }
-                      if (st.status === "error") {
-                        throw new Error(
-                          t("The Plex preview stopped: {error}", {
-                            error: st.error || t("Plex preview failed"),
-                          }),
-                        );
-                      }
-                      if (st.status === "cancelled") {
-                        setScanned(null);
-                        jobID.current = "";
-                        return;
-                      }
-                      await new Promise((resolve) => setTimeout(resolve, 400));
-                    }
-                  } catch (e) {
-                    if (generation.current !== mine) return;
-                    setPreviewError(errorMessage(e));
-                    setScanned(null);
-                    jobID.current = "";
-                    throw e;
-                  }
+                  await follow(started.id, mine);
                 })
               }
             >
@@ -293,7 +411,7 @@ function PlexImport({ viewer, username }: { viewer: number; username: string }) 
           <Select
             id="plex-import-server"
             value={serverID}
-            disabled={servers.loading || !!servers.error}
+            disabled={importing || servers.loading || !!servers.error}
             onChange={(e) => edit(setServerID)(e.currentTarget.value)}
           >
             <option value="">{t("Select a server…")}</option>
@@ -315,6 +433,7 @@ function PlexImport({ viewer, username }: { viewer: number; username: string }) 
           <PasswordInput
             id="plex-import-token"
             autoComplete="off"
+            disabled={importing}
             value={token}
             onChange={(e) => edit(setToken)(e.currentTarget.value)}
           />
@@ -350,7 +469,11 @@ const CSV_KINDS = localized(() => [
 function CsvTools({ viewer }: { viewer: number }) {
   const [format, setFormat] = useState("letterboxd");
   const [kind, setKind] = useState("history");
-  const { setPlan, busy, run, review } = useImportPlan("csv-import-review");
+  const { setPlan, busy, run, review, importing } = useImportPlan(
+    "csv-import-review",
+    viewer,
+    "csv",
+  );
   const query = `viewer=${viewer}&format=${format}&kind=${kind}`;
   const edit = (fn: (v: string) => void) => (v: string) => {
     fn(v);
@@ -378,7 +501,7 @@ function CsvTools({ viewer }: { viewer: number }) {
             <FilePick
               label={t("Preview a CSV import")}
               accept=".csv,text/csv"
-              disabled={busy || !viewer}
+              disabled={busy || importing || !viewer}
               onFile={(file) =>
                 void run(async () => {
                   setPlan(
@@ -398,6 +521,7 @@ function CsvTools({ viewer }: { viewer: number }) {
               <SearchSelect
                 {...searchSelectLabels()}
                 ariaLabel={t("CSV service")}
+                disabled={importing}
                 value={format}
                 onChange={edit(setFormat)}
                 options={CSV_SERVICES}
@@ -413,6 +537,7 @@ function CsvTools({ viewer }: { viewer: number }) {
               <SearchSelect
                 {...searchSelectLabels()}
                 ariaLabel={t("CSV contents")}
+                disabled={importing}
                 value={kind}
                 onChange={edit(setKind)}
                 options={CSV_KINDS}

@@ -87,7 +87,8 @@ func (c *Catalog) SetIncludesBus(bus clusterbus.Bus) {
 	iv := clusterbus.NewInvalidator(bus, "catalog_owner_includes", c.log, func(ctx context.Context, _ []string, _ bool) {
 		c.configUpdateMu.Lock()
 		defer c.configUpdateMu.Unlock()
-		if err := c.reloadOwnerIncludes(ctx); err != nil {
+		// Another node's marks come with this too.
+		if err := errors.Join(c.reloadOwnerIncludes(ctx), c.reloadMarks(ctx)); err != nil {
 			c.log.Error("catalog: reload owner includes", "err", err)
 			return
 		}
@@ -123,7 +124,24 @@ func (c *Catalog) reloadOwnerIncludes(ctx context.Context) error {
 	c.ownerIncludes.Lock()
 	c.ownerIncludes.keys = keys
 	c.ownerIncludes.Unlock()
+	c.KeptChanged()
 	return nil
+}
+
+// OwnerChose reads the owner's choices again after one was stored with other
+// changes, and tells the other servers.
+func (c *Catalog) OwnerChose(ctx context.Context, key core.RatingKey) error {
+	// The choice is stored: who asked may have gone, and it is read all the same.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keptTimeout)
+	defer cancel()
+	c.configUpdateMu.Lock()
+	err := c.reloadOwnerIncludes(ctx)
+	c.ownerIncludes.RLock()
+	iv := c.ownerIncludes.bus
+	c.ownerIncludes.RUnlock()
+	c.configUpdateMu.Unlock()
+	iv.Notify(strconv.FormatInt(int64(key), 10))
+	return err
 }
 
 func (c *Catalog) isOwnerIncluded(key core.RatingKey) bool {
@@ -185,10 +203,19 @@ func (c *Catalog) policySQLShownMode(f core.Filter, policy *libraryfilter.Filter
 	default:
 		q, a = policy.SQLShown()
 	}
-	if !policy.Passive() && !c.hasCustomViewerRules(f.CatalogViewerID) && c.hasOwnerIncludes() {
-		q = "(" + q + " OR EXISTS (SELECT 1 FROM catalog_owner_includes oi WHERE oi.key=t.key LIMIT 1 OFFSET 0))"
+	if included := c.ownerIncludeSQL(f.CatalogViewerID); included != "" && !policy.Passive() {
+		q = "(" + q + " OR " + included + ")"
 	}
 	return "(" + q + ")", a
+}
+
+// ownerIncludeSQL is true for a title the owner put into the library in spite of its
+// rules. Empty when there is none, or for a viewer with rules of their own.
+func (c *Catalog) ownerIncludeSQL(viewer int64) string {
+	if c.hasCustomViewerRules(viewer) || !c.hasOwnerIncludes() {
+		return ""
+	}
+	return "EXISTS (SELECT 1 FROM catalog_owner_includes oi WHERE oi.key=t.key LIMIT 1 OFFSET 0)"
 }
 
 func meetsBars(cfg config.Catalog, t core.Title) bool {
@@ -283,8 +310,9 @@ func (c *Catalog) evaluateBrowsability(ctx context.Context, st *storedTitle, t c
 	releaseGated := false
 
 	if t.Adult {
-		hardBlocked = true
+		hardBlocked = c.mark(t.Key).raw != "softcore"
 		add(BrowsabilityReason{Code: "adult", Message: "Adult titles are off"})
+		t.Adult = hardBlocked
 	}
 
 	pinned := c.HasPlaybackPin(t.Key)
@@ -408,6 +436,9 @@ func (c *Catalog) releaseHold(ctx context.Context, t core.Title, cfg config.Cata
 func (c *Catalog) hardBlockReason(ctx context.Context, t core.Title) string {
 	now := c.now()
 	cfg := c.config()
+	if t.Adult && c.mark(t.Key).raw == "softcore" {
+		t.Adult = false
+	}
 	if t.Adult {
 		return "Adult titles are off"
 	}

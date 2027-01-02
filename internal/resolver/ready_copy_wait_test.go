@@ -11,7 +11,8 @@ import (
 )
 
 // silentHealth is a news server on which the better copy answers after answer,
-// or never when that is zero. Every other copy is ready after half a second.
+// or never when that is zero. Until then it says every half a second that it is
+// there. Every other copy is ready after half a second.
 func silentHealth(better string, hidden bool, answer time.Duration) windowHealth {
 	if answer == 0 {
 		answer = time.Hour
@@ -27,11 +28,18 @@ func silentHealth(better string, hidden bool, answer time.Duration) windowHealth
 				ctx = longer
 			}
 		}
-		select {
-		case <-time.After(answer):
-			return true, nil
-		case <-ctx.Done():
-			return false, ctx.Err()
+		done := time.After(answer)
+		for {
+			select {
+			case <-done:
+				return true, nil
+			case <-ctx.Done():
+				return false, ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+				if answer < time.Hour {
+					core.NoteProviderAnswer(ctx)
+				}
+			}
 		}
 	}
 }
@@ -89,13 +97,13 @@ func TestReadyCopyWaitsBrieflyForBetterOne(t *testing.T) {
 		{"format points", false, 0, 0, points, "ready", 2000 * ms},
 		{"repack", false, 0, 0, repack, "ready", 2000 * ms},
 		{"hybrid Dolby Vision", false, 0, 0, hybrid, "ready", 2000 * ms},
-		{"picture", false, 0, 0, picture, "ready", 5000 * ms},
+		{"picture", false, 0, 0, picture, "ready", 2000 * ms},
 		{"hidden, equal", true, 0, 0, equal, "ready", 1100 * ms},
 		{"hidden, equal on debrid", true, 0, 0, debrid, "ready", 1100 * ms},
 		{"hidden, Atmos", true, 0, 0, atmos, "ready", 2000 * ms},
 		{"hidden, format points", true, 0, 0, points, "ready", 2000 * ms},
-		{"hidden, picture", true, 0, 0, picture, "ready", 5000 * ms},
-		{"hidden, ready one is converted", true, 0, 0, converted, "ready", 5000 * ms},
+		{"hidden, picture", true, 0, 0, picture, "ready", 2000 * ms},
+		{"hidden, ready one is converted", true, 0, 0, converted, "ready", 2000 * ms},
 
 		// The better copy still wins when it answers in its time.
 		{"points in time", false, 0, 1500 * ms, points, "lead", 1500 * ms},
@@ -104,8 +112,9 @@ func TestReadyCopyWaitsBrieflyForBetterOne(t *testing.T) {
 
 		// After a slow search the better copy keeps the time any check gets.
 		{"points after search", false, 3000 * ms, 0, points, "ready", 5000 * ms},
-		{"picture after search", false, 4000 * ms, 0, picture, "ready", 7000 * ms},
-		{"hidden picture after search", true, 4000 * ms, 0, picture, "ready", 7000 * ms},
+		{"picture after search", false, 4000 * ms, 0, picture, "ready", 6000 * ms},
+		{"hidden picture after search", true, 4000 * ms, 0, picture, "ready", 6000 * ms},
+		{"picture that answers too slowly", false, 0, 6000 * ms, picture, "ready", 5000 * ms},
 		{"picture after search in time", false, 4000 * ms, 2500 * ms, picture, "lead", 6500 * ms},
 
 		// The language, the title and the cut are worth the whole wait.
@@ -115,6 +124,7 @@ func TestReadyCopyWaitsBrieflyForBetterOne(t *testing.T) {
 		{"hidden, no asked language", true, 0, 13 * time.Second, noLanguageRank, "lead", 13 * time.Second},
 		{"hidden, doubtful title", true, 0, 13 * time.Second, otherTitle, "lead", 13 * time.Second},
 		{"hidden, other cut", true, 0, 13 * time.Second, otherCut, "lead", 13 * time.Second},
+		{"other cut says nothing", false, 0, 0, otherCut, "ready", 2000 * ms},
 		{"hidden, never answers", true, 0, 0, wrongLanguage, "ready", 14 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

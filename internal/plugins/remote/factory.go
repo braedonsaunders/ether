@@ -505,6 +505,24 @@ func (a HostAdapter) CollectionsUpsert(ctx context.Context, pluginID string, col
 	return mapHostErr(h.CollectionsUpsert(ctx, collection))
 }
 
+func (a HostAdapter) LiveTVSources(ctx context.Context, pluginID string) ([]plugins.GrantedLiveTVSource, error) {
+	h, err := a.host(pluginID)
+	if err != nil {
+		return nil, err
+	}
+	out, err := h.LiveTVSources(ctx)
+	return out, mapHostErr(err)
+}
+
+func (a HostAdapter) LiveTVChannels(ctx context.Context, pluginID, sourceID string, opts plugins.LiveTVChannelsOptions) (plugins.LiveTVChannelsPage, error) {
+	h, err := a.host(pluginID)
+	if err != nil {
+		return plugins.LiveTVChannelsPage{}, err
+	}
+	out, err := h.LiveTVChannels(ctx, sourceID, opts)
+	return out, mapHostErr(err)
+}
+
 func (a HostAdapter) KindUpsert(ctx context.Context, pluginID, kindKey string, items []core.KindItem) (int, error) {
 	h, err := a.host(pluginID)
 	if err != nil {
@@ -537,6 +555,21 @@ func (a HostAdapter) KindDelete(ctx context.Context, pluginID, kindKey string, e
 		return err
 	}
 	return mapHostErr(h.KindDelete(ctx, kindKey, externalIDs))
+}
+
+// KindDeleteKeeping is KindDelete with the IDs that stay (plugins.host).
+func (a HostAdapter) KindDeleteKeeping(ctx context.Context, pluginID, kindKey string, externalIDs []string, keepTouched bool) ([]string, error) {
+	h, err := a.host(pluginID)
+	if err != nil {
+		return nil, err
+	}
+	if wh, ok := h.(interface {
+		KindDeleteKeeping(context.Context, string, []string, bool) ([]string, error)
+	}); ok {
+		kept, err := wh.KindDeleteKeeping(ctx, kindKey, externalIDs, keepTouched)
+		return kept, mapHostErr(err)
+	}
+	return nil, mapHostErr(h.KindDelete(ctx, kindKey, externalIDs))
 }
 
 func (a HostAdapter) KindItems(ctx context.Context, pluginID, kindKey, cursor string, limit int) (core.KindPage, error) {

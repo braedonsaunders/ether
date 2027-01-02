@@ -142,7 +142,7 @@ func (i *instance) profileData(r *http.Request, v *frontend.Viewer) (map[string]
 func (i *instance) profiles(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	p, err := i.profileData(r, v)
@@ -155,7 +155,7 @@ func (i *instance) profiles(w http.ResponseWriter, r *http.Request) {
 func (i *instance) patchProfile(w http.ResponseWriter, r *http.Request) {
 	v, credential, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if r.PathValue("id") != i.viewerWireID(r.Context(), v.ID) {
@@ -278,7 +278,7 @@ func (i *instance) patchProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		v, err = i.host.Identity.Resolve(r.Context(), credential)
 		if err != nil || v == nil {
-			http.Error(w, "Unauthorized", 401)
+			refused(w, err)
 			return
 		}
 	}
@@ -335,7 +335,7 @@ func (i *instance) patchProfile(w http.ResponseWriter, r *http.Request) {
 func (i *instance) createProfile(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	problem(w, http.StatusConflict, siloProblemPrefix+"conflict", "Conflict", "Each Ether account has one profile. Additional accounts are managed by the server owner.")
@@ -344,7 +344,7 @@ func (i *instance) createProfile(w http.ResponseWriter, r *http.Request) {
 func (i *instance) verifyProfilePIN(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	if r.PathValue("id") != i.viewerWireID(r.Context(), v.ID) {

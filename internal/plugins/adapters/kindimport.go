@@ -5,22 +5,25 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
 // ImportSupport answers which playlist links a plugin library's kind reads
 // and whether it identifies tracks (file imports need that).
-func (c *KindCatalog) ImportSupport(ctx context.Context, lib core.Library) ([]string, bool) {
+func (c *KindCatalog) ImportSupport(ctx context.Context, lib core.Library) ([]string, bool, bool) {
 	if c == nil || c.items == nil || lib.Source != core.LibraryPlugin {
-		return nil, false
+		return nil, false, false
 	}
 	rec, err := c.items.GetKindByLibrary(ctx, lib.ID)
 	if err != nil || rec.Decl.Import == nil || !rec.Decl.Import.Identify {
-		return nil, false
+		return nil, false, false
 	}
-	return rec.Decl.Import.Links, true
+	return rec.Decl.Import.Links, true, rec.Decl.Import.Library
 }
 
 // ImportLink asks a plugin library's kind to read a playlist link.
@@ -57,7 +60,25 @@ func (c *KindCatalog) IdentifyTracks(ctx context.Context, lib core.Library, trac
 	if err != nil || rec.Decl.Import == nil || !rec.Decl.Import.Identify || c.mgr == nil {
 		return nil, core.ErrNotAvailable
 	}
-	body, err := json.Marshal(core.KindIdentifyRequest{Tracks: tracks})
+	started := time.Now()
+	req := core.KindIdentifyRequest{Tracks: tracks}
+	if len(tracks) == 1 && tracks[0].Kind != "" {
+		if !rec.Decl.Import.Library {
+			return nil, core.ErrUnsupportedImport
+		}
+		t := tracks[0]
+		if t.ISRC != "" {
+			req.Local, err = c.items.RecordingItems(ctx, lib.ID, "isrc:"+strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(t.ISRC)), "-", ""))
+		} else {
+			var found pluginitems.BrowsePage
+			found, err = c.items.Search(ctx, pluginitems.SearchQuery{LibraryID: lib.ID, Level: t.Kind, Query: t.Title, Limit: 25, NoTotal: true})
+			req.Local = found.Items
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, err
 	}
@@ -72,17 +93,20 @@ func (c *KindCatalog) IdentifyTracks(ctx context.Context, lib core.Library, trac
 	if err := json.Unmarshal(resp.Body, &page); err != nil {
 		return nil, err
 	}
+	if len(tracks) == 1 && tracks[0].Kind != "" && (len(page.Matches) != 1 || page.Matches[0].By != "local") {
+		time.Sleep(time.Second - time.Since(started))
+	}
 	if len(page.Items) > 0 {
-		if _, err := c.items.UpsertPinnedItems(ctx, rec.PluginID, rec.KindKey, page.Items); err != nil {
+		if _, err := c.items.InsertImportedItems(ctx, rec.PluginID, rec.KindKey, page.Items); err != nil {
 			return nil, err
 		}
 	}
-	keyOf := func(id string) core.RatingKey {
+	keyOf := func(id, kind string) core.RatingKey {
 		if id == "" {
 			return 0
 		}
 		it, _, err := c.items.GetByExternal(ctx, rec.PluginID, rec.KindKey, id)
-		if err != nil {
+		if err != nil || kind != "" && it.Level != kind {
 			return 0
 		}
 		return it.Key
@@ -92,9 +116,9 @@ func (c *KindCatalog) IdentifyTracks(ctx context.Context, lib core.Library, trac
 		if m.Index < 0 || m.Index >= len(tracks) {
 			continue
 		}
-		im := core.ImportMatch{Index: m.Index, Key: keyOf(m.ID), By: m.By}
+		im := core.ImportMatch{Index: m.Index, Key: keyOf(m.ID, tracks[m.Index].Kind), By: m.By}
 		for _, cand := range m.Candidates {
-			if k := keyOf(cand); k != 0 {
+			if k := keyOf(cand, tracks[m.Index].Kind); k != 0 {
 				im.Candidates = append(im.Candidates, k)
 			}
 		}

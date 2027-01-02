@@ -128,7 +128,7 @@ func TestConsolePreviewBroadcast(t *testing.T) {
 		channels = append(channels, saved)
 		if name == "personal" {
 			for i := range users {
-				if err := s.buildPersonal(ctx, saved, &users[i]); err != nil {
+				if err := s.buildPersonal(ctx, saved, &users[i], func() {}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -284,7 +284,7 @@ func TestConsolePreviewBroadcast(t *testing.T) {
 				if res.StatusCode != 200 {
 					t.Fatal("stop", res.StatusCode)
 				}
-				s.broadcasts.invalidate(c.ID, false)
+				s.broadcasts.invalidate(c.ID, "")
 			}
 		})
 	}

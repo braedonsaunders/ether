@@ -24,7 +24,7 @@ func personalItemError(w http.ResponseWriter, err error) {
 func (i *instance) personalList(w http.ResponseWriter, r *http.Request, kind frontend.PersonalList) {
 	v, credential, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	query := r.URL.Query()

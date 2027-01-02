@@ -32,7 +32,7 @@ type Seasons struct {
 	// has, a term looks at no season for that. What a season may ask is up to its titles'
 	// profile (Store.SetSeasonSources).
 	Sources func() bool
-	// Known reports whether every live server knows ShowStep. While one does not,
+	// Known reports whether every live server knows SchemaStep. While one does not,
 	// nothing is done.
 	Known func(context.Context) (bool, error)
 	// Feeds, when set, are the household's feeds now, nil if it has none
@@ -40,7 +40,7 @@ type Seasons struct {
 	Feeds func() *Feeds
 	// Better, when set, compares a release with the copy a title has, by the title's
 	// profile (resolver.CompareForKeep). UpgradesKnown reports whether every live
-	// server knows UpgradeStep (copyfed.go).
+	// server knows SchemaStep (copyfed.go).
 	Better        func(t *core.Title, profile string, held, candidate core.KeepCopy) (core.KeepComparison, error)
 	UpgradesKnown func(context.Context) (bool, error)
 	// BindBetter, when set, is match.Sources.BetterEpisodes with that store
@@ -92,7 +92,7 @@ func (t *Seasons) SourceAdded() { t.source = true }
 // until the next one is due, zero for a change (OnChange).
 func (t *Seasons) Next(ctx context.Context) (did bool, wait time.Duration, err error) {
 	s := t.Store
-	if ok, err := s.applied(ctx, "keep", seasonStep, seasonAutoStep, seasonJobStep, seasonTurnStep, roomStep, titleFedStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return false, 0, err
 	}
 	var some bool

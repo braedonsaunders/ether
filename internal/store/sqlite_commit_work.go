@@ -134,8 +134,18 @@ const sqliteCommitWorkPasses = 16
 // runs it when it opens (sqlitePoolConnector.open, stmtDriver.Open) and
 // again whenever the pool hands it to a checkout with its TEMP schema gone
 // (resetSession), so its queue tables exist before any write runs on it.
+//
+// While an upgrade runs, some work has no tables yet. Only a change of the
+// schema can bring them, so the setups run again when the file's schema
+// version has moved since, and not at every checkout: that took half of the
+// processor time of a server for as long as its upgrade ran.
 func (c *sqliteConn) setupSession(ctx context.Context) {
-	ready := runSQLiteSessionSetups(ctx, c.inner)
+	// Read before the setups: a table made while they run is seen next time.
+	version, known := c.schemaVersion(ctx)
+	if c.sessionTried && known && version == c.sessionVersion {
+		return
+	}
+	ready, failed := runSQLiteSessionSetups(ctx, c.inner)
 	sqliteCommitWorks.Lock()
 	works := append([]*SQLiteCommitWork(nil), sqliteCommitWorks.works...)
 	sqliteCommitWorks.Unlock()
@@ -151,6 +161,7 @@ func (c *sqliteConn) setupSession(ctx context.Context) {
 			storeLog().Warn("store: could not prepare a SQLite connection's commit work; another connection repairs what it writes",
 				"work", work.Name, "err", err)
 		}
+		failed = failed || err != nil
 		if err != nil || !ok {
 			ready = false
 			continue
@@ -159,6 +170,27 @@ func (c *sqliteConn) setupSession(ctx context.Context) {
 		c.watched = append(c.watched, work.Tables...)
 	}
 	c.sessionReady = ready
+	c.sessionTried, c.sessionVersion = known && !failed, version
+}
+
+// schemaVersion reads the number that SQLite raises with every change of the
+// file's schema, by any connection. ok is false when it can't be read.
+func (c *sqliteConn) schemaVersion(ctx context.Context) (version int64, ok bool) {
+	queryer, can := c.inner.(driver.QueryerContext)
+	if !can {
+		return 0, false
+	}
+	rows, err := queryer.QueryContext(ctx, "PRAGMA main.schema_version", nil)
+	if err != nil {
+		return 0, false
+	}
+	defer rows.Close()
+	var value [1]driver.Value
+	if rows.Next(value[:]) != nil {
+		return 0, false
+	}
+	version, ok = value[0].(int64)
+	return version, ok
 }
 
 type withoutSessionKey struct{}
@@ -208,7 +240,7 @@ func (c *sqliteConn) setupPlanSession(ctx context.Context) error {
 // dropSession records that the connection's TEMP schema is gone. Setup
 // runs again before the connection serves another caller.
 func (c *sqliteConn) dropSession() {
-	c.sessionReady = false
+	c.sessionReady, c.sessionTried = false, false
 	c.work, c.watched = nil, nil
 	// The capture's TEMP triggers went with the TEMP schema: the next
 	// write turn installs them again.

@@ -88,7 +88,7 @@ func (s Service) UnkeepShow(ctx context.Context, p Principal, key core.RatingKey
 
 // showReady is nil once shows can be kept.
 func (s *Store) showReady(ctx context.Context) error {
-	ok, err := s.applied(ctx, "keep", renumberStep, everHeldStep, showReasonsStep, showPassStep)
+	ok, err := s.applied(ctx, "keep", SchemaStep)
 	if err == nil && !ok {
 		err = ErrPending
 	}
@@ -361,12 +361,17 @@ func (s *Store) changeShow(ctx context.Context, sh showRow, next ShowPolicy, pro
 			return false, err
 		}
 	}
-	if sh.left || sh.profile != profile || sh.kept && (next.Auto && !sh.policy.Auto || next.narrows(sh.policy.Policy)) {
+	whole := sh.left || sh.profile != profile || sh.kept && next.Auto && !sh.policy.Auto
+	if whole || sh.kept && next.narrows(sh.policy.Policy) {
 		at, err := s.DatabaseTime(ctx)
 		if err != nil {
 			return false, err
 		}
-		if err := s.startOver(ctx, sh.key, at, sh.kept); err != nil {
+		var of func(int) bool // only the seasons of which more is wanted, if that is all
+		if !whole {
+			of = func(season int) bool { return next.adds(sh.policy.Policy, season) }
+		}
+		if err := s.startOver(ctx, sh.key, at, sh.kept, of); err != nil {
 			return false, err
 		}
 	}
@@ -389,7 +394,7 @@ func (s *Store) showChanged(ctx context.Context, id int64) error {
 	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_titles SET revision=revision+1,looks=looks+1,look_at=? WHERE id=?`, ms(at), id)); err != nil {
 		return err
 	}
-	if turns, err := s.applied(ctx, "keep", seasonTurnStep); err != nil {
+	if turns, err := s.applied(ctx, "keep", SchemaStep); err != nil {
 		return err
 	} else if turns {
 		if _, err := s.askWhere(ctx, at, `show_key=(SELECT title_key FROM keep_titles WHERE id=?)`, id); err != nil {
@@ -497,7 +502,7 @@ func (s *Store) chooseEpisode(ctx context.Context, p Principal, show, episode co
 			if err != nil {
 				return err
 			}
-			if err := st.startOver(ctx, sh.key, now, false); err != nil {
+			if err := st.startOver(ctx, sh.key, now, false, func(season int) bool { return season == r.season }); err != nil {
 				return err
 			}
 		}

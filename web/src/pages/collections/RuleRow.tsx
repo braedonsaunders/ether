@@ -120,7 +120,15 @@ export function RuleRow({
       aria-label={label}
     >
       <div className={cn("flex flex-wrap items-center gap-2", inline && "items-center")}>
-        <div className={inline ? "w-full sm:w-36 sm:shrink-0" : "w-full sm:w-48"}>
+        <div
+          className={
+            inline
+              ? rule.field === "ownFolders"
+                ? "w-full sm:w-52 sm:shrink-0"
+                : "w-full sm:w-36 sm:shrink-0"
+              : "w-full sm:w-48"
+          }
+        >
           <SearchSelect
             value={rule.field}
             onChange={(v) => {

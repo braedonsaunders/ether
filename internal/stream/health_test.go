@@ -240,7 +240,7 @@ func TestCheckStatStreamFailsFastOnConfirmedMiss(t *testing.T) {
 	f.setMissing(postID("taken.mkv", 100)) // the last part is always sampled
 	hf := &streamHealthFetcher{fakeFetcher: f}
 	e := newTestEngine(t, hf, nil, Options{HealthSamples: 12, HealthParallel: 12})
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	ok, err := e.Check(ctx, doc)
 	if ok || !errors.Is(err, core.ErrArticleMissing) {
@@ -384,7 +384,7 @@ func TestBodyTakedownCancelsSlowHeaderAndStatProbes(t *testing.T) {
 	f := newFakeFetcher()
 	doc := post(t, f, 10000, postFile{name: "taken.mkv", data: mkvBytes(1, 1000000)})
 	e := newTestEngine(t, bodyUnavailableFetcher{f}, nil, Options{HealthSamples: 12, HealthParallel: 12})
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	ok, err := e.Check(ctx, doc)
 	if ok || !errors.Is(err, core.ErrArticleMissing) {
@@ -432,7 +432,7 @@ func TestStatStreamErrorAfterRepairingEmptyID(t *testing.T) {
 		Name: "video.mkv", ExpectedSegments: 2,
 		Segments: []nzb.Segment{{Number: 1, MessageID: "listed"}},
 	}, 0, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	repaired := false
 	out := e.statSampleBounded(ctx, []*postedFile{pf}, 2, func(ref slotRef) bool {

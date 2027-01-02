@@ -170,3 +170,20 @@ func (l *LLM) applyEnvDefaultOnce() bool {
 	l.DefaultApplied = true
 	return true
 }
+
+// restoreBuiltInAI takes back what a save of another section did to a server that used the
+// host's language model: it stored the model as switched on by the owner, without a
+// provider, address, key or name. No save of the owner's can say that, each is refused.
+func restoreBuiltInAI(doc map[string]any) bool {
+	l, _ := doc["llm"].(map[string]any)
+	if l["enabled"] != true || l["ownerConfigured"] != true || l["defaultApplied"] != true {
+		return false
+	}
+	for _, field := range []string{"provider", "baseUrl", "apiKey", "model"} {
+		if v, _ := l[field].(string); strings.TrimSpace(v) != "" {
+			return false
+		}
+	}
+	l["enabled"], l["ownerConfigured"] = false, false
+	return true
+}

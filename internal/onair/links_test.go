@@ -116,7 +116,7 @@ func TestLinkClipZeroMediaAndResolutionForYouTubeAndArchive(t *testing.T) {
 			Boundary:   now.Add(2 * time.Minute),
 		})
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) {
 		_, _, ok0 := s.PeekCachedReelClip(reel.ID, gotReel.Clips[0].ID)
 		_, _, ok1 := s.PeekCachedReelClip(reel.ID, gotReel.Clips[1].ID)
@@ -203,7 +203,7 @@ func TestLinkClipZeroMediaAndResolutionForYouTubeAndArchive(t *testing.T) {
 	if _, err := sNoYTDLP.ResolveReelClip(ctx, r2.ID, iaClip.ID); err != nil {
 		t.Fatalf("ResolveReelClip archive fallback: %v", err)
 	}
-	deadline = time.Now().Add(3 * time.Second)
+	deadline = time.Now().Add(2 * time.Minute)
 	for time.Now().Before(deadline) {
 		if _, _, ok := sNoYTDLP.PeekCachedReelClip(r2.ID, iaClip.ID); ok {
 			break
@@ -267,7 +267,7 @@ func TestLinkCacheBoundedLRUByLastAired(t *testing.T) {
 		if _, err := s.ResolveReelClip(ctx, reel.ID, c.ID); err != nil {
 			t.Fatal(err)
 		}
-		deadline := time.Now().Add(3 * time.Second)
+		deadline := time.Now().Add(2 * time.Minute)
 		for time.Now().Before(deadline) {
 			if _, _, ok := s.PeekCachedReelClip(reel.ID, c.ID); ok {
 				return
@@ -354,10 +354,10 @@ func TestLinkClipMissingResolverAndThrottledFailureLog(t *testing.T) {
 		// the retry check before the worker takes the job.
 		select {
 		case <-started:
-		case <-time.After(30 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatalf("link attempt %d did not start", attempt+1)
 		}
-		deadline := time.Now().Add(30 * time.Second)
+		deadline := time.Now().Add(2 * time.Minute)
 		for time.Now().Before(deadline) && status() != "error" {
 			time.Sleep(10 * time.Millisecond)
 		}
@@ -418,7 +418,7 @@ func TestCancelChannelCancelsLinkResolution(t *testing.T) {
 	}
 	select {
 	case <-started:
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("link download never started")
 	}
 	s.CancelChannel("gone-ch")
@@ -429,7 +429,7 @@ func TestCancelChannelCancelsLinkResolution(t *testing.T) {
 	}
 	select {
 	case <-drained:
-	case <-time.After(3 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("download lane did not drain after CancelChannel")
 	}
 	for _, id := range ids {

@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -84,5 +85,49 @@ func TestStremioHTTPPackRowForEpisodeIsNotAPack(t *testing.T) {
 	}
 	if got := rejectIdentity(releases[0], title, req, "en-US"); got != "" {
 		t.Errorf("rejected: %s (info %+v)", got, releases[0].Info)
+	}
+}
+
+// The year exception for an ID-addressed movie stream covers a film listed
+// under a later year than its releases, not a remake decades away.
+func TestStremioMovieIDLimitsYearMismatch(t *testing.T) {
+	for _, route := range []struct{ prefix, id string }{{"tt", "tt0061852"}, {"tmdb:", "tmdb:9325"}} {
+		for _, tc := range []struct {
+			name               string
+			titleYear, relYear int
+			want               string
+		}{
+			{"later remake", 1967, 2016, "year mismatch"},
+			{"earlier original", 2016, 1967, "year mismatch"},
+			{"five years later", 2015, 2020, ""},
+			{"five years earlier", 2025, 2020, ""},
+			{"six years later", 2014, 2020, "year mismatch"},
+			{"six years earlier", 2026, 2020, "year mismatch"},
+		} {
+			t.Run(route.prefix+" "+tc.name, func(t *testing.T) {
+				mux := http.NewServeMux()
+				mux.HandleFunc("/manifest.json", func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write([]byte(`{"id":"test","resources":["stream"],"types":["movie"],"idPrefixes":["` + route.prefix + `"]}`))
+				})
+				mux.HandleFunc("/stream/movie/"+route.id+".json", func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = fmt.Fprintf(w, `{"streams":[{"title":"The.Jungle.Book.%d.1080p.WEB-DL","url":"https://debrid.example/film.mkv"}]}`, tc.relYear)
+				})
+				server := httptest.NewServer(mux)
+				t.Cleanup(server.Close)
+				backend, err := stremio.NewService(server.Client()).Backend(config.Indexer{URL: server.URL + "/manifest.json"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				title := &core.Title{Key: core.MovieKey(9325), Type: core.TypeMovie, Title: "The Jungle Book", Year: tc.titleYear, IDs: core.IDs{TMDB: 9325, IMDB: "tt0061852"}}
+				req := searchRequestFor(title)
+				releases, err := backend.Search(t.Context(), req, func(context.Context, string) error { return nil })
+				if err != nil || len(releases) != 1 {
+					t.Fatalf("got %d releases, err=%v", len(releases), err)
+				}
+				if got := rejectIdentity(releases[0], title, req, "en-US"); got != tc.want {
+					t.Errorf("title %d, release %d: got %q, want %q", tc.titleYear, tc.relYear, got, tc.want)
+				}
+			})
+		}
 	}
 }

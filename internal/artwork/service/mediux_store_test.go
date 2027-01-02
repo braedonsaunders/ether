@@ -22,7 +22,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-func TestMediUXSharedArtworkRestoreAndSync(t *testing.T) {
+func TestMediUXSharedArtworkRestoreAfterSecondApply(t *testing.T) {
 	ctx := t.Context()
 	db := store.OpenTest(t)
 	show := core.ShowKey(74)
@@ -129,11 +129,21 @@ func TestMediUXSharedArtworkRestoreAndSync(t *testing.T) {
 			update = MediUXImage{asset.MediUXPreviewAsset, updated, pngType}
 		}
 	}
-	if _, count, conflicts, err := left.SyncMediUX(ctx, owner.ID, p.ID, mediux.Header{}, []MediUXImage{update}, true); err != nil || count != 1 || len(conflicts) != 0 {
-		t.Fatalf("sync: count %d, conflicts %v, error %v", count, conflicts, err)
+	next, err := left.SaveMediUXPreview(ctx, owner.ID, MediUXPreview{Set: p.Set, Target: show, Assets: []MediUXPreviewAsset{update.Asset}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, conflicts, err := left.ApplyMediUX(ctx, owner.ID, next, []MediUXImage{update}, "card", false, true); err != nil || len(conflicts) != 0 {
+		t.Fatalf("apply update: conflicts %v, error %v", conflicts, err)
 	}
 	if !bytes.Equal(mediuxReadListed(t, right, owner, episode, frontend.ImageStill), updated) {
 		t.Fatal("updated card was not delivered")
+	}
+	if _, n, _, err := right.RevertMediUX(ctx, owner.ID, next.ID, nil); err != nil || n != 1 {
+		t.Fatalf("undo update: count %d, error %v", n, err)
+	}
+	if !bytes.Equal(mediuxReadListed(t, left, owner, episode, frontend.ImageStill), selected) {
+		t.Fatal("undoing the update did not restore the first selection")
 	}
 	if _, count, _, err := right.RevertMediUX(ctx, owner.ID, p.ID, []string{"card"}); err != nil || count != 1 {
 		t.Fatalf("restore card: count %d, error %v", count, err)
@@ -201,7 +211,7 @@ func mediuxTestPNG(t *testing.T, red uint8) []byte {
 	return buf.Bytes()
 }
 
-func TestMediUXSyncRechecksRevertAfterStaging(t *testing.T) {
+func TestMediUXApplyRechecksRevertAfterStaging(t *testing.T) {
 	left, right, owner, show, season, episode := mediuxTwoStores(t)
 	ctx := t.Context()
 	set := mediux.Ref{Kind: mediux.Show, ID: 80}
@@ -230,25 +240,33 @@ func TestMediUXSyncRechecksRevertAfterStaging(t *testing.T) {
 		}
 	}
 
-	// The second node commits while the first node's sync is between its
-	// read of the selection and the write of the already downloaded assets.
+	var assets []MediUXPreviewAsset
+	for _, image := range staged {
+		assets = append(assets, image.Asset)
+	}
+	next, err := left.SaveMediUXPreview(ctx, owner.ID, MediUXPreview{Set: p.Set, Target: show, Assets: assets})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Another node restores the card between preview and confirmation.
 	if _, n, _, err := right.RevertMediUX(ctx, owner.ID, p.ID, []string{card.ID}); err != nil || n != 1 {
 		t.Fatalf("selective restore: count=%d error=%v", n, err)
 	}
-	_, n, conflicts, err := left.SyncMediUX(ctx, owner.ID, p.ID, mediux.Header{}, staged, false)
-	if err != nil || n != 1 || len(conflicts) != 2 || conflicts[0].AssetID != newCard.ID || conflicts[1].AssetID != card.ID {
-		t.Fatalf("sync after selective restore: count=%d conflicts=%+v error=%v", n, conflicts, err)
+	_, conflicts, err := left.ApplyMediUX(ctx, owner.ID, next, staged, "all", false, true)
+	if !errors.Is(err, ErrMediUXChanged) || len(conflicts) != 1 || conflicts[0].AssetID != card.ID {
+		t.Fatalf("apply after selective restore: conflicts=%+v error=%v", conflicts, err)
 	}
-	if stamp := right.manualArtworkStamp(ctx, newCard.Key, frontend.ImageStill); stamp != "" {
-		t.Fatalf("reverted category selected a new card: %q", stamp)
-	}
-	if restored, n, _, err := right.RevertMediUX(ctx, owner.ID, p.ID, nil); err != nil || n != 2 || restored.SyncAvailable() {
-		t.Fatalf("full restore: count=%d available=%t error=%v", n, restored.SyncAvailable(), err)
-	}
-	for _, automatic := range []bool{true, false} {
-		if _, _, _, err := left.SyncMediUX(ctx, owner.ID, p.ID, mediux.Header{}, staged, automatic); !errors.Is(err, core.ErrUnsupported) {
-			t.Fatalf("sync revived a fully reverted application: automatic=%t error=%v", automatic, err)
+	for _, img := range staged {
+		if stamp := right.manualArtworkStamp(ctx, img.Asset.Key, mediuxSlot(img.Asset.Source.Kind)); stamp != "" {
+			t.Fatalf("conflicted batch changed %s: %q", img.Asset.ID, stamp)
 		}
+	}
+	if _, err := right.ReadMediUXApplication(ctx, owner.ID, next.ID); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("conflicted batch left an application: %v", err)
+	}
+	if restored, n, _, err := right.RevertMediUX(ctx, owner.ID, p.ID, nil); err != nil || n != 1 || restored.SyncAvailable() {
+		t.Fatalf("full restore: count=%d available=%t error=%v", n, restored.SyncAvailable(), err)
 	}
 }
 
@@ -388,8 +406,6 @@ func TestMediUXSelectiveRestoreClosesApplicationWithNoAppliedAssets(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			left, right, owner, show, season, episode := mediuxTwoStores(t)
 			ctx := t.Context()
-			now := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
-			left.Now, right.Now = func() time.Time { return now }, func() time.Time { return now }
 			set := mediux.Ref{Kind: mediux.Show, ID: 80}
 			poster := mediuxTestAsset("specials-poster", season, set, mediux.SeasonPoster)
 			card := mediuxTestAsset("special-card", episode, set, mediux.TitleCard)
@@ -430,10 +446,8 @@ func TestMediUXSelectiveRestoreClosesApplicationWithNoAppliedAssets(t *testing.T
 				upload(poster, frontend.ImagePoster)
 			}
 
-			now = now.Add(13 * time.Hour)
-			due, err := left.DueMediUX(ctx)
-			if err != nil || len(due) != 2 {
-				t.Fatalf("claim due work before closing: %v, %v", due, err)
+			if !other.AutoSync || !other.SyncAvailable() {
+				t.Fatal("other account has no active selection")
 			}
 			enable := true
 			if _, _, _, err := right.RevertMediUX(ctx, otherOwner, app.ID, []string{poster.ID}); !errors.Is(err, core.ErrNotFound) {
@@ -453,11 +467,6 @@ func TestMediUXSelectiveRestoreClosesApplicationWithNoAppliedAssets(t *testing.T
 			if err != nil || !fresh.Reverted || fresh.AutoSync || fresh.SyncAvailable() {
 				t.Fatalf("closure was not persisted: %+v, %v", fresh, err)
 			}
-			for _, automatic := range []bool{false, true} {
-				if _, _, _, err := left.SyncMediUX(ctx, owner.ID, app.ID, mediux.Header{}, nil, automatic); !errors.Is(err, core.ErrUnsupported) {
-					t.Fatalf("sync ran after closure: automatic=%t error=%v", automatic, err)
-				}
-			}
 			if _, err := left.UpdateMediUX(ctx, otherOwner, app.ID, &enable, nil); !errors.Is(err, core.ErrNotFound) {
 				t.Fatalf("another account could patch the application: %v", err)
 			}
@@ -472,10 +481,8 @@ func TestMediUXSelectiveRestoreClosesApplicationWithNoAppliedAssets(t *testing.T
 			if tc.editCard && !bytes.Equal(mediuxReadListed(t, right, owner, episode, frontend.ImageStill), uploaded) {
 				t.Fatal("closing the application changed the newer upload")
 			}
-			now = now.Add(2 * time.Hour)
-			due, err = right.DueMediUX(ctx)
-			if err != nil || len(due) != 1 || due[0] != (MediUXSyncJob{ID: other.ID, Owner: otherOwner}) {
-				t.Fatalf("due work after closure: %v, %v", due, err)
+			if active, err := right.ReadMediUXApplication(ctx, otherOwner, other.ID); err != nil || !active.AutoSync || !active.SyncAvailable() {
+				t.Fatalf("closing one application changed the other account: %+v %v", active, err)
 			}
 		})
 	}

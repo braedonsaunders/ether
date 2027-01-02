@@ -3,6 +3,8 @@ package vault
 import (
 	"context"
 	"database/sql"
+
+	"github.com/braedonsaunders/ether/internal/rowset"
 )
 
 // RejectedForget forgets the vault's rejected verdict on content, for the
@@ -84,19 +86,6 @@ func (v *library) ForgetRejected(ctx context.Context, releaseID string, also fun
 // forgetKeys lists, inside the write, the rejected records an alias with
 // release id releaseID names.
 func forgetKeys(ctx context.Context, tx *sql.Tx, releaseID string) ([]Key, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT a.key FROM vault_aliases a JOIN vault_releases r ON r.key=a.key
-		WHERE a.release_id=? AND r.`+rejectedRowsWhere+` ORDER BY a.key`, releaseID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var keys []Key
-	for rows.Next() {
-		var k Key
-		if err := rows.Scan(&k); err != nil {
-			return nil, err
-		}
-		keys = append(keys, k)
-	}
-	return keys, rows.Err()
+	return rowset.Values[Key](tx.QueryContext(ctx, `SELECT DISTINCT a.key FROM vault_aliases a JOIN vault_releases r ON r.key=a.key
+		WHERE a.release_id=? AND r.`+rejectedRowsWhere+` ORDER BY a.key`, releaseID))
 }

@@ -156,14 +156,35 @@ export function localToday(): string {
   return dayKey(new Date(Date.UTC(n.getFullYear(), n.getMonth(), n.getDate())));
 }
 
-/** 0 = Sunday, 1 = Monday: the locale's first day of the week. */
-export function weekStartDay(locale = getLocale()): number {
+/** 0 = Sunday, 1 = Monday. Prefer the browser's region for the console language. */
+export function weekStartDay(
+  locale: string = getLocale(),
+  browserLocales: readonly string[] = typeof navigator === "undefined"
+    ? []
+    : (navigator.languages ?? []),
+): number {
   try {
-    const loc = new Intl.Locale(locale) as Intl.Locale & {
-      getWeekInfo?: () => { firstDay: number };
-      weekInfo?: { firstDay: number };
+    const display = new Intl.Locale(locale);
+    let regional: Intl.Locale | undefined;
+    for (const tag of browserLocales) {
+      try {
+        const candidate = new Intl.Locale(tag);
+        if (candidate.language === display.language && candidate.region) {
+          regional = candidate;
+          break;
+        }
+      } catch {
+        // Skip malformed preferences and keep the browser's order.
+      }
+    }
+    const weekInfo = (value: Intl.Locale) => {
+      const loc = value as Intl.Locale & {
+        getWeekInfo?: () => { firstDay: number };
+        weekInfo?: { firstDay: number };
+      };
+      return loc.getWeekInfo?.() ?? loc.weekInfo;
     };
-    const info = loc.getWeekInfo?.() ?? loc.weekInfo;
+    const info = (regional && weekInfo(regional)) ?? weekInfo(display);
     if (info?.firstDay) return info.firstDay % 7;
   } catch {
     // older engines: fall through

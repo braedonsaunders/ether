@@ -9,8 +9,6 @@ import (
 )
 
 func init() {
-	// The rating copies come first: they write catalog_titles, and a title
-	// write can queue search keys.
 	store.RegisterSQLiteCommitWork(store.SQLiteCommitWork{
 		Name:    "catalogue rating copies",
 		Setup:   installSQLiteRatingQueueSession,
@@ -20,17 +18,11 @@ func init() {
 		Orphans: sqliteRatingPendingAny,
 		Repair:  repairSQLiteRatingQueueBatch,
 	})
-	store.RegisterSQLiteCommitWork(store.SQLiteCommitWork{
-		Name:  "stored search index",
-		Setup: installSQLiteStoredLexiconSession,
-		// catalog_collections names a franchise through its triggers.
-		Tables:  []string{"catalog_titles", "catalog_alt_titles", "catalog_franchises", "catalog_collections", "catalog_identity_alias"},
-		Pending: sqliteSearchQueuePending,
-		Run:     drainSQLiteSearchQueue,
-		Orphans: sqliteSearchPendingAny,
-		Repair:  repairSQLiteStoredLexiconBatch,
-	})
 }
+
+// commitWorkBatch is how many queued titles one repair takes: few enough that the
+// writer is held for tens of milliseconds.
+const commitWorkBatch = 256
 
 // sqliteTxWork runs queued work on a transaction the caller commits: a
 // repair of keys that another program or connection left queued.

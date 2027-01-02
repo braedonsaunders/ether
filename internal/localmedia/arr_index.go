@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/localmedia/identify"
 	"github.com/braedonsaunders/ether/internal/localmedia/scan"
+	"github.com/braedonsaunders/ether/internal/rowset"
 )
 
 // ArrScanRow keeps the index facts separate from the source media payload.
@@ -198,20 +199,7 @@ func (idx *arrScanIndex) fill(ctx context.Context, previous *arrScanIndex, check
 			return err
 		},
 		Aliases: func(target string) ([]string, error) {
-			rows, err := tx.QueryContext(ctx, `SELECT rel FROM aliases WHERE target=?`, target)
-			if err != nil {
-				return nil, err
-			}
-			defer rows.Close()
-			var out []string
-			for rows.Next() {
-				var rel string
-				if err := rows.Scan(&rel); err != nil {
-					return nil, err
-				}
-				out = append(out, rel)
-			}
-			return out, rows.Err()
+			return rowset.Values[string](tx.QueryContext(ctx, `SELECT rel FROM aliases WHERE target=?`, target))
 		},
 		ObserveDir: func(path string) error {
 			if titleWatched[path] {

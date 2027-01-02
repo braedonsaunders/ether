@@ -289,6 +289,7 @@ func TestFedRowsAreJudgedAsSearched(t *testing.T) {
 			if err != nil || len(want) != 1 || want[0].Err != nil {
 				t.Fatalf("%+v, %v", want, err)
 			}
+			want[0].Answers = nil // only a search says that
 			s, idx := with()
 			got := s.RankFedForKeep(t.Context(), asked("1080p", title), c.rows, never)
 			if !reflect.DeepEqual(got, want) {
@@ -361,7 +362,7 @@ func TestLoadAnimeNames(t *testing.T) {
 // year: that of its releases is long past.
 func newFilm(home time.Time) core.Title {
 	t := *matrixTitle()
-	t.Year, t.Released, t.HomeVideoReleased = 0, time.Now().AddDate(0, 0, -60), home
+	t.Year, t.Released, t.HomeVideoReleased = 0, time.Now().AddDate(0, 0, -20), home
 	t.HomeReleaseChecked, t.TheatricalReleaseKnown = true, true
 	return t
 }

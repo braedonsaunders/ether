@@ -262,7 +262,7 @@ func (f *Fetcher) Redial() {
 	f.dialGen++
 	cfgs := make([]config.UsenetProvider, len(f.pools))
 	for i, p := range f.pools {
-		cfgs[i] = p.cfg
+		cfgs[i] = p.saved
 	}
 	retired := f.replacePoolsLocked(cfgs)
 	f.mu.Unlock()
@@ -335,10 +335,18 @@ func (f *Fetcher) replacePoolsLocked(providers []config.UsenetProvider) []*pool 
 	old := f.pools
 	var next, created []*pool
 	reused := make(map[*pool]bool)
+	others := slices.ContainsFunc(providers, func(cfg config.UsenetProvider) bool {
+		return usable(cfg) && !cfg.Backfill && !cfg.Metered
+	})
 	for _, cfg := range providers {
 		if !usable(cfg) {
 			continue
 		}
+		saved := cfg
+		// One that is paid by the gigabyte is only for what the others lack.
+		// With no others it is an account like any other.
+		cfg.Metered = cfg.Metered && (others || cfg.Backfill)
+		cfg.Backfill = cfg.Backfill || cfg.Metered
 		var p *pool
 		for _, op := range old {
 			if sameIgnoringBackbone(op.cfg, cfg) && op.dialGen == f.dialGen && !reused[op] {
@@ -350,10 +358,13 @@ func (f *Fetcher) replacePoolsLocked(providers []config.UsenetProvider) []*pool 
 		if p == nil {
 			key := cmp.Or(cfg.ID, cfg.Host) + "#" + strconv.FormatUint(f.gen.Add(1), 10)
 			p = newPool(key, cfg, &f.o, f.log, f.minIdle, &f.sockets)
+			p.onArrived = f.noteArrived
 			created = append(created, p)
 			p.dialGen = f.dialGen
 			p.setShare(shareFor(f.share, p.size))
 		}
+		p.saved = saved
+		p.byTheGigabyte.Store(saved.Metered)
 		reused[p] = true
 		next = append(next, p)
 	}
@@ -485,7 +496,24 @@ func (f *Fetcher) orderSnapshot() ([]*pool, bool) {
 		})
 		out = append(out, t...)
 	}
-	return out, balanced
+	return askSilentLast(out), balanced
+}
+
+// askSilentLast puts the providers whose last commands got no answer behind
+// the others.
+func askSilentLast(pools []*pool) []*pool {
+	if len(pools) < 2 {
+		return pools
+	}
+	var silent []*pool
+	rest := slices.DeleteFunc(pools, func(p *pool) bool {
+		last := p.brk.askedLast()
+		if last {
+			silent = append(silent, p)
+		}
+		return last
+	})
+	return append(rest, silent...)
 }
 
 // Body returns the decoded payload of one article.
@@ -526,7 +554,10 @@ func (f *Fetcher) fetchPart(ctx context.Context, messageID string, groups []stri
 		return nil, err
 	}
 	if clampPriority(prio) == core.PriorityLive && !core.IsBackgroundCheck(ctx) {
-		return f.bodyLive(ctx, id, groups, progress)
+		return f.bodyLive(ctx, id, groups, core.PriorityLive, progress)
+	}
+	if clampPriority(prio) == core.PriorityReadahead && core.UsenetLate(ctx) != nil && !core.IsBackgroundCheck(ctx) {
+		return f.bodyLive(ctx, id, groups, prio, nil)
 	}
 	return f.bodyChain(ctx, id, groups, prio, nil, nil, nil)
 }
@@ -623,7 +654,7 @@ func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, pri
 		return out
 	}
 	err := f.each(ctx, id, "fetch-body", req, func(ctx context.Context, p *pool) error {
-		if startup != nil && (p.cfg.Backfill || p.cfg.Metered) {
+		if startup != nil && p.paid() {
 			if err := startup.beforePaid(ctx); err != nil {
 				return err
 			}
@@ -1086,6 +1117,7 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 					ps.claimed = make(map[string]bool)
 				}
 				run := newStatRun(ps, pull, live, passStart)
+				run.ctx = ctx
 				runs = append(runs, run)
 				for i := range base + extra {
 					workers.Add(1)
@@ -1127,8 +1159,11 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 				for _, id := range w.ids {
 					r.copies[id]--
 				}
+				if w.cancel != nil {
+					w.cancel()
+				}
 				switch {
-				case errors.Is(rep.err, errStatNoSpare):
+				case errors.Is(rep.err, errStatNoSpare), w.givenBack && errors.Is(rep.err, context.Canceled) && ctx.Err() == nil:
 					// Not sent. A batch goes back to the front of the
 					// queue; a re-send is tried again shortly.
 					if w.hedge {
@@ -1161,7 +1196,7 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 					}
 				default:
 					r.senders[rep.worker] = true
-					r.last = time.Now()
+					r.last, r.one = time.Now(), false
 					r.lats = append(r.lats, rep.took)
 					if w.hedge {
 						passResent += len(w.ids)
@@ -1245,6 +1280,11 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 						at = t
 					}
 				}
+				for _, r := range runs {
+					if t := r.silentAt(time.Now()); !t.IsZero() && (at.IsZero() || t.Before(at)) {
+						at = t
+					}
+				}
 				if !at.IsZero() {
 					timer = time.NewTimer(max(time.Until(at), 0))
 					wake = timer.C
@@ -1269,6 +1309,7 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 					}
 				case <-wake:
 					for _, r := range runs {
+						r.giveBack(time.Now())
 						dispatch(r)
 					}
 				}
@@ -1439,10 +1480,17 @@ func (f *Fetcher) each(ctx context.Context, id, kind string, req routeReq, op fu
 	// loop. One fixed budget spans all probes, so a broken provider cannot turn
 	// retries into an unbounded wave. STAT/health probes keep their fast failure.
 	if kind == "fetch-body" && errors.Is(err, ErrProviderBackoff) && core.SourceRetryAt(err).IsZero() && ctxErr(ctx) == nil {
+		if elsewhere := core.UsenetPlaybackDemandFrom(ctx).Elsewhere; elsewhere != nil && elsewhere() {
+			return err
+		}
 		recovery, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		lastBackoff := err
-		for pass := 0; pass < 8 && errors.Is(err, ErrProviderBackoff) && recovery.Err() == nil; pass++ {
+		// A connection returned to the pool wakes every waiting read and one gets it,
+		// so trying for it costs no pass. After any other try the next one waits
+		// before taking a connection that was free then: this read may not be able to use it.
+		seen := map[*pool]<-chan struct{}{}
+		for pass := 0; pass < 8 && errors.Is(err, ErrProviderBackoff) && recovery.Err() == nil; {
 			lastBackoff = err
 			knownMissing := f.misses.get(id)
 			var candidate *pool
@@ -1451,7 +1499,14 @@ func (f *Fetcher) each(ctx context.Context, id, kind string, req routeReq, op fu
 				if (p.cfg.Backfill && unmeteredPrefetch(ctx, kind)) || slices.Contains(knownMissing, p.key) {
 					continue
 				}
-				if delay, ok := p.brk.recoveryDelay(); ok && (candidate == nil || delay < soonest) {
+				delay, ok := p.brk.recoveryDelay()
+				if !ok {
+					continue
+				}
+				if ready, _, _, _, _, _ := p.backoffWait(); ready && p.returnedSince(seen[p]) {
+					delay = 0 // a free signed-in connection serves during a rest
+				}
+				if candidate == nil || delay < soonest {
 					candidate, soonest = p, delay
 				}
 			}
@@ -1467,8 +1522,20 @@ func (f *Fetcher) each(ctx context.Context, id, kind string, req routeReq, op fu
 					"delay", soonest,
 				)
 			}
-			if candidate.brk.waitReady(recovery) != nil {
+			notify := core.UsenetPlaybackDemandFrom(ctx).Recovery
+			if notify != nil {
+				notify(err)
+			}
+			mark, returned, waitErr := candidate.waitReady(recovery, seen[candidate])
+			if notify != nil {
+				notify(nil)
+			}
+			// New settings may have closed this pool: go on over the current ones.
+			if waitErr != nil && !errors.Is(waitErr, ErrPoolClosed) {
 				break
+			}
+			if seen[candidate] = mark; !returned {
+				pass++
 			}
 			err = f.eachOnce(recovery, id, kind, req, op, &swapped)
 		}
@@ -1568,7 +1635,7 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 			lastMissing = m.err
 			// A provider skipped for capacity or policy did not answer
 			// this race. Leave it eligible for the ordinary loop.
-			f.misses.add(id, q.key)
+			f.misses.add(id, q.key, true)
 			known = append(known, q.key)
 			if hint != nil {
 				hint.Miss(q.key)
@@ -1839,6 +1906,9 @@ providers:
 			hosts := evidencePoolHosts(pools)
 			evidence.NoteAbsent(id, hosts)
 			miss = core.WithConfirmedArticleAbsence(miss, hosts)
+		}
+		if directMisses == len(pools) || f.misses.answeredBy(id, pools) {
+			miss = core.WithEveryAccountDenied(miss)
 		}
 		return miss
 	case answered == 0:

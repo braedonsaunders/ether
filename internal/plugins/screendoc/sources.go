@@ -77,6 +77,7 @@ var sourceTypes = map[string]map[string]argSpec{
 	FromLiveTables: {
 		"feed":   {kind: argFeed, required: true},
 		"league": {kind: argText},
+		"prefer": {kind: argText},
 	},
 	FromLiveEntities: {
 		"feed":   {kind: argFeed, required: true},

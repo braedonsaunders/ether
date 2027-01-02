@@ -143,6 +143,14 @@ func (o *playbackOwners) Stale(user int64, client string, key core.RatingKey, id
 	return o.stale(user, client, key, id)
 }
 
+// Known reports that this identifier started a play here, current or earlier.
+func (o *playbackOwners) Known(user int64, client string, key core.RatingKey, id string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	e := o.entries[playbackOwnerKey{user: user, client: client, key: key}]
+	return id != "" && e != nil && (e.current == id || e.retained[id] || slices.Contains(e.prior, id))
+}
+
 // BindFor and StaleFor isolate frontend namespaces even when a client chooses
 // an identifier that looks like another protocol's internal client key.
 func (o *playbackOwners) BindFor(surface string, user int64, client string, key core.RatingKey, id, playID string, decision bool, now time.Time) {

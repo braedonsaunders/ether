@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -93,6 +94,7 @@ func ReadArrTitles(ctx context.Context, a config.ArrIntegration) ([]ArrTitle, er
 // title by one. One that nobody answers ends it with an error: it could name another title
 // than the next.
 func (s *Service) ResolveArrTitle(ctx context.Context, show bool, ids core.IDs) (core.RatingKey, error) {
+	ctx = catalog.Keeping(ctx)
 	refs := []ExternalRef{{TMDB: ids.TMDB}, {IMDB: strings.TrimSpace(ids.IMDB)}}
 	if show {
 		refs = append([]ExternalRef{{TVDB: ids.TVDB}}, refs...)

@@ -63,9 +63,9 @@ func backfillShelfItemCountChunk(ctx context.Context, tx *sql.Tx, cursor string)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO plugin_shelf_item_count(kind,item_ref,total)
 		SELECT c.kind,w.item_ref,c.total FROM (`+wanted+`) w
 		CROSS JOIN LATERAL (
-			SELECT 'part' AS kind,COUNT(*) AS total FROM plugin_item_parts p WHERE p.item_ref=w.item_ref
+			SELECT 'part' AS kind,COUNT(*) AS total FROM plugin_item_parts p WHERE p.item_ref=w.item_ref`+defaultCollation+`
 			UNION ALL
-			SELECT 'member',COUNT(*) FROM plugin_item_members m JOIN plugin_items i ON i.item_ref=m.member_ref WHERE m.item_ref=w.item_ref
+			SELECT 'member',COUNT(*) FROM plugin_item_members m JOIN plugin_items i ON i.item_ref=m.member_ref WHERE m.item_ref=w.item_ref`+defaultCollation+`
 		) c ORDER BY w.item_ref,c.kind
 		ON CONFLICT(kind,item_ref) DO UPDATE SET total=excluded.total`, string(encoded)); err != nil {
 		return cursor, false, err

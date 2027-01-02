@@ -116,11 +116,11 @@ function isEditableElement(target: EventTarget | null): boolean {
 }
 
 /**
- * Strip purely geometric, visibility, lock, and paint-order fields before
- * building the debounced canvas fetch URL so dragging, resizing, opacity
- * scrubbing, hiding, and reordering run at instant 60fps with zero refetches.
+ * Leave client-only geometry out of the debounced canvas request. The server
+ * needs committed wide placements to keep an automatic logo above the line,
+ * and the network placement to sample its colour. Gestures stay local.
  */
-function stripGeometryForFetch(settings: Overlays): Overlays {
+function stripGeometryForFetch(settings: Overlays, wide: boolean): Overlays {
   const srcCanvas = settings.canvas;
   let hasHiddenLayer = false;
 
@@ -131,11 +131,15 @@ function stripGeometryForFetch(settings: Overlays): Overlays {
       for (const [id, placement] of Object.entries(srcCanvas.objects)) {
         if (!placement) continue;
         if (placement.hidden) hasHiddenLayer = true;
-        // Auto color is sampled at the saved placement. Dragging still uses
-        // the current raster until the new placement is committed.
         objects[id] =
-          id === "network" && srcCanvas.networkColor === "auto"
-            ? { x: placement.x, y: placement.y, scale: placement.scale }
+          (id === "network" && srcCanvas.networkColor === "auto") ||
+          (wide && (id === "logo" || id === "ratings"))
+            ? {
+                x: placement.x,
+                y: placement.y,
+                scale: placement.scale,
+                hidden: wide && id === "ratings" ? placement.hidden : undefined,
+              }
             : id === "age" && placement.hidden
               ? { hidden: true }
               : {};
@@ -164,6 +168,7 @@ function stripGeometryForFetch(settings: Overlays): Overlays {
 
     const out: CanvasDesign = {};
     if (srcCanvas.landscapeLook) out.landscapeLook = srcCanvas.landscapeLook;
+    if (srcCanvas.wideInfo) out.wideInfo = srcCanvas.wideInfo;
     if (Object.keys(objects).length > 0) out.objects = objects;
     if (elements.length > 0) out.elements = elements;
     if (srcCanvas.creditsIcon !== undefined) out.creditsIcon = srcCanvas.creditsIcon;
@@ -228,6 +233,7 @@ export function PosterEditorCanvas({
   zoom,
   onZoomChange,
   safeGuides = false,
+  wide = false,
   disabled = false,
   onLayersMeasured,
 }: PosterEditorCanvasProps) {
@@ -263,19 +269,24 @@ export function PosterEditorCanvas({
     };
   }, []);
 
+  // Lettering is drawn at the size it is shown, in steps so that dragging the
+  // window does not fetch at every pixel.
+  const pixels = Math.ceil((fitWidth * (window.devicePixelRatio || 1)) / 240) * 240;
+
   const fetchSettings = useMemo(
-    () => stripGeometryForFetch(effectiveSettings),
-    [effectiveSettings],
+    () => stripGeometryForFetch(effectiveSettings, wide),
+    [effectiveSettings, wide],
   );
 
   const fetchUrl = useMemo(
     () =>
       canvasPreviewURL(fetchSettings, title.key, user, lang, nonce, {
-        aspect: fetchSettings.canvas?.landscapeLook ? "landscape" : undefined,
+        aspect: wide ? "landscape" : undefined,
+        width: pixels,
         library: scopeLibrary || undefined,
         client: scopeClient || undefined,
       }),
-    [fetchSettings, title.key, user, lang, nonce, scopeLibrary, scopeClient],
+    [fetchSettings, title.key, user, lang, nonce, scopeLibrary, scopeClient, wide, pixels],
   );
 
   const debouncedUrl = useDebouncedValue(fetchUrl, 180);
@@ -321,7 +332,7 @@ export function PosterEditorCanvas({
       fetchedById.set(layer.id, layer);
     }
 
-    const desired = listPosterLayers(effectiveSettings);
+    const desired = listPosterLayers(effectiveSettings, wide);
     const hasHidden = desired.some((entry) => entry.hidden);
     if (!effectiveSettings.enabled && !hasHidden) {
       return [];
@@ -349,7 +360,9 @@ export function PosterEditorCanvas({
       const live = dragOverride?.id === entry.id ? dragOverride : null;
       const effScale = live?.scale ?? scale;
       let x = live ? live.x : (entry.placement.x ?? baseLayer.naturalX);
-      let y = live ? live.y : (entry.placement.y ?? baseLayer.naturalY);
+      let y = live
+        ? live.y
+        : (entry.placement.y ?? (wide && entry.id === "logo" ? baseLayer.y : baseLayer.naturalY));
       let width = live?.width ?? baseW * effScale;
       let height = live?.height ?? baseH * effScale;
       const safe = baseLayer.safeArea;
@@ -403,7 +416,7 @@ export function PosterEditorCanvas({
     }
 
     return items;
-  }, [canvas, effectiveSettings, dragOverride, locale]);
+  }, [canvas, effectiveSettings, dragOverride, locale, wide]);
 
   const measuredForPanels = useMemo(() => {
     const visible = liveItems.map((item) => item.layer);
@@ -666,6 +679,16 @@ export function PosterEditorCanvas({
         else dnx = 0;
       }
 
+      // Give an automatic logo axis priority over nearby guides. Small
+      // drift on a sideways drag must not pin this title's top on every card.
+      const keepAxes = wide && g.id === "logo";
+      const threshold = 0.018;
+      if (keepAxes && !e.altKey) {
+        const placement = g.initialSettings.canvas?.objects?.logo;
+        if (placement?.x == null && Math.abs(dnx) < threshold) dnx = 0;
+        if (placement?.y == null && Math.abs(dny) < threshold) dny = 0;
+      }
+
       const rawX = g.initialX + dnx;
       const rawY = g.initialY + dny;
 
@@ -674,7 +697,7 @@ export function PosterEditorCanvas({
         {
           width: 1,
           height: 1,
-          threshold: 0.018,
+          threshold,
           safeInset: 0.04,
           others: g.otherRects,
           enabled: !e.altKey,
@@ -682,13 +705,13 @@ export function PosterEditorCanvas({
       );
 
       const nextGuides: StudioSnapGuides = {};
-      if (snapped.guides.x !== undefined) {
+      if (snapped.guides.x !== undefined && (!keepAxes || dnx !== 0)) {
         const desc = describeGuide(snapped.guides.x, "x", g.siblings);
         nextGuides.x = snapped.guides.x * canvasW;
         nextGuides.xLabel = desc.label;
         nextGuides.xKind = desc.kind;
       }
-      if (snapped.guides.y !== undefined) {
+      if (snapped.guides.y !== undefined && (!keepAxes || dny !== 0)) {
         const desc = describeGuide(snapped.guides.y, "y", g.siblings);
         nextGuides.y = snapped.guides.y * canvasH;
         nextGuides.yLabel = desc.label;
@@ -696,12 +719,13 @@ export function PosterEditorCanvas({
       }
       setGuides(nextGuides);
 
-      const x = round4(clamp(snapped.x, -0.1, 0.98));
-      const y = round4(clamp(snapped.y, -0.1, 0.98));
-      const unchanged = Math.abs(x - g.initialX) < 0.0001 && Math.abs(y - g.initialY) < 0.0001;
-      g.pendingNext = unchanged
-        ? undefined
-        : updateObjectPlacement(g.initialSettings, g.id, { x, y });
+      const x = keepAxes && !dnx ? g.initialX : round4(clamp(snapped.x, -0.1, 0.98));
+      const y = keepAxes && !dny ? g.initialY : round4(clamp(snapped.y, -0.1, 0.98));
+      const movedX = Math.abs(x - g.initialX) >= 0.0001;
+      const movedY = Math.abs(y - g.initialY) >= 0.0001;
+      const patch = !keepAxes || (movedX && movedY) ? { x, y } : movedX ? { x } : { y };
+      g.pendingNext =
+        movedX || movedY ? updateObjectPlacement(g.initialSettings, g.id, patch) : undefined;
       updateLiveTransform({ id: g.id, x, y });
       return;
     }
@@ -791,6 +815,22 @@ export function PosterEditorCanvas({
     const newW = g.naturalWidth * nextScale;
     const newH = g.naturalHeight * nextScale;
 
+    // A logo's measured top belongs to this title only. Resize around its
+    // lower edge without turning either automatic axis into a saved position.
+    if (wide && g.id === "logo") {
+      const canvas = g.initialSettings.canvas;
+      const look = canvas?.landscapeLook;
+      const fixedTop =
+        canvas?.objects?.logo?.y != null || look?.logoTop || look?.logoAnchor === "top-left";
+      const y = fixedTop ? g.initialY : g.initialY + g.height - newH;
+      g.pendingNext =
+        nextScale === g.initialScale
+          ? undefined
+          : updateObjectPlacement(g.initialSettings, g.id, { scale: nextScale });
+      updateLiveTransform({ id: g.id, x: g.initialX, y, scale: nextScale });
+      return;
+    }
+
     let nextX = g.initialX;
     if (side.includes("w")) {
       nextX = g.initialX + g.width - newW;
@@ -871,7 +911,7 @@ export function PosterEditorCanvas({
       if (e.key === "Delete" || e.key === "Backspace") {
         if (item.locked) return;
         e.preventDefault();
-        onChange(removePosterElement(settings, selectedId));
+        onChange(removePosterElement(settings, selectedId, wide));
         onSelect(null);
         return;
       }
@@ -889,7 +929,13 @@ export function PosterEditorCanvas({
         const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
         const x = round4(clamp(item.layer.x + dx, -0.1, 0.98));
         const y = round4(clamp(item.layer.y + dy, -0.1, 0.98));
-        onChange(updateObjectPlacement(settings, selectedId, { x, y }));
+        onChange(
+          updateObjectPlacement(
+            settings,
+            selectedId,
+            wide && selectedId === "logo" ? (dx ? { x } : { y }) : { x, y },
+          ),
+        );
       }
     };
 
@@ -1007,10 +1053,25 @@ export function PosterEditorCanvas({
                       top: `${item.layer.y * 100}%`,
                       width: `${item.layer.width * 100}%`,
                       height: `${item.layer.height * 100}%`,
-                      opacity: item.opacity,
+                      opacity: item.layer.sample ? item.opacity * 0.4 : item.opacity,
                     }}
                   />
                 ))}
+                {liveItems
+                  .filter((item) => item.layer.sample)
+                  .map((item) => (
+                    <span
+                      key={item.layer.id}
+                      data-sample={item.layer.id}
+                      className="absolute -translate-x-1/2 -translate-y-1/2 rounded bg-black/80 px-1 text-[9px] font-medium leading-[14px] text-white"
+                      style={{
+                        left: `${(item.layer.x + item.layer.width / 2) * 100}%`,
+                        top: `${(item.layer.y + item.layer.height * 0.78) * 100}%`,
+                      }}
+                    >
+                      {t("Sample")}
+                    </span>
+                  ))}
               </div>
 
               <StudioSelectionOverlay

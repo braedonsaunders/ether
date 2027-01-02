@@ -39,7 +39,7 @@ func TestHeldSpecialAlsoHoldsStandaloneMovieWithMatchingIMDb(t *testing.T) {
 		ID string `json:"id"`
 	}{ID: "imdb://" + imdb})
 	f.addItem(md)
-	if _, err := h.svc.SetStepAside(h.ctx, srv.ID, true); err != nil {
+	if _, err := h.stepAsideOn(srv.ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -102,7 +102,7 @@ func TestHeldNamesakeYearIdentity(t *testing.T) {
 func TestCappedHeldScanReusesFallbackMatchesAndKeepsSnapshot(t *testing.T) {
 	h := newPMSHarness(t)
 	f, srv := h.server("capped-held", 100, 0)
-	if _, err := h.svc.SetStepAside(h.ctx, srv.ID, true); err != nil {
+	if _, err := h.stepAsideOn(srv.ID); err != nil {
 		t.Fatal(err)
 	}
 	if !h.svc.Held().HasMovie(movieA) {
@@ -168,7 +168,7 @@ func TestHeldRejectionPreservesSyncMatchAndBackfillRetriesLegacyMiss(t *testing.
 		srv.ID, movieA, h.clock.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.svc.SetStepAside(h.ctx, srv.ID, true); err != nil {
+	if _, err := h.stepAsideOn(srv.ID); err != nil {
 		t.Fatal(err)
 	}
 	var cached core.RatingKey

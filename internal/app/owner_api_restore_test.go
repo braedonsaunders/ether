@@ -76,6 +76,7 @@ func TestRestoreRevokesOwnerAPITokens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	before, broker, live := a.frontends, a.frontends.broker, a.livetv
 	a.Close()
 	st, err := backup.StageLocal(ctx, dataDir, snap.Name)
 	if err != nil {
@@ -92,6 +93,11 @@ func TestRestoreRevokesOwnerAPITokens(t *testing.T) {
 	if !restored.restoreApplied() {
 		t.Fatalf("restore not applied: %+v", restored.restored)
 	}
+	t.Run("fresh play state", func(t *testing.T) {
+		if restored.frontends == before || restored.frontends.broker == broker || live != nil && restored.livetv == live {
+			t.Fatal("restore retained the previous runtime or play sessions")
+		}
+	})
 	ownerAPIRefused(t, restored, token)
 }
 

@@ -59,6 +59,8 @@ export type PosterEditorCanvasProps = {
   zoom: number;
   onZoomChange?: (zoom: number) => void;
   safeGuides?: boolean;
+  /** Edit the design's wide card instead of its poster. */
+  wide?: boolean;
   disabled?: boolean;
   onLayersMeasured?: (layers: CanvasLayer[], previews?: AgeStylePreviews) => void;
 };
@@ -80,6 +82,8 @@ export type PosterInspectorProps = {
   explanation?: ArtworkExplanation | null;
   explanationLoading?: boolean;
   pluginBadgeSets: PluginBadgeSetItem[];
+  /** The selected layers are the wide card's. */
+  wide?: boolean;
   disabled?: boolean;
   onChange: (next: Overlays) => void;
   onSelect: (id: string | null) => void;

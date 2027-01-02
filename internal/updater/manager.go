@@ -143,8 +143,8 @@ type ManagerOptions struct {
 	// NotifyReason explains why not. See SelfApplyCapability.
 	SelfApply    bool
 	NotifyReason string
-	// ActiveSessions returns how many playback / transcode / live TV
-	// sessions are in progress. Nil: always idle.
+	// ActiveSessions returns how many viewers (paused ones too) and recordings
+	// an install would interrupt. Nil: always idle.
 	ActiveSessions func() int
 	// RequestRestart asks the app to shut down gracefully and exit so the
 	// service manager starts the new binary. Called at most once.
@@ -951,6 +951,10 @@ func (m *Manager) restartStateLocked(now time.Time, cfg config.Updates, upd *Upd
 		return StateStaged
 	case m.draining && m.lastActive > 0 && !force && now.Sub(m.drainStart) < maxDrain(cfg):
 		return StateDraining
+	case m.lastActive > 0 && m.draining && !force:
+		// Somebody still watches: this node serves again and tries later.
+		m.applyAfter = now.Add(m.opts.RetryInterval)
+		return StateWaitingIdle
 	case m.draining && !force && m.opts.DrainPropagationGrace > 0 && now.Sub(m.drainStart) < m.opts.DrainPropagationGrace:
 		return StateDraining
 	case m.needsRecheckLocked(now):

@@ -290,9 +290,9 @@ func (s *Service) Router(cat core.Catalog, users func(*http.Request, int64) (*co
 		var data []byte
 		var ct string
 		if landscape {
-			data, ct, e = s.LandscapeCard(ctx, u, t, lang, 960)
+			data, ct, e = s.LandscapeCard(ctx, u, t, lang, previewWidth(r, 960, 1920))
 		} else {
-			data, ct, e = s.Poster(ctx, u, t, lang)
+			data, ct, e = s.PosterSized(ctx, u, t, lang, previewWidth(r, 500, 1000))
 		}
 		if e != nil {
 			http.Error(w, "Preview unavailable", 502)
@@ -334,6 +334,13 @@ func (s *Service) Router(cat core.Catalog, users func(*http.Request, int64) (*co
 		reply(w, s.CacheStats())
 	})
 	return r
+}
+
+// previewWidth is the width in pixels the Studio shows a preview at, so that
+// lettering is drawn at the size it is seen and not stretched to it.
+func previewWidth(r *http.Request, least, most int) int {
+	width, _ := strconv.Atoi(r.URL.Query().Get("width"))
+	return min(most, max(least, width))
 }
 
 func studioStoredTitle(ctx context.Context, cat core.Catalog, key core.RatingKey) (*core.Title, error) {

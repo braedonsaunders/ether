@@ -2,6 +2,7 @@ package catalog_test
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -67,6 +68,7 @@ func TestRestrictedMovieLibraryCountUsesLiveLabelSet(t *testing.T) {
 		if err != nil || got != len(want) {
 			t.Fatalf("library count = %d, %v, want %d for movies %v", got, err, len(want), want)
 		}
+		requireSameCountBehindPage(t, c, store.DialectOf(db), filter, got)
 		var counts int64
 		candidateSet := "library_count_candidates"
 		if dialect == store.SQLite {
@@ -220,6 +222,7 @@ func TestRestrictedShowLibraryCountMatchesLiveAdmission(t *testing.T) {
 		if err != nil || total != len(want) {
 			t.Fatalf("library count = %d, %v, want %d for shows %v", total, err, len(want), want)
 		}
+		requireSameCountBehindPage(t, c, store.DialectOf(db), filter, total)
 		var counts int64
 		for _, stmt := range stats.Statements() {
 			if !strings.Contains(stmt.SQL, "SELECT COUNT(*) FROM catalog_titles t") {
@@ -259,4 +262,22 @@ func TestRestrictedShowLibraryCountMatchesLiveAdmission(t *testing.T) {
 	exec(`DELETE FROM availability_releases WHERE rating_key=?`, core.EpisodeKey(4, 1, 1))
 	exec(`UPDATE catalog_titles SET manual_library=18 WHERE key=?`, core.ShowKey(5))
 	check(2, 3, 7, 8, 14)
+}
+
+// requireSameCountBehindPage counts again as a page does that goes out without the
+// number: the same titles, by a statement that stands back for everybody who waits.
+func requireSameCountBehindPage(t *testing.T, c *catalog.Catalog, dialect store.Dialect, filter core.Filter, want int) {
+	t.Helper()
+	for _, waiting := range []bool{true, false} {
+		ctx, stats := store.WithQueryStats(core.WithCountBehindPage(t.Context(), func() bool { return waiting }))
+		got, err := c.CountLibraryBrowse(ctx, filter)
+		if err != nil || got != want {
+			t.Fatalf("behind its page the count is %d, %v, want %d", got, err, want)
+		}
+		if !slices.ContainsFunc(stats.Statements(), func(stmt store.StatementStat) bool {
+			return strings.Contains(stmt.SQL, "SELECT COUNT(*)") && strings.Contains(stmt.SQL, " AND "+store.GiveWayCondition(dialect))
+		}) {
+			t.Fatal("the count behind a page doesn't stand back")
+		}
+	}
 }

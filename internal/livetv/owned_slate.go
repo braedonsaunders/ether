@@ -30,6 +30,7 @@ type slateProfile struct {
 	width      int
 	height     int
 	fps        float64
+	fields     string // "tff" | "bff" for an interlaced h264 channel
 	audio      string // "aac" | "ac3" | "eac3"
 	channels   int
 	sampleRate int
@@ -47,6 +48,12 @@ func (p slateProfile) normalized() slateProfile {
 		p.width, p.height = 1280, 720
 	}
 	p.width, p.height = max(2, p.width/2*2), max(2, p.height/2*2)
+	if p.video != "h264" || p.fields != "bff" {
+		p.fields = map[bool]string{true: "tff"}[p.video == "h264" && p.fields != ""]
+	}
+	if p.fields != "" && p.fps > 30.5 {
+		p.fps /= 2 // probed by the field
+	}
 	if p.fps < 15 || p.fps > 60 {
 		p.fps = 30
 	}
@@ -70,7 +77,7 @@ func (p slateProfile) normalized() slateProfile {
 }
 
 func (p slateProfile) key() string {
-	return fmt.Sprintf("%s|%s|%s|%dx%d|%.3f|%s|%d|%d|%s", p.channel, p.container, p.video, p.width, p.height, p.fps, p.audio, p.channels, p.sampleRate, p.segment)
+	return fmt.Sprintf("%s|%s|%s|%dx%d|%.3f%s|%s|%d|%d|%s", p.channel, p.container, p.video, p.width, p.height, p.fps, p.fields, p.audio, p.channels, p.sampleRate, p.segment)
 }
 
 func slateProfileFromInfo(channel string, info *core.MediaInfo, container string) slateProfile {
@@ -78,6 +85,7 @@ func slateProfileFromInfo(channel string, info *core.MediaInfo, container string
 	if info != nil {
 		if v := info.Video(); v != nil {
 			p.video, p.width, p.height, p.fps = v.Codec, v.Width, v.Height, v.FrameRate
+			p.fields = slateFields(v)
 		}
 		for _, a := range info.Streams {
 			if a.Type == "audio" {
@@ -89,7 +97,30 @@ func slateProfileFromInfo(channel string, info *core.MediaInfo, container string
 	return p
 }
 
+func slateFields(v *core.StreamInfo) string {
+	switch {
+	case v == nil || !v.Interlaced:
+		return ""
+	case v.FieldOrder == "bb" || v.FieldOrder == "tb":
+		return "bff"
+	}
+	return "tff"
+}
+
+// setPicture follows the producer: a copy has the channel's fields, a
+// conversion gives whole pictures.
+func (t *ownedTimeline) setPicture(info core.MediaInfo, dec core.Decision) {
+	fields := ""
+	if dec.VideoCopy {
+		fields = slateFields(info.Video())
+	}
+	t.mu.Lock()
+	t.hint.fields = fields
+	t.mu.Unlock()
+}
+
 type slateClip struct {
+	repeat  func(int) []byte // CRA with a fresh picture order count
 	ext     string
 	dur     time.Duration
 	data    []byte
@@ -224,6 +255,11 @@ func (s *Service) encodeSlate(ctx context.Context, c Channel, p slateProfile) (*
 		"-map", "0:v", "-map", "1:a", "-t", secs,
 		"-vf", "fps=" + strconv.FormatFloat(p.fps, 'f', 3, 64) + ",format=yuv420p",
 		"-g", gop, "-keyint_min", gop, "-sc_threshold", "0", "-bf", "0"}
+	if p.fields != "" {
+		// A TV's decoder that is set up for fields can stop for good at a
+		// progressive picture, so the screen has the channel's fields.
+		args = append(args, "-flags", "+ildct+ilme", "-x264-params", p.fields+"=1")
+	}
 	switch p.video {
 	case "hevc":
 		args = append(args, "-c:v", "libx265", "-preset", "ultrafast", "-crf", "24", "-x265-params", "log-level=error:scenecut=0", "-tag:v", "hvc1")
@@ -235,6 +271,15 @@ func (s *Service) encodeSlate(ctx context.Context, c Channel, p slateProfile) (*
 		args = append(args, "-c:a", p.audio, "-b:a", "192k")
 	default:
 		args = append(args, "-c:a", "aac", "-b:a", "128k")
+		if p.container == "ts" {
+			// TS carries the AAC encoder's priming frame. Fit it and
+			// complete frames of silence inside the cut so looping the
+			// screen never replays audio over the preceding cut.
+			frames := int64(p.segment) * int64(p.sampleRate) / (1024 * int64(time.Second))
+			if frames > 1 {
+				args = append(args, "-af", fmt.Sprintf("atrim=end_sample=%d", (frames-1)*1024))
+			}
+		}
 	}
 	args = append(args, "-ac", strconv.Itoa(p.channels), "-ar", strconv.Itoa(p.sampleRate))
 	segType, name := "mpegts", "s%d.ts"
@@ -251,6 +296,10 @@ func (s *Service) encodeSlate(ctx context.Context, c Channel, p slateProfile) (*
 	}
 	var stderr limitedBuffer
 	cmd.Stderr = &stderr
+	// The slate uses a software encoder even on a hardware-equipped server.
+	if processor, ok := s.transcoder().(interface{ TrackSoftwareEncode() func() }); ok {
+		defer processor.TrackSoftwareEncode()()
+	}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}

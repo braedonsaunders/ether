@@ -394,6 +394,9 @@ func (c *Catalog) setTailIndex(t *tailIndex) {
 
 // tailEntry is the tail's summary for key.
 func (c *Catalog) tailEntry(key core.RatingKey) (tailEntry, bool) {
+	if c.mark(key).hidden {
+		return tailEntry{}, false
+	}
 	t, release := c.acquireTail()
 	defer release()
 	if t == nil {
@@ -403,7 +406,8 @@ func (c *Catalog) tailEntry(key core.RatingKey) (tailEntry, bool) {
 	if !ok {
 		return tailEntry{}, false
 	}
-	return t.entry(i), true
+	e := t.entry(i)
+	return e, !e.Title.Adult
 }
 
 // Findable reports whether key is a stored title or a long-tail entry:
@@ -412,8 +416,8 @@ func (c *Catalog) Findable(ctx context.Context, key core.RatingKey) (bool, error
 	if _, ok := c.tailEntry(key); ok {
 		return true, nil
 	}
-	if _, err := c.loadByKey(ctx, key); err == nil {
-		return true, nil
+	if st, err := c.loadByKey(ctx, key); err == nil {
+		return !st.t.Adult, nil
 	} else if errors.Is(err, core.ErrNotFound) {
 		return false, nil
 	} else {
@@ -434,7 +438,7 @@ func (c *Catalog) searchTail(q searchQuery, wantMovie, wantShow bool, n int) ([]
 	scores := make(map[core.RatingKey]float64, len(hits))
 	for _, h := range hits {
 		e := t.entry(int(h.title))
-		if e.Title.Adult {
+		if e.Title.Adult || c.mark(e.Title.Key).hidden {
 			continue
 		}
 		scores[e.Title.Key] = h.score

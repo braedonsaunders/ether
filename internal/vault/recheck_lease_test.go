@@ -345,7 +345,14 @@ func TestRecheckPaceCountsFromTheCheck(t *testing.T) {
 // A walk parked by a lockout or sleeping between steps holds no database
 // connection and no lock, and a kick wakes the production wait at once.
 func TestRecheckSleepsHoldingNothing(t *testing.T) {
-	run := newRecheckRun(t)
+	// Advisory locks belong to a database. In a shared one this would count those of
+	// other packages' tests.
+	db, err := store.OpenMemoryOwnDatabase(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	run := newRecheckRunOn(t, db)
 	run.lib.leaseNow = nil
 	run.add("a", "S1", 10)
 	run.v.answers["a@x"] = errMissing
@@ -436,7 +443,8 @@ func TestRecheckLeaseMigration(t *testing.T) {
 			if upgrade {
 				for _, stmt := range []string{
 					`DROP TABLE vault_recheck_lease`,
-					`DELETE FROM schema_migrations WHERE component='vault' AND version IN (24,25)`,
+					`ALTER TABLE vault_releases DROP COLUMN dead_looks`,
+					`DELETE FROM schema_migrations WHERE component='vault' AND version IN (24,25,27)`,
 				} {
 					if _, err := run.db.ExecContext(t.Context(), stmt); err != nil {
 						t.Fatal(err)
@@ -450,8 +458,8 @@ func TestRecheckLeaseMigration(t *testing.T) {
 			if err := run.db.QueryRowContext(t.Context(), `SELECT count(*) FROM vault_recheck_lease`).Scan(&rows); err != nil || rows != 1 {
 				t.Fatalf("lease rows %d (%v), want 1", rows, err)
 			}
-			if err := run.db.QueryRowContext(t.Context(), `SELECT max(version) FROM schema_migrations WHERE component='vault'`).Scan(&version); err != nil || version != 26 {
-				t.Fatalf("vault version %d (%v), want 26", version, err)
+			if err := run.db.QueryRowContext(t.Context(), `SELECT max(version) FROM schema_migrations WHERE component='vault'`).Scan(&version); err != nil || version != 27 {
+				t.Fatalf("vault version %d (%v), want 27", version, err)
 			}
 			run.expect("record", run.state("a"), deadOn("S1"))
 			run.lib.leaseNow = nil

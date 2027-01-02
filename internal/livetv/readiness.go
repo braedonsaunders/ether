@@ -91,7 +91,7 @@ func (s *Service) readinessLoop() {
 				missing := s.virtualGuide.entries[c.ID] == nil
 				s.virtualGuide.mu.RUnlock()
 				if missing {
-					if _, err := s.withVirtualGuide(s.serviceContext(), []Channel{c}); err != nil {
+					if _, err := s.withVirtualGuide(ForBackgroundGuide(s.serviceContext()), []Channel{c}); err != nil {
 						continue
 					}
 				}
@@ -110,7 +110,7 @@ func (s *Service) readinessLoop() {
 				}
 				s.mu.Unlock()
 				if len(viewers) == 0 {
-					rows, err := s.o.DB.QueryContext(s.serviceContext(), `SELECT DISTINCT viewer_id FROM livetv_personal WHERE channel_id=? LIMIT 64`, c.ID)
+					rows, err := s.o.DB.QueryContext(s.serviceContext(), `SELECT DISTINCT viewer_id FROM livetv_personal WHERE channel_id=? AND built_at>? LIMIT 64`, c.ID, now.Add(-24*time.Hour).UnixMilli())
 					if err == nil {
 						for rows.Next() {
 							var uid int64
@@ -174,7 +174,7 @@ func (s *Service) readinessWatched(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, ss := range s.sessions {
-		if ss.info.Channel.ID == id {
+		if ss.info.Channel.ID == id && !ss.parked() {
 			return true
 		}
 	}
@@ -319,7 +319,7 @@ func (s *Service) latchProgramme(p Programme) {
 		s.programmeSubs = map[string]Programme{}
 	}
 	s.programmeSubs[programmeReadinessKey(p)] = p
-	s.lineupUnix = s.o.Now().Unix()
+	s.advanceLineupLocked(0, s.o.Now().Unix())
 	for k, v := range s.programmeSubs {
 		if v.End.Before(s.o.Now()) {
 			delete(s.programmeSubs, k)

@@ -23,7 +23,7 @@ func (r *Runtime) BindPlexDelivery(handler http.Handler) error {
 func (r *Runtime) adapterDeliveryHTTP(w http.ResponseWriter, q *http.Request) {
 	peer, e := r.o.Guard.Request(q)
 	if e != nil || !r.mediaPeer(q.Context(), peer) {
-		http.Error(w, "denied", 401)
+		refusePeer(w)
 		return
 	}
 	if q.Method != "GET" && q.Method != "HEAD" {
@@ -51,7 +51,7 @@ func (r *Runtime) adapterDeliveryHTTP(w http.ResponseWriter, q *http.Request) {
 	}
 	route, e := r.route(q.Context(), id)
 	if e != nil {
-		http.NotFound(w, q)
+		noRoute(w, q, e)
 		return
 	}
 	r.mu.Lock()
@@ -90,7 +90,7 @@ func (r *Runtime) ForwardEncodedMedia(w http.ResponseWriter, q *http.Request, pu
 	}
 	route, e := r.route(q.Context(), id)
 	if e != nil {
-		http.NotFound(w, q)
+		noRoute(w, q, e)
 		return true
 	}
 	ep, tc, check, e := r.peer(q.Context(), owner, PlexDeliveryPath)

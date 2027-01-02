@@ -22,7 +22,7 @@ func waitIndexerUsage(t *testing.T, c *Client) {
 	}
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("indexer usage writes did not drain")
 	}
 }

@@ -42,7 +42,6 @@ type Session struct {
 	replayKey            [32]byte
 	replayProbe          replayOpeningProbe
 	replaySegments       [][]byte
-	vaapiToneLogged      sync.Once
 	archiveInput         bool
 	openArchiveRange     core.ArchiveRangeOpener
 	archiveTrim          time.Duration
@@ -170,9 +169,12 @@ func (s *Session) IndependentSegments() bool { return s.segmentsIndependent }
 type sessionInput struct {
 	releaseID              string
 	silenceAudio           bool // one replacement run only; later live reconnects retry source audio
+	soundEnd               soundEnd
 	textSubtitleStreams    []int
 	textSubtitleSource     string
 	seekableTextSubtitles  bool
+	initElsewhere          bool       // the player holds another server's init
+	burn                   *burnTrack // the text track burned into the picture
 	softSubtitleStream     *int
 	softSubtitleInputIndex int
 	rtxConfig              config.RTXVideo
@@ -202,11 +204,18 @@ type sessionInput struct {
 	decision             core.Decision
 	softwareDecode       bool // decoder failed; retain hardware encoder
 	forceCPU             bool
+	liveInputGiven       func(time.Time) (time.Duration, time.Time)
+	leftCard             bool // see leaveSilentCard
+	tone                 toneSteps
+	cardMisses           int  // starts in a row that the card failed (takeCardAgainLocked)
+	cardRetakenAfter     int  // the last run before the card was taken again
+	cardRetaken          bool // encoders changed, so every piece carries its own headers
+	silentCard           silentCard
+	killedAt             []time.Time // when somebody else killed this film's converter
 	gpuFailover          hardwareFailover
 	managedContinuation  bool
 	continuation         *hardwareReservation
 	capacityDecisions    map[int]core.Decision
-	toneMapRunHeight     int
 	sourceLimitKbps      int // capped encode on the existing input after a source downshift
 	sourceLimitPicture   *videoContract
 	copyFallback         bool // copied video failed its packet conversion; encode this session
@@ -217,6 +226,8 @@ type sessionInput struct {
 	noPause              bool // platform cannot suspend ffmpeg
 	startupFailed        bool
 	inputFailed          bool            // exhausted this input; HTTP retries cannot restart it
+	goneInput            any             // the input whose server didn't come back, until the player asks for what is missing
+	goneAt               int             // the first missing segment
 	failedInputs         map[string]bool // inputs that exhausted encoder failure; never swap back
 	lastFailStderr       string
 	totalFailures        int          // lifetime failed ffmpeg runs in this session (hard cap; survives swaps)
@@ -493,7 +504,6 @@ type run struct {
 	pollNext            int             // next playlist segment the watcher has yet to consume
 	pollDisk            chan struct{}   // fences unlocked file work before a replacement can reuse paths
 	playlist            playlistCache   // the watcher's last parse of ffmpeg's playlist
-	copyCut             relayCopyClock  // read only under Session.mu
 	hevcInBand          hevcInBandTrack // owned by the output collector
 	relayCopyInitReady  bool
 	textSubtitles       map[int]*textSubtitleRead
@@ -534,12 +544,16 @@ type run struct {
 	hasPausedLead      bool
 	err                error
 	stderr             *tailBuffer
+	levels             bool        // ffmpeg marks its own lines with their level
+	gaveReason         atomic.Bool // it wrote an error of its own
 	started            time.Time
 	traceBufferAt      time.Time // rate limit optional playback buffer telemetry
 	mode               SegMode   // plan mode this run produces
+	leftCard           bool      // see leaveSilentCard
 	planEnd            int       // first segment NOT produced by this run (mode change); -1 none
 	track              int       // session track (HLS rung / DASH video rep) encoded
 	dvInit             dv81Init  // profile conversion state owned by the output watcher
+	headerStripped     bool      // Matroska header without its Dolby Vision record
 	initConfigured     bool      // fMP4 init checked (and completed) for decoder configuration
 	initHeld           bool      // fMP4 init waits for its first audio frame (logged once)
 
@@ -560,6 +574,13 @@ func (r *run) next() int {
 		return r.startSeg
 	}
 	return r.maxDone + 1
+}
+
+// Runs is how many times an encoder has been started for this session.
+func (s *Session) Runs() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.runSeq
 }
 
 // ID implements core.HLSSession.
@@ -642,7 +663,7 @@ func (s *Session) activitySnapshot(now time.Time) sessionActivitySnapshot {
 	busy := s.mediaReads.Load() > 0 &&
 		now.Sub(time.Unix(0, s.lastMediaReadStart.Load())) <= s.m.SegmentDeliveryTimeout()
 	return sessionActivitySnapshot{
-		idle:          now.Sub(s.LastAccess()),
+		idle:          s.m.silence(s.LastAccess(), now),
 		lastMedia:     s.LastMediaAccess(),
 		pauseDeadline: pauseDeadline,
 		busy:          busy,

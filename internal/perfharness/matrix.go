@@ -125,6 +125,7 @@ func MatrixClients(live, availabilityMonitor bool) []Client {
 				Step{Name: "shows page", Class: classBrowse, Path: "/libraries/{seriesLibrary}/items?limit=48"},
 				Step{Name: "live channels", Class: classGuide, Path: "/live/channels", Discover: discoverMatrixVelaID("velaChannel")},
 				Step{Name: "live guide", Class: classGuide, Path: "/live/guide?from={guideFrom}&until={guideUntil}&limit=100"},
+				Step{Name: "live reminders", Class: classGuide, Path: "/live/reminders?from={guideFrom}&until={guideUntil}"},
 			)
 			addMatrixVelaCoverage(&clients[i])
 			if live {

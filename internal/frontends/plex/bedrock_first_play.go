@@ -3,12 +3,14 @@ package plex
 import (
 	"context"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/lru"
+	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
 const (
@@ -31,6 +33,7 @@ const (
 
 const (
 	queuePlayProbeWait       = 8 * time.Second
+	queueSilentWait          = 3500 * time.Millisecond // while the copy sends nothing
 	coldTVQueuePlayProbeWait = time.Second
 )
 
@@ -68,10 +71,10 @@ func preferFireTVSource(caps frontend.ClientCaps) frontend.ClientCaps {
 	// A Fire TV 4K Max fetched 20–25 MB remux segments at roughly
 	// 49–84 Mbps and repeatedly emptied its buffer. Give Auto enough
 	// headroom for bitrate peaks and gaps between segment requests.
-	// Apply this only to release selection, where oversized releases
-	// remain fallbacks. The delivery decision uses the original caps.
+	// It is a guess about other Fire TVs, so it only chooses between copies
+	// of one height. The delivery decision uses the original caps.
 	if strings.EqualFold(caps.Product, "Plex for Amazon FireTV") && caps.MaxBitrateKbps == 0 && !caps.NoVideoTranscode {
-		caps.MaxBitrateKbps = 40_000
+		caps.SameHeightBitrateKbps = 40_000
 	}
 	return caps
 }
@@ -128,6 +131,56 @@ func (w *queueProbeWaits) deadline(key queueProbeKey, now time.Time, wait time.D
 	return deadline
 }
 
+// rowsWithoutFacts holds the titles a Plex for Android client was last given a
+// play queue row of without the file's picture and sound: the file was not
+// found or read in time. The app can't tell then that it plays the file itself.
+type rowsWithoutFacts struct {
+	mu    sync.Mutex
+	items *lru.Cache[playIdentityKey, struct{}]
+}
+
+// rendered records one play queue row. Only a new queue forgets a title: the app
+// may still ask from the first row after a reread has brought the facts.
+func (r *rowsWithoutFacts) rendered(k playIdentityKey, row *model.Metadata, newQueue bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.items == nil {
+		r.items = lru.New(lru.Options[playIdentityKey, struct{}]{MaxEntries: maxPlayIdentities})
+	}
+	if !rowNamesFile(row) {
+		r.items.Add(k, struct{}{})
+	} else if newQueue {
+		r.items.Remove(k)
+	}
+}
+
+func (r *rowsWithoutFacts) has(k playIdentityKey) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.items == nil {
+		return false
+	}
+	_, ok := r.items.Get(k)
+	return ok
+}
+
+// rowNamesFile reports whether the row's selected Media names what an app
+// matches against its decoders: the picture's codec and a sound track.
+func rowNamesFile(row *model.Metadata) bool {
+	if len(row.Media) == 0 {
+		return false
+	}
+	at := max(0, slices.IndexFunc(row.Media, func(m model.Media) bool { return m.Selected != nil && *m.Selected }))
+	picture, sound := false, false
+	for _, part := range row.Media[at].Part {
+		for _, st := range part.Stream {
+			picture = picture || st.StreamType == 1 && st.Codec != ""
+			sound = sound || st.StreamType == 2
+		}
+	}
+	return picture && sound
+}
+
 type activePrepareObserver interface {
 	HasActivePrepare(*frontend.User, frontend.RatingKey, frontend.ClientCaps) bool
 }
@@ -154,6 +207,8 @@ func (s *Server) probePlayIntent(ctx context.Context, pr *Request, t *frontend.T
 	}
 	caps := s.clientCapsForKey(pr, t.Key)
 	var release string
+	var pressed *frontend.PickedPress // of a picked version
+	var silent time.Duration          // when it has had its time here if it delivers nothing
 	if play != nil {
 		selector := s.resolveVariantSelection(ctx, pr, play)
 		if isReleaseChoice(selector) || (play.mediaIndex > 0 && selector == "" && play.requestedPart == 0) {
@@ -167,6 +222,13 @@ func (s *Server) probePlayIntent(ctx context.Context, pr *Request, t *frontend.T
 			}
 			if offer.Release.ID == release {
 				ctx = frontend.WithExactReleaseChoice(ctx, offer.Release)
+			}
+			ik := s.playIdentityFor(pr, t.Key)
+			pressed, silent = s.pickedPresses.began(pressKey{ik, selector}, itemID, "", time.Now()), pickedSilentWait
+			if s.copySilent(pr, t.Key, caps) {
+				silent = min(silent, frontend.SilentTitleWait-pickedDecisionWait)
+			} else if len(s.readyInstead(ik, selector)) > 0 {
+				silent -= pickedDecisionWait
 			}
 		}
 		caps = play.sourceSelectionCaps()
@@ -191,6 +253,17 @@ func (s *Server) probePlayIntent(ctx context.Context, pr *Request, t *frontend.T
 	defer cancel()
 	if probeCtx.Err() != nil {
 		return true
+	}
+	if pressed != nil {
+		var end context.CancelFunc
+		probeCtx, end = s.limitPress(probeCtx, pr, t.Key, caps, pressed, silent, 0)
+		defer end()
+	} else if source, ok := s.playback().(autoArriving); ok {
+		// Play goes on where the queue stops, and looks for another copy.
+		var end context.CancelFunc
+		probeCtx, end = s.pickedPresses.began(pressKey{s.playIdentityFor(pr, t.Key), ""}, itemID, "", time.Now()).
+			Limit(probeCtx, queueSilentWait, 0, func() (arriving, disk bool) { return source.AutoSourceArriving(pr.User, t.Key, caps) })
+		defer end()
 	}
 	var autoProbe func(context.Context) error
 	if !exact || release != "" {

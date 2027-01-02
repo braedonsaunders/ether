@@ -145,7 +145,10 @@ func TestStudioPagePicksItsStrategyBySize(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		probed := c.studioProbe(ctx, where, f)
+		probed, few := c.studioProbe(ctx, where, f)
+		if few == tc.probe {
+			t.Fatalf("%s: few=%v", tc.studio, few)
+		}
 		if isProbe := probed != where; isProbe != tc.probe {
 			t.Fatalf("%s: probe=%v (where %q -> %q), want %v", tc.studio, isProbe, where, probed, tc.probe)
 		}
@@ -165,6 +168,30 @@ func TestStudioPagePicksItsStrategyBySize(t *testing.T) {
 		for i := 1; i < len(page.Items); i++ {
 			if page.Items[i-1].SortTitle > page.Items[i].SortTitle {
 				t.Fatalf("%s: page not title-sorted", tc.studio)
+			}
+		}
+		// The page of an app that asks for exact totals (Plex) names an index for a
+		// large studio only: for a small one it would lead through every film.
+		appCtx, stats := store.WithQueryStats(core.WithExactListingTotal(ctx))
+		app, err := c.Browse(appCtx, core.BrowseQuery{Filter: f, Sort: core.SortTitle, Limit: 50})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if app.Total != want || len(app.Items) != min(want, 50) {
+			t.Fatalf("%s: app got %d items (total %d), want %d of %d", tc.studio, len(app.Items), app.Total, min(want, 50), want)
+		}
+		for i, item := range app.Items {
+			if item.Key != page.Items[i].Key {
+				t.Fatalf("%s: app's item %d is %v, want %v", tc.studio, i, item.Key, page.Items[i].Key)
+			}
+		}
+		if store.DialectOf(db) == store.SQLite {
+			named := false
+			for _, stmt := range stats.Statements() {
+				named = named || strings.Contains(stmt.SQL, "INDEXED BY catalog_plex_cover_sort_title_asc")
+			}
+			if named != tc.probe {
+				t.Errorf("%s: the page names the title index: %v, want %v", tc.studio, named, tc.probe)
 			}
 		}
 	}

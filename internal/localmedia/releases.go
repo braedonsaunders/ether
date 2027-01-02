@@ -759,11 +759,7 @@ func (s *Service) libraryFilePath(ctx context.Context, fileID int64) (string, Ro
 		return "", Root{}, File{}, err
 	}
 	root.Online, root.Network = online != 0, network != 0
-	matchKind := ""
-	if f.MatchState == StateMatched && (f.MatchKind == "movie" || f.MatchKind == "episode") {
-		matchKind = f.MatchKind
-	}
-	if allowed, restricted := s.effectiveAllowedLibraries(ctx, matchKind); restricted && !slices.Contains(allowed, root.LibraryID) {
+	if !s.viewerMayOpen(ctx, f.MatchState, f.MatchKind, root.LibraryID) {
 		return "", Root{}, File{}, ErrNotFound
 	}
 	if !root.Online {

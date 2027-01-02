@@ -351,6 +351,9 @@ func TestKeepSearchBarriers(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
+				} else if store.DialectOf(db) == store.Postgres {
+					// A driver timer created under virtual time must also close there.
+					db.SetMaxIdleConns(0)
 				}
 			}
 			for _, mode := range []string{"alone", "held", "failed", "cancelled"} {

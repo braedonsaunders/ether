@@ -239,7 +239,9 @@ func (s *source) ReadAtProvisional(parent context.Context, p []byte, off int64) 
 	ctx, cancel := context.WithTimeout(ctx, s.e.opts.ReadTimeout)
 	stop := context.AfterFunc(s.ctx, cancel)
 	end := func() { stop(); cancel() }
-	fetch := s.e.startPrefixFetch(ctx, s.rel, pf, i, s.fo)
+	fo := s.fo
+	fo.elsewhere = core.UsenetPlaybackDemandFrom(parent).Elsewhere
+	fetch := s.e.startPrefixFetch(ctx, s.rel, pf, i, fo)
 	got, err := fetch.take(ctx, p[:n], at)
 	if got > 0 && !s.damaged() {
 		// Read-ahead starts past this article: inside it, read-ahead

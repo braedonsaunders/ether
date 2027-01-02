@@ -84,7 +84,7 @@ func runCluster(args []string, defaultDataDir string, stdout, stderr io.Writer) 
 	case "retire-node":
 		err = retireClusterNode(ctx, *dataDir, placement.Target{NodeID: *nodeID, Boot: *boot}, *evidence, log)
 		if err == nil {
-			fmt.Fprintln(stdout, "Exact node boot removed; displaced encoder claims released.")
+			fmt.Fprintln(stdout, "Exact node boot removed. A running server frees the encoder claims it held within seconds.")
 		}
 	case "ledger-quota":
 		err = raiseLedgerQuota(ctx, *dataDir, *expectedQuota, *newQuota, log)
@@ -107,7 +107,7 @@ func runCluster(args []string, defaultDataDir string, stdout, stderr io.Writer) 
 		fmt.Fprintln(stdout, "Make sure Ether is stopped on this machine; changes made while copying would be lost.")
 		err = clusterconfig.Init(ctx, clusterconfig.InitOptions{DataDir: *dataDir, DatabaseURL: url, Logger: log})
 		if err == nil {
-			fmt.Fprintf(stdout, "This server is now the first node of a cluster on %s.\nStart Ether, then add nodes with `ether cluster token` here and `ether cluster join` there.\n", dburl.Redact(url))
+			printClusterInitSuccess(stdout, url)
 		}
 	case "token":
 		err = clusterToken(ctx, stdout, *dataDir, *dbURL, *ttl, log)
@@ -133,6 +133,11 @@ func runCluster(args []string, defaultDataDir string, stdout, stderr io.Writer) 
 		return 1
 	}
 	return 0
+}
+
+func printClusterInitSuccess(stdout io.Writer, url string) {
+	fmt.Fprintf(stdout, "This server is now the first node of a cluster on %s.\nStart Ether, then add nodes with `ether cluster token` here and `ether cluster join` there.\n", dburl.Redact(url))
+	fmt.Fprintln(stdout, "If the cluster node runs from another data folder, kept artwork and stored release files stay behind in the old one, and the old server must stay stopped.")
 }
 
 func effectiveClusterDatabase(cfg *config.Store, getenv func(string) string) config.Database {

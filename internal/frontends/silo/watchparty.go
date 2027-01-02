@@ -43,6 +43,9 @@ func (i *instance) watchPartyRoutes() error {
 
 func (i *instance) partyActor(r *http.Request) (frontend.PartyActor, int) {
 	v, _, err := i.viewer(r)
+	if errors.Is(err, frontend.ErrIdentityUnavailable) {
+		return frontend.PartyActor{}, http.StatusServiceUnavailable
+	}
 	if err != nil || v == nil {
 		return frontend.PartyActor{}, http.StatusUnauthorized
 	}
@@ -54,7 +57,7 @@ func (i *instance) partyActor(r *http.Request) (frontend.PartyActor, int) {
 
 func (i *instance) watchPartyCapabilities(w http.ResponseWriter, r *http.Request) {
 	if _, _, err := i.viewer(r); err != nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	if i.host.WatchParty == nil {

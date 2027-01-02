@@ -44,9 +44,14 @@ func (i *instance) play(w http.ResponseWriter, r *http.Request, l login) {
 		http.NotFound(w, r)
 		return
 	}
-	// One broker device per peer and item permits multi-view and reuses ranges.
+	// One broker device per peer and item permits multi-view and reuses ranges. A channel
+	// as one stream and in pieces are two: a television each may ask for one of them.
 	kind, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
-	sum := sha256.Sum256([]byte(l.device.ID + "/" + ip.String() + "/" + kind + "/" + id))
+	login, name := l.device.ID, kind+"/"+id
+	if kind == "live" {
+		name += "." + ext
+	}
+	sum := sha256.Sum256([]byte(login + "/" + ip.String() + "/" + name))
 	l.device.ID += "-" + hex.EncodeToString(sum[:12])
 	ctx := frontend.WithClientIP(r.Context(), ip)
 	profile, err := i.host.Capabilities.Build(ctx, frontend.CapabilityRequest{Viewer: l.viewer, Device: caps.DeviceInfo{Protocol: "xtream", ClientID: l.device.ID, Product: l.device.Product, VideoCodecs: []string{"h264", "hevc", "mpeg2video", "av1", "vp9"}, AudioCodecs: []string{"aac", "ac3", "eac3", "dts", "truehd", "flac", "mp3", "opus"}, Containers: []string{"mkv", "mp4", "mpegts", "ts"}, MaxHeight: 4320, HDR10: true}, UserAgent: r.UserAgent()})
@@ -54,13 +59,14 @@ func (i *instance) play(w http.ResponseWriter, r *http.Request, l login) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
+	profile.Client.App = login
 	if kind == "live" && ext == "ts" {
 		// Keep HEVC eligible for video copy on continuous MPEG-TS.
 		profile.Client.HLSContainers = []string{"mpegts"}
 	}
 	req := frontend.PlanRequest{Viewer: l.viewer, Device: l.device, Protocol: "xtream", Caps: profile.Client, Intent: frontend.PlayIntent{Options: frontend.DecideOptions{DirectPlay: true, DirectStream: true, Protocol: frontend.ProtocolHTTP}}}
 	if kind == "live" {
-		c, err := i.findChannel(r, l, id)
+		c, err := i.findChannel(r, l, true, id)
 		if err != nil {
 			writeChannelLookupError(w, r, err)
 			return

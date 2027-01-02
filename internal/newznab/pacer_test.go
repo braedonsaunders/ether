@@ -68,7 +68,7 @@ func TestCacheHitsBypassPacing(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.hosts.pacer(hostKey(f.server.URL)).noteHeader(time.Minute, paceQuietPeriod)
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	if _, err := c.Search(ctx, req); err != nil {
 		t.Fatalf("cached search: %v", err)

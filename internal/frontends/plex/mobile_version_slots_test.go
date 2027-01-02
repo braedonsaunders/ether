@@ -525,7 +525,7 @@ func TestPlexIOSFailedTierDecisionUsesKnownCopiesAndKeepsAutoLocal(t *testing.T)
 		wantRelease string
 		wantCode    int
 	}{
-		{"no equivalent copy", []core.Release{lower}, "", codeGeneralError},
+		{"no equivalent copy", []core.Release{lower}, local.ID, codeConversionOK},
 		{"known equivalent copy", []core.Release{lower, replacement}, replacement.ID, codeConversionOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -653,9 +653,6 @@ func TestPlexIOSFailedTierDecisionUsesKnownCopiesAndKeepsAutoLocal(t *testing.T)
 				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), fmt.Sprintf(`generalDecisionCode="%d"`, wantCode)) {
 					t.Fatalf("Media[%d] decision HTTP %d\n%s", index, rec.Code, rec.Body.String())
 				}
-				if wantCode == codeGeneralError && !strings.Contains(rec.Body.String(), "Pick another version.") {
-					t.Fatalf("expected the picked-version failure, got %s", rec.Body.String())
-				}
 			}
 			assertAdmitted := func(session, wantRelease string) {
 				t.Helper()
@@ -684,11 +681,7 @@ func TestPlexIOSFailedTierDecisionUsesKnownCopiesAndKeepsAutoLocal(t *testing.T)
 			if n := idx.liveSearches.Load(); n != 0 {
 				t.Fatalf("decision started %d live searches after the listed copy failed", n)
 			}
-			if tc.wantRelease != "" {
-				assertAdmitted("ios-picked", tc.wantRelease)
-			} else if _, playID := f.srv.playIDs.admitted(ik); playID != "" {
-				t.Fatalf("failed pick admitted playback %q", playID)
-			}
+			assertAdmitted("ios-picked", tc.wantRelease)
 			decide(0, "ios-auto", codeConversionOK)
 			assertAdmitted("ios-auto", local.ID)
 		})

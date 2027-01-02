@@ -123,6 +123,10 @@ func sameIgnoringBackbone(a, b config.UsenetProvider) bool {
 	return a == b
 }
 
+// ForgetMissing drops the short memory of missing articles, so that a check sees what
+// the accounts have now.
+func (f *Fetcher) ForgetMissing() { f.misses.clear() }
+
 // noteMissing records that p answered "no such article" for id, and that
 // every other enabled account on p's backbone did too: accounts sharing an
 // article store give the same answer, so asking them again only costs a
@@ -132,7 +136,7 @@ func sameIgnoringBackbone(a, b config.UsenetProvider) bool {
 // Only a real 430/451 goes through here. A corrupt copy or a slot mismatch
 // is specific to one server's reply and is not shared.
 func (f *Fetcher) noteMissing(id string, p *pool) []string {
-	f.misses.add(id, p.key)
+	f.misses.add(id, p.key, true)
 	b := p.backbone()
 	if b == "" {
 		return nil
@@ -143,7 +147,7 @@ func (f *Fetcher) noteMissing(id string, p *pool) []string {
 	var same []string
 	for _, o := range pools {
 		if o != p && o.backbone() == b {
-			f.misses.add(id, o.key)
+			f.misses.add(id, o.key, false)
 			same = append(same, o.key)
 		}
 	}

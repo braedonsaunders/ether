@@ -121,7 +121,12 @@ type etheLab struct {
 	dir      string
 	// resolverDB: the resolver stores to db (newEtheLabWith).
 	resolverDB bool
+	audio      map[string][]string // languages of a release's audio tracks
+	height     map[string]int      // picture height of a release, else 1080
+	later      atomic.Int64        // how far the clock is past fixedNow; an instance that ended may still read it
 }
+
+func (x *etheLab) now() time.Time { return fixedNow.Add(time.Duration(x.later.Load())) }
 
 func newEtheLab(t *testing.T, resumed bool, remembered string, n int) *etheLab {
 	t.Helper()
@@ -218,27 +223,41 @@ func (x *etheLab) start(t *testing.T) {
 	if x.resolverDB {
 		rdb = x.db
 	}
-	x.rs = resolver.New(x.idx, nil, rdb, x.cfg, resolver.Options{Now: func() time.Time { return fixedNow }, SavedVersionCandidates: saved})
+	x.rs = resolver.New(x.idx, nil, rdb, x.cfg, resolver.Options{Now: x.now, SavedVersionCandidates: saved})
 	x.observed = &observedRefillResolver{
 		Service:       x.rs,
 		scheduled:     make(chan (<-chan struct{}), 16),
 		warmScheduled: make(chan (<-chan struct{}), 16),
 	}
 	var err error
-	x.mgr, err = playback.New(playback.Deps{Catalog: x.f.catalog, State: x.f.state, Resolver: x.observed, Engine: x.engine, Transcoder: x.f.trans, SelectProfile: func(c core.ClientCaps, u *core.User, _ string) core.QualityProfile { return x.rs.ProfileFor(c, u) }, DB: x.db, NativeProbe: func(_ context.Context, s core.MediaSource) (*core.MediaInfo, error) {
+	x.mgr, err = playback.New(playback.Deps{Catalog: x.f.catalog, State: x.f.state, Resolver: x.observed, ContentIDOf: x.rs.ContentIDForRelease, Engine: x.engine, Transcoder: x.f.trans, SelectProfile: func(c core.ClientCaps, u *core.User, _ string) core.QualityProfile { return x.rs.ProfileFor(c, u) }, DB: x.db, NativeProbe: func(_ context.Context, s core.MediaSource) (*core.MediaInfo, error) {
 		info := sampleInfo
 		info.Streams = append([]core.StreamInfo(nil), sampleInfo.Streams...)
 		info.Duration = x.title.Runtime
 		info.Size = s.Size()
+		if h := x.height[s.ReleaseID()]; h != 0 {
+			info.Streams[0].Width, info.Streams[0].Height = h*16/9, h
+		}
+		if languages := x.audio[s.ReleaseID()]; languages != nil {
+			info.Streams = slices.DeleteFunc(info.Streams, func(st core.StreamInfo) bool { return st.Type == "audio" })
+			for i, language := range languages {
+				info.Streams = append(info.Streams, core.StreamInfo{Index: 10 + i, Type: "audio", Codec: "aac", Channels: 2, Language: language})
+			}
+		}
 		return &info, nil
 	}}, x.cfg, playback.Options{SessionSurface: func(surface string) string {
 		if surface == "plex" {
 			return ""
 		}
 		return surface
-	}, DataDir: x.dir, Now: func() time.Time { return fixedNow }, PinInterval: time.Hour})
+	}, DataDir: x.dir, Now: x.now, PinInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if x.audio != nil {
+		// As in the app: the resolver knows what playback has measured.
+		x.rs.SetCachedCopyPlayback(x.mgr.PlayingCopies, func(context.Context, *core.User, *core.Title) bool { return true }, nil, nil)
+		x.rs.SetProbedMediaPage(x.mgr.CachedReleaseProbeIn, x.mgr.WithReleaseProbePage)
 	}
 	x.f.srv.setPlayback(x.mgr)
 	x.f.srv.setVariants(x.observed)

@@ -16,9 +16,15 @@ type GrabRefusal struct {
 	RetryAt      time.Time
 	HTTPStatus   int
 	DocumentCode int
+	Answer       error // what came instead of the NZB, when it was no refusal in words
 }
 
-func (e *GrabRefusal) Error() string { return "indexer temporarily refused this NZB grab" }
+func (e *GrabRefusal) Error() string {
+	if e.Answer != nil {
+		return "indexer sent no usable NZB; it is asked again later: " + e.Answer.Error()
+	}
+	return "indexer temporarily refused this NZB grab"
+}
 func (e *GrabRefusal) Unwrap() error { return core.ErrNotAvailable }
 
 var grabWindow = regexp.MustCompile(`(?i)\b(?:within|in|after)\s+(?:(?:the\s+)?(?:last|past)\s+)?(?:(\d+|an?)\s*[- ]?\s*)?(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)\b`)

@@ -11,7 +11,7 @@ import (
 func TestStepAsideStatusCountsAndState(t *testing.T) {
 	h := newPMSHarness(t)
 	_, srv := h.server("step-aside", 100, 0)
-	if _, err := h.svc.SetStepAside(h.ctx, srv.ID, true); err != nil {
+	if _, err := h.stepAsideOn(srv.ID); err != nil {
 		t.Fatal(err)
 	}
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -284,6 +285,51 @@ func TestIndexerOutageAlertsOncePerOutage(t *testing.T) {
 	s.ObserveIndexer(newznab.Event{Indexer: "ix", Kind: "search", BudgetExhausted: true})
 	if n := queued(); n != 3 {
 		t.Fatalf("budget exhaustion should alert: %d", n)
+	}
+}
+
+// An indexer that says "slow down" is not told to the owner as a used up
+// budget. A budget used up after the pause is still told.
+func TestIndexerPauseAlertNamesThePause(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := New(db, Options{})
+	if err := s.Save(ctx, Channel{ID: "x", Kind: "webhook", Enabled: true, Secrets: map[string]string{"endpoint": "https://hooks.example/x"}, Events: []string{"indexer.budget"}}); err != nil {
+		t.Fatal(err)
+	}
+	until := time.Date(2026, 5, 1, 14, 5, 0, 0, time.Local)
+	for range 3 {
+		s.ObserveIndexer(newznab.Event{Indexer: "ix", Kind: "search", RateLimited: true, PausedUntil: until})
+		s.ObserveIndexer(newznab.Event{Indexer: "ix", Kind: "search", BudgetExhausted: true, PausedUntil: until})
+	}
+	s.ObserveIndexer(newznab.Event{Indexer: "ix", Kind: "search", BudgetExhausted: true})
+	rows, err := db.Query(`SELECT event FROM notify_queue ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var messages []string
+	for rows.Next() {
+		var raw string
+		var event Event
+		if err := rows.Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(raw), &event); err != nil {
+			t.Fatal(err)
+		}
+		messages = append(messages, event.Message)
+	}
+	want := []string{
+		"The indexer asked Ether to slow down. Ether asks it again after " + until.Format("2 Jan 15:04 MST") + ".",
+		"The indexer's daily budget has been exhausted.",
+	}
+	if !slices.Equal(messages, want) {
+		t.Fatalf("alerts = %q", messages)
 	}
 }
 

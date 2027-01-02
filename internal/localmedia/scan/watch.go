@@ -116,7 +116,10 @@ func (w *Watcher) startRoot(ctx context.Context, root Root) {
 	if w.scanner.State != nil {
 		rec, have, _ = w.scanner.State.RootRecord(root.ID)
 	}
-	st, online := w.scanner.rootOnline(root, rec, have)
+	st, online, err := w.scanner.checkRoot(ctx, root, rec, have)
+	if err != nil {
+		return
+	}
 	if !online {
 		st.Polling = true
 		w.setStatus(st)

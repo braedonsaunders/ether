@@ -1,8 +1,10 @@
 package plex
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -59,7 +61,7 @@ func TestVirtualChannelDASHPlaysThroughPlexWeb(t *testing.T) {
 		t.Fatalf("dash %d %s", mpd.Code, mpd.Body.String())
 	}
 	manifest := mpd.Body.String()
-	for _, want := range []string{`minimumUpdatePeriod="PT2S"`, `timeShiftBufferDepth="PT1800S"`, `avc1.640028`, `mp4a.40.2`, `width="1280"`} {
+	for _, want := range []string{`minimumUpdatePeriod="PT1S"`, `timeShiftBufferDepth="PT1800S"`, `avc1.640028`, `mp4a.40.2`, `width="1280"`} {
 		if !strings.Contains(manifest, want) {
 			t.Errorf("manifest missing %s\n%s", want, manifest)
 		}
@@ -120,6 +122,10 @@ func TestLiveTVStopViaUniversalStopAndTimelineRatingKey(t *testing.T) {
 	plezyAndroidCaps := liveTuneCaps(frontend.ClientCaps{Product: "Plezy", Platform: "Android"})
 	if len(plezyAndroidCaps.HLSContainers) != 0 {
 		t.Fatalf("Plezy Android liveTuneCaps should not force mpegts: %v", plezyAndroidCaps.HLSContainers)
+	}
+	lgCaps := liveTuneCaps(frontend.ClientCaps{Product: "Plex for LG", Platform: "webOS"})
+	if len(lgCaps.HLSContainers) != 1 || lgCaps.HLSContainers[0] != "mpegts" {
+		t.Fatalf("Plex for LG liveTuneCaps HLSContainers = %v, want [mpegts]", lgCaps.HLSContainers)
 	}
 
 	f := newFixture()
@@ -187,6 +193,23 @@ func TestLiveTVStopViaUniversalStopAndTimelineRatingKey(t *testing.T) {
 	}
 	md2 := decodeJSON(t, tune2)["Metadata"].([]any)[0].(map[string]any)
 	liveID2 := md2["ratingKey"].(string)
+	var logged bytes.Buffer
+	quiet := f.srv.log
+	f.srv.log = slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	f.request(t, "GET", "/:/timeline?key="+url.QueryEscape("/livetv/sessions/left-behind")+"&ratingKey=left-behind&state=paused&time=1000&duration=2000", nil)
+	f.request(t, "GET", "/:/timeline?ratingKey="+url.QueryEscape(liveID2)+"&state=playing", nil)
+	f.srv.log = quiet
+	for _, want := range []string{
+		"key=/livetv/sessions/left-behind rating_key=left-behind state=paused time=1000 duration=2000 live_session=none",
+		"rating_key=" + liveID2 + " state=playing time=\"\" duration=\"\" live_session=" + liveID2,
+	} {
+		if !strings.Contains(logged.String(), want) {
+			t.Errorf("the log lacks %q:\n%s", want, logged.String())
+		}
+	}
+	if strings.Contains(logged.String(), ownerToken) {
+		t.Error("the log holds a token")
+	}
 	tlStop := f.request(t, "GET", "/:/timeline?ratingKey="+url.QueryEscape(liveID2)+"&state=stopped", nil)
 	if tlStop.Code != http.StatusOK {
 		t.Fatalf("timeline stop status = %d %s", tlStop.Code, tlStop.Body.String())

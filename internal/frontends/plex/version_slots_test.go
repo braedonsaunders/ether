@@ -171,8 +171,11 @@ func TestCompactPlexPickerSourceFactsAndMobileManualOffers(t *testing.T) {
 			// The resolver lists a configured menu in its one layout; Plex
 			// keeps that order (a row re-sorted by its facts would move).
 			first, empty, pick, noRate, rate := body.Media[0], body.Media[1], body.Media[2], body.Media[3], body.Media[4]
-			if first.Selected != 1 || first.Resolution != "1080" ||
-				pick.Resolution != "4k" || noRate.Resolution != "4k" || rate.Resolution != "4k" || empty.Resolution != "1080" {
+			// The TV apps built on the web player cannot take a row without
+			// facts, so every row carries Auto's there.
+			htmlTV := client.product == "Plex for Samsung"
+			if first.Selected != 1 || first.Resolution != "1080" || !htmlTV &&
+				(pick.Resolution != "4k" || noRate.Resolution != "4k" || rate.Resolution != "4k" || empty.Resolution != "1080") {
 				t.Fatalf("expected Auto first and the rows in the order the resolver listed them, got %+v", body.Media)
 			}
 			for i, m := range body.Media {
@@ -185,6 +188,14 @@ func TestCompactPlexPickerSourceFactsAndMobileManualOffers(t *testing.T) {
 				if m.Bitrate == "0" || m.Part.Bitrate == "0" {
 					t.Fatalf("Media[%d] emitted zero bitrate: %+v", i, m)
 				}
+			}
+			if htmlTV {
+				for i, m := range body.Media {
+					if m.Resolution != first.Resolution || m.Bitrate != first.Bitrate || m.Part.Bitrate != first.Part.Bitrate {
+						t.Fatalf("Media[%d] can be told from Auto by its facts: %+v", i, m)
+					}
+				}
+				return
 			}
 			if pick.Bitrate != "6000" || pick.Part.Bitrate != "6000" ||
 				rate.Bitrate != "42500" || rate.Part.Bitrate != "42500" {
@@ -538,7 +549,10 @@ func TestPlexWatchVersionStarBlazersMenuAndSelectionAcrossClients(t *testing.T) 
 							t.Fatalf("Media[%d] invalid Part or zero bitrate: %+v", i, m)
 						}
 						if client.appendsRes && m.Resolution != "" && m.Resolution != "unknown" {
-							if hasResolutionWord(m.Title) {
+							// A TV app built on the web player is told Auto's
+							// resolution for every row; the title names the row's.
+							if hasResolutionWord(m.Title) && (client.product != "Plex for Samsung" ||
+								strings.Contains(strings.ToLower(m.Title), strings.ToLower(m.Resolution))) {
 								t.Fatalf("Media[%d] duplicated resolution in Title %q alongside videoResolution=%q", i, m.Title, m.Resolution)
 							}
 						} else if !hasResolutionWord(m.Title) {
@@ -569,8 +583,14 @@ func TestPlexWatchVersionStarBlazersMenuAndSelectionAcrossClients(t *testing.T) 
 							t.Fatalf("expected differential WEB vs BluRay source facts on 1080p rows: %+v", detail.Media)
 						}
 					} else if scenario.warm && client.appendsRes {
-						if detail.Media[0].Title != "Auto · Ready" || detail.Media[1].Title != "" || detail.Media[2].Title != "Ready" || detail.Media[3].Title != "" {
-							t.Fatalf("expected clean single-copy labels ('Auto · Ready', the 1080p row 'Ready', omitted 4K/720p titles), got %+v", detail.Media)
+						// Told Auto's resolution for every row, a TV app built on the
+						// web player needs the other rows' resolution in the title.
+						uhd, hd := "", ""
+						if client.product == "Plex for Samsung" {
+							uhd, hd = "2160p", "720p"
+						}
+						if detail.Media[0].Title != "Auto · Ready" || detail.Media[1].Title != uhd || detail.Media[2].Title != "Ready" || detail.Media[3].Title != hd {
+							t.Fatalf("expected clean single-copy labels ('Auto · Ready', the 1080p row 'Ready', 4K/720p titles %q/%q), got %+v", uhd, hd, detail.Media)
 						}
 					} else if !scenario.warm {
 						// The cold menu is the saved rows: Auto is the Ready vault
@@ -703,7 +723,8 @@ func TestPlexDecisionRetriesMissingCopyOnlyForQualitySlot(t *testing.T) {
 		wantRelease    string
 	}{
 		{"client picks quality slot", slot, []string{missing, slot}, codeDirectPlayOK, ready},
-		{"pinned release", missing, []string{missing}, codeGeneralError, ""},
+		// The row is named by its file, as the rows of the other cuts are. No pin.
+		{"client picks the row of one file", missing, []string{missing}, codeDirectPlayOK, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pb := &missingIssue1439Copy{

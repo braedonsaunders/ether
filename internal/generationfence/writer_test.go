@@ -122,3 +122,17 @@ func TestWriterAuthorityBudgetAndFencing(t *testing.T) {
 		})
 	}
 }
+
+// A check nobody answered serves nothing, but says to ask again.
+func TestWriterUnansweredIsNoRefusal(t *testing.T) {
+	for want, err := range map[int]error{http.StatusConflict: ErrStale, http.StatusServiceUnavailable: errors.Join(ErrUnanswered, ErrStale)} {
+		out := httptest.NewRecorder()
+		w := &Writer{ResponseWriter: out, Check: func() error { return err }}
+		if _, e := w.Write([]byte("media")); !errors.Is(e, ErrStale) {
+			t.Fatal(e)
+		}
+		if out.Code != want || (out.Header().Get("Retry-After") != "") != (want == http.StatusServiceUnavailable) {
+			t.Errorf("%v: %d %v", err, out.Code, out.Header())
+		}
+	}
+}

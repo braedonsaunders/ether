@@ -31,17 +31,17 @@ func TestKeptShowsKnown(t *testing.T) {
 		nodes []cluster.Node
 		want  bool
 	}{
-		{"alone", []cluster.Node{node(keep.ShowStep, true)}, true},
-		{"a newer one", []cluster.Node{node(keep.ShowStep, true), node(keep.ShowStep+9, true)}, true},
-		{"an older one", []cluster.Node{node(keep.ShowStep, true), node(keep.ShowStep-1, true)}, false},
-		{"one that says nothing", []cluster.Node{node(keep.ShowStep, true), {Live: true}}, false},
-		{"an older one that is gone", []cluster.Node{node(keep.ShowStep, true), node(3, false)}, true},
+		{"alone", []cluster.Node{node(keep.SchemaStep, true)}, true},
+		{"a newer one", []cluster.Node{node(keep.SchemaStep, true), node(keep.SchemaStep+9, true)}, true},
+		{"an older one", []cluster.Node{node(keep.SchemaStep, true), node(keep.SchemaStep-1, true)}, false},
+		{"one that says nothing", []cluster.Node{node(keep.SchemaStep, true), {Live: true}}, false},
+		{"an older one that is gone", []cluster.Node{node(keep.SchemaStep, true), node(3, false)}, true},
 	} {
-		if got := nodesKnow(tc.nodes, keep.ShowStep); got != tc.want {
+		if got := nodesKnow(tc.nodes, keep.SchemaStep); got != tc.want {
 			t.Errorf("%s: %t", tc.name, got)
 		}
 	}
-	if v := store.KnownMigrations()["keep"]; v < keep.ShowStep {
+	if v := store.KnownMigrations()["keep"]; v < keep.SchemaStep {
 		t.Fatalf("this server reports keep/%d", v)
 	}
 }
@@ -170,7 +170,7 @@ func TestKeepStartup(t *testing.T) {
 }
 
 func TestKeepProtectionPendingIndex(t *testing.T) {
-	for _, version := range []int{5, 8} {
+	for _, version := range []int{keep.SchemaStep} {
 		a := &App{db: store.OpenTest(t)}
 		a.initKeep("")
 		ctx := t.Context()

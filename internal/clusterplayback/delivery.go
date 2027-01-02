@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/generationfence"
 	"github.com/braedonsaunders/ether/internal/nodewire/outbound"
@@ -48,7 +49,7 @@ func (r *Runtime) BindDelivery(handler func(http.ResponseWriter, *http.Request, 
 func (r *Runtime) deliveryHTTP(w http.ResponseWriter, q *http.Request) {
 	peer, e := r.o.Guard.Request(q)
 	if e != nil || !r.mediaPeer(q.Context(), peer) {
-		http.Error(w, "denied", 401)
+		refusePeer(w)
 		return
 	}
 	if q.Method != "GET" && q.Method != "HEAD" && q.Method != "OPTIONS" {
@@ -82,7 +83,7 @@ func (r *Runtime) deliveryHTTP(w http.ResponseWriter, q *http.Request) {
 	}
 	rt, e := r.route(q.Context(), id)
 	if e != nil {
-		http.NotFound(w, q)
+		noRoute(w, q, e)
 		return
 	}
 	r.mu.Lock()
@@ -107,6 +108,26 @@ func (r *Runtime) deliveryHTTP(w http.ResponseWriter, q *http.Request) {
 	handler(guarded, clone, protocol)
 }
 
+// refusePeer answers another server that is not let in here. An app's request
+// is behind it, and nobody has judged that one: a server which has lost the
+// database can't be checked, or check. 401 or 403 would end the app's player,
+// so the answer is one to ask again.
+func refusePeer(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, "server not accepted", http.StatusServiceUnavailable)
+}
+
+// noRoute answers for a session whose route could not be read. Only a database
+// that answered can say there is none.
+func noRoute(w http.ResponseWriter, q *http.Request, err error) {
+	if definite(err) {
+		http.NotFound(w, q)
+		return
+	}
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, "session state unavailable", http.StatusServiceUnavailable)
+}
+
 // ForwardMedia performs at most one indexed ownership hop. No redirect or private
 // endpoint is returned to a client. The owning broker authenticates the grant.
 func (r *Runtime) ForwardMedia(w http.ResponseWriter, q *http.Request, id, protocol string) bool {
@@ -119,7 +140,7 @@ func (r *Runtime) ForwardMedia(w http.ResponseWriter, q *http.Request, id, proto
 	}
 	rt, e := r.route(q.Context(), id)
 	if e != nil {
-		http.NotFound(w, q)
+		noRoute(w, q, e)
 		return true
 	}
 	ep, tc, check, e := r.peer(q.Context(), owner, DeliveryPath)
@@ -182,23 +203,32 @@ func (r *Runtime) deliveryAuthority(ctx context.Context, expected Route) error {
 	return err
 }
 func (r *Runtime) deliveryAuthorityDeadline(ctx context.Context, expected Route) (time.Time, error) {
-	current, err := r.route(ctx, expected.Fence.Session)
+	current, err := r.heldRoute(ctx, expected.Fence.Session)
+	if err != nil && !definite(err) {
+		return time.Time{}, errAuthorityUnanswered
+	}
 	if err != nil || current.Fence != expected.Fence || current.Viewer != expected.Viewer || current.Revision != expected.Revision || (expected.Fence.Generation == 0 && current != expected) {
 		return time.Time{}, ErrDenied
 	}
 	if expected.Fence.Generation > 0 {
 		if r.o.Self.Cluster != "" {
-			h, err := r.readOperationGate(ctx, operationKey{r.o.Self.Cluster, expected.Fence.Session, expected.Fence.Generation})
+			h, err := r.heldGate(ctx, operationKey{r.o.Self.Cluster, expected.Fence.Session, expected.Fence.Generation})
 			// An operation gate records distributed execution cancellation; it
 			// is not a prerequisite for independently authorized delivery. Local
 			// frontend routes can have a placement fence without that history.
 			// Absence is not cancellation. Unreadable/corrupt history remains
 			// uncertain, while only an explicit cancellation seal revokes media.
+			if err != nil && !definite(err) {
+				return time.Time{}, errAuthorityUnanswered
+			}
 			if err != nil && !errors.Is(err, sql.ErrNoRows) || err == nil && h.Gate.Seal != nil && h.Gate.Seal.Reason == sealCancellation {
 				return time.Time{}, ErrDenied
 			}
 		}
-		record, err := r.o.Placement.Lookup(ctx, expected.Fence.Session)
+		record, err := r.heldRecord(ctx, expected.Fence.Session)
+		if err != nil && !definite(err) {
+			return time.Time{}, errAuthorityUnanswered
+		}
 		if err != nil || record.Fence != expected.Fence || !record.Authority || record.Retired || !record.Deadline.Add(-r.o.ClockSkew).After(time.Now()) {
 			return time.Time{}, ErrDenied
 		}
@@ -206,6 +236,17 @@ func (r *Runtime) deliveryAuthorityDeadline(ctx context.Context, expected Route)
 	}
 	return time.Time{}, nil
 }
+
+// errAuthorityUnanswered still serves nothing wherever ErrDenied would.
+var errAuthorityUnanswered = fmt.Errorf("%w: %w", generationfence.ErrUnanswered, ErrDenied)
+
+func unansweredAuthority(err error) error {
+	if definite(err) {
+		return err
+	}
+	return errAuthorityUnanswered
+}
+
 func (r *Runtime) fencedDelivery(w http.ResponseWriter, q *http.Request, route Route) *generationfence.Writer {
 	return r.fencedDeliveryResolved(w, q, route, nil)
 }
@@ -254,7 +295,7 @@ func (r *Runtime) fencedPublicDelivery(w http.ResponseWriter, q *http.Request, e
 	return r.fencedDeliveryResolved(w, q, expected, func() (Route, error) {
 		current, err := r.route(q.Context(), expected.Fence.Session)
 		if err != nil {
-			return Route{}, err
+			return Route{}, unansweredAuthority(err)
 		}
 		if current.Fence == expected.Fence {
 			return expected, nil
@@ -269,7 +310,7 @@ func (r *Runtime) fencedPublicDelivery(w http.ResponseWriter, q *http.Request, e
 		// of committed recovery transitions in one indexed durable read instead.
 		rows, err := r.o.DB.QueryContext(q.Context(), `SELECT decision FROM clusterplayback_recovery_decisions WHERE cluster=? AND session=? AND generation>? AND generation<=? ORDER BY generation`, r.o.Self.Cluster, expected.Fence.Session, expected.Fence.Generation, current.Fence.Generation)
 		if err != nil {
-			return Route{}, err
+			return Route{}, unansweredAuthority(err)
 		}
 		defer rows.Close()
 		fence := expected.Fence
@@ -290,7 +331,7 @@ func (r *Runtime) fencedPublicDelivery(w http.ResponseWriter, q *http.Request, e
 			fence = decision.Next.Fence
 		}
 		if err = rows.Err(); err != nil {
-			return Route{}, err
+			return Route{}, unansweredAuthority(err)
 		}
 		if fence != current.Fence {
 			return Route{}, ErrDenied

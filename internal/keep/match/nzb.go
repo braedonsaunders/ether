@@ -20,7 +20,7 @@ type Usenet struct {
 	// Set is the fingerprint of the providers now, "" without any.
 	Set func() string
 	// Known reports whether every live server knows kept NZBs as this one does
-	// (keep.NZBCheckStep); nil for yes. While one does not, no job takes one: that
+	// (keep.SchemaStep); nil for yes. While one does not, no job takes one: that
 	// server may get the job next.
 	Known func(context.Context) (bool, error)
 	// Playing reports that somebody plays on this server.
@@ -130,7 +130,7 @@ func (p *pass) tryNZB(long context.Context, j keep.Job, t *core.Title, rel core.
 	if end.err != nil {
 		return r, false
 	}
-	said := keep.Attempt{ReleaseID: rel.ID, Outcome: end.outcome}
+	said := keep.Attempt{ReleaseID: rel.ID, Outcome: end.outcome, Final: end.outcome == keep.NZBRefused}
 	switch rounds := undecided(j, rel); {
 	case end.outcome != "":
 	case !end.undecided:
@@ -395,6 +395,9 @@ func (p *pass) findNZB(ctx context.Context, j keep.Job, r core.Release) (vault.K
 // right before the request leaves, and stays whatever became of it. Only an
 // answer that asks to wait lets it leave again.
 func (p *pass) fetchNZB(ctx context.Context, j keep.Job, r core.Release) (vault.Key, nzbEnd) {
+	if !p.on() {
+		return "", nzbEnd{err: keep.ErrOff}
+	}
 	g := p.Store.NewGrabFor(j)
 	key, err := p.Usenet.Fetch(core.WithKeepGrab(ctx, g), r)
 	// What follows is about a download that was made: it is written even when

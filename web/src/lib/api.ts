@@ -55,7 +55,6 @@ import type {
   DebridProvider,
   DebridStatus,
   DiskInfo,
-  UploadBudgetStatus,
   EtherConfig,
   ConfigResponse,
   EtherUser,
@@ -90,6 +89,7 @@ import type {
   UsenetProvider,
 } from "./types";
 import { getLocale, t } from "../i18n";
+import { setKeepShown } from "./keepShown";
 
 export interface SupportDevice {
   id: string;
@@ -568,7 +568,11 @@ function withoutFormerProfiles(config: EtherConfig): EtherConfig {
 export const api = {
   // ---- Bootstrap, sign-in, setup -----------------------------------------
   redeemSetupCode: (code: string) => post<{ ok: boolean }>("/setup/code", { code }),
-  bootstrap: () => apiFetch<Bootstrap>("/bootstrap"),
+  bootstrap: async () => {
+    const boot = await apiFetch<Bootstrap>("/bootstrap");
+    setKeepShown(boot.keep);
+    return boot;
+  },
   localSignIn: (username: string, password: string) =>
     post<{ token: string }>("/auth/local", { username, password }),
   requestOwnerReset: () => post<{ ok: boolean }>("/auth/owner-reset/request"),
@@ -620,7 +624,6 @@ export const api = {
 
   // ---- Config ---------------------------------------------------------------
   getConfig: async () => withoutFormerProfiles((await apiFetch<ConfigResponse>("/config")).config),
-  getConfigDefaults: async () => (await apiFetch<ConfigResponse>("/config/defaults")).config,
   getConfigComparison: () =>
     apiFetch<{ config: EtherConfig; defaults: EtherConfig }>("/config?include=defaults"),
   getConfigResponse: (includeStreamLimit: boolean) =>
@@ -768,9 +771,6 @@ export const api = {
   systemLoad: (signal?: AbortSignal) => apiFetch<SystemLoad>("/system/load", { signal }),
   debridStatus: async () =>
     (await apiFetch<{ value: DebridStatus | null }>("/status/debrid")).value,
-  uploadBudgetStatus: async (signal?: AbortSignal) =>
-    (await apiFetch<{ value: UploadBudgetStatus | null }>("/status/upload-budget", { signal }))
-      .value,
   sourceStartup: async () =>
     (await apiFetch<{ value: { startup: SourceStartup[] } | null }>("/status/sources")).value
       ?.startup ?? [],
@@ -846,8 +846,6 @@ export const api = {
   applyClusterSetup: (request: ClusterSetupRequest) =>
     post<{ state: string }>("/cluster/setup/apply", request),
   setClusterLiveTVNode: (nodeId: string) => send<void>("PATCH", "/cluster/live-tv", { nodeId }),
-  updateClusterNode: (body: { weight?: number; draining?: boolean }) =>
-    send<{ weight: number; draining: boolean }>("PATCH", "/cluster/node", body),
   clusterRolePreflight: (id: string, boot: string, signal?: AbortSignal, roles?: string) =>
     apiFetch<ClusterRolePreflight>(
       `/cluster/nodes/${encodeURIComponent(id)}/role-preflight${qs({ boot, roles })}`,
@@ -1057,7 +1055,6 @@ export const api = {
       body: JSON.stringify(page),
       headers: { "If-Match": String(page.revision) },
     }),
-  resetPage: (key: PageKey) => apiFetch<PageDoc>(`${pagePath(key)}`, { method: "DELETE" }),
   /** The page's default rows (Reset to default); nothing is saved. */
   pageTemplate: (key: PageKey) => apiFetch<RowPage>(`${pagePath(key)}/template`),
   pageSources: (key: PageKey, signal?: AbortSignal) =>
@@ -1138,12 +1135,17 @@ export function newId(prefix: string): string {
 /** Turn any thrown value into a sentence for the owner. */
 export function errorMessage(err: unknown): string {
   if (err instanceof ApiError) {
+    if (err.code === "client_address_unknown")
+      return t(
+        "Ether couldn’t tell where this sign-in came from. Set ETHER_TRUSTED_PROXIES to your reverse proxy’s address and restart Ether.",
+      );
     if (err.status === 401) return t("Your session has expired. Sign in again.");
     if (err.code === "collection_favorite_sign_in") return t("Sign in to save favorites.");
     if (err.code === "ambiguous_profile")
       return t("More than one guide profile matches. Choose the profile again.");
     if (err.code === "invalid_favorite")
       return t("Choose whether to save this collection as a favorite.");
+    if (err.code === "saved_releases_unavailable") return t("Saved releases are unavailable.");
     if (err.code === "cache_file_retained")
       return t("This file contains saved data and cannot be cleared from the cache.");
     if (err.code === "cache_file_in_use")

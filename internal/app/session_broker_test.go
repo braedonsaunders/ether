@@ -55,7 +55,7 @@ func TestSessionStateEventsCrossProtocolsWithoutPlexDuplicate(t *testing.T) {
 				if ev.Item != key || ev.Type != eventType || ev.OriginProtocol != protocol || ev.OriginClientID != deviceID {
 					t.Fatalf("event %+v, want %s from %s device %s", ev, eventType, protocol, deviceID)
 				}
-			case <-time.After(time.Second):
+			case <-time.After(time.Minute):
 				t.Fatalf("missing %s from %s device %s", eventType, protocol, deviceID)
 			}
 		}

@@ -80,15 +80,23 @@ func (s *Server) observePlaybackReported(pr *Request) {
 // capture. Viewer identity follows the same explicit export flags as requests;
 // the structured playback object itself never carries usernames or addresses.
 func (s *Server) observePlaybackDecision(ctx context.Context, pr *Request, p *playRequest, ps *frontend.PlaySession) {
-	if s == nil || s.svc().support == nil || s.sessionRuntime() == nil || pr == nil || p == nil {
+	support, runtime := s.svc().support, s.sessionRuntime()
+	if support == nil || runtime == nil || pr == nil || p == nil {
 		return
 	}
-	tr, ok := s.sessionRuntime().LatestDecision(p.key)
+	// Support capture runs after admission. A broken optional trace or
+	// enrichment must not turn the admitted playback into an HTTP 500.
+	defer func() {
+		if recover() != nil && s.log != nil {
+			s.log.Warn("Plex support capture skipped a playback decision")
+		}
+	}()
+	tr, ok := runtime.LatestDecision(p.key)
 	if !ok {
 		return
 	}
 	requested := p.partReleaseID
-	if requested == "" && p.mediaIndex > 0 {
+	if requested == "" && p.mediaIndex > 0 && s.playIDs != nil && s.transcodes != nil {
 		requested = s.resolveVariantSelection(ctx, pr, p)
 	}
 	pb := frontend.DiagnosticPlaybackDecision{
@@ -116,7 +124,7 @@ func (s *Server) observePlaybackDecision(ctx context.Context, pr *Request, p *pl
 	if ev.SessionKey == "" && ps != nil {
 		ev.SessionKey = ps.ID
 	}
-	s.svc().support.Observe(ev)
+	support.Observe(ev)
 }
 
 func (s *Server) playbackVariants(ctx context.Context, pr *Request, key frontend.RatingKey, tr frontend.DecisionTrace, requested string, requestedPart int64) []frontend.DiagnosticPlaybackVariant {
@@ -134,7 +142,7 @@ func (s *Server) playbackVariants(ctx context.Context, pr *Request, key frontend
 		}
 	}
 	var parts map[frontend.VariantRef]int64
-	if s.variantIDs != nil && len(ids) > 1 {
+	if s.variantIDs != nil && s.variantIDs.shared != nil && len(ids) > 1 {
 		refs := make([]frontend.VariantRef, 0, len(ids)-1)
 		for _, id := range ids[1:] {
 			refs = append(refs, frontend.VariantRef{Key: key, ReleaseID: id})

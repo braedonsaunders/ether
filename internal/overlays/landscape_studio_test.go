@@ -37,10 +37,10 @@ func TestLandscapeLookUsesEditableStudioLayers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p, format, err := image.DecodeConfig(bytes.NewReader(landscape)); err != nil || format != "png" || p.Height != 281 {
+	if p, format, err := image.DecodeConfig(bytes.NewReader(landscape)); err != nil || format != "jpeg" || p.Height != 281 {
 		t.Fatalf("landscape result: %+v, %s, %v", p, format, err)
 	}
-	if cp.Width != 500 || cp.Height != 281 || !strings.HasPrefix(cp.Base, "data:image/png;") {
+	if cp.Width != 500 || cp.Height != 281 || !strings.HasPrefix(cp.Base, "data:image/jpeg;") {
 		t.Fatalf("incorrect preview canvas: %dx%d", cp.Width, cp.Height)
 	}
 	for _, id := range []string{"landscape-shade", "logo", "ribbon", "ratings"} {

@@ -25,7 +25,7 @@ var _ ContinuousRunner = (*Manager)(nil)
 type continuousEncoder struct {
 	speed   atomic.Uint64
 	retunes continuousRetunes
-	skipped int64 // input ticks lost to restarts; scheduler only
+	skipped atomic.Int64 // input ticks lost to restarts; set by the scheduler
 	*continuousProcess
 	closeOnce     sync.Once
 	mu            sync.Mutex
@@ -33,6 +33,7 @@ type continuousEncoder struct {
 	fatalErr      error
 	forceCPU      bool
 	gpuFailover   hardwareFailover
+	killedAt      []time.Time
 	hasRTXFailure bool
 	rtxFailed     continuousRTXAttemptKey
 	req           EncoderRequest
@@ -107,7 +108,9 @@ func (e *continuousEncoder) writeError() error {
 	return io.ErrClosedPipe
 }
 
-func (e *continuousEncoder) recoverFromEncoderFailure(child **continuousChild, tick int64) error {
+// recoverFromEncoderFailure goes on with a new converter. silent says that the old one
+// ran on without a finished piece until it was ended here.
+func (e *continuousEncoder) recoverFromEncoderFailure(child **continuousChild, tick int64, silent bool) error {
 	old := *child
 	err := old.failure()
 	if !old.rtx && (!old.hardware || e.forceCPU) || e.req.Route != "" {
@@ -116,7 +119,7 @@ func (e *continuousEncoder) recoverFromEncoderFailure(child **continuousChild, t
 	if old.rtx {
 		e.recordRTXFailure(old.attemptKey)
 	} else {
-		e.gpuFailover.rejectEncoderFailure(e.m, runSpec{Accel: old.accel}, nil, err.Error(), "live hardware encoder failed")
+		e.judgeHardware(old, err, silent)
 	}
 	e.m.log.Warn("continuous encoder exited; retrying", "session", e.req.SessionID, "tick", tick, "err", err)
 	old.retire()
@@ -138,8 +141,46 @@ func (e *continuousEncoder) recoverFromEncoderFailure(child **continuousChild, t
 	*child = replacement
 	// The pictures the old run held are lost, so the segments resume that much
 	// later on the input's clock. Cuts and policy follow the media.
-	e.skipped = tick - tsOffsetTick
+	e.skipped.Store(tick - tsOffsetTick)
 	return nil
+}
+
+// judgeHardware takes this encoder, and nobody else's, off a card that failed. A kill
+// from outside says nothing about the card: the next converter starts on it again.
+func (e *continuousEncoder) judgeHardware(old *continuousChild, err error, silent bool) {
+	const reason = "live hardware encoder failed"
+	spec := runSpec{Accel: old.accel, Decision: e.req.Decision}
+	said := ""
+	if old.proc != nil && old.proc.stderr != nil {
+		said = old.proc.stderr.String()
+	}
+	if now := time.Now(); !silent && killedFromOutside(err) {
+		if e.killedAt = recentKills(e.killedAt, now); len(e.killedAt) < killedRestarts {
+			e.killedAt = append(e.killedAt, now)
+			return // the next one starts on the same card
+		}
+		said = ""
+	}
+	if silent || errors.Is(err, io.EOF) || !looksLikeEncoderFailure(said, spec) || e.ctx.Value(measuringKey{}) != nil {
+		e.gpuFailover.reject(old.accel, reason)
+	} else {
+		e.gpuFailover.rejectEncoderFailure(spec, nil, said, reason)
+	}
+	e.gpuFailover.diag = fallbackDiagnosticsFor(runSpec{Accel: old.accel}, nil, err.Error())
+}
+
+// PieceAt is the first tick from tick on at which a whole segment begins, and how many
+// ticks such a segment has. A caller that is far behind may leave out whole ones between
+// two such ticks and say so in LeftOut: their numbers and their time are left out as well,
+// so what follows keeps its place on the channel's clock. If a restart moves the cuts in
+// between, the segment under way goes on with what is on now, and its numbers and its time
+// are left out at the next cut.
+func (e *continuousEncoder) PieceAt(tick int64) (at, every int64) {
+	g, _, steady := continuousLadder(e.req.Source, e.req.SegmentDuration, e.req.LiveSource)
+	base, _ := continuousSegmentFrames(e.req.Source, e.req.SegmentDuration, e.req.LiveSource, e.req.StartSeq)
+	skipped := e.skipped.Load()
+	media := max(tick-skipped, 1, steady-base)
+	return skipped + media + (g-(base+media-steady)%g)%g, g
 }
 
 // StartEncoder starts a fixed rendition. Scaling stays in ffmpeg (one scale per
@@ -151,6 +192,7 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 	if e := validateRaw(r.Source); e != nil {
 		return nil, e
 	}
+	m.prepareEncoder(ctx, true)
 	if r.SegmentDuration == 0 {
 		r.SegmentDuration = 4 * time.Second
 	}
@@ -283,7 +325,7 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 			}
 			return child.hardware && time.Since(progressAt) >= max(10*time.Second, 3*r.SegmentDuration)
 		}
-		var tick int64
+		var tick, leftOut int64
 		for {
 			gotFrame := false
 			for !gotFrame {
@@ -299,7 +341,7 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 				case <-watchdog.C:
 					if stalled(len(enc.frames) > 0) {
 						child.forceClose()
-						if err := enc.recoverFromEncoderFailure(&child, tick); err != nil {
+						if err := enc.recoverFromEncoderFailure(&child, tick, true); err != nil {
 							enc.fail(err)
 							return
 						}
@@ -308,7 +350,7 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 					if enc.ctx.Err() != nil {
 						return
 					}
-					if err := enc.recoverFromEncoderFailure(&child, tick); err != nil {
+					if err := enc.recoverFromEncoderFailure(&child, tick, false); err != nil {
 						enc.fail(err)
 						return
 					}
@@ -316,7 +358,7 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 					if enc.ctx.Err() != nil {
 						return
 					}
-					if err := enc.recoverFromEncoderFailure(&child, tick); err != nil {
+					if err := enc.recoverFromEncoderFailure(&child, tick, false); err != nil {
 						enc.fail(err)
 						return
 					}
@@ -325,7 +367,8 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 				}
 			}
 
-			mediaTick := tick - enc.skipped
+			leftOut += f.LeftOut // waits for the next cut if a restart has moved them
+			mediaTick := tick - enc.skipped.Load()
 			absTick := baseStart + mediaTick
 			if mediaTick > 0 && absTick >= steady && (absTick-steady)%g == 0 {
 				seq := int64(len(startup)) + (absTick-steady)/g
@@ -341,13 +384,22 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 						seq = enc.index.nextSeq()
 						start, _ := continuousSegmentFrames(r.Source, r.SegmentDuration, r.LiveSource, seq)
 						mediaTick = start - baseStart
-						enc.skipped = tick - mediaTick
+						enc.skipped.Store(tick - mediaTick)
+					}
+					if leftOut > 0 {
+						seq += leftOut / g
+						enc.index.skipTo(seq)
+						start, _ := continuousSegmentFrames(r.Source, r.SegmentDuration, r.LiveSource, seq)
+						mediaTick = start - baseStart
+						tick += leftOut
+						leftOut = 0
+						enc.skipped.Store(tick - mediaTick)
 					}
 				}
 				if change := enc.retunes.take(); change != nil {
 					finish()
 					next, swapErr = enc.exchange(change, seq, tick, mediaTick)
-				} else if enc.wantBoundarySwap(child) {
+				} else if leftOut > 0 || enc.wantBoundarySwap(child) {
 					finish()
 					next, swapErr = enc.startGeneration(seq, tick, mediaTick)
 				} else {
@@ -363,7 +415,7 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 
 			for {
 				// Again after a restart: the replacement takes this picture.
-				enc.index.recordPolicy(tick-enc.skipped, f.PolicyTags)
+				enc.index.recordPolicy(tick-enc.skipped.Load(), f.PolicyTags)
 				localTick := tick - child.startTick
 				vch, ach := child.video, child.audio
 				// Ten input pictures/s under pressure; fps repeats after scale/format.
@@ -393,7 +445,7 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 					case <-watchdog.C:
 						if stalled(true) {
 							child.forceClose()
-							if err := enc.recoverFromEncoderFailure(&child, tick); err != nil {
+							if err := enc.recoverFromEncoderFailure(&child, tick, true); err != nil {
 								enc.fail(err)
 								return
 							}
@@ -404,7 +456,7 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 						if enc.ctx.Err() != nil {
 							return
 						}
-						if err := enc.recoverFromEncoderFailure(&child, tick); err != nil {
+						if err := enc.recoverFromEncoderFailure(&child, tick, false); err != nil {
 							enc.fail(err)
 							return
 						}
@@ -414,7 +466,7 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 						if enc.ctx.Err() != nil {
 							return
 						}
-						if err := enc.recoverFromEncoderFailure(&child, tick); err != nil {
+						if err := enc.recoverFromEncoderFailure(&child, tick, false); err != nil {
 							enc.fail(err)
 							return
 						}
@@ -481,6 +533,10 @@ func (m *Manager) continuousEncodeArgsAtFor(st *hardwareState, r EncoderRequest,
 		feat = st.feat
 	}
 	f := r.Source
+	halved := r.faster && f.FPSNum > 30*f.FPSDen
+	if halved {
+		f.FPSDen *= 2 // every second one: even motion at half the work
+	}
 	rate := fmt.Sprintf("%d/%d", f.FPSNum, f.FPSDen)
 	args := []string{"-hide_banner", "-loglevel", "warning", "-stats_period", "1", "-progress", "pipe:2", "-nostdin", "-y", "-filter_threads", "1"}
 	enc, _ := videoEncoder(r.Decision.VideoCodec, accel, feat)
@@ -512,6 +568,9 @@ func (m *Manager) continuousEncodeArgsAtFor(st *hardwareState, r EncoderRequest,
 	w, h := outputSize(f.Width, f.Height, r.Decision.MaxHeight)
 	needsScale := f.Width != w || f.Height != h
 	var vfParts []string
+	if halved {
+		vfParts = append(vfParts, "fps="+rate) // nothing below works on the others
+	}
 	if needsScale {
 		vfParts = append(vfParts, fmt.Sprintf("scale=%d:%d", w, h))
 	}
@@ -612,7 +671,7 @@ func (e *continuousEncoder) write(ctx context.Context, f RawFrame, copyFrame boo
 		return e.writeError()
 	}
 	defer func() { <-e.writeMu }()
-	if len(f.Video) != e.req.Source.Width*e.req.Source.Height*3/2 || len(f.PCM) != tickPCM(e.req.Source, e.tick) {
+	if len(f.Video) != e.req.Source.Width*e.req.Source.Height*3/2 || len(f.PCM) != tickPCM(e.req.Source, e.tick+f.LeftOut) {
 		return errors.New("transcode: raw tick size mismatch")
 	}
 	if e.ctx.Err() != nil {
@@ -640,7 +699,7 @@ func (e *continuousEncoder) write(ctx context.Context, f RawFrame, copyFrame boo
 			}
 			e.index.setStart(at)
 		}
-		e.tick++
+		e.tick += f.LeftOut + 1
 		return nil
 	}
 }

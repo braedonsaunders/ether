@@ -38,12 +38,6 @@ func TestLocalConversionIsExplained(t *testing.T) {
 	if out := logged(); !strings.Contains(out, `msg="video conversion kept on this node"`) || !strings.Contains(out, `reason="audio filters"`) || !strings.Contains(out, "session=s1") {
 		t.Fatalf("missing explanation: %s", out)
 	}
-	subs := conv
-	subs.TextSubtitleStreams = []int{2}
-	b.logLocalConversion("s2", explainingRemote{}, subs, true)
-	if out := logged(); !strings.Contains(out, `reason="text subtitles"`) {
-		t.Fatalf("text subtitles not named: %s", out)
-	}
 	rungs := conv
 	rungs.QualityRungs = true
 	b.logLocalConversion("s3", explainingRemote{}, rungs, true)

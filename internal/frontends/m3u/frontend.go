@@ -101,6 +101,9 @@ func (i *instance) Routes() []route.Route     { return i.router.Routes() }
 func (i *instance) guide(w http.ResponseWriter, r *http.Request) {
 	credential := r.PathValue("credential")
 	viewer, err := i.host.Identity.Resolve(r.Context(), credential)
+	if frontend.SignInUnanswered(w, err) {
+		return
+	}
 	if err != nil || viewer == nil {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return

@@ -40,13 +40,6 @@ func (x *fixture) found(t *testing.T, n int, keys ...string) map[string]core.Rel
 	}
 }
 
-func (x *fixture) exec(t *testing.T, query string, args ...any) {
-	t.Helper()
-	if _, err := x.s.db.ExecContext(t.Context(), query, args...); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func (x *fixture) count(t *testing.T, query string, args ...any) (n int) {
 	t.Helper()
 	if err := x.s.db.QueryRowContext(t.Context(), query, args...).Scan(&n); err != nil {
@@ -468,31 +461,40 @@ func (f pollFeeds) Recent(ctx context.Context, id string, offset, limit int) ([]
 	return f.fakeFeeds.Recent(ctx, id, offset, limit)
 }
 
-// While an upgrade has not built the tables no feed is polled and nothing is
-// pruned, and what feeds brought is not known, which is not the same as nothing.
-func TestFedRowsBeforeTheTables(t *testing.T) {
+// The indexes are built after the server listens, which can take an hour. Feeds are
+// polled meanwhile, but nothing is pruned, and what feeds brought is not known, which is
+// not the same as nothing. A torrent that only an old row calls private stays that,
+// though its feed lists it as public meanwhile.
+func TestFedRowsBeforeTheIndexes(t *testing.T) {
 	x := setup(t)
-	x.exec(t, `UPDATE schema_migrations SET component='pending' WHERE component=?`, FedRows)
+	t.Cleanup(core.ForgetPrivateHashes)
 	row := lantern("r", "Harbor.Lights.S01E01.1080p.WEB-DL-GRP")
-	x.brings(t, false, row)
-	x.s.d.Feeds = pollFeeds{x.f, func() { t.Error("a feed was polled") }}
-	if err := errors.Join(x.s.Cycle(t.Context()), x.s.prune(t.Context())); err != nil {
-		t.Fatal(err)
+	row.Private = true
+	x.exec(t, `UPDATE schema_migrations SET component='pending' WHERE component=? AND version=2`, FedRows)
+	x.brings(t, true, row)
+	x.asBefore(t)
+	core.ForgetPrivateHashes()
+	row.Private = false
+	x.brings(t, true, row)
+	polled := false
+	x.s.d.Feeds = pollFeeds{x.f, func() { polled = true }}
+	if err := errors.Join(x.s.Cycle(t.Context()), x.s.prune(t.Context())); err != nil || !polled {
+		t.Fatalf("polled %t, %v", polled, err)
 	}
 	if n := x.count(t, `SELECT COUNT(*) FROM availability_feed_items WHERE feed_keys=0`); n != 1 {
 		t.Errorf("%d rows", n)
 	}
-	x.unknown(t, "before the tables")
-	if err := x.s.notePrivate(t.Context(), []string{row.InfoHash}); !errors.Is(err, core.ErrSourceUnavailable) {
-		t.Errorf("a private hash that is not stored: %v", err)
-	}
+	x.unknown(t, "before the indexes")
 	x.exec(t, `UPDATE schema_migrations SET component=? WHERE component='pending'`, FedRows)
-	x.s.d.Feeds = x.f
 	if err := x.s.Cycle(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if got := x.found(t, 10, fedKeys("Harbor Lights")...); len(got) != 1 {
+	if got := x.found(t, 10, fedKeys("Harbor Lights")...); len(got) != 1 || !got["r"].Private {
 		t.Errorf("once they are there: %+v", got)
+	}
+	core.ForgetPrivateHashes()
+	if private, err := x.s.StoredPrivate(t.Context(), row.InfoHash); err != nil || !private {
+		t.Errorf("private %t, %v", private, err)
 	}
 }
 
@@ -746,7 +748,7 @@ func TestPruneLooksAgain(t *testing.T) {
 	x := setup(t)
 	old := x.now
 	x.brings(t, false, lantern("again", "Paper.Lanterns.S01E01-GRP"), lantern("fed", "Paper.Lanterns.S01E02-GRP"), lantern("gone", "Paper.Lanterns.S01E03-GRP"))
-	x.now = old.Add(time.Hour)
+	x.now = old.Add(seenAgainRest + time.Hour)
 	x.brings(t, false, lantern("again", "Paper.Lanterns.S01E01-GRP"))
 	x.now = old
 	x.brings(t, true, lantern("fed", "Paper.Lanterns.S01E02-GRP"))

@@ -51,12 +51,16 @@ func TestPluginIndexRetirementUpgradesSQLite(t *testing.T) {
 	if err := store.FinishOnlineUpgrade(ctx, upgraded); err != nil {
 		t.Fatal(err)
 	}
-	var indexes, receipts int
+	var kept, indexes, receipts int
 	if err := upgraded.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND name IN (
-		'plugin_items_track_order_desc','plugin_items_level_track_order_desc','plugin_items_children_track_order_desc',
-		'plugin_items_search_title','plugin_items_level_title_desc','plugin_items_union_popularity_desc'
+		'plugin_items_level_title_desc','plugin_items_union_popularity_desc'
 	)`).Scan(&indexes); err != nil || indexes != 0 {
 		t.Fatalf("old plugin indexes remaining = %d, error = %v", indexes, err)
+	}
+	if err := upgraded.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type='index' AND name IN (
+		'plugin_items_track_order_desc','plugin_items_level_track_order_desc','plugin_items_children_track_order_desc','plugin_items_search_title'
+	)`).Scan(&kept); err != nil || kept != 4 {
+		t.Fatalf("%d of the four indexes from v0.4.1 are there, error = %v", kept, err)
 	}
 	if err := upgraded.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE (component='pluginitems' AND version IN (1,58,?,?))
 		OR (component IN ('plugin_library_browse_order',?) AND version IN (2,3))`,

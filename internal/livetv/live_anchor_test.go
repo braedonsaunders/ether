@@ -83,7 +83,7 @@ func TestLiveAnchorMatchesPublishedWindow(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			body, snapshot := tl.renderSnapshot(func(n int64, _ string) string { return fmt.Sprintf("%d.ts", n) }, func(s string) string { return s }, true)
+			body, snapshot := tl.renderSnapshot(func(n int64, _ string) string { return fmt.Sprintf("%d.ts", n) }, func(s string) string { return s }, core.ClientCaps{Protocol: "vela"}, 0)
 			_, segments := parseOwned(t, body)
 			check(plan, snapshot, segments, starts)
 		}

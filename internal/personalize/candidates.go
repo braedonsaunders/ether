@@ -39,6 +39,8 @@ type candRow struct {
 	// keepOrder rows have a meaningful order (franchise release order,
 	// recency) that ranking must not change.
 	keepOrder bool
+	// additions: a Recently Added row that the page trims in the end (curateFeed).
+	additions bool
 	// scale multiplies the row's predicted engagement (seed recency for
 	// Because-you-watched rows).
 	scale float64
@@ -175,6 +177,8 @@ type builder struct {
 	statuses map[core.RatingKey]core.WatchStatus
 	memo     map[string][]core.Title
 	fl       *floors
+	// lightFloors reads the samples for fl without the facts of a card.
+	lightFloors bool
 	// hydrateLeft is the remaining catalogue detail fetches of this build.
 	hydrateLeft int
 	// stored: this build reads what Ether has and waits for nothing else
@@ -329,6 +333,9 @@ func (b *builder) browse(q core.BrowseQuery) []core.Title {
 		n := min(len(pool), q.Limit)
 		return pool[:n:n]
 	}
+	if b.media != "" && q.Filter.Type != b.media {
+		return nil
+	}
 	return b.memoized(fmt.Sprintf("browse:%+v", q), func(ctx context.Context) ([]core.Title, error) {
 		key := b.sharedBrowseKey(q)
 		epoch, ok := b.policyEpoch()
@@ -338,7 +345,13 @@ func (b *builder) browse(q core.BrowseQuery) []core.Title {
 				return items, nil
 			}
 		}
-		page, err := b.catalogue().Browse(ctx, q)
+		var page core.Page
+		var err error
+		if b.library != 0 {
+			page, err = b.e.opts.BrowsePageLibrary(ctx, b.library, q)
+		} else {
+			page, err = b.catalogue().Browse(ctx, q)
+		}
 		if err == nil && key != "" && ok {
 			b.e.sharedBrowsePut(key, epoch, now, page.Items)
 		}

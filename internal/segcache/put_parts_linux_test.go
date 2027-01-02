@@ -20,8 +20,8 @@ import (
 func TestPutPartsFailedWriteKeepsOldRecord(t *testing.T) {
 	signal.Ignore(syscall.SIGXFSZ)
 	defer signal.Reset(syscall.SIGXFSZ)
-	shared, peer := openSharedT(t, t.TempDir(), 16<<20, "node-a")
-	local := openT(t, t.TempDir(), 16<<20)
+	shared, peer := openSharedT(t, t.TempDir(), 256<<20, "node-a")
+	local := openT(t, t.TempDir(), 256<<20)
 	old := []byte("old record")
 	for _, c := range []*Cache{local, shared} {
 		c.SetFilePool(&fixedFilePool{})
@@ -34,13 +34,14 @@ func TestPutPartsFailedWriteKeepsOldRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	limit := saved
-	limit.Cur = 2 << 20
+	limit.Cur = 64 << 20 // that log has had 16 MiB
 	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
 		t.Skipf("cannot lower the file-size limit: %v", err)
 	}
+	large := make([]byte, 65<<20)
 	errs := map[string]error{}
 	for name, c := range map[string]*Cache{"local": local, "shared": shared} {
-		errs[name] = c.PutParts("film", 1, []byte("head"), bytes.Repeat([]byte("Z"), 4<<20))
+		errs[name] = c.PutParts("film", 1, []byte("head"), large)
 	}
 	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &saved); err != nil {
 		t.Fatal(err)

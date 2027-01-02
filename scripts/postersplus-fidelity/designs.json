@@ -1,0 +1,257 @@
+[
+ {
+  "id": "wide-evidence-andor",
+  "title": "andor",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3"
+ },
+ {
+  "id": "wide-evidence-dune",
+  "title": "dune",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3"
+ },
+ {
+  "id": "wide-evidence-br",
+  "title": "br",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3"
+ },
+ {
+  "id": "wide-default",
+  "title": "andor",
+  "query": "shape=landscape"
+ },
+ {
+  "id": "wide-default-dune",
+  "title": "dune",
+  "query": "shape=landscape"
+ },
+ {
+  "id": "wide-default-br",
+  "title": "br",
+  "query": "shape=landscape"
+ },
+ {
+  "id": "wide-badge-top-right",
+  "title": "andor",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&bp=top_right"
+ },
+ {
+  "id": "wide-badge-bottom-left",
+  "title": "dune",
+  "query": "shape=landscape&_vpcb=0&bp=bottom_left"
+ },
+ {
+  "id": "wide-badge-bottom-right",
+  "title": "andor",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&bp=bottom_right"
+ },
+ {
+  "id": "wide-badge-by-logo",
+  "title": "br",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&bp=logo"
+ },
+ {
+  "id": "wide-logo-center",
+  "title": "br",
+  "query": "shape=landscape&_vpcb=0&_lp=center"
+ },
+ {
+  "id": "wide-logo-right",
+  "title": "andor",
+  "query": "shape=landscape&_vpcb=0&_lp=right"
+ },
+ {
+  "id": "wide-logo-top-left",
+  "title": "dune",
+  "query": "shape=landscape&_lp=top_left"
+ },
+ {
+  "id": "wide-logo-top-right",
+  "title": "br",
+  "query": "shape=landscape&_vpcb=0&_lp=top_right"
+ },
+ {
+  "id": "wide-logo-top-center",
+  "title": "andor",
+  "query": "shape=landscape&_vpcb=0&_lp=top_center"
+ },
+ {
+  "id": "wide-badge-black",
+  "title": "andor",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&_bst=black"
+ },
+ {
+  "id": "wide-badge-silver",
+  "title": "br",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&_bst=silver"
+ },
+ {
+  "id": "wide-badge-gold-chip",
+  "title": "dune",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&_bst=gold&_bsh=chip"
+ },
+ {
+  "id": "wide-badge-chip",
+  "title": "andor",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&_bsh=chip"
+ },
+ {
+  "id": "wide-big-text",
+  "title": "dune",
+  "query": "shape=landscape&_vpcb=0&_is=1.4&_bs=1.4"
+ },
+ {
+  "id": "wide-badge-shaped",
+  "title": "andor",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&_bw=1.5&_bh=1.3&_bf=0.8&_bx=0.05&_by=0.05&_bgop=0.6"
+ },
+ {
+  "id": "wide-score",
+  "title": "andor-scored",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3"
+ },
+ {
+  "id": "wide-score-star",
+  "title": "br-scored",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&_sep=pip&_rs=pip_star&_soo10=1"
+ },
+ {
+  "id": "wide-order",
+  "title": "br-scored",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&_mo=year,rating,genre"
+ },
+ {
+  "id": "wide-shades",
+  "title": "andor",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&_bgr=low&_tg=high"
+ },
+ {
+  "id": "wide-shades-black-top",
+  "title": "dune",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&_bgr=medium&_tg=medium&_vpct=0"
+ },
+ {
+  "id": "wide-info-top-right",
+  "title": "br",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&_ip=top_right"
+ },
+ {
+  "id": "wide-info-center",
+  "title": "dune",
+  "query": "shape=landscape&_vpcb=0&_ic=1"
+ },
+ {
+  "id": "wide-font",
+  "title": "andor",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&lf=montserrat"
+ },
+ {
+  "id": "wide-no-badge",
+  "title": "dune",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&_sm=hidden"
+ },
+ {
+  "id": "wide-year-only",
+  "title": "br",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&_hg=1"
+ },
+ {
+  "id": "wide-no-logo",
+  "title": "andor-nologo",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3"
+ },
+ {
+  "id": "wide-no-logo-long",
+  "title": "long",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3"
+ },
+ {
+  "id": "wide-rating-bar",
+  "title": "andor-scored",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&_rmo=rating_bar"
+ },
+ {
+  "id": "wide-bar",
+  "title": "andor-scored",
+  "query": "shape=landscape&_vpcb=0&_ls=1.3&_rmo=bar"
+ },
+ {
+  "id": "tall-evidence",
+  "title": "andor",
+  "query": "rdm=0&sm=hidden&bdm=0&lba=1&lbr=.056&tg=off"
+ },
+ {
+  "id": "tall-logo-middle",
+  "title": "andor",
+  "query": "rdm=0&sm=hidden&bdm=0"
+ },
+ {
+  "id": "tall-default",
+  "title": "andor-scored",
+  "query": ""
+ },
+ {
+  "id": "tall-minimalist",
+  "title": "br-scored",
+  "query": "rdm=3&sm=notch&bdm=0"
+ },
+ {
+  "id": "tall-minimalist-bullet",
+  "title": "dune-scored",
+  "query": "rdm=3&mam=2&ms=bullet&mrs=star&sm=hidden&bdm=0"
+ },
+ {
+  "id": "tall-clean",
+  "title": "andor-scored",
+  "query": "rdm=2&sm=notch&sbs=gold&bdm=0"
+ },
+ {
+  "id": "tall-bar",
+  "title": "br-scored",
+  "query": "rdm=4&sm=notch&bdm=0"
+ },
+ {
+  "id": "tall-bar-gold",
+  "title": "dune-scored",
+  "query": "rdm=4&bs=gold&sm=notch&sbs=black&bdm=0"
+ },
+ {
+  "id": "tall-tinted",
+  "title": "andor-scored",
+  "query": "rdm=3&mam=2&sm=notch&bdm=0&vpcb=1&vpct=1"
+ },
+ {
+  "id": "tall-sash-poster",
+  "title": "dune-scored",
+  "query": "rdm=1&spc=1&bdm=0"
+ },
+ {
+  "id": "tall-sash-left",
+  "title": "br-scored",
+  "query": "rdm=1&ss=left&bdm=0&abst=edge"
+ },
+ {
+  "id": "tall-chip-left",
+  "title": "andor-scored",
+  "query": "rdm=3&mam=2&sm=notch&sbpo=left&bdm=0"
+ },
+ {
+  "id": "tall-logo-shadow",
+  "title": "br-scored",
+  "query": "rdm=3&sm=hidden&bdm=0&lsh=strong&lba=1&lbr=.12&mc=1"
+ },
+ {
+  "id": "tall-no-logo",
+  "title": "andor-nologo",
+  "query": "rdm=3&sm=hidden&bdm=0"
+ },
+ {
+  "id": "tall-no-logo-long",
+  "title": "long",
+  "query": "rdm=3&sm=hidden&bdm=0"
+ },
+ {
+  "id": "tall-soft-shade",
+  "title": "dune-scored",
+  "query": "rdm=3&sm=hidden&bdm=0&bgr=low&tg=off&lf=oswald"
+ }
+]

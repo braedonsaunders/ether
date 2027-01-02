@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -55,6 +56,10 @@ func (c *Catalog) seekEpisodeOrder(ctx context.Context, q core.BrowseQuery, spec
 	if err != nil {
 		return nil, err
 	}
+	if q.Sort == core.SortContentRating && len(q.SortTerms) == 0 && store.DialectOf(c.db) == store.Postgres {
+		// Whether there is a rating is a bool there, and numbers bind as numbers.
+		values[0] = fmt.Sprint(values[0] == any(int64(1)) || values[0] == any(true))
+	}
 
 	if q.Sort == core.SortReleased && len(q.SortTerms) == 0 {
 		index = episodeParentOrderIndex(q.Filter, "catalog_titles_episode_date_desc")
@@ -62,6 +67,14 @@ func (c *Catalog) seekEpisodeOrder(ctx context.Context, q core.BrowseQuery, spec
 		if !q.Desc {
 			order = columns[0] + " ASC, e.key DESC"
 		}
+	}
+
+	if q.Sort == core.SortContentRating && len(q.SortTerms) == 0 {
+		rank, ok := values[len(values)-1].(int64)
+		if !ok || !c.readsInOrder(index) {
+			return nil, core.ErrSeekUnavailable
+		}
+		return c.pageOfRatings(ctx, "e", index, q.Desc, where, args, &ratedTitle{rank, after}, 0, limit)
 	}
 
 	var ranges []consoleSeekRange
@@ -72,6 +85,12 @@ func (c *Catalog) seekEpisodeOrder(ctx context.Context, q core.BrowseQuery, spec
 	} else {
 		ranges = browseSeekRanges(columns, specs, values, "e.key", false, after)
 		slices.Reverse(ranges)
+		if manyWithout(q) {
+			ranges = ranges[:1]
+			for _, below := range belowValue(q, columns[0], values[0]) {
+				ranges = append(ranges, consoleSeekRange{below.pred, below.args})
+			}
+		}
 	}
 	return c.readEpisodeSeekRanges(ctx, "catalog_titles e"+c.indexedBy(index), where, args, order, ranges, limit, false)
 }
@@ -81,19 +100,30 @@ func (c *Catalog) readEpisodeSeekRanges(ctx context.Context, from, where string,
 	return c.readEpisodeRanges(ctx, from, where, args, order, ranges, 0, limit, history)
 }
 
+// beginInIndexOrder begins a read of PostgreSQL that takes the order from an index
+// wherever one has it. It expects few matches from a viewer's rules, and would rather
+// find and sort them all.
+func (c *Catalog) beginInIndexOrder(ctx context.Context) (*sql.Tx, error) {
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, "SET LOCAL enable_sort = off"); err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	return tx, nil
+}
+
 func (c *Catalog) readEpisodeRanges(ctx context.Context, from, where string, args []any, order string, ranges []consoleSeekRange, offset, limit int, history bool) ([]core.Title, error) {
 	query := c.db.QueryContext
 	var tx *sql.Tx
 	if store.DialectOf(c.db) == store.Postgres {
 		var err error
-		tx, err = c.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
-		if err != nil {
+		if tx, err = c.beginInIndexOrder(ctx); err != nil {
 			return nil, err
 		}
 		defer tx.Rollback()
-		if _, err := tx.ExecContext(ctx, "SET LOCAL enable_sort = off"); err != nil {
-			return nil, err
-		}
 		query = tx.QueryContext
 	}
 	keys := make([]core.RatingKey, 0, limit)
@@ -103,13 +133,12 @@ func (c *Catalog) readEpisodeRanges(ctx context.Context, from, where string, arg
 		columns += ", w.last_viewed_at"
 		viewed = make(map[core.RatingKey]int64, limit)
 	}
-	for _, span := range ranges {
+	for i, span := range ranges {
 		a := append(append([]any{}, args...), span.args...)
 		statement := "SELECT " + columns + " FROM " + from + " WHERE " + where + span.predicate + " ORDER BY " + order + " LIMIT ?"
 		a = append(a, limit-len(keys))
 		if offset != 0 {
-			// Absolute offsets use a single ordered range. Contiguous
-			// pages pass zero and seek inside the individual spans.
+			// Contiguous pages pass zero and seek inside the individual spans.
 			statement += " OFFSET ?"
 			a = append(a, offset)
 		}
@@ -138,8 +167,26 @@ func (c *Catalog) readEpisodeRanges(ctx context.Context, from, where string, arg
 		if err != nil {
 			return nil, err
 		}
-		if len(keys) == limit {
+		if len(keys) == limit || i == len(ranges)-1 {
 			break
+		}
+		if offset != 0 && len(keys) == 0 {
+			// The page can begin in a later span: go on after what this one holds.
+			var held int
+			counted := append(append([]any{}, args...), span.args...)
+			rows, err := query(ctx, "SELECT COUNT(*) FROM "+from+" WHERE "+where+span.predicate, counted...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				err = rows.Scan(&held)
+			}
+			if err = errors.Join(err, rows.Err(), rows.Close()); err != nil {
+				return nil, err
+			}
+			offset -= held
+		} else {
+			offset = 0
 		}
 	}
 	if tx != nil {

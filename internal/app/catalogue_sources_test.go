@@ -1,8 +1,10 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -79,6 +81,15 @@ func TestCatalogueSourcesMultiKindContentIntegrationPerKindCountsAndLibraries(t 
 						"sync": map[string]any{"mode": "push"},
 					},
 					{
+						"key":     "zines",
+						"label":   "Zines",
+						"media":   "book",
+						"library": map[string]any{"name": "Zines", "catalogueField": "origin"},
+						"fields":  []map[string]any{{"key": "origin", "label": "Origin", "type": "string", "indexed": true}},
+						"levels":  []map[string]any{{"key": "zine", "label": "Zine", "launchable": true}},
+						"sync":    map[string]any{"mode": "push"},
+					},
+					{
 						"key":     "audiobooks",
 						"label":   "Audiobooks",
 						"media":   "audiobook",
@@ -86,6 +97,8 @@ func TestCatalogueSourcesMultiKindContentIntegrationPerKindCountsAndLibraries(t 
 						"levels":  []map[string]any{{"key": "audiobook", "label": "Audiobook", "playable": true}},
 						"sync":    map[string]any{"mode": "push"},
 					},
+					// No library: only a cache for the plugin's own files.
+					{"key": "scratch", "label": "Scratch", "levels": []map[string]any{{"key": "file", "label": "File", "playable": true}}},
 				},
 				"integrations": []map[string]any{
 					{
@@ -93,7 +106,7 @@ func TestCatalogueSourcesMultiKindContentIntegrationPerKindCountsAndLibraries(t 
 						"role":           "catalog",
 						"label":          "Shelf Server",
 						"description":    "Sync comics and audiobooks from your Shelf server.",
-						"mediaKinds":     []string{"comics", "audiobooks"},
+						"mediaKinds":     []string{"comics", "zines", "audiobooks"},
 						"defaultEnabled": true,
 					},
 				},
@@ -131,7 +144,7 @@ func TestCatalogueSourcesMultiKindContentIntegrationPerKindCountsAndLibraries(t 
 	if _, err := a.pluginsRT.pluginitems.UpsertKind(ctx, rec.ID, comicsLib.ID, kinds[0], false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.pluginsRT.pluginitems.UpsertKind(ctx, rec.ID, audioLib.ID, kinds[1], false); err != nil {
+	if _, err := a.pluginsRT.pluginitems.UpsertKind(ctx, rec.ID, audioLib.ID, kinds[2], false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -160,6 +173,9 @@ func TestCatalogueSourcesMultiKindContentIntegrationPerKindCountsAndLibraries(t 
 	// Before any items are synced, per-kind integration entries must not report a
 	// premature 0 count, while still attaching their non-selectable plugin libraries.
 	before := fetchSources()
+	if _, ok := before["plugin:"+rec.ID+":scratch"]; ok {
+		t.Error("a kind that only has a cache is listed as a catalogue")
+	}
 	comicsID := core.PluginCatalogueSourceID(rec.ID, "comics", "shelf")
 	audioID := core.PluginCatalogueSourceID(rec.ID, "audiobooks", "shelf")
 	if got := before[comicsID]; got.ItemCount != nil {
@@ -195,5 +211,30 @@ func TestCatalogueSourcesMultiKindContentIntegrationPerKindCountsAndLibraries(t 
 	}
 	if got := after[audioID]; got.ItemCount == nil || *got.ItemCount != 2 {
 		t.Fatalf("audiobooks entry ItemCount=%v, want 2 audiobooks", got.ItemCount)
+	}
+
+	// The whole kind stands alone, also where the library has it already from before the
+	// plugin named its catalogues.
+	zines, err := a.libraries.UpsertPluginLibrary(ctx, rec.ID, "zines", libraries.PluginLibraryDecl{Name: "Zines"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole, named := "plugin:"+rec.ID+":zines", core.PluginCatalogueSourceID(rec.ID, "zines", "shelf")
+	if err := a.libraries.SetSources(ctx, zines.ID, []string{whole}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		sources []string
+		want    int
+	}{{[]string{whole, named}, http.StatusBadRequest}, {[]string{named}, http.StatusOK}} {
+		body, err := json.Marshal(map[string][]string{"sources": tc.sources})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		c.handler().ServeHTTP(w, httptest.NewRequest(http.MethodPatch, fmt.Sprintf("/%d", zines.ID), bytes.NewReader(body)))
+		if w.Code != tc.want {
+			t.Errorf("%v = %d %s, want %d", tc.sources, w.Code, w.Body, tc.want)
+		}
 	}
 }

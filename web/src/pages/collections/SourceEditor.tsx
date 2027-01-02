@@ -584,6 +584,8 @@ function HandPicked({
           setKnown((k) => ({ ...k, [id]: title }));
           onChange([...keys, id]);
         }}
+        removeButton
+        onRemove={(title) => onChange(keys.filter((k) => k !== title.key && k !== title.itemRef))}
       />
       {keys.length === 0 ? (
         <p className="text-xs text-fg-muted">{t("No titles yet. Search above to add some.")}</p>

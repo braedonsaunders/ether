@@ -39,8 +39,8 @@ type cachedBody struct {
 	// kept under the home-work epoch check in checks and sent as no-store.
 	partial bool
 
-	// warm is the play warm-up the handler started for this page; a cached
-	// copy starts it again (zero Item when the handler did not).
+	// warm is the title page this is, with the play warm-up its handler
+	// started; a cached copy repeats both (zero item for other pages).
 	warm detailWarm
 }
 
@@ -48,9 +48,11 @@ type cachedBody struct {
 // version's item read, that version's source check (version is its handle,
 // release what the handle resolved to).
 type detailWarm struct {
-	item    frontend.RatingKey
-	version string
-	release string
+	item     frontend.RatingKey
+	version  string
+	release  string
+	played   bool // watched to the end
+	pageOnly bool // a page without a warm-up, such as a season's
 }
 
 type changingVersionMenuKey struct{}
@@ -67,9 +69,9 @@ func noteChangingVersionMenu(r *http.Request) {
 // an item's play warm-up, so the cached page can repeat it.
 type detailWarmKey struct{}
 
-// noteDetailWarm records that the page being rendered warmed key.
-func noteDetailWarm(r *http.Request, key frontend.RatingKey) {
-	noteWarm(r, detailWarm{item: key})
+// noteDetailPage records that the page being rendered is key's own.
+func noteDetailPage(r *http.Request, key frontend.RatingKey) {
+	noteWarm(r, detailWarm{item: key, pageOnly: true})
 }
 
 // noteVersionWarm records that the version item page being rendered started
@@ -235,7 +237,7 @@ func cacheableBrowse(r *http.Request) bool {
 			return false
 		}
 	}
-	if playlistBrowse(r) {
+	if uncachedItemBrowse(r) {
 		return false
 	}
 	if strings.HasSuffix(p, "/NextUp") && (frontend.MixedNextUp(r) || firstQuery(r, "fromItemId") != "") {
@@ -244,9 +246,9 @@ func cacheableBrowse(r *http.Request) bool {
 	if strings.Contains(p, "/Images/") || strings.Contains(p, "/Playback") || strings.Contains(p, "/Download") || strings.Contains(p, "/File") || strings.Contains(p, "/Subtitles/") || strings.Contains(p, "/Videos/") {
 		return false
 	}
-	// User views and their synthetic children share a short-lived Home
-	// snapshot. Never retain their bodies beyond the shelf snapshot.
-	if strings.HasSuffix(p, "/Views") || strings.HasSuffix(p, "/UserViews") || personalParent(r) {
+	// Views, bare Items and their children expire with the Home snapshot.
+	if strings.HasSuffix(strings.TrimRight(p, "/"), "/Items") && folderQuery(r) ||
+		strings.HasSuffix(p, "/Views") || strings.HasSuffix(p, "/UserViews") || personalParent(r) {
 		return false
 	}
 	// Search responses can reflect superseded search-as-you-type waits or
@@ -258,29 +260,31 @@ func cacheableBrowse(r *http.Request) bool {
 	return strings.Contains(p, "/Items") || strings.HasSuffix(p, "/NextUp")
 }
 
-// Playlist reads must reflect edits made through any frontend.
-func playlistBrowse(r *http.Request) bool {
+// uncachedItemBrowse reports reads the cache key cannot follow. Playlists
+// must reflect edits made through any frontend, and upcoming events follow
+// their plugin's schedule and viewer grants.
+func uncachedItemBrowse(r *http.Request) bool {
 	if strings.HasPrefix(r.URL.Path, "/Playlists/") || requestedSpecialItems(r) == specialPlaylists {
 		return true
 	}
-	isPlaylist := func(id string) bool {
+	uncached := func(id string) bool {
 		key, err := ids.ParseRatingKeyGUID(strings.TrimSpace(id))
-		return err == nil && key.Kind() == frontend.KindPlaylist
+		return err == nil && (key.Kind() == frontend.KindPlaylist || key.IsEventKey())
 	}
 	if _, tail, ok := strings.Cut(r.URL.Path, "/Items/"); ok {
 		item, _, _ := strings.Cut(tail, "/")
-		if isPlaylist(item) {
+		if uncached(item) {
 			return true
 		}
 	}
 	for _, parent := range libraryParents(r) {
-		if isPlaylist(parent) {
+		if uncached(parent) {
 			return true
 		}
 	}
 	for _, value := range route.Query(r.URL.Query(), "Ids") {
 		for _, id := range strings.Split(value, ",") {
-			if isPlaylist(id) {
+			if uncached(id) {
 				return true
 			}
 		}
@@ -308,7 +312,7 @@ func browseCacheKey(f frontend.PageFreshness, r *http.Request) string {
 		r.Header.Get("X-Emby-Device-Name"),
 		r.Header.Get("User-Agent"),
 	}, "\n")))
-	return fmt.Sprintf("%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%s|%s|%s", f.Catalog, f.Config, f.Watch, f.Favorite, f.Hidden, f.Listed, f.Images, f.Grants, f.Accounts, f.Safety, f.Libraries, f.KindSync, f.Layout, f.Availability, r.URL.RequestURI(), hex.EncodeToString(sum[:8]), device(r).Language)
+	return fmt.Sprintf("%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%s|%s|%s", f.Catalog, f.Config, f.Watch, f.Favorite, f.Hidden, f.Listed, f.Images, f.Grants, f.Accounts, f.Safety, f.Libraries, f.KindSync, f.Layout, f.Availability, f.StepAside, r.URL.RequestURI(), hex.EncodeToString(sum[:8]), device(r).Language)
 }
 
 type bodyCapture struct {

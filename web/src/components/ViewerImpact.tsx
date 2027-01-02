@@ -35,33 +35,27 @@ export function ViewerImpact({
   const others = Math.max(0, active - streams.length);
   return (
     <fieldset className="space-y-3">
-      <legend className="mb-2 text-sm font-medium text-fg">
-        {tn(active, "{count} stream is playing", "{count} streams are playing")}
-      </legend>
-      {streams.length ? (
-        <ul className="divide-y divide-border-subtle overflow-hidden rounded-lg border border-border">
-          {streams.map((s) => (
-            <li key={s.id || s.key + s.user} className="flex items-center gap-3 px-3 py-2">
-              <Avatar name={s.user} size={28} />
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-medium text-fg">{s.title}</p>
-                <p className="truncate text-xs text-fg-muted">
-                  {t("{viewer} on {device}", { viewer: s.user, device: s.device })}
-                </p>
-              </div>
-            </li>
-          ))}
-          {others > 0 ? (
-            <li className="px-3 py-2 text-xs text-fg-muted">
-              {tn(
-                others,
-                "and {count} more stream (transcoding or live TV)",
-                "and {count} more streams (transcoding or live TV)",
-              )}
-            </li>
-          ) : null}
-        </ul>
-      ) : null}
+      <legend className="mb-2 text-sm font-medium text-fg">{t("In use right now")}</legend>
+      <ul className="divide-y divide-border-subtle overflow-hidden rounded-lg border border-border">
+        {streams.map((s) => (
+          <li key={s.id || s.key + s.user} className="flex items-center gap-3 px-3 py-2">
+            <Avatar name={s.user} size={28} />
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-sm font-medium text-fg">{s.title}</p>
+              <p className="truncate text-xs text-fg-muted">
+                {t("{viewer} on {device}", { viewer: s.user, device: s.device })}
+              </p>
+            </div>
+          </li>
+        ))}
+        {others > 0 ? (
+          <li className="px-3 py-2 text-xs text-fg-muted">
+            {t("Recordings (running or about to start) and work for other servers: {count}", {
+              count: others,
+            })}
+          </li>
+        ) : null}
+      </ul>
       <div
         role="radiogroup"
         aria-label={t("When to restart")}

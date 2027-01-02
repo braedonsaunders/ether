@@ -510,7 +510,7 @@ func TestAbandonedSQLiteWriterKeepsTurnUntilNativeClose(t *testing.T) {
 	inner := heldCloseSQLiteConn{entered: make(chan struct{}), release: make(chan struct{}), done: make(chan struct{})}
 	conn := &sqliteConn{inner: inner, gate: gate, backgroundRetire: true}
 	conn.discarded.Store(true)
-	pool := &sqliteConns{gate: gate, live: 1}
+	pool := &sqliteConns{gate: gate, live: 1, mu: new(sync.Mutex)}
 	checkout := &stmtConn{sqliteConn: conn, pool: pool, inTx: true, txOpen: true, txGate: gate}
 	closed := make(chan error, 1)
 	go func() { closed <- checkout.Close() }()

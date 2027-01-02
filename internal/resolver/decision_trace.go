@@ -275,8 +275,6 @@ func summarizeDiscovery(discovery []DiscoveryTrace) []string {
 func rejectionBucket(c CandidateTrace) string {
 	r := strings.ToLower(c.Reason)
 	switch {
-	case c.Reason == ReasonSetAsideSlow:
-		return "delivery"
 	case strings.Contains(r, "marked bad"),
 		strings.Contains(r, "excluded"),
 		strings.Contains(r, "release rejected for this title"),

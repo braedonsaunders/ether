@@ -13,19 +13,31 @@ func (r *Runtime) fullServerSupportsRequest(q core.HLSRequest) bool {
 	return q.Decision.Kind == core.DecisionTranscode && q.Decision.EncodesVideo(q.Info)
 }
 
-// fullServerAllowsOffload reports whether a full-server node should offload q
-// to a remote peer. An accepting full-server node with free local hardware
-// capacity serves its own viewers locally without a network hop, overflowing
-// to another accepting peer only when local capacity is busy.
-func (r *Runtime) fullServerAllowsOffload(q core.HLSRequest) bool {
+// stays returns why q may not go to another server, or nil. A server whose card
+// has room converts its own viewers' films without a network hop. While it
+// converts something, it gives the next one to a server that converts fewer.
+func (r *Runtime) stays(q core.HLSRequest) error {
 	if !r.o.FullServerOffload {
-		return true
+		return nil
 	}
 	if !r.fullServerSupportsRequest(q) {
-		return false
+		return ErrNoEligibleTarget
 	}
-	if r.o.LocalAccepting != nil && r.o.LocalAccepting() && (r.o.LocalBusy == nil || !r.o.LocalBusy()) {
-		return false
+	if converting, room := r.ownCard(q); room && converting == 0 {
+		return ErrKeptHere
 	}
-	return true
+	return nil
+}
+
+// ownCard reports how many videos this server converts for plays other than
+// q's, and whether its card has room for another. A server that shares no card
+// has no room.
+func (r *Runtime) ownCard(q core.HLSRequest) (converting int, room bool) {
+	if !r.o.FullServerOffload || r.o.LocalAccepting == nil || !r.o.LocalAccepting() || r.o.LocalBusy != nil && r.o.LocalBusy() {
+		return 0, false
+	}
+	if r.o.LocalConverting != nil {
+		converting = r.o.LocalConverting(q.SessionID, q.ActivitySourceID)
+	}
+	return converting, true
 }

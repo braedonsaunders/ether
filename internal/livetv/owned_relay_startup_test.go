@@ -77,6 +77,22 @@ func TestHLSCopyReservesProviderCadenceBeforeFirstPlaylist(t *testing.T) {
 	}
 }
 
+// A 4.044 s piece under a fixed target of 4 is one a player takes: lengths are
+// rounded to whole seconds. Holding it back made the picture stand still.
+func TestHLSCopyTakesACutThatRoundsToItsTarget(t *testing.T) {
+	tl := newOwnedTimeline("hls-copy", slog.New(slog.DiscardHandler), func() time.Time { return time.Unix(1_000_000, 0) }, 0, nil)
+	tl.expectStart(1, 2*time.Second)
+	tl.ingest(&ownedSegment{dur: 4 * time.Second, ext: "m4s"})
+	if got := tl.targetDuration(); got != 4*time.Second {
+		t.Fatalf("target = %v, want 4s", got)
+	}
+	for cut, want := range map[time.Duration]bool{4044 * time.Millisecond: true, 4499 * time.Millisecond: true, 4500 * time.Millisecond: false} {
+		if _, fits := tl.fitRelayCut(cut, 0); fits != want {
+			t.Errorf("%v fits = %t, want %t", cut, fits, want)
+		}
+	}
+}
+
 type hangingRelay struct {
 	startingLiveRelay
 	closing, letGo, closed chan struct{}
@@ -162,7 +178,7 @@ func TestVelaRelayCopyFallbackKeepsPlaylistMovingAfterFirstCut(t *testing.T) {
 		t.Fatal("the replacement's first cut did not publish with its own init section")
 	}
 
-	deadline := 5 * cut / 4
+	deadline := lateSegmentTargets * cut
 	clock = clock.Add(deadline - time.Millisecond)
 	tl.tickLocked(clock)
 	if tl.nextSeq != 3 {
@@ -211,6 +227,80 @@ func TestVelaRelayWaitsForOpeningMedia(t *testing.T) {
 			p.tl.ingest(&ownedSegment{dur: 2 * time.Second, ext: "m4s", data: []byte("normal")})
 			if !p.tl.started() {
 				t.Fatal("did not publish once a normal cut arrived")
+			}
+		})
+	}
+}
+
+// A player with one segment of 4 s in hand asks again when it has played it. The
+// first start of a channel therefore waits for the second one, as later starts do.
+func TestAFirstStartWaitsForTheSecondLongSegment(t *testing.T) {
+	for name, tc := range map[string]struct {
+		caps   core.ClientCaps
+		piece  time.Duration
+		pieces int
+	}{
+		"2 s":                 {piece: 2 * time.Second, pieces: 1},
+		"3 s":                 {piece: 3 * time.Second, pieces: 1},
+		"4 s":                 {piece: 4 * time.Second, pieces: 2},
+		"5 s":                 {piece: 5 * time.Second, pieces: 2},
+		"8 s":                 {piece: 8 * time.Second, pieces: 1}, // the next one comes after the wait
+		"4 s, Apple":          {piece: 4 * time.Second, pieces: 1, caps: core.ClientCaps{Platform: "tvOS"}},
+		"4 s, Chrome's own":   {piece: 4 * time.Second, pieces: 1, caps: core.ClientCaps{Platform: "web", NativeBrowserLiveHLS: true}},
+		"2 s, Vela, Safari":   {piece: 2 * time.Second, pieces: 1, caps: core.ClientCaps{Platform: "web", AppleBrowserHLS: true}},
+		"4 s, Vela, Safari":   {piece: 4 * time.Second, pieces: 1, caps: core.ClientCaps{Platform: "web", AppleBrowserHLS: true}},
+		"4 s, Vela's web":     {piece: 4 * time.Second, pieces: 1, caps: core.ClientCaps{Platform: "web"}},
+		"4 s, Vela, Android":  {piece: 4 * time.Second, pieces: 2, caps: core.ClientCaps{Platform: "android"}},
+		"4 s, Plex's own web": {piece: 4 * time.Second, pieces: 1, caps: core.ClientCaps{Product: "Plex Web"}},
+		"4 s, Jellyfin":       {piece: 4 * time.Second, pieces: 2, caps: core.ClientCaps{Protocol: "jellyfin", Platform: "Android"}},
+		"2 s, Jellyfin":       {piece: 2 * time.Second, pieces: 1, caps: core.ClientCaps{Protocol: "jellyfin", Platform: "Android"}},
+		"4 s, Jellyfin, iPad": {piece: 4 * time.Second, pieces: 1, caps: core.ClientCaps{Protocol: "jellyfin", Platform: "iPadOS"}},
+		"4 s, Emby":           {piece: 4 * time.Second, pieces: 1, caps: core.ClientCaps{Protocol: "emby", Platform: "Android"}},
+		"4 s, Plex":           {piece: 4 * time.Second, pieces: 1, caps: core.ClientCaps{Protocol: "plex", Platform: "Android"}},
+		"4 s, only a link":    {piece: 4 * time.Second, pieces: 1, caps: core.ClientCaps{Protocol: "m3u"}},
+	} {
+		for _, copyFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, Copy first %t", name, copyFirst), func(t *testing.T) {
+				if tc.caps.Protocol == "" {
+					tc.caps.Protocol = "vela"
+				}
+				p := testService(t, Options{}).newRelayProducer(&session{info: SessionInfo{ID: "vela-start"}, copyFirst: copyFirst},
+					core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}}},
+					tc.caps, core.Decision{VideoCopy: true, Container: transcode.ContainerFMP4}, 2*time.Second)
+				p.tl.now = func() time.Time { return time.Unix(1_000_000, 0) }
+				pieces := 0
+				for ; !p.tl.started() && pieces < 3; pieces++ {
+					p.tl.ingest(&ownedSegment{dur: tc.piece, ext: "m4s", data: []byte("piece")})
+				}
+				if pieces != tc.pieces {
+					t.Errorf("began with %d segments, want %d", pieces, tc.pieces)
+				}
+			})
+		}
+	}
+}
+
+// An app gives a silent answer up: the wait for the second segment ends in time.
+func TestTheWaitForTheSecondLongSegmentEndsWithTheCall(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	for name, tc := range map[string]struct {
+		called time.Duration
+		pieces int
+	}{
+		"called just now":    {called: 0, pieces: 2},
+		"called a while ago": {called: startPairLimit, pieces: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := testService(t, Options{}).newRelayProducer(&session{info: SessionInfo{ID: "vela-start", StartedAt: now.Add(-tc.called)}},
+				core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}}},
+				core.ClientCaps{Protocol: "vela"}, core.Decision{VideoCopy: true, Container: transcode.ContainerFMP4}, 2*time.Second)
+			p.tl.now = func() time.Time { return now }
+			pieces := 0
+			for ; !p.tl.started() && pieces < 3; pieces++ {
+				p.tl.ingest(&ownedSegment{dur: 4 * time.Second, ext: "m4s", data: []byte("piece")})
+			}
+			if pieces != tc.pieces {
+				t.Errorf("began with %d segments, want %d", pieces, tc.pieces)
 			}
 		})
 	}

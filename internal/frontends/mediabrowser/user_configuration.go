@@ -17,6 +17,10 @@ type userConfigurationPatch struct {
 	hidePlayedInLatest                                 *bool
 	subtitleMode                                       *string
 	subtitleLanguages                                  []string
+	// The viewer's app settings (see app_settings.go). skipIntro is a
+	// skip mode from Emby's IntroSkipMode, or "" when none was sent.
+	nextEpisodeAutoPlay *bool
+	skipIntro           string
 }
 
 func parseUserConfiguration(object map[string]any) (userConfigurationPatch, error) {
@@ -69,7 +73,19 @@ func parseUserConfiguration(object map[string]any) (userConfigurationPatch, erro
 		}
 		patch.subtitleLanguages = languages
 	}
+	// Lenient: a client that sends something else for these keeps saving
+	// the rest of its configuration.
+	if value, ok := object["EnableNextEpisodeAutoPlay"].(bool); ok {
+		patch.nextEpisodeAutoPlay = &value
+	}
+	if value, ok := object["IntroSkipMode"].(string); ok {
+		patch.skipIntro = appSkipMode(value)
+	}
 	return patch, nil
+}
+
+func (p userConfigurationPatch) hasApp() bool {
+	return p.nextEpisodeAutoPlay != nil || p.skipIntro != ""
 }
 
 func (p userConfigurationPatch) hasHome() bool {
@@ -148,6 +164,9 @@ func (i *instance) saveUserConfiguration(w http.ResponseWriter, r *http.Request)
 
 func (i *instance) updateUserConfiguration(r *http.Request, v *frontend.Viewer, patch userConfigurationPatch) error {
 	ctx := r.Context()
+	if err := i.saveAppSettings(ctx, v, patch); err != nil {
+		return err
+	}
 	switch {
 	case patch.hasHome() && patch.hasSubtitle():
 		prefs, ok := i.host.Preferences.(frontend.PreferencesWithSubtitles)

@@ -38,7 +38,7 @@ try {
           if (!row()) throw new Error("Problems needs a populated list");
           await document.fonts.ready;
           await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
-          const [severity, headline] = row().cells;
+          const [severity, headline] = Array.from(row().cells).filter((cell) => !cell.querySelector('input[type="checkbox"]'));
           const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
           const size = severity.getBoundingClientRect().width / rem;
           if (!(size > 0 && size <= 3 && headline.getBoundingClientRect().width > size * rem)) {

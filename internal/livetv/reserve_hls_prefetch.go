@@ -119,6 +119,11 @@ func (h *hlsInput) work(release func()) {
 // help is the second fetcher, running only on a slot the account's
 // limiter grants (see extraSlot).
 func (h *hlsInput) help() {
+	ctx, cancel := context.WithCancel(h.g.ctx)
+	defer cancel()
+	h.mu.Lock()
+	h.stopHelp = cancel
+	h.mu.Unlock()
 	release := h.extraSlot(h.g.service)
 	if release == nil {
 		h.mu.Lock()
@@ -135,18 +140,37 @@ func (h *hlsInput) help() {
 			h.mu.Unlock()
 			return
 		}
-		h.fetchOne(f)
+		h.fetch(ctx, f)
+		if ctx.Err() == nil || h.g.ctx.Err() != nil || f.body != nil {
+			close(f.done)
+			continue
+		}
+		// Somebody needs the line. The channel's own fetcher takes this piece over.
+		h.mu.Lock()
+		f.err, f.status = nil, 0
+		h.queue = append([]*hlsFetch{f}, h.queue...)
+		h.helping = false
+		if !h.fetching {
+			h.fetching = true
+			go h.work(func() {})
+		}
+		h.mu.Unlock()
+		return
 	}
 }
 
 func (h *hlsInput) fetchOne(f *hlsFetch) {
 	defer close(f.done)
+	h.fetch(h.g.ctx, f)
+}
+
+func (h *hlsInput) fetch(ctx context.Context, f *hlsFetch) {
 	s := h.g.service
 	if s == nil {
 		f.err = errRelayUnsupported
 		return
 	}
-	ctx, cancel := context.WithTimeout(h.g.ctx, hlsPrefetchTimeout)
+	ctx, cancel := context.WithTimeout(ctx, hlsPrefetchTimeout)
 	defer cancel()
 	res, err := s.relayFetchAs(ctx, cancel, h.g, f.url, &http.Request{Header: http.Header{}}, true)
 	if err != nil {
@@ -172,19 +196,25 @@ func (h *hlsInput) fetchOne(f *hlsFetch) {
 // extraSlot grants a fetch beyond the channel's own connection through the
 // account limiter; nil when the account has no room.
 func (h *hlsInput) extraSlot(s *Service) func() {
-	if s == nil || h.g.login != nil {
+	if s == nil || h.g.login.pooled() {
 		return nil
 	}
-	if h.g.source != "" {
-		if limit := s.sourceConnectionLimit(h.g.ctx, h.g.source); limit > 0 {
-			release, err := s.reserveVODProvider(h.g.ctx, h.g.source, limit, false)
-			if err != nil {
-				return nil
-			}
-			return release
-		}
+	if h.g.source == "" {
+		return func() {}
 	}
-	return func() {}
+	taps := &s.inputRelay.taps
+	release, err := taps.reserveSpare(h.g.source, s.sourceConnectionLimit(h.g.ctx, h.g.source), false)
+	if err != nil {
+		return nil
+	}
+	return taps.lendLine(h.g.source, release, func() {
+		h.mu.Lock()
+		stop := h.stopHelp
+		h.mu.Unlock()
+		if stop != nil {
+			stop()
+		}
+	})
 }
 
 // prefetched returns the fetch for a segment, started or finished.
@@ -248,8 +278,11 @@ func (s *Service) servePrefetched(w http.ResponseWriter, r *http.Request, g *inp
 		}
 		w.Header().Set("Content-Length", strconv.Itoa(len(cached.body)))
 		w.Header().Set("Cache-Control", "no-store")
-		if n, err := w.Write(cached.body); err == nil && n == len(cached.body) && g.refreshable && g.ownedRelay.Load() {
-			h.deliveredForRenewal(raw, sha256.Sum256(cached.body), 0, 0)
+		if writeRelayPiece(w, cached.body) {
+			h.gave(raw)
+			if g.refreshable && g.ownedRelay.Load() {
+				h.deliveredForRenewal(raw, sha256.Sum256(cached.body), 0, 0)
+			}
 		}
 		return true
 	}
@@ -296,8 +329,14 @@ wait:
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(f.body)))
 	w.Header().Set("Cache-Control", "no-store")
-	if n, err := w.Write(f.body); err == nil && n == len(f.body) && g.refreshable && g.ownedRelay.Load() {
-		h.deliveredForRenewal(raw, sha256.Sum256(f.body), 0, 0)
+	if writeRelayPiece(w, f.body) {
+		h.gave(raw)
+		if isTS(f.body) {
+			g.offerSample(nil, f.body)
+		}
+		if g.refreshable && g.ownedRelay.Load() {
+			h.deliveredForRenewal(raw, sha256.Sum256(f.body), 0, 0)
+		}
 	}
 	return true
 }

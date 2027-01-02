@@ -2,7 +2,9 @@ package auth
 
 import (
 	"context"
+	"database/sql"
 
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -83,6 +85,9 @@ DELETE FROM auth_removed_plex_tokens;`)
 
 // Reload shared credentials when another node changes Plex membership or tokens.
 func (s *Service) syncPlexCredential(ctx context.Context) error {
+	return mediacheck.Check(ctx, "plex epoch", s.readPlexCredential)
+}
+func (s *Service) readPlexCredential(ctx context.Context) error {
 	var epoch int64
 	if err := s.db.QueryRowContext(ctx, `SELECT epoch FROM auth_plex_epoch WHERE id=1`).Scan(&epoch); err != nil {
 		return err
@@ -94,9 +99,31 @@ func (s *Service) syncPlexCredential(ctx context.Context) error {
 }
 
 // rememberPlexCheck keeps first-use share reconciliation from repeating after
-// a validated personal token falls out of the bounded process cache.
+// a validated personal token falls out of the bounded process cache, and tells
+// the per-address limit that the token was let in before.
 func (s *Service) rememberPlexCheck(ctx context.Context, hash string) {
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO auth_checked_plex_tokens(token_hash) VALUES(?) ON CONFLICT DO NOTHING`, hash); err != nil {
+	// Read first: even a write that changes nothing waits for the writer.
+	if s.plexChecked(ctx, hash) {
+		return
+	}
+	const insert = `INSERT INTO auth_checked_plex_tokens(token_hash) VALUES(?) ON CONFLICT DO NOTHING`
+	// Behind the answer, so that a sign-in does not wait for a long write.
+	if store.QueueBookkeeping(s.db, store.BookkeepingKey{Kind: "plex checked token", ID: hash}, store.BookkeepingWrite{
+		Apply: func(ctx context.Context, tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, insert, hash)
+			return err
+		},
+	}) {
+		return
+	}
+	if _, err := s.db.ExecContext(ctx, insert, hash); err != nil {
 		s.log.Debug("remember Plex credential share check", "err", err)
 	}
+}
+
+// plexChecked reports whether the token is in the remembered ones.
+func (s *Service) plexChecked(ctx context.Context, hash string) bool {
+	var known bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auth_checked_plex_tokens WHERE token_hash=?)`, hash).Scan(&known)
+	return err == nil && known
 }

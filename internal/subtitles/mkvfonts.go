@@ -639,6 +639,12 @@ type mkvASSTrack struct {
 // exceed MaxUnfilteredFontBytes (48 MiB), only the font attachments referenced
 // by assScript (or by the container's embedded ASS/SSA tracks) are retained.
 func ReadMKVFontAttachments(ctx context.Context, src io.ReaderAt, size int64, assScript []byte) ([]FontAttachment, error) {
+	return ReadMoreMKVFontAttachments(ctx, src, size, assScript, nil)
+}
+
+// ReadMoreMKVFontAttachments leaves out the attachments the caller already has,
+// by index, and doesn't read them again.
+func ReadMoreMKVFontAttachments(ctx context.Context, src io.ReaderAt, size int64, assScript []byte, have map[int]bool) ([]FontAttachment, error) {
 	if src == nil || size < 16 {
 		return nil, errMKV
 	}
@@ -677,6 +683,9 @@ func ReadMKVFontAttachments(ctx context.Context, src io.ReaderAt, size int64, as
 	if totalBytes <= MaxUnfilteredFontBytes {
 		out := make([]FontAttachment, 0, len(slots))
 		for _, slot := range slots {
+			if have[slot.index] {
+				continue
+			}
 			data, err := r.readFontPayload(slot.dataOff, int(slot.dataLen))
 			if err != nil {
 				return nil, err
@@ -714,7 +723,12 @@ func ReadMKVFontAttachments(ctx context.Context, src io.ReaderAt, size int64, as
 	}
 	var selected []FontAttachment
 	var keptBytes int64
+	held := false
 	for _, slot := range slots {
+		if have[slot.index] {
+			held = true
+			continue
+		}
 		prefixLen := int(min(slot.dataLen, int64(fontHeaderPrefixBytes)))
 		prefix, err := r.readFontBytes(slot.dataOff, prefixLen)
 		if err != nil {
@@ -744,7 +758,7 @@ func ReadMKVFontAttachments(ctx context.Context, src io.ReaderAt, size int64, as
 		})
 		keptBytes += slot.dataLen
 	}
-	if len(selected) == 0 {
+	if len(selected) == 0 && !held {
 		return nil, fmt.Errorf("%w: %w", ErrFontAttachmentSelectionUnavailable, ErrFontPackExceedsLimit)
 	}
 	return selected, nil

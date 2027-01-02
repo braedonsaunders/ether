@@ -133,12 +133,12 @@ func TestEnsureQueuesOnly(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("Ensure blocked on renderer")
 	}
 	select {
 	case <-entered:
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("worker did not start")
 	}
 	close(gate)

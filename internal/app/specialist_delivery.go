@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/safety"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // buildDeliveryRole constructs only live identity reading, private transport and
@@ -59,12 +60,19 @@ func (a *App) authorizeDeliveryPlex(ctx context.Context, r *http.Request, _ stri
 	if token == "" || core.IsGrantCredential(token) || core.IsAPIKeyCredential(token) || auth.IsOwnerSession(token) {
 		return core.ErrUnauthorized
 	}
-	user, receipt, err := a.users.Accept(ctx, token)
-	if err != nil || user == nil {
+	// A database that does not answer has judged nothing.
+	refused := func(err error) error {
+		if store.IsTemporary(err) {
+			return err
+		}
 		return core.ErrUnauthorized
 	}
+	user, receipt, err := a.users.Accept(ctx, token)
+	if err != nil || user == nil {
+		return refused(err)
+	}
 	if err = a.users.ReceiptCurrent(ctx, receipt); err != nil {
-		return core.ErrUnauthorized
+		return refused(err)
 	}
 	// This reader has no upstream token validator: nondelegated acceptance is
 	// exclusively an enrolled durable credential. Recheck it in the authority,
@@ -72,12 +80,12 @@ func (a *App) authorizeDeliveryPlex(ctx context.Context, r *http.Request, _ stri
 	// Delegation receipts already check their exact durable row and expiry.
 	if !user.Delegated {
 		if err := a.users.DurableTokenCurrent(ctx, token, user.ID); err != nil {
-			return core.ErrUnauthorized
+			return refused(err)
 		}
 	}
 	fresh, err := a.users.PolicyUser(ctx, user.ID)
 	if err != nil || fresh == nil || fresh.ID != user.ID {
-		return core.ErrUnauthorized
+		return refused(err)
 	}
 	ip, _ := identity.ClientNet(r, a.trustedProxyPrefixes()...)
 	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() {

@@ -46,6 +46,13 @@ func (p pendingBadgeState) PageUserData(ctx context.Context, userID int64, keys 
 	return data, err
 }
 
+// badgeLibraries is one collection library of the owner's own holding show 1.
+type badgeLibraries struct{ fakeCollectionLibraries }
+
+func (badgeLibraries) MemberOf(_ context.Context, _ core.Library, key core.RatingKey) (bool, error) {
+	return key == core.ShowKey(1), nil
+}
+
 // The counted badges are the listed ones: specials and seasons, capped,
 // unaired, adult, hidden-series and restricted-viewer cases, availability's
 // evidence window and watch writes not stored yet. Runs on SQLite and
@@ -158,10 +165,23 @@ func TestLocalUnplayedCountsMatchListedEpisodes(t *testing.T) {
 	s := &Service{d: deps}
 	s.d.Active = func(context.Context, int64) (*core.User, error) { return &core.User{ID: 7}, nil }
 	got, err := s.LocalUnplayedCounts(ctx, &core.User{ID: 7}, keys)
-	want := map[core.RatingKey]int{core.ShowKey(1): 4, core.SeasonKey(1, 0): 1, core.SeasonKey(1, 1): 2, core.SeasonKey(1, 2): 1, core.SeasonKey(1, 3): 0,
-		core.ShowKey(3): 0, core.SeasonKey(3, 1): 0, core.ShowKey(4): 0}
+	want := map[core.RatingKey]int{core.ShowKey(1): 4, core.SeasonKey(1, 0): 1, core.SeasonKey(1, 1): 2, core.SeasonKey(1, 2): 1}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("badges %v, want %v (%v)", got, want, err)
+	}
+	// A viewer limited to a library of the owner's own, not the built-in TV
+	// Shows, still gets counts, and only for the series that library holds.
+	limited := &core.User{ID: 7, AllowedLibraries: []core.LibraryID{9}}
+	own := deps
+	own.Active = func(context.Context, int64) (*core.User, error) { return limited, nil }
+	own.PluginLibraries = badgeLibraries{fakeCollectionLibraries{{ID: 9, Name: "Own", Source: core.LibraryCollection, MediaType: core.TypeShow, CollectionID: 1}}}
+	own.LibraryPresentation = func(_ core.Presentations, mt core.MediaType) (core.MediaType, string, bool) { return mt, "", true }
+	ls := &Service{d: own}
+	for name, count := range map[string]func(context.Context, *core.Viewer, []core.RatingKey) (map[core.RatingKey]int, error){"counted": ls.LocalUnplayedCounts, "listed": ls.listedUnplayedCounts} {
+		got, err = count(ctx, limited, []core.RatingKey{core.ShowKey(1), core.ShowKey(2)})
+		if err != nil || !reflect.DeepEqual(got, map[core.RatingKey]int{core.ShowKey(1): 4}) {
+			t.Fatalf("limited viewer %s badges %v (%v)", name, got, err)
+		}
 	}
 	s.d.Active = func(context.Context, int64) (*core.User, error) {
 		return &core.User{ID: 7, MaxContentRating: "TV-14"}, nil

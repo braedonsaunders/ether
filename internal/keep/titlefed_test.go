@@ -740,7 +740,7 @@ func TestWaitingPlans(t *testing.T) {
 				if strings.HasPrefix(q.query, titleRankSQL) { // the few reasons are read as the database likes
 					plan = reasons.ReplaceAllString(plan, "")
 				}
-				if q.name == "a part of the titles" && strings.Contains(plan, "Hash Anti Join") { // PostgreSQL reads all sends once for the part
+				if q.name == "a part of the titles" && (strings.Contains(plan, "Hash Anti Join") || strings.Contains(plan, "Hash Right Anti Join")) { // PostgreSQL reads all sends once for the part
 					plan = sends.ReplaceAllString(plan, "")
 				}
 				bad := whole.FindString(plan)

@@ -122,6 +122,10 @@ func TestServiceTriStateCheckCached(t *testing.T) {
 	if _, definitive := svc.CheckCached(ctx, []string{hashCached, hashNotCached}); !definitive {
 		t.Fatal("all-definitive check not definitive")
 	}
+	by, unknown := svc.CheckCachedByHash(ctx, hashes)
+	if len(unknown) != 1 || !unknown[hashUnknown] || len(by) != 2 || len(by[hashCached]) != 1 || len(by[hashTTL0]) != 1 {
+		t.Fatalf("per-hash cached services = %v, unanswered = %v", by, unknown)
+	}
 }
 
 // A provider TTL caps how long a verdict is remembered.

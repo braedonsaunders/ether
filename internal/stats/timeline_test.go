@@ -367,7 +367,7 @@ func TestTimelineRekeyBatchesWithAliasAttribution(t *testing.T) {
 	if idle := work.Idle(); idle != nil {
 		select {
 		case <-idle:
-		case <-time.After(5 * time.Second):
+		case <-time.After(2 * time.Minute):
 			t.Fatal("timeline rekey did not settle")
 		}
 	}

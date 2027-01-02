@@ -459,7 +459,7 @@ func (s *Service) countIndexerRows(rows []core.Release) int {
 func (s *Service) keepGate(key core.RatingKey, c *candidate) core.KeepReason {
 	r := c.rel
 	switch {
-	case c.identityWeak || c.identityConflict:
+	case c.loose || c.identityWeak || c.identityConflict:
 		return core.KeepIdentityUncertain
 	case c.fallback:
 		return core.KeepFallbackOnly
@@ -473,9 +473,9 @@ func (s *Service) keepGate(key core.RatingKey, c *candidate) core.KeepReason {
 		return core.KeepNotEligible
 	case s.isBadRelease(r):
 		return core.KeepMarkedBad
-	case s.titleReleaseBlocked(key, r.ID):
+	case s.titleReleaseBlocked(key, r):
 		return core.KeepTitleBlocked
-	case r.Target != nil && r.Target.PackID != "" && s.titleReleaseBlocked(key, r.Target.PackID):
+	case r.Target != nil && r.Target.PackID != "" && s.titleReleaseBlocked(key, core.Release{ID: r.Target.PackID}):
 		return core.KeepTitleBlocked
 	case r.Protocol == core.ProtocolTorrent && r.TorrentInfoHash() == "":
 		// Keep never fetches a .torrent from a tracker, so a hashless row

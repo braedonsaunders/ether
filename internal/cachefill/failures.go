@@ -29,6 +29,10 @@ func classifyFailure(err error) (reason string, need int64) {
 		return "unplayable", 0
 	case errors.As(err, &profile), errors.As(err, &language):
 		return "quality", 0
+	case errors.Is(err, core.ErrForegroundOnly):
+		// A preload asks no indexer and adds nothing to a debrid account: a
+		// title with nothing saved waits until a viewer has fetched it.
+		return "unsaved", 0
 	case errors.Is(err, core.ErrSourceUnavailable):
 		return "source", 0
 	case errors.Is(err, core.ErrNotAvailable), errors.Is(err, core.ErrNotFound):

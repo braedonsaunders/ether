@@ -39,7 +39,7 @@ func TestStreamMetadataMountedSourceFacts(t *testing.T) {
 			{"multiple resolved tracks", multiple, false, []string{"H264 - 720x480", "AAC - 1 ch", "Commentary - Opus - 2 ch", "English captions - Undefined - SUBRIP"}, []string{"avc1", "mp4a", "", ""}, []string{"4:3", "", "", ""}},
 			{"unknown", []frontend.StreamInfo{{Index: 3, Type: "video"}}, false, []string{""}, []string{""}, []string{""}},
 			{"estimated", multiple[:2], true, []string{"H264 - 720x480", "AAC - 1 ch"}, []string{"avc1", "mp4a"}, []string{"4:3", ""}},
-			{"estimated multiple tracks", multiple[:3], true, []string{"H264 - 720x480"}, []string{"avc1"}, []string{"4:3"}},
+			{"estimated multiple tracks", multiple[:3], true, []string{"H264 - 720x480", "AAC - 1 ch - Default"}, []string{"avc1", "mp4a"}, []string{"4:3", ""}},
 		} {
 			t.Run(protocol+"/"+tc.name, func(t *testing.T) {
 				viewer := &frontend.Viewer{ID: 1}

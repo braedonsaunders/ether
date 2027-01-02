@@ -28,7 +28,7 @@ func (f *fakeBackend) FetchNZB(ctx context.Context, r core.Release, reserve func
 		return nil, err
 	}
 	f.fetches++
-	return []byte("<nzb></nzb>"), nil
+	return []byte(fakeNZB), nil
 }
 
 func (f *fakeBackend) ResolveTorrent(ctx context.Context, r core.Release, reserve func(context.Context, string) error) (core.Release, error) {
@@ -62,7 +62,7 @@ func TestBuiltinBackendSharesBudgetsCacheAndRouting(t *testing.T) {
 		t.Fatalf("cache not used: %d %v", fb.searches, err)
 	}
 	body, err := m.FetchNZB(ctx, r)
-	if err != nil || string(body) != "<nzb></nzb>" {
+	if err != nil || string(body) != fakeNZB {
 		t.Fatalf("fetch: %q %v", body, err)
 	}
 	if _, err := m.Search(ctx, core.SearchRequest{Type: core.TypeMovie, Title: "Other"}); !errors.Is(err, core.ErrBudgetExhausted) {

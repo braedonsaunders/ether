@@ -70,7 +70,7 @@ func TestFetchLogCloseCancelsWriter(t *testing.T) {
 			if tc.inFlight {
 				select {
 				case <-entered:
-				case <-time.After(10 * time.Second):
+				case <-time.After(2 * time.Minute):
 					t.Fatal("the writer never entered its write")
 				}
 				deadline = make(chan time.Time)

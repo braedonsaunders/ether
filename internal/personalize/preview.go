@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
@@ -40,7 +41,7 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 	}
 	// Like the apps, take the published availability. Judging each stored
 	// release here took 45 s after an update that changed the verdicts.
-	ctx = reqmemo.With(core.WithPublishedAvailability(core.WithLocalResponse(ctx)))
+	ctx = core.WithUnhurriedRows(reqmemo.With(core.WithPublishedAvailability(core.WithLocalResponse(ctx))))
 	ctx, user, hc, err := e.previewContext(ctx, viewer, key, req.Page, req.At)
 	if err != nil {
 		return nil, err
@@ -204,6 +205,10 @@ func (e *Engine) PreviewPage(ctx context.Context, viewer *core.User, key core.Pa
 				r.EmptyReason = "not-now"
 			case (rr.Source == KindContinue || rr.Source == KindUpNext || rr.Source == KindBecause) && !hasHistory():
 				r.EmptyReason = "no-history"
+			case rr.Source == core.UpcomingEvents:
+				// Each app fills this row from the plugins' schedule.
+				r.EmptyReason = "no-titles"
+				r.HiddenCode, r.HiddenReason = "events", extend.T("Fills in when events are coming up").Source
 			default:
 				r.EmptyReason = "no-titles"
 			}

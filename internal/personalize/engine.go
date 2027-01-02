@@ -145,7 +145,7 @@ type Options struct {
 	Users UserSource
 	// Collections supplies owner-designed collection rows.
 	Collections core.CollectionLayoutSource
-	// CollectionTitlesWatched selects the viewer's unwatched window in curated Home rows.
+	// CollectionTitlesWatched selects the viewer's unwatched window in collection Home rows.
 	CollectionTitlesWatched core.TitleWatchLookup
 	LLM                     recommend.LLMSource
 	Trakt                   recommend.TraktSource
@@ -183,6 +183,11 @@ type Options struct {
 	// ClockFormat reports the micro-reason finish-time style (#31):
 	// "12h", "24h", a locale like "en-GB", or "" for 12h.
 	ClockFormat func() string
+	// Language is the server's language, for clients that name none.
+	Language func() string
+	// ViewerZone is where a viewer is, or nil when nobody said. The decision
+	// header then names the finish time in the server's zone.
+	ViewerZone func(*core.User) *time.Location
 
 	ModelTTL        time.Duration // rebuild an active viewer's model after this (default 3h)
 	RefreshEvery    time.Duration // background scheduler period (default 15m; <0 disables)
@@ -194,8 +199,11 @@ type Options struct {
 	Ready <-chan struct{}
 	// Settled, when set, holds back what can wait after a start until it is
 	// closed: rebuilding a model that is there, and the ranker's statistics.
-	Settled  <-chan struct{}
-	ColdWait time.Duration // how long a request may wait for the first-ever model (default 1.5s)
+	Settled <-chan struct{}
+	// ClientBusy reports that somebody waits for a page. The suggestions of a viewer that
+	// nobody waits for are made in between. Nil: never.
+	ClientBusy func() bool
+	ColdWait   time.Duration // how long a request may wait for the first-ever model (default 1.5s)
 	// FirstModelWait is how long pages may wait, all together, for the quick
 	// rows of a shared model when there is none at all: the first Home after
 	// an update from a release that stored none. 0 does not wait.
@@ -214,8 +222,8 @@ type Options struct {
 	ImpressionBuffer int           // queued impressions before dropping (default 4096)
 	FlushEvery       time.Duration // impression write interval (default 2s)
 	Ranker           RankerOptions // learned ranker (ranker.go)
-	// OnBuilt runs after a viewer model is stored. It must return quickly
-	// and must not build another model.
+	// OnBuilt runs after a viewer model is stored, and when the first rows of
+	// one are there. It must return quickly and must not build another model.
 	OnBuilt func(userID int64)
 }
 
@@ -296,6 +304,8 @@ type Engine struct {
 	ownRows      map[int64]*ownRows // by viewer, until their model is there
 	ownRowsLine  []ownRowsWaiter    // in line for ownRowsAtOnce
 	ownRowsMade  int                // how many are being made
+	ownRowsLate  int                // how many in a row took longer than anybody waits
+	showcases    showcaseWindows
 	// firstModelBy ends the wait for a first model, zero before it begins.
 	// firstModel closes when there is one; firstRows is what a build has of it.
 	firstModelBy    time.Time
@@ -312,6 +322,7 @@ type Engine struct {
 	coldLoads     map[int64]*coldLoad
 	ahead         map[int64]*aheadModel
 	coldSlots     chan struct{}
+	ownerSlots    chan struct{} // see ownerBuildsAtOnce
 	pageModels    map[int64]pageModel
 	users         map[int64]core.User
 	lastCtx       map[int64]core.HubContext
@@ -328,9 +339,9 @@ type Engine struct {
 	rowKinds      *RowKindRegistry
 	layoutVer     uint64
 	ownerVer      uint64
-	// ownerServed records that a page read owner rows since ownerVer last
-	// moved (see ownerChangedLocked).
-	ownerServed   bool
+	// ownerServed records the viewers with a page that read owner rows since
+	// theirs last changed (see ownerChangedLocked).
+	ownerServed   map[string]bool
 	ownerAttempt  uint64
 	ownerProgress uint64
 	owner         map[string]*ownerEntry
@@ -342,6 +353,9 @@ type Engine struct {
 	libraryPools libraryPools
 
 	shared sharedBrowses // catalogue browses shared by unrestricted viewers
+
+	tasteTagsMu sync.Mutex
+	tasteTags   map[int64]tasteTags
 
 	presentationMu sync.Mutex
 	presentations  map[memoKey]presentation
@@ -384,8 +398,9 @@ type Engine struct {
 }
 
 type flight struct {
-	done chan struct{}
-	err  error // read after done closes
+	stoodBack bool // it has let the pages go first (standBack)
+	done      chan struct{}
+	err       error // read after done closes
 	// started: a worker is building; again: a request arrived after the
 	// build read its inputs, so it must run once more (guarded by e.mu).
 	started, again bool
@@ -421,7 +436,7 @@ func New(opts Options) (*Engine, error) {
 		opts: opts, log: opts.Logger, catalog: opts.Catalog, state: opts.State, llm: opts.LLM, trakt: opts.Trakt,
 		store: st, loc: opts.Location, rowKinds: NewRowKindRegistry(),
 		models: map[int64]*userModel{}, modelUsed: map[int64]time.Time{},
-		coldLoads: map[int64]*coldLoad{}, coldSlots: make(chan struct{}, max(2, runtime.GOMAXPROCS(0)/4)), users: map[int64]core.User{}, lastCtx: map[int64]core.HubContext{},
+		coldLoads: map[int64]*coldLoad{}, coldSlots: make(chan struct{}, max(2, runtime.GOMAXPROCS(0)/4)), ownerSlots: make(chan struct{}, ownerBuildsAtOnce), users: map[int64]core.User{}, lastCtx: map[int64]core.HubContext{},
 		flights: map[int64]*flight{}, debounce: map[int64]*time.Timer{}, debounceForce: map[int64]bool{}, owner: map[string]*ownerEntry{}, ownerGood: map[string]ownerGoodEntry{},
 		hubKinds: map[string]string{}, active: map[playKey]*activePlay{}, closedPlays: map[playKey]closedPlay{}, memo: map[memoKey]*memoEntry{},
 		firstModel: make(chan struct{}), queue: make(chan int64, 1024), events: make(chan state.Event, 4096), deliveries: make(chan deliveredPlay, 256), evSync: make(chan chan struct{}),
@@ -866,6 +881,11 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 		switch {
 		case m == nil || m.partial:
 			reportRecommendationPending(ctx)
+		case m.generic && e.OwnModelComing(u.ID):
+			// These are the rows of the server. An app that keeps the list has theirs from
+			// before the start, or gets it when they are ready.
+			core.ReportHomeWorkLater(ctx)
+			responseexpiry.From(ctx).MarkPartial()
 		case (m.first || shared != nil && shared.first || e.ownRowsPending(u.ID)) && !core.KeptHome(ctx):
 			// The stored titles alone fill the page. The charts from the provider
 			// come half a minute later.
@@ -936,6 +956,10 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 		}
 		m = &model
 	}
+	wantedPicks, picks := picksOnly(ctx)
+	if picks {
+		m = m.forPicks(wantedPicks)
+	}
 	layoutVer := e.layoutVersion()
 	observe := core.ObserveSkippedRowTitles(ctx)
 	var variants map[string]string
@@ -944,8 +968,12 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	} else {
 		observe = nil
 	}
-	owner, ownerVer := e.ownerRows(ctx, &u, hc, section, pl, wait, m)
-	if e.refillHomeCollections(ctx, &u, hc, section, pl, m, owner, wait) {
+	var owner []*candRow
+	var ownerVer int64
+	if !picks {
+		owner, ownerVer = e.ownerRows(ctx, &u, hc, section, pl, wait, m)
+	}
+	if !picks && e.refillHomeCollections(ctx, &u, hc, section, pl, m, owner, wait) {
 		// Watch changes can move the window independently of the saved collection.
 		ownerVer = -1
 	}
@@ -964,7 +992,12 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 			core.ReportHomeWorkPending(ctx)
 		})
 	}
-	derived := e.pageRows(pageCtx, pl, m, owner, &u, section, scopedLibrary)
+	var derived []*candRow
+	var additions uint64
+	if !picks {
+		derived = e.pageRows(pageCtx, pl, m, owner, &u, section, scopedLibrary)
+		additions = e.trimAdditions(ctx, &u, hc, derived)
+	}
 	owner = append(owner, derived...)
 	useUnwatchedHomeCollections(pl, owner)
 	day := dayOf(hc.Now, e.loc)
@@ -977,7 +1010,7 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	if inLibrary && !hc.HomeScoped && pl.skipHome() {
 		lead = e.homeLeadFor(ctx, &u, hc, libraryCardWindow, wait, allow)
 	}
-	key := memoKey{user: u.ID, page: pl.key, section: section, homeScoped: hc.HomeScoped, bucket: hc.Bucket(), day: day, hour: hc.Now.Hour(), limit: limit, model: m.version, chart: chartVersion,
+	key := memoKey{user: u.ID, page: pl.key, section: section, homeScoped: hc.HomeScoped, bucket: hc.Bucket(), day: day, hour: hc.Now.Hour(), limit: limit, model: m.version, chart: chartVersion, additions: additions,
 		libraryCandidates: libraryCandidates, layout: layoutVer, stats: int64(stats.revision), owner: ownerVer, cw: progressSig(inprog, wait), nextUp: nextUp.String(),
 		limits: u.MaxContentRating + "|" + fmt.Sprint(u.AllowedLibraries, u.IsOwner) + libraryViewer, intent: intentVer, tuning: tune.key(), exclusions: exclusionSig}
 	if m.first || shared != nil && shared.first {
@@ -1011,6 +1044,7 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	if _, counted := ctx.Value(countedPageKey{}).(countedPage); counted {
 		draft = true // nobody sees it: it leaves no trace, as a preview doesn't
 	}
+	draft = draft || picks
 	var policyContinue []candItem
 	if allow != nil && !inLibrary {
 		policyContinue = e.continueFrom(ctx, inprog)
@@ -1231,6 +1265,7 @@ type memoKey struct {
 	pluginCandidates  uint64 // ordered candidates from live plugin shelves on Home
 	model             uint64
 	chart             uint64
+	additions         uint64 // the taste that Recently Added was trimmed with (trimAdditions)
 	layout            uint64
 	stats             int64
 	owner             int64
@@ -1260,8 +1295,11 @@ const memoMaxEntries = 1024
 const memoMaxBytes = 32 << 20
 
 // modelIdle is how long a viewer's model stays in memory without a request.
-// The next one reads it from the database again.
-const modelIdle = 24 * time.Hour
+// The next one reads it from the database again, which takes some 20 ms.
+const modelIdle = 2 * time.Hour
+
+// ownRowsIdle is the same for quick rows, which are not in the database.
+const ownRowsIdle = 24 * time.Hour
 
 // dropIdleModelsLocked forgets published models of absent viewers. Changes to
 // the library still rebuild them. Called with e.mu held.
@@ -1279,13 +1317,22 @@ func (e *Engine) dropIdleModelsLocked(now time.Time) {
 			delete(e.models, id)
 		}
 	}
+	// The names hold on to the taste they came from. This also covers a model
+	// that went for another reason.
+	e.tasteTagsMu.Lock()
+	for id := range e.tasteTags {
+		if e.models[id] == nil {
+			delete(e.tasteTags, id)
+		}
+	}
+	e.tasteTagsMu.Unlock()
 }
 
 func (e *Engine) pruneMemos(now time.Time) {
 	e.mu.Lock()
 	e.dropIdleModelsLocked(now)
 	for id, own := range e.ownRows {
-		if !own.waiting && time.Since(own.used) >= modelIdle {
+		if !own.waiting && time.Since(own.used) >= ownRowsIdle {
 			delete(e.ownRows, id)
 		}
 	}
@@ -1520,7 +1567,7 @@ func (e *Engine) policyFor(ctx context.Context, user *core.User, titles []core.T
 	if e.opts.Allowed == nil {
 		return nil
 	}
-	if e.opts.PreparePolicy != nil && user != nil && !user.IsOwner && len(titles) != 0 {
+	if e.opts.PreparePolicy != nil && user != nil && len(titles) != 0 {
 		ctx = e.opts.PreparePolicy(ctx, user, titles)
 	}
 	return func(t *core.Title) bool { return e.opts.Allowed(ctx, user, t) }

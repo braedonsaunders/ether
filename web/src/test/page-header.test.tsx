@@ -2,6 +2,7 @@ import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { PageHeader, PageSections, PageSectionsProvider } from "../components/PageHeader";
+import { ToolbarMultiPicker, ToolbarPicker } from "../components/ToolbarPicker";
 
 const TABS = ["One", "Two", "Three", "Four"].map((label) => ({ key: label.toLowerCase(), label }));
 
@@ -40,6 +41,35 @@ function show(active: string, onSelect = vi.fn(), onSection = vi.fn(), sectionLa
   return { onSelect, onSection };
 }
 const names = () => screen.getAllByRole("tab").map((tab) => tab.textContent);
+
+it("keeps selected values beside icon actions in phone headers", () => {
+  const options = [{ value: "7d", label: "Last 7 days" }];
+  render(
+    <PageHeader
+      title="Flows"
+      tabs={{ tabs: TABS, active: "one", onSelect: vi.fn(), ariaLabel: "Sections" }}
+      actions={
+        <>
+          <button type="button">
+            <svg /> Add
+          </button>
+          <ToolbarPicker ariaLabel="Period" value="7d" options={options} onChange={vi.fn()} />
+          <ToolbarMultiPicker label="Ranges" value={["7d"]} options={options} onChange={vi.fn()} />
+        </>
+      }
+    />,
+  );
+  // jsdom has no breakpoints. Apply the header's phone text-hiding selector directly.
+  const add = screen.getByRole("button", { name: "Add" });
+  const rule = add.parentElement!.className.match(/max-sm:\[&_(\S+)\]:text-\[0px\]/);
+  const iconOnly = rule![1]!;
+  expect(add.matches(iconOnly)).toBe(true);
+  for (const name of ["Period", "Ranges"]) {
+    const picker = screen.getByRole("button", { name });
+    expect(picker).toHaveTextContent("Last 7 days");
+    expect(picker.matches(iconOnly)).toBe(false);
+  }
+});
 
 it("keeps tabs in order and puts the ones that do not fit under More, with their trouble", async () => {
   layout(450);

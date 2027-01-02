@@ -44,6 +44,7 @@ type privatePlayback interface {
 
 type deploymentRuntime struct {
 	autoManaged            bool
+	fullServerPeer         atomic.Bool
 	boundInternalAddr      atomic.Value
 	mu                     sync.RWMutex
 	sharedEncoder          *sharedRemoteEncoder
@@ -73,6 +74,7 @@ type deploymentRuntime struct {
 	errors                 chan error
 	closeOnce              sync.Once
 	readinessLoss          atomic.Pointer[privateReadinessSnapshot]
+	workerPorts            nodewire.WorkerPorts
 	probeMu                sync.Mutex
 	peerProbes             map[string]peerProbeEntry
 }
@@ -378,9 +380,6 @@ func (a *App) startPrivate(ctx context.Context) (func(), error) {
 	if p == nil {
 		return func() {}, nil
 	}
-	if p.autoManaged {
-		return a.startAutoPrivateSupervisor(ctx), nil
-	}
 	if p.playback == nil || !p.playback.Ready() {
 		a.recordPrivateReadiness(privateReadinessSnapshot{reason: readinessRuntime})
 		return nil, errors.New("deployment: compatible private playback services are not ready")
@@ -390,13 +389,20 @@ func (a *App) startPrivate(ctx context.Context) (func(), error) {
 		return nil, errors.New("deployment: cannot bind private listener")
 	}
 	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		peer, err := p.guard.Request(r)
+		r, peer, err := privateRequest(p.guard, r)
 		if err != nil {
 			http.Error(w, "denied", 403)
 			return
 		}
+		if a.answerPlaces(w, r) {
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, liveTVWorkerPath) {
 			a.receiveLiveTVWorker(w, r, peer)
+			return
+		}
+		if r.URL.Path == sessionRequestPath {
+			a.receiveSessionRequest(w, r, peer)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/vela/v0/download/pd-") {
@@ -419,7 +425,7 @@ func (a *App) startPrivate(ctx context.Context) (func(), error) {
 	var workers sync.WaitGroup
 	launch := func(f func()) { workers.Add(1); go func() { defer workers.Done(); f() }() }
 	launch(func() {
-		err := srv.Serve(tls.NewListener(netutil.LimitListener(ln, 256), srv.TLSConfig))
+		err := srv.Serve(tls.NewListener(netutil.LimitListener(ln, privateConnections), srv.TLSConfig))
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			p.ready.Store(false)
 			p.protocol.Store(0)
@@ -604,36 +610,12 @@ type autoPrivateInstance struct {
 	telemetry      *hoststat.NodeResources
 }
 
-func (a *App) clusterOffloadActive(ctx context.Context) (active bool, known bool) {
-	if a.cfg == nil || a.cluster == nil {
-		return false, true
-	}
-	cfg := a.cfg.Read()
-	if a.autoPrivateLoopbackBlocked(cfg) {
-		return false, true
-	}
-	if cfg.Transcode.AcceptRemoteTranscodes {
-		return true, true
-	}
-	nodes, err := a.cluster.Nodes(ctx)
-	if err != nil {
-		return false, false
-	}
-	selfID := a.cluster.Self().ID
-	for _, n := range nodes {
-		if n.ID == selfID || !n.Live || n.Draining {
-			continue
-		}
-		if n.Caps.Roles.FullServer() && n.Caps.AcceptRemoteTranscodes {
-			return true, true
-		}
-	}
-	return false, true
-}
-
 func (a *App) autoPrivateActiveWork(ctx context.Context, inst *autoPrivateInstance) bool {
 	if inst == nil {
 		return false
+	}
+	if a.livetv != nil && a.livetv.HasRoutedViewer() {
+		return true
 	}
 	if inst.shared != nil && inst.shared.EncodingCount() > 0 {
 		return true
@@ -735,17 +717,32 @@ func (a *App) activateAutoPrivateRuntime(ctx context.Context, p *deploymentRunti
 	}
 
 	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		peer, err := guard.Request(r)
+		r, peer, err := privateRequest(guard, r)
 		if err != nil {
 			http.Error(w, "denied", 403)
+			return
+		}
+		if r.Method == http.MethodHead && r.URL.Path == privatePortCheck {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if a.answerPlaces(w, r) {
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, liveTVWorkerPath) {
 			a.receiveLiveTVWorker(w, r, peer)
 			return
 		}
+		if r.URL.Path == sessionRequestPath {
+			a.receiveSessionRequest(w, r, peer)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/vela/v0/download/pd-") {
 			a.receiveVelaDownload(w, r, peer)
+			return
+		}
+		if p.vaultHandler != nil && strings.HasPrefix(r.URL.Path, "/private/vault/") {
+			p.vaultHandler.ServeHTTP(w, r)
 			return
 		}
 		if sourceAdmin != nil && r.URL.Path == "/cluster/runtime/source-admin" {
@@ -774,7 +771,7 @@ func (a *App) activateAutoPrivateRuntime(ctx context.Context, p *deploymentRunti
 	}
 
 	launch(func() {
-		err := inst.srv.Serve(tls.NewListener(netutil.LimitListener(ln, 256), inst.srv.TLSConfig))
+		err := inst.srv.Serve(tls.NewListener(netutil.LimitListener(ln, privateConnections), inst.srv.TLSConfig))
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			inst.listenerFailed.Store(true)
 			p.ready.Store(false)
@@ -811,7 +808,8 @@ func (a *App) activateAutoPrivateRuntime(ctx context.Context, p *deploymentRunti
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
-				op, c := context.WithTimeout(runCtx, 3*time.Second)
+				// Allow a full status RPC and leave time to act on a timeout.
+				op, c := context.WithTimeout(runCtx, time.Duration(p.settings.EncoderRPCDeadlineMillis)*time.Millisecond+time.Second)
 				_ = runtime.Tick(op)
 				c()
 			}
@@ -969,140 +967,6 @@ func (a *App) deactivateAutoPrivateRuntime(p *deploymentRuntime, inst *autoPriva
 	a.notifyNodeControlChanged()
 	if a.log != nil {
 		a.log.Info("auto private runtime deactivated")
-	}
-}
-
-func (a *App) startAutoPrivateSupervisor(ctx context.Context) func() {
-	p := a.deployment
-	if p.supervisorWake == nil {
-		p.supervisorWake = make(chan struct{}, 1)
-	}
-	wake := func() {
-		select {
-		case p.supervisorWake <- struct{}{}:
-		default:
-		}
-	}
-
-	supCtx, supCancel := context.WithCancel(context.WithoutCancel(ctx))
-	a.closers = append(a.closers, supCancel)
-
-	var inst *autoPrivateInstance
-	// If offload is already enabled in the cluster at boot (e.g. local switch
-	// ON or accepting peer already live), activate synchronously before
-	// returning so startup ordering matches pre-lazy behavior.
-	initCtx, initCancel := context.WithTimeout(supCtx, 8*time.Second)
-	if want, known := a.clusterOffloadActive(initCtx); known && want {
-		activated, err := a.activateAutoPrivateRuntime(initCtx, p)
-		if err != nil {
-			if a.log != nil {
-				a.log.Warn("auto private runtime activation failed; continuing with local transcoding", "err", err)
-			}
-		} else {
-			inst = activated
-		}
-	}
-	initCancel()
-
-	var unsubs []func()
-	if a.cluster != nil {
-		unsubs = append(unsubs, a.cluster.Subscribe(cluster.TopicMembers, func([]byte) { wake() }))
-		unsubs = append(unsubs, a.cluster.Subscribe(privateOffloadStateTopic, func([]byte) { wake() }))
-		unsubs = append(unsubs, a.cluster.Subscribe(privateReachabilityTopic, func(payload []byte) {
-			var report privateReachabilityReport
-			if json.Unmarshal(payload, &report) != nil {
-				return
-			}
-			self := a.cluster.Self()
-			if p.recordPeerReachability(self.ID, self.Incarnation, p.getBoundInternalAddr(), report, time.Now()) {
-				a.notifyNodeControlChanged()
-			}
-		}))
-	}
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		defer func() {
-			for _, u := range unsubs {
-				u()
-			}
-			if inst != nil {
-				a.drainPrivate()
-				a.deactivateAutoPrivateRuntime(p, inst)
-				inst = nil
-			}
-		}()
-
-		tick := time.NewTicker(2 * time.Second)
-		defer tick.Stop()
-		reconcileSupervisor := func() {
-			op, c := context.WithTimeout(supCtx, 5*time.Second)
-			defer c()
-			want, known := a.clusterOffloadActive(op)
-			if !known {
-				return
-			}
-			if !want {
-				if inst != nil && !a.autoPrivateActiveWork(op, inst) {
-					a.deactivateAutoPrivateRuntime(p, inst)
-					inst = nil
-				}
-				return
-			}
-			if inst == nil {
-				activated, err := a.activateAutoPrivateRuntime(op, p)
-				if err != nil {
-					if a.log != nil {
-						a.log.Warn("auto private runtime activation failed; will retry", "err", err)
-					}
-					return
-				}
-				inst = activated
-				return
-			}
-			// While active, react to listener failure or config target changes
-			// (server.privatePort, server.bindAddress, server.internalAddress)
-			// once no in-flight remote streams are active.
-			wantTarget := a.resolveAutoPrivateTarget(op, a.cfg.Read())
-			targetChanged := wantTarget.loopbackBlocked ||
-				wantTarget.bindIP != inst.target.bindIP ||
-				wantTarget.advertiseHost != inst.target.advertiseHost ||
-				wantTarget.port != inst.target.port
-			if (inst.listenerFailed.Load() || targetChanged) && !a.autoPrivateActiveWork(op, inst) {
-				a.deactivateAutoPrivateRuntime(p, inst)
-				inst = nil
-				if !wantTarget.loopbackBlocked {
-					activated, err := a.activateAutoPrivateRuntime(op, p)
-					if err != nil {
-						if a.log != nil {
-							a.log.Warn("auto private runtime rebind failed; will retry", "err", err)
-						}
-						return
-					}
-					inst = activated
-				}
-			}
-		}
-
-		for {
-			select {
-			case <-supCtx.Done():
-				return
-			case <-tick.C:
-				reconcileSupervisor()
-			case <-p.supervisorWake:
-				reconcileSupervisor()
-			}
-		}
-	}()
-
-	var stopOnce sync.Once
-	return func() {
-		stopOnce.Do(func() {
-			supCancel()
-			<-done
-		})
 	}
 }
 

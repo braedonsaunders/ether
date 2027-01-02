@@ -53,6 +53,8 @@ type Filter struct {
 	pluginCatalogueArgs    []any
 	pluginCataloguePreview bool
 	pluginDiscoverySQL     string
+	pluginViewerSQL        string
+	pluginViewerArgs       []any
 	dialect                store.Dialect
 	probe                  bool
 	rules                  []rule
@@ -152,7 +154,7 @@ func compilePolicy(specs []core.LibraryExclusion, fallback string, browse Browse
 			return nil, fmt.Errorf("group %d: scope must be everywhere, discovery or library", i+1)
 		}
 		for _, r := range s.Rules {
-			c, err := compileConditionDepth(r, 0, browse, plugin)
+			c, err := compileConditionDepth(r, 0, browse, plugin, core.CanonicalLibraryForTitle(core.MediaType(g.typ)))
 			if err != nil {
 				return nil, fmt.Errorf("rule %d (%s): %w", i+1, name, err)
 			}
@@ -224,7 +226,7 @@ func (f *Filter) RuleName(index int) string {
 	return f.rules[index].name
 }
 
-func compileConditionDepth(r core.CollectionRule, depth int, browse BrowseCompiler, plugin bool) (condition, error) {
+func compileConditionDepth(r core.CollectionRule, depth int, browse BrowseCompiler, plugin bool, own core.LibraryID) (condition, error) {
 	if depth > 8 {
 		return condition{}, fmt.Errorf("rule groups may nest at most eight levels")
 	}
@@ -241,13 +243,24 @@ func compileConditionDepth(r core.CollectionRule, depth int, browse BrowseCompil
 		}
 		c := condition{field: r.Field, op: r.Op}
 		for _, s := range specs {
-			child, err := compileConditionDepth(s, depth+1, browse, plugin)
+			child, err := compileConditionDepth(s, depth+1, browse, plugin, own)
 			if err != nil {
 				return condition{}, err
 			}
 			c.children = append(c.children, child)
 		}
 		return c, nil
+	}
+	if r.Field == core.RuleFieldOwnFolders && !plugin {
+		var present *bool
+		if own == 0 || r.Op != "is" || json.Unmarshal(r.Value, &present) != nil || present == nil {
+			return condition{}, fmt.Errorf("choose yes or no for your own folders in Movies or TV Shows")
+		}
+		op := "is"
+		if !*present {
+			op = "isNot"
+		}
+		return condition{field: r.Field, op: op, libraryID: own}, nil
 	}
 	if r.Field == core.RuleFieldLibrary && !plugin {
 		var id core.LibraryID
@@ -633,6 +646,8 @@ func (f *Filter) ForSearch() *Filter {
 		pluginCatalogueArgs:    f.pluginCatalogueArgs,
 		pluginCataloguePreview: f.pluginCataloguePreview,
 		pluginDiscoverySQL:     f.pluginDiscoverySQL,
+		pluginViewerSQL:        f.pluginViewerSQL,
+		pluginViewerArgs:       f.pluginViewerArgs,
 	}
 	for _, g := range f.rules {
 		if !g.discovery {
@@ -807,7 +822,8 @@ func forOwnedCondition(c condition, local, discovery bool) (next condition, keep
 }
 
 func ownedDiscoveryCondition(c condition, local, discovery bool) bool {
-	if c.libraryID != 0 {
+	// An explicit own-folder hide applies even when opening the file by key.
+	if c.field == core.RuleFieldLibrary {
 		return true
 	}
 	if !local || !isDiscoveryAdmissionField(c) {
@@ -860,7 +876,7 @@ func (f *Filter) Facts() core.TitleFacts {
 
 // Passive reports that the filter hides nothing.
 func (f *Filter) Passive() bool {
-	return f == nil || (!f.hasPluginCatalogueScope() && len(f.rules) == 0 && f.movieFallback != "hide" && f.showFallback != "hide")
+	return f == nil || (!f.hasPluginCatalogueScope() && f.pluginViewerSQL == "" && len(f.rules) == 0 && f.movieFallback != "hide" && f.showFallback != "hide")
 }
 
 // FallbackForType returns "show" or "hide" for the given media type.
@@ -1398,9 +1414,9 @@ func (c condition) sqlMode(d store.Dialect, probe bool) (string, []any) {
 		var q string
 		switch c.op {
 		case "gte":
-			q = "t.content_rating_rank>0 AND t.content_rating_rank>=?"
+			return store.RatingRankSQL(d, ">=", int(c.levels[0]))
 		case "lte":
-			q = "t.content_rating_rank>0 AND t.content_rating_rank<=?"
+			return store.RatingRankSQL(d, "<=", int(c.levels[0]))
 		default:
 			q = "0=1"
 			if len(c.levels) > 0 {
@@ -1580,7 +1596,8 @@ func (f *Filter) CatchCountsSQL() (string, []any) {
 
 // BindCatalogue compiles compound conditions using the catalogue's indexed
 // browse compiler. It returns a copy; shared policies remain immutable.
-func (f *Filter) BindCatalogue(compile func(core.Filter) (string, []any, error), evaluate func(context.Context, string, []any, *core.Title) bool, bindLibrary func(core.LibraryID, string) (string, []any, func(context.Context, *core.Title) bool)) (*Filter, error) {
+// evaluator makes the single-title check of one compiled predicate.
+func (f *Filter) BindCatalogue(compile func(core.Filter) (string, []any, error), evaluator func(string, []any) func(context.Context, *core.Title) bool, bindLibrary func(core.LibraryID, string) (string, []any, func(context.Context, *core.Title) bool)) (*Filter, error) {
 	if f == nil {
 		return f, nil
 	}
@@ -1588,7 +1605,9 @@ func (f *Filter) BindCatalogue(compile func(core.Filter) (string, []any, error),
 	out.rules = append([]rule(nil), f.rules...)
 	var bind func(condition) (condition, error)
 	bind = func(c condition) (condition, error) {
-		if c.libraryID != 0 && bindLibrary != nil {
+		if c.field == core.RuleFieldOwnFolders && bindLibrary != nil {
+			c.predicateSQL, c.predicateArgs, c.predicateMatch = bindLibrary(c.libraryID, c.field)
+		} else if c.libraryID != 0 && bindLibrary != nil {
 			c.predicateSQL, c.predicateArgs, c.predicateMatch = bindLibrary(c.libraryID, c.op)
 			// The binder handles both operators so a removed library
 			// never matches, even for a negative comparison.
@@ -1601,7 +1620,7 @@ func (f *Filter) BindCatalogue(compile func(core.Filter) (string, []any, error),
 			}
 			c.predicateSQL = q
 			c.predicateArgs = a
-			c.predicateMatch = func(ctx context.Context, t *core.Title) bool { return evaluate(ctx, q, a, t) }
+			c.predicateMatch = evaluator(q, a)
 		}
 		c.children = append([]condition(nil), c.children...)
 		for i, child := range c.children {

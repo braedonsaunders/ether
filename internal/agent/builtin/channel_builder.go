@@ -182,6 +182,9 @@ func validateChannelDraft(c livetv.Channel, links []string) error {
 	return nil
 }
 
+// channelBuilderRoute is the Describe it dialog of the channel editor.
+const channelBuilderRoute = "/livetv/channel-builder"
+
 func channelBuilderTools(d Deps) []tools.Tool {
 	itemSchema := map[string]any{"type": "object", "additionalProperties": false, "required": []string{"key"}, "properties": map[string]any{
 		"key":   map[string]any{"type": "integer", "minimum": 1, "description": "Exact Ether key returned by catalog_search; never a TMDB/IMDb id or result position"},
@@ -208,6 +211,16 @@ func channelBuilderTools(d Deps) []tools.Tool {
 		w, ok := d.LiveTV.(channelLookWriter)
 		if !ok {
 			return tools.Result{}, tools.Userf("Live TV is unavailable")
+		}
+		// An approved editor draft is not saved: the open editor takes it
+		// back. Anywhere else that draft would be lost.
+		if _, ok := in["editorChannel"]; ok && principal.Route != channelBuilderRoute {
+			if tools.IsApprovalReplay(ctx) {
+				return tools.Result{}, tools.Userf("This change was made for the open channel editor, so nothing was saved here. Ask again in Ask Ether to create the channel.")
+			}
+			// The model copied the field from an earlier editor call. Only
+			// the host may set it.
+			delete(in, "editorChannel")
 		}
 		b, e := json.Marshal(in)
 		if e != nil || len(b) > 256<<10 {

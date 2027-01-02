@@ -19,6 +19,7 @@ type PlayTrials struct {
 	mu       sync.Mutex
 	adds     []*playTrial
 	writes   map[string]map[string]func(context.Context)
+	kept     map[string]bool // hashes that stay although another copy won
 	closed   bool
 	closing  bool
 	active   int
@@ -198,10 +199,39 @@ func (t *PlayTrials) settle(keep []byte, source core.MediaSource, final bool) {
 		}
 	}
 	for hash, jobs := range writes {
-		if retain[hash] {
-			writeTrialVault(ctx, jobs)
+		if !retain[hash] && !t.keeps(hash) {
+			continue
 		}
+		if !final && t.keepWrites(hash, jobs) {
+			continue // a Play waits for its source, not for this
+		}
+		writeTrialVault(ctx, jobs)
 	}
+}
+
+// keepWrites has what a copy that lost the race, and stays, wants stored done with the rest,
+// in Finish. It reports false when that is over.
+func (t *PlayTrials) keepWrites(hash string, jobs map[string]func(context.Context)) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return false
+	}
+	if t.kept == nil {
+		t.kept = make(map[string]bool)
+	}
+	t.kept[hash] = true
+	if t.writes == nil {
+		t.writes = make(map[string]map[string]func(context.Context))
+	}
+	t.writes[hash] = jobs
+	return true
+}
+
+func (t *PlayTrials) keeps(hash string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.kept[hash]
 }
 
 func sameTrial(p, other Payload) bool {
@@ -340,8 +370,7 @@ func (t *playTrial) finish(ctx context.Context, winner Payload) bool {
 		}
 	}
 	if s.db != nil {
-		_, _ = s.db.ExecContext(ctx, `UPDATE debrid_torrents SET torrent_id = '' WHERE provider_id = ? AND info_hash = ? AND torrent_id = ?`,
-			p.Provider, p.InfoHash, p.TorrentID)
+		s.forgetTorrentID(ctx, p.Provider, p.InfoHash, p.TorrentID)
 		s.verdictWriter.enqueuePayload(s, p.Key, payloadWrite{provider: p.Provider, torrentID: p.TorrentID})
 	}
 	return false

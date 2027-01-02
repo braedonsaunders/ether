@@ -31,7 +31,7 @@ type Principal struct {
 	IsOwner  bool
 	// Surface is "console" for Ask Ether, "mcp" for paired MCP clients.
 	Surface string
-	// Route is set by the console turn before the catalogue is read.
+	// Route is the console page of the turn or of the approval press.
 	Route string
 	// Locale is the requesting console language used for review text.
 	Locale string

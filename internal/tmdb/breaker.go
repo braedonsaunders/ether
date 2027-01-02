@@ -6,9 +6,8 @@ import (
 	"time"
 )
 
-// ErrUnavailable is returned without contacting TMDB while the circuit
-// breaker is open: recent requests failed at the transport or with
-// exhausted 429/5xx retries.
+// ErrUnavailable signals an open breaker or a key pause. A paused
+// request also exposes the service's HTTPError through errors.As.
 var ErrUnavailable = errors.New("tmdb: temporarily unreachable")
 
 // After breakerThreshold consecutive failures (unreachable attempts, or

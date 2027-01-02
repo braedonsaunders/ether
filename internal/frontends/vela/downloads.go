@@ -249,20 +249,37 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 	if !k.IsPluginKey() && !k.IsLocalPersonalKey() {
 		autoHandle = listed(frontend.KindAutoVersionID)
 	}
-	viaAuto := autoHandle != "" && sameVersionHandle(req.VersionID, autoHandle)
-	// matches reports whether the request names the version receipt b holds.
-	// A retry of a rebound Auto receipt that names the release it was bound
-	// to before is the same request when the receipt issued that release's
-	// handle: its response was lost, or a competing retry rebound the
-	// receipt first.
-	matches := func(b frontend.OfflineDownloadBinding) bool {
-		version := b.VersionID
-		if version == "" {
-			version = listed(b.Release)
+	// Vela resends the menu's projected handle. The grant returns a listed
+	// handle, and both rotate weekly. Compare their authenticated selectors
+	// without requiring the original menu to still be available.
+	var selector string
+	if binding.ETag != "" && binding.VersionID == "" && req.VersionID != "" {
+		handles, ok := i.host.VersionHandles.(frontend.OfflineVersionHandles)
+		if !ok {
+			conflict("version_changed")
+			return
 		}
-		viaPrevious := b.VersionID == "" && b.PreviousRelease != "" && b.HandleIssued &&
-			sameVersionHandle(req.VersionID, listed(b.PreviousRelease))
-		return req.VersionID == "" || sameVersionHandle(req.VersionID, version) || b.VersionID == "" && viaAuto || viaPrevious
+		selector, err = handles.OfflineReceiptSelector(ctx, scope, k, req.VersionID)
+		if errors.Is(err, frontend.ErrNotFound) || errors.Is(err, frontend.ErrVersionUnavailable) {
+			conflict("version_changed")
+			return
+		}
+		if err != nil {
+			failed("version_lookup_failed", err)
+			return
+		}
+	}
+	viaAuto := autoHandle != "" && selector != "" && frontend.IsAutoVersionSelector(selector)
+	// A lost response or a competing rebind can leave the client holding
+	// the previous release's handle. Only accept it if the receipt issued it.
+	matches := func(b frontend.OfflineDownloadBinding) bool {
+		if req.VersionID == "" {
+			return true
+		}
+		if b.VersionID != "" {
+			return sameVersionHandle(req.VersionID, b.VersionID)
+		}
+		return viaAuto || selector == b.Release || b.HandleIssued && b.PreviousRelease != "" && selector == b.PreviousRelease
 	}
 	release, expectedETag := binding.Release, ""
 	if binding.ETag != "" {
@@ -300,7 +317,8 @@ func (i *instance) grantDownload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		release = target.Release
-		if autoHandle == "" || !frontend.IsAutoVersionSelector(target.Release) {
+		viaAuto = autoHandle != "" && frontend.IsAutoVersionSelector(target.Release)
+		if !viaAuto {
 			binding.VersionID = req.VersionID
 		}
 		if !k.IsPluginKey() && !k.IsLocalPersonalKey() && release != "" && !strings.HasPrefix(release, frontend.VersionSelectorPrefix) {
@@ -562,26 +580,30 @@ func (i *instance) acquireDownload(w http.ResponseWriter, r *http.Request) *down
 	}
 	ticket := i.downloads.acquire(r.PathValue("ticket"), i.serverNow())
 	if ticket != nil {
-		if i.downloadAccessible(r.Context(), ticket.access) {
+		ok, err := i.downloadAccessible(r.Context(), ticket.access)
+		if ok {
 			return ticket
 		}
 		i.downloads.release(ticket)
+		if frontend.SignInUnanswered(w, err) {
+			return nil
+		}
 	}
 	http.NotFound(w, r)
 	return nil
 }
 
-func (i *instance) downloadAccessible(ctx context.Context, access ticketAccess) bool {
+func (i *instance) downloadAccessible(ctx context.Context, access ticketAccess) (bool, error) {
 	viewer, err := access.currentViewer(ctx, i.host.Identity)
 	if err != nil {
-		return false
+		return false, err
 	}
 	if _, allowed := i.downloadPolicy(viewer); !allowed {
-		return false
+		return false, nil
 	}
 	detail, err := i.downloadItem(ctx, access.itemRequest(viewer))
 	return err == nil && detail.Title.Key == access.key && detail.Unavailable == nil &&
-		!detail.Title.IsFutureRelease(i.serverNow()) && (detail.CanPlay == nil || *detail.CanPlay)
+		!detail.Title.IsFutureRelease(i.serverNow()) && (detail.CanPlay == nil || *detail.CanPlay), nil
 }
 
 func (i *instance) downloadFile(w http.ResponseWriter, r *http.Request) {

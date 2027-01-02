@@ -44,7 +44,6 @@ func (e anyPayloadEngine) Open(ctx context.Context, id string, _ []byte) (core.M
 }
 
 // A kept copy that comes slowly has the time of an only copy, and nothing races it.
-// Where that is not enough, the next press searches.
 func TestSlowKeptCopy(t *testing.T) {
 	const s = time.Second
 	account := debrid.Payload{Provider: "rd", Kind: "realdebrid", InfoHash: strings.Repeat("b", 40), Path: "a.mkv", Size: 1, Held: true}.Encode()
@@ -60,16 +59,15 @@ func TestSlowKeptCopy(t *testing.T) {
 			kept       slowOpen
 			want       string // "" when the first press ends without a film
 			from, to   time.Duration
-			marked     bool
 		}{
 			{name: "it needs 25 s", kept: slowOpen{arrives: 25 * s}, want: "A", from: 25 * s, to: 26 * s},
 			{name: "remembered, it needs 25 s", remembered: true, kept: slowOpen{arrives: 25 * s}, want: "A", from: 25 * s, to: 26 * s},
-			{name: "it arrives for longer than a Play lasts", kept: slowOpen{arrives: 200 * s}, from: 90 * s, to: 91 * s, marked: true},
-			{name: "remembered, for longer than a Play lasts", remembered: true, kept: slowOpen{arrives: 200 * s}, from: 90 * s, to: 91 * s, marked: true},
+			{name: "it arrives for longer than a Play lasts", kept: slowOpen{arrives: 200 * s}, from: 90 * s, to: 91 * s},
+			{name: "remembered, for longer than a Play lasts", remembered: true, kept: slowOpen{arrives: 200 * s}, from: 90 * s, to: 91 * s},
 			{name: "half watched, it needs 25 s", watched: true, kept: slowOpen{arrives: 25 * s}, want: "A", from: 25 * s, to: 26 * s},
-			{name: "half watched, for longer than a Play lasts", watched: true, kept: slowOpen{arrives: 200 * s}, from: 90 * s, to: 91 * s, marked: true},
-			{name: "the device's, for longer than a Play lasts", exact: true, kept: slowOpen{arrives: 200 * s}, from: 90 * s, to: 91 * s, marked: true},
-			{name: "it brings nothing", kept: slowOpen{silent: true}, want: "B", from: 4 * s, to: 5 * s, marked: true},
+			{name: "half watched, for longer than a Play lasts", watched: true, kept: slowOpen{arrives: 200 * s}, from: 90 * s, to: 91 * s},
+			{name: "the device's, for longer than a Play lasts", exact: true, kept: slowOpen{arrives: 200 * s}, from: 90 * s, to: 91 * s},
+			{name: "it brings nothing", kept: slowOpen{silent: true}, want: "B", from: 4 * s, to: 5 * s},
 		} {
 			t.Run(kind.name+", "+tc.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
@@ -116,22 +114,6 @@ func TestSlowKeptCopy(t *testing.T) {
 						t.Error("another release was fetched beside the kept copy")
 					}
 					mu.Unlock()
-					h.m.mu.Lock()
-					marked := false
-					for k := range h.m.stalePrefers {
-						marked = marked || k.release == "A"
-					}
-					h.m.mu.Unlock()
-					if marked != tc.marked {
-						t.Errorf("the kept copy is noted: %t, want %t", marked, tc.marked)
-					}
-					if tc.want != "" {
-						return
-					}
-					exact = false // what a session asks after that
-					if got, took, err := press(); got != "B" || took > 2*s {
-						t.Errorf("second press: %q after %s, %v; want the other release at once", got, took, err)
-					}
 				})
 			})
 		}
@@ -148,17 +130,12 @@ func (h *harness) watchHalf(caps core.ClientCaps, id string, payload []byte) {
 	}
 }
 
-// The film that is half watched goes on with its copy, also after that was noted. Only
-// the kept one gives way then: nothing is tried beside it.
-func TestNotedCopyOfAHalfWatchedFilm(t *testing.T) {
-	for _, tc := range []struct {
-		kept, noted bool
-		want        string
-	}{{true, false, "A"}, {true, true, "B"}, {false, true, "A"}} {
+func TestCopyOfAHalfWatchedFilm(t *testing.T) {
+	for _, kept := range []bool{true, false} {
 		synctest.Test(t, func(t *testing.T) {
 			releases := []*fakeRelease{mkv("A", 20_000, time.Minute), mkv("B", 20_000, time.Minute)}
 			h := newBubbleHarness(t, releases, []string{"B", "A"}, func(h *harness, _ *Options) {
-				if tc.kept {
+				if kept {
 					h.testResolver = keptFirstResolver{h.resolver, []byte("nzb-A"), true}
 				}
 			})
@@ -172,11 +149,8 @@ func TestNotedCopyOfAHalfWatchedFilm(t *testing.T) {
 				return ps.Resolution.Release.ID
 			}
 			h.watchHalf(caps, "A", []byte("nzb-A"))
-			if tc.noted {
-				h.m.noteTransientAttemptFailure(movieKey, &core.Title{Key: movieKey}, &core.Resolution{Release: core.Release{ID: "A", Name: "A.mkv"}}, context.DeadlineExceeded)
-			}
-			if got := press(); got != tc.want {
-				t.Errorf("kept %t, noted %t: %q, want %q", tc.kept, tc.noted, got, tc.want)
+			if got := press(); got != "A" {
+				t.Errorf("kept %t: %q, want A", kept, got)
 			}
 		})
 	}

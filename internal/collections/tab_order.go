@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -96,20 +97,7 @@ func (s *Service) tabOrder(ctx context.Context) (core.CollectionOrderRequest, er
 }
 
 func (s *Service) orderedTabIDs(ctx context.Context, order core.CollectionOrderRequest) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM collections_specs`+store.CollectionOrderSQL(store.DialectOf(s.db), order))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+	return rowset.Values[int64](s.db.QueryContext(ctx, `SELECT id FROM collections_specs`+store.CollectionOrderSQL(store.DialectOf(s.db), order)))
 }
 
 func (s *Service) visitOrderedTabSpecs(ctx context.Context, order core.CollectionOrderRequest, user *core.User, typ core.MediaType, query string, batchSize int, after core.RatingKey, sharedOnly bool, visit func(*specRow) (bool, error)) (bool, error) {

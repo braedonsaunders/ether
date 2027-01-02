@@ -214,7 +214,7 @@ func (h *Handler) writeSession(w http.ResponseWriter, r *http.Request, credentia
 		writeError(w, http.StatusServiceUnavailable, "session", "Console sessions are unavailable.")
 		return false
 	}
-	token, expires, err := h.deps.Sessions.IssueOwnerSession(r.Context(), credential)
+	token, expires, err := h.deps.Sessions.IssueOwnerSession(h.withCaller(r), credential)
 	switch {
 	case errors.Is(err, core.ErrUnauthorized):
 		w.Header().Set("WWW-Authenticate", `Bearer realm="ether-admin"`)

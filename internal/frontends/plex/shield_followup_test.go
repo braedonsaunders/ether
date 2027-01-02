@@ -181,7 +181,7 @@ func TestShieldMetadataProbeFailureKeepsNormalResponse(t *testing.T) {
 }
 
 func TestAndroidMetadataProbeLeavesOtherClientsUnchanged(t *testing.T) {
-	for _, product := range []string{"Plex Web", "Plex for Apple TV", "Plezy"} {
+	for _, product := range []string{"Plex Web", "Plex for Apple TV", "Plezy", "Plex for Samsung", "Tracearr"} {
 		t.Run(product, func(t *testing.T) {
 			f := newFixture()
 			defer f.srv.Close()

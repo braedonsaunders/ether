@@ -2,6 +2,7 @@ package playback
 
 import (
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -219,5 +220,23 @@ func TestOrphanSweepDeadlineClaimedOnce(t *testing.T) {
 	}
 	if claimed != 1 || !s.claimOrphanSweep(now.Add(orphanSweepEvery)) {
 		t.Fatalf("claimed %d simultaneous sweeps", claimed)
+	}
+}
+
+type pinQuotaCache struct{ *fakeCache }
+
+func (pinQuotaCache) KeptBytes(string, ...int) int64 { return 50 }
+
+func TestPreviewDoesNotDisplaceProgressPin(t *testing.T) {
+	cache := pinQuotaCache{newFakeCache()}
+	cache.setSizes(1000, map[string]int64{"first": 60, "second": 50})
+	m := &Manager{deps: Deps{Cache: cache}, log: slog.Default()}
+	now := time.Now()
+	got := m.selectPins(map[string]*pinCandidate{
+		"first":  {id: "first", active: now},
+		"second": {id: "second", active: now.Add(-time.Minute)},
+	}, now, time.Hour, 10)
+	if len(got) != 2 {
+		t.Fatalf("pins %v", got)
 	}
 }

@@ -681,9 +681,7 @@ it("hides server-only sections for a viewer kept for imported history", async ()
   );
   // The watchlist and alerts sections inside Taste need server access.
   await screen.findByText("What Ether has learned", {}, WAIT);
-  expect(
-    screen.queryByText("New episodes from favourite shows, and answers to requests"),
-  ).toBeNull();
+  expect(screen.queryByText("New episodes from favourite shows")).toBeNull();
 });
 
 it("shows an unbounded responsive dashboard and ordered viewer sections", async () => {
@@ -727,13 +725,11 @@ it("deep-links to list sub-tabs and restores hidden recommendations", async () =
     expect(calls(fake, "POST", "/viewers/4/not-interested/restore")).toHaveLength(1),
   );
   await openSection("Alerts", "Lists and alerts sections");
-  expect(
-    await screen.findByText("New episodes from favourite shows, and answers to requests"),
-  ).toBeInTheDocument();
+  expect(await screen.findByText("New episodes from favourite shows")).toBeInTheDocument();
   expect(screen.queryByRole("switch")).toBeNull();
   await openSection("Watchlist", "Lists and alerts sections");
   expect(
-    await screen.findByRole("switch", { name: "Show my favourites as a playlist in Plex." }),
+    await screen.findByRole("switch", { name: "Show favourites as a playlist in Plex." }),
   ).toBeInTheDocument();
 });
 

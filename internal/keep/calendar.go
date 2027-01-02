@@ -8,21 +8,12 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // The release calendar asks two things of Keep: which titles with a date in its
 // window are kept (CalendarTitles), and how each entry of a page stands (CalendarWords).
 // The dates of the window find the titles, never what is kept: nothing here goes
 // through the kept titles. The day an entry is shown on is the catalogue's.
-
-const calendarStep = 54
-
-func init() {
-	// The episodes of kept shows by their own dates. One without a date of its own is
-	// on no day.
-	store.Register("keep", calendarStep, `CREATE INDEX keep_members_airs ON keep_members(airs_at,show_id) WHERE dated=1;`)
-}
 
 const (
 	// calendarEarly is how long before its date an episode may have been playable
@@ -93,7 +84,7 @@ type CalendarTitles struct {
 // CalendarTitles reads them for [from, until), both midnight UTC. Before the upgrade
 // has built the index there are none.
 func (s *Store) CalendarTitles(ctx context.Context, from, until time.Time) (out CalendarTitles, err error) {
-	if ok, err := s.applied(ctx, "keep", 18, jobColumnsStep, showPassStep, calendarStep); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return out, err
 	}
 	if err := s.db.QueryRowContext(ctx, anyWantedSQL).Scan(&out.Any); err != nil || !out.Any {
@@ -193,7 +184,7 @@ func (s Service) CalendarWords(ctx context.Context, p Principal, entries []Calen
 	if len(entries) == 0 {
 		return out, nil
 	}
-	if ok, err := s.Store.applied(ctx, "keep", 18, jobColumnsStep, showPassStep, seasonTurnStep, calendarStep, versionStep); err != nil || !ok {
+	if ok, err := s.Store.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return out, err
 	}
 	e := s.configured()

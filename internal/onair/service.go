@@ -59,7 +59,7 @@ type Options struct {
 	LinkCacheBytes int64
 	WorkingSize    func() (int, int)
 	EncoderOptions func(int, int) ([]string, []string)
-	ReserveEncoder func(ctx context.Context, w, h int, input, video []string, brief bool) (func(error), error)
+	ReserveEncoder func(ctx context.Context, w, h int, input, video []string, brief bool) (func(), error)
 	Artwork        func(context.Context, string) (image.Image, error)
 	ArtworkBytes   func(context.Context, string) ([]byte, string, error)
 	// Render is a seam for verifying that Ensure never executes work inline.
@@ -208,7 +208,7 @@ func New(o Options) (*Service, error) {
 		linkFail.Now = o.Now
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Service{blobs: blobStore{dir: o.AssetDir}, nodeID: o.NodeID, assetPoke: make(chan struct{}, 1), upcomingWake: make(chan struct{}, 1), fetching: map[string]chan struct{}{}, reelReady: map[string]string{}, linkCache: map[string]linkEntry{}, reelClipIndex: map[string]map[string]reelClipMeta{}, linkJobs: map[string]*linkJob{}, linkFailLog: linkFail, resources: fonts.Version(), o: o, db: o.DB, looks: map[string]Look{}, cache: map[string]entry{}, pending: map[string]bool{}, liveSaving: map[string]bool{}, liveSpeed: map[string]liveSpeedRecord{}, renderTimes: map[string]time.Duration{}, pins: map[string]time.Time{}, progress: map[string]*Progress{}, lookJobs: map[string][]string{}, importCancels: map[string]context.CancelFunc{}, liveReady: make(chan struct{}, 1), jobs: make(chan renderJob, 128), clipJobs: make(chan renderJob, 64), importJobs: make(chan renderJob, 64), ctx: ctx, cancel: cancel}
+	s := &Service{blobs: blobStore{dir: o.AssetDir}, nodeID: o.NodeID, assetPoke: make(chan struct{}, 1), upcomingWake: make(chan struct{}, 1), fetching: map[string]chan struct{}{}, reelReady: map[string]string{}, linkCache: map[string]linkEntry{}, reelClipIndex: map[string]map[string]reelClipMeta{}, linkJobs: map[string]*linkJob{}, linkFailLog: linkFail, resources: fonts.Version(BundledFonts), o: o, db: o.DB, looks: map[string]Look{}, cache: map[string]entry{}, pending: map[string]bool{}, liveSaving: map[string]bool{}, liveSpeed: map[string]liveSpeedRecord{}, renderTimes: map[string]time.Duration{}, pins: map[string]time.Time{}, progress: map[string]*Progress{}, lookJobs: map[string][]string{}, importCancels: map[string]context.CancelFunc{}, liveReady: make(chan struct{}, 1), jobs: make(chan renderJob, 128), clipJobs: make(chan renderJob, 64), importJobs: make(chan renderJob, 64), ctx: ctx, cancel: cancel}
 
 	if o.Enabled == nil || o.Enabled() {
 		if err := s.initialize(); err != nil {
@@ -1420,7 +1420,7 @@ func (s *Service) execute(parent context.Context, j renderJob) (err error) {
 				frames = func(int) *image.RGBA { return still }
 			}
 		}
-		var release func(error)
+		var release func()
 		if len(opts.VideoArgs) > 0 && s.o.ReserveEncoder != nil {
 			release, e = s.o.ReserveEncoder(ctx, opts.Width, opts.Height, opts.InputArgs, opts.VideoArgs, !strings.HasPrefix(j.Doc.Moment, "plugin:"))
 			if e != nil {
@@ -1432,7 +1432,7 @@ func (s *Service) execute(parent context.Context, j renderJob) (err error) {
 		}
 		e = encode.WithOptions(ctx, s.o.FFmpeg(), frames, int(j.Doc.Duration*30), 30, audio, out, opts)
 		if release != nil {
-			release(e)
+			release()
 		}
 		if e != nil && len(opts.VideoArgs) > 0 && ctx.Err() == nil {
 			opts.InputArgs = nil

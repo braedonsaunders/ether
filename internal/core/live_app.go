@@ -42,6 +42,20 @@ func LiveApp(ctx context.Context) string {
 	return app
 }
 
+type guideInTimeKey struct{}
+
+// WithGuideInTime marks a read of the guide that somebody looks at. It waits a
+// few seconds at most for own channels whose schedule is still being made, and
+// then answers with the channels it has. Whoever keeps the answer or goes through
+// it page by page doesn't set it: they would take a missing channel for an empty
+// one.
+func WithGuideInTime(ctx context.Context) context.Context {
+	return context.WithValue(ctx, guideInTimeKey{}, true)
+}
+
+// GuideInTime reports whether WithGuideInTime was set on ctx.
+func GuideInTime(ctx context.Context) bool { return ctx.Value(guideInTimeKey{}) != nil }
+
 type liveHandoverKey struct{}
 
 // WithLiveHandover marks a Live TV tune as a caller-coordinated handover
@@ -55,5 +69,19 @@ func WithLiveHandover(ctx context.Context) context.Context {
 // LiveHandover reports whether WithLiveHandover was set on ctx.
 func LiveHandover(ctx context.Context) bool {
 	v, _ := ctx.Value(liveHandoverKey{}).(bool)
+	return v
+}
+
+type liveMovedKey struct{}
+
+// WithLiveMoved marks a Stop that ends this server's part of a play that goes
+// on at another one. Nothing is announced or recorded as ended.
+func WithLiveMoved(ctx context.Context) context.Context {
+	return context.WithValue(ctx, liveMovedKey{}, true)
+}
+
+// LiveMoved reports whether WithLiveMoved was set on ctx.
+func LiveMoved(ctx context.Context) bool {
+	v, _ := ctx.Value(liveMovedKey{}).(bool)
 	return v
 }

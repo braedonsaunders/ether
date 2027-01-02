@@ -433,8 +433,8 @@ type Presentations struct {
 	MediaBrowser *struct {
 		CollectionType string `json:"collectionType,omitempty"` // movies|tvshows|music|audiobooks|books|photos|homevideos
 		// ItemTypes maps each level key to its Jellyfin/Emby item type:
-		// Movie|Series|Season|Episode|Video|MusicArtist|MusicAlbum|Audio|
-		// AudioBook|Book|PhotoAlbum|Photo. Unmapped levels are inferred from
+		// Movie|Series|Season|Episode|Video|Folder|MusicArtist|MusicAlbum|
+		// Audio|AudioBook|Book|PhotoAlbum|Photo. Unmapped levels are inferred from
 		// the kind's media class, level roles, and hierarchy shape.
 		ItemTypes map[string]string `json:"itemTypes,omitempty"`
 		Default   *bool             `json:"default,omitempty"` // optional default on/off suggestion
@@ -1221,6 +1221,12 @@ type PluginReleaseFile struct {
 // ReleaseFilesResponse lists a release's files in the order FileIndex counts.
 type ReleaseFilesResponse struct {
 	Files []PluginReleaseFile `json:"files"`
+	// Pending, instead of an answer, has Ether run Job in this plugin with the
+	// release's id as payload, for releases of a category search.
+	Pending   bool   `json:"pending,omitempty"`
+	RetryInMS int64  `json:"retryInMs,omitempty"`
+	Job       string `json:"job,omitempty"`
+	Label     string `json:"label,omitempty"`
 }
 
 // OpenStreamResponse is returned by an OpenStream route handler.
@@ -1229,6 +1235,15 @@ type OpenStreamResponse struct {
 	Headers   map[string]string `json:"headers,omitempty"`
 	ExpiresAt string            `json:"expiresAt,omitempty"`
 	File      string            `json:"file,omitempty"`
+	// BlobRef is a file in this plugin's own library cache, for releases of a
+	// category search.
+	BlobRef string `json:"blobRef,omitempty"`
+	// Pending, instead of an answer, has Ether run Job in this plugin with the
+	// release's id as payload, for releases of a category search.
+	Pending   bool   `json:"pending,omitempty"`
+	RetryInMS int64  `json:"retryInMs,omitempty"`
+	Job       string `json:"job,omitempty"`
+	Label     string `json:"label,omitempty"`
 }
 
 // SubtitleItem is one subtitle track returned by a Subtitles route handler.

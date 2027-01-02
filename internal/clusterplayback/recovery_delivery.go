@@ -45,7 +45,7 @@ func (s *recoverySession) resolve(ctx context.Context, n int) (*bufferedSession,
 			return nil, errLocalFallbackActive
 		}
 		for _, old := range x.previous {
-			if n >= 0 && int64(n) < old.supersededAt {
+			if old.holds(n) {
 				s.r.mu.Unlock()
 				return old, nil
 			}
@@ -55,7 +55,7 @@ func (s *recoverySession) resolve(ctx context.Context, n int) (*bufferedSession,
 			s.r.mu.Unlock()
 			return out, nil
 		}
-		if n >= 0 && x.output != nil && int64(n) < x.output.supersededAt {
+		if x.output != nil && x.output.holds(n) {
 			out := x.output
 			s.r.mu.Unlock()
 			return out, nil
@@ -85,10 +85,10 @@ func (s *recoverySession) fetch(w http.ResponseWriter, q *http.Request, rung str
 	case s.r.deliveryScratch <- struct{}{}:
 		defer func() { <-s.r.deliveryScratch }()
 	case <-ctx.Done():
-		w.Header().Set("Retry-After", "1")
-		http.Error(w, "encoder recovery pending", http.StatusServiceUnavailable)
+		s.r.recoveryAnswer(w, s.route.Fence.Session)
 		return
 	}
+	pause := 25 * time.Millisecond
 	for ctx.Err() == nil {
 		if s.serveLocalFallbackSegment(w, q, rung, n) {
 			return
@@ -126,7 +126,7 @@ func (s *recoverySession) fetch(w http.ResponseWriter, q *http.Request, rung str
 			response.status == http.StatusConflict ||
 			response.status == http.StatusGatewayTimeout ||
 			response.status == http.StatusGone
-		rec, lookupErr := s.r.o.Placement.Lookup(ctx, s.route.Fence.Session)
+		rec, lookupErr := s.r.heldRecord(ctx, s.route.Fence.Session)
 		if lookupErr == nil && rec.Authority && !rec.Retired && out.allowedFence(rec.Fence, n) && finished && !response.overflow && !retry {
 			guarded := s.r.fencedDeliveryResolved(w, q, out.route, func() (Route, error) { return out.retainedDeliveryRoute(ctx, n) })
 			defer guarded.Close()
@@ -144,13 +144,20 @@ func (s *recoverySession) fetch(w http.ResponseWriter, q *http.Request, rung str
 		if s.serveLocalFallbackSegment(w, q, rung, n) {
 			return
 		}
-		select {
-		case <-ctx.Done():
-		case <-time.After(25 * time.Millisecond):
+		// Every round asks the database and the lost server. This server taking
+		// over is seen without either.
+		for slept := time.Duration(0); slept < pause && ctx.Err() == nil; slept += 25 * time.Millisecond {
+			select {
+			case <-ctx.Done():
+			case <-time.After(25 * time.Millisecond):
+			}
+			if s.serveLocalFallbackSegment(w, q, rung, n) {
+				return
+			}
 		}
+		pause = min(2*pause, 400*time.Millisecond)
 	}
-	w.Header().Set("Retry-After", "1")
-	http.Error(w, "encoder recovery pending", http.StatusServiceUnavailable)
+	s.r.recoveryAnswer(w, s.route.Fence.Session)
 }
 
 type pendingSegment struct {
@@ -191,8 +198,7 @@ func (s *recoverySession) ServePlaylist(w http.ResponseWriter, q *http.Request) 
 		}
 	}
 	if err != nil {
-		w.Header().Set("Retry-After", "1")
-		http.Error(w, "encoder recovery pending", http.StatusServiceUnavailable)
+		s.r.recoveryAnswer(w, s.route.Fence.Session)
 		return
 	}
 	if s.r.o.LocalRecovery == nil {
@@ -270,8 +276,7 @@ func (s *recoverySession) ServeRungPlaylist(w http.ResponseWriter, q *http.Reque
 		}
 	}
 	if err != nil {
-		w.Header().Set("Retry-After", "1")
-		http.Error(w, "encoder recovery pending", http.StatusServiceUnavailable)
+		s.r.recoveryAnswer(w, s.route.Fence.Session)
 		return
 	}
 	if s.r.o.LocalRecovery == nil {

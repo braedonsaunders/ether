@@ -97,7 +97,7 @@ func TestVelaWideCardSignsBackdropOverlayUnlessCleanBackdrop(t *testing.T) {
 		return ""
 	}
 
-	// Only two SignPage calls: 1 shared clean page prefetch, 1 WideCard re-sign for wideRow.
+	// Only two SignPage calls: 1 shared clean page prefetch, 1 WideCard re-sign for the wide rows.
 	if len(signer.reqs) != 2 {
 		t.Fatalf("SignPage calls = %d, want 2 (%+v)", len(signer.reqs), signer.reqs)
 	}
@@ -113,7 +113,8 @@ func TestVelaWideCardSignsBackdropOverlayUnlessCleanBackdrop(t *testing.T) {
 		}
 	}
 
-	// Hero, CleanBackdrop wide, Standard, and Ranked rows must keep clean backdrop tags.
+	// Hero, CleanBackdrop wide and Standard rows must keep clean backdrop tags.
+	// A numbered wide row takes the titled card: Vela draws its number beside it.
 	if tag := backdropTag(wires[0], 0); tag != "b1" {
 		t.Fatalf("hero row backdrop tag = %q, want %q", tag, "b1")
 	}
@@ -129,8 +130,8 @@ func TestVelaWideCardSignsBackdropOverlayUnlessCleanBackdrop(t *testing.T) {
 	if tag := backdropTag(wires[3], 0); tag != "b1" {
 		t.Fatalf("standard row backdrop tag = %q, want %q (shared cache mutated?)", tag, "b1")
 	}
-	if tag := backdropTag(wires[4], 0); tag != "b1" {
-		t.Fatalf("ranked wide row backdrop tag = %q, want %q", tag, "b1")
+	if tag := backdropTag(wires[4], 0); tag != "widecard-v1:b1" {
+		t.Fatalf("ranked wide row backdrop tag = %q, want %q", tag, "widecard-v1:b1")
 	}
 	if wires[4]["presentation"] != "ranked" {
 		t.Fatalf("ranked wide row presentation = %v, want ranked", wires[4]["presentation"])

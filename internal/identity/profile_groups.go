@@ -206,32 +206,33 @@ const profileCommonGroup = `EXISTS (
 // Flip this policy to return the device to its signed-in viewer on refresh.
 const returnToAnchorOnGroupRemoval = false
 
-func revokeUnsharedProfiles(ctx context.Context, tx *sql.Tx) ([]string, error) {
+func revokeUnsharedProfiles(ctx context.Context, tx *sql.Tx) (map[string]int64, error) {
 	return revokeProfileFamilies(ctx, tx, returnToAnchorOnGroupRemoval, `s.anchor_id<>s.viewer_id AND NOT EXISTS (
 	SELECT 1 FROM vela_profile_group_members a JOIN vela_profile_group_members b ON b.group_id=a.group_id
 	WHERE a.viewer_id=s.anchor_id AND b.viewer_id=s.viewer_id)`)
 }
 
-func revokeProfileFamilies(ctx context.Context, tx *sql.Tx, returnToAnchor bool, predicate string, args ...any) ([]string, error) {
+func revokeProfileFamilies(ctx context.Context, tx *sql.Tx, returnToAnchor bool, predicate string, args ...any) (map[string]int64, error) {
 	families := `SELECT s.family_id FROM vela_profile_sessions s WHERE ` + predicate
-	query := `UPDATE identity_refresh_families SET revoked=1 WHERE revoked=0 AND id IN (` + families + `) RETURNING id`
+	query := `UPDATE identity_refresh_families SET revoked=1 WHERE revoked=0 AND id IN (` + families + `) RETURNING id,viewer_id`
 	if returnToAnchor {
 		query = `UPDATE vela_profile_sessions SET return_pending=1 WHERE family_id IN (` + families + `) AND
 		EXISTS(SELECT 1 FROM identity_refresh_families f JOIN identity_grants g ON g.hash=f.access_hash
-		WHERE f.id=vela_profile_sessions.family_id AND f.revoked=0 AND g.revoked=0) RETURNING family_id`
+		WHERE f.id=vela_profile_sessions.family_id AND f.revoked=0 AND g.revoked=0) RETURNING family_id,viewer_id`
 	}
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
-	var scopes []string
+	scopes := make(map[string]int64)
 	for rows.Next() {
 		var scope string
-		if err := rows.Scan(&scope); err != nil {
+		var viewer int64
+		if err := rows.Scan(&scope, &viewer); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		scopes = append(scopes, scope)
+		scopes[scope] = viewer
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -244,12 +245,14 @@ func revokeProfileFamilies(ctx context.Context, tx *sql.Tx, returnToAnchor bool,
 	return scopes, err
 }
 
-func (g *Grants) commitProfileRevocations(tx *sql.Tx, scopes []string) error {
+func (g *Grants) commitProfileRevocations(tx *sql.Tx, scopes map[string]int64) error {
 	if err := g.commitProfiles(tx); err != nil {
 		return err
 	}
 	g.revocations.Add(1)
-	g.notifyProfileRevocations(scopes)
+	for scope, viewer := range scopes {
+		g.notifyProfileRevocation(scope, viewer)
+	}
 	return nil
 }
 

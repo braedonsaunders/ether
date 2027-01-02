@@ -50,7 +50,7 @@ func catalogReadError(w http.ResponseWriter, err error) {
 func (i *instance) catalogLetters(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if i.host.Experience == nil {
@@ -218,7 +218,7 @@ var siloCatalogFacets = []struct{ wire, plural, engine string }{
 func (i *instance) catalogFilters(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	reader, ok := i.host.Experience.(frontend.FilterFacetReader)

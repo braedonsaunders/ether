@@ -194,14 +194,26 @@ func (i *instance) observeClient(r *http.Request, credential string, viewer *fro
 	support.Seen(r, i.host.Support, "stremio", viewer, deviceFor(credential))
 }
 
-func (i *instance) manifest(w http.ResponseWriter, r *http.Request) {
+// signedIn returns the viewer of the add-on's address, or answers the request.
+func (i *instance) signedIn(w http.ResponseWriter, r *http.Request) (string, *frontend.Viewer) {
 	credential := r.PathValue("credential")
 	viewer, err := i.host.Identity.Resolve(r.Context(), credential)
+	if frontend.SignInUnanswered(w, err) {
+		return credential, nil
+	}
 	if err != nil || viewer == nil {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
+		return credential, nil
 	}
 	i.observeClient(r, credential, viewer)
+	return credential, viewer
+}
+
+func (i *instance) manifest(w http.ResponseWriter, r *http.Request) {
+	credential, viewer := i.signedIn(w, r)
+	if viewer == nil {
+		return
+	}
 	views, err := i.host.Experience.Views(r.Context(), viewer)
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)

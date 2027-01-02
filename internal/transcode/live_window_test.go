@@ -17,11 +17,11 @@ func TestLivePlaylistSlidesWithRealDurations(t *testing.T) {
 	req.LiveInput = true
 	s := startSession(t, m, req)
 	s.mu.Lock()
-	for n := 0; n < 15; n++ {
+	for n := 0; n < liveWindow+5; n++ {
 		s.done[0][n] = true
-		s.noteLiveDurationLocked(0, n, 2*time.Second+time.Duration(n)*100*time.Millisecond)
+		s.noteLiveDurationLocked(0, n, 2*time.Second+time.Duration(n%15)*100*time.Millisecond)
 	}
-	s.liveDiscontinuities = map[int]bool{3: true, 12: true}
+	s.liveDiscontinuities = map[int]bool{3: true, liveWindow: true}
 	body := string(s.renderPlaylistLocked(0))
 	s.mu.Unlock()
 	for _, want := range []string{"#EXT-X-MEDIA-SEQUENCE:5\n", "#EXT-X-DISCONTINUITY-SEQUENCE:1\n", "#EXT-X-TARGETDURATION:8\n", "#EXTINF:3.400000,\n"} {

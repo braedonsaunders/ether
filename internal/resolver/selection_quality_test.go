@@ -194,7 +194,7 @@ func TestPresumedUpscalesRankBelowHDRemux(t *testing.T) {
 		ShowTitle: "Firefly", ShowYear: 2002, Title: "Safe", Season: 1, Episode: 5, Runtime: 44 * time.Minute, Language: "en"}
 	ids, trace := rankFor(t, title, nil,
 		rel("fps", "Firefly.S01E05.2160p.60FPS.AAC.5.1.H265.10bit-Zero00", 3<<10),
-		rel("bd4k", "Firefly.S01E05.2160p.BluRay.x265.10bit.HDR-GRP", 4<<10),
+		rel("bd4k", "Firefly.S01E05.2160p.BluRay.x265.10bit-GRP", 4<<10),
 		rel("remux", "Firefly.S01E05.Safe.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-NOGRP", 7<<10),
 	)
 	if len(ids) != 3 || ids[0] != "remux" {

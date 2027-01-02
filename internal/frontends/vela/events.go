@@ -76,6 +76,11 @@ func (i *instance) watchSession(viewer *frontend.Viewer, device frontend.Device,
 		t := time.NewTicker(250 * time.Millisecond)
 		defer t.Stop()
 		output := t.C
+		// The warm can finish between the first plan and this subscription.
+		s.mu.Lock()
+		item := s.item
+		s.mu.Unlock()
+		i.refreshSessionSkipMarkers(ctx, s, viewer.ID, item)
 		for {
 			select {
 
@@ -166,6 +171,10 @@ func (i *instance) watchSession(viewer *frontend.Viewer, device frontend.Device,
 			case e, ok := <-events:
 				if !ok {
 					events = nil
+					continue
+				}
+				if e.Type == "SessionMarkersWarmed" {
+					i.refreshSessionSkipMarkers(ctx, s, e.ViewerID, e.Item)
 					continue
 				}
 				if e.SessionID != id {

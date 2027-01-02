@@ -32,7 +32,7 @@ func (c *Catalog) titlePickerRanks(ctx context.Context, q searchQuery, movie, sh
 	if show {
 		types = append(types, core.TypeShow)
 	}
-	arms, err := c.titlePostingArms(ctx, q, types, false, false, false)
+	m, err := c.matchTitles(ctx, q, types, false, true)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -40,8 +40,7 @@ func (c *Catalog) titlePickerRanks(ctx context.Context, q searchQuery, movie, sh
 	// scorer rejects enough to leave a short page, use its full budget.
 	window := min(searchMaxCandidates, 4*limit)
 	for {
-		source := c.renderPostingRanks(ctx, arms, "", nil, window, false, true).groupTitles()
-		hits, err := c.readLexemeRankSource(ctx, source, UnmatchedTitleName, window)
+		hits, err := c.nameMatches(ctx, m, UnmatchedTitleName, window)
 		if err != nil || len(hits) == 0 {
 			return nil, nil, nil, err
 		}

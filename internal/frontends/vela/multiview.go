@@ -67,10 +67,14 @@ func (i *instance) multiviewAvailable() bool {
 	return ok && mv.MultiviewAvailable()
 }
 
-func sendProviderConnectionCap(w http.ResponseWriter, languages ...string) {
+func sendProviderConnectionCap(w http.ResponseWriter, err error, languages ...string) {
+	message := frontend.RecordingHoldsMessage(err, languages...)
+	if message == "" {
+		message = frontend.ProviderBusyMessage(err, languages...)
+	}
 	send(w, http.StatusConflict, object{"error": object{
 		"class": "capacity", "code": frontend.PlaybackCapacityCode,
-		"message": frontend.PlaybackUnavailableMessage(languages...), "retry": object{"allowed": false},
+		"message": message, "retry": object{"allowed": false},
 	}})
 }
 

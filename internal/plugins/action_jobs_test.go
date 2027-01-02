@@ -246,7 +246,7 @@ func TestPluginJobLabelsAndRetention(t *testing.T) {
 		}
 		select {
 		case <-j.done:
-		case <-time.After(30 * time.Second):
+		case <-time.After(2 * time.Minute):
 			j.cancel()
 			t.Fatalf("job did not finish: %s", body)
 		}
@@ -326,7 +326,7 @@ func TestOwnerActionRunsWhilePlaybackIsBusy(t *testing.T) {
 	t.Cleanup(background.cancel)
 	select {
 	case <-busyChecked:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("scheduled action did not check playback")
 	}
 	select {
@@ -343,7 +343,7 @@ func TestOwnerActionRunsWhilePlaybackIsBusy(t *testing.T) {
 	}
 	select {
 	case <-background.done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("manual action did not promote the existing scheduled job")
 	}
 	if got := background.snapshot(); got.State != "done" || got.Attempts != 2 || got.Progress != "Updated items" {

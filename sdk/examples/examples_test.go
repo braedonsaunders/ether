@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/kit"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
+	"github.com/braedonsaunders/ether/sdk/examples/internal/exampletest"
 )
 
 type fixtureHost struct {
@@ -102,18 +103,7 @@ func fixture(t *testing.T, p string) []byte {
 func TestExamplesPackAndRunHosted(t *testing.T) {
 	for _, name := range []string{"pluto-tv"} {
 		t.Run(name, func(t *testing.T) {
-			pkg, err := kit.LoadDir(name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			raw, err := kit.Pack(pkg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			packed, err := kit.LoadPkgBytes(raw)
-			if err != nil {
-				t.Fatal(err)
-			}
+			packed := exampletest.Pack(t, name)
 			if packed.Manifest.Ether.Runtime.Entry != "dist/plugin.js" {
 				t.Fatal("SDK entry was not bundled")
 			}
@@ -123,7 +113,7 @@ func TestExamplesPackAndRunHosted(t *testing.T) {
 			h.boot = fixture(t, "pluto-tv/tests/fixtures/boot.json")
 			engine := wasm.NewEngine(slog.New(slog.NewTextHandler(io.Discard, nil)))
 			defer engine.Close()
-			rt, err := plugins.HostedRuntimeFactory(engine)(plugins.Installed{ID: packed.Manifest.ID, Manifest: packed.Manifest, Host: h, Files: func(p string) ([]byte, bool) { v, ok := packed.Files[p]; return v, ok }})
+			rt, err := plugins.HostedRuntimeFactory(engine)(exampletest.Installed(packed, h))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -158,18 +148,7 @@ func TestExamplesPackAndRunHosted(t *testing.T) {
 func TestStudioExamplesPackAndConform(t *testing.T) {
 	for _, name := range []string{"tvmaze", "october-after-dark", "canada-live", "easydebrid", "travel-mode", "movie-night", "english-dubs", "smart-lights", "sports", "news-desk"} {
 		t.Run(name, func(t *testing.T) {
-			pkg, err := kit.LoadDir(name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			raw, err := kit.Pack(pkg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			packed, err := kit.LoadPkgBytes(raw)
-			if err != nil {
-				t.Fatal(err)
-			}
+			packed := exampletest.Pack(t, name)
 			report := kit.Check(context.Background(), packed)
 			if !report.OK {
 				t.Fatalf("install conformance: %+v", report.Errors)
@@ -201,22 +180,11 @@ func (fixtureHost) FoldersHashCancel(context.Context, string) (plugins.FolderHas
 // The news desk answers its screen's sources and action inside the real
 // hosted runtime: images as package assets, follows kept per viewer.
 func TestNewsDeskScreenRoutes(t *testing.T) {
-	pkg, err := kit.LoadDir("news-desk")
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := kit.Pack(pkg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	packed, err := kit.LoadPkgBytes(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	packed := exampletest.Pack(t, "news-desk")
 	h := &fixtureHost{kv: map[string][]byte{}}
 	engine := wasm.NewEngine(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	defer engine.Close()
-	rt, err := plugins.HostedRuntimeFactory(engine)(plugins.Installed{ID: packed.Manifest.ID, Manifest: packed.Manifest, Host: h, Files: func(p string) ([]byte, bool) { v, ok := packed.Files[p]; return v, ok }})
+	rt, err := plugins.HostedRuntimeFactory(engine)(exampletest.Installed(packed, h))
 	if err != nil {
 		t.Fatal(err)
 	}

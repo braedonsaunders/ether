@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 // A library holds many episodes called "Home". Beside films and shows they
@@ -72,56 +71,42 @@ func TestEpisodesDoNotLeadAMixedSearchByName(t *testing.T) {
 	}
 	all := []core.MediaType{core.TypeMovie, core.TypeShow, core.TypeSeason, core.TypeEpisode}
 	want := []string{"movie Home", "show Home", "movie Home", "movie Home Alone", "show Homeland"}
-	for _, ranked := range []bool{true, false} {
-		ctx = t.Context()
-		if !ranked {
-			// The ranking an update uses until every posting has its rank.
-			ctx = reqmemo.With(ctx)
-			_, _ = reqmemo.Do(ctx, storedRankReadyKey, func() (bool, error) { return false, nil })
+	whole := search("home", 0, 400, all...)
+	if got := names(whole.Items); len(got) < 6 || !slices.Equal(got[:5], want) || got[5] != "episode Home" {
+		t.Fatalf("home: %q, want %q and then the episodes", got[:min(8, len(got))], want)
+	}
+	if whole.Total != len(whole.Items) || whole.Total != episodes-1+6 || whole.ExactTitlePrefix != 3 || !whole.Named {
+		t.Errorf("home: total %d of %d, exact prefix %d, named %t", whole.Total, len(whole.Items), whole.ExactTitlePrefix, whole.Named)
+	}
+	kept := slices.Clone(whole.Items)
+	RankTitleNames("home", kept)
+	if !slices.Equal(names(kept), names(whole.Items)) {
+		t.Errorf("ordering the page by name again moves titles: %q", names(kept)[:8])
+	}
+	if got := names(search("ozymandias", 0, 10, all...).Items); len(got) != 1 || got[0] != "episode Ozymandias" {
+		t.Errorf("an episode by its name: %q", got)
+	}
+	if page := search("home", 0, 10, core.TypeEpisode); page.ExactTitlePrefix != episodes-1 {
+		t.Errorf("episodes alone: exact prefix %d, want %d", page.ExactTitlePrefix, episodes-1)
+	}
+	if got := names(search("home", 0, 10, core.TypeMovie, core.TypeShow).Items); !slices.Equal(got[:5], want) {
+		t.Errorf("films and shows alone: %q", got)
+	}
+	var paged []core.RatingKey
+	for offset := 0; offset < whole.Total; offset += 40 {
+		page := search("home", offset, 40, all...)
+		if page.Total != whole.Total || page.ExactTitlePrefix != 3 {
+			t.Fatalf("page at %d: total %d, exact prefix %d", offset, page.Total, page.ExactTitlePrefix)
 		}
-		if c.storedRankReady(ctx) != ranked {
-			t.Fatalf("stored ranks in use: %t, want %t", !ranked, ranked)
+		for _, item := range page.Items {
+			paged = append(paged, item.Key)
 		}
-		whole := search("home", 0, 400, all...)
-		if got := names(whole.Items); len(got) < 6 || !slices.Equal(got[:5], want) || got[5] != "episode Home" {
-			t.Fatalf("ranked %t, home: %q, want %q and then the episodes", ranked, got[:min(8, len(got))], want)
-		}
-		if whole.Total != len(whole.Items) || whole.Total != episodes-1+6 || whole.ExactTitlePrefix != 3 || !whole.Named {
-			t.Errorf("ranked %t, home: total %d of %d, exact prefix %d, named %t", ranked, whole.Total, len(whole.Items), whole.ExactTitlePrefix, whole.Named)
-		}
-		kept := slices.Clone(whole.Items)
-		RankTitleNames("home", kept)
-		if !slices.Equal(names(kept), names(whole.Items)) {
-			t.Errorf("ranked %t: ordering the page by name again moves titles: %q", ranked, names(kept)[:8])
-		}
-		if got := names(search("ozymandias", 0, 10, all...).Items); len(got) != 1 || got[0] != "episode Ozymandias" {
-			t.Errorf("ranked %t, an episode by its name: %q", ranked, got)
-		}
-		if page := search("home", 0, 10, core.TypeEpisode); page.ExactTitlePrefix != episodes-1 {
-			t.Errorf("ranked %t, episodes alone: exact prefix %d, want %d", ranked, page.ExactTitlePrefix, episodes-1)
-		}
-		if got := names(search("home", 0, 10, core.TypeMovie, core.TypeShow).Items); !slices.Equal(got[:5], want) {
-			t.Errorf("ranked %t, films and shows alone: %q", ranked, got)
-		}
-		if !ranked {
-			continue // it pages long lists only roughly, for one kind too
-		}
-		var paged []core.RatingKey
-		for offset := 0; offset < whole.Total; offset += 40 {
-			page := search("home", offset, 40, all...)
-			if page.Total != whole.Total || page.ExactTitlePrefix != 3 {
-				t.Fatalf("ranked %t, page at %d: total %d, exact prefix %d", ranked, offset, page.Total, page.ExactTitlePrefix)
-			}
-			for _, item := range page.Items {
-				paged = append(paged, item.Key)
-			}
-		}
-		var once []core.RatingKey
-		for _, item := range whole.Items {
-			once = append(once, item.Key)
-		}
-		if !slices.Equal(paged, once) {
-			t.Errorf("ranked %t: pages of 40 differ from one page: %d and %d titles", ranked, len(paged), len(once))
-		}
+	}
+	var once []core.RatingKey
+	for _, item := range whole.Items {
+		once = append(once, item.Key)
+	}
+	if !slices.Equal(paged, once) {
+		t.Errorf("pages of 40 differ from one page: %d and %d titles", len(paged), len(once))
 	}
 }

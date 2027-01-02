@@ -132,6 +132,9 @@ func ForTitle(t *core.Title) (TitlePoster, bool) {
 	if !core.NeedsGeneratedPoster(t) {
 		return TitlePoster{}, false
 	}
+	if t.Event != nil {
+		return TitlePoster{Key: t.Event.League, Title: t.Title, Kind: "EVENT", Subtitle: t.Event.Label}, true
+	}
 	year := t.Year
 	if year == 0 && !t.Released.IsZero() {
 		year = t.Released.Year()

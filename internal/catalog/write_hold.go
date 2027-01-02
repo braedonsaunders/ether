@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -19,10 +20,21 @@ const (
 	// progress (#1730). On a slow disk a title takes seconds, so summaryPace
 	// makes the chunks there smaller.
 	backgroundSummaryRows = 16
-	detailWriteRows       = 2
-	seasonWriteRows       = 8
-	tallyWriteRows        = 2000
-	facetWriteRows        = 100
+	// titleLockRows bounds the titles a transaction writes. PostgreSQL's triggers take
+	// advisory locks for each (its genres, the airing of its series) and hold them until it
+	// commits, and with its own settings the server has room for some ten thousand in all.
+	titleLockRows = 1000
+	// collectionWriteRows is a part of a list there (UpsertCollectionTitlesAt).
+	collectionWriteRows = 256
+	detailWriteRows     = 2
+	seasonWriteRows     = 8
+	// postgresSeasonRows is seasonWriteRows on PostgreSQL. Its writers don't
+	// queue behind each other: a chunk holds its own series only, for about a
+	// tenth of a second. Each chunk works out the dates of the whole series
+	// again, so small ones made a viewer wait who opens a long season first.
+	postgresSeasonRows = 128
+	tallyWriteRows     = 2000
+	facetWriteRows     = 100
 )
 
 func (c *Catalog) runWriteChunk(ctx context.Context, write func(context.Context, *sql.Tx) error) error {
@@ -45,8 +57,11 @@ const catalogWriteAttempts = 8
 // until they commit (untilWritten).
 type untilWrittenKey struct{}
 
+// busyWritePause is between two tries of a sync's write on a locked SQLite database.
+const busyWritePause = time.Second
+
 // untilWritten makes every catalogue write under ctx retry an aborted
-// transaction until it commits or ctx ends. A catalogue sync runs so: a
+// transaction until it commits or ctx ends. So does one that found SQLite locked. A catalogue sync runs so: a
 // serialization failure or a deadlock means another writer committed or
 // holds the rows, and the retry waits for it (retryCatalogWrite), so a busy
 // catalogue slows a sync down and never fails it. Every
@@ -80,7 +95,23 @@ func (c *Catalog) retryCatalogWrite(ctx context.Context, write func(context.Cont
 	ctx, release := withoutProviderBudget(ctx)
 	defer release()
 	if store.DialectOf(c.db) != store.Postgres {
-		return store.GiveWayToSaves(ctx, c.db, write)
+		for attempt := 1; ; attempt++ {
+			err := store.GiveWayToSaves(ctx, c.db, write)
+			if err == nil || ctx.Value(untilWrittenKey{}) == nil || !store.IsDatabaseWriteContention(err) || ctx.Err() != nil {
+				return err
+			}
+			// Somebody held the database for longer than SQLite waits, ten seconds.
+			// Nothing of this write is stored. It has waited already, so the pause
+			// is only for the disk.
+			c.abortedWrites.Add(1)
+			if attempt%catalogWriteAttempts == 0 {
+				c.log.Warn("catalog: the database is still locked, retrying", "attempts", attempt, "err", err)
+			}
+			c.log.Debug("catalog: the database was busy, writing again", "attempt", attempt, "err", err)
+			if !sleepCtx(ctx, busyWritePause) {
+				return ctx.Err()
+			}
+		}
 	}
 	nested := ctx.Value(catalogWriteRunKey{}) != nil
 	persistent := ctx.Value(untilWrittenKey{}) != nil
@@ -196,6 +227,27 @@ func (c *Catalog) tryWriteChunk(ctx context.Context, opts *sql.TxOptions, write 
 // long they held the writer, those that gave way included.
 type writeHeldKey struct{}
 
+// slowTitle is from when on a single title held the writer so long that the log
+// tells it.
+const slowTitle = time.Second
+
+// noteSlowTitle logs once how many entries the search has of a title that held
+// SQLite's writer that long by itself. A title is not split: it is seen whole.
+func (c *Catalog) noteSlowTitle(ctx context.Context, titles []core.Title) {
+	held, ok := ctx.Value(writeHeldKey{}).(*time.Duration)
+	if !ok || *held < slowTitle || len(titles) != 1 {
+		return
+	}
+	c.slowTitle.Do(func() {
+		var entries, credits int
+		if err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM catalog_search_postings WHERE key=?),(SELECT COUNT(*) FROM catalog_credits WHERE key=?)`,
+			titles[0].Key, titles[0].Key).Scan(&entries, &credits); err != nil {
+			return
+		}
+		c.log.Warn("catalog: storing one title held the database for long", "held", *held, "type", titles[0].Type, "search_entries", entries, "credits", credits)
+	})
+}
+
 // summaryPace is how many titles a chunk takes on this disk at most: 0 until
 // one held SQLite's writer for longer than syncWriteHold. Then the next chunks,
 // whoever writes them, are halves of it, down to one title, so that their few
@@ -227,9 +279,47 @@ func (p *summaryPace) note(titles int, held time.Duration) {
 	p.rows.Store(int64(most))
 }
 
+// slowChunk is what a chunk of the sync takes, reading included, from which on
+// the disk gets a rest after it (restAfter).
+const slowChunk = 50 * time.Millisecond
+
+// restingWriteKey marks a write of the sync, behind which nobody waits. Other background
+// writes can have a person behind them: the details of a page that is open are saved in
+// the same line as those that a refresh brings.
+type restingWriteKey struct{}
+
+// resting marks ctx for the writes of a sync. The first one of a server does not rest:
+// somebody has just set it up and waits for the films.
+func (c *Catalog) resting(ctx context.Context) context.Context {
+	if c.getMeta(ctx, "last_sync") == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, restingWriteKey{}, true)
+}
+
+// restAfter gives the disk a rest after a chunk of the sync that it worked on for that
+// long. A quick one needs none.
+func (c *Catalog) restAfter(ctx context.Context, worked time.Duration) error {
+	if worked <= slowChunk || ctx.Value(restingWriteKey{}) == nil || store.DialectOf(c.db) != store.SQLite {
+		return nil
+	}
+	if !sleepCtx(ctx, worked) {
+		return ctx.Err()
+	}
+	return nil
+}
+
+// payForWrites is store.PayForWrites. A test sees who calls it.
+var payForWrites = store.PayForWrites
+
 // writePaced writes count titles in chunks of at most rows. Before one it calls
-// next, if set.
-func (c *Catalog) writePaced(ctx context.Context, count, rows int, next func() error, write func(ctx context.Context, start, end int) error) error {
+// next, if set. On SQLite it then has ahead, if set, read what the chunk needs,
+// which holds nobody up. The sync (resting) rests on a slow disk after each chunk
+// for as long as that worked: the disk is what everybody else waits for, also
+// when nobody waits for the writer. A chunk that gave way to a save goes on with
+// half of its titles, down to one: all of them would hold the writer for as long
+// again.
+func (c *Catalog) writePaced(ctx context.Context, count, rows int, next func() error, ahead func(ctx context.Context, start, end int), write func(ctx context.Context, start, end int) error) error {
 	sqlite := store.DialectOf(c.db) == store.SQLite
 	for start, end := 0, 0; start < count; start = end {
 		if next != nil {
@@ -245,16 +335,62 @@ func (c *Catalog) writePaced(ctx context.Context, count, rows int, next func() e
 			continue
 		}
 		end = min(start+c.summaryPace.limit(rows), count)
-		var held time.Duration
-		if err := write(context.WithValue(ctx, writeHeldKey{}, &held), start, end); err != nil {
-			return err
+		began := time.Now()
+		if ahead != nil {
+			ahead(ctx, start, end)
 		}
-		c.summaryPace.note(end-start, held)
+		read := time.Since(began)
+		worked := read
+		for {
+			var held time.Duration
+			chunk := context.WithValue(ctx, writeHeldKey{}, &held)
+			if end-start > 1 {
+				chunk = store.Splittable(chunk)
+			}
+			// The disk has first what was written before. Only the sync waits for that:
+			// behind any other write there can be a person, also one that a refresh began.
+			sync := ctx.Value(restingWriteKey{}) != nil
+			left := 0
+			if sync {
+				var err error
+				if left, err = payForWrites(ctx, store.WorkDB(ctx, c.db)); err != nil {
+					return err
+				}
+			}
+			err := write(chunk, start, end)
+			gaveWay := end-start > 1 && store.GaveWay(err)
+			if err != nil && !gaveWay {
+				return err
+			}
+			worked += held
+			price := time.Duration(0)
+			if sync {
+				price = store.WritePrice(ctx, store.WorkDB(ctx, c.db), left)
+			}
+			c.summaryPace.note(end-start, store.ChunkHeld(held, price, syncWriteHold))
+			if !gaveWay {
+				break
+			}
+			end = start + c.summaryPace.limit((end-start)/2)
+		}
+		if end < count {
+			if err := c.restAfter(ctx, worked); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
 
-func (c *Catalog) writeSummaryChunks(ctx context.Context, count int, write func(ctx context.Context, start, end int) error) error {
+// seasonRows is how many episodes one transaction writes at most.
+func (c *Catalog) seasonRows() int {
+	if store.DialectOf(c.db) == store.Postgres {
+		return postgresSeasonRows
+	}
+	return seasonWriteRows
+}
+
+func (c *Catalog) writeSummaryChunks(ctx context.Context, count int, ahead func(ctx context.Context, start, end int), write func(ctx context.Context, start, end int) error) error {
 	ctx, release := withoutProviderBudget(ctx)
 	defer release()
 	rows := summaryWriteRows
@@ -265,7 +401,7 @@ func (c *Catalog) writeSummaryChunks(ctx context.Context, count int, write func(
 	if small := ctx.Value(chartWriteKey{}) != nil && count <= trendPoolSize; count > 1 && !small {
 		next = func() error { return store.WaitWALBudget(ctx, c.db) }
 	}
-	return c.writePaced(ctx, count, rows, next, write)
+	return c.writePaced(ctx, count, rows, next, ahead, write)
 }
 
 // chartWriteKey marks the write of one trending chart: at most trendPoolSize

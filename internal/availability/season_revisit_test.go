@@ -398,7 +398,7 @@ func TestFollowedSeasonLiveSearchSpendsIndexerAllowance(t *testing.T) {
 		case kind == "caps":
 			fmt.Fprint(w, string(caps))
 		case kind == "grab":
-			fmt.Fprint(w, `<?xml version="1.0"?><nzb><file/></nzb>`)
+			fmt.Fprint(w, fixtureNZB)
 		case hasRelease:
 			fmt.Fprint(w, strings.NewReplacer("Boundary.Bay.S01E01", "Small.Town.Test.S01E02", "{{BASE}}", "http://"+r.Host).Replace(string(tv)))
 		default:
@@ -472,8 +472,11 @@ func TestFollowedSeasonLiveSearchSpendsIndexerAllowance(t *testing.T) {
 	mu.Unlock()
 	x.now = x.now.Add(seasonRevealCooldown)
 	x.pass()
-	if !x.gateOpen(x.e2) || hits["grab"] != 1 || searchHits() != before+1 {
-		t.Fatalf("fresh NZB did not open the gate with one search and one grab: %v", hits)
+	if hits["grab"] != 1 || searchHits() != before+1 {
+		t.Fatalf("fresh NZB used %d new searches and %d grabs, want 1 each", searchHits()-before, hits["grab"])
+	}
+	if !x.gateOpen(x.e2) {
+		t.Fatal("the verified NZB did not open the gate")
 	}
 	var checks int
 	if err := x.db.QueryRowContext(x.ctx, `SELECT used FROM availability_budget WHERE resource='checks'`).Scan(&checks); err != nil || checks != 1 {

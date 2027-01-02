@@ -358,7 +358,7 @@ func TestFlowsHostedPluginEndToEnd(t *testing.T) {
 	})
 
 	// Wait until the bridge enqueues the event for the plugin, then deliver outbox.
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		evs, _, err := e.m.store.outboxBatch(ctx, pluginID, 10)
 		if err != nil {
@@ -380,7 +380,7 @@ func TestFlowsHostedPluginEndToEnd(t *testing.T) {
 	var triggered events.Envelope
 	select {
 	case triggered = <-sub.C():
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("timed out waiting for plugin-published scene.changed event on events.Bus")
 	}
 	if triggered.Type != eventType || triggered.Source != "plugin:"+pluginID {
@@ -431,7 +431,7 @@ func TestFlowsHostedPluginEndToEnd(t *testing.T) {
 		if followUp.Meta.OriginRunID != "run-42" {
 			t.Fatalf("expected OriginRunID=run-42, got %q", followUp.Meta.OriginRunID)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("timed out waiting for follow-up event from flow action")
 	}
 

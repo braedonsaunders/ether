@@ -134,9 +134,9 @@ func (r *Runtime) terminalOperation(ctx context.Context, peer nodewire.Identity,
 		if q.Stop {
 			source.retiring = true
 		}
-		binding, life, handle := source.binding, source.life, source.handle
+		binding, life, handle, released := source.binding, source.life, source.handle, source.released
 		r.mu.Unlock()
-		if binding || life == nil {
+		if binding || life == nil && !released {
 			return reply, nil
 		}
 		if q.Stop {
@@ -148,12 +148,21 @@ func (r *Runtime) terminalOperation(ctx context.Context, peer nodewire.Identity,
 					return terminalReply{}, ErrPending
 				}
 			}
-			if e = r.o.Playback.RetireSource(source.playID, life); e != nil {
-				return terminalReply{}, ErrPending
+			released = released || r.releaseHeld(source, q.Fence.Session)
+			if !released {
+				if e = r.o.Playback.RetireSource(source.playID, life); e != nil {
+					return terminalReply{}, ErrPending
+				}
 			}
 			r.mu.Lock()
 			source.sealed = true
 			r.mu.Unlock()
+		}
+		if released {
+			if r.sourceJoined(source) && r.bytes.Pending(scopeForRoute(route)) == 0 {
+				reply.State = remotetranscode.TerminalRetired
+			}
+			return reply, nil
 		}
 		select {
 		case <-life.Done():

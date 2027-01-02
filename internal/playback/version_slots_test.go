@@ -45,12 +45,6 @@ func TestConfiguredVersionSlotResume(t *testing.T) {
 	if err != nil || !picked.Resolution.MatchesVersion(selector) || picked.Resolution.Release.ID != "B" {
 		t.Fatalf("slot pick: %+v %v", picked, err)
 	}
-	h.m.mu.Lock()
-	stale := h.m.preferenceStaleLocked(t.Context(), movieKey, selector, h.m.now())
-	h.m.mu.Unlock()
-	if stale {
-		t.Fatal("logical success marked unavailable")
-	}
 	h.m.Stop(picked.ID)
 	resumed, err := h.m.PrepareVariant(ctx, owner, movieKey, caps, selector)
 	if err != nil || !resumed.Resolution.MatchesVersion(selector) || resumed.Resolution.Release.ID != "B" {
@@ -58,33 +52,20 @@ func TestConfiguredVersionSlotResume(t *testing.T) {
 	}
 	h.m.Stop(resumed.ID)
 
-	// Stale-pick memory is keyed per concrete release, never per menu slot.
 	missingSlot := selector + "-unavailable"
 	h.m.deps.Resolver = slotTestResolver{Resolver: h.resolver, selector: missingSlot, release: "missing"}
 	fallback, err := h.m.PrepareVariant(ctx, owner, movieKey, caps, missingSlot)
 	if err != nil || fallback == nil || fallback.Resolution.MatchesVersion(missingSlot) {
 		t.Fatalf("unavailable slot fallback: %+v %v", fallback, err)
 	}
-	h.m.mu.Lock()
-	slotStale := h.m.preferenceStaleLocked(t.Context(), movieKey, missingSlot, h.m.now())
-	h.m.mu.Unlock()
-	if slotStale {
-		t.Fatal("menu slot must not be latched into stale-pick cooldown")
-	}
 	h.m.Stop(fallback.ID)
 
-	// Exact concrete-release picks still keep their per-release fallback cooldown.
 	h.m.deps.Resolver = h.resolver
 	exactFallback, err := h.m.PrepareVariant(ctx, owner, movieKey, caps, "missing")
 	if err != nil || exactFallback == nil || exactFallback.Resolution.Release.ID != "A" {
 		t.Fatalf("exact missing fallback: %+v %v", exactFallback, err)
 	}
-	h.m.mu.Lock()
-	exactStale := h.m.preferenceStaleLocked(t.Context(), movieKey, "missing", h.m.now())
-	h.m.mu.Unlock()
-	if !exactStale {
-		t.Fatal("exact missing release did not retain per-release fallback cooldown")
-	}
+
 }
 
 func TestConfiguredVersionSlotResumePersistsSelectorAndPreservesAuto(t *testing.T) {
@@ -210,14 +191,14 @@ func (r *slotFailoverResolver) ObserveViewerChoice(_ context.Context, _ core.Res
 	r.mu.Unlock()
 }
 
-func TestPickedSlotStaleMemoryKeyedPerReleaseAndStepDownPreservesAuto(t *testing.T) {
+func TestPickedSlotRetriesAndStepDownPreservesAuto(t *testing.T) {
 	ctx := context.Background()
 	slot1080 := core.VersionSelectorPrefix + "eyJrIjoidGllciIsImgiOjEwODB9"
 
 	uhd := mkv("UHD", 30000, time.Minute)
 	uhd.Height = 2160
 	hdDead := mkv("HD1", 10000, time.Minute)
-	hdDead.OpenErr = core.ErrArticleMissing
+	hdDead.OpenErr = core.ErrSourceUnavailable
 	hdGood := mkv("HD2", 9500, time.Minute)
 	sd := mkv("SD1", 4000, time.Minute)
 	sd.Height = 720
@@ -252,19 +233,10 @@ func TestPickedSlotStaleMemoryKeyedPerReleaseAndStepDownPreservesAuto(t *testing
 	stopAndWait(autoSess.ID)
 
 	// First pick of 1080p fails when HD1 cannot open and no lower tier is offered:
-	// must fail instead of playing 4K Auto, record HD1 stale, and NOT latch slot1080.
+	// must fail instead of playing 4K Auto, then try HD1 again on the next press.
 	if got, err := h.m.PrepareVariant(ctx, owner, movieKey, caps, slot1080); err == nil || got != nil {
 		t.Fatalf("dead 1080p slot without lower copy = %+v, %v; want error (never 4K Auto)", got, err)
 	}
-	hd1Stale := h.m.isReleaseStale(t.Context(), movieKey, "HD1")
-	h.m.mu.Lock()
-	slotStale := h.m.preferenceStaleLocked(t.Context(), movieKey, slot1080, h.m.now())
-	h.m.mu.Unlock()
-	if !hd1Stale || slotStale {
-		t.Fatalf("stale state: hd1=%v slot=%v; want hd1=true slot=false", hd1Stale, slotStale)
-	}
-
-	// Repeat pick of 1080p within 10 minutes must exclude HD1 and move on to HD2.
 	res.mu.Lock()
 	res.slotOrder = []string{"HD1", "HD2"}
 	res.seenExcludes = nil
@@ -276,13 +248,13 @@ func TestPickedSlotStaleMemoryKeyedPerReleaseAndStepDownPreservesAuto(t *testing
 	res.mu.Lock()
 	excludes := res.seenExcludes
 	res.mu.Unlock()
-	if len(excludes) == 0 || !slices.Contains(excludes[0], "HD1") {
-		t.Fatalf("repeat slot pick excludes = %v, want HD1 excluded on first resolve", excludes)
+	if len(excludes) == 0 || slices.Contains(excludes[0], "HD1") {
+		t.Fatalf("repeat slot pick excludes = %v, want HD1 available on first resolve", excludes)
 	}
 	stopAndWait(second.ID)
 
 	// Now break HD2 (the resumed 1080p copy) and offer a 720p step-down:
-	// - openInitial must fail over off broken resumed HD2, mark HD2 stale, and step down to SD1
+	// - openInitial must fail over off broken resumed HD2, and step down to SD1
 	// - live repeat request for slot1080 reuses the stepped-down session
 	// - neither saveResume nor ObserveViewerChoice binds SD1 to slot1080 or overwrites Auto
 	hdGood.OpenErr = core.ErrArticleMissing
@@ -294,9 +266,6 @@ func TestPickedSlotStaleMemoryKeyedPerReleaseAndStepDownPreservesAuto(t *testing
 	stepped, err := h.m.PrepareVariant(ctx, owner, movieKey, caps, slot1080)
 	if err != nil || stepped.Resolution.Release.ID != "SD1" || stepped.Resolution.QualityFallback == "" {
 		t.Fatalf("step-down pick = %+v, %v; want SD1 with QualityFallback", stepped, err)
-	}
-	if !h.m.isReleaseStale(t.Context(), movieKey, "HD2") {
-		t.Fatal("broken resumed 1080p release HD2 was not recorded as stale")
 	}
 	reused, err := h.m.PrepareVariant(ctx, owner, movieKey, caps, slot1080)
 	if err != nil || reused.ID != stepped.ID {

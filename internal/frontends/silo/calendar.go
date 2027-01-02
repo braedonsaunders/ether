@@ -33,7 +33,7 @@ func validationFailure(w http.ResponseWriter, location, code, detail string) {
 func (i *instance) calendar(w http.ResponseWriter, r *http.Request) {
 	v, token, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if r.Header.Get("X-Profile-Id") == "" {

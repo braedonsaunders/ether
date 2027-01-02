@@ -1,7 +1,7 @@
 package core
 
 import (
-	"context"
+	"slices"
 	"sort"
 )
 
@@ -15,31 +15,21 @@ func IsTMDBMatchRow(id string) bool {
 	return false
 }
 
-type detailCollectionPolicyKey struct{}
-
-// WithDetailCollectionPolicy evaluates membership without applying the
-// discovery release gate. Viewer rules and library access still apply.
-func WithDetailCollectionPolicy(ctx context.Context) context.Context {
-	return context.WithValue(ctx, detailCollectionPolicyKey{}, true)
-}
-
-func DetailCollectionPolicy(ctx context.Context) bool {
-	enabled, _ := ctx.Value(detailCollectionPolicyKey{}).(bool)
-	return enabled
-}
-
-// SortDetailCollection orders dated films newest first, followed by undated films.
+// SortDetailCollection puts the films of a series in their order: the oldest first.
 func SortDetailCollection(items []Title) {
 	sort.SliceStable(items, func(i, j int) bool {
 		a, b := items[i], items[j]
 		if a.Released.Equal(b.Released) {
 			return a.Key < b.Key
 		}
-		if a.Released.IsZero() || b.Released.IsZero() {
-			return b.Released.IsZero()
-		}
-		return a.Released.After(b.Released)
+		return a.Released.Before(b.Released)
 	})
+}
+
+// DetailCollectionAlone reports whether a film's series row has no film but the
+// opened one.
+func DetailCollectionAlone(items []Title, current RatingKey) bool {
+	return !slices.ContainsFunc(items, func(item Title) bool { return item.Key != current })
 }
 
 // LimitDetailCollection keeps the opened film in a count-limited shelf

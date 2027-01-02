@@ -20,12 +20,12 @@ func TestPackEvidenceReason(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := core.Release{Name: tc.release, Info: releaseparse.Parse(tc.release), Protocol: tc.protocol}
-			if got := packEvidenceReason(r, sreq); got != tc.want {
+			if got := packEvidenceReason(r, sreq, false); got != tc.want {
 				t.Fatalf("%q = %q, want %q (parsed %+v)", tc.release, got, tc.want, r.Info)
 			}
 		})
 	}
-	if got := packEvidenceReason(core.Release{Info: core.ReleaseInfo{FullSeason: true}}, core.SearchRequest{Type: core.TypeMovie}); got != "" {
+	if got := packEvidenceReason(core.Release{Info: core.ReleaseInfo{FullSeason: true}}, core.SearchRequest{Type: core.TypeMovie}, false); got != "" {
 		t.Fatalf("movie request: %q", got)
 	}
 }

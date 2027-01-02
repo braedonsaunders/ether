@@ -51,7 +51,7 @@ export interface HouseholdLanguage {
   region: string;
   /** ISO 639 / BCP-47 audio code, or ORIGINAL_AUDIO. */
   audio: string;
-  /** ISO 639 / BCP-47 subtitle code. Subtitle mode is left alone. */
+  /** ISO 639 / BCP-47 subtitle code. */
   subtitle: string;
 }
 
@@ -257,14 +257,19 @@ export function householdLanguageFor(input: {
 
 /**
  * Household defaults the playback fallback reads: user 0 audioLanguages,
- * then subtitleLanguages. Subtitle mode is copied through unchanged.
+ * then subtitleLanguages. The first setup also turns subtitles on for audio in
+ * another language: whoever names a language wants to understand the first film.
+ * Later, and on a restored server with a language of its own, the mode is left alone.
  * Original-language audio sets preferOriginal and leaves any secondary
  * audio list that was already stored with that flag.
  */
 export function projectHouseholdRules<T extends StreamRules>(
   existing: T,
   choice: HouseholdLanguage,
-  fields = { audio: true, subtitle: true },
+  fields: { audio: boolean; subtitle: boolean; firstSetup?: boolean } = {
+    audio: true,
+    subtitle: true,
+  },
 ): T {
   const preferOriginal = choice.audio === ORIGINAL_AUDIO;
   const audio = normalizeTrackLanguage(choice.audio);
@@ -282,5 +287,8 @@ export function projectHouseholdRules<T extends StreamRules>(
           : existing.audioLanguages,
     }),
     ...(fields.subtitle && subtitle.length >= 2 && { subtitleLanguages: [subtitle] }),
+    ...(fields.firstSetup &&
+      !existing.subtitleLanguages.length &&
+      existing.subtitleMode === "off" && { subtitleMode: "foreign-only" }),
   };
 }

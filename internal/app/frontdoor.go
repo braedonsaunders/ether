@@ -43,9 +43,10 @@ type frontDoor struct {
 	dbOutage    atomic.Pointer[startup.DatabaseOutage]
 	log         *slog.Logger
 
-	ln   net.Listener
-	srv  *http.Server
-	errc chan error
+	ln    net.Listener
+	srv   *http.Server
+	media *mediaHold
+	errc  chan error
 	// port is the port bound; moved is set when the default port was busy
 	// and a fallback was taken (the App saves it once settings are open).
 	port  int
@@ -195,6 +196,7 @@ func (f *frontDoor) serve(ln net.Listener) {
 		IdleTimeout:       120 * time.Second,
 		ErrorLog:          slog.NewLogLogger(f.log.Handler(), slog.LevelDebug),
 	}
+	f.media = holdPlayMedia(f.srv, f.log)
 	go func() { f.errc <- f.srv.Serve(dl) }()
 }
 

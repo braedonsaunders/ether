@@ -86,6 +86,9 @@ func payloadMatchesTitle(nzb []byte, title *core.Title) bool {
 		addonEpisodeSeriesConflict(baseInfo.Title, title, p.Target) {
 		return false
 	}
+	if p.Target != nil && p.Target.ThroughNumbered {
+		return releaseparse.ThroughNumberedFile(normPath, season, episode, absolute)
+	}
 	// The file's own season, else the one its nearest season folder
 	// names: in a range pack "Show.S01-S05/S02/..." the whole path reads
 	// as seasons 1 to 5 and would accept another season's file.
@@ -95,6 +98,7 @@ func payloadMatchesTitle(nzb []byte, title *core.Title) bool {
 		fullInfo.Seasons = folderSeasons
 	}
 	matchesEpisode := func(info core.ReleaseInfo) bool {
+		absolute := comparedNumber(p.Target, info, season, episode, absolute)
 		req := broadcastSearchRequest(title)
 		if match, targeted := releaseparse.BroadcastFileMatch(info, p.Target); targeted {
 			return match && p.Target.AirDate == req.Released.UTC().Format(time.DateOnly)
@@ -142,6 +146,17 @@ func payloadMatchesTitle(nzb []byte, title *core.Title) bool {
 			p.Target != nil && slices.ContainsFunc(p.Target.Aliases, func(n core.EpisodeNumber) bool { return slices.Contains(baseInfo.Seasons, n.Season) })
 	}
 	return true
+}
+
+// comparedNumber is what a bare number of info is compared with. A season-local
+// target counts from its season's start, but only for a name that states no
+// season or that one: a file of another season stays another episode.
+func comparedNumber(target *core.ReleaseTarget, info core.ReleaseInfo, season, episode, absolute int) int {
+	if target != nil && target.SeasonLocal && episode > 0 &&
+		(len(info.Seasons) == 0 || len(info.Seasons) == 1 && info.Seasons[0] == season) {
+		return episode
+	}
+	return absolute
 }
 
 const playbackIdentityFailureTTL = 5 * time.Minute
@@ -338,6 +353,10 @@ func (m *Manager) releaseIdentityRejection(ctx context.Context, rel core.Release
 	if len(info.Episodes) == 0 && !info.FullSeason && info.AirDate == "" {
 		info = releaseparse.Parse(rel.Name)
 	}
+	absolute = comparedNumber(rel.Target, info, season, episode, absolute)
+	if stalePackTarget(&rel, &info) {
+		return "torrent_target_identity"
+	}
 	date, reason := m.broadcastReleaseMatch(ctx, title, rel)
 	if reason != "" {
 		return reason
@@ -408,14 +427,15 @@ func (m *Manager) releaseIdentityRejection(ctx context.Context, rel core.Release
 	if (rel.OpensOnDemand() || addonEpisode) && season > 0 && !title.IsAnime() && addonEpisodeSeriesConflict(info.Title, title, rel.Target) {
 		return "addon_series_title"
 	}
-	year := releaseparse.EpisodeSeriesYear(rel.Name, rel.Info.Year)
+	year := releaseparse.EpisodeSeriesYearFor(&rel, title.ShowYear)
 	dailyMatch := daily && (releaseparse.TitleMatchesAny(info, title.ShowTitle, title.ShowAlternativeTitles) ||
 		releaseparse.TitleMatchesAny(info, title.ShowOriginalTitle, []string{title.ShowEnglishTitle}) ||
-		(rel.Target != nil && releaseparse.TitleMatchesAny(info, title.ShowTitle, rel.Target.ShowTitles)))
+		(rel.Target != nil && releaseparse.TitleMatchesAny(info, title.ShowTitle, rel.Target.ShowTitles)) ||
+		releaseparse.DatedSeriesMatches(info, title.ShowTitle))
 	if daily && !idMatch && !dailyMatch {
 		return "daily_episode_identity"
 	}
-	if !releaseparse.SeriesYearMatches(year, title.ShowYear) {
+	if !releaseparse.EpisodeYearMatches(year, title.ShowYear, cmp.Or(title.EpisodeAirDate, title.Released).Year()) {
 		return "series_year"
 	}
 	if !daily && releaseparse.ExactNumberedEpisode(rel.Name, info, season, episode) {
@@ -455,9 +475,19 @@ func addonEpisodeSeriesConflict(name string, title *core.Title, target *core.Rel
 	return releaseparse.SeriesTitleConflicts(name, title.ShowTitle, title.Countries, aliases)
 }
 
+// Older multi-season descriptors selected bare numbers as local episodes.
+// Resolve them again so the file is checked against the current numbering.
+func stalePackTarget(rel *core.Release, info *core.ReleaseInfo) bool {
+	return rel.Target != nil && !rel.Target.ThroughNumbered && info.FullSeason &&
+		len(info.Seasons) > 1 && releaseparse.RussianSeries(rel.Name, info)
+}
+
 // rememberedReleaseMatchesTitle delegates to current resolver identity rules
 // when supported, including its owner-pin exemption.
 func (m *Manager) rememberedReleaseMatchesTitle(ctx context.Context, rel core.Release, title *core.Title) bool {
+	if stalePackTarget(&rel, &rel.Info) {
+		return false
+	}
 	if checker, ok := m.deps.Resolver.(interface {
 		RememberedReleaseAllowed(context.Context, *core.Title, core.Release) bool
 	}); ok {
@@ -505,7 +535,7 @@ func pinnedOpenError(rel core.Release, err error) error {
 	if errors.Is(err, core.ErrNotAvailable) && reason == core.ErrNotAvailable.Error() {
 		reason = "the media file could not be opened"
 	}
-	return &core.PinnedReleaseError{Release: OwnerError(errors.New(rel.Name)), Reason: reason}
+	return &core.PinnedReleaseError{Release: OwnerError(errors.New(rel.Name)), Reason: reason, Cause: err}
 }
 
 func (m *Manager) notePinnedFailure(ctx context.Context, s *session, rel core.Release, err error) bool {
@@ -653,7 +683,7 @@ func (m *Manager) ownerChoiceCovers(s *session, releaseID string) bool {
 // explicitly attached them to. Plain targets retain the existing checks.
 func targetEpisodeNumbers(target *core.ReleaseTarget, season, episode int) (int, int, bool) {
 	if target != nil && target.SeasonSplit &&
-		(target.CanonicalSeason != 1 || target.CanonicalEpisode <= 1 || target.Season <= 1) {
+		(target.CanonicalSeason < 1 || target.CanonicalEpisode < 1 || target.Season < 1) {
 		return season, episode, false
 	}
 	if target == nil || target.CanonicalEpisode <= 0 {

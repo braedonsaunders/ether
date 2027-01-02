@@ -129,7 +129,10 @@ type hostServices struct {
 // Server is the PMS API handler. It is an http.Handler; call Close on
 // shutdown to stop background work and notification streams.
 type Server struct {
+	// openingWait replaces firstOpeningWait where it isn't 0.
+	openingWait         time.Duration
 	titlePages          titlePageLookups
+	listed              listedTitles
 	detailBursts        frontend.DetailBurstTracker
 	liveFavoriteJobs    *bgQueue
 	liveFavoriteRefresh sync.Map
@@ -164,6 +167,7 @@ type Server struct {
 	emittedHubSerial      uint64
 	hubPresentation       map[string]presentedHub
 	relatedRenderWarnings sync.Map
+	shortPageWarnings     sync.Map // by section: said once
 
 	historyMu         sync.Mutex
 	historyBoundaries map[historyBoundaryKey]historyBoundary
@@ -225,12 +229,15 @@ type Server struct {
 	plexMeta          frontend.LibraryMetadata
 	variantIDs        *variantIDRegistry
 	playIDs           *playIdentities
+	partPlays         partPlays
 	trackRestarts     *trackRestarts
 	versionFlows      *versionFlowStore
 	variantWatch      variantWatches
 	releaseChoices    releaseChoices
 	plezyReasks       plezyReaskStore
 	queueProbeWaits   queueProbeWaits
+	rowsWithoutFacts  rowsWithoutFacts
+	pickedPresses     pickedPresses
 	downloads         frontend.DownloadQueueStore
 	queues            frontend.PlayQueues
 	sessions          *sessionActivities
@@ -348,7 +355,7 @@ func NewServer(d Deps) *Server {
 	s.usePlaybackBroker(host.Sessions)
 	initHost := host
 	s.hostPtr.Store(&initHost)
-	s.restartHLS.started = s.now()
+	s.openRestartHLS()
 	initSvc := s.svc()
 	s.svcPtr.Store(&initSvc)
 	s.shelfWriter = &shelfPersistence{pending: map[string]shelfWrite{}, active: map[string]bool{}, wake: make(chan struct{}, 1)}
@@ -570,6 +577,9 @@ func (s *Server) bindHost(h frontend.Host) {
 	if h.LiveTV != nil {
 		curHost.LiveTV = h.LiveTV
 		curSvc.liveTV = h.LiveTV
+	}
+	if h.LiveEvents != nil {
+		curHost.LiveEvents = h.LiveEvents
 	}
 	if h.VelaPlayback != nil {
 		curHost.VelaPlayback = h.VelaPlayback
@@ -936,6 +946,12 @@ func (s *Server) sessionHeartbeat() time.Duration {
 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/:/scrobble", "/:/unscrobble", "/:/rate", "/actions/removeFromContinueWatching":
+		var done context.CancelFunc
+		r, done = frontend.KeepSave(r)
+		defer done()
+	}
 	if s.metadataReads != nil && isMetadataRead(r) {
 		s.metadataReads.ServeHTTP(w, r)
 		return
@@ -985,8 +1001,11 @@ func (s *Server) Close() error {
 		s.liveGuideDay.close()
 
 		s.notifier.close()
-		s.restartHLS.close()
+		if err := s.restartHLS.close(); err != nil {
+			s.log.Warn("Plex HLS restart bindings still pending at shutdown", "err", err)
+		}
 		s.wg.Wait()
+		s.saveLastHomes()
 		s.drainShelves()
 		s.clearOwnDecisionArms()
 		if s.queues != nil {

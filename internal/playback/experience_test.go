@@ -2,6 +2,7 @@ package playback
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"testing"
 	"time"
@@ -332,5 +333,45 @@ func TestNewPlayOnReusedSessionMeasuresItsOwnStart(t *testing.T) {
 	}
 	if e := ps.Experience; !e.Pictured || e.StartTime != 3*time.Second || !e.RequestedAt.Equal(replay) || !e.NewPlayAt.Equal(replay) {
 		t.Fatalf("start experience = %+v, want 3 s from the new Play at %v", e, replay)
+	}
+}
+
+func TestPlexampPreloadedSongs(t *testing.T) {
+	const size = 256 << 10
+	h := newHarness(t, []*fakeRelease{mkv("album", size, 3*time.Minute)}, []string{"album"})
+	for i := range 11 {
+		ps := h.prepare(owner, movieKey, fmt.Sprintf("plexamp-%d", i))
+		s := h.m.lookup(ps.ID)
+		g := s.current()
+		g.mu.Lock()
+		g.info = core.MediaInfo{Container: "flac", Size: size, Duration: 3 * time.Minute, Streams: []core.StreamInfo{{Type: "audio", Codec: "flac"}}}
+		g.mu.Unlock()
+		h.m.NotePlayRequest(ps.ID, h.clock.Now())
+		// The last two controls deliver nothing to the listener.
+		if i != 9 {
+			ctx := t.Context()
+			if i == 10 {
+				ctx = core.WithPlaybackProbe(ctx)
+			}
+			if err := h.m.streamClientRange(ctx, io.Discard, s, g, 0, size, false, false, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if i == 0 {
+			h.m.PlaybackSessionProgress(ps.ID, time.Second, "playing")
+			h.clock.Advance(time.Second)
+			h.m.PlaybackSessionProgress(ps.ID, 2*time.Second, "paused")
+			defer h.m.Stop(ps.ID)
+			continue
+		}
+		h.m.Stop(ps.ID)
+		exp := s.snapshot(h.clock.Now()).Experience
+		want := ""
+		if i >= 9 {
+			want = core.AppStoppedWaiting
+		}
+		if exp == nil || exp.Pictured || exp.StartFailure != want {
+			t.Errorf("song %d: %+v, want no play and failure %q", i, exp, want)
+		}
 	}
 }

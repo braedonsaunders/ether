@@ -34,6 +34,7 @@ type liveSearch struct {
 	rev         uint64
 	done        bool
 	changed     chan struct{}
+	ended       chan struct{} // closed when its answer is stored
 	sharePlay   bool
 	shareKey    string
 	explicit    bool
@@ -277,6 +278,7 @@ func (s *Service) startLiveSearch(req core.SearchRequest, sharePlay bool, shareK
 		req:       req,
 		byID:      make(map[string]int),
 		changed:   make(chan struct{}),
+		ended:     make(chan struct{}),
 		sharePlay: sharePlay,
 		shareKey:  shareKey,
 		explicit:  explicit,
@@ -354,6 +356,7 @@ func (s *Service) finishLiveSearch(ls *liveSearch, published []core.Release) {
 	}
 	s.liveMu.Unlock()
 	s.endSearchWrite(ls.write)
+	close(ls.ended)
 }
 
 func (s *Service) activeLiveSearch(key string) *liveSearch {
@@ -361,6 +364,15 @@ func (s *Service) activeLiveSearch(key string) *liveSearch {
 	ls := s.liveSearches[key]
 	s.liveMu.Unlock()
 	return ls
+}
+
+// SearchEnd is closed when the search for title that runs at this moment has ended and its
+// answer is stored; nil if none runs.
+func (s *Service) SearchEnd(title *core.Title) <-chan struct{} {
+	if ls := s.activeLiveSearch(searchCacheKey(s.cachedSearchRequest(title))); ls != nil {
+		return ls.ended
+	}
+	return nil
 }
 
 func (s *Service) peekLiveSearch(key string) []core.Release {

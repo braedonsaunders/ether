@@ -68,3 +68,23 @@ func TestHomeDesignerNetworksUsesVisibleCardsInConfiguredOrder(t *testing.T) {
 		t.Fatalf("unexpected collection layout: %+v", rows)
 	}
 }
+
+func TestCollectionCardRowNameFillsLibraryPlaceholder(t *testing.T) {
+	card := core.HomeNetworkKey(1)
+	source := networkCardsFixture{
+		keys:    []core.RatingKey{card},
+		visible: map[core.RatingKey]*core.Collection{card: {Key: card, Title: "Harbor TV"}},
+	}
+	e, err := New(Options{DB: store.OpenTest(t), Catalog: newFakeCatalog(time.Now()), Collections: source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.Close)
+	row := prow(SourceNetworks, core.PlacementPinned, 1)
+	row.Name = "{library} Networks"
+	mustSavePage(t, e, rpage(core.PageHome, row))
+	hubs := e.CollectionCardHubs(t.Context(), &core.User{ID: 1}, core.NewHubContext(time.Now(), "Plex Web", "web", ""), 10)
+	if len(hubs) != 1 || hubs[0].Title != "Networks" {
+		t.Fatalf("row name was not filled: %+v", hubs)
+	}
+}

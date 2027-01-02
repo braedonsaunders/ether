@@ -565,7 +565,13 @@ func mapStream(s ffprobeStream) (core.StreamInfo, bool) {
 			// Some ffprobe builds label frame-based interlaced HEVC as
 			// progressive. Explicit SPS interlace evidence must not grant
 			// clients permission to use a progressive-only raw path.
-			if f, err := hevcSPS(hevcConfigSPS(extra)); err == nil && f.interlaced != nil && *f.interlaced {
+			sps := hevcConfigSPS(extra)
+			config := sps != nil
+			if !config {
+				sps = hevcParameterNALs(extra, 0)[33]
+			}
+			if f, err := hevcSPS(sps); err == nil && (f.fieldHeight > 0 || (config && f.interlaced != nil && *f.interlaced)) {
+				applyFieldGeometry(&si, f)
 				setScanFact(&si, true)
 				if si.FieldOrder == "progressive" {
 					si.FieldOrder = ""

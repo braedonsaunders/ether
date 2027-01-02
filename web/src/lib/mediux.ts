@@ -128,6 +128,8 @@ export function mediuxErrorText(code: string): string | null {
       return t("MediUX is limiting requests right now. Try again in a minute.");
     case "upstream_unavailable":
       return t("Can’t reach MediUX");
+    case "posters_off":
+      return `${t("{app} off", { app: "PosterFlow" })} · ${t("Set up {app}", { app: "PosterFlow" })}`;
     case "edited_after":
       return t("An image changed after you previewed it. Nothing was overwritten.");
     case "forbidden":
@@ -216,16 +218,6 @@ export function ambiguousSetTypes(err: unknown): MediuxSetType[] | null {
   );
   return known.length ? known : null;
 }
-
-/** Asset groups shown as checkboxes, in the order of the owner mockup. */
-export const MEDIUX_GROUPS: readonly MediuxAssetKind[] = [
-  "poster",
-  "backdrop",
-  "season_poster",
-  "title_card",
-  "logo",
-  "collection_poster",
-];
 
 /**
  * Splits the single filter box into the API's filters: `textless`/`xx` is the

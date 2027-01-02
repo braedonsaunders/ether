@@ -245,6 +245,8 @@ export interface Permissions {
   viewers?: ViewerPermissions;
   collections?: "none" | "write";
   folders?: "none" | "read";
+  /** Read sanitized channel metadata and opaque livetv-ref:// stream references from owner-selected IPTV sources. */
+  livetv?: "none" | "read";
   secrets?: string[];
   /** Lets a kind resolver ask Ether to find bytes: search to look, acquire to open; add "+check" ("search+check" or "acquire+check") to also allow background usenet_check calls in jobs/schedules within the per-plugin daily allowance. */
   sources?: "none" | "search" | "search+check" | "acquire" | "acquire+check";
@@ -819,6 +821,7 @@ export type MediaBrowserItemType =
   | "Season"
   | "Episode"
   | "Video"
+  | "Folder"
   | "MusicArtist"
   | "MusicAlbum"
   | "Audio"
@@ -1547,6 +1550,8 @@ export interface SourceCandidate {
   size?: number;
   seeders?: number;
   cached?: boolean;
+  /** On debrid_check, no service confirmed a cache hit and at least one could not answer for this hash. */
+  unknown?: boolean;
   /** Configured debrid services holding this torrent in acquisition order (or the service that served debrid_acquire); omitted when uncached. */
   cachedBy?: DebridServiceRef[];
   indexer?: string;
@@ -2080,6 +2085,8 @@ export interface OpenStreamResponse {
   headers?: Record<string, string>;
   expiresAt?: string;
   file?: string;
+  /** A file in this plugin's own library cache. For releases of a category search. */
+  blobRef?: string;
 }
 
 export interface SubtitleItem {
@@ -2143,7 +2150,9 @@ export interface DebridCacheHintsResponse {
 }
 
 export interface ChannelInput {
-  url: string;
+  url?: string;
+  /** Opaque livetv-ref://<sourceId>/ch:<id> from ether.livetv.channels(). */
+  streamRef?: string;
   name?: string;
   headers?: Record<string, string>;
   priority?: number;

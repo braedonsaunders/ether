@@ -14,8 +14,7 @@ import (
 // column under its new name, instead of refusing the backup. Nothing has
 // to be registered by hand: a new DROP or RENAME is covered the day it is
 // written. Migrations written in Go (RegisterApply) and SQLite table
-// rebuilds that copy into a new table are not visible here; one that drops
-// a column that way needs RegisterRetiredColumn.
+// rebuilds that copy into a new table are not visible here.
 type schemaHistory struct {
 	tables  map[string]bool
 	columns map[string]map[string]bool
@@ -32,7 +31,6 @@ var (
 	retiredTables  = map[string]bool{}
 	localTables    = map[string]bool{}
 	backupOnlyOmit = map[string]bool{}
-	retiredColumns = map[string]map[string]bool{}
 	localColumns   = map[string]map[string]bool{}
 )
 
@@ -68,17 +66,6 @@ func omitLogicalTable(table string, liveCopy bool) bool {
 	table = strings.ToLower(table)
 	// An online upgrade's copy of a table is rebuilt from the table itself.
 	return localTables[table] || (!liveCopy && backupOnlyOmit[table]) || IsTableSwapObject(table)
-}
-
-// RegisterRetiredColumn records a column a migration drops in a way the
-// SQL scan cannot see (a Go migration or a table rebuild).
-func RegisterRetiredColumn(table, column string) {
-	retiredMu.Lock()
-	defer retiredMu.Unlock()
-	if retiredColumns[table] == nil {
-		retiredColumns[table] = map[string]bool{}
-	}
-	retiredColumns[table][column] = true
 }
 
 // RegisterLocalColumn records a column that exists on only one engine (a
@@ -135,11 +122,6 @@ func migrationHistory() schemaHistory {
 	}
 	for t := range backupOnlyOmit {
 		h.tables[t] = true
-	}
-	for t, cs := range retiredColumns {
-		for c := range cs {
-			drop(t, c)
-		}
 	}
 	// column() prefers a column the server has, so an engine-local column
 	// is skipped only where it is missing.

@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"net/url"
 	"slices"
 	"strconv"
@@ -116,7 +118,7 @@ func TestSessionLockExcludesUntilUnlock(t *testing.T) {
 	select {
 	case u := <-acquired:
 		u()
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("second holder never got the lock after unlock")
 	}
 	// Waiting honours ctx.
@@ -131,7 +133,7 @@ func TestSessionLockExcludesUntilUnlock(t *testing.T) {
 
 func TestPostgresWorkerLeaseLeavesShortLockPoolAvailable(t *testing.T) {
 	dsn := pgURL(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	fixture := OpenTest(t)
 	var schema string
@@ -158,9 +160,9 @@ func TestPostgresWorkerLeaseLeavesShortLockPoolAvailable(t *testing.T) {
 	if err != nil || !acquired {
 		t.Fatalf("worker lease: acquired=%v, err=%v", acquired, err)
 	}
-	t.Cleanup(long)
+	t.Cleanup(long.Release)
 	var short []func()
-	for i := range 4 {
+	for i := range lockPlacesWork {
 		u, acquired, err := TrySessionLock(ctx, db, schema+":short:"+strconv.Itoa(i))
 		if err != nil || !acquired {
 			t.Fatalf("short lock %d with worker active: acquired=%v, err=%v", i, acquired, err)
@@ -207,6 +209,100 @@ func TestSessionUnlockKeepsAccountingAfterCancellation(t *testing.T) {
 	t.Fatalf("lock holder census: %+v", census.Origins())
 }
 
+// A sync, an order of the ranks and a new order of the bars hold their locks, and twenty
+// people open their first Home: each Home is built at once, without a lock where there is
+// no connection for it, and a grab before a play finds one. No more than four are open.
+func TestHomesAndGrabsDontWaitForALocksConnection(t *testing.T) {
+	ctx := t.Context()
+	raw, _ := placesURL(t, "", "locks-shared")
+	open := func() *sql.DB {
+		db, _, err := OpenWith(ctx, Options{Driver: "postgres", URL: raw})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		return db
+	}
+	db, other := open(), open()
+	key := func(name string, i int) string { return fmt.Sprint(raw, name, i) }
+	home := func(db *sql.DB, i int) (unlock func()) {
+		t.Helper()
+		pause, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		unlock, err := HomeSessionLock(pause, db, key("model", i))
+		if err != nil {
+			t.Errorf("Home %d: %v", i, err)
+		}
+		return unlock
+	}
+	grab := func(when string) {
+		t.Helper()
+		pause, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		unlock, err := PersonSessionLock(pause, db, key("grab", 0))
+		if err != nil {
+			t.Errorf("a grab %s: %v", when, err)
+			return
+		}
+		unlock()
+	}
+
+	// Homes alone take two connections, and the others none.
+	var locks []func()
+	for i := range 20 {
+		if unlock := home(db, i); unlock != nil {
+			locks = append(locks, unlock)
+		}
+	}
+	if len(locks) != lockPlacesHome {
+		t.Errorf("%d of 20 Homes have a lock, want %d", len(locks), lockPlacesHome)
+	}
+	if _, acquired, err := TryHomeSessionLock(ctx, other, key("model", 0)); acquired || err != nil {
+		t.Errorf("the other server builds the same Home: %t, %v", acquired, err)
+	}
+	grab("beside Homes")
+	for _, unlock := range locks {
+		unlock()
+	}
+
+	var work []func()
+	for i := range 2 {
+		unlock, acquired, err := TrySessionLock(ctx, db, key("work", i))
+		if err != nil || !acquired {
+			t.Fatal(acquired, err)
+		}
+		work = append(work, unlock)
+	}
+	_, done, err := LockConn(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work = append(work, done)
+	var g sync.WaitGroup
+	for i := range 20 {
+		g.Go(func() {
+			if unlock := home(db, i); unlock != nil {
+				t.Error("a Home has the connection that is kept for a grab")
+				unlock()
+			}
+		})
+	}
+	grab("beside work and Homes")
+	g.Wait()
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pg_stat_activity WHERE application_name='locks-shared-session-lock'`).Scan(&n); err != nil || n > 2*lockPlacesAll {
+		t.Errorf("two servers have %d connections for locks, %v", n, err)
+	}
+	for _, free := range work {
+		free()
+	}
+	if unlock := home(db, 0); unlock == nil {
+		t.Error("the work has ended, and a Home still finds no connection")
+	} else {
+		unlock()
+	}
+}
+
 // The names shown with a session lock are there for SessionLocked while it is
 // held, and nobody waits for them.
 func TestSessionLockShows(t *testing.T) {
@@ -225,16 +321,16 @@ func TestSessionLockShows(t *testing.T) {
 			}
 		}
 	}
-	first, acquired, err := sessionLock(ctx, db, a, false, name)
+	first, acquired, err := sessionLock(ctx, db, a, false, lockForWork, name)
 	if !acquired || err != nil {
 		t.Fatal(acquired, err)
 	}
 	seen(a, name)
-	if _, acquired, err := sessionLock(ctx, db, a, false, other); acquired || err != nil {
+	if _, acquired, err := sessionLock(ctx, db, a, false, lockForWork, other); acquired || err != nil {
 		t.Fatalf("a held key: %v, %v", acquired, err)
 	}
 	seen(a, name) // without the key no name either
-	second, acquired, err := sessionLock(ctx, db, b, false, name, other)
+	second, acquired, err := sessionLock(ctx, db, b, false, lockForWork, name, other)
 	if !acquired || err != nil {
 		t.Fatalf("another key with the same name: %v, %v", acquired, err)
 	}

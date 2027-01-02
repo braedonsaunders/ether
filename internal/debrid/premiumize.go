@@ -91,8 +91,10 @@ func (p *premiumize) do(ctx context.Context, r apiRequest, out any) (retErr erro
 	logProviderResponse(ctx, p.key, status, st.Status, msg)
 	lower := strings.ToLower(msg)
 	switch {
-	case status == http.StatusUnauthorized || strings.Contains(lower, "logged in") || strings.Contains(lower, "api key") || strings.Contains(lower, "apikey") || strings.Contains(lower, "premium account") || strings.Contains(lower, "premium membership"):
+	case status == http.StatusUnauthorized || strings.Contains(lower, "logged in") || strings.Contains(lower, "api key") || strings.Contains(lower, "apikey"):
 		return fmt.Errorf("premiumize: %s: %w", msg, ErrAuth)
+	case strings.Contains(lower, "premium account") || strings.Contains(lower, "premium membership"):
+		return fmt.Errorf("premiumize: %s: %w", msg, errPlan)
 	case strings.Contains(lower, "not cached") || strings.Contains(lower, "no cached") || strings.Contains(lower, "content not in cache"):
 		return fmt.Errorf("premiumize: %s: %w", msg, core.ErrNotCached)
 	case strings.Contains(lower, "too many") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "rate-limit"):
@@ -192,7 +194,11 @@ func (p *premiumize) Acquire(ctx context.Context, req AcquireRequest) (*Acquired
 				att.fail(err)
 				return nil, fmt.Errorf("premiumize: create transfer: %w", err)
 			}
-			att.ack(claimAnswer{itemKind: itemTransfer, altID: rawID(out.ID)})
+			id := rawID(out.ID)
+			if id != "" {
+				p.api.notePlanAccess()
+			}
+			att.ack(claimAnswer{itemKind: itemTransfer, altID: id})
 			return nil, &untrackedPending{err: fmt.Errorf("premiumize: %w", core.ErrNotCached)}
 		}
 		return nil, fmt.Errorf("premiumize: %w", core.ErrNotCached)
@@ -205,6 +211,7 @@ func (p *premiumize) Acquire(ctx context.Context, req AcquireRequest) (*Acquired
 	if err != nil {
 		return nil, err
 	}
+	p.api.notePlanLink(p.key, chosen.Link)
 	return &Acquired{File: chosen}, nil
 }
 
@@ -231,6 +238,7 @@ func (p *premiumize) Link(ctx context.Context, h Handle) (DirectLink, error) {
 	if err != nil {
 		return DirectLink{}, err
 	}
+	p.api.notePlanLink(p.key, f.Link)
 	return DirectLink{URL: f.Link, Size: f.Size, Expires: p.opts.Now().Add(premiumizeLinkTTL)}, nil
 }
 

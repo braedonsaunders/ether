@@ -72,9 +72,6 @@ func (m *Manager) SourcePlaybackProgress(ctx context.Context, id, revision strin
 	if redirectGen != nil {
 		m.recordDeliveredRelease(ctx, s, redirectGen)
 	}
-	if prevState == "playing" && state == "playing" && position > prevPos {
-		m.queueVideoLoudness(s, prevPos, position)
-	}
 	m.observeProgressDomainEvents(s, prevState, prevPausedAt, prevPos, prevProgressAt, state, position, now)
 	m.noteTimelineStall(s, now)
 	if firstPos {

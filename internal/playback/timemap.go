@@ -127,6 +127,29 @@ func (m TimeMap) OffsetAt(t time.Duration) int64 {
 	return a.Offset + int64(math.Round(frac*float64(b.Offset-a.Offset)))
 }
 
+// indexedOffset is OffsetAt for one position of a file with an index; false
+// without one, where the byte is a guess and can be minutes off. It copies
+// only the points around the position, so a list of sessions can afford it.
+func indexedOffset(info core.MediaInfo, t time.Duration) (int64, bool) {
+	i := sort.Search(len(info.Keyframes), func(i int) bool { return info.Keyframes[i].Time > t })
+	m := timeMapAround(info, i)
+	return m.OffsetAt(t), m.Valid() && len(m.Points) > 0
+}
+
+// indexedTime is TimeAt for one offset of such a file.
+func indexedTime(info core.MediaInfo, off int64) time.Duration {
+	i := sort.Search(len(info.Keyframes), func(i int) bool { return info.Keyframes[i].Offset > off })
+	return timeMapAround(info, i).TimeAt(off)
+}
+
+// timeMapAround maps the stretch of a file that ends at keyframe i.
+func timeMapAround(info core.MediaInfo, i int) TimeMap {
+	return TimeMap{
+		Size: info.Size, Duration: info.Duration,
+		Points: indexPointsOf(info.Keyframes[max(0, i-1):min(i+1, len(info.Keyframes))]),
+	}
+}
+
 // palRatio is the runtime ratio between a film-rate (23.976 fps) release and
 // a PAL-speedup (25 fps) release of the same cut.
 const palRatio = 25.0 / (24000.0 / 1001.0)

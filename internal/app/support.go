@@ -9,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
@@ -51,7 +53,7 @@ func (a *App) supportDeps() diagnostics.Deps {
 		InstallType:           supportInstallType(container),
 		Uptime:                func() time.Duration { return time.Since(started) },
 		Resources:             a.supportResources,
-		Secrets:               func() []string { return supportSecrets(a.cfg.Read()) },
+		Secrets:               func() []string { return withEnvSecrets(a.savedSecrets.of(a.cfg.Get())) },
 		Settings:              func() (diagnostics.Settings, error) { return a.supportSettings(a.cfg.Read()), nil },
 		Sessions:              a.supportSessions,
 		RecentPlaybackDevices: a.supportPlaybackDevices,
@@ -173,8 +175,36 @@ func (a *App) observeSupportPlayback(ev playback.Event) {
 	})
 }
 
+// savedSecrets keeps the saved credentials of the current config snapshot.
+// Listing them encodes the whole config, and the diagnostics recorder asks on
+// every request. A snapshot is never changed in place, so its list stays right
+// until the next save replaces it.
+type savedSecrets struct {
+	last atomic.Pointer[snapshotSecrets]
+}
+
+type snapshotSecrets struct {
+	cfg    *config.Config
+	values []string
+}
+
+// of returns the saved credentials in cfg. The caller may append to the result
+// but must not change what it holds.
+func (s *savedSecrets) of(cfg *config.Config) []string {
+	if last := s.last.Load(); last != nil && last.cfg == cfg {
+		return last.values
+	}
+	values := slices.Clip(config.ProtectedValues(*cfg))
+	s.last.Store(&snapshotSecrets{cfg: cfg, values: values})
+	return values
+}
+
 func supportSecrets(cfg config.Config) []string {
-	out := config.ProtectedValues(cfg)
+	return withEnvSecrets(config.ProtectedValues(cfg))
+}
+
+// withEnvSecrets adds the credentials that come from the environment.
+func withEnvSecrets(out []string) []string {
 	for _, variable := range []string{"ETHER_DATABASE_URL", config.PlexClaimEnv} {
 		if v := strings.TrimSpace(os.Getenv(variable)); v != "" {
 			out = append(out, v)

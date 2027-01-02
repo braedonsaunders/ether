@@ -296,13 +296,26 @@ func TestBuildArgsVAAPI(t *testing.T) {
 	args := buildArgs(s)
 	mustContain(t, args, "-vaapi_device /dev/dri/renderD129 -filter_hw_device vaapi0 -hwaccel vaapi -hwaccel_device vaapi0 -hwaccel_output_format vaapi",
 		"scale_vaapi=w=1920:h=1080:format=p010le,tonemap_vaapi=format=nv12:t=bt709:m=bt709:p=bt709", "-c:v h264_vaapi", "-rc_mode VBR")
-	s.Features.filters["tonemapx"] = true
-	s.vaapiToneDecision = &VAAPIToneDecision{Route: "cpu", cpuScale: true}
+	// A card that can't take the HDR out makes the picture smaller for the processor.
+	s.Features.filters["tonemapx"], s.Features.filters["scale_vaapi"] = true, true
+	s.Features.vaapiToneMap = func(vaapiToneKey) vaapiToneMethod { return "" }
 	args = buildArgs(s)
 	mustContain(t, args, "-hwaccel_output_format vaapi",
 		"scale_vaapi=w=1920:h=1080:format=p010le,hwdownload,format=p010le,format=yuv420p10le,tonemapx=",
 		"format=nv12,hwupload", "-c:v h264_vaapi")
 	mustNotContain(t, args, "scale=1920:1080", "tonemap_vaapi=")
+	// It still does so for a stream whose HDR it failed to take out.
+	s.Features.softwareToneMapOnly = true
+	if again := buildArgs(s); joined(again) != joined(args) {
+		t.Errorf("after a failed tone mapping: %s", joined(again))
+	}
+	if step := toneStepFailed(args, "[Parsed_scale_vaapi_0 @ 0x1] Failed to create processing pipeline config: 12"); step != toneStepScale {
+		t.Errorf("the card's scaling failed, not %q", step)
+	}
+	s.Features.noToneScale = true
+	args = buildArgs(s)
+	mustContain(t, args, "[0:0]scale=1920:1080,format=yuv420p10le,tonemapx=", "-hwaccel vaapi", "-c:v h264_vaapi")
+	mustNotContain(t, args, "scale_vaapi=")
 	// Bitmap burn scales on the GPU, overlays in software and uploads again.
 	pgs := mustParse(t, "mkv_pgs.json")
 	o := allow()
@@ -942,7 +955,8 @@ func TestVAAPIDirectVulkanHDR10Args(t *testing.T) {
 	s.Start, s.StartSeg, s.Protocol = 0, 0, core.ProtocolHLS
 	s.Accel = core.HWAccel{Name: AccelVAAPI, Device: DefaultVAAPIDevice, Encoders: []string{"h264_vaapi"}}
 	s.Features.filters["tonemapx"] = true
-	s.vaapiToneDecision = &VAAPIToneDecision{Route: "gpu", method: vaapiToneVulkanVPP}
+	method := vaapiToneVulkanVPP
+	s.Features.vaapiToneMap = func(vaapiToneKey) vaapiToneMethod { return method }
 	s.SoftwareDecode = true
 	before := buildArgs(s)
 	mustNotContain(t, before, "-hwaccel ", "hwmap=")
@@ -950,7 +964,7 @@ func TestVAAPIDirectVulkanHDR10Args(t *testing.T) {
 		"libplacebo=w=1280:h=720:format=nv12:tonemapping=hable:color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,format=nv12,hwupload=derive_device=vaapi",
 		"-c:v h264_vaapi")
 
-	s.vaapiToneDecision.method = vaapiToneVulkanDirect
+	method = vaapiToneVulkanDirect
 	s.SoftwareDecode = false
 	after := buildArgs(s)
 	t.Logf("before argv = %q\nafter argv = %q", before, after)
@@ -970,7 +984,7 @@ func TestVAAPIDirectVulkanHDR10Args(t *testing.T) {
 		t.Fatalf("software decode retry must use the copied Vulkan graph, got %s", retry)
 	}
 
-	s.vaapiToneDecision = &VAAPIToneDecision{Route: "cpu"}
+	method = ""
 	cpu := buildArgs(s)
 	mustContain(t, cpu, "tonemapx=", "-c:v h264_vaapi")
 	mustNotContain(t, cpu, "libplacebo=", "hwmap=", "-hwaccel ")
@@ -990,6 +1004,40 @@ func TestColdSourceLowResolutionX265KeepsHDRWithNoLookahead(t *testing.T) {
 	mustNotContain(t, args, "bframes=4")
 	s.LowLatencyHEVC = false
 	mustContain(t, buildArgs(s), "-preset veryfast", "bframes=4:b-pyramid=1")
+}
+
+// An encoder on a VA-API card that is left to its own B-frames can take a whole
+// channel in without giving a picture back. A film keeps the driver's default.
+func TestLiveChannelOnAVAAPICardHasNoBFrames(t *testing.T) {
+	last := func(args []string, option string) (value string) {
+		for i, arg := range args[:len(args)-1] {
+			if arg == option {
+				value = args[i+1]
+			}
+		}
+		return value
+	}
+	for _, codec := range []string{"h264", "hevc"} {
+		for _, container := range []string{ContainerMPEGTS, ContainerFMP4} {
+			spec := runSpec{
+				Input: "http://127.0.0.1/channel.ts", LiveInput: true, Protocol: core.ProtocolHLS, SegDur: 2 * time.Second,
+				Info: core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{
+					{Index: 0, Type: "video", Codec: "h264", Width: 1280, Height: 720, FrameRate: 60},
+					{Index: 1, Type: "audio", Codec: "aac", Channels: 2, SampleRate: 48000},
+				}},
+				Decision: core.Decision{Kind: core.DecisionTranscode, VideoCodec: codec, AudioCopy: true, AudioStream: 1, SubtitleStream: -1, Container: container},
+				Accel:    core.HWAccel{Name: AccelVAAPI, Encoders: []string{"h264_vaapi", "hevc_vaapi"}},
+			}
+			args := buildArgs(spec)
+			if last(args, "-c:v") != codec+"_vaapi" || last(args, "-bf") != "0" {
+				t.Errorf("a channel to %s in %s: encoder %q, B-frames %q, want %s_vaapi and 0", codec, container, last(args, "-c:v"), last(args, "-bf"), codec)
+			}
+			spec.LiveInput = false
+			if bf := last(buildArgs(spec), "-bf"); bf != "" {
+				t.Errorf("a film to %s in %s: B-frames %q, want the driver's default", codec, container, bf)
+			}
+		}
+	}
 }
 
 func TestLiveHTTPMatroskaAndAudioSyncArgs(t *testing.T) {

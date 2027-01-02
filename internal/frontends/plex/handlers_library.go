@@ -1784,14 +1784,18 @@ func (s *Server) sectionList(w http.ResponseWriter, r *http.Request, sec Section
 	}
 	perftrace.CataloguePhase(ctx, "render")
 	sqlAvailability, _ := s.catalog().(frontend.SQLAvailabilityCatalog)
-	mc.Metadata = s.renderTitles(ctx, pr, items, renderOpts{
+	opts := renderOpts{
 		media:             true,
 		inSection:         true,
 		guids:             q.Get("includeGuids") == "1",
 		storedOnly:        true,
 		availabilityInSQL: sqlAvailability != nil && sqlAvailability.BrowseAvailabilityInSQL(),
 		section:           &sec,
-	})
+	}
+	mc.Metadata = s.renderTitles(ctx, pr, items, opts)
+	if len(mc.Metadata) < len(items) && offset+len(items) < total {
+		s.fillSectionPage(ctx, pr, br, sec, mc, offset, len(items), total, opts)
+	}
 	if sub == "unwatched" {
 		for i := range mc.Metadata {
 			if mc.Metadata[i].Type == "show" || mc.Metadata[i].Type == "season" {
@@ -1808,6 +1812,32 @@ func (s *Server) sectionList(w http.ResponseWriter, r *http.Request, sec Section
 		mc.Meta = s.meta(sec, t, q.Get("sort"))
 	}
 	s.write(w, r, mc)
+}
+
+// fillSectionPage adds the titles behind a page in the middle of a section that lost some
+// of its own when each was checked for the viewer. An app that copies a library takes the
+// number of titles it got as the size of its next page, so short pages end in requests for
+// one title each. The added titles also open the next page, as those of a short page did.
+func (s *Server) fillSectionPage(ctx context.Context, pr *Request, br browseRequest, sec Section, mc *model.MediaContainer, offset, size, total int, opts renderOpts) {
+	lost := size - len(mc.Metadata)
+	next := *pr
+	next.HasPage, next.Start = true, offset+size
+	for range 3 {
+		next.Size = size - len(mc.Metadata)
+		if next.Size == 0 || next.Start >= total {
+			break
+		}
+		items, _, _, err := s.browse(ctx, &next, br)
+		if err != nil || len(items) == 0 {
+			break
+		}
+		next.Start += len(items)
+		mc.Metadata = append(mc.Metadata, s.renderTitles(ctx, pr, items, opts)...)
+	}
+	if _, logged := s.shortPageWarnings.LoadOrStore(sec.ID, struct{}{}); !logged {
+		s.log.WarnContext(ctx, "plex: a page inside a library lost titles that its query let through",
+			"section", sec.ID, "start", offset, "titles", size, "lost", lost, "filled", len(mc.Metadata)-(size-lost))
+	}
 }
 
 // sectionBrowseRequest parses the query and applies the defaults of the
@@ -2081,7 +2111,10 @@ func (s *Server) sectionFacet(w http.ResponseWriter, r *http.Request, sec Sectio
 	} else {
 		pr := FromContext(ctx)
 		sf, scoped := s.sectionBrowseScope(ctx, sec, pr.User, frontend.Filter{Type: t})
-		if years, ok := s.catalog().(frontend.YearFacetCatalog); ok && (facet == "year" || facet == "decade") && (t == frontend.TypeMovie || t == frontend.TypeShow) {
+		if reader, ok := s.exp().(frontend.FilterFacetReader); ok && slices.Contains([]string{"genre", "studio", "country", "contentRating"}, facet) && s.viewerRestricted(pr.User) {
+			// What the viewer's own rules leave of the library, as in Jellyfin.
+			vals, err = reader.FilterFacets(ctx, pr.User, plexDevice(pr), sec.IDString(), facet)
+		} else if years, ok := s.catalog().(frontend.YearFacetCatalog); ok && (facet == "year" || facet == "decade") && (t == frontend.TypeMovie || t == frontend.TypeShow) {
 			if !scoped {
 				sf = frontend.Filter{Type: t}
 			}
@@ -2139,6 +2172,18 @@ func (s *Server) sectionFacet(w http.ResponseWriter, r *http.Request, sec Sectio
 	}
 	if sub == "year" || sub == "decade" {
 		sort.SliceStable(mc.Directory, func(i, j int) bool { return mc.Directory[i].Title > mc.Directory[j].Title })
+	}
+	if sub == "categories" {
+		// Plex Web shows this tab as empty unless the answer says how many
+		// categories there are, and it asks for them a page at a time.
+		total, offset := len(mc.Directory), 0
+		if pr := FromContext(ctx); pr != nil && pr.HasPage {
+			var size int
+			offset, size = pr.pageOf(0)
+			start := min(max(offset, 0), total)
+			mc.Directory = mc.Directory[start:min(start+max(size, 0), total)]
+		}
+		mc.SetPage(offset, total)
 	}
 	mc.Size = len(mc.Directory)
 	s.write(w, r, mc)
@@ -2442,7 +2487,11 @@ func (s *Server) sectionOnDeck(w http.ResponseWriter, r *http.Request, sec Secti
 func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	pr := FromContext(ctx)
-	if r.URL.Path == "/hubs/home/onDeck" && !s.homeContinueEnabled(ctx, pr) {
+	home := r.URL.Path == "/hubs/home/onDeck"
+	if home {
+		ctx = s.withHomePins(ctx, pr, r.URL.Query())
+	}
+	if home && !s.homeContinueEnabled(ctx, pr) {
 		mc := libraryContainer()
 		mc.Mixed = model.Ptr(true)
 		mc.SetPage(pr.Start, 0)
@@ -2462,7 +2511,7 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 	}
 	vis := frontend.Visibility{Policy: s.policy()}
 	hideSpecials, seasonExceptions := vis.IndexedSeasonPolicy(ctx)
-	if paged, ok := s.catalog().(frontend.OnDeckPageCatalog); ok && pr.User != nil && !pendingVisible && !customOrder && !seasonExceptions {
+	if paged, ok := s.catalog().(frontend.OnDeckPageCatalog); ok && pr.User != nil && !pendingVisible && !customOrder && !seasonExceptions && !leavesOutPlugins(ctx) {
 		_, size := pr.pageOf(0)
 		filter, _, err := s.plexListingFilter(ctx, pr.User, frontend.Filter{}, "", false)
 		if err != nil {
@@ -2505,7 +2554,7 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 		// empty and still carries the bounded total.
 		start := max(pr.Start, 0)
 		size = max(min(size, plexOnDeckLimit-start), 0)
-		page, err := paged.OnDeckPageSince(ctx, pr.User.ID, start, size, filter, r.URL.Path == "/hubs/home/onDeck", s.onDeckSince())
+		page, err := paged.OnDeckPageSince(ctx, pr.User.ID, start, size, filter, home, s.onDeckSince())
 		if err != nil {
 			s.writeErr(w, r, err)
 			return
@@ -2524,7 +2573,7 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 		}
 		mc := libraryContainer()
 		mc.Mixed = model.Ptr(true)
-		mc.Metadata = s.onDeckItems(ctx, pr, page.Items, state, r.URL.Path == "/hubs/home/onDeck", true)
+		mc.Metadata = s.onDeckItems(ctx, pr, page.Items, state, home, true)
 		if r.URL.Query().Get("includeMeta") == "1" {
 			mc.Meta = &model.Meta{}
 			for _, section := range s.userSections(pr.User) {
@@ -2536,8 +2585,13 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 		s.write(w, r, mc)
 		return
 	}
-	items, state := s.continueExperience(pr).Row(ctx, pr.User, "", 200)
-	if r.URL.Path == "/hubs/home/onDeck" {
+	limit := 200
+	if leavesOutPlugins(ctx) {
+		limit = 0 // none: newer plugin titles must not fill the page
+	}
+	items, state := s.continueExperience(pr).Row(ctx, pr.User, "", limit)
+	items = s.withoutUnpinnedPlugins(ctx, items)
+	if home {
 		episodes := items[:0]
 		for _, item := range items {
 			if item.Type == frontend.TypeEpisode {
@@ -2563,7 +2617,7 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 	items = items[start:end]
 	mc := libraryContainer()
 	mc.Mixed = model.Ptr(true)
-	mc.Metadata = s.onDeckItems(ctx, pr, items, state, r.URL.Path == "/hubs/home/onDeck", true)
+	mc.Metadata = s.onDeckItems(ctx, pr, items, state, home, true)
 	if r.URL.Query().Get("includeMeta") == "1" {
 		mc.Meta = &model.Meta{}
 		for _, section := range s.userSections(pr.User) {

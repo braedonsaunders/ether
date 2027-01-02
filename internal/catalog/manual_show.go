@@ -69,12 +69,12 @@ func (in ManualTitleInput) validateSeasons(t *core.Title) error {
 	return nil
 }
 
-func writeManualShow(ctx context.Context, tx *sql.Tx, show *core.Title, seasons []ManualSeasonInput, now int64, postgres bool) error {
+func (c *Catalog) writeManualShow(ctx context.Context, tx *sql.Tx, show *core.Title, seasons []ManualSeasonInput, now int64, postgres bool) error {
 	manifest := make([]core.SeasonSummary, 0, len(seasons))
 	for _, season := range seasons {
 		manifest = append(manifest, core.SeasonSummary{Season: season.Number, Title: strings.TrimSpace(season.Title), EpisodeCount: len(season.Episodes)})
 	}
-	if err := writeOrderManifest(ctx, tx, show, manualAired, manifest, now, postgres); err != nil {
+	if err := c.writeOrderManifest(ctx, tx, show, manualAired, manifest, now, postgres); err != nil {
 		return err
 	}
 	for _, season := range seasons {

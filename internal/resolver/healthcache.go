@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/stream"
@@ -22,22 +23,29 @@ const (
 	failedUncachedTTL = 30 * time.Minute
 )
 
+type failedHealthMark struct {
+	at   time.Time
+	copy string // NZB content, "" when unknown
+}
+
 // Failed sources are skipped briefly, so retries reach lower-ranked releases
 // instead of probing the same DMCA'd articles again. This is not MarkBad: a new
 // provider, a repair or a recovered feed can make the source usable later.
-func (s *Service) noteFailedHealth(releaseID string) {
+// contentKeys name the copy, for those a caller knows before the release is linked to it.
+func (s *Service) noteFailedHealth(releaseID string, contentKeys ...string) {
 	if releaseID == "" {
 		return
 	}
 	now := s.now()
+	mark := failedHealthMark{at: now, copy: copyOf(append(slices.Clip(contentKeys), s.idContentKeys(releaseID)...))}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.failedHealth == nil {
-		s.failedHealth = make(map[string]time.Time)
+		s.failedHealth = make(map[string]failedHealthMark)
 	}
 	if len(s.failedHealth) >= 10_000 {
-		for id, at := range s.failedHealth {
-			if now.Sub(at) >= failedHealthTTL {
+		for id, m := range s.failedHealth {
+			if now.Sub(m.at) >= failedHealthTTL {
 				delete(s.failedHealth, id)
 			}
 		}
@@ -45,21 +53,21 @@ func (s *Service) noteFailedHealth(releaseID string) {
 			clear(s.failedHealth)
 		}
 	}
-	s.failedHealth[releaseID] = now
+	s.failedHealth[releaseID] = mark
 }
 
 // recordCheckFailed notes for a short time that rel's payload did not pass its check.
-func (s *Service) recordCheckFailed(ctx context.Context, rel core.Release, payload []byte) {
+func (s *Service) recordCheckFailed(ctx context.Context, rel core.Release, payload []byte, contentKeys ...string) {
 	if !s.fileFailed(ctx, rel, payload) {
-		s.noteFailedHealth(rel.ID)
+		s.noteFailedHealth(rel.ID, contentKeys...)
 	}
 }
 
 func (s *Service) recentlyFailedHealth(releaseID string) bool {
 	s.mu.RLock()
-	at, ok := s.failedHealth[releaseID]
+	m, ok := s.failedHealth[releaseID]
 	s.mu.RUnlock()
-	return ok && s.now().Sub(at) < failedHealthTTL
+	return ok && s.now().Sub(m.at) < failedHealthTTL
 }
 
 func uncachedTorrentKeys(rel core.Release) []string {
@@ -247,10 +255,13 @@ func (s *Service) runHealthCheck(ctx context.Context, releaseID string, payload 
 }
 
 // VerifyPlaybackResolution admits payloads acquired outside normal ranked
-// validation, including optimistic starts and direct failover alternates.
+// validation, including optimistic starts and direct failover alternates. It returns
+// core.ErrPlaybackSourceTimeout when the provider stopped answering: that says nothing
+// about the copy, and opening it shows whether it plays.
 func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolution) error {
 	ctx = context.WithValue(ctx, requestBookkeepingKey{}, true)
-	if res.HealthVerified || s.health == nil {
+	doubted := !core.HealthSince(ctx).IsZero()
+	if res.HealthVerified && !doubted || s.health == nil {
 		return nil
 	}
 	id := res.Release.ID
@@ -280,11 +291,23 @@ func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolu
 		return err
 	}
 	keys := []string{exactPlaybackHealthKey(id, res.NZB)}
+	if doubted && usenet {
+		keys = append(keys, rel.ContentID) // the search may have checked this very file just now
+	}
 	if usenet && core.ReleaseEvidenceFrom(ctx) == nil {
 		ctx, _ = core.WithReleaseEvidence(ctx)
 	}
 	started := time.Now()
-	ok, cached, err := s.checkHealthCachedKeys(ctx, id, keys, res.NZB)
+	checkCtx, silent, endWatch := ctx, func() bool { return false }, func() {}
+	if usenet && !doubted && core.ExplicitPlay(ctx) && !core.IsBackgroundCheck(ctx) && !core.DiscNavigation(ctx) &&
+		!core.IsOwnerPinnedRelease(ctx, id) && !debrid.IsPayload(res.NZB) {
+		checkCtx, silent, endWatch = watchSilence(ctx, id, func() {})
+	}
+	ok, cached, err := s.checkHealthCachedKeys(checkCtx, id, keys, res.NZB)
+	endWatch()
+	if silent() && ctx.Err() == nil && wasGivenUp(err) {
+		return core.ErrPlaybackSourceTimeout
+	}
 	if err != nil {
 		missing := errors.Is(err, core.ErrArticleMissing)
 		confirmedAbsent := errors.Is(err, core.ErrSampledArticlesAbsent)
@@ -294,12 +317,13 @@ func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolu
 		if usenet && (ctx.Err() == nil || confirmedAbsent) &&
 			!core.IsSpeculative(ctx) && !core.IsBackgroundCheck(ctx) && !core.IsBackgroundAnalysis(ctx) &&
 			!core.IsOwnerPinnedRelease(ctx, id) && ctx.Value(speculativeHealthKey{}) == nil &&
-			(errors.Is(err, stream.ErrIncomplete) || missing || errors.Is(err, core.ErrNotMediaFile)) {
+			(errors.Is(err, stream.ErrIncomplete) || permanentFailure(err) || errors.Is(err, core.ErrNotMediaFile)) {
 			var extraKeys []string
-			if confirmedAbsent && id != "" {
+			if id != "" {
+				// After a restart only this link says which content failed.
 				rel, extraKeys = s.learnReleaseContent(ctx, res.Title, rel, res.NZB)
 			}
-			s.recordUsenetVerdict(rel, res.NZB, false, err.Error())
+			s.recordUsenetRejection(rel, res.NZB, err)
 			s.recordFailedValidation(ctx, rel, validation{nzb: res.NZB, err: err, healthChecked: true, extraContentKeys: extraKeys})
 			if confirmedAbsent && id != "" && namedFile(rel, res.NZB) == "" {
 				// The existing bookkeeping queue detaches the write from
@@ -457,12 +481,13 @@ func classifyVerification(now, at time.Time, window time.Duration) verificationA
 const verifiedMissTTL = 2 * time.Minute
 
 func (s *Service) recentlyVerified(ctx context.Context, id string) bool {
-	return !s.verifiedAmongAt(ctx, []string{id}, s.now(), s.healthTTL)[id].IsZero()
+	return s.recentlyVerifiedKeys(ctx, []string{id})
 }
 
 func (s *Service) verifiedAmong(ctx context.Context, ids []string) map[string]bool {
 	out := make(map[string]bool)
-	for id := range s.verifiedAmongAt(ctx, ids, s.now(), s.healthTTL) {
+	now := s.now()
+	for id := range s.verifiedAmongAt(ctx, ids, now, s.trustWindow(ctx, now)) {
 		out[id] = true
 	}
 	return out

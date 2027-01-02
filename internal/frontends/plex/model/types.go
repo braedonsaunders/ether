@@ -195,11 +195,17 @@ type Metadata struct {
 	element     string
 	alpha       bool
 	onDeck      bool
-	// LiveChannel, LiveStart and LiveEnd tell what a card of a Live TV row shows: the
-	// channel's ID, and from when to when its programme is on (Unix, 0 without a guide).
+	// LiveChannel is the channel ID. LiveStart is the programme's Unix start
+	// (zero without a guide). LiveEnd is when the programme or placeholder ends.
 	LiveChannel string `plex:"-"`
 	LiveStart   int64  `plex:"-"`
 	LiveEnd     int64  `plex:"-"`
+	// WideCardVersion stands for the owner's design of the title's card in a
+	// wide row. Only the addresses of such a row carry it.
+	WideCardVersion string `plex:"-"`
+	// WideArtVersion names the pictures of a wide card that arrive after the
+	// title is first listed.
+	WideArtVersion string `plex:"-"`
 
 	// On Deck items lead with their sync flag and section (PMS).
 	AllowSync             *bool    `plex:"allowSync"`

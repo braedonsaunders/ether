@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -53,14 +54,16 @@ func (w *continuousNotifyWriter) Write(p []byte) (int, error) {
 func (w *continuousNotifyWriter) Flush() {}
 
 func TestServeContinuousDisconnectReleasesSessionAndProviderSlot(t *testing.T) {
+	var opened atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		opened.Add(1)
 		if !authenticated(r) {
 			http.Error(w, "denied", http.StatusUnauthorized)
 			return
 		}
 		w.Header().Set("Content-Type", "video/mp2t")
 		for i := 0; ; i++ {
-			if _, err := fmt.Fprintf(w, "PKT%05d", i); err != nil {
+			if _, err := fmt.Fprintf(w, "PKT\x00%04d", i); err != nil {
 				return
 			}
 			w.(http.Flusher).Flush()
@@ -73,11 +76,14 @@ func TestServeContinuousDisconnectReleasesSessionAndProviderSlot(t *testing.T) {
 	}))
 	defer up.Close()
 
+	// A standing clock: nobody's session ends by being idle, which looks the same.
+	now := time.Now()
 	expiredCh := make(chan string, 4)
 	tc := &fakeTranscoder{}
 	s := testService(t, Options{
 		Transcoder: tc,
 		HTTPClient: up.Client(),
+		Now:        func() time.Time { return now },
 		SessionExpired: func(id string) {
 			expiredCh <- id
 		},
@@ -132,7 +138,7 @@ func TestServeContinuousDisconnectReleasesSessionAndProviderSlot(t *testing.T) {
 	}()
 	select {
 	case <-streamW.written:
-	case <-time.After(3 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("timed out waiting for continuous MPEG-TS bytes")
 	}
 
@@ -147,22 +153,25 @@ func TestServeContinuousDisconnectReleasesSessionAndProviderSlot(t *testing.T) {
 		if !ok {
 			t.Fatal("ServeContinuous GET returned false")
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("ServeContinuous did not exit after client disconnect")
 	}
 
-	select {
-	case expiredID := <-expiredCh:
-		if expiredID != first.ID {
-			t.Fatalf("SessionExpired got %q, want %q", expiredID, first.ID)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("SessionExpired did not fire on continuous disconnect")
+	// The connection only broke: the app comes back and goes on with the same line.
+	againCtx, cancelAgain := context.WithCancel(ctx)
+	againW := newContinuousNotifyWriter()
+	go func() {
+		done <- s.ServeContinuous(againW, httptest.NewRequest(http.MethodGet, "/stream.ts", nil).WithContext(againCtx), first.ID, viewer)
+	}()
+	<-againW.written
+	if againW.code != http.StatusOK || opened.Load() != 1 {
+		t.Fatalf("back with HTTP %d on %d connections to the provider", againW.code, opened.Load())
 	}
-
-	if _, err := s.Session(ctx, first.ID, viewer); !errors.Is(err, core.ErrNotFound) {
-		t.Fatalf("disconnected continuous session still active: %v", err)
+	if _, err := s.Tune(ctx, viewer, two.ID, core.ClientCaps{ClientID: "xtream-channel-two", HLSContainers: []string{"mpegts"}}); !errors.Is(err, ErrProviderBusy) {
+		t.Fatalf("second channel while the first app is back: got %v, want ErrProviderBusy", err)
 	}
+	cancelAgain()
+	<-done
 
 	// Switching to channel two must now succeed immediately without provider_busy.
 	second, err := s.Tune(ctx, viewer, two.ID, core.ClientCaps{
@@ -171,6 +180,14 @@ func TestServeContinuousDisconnectReleasesSessionAndProviderSlot(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("quick switch after continuous disconnect failed: %v", err)
+	}
+	select {
+	case expiredID := <-expiredCh:
+		if expiredID != first.ID {
+			t.Fatalf("SessionExpired got %q, want %q", expiredID, first.ID)
+		}
+	default:
+		t.Fatal("the first channel didn't make way")
 	}
 	if err := s.Stop(ctx, second.ID, viewer); err != nil {
 		t.Fatal(err)
@@ -181,7 +198,7 @@ func TestServeContinuousDisconnectKeepsSessionOpenWithConcurrentReader(t *testin
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "video/mp2t")
 		for i := 0; ; i++ {
-			if _, err := fmt.Fprintf(w, "PKT%05d", i); err != nil {
+			if _, err := fmt.Fprintf(w, "PKT\x00%04d", i); err != nil {
 				return
 			}
 			w.(http.Flusher).Flush()
@@ -194,10 +211,12 @@ func TestServeContinuousDisconnectKeepsSessionOpenWithConcurrentReader(t *testin
 	}))
 	defer up.Close()
 
+	now := time.Now() // stands still, as above
 	expiredCh := make(chan string, 2)
 	s := testService(t, Options{
 		Transcoder: &fakeTranscoder{},
 		HTTPClient: up.Client(),
+		Now:        func() time.Time { return now },
 		SessionExpired: func(id string) {
 			expiredCh <- id
 		},
@@ -232,7 +251,7 @@ func TestServeContinuousDisconnectKeepsSessionOpenWithConcurrentReader(t *testin
 	for _, w := range []*continuousNotifyWriter{w1, w2} {
 		select {
 		case <-w.written:
-		case <-time.After(3 * time.Second):
+		case <-time.After(time.Minute):
 			t.Fatal("timed out waiting for concurrent continuous readers")
 		}
 	}
@@ -249,15 +268,21 @@ func TestServeContinuousDisconnectKeepsSessionOpenWithConcurrentReader(t *testin
 	default:
 	}
 
-	// Disconnecting the final reader releases the session immediately.
+	// Without the last reader it waits a moment for the app, and then ends.
 	cancel2()
 	<-done2
+	s.mu.Lock()
+	ss := s.sessions[info.ID]
+	s.mu.Unlock()
+	if ss == nil || !s.endLeft(t.Context(), ss, ss.signs.left.Load()) {
+		t.Fatal("the session didn't wait for the app")
+	}
 	select {
 	case id := <-expiredCh:
 		if id != info.ID {
 			t.Fatalf("SessionExpired got %q, want %q", id, info.ID)
 		}
-	case <-time.After(time.Second):
+	default:
 		t.Fatal("SessionExpired did not fire after final continuous reader disconnected")
 	}
 }

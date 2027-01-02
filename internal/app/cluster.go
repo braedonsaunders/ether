@@ -15,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/clusterbus"
+	"github.com/braedonsaunders/ether/internal/clusterplayback/playstate"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
@@ -68,6 +69,11 @@ func (a *App) buildCluster(dialect store.Dialect) error {
 	pg, err := cluster.NewPostgres(cluster.Options{
 		ClockSkew: clockBound, ClockBoundKnown: clockKnown,
 		DB: a.db, Local: local, Logger: log,
+		ObserveMembers: func(nodes []cluster.Node) {
+			if a.plays != nil {
+				a.plays.SetEnabled(slices.ContainsFunc(nodes, func(n cluster.Node) bool { return n.ID != id.NodeID && n.Live && !n.Draining && n.Caps.PlayTakeover }))
+			}
+		},
 		IdentityPath: filepath.Join(a.opts.DataDir, cluster.NodeFile),
 		// A clone of this node (copied node.json) is running: stop serving.
 		OnFatal: func(err error) {
@@ -81,6 +87,18 @@ func (a *App) buildCluster(dialect store.Dialect) error {
 		return err
 	}
 	a.cluster = a.installCluster(pg)
+	if server.NodeRoles.FullServer() {
+		self := pg.Self()
+		a.plays = playstate.New(a.db, a.cfg, self.ID, self.Incarnation)
+		a.plays.CommonOutage = a.databaseAwayForAll
+		a.plays.HeardFrom = a.dbAvail.HeardFrom
+		a.plays.Leader = a.cluster.IsLeader
+		a.plays.Live = func(ctx context.Context, node, boot string) (bool, error) {
+			nodes, err := a.cluster.Nodes(ctx)
+			return slices.ContainsFunc(nodes, func(n cluster.Node) bool { return n.Live && n.ID == node && n.Incarnation == boot && !n.Draining }), err
+		}
+		a.closers = append(a.closers, a.plays.Close)
+	}
 	// Registered after the database closer, so it runs first: leave the
 	// cluster (drop the heartbeat row, release leadership) while the
 	// database is still open.
@@ -173,7 +191,7 @@ func (a *App) describeLiveGroup(group string) *core.PlaySession {
 	if a.livetv == nil {
 		return nil
 	}
-	for _, s := range a.livetv.ViewingSessions() {
+	for _, s := range a.livetv.DisplayedSessions() {
 		if s.ID == group {
 			return s
 		}
@@ -191,12 +209,17 @@ func (a *App) nodeAddrs(ctx context.Context) []string {
 
 func (a *App) nodeCaps() cluster.Caps {
 	cfg := a.cfg.Get()
+	legacy, direct, routes := a.egress.snapshot()
 	caps := cluster.Caps{
+		PlayTakeover:           a.plays != nil,
+		ShortRecordings:        a.plays != nil,
 		LiveTVPlacement:        true,
 		Weight:                 cfg.Server.ClusterWeight,
-		EgressIP:               a.egress.get(),
+		EgressIP:               legacy,
+		EgressDirectIP:         direct,
+		EgressRoutes:           routes,
 		WebPlayers:             a.nodeWebPlayers(cfg),
-		AcceptRemoteTranscodes: cfg.Transcode.AcceptRemoteTranscodes && !a.autoPrivateLoopbackBlocked(*cfg),
+		AcceptRemoteTranscodes: (cfg.Transcode.AcceptRemoteTranscodes && !a.autoPrivateLoopbackBlocked(*cfg)) || a.localAcceptingRemoteTranscodes(),
 	}
 	if cfg.Transcode.VideoTranscodingOff() {
 		caps.VideoTranscoding = "off"
@@ -215,10 +238,18 @@ func (a *App) nodeCaps() cluster.Caps {
 		}
 	}
 	// Every node serving Live TV says so, including full servers standing in
-	// for an unavailable dedicated node. Requests are only ever sent to a
-	// node with the Live TV role (findLiveTVWorker).
+	// for an unavailable dedicated node.
 	if a.livetv != nil && a.clustered() && a.liveTVWorkAllowed() {
 		caps.LiveTVWorker = true
+		caps.LiveTVRelay = a.autoLiveRelay()
+		if caps.LiveTVRelay {
+			caps.LiveTVRecorder = a.livetv.RecorderTag()
+			caps.LiveTVRouted = a.livetv.HasRoutedViewer()
+			caps.LiveTVInputs = a.livetv.LiveInputHints()
+		}
+		if caps.LiveTVRelay && caps.HardwareEncoderWorking {
+			caps.LiveTVEncoderBusy = a.transcoder != nil && a.transcoder.VideoEncoderBusy("")
+		}
 		caps.LiveTVSessions, caps.LiveTVRecordings = a.livetv.ActiveWork()
 	}
 	caps.LiveTVWaiting = a.liveTVLockWait.Load()
@@ -234,13 +265,28 @@ func (a *App) nodeLoad() int {
 		sessions, _ := a.livetv.ActiveWork()
 		return sessions
 	}
+	var plays []*core.PlaySession
 	if a.brokerPlayback != nil {
-		return len(a.brokerPlayback.Sessions())
+		plays = a.brokerPlayback.Sessions()
+	} else if a.playback != nil {
+		plays = a.playback.Sessions()
 	}
-	if a.playback == nil {
-		return 0
+	if a.livetv == nil {
+		return len(plays)
 	}
-	return len(a.playback.Sessions())
+	live := a.livetv.RoutedViewerIDs()
+	if len(live) == 0 {
+		return len(plays)
+	}
+	// The worker owns the viewers. Neither its programme inputs nor a
+	// source belonging to the same viewing group add another stream.
+	count := len(live)
+	for _, ps := range plays {
+		if ps != nil && !live[ps.ID] && !live[ps.PlaybackGroup] && !liveProgrammeSource(ps) {
+			count++
+		}
+	}
+	return count
 }
 
 // somebodyWatches is the question of background work that makes way for a
@@ -524,7 +570,7 @@ func (a *App) removeOfflineNodeHandler() http.Handler {
 // clusterLoginLock serialises indexer-site logins across nodes, so one
 // node logs in while the others wait and then reuse the shared session.
 func (a *App) clusterLoginLock(ctx context.Context, key string) (func(), error) {
-	unlock, err := store.SessionLock(ctx, a.db, "cardigann-login:"+key)
+	unlock, err := store.PersonSessionLock(ctx, a.db, "cardigann-login:"+key)
 	if err != nil {
 		return nil, err
 	}
@@ -533,3 +579,5 @@ func (a *App) clusterLoginLock(ctx context.Context, key string) (func(), error) 
 	}
 	return unlock, nil
 }
+
+func (a *App) playStore() *playstate.PlayStore { return a.plays }

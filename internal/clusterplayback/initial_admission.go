@@ -1,6 +1,8 @@
 package clusterplayback
 
 import (
+	"slices"
+
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/remotetranscode"
 )
@@ -34,6 +36,7 @@ func cloneAdmissionRequest(q core.HLSRequest) core.HLSRequest {
 	q.Info = core.CloneMediaInfo(q.Info)
 	q.Decision.AudioFilters = cloneAdmissionStrings(q.Decision.AudioFilters)
 	q.SlateText = cloneAdmissionStrings(q.SlateText)
+	q.TextSubtitleStreams = slices.Clone(q.TextSubtitleStreams)
 	q.RecoveryStart = core.CloneRecoveryStart(q.RecoveryStart)
 	if q.SoftSubtitleStream != nil {
 		stream := *q.SoftSubtitleStream

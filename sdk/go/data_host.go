@@ -119,7 +119,7 @@ type ArchiveReadResult struct {
 // preserves each range's progress when parallel ranges are in use.
 type FetchCacheRequest struct {
 	TimeoutMS             int64             `json:"timeoutMs,omitempty"`
-	URL                   string            `json:"url"`
+	URL                   string            `json:"url,omitempty"`
 	Headers               map[string]string `json:"headers,omitempty"`
 	KeepHeadersOnRedirect []string          `json:"keepHeadersOnRedirect,omitempty"`
 	LibraryKey            string            `json:"libraryKey"`
@@ -129,6 +129,10 @@ type FetchCacheRequest struct {
 	Member      string `json:"member,omitempty"`
 	Resume      bool   `json:"resume,omitempty"`
 	Connections int    `json:"connections,omitempty"`
+	// Release, with File, saves one file of a source plugin's release instead of
+	// URL. Only LibraryKey, Name and TimeoutMS go with it.
+	Release *PluginReleaseRef `json:"release,omitempty"`
+	File    string            `json:"file,omitempty"`
 }
 type FetchCacheResult struct {
 	Blob   string `json:"blob"`

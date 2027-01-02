@@ -1,6 +1,5 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { api } from "../../lib/api";
+import { describe, expect, it } from "vitest";
 import type { ClusterConsole, ClusterControl, ClusterStatus } from "../../lib/types";
 import { renderApp } from "../../test/harness";
 
@@ -13,70 +12,21 @@ async function openNodeDrawer(name: string) {
 }
 
 describe("Cluster › Transcode offload controls and remote encodes", () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it("renders the switch inside NodeDrawer Settings for a full-server node with working HW encoder and toggles via updateClusterControl", async () => {
-    const updateSpy = vi.spyOn(api, "updateClusterControl");
-    renderApp("/cluster?tab=nodes", { cluster: true });
-
-    const drawer = await openNodeDrawer("den");
-    const settingsBlock = drawer.querySelector("#cluster-node-settings");
-    expect(settingsBlock).not.toBeNull();
-
-    const toggle = await within(drawer).findByRole(
-      "switch",
-      { name: "Accept transcodes from other nodes" },
-      WAIT,
-    );
-    expect(settingsBlock).toContainElement(toggle);
-    expect(
-      within(drawer).getByText(
-        "Let other nodes send video conversions here when this node has room.",
-      ),
-    ).toBeInTheDocument();
-    await waitFor(() => expect(toggle).toBeEnabled(), WAIT);
-    expect(toggle).not.toBeChecked();
-
-    fireEvent.click(toggle);
-    await waitFor(
-      () =>
-        expect(updateSpy).toHaveBeenCalledWith(
-          "n-den",
-          expect.objectContaining({
-            boot: "boot-n-den",
-            patch: { acceptRemoteTranscodes: true },
-          }),
-        ),
-      WAIT,
-    );
-  });
-
-  it("does not offer the switch when hardwareEncoderWorking is false and acceptRemoteTranscodes is false", async () => {
-    let controlLoaded = false;
+  it.each([
+    { working: true, accepting: false },
+    { working: true, accepting: true },
+    { working: false, accepting: true },
+    { working: false, accepting: false },
+  ])("omits the sharing switch on a full server with %o", async ({ working, accepting }) => {
     renderApp("/cluster?tab=nodes", { cluster: true }, (fake) => {
       const baseFetch = fake.fetch;
       fake.fetch = async (input, init) => {
         const response = await baseFetch(input, init);
         const path = new URL(String(input), "http://localhost").pathname;
-        if (path.endsWith("/cluster/")) {
-          const status = (await response.json()) as ClusterStatus;
-          status.self.caps.hardwareEncoderWorking = false;
-          status.self.caps.acceptRemoteTranscodes = false;
-          for (const n of status.nodes ?? []) {
-            if (n.id === "n-den") {
-              n.caps.hardwareEncoderWorking = false;
-              n.caps.acceptRemoteTranscodes = false;
-            }
-          }
-          return Response.json(status);
-        }
         if (path.endsWith("/cluster/nodes/n-den/control")) {
           const control = (await response.json()) as ClusterControl;
-          control.observed.hardwareEncoderWorking = false;
-          control.observed.acceptRemoteTranscodes = false;
-          controlLoaded = true;
+          control.observed.hardwareEncoderWorking = working;
+          control.observed.acceptRemoteTranscodes = accepting;
           return Response.json(control);
         }
         return response;
@@ -84,8 +34,8 @@ describe("Cluster › Transcode offload controls and remote encodes", () => {
     });
 
     const drawer = await openNodeDrawer("den");
-    await within(drawer).findByRole("switch", { name: "Pause new streams" }, WAIT);
-    await waitFor(() => expect(controlLoaded).toBe(true), WAIT);
+    const pause = await within(drawer).findByRole("switch", { name: "Pause new streams" }, WAIT);
+    await waitFor(() => expect(pause).toBeEnabled(), WAIT);
     expect(
       within(drawer).queryByRole("switch", { name: "Accept transcodes from other nodes" }),
     ).toBeNull();
@@ -119,75 +69,50 @@ describe("Cluster › Transcode offload controls and remote encodes", () => {
     ).toBeNull();
   });
 
-  it("disables the switch with env-locked copy when reason is env_locked", async () => {
+  it("explains why the private port is unavailable without a sharing switch", async () => {
     renderApp("/cluster?tab=nodes", { cluster: true }, (fake) => {
       const baseFetch = fake.fetch;
       fake.fetch = async (input, init) => {
         const response = await baseFetch(input, init);
         const path = new URL(String(input), "http://localhost").pathname;
-        if (path.endsWith("/cluster/nodes/n-den/control")) {
-          const control = (await response.json()) as ClusterControl;
-          control.observed.hardwareEncoderWorking = true;
-          control.observed.acceptRemoteTranscodes = true;
-          control.capabilities = control.capabilities.map((cap) =>
-            cap.key === "acceptRemoteTranscodes"
-              ? { ...cap, supported: false, reason: "env_locked" }
-              : cap,
-          );
-          return Response.json(control);
-        }
-        return response;
+        if (!path.endsWith("/cluster/nodes/n-den/control")) return response;
+        const control = (await response.json()) as ClusterControl;
+        control.capabilities = control.capabilities.map((cap) =>
+          cap.key === "acceptRemoteTranscodes"
+            ? { ...cap, reason: "private_port_unreachable" }
+            : cap,
+        );
+        return Response.json(control);
       };
     });
-
-    const drawer = await openNodeDrawer("den");
-    const toggle = await within(drawer).findByRole(
-      "switch",
-      { name: "Accept transcodes from other nodes" },
-      WAIT,
-    );
-    await within(drawer).findByText("Set by environment", {}, WAIT);
-    expect(toggle).toBeDisabled();
-    expect(toggle).toBeChecked();
+    const drawer = within(await openNodeDrawer("den"));
+    await drawer.findByText("Other nodes can't reach this node's private cluster port.", {}, WAIT);
+    expect(drawer.queryByText("Accepting transcodes")).toBeNull();
+    expect(drawer.queryByRole("switch", { name: "Accept transcodes from other nodes" })).toBeNull();
   });
 
-  it("keeps the switch visible with unavailable copy when already enabled and hardware encoder stops working", async () => {
+  it("counts conversions without a total on a node that has no limit", async () => {
     renderApp("/cluster?tab=nodes", { cluster: true }, (fake) => {
       const baseFetch = fake.fetch;
       fake.fetch = async (input, init) => {
         const response = await baseFetch(input, init);
         const path = new URL(String(input), "http://localhost").pathname;
-        if (path.endsWith("/cluster/")) {
-          const status = (await response.json()) as ClusterStatus;
-          status.self.caps.hardwareEncoderWorking = false;
-          status.self.caps.acceptRemoteTranscodes = true;
-          for (const n of status.nodes ?? []) {
-            if (n.id === "n-den") {
-              n.caps.hardwareEncoderWorking = false;
-              n.caps.acceptRemoteTranscodes = true;
-            }
-          }
-          return Response.json(status);
+        if (!path.endsWith("/cluster/")) return response;
+        const status = (await response.json()) as ClusterStatus;
+        for (const n of status.nodes ?? []) {
+          if (n.id !== "n-den" || !n.caps.diagnostics) continue;
+          n.caps.diagnostics.transcodes = 1;
+          n.caps.diagnostics.transcodeCapacity = 0;
         }
-        if (path.endsWith("/cluster/nodes/n-den/control")) {
-          const control = (await response.json()) as ClusterControl;
-          control.observed.hardwareEncoderWorking = false;
-          control.observed.acceptRemoteTranscodes = true;
-          return Response.json(control);
-        }
-        return response;
+        return Response.json(status);
       };
     });
-
-    const drawer = await openNodeDrawer("den");
-    const toggle = await within(drawer).findByRole(
-      "switch",
-      { name: "Accept transcodes from other nodes" },
-      WAIT,
-    );
-    await within(drawer).findByText("Hardware encoder unavailable", {}, WAIT);
-    await waitFor(() => expect(toggle).toBeEnabled(), WAIT);
-    expect(toggle).toBeChecked();
+    const row = await screen.findByRole("row", { name: /den/ }, WAIT);
+    await within(row).findByText(/1 in use/, {}, WAIT);
+    expect(within(row).queryByText(/slots/)).toBeNull();
+    const drawer = within(await openNodeDrawer("den"));
+    await drawer.findByText(/1 in use/, {}, WAIT);
+    expect(drawer.queryByText(/1\/0 slots/)).toBeNull();
   });
 
   it("displays active remote encodes served for other nodes inside NodeDrawer", async () => {

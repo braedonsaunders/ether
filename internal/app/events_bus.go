@@ -1,9 +1,11 @@
 package app
 
 import (
+	"cmp"
 	"log/slog"
 	"sync"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 )
 
@@ -27,9 +29,10 @@ func (a *App) initEventBus() {
 	}
 
 	a.eventBus = events.NewBus(events.BusOptions{
-		NodeID:   nodeID,
-		Registry: a.eventRegistry,
-		Logger:   logger,
+		NodeID:             nodeID,
+		VideoConversionOff: a.videoConversionOffReason,
+		Registry:           a.eventRegistry,
+		Logger:             logger,
 		OnDrop: func(subscriber string, ev events.Envelope) {
 			if ev.Type == "flows.bus.dropped" {
 				return
@@ -66,6 +69,30 @@ func (a *App) initEventBus() {
 		},
 	})
 	a.closers = append(a.closers, a.eventBus.Close)
+}
+
+// videoConversionOffReason says which switch keeps this server from converting video
+// for viewer, or that it has no converter that works. Empty: nothing does.
+func (a *App) videoConversionOffReason(viewer *core.User) string {
+	if a.cfg == nil {
+		return ""
+	}
+	cfg := a.cfg.Read().Transcode
+	switch {
+	case cfg.VideoTranscodingOff() || cfg.VideoEncodeBlocked():
+		return "this device needs video conversion, which is turned off on this server"
+	case a.safety != nil && a.safety.VideoTranscodingDisabled(viewer):
+		return "this device needs video conversion, which is turned off for " + cmp.Or(viewer.Title, viewer.Username, "this viewer")
+	}
+	tc, ok := a.activeTranscoder().(interface{ VideoTranscodingOff() bool })
+	if a.activeTranscoder() != nil && (!ok || !tc.VideoTranscodingOff()) {
+		return ""
+	}
+	where := "this server"
+	if a.cluster != nil {
+		where = "the server " + cmp.Or(a.cluster.Self().Name, a.cluster.Self().ID)
+	}
+	return "this device needs video conversion, and " + where + " has no working converter"
 }
 
 // EventBus returns the process-wide structured event bus.

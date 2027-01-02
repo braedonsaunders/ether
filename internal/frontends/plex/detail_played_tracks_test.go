@@ -100,6 +100,7 @@ func playedProbe(runtime time.Duration, size int64) core.MediaInfo {
 const playedSubtitles = 2
 
 type playedLab struct {
+	plexAges bool // age moves the Plex server's time too
 	dir      string
 	cfg      config.Config
 	title    core.Title
@@ -161,6 +162,9 @@ func (x *playedLab) open(t *testing.T) {
 	x.f = newFixture(func(d *testServerDeps) {
 		setDepsConfig(d, func() config.Config { return x.cfg })
 		d.DisableEnrichment = true
+		if x.plexAges {
+			setDepsNow(d, x.now)
+		}
 	})
 	x.f.catalog.titles[x.title.Key] = x.title
 	watch := state.New(x.db, state.Options{Now: x.now})

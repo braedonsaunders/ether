@@ -21,6 +21,9 @@ import (
 type SearchQuery struct {
 	// NoTotal skips exact full-text COUNT(*) scans when total is not needed.
 	NoTotal bool
+	// Best is how many of the best matches StoredSearchRanks must name, where
+	// nobody needs the others or their number. Zero is all.
+	Best int
 	// CheapTotal, paired with NoTotal, still populates TotalExact when the
 	// result fits on one page or the current window proves its end.
 	CheapTotal   bool

@@ -3,6 +3,7 @@ package transcode
 import (
 	"cmp"
 	"context"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -21,16 +22,19 @@ import (
 // stop decoding ahead until playout has taken them below it. One output can
 // never keep another at its minimum depth.
 //
-// The allowances are reserved: optional charges (TryRawLookahead) only get
-// what the allowances leave, whether or not the queues are full right now.
+// The queues in front of the encoders come first (RawBacklog): each keeps room for one
+// second of its pictures, all of them together at most half the budget. Without
+// it, the decoders' three seconds took the whole budget, and at 50 pictures a second
+// an encoder that was late by 80 ms made its channel repeat pictures.
 
 var rawShares = struct {
-	mu     sync.Mutex
-	shares map[*RawShare]struct{}
-}{shares: map[*RawShare]struct{}{}}
+	mu       sync.Mutex
+	shares   map[*RawShare]struct{}
+	backlogs map[*RawBacklog]struct{}
+}{shares: map[*RawShare]struct{}{}, backlogs: map[*RawBacklog]struct{}{}}
 
-// rawShareSeconds is one second of raw pictures for every running output, at
-// each output's own picture size and frame rate. It raises the budget
+// rawShareSeconds is one second of raw pictures for every running output and every
+// encoder's queue, at their own picture size and frame rate. It raises the budget
 // (rawLookaheadLimit) as outputs start and lowers it as they stop.
 var rawShareSeconds, rawShareCount atomic.Int64
 
@@ -132,34 +136,106 @@ func (s *RawShare) demandLocked() int64 {
 
 // rawAllowancesLocked splits the pool max-min fairly between the outputs.
 func rawAllowancesLocked() map[*RawShare]int64 {
-	pool := max(0, rawLookaheadLimit()-rawLookaheadBytes.Load())
-	type claim struct {
-		share  *RawShare
-		demand int64
+	limit := rawLookaheadLimit()
+	pool := limit - rawLookaheadBytes.Load()
+	for b, room := range rawRoomLocked(limit) {
+		pool -= max(0, room-b.used)
 	}
-	claims := make([]claim, 0, len(rawShares.shares))
+	demands := make(map[*RawShare]int64, len(rawShares.shares))
 	for s := range rawShares.shares {
-		claims = append(claims, claim{s, s.demandLocked()})
+		demands[s] = s.demandLocked()
 	}
-	slices.SortFunc(claims, func(a, b claim) int { return cmp.Compare(a.demand, b.demand) })
-	allowances := make(map[*RawShare]int64, len(claims))
-	for i, c := range claims {
-		give := min(c.demand, pool/int64(len(claims)-i))
-		allowances[c.share] = give
-		pool -= give
-	}
-	return allowances
+	return splitRaw(max(0, pool), demands)
 }
 
-// rawElasticClaim is the part of the budget the outputs' allowances reserve.
-func rawElasticClaim() int64 {
+// rawRoomLocked is what each encoder's queue may hold in any case.
+func rawRoomLocked(limit int64) map[*RawBacklog]int64 {
+	demands := make(map[*RawBacklog]int64, len(rawShares.backlogs))
+	for b := range rawShares.backlogs {
+		demands[b] = b.second
+	}
+	return splitRaw(limit/2, demands)
+}
+
+// splitRaw gives everyone their demand, or an even part of what the smaller ones leave.
+func splitRaw[K comparable](pool int64, demands map[K]int64) map[K]int64 {
+	keys := slices.SortedFunc(maps.Keys(demands), func(a, b K) int { return cmp.Compare(demands[a], demands[b]) })
+	parts := make(map[K]int64, len(keys))
+	for i, k := range keys {
+		parts[k] = min(demands[k], pool/int64(len(keys)-i))
+		pool -= parts[k]
+	}
+	return parts
+}
+
+// RawBacklog is the queue in front of one encoder.
+type RawBacklog struct{ second, used int64 } // guarded by rawShares.mu
+
+// NewRawBacklog gives a queue room for second bytes of pictures. Close it when the
+// queue ends.
+func NewRawBacklog(second int64) *RawBacklog {
+	b := &RawBacklog{second: second}
 	rawShares.mu.Lock()
 	defer rawShares.mu.Unlock()
-	var claimed int64
+	rawShares.backlogs[b] = struct{}{}
+	rawShareSeconds.Add(second)
+	return b
+}
+
+// Try charges one picture. It fits into the queue's own room, or into what nobody has
+// a right to. Together with what the decoders' queues hold it stays under the limit.
+func (b *RawBacklog) Try(size int64) bool {
+	if b == nil {
+		b = &RawBacklog{} // no room of its own
+	}
+	rawShares.mu.Lock()
+	defer rawShares.mu.Unlock()
+	limit, used := rawLookaheadLimit(), rawLookaheadBytes.Load()
+	rooms := rawRoomLocked(limit)
+	held, claimed := int64(0), int64(0)
+	for s := range rawShares.shares {
+		for e := range s.members {
+			held += e.heldLocked()
+		}
+	}
+	for o, room := range rooms {
+		claimed += max(0, room-o.used)
+	}
 	for _, a := range rawAllowancesLocked() {
 		claimed += a
 	}
-	return claimed
+	if used+held+size > limit || b.used+size > rooms[b] && used+claimed+size > limit {
+		return false
+	}
+	b.used += size
+	rawLookaheadBytes.Add(size)
+	return true
+}
+
+// Release returns the charge of a picture that has left the queue.
+func (b *RawBacklog) Release(size int64) {
+	if size == 0 {
+		return
+	}
+	rawShares.mu.Lock()
+	defer rawShares.mu.Unlock()
+	if b != nil {
+		b.used -= size
+	}
+	rawLookaheadBytes.Add(-size)
+}
+
+// Close gives the queue's room back.
+func (b *RawBacklog) Close() {
+	if b == nil {
+		return
+	}
+	rawShares.mu.Lock()
+	defer rawShares.mu.Unlock()
+	if _, open := rawShares.backlogs[b]; open {
+		delete(rawShares.backlogs, b)
+		rawShareSeconds.Add(-b.second)
+	}
 }
 
 // fits reports whether the queue may take one more picture now.

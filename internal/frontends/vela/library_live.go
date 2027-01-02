@@ -1,6 +1,7 @@
 package vela
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -309,7 +310,9 @@ func (i *instance) libraryLivePlay(w http.ResponseWriter, r *http.Request) {
 		plan.Media = *s.Media
 	}
 	if (!b.Client.HLS && !b.Client.MSE) || !plan.HLS {
-		_ = i.host.Sessions.Stop(r.Context(), i.access(r, v), s.ID)
+		_ = frontend.StopAfterRequest(r.Context(), func(ctx context.Context) error {
+			return i.host.Sessions.Stop(ctx, i.access(r, v), s.ID)
+		})
 		problem(w, 422, "decoder", "unsupported_transport")
 		return
 	}
@@ -319,7 +322,9 @@ func (i *instance) libraryLivePlay(w http.ResponseWriter, r *http.Request) {
 		Continuous: true,
 	})
 	if err != nil {
-		_ = i.host.Sessions.Stop(r.Context(), i.access(r, v), s.ID)
+		_ = frontend.StopAfterRequest(r.Context(), func(ctx context.Context) error {
+			return i.host.Sessions.Stop(ctx, i.access(r, v), s.ID)
+		})
 		fail(w, err, r)
 		return
 	}

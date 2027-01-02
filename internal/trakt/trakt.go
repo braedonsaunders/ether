@@ -172,6 +172,9 @@ type Client struct {
 	lastPost time.Time
 	minPost  time.Duration
 
+	restMu sync.Mutex
+	rests  map[[32]byte]restState
+
 	cmu             sync.Mutex
 	cache           map[string]*cacheEntry
 	cacheGeneration uint64 // invalidations fence off older in-flight pulls
@@ -267,11 +270,16 @@ func (c *Client) pace(ctx context.Context) error {
 	}
 }
 
-// UpdateConfig swaps the Trakt settings.
+// UpdateConfig swaps the Trakt settings. New app keys end every rest:
+// they were not the keys Trakt turned away.
 func (c *Client) UpdateConfig(cfg config.Trakt) {
 	c.mu.Lock()
+	changed := c.cfg.ClientID != cfg.ClientID || c.cfg.ClientSecret != cfg.ClientSecret
 	c.cfg = cfg
 	c.mu.Unlock()
+	if changed {
+		c.clearRests()
+	}
 }
 
 // Enabled reports whether Trakt is configured. Only a client ID is needed:
@@ -307,6 +315,15 @@ func (c *Client) do(ctx context.Context, method, path string, payload any, token
 }
 
 func (c *Client) request(ctx context.Context, method, path string, payload any, token string, headers *http.Header) (int, []byte, error) {
+	oauth := strings.HasPrefix(path, "/oauth/")
+	if path != "/oauth/device/token" {
+		if until, body, resting := c.restUntil(token, oauth); resting {
+			if hit, ok := ctx.Value(restHitKey{}).(*restHit); ok && hit != nil {
+				hit.until = until
+			}
+			return http.StatusTooManyRequests, body, nil
+		}
+	}
 	var bodyBytes []byte
 	if payload != nil {
 		var err error
@@ -353,8 +370,11 @@ func (c *Client) request(ctx context.Context, method, path string, payload any, 
 			return resp.StatusCode, nil, errors.New("trakt: response too large")
 		}
 		if resp.StatusCode == http.StatusTooManyRequests && path != "/oauth/device/token" && attempt == 0 && ctx.Err() == nil {
-			wait, ok := retryafter.Parse(retryAfter, c.now(), 0)
+			wait, ok := retryafter.Parse(retryAfter, c.now(), restMax)
 			if wait > c.maxWait {
+				// Too long to block this call: remember it as a rest
+				// for this token instead of forgetting it.
+				c.noteRest(token, oauth, wait, b)
 				return resp.StatusCode, b, nil
 			}
 			if !ok {
@@ -369,6 +389,12 @@ func (c *Client) request(ctx context.Context, method, path string, payload any, 
 				t.Stop()
 				return resp.StatusCode, b, ctx.Err()
 			}
+		}
+		if resp.StatusCode == http.StatusTooManyRequests && path != "/oauth/device/token" {
+			// The in-call retry was refused too: the rest of the
+			// wait still belongs to this token.
+			wait, _ := retryafter.Parse(retryAfter, c.now(), restMax)
+			c.noteRest(token, oauth, wait, b)
 		}
 		return resp.StatusCode, b, nil
 	}
@@ -768,7 +794,14 @@ func (c *Client) authedRequest(ctx context.Context, userID int64, link *string, 
 	if sendWatch && t.direction == DirectionReceive {
 		return http.StatusOK, nil, nil
 	}
+	hit := &restHit{}
+	ctx = context.WithValue(ctx, restHitKey{}, hit)
 	status, b, err := c.request(ctx, method, path, payload, t.AccessToken, headers)
+	if err == nil && !hit.until.IsZero() {
+		// Answered from the rest, not the wire: write paths must be
+		// able to defer instead of spending a real attempt.
+		return status, b, &restError{until: hit.until}
+	}
 	if status == http.StatusUnauthorized && ctx.Err() == nil {
 		t, err = c.refreshFrom(ctx, t)
 		if err != nil {
@@ -777,7 +810,15 @@ func (c *Client) authedRequest(ctx context.Context, userID int64, link *string, 
 		if sendWatch && t.direction == DirectionReceive {
 			return http.StatusOK, nil, nil
 		}
-		return c.request(ctx, method, path, payload, t.AccessToken, headers)
+		status, b, err = c.request(ctx, method, path, payload, t.AccessToken, headers)
+	}
+	if err == nil && status == http.StatusTooManyRequests {
+		// The call that earned the 429 went to the wire, but the
+		// mark it carried was refused all the same: it defers to
+		// the rest it just began, exactly like one answered from it.
+		if until, _, resting := c.restUntil(t.AccessToken, false); resting {
+			return status, b, &restError{until: until}
+		}
 	}
 	return status, b, err
 }

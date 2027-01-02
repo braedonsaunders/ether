@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -129,18 +130,5 @@ func (m *Mirror) SnapshotCandidates(ctx context.Context, typ core.MediaType, ord
 }
 
 func (m *Mirror) snapshotCandidateKeys(ctx context.Context, query string, args ...any) ([]core.RatingKey, error) {
-	rows, err := m.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var keys []core.RatingKey
-	for rows.Next() {
-		var key core.RatingKey
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
-		}
-		keys = append(keys, key)
-	}
-	return keys, rows.Err()
+	return rowset.Values[core.RatingKey](m.db.QueryContext(ctx, query, args...))
 }

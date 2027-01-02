@@ -43,6 +43,7 @@ func (s *Service) Snapshot(ctx context.Context, v *core.User) ([]Entry, uint64, 
 	if err != nil {
 		return nil, 0, err
 	}
+	waiting := s.waiting(viewer.ID)
 	rows, err := s.o.DB.QueryContext(ctx, `SELECT COALESCE(r.revision,0),t.title_key,t.added_at FROM (SELECT CAST(? AS BIGINT) AS viewer_id) v LEFT JOIN notinterested_revisions r ON r.viewer_id=v.viewer_id LEFT JOIN notinterested_titles t ON t.viewer_id=v.viewer_id ORDER BY t.added_at DESC,t.title_key ASC`, viewer.ID)
 	if err != nil {
 		return nil, 0, err
@@ -76,6 +77,19 @@ func (s *Service) Snapshot(ctx context.Context, v *core.User) ([]Entry, uint64, 
 		if err == nil && valid(key) {
 			keys = append(keys, key)
 			entries = append(entries, Entry{Key: key, AddedAt: time.Unix(0, c.at).UTC()})
+		}
+	}
+	if len(waiting) > 0 {
+		// Each change that is stored raises the revision by one. Counted now, the number is
+		// the one that it will be.
+		for subject, change := range waiting {
+			if key, err := core.ParseRatingKey(subject); err == nil && change.On != slices.Contains(keys, key) {
+				revision++
+			}
+		}
+		entries, keys = withWaiting(waiting, entries), keys[:0]
+		for _, entry := range entries {
+			keys = append(keys, entry.Key)
 		}
 	}
 	allowed, err := s.allowedKeys(ctx, viewer, keys)

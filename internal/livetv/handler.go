@@ -41,13 +41,16 @@ type channelLogoFetcher interface {
 }
 
 func (s *Service) presentOwnerChannels(ctx context.Context, cs []Channel) {
+	_ = s.wakeSlots(ctx, &core.User{IsOwner: true}, cs)
 	for i := range cs {
 		presentLegacyFilterSelectors(&cs[i])
 		cs[i].redactArchiveSource()
 		if cs[i].Kind == "iptv" && cs[i].SourceID != "" {
 			// A save compares the name with this one, to tell a new name
 			// from one the source changed since the page was opened.
+			cs[i].EditRevision = cs[i].presentationRevision()
 			cs[i].ProviderName = cs[i].sourceName()
+
 		}
 	}
 	idx, err := s.cachedOwnerGroupIndex(ctx)
@@ -109,6 +112,7 @@ func (s *Service) reconcileOwnerChannelApps(ctx context.Context, c *Channel) {
 func (s *Service) ownerHandler(logos channelLogoFetcher, middleware ...func(http.Handler) http.Handler) http.Handler {
 	r := chi.NewRouter()
 	r.Get("/search", s.ownerSearchRoute)
+	s.tidyRoutes(r)
 	r.Get("/groups", s.ownerGroupsRoute)
 	r.Put("/groups", s.ownerGroupsRoute)
 	r.Post("/groups", s.ownerGroupsRoute)
@@ -241,7 +245,7 @@ func (s *Service) ownerHandler(logos channelLogoFetcher, middleware ...func(http
 				}
 			}
 			if len(data) == 0 {
-				if c, err := s.Channel(ctx, channel); err == nil {
+				if c, err := s.DisplayChannel(ctx, channel); err == nil {
 					for _, logo := range []struct {
 						path  string
 						guide bool
@@ -326,7 +330,7 @@ func (s *Service) ownerHandler(logos channelLogoFetcher, middleware ...func(http
 		ownerResult(w, v, e)
 	})
 	r.Get("/channels/{id}", func(w http.ResponseWriter, r *http.Request) {
-		v, e := s.Channel(r.Context(), chi.URLParam(r, "id"))
+		v, e := s.DisplayChannel(r.Context(), chi.URLParam(r, "id"))
 		if e == nil {
 			one := []Channel{v}
 			s.redactAddonChannels(r.Context(), one)
@@ -349,7 +353,37 @@ func (s *Service) ownerHandler(logos channelLogoFetcher, middleware ...func(http
 	})
 	save := func(w http.ResponseWriter, r *http.Request) {
 		var c Channel
-		if !ownerBody(w, r, &c) {
+		var revision *string
+		editApps := true
+		if r.Method == http.MethodPatch {
+			var fields map[string]json.RawMessage
+			if !ownerBody(w, r, &fields) {
+				return
+			}
+			current, err := s.Channel(r.Context(), chi.URLParam(r, "id"))
+			if err != nil {
+				ownerResult(w, nil, err)
+				return
+			}
+			editApps = fields["hiddenApps"] != nil || fields["shownApps"] != nil
+			rev := ChannelRevision(current)
+			revision = &rev
+			c, err = patchImportedChannel(current, fields)
+			// Typing the underlying spelling over an automatic name is an
+			// owner edit. A normal reset to the provider name follows imports.
+			if err == nil && c.explicitName {
+				c.explicitName = false
+				if s.tidyActive.Load() && current.ProviderName == "" && c.displayName() == current.displayName() {
+					one := map[string]Channel{current.ID: current}
+					err = s.presentLabels(r.Context(), one)
+					c.explicitName = automaticName(one[current.ID].Tidy)
+				}
+			}
+			if err != nil {
+				ownerResult(w, nil, err)
+				return
+			}
+		} else if !ownerBody(w, r, &c) {
 			return
 		}
 		if id := chi.URLParam(r, "id"); id != "" {
@@ -359,8 +393,13 @@ func (s *Service) ownerHandler(logos channelLogoFetcher, middleware ...func(http
 			ownerResult(w, nil, e)
 			return
 		}
-		s.reconcileOwnerChannelApps(r.Context(), &c)
-		v, e := s.SaveChannel(r.Context(), c)
+		if editApps {
+			s.reconcileOwnerChannelApps(r.Context(), &c)
+		}
+		v, e := s.saveChannel(r.Context(), c, revision)
+		if e == nil && v.Kind == "iptv" && s.tidyActive.Load() {
+			v, e = s.DisplayChannel(r.Context(), v.ID)
+		}
 		if e == nil {
 			one := []Channel{v}
 			s.redactAddonChannels(r.Context(), one)
@@ -371,6 +410,7 @@ func (s *Service) ownerHandler(logos channelLogoFetcher, middleware ...func(http
 	}
 	r.Post("/channels", save)
 	r.Put("/channels/{id}", save)
+	r.Patch("/channels/{id}", save)
 	r.Put("/channels/{id}/viewers", func(w http.ResponseWriter, r *http.Request) {
 		var change ChannelViewers
 		if !ownerBody(w, r, &change) {
@@ -652,6 +692,9 @@ func ownerResult(w http.ResponseWriter, v any, err error, languages ...string) {
 	w.Header().Set("Content-Type", "application/json")
 	if err != nil {
 		status := 400
+		if errors.Is(err, ErrChannelChanged) {
+			status = http.StatusConflict
+		}
 		if errors.Is(err, core.ErrNotFound) {
 			status = 404
 		}
@@ -741,7 +784,7 @@ func (s *Service) ServeXMLTV(w http.ResponseWriter, r *http.Request, u *core.Use
 	root := xml.StartElement{Name: xml.Name{Local: "tv"}, Attr: []xml.Attr{{Name: xml.Name{Local: "generator-info-name"}, Value: "Ether"}}}
 	enc.EncodeToken(root)
 	for _, c := range cs {
-		v := xmlChannel{ID: c.ID, Name: []xmlText{{Value: c.Name}}}
+		v := xmlChannel{ID: c.ID, Name: []xmlText{{Value: c.displayName()}}}
 		v.Icon.Src = c.Logo
 		enc.EncodeElement(v, xml.StartElement{Name: xml.Name{Local: "channel"}})
 	}

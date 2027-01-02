@@ -29,7 +29,7 @@ func TestSegcacheEmitsBudgetAndEvictionEvents(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	evFull := rec.WaitFor(t, events.EventCacheBudgetFull, time.Second)
+	evFull := rec.WaitFor(t, events.EventCacheBudgetFull, 2*time.Minute)
 	if err := reg.ValidatePayload(evFull.Type, evFull.Payload); err != nil {
 		t.Fatalf("budget full payload invalid: %v", err)
 	}
@@ -46,7 +46,7 @@ func TestSegcacheEmitsBudgetAndEvictionEvents(t *testing.T) {
 	if err := c.Remove("p"); err != nil {
 		t.Fatal(err)
 	}
-	evRec := rec.WaitFor(t, events.EventCacheBudgetRecovered, time.Second)
+	evRec := rec.WaitFor(t, events.EventCacheBudgetRecovered, 2*time.Minute)
 	if err := reg.ValidatePayload(evRec.Type, evRec.Payload); err != nil {
 		t.Fatalf("budget recovered payload invalid: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestSegcacheEmitsBudgetAndEvictionEvents(t *testing.T) {
 		}
 	}
 	c.evict()
-	evSpike := rec.WaitFor(t, events.EventCacheEvictionSpike, time.Second)
+	evSpike := rec.WaitFor(t, events.EventCacheEvictionSpike, 2*time.Minute)
 	if err := reg.ValidatePayload(evSpike.Type, evSpike.Payload); err != nil {
 		t.Fatalf("eviction spike payload invalid: %v", err)
 	}

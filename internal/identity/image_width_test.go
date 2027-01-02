@@ -24,8 +24,9 @@ func TestGrantedImageWidthBudgets(t *testing.T) {
 		{"plex", "", 500},
 		{"silo", "w=300", 300},
 	} {
-		if got := grantedImageWidth(httptest.NewRequest("GET", "/?"+tc.query, nil), tc.surface); got != tc.want {
-			t.Errorf("%s %s: %d", tc.surface, tc.query, got)
+		q := httptest.NewRequest("GET", "/?"+tc.query, nil).URL.Query()
+		if got, ok := grantedImageTransform(q, tc.surface); !ok || got.Width != tc.want {
+			t.Errorf("%s %s: %d", tc.surface, tc.query, got.Width)
 		}
 	}
 }

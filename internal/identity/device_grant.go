@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/mediacheck"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -74,24 +75,26 @@ type grantRead struct {
 
 func (g *Grants) readGrant(ctx context.Context, surface, hash string) (grantRead, error) {
 	key := fmt.Sprintf("identity:grant:%p:%d:%s:%s", g, g.Generation(), surface, hash)
-	return reqmemo.Do(ctx, key, func() (grantRead, error) {
-		var r grantRead
-		deadline := "0"
-		if surface == "vela" {
-			deadline = `COALESCE((SELECT MIN(s.absolute_expiry)
+	return mediacheck.Ask(ctx, surface+hash, func(ctx context.Context) (grantRead, error) {
+		return reqmemo.Do(ctx, key, func() (grantRead, error) {
+			var r grantRead
+			deadline := "0"
+			if surface == "vela" {
+				deadline = `COALESCE((SELECT MIN(s.absolute_expiry)
 				FROM identity_refresh_families f JOIN vela_profile_sessions s ON s.family_id=f.id
 				WHERE f.access_hash=g.hash),0)`
-		}
-		err := store.ScanRead(ctx, g.authenticationReader(), `SELECT g.hash,g.viewer_id,u.is_owner,g.last_used,g.expires,g.scopes,
+			}
+			err := store.ScanRead(ctx, g.authenticationReader(), `SELECT g.hash,g.viewer_id,u.is_owner,g.last_used,g.expires,g.scopes,
 			g.device_id,g.client,g.product,g.version,`+deadline+`
 			FROM identity_grants g JOIN auth_users u ON u.id=g.viewer_id
 			WHERE g.hash=? AND g.surface=? AND g.revoked=0 AND u.active=1
 			AND (u.origin<>'dlna_guest' OR g.surface='dlna')`, []any{hash, surface},
-			&r.hash, &r.viewerID, &r.owner, &r.lastUsed, &r.expires, &r.scopes,
-			&r.device.ID, &r.device.Client, &r.device.Product, &r.device.Version, &r.profileDeadline)
-		if errors.Is(err, sql.ErrNoRows) {
-			err = core.ErrUnauthorized
-		}
-		return r, err
+				&r.hash, &r.viewerID, &r.owner, &r.lastUsed, &r.expires, &r.scopes,
+				&r.device.ID, &r.device.Client, &r.device.Product, &r.device.Version, &r.profileDeadline)
+			if errors.Is(err, sql.ErrNoRows) {
+				err = core.ErrUnauthorized
+			}
+			return r, err
+		})
 	})
 }

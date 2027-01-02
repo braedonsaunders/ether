@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -20,15 +21,15 @@ CREATE INDEX resolver_title_block_switches_block ON resolver_title_block_switche
 `)
 }
 
-func (s *Service) persistTitleBlock(ctx context.Context, key core.RatingKey, id, name string, nodes []string) error {
+func (s *Service) persistTitleBlock(ctx context.Context, key core.RatingKey, id string, block titleBlock, nodes []string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	if _, err := tx.ExecContext(ctx, `INSERT INTO resolver_title_blocks(rating_key,release_id,name) VALUES (?,?,?)
-		ON CONFLICT(rating_key,release_id) DO NOTHING`, int64(key), id, name); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO resolver_title_blocks(rating_key,release_id,name,content_key) VALUES (?,?,?,?)
+		ON CONFLICT(rating_key,release_id) DO UPDATE SET content_key=excluded.content_key WHERE excluded.content_key<>''`, int64(key), id, block.name, block.torrent); err != nil {
 		return err
 	}
 	for _, node := range nodes {
@@ -58,18 +59,7 @@ func (s *Service) TakeTitleBlockSwitches(ctx context.Context, node string, limit
 			SELECT rating_key,release_id FROM resolver_title_block_switches WHERE node_id=?
 			ORDER BY rating_key,release_id LIMIT ?
 		) RETURNING rating_key,release_id`, node, node, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var jobs []TitleBlockSwitch
-	for rows.Next() {
-		var job TitleBlockSwitch
-		if err := rows.Scan(&job.TitleKey, &job.ReleaseID); err != nil {
-			return nil, err
-		}
-		jobs = append(jobs, job)
-	}
-	return jobs, rows.Err()
+	return rowset.Collect(rows, err, func(job *TitleBlockSwitch) error {
+		return rows.Scan(&job.TitleKey, &job.ReleaseID)
+	})
 }

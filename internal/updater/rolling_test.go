@@ -137,20 +137,31 @@ func TestCoordinatedUpdateDrainsThenInstalls(t *testing.T) {
 	}
 }
 
-func TestCoordinatedUpdateInstallsAfterMaxDrain(t *testing.T) {
+// Somebody who still watches when the drain is over keeps their picture. The node serves
+// again, hands the turn on and tries later.
+func TestCoordinatedUpdateNeverInterruptsAViewer(t *testing.T) {
 	lease := &fakeLease{ttl: 20 * time.Minute}
-	h, _ := coordHarness(t, lease, "a", nil)
+	h, c := coordHarness(t, lease, "a", nil)
 	lease.now = h.clock.Now
 	h.cfg.MaxDrain = 0 // default 30m
 	h.active = 1
 	h.run(DefaultFirstCheckDelay)
 	h.run(DefaultMaxDrain - 2*DefaultTick)
-	if len(h.applied) != 0 {
-		t.Fatal("installed before the drain time was up")
+	if len(h.applied) != 0 || !c.isDraining() {
+		t.Fatalf("before the drain was over: applied %v, draining %t", h.applied, c.isDraining())
 	}
 	h.run(3 * DefaultTick)
+	if len(h.applied) != 0 || c.isDraining() || lease.current() != "" {
+		t.Fatalf("after it: applied %v, draining %t, turn %q", h.applied, c.isDraining(), lease.current())
+	}
+	h.run(6 * time.Hour)
+	if len(h.applied) != 0 {
+		t.Fatal("installed over a viewer")
+	}
+	h.active = 0
+	h.run(2 * time.Hour)
 	if len(h.applied) != 1 {
-		t.Fatalf("not installed after max drain (state %s)", h.state())
+		t.Fatalf("not installed once nobody watched (state %s)", h.state())
 	}
 }
 

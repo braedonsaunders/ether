@@ -106,7 +106,10 @@ func TestObserveFailedRefused(t *testing.T) {
 					}
 					t.Fatal("no reading")
 				}
-				if tc.lookup && (fault == 500 || fault == http.StatusPartialContent) {
+				// A bare TorBox 403 on the one lookup is, like a 500, a bad
+				// answer about that item only: the list just answered with
+				// the same key, so it does not refuse the account.
+				if tc.lookup && (fault == 500 || fault == 403 || fault == http.StatusPartialContent) {
 					read()
 					if status, first := copyOf(); status != "present" || !first {
 						t.Errorf("first reading: %s, first failure %v", status, first)

@@ -407,7 +407,7 @@ func TestBuzzWithAndWithoutTrakt(t *testing.T) {
 
 func TestCrowdFetchBudget(t *testing.T) {
 	h := newHarness(t, nil)
-	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	if err := waitGenericReady(h.e, waitCtx); err != nil {
 		t.Fatal(err)

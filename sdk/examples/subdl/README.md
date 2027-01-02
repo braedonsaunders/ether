@@ -12,4 +12,4 @@ Screenshots to add: the SubDL integration settings drawer; a subtitle selection 
 
 Search requires an IMDb ID. Only single-SRT ZIP archives and the first 30 results are supported; season packs and other formats are skipped at download. SubDL controls availability, rate limits and file contents. Its terms and API limits apply to your account. Third-party subtitles may have their own rights. The bundled fflate 0.8.2 is MIT licensed; see `vendor/LICENSE`.
 
-To rebuild the bundled entry from the repository root, run `go run ./sdk/examples/subdl/build`.
+Run `ether plugin pack -o subdl.etherpkg ./sdk/examples/subdl` from the repository root. Ether bundles the TypeScript entry, SDK and fflate. Check the result with `ether plugin check ./subdl.etherpkg`.

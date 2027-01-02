@@ -1891,6 +1891,7 @@ func TestRestoreUnsent(t *testing.T) {
 		"errKeepLookupAnswer":       {errKeepLookupAnswer, waits},
 		"ErrTransport":              {ErrTransport, waits},
 		"ErrTransient":              {ErrTransient, waits},
+		"errBareForbidden":          {errBareForbidden, waits}, // no answer yet: the row stays open and may be asked again
 		"ErrPending":                {ErrPending, waits},
 		"errListOpen":               {errListOpen, waits},
 		"errKeepRow":                {errKeepRow, waits},
@@ -1921,6 +1922,7 @@ func TestRestoreUnsent(t *testing.T) {
 		"a deadline":                {context.DeadlineExceeded, waits},
 		// Of the account or this server, until somebody acts.
 		"ErrAuth":                 {ErrAuth, stops},
+		"errPlan":                 {errPlan, stops},
 		"errKeepLogin":            {errKeepLogin, stops},
 		"errKeepTrialStays":       {errKeepTrialStays, stops},
 		"errKeepDownloadOff":      {errKeepDownloadOff, stops},
@@ -1957,7 +1959,7 @@ func TestRestoreUnsent(t *testing.T) {
 	}
 	ofAccount := strings.Fields(`ErrRateLimited ErrDownloadLimit errRDAddPaused errKeepPaced errKeepPlayWaiting errBackgroundUndecided entryPausedError core.ErrDownloadLimit
 		core.ErrDebridAddPaced core.ErrDebridThrottled core.ErrWaitingForSlot core.ErrBudgetExhausted
-		ErrAuth ErrStoredLimit errAddsPaused ErrKeepAddsOff
+		ErrAuth errPlan ErrStoredLimit errAddsPaused ErrKeepAddsOff
 		errCleanupBusy errRestoreTaken errKeepClosed errKeepLogin errKeepRefusalWait errKeepTrialStays errKeepDownloadOff errRestoreRecord ErrRestoreAccount ErrRestoreDownloads`)
 	elsewhere := strings.Fields(`
 		ErrAccountsChanged ErrCleanupCluster ErrCleanupImport ErrCleanupNoKeep ErrCleanupNotReady ErrCleanupPins ErrCleanupSlow ErrCleanupUnavailable
@@ -1972,6 +1974,7 @@ func TestRestoreUnsent(t *testing.T) {
 		errRDNoLink errRemovalKept errRemovalQuery errRestoreChoice errRestoreConverting errRestoreFailed
 		errRestoreNotOurs errRestoreUnfinished errRunCancelled errSelectionMismatch errSpeedDialBusy
 		errKeepDead errKeepInHistory errKeepLeftover errKeepReadSlow ErrKeepRequestsSpent errServerAsked errServerStillFails
+		ErrNoUsenetProvider
 	`)
 	eachRestoreKind(t, func(t *testing.T, r *restoreRig) {
 		run := r.mustBegin()

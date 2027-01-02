@@ -60,11 +60,11 @@ func TestUHDOpeningReservesContinuationAlongsideBroadcast(t *testing.T) {
 				defer gate.mu.Unlock()
 				return gate.devices["qsv:default"].used
 			}
-			if got := used(); got != 6 {
-				t.Fatalf("before any media request, reserved %d units including the broadcast, want 6", got)
+			if got := used(); got != integratedEncodeBudget+2 {
+				t.Fatalf("before any media request, reserved %d units including the broadcast", got)
 			}
-			if d := s.Decision(); d.MaxHeight != 1080 || d.VideoCodec != "hevc" || d.ToneMap {
-				t.Fatalf("expected a 1080p HDR continuation, got %+v", d)
+			if d := s.Decision(); d.MaxHeight != 2160 || d.VideoCodec != "hevc" || d.ToneMap {
+				t.Fatalf("expected the 4K HDR continuation, got %+v", d)
 			}
 			for _, seg := range []int{0, 5} {
 				s.mu.Lock()
@@ -74,7 +74,7 @@ func TestUHDOpeningReservesContinuationAlongsideBroadcast(t *testing.T) {
 					accel = s.cur.spec.Accel.Name
 				}
 				s.mu.Unlock()
-				if err != nil || accel != AccelQSV || used() != 6 {
+				if err != nil || accel != AccelQSV || used() != integratedEncodeBudget+2 {
 					t.Fatalf("segment %d: encoder %q, used %d, error %v", seg, accel, used(), err)
 				}
 			}
@@ -88,13 +88,17 @@ func TestUHDOpeningReservesContinuationAlongsideBroadcast(t *testing.T) {
 	}
 }
 
-func TestUHDOpeningRefusesWithoutViableContinuation(t *testing.T) {
+// What others convert on the card is no reason to refuse a film: the driver says
+// when it has no room.
+func TestUHDOpensOnACardThatOthersUse(t *testing.T) {
 	m, _, req := uhdCapacityFixture(t, integratedEncodeBudget)
-	if session, err := m.StartHLS(t.Context(), req); err == nil || session != nil {
-		t.Fatalf("admission should refuse before exposing a session, got %v, %v", session, err)
+	session, err := m.StartHLS(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := m.runner.(hardwareRunner).Runner.(*fakeRunner).startCount(); got != 0 {
-		t.Fatalf("started %d encoders without capacity", got)
+	defer session.(*Session).Close()
+	if d := session.(*Session).Decision(); d.MaxHeight != 2160 {
+		t.Fatalf("opens at %dp", d.MaxHeight)
 	}
 }
 

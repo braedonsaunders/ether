@@ -67,7 +67,9 @@ func TestSharedProvenanceMergesAcrossNodes(t *testing.T) {
 		t.Fatalf("legacy row should be unrecorded: %+v", got)
 	}
 	a.RecordProvenance(core.CacheProvenance{ReleaseID: "film", File: "Film.mkv", Size: 100, Source: "Release.Name", Cause: core.CacheCausePlaying, Play: true})
+	waitWrites(a)
 	b.RecordProvenance(core.CacheProvenance{ReleaseID: "film", Cause: core.CacheCausePaused})
+	waitWrites(b)
 	got := b.Releases()[0]
 	if got.file != "Film.mkv" || got.source != "Release.Name" || got.Plays != 1 || len(got.causes) != 2 {
 		t.Fatalf("shared provenance = %+v", got)

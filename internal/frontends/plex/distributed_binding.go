@@ -16,6 +16,11 @@ type plexBindingSnapshot struct {
 
 func (s *Server) saveDistributedBinding(ctx context.Context, entry *transcodeEntry) error {
 	id := entry.id
+	if films := s.films(); films != nil {
+		if managed, _ := films.FilmHere(ctx, id, entry.playID); managed {
+			return nil
+		}
+	}
 	storage, ok := s.currentPlexEncoder().(frontend.EncoderBindingStore)
 	if !ok || !storage.PlexHLSDistributed(id) {
 		return nil
@@ -28,7 +33,7 @@ func (s *Server) saveDistributedBinding(ctx context.Context, entry *transcodeEnt
 		return frontend.ErrNotAvailable
 	}
 	b := entry.binding()
-	snapshot := plexBindingSnapshot{Binding: frontend.Binding[struct{}]{ID: b.ID, LocalOnly: b.LocalOnly, StreamToken: b.StreamToken, PlayID: b.PlayID, PlaybackID: b.PlaybackID, UserID: b.UserID, ClientID: b.ClientID, Key: b.Key, Decision: b.Decision, Info: b.Info, Subtitle: b.Subtitle, Caps: b.Caps, Opts: b.Opts, Offset: b.Offset, Started: b.Started, UpdatedAt: b.UpdatedAt}, ReadToken: s.readCaps.token(id), Source: *ps}
+	snapshot := plexBindingSnapshot{Binding: frontend.Binding[struct{}]{ID: b.ID, LocalOnly: b.LocalOnly, StreamToken: b.StreamToken, PlayID: b.PlayID, PlaybackID: b.PlaybackID, UserID: b.UserID, ClientID: b.ClientID, Key: b.Key, Decision: b.Decision, Info: b.Info, Subtitle: b.Subtitle, Caps: b.Caps, Opts: b.Opts, Offset: b.Offset, Started: b.Started, OpenedAt: b.OpenedAt, UpdatedAt: b.UpdatedAt}, ReadToken: s.readCaps.token(id), Source: *ps}
 	snapshot.Source.Source = nil
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
@@ -72,5 +77,5 @@ func (s *Server) loadDistributedBinding(id string) (*transcodeEntry, bool) {
 			return nil, false
 		}
 	}
-	return &transcodeEntry{id: id, localOnly: b.LocalOnly, streamToken: b.StreamToken, playID: b.PlayID, playbackID: b.PlaybackID, userID: b.UserID, clientID: b.ClientID, key: b.Key, decision: b.Decision, info: b.Info, subtitle: b.Subtitle, caps: b.Caps, opts: b.Opts, offset: b.Offset, started: b.Started, updatedAt: b.UpdatedAt}, true
+	return &transcodeEntry{id: id, localOnly: b.LocalOnly, streamToken: b.StreamToken, playID: b.PlayID, playbackID: b.PlaybackID, userID: b.UserID, clientID: b.ClientID, key: b.Key, decision: b.Decision, info: b.Info, subtitle: b.Subtitle, caps: b.Caps, opts: b.Opts, offset: b.Offset, started: b.Started, openedAt: b.OpenedAt, updatedAt: b.UpdatedAt}, true
 }

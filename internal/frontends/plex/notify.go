@@ -610,7 +610,7 @@ func (s *Server) notifyDetailMedia(key frontend.RatingKey, kind frontend.MediaTy
 	}
 	s.notifier.deliverScoped(msg, userID, true)
 	if s.cl != nil {
-		s.cl.publish(topicViewerNotify, notifyEvent{UserID: userID, Type: msg.typ, Data: json.RawMessage(msg.data)})
+		s.cl.share(topicViewerNotify, msg, userID)
 	}
 }
 

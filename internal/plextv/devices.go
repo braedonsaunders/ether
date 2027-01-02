@@ -429,6 +429,9 @@ func (c *Client) Resources(ctx context.Context, token string) ([]Resource, error
 	if err := json.Unmarshal(resp.body, &out); err != nil {
 		return nil, fmt.Errorf("plextv: decode resources: %w", err)
 	}
+	if out == nil {
+		return nil, errIncompleteMembership
+	}
 	return out, nil
 }
 

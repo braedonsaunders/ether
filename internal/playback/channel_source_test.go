@@ -43,13 +43,13 @@ func TestChannelColdAdmission(t *testing.T) {
 		caps := defaultCaps("channel")
 		caps.BroadcastBitrateKbps = 6000
 		profile := h.m.selectProfile(caps, owner, movieKey)
-		if got := h.m.resumeResolution(context.Background(), owner.ID, movieKey, profile, caps, ""); got != nil {
+		if got := h.m.resumeResolution(context.Background(), owner, movieKey, profile, caps, ""); got != nil {
 			t.Fatal("remembered remux bypassed channel budget")
 		}
 		h.m.resume.freshMu.Lock()
 		clear(h.m.resume.live)
 		h.m.resume.freshMu.Unlock()
-		if got := h.m.resumeResolution(context.Background(), owner.ID, movieKey, profile, caps, ""); got != nil {
+		if got := h.m.resumeResolution(context.Background(), owner, movieKey, profile, caps, ""); got != nil {
 			t.Fatal("stored remux bypassed channel budget")
 		}
 	})

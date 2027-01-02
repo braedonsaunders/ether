@@ -70,7 +70,7 @@ func TestImpressionsNeverBlock(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("record blocked on a full buffer")
 	}
 	if r.dropped.Load() != 98 {

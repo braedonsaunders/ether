@@ -78,6 +78,11 @@ func (i *instance) mutate(w http.ResponseWriter, r *http.Request, kind string) {
 	st := data[key]
 	id := ids.RatingKeyGUID(key)
 	dto := i.userDataDTO(id, st)
+	// A series or season has no watch row of its own: answer with its
+	// episodes' state, as its listings do.
+	if typ := containerType(key); typ != "" {
+		i.attachUnplayedCount(r, v, map[string]any{"UserData": dto}, frontend.Title{Key: key, Type: typ})
+	}
 	// Jellyfin omits a zero percentage on the played-item body. Item listings
 	// still carry the key when the watch row has progress.
 	if i.protocol == "jellyfin" {
@@ -245,4 +250,14 @@ func (i *instance) mutateChannelFavorite(w http.ResponseWriter, r *http.Request,
 		jsonReply(w, map[string]any{"Key": dashedGUID(wireID), "ItemId": wireID, "IsFavorite": favorite, "Played": false, "PlayCount": 0, "PlaybackPositionTicks": 0})
 	}
 	return true
+}
+
+func containerType(key frontend.RatingKey) frontend.MediaType {
+	switch key.Kind() {
+	case frontend.KindShow:
+		return "show"
+	case frontend.KindSeason:
+		return "season"
+	}
+	return ""
 }

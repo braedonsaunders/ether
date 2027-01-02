@@ -180,7 +180,7 @@ func (a *App) maintainMediaCache(ctx context.Context) error {
 }
 
 func (a *App) maintainDatabase(ctx context.Context) error {
-	if a.databaseIntegrityDeferred(ctx) {
+	if a.databaseStepsPending(ctx) || ctx.Value(ownerAskedKey{}) == nil && a.databaseIntegrityDeferred(ctx) {
 		return errIntegrityDeferred
 	}
 	replaces := a.endCheckRun(ctx)
@@ -310,7 +310,9 @@ func (a *App) maintenanceRows(ctx context.Context, tasks []maintenanceTask, now 
 			if v.LastRun > 0 {
 				value := time.Unix(v.LastRun, 0)
 				if row.LastRun == nil || value.After(*row.LastRun) {
+					// A backup made after the failed run settles it.
 					row.LastRun = &value
+					row.Failure, row.FailureCode, row.FailureProvider = "", "", ""
 				}
 				if row.Failure == "" {
 					row.due = value.Add(task.interval)
@@ -361,7 +363,7 @@ func (a *App) requestMaintenance(ctx context.Context, id string, confirmed bool)
 	if !a.cluster.IsLeader() {
 		return nil, errors.New("open Maintenance on the cluster leader")
 	}
-	if id == "database" && a.databaseIntegrityDeferred(ctx) {
+	if id == "database" && a.databaseStepsPending(ctx) {
 		return nil, errIntegrityDeferred
 	}
 	if !confirmed && a.maintenanceStreams(ctx) > 0 {
@@ -415,19 +417,22 @@ func (a *App) runMaintenance(ctx context.Context) {
 	defer ticker.Stop()
 	quietest := math.MaxInt
 	// What somebody asks for in the console runs at once. What is due by
-	// itself, the catalogue sync first of all, begins after the copy from
-	// before an upgrade.
-	copying := store.UpgradeSnapshotGone(ctx, a.db)
+	// itself, the catalogue sync first of all, begins once the start has
+	// settled, and after the copy from before an upgrade.
+	resting := store.UpgradeSnapshotGone(ctx, a.db)
+	if a.settled != nil {
+		resting = a.settled // which waits for that copy too
+	}
 	select {
-	case <-copying:
-		copying = nil
+	case <-resting:
+		resting = nil
 	default:
 	}
 	for ctx.Err() == nil {
 		c.mu.Lock()
 		requested := c.request != nil
 		c.mu.Unlock()
-		if copying == nil || requested {
+		if resting == nil || requested {
 			if err := a.maintenancePass(ctx, &quietest); err != nil && ctx.Err() == nil {
 				a.log.Warn("scheduled maintenance", "err", err)
 			}
@@ -435,8 +440,8 @@ func (a *App) runMaintenance(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-copying:
-			copying = nil
+		case <-resting:
+			resting = nil
 		case <-wake:
 		case <-ticker.C:
 		}
@@ -447,11 +452,11 @@ func (a *App) maintenancePass(ctx context.Context, quietest *int) error {
 	now := time.Now()
 	cfg := a.cfg.Read().Updates
 	open := updater.InMaintenanceWindow(now, cfg)
-	databaseDeferred := a.databaseIntegrityDeferred(ctx)
+	stepsPending, databaseDeferred := a.databaseStepsPending(ctx), a.databaseIntegrityDeferred(ctx)
 	c := &a.maintenance
 	c.mu.Lock()
 	req := c.request
-	if databaseDeferred && req != nil && req.id == "database" {
+	if stepsPending && req != nil && req.id == "database" {
 		// The upgrade became pending after this request was admitted. Leave
 		// database maintenance due without reserving the manual task slot.
 		c.request, req = nil, nil
@@ -493,7 +498,7 @@ func (a *App) maintenancePass(ctx context.Context, quietest *int) error {
 		if req != nil && !manual && !queuedCheck {
 			continue
 		}
-		if task.id == "database" && (databaseDeferred || databaseBusy) {
+		if task.id == "database" && (databaseDeferred && !manual || databaseBusy) {
 			continue
 		}
 		if task.id == "backup" && !manual && (a.backups.ScheduledDeferred(ctx) || a.upgradeSpaceDefersBackup(ctx, now)) {
@@ -667,7 +672,15 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 	}
 	delete(c.quiet, task.id)
 	c.mu.Unlock()
-	if err := a.saveMaintenance(ctx, task.id, now, next, failure, providerFailure); err != nil {
+	ran := now
+	if task.id == "backup" && runErr != nil && a.backups != nil {
+		// The run can save its backup and still fail afterwards. Record that
+		// backup's time, so it does not count as one made after the failure.
+		if v, err := a.backups.Settings(ctx); err == nil {
+			ran = maxTime(now, time.Unix(v.LastRun, 0))
+		}
+	}
+	if err := a.saveMaintenance(ctx, task.id, ran, next, failure, providerFailure); err != nil {
 		return fmt.Errorf("record %s: %w", task.id, err)
 	}
 	return nil

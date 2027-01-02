@@ -4,6 +4,35 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+// SingleOpeningDecision picks one admitted rendition for a worker that
+// cannot serve a switching set. Keep the negotiated primary when it fits.
+func SingleOpeningDecision(q core.HLSRequest) (core.Decision, bool) {
+	base := buildRungs(q.Info, q.Decision, adaptiveSettings{})[0]
+	if q.Decision.VideoCopy {
+		base.peakKbps = HLSCopyPeakKbps(q.Info, q.SegmentDuration)
+	}
+	fits := q.AdaptiveMaxKbps <= 0 || base.peakKbps > 0 && base.peakKbps <= q.AdaptiveMaxKbps
+	if fits && q.VelaOpening == nil {
+		return q.Decision, true
+	}
+	base.outsideRealtimeLadder = !fits
+	choices := []rung{base}
+	for _, v := range q.QualityVariants {
+		r := qualityRung(q.Info, v)
+		if q.AdaptiveMaxKbps <= 0 || r.peakKbps <= q.AdaptiveMaxKbps {
+			choices = append(choices, r)
+		}
+	}
+	policy := q.VelaOpening
+	if policy == nil {
+		policy = &core.VelaOpeningPolicy{}
+	}
+	if i := velaOpeningBase(choices, policy); i >= 0 {
+		return choices[i].decision, true
+	}
+	return core.Decision{}, false
+}
+
 // velaOpeningBase changes the base before continuation admission so the first
 // encoder and every advertised alternative share the selected rung's clock.
 func velaOpeningBase(rungs []rung, policy *core.VelaOpeningPolicy) int {

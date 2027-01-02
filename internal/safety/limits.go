@@ -146,6 +146,9 @@ func (s *Service) EnforceLimits(ctx context.Context, u *core.User, p Policy, str
 	}
 	if p.HasWatchLimits() && anyPlaying && from.Before(now) {
 		if err := s.RecordWatch(ctx, u.ID, p, from, now, playing); err != nil {
+			if store.IsTemporary(err) {
+				s.CountOffline(u.ID, from, now)
+			}
 			return nil, err
 		}
 	}
@@ -156,6 +159,7 @@ func (s *Service) EnforceLimits(ctx context.Context, u *core.User, p Policy, str
 		if err != nil {
 			return nil, err
 		}
+		s.daily.Store(u.ID, WatchStatus{Day: status.Day, UsedSeconds: status.UsedSeconds, BonusMinutes: status.BonusMinutes})
 	}
 	loc := PolicyLocation(p)
 	stopText := func(custom, def string) string {

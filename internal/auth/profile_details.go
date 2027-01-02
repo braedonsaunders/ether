@@ -18,6 +18,11 @@ func init() {
 	`)
 }
 
+// profilePhotoRemoved in profile_photo_tag shows no picture at all, not even
+// the Plex one, which the syncs go on storing. An empty tag shows the Plex one;
+// an upload's tag is rand.Text, which is never "-".
+const profilePhotoRemoved = "-"
+
 func (s *Service) SetProfileDetails(ctx context.Context, id int64, name *string, photo *[]byte) error {
 	var nameValue any
 	if name != nil {
@@ -26,7 +31,7 @@ func (s *Service) SetProfileDetails(ctx context.Context, id int64, name *string,
 	var tag any
 	var data []byte
 	if photo != nil {
-		tag = ""
+		tag = profilePhotoRemoved
 		data = *photo
 		if len(data) != 0 {
 			tag = rand.Text()

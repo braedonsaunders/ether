@@ -36,3 +36,33 @@ func TestLocalArrFileVideoFacts(t *testing.T) {
 		}
 	}
 }
+
+// Radarr and Sonarr name Dolby Vision by what lies beneath it. "DV" alone is a picture
+// that is nothing without Dolby Vision, though their plain range says HDR for it too.
+func TestLocalArrFileDynamicRange(t *testing.T) {
+	for _, tc := range []struct {
+		kind, plain string
+		transfer    string
+		dolby, plus bool
+	}{
+		{"DV", "HDR", "", true, false},
+		{"DV HDR10", "HDR", "smpte2084", true, false},
+		{"DV HDR10Plus", "HDR", "smpte2084", true, true},
+		{"DV HLG", "HDR", "arib-std-b67", true, false},
+		{"DV SDR", "HDR", "bt709", true, false},
+		{"HDR10", "HDR", "smpte2084", false, false},
+		{"HDR10Plus", "HDR", "smpte2084", false, true},
+		{"HLG", "HDR", "arib-std-b67", false, false},
+		{"PQ", "HDR", "smpte2084", false, false},
+		{"", "HDR", "smpte2084", false, false},
+		{"", "", "", false, false},
+	} {
+		indexed := localArrFile("radarr", "http://radarr.invalid", collections.ArrFile{ID: 7, Path: "/media/Film (2024)/film.mkv", Size: 40 << 30,
+			MediaInfo: &collections.ArrFileMediaInfo{VideoCodec: "h265", VideoBitDepth: 10, Width: 3840, Height: 2160,
+				VideoDynamicRangeType: tc.kind, VideoDynamicRange: tc.plain}}, 120)
+		v := indexed.Info.Video()
+		if v == nil || v.ColorTransfer != tc.transfer || v.DolbyVision != tc.dolby || (v.HDR10Plus != nil) != tc.plus {
+			t.Errorf("type %q, range %q: %+v", tc.kind, tc.plain, v)
+		}
+	}
+}

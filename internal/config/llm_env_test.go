@@ -299,3 +299,54 @@ func TestAnswerTokensFromEnvironment(t *testing.T) {
 		}
 	}
 }
+
+// The servers of a cluster share the repair of a lost built-in model, and an owner who
+// then switches it off keeps it off on all of them. A server that has not been updated
+// can store the lost state again at any time.
+func TestSharedBuiltInAIRepairKeepsALaterChoice(t *testing.T) {
+	t.Setenv(AIBaseURLEnv, "http://ai-gateway.internal/v1")
+	t.Setenv(AIAPIKeyEnv, "")
+	t.Setenv(AIAPIKeyFileEnv, "")
+	t.Setenv(AIModelEnv, "default-model")
+	ctx := t.Context()
+	dirA, dirB := clusterNodes(t)
+	backend := &memShared{}
+	open := func(dir string) *Store {
+		s, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AttachShared(ctx, backend, SharedOptions{PollInterval: -1}); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	set := func(s *Store, enabled bool) {
+		t.Helper()
+		if err := s.Update(func(c *Config) error {
+			c.LLM = LLM{Enabled: enabled, OwnerConfigured: true, DefaultApplied: true}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := open(dirA)
+	set(old, true) // what a save of another section left behind
+	updated := open(dirB)
+	for _, when := range []string{"before this server started", "while it ran"} {
+		if err := updated.RefreshShared(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if l := updated.Get().LLM; !l.UsingBuiltIn() {
+			t.Fatalf("lost %s and not put right: %+v", when, l)
+		}
+		set(updated, false)
+		if err := old.RefreshShared(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if l := old.Get().LLM; l.Enabled || l.UsingBuiltIn() {
+			t.Fatalf("lost %s, then switched off by the owner, and on again: %+v", when, l)
+		}
+		set(old, true)
+	}
+}

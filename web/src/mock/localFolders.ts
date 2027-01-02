@@ -1,7 +1,6 @@
 import type { TitleDetail } from "../lib/contract";
 import type {
   LocalCandidate,
-  LocalFolderHealth,
   LocalFolderRoot,
   LocalPreviewCounts,
   NeedsLookItem,
@@ -485,25 +484,6 @@ export function createLocalFoldersMock(deps: LocalFoldersMockDeps) {
         return json({ preview: counts });
       }
 
-      // GET /local-folders/health
-      if (seg[1] === "health" && !seg[2] && method === "GET") {
-        const libId = Number(url.searchParams.get("libraryId") ?? 0);
-        const list = libId > 0 ? roots.filter((r) => r.libraryId === libId) : roots;
-        const health: LocalFolderHealth[] = list.map((r) => ({
-          rootId: r.id,
-          libraryId: r.libraryId,
-          path: r.path,
-          online: r.online,
-          offlineReason: r.offlineReason,
-          lastScanStarted: r.lastScanStarted,
-          lastScanFinished: r.lastScanFinished,
-          fileCount: r.fileCount,
-          needsLookCount: r.needsLookCount,
-          unreadableCount: r.unreadableCount,
-        }));
-        return json({ health });
-      }
-
       // GET /local-folders/needs-look
       if (seg[1] === "needs-look" && !seg[2] && method === "GET") {
         const libId = Number(url.searchParams.get("libraryId") ?? 0);
@@ -565,11 +545,6 @@ export function createLocalFoldersMock(deps: LocalFoldersMockDeps) {
           }
         }
         return json({ resolved: true });
-      }
-
-      // POST /local-folders/files/:fileId/unmatch
-      if (seg[1] === "files" && seg[2] && seg[3] === "unmatch" && method === "POST") {
-        return json({ unmatched: true });
       }
 
       // GET /local-folders/personal

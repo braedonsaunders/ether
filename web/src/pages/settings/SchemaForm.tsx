@@ -75,6 +75,7 @@ export type FieldDef = { environmentLock?: string; visibleWhen?: FieldVisibility
       label: string;
       help?: ReactNode;
       kind: "select";
+      wide?: boolean;
       options: { value: string; label: string }[];
       /** Runtime option source when options is empty (plugin /ether/options). */
       optionsFrom?: string;
@@ -299,31 +300,6 @@ export function fieldGroupsFromServed(schema: ServedSchema): FieldGroup[] {
     fields: g.fields.map(fieldDefFromServed),
     more: g.more?.length ? g.more.map(fieldDefFromServed) : undefined,
   }));
-}
-
-/**
- * One served settings schema by descriptor id, localised for rendering.
- * groups is undefined until the registry answers; pages keep their drafts
- * mounted and show a loading state meanwhile (see ConfigSection).
- */
-export function useSettingsSchema(id: string): {
-  groups: FieldGroup[] | undefined;
-  meta: SettingsSchemaMeta | undefined;
-  loading: boolean;
-  error: Error | null;
-} {
-  const { locale } = useLocale();
-  const { descriptors, loading, error } = useRegistry<SettingsSchemaMeta>("settingsSchema");
-  const found = descriptors.find((d) => d.id === id);
-  const meta = found?.meta;
-  const groups = useMemo(
-    () => (meta ? fieldGroupsFromServed(meta.schema) : undefined),
-    // textOf reads the active catalogue; locale is the dependency that
-    // changes when the language does.
-
-    [meta, locale],
-  );
-  return { groups, meta, loading, error };
 }
 
 /**
@@ -1058,7 +1034,7 @@ function SelectRow({
         </>
       }
       control={
-        <div className="w-full sm:w-48">
+        <div className={cn("w-full sm:w-48", def.wide && "lg:w-56")}>
           <SearchSelect
             value={String(raw)}
             onChange={(v) => onChange(def.numeric ? Number(v) : v)}

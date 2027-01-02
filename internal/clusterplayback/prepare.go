@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -188,6 +189,10 @@ func (r *Runtime) prepare(ctx context.Context, peer nodewire.Identity, q *Prepar
 		entry.capturedSize = capturedSize
 	}
 	r.mu.Unlock()
+	// Keep the acquisition record above even for a refused conversion.
+	if errors.Is(e, core.ErrVideoTranscodingDisabled) {
+		return sourceResponse{}, core.ErrVideoTranscodingDisabled
+	}
 	if e != nil || ps == nil {
 		return sourceResponse{}, ErrPending
 	}

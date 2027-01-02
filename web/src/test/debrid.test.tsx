@@ -50,6 +50,13 @@ describe("Sources › Debrid", () => {
     expect(screen.queryByRole("tab", { name: "Your sources" })).toBeNull();
   });
 
+  it("opens the account named by a problem even when its ID looks like a position", async () => {
+    renderApp("/sources/debrid?providerId=0", {}, (fake) => {
+      Object.assign(fake.state.config.debrid!.providers![1]!, { id: "0", name: "Cloud" });
+    });
+    expect(await screen.findByRole("dialog", { name: "Cloud" }, WAIT)).toBeVisible();
+  });
+
   it("lists providers with their kind and live status", async () => {
     const { fake } = renderApp("/sources/debrid");
     expect(await screen.findByRole("button", { name: "Edit Real-Debrid" }, WAIT)).toBeVisible();
@@ -298,9 +305,14 @@ describe("source cards and statistics charts", () => {
     expect(debridMark("realdebrid")).toBeNull();
     expect(debridMark("torbox")).toBeNull();
     expect(debridMark("debridlink")).not.toBeNull();
-    expect(debridFix(true, "auth_failed")).toMatch(/API key was rejected/);
-    expect(debridFix(true, "ok")).toBeNull();
-    expect(debridFix(false, "ok")).toMatch(/off/);
+  });
+
+  it("distinguishes a plan refusal from a rejected key", () => {
+    const account = { name: "Cloud", state: "auth_failed" };
+    expect(debridFix(true, account)).toMatch(/API key was rejected/);
+    expect(debridFix(true, { ...account, authReason: "plan" })).toMatch(/Renew .*Cloud/);
+    expect(debridFix(true, { ...account, state: "ok" })).toBeNull();
+    expect(debridFix(false, account)).toMatch(/off/);
   });
 
   it("stacks SourceCard details full-width below the header row on phone viewports", () => {

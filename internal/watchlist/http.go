@@ -138,7 +138,7 @@ func (s *Service) Router() http.Handler {
 				case err != nil:
 					http.Error(w, "Could not change the watchlist", http.StatusInternalServerError)
 				default:
-					out := map[string]bool{"traktLinked": result.TraktLinked, "traktFailed": result.TraktPending, "traktPending": result.TraktPending}
+					out := map[string]bool{"traktFailed": result.TraktPending, "traktPending": result.TraktPending}
 					if source == MembershipWrite && !add {
 						out["removed"] = true
 					} else {

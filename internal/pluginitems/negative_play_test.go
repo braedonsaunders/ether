@@ -34,7 +34,7 @@ func TestNothingFoundHoldsPlayBriefly(t *testing.T) {
 			t.Errorf("%s: candidates %v, winner %v, want held=%v", when, candidates, winner, held)
 		}
 	}
-	if err := s.SaveNegativePartResolution(play, ref, nil); err != nil {
+	if err := s.SaveNegativePartResolution(play, ref, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(9 * time.Second)
@@ -49,15 +49,47 @@ func TestNothingFoundHoldsPlayBriefly(t *testing.T) {
 	// A track's first miss is free. After the second, each Play that asked
 	// again and found nothing starts the ten seconds anew.
 	for range 2 {
-		if err := s.SaveTrackPartMiss(play, ref, nil); err != nil {
+		if err := s.SaveTrackPartMiss(play, ref, nil, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
 	check("track after two misses", play, true)
 	now = now.Add(11 * time.Second)
 	check("track, Play after 11 s", play, false)
-	if err := s.SaveTrackPartMiss(play, ref, nil); err != nil {
+	if err := s.SaveTrackPartMiss(play, ref, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	check("track after another miss", play, true)
+}
+
+// The second press within the hold gets the reason the plugin gave at the first, and a
+// later miss without one clears it.
+func TestNothingFoundKeepsThePluginsReason(t *testing.T) {
+	ctx := core.WithIndexerPurpose(context.Background(), core.IndexerPurposePlayback)
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	s, _ := openTestService(t, Options{Now: func() time.Time { return now }})
+	ref := core.NewItemRef("community.books", "book", "book-1")
+	for _, want := range []string{"No source holds this yet", ""} {
+		if err := s.SaveNegativePartResolution(ctx, ref, nil, want); err != nil {
+			t.Fatal(err)
+		}
+		_, _, candidates := s.GetPartCandidates(ctx, ref, nil)
+		_, _, _, winner := s.GetPartResolutionForOpen(ctx, ref, nil)
+		for _, err := range []error{candidates, winner} {
+			var reason *core.PluginNotAvailableError
+			if !errors.Is(err, core.ErrNotAvailable) || errors.As(err, &reason) != (want != "") || want != "" && reason.Message != want {
+				t.Fatalf("remembered as %v (%+v), want the reason %q", err, reason, want)
+			}
+		}
+	}
+	part := 1
+	for range 2 {
+		if err := s.SaveTrackPartMiss(ctx, ref, &part, "Not released here"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var reason *core.PluginNotAvailableError
+	if _, _, err := s.GetPartCandidates(ctx, ref, &part); !errors.As(err, &reason) || reason.Message != "Not released here" {
+		t.Fatalf("a track's miss is remembered as %v", err)
+	}
 }

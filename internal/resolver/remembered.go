@@ -15,7 +15,7 @@ import (
 // preferred pin is rechecked like any remembered source, since normal ranking
 // can replace it.
 func (s *Service) RememberedReleaseAllowed(ctx context.Context, t *core.Title, rel core.Release) bool {
-	if t == nil {
+	if t == nil || !s.PlaybackAccountAvailable(rel) {
 		return false
 	}
 	pin, pinned := s.PinFor(t.Key)
@@ -28,6 +28,7 @@ func (s *Service) RememberedReleaseAllowed(ctx context.Context, t *core.Title, r
 	}
 	req := s.numberedRequest(ctx, s.searchRequest(ctx, t), true)
 	req = s.withBroadcastEpisodes(ctx, req, []core.Release{rel})
+	rel = s.withOtherNumbers(ctx, req, []core.Release{rel})[0]
 	if req.Type == core.TypeMovie {
 		rel = withMovieSourceIdentity(rel)
 	}

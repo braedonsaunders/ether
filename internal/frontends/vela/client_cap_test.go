@@ -68,6 +68,70 @@ func capClient(maxBitrate int) object {
 	return c
 }
 
+// Safari has a kind of MSE of its own by now, so only the browser's line tells
+// that Apple's player shows the channel. What becomes of it there:
+// TestAppleLeavesAPlaylistThatStandsStill in livetv, with the same values.
+func TestVelaKnowsABrowserWithApplesPlayer(t *testing.T) {
+	const (
+		webkit  = "AppleWebKit/605.1.15 (KHTML, like Gecko)"
+		chrome  = "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 "
+		iphone  = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) " + webkit
+		mac     = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+		windows = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+		android = "Mozilla/5.0 (Linux; Android 10; K) "
+	)
+	for _, tc := range []struct {
+		name, platform, userAgent string
+		hls, want                 bool
+	}{
+		{"Safari, iPhone", "web", iphone + " Version/26.2 Mobile/15E148 Safari/604.1", true, true},
+		{"home screen, iPhone", "web", iphone + " Mobile/15E148", true, true},
+		{"Chrome, iPhone", "web", iphone + " CriOS/143.0.7499.92 Mobile/15E148 Safari/604.1", true, true},
+		{"Firefox, iPhone", "web", iphone + " FxiOS/146.0 Mobile/15E148 Safari/605.1.15", true, true},
+		{"Safari, iPad by its name", "web", "Mozilla/5.0 (iPad; CPU OS 18_7 like Mac OS X) " + webkit + " Version/26.2 Mobile/15E148 Safari/604.1", true, true},
+		{"Safari, Mac, or iPad as one", "web", mac + webkit + " Version/26.2 Safari/605.1.15", true, true},
+		{"home screen, iPad as a Mac", "web", mac + webkit, true, true},
+		{"Chrome, iPad as a Mac", "web", mac + webkit + " CriOS/143 Version/11.1.1 Safari/605.1.15", true, true},
+		{"Safari without HLS", "web", mac + webkit + " Version/26.2 Safari/605.1.15", false, false},
+		{"Chrome, Mac", "web", mac + chrome + "Safari/537.36", true, false},
+		{"Edge, Mac", "web", mac + chrome + "Safari/537.36 Edg/143.0.0.0", true, false},
+		{"Opera, Mac", "web", mac + chrome + "Safari/537.36 OPR/125.0.0.0", true, false},
+		{"Firefox, Mac", "web", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:146.0) Gecko/20100101 Firefox/146.0", true, false},
+		{"Chrome, Windows", "web", windows + chrome + "Safari/537.36", true, false},
+		{"Edge, Windows", "web", windows + chrome + "Safari/537.36 Edg/143.0.0.0", true, false},
+		{"Firefox, Windows", "web", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0", true, false},
+		{"Chrome, Android", "web", android + chrome + "Mobile Safari/537.36", true, false},
+		{"Firefox, Android", "web", "Mozilla/5.0 (Android 16; Mobile; rv:146.0) Gecko/146.0 Firefox/146.0", true, false},
+		{"LG TV", "web", "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/94.0.4606.128 Safari/537.36 WebAppManager", true, false},
+		{"no line", "web", "", true, false},
+		{"Vela's app, iPhone", "ios", iphone + " Mobile/15E148", true, false},
+		{"Vela's app, Android", "android", android + chrome + "Mobile Safari/537.36", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var c client
+			raw, _ := json.Marshal(object{"device": object{"platform": tc.platform}, "hls": tc.hls, "mse": true,
+				"containers": []string{"mp4"}, "videoCodecs": []string{"h264"}, "audioCodecs": []string{"aac"}})
+			if err := json.Unmarshal(raw, &c); err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest("POST", "/", nil)
+			r.Header.Set("User-Agent", tc.userAgent)
+			result, err := newCapHarness().i.clientCapabilities(r, nil, c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := result.Client
+			if got.Protocol != "vela" || got.Product != "Vela" || got.Platform != tc.platform || got.AppleBrowserHLS != tc.want {
+				t.Errorf("%s %s %s, Apple's player %t, want %t", got.Protocol, got.Product, got.Platform, got.AppleBrowserHLS, tc.want)
+			}
+			// That one would hold the first list back for three segments.
+			if got.NativeBrowserLiveHLS {
+				t.Error("taken for a browser without MSE")
+			}
+		})
+	}
+}
+
 var capMedia = core.MediaInfo{Container: "mkv", Size: 40_000_000_000, Duration: 2 * time.Hour, BitrateKbps: 40_000, Streams: []core.StreamInfo{{Type: "video", Index: 0, Codec: "hevc", Width: 3840, Height: 2160}, {Type: "audio", Index: 1, Codec: "aac"}}}
 
 // Contract 1 on the wire: the converted path is selected, the original is an

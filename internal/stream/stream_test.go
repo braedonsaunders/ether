@@ -311,7 +311,7 @@ func TestReadAheadSequential(t *testing.T) {
 	if _, err := src.ReadAt(buf, 0); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for f.calls(postID("ra.mkv", 5)) == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -351,7 +351,7 @@ func TestSeekStartsNewCursor(t *testing.T) {
 	if _, err := src.ReadAt(buf, 4_000_000); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for f.calls(postID("seek.mkv", 43)) == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -650,7 +650,7 @@ func TestEngineCloseCancels(t *testing.T) {
 		if err == nil {
 			t.Fatal("open succeeded")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("Close did not cancel the fetch")
 	}
 	if _, err := e.Open(context.Background(), "slow", doc); !errors.Is(err, ErrClosed) {

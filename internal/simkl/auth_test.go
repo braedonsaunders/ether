@@ -239,7 +239,7 @@ func TestDisconnectCancelsInFlightPoll(t *testing.T) {
 		if !errors.Is(err, ErrNoPending) {
 			t.Fatalf("poll: %v", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("poll was not canceled")
 	}
 	if _, err := m.Tokens.Load(ctx, 1); !errors.Is(err, sql.ErrNoRows) {

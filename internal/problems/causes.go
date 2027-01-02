@@ -144,6 +144,8 @@ func (s *Service) ObserveSuccessfulPlay(ctx context.Context, device Ref, viewer 
 func (s *Service) playSource(ctx context.Context, p payload) (Subject, string, bool) {
 	var types []string
 	switch p.str("reasonCode") {
+	case "indexer_login_rejected":
+		types = []string{TypeIndexerAccount}
 	case "search_paused", "indexer_budget_exhausted", "source_budget_exhausted":
 		types = []string{TypeIndexerOutage, TypeIndexerBudget}
 	case "provider_sign_in_failed", "download_service_busy", "downloads_paused", "download_limit", "download_refused", "source_unavailable", "timeout":

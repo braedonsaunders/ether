@@ -82,10 +82,11 @@ func amdVCN3UHDMain10VOD(s runSpec, v *core.StreamInfo) bool {
 		s.Features.drmGraphics(s.Accel).VCNMajor == 3
 }
 
-// amdVAAPIUHDHEVC describes the source load on the Radeon VCN decoder.
+// amdVAAPIUHDHEVC describes the source load on the Radeon VCN decoder that hangs
+// (main10Unsafe).
 // Use source dimensions even if the encoder only produces a small rendition.
 func (f features) amdVAAPIUHDHEVC(hw core.HWAccel, v *core.StreamInfo) bool {
-	return hw.Name == AccelVAAPI && isUHDMain10HEVC(v) && f.drmGraphics(hw).Vendor == "amd"
+	return hw.Name == AccelVAAPI && isUHDMain10HEVC(v) && f.drmGraphics(hw).main10Unsafe()
 }
 
 func isUHDMain10HEVC(v *core.StreamInfo) bool {

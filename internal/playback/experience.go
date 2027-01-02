@@ -45,6 +45,7 @@ type experienceState struct {
 	// up). Requests before it belong to that attempt, not to this one.
 	newPlayAt   time.Time
 	reported    bool      // a client timeline arrived
+	told        bool      // one of them was a position in the film, not a start or a stop
 	clientStart time.Time // Jellyfin start can arrive before media delivery
 	pictureAt   time.Time
 	pausedAt    time.Time
@@ -394,7 +395,7 @@ func (e *experienceState) snapshot(now time.Time) *core.PlayExperience {
 	if e.requestedAt.IsZero() && !e.reported {
 		return nil
 	}
-	out := &core.PlayExperience{Requested: true, PausedOpen: e.pausedOpen && e.pictureAt.IsZero(), StartTime: -1, RequestedAt: e.requestedAt, NewPlayAt: e.newPlayAt, StartFailure: e.failure, StartupStalled: e.startupStalled, BufferEvents: e.events, Buffering: e.buffered}
+	out := &core.PlayExperience{Requested: true, PausedOpen: e.pausedOpen && e.pictureAt.IsZero(), StartTime: -1, RequestedAt: e.requestedAt, NewPlayAt: e.newPlayAt, StartFailure: e.failure, StartupStalled: e.startupStalled, PositionTold: e.told, BufferEvents: e.events, Buffering: e.buffered}
 	if !e.pictureAt.IsZero() && e.failure == "" {
 		paused := e.startPaused
 		if !e.pausedAt.IsZero() && e.pictureAt.After(e.pausedAt) {

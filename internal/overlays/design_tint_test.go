@@ -29,7 +29,7 @@ func TestExactLayersDrawOnEmptyCanvas(t *testing.T) {
 	for name, paint := range map[string]func(dst, under *image.RGBA) error{
 		"shade": func(d, u *image.RGBA) error { paintShadeBands(d, u, l, colors, true); return nil },
 		"notch": func(d, u *image.RGBA) error { return s.paintNotch(d, u, l, colors, "New Season") },
-		"sash":  func(d, u *image.RGBA) error { return s.paintSash(d, l, colors, "New Season") },
+		"sash":  func(d, u *image.RGBA) error { return s.paintSash(d, l, colors, "New Season", "") },
 		"marks": func(d, u *image.RGBA) error { return s.paintMarks(d, l, []string{"4K", "DV"}) },
 		"bar":   func(d, u *image.RGBA) error { return s.paintBarLine(d, u, l, colors, "Drama", 2025, 86) },
 	} {
@@ -61,10 +61,10 @@ func TestPosterColourPicks(t *testing.T) {
 	fill := func(r image.Rectangle, c color.NRGBA) {
 		draw.Draw(art, r, image.NewUniform(c), image.Point{}, draw.Src)
 	}
-	red, blue := color.NRGBA{160, 48, 48, 255}, color.NRGBA{48, 80, 160, 255}
+	red, blue := color.NRGBA{170, 40, 110, 255}, color.NRGBA{48, 80, 160, 255}
 	fill(image.Rect(0, 0, 250, 750), red)
 	fill(image.Rect(250, 0, 500, 750), blue)
-	l, r := readArtColors(art, nil).pair(0, 1, 0)
+	l, r := readArtColors(art, nil).pair(0, 1)
 	if l.nrgba() != red || r.nrgba() != blue {
 		t.Fatalf("pair = %v %v, want red then blue as they lie", l.nrgba(), r.nrgba())
 	}
@@ -72,5 +72,25 @@ func TestPosterColourPicks(t *testing.T) {
 	c := readArtColors(art, nil).glassColor("vivid", 1)
 	if hi, lo := c.maxMin(); hi != lo {
 		t.Fatalf("grey art gave coloured glass %v", c.nrgba())
+	}
+}
+
+// With no release known the tier mark draws nothing: a bare grey bar read as a
+// divider whose label was missing.
+func TestTierMarkNeedsAKnownQuality(t *testing.T) {
+	l := normalizeDesignLayers(&DesignLayers{Marks: &MarksLayer{X: .05, Y: .05}})
+	s := &Service{}
+	for _, tokens := range [][]string{nil, {"4K"}} {
+		poster := image.NewRGBA(image.Rect(0, 0, 500, 750))
+		if err := s.paintMarks(poster, l, tokens); err != nil {
+			t.Fatal(err)
+		}
+		drawn := false
+		for _, v := range poster.Pix {
+			drawn = drawn || v != 0
+		}
+		if drawn != (len(tokens) > 0) {
+			t.Errorf("quality %v: drawn %t", tokens, drawn)
+		}
 	}
 }

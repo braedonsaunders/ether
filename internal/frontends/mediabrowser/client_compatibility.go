@@ -2,6 +2,7 @@ package mediabrowser
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -513,7 +514,9 @@ func (i *instance) stopEncoding(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	err = i.host.Sessions.Stop(r.Context(), frontend.SessionAccess{Viewer: v, Device: dev, Protocol: i.protocol}, sessions[0])
+	err = frontend.StopAfterRequest(r.Context(), func(ctx context.Context) error {
+		return i.host.Sessions.Stop(ctx, frontend.SessionAccess{Viewer: v, Device: dev, Protocol: i.protocol}, sessions[0])
+	})
 	if err != nil && !errors.Is(err, frontend.ErrNotFound) {
 		http.Error(w, "Unavailable", 503)
 		return
@@ -562,7 +565,10 @@ func (i *instance) homeSections(w http.ResponseWriter, r *http.Request) {
 		items = append(items, section)
 	}
 	if i.hasDesignerHome() {
-		shelves := i.layoutPersonalShelves(r.Context(), v, device(r))
+		shelves, whole := i.layoutPersonalShelves(r.Context(), v, device(r))
+		if !whole {
+			tellPartialHome(w)
+		}
 		for _, shelf := range shelves {
 			switch shelf.row.Purpose {
 			case frontend.RowContinue:

@@ -344,6 +344,7 @@ func TestSettleGrowingFileAndDiscSubdir(t *testing.T) {
 	_ = os.Chtimes(disc, old, old)
 	_ = os.Chtimes(filepath.Join(disc, "BDMV"), old, old)
 	_ = os.Chtimes(stream, now, now)
+	_ = os.Chtimes(root, now, now) // else it can still carry the time that scan 3 recorded
 	sum, err = s.ScanRoot(context.Background(), "r1")
 	if err != nil || len(st.drain()) != 0 || len(sum.Pending) != 1 || sum.Pending[0].RelPath != "Rip" {
 		t.Fatalf("disc settle: err=%v pending=%+v", err, sum.Pending)

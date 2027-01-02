@@ -59,6 +59,7 @@ func TestMediaDomainSchemasComplete(t *testing.T) {
 		// indexer (6)
 		EventIndexerRequestFailed:    {domain: "indexer"},
 		EventIndexerServiceOutage:    {domain: "indexer", critical: true, legacy: []string{"indexer.outage"}},
+		EventIndexerEndpointChanged:  {domain: "indexer"},
 		EventIndexerServiceRecovered: {domain: "indexer", legacy: []string{"indexer.recovered"}},
 		EventIndexerBudgetWarning:    {domain: "indexer"},
 		EventIndexerBudgetExhausted:  {domain: "indexer", legacy: []string{"indexer.budget"}},
@@ -90,8 +91,8 @@ func TestMediaDomainSchemasComplete(t *testing.T) {
 		EventCachePrefetchFailed:    {domain: "cache"},
 	}
 
-	if len(expected) != 62 {
-		t.Fatalf("expected map size = %d, want 62", len(expected))
+	if len(expected) != 63 {
+		t.Fatalf("expected map size = %d, want 63", len(expected))
 	}
 
 	for typ, want := range expected {

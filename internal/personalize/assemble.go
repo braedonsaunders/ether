@@ -1036,9 +1036,9 @@ func (a *assembly) contextItems(c *candRow) []candItem {
 		level := contentrating.LevelOf(a.user.MaxContentRating)
 		preferFamily = level >= contentrating.AllAges && level <= contentrating.Parental
 	}
-	// Home Recently Added already selected libraries authorized for the
+	// Home shelves and Recently Added already selected libraries authorized for the
 	// viewer, including plugin kinds absent from the video sections map.
-	libraryScoped := c.kind == KindRecentlyAdded && a.plan != nil && a.plan.key == core.PageHome
+	libraryScoped := (c.kind == KindRecentlyAdded || c.kind == SourceShelf) && a.plan != nil && a.plan.key == core.PageHome
 	out := make([]candItem, 0, len(src))
 	for _, it := range src {
 		if a.hidden[it.t.Key] || !a.typeOK(&it.t, libraryScoped) {

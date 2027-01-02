@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/stream"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -43,8 +44,8 @@ CREATE INDEX resolver_failed_grabs_updated ON resolver_failed_grabs(updated_at);
 const (
 	// failedGrabRetention is how long a dead post or missing NZB grab is
 	// remembered across indexers so other indexers are not queried for the
-	// same dead upload. Changing configured Usenet providers or indexers
-	// clears it immediately via forgetSourceResults.
+	// same dead upload. A changed Usenet or debrid account or indexer address
+	// clears it immediately via forgetCopyFailures.
 	failedGrabRetention = 24 * time.Hour
 
 	maxContentLinks = 20_000
@@ -59,6 +60,7 @@ type contentLink struct {
 
 type failedGrabMark struct {
 	reason string
+	copy   string // NZB content, "" when it was never fetched
 	at     time.Time
 }
 
@@ -86,7 +88,7 @@ func permanentGrabFailure(err error) bool {
 			return true
 		}
 	}
-	return strings.Contains(err.Error(), "is not an NZB")
+	return false // an answer that is no NZB at all (newznab.ErrNotNZB) says nothing of the post
 }
 
 func appendUniqueKey(dst []string, k string) []string {
@@ -321,7 +323,11 @@ func (s *Service) loadContentIdentityState(ctx context.Context) {
 			var at int64
 			var manual int
 			if brows.Scan(&rid, &bcid, &lcid, &lpre, &reason, &at, &manual) == nil {
-				mark := badMark{reason: reason, at: time.Unix(at, 0), manual: manual == 1}
+				mark := badMark{reason: reason, at: time.Unix(at, 0), manual: manual == 1, copy: copyOf([]string{bcid, lcid})}
+				if m, ok := s.bad[rid]; ok {
+					m.copy = mark.copy
+					s.bad[rid] = m
+				}
 				for _, k := range []string{bcid, lcid, storedUploadID(lpre)} {
 					if k == "" {
 						continue
@@ -338,17 +344,20 @@ func (s *Service) loadContentIdentityState(ctx context.Context) {
 	}
 
 	if frows, err := s.db.QueryContext(ctx,
-		`SELECT content_id, reason, updated_at FROM resolver_failed_grabs WHERE updated_at>=? ORDER BY updated_at DESC LIMIT ?`,
+		`SELECT content_id, reason, updated_at, copy FROM (
+		   SELECT content_id, reason, updated_at, copy, answer_policy FROM resolver_failed_grabs
+		   WHERE updated_at>=? ORDER BY updated_at DESC LIMIT ?
+		 ) recent WHERE NOT (`+legacyNZBAnswer+`)`,
 		now.Add(-failedGrabRetention).Unix(), maxFailedGrabs); err == nil {
 		s.mu.Lock()
 		if s.failedGrabs == nil {
 			s.failedGrabs = map[string]failedGrabMark{}
 		}
 		for frows.Next() {
-			var cid, reason string
+			var cid, reason, copy string
 			var at int64
-			if frows.Scan(&cid, &reason, &at) == nil && cid != "" {
-				s.failedGrabs[cid] = failedGrabMark{reason: reason, at: time.Unix(at, 0)}
+			if frows.Scan(&cid, &reason, &at, &copy) == nil && cid != "" {
+				s.failedGrabs[cid] = failedGrabMark{reason: reason, copy: copy, at: time.Unix(at, 0)}
 			}
 		}
 		s.mu.Unlock()
@@ -525,19 +534,19 @@ func (s *Service) fileFailed(ctx context.Context, rel core.Release, payload []by
 // forgetFileMarksLocked drops the marks of the files of these releases: the owner has
 // had one checked, or allows it again.
 func (s *Service) forgetFileMarksLocked(ids ...string) {
-	maps.DeleteFunc(s.failedHealth, func(k string, _ time.Time) bool {
+	maps.DeleteFunc(s.failedHealth, func(k string, _ failedHealthMark) bool {
 		id := verificationScope(k)
 		return id != k && slices.Contains(ids, id)
 	})
 }
 
-// MarkUnreadable is MarkBad for what was played: a file that is named takes the mark
-// itself, and its post none.
+// MarkUnreadable is MarkBadBehind for what was played: a file that is named takes the
+// mark itself, and its post none.
 func (s *Service) MarkUnreadable(ctx context.Context, rel core.Release, payload []byte, reason string) error {
 	if s.fileFailed(ctx, rel, payload) {
 		return nil
 	}
-	return s.MarkBad(ctx, rel.ID, reason)
+	return s.MarkBadBehind(ctx, rel.ID, reason)
 }
 
 // checkKeys are the keys under which a passed check of payload, which is rel's, is
@@ -554,12 +563,22 @@ func (s *Service) markVerifiedKeys(ctx context.Context, keys []string) {
 }
 
 func (s *Service) recentlyVerifiedKeys(ctx context.Context, keys []string) bool {
-	return len(s.verifiedAmongAt(ctx, keys, s.now(), s.healthTTL)) > 0
+	now := s.now()
+	return len(s.verifiedAmongAt(ctx, keys, now, s.trustWindow(ctx, now))) > 0
+}
+
+// trustWindow is how old a passed check may be to count.
+func (s *Service) trustWindow(ctx context.Context, now time.Time) time.Duration {
+	if since := core.HealthSince(ctx); !since.IsZero() {
+		return min(s.healthTTL, now.Sub(since))
+	}
+	return s.healthTTL
 }
 
 func (s *Service) verifiedAtRelease(ctx context.Context, rel core.Release) (time.Time, bool) {
 	keys := s.allVerificationKeys(rel)
-	stamps := s.verifiedAmongAt(ctx, keys, s.now(), s.healthTTL)
+	now := s.now()
+	stamps := s.verifiedAmongAt(ctx, keys, now, s.trustWindow(ctx, now))
 	for _, k := range keys {
 		if at, ok := stamps[k]; ok {
 			return at, true
@@ -601,7 +620,15 @@ func (s *Service) verifiedReleases(ctx context.Context, results []core.Release) 
 }
 
 func (s *Service) forgetVerifiedWithContent(ctx context.Context, releaseID string, extraKeys ...string) error {
-	var keys []string
+	var err error
+	for _, k := range s.verifiedScopes(releaseID, extraKeys...) {
+		err = errors.Join(err, s.forgetVerified(ctx, k))
+	}
+	return err
+}
+
+// verifiedScopes names what a check of a release can be kept under.
+func (s *Service) verifiedScopes(releaseID string, extraKeys ...string) (keys []string) {
 	keys = appendUniqueKey(keys, releaseID)
 	for _, k := range s.idContentKeys(releaseID) {
 		keys = appendUniqueKey(keys, k)
@@ -609,11 +636,7 @@ func (s *Service) forgetVerifiedWithContent(ctx context.Context, releaseID strin
 	for _, k := range extraKeys {
 		keys = appendUniqueKey(keys, k)
 	}
-	var err error
-	for _, k := range keys {
-		err = errors.Join(err, s.forgetVerified(ctx, k))
-	}
-	return err
+	return keys
 }
 
 // noteFailedGrab persists a dead-post or failed-grab content identity so every
@@ -625,7 +648,12 @@ func (s *Service) noteFailedGrab(ctx context.Context, keys []string, reason stri
 	if reason == "" {
 		reason = "failed grab"
 	}
-	now := s.now()
+	now, copy := s.now(), copyOf(keys)
+	for _, k := range keys {
+		if copy == "" {
+			copy = copyOf(s.idContentKeys(k))
+		}
+	}
 	var saved []string
 	s.mu.Lock()
 	if s.failedGrabs == nil {
@@ -636,7 +664,7 @@ func (s *Service) noteFailedGrab(ctx context.Context, keys []string, reason stri
 			continue
 		}
 		boundMap(s.failedGrabs, maxFailedGrabs, func(m failedGrabMark) bool { return !m.live(now) })
-		s.failedGrabs[k] = failedGrabMark{reason: reason, at: now}
+		s.failedGrabs[k] = failedGrabMark{reason: reason, copy: copy, at: now}
 		saved = appendUniqueKey(saved, k)
 	}
 	s.mu.Unlock()
@@ -649,9 +677,10 @@ func (s *Service) noteFailedGrab(ctx context.Context, keys []string, reason stri
 		}
 		for _, k := range saved {
 			if _, err := s.db.ExecContext(ctx,
-				`INSERT INTO resolver_failed_grabs(content_id, reason, updated_at) VALUES (?, ?, ?)
-				 ON CONFLICT(content_id) DO UPDATE SET reason=excluded.reason, updated_at=excluded.updated_at`,
-				k, reason, now.Unix()); err != nil {
+				`INSERT INTO resolver_failed_grabs(content_id, reason, updated_at, copy, answer_policy) VALUES (?, ?, ?, ?, 1)
+				 ON CONFLICT(content_id) DO UPDATE SET reason=excluded.reason, updated_at=excluded.updated_at,
+				 copy=excluded.copy, answer_policy=excluded.answer_policy`,
+				k, reason, now.Unix(), copy); err != nil {
 				return err
 			}
 			s.notify("grabfail:" + k)
@@ -732,9 +761,9 @@ func (s *Service) recordFailedValidation(ctx context.Context, rel core.Release, 
 		return
 	}
 	contentKeys := s.releaseContentKeys(rel, v.extraContentKeys...)
-	s.noteFailedHealth(rel.ID)
+	s.noteFailedHealth(rel.ID, contentKeys...)
 	for _, k := range contentKeys {
-		s.noteFailedHealth(k)
+		s.noteFailedHealth(k, contentKeys...)
 	}
 	reason := "health: unhealthy"
 	if v.err != nil {
@@ -755,6 +784,35 @@ func (s *Service) recordFailedValidation(ctx context.Context, rel core.Release, 
 		if len(contentKeys) > 0 {
 			s.noteFailedGrab(ctx, contentKeys, reason)
 		}
+		s.markKeptCopyDead(ctx, rel, contentKeys, v)
+	}
+}
+
+// markKeptCopyDead gives a failed check the last word on the copy's kept record. The
+// first articles of a set that lacks volumes read well, which marks the record healthy.
+// It holds until the Usenet accounts change or a check by hand passes, so only a set
+// that lacks volumes and articles every account denied count: an account that did not
+// answer proves nothing.
+func (s *Service) markKeptCopyDead(ctx context.Context, rel core.Release, contentKeys []string, v validation) {
+	if s.vault == nil || rel.Target != nil || protocolOf(rel) != core.ProtocolUsenet ||
+		!errors.Is(v.err, stream.ErrIncomplete) && !errors.Is(v.err, core.ErrSampledArticlesAbsent) && !core.EveryAccountDenied(v.err) {
+		return
+	}
+	scope, locked := s.checkScope()
+	if locked || scope == "" {
+		return
+	}
+	for _, k := range contentKeys {
+		if !strings.HasPrefix(k, nzb.ContentIDPrefix) {
+			continue
+		}
+		s.persistWrite(ctx, func(ctx context.Context) error {
+			err := vault.MarkChecked(ctx, s.vault, vault.Key(k), vault.HealthDead, scope)
+			if errors.Is(err, vault.ErrNotFound) {
+				return nil
+			}
+			return err
+		})
 	}
 }
 
@@ -779,9 +837,9 @@ func (s *Service) reloadFailedGrab(ctx context.Context, id string) {
 	if s.db == nil || id == "" {
 		return
 	}
-	var reason string
+	var reason, copy string
 	var at int64
-	err := s.db.QueryRowContext(ctx, `SELECT reason, updated_at FROM resolver_failed_grabs WHERE content_id=?`, id).Scan(&reason, &at)
+	err := s.db.QueryRowContext(ctx, `SELECT reason, updated_at, copy FROM resolver_failed_grabs WHERE content_id=? AND NOT (`+legacyNZBAnswer+`)`, id).Scan(&reason, &at, &copy)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.failedGrabs == nil {
@@ -789,7 +847,7 @@ func (s *Service) reloadFailedGrab(ctx context.Context, id string) {
 	}
 	switch {
 	case err == nil:
-		s.failedGrabs[id] = failedGrabMark{reason: reason, at: time.Unix(at, 0)}
+		s.failedGrabs[id] = failedGrabMark{reason: reason, copy: copy, at: time.Unix(at, 0)}
 	case errors.Is(err, sql.ErrNoRows):
 		delete(s.failedGrabs, id)
 	}

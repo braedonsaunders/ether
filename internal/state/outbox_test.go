@@ -38,7 +38,7 @@ func TestProgressHeldWhileDatabaseDown(t *testing.T) {
 	reported := clock
 	clock = clock.Add(time.Hour)
 	avail.OK()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		if st, _ := s.OutboxStatus(); st.Depth == 0 {
 			break

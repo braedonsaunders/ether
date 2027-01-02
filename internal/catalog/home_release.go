@@ -24,12 +24,12 @@ CREATE INDEX catalog_home_release_legacy ON catalog_home_release(attempted_at,ke
 `)
 }
 
-// homeReleaseAge is the owner-approved cinema-to-home admission window.
-const homeReleaseAge = 120 * 24 * time.Hour
+// HomeReleaseAge is the owner-approved cinema-to-home admission window.
+const HomeReleaseAge = 120 * 24 * time.Hour
 
 // HomeReleaseAgeAdmitted reports admission based on a known cinema date.
 func HomeReleaseAgeAdmitted(t *core.Title, now time.Time) bool {
-	return t.Type == core.TypeMovie && !t.Released.IsZero() && t.Released.Before(now.Add(-homeReleaseAge))
+	return t.Type == core.TypeMovie && !t.Released.IsZero() && t.Released.Before(now.Add(-HomeReleaseAge))
 }
 
 // MovieEvidenceCutoff bounds the configurable evidence window by cinema-age admission.
@@ -41,7 +41,7 @@ func MovieEvidenceCutoff(now time.Time, evidenceDays int) int64 {
 // shared by the catalogue gate and viewer discovery (homeReleaseAdmissionSQL
 // is its SQL form). home is the stored earliest digital or physical date,
 // zero when none is known. A known date decides, shifted by offsetDays; only
-// without one does a cinema release older than homeReleaseAge stand in.
+// without one does a cinema release older than HomeReleaseAge stand in.
 func MovieHomeReleaseAdmitted(t *core.Title, home, now time.Time, offsetDays int) bool {
 	if !home.IsZero() {
 		return !HomeReleaseAdmission(home, offsetDays).After(now)
@@ -59,11 +59,11 @@ func MovieHomeReleaseFrom(t *core.Title, home time.Time, offsetDays int) (from t
 	case t.Released.IsZero():
 		return time.Time{}, false
 	}
-	return t.Released.Add(homeReleaseAge), false
+	return t.Released.Add(HomeReleaseAge), false
 }
 
 func homeReleaseCutoff(now time.Time) int64 {
-	cutoff := now.Add(-homeReleaseAge)
+	cutoff := now.Add(-HomeReleaseAge)
 	if cutoff.Nanosecond() != 0 {
 		return cutoff.Unix() + 1
 	}
@@ -190,6 +190,16 @@ func (c *Catalog) hydrateHomeRelease(ctx context.Context, items []core.Title) er
 	return rows.Err()
 }
 
+// homeListedKind marks, beside TMDB's kinds 1 to 6, the day on which Ether first
+// saw the film at a watch provider. 0.4.1 reads only TMDB's kinds.
+const homeListedKind = 7
+
+// firstScreeningSQL is the first day on which the film of h was shown anywhere. Up to
+// 0.4.1 only home dates were kept. For a film that has been in cinemas they don't say
+// when it was first shown, so without a cinema date that day is unknown.
+const firstScreeningSQL = `CASE WHEN h.theatrical=0 OR EXISTS (SELECT 1 FROM catalog_home_release_dates WHERE key=h.key AND kind BETWEEN 1 AND 3)
+ THEN COALESCE((SELECT MIN(released_ts) FROM catalog_home_release_dates WHERE key=h.key AND kind BETWEEN 1 AND 4),0) ELSE 0 END`
+
 func saveHomeReleases(ctx context.Context, tx *sql.Tx, t core.Title, dates *tmdb.ReleaseDates, now int64) error {
 	type homeDate struct {
 		country string
@@ -216,6 +226,17 @@ func saveHomeReleases(ctx context.Context, tx *sql.Tx, t core.Title, dates *tmdb
 			}
 			want[homeDate{strings.ToUpper(country.ISO3166), release.Type, date.Unix()}] = true
 		}
+	}
+	// Once at a watch provider, always out at home. The day stays the first one.
+	var listed int64
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(released_ts),0) FROM catalog_home_release_dates WHERE key=? AND kind=?`, int64(t.Key), homeListedKind).Scan(&listed); err != nil {
+		return err
+	}
+	if listed == 0 && dates.Listed {
+		listed = now
+	}
+	if listed != 0 {
+		want[homeDate{"", homeListedKind, listed}] = true
 	}
 	// A refresh usually brings the same dates; rewriting them would fire the
 	// viewer-policy triggers for nothing.
@@ -572,24 +593,49 @@ func (c *Catalog) readHomeRelease(ctx context.Context, key core.RatingKey, id, n
 }
 
 // ReadReleaseDates asks TMDB for the release dates of a movie that has copies
-// but was never asked about, at most once a day, and returns the stored title.
+// but nothing yet that shows it is out, at most once a day and once after a start,
+// and returns the stored title.
 // It is for background work, which can wait for the answer.
 func (c *Catalog) ReadReleaseDates(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+	var late error
 	if key.Kind() == core.KindMovie && !key.Allocated() && key.TMDB() > 0 && c.TMDBConfigured() && c.demanded(false) {
 		var attempted int64
 		err := c.db.QueryRowContext(ctx, `SELECT attempted_at FROM catalog_home_release WHERE key=?`, int64(key)).Scan(&attempted)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
-		if now := c.now().Unix(); attempted <= now-int64((24*time.Hour).Seconds()) {
+		// Once after a start doesn't wait for the day to be over: an update can want
+		// more of the answer than the version before it kept.
+		answered, asked := c.datesAsked.Load(key)
+		if now := c.now().Unix(); attempted <= now-int64((24*time.Hour).Seconds()) || attempted < c.startedAt && !asked {
 			ask, cancel := context.WithTimeout(tmdb.Background(ctx), releaseDatesWait)
 			defer cancel()
-			if _, err := c.readHomeRelease(ask, key, key.TMDB(), now, true); err != nil {
+			read, err := c.readHomeRelease(ask, key, key.TMDB(), now, true)
+			if err != nil {
 				return nil, err
 			}
+			c.datesAsked.Store(key, read)
+			late = ask.Err()
+			if answered = read; !read {
+				// Not a day: only the answer is missing.
+				if _, err := c.db.ExecContext(context.WithoutCancel(ctx), `UPDATE catalog_home_release SET attempted_at=? WHERE key=?`, now-int64((24*time.Hour-ReleaseDatesRetry).Seconds()), int64(key)); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if answered == false {
+			t, err := c.CachedTitle(ctx, key)
+			return t, errors.Join(err, ErrReleaseDatesUnanswered, late)
 		}
 	}
 	return c.CachedTitle(ctx, key)
 }
+
+// ErrReleaseDatesUnanswered comes with the stored title when TMDB gave no answer, and
+// with context.DeadlineExceeded when it was waited for.
+var ErrReleaseDatesUnanswered = errors.New("catalogue: release dates not answered")
+
+// ReleaseDatesRetry is when a question without an answer is asked again.
+const ReleaseDatesRetry = 45 * time.Minute
 
 const releaseDatesWait = 10 * time.Second

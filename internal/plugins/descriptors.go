@@ -305,6 +305,14 @@ func (m *Manager) pluginTool(r Record, tl ToolMeta) tools.Tool {
 	}
 }
 
+func searchesSources(man Manifest) bool {
+	e := man.EffectiveEther()
+	return e != nil && SourcesPermissionAllowsSearch(e.Permissions.Sources)
+}
+
+// ReleaseCopyPermissionLine is what searching sources also allows.
+const ReleaseCopyPermissionLine = "Can copy a file offered by another source plugin into this plugin’s library cache."
+
 // PermissionSheet returns the plain-language lines the owner sees at
 // install (SPEC §5.4). needsViewers and needsFolders say the sheet needs
 // viewer or folder picks.
@@ -342,7 +350,7 @@ func PermissionSheet(man Manifest) (lines []string, needsViewers, needsFolders b
 		lines = append(lines, "Reads your catalogue")
 	}
 	if normLevel(p.Viewers.Identity) != "none" {
-		lines = append(lines, "Sees who is watching (viewers you choose)")
+		lines = append(lines, identityDescription(p.Viewers.Identity))
 		needsViewers = needsViewers || normLevel(p.Viewers.Identity) == "granted_viewers"
 	}
 	if normLevel(p.Viewers.WatchHistory) != "none" {
@@ -360,10 +368,16 @@ func PermissionSheet(man Manifest) (lines []string, needsViewers, needsFolders b
 		lines = append(lines, "Reads folders you choose")
 		needsFolders = true
 	}
+	if normLevel(p.LiveTV) == "read" {
+		lines = append(lines, "Reads IPTV channels from sources you choose")
+	}
 	if SourcesPermissionAllowsAcquire(p.Sources) {
 		lines = append(lines, "Searches your indexers and opens sources through your debrid accounts")
 	} else if SourcesPermissionAllowsSearch(p.Sources) {
 		lines = append(lines, "Searches your indexers for sources")
+	}
+	if SourcesPermissionAllowsSearch(p.Sources) {
+		lines = append(lines, ReleaseCopyPermissionLine)
 	}
 	if SourcesPermissionAllowsBackgroundCheck(p.Sources) {
 		lines = append(lines, "Checks Usenet releases in the background within a daily allowance")
@@ -401,14 +415,12 @@ func PermissionSheet(man Manifest) (lines []string, needsViewers, needsFolders b
 	for range p.Secrets {
 		lines = append(lines, "Stores an access token")
 	}
-	if man.HasCapability(CapEvents) {
-		ev := man.Ether.Contributes.Events
-		if ev == nil || len(ev.Subscribe) > 0 || len(ev.Publish) == 0 {
-			lines = append(lines, "Gets play and new-release events")
-		}
-		if ev != nil && len(ev.Publish) > 0 {
-			lines = append(lines, "Publishes custom events to Flows")
-		}
+	receives, publishes := eventUse(man)
+	if receives {
+		lines = append(lines, "Gets play and new-release events")
+	}
+	if publishes {
+		lines = append(lines, "Publishes custom events to Flows")
 	}
 	if man.HasCapability(CapFlowActions) {
 		lines = append(lines, "Adds actions to Flows")
@@ -490,7 +502,7 @@ func (m *Manager) permissionDiff(cur, next Manifest) []string {
 		added = append(added, "Reads your catalogue")
 	}
 	if raised(a.Viewers.Identity, b.Viewers.Identity) {
-		added = append(added, "Sees who is watching (viewers you choose)")
+		added = append(added, identityDescription(b.Viewers.Identity))
 	}
 	historyLevel := map[string]int{"own_items": 1, "granted_viewers": 2, "all": 3}
 	if historyLevel[normLevel(b.Viewers.WatchHistory)] > historyLevel[normLevel(a.Viewers.WatchHistory)] {
@@ -504,6 +516,9 @@ func (m *Manager) permissionDiff(cur, next Manifest) []string {
 	}
 	if raised(a.Folders, b.Folders) {
 		added = append(added, "Reads folders you choose")
+	}
+	if raised(a.LiveTV, b.LiveTV) {
+		added = append(added, "Reads IPTV channels from sources you choose")
 	}
 	if !allowsDurableStorage(normLevel(string(a.Storage))) && allowsDurableStorage(normLevel(string(b.Storage))) {
 		added = append(added, DurableStoragePermissionLine)
@@ -536,6 +551,9 @@ func (m *Manager) permissionDiff(cur, next Manifest) []string {
 		} else {
 			added = append(added, "Searches your indexers for sources")
 		}
+		if sourcesBase(a.Sources) == 0 {
+			added = append(added, ReleaseCopyPermissionLine)
+		}
 	}
 	if !SourcesPermissionAllowsBackgroundCheck(a.Sources) && SourcesPermissionAllowsBackgroundCheck(b.Sources) {
 		added = append(added, "Checks Usenet releases in the background within a daily allowance")
@@ -564,20 +582,13 @@ func (m *Manager) permissionDiff(cur, next Manifest) []string {
 			added = append(added, "Stores an access token")
 		}
 	}
-	if !cur.HasCapability(CapEvents) && next.HasCapability(CapEvents) {
-		ev := next.Ether.Contributes.Events
-		if ev == nil || len(ev.Subscribe) > 0 || len(ev.Publish) == 0 {
-			added = append(added, "Gets play and new-release events")
-		}
-		if ev != nil && len(ev.Publish) > 0 {
-			added = append(added, "Publishes custom events to Flows")
-		}
-	} else if cur.HasCapability(CapEvents) && next.HasCapability(CapEvents) {
-		curPub := cur.Ether.Contributes.Events != nil && len(cur.Ether.Contributes.Events.Publish) > 0
-		nextPub := next.Ether.Contributes.Events != nil && len(next.Ether.Contributes.Events.Publish) > 0
-		if !curPub && nextPub {
-			added = append(added, "Publishes custom events to Flows")
-		}
+	received, published := eventUse(cur)
+	receives, publishes := eventUse(next)
+	if receives && !received {
+		added = append(added, "Gets play and new-release events")
+	}
+	if publishes && !published {
+		added = append(added, "Publishes custom events to Flows")
 	}
 	if !cur.HasCapability(CapFlowActions) && next.HasCapability(CapFlowActions) {
 		added = append(added, "Adds actions to Flows")
@@ -732,6 +743,24 @@ func runtimeLimitDiff(cur, next *RuntimeLimits) []string {
 		}
 	}
 	return added
+}
+
+// eventUse says which way events go for a plugin: to it, from it, or both. One
+// that names nothing it publishes is given events.
+func eventUse(man Manifest) (receives, publishes bool) {
+	if !man.HasCapability(CapEvents) {
+		return false, false
+	}
+	ev := man.Ether.Contributes.Events
+	publishes = ev != nil && len(ev.Publish) > 0
+	return !publishes || len(ev.Subscribe) > 0, publishes
+}
+
+func identityDescription(level string) string {
+	if normLevel(level) == "all" {
+		return "Sees who is watching (every viewer)"
+	}
+	return "Sees who is watching (viewers you choose)"
 }
 
 func watchHistoryDescription(level string) string {

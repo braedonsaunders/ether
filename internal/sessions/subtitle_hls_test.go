@@ -262,3 +262,26 @@ func TestHLSTextRenditionURL(t *testing.T) {
 		t.Fatal("untee'd track has a rendition")
 	}
 }
+
+// Jellyfin Web reads words from DeliveryUrl alone, so its conversions carry no
+// renditions. Every other app that lists only External keeps them.
+func TestHLSStreamTextTracksLeaveOutJellyfinWeb(t *testing.T) {
+	info, all := hlsTestMedia(), []int{3, 12, 14}
+	for product, want := range map[string][]int{
+		"Jellyfin Web":          nil,
+		"Jellyfin Media Player": nil,
+		"Jellyfin Desktop":      nil,
+		"Roku":                  all,
+		"Swiftfin":              all,
+		"Jellyfin Android TV":   all,
+		"Infuse-Direct":         all,
+		"":                      all,
+	} {
+		caps := core.ClientCaps{Product: product, Profiles: &core.ClientCapabilityProfiles{Subtitles: []core.ClientSubtitleProfile{
+			{Format: "vtt", Method: "External"}, {Format: "srt", Method: "External"}, {Format: "ass", Method: "External"},
+		}}}
+		if got := hlsStreamTextTracks("jellyfin", caps, info); !slices.Equal(got, want) {
+			t.Errorf("%q: %v, want %v", product, got, want)
+		}
+	}
+}

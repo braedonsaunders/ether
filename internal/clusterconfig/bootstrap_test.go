@@ -2,10 +2,15 @@ package clusterconfig
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"database/sql"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
+	"math/big"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,7 +21,9 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 
+	_ "github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -92,6 +99,46 @@ func standalone(t *testing.T) string {
 	return dir
 }
 
+func TestClusterCopyLeavesOldClusterBehind(t *testing.T) {
+	ctx := context.Background()
+	dir := standalone(t)
+	src, err := store.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	for _, stmt := range []string{
+		`INSERT INTO clusterconfig_shared VALUES(1, 5, '{}', 'old-key', 1)`,
+		`INSERT INTO clusterconfig_join_tokens(id,secret_hash,created_at,expires_at) VALUES('old','hash',1,2)`,
+		`INSERT INTO cluster_nodes(id,started_at,last_seen) VALUES('old',1,2)`,
+	} {
+		if _, err := src.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dst := store.OpenTest(t)
+	if err := copyDatabase(ctx, src, dst); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"clusterconfig_shared", "clusterconfig_secrets", "clusterconfig_join_tokens", "cluster_nodes"} {
+		var n int
+		if err := dst.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&n); err != nil || n != 0 {
+			t.Errorf("%s carried over %d rows, err %v", table, n, err)
+		}
+	}
+	cfg, err := config.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cfg.Close()
+	if err := Attach(ctx, cfg, dst, config.SharedOptions{PollInterval: -1}); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Get().Plex.Token != "owner-token" || cfg.Get().Server.FriendlyName != "Original" {
+		t.Fatal("lost current settings or credentials")
+	}
+}
+
 func TestInitAndJoinPostgres(t *testing.T) {
 	ctx := context.Background()
 	pgURL := pgSchemaURL(t)
@@ -105,8 +152,8 @@ func TestInitAndJoinPostgres(t *testing.T) {
 	}
 	pg := openPG(t, pgURL)
 	var marker int
-	if err := pg.QueryRow(`SELECT COUNT(*) FROM clusterconfig_secrets WHERE name='marker'`).Scan(&marker); err != nil || marker != 1 {
-		t.Fatalf("local data not copied: %d %v", marker, err)
+	if err := pg.QueryRow(`SELECT COUNT(*) FROM clusterconfig_secrets WHERE name='marker'`).Scan(&marker); err != nil || marker != 0 {
+		t.Fatalf("old cluster secret copied: %d %v", marker, err)
 	}
 	cfgA, err := config.Open(dirA)
 	if err != nil {
@@ -220,5 +267,54 @@ func TestInitRefusesNonEmptyPostgres(t *testing.T) {
 	cfg, _ := config.Open(dir)
 	if cfg.Get().Database.IsPostgres() {
 		t.Fatal("failed init changed the local config")
+	}
+}
+
+func TestInitSharesManagedCertificate(t *testing.T) {
+	cfg, dir := node(t, "")
+	db := store.OpenTest(t)
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, issuer, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"*.0123456789abcdef.plex.direct"}}
+	ca := &x509.Certificate{Subject: pkix.Name{CommonName: "Test CA"}}
+	der, err := x509.CreateCertificate(rand.Reader, leaf, ca, pub, issuer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crt, priv := plextv.ManagedCertFiles(dir)
+	if err := os.MkdirAll(filepath.Dir(crt), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for path, data := range map[string][]byte{
+		crt:  pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		priv: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: raw}),
+		filepath.Join(dir, "certs", "cert-state.json"): []byte(`{"lastAttempt":"2025-01-01T00:00:00Z"}`),
+	} {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := initShared(context.Background(), cfg, db, discard(nil)); err != nil {
+		t.Fatal(err)
+	}
+	other, _ := node(t, dir)
+	m, err := plextv.NewCertManager(plextv.CertManagerOptions{Dir: t.TempDir(), Shared: NewSecrets(db, other)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	pair, err := m.GetCertificate(nil)
+	if err != nil || string(pair.Certificate[0]) != string(der) || m.Info().LastAttempt.Year() != 2025 {
+		t.Fatal("fresh node did not load the original certificate, key and renewal state")
 	}
 }

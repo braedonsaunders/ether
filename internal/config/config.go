@@ -6,6 +6,8 @@ package config
 import (
 	"bytes"
 	"cmp"
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -239,6 +241,9 @@ func upgradeFrontendPublishedAddresses(doc map[string]any) bool {
 
 type Server struct {
 	MediaDelivery string `json:"mediaDelivery"`
+	// MediaDeliveryProviders counts over MediaDelivery for the debrid
+	// services it names, keyed by their DebridKinds name.
+	MediaDeliveryProviders map[string]string `json:"mediaDeliveryProviders,omitempty"`
 	// NodeRoles is node-local; empty retains every full-server responsibility.
 	NodeRoles NodeRoles `json:"nodeRoles,omitempty"`
 	// InternalAddress is the authenticated private transport origin, never a
@@ -496,8 +501,8 @@ type UsenetProvider struct {
 	Connections int    `json:"connections"`
 	// Priority: lower is tried first.
 	Priority int  `json:"priority"`
-	Backfill bool `json:"backfill"` // reserved for misses and throughput escalation
-	Metered  bool `json:"metered"`  // throughput escalation only at critical runway
+	Backfill bool `json:"backfill"` // reserved for misses, and for throughput unless metered
+	Metered  bool `json:"metered"`  // paid by the gigabyte: only for misses, never for throughput
 	Enabled  bool `json:"enabled"`
 	// MinIdle overrides Usenet.MinIdle for this provider: 0 = inherit the
 	// global setting, positive = that many warm connections, negative =
@@ -1080,9 +1085,10 @@ type Transcode struct {
 	RTXVideo RTXVideo `json:"rtxVideo"`
 
 	SeekPreviews        bool   `json:"seekPreviews"`
-	PlexMediaDir        string `json:"plexMediaDir"`     // a Plex server's Media folder; local files use the previews stored there
-	VideoTranscoding    string `json:"videoTranscoding"` // "on" (default) or "off" (movies and shows only; Live TV is unaffected)
-	FFmpegPath          string `json:"ffmpegPath"`       // empty = bundled, then PATH
+	SeekPreviewsAhead   bool   `json:"seekPreviewsAhead"` // make them before anyone seeks; nothing without SeekPreviews
+	PlexMediaDir        string `json:"plexMediaDir"`      // a Plex server's Media folder; local files use the previews stored there
+	VideoTranscoding    string `json:"videoTranscoding"`  // "on" (default) or "off" (movies and shows only; Live TV is unaffected)
+	FFmpegPath          string `json:"ffmpegPath"`        // empty = bundled, then PATH
 	FFprobePath         string `json:"ffprobePath"`
 	HWAccel             string `json:"hwAccel"` // "auto", "none", "videotoolbox", "nvenc", "qsv", "vaapi", "amf"
 	VAAPIDevice         string `json:"vaapiDevice"`
@@ -1276,13 +1282,6 @@ type LiveTV struct {
 	// LatencyProfile is the owner preference for every Live TV client.
 	LatencyProfile string `json:"latencyProfile,omitempty"`
 
-	// Extra act-break scan bandwidth. Zero selects defaults (1 GiB/day,
-	// 256 MiB/release including conservative read overhead, 1 GiB large-file
-	// threshold). Negative daily/release limits disable pre-air full scans.
-	BreakScanDailyBytes        int64 `json:"breakScanDailyBytes,omitempty"`
-	BreakScanReleaseBytes      int64 `json:"breakScanReleaseBytes,omitempty"`
-	BreakScanLargeReleaseBytes int64 `json:"breakScanLargeReleaseBytes,omitempty"`
-	BreakScanAllowLarge        bool  `json:"breakScanAllowLarge,omitempty"`
 	// LogoIndexURL is an owner-enabled channel logo index (an
 	// iptv-org-style JSON list). Ether ships no list; empty disables
 	// logo matching.
@@ -1405,8 +1404,8 @@ type Updates struct {
 	MaintenanceEnd   string `json:"maintenanceEnd"`
 	// MaxDrain bounds how long a clustered node about to install an update
 	// waits for its own playback sessions to end (it admits no new ones
-	// meanwhile) before installing anyway inside the window. 0 means 30
-	// minutes. Ignored on a standalone server, which waits for idle.
+	// meanwhile). If somebody still watches then, it serves again and tries
+	// later. 0 means 30 minutes. Ignored on a standalone server.
 	MaxDrain Duration `json:"maxDrain,omitempty"`
 }
 
@@ -1485,6 +1484,8 @@ type Store struct {
 	policyMu       sync.RWMutex
 	policyBump     func() error
 	policyErr      error
+	policyLater    bool // a refused publication is tried again (policyMu)
+	policyTx       PolicyTx
 	path           string
 	credentialKey  []byte
 	mu             sync.RWMutex
@@ -1870,6 +1871,9 @@ func decodeStartupConfig(defaults Config, b, previous []byte) (Config, bool, err
 	if migrateUsenetMetered(file) {
 		dropped = true
 	}
+	if restoreBuiltInAI(file) {
+		dropped = true
+	}
 	if stripFrontendServerNames(file) {
 		dropped = true
 	}
@@ -2045,6 +2049,13 @@ func (s *Store) Generation() uint64 {
 // optimistic version check; when another node changed it first, fn is
 // applied again to the fresh settings, so fn must only mutate its argument.
 func (s *Store) Update(fn func(*Config) error) error {
+	policy, changes, err := s.policySaver(fn)
+	if err != nil {
+		return err
+	}
+	if changes {
+		return s.updateWithPolicy(context.Background(), policy, fn, func(*sql.Tx) error { return nil })
+	}
 	return s.policyUpdate(func() error { return s.update(fn) })
 }
 

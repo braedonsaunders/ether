@@ -319,27 +319,39 @@ func TestProgrammeAcquisitionTimeoutAdvancesToColdStandIn(t *testing.T) {
 	})
 }
 
-func TestNextProgrammeUsesItsBestCopy(t *testing.T) {
+// Only a 4K channel prepares the best copy of what comes next. Smaller ones keep to
+// the limit of somebody who tunes in, unless there is nothing else.
+func TestCopyOfTheNextProgramme(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
+		height  int
+		noCard  bool
 		starts  time.Duration // from now
 		delay   time.Duration // to open any copy
 		refuse  bool          // the best copy does not open
-		full    []bool        // BroadcastPreloadSource per attempt
+		least   int           // kbps of the smallest copy
+		tried   string        // the best copy, or one within so many kbps
 		readyBy time.Duration
 	}{
-		{name: "prepared before it starts", starts: 3 * time.Minute, delay: 20 * time.Second, full: []bool{true}, readyBy: 20 * time.Second},
-		{name: "on air already", starts: -time.Minute, full: []bool{false}, readyBy: 0},
-		{name: "starts too soon", starts: 40 * time.Second, full: []bool{false}, readyBy: 0},
-		{name: "does not open", starts: 3 * time.Minute, refuse: true, full: []bool{true, false}, readyBy: 0},
-		{name: "never finishes opening", starts: 3 * time.Minute, delay: 2 * time.Minute, full: []bool{true, false}, readyBy: 73 * time.Second},
+		{name: "prepared before it starts", height: 2160, starts: 3 * time.Minute, delay: 20 * time.Second, tried: "[best]", readyBy: 20 * time.Second},
+		{name: "on air already", height: 2160, starts: -time.Minute, tried: "[20000]"},
+		{name: "starts too soon", height: 2160, starts: 40 * time.Second, tried: "[20000]"},
+		{name: "does not open", height: 2160, starts: 3 * time.Minute, refuse: true, tried: "[best 20000]"},
+		{name: "never finishes opening", height: 2160, starts: 3 * time.Minute, delay: 2 * time.Minute, tried: "[best 20000]", readyBy: 73 * time.Second},
+		{name: "1080p channel, on air already", height: 1080, starts: -time.Minute, tried: "[20000]"},
+		{name: "1080p channel", height: 1080, starts: 3 * time.Minute, tried: "[20000]"},
+		{name: "1080p channel, only large copies", height: 1080, starts: 3 * time.Minute, least: 40000, tried: "[20000 40000]"},
+		{name: "720p channel without a card, on air already", height: 720, noCard: true, starts: -time.Minute, tried: "[10000]"},
+		{name: "720p channel without a card", height: 720, noCard: true, starts: 3 * time.Minute, tried: "[10000]"},
+		{name: "720p channel without a card, only large copies", height: 720, noCard: true, starts: 3 * time.Minute, least: 40000, tried: "[10000 40000]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				now := time.Now()
 				f := smallBroadcastFormat()
+				f.Height = tc.height
 				key := core.MovieKey(1)
-				pb := &bestCopyPlayback{refuse: tc.refuse, programmeSourcePlayback: programmeSourcePlayback{ready: map[core.RatingKey]string{}, delays: map[core.RatingKey]time.Duration{key: tc.delay}}}
+				pb := &bestCopyPlayback{refuse: tc.refuse, least: tc.least, only: "only", programmeSourcePlayback: programmeSourcePlayback{ready: map[core.RatingKey]string{}, delays: map[core.RatingKey]time.Duration{key: tc.delay}}}
 				s := testService(t, Options{Playback: pb})
 				c := testChannel()
 				if _, err := s.SaveChannel(t.Context(), c); err != nil {
@@ -348,7 +360,8 @@ func TestNextProgrammeUsesItsBestCopy(t *testing.T) {
 				runner := &broadcastFakeRunner{decoder: func(context.Context, transcode.DecoderRequest) (transcode.Decoder, error) {
 					return &programmeSourceDecoder{broadcastFakeDecoder: &broadcastFakeDecoder{format: f, closed: make(chan struct{}), value: 90}, life: t.Context()}, nil
 				}}
-				p := &scheduleBroadcastPlanner{s: s, channel: c, user: core.User{ID: 1, IsOwner: true}, format: f, runner: runner, sourceKbps: 3000}
+				_, limit := baselineFull(!tc.noCard)
+				p := &scheduleBroadcastPlanner{s: s, channel: c, user: core.User{ID: 1, IsOwner: true}, format: f, runner: runner, sourceKbps: limit, firstKbps: firstCopyKbps(!tc.noCard)}
 				d, release, err := p.programme(Programme{ID: "next", ChannelID: c.ID, Start: now.Add(tc.starts), End: now.Add(time.Hour), Item: c.Items[0]}).open(t.Context())
 				took := time.Since(now)
 				if err == nil {
@@ -357,17 +370,18 @@ func TestNextProgrammeUsesItsBestCopy(t *testing.T) {
 				} else if tc.delay < time.Minute {
 					t.Fatal(err)
 				}
-				var full []bool
+				var tried []string
 				pb.sourceMu.Lock()
 				for _, caps := range pb.caps {
-					full = append(full, caps.BroadcastPreloadSource)
-					if caps.BroadcastBitrateKbps != 3000 {
-						t.Fatalf("channel limit changed to %d", caps.BroadcastBitrateKbps)
+					if caps.BroadcastPreloadSource {
+						tried = append(tried, "best")
+					} else {
+						tried = append(tried, strconv.Itoa(caps.BroadcastBitrateKbps))
 					}
 				}
 				pb.sourceMu.Unlock()
-				if fmt.Sprint(full) != fmt.Sprint(tc.full) || took > tc.readyBy+time.Second {
-					t.Fatalf("attempts %v after %s, want %v within %s", full, took, tc.full, tc.readyBy)
+				if fmt.Sprint(tried) != tc.tried || took > tc.readyBy+time.Second {
+					t.Fatalf("tried %v within %s, want %s within %s", tried, took, tc.tried, tc.readyBy)
 				}
 				if tc.starts > 0 && time.Now().After(now.Add(tc.starts)) {
 					t.Fatal("preparation ran past the programme's start")

@@ -2,6 +2,7 @@ package livetv
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/livetv/dvr"
 	"github.com/go-chi/chi/v5"
 )
@@ -91,10 +93,14 @@ func (s *Service) dvrRoutes(r chi.Router) {
 			q.After = &job
 		}
 		jobs, err := d.store.Jobs(r.Context(), q)
+		for i := range jobs {
+			jobs[i].Status = d.displayStatus(r.Context(), jobs[i].ID, jobs[i].Status)
+		}
 		ownerResult(w, jobs, err)
 	}))
 	r.Get("/dvr/jobs/{id}", on(func(w http.ResponseWriter, r *http.Request) {
 		j, err := d.store.Job(r.Context(), chi.URLParam(r, "id"))
+		j.Status = d.displayStatus(r.Context(), j.ID, j.Status)
 		ownerResult(w, j, err)
 	}))
 	r.Post("/dvr/jobs", on(func(w http.ResponseWriter, r *http.Request) {
@@ -115,7 +121,7 @@ func (s *Service) dvrRoutes(r chi.Router) {
 		ownerResult(w, j, err)
 	}))
 	r.Delete("/dvr/jobs/{id}", on(func(w http.ResponseWriter, r *http.Request) {
-		j, err := d.cancel(r, chi.URLParam(r, "id"))
+		j, err := d.cancel(r.Context(), chi.URLParam(r, "id"))
 		ownerResult(w, j, err)
 	}))
 	r.Get("/dvr/rules", on(func(w http.ResponseWriter, r *http.Request) {
@@ -174,6 +180,10 @@ func (s *Service) dvrRoutes(r chi.Router) {
 	r.Get("/dvr/recordings", on(func(w http.ResponseWriter, r *http.Request) {
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		page, err := d.store.RecordingsPage(r.Context(), 0, limit, r.URL.Query().Get("cursor"))
+		for i := range page.Items {
+			rec := &page.Items[i]
+			rec.Status = d.displayStatus(r.Context(), rec.JobID, rec.Status)
+		}
 		ownerResult(w, page, err)
 	}))
 	r.Delete("/dvr/recordings/{id}", on(func(w http.ResponseWriter, r *http.Request) {
@@ -253,11 +263,11 @@ func (s *Service) dvrScheduleOnce(ctx context.Context, owner *core.User, req dvr
 		if err != nil {
 			return dvr.Job{}, err
 		}
-		p = dvr.Programme{ID: "now-" + randomID()[:12], ChannelID: c.ID, ChannelName: c.Name, Start: now, End: now.Add(time.Duration(req.Minutes) * time.Minute), Title: c.Name}
-		if ps, err := s.GuideForChannels(ctx, owner, now, now.Add(time.Minute), []string{c.ID}); err == nil {
+		p = dvr.Programme{ID: "now-" + randomID()[:12], ChannelID: c.ID, ChannelName: c.displayName(), Start: now, End: now.Add(time.Duration(req.Minutes) * time.Minute), Title: c.displayName()}
+		if ps, err := s.GuideForChannels(frontend.WithProviderAirings(ctx), owner, now, now.Add(time.Minute), []string{c.ID}); err == nil {
 			for _, g := range ps {
 				if g.ChannelID == c.ID && !g.Start.After(now) && g.End.After(now) && g.Item.Title != "" {
-					cur := dvrProgramme(g, c.Name)
+					cur := dvrProgramme(g, c.displayName())
 					cur.ID, cur.Start, cur.End = p.ID, p.Start, p.End
 					p = cur
 					break
@@ -278,44 +288,101 @@ func (s *Service) dvrScheduleOnce(ctx context.Context, owner *core.User, req dvr
 
 // dvrFindProgramme looks a guide programme up by ID in the planner's window.
 func (s *Service) dvrFindProgramme(ctx context.Context, u *core.User, id string) (dvr.Programme, error) {
-	id = s.MovedProgrammeID(id)
+	p, c, err := s.guideAiring(ctx, u, s.MovedProgrammeID(id))
+	if err != nil {
+		return dvr.Programme{}, err
+	}
+	return dvrProgramme(p, c.displayName()), nil
+}
+
+func (s *Service) guideAiring(ctx context.Context, u *core.User, id string) (Programme, Channel, error) {
 	cut := strings.LastIndexByte(id, '-')
 	if cut <= 0 {
-		return dvr.Programme{}, core.ErrNotFound
+		return Programme{}, Channel{}, core.ErrNotFound
 	}
 	ms, err := strconv.ParseInt(id[cut+1:], 10, 64)
 	if err != nil {
-		return dvr.Programme{}, core.ErrNotFound
+		return Programme{}, Channel{}, core.ErrNotFound
 	}
 	start, now := time.UnixMilli(ms), s.o.Now()
 	if start.Before(now.Add(-12*time.Hour)) || !start.Before(now.Add(dvr.Horizon)) {
-		return dvr.Programme{}, core.ErrNotFound
+		return Programme{}, Channel{}, core.ErrNotFound
 	}
 	channel, err := s.AllowedChannel(ctx, u, id[:cut])
 	if err != nil {
-		return dvr.Programme{}, err
+		return Programme{}, Channel{}, err
 	}
-	ps, err := s.GuideForChannels(ctx, u, start, start.Add(time.Second), []string{channel.ID})
+	ps, err := s.GuideForChannels(frontend.WithProviderAirings(ctx), u, start, start.Add(time.Second), []string{channel.ID})
 	if err != nil {
-		return dvr.Programme{}, err
+		return Programme{}, Channel{}, err
 	}
 	for _, p := range ps {
 		if p.ID == id && p.Item.Slate == "" {
-			return dvrProgramme(p, channel.Name), nil
+			return p, channel, nil
 		}
 	}
-	return dvr.Programme{}, core.ErrNotFound
+	return Programme{}, Channel{}, core.ErrNotFound
 }
 
-// cancel stops a job. A job recording on this node stops and keeps what it
-// recorded; one recording elsewhere cannot be stopped from here.
-func (d *dvrRuntime) cancel(r *http.Request, id string) (dvr.Job, error) {
-	j, err := d.store.CancelJob(r.Context(), id)
-	if errors.Is(err, dvr.ErrRunning) {
-		if d.stop(id) {
-			return j, nil
-		}
-		return j, fmt.Errorf("this recording is running on another server")
+// The owner route and viewer API have each checked their own permissions.
+func (d *dvrRuntime) cancel(ctx context.Context, id string) (dvr.Job, error) {
+	j, err := d.store.CancelJob(ctx, id)
+	if !errors.Is(err, dvr.ErrRunning) {
+		return j, err
 	}
-	return j, err
+	for range 3 {
+		// A local scheduler registers before claiming. Only the live lease
+		// distinguishes the writer from a competing attempt.
+		lease, err := d.store.ActiveLease(ctx, id)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			if j, err := d.cancelAbandoned(ctx, id); !errors.Is(err, dvr.ErrLeaseLost) {
+				return j, err
+			}
+			continue // another server took it over just now
+		case err != nil:
+		case lease.Holder == d.holder:
+			if d.s.StopHeldRecording(id, lease.Generation) {
+				return j, nil
+			}
+		case d.s.o.StopRecording != nil:
+			return j, d.s.o.StopRecording(ctx, ViewerRoute("recorder", lease.Holder), id, lease.Generation)
+		}
+		break
+	}
+	return j, ErrDVRRecordingElsewhere
+}
+
+// cancelAbandoned ends a recording whose server died before another one
+// has taken it over. It takes the lease itself, so nobody records the rest.
+func (d *dvrRuntime) cancelAbandoned(ctx context.Context, id string) (dvr.Job, error) {
+	job, _, end, lease, err := d.leaseJob(ctx, id)
+	if err != nil {
+		return dvr.Job{}, err
+	}
+	ctx = context.WithoutCancel(ctx)
+	r := &dvrRecorder{d: d, job: job, lease: lease, end: end, userID: job.UserID}
+	r.requestStop()
+	if job.Status.Pending() || job.Status == dvr.JobRecording {
+		r.cancelBeforeStart(ctx)
+	}
+	_ = dvrDatabaseAttempt(ctx, func(ctx context.Context) error { return d.store.ReleaseClaim(ctx, lease) })
+	return d.store.Job(ctx, id)
+}
+
+// StopHeldRecording only stops the attempt the sending server observed.
+// A delayed message must not stop a later attempt after a handoff.
+func (s *Service) StopHeldRecording(id, generation string) bool {
+	d := s.recorder
+	if d == nil || generation == "" {
+		return false
+	}
+	d.mu.Lock()
+	rec := d.active[id]
+	matches := rec != nil && rec.lease.Generation == generation
+	d.mu.Unlock()
+	if matches {
+		rec.requestStop()
+	}
+	return matches
 }

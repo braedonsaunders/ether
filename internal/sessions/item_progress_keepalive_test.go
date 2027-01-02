@@ -235,7 +235,7 @@ func TestReportItemProgressStartsAutomaticSubtitles(t *testing.T) {
 		if s.ID != opened.ID || s.Item != core.MovieKey(42) {
 			t.Fatalf("automatic subtitles started for %s/%v, want %s/42", s.ID, s.Item, opened.ID)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(mustCome):
 		_, cerr := b.CurrentSubtitleSession(ctx, access, opened.ID)
 		b.mu.Lock()
 		cur := b.sessions[opened.ID]

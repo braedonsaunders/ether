@@ -381,6 +381,15 @@ func (s *session) resetSpeed(now time.Time, grace time.Duration) {
 	s.speedMu.Unlock()
 }
 
+func (s *session) resetSpeedAfterRefusal(now time.Time, grace time.Duration) {
+	s.speedMu.Lock()
+	defer s.speedMu.Unlock()
+	s.resetSpeedEvidenceLocked()
+	if until := now.Add(grace); until.After(s.graceUntil) {
+		s.graceUntil = until
+	}
+}
+
 func (s *session) resetSpeedEvidenceLocked() {
 	s.speedEpoch++
 	s.speed.reset()
@@ -597,8 +606,17 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 		}
 	}
 	blocked := evidence.blocked
+	// While the encoder waits for a news connection, let the stalled-read
+	// path look for another source without ending the play. The outage
+	// is no evidence against this copy, including before segment zero.
+	if hasHLS && evidence.pending != nil && g.waitsForConnection() {
+		if blocked >= deadSourceReadTime {
+			m.recoverStalledRead(s, g, hls, seekSource, recovery, evidence.pending, now, realPlay)
+		}
+		return
+	}
 	if (tracksSeeks || (!hasHLS && decision == core.DecisionDirectPlay)) &&
-		m.checkStartupStarvation(s, g, recovery, blocked, now, startupEpoch) {
+		m.checkStartupStarvation(s, g, recovery, evidence.pending, blocked, evidence.netProgress, now, startupEpoch) {
 		return
 	}
 	m.noteTimelineStall(s, now)
@@ -614,12 +632,24 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 		m.recoverStalledRead(s, g, hls, seekSource, recovery, evidence.pending, now, realPlay)
 		return
 	}
+	m.watchSilentServer(s, g, !hasHLS && decision == core.DecisionDirectPlay, evidence.pending, blocked)
+	if g.refuses(now) {
+		// The source isn't slow, its server refuses. Another copy is looked for already, and
+		// what is measured meanwhile says nothing about the time after.
+		s.resetSpeedAfterRefusal(now, m.opts.SpeedGrace)
+		s.mu.Lock()
+		g.stallTimes = [3]time.Time{}
+		s.mu.Unlock()
+		return
+	}
 	// Timeline stalls are independent evidence. Pulled segments can have a
 	// fast cache-hit read rate and still arrive too late to play.
 	s.mu.Lock()
 	firstStall := g.stallTimes[0]
 	lastStall := g.stallTimes[len(g.stallTimes)-1]
 	replacementAllowed := s.replaceableLocked(true)
+	beforePicture := s.exp.pictureAt.IsZero() && (!s.caps.NoPlaybackTelemetry || !s.startupReady)
+	slowReplacementAllowed := s.replaceableLocked(hasHLS && s.binding == core.SourceBindingRemembered)
 	repeated := s.cur == g && downs < m.opts.MaxDownFailovers &&
 		s.stallDownAttempts < m.opts.MaxDownFailovers &&
 		!firstStall.IsZero() && now.Sub(firstStall) <= 2*time.Minute &&
@@ -639,7 +669,10 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	retryableDirect := !hasHLS && decision == core.DecisionDirectPlay && canRetry && retry.RetryDirectPlay()
 	sourceRate := evidence.sourceRate()
 	linkLimit := directLinkLimit(media, sourceRate, evidence.clientBps)
-	if repeated && ((hasHLS && replacementAllowed) ||
+	// Stalls alone don't show that the source is slow: it can be the
+	// viewer's connection. An output that is one long response can't follow a
+	// switch, so it keeps its release until the source itself proves too slow.
+	if repeated && ((hasHLS && replacementAllowed && !core.ContinuousOutput(hls)) ||
 		(!hasHLS && decision == core.DecisionDirectPlay && s.canRestartDirectPlay() && ((replacementAllowed && !retryableDirect) || linkLimit > 0))) {
 		if linkLimit == 0 && realPlay && media > 0 && evidence.stallBps(media) > 0 && (sourceRate <= 0 || sourceRate < media) {
 			if observer, ok := m.deps.Resolver.(core.PlaybackSourceSpeedObserver); ok {
@@ -748,11 +781,11 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 			observer.ObserveSourceDelivery(g.res.Release, sampleBps)
 		}
 	}
-	observer, learnsPlaybackSpeed := m.deps.Resolver.(core.PlaybackSourceSpeedObserver)
+	observer, observesRecovery := m.deps.Resolver.(core.PlaybackSourceSpeedObserver)
 	// Fresh network bytes delivered faster than playback also prove
 	// recovery when the buffer is already healthy.
 	fastSource := sourceRate >= media*1.15 && (!hasDelivery || sampleOK || evidence.burstBps >= media*1.15 || netBps >= media*1.15)
-	if learnsPlaybackSpeed && realPlay && !grace && blocked < time.Second && fastSource {
+	if observesRecovery && realPlay && !grace && blocked < time.Second && fastSource {
 		g.observePlaybackSpeed(observer, s.ident.key, now, false)
 	}
 	// A replacement can look slow while building its first buffer. Only
@@ -810,7 +843,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	if tracksStartup {
 		s.noteStartupDeliveryInterruption(g, startupEpoch)
 	}
-	if verdictTriggered && learnsPlaybackSpeed && realPlay {
+	if verdictTriggered && observesRecovery && realPlay {
 		g.observePlaybackSpeed(observer, s.ident.key, now, true)
 	}
 	if !adaptTriggered {
@@ -835,6 +868,11 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 		)
 	}
 	m.log.Warn("source slower than playback", attrs...)
+	if !slowReplacementAllowed && !beforePicture {
+		// Nothing may take the place of this copy. What was measured still counts.
+		m.noteFailedDownFailover(s, nil)
+		return
+	}
 	stillNeeded := func() bool {
 		s.mu.Lock()
 		active := s.cur == g && !s.closed && s.viewerState != "paused" && s.viewerState != "stopped"

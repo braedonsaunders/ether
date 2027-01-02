@@ -27,6 +27,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/blobcache"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 )
 
@@ -89,6 +90,10 @@ type FetchCacheRequest struct {
 	// Connections requests 1 to 6 parallel ranges in jobs and background calls.
 	// Defaults to 1 and shares the host's per-origin limit of 6.
 	Connections int `json:"connections,omitempty"`
+	// Release, with File, stores one file of a source plugin's release instead
+	// of URL. Its own plugin opens it, with that plugin's network permission.
+	Release *core.PluginReleaseRef `json:"release,omitempty"`
+	File    string                 `json:"file,omitempty"`
 }
 
 type FetchCacheResult struct {
@@ -326,6 +331,10 @@ func (h *host) HTTPFetchToCache(ctx context.Context, req FetchCacheRequest) (Fet
 	fetchLimit := limits.FetchBytes
 	cacheQuota := h.m.kindBackends().libraryLimit(h.plugin, req.LibraryKey, decl.Cache)
 
+	if req.Release != nil {
+		return h.fetchReleaseToCache(fetchCtx, req, fetchLimit, cacheQuota)
+	}
+
 	connections := h.fetchCacheConnections(ctx, req)
 	if req.Member != "" {
 		if !h.allowsLongFetchToCache(ctx) {
@@ -366,7 +375,9 @@ func (h *host) storeFetchCacheResponse(fetchCtx context.Context, req FetchCacheR
 	reader := &boundedDataReader{ctx: fetchCtx, r: resp.Body, left: maxBytes}
 	input := sizedCacheInput{io.TeeReader(reader, io.MultiWriter(crc, m, s)), resp.ContentLength}
 	ref, err := h.CachePut(fetchCtx, req.LibraryKey, req.Name, input)
-	h.noteFetchTraffic(req.FetchRequest, reader.size)
+	if req.Release == nil {
+		h.noteFetchTraffic(req.FetchRequest, reader.size)
+	}
 	if err != nil {
 		if errors.Is(err, errDataExceedsSizeLimit) && reader.size > cacheQuota {
 			err = fetchSizeLimitError(reader.size, fetchLimit, cacheQuota)
@@ -374,6 +385,48 @@ func (h *host) storeFetchCacheResponse(fetchCtx context.Context, req FetchCacheR
 		return FetchCacheResult{}, wrapFetchCacheError(fetchCtx, req.URL, err)
 	}
 	return FetchCacheResult{Blob: ref, Size: reader.size, CRC32: fmt.Sprintf("%08x", crc.Sum32()), MD5: fmt.Sprintf("%x", m.Sum(nil)), SHA1: fmt.Sprintf("%x", s.Sum(nil)), Status: resp.StatusCode}, nil
+}
+
+// fetchReleaseToCache stores one file of a source plugin's release. While that
+// plugin prepares the file the error matches core.ErrPreparing.
+func (h *host) fetchReleaseToCache(ctx context.Context, req FetchCacheRequest, fetchLimit, cacheQuota int64) (FetchCacheResult, error) {
+	if req.URL != "" || len(req.Headers) > 0 || req.Member != "" || req.Resume || req.Connections > 1 {
+		return FetchCacheResult{}, fmt.Errorf("plugins: a release is fetched with release, file, libraryKey, name and timeoutMs only")
+	}
+	r, g, err := h.record(ctx)
+	if err != nil {
+		return FetchCacheResult{}, err
+	}
+	man := r.Manifest
+	man.Ether = man.EffectiveEther()
+	if err := h.deny(ctx, r, g, "sources", man.Ether.Permissions.Sources, SourcesPermissionAllowsSearch); err != nil {
+		return FetchCacheResult{}, err
+	}
+	if g.CopyReleases != CopyReleasesAllowed {
+		if g.CopyReleases == "" {
+			if err := h.askToCopyReleases(ctx); err != nil {
+				return FetchCacheResult{}, err
+			}
+		}
+		return FetchCacheResult{}, fmt.Errorf("%w: sources: the server owner has not allowed copying another source plugin's files", ErrPermissionDenied)
+	}
+	open := h.m.kindBackends().OpenRelease
+	if open == nil {
+		return FetchCacheResult{}, ErrUnavailable
+	}
+	media, err := open(ctx, h.plugin, *req.Release, req.File)
+	if err != nil {
+		return FetchCacheResult{}, err
+	}
+	defer media.Close()
+	if media.Size() <= 0 {
+		return FetchCacheResult{}, fmt.Errorf("plugins: the release file has no known size: %w", core.ErrSourceUnavailable)
+	}
+	return h.storeFetchCacheResponse(ctx, req, &http.Response{
+		StatusCode:    http.StatusOK,
+		ContentLength: media.Size(),
+		Body:          io.NopCloser(io.NewSectionReader(media, 0, media.Size())),
+	}, fetchLimit, cacheQuota)
 }
 
 func fetchCacheBodyStatus(status int) bool {
@@ -1219,16 +1272,18 @@ func CallDataHost(ctx context.Context, h Host, name string, raw json.RawMessage)
 		value, err = service.HTTPHash(ctx, req)
 	} else if name == "http.fetchToCache" {
 		var req struct {
-			TimeoutMS             int64             `json:"timeoutMs"`
-			Method                string            `json:"method"`
-			URL                   string            `json:"url"`
-			Headers               map[string]string `json:"headers"`
-			KeepHeadersOnRedirect []string          `json:"keepHeadersOnRedirect"`
-			LibraryKey            string            `json:"libraryKey"`
-			Name                  string            `json:"name"`
-			Member                string            `json:"member"`
-			Resume                bool              `json:"resume"`
-			Connections           int               `json:"connections"`
+			TimeoutMS             int64                  `json:"timeoutMs"`
+			Method                string                 `json:"method"`
+			URL                   string                 `json:"url"`
+			Headers               map[string]string      `json:"headers"`
+			KeepHeadersOnRedirect []string               `json:"keepHeadersOnRedirect"`
+			LibraryKey            string                 `json:"libraryKey"`
+			Name                  string                 `json:"name"`
+			Member                string                 `json:"member"`
+			Resume                bool                   `json:"resume"`
+			Connections           int                    `json:"connections"`
+			Release               *core.PluginReleaseRef `json:"release"`
+			File                  string                 `json:"file"`
 		}
 		if len(args) != 1 {
 			return nil, fmt.Errorf("plugins: fetchToCache takes one request")
@@ -1258,6 +1313,8 @@ func CallDataHost(ctx context.Context, h Host, name string, raw json.RawMessage)
 			Member:      req.Member,
 			Resume:      req.Resume,
 			Connections: req.Connections,
+			Release:     req.Release,
+			File:        req.File,
 		})
 	} else if name == "cache.usage" {
 		var opts struct {

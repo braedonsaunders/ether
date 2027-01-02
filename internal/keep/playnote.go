@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // A kept copy that Play could not open leaves a note on the binding
@@ -18,17 +17,6 @@ import (
 // nothing Keep or Play decides reads it. It counts only while its revision
 // is the binding's, so a rebind, an unbind or a hold move ends it with no
 // writer of its own; a successful kept open of that revision clears it.
-func init() {
-	store.Register("keep", 23, `
-ALTER TABLE keep_bindings ADD COLUMN open_failed TEXT NOT NULL DEFAULT '';
-ALTER TABLE keep_bindings ADD COLUMN open_failed_revision BIGINT;
-ALTER TABLE keep_bindings ADD COLUMN open_failed_at BIGINT;
-`)
-	// open_started is when the open behind the last stored outcome began, in
-	// microseconds of the database's clock (RecordOpen).
-	store.Register("keep", 24, `ALTER TABLE keep_bindings ADD COLUMN open_started BIGINT;`)
-}
-
 // needOpenFailed is job_need for a hand-picked binding whose kept copy did
 // not open (fillNeeds): the owner picked it, so nothing else replaces it.
 const needOpenFailed JobOutcome = "open-failed"
@@ -54,7 +42,7 @@ type openFailedNote struct {
 // keep_bindings b, with args) selects; none before keep/23.
 func (s *Store) openFailedNotes(ctx context.Context, where string, args ...any) (map[[2]int64]openFailedNote, error) {
 	out := map[[2]int64]openFailedNote{}
-	if ok, err := s.applied(ctx, "keep", 23); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return out, err
 	}
 	err := s.each(ctx, openFailedSQL+where+` AND `+currentOpenFailed, func(rows *sql.Rows) error {
@@ -79,7 +67,7 @@ func (s *Store) openFailedNotes(ctx context.Context, where string, args ...any) 
 // record. It locks that binding row alone, and writes nothing before
 // keep/24.
 func (s *Store) RecordOpen(ctx context.Context, keepID int64, title core.RatingKey, revision, started int64, reason string) (changed bool, err error) {
-	if ok, err := s.applied(ctx, "keep", 23, 24); err != nil || !ok {
+	if ok, err := s.applied(ctx, "keep", SchemaStep); err != nil || !ok {
 		return false, err
 	}
 	warned := false

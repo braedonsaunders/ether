@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -57,7 +58,7 @@ func TestSourceHistoryRealStateAdvancesOnlyOnAcceptedSamples(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(mustCome)
 	var got *core.PlaybackSourceHistory
 	for time.Now().Before(deadline) {
 		got, err = history.LastSource(ctx, viewer.ID, key)
@@ -78,7 +79,7 @@ func TestSourceHistoryRealStateAdvancesOnlyOnAcceptedSamples(t *testing.T) {
 	}
 	waitCodec := func(want string) {
 		t.Helper()
-		deadline := time.Now().Add(3 * time.Second)
+		deadline := time.Now().Add(mustCome)
 		for time.Now().Before(deadline) {
 			got, err := history.LastSource(ctx, viewer.ID, key)
 			if err != nil {
@@ -144,25 +145,36 @@ type cancelableSourceHistory struct{ entered chan struct{} }
 
 func (h *cancelableSourceHistory) BeginSourceSession(context.Context) (int64, error) { return 1, nil }
 func (h *cancelableSourceHistory) RecordLastSource(ctx context.Context, _ int64, _ core.RatingKey, _, _ int64, _ core.PlaybackSourceObservation) error {
+	select {
+	case <-h.entered:
+		return errors.New("asked again after the cancellation")
+	default:
+	}
 	close(h.entered)
 	<-ctx.Done()
 	return ctx.Err()
 }
 
 func TestSourceHistoryWorkerExitsOnCancellation(t *testing.T) {
-	h := &cancelableSourceHistory{entered: make(chan struct{})}
-	b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, SourceHistory: h}, historyQueue: make(chan sourceHistorySample, 1)}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); b.runSourceHistory(ctx) }()
-	b.historyQueue <- sourceHistorySample{}
-	<-h.entered
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("history worker did not stop after cancellation")
-	}
+	// Held time: the write has a limit of its own of one second, which would end
+	// a worker that does not listen to the cancellation.
+	synctest.Test(t, func(t *testing.T) {
+		h := &cancelableSourceHistory{entered: make(chan struct{})}
+		b := &Broker{deps: BrokerDeps{SurfacePolicy: testSessionPolicy, SourceHistory: h}, historyQueue: make(chan sourceHistorySample, 1)}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); b.runSourceHistory(ctx) }()
+		b.historyQueue <- sourceHistorySample{}
+		<-h.entered
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Error("history worker did not stop after cancellation")
+			<-done
+		}
+	})
 }
 
 func (h *stalledSourceHistory) BeginSourceSession(context.Context) (int64, error) { return 1, nil }
@@ -273,7 +285,7 @@ func TestSourceHistoryRecordsOnlyAcceptedSamplesAndAuthorizedStop(t *testing.T) 
 			if source.ReleaseID != "actual" {
 				t.Fatalf("opened source: %+v", source)
 			}
-		case <-time.After(time.Second):
+		case <-time.After(mustCome):
 			t.Fatal("playback start did not record the opened file")
 		}
 		return s
@@ -292,7 +304,7 @@ func TestSourceHistoryRecordsOnlyAcceptedSamplesAndAuthorizedStop(t *testing.T) 
 		if source.ReleaseID != "actual" {
 			t.Fatalf("accepted source: %+v", source)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("accepted source not persisted")
 	}
 	if err := b.Report(ctx, access, session.ID, report); err != nil {
@@ -303,7 +315,7 @@ func TestSourceHistoryRecordsOnlyAcceptedSamplesAndAuthorizedStop(t *testing.T) 
 	}
 	select {
 	case <-history.writes:
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("stop source missing")
 	}
 	session = open()
@@ -334,7 +346,7 @@ func TestSourceHistoryRecordsOnlyAcceptedSamplesAndAuthorizedStop(t *testing.T) 
 		if source.ReleaseID != "barrier" {
 			t.Fatalf("duplicate or unauthorized cleanup wrote history: %+v", source)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(mustCome):
 		t.Fatal("history worker did not reach barrier")
 	}
 }

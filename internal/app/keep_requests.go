@@ -17,7 +17,7 @@ import (
 
 // keptRequestsKnown reports whether every live server knows what people ask for.
 func (a *App) keptRequestsKnown(ctx context.Context) (bool, error) {
-	return a.keepKnown(ctx, keep.RequestStep)
+	return a.keepKnown(ctx, keep.SchemaStep)
 }
 
 // viewerActive reports whether a viewer is not switched off. Of one who is gone the
@@ -52,7 +52,7 @@ func (a *App) maySeeStored(ctx context.Context, viewer int64, key core.RatingKey
 	if t == nil || t.Key != key {
 		return false, core.ErrNotFound
 	}
-	ctx = core.WithDetailCollectionPolicy(ctx)
+	ctx = core.WithUnreleased(ctx)
 	if !(surfaceViewerPolicy{app: a}).ScheduledAllowedInContext(ctx, u, t) {
 		return false, nil
 	}
@@ -62,7 +62,7 @@ func (a *App) maySeeStored(ctx context.Context, viewer int64, key core.RatingKey
 // tellAskers tells each viewer who has alerts switched on, once, that a title they asked
 // for is there or was refused.
 func (a *App) tellAskers(ctx context.Context, push *notify.ViewerPush) error {
-	if a.keepRunner.Store == nil {
+	if a.keepRunner.Store == nil || !a.keepOn() {
 		return nil
 	}
 	return a.keepRunner.Store.TellAskers(ctx, func(ctx context.Context, viewer int64, q keep.OwnRequest) error {

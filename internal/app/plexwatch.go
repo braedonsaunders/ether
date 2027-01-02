@@ -32,7 +32,7 @@ func (a *App) buildPlexWatch() error {
 			a.emitTokenExpired("plex", "watch_sync", "", userID, errMsg)
 		},
 		Watchlist: func(ctx context.Context, userID int64) ([]core.RatingKey, error) {
-			return watchlist.ExportKeys(ctx, a.db, userID)
+			return watchlist.ExportKeys(ctx, a.db, a.state, userID)
 		},
 		// Continue Watching removals read from a viewer's Plex account also
 		// apply to the Discover rows' own removal list, as the Plex front

@@ -394,7 +394,7 @@ func (c *Catalog) RefreshSchedule(ctx context.Context, show core.RatingKey) (nex
 		if err != nil {
 			return time.Time{}, err
 		}
-		if !parent.Adult && providerLayout(parent, effective.Order) {
+		if !c.hiddenFrom(ctx, parent) && providerLayout(parent, effective.Order) {
 			if err := c.refreshProviderSchedule(ctx, parent, effective.Order); err != nil {
 				return time.Time{}, err
 			}
@@ -412,7 +412,7 @@ func (c *Catalog) RefreshSchedule(ctx context.Context, show core.RatingKey) (nex
 	if err != nil {
 		return time.Time{}, err
 	}
-	if t.Adult {
+	if c.hiddenFrom(ctx, t) {
 		return time.Time{}, nil
 	}
 	ended := strings.EqualFold(t.Status, "Ended") || strings.EqualFold(t.Status, "Canceled")

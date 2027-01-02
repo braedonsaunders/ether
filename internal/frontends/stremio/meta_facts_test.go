@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/stremiolinks"
 )
 
 type descFacts struct {
@@ -40,7 +41,7 @@ func TestStremioDescriptionPrefixesHeaderAndNamesRatings(t *testing.T) {
 }
 
 func TestStremioTrailers(t *testing.T) {
-	trailers, streams := stremioTrailers([]frontend.Extra{
+	trailers, streams := stremiolinks.Trailers([]frontend.Extra{
 		{Title: "Official Trailer", Kind: "trailer", Source: "YouTube", SourceID: "abc123"},
 		{Title: "Teaser", Kind: "teaser", Source: "YouTube", SourceID: "def456"},
 		{Title: "Featurette", Kind: "featurette", Source: "YouTube", SourceID: "ghi789"},

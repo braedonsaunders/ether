@@ -16,10 +16,13 @@ type Event struct {
 	BudgetExhausted bool // held back locally by Ether's budget or rate-limit pause
 	SpeculativeHeld bool // held back by the warm-up or viewer detail share
 	RateLimited     bool // remote indexer answered HTTP 429 or quota error to a sent request
-	Results         int
-	Duration        time.Duration
-	AverageAge      time.Duration
-	At              time.Time
+	// PausedUntil ends a pause the indexer asked for with "slow down". It is
+	// zero when a refusal comes from a used up allowance.
+	PausedUntil time.Time
+	Results     int
+	Duration    time.Duration
+	AverageAge  time.Duration
+	At          time.Time
 }
 type eventBus struct {
 	mu   sync.RWMutex

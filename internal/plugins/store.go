@@ -1,6 +1,7 @@
 package plugins
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -20,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/textclip"
 )
@@ -146,16 +148,28 @@ const (
 // Grants is what the owner has granted one plugin on top of its manifest
 // permissions. Revoked lists permission keys the owner has taken back
 // ("network", "catalog", "viewers.identity", "viewers.watch_history",
-// "viewers.write_watch_state", "collections", "folders", "secrets",
+// "viewers.write_watch_state", "collections", "folders", "livetv", "secrets",
 // "events").
 type Grants struct {
-	Viewers       []int64  `json:"viewers,omitempty"`
-	Folders       []string `json:"folders,omitempty"`
-	LocalHosts    []string `json:"localHosts,omitempty"`
-	OperatorHosts []string `json:"operatorHosts,omitempty"`
-	Revoked       []string `json:"revoked,omitempty"`
-	LAN           bool     `json:"lan,omitempty"`
+	Viewers            []int64  `json:"viewers,omitempty"`
+	Folders            []string `json:"folders,omitempty"`
+	LiveTVSources      []string `json:"livetvSources,omitempty"`
+	LiveTVIncludeAdult *bool    `json:"livetvIncludeAdult,omitempty"`
+	LocalHosts         []string `json:"localHosts,omitempty"`
+	OperatorHosts      []string `json:"operatorHosts,omitempty"`
+	Revoked            []string `json:"revoked,omitempty"`
+	LAN                bool     `json:"lan,omitempty"`
+	// CopyReleases is the owner's answer on copying another source plugin's
+	// files: CopyReleasesAllowed, CopyReleasesDeclined, CopyReleasesWanted
+	// while the question is open, or empty before the plugin ever tried.
+	CopyReleases string `json:"copyReleases,omitempty"`
 }
+
+const (
+	CopyReleasesWanted   = "wanted"
+	CopyReleasesAllowed  = "allowed"
+	CopyReleasesDeclined = "declined"
+)
 
 // keepOmitted preserves owner choices when a reinstall supplies only some grants.
 func (g *Grants) keepOmitted(old Grants) {
@@ -165,6 +179,12 @@ func (g *Grants) keepOmitted(old Grants) {
 	if g.Folders == nil {
 		g.Folders = old.Folders
 	}
+	if g.LiveTVSources == nil {
+		g.LiveTVSources = old.LiveTVSources
+	}
+	if g.LiveTVIncludeAdult == nil {
+		g.LiveTVIncludeAdult = old.LiveTVIncludeAdult
+	}
 	if g.LocalHosts == nil {
 		g.LocalHosts = old.LocalHosts
 	}
@@ -173,6 +193,9 @@ func (g *Grants) keepOmitted(old Grants) {
 	}
 	if g.Revoked == nil {
 		g.Revoked = old.Revoked
+	}
+	if g.CopyReleases == "" {
+		g.CopyReleases = old.CopyReleases
 	}
 	g.LAN = g.LAN || old.LAN
 }
@@ -193,6 +216,23 @@ func (g Grants) viewerGranted(id int64) bool {
 		}
 	}
 	return false
+}
+
+func (g Grants) liveTVSourceGranted(id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false
+	}
+	for _, s := range g.LiveTVSources {
+		if strings.TrimSpace(s) == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (g Grants) liveTVIncludeAdult() bool {
+	return g.LiveTVIncludeAdult != nil && *g.LiveTVIncludeAdult
 }
 
 // Record is one installed plugin as stored.
@@ -725,6 +765,34 @@ func readGrants(ctx context.Context, db rowQueryer, plugin string) (Grants, erro
 }
 
 // saveGrants commits a folder change and its private outbox entry together.
+// askToCopyReleases records that the plugin tried to copy a release before the
+// owner answered, so the console asks, and reports whether it opened the
+// question now. An answer already given stays.
+func (s *storage) askToCopyReleases(ctx context.Context, plugin string) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if err := store.LockKey(ctx, store.DialectOf(s.db), tx, "plugins.grants:"+plugin); err != nil {
+		return false, err
+	}
+	g, err := readGrants(ctx, tx, plugin)
+	if err != nil || g.CopyReleases != "" {
+		return false, err
+	}
+	g.CopyReleases = CopyReleasesWanted
+	raw, err := json.Marshal(g)
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO plugins_grants(plugin,grants) VALUES(?,?) ON CONFLICT(plugin) DO UPDATE SET grants=excluded.grants`, plugin, string(raw)); err != nil {
+		return false, err
+	}
+	err = tx.Commit()
+	return err == nil, err
+}
+
 func (s *storage) saveGrants(ctx context.Context, r Record, g *Grants, previous Manifest, preserve bool, install func(*sql.Tx) error) (int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -741,10 +809,23 @@ func (s *storage) saveGrants(ctx context.Context, r Record, g *Grants, previous 
 			return 0, err
 		}
 		if preserve {
+			// The copy line this update's review added is an answer of its own.
+			accepted := g.CopyReleases
 			*g = old
+			if accepted != "" {
+				g.CopyReleases = accepted
+			}
 		} else {
 			g.keepOmitted(old)
 		}
+	}
+	// Outside an install, a client that leaves the answer out changes nothing.
+	if install == nil && g.CopyReleases == "" {
+		old, err := readGrants(ctx, tx, r.ID)
+		if err != nil {
+			return 0, err
+		}
+		g.CopyReleases = old.CopyReleases
 	}
 	raw, err := json.Marshal(g)
 	if err != nil {
@@ -1314,21 +1395,8 @@ func (s *storage) kvList(ctx context.Context, plugin, prefix string) ([]string, 
 	// The prefix is matched in the query, before the limit, so a plugin
 	// with many keys still sees every key under the prefix it asks for
 	// (up to kvListLimit; the per-plugin KV quota bounds the total).
-	rows, err := s.db.QueryContext(ctx, `SELECT kkey FROM plugins_kv WHERE plugin=? AND substr(kkey, 1, length(?))=? ORDER BY kkey LIMIT ?`,
-		plugin, prefix, prefix, kvListLimit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var k string
-		if err := rows.Scan(&k); err != nil {
-			return nil, err
-		}
-		out = append(out, k)
-	}
-	return out, rows.Err()
+	return rowset.Values[string](s.db.QueryContext(ctx, `SELECT kkey FROM plugins_kv WHERE plugin=? AND substr(kkey, 1, length(?))=? ORDER BY kkey LIMIT ?`,
+		plugin, prefix, prefix, kvListLimit))
 }
 
 // --- Health ---
@@ -1479,20 +1547,7 @@ func (s *storage) pruneJournalWithLimits(ctx context.Context, maxEntries int, ma
 }
 
 func (s *storage) journalPlugins(ctx context.Context) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT plugin FROM plugins_journal`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
+	return rowset.Values[string](s.db.QueryContext(ctx, `SELECT DISTINCT plugin FROM plugins_journal`))
 }
 
 // liveJournalCutoff scans pluginID's newest live entries (at most maxEntries+1
@@ -1914,6 +1969,11 @@ func (s *storage) purge(ctx context.Context, plugin string) error {
 			return err
 		}
 	}
+	// Committed with the removal, so that a stopped clean-up starts again.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO plugins_kv(plugin,kkey,value,size) VALUES(?,?,?,?) ON CONFLICT(plugin,kkey) DO NOTHING`,
+		uninstallOwner, plugin, []byte("1"), 1); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
@@ -1939,4 +1999,14 @@ func (s *storage) files(ctx context.Context, plugin, version string) (map[string
 		out[path] = b
 	}
 	return out, rows.Err()
+}
+
+// A cold settings cache must read on the catalogue transaction's connection.
+func (m *Manager) MatchesLibrarySetting(ctx context.Context, q rowQueryer, id string, rule KeptSetting) (bool, error) {
+	if cache := m.store.currentSettings(); cache != nil {
+		row, err := cmp.Or(cache.docs[id], emptySettingsDocument()).decode()
+		return row.Settings[rule.Setting] == rule.Value, err
+	}
+	row, err := readSettingsRow(ctx, q, id)
+	return row.Settings[rule.Setting] == rule.Value, err
 }

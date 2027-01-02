@@ -44,6 +44,7 @@ func TestJellyfinSeriesEntryConformance(t *testing.T) {
 	upcoming := frontend.Title{Key: core.EpisodeKey(42, 1, 3), Type: "episode", Title: "Episode 3", ShowKey: show.Key, ParentKey: season.Key, Season: 1, Episode: 3, Released: time.Now().AddDate(0, 0, 3)}
 	similar := frontend.Title{Key: core.ShowKey(43), Type: "show", Title: "Related series"}
 	page := frontend.Page{Items: []frontend.Title{show}, Total: 1}
+	noFile := false // the host says so of everything that isn't one
 	added := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 	exp := &seriesEntryExperience{latest: frontend.LatestItem{Title: show, AddedAt: &added}}
 	exp.Experience = frontendtest.Experience{
@@ -59,9 +60,9 @@ func TestJellyfinSeriesEntryConformance(t *testing.T) {
 		ItemFunc: func(_ context.Context, req frontend.ItemRequest) (frontend.ItemDetail, error) {
 			switch req.Key {
 			case show.Key:
-				return frontend.ItemDetail{Title: show}, nil
+				return frontend.ItemDetail{Title: show, CanPlay: &noFile}, nil
 			case season.Key:
-				return frontend.ItemDetail{Title: season}, nil
+				return frontend.ItemDetail{Title: season, CanPlay: &noFile}, nil
 			case episode.Key:
 				return frontend.ItemDetail{Title: episode}, nil
 			default:
@@ -179,6 +180,13 @@ func TestJellyfinSeriesEntryConformance(t *testing.T) {
 			var detail map[string]any
 			get(t, "/Items/"+id, &detail)
 			checkItem(t, detail, showID, "Series", viewID, entry.artwork)
+			var seasonDetail map[string]any
+			get(t, "/Items/"+seasonID, &seasonDetail)
+			// The app's own test for a Play button. A page without one has nothing to
+			// stand on, and pressing Down there closed the app.
+			if count, _ := detail["ChildCount"].(float64); detail["PlayAccess"] != "Full" || detail["IsPlaceHolder"] == true || count < 1 || seasonDetail["PlayAccess"] != "Full" {
+				t.Fatalf("the series can't be played: PlayAccess %v, ChildCount %v; its season: %v", detail["PlayAccess"], detail["ChildCount"], seasonDetail["PlayAccess"])
+			}
 			detail["ParentPrimaryImageTag"], detail["ParentPrimaryImageItemId"] = nil, nil
 			if libraryDetail == nil {
 				libraryDetail = detail

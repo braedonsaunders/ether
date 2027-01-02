@@ -107,7 +107,7 @@ func (d *directClients) init() {
 func dropHeadersAcrossOrigins(req *http.Request, via []*http.Request) error {
 	p, _ := req.Context().Value(directKey{}).(Payload)
 	if p.MediaLink && invalidMediaLink(req.URL) {
-		return core.ErrSourceUnavailable
+		return core.SourceUnavailable("the add-on redirected to an unsafe link")
 	}
 	if p.OnDemand && p.Link != "" {
 		if link, err := url.Parse(p.Link); err == nil && strings.EqualFold(req.URL.Host, link.Host) && req.URL.Path == link.Path {
@@ -307,8 +307,10 @@ func (s *Service) directPayload(ctx context.Context, rel core.Release, mediaLink
 		}
 		// A host may return a larger prefix than the single byte requested.
 		// It must still start at zero and describe a consistent interval.
+		// A longer Content-Length than that interval is the host's mistake
+		// (the body is not read here); a shorter one is a cut answer.
 		if resp.StatusCode != http.StatusPartialContent || text || size <= 0 || short ||
-			!validRange || r.first != 0 || r.last >= size || (resp.ContentLength > 0 && resp.ContentLength-1 != r.last) {
+			!validRange || r.first != 0 || r.last >= size || (resp.ContentLength > 0 && resp.ContentLength-1 < r.last) {
 			if pending {
 				resp.Body.Close()
 				return nil, fmt.Errorf("debrid: stream from %s: %w", link.Host, core.ErrPreparing)
@@ -360,7 +362,7 @@ func (s *Service) refreshAddonStream(ctx context.Context, p Payload, force bool)
 			return p, err
 		}
 	} else if !force && p.Link == p.URL {
-		return p, core.ErrSourceUnavailable
+		return p, core.SourceUnavailable("the add-on's link could not be renewed")
 	}
 	return s.probeAddonStream(ctx, p, rel)
 }
@@ -496,7 +498,7 @@ func (s *Service) directRequest(hc *http.Client, req *http.Request, p Payload) (
 			}
 		}
 		if s.opts.AcquireStreamProvider == nil {
-			return nil, core.ErrSourceUnavailable
+			return nil, core.SourceUnavailable("the plugin's stream service is not running")
 		}
 		ctx, cancel := context.WithCancel(req.Context())
 		req = req.WithContext(core.WithProviderLeaseCancel(ctx, cancel))
@@ -512,7 +514,7 @@ func (s *Service) directRequest(hc *http.Client, req *http.Request, p Payload) (
 		release()
 		return nil, err
 	}
-	resp.Body = &providerBody{ReadCloser: resp.Body, release: release}
+	resp.Body = &providerBody{ReadCloser: core.ProviderBody(req.Context(), resp.Body), release: release}
 	return resp, nil
 }
 

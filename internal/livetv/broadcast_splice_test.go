@@ -3,6 +3,7 @@ package livetv
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -33,8 +34,8 @@ func (d *rateLiveDecoder) Next(ctx context.Context) (transcode.RawFrame, error) 
 	return frame, err
 }
 
-func (d *rateLiveDecoder) RetrySlowLiveVideo() (bool, bool) {
-	return d.requestCPU != nil && d.requestCPU(), false
+func (d *rateLiveDecoder) RetrySlowLiveVideo() bool {
+	return d.requestCPU != nil && d.requestCPU()
 }
 
 func TestSteadyBroadcastKeepsCadenceThroughOneSlowHardwareSwap(t *testing.T) {
@@ -233,6 +234,85 @@ func TestLiveChangeStormFailsOver(t *testing.T) {
 	secondStorm := healed.noteChange(oldPump)
 	if firstStorm || secondStorm || before != p.ladder.state("healed").changes {
 		t.Fatal("duplicate change signature counted as a storm")
+	}
+}
+
+type awayLiveDecoder struct {
+	life  context.Context
+	away  time.Duration
+	sound bool // it goes on with the last picture
+}
+
+func (d awayLiveDecoder) Next(ctx context.Context) (transcode.RawFrame, error) {
+	if d.sound {
+		return transcode.RawFrame{SourcePTSValid: true}, nil
+	}
+	select {
+	case <-ctx.Done():
+		return transcode.RawFrame{}, ctx.Err()
+	case <-d.life.Done():
+		return transcode.RawFrame{}, d.life.Err()
+	}
+}
+
+func (d awayLiveDecoder) Close() error               { return nil }
+func (d awayLiveDecoder) PictureAway() time.Duration { return d.away }
+
+// A source that sends only sound is left when the channel has another. One that
+// is alone is waited for, and no other decoder is opened on it.
+func TestAPictureThatIsAwayLeavesForAnotherSource(t *testing.T) {
+	alone := []StreamSource{{ID: "one", URL: "http://one.invalid/a.ts", Enabled: true}}
+	two := append(slices.Clone(alone), StreamSource{ID: "two", URL: "http://two.invalid/a.ts", Enabled: true})
+	for _, tc := range []struct {
+		name    string
+		sources []StreamSource
+		away    time.Duration
+		left    bool  // another was left for it for the same reason
+		aired   int64 // its own pictures
+		leaves  bool
+	}{
+		{"another source", two, 6 * time.Second, false, 0, true},
+		{"another source, too early", two, 4 * time.Second, false, 0, false},
+		{"alone", alone, time.Minute, false, 0, false},
+		{"the other has sent little itself", two, 59 * time.Second, true, 59 * 25, false},
+		{"the other has sent none for a minute", two, time.Minute, true, 0, true},
+		{"the other has sent a minute itself", two, 6 * time.Second, true, 60 * 25, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testService(t, Options{})
+			p := &providerBroadcastPlanner{ladder: newSteadyLadder(), s: s, channel: Channel{ID: "c", Kind: "iptv", StreamSources: tc.sources}, leftAway: tc.left}
+			with := &providerBroadcastDecoder{decoder: awayLiveDecoder{t.Context(), tc.away, true}, planner: p, sourceID: "one", life: t.Context(), frame: 40 * time.Millisecond, ready: func() {},
+				reopen: func() (transcode.Decoder, error) { return nil, errors.New("no") }}
+			defer with.Close()
+			with.aired.Store(tc.aired)
+			if _, err := with.Next(t.Context()); errors.Is(err, errPictureAway) != tc.leaves || !tc.leaves && err != nil {
+				t.Fatalf("while the sound goes on: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+			defer cancel()
+			if tc.leaves {
+				ctx = t.Context()
+			}
+			d := &providerBroadcastDecoder{decoder: awayLiveDecoder{t.Context(), tc.away, false}, planner: p, sourceID: "one", life: t.Context(), frame: 40 * time.Millisecond, ready: func() {},
+				reopen: func() (transcode.Decoder, error) {
+					t.Error("another decoder was opened on the same source")
+					return nil, errors.New("no")
+				}}
+			defer d.Close()
+			d.aired.Store(tc.aired)
+			_, err := d.Next(ctx)
+			if errors.Is(err, errPictureAway) != tc.leaves || !tc.leaves && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+			if !tc.leaves {
+				return
+			}
+			p.firstAired, p.attempt = true, &steadyAttempt{src: tc.sources[0], link: &steadyLink{ss: &session{}}, decoder: d}
+			p.failed(err)
+			if !p.leftAway || p.ladder.next != "two" || !p.ladder.state("one").parked.IsZero() {
+				t.Fatalf("goes to %q, the first rests until %v", p.ladder.next, p.ladder.state("one").parked)
+			}
+		})
 	}
 }
 

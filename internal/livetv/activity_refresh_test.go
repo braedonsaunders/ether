@@ -41,7 +41,7 @@ func TestActivityRefreshAndPublication(t *testing.T) {
 	wait := ownerEditLeaseWait
 	ownerEditLeaseWait = 0
 	t.Cleanup(func() { ownerEditLeaseWait = wait })
-	release, err := s.acquireRefresh(ctx, src.ID)
+	lease, err := s.acquireRefresh(ctx, src.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestActivityRefreshAndPublication(t *testing.T) {
 	if _, err := s.ImportSource(ctx, src); !errors.Is(err, core.ErrNotAvailable) || hits.Load() != base {
 		t.Fatalf("owner edit overlapped refresh: %v", err)
 	}
-	release()
+	lease.release()
 	if due := s.refreshSources(ctx, true); len(due) != 1 || hits.Load() != base+1 {
 		t.Fatal("activity did not refresh")
 	}

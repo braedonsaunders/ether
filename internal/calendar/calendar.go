@@ -949,7 +949,7 @@ func (s *Service) keptMovies(ctx context.Context, films map[core.RatingKey]*inte
 	for _, e := range got {
 		in, at := *films[e.Title.Key], dates[e.Title.Key]
 		in.kept = true
-		en, ok := s.entry(core.WithDetailCollectionPolicy(ctx), e, &in, scope, q, now)
+		en, ok := s.entry(core.WithUnreleased(ctx), e, &in, scope, q, now)
 		if !ok {
 			continue
 		}

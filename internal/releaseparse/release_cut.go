@@ -88,6 +88,9 @@ func otherCut(words []string) string {
 	return ""
 }
 
+// reGroupDC is the release group DC, which the parser takes for a cut.
+var reGroupDC = regexp.MustCompile(`(?i)-DC(\.\w{2,4})?$`)
+
 var rePassedOver = regexp.MustCompile(`^(?:edition|cut|version|anniversary|collection|4k|uhd|dc|\d+(?:st|nd|rd|th))$`)
 
 // onlyEditions reports whether a tag has nothing but editions that are known, as in
@@ -105,7 +108,7 @@ func onlyEditions(words string) bool {
 // without the episode's own, and what its title has more than the name of t ("The
 // Signal Extended (1999)").
 func besideTitles(name string, t *core.Title) string {
-	info, tail := parseWithTail(name)
+	info, tail := parseWithTail(reGroupDC.ReplaceAllString(name, "$1"))
 	rest := paddedWords(tail)
 	names := []string{t.Title, t.OriginalTitle, t.EnglishTitle}
 	if t.Type == core.TypeEpisode {

@@ -15,6 +15,7 @@ func init() {
 
 const (
 	AvailabilityPolicyVersion = 2
+	AvailabilityStampsVersion = 3 // the copies' stamps of 0.4.1 are carried over
 	AvailabilityPolicyPrefix  = "gate-v4:"
 )
 

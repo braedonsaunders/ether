@@ -14,6 +14,7 @@ const androidAdmissionIndexWait = 1500 * time.Millisecond
 // generation. It performs no provider or database reads and does not restart
 // indexing. Slow/unsupported indexes retain the ordinary unindexed fallback.
 func (m *Manager) snapshotForAdmission(ctx context.Context, s *session, caps core.ClientCaps, started time.Time, prepareBudget time.Duration) (*core.PlaySession, core.SourceRetirement, error) {
+	core.NoteCopyOpened(ctx)
 	// Adapters that select delivery after admission can request a bounded join.
 	if caps.AwaitAdmissionIndex {
 		if g := s.current(); g != nil {

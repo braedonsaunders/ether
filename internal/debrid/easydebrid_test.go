@@ -106,7 +106,7 @@ func TestEasyDebridProviderContract(t *testing.T) {
 	}
 	p, err := DecodePayload(raw)
 	if err != nil || p.Path != "Feature/Movie.mkv" || p.TorrentID != "" || p.URL != "https://cdn.example/feature?n=1" ||
-		p.Kind != config.DebridEasyDebrid || directKind(p) {
+		p.Kind != config.DebridEasyDebrid || svc.directKind(p) {
 		t.Fatalf("acquired payload: %+v %v", p, err)
 	}
 	refreshed, err := svc.Refresh(ctx, p, true)

@@ -38,7 +38,7 @@ func splitDowngrades(cands []candidate, reference int) (primary, downgrades []ca
 	for _, c := range cands {
 		// A low-resolution copy that may have the wanted audio still
 		// precedes copies whose language evidence puts them in fallback.
-		if drasticDowngrade(c, reference) && (!hasAudioFallbacks || c.audioEvidence < core.AudioUnknown) {
+		if drasticDowngrade(c, reference) && !c.nextInLine && (!hasAudioFallbacks || c.audioEvidence < core.AudioUnknown) {
 			downgrades = append(downgrades, c)
 		} else {
 			primary = append(primary, c)

@@ -146,7 +146,7 @@ func TestManualProbeContactsServiceWithLocalCapAndPause(t *testing.T) {
 	cfg.DailyLimit = 1
 	clock := &fakeClock{t: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)}
 	requests := 0
-	rejected := false
+	var rejection string
 	opts := Options{
 		testDB: db,
 		Now:    clock.now,
@@ -155,8 +155,8 @@ func TestManualProbeContactsServiceWithLocalCapAndPause(t *testing.T) {
 			body := "<caps/>"
 			if req.URL.Query().Get("t") == "search" {
 				body = "<rss><channel/></rss>"
-				if rejected {
-					body = `<error code="500" description="API limit reached"/>`
+				if rejection != "" {
+					body = rejection
 				}
 			}
 			return &http.Response{StatusCode: http.StatusOK, Request: req, Body: io.NopCloser(strings.NewReader(body))}, nil
@@ -177,8 +177,12 @@ func TestManualProbeContactsServiceWithLocalCapAndPause(t *testing.T) {
 	if r, err := c.Remaining(ctx); err != nil || r.HitsUsed != 3 || r.HitsRemaining != 0 {
 		t.Fatalf("budget after the manual check: %+v, %v", r, err)
 	}
-	rejected = true
-	if err := TestWithOptions(ctx, cfg, opts); err == nil || !strings.Contains(err.Error(), "daily API limit") || requests != 4 {
-		t.Fatalf("service refusal after %d requests: %v", requests, err)
+	for _, tc := range []struct{ code, limit string }{{"500", "API"}, {"501", "download"}} {
+		rejection = `<error code="` + tc.code + `" description="limit reached"/>`
+		before := requests
+		err := TestWithOptions(ctx, cfg, opts)
+		if err == nil || !strings.Contains(err.Error(), "its "+tc.limit+" limit was reached") || requests != before+2 {
+			t.Errorf("service refusal %s after %d requests: %v", tc.code, requests-before, err)
+		}
 	}
 }

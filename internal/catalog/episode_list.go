@@ -30,7 +30,7 @@ func (c *Catalog) StoredEpisodeList(ctx context.Context, show core.RatingKey) (c
 	if err != nil {
 		return core.EpisodeList{}, err
 	}
-	if t.Adult {
+	if c.hiddenFrom(ctx, t) {
 		return core.EpisodeList{}, core.ErrNotFound
 	}
 	effective, err := c.effectiveEpisodeOrder(ctx, t)
@@ -60,7 +60,7 @@ func (c *Catalog) LoadSeasons(ctx context.Context, show core.RatingKey, seasons 
 	if err != nil {
 		return 0, err
 	}
-	if t.Adult {
+	if c.hiddenFrom(ctx, t) {
 		return 0, core.ErrNotFound
 	}
 	effective, err := c.effectiveEpisodeOrder(ctx, t)
@@ -255,11 +255,17 @@ func (c *Catalog) episodeListQuery(show *core.Title, order core.EpisodeOrder) (s
 	if order.Source == core.MetadataManual {
 		provider, handDate = "'manual'", "e.air_date"
 	}
-	member, last := "", []any(nil)
+	listed, last := "", []any(nil)
 	if !providerLayout(show, order) {
 		order = core.EpisodeOrder{} // the catalogue's own names and numbers
 		// As on the title page: not what a withdrawn season left behind.
-		member, last = " AND "+c.canonicalEpisodeMembership("t", "?"), []any{show.Key}
+		listed, last = " AND "+c.listedSeason("t"), []any{show.Key}
+	}
+	// A hidden show gets this far only for somebody bringing it in to keep,
+	// whom StoredEpisodeList lets through.
+	shown := " AND t.adult=0"
+	if show.Adult {
+		shown = ""
 	}
 	date, _ := c.episodeDateSQL(provider, handDate, "e.uses_layout=0")
 	return scope + `SELECT e.key,e.season,e.episode,COALESCE(own.absolute,0),
@@ -272,7 +278,7 @@ func (c *Catalog) episodeListQuery(show *core.Title, order core.EpisodeOrder) (s
  LEFT JOIN catalog_episode_release r ON r.key=t.key
  LEFT JOIN catalog_order_episodes own ON own.show_key=e.show_key AND own.provider=? AND own.order_kind=?
   AND own.season=e.season AND own.episode=e.episode AND own.episode_key=e.key
- WHERE t.key=e.key AND t.adult=0` + member + ` ORDER BY e.season,e.episode,e.key`, slices.Concat(args, []any{order.Source, order.Kind}, last)
+ WHERE t.key=e.key` + shown + listed + ` ORDER BY e.season,e.episode,e.key`, slices.Concat(args, []any{order.Source, order.Kind}, last)
 }
 
 func (c *Catalog) listEpisodes(ctx context.Context, db identityQueryDB, show *core.Title, out *core.EpisodeList) error {

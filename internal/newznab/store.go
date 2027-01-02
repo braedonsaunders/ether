@@ -36,6 +36,9 @@ CREATE INDEX newznab_budget_leases_expiry ON newznab_budget_leases(expires_at);
 ALTER TABLE newznab_budget ADD COLUMN pending_hits INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE newznab_budget ADD COLUMN pending_grabs INTEGER NOT NULL DEFAULT 0;
 `)
+	// stored_at says when a cached answer was stored, so its age is
+	// never guessed from the lifetime a later reader would choose.
+	store.Register("newznab", 19, `ALTER TABLE newznab_cache ADD COLUMN stored_at INTEGER NOT NULL DEFAULT 0;`)
 	store.Register("newznab", 9, `CREATE INDEX newznab_cache_by_indexer_expiry ON newznab_cache(indexer_id,expires_at);`)
 	store.Register("newznab", 8, `ALTER TABLE newznab_budget ADD COLUMN feed_hits INTEGER NOT NULL DEFAULT 0;`)
 	store.Register("newznab", 7, `
@@ -87,12 +90,14 @@ var ErrMissingDefinition = fmt.Errorf("indexer definition is not installed: %w",
 type Remaining = core.IndexerStatus
 
 // indexerHealth is the current availability shown in source diagnostics.
-func indexerHealth(enabled, missingDefinition bool, pausedUntil, retryAt, now int64) string {
+func indexerHealth(enabled, missingDefinition bool, refused string, pausedUntil, retryAt, now int64) string {
 	switch {
 	case !enabled:
 		return "disabled"
 	case missingDefinition:
 		return "missing_definition"
+	case refused != "":
+		return refused
 	case pausedUntil > now:
 		return "paused"
 	case retryAt > now:
@@ -106,7 +111,7 @@ func indexerHealth(enabled, missingDefinition bool, pausedUntil, retryAt, now in
 func (c *Client) Health(ctx context.Context) string {
 	now := c.now()
 	retryAt, _ := c.rateLimitUntil(ctx)
-	return indexerHealth(c.Config().Enabled, c.missingDefinition(), c.br.pausedUntil(now), deadlineSeconds(retryAt), now.Unix())
+	return indexerHealth(c.Config().Enabled, c.missingDefinition(), c.refusedHealth(ctx), c.br.pausedUntil(now), deadlineSeconds(retryAt), now.Unix())
 }
 
 func (c *Client) missingDefinition() bool {
@@ -308,6 +313,9 @@ func (c *Client) budgetLimits(ctx context.Context, kind string) (limit, totalLim
 	if err := c.speculativeRoom(ctx, kind); err != nil {
 		return 0, 0, background, err
 	}
+	if err := c.backgroundRoom(ctx, kind); err != nil {
+		return 0, 0, background, err
+	}
 	if background && (!cfg.UnlimitedDailyLimit || keepGrabFor(ctx, kind) != nil) {
 		// Leave room for foreground work in the owner's combined cap.
 		// A service's search limit cannot ration its download allowance.
@@ -409,7 +417,7 @@ func (c *Client) keepShareRefusal(ctx context.Context, kind string, snap budgetS
 // one bounds it too. The unlimited setting lifts the combined and the assumed
 // limit; a download limit that is known still halves. Without a known one Keep
 // may download the indexer's KeepDailyGrabs, whole: a service with no limit in
-// writing often has one for fair use.
+// writing often has one for fair use. Its searches end at maxDailyKeepHits in any case.
 //
 // Keep stays inside the part of the day open to background work as well. With
 // a small limit that can close the day before its half is used: at a limit of
@@ -431,11 +439,14 @@ func keepHalf(cfg config.Indexer, b budgetSnapshot, kind string) (used, half int
 		case cfg.UnlimitedDailyLimit && kind == "grab":
 			return used, cmp.Or(cfg.KeepDailyGrabs, config.DefaultKeepDailyGrabs), true
 		case cfg.UnlimitedDailyLimit:
-			return used, 0, false
+			return used, maxDailyKeepHits, true
 		}
 		daily = config.AssumedDailyLimit
 	}
-	return used, daily / 2, true
+	if half = daily / 2; kind == "hit" {
+		half = min(half, maxDailyKeepHits)
+	}
+	return used, half, true
 }
 
 // PendingHit lets a backend with its own site delay release a provisional
@@ -498,8 +509,8 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 	}
 	backgroundCategoryHit := kind == "hit" && caller.Value(backgroundCategoryHitKey{}) == c &&
 		!core.ExplicitCachedIndexerSearch(caller)
-	nextEpisodeGrab := kind == "grab" && core.NextEpisodeDownload(caller)
-	if core.WarmingUsesKnownSources(caller) && !backgroundCategoryHit && !nextEpisodeGrab {
+	preparationGrab := kind == "grab" && core.PreparationDownload(caller)
+	if core.WarmingUsesKnownSources(caller) && !backgroundCategoryHit && !preparationGrab {
 		return nil, core.ErrForegroundOnly
 	}
 	keepGrab := keepGrabFor(ctx, kind)
@@ -510,6 +521,9 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 		} else if blocked := c.cooldownError(until); blocked != nil {
 			c.reportThrottleImpact(ctx, until)
 			return nil, blocked
+		}
+		if err := c.accountRest(ctx, true); err != nil {
+			return nil, err
 		}
 	}
 	cfg := c.Config()
@@ -548,8 +562,8 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 		return fmt.Errorf("indexer %q %s budget: %w: %w", name, kind, errLocalBudget, core.ErrBudgetExhausted)
 	}
 	feedLimit := 0
-	if feed && !cfg.UnlimitedDailyLimit {
-		feedLimit = maxDailyFeedHits
+	if feed {
+		feedLimit = c.dailyFeedLimit()
 	}
 	ceilings := requestCeilings(kind, limit, totalLimit, feedLimit)
 	at := c.now()
@@ -570,7 +584,11 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 						share /= 2 // a quarter, of all Keep has used
 					}
 					if used >= share {
-						return budgetCeiling{metric: ceilings[0].metric, limit: share}, used, true
+						metric := ceilings[0].metric
+						if kind == "hit" {
+							metric = "keep" // no limit of the indexer's
+						}
+						return budgetCeiling{metric: metric, limit: share}, used, true
 					}
 				}
 			}
@@ -643,8 +661,13 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 		day = at.UTC().Format("2006-01-02")
 	}
 	if err != nil {
-		if !background && refusedBound.limit > 0 && errors.Is(err, core.ErrBudgetExhausted) {
-			c.emitBudgetExhausted(day, refusedBound.metric, refusedUsed, refusedBound.limit)
+		if refusedBound.limit > 0 && errors.Is(err, core.ErrBudgetExhausted) {
+			switch {
+			case refusedBound.metric == "feed" || refusedBound.metric == "keep":
+				c.noteBackgroundEnd(day, refusedBound.metric, refusedUsed, refusedBound.limit)
+			case !background:
+				c.emitBudgetExhausted(day, refusedBound.metric, refusedUsed, refusedBound.limit)
+			}
 		}
 		return nil, err
 	}
@@ -830,9 +853,10 @@ func (c *Client) searchExhausted(ctx context.Context) (time.Time, bool) {
 // --- result cache ---
 
 type memCacheEntry struct {
-	results []core.Release
-	private []string
-	expires time.Time
+	results  []core.Release
+	private  []string
+	expires  time.Time
+	storedAt time.Time
 }
 
 func (c *Client) ttl() time.Duration {
@@ -852,7 +876,7 @@ func (c *Client) cacheGet(ctx context.Context, key string) ([]core.Release, bool
 		c.cacheMu.RLock()
 		defer c.cacheMu.RUnlock()
 		e, ok := c.memCache[key]
-		if !ok || now.After(e.expires) || len(e.results) == 0 && (core.KeepWork(ctx) || c.emptyTooOldForPlay(ctx, e.expires)) {
+		if !ok || now.After(e.expires) || len(e.results) == 0 && (core.KeepWork(ctx) || c.emptyTooOldForPlay(ctx, e.storedAt)) {
 			return nil, false
 		}
 		core.NotePrivateHashes(ctx, e.private)
@@ -860,7 +884,7 @@ func (c *Client) cacheGet(ctx context.Context, key string) ([]core.Release, bool
 	}
 	if job := c.cacheWriter.lookup(key, now); job != nil {
 		// A pending empty playback answer also supersedes older rows on disk.
-		if len(job.results) == 0 && (core.KeepWork(ctx) || c.emptyTooOldForPlay(ctx, job.expires)) {
+		if len(job.results) == 0 && (core.KeepWork(ctx) || c.emptyTooOldForPlay(ctx, job.storedAt)) {
 			return nil, false
 		}
 		if rels, ok := c.readSearchWrite(ctx, job); ok {
@@ -868,14 +892,18 @@ func (c *Client) cacheGet(ctx context.Context, key string) ([]core.Release, bool
 		}
 	}
 	var raw string
-	var expires int64
-	err := c.db.QueryRowContext(ctx, `SELECT `+searchCacheResultsSQL+`,expires_at FROM newznab_cache WHERE cache_key=? AND indexer_id=? AND expires_at>=?`,
-		key, c.indexerID(), now.Unix()).Scan(&raw, &expires)
+	var expires, stored int64
+	err := c.db.QueryRowContext(ctx, `SELECT `+searchCacheResultsSQL+`,expires_at,stored_at FROM newznab_cache WHERE cache_key=? AND indexer_id=? AND expires_at>=?`,
+		key, c.indexerID(), now.Unix()).Scan(&raw, &expires, &stored)
 	if err != nil {
 		return nil, false
 	}
+	var storedAt time.Time
+	if stored > 0 {
+		storedAt = time.Unix(stored, 0)
+	}
 	rels, private, ok := c.decodeCachedPrivate(raw)
-	if len(rels) == 0 && (core.KeepWork(ctx) || c.emptyTooOldForPlay(ctx, time.Unix(expires, 0))) {
+	if len(rels) == 0 && (core.KeepWork(ctx) || c.emptyTooOldForPlay(ctx, storedAt)) {
 		return nil, false
 	}
 	if ok {
@@ -902,11 +930,18 @@ const emptySearchCacheTTL = 3 * time.Minute
 // Dated searches have the resolver's own rule for asking again.
 const emptyPlayAge = time.Minute
 
-func (c *Client) emptyTooOldForPlay(ctx context.Context, expires time.Time) bool {
+// emptyTooOldForPlay measures the answer's age from when it was stored.
+// A row stored before stored_at existed has no known age, so an undated
+// Play re-asks instead of trusting a guess from its own lifetime rules:
+// a dated search may have stored it under a far longer lifetime.
+func (c *Client) emptyTooOldForPlay(ctx context.Context, storedAt time.Time) bool {
 	if !core.AttendedPlay(ctx) || !cacheAge(ctx).IsZero() {
 		return false
 	}
-	return c.now().After(expires.Add(emptyPlayAge - min(c.ttl(), emptySearchCacheTTL)))
+	if storedAt.IsZero() {
+		return true
+	}
+	return c.now().Sub(storedAt) > emptyPlayAge
 }
 
 // cachePut stores results with the private hashes ctx's record holds
@@ -925,14 +960,15 @@ func (c *Client) cachePut(ctx context.Context, key string, results []core.Releas
 	if ttl <= 0 {
 		return
 	}
-	exp := c.now().Add(ttl)
+	now := c.now()
+	exp := now.Add(ttl)
 	if c.db == nil {
 		c.cacheMu.Lock()
 		defer c.cacheMu.Unlock()
 		if c.memCache == nil {
 			c.memCache = map[string]memCacheEntry{}
 		}
-		c.memCache[key] = memCacheEntry{results: append([]core.Release(nil), results...), private: private, expires: exp}
+		c.memCache[key] = memCacheEntry{results: append([]core.Release(nil), results...), private: private, expires: exp, storedAt: now}
 		return
 	}
 	if !cacheableSearch(results) {
@@ -940,7 +976,7 @@ func (c *Client) cachePut(ctx context.Context, key string, results []core.Releas
 	}
 	cfg := c.Config()
 	c.cacheWriter.put(&searchCacheWrite{client: c, cfg: cfg, indexer: indexerIDFor(cfg), identity: searchIdentity(cfg),
-		key: key, results: searchCacheSnapshot(results), private: private, keys: c.identityKeys(), expires: exp, elapsedExpiry: time.Now().Add(ttl)})
+		key: key, results: searchCacheSnapshot(results), private: private, keys: c.identityKeys(), expires: exp, storedAt: now, elapsedExpiry: time.Now().Add(ttl)})
 }
 
 // --- caps cache ---

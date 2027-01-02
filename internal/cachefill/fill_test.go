@@ -39,10 +39,14 @@ func (c catalogFake) Children(context.Context, core.RatingKey) ([]core.Title, er
 type resolverFake struct {
 	core.Resolver
 	calls atomic.Int32
+	err   error
 }
 
 func (r *resolverFake) Resolve(_ context.Context, req core.ResolveRequest) (*core.Resolution, error) {
 	r.calls.Add(1)
+	if r.err != nil {
+		return nil, r.err
+	}
 	return &core.Resolution{Release: core.Release{ID: fmt.Sprint(req.Title.Key), Size: 32}, NZB: []byte("payload")}, nil
 }
 
@@ -244,6 +248,20 @@ func TestFailedDurableWritesNeverBecomeReady(t *testing.T) {
 		}
 	}
 }
+
+// A preload may not fetch a source. A title with none saved is named so,
+// not as a source that failed to open.
+func TestPreloadNamesATitleWithNothingSaved(t *testing.T) {
+	m, _, _, res := harness(t)
+	res.err = fmt.Errorf("%w: %w", core.ErrDownloadWaiting, core.ErrForegroundOnly)
+	if err := m.pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Status().FailureSummary; got["unsaved"] != 2 || len(got) != 1 {
+		t.Fatalf("failure summary = %+v", got)
+	}
+}
+
 func TestAllocationAndTitleLimits(t *testing.T) {
 	m, cfg, eng, _ := harness(t)
 	cfg.PreloadBudgetBytes = 16 << 20
@@ -560,5 +578,18 @@ func TestRetriedFillFollowsOwnerPreference(t *testing.T) {
 				t.Fatalf("preference request = %+v", q)
 			}
 		})
+	}
+}
+
+type shelfQuotaCache struct{ Cache }
+
+func (shelfQuotaCache) ReleaseBytes(string) int64      { return 60 }
+func (shelfQuotaCache) KeptBytes(string, ...int) int64 { return 50 }
+
+func TestPreviewDoesNotDisplaceShelfTitle(t *testing.T) {
+	m := &Manager{deps: Deps{Cache: shelfQuotaCache{}}}
+	s := m.shelfSnapshot([]Item{{ReleaseID: "one"}, {ReleaseID: "two"}})
+	if allocated, titles := s.usage(); allocated != 100 || titles != 2 {
+		t.Fatalf("%d bytes for %d titles", allocated, titles)
 	}
 }

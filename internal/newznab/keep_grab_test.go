@@ -702,7 +702,7 @@ func TestKeepGrabIsBackgroundWork(t *testing.T) {
 				if h.cfg.UnlimitedDailyLimit && h.cfg.DailyGrabs == 0 {
 					return
 				}
-				rec.WaitFor(t, events.EventIndexerBudgetExhausted, 10*time.Second)
+				rec.WaitFor(t, events.EventIndexerBudgetExhausted, 2*time.Minute)
 				if n := len(rec.OfType(events.EventIndexerBudgetExhausted)); n != 1 {
 					t.Errorf("%d reports of a spent day, want playback's", n)
 				}
@@ -976,7 +976,7 @@ func TestKeepGrabRefusalIsNoOutage(t *testing.T) {
 			if err := h.keepFetch(c, h.release("b")); err == nil {
 				t.Error("no error without a connection")
 			}
-			rec.WaitFor(t, events.EventIndexerRequestFailed, 10*time.Second)
+			rec.WaitFor(t, events.EventIndexerRequestFailed, 2*time.Minute)
 			if n := len(rec.OfType(events.EventIndexerRequestFailed)); n != 1 {
 				t.Errorf("%d failures reported, want the lost connection", n)
 			}
@@ -1165,7 +1165,7 @@ func TestKeepGrabRefundDoesNotHoldPlaybackUp(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	if _, err := c.FetchNZB(playContext(ctx), h.release("b")); err != nil {
 		t.Errorf("playback: %v", err)

@@ -35,6 +35,7 @@ type episodeCard struct {
 	Still          string  `json:"still,omitempty"`
 	Rating         float64 `json:"rating,omitempty"`
 	Aired          bool    `json:"aired"`
+	OwnFile        bool    `json:"ownFile,omitempty"` // set for episodes not aired yet
 	// Premiere marks a season's first episode; Finale its last mirrored one.
 	Premiere bool `json:"premiere,omitempty"`
 	Finale   bool `json:"finale,omitempty"`
@@ -173,7 +174,11 @@ func (h *Handler) handleCatalogTitleSeason(w http.ResponseWriter, r *http.Reques
 	}
 	out := make([]episodeCard, 0, len(eps))
 	for _, e := range eps {
-		out = append(out, newEpisodeCard(e, now, sizes))
+		c := newEpisodeCard(e, now, sizes)
+		if !c.Aired && h.deps.OwnEpisodeFile != nil {
+			c.OwnFile = h.deps.OwnEpisodeFile(r.Context(), key, e.Season, e.Episode)
+		}
+		out = append(out, c)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"season": season, "episodes": out})
 }

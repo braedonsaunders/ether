@@ -39,7 +39,7 @@ func (a *App) openStartupCache(ctx context.Context, cfg config.Config) (vault.St
 		}
 		a.log.Warn("Could not open the default cache folder", "folder", fallback.Dir, "err", err)
 	}
-	// Playback still needs the release library and other small files.
+	// Playback still needs saved releases and other small files.
 	// Keep them away from the unusable default folder in pass-through mode.
 	fallback.Dir = filepath.Join(a.opts.DataDir, "cache-fallback")
 	fallback.Mode = "off"
@@ -48,6 +48,15 @@ func (a *App) openStartupCache(ctx context.Context, cfg config.Config) (vault.St
 
 func (a *App) tryCacheBackend(ctx context.Context, policy config.Cache, sharedPolicy, passThrough bool) (vault.Store, error) {
 	dir := policy.Dir
+	mediaBudget := policy.BudgetBytes
+	if a.previewDisk != nil {
+		var share int64
+		mediaBudget, share, _ = seekPreviewCacheBudgets(policy, a.cfg.Read().Transcode)
+		if share < a.previewDisk.Budget() {
+			a.previewDisk.SetBudget(share)
+			a.previewDisk.Trim()
+		}
+	}
 	var (
 		cache *segcache.Cache
 		err   error
@@ -72,13 +81,14 @@ func (a *App) tryCacheBackend(ctx context.Context, policy config.Cache, sharedPo
 		}
 	default:
 		if err = segcache.ValidateLocalMount(dir); err == nil {
-			cache, err = segcache.Open(dir, policy.BudgetBytes, a.log)
+			cache, err = segcache.Open(dir, mediaBudget, a.log)
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
 
+	cache.SetDatabaseAvailability(a.dbAvail)
 	a.cache = cache
 	shared := policy.Storage == "shared" && policy.NASShare == ""
 	local, err := vault.Open(ctx, vault.Options{
@@ -94,7 +104,7 @@ func (a *App) tryCacheBackend(ctx context.Context, policy config.Cache, sharedPo
 	})
 	if err != nil {
 		_ = cache.Close()
-		return nil, fmt.Errorf("open release library: %w", err)
+		return nil, fmt.Errorf("open saved releases: %w", err)
 	}
 	disk := a.opts.diskUsage
 	if disk == nil {

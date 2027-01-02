@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -160,33 +161,51 @@ func (f features) decodeAllowed(hw core.HWAccel, v *core.StreamInfo, budget time
 	return allowed
 }
 
+// Field reconstruction needs the software decoder's per-picture parity.
+func needsSoftwareFields(v *core.StreamInfo) bool {
+	return v != nil && v.HEVCFieldSequence
+}
+
 // decodeAdmission also reports when software is selected by source format
 // before attempting hardware, so live playback can report a normal CPU tune.
+//
+// The rule, for films and channels: the card decodes everything a graphics card
+// can, unless its own driver has said that it has no decoder for the format. No
+// earlier failure, no measured speed and no missing check keeps a format off the
+// card. A stream that it can't read leaves it by itself (fallbackDecodeLocked).
 func (f features) decodeAdmission(hw core.HWAccel, v *core.StreamInfo, budget time.Duration, live bool) (allowed, softwareFormat bool) {
 	if v == nil {
 		return live, false
 	}
+	if needsSoftwareFields(v) {
+		return false, live
+	}
 	if f.decode == nil {
-		softwareFormat := live && sourceDecodeKey(hw, v).codec == "mpeg4"
+		softwareFormat := live && !cardFormat(sourceDecodeKey(hw, v).codec)
 		return live && !softwareFormat, softwareFormat
 	}
 	if c, ok := f.decode.(*decodeProbeCache); ok {
 		k := c.key(hw, v)
 		supported, reason := c.requestDecode(k, budget)
-		if supported || !live {
-			return supported, false
+		switch {
+		case supported:
+			return true, false
+		case !cardFormat(k.codec) || driverHasNoDecoder(reason):
+			return false, live
 		}
-		if c.nonblocking {
-			return false, true
-		}
-		detail := strings.TrimPrefix(reason, "stored: ")
-		if reason == unsupportedDecodeReason || k.codec == "mpeg4" || unsupportedHardwareDecode(detail) {
-			return false, true
-		}
-		// An unknown verdict may still negotiate hardware on the real input.
-		return !strings.HasPrefix(detail, decodeFailurePrefix), false
+		return true, false
 	}
 	return f.decode.supports(hw, v), false
+}
+
+// cardFormat reports a video format that ffmpeg can hand to a graphics card at all.
+// MPEG-4 Part 2 is left out: cards take it and then show broken pictures.
+func cardFormat(codec string) bool {
+	switch codec {
+	case "", "h264", "hevc", "h265", "av1", "vp8", "vp9", "vvc", "vc1", "wmv3", "mpeg1video", "mpeg2video", "h263", "mjpeg", "prores":
+		return true
+	}
+	return false
 }
 
 // gpuDecodeRoute returns the API proven by the per-source decode probe. Older
@@ -217,7 +236,9 @@ func (s runSpec) gpuDecodeRoute(v *core.StreamInfo) string {
 type decodeProbeCache struct {
 	mu                   sync.Mutex
 	results              map[decodeKey]bool
+	expiredFailures      map[decodeKey]expiredHardwareFailure // status display only
 	unsupported          map[decodeKey]time.Time
+	refused              map[decodeRefusal]time.Time // by one source, until then
 	pending              map[decodeKey]chan struct{}
 	reasons              map[decodeKey]string
 	logged               map[decodeKey]bool
@@ -242,6 +263,7 @@ type decodeProbeCache struct {
 	nonblocking          bool
 	analysis             func(context.Context) (context.Context, func() bool)
 	observed             map[decodeKey]decodeObservation
+	unfinished           map[decodeKey]decodeProbeFunc // checks to make again
 	skipStored           map[decodeKey]bool
 	queue                []decodeKey
 	running              bool
@@ -299,6 +321,22 @@ func (c *decodeProbeCache) request(k decodeKey, probe decodeProbeFunc, budget ti
 	return c.requestWithLegacy(k, k, probe, budget)
 }
 
+// Keep a working mapping (or a current refusal) until the idle
+// worker has checked the changed OpenCL arguments. Expired refusals
+// are display-only and never enter results.
+func (c *decodeProbeCache) priorVerdictLocked(k, legacy decodeKey) (decodeKey, bool) {
+	if k.operation == "hdr-to-sdr" && strings.Contains(k.variant, openCLToneVariant(true)) {
+		for _, old := range []decodeKey{k, legacy} {
+			old.variant = strings.Replace(old.variant, openCLToneVariant(true), "", 1)
+			if _, ok := c.results[old]; ok {
+				return old, true
+			}
+		}
+	}
+	_, ok := c.results[legacy]
+	return legacy, ok
+}
+
 func (c *decodeProbeCache) requestWithLegacy(k, legacy decodeKey, probe decodeProbeFunc, budget time.Duration) (bool, string) {
 	c.mu.Lock()
 	if until, rejected := c.unsupported[k]; rejected && c.now().Before(until) {
@@ -316,8 +354,8 @@ func (c *decodeProbeCache) requestWithLegacy(k, legacy decodeKey, probe decodePr
 		if !known || !ok && k.operation == "" && !strings.HasPrefix(strings.TrimPrefix(reason, "stored: "), decodeFailurePrefix) {
 			// A missing sample encoder or an unverified fixture does not
 			// overturn previously measured decode support.
-			if _, exists := c.results[legacy]; exists {
-				ok, reason = c.results[legacy], c.reasons[legacy]
+			if prior, found := c.priorVerdictLocked(k, legacy); found {
+				ok, reason = c.results[prior], c.reasons[prior]
 			}
 		}
 		c.mu.Unlock()
@@ -366,10 +404,34 @@ func (c *decodeProbeCache) requestDecode(k decodeKey, budget time.Duration) (boo
 
 const unsupportedDecodeReason = "The graphics hardware does not support this video format"
 
+// unsupportedDecodeTTL is long: what a card can't decode only changes with its driver.
+const unsupportedDecodeTTL = 7 * 24 * time.Hour
+
+// refusedSourceTTL keeps one source off the card after it refused it.
+const refusedSourceTTL = 24 * time.Hour
+
+type decodeRefusal struct {
+	key    decodeKey
+	source string
+}
+
+func (f features) decodeRefused(hw core.HWAccel, v *core.StreamInfo, source string) bool {
+	c, ok := f.decode.(*decodeProbeCache)
+	if !ok || v == nil {
+		return false
+	}
+	k := c.key(hw, v)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now().Before(c.refused[decodeRefusal{k, source}])
+}
+
 // Keep runtime rejections separate from synthetic results. A smaller sample
 // can pass even though playback exposed a constraint, and an in-flight probe
 // must not erase that information. Reconsider it after a bounded interval.
-func (f features) rememberUnsupportedDecode(hw core.HWAccel, v *core.StreamInfo) {
+// The first refusal keeps only its source off the card: what is known about one
+// source can be wrong. The format follows when a second source is refused.
+func (f features) rememberUnsupportedDecode(hw core.HWAccel, v *core.StreamInfo, source string) {
 	c, ok := f.decode.(*decodeProbeCache)
 	// A source admitted on assumed 4:2:0 chroma says nothing about the
 	// format verdict other sources share; its release is remembered instead.
@@ -379,10 +441,13 @@ func (f features) rememberUnsupportedDecode(hw core.HWAccel, v *core.StreamInfo)
 	k := c.key(hw, v)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := c.now()
+	if !c.refusedTwiceLocked(k, source, now) {
+		return
+	}
 	if c.unsupported == nil {
 		c.unsupported = make(map[decodeKey]time.Time)
 	}
-	now := c.now()
 	if len(c.unsupported) >= 128 {
 		var oldest decodeKey
 		var expires time.Time
@@ -393,7 +458,25 @@ func (f features) rememberUnsupportedDecode(hw core.HWAccel, v *core.StreamInfo)
 		}
 		delete(c.unsupported, oldest)
 	}
-	c.unsupported[k] = now.Add(slowLiveDecodeTTL)
+	c.unsupported[k] = now.Add(unsupportedDecodeTTL)
+}
+
+func (c *decodeProbeCache) refusedTwiceLocked(k decodeKey, source string, now time.Time) bool {
+	twice := false
+	for other, until := range c.refused {
+		if !now.Before(until) {
+			delete(c.refused, other)
+		} else if other.key == k && other.source != source {
+			twice = true
+		}
+	}
+	if c.refused == nil {
+		c.refused = make(map[decodeRefusal]time.Time)
+	}
+	if len(c.refused) < 1024 {
+		c.refused[decodeRefusal{k, source}] = now.Add(refusedSourceTTL)
+	}
+	return twice
 }
 
 // enqueueLocked starts at most one worker and deduplicates requests per key.
@@ -434,6 +517,17 @@ func (c *decodeProbeCache) checkObserved() {
 				c.probes[key] = observation.probe
 			}
 			delete(c.observed, key)
+		}
+	}
+}
+
+// observeUnfinishedLocked asks again for the checks that did not come to an end, once
+// their pause is over. The next film may be a long time away.
+func (c *decodeProbeCache) observeUnfinishedLocked() {
+	for k, probe := range c.unfinished {
+		if !c.now().Before(c.retries[k].at) {
+			delete(c.unfinished, k)
+			c.observeLocked(k, probe, true)
 		}
 	}
 }
@@ -586,6 +680,20 @@ func (c *decodeProbeCache) route(hw core.HWAccel, v *core.StreamInfo) string {
 	}
 }
 
+// forgetDecodeChecks drops what was found with another driver or other tools.
+func (st *hardwareState) forgetDecodeChecks() {
+	for _, device := range st.devices() {
+		if c, ok := device.feat.decode.(*decodeProbeCache); ok {
+			c.mu.Lock()
+			clear(c.results)
+			clear(c.reasons)
+			clear(c.retries)
+			clear(c.expiredFailures)
+			c.mu.Unlock()
+		}
+	}
+}
+
 func (c *decodeProbeCache) close() {
 	c.mu.Lock()
 	c.cancel()
@@ -631,7 +739,7 @@ func (c *decodeProbeCache) work() {
 					retry = capabilityRetry{}
 				} else {
 					retry.attempts = min(retry.attempts+1, 8)
-					retry.at = c.now().Add(time.Minute << (retry.attempts - 1))
+					retry.at = c.now().Add(retry.delay())
 				}
 				// A sample that could not be constructed or verified does not
 				// establish hardware failure. Retry it in memory.
@@ -643,6 +751,7 @@ func (c *decodeProbeCache) work() {
 		c.mu.Lock()
 		published := c.ctx.Err() == nil
 		if published {
+			delete(c.expiredFailures, k)
 			if k.operation != "" && (c.results[k] != ok || (ok && capabilityMethod(c.reasons[k]) != capabilityMethod(reason))) {
 				c.toneRevision++
 				if _, previouslyKnown := c.results[k]; !known || previouslyKnown {
@@ -656,6 +765,12 @@ func (c *decodeProbeCache) work() {
 				c.retries[k] = retry
 			}
 			c.logResult(k, ok, reason)
+			if c.nonblocking && !ok && capabilityMethod(reason) == unfinishedTone {
+				if c.unfinished == nil {
+					c.unfinished = make(map[decodeKey]decodeProbeFunc)
+				}
+				c.unfinished[k] = probe
+			}
 		}
 		close(c.pending[k])
 		delete(c.pending, k)
@@ -822,18 +937,32 @@ func (c *decodeProbeCache) probe(ctx context.Context, k decodeKey) (bool, string
 	}
 	ctx, cancel := context.WithTimeout(ctx, hardwareTestLimit(ctx, 8*time.Second))
 	defer cancel()
-	detail := ""
+	detail, refused := "", true
 	run := func(args []string) bool {
-		var stderr bytes.Buffer
-		err := c.runner.Run(ctx, Command{Path: c.ffmpeg, Args: append([]string{"-hide_banner", "-nostdin", "-loglevel", "error", "-xerror", "-abort_on", "empty_output", "-threads", "1", "-filter_threads", "1"}, args...), Stderr: &stderr, Background: true, hardwareProbe: true})
-		detail = strings.TrimSpace(stderr.String())
+		var progress, stderr bytes.Buffer
+		err := c.runner.Run(ctx, Command{Path: c.ffmpeg, Args: append([]string{"-hide_banner", "-nostdin", "-loglevel", "level+error", "-progress", "pipe:1", "-xerror", "-abort_on", "empty_output", "-threads", "1", "-filter_threads", "1"}, args...), Stdout: &progress, Stderr: &stderr, Background: true, hardwareProbe: true})
+		detail = ffmpegFirst(stderr.String())
+		refused = refused && ctx.Err() == nil && (!hasHardwareDecode(args) || cardRefusedFormat(err, detail) && ffmpegError.MatchString(detail))
 		if len(detail) > 500 {
 			detail = textclip.Bytes(detail, 500)
 		}
-		if err != nil && detail == "" {
-			detail = err.Error()
+		if err != nil {
+			if detail == "" {
+				detail = err.Error()
+			}
+			return false
 		}
-		return err == nil && (contains(args, "libsvtav1") || probeStderrClean(stderr.String()))
+		if why := probeFault(progress.String(), stderr.String()); why != "" {
+			detail = why
+			return false
+		}
+		return true
+	}
+	failed := func() (bool, string) {
+		if refused {
+			detail = noDecoder + detail
+		}
+		return false, decodeFailurePrefix + detail
 	}
 	size := "256x256"
 	switch {
@@ -842,13 +971,22 @@ func (c *decodeProbeCache) probe(ctx context.Context, k decodeKey) (bool, string
 	case strings.HasPrefix(k.variant, "1080p"):
 		size = "1920x1080"
 	}
-	args := []string{"-f", "lavfi", "-i", "color=size=" + size + ":rate=25,format=" + pixel, "-frames:v", "2", "-an", "-c:v", enc, "-threads", "1", "-pix_fmt", pixel, "-profile:v", profile}
+	// ffmpeg takes the colors from the frames when a filter makes the picture,
+	// and leaves out what only the output options say. So tag the frames.
+	source, colors := "color=size="+size+":rate=25,format="+pixel, []string(nil)
+	transfer := ""
 	switch {
 	case strings.HasSuffix(k.variant, ":hdr"), dolbyProfile == "8.1":
-		args = append(args, "-color_primaries", "bt2020", "-colorspace", "bt2020nc", "-color_trc", "smpte2084")
+		transfer = "smpte2084"
 	case strings.HasSuffix(k.variant, ":hlg"), dolbyProfile == "8.4":
-		args = append(args, "-color_primaries", "bt2020", "-colorspace", "bt2020nc", "-color_trc", "arib-std-b67")
+		transfer = "arib-std-b67"
 	}
+	if transfer != "" {
+		source += ",setparams=color_primaries=bt2020:color_trc=" + transfer + ":colorspace=bt2020nc"
+		colors = []string{"-color_primaries", "bt2020", "-colorspace", "bt2020nc", "-color_trc", transfer}
+	}
+	args := []string{"-f", "lavfi", "-i", source, "-frames:v", "2", "-an", "-c:v", enc, "-threads", "1", "-pix_fmt", pixel, "-profile:v", profile}
+	args = append(args, colors...)
 	switch enc {
 	case "libx264":
 		args = append(args, "-preset", "ultrafast")
@@ -936,7 +1074,7 @@ func (c *decodeProbeCache) probe(ctx context.Context, k decodeKey) (bool, string
 				return true, "hardware decode/download probe passed: " + route.accel
 			}
 		}
-		return false, decodeFailurePrefix + detail
+		return failed()
 	default:
 		return false, "sample encode or profile verification failed"
 	}
@@ -965,7 +1103,7 @@ func (c *decodeProbeCache) probe(ctx context.Context, k decodeKey) (bool, string
 			return true, "hardware decode/download probe passed: d3d11va"
 		}
 	}
-	return false, decodeFailurePrefix + detail
+	return failed()
 }
 
 // hwDownloadFormat is the system-memory format the decode probe downloads
@@ -1003,6 +1141,32 @@ func sourceDecodeRefused(stderr string) bool {
 		!(hardwareInitCheck{device: true}).failed(stderr) && strings.Contains(strings.ToLower(stderr), "failed setup for format")
 }
 
+// noDecoder marks a check that came to its end, on a card that nobody else used, and
+// could not read the format in any way. What FFmpeg said is no proof by itself: it
+// writes the same for a card that is only busy, and earlier versions kept that. The
+// mark only ever keeps decoding off the card, and a later check can take it away.
+const noDecoder = "this card can't read this format: "
+
+// driverHasNoDecoder reports a check that found no way to decode the format.
+func driverHasNoDecoder(reason string) bool {
+	reason = strings.TrimPrefix(strings.TrimPrefix(reason, "stored: "), decodeFailurePrefix)
+	return strings.HasPrefix(reason, noDecoder) || unsupportedHardwareDecode(reason)
+}
+
+// cardRefusedFormat reads how a check of this version ended and all that it wrote. A
+// card that could not be opened, or had trouble that passes, has not refused anything.
+func cardRefusedFormat(err error, said string) bool {
+	return err != nil && said != "" && !killedFromOutside(err) && !passingTrouble(said) &&
+		!(hardwareInitCheck{device: true}).failed(said)
+}
+
+// passingTrouble reports what a check can meet on a card that is in use. It says
+// nothing about what the card can do.
+func passingTrouble(said string) bool {
+	said = strings.ToLower(said)
+	return slices.ContainsFunc([]string{"memory", "resource", "timed out", "deadline", "canceled", "killed", "busy", "cuda_error", "too many", "no device", "open device", "create device", "display", "permission denied"}, func(trouble string) bool { return strings.Contains(said, trouble) })
+}
+
 // Match decoder capability diagnostics, rather than generic setup, filter,
 // encoder, or device failures (which can also contain "unsupported").
 func unsupportedHardwareDecode(stderr string) bool {
@@ -1032,17 +1196,21 @@ func unsupportedHardwareDecode(stderr string) bool {
 	return false
 }
 
-// probeStderrClean reports whether a probe's stderr holds no FFmpeg error.
-// libva prints "libva info: …" banner lines to stderr whatever FFmpeg's log
-// level, so on Intel and AMD Linux hosts every VAAPI and QSV probe would
-// otherwise read as failed and decoding would fall back to the CPU.
-func probeStderrClean(stderr string) bool {
-	for _, line := range strings.Split(stderr, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "libva info:") {
-			continue
-		}
-		return false
+// probeFault tells what is wrong with a check that ended without an error code: FFmpeg
+// itself wrote an error, or didn't make both pictures. Drivers and libraries write to
+// the same stderr, on some cards at every start, and that decides nothing.
+func probeFault(progress, stderr string) string {
+	if ffmpegError.MatchString(stderr) {
+		return textclip.Bytes(ffmpegFirst(stderr), 500)
 	}
-	return true
+	pictures := "0"
+	for line := range strings.Lines(progress) {
+		if frame, ok := strings.CutPrefix(line, "frame="); ok {
+			pictures = strings.TrimSpace(frame)
+		}
+	}
+	if pictures != "2" {
+		return "made " + pictures + " of 2 pictures"
+	}
+	return ""
 }

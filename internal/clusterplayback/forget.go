@@ -149,8 +149,8 @@ func (r *Runtime) sourceForgettable(s *ownedSource) bool {
 	if s.binding || s.issuing || s.operations != 0 || r.bytes != nil && r.bytes.Pending(scopeForRoute(s.route)) != 0 {
 		return false
 	}
-	if s.handle.Value() == "" {
-		return true // a bind that never completed holds no authority
+	if s.handle.Value() == "" || s.released && s.sealed {
+		return true // a bind that never completed, or a revoked grant, holds no authority
 	}
 	return s.sealed && s.retiring && s.life != nil && channelDone(s.life.Done()) && s.life.Err() == nil
 }

@@ -33,38 +33,14 @@ CREATE INDEX state_recording_hidden_recording ON state_recording_hidden(user_id,
 }
 
 func mergeRecordingHides(ctx context.Context, tx *sql.Tx, from, into int64) error {
-	rows, err := tx.QueryContext(ctx, `INSERT INTO state_recording_hidden(user_id,item_key,library_id,recording)
+	_, err := tx.ExecContext(ctx, `INSERT INTO state_recording_hidden(user_id,item_key,library_id,recording)
 		SELECT ?,item_key,library_id,recording FROM state_recording_hidden WHERE user_id=?
-		ON CONFLICT(user_id,item_key) DO NOTHING RETURNING library_id,item_key`, into, from)
+		ON CONFLICT(user_id,item_key) DO NOTHING`, into, from)
 	if err != nil {
 		return err
 	}
-	changed := make(map[int64][]core.RatingKey)
-	for rows.Next() {
-		var library int64
-		var key core.RatingKey
-		if err := rows.Scan(&library, &key); err != nil {
-			rows.Close()
-			return err
-		}
-		changed[library] = append(changed[library], key)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, "DELETE FROM state_recording_hidden WHERE user_id=?", from); err != nil {
-		return err
-	}
-	if len(changed) == 0 {
-		return nil
-	}
-	d, err := store.ViewerTransactionDialect(ctx, tx)
-	if err != nil {
-		return err
-	}
-	return store.MaintainRecordingShelfLibraries(ctx, tx, d, into, changed)
+	_, err = tx.ExecContext(ctx, "DELETE FROM state_recording_hidden WHERE user_id=?", from)
+	return err
 }
 
 // SetRecordingPreference records a viewer's preferred release of a recording
@@ -84,23 +60,8 @@ func (s *State) SetRecordingPreference(ctx context.Context, uid int64, library c
 		uid, int64(library), recording, int64(preferred), time.Now().UnixNano()); err != nil {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, `DELETE FROM state_recording_hidden
-		WHERE user_id=? AND library_id=? AND recording=? RETURNING item_key`, uid, library, recording)
-	if err != nil {
-		return err
-	}
-	changed := make(map[core.RatingKey]struct{})
-	for rows.Next() {
-		var key core.RatingKey
-		if err := rows.Scan(&key); err != nil {
-			rows.Close()
-			return err
-		}
-		changed[key] = struct{}{}
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM state_recording_hidden
+		WHERE user_id=? AND library_id=? AND recording=?`, uid, library, recording); err != nil {
 		return err
 	}
 	retained := make(map[core.RatingKey]struct{})
@@ -109,22 +70,10 @@ func (s *State) SetRecordingPreference(ctx context.Context, uid int64, library c
 			continue
 		}
 		retained[k] = struct{}{}
-		if _, wasHidden := changed[k]; wasHidden {
-			delete(changed, k)
-		} else {
-			changed[k] = struct{}{}
-		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO state_recording_hidden(user_id, item_key, library_id, recording) VALUES(?, ?, ?, ?)
 			ON CONFLICT(user_id, item_key) DO UPDATE SET library_id = excluded.library_id, recording = excluded.recording`, uid, int64(k), int64(library), recording); err != nil {
 			return err
 		}
-	}
-	keys := make([]core.RatingKey, 0, len(changed))
-	for key := range changed {
-		keys = append(keys, key)
-	}
-	if err := store.MaintainRecordingShelves(ctx, tx, d, uid, int64(library), keys); err != nil {
-		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err

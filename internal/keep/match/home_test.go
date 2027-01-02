@@ -68,8 +68,8 @@ func TestSearchFrom(t *testing.T) {
 		{"mode playable", filmIn(at(-10), at(30)), HomeRules{Mode: config.ModePlayable}, false, at(30), at(30), false},
 		{"seen, no home date", filmIn(at(-45), never), HomeRules{Seen: true}, true, at(75), never, false},
 		{"seen, no home date, its first weeks in cinemas", filmIn(at(-20), never), HomeRules{Seen: true}, false, at(100), never, false},
-		{"seen long before the home date", filmIn(at(-45), at(30)), HomeRules{Seen: true}, false, at(30), at(30), false},
-		{"seen shortly before it", filmIn(at(-45), at(10)), HomeRules{Seen: true}, false, at(10), at(10), false},
+		{"seen long before the home date", filmIn(at(-45), at(30)), HomeRules{Seen: true}, true, at(30), at(30), false},
+		{"seen before it, its first weeks in cinemas", filmIn(at(-20), at(10)), HomeRules{Seen: true}, false, at(10), at(10), false},
 		{"seen the day before it", filmIn(at(-45), at(1)), HomeRules{Seen: true}, true, at(1), at(1), false},
 		{"seen after it, later by the owner's offset", filmIn(at(-45), at(-1)), HomeRules{Seen: true, OffsetDays: 7}, true, at(6), at(-1), true},
 		{"seen, only a date on television", onTV, HomeRules{Seen: true}, true, at(30), at(30), false},
@@ -551,7 +551,7 @@ func TestFilmFromTheFeeds(t *testing.T) {
 		if j.ResumeRelease != before.ResumeRelease || j.Outcome != before.Outcome || !j.WaitUntil.Equal(before.WaitUntil) || *w.searches != 1 || !slices.Equal(w.sent, sent) {
 			t.Fatalf("%+v, sent %v, %d searches", j, w.sent, *w.searches)
 		}
-		if w.look(7 * time.Hour); *w.searches != 2 {
+		if w.look(25 * time.Hour); *w.searches != 2 {
 			t.Errorf("%d searches at the next time", *w.searches)
 		}
 	}

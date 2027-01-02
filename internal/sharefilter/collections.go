@@ -3,6 +3,7 @@ package sharefilter
 import (
 	"context"
 	"database/sql"
+	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/store"
@@ -188,6 +189,29 @@ func OwnerTagMatchSQL(keys []string, labels []string) (string, []any) {
 	}
 	where := "ot.tag IN (?" + strings.Repeat(",?", len(labels)-1) + ") AND ot.key IN (" + strings.Join(keys, ",") + ")"
 	return "EXISTS (SELECT 1 FROM catalog_owner_tags ot WHERE " + where + " LIMIT 1 OFFSET 0)", args
+}
+
+// LabelUsedSQL is true when a key from least on has one of labels: as an owner's tag or,
+// with collections, as a title of a shared collection of that name. It names no row of
+// the statement around it, which therefore asks once.
+func LabelUsedSQL(d store.Dialect, least int64, labels []string, collections bool) (string, []any) {
+	from := strconv.FormatInt(least, 10)
+	var args []any
+	for _, label := range labels {
+		args = append(args, strings.ToLower(strings.TrimSpace(label)))
+	}
+	used := "EXISTS (SELECT 1 FROM catalog_owner_tags used WHERE used.tag IN (" + store.Placeholders(len(labels)) + ") AND used.key>=" + from + ")"
+	if collections {
+		name := "json_extract(cs.spec_json, '$.name')"
+		if d == store.Postgres {
+			name = "(cs.spec_json::jsonb->>'name')"
+		}
+		match, bind := collectionMatchSQL(d, name, labels)
+		used = "(" + used + " OR EXISTS (SELECT 1 FROM collections_specs cs JOIN collections_members cm ON cm.spec_id=cs.id" +
+			" WHERE cs.owner_user_id=0 AND cs.builtin=0 AND cm.shared=1 AND cm.key>=" + from + " AND " + match + "))"
+		args = append(args, bind...)
+	}
+	return used, args
 }
 
 // Probe the primary key with one equality on each column. A correlated IN

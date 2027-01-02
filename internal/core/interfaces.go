@@ -166,7 +166,7 @@ type Filter struct {
 	// Topic matches a bounded local keyword/overview candidate set.
 	Topic                 string               `json:"topic,omitempty"`
 	LocalOnly             bool                 `json:"-"` // console filtering never hydrates remote credits on the request path
-	SearchRestricted      bool                 `json:"-"` // search viewer requires decidable stored rules
+	SearchRestricted      bool                 `json:"-"` // a limited viewer: a stored title that a rule cannot judge is left out
 	SearchVisibility      bool                 `json:"-"` // search admission retains rows outside the browse mirror
 	SearchRegularEpisodes bool                 `json:"-"` // excludes season-zero episode matches
 	CatalogCandidates     bool                 `json:"-"`
@@ -396,6 +396,10 @@ type BrowseQuery struct {
 	// VoteCountSample reads the ordered popularity window for a rating
 	// threshold. Its rows are for sampling vote counts, not for display.
 	VoteCountSample bool
+	// GenreWindow reads the most popular or newest titles of the filter's
+	// one genre, whatever its case, or of anime, for a row. A genre with few
+	// titles is read from its own index, not searched for in the library.
+	GenreWindow bool
 }
 
 // ListRows asks a key-ordered Browse page for a whole-library export's rows:
@@ -426,6 +430,9 @@ type Page struct {
 	// TotalExact reports whether Total is an exact count of all items matching
 	// the query (never a page-window estimate).
 	TotalExact bool
+	// TotalCounted reports that an inexact Total is the list's own number from
+	// before its last change, so a page after AfterKey adds no offset to it.
+	TotalCounted bool
 	// ScanTruncated reports that a bounded plugin candidate scan stopped
 	// before it could fill the requested page or exhaust the candidates.
 	ScanTruncated bool
@@ -446,6 +453,20 @@ type AiredEpisodeTally struct {
 	// Judge are the aired episodes the counts leave out: released after the
 	// settled time, or named by the caller.
 	Judge []RatingKey
+}
+
+// EpisodeVarieties is what a viewer's limits can read of a show's episodes.
+type EpisodeVarieties struct {
+	Kinds []EpisodeVariety
+	// An episode has a genre or keyword that its show doesn't have. Most stored
+	// episodes carry a copy of the show's genres; that says nothing.
+	OwnGenres, OwnKeywords bool
+}
+
+// EpisodeVariety is one combination of rating and collection. An empty rating is
+// the show's.
+type EpisodeVariety struct {
+	ContentRating, CollectionName string
 }
 
 // EpisodeTally is a count of aired episodes and how many were played.
@@ -673,6 +694,20 @@ type WatchStatus struct {
 	UpdatedAt       time.Time        `json:"updatedAt"`
 }
 
+// WasPlayed reports a title that was really begun or watched. A mark as watched, by hand
+// or taken over from an account, has a view but no playing time.
+func (w WatchStatus) WasPlayed() bool {
+	return w.ViewOffset > 0 || w.ViewCount > 0 && w.Duration > 0
+}
+
+// ContinueCard is what a client saw on the Continue Watching or Next Up card
+// it asks to remove.
+type ContinueCard struct {
+	// ProgressAt is the time of the card's resume point; zero for a Next Up
+	// card, whose episode has not been started.
+	ProgressAt time.Time
+}
+
 type HistoryEntry struct {
 	Snapshot  *Title    `json:"snapshot,omitempty"`
 	ID        int64     `json:"id"`
@@ -841,6 +876,8 @@ type SearchRequest struct {
 	// BroadcastEpisodes is the local schedule around Released, by UTC calendar day.
 	// A nil map means adjacent-date uniqueness could not be checked.
 	BroadcastEpisodes map[string][]EpisodeNumber `json:"-"`
+	// BroadcastTitles are the titles of the episodes on the days around this one.
+	BroadcastTitles map[EpisodeNumber]string `json:"-"`
 
 	// ItemKey is the catalogue item that owns the result, even for an episode
 	// searched under its series identity.
@@ -907,6 +944,9 @@ type SearchRequest struct {
 	// alternative titles) a release name may use; matching only, never
 	// part of a query or cache key (additive).
 	AlternativeTitles []string `json:"-"`
+	// GermanSpelling also asks for a title's spelling without umlauts and ß.
+	// It is set for German titles, and on a server in a German-speaking country.
+	GermanSpelling bool `json:"-"`
 	// Released is when the movie came out or the episode aired (zero when
 	// unknown). Indexer caches keep results for older titles longer; never
 	// part of a query or cache key (additive).
@@ -994,9 +1034,6 @@ type ResolveRequest struct {
 	PresentedAudioLanguages []string
 	// Exclude releases already tried (failover).
 	Exclude []string
-	// SetAsideSlow skips prepared releases held back as a fallback because a
-	// prior playback recorded a slow-delivery verdict for them.
-	SetAsideSlow []string
 	// ExcludeReleases excludes every copy/repost matching these releases
 	// (same content/source/info/stream identity or normalized release name),
 	// used for content-level rejections such as probed audio language mismatch.
@@ -1190,6 +1227,8 @@ type MIMESource interface {
 // the host in the URL so a redirect is auditable without logging a signed
 // link; it is display metadata, never part of the address.
 type DirectSourceLink struct {
+	// DebridKind names the debrid service holding the file; "" for an add-on.
+	DebridKind string
 	Addon      bool
 	CachedHead bool
 	URL        string
@@ -1343,6 +1382,9 @@ type StreamInfo struct {
 	Rotation      *float64 `json:"rotation,omitempty"`
 	BitDepth      int      `json:"bitDepth,omitempty"`
 	ColorTransfer string   `json:"colorTransfer,omitempty"` // smpte2084 = HDR10, arib-std-b67 = HLG
+	// HEVCFieldSequence means each decoded picture is one field. Height
+	// describes the reconstructed frame, not the individual field.
+	HEVCFieldSequence bool `json:"hevcFieldSequence,omitempty"`
 	// HEVCParameterSets reports a complete VPS/SPS/PPS hvcC record, safe for mp4toannexb.
 	HEVCParameterSets bool `json:"hevcParameterSets,omitempty"`
 	// InBandParameterSets reports an ISO decoder configuration record (avcC
@@ -1425,7 +1467,27 @@ func (c Chapter) OnTimeline(duration time.Duration) (Chapter, bool) {
 // scan and rotation facts, duration provenance, and format start_time.
 // Persisted probes from an older generation are cache misses. Version 14
 // excludes best-effort probes whose stream list may be incomplete.
-const ProbeFactsVersion = 14
+// Version 15 refreshes the Matroska track DURATION playable end.
+const ProbeFactsVersion = 15
+
+// probeFactsVersionOtherContainers is the oldest version whose facts still hold
+// for a file that isn't Matroska: 15 changed only what a Matroska probe reads.
+// A version that changes what other containers yield raises this to itself.
+const probeFactsVersionOtherContainers = 14
+
+// ProbeFactsCurrent reports whether facts stored with version by an earlier
+// probe of info's file still hold.
+func ProbeFactsCurrent(version int, info MediaInfo) bool {
+	if version == ProbeFactsVersion {
+		return true
+	}
+	// Only a container known not to be Matroska: an unnamed one may be.
+	switch info.Container {
+	case "", "mkv", "webm":
+		return false
+	}
+	return version >= probeFactsVersionOtherContainers && version < ProbeFactsVersion
+}
 
 // MediaByteSpan identifies the portion of the original containing startup media.
 type MediaByteSpan struct {
@@ -1464,7 +1526,10 @@ type MediaInfo struct {
 	// thousands of points (additive).
 	Keyframes       []KeyframePoint     `json:"-"`
 	KeyframesSource KeyframeIndexSource `json:"-"`
-	CopyTimeline    *CopyTimeline       `json:",omitempty"`
+	// KeyframeTimes is what a server that converts for another gets of a
+	// verified Keyframes: the times alone. See transcode.ForAnotherNode.
+	KeyframeTimes []byte        `json:"keyframeTimes,omitempty"`
+	CopyTimeline  *CopyTimeline `json:",omitempty"`
 
 	// UnmappedEpisodeTimeline marks whole-file timing for a combined episode
 	// source with no known mapping to episode-relative marker times.
@@ -1498,6 +1563,14 @@ func (m MediaInfo) HasPlayableMedia() bool {
 		}
 	}
 	return false
+}
+
+// UnknownDolbyVision reports Dolby Vision whose profile nobody has read. Radarr and Sonarr
+// never name it, and without it one can't tell which devices show the picture, nor convert
+// it: a play reads the file itself.
+func (m MediaInfo) UnknownDolbyVision() bool {
+	v := m.Video()
+	return v != nil && v.DolbyVision && v.DolbyVisionProfile == 0
 }
 
 func (m MediaInfo) Video() *StreamInfo {
@@ -1587,10 +1660,6 @@ type Decision struct {
 	// VAAPISDRFallback prefers a qualified GPU tone mapper when VAAPI
 	// cannot encode the original HDR output.
 	VAAPISDRFallback bool `json:"vaapiSDRFallback,omitempty"`
-
-	// ToneMapCalibrationMaxHeight preserves the negotiated height ceiling
-	// when an unmeasured route temporarily forces a smaller opening.
-	ToneMapCalibrationMaxHeight int `json:"-"`
 
 	// StripDolbyVision copies the compatible HDR10 base layer while
 	// removing Dolby Vision RPU/configuration data; it never re-encodes.

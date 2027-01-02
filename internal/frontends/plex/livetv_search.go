@@ -272,7 +272,7 @@ func (s *Server) searchLiveTVLibrary(r *http.Request, pr *Request, query string,
 		if _, matched := matchedByID[p.ChannelID]; !matched {
 			continue
 		}
-		if liveProgrammeOnAir(p, now) {
+		if !p.GuideGap && liveProgrammeOnAir(p, now) {
 			if _, exists := onNowByChannel[p.ChannelID]; !exists {
 				onNowByChannel[p.ChannelID] = p
 			}
@@ -288,7 +288,7 @@ func (s *Server) searchLiveTVLibrary(r *http.Request, pr *Request, query string,
 		if len(missing) > 0 {
 			if onNow, err := s.svc().liveTV.GuideForChannels(ctx, pr.User, now, now.Add(time.Second), missing); err == nil {
 				for _, p := range onNow {
-					if liveProgrammeOnAir(p, now) {
+					if !p.GuideGap && liveProgrammeOnAir(p, now) {
 						if _, exists := onNowByChannel[p.ChannelID]; !exists {
 							onNowByChannel[p.ChannelID] = p
 						}

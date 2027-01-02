@@ -8,6 +8,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/libraries"
+	"github.com/braedonsaunders/ether/internal/libraryfilter"
 )
 
 // musicKindManifest builds a two-level album/track content plugin whose
@@ -231,6 +232,24 @@ func TestFlatPlayableAlbumChildrenAndSongs(t *testing.T) {
 		}
 		if song.Title == "Unreleased" && song.SelfChild {
 			t.Fatalf("unplayable album incarnated: %+v", song)
+		}
+	}
+
+	// Jellyfin and Emby find such an album when they search for songs, too, if it can be played.
+	for name, want := range map[string]int{"Discovery": 1, "Unreleased": 0} {
+		rank, _, ok, err := h.catalog.StoredPluginSearchRanks(ctx, lib, name,
+			frontend.ItemQuery{MediaBrowserTypes: true, UnservedTypes: []string{"audio"}, Limit: 10}, libraryfilter.PluginTitlePolicy{})
+		if err != nil || !ok {
+			t.Fatalf("%s: %v", name, err)
+		}
+		found := 0
+		if rank.SQL != "" {
+			if err := h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (`+rank.SQL+`) hits`, rank.Args...).Scan(&found); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if found != want {
+			t.Errorf("a search for songs finds %s %d times, want %d", name, found, want)
 		}
 	}
 

@@ -69,11 +69,8 @@ func (a *App) invalidatePluginSourceCaches() {
 	if a.resolver == nil || a.cfg == nil {
 		return
 	}
-	cfg := a.withAddonIndexers(admin.RuntimeSourceConfig(a.cfg.Read()))
-	bump := cfg
-	bump.Debrid.CachedOnly = !cfg.Debrid.CachedOnly
-	a.resolver.UpdateConfig(bump)
-	a.resolver.UpdateConfig(cfg)
+	a.resolver.UpdateConfig(a.withAddonIndexers(admin.RuntimeSourceConfig(a.cfg.Read())))
+	a.resolver.SourcesChanged(context.Background())
 }
 
 func (a *App) hasEnabledPluginSources() bool {

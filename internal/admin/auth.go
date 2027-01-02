@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/identity"
 )
 
@@ -55,7 +56,7 @@ func (h *Handler) ownerAccess(r *http.Request, token string) (bool, int64) {
 		resolve = h.deps.ResolveHistoryOwnerToken
 	}
 	if resolve != nil {
-		u, err := resolve(r.Context(), token)
+		u, err := resolve(h.withCaller(r), token)
 		if err != nil || u == nil {
 			return false, 0
 		}
@@ -64,9 +65,11 @@ func (h *Handler) ownerAccess(r *http.Request, token string) (bool, int64) {
 	return h.deps.IsOwnerToken != nil && h.deps.IsOwnerToken(r.Context(), token), 0
 }
 
-// isLocalOrLAN classifies the real client behind a trusted proxy.
+// isLocalOrLAN classifies the real client behind a trusted proxy. Setup is
+// open to the local network, so a header the visitor wrote must not decide:
+// where the proxy's headers differ, nobody counts as local.
 func isLocalOrLAN(r *http.Request, trusted ...netip.Prefix) bool {
-	ip, _ := identity.ClientNet(r, trusted...)
+	ip, _ := clientnet.LocalClientNet(r, trusted...)
 	return ip.IsValid() && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast())
 }
 
@@ -327,6 +330,7 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"ok":                  true,
 		"version":             h.version,
 		"setupComplete":       cfg.SetupComplete,
+		"keep":                cfg.Keep.Enabled,
 		"ownerConfigured":     h.deps.OwnerConfigured != nil && h.deps.OwnerConfigured(r.Context()),
 		"authenticated":       authed,
 		"authRequired":        authRequired,
@@ -354,6 +358,12 @@ func (h *Handler) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		payload["hasSeasons"] = true
 	}
 	writeJSON(w, http.StatusOK, payload)
+}
+
+// withCaller names the request's address for the check of the token it brought.
+func (h *Handler) withCaller(r *http.Request) context.Context {
+	ip, _ := identity.ClientNet(r, h.proxyPrefixes()...)
+	return clientnet.WithCaller(r.Context(), ip)
 }
 
 func (h *Handler) proxyPrefixes() []netip.Prefix {

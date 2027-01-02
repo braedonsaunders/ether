@@ -203,3 +203,21 @@ func TestUntrustedForwardersStayBounded(t *testing.T) {
 		t.Fatalf("remembered %d forwarders, want %d", n, maxForwarders)
 	}
 }
+
+func TestUntrustedForwarderHintIncludesTailnetClients(t *testing.T) {
+	resetForwarders()
+	t.Cleanup(resetForwarders)
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "172.29.0.1:5000"
+	r.Header.Set("X-Forwarded-For", "100.64.2.9")
+	if ip, _ := ClientNet(r); ip.IsValid() {
+		t.Fatalf("untrusted forwarding supplied a client address: %v", ip)
+	}
+	if got := UntrustedForwarders(); len(got) != 1 || got[0].Peer.String() != "172.29.0.1" {
+		t.Fatalf("untrusted Docker gateway not reported: %+v", got)
+	}
+	trusted := netip.MustParsePrefix("172.29.0.1/32")
+	if ip, _ := ClientNet(r, trusted); ip.String() != "100.64.2.9" {
+		t.Fatalf("explicitly trusted gateway should identify the client: %v", ip)
+	}
+}

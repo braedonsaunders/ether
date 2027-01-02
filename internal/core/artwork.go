@@ -15,11 +15,13 @@ func NeedsGeneratedPoster(t *Title) bool {
 
 // ArtworkImageFile describes one candidate remote artwork variant.
 type ArtworkImageFile struct {
-	FilePath string  `json:"file_path"`
-	Width    int     `json:"width"`
-	Height   int     `json:"height"`
-	ISO639   string  `json:"iso_639_1"`
-	VoteAvg  float64 `json:"vote_average"`
+	FilePath string `json:"file_path"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+	ISO639   string `json:"iso_639_1"`
+	// ISO3166 is the image's country, which tells fr-FR from fr-CA. Empty when unknown.
+	ISO3166 string  `json:"iso_3166_1,omitempty"`
+	VoteAvg float64 `json:"vote_average"`
 }
 
 // ArtworkImages groups candidate artwork variants for a title by kind.

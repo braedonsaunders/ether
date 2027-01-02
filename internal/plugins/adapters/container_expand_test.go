@@ -324,6 +324,43 @@ func (h *containerExpandHarness) mustItem(t *testing.T, extID string) core.KindI
 	return it
 }
 
+// The console asks the plugin when the stored library matched nothing, so a
+// provider's own ID finds a title that is not stored yet.
+func TestLiveSearchItemsAsksThePluginForAnUnstoredID(t *testing.T) {
+	h := newContainerExpandHarness(t, "community.example.search.console", 24, nil)
+	ctx := t.Context()
+	rec, err := h.items.GetKind(ctx, h.plugin, "music")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	h.rt.mu.Lock()
+	h.rt.routes["/ether/v1/kinds/music/search"] = func(plugins.Request) (plugins.Response, error) {
+		calls.Add(1)
+		return plugins.Response{Status: http.StatusOK, Body: []byte(`{"items":[{"id":"artist","level":"artist","title":"Fixture Artist"},{"id":"album","level":"album","parentId":"artist","title":"Fixture Album"}]}`)}, nil
+	}
+	h.rt.mu.Unlock()
+	for _, live := range []bool{false, true} {
+		rec.Decl.Browse.LiveSearch = live
+		if _, err := h.items.UpsertKind(ctx, h.plugin, h.lib.ID, rec.Decl, false); err != nil {
+			t.Fatal(err)
+		}
+		found := h.kc.LiveSearchItems(ctx, h.lib, pluginitems.SearchQuery{Query: "367470", Level: "album", Limit: 20})
+		if !live && (len(found) != 0 || calls.Load() != 0) {
+			t.Fatalf("a kind without live search was asked: %+v, %d calls", found, calls.Load())
+		}
+		if live && (len(found) != 1 || found[0].Title != "Fixture Album" || calls.Load() != 1) {
+			t.Fatalf("live search by ID = %+v, %d calls", found, calls.Load())
+		}
+	}
+	if found := h.kc.LiveSearchItems(ctx, h.lib, pluginitems.SearchQuery{Query: "367470", CollectionID: 5}); found != nil {
+		t.Fatalf("a list narrowed to a collection asked the plugin: %+v", found)
+	}
+	if found := h.kc.LiveSearchItems(ctx, core.Library{Source: core.LibraryCollection}, pluginitems.SearchQuery{Query: "367470"}); found != nil {
+		t.Fatalf("a collection asked the plugin: %+v", found)
+	}
+}
+
 func TestExactArtistSearchKeepsStoredDiscographyWithoutExpanding(t *testing.T) {
 	h := newContainerExpandHarness(t, "community.example.search.local", 24, nil)
 	ctx := t.Context()

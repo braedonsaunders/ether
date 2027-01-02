@@ -195,10 +195,17 @@ func (g *Guard) ClientTLS(expected Identity, hostname string) (*tls.Config, erro
 	}
 	return &tls.Config{Time: g.now, MinVersion: tls.VersionTLS12, ServerName: hostname, RootCAs: s.roots.Clone(), Certificates: []tls.Certificate{s.credential()}, VerifyConnection: g.BindServer(expected, hostname), SessionTicketsDisabled: true}, nil
 }
+
+type connecting struct{}
+
+// Connecting reports that a policy is asked about a client that only connects. Its
+// answer lets nothing in: Request asks again for each request.
+func Connecting(ctx context.Context) bool { return ctx.Value(connecting{}) != nil }
+
 func (g *Guard) serverSnapshot() *tls.Config {
 	s := g.current.Load()
 	return &tls.Config{Time: g.now, MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: s.roots.Clone(), Certificates: []tls.Certificate{s.credential()}, SessionTicketsDisabled: true, VerifyConnection: func(cs tls.ConnectionState) error {
-		_, e := g.check(context.Background(), cs, Identity{}, "", x509.ExtKeyUsageClientAuth)
+		_, e := g.check(context.WithValue(context.Background(), connecting{}, true), cs, Identity{}, "", x509.ExtKeyUsageClientAuth)
 		return e
 	}}
 }

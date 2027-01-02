@@ -180,7 +180,10 @@ class KindsConformanceTest(unittest.TestCase):
         ref = host.cache.put("pk-x-recordings", "a.flac", b"bytes")
         self.assertTrue(ref.startswith("blob:"))
         self.assertEqual(host.cache.open(ref), b"bytes")
-        host.kinds.delete("recordings", ["a"])
+        host.kind_touched_ids["recordings"] = {"a"}
+        self.assertEqual(host.kinds.delete("recordings", ["a", "b"], keep_touched=True), ["a"])
+        self.assertEqual(len(host.kinds.items("recordings")["items"]), 1)
+        self.assertEqual(host.kinds.delete("recordings", ["a"]), [])
         self.assertEqual(host.kinds.items("recordings")["items"], [])
         feed = parse_feed('<rss><channel><title>T</title><item><title>E</title><guid>g1</guid><enclosure url="https://x/e.mp3"/></item></channel></rss>')
         self.assertEqual(feed["entries"][0]["audio"], "https://x/e.mp3")

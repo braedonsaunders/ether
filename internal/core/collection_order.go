@@ -112,6 +112,19 @@ func PublishedCollectionReads(ctx context.Context) bool {
 	return published
 }
 
+type unhurriedRowsKey struct{}
+
+// WithUnhurriedRows lets each row of a page take the time it needs. The console asks for a
+// preview once and shows what it gets, where an app fetches a row left out on its next read.
+func WithUnhurriedRows(ctx context.Context) context.Context {
+	return context.WithValue(ctx, unhurriedRowsKey{}, true)
+}
+
+func UnhurriedRows(ctx context.Context) bool {
+	unhurried, _ := ctx.Value(unhurriedRowsKey{}).(bool)
+	return unhurried
+}
+
 type collectionOrderKey struct{}
 
 func WithCollectionOrder(ctx context.Context, order CollectionOrderRequest) context.Context {

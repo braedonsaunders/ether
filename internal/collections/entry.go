@@ -37,6 +37,9 @@ type entry struct {
 	poster       string
 	backdrop     string
 	detail       bool
+	// judged says that the reading of the catalogue has already applied the spec to this
+	// title (catalogue_sieve.go). Its facts may be missing.
+	judged judgement
 
 	genres          []string // display names
 	genresLC        []string
@@ -262,13 +265,14 @@ type snapshot struct {
 	entries map[core.RatingKey]*entry
 	order   []*entry // popularity desc, stable
 	builtAt time.Time
+	passed  passedOver
 }
 
 // mergeEntries returns base with add joined: an added entry replaces the
 // one with its key in place, and new keys follow base's order.
 func mergeEntries(base *snapshot, add []*entry) *snapshot {
 	out := &snapshot{entries: make(map[core.RatingKey]*entry, len(base.entries)+len(add)),
-		order: make([]*entry, 0, len(base.order)+len(add)), builtAt: base.builtAt}
+		order: make([]*entry, 0, len(base.order)+len(add)), builtAt: base.builtAt, passed: base.passed}
 	for k, e := range base.entries {
 		out.entries[k] = e
 	}

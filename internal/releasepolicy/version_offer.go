@@ -66,6 +66,23 @@ func (v VersionFallback) matchesVideo(rel core.Release, info core.MediaInfo) boo
 		(!v.sameTier || strings.EqualFold(v.edition, rel.Info.Edition))
 }
 
+// Distance ranks what may play on when no copy of the version does: 0 is the same picture
+// and cut, 1 the same picture, 2 another picture, 3 a copy known to lack the language.
+func (v VersionFallback) Distance(rel core.Release, info core.MediaInfo) int {
+	langs := versionAudioFacts(rel, info)
+	if len(langs) > 0 && slices.ContainsFunc(v.languages, func(want string) bool { return !matchesVersionLanguage(langs, want) }) {
+		return 3
+	}
+	tier, band, hdr := versionVideoFacts(rel, info)
+	switch {
+	case tier != v.tier || band != v.band:
+		return 2
+	case hdr != v.hdr || !strings.EqualFold(v.edition, rel.Info.Edition):
+		return 1
+	}
+	return 0
+}
+
 func matchesVersionLanguage(languages []string, want string) bool {
 	return slices.ContainsFunc(languages, func(lang string) bool {
 		return releaseparse.LanguageMatch(lang, want) == releaseparse.LanguageExactMatch

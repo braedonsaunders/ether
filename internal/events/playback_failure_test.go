@@ -74,3 +74,11 @@ func TestPlaybackFailureReasonForSources(t *testing.T) {
 		}
 	}
 }
+
+func TestConversionHistoryWithoutServerReason(t *testing.T) {
+	// History can be recorded without the event bus that knows the switches.
+	out := PlaybackStartOutcome("open", core.ErrVideoTranscodingDisabled, nil, "", nil)
+	if out.Code != videoConversionOff || !strings.Contains(out.Detail, "unavailable") || strings.Contains(out.Detail, "turned off") {
+		t.Fatalf("unknown cause of unavailable conversion: %+v", out)
+	}
+}

@@ -32,8 +32,11 @@ type retiredToken struct{}
 func (retiredToken) EncoderDone() <-chan struct{} { return alreadyDone }
 func (retiredToken) EncoderErr() error            { return nil }
 
-func (r *Runtime) hasLocalFallbackConfig() bool {
-	return r != nil && r.o.LocalRecovery != nil
+// localSessionsUnlisted: in a cluster that has set itself up, a session this
+// server knows nothing of is one of its own converter. Otherwise the ledger says
+// whose it is, so that another server can serve a film it doesn't lead.
+func (r *Runtime) localSessionsUnlisted() bool {
+	return r != nil && r.o.LocalRecovery != nil && r.o.FullServerOffload
 }
 
 // hasActiveLocalFallback reports whether this node currently owns id via an
@@ -79,8 +82,17 @@ func (r *Runtime) isExecutionActive(id string) bool {
 // node after a failed remote start so the local transcoder can own the session,
 // while still marking any post-reserve placement fence stopping so Tick retires
 // it cleanly without leaking remote worker capacity.
+//
+// This server may not hold the execution yet: a play taken over from a lost
+// server is adopted by maintenance only to retire it. The hand-over is kept by
+// session id, so that such an entry never takes the public play back. Only a
+// new start of the same play does.
 func (r *Runtime) AbandonForLocalFallback(id string) {
 	r.mu.Lock()
+	if r.handedToLocal == nil {
+		r.handedToLocal = map[string]bool{}
+	}
+	r.handedToLocal[id] = true
 	x := r.executions[id]
 	var reserved bool
 	var local core.HLSSession
@@ -109,15 +121,19 @@ func (r *Runtime) AbandonForLocalFallback(id string) {
 // serving and stopping route directly to the local transcoder.
 func (r *Runtime) OwnsPublicSession(id string) bool {
 	r.mu.Lock()
+	if r.handedToLocal[id] {
+		r.mu.Unlock()
+		return false
+	}
 	x := r.executions[id]
 	if x != nil {
 		owned := !x.abandonedForLocal && !x.retired
 		r.mu.Unlock()
 		return owned
 	}
-	hasLocal := r.hasLocalFallbackConfig()
+	unlisted := r.localSessionsUnlisted()
 	r.mu.Unlock()
-	if hasLocal {
+	if unlisted {
 		return false
 	}
 	return r.Allocated(id)
@@ -188,6 +204,17 @@ func (r *Runtime) finishLocalFallbackRetirement(sessionID string, local core.HLS
 	}
 }
 
+type noEncoderWaitKey struct{}
+
+// withoutEncoderWait takes over only what can start at once. The maintenance loop
+// looks after every film: one that waits for a free converter must not hold up
+// the healthy ones. The requests for that film wait themselves.
+func withoutEncoderWait(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noEncoderWaitKey{}, true)
+}
+
+func waitsForEncoder(ctx context.Context) bool { return ctx.Value(noEncoderWaitKey{}) == nil }
+
 // acquireEncoderRecoveryLock serializes remote/local encoder recovery for one
 // execution so concurrent Tick probes, preemption notifications, and on-demand
 // segment requests never race inside recoverEncoder.
@@ -203,9 +230,16 @@ func (r *Runtime) acquireEncoderRecoveryLock(ctx context.Context, sessionID stri
 			r.mu.Unlock()
 			return nil, true, nil
 		}
+		if x.givenUp {
+			r.mu.Unlock()
+			return nil, false, ErrNoEligibleTarget
+		}
 		if x.encoderRecoverDone != nil {
 			wait := x.encoderRecoverDone
 			r.mu.Unlock()
+			if !waitsForEncoder(ctx) {
+				return nil, false, errTryRunning
+			}
 			select {
 			case <-wait:
 				continue
@@ -242,9 +276,16 @@ func (r *Runtime) acquireLocalRecoveryLock(ctx context.Context, sessionID string
 			r.mu.Unlock()
 			return nil, true, nil
 		}
+		if x.givenUp {
+			r.mu.Unlock()
+			return nil, false, ErrNoEligibleTarget
+		}
 		if x.localRecoverDone != nil {
 			wait := x.localRecoverDone
 			r.mu.Unlock()
+			if !waitsForEncoder(ctx) {
+				return nil, false, errTryRunning
+			}
 			select {
 			case <-wait:
 				continue
@@ -274,6 +315,9 @@ func (r *Runtime) recoverSessionNow(ctx context.Context, sessionID string, force
 	if r == nil || sessionID == "" {
 		return ErrDenied
 	}
+	if r.silent() {
+		return ErrPending
+	}
 	r.mu.Lock()
 	x := r.executions[sessionID]
 	if r.closed || x == nil || x.stopping || x.retired || x.abandonedForLocal {
@@ -298,6 +342,7 @@ func (r *Runtime) recoverSessionNow(ctx context.Context, sessionID string, force
 		}
 		detector, probeErr := r.probeEncoder(ctx, &view)
 		if probeErr == nil {
+			r.recordBufferedProbe(&view, detector, nil)
 			return nil
 		}
 		if detector != "worker-boot-replaced" && detector != "encoder-retired" && detector != "status-denied" && detector != "status-unreachable" {
@@ -469,6 +514,10 @@ func localRecoveryRequest(base core.HLSRequest) core.HLSRequest {
 	q.Continuous = false
 	q.FirstSegmentAt = 0
 	q.Decision.ColdSourceOpening = false
+	// The player goes on with the lost server's init, and a card and a
+	// processor do not encode alike. An opening kept from here has no
+	// parameter sets in its pieces.
+	q.InitElsewhere, q.ReplaySource = true, ""
 	return q
 }
 
@@ -507,11 +556,13 @@ func (r *Runtime) recoverEncoderLocally(ctx context.Context, x *execution, next 
 
 	q := cloneAdmissionRequest(baseReq)
 	q.Resume = &core.HLSResume{FirstSegment: next, Generation: uint64(oldRoute.Fence.Generation + 1)}
+	q.WaitForEncoder = waitsForEncoder(ctx)
 	localSession, err := r.o.LocalRecovery.StartLocalRecovery(ctx, oldRoute.PlayID, q)
 	if err != nil || localSession == nil {
 		slog.Warn("local fixed-grid recovery failed; retrying seek-on-demand local takeover", "session", sessionID, "next", next, "err", err)
 		qFallback := cloneAdmissionRequest(baseReq)
 		qFallback.Resume = nil
+		qFallback.WaitForEncoder = q.WaitForEncoder
 		localSession, err = r.o.LocalRecovery.StartLocalRecovery(ctx, oldRoute.PlayID, qFallback)
 		if err != nil || localSession == nil {
 			if err == nil {
@@ -561,7 +612,7 @@ func (r *Runtime) recoverEncoderLocally(ctx context.Context, x *execution, next 
 	current.session = nil
 	current.adapter = nil
 	current.replacement = nil
-	current.failedSince = time.Time{}
+	current.failedSince, current.givenUp = time.Time{}, false
 	current.failedProbes = 0
 	current.route.Fence.Target = placement.Target{NodeID: r.o.Self.NodeID, Boot: r.o.Self.Boot}
 	r.mu.Unlock()
@@ -601,11 +652,18 @@ func (r *Runtime) recoverUnbufferedLocally(ctx context.Context, x *execution) er
 		r.mu.Unlock()
 		return nil
 	}
+	if stream := current.stream; stream != nil && stream.shown.Load() {
+		// Nothing can take it over: see continuousStream.
+		r.mu.Unlock()
+		stream.lose(sessionID)
+		return nil
+	}
 	oldRoute := current.route
 	localReq := localRecoveryRequest(current.initial.request)
 	r.mu.Unlock()
 
 	localReq.Resume = nil
+	localReq.WaitForEncoder = waitsForEncoder(ctx)
 	localSession, err := r.o.LocalRecovery.StartLocalRecovery(ctx, oldRoute.PlayID, localReq)
 	if err != nil || localSession == nil {
 		if err == nil {
@@ -641,7 +699,7 @@ func (r *Runtime) recoverUnbufferedLocally(ctx context.Context, x *execution) er
 	current.session = nil
 	current.adapter = nil
 	current.replacement = nil
-	current.failedSince = time.Time{}
+	current.failedSince, current.givenUp = time.Time{}, false
 	current.failedProbes = 0
 	current.route.Fence.Target = placement.Target{NodeID: r.o.Self.NodeID, Boot: r.o.Self.Boot}
 	r.mu.Unlock()
@@ -784,35 +842,18 @@ func (r *Runtime) recordLocalRecoveryEvent(ctx context.Context, oldRoute Route, 
 	_ = tx.Commit()
 }
 
-// probeUnbufferedForLocalRecovery probes an active unbuffered / non-fixed-grid
-// remote execution on a full-server node and transitions it to local recovery
-// when the remote worker is lost. Returns handled=true if Tick should skip
-// lease renewal for this execution.
-func (r *Runtime) probeUnbufferedForLocalRecovery(ctx context.Context, x *execution) (bool, error) {
-	detector, probeErr := r.probeEncoder(ctx, x)
+// checkUnbufferedRecovery returns true if Tick should skip lease renewal.
+func (r *Runtime) checkUnbufferedRecovery(ctx context.Context, x *execution, detector string, probeErr error) (bool, error) {
 	slog.Debug("unbuffered encoder recovery probe", "session", x.route.Fence.Session, "detector", detector)
 	if x.session.EncoderErr() == nil && time.Since(x.session.LastAccess()) > 2*time.Minute {
 		r.stopLocal(x.route.Fence.Session)
 		return true, nil
 	}
-	r.mu.Lock()
-	current := r.executions[x.route.Fence.Session]
-	if probeErr == nil && current != nil {
-		current.failedSince = time.Time{}
-		current.failedProbes = 0
+	probe, current := r.recordBufferedProbe(x, detector, probeErr)
+	if !current {
+		return true, ErrPending
 	}
-	if probeErr != nil && current != nil {
-		current.failedProbes++
-	}
-	if probeErr != nil && current != nil && current.failedSince.IsZero() {
-		current.failedSince = time.Now()
-	}
-	recoverNow := current != nil && current.failedProbes >= 3 && !current.failedSince.IsZero() && time.Since(current.failedSince) >= r.o.EncoderFailureGrace
-	r.mu.Unlock()
-	if !recoverNow && (detector == "worker-boot-replaced" || detector == "encoder-retired" || detector == "status-denied" || detector == "status-unreachable") {
-		recoverNow = true
-	}
-	if recoverNow {
+	if probe.recoverNow {
 		return true, r.recoverUnbufferedLocally(ctx, x)
 	}
 	if probeErr != nil {
@@ -952,10 +993,7 @@ func (r *Runtime) reconcileLocalFallbackFailed(ctx context.Context, x *execution
 			continue
 		}
 		if old.session != nil && old.session.EncoderErr() != nil {
-			c, cancel := context.WithTimeout(ctx, r.o.EncoderRPCDeadline)
-			_ = old.session.RetireEncoderContext(c)
-			_ = old.session.Reconcile(c)
-			cancel()
+			r.stopDisplacedEncoder(old)
 		}
 		workerDone := old.session != nil && old.session.EncoderErr() == nil
 		bootDead := !workerDone && r.retiredWorkerBoot(ctx, old.route.Fence) == nil
@@ -1064,7 +1102,7 @@ func (s *recoverySession) serveLocalFallbackSegment(w http.ResponseWriter, q *ht
 	var hist *bufferedSession
 	if n >= 0 && x.localFallbackFrom >= 0 && n < x.localFallbackFrom && (rung == "" || rung == "base") {
 		for _, old := range x.previous {
-			if int64(n) < old.supersededAt {
+			if old.holds(n) {
 				hist = old
 				break
 			}
@@ -1140,6 +1178,8 @@ type fallbackResponseWriter struct {
 	status      int
 	passthrough bool
 	intercepted bool
+
+	unreachableOnly bool
 }
 
 func (w *fallbackResponseWriter) Header() http.Header {
@@ -1154,7 +1194,8 @@ func (w *fallbackResponseWriter) WriteHeader(status int) {
 		return
 	}
 	w.status = status
-	if status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusNotFound || status == http.StatusConflict || status == http.StatusGatewayTimeout || status == http.StatusGone {
+	answered := status == http.StatusServiceUnavailable || status == http.StatusNotFound || status == http.StatusConflict
+	if status == http.StatusBadGateway || status == http.StatusGatewayTimeout || status == http.StatusGone || answered && !w.unreachableOnly {
 		w.intercepted = true
 		return
 	}
@@ -1189,6 +1230,18 @@ func (s *controlledSession) serveWithLocalFallback(
 	remoteServe func(http.ResponseWriter, *http.Request),
 	localServe func(core.HLSSession, http.ResponseWriter, *http.Request),
 ) {
+	s.serveFallback(w, q, false, remoteServe, localServe)
+}
+
+// serveFallback serves from the converting server, and from here once that one
+// is lost. With unreachableOnly, only an answer that did not come counts as lost.
+func (s *controlledSession) serveFallback(
+	w http.ResponseWriter,
+	q *http.Request,
+	unreachableOnly bool,
+	remoteServe func(http.ResponseWriter, *http.Request),
+	localServe func(core.HLSSession, http.ResponseWriter, *http.Request),
+) {
 	if local := s.localFallbackSession(); local != nil {
 		localServe(local, w, q)
 		return
@@ -1197,11 +1250,15 @@ func (s *controlledSession) serveWithLocalFallback(
 		http.Error(w, "execution stopped", http.StatusGone)
 		return
 	}
+	if s.r != nil && s.r.DistributedEnded(s.ID()) {
+		s.r.recoveryAnswer(w, s.ID())
+		return
+	}
 	if !s.canRecoverUnbufferedOnDemand() {
 		remoteServe(w, q)
 		return
 	}
-	fw := &fallbackResponseWriter{dst: w, headers: make(http.Header)}
+	fw := &fallbackResponseWriter{dst: w, headers: make(http.Header), unreachableOnly: unreachableOnly}
 	remoteServe(fw, q)
 	if !fw.intercepted && fw.status != 0 {
 		return
@@ -1213,7 +1270,9 @@ func (s *controlledSession) serveWithLocalFallback(
 		}
 	}
 	status := fw.status
-	if status == 0 || (status == http.StatusGone && s.r.isExecutionActive(s.ID())) {
+	// The server is lost, and the film may still go on: the app is to come back.
+	lost := status == http.StatusGone || status == http.StatusBadGateway || status == http.StatusGatewayTimeout
+	if status == 0 || lost && s.r.isExecutionActive(s.ID()) {
 		status = http.StatusServiceUnavailable
 	}
 	for k, v := range fw.headers {
@@ -1304,7 +1363,7 @@ func (s *controlledSession) ServeRungSegment(w http.ResponseWriter, q *http.Requ
 	)
 }
 
-func (s *controlledSession) ServeHTTP(w http.ResponseWriter, q *http.Request) {
+func (s *controlledSession) serveStream(w http.ResponseWriter, q *http.Request) {
 	s.serveWithLocalFallback(w, q,
 		func(rw http.ResponseWriter, r *http.Request) { s.Session.ServeHTTP(rw, r) },
 		func(local core.HLSSession, rw http.ResponseWriter, r *http.Request) {
@@ -1315,33 +1374,6 @@ func (s *controlledSession) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 			http.Error(rw, "unsupported representation", http.StatusUnprocessableEntity)
 		},
 	)
-}
-
-func (s *controlledSession) ServeSoftSubtitle(w http.ResponseWriter, q *http.Request, index int) bool {
-	if local := s.localFallbackSession(); local != nil {
-		if sub, ok := local.(interface {
-			ServeSoftSubtitle(http.ResponseWriter, *http.Request, int) bool
-		}); ok {
-			return sub.ServeSoftSubtitle(w, q, index)
-		}
-		return false
-	}
-	if s.Session == nil {
-		return false
-	}
-	if s.Session.ServeSoftSubtitle(w, q, index) {
-		return true
-	}
-	if q.Context().Err() == nil && s.canRecoverUnbufferedOnDemand() {
-		if local, err := s.r.recoverUnbufferedByID(q.Context(), s.ID()); err == nil && local != nil {
-			if sub, ok := local.(interface {
-				ServeSoftSubtitle(http.ResponseWriter, *http.Request, int) bool
-			}); ok {
-				return sub.ServeSoftSubtitle(w, q, index)
-			}
-		}
-	}
-	return false
 }
 
 func (s *controlledSession) LastAccess() time.Time {

@@ -8,13 +8,67 @@ import (
 
 var clientAddressHeaders = [...]string{"X-Forwarded-For", "Forwarded", "X-Real-IP", "CF-Connecting-IP", "True-Client-IP"}
 
-func hasForwardingAddresses(r *http.Request) bool {
+// ForwardingHeaders names the headers of r that speak of a client behind a
+// proxy, without what they say.
+func ForwardingHeaders(r *http.Request) []string {
+	var names []string
 	for _, name := range clientAddressHeaders {
 		if len(r.Header.Values(name)) > 0 {
-			return true
+			names = append(names, name)
 		}
 	}
-	return len(r.Header.Values("Via")) > 0
+	if len(r.Header.Values("Via")) > 0 {
+		names = append(names, "Via")
+	}
+	return names
+}
+
+// nearestClient walks a chain from the nearest hop outwards and returns the
+// first public one, or else the nearest private one that is not a trusted
+// proxy, or else the outermost proxy. A hop it meets on the way that is not
+// an address leaves the client unknown.
+func nearestClient(hops []string, trusted []netip.Prefix) netip.Addr {
+	var nearest, lastTrusted netip.Addr
+	for i := len(hops) - 1; i >= 0; i-- {
+		hop := parseForwardedAddr(hops[i])
+		if !hop.IsValid() {
+			return netip.Addr{}
+		}
+		if isTrustedAddr(hop, trusted) {
+			lastTrusted = hop
+			continue
+		}
+		if !LAN(hop) {
+			return hop
+		}
+		if !nearest.IsValid() {
+			nearest = hop
+		}
+	}
+	if nearest.IsValid() {
+		return nearest
+	}
+	return lastTrusted
+}
+
+// forwardedNodes lists the "for" of every element of a Forwarded header,
+// empty where an element has none or more than one.
+func forwardedNodes(values []string) []string {
+	var nodes []string
+	for _, element := range strings.Split(strings.Join(values, ","), ",") {
+		node, found := "", 0
+		for _, part := range strings.Split(element, ";") {
+			key, value, ok := strings.Cut(strings.TrimSpace(part), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(key), "for") {
+				node, found = value, found+1
+			}
+		}
+		if found != 1 {
+			node = ""
+		}
+		nodes = append(nodes, node)
+	}
+	return nodes
 }
 
 // forwardedClient evaluates each chain independently. Address headers must

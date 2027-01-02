@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/subtext"
+	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/ramcache"
 	"github.com/braedonsaunders/ether/internal/textclip"
@@ -51,7 +53,6 @@ type options struct {
 	hardwareIdentity                  func() ([]string, error)
 	hardwareProbeIdle                 func() bool
 	channelCheckReady                 func() bool
-	firstSync                         func() bool
 	hardwareSource                    *Manager
 	memoryCache                       *ramcache.Cache
 	cpuLoad                           func() float64
@@ -67,6 +68,7 @@ type options struct {
 	deferDetection                    bool
 	hardwareOnly                      bool
 	idleTimeout                       time.Duration
+	heardFrom                         func() time.Time
 	segmentTimeout                    time.Duration
 	segmentTimeoutSet                 bool
 	// segmentPadLimit bounds padding a slow segment (segment_padding.go).
@@ -87,6 +89,7 @@ type options struct {
 	now            func() time.Time
 	restartAhead   time.Duration
 	maxAhead       time.Duration
+	burnRest       time.Duration // between two tries for refused subtitle lines
 	keepBehind     time.Duration
 	pollInterval   time.Duration
 	segmentURI     func(n int, container string) string
@@ -131,6 +134,7 @@ func defaultOptions() options {
 		httpWriteTimeout: 0,
 		restartAhead:     24 * time.Second,
 		maxAhead:         2 * time.Minute,
+		burnRest:         burnRest,
 		keepBehind:       3 * time.Minute,
 		pollInterval:     150 * time.Millisecond,
 		segmentURI:       SegmentName,
@@ -183,10 +187,6 @@ func WithChannelCheckReady(ready func() bool) Option {
 	return func(o *options) { o.channelCheckReady = ready }
 }
 
-// WithFirstSync tells when a new server fetches its first catalogue. The HDR speed
-// is not measured beside that; the channel check, which channels need, is.
-func WithFirstSync(running func() bool) Option { return func(o *options) { o.firstSync = running } }
-
 // WithHardwareCapabilitySource lets a node-local executor use the server's
 // detection facts with its own sessions, capability caches and process worker.
 func WithHardwareCapabilitySource(source *Manager) Option {
@@ -226,8 +226,24 @@ func withDeviceProber(stat func(string) bool, render func() []string, vendor fun
 	}
 }
 
+func withBurnRest(d time.Duration) Option { return func(o *options) { o.burnRest = d } }
+
 // WithIdleTimeout sets how long an unrequested session lives (default 2m).
 func WithIdleTimeout(d time.Duration) Option { return func(o *options) { o.idleTimeout = d } }
+
+// WithHeardFrom sets since when players can be heard again after a time in which
+// every request was refused. Nobody's silence counts from before that.
+func WithHeardFrom(f func() time.Time) Option { return func(o *options) { o.heardFrom = f } }
+
+// silence is how long a player that last asked at last has been silent.
+func (m *Manager) silence(last, now time.Time) time.Duration {
+	if m != nil && m.opts.heardFrom != nil {
+		if from := m.opts.heardFrom(); from.After(last) {
+			last = from
+		}
+	}
+	return now.Sub(last)
+}
 
 // WithMemoryCache retains completed muxer output for repeated playback reads.
 func WithMemoryCache(cache *ramcache.Cache) Option {
@@ -349,8 +365,8 @@ type Manager struct {
 	hardwareKeys            atomic.Pointer[hardwareInputKeys]
 	hwRetestEpoch           atomic.Uint64
 	hardwareVerdictRevision atomic.Uint64
-	hardwareSpeedRevision   atomic.Uint64
 	hardwareSourceDone      chan struct{}
+	processorWork           atomic.Int32   // conversions that run on the processor
 	channels                *channelLedger // processor time of Live TV against on-demand work
 	channelWatch            sync.Once
 	channelCheck            channelCheck
@@ -365,33 +381,30 @@ type Manager struct {
 	// result (or failed for good, or the manager closed). With deferred
 	// detection, hwStart starts it once and rtxGOOS is kept for the RTX
 	// setup that starts with it.
-	hwReady         chan struct{}
-	hwReadyOnce     sync.Once
-	hwStart         sync.Once
-	rtxGOOS         string
-	retired         []*hardwareState
-	textCues        textCueStore
-	slotChanged     chan struct{}
-	slotViewers     list.List
-	slotHolders     []*transcodeSlot
-	onSlotChange    []func()
-	onChangeHooks   []func()
-	hwGate          *hardwareCapacity
-	hwFailed        map[hardwareRoute]time.Time
-	hwLastWorking   bool
-	hwWorkingKnown  bool
-	hwCooldownTimer *time.Timer
-	subtitleMu      sync.Mutex
-	continuousWG    sync.WaitGroup
-	slateMu         sync.Mutex
-	subtitles       subtitleCache
+	hwReady        chan struct{}
+	hwReadyOnce    sync.Once
+	lookBegan      atomic.Int64 // when the first detection was asked for
+	hwStart        sync.Once
+	rtxGOOS        string
+	retired        []*hardwareState
+	textCues       textCueStore
+	slotChanged    chan struct{}
+	slotViewers    list.List
+	slotHolders    []*transcodeSlot
+	onSlotChange   []func()
+	onChangeHooks  []func()
+	hwGate         *hardwareCapacity
+	hwLastWorking  bool
+	hwWorkingKnown bool
+	subtitleMu     sync.Mutex
+	continuousWG   sync.WaitGroup
+	slateMu        sync.Mutex
+	subtitles      subtitleCache
 
 	// qsvModeFailed holds Quick Sync rate controls whose encode failed on a
 	// device during playback (qsv.go). Guarded by qsvModeMu.
 	qsvModeMu     sync.Mutex
 	qsvModeFailed map[qsvModeFailure]bool
-
-	liveDecodeSpeeds liveDecodeSpeeds
 
 	// subtitleSlotsCh bounds concurrent StreamSubtitle readers.
 	subtitleSlotsCh    chan struct{}
@@ -411,23 +424,19 @@ type Manager struct {
 	reaperDone         chan struct{}
 	shutdownWorkers    chan struct{}
 
-	log    *slog.Logger
-	opts   options
-	runner Runner
-	// Avoid immediately reusing a failed progressive hardware encoder on a
-	// client retry, including a retry that creates a new session.
-	// Sticky for the lifetime of this manager, keyed by release ID.
-	softwareDecodeReleases sync.Map
-	activeTranscodes       atomic.Int32
-	seekPreviews           atomic.Pointer[Thumbnails]
-	remoteDelivery         atomic.Pointer[func(RemoteDeliveryEvent)]
-	tempDir                string
+	log              *slog.Logger
+	opts             options
+	runner           Runner
+	activeTranscodes atomic.Int32
+	seekPreviews     atomic.Pointer[Thumbnails]
+	encodeBehindAt   atomic.Int64 // UnixNano of the last encoding sample slower than its video
+	remoteDelivery   atomic.Pointer[func(RemoteDeliveryEvent)]
+	tempDir          string
 	// graphErr is the latest owner-visible reason a graph could not be built.
 	graphErr string
 
-	mu         sync.Mutex
-	cfg        config.Transcode
-	liveSDRCtx context.Context
+	mu  sync.Mutex
+	cfg config.Transcode
 	// throttleSeconds mirrors cfg.ThrottleSeconds for sessions, which read it
 	// under their own lock and must not take the manager's.
 	throttleSeconds atomic.Int64
@@ -478,7 +487,7 @@ func New(cfg config.Transcode, logger *slog.Logger, opts ...Option) (*Manager, e
 	m.hwGate = gate
 	m.channels = newChannelLedger()
 	m.channels.cost = m.channelCost
-	m.runner = hardwareRunner{Runner: o.runner, gate: gate, log: m.log, channels: m.channels}
+	m.runner = hardwareRunner{Runner: o.runner, gate: gate, log: m.log, channels: m.channels, processor: &m.processorWork}
 	m.throttleSeconds.Store(int64(cfg.ThrottleSeconds))
 	m.pauseRetention.Store(int64(o.pauseRetention))
 	m.tempDir = cfg.TempDir
@@ -510,7 +519,17 @@ func New(cfg config.Transcode, logger *slog.Logger, opts ...Option) (*Manager, e
 		}
 		if boot, bootKeys := m.restoreHardware(st, cfg, f); boot != nil {
 			keys, err := m.hardwareInputIdentity(context.Background(), cfg, st)
-			if err == nil && (keys.full == bootKeys.full || keys.compatible != "" && keys.compatible == bootKeys.compatible) {
+			same := err == nil && (keys.full == bootKeys.full || keys.compatible != "" && keys.compatible == bootKeys.compatible)
+			if !same && boot.hw.Name != AccelNone && boot.chosenBy(cfg) {
+				// Something about the card, its driver or the tools has changed.
+				// Use the card that was found last; the detection corrects it.
+				boot.forgetDecodeChecks()
+				boot.unsettled, same = true, true
+				if err != nil {
+					keys = hardwareInputKeys{}
+				}
+			}
+			if same {
 				st, saved, checked = boot, bootKeys, keys
 				verified := keys
 				if keys.full != saved.full || boot.unsettled {
@@ -1006,44 +1025,14 @@ func (m *Manager) decideFor(st *hardwareState, info core.MediaInfo, caps core.Cl
 	}
 	pol := m.policyFor(st)
 	d := Decide(info, caps, opts, pol)
-	sdrCodec := ""
 	if fallback, ok := m.vaapiHDRFallback(st, info, caps, opts, pol, d); ok {
-		d, sdrCodec = fallback, fallback.VideoCodec
+		d = fallback
 	} else if opts.BudgetedDolbyVisionEncode && d.EncodesVideo(info) && d.VideoCodec == "hevc" &&
 		!d.ToneMap && keepsHDR(info.Video()) && !hasBudgetedMain10Encoder(st, info, d) {
 		// Generic HEVC capability includes eight-bit hardware. Check the
 		// Main10 route with the bitrate control required by adaptive HLS.
 		caps.HDR10 = false
 		d = Decide(info, caps, opts, pol)
-	}
-	uncapped := d
-	capacityLimited, calibrationPending := false, false
-	for range 3 {
-		route := d
-		if caps.StartupAVC && d.VideoCodec == "h264" {
-			// The broker sets the negotiated level after choosing a height.
-			// Use the encoder that will actually run for the capacity check.
-			route.StartupAVC, route.H264Level = true, 1
-		}
-		capH, pending := toneMapHeightCap(st, info, route)
-		if capH <= 0 || (opts.ToneMapMaxHeight > 0 && opts.ToneMapMaxHeight <= capH) {
-			break
-		}
-		opts.ToneMapMaxHeight = capH
-		d = decide(info, caps, opts, pol, sdrCodec)
-		capacityLimited = capacityLimited || !pending
-		calibrationPending = calibrationPending || pending
-	}
-	switch {
-	case d.ToneMap && capacityLimited:
-		d.ReasonCode = ReasonEncoderToneMapCapacity
-		d.Reason = strings.Replace(d.Reason, clientToneMapLimitReason, "tone-map output limited by server encoder capacity", 1)
-	case d.ToneMap && calibrationPending:
-		d.ReasonCode = ReasonEncoderToneMapCalibrationPending
-		d.Reason = strings.Replace(d.Reason, clientToneMapLimitReason, "tone-map speed at higher quality has not been confirmed yet", 1)
-	}
-	if d.ToneMap && calibrationPending && uncapped.VideoCodec == d.VideoCodec && uncapped.MaxHeight > d.MaxHeight {
-		d.ToneMapCalibrationMaxHeight = uncapped.MaxHeight
 	}
 	return m.enhanceDecision(info, caps, opts, d, pol)
 }
@@ -1071,6 +1060,24 @@ func randomHex(n int) string {
 // governor clamp or a lower rung is being encoded. All encoders sharing a
 // non-empty multiviewGroup share one slot. Caller holds m.mu.
 func (m *Manager) encodingLocked(except string) int {
+	current := m.sessions[except]
+	return m.countEncodingLocked(func(life *encoderLifetime) bool {
+		// planning a replacement; admission still requires old Close
+		return except != "" && current != nil && current.encoder == life
+	}, "")
+}
+
+// encodingWithoutLocked counts the videos converted for plays other than one:
+// its own encoder, running or still draining, and a slot held here for another
+// server's start of it, are left out.
+func (m *Manager) encodingWithoutLocked(session, play string) int {
+	return m.countEncodingLocked(func(life *encoderLifetime) bool {
+		// The source is written before the ID is claimed.
+		return life.id != "" && (life.id == session || play != "" && life.sourceID == play)
+	}, session)
+}
+
+func (m *Manager) countEncodingLocked(skip func(*encoderLifetime) bool, skipSlot string) int {
 	n := 0
 	var groups map[string]struct{}
 	addGroup := func(g string) {
@@ -1088,6 +1095,9 @@ func (m *Manager) encodingLocked(except string) int {
 			continue
 		}
 		countedHolders++
+		if skipSlot != "" && h.session == skipSlot {
+			continue
+		}
 		if h.multiviewGroup != "" {
 			addGroup(h.multiviewGroup)
 			continue
@@ -1098,8 +1108,8 @@ func (m *Manager) encodingLocked(except string) int {
 		n += m.downloadEncodes - countedHolders
 	}
 	for life := range m.encoders {
-		if current := m.sessions[except]; except != "" && current != nil && current.encoder == life {
-			continue // planning a replacement; admission still requires old Close
+		if skip(life) {
+			continue
 		}
 		if life.encoding.Load() || life.runs.Load() > 0 {
 			if life.multiviewGroup != "" {
@@ -1131,6 +1141,21 @@ func (m *Manager) groupEncodingCountLocked(group string) int {
 }
 
 func (m *Manager) transcodeFullLocked(group, except string) bool {
+	return m.encodersReachLocked(m.encoderLimitLocked(), group, except)
+}
+
+// crowdedLocked reports that background work gives way to a viewer. With
+// "Automatic" a card has no limit, but downloads and previews still keep to the
+// number that the processor would get. The owner's own number counts for all.
+func (m *Manager) crowdedLocked(group, except string) bool {
+	limit := m.encoderLimitLocked()
+	if limit == 0 && m.cfg.MaxTranscodes == config.AutomaticTranscodes {
+		limit = automaticEncoderLimit(false, hoststat.CPUAllowance().Cores)
+	}
+	return m.encodersReachLocked(limit, group, except)
+}
+
+func (m *Manager) encodersReachLocked(limit int, group, except string) bool {
 	if group != "" {
 		inGroup := m.groupEncodingCountLocked(group)
 		if inGroup >= maxMultiviewGroupEncoders {
@@ -1140,7 +1165,6 @@ func (m *Manager) transcodeFullLocked(group, except string) bool {
 			return false
 		}
 	}
-	limit := m.encoderLimitLocked()
 	return limit > 0 && m.encodingLocked(except) >= limit
 }
 
@@ -1167,6 +1191,7 @@ func (m *Manager) StartHLS(ctx context.Context, req core.HLSRequest) (core.HLSSe
 
 func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encoderLifetime, hardwareSession string, warmAt ...int) (result core.HLSSession, resultErr error) {
 	setupStarted := time.Now()
+	life.sourceID = req.ActivitySourceID
 	defer life.finishWork()
 	defer func() {
 		if result == nil {
@@ -1184,6 +1209,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	if req.RecoveryStart != nil {
 		return nil, ErrRecoveryUnsupported
 	}
+	m.prepareEncoder(ctx, req.Decision.EncodesVideo(req.Info))
 	hw := m.hardware()
 	var slateData []byte
 	if len(req.SlateText) > 0 {
@@ -1252,11 +1278,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	if v != nil && v.DolbyVision && v.DolbyVisionProfile == 5 && !d.VideoCopy && !hw.feat.hasFilter("tonemapx") {
 		return nil, errors.New("transcode: DoVi (Profile 5) color space is not supported")
 	}
-	// A transient HDR to SDR capacity check is advisory until segmented
-	// VOD has tried other devices, sizes and the software encoder.
-	deferToneCapacity := !req.LiveInput && proto != core.ProtocolHTTP && !enhancementSelected(d)
-	if err := m.admitReplacementDecisionFor(hw, req.Info, d, hardwareSession); err != nil &&
-		!(deferToneCapacity && errors.Is(err, ErrVAAPIToneCapacity)) {
+	if err := m.admitDecisionFor(hw, req.Info, d); err != nil {
 		var graphErr *GraphError
 		if errors.As(err, &graphErr) {
 			m.noteGraphError(err)
@@ -1421,6 +1443,15 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	if ValidCopyTimeline(req) {
 		adapt.FastStart, adapt.Governor, adapt.Ladder = false, false, false
 	}
+	// A VOD playlist may be read only once. Size processor-heavy
+	// HDR conversions before publishing either the base or any alternatives.
+	autoTone := !req.LiveInput && !req.ArchiveInput && !req.QualityPinned && req.Resume == nil && req.RecoveryStart == nil
+	if autoTone {
+		toneLimit := m.processorHDRLimit(hw, req.Info, d)
+		if toneLimit > 0 {
+			d = lowerEncodeDecision(runSpec{Info: req.Info, Decision: d}, toneLimit, lowerQualityForSpeed)
+		}
+	}
 	req.AdaptiveHLS = req.AdaptiveHLS && proto == core.ProtocolHLS && !req.LiveInput && v != nil
 	if req.AdaptiveHLS {
 		req.LazyStart, req.Continuous = true, true
@@ -1440,18 +1471,6 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 			fixedSlowBase = ladderCapReason != ""
 		} else {
 			d, ladderCapReason = capacity.capBase(d)
-			if d.ToneMapCalibrationMaxHeight > d.MaxHeight {
-				upper := d
-				upper.MaxHeight = d.ToneMapCalibrationMaxHeight
-				if reason := capacity.rejection(upper); reason != "" {
-					// A later calibration may qualify this size for a new
-					// session. Keep the current base at its admitted size.
-					d.ToneMapCalibrationMaxHeight = 0
-					if ladderCapReason == "" {
-						ladderCapReason = reason
-					}
-				}
-			}
 		}
 	}
 	var basePeak int
@@ -1501,6 +1520,12 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		}
 		rungs = allowed
 	}
+	if autoTone && len(rungs) > 1 {
+		kept := slices.DeleteFunc(rungs[1:], func(r rung) bool {
+			return m.processorHDRLimit(hw, req.Info, r.decision) > 0
+		})
+		rungs = rungs[:1+len(kept)]
+	}
 	if checkLadderSpeed && (automaticLadder || req.SDRFallbackRungID != "") {
 		kept := rungs[:1]
 		for _, rung := range rungs[1:] {
@@ -1531,17 +1556,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		for i := range rungs {
 			encoder, _ := (runSpec{Info: req.Info, Decision: rungs[i].decision, Accel: hw.hw, Features: hw.feat, AdaptiveHLS: true}).videoEncoder()
 			rung := &rungs[i]
-			if i == 0 && !req.QualityPinned && !d.StartupAVC && d.ToneMapCalibrationMaxHeight > d.MaxHeight &&
-				proto == core.ProtocolHLS && (d.Container == ContainerFMP4 || d.Container == ContainerMPEGTS && !req.StableTSOpening) {
-				width, height := rung.width, rung.height
-				target := d
-				target.MaxHeight = d.ToneMapCalibrationMaxHeight
-				rung.width, rung.height = decisionOutputSize(v, target)
-				setAdaptiveRungCodecs(req.Info, rung, v, encoder, true)
-				rung.width, rung.height = width, height
-			} else {
-				setAdaptiveRungCodecs(req.Info, rung, v, encoder, true)
-			}
+			setAdaptiveRungCodecs(req.Info, rung, v, encoder, true)
 		}
 		d = rungs[0].decision
 	} else if req.SDRFallbackRungID != "" && v != nil {
@@ -1759,13 +1774,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		}
 		if err == nil {
 			_, hardware := picked.videoEncoder()
-			if canUseCopy && hardware {
-				speed := m.measuredEncodeSpeed(picked, continuationCommand(picked))
-				if speed > 0 && speed < 1 {
-					picked.hardwareReservation.release()
-					err = errEncodeTooSlow
-				}
-			} else if canUseCopy && (!exactSoftwareCodec(picked) || graphFailure(picked) != nil) {
+			if canUseCopy && !hardware && (!exactSoftwareCodec(picked) || graphFailure(picked) != nil) {
 				err = errNoContinuation
 			}
 		}
@@ -2053,7 +2062,12 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		tracks = len(rungs) // one segment track per rung
 	}
 	if req.Resume != nil && plan != nil && total > 0 && startSeg >= total {
-		return nil, errors.New("transcode: resume segment outside authored timeline")
+		if startSeg > total {
+			return nil, errors.New("transcode: resume segment outside authored timeline")
+		}
+		// The viewer was handed the last segment, as after a skip to the end.
+		// Nothing follows it, and they may still go back: start at the last.
+		startSeg = total - 1
 	}
 
 	// One bounded packet sample provides representative copy bandwidth
@@ -2345,6 +2359,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	s.textSubtitleStreams = append([]int(nil), req.TextSubtitleStreams...)
 	s.textSubtitleSource = req.TextSubtitleSource
 	s.seekableTextSubtitles = req.SeekableTextSubtitles
+	s.initElsewhere = req.InitElsewhere
 	if s.textSubtitleSource == "" {
 		s.textSubtitleSource = req.ReleaseID
 	}
@@ -2355,6 +2370,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		return nil, core.ErrNotAvailable
 	}
 	s.mu.Lock()
+	s.liveInputGiven, s.forceCPU = req.LiveInputGiven, req.WithoutCard
 	s.qualityPinned = req.QualityPinned
 	s.copyRecovery, s.recoveryLadder = req.CopyRecovery, req.CopyRecovery != nil
 	s.autoEncodeQuality = autoQuality
@@ -2603,7 +2619,7 @@ func (m *Manager) reapIdle(now time.Time) {
 		if h.busy() {
 			continue
 		}
-		if idle := now.Sub(h.LastAccess()); idle > m.opts.idleTimeout {
+		if idle := m.silence(h.LastAccess(), now); idle > m.opts.idleTimeout {
 			h.log.Info("closing idle http session", "idle", idle.Round(time.Second))
 			_ = h.Close()
 		}
@@ -2640,7 +2656,6 @@ func (m *Manager) Close() error {
 	m.mu.Lock()
 	if !m.closed {
 		m.closed = true
-		m.stopCooldownTimerLocked()
 		if m.rtxSetup != nil {
 			m.rtxSetup.cancel()
 		}
@@ -2740,8 +2755,7 @@ func (m *Manager) drainShutdownWorkers(done chan struct{}, legacyHTTP []*httpSes
 	}
 	if m.hwDetect != nil {
 		<-m.hwDetect.done
-		if (m.hwDetect.forceDecodeEpoch > m.hwDetect.doneEpoch || m.hwDetect.faultEpoch != m.hwDetect.recoveryEpoch) &&
-			m.hwDetect.savedKey != "" {
+		if m.hwDetect.forceDecodeEpoch > m.hwDetect.doneEpoch && m.hwDetect.savedKey != "" {
 			m.invalidateHardwareCache(m.hwDetect.savedKey)
 		}
 	}

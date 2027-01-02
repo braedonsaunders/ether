@@ -91,11 +91,11 @@ func TestLastPlayedPreservesHealthVerifiedFromLiveAndDisk(t *testing.T) {
 
 	check := func(path string) {
 		t.Helper()
-		got := h.m.lastPlayedResolution(ctx, owner.ID, title, profile, caps)
+		got := h.m.lastPlayedResolution(ctx, owner, title, profile, caps)
 		if got == nil || !got.HealthVerified {
 			t.Fatalf("%s: lastPlayedResolution = %+v, want health-verified release", path, got)
 		}
-		got = h.m.resumeResolution(ctx, owner.ID, movieKey, profile, caps, title.Language)
+		got = h.m.resumeResolution(ctx, owner, movieKey, profile, caps, title.Language)
 		if got == nil || !got.HealthVerified {
 			t.Fatalf("%s: resumeResolution = %+v, want health-verified release", path, got)
 		}

@@ -62,7 +62,7 @@ func TestKeepStoredEvidence(t *testing.T) {
 						s = fresh()
 					}
 					defer s.Close()
-					title := &core.Title{Key: core.EpisodeKey(456, 7, 3), Type: core.TypeEpisode, ShowTitle: "Los Simpson", ShowOriginalTitle: "The Simpsons", ShowYear: 1989, ShowIDs: core.IDs{TMDB: 456}, Season: 7, Episode: 3, Title: "Episodio", Language: "en"}
+					title := &core.Title{Key: core.EpisodeKey(456, 7, 3), Type: core.TypeEpisode, ShowTitle: "Los Simpson", ShowOriginalTitle: "The Simpsons", ShowYear: 1989, ShowIDs: core.IDs{TMDB: 456}, Season: 7, Episode: 3, Title: "Episodio", Language: "en", Released: time.Date(1995, 10, 1, 0, 0, 0, 0, time.UTC)}
 					if other {
 						title.ShowIDs.TMDB++
 					}

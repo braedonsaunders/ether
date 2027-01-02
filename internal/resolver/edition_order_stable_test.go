@@ -271,7 +271,7 @@ func checkPlexMenuStable(t *testing.T, tc plexMenuCase) {
 		file := files[id]
 		// The last Auto play delivered this copy.
 		svc := newService(true)
-		svc.RecordDeliveredAuto(ctx, base, &core.Resolution{Release: file})
+		svc.PrepareDeliveredAutoNote(ctx, base, &core.Resolution{Release: file})()
 		got := menu(svc, base)
 		if got[0].Release.ID != file.ID {
 			t.Fatalf("after Auto played %s it shows %s", file.ID, got[0].Release.ID)

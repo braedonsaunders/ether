@@ -27,7 +27,15 @@ type detailVariantSnapshot struct {
 	variants      []core.ReleaseVariant
 	until         time.Time
 	pending       bool
+	outdated      bool // a refresh arrived while pending: the worker may have read older facts
 	searchExpires time.Time
+}
+
+// expire makes the next read rebuild the menu, including one that a worker
+// is still building. The caller holds bgMu.
+func (v *detailVariantSnapshot) expire() {
+	v.until = time.Time{}
+	v.outdated = v.pending
 }
 
 type detailVariantTitleKey struct {
@@ -60,16 +68,46 @@ type detailVariantCacheKey struct {
 	PresentedAudioLanguages []string
 	Prefer                  string
 	Exclude                 []string
-	SetAsideSlow            []string
 	Limit                   int
 	Slots                   bool
 
 	ClientDeliveryBudgetKbps int
+	Resume                   bool
+	OwnFiles                 uint64 // a file of the title was measured since
+	Generation               uint64 // a menu begun before an invalidation is not found after it
+}
+
+// detailSettings is the fingerprint of the quality and resolver settings of one
+// configuration.
+type detailSettings struct {
+	revision uint64
+	sum      [32]byte
+}
+
+// detailSettingsSum encodes those settings once per configuration. Every title
+// of a page asks for it.
+func (s *Service) detailSettingsSum() ([32]byte, error) {
+	s.cfgMu.RLock()
+	quality, resolver, revision := s.quality, s.rcfg, s.cfgRevision
+	s.cfgMu.RUnlock()
+	if kept := s.detailSettings.Load(); kept != nil && kept.revision == revision {
+		return kept.sum, nil
+	}
+	encoded, err := json.Marshal([]any{quality, resolver})
+	if err != nil {
+		return [32]byte{}, err
+	}
+	sum := sha256.Sum256(encoded)
+	s.detailSettings.Store(&detailSettings{revision, sum})
+	return sum, nil
 }
 
 func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots bool) ([32]byte, error) {
 	ck := detailVariantCacheKey{
 		ClientDeliveryBudgetKbps: req.ClientDeliveryBudgetKbps,
+		Resume:                   req.ResumePlayback,
+		OwnFiles:                 s.OwnFilesRevision(req.Title),
+		Generation:               s.detailGeneration.Load(),
 		Title: detailVariantTitleKey{
 			MoviePublication: releasepolicy.MoviePublicationFor(req.Title, s.now()),
 			Bound:            s.boundContent(req.Title),
@@ -86,7 +124,6 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 		PresentedAudioLanguages: req.PresentedAudioLanguages,
 		Prefer:                  req.Prefer,
 		Exclude:                 req.Exclude,
-		SetAsideSlow:            req.SetAsideSlow,
 		Limit:                   limit,
 		Slots:                   slots,
 	}
@@ -122,7 +159,11 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 		}
 	}
 	videoOff, remoteCap := s.transcodeSettingsFor(req.Client)
-	encoded, err := json.Marshal([]any{keyBuf.Bytes(), decoderMaps, s.qualityCfg(), s.resolverCfg(), videoOff, remoteCap})
+	settings, err := s.detailSettingsSum()
+	if err != nil {
+		return [32]byte{}, err
+	}
+	encoded, err := json.Marshal([]any{keyBuf.Bytes(), decoderMaps, settings[:], s.playbackAccounts(), videoOff, remoteCap})
 	if err != nil {
 		return [32]byte{}, err
 	}
@@ -140,7 +181,7 @@ type versionRanking struct {
 func (s *Service) versionRankingKey(req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, pinID string) ([32]byte, bool) {
 	videoOff, _ := s.transcodeSettingsFor(req.Client)
 	if videoOff || req.Client.Protocol != "vela" || req.Client.Download || !core.IsAutoVersionSelector(req.Prefer) ||
-		req.PreferredOnly || pinID != "" || len(req.Exclude)+len(req.ExcludeReleases)+len(req.SetAsideSlow) != 0 {
+		req.PreferredOnly || pinID != "" || len(req.Exclude)+len(req.ExcludeReleases) != 0 {
 		return [32]byte{}, false
 	}
 	req.Prefer, req.PlayedRelease, req.PlayedSelector, req.PresentedAudioLanguages = "", "", "", nil
@@ -229,7 +270,7 @@ func (s *Service) retainDetailAuto(req core.ResolveRequest, previous, next []cor
 		return cloneDetailVariants(previous)
 	}
 	auto := next[0]
-	if !auto.Auto || auto.Pinned || auto.Remembered {
+	if !auto.Auto || auto.Pinned || auto.Remembered || auto.StartsOnFile {
 		return next
 	}
 	if auto.Release.ID == prior.Release.ID {
@@ -263,8 +304,13 @@ func (s *Service) retainDetailMenu(req core.ResolveRequest, previous, next []cor
 		return v.Release.ID != "" && !strings.HasPrefix(v.Release.ID, core.VersionSelectorPrefix)
 	}) {
 		// Keep the prior menu only while its concrete sources remain eligible.
+		// An empty row stood for a copy that the search could still find. It goes
+		// once the new menu lists it no longer.
 		available := slices.DeleteFunc(cloneDetailVariants(previous), func(v core.ReleaseVariant) bool {
-			return (v.Release.ID != v.ID || v.EditionSlot) && s.VersionSourceUnavailable(req.Title.Key, v.Release)
+			if v.Release.ID == v.ID && !v.EditionSlot {
+				return !v.Auto && len(next) > 0 && !slices.ContainsFunc(next, func(n core.ReleaseVariant) bool { return n.ID == v.ID })
+			}
+			return s.VersionSourceUnavailable(req.Title.Key, v.Release)
 		})
 		if len(available) > len(next) && available[0].Auto {
 			mobile := req.Client.Protocol == "plex" && clientreg.AndroidMobile(req.Client)
@@ -412,22 +458,27 @@ func (s *Service) cachedSlotMenu(ctx context.Context, req core.ResolveRequest, l
 	return nil
 }
 
-func (s *Service) detailVariantRead(requestCtx context.Context, req core.ResolveRequest, limit int, key [32]byte, searchExpires time.Time) ([]core.ReleaseVariant, bool, error) {
+// detailVariantRead hands out the stored menu and starts a refresh when it has
+// aged. current says whether these very rows were built from searchExpires'
+// inputs, fresh or not: the refresh may store a newer menu before the caller
+// looks again.
+func (s *Service) detailVariantRead(requestCtx context.Context, req core.ResolveRequest, limit int, key [32]byte, searchExpires time.Time) (rows []core.ReleaseVariant, fresh, current bool, err error) {
 	now := s.now()
 	s.bgMu.Lock()
 	entry := s.detailVariants[key]
 	if entry != nil && now.Before(entry.until) && entry.searchExpires.Equal(searchExpires) {
 		result := cloneDetailVariants(entry.variants)
 		s.bgMu.Unlock()
-		return result, true, nil
+		return result, true, true, nil
 	}
 	var stale []core.ReleaseVariant
 	if entry != nil && len(entry.variants) > 0 {
 		stale = cloneDetailVariants(entry.variants)
+		current = entry.searchExpires.Equal(searchExpires)
 	}
 	if s.bgClosed || (entry != nil && entry.pending) || s.detailVariantWorkers >= 2 {
 		s.bgMu.Unlock()
-		return stale, false, nil
+		return stale, false, current, nil
 	}
 	// Gob retains runtime-only identity facts (including alternative titles)
 	// that JSON intentionally omits. Serialize once to own the request's slices
@@ -435,7 +486,7 @@ func (s *Service) detailVariantRead(requestCtx context.Context, req core.Resolve
 	var request bytes.Buffer
 	if err := gob.NewEncoder(&request).Encode(req); err != nil {
 		s.bgMu.Unlock()
-		return stale, false, err
+		return stale, false, current, err
 	}
 	if s.detailVariants == nil {
 		s.detailVariants = make(map[[32]byte]*detailVariantSnapshot)
@@ -448,7 +499,7 @@ func (s *Service) detailVariantRead(requestCtx context.Context, req core.Resolve
 		}
 		if len(s.detailVariants) >= 128 {
 			s.bgMu.Unlock()
-			return stale, false, nil
+			return stale, false, current, nil
 		}
 	}
 	if entry == nil {
@@ -470,7 +521,7 @@ func (s *Service) detailVariantRead(requestCtx context.Context, req core.Resolve
 		s.detailVariantWorkers--
 		s.bgMu.Unlock()
 		s.bgWG.Done()
-		return stale, false, err
+		return stale, false, current, err
 	}
 	// Only the caller that started this refresh owns its completion.
 	// The menu still builds under the resolver's lifetime after a disconnect.
@@ -502,9 +553,12 @@ func (s *Service) detailVariantRead(requestCtx context.Context, req core.Resolve
 		} else if len(entry.variants) == 0 && s.detailVariants[key] == entry {
 			delete(s.detailVariants, key)
 		}
+		if entry.outdated {
+			entry.expire()
+		}
 		s.bgMu.Unlock()
 	}()
-	return stale, false, nil
+	return stale, false, current, nil
 }
 
 // positionalStamp is detailSearchExpiry for a positional menu.
@@ -532,15 +586,6 @@ func (s *Service) positionalStamp(ctx context.Context, req core.ResolveRequest) 
 	return time.Unix(0, int64(binary.LittleEndian.Uint64(sum[:8])>>1))
 }
 
-// detailSnapshotCurrent reports a snapshot built from the same inputs as
-// stamp, fresh or not.
-func (s *Service) detailSnapshotCurrent(key [32]byte, stamp time.Time) bool {
-	s.bgMu.Lock()
-	defer s.bgMu.Unlock()
-	entry := s.detailVariants[key]
-	return entry != nil && len(entry.variants) > 0 && entry.searchExpires.Equal(stamp)
-}
-
 func cloneDetailVariants(in []core.ReleaseVariant) []core.ReleaseVariant {
 	if in == nil {
 		return nil
@@ -554,7 +599,7 @@ func cloneDetailVariants(in []core.ReleaseVariant) []core.ReleaseVariant {
 	return out
 }
 
-// RefreshDetailVariants marks completed detail-variant snapshots stale so the
+// RefreshDetailVariants marks detail-variant snapshots stale so the
 // next read keeps concrete releases immediately (allowing callers to overlay
 // freshly stored probes) while scheduling a background refresh.
 func (s *Service) RefreshDetailVariants() {
@@ -564,9 +609,7 @@ func (s *Service) RefreshDetailVariants() {
 	s.bgMu.Lock()
 	clear(s.versionRankings)
 	for _, v := range s.detailVariants {
-		if !v.pending {
-			v.until = time.Time{}
-		}
+		v.expire()
 	}
 	s.bgMu.Unlock()
 }
@@ -582,9 +625,15 @@ func (s *Service) InvalidateDetailVariants() {
 	s.bgMu.Lock()
 	clear(s.versionRankings)
 	for k, v := range s.detailVariants {
-		if !v.pending {
+		if v.pending {
+			v.expire()
+		} else {
 			delete(s.detailVariants, k)
 		}
 	}
 	s.bgMu.Unlock()
 }
+
+// SourceGeneration changes when a local scan or source change invalidates
+// the available versions, even when no search has ranked the new files yet.
+func (s *Service) SourceGeneration() uint64 { return s.detailGeneration.Load() }

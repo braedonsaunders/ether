@@ -73,6 +73,14 @@ func (in *Input) replaceSource(ctx context.Context, reader *nodesource.Reader, o
 	if current != reader || grant != old {
 		return nil
 	}
+	if g.o.Silent != nil && g.o.Silent() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+			return nil
+		}
+	}
 	if g.o.Recover == nil || in.recoveries >= g.o.MaxRecoveries {
 		return ErrDenied
 	}

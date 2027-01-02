@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -16,7 +17,27 @@ type startupLead struct {
 	alone       context.Context // ends its time alone earlier, may be nil
 	once        sync.Once
 	slow        chan struct{}
+	silent      atomic.Bool // slow because it sent nothing at all
 	interrupted atomic.Bool
+}
+
+// watchSilence lets the next copy open beside the lead once that has sent nothing for wait.
+func (l *startupLead) watchSilence(ctx context.Context, wait time.Duration) {
+	arrival, _ := ctx.Value(startupArrivalKey{}).(*startupArrival)
+	if arrival == nil {
+		return
+	}
+	select {
+	case <-ctx.Done():
+	case <-l.slow:
+	case <-time.After(wait):
+		if arrival.nothingRead(time.Now()) {
+			l.once.Do(func() {
+				l.silent.Store(true)
+				close(l.slow)
+			})
+		}
+	}
 }
 
 type startupLeadKey struct{}
@@ -76,13 +97,16 @@ func (m *Manager) openLead(ctx context.Context, s *session, res *core.Resolution
 	}
 	opened := make(chan result, 1)
 	go func() { opened <- open() }()
+	if core.HasSilentCopy(ctx) || res.SilentFor > 0 {
+		go lead.watchSilence(leadCtx, raceSilentWait)
+	}
 	select {
 	case r := <-opened:
 		return r.g, nil, interrupted, r.err
 	case <-lead.slow:
 	}
 	m.log.InfoContext(ctx, "the chosen copy arrives slowly; trying the next beside it", "session", s.id, "release", res.Release.ID)
-	besideCtx, cancelBeside := context.WithCancel(ctx)
+	besideCtx, cancelBeside := context.WithCancel(context.WithValue(ctx, afterSilenceKey{}, lead.silent.Load()))
 	defer cancelBeside()
 	raced := make(chan initialRaceOutcome, 1)
 	go func() { raced <- beside(besideCtx) }()
@@ -110,7 +134,10 @@ func (m *Manager) openLead(ctx context.Context, s *session, res *core.Resolution
 		return r.g, nil, interrupted, nil
 	}
 	if race.g != nil {
-		r.err = errStartupArriving
+		r.err = core.ErrPlaybackSourceArriving
+		if lead.silent.Load() {
+			r.err = core.ErrPlaybackSourceTimeout
+		}
 	}
 	return nil, &race, interrupted, r.err
 }

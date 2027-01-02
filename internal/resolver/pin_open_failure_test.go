@@ -40,7 +40,13 @@ func holdBookkeeping(t *testing.T, svc *Service) func() {
 	var once sync.Once
 	release := func() { once.Do(func() { close(hold) }) }
 	t.Cleanup(release)
-	svc.persistBookkeeping(context.WithValue(context.Background(), requestBookkeepingKey{}, true), func(context.Context) { <-hold })
+	// A queued hold can itself be evicted by a full queue.
+	taken := make(chan struct{})
+	svc.persistBookkeeping(context.WithValue(context.Background(), requestBookkeepingKey{}, true), func(context.Context) {
+		close(taken)
+		<-hold
+	})
+	<-taken
 	return release
 }
 

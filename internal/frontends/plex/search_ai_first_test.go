@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -274,6 +275,10 @@ func TestPlexSearchAIFirst(t *testing.T) {
 }
 
 func TestSearchResolveBoundFallbackThenCached(t *testing.T) {
+	synctest.Test(t, testSearchResolveBoundFallbackThenCached)
+}
+
+func testSearchResolveBoundFallbackThenCached(t *testing.T) {
 	ctx := core.WithSearchClient(context.Background(), "client-bound")
 	viewer := &core.User{ID: 1, IsOwner: true}
 	aiItem := core.Title{Key: core.MovieKey(101), Type: core.TypeMovie, Title: "Die Hard"}
@@ -299,18 +304,23 @@ func TestSearchResolveBoundFallbackThenCached(t *testing.T) {
 	}
 
 	// First call hits the 20ms bound: returns partial AI item ahead of keyword fallback.
+	start := time.Now()
 	res, err := s.Resolve(ctx, viewer, "slow 80s action", []core.MediaType{core.TypeMovie}, 20, true)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if waited := time.Since(start); waited != s.WaitBound {
+		t.Fatalf("the answer took %s, want the bound of %s", waited, s.WaitBound)
 	}
 	if res.AIItems != 1 || len(res.Items) != 2 || res.Items[0].Key != partialItem.Key || res.Items[1].Key != kwItem.Key {
 		t.Fatalf("bound expiry did not return partial AI first: %+v", res)
 	}
 
 	// Once the detached AI job finishes, the next identical query returns the finished cached AI set.
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for !ai.DescribeCached(viewer, "slow 80s action") && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	time.Sleep(ai.delay["slow 80s action"])
+	synctest.Wait()
+	if !ai.DescribeCached(viewer, "slow 80s action") {
+		t.Fatal("the detached AI job did not finish")
 	}
 	res2, err := s.Resolve(ctx, viewer, "slow 80s action", []core.MediaType{core.TypeMovie}, 20, true)
 	if err != nil {

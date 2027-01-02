@@ -166,7 +166,7 @@ describe("restart from the console", () => {
     // take more than findBy's default second under a loaded full run.
     fireEvent.click(await screen.findByRole("button", { name: "Restart Ether" }, LONG));
     const drawer = await screen.findByRole("dialog");
-    expect(await within(drawer).findByText("2 streams are playing")).toBeInTheDocument();
+    expect(await within(drawer).findByText("In use right now")).toBeInTheDocument();
     expect(within(drawer).getByText("The Long Harbor (2021)")).toBeInTheDocument();
     expect(within(drawer).getByText(/systemd/)).toBeInTheDocument();
     const wait = within(drawer).getByRole("radio", { name: /Wait until nobody is watching/ });

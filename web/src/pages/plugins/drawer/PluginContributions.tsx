@@ -559,11 +559,15 @@ function LiveTVRow({ detail, onClose }: { detail: PluginDetail; onClose: () => v
     <ul>
       <Row
         title={tn(source.channelCount ?? 0, "{count} channel", "{count} channels")}
-        detail={tn(
-          source.guideChannelCount ?? 0,
-          "Guide for {count} channel",
-          "Guide for {count} channels",
-        )}
+        detail={
+          source.guideChannelCount == null
+            ? undefined
+            : tn(
+                source.guideChannelCount,
+                "Guide for {count} channel",
+                "Guide for {count} channels",
+              )
+        }
         action={<RowLink to="/livetv" label={t("Open Live TV")} onClose={onClose} />}
       />
     </ul>

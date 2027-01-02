@@ -15,7 +15,7 @@ import (
 // quality layer's automatic look.
 type MarksLayer struct {
 	// Style "tier" is a slim bar in bronze, silver or gold by how many of
-	// 4K, Dolby Vision and Remux the release has; "tiles" is a row of small
+	// 4K, Dolby Vision and Remux the release has, and nothing for none; "tiles" is a row of small
 	// grey tiles, one per mark.
 	Style string `json:"style"`
 	// Side is the poster side X is measured from.
@@ -52,8 +52,7 @@ func validateMarksLayer(v *MarksLayer) error {
 }
 
 // tierInk is a tier bar's lit and shaded halves.
-var tierInk = [4][2]color.NRGBA{
-	{{141, 141, 149, 103}, {132, 132, 139, 75}}, // quality not known yet
+var tierInk = [3][2]color.NRGBA{
 	{{219, 144, 86, 163}, {202, 111, 46, 126}},
 	{{236, 239, 248, 163}, {218, 224, 240, 126}},
 	{{254, 220, 108, 218}, {254, 205, 59, 201}},
@@ -78,7 +77,8 @@ func (s *Service) paintMarks(dst *image.RGBA, l *DesignLayers, tokens []string) 
 				tier++
 			}
 		}
-		if tier == 0 && len(tokens) > 0 {
+		// A bar by itself says nothing: a release not known gets none.
+		if tier == 0 {
 			return nil
 		}
 		half := max(1, int(math.Round(2*k)))
@@ -96,9 +96,9 @@ func (s *Service) paintMarks(dst *image.RGBA, l *DesignLayers, tokens []string) 
 				if !image.Pt(px, y).In(b) {
 					continue
 				}
-				ink := tierInk[tier][0]
+				ink := tierInk[tier-1][0]
 				if px-rect.Min.X >= half {
-					ink = tierInk[tier][1]
+					ink = tierInk[tier-1][1]
 				}
 				layPixel(dst, dst.PixOffset(px, y), toRGBF(ink), cover(px, y, 0)*float64(ink.A)/255)
 			}

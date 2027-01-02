@@ -161,10 +161,43 @@ func (s *Server) retirePlexHLSForRestart(ctx context.Context, id string, old fro
 // The typed private receiver must replay the ORIGINAL public handler (including
 // token/grant/policy middleware); mTLS peer trust is never viewer authorization.
 func (s *Server) forwardPlexMedia(w http.ResponseWriter, r *http.Request, id string) bool {
+	if p := FromContext(r.Context()).film; p != nil && p.ID == id {
+		return s.resumeFilm(w, r, p)
+	}
+	if films := s.films(); films != nil {
+		if entry, ok := s.transcodes.table.Get(id); ok && entry.Started {
+			if managed, here := films.FilmHere(r.Context(), id, entry.PlayID); managed {
+				if here {
+					return false
+				}
+				if !s.answeredByOwner(w, r, id) {
+					writeHTTPError(w, http.StatusNotFound)
+				}
+				return true
+			}
+		}
+	}
 	if forward, ok := s.currentPlexEncoder().(frontend.EncodedMediaForwarder); ok {
 		return forward.ForwardEncodedMedia(w, r, id)
 	}
 	return false
+}
+
+// answeredByOwner answers a request about a playback that another server of the
+// cluster holds. That server gets the app's request as it came in, and decides
+// itself whether this viewer may have it.
+func (s *Server) answeredByOwner(w http.ResponseWriter, r *http.Request, id string) bool {
+	forward := s.getHost().ForwardSession
+	if forward == nil || id == "" || sanitizeSessionID(id) != id {
+		return false
+	}
+	handled, err := forward(w, r, id)
+	if err == nil {
+		return handled
+	}
+	frontend.SetSessionServerGone(w)
+	writeHTTPError(w, http.StatusServiceUnavailable)
+	return true
 }
 
 // missingPlexMediaID is deliberately narrower than general Plex routing. It is
@@ -196,7 +229,7 @@ func strictPlexMediaID(r *http.Request) (string, bool) {
 		}
 	}
 	file := parts[2]
-	if file != "index.m3u8" && !isHLSSegmentName(file) && !strings.HasSuffix(file, ".ts") && !strings.HasSuffix(file, ".m4s") && !strings.HasSuffix(file, ".mkv") {
+	if file != "index.m3u8" && file != "header" && !strings.HasSuffix(file, ".vtt") && !isHLSSegmentName(file) && !strings.HasSuffix(file, ".ts") && !strings.HasSuffix(file, ".m4s") && !strings.HasSuffix(file, ".mkv") {
 		return "", false
 	}
 	return parts[0], true

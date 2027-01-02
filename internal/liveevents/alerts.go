@@ -543,7 +543,9 @@ func buildLiveEventAlert(ev core.LiveEvent, kind, entityKey string, at time.Time
 	}
 }
 
-func formatEventHeadline(ev core.LiveEvent) string {
+// EventTitle names an event. Feeds may leave a game's title out and list only
+// its sides.
+func EventTitle(ev core.LiveEvent) string {
 	base := strings.TrimSpace(ev.Title)
 	if base == "" && len(ev.Competitors) == 2 {
 		c0, c1 := ev.Competitors[0], ev.Competitors[1]
@@ -561,9 +563,11 @@ func formatEventHeadline(ev core.LiveEvent) string {
 			}
 		}
 	}
-	if base == "" {
-		base = ev.ID
-	}
+	return base
+}
+
+func formatEventHeadline(ev core.LiveEvent) string {
+	base := firstNonEmpty(EventTitle(ev), ev.ID)
 	if abbr := strings.TrimSpace(ev.League.Abbr); abbr != "" && !strings.HasPrefix(strings.ToLower(base), strings.ToLower(abbr)) {
 		return abbr + " · " + base
 	}

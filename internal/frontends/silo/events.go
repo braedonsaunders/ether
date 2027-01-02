@@ -26,7 +26,7 @@ var eventChannels = []string{"user_state", "catalog", notificationChannel}
 func (i *instance) eventsCapabilities(w http.ResponseWriter, r *http.Request) {
 	v, _, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		refused(w, err)
 		return
 	}
 	channels := eventChannels
@@ -137,7 +137,7 @@ func siloUserStateChange(event frontend.Event, state frontend.WatchStatus, paylo
 func (i *instance) eventTicket(w http.ResponseWriter, r *http.Request) {
 	v, token, err := i.viewer(r)
 	if err != nil || v == nil {
-		http.Error(w, "Unauthorized", 401)
+		refused(w, err)
 		return
 	}
 	if i.host.Tickets == nil {

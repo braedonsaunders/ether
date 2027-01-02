@@ -889,6 +889,16 @@ func (h *recordingHost) CallHost(ctx context.Context, name string, raw json.RawM
 			return nil, wasm.Forbidden("folders: read permission not declared")
 		}
 		return json.RawMessage(`{"name":"movie.mkv","path":"movie.mkv","dir":false,"size":1024}`), nil
+	case "livetv.sources":
+		if h.man.Ether == nil || h.man.Ether.Permissions.LiveTV != "read" {
+			return nil, wasm.Forbidden("livetv: read permission not declared")
+		}
+		return json.RawMessage(`[]`), nil
+	case "livetv.channels":
+		if h.man.Ether == nil || h.man.Ether.Permissions.LiveTV != "read" {
+			return nil, wasm.Forbidden("livetv: read permission not declared")
+		}
+		return json.RawMessage(`{"channels":[],"nextCursor":"","truncated":false}`), nil
 	case "notify.owner":
 		return json.RawMessage("null"), nil
 	case "calendar.active":

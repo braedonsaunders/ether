@@ -137,7 +137,7 @@ func TestRealDebridAddSpacingDoesNotDelayReads(t *testing.T) {
 
 func TestFailoverSkipsAccountAfterProviderThrottle(t *testing.T) {
 	pacer := &accountPacer{kind: config.DebridRealDebrid}
-	ctx := core.WithDebridFailover(t.Context())
+	ctx := t.Context()
 	calls := 0
 	request := func(context.Context, apiRequest) (struct{}, error) {
 		calls++

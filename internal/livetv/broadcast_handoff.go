@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,12 +37,16 @@ type SteadyFeed interface {
 // both as one. It never pre-empts a running viewer: it fails with an
 // ErrStreamLimit error when capacity or allocation refuses, and with
 // core.ErrNotAvailable when the session may not use Steady at all.
-func (s *Service) steadyHandoff(ctx context.Context, ss *session) (SteadyFeed, error) {
-	return s.steadyHandoffFrom(ctx, ss, sourcePosition{})
+//
+// known is what the session's own producer knows of the source. With it a source
+// above 1080p is handed off as well, in 1080p: the caller takes that only where
+// its viewer would have no picture otherwise.
+func (s *Service) steadyHandoff(ctx context.Context, ss *session, known *core.MediaInfo) (SteadyFeed, error) {
+	return s.steadyHandoffFrom(ctx, ss, known, sourcePosition{}, 0)
 }
 
-func (s *Service) steadyHandoffFrom(ctx context.Context, ss *session, position sourcePosition) (SteadyFeed, error) {
-	if !s.steadyAllowed(ss) {
+func (s *Service) steadyHandoffFrom(ctx context.Context, ss *session, known *core.MediaInfo, position sourcePosition, rate float64) (SteadyFeed, error) {
+	if known != nil && known.AudioOnly() || !s.steadyAllowedFor(ss, known != nil) {
 		return nil, core.ErrNotAvailable
 	}
 	runner, ok := s.transcoder().(transcode.ContinuousRunner)
@@ -49,13 +54,19 @@ func (s *Service) steadyHandoffFrom(ctx context.Context, ss *session, position s
 		return nil, core.ErrNotAvailable
 	}
 	ss.mu.Lock()
-	c, user, caps := ss.info.Channel, ss.user, ss.caps
+	c, user, caps, pin := ss.info.Channel, ss.user, ss.caps, ss.channelPIN
 	src, input, headers := ss.inputSource, ss.inputURL, ss.inputHeaders.Clone()
 	ss.mu.Unlock()
 	if input == "" {
 		return nil, core.ErrNotAvailable
 	}
-	key := broadcastKey{channelID: c.ID}
+	// Access is asked again: it may have changed since the press. A backup the
+	// viewer may no longer open is not carried into an output others can join.
+	c.audience = s.backupAudience(&user, pin, c)
+	if c.audience != "" && slices.Contains(inputsFrom(c, strings.Split(c.audience, ",")), src.ID) {
+		return nil, core.ErrNotAvailable
+	}
+	key := broadcastKey{channelID: c.ID, audience: c.audience}
 	if position.valid {
 		// An existing broadcast has its own clock and may be behind the
 		// passthrough that is handing off. Start a positioned feed instead.
@@ -64,7 +75,6 @@ func (s *Service) steadyHandoffFrom(ctx context.Context, ss *session, position s
 	var admitted *steadyAdmission
 	var format transcode.RawFormat
 	var full int
-	class := ""
 	if running := s.broadcasts.running(key); running != nil {
 		// Joining a running output needs no capacity.
 		format, full = running.format, running.steadyBitrate
@@ -73,14 +83,41 @@ func (s *Service) steadyHandoffFrom(ctx context.Context, ss *session, position s
 		if err != nil {
 			return nil, err
 		}
+		if known != nil && known.Video() != nil && hdrPicture(known.Video()) {
+			link.close(s)
+			return nil, fmt.Errorf("%w: HDR source stays direct", core.ErrNotAvailable)
+		}
 		info := s.cachedProbe(link.ss)
-		if code, detail := steadyRefusal(info); code != "" {
+		if info == nil && known != nil && known.Container != "hls" && known.Video() != nil && known.Video().Height > 0 {
+			// The probe is kept per viewer limit, and the link has none. A
+			// transport stream is the same for all of them.
+			info = known
+		}
+		if code, detail := steadyRefusal(info); code != "" && (code != steadyRefusedUHD || known == nil || hdrPicture(info.Video())) {
 			link.close(s)
 			return nil, fmt.Errorf("%w: %s", core.ErrNotAvailable, detail)
 		}
+		// The rate counted from the copy goes before the declared one: the
+		// copy's own, then the one found for the shared output.
+		if rate <= 0 {
+			rate = declaredRate(known)
+		}
 		shape := s.steadyShapeFor(info)
-		var code, detail string
-		class, code, detail = s.steadyAllocation(c, src, shape.format)
+		var counted steadyShape
+		if rate > 0 {
+			counted = s.steadyShapeFor(withRate(info, rate))
+		}
+		code, detail := s.steadyAllocation(c, shape.format)
+		if rate > 0 {
+			switch full, why := s.steadyAllocation(c, counted.format); {
+			case full == "":
+				shape, code, detail = counted, "", ""
+			case code == "":
+				// No room for every picture. The hand-off matters more than
+				// its rate, so it goes at what it would have been without.
+				s.sessionLog(ss).Warn("live Steady hand-off cannot keep the picture rate", "rate", rate, "reason", why)
+			}
+		}
 		if code != "" {
 			link.close(s)
 			return nil, fmt.Errorf("live TV hand-off refused (%s): %s: %w", code, detail, core.ErrStreamLimit)
@@ -96,11 +133,11 @@ func (s *Service) steadyHandoffFrom(ctx context.Context, ss *session, position s
 		format, full = shape.format, shape.bitrateKbps
 	}
 	outputHeight, bitrate := steadyRendition(format, full, caps)
-	lease, _, err := s.launchBroadcast(ctx, ss, broadcastLaunch{channel: c, user: user, caps: caps, key: key, runner: runner, format: format, outputHeight: outputHeight, bitrate: bitrate, admitted: admitted, logAttrs: []any{"handoff", true, "allocation", class}})
+	lease, _, err := s.launchBroadcast(ctx, ss, broadcastLaunch{channel: c, user: user, caps: caps, key: key, runner: runner, format: format, outputHeight: outputHeight, bitrate: bitrate, admitted: admitted, logAttrs: []any{"handoff", true}})
 	if err != nil {
 		return nil, err
 	}
-	s.sessionLog(ss).Info("live input handed off to steady", "input", src.ID, "allocation", class)
+	s.sessionLog(ss).Info("live input handed off to steady", "input", src.ID)
 	return &steadyFeed{s: s, ss: ss, lease: lease}, nil
 }
 

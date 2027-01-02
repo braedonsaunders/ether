@@ -34,13 +34,21 @@ const (
 	alikeEpisodes = 3
 )
 
+// Interrupted checks rest only in this process, never in the title facts.
+type measureRetry struct {
+	until time.Time
+	delay time.Duration
+}
+
 // lengthsLook is what the last look at the owner's files covered.
 type lengthsLook struct {
 	mu         sync.Mutex
 	at         time.Time
 	titles     []core.RatingKey // sorted
 	unmeasured map[core.RatingKey]bool
-	measure    time.Time // the next round of measuring
+	retries    map[core.RatingKey]measureRetry
+	measure    time.Time      // the next round of measuring
+	after      core.RatingKey // resume after the title that ended the last round
 }
 
 // plausibleLength reports a length that one copy of a title is enough for. The
@@ -215,26 +223,49 @@ func (s *Service) collectLengths(ctx context.Context) error {
 		if s.o.Now().Before(look.measure) {
 			return nil
 		}
-		for _, key := range slices.Sorted(maps.Keys(look.unmeasured)) {
+		// A failed lookup stays eligible. Start after the last batch so
+		// three unavailable files cannot keep every later title waiting.
+		keys := slices.Sorted(maps.Keys(look.unmeasured))
+		start, present := slices.BinarySearch(keys, look.after)
+		if present {
+			start++
+		}
+		for i := range keys {
+			key := keys[(start+i)%len(keys)]
 			if fact := known[key]; fact.length > 0 {
 				delete(look.unmeasured, key)
+				delete(look.retries, key)
 				continue
 			} else if s.o.Now().Before(fact.rests) {
+				continue
+			}
+			retry := look.retries[key]
+			if s.o.Now().Before(retry.until) {
 				continue
 			}
 			copies, err := s.o.MeasureFile(ctx, key)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			delete(look.retries, key)
 			if len(copies) == 0 {
-				if err := s.restTitle(ctx, known, key); err != nil {
-					return err
-				}
+				// Only a completed check without a duration says anything
+				// about the file. A failed lookup or timeout can try again.
 				if err == nil {
+					if err := s.restTitle(ctx, known, key); err != nil {
+						return err
+					}
 					continue
 				}
+				if look.retries == nil {
+					look.retries = make(map[core.RatingKey]measureRetry)
+				}
+				retry.delay = min(max(lengthsEvery, 2*retry.delay), 24*time.Hour)
+				retry.until = s.o.Now().Add(retry.delay)
+				look.retries[key] = retry
 				s.o.Logger.Debug("a file for a channel could not be measured", "key", key, "error", err)
 				if failed++; failed == mostUnmeasured {
+					look.after = key
 					look.measure = s.o.Now().Add(lengthsEvery)
 					break
 				}
@@ -290,6 +321,11 @@ func (s *Service) lookAtFiles(ctx context.Context, titles []core.RatingKey) (map
 	for _, key := range unmeasured {
 		next[key] = true
 	}
+	for key := range last.retries {
+		if !next[key] {
+			delete(last.retries, key)
+		}
+	}
 	last.at, last.titles, last.unmeasured = now, titles, next
 	return found, nil
 }
@@ -326,7 +362,7 @@ func (s *Service) giveLengths(ctx context.Context, channels []Channel, known map
 			}
 			knows = true
 			if lengths.out(key) {
-				continue // see leaveOut
+				continue // see takeBack
 			}
 			counts := time.Duration(lengths.at(item, last).DurationMS) * time.Millisecond
 			fill, dressedUp := dressed.titleFill(item, fact.length)

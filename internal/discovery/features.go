@@ -27,6 +27,9 @@ type Features struct {
 	Personal  *personalize.Discovery
 	LLM       *llm.Service
 	Localize  func(context.Context, *core.Title, string) (*core.Title, error)
+	// WideArt, when set, names what has been answered about a title's wide
+	// pictures, without asking for anything.
+	WideArt func(*core.Title) string
 	// OverviewTranslate is optional. detail is true only when a viewer opened
 	// the item. A library row passes false and must not call a model.
 	OverviewTranslate func(ctx context.Context, t *core.Title, lang string, detail bool) (summary, tagline string, ok bool)

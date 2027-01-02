@@ -81,7 +81,7 @@ func outputResponse(data []byte) func(http.ResponseWriter, *http.Request) remote
 		return remotetranscode.RepresentationCompletion{StatusCode: 200, ContentLength: int64(len(data)), ReadBytes: int64(len(data)), WrittenBytes: int64(n), BodyPresent: true, EOF: true, Closed: true, WriteError: err != nil || n != len(data)}
 	}
 }
-func TestOutputBufferContiguousAndImmutable(t *testing.T) {
+func TestOutputBufferPublishedBytesAreImmutable(t *testing.T) {
 	s, _ := outputFixture(t)
 	// Real synthetic lab output has 96 unbounded H.264 PES packets.
 	compressed, err := os.ReadFile("../playbackbuffer/testdata/lab-unbounded.ts.gz")
@@ -105,10 +105,13 @@ func TestOutputBufferContiguousAndImmutable(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.r.o.OutputBuffer, s.r.o.MaxSegmentBytes = buffer, 16<<20
+	s.r.o.MemberRole = func(context.Context, nodewire.Identity, config.NodeRole) error { return nil }
 	q := httptest.NewRequest("GET", "/segment", nil)
-	s.serveSegment(httptest.NewRecorder(), q, 1, outputResponse(data))
-	if _, err := s.r.o.OutputBuffer.Acquire(s.key(1)); err == nil {
-		t.Fatal("future segment published")
+	// The viewer skips to the second segment, asks for it again, then goes back.
+	first := httptest.NewRecorder()
+	s.serveSegment(first, q, 1, outputResponse(data))
+	if first.Body.Len() != len(data) {
+		t.Fatal("skipped-to segment held back", first.Code, first.Body.Len())
 	}
 	s.serveSegment(httptest.NewRecorder(), q, 1, outputResponse([]byte("different")))
 	s.serveSegment(httptest.NewRecorder(), q, 0, outputResponse(data))
@@ -294,27 +297,22 @@ func TestOutputBufferPublicationBeforeSuccessInvariant(t *testing.T) {
 			t.Fatal("retry lost bytes", n)
 		}
 	}
-	// A staged future representation cannot fall through to an unobserved worker
-	// read. Publishing its missing predecessor makes the exact staged key usable.
-	future := writer(5)
-	s.serveSegment(future, q(), 5, outputResponse(data))
-	if future.Body.Len() >= len(data) {
-		t.Fatal("future uncommitted body acknowledged")
-	}
-	pending := httptest.NewRecorder()
-	s.serveSegment(pending, q(), 5, func(http.ResponseWriter, *http.Request) remotetranscode.RepresentationCompletion {
-		t.Error("staged key reread worker")
+	// A viewer who skips is served at once, and repeats come from retention.
+	skipped := writer(5)
+	s.serveSegment(skipped, q(), 5, outputResponse(data))
+	again := writer(5)
+	s.serveSegment(again, q(), 5, func(http.ResponseWriter, *http.Request) remotetranscode.RepresentationCompletion {
+		t.Error("published key reread worker")
 		return remotetranscode.RepresentationCompletion{}
 	})
-	if pending.Code != 503 {
-		t.Fatal("staged future not retryable", pending.Code)
-	}
+	// What they passed over is still theirs to ask for.
 	fourth := writer(4)
 	s.serveSegment(fourth, q(), 4, outputResponse(data))
-	fifth := writer(5)
-	s.serveSegment(fifth, q(), 5, outputResponse(data))
-	if fourth.Body.String() != string(data) || fifth.Body.String() != string(data) {
-		t.Fatal("contiguous staged prefix lost")
+	if skipped.Body.String() != string(data) || again.Body.String() != string(data) || fourth.Body.String() != string(data) {
+		t.Fatal("skip lost a segment", skipped.Body.Len(), again.Body.Len(), fourth.Body.Len())
+	}
+	if floor, err := s.r.o.OutputBuffer.Floor("retained"); err != nil || floor != 5 {
+		t.Fatal("restart watermark behind the viewer", floor, err)
 	}
 	if len(s.r.outputScratch) != 0 {
 		t.Fatal("scratch leaked")
@@ -330,7 +328,7 @@ type publicationWriter struct {
 
 func (w *publicationWriter) Write(p []byte) (int, error) {
 	if w.Body.Len()+len(p) >= w.length && !w.check() {
-		w.t.Error("successful full representation preceded contiguous publication")
+		w.t.Error("successful full representation preceded publication")
 	}
 	return w.ResponseRecorder.Write(p)
 }

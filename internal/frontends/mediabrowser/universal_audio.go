@@ -1,6 +1,7 @@
 package mediabrowser
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
@@ -205,7 +206,9 @@ func (i *instance) serveUniversalAudio(w http.ResponseWriter, r *http.Request, v
 		Position: startPos,
 	})
 	if err != nil {
-		_ = i.host.Sessions.Stop(r.Context(), access, session.ID)
+		_ = frontend.StopAfterRequest(r.Context(), func(ctx context.Context) error {
+			return i.host.Sessions.Stop(ctx, access, session.ID)
+		})
 		streamError(i.protocol, w, err, r.Header.Get("Accept-Language"))
 		return
 	}

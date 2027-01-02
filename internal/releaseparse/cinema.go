@@ -13,6 +13,7 @@ import (
 var cinemaWords = []string{
 	"CAM", "CAMRIP", "HDCAM", "HD CAM", "HQCAM", "HQ CAM", "NEWCAM",
 	"TS", "HDTS", "HD TS", "TSRIP", "TS RIP", "TELESYNC", "TC", "HDTC", "HD TC", "TCRIP", "TC RIP", "TELECINE",
+	"CAM2DVD", "TS2DVD", "TC2DVD",
 	"PDVD", "PREDVD", "PRE DVD", "PREDVDRIP", "HDPRE", "HQ PRE",
 	"SCR", "SCREENER", "DVDSCR", "BDSCR", "WEBSCR", "DVDSCREENER", "R5", "R6", "WORKPRINT",
 }

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -72,10 +71,21 @@ func (c *Conn) bodyPipelineStarted(ctx context.Context, ids []string, opt *yenc.
 	if started != nil {
 		started()
 	}
+	// The last command of the window, when it could not be sent.
+	var unsent error
+	defer func() {
+		if unsent != nil {
+			c.broken = true
+		}
+	}()
 	for i := 0; len(pending) > 0; i++ {
 		c.bodyStarted = false
 		c.firstBody, c.firstBodyMeasured = 0, false
-		if !c.broken && next != nil && len(pending) < depth && ctx.Err() == nil {
+		if unsent != nil && len(pending) == 1 {
+			deliver(i, nil, fmt.Errorf("%w: %w", errPipelineUnanswered, unsent))
+			return
+		}
+		if unsent == nil && !c.broken && next != nil && len(pending) < depth && ctx.Err() == nil {
 			if id, result := next(len(pending)); result != nil {
 				normalized, normalizeErr := normalizeMessageID(id)
 				if normalizeErr != nil {
@@ -85,9 +95,16 @@ func (c *Conn) bodyPipelineStarted(ctx context.Context, ids []string, opt *yenc.
 					writeErr := c.sendBodyTail(ctx, normalized)
 					result(writeErr)
 					if writeErr != nil {
-						c.broken = true
-						fail(i, writeErr)
-						return
+						if ctx.Err() != nil || !isPeerClosed(writeErr) {
+							c.broken = true
+							fail(i, writeErr)
+							return
+						}
+						// The peer has closed. It may have answered what was asked
+						// before, and that is read: an article at the front does
+						// not pay for a command behind it. When it has not, the
+						// read ends at once.
+						unsent, c.broken = writeErr, false
 					}
 				}
 			}
@@ -128,6 +145,11 @@ func (c *Conn) bodyPipelineStarted(ctx context.Context, ids []string, opt *yenc.
 			pending = pending[1:]
 			continue
 		}
+		echoed, err := c.bodyEcho(reply.normalized, msg)
+		if err != nil {
+			fail(i, end(err))
+			return
+		}
 		c.bodyStarted = true
 		c.bodyInput.start(c.r.Buffered(), func() bool {
 			return ctx.Err() != nil || abandoned != nil && abandoned()
@@ -151,10 +173,10 @@ func (c *Conn) bodyPipelineStarted(ctx context.Context, ids []string, opt *yenc.
 		}
 		var part *yenc.Part
 		var derr error
-		if progress == nil {
+		if progress == nil || opt == nil || !echoed {
 			part, derr = decodeBody(br, opt)
 		} else {
-			part, derr = decodeProgressiveBody(br, opt, msg, reply.normalized, progress)
+			part, derr = decodeProgressiveBody(br, opt, progress)
 		}
 		cerr := br.Close()
 		if br.ioErr != nil {
@@ -193,14 +215,7 @@ func (c *Conn) sendBodyTail(ctx context.Context, id string) error {
 	return end(err)
 }
 
-// Only a matching BODY echo may publish a prefix. A provider that cannot
-// identify the reply still takes the ordinary checked decoder path.
-func decodeProgressiveBody(br *BodyReader, opt *yenc.DecodeOptions, msg, id string, progress func(yenc.Header, []byte)) (*yenc.Part, error) {
-	_, msgID, _ := strings.Cut(msg, "<")
-	echo, _, closed := strings.Cut(msgID, ">")
-	if opt == nil || !closed || echo != id[1:len(id)-1] {
-		return decodeBody(br, opt)
-	}
+func decodeProgressiveBody(br *BodyReader, opt *yenc.DecodeOptions, progress func(yenc.Header, []byte)) (*yenc.Part, error) {
 	reported := false
 	part, err := yenc.DecodeLines(yenc.ProgressLines(br, opt.MaxSize, func(h yenc.Header, data []byte) {
 		reported = true

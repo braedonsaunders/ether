@@ -34,7 +34,33 @@ func decodeJSON(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 	if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
 		t.Fatalf("bad JSON: %v\n%s", err, rec.Body.String())
 	}
+	checkPlexImageTypes(t, v["MediaContainer"])
 	return v["MediaContainer"]
+}
+
+// Check Image children at every nesting level of decoded Plex responses.
+// The PMS browse captures include the five standard types below. Apple TV
+// also consumes coverArt for wide shelves (see rankedCoverArt).
+func checkPlexImageTypes(t *testing.T, value any) {
+	switch node := value.(type) {
+	case []any:
+		for _, child := range node {
+			checkPlexImageTypes(t, child)
+		}
+	case map[string]any:
+		images, _ := node["Image"].([]any)
+		for _, raw := range images {
+			image, _ := raw.(map[string]any)
+			switch image["type"] {
+			case "coverPoster", "background", "backgroundSquare", "snapshot", "clearLogo", "coverArt":
+			default:
+				t.Errorf("unsupported Plex Image type %q", image["type"])
+			}
+		}
+		for _, child := range node {
+			checkPlexImageTypes(t, child)
+		}
+	}
 }
 
 func TestAuth(t *testing.T) {
@@ -527,9 +553,11 @@ func TestURIPath(t *testing.T) {
 }
 
 func TestPhotoTranscode(t *testing.T) {
-	var hits atomic.Int32
+	var brad atomic.Int32 // Ether also reads the backdrop, for its colours, when it likes
 	tmdb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
+		if strings.HasSuffix(r.URL.Path, "/brad.jpg") {
+			brad.Add(1)
+		}
 		if strings.Contains(r.URL.Path, "missing") {
 			http.NotFound(w, r)
 			return
@@ -561,10 +589,9 @@ func TestPhotoTranscode(t *testing.T) {
 		t.Fatalf("tmdb url: %q", rec.Body.String())
 	}
 	// Cached.
-	before := hits.Load()
 	f.get(t, "/photo/:/transcode?width=180&url="+urlEsc(tmdb.URL+"/t/p/original/brad.jpg"))
-	if hits.Load() != before {
-		t.Fatal("not cached")
+	if n := brad.Load(); n != 1 {
+		t.Fatalf("fetched %d times", n)
 	}
 	// Not an open proxy.
 	if rec := f.get(t, "/photo/:/transcode?url="+urlEsc("http://169.254.169.254/latest/meta-data")); rec.Code != http.StatusForbidden {

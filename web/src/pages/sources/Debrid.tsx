@@ -27,7 +27,7 @@ import { MoreOptions } from "../../components/ConfigSection";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { SecretInput, TestButton } from "../../components/fields";
 import { Section } from "../../components/layout";
-import { SaveBar, useDraft } from "../../components/SaveBar";
+import { SaveBar, useDraft, useUnsavedGuard } from "../../components/SaveBar";
 import { SettingsRow } from "../../components/SettingsRow";
 import { api, ApiError, newId } from "../../lib/api";
 import { fixed, formatBytes, formatDateTime, formatNumber, relativeTime } from "../../lib/format";
@@ -44,7 +44,7 @@ import type {
 import {
   environmentLockNote,
   SchemaField,
-  useSettingsSchema,
+  useSettingsSchemas,
   type FieldDef,
 } from "../settings/SchemaForm";
 import { PluginSourceCards, SourceCard, debridFix } from "./cards";
@@ -56,6 +56,12 @@ import {
   kindLabel,
   kindOptions,
 } from "./debrid-kinds";
+import {
+  defaultDelivery,
+  DeliveryChoice,
+  saveDelivery,
+  type DeliveryMode,
+} from "./delivery-choice";
 import { debridMark } from "./marks";
 import {
   OrderButtons,
@@ -89,6 +95,17 @@ function debridOf(cfg: EtherConfig): DebridConfig {
 export function hasUsableDebrid(cfg: EtherConfig): boolean {
   return (cfg.debrid?.providers ?? []).some((p) => p.enabled && p.apiKey !== "");
 }
+
+function byPriority(debrid: DebridConfig | null) {
+  return [...(debrid?.providers ?? [])].sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0));
+}
+
+type AccountEdit = {
+  index: number;
+  original: DebridProvider;
+  draft: DebridProvider;
+  delivery?: DeliveryMode;
+};
 
 function blankProvider(priority: number, kind: DebridKind): DebridProvider {
   return {
@@ -237,7 +254,11 @@ function StateBadge({ p, s }: { p: DebridProvider; s?: DebridProviderStatus }) {
         </Badge>
       );
     case "auth_failed":
-      return <Badge variant="destructive">{t("Key rejected")}</Badge>;
+      return (
+        <Badge variant="destructive">
+          {s.authReason === "plan" ? t("Check your plan") : t("Key rejected")}
+        </Badge>
+      );
     case "disabled":
       return <Badge variant="secondary">{t("Inactive")}</Badge>;
     default:
@@ -272,9 +293,9 @@ export function DebridSources({
     () => setNow(Date.now()),
     status.data?.providers?.some((p) => p.rateLimitedUntil) ? 1000 : null,
   );
-  const [editing, setEditing] = useState<{ index: number; draft: DebridProvider } | null>(null);
+  const [editing, setEditing] = useState<AccountEdit | null>(null);
   const [errors, setErrors] = useState<Errors>({});
-  const [error, setError] = useState<unknown>(null);
+  const [error, setError] = useState<{ cause: unknown; context?: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const { tests, runTest, reset } = useTests();
   const seenAdd = useRef(0);
@@ -282,15 +303,20 @@ export function DebridSources({
   const location = useLocation();
   const navigate = useNavigate();
   const providerParam = params.get("provider");
+  const providerId = params.get("providerId");
 
   const cfg = config.data;
   const kinds = debridKindsFrom(status.data?.kinds, boot.debridKinds);
   const newKind = addableKinds(kinds)[0]?.kind;
   const debrid = useMemo(() => (cfg ? debridOf(cfg) : null), [cfg]);
-  const providers = useMemo(
-    () => [...(debrid?.providers ?? [])].sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0)),
-    [debrid],
-  );
+  const providers = useMemo(() => byPriority(debrid), [debrid]);
+  const draft = editing?.draft;
+  const accountDirty = !!editing && JSON.stringify(draft) !== JSON.stringify(editing.original);
+  const savedDelivery =
+    draft && (cfg?.server.mediaDeliveryProviders?.[draft.kind] ?? defaultDelivery(draft.kind));
+  const delivery = editing?.delivery ?? savedDelivery;
+  const deliveryDirty = delivery !== savedDelivery;
+  useUnsavedGuard(accountDirty || deliveryDirty);
   const live = status.data?.providers ?? [];
   const engine = engineSummary(status.data?.engine);
   const torrentIndexers = (cfg?.indexers ?? []).filter(
@@ -303,12 +329,13 @@ export function DebridSources({
     void refreshDashboard();
   }, [config, status, refreshDashboard]);
 
+  async function writeProviders(list: DebridProvider[]) {
+    const { value } = await api.putSection("debrid", { ...debrid, providers: list });
+    return value as DebridConfig;
+  }
+
   async function commit(list: DebridProvider[], message: string) {
-    if (!debrid) return;
-    await api.putSection("debrid", {
-      ...debrid,
-      providers: list,
-    });
+    await writeProviders(list);
     toast.success(message);
     await reloadAll();
   }
@@ -317,10 +344,8 @@ export function DebridSources({
     setErrors({});
     setError(null);
     reset(draft.id);
-    setEditing({
-      index,
-      draft: { ...draft, baseUrl: draft.baseUrl?.trim() ? draft.baseUrl : undefined },
-    });
+    const original = { ...draft, baseUrl: draft.baseUrl?.trim() ? draft.baseUrl : undefined };
+    setEditing({ index, original, draft: original });
   };
   useEffect(() => {
     if (!addKind || !debrid || seenAdd.current === addKind.nonce) return;
@@ -331,42 +356,74 @@ export function DebridSources({
     // Open once per gallery choice. `open` closes over the list at that moment.
   }, [addKind, debrid, kinds, providers.length]);
   useEffect(() => {
-    if (providerParam === null || !debrid) return;
-    const provider = debrid.providers?.[Number(providerParam)];
+    if (!debrid || (providerParam === null && providerId === null)) return;
+    // Config warnings identify a position. Problems identify the saved account.
+    const provider =
+      providerId === null
+        ? debrid.providers?.[Number(providerParam)]
+        : providers.find((p) => p.id === providerId);
     const index = provider ? providers.indexOf(provider) : -1;
     if (provider && index >= 0 && editing?.index !== index) open(index, provider);
     const next = new URLSearchParams(location.search);
     next.delete("provider");
+    next.delete("providerId");
     void navigate(
       { pathname: location.pathname, search: next.toString(), hash: location.hash },
       { replace: true },
     );
-  }, [providerParam, debrid, providers, editing?.index, location, navigate]);
+  }, [providerParam, providerId, debrid, providers, editing?.index, location, navigate]);
   const close = () => {
     if (!saving) setEditing(null);
   };
 
   async function save() {
-    if (!editing || fileLocked) return;
+    if (!editing || !cfg || fileLocked || saving) return;
     if (isNew && !editing.draft.id) {
       setErrors({ id: t("Required") });
       return;
     }
     const { index, draft } = editing;
-    const list =
-      index < providers.length
-        ? providers.map((p, j) => (j === index ? draft : p))
-        : [...providers, draft];
     setSaving(true);
     setErrors({});
     setError(null);
+    const message = isNew ? t("Provider added") : t("Provider saved");
+    const saveAccount = isNew || accountDirty;
+    let saved: DebridConfig | undefined;
     try {
-      await commit(list, index < providers.length ? t("Provider saved") : t("Provider added"));
-      if (savedProvider?.apiKey !== draft.apiKey) speedTest.forget();
+      // A rejected account must never change delivery for the whole service.
+      if (saveAccount) {
+        const list = isNew
+          ? [...providers, draft]
+          : providers.map((p, j) => (j === index ? draft : p));
+        saved = await writeProviders(list);
+        if (savedProvider?.apiKey !== draft.apiKey) speedTest.forget();
+      }
+      if (deliveryDirty && delivery) await saveDelivery(draft.kind, delivery);
+      if (saved || deliveryDirty) {
+        toast.success(saved ? message : t("Settings saved"));
+        await reloadAll();
+      }
       setEditing(null);
-    } catch (e) {
-      setError(e);
-      setErrors(recordErrors(e, `debrid.providers[${index}].`));
+    } catch (cause) {
+      if (saveAccount && !saved) {
+        setError({ cause, context: t("Debrid account") });
+        setErrors(recordErrors(cause, `debrid.providers[${index}].`));
+        return;
+      }
+      if (saved) {
+        // Retry only delivery, even after a new account or a priority change.
+        const updated = byPriority(saved);
+        const position = updated.findIndex((p) => p.id === draft.id);
+        const account = updated[position]!;
+        config.setData({ ...cfg, debrid: saved });
+        setEditing({ index: position, original: account, draft: account, delivery });
+        void status.reload();
+        void refreshDashboard();
+      }
+      setError({
+        cause,
+        context: saved ? `${message} · ${t("Media delivery")}` : t("Media delivery"),
+      });
     } finally {
       setSaving(false);
     }
@@ -395,7 +452,7 @@ export function DebridSources({
       await commit(list, t("Provider removed"));
       setEditing(null);
     } catch (e) {
-      setError(e);
+      setError({ cause: e });
     } finally {
       setSaving(false);
     }
@@ -429,7 +486,6 @@ export function DebridSources({
   if (config.error) return <ErrorPanel error={config.error} onRetry={() => void config.reload()} />;
   if (!cfg || !debrid) return <LoadingRows rows={3} />;
 
-  const draft = editing?.draft;
   const fileLocked = Boolean(
     editing && editing.index < providers.length && isDeclaredSource(editing.draft.id),
   );
@@ -439,7 +495,14 @@ export function DebridSources({
   const blocked = draft && kindInfo(kinds, draft.kind)?.allowed === false;
   const selectedStatus = live.find((p) => p.id === draft?.id);
   const set = (patch: Partial<DebridProvider>) =>
-    setEditing((e) => (e ? { ...e, draft: { ...e.draft, ...patch } } : e));
+    setEditing(
+      (e) =>
+        e && {
+          ...e,
+          draft: { ...e.draft, ...patch },
+          delivery: patch.kind && patch.kind !== e.draft.kind ? undefined : e.delivery,
+        },
+    );
   const isNew = editing ? editing.index >= providers.length : false;
   const name = draft && editing ? providerName(kinds, draft, editing.index) : "";
   const needsTorrentSource = hasUsableDebrid(cfg) && torrentIndexers === 0;
@@ -522,7 +585,7 @@ export function DebridSources({
                         seconds: formatNumber(retrySeconds),
                       })}
                     </span>
-                  ) : s?.lastError ? (
+                  ) : s?.lastError && s.authReason !== "plan" ? (
                     <span className="block break-words text-danger sm:truncate" title={s.lastError}>
                       {s.lastError}
                     </span>
@@ -539,7 +602,7 @@ export function DebridSources({
                   name={label}
                   position={i + 1}
                   description={details}
-                  problem={retrySeconds > 0 ? null : debridFix(p.enabled, s?.state)}
+                  problem={retrySeconds > 0 ? null : debridFix(p.enabled, s)}
                   meta={
                     <>
                       {isDeclaredSource(p.id) ? (
@@ -596,18 +659,31 @@ export function DebridSources({
         fileLocked={fileLocked}
         lockNote={editing ? sourceLockNote(editing.draft.id) : undefined}
         afterFields={
-          draft &&
-          !isNew && (
-            <SourceConnection
-              address={
-                defaultAddress?.locked
-                  ? defaultAddress.url
-                  : savedProvider?.baseUrl ||
-                    defaultAddress?.url ||
-                    kindInfo(kinds, savedProvider?.kind ?? "")?.defaultBaseUrl
-              }
-              route="debrid"
-            />
+          draft && (
+            <>
+              {delivery && kindInfo(kinds, draft.kind)?.capabilities?.deliveryChoice ? (
+                <DeliveryChoice
+                  key={draft.kind}
+                  kind={draft.kind}
+                  service={debridKindLabel(kinds, draft.kind)}
+                  value={delivery}
+                  disabled={fileLocked || saving}
+                  onChange={(delivery) => setEditing((e) => e && { ...e, delivery })}
+                />
+              ) : null}
+              {!isNew && (
+                <SourceConnection
+                  address={
+                    defaultAddress?.locked
+                      ? defaultAddress.url
+                      : savedProvider?.baseUrl ||
+                        defaultAddress?.url ||
+                        kindInfo(kinds, savedProvider?.kind ?? "")?.defaultBaseUrl
+                  }
+                  route="debrid"
+                />
+              )}
+            </>
           )
         }
         summary={
@@ -678,7 +754,8 @@ export function DebridSources({
         saveDisabled={blocked}
         onRemove={isNew ? undefined : () => void remove()}
         removeLabel={t("Remove")}
-        error={error}
+        error={error?.cause}
+        errorContext={error?.context}
         tools={
           draft ? (
             <>
@@ -853,7 +930,7 @@ function DebridSettings({
     };
   }, [debrid]);
   const { draft, setDraft, dirty, reset } = useDraft<Obj>(saved);
-  const debridSchema = useSettingsSchema("debrid");
+  const debridSchema = useSettingsSchemas(["debrid"]);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState<unknown>(null);
   const [saving, setSaving] = useState(false);

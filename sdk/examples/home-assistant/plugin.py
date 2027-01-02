@@ -10,7 +10,9 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+# A standalone package carries its own SDK. A checkout uses the SDK source.
+sdk = HERE if (HERE / 'ether_plugin.py').is_file() else HERE.parent.parent / 'python'
+sys.path.insert(0, str(sdk))
 from ether_plugin import CredentialError, PluginHttpError, plugin, serve
 
 manifest = json.loads((HERE / 'manifest.json').read_text())

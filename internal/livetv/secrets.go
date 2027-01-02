@@ -171,6 +171,7 @@ func (s *Service) decodeSource(b []byte) (Source, bool, error) {
 	if err := json.Unmarshal(b, &src); err != nil {
 		return Source{}, false, err
 	}
+	forgetGuessedLogins(&src)
 	return s.openSource(src)
 }
 
@@ -182,7 +183,11 @@ func sourceMoved(src *Source, old Source) bool {
 	if old.Auth != nil {
 		oldType, oldServer = old.Auth.Type, urlOrigin(old.Auth.Server)
 	}
-	if src.Auth.Type != oldType || urlOrigin(src.Auth.Server) != oldServer {
+	typ, server := "", ""
+	if src.Auth != nil {
+		typ, server = src.Auth.Type, urlOrigin(src.Auth.Server)
+	}
+	if typ != oldType || server != oldServer {
 		return true
 	}
 	if src.PlaylistURL != "" && urlOrigin(src.PlaylistURL) != urlOrigin(old.PlaylistURL) {

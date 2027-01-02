@@ -16,16 +16,24 @@ import (
 )
 
 // TitleTextStyle supplies lettering when the artwork is textless and no title
-// logo is available. Size, bottom clearance and shadow offset use the poster
+// logo is available. Size, bottom clearance and shadow depth use the poster
 // height. LineHeight is the baseline advance relative to the type size.
 type TitleTextStyle struct {
 	Font       string  `json:"font"`
+	GenreFont  bool    `json:"genreFont,omitempty"`
 	Uppercase  bool    `json:"uppercase"`
 	MaxLines   int     `json:"maxLines"`
 	Size       float64 `json:"size"`
 	LineHeight float64 `json:"lineHeight"`
 	Bottom     float64 `json:"bottom"`
 	Shadow     float64 `json:"shadow"`
+	// Height is the tallest the whole title may be. It then stands centred
+	// in the box of that height over Bottom, where a logo would, as large as
+	// fits it. Size says nothing then.
+	Height float64 `json:"height,omitempty"`
+
+	// Measurements in a 500×750 reference poster, kept out of saved designs.
+	referenceCap, referencePitch float64
 }
 
 func defaultTitleTextStyle() TitleTextStyle {
@@ -54,7 +62,7 @@ func (v *TitleTextStyle) normalize() {
 
 func (v TitleTextStyle) valid() bool {
 	return (v.Font == "anton" || v.Font == "bebasneue" || labelFontKnown(v.Font)) &&
-		v.MaxLines >= 1 && v.MaxLines <= 4 && inRange(v.Size, .02, .2) &&
+		v.MaxLines >= 1 && v.MaxLines <= 4 && inRange(v.Size, .02, .2) && inRange(v.Height, 0, .5) &&
 		inRange(v.LineHeight, .7, 1.5) && inRange(v.Bottom, 0, .85) && inRange(v.Shadow, 0, .03)
 }
 
@@ -63,6 +71,12 @@ var bebasTitleFont = sync.OnceValues(func() (*opentype.Font, error) {
 	return readTitleFont("labelfonts/bebasneue-regular.ttf")
 })
 var unicodeTitleFont = sync.OnceValues(func() (*opentype.Font, error) { return fonts.Parse("notosans") })
+var bundledTitleFonts = map[string]func() (*opentype.Font, error){
+	"playfairdisplay":  lazyBundledTitleFont("playfairdisplay"),
+	"pacifico":         lazyBundledTitleFont("pacifico"),
+	"creepster":        lazyBundledTitleFont("creepster"),
+	"librebaskerville": lazyBundledTitleFont("librebaskerville"),
+}
 var japaneseTitleFont = sync.OnceValues(func() (*opentype.Font, error) {
 	return readTitleFont("labelfonts/notojapanese.ttf")
 })
@@ -73,6 +87,10 @@ func readTitleFont(path string) (*opentype.Font, error) {
 		return nil, err
 	}
 	return opentype.Parse(data)
+}
+
+func lazyBundledTitleFont(id string) func() (*opentype.Font, error) {
+	return sync.OnceValues(func() (*opentype.Font, error) { return fonts.Parse(id) })
 }
 
 func supportsTitle(face font.Face, title string) bool {
@@ -93,7 +111,11 @@ func titleFont(key, title string) (*opentype.Font, error) {
 	case "anton":
 		primary, err = antonTitleFont()
 	default:
-		primary, err = parsedLabelFont(key)
+		if bundled := bundledTitleFonts[key]; bundled != nil {
+			primary, err = bundled()
+		} else {
+			primary, err = parsedLabelFont(key)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -115,6 +137,31 @@ func titleFont(key, title string) (*opentype.Font, error) {
 	}
 	// Use the selected style for titles containing an unsupported glyph.
 	return primary, nil
+}
+
+func (v TitleTextStyle) forGenre(genre string) TitleTextStyle {
+	if !v.GenreFont {
+		return v
+	}
+	// posterGenre supplies the established priority and aliases, including Rom-Com.
+	switch genre {
+	case "Animation", "Comedy", "Family":
+		v.Font, v.Uppercase = "pacifico", false
+		v.referenceCap, v.referencePitch = 68, 100
+	case "Crime", "Documentary", "War":
+		v.Font, v.Uppercase = "oswald", false
+		v.referenceCap, v.referencePitch = 70, 94
+	case "Drama", "History", "Music", "Romance", "Rom-Com":
+		v.Font, v.Uppercase = "playfairdisplay", false
+		v.referenceCap, v.referencePitch = 57, 89
+	case "Horror", "Mystery", "Thriller":
+		v.Font, v.Uppercase = "creepster", true
+		v.referenceCap, v.referencePitch = 74, 90
+	case "Kids", "News", "Reality", "Soap", "Talk", "TV Movie":
+		v.Font, v.Uppercase = "librebaskerville", false
+		v.referenceCap, v.referencePitch = 53, 84
+	}
+	return v
 }
 
 func titleWords(title string) ([]string, string) {
@@ -152,6 +199,10 @@ func wrapTitle(words []string, join string, face font.Face, width int) []string 
 	return append(lines, line)
 }
 
+// titleBoxType is the type size, against the height of its box, that one line
+// of capitals starts from.
+const titleBoxType = 1.103
+
 func renderTitleText(title string, style TitleTextStyle, bounds image.Rectangle) (*image.RGBA, error) {
 	if style.Uppercase {
 		title = strings.ToUpper(title)
@@ -166,6 +217,9 @@ func renderTitleText(title string, style TitleTextStyle, bounds image.Rectangle)
 	height := float64(bounds.Dy())
 	bottom := bounds.Max.Y - int(math.Round(height*style.Bottom))
 	maxSize := max(1, height*style.Size)
+	if style.Height > 0 {
+		maxSize = max(1, height*style.Height*titleBoxType)
+	}
 	size := maxSize
 	addedFitMargin := false
 	for {
@@ -177,8 +231,36 @@ func renderTitleText(title string, style TitleTextStyle, bounds image.Rectangle)
 		step := int(math.Round(size * style.LineHeight))
 		last, _ := font.BoundString(face, lines[len(lines)-1])
 		first, _ := font.BoundString(face, lines[0])
+		if style.referenceCap > 0 && len(lines) > 1 {
+			capBounds, _, _ := face.GlyphBounds('H')
+			cap := float64(capBounds.Max.Y-capBounds.Min.Y) / 64
+			if style.Height > 0 {
+				target := style.referenceCap * height * style.Height / (750 * logoDefaultCapHeight)
+				if cap > target+.5 && size > 1 {
+					face.Close()
+					size = max(1, size*target/cap)
+					continue
+				}
+			}
+			step = max(1, int(math.Round(cap*style.referencePitch/style.referenceCap)))
+			// Leave space for descenders and accents using the actual line bounds.
+			previous := first
+			for _, line := range lines[1:] {
+				current, _ := font.BoundString(face, line)
+				step = max(step, (previous.Max.Y-current.Min.Y).Ceil()+1)
+				previous = current
+			}
+		}
 		baseline := bottom - last.Max.Y.Ceil()
-		if size < maxSize {
+		if box := height * style.Height; box > 0 {
+			tall := (len(lines)-1)*step + last.Max.Y.Ceil() - first.Min.Y.Floor()
+			if float64(tall) > box && size > 1 {
+				face.Close()
+				size = max(1, size*.97)
+				continue
+			}
+			baseline -= int(math.Round((box - float64(tall)) / 2))
+		} else if size < maxSize {
 			// A long title shrinks around the original title area's centre.
 			// Its last line should not stay pinned to the bottom of that area.
 			capHeight := float64(face.Metrics().CapHeight.Ceil()) * maxSize / size
@@ -191,7 +273,7 @@ func renderTitleText(title string, style TitleTextStyle, bounds image.Rectangle)
 			box, _ := font.BoundString(face, line)
 			fits = fits && (box.Max.X-box.Min.X).Ceil() <= width
 		}
-		if fits && size < maxSize && !addedFitMargin && len(lines) > 1 {
+		if fits && style.Height == 0 && size < maxSize && !addedFitMargin && len(lines) > 1 {
 			addedFitMargin = true
 			face.Close()
 			size = max(1, size*.98)
@@ -238,8 +320,10 @@ func paintTitleLines(bounds image.Rectangle, face font.Face, lines []string, bas
 	}
 	out := image.NewRGBA(bounds)
 	if shadow > 0 {
-		draw.DrawMask(out, area.Add(image.Pt(shadow, shadow)), image.NewUniform(color.NRGBA{A: 230}),
-			image.Point{}, mask, area.Min, draw.Over)
+		// Soft and straight below, as under a title logo.
+		letters := image.NewRGBA(area)
+		draw.DrawMask(letters, area, image.White, image.Point{}, mask, area.Min, draw.Src)
+		paintAlphaShadow(out, letters, area, 1.6*float64(shadow), float64(shadow), .75)
 	}
 	draw.DrawMask(out, area, image.White, image.Point{}, mask, area.Min, draw.Over)
 	return out

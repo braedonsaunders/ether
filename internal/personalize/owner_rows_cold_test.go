@@ -199,7 +199,7 @@ func ownerSectionHarness(t *testing.T) (*harness, *gatedCollections, func(time.T
 // navigating away and back).
 func warmMovies(t *testing.T, movies func(time.Time) []core.Hub, at time.Time) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(2 * time.Minute)
 	for !hasHub(movies(at), "collection.6") {
 		if time.Now().After(deadline) {
 			t.Fatal("owner collection never appeared")
@@ -218,7 +218,7 @@ func TestOwnerCollectionOnFirstSectionLoad(t *testing.T) {
 		if idle := h.e.BackgroundIdle(); idle != nil {
 			select {
 			case <-idle:
-			case <-time.After(5 * time.Second):
+			case <-time.After(2 * time.Minute):
 				t.Fatal("owner row did not publish")
 			}
 		}

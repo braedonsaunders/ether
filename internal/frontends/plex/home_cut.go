@@ -23,6 +23,10 @@ type homeCut struct {
 	cards []string             // go, by their rating key
 	rows  func(id string) bool // go, or are replaced by the one of that name in fresh
 	fresh []encodedRow
+	// untold: what else has to go could not be asked in time, and stays.
+	untold bool
+	// short: some of its rows could not be checked in time, and go.
+	short bool
 }
 
 // encodedRow is a row as it stands in an encoded Home.
@@ -130,6 +134,41 @@ func encodedRows(body []byte, format model.Format) (rows []encodedRow, err error
 			}
 			if e.Name.Local == "Hub" {
 				rows = append(rows, encodedRow{xmlAttr(e, "hubIdentifier"), body[from:dec.InputOffset()]})
+			}
+		}
+	}
+}
+
+// rowCards returns the rating keys of the cards of an encoded row.
+func rowCards(raw []byte, format model.Format) (keys []string, err error) {
+	if format == model.JSON {
+		type card struct {
+			RatingKey string `json:"ratingKey"`
+		}
+		var row struct{ Metadata, Directory []card }
+		err = json.Unmarshal(raw, &row)
+		for _, card := range slices.Concat(row.Metadata, row.Directory) {
+			keys = append(keys, card.RatingKey)
+		}
+		return keys, err
+	}
+	dec := xml.NewDecoder(bytes.NewReader(raw))
+	for depth := 0; ; {
+		token, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return keys, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if e, ok := token.(xml.StartElement); ok {
+			if depth++; depth == 1 {
+				continue
+			}
+			depth--
+			keys = append(keys, xmlAttr(e, "ratingKey"))
+			if err := dec.Skip(); err != nil {
+				return nil, err
 			}
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/discovery"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/langfeat"
 	"github.com/braedonsaunders/ether/internal/mdblist"
@@ -35,7 +36,7 @@ func discoveryLibraryAllowed(vis experience.Visibility) func(context.Context, *c
 }
 
 func (a *App) buildDiscovery() {
-	a.ratings = ratings.New(a.db, ratings.Options{Sealer: a.cfg, Certification: a.catalog.ApplyProviderCertification, Unrated: a.catalog.UnratedTitles, PosterSources: a.explicitPosterRatings})
+	a.ratings = ratings.New(a.db, ratings.Options{Sealer: a.cfg, Certification: a.catalog.ApplyProviderCertification, Unrated: a.catalog.UnratedTitles, PosterSources: a.explicitPosterRatings, Log: a.log.With("component", "ratings")})
 	var sourceResolver core.Resolver
 	var sourceEngine core.Engine
 	var sourceCache core.CacheProvenanceRecorder
@@ -49,6 +50,14 @@ func (a *App) buildDiscovery() {
 		sourceCache = a.cache
 	}
 	a.watchlist = watchlist.New(a.db, watchlist.Options{
+		// The same admission as discovery's, which is set up further down.
+		LibraryAllowed: func(ctx context.Context, u *core.User, titles []core.Title) map[core.RatingKey]bool {
+			if a.discoveryPersonal == nil || a.discoveryPersonal.LibraryAllowed == nil {
+				return nil
+			}
+			return a.discoveryPersonal.LibraryAllowed(ctx, u, titles)
+		},
+		Waiting:  a.state,
 		Logger:   a.log.With("component", "watchlist"),
 		Sealer:   a.cfg,
 		Catalog:  a.catalog,
@@ -167,6 +176,8 @@ func (a *App) buildDiscovery() {
 			}
 		},
 	})
+	// Ends the sending of waiting Trakt changes before Trakt and the database close.
+	a.closers = append(a.closers, a.watchlist.Close)
 	repairCtx, cancelRepair := context.WithTimeout(context.Background(), 10*time.Second)
 	repaired, err := a.watchlist.RepairTitleSnapshots(repairCtx, a.catalog.StoredTitle)
 	if err != nil && a.log != nil {
@@ -200,31 +211,10 @@ func (a *App) buildDiscovery() {
 		deps.Visibility = vis
 		return discoveryLibraryAllowed(experience.BindLibraryTitleScope(vis, deps))(ctx, u, titles)
 	}
-	a.overlays = overlays.New(a.db, overlays.Options{CacheDir: filepath.Join(a.localCacheRoot(), "overlays"), BackgroundDisk: true, PlaybackBusy: func() bool { return a.transcoder.LocalEncodingCount() > 0 }, Images: a.images, PosterSources: a.posterSources, OwnerArtworkVersion: a.studioOwnerArtworkVersion, OwnerArtwork: a.studioOwnerArtwork, MediuxAttribution: a.studioMediuxAttribution, SkipTitleLayers: a.studioSkipTitleLayers, CollectionSubject: a.studioCollectionSubject, Allowed: a.safety.ScheduledAllowedInContext, Ratings: a.ratings, CatalogueRatings: a.catalog.TMDBConfigured, CatalogRegion: func() string { return a.cfg.Read().Catalog.Region }, FactsFor: a.overlayFacts, PreparePage: a.prepareOverlayPage, CreditsPage: a.catalog.CreditsPage, ReleaseEvidence: a.posterReleaseEvidence, Variants: a.artworkVariants, PickerVariants: a.posterPickerVariants, PluginBadges: a.overlayPluginBadgeSets, Taste: func(ctx context.Context, u *core.User) []string {
-		p, err := a.personalize.Taste(ctx, u)
-		if err != nil {
-			return nil
-		}
-		var tags []string
-		for _, g := range p.Genres {
-			if g.Weight > 0 {
-				tags = append(tags, strings.ToLower(g.Name))
-			}
-		}
-		for _, person := range p.People {
-			if person.Weight > 0 {
-				tags = append(tags, strings.ToLower(person.Name))
-			}
-		}
-		for _, kw := range p.Keywords {
-			if kw.Weight > 0 {
-				tags = append(tags, strings.ToLower(kw.Name))
-			}
-		}
-		return tags
-	}})
+	a.overlays = overlays.New(a.db, overlays.Options{CacheDir: filepath.Join(a.localCacheRoot(), "overlays"), BackgroundDisk: true, PlaybackBusy: func() bool { return a.transcoder.LocalEncodingCount() > 0 }, Images: a.images, PosterSources: a.posterSources, OwnerArtworkVersion: a.studioOwnerArtworkVersion, OwnerArtwork: a.studioOwnerArtwork, MediuxAttribution: a.studioMediuxAttribution, SkipTitleLayers: a.studioSkipTitleLayers, CollectionSubject: a.studioCollectionSubject, Allowed: a.safety.ScheduledAllowedInContext, Ratings: a.ratings, CatalogueRatings: a.catalog.TMDBConfigured, CatalogRegion: func() string { return a.cfg.Read().Catalog.Region }, FactsFor: a.overlayFacts, PreparePage: a.prepareOverlayPage, CreditsPage: a.catalog.CreditsPage, Highlights: a.overlayHighlights, SashEvidence: a.overlaySashEvidence, ReleaseEvidence: a.posterReleaseEvidence, Variants: a.artworkVariants, PickerVariants: a.posterPickerVariants, PluginBadges: a.overlayPluginBadgeSets, Taste: a.personalize.TasteTags})
 	a.closers = append(a.closers, a.ratings.CacheSettings(a.clusterNode()), a.overlays.CacheSettings(a.clusterNode()), a.overlays.Close)
-	a.discoveryFeatures = &discovery.Features{Watchlist: a.watchlist, Ratings: a.ratings, Overlays: a.overlays, Personal: a.discoveryPersonal, LLM: a.llm, Localize: a.localizedMetadata}
+	a.wideArt = newWideArt(a)
+	a.discoveryFeatures = &discovery.Features{WideArt: a.wideArt.version, Watchlist: a.watchlist, Ratings: a.ratings, Overlays: a.overlays, Personal: a.discoveryPersonal, LLM: a.llm, Localize: a.localizedMetadata}
 	a.lang = langfeat.New(langfeat.Options{
 		Dir:           filepath.Join(a.localCacheRoot(), "langfeat"),
 		Gates:         a.languageGates,
@@ -386,7 +376,7 @@ func (a *App) prepareOverlayPage(ctx context.Context, u *core.User, titles []cor
 		}
 		if len(qKeys) > 0 {
 			if a.playback != nil {
-				if obs, err := a.playback.ObservedMediaInfoMany(ctx, u.ID, qKeys); err == nil {
+				if obs, err := a.playback.ObservedMediaInfoMany(ctx, u, qKeys); err == nil {
 					for _, k := range qKeys {
 						next.qualityChecked[k] = true
 						if o := obs[k]; o != nil {
@@ -412,6 +402,26 @@ func (a *App) prepareOverlayPage(ctx context.Context, u *core.User, titles []cor
 	}
 
 	return context.WithValue(ctx, key, next)
+}
+
+// overlayHighlights reads a page's highlights from what Ether has: today's
+// stored charts, the stored credits and the cached answers for ratings.
+func (a *App) overlayHighlights(ctx context.Context, titles []core.Title) map[core.RatingKey]overlays.Highlight {
+	keys := make([]core.RatingKey, len(titles))
+	for i := range titles {
+		keys[i] = titles[i].Key
+	}
+	ranks := a.catalog.TrendRanks(ctx)
+	makers, err := a.catalog.LeadMakers(ctx, keys)
+	if err != nil {
+		kitimages.MarkNoStore(ctx)
+	}
+	awards := a.ratings.Awards(ctx, titles)
+	out := make(map[core.RatingKey]overlays.Highlight, len(keys))
+	for _, key := range keys {
+		out[key] = overlays.Highlight{TrendRank: ranks[key], Maker: makers[key], Award: awards[key]}
+	}
+	return out
 }
 
 func (a *App) overlayFacts(ctx context.Context, u *core.User, t *core.Title, status, quality bool) overlays.Facts {
@@ -457,7 +467,7 @@ func (a *App) overlayFacts(ctx context.Context, u *core.User, t *core.Title, sta
 				applyOverlayQuality(&f, info)
 			}
 		} else if a.playback != nil {
-			if observed, err := a.playback.ObservedMediaInfo(ctx, u.ID, t.Key); err == nil && observed != nil {
+			if observed, err := a.playback.ObservedMediaInfo(ctx, u, t.Key); err == nil && observed != nil {
 				applyOverlayQuality(&f, observed.Info)
 			}
 		} else if a.brokerPlayback != nil {
@@ -625,6 +635,9 @@ func (a *App) artworkVariants(ctx context.Context, t *core.Title, lang string) (
 	for _, img := range images.Backdrops {
 		out.Backdrops = append(out.Backdrops, overlays.Variant{Path: img.FilePath, Language: img.ISO639})
 	}
+	for _, img := range images.Logos {
+		out.Logos = append(out.Logos, overlays.Variant{Path: img.FilePath, Language: img.ISO639})
+	}
 	for _, img := range images.Still {
 		out.Stills = append(out.Stills, overlays.Variant{Path: img.FilePath, Language: img.ISO639})
 	}
@@ -710,6 +723,39 @@ func (a *App) overlayPluginBadgeSets(ctx context.Context) []overlays.PluginBadge
 			Label:         ps.Label,
 			Description:   ps.Description,
 		}
+	}
+	return out
+}
+
+func (a *App) overlaySashEvidence(ctx context.Context, titles []core.Title, now time.Time) map[core.RatingKey]overlays.SashEvidence {
+	keys := make([]core.RatingKey, 0, len(titles))
+	var shows, movies []core.RatingKey
+	for _, title := range titles {
+		keys = append(keys, title.Key)
+		switch title.Type {
+		case core.TypeShow:
+			shows = append(shows, title.Key)
+		case core.TypeMovie:
+			movies = append(movies, title.Key)
+		}
+	}
+	seasons, seasonsErr := a.catalog.SashSeasons(ctx, shows, now)
+	home, homeErr := a.catalog.SashHomeReleases(ctx, movies)
+	scores, scoresErr := a.ratings.CachedMany(ctx, titles)
+	cast, castErr := a.catalog.FirstBilled(ctx, keys)
+	if seasonsErr != nil || homeErr != nil || scoresErr != nil || castErr != nil {
+		kitimages.MarkProvisional(ctx)
+	}
+	out := make(map[core.RatingKey]overlays.SashEvidence, len(keys))
+	for _, key := range keys {
+		ev := overlays.SashEvidence{Seasons: seasons[key], Home: home[key], FirstCast: cast[key]}
+		for _, badge := range scores[key] {
+			if badge.Source == "metacritic" && badge.Scale > 0 {
+				ev.Metacritic = badge.Value * 100 / badge.Scale
+				break
+			}
+		}
+		out[key] = ev
 	}
 	return out
 }

@@ -250,7 +250,7 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 	if err := b.selectKindTracks(ctx, &req, v, in.Title, ps.Info); err != nil {
 		return frontend.PlayPlan{}, err
 	}
-	dec, originalChoice, err := b.admitWithClientCap(ps, &req, clientCap, b.startupAdmission(ctx, nil))
+	dec, originalChoice, err := b.admitWithClientCap(ps, &req, clientCap, b.startupAdmission(nil))
 	if err != nil {
 		if req.Protocol == "vela" && req.Intent.ExactVersion {
 			if refusal := versionIneligibility(err); refusal != nil {
@@ -259,6 +259,7 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		}
 		return frontend.PlayPlan{}, err
 	}
+	tracksPinned := pinned
 	ps, pinned, err = b.pinOriginalRuntime(ctx, &req, ps, dec, pinned)
 	if err != nil {
 		return frontend.PlayPlan{}, err
@@ -275,7 +276,7 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		return frontend.PlayPlan{}, core.ErrNotAvailable
 	}
 	uploadReservation.Update(plannedUploadDemand(ps.Info, dec), "", planLifetime)
-	b.plans[id] = brokerPlan{uploadReservation: uploadReservation, versionAdmission: admission, request: req, source: ps, decision: dec, created: b.deps.Now(), requested: requested, etag: etag, exactRelease: exactRelease, versionHandle: versionHandle, pinned: pinned, clientCap: clientCap}
+	b.plans[id] = brokerPlan{uploadReservation: uploadReservation, versionAdmission: admission, request: req, source: ps, decision: dec, created: b.deps.Now(), requested: requested, etag: etag, exactRelease: exactRelease, versionHandle: versionHandle, pinned: pinned, runtimePin: pinned && !tracksPinned, clientCap: clientCap}
 	stored = true
 	b.mu.Unlock()
 	direct, remux, transcoding := b.planAlternatives(ps, req)
@@ -302,7 +303,7 @@ func (b *Broker) withKindAudioDecision(ctx context.Context, req frontend.PlanReq
 				return core.Decision{}
 			}
 			ps := &core.PlaySession{Info: info, Resolution: res}
-			dec, _, err := b.admitWithClientCap(ps, &candidate, clientCap, b.startupAdmission(ctx, nil))
+			dec, _, err := b.admitWithClientCap(ps, &candidate, clientCap, b.startupAdmission(nil))
 			if err != nil || (dec.Reason == "original_runtime" &&
 				!candidate.Intent.OriginalPlayback.SupportsAudio(info.Streams[0].Codec)) {
 				return core.Decision{}
@@ -314,13 +315,6 @@ func (b *Broker) withKindAudioDecision(ctx context.Context, req frontend.PlanReq
 
 func (b *Broker) selectKindTracks(ctx context.Context, req *frontend.PlanRequest, viewer *core.Viewer, title *core.Title, info core.MediaInfo) error {
 	return selectInPickedLanguage(&req.Intent, info, req.Intent.AudioSet, func(opts core.DecideOptions, audioSet bool) (core.DecideOptions, error) {
-		switch {
-		case b.deps.SelectScopedTracks != nil:
-			return b.deps.SelectScopedTracks(ctx, viewer, req.Device, title, info, opts, audioSet, req.Intent.SubtitleSet)
-		case b.deps.SelectTracks != nil:
-			return b.deps.SelectTracks(ctx, viewer, title, info, opts, audioSet, req.Intent.SubtitleSet)
-		default:
-			return opts, nil
-		}
+		return b.selectTracks(ctx, viewer, req.Device, req.Caps, title, info, opts, audioSet, req.Intent.SubtitleSet)
 	})
 }

@@ -5,6 +5,7 @@ import { sourceName, SourceIcon } from "./CatalogueSources";
 import { BreakablePath } from "./FolderSourceBrowser";
 import { LibrarySourcePicker, LibrarySourceRow, pickerDescription } from "./LibrarySourceRow";
 import type { CatalogueSource } from "./api";
+import { keepShown } from "../../lib/keepShown";
 
 const LEGACY_LOCAL_FOLDER_PLUGINS = new Set([
   "community.local.folders",
@@ -71,6 +72,7 @@ export function LibrarySourceChoices({
         const rows = sources.filter(
           (source) =>
             groups.includes(source.group) &&
+            (source.group !== "kept" || keepShown()) &&
             !source.parameters &&
             `${sourceName(source)} ${source.owner} ${pickerDescription(source)}`
               .toLocaleLowerCase()

@@ -43,7 +43,7 @@ func (u *universeTMDB) DiscoverMovies(_ context.Context, p tmdb.DiscoverParams) 
 	}
 	var hits []uMovie
 	for _, m := range u.movies {
-		if m.date == "" || m.video || (m.adult && !p.IncludeAdult) {
+		if m.date == "" || m.video || m.adult {
 			continue // /discover never matches undated titles
 		}
 		if p.ReleaseDateGTE != "" && m.date < p.ReleaseDateGTE || p.ReleaseDateLTE != "" && m.date > p.ReleaseDateLTE {

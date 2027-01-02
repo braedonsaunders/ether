@@ -1,3 +1,4 @@
+import { GroupActions, GroupState, type GroupControls } from "./ChannelTidy";
 import {
   Badge,
   Button,
@@ -611,6 +612,7 @@ export function OwnerGroupDrawer({
 }
 
 export function ManageOwnerGroupsDrawer({
+  tidy,
   groups,
   busy,
   onClose,
@@ -619,6 +621,7 @@ export function ManageOwnerGroupsDrawer({
   groups: OwnerGroup[];
   busy: boolean;
   onClose: () => void;
+  tidy?: GroupControls;
   onApply: (batch: OwnerGroupBatch) => Promise<boolean>;
 }) {
   const [query, setQuery] = useState("");
@@ -694,6 +697,13 @@ export function ManageOwnerGroupsDrawer({
             {t("{count} selected", { count: formatNumber(ids.length) })}
           </p>
           <div className="flex flex-wrap items-center gap-2">
+            {tidy && ids.length > 0 && (
+              <GroupActions
+                {...tidy}
+                groups={ids.map((ownerGroupId) => ({ ownerGroupId }))}
+                disabled={disabled}
+              />
+            )}
             <Select
               sheetTitle={t("Showing for")}
               className="w-auto max-w-full"
@@ -775,6 +785,7 @@ export function ManageOwnerGroupsDrawer({
                 <span className="min-w-0 flex-1 truncate" title={g.name}>
                   {g.name}
                 </span>
+                {tidy && <GroupState rules={tidy.rules} group={{ ownerGroupId: g.id }} />}
                 {g.hidden || (app && g.apps?.[app] === false) ? (
                   <Badge variant="secondary">{t("Hidden")}</Badge>
                 ) : null}

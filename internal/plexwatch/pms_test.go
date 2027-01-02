@@ -37,6 +37,8 @@ type fakePMS struct {
 	inclusiveAt bool
 	// metadataReads counts /library/metadata requests.
 	metadataReads int
+	// hold, when set, runs before a request is answered and may park it.
+	hold func(*http.Request)
 }
 
 func newFakePMS(machine string, clock func() time.Time) *fakePMS {
@@ -93,6 +95,9 @@ func (f *fakePMS) takeWrites() []string {
 }
 
 func (f *fakePMS) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if f.hold != nil {
+		f.hold(r)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.requests = append(f.requests, r.URL.Path)
@@ -393,6 +398,17 @@ func newPMSHarness(t *testing.T) *pmsHarness {
 		t.Fatal(err)
 	}
 	return &pmsHarness{t: t, ctx: context.Background(), clock: clock, st: st, svc: svc, guid: guid, catalog: cat}
+}
+
+// stepAsideOn turns step aside on, waits for the library check the save
+// starts, and returns the server as the console then shows it.
+func (h *pmsHarness) stepAsideOn(id int64) (PMSServer, error) {
+	h.t.Helper()
+	if _, err := h.svc.SetStepAside(h.ctx, id, true); err != nil {
+		return PMSServer{}, err
+	}
+	h.svc.checks.Wait()
+	return h.svc.Server(h.ctx, id)
 }
 
 // server starts a fake PMS whose items carry the given keys, adds it, and
@@ -953,7 +969,7 @@ func TestPMSStepAsideSyncAndToggle(t *testing.T) {
 		t.Fatal("held snapshot must be empty when stepAside is off")
 	}
 
-	updated, err := h.svc.SetStepAside(h.ctx, srv.ID, true)
+	updated, err := h.stepAsideOn(srv.ID)
 	if err != nil {
 		t.Fatal(err)
 	}

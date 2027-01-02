@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -603,7 +605,7 @@ func resetPlacement(row core.HomeRow) core.HomeRow {
 		row.Hidden, row.HiddenCode, row.HiddenReason = false, "", ""
 	}
 	row.Slot, row.Pinned = 0, false
-	row.ExplicitLibrary = false
+	row.ExplicitLibrary, row.Picked = false, false
 	row.Layer, row.Mode, row.RowID, row.Why = core.RowLayerEther, "", "", "Fits what this viewer plays"
 	return row
 }
@@ -619,6 +621,7 @@ func applyRule(row *core.HomeRow, p *rule) {
 	}
 	row.RowID, row.Library, row.Mode, row.Layer = p.RowID, p.Library, p.Mode, p.Layer
 	row.ExplicitLibrary = p.row != nil && len(p.row.Scope.Libraries) > 0
+	row.Picked = p.Source == KindPickedByEther
 	row.Look = p.Look
 	row.Why = p.why(p.Slot)
 	if p.Slot > 0 && p.Status == "always" {
@@ -632,12 +635,17 @@ func applyRule(row *core.HomeRow, p *rule) {
 	}
 	if p.Name != "" && !(p.Source == KindWatchlist && row.Hub.TitleMessage != nil &&
 		(core.WatchlistHubAvailable(row.HubID) || core.WatchlistHubComing(row.HubID))) {
-		// Fill "{library}" when the rule belongs to a single library (a fan-out
-		// row, a library page, or a Home row scoped to one library); strip it otherwise.
-		if name := core.FillRowLibraryName(p.Name, p.libraryName); name != "" {
+		var args map[string]string
+		if row.Hub.TitleMessage != nil {
+			args = row.Hub.TitleMessage.Args
+		}
+		if name := core.FillRowName(p.Name, p.libraryName, args); name != "" {
 			row.Title = name
 			row.Hub.Title = name
 			row.Hub.TitleMessage = nil
+			if len(args) != 0 {
+				row.Hub.TitleMessage = &rowtext.Message{Args: args}
+			}
 			return
 		}
 	}
@@ -767,35 +775,7 @@ func (e *Engine) finalizeHomeRowsForSituation(ctx context.Context, user *core.Us
 			taste = model.taste
 		}
 	}
-	kept := rows[:0]
-	for _, r := range rows {
-		if r.Kind == KindRecentlyAdded {
-			p := pl.match(r)
-			always := p != nil && p.Status == "always" && p.active(user.ID, hc)
-			curated := curateFeed(r, taste)
-			if curated.Hidden {
-				if !always && len(curated.Items) > 0 {
-					setMinimumDiagnostic(&curated, len(curated.Items), recentlyAddedMinItems)
-					kept = append(kept, curated)
-				}
-				if always {
-					if len(curated.Items) > 0 {
-						curated.Hidden = false
-						curated.HiddenCode = ""
-						curated.HiddenReason = ""
-						curated.Hub.Items = curated.Items
-						kept = append(kept, curated)
-					} else if rowHasItems(r) {
-						kept = append(kept, r)
-					}
-				}
-				continue
-			}
-			r = curated
-			r.Hub.Items = curated.Items
-		}
-		kept = append(kept, r)
-	}
+	kept := curateRecentlyAddedRows(rows, pl, user.ID, hc, taste)
 	rows = e.applyEtherCollections(ctx, pl, user, hc, kept)
 	rows = e.skipHomeUtilityTitles(ctx, user, hc, pl, rows)
 	var arranged []core.HomeRow
@@ -949,6 +929,27 @@ func (e *Engine) homeRowEnabled(ctx context.Context, user *core.User, hc core.Hu
 		return defaultLive && id == KindLive && !pl.saved
 	}
 	return p.active(viewer, hc)
+}
+
+// HomeRowOptions returns the options saved on an app-built row Home shows the
+// viewer now.
+func (e *Engine) HomeRowOptions(ctx context.Context, user *core.User, hc core.HubContext, id string) (map[string]string, bool) {
+	ctx = core.WithCatalogViewer(ctx, user)
+	hc.SectionID = 0
+	if hc.Now.IsZero() {
+		hc.Now = e.now()
+	}
+	hc.Now = hc.Now.In(e.loc)
+	viewer := userID(user)
+	row := core.HomeRow{HubID: id, Kind: hubKind(id)}
+	p := e.homeGatePlan(ctx, viewer, row).match(row)
+	if p == nil || !p.active(viewer, hc) {
+		return nil, false
+	}
+	if p.row == nil {
+		return nil, true
+	}
+	return maps.Clone(p.row.Source.Params), true
 }
 
 // LiveDiscoveryEnabled retains the provider's On Now shelf when the legacy
@@ -1197,7 +1198,7 @@ func presentationFor(row core.HomeRow, libs map[core.LibraryID]core.PageLibrary,
 		return row.Present
 	}
 	p := core.RowPresentation{RowID: row.RowID, Layout: row.Look.Style, Card: row.Look.Card, Personal: row.Personal,
-		Library: row.Library, ExplicitLibrary: row.ExplicitLibrary, Numbered: row.Hub.RankedTop10, Trailer: row.Hub.PreviewOnFocus, HideWatched: row.Look.HideWatched,
+		Library: row.Library, ExplicitLibrary: row.ExplicitLibrary, Picked: row.Picked, Numbered: row.Hub.RankedTop10, Trailer: row.Hub.PreviewOnFocus, HideWatched: row.Look.HideWatched,
 		HideEpisodeCount: row.Look.EpisodeCount != nil && !*row.Look.EpisodeCount, CleanBackdrop: row.Look.CleanBackdrop}
 	if p.Card == "" && (row.Kind == KindContinue || row.Kind == KindUpNext) &&
 		slices.ContainsFunc(row.Items, func(item core.Title) bool { return item.Type == core.TypeEpisode }) {
@@ -1343,7 +1344,9 @@ func (e *Engine) HubItemsFor(ctx context.Context, u *core.User, hc core.HubConte
 			mod, _, _ = e.libraryCandidates(ctx, &user, section, hc, mod)
 		}
 		mod = withLibraryTopRated(mod, rated, section)
-		placed := append(append([]*candRow{}, owner...), e.pageRows(ctx, pl, mod, owner, &user, section, scopedLibrary)...)
+		derived := e.pageRows(ctx, pl, mod, owner, &user, section, scopedLibrary)
+		e.trimAdditions(ctx, &user, hc, derived)
+		placed := append(append([]*candRow{}, owner...), derived...)
 		useUnwatchedHomeCollections(pl, placed)
 		a := &assembly{visit: int64(day), plan: pl, model: mod, user: user, hc: hc, section: section, limit: limit,
 			owner:   placed,
@@ -1499,4 +1502,67 @@ func (e *Engine) tvDiscoveryHubs(ctx context.Context, user *core.User, media cor
 		limit = libraryCardWindow
 	}
 	return e.opts.TVDiscoveryRows(ctx, user, hc, limit, rows)
+}
+
+// curateRecentlyAddedRows trims each Recently Added row to what the viewer
+// could plausibly want (curateFeed). A local folders library's row is left
+// alone: its titles are files the owner put there, so the newest of them
+// are the point of the row, whatever their ratings or language.
+func curateRecentlyAddedRows(rows []core.HomeRow, pl *pagePlan, viewer int64, hc core.HubContext, taste *Taste) []core.HomeRow {
+	kept := rows[:0]
+	for _, r := range rows {
+		if r.Kind == KindRecentlyAdded && !pl.localFeed(r) {
+			p := pl.match(r)
+			always := p != nil && p.Status == "always" && p.active(viewer, hc)
+			curated := curateFeed(r, taste)
+			if curated.Hidden {
+				if !always && len(curated.Items) > 0 {
+					setMinimumDiagnostic(&curated, len(curated.Items), recentlyAddedMinItems)
+					kept = append(kept, curated)
+				}
+				if always {
+					if len(curated.Items) > 0 {
+						curated.Hidden = false
+						curated.HiddenCode = ""
+						curated.HiddenReason = ""
+						curated.Hub.Items = curated.Items
+						kept = append(kept, curated)
+					} else if rowHasItems(r) {
+						kept = append(kept, r)
+					}
+				}
+				continue
+			}
+			r = curated
+			r.Hub.Items = curated.Items
+		}
+		kept = append(kept, r)
+	}
+	return kept
+}
+
+// localFeed reports whether a Recently Added row belongs to a local folders
+// library. Matched files carry TMDB rating keys, not KindLocal ones, so
+// curateFeed's per-title exemption misses them; the library tells instead.
+// Rows name their library in the hub id ("movie.recentlyadded.5",
+// "library.recent.5", "vela.hero.recently-added.5", maybe with "@5"), and a
+// section id is its library id.
+func (pl *pagePlan) localFeed(r core.HomeRow) bool {
+	if pl == nil {
+		return false
+	}
+	lib := r.Library
+	if lib == 0 {
+		hub, _, _ := strings.Cut(r.HubID, "@")
+		rest, ok := strings.CutPrefix(core.RowPlacementHub(hub), "library.recent.")
+		if !ok {
+			return false
+		}
+		id, err := strconv.Atoi(rest)
+		if err != nil {
+			return false
+		}
+		lib = core.LibraryID(id)
+	}
+	return pl.libraries[lib].Local
 }

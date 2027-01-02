@@ -86,7 +86,7 @@ func TestDebriderProviderContract(t *testing.T) {
 	}
 	p, err := DecodePayload(raw)
 	wantURL := "https://debrider.app" + debriderPath + testHash + "/movie.mkv"
-	if err != nil || p.URL != wantURL || p.Link != "" || p.TorrentID != "" || directKind(p) || strings.Contains(string(raw), testKey) {
+	if err != nil || p.URL != wantURL || p.Link != "" || p.TorrentID != "" || svc.directKind(p) || strings.Contains(string(raw), testKey) {
 		t.Fatalf("incorrect provider playback payload: kind=%q path=%q err=%v", p.Kind, p.Path, err)
 	}
 	if refreshed, err := svc.Refresh(ctx, p, true); err != nil || refreshed.URL != wantURL {

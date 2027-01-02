@@ -1614,4 +1614,27 @@ describe("Playback", () => {
       },
     });
   });
+
+  it("switches thumbnails ahead of time off, and greys the switch out without seek previews", async () => {
+    const { fake } = renderApp("/playback/transcoding");
+    const ahead = await screen.findByRole("switch", { name: "Thumbnails ahead of time" }, WAIT);
+    expect(ahead).toBeChecked();
+    expect(ahead).toBeEnabled();
+    expect(screen.getByText(/playing always goes first/)).toBeInTheDocument();
+    fireEvent.click(ahead);
+    expect(ahead).not.toBeChecked();
+
+    const previews = screen.getByRole("switch", { name: "Seek previews" });
+    fireEvent.click(previews);
+    expect(ahead).toBeDisabled();
+    fireEvent.click(previews);
+    expect(ahead).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/transcode")).toHaveLength(1), WAIT);
+    expect(calls(fake, "PUT", "/config/transcode")[0]!.body).toMatchObject({
+      seekPreviews: true,
+      seekPreviewsAhead: false,
+    });
+  });
 });

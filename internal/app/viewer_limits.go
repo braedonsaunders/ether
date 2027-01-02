@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -38,7 +39,7 @@ func (a *App) runViewerLimits(ctx context.Context) {
 			}
 			last = now
 			a.enforceViewerLimits(ctx, from, now)
-			if now.Sub(pruned) > time.Hour {
+			if !a.dbAvail.Down() && now.Sub(pruned) > time.Hour {
 				_ = a.safety.PruneLimitNotices(ctx, now.Add(-48*time.Hour))
 				pruned = now
 			}
@@ -49,6 +50,9 @@ func (a *App) runViewerLimits(ctx context.Context) {
 // enforceViewerLimits runs one tick over this node's console-visible streams
 // (including away sessions so kid PausedStopMinutes still terminates them).
 func (a *App) enforceViewerLimits(ctx context.Context, from, now time.Time) {
+	if !a.dbAvail.Down() {
+		a.safety.FlushOffline(ctx)
+	}
 	byViewer := map[int64][]safety.LimitStream{}
 	for _, s := range (ownerPlayback{Playback: a.playback, app: a}).localConsoleSessions() {
 		if s == nil || s.UserID <= 0 || s.PreparedOnly || liveProgrammeSource(s) {
@@ -72,6 +76,12 @@ func (a *App) enforceViewerLimits(ctx context.Context, from, now time.Time) {
 		}
 		u, err := a.users.ActiveUser(ctx, viewerID)
 		if err != nil || u == nil || u.IsOwner {
+			continue
+		}
+		if a.dbAvail.Down() {
+			if p.HasWatchLimits() && slices.ContainsFunc(streams, func(st safety.LimitStream) bool { return st.Playing }) {
+				a.safety.CountOffline(viewerID, from, now)
+			}
 			continue
 		}
 		actions, err := a.safety.EnforceLimits(ctx, u, p, streams, from, now)

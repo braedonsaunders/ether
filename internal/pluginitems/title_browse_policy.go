@@ -86,7 +86,7 @@ func (s *Service) ProjectedListingVisibility(ctx context.Context, rank TitleRank
 func (p TitleRankPolicy) predicate(d store.Dialect, key, popularity, duration string) (string, []any) {
 	viewer := p.Viewer
 	extraGenres := extraTitleGenreFields(p.Decl)
-	genreList := "SELECT g.genre AS value FROM plugin_title_genres g WHERE g.item_ref=i.item_ref"
+	genreList := "SELECT g.genre AS value FROM plugin_title_genres g WHERE " + titleGenresOfItem(d)
 	if !p.TitleGenresIndexed {
 		genreList = projectedTextValues(d, titleGenreAliases)
 	}
@@ -107,7 +107,7 @@ func (p TitleRankPolicy) predicate(d store.Dialect, key, popularity, duration st
 		},
 		Lists: map[string]string{
 			"genre":  genreList,
-			"studio": projectedTextValues(d, []string{"studio", "studios", "channel", "publisher", "author"}),
+			"studio": projectedTextValues(d, core.StudioFieldKeys),
 		},
 	}
 	fields.Numbers["year"] = projectedTitleYear(d)
@@ -216,7 +216,11 @@ func (p TitleRankPolicy) predicate(d store.Dialect, key, popularity, duration st
 			}
 			group = append(group, release)
 		}
-		restrictions, bind := pluginSharePredicates(d, viewer, share, key)
+		topKey := ""
+		if typ == core.TypeSeason || typ == core.TypeEpisode {
+			topKey = topItemKeySQL(key)
+		}
+		restrictions, bind := pluginSharePredicates(d, viewer, share, key, topKey)
 		group = append(group, restrictions...)
 		args = append(args, bind...)
 		groups = append(groups, "("+strings.Join(group, " AND ")+")")
@@ -275,7 +279,18 @@ func (p TitleRankPolicy) pluginSeasonPosition(typ core.MediaType) (string, []any
 	return position, args
 }
 
-func pluginSharePredicates(d store.Dialect, viewer libraryfilter.PluginTitlePolicy, f core.Filter, key string) ([]string, []any) {
+// topItemKeySQL is the key of the topmost stored item above i, as projected titles have
+// it for their show, or key without one. The share's labels follow the show.
+func topItemKeySQL(key string) string {
+	return "COALESCE((SELECT COALESCE(" + pluginRatingKeySQL("p4.seq") + "," + pluginRatingKeySQL("p3.seq") + "," +
+		pluginRatingKeySQL("p2.seq") + "," + pluginRatingKeySQL("p1.seq") + `) FROM plugin_items p1
+		LEFT JOIN plugin_items p2 ON p2.item_ref=p1.parent_ref LEFT JOIN plugin_items p3 ON p3.item_ref=p2.parent_ref
+		LEFT JOIN plugin_items p4 ON p4.item_ref=p3.parent_ref WHERE p1.item_ref=i.parent_ref),` + key + ")"
+}
+
+// pluginSharePredicates are the conditions of a share. topKey is the key of the item's
+// show, or empty where it has none.
+func pluginSharePredicates(d store.Dialect, viewer libraryfilter.PluginTitlePolicy, f core.Filter, key, topKey string) ([]string, []any) {
 	var conds []string
 	var args []any
 	if f.MaxContentRating != "" {
@@ -291,6 +306,9 @@ func pluginSharePredicates(d store.Dialect, viewer libraryfilter.PluginTitlePoli
 			args = append(args, int(minimum))
 		}
 	}
+	if len(f.ContentRatings) > 0 || len(f.ExcludeContentRatings) > 0 {
+		conds = append(conds, projectedRatingText(d)+"<>'"+contentrating.UncertifiedAdult+"'")
+	}
 	for _, part := range []struct {
 		values []string
 		deny   bool
@@ -300,9 +318,10 @@ func pluginSharePredicates(d store.Dialect, viewer libraryfilter.PluginTitlePoli
 		if len(part.values) == 0 {
 			continue
 		}
-		match, bind := pluginRatingMatches(d, part.values)
+		match, bind := sharefilter.RatingsInSQL(projectedRating(d), "i.rating_level", part.values)
 		if part.deny {
-			match = "NOT (" + match + ")"
+			match, bind = sharefilter.RatingsOutSQL(projectedRating(d), "i.rating_level", part.values)
+			match = "NOT " + match
 		}
 		conds = append(conds, match)
 		args = append(args, bind...)
@@ -310,9 +329,25 @@ func pluginSharePredicates(d store.Dialect, viewer libraryfilter.PluginTitlePoli
 	// A plugin projection has no TMDB collection name. Plex labels can
 	// still resolve through owner tags and shared owner collections.
 	if viewer.UseOwnerTags {
-		ownerKey := ""
-		if viewer.UseOwnerCollectionLabels {
-			ownerKey = key
+		// A label counts on the title and on its show.
+		label := func(labels []string, collections bool, match func(ownerKey string, keys []string) (string, []any)) {
+			ownerKey, keys := key, []string{key}
+			if topKey != "" {
+				ownerKey, keys = "shown.top", append(keys, "shown.top")
+			}
+			if !collections {
+				ownerKey = ""
+			}
+			cond, bind := match(ownerKey, keys)
+			if topKey != "" {
+				// The way up to the show is read once for an item, and only where a
+				// plugin's title has the label at all.
+				used, usedArgs := sharefilter.LabelUsedSQL(d, core.PluginKeyOffset, labels, collections)
+				cond = "(SELECT " + cond + " FROM (SELECT CASE WHEN " + key + "<" + strconv.FormatInt(core.PluginKeyOffset, 10) + " OR " + used +
+					" THEN " + topKey + " ELSE " + key + " END AS top LIMIT 1 OFFSET 0) shown)"
+				bind = append(bind, usedArgs...)
+			}
+			conds, args = append(conds, cond), append(args, bind...)
 		}
 		for _, part := range []struct {
 			values []string
@@ -320,12 +355,11 @@ func pluginSharePredicates(d store.Dialect, viewer libraryfilter.PluginTitlePoli
 		}{
 			{f.IncludeCollectionNames, false}, {f.ExcludeCollectionNames, true},
 		} {
-			if len(part.values) == 0 {
-				continue
+			if len(part.values) > 0 {
+				label(part.values, viewer.UseOwnerCollectionLabels, func(ownerKey string, keys []string) (string, []any) {
+					return sharefilter.CollectionLabelPredicateSQL(d, "''", ownerKey, part.values, part.deny, keys...)
+				})
 			}
-			match, bind := sharefilter.CollectionLabelPredicateSQL(d, "''", ownerKey, part.values, part.deny, key)
-			conds = append(conds, match)
-			args = append(args, bind...)
 		}
 		for _, part := range []struct {
 			values []string
@@ -333,15 +367,15 @@ func pluginSharePredicates(d store.Dialect, viewer libraryfilter.PluginTitlePoli
 		}{
 			{f.RequireViewerTags, false}, {f.ExcludeTags, true},
 		} {
-			if len(part.values) == 0 {
-				continue
+			if len(part.values) > 0 {
+				label(part.values, false, func(_ string, keys []string) (string, []any) {
+					match, bind := sharefilter.OwnerTagMatchSQL(keys, part.values)
+					if part.deny {
+						match = "NOT " + match
+					}
+					return match, bind
+				})
 			}
-			match, bind := sharefilter.OwnerTagMatchSQL([]string{key}, part.values)
-			if part.deny {
-				match = "NOT " + match
-			}
-			conds = append(conds, match)
-			args = append(args, bind...)
 		}
 	} else if len(f.RequireViewerTags)+len(f.ExcludeTags)+len(f.IncludeCollectionNames) > 0 {
 		conds = append(conds, "0=1")
@@ -349,29 +383,11 @@ func pluginSharePredicates(d store.Dialect, viewer libraryfilter.PluginTitlePoli
 	return conds, args
 }
 
-func pluginRatingMatches(d store.Dialect, values []string) (string, []any) {
-	var parts []string
-	var args []any
-	display := "COALESCE(NULLIF(trim(" + projectedTextField(d, "contentRating") + "),''),NULLIF(trim(" + projectedTextField(d, "certification") + "),''),NULLIF(trim(" + projectedTextField(d, "mpaa") + "),''),'')"
-	for _, v := range foldProjectionValues(values) {
-		if v == "none" || v == "nr" {
-			parts = append(parts, "(i.rating_level=0 AND i.browse_rating_kind=0)")
-			continue
-		}
-		exact, bind := store.FoldInSQL(d, display, []string{v})
-		args = append(args, bind...)
-		if level := contentrating.EnforceLevelOf(v); level != contentrating.Unrated && contentrating.Parse(v).Country == "US" {
-			exact = "(" + exact + " OR (i.browse_rating_kind<>1 AND i.rating_level=?"
-			args = append(args, int(level))
-			if v == "tv-ma" {
-				exact += " OR i.browse_rating_kind<>1 AND i.rating_level=?"
-				args = append(args, int(contentrating.Adult))
-			}
-			exact += "))"
-		}
-		parts = append(parts, "("+exact+")")
-	}
-	return "(" + strings.Join(parts, " OR ") + ")", args
+// projectedRating is ItemContentRating in SQL, in lower case.
+func projectedRating(d store.Dialect) string { return "LOWER(" + projectedRatingText(d) + ")" }
+
+func projectedRatingText(d store.Dialect) string {
+	return "COALESCE(NULLIF(trim(" + projectedTextField(d, "contentRating") + "),''),NULLIF(trim(" + projectedTextField(d, "certification") + "),''),NULLIF(trim(" + projectedTextField(d, "mpaa") + "),''),'')"
 }
 
 func foldProjectionValues(values []string) []string {

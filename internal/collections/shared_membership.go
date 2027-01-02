@@ -5,6 +5,7 @@ import (
 	"database/sql"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -18,21 +19,8 @@ func SharedMembership(ctx context.Context, db *sql.DB, collectionID int64, keys 
 	for _, key := range keys {
 		args = append(args, int64(key))
 	}
-	rows, err := db.QueryContext(ctx,
-		`SELECT key FROM collections_members WHERE spec_id=? AND shared=1 AND key IN (`+store.Placeholders(len(keys))+`)`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var members []core.RatingKey
-	for rows.Next() {
-		var key core.RatingKey
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
-		}
-		members = append(members, key)
-	}
-	return members, rows.Err()
+	return rowset.Values[core.RatingKey](db.QueryContext(ctx,
+		`SELECT key FROM collections_members WHERE spec_id=? AND shared=1 AND key IN (`+store.Placeholders(len(keys))+`)`, args...))
 }
 
 // SharedMemberCount counts materialized shared members of a collection.

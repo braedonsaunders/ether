@@ -1,8 +1,10 @@
 package remotetranscode
 
 import (
+	"encoding/json"
 	"math"
 	"net/http"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -13,7 +15,7 @@ func (a *Adapter) SupportsRequest(r core.HLSRequest) bool {
 
 func mediaOperation(op string) bool {
 	switch op {
-	case "playlist", "segment", "rung-playlist", "rung-segment", "manifest", "init", "media", "http", "soft-subtitle":
+	case "playlist", "segment", "rung-playlist", "rung-segment", "manifest", "init", "media", "http", "soft-subtitle", "text-playlist", "text-segment", "text-cues":
 		return true
 	}
 	return false
@@ -54,7 +56,15 @@ func (s *Session) ServeInit(w http.ResponseWriter, r *http.Request, rep int) {
 func (s *Session) ServeMedia(w http.ResponseWriter, r *http.Request, rep, n int) {
 	s.serveRepresentation(w, r, message{Op: "media", Representation: rep, Segment: n})
 }
+
+// ServeHTTP passes on a continuous stream. The one request can last as long as
+// the film, so the session is in use while it is open.
 func (s *Session) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.streaming.Add(1)
+	defer func() {
+		s.touch()
+		s.streaming.Add(-1)
+	}()
 	s.serveRepresentation(w, r, message{Op: "http"})
 }
 
@@ -100,9 +110,27 @@ func (w *Worker) serveMedia(out http.ResponseWriter, r *http.Request, m message,
 		if w.opts.Capabilities.SoftSubtitles && protocol != core.ProtocolHTTP {
 			if v, ok := s.(interface {
 				ServeSoftSubtitle(http.ResponseWriter, *http.Request, int) bool
-			}); ok && v.ServeSoftSubtitle(out, r, m.Subtitle) {
+			}); ok && v.ServeSoftSubtitle(out, r.WithContext(core.WithRelayedText(r.Context())), m.Subtitle) {
 				return
 			}
+		}
+	case "text-playlist", "text-segment", "text-cues":
+		if tracks, ok := s.(textRenditions); ok && w.opts.Capabilities.TextRenditions && protocol != core.ProtocolHTTP {
+			switch m.Op {
+			case "text-playlist":
+				tracks.ServeTextSubtitlePlaylist(out, r, m.Subtitle)
+			case "text-segment":
+				tracks.ServeTextSubtitleSegment(out, r, m.Subtitle, m.Segment)
+			case "text-cues":
+				cues, err := tracks.TextSubtitleCues(m.Subtitle, time.Duration(m.From), time.Duration(m.To))
+				if err != nil {
+					http.Error(out, "subtitle window unavailable", http.StatusUnprocessableEntity)
+					return
+				}
+				out.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(out).Encode(cues)
+			}
+			return
 		}
 	case "http":
 		if w.opts.Capabilities.HTTP && protocol == core.ProtocolHTTP {

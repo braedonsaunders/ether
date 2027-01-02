@@ -834,34 +834,25 @@ func (a *App) probeAutoPrivatePeers(ctx context.Context, lastProbed map[string]t
 	if err != nil {
 		return
 	}
-	clusterID := a.cfg.Read().Server.MachineIdentifier
 	now := time.Now()
-	var guard *nodewire.Guard
-	if a.deployment != nil {
-		guard = a.deployment.getGuard()
+	if a.deployment == nil || a.deployment.getGuard() == nil {
+		return
 	}
 	for _, n := range nodes {
 		if ctx.Err() != nil {
 			return
 		}
-		if n.ID == self.ID || !n.Live || n.Draining || n.InternalAddress == "" || n.ProtocolVersion < 1 {
+		if n.ID == self.ID || !n.Live || n.InternalAddress == "" || n.ProtocolVersion < 1 {
 			continue
 		}
 		key := n.ID + "|" + n.Incarnation + "|" + n.InternalAddress
-		if prev, ok := lastProbed[key]; ok && now.Sub(prev) < peerReachabilityReprobe {
+		if prev, ok := lastProbed[key]; ok && now.Sub(prev) < peerReachabilityReprobe && a.deployment.workerPorts.CanContact(n.ID, n.Incarnation, n.InternalAddress) {
 			continue
 		}
 		lastProbed[key] = now
 
-		u, parseErr := url.Parse(n.InternalAddress)
-		if parseErr != nil || u.Host == "" {
-			continue
-		}
-		reachable := probePrivateTCP(ctx, u.Host, u.Hostname(), guard, nodewire.Identity{
-			Cluster: clusterID,
-			NodeID:  n.ID,
-			Boot:    n.Incarnation,
-		})
+		reachable := a.probePrivatePeer(ctx, n)
+		a.deployment.workerPorts.Probed(n.ID, n.Incarnation, n.InternalAddress, now, reachable)
 		payload, mErr := json.Marshal(privateReachabilityReport{
 			TargetNodeID: n.ID,
 			TargetBoot:   n.Incarnation,
@@ -877,29 +868,33 @@ func (a *App) probeAutoPrivatePeers(ctx context.Context, lastProbed map[string]t
 	}
 }
 
-func probePrivateTCP(ctx context.Context, hostPort, hostName string, guard *nodewire.Guard, peerID nodewire.Identity) bool {
-	dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+const privatePortCheck = "/private/port-check"
+
+// An authenticated HTTP response proves that the private listener can
+// answer. Older peers may answer 404 because they lack this route.
+func (a *App) probePrivatePeer(ctx context.Context, n cluster.Node) bool {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	var d net.Dialer
-	conn, err := d.DialContext(dialCtx, "tcp", hostPort)
+	guard := a.deployment.getGuard()
+	if guard == nil {
+		return false
+	}
+	ep, tr, err := a.privateTransport(ctx, guard, n, false)
 	if err != nil {
 		return false
 	}
-	// If we have an active mTLS guard, complete a quick authenticated handshake
-	// before closing so the target's TLS server does not log an unexpected EOF.
-	// Reachability itself is determined by the TCP connect above.
-	if guard != nil && hostName != "" {
-		if tc, tcErr := guard.ClientTLS(peerID, hostName); tcErr == nil {
-			hsCtx, hsCancel := context.WithTimeout(ctx, time.Second)
-			tlsConn := tls.Client(conn, tc)
-			_ = tlsConn.HandshakeContext(hsCtx)
-			hsCancel()
-			_ = tlsConn.Close()
-			return true
-		}
+	defer tr.CloseIdleConnections()
+	ep.Path = privatePortCheck
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, ep.String(), nil)
+	if err != nil {
+		return false
 	}
-	_ = conn.Close()
-	return true
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed
 }
 
 // ---- auto-managed runtime bootstrap & helpers -------------------------------
@@ -907,8 +902,7 @@ func probePrivateTCP(ctx context.Context, hostPort, hostName string, guard *node
 // prepareAutoPrivateRuntime registers a dormant auto-managed deploymentRuntime
 // shell for standard PostgreSQL full-server cluster nodes (without
 // ETHER_DEPLOYMENT_FILE). No CA, certificate, listener, advertised internal
-// address, or placement clock bound is activated until at least one node in
-// the cluster enables AcceptRemoteTranscodes.
+// address, or placement clock bound is activated until the cluster needs it.
 func (a *App) prepareAutoPrivateRuntime(ctx context.Context) {
 	if a.deployment != nil || !a.clustered() || a.cfg == nil || a.db == nil || a.cluster == nil {
 		return
@@ -1007,8 +1001,8 @@ func (a *App) notifyNodeControlChanged() {
 // singleton specialist roles on a clustered PostgreSQL database without
 // requiring ETHER_DEPLOYMENT_FILE. It runs before validateRuntimeSettings and
 // buildCluster so specialists pass validation and enable the 2s placement clock
-// bound automatically, while full servers remain dormant until offload or a
-// specialist peer joins the cluster.
+// bound automatically, while full servers stay dormant until another
+// server joins the cluster.
 func (a *App) prepareAutoSpecialistRuntime(cfg config.Config, dbCfg config.Database) {
 	if a.deployment != nil || !dbCfg.Clustered() || !specialistSingletonRole(cfg.Server.NodeRoles) {
 		return
@@ -1080,12 +1074,10 @@ func (a *App) buildAutoSpecialistPrivate(ctx context.Context, cfg config.Config)
 	return nil
 }
 
-// clusterWantsAutoPrivate reports whether this node's auto-managed private mTLS
-// runtime should be active: always true for specialist nodes, and true for full
-// servers whenever this node accepts remote transcodes, any live non-draining
-// full-server peer accepts remote transcodes, or any live non-draining
-// specialist peer is present in the cluster. Full servers with no offload and
-// no specialist peers stay completely dormant (0 CA rows, no listener).
+// clusterWantsAutoPrivate reports whether this server opens the private
+// connection. Full servers need it to hand a request to the one that plays and
+// to take over from one that is lost, so any other live server is reason enough,
+// with or without a video card. A server on its own opens nothing.
 func (a *App) clusterWantsAutoPrivate(ctx context.Context) (active bool, known bool) {
 	if a.cfg == nil || a.cluster == nil {
 		return false, true
@@ -1097,23 +1089,19 @@ func (a *App) clusterWantsAutoPrivate(ctx context.Context) (active bool, known b
 	if a.autoPrivateLoopbackBlocked(cfg) {
 		return false, true
 	}
-	if cfg.Transcode.AcceptRemoteTranscodes || cfg.LiveTV.NodeID != "" {
-		return true, true
-	}
 	nodes, err := a.cluster.Nodes(ctx)
 	if err != nil {
 		return false, false
 	}
 	selfID := a.cluster.Self().ID
-	for _, n := range nodes {
-		if n.ID == selfID || !n.Live || n.Draining {
-			continue
-		}
-		if !n.Caps.Roles.FullServer() || (n.Caps.Roles.FullServer() && n.Caps.AcceptRemoteTranscodes) {
-			return true, true
-		}
+	other := func(n cluster.Node) bool { return n.ID != selfID && n.Live }
+	if a.autoManagedPrivate() {
+		// A card is only shared while there is a full server to convert for.
+		a.deployment.fullServerPeer.Store(slices.ContainsFunc(nodes, func(n cluster.Node) bool {
+			return other(n) && !n.Draining && n.Caps.Roles.FullServer()
+		}))
 	}
-	return false, true
+	return slices.ContainsFunc(nodes, other), true
 }
 
 // specialistPrivateErrors returns the fatal private listener error channel for
@@ -1197,13 +1185,20 @@ func (a *App) startAutoSpecialistPrivate(ctx context.Context) (func(), error) {
 	}
 
 	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		peer, err := guard.Request(r)
+		r, peer, err := privateRequest(guard, r)
 		if err != nil {
 			http.Error(w, "denied", 403)
 			return
 		}
+		if a.answerPlaces(w, r) {
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, liveTVWorkerPath) {
 			a.receiveLiveTVWorker(w, r, peer)
+			return
+		}
+		if r.URL.Path == sessionRequestPath {
+			a.receiveSessionRequest(w, r, peer)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/vela/v0/download/pd-") {
@@ -1254,7 +1249,7 @@ func (a *App) startAutoSpecialistPrivate(ctx context.Context) (func(), error) {
 	}
 
 	launch(func() {
-		err := srv.Serve(tls.NewListener(netutil.LimitListener(ln, 256), srv.TLSConfig))
+		err := srv.Serve(tls.NewListener(netutil.LimitListener(ln, privateConnections), srv.TLSConfig))
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			p.ready.Store(false)
 			p.protocol.Store(0)

@@ -78,7 +78,7 @@ func TestExplicitVelaVersionWinsOverStoredRelease(t *testing.T) {
 	}
 	title := h.catalog.titles[movieKey]
 	profile := h.m.selectProfile(caps, owner, movieKey)
-	if stored := h.m.resumeResolution(ctx, owner.ID, movieKey, profile, caps, title.Language); !stored.MatchesVersion("remembered") {
+	if stored := h.m.resumeResolution(ctx, owner, movieKey, profile, caps, title.Language); !stored.MatchesVersion("remembered") {
 		t.Fatalf("stored release = %+v", stored)
 	}
 	viewer := func(context.Context, int64) (*core.Viewer, error) { return owner, nil }

@@ -43,7 +43,15 @@ var guardReleases = []string{"v0.4.1", "v0.4.0"}
 var releaseListenDebt = map[string][]string{
 	// Found when each statement came to be counted on its own: until then a
 	// migration's schema pages hid its backfill's growth in the step's sum.
-	"v0.4.1": {},
+	"v0.4.1": {
+		// The messages to the owner's assistant: some hundred, not a library's rows.
+		"agent_message_order_index/1", "agent_message_order_index/1 statistics",
+		// The keywords beyond ASCII: with three million titles one or two seconds, four on a
+		// disk of 150 reads a second.
+		"network_index/1",
+		// The films and series that people see, from an index: half as long as that.
+		"catalog_browsable_counts/1",
+	},
 	"v0.4.0": {
 		// Rank rebuilds whose triggers and readers need their own online design.
 		"pluginitems/58", "state_history_projection/1", "pluginitems/71", "pluginitems/55",
@@ -52,8 +60,10 @@ var releaseListenDebt = map[string][]string{
 		// Found when each statement came to be counted on its own.
 		"arr_download/3", "arr_download/4", "arr_sync/4", "auth/11", "availability/10", "catalog/93", "catalog_bulk/3", "flows/5", "livetv/37",
 		"livetv_dvr/9", "localmedia/15", "plex/3", "plexwatch_pms/9",
-		"pluginitems/61", "pluginitems/69", "stats/27",
-		"watchlist/18",
+		"pluginitems/61", "pluginitems/69", "watchlist/18",
+		// Found when a tenth more came to be too much, not twice as much.
+		"network_index/1", "catalog_browsable_counts/1", "catalog/93 statistics", "newznab/16", "personalize/17",
+		"pluginitems/58 statistics", "pluginitems/71 statistics", "state_history_projection/1 statistics",
 	},
 }
 
@@ -142,7 +152,7 @@ const (
 
 // guardLibraryTables grow with the library and hold most of its rows on a
 // real server.
-var guardLibraryTables = regexp.MustCompile(`^(catalog_titles|catalog_credits|catalog_people|catalog_genres|catalog_keywords|catalog_studios|catalog_countries|catalog_collections?|catalog_networks?|vault_releases|vault_aliases|vault_members|vault_files|resolver_history|availability_.*|network_index_.*|plugin_items|plugin_item_fields|state_.*|debrid_.*|emby_.*|plex_.*)$`)
+var guardLibraryTables = regexp.MustCompile(`^(catalog_titles|catalog_credits|catalog_people|catalog_genres|catalog_keywords|catalog_studios|catalog_countries|catalog_collections?|catalog_networks?|vault_releases|vault_aliases|vault_members|vault_files|resolver_history|availability_.*|network_index_.*|plugin_items|plugin_item_fields|state_.*|debrid_.*|emby_.*|plex_.*|stats_plays|stats_play_timeline|arr_titles|livetv_programmes|keep_jobs|watchlist_items|agent_messages)$`)
 
 func TestUpgradeFromReleaseWorkBeforeListeningIsConstant(t *testing.T) {
 	for _, release := range guardReleases {
@@ -218,11 +228,47 @@ func releaseWorkBeforeListening(t *testing.T, release string, scale int) map[str
 	if err := store.FinishUpgradeSnapshot(context.Background(), db); err != nil {
 		t.Fatal(err)
 	}
+	guardLibraryHolds(t, db, scale)
 	return shaped
+}
+
+// guardLibraryHolds logs how much the library has of what the steps before listening look
+// for, and fails if it has none of something: a step that finds nothing costs nothing at any
+// size, and the guard is blind to it.
+func guardLibraryHolds(t *testing.T, db *sql.DB, scale int) {
+	t.Helper()
+	const seen = ` AND browsable=1 AND adult=0`
+	var held []string
+	for _, kind := range [][2]string{
+		{"films that people see", `catalog_titles WHERE type='movie'` + seen},
+		{"series that people see", `catalog_titles WHERE type='show'` + seen},
+		{"episodes that people see", `catalog_titles WHERE type='episode'` + seen},
+		{"keywords", `catalog_keywords`},
+		{"plays with a picture", `stats_plays WHERE played=1 AND pictured=1 AND attempt_ms IS NULL`},
+		{"refused plays", `stats_plays WHERE attempt_ms IS NOT NULL AND id LIKE 'refusal-%'`},
+		{"titles seen", `state_watch WHERE view_count>0`},
+		{"Arr titles with a folder", `arr_titles WHERE data LIKE '%"path"%'`},
+		{"copies", `vault_releases`},
+		{"plugin items", `plugin_items`},
+	} {
+		var n int
+		if err := db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM `+kind[1]).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			t.Errorf("size %d: the library has no %s, so the guard is blind to what reads them", scale, kind[0])
+		}
+		held = append(held, fmt.Sprintf("%d %s", n, kind[0]))
+	}
+	t.Logf("size %d: the library has %s", scale, strings.Join(held, ", "))
 }
 
 // stepWorkGrowth lists the steps whose work followed the size of the
 // library, the largest growth first, each with the statements that grew.
+//
+// Each statement reads some hundred pages of the schema at any size, so a tenth more is
+// all it may read: with twice as many allowed, two steps that took a minute with a
+// million plays went unseen.
 func stepWorkGrowth(small, large map[string]map[string]store.SQLiteStatementWork) []string {
 	type grownStep struct {
 		name         string
@@ -246,8 +292,8 @@ func stepWorkGrowth(small, large map[string]map[string]store.SQLiteStatementWork
 		// any size, which would hide a backfill's growth in the step's sum.
 		// (store.AccountSQLiteWork has a migration run its statements one by
 		// one, so each is counted apart.)
-		g.statements = upgradeWorkGrowth(before, statements)
-		if !workFollowsSize(g.small, g.large) && len(g.statements) == 0 {
+		g.statements = workGrowth(before, statements, releaseWorkFollowsSize)
+		if !releaseWorkFollowsSize(g.small, g.large) && len(g.statements) == 0 {
 			continue
 		}
 		if len(g.statements) > 4 {
@@ -268,6 +314,10 @@ func stepWorkGrowth(small, large map[string]map[string]store.SQLiteStatementWork
 			g.small.Runs, g.large.Runs, strings.Join(g.statements, "\n\t")))
 	}
 	return out
+}
+
+func releaseWorkFollowsSize(small, large store.SQLiteStatementWork) bool {
+	return large.Pages > small.Pages+small.Pages/10+upgradePageSlack || large.Runs > upgradeWorkFactor*small.Runs+upgradeRunSlack
 }
 
 // releaseLibrary creates the database the release's own code created, with
@@ -451,7 +501,12 @@ var guardOverrides = map[string]map[string]string{
 	"catalog_titles": {
 		"type":     `(CASE i%4 WHEN 0 THEN 'movie' WHEN 1 THEN 'show' WHEN 2 THEN 'season' ELSE 'episode' END)`,
 		"show_key": `(CASE WHEN i%4=0 THEN 0 ELSE 2000000000000000+i END)`,
-		"adult":    "0",
+		// What people see: nearly every title of a real library.
+		"browsable": "1",
+		"adult":     "0",
+	},
+	"arr_titles": {
+		"data": `'{"path":"/data/media/Title '||i||'"}'`,
 	},
 	"vault_releases": {
 		"kind": `(CASE i%2 WHEN 0 THEN 'usenet' ELSE 'torrent' END)`,
@@ -466,6 +521,10 @@ var guardOverrides = map[string]map[string]string{
 	// are History (no attempt time); every tenth is a refused attempt.
 	"stats_plays": {
 		"started":    "i*3600",
+		"ended":      "i*3600+1800",
+		"played":     "1",
+		"pictured":   "1",
+		"watched_ms": "i%3*60000",
 		"attempt_ms": "(CASE WHEN i%10=0 THEN i END)",
 		"id":         "(CASE WHEN i%10=0 THEN printf('refusal-%07d',i) ELSE printf('k%07d',i) END)",
 	},

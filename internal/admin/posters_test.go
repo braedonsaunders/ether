@@ -110,6 +110,16 @@ func TestSavingPostersSectionRollsGeneration(t *testing.T) {
 		t.Fatalf("after enable generation = %d, want 1", got)
 	}
 
+	// A provider switched on with nothing in it is refused by the field it needs.
+	for id, field := range map[string]string{"postersplus": "baseUrl", "xrdb": "baseUrl", "rpdb": "apiKey", "custom": "urlTemplate"} {
+		empty := store.Get().Posters
+		empty.Accounts.Entries()[id].Enabled = true
+		w := req(http.MethodPut, "/api/config/posters", empty)
+		if w.Code < 400 || !strings.Contains(w.Body.String(), `"posters.accounts.`+id+`.`+field+`"`) {
+			t.Fatalf("%s without %s: %d %s", id, field, w.Code, w.Body.String())
+		}
+	}
+
 	// Re-saving the exact same Posters section still rolls generation -> 2.
 	if w := req(http.MethodPut, "/api/config/posters", p); w.Code != http.StatusOK {
 		t.Fatalf("resave posters: %d %s", w.Code, w.Body.String())

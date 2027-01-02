@@ -60,6 +60,30 @@ func (c candidate) audioEvidenceRank() core.AudioEvidence {
 	return c.audioEvidence
 }
 
+// compareRequiredAudio puts, where a language is required, a copy known to
+// lack the audio last, and then every copy the profile's quality takes ahead
+// of any below it. Audio that is only unconfirmed has not failed: those copies
+// are opened, at most MaxUnknownAudioProbes of them, before a poorer copy
+// whose audio is already known.
+func compareRequiredAudio(a, b candidate) int {
+	if !a.audioRequired && !b.audioRequired {
+		return 0
+	}
+	if order := comparePreferred(!a.lacksAudio(), !b.lacksAudio()); order != 0 {
+		return order
+	}
+	if order := comparePreferred(!a.belowScore, !b.belowScore); order != 0 {
+		return order
+	}
+	return comparePreferred(!a.fallback, !b.fallback)
+}
+
+// lacksAudio reports a copy known not to carry the wanted audio. One that is
+// only unconfirmed is not such a copy.
+func (c candidate) lacksAudio() bool {
+	return c.audioEvidenceRank() < core.AudioUnknown || !c.audioUnverified && (c.audioKnownWrong || !c.langOK)
+}
+
 // compareCandidates reports whether a ranks before b.
 func compareCandidates(a, b candidate) bool {
 	return compareCandidateRanks(a, b, false)
@@ -79,6 +103,9 @@ func compareCandidateRanks(a, b candidate, chapterTiebreak bool) bool {
 	if a.localFirst != b.localFirst {
 		return a.localFirst
 	}
+	if order := compareRequiredAudio(a, b); order != 0 {
+		return order < 0
+	}
 	// Releases with confirmed required audio languages always precede releases
 	// whose audio tracks still require media-probe verification.
 	if a.audioUnverified != b.audioUnverified {
@@ -95,9 +122,6 @@ func compareCandidateRanks(a, b candidate, chapterTiebreak bool) bool {
 	}
 	if a.langOK != b.langOK {
 		return a.langOK
-	}
-	if a.playbackSlowness != b.playbackSlowness {
-		return a.playbackSlowness < b.playbackSlowness
 	}
 	if a.bandwidth != b.bandwidth {
 		return a.bandwidth > b.bandwidth
@@ -491,12 +515,11 @@ func preferredSource(mode string) string {
 // delivery promotions, keeping identity and required-audio checks first.
 func prioritizeOwnerTracks(cands []candidate) { prioritizeOwnerTracksAt(cands, 0) }
 
-// keepAudioFallbacksLast restores audio and measured playback demotions
+// keepAudioFallbacksLast restores audio demotions
 // after quality, device and provider promotions.
 func keepAudioFallbacksLast(cands []candidate) {
 	tier := func(c candidate) core.AudioEvidence { return min(core.AudioUnknown, c.audioEvidence) }
-	hasSlowness := slices.ContainsFunc(cands, func(c candidate) bool { return c.playbackSlowness > 0 })
-	if len(cands) < 2 || !hasSlowness && !slices.ContainsFunc(cands, func(c candidate) bool { return tier(c) < core.AudioUnknown }) {
+	if len(cands) < 2 || !slices.ContainsFunc(cands, func(c candidate) bool { return tier(c) < core.AudioUnknown }) {
 		return
 	}
 	slices.SortStableFunc(cands, func(a, b candidate) int {
@@ -506,32 +529,7 @@ func keepAudioFallbacksLast(cands []candidate) {
 			}
 			return -1
 		}
-		if order := cmp.Compare(tier(b), tier(a)); order != 0 {
-			return order
-		}
-		if !hasSlowness {
-			return 0
-		}
-		// Keep existing title, track and policy gates ahead of delivery.
-		if order := comparePreferred(a.localFirst, b.localFirst); order != 0 {
-			return order
-		}
-		if order := comparePreferred(!a.audioUnverified, !b.audioUnverified); order != 0 {
-			return order
-		}
-		if order := cmp.Compare(b.audioEvidenceRank(), a.audioEvidenceRank()); order != 0 {
-			return order
-		}
-		if order := cmp.Compare(b.trackPreference, a.trackPreference); order != 0 {
-			return order
-		}
-		if order := compareFallbackRanks(a, b); order != 0 {
-			return order
-		}
-		if order := comparePreferred(a.langOK, b.langOK); order != 0 {
-			return order
-		}
-		return cmp.Compare(a.playbackSlowness, b.playbackSlowness)
+		return cmp.Compare(tier(b), tier(a))
 	})
 }
 
@@ -560,6 +558,9 @@ func prioritizeOwnerTracksAt(cands []candidate, preferred int) {
 				return -1
 			}
 			return 1
+		}
+		if order := compareRequiredAudio(a, b); order != 0 {
+			return order
 		}
 		if a.audioUnverified != b.audioUnverified {
 			if a.audioUnverified {
@@ -606,7 +607,7 @@ func samePreferenceTier(a, b candidate) bool {
 // A health-check wave can sample different picture ranges. The startup rank
 // band still uses the full preference tier to decide which result can win.
 func sameHealthRacePreferenceTier(a, b candidate) bool {
-	return a.sizeFit == b.sizeFit && a.playbackSlowness == b.playbackSlowness && a.autoVideo == b.autoVideo && a.preferredStereo == b.preferredStereo && a.audioEvidence == b.audioEvidence && a.seasonEvidence == b.seasonEvidence && a.videoPenalty == b.videoPenalty && a.audioPenalty == b.audioPenalty && a.trackPreference == b.trackPreference && a.audioUnverified == b.audioUnverified && a.localFirst == b.localFirst && a.belowScore == b.belowScore && a.fallback == b.fallback &&
+	return a.sizeFit == b.sizeFit && a.autoVideo == b.autoVideo && a.preferredStereo == b.preferredStereo && a.audioEvidence == b.audioEvidence && a.seasonEvidence == b.seasonEvidence && a.videoPenalty == b.videoPenalty && a.audioPenalty == b.audioPenalty && a.trackPreference == b.trackPreference && a.audioUnverified == b.audioUnverified && a.localFirst == b.localFirst && a.belowScore == b.belowScore && a.fallback == b.fallback &&
 		(!a.belowScore || a.counted == b.counted) && (!a.fallback || a.keys.height == b.keys.height)
 }
 

@@ -92,6 +92,7 @@ func SortRankingCandidates(candidates []RankingCandidate, profile core.QualityPr
 			localFirst:      localFirst,
 			hybridDV:        (profile.AllowHDR || profile.AllowDolbyVision) && hasHybridDolbyVision(rel.Name, core.MediaInfo{}, false),
 			seasonEvidence:  seasonEvidence,
+			audioRequired:   releasepolicy.RequiredProfileLanguage(profile) != "" || policy.RequiresAudio(),
 			audioUnverified: audioUnverified,
 			belowScore:      belowScore,
 			counted:         counted,

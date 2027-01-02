@@ -66,21 +66,15 @@ func TestFeedEvaluationReadsOncePerTitle(t *testing.T) {
 				}
 				return out
 			}
-			// Every third release has burned-in subtitles, every fifth played
-			// slowly, under the plain ID and under that of its episode.
+			// Every third release has burned-in subtitles under both IDs.
 			search := searchRequestFor(title)
 			for i, r := range releases {
+				if i%3 != 0 {
+					continue
+				}
 				for _, id := range []string{r.ID, withTarget(r, search).ID} {
-					if i%3 == 0 {
-						if _, err := db.ExecContext(ctx, `INSERT INTO resolver_hardsub(release_id,burned) VALUES(?,1) ON CONFLICT DO NOTHING`, id); err != nil {
-							t.Fatal(err)
-						}
-					}
-					if i%5 == 0 {
-						if _, err := db.ExecContext(ctx, `INSERT INTO resolver_slow_playback(rating_key,release_id,source_path,expires_at) VALUES(?,?,'debrid-unknown',?) ON CONFLICT DO NOTHING`,
-							int64(title.Key), id, time.Now().Add(time.Hour).Unix()); err != nil {
-							t.Fatal(err)
-						}
+					if _, err := db.ExecContext(ctx, `INSERT INTO resolver_hardsub(release_id,burned) VALUES(?,1) ON CONFLICT DO NOTHING`, id); err != nil {
+						t.Fatal(err)
 					}
 				}
 			}

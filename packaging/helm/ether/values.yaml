@@ -81,6 +81,9 @@ affinity: {}
 topologySpreadConstraints: []
 runtimeClassName: ""
 podAnnotations: {}
+extraEnv: []
+extraVolumes: []
+extraVolumeMounts: []
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 999
@@ -105,6 +108,8 @@ disruptionBudget:
 service:
   type: ClusterIP
   port: 32400
+  externalTrafficPolicy: ""
+  extraPorts: []
   annotations: {}
 # Mixed public roles route only the two fixed representation namespaces to
 # the private media Service; all other paths remain on the API Service.

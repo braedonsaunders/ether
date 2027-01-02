@@ -155,7 +155,9 @@ var (
 	ErrPolicyUnconfirmed      = core.ErrPolicyUnconfirmed
 	ErrPrepareSlow            = core.ErrPrepareSlow
 	ErrPlaybackSourceTimeout  = core.ErrPlaybackSourceTimeout
+	ErrPlaybackSourceArriving = core.ErrPlaybackSourceArriving
 	ErrPreparing              = core.ErrPreparing
+	ErrSessionOwnerGone       = core.ErrSessionOwnerGone
 	ErrImageGrantSigning      = errors.New("could not sign artwork")
 	ErrVersionUnavailable     = core.ErrVersionUnavailable
 	ErrJobsBusy               = core.ErrJobsBusy
@@ -171,6 +173,9 @@ var (
 
 // DownloadQueuedError wraps ErrDownloadQueued with optional provider queue context.
 type DownloadQueuedError = core.DownloadQueuedError
+
+// PickedVersionError names a picked version that failed and keeps the cause.
+type PickedVersionError = core.PickedVersionError
 
 // PreparingError carries a suggested retry delay for ErrPreparing.
 type PreparingError = core.PreparingError
@@ -384,7 +389,16 @@ func VersionSlotLanguage(selector string) string {
 
 var WithVersionOffer = core.WithVersionOffer
 var RetryVersionCopy = core.RetryVersionCopy
+
+// VersionGivesWay reports a picked version that another one may replace (core.VersionGivesWay).
+func VersionGivesWay(err error) bool { return core.VersionGivesWay(err) }
+
+var WithPress = core.WithPress
+var WithTriedVersion = core.WithTriedVersion
+var WithSilentCopy = core.WithSilentCopy
+var HasSilentCopy = core.HasSilentCopy
 var WithExactReleaseChoice = core.WithExactReleaseChoice
+var WithSourceCheck = core.WithSourceCheck
 var WithVersionVariantOffer = core.WithVersionVariantOffer
 var ExactVersionRelease = core.ExactVersionRelease
 
@@ -469,14 +483,14 @@ func WithClientQualityCap(ctx context.Context, c ClientQualityCap) context.Conte
 	return core.WithClientQualityCap(ctx, c)
 }
 
-// ExplicitPlay reports whether ctx is a viewer's explicit Play.
-func ExplicitPlay(ctx context.Context) bool {
-	return core.ExplicitPlay(ctx)
-}
-
 // WithClientRead marks a client read that should serve stored metadata during refresh.
 func WithClientRead(ctx context.Context) context.Context {
 	return core.WithClientRead(ctx)
+}
+
+// WithColdDetailUntil gives all that a title page's first opening waits for one end.
+func WithColdDetailUntil(ctx context.Context, until time.Time) context.Context {
+	return core.WithColdDetailUntil(ctx, until)
 }
 
 // WithColdDetail identifies the single title page allowed a minimum cold fill.
@@ -492,6 +506,16 @@ func WithColdPublicationWait(ctx context.Context, wait time.Duration) context.Co
 // WithPublicationWaitScope lets a request yield admission while publication runs.
 func WithPublicationWaitScope(ctx context.Context, scope func(func() error) error) context.Context {
 	return core.WithPublicationWaitScope(ctx, scope)
+}
+
+// DuringLateRows runs wait, in which a page only waits for rows that are made behind it
+// (core.DuringLateRows).
+func DuringLateRows(ctx context.Context, wait func()) { core.DuringLateRows(ctx, wait) }
+
+// WithWaitingCount tells how a request leaves a count of those who wait for a page
+// (core.WithWaitingCount).
+func WithWaitingCount(ctx context.Context, leave func() (back func())) context.Context {
+	return core.WithWaitingCount(ctx, leave)
 }
 
 // DuringPublicationWait runs wait through the request's publication wait scope.
@@ -530,12 +554,17 @@ func ReportDetailPending(ctx context.Context, key RatingKey, fields ...string) {
 
 var IsWatchlistHub = core.IsWatchlistHub
 var WatchlistHubAvailable = core.WatchlistHubAvailable
+var WatchlistHubComing = core.WatchlistHubComing
 
 // HLSMasterRungs selects the HLS variants a player can switch between.
 var HLSMasterRungs = core.HLSMasterRungs
 
 func WithCompleteEpisodeList(ctx context.Context, show RatingKey) context.Context {
 	return core.WithCompleteEpisodeList(ctx, show)
+}
+
+func WithUnlistedEpisodes(ctx context.Context, show RatingKey) context.Context {
+	return core.WithUnlistedEpisodes(ctx, show)
 }
 
 func CompleteEpisodeList(ctx context.Context, show RatingKey) bool {
@@ -567,6 +596,9 @@ func WithHomeWorkPending(ctx context.Context, pending func()) context.Context {
 	return core.WithHomeWorkPending(ctx, pending)
 }
 
+// HomePageWorkObserved reports whether a builder may omit unfinished inputs.
+func HomePageWorkObserved(ctx context.Context) bool { return core.HomePageWorkObserved(ctx) }
+
 // WithRowsJudgedAgain marks a read of rows whose caller judges them again
 // (core.WithRowsJudgedAgain).
 func WithRowsJudgedAgain(ctx context.Context) context.Context { return core.WithRowsJudgedAgain(ctx) }
@@ -589,6 +621,11 @@ func HomeWorkEpochFor(ctx context.Context) uint64 { return core.HomeWorkEpochFor
 // as pending has finished (core.HomeWorkSettled).
 func HomeWorkSettled() { core.HomeWorkSettled() }
 
+// WithCountBehindPage marks a count that its page may leave behind.
+func WithCountBehindPage(ctx context.Context, waiting func() bool) context.Context {
+	return core.WithCountBehindPage(ctx, waiting)
+}
+
 // ReportHomeWorkPending marks the home page being built as incomplete. A
 // cache keeps such a page only while HomeWorkEpoch is the one it was built
 // under, and rebuilds it once pending work finishes.
@@ -596,9 +633,23 @@ func ReportHomeWorkPending(ctx context.Context) {
 	core.ReportHomeWorkPending(ctx)
 }
 
+// ReportHomeWorkLater is ReportHomeWorkPending for work that nobody waits for with the page
+// (core.ReportHomeWorkLater).
+func ReportHomeWorkLater(ctx context.Context) { core.ReportHomeWorkLater(ctx) }
+
 // WithBoundedItemTotals caps the catalogue count of a client item listing.
 func WithBoundedItemTotals(ctx context.Context) context.Context {
 	return core.WithBoundedItemTotals(ctx)
+}
+
+// WithCardCounts marks a list whose series may go out without their numbers of episodes.
+func WithCardCounts(ctx context.Context, patience time.Duration) context.Context {
+	return core.WithCardCounts(ctx, patience)
+}
+
+// UnwatchedCountsUntil tells how long a list waits for its numbers of unwatched episodes.
+func UnwatchedCountsUntil(ctx context.Context) (time.Time, bool) {
+	return core.UnwatchedCountsUntil(ctx)
 }
 
 // WithFirstPageItemTotal keeps the total of a listing's first page stable.
@@ -611,9 +662,6 @@ func WithFirstPageItemTotal(ctx context.Context) context.Context {
 func WithClientCatalogueCount(ctx context.Context) context.Context {
 	return core.WithClientCatalogueCount(ctx)
 }
-
-// ClientCatalogueCount reports whether ctx carries WithClientCatalogueCount.
-func ClientCatalogueCount(ctx context.Context) bool { return core.ClientCatalogueCount(ctx) }
 
 // DescriptiveSearchBudget bounds a descriptive search job, agent fallback included.
 const DescriptiveSearchBudget = core.DescriptiveSearchBudget

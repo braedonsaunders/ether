@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	_ "github.com/braedonsaunders/ether/internal/identity" // registers the shared profile groups
+	"github.com/braedonsaunders/ether/internal/rowset"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -69,20 +70,7 @@ func (s *Service) linkedIDs(ctx context.Context, query string, id int64) ([]int6
 	if s == nil || s.db == nil || id <= 0 {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, query, id)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var v int64
-		if err := rows.Scan(&v); err != nil {
-			return nil, err
-		}
-		out = append(out, v)
-	}
-	return out, rows.Err()
+	return rowset.Values[int64](s.db.QueryContext(ctx, query, id))
 }
 
 // ParentsOf lists the viewers linked as kidID's parents, lowest id first.
@@ -126,20 +114,7 @@ func (s *Service) IsParent(ctx context.Context, parentID, kidID int64) (bool, er
 
 // ParentGroupsOf lists the existing Groups selected as parents of a kid.
 func (s *Service) ParentGroupsOf(ctx context.Context, kidID int64) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT group_id FROM safety_parent_groups WHERE user_id=? ORDER BY group_id`, kidID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
+	return rowset.Values[string](s.db.QueryContext(ctx, `SELECT group_id FROM safety_parent_groups WHERE user_id=? ORDER BY group_id`, kidID))
 }
 
 // ParentGroupKids backs the Groups drawer. Dormant assignments do not appear

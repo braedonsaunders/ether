@@ -109,8 +109,9 @@ func (s *continuousSegmentIndex) generationLocked(id uint64) *continuousGenerati
 	return nil
 }
 
-// publishingGenerationLocked is the run that made segment s.next. A replacement
-// run's media stays unlisted until its own init section has arrived.
+// publishingGenerationLocked is the run that made segment s.next. A run's media
+// stays unlisted until its init section has been read: a viewer who is told of
+// the first segment opens both at once.
 func (s *continuousSegmentIndex) publishingGenerationLocked() (id uint64, ready bool) {
 	if len(s.generations) == 0 {
 		return 0, true
@@ -120,7 +121,7 @@ func (s *continuousSegmentIndex) publishingGenerationLocked() (id uint64, ready 
 		i--
 	}
 	g := &s.generations[i]
-	if len(g.init) == 0 && !g.first {
+	if len(g.init) == 0 {
 		return 0, false
 	}
 	if g.format.Start.IsZero() {

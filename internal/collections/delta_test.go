@@ -212,6 +212,7 @@ func (f *deltaFixture) checkParity(label string) {
 		if err != nil {
 			f.t.Fatalf("%s: %s: delta refresh: %v", label, row.spec.Name, err)
 		}
+		f.moved(label + ": " + row.spec.Name)
 		ms, err := f.svc.deltaMembers(f.ctx, row, d)
 		if err != nil {
 			f.t.Fatal(err)
@@ -257,6 +258,7 @@ func testCollectionDeltaParity(t *testing.T, scale int) {
 	f := newDeltaFixture(t, now)
 	r := rand.New(rand.NewPCG(42, uint64(scale)))
 	f.seed(r, 150*scale, 60)
+	f.noteAbsent()
 	for _, sp := range deltaSpecs() {
 		f.addSpec(sp)
 	}
@@ -341,6 +343,41 @@ func testCollectionDeltaParity(t *testing.T, scale int) {
 	}
 }
 
+// noteAbsent notes each member that is in its list no more after a statement. A member
+// that only moves never is.
+func (f *deltaFixture) noteAbsent() {
+	f.t.Helper()
+	const note = `INSERT INTO test_absent SELECT OLD.spec_id,OLD.key WHERE NOT EXISTS (SELECT 1 FROM collections_members m WHERE m.spec_id=OLD.spec_id AND m.key=OLD.key);`
+	queries := []string{`CREATE TABLE test_absent (spec_id BIGINT NOT NULL,key BIGINT NOT NULL)`}
+	if store.DialectOf(f.svc.db) == store.Postgres {
+		queries = append(queries, `CREATE FUNCTION test_absent() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN `+note+` RETURN NULL; END $$`,
+			`CREATE TRIGGER test_absent AFTER DELETE OR UPDATE ON collections_members FOR EACH ROW EXECUTE FUNCTION test_absent()`)
+	} else {
+		queries = append(queries, `CREATE TRIGGER test_absent_delete AFTER DELETE ON collections_members BEGIN `+note+` END`,
+			`CREATE TRIGGER test_absent_update AFTER UPDATE ON collections_members BEGIN `+note+` END`)
+	}
+	for _, q := range queries {
+		if _, err := f.svc.db.ExecContext(f.ctx, q); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+}
+
+// moved checks that no member was absent from its list that is still in it.
+func (f *deltaFixture) moved(label string) {
+	f.t.Helper()
+	var n int
+	if err := f.svc.db.QueryRowContext(f.ctx, `SELECT COUNT(*) FROM test_absent a JOIN collections_members m ON m.spec_id=a.spec_id AND m.key=a.key`).Scan(&n); err != nil {
+		f.t.Fatal(err)
+	}
+	if n > 0 {
+		f.t.Errorf("%s: %d members left their list and came back", label, n)
+	}
+	if _, err := f.svc.db.ExecContext(f.ctx, `DELETE FROM test_absent`); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
 // rebuildAll stores a full evaluation of every spec over the members the
 // deltas placed: members that keep their order keep their positions, and
 // what is stored is the evaluation.
@@ -354,6 +391,7 @@ func (f *deltaFixture) rebuildAll() {
 		if _, err := f.svc.build(ctx, row); err != nil {
 			f.t.Fatal(err)
 		}
+		f.moved("rebuild: " + row.spec.Name)
 		var after []memberRow
 		f.readRows(row.id, &after)
 		want, err := f.svc.evaluate(f.ctx, row.spec, evalOptions{seed: row.spec.Name})

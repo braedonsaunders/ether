@@ -16,10 +16,6 @@ func (b *Broker) CheckVersionDelivery(req frontend.PlanRequest, variant core.Rel
 }
 
 func (b *Broker) checkVersionDelivery(req frontend.PlanRequest, variant core.ReleaseVariant, cap clientCapPolicy) (bool, *core.VersionIneligibleError) {
-	return b.checkReplacementVersionDelivery(req, variant, cap, "")
-}
-
-func (b *Broker) checkReplacementVersionDelivery(req frontend.PlanRequest, variant core.ReleaseVariant, cap clientCapPolicy, replacing string) (bool, *core.VersionIneligibleError) {
 	info := variant.Info
 	if info.Estimated || info.ExternalProbe || !info.HasPlayableMedia() || variant.DiscFormat != "" {
 		return false, nil
@@ -33,9 +29,7 @@ func (b *Broker) checkReplacementVersionDelivery(req frontend.PlanRequest, varia
 			HealthVerified: variant.Availability == core.VersionInstant || variant.Availability == core.VersionCached,
 		},
 	}
-	_, _, err := b.admitWithClientCap(source, &req, cap, func(source *core.PlaySession, request *frontend.PlanRequest) (core.Decision, error) {
-		return b.admitPlanReplacement(source, request, replacing)
-	})
+	_, _, err := b.admitWithClientCap(source, &req, cap, b.admitPlanDecision)
 	return err == nil, versionIneligibility(err)
 }
 
@@ -54,9 +48,6 @@ func versionIneligibility(err error) *core.VersionIneligibleError {
 	case errors.Is(err, core.ErrVideoTranscodingDisabled):
 		return &core.VersionIneligibleError{Code: core.VersionVideoTranscodingDisabled, Cause: err}
 	case errors.As(err, &graph):
-		if graph.Code == transcode.ReasonEncoderToneMapCapacity {
-			return &core.VersionIneligibleError{Code: core.VersionToneMapCapacity, Cause: err}
-		}
 		return &core.VersionIneligibleError{Code: core.VersionEncoderUnavailable, Cause: err}
 	case errors.As(err, &path):
 		return &core.VersionIneligibleError{Code: core.VersionNoCompatiblePath, Cause: err}

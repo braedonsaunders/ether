@@ -17,6 +17,10 @@ func (c *Catalog) PopularGenreCandidates(ctx context.Context, genres []string, m
 		return nil, false, nil
 	}
 	cfg, now := c.config(), c.now().Unix()
+	held, err := c.genresHeld(ctx, genres)
+	if err != nil {
+		return nil, true, err
+	}
 	var windows []string
 	var args []any
 	for i, genre := range genres {
@@ -35,9 +39,15 @@ func (c *Catalog) PopularGenreCandidates(ctx context.Context, genres []string, m
 			if !ok {
 				return nil, false, nil
 			}
+			if !held[genreHeld{genre, typ}] {
+				continue
+			}
 			portions = append(portions, "SELECT page_key, page_rk FROM ("+keys+") AS type_page")
 			args = append(args, bind...)
 			args = append(args, limit, 0)
+		}
+		if len(portions) == 0 {
+			continue
 		}
 		windows = append(windows, fmt.Sprintf(
 			"SELECT %d AS genre_index, page_key, page_rk FROM (%s ORDER BY page_rk, page_key LIMIT ?) AS genre_page",
@@ -45,7 +55,7 @@ func (c *Catalog) PopularGenreCandidates(ctx context.Context, genres []string, m
 		args = append(args, limit)
 	}
 	if len(windows) == 0 {
-		return nil, true, nil
+		return map[string][]core.Title{}, true, nil
 	}
 	// Select scalar rating facts before reading the rest of each title.
 	// Preserve the popularity window before applying the acclaim filter.
@@ -94,4 +104,45 @@ func (c *Catalog) PopularGenreCandidates(ctx context.Context, genres []string, m
 		}
 	}
 	return byGenre, true, nil
+}
+
+type genreHeld struct {
+	genre string
+	typ   core.MediaType
+}
+
+// genresHeld tells which of genres there are films and series of. Without a single one
+// the walk in the order of popularity goes through the whole library to find none: series
+// have no "Thriller", and films no "Reality".
+func (c *Catalog) genresHeld(ctx context.Context, genres []string) (map[genreHeld]bool, error) {
+	held := map[genreHeld]bool{}
+	var asked []genreHeld
+	var parts []string
+	var args []any
+	for _, genre := range genres {
+		for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow} {
+			first, end := core.MovieKey(0), core.ShowKey(0)
+			if typ == core.TypeShow {
+				first, end = end, end+end-first
+			}
+			parts = append(parts, fmt.Sprintf(`SELECT %d WHERE EXISTS (SELECT 1 FROM catalog_genres WHERE genre=? AND key>=%d AND key<%d)`, len(asked), int64(first), int64(end)))
+			args, asked = append(args, genre), append(asked, genreHeld{genre, typ})
+		}
+	}
+	if len(parts) == 0 {
+		return held, nil
+	}
+	rows, err := c.db.QueryContext(ctx, strings.Join(parts, " UNION ALL "), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var i int
+		if err := rows.Scan(&i); err != nil {
+			return nil, err
+		}
+		held[asked[i]] = true
+	}
+	return held, rows.Err()
 }

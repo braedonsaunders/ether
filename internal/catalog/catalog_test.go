@@ -454,7 +454,7 @@ func TestStatsCacheAndTimeoutFallback(t *testing.T) {
 	}
 }
 
-func TestRecentAirMatchesAddedOrder(t *testing.T) {
+func TestLatestMatchesAddedOrder(t *testing.T) {
 	ctx := context.Background()
 	c := newTestCatalog(t, fakeTMDB(t))
 	if err := c.Sync(ctx); err != nil {
@@ -469,11 +469,15 @@ func TestRecentAirMatchesAddedOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, done, err := c.RecentAir(ctx, core.TypeMovie, 0, 5)
-	if err != nil || !done {
-		t.Fatalf("movies: %v done=%v", err, done)
+	latest, err := c.Browse(ctx, core.BrowseQuery{
+		Filter: core.Filter{Type: core.TypeMovie, KnownAddedDate: true},
+		Sort:   core.SortAdded, Desc: true, Limit: 5, NoTotal: true,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(got) != len(page.Items) {
+	got := latest.Items
+	if len(got) == 0 || len(got) != len(page.Items) {
 		t.Fatalf("movies %d vs browse %d", len(got), len(page.Items))
 	}
 	for i := range got {
@@ -481,7 +485,7 @@ func TestRecentAirMatchesAddedOrder(t *testing.T) {
 			t.Fatalf("movie %d: got %v %v browse %v", i, got[i].Key, got[i].AddedAt, page.Items[i].Key)
 		}
 	}
-	shows, _, err := c.RecentAir(ctx, core.TypeShow, 0, 5)
+	shows, err := c.LatestGroupedBrowse(ctx, core.Filter{Type: core.TypeShow, KnownAddedDate: true}, 5)
 	if err != nil || len(shows) != 1 || shows[0].Key != core.ShowKey(100) || shows[0].AddedAt.IsZero() {
 		t.Fatalf("show: %+v %v", shows, err)
 	}
